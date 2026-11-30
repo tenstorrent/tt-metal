@@ -83,8 +83,7 @@ inline void unpack_block(uint32_t address_a, uint32_t address_b) {
 
 #ifdef TRISC_MATH
 // One LoFi pass regardless of the op's math fidelity: exact for the FP8 srcA (4 significant bits) times a
-// power-of-two scale (the production cast, round_scale_to_power_of_two=True). An arbitrary scale keeps only
-// srcB's LoFi bits (~7), about the precision the two-pass path's BFP8 intermediate kept.
+// power-of-two scale.
 inline void math_init() {
     addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}}.set(ADDR_MOD_2);
     ckernel_template tmp(1, 8, TT_OP_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_2, 0));

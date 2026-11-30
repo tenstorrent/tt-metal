@@ -388,8 +388,6 @@ def test_sparse_sdpa_perf_table(device, request, H, S, kv_format, cols):
             k_chunk_size=kc,
             memory_config=ttnn.L1_MEMORY_CONFIG,
             sub_core_grids=sub_grid,
-            # The table's scaled cache has power-of-two scales, as the sparse MLA's.
-            kv_scales_power_of_two=kv_format == SCALED_FP8_KV,
         )
 
     def run_and_free():

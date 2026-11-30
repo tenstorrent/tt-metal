@@ -1035,13 +1035,6 @@ def test_sparse_mla_accuracy_chunked(
         assert q.dtype == ttnn.bfloat8_b
         return original(q, *args, **kwargs)
 
-    sparse_sdpa = ttnn.transformer.sparse_sdpa
-
-    def check_scale_contract(*args, **kwargs):
-        assert kwargs["kv_scales_power_of_two"] == (cache_format == MlaKvCacheFormat.SCALED_FP8)
-        return sparse_sdpa(*args, **kwargs)
-
-    monkeypatch.setattr(ttnn.transformer, "sparse_sdpa", check_scale_contract)
     monkeypatch.setattr(ttnn.experimental, "ring_indexer_score_dsa", check_indexer_q_format)
     topology = per_axis_topology(device_params["fabric_config"])
     run_sparse_mla_accuracy_case(

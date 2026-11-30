@@ -37,7 +37,6 @@ def test_mla_kv_cache_geometry_is_derived_from_config():
     storage = _tensor((1, 1, 32, geometry.packed_row_bytes), ttnn.fp8_e4m3)
     cache = MlaKvCache(MlaKvCacheFormat.SCALED_FP8, storage=storage, geometry=geometry)
     assert cache.geometry is geometry
-    assert not cache.scales_power_of_two
 
 
 def test_scaled_mla_kv_cache_geometry_rejects_unaligned_rope_offset(expect_error):
@@ -67,7 +66,6 @@ def test_mla_kv_cache_allocation_uses_config_geometry(monkeypatch):
 
     assert cache.geometry == MlaKvCacheGeometry.from_config(config)
     assert cache.storage.shape[-1] == 1120
-    assert cache.scales_power_of_two
 
 
 def test_synthetic_scaled_fp8_host_codec_uses_geometry_offsets():

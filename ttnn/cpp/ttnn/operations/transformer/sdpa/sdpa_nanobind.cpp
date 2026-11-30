@@ -458,6 +458,8 @@ void bind_sdpa(nb::module_& mod) {
             kv (ttnn.Tensor):      [1, 1, T, K_DIM] bf16/raw fp8, or one packed scaled-FP8 row per token;
                                    interpretation is selected only by `kv_format`, never inferred from width.
                                    The packed DSA row is [512 FP8 | 4 FP32 scales | 64 BF16 RoPE] = 656 bytes.
+                                   Every scale must be a power of two no larger than 2^7
+                                   (per_token_cast_to_fp8 with round_scale_to_power_of_two=True).
                                    When cache_batch_idx is set, B may exceed 1 and kv may be ND-sharded.
             indices (ttnn.Tensor): [1, 1, S, TOPK] uint32
             v_dim (int):           width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
@@ -488,11 +490,6 @@ void bind_sdpa(nb::module_& mod) {
             sub_core_grids (ttnn.CoreRangeSet, optional): restrict work to these cores (default: all cores of the
                 first subdevice). Part of the program-cache key.
             memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
-            kv_scales_power_of_two (bool): SCALED_FP8 only. True states that every scale in the cache is a power of
-                two no larger than 2^7 (per_token_cast_to_fp8 with round_scale_to_power_of_two=True, every 128-column
-                block's amax below 448 * 2^7 = 57344). With bf16 q the latent matmuls then run at reduced fidelity with
-                identical results (HiFi2 -> LoFi, HiFi4 -> HiFi3). Other scales give less accurate results with it
-                set. Defaults to False.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
         )doc",
@@ -512,8 +509,7 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("memory_config") = nb::none(),
-        nb::arg("kv_scales_power_of_two") = false);
+        nb::arg("memory_config") = nb::none());
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,

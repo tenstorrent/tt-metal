@@ -33,10 +33,6 @@ struct SparseSDPAParams {
     // Output placement: interleaved, in DRAM (default) or L1.
     tt::tt_metal::MemoryConfig output_mem_config{
         tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
-    // Scaled FP8 KV only: the caller guarantees every scale is a power of two no larger than 2^7 (per_token_cast_to_fp8
-    // with round_scale_to_power_of_two, block amax below 448 * 2^7), so the dequantized latent keeps FP8's mantissa
-    // bits.
-    bool kv_scales_power_of_two = false;
 };
 
 struct SparseSDPAInputs {

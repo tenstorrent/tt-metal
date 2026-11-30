@@ -111,9 +111,6 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const auto& idx = t.indices;
 
     TT_FATAL(q.device()->arch() == tt::ARCH::BLACKHOLE, "sparse_sdpa is Blackhole-only");
-    TT_FATAL(
-        !attrs.kv_scales_power_of_two || attrs.has_scaled_kv(),
-        "sparse_sdpa: kv_scales_power_of_two applies only to kv_format=SCALED_FP8");
 
     // dtypes. q and kv may each be bf16 or fp8_e4m3 — fp8 halves that input's K/Q-gather bytes; the reader
     // gathers it row-major and compute tilizes fp8 -> bfp8_b cb_*_in (near-lossless, also halves the L1).
@@ -298,9 +295,7 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         // The plan depends on the free L1 (live L1 tensors), which the fields above do not pin.
         plan.split_k,
         plan.num_used,
-        plan.k_slabs,
-        // Selects the K matmuls' fidelity (a compile-time argument).
-        attrs.kv_scales_power_of_two);
+        plan.k_slabs);
 }
 
 Tensor sparse_sdpa(
@@ -316,8 +311,7 @@ Tensor sparse_sdpa(
     std::optional<BlockCyclicLayout> block_cyclic,
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-    bool kv_scales_power_of_two) {
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -335,7 +329,6 @@ Tensor sparse_sdpa(
             .worker_core_grid = worker_core_grid,
             .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
                 tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
-            .kv_scales_power_of_two = kv_scales_power_of_two,
         },
         OperationType::tensor_args_t{
             .q = q,

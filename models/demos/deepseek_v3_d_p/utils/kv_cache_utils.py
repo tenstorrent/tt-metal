@@ -143,8 +143,6 @@ class MlaKvCache:
     format: MlaKvCacheFormat
     storage: ttnn.Tensor
     geometry: MlaKvCacheGeometry
-    # Prepacked storage can contain arbitrary FP32 scales unless its producer guarantees otherwise.
-    scales_power_of_two: bool = False
 
     def __post_init__(self) -> None:
         if self.format == MlaKvCacheFormat.SCALED_FP8:
@@ -1282,13 +1280,7 @@ def init_mla_kv_cache(
         tp_axis=tp_axis,
         bank_aligned=bank_aligned,
     )
-    return MlaKvCache(
-        format=cache_format,
-        storage=storage,
-        geometry=geometry,
-        # prepare_scaled_fp8_inputs rounds every scale written to the model-owned cache.
-        scales_power_of_two=cache_format == MlaKvCacheFormat.SCALED_FP8,
-    )
+    return MlaKvCache(format=cache_format, storage=storage, geometry=geometry)
 
 
 def allocate_mla_kvpe_cache(

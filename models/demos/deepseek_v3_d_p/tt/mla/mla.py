@@ -4,7 +4,6 @@
 import contextlib
 import math
 import os
-from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -2539,7 +2538,7 @@ class ttMLA:
         )
         return self._finish_sparse_chunked_attn(
             tt_q=tt_q,
-            kvpe_dev=replace(kvpe_cache, storage=compact),
+            kvpe_dev=MlaKvCache(format=kvpe_cache.format, storage=compact, geometry=kvpe_cache.geometry),
             indices=plan.compact_indices,
             kvpe_cache=kvpe_cache,
             seq_len_local=seq_len_local,
@@ -3151,7 +3150,6 @@ class ttMLA:
             idx,
             v_dim=self.kv_lora_rank,
             kv_format=kvpe.format.sparse_sdpa_format,
-            kv_scales_power_of_two=kvpe.scales_power_of_two,
             scale=self.scale,
             k_chunk_size=k_chunk,
             cache_batch_idx=cache_batch_idx,
@@ -3294,7 +3292,11 @@ class ttMLA:
                 data_valid_semaphore=overlap_resources.data_valid_semaphore,
             )
         gathered = ttnn.experimental.high_bw_all_gather(storage, **gather_kwargs)
-        return replace(kvpe_cache, storage=gathered)
+        return MlaKvCache(
+            format=kvpe_cache.format,
+            storage=gathered,
+            geometry=kvpe_cache.geometry,
+        )
 
     @staticmethod
     def _declared_seq_shard_factor(t) -> int:
