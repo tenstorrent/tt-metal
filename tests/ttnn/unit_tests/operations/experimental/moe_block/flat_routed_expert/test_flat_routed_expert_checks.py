@@ -279,14 +279,14 @@ def test_flat_expert_short_x_ring(device):
     in), the path this plan takes. Waiting for the whole row group instead deadlocks once ring + 8 < K blocks - the
     compute uses the 8 granted weight blocks, freeing 8 x slots, then waits for the next weight block - which no
     current plan reaches: the cap only applies to loads of 24+ blocks (GLM-5.3), whose rings are at least 16. A small
-    arena (x ring growth off) gives such a plan; accuracy, within the timeout, checks it."""
+    arena gives such a plan; accuracy, within the timeout, checks it."""
     _skip_unless_supported(device)
     case = FlatCase("glm53", "4x4", 10240, "uniform")
     md = cases.MODELS[case.model]
     _, _, _, gids, spans = _inputs(case)
     tried = []
     for arena in range(1_400_000, 150_000, -50_000):
-        layout = dict(arena_bytes=arena, x_ring_fill=False)
+        layout = dict(arena_bytes=arena)
         try:
             lay = weights_py.moe_block_utils.flat_routed_expert_plan(
                 device, md["H"], md["I"], len(gids), md["E"], case.chunk, pin=1, layout=weights_py.flat_layout(layout)

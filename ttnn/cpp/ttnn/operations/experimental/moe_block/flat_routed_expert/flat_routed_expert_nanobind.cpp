@@ -102,23 +102,17 @@ void bind_flat_routed_expert(nb::module_& mod) {
                 h buffers, then 2, then fewer sub-block rows).
             x_bf16 (bool): x in bf16 after the tilize (else bfp8, the default).
             h_bf16 (bool): h in bf16 after gate/up (else bfp8, the default).
-            x_ring_fill (bool): let the planner grow the gate/up cores' x ring into the arena's spare L1 (plans with
-                row passes and whole-tile gate/up only; default on); off keeps that L1 free (the combine's landing
-                pool uses it).
     )doc")
         .def(
             "__init__",
-            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16, bool x_ring_fill) {
-                new (self) FlatLayoutOptions{
-                    .arena_bytes = arena_bytes, .x_bf16 = x_bf16, .h_bf16 = h_bf16, .x_ring_fill = x_ring_fill};
+            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16) {
+                new (self) FlatLayoutOptions{.arena_bytes = arena_bytes, .x_bf16 = x_bf16, .h_bf16 = h_bf16};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
-            nb::arg("h_bf16") = false,
-            nb::arg("x_ring_fill") = true)
+            nb::arg("h_bf16") = false)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
-        .def_rw("x_ring_fill", &FlatLayoutOptions::x_ring_fill)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
         .def("key", &FlatLayoutOptions::key)
