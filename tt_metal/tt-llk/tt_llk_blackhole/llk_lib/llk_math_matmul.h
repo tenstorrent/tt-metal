@@ -19,6 +19,11 @@
 
 using namespace ckernel;
 
+// Which MOP _llk_math_matmul_init_ programmed when THROTTLE_LEVEL > 0: true = the throttled MOP, false = the unthrottled
+// fallback it takes on a geometry the throttled MOP cannot serve (@ref matmul_throttle_supports_tile). Set by init, read by
+// _llk_math_matmul_, which drives the fidelity phases itself only for the throttled MOP. Math thread only.
+inline bool llk_matmul_throttled_mop_live = false;
+
 /**
  * @brief Program the matmul address-mod slots for the given tile shapes, transpose, and fidelity.
  *
@@ -765,26 +770,21 @@ inline void _llk_math_matmul_init_(
 
     if constexpr (THROTTLE_LEVEL > 0)
     {
-        // On a geometry the throttled MOP does not support, fall back to the unthrottled one:
-        // throttling is only a throughput cap, and the throttled sequence wedges there.
-        //
-        // Sound only while the execute path is a single ckernel_template::run(). Where
-        // matmul_throttle_drives_phases holds, _llk_math_matmul_ runs the MOP once per fidelity
-        // phase, whereas the unthrottled MOP already walks the phases in its own inner loop -- so
-        // falling back there would execute every phase math_fidelity times over. Those levels keep
-        // the throttled path, which the geometry cannot serve: measured on Blackhole, throttle 5 at
-        // HiFi4 on a tiny tile wedges the math thread with or without LLK asserts. Closing it needs
-        // the execute side told which MOP is live, which is a wider change than this guard.
-        constexpr bool fallback_matches_execute = !matmul_throttle_drives_phases<math_fidelity, THROTTLE_LEVEL>();
-
-        if (fallback_matches_execute && !matmul_throttle_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+        // On a geometry the throttled MOP does not support, fall back to the unthrottled one: throttling is only a
+        // throughput cap, and the throttled MOP replays an unloaded buffer there (its replay lambda records the throttled
+        // sequence for full 32x32 tiles only), which wedges the math thread (Blackhole: throttle 5 / 6 at HiFi2+ on a
+        // 1x32 tile, flash_kda). The fallback is taken at every level; llk_matmul_throttled_mop_live tells
+        // _llk_math_matmul_ which MOP is live, so it drives the fidelity phases itself only for the throttled MOP.
+        if (!matmul_throttle_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
         {
             matmul_configure_mop<math_fidelity>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            llk_matmul_throttled_mop_live = false;
         }
         else
         {
             matmul_configure_mop_throttled<math_fidelity, THROTTLE_LEVEL>(
                 ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            llk_matmul_throttled_mop_live = true;
         }
     }
     else
@@ -853,17 +853,25 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
 
             if constexpr (matmul_throttle_drives_phases<math_fidelity, THROTTLE_LEVEL>())
             {
-                for (std::uint32_t phase = 0; phase < to_underlying(math_fidelity); phase++)
+                if (!llk_matmul_throttled_mop_live)
                 {
+                    // init fell back to the unthrottled MOP, which walks the fidelity phases itself
                     ckernel_template::run();
-                }
-                if (reuse_a)
-                {
-                    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
                 }
                 else
                 {
-                    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                    for (std::uint32_t phase = 0; phase < to_underlying(math_fidelity); phase++)
+                    {
+                        ckernel_template::run();
+                    }
+                    if (reuse_a)
+                    {
+                        TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                    }
+                    else
+                    {
+                        TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                    }
                 }
             }
             else
