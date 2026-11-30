@@ -107,32 +107,32 @@ class CacheRestripe:
         self.writes = 0
         ready, data_valid = tt_ccl.get_mla_high_bw_gather_semaphores()
         self._semaphores = dict(ready_semaphore=ready, data_valid_semaphore=data_valid)
-        # The per-pass write's copy, compiled HERE (before the model is built and long before any capture): a
-        # program compiled behind a capture can land on what the trace uses (tt_prefill_runtime._prepare_trace).
-        self.write(0)
+        self.write(0)  # (the per-pass write once here: a host write into the tensor, nothing to compile)
 
-    def _upload(self, start: int):
+    def _host(self, start: int):
+        """The index of a pass from ``start`` as a host tensor of one shard a chip."""
         import ttnn
 
         host = index_host(start, self.sp, self.slab, self.cache_slab)  # [sp, cache_slab]
         per_chip = host.repeat_interleave(self.tp, dim=0).to(torch.int32)  # row-major chips: chip = sp rank * tp + t
         return ttnn.from_torch(
             per_chip,
-            device=self.mesh,
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
         )
 
-    def write(self, start: int) -> None:
-        """The index for a pass from ``start``, written into the persistent tensor in place (an eager copy on the
-        pass's queue, ahead of its programs)."""
+    def _upload(self, start: int):
         import ttnn
 
-        fresh = self._upload(int(start))
-        ttnn.copy(fresh, self.index)
-        ttnn.deallocate(fresh)
+        return ttnn.to_device(self._host(start), self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def write(self, start: int) -> None:
+        """The index for a pass from ``start``, written by the host into the persistent tensor in place (on the
+        pass's queue, ahead of its programs; no program, no allocation)."""
+        import ttnn
+
+        ttnn.copy_host_to_device_tensor(self._host(int(start)), self.index)
         self.start = int(start)
         self.writes += 1
 
