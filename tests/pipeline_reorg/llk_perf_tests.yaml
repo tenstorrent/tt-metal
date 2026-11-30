@@ -23,7 +23,7 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_cnt_trial.sh A0 {split_group}
+    ./tests/run_cnt_trial.sh incrwc {split_group}
   skus:
     wh_n150_civ2:
       timeout: 30
@@ -41,7 +41,7 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_cnt_trial.sh A1 {split_group}
+    ./tests/run_cnt_trial.sh big67131 {split_group}
   skus:
     wh_n150_civ2:
       timeout: 30
@@ -59,7 +59,7 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_cnt_trial.sh nop {split_group}
+    ./tests/run_cnt_trial.sh big63390 {split_group}
   skus:
     wh_n150_civ2:
       timeout: 30
@@ -77,7 +77,7 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_cnt_trial.sh pr63390 {split_group}
+    ./tests/run_cnt_trial.sh skip {split_group}
   skus:
     wh_n150_civ2:
       timeout: 30
@@ -95,7 +95,7 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_cnt_trial.sh pr67131 {split_group}
+    ./tests/run_cnt_trial.sh skip {split_group}
   skus:
     wh_n150_civ2:
       timeout: 30

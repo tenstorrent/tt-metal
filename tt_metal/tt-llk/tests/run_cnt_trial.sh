@@ -81,10 +81,10 @@ case "$JOB" in
       pass mux1 "$LLK" 1 "$OUT/nodes.txt"
     fi
     ;;
-  nop)
+  nop|incrwc)
     { nodes 200 perf_reduce.py; nodes 32 perf_pack.py; } > "$OUT/nodes.txt"
     check
-    variant nop.patch
+    variant "$JOB.patch"
     pass self "$LLK" 0 "$OUT/nodes.txt"
     pass var "$VAR" 0 "$OUT/nodes.txt"
     ;;
@@ -94,6 +94,16 @@ case "$JOB" in
     variant "$JOB.patch" -R
     pass self "$LLK" 0 "$OUT/nodes.txt"
     pass var "$VAR" 0 "$OUT/nodes.txt"
+    ;;
+  big63390|big67131)
+    nodes 700 perf_math_matmul.py > "$OUT/nodes.txt"
+    check
+    variant "pr${JOB#big}.patch" -R
+    pass self "$LLK" 0 "$OUT/nodes.txt"
+    pass var "$VAR" 0 "$OUT/nodes.txt"
+    ;;
+  skip)
+    exit 0
     ;;
   *)
     echo "unknown job $JOB" >&2
