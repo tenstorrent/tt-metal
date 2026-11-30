@@ -2,6 +2,7 @@
 the SHORTEST-DELTA request first: estimated P work = cap - d_hit (tokens; D's resident hit is the best proxy for what P will not have to recompute; cold = cap), minus AGING (P_SDF_AGE tokens/s, default 2000):
 key = est - age * seconds_waited, so a giant overtakes small requests after cap/age seconds (600k: 300 s). Ties: arrival order (FIFO). ABORTs are taken first. Depth of the queue is logged at every pick ('PQ QUEUE')."""
 import json
+import os
 import struct
 import time
 
@@ -27,6 +28,19 @@ def wait_best(sender, types, timeout, abort_type, seen, cache, age, sdf, log=pri
         for k, e in enumerate(sender.events):
             if e[0] == abort_type:
                 return sender.events.pop(k)
+        if os.environ.get("P_RESEND_FIRST", "1") == "1":  # pfrate 11-30: a D RESEND_FULL ("resend": 1) goes first (P computed it already: a 'same' that only ships), oldest first
+            for k, e in enumerate(sender.events):
+                if e[0] in types and e[0] != abort_type:
+                    try:
+                        rs_ = bool(meta_of(e[2]).get("resend"))
+                    except Exception:  # noqa: BLE001
+                        rs_ = False
+                    if rs_:
+                        ev = sender.events.pop(k)
+                        log(f"PQ QUEUE pick rid={ev[1]} RESEND first (depth {sum(1 for x in sender.events if x[0] in types) + 1})")
+                        seen.pop(ev[1], None)
+                        cache.pop(ev[1], None)
+                        return ev
         now = clock()
         cand = [(k, e) for k, e in enumerate(sender.events) if e[0] in types]
         best_k, best_key = cand[0][0], None

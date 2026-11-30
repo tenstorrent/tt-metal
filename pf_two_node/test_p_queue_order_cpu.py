@@ -55,3 +55,21 @@ def test_aging_lets_a_giant_overtake_and_aborts_go_first():
     assert pick()[1] == 1  # the giant overtakes the new small request
     s.events += [req(4, 30000, 0), (T_ABORT, 9, b"x")]
     assert pick()[0] == T_ABORT  # aborts first
+
+
+def test_resend_goes_first_in_fifo_and_sdf(monkeypatch):
+    """pfrate 11-30: a D RESEND_FULL ("resend": 1, P computed it already) is served before the queue, in either order mode; off with P_RESEND_FIRST=0"""
+
+    def rs(rid, n):
+        meta = json.dumps({"request_id": rid, "n": n, "cap_align": 512, "d_hit": 0, "mode": "exact", "resend": 1}).encode()
+        return (T_REQ, rid, struct.pack("<I", len(meta)) + meta + b"\0" * 8)
+
+    for sdf in (False, True):
+        s = FakeSender()
+        s.events += [req(1, 40000, 39000), req(2, 20000), rs(3, 300000), rs(4, 100000)]
+        out, logs = pick_all(s, sdf, lambda: 0.0)
+        assert out[:2] == [3, 4] and "RESEND first" in logs[0], (sdf, out)
+    monkeypatch.setenv("P_RESEND_FIRST", "0")
+    s = FakeSender()
+    s.events += [req(1, 40000, 39000), rs(3, 300000)]
+    assert pick_all(s, False, lambda: 0.0)[0] == [1, 3]
