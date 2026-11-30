@@ -51,10 +51,15 @@ class TestJudgeOpen(unittest.TestCase):
         self.assertEqual(c.parts, [CHIP])
         self.assertIn("1 chip read(s) wrong", c.details)
 
-    def test_a_wall_warning_alone_does_not_fail(self):
-        self.assertEqual(
-            judge_open(0, "NUMERIC WARN DRAM wall stopped: RuntimeError: x\n" + OK, False, 370).status, PASS
-        )
+    def test_a_wall_that_stopped_early_warns_and_does_not_fail(self):
+        c = judge_open(0, "NUMERIC WARN DRAM wall stopped: RuntimeError: x\n" + OK, False, 370)
+        self.assertEqual(c.status, WARN)
+        self.assertIn("NUMERIC WARN DRAM wall stopped", c.details)
+        self.assertEqual(c.data["warn_lines"], ["NUMERIC WARN DRAM wall stopped: RuntimeError: x"])
+
+    def test_a_fail_line_beats_a_wall_warning(self):
+        out = "NUMERIC WARN NOC wall stopped: RuntimeError: x\n%s: NUMERIC FAIL DRAM: 3 words read wrong\n" % CHIP
+        self.assertEqual(judge_open(0, out + OK, False, 370).status, FAIL)
 
     def test_a_non_zero_exit_quotes_the_mesh_line(self):
         c = judge_open(1, "noise\nMESH 4x8 open_mesh_device 4x8: RuntimeError: ethernet core timeout\n", False, 370)

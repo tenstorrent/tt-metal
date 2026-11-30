@@ -18,7 +18,7 @@ from typing import Callable
 from .aer import END_AER, check_aer, read_aer
 from .common import SUITE_DIR, kill_process_group, log, run_group, write_command_log
 from .eth_status import resolve_triage_python
-from .model import FAIL, PASS, SKIP, Check, Phase
+from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .resets import POST_TEST_RESET_OK, recount_chips, reset_loop
 from .snapshot import resolve_tt_smi
 
@@ -29,6 +29,7 @@ BUDGET_S = 360  # the open, its CCLs and the close, on top of the walls
 DBI_WALL_S = NOC_WALL_S = 10  # the walls' default caps, in s
 KILL_GRACE_S = 10
 FAIL_LINE = re.compile(r"\b[A-Z][A-Z0-9]* FAIL\b")
+WARN_LINE = re.compile(r"\bNUMERIC WARN\b")  # a wall that stopped early: its chips were not all read
 MESH_LINE = re.compile(r"^MESH \d+x\d+ .*")
 CHIP_RE = re.compile(r"\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(UBB\d+/U\d+\)")
 
@@ -62,9 +63,11 @@ def run_open(cmd: list[str], env: dict, bound_s: float) -> tuple[int, str, bool]
 
 
 def judge_open(rc: int, out: str, hung: bool, bound_s: float) -> Check:
-    """END_FABRIC from the open's end: FAIL on a hang, a non-zero exit, or a '<WORD> FAIL' line; else PASS."""
+    """END_FABRIC from the open's end: FAIL on a hang, a non-zero exit, or a '<WORD> FAIL' line; WARN on a
+    'NUMERIC WARN' line (a wall stopped early, so its chips were not all read); else PASS."""
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     fails = [ln for ln in lines if FAIL_LINE.search(ln)]
+    warns = [ln for ln in lines if WARN_LINE.search(ln)]
     parts = sorted({m for ln in fails for m in CHIP_RE.findall(ln)})
     if hung:
         say = f"fabric open hung: no exit in {bound_s:.0f} s, killed"
@@ -73,13 +76,15 @@ def judge_open(rc: int, out: str, hung: bool, bound_s: float) -> Check:
     elif rc:
         say = next((ln for ln in lines if MESH_LINE.match(ln)), lines[-1] if lines else f"exit {rc}, no output")
         say = f"exit {rc}: {say}"
+    elif warns:
+        say = f"opened with fabric and closed, but a wall stopped early: {warns[0]}"
     else:
         say = "opened with fabric, gathered on both axes, walls clean, closed"
     return Check(
         name=END_FABRIC,
-        status=FAIL if hung or fails or rc else PASS,
+        status=FAIL if hung or fails or rc else WARN if warns else PASS,
         details=say,
-        data={"rc": rc, "hung": hung, "fail_lines": fails[:20]},
+        data={"rc": rc, "hung": hung, "fail_lines": fails[:20], "warn_lines": warns[:20]},
         ip="eth",
         parts=parts,
     )
