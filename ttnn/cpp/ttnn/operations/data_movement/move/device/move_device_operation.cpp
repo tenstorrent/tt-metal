@@ -130,7 +130,8 @@ ttnn::prim::MoveDeviceOperation::tensor_return_value_t move(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const tt::tt_metal::MemoryConfig& output_mem_config,
-    const ttnn::prim::MoveOpParallelizationStrategy& move_op_parallelization_strategy) {
+    const ttnn::prim::MoveOpParallelizationStrategy& move_op_parallelization_strategy,
+    uint32_t bank_split_pages_per_batch) {
     using OperationType = ttnn::prim::MoveDeviceOperation;
     bool backwards = false;
     if (move_op_parallelization_strategy == ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE) {
@@ -147,12 +148,15 @@ ttnn::prim::MoveDeviceOperation::tensor_return_value_t move(
         // Within a bank, a destination slot can only cover source slots at or above it when dst > src (and at or
         // below it otherwise), so walking slots in this direction reads each source slot before it is overwritten.
         backwards = output_tensor.mesh_buffer().address() > input_tensor.mesh_buffer().address();
+    } else {
+        bank_split_pages_per_batch = 1;
     }
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .output_mem_config = output_mem_config,
             .move_op_parallelization_strategy = move_op_parallelization_strategy,
-            .backwards = backwards},
+            .backwards = backwards,
+            .bank_split_pages_per_batch = bank_split_pages_per_batch},
         OperationType::tensor_args_t{.input_tensor = input_tensor, .output_tensor = output_tensor});
 }
 }  // namespace ttnn::prim

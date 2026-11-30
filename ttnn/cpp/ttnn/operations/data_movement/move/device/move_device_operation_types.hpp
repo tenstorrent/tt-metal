@@ -16,6 +16,9 @@ struct MoveOperationAttributes {
     tt::tt_metal::MemoryConfig output_mem_config;
     MoveOpParallelizationStrategy move_op_parallelization_strategy;
     bool backwards = false;
+    // MULTI_CORE_BANK_SPLIT only: pages read into the CB before they are written back. It sizes the CB, so it is part
+    // of the program cache key.
+    uint32_t bank_split_pages_per_batch = 1;
 };
 
 // Tensor arguments - tensor parameters

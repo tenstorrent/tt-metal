@@ -112,16 +112,8 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
         }
     }
 
-    // CBs are placed from the allocator base up. The input is already deallocated, so the allocator won't stop a CB
-    // from landing on input pages that other cores haven't read yet; bound CBs by every L1 buffer the op touches.
     const uint32_t l1_base_addr = output_tensor.device()->allocator()->get_base_allocator_addr(HalMemType::L1);
-    uint32_t cb_limit = output_tensor.device()->l1_size_per_core();
-    if (input_mem_config.buffer_type() == tt::tt_metal::BufferType::L1) {
-        cb_limit = std::min(cb_limit, static_cast<uint32_t>(input_address));
-    }
-    if (output_mem_config.buffer_type() == tt::tt_metal::BufferType::L1) {
-        cb_limit = std::min(cb_limit, static_cast<uint32_t>(output_tensor.mesh_buffer().address()));
-    }
+    const uint32_t cb_limit = ttnn::prim::move_l1_cb_limit(ghost_input_tensor, output_tensor);
     bool fits_in_cb = (l1_base_addr + size_per_l1_bank) <= cb_limit;
 
     // The MULTI_CORE copy double-buffers each page in a CB, which must also stay clear of the input.
@@ -143,34 +135,39 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
             TT_FATAL(
                 output_interleaved,
                 "ttnn.move: the output overlaps the input and cannot be staged in L1 ({} B per core needed, {} B "
-                "free), and an overlapping move to a {} output is only supported through staging",
+                "free), and an overlapping move to a {} output is only supported through staging. The input has "
+                "already been deallocated.",
                 size_per_l1_bank,
                 cb_limit > l1_base_addr ? cb_limit - l1_base_addr : 0,
                 output_mem_config.memory_layout());
             move_op_parallelization_strategy = ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT;
         }
-    } else if (not copy_cb_fits and output_interleaved) {
+    } else if (not copy_cb_fits) {
+        TT_FATAL(
+            output_interleaved,
+            "ttnn.move: the copy's {} B two-page CB would overlap the input or another L1 buffer (L1 base {}, lowest "
+            "buffer at {}), and the bank-split fallback doesn't support a {} output. The input has already been "
+            "deallocated.",
+            copy_cb_size,
+            l1_base_addr,
+            cb_limit,
+            output_mem_config.memory_layout());
         move_op_parallelization_strategy = ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT;
     }
 
+    uint32_t bank_split_pages_per_batch = 1;
     if (move_op_parallelization_strategy == ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT) {
+        bank_split_pages_per_batch = ttnn::prim::move_bank_split_pages_per_batch(ghost_input_tensor, output_tensor);
         // Checked on every call: a cached program keeps its CB at the allocator base while the input address changes.
-        const uint32_t staging_page_size = tt::align(
-            ghost_input_tensor.mesh_buffer().page_size(),
-            std::max(
-                {hal::get_l1_alignment(),
-                 ghost_input_tensor.buffer()->alignment(),
-                 output_tensor.buffer()->alignment()}));
-        TT_FATAL(
-            l1_base_addr + staging_page_size <= cb_limit,
-            "ttnn.move: no free L1 below the input and output for a {} B staging page (L1 base {}, lowest buffer at "
-            "{})",
-            staging_page_size,
-            l1_base_addr,
-            cb_limit);
+        ttnn::prim::validate_move_bank_split_staging(ghost_input_tensor, output_tensor, bank_split_pages_per_batch);
     }
 
-    return ttnn::prim::move(ghost_input_tensor, output_tensor, output_mem_config, move_op_parallelization_strategy);
+    return ttnn::prim::move(
+        ghost_input_tensor,
+        output_tensor,
+        output_mem_config,
+        move_op_parallelization_strategy,
+        bank_split_pages_per_batch);
 }
 
 inline Tensor move_sharded(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
