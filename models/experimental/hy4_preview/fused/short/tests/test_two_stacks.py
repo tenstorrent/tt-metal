@@ -197,7 +197,16 @@ def test_two_stacks_build_on_the_mock(mesh_device):
             shared = SharedLayers(mesh, SHARED)
             shared.register()
         memo = pb.WeightMemo()
-        common = dict(num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout="tp32", overlap_dispatch=False, memo=memo, **mtp)
+        common = dict(
+            num_layers=n,
+            num_users=1,
+            max_seq_len=MAX_SEQ,
+            use_trace=True,
+            layout="tp32",
+            overlap_dispatch=False,
+            memo=memo,
+            **mtp,
+        )
         d0 = pb.dram(mesh)
         l1_reserve = RS.L1Reserve(mesh)  # (as PrefillDecodeModel: held while the first stack's programs compile)
         first = pb.PrefillBridge(mesh, **common).build()
@@ -220,7 +229,9 @@ def test_two_stacks_build_on_the_mock(mesh_device):
             f"buffer before the short stack's build at {min((a for _, a in l1_before), default=None)}; L1_SMALL in use "
             f"{small_before} -> {pb.l1_small(mesh)['allocated']} of {pb.l1_small(mesh)['bytes']} B a core"
         )
-        assert not outside, f"the short stack holds main-L1 buffers a pass of the long stack can write over: {outside[:6]}"
+        assert (
+            not outside
+        ), f"the short stack holds main-L1 buffers a pass of the long stack can write over: {outside[:6]}"
         mine, theirs = second._ccl, get_tt_ccl(mesh)
         logger.info(
             f"HY4_SP2 two stacks on the mock [{n} layers, shared {SHARED or 'none'}, {4096} and {rows} rows]: the long "
@@ -234,8 +245,12 @@ def test_two_stacks_build_on_the_mock(mesh_device):
         assert mine is not None and mine is not theirs, "the short stack has no TT_CCL of its own"
         assert mine.cache_restripe is not None and theirs.cache_restripe is None
         assert second.kv_caches is first.kv_caches and second.stripe.block == first.stripe.block == 128
-        assert memo.hits > after_first[0] and memo.routed_misses == after_first[3], "the second build loaded routed experts of its own"
-        assert memo.misses - after_first[1] <= 3, f"the short stack loaded {memo.misses - after_first[1]} weight files of its own"
+        assert (
+            memo.hits > after_first[0] and memo.routed_misses == after_first[3]
+        ), "the second build loaded routed experts of its own"
+        assert (
+            memo.misses - after_first[1] <= 3
+        ), f"the short stack loaded {memo.misses - after_first[1]} weight files of its own"
     finally:
         ttMLA._sub_device_manager = keep
         os.environ.pop("TT_SPARSE_MLA_OVERLAP_PROFILE", None)
@@ -252,10 +267,14 @@ def test_ladder(mesh_device):
     if is_mock():
         pytest.skip("the prefill stack does not run on the mock: the ladder is the board's")
     assert RUNG in ("R1", "R2", "R3"), RUNG
-    want = {"R1": ("4096", "own"), "R2": ("1024", "own"), "R3": (os.environ.get("HY4_PREFILL_SHORT", "1024"), "shared")}[RUNG]
-    assert os.environ.get("HY4_PREFILL_SHORT") == want[0] and os.environ.get("HY4_SHORT_CACHES", "shared") == want[1], (
-        f"rung {RUNG}: HY4_PREFILL_SHORT={want[0]} HY4_SHORT_CACHES={want[1]}"
-    )
+    want = {
+        "R1": ("4096", "own"),
+        "R2": ("1024", "own"),
+        "R3": (os.environ.get("HY4_PREFILL_SHORT", "1024"), "shared"),
+    }[RUNG]
+    assert (
+        os.environ.get("HY4_PREFILL_SHORT") == want[0] and os.environ.get("HY4_SHORT_CACHES", "shared") == want[1]
+    ), f"rung {RUNG}: HY4_PREFILL_SHORT={want[0]} HY4_SHORT_CACHES={want[1]}"
     mesh, n = mesh_device, TD.LAYERS
     label = f"two stacks, rung {RUNG} [{n} layers, shared {SHARED or 'none'}, {MAX_SEQ} positions]"
     say = lambda text: logger.info(f"HY4_SP2 {label}: {text}")
@@ -297,10 +316,24 @@ def test_ladder(mesh_device):
         roots = {"runtime": second["bridge"].runtime, "ccl": second["bridge"]._ccl}
         held = stack_tensors(roots)
         if not own:  # (R3: the caches are shared and the first writes them)
-            shared_addr = {int(ttnn.get_device_tensors(t)[0].buffer_address()) for t in (first["bridge"].kv_caches.kvpe.storage, first["bridge"].kv_caches.index)}
-            held = {p: t for p, t in held.items() if int(ttnn.get_device_tensors(t)[0].buffer_address()) not in shared_addr}
+            shared_addr = {
+                int(ttnn.get_device_tensors(t)[0].buffer_address())
+                for t in (first["bridge"].kv_caches.kvpe.storage, first["bridge"].kv_caches.index)
+            }
+            held = {
+                p: t for p, t in held.items() if int(ttnn.get_device_tensors(t)[0].buffer_address()) not in shared_addr
+            }
+        if (
+            os.environ.get("HY4_SHORT_SCRATCH", "own") == "shared"
+        ):  # (the walk reaches the FIRST stack's TT_CCL through tt_ccl.scratch_from;
+            # its buffers are the first stack's own, which its passes write)
+            lent = [p for p in held if ".scratch_from." in p]
+            held = {p: t for p, t in held.items() if ".scratch_from." not in p}
+            say(f"(b) {len(lent)} tensors reached through tt_ccl.scratch_from are the first stack's own: not hashed")
         before, refused = hashed(mesh, held)
-        say(f"(b) {len(before)} device tensors of the second stack hashed ({refused} unreadable); now 29 passes of the FIRST stack")
+        say(
+            f"(b) {len(before)} device tensors of the second stack hashed ({refused} unreadable); now 29 passes of the FIRST stack"
+        )
         t0 = time.perf_counter()
         for start in range(0, CTX, pb.CHUNK):
             first["pf"](0, start, start + pb.CHUNK, ids)
@@ -309,7 +342,9 @@ def test_ladder(mesh_device):
         ttnn.synchronize_device(mesh)
         after, _ = hashed(mesh, held)
         hit = changed(before, after)
-        say(f"(b) after 29 passes of the first stack ({time.perf_counter() - t0:.1f} s): tensors of the second that changed: {hit[:8] or 'none'} ({len(hit)})")
+        say(
+            f"(b) after 29 passes of the first stack ({time.perf_counter() - t0:.1f} s): tensors of the second that changed: {hit[:8] or 'none'} ({len(hit)})"
+        )
         assert not hit, f"the first stack's passes wrote tensors of the second: {hit[:8]}"
         # the second stack's first replay, a wait behind every segment
         rows2 = second["rows"]
@@ -328,6 +363,7 @@ def test_ladder(mesh_device):
             ttnn.synchronize_device(mesh)
             a, b = cache_rows(first["bridge"], total), cache_rows(second["bridge"], total)
         else:
+
             def turn(stack_of):  # the first turn by the long stack; the second turn by stack_of(tokens)
                 for s in range(0, PROMPT, pb.CHUNK):
                     first["pf"](0, s, min(s + pb.CHUNK, PROMPT), ids)
@@ -358,7 +394,9 @@ def test_ladder(mesh_device):
         ttnn.synchronize_device(mesh)
         status = model.status()
         books = model.work_area_books("asked")
-        say(f"status {status or 'at rest'}; work area {books['stack']}; passes by stack {[s.get('passes', 0) for s in model.stacks]}")
+        say(
+            f"status {status or 'at rest'}; work area {books['stack']}; passes by stack {[s.get('passes', 0) for s in model.stacks]}"
+        )
         assert not status and books["stack"]["buffers"] == 0, (status, books["stack"])
     finally:
         model.close()
