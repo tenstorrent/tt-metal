@@ -191,6 +191,12 @@ FORCE_INLINE uint32_t f32_to_bf16_bits(float v) {
 
 }  // namespace
 
+#if defined(FE_ROUTER_SHARDED)
+// The route merge's current row came with its routing (persistent.h kFeHdrRouting): its router candidates are consumed
+// after the ids' broadcast.
+bool g_routed_in_header = false;
+#endif
+
 void kernel_main() {
     constexpr uint32_t num_weights = get_compile_time_arg_val(0);
     constexpr uint32_t num_active = get_compile_time_arg_val(1);
@@ -453,62 +459,80 @@ void kernel_main() {
                     invalidate_l1_cache();
                     const uint32_t request_rows = hdr(kFeHdrRows);
                     const uint32_t live_rows = request_rows != 0u && request_rows < batch ? request_rows : batch;
-                    uint32_t merged = 0;  // slots of the current half merged so far
-                    uint32_t merged_mask = 0;
-                    while (merged < num_router_cores) {
+                    // A request that carries its routing (kFeHdrRouting): its ids and scores, best first, as the merge
+                    // below would leave them.
+                    g_routed_in_header = false;
+                    if constexpr (batch == 1u && top_k <= kFeHdrRoutingK) {
+                        auto* routing = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(hdr_l1 + kFeHdrRouting * 4u);
                         invalidate_l1_cache();
-                        const uint32_t counted = *sem_cand - counted_before;
-                        uint32_t tagged_mask = 0;
-                        uint32_t tagged = 0;
-                        for (uint32_t c = 0; c < num_router_cores; ++c) {
-                            if (half_cur[c * slot_words] != 0u) {
-                                tagged_mask |= 1u << c;
+                        if ((routing[0] & kFeRoutingValid) != 0u) {
+                            g_routed_in_header = true;
+                            for (uint32_t j = 0; j < top_k; ++j) {
+                                const uint32_t id = routing[j];
+                                run_id[j] =
+                                    (id & kFeRoutingValid) != 0u ? (id & ~uint32_t{kFeRoutingValid}) : num_weights;
+                                run_score[j] = static_cast<uint32_t>(routing[kFeHdrRoutingK + j]) << 16;
                             }
                         }
-                        for (uint32_t c = 0; c < FE_NUM_REQUESTERS * num_router_cores; ++c) {
-                            if (all_sets[c * slot_words] != 0u) {
-                                ++tagged;
-                            }
-                        }
-                        if (tagged != counted) {
-                            continue;
-                        }
-                        uint32_t fresh = tagged_mask & ~merged_mask;
-                        while (fresh != 0u) {
-                            const uint32_t c = static_cast<uint32_t>(__builtin_ctz(fresh));
-                            fresh &= fresh - 1u;
-                            const uint32_t base = c * slot_words;
-                            // Each row's slot list is best first, so its candidates enter the running top_k (an
-                            // insertion) only while they beat the running worst: a slot costs a compare or two per
-                            // row once the running lists are full.
-                            for (uint32_t b = 0; b < live_rows; ++b) {
-                                uint32_t* rk = run_key + b * top_k;
-                                uint32_t* ri = run_id + b * top_k;
-                                uint32_t* rs = run_score + b * top_k;
-                                const uint32_t sb = base + b * top_k * 3u;
-                                for (uint32_t j = 0; j < top_k; ++j) {
-                                    const uint32_t k = half_cur[sb + 3u * j];
-                                    const uint32_t id = half_cur[sb + 3u * j + 1u];
-                                    uint32_t p = merged == 0u ? j : top_k;
-                                    if (p == top_k) {
-                                        if (!(k > rk[top_k - 1u] || (k == rk[top_k - 1u] && id < ri[top_k - 1u]))) {
-                                            break;
-                                        }
-                                        p = top_k - 1u;
-                                        while (p > 0u && (k > rk[p - 1u] || (k == rk[p - 1u] && id < ri[p - 1u]))) {
-                                            rk[p] = rk[p - 1u];
-                                            ri[p] = ri[p - 1u];
-                                            rs[p] = rs[p - 1u];
-                                            --p;
-                                        }
-                                    }
-                                    rk[p] = k;
-                                    ri[p] = id;
-                                    rs[p] = half_cur[sb + 3u * j + 2u];
+                    }
+                    if (!g_routed_in_header) {
+                        uint32_t merged = 0;  // slots of the current half merged so far
+                        uint32_t merged_mask = 0;
+                        while (merged < num_router_cores) {
+                            invalidate_l1_cache();
+                            const uint32_t counted = *sem_cand - counted_before;
+                            uint32_t tagged_mask = 0;
+                            uint32_t tagged = 0;
+                            for (uint32_t c = 0; c < num_router_cores; ++c) {
+                                if (half_cur[c * slot_words] != 0u) {
+                                    tagged_mask |= 1u << c;
                                 }
                             }
-                            merged_mask |= 1u << c;
-                            ++merged;
+                            for (uint32_t c = 0; c < FE_NUM_REQUESTERS * num_router_cores; ++c) {
+                                if (all_sets[c * slot_words] != 0u) {
+                                    ++tagged;
+                                }
+                            }
+                            if (tagged != counted) {
+                                continue;
+                            }
+                            uint32_t fresh = tagged_mask & ~merged_mask;
+                            while (fresh != 0u) {
+                                const uint32_t c = static_cast<uint32_t>(__builtin_ctz(fresh));
+                                fresh &= fresh - 1u;
+                                const uint32_t base = c * slot_words;
+                                // Each row's slot list is best first, so its candidates enter the running top_k (an
+                                // insertion) only while they beat the running worst: a slot costs a compare or two per
+                                // row once the running lists are full.
+                                for (uint32_t b = 0; b < live_rows; ++b) {
+                                    uint32_t* rk = run_key + b * top_k;
+                                    uint32_t* ri = run_id + b * top_k;
+                                    uint32_t* rs = run_score + b * top_k;
+                                    const uint32_t sb = base + b * top_k * 3u;
+                                    for (uint32_t j = 0; j < top_k; ++j) {
+                                        const uint32_t k = half_cur[sb + 3u * j];
+                                        const uint32_t id = half_cur[sb + 3u * j + 1u];
+                                        uint32_t p = merged == 0u ? j : top_k;
+                                        if (p == top_k) {
+                                            if (!(k > rk[top_k - 1u] || (k == rk[top_k - 1u] && id < ri[top_k - 1u]))) {
+                                                break;
+                                            }
+                                            p = top_k - 1u;
+                                            while (p > 0u && (k > rk[p - 1u] || (k == rk[p - 1u] && id < ri[p - 1u]))) {
+                                                rk[p] = rk[p - 1u];
+                                                ri[p] = ri[p - 1u];
+                                                rs[p] = rs[p - 1u];
+                                                --p;
+                                            }
+                                        }
+                                        rk[p] = k;
+                                        ri[p] = id;
+                                        rs[p] = half_cur[sb + 3u * j + 2u];
+                                    }
+                                }
+                                merged_mask |= 1u << c;
+                                ++merged;
+                            }
                         }
                     }
                     // A layer may pick fewer per row than the op's top_k (persistent.h kFeHdrTopK: the DSpark
@@ -538,9 +562,10 @@ void kernel_main() {
                     }
                     // This requester's set is written next for its next row, which every chip's partials of this
                     // one have to be back for.
-                    for (uint32_t c = 0; c < num_router_cores; ++c) {
-                        half_cur[c * slot_words] = 0u;
-                    }
+                    if (!g_routed_in_header)
+                        for (uint32_t c = 0; c < num_router_cores; ++c) {
+                            half_cur[c * slot_words] = 0u;
+                        }
                 }
 #else
                 {
@@ -961,6 +986,37 @@ void kernel_main() {
         }
         fe_rewind_cbs();
         iteration(iter);
+#if defined(FE_ROUTER_SHARDED)
+        if (g_routed_in_header) {
+            // The row's routing came with it: consume its router candidates now (every chip's, as the merge would
+            // have), so the slots are free for the requester's next row.
+            DeviceZoneScopedN("FE_ROUTE_HDR_DRAIN");
+            constexpr uint32_t slot_words = router_cand_slot_bytes / 4u;
+            auto* sem_cand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_router_id));
+            auto* all_sets = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_CAND_ADDR);
+            auto* half_cur = all_sets + hdr(kFeHdrRequester) * num_router_cores * slot_words;
+            const uint32_t counted_before = num_router_cores * iter;
+            for (;;) {
+                invalidate_l1_cache();
+                const uint32_t counted = *sem_cand - counted_before;
+                uint32_t mine = 0;
+                uint32_t tagged = 0;
+                for (uint32_t c = 0; c < num_router_cores; ++c) {
+                    mine += half_cur[c * slot_words] != 0u ? 1u : 0u;
+                }
+                for (uint32_t c = 0; c < FE_NUM_REQUESTERS * num_router_cores; ++c) {
+                    tagged += all_sets[c * slot_words] != 0u ? 1u : 0u;
+                }
+                if (mine == num_router_cores && tagged == counted) {
+                    break;
+                }
+            }
+            for (uint32_t c = 0; c < num_router_cores; ++c) {
+                half_cur[c * slot_words] = 0u;
+            }
+            g_routed_in_header = false;
+        }
+#endif
     }
     // The count starts at zero next launch.
     *merge_go = 0;
@@ -968,7 +1024,17 @@ void kernel_main() {
     clear_cand_tags();
 #endif
 #elif defined(FE_PERSISTENT)
-    for (uint32_t iter = 0; fe_begin_iteration(iter, cb_input_id, k_tiles, /*has_writer=*/true); ++iter) {
+    for (uint32_t iter = 0; fe_begin_iteration(
+             iter,
+             cb_input_id,
+             k_tiles,
+             /*has_writer=*/true,
+             [&] {
+#if defined(FE_SHARED_PREFETCH)
+                 shared_prefetch_next(noc, shared, shared_gate_up_args, shared_down_args);
+#endif
+             });
+         ++iter) {
         iteration(iter);
     }
 #else

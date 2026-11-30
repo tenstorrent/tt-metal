@@ -95,6 +95,22 @@ constexpr uint32_t kFeHdrHits = 8;
 // union deals it to. Written by each routed core's reader into its own header once the ids are in, before it pushes
 // the first piece; the next iteration's header multicast comes only after this core is done.
 constexpr uint32_t kFeHdrPieceFlags = 12;
+// A one-row request whose requester computed its routing (the router on the attention chips): words 10-15 of its page
+// header hold the top-k expert ids as u16, best first, each with kFeRoutingValid set, then their bf16 scores (the
+// unbiased router scores, which become the weights). The control core copies them into the row's header and the route
+// merge takes them in place of the router's candidates, which it still consumes, after the ids' broadcast. A request
+// without them (word 10's first id not valid) is routed by the op's own router. One-row ops only (an op built for
+// several-row blocks uses word 12 as kFeHdrPieceFlags).
+constexpr uint32_t kFeHdrRouting = 10;
+constexpr uint32_t kFeHdrRoutingK = 6;
+constexpr uint32_t kFeHdrRoutingWords = 6;
+constexpr uint16_t kFeRoutingValid = 0x8000u;
+// FE_SHARED_PREFETCH (a one-requester one-row op): in the worker grid's header, words 13-14 are the shared expert's
+// gate_up and down addresses of the next table row -- the layer a decode most likely sends next -- which the grid's
+// shared cores read into their shared-expert CBs once they are done with this row, while the op waits for the next
+// request (see fetch_gate_up.h). The grid takes no routing words, so the control core reuses these two there.
+constexpr uint32_t kFeHdrNextSharedGateUp = 13;
+constexpr uint32_t kFeHdrNextSharedDown = 14;
 constexpr uint32_t kFeHdrWords = 16;
 // Then the go words, one per RISC of a worker core: BRISC, NCRISC, TRISC0-2.
 constexpr uint32_t kFeGoWords = 5;
@@ -304,11 +320,15 @@ FORCE_INLINE void fe_rewind_cbs() {
 }
 
 // Start of iteration `iter` for a core's ready reporter; false on stop. `cb_input_id` is the CB the
-// local compute pops last (k_tiles pages), `has_writer` whether the core runs a writer.
+// local compute pops last (k_tiles pages), `has_writer` whether the core runs a writer. `idle` runs once the core has
+// reported the previous iteration done -- every RISC past it, every CB consumed -- and before the wait for this one's
+// go: work for the time the op waits for a request (FE_SHARED_PREFETCH's reads).
 #if !defined(COMPILE_FOR_TRISC)
 // Whether the previous iteration was a one-row one (FE_NATIVE_ONE_ROW): its input went through the one-row alias.
 inline bool fe_prev_one_row = false;
-FORCE_INLINE bool fe_begin_iteration(uint32_t iter, uint32_t cb_input_id, uint32_t k_tiles, bool has_writer) {
+template <typename Idle>
+FORCE_INLINE bool fe_begin_iteration(
+    uint32_t iter, uint32_t cb_input_id, uint32_t k_tiles, bool has_writer, Idle&& idle) {
     if (iter > 0u) {
         // The whole CB, through whichever index the previous iteration used: free again once the compute popped it
         // (the one-row alias holds FE_BLOCK_ROWS times the pages).
@@ -323,6 +343,7 @@ FORCE_INLINE bool fe_begin_iteration(uint32_t iter, uint32_t cb_input_id, uint32
         }
         noc_semaphore_inc(get_noc_addr(FE_CTRL_X, FE_CTRL_Y, get_semaphore(FE_SEM_READY)), 1);
         noc_async_atomic_barrier();
+        idle();
     }
     if (!fe_wait_go(iter)) {
         return false;
@@ -330,6 +351,9 @@ FORCE_INLINE bool fe_begin_iteration(uint32_t iter, uint32_t cb_input_id, uint32
     fe_rewind_cbs();
     fe_prev_one_row = fe_one_row();
     return true;
+}
+FORCE_INLINE bool fe_begin_iteration(uint32_t iter, uint32_t cb_input_id, uint32_t k_tiles, bool has_writer) {
+    return fe_begin_iteration(iter, cb_input_id, k_tiles, has_writer, [] {});
 }
 
 // The writer's end of an iteration: lets the reader report the core ready.

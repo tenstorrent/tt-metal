@@ -114,6 +114,7 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
     const DFBSpecName HIST_SCATTER_DFB{"hist_scatter"};
     const DFBSpecName HIST_SUM_DFB{"hist_sum"};
     const DFBSpecName CAND_LIST_DFB{"cand_list"};
+    const DFBSpecName HELPER_DFB{"helper"};
 
     const SemaphoreSpecName SEM_HIST_ARRIVED{"hist_arrived"};
     const SemaphoreSpecName SEM_SLICE_ARRIVED{"slice_arrived"};
@@ -291,6 +292,13 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
     const DataflowBufferSpec sel_dfb{
         .unique_id = SEL_DFB,
         .entry_size = tt::round_up((sel_rows_word + 2 * sel_max_rows) * static_cast<uint32_t>(sizeof(uint32_t)), 16u),
+        .num_entries = 1,
+        .data_format_metadata = tt::DataFormat::UInt32,
+    };
+    // Writer -> reader mailbox: the reader takes half of each radix pass's owner reduction (select_helper.hpp).
+    const DataflowBufferSpec helper_dfb{
+        .unique_id = HELPER_DFB,
+        .entry_size = 16 * static_cast<uint32_t>(sizeof(uint32_t)),
         .num_entries = 1,
         .data_format_metadata = tt::DataFormat::UInt32,
     };
@@ -558,6 +566,8 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
                  .dfb_spec_name = BLOCKS_DFB, .accessor_name = "blocks", .endpoint_type = DFBEndpointType::PRODUCER},
              DFBBinding{.dfb_spec_name = SEL_DFB, .accessor_name = "sel", .endpoint_type = DFBEndpointType::CONSUMER},
              DFBBinding{
+                 .dfb_spec_name = HELPER_DFB, .accessor_name = "helper", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{
                  .dfb_spec_name = CUR_POS_DFB, .accessor_name = "cur_pos", .endpoint_type = DFBEndpointType::PRODUCER},
              DFBBinding{
                  .dfb_spec_name = CTRL_DFB, .accessor_name = "ctrl", .endpoint_type = DFBEndpointType::PRODUCER}},
@@ -578,6 +588,8 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
              {"num_parts", args.num_parts}},
         .runtime_arg_schema = {.runtime_arg_names = {"core_index", "num_cores"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
+        // NoC (x, y) of every core, in core_index order, for its share of the owner reads.
+        .advanced_options = {.num_common_runtime_varargs = 2 * cores_in_grid},
     };
 
     KernelSpec writer{
@@ -594,6 +606,8 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
                     .dfb_spec_name = BLOCKS_DFB, .accessor_name = "blocks", .endpoint_type = DFBEndpointType::CONSUMER},
                 DFBBinding{
                     .dfb_spec_name = SEL_DFB, .accessor_name = "sel", .endpoint_type = DFBEndpointType::PRODUCER},
+                DFBBinding{
+                    .dfb_spec_name = HELPER_DFB, .accessor_name = "helper", .endpoint_type = DFBEndpointType::PRODUCER},
                 DFBBinding{
                     .dfb_spec_name = CUR_POS_DFB,
                     .accessor_name = "cur_pos",
@@ -755,6 +769,7 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
              make_dfb(KV_WR_DFB, tensor_args.kv_cache, kv_wr_rows),
              blocks_dfb,
              sel_dfb,
+             helper_dfb,
              cur_pos_dfb,
              ctrl_dfb,
              scores_dfb,
@@ -803,6 +818,8 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
         const auto physical = device->worker_core_from_logical_core(core);
         writer_run_args.advanced_options.common_runtime_varargs.push_back(physical.x);
         writer_run_args.advanced_options.common_runtime_varargs.push_back(physical.y);
+        reader_run_args.advanced_options.common_runtime_varargs.push_back(physical.x);
+        reader_run_args.advanced_options.common_runtime_varargs.push_back(physical.y);
     }
     for (uint32_t i = 0; i < num_cores; ++i) {
         AddRuntimeArgsForNode(

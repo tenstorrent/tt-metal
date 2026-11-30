@@ -23,6 +23,7 @@
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/gather_kv_rows.hpp"
+#include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/select_helper.hpp"
 
 // Maps fp32 bits to a uint32 whose unsigned order matches the float order.
 FORCE_INLINE uint32_t topk_order_key(uint32_t bits) { return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u); }
@@ -151,6 +152,7 @@ void kernel_main() {
     DataflowBuffer hist_scatter_dfb(dfb::hist_scatter);  // every core's copy of the bins this core owns
     DataflowBuffer hist_sum_dfb(dfb::hist_sum);          // global histograms, assembled on core 0
     DataflowBuffer cand_list_dfb(dfb::cand_list);        // writer-local: keys still in each row's running
+    DataflowBuffer helper_dfb(dfb::helper);              // producer -> reader (owner-sum jobs, see select_helper.hpp)
 
     Semaphore hist_arrived(sem::hist_arrived);  // on core 0: summed bins, then per-core counts received
     // On every core: ready_base + pass + 1 = that pass's header arrived, ready_base + kAllocReady = the
@@ -412,6 +414,12 @@ void kernel_main() {
     const uint32_t sum_addr = hist_sum_dfb.get_write_ptr();
     const uint32_t select_addr = select_dfb.get_write_ptr();
     volatile tt_l1_ptr uint32_t* select = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(select_addr);
+    volatile tt_l1_ptr uint32_t* const helper_mbox =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(helper_dfb.get_write_ptr());
+    // The reader serves owner-sum jobs during the first select only; the candidate-source select runs
+    // after it has moved on to the gather.
+    bool helper_on = true;
+    uint32_t helper_seq = 0;
     cand_list_dfb.reserve_back(1);
     uint16_t* const cand_list = reinterpret_cast<uint16_t*>(cand_list_dfb.get_write_ptr());
 
@@ -494,7 +502,26 @@ void kernel_main() {
                     DeviceZoneScopedN("SEL-OWNER-SUM");
                     const uint32_t first_word = core_index * owner_words;
                     const uint32_t my_words = std::min(owner_words, kHistWords - first_word);
-                    for (uint32_t c = 0; c < num_active; ++c) {
+                    const uint32_t my_slices = my_words / bins_per_slice;
+                    const uint32_t first_slice = core_index * slices_per_owner;
+                    // The reader takes entries [split, num_active) on its own NoC while this kernel does [0, split).
+                    const bool use_helper = helper_on && num_active >= kHelperMinActive;
+                    const uint32_t split = use_helper ? num_active / 2 : num_active;
+                    if (use_helper) {
+                        helper_mbox[kHelperLive] = live;
+                        helper_mbox[kHelperNumActive] = num_active;
+                        helper_mbox[kHelperSplit] = split;
+                        helper_mbox[kHelperFirstWord] = first_word;
+                        helper_mbox[kHelperMyWords] = my_words;
+                        helper_mbox[kHelperFirstSlice] = first_slice;
+                        helper_mbox[kHelperScatterAddr] = scatter_addr;
+                        helper_mbox[kHelperHistAddr] = hist_addr;
+                        helper_mbox[kHelperChunkWords] = owner_chunk_words;
+                        helper_mbox[kHelperRowSlices] = kRowSlices;
+                        helper_mbox[kHelperCmd] = kHelperCmdSum;
+                        helper_mbox[kHelperSeq] = ++helper_seq;
+                    }
+                    for (uint32_t c = 0; c < split; ++c) {
                         noc.async_read(
                             UnicastEndpoint{},
                             UnicastEndpoint{},
@@ -509,31 +536,36 @@ void kernel_main() {
                     asm volatile("" ::: "memory");
                     // Entry 0 has been read for a slice before the slice's sums overwrite it, and its slice
                     // totals go past owner_words, which no read touches. Slices of rows that are done are
-                    // skipped; the coordinator does not read them.
+                    // skipped; the coordinator does not read them. The reader's partial sums land in entry
+                    // split, which this kernel's half never touches.
                     uint32_t* const scattered = reinterpret_cast<uint32_t*>(scatter_addr);
-                    const uint32_t my_slices = my_words / bins_per_slice;
-                    uint32_t slice = core_index * slices_per_owner;
-                    for (uint32_t s = 0; s < my_slices; ++s, ++slice) {
-                        if (((live >> (slice / kRowSlices)) & 1) == 0) {
+                    for (uint32_t s = 0; s < my_slices; ++s) {
+                        if (((live >> ((first_slice + s) / kRowSlices)) & 1) == 0) {
                             continue;
                         }
-                        uint32_t s0 = 0;
-                        uint32_t s1 = 0;
-                        uint32_t s2 = 0;
-                        uint32_t s3 = 0;
-                        const uint32_t* entry = scattered + s * bins_per_slice;
-                        for (uint32_t c = 0; c < num_active; ++c, entry += owner_chunk_words) {
-                            s0 += entry[0];
-                            s1 += entry[1];
-                            s2 += entry[2];
-                            s3 += entry[3];
+                        sum_slice(
+                            scattered + s * bins_per_slice, owner_chunk_words, split, scattered + s * bins_per_slice);
+                    }
+                    if (use_helper) {
+                        do {
+                            invalidate_l1_cache();
+                        } while (helper_mbox[kHelperDone] != helper_seq);
+                        invalidate_l1_cache();
+                    }
+                    asm volatile("" ::: "memory");
+                    const uint32_t* const helper_part = scattered + split * owner_chunk_words;
+                    for (uint32_t s = 0; s < my_slices; ++s) {
+                        if (((live >> ((first_slice + s) / kRowSlices)) & 1) == 0) {
+                            continue;
                         }
                         uint32_t* sums = scattered + s * bins_per_slice;
-                        sums[0] = s0;
-                        sums[1] = s1;
-                        sums[2] = s2;
-                        sums[3] = s3;
-                        scattered[owner_words + s] = s0 + s1 + s2 + s3;
+                        if (use_helper) {
+                            sums[0] += helper_part[s * bins_per_slice + 0];
+                            sums[1] += helper_part[s * bins_per_slice + 1];
+                            sums[2] += helper_part[s * bins_per_slice + 2];
+                            sums[3] += helper_part[s * bins_per_slice + 3];
+                        }
+                        scattered[owner_words + s] = sums[0] + sums[1] + sums[2] + sums[3];
                     }
                     asm volatile("" ::: "memory");
                     scattered[owner_chunk_words - 1] = scattered[owner_chunk_words - 1];
@@ -671,30 +703,66 @@ void kernel_main() {
                             const uint32_t n = num_local[row];
                             const uint32_t row_bit = 1u << row;
                             uint16_t* __restrict cand_out = cand;
+                            // Most keys fall below the threshold bin, so four are loaded and binned
+                            // together and only a group with a key at or above it takes the slow path,
+                            // which keeps key order for the cand list.
+                            auto take = [&](uint32_t bin, uint32_t i) {
+                                if (bin == threshold_bin) {
+                                    cand_out[kept++] = i;
+                                } else if (bin > threshold_bin) {
+                                    ++above;
+                                    if (marks != nullptr) {
+                                        marks[i] |= row_bit;
+                                    }
+                                }
+                            };
                             for (uint32_t chunk = 0; chunk * 32 < n; ++chunk) {
                                 const uint32_t* __restrict words = base + (chunk * num_queries + row) * 32;
                                 const uint32_t first = chunk * 32;
                                 const uint32_t count = std::min<uint32_t>(32, n - first);
-                                for (uint32_t c = 0; c < count; ++c) {
+                                uint32_t c = 0;
+                                for (; c + 4 <= count; c += 4) {
+                                    uint32_t k0 = words[c + 0];
+                                    uint32_t k1 = words[c + 1];
+                                    uint32_t k2 = words[c + 2];
+                                    uint32_t k3 = words[c + 3];
+                                    if constexpr (transform) {
+                                        k0 = topk_order_key(k0);
+                                        k1 = topk_order_key(k1);
+                                        k2 = topk_order_key(k2);
+                                        k3 = topk_order_key(k3);
+                                    }
+                                    const uint32_t b0 = k0 >> (32 - kHistBits);
+                                    const uint32_t b1 = k1 >> (32 - kHistBits);
+                                    const uint32_t b2 = k2 >> (32 - kHistBits);
+                                    const uint32_t b3 = k3 >> (32 - kHistBits);
+                                    const uint32_t hi01 = b0 > b1 ? b0 : b1;
+                                    const uint32_t hi23 = b2 > b3 ? b2 : b3;
+                                    if ((hi01 > hi23 ? hi01 : hi23) >= threshold_bin) [[unlikely]] {
+                                        take(b0, first + c + 0);
+                                        take(b1, first + c + 1);
+                                        take(b2, first + c + 2);
+                                        take(b3, first + c + 3);
+                                    }
+                                }
+                                for (; c < count; ++c) {
                                     uint32_t key = words[c];
                                     if constexpr (transform) {
                                         key = topk_order_key(key);
                                     }
-                                    const uint32_t bin = key >> (32 - kHistBits);
-                                    if (bin >= threshold_bin) {
-                                        if (bin == threshold_bin) {
-                                            cand_out[kept++] = first + c;
-                                        } else {
-                                            ++above;
-                                            if (marks != nullptr) {
-                                                marks[first + c] |= row_bit;
-                                            }
-                                        }
-                                    }
+                                    take(key >> (32 - kHistBits), first + c);
                                 }
                             }
-                            for (uint32_t b = 0; b < num_hist_bins; ++b) {
-                                row_hist[b] = 0;
+                            static_assert(num_hist_bins % 8 == 0);
+                            for (uint32_t b = 0; b < num_hist_bins; b += 8) {
+                                row_hist[b + 0] = 0;
+                                row_hist[b + 1] = 0;
+                                row_hist[b + 2] = 0;
+                                row_hist[b + 3] = 0;
+                                row_hist[b + 4] = 0;
+                                row_hist[b + 5] = 0;
+                                row_hist[b + 6] = 0;
+                                row_hist[b + 7] = 0;
                             }
                         } else {
                             for (uint32_t t = 0; t < cand_count[row]; ++t) {
@@ -953,6 +1021,9 @@ void kernel_main() {
     }
     SelectResult key_shares[num_queries];
     radix_select(k, num_local_keys, /*ready_base=*/0, local_scores, std::true_type{}, key_shares, key_marks);
+    helper_on = false;
+    helper_mbox[kHelperCmd] = kHelperCmdExit;
+    helper_mbox[kHelperSeq] = ++helper_seq;
 
     // ---- KV gather ----
     blocks_dfb.wait_front(1);

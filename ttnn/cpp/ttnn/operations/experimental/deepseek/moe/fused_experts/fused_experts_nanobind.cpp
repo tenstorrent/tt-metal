@@ -10,6 +10,7 @@
 #include "ttnn-nanobind/bind_function.hpp"
 #include "ttnn/operations/experimental/deepseek/moe/fused_experts/fused_experts.hpp"
 #include "ttnn/operations/experimental/deepseek/moe/fused_experts/persistent_moe_request.hpp"
+#include "ttnn/operations/experimental/deepseek/moe/fused_experts/route_decode.hpp"
 
 namespace ttnn::operations::experimental::deepseek::moe::fused_experts::detail {
 
@@ -216,6 +217,20 @@ void bind_fused_experts(nb::module_& mod) {
                 bfloat16 ROW_MAJOR, L1 WIDTH_SHARDED on the partials' cores in their order (hc <= 4).
             post: [1, 1, hc, 1] bfloat16 TILE, interleaved.
             comb: [1, 1, hc, hc] bfloat16 TILE, interleaved.
+            routing: Optional; the row's routing, computed by the requester: one interleaved ROW_MAJOR page
+                whose first 24 bytes are the top-k (<= 6) expert ids as uint16, best first, each with bit 15
+                set, then their bfloat16 router scores (unbiased: they become the weights). The persistent op
+                then takes these instead of running its own router on the row. One-row ops only.
+            route_gate_next: Optional, with ``route_gate_cache``: the next layer's router gate ([D, E] TILE in
+                DRAM), which the request copies into ``route_gate_cache`` -- route_decode's L1 gate -- on that
+                cache's cores while it waits for the MoE, so the next layer's route_decode finds it in place.
+            route_gate_cache: The L1 gate cache (route_decode's L1 gate layout).
+            route_gate: Optional, with ``route_bias`` and ``route_top_k``: the router fused into the request --
+                the sending chip routes the row itself (route_decode's math, on its spare cores, with this L1
+                gate in route_decode's L1 layout) while it reads the row, and puts the routing in the page
+                header. Exclusive with ``routing``.
+            route_bias: The ranking bias, [1, 1, 1, E] bfloat16 ROW_MAJOR, one interleaved page.
+            route_top_k: Experts per row (at most 6).
 
         Returns:
             ttnn.Tensor: the reduced row, in the input's spec, or with ``streams`` the new streams, in the
@@ -229,7 +244,42 @@ void bind_fused_experts(nb::module_& mod) {
         nb::arg("partials"),
         nb::arg("streams") = std::nullopt,
         nb::arg("post") = std::nullopt,
-        nb::arg("comb") = std::nullopt);
+        nb::arg("comb") = std::nullopt,
+        nb::arg("routing") = std::nullopt,
+        nb::arg("route_gate_next") = std::nullopt,
+        nb::arg("route_gate_cache") = std::nullopt,
+        nb::arg("route_gate") = std::nullopt,
+        nb::arg("route_bias") = std::nullopt,
+        nb::arg("route_top_k") = 0);
+
+    ttnn::bind_function<"route_decode", "ttnn.experimental.deepseek.moe.">(
+        mod,
+        R"doc(
+        The persistent MoE's router for one decode row, on the requester's chips.
+
+        The top ``top_k`` experts of the row by ``sqrt(softplus(input @ gate)) + bias``, best first, with their
+        unbiased scores -- the persistent ``fused_experts`` op's own router math and precision (a LoFi matmul in
+        bf16, the scores in bf16) -- as the routing page ``persistent_moe_request(routing=...)`` carries: a
+        [1, 1, 1, 16] uint16 ROW_MAJOR tensor, the ids with bit 15 set, then the scores' bfloat16 bits.
+
+        Args:
+            input: The row, [1, 1, 1, D] bfloat16 ROW_MAJOR, one interleaved page.
+            gate: The router weight, [D, E] TILE (any memory layout): 8 K-parts of every 32-expert column run on
+                their own cores (an E / 32 x 10 grid).
+            bias: The ranking bias, [1, 1, 1, E] bfloat16 ROW_MAJOR, one interleaved page.
+            top_k: Experts per row, at most 6.
+            output: Optional preallocated output (traces reuse its page).
+
+        Returns:
+            ttnn.Tensor: the routing page.
+        )doc",
+        &ttnn::experimental::deepseek::moe::route_decode,
+        nb::arg("input"),
+        nb::kw_only(),
+        nb::arg("gate"),
+        nb::arg("bias"),
+        nb::arg("top_k"),
+        nb::arg("output") = std::nullopt);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::moe::fused_experts::detail

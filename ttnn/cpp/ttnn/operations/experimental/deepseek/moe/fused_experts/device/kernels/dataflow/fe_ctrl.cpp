@@ -227,6 +227,16 @@ void kernel_main() {
                 // The grid's header takes this request's rows: the layer's row may have routed a later request since
                 // (and the grid's kernels pick the CBs' one-row aliases by it, FE_NATIVE_ONE_ROW).
                 headers[layer * kFeHdrWords + kFeHdrRows] = rows_word;
+#if defined(FE_SHARED_PREFETCH)
+                // The next table row's shared expert, for the grid's prefetch (persistent.h kFeHdrNextSharedGateUp).
+                {
+                    const uint32_t next = layer + 1u < num_layers ? layer + 1u : 0u;
+                    headers[layer * kFeHdrWords + kFeHdrNextSharedGateUp] =
+                        headers[next * kFeHdrWords + kFeHdrSharedGateUp];
+                    headers[layer * kFeHdrWords + kFeHdrNextSharedDown] =
+                        headers[next * kFeHdrWords + kFeHdrSharedDown];
+                }
+#endif
                 fe_store_fence();
                 for (uint32_t s = 0; s < num_senders; ++s) {
                     noc_async_write(
@@ -275,6 +285,12 @@ void kernel_main() {
                     headers[layer * kFeHdrWords + kFeHdrRequester] = k;
                     headers[layer * kFeHdrWords + kFeHdrRows] =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[kFeHdrRows];
+#if FE_GROUP_EXPERTS == 1
+                    // The request's routing, if its requester computed it (persistent.h kFeHdrRouting); zeros if not.
+                    for (uint32_t w = kFeHdrRouting; w < kFeHdrRouting + kFeHdrRoutingWords; ++w) {
+                        headers[layer * kFeHdrWords + w] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[w];
+                    }
+#endif
                     fe_store_fence();
                     const uint32_t entry = merge_ring_addr + (r % kFeSourceRing) * kHdrBytes;
                     noc_async_write(hdr_l1, get_noc_addr(merge_x, merge_y, entry), kHdrBytes);
