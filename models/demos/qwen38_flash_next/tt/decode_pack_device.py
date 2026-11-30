@@ -71,6 +71,14 @@ class PackLayout:
             (floats if name in FLOAT_FIELDS else ints)[off : off + w] = 1.0
         return ints[None, None, None], floats[None, None, None]
 
+    @functools.lru_cache(maxsize=None)  # noqa: B019 - a frozen layout: one row per layout
+    def bits_scale(self):
+        """fp32 [1, 1, 1, width]: what build_pack_lean multiplies the pack's values by before the int32 typecast: 1 on
+        the integer fields' columns, FLOAT_ONE_BITS on the float fields' (their 0 / 1 become the bit patterns of 0.0 /
+        1.0), 0 on the pad columns."""
+        ints, floats = self.column_masks()
+        return ints + floats * float(FLOAT_ONE_BITS)
+
 
 def state_rows(positions, active):
     """Host: positions int [rows, cols] (any value where not active), active bool [rows, cols] -> fp32 [rows, cols,
@@ -98,9 +106,93 @@ def state_row_ints(state):
 
 def build_pack(ops, state, layout):
     """state: R state rows [1, 1, R, STATE_WIDTH] fp32 (ops' tensor; R input sets of one chip) -> their pack rows
-    [1, 1, R, layout.width] as 32-bit values. Every field's fp32 values side by side in one row (concat), then one
-    conversion: integer columns through an exact int32 typecast, float columns bitcast, OR-ed (each is +0 on the other's
-    columns and on the pad columns: column masks). Every op here is exact on fp32 integers below 2^24."""
+    [1, 1, R, layout.width] as 32-bit values: build_pack_lean, or build_pack_reference when ops.lean is False."""
+    lean = getattr(ops, "lean", True)
+    return (build_pack_lean if lean else build_pack_reference)(ops, state, layout)
+
+
+# fp32 1.0's bit pattern, 0x3F800000 = 127 * 2^23: an integer that fp32 holds exactly (8 significant bits), so a float
+# field's 0 / 1 times it is exact and an fp32 -> int32 typecast of it gives the bit pattern of the field's value.
+FLOAT_ONE_BITS = 0x3F800000
+
+
+def build_pack_lean(ops, state, layout):
+    """The same pack rows as build_pack_reference (bit for bit) in fewer device ops (TEN-152: 46 instead of 64 for the
+    Qwen3.8-Flash-Next pack; every op on a few tiles costs about the same, ~6-7 us, so the count is the cost):
+    - a field's last add / subtract of a constant takes a constant row of the field's width instead of a scalar
+      (ttnn broadcasts [R, 1] against [1, w]), so it broadcasts the field for free: no multiply by a ones row (2 of
+      the 10 scalar fields still need one: rope_pos / qsa.query share it, and qsa.hold);
+    - shared intermediates: n * r (store_index, tail), and tail's (j + n r) + 1 = arange(1) + n r compared with p + 1;
+    - store_index = n * completes - 1 (a taken input that completes a block has q + 1 = n);
+    - one conversion: v * scale (1 on the integer columns, FLOAT_ONE_BITS on the float columns, whose values are 0 / 1,
+      0 on the pad columns), an exact int32 typecast and a bitcast (4 ops instead of 9; an fp32 -> int32 typecast is
+      exact for every integer below 2^31 that fp32 holds, and -0.0 gives 0: no relu, no OR).
+    Every op is exact on fp32 integers below 2^24 (and on FLOAT_ONE_BITS)."""
+    r = float(layout.ratio)
+    pos = ops.cols(state, POS, POS + 1)
+    a = ops.cols(state, TAKES, TAKES + 1)
+    p = ops.mul(pos, a)  # 0 where the chip takes no input
+    memo = {}
+
+    def once(key, make):
+        if key not in memo:
+            memo[key] = make()
+        return memo[key]
+
+    p1 = lambda: once("p1", lambda: ops.add_s(p, 1.0))  # noqa: E731
+    q = lambda: once("q", lambda: ops.floor(ops.mul_s(p, 1.0 / r)))  # noqa: E731  p // r (r a power of two)
+    n = lambda: once("n", lambda: ops.floor(ops.mul_s(p1(), 1.0 / r)))  # noqa: E731  complete blocks seen
+    nr = lambda: once("nr", lambda: ops.mul_s(n(), r))  # noqa: E731
+    sparse = lambda: once("sparse", lambda: ops.mul(a, ops.gt_s(n(), float(layout.block_topk))))  # noqa: E731
+
+    def p_wide(wa):  # p over wa columns (rope_pos and qsa.query: one tensor for both)
+        return once(("p", wa), lambda: ops.mul(p, ops.ones(wa)))
+
+    def value(name, wa):
+        if name == "rows":  # the KV row: p where the chip takes the input, else SKIP (-1)
+            return ops.sub(ops.mul(p1(), a), ops.ones(wa))
+        if name in ("rope_pos", "qsa.query"):
+            return p_wide(wa)
+        if name == "flags":  # the row's users that take the step, fp32 0 / 1
+            return ops.cols(state, FLAGS_AT, FLAGS_AT + wa)
+        if name == "qsa.keep":  # 0 at a block start of a taken input, else 1
+            at_start = ops.eq_s(ops.sub(p, ops.mul_s(q(), r)), 0.0)
+            return ops.sub(ops.ones(wa), ops.mul(a, at_start))
+        if name == "qsa.hold":
+            return ops.mul(a, ops.ones(wa))
+        if name == "qsa.store_index":  # the block a taken input completes (q + 1 = n there), else -1
+            completes = ops.mul(a, ops.eq_s(ops.sub(p1(), nr()), 0.0))
+            return ops.sub(ops.mul(n(), completes), ops.ones(wa))
+        if name == "qsa.dense":  # j where j <= own (own = p below dense_rows, else 0), else SENTINEL (-1)
+            own = ops.mul(p, ops.lt_s(p, float(layout.dense_rows)))
+            return ops.sub_s(ops.mul(ops.arange(wa, 1.0), ops.le(ops.arange(wa), own)), 1.0)
+        if name == "qsa.tail":  # the partial block's tokens t = (p + 1) // r * r + j up to p, else SENTINEL
+            tok1 = ops.add(ops.arange(wa, 1.0), nr())  # t + 1
+            return ops.sub_s(ops.mul(tok1, ops.le(tok1, p1())), 1.0)  # t <= p as t + 1 <= p + 1
+        if name == "qsa.mask":  # sparse rows where a taken input sees more than block_topk blocks: -1 = SENTINEL
+            return ops.sub(ops.row(0.0, wa), sparse())
+        if name == "qsa.inv":
+            return ops.sub(sparse(), ops.ones(wa))
+        if name == "qsa.q_pos":
+            return ops.add(p, ops.row(float(layout.rope_offset), wa))
+        if name == "qsa.store_pos":
+            return ops.add(ops.relu(ops.add_s(p, 1.0 - r)), ops.row(float(layout.rope_offset), wa))
+        raise KeyError(f"no device formula for pack field {name}")
+
+    parts = []
+    for name, _, width in layout.fields:
+        wa = layout.aligned(width)
+        v = value(name, wa)
+        assert ops.width(v) == wa, f"pack field {name}: {ops.width(v)} columns, {wa} expected"
+        parts.append(v)
+    return ops.scaled_bits(ops.concat(parts), ops.const(layout.bits_scale()))
+
+
+def build_pack_reference(ops, state, layout):
+    """build_pack before TEN-152 (QWEN38_PACK_BUILD_LEAN=0), kept as the reference the lean build is tested against:
+    each field's formula on its own scalars, broadcast over the field's columns by a multiply with a ones row, and the
+    float columns bitcast and OR-ed with the integer columns' int32 typecast (9 ops). 64 device ops for the
+    Qwen3.8-Flash-Next pack (tests/test_decode_pack_device.py counts them)."""
     r = float(layout.ratio)
     pos = ops.cols(state, POS, POS + 1)
     a = ops.cols(state, TAKES, TAKES + 1)
@@ -159,7 +251,10 @@ def build_pack(ops, state, layout):
 
 
 class TorchOps:
-    """build_pack's ops on torch fp32 [1, 1, R, w] tensors (the host emulation: the device's results, op for op)."""
+    """build_pack's ops on torch fp32 [1, 1, R, w] tensors (the host emulation: the device's results, op for op).
+    lean: build_pack runs build_pack_lean (else build_pack_reference)."""
+
+    lean = True
 
     @staticmethod
     def cols(t, a, b):
@@ -172,6 +267,10 @@ class TorchOps:
     @staticmethod
     def ones(w):
         return torch.ones(1, 1, 1, w)
+
+    @staticmethod
+    def row(value, w):
+        return torch.full((1, 1, 1, w), float(value))
 
     @staticmethod
     def const(t):
@@ -209,6 +308,16 @@ class TorchOps:
         f = torch.relu(v) * float_cols + 0.0  # + 0.0: -0.0 -> +0.0 (IEEE), no sign bit on the other columns
         return i.to(torch.int64).to(torch.int32) | f.contiguous().view(torch.int32)
 
+    @staticmethod
+    def scaled_bits(v, scale):
+        """build_pack_lean's conversion: v * scale (layout.bits_scale), then the int32 typecast (exact: integers below
+        2^31 that fp32 holds; -0.0 -> 0). The float columns must hold 0 / 1 only."""
+        floats = scale == float(FLOAT_ONE_BITS)
+        assert bool(((v == 0) | (v == 1))[floats.expand_as(v)].all()), "a float pack field outside 0 / 1"
+        i = v * scale
+        assert torch.equal(i, i.round()), "a non-integer in an integer field"
+        return i.to(torch.int64).to(torch.int32)
+
 
 def emulate(state, layout):
     """Host: state fp32 [rows, cols, STATE_WIDTH] -> int32 [rows, cols, 1, layout.width], the rows the device builds
@@ -223,10 +332,11 @@ class TtnnOps:
     goes into owned (free_owned after the result is copied out); the constants (column indices, ones, column masks)
     are made once by prepare and kept. Device ops only after prepare: a trace captures build_pack."""
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, lean=True):
         import ttnn
 
         self.ttnn, self.mesh = ttnn, mesh
+        self.lean = lean  # build_pack_lean (QWEN38_PACK_BUILD_LEAN), else build_pack_reference
         self.owned = []
         self._consts = {}
 
@@ -253,8 +363,13 @@ class TtnnOps:
             if name in ("qsa.dense", "qsa.tail"):
                 self.arange(wa)
                 self.arange(wa, 1.0)
+            if name == "qsa.mask":
+                self.row(0.0, wa)
+            if name in ("qsa.q_pos", "qsa.store_pos"):
+                self.row(float(layout.rope_offset), wa)
         for mask in layout.column_masks():
             self.const(mask)
+        self.const(layout.bits_scale())
 
     def _put(self, key, host):
         ttnn = self.ttnn
@@ -274,6 +389,9 @@ class TtnnOps:
 
     def ones(self, w):
         return self._put(("ones", w), TorchOps.ones(w))
+
+    def row(self, value, w):
+        return self._put(("row", w, float(value)), TorchOps.row(value, w))
 
     def const(self, host):
         return self._put(("const", tuple(host.shape), hash(host.numpy().tobytes())), host)
@@ -340,6 +458,12 @@ class TtnnOps:
             ttnn.bitwise_or(self._own(ttnn.bitcast(i, ttnn.uint32)), self._own(ttnn.bitcast(f, ttnn.uint32)))
         )
         return self._own(ttnn.to_layout(joined, ttnn.ROW_MAJOR_LAYOUT))
+
+    def scaled_bits(self, v, scale):
+        """As TorchOps.scaled_bits, on device: multiply, int32 typecast (exact), uint32 bitcast, ROW_MAJOR."""
+        ttnn = self.ttnn
+        i = self._own(ttnn.typecast(self.mul(v, scale), ttnn.int32))
+        return self._own(ttnn.to_layout(self._own(ttnn.bitcast(i, ttnn.uint32)), ttnn.ROW_MAJOR_LAYOUT))
 
 
 def build_pack_device(ops, state_rm, layout, packed):

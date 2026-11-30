@@ -20,9 +20,21 @@ its device time at ~3.6-4.1 ms (phase99 CHAIN_DEPTH.md). This test measures the 
   greedy     per-chip candidates (_greedy_device: untilize, argmax, gather)
   merge      the row merge of the candidates (_resolve_greedy_device: 2 all_gathers, argmax, gather, casts)
   tail       the chain state's shift (_advance_chain_state), the select switch, the ids fed back, the drafts stack push
+             (with the chain prologue: the packs' shift, the ids fed back, the push)
   depth      the whole depth (mtp_chain_device(feedback=True, device_positions=True)), with a copy restoring the chain
-             state first (each replay then builds the same depth's pack, not a shifted zero row)
+             state first (each replay then builds the same depth's pack, not a shifted zero row; with the chain
+             prologue: the packs)
   restore    that restoring copy alone (subtracted from depth)
+
+TEN-152 parts (the switches are the model's, from the environment: QWEN38_PACK_BUILD_LEAN, QWEN38_CHAIN_PROLOGUE,
+QWEN38_CHAIN_SHARD_ARGMAX, QWEN38_MTP_FC_CONFIG; run the test with them off, then on):
+  pack.reference / pack.lean   the per-depth pack build with each builder (pack: the model's)
+  prologue   the chain prologue (chain_prologue_device: every depth's pack + depth 2's select), once per chain
+  shard_argmax   the greedy ids by tt/shard_argmax.py (in place of greedy + merge), timed when its switch is on; its
+             ids are compared with the merge's (CHAIN_COST shard_argmax_ids_equal=...)
+  fc_embedding.1d, fc_hidden.1d   the fuse matmuls on DECODE_CONFIGS["mtp_fc"], always timed; their outputs are
+             compared bitwise with the default program's (CHAIN_COST fc_bitwise ...): the gate for QWEN38_MTP_FC_CONFIG
+The summary also gives the chain per k = 3 step: prologue (if on) + CHAIN_DEPTHS x depth.
 
 Each part is captured in its own trace after one eager warm-up call (no program compiles during a capture) and replayed
 back to back; state tensors (KV cache, block sum, chain residual, token ids) are overwritten in place: the timing is
@@ -55,8 +67,16 @@ from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 CHAIN_K = 3  # e2e48_scan's widest k: drafts 2 and 3 chained
 CHAIN_DEPTHS = CHAIN_K - 1
 E2E_MS_PER_DEPTH = 4.40  # 48 layers, k = 3 minus k = 2 chain_wait_read_ms (out/hw_20261127-003947 e2e48_scan.json)
-# The parts that make up one depth (mtp_chain_device in order); the others are inside one of these.
+# The parts that make up one depth (mtp_chain_device in order); the others are inside one of these. With the chain
+# prologue a depth has no pack build and no select; with the shard argmax its greedy + merge are one part.
 DEPTH_PARTS = ("pack", "unpack", "select", "fuse", "layer", "mixer", "lm_head", "greedy", "merge", "tail")
+
+
+def depth_parts(prologue, shard_argmax):
+    parts = [p for p in DEPTH_PARTS if not (prologue and p in ("pack", "select"))]
+    if shard_argmax:
+        parts = [p for p in parts if p not in ("greedy", "merge")] + ["shard_argmax"]
+    return tuple(parts)
 
 
 def time_host(mesh, fn, reps=REPLAYS):
@@ -104,7 +124,8 @@ def _free_chain(model):
     for t in model.mtp_depth_ids:
         ttnn.deallocate(t)
     model.mtp_depth_ids = []
-    for name in ("mtp_chain_state", "_chain_state_zero", "mtp_drafts_stack", "mtp_chain_residual"):
+    names = ("mtp_chain_state", "_chain_state_zero", "mtp_drafts_stack", "mtp_chain_residual", "mtp_chain_packs")
+    for name in names + ("_chain_pack_zero",):
         if getattr(model, name, None) is not None:
             ttnn.deallocate(getattr(model, name))
             setattr(model, name, None)
@@ -122,12 +143,19 @@ def test_mtp_chain_depth_costs(mesh_device, n_layers):
     """Traced device time of each part of one chain depth (k = 3, depth 2) vs the whole depth; only the head is timed,
     so a few main layers suffice (their residual feeds the head's first pair: MoE routing can differ from 48 layers',
     the programs do not)."""
-    from models.demos.qwen38_flash_next.tt.decode_pack_device import build_pack_device
+    from models.demos.qwen38_flash_next.tt.decode_pack_device import TtnnOps, build_pack_device
+    from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
     from models.demos.qwen38_flash_next.tt.model import COMPUTE_EXACT
     from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs
 
     model, _gen, first = _real_checkpoint_with_mtp(mesh_device, n_layers, CHAIN_K)
     assert model.spec_device_feedback, "the chain's device feedback (and its token ids tensor) is off"
+    prologue, shard_argmax = model.chain_prologue, model.chain_shard_argmax
+    print(
+        f"CHAIN_COST switches pack_build_lean={int(model.pack_build_lean)} chain_prologue={int(prologue)} "
+        f"chain_shard_argmax={int(shard_argmax)} mtp_fc_config={int(model.mtp_fc_config)}",
+        flush=True,
+    )
     mtp, chain = model.mtp, model.mtp_chains[CHAIN_K]
     rows, cols = model.rows, model.cols
     active = model.slots.live.clone()
@@ -152,17 +180,28 @@ def test_mtp_chain_depth_costs(mesh_device, n_layers):
     saved_state = ttnn.clone(model.mtp_chain_state)
     owned.append(saved_state)
     ms = {}
+    builders = {}
     try:
         state = model.mtp_chain_state
 
-        def pack():
+        def pack(ops=None):
             row = ttnn.slice(state, (0, 0, 0, 0), (1, 1, 1, state.shape[-1]))
-            build_pack_device(model.pack_ops(), row, model.pack_layout(), inputs.packed)
+            build_pack_device(ops or model.pack_ops(), row, model.pack_layout(), inputs.packed)
             if row.buffer_address() != state.buffer_address():
                 ttnn.deallocate(row)
             return []
 
         ms["pack"] = time_traced(mesh_device, pack)
+        for lean in (False, True):  # both builders on the same row, their constants made before any capture
+            builders[lean] = TtnnOps(mesh_device, lean=lean)
+            builders[lean].prepare(model.pack_layout())
+            ms[f"pack.{'lean' if lean else 'reference'}"] = time_traced(mesh_device, lambda o=builders[lean]: pack(o))
+
+        if prologue:  # every depth's pack and depth 2's select, once per chain; then the packs the depths read
+            ms["prologue"] = time_traced(mesh_device, lambda: model.chain_prologue_device(chain) or [])
+            model.chain_prologue_device(chain)
+            saved_packs = ttnn.clone(model.mtp_chain_packs)
+            owned.append(saved_packs)
 
         def unpack():
             made = []
@@ -198,7 +237,26 @@ def test_mtp_chain_depth_costs(mesh_device, n_layers):
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
             )
             owned.append(fc_in[name])
-            ms[name] = time_traced(mesh_device, lambda name=name: [ttnn.linear(fc_in[name], getattr(mtp, name))])
+            w = getattr(mtp, name)
+            config = call_program_config(True, "mtp_fc", fc_in[name], w, mtp.grid)
+            assert config is not None, f"{name}: no mtp_fc config at {n} rows"
+
+            def fc(name=name, w=w, config=None):
+                return [ttnn.linear(fc_in[name], w, program_config=config, compute_kernel_config=mtp.fuse_compute)]
+
+            ms[name] = time_traced(mesh_device, fc)
+            ms[f"{name}.1d"] = time_traced(mesh_device, lambda fc=fc, config=config: fc(config=config))
+            default_out, config_out = fc()[0], fc(config=config)[0]
+            a, b = ttnn.to_torch(ttnn.get_device_tensors(default_out)[0]), ttnn.to_torch(
+                ttnn.get_device_tensors(config_out)[0]
+            )
+            print(
+                f"CHAIN_COST fc_bitwise {name}={torch.equal(a.view(torch.int16), b.view(torch.int16))} "
+                f"max_abs_diff={float((a.float() - b.float()).abs().max()):.3e}",
+                flush=True,
+            )
+            ttnn.deallocate(default_out)
+            ttnn.deallocate(config_out)
 
         layer = mtp.layer
         ms["layer"] = time_traced(mesh_device, lambda: [layer.forward(fused, mode=step.mode, slots=step)])
@@ -232,9 +290,20 @@ def test_mtp_chain_depth_costs(mesh_device, n_layers):
         ids = model._resolve_greedy_device(idx, val)
         owned.append(ids)
 
+        if shard_argmax:
+            ms["shard_argmax"] = time_traced(mesh_device, lambda: [model.shard_argmax_ids(logits)])
+            fast = model.shard_argmax_ids(logits)
+            same = torch.equal(model._row_ids_host(fast), model._row_ids_host(ids))
+            ttnn.deallocate(fast)
+            print(f"CHAIN_COST shard_argmax_ids_equal={same}", flush=True)
+            assert same, "the shard argmax's ids differ from the device merge's"
+
         def tail():  # mtp_chain_device after the greedy candidates, with device positions and feedback
-            model._advance_chain_state()
-            ttnn.copy(chain.select_residual, chain.select)
+            if prologue:
+                model._advance_chain_packs()
+            else:
+                model._advance_chain_state()
+                ttnn.copy(chain.select_residual, chain.select)
             ttnn.copy(ids, inputs.token_ids.tensor)
             model._push_drafts(ids)
             return []
@@ -242,14 +311,18 @@ def test_mtp_chain_depth_costs(mesh_device, n_layers):
         ms["tail"] = time_traced(mesh_device, tail)
 
         def restore():
-            ttnn.copy(saved_state, state)
+            if prologue:
+                ttnn.copy(saved_packs, model.mtp_chain_packs)
+            else:
+                ttnn.copy(saved_state, state)
             return []
 
         ms["restore"] = time_traced(mesh_device, restore)
 
         def depth():
             restore()
-            return list(model.mtp_chain_device(inputs, chain, feedback=True, device_positions=True))
+            outs = model.mtp_chain_device(inputs, chain, feedback=True, device_positions=True)
+            return [t for t in outs if t is not None]  # idx / val are None with the shard argmax
 
         ms["depth"] = time_traced(mesh_device, depth)
         inputs.token_ids.invalidate()  # the replays wrote their ids
@@ -264,6 +337,8 @@ def test_mtp_chain_depth_costs(mesh_device, n_layers):
         for t in owned:
             ttnn.deallocate(t)
         inputs.free()
+        for ops in builders.values():
+            ops.free()
         _free_chain(model)
 
     for name, v in ms.items():
@@ -272,11 +347,13 @@ def test_mtp_chain_depth_costs(mesh_device, n_layers):
     print(f"CHAIN_COST part=layer.hc_rest ms={hc_rest:.4f} [layer - attention - moe]", flush=True)
     print(f"CHAIN_COST part=read_stack ms={read_stack:.4f} [host wall, {CHAIN_DEPTHS} depths, one read]", flush=True)
     print(f"CHAIN_COST part=read_ids ms={read_ids:.4f} [host wall, one depth]", flush=True)
-    parts = sum(ms[p] for p in DEPTH_PARTS)
+    parts = sum(ms[p] for p in depth_parts(prologue, shard_argmax))
     whole = ms["depth"] - ms["restore"]
+    chain_ms = ms.get("prologue", 0.0) + CHAIN_DEPTHS * whole
     print(
         f"CHAIN_COST summary n_layers={n_layers} k={CHAIN_K}: sum of parts {parts:.3f} ms vs whole depth {whole:.3f} ms "
-        f"(gap {whole - parts:+.3f}: between ops) [traced]; host read stack {read_stack:.3f} / one depth "
+        f"(gap {whole - parts:+.3f}: between ops) [traced]; chain per step {chain_ms:.3f} ms (prologue "
+        f"{ms.get('prologue', 0.0):.3f} + {CHAIN_DEPTHS} depths); host read stack {read_stack:.3f} / one depth "
         f"{read_ids:.3f} ms; e2e per depth {E2E_MS_PER_DEPTH:.2f} ms (48 layers, wall)",
         flush=True,
     )

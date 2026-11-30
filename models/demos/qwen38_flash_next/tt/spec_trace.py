@@ -96,6 +96,10 @@ class SlotVerifyTrace:
         self.picks_on_device = model.spec_device_feedback
         self.chain_token_ids = DecodeTokenIds() if self.chain_on_device else None
         self.device_chain = DeviceChain(self) if self.chain_on_device else None
+        # The chain prologue (model.chain_prologue_device: every depth's pack, depth 2's residual), captured once with
+        # the first chain traces and replayed before each chain's depths (model.chain_prologue, fixed with the traces).
+        self.chain_prologue = self.chain_on_device and getattr(model, "chain_prologue", False)
+        self.chain_prologue_trace = None
         self._pending = None
         self._compiled = {}  # QSA width -> its input sets, compiled but not captured yet
         model.prepare_gdn_scan(k)  # before any capture: the traces read the prefix slots where they are
@@ -353,6 +357,7 @@ class SlotVerifyTrace:
         t0 = time.perf_counter()
         model.settle_mtp_block_sum()
         chain.save_block_sum()
+        self.replay_chain_prologue()  # the accept wrote the chain state and the select
         self.chain_token_ids.replayed()  # the accept wrote the first tokens; each depth writes its drafts
         depths = [d for d, _ in plan]
         for _, width in plan:
@@ -362,6 +367,13 @@ class SlotVerifyTrace:
             self.chain_token_ids.replayed()
         chain.restore_block_sum()
         self._chain_pending = (depths, t0, time.perf_counter())
+
+    def replay_chain_prologue(self):
+        """With chain_prologue: the prologue's replay on DECODE_CQ (after the writes of the chain state and the select,
+        before the first depth); nothing without it."""
+        if self.chain_prologue:
+            assert self.chain_prologue_trace is not None, "the chain prologue was not captured"
+            ttnn.execute_trace(self.model.mesh, self.chain_prologue_trace, cq_id=DECODE_CQ, blocking=False)
 
     def _collect_chain(self, first, active, limits):
         """The chain verify() enqueued: one wait, one read of every depth's drafts -> drafts int64 [rows, cols, k] as
@@ -512,6 +524,8 @@ class SlotVerifyTrace:
         )
         chain.write_select(torch.zeros(model.rows, model.cols, dtype=torch.long) + (self.k + 1) * model.cols)
         chain.save_block_sum()
+        if self.chain_prologue:  # its programs (the select is the residual's: the residual stays as it is)
+            model.chain_prologue_device(chain)
         outputs = model.mtp_chain_device(
             chain_inputs, chain, feedback=self.chain_on_device, device_positions=self.chain_on_device
         )
@@ -521,7 +535,8 @@ class SlotVerifyTrace:
             self.chain_token_ids.invalidate()  # the device wrote its ids
         ttnn.synchronize_device(model.mesh)
         for t in outputs:
-            ttnn.deallocate(t)
+            if t is not None:  # idx / val are None with the shard argmax (model.chain_shard_argmax)
+                ttnn.deallocate(t)
 
     def _compile_accept(self, inputs):
         """One untraced accept on these (idle) inputs with zero picks / drafts: its programs. Every slot is inactive,
@@ -610,6 +625,12 @@ class SlotVerifyTrace:
             model.gdn_selection.capture_trace()
         if self.chain is not None:  # the MTP head's block-sum settle before each chain (model.settle_mtp_block_sum)
             model.capture_mtp_settle()
+        if self.chain_prologue and self.chain_prologue_trace is None:  # compiled with the chain (_compile_chain)
+            self.chain_prologue_trace = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+            try:
+                model.chain_prologue_device(self.chain)
+            finally:
+                ttnn.end_trace_capture(model.mesh, self.chain_prologue_trace, cq_id=DECODE_CQ)
         return widths
 
     def _capture_one(self, width, inputs):
@@ -780,7 +801,8 @@ class SlotVerifyTrace:
             *(entry.get("chain_outputs") or ()),
         )
         for t in (*outputs, *(entry.get("owned") or ()), *(entry.get("accept_temps") or ())):
-            ttnn.deallocate(t)
+            if t is not None:  # a chain's idx / val with the shard argmax
+                ttnn.deallocate(t)
         for name in ("h", "mtp_ids"):
             if entry.get(name) is not None:
                 ttnn.deallocate(entry[name])
@@ -836,13 +858,22 @@ class SlotVerifyTrace:
             self.model.gdn_selection.release_trace()
         if not self.model.verify_traces:
             self.model.release_mtp_settle()
+        if self.chain_prologue_trace is not None:
+            ttnn.release_trace(self.model.mesh, self.chain_prologue_trace)
+            self.chain_prologue_trace = None
         if self.chain_token_ids is not None:
             self.chain_token_ids.free()
         if not self.model.verify_traces:  # the last user of the per-depth draft slots and the chain state
             for t in self.model.mtp_depth_ids:
                 ttnn.deallocate(t)
             self.model.mtp_depth_ids = []
-            for name in ("mtp_chain_state", "_chain_state_zero", "mtp_drafts_stack"):
+            for name in (
+                "mtp_chain_state",
+                "_chain_state_zero",
+                "mtp_drafts_stack",
+                "mtp_chain_packs",
+                "_chain_pack_zero",
+            ):
                 if getattr(self.model, name, None) is not None:
                     ttnn.deallocate(getattr(self.model, name))
                     setattr(self.model, name, None)
@@ -877,6 +908,9 @@ class DeviceChain:
         trace = self.trace
         self._t0 = time.perf_counter()
         trace.model.feed_token_ids(first, trace.chain_token_ids, active)
+        prologue = getattr(trace, "replay_chain_prologue", None)  # (test fakes of the trace have none)
+        if prologue is not None:
+            prologue()  # mtp_chain_drafts wrote the chain state and the select before start
         self.enqueued = []
 
     def enqueue(self, chain, depth, takes, positions):

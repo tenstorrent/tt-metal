@@ -10,7 +10,14 @@ import pytest
 import torch
 
 from models.demos.qwen38_flash_next.tests.test_decode_pack import _indexer
-from models.demos.qwen38_flash_next.tt.decode_pack_device import PackLayout, emulate, state_rows
+from models.demos.qwen38_flash_next.tt.decode_pack_device import (
+    STATE_WIDTH,
+    PackLayout,
+    TorchOps,
+    build_pack,
+    emulate,
+    state_rows,
+)
 from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.slots import SlotTable
 
@@ -89,3 +96,112 @@ def test_state_rows_go_to_the_device_as_integers(expect_error):
     with expect_error(AssertionError, "non-integer"):
         state_row_ints(torch.tensor([[0.5]]))
     assert "qsa.query" not in FLOAT_FIELDS  # an integer field: typecast on the device, not bitcast
+
+
+# ------------------------------------------------------------------ TEN-152: the lean build against the reference
+class _ReferenceOps(TorchOps):
+    lean = False
+
+
+def _random_states(seed, rows, cols, top=6000):
+    g = torch.Generator().manual_seed(seed)
+    positions = torch.randint(0, top, (rows, cols), generator=g)
+    active = torch.rand(rows, cols, generator=g) > 0.3
+    return state_rows(positions, active)
+
+
+@pytest.mark.parametrize("rope_offset", [0, 4096])
+@pytest.mark.parametrize("indexer", [True, False])
+def test_the_lean_build_equals_the_reference_build_bit_for_bit(rope_offset, indexer):
+    """build_pack_lean (QWEN38_PACK_BUILD_LEAN, on) against build_pack_reference (the build before TEN-152) on the
+    edge positions, held users and random states, several input sets per call (the verify and chain stacks)."""
+    layout = PackLayout.of(_model(rope_offset, indexer=indexer))
+    edges = torch.tensor(EDGES + [5] * (-len(EDGES) % COLS)).reshape(-1, COLS)
+    cases = [state_rows(edges, torch.ones_like(edges, dtype=torch.bool)), state_rows(edges, edges % 3 == 0)]
+    cases += [_random_states(seed, 3, COLS, top=1 << 20 if seed % 2 else 6000) for seed in range(12)]
+    for state in cases:
+        stacked = state.reshape(1, 1, -1, STATE_WIDTH)
+        lean = build_pack(TorchOps, stacked, layout)
+        reference = build_pack(_ReferenceOps, stacked, layout)
+        assert lean.dtype == reference.dtype == torch.int32
+        bad = (lean != reference).nonzero()
+        assert not len(bad), f"{len(bad)} values differ, first at {bad[0].tolist()}"
+
+
+def test_the_lean_conversion_refuses_a_float_field_outside_0_1(expect_error):
+    layout = PackLayout.of(_model(0))
+    scale = layout.bits_scale()
+    v = torch.zeros(1, 1, 1, layout.width)
+    flags_at = dict((name, off) for name, off, _ in layout.fields)["flags"]
+    v[..., flags_at] = 2.0
+    with expect_error(AssertionError, "outside 0 / 1"):
+        TorchOps.scaled_bits(v, scale)
+
+
+class _FakeTensor:
+    def __init__(self, shape):
+        self.shape = tuple(shape)
+
+
+class _FakeTtnn:
+    """The ttnn calls TtnnOps makes, recording each device op (shape-only tensors; constants are not counted)."""
+
+    TILE_LAYOUT, ROW_MAJOR_LAYOUT, DRAM_MEMORY_CONFIG = "tile", "rm", "dram"
+    float32, int32, uint32 = "f32", "i32", "u32"
+
+    def __init__(self):
+        self.ops = []
+
+    def _op(self, name, *tensors):
+        self.ops.append(name)
+        shapes = [t.shape for t in tensors if isinstance(t, _FakeTensor)]
+        return _FakeTensor(torch.broadcast_shapes(*shapes))
+
+    def __getattr__(self, name):
+        if name in ("add", "subtract", "multiply", "neg", "floor", "relu", "le", "lt", "gt", "eq", "bitwise_or"):
+            return lambda *args, **kw: self._op(name, *args)
+        if name in ("typecast", "bitcast", "to_layout"):
+            return lambda t, *args, **kw: self._op(name, t)
+        raise AttributeError(name)
+
+    def slice(self, t, begins, ends):
+        self.ops.append("slice")
+        return _FakeTensor(tuple(e - b for b, e in zip(begins, ends)))
+
+    def concat(self, parts, dim):
+        self.ops.append("concat")
+        shape = list(parts[0].shape)
+        shape[dim] = sum(p.shape[dim] for p in parts)
+        return _FakeTensor(shape)
+
+    def from_torch(self, host, **kw):
+        return _FakeTensor(host.shape)
+
+    def deallocate(self, t):
+        pass
+
+    @staticmethod
+    def ReplicateTensorToMesh(mesh):
+        return None
+
+
+def _device_ops(lean):
+    from models.demos.qwen38_flash_next.tt.decode_pack_device import TtnnOps
+
+    layout = PackLayout.of(_model(4096))
+    ops = TtnnOps.__new__(TtnnOps)
+    fake = _FakeTtnn()
+    ops.ttnn, ops.mesh, ops.lean, ops.owned, ops._consts = fake, None, lean, [], {}
+    ops.prepare(layout)
+    out = build_pack(ops, _FakeTensor((1, 1, 2, STATE_WIDTH)), layout)
+    assert out.shape == (1, 1, 2, layout.width)
+    return fake.ops
+
+
+def test_the_lean_build_runs_fewer_device_ops():
+    """The device op count of one pack build (the chain depth's and the verify step's): 64 before TEN-152, 46 lean,
+    and no op of the lean build makes a constant (prepare made them all)."""
+    reference, lean = _device_ops(False), _device_ops(True)
+    assert len(reference) == 64, reference
+    assert len(lean) == 46, lean
+    assert "bitwise_or" not in lean and "relu" in lean  # one relu: store_pos

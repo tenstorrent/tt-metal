@@ -71,6 +71,10 @@ def _trace(monkeypatch, log, k=3, read_cq=READ_CQ, defer_chain=True, chain_width
     trace.picks_on_device, trace.accept_on_device, trace.defer_chain, trace.read_cq = True, True, defer_chain, read_cq
     trace._pending, trace.replays, trace.step_times, trace.drafts = None, {}, deque(), None
     trace._chain_pending = None
+    trace.chain_prologue, trace.chain_prologue_trace = (
+        False,
+        None,
+    )  # no chain prologue: these tests cover the order around the read
     trace.chain = (
         SimpleNamespace(
             save_block_sum=lambda: log.append(("save",)), restore_block_sum=lambda: log.append(("restore",))
