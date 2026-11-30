@@ -26,7 +26,7 @@ say() { echo "[tf1029] $(TZ=America/Los_Angeles date '+%H:%M:%S PST') $*"; }
 tell() {  # key, text: a note humans read live; the progress record when the note is refused
   ttp note "$2" > /dev/null 2>&1; local rc=$?
   echo "$(now) rc=$rc $2" >> $X/notes.sent
-  [ $rc = 0 ] || ttp progress report result --key "t1029-$1" "$2" > /dev/null 2>&1 || true
+  ttp progress report result --key "t1029-$1" "$2" > /dev/null 2>&1 || true
 }
 early() { nice -n 10 python cmp1029.py early --dump $O --ref4 $D/ref4 --embeds $D/embeds_torch.pt --out "$1" > /dev/null; }
 waitfile() {  # file, tries of 30 s -> 1 when it is not there (time out, or the reference chain ended without it)
@@ -80,7 +80,8 @@ fi
 if [ ! -s $X/tf$K.pt ]; then
   python cmp1029.py tfin --dump $O --tag $TAG --step $K --out $X/in$K.pt --embeds $X/emb_dev.pt || { say "tfin failed"; exit 21; }
   if [ -s $X/blk_tf$K.pt ]; then
-    tell tf$K-resume "t1029: reference forward $K from the device's own input continues $(now) from its last block checkpoint (the host rebooted at 23:48 PST 11-29)"
+    [ -e $X/resume.told ] || tell tf$K-resume "t1029: reference forward $K from the device's own input continues $(now) from its last block checkpoint (the host rebooted at 23:48 PST 11-29)"
+    date > $X/resume.told
   else
     tell tf$K-start "t1029: reference forward $K alone from the device's own input started $(now) (about 76 min on 16 cores); the free-running reference is paused meanwhile and continues after it"
   fi

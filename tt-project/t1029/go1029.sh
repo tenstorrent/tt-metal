@@ -25,7 +25,7 @@ say() { echo "[go1029] $(TZ=America/Los_Angeles date '+%H:%M:%S PST') $*"; }
 tell() {  # key, text
   ttp note "$2" > /dev/null 2>&1; local rc=$?
   echo "$(now) rc=$rc $2" >> $X/notes.sent
-  [ $rc = 0 ] || ttp progress report result --key "t1029-$1" "$2" > /dev/null 2>&1 || true
+  ttp progress report result --key "t1029-$1" "$2" > /dev/null 2>&1 || true
 }
 early() { nice -n 10 python cmp1029.py early --dump $O --ref4 $D/ref4 --embeds $D/embeds_torch.pt --out "$1" > /dev/null; }
 pair() {  # left frames, left label, crop mp4, strip png

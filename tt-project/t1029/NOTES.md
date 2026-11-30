@@ -193,15 +193,15 @@ Other stages
   (3) `deliver4/crops.ready` (about 06:00 PST): final page, psnr.csv, clips, PARITY.txt last, the notes, receipt
   o278, rank line removed. PARITY.txt is written at once at any wake where a forward departs clearly.
 
-## State at 00:05 PST 11-30 (run 3758, after the host reboot)
+## State at 23:58 PST 11-29 (run 3758, after the host reboot)
 
 blx04 was power-cycled at 23:48 PST 11-29. It killed tf1029.sh (teacher-forced forward 4 was at block 27 of 50), the
 paused free-running forward 2, post1029.sh (the dec4 decode) and crop1029.sh. Nothing of the device dump was lost.
 On disk: `tf4/blk_tf4.pt` (block 20), `ref4/fwd1.pt`, `dec10/*` (1b done), `dec4/dev4a_final.pt`.
 
 One driver now does everything left, one step after another, each step skipping what exists:
-`ttp detach go1029 --resumable --cores 16 -- bash tt-project/t1029/go1029.sh` (pid 672539, log and rc in
-`tt-project/state/runs/3758/go1029.{log,rc}`; `--resumable`: the daemon reruns it after another reboot).
+`ttp detach go1029r --resumable --cores 16 -- bash tt-project/t1029/go1029.sh` (job name go1029r, log and rc in
+`tt-project/state/runs/3758/go1029r.{log,rc}`; `--resumable`: the daemon reruns it after another reboot).
   A. `TF_ONLY=1 tf1029.sh 4 dev4a`: forward 4 from the device's own input, from block 20 -> `tf4/tf4.json`, its note by
      itself (`tf4/notes.sent`), torch decode, clips, `tf4/ready`
   B. face crops, same-encode device clip (`device-sameenc.mp4`), shimmer -> `tf4/crops.ready`
