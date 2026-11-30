@@ -46,7 +46,7 @@ SAMPLER
    Ours (scheduler.py:67-97): the same to 5 digits; audio list the same. Chili: steps 9 / nfe 8 fits this grid.
    HyperFlow (grid stored in its file, hyperflow_minimax_h3.py:30-40, 138-143): 1, 0.9939, 0.9843, 0.9661, 0.9231,
    0.8349, 0.6969, 0.4688, 0 (last forward from 0.469 against 0.632). S against ComfyUI; D against HyperFlow -> arm
-   hfsig (10Eros-Max under HyperFlow's list). The reverse arm (HyperFlow under 10Eros-Max's list): see ARMS.
+   hfsig (10Eros-Max under HyperFlow's list). The reverse arm (HyperFlow under 10Eros-Max's list): not run, see NOT RUN.
 13 Forwards: 8 in one pass. Card text: 8; Chili: 8. S. Task 1048 row 4: 12, 16 and 24 forwards do not lower it.
 14 Sampler. Ours: Euler (the card text for the Turbo file says Euler / simple). Card workflow: lcm / simple
    (KSamplerSelect). D -> no new arm: already measured, LCM exact dense fur 3.93 / 5.95 against Euler exact dense

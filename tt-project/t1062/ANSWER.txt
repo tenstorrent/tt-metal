@@ -1,0 +1,64 @@
+10Eros-Max recipe audit (task #1062), written 15:56 PST 11-30
+
+ANSWER
+No recipe difference removes the fine noise. The way we convert the weights and run the sampler matches ComfyUI's
+native code in every item read (20 items, table below) except the ones listed here, and none of them accounts for it:
+
+1. RoPE frequencies, the one weights difference a device arm could test. We compute the 16 frequencies by formula;
+   ComfyUI loads the 16 values stored in the model file, up to 0.37% apart (the cos/sin tables of a 10 s 1344x768
+   clip differ by up to 0.119). Arm ropefile, fur flicker F: 3.43 (seed 42) and 2.99 (seed 43), against the control's
+   3.29 and 2.99 and Chili's 2.13 and 2.00. Class by RULE.txt: same. Task #1029's fp32 torch reference computes them
+   by formula too, so its match with the device had not cleared this point; this arm does.
+2. Sigma list. Ours equals ComfyUI's `simple` list to 5 digits; HyperFlow's own list differs in its last steps.
+   Arm hfsig (10Eros-Max under HyperFlow's list): fur F 3.48 and 2.93. Same.
+3. Sampler. The card's workflow uses lcm where we use Euler. No new arm: already measured (chat message 1953), LCM
+   3.93 / 5.95 against Euler 3.70 / 5.57 in the fur, so LCM does not lower it; our LCM step is ComfyUI's line for line.
+4. All differences in one arm: that is the ropefile arm. The sigma list is no difference to ComfyUI, and LCM is
+   covered by 3.
+5. Mystic 0.25: the LoRA merge follows ComfyUI's rule, and task #1049 rebuilt the served file byte for byte. No
+   difference, no arm.
+
+Both arms change the picture a lot (PSNR to the control 16 to 19 dB: another clip of the same scene from the same
+start noise), and the fur flicker stays where it was. The fine noise does not hang on a small numeric detail of the
+recipe.
+
+WHAT REMAINS UNEXPLAINED
+Chili's clips of the same model read 2.13 and 2.00 in the fur; ours read 3.29 and 2.99 (lossless; 3.09 and 2.77 at a
+crf 17 export like Chili's file, task #1048 row 4). That gap is not explained by the weights or the sampler (this
+task), the number of forwards (task #1048 row 4), ltx-rt's changes (row 2: plain main shows it too) or device
+precision (task #1029, row 3). Still open, because Chili's records do not hold them: the model file Chili loaded,
+its render size and passes, its start noise generator, and what it does to the frames before x264. The card's own
+workflow differs from our one-pass 1344x768 render in exactly these places: quantised builds of the model, the text
+encoder and the VAE; a first pass at about 0.3 MP, a learned latent upscale and a 3-forward second pass; RTX Video
+Super Resolution, grain; sparse attention. Two of them were tested before: the smaller render (task #1048: 896x512
+then Lanczos reads fur 2.08 / 3.72 against Chili's 2.06 / 3.15 at crf 17, not usable while faces break) and the
+card's two-pass with the learned upscaler (task #1037: does not beat the single pass).
+
+ARMS
+blx04 job 743, 15:42 to 15:48 PST 11-30, one model load, 6 clips of about 30 s each; tree ltx-rt 044720054576.
+@TABLE@
+Class by RULE.txt (written before any clip was opened): ropefile same, hfsig same. Neither is better than the
+control: the differences are inside the control's seed-to-seed spread (0.30) or the wrong way.
+Start noise: the same tensors for every arm and the control (sha256 of the values: seed 42 video 3fde9827836fc7a0,
+audio 5db5528fac75b9a4; seed 43 video 79fed4900cfd250f, audio 0b593d9e242395f4), saved in
+/home/smarton/fasth3/data/t1062/out/044720054576-turbo-ra/noise/ (NOISE.txt here has the files' sha256). The in-job
+control's frames are bit for bit task #1048's row 4 control.
+Look, by AI on stills, not playback (sheets/fur-s42.png, sheets/fur-s43.png): the window sits on the fur in every
+row. The three rows of ours show the same thin bright strands and the same strand-size change from frame to frame;
+Chili's fur is darker and softer and changes less between frames.
+Background stability (t990/bgstab.py, arm against the control of the same seed, lossless export; swim in the arm's
+own static mask over the control's): ropefile 0.97 and 1.02, hfsig 0.88 and 1.08 (seeds 42, 43). No arm makes the
+background swim.
+
+NOT RUN
+- HyperFlow under 10Eros-Max's sigma list: it needs a second model load, so a job of its own. Not spent: the list
+  swap did not move 10Eros-Max (3.48 / 2.93 against 3.29 / 2.99), and HyperFlow under its own list already shows the
+  noise (2.88 / 2.85, task #1059).
+- An LCM arm: covered by the row of chat message 1953 (item 14).
+- Precision inside the DiT and folded norm weights (items 6, 7): no switch of their own; inside task #1029's match.
+- The card workflow's quantised builds and sparse attention (items 1, 8, 9, 17): no arm, reasons in the table.
+- A ComfyUI-native CPU run: not started (the spec orders it only if the audit finds no difference). Size, an
+  estimate from task #1029's fp32 torch reference (76 min a forward at 4 s on 16 threads): about 10 h for one 4 s
+  clip of 8 forwards, about 2 days for one 10 s clip.
+- Device use: 1 of 3 jobs, 6 of 30 box-minutes.
+
