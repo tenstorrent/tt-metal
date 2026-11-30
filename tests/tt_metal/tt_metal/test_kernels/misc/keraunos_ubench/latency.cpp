@@ -9,7 +9,7 @@
 // The host zeroes both mailboxes before launch, so a stale or repeated value never satisfies a wait. Per exchange:
 //   initiator: t0; put token in the peer's mailbox; wait for the token in its own; t1. RTT = t1 - t0.
 //   responder: wait for the token in its own mailbox; t0; put it in the peer's; t1. TURN = t1 - t0.
-// RTT includes the responder's TURN. Nothing here halves RTT into a one-way time.
+// RTT includes the responder's TURN.
 //
 // The first warm-up exchange absorbs the launch skew between the two cores. Exchanges after warm-up are samples.
 //
@@ -88,9 +88,7 @@ bool put(const Args& a, uint32_t token) {
                 const uint32_t data = a.base + src_offset(a.hart);
                 cce_eth::send_bytes(kTxq, data, data, a.payload_bytes);
             }
-            while (cce_eth::txq_busy(kTxq)) {
-            }
-            cce_eth::send_dword(kTxq, a.peer_flat, token);
+            internal_::eth_write_remote_reg(kTxq, a.peer_flat, token);
             return true;
         }
     }
