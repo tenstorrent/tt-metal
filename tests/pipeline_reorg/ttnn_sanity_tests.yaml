@@ -413,9 +413,29 @@
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
+- name: "ttnn quasar resnet50 ops precompile"
+  cmd: >-
+    TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" PRECOMPILE=on PRECOMPILE_DRY_DATA=1 pytest -p tests.plugins.precompile --timeout 600 -v models/demos/vision/classification/resnet50/quasar/tests/ops/test_reshape_tiled.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_padded_slice.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_reallocate.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_reshape.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_sharded_to_interleaved.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_slice_write.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_tilize.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_layout.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_memory_config.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_untilize_with_unpadding.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_add.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_linear.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_avg_pool2d.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_global_avgpool.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer3_downsample_split.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer_conv2_modelcfg.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_max_pool2d_1x3.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_max_pool2d_strided_reduce.py
+  skus:
+    sim_quasar:
+      timeout: 5
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
 - name: "ttnn quasar llama32_1b graph ops"
   cmd: >-
     TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" MESH_DEVICE=N150 pytest --timeout 600 -v -n 0 -m emulator models/experimental/llama32_1b_quasar/tests/graph_ops/
+  skus:
+    sim_quasar:
+      timeout: 10
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn quasar llama32_1b graph ops precompile"
+  cmd: >-
+    TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" MESH_DEVICE=N150 PRECOMPILE=on PRECOMPILE_DRY_DATA=1 pytest -p tests.plugins.precompile --timeout 600 -v -n 0 -m emulator models/experimental/llama32_1b_quasar/tests/graph_ops/
   skus:
     sim_quasar:
       timeout: 10
@@ -433,9 +453,29 @@
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
+- name: "ttnn quasar qwen3_vl ops precompile"
+  cmd: >-
+    TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" PRECOMPILE=on PRECOMPILE_DRY_DATA=1 pytest -p tests.plugins.precompile --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/qwen3_vl_ops/
+  skus:
+    sim_quasar:
+      timeout: 10
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
 - name: "ttnn quasar yolo ops"
   cmd: >-
     TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/yolo_ops/
+  skus:
+    sim_quasar:
+      timeout: 20
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn quasar yolo ops precompile"
+  cmd: >-
+    TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" PRECOMPILE=on PRECOMPILE_DRY_DATA=1 pytest -p tests.plugins.precompile --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/yolo_ops/
   skus:
     sim_quasar:
       timeout: 20
@@ -453,9 +493,29 @@
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
+- name: "ttnn quasar pdl ops precompile"
+  cmd: >-
+    TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" PRECOMPILE=on PRECOMPILE_DRY_DATA=1 pytest -p tests.plugins.precompile --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/panoptic_deeplab_ops/
+  skus:
+    sim_quasar:
+      timeout: 10
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
 - name: "ttnn quasar gpt-oss ops"
   cmd: >-
     TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/gpt_oss_ops/
+  skus:
+    sim_quasar:
+      timeout: 15
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn quasar gpt-oss ops precompile"
+  cmd: >-
+    TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" PRECOMPILE=on PRECOMPILE_DRY_DATA=1 pytest -p tests.plugins.precompile --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/gpt_oss_ops/
   skus:
     sim_quasar:
       timeout: 15
@@ -468,6 +528,16 @@
 - name: "ttnn quasar generic_op"
   cmd: >-
     TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 240 -v tests/ttnn/unit_tests/operations/debug/test_generic_op_program_spec.py -k "not test_hash_"
+  skus:
+    sim_quasar:
+      timeout: 5
+  team: ttnn
+  budget_type: sanity
+  owner_id: U09AWQGLN77 # Konstantinos Fragkiadakis
+
+- name: "ttnn quasar generic_op precompile"
+  cmd: >-
+    TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" PRECOMPILE=on PRECOMPILE_DRY_DATA=1 pytest -p tests.plugins.precompile --timeout 240 -v tests/ttnn/unit_tests/operations/debug/test_generic_op_program_spec.py -k "not test_hash_"
   skus:
     sim_quasar:
       timeout: 5
