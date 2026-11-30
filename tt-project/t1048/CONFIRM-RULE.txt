@@ -1,0 +1,56 @@
+t1048 QKV confirm: rule written 11:34 PST 2026-11-30, before any confirm clip was rendered, opened or scored.
+Never rewritten after a result; a miss is reported as a miss. Order: the coordinator's update of 11:25 PST 11-30
+under o278. RULES.txt (05:27 PST) and SPLIT-RULE.txt (08:51 PST) apply unchanged (measures, export, softer,
+background, cost); this text restates their arm rule at the new clip count and adds nothing else.
+
+Why: in the split, MINIMAX_H3_QKV_MM_FIDELITY=hifi4 alone was lower in 4 of 4 clips for +0.4 s a clip (worst tenth
+0.0473 -> 0.0400, Turbo, 8 forwards, Sol), but the gain (0.0073) was inside the seed spread (N = 0.0085) on 4 clips.
+
+Cells. In each, the arm is QKV hifi4 alone on the served math, the control is the served math, both rendered by
+this chain from the same tree (044720054576), prompts, seeds and starting noise (noise sha256 checked equal), Euler,
+10 s (243 frames), 1344x768, with sound, /v1 export (x264 ultrafast crf 20, no sharpen):
+  turbo8-sol-qkv         10Eros-Max v1.0 Turbo, 8 forwards, Sol (the tree default: 3 dense forwards, then 5 sparse).
+                         12 clips: wording s4 of orbit-slow.json, cases 4, 1, 2, 3 x seeds 42, 43, 44.
+  mystic025-8-dense-qkv  Mystic 0.25, 8 forwards, dense attention (H3_SOL_DENSE_JOB=1 on every request).
+                         16 clips: cases 4, 1, 2, 3 x seeds 42, 43, 44, 45.
+  turbo6-sol-qkv         add-on, in the room the two Turbo jobs have left: Turbo, 6 forwards, Sol (the tree default:
+                         3 dense forwards, then 3 sparse), the same 12 clips as turbo8-sol-qkv, rendered after them.
+                         A job that runs out of time leaves this cell short, not the 8-forward one.
+Cases 2 and 3 are built like 4 and 1 (the fixtures.json prompt with the s4 camera sentence). Seeds 44 and 45 are
+new. The clips of cases 4 and 1 at seeds 42 and 43 are rendered again, not reused, so both arms and their seconds
+come from the same jobs; their difference to the earlier jobs' clips of the same noise (jobs 620, 635, 662) is
+given as the run-to-run spread.
+Jobs: 4 on blx04 (600 s, preemptable, never 1200): Turbo control, Turbo QKV, Mystic control, Mystic QKV. The switch
+is read when the model is built, so control and arm cannot share a load. A job that started counts; no fifth job.
+
+Measures: shimmer.py worst tenth (first) and shimser.py spike height, on the exported clips, all at one pixel size
+and one encode. A pair = control and arm clip of the same case and seed, both on disk.
+
+Seed spread N of a cell, from its control arm alone: per case, the mean absolute difference between the seeds'
+values over all pairs of seeds (with two seeds this is RULES.txt's |seed 42 - seed 43|); N = the mean over the 4
+cases. One N for the worst tenth, one for the spike height; the table states both. For scale, on cases 4 and 1 at
+seeds 42 and 43: Turbo 8 forwards Sol 0.0085 / 0.0093, Turbo 6 forwards Sol 0.0065 / 0.0074.
+
+Verdict of a cell, on the worst tenth (the spike height is read the same way and given beside it):
+- "lowers it beyond the seed spread": control mean - arm mean > N, and the arm is lower in at least 3/4 of the
+  pairs (9 of 12, 12 of 16).
+- "worse": arm mean - control mean > N, and the arm is higher in at least 3/4 of the pairs.
+- else "no change (inside the seed spread)". Beside it, not a pass: pairs lower of pairs, the mean gain as a share
+  of N, and the line "consistent but small" when the arm is lower in at least 10 of 12 (13 of 16) pairs.
+- fewer than 12 pairs in a cell: "first look", no verdict; the missing clips are named.
+Also given, for scale only: Chili's mean on its 8 clips (4 cases x seeds 42, 43), "at Chili's level" by RULES.txt
+(arm - Chili <= N on both measures), and softer by RULES.txt (detail more than 5% under the control's).
+
+Seconds: median render + export over an arm's timed clips of a cell, the first clip of each block left out (it may
+pay the step table's set-up); seconds added = arm - control, from the same chain; seconds over the 3.7 s target.
+Reconcile per arm: per-forward x forwards + stages = whole clip, residue named.
+
+Background: bgstab.py of the arm against the dense clip of the same file, case and seed. Mystic: the control is
+that dense clip, all 16 pairs. Turbo: dense clips exist for cases 4 and 1 at seeds 42 and 43 only (job 620 at 8
+forwards, job 648 at 6); the Turbo cells are read on those 4 and say so; the other 8 are compared with their own
+control clip (Sol) and marked as that. Outside by RULES.txt: the cell is named as outside and cannot be proposed.
+First pass, arm against control: PSNR and PCC of the frames, cosine of the sound; clipped samples counted on the
+track's own channels and rate. VBench (subject, background, imaging) of arm and control through fasth3-score.
+
+Nothing lands and nothing users get changes: a cell that passes is a proposal with its pairs of clips (each
+playable alone and side by side) and its seconds a clip.
