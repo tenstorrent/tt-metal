@@ -15,8 +15,9 @@
 
 namespace ttnn::prim {
 
-// The fused tilized gather with an interleaved output, opted in with `runtime_rows`: the full grid,
-// every per-core block range derived on device from the index length carried as a runtime word.
+// The fused tilized gather with an interleaved output, opted in with `runtime_rows`: the full grid (or
+// sub_core_grids), every per-core block range derived on device from the index length carried as a
+// runtime word.
 struct EmbeddingsFusedRuntimeRowsProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const EmbeddingParams& operation_attributes, const EmbeddingInputs& tensor_args, Tensor& tensor_return_value);

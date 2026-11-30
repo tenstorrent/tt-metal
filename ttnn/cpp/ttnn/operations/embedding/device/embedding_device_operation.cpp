@@ -65,6 +65,15 @@ void EmbeddingsDeviceOperation::validate_on_program_cache_miss(
         "First two dimensions for the weights must be 1 but got {} and {}",
         weights.padded_shape()[0],
         weights.padded_shape()[1]);
+    if (operation_attributes.sub_core_grids.has_value()) {
+        TT_FATAL(operation_attributes.sub_core_grids->num_cores() > 0, "Embedding sub_core_grids must not be empty");
+        // A sharded output fixes the cores to its shard grid.
+        const auto& output = tensor_args.optional_output_tensor;
+        TT_FATAL(
+            !is_sharded(operation_attributes.output_mem_config.memory_layout()) &&
+                !(output.has_value() && output->is_sharded()),
+            "Embedding with sub_core_grids does not support a sharded output");
+    }
     if (operation_attributes.tilized) {
         TT_FATAL(
             a.padded_shape()[-1] % TILE_HEIGHT == 0,
@@ -229,7 +238,8 @@ Tensor embedding(
     const std::optional<tt::tt_metal::MemoryConfig>& output_mem_config,
     const std::optional<uint32_t>& pad_token,
     const std::optional<Tensor>& optional_output_tensor,
-    bool runtime_rows) {
+    bool runtime_rows,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using OperationType = EmbeddingsDeviceOperation;
     auto memory_config = output_mem_config.value_or(input_tensor_arg.memory_config());
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -238,6 +248,7 @@ Tensor embedding(
         .embeddings_type = embeddings_type,
         .pad_token = pad_token,
         .runtime_rows = runtime_rows,
+        .sub_core_grids = sub_core_grids,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .input_tensor_arg = input_tensor_arg,

@@ -72,6 +72,10 @@ void EmbeddingBackwardDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         grad_tensor_shape[2] == index_tensor_shape[0] * index_tensor_shape[-1],
         "Number of rows in gradient tensor must be equal to number of indices in index tensor");
+
+    TT_FATAL(
+        !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
+        "Embedding b/w sub_core_grids must not be empty");
 }
 
 EmbeddingBackwardDeviceOperation::spec_return_value_t EmbeddingBackwardDeviceOperation::compute_output_specs(
@@ -101,12 +105,14 @@ ttnn::Tensor embedding_backward(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const tt::tt_metal::DataType& output_dtype,
     uint32_t num_embeddings,
-    const std::optional<Tensor>& preallocated_output) {
+    const std::optional<Tensor>& preallocated_output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     return ttnn::device_operation::launch<EmbeddingBackwardDeviceOperation>(
         EmbeddingBackwardParams{
             .output_mem_config = output_mem_config,
             .output_dtype = output_dtype,
             .num_embeddings = num_embeddings,
+            .sub_core_grids = sub_core_grids,
         },
         EmbeddingBackwardInputs{
             .index_tensor = index_tensor,

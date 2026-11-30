@@ -70,7 +70,8 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
         num_tiles_per_block = shard_spec.shape[1] / TILE_WIDTH;
         row_major = shard_spec.orientation == ShardOrientation::ROW_MAJOR;
     } else {
-        auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+        // Split over sub_core_grids when given, else the compute grid. Either split fills group 1 first along
+        // the column-major walk that hands out the run args below.
         std::tie(
             std::ignore,
             all_cores,
@@ -78,7 +79,9 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
             core_group_2,
             num_blocks_per_core_group_1,
             num_blocks_per_core_group_2) =
-            tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, num_blocks);
+            operation_attributes.sub_core_grids.has_value()
+                ? tt::tt_metal::split_work_to_cores(*operation_attributes.sub_core_grids, num_blocks)
+                : tt::tt_metal::split_work_to_cores(device->compute_with_storage_grid_size(), num_blocks);
         num_tiles_per_block = weights.padded_shape()[-1] / TILE_WIDTH;
     }
     uint32_t g1_numcores = core_group_1.num_cores();
