@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Port of data_movement/dram_unary: a reader hart copies GDDR into a TL1 staging ring and a writer hart on
-// the same CCE copies it back out to GDDR, both with SPA loads and stores, in one Program. Chunks pass between the
-// harts through two DRAM-core semaphores read and written through the uncached alias. The host seeds the source and
-// fills both semaphore words with a nonzero value, waits for both status lines with a wall-clock deadline, and checks
-// the destination, the staging ring, the guards on both sides of each, and the semaphores: both harts must resolve the
-// runtime's semaphore addresses, see them initialised to 0 at launch, and leave them at the chunk count.
+// A reader hart copies GDDR into a TL1 staging ring and a writer hart on the same CCE copies it back out to GDDR, both
+// with SPA loads and stores, in one Program. Chunks pass between the harts through two DRAM-core semaphores read and
+// written through the uncached alias. The host seeds the source and fills both semaphore words with a nonzero value,
+// waits for both status lines with a wall-clock deadline, and checks the destination, the staging ring, the guards on
+// both sides of each, and the semaphores: both harts must resolve the runtime's semaphore addresses and leave them at
+// the chunk count; the reader must see filled and drained, and the writer drained, initialised to 0 at launch (the
+// writer's view of filled races the reader's first chunk and is not checked).
 
 #include <gtest/gtest.h>
 
@@ -46,7 +47,7 @@ inline constexpr CceStatusLine kWriterStatusLine{
     .done_magic = abi::kWriterDoneMagic, .num_words = abi::kStatusWords, .poison = abi::kStatusPoison};
 inline constexpr uint32_t kReaderHart = 0;
 inline constexpr uint32_t kWriterHart = 1;
-// Upstream's Quasar directed case is 4 transactions; two slots make the reader wait on drained for chunks 2 and 3.
+// Two slots for four chunks force the reader to wait on drained for chunks 2 and 3.
 inline constexpr uint32_t kChunkBytes = 1024;
 inline constexpr uint32_t kNumChunks = 4;
 inline constexpr uint32_t kNumSlots = 2;

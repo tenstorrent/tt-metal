@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// cce_gddr_write_one_uint32.cpp through iDMA: the hart stores its compile-time value to its own TL1 staging word, then
-// copies that word to each slot's GDDR word. Every hart of the CCE runs it at once, each on its own trid. On a timeout
-// the kernel returns and the host's data check fails.
+// The hart stores its compile-time value to its own TL1 staging word, then copies that word to each slot's GDDR word
+// through iDMA. Every hart of the CCE runs it at once, each on its own trid. On a timeout the kernel returns and the
+// host's data check fails.
 
 #include "api/compile_time_args.h"
 #include "cce_idma_blocking_copy.h"

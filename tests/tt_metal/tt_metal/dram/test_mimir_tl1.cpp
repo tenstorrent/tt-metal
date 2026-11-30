@@ -30,11 +30,6 @@
 
 namespace tt::tt_metal::mimir_test::tl1 {
 
-// These tests cover the intent of upstream one_to_one, one_from_one, core_bidirectional, one_packet, direct_write,
-// loopback and fan-out/fan-in. Those host sides are bound to worker cores and fast dispatch, and their kernels use the
-// NoC dataflow API, which a CCE cannot issue because it has no NoC interface. So these tests reach TL1 from CCE kernels
-// through experimental::cce_sram_address loads and stores.
-
 // Read-back destination: 32 KiB into the hart's data area, so it never overlaps the source data.
 inline constexpr uint64_t kReadbackOffset = 0x8000;
 inline constexpr uint64_t kControlSourceOffset = 0x4000;
@@ -45,8 +40,8 @@ static_assert(kSiblingReadOffset + kLocalBytesPerHart <= kTl1HartDataBytes);
 // Per-hart sizes for the write and read-back pass. Every size is at most 4 KiB, so the hart's data area and its
 // 16 KiB landing slot both hold it with room for guards.
 inline constexpr std::array<uint32_t, 8> kWriteReadSizesBytes = {64, 128, 256, 512, 1024, 2048, 3072, 4096};
-// Offsets 0, 4, 60 and 124 match SizeAlignmentMatrix in test_mimir_local_dram.cpp; 12 adds the 16 B edge. Sizes are
-// capped at 4 KiB to fit a landing slot.
+// Offsets cover aligned, word-aligned, and straddling 16 B, 64 B and 128 B boundaries; sizes are capped at 4 KiB to
+// fit a landing slot.
 inline constexpr std::array<uint32_t, 7> kSizeAlignmentSizesBytes = {4, 16, 60, 64, 128, 1024, 4096};
 inline constexpr std::array<uint32_t, 5> kSizeAlignmentOffsetsBytes = {0, 4, 12, 60, 124};
 static_assert(

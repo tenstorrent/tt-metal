@@ -41,18 +41,19 @@ namespace idma_abi = cce_idma_copy_abi;
 inline constexpr const char* kAmoOpsKernel = "tests/tt_metal/tt_metal/test_kernels/cce/cce_amo_ops.cpp";
 inline constexpr CceStatusLine kAmoStatusLine{
     .done_magic = abi::kDoneMagic, .num_words = abi::kStatusWords, .poison = abi::kStatusPoison};
-// One poll budget for the ready wait and one for the done wait, plus launch. The later cce_amo_ops modes and
-// cce_idma_copy share one budget per launch; the long ones take kLongBudgetCycles, four poll budgets.
+// One poll budget for the ready wait and one for the done wait, plus launch. Modes other than kModeTwoHartIncrement
+// and cce_idma_copy share one budget per launch; the long ones take kLongBudgetCycles, four poll budgets.
 inline constexpr std::chrono::seconds kHostDeadline{300};
 inline constexpr uint64_t kLongBudgetCycles = 4 * kPollBudgetCycles;
 // Target and flag lines in hart 0's data area; the flags start one page after the target.
 inline constexpr uint64_t kFlagOffsetFromTarget = 0x1000;
-// The later cce_amo_ops modes, in hart 0's data area: target lines, then flag lines, results and the host table.
+// Modes other than kModeTwoHartIncrement, in hart 0's data area: target lines, then flag lines, results and the host
+// table.
 inline constexpr uint64_t kModeFlagsFromTarget = 0x4000, kResultsFromTarget = 0x5000, kTableFromTarget = 0x6000;
 static_assert(kTableFromTarget + abi::kMaxOpEntries * abi::kOpEntryWords * sizeof(uint32_t) <= kTl1HartDataBytes);
 // Accumulate operands in a hart's data area: sources at its start, destinations 64 KiB in.
 inline constexpr uint64_t kAccumulateDestinationFromData = 0x10000;
-// Source and destination words of the functional accumulate rows stay below 2^20, so 512 accumulates of INT32 stay
+// Source and destination words of the functional accumulate tests stay below 2^20, so 512 accumulates of INT32 stay
 // positive and below the saturation magnitude.
 inline constexpr uint32_t kAccumulateValueMask = 0x000FFFFFu;
 inline constexpr uint32_t kLeadingGuardTag = 0x900;
@@ -920,9 +921,8 @@ TEST_P(MimirAtomicLocal, OpMatrix) {
     EXPECT_TRUE(compare_words(label + " every line", expected_lines, host_lines));
 }
 
-// The atomic_semaphore_bandwidth sweep (increment 1-4, 16-64 increments, and the directed 512 x 1) as amoadd.w on one
-// cached word, plus 1024 x 1 so the senders overlap: one sender, two harts and all eight. Every
-// point starts at a barrier. Cycles and interleaved returns (the contention evidence) are recorded only.
+// Sweeps amoadd.w on one cached word across 1, 2 and all 8 harts. Every point starts at a barrier; cycles and
+// interleaved returns (the contention evidence) are recorded only.
 TEST_P(MimirAtomicLocal, Hotspot) {
     const uint32_t cce_index = GetParam();
     IDevice* device = open_device();
@@ -1184,8 +1184,7 @@ TEST_P(MimirAtomicLocal, CleanDirtyLine) {
 
 // CleanDirtyLine's snoop-enabled leg: the sibling CCE's iDMA (snoop bit set) writes the line while this hart holds it
 // cached, between launches; the AMO then runs with no invalidate. Asserts the fresh value: the iDMA snoop tag applies
-// to writes from a sibling CCE into this CCE's TL1; own-CCE iDMA writes into own TL1 are
-// never snooped. Own hang-prone row (iDMA snoop bit).
+// to writes from a sibling CCE into this CCE's TL1; own-CCE iDMA writes into own TL1 are never snooped.
 TEST_P(MimirAtomicLocal, CleanDirtyLineSnoopedWrite) {
     constexpr uint32_t kValue = 5;
     const uint32_t cce_index = GetParam();
@@ -1243,8 +1242,8 @@ TEST_P(MimirAtomicLocal, CleanDirtyLineSnoopedWrite) {
     RecordProperty("result", result);
     log_info(tt::LogTest, "atomics {}: {}", label, result);
     EXPECT_EQ(status[abi::kStatusObservedFirst], new_line[0]) << label << ": the iDMA write did not land in TL1";
-    EXPECT_EQ(returned, new_line[0]) << label << ": iDMA snoop packet tag not honoured for a sibling-CCE write; "
-                                     << "seen on the mimir_2x_package emulator 2026-10-22. " << result;
+    EXPECT_EQ(returned, new_line[0]) << label << ": iDMA snoop packet tag not honoured for a sibling-CCE write. "
+                                     << result;
 }
 
 // The model of kModeStorm / kModeSoak: replays every participant's draws over the initial region. Swap slots keep
@@ -1651,7 +1650,6 @@ class MimirAccumProbe : public MimirAtomicCceTest {};
 // what the destination held. The first point, INT32 op 0x9, also records whether an accumulate acks at all on BE5.
 // Stops at the first point that did not ack. Records only, except that every modeled INT32, INT8 and UINT8 add point
 // must land and match the model.
-// Own hang-prone row: an unsupported (format, operation) may never ack.
 TEST_P(MimirAccumProbe, FmtOpMatrix) {
     const uint32_t cce_index = GetParam();
     IDevice* device = open_device();
@@ -1921,7 +1919,7 @@ TEST_P(MimirAtomicIdmaAccum, BackToBack) {
 }
 
 // 64 posted 64 B accumulates onto 64 lines, issued back to back over trids 0-15. Records the highest pending count
-// seen. Own hang-prone row.
+// seen.
 TEST_P(MimirAtomicIdmaAccum, MaxOutstanding) {
     const uint32_t cce_index = GetParam();
     IDevice* device = open_device();

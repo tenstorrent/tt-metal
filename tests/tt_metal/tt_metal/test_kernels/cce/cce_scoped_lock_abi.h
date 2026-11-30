@@ -16,7 +16,7 @@ using cce_test_status_abi::kLineBytes;
 using cce_test_status_abi::kWordsPerLine;
 
 // The probe region is kNumLines lines of TL1; the first word of each line is its probe word. The host seeds line l's
-// probe word with kOldBase + l, and the producer stores kNewBase + l (test_scoped_lock_cache.cpp sentinels).
+// probe word with kOldBase + l, and the producer stores kNewBase + l.
 inline constexpr uint32_t kNumLines = 8;
 inline constexpr uint32_t kRegionBytes = kNumLines * kLineBytes;
 inline constexpr uint32_t kOldBase = 0xBB00, kNewBase = 0xAA00;
@@ -36,9 +36,8 @@ inline constexpr uint32_t kArgMode = 0, kArgStatusOffset = 1, kArgPollBudgetLo =
                           kArgConsumerIndex = 11, kArgRingSlots = 12, kArgSlotLines = 13, kArgRounds = 14,
                           kArgTargetCce = 15, kNumArgs = 16;
 
-// The values match ScopedLockCacheMode (scoped_lock_cache_common.h). The lock's acquire is
-// scoped_lock_acquire_cache_ops and its release scoped_lock_release_cache_ops over the locked lines, as
-// CoreLocalMem::scoped_lock does.
+// The lock's acquire is scoped_lock_acquire_cache_ops and its release scoped_lock_release_cache_ops over the locked
+// lines, as CoreLocalMem::scoped_lock does.
 // kModeInvalidateOnAcquire: the consumer holds the lock. It reads every probe word through the cache, which caches OLD,
 // and sets warmed. The producer stores NEW to every probe word through the uncached alias, which bypasses the caches,
 // and sets published. The consumer acquires the lock, releases it, and reads every probe word through the cache again:

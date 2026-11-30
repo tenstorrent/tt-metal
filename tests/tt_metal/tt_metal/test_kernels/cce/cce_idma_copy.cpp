@@ -92,8 +92,7 @@ static bool destination_xor_matches(
     return check.mismatched_words == 0;
 }
 
-// Address generator 0 supplies every command's addresses (upstream idma_1d_strided_example.cpp), so the command buffer
-// gets no source or destination.
+// Address generator 0 supplies every command's addresses, so the command buffer gets no source or destination.
 static void program_copy(
     uint32_t backend_vc,
     uint32_t len_bytes,
@@ -148,7 +147,8 @@ static void write_status(uint32_t status_offset, const Report& report) {
     cce_test::publish_done_magic(status, abi::kDoneMagic);
 }
 
-// Commands of `trid` issued on command buffer CMDBUF and not yet acked.
+// Pending (issued, not acked) commands of `trid`, read through CMDBUF; the counters are shared by every hart of the
+// CCE.
 template <CmdBuf CMDBUF>
 static uint32_t pending_count(uint32_t trid) {
     return __builtin_riscv_ttrocc_cmdbuf_idma_tr_ack_trid(CMDBUF, trid);

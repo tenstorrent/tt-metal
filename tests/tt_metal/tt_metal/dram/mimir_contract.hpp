@@ -207,7 +207,7 @@ inline const metal_SocDescriptor& soc_desc_of(const IDevice* device) {
     return MetalContext::instance().get_cluster().get_soc_desc(device->id());
 }
 
-// Same open as the Wormhole/Blackhole DRISC tests: one MeshDevice over chip 0. Host reads and writes
+// Same open as the Blackhole DRISC tests: one MeshDevice over chip 0. Host reads and writes
 // use the physical device, because a MeshDevice id is a mesh id. Run with TT_METAL_SLOW_DISPATCH_MODE=1
 // so the mesh command queue takes the slow-dispatch path.
 inline std::shared_ptr<distributed::MeshDevice> open_unit_mesh() {

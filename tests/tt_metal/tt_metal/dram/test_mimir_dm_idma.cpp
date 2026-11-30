@@ -2,11 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Port of quasar_idma: iDMA copies from a CCE through command buffer 0, one cce_idma_copy launch per leg, each
-// with a host wall-clock deadline. Every leg must ack and land the right data, with the guards before and after the
-// destination intact. Remote operands are host-verified, so the kernel never loads a remote address. The
-// Strided1D cases port IDMA_1D_Strided with 64 B elements; the Strided1DSubLine cases use upstream's 8 B elements.
-// RemoteTl1KernelVerified is RemoteTl1 kernel-verified; an early run of this pattern hung with no status.
+// iDMA copies from a CCE through command buffer 0, one cce_idma_copy launch per leg, each with a host wall-clock
+// deadline. Every leg must ack and land the right data, with the guards before and after the destination intact. Remote
+// operands are host-verified, so the kernel never loads a remote address. Strided1D copies 64 B elements;
+// Strided1DSubLine copies 8 B elements.
 
 #include <gtest/gtest.h>
 
@@ -35,7 +34,7 @@ namespace abi = cce_idma_copy_abi;
 
 inline constexpr uint32_t kCopyHart = kCceKernelHart;
 inline constexpr uint32_t kCopyBytes = 1024;
-// Three polls at most, plus launch.
+// The first timed-out poll stops the kernel issuing, so a hang costs about two budgets, well under this deadline.
 inline constexpr std::chrono::seconds kHostDeadline{400};
 // Offsets into the hart's data area (tl1_data) for the destination of an own-TL1 copy and of a read leg.
 inline constexpr uint64_t kDestinationOffset = 0x8000;
@@ -47,7 +46,6 @@ inline constexpr uint32_t kLeadingGuardTag = 0x800;
 inline constexpr uint32_t kStridedElementBytes = abi::kLineBytes;
 inline constexpr uint32_t kStridedElements = 10;
 inline constexpr uint32_t kStridedSourceStrideBytes = 128;
-// Sub-line strided cases: upstream IDMA_1D_Strided's every other 8 B element.
 inline constexpr uint32_t kSubLineElementBytes = 8;
 inline constexpr uint32_t kSubLineSourceStrideBytes = 16;
 

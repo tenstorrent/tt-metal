@@ -89,8 +89,9 @@ std::vector<MimirRegister> read_debug_last(
     ChipId chip);  // DEBUG_LAST_SRC/DEST/TRANSLATION on live tiles
 void dump_debug_last(const Cluster& cluster, const metal_SocDescriptor& soc, ChipId chip);  // log only; call on failure
 
-// Host suites. Cached per process. "" = identity, setup and CCE remap match the Chippy values; otherwise the mismatch.
-// Uses MetalContext::instance().get_cluster(), so no initialize(). Call through MIMIR_REQUIRE_IDENTITY.
+// Host suites. Cached per process. "" = identity, setup and CCE remap match the expected bring-up configuration;
+// otherwise the mismatch. Uses MetalContext::instance().get_cluster(), so no initialize(). Call through
+// MIMIR_REQUIRE_IDENTITY.
 const std::string& mimir_identity_result();
 // Remote suites, before the device is opened. Cached per process.
 // "" = identity, SS_BAR, ATT and interleave match; otherwise the mismatch. No DMRISC registers. Call through
@@ -106,9 +107,10 @@ const std::string& mimir_remote_preflight_result();
     MIMIR_SKIP_IF_WATCHER();                                                         \
     ASSERT_TRUE(::tt::tt_metal::mimir_test::mimir_remote_preflight_result().empty()) \
         << ::tt::tt_metal::mimir_test::mimir_remote_preflight_result()
-// Remote suites, after the device is opened. Chippy bring-up programs the DMRISC remap entries and nothing rewrites
-// them. Cached per process. Only valid after the device is opened; call it once mimir_remote_preflight_result() is
-// empty. "" = remap start, end, remap_start and valid bit match UMD's values.
+// Remote suites, after the device is opened. Bring-up programs the DMRISC remap entries; Metal device open and
+// teardown reset only the harts and leave the remap untouched. Cached per process. Only valid after the device is
+// opened; call it once mimir_remote_preflight_result() is empty. "" = remap start, end, remap_start and valid bit match
+// UMD's values.
 const std::string& mimir_remote_remap_result();
 
 }  // namespace tt::tt_metal::mimir_test

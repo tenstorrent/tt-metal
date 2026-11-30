@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Port of upstream quasar_cache / quasar_cache_perf on a CCE hart's own TL1 data area. The hart's uncached-alias read
-// is the primary observer. Host readback is a second observer: the host does not see cached stores before a flush
+// Cache operation and write-path tests on a CCE hart's own TL1 data area. The hart's uncached-alias read is the
+// primary observer. Host readback is a second observer: the host does not see cached stores before a flush
 // (Op/NoFlushNotVisible checks it), so a case that expects the old values asserts the host still sees them.
-// MimirDmCachePerf ports the cache_perf write paths as correctness checks over a wider size range, with no timing
-// asserts. Every store case also checks that the hart's own cached read sees the stores, so an expect-old case cannot
-// pass on stores that never ran.
+// MimirDmCachePerf exercises the write paths as correctness checks over a range of sizes, with no timing asserts.
+// Every store case also checks that the hart's own cached read sees the stores, so an expect-old case cannot pass on
+// stores that never ran.
 
 #include <gtest/gtest.h>
 
@@ -51,7 +51,6 @@ inline constexpr CceStatusLine kCacheStatusLine{
 inline constexpr uint32_t kCce = 0;
 inline constexpr uint32_t kProducerHart = 0;
 inline constexpr uint32_t kConsumerHart = 1;
-// Four lines, as upstream FlushRange.
 inline constexpr uint32_t kCacheWords = 64;
 inline constexpr uint32_t kOldValue = 0x01D00000u;
 // Covers launch and the slowest mode (the full L2 flush walks all 4 MiB of TL1 by line).
@@ -330,7 +329,6 @@ std::string write_path_name(const ::testing::TestParamInfo<WritePath>& info) {
     return "Unknown";
 }
 
-// Upstream sweeps 8 B..2 KiB; 32 KiB adds a range larger than the L1 D$.
 inline constexpr uint32_t kPerfSizesBytes[] = {8, 64, 200, 2048, 32 * 1024};
 
 class MimirDmCachePerf : public ::testing::TestWithParam<WritePath> {};
@@ -496,20 +494,15 @@ TEST_P(MimirCacheProbe, SnoopConfig) {
 
 INSTANTIATE_TEST_SUITE_P(CceCache, MimirCacheProbe, ::testing::ValuesIn(mimir_contract::cce_indices()), cce_param_name);
 
-// Mimir cache cases beyond the upstream port: whole-cache invalidate, flush/fence ordering, shared L2, external writers
-// and snoop, cross-CCE and cross-D2D coherence, and stress. Each runs on every CCE of the descriptor unless it says
-// otherwise. Kernels make no uncached store while an iDMA or another CCE may be writing into their TL1: a reader polls
-// the data with loads until the writer's words have landed, and only then stores its status.
+// Kernels make no uncached store while an iDMA or another CCE may be writing into their TL1: a reader polls the data
+// with loads until the writer's words have landed, and only then stores its status.
 
 namespace idma_abi = cce_idma_copy_abi;
 
-// Measured by the since-removed MimirCacheProbe.L2Geometry probe (2026-10-22, every CCE of mimir_2x_package): L2
-// CONFIGURATION reads 4 banks x 8 ways x 64 sets of 64 B, lines 16 KiB apart share a set, and replacement is not LRU,
-// so eviction of a given line is forced only by at least 24 same-set reads.
+// L2 is 4 banks x 8 ways x 64 sets of 64 B (16 KiB set stride) with non-LRU replacement; 24 same-set reads force
+// eviction of a target line.
 inline constexpr uint32_t kL2ConflictStrideBytes = 16 * 1024;
 inline constexpr uint32_t kL2EvictingReads = 24;
-// Set from MimirCacheWriterProbe.ExternalWriters results (2026-10-22): writes without a snoop bit do not reach the
-// reader's cached copy without an invalidate (SiblingSpa and RemoteCce in SnoopOffInvalidate).
 inline constexpr bool kSiblingSpaWritesSnooped = false;
 inline constexpr bool kRemoteSpaWritesSnooped = false;
 inline constexpr const char* kSiblingOnlySnoopNote =
@@ -522,7 +515,7 @@ inline constexpr const char* kSnoopMasterBeatLimitNote =
     "with 16 snooped 128 B beats awaiting TL1 responses, later beats land in TL1 without their L2 update, so a snooped "
     "iDMA write over 2 KiB can leave the cached copy stale; the snoop tag itself is honoured";
 
-// Up to three sequential polls plus launch, the same 400 s test_mimir_dm_idma.cpp gives three polls.
+// Above the kernels' per-wait poll budget plus launch; a stalled wait ends the kernel within one budget.
 inline constexpr std::chrono::seconds kCaseHostDeadline{400};
 // Stress launches: up to 192 KiB per pass, an L2 range flush and an uncached check of every word.
 inline constexpr std::chrono::seconds kStressHostDeadline{900};
@@ -536,8 +529,6 @@ inline constexpr uint64_t kFlagLinesFromData = 0x3C000;
 static_assert(abi::kMaxWords * sizeof(uint32_t) + kGuardBytes <= kFlagLinesFromData);
 // Per-pass records, after the status line in the hart's done block.
 inline constexpr uint64_t kTraceFromDoneBlock = abi::kLineBytes;
-// GDDR sources of the iDMA writers here in a DRAM view above DRAM UNRESERVED, clear of the 0x10000 offset of
-// test_mimir_dm_idma.cpp and test_mimir_dm_dram_unary.cpp and the 0x100000 offset of test_mimir_trid.cpp.
 inline constexpr uint64_t kGddrSourceOffset = 0x200000;
 // The ordering consumer's late-data window.
 inline constexpr uint32_t kDataWindowCycles = static_cast<uint32_t>(kPollBudgetCycles / 16);
@@ -868,9 +859,9 @@ inline constexpr uint32_t kOrderingPasses = 8;
 // pass's data reaches TL1 within the consumer's window. Ordering: the data is complete at the consumer's first read
 // after the flag. The no-fence leg gates on data movement and records ordering; the L1-then-L2 and full-hierarchy legs
 // gate on ordering. Those two discard the data lines from L1 D$ after their cflush, so a cflush that leaves the data in
-// L1 D$ loses it. Rdcycle stamps of the two harts are not shown to share a clock, so cycle counts are recorded only.
-// The full-hierarchy leg flushes all of L1 D$ and L2 each pass (cflush.d.l1 x0 then flush_l2_cache_full()); the full
-// invalidate is FullInvalidate's.
+// L1 D$ loses it. Per-hart rdcycle counters are not guaranteed to share a synchronized clock, so cycle counts are
+// recorded only. The full-hierarchy leg flushes all of L1 D$ and L2 each pass (cflush.d.l1 x0 then
+// flush_l2_cache_full()); the full invalidate is FullInvalidate's.
 TEST_P(MimirCacheOps, FlushFenceOrdering) {
     const uint32_t cce_index = GetParam();
     IDevice* device = open_device();
@@ -1021,8 +1012,7 @@ TEST_P(MimirCacheOps, DirtyEvictionPartialLine) {
 
 // cflush.d.l1 per line (Line) or of the whole L1 D$ (Full), then an uncached read before any L2 operation records
 // whether the L1 flush reached TL1 or stopped in L2 (property l1_flush_target). Then the line discard and the L2
-// range flush, after which TL1 must hold the stores, as MimirDmCache Op/L1FlushLine and Op/L1FlushFull check on CCE0
-// only.
+// range flush, after which TL1 must hold the stores.
 void run_l1_flush_target(IDevice* device, uint32_t cce_index, uint32_t mode, const std::string& name) {
     const uint64_t data_offset = tl1_data(kProducerHart);
     const uint32_t tag = 0x5C + cce_index;
@@ -1101,8 +1091,8 @@ protected:
     }
 
     // WriterReader: the reader warms its words, the writer stores its words cached, `fence w, w` and sets the flag; the
-    // reader reads the region cached with no cache operation, which is recorded only (it needs L1-to-L1 coherence that
-    // nothing has shown). The writer then runs cflush.d.l1 per line, with no L2 flush, and sets a third flag; the
+    // reader reads the region cached with no cache operation, which is recorded only because L1-to-L1 coherence between
+    // harts is not guaranteed. The writer then runs cflush.d.l1 per line, with no L2 flush, and sets a third flag; the
     // reader discards the region from its L1 D$ only and must read the writer's words new through the shared L2. The
     // writer then range-flushes and drains its words and sets a second flag; the reader invalidates the region and
     // must read the writer's words new, every other word old. EightWriters: every hart stores its words for
@@ -1592,7 +1582,7 @@ TEST_P(MimirCacheWriterProbe, ExternalWriters) {
             << label << ": cached read after INVALIDATE64; " << full_status_detail(reader_status);
     }
     if (mode == SnoopMode::SnoopOn) {
-        const std::string note = "RegionAttrs cmd_snoop not honoured; it was on 2026-10-22";
+        const std::string note = "RegionAttrs cmd_snoop not honoured";
         EXPECT_EQ(reader_status[abi::kStatusWarmOld], kExternalWords)
             << label << ": the writer landed before the warm read, so the leg cannot show the snoop; " << verdict;
         EXPECT_EQ(reader_status[abi::kStatusStaleBefore], 0u)
@@ -1805,8 +1795,7 @@ TEST_P(MimirCacheCoherence, CrossCceSnoopOn) {
     expect_host_on_cce(device, cce_index, region_offset, pattern_words(value, kCacheWords), tag, label);
 }
 
-// As CrossCce over D2D, with the CCE at the same location on the other Mimir (mimir_2x_package only). Gated on the
-// ExternalWriters RemoteCce legs through kRemoteSpaWritesSnooped.
+// As CrossCce over D2D, with the CCE at the same location on the other Mimir (mimir_2x_package only).
 TEST_P(MimirCacheCoherence, CrossD2d) {
     const uint32_t cce_index = GetParam();
     if (const std::string skip_reason = two_mimir_skip_reason(); !skip_reason.empty()) {

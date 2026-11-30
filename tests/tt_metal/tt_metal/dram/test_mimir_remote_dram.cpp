@@ -33,12 +33,6 @@
 #include "tt_metal/tt_metal/dram/mimir_remote_test.hpp"
 #include "tt_metal/tt_metal/dram/mimir_test_common.hpp"
 
-// These tests cover the remote-DRAM intent of upstream dram_neighbour and dram_sharded. Those host sides use
-// fast-dispatch fixtures on Tensix or worker cores and their kernels use the NoC dataflow API, which a CCE cannot issue
-// because it has no NoC interface. So these tests use the experimental/cce_gddr.h path through cce_copy_ops.cpp.
-// one_packet and direct_write are covered by MimirRemoteTl1; interleaved needs a runtime change for 64-bit bank
-// offsets, and the PCIe tests have no analogue on Mimir.
-
 namespace tt::tt_metal::mimir_test::remote_dram {
 
 inline constexpr uint32_t kEveryAnchorBytes = 4 * 1024;

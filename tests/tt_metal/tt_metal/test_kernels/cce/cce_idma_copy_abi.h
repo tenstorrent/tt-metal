@@ -40,44 +40,44 @@ inline constexpr uint32_t kArgMode = 0, kArgBackendVc = 1, kArgStatusOffset = 2,
                           kArgCommandBuffer = 32, kArgPollRegionOffset = 33, kArgPollRegionBytes = 34,
                           kArgCheckAtAck = 35, kNumArgs = 36;
 
-// kModeIdmaStrided (upstream IDMA_1D_Strided): address generator 0 feeds command buffer 0, one iDMA command
-// (MISC.idma_en=1) per element between package-global SPA operands, then a bounded ack poll and a bounded poll of the
-// destination data against the source. Element i is read at source + i * kArgSourceStrideBytes and written at
-// destination + i * kArgLenBytes; the data poll checks every element. kModeTridBatch: kArgNumElements commands to one
-// target with the strides above, each waiting for VC space, then a wait for every trid used to read 0 pending, then a
-// data poll of every command (unless kArgHostVerified). When kArgPeerFlagOffset is nonzero (own TL1, 64 B aligned) the
-// kernel first polls that word with uncached loads until it is nonzero and issues nothing if it never is
-// (kCodePeerTimeout). One budget covers every wait of the launch. kStatusPendingHighWater is the largest pending count
-// of any command's trid read right after that command's issue. The trace holds kTraceWordsPerTrid words per trid: the
-// rank in which the trid reached 0 pending (kTraceNotUsed if unused, kTraceNotAcked if it never did) and the rdcycle
-// cycles from the last issue to that point. When kArgPollRegionBytes is nonzero (host-verified, destination the
-// kernel's own TL1 only) the data poll compares the XOR of [kArgPollRegionOffset, + kArgPollRegionBytes) of the
-// kernel's own TL1 (64 B aligned) with kArgExpectedXor instead of the destination's, so harts that copy into disjoint
-// blocks of one region can each poll every hart's result before any status store. When kArgCheckAtAck is nonzero
-// (kernel-verified only) the kernel compares every command's destination with its source once, as soon as every trid
-// reads 0 pending and before the data poll: kStatusProbeFirst holds the words that had not landed, and a nonzero count
-// gives kCodeNotLandedAtAck. kModeAccumulate (iDMA L1 accumulate; test_mimir_atomics.cpp): command buffer
-// kArgCommandBuffer set up for iDMA L1 accumulate (idma_setup_as_atomic_accum_cmdbuf, then
-// l1_atomic_instr_cmdbuf(kArgAccumulateFormat, kArgAccumulateDisableSaturation, kArgAccumulateOp)); otherwise
-// kModeTridBatch's issue, trid and wait rules. The destination is the kernel's own TL1 (kKindOwnTl1). The data poll
-// passes when the XOR of the destination words over [destination, destination + (n - 1) * kArgDestinationStrideBytes +
-// kArgLenBytes) equals kArgExpectedLo and the first destination word equals kArgExpectedHi; the host computes both from
-// its model, including every other hart's contribution when harts share a destination. When kArgPollRegionBytes is
-// nonzero the XOR and the first word are taken over [kArgPollRegionOffset, + kArgPollRegionBytes) of the kernel's own
-// TL1 (64 B aligned) instead, so harts with disjoint destinations can each poll every hart's result before any status
-// store. kModeTridTable (MimirTridIdma table cases): kArgNumElements commands, each from its kTableWords-word entry at
-// kArgCmdTableOffset (own TL1, 64 B aligned, written by the host): operands, backend VC, trid, length and a
-// host-verified flag. The VC is rewritten per command with setup_wrapping_vcs_cmdbuf (start = end). Waits as
-// kModeTridBatch; the data poll covers every entry not marked host-verified, and the trace as kModeTridBatch. Every
-// entry is resolved before the first issue. kStatusProbeFirst is the largest gap in rdcycle cycles between consecutive
-// issues. kStatusProbeSecond is the largest total pending count, summed over every trid the table has issued on, read
-// right after each command's issue. kModeTridStream (MimirTridConcurrent.WithPrefetcher): repeats kModeTridBatch rounds
-// until it reads kStreamStop at kArgStopOffset (own TL1, uncached load, checked before each round) or the budget,
-// shared by every round, runs out (kCodeStreamBudget). The destination is never the kernel's own TL1. After each
-// round's data poll it stores the number of completed rounds to kArgProgressOffset (own TL1) through the uncached
-// alias. kStatusProbeFirst is the number of completed rounds. kModeTridBatch and kModeAccumulate use command buffer
-// kArgCommandBuffer (0 or 1); the other modes use command buffer 0. kModeTridScopeObserver: reads its own pending count
-// of kArgTrid (kStatusProbeFirst). It issues nothing.
+// kModeIdmaStrided: address generator 0 feeds command buffer 0, one iDMA command (MISC.idma_en=1) per element between
+// package-global SPA operands, then a bounded ack poll and a bounded poll of the destination data against the source.
+// Element i is read at source + i * kArgSourceStrideBytes and written at destination + i * kArgLenBytes; the data poll
+// checks every element. kModeTridBatch: kArgNumElements commands to one target with the strides above, each waiting for
+// VC space, then a wait for every trid used to read 0 pending, then a data poll of every command (unless
+// kArgHostVerified). When kArgPeerFlagOffset is nonzero (own TL1, 64 B aligned) the kernel first polls that word with
+// uncached loads until it is nonzero and issues nothing if it never is (kCodePeerTimeout). One budget covers every wait
+// of the launch. kStatusPendingHighWater is the largest pending count of any command's trid read right after that
+// command's issue. The trace holds kTraceWordsPerTrid words per trid: the rank in which the trid reached 0 pending
+// (kTraceNotUsed if unused, kTraceNotAcked if it never did) and the rdcycle cycles from the last issue to that point.
+// When kArgPollRegionBytes is nonzero (host-verified, destination the kernel's own TL1 only) the data poll compares the
+// XOR of [kArgPollRegionOffset, + kArgPollRegionBytes) of the kernel's own TL1 (64 B aligned) with kArgExpectedXor
+// instead of the destination's, so harts that copy into disjoint blocks of one region can each poll every hart's result
+// before any status store. When kArgCheckAtAck is nonzero (kernel-verified only) the kernel compares every command's
+// destination with its source once, as soon as every trid reads 0 pending and before the data poll: kStatusProbeFirst
+// holds the words that had not landed, and a nonzero count gives kCodeNotLandedAtAck. kModeAccumulate (iDMA L1
+// accumulate; test_mimir_atomics.cpp): command buffer kArgCommandBuffer set up for iDMA L1 accumulate
+// (idma_setup_as_atomic_accum_cmdbuf, then l1_atomic_instr_cmdbuf(kArgAccumulateFormat,
+// kArgAccumulateDisableSaturation, kArgAccumulateOp)); otherwise kModeTridBatch's issue, trid and wait rules. The
+// destination is the kernel's own TL1 (kKindOwnTl1). The data poll passes when the XOR of the destination words over
+// [destination, destination + (n - 1) * kArgDestinationStrideBytes + kArgLenBytes) equals kArgExpectedLo and the first
+// destination word equals kArgExpectedHi; the host computes both from its model, including every other hart's
+// contribution when harts share a destination. When kArgPollRegionBytes is nonzero the XOR and the first word are taken
+// over [kArgPollRegionOffset, + kArgPollRegionBytes) of the kernel's own TL1 (64 B aligned) instead, so harts with
+// disjoint destinations can each poll every hart's result before any status store. kModeTridTable (MimirTridIdma table
+// cases): kArgNumElements commands, each from its kTableWords-word entry at kArgCmdTableOffset (own TL1, 64 B aligned,
+// written by the host): operands, backend VC, trid, length and a host-verified flag. The VC is rewritten per command
+// with setup_wrapping_vcs_cmdbuf (start = end). Waits as kModeTridBatch; the data poll covers every entry not marked
+// host-verified, and the trace as kModeTridBatch. Every entry is resolved before the first issue. kStatusProbeFirst is
+// the largest gap in rdcycle cycles between consecutive issues. kStatusProbeSecond is the largest total pending count,
+// summed over every trid the table has issued on, read right after each command's issue. kModeTridStream
+// (MimirTridConcurrent.WithPrefetcher): repeats kModeTridBatch rounds until it reads kStreamStop at kArgStopOffset (own
+// TL1, uncached load, checked before each round) or the budget, shared by every round, runs out (kCodeStreamBudget).
+// The destination is never the kernel's own TL1. After each round's data poll it stores the number of completed rounds
+// to kArgProgressOffset (own TL1) through the uncached alias. kStatusProbeFirst is the number of completed rounds.
+// kModeTridBatch and kModeAccumulate use command buffer kArgCommandBuffer (0 or 1); the other modes use command buffer
+// 0. kModeTridScopeObserver: reads the CCE's pending count of kArgTrid through command buffer 0 (kStatusProbeFirst). It
+// issues nothing.
 inline constexpr uint32_t kModeIdmaStrided = 0, kModeTridBatch = 1, kModeAccumulate = 2, kModeTridTable = 3,
                           kModeTridStream = 4, kModeTridScopeObserver = 5;
 inline constexpr uint32_t kMaxElements = 64;

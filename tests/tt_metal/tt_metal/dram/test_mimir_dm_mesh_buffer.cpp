@@ -2,10 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Port of the DRAM cases of test_quasar_mesh_buffers.cpp: host-side MeshBuffer writes and reads, no kernels.
-// InterleavedPlacement writes one page per bank through the MeshBuffer host API and checks each page with a raw view
-// read at get_address_offset(view) + address, which does not use the buffer's page mapping, then reads the buffer back.
-// WriteRead and MultipleWriteReadRounds port MeshBufferWriteReadDRAM and MeshBufferMultipleWriteReadRoundsDRAM.
+// Host-side DRAM MeshBuffer writes and reads, no kernels. InterleavedPlacement writes one page per bank through the
+// MeshBuffer host API and checks each page with a raw view read at get_address_offset(view) + address, which does not
+// use the buffer's page mapping, then reads the buffer back.
 
 #include <gtest/gtest.h>
 
@@ -36,7 +35,6 @@ namespace tt::tt_metal::mimir_test::dm_mesh_buffer {
 // InterleavedPlacement: one page per bank, a few KiB each, since the emulator's host writes are slow.
 inline constexpr uint32_t kPlacementPageBytes = 4 * 1024;
 inline constexpr uint32_t kPlacementPageWords = kPlacementPageBytes / sizeof(uint32_t);
-// Upstream sizes (test_quasar_mesh_buffers.cpp): 1024 words in 8 pages, so two pages per bank on four banks.
 inline constexpr uint32_t kUpstreamWords = 1024;
 inline constexpr uint32_t kUpstreamBytes = kUpstreamWords * sizeof(uint32_t);
 inline constexpr uint32_t kUpstreamPageBytes = kUpstreamBytes / 8;

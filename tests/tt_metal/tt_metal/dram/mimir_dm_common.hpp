@@ -34,8 +34,7 @@
 
 namespace tt::tt_metal::mimir_test {
 
-// Rdcycle cycles per kernel wait or poll. The emulated clock runs at about 85,000 cycles/s while the host polls, so
-// 2^22 is about kPollBudgetHostTime.
+// Rdcycle cycles per kernel wait or poll, paired with the host-side polling budget below.
 using cce_test_status_abi::kPollBudgetCycles;
 inline constexpr std::chrono::seconds kPollBudgetHostTime{50};
 inline constexpr std::chrono::milliseconds kRecheckDelay{500};
@@ -131,8 +130,8 @@ inline std::vector<std::vector<uint32_t>> read_status_lines(
 
 // Poisons the status line of every launch, launches `program`, which already holds their kernels, with
 // launch_on_idle_cces, waits for every status magic, ends the Program and returns each status line in launch order.
-// None when `host_deadline` passed: a kernel may still be running, and nothing else may run in this session: resetting
-// a CCE while traffic to it is in flight wedges the path to it until the emulator restarts.
+// None when `host_deadline` passed: a kernel may still be running with traffic in flight, so nothing else may run in
+// this session.
 inline CceStatuses launch_and_wait_for_statuses(
     IDevice* device,
     Program& program,
@@ -157,8 +156,8 @@ inline CceStatuses run_cce_kernels_with_deadline(
     return launch_and_wait_for_statuses(device, program, launches, host_deadline);
 }
 
-// A CCE test whose body opens the device once with open_device(), after SetUp's skips and preflight: an emulator open
-// resets the CCEs, and the RTL simulator trips on a second open. TearDown closes it.
+// A CCE test whose body opens the device once with open_device(), after SetUp's skips and preflight, so a test does
+// not reopen and reset the CCEs mid-test. TearDown closes it.
 template <typename Param>
 class MimirCceTest : public ::testing::TestWithParam<Param> {
 protected:

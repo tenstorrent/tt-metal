@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Port of quasar_addrgen / quasar_im2col: address generator 0 on a CCE runs each upstream example pattern and pops
-// its addresses into own TL1; the host compares them with the hardware loop of addrgen_api.hpp. Upstream only prints
-// the addresses. Interleaved_Banking is not ported (it needs the NoC bank table).
+// Address generator 0 on a CCE runs each configured pattern and pops its addresses into own TL1; the host compares
+// them with the hardware loop model.
 
 #include <gtest/gtest.h>
 
@@ -46,10 +45,9 @@ struct AddrgenCase {
 
 std::string case_name(const ::testing::TestParamInfo<AddrgenCase>& info) { return info.param.name; }
 
-// The hardware loop (addrgen_api.hpp): every pop advances the inner loop; on reaching its end the inner index restarts
-// at its start (0 here) and the outer loop advances; on the outer end the outer index restarts and the base advances by
-// the face size. The addrgen_api.hpp comment says the index becomes (index + stride) mod end; on a CCE it restarts
-// (Im2Col_Dilation1, whose ends are not a multiple of the stride).
+// Hardware loop model: every pop advances the inner loop; on reaching or passing its end the inner index restarts at 0
+// (rather than taking mod end) and the outer loop advances; on the outer end the outer index restarts at 0 and the
+// base advances by the face size.
 struct SideModel {
     abi::SideSpec spec;
     uint64_t base = 0;
@@ -181,7 +179,6 @@ TEST_P(MimirDmAddrgen, Pattern) {
     run_case(GetParam());
 }
 
-// The upstream QuasarAddrgenOps cases, Interleaved_Banking excepted, then the upstream QuasarIm2ColOps cases.
 INSTANTIATE_TEST_SUITE_P(
     DmSuitePort,
     MimirDmAddrgen,

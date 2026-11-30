@@ -5,8 +5,8 @@
 // Transaction IDs (trids) on CCE iDMA. Plain hart loads and stores carry no software-visible ID; the only ID point is
 // the per-hart RoCC command buffer driving iDMA, with a 4-bit TR_ID. Every case runs cce_idma_copy with an explicit
 // iDMA backend (request VC), sets the trid per command and waits on each trid's pending count, then on the data.
-// DuplicateId and BarrierThenDependentWriteAfterRead's read instead check the data once when their trids read 0
-// (kArgCheckAtAck), so an early ack fails. Remote targets are host-verified.
+// DuplicateId and BarrierThenDependentWriteAfterRead's read also check the data once when their trids read 0
+// (kArgCheckAtAck), before the normal data poll, so an early ack fails. Remote targets are host-verified.
 
 #include <gtest/gtest.h>
 
@@ -63,8 +63,8 @@ namespace abi = cce_idma_copy_abi;
 
 // cce_idma_copy's per-trid modes share one poll budget across every wait of a launch, so one budget plus launch.
 inline constexpr std::chrono::seconds kHostDeadline{300};
-// Offsets of a CCE's GDDR target in its local DRAM view, above DRAM UNRESERVED, clear of the 0x10000 GDDR offset
-// that test_mimir_dm_idma.cpp and test_mimir_dm_dram_unary.cpp use.
+// Probe offset above DRAM UNRESERVED used only to tell which of a Mimir's DRAM views is on GDDR0 and which on GDDR1;
+// no data is placed there.
 inline constexpr uint64_t kGddrTargetOffset = 0x100000;
 
 // Hart data area (tl1_data) layout of the transaction-ID cases.
@@ -802,8 +802,6 @@ TEST_P(MimirTridIdma, UniqueIdsSiblingTl1) {
         0x20);
 }
 
-// The dram_sharded Trid intent: per-command trids 0-15 writing GDDR0 (backend 0) and GDDR1 (backend 1), and reading
-// each back on backend 5.
 TEST_P(MimirTridIdma, UniqueIdsLocalGddr) {
     IDevice* device = open_device();
     run_unique_id_legs(
@@ -887,7 +885,7 @@ TEST_P(MimirTridIdma, ReuseWrap) {
 
 // 16 commands outstanding on one trid: trid 9 writing GDDR0, then trid 15 writing the sibling CCE's TL1. The trid's
 // pending count must cover more than one command, and every command's data must be in place when it reads 0 (the
-// kernel checks once at that point, kArgCheckAtAck, instead of waiting for the data).
+// kernel also checks once at that point, kArgCheckAtAck, before the normal data poll, so an early ack fails).
 TEST_P(MimirTridIdma, DuplicateId) {
     IDevice* device = open_device();
     const metal_SocDescriptor& soc = soc_desc_of(device);
@@ -968,10 +966,10 @@ std::vector<Target> saturate_destinations(bool remote) {
 
 // Each write backend with kSaturateCommands 8 KiB commands on one trid, one backend at a time, then every backend in
 // one table of 8 KiB entries, kSaturateCombinedRounds per backend, each backend on its own trid. Commands of a leg
-// share one source and one destination slot, so 8 KiB commands fit the TL1 regions. Small commands to TL1 finish
-// before the next issue (high water 1 with 256 B), so every command is kMaxBytesInPacket. The per-backend legs assert
-// more than one command pending on their trid and the combined table more than one pending in total across its trids;
-// every leg records its high water and VC space stall cycles. Reads only the hart's own TL1.
+// share one source and one destination slot, so 8 KiB commands fit the TL1 regions. Commands use kMaxBytesInPacket so
+// transfers stay in flight long enough to overlap with subsequent issues. The per-backend legs assert more than one
+// command pending on their trid and the combined table more than one pending in total across its trids; every leg
+// records its high water and VC space stall cycles. Reads only the hart's own TL1.
 TEST_P(MimirTridIdma, Saturate) {
     skip_unless_mimir_local_package();
     if (has_remote_mimir()) {
@@ -1023,8 +1021,8 @@ TEST_P(MimirTridIdma, Saturate) {
     const std::optional<std::vector<uint32_t>> status =
         run_scenario_table(device_closer_->mesh(), device, combined, "Saturate combined");
     if (status.has_value()) {
-        // A trid's previous entry is a whole round back, so the per-trid high water was 1 (on the emulator,
-        // 2026-10-22); combined saturation is the total pending over every backend's trid.
+        // Consecutive entries for the same trid are separated by a full round across all backends, so combined
+        // saturation checks total pending commands across every backend's trid rather than per-trid depth.
         record_depth("combined", *status, false);
         const uint32_t total_high_water = (*status)[abi::kStatusProbeSecond];
         const uint32_t largest_issue_gap = (*status)[abi::kStatusProbeFirst];
@@ -1036,9 +1034,9 @@ TEST_P(MimirTridIdma, Saturate) {
     }
 }
 
-// BarrierThenDependent: the upstream test_transaction_id intent in two launches, since no kernel mode waits on one trid
-// and then issues within a launch. The second launch issues the dependent transfer on the same trids. A host-verified
-// launch to GDDR gets only the per-trid ack wait; one into the hart's own TL1 also the XOR poll.
+// BarrierThenDependent: two launches, since no kernel mode waits on one trid and then issues within a launch. The
+// second launch issues the dependent transfer on the same trids. A host-verified launch to GDDR gets only the per-trid
+// ack wait; one into the hart's own TL1 also gets the XOR poll.
 
 // Write own TL1 -> GDDR0, host-verified, then read that GDDR0 slot back into own TL1, host-verified. Gates on GDDR0 and
 // on the read holding what the write wrote.
@@ -1138,8 +1136,8 @@ TEST_P(MimirTridIdma, BarrierThenDependentWriteAfterRead) {
 inline constexpr uint32_t kMultiHartCommands = 16;
 
 // All harts of one CCE issue at once, each its own GDDR region (even harts GDDR0, odd GDDR1), so no TL1 is written
-// while any hart may store its status. Each hart gets its own trid, because the pending counters may be
-// shared by every hart of the CCE.
+// while any hart may store its status. Each hart gets its own trid because the pending counters are shared by every
+// hart of the CCE.
 TEST_P(MimirTridIdma, MultiHart) {
     IDevice* device = open_device();
     const metal_SocDescriptor& soc = soc_desc_of(device);
@@ -1183,7 +1181,8 @@ inline constexpr uint32_t kFairnessTableEntries = abi::kNumTrids;
 
 // The parameter CCE keeps 16 trids outstanding with 64 GDDR0 writes while every other CCE runs a table of GDDR reads
 // and writes and, on 2x, D2D writes to the remote GDDR, all in one Program. Every source must finish; each one's VC
-// space and ack stalls are recorded. Only GDDR is written, so no CCE's TL1 takes a write while another stores status.
+// space and ack stalls are recorded. GDDR and each CCE's own TL1 are written; own-TL1 reads land before that CCE
+// stores its status, and no CCE writes another's TL1.
 TEST_P(MimirTridIdma, Fairness) {
     skip_unless_mimir_local_package();
     if (has_remote_mimir()) {
@@ -1458,9 +1457,8 @@ using prefetcher::PrefetcherSession;
 
 // The prefetched tensor: one-tile pages through a one-tile FIFO, so every page waits for the receiver's credit.
 inline constexpr uint32_t kPrefetchTiles = 16;
-// rdcycle budgets of the prefetcher, the receiver and the trid stream; ~400 s of host polling each, at the ~85,000
-// cycles/s the emulated clock runs while the host polls (measured for the prefetcher tests). The stream's covers its
-// first round, the queue and the whole prefetch.
+// Shared rdcycle budget for the prefetcher, receiver and trid stream; sized to cover the stream's first round, the
+// queue and the entire prefetch under host polling.
 inline constexpr uint64_t kConcurrentBudgetCycles = 1ull << 25;
 // The trid stream's host deadline: one shared budget, plus launch.
 inline constexpr std::chrono::seconds kStreamHostDeadline{500};
