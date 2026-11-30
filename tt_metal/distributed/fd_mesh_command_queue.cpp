@@ -5,7 +5,6 @@
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt_stl/fmt.hpp>
 #include "fd_mesh_command_queue.hpp"
-#include "tt_metal/common/env_lib.hpp"
 
 #include <tracy/Tracy.hpp>
 
@@ -571,9 +570,9 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
 
     // TT_METAL_WORKLOAD_FAN_OUT=1: write all devices in one parallel_for. A program on one device is updated by its
     // worker; the others are updated here first.
-    static const bool fan_out = tt::parse_env("TT_METAL_WORKLOAD_FAN_OUT", false);
-    const bool fan_out_writes =
-        fan_out && mesh_device_->impl().get_devices().size() > 1 && !mesh_workload.impl().has_per_device_runtime_args();
+    const bool fan_out_writes = mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out() &&
+                                mesh_device_->impl().get_devices().size() > 1 &&
+                                !mesh_workload.impl().has_per_device_runtime_args();
     program_writes_.clear();
     program_write_device_ids_.clear();
     if (fan_out_writes && packed_programs_.size() < mesh_workload.get_programs().size()) {
@@ -593,7 +592,8 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
             use_prefetcher_cache,
             program_cmd_seq.prefetcher_cache_used);
         const auto& local_devices = mesh_device_->impl().get_local_devices(device_range);
-        const bool update_on_worker = fan_out_writes && local_devices.size() == 1;
+        // With host transfer stats on, update here so the bytes counted are the ones written.
+        const bool update_on_worker = fan_out_writes && local_devices.size() == 1 && !host_transfer_stats_->enabled();
         if (!update_on_worker) {
             program_dispatch::update_program_dispatch_commands(
                 program.impl(),
