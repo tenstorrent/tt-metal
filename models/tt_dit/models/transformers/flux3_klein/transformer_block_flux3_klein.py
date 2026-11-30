@@ -69,6 +69,8 @@ SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     2048: (256, 256),
     512: (128, 256),
 }
+# (SP, TP) splits whose ring SDPA writes the heads side by side and reads V in the QKV layout
+HEADS_IN_ROW_SPLITS = {(8, 4), (2, 2)}
 # The ring all-gather keeps the CCL row's cores x < 4 with 2 links
 RING_SDPA_CCL_ROW_START_X = 4
 # linear1 (QKV + MLP-in as one all-gather matmul): N cores of its transposed grid, and the rows from which it runs
@@ -92,14 +94,15 @@ class Flux3KleinAttention(Attention):
     cores from RING_SDPA_CCL_ROW_START_X on, with RING_SDPA_CHUNKS_BY_LOCAL_ROWS's chunks where it has the rows
     (SP4: SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS's first; a split without a shared-table key: SP4_TP2_RING_SDPA_CHUNKS
     where neither has them). On SP8 x TP4 the ring SDPA writes the heads side by side and reads V in the QKV layout
-    (bit-identical); not yet on the DP layouts, where the extra gathered-V buffer pair has not been sized."""
+    (bit-identical), and so on SP2 x TP2 (DP8 groups): no concatenate_heads or V head split per block; not yet on DP4,
+    where the extra gathered-V buffer pair has not been sized."""
 
     @property
-    def _sp8_tp4(self) -> bool:
+    def _heads_in_row(self) -> bool:
         parallel = self.parallel_config
-        return (parallel.sequence_parallel.factor, parallel.tensor_parallel.factor) == (8, 4)
+        return (parallel.sequence_parallel.factor, parallel.tensor_parallel.factor) in HEADS_IN_ROW_SPLITS
 
-    ring_sdpa_concat_heads = ring_sdpa_v_in_row = _sp8_tp4
+    ring_sdpa_concat_heads = ring_sdpa_v_in_row = _heads_in_row
 
     def get_ring_sdpa_program_config(self, per_device_seq_len: int) -> ttnn.SDPAProgramConfig:
         sp = self.parallel_config.sequence_parallel.factor
