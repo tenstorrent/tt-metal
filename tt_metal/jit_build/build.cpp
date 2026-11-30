@@ -349,6 +349,11 @@ void JitBuildEnv::init(
     for (const auto& device_kernel_define : device_kernel_defines) {
         this->defines_ += "-D" + device_kernel_define.first + "=" + device_kernel_define.second + " ";
     }
+    // Experiment: TT_MM_THROTTLE_PERF_GLOBAL=<level> defines MM_THROTTLE for every kernel, so every compute-API matmul
+    // is throttled whether or not its op calls throttle_mm_perf (custom and experimental ops included).
+    if (const char* mm_throttle_global = std::getenv("TT_MM_THROTTLE_PERF_GLOBAL")) {
+        this->defines_ += std::string("-DMM_THROTTLE=") + mm_throttle_global + " ";
+    }
     this->defines_ += "-DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 ";
 
     if (rtoptions.get_profiler_enabled()) {
