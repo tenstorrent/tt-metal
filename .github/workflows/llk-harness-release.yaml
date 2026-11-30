@@ -3,6 +3,8 @@ name: "LLK harness release"
 # Publishes the tt-llk Python test harness as a wheel when its VERSION file changes on main
 # (tt_metal/tt-llk/docs/tests/getting_started.md, "Releasing the harness"). The wheel goes to ghcr.io as a private
 # package of this repository; its visibility and readers are package settings an organisation admin sets once.
+# A release (not a development build) goes to PyPI as well, as tt-llk-harness, through a trusted publisher (OIDC):
+# the publisher is set in the PyPI project for this repository, this workflow and the llk-harness-release environment.
 # A pull request builds and verifies the wheel and publishes nothing, and so does a manual run unless it asks to
 # publish: on main that is the release of the VERSION file (for one that failed after its merge), on any other
 # branch a development build under a tag of its own, which never moves `latest`.
@@ -135,6 +137,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # The token PyPI trusts for this workflow and environment; no PyPI password or API token is stored.
+      id-token: write
     env:
       PACKAGE: ghcr.io/${{ github.repository }}/tt-llk-harness
       RELEASE: ${{ needs.build-and-verify.outputs.release }}
@@ -241,3 +245,18 @@ jobs:
             echo "::error::The tt-llk-harness package is public. Set it to private or internal in the package settings."
             exit 1
           fi
+      # Last, so that a failed check above stops it: a version on PyPI cannot be replaced or deleted for reuse.
+      # Only a release goes there: PyPI does not accept the local version of a development build.
+      - name: Collect the wheel for PyPI
+        if: ${{ env.RELEASE == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # dist/ also holds requirements.txt, which the publish action does not accept.
+          mkdir pypi-dist
+          cp "dist/$WHEEL" pypi-dist/
+      - name: Publish the wheel to PyPI
+        if: ${{ env.RELEASE == 'true' }}
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-dist
