@@ -19,7 +19,8 @@
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
 #   weekly          3 resets (1x -r then 2x -glx_reset) + full GDDR patterns + eth link_up
 #                   + eth bandwidth + didt matmul stress (pytest, galaxy mesh)
-#                   + gddr_act_c3 GDDR ACT screen (pytest); if it passed: -glx_reset + snapshot + rerun
+#                   + gddr_act_c3 GDDR ACT screen (pytest); if it and gddr_retention passed:
+#                     -glx_reset + snapshot + both again, then 3 more rounds of gddr_retention alone
 #                   + post-test -glx_reset + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
 #   full            weekly with gddr_act_all in place of gddr_act_c3 (also rerun after -glx_reset)
@@ -30,6 +31,7 @@
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
 #                   + sys-triage bundle, if the host has the package and BMC credentials
 #   post_bmc_reboot the same as pre_bmc_reboot for now, run after the BMC reboot
+# Every tier ends with the ERISC debug dump, whatever the steps before it found.
 # The old names (light, medium, deploy, pre_reboot) still work; see DEPRECATED_TIER_ALIASES.
 #
 # Designed to match tt-metal's run_upstream_tests_vanilla.sh shape.
@@ -51,7 +53,9 @@ Tiers:
   daily           2 resets + GDDR fast-pattern stress + eth link_up + eth bandwidth
                   + post-test reset + triage + QSFP tests
   weekly          3 resets + full GDDR pattern set + eth link_up + eth bandwidth
-                  + didt matmul stress (pytest) + gddr_act_c3 (pytest, rerun after -glx_reset if it passed)
+                  + didt matmul stress (pytest) + gddr_act_c3 (pytest)
+                  + if gddr_act_c3 and gddr_retention passed: both rerun after -glx_reset,
+                    then gddr_retention 3 more times, each after -glx_reset
                   + post-test reset + triage + QSFP tests
   full            weekly with gddr_act_all in place of gddr_act_c3
                   + sys-triage: everything, for the logs on a DIIM ticket
@@ -77,6 +81,13 @@ DIAG, lspci, kernel logs, per-chip vuart) into <output dir>/logs/sys_triage/, as
 step of flash, full, pre_bmc_reboot and post_bmc_reboot only. It runs when \`sys-triage\` is on
 PATH (same .deb) and the BMC credentials are set; otherwise the phase reports SKIP with
 the reason. It never gates the run.
+
+Every tier ends with the ERISC debug dump, whatever the steps before it found: each ETH
+core read with tt-exalens (FW sections against the release ELF, the ERISC0 top frame, the
+boot postcodes) into <output dir>/logs/erisc_debug.txt, under the same python as the ETH
+status read. It decodes through eth_init-vX.Y.Z.elf for the ETH FW each chip runs, from
+--erisc-elf-dir; a chip whose ELF is not there is not inspected, and the phase names the
+ELF it needs. It never gates the run.
 
 Forwarded options (see diag_runner.py --help for details):
   --dry-run              Print intended subprocess calls without executing destructive steps
@@ -105,6 +116,9 @@ Forwarded options (see diag_runner.py --help for details):
   --bmc-user USER        BMC user for sys-triage (default: \$BMC_USER)
   --bmc-password PASS    BMC password for sys-triage (default: \$BMC_PASSWORD, preferred:
                          a flag value is visible in the process list)
+  --skip-erisc-debug     Skip the ERISC debug dump
+  --erisc-elf-dir PATH   ETH FW release ELFs for the ERISC debug dump
+                         (default: /usr/local/share/exabox/eth-fw-elf)
 EOF
 }
 
