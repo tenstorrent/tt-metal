@@ -11,7 +11,7 @@
   budget_type: merge_gate
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_wormhole.sh {split_group} 3
+    LLK_PERF_DROP_LIST=tests/perf_merge_gate_drop_wormhole.txt ./tests/run_llk_perf_wormhole.sh {split_group} 3
   skus:
     wh_n150_civ2:
       timeout: 15
@@ -20,7 +20,6 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
-    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_wormhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -30,7 +29,7 @@
   budget_type: merge_gate
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_wormhole.sh {split_group} 3
+    LLK_PERF_DROP_LIST=tests/perf_merge_gate_drop_wormhole.txt ./tests/run_llk_perf_wormhole.sh {split_group} 3
   skus:
     wh_n150_civ2:
       timeout: 15
@@ -39,7 +38,6 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
-    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_wormhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -49,7 +47,7 @@
   budget_type: merge_gate
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_wormhole.sh {split_group} 3
+    LLK_PERF_DROP_LIST=tests/perf_merge_gate_drop_wormhole.txt ./tests/run_llk_perf_wormhole.sh {split_group} 3
   skus:
     wh_n150_civ2:
       timeout: 15
@@ -58,7 +56,6 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
-    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_wormhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -68,7 +65,7 @@
   budget_type: merge_gate
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_blackhole.sh {split_group} 4
+    LLK_PERF_DROP_LIST=tests/perf_merge_gate_drop_blackhole.txt ./tests/run_llk_perf_blackhole.sh {split_group} 4
   skus:
     bh_p150b_civ2_viommu:
       timeout: 15
@@ -77,7 +74,6 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
-    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_blackhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -87,7 +83,7 @@
   budget_type: merge_gate
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_blackhole.sh {split_group} 4
+    LLK_PERF_DROP_LIST=tests/perf_merge_gate_drop_blackhole.txt ./tests/run_llk_perf_blackhole.sh {split_group} 4
   skus:
     bh_p150b_civ2_viommu:
       timeout: 15
@@ -96,7 +92,6 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
-    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_blackhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -106,7 +101,7 @@
   budget_type: merge_gate
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_blackhole.sh {split_group} 4
+    LLK_PERF_DROP_LIST=tests/perf_merge_gate_drop_blackhole.txt ./tests/run_llk_perf_blackhole.sh {split_group} 4
   skus:
     bh_p150b_civ2_viommu:
       timeout: 15
@@ -115,7 +110,6 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
-    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_blackhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -125,7 +119,7 @@
   budget_type: merge_gate
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_blackhole.sh {split_group} 4
+    LLK_PERF_DROP_LIST=tests/perf_merge_gate_drop_blackhole.txt ./tests/run_llk_perf_blackhole.sh {split_group} 4
   skus:
     bh_p150b_civ2_viommu:
       timeout: 15
@@ -134,6 +128,5 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
-    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_blackhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
