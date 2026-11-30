@@ -184,4 +184,33 @@ inline void llk_mm_throttle_emit_face_pair_nops([[maybe_unused]] const std::uint
     }
 }
 
+// Compile-time straight-line TTI_NOPs after one inline TTI_MVMUL (mvmul_idx = 0, 1, ...),
+// for kernels that issue raw MVMULs without a replay buffer (hadamard, sdpa_weighted_reduce).
+template <std::uint32_t variant_bit, std::uint32_t mvmul_idx = 0>
+inline void llk_mm_throttle_emit_mvmul_nops()
+{
+    if constexpr (llk_mm_throttle_enabled<variant_bit>())
+    {
+        constexpr int level       = llk_mm_throttle_level();
+        constexpr std::uint32_t n = (level == 1)   ? (((mvmul_idx & 1u) == 1u) ? 1u : 0u)
+                                    : (level == 2) ? (((mvmul_idx & 1u) == 0u) ? 1u : 0u)
+                                    : (level == 3) ? 1u
+                                    : (level == 4) ? (((mvmul_idx & 1u) == 0u) ? 1u : 2u)
+                                    : (level == 5) ? 2u
+                                                   : 3u;
+        if constexpr (n >= 1)
+        {
+            TTI_NOP;
+        }
+        if constexpr (n >= 2)
+        {
+            TTI_NOP;
+        }
+        if constexpr (n >= 3)
+        {
+            TTI_NOP;
+        }
+    }
+}
+
 } // namespace ckernel
