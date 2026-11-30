@@ -60,19 +60,10 @@ void reduce_rm_reader() {
     DataflowBuffer dfb_clear_value(dfb::clear_value);
     Noc noc;
 
-    // Scaler entry — pushed once, used by every compute reduce() call.
+    // Scaler entry — pushed once, used by every compute reduce() call. Full width: padded columns
+    // already hold the reduction identity, and ttsim's max-pool rejects zero scaler columns.
     const float scaler_f = __builtin_bit_cast(float, scaler_bits);
-    // Count along the reduced axis. An H reduce stages full TILE_HEIGHT slabs, so every row counts.
-    const uint32_t scaler_valid_for_reduce = []() -> uint32_t {
-        if constexpr (DIM == ckernel::ReduceDim::REDUCE_COL) {
-            return tt::constants::TILE_HEIGHT;
-        } else if constexpr (REDUCE_OP == ckernel::PoolType::SUM) {
-            return tt::constants::TILE_WIDTH;
-        } else {
-            return (W_logical < tt::constants::TILE_WIDTH) ? W_logical : tt::constants::TILE_WIDTH;
-        }
-    }();
-    dataflow_kernel_lib::prepare_reduce_scaler<dfb::scaler, REDUCE_OP, DIM>(scaler_f, scaler_valid_for_reduce);
+    dataflow_kernel_lib::prepare_reduce_scaler<dfb::scaler, REDUCE_OP, DIM>(scaler_f);
 
     // Identity template — pre-built once, reused as the pad source for every staged slab.
     const uint32_t clear_template_bytes = dfb_clear_value.get_tile_size();
