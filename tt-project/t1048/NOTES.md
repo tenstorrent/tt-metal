@@ -1,0 +1,39 @@
+# t1048: slow-camera switch table (order o278, message id 1862)
+
+no_push: renders, drivers and a table only. Nothing lands from this task.
+
+## What runs
+- Rule: `RULES.txt` (written 05:27 PST 11-30 before any clip was rendered, opened or scored; committed d5838c41fa9;
+  sha256 5bc48068f48a85e11c28eec018bcf0754a8dae95ecc89722966ddda387f69284; never rewritten). Copy in the result folder.
+- Arms: for each file (v1 Turbo `v1t`, Mystic 0.25 `v1tm025`) sampler (Euler, LCM by `MINIMAX_H3_SAMPLER=lcm`) x math
+  (served, exact = the five fidelity switches) x attention (Sol = the tree default for this cell: 3 dense steps then 5
+  sparse; dense = `H3_SOL_DENSE_JOB=1` for the request): 8 arms x 4 clips (cases 4 and 1 on wording s4, seeds 42, 43).
+  The spec's cells are the four arms on Sol (the tree default); each also runs dense ("Sol off").
+- Device: blx04 broker only, 600 s preemptable jobs, one model load a job. Labels in order: turbo-served (16 clips),
+  turbo-exact (8 dense), turbo-exactsol (8 Sol), mystic-served, mystic-exact, mystic-exactsol.
+  `run1048.sh <commit> <label>` is the job; `drive_t1048.py` the pytest driver (copied into the tree copy for the job);
+  `chain1048.sh 044720054576` submits them with `chain_job` and resumes a label that ended with exit 7.
+- After every job the chain runs `post1048.py numbers <file>` (CPU, `fasth3-cpu`, between jobs): copies clips to the
+  result folder, measures them and the chat agent's reference clips with its shimmer.py and shimser.py, writes
+  shimmer.jsonl, shimser.jsonl, times.json, judge.json, SWITCH.txt, index.html, and posts the file's rows as a note.
+  After the last label: `post1048.py bgpairs`, `tt-project/t990/bgstab.py --pairs` (about 40 s a pair, 56 pairs), `page`.
+- Raw data: /home/smarton/fasth3/data/t1048/ (ledger #6740). Result folder:
+  /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/ (ledger #6741).
+- Broker rank line `"1048": 2` in tt-project/harness/bin/fasth3-blx04-ranks.json (harness commit 17424ef2): REMOVE it at
+  the final hand-off.
+
+## State
+- 05:45 PST 11-30: scripts written, input checks pass for all six labels, post script dry-run on made-up numbers.
+  Chain launched as `ttp detach chain1048` (see chain1048.results for one line a job, chain1048.log for the detail).
+
+## Next steps (the wake after `wait1048.sh` passes)
+1. `cat tt-project/t1048/chain1048.results tt-project/t1048/chain1048.labels`; a label that did not end 0: quote the
+   last 20 lines of its job log (`/home/smarton/fasth3/data/t1048/out/044720054576-<label>/batch/run.last.log`) and its
+   first error line before naming a cause; rerun the label with `chain1048.sh 044720054576 "<label>" chain1048b`.
+2. Read SWITCH.txt, judge.json (paths.bad must be empty; noise the same for all arms of a clip), the cross-check rows
+   (a difference over 15% is named) and the reconcile gaps in times.json.
+3. Write `conclusion.txt` in the result folder (which switch closes how much of the worst-tenth and spike-height gap
+   for each file, its cost in render seconds, what is left; served defaults per cell; model card settings beside ours;
+   like-for-like = Mystic 0.25 at 8 forwards), run `fasth3-cpu python -I post1048.py page`, check index.html plays.
+4. `ttp note "result: ..."`, `ttp obligation receipt o278 "<evidence>"`, remove the ranks line (harness commit),
+   result.json with the table in `message`, every cell named, `no_push`, the follow-up proposal if a switch helps.
