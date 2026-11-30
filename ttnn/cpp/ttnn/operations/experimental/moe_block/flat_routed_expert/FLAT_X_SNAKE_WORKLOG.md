@@ -420,3 +420,22 @@ k27 -0.8, glm53 8x4-5120 -0.6, k3 4x4-2560 -0.1.
 Accuracy + determinism (52 tests) with `pin_min_ratio 4, pin_cold_sub_blocks 0` forced on, watcher + asserts: pass.
 Defaults unchanged (8 / 2); opt in with `layout=dict(pin_min_ratio=4, pin_cold_sub_blocks=0)`; on Galaxy first (pinning also
 runs inside the combine). Real per-expert counts would still tell whether the distributions here are the right family.
+
+## 2026-11-30 - what if there is no hot-expert handling at all (pin = 0)
+
+Same 364 cases (`pin_sweep2.py`), config `8:0:2` (pin 0: no pinning, and the down ring is 1.5 experts instead of 2, as the plan
+sets it for pin 0) against the current default (8:1:2) and the adaptive setting (4:1:0), one run, same conditions:
+
+| comparison | mean | worst | best | cases > +1% | > +3% | < -1% |
+|---|---|---|---|---|---|---|
+| pin off vs default | +1.33% | +20.4% | -1.8% | 126 | 49 | 14 |
+| pin off vs auto (4:1:0) | +2.85% | +20.1% | -4.0% | 188 | 111 | 28 |
+| auto vs default | -1.38% | +3.5% | -13.4% | 17 | 2 | 99 |
+
+By family, pin off vs default / vs auto: zipf +2.0 / +5.8, dirichlet +2.2 / +5.2, hotk +1.7 / +2.7, lognormal +0.4 / +1.4,
+uniform +0.7 / +0.5, bimodal +0.5 / +0.5, sparse +0.2 / +0.1. hotk: (1, 0.3) +0.7 / +4.1; (1, 0.5) +8.0 / +10.3 (up to +18% on
+glm53 4x4: one expert with half the tokens); (2, 0.3) +0.3 / +0.1; (2, 0.5) +0.5 / +2.3; (3, 0.3) +0.8 / +0.6; (3, 0.5) +0.2 / -0.9.
+By stage vs auto: glm53 4x4-10240 +5.3, glm53 8x4-10240 +4.6, glm53_flash +3.5, k3 8x4 +2.5, glm53 8x4-5120 +2.1,
+k27 +1.4, k3 4x4-2560 +0.5. Worst vs default: glm53 4x4-10240 dirichlet 1.0 (+20.4%), glm53 4x4 hotk (1, 0.5) (+18%).
+Pinning matters where one expert dominates or the skew is smooth (zipf, dirichlet), and only a little for k3 / k27 (64-row
+sub-blocks, many small experts). Not measured: how much of the pin-off cost is the smaller down ring versus the missing slicing.
