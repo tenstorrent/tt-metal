@@ -24,3 +24,6 @@ Reading, per measure (tex_ratio; fur flicker; fur amount), on the mean of the tw
   Chili's fur flicker and 1.05 x Chili's amount).
 - does not fall: anything else. A rise is reported as a rise.
 The row's answer names each of the three measures; it is not folded into one word.
+
+Added 14:07 PST 11-30: the time in the header is wrong (written ahead of the clock). This file was committed at
+14:03 PST (commit 0b1acefa95c8); row 4's first job, 718, was submitted at 14:04 PST, after it. Nothing else changed.
