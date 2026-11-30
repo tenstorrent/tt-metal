@@ -299,7 +299,7 @@ def page():
                              "(8 forwards: Euler 0.169 at shift 12, 0.150 at shift 6, LCM 0.136 and 0.129; 12 forwards: Euler 0.143 and 0.146, "
                              "LCM 0.116 at shift 12; full H3 0.078). 12 forwards, shift 6, LCM was not in it."]
     text = [best, *line2, *table, "", "Mean of the three seeds for each setting:", *means, "", "Each switch, over the other cells:", *switch, "",
-            *rules, "The yes/no is an AI's look at 2x crops, not a person's; the rules were written before any crop of a new clip was opened.",
+            "Summary: " + v["summary"], "", *rules, "The yes/no is an AI's look at 2x crops, not a person's; the rules were written before any crop of a new clip was opened.",
             "", *v["notes"], *same, "", "Card: " + v["card"]]
     (DEST / "SINGLE.txt").write_text("\n".join(text) + "\n")
     print("\n".join(text))

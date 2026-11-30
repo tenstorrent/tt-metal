@@ -96,11 +96,16 @@ setting's shimmer as a multiple of full H3's on the same seeds.
 - Checks done: all seed-6 clips share the noise hash (the two reused ones too); 0 program cache misses in the 24
   timed served clips; host load 35-57 during the jobs (others' CPU work); every clip and the three full H3 reference
   clips were encoded with 24 x264 threads (x264 header).
-- At the wake (exact jobs ended, `bash tt-project/t1036/wait1036.sh all` passes): read `chain1036.results`, check the
-  exact clips' x264 header says threads=24 and their noise hashes, view the exact sheets in
-  `/home/smarton/fasth3/private/dense-parity-v1t/single-pass/crops/sheets/` (`*_exact_1.jpg`, `_2.jpg`) and closer
-  cuts by the rules in RULES.txt; write the 24 calls into `looks.json`; then line 1 by the line-1 rule, `summary`
-  (drop "Interim"), the exact rows in `notes`, `card` (the model card's settings against the best cell); then
-  `fasth3-cpu python_env/bin/python tt-project/t1036/post1036.py page`; `ttp note` and `ttp note --to sulphur` with
-  line 1 and the path (the second ends `[Authored by AI]`); `ttp obligation receipt o278`; delete the lossless
-  intermediates of this task under `/home/smarton/fasth3/data/t1036/` (none so far: every clip is the export).
+- 2026-11-30 03:04 PST: exact done, 24 of 24, chain done fail=0. Jobs: 581 (exit 7 = out of time, 13 clips, 01:45
+  PST), 586 (exit 7, 9 clips, 02:22 PST), 593 (completed, 2 clips, 03:02 PST; it waited 02:27-02:49 PST on the
+  two-FastH3-jobs gate). 0 program cache misses in the 24 timed exact clips, reconcile gaps 0.
+- 03:13 PST (run 3778): the 24 exact looks written into `looks.json` (seed 6 on closer cuts, seeds 15 and 7 on the
+  sheets). Over all 48: seed-6 face 0 of 16 yes; seed-15 counter 15 of 16 (only served 8 forwards shift 6 Euler no);
+  seed-7 wheel 8 of 8 LCM yes, 0 of 8 Euler yes. Line 1 by the line-1 rule: `closest to full H3: none below 0.110`
+  (exact math, 12 forwards, shift 12, LCM: 0.097, 0.128, 0.106; 45.5 s; the same on served math 0.116 at 25.1 s; full
+  H3 0.078). `post1036.py page` now prints the summary in SINGLE.txt; final SINGLE.txt (95 lines) and index.html (48
+  clips, none unjudged) written. Sent: `ttp note` result, sulphur note 08a0d7b98b595cbb, receipt on o278.
+- Not done, with the reason (also in `looks.json` notes): no PSNR/PCC (every switch changes the sample), no VBench
+  and no audio check (nothing lands and no setting passed the face rule).
+- Data kept: `/home/smarton/fasth3/data/t1036/out` (889 MB: the 46 exported clips and their audio arrays; no lossless
+  video was written), ledger entries #6728, #6729. Nothing is left to do in this task.
