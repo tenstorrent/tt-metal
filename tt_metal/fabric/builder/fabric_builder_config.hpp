@@ -72,9 +72,13 @@ static constexpr std::size_t num_sender_channels_2d_with_vc2 = num_sender_channe
 // Without VC2 -- used for firmware CT args and L1 layout when VC2 is disabled.
 static constexpr std::size_t num_max_sender_channels_without_vc2 =
     std::max({num_sender_channels_1d, num_sender_channels_2d});
-// Absolute maximum -- used for host-side array sizing.
-static constexpr std::size_t num_max_sender_channels =
+// The ceiling with VC2's one worker sender (a fabric whose VC2 doesn't forward): firmware CT args and L1 layout.
+static constexpr std::size_t num_max_sender_channels_without_vc2_forwarding =
     std::max({num_sender_channels_1d, num_sender_channels_2d_with_vc2});
+// A forwarding VC2's senders: one per other direction it turns from, Z included (inter-domain fabrics).
+static constexpr std::size_t num_sender_channels_vc2_forwarding = 4;
+// Absolute maximum -- used for host-side array sizing.
+static constexpr std::size_t num_max_sender_channels = num_sender_channels_2d + num_sender_channels_vc2_forwarding;
 static constexpr std::size_t num_receiver_channels_1d = 1;
 // Without VC2 -- VC2 receiver is added dynamically.
 static constexpr std::size_t num_receiver_channels_2d = 2;  // VC0(1) + VC1(1)
@@ -155,6 +159,11 @@ uint32_t get_num_used_sender_channel_count(Topology topology);
 uint32_t get_num_tensix_sender_channels(Topology topology, tt::tt_fabric::FabricTensixConfig fabric_tensix_config);
 
 uint32_t get_downstream_edm_count(bool is_2D_routing, bool vc2_forwards = false);
+// The fabric's sender channel ceiling (firmware MAX_NUM_SENDER_CHANNELS, the L1 layout, per-channel args): wider only
+// where VC2 forwards, so other fabrics keep theirs.
+constexpr uint32_t get_max_sender_channel_count(bool vc2_forwards) {
+    return vc2_forwards ? num_max_sender_channels : num_max_sender_channels_without_vc2_forwarding;
+}
 
 uint32_t get_vc0_downstream_edm_count(bool is_2D_routing, bool express_routing_enabled = false);
 

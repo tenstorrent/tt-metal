@@ -170,6 +170,12 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
         "TT_METAL_FABRIC_TRIMMING_OVERRIDE and TT_METAL_ENABLE_CHANNEL_TRIMMING_CAPTURE are mutually exclusive. "
         "Capture mode instruments routers to record usage; override mode applies forced channel settings. "
         "Enable only one at a time.");
+    TT_FATAL(
+        !(rtoptions.get_fabric_inter_domain() &&
+          (rtoptions.has_fabric_trimming_profile() || rtoptions.has_fabric_trimming_override() ||
+           rtoptions.get_enable_channel_trimming_capture())),
+        "Channel trimming isn't supported with TT_METAL_FABRIC_INTER_DOMAIN yet: its routers have more sender channels "
+        "than the trimming records hold.");
     if (rtoptions.has_fabric_trimming_profile()) {
         // Multi-rank: the profile path may be a directory of per-rank captures; each rank
         // resolves and loads only its own file (override lookups are per-local-router).
