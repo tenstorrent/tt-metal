@@ -402,6 +402,18 @@ class PrefillDecodeModel:
                 )
                 self.pf = self.stacks[0]["pf"] = StackPrefill(runtime, caches, mesh_device, pb.MESH, trace=True)
                 for i, (stack, work) in enumerate(zip(self.stacks[1:], self.work_reserves), start=1):
+                    # A capture that runs out of DRAM leaves the trace open and the board down (2026-11-26 00:06;
+                    # 2026-11-30 18:33, rung R1: a 4,096-row second stack in a range sized by the PASS's work area,
+                    # 656 MB against the 672 MB a capture took). So the range is held against what the first
+                    # capture took, by the rows (measured: 673 / 338 / 171 MB at 4,096 / 2,048 / 1,024 rows), with
+                    # half as much again and 64 MB: refused HERE, before anything is plugged or captured.
+                    have = work.size * banks >> 20
+                    takes = int(self.capture_peak_mb * stack["rows"] / self.stacks[0]["rows"])
+                    assert have >= int(1.5 * takes) + 64, (
+                        f"prefill stack {i} ({stack['rows']} rows a pass): its capture's work range is {have} MB a chip, "
+                        f"and a capture of that many rows takes about {takes} MB (the first stack's took "
+                        f"{self.capture_peak_mb}): {int(1.5 * takes) + 64} MB are asked for (short_work_mb / HY4_SHORT_WORK_MB)"
+                    )
                     # the next stack's capture: its range is the only free DRAM (the first capture never wrote it)
                     held = RS.buffers(mesh_device, "DRAM")
                     work.plug()
