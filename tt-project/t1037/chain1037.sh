@@ -36,12 +36,13 @@ device_fault_after() {
   return 1
 }
 # Task 1036's jobs go ahead of ours when both wait (spec): its chain between two jobs (its CPU step) is about to
-# submit, so ours waits for that job to be in the broker and then queues behind it. Its chain ended or stuck for
-# 20 minutes: ours goes.
+# submit, so ours waits for that job to be in the broker and then queues behind it. Its chain ended, not running
+# (a reboot took it and nothing relaunched it yet) or without a job for 20 minutes: ours goes.
 yield_1036() {
   local n=0
   while [ $n -lt 20 ]; do
     bash $P/t1036/wait1036.sh all > /dev/null 2>&1 && return 0
+    pgrep -f "t1036/chain1036[.]sh" > /dev/null 2>&1 || return 0
     tt-device-mcp status 2>/dev/null | awk '/^RECENT/ { exit } /t1036\/run1036/ { f = 1 } END { exit !f }' && return 0
     n=$((n + 1)); sleep 60
   done
