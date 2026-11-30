@@ -274,11 +274,13 @@ def _run_conv(
     except RuntimeError as exc:
         # Height-sharded conv keeps the whole weight matrix in each core's L1. The largest layers'
         # bfloat8_b weights fit there, but the 2-byte bfloat16 stand-in can not (e.g. W: 4608 x 512,
-        # 4.7 MB). Only excuse convs whose bfloat16 weights alone are large, so an L1 overflow from
-        # anything else still fails. The two strings are the DFB and circular-buffer L1 checks.
+        # 4.7 MB). Only excuse a conv whose bfloat16 weights alone are bigger than a core's free L1,
+        # so an L1 overflow from anything else still fails. The two strings are the DFB and
+        # circular-buffer L1 checks.
         bf16_weight_bytes = in_ch * kernel * kernel * out_ch * 2
+        weights_cannot_fit = bf16_weight_bytes > ttnn.get_max_worker_l1_unreserved_size()
         out_of_l1 = any(m in str(exc) for m in ("exceeds Tensix unreserved L1 size", "beyond max L1 size"))
-        if w_dtype == ttnn.bfloat16 and w_dt == "bfp8" and bf16_weight_bytes > 2**20 and out_of_l1:
+        if w_dtype == ttnn.bfloat16 and w_dt == "bfp8" and weights_cannot_fit and out_of_l1:
             pytest.xfail(
                 "bfloat16 stand-in weights do not fit in L1 for this conv; run it with "
                 "TTNN_GRAPH_OPS_BF8_AS_MXFP8R or TTNN_GRAPH_OPS_BF8_AS_MXFP8P"
