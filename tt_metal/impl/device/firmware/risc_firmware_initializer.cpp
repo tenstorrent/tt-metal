@@ -18,6 +18,7 @@
 
 #include "context/metal_context.hpp"
 #include "debug/l1_ecc_halt.hpp"
+#include "device/device_event_listener.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -245,8 +246,12 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
                 throw;
             }
         }
-        l1_ecc_halt_events_ =
-            std::make_unique<internal::L1EccHaltEventListener>(descriptor_->metal_context(), device_ids);
+        std::vector<internal::DeviceEventHandler> event_handlers;
+        if (auto handler = internal::l1_ecc_halt_event_handler(descriptor_->metal_context())) {
+            event_handlers.push_back(std::move(*handler));
+        }
+        device_events_ = std::make_unique<internal::DeviceEventListener>(
+            *cluster_.get_driver(), device_ids, std::move(event_handlers));
     }
     initialized_ = true;
 }
@@ -274,7 +279,7 @@ void RiscFirmwareInitializer::teardown_simulator_ethernet_cores() {
 }
 
 void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*init_done*/) {
-    l1_ecc_halt_events_.reset();
+    device_events_.reset();
     auto all_devices = cluster_.all_chip_ids();
 
     if (!cluster_.is_mock_or_emulated()) {

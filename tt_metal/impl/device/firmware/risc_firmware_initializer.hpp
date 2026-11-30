@@ -23,7 +23,7 @@ namespace tt::tt_metal {
 
 class dispatch_core_manager;
 namespace internal {
-class L1EccHaltEventListener;
+class DeviceEventListener;
 }  // namespace internal
 
 class RiscFirmwareInitializer : public FirmwareInitializer {
@@ -126,7 +126,7 @@ private:
     std::unordered_map<tt::ChipId, std::vector<uint32_t>> tensor_prefetcher_signal_noc_xy_;
 
     // Reads device events while the firmware runs; started after launch, stopped first at teardown.
-    std::unique_ptr<internal::L1EccHaltEventListener> l1_ecc_halt_events_;
+    std::unique_ptr<internal::DeviceEventListener> device_events_;
 
     bool initialized_ = false;
 };

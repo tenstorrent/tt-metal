@@ -7,14 +7,13 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
-#include <exception>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-umd-workload/cluster_device_event_listener.hpp>
 #include <tt-umd/tt_device/device_event_reader.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -33,9 +32,6 @@ constexpr uint32_t l1_ecc_polls_per_clock_read = 1024;
 static_assert(std::has_single_bit(l1_ecc_polls_per_clock_read));
 // A released BRISC returns from the handler within its first few instructions.
 constexpr auto brisc_release_timeout = std::chrono::milliseconds(100);
-constexpr size_t events_per_read = 16;
-// KMD's TT_EVENT_TYPE_FW_EVENTS_LOST: ARC dropped records before KMD read them; data[0] counts them.
-constexpr uint16_t fw_events_lost_event_type = 0x8000;
 
 // Mock devices have no registers to read, and ttsim exits on any ECC register access.
 bool is_blackhole_silicon(const MetalContext& ctx) {
@@ -259,80 +255,20 @@ void L1EccHaltWatch::poll() {
     check_now();
 }
 
-L1EccHaltEventListener::L1EccHaltEventListener(MetalContext& ctx, const std::set<ChipId>& device_ids) : ctx_(ctx) {
+std::optional<DeviceEventHandler> l1_ecc_halt_event_handler(MetalContext& ctx) {
     if (!l1_ecc_halt_enabled(ctx)) {
-        return;
+        return std::nullopt;
     }
-    std::set<ChipId> uncovered_chip_ids;
-    try {
-        listener_ = ctx.get_cluster().get_driver()->create_event_listener(device_ids, &uncovered_chip_ids);
-    } catch (const std::exception& e) {
-        log_debug(tt::LogMetal, "No device event listener: {}", e.what());
-        return;
-    }
-    log_debug(
-        tt::LogMetal,
-        "L1 ECC halt events read from {} of {} chips",
-        device_ids.size() - uncovered_chip_ids.size(),
-        device_ids.size());
-    if (uncovered_chip_ids.size() == device_ids.size()) {
-        listener_.reset();
-        return;
-    }
-    thread_ = std::thread([this] { run(); });
-}
-
-L1EccHaltEventListener::~L1EccHaltEventListener() {
-    if (!thread_.joinable()) {
-        return;
-    }
-    stop_.store(true, std::memory_order_release);
-    listener_->cancel();
-    thread_.join();
-}
-
-void L1EccHaltEventListener::run() {
-    try {
-        while (!stop_.load(std::memory_order_acquire)) {
-            for (const umd::ChipEventBatch& chip_batch : listener_->read(events_per_read)) {
-                const ChipId device_id = chip_batch.chip_id;
-                const umd::DeviceEventBatch& batch = chip_batch.batch;
-                if (batch.lost != 0 || batch.device_lost) {
-                    log_warning(
-                        tt::LogMetal,
-                        "Chip {}: {} device events lost{}; checking for L1 ECC halts",
-                        device_id,
-                        batch.lost,
-                        batch.device_lost ? " to a device reset or removal" : "");
-                    ctx_.set_l1_ecc_halt_event(true);
-                }
-                for (const umd::DeviceEvent& e : batch.events) {
-                    if (e.type == fw_events_lost_event_type) {
-                        log_warning(
-                            tt::LogMetal,
-                            "Chip {}: ARC lost {} device events; checking for L1 ECC halts",
-                            device_id,
-                            e.data[0]);
-                        ctx_.set_l1_ecc_halt_event(true);
-                    } else if (e.type == l1_ecc_halt_event_type) {
-                        log_debug(
-                            tt::LogMetal,
-                            "Chip {}: halt event, source 0x{:x}, cause 0x{:x}",
-                            device_id,
-                            e.source,
-                            e.cause);
-                        ctx_.set_l1_ecc_halt_event(true);
-                    }
-                }
-            }
-        }
-    } catch (const std::exception& e) {
-        log_warning(
-            tt::LogMetal,
-            "Stopped reading device events: {}. L1 ECC halts are reported after {} s instead.",
-            e.what(),
-            l1_ecc_check_interval.count());
-    }
+    return DeviceEventHandler{
+        .type = l1_ecc_halt_event_type,
+        .on_event =
+            [&ctx](ChipId device_id, const umd::DeviceEvent& e) {
+                log_debug(
+                    tt::LogMetal, "Chip {}: halt event, source 0x{:x}, cause 0x{:x}", device_id, e.source, e.cause);
+                ctx.set_l1_ecc_halt_event(true);
+            },
+        .on_lost = [&ctx](ChipId /*device_id*/) { ctx.set_l1_ecc_halt_event(true); },
+    };
 }
 
 }  // namespace tt::tt_metal::internal
