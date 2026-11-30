@@ -34,7 +34,7 @@ All new experimental ("FAFO") work must reside in the `tt::tt_metal::experimenta
   - An expiration notice (e.g., "This is deprecated and will be removed.").
   - Specific instructions for the end user on how to refactor (e.g., "Replace with...").
 - Flag any PR that removes a stable API symbol without a prior deprecation.
-- Flag any PR that removes a `[[deprecated]]` symbol before its removal window opens. This applies in every directory, also in `experimental/` and `internal/`, because a deprecation is a promise to users.
+
 
 ### Graduation to Stable
 
