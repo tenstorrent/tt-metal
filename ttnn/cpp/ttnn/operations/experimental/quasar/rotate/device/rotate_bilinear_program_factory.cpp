@@ -157,6 +157,7 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
     const DFBSpecName IN_DFB{"in"};      // reader -> compute: the 4 corner sticks of an output point
     const DFBSpecName SCALAR{"scalar"};  // reader -> compute: the bilinear weights of an output point
     const DFBSpecName OUT_DFB{"out"};
+    const DFBSpecName STAGE{"stage"};  // Quasar: compute -> writer, one full-tile-untilized stick per entry
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
     const KernelSpecName COMPUTE{"compute"};                  // any input or output sharded
@@ -169,6 +170,16 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
     const bool single_partial_output_fits_in_face =
         last_output_tile_is_partial && input_channels <= tt::constants::FACE_WIDTH;
     const uint32_t output_face_r_dim = 1, output_num_faces = single_partial_output_fits_in_face ? 1U : 2U;
+    // Quasar: the fused tilize + reduce (unpack_tilizeA_B / reduce_tile_math) takes its tile shape from the DFB
+    // metadata and needs a full 32x32 (4-face) SrcA tile and a single 1x16 face for the SrcB weights, as in the
+    // Quasar pool copy. The reader writes only the first REDUCTION_SIZE rows of each input page; the remaining
+    // rows were zeroed by the reader at start and are never written, so summing them adds nothing.
+    const bool is_quasar = device->arch() == tt::ARCH::QUASAR;
+    const tt::tt_metal::Tile input_tile =
+        is_quasar ? tt::tt_metal::Tile() : tile_for_face_geometry(input_face_r_dim, input_num_faces);
+    const tt::tt_metal::Tile scalar_tile =
+        is_quasar ? tt::tt_metal::Tile::from_face_grid(1, 1, {1, tt::constants::FACE_WIDTH})
+                  : tile_for_face_geometry(scalar_face_r_dim, scalar_num_faces);
 
     std::vector<ScratchpadSpec> scratchpads;
     scratchpads.push_back(ScratchpadSpec{
@@ -186,16 +197,19 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
         .entry_size = input_dfb_page_size,
         .num_entries = BUFFERING_FACTOR,
         .data_format_metadata = input_dfb_data_format,
-        .tile_format_metadata = tile_for_face_geometry(input_face_r_dim, input_num_faces),
+        .tile_format_metadata = input_tile,
     });
 
-    const uint32_t scalar_dfb_page_size = tt::tile_size(input_dfb_data_format);
+    // Quasar addresses a DFB's entries by the size of its tile metadata, so an entry must be exactly one tile:
+    // a full-tile entry under the 1x16 scalar tile made every other stick read zero weights.
+    const uint32_t scalar_dfb_page_size =
+        is_quasar ? scalar_tile.get_tile_size(input_dfb_data_format) : tt::tile_size(input_dfb_data_format);
     dfbs.push_back(DataflowBufferSpec{
         .unique_id = SCALAR,
         .entry_size = scalar_dfb_page_size,
         .num_entries = BUFFERING_FACTOR,
         .data_format_metadata = input_dfb_data_format,
-        .tile_format_metadata = tile_for_face_geometry(scalar_face_r_dim, scalar_num_faces),
+        .tile_format_metadata = scalar_tile,
     });
 
     const uint32_t out_ntiles_c =
@@ -203,16 +217,29 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
     const uint32_t output_dfb_page_size = tt::constants::FACE_WIDTH * element_size;
     const uint32_t output_dfb_pages =
         any_sharded ? output_nsticks_per_core * out_ntiles_c : out_ntiles_c * BUFFERING_FACTOR;
-    // The legacy output buffer also carried an explicit {1, FACE_WIDTH} tile when a single partial output
-    // fits in one face; that is the same tile its face geometry ({1, 1}) lowers to.
-    dfbs.push_back(DataflowBufferSpec{
-        .unique_id = OUT_DFB,
-        .entry_size = output_dfb_page_size,
-        .num_entries = output_dfb_pages,
-        .data_format_metadata = output_dfb_data_format,
-        .tile_format_metadata = tile_for_face_geometry(output_face_r_dim, output_num_faces),
-        .borrowed_from = any_sharded ? std::optional<TensorParamName>{OUTPUT} : std::nullopt,
-    });
+    // Quasar: the compute kernel cannot pack a 1-row stick straight into the output (#64327 packs the wrong
+    // DEST rows), so it packs each stick as full 32x32 untilized tiles into a stage entry and the writer copies
+    // row 0 of the entry to the output, sharded or not (PACK_TO_STAGE; same workaround as the Quasar pool copy).
+    const bool pack_to_stage = is_quasar;
+    if (pack_to_stage) {
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = STAGE,
+            .entry_size = in_ntiles_c * tt::tile_size(output_dfb_data_format),
+            .num_entries = BUFFERING_FACTOR,
+            .data_format_metadata = output_dfb_data_format,
+        });
+    } else {
+        // The legacy output buffer also carried an explicit {1, FACE_WIDTH} tile when a single partial output
+        // fits in one face; that is the same tile its face geometry ({1, 1}) lowers to.
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = OUT_DFB,
+            .entry_size = output_dfb_page_size,
+            .num_entries = output_dfb_pages,
+            .data_format_metadata = output_dfb_data_format,
+            .tile_format_metadata = tile_for_face_geometry(output_face_r_dim, output_num_faces),
+            .borrowed_from = any_sharded ? std::optional<TensorParamName>{OUTPUT} : std::nullopt,
+        });
+    }
 
     auto* input_buffer = input_tensor.buffer();
     TT_FATAL(input_buffer != nullptr, "Input tensor must be allocated on device for rotate operation");
@@ -264,7 +291,7 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
                      "fill_value_bits"},
             },
         // The legacy ReaderConfigDescriptor, i.e. the reader default.
-        .hw_config = ttnn::create_reader_datamovement_config(),
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     });
 
     const uint32_t in_nblocks_c =
@@ -285,7 +312,20 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
     // which both quasar grid_sample and quasar rotate bind. Rotate runs it without a split reader and
     // with row-major output, so only the reader-0 input / scalar DFBs and the output DFB are bound.
     auto make_compute_spec = [&](const KernelSpecName& name, uint32_t total_interpolations) {
-        const auto pool_defines_map = pool::get_defines(pool::Pool2DType::AVG_POOL2D);
+        auto compute_defines = KernelSpec::CompilerOptions::Defines(pool::get_defines(pool::Pool2DType::AVG_POOL2D));
+        KernelSpec::CompileTimeArgs compute_compile_time_args = {
+            {"in_ntiles_c", in_ntiles_c},
+            {"window_size_hw", REDUCTION_SIZE},
+            {"split_reader", 0U},
+            {"max_out_sticks_per_core", total_interpolations},
+            {"in_c", input_channels},
+            {"in_nblocks_c", in_nblocks_c},
+            {"max_sticks_for_reduction", MAX_ROWS_FOR_REDUCTION},
+            {"one_scalar_per_core", ONE_SCALAR_PER_CORE ? 1U : 0U},
+            {"is_output_tiled", 0U},
+            {"is_output_block_format", 0U},
+            {"force_max_tiles_per_reduction_4", 0U},  // off for rotate
+        };
         Group<DFBBinding> compute_dfb_bindings = {
             DFBBinding{
                 .dfb_spec_name = IN_DFB,
@@ -297,13 +337,23 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
                 .accessor_name = "scalar_0",
                 .endpoint_type = DFBEndpointType::CONSUMER,
             },
-            DFBBinding{
+        };
+        if (pack_to_stage) {
+            compute_defines.emplace("PACK_TO_STAGE", "1");
+            compute_compile_time_args["max_tiles_per_reduction"] = MAX_TILES_PER_REDUCTION;
+            compute_dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = STAGE,
+                .accessor_name = "stage",
+                .endpoint_type = DFBEndpointType::PRODUCER,
+            });
+        } else {
+            compute_dfb_bindings.push_back(DFBBinding{
                 .dfb_spec_name = OUT_DFB,
                 .accessor_name = "out",
                 .endpoint_type = DFBEndpointType::PRODUCER,
-            },
-        };
-        if (any_sharded) {
+            });
+        }
+        if (any_sharded && !pack_to_stage) {
             // The packed sticks land straight in the resident output shard and nothing drains them.
             compute_dfb_bindings.push_back(DFBBinding{
                 .dfb_spec_name = OUT_DFB,
@@ -318,24 +368,11 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
                 "compute_pool_2d.cpp",
             .compiler_options =
                 {
-                    .defines = KernelSpec::CompilerOptions::Defines(pool_defines_map),
+                    .defines = std::move(compute_defines),
                     .opt_level = KernelBuildOptLevel::O3,
                 },
             .dfb_bindings = std::move(compute_dfb_bindings),
-            .compile_time_args =
-                {
-                    {"in_ntiles_c", in_ntiles_c},
-                    {"window_size_hw", REDUCTION_SIZE},
-                    {"split_reader", 0U},
-                    {"max_out_sticks_per_core", total_interpolations},
-                    {"in_c", input_channels},
-                    {"in_nblocks_c", in_nblocks_c},
-                    {"max_sticks_for_reduction", MAX_ROWS_FOR_REDUCTION},
-                    {"one_scalar_per_core", ONE_SCALAR_PER_CORE ? 1U : 0U},
-                    {"is_output_tiled", 0U},
-                    {"is_output_block_format", 0U},
-                    {"force_max_tiles_per_reduction_4", 0U},  // off for rotate
-                },
+            .compile_time_args = std::move(compute_compile_time_args),
             .hw_config = compute_hw_config,
         };
     };
@@ -345,7 +382,8 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
         kernels.push_back(make_compute_spec(COMPUTE, output_nsticks_per_core));
         work_units.push_back(WorkUnitSpec{
             .name = "rotate_bilinear",
-            .kernels = {READER, COMPUTE},
+            .kernels =
+                pack_to_stage ? Group<KernelSpecName>{READER, COMPUTE, WRITER} : Group<KernelSpecName>{READER, COMPUTE},
             .target_nodes = all_cores,
         });
     } else {
@@ -367,7 +405,42 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
         }
     }
 
-    if (!any_sharded) {
+    const bool has_writer = !any_sharded || pack_to_stage;
+    if (pack_to_stage) {
+        KernelSpec::CompilerOptions::Defines writer_defines;
+        KernelSpec::CompileTimeArgs writer_compile_time_args = {
+            {"entries_per_stick", 1U},
+            {"entry_nbytes", input_channels * element_size},
+        };
+        if (any_sharded) {
+            writer_defines.emplace("OUTPUT_SHARDED", "1");
+            writer_compile_time_args["output_stick_stride"] = output_tensor.buffer()->aligned_page_size();
+        }
+        kernels.push_back(KernelSpec{
+            .unique_id = WRITER,
+            .source = "ttnn/cpp/ttnn/operations/experimental/quasar/grid_sample/device/kernels/dataflow/"
+                      "writer_grid_sample_stage.cpp",
+            .compiler_options = {.defines = std::move(writer_defines)},
+            .dfb_bindings =
+                {
+                    DFBBinding{
+                        .dfb_spec_name = STAGE,
+                        .accessor_name = "stage",
+                        .endpoint_type = DFBEndpointType::CONSUMER,
+                    },
+                },
+            .tensor_bindings =
+                {
+                    TensorBinding{
+                        .tensor_parameter_name = OUTPUT,
+                        .accessor_name = "output",
+                    },
+                },
+            .compile_time_args = std::move(writer_compile_time_args),
+            .runtime_arg_schema = {.runtime_arg_names = {"num_sticks_to_write", "start_stick_id"}},
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        });
+    } else if (!any_sharded) {
         const uint32_t output_stick_size = input_channels * element_size;
         auto* output_buffer = output_tensor.buffer();
         TT_FATAL(output_buffer != nullptr, "Output tensor must be allocated on device for rotate operation");
@@ -447,12 +520,13 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
                 {"fill_value_bits", static_cast<uint32_t>(fill_value_bits)},
             });
 
-        if (!any_sharded) {
+        if (has_writer) {
+            // A sharded stage writer drains every stick the compute kernel packs into this core's shard.
             AddRuntimeArgsForNode(
                 writer_run_args.runtime_arg_values,
                 core,
                 {
-                    {"num_sticks_to_write", num_sticks},
+                    {"num_sticks_to_write", any_sharded ? output_nsticks_per_core : num_sticks},
                     {"start_stick_id", start_stick_id},
                 });
         }
@@ -463,7 +537,7 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
     // The compute kernels have no runtime args, so they need no KernelRunArgs entry.
     ProgramRunArgs run_args;
     run_args.kernel_run_args.push_back(std::move(reader_run_args));
-    if (!any_sharded) {
+    if (has_writer) {
         run_args.kernel_run_args.push_back(std::move(writer_run_args));
     }
     run_args.tensor_args = {

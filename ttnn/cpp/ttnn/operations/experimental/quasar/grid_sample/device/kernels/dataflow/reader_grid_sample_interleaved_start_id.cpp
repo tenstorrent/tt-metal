@@ -56,7 +56,7 @@ void kernel_main() {
     */
     DataflowBuffer input_dfb(dfb::in);
     DataflowBuffer scalar_dfb(dfb::scalar);
-    zero_out_tiles<dfb::in>(noc, input_dfb);
+    zero_out_input_dfb(noc, input_dfb);
 
     // Calculate starting batch from starting spatial position (avoid division in loop)
     uint32_t curr_batch = start_page_id / output_hw_size;

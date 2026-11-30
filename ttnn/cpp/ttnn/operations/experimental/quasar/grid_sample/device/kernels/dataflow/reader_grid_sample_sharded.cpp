@@ -94,7 +94,7 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer input_dfb(dfb::in);
     DataflowBuffer scalar_dfb(dfb::scalar);
-    zero_out_tiles<dfb::in>(noc, input_dfb);
+    zero_out_input_dfb(noc, input_dfb);
 
     // This core's grid shard, read in place. It was written by the host or another core's NoC writes,
     // which bypass the DM cache on Quasar, so hold a lock over the whole shard: acquiring it invalidates

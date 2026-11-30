@@ -22,6 +22,15 @@ constexpr uint32_t STANDARD_GRID_ELEMENTS_PER_POINT = 2;
 constexpr uint32_t DTYPE_BFLOAT16 = 0;
 constexpr uint32_t DTYPE_FLOAT32 = 1;
 
+// Zero every byte of the input DFB's ring once, before the first reserve_back. The readers write only the
+// REDUCTION_SIZE corner rows of each page, so the rest of a page must already be zero: on Quasar the reduce
+// reads each input page as a full 32x32 tile, and a page can hold several tiles (one per 32 channels).
+template <typename DFB>
+ALWI void zero_out_input_dfb(Noc noc, DFB& input_dfb) {
+    noc.async_write_zeros(input_dfb, input_dfb.get_total_size_bytes());
+    noc.write_zeros_l1_barrier();
+}
+
 // Utility functions
 ALWI bool is_coordinate_valid(int32_t coord, uint32_t max_size) {
     return (coord >= 0) && (coord < static_cast<int32_t>(max_size));
