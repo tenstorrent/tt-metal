@@ -23,7 +23,7 @@
 // the loopback HSIO0.eth0 <-> HSIO1.eth0 up in packet mode, as for KeraunosEthSend; without it their kernels hang
 // until the host timeout, so leave them out of the filter unless bring-up started the loopback:
 //   export TT_METAL_EMU_SERVER=<host>:<port>
-//   export TT_METAL_EMU_SOC_DESC=$TT_METAL_HOME/tt_metal/third_party/umd/tests/soc_descs/mmk.yaml
+//   export TT_METAL_EMU_SOC_DESC=$TT_METAL_HOME/tt_metal/third_party/umd/descriptors/soc_descs/mmk.yaml
 //   export TT_METAL_SLOW_DISPATCH_MODE=1
 //   B=./build/test/tt_metal/perf_microbenchmark/keraunos/test_keraunos_ubench
 //   $B --gtest_filter='-*KeraunosUbenchEth*'   # on-chip
@@ -166,13 +166,17 @@ struct LatencyRun {
     uint32_t payload_bytes = 0;
 };
 
+// Every kernel is built with KERAUNOS_CCE_NOC, which cce_noc.h and eth_cce_send.h require.
 KernelHandle create(Program& program, const char* name, const Hsio& core, uint32_t hart) {
     return CreateKernel(
         program,
         kernel_path(name),
         core.logical,
         EthernetConfig{
-            .eth_mode = Eth::IDLE, .noc = NOC::NOC_0, .processor = static_cast<DataMovementProcessor>(hart)});
+            .eth_mode = Eth::IDLE,
+            .noc = NOC::NOC_0,
+            .processor = static_cast<DataMovementProcessor>(hart),
+            .defines = {{"KERAUNOS_CCE_NOC", "1"}}});
 }
 
 std::vector<uint32_t> pattern(uint32_t hart, uint32_t bytes) {

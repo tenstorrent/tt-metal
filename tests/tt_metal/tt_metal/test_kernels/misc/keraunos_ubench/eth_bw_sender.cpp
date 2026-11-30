@@ -33,6 +33,9 @@ using namespace keraunos_ubench;
 namespace eb = keraunos_ubench::eth_bw;
 namespace cce_eth = internal_::cce_eth;
 
+// eth_cce_send.h handles CCE0 only; a kernel is built per CCE.
+static_assert(experimental::keraunos::my_eth_cce() == 0, "Keraunos ubench Ethernet kernels run on CCE0");
+
 namespace {
 
 constexpr uint32_t kHart = 0;
@@ -64,7 +67,6 @@ void kernel_main() {
 
     volatile Result* r = result_block(base, kHart);
     r->status = kStatusRunning;
-    cce_eth::check_on_cce0();
 
     const uint32_t data = base + src_offset(kHart);
     const volatile uint32_t* ack = uncached(base + kEthAckOffset);
