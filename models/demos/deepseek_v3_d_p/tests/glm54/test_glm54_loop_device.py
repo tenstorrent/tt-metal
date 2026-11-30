@@ -15,14 +15,15 @@ Checks, all on rows < ROWS (below index_topk every causal key is selected and a 
 so the CPU reference needs only those rows):
 
 * Teacher-forced, per step: each CPU step on the device's own input against the device's output. Gates: the
-  reference op at GATE_PCC on x_k and the update x_k - x_{k-1}, and the per-token beta implied by the update
-  (scale check). Layers: the layer's contribution (output - input) at LAYER_DELTA_PCC, the q171.2.3 load bar.
+  gate bars (``accuracy.BARS``) on x_k, the update x_k - x_{k-1} and the per-token beta implied by the update
+  (scale checks: NRMSE and the update's gain). Layers: the layer's contribution (output - input) under the
+  contribution bar (PCC 0.95, the load bar, plus NRMSE and gain).
   The block after each gate (pass-2 entry, coda entry) must also fit the gate output better than either gate
   input (attribution: catches a skipped gate, which the contribution bar alone misses after gate 2).
 * Negative controls: the checks against wiring faults computed on CPU (pass 2 on another layer's weights; gate 2
   with gate 1's weights or reading x0; gate 1 reading its pass output) must fail, or they could not see them.
-* Free-running: the device chain against the CPU chain, reported, no bar (synthetic weights: q171.2.3 measured
-  0.953 at the pass-1 output; the bar there is on loading, not on accumulated noise).
+* Free-running over these rows: the device chain against the CPU chain of these steps, reported only. The
+  free-running bar is ``test_glm54_stack_free_running_on_device``'s, against ``glm54_stack_reference``.
 
 This is the one owner of layer loading on device. Determinism and trace replay of the looped stack are
 ``test_glm54_loop_chunks_on_device``'s (its first chunk is this test's chunk).
@@ -47,8 +48,25 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4 import (
     pass1_indices,
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.loop import ffn_weight_kwargs, mla_weights_with_indexer
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import pcc
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import (
+    BARS,
+    LAYER0_GAIN_GAP,
+    check,
+    expect_known_failures,
+    pearson,
+)
+from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
+    FREE_CHUNKS,
+    STREAM_TAPS,
+    free_running_inputs,
+    free_running_tokens,
+    reference_streams,
+    run_reference,
+    site_errors,
+    step_names,
+    teacher_forced,
+)
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     GLM54ReducedConfig,
     glm54_reduced_config,
@@ -67,9 +85,7 @@ from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 
 ROWS = 512
-GATE_PCC = 0.999  # approved gate bar (epic q171 DESIGN)
 BETA_MAX_ABS_ERR = 0.01  # as test_glm54_damp_gate
-LAYER_DELTA_PCC = 0.95  # q171.2.3's teacher-forced contribution bar (CODA_DELTA_PCC)
 SP = 8
 CHUNK = PREFILL_CHUNK_TOKENS_PER_CHIP * SP
 TOKEN_SEED = 5
@@ -185,24 +201,25 @@ def _implied_beta(x_prev, h, x_k):
 
 
 def _gate_check(dev_in, dev_h, dev_out, ref_out, ref_beta) -> tuple[dict, list]:
-    scores = {
-        "x_k": pcc(dev_out, ref_out),
-        "update": pcc(dev_out - dev_in, ref_out - dev_in),
+    """A gate step under the gate bars: x_k, the update x_k - x_{k-1}, and the per-token beta implied by the
+    update (scale), plus beta's largest absolute error."""
+    results = {
+        "x_k": check("x_k", ref_out, dev_out, BARS["gate.x_k"]),
+        "update": check("update", ref_out - dev_in, dev_out - dev_in, BARS["gate.update"]),
+        "beta": check("implied beta", ref_beta, _implied_beta(dev_in, dev_h, dev_out), BARS["gate.beta"]),
     }
-    failures = [f"{k} PCC {v:.6f} < {GATE_PCC}" for k, v in scores.items() if v < GATE_PCC]
-    beta = _implied_beta(dev_in, dev_h, dev_out)
-    scores["beta"] = pcc(beta, ref_beta)
-    scores["beta_max_abs_err"] = float((beta - ref_beta).abs().max())
-    if scores["beta"] < GATE_PCC:
-        failures.append(f"implied beta PCC {scores['beta']:.6f} < {GATE_PCC}")
+    scores = {k: m for k, (m, _) in results.items()}
+    failures = [f for _, fails in results.values() for f in fails]
+    scores["beta_max_abs_err"] = float((_implied_beta(dev_in, dev_h, dev_out) - ref_beta).abs().max())
     if scores["beta_max_abs_err"] > BETA_MAX_ABS_ERR:
         failures.append(f"implied beta max abs err {scores['beta_max_abs_err']:.3e} > {BETA_MAX_ABS_ERR}")
     return scores, failures
 
 
 def _layer_check(dev_in, dev_out, ref_out) -> tuple[dict, list]:
-    p = pcc(dev_out - dev_in, ref_out - dev_in)
-    return {"contribution": p}, ([] if p >= LAYER_DELTA_PCC else [f"contribution PCC {p:.5f} < {LAYER_DELTA_PCC}"])
+    """A layer step under the contribution bar: the layer's contribution (output - input) on the device's input."""
+    metrics, failures = check("contribution", ref_out - dev_in, dev_out - dev_in, BARS["layer.contribution"])
+    return {"contribution": metrics}, failures
 
 
 def _build(mesh_device, device_params, num_links, config, weights, num_slots: int = 1, max_seq: int = CHUNK):
@@ -305,12 +322,13 @@ def loop_accuracy(config, weights, dev: dict) -> list[str]:
             if gate_inputs is not None:
                 # Attribution: the block after a gate must match the CPU step on the gate output better than on
                 # either gate input. The contribution bar alone cannot tell gate 2's output from its pass output
-                # (beta2 ~0.9 makes them close; CPU-measured 0.975 for the fault, above LAYER_DELTA_PCC).
+                # (beta2 ~0.9 makes them close; CPU-measured PCC 0.975 for the fault, above the contribution bar).
+                own_pcc = pearson(ref_out - dev[prev], dev[name] - dev[prev])
                 for label, alt in gate_inputs.items():
                     alt_ref = cpu.layer(s.layer, dev[alt], topk, loop_pass=s.loop_pass)[0]
-                    alt_pcc = _layer_check(dev[prev], dev[name], alt_ref)[0]["contribution"]
+                    alt_pcc = pearson(alt_ref - dev[prev], dev[name] - dev[prev])
                     scores[f"vs {label}"] = alt_pcc
-                    if alt_pcc >= scores["contribution"]:
+                    if alt_pcc >= own_pcc:
                         fails.append(f"output fits input '{alt}' ({alt_pcc:.5f}) as well as '{prev}'")
                 gate_inputs = None
             topk = topk_out
@@ -354,7 +372,7 @@ def loop_accuracy(config, weights, dev: dict) -> list[str]:
     free_ref = _free_reference(cpu, names, dev["embed"])
     logger.info(
         "free-running device vs reference PCC: "
-        + ", ".join(f"{name} {pcc(dev[name], free_ref[name]):.5f}" for name, _ in names)
+        + ", ".join(f"{name} {pearson(free_ref[name], dev[name]):.5f}" for name, _ in names)
     )
     _stage("free-running reference done", t0)
     return failures
@@ -607,3 +625,107 @@ def test_glm54_loop_chunks_on_device(mesh_device, device_params, num_links):
         failures.append(f"last chunk {CHUNKS_SCHEDULE[-1]}: {determinism}")
     _stage("determinism checked", t0)
     assert not failures, failures
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, num_links",
+    [
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(
+                fabric_payload_size=moe_fabric_payload(GLM54ReducedConfig), l1_small_size=GLM53Adapter.l1_small_size
+            ),
+            2,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="torus-xy-8x4",
+        )
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(0)
+def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_links):
+    """The model-level bar: the tier-1 looped stack runs free on device (each step fed the device's previous output)
+    over one slot's prompt in FREE_CHUNKS, against ``glm54_stack_reference`` on the same weights and tokens, chunked
+    the same way, over all rows. Two bars, from one composition (stack_floor.py):
+
+    * Sites (``accuracy.BARS["stack.site.<step>"]``): every step teacher-forced over the whole context (the CPU step
+      fed the device's input of that step and chunk, ``teacher_forced``): a layer's contribution and a gate's update
+      within the error the floor's noise assumes at that site.
+    * Taps (``accuracy.BARS["stack.free.<tap>"]``, STREAM_TAPS: prelude out, pass-1 out, gate 1, pass-2 out, gate 2,
+      coda out): PCC above, NRMSE below, and fitted gain within a band around, the reference's own drift when every
+      site carries its error (worst of the seeds, with a margin).
+
+    Per-chunk PCC is reported. The input is checked first: the device's embedding rows equal the reference's input.
+    Known deviations (``accuracy.EXPECTED_FAILURES``: layer 0's gain at long context) make it an expected failure
+    only when exactly they fail."""
+    if not is_blackhole():
+        pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
+    t0 = time.perf_counter()
+    sp = mesh_device.shape[0]
+    assert sp * PREFILL_CHUNK_TOKENS_PER_CHIP == CHUNK
+    chunk_local = PREFILL_CHUNK_TOKENS_PER_CHIP
+    config, weights, x, chunk = free_running_inputs()
+    assert chunk == CHUNK
+    tokens = free_running_tokens(config)
+    _stage("weights ready", t0)
+    transformer, kvpe_cache, index_kv_cache = _build(
+        mesh_device, device_params, num_links, config, weights, max_seq=FREE_CHUNKS[-1][1]
+    )
+    _stage("transformer built", t0)
+
+    steps = step_names(config)
+    device = {name: [] for name in ["embed", *steps]}
+    for start, end in FREE_CHUNKS:
+        padded = torch.zeros(CHUNK, dtype=torch.int64)
+        padded[: end - start] = tokens[start:end]
+        tt_tokens = ttnn.from_torch(
+            torch.tensor(pack_forward_tokens([padded.tolist()], [start], sp), dtype=torch.int64).reshape(
+                sp, 1, chunk_local
+            ),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mesh_shard_dims(0, 0)
+            ),
+        )
+        out = transformer.forward(
+            tt_tokens,
+            kvpe_cache,
+            actual_isl=end - start,
+            actual_start=start,
+            actual_end=end,
+            cache_user_id=0,
+            return_intermediates=True,
+            index_kv_cache=index_kv_cache,
+        )
+        ttnn.synchronize_device(mesh_device)
+        positions = rotated_chunk_positions(start, sp, chunk_local)
+        offsets = torch.tensor([positions[c][r] - start for c in range(sp) for r in range(chunk_local)])
+        for name in device:
+            rows = out[name].to(torch.float32)[0]
+            natural = torch.empty_like(rows)
+            natural[offsets] = rows
+            device[name].append(natural[: end - start])
+        _stage(f"device chunk {start}-{end} done", t0)
+    device = {name: torch.cat(rows) for name, rows in device.items()}
+    assert torch.equal(device["embed"], x[0].float()), "the device embedding differs from the reference's input"
+
+    reference = reference_streams(run_reference(config, weights, x, chunk))
+    _stage("reference stack done", t0)
+    with teacher_forced(config, device, FREE_CHUNKS) as forced:
+        run_reference(config, weights, x, chunk)
+    _stage("teacher-forced steps done", t0)
+    sites, failures = site_errors(config, device, forced, {name: BARS[f"stack.site.{name}"] for name in steps})
+    for name, metrics in sites.items():
+        logger.info(f"teacher-forced site {name}: {metrics}")
+    for name in STREAM_TAPS:
+        metrics, fails = check(f"free-running {name}", reference[name], device[name], BARS[f"stack.free.{name}"])
+        per_chunk = [pearson(reference[name][s:e], device[name][s:e]) for s, e in FREE_CHUNKS]
+        logger.info(f"free-running {name}: {metrics}; per-chunk PCC {[round(p, 5) for p in per_chunk]}")
+        failures += fails
+    # Every bar holds except exactly the named known deviations (any other failure, or one of those passing, fails).
+    known = expect_known_failures(failures)
+    if known:
+        pytest.xfail(f"{LAYER0_GAIN_GAP}: {known}")

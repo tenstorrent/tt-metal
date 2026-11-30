@@ -67,7 +67,7 @@ def loop(monkeypatch):
             return _Tensor(), None, runner._meta_from_words(next(it))
 
         monkeypatch.setattr(runner, "_socket_next", socket_next)
-        runner.run_request_loop(
+        return runner.run_request_loop(
             runtime,
             None,
             0,
@@ -97,6 +97,13 @@ def test_request_id_counts_forwards(loop):
         (1, FORWARDS[1]),
         (2, FORWARDS[2]),
     ]
+
+
+def test_request_loop_returns_each_slots_served_extent(loop):
+    # What the last rank's output check reads (tt/runners/output_check.py): every slot a real chunk reached, up to its
+    # largest end; empty chunk positions of a packed forward reach none.
+    extents = loop(_PackedRuntime(), FORWARDS, supports_packed_forward=True)
+    assert extents == {0: 2 * C, 1: 500, 2: C, 3: C, 4: C, 5: C, 6: 40}
 
 
 MEDIA_REFS = [[MediaRef(0, 100, 150, bytes(32))], [MediaRef(0, 10, 20, bytes(range(32)))]]

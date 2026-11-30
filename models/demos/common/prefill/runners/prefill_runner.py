@@ -66,6 +66,7 @@ from models.demos.common.prefill.runners.runner_utils import (
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import mtp_lookahead_positions
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
+from models.demos.deepseek_v3_d_p.tt.runners import output_check
 from models.demos.deepseek_v3_d_p.utils.chunk_config import prefill_chunk_tokens
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
@@ -1132,7 +1133,8 @@ def run_request_loop(
     send_indices: bool = False,
     recv_handoff: bool = False,
     hang_detector: Optional[StreamHangDetector] = None,
-) -> None:
+) -> dict:
+    """Serve forwards until the shutdown sentinel. Returns each slot's served extent (largest actual_end)."""
     inbound = inbound or D2DBoundary()
     outbound = outbound or D2DBoundary()
     cfg = runtime.config
@@ -1147,6 +1149,7 @@ def run_request_loop(
     t0 = time.perf_counter()
     c = 0
     first = None
+    extents = {}
     # Staging the traced runtime's metadata ahead of the host read puts its dispatch in the wait for
     # the upstream rank instead of between the read and the replay.
     stage_metadata = getattr(runtime, "stage_metadata", None) if FORWARD_CHUNKS == 1 else None
@@ -1270,6 +1273,9 @@ def run_request_loop(
             forward_shutdown()
             raise
         _lease_grant_receive(inbound)
+        for chunk in meta["chunks"]:
+            if not chunk.is_empty:
+                extents[chunk.slot_id] = max(extents.get(chunk.slot_id, 0), chunk.actual_end)
         if clock is not None:
             clock.log(rank, c, meta)
         if first is None:
@@ -1278,6 +1284,7 @@ def run_request_loop(
         if layer_ack_service is not None:
             layer_ack_service.check()  # a lost D2H record is fatal for the run; surface it here, not at exit
     _drain_and_log_e2e(runtime, rank, outbound, first, c, t0)
+    return extents
 
 
 def _print_config() -> None:
@@ -1817,7 +1824,7 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
         layers=f"{first_layer_idx}-{first_layer_idx + num_my_layers - 1}",
     )
     try:
-        run_request_loop(
+        extents = run_request_loop(
             runtime,
             kv_caches,
             rank,
@@ -1837,6 +1844,20 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
             recv_handoff=recv_handoff,
             hang_detector=hang_detector,
         )
+        if output_check.enabled() and runtime.config.is_last_rank:
+            kv = kv_caches.kvpe
+            num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
+            output_check.check_output_finite(
+                rank,
+                kv,
+                mesh_device,
+                layer=num_cache_layers - 1,
+                num_layers=num_cache_layers,
+                slot_extents=extents,
+                chunk_size=CHUNK_SIZE,
+                sp_axis=SP_AXIS,
+                tp_axis=TP_AXIS,
+            )
     finally:
         if hang_detector is not None:
             hang_detector.stop()

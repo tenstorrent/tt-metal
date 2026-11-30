@@ -6,6 +6,7 @@ import math
 import os
 import re
 import statistics
+import sys
 
 _KV = re.compile(r"slot\s+(\d+)\s+layer\s+(\d+)\s+KV PCC:\s+nope=([-\d.]+)\s+pe=([-\d.]+)")
 _GQA = re.compile(r"layer\s+(\d+):\s+K=([-\d.]+)\s+V=([-\d.]+)")
@@ -35,6 +36,9 @@ _RANK_STAGE = re.compile(
 # The runner's line when a rank has built its stage and entered its request loop.
 _RANK_READY = re.compile(r"\[pp rank (\d+)\] setup complete, entering request loop")
 
+# The last rank's output check on a perf-only leg (deepseek_v3_d_p/tt/runners/output_check.py).
+_OUTPUT_CHECK = re.compile(r"\[pp rank (\d+)\] OUTPUT_FINITE_CHECK (ok|FAIL)")
+
 # Chunks spanned by a throughput probe. A single chunk can run half again as long as its neighbours,
 # so one interval is too noisy to be a rate; eight is still under 5% of the shortest measured request.
 _TPUT_WINDOW = 8
@@ -63,6 +67,16 @@ def ready_ranks(root):
     files = sum(1 for _ in _log_files(root))
     ranks = {m.group(1) for line in _iter_lines(root) if (m := _RANK_READY.search(line))}
     return files, len(ranks)
+
+
+def output_check_verdicts(root):
+    """{runner rank: 'ok' or 'FAIL'} of every output-check verdict line under root (a FAIL wins over an ok)."""
+    verdicts = {}
+    for line in _iter_lines(root):
+        if m := _OUTPUT_CHECK.search(line):
+            rank = int(m.group(1))
+            verdicts[rank] = "FAIL" if "FAIL" in (verdicts.get(rank), m.group(2)) else "ok"
+    return verdicts
 
 
 def _pcc_matrix(root):
@@ -555,7 +569,22 @@ def main():
         action="store_true",
         help="print '<rank-log files> <ranks in their request loop>' and exit (the launcher's readiness check)",
     )
+    ap.add_argument(
+        "--output-check",
+        type=int,
+        default=None,
+        metavar="RANK",
+        help="gate a perf-only leg: exit 0 only if runner rank RANK logged an ok output check (no other verdict)",
+    )
     args = ap.parse_args()
+    if args.output_check is not None:
+        verdicts = output_check_verdicts(args.ranklogs)
+        verdict = verdicts.get(args.output_check)
+        print(
+            f"OUTPUT GATE {'PASS' if verdict == 'ok' else 'FAIL'}: rank {args.output_check} output check "
+            f"{verdict or 'missing'} (finite KV rows of its last cache layer; all verdicts {verdicts})"
+        )
+        sys.exit(0 if verdict == "ok" else 1)
     if args.ready_ranks:
         print(*ready_ranks(args.ranklogs))
         return

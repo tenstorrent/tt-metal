@@ -17,8 +17,8 @@ Checks, two chunks (a full one, then a partial one reading the first from cache)
 
 * The stages are the undivided model: every block output (G0 L0; G1 L1 L2 pass 1; G2 L1 L2 pass 2; G3 L3)
   bit-identical to the undivided runtime's same block, on both chunks.
-* Each stage runs its own gate: G1's output fits damp gate 1 on (G1 input, G1's last block output) at the gate bar
-  and not gate 2's weights; G2's output fits gate 2 and not gate 1's weights.
+* Each stage runs its own gate: G1's output fits damp gate 1 on (G1 input, G1's last block output)
+  under the gate bars (``accuracy.BARS``) and not gate 2's weights; G2's output fits gate 2 and not gate 1's weights.
 * Handoff: the KVPE rows G1 sends, written at the chunk's metadata into a fresh copy, equal G1's whole cache after
   every chunk; on chunk 0 the chunk's rows of G2's cache just before its forward equal the rows G1 sent (bank A,
   written by the runtime into G2's longer cache: pass-1 positions, then the window ring); G2 receives G1's top-k sets.
@@ -27,7 +27,7 @@ Checks, two chunks (a full one, then a partial one reading the first from cache)
 
 Traced: each stage rebuilt with use_trace alone on the mesh (one traced runtime per mesh, as on a rank), captured,
 replayed twice for the same two chunks (records as the runner forwards them), fed the previous stage's outputs;
-G0-G2 outputs at PCC >= 0.999 against the eager chain's (the traced MoE is not bit-identical to eager), G0-G2
+G0-G2 outputs equal to the eager chain's on the valid rows, G0-G2
 repeat-identical and G2 finite, G1's traced send of the KVPE rows bit-exact against its cache, acks as above.
 """
 
@@ -42,20 +42,21 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule, stage_indexer_types
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import pcc
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     GLM54ReducedConfig,
     glm54_reduced_config,
     glm54_tier1_weights,
 )
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_equal
+from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 
@@ -63,8 +64,6 @@ SP = 8
 CHUNK = PREFILL_CHUNK_TOKENS_PER_CHIP * SP
 CHUNKS = [(0, CHUNK), (CHUNK, CHUNK + 3008)]  # (start, end): full, then partial reading the first from cache
 SEQ = 8 * CHUNK  # cache length: a multiple of the chunk and of 8192 (KV slots start on DRAM bank 0)
-GATE_PCC = 0.999
-TRACED_VS_EAGER_PCC = 0.999
 FORMAT = MlaKvCacheFormat.SCALED_FP8
 TOKEN_SEED = 11
 STAGES = {"G0": (0, 1), "G1": (1, 2), "G2": (3, 2), "G3": (5, 1)}  # pass positions
@@ -345,10 +344,13 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                 continue
             for w, must_pass in ((weights.gates[own], True), (weights.gates[other], False)):
                 ref, _ = damp_gate_reference(x_prev, h, **{k: v.float() for k, v in w.items()}, eps=config.rms_norm_eps)
-                scores = (pcc(x_k, ref), pcc(x_k - x_prev, ref - x_prev))
-                ok = min(scores) >= GATE_PCC
+                (m_x, f_x), (m_u, f_u) = (
+                    check("x_k", ref, x_k, BARS["gate.x_k"]),
+                    check("update", ref - x_prev, x_k - x_prev, BARS["gate.update"]),
+                )
+                ok = not (f_x or f_u)
                 label = f"gate-{1 + (w is weights.gates[1])} weights"
-                logger.info(f"chunk {c} stage gate {k} vs reference with {label}: x_k / update PCC {scores}")
+                logger.info(f"chunk {c} stage gate {k} vs reference with {label}: x_k {m_x}, update {m_u}")
                 if ok != must_pass:
                     failures.append(f"chunk {c}: stage gate {k} {'misses' if must_pass else 'fits'} {label}")
         # Handoff.
@@ -455,18 +457,16 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     for name, step in (("G0", g0_step), ("G1", g1_step), ("G2", g2_step), ("G3", g3_step)):
         run_traced(name, step)
     for c in range(len(CHUNKS)):
-        # Traced vs eager: not bit-identical through the MoE (as for GLM-5.3, test_prefill_chunk_traced_vs_eager).
-        # Over the chunk's valid rows only (a partial chunk's tail is padding).
+        # Traced vs eager: equal on the chunk's valid rows (a partial chunk's tail is padding), finite. Measured
+        # bit-identical through the MoE at this stage layout (2026-11-30), so exact: a tolerance here would hide a
+        # traced/eager divergence that the repeat checks cannot see.
         n_valid = CHUNKS[c][1] - CHUNKS[c][0]
         for name in ("G0", "G1", "G2"):
             got, want = (_token_rows(mesh_device, d)[:n_valid] for d in (traced[f"{name}.{c}.0"], first[f"{name}.{c}"]))
-            bad = int((~torch.isfinite(got)).sum()), int((~torch.isfinite(want)).sum())
-            score = pcc(got, want)
-            logger.info(f"traced vs eager {name} chunk {c}: PCC {score} over {n_valid} rows, non-finite {bad}")
-            if bad != (0, 0) or not score >= TRACED_VS_EAGER_PCC:
-                failures.append(
-                    f"traced {name} chunk {c} vs eager: PCC {score} (bar {TRACED_VS_EAGER_PCC}), non-finite {bad}"
-                )
+            try:
+                assert_equal(want, got, name=f"traced {name} chunk {c} vs eager")
+            except AssertionError as error:
+                failures.append(str(error))
         for name in ("G0", "G1", "G2"):
             if not _same(traced[f"{name}.{c}.0"], traced[f"{name}.{c}.1"]):
                 failures.append(f"traced {name} chunk {c} differs between two replays")

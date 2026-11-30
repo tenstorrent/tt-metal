@@ -16,8 +16,9 @@ owns an indexer here so pass 1 produces a second top-k set). Per chunk:
 ``test_two_bank_device`` runs a schedule of chunks of two user slots interleaved, and checks: pass 2 leaves every
 slot's pass-1 rows byte-identical and the other slot's ring untouched; last-chunk pass 2 is deterministic; and, per
 slot at the end, ``LoopPass2MLAReference`` run single-shot over the slot's whole prompt (on the device's bank A and
-top-k sets) matches the chunked device output (PCC >= 0.99 per chunk and over each SP shard's first W rows, which read
-the previous shard's rows) and the ring's rows (PCC >= 0.998). The reference is chunk-invariant (q171.2.2), so this is
+top-k sets) matches the chunked device output (``accuracy.BARS``: PCC >= 0.99 per chunk and over each SP shard's first W rows,
+which read the previous shard's rows, with NRMSE, and the chunk output's fitted gain, which an output scaled by
+four bf16 steps up or down must fail) and the ring's rows (PCC >= 0.998). The reference is chunk-invariant (q171.2.2), so this is
 chunked vs single-shot. ``test_two_bank_traced`` replays one captured pass-2 forward over the whole interleaved
 schedule bit-identically to eager; ``test_two_bank_index_list`` checks the device index list row for row.
 """
@@ -36,9 +37,9 @@ from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import SparseMLARef
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import LoopPass2MLAReference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import stage_config, stage_indexer_types
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import pcc
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check, pearson
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
@@ -66,14 +67,13 @@ CAPACITY = MAX_POSITIONS + ring_rows(CHUNK)  # cache positions per slot: pass 1,
 RING_BASE = MAX_POSITIONS
 LOOP_LAYERS = (1, 2)
 NUM_SLOTS = 2
-OUTPUT_PCC = 0.99
-# A pre-sending layer's sparse_sdpa on the narrower attention sub-device vs the full grid: another split-K plan, so
-# another reduction order (observed >= 0.99988, max|diff| 7.6e-3 on bf16 outputs; q171.3.18).
-PRESEND_GRID_PCC = 0.9995
-# The first W rows of a chunk read the carried window: device >= 0.9989; a zeroed or misplaced carry <= 0.989
-# (test_window_check_catches_a_wrong_carry). The acceptance bar OUTPUT_PCC stays for the whole chunk.
-CARRY_WINDOW_PCC = 0.995
-WINDOW_PCC = 0.998
+# Bars: accuracy.BARS["two_bank.*"]. The first W rows of a chunk read the carried window: device PCC >= 0.9989; a
+# zeroed or misplaced carry <= 0.989 (test_window_check_catches_a_wrong_carry); the output bar stays for the chunk.
+# Pass-2 output scale faults the output bar's gain must catch, up and down: four bf16 steps (3.1%). One step
+# (1.0078125, the size a refactor's mutation control used) is logged too: it lies inside the device's own measured
+# gain spread against the reference (accuracy.BARS["two_bank.output"]), so no per-chunk gain bar can catch it.
+SCALE_FAULTS = (1.03125, 0.96875)
+SCALE_REPORTED = 1.0078125
 SENTINEL = 0xFFFFFFFF
 
 # (slot, start, end) chunks in execution order; every chunk is a 5120-row slab, `end` its real tokens.
@@ -517,51 +517,56 @@ def _check_last_chunk_determinism(stage, chunk):
     assert failure is None, f"slot {slot} chunk {start}: pass 2 is not deterministic: {failure}"
 
 
-def window_pccs(got: torch.Tensor, exp: torch.Tensor, window: int) -> list[float]:
-    """PCC of the first `window` rows from each SP shard start of a chunk ([1, n, D] rows), offset 0 included: the
-    chunk's own first rows read the window carried from the previous chunk, each later shard's first rows read the
-    previous shard's rows."""
-    n, shard = got.shape[1], CHUNK // 8
-    return [pcc(got[:, s : min(s + window, n)], exp[:, s : min(s + window, n)]) for s in range(0, n, shard)]
+def _windows(n: int, window: int) -> list[slice]:
+    """The first `window` rows from each SP shard start of a chunk of n rows, offset 0 included: the chunk's own first
+    rows read the window carried from the previous chunk, each later shard's first rows read the previous shard's."""
+    shard = CHUNK // 8
+    return [slice(s, min(s + window, n)) for s in range(0, n, shard)]
 
 
 def _window_failures(got, exp, window) -> list[str]:
-    """Windows under their bar: the chunk start's (the carry readers) at CARRY_WINDOW_PCC, SP shard starts' at
-    OUTPUT_PCC."""
+    """Windows under their bar: the chunk start's (the carry readers) under two_bank.carry_window, SP shard starts'
+    under two_bank.shard_window."""
     failures = []
-    for k, p in enumerate(window_pccs(got, exp, window)):
-        bar = CARRY_WINDOW_PCC if k == 0 else OUTPUT_PCC
-        if p < bar:
-            failures.append(
-                f"{'the chunk start' if k == 0 else f'SP shard {k}'}: first {window} rows PCC {p:.5f} < {bar}"
-            )
+    for k, rows in enumerate(_windows(got.shape[1], window)):
+        where = "the chunk start" if k == 0 else f"SP shard {k}"
+        bar = BARS["two_bank.carry_window" if k == 0 else "two_bank.shard_window"]
+        metrics, fails = check(f"{where}: first {window} rows", exp[:, rows], got[:, rows], bar)
+        logger.debug(f"{where}: first {window} rows {metrics}")
+        failures += fails
     return failures
 
 
 def _check_vs_single_shot(config, case, layer, slot, chunks, *, out, ring, bank_a, indices):
     """LoopPass2MLAReference single-shot over the slot's prompt (positions 0 .. end of its last chunk) on the device's
-    bank A and top-k vs the chunked device output, per chunk and over the first W rows from each SP shard start
-    (``window_pccs``: the carry readers and the halo readers), and vs the ring's rows of every position, each read
-    right after its chunk."""
+    bank A and top-k vs the chunked device output, per chunk (two_bank.output, which gates the fitted gain) and over the
+    first W rows from each SP shard start (``_windows``: the carry readers and the halo readers), and vs the ring's
+    rows of every position, each read right after its chunk. Control: the device output scaled by each of
+    SCALE_FAULTS must fail the output bar."""
     window, total = config.loop_window_size, chunks[-1][1]
     mla_ref = SparseMLAReference(config, glm_random_mla_weights(config, layer, GLM54_SYNTHETIC_SEED), seq_len=CAPACITY)
     ref = LoopPass2MLAReference(mla_ref, window=window, latent_dim=config.kv_lora_rank).forward(
         _prompt(slot, layer, 2, total), kvpe_a=bank_a, indices_a=indices, actual_start=0
     )
-    ring_pcc = pcc(ring, ref.kvpe)
-    logger.info(f"[{case}] L{layer}: ring rows PCC {ring_pcc:.5f} over {total} positions")
+    ring_metrics, ring_failures = check(f"L{layer} ring rows", ref.kvpe, ring, BARS["two_bank.ring"])
+    logger.info(f"[{case}] L{layer}: ring rows {ring_metrics} over {total} positions")
     for start, end in chunks:
         got, exp = out[:, start:end], ref.output[:, start:end]
-        out_pcc, windows = pcc(got, exp), window_pccs(got, exp, window)
+        metrics, failures = check(f"L{layer} chunk {start} output", exp, got, BARS["two_bank.output"])
+        windows = [pearson(exp[:, rows], got[:, rows]) for rows in _windows(got.shape[1], window)]
         logger.info(
-            f"[{case}] L{layer} chunk {start}-{end}: output PCC {out_pcc:.5f}, chunk-start window PCC {windows[0]:.5f}, "
+            f"[{case}] L{layer} chunk {start}-{end}: output {metrics}, chunk-start window PCC {windows[0]:.5f}, "
             f"shard-start window PCC min {min(windows):.5f}"
         )
         # The windows first: a chunk's first rows read the carry, a shard's first rows the previous shard's rows.
-        failures = _window_failures(got, exp, window)
-        assert not failures, f"L{layer} chunk {start}: {failures}"
-        assert out_pcc >= OUTPUT_PCC, f"L{layer} chunk {start}: output PCC {out_pcc:.5f} < {OUTPUT_PCC}"
-    assert ring_pcc >= WINDOW_PCC, f"L{layer}: ring rows PCC {ring_pcc:.5f} < {WINDOW_PCC}"
+        window_failures = _window_failures(got, exp, window)
+        assert not window_failures, f"L{layer} chunk {start}: {window_failures}"
+        assert not failures, failures
+        for factor in (SCALE_REPORTED, *SCALE_FAULTS):
+            scaled_metrics, scaled = check("scaled output", exp, got * factor, BARS["two_bank.output"])
+            logger.info(f"[{case}] L{layer} chunk {start}: control output x{factor}: {scaled_metrics}, {scaled}")
+            assert scaled or factor not in SCALE_FAULTS, f"L{layer} chunk {start}: the output x{factor} passes its bar"
+    assert not ring_failures, ring_failures
 
 
 def test_window_check_catches_a_wrong_carry():
@@ -739,9 +744,10 @@ def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
     # its split-K plan (sparse_sdpa_program_factory), so its output is close but not bit-equal (as pass 1's pre-send).
     for k, (a, b) in enumerate(zip(present, inline)):
         layer = LOOP_LAYERS[k % 2]
-        score, diff = pcc(a, b), (a.float() - b.float()).abs().max().item()
-        logger.info(f"[presend] output {k} (L{layer}): PCC {score:.6f} max|diff| {diff:.3e} equal {torch.equal(a, b)}")
+        metrics, failures = check(f"pass-2 output {k} of L{layer}", b, a, BARS["two_bank.presend_vs_inline"])
+        diff = (a.float() - b.float()).abs().max().item()
+        logger.info(f"[presend] output {k} (L{layer}): {metrics} max|diff| {diff:.3e} equal {torch.equal(a, b)}")
         if layer == LOOP_LAYERS[1]:
             assert torch.equal(a, b), f"pass-2 output {k} of the pre-sent layer L{layer} differs from the in-line push"
         else:
-            assert score >= PRESEND_GRID_PCC, f"pass-2 output {k} of L{layer}: PCC {score:.6f} < {PRESEND_GRID_PCC}"
+            assert not failures, failures

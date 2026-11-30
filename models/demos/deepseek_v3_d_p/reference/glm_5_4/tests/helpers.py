@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared helpers for the GLM-5.4 tests: a tiny GLM-5.4 config and random weights for the reference tests, and the
-PCC every GLM-5.4 test reports."""
+"""Shared helpers for the GLM-5.4 tests: a tiny GLM-5.4 config and random weights for the reference tests."""
 
 import torch
 
@@ -84,8 +83,3 @@ def tiny_gate_weights(config, loop_pass: int, *, per_channel: bool = False) -> d
         "proj_weight": _lin(g, width, h),
         "proj_bias": (0.5 * torch.randn(width, generator=g)).to(torch.bfloat16),
     }
-
-
-def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
-    """Pearson correlation of two tensors' elements: the one PCC helper of the GLM-5.4 reference and device tests."""
-    return float(torch.corrcoef(torch.stack([a.detach().flatten().double(), b.detach().flatten().double()]))[0, 1])
