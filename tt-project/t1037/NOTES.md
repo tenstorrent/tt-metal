@@ -99,7 +99,7 @@ of the same seed minus device seconds (an estimate). Gap = device seconds minus 
   0.854-0.866, spread ratio 1.03-1.07; blx04 job 589 = the full-size passes, exit 0, 155 s). Rows, all 1344x768 in
   the pipeline export preset: s6-real 0.138, s15-real 0.146, s7-real 0.123, s6-small-pass 0.172. Device seconds
   13.33 / 13.47 / 13.65 (host upscale 604 / 639 / 640 s beside them).
-- 2026-11-30 03:05 PST: looked at the crops by RULES.txt (no box moved) and wrote `looks.json`; `post1037.py page`
+- 2026-11-30 02:59 PST: looked at the crops by RULES.txt (no box moved) and wrote `looks.json`; `post1037.py page`
   wrote index.html, REAL.txt and the RULES.txt copy in the result folder. Line 1: no. (a) fails on seeds 6 and 15
   (0.138 against 0.133, 0.146 against 0.136; seed 7 0.123 against 0.133 passes), (b) fails (seed 6's face does not
   hold; it is already lost in the small pass). Seed 15: no (knives fade in on the rail); seed 7: yes on the spokes
