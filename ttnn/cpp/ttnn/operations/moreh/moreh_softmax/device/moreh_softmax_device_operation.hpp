@@ -55,6 +55,7 @@ struct MorehSoftmaxOperation {
 // KernelSpec opt_level to O3, matching legacy). At -O2 GCC fails to fold the LLK addrmod SETC16 inline-asm
 // immediate in the larger fp32 TU and JIT aborts with "impossible constraint in 'asm'"; at O3 no workaround
 // is needed. See moreh_softmax_w_large.cpp's top-of-file note.
+// See tenstorrent/tt-metal#67145.
 #define DEFINE_SOFTMAX_FACTORY(factory_name)                                      \
     struct factory_name {                                                         \
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts( \

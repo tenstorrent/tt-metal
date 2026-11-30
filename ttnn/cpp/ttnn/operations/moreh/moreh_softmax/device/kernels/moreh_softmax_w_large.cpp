@@ -6,6 +6,7 @@
 // KernelSpec opt_level to O3, matching legacy). At -O2 GCC fails to constant-fold the LLK addrmod SETC16
 // inline-asm "n" immediate in this larger fp32 TU and JIT aborts with "impossible constraint in 'asm'".
 // At O3 it folds and no source workaround is needed.
+// See tenstorrent/tt-metal#67145.
 
 #include <cstdint>
 

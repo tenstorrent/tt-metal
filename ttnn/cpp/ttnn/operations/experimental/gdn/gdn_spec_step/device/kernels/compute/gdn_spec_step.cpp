@@ -183,6 +183,7 @@ inline void gates_token(
 #if GDN_VSPLIT
 // noinline (called once per launch): inlined into the larger value-block compute(), GCC + LTO can stop constant-folding
 // the LLK ADDR_MOD setup behind silu_tile_init ("impossible constraint in 'asm'")
+// See tenstorrent/tt-metal#67146.
 __attribute__((noinline)) void silu_tiles(uint32_t a, uint32_t out, DataflowBuffer& out_dfb, uint32_t n) {
 #else
 inline void silu_tiles(uint32_t a, uint32_t out, DataflowBuffer& out_dfb, uint32_t n) {
@@ -713,6 +714,7 @@ TT_KERNEL void compute(uint32_t u, uint32_t s) {
 
     // The token loops run to a count the compiler cannot see: with T = 2 known, GCC duplicates the loop bodies despite
     // the unroll pragma, and the three kernel binaries (5 KB larger) outgrow the kernel config buffer.
+    // See tenstorrent/tt-metal#67151.
     uint32_t n_tok = T;
     asm volatile("" : "+r"(n_tok));
     compute_kernel_hw_startup(dfb::src_in, dfb::state_in, dfb::out);
