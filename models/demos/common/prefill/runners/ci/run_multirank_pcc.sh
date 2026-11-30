@@ -249,14 +249,18 @@ case "${MODEL}" in
     RUNNER_ENV="${MTP_ENV} export PREFILL_D2D_TIMING=${PREFILL_D2D_TIMING:-1};"
     PRODUCER_ENV="${MTP_ENV} export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
     REQUEST_LEN=1044480
-    # Slots: glm54.json's 32, below the measured traced pipeline capacity of 35 (G1 binding) for margin on this first
-    # multi-rank run; a chunk's time does not depend on the slot count.
+    # Slots: glm54.json's 32, below the measured traced pipeline capacity of 35 for margin on this first multi-rank run;
+    # a chunk's time does not depend on the slot count. Capacity on the MoE block, each stage alone on one 8x4 galaxy
+    # with real weights and the 1M request: G1 binds (35 fits, 36 runs out on the DSA indexer score buffer at trace
+    # capture), G2 fits 37, and 32 fits on all four stages.
     # No glm54 baseline yet: demand a measurement, so a leg that measured nothing cannot pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     # Four galaxies bring up 106 traced layer passes: all 4 ranks entered the request loop 235 s after launch in run
-    # 45418316719 (d20054ac6ca), and 900 s is 3.8x that. The leg's 50 min timeout leaves room after it for the request
-    # and the stall watchdog (blaze_models_prefill_tests.yaml).
-    TABLE_WAIT_DEFAULT=900
+    # 45418316719 (d20054ac6ca, TtMoe). The MoE block lays out each layer's routed experts at the first forward, which
+    # took a stage alone on one galaxy 160-190 s against TtMoe's ~50 s, so about 415 s is expected (235 s plus 140 s,
+    # plus ~40 s for a cold page cache), and 1500 s is 3.6x that. The leg's timeout leaves room after it for the
+    # request and the stall watchdog (blaze_models_prefill_tests.yaml).
+    TABLE_WAIT_DEFAULT=1500
     ;;
   kimi_k3)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_prefill_runner_kv}"

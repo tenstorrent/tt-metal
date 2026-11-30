@@ -2480,14 +2480,15 @@
   test_group: disagg_prefill
   skus:
     bh_sc4:
-      # Measured in run 45418316719 (d20054ac6ca): the test step took 5.1 min -- all ranks ready 235 s after launch,
-      # the producer done 59 s later (34 s of it the 204-chunk request), the step over 11 s after that; the job took
-      # 12 min 22 s with setup. The bound covers the slowest failing run, a stall right after the longest bring-up,
-      # through its last diagnostic: the launcher's 15 min readiness wait (3.8x the measured 235 s), <=1 min of
-      # request, 10.5 min for the stall watchdog to see the silence (600 s plus its 30 s poll), 10.25 min of stacks
-      # and tt-triage, then the exit trap's Inspector collection (<=2 min) and summary and Gantt (<=5 min with the
-      # matplotlib install): ~44 min. 50 min leaves 6 min (14%) over it.
-      timeout: 50
+      # Measured in run 45418316719 (d20054ac6ca, TtMoe): the test step took 5.1 min -- all ranks ready 235 s after
+      # launch, the producer done 59 s later (34 s of it the 204-chunk request), the step over 11 s after that; the job
+      # took 12 min 22 s with setup. The MoE block adds about 3 min of bring-up (run_multirank_pcc.sh). The bound
+      # covers the slowest failing run, a stall right after the longest bring-up, through its last diagnostic: the
+      # launcher's 25 min readiness wait (3.6x the expected ~415 s), <=1 min of request, 10.5 min for the stall
+      # watchdog to see the silence (600 s plus its 30 s poll), 10.25 min of stacks and tt-triage, then the exit trap's
+      # Inspector collection (<=2 min) and summary and Gantt (<=5 min with the matplotlib install): ~54 min. 62 min
+      # leaves 8 min (15%) over it.
+      timeout: 62
       tier: 1
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
