@@ -108,7 +108,7 @@ def test_the_largest_element_saturates_at_the_lower_binade(fmt, k, sign):
 
 
 def test_mxint8_just_below_one_eighth():
-    """The worked example from the fix, every byte spelled out."""
+    """Every byte of the worked example spelled out."""
     amax = np.float32(0.12499999)
     assert amax == np.nextafter(np.float32(0.125), np.float32(0.0))
 
@@ -117,10 +117,9 @@ def test_mxint8_just_below_one_eighth():
     block[1] = -0.0625
     packed = pack_mxint8(block, **PACK_GEOMETRY)
 
-    # Shared exponent -4: 0x7B. The floor(log2()) bug gave -3: 0x7C.
+    # Shared exponent -4.
     assert packed[0] == 0x7B
     # 0.12499999 / 2^-4 * 64 = 127.99999 -> rounds to 128 -> saturates to 127.
-    # The bug's 0x7C scale would have given 64 (0x40).
     assert packed[FIRST_ELEMENT_BYTE] == 0x7F
     # -0.0625 / 2^-4 * 64 = -64.
     assert packed[FIRST_ELEMENT_BYTE + 1] == 0xC0
