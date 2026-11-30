@@ -47,6 +47,8 @@ def live_int(name, default):
 
 
 CKPT_VERIFY = int(os.environ.get("P_CKPT_VERIFY", "0"))
+ZC_ENV = os.environ.get("P_ZC", "0") == "1"  # zero-conversion restore (pf_two_node/zc_emit.py): used per session only when D's HELLO_ACK carries "zc"
+ZCC = [False]  # the current session's zc state (plan() reads it)
 GRID_REUSE = os.environ.get("P_GRID_REUSE", "0") == "1"
 grid_reused, grid_read, ck_verified = [0], [0], [0]
 CKPT_GRID_MAX = int(os.environ.get("P_CKPT_GRID_MAX", "0"))  # NEW lever: also checkpoints at the chunk starts below this position (shared system prefix), 0 = off
@@ -146,7 +148,9 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
 
     def plan(n, align=0, base=0):
         end = n - 1
-        if align:
+        if ZCC[0]:  # P_ZC: compute the WHOLE prompt (D runs no tail): end = cap = n
+            end = n
+        elif align:
             end = end // align * align  # D's tail must start on its 512 grid (pf2D Q-2a): actual_end = (N-1)//512*512
         ls = model.last_start(end)
         if PLAN == "tailfit" and end > chunk:
@@ -157,7 +161,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
             ls2 = ls2 // 32 * 32
             if ls2 >= base and end - ls2 <= chunk:
                 ls = ls2
-        return end, end // 64 * 64, [(lo, min(lo + chunk, ls), False) for lo in range(base, ls, chunk)] + [(ls, end, True)]
+        return end, (end if ZCC[0] else end // 64 * 64), [(lo, min(lo + chunk, ls), False) for lo in range(base, ls, chunk)] + [(ls, end, True)]
 
     rx = None
     if PEER:
@@ -192,13 +196,13 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         """nosync mode: enqueue (behind the chunk's kernels, in device order) the slices + non-blocking D2H copies of every layer with data, then an event;
         the worker waits for the event on its own thread, finalizes the bytes and exports. No host sync on the main thread."""
         drain_done()
-        ce = min(hi, cur["cap"])
+        ce = min(-(-hi // 32) * 32 if cur.get("zc") else hi, cur["cap"])  # P_ZC: records are read to ceil32 (the exporter keeps the complete groups up to n)
         lastc = ce >= cur["cap"]
         hs_ = []
         lo_e = max(lo, cur.get("ship_from", 0))  # delta shipping: D already holds [0, ship_from)
         for layer in range(40):
             hist = any(layer in LBC[c] for c in (1, 2, 3, 4)) and ce > lo_e
-            snap = lastc and layer in VALID
+            snap = lastc and layer in VALID and not cur.get("zc")  # P_ZC ships the window state at n (HALO/RING from ring_host(n)), not the snapshots
             if hist or snap:
                 hs_.append((layer, lo_e, hi, trs[cur["slot"]].start_layer(layer, lo_e, ce, LBC, chunk, snap, defer_read=EXPORT_CQ is not None)))
         ev = chunk_export_events(ttnn, mesh_device, trs[cur["slot"]], [h_ for _l, _a, _b, h_ in hs_], EXPORT_CQ)
@@ -467,6 +471,18 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     time.sleep(5)
             if sender is None:
                 break
+            zc_cfg = (getattr(sender, "ack", {}) or {}).get("zc") if ZC_ENV else None
+            if zc_cfg:
+                from models.demos.deepseek_v41_flash_d_p.tt.settings import settings as _st
+
+                if _st.get("PREFILL_END") != "end":
+                    print(f"PQ ZC: D offers zc but DS41_PREFILL_END={_st.get('PREFILL_END')} (needs 'end' to compute the whole prompt): v1 records", flush=True)
+                    zc_cfg = None
+            if bool(zc_cfg) != ZCC[0]:  # entries of the other mode describe different end points: start the store empty
+                store.slots = [None] * store.n
+            ZCC[0] = bool(zc_cfg)
+            store.zc = ZCC[0]
+            print(f"PQ ZC session: {'ON ' + str(zc_cfg) if zc_cfg else 'off (v1 records)'}", flush=True)
             jobs = _q.Queue(maxsize=512)
             Sink.jobs = jobs
             jobs_ref[0] = jobs
@@ -509,6 +525,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 ex_.fin_s = getattr(ex_, "fin_s", 0.0) + _tf1 - _tf0
                                 ex_.ack_s = getattr(ex_, "ack_s", 0.0) + time.perf_counter() - _tf1
                             done_q.put(hs_)
+                        elif it[0] == "zcwin":
+                            it[1].window(it[2])
                         elif it[0] == "ctl":
                             prof0[0] = dict(tr.prof)  # finalize profile at the start of the request (worker thread: requests are serial)
                             sender.send(it[1])
@@ -596,6 +614,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     _e2, _c2, chunks = plan(n, align, base)  # from the checkpoint position p: chunks [p, ls) on the grid + the exact tail
                 mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})" if base else f"COLD slot {slot} ({dec.reason or 'no resident prefix'})"
                 ship_from = min(d_hit, cap)
+                if ZCC[0]:
+                    ship_from = ship_from // 128 * 128  # whole pages (D's d_hit is 512-aligned in practice)
                 print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
                 tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), resume_kind=dec.kind, evicted=[k.hex() for k in dec.evicted])
                 first = [None]
@@ -607,11 +627,18 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     sender.send(fr)
                     tl[rid]["t_last_sent"] = time.perf_counter()
 
-                ex = Exporter(reader, slot, rid, cap, LBC, VALID, send, keep=(os.environ.get("P_KEEP") == "1"))
-                last_served = (ex, slot)
-                cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from)
+                if ZCC[0]:
+                    from pf_two_node.zc_emit import ZcExporter
+
+                    ex = ZcExporter(rid, n, ship_from, send, cols=int(zc_cfg.get("key_cols", 8)), ring_rows=int(zc_cfg.get("ring_rows", 128)))
+                    last_served = None  # (the end-of-session re-read compares v1 records)
+                    cur.update(ex=ex, cap=-(-n // 32) * 32, slot=slot, ship_from=ship_from, zc=True)
+                else:
+                    ex = Exporter(reader, slot, rid, cap, LBC, VALID, send, keep=(os.environ.get("P_KEEP") == "1"))
+                    last_served = (ex, slot)
+                    cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from, zc=False)
                 jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": n, "mode": "exact", "cap": cap, "chunk": chunk, "n_chunks": len(chunks), "window_valid_layers": VALID,
-                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT}, rid)))
+                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT, **({"zc": 1, "cfgs": [5, 6, 7, 8], "page_k0": ship_from // 128, "pages": -(-n // 128) - ship_from // 128} if ZCC[0] else {})}, rid)))
                 t_prep = time.perf_counter()
                 pre_in = [C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp)) for lo, hi, _l in chunks] if PREUP else None
                 tl[rid]["prep_s"] = time.perf_counter() - t_prep
@@ -684,6 +711,12 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     ttnn.synchronize_device(mesh_device)
                     flush_pending(jobs)
                     tl[rid]["t_pf_end"] = time.perf_counter()
+                if ZCC[0]:  # window state at n of all 40 layers (ring_host: P_CKPT_FAST reads only the owning chips) -> HALO + RING records on the worker
+                    t_w0 = time.perf_counter()
+                    ttnn.synchronize_device(mesh_device)
+                    rings_ = {l_: st_.window[l_].ring_host(n).to(torch.bfloat16) for l_ in range(40)}
+                    tl[rid]["zc_window_s"] = time.perf_counter() - t_w0
+                    jobs.put(("zcwin", ex, rings_))
                 jobs.put(("end", ex, rid))
                 store.commit(dec, ids, ckpt=ckpt_new, ckpt_pos=ckpt_at, extra=extra_ck or None)
                 served += 1

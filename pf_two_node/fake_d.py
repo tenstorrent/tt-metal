@@ -11,7 +11,10 @@ from .sender import RefReceiver
 def main():
     port = int(sys.argv[1]); plan = json.loads(sys.argv[2]); ids_file = sys.argv[3]
     base = np.asarray(json.load(open(ids_file))["token_ids"], dtype=np.int64)
-    rx = RefReceiver(port=port, ns=4, host="0.0.0.0", keep=True)
+    import os as _os
+
+    zc = json.loads(_os.environ["FAKE_D_ZC"]) if _os.environ.get("FAKE_D_ZC") else None  # e.g. {"ring_rows": 128, "key_cols": 8}: offer zero-conversion records
+    rx = RefReceiver(port=port, ns=4, host="0.0.0.0", keep=not zc, zc=zc)
     print("fake D listening", rx.port, flush=True)
     while rx.s0 is None:
         time.sleep(0.2)
@@ -41,6 +44,7 @@ def main():
         if l:
             l = l[0]
             kept = rx.kept.get(rid, {})
+            kept = kept if isinstance(kept, dict) else {}
             rng = {f"{c}:{la}": (min(d), max(d) + 31, len(d)) for (c, la), d in kept.items() if c != 0 and d}
             print(f"FAKE_D rid={rid} n={p['n']} d_hit={p.get('d_hit',0)} ok={l['ok']} bytes={l['bytes']} frames={l['frames']} wall={time.time()-t0:.2f}s ranges(sample)={dict(list(rng.items())[:3])}", flush=True)
     # shared-prefix identity: rows present in both request i and j
