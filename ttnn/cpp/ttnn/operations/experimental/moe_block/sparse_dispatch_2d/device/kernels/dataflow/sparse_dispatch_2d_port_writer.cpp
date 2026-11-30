@@ -20,10 +20,10 @@
 //     the word back to zero. The neighbour's earlier ops are then done with the L1 and the xbuf (and the manifest
 //     rings and counters) this sender is about to write.
 //  2. Per sub-group (sub_group<group>) from the reader (cb_wait_front on both CBs): send each row as a fabric write
-//  (two rows a packet when
-//     rows_per_packet is 2), and after every sent row `follow` what the neighbour does with it, which `stage`s entries
-//     for its ports; an END entry is staged on every stream that carries it. A staged batch is sent by `send` when it
-//     is full. After the sub-group: wait for the writes to leave the L1 (noc_async_writes_flushed) and pop it.
+//     (two rows a packet when rows_per_packet is 2), and after every sent row `follow` what the neighbour does with it,
+//     which `stage`s entries for its ports; an END entry is staged on every stream that carries it. A staged batch is
+//     sent by `send` when it is full. After the sub-group: wait for the writes to leave the L1
+//     (noc_async_writes_flushed) and pop it.
 //  3. Before blocking on the reader for the next sub-group, send every partial staged batch (`flush_all`).
 //  4. Stop after the sub-group that held END(GMAX), and send what is still staged.
 //
@@ -208,8 +208,9 @@ void send(const SenderArgs& args, CONN& conn) {
     const bool axis_x = args.dir < 2;
     const auto out = TensorAccessor(out_args, args.out_addr, row_bytes);
 
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[group];
-    for (uint32_t h = 0; h < group; ++h) {
+    constexpr uint32_t SUB = sub_group<group>();  // the reader's hand-over unit
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[SUB];
+    for (uint32_t h = 0; h < SUB; ++h) {
         hdrs[h] = PacketHeaderPool::allocate_header();
         (void)fabric_set_unicast_route(hdrs[h], args.dst_chip_id, args.dst_mesh_id);
     }
@@ -232,7 +233,6 @@ void send(const SenderArgs& args, CONN& conn) {
     ManifestStager<CONN, manifest_batch> stager{conn, mhdr, args, stage_l1};
     const Neighbour neighbour{axis_x, args.neighbour_row, args.neighbour_col};
 
-    constexpr uint32_t SUB = sub_group<group>();  // the reader's hand-over unit
     bool done = false;
     while (!done) {
         if (!cb_pages_available_at_front(cb_meta, SUB)) {
