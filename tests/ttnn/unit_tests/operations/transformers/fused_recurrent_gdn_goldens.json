@@ -8,7 +8,7 @@
    "pcc_o": 0.9999997,
    "pcc_state": 0.9999998,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen27b_tp4/B1/T1/zero": {
@@ -17,7 +17,7 @@
    "pcc_o": 1.0,
    "pcc_state": 0.9999999,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen27b_tp4/B8/T1/s0": {
@@ -26,7 +26,7 @@
    "pcc_o": 0.9999998,
    "pcc_state": 0.9999998,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen27b_tp4/B8/T1/zero": {
@@ -35,7 +35,7 @@
    "pcc_o": 0.9999998,
    "pcc_state": 0.9999999,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen27b_tp4/B1/T8/s0": {
@@ -44,7 +44,7 @@
    "pcc_o": 0.9999998,
    "pcc_state": 0.9999999,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen27b_tp4/B1/T8/zero": {
@@ -53,7 +53,7 @@
    "pcc_o": 0.9999996,
    "pcc_state": 0.9999999,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen27b_tp8/B1/T1/s0": {
@@ -62,7 +62,7 @@
    "pcc_o": 0.9999997,
    "pcc_state": 0.9999998,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen27b_tp8/B1/T1/zero": {
@@ -71,7 +71,7 @@
    "pcc_o": 1.0,
    "pcc_state": 0.9999999,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen9b_tp1/B1/T1/s0": {
@@ -80,7 +80,7 @@
    "pcc_o": 0.9999998,
    "pcc_state": 0.9999998,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen9b_tp1/B1/T1/zero": {
@@ -89,7 +89,7 @@
    "pcc_o": 0.9999999,
    "pcc_state": 0.9999999,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen35b_a3b_tp4/B4/T4/s0": {
@@ -98,7 +98,7 @@
    "pcc_o": 0.9999997,
    "pcc_state": 0.9999999,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   },
   "qwen35b_a3b_tp4/B4/T4/zero": {
@@ -107,7 +107,7 @@
    "pcc_o": 0.9999997,
    "pcc_state": 0.9999999,
    "commit": "abd72435606-dirty",
-   "device": "p150b bh-qbae-16",
+   "device": "p150b",
    "date": "2026-11-06"
   }
  }
