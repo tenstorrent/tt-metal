@@ -306,7 +306,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        asm volatile("nop"); // trial: the next commit changes this instruction, not the count
+        asm volatile("xor x0, x0, x0"); // trial: another instruction, the same count
         if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
         }
