@@ -28,7 +28,7 @@ using CmdListPrefetcherPipeArgName = ttsl::StrongType<std::string, struct CmdLis
 
 /**
  * @brief Links a command list PrefetcherPipe parameter to a PrefetcherPipeParameter of a recorded program.
- * The parameter must be bound by SetProgramRunArgs() before the workload is recorded.
+ * The parameter must be bound by Program::set_program_run_args() before the workload is recorded.
  */
 struct CmdListPrefetcherPipeArgInfo {
     // Program in the workload passed to CommandListBuilder::add(). Only needs to outlive that call.
