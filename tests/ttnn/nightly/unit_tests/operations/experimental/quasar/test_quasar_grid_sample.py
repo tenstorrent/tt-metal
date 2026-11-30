@@ -342,18 +342,12 @@ def test_grid_sample_wide_reduction(device, input_shape, grid_shape, align_corne
 @pytest.mark.parametrize("sharded_grid", [False, True])
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("channels", [32, 384])
-def test_grid_sample_bilinear_weight_format(
-    device, input_dtype, grid_kind, sharded_grid, align_corners, channels, request
-):
+def test_grid_sample_bilinear_weight_format(device, input_dtype, grid_kind, sharded_grid, align_corners, channels):
     if channels == 384 and grid_kind == "precomputed" and not sharded_grid and input_dtype == torch.bfloat16:
-        # The last channel block is packed at full width and writes past the output buffer, so the result
-        # depends on what earlier tests left in L1 (fails in a full run with Watcher on; passes on its own).
-        request.applymarker(
-            pytest.mark.xfail(
-                reason="Writes past the output buffer: https://github.com/tenstorrent/tt-metal/issues/65096",
-                strict=False,
-            )
-        )
+        # The last channel block is packed at full width and writes past the output buffer. Stop before
+        # anything is allocated: running it would let that write land on other L1 data on the shared
+        # module device and break later tests.
+        pytest.xfail("Writes past the output buffer: https://github.com/tenstorrent/tt-metal/issues/65096")
     torch.manual_seed(42)
     input_tensor = torch.randn(1, 8, 16, channels).to(input_dtype)
     # Dyadic coordinates keep weights exactly representable while covering image boundaries.
@@ -496,3 +490,78 @@ def test_grid_sample_nearest_batched_work_partition(
     torch.testing.assert_close(ttnn.to_torch(output), expected, atol=0, rtol=0)
     # A previous overrun corrupted the grid allocation and affected subsequent operations.
     assert torch.equal(ttnn.to_torch(grid_device).view(torch.int16), ttnn.to_torch(grid_host).view(torch.int16))
+
+
+# The later calls must reuse the first call's program from the program cache. Every call gets
+# a new input and a new grid with different values, and all tensors stay alive, so each call lands on new
+# buffer addresses. If a reused program kept the first call's addresses it would read stale data and the
+# output check would fail. Covers the interleaved grid (read through a TensorAccessor) and the sharded grid
+# (read in place from the grid's own L1 shard).
+@pytest.mark.parametrize("mode", ["nearest", "bilinear"])
+@pytest.mark.parametrize("sharded_grid", [False, True], ids=["interleaved_grid", "sharded_grid"])
+def test_grid_sample_program_cache_hit_rebinds_buffers(device, mode, sharded_grid):
+    num_dispatches = 3
+    input_shape = (1, 8, 16, 32)  # N, H, W, C
+    elements_per_point = 6 if mode == "bilinear" else 2  # precomputed grid layout
+    torch.manual_seed(7)
+
+    # The device is shared by the whole module, so an earlier test may already have cached this program.
+    # Count entries after the first call instead and require that the later calls add none.
+    num_after_first = None
+    kept_alive = []
+    input_addrs, grid_addrs, output_addrs = set(), set(), set()
+
+    for i in range(num_dispatches):
+        input_tensor = (torch.randn(input_shape) + 4 * i).to(torch.bfloat16)
+        if mode == "nearest":
+            # Exact pixel centres (align_corners=True) so nearest has no rounding ties; output is exact.
+            pixels = torch.randint(0, 8 * 16, (64,))
+            grid = torch.stack(((pixels % 16).float() / 15 * 2 - 1, (pixels // 16).float() / 7 * 2 - 1), -1)
+            grid = grid.reshape(1, 2, 32, 2)
+            align_corners = True
+        else:
+            # Dyadic coordinates keep the bilinear weights exactly representable.
+            grid = torch.randint(-12, 13, (1, 2, 32, 2)).float() / 8
+            align_corners = False
+        expected = golden_grid_sample(input_tensor, grid, mode=mode, align_corners=align_corners)
+
+        grid_host = ttnn.prepare_grid_sample_grid(
+            ttnn.from_torch(grid, dtype=ttnn.float32),
+            list(input_shape),
+            mode=mode,
+            align_corners=align_corners,
+            output_dtype=ttnn.bfloat16,
+        )
+        grid_host = ttnn.reshape(grid_host, (1, 2, 8, 4 * elements_per_point))
+        grid_device = ttnn.to_device(grid_host, device)
+        if sharded_grid:
+            grid_device = ttnn.to_memory_config(
+                grid_device,
+                ttnn.create_sharded_memory_config(
+                    (8, 4 * elements_per_point),
+                    ttnn.CoreGrid(y=1, x=2),
+                    ttnn.ShardStrategy.HEIGHT,
+                    ttnn.ShardOrientation.ROW_MAJOR,
+                    use_height_and_width_as_shard_shape=True,
+                ),
+            )
+        input_device = ttnn.from_torch(input_tensor, device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+        output = ttnn.experimental.quasar.grid_sample(
+            input_device, grid_device, mode=mode, align_corners=align_corners, use_precomputed_grid=True
+        )
+
+        input_addrs.add(input_device.buffer_address())
+        grid_addrs.add(grid_device.buffer_address())
+        output_addrs.add(output.buffer_address())
+        if mode == "nearest":
+            torch.testing.assert_close(ttnn.to_torch(output), expected, atol=0, rtol=0)
+        else:
+            torch.testing.assert_close(ttnn.to_torch(output), expected, atol=0.02, rtol=0.02)
+        kept_alive.extend([input_device, grid_device, output])
+        if num_after_first is None:
+            num_after_first = device.num_program_cache_entries()
+
+    num_new = device.num_program_cache_entries() - num_after_first
+    assert num_new == 0, f"calls after the first should reuse the cached program, but added {num_new} entries"
+    for name, addrs in (("input", input_addrs), ("grid", grid_addrs), ("output", output_addrs)):
+        assert len(addrs) == num_dispatches, f"{name} buffers reused an address: {sorted(addrs)}"

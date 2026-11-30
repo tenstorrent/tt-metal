@@ -613,5 +613,73 @@ def test_nearest_rotate_across_buffer_types(device, input_shape, input_buffer, o
     assert torch.equal(ttnn.to_torch(ttnn_output), torch_input)
 
 
+# The later calls must reuse the first call's program from the program cache. Every call gets a new input
+# with different values, and all tensors stay alive, so each call lands on new buffer addresses. If a reused
+# program kept the first call's addresses it would read stale data or write over the old output, and the
+# output check would fail. Covers interleaved tensors (read and written through TensorAccessors) and
+# height-sharded tensors (output written in place into its own L1 shard).
+@pytest.mark.parametrize("interpolation_mode", ["nearest", "bilinear"])
+@pytest.mark.parametrize("placement", ["interleaved", "height_sharded"])
+def test_rotate_program_cache_hit_rebinds_buffers(device, interpolation_mode, placement):
+    if placement == "height_sharded" and ttnn.get_arch_name() == "blackhole":
+        pytest.skip("Incorrect result on BH: https://github.com/tenstorrent/tt-metal/issues/36263")
+    num_dispatches = 3
+    input_shape = (1, 16, 16, 32)  # N, H, W, C
+    angle = 30.0
+    torch.manual_seed(11)
+    golden_function = ttnn.get_golden_function(ttnn.rotate)
+
+    memory_config = ttnn.L1_MEMORY_CONFIG
+    if placement == "height_sharded":
+        num_cores = min(4, device.compute_with_storage_grid_size().x)
+        total_sticks = input_shape[0] * input_shape[1] * input_shape[2]
+        memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))}),
+                ((total_sticks + num_cores - 1) // num_cores, input_shape[3]),
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+
+    # The device is shared by the whole module, so an earlier test may already have cached this program.
+    # Count entries after the first call instead and require that the later calls add none.
+    num_after_first = None
+    kept_alive = []
+    input_addrs, output_addrs = set(), set()
+
+    for i in range(num_dispatches):
+        # Every call draws new random values. Nearest's tolerance is loose, so its input is also shifted by more
+        # than that tolerance on each call so stale data cannot pass. Bilinear's tolerance is already tight, and
+        # a shift would only grow the expected error where edge pixels blend with the zero fill.
+        offset = 20 * i if interpolation_mode == "nearest" else 0
+        torch_input = (torch.randn(input_shape) + offset).to(torch.bfloat16)
+        expected = golden_function(torch_input, angle=angle, interpolation_mode=interpolation_mode)
+        ttnn_input = ttnn.from_torch(
+            torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        if placement == "height_sharded":
+            ttnn_input = ttnn.to_memory_config(ttnn_input, memory_config)
+        ttnn_output = ttnn.experimental.quasar.rotate(ttnn_input, angle=angle, interpolation_mode=interpolation_mode)
+
+        assert ttnn_output.is_sharded() == (placement == "height_sharded")
+        input_addrs.add(ttnn_input.buffer_address())
+        output_addrs.add(ttnn_output.buffer_address())
+        atol, rtol = get_rotate_tolerances(input_shape, angle, interpolation_mode)
+        actual = ttnn.to_torch(ttnn_output)
+        assert torch.allclose(
+            expected, actual, atol=atol, rtol=rtol
+        ), f"call {i}: max abs diff {(expected.float() - actual.float()).abs().max()}"
+        kept_alive.extend([ttnn_input, ttnn_output])
+        if num_after_first is None:
+            num_after_first = device.num_program_cache_entries()
+
+    num_new = device.num_program_cache_entries() - num_after_first
+    assert num_new == 0, f"calls after the first should reuse the cached program, but added {num_new} entries"
+    assert len(input_addrs) == num_dispatches, f"input buffers reused an address: {sorted(input_addrs)}"
+    assert len(output_addrs) == num_dispatches, f"output buffers reused an address: {sorted(output_addrs)}"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
