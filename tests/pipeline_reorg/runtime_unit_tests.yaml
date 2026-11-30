@@ -350,7 +350,7 @@
 - name: runtime_drisc_service
   cmd: ./build/test/tt_metal/unit_tests_drisc_service
   skus:
-    bh_p100a_civ2_viommu:
+    bh_p150b_civ2_viommu:
       timeout: 5
   owner_id: U099A7FMKL2 # Manish Sudumbrekar
   team: runtime
