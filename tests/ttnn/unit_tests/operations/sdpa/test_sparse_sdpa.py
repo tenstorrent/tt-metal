@@ -296,6 +296,51 @@ def test_sparse_sdpa_output_dtype(device, q_dtype):
     assert out.dtype == ttnn.bfloat16, f"output dtype {out.dtype} for q dtype {q_dtype}"
 
 
+# ---- FP8 Q, plain FP8 KV or scaled FP8 KV over several query groups (H = 160: five one-tile-row groups with
+#      FP32 DEST); scaled KV with an attention sink takes the two-pass dequant and the sink normalize ----
+@run_for_blackhole()
+@pytest.mark.parametrize("kind", ["q_fp8", "kv_fp8", "scaled_kv", "scaled_kv_sink"])
+def test_sparse_sdpa_query_groups(device, kind):
+    H, S, T, TOPK, kc = 160, 32, 512, 128, 64
+    q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: 1 + (s * 7) % TOPK, seed=5)
+    kwargs = dict(
+        scale=SCALE,
+        k_chunk_size=kc,
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=True, fp32_dest_acc_en=True
+        ),
+    )
+    sinks = None
+    if kind == "scaled_kv_sink":
+        sinks = (torch.linspace(-4, 8, H) / SCALE).to(torch.bfloat16)
+        kwargs["attention_sink"] = to_dev(sinks.reshape(1, 1, 1, H), device, ttnn.bfloat16)
+    if kind.startswith("scaled_kv"):
+        tt_kv, kv_held = make_scaled_kv_cache(device, 1, T, seed=6)
+        q_held = q.to(torch.bfloat16).float()
+        tt_q = bf16_dev(q, device)
+        kwargs["kv_format"] = SCALED_FP8_KV
+    else:
+        q_fp8, kv_fp8 = kind == "q_fp8", kind == "kv_fp8"
+        tt_q = to_dev(q.float() if q_fp8 else q.to(torch.bfloat16), device, ttnn.fp8_e4m3 if q_fp8 else ttnn.bfloat16)
+        tt_kv = to_dev(
+            kv.float() if kv_fp8 else kv.to(torch.bfloat16), device, ttnn.fp8_e4m3 if kv_fp8 else ttnn.bfloat16
+        )
+        kwargs["kv_format"] = FP8_KV if kv_fp8 else BF16_KV
+        # The golden sees the values the device holds: FP8 for the FP8 operand, BF16 for the other.
+        q_held = q.to(torch.float8_e4m3fn if q_fp8 else torch.bfloat16).float()
+        kv_held = kv.to(torch.float8_e4m3fn if kv_fp8 else torch.bfloat16).float()
+    out = ttnn.transformer.sparse_sdpa(tt_q, tt_kv, idx_dev(indices, device), V_DIM, **kwargs)
+    expected = golden(
+        q_held,
+        kv_held,
+        indices,
+        SCALE,
+        V_DIM,
+        attention_sink=None if sinks is None else sinks.float().reshape(1, H, 1, 1),
+    )
+    assert_pcc_per_token(ttnn.to_torch(out).float(), expected)
+
+
 # ---- minimal PCC vs the sparse_mla golden: single chunk + multi chunk, all-valid + a boundary mask ----
 @run_for_blackhole()
 @pytest.mark.parametrize(
@@ -812,7 +857,7 @@ def check_scaled_split_k(device, H, S, T, TOPK, kc, nv_id, split, seed):
         (64, None, 1024, 256, 64, "mixed", True),  # 1 token + a sliver per core: S = cores + 10
         (128, 160, 1024, 512, 128, "mixed", True),  # Sqt=4: the merge fills DST
         (96, 160, 1024, 512, 128, "mixed", True),  # Sqt=3
-        (128, 160, 4096, 1536, 768, "mixed", False),  # split-K CBs over the L1 budget: whole-token split
+        (128, 160, 4096, 1600, 800, "mixed", False),  # split-K CBs over the L1 budget: whole-token split
     ],
 )
 def test_sparse_sdpa_scaled_fp8_split_k(device, H, S, T, TOPK, kc, nv_id, split):
@@ -848,7 +893,7 @@ def test_sparse_sdpa_l1_output(device, H):
         (64, 32, 1024, 512, 128, "mixed", True),  # sentinel tails: empty HEAD segments
         (64, 64, 1024, 512, 128, "causal", True),  # prefill-like valid counts
         (32, 40, 1024, 256, 64, "mixed", True),  # 4 chunks/token, odd S
-        (128, 32, 4096, 1536, 768, "mixed", False),  # split-K CBs over the L1 budget: whole-token split
+        (128, 32, 4096, 1600, 800, "mixed", False),  # split-K CBs over the L1 budget: whole-token split
     ],
 )
 def test_sparse_sdpa_scaled_fp8_split_k_small_s(device, H, S, T, TOPK, kc, nv_id, split):
@@ -1007,15 +1052,22 @@ SCALE_RANGE_AMAX = (5e-5, 1.05e-4, 3.0, 4.0e4)
 
 
 @run_for_blackhole()
-def test_sparse_sdpa_scaled_fp8_scale_range(device):
+@pytest.mark.parametrize("fidelity", ["HiFi2", "HiFi4"])  # latent matmuls at LoFi / HiFi3
+def test_sparse_sdpa_scaled_fp8_scale_range(device, fidelity):
     """Checks magnitudes per scale block, not just correlation (PCC passes for a uniformly rescaled output)."""
     H, S, T, TOPK, kc = SMALL_SCALED_SHAPE
     q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: 1 + (s * 7) % TOPK, seed=91)
-    # Zero Q's latent so the scores come from the BF16 RoPE alone: the 4e4 block would otherwise make the logits
-    # so large that rounding decides the softmax. The output still reads every dequantized latent block as V.
-    q[..., :V_DIM] = 0
+    # Zero Q's latent over the 4e4 block, whose logits would be so large that rounding decides the softmax. The other
+    # blocks keep the latent QK in the scores, and the output reads every dequantized latent block as V.
+    large = SCALE_RANGE_AMAX.index(max(SCALE_RANGE_AMAX))
+    q[..., large * SCALE_BLOCK_WIDTH : (large + 1) * SCALE_BLOCK_WIDTH] = 0
     tt_packed, reconstructed = make_scaled_kv_cache(device, 1, T, seed=92, block_amax=SCALE_RANGE_AMAX)
-    out = scaled_sdpa(bf16_dev(q, device), tt_packed, idx_dev(indices, device), kc)
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=getattr(ttnn.MathFidelity, fidelity), math_approx_mode=True, fp32_dest_acc_en=True
+    )
+    out = scaled_sdpa(
+        bf16_dev(q, device), tt_packed, idx_dev(indices, device), kc, compute_kernel_config=compute_kernel_config
+    )
     actual = ttnn.to_torch(out).float()
     expected = golden(q, reconstructed, indices, SCALE, V_DIM)
     for b, amax in enumerate(SCALE_RANGE_AMAX):
