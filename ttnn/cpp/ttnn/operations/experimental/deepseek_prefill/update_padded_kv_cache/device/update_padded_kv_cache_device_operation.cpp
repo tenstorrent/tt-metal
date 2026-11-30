@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "update_padded_kv_cache_device_operation.hpp"
+#include "chip_table_mesh_workload.hpp"
 #include "kv_cache_linearization.hpp"
 #include "kv_cache_metadata.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/pack_scaled_fp8_kv_cache/pack_scaled_fp8_kv_cache.hpp"
@@ -921,21 +922,8 @@ UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::create_mesh_workload(
     if (!whole_mesh_chip_table(args, tensor_args).has_value()) {
         return descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output);
     }
-    // One program per range, built as the adapter builds its per-coordinate ones (same cache-hit path).
-    tt::tt_metal::distributed::MeshWorkload workload;
-    std::unordered_map<ttnn::MeshCoordinateRange, descriptor_adapter_t::shared_variables_t> shared_variables;
-    const tt::tt_metal::WorkloadDescriptor no_workload_descriptor;
-    // Bind each program to its mesh's context, as the adapter does.
-    auto& mesh_device = *ttnn::device_operation::mesh_device_operation_utils::get_mesh_device(args, tensor_args);
-    for (const auto& range : tensor_coords.ranges()) {
-        auto desc = ProgramFactory::create_descriptor(args, tensor_args, output, range.start_coord());
-        tt::tt_metal::Program program{mesh_device, desc};
-        auto collected = descriptor_adapter_t::collect_tensor_buffers(tensor_args, output, no_workload_descriptor);
-        auto bindings = tt::tt_metal::resolve_bindings(program, desc, collected.buffers, collected.num_input_buffers);
-        workload.add_program(range, std::move(program));
-        shared_variables[range] = descriptor_adapter_t::shared_variables_t{.resolved_bindings = std::move(bindings)};
-    }
-    return cached_mesh_workload_t{std::move(workload), std::move(shared_variables)};
+    return create_chip_table_mesh_workload<descriptor_adapter_t, ProgramFactory>(
+        args, tensor_coords, tensor_args, output);
 }
 
 void UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::override_runtime_arguments(
