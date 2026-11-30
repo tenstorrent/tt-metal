@@ -33,7 +33,36 @@ COPIES = [  # source under the data folder, name in the user's folder, what it i
     ("dec10/strip_140_160.png", "frames140-160_10s_torchVAE-vs-device.png",
      "10 s device clip, frames 140-160: the torch VAE on the device's latents (top) against the device's own decode"),
     ("dec10/psnr_torchdecode_vs_device.csv", "frames119-174_10s_torchVAE-vs-device_psnr.csv", "PSNR per frame of that pair"),
+    ("deliver4/shimser.json", "shimmer-per-frame_each-side-from-the-noise.json", "shimmer per frame pair of the first pair: where its spikes sit in both clips"),
+    ("tf4/shimser-fwd4.json", "shimmer-per-frame_forward4-from-device-input.json", "the same for the forward-4 pair"),
 ]
+
+
+ENC = "libx264 medium, crf 18, yuv420p, 24 fps"
+OWN = "the pipeline's own export (h264 Constrained Baseline, about 13 Mb/s)"
+P1, P2, P3 = "4 s, each side from the noise", "4 s, torch forward 4 from the device's state", "10 s device clip, frames 119-174: the VAE alone"
+SHIMMER = [  # file, clip, pair, latents, attention, decode, export, compared
+    ("deliver4/shimmer.jsonl", "reference-4s.mp4", P1, "torch fp32, all 4 forwards", "exact (torch)", "torch VAE", ENC, True),
+    ("deliver4/shimmer.jsonl", "device-sameenc.mp4", P1, "device, all 4 forwards (blx04 job 548)", "dense (H3_SOL_ATTN=0)", "device VAE", ENC, True),
+    ("tf4/shimmer.jsonl", "reference-fwd4-4s-fwd4.mp4", P2, "device forwards 1-3, then torch fp32 forward 4",
+     "dense on the device forwards, exact in torch", "torch VAE", ENC, True),
+    ("tf4/shimmer.jsonl", "device-sameenc.mp4", P2, "device, all 4 forwards (blx04 job 548)", "dense (H3_SOL_ATTN=0)", "device VAE", ENC, True),
+    ("dec10/shimmer.jsonl", "vae-torch-119-174.mp4", P3, "device, all 4 forwards (blx04 job 545)", "dense (H3_SOL_ATTN=0)", "torch VAE", ENC, True),
+    ("dec10/shimmer.jsonl", "vae-device-119-174.mp4", P3, "device, all 4 forwards (blx04 job 545)", "dense (H3_SOL_ATTN=0)", "device VAE", ENC, True),
+    ("deliver4/shimmer.jsonl", "dev4a.mp4", "4 s, the device's own mp4", "device, all 4 forwards (blx04 job 548)", "dense (H3_SOL_ATTN=0)",
+     "device VAE", OWN, False),
+]
+
+
+def shim_line(path, clip):
+    for ln in path.read_text().splitlines() if path.exists() else []:
+        try:
+            j = json.loads(ln)
+        except ValueError:
+            continue
+        if Path(str(j.get("clip", ""))).name == clip and "shimmer" in j:
+            return j
+    return None
 
 
 def load(p):
@@ -135,17 +164,29 @@ def cmd_assemble(a):
     probe = data / "dec10/ffprobe.txt"
     if probe.exists():
         h.append(f"<p>Export of the device clip (ffprobe): <code>{e(probe.read_text().strip())}</code></p>")
-    rows = []
-    for f in ("tf4/shimmer.jsonl", "deliver4/shimmer.jsonl"):
-        p = data / f
-        for ln in p.read_text().splitlines() if p.exists() else []:
-            try:
-                j = json.loads(ln)
-            except ValueError:
-                continue
-            rows.append([Path(str(j.get("clip", ""))).name, "; ".join(f"{k} {v}" for k, v in j.items() if isinstance(v, (int, float)))])
+    rows, last = [], {}
+    for f, clip, pair, latents, attn, vae, enc, cmp_ in SHIMMER:
+        j = shim_line(data / f, clip)
+        if not j:
+            continue
+        over = ""
+        if cmp_ and last.get(pair):
+            over = f"{(j['shimmer'] / last[pair] - 1) * 100:+.1f}%"
+        elif cmp_:
+            last[pair] = j["shimmer"]
+            over = "(the reference of this pair)"
+        else:
+            over = "not compared (another export)"
+        rows.append([pair, clip, latents, attn, vae, enc, j.get("frames"), j["shimmer"], j.get("shimmer_p90"), j.get("noise_rms"),
+                     j.get("detail"), over])
     if rows:
-        h += ["<h2>Shimmer (the chat agent's measure, /home/smarton/chat-run/shimmer.py)</h2>", table(["clip", "values"], rows)]
+        h += ["<h2>Shimmer (the chat agent's measure, /home/smarton/chat-run/shimmer.py)</h2>",
+              f"<p>export: {e(ENC)} for every compared row, written from the frames before export; arms are compared at this one "
+              "export only and only inside a pair (same length and pixel size). The device's own mp4 (the pipeline's export) is "
+              "listed apart and not compared. Numbers of different pairs do not compare with each other, nor with shimmer numbers "
+              "of other pages (another export or another length).</p>",
+              table(["pair", "clip", "latents from", "attention", "decode", "export", "frames", "shimmer", "p90", "noise rms",
+                     "detail", "device over reference"], rows)]
     h.append("<h2>Files</h2>")
     for name, what in have:
         if name.endswith(".mp4"):

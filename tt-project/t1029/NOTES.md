@@ -510,3 +510,71 @@ Departs: PARITY.txt at once (match: no, forward 2), stop forward 3 by its record
 drifts: wait on with `probe1029.sh tf2` for `tf23.ready`, then `final1029.py assemble` and the folder.
 If the pinning loop ended early (the probe wakes on it): start it again with
 `ttp detach pin1029b --idle-ok "..." -- python3 -I tt-project/t1029/pin1029.py daemon <live pid>:<16 or 48>`.
+
+## State at 12:25 PST 11-30 (run 3841): forward 2 judged, the last step prepared
+
+Forward 2 from the device's own input (`tf2/tf2.json`, 12:04 PST), by the rule of 21:59 PST 11-29: video
+**matches** (velocity PCC 0.9948, rel err 0.102, x0 PCC 0.9903, channel mean gap 0.029, std ratio
+0.990-1.019); audio **drifts** on one measure (a channel's mean off by 0.0571 std; 'matches' needs 0.05,
+'departs' starts at 0.15). Not a departure, so no PARITY.txt at this point. Note sent 12:12 PST; o278 and o93
+progress recorded 12:12 PST.
+
+Forward 3 from the device's input: block 24/50 at 12:13:55 PST, 114-119 s a block since forward 2 ended
+(140 s before). Its check likely 13:07 PST, conservative 13:40 PST; the driver go1029n then writes
+`tf3/tf3.json`, sends its line as a `result:` note and writes `tf23.ready`.
+
+New in this run (CPU only, through fasth3-cpu):
+- `vaeshim1029.sh`: does the device VAE add shimmer? 10 s device clip, frames 119-174, the torch VAE and
+  the device VAE on the same device latents, both through one encode (export: libx264 medium crf 18):
+  torch VAE 0.134, device VAE 0.127 (`dec10/shimmer.jsonl`, clips `dec10/vae-{torch,device}-119-174.mp4`).
+  The device VAE adds none. So the device's extra shimmer on the 4 s pair (+15.3% against the free-running
+  reference, +10.3% against torch forward 4 from the device's state) comes from the latents, that is the
+  device forwards, not from the VAE or the export. Step F (torch VAE on the 4 s device latents) stays
+  deferred: this split answers what it was for.
+- `final1029.py`: the shimmer table now has an `export:` line, each row's attention mode and decode, and
+  compares only inside a pair at one export (user correction #1875). Two per-frame shimmer files added to
+  the copies.
+- `text/text-{yes,no-fwd3,interim}.json`: the page's words with `{F3}` and `{MISSES}` to fill.
+- `finish1029.py`: fills them from `tf3/tf3.json`, writes `data/t1029/final/{TEXT.json,PARITY.txt.draft,
+  notes.draft}`. Dry-run on stand-in data passed (both variants).
+- An interim page is in the user's folder since 12:15 PST (`index.html`, answer line 'not final yet', the
+  clips, the tables). No PARITY.txt yet.
+
+Decision table for the last step (written now, before forward 3's check is known; the rule itself is
+unchanged):
+- Forward 3 from the device's input **departs** (video or audio, the rule's limits): `match: no`, first
+  departing stage DiT forward 3, cause unknown (forwards 1, 2 and 4 run the same code and do not depart).
+  Follow-up to name: a block-by-block compare of forward 3 (device per-block dumps against the torch blocks
+  from the same input), one blx04 job of under 600 s plus CPU.
+- Forward 3 **matches or drifts**: no stage departs. The rule's strict yes (every forward matches, clip
+  criterion holds) is missed on forward 2's audio channel mean (0.057 against 0.05), on whatever forward 3
+  drifts by, and on the shimmer limit (15.3% against 15% for the free-running pair; 10.3% for the forward-4
+  pair). The rule's no (a stage departs, or the device clip shows noise, shimmer or a garbled face the
+  reference does not) is not met either: the torch reference shows the same broken face and the same
+  shimmer spikes (31 of 34 on the same frames). The rule leaves this case open, so the task's own
+  definition decides: 'yes when the device clip shows the same content with the same level of detail and
+  noise as the reference (faces hold in both or in neither) and per-forward agreement is high ... Small
+  drift over 4 forwards is expected' and 'If the reference shows the same garbled face and shimmer, say so
+  plainly: then the model at this length and step count, not the device path, is the cause.' Answer:
+  `match: yes`, line 3 `none` with the misses named beside it, line 4: the cause is in the model at these
+  settings, not in a device path other models share (rests on this torch-against-device comparison only;
+  other models not run). The page, the note and the chat message say the misses and the 10-15% extra
+  shimmer plainly. Why not `match: no`: a no would have no departing stage to name, and it would tell the
+  reader the device path breaks the face, which the reference clip contradicts.
+
+Last step, in order (the wake at `tf23.ready`, probe `probe1029.sh tf2`):
+1. `cat data/t1029/tf3/tf3.json` (the `line`), then `python3 tt-project/t1029/finish1029.py`; read
+   `data/t1029/final/PARITY.txt.draft` and `TEXT.json`, correct by hand what does not fit.
+2. `python3 tt-project/t1029/final1029.py assemble --text /home/smarton/fasth3/data/t1029/final/TEXT.json`
+   (the page then has forward 3's row by itself).
+3. Copy the draft to `/home/smarton/fasth3/private/dense-parity-v1t/PARITY.txt` (last file written).
+4. `ttp note "result: parity ..."` and `ttp note --to sulphur "... [Authored by AI]"` from `notes.draft`
+   (fill the PST time); `ttp obligation receipt o278 "<PARITY.txt path and its 4 lines>"`; o93 progress.
+5. Clean up: the jobs go1029n, tf3now, hb3, hb1029, pin1029 end by themselves (check `ttp detach --list`);
+   close blx04 change #6763 once the pinning loop has ended; remove the `"1029": 1` line from
+   `tt-project/harness/bin/fasth3-blx04-ranks.json` (harness repo commit); `tp-commit` the t1029 files;
+   result.json `done`, `cells: ["parity-s6"]`, `no_push`, the chat message.
+If the driver died instead (the probe says so): run its step E by hand for forward 3
+(`cmp1029.py tf --dump $O --tag dev4a --step 3 --tf $D/tf3/tf3.pt --out ...`, see go1029n.sh), then as above.
+If forward 3 itself died: `blk_tf3.pt` is its checkpoint; start it again as `tf3now.sh` did and pin it to
+48-63 with `pin1029.py daemon <pid>:48`.
