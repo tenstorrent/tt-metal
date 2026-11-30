@@ -864,6 +864,7 @@ class ttMLA:
         if self._push_next_layer or self._push_own_layer:
             query_rows = self.indexer_indices_shape()[2]
             self._push_prefetch_grids = self._push.grids(query_rows)
+            self._push_side_grid = self._push.side_grid(query_rows)
             self._push_prefetch_manager = self._push.prefetch_manager(query_rows)
         if requested_overlap_profile is not None:
             if not self._has_indexer or self.kv_only or self._indexer_reuse:
@@ -2590,8 +2591,9 @@ class ttMLA:
             return dense
         return self._push.push_buffer(parity, dense, **self._push_geometry)
 
-    def _sparse_push_plan(self, indices, kv_actual_isl, metadata):
-        """The push plan for `indices`; the planner caches it across the layers that reuse them."""
+    def _sparse_push_plan(self, indices, kv_actual_isl, metadata, **where):
+        """The push plan for `indices`; the planner caches it across the layers that reuse them. `where`: the
+        planner's core_grid and subdevice_id for a new plan."""
         return self._push.plan(
             indices,
             stripe_chunk=self._push_stripe_chunk,
@@ -2599,6 +2601,7 @@ class ttMLA:
             max_rows=self._sparse_kv_gather_buffer.shape[2],
             chunk_start=kv_actual_isl or 0,
             chunk_start_tensor=metadata[1] if metadata is not None else None,
+            **where,
         )
 
     def _other_push_parity(self, parity):
@@ -2653,8 +2656,6 @@ class ttMLA:
         if target_layer_idx >= self.layer_num:
             raise ValueError(f"layer {self.layer_idx} pre-sends for cache layer {target_layer_idx} of {self.layer_num}")
         indices = own_indices if next_step.indices is None else next_step.indices
-        plan = self._sparse_push_plan(indices, next_step.kv_actual_isl, next_step.metadata)
-        self._push.prefetched[self.layer_idx + next_step.layer_offset] = (plan, parity)
         self._push.pushes[SparseKvPushPart.PREFIX.name] += 1
         storage = kvpe_cache.storage
         output = self._push_buffer(parity)
@@ -2662,20 +2663,33 @@ class ttMLA:
             storage, self._cache_batch_idx(next_step.cache_user_id, target_layer_idx), next_step.metadata
         )
         _, push_grid = self._push_prefetch_grids
-        return lambda: ttnn.experimental.sparse_kv_push(
-            storage,
-            output_tensor=output,
-            table=plan.table,
-            stripe_chunk=plan.stripe_chunk,
-            max_rows=plan.max_rows,
-            part=SparseKvPushPart.PREFIX,
-            num_links=self.ccl_num_links,
-            sp_axis=self.sp_axis,
-            **slot,
-            ready_semaphore=self._push.ready_semaphore,
-            done_semaphore=self._push.done_semaphore,
-            core_grid=push_grid,
-        )
+        # A plan not yet built (a full layer's fresh top-k) is built beside attention too, on the pre-send's sub-device,
+        # when its reduce fits there; attention does not read it. Otherwise it is built (or found) here, in line.
+        plan_where = {}
+        if self._push.plan_fits(self._push_side_grid, self._sparse_kv_gather_buffer.shape[2]):
+            plan_where = dict(core_grid=self._push_side_grid, subdevice_id=ttnn.SubDeviceId(1))
+        else:
+            self._sparse_push_plan(indices, next_step.kv_actual_isl, next_step.metadata)
+
+        def prefetch():
+            plan = self._sparse_push_plan(indices, next_step.kv_actual_isl, next_step.metadata, **plan_where)
+            self._push.prefetched[self.layer_idx + next_step.layer_offset] = (plan, parity)
+            ttnn.experimental.sparse_kv_push(
+                storage,
+                output_tensor=output,
+                table=plan.table,
+                stripe_chunk=plan.stripe_chunk,
+                max_rows=plan.max_rows,
+                part=SparseKvPushPart.PREFIX,
+                num_links=self.ccl_num_links,
+                sp_axis=self.sp_axis,
+                **slot,
+                ready_semaphore=self._push.ready_semaphore,
+                done_semaphore=self._push.done_semaphore,
+                core_grid=push_grid,
+            )
+
+        return prefetch
 
     @contextlib.contextmanager
     def _sub_device_manager(self, manager_id):
@@ -2696,9 +2710,12 @@ class ttMLA:
     def _beside_prefetch(self, prefetch, attention):
         """Runs attention on sub-device 0 while prefetch pushes on sub-device 1; clearing the manager joins both."""
         with self._sub_device_manager(self._push_prefetch_manager):
-            # The push first: it waits on its start fence with the other chips, attention needs no one.
+            # Attention first: the pre-send may be several programs on sub-device 1 (plan, table gather, push), and
+            # the dispatcher waits for each to finish before launching the next, so anything enqueued after them,
+            # attention included, would start only once the last is launched.
+            out = attention()
             prefetch()
-            return attention()
+            return out
 
     def _prepare_sparse_kv_prefix(
         self,

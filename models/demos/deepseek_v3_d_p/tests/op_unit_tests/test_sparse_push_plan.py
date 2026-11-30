@@ -108,17 +108,35 @@ def _device_scalar(mesh_device, value):
     [
         (10240, 10240),
         (10240, "masked_chip"),
+        (522240, 522240),
         (1044480, 1044480),
         (1044480, 61440),
         (1044480, "L14"),
         (1044480, "L58"),
         (1044480, "L62"),
     ],
-    ids=["10k", "10k_one_chip_all_masked", "1M", "1M_cap_60k_prefix", "1M_real_L14", "1M_real_L58", "1M_real_L62"],
+    ids=[
+        "10k",
+        "10k_one_chip_all_masked",
+        "512k",
+        "1M",
+        "1M_cap_60k_prefix",
+        "1M_real_L14",
+        "1M_real_L58",
+        "1M_real_L62",
+    ],
 )
 @pytest.mark.parametrize("start_form", ["tensor", "value"])
-def test_sparse_push_plan_matches_reference(mesh_device, max_rows, prefix, start_form):
+# "side": the last 4 worker columns, as MLA builds a fresh plan beside sparse_sdpa (SparseKvPushPlanner.side_grid).
+@pytest.mark.parametrize("grid", ["full", "side"])
+def test_sparse_push_plan_matches_reference(mesh_device, max_rows, prefix, start_form, grid):
     n_dev = mesh_device.get_num_devices()
+    core_grid = None
+    if grid == "side":
+        g = mesh_device.compute_with_storage_grid_size()
+        core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(g.x - 4, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
+        if -(-(max_rows // 512) // core_grid.num_cores()) > 32:
+            pytest.skip(f"{max_rows} rows exceed the plan's 32 reduce chunks per core on {core_grid.num_cores()} cores")
     rows, topk, sc, page_bytes = 160, 2048, 160, 704
     p, banks = packet_shape(mesh_device, page_bytes)
     rng = np.random.default_rng(0)
@@ -144,7 +162,7 @@ def test_sparse_push_plan_matches_reference(mesh_device, max_rows, prefix, start
     split = max_rows - 5120
     tt_split = _device_scalar(mesh_device, split)
 
-    plan_kw = dict(stripe_chunk=sc, max_rows=max_rows, page_bytes=page_bytes)
+    plan_kw = dict(stripe_chunk=sc, max_rows=max_rows, page_bytes=page_bytes, core_grid=core_grid)
     if start_form == "tensor":
         plan_kw["chunk_start_tensor"] = tt_split
     else:

@@ -17,6 +17,8 @@ struct SparsePushPlanParams {
     uint32_t page_bytes = 0;  // the push's cache row page; sets the packet shape the compact slots follow
     // The chunk start row from the host: a runtime arg, not hashed. Rows of blocks before it are the prefix part.
     std::optional<uint32_t> chunk_start;
+    // The cores the plan runs on: one rectangle, e.g. a sub-device beside other work. The whole worker grid when unset.
+    std::optional<CoreRangeSet> core_grid;
 };
 
 struct SparsePushPlanInputs {

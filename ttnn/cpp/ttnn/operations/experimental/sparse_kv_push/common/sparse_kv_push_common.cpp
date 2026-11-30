@@ -216,6 +216,15 @@ uint32_t plan_cores(tt::tt_metal::distributed::MeshDevice* mesh_device) {
     return grid.x * grid.y;
 }
 
+std::vector<tt::tt_metal::CoreCoord> plan_core_list(
+    tt::tt_metal::distributed::MeshDevice* mesh_device, const std::optional<tt::tt_metal::CoreRangeSet>& core_grid) {
+    if (core_grid.has_value()) {
+        return tt::tt_metal::corerange_to_cores(*core_grid, std::nullopt, true);
+    }
+    const auto grid = mesh_device->compute_with_storage_grid_size();
+    return tt::tt_metal::grid_to_cores(plan_cores(mesh_device), grid.x, grid.y, true);
+}
+
 bool plan_fits(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t max_rows) {
     return max_rows % ::sparse_push_plan::kChunkRows == 0 &&
            tt::div_up(max_rows / ::sparse_push_plan::kChunkRows, plan_cores(mesh_device)) <=

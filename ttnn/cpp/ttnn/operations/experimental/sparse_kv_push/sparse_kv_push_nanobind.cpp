@@ -130,6 +130,8 @@ void bind_experimental_sparse_kv_push_operations(nb::module_& mod) {
                     serves every chunk, but a trace replays the captured value, so use ``chunk_start_tensor`` there.
                 chunk_start_tensor: Trace-safe form of ``chunk_start``: a 1-element uint32 DRAM tensor holding the
                     row, read on device. Mutually exclusive with ``chunk_start``.
+                core_grid: Optional cores to run on, one rectangle (e.g. a sub-device beside other work); the whole
+                    worker grid by default. ``max_rows / 512`` reduce chunks must fit 32 per core.
 
             Returns:
                 List[ttnn.Tensor]: ``[table, compact_indices]``: the plan table (uint32 [1, 1, pages, 1024]) to
@@ -142,7 +144,8 @@ void bind_experimental_sparse_kv_push_operations(nb::module_& mod) {
         nb::arg("max_rows"),
         nb::arg("page_bytes"),
         nb::arg("chunk_start") = nb::none(),
-        nb::arg("chunk_start_tensor") = nb::none());
+        nb::arg("chunk_start_tensor") = nb::none(),
+        nb::arg("core_grid") = nb::none());
 
     ttnn::bind_function<"sparse_kv_push", "ttnn.experimental.">(
         mod,

@@ -5,11 +5,13 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include <tt-metalium/experimental/distributed_tensor/topology/distributed_tensor_configs.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/distributed/types.hpp"
 #include "kernels/sparse_push_constants.hpp"
 
@@ -94,6 +96,9 @@ constexpr uint32_t kPlanIdxAlign = 16;
 
 // The plan spans the whole worker grid.
 uint32_t plan_cores(tt::tt_metal::distributed::MeshDevice* mesh_device);
+// The plan's cores, row-major: core_grid's single rectangle, or the whole worker grid.
+std::vector<tt::tt_metal::CoreCoord> plan_core_list(
+    tt::tt_metal::distributed::MeshDevice* mesh_device, const std::optional<tt::tt_metal::CoreRangeSet>& core_grid);
 
 // The plan reduces the bitmap in kChunkRows-row chunks, at most kMaxChunksPerCore of them on each core.
 bool plan_fits(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t max_rows);

@@ -21,6 +21,9 @@ SparseKvPushPart = ttnn.experimental.SparseKvPushPart
 
 # Cores the push needs per fabric link, for laying out its grid beside sparse_sdpa.
 PUSH_CORES_PER_LINK = ttnn.experimental.SPARSE_KV_PUSH_CORES_PER_LINK
+# sparse_push_plan reduces the bitmap in chunks of 16 words x 32 rows, at most 32 chunks per core.
+_PLAN_CHUNK_ROWS = 16 * 32
+_PLAN_MAX_CHUNKS_PER_CORE = 32
 
 
 @dataclass
@@ -146,13 +149,27 @@ class SparseKvPushPlanner:
         )
         return attention, push
 
+    def side_grid(self, query_rows: int):
+        """Every column attention leaves (grids()), one rectangle: the pre-send's sub-device. The push takes its bottom
+        rows; the plan of a pre-send whose indices have none yet runs on all of it first (plan_fits)."""
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        attention_cols = self.grids(query_rows)[0].bounding_box().end.x + 1
+        return ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(attention_cols, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
+        )
+
+    @staticmethod
+    def plan_fits(core_grid, max_rows: int) -> bool:
+        """Whether sparse_push_plan's reduce over a `max_rows`-row cache fits on `core_grid`'s cores."""
+        return divup(max_rows // _PLAN_CHUNK_ROWS, core_grid.num_cores()) <= _PLAN_MAX_CHUNKS_PER_CORE
+
     def prefetch_manager(self, query_rows: int):
         """Sub-device manager that runs attention (sub-device 0, whose cores sparse_sdpa takes by default) beside the
         next layer's prefix push (sub-device 1), on grids(query_rows). Created at init, outside any trace capture."""
         if query_rows not in self._managers:
-            attention, push = self.grids(query_rows)
+            attention, _ = self.grids(query_rows)
             self._managers[query_rows] = self.mesh_device.create_sub_device_manager(
-                [ttnn.SubDevice([attention]), ttnn.SubDevice([push])], 0
+                [ttnn.SubDevice([attention]), ttnn.SubDevice([self.side_grid(query_rows)])], 0
             )
         return self._managers[query_rows]
 
@@ -208,10 +225,14 @@ class SparseKvPushPlanner:
         max_rows: int,
         chunk_start: int = 0,
         chunk_start_tensor: ttnn.Tensor | None = None,
+        core_grid=None,
+        subdevice_id=None,
     ) -> SparseKvPushPlan:
         """The plan for `indices`, cached across the layers that reuse them, one per chunk of a packed forward. On a
         traced replay the plan op reads the chunk start from chunk_start_tensor on device, so one cached plan serves
-        any chunk at that metadata slot; eagerly it takes chunk_start as a runtime arg."""
+        any chunk at that metadata slot; eagerly it takes chunk_start as a runtime arg. A new plan is built on
+        `core_grid` (plan op and table gather) on sub-device `subdevice_id`, given those; on the whole grid otherwise.
+        """
         # Keyed by buffer address: full layers rewrite the shared indices buffer in place and call invalidate(), as
         # does a pipeline stage's first layer, so an unchanged address means the same indices.
         start_key = chunk_start_tensor.buffer_address() if chunk_start_tensor is not None else chunk_start
@@ -219,12 +240,31 @@ class SparseKvPushPlanner:
         plan = self._plans.get(key)
         if plan is None:
             plan = self._build(
-                len(self._plans), indices, stripe_chunk, page_bytes, max_rows, chunk_start, chunk_start_tensor
+                len(self._plans),
+                indices,
+                stripe_chunk,
+                page_bytes,
+                max_rows,
+                chunk_start,
+                chunk_start_tensor,
+                core_grid,
+                subdevice_id,
             )
             self._plans[key] = plan
         return plan
 
-    def _build(self, slot, indices, stripe_chunk, page_bytes, max_rows, chunk_start, chunk_start_tensor):
+    def _build(
+        self,
+        slot,
+        indices,
+        stripe_chunk,
+        page_bytes,
+        max_rows,
+        chunk_start,
+        chunk_start_tensor,
+        core_grid,
+        subdevice_id,
+    ):
         n = self.mesh_device.get_num_devices()
         table, compact_indices = ttnn.experimental.sparse_push_plan(
             indices,
@@ -233,6 +273,7 @@ class SparseKvPushPlanner:
             page_bytes=page_bytes,
             chunk_start=None if chunk_start_tensor is not None else chunk_start,
             chunk_start_tensor=chunk_start_tensor,
+            core_grid=core_grid,
         )
         self.builds += 1
         gathered_rows = table.shape[2] * n
@@ -247,7 +288,13 @@ class SparseKvPushPlanner:
                 ttnn.ROW_MAJOR_LAYOUT,
             )
         ttnn.experimental.high_bw_all_gather(
-            table, dim=2, output_tensor=tables, cluster_axis=None, num_links=self.links
+            table,
+            dim=2,
+            output_tensor=tables,
+            cluster_axis=None,
+            num_links=self.links,
+            subdevice_id=subdevice_id,
+            sub_core_grids=core_grid,
         )
         ttnn.deallocate(table)
         return SparseKvPushPlan(
