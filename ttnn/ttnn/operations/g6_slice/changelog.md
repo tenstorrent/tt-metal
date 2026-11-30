@@ -374,3 +374,156 @@ The two-kernel noc_mix group is host-only (kernel NoC config) and uses no new ra
   `ttnn.operations`.
 - **Ablation:** the stub defines used for the breakdown were temporary and are not in the op.
   `write_noc_balance/exp` keeps its `G6X_NOREAD` / `G6X_NOWRITE` copies.
+
+## Perf 3 — the 12x10 losses (1352, 1547, 1148) and 834, measured the lead's way
+- Date: 2026-11-29/30. Board: Blackhole p150b, 1350 MHz, chip 0. Start: 485bd2d3411 (+ breadcrumbs 935036ad685).
+- This round resumed one that stopped at the org spend limit. Its breadcrumbs and two experiment dirs
+  (`lean_one_page_trim`, `rt_noc_one_group`) were read as evidence. Every number below was re-measured in this
+  pass.
+- Measurement:
+  - **Bench:** `generated/meta/g6_slice/bench/bench_cases.py`. Lead form (`BENCH_LEAD=1`) means a 12x10 grid,
+    stock and new in one process, program support 20000. The scope form is 11x10 with `BENCH_SIDE=both
+    BENCH_FORM=ab`. Medians of launches 2..12.
+  - **Sweeps:** `bench/r03d/sweep/sweep.sh` (production ids, one process per chunk) and `sweep_parse.py`, plus
+    the tables `compare.py`, `fin_table.py` and `sr_table.py`.
+  - **Lead harness:** `test_ab_harness.py` + `ab_parse.py` (26 launches per side) + `r03d/abmed.py`.
+  - **Toggles:** the bench env `BENCH_NOC_MIX_ROW_SKEW`, `BENCH_LEAN_NARROW_COL` and `BENCH_LEAN_SHORT_ROW`
+    A/B each change inside one build.
+- **Noise:** 1-page cells are bimodal per process (1547 at HEAD: 1508–1673). Every verdict compares ≥ 3
+  interleaved processes, and a difference within about 2–3% counts as noise.
+- **Bench fix:** the override must bind the module through `importlib.import_module`. `import
+  ttnn.operations.g6_slice.g6_slice as m` binds the exported function, so 17 early "k % 3" runs were silently
+  running the new rule; they were discarded.
+
+### Measured breakdown (step 1)
+- **Cumulative ablation, 1547, 12x10, lead form** (from this round's first attempt, reproduced at HEAD), in ns:
+
+  | variant | ns |
+  |---|---|
+  | full | 1653 |
+  | reads stubbed | 862 |
+  | writes stubbed | 1046 |
+  | both stubbed | 223 |
+  | noc_mix off | 1453 |
+  | stock | 1505 |
+
+  - These are 1-page-per-core latency chains: launch, then one read, then one write.
+  - The reads are DRAM-bank-bound. 1547 / 1148 / 1146 read 6 of 8 banks, 16–18 reads each. 1352 / 834 read
+    only the 4 odd banks, because column 129 of a 130-tile-wide row lands on bank (2r+1) % 8.
+- **Zones** (`G6_SLICE_ZONES=1`, 1547): read barrier median 540 ns, max 946 ns on 12x10 vs 789 ns on 11x10.
+  Write barrier median 263 ns, max 480 ns. The slow mode is the cores reading bank 7 on NoC1.
+- **Ranked:**
+  1. On the 12-wide grid, noc_mix's swapped cores coincide with whole banks: 1547 +200 ns, bimodal.
+  2. Read bytes on the hot banks: every page moves a whole 2 KB tile, though 1352/834 carry data in 12 of 32
+     columns and 1148/1146 in 6 and 1 of 32 rows.
+  3. Fixed per-core overhead of about 220 ns: launch plus args.
+- **Roofline:** the cells sat at 5–7x their roofline. 1352's 4 hot banks × 16 reads × 2 KB at 47.2 B/cycle is
+  about 520 ns of reads alone, so halving the read bytes is the lever with headroom.
+
+### Portfolio and verdicts
+- Ideas:
+  - (a) noc_mix by core position;
+  - (b) noc_mix row rule (a perf-part-optimizer, `perf_experiments/noc_mix_rule`);
+  - (c) face trim of a narrow last tile column (a perf-part-optimizer, `perf_experiments/half_tile_narrow_col`);
+  - (d) face trim of a short last tile row (built by the coordinator, the row twin of (c));
+  - (e) one kernel group for 1-page programs, and (f) a trimmed 1-page lean kernel, both from the stopped
+    first attempt (`rt_noc_one_group`, `lean_one_page_trim`).
+- Verdicts (ns, medians of 3 processes):
+
+| idea | verdict | before → after (stock), 12x10 | domain |
+|---|---|---|---|
+| (a) noc_mix_xy: swap when (x + 2y) % 3 == 2, not k % 3 | **WIN, graduated** | 1547 1599/1650/1656 → 1479/1461/1484 (1532); 1148 1520/1371/1507 → 1396/1401/1388 (1431). Cost: about 3.5% on the 2-bank 1024×64 column family (1017 1899 → 1965, 1029, 1573, 1637, 1649), still 1.031–1.045x stock | all noc_mix programs; identical to k % 3 on 11-wide grids by construction |
+| (b) noc_mix row rule (swap output tile rows r % 3 == 2 in 1-page programs, 12-wide only) | **not graduated** | 834 1650 → 1485, 1547 1474 → 1418, 1148 1399 → 1344, 1146 → −5%; but 1456 1224 → 1369, 1481 1179 → 1329, 1442 1238 → 1381, 1509 1230 → 1380, 192 1193 → 1337 (+11–12%: < 3 tile rows → no swapped core at all), 1033/1036/1653 +5%. On 11x10 it lost 1547 +2.3%, 1520 +2.4% | fitted to the focus shapes; code removed |
+| (c) narrow last tile column (≤ 16 cols): read faces 0..2 in one request, write faces 0 and 2 | **WIN, graduated** | 1352 1279 → 1159 (1326); 834 2178 → 1705 (2201); 1874 2290 → 1758; 1332 (fp32) 1253 → 1077; 1353 1293 → 1233. Option menu: 2-face reads lose 2% on 1352; a whole write loses 6% on 834; trimming only the write is flat | lean page_copy, 16/32-bit, not the L1-owner path; carve-out below |
+| (d) short last tile row (≤ 16 rows): faces 0..1 (contiguous) in one read and one write; face 0 only when also narrow | **WIN, graduated** | 1148 1372 → 1046 (1453); 1146 1371 → 1050 (1448); 1547 1427 → 1330 (1522); 1598 1929 → 1804 (1981); 178 short-row cells: on/off geomean 0.973 (12x10), 0.974 (11x10) | lean page_copy, 16/32-bit, not the L1-owner path; same carve-out |
+| (e) one kernel group / runtime NoC for 1-page programs | null (first attempt) | 1547 rtb 1587 vs base 1646 but 1148 1414 vs 1380; mix off: 834 0.944x, 1063 1.028x vs 1.16x | — |
+| (f) 1-page lean trim (pre-armed write, host addresses) | null (first attempt) | acc_raw: 1352 +2.8%, 1148 −4.4%, 1146 −7%, 1598 +3% vs base, within session noise both ways | — |
+
+- **Precision:** every idea is a pure data move. Outputs match the reference exactly (BENCH_OK on every run).
+  Output padding faces 1/3 (or 2/3) are no longer written; before, they carried the input's out-of-slice
+  columns or rows, so their content was never zero-defined.
+
+### Graduated, domain, carve-outs
+- **(a)** is the op's only noc_mix rule (`_noc_groups`, `NOC_MIX_ROW_SKEW = 2`); the k-order rule is deleted.
+  The ~3.5% cost on the 2-bank 1024×64 family is recorded, not carved out:
+  - a guard would have to be shaped to that family;
+  - those cells stay 1.03–1.05x stock;
+  - (d) and (c) pay back far more elsewhere.
+- **(c) + (d)** are one compile-time bitmask `FACE_TRIM` (ct 15) of the lean kernel, which now trims every
+  lean page_copy program in 16/32-bit dtypes. Not covered, and not applicable:
+  - block formats, where a shared exponent forces the whole tile;
+  - the L1-owner path, which has no write;
+  - stick copies.
+- **Carve-out (measured):** a program with ≤ `LEAN_FACE_TRIM_MAX_FEW` = 8 trimmed pages (at most one per DRAM
+  bank, so no bank queues) keeps whole tiles. With trims, 237 went 787 → 834, 182 806 → 832, 1563 768 → 792 and
+  1966 790 → 806 (1, 1, 3 and 4 narrow pages). With the carve-out the same cells measure 806 / 799 / 769 / 784
+  vs HEAD 797 / 790 / 770 / 783.
+- **Instrumentation:** the new reads and writes sit inside the existing `G6_LEAN_READ_ISSUE` and
+  `G6_LEAN_WRITE_ISSUE` zones.
+
+### Whole op, after the pass (ns, median of 3 processes; new / stock)
+| cell | 12x10 HEAD | 12x10 after | 12x10 stock | ×stock | 11x10 HEAD | 11x10 after | 11x10 stock | ×stock |
+|---|---|---|---|---|---|---|---|---|
+| 1352 | 1279 | 1174 | 1319 | 1.12 | 1270 | 1178 | 1322 | 1.12 |
+| 1547 | 1662 | 1330 | 1522 | 1.14 | 1364 | 1272 | 1529 | 1.20 |
+| 1148 | 1396 | 1046 | 1453 | 1.39 | 1317 | 1026 | 1435 | 1.40 |
+| 834 | 2178 | 1691 | 2211 | 1.31 | 2218 | 1686 | 2734 | 1.62 |
+| w1146 | 1390 | 1050 | 1448 | 1.38 | 1320 | 1019 | 1452 | 1.42 |
+| w1598 | 1912 | 1804 | 1981 | 1.10 | 1879 | 1770 | 1996 | 1.13 |
+| w1063 | 1114 | 1114 | 1310 | 1.18 | 1079 | 1080 | 1315 | 1.22 |
+| 1520 | 2586 | 2565 | 2679 | 1.04 | 2644 | 2662 | 2681 | 1.01 (unchanged path) |
+| g703 | 2482430 | 2486480 | 2829k | 1.14 | path identical by construction | | | |
+
+- **Lead harness** (26 launches per side, 3 sessions, stock/new):
+  - 1352: 1.141 / 1.120 / 1.142 (HEAD 0.92).
+  - 1547: 1.126 / 1.120 / 1.126 (HEAD 0.91).
+  - 1148: 1.353 / 1.360 / 1.347 (HEAD ~1.0).
+  - 834: 1.359 / 1.339 / 1.341 (HEAD 1.02).
+- **Guard sweep:** 337 production cells, chosen as ≥ 64 pages or a narrow column, under 1.15x in ab.json, plus
+  the 19 named at-risk cells (659 … 1639).
+  - Run on both grids, new tree (with stock, same process) vs HEAD, after (a) and (c). No cell slower than
+    stock: minimum 1.023x on 12x10, and 1520 at 1.008x on 11x10, which was 1.006x at HEAD.
+  - Geomean new/HEAD 0.992 (12x10) and 0.999 (11x10).
+  - The cells slower than HEAD by more than 3% were each re-measured 3x with toggles (table above). Only (b)
+    and the pre-carve-out trims caused real regressions, and both were resolved.
+  - The 178-cell short-row sweep (d) found no cell on the trimmed path slower.
+- **Golden:** 1348 passed + 1 xfailed of 1349 (the step-2 refusal), after every graduation.
+- **Unit tests:** `tests/ttnn/unit_tests/operations/g6_slice/` 341 passed. `SUPPORTED` and the signature are
+  unchanged.
+
+### Operator candidates
+- operator candidate 1: graduated - swap by position (x + 2y) % 3 == 2. It equals k % 3 on 11-wide grids and
+  staggers on 12-wide ones (no bank's readers all on NoC1).
+  - 12x10: 1547 1599/1650/1656 → 1479/1461/1484 (stock 1532); 1148 1520/1371/1507 → 1396/1401/1388 (1431);
+    1352 flat (1310 vs 1325).
+  - 11x10: identical by construction.
+  - The re-chosen-pattern variant (row rule) was measured and rejected (table above).
+- operator candidate 2: not graduated - one kernel group (noc_mix off) for 1-page lean programs.
+  - Measured in the stopped first attempt (`rt_noc_one_group`, lead form, 12x10): 1547 1484 vs 1646 base but
+    vs 1474 with (a); 834 0.944x stock (base 1.025x); 1063 1.028x (base 1.155x); 1148 1.041x (base 1.038x).
+  - The 1547 loss was the swap pattern, not the second group's dispatch. A runtime NoC choice in one binary
+    (rtb) gave 1063 1109 = base, 1547 1587, 1148 1414 vs 1380 (worse).
+  - 11x10 control: 1547 mix0 0.988x vs base 1.113x.
+- operator candidate 3: not graduated as a kernel trim - measured in `lean_one_page_trim`, 12x10 lead form.
+  - Pre-armed write / host addresses: 1547 (mix off) 1463 → 1415. Full op: 1352 +2.8%, 1148 −4.4%,
+    1146 −7%, 1598 +3% (session noise both ways).
+  - The real per-call excess turned out to be bytes on hot DRAM banks. Graduated as the face trims (c) and
+    (d) instead:
+    - 1352 1279 → 1174 (12x10, stock 1319) and 1270 → 1178 (11x10, 1322);
+    - 1148 1396 → 1046 (1453) and 1317 → 1026 (1435).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| no helper covers this (kernel_lib dataflow page gather/scatter family) | capability | Perf 1's raw lean gather/scatter, extended. No helper can move a sub-tile byte range of an interleaved TILE page (faces 0..2, faces 0..1, face 0) on read and a different face subset (faces 0 and 2) on write, per page, from one RISC on chosen NoCs. A helper would need a per-page (offset, bytes) read span and a list of write spans | 1279 (1352, whole tiles = Perf 2 path) | 1159 (1352, face trim) | g6_slice_lean.cpp:97-103 (face reads), :147-155 (face writes) |
+
+(a) is host-only and adds no raw path.
+
+### Notes
+- **Experiment dirs committed:** `half_tile_narrow_col`, `noc_mix_rule`, `lean_one_page_trim` and
+  `rt_noc_one_group`. Raw profiler CSVs and logs stay on disk, uncommitted (> 500 KB each, ~210 MB).
+  `noc_mix_grid` from the stopped attempt was never written to disk; its result (xy2) is re-measured here as (a).
+- **Remaining near-ties vs stock** (not regressed by this pass):
+  - 1520 on 11x10 (1.006–1.013x, an unchanged path). It is bank-bound on 2 banks, its rows and columns are
+    whole tiles, and no trim applies.
+  - The 2-bank 1024×64 family on 12x10 (1.031–1.045x).
