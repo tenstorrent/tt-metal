@@ -406,6 +406,12 @@ def test_bad_media_fails_only_its_chunk(bad):
     assert len(plans) == 1 and torch.equal(plans[0].lookup, want.lookup)
 
 
+def test_the_layer_completion_sink_also_takes_chunk_failures():
+    runtime, sink = SimpleNamespace(compiled=True), object()
+    TtPrefillRuntime.set_layer_completion_sink(runtime, sink)
+    assert runtime._chunk_failure_sink is sink
+
+
 class EvictingStore(Store):
     """Loses `evict` just before its fetch_batch call number `at`, as a store can evict a value between fetches."""
 

@@ -291,8 +291,9 @@ def test_d2h_first_rank_with_media_gets_a_failure_sink(monkeypatch, max_refs, fi
     runtime = SimpleNamespace(config=SimpleNamespace(is_first_rank=first_rank))
     if has_hook:
         runtime.set_chunk_failure_sink = sinks.append
-    runner._attach_media_failure_sink(runtime, lambda: "producer")
+    producer = runner._attach_media_failure_sink(runtime, lambda: "producer")
     assert [type(s) for s in sinks] == ([runner.LayerCompletionRingWriter] if attached else [])
+    assert producer == ("producer" if attached else None)
 
 
 def test_per_chunk_forwards_pass_each_chunk_its_media_refs(monkeypatch):

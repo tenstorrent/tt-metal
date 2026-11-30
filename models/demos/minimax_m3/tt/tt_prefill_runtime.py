@@ -114,9 +114,11 @@ def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[
         try:
             bufs = reader.fetch_batch([FetchRequest(k) for k in keys]) if keys else []
             break
-        except (Missing, ValueError, StoreUnavailable):
+        except (Missing, ValueError, StoreUnavailable) as batch_error:
             if not isolate:
                 raise
+            if not retried and not errors:
+                logger.warning(f"prefill: fetching {len(keys)} media value(s) failed ({batch_error!r}); checking each")
             bad = {}
             for k in keys:
                 try:
