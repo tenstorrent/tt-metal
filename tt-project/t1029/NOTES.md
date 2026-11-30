@@ -497,3 +497,16 @@ the fix, against 10.5 for forward 2 alone.
 
 Wait: `tt-project/t1029/probe1029.sh none` (wakes at `tf2/tf2.json`, at `tf23.ready`, on a dead job or on
 60 min without a block line); after forward 2 is judged, `probe1029.sh tf2`.
+
+After the fix (11:27 PST): forward 2 block 36 in 178.4 s (11:25:26 PST), forward 3 block 5 in 184.6 s
+(11:25:43 PST), against 310-380 s before. CPUs over 12 s: my two forwards 11.4 (5.7 before), the bench suite
+6.0 (13.3 before). In an attention call a forward gets about 10 CPUs; in the OpenMP parts about 6 (its
+threads sleep 45% there: serial stretches on the main thread, not queueing).
+Times sent 11:27 PST (likely / conservative): forward-2 check 12:12 / 12:35 PST; forward-3 check 13:50 /
+14:50 PST; yes or no 14:15 / 15:20 PST, or about 12:25 PST if forward 2 departs.
+Next wake (probe `probe1029.sh none`): at `tf2/tf2.json` judge forward 2 by the rule of 21:59 PST 11-29.
+Departs: PARITY.txt at once (match: no, forward 2), stop forward 3 by its recorded pids only
+(`state/runs/3833/tf3now.pid`, marker `tf3/exabox.active`), then the notes and the o278 receipt. Matches or
+drifts: wait on with `probe1029.sh tf2` for `tf23.ready`, then `final1029.py assemble` and the folder.
+If the pinning loop ended early (the probe wakes on it): start it again with
+`ttp detach pin1029b --idle-ok "..." -- python3 -I tt-project/t1029/pin1029.py daemon <live pid>:<16 or 48>`.
