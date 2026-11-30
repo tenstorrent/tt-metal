@@ -223,7 +223,7 @@ class PrefillDecodeModel:
         self.bridge = self.reserve = self.pf = self.restore = self.restore_trace = self.dm = None
         # The stacks, the long one first: [{"rows", "bridge", "pf"}]. ``bridge`` / ``pf`` are the first one's (the
         # workbench's caches are its caches).
-        self.stacks, self.work_reserves = [], []
+        self.stacks, self.work_reserves, self.l1_reserve = [], [], None
         # (tests and the ladder's jobs name the switch by the environment: HY4_PREFILL_SHORT=1024 | 2048,
         # HY4_PREFILL_LONG=0, HY4_SHORT_CACHES=own; an argument given wins; unset = off)
         if prefill_short is None:
@@ -294,7 +294,11 @@ class PrefillDecodeModel:
                 # its lifetime (weights, buffers, tables, its TT_CCL's semaphores) is allocated before any trace's
                 # temporaries exist. A second stack: the first one's weights (memo), a TT_CCL of its own.
                 memo = pb.WeightMemo() if len(stack_rows) > 1 else None
+                # (a later stack's main L1: held while the first stack's programs are compiled; reserve.L1Reserve)
+                self.l1_reserve = RS.L1Reserve(mesh_device) if len(stack_rows) > 1 else None
                 for i, rows in enumerate(stack_rows):
+                    if i == 1:
+                        self.l1_reserve.open()
                     d0 = pb.dram(mesh_device)
                     bridge = pb.PrefillBridge(
                         mesh_device,
@@ -314,12 +318,19 @@ class PrefillDecodeModel:
                     l1_before = set(RS.buffers(mesh_device, "L1"))
                     bridge.build()
                     if i > 0:
-                        # A later stack may keep NOTHING in main L1: the earlier stack's programs were compiled
-                        # without it and write over it (its TT_CCL's semaphores are in L1_SMALL for that reason).
+                        # What a later stack keeps in main L1 (its ops' own global semaphores; its TT_CCL's are in
+                        # L1_SMALL) must lie in the range that was held while the first stack's programs were
+                        # compiled: anywhere else a pass of the first stack can write over it.
                         kept = sorted(set(RS.buffers(mesh_device, "L1")) - l1_before)
-                        assert not kept, (
-                            f"prefill stack {i} holds {len(kept)} buffers in main L1 after its build (a pass of an "
-                            f"earlier stack can write over them): {kept[:6]}"
+                        outside = self.l1_reserve.outside(kept)
+                        logger.info(
+                            f"HY4_PDM prefill stack {i}: {len(kept)} buffers in main L1 after its build, "
+                            f"{len(kept) - len(outside)} inside the range held for them ({self.l1_reserve.size} B a "
+                            f"core at {self.l1_reserve.address}); outside: {outside[:8] or 'none'}"
+                        )
+                        assert not outside, (
+                            f"prefill stack {i} keeps {len(outside)} main-L1 buffers outside the range held for them "
+                            f"(a pass of the first stack can write over them): {outside[:6]}"
                         )
                     if self.on_stack_built is not None:  # (a test's look at the device between two builds)
                         self.on_stack_built(self, i)

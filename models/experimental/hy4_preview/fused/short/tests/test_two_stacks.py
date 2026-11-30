@@ -186,17 +186,25 @@ def test_two_stacks_build_on_the_mock(mesh_device):
         memo = pb.WeightMemo()
         common = dict(num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout="tp32", overlap_dispatch=False, memo=memo, **mtp)
         d0 = pb.dram(mesh)
+        l1_reserve = RS.L1Reserve(mesh)  # (as PrefillDecodeModel: held while the first stack's programs compile)
         first = pb.PrefillBridge(mesh, **common).build()
+        l1_reserve.open()
         d1, after_first = pb.dram(mesh), (memo.hits, memo.misses, memo.routed_hits, memo.routed_misses)
         l1_before, small_before = set(RS.buffers(mesh, "L1")), pb.l1_small(mesh)["allocated"]
         second = pb.PrefillBridge(mesh, chunk=rows, cache_chunk=pb.CHUNK, own_ccl=True, caches_from=first, **common).build()
         d2 = pb.dram(mesh)
-        kept = sorted(set(RS.buffers(mesh, "L1")) - l1_before)
+        now = RS.buffers(mesh, "L1")
+        kept = sorted(set(now) - l1_before)
+        outside = l1_reserve.outside(kept)
         logger.info(
-            f"HY4_SP2 two stacks on the mock: main-L1 buffers the short stack holds after its build: {kept or 'none'}; "
-            f"L1_SMALL in use {small_before} -> {pb.l1_small(mesh)['allocated']} of {pb.l1_small(mesh)['bytes']} B a core"
+            f"HY4_SP2 two stacks on the mock: main-L1 buffers the short stack holds after its build: {len(kept)} "
+            f"({sorted({now[k] for k in kept})} B each; addresses {kept[0][1] if kept else '-'} .. {kept[-1][1] if kept else '-'}), "
+            f"{len(kept) - len(outside)} inside the range held while the long stack's programs were compiled "
+            f"({l1_reserve.size} B a core at {l1_reserve.address}), outside {outside[:6] or 'none'}; the lowest main-L1 "
+            f"buffer before the short stack's build at {min((a for _, a in l1_before), default=None)}; L1_SMALL in use "
+            f"{small_before} -> {pb.l1_small(mesh)['allocated']} of {pb.l1_small(mesh)['bytes']} B a core"
         )
-        assert not kept, f"the short stack holds main-L1 buffers a pass of the long stack can write over: {kept[:6]}"
+        assert not outside, f"the short stack holds main-L1 buffers a pass of the long stack can write over: {outside[:6]}"
         mine, theirs = second._ccl, get_tt_ccl(mesh)
         logger.info(
             f"HY4_SP2 two stacks on the mock [{n} layers, shared {SHARED or 'none'}, {4096} and {rows} rows]: the long "
