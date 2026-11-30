@@ -166,6 +166,7 @@ from .policy import (
     align_num_frames,
     decodable_canvases,
     get_num_frames,
+    sampler,
     served_canvases,
     served_envelope,
     served_reference_image_sizes,
@@ -2576,6 +2577,7 @@ class MiniMaxH3Pipeline:
             step_cache_default=self._step_cache_default(
                 num_inference_steps, num_latent_frames, keyframe_anchors=keyframe_anchors
             ),
+            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
         )
 
     @torch.no_grad()
@@ -2737,6 +2739,7 @@ class MiniMaxH3Pipeline:
             reference_kinds=[reference.kind for reference in prepared],
             on_video_frames=on_video_frames,
             on_audio=on_audio,
+            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
         )
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
@@ -2784,10 +2787,13 @@ class MiniMaxH3Pipeline:
         on_audio: Callable[[torch.Tensor, int], None] | None = None,
         step_cache_default: str = "",
         keyframe_anchors: Sequence[str] = (),
+        sampler_noise: torch.Generator | None = None,
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
         Only `ref2va` passes `condition_spec` and `reference_kinds`, and only an image job its `keyframe_anchors`.
+        `sampler_noise` is the request's generator for the noise an LCM step draws (ComfyUI seeds its own with
+        the seed plus one), apart from the one the starting latents came off.
         """
         transformer = self._prepare_transformer()
         if self.dynamic_length and self.resident_kv_gather_pair:
@@ -2816,6 +2822,7 @@ class MiniMaxH3Pipeline:
                 latent_width,
                 num_audio_latents,
                 on_event,
+                sampler_noise,
             )
             video_rows, audio_rows = self._denoise(
                 transformer,
@@ -2834,6 +2841,7 @@ class MiniMaxH3Pipeline:
                 step_cache_default=step_cache_default if scheduler is whole_schedule else "",
                 sol_first_step=self._sol_first_step(whole_schedule.num_inference_steps - scheduler.num_inference_steps),
                 after_lowres=scheduler is not whole_schedule,
+                sampler_noise=sampler_noise,
             )
 
         def decode_audio() -> torch.Tensor:
@@ -3782,6 +3790,7 @@ class MiniMaxH3Pipeline:
         latent_width: int,
         num_audio_latents: int,
         on_event: PipelineEventCallback,
+        sampler_noise: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         """The first `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE` (default 1/2) of the height
         and width, then the hand-off to full resolution. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS`
@@ -3851,6 +3860,7 @@ class MiniMaxH3Pipeline:
             on_event=on_event,
             first_stage=True,
             num_latent_frames=num_latent_frames,
+            sampler_noise=sampler_noise,
         )
         if pdd is not None:
             self._pdd_active = ({modality: nodes[steps:] for modality, nodes in indices.items()}, weights)
@@ -3930,6 +3940,7 @@ class MiniMaxH3Pipeline:
         keyframe_anchors: Sequence[str] = (),
         sol_first_step: int = 0,
         after_lowres: bool = False,
+        sampler_noise: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -3945,6 +3956,10 @@ class MiniMaxH3Pipeline:
         `first` or `last` per keyframe of an image job, which the row count cannot say either. `sol_first_step` is
         the step of the Sol-Attn schedule this stage's first forward counts as (`_sol_first_step`), and
         `after_lowres` says a low-res first stage ran before this one.
+
+        The steps are Euler's, on the device, or LCM's where `policy.sampler` says so: those keep the target rows
+        in fp32 on the host, read each forward's output back and upload the noised rows, drawing off `sampler_noise`
+        the video rows' noise, then the audio rows', at each step.
         """
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
@@ -4243,6 +4258,17 @@ class MiniMaxH3Pipeline:
             else nullcontext()
         )
         step_cache, valid_rows = self._step_cache(transformer, rung, layout.sequence_length, step_cache_default)
+        attention = None
+        if not (first_stage or after_lowres or step_cache is not None):
+            attention = "dense" if self._sol_schedule is None or all(sol_dense_steps) else "sol"
+        lcm_rows = None
+        if sampler(os.environ, self._lowres_weights(), (job_kind, len(timesteps)), attention) == "lcm":
+            if endpoints is not None:
+                raise ValueError(
+                    "the LCM step has no form for a model that takes step endpoints: use the Euler sampler"
+                )
+            lcm_rows = (video_rows[num_cond:].float().clone(), audio_rows[num_cond_audio:].float().clone())
+            self._log(f"sampler: lcm, {len(timesteps)} steps")
 
         def forward(**inputs):
             if step_cache is None:
@@ -4302,10 +4328,25 @@ class MiniMaxH3Pipeline:
                             dram_probe.report(f"after OOM in step {i + 1}, rung {rung} (forward unwound)")
                         raise
 
-                    ttnn.multiply_(video_velocity, float(scheduler.step_coefficient(i)))
-                    ttnn.add_(self._tt_video.value, video_velocity)
-                    ttnn.multiply_(audio_velocity, float(audio_scheduler.step_coefficient(i)))
-                    ttnn.add_(self._tt_audio.value, audio_velocity)
+                    if lcm_rows is None:
+                        ttnn.multiply_(video_velocity, float(scheduler.step_coefficient(i)))
+                        ttnn.add_(self._tt_video.value, video_velocity)
+                        ttnn.multiply_(audio_velocity, float(audio_scheduler.step_coefficient(i)))
+                        ttnn.add_(self._tt_audio.value, audio_velocity)
+                    else:
+                        for rows, velocity, schedule, held, capacity in (
+                            (lcm_rows[0], video_velocity, scheduler, self._tt_video, caps.video_rows),
+                            (lcm_rows[1], audio_velocity, audio_scheduler, self._tt_audio, caps.audio_rows),
+                        ):
+                            output = local_device_to_torch(velocity).float().reshape(-1, rows.shape[-1])
+                            rows.copy_(schedule.lcm_step(i, rows, output[: rows.shape[0]], sampler_noise))
+                            if i + 1 < len(timesteps):
+                                held.update(
+                                    self._pad_host_rows(rows, capacity).reshape(1, 1, capacity, -1),
+                                    traced=traced,
+                                    dtype=ttnn.bfloat16,
+                                    device=self.mesh_device,
+                                )
                     if i + 1 < len(timesteps):
                         upload_levels(i + 1)
                     ttnn.synchronize_device(self.mesh_device)
@@ -4339,16 +4380,20 @@ class MiniMaxH3Pipeline:
             ttnn.synchronize_device(self.mesh_device)
         if ttnn.using_distributed_env():
             ttnn.distributed_context_barrier()
-        video_rows[num_cond:] = (
-            local_device_to_torch(self._tt_video.value)
-            .reshape(-1, video_rows.shape[-1])[:v_target]
-            .to(video_rows.dtype)
-        )
-        audio_rows[num_cond_audio:] = (
-            local_device_to_torch(self._tt_audio.value)
-            .reshape(-1, audio_rows.shape[-1])[:a_target]
-            .to(audio_rows.dtype)
-        )
+        if lcm_rows is None:
+            video_rows[num_cond:] = (
+                local_device_to_torch(self._tt_video.value)
+                .reshape(-1, video_rows.shape[-1])[:v_target]
+                .to(video_rows.dtype)
+            )
+            audio_rows[num_cond_audio:] = (
+                local_device_to_torch(self._tt_audio.value)
+                .reshape(-1, audio_rows.shape[-1])[:a_target]
+                .to(audio_rows.dtype)
+            )
+        else:  # the fp32 host rows, not the device's bf16 copy of them
+            video_rows[num_cond:] = lcm_rows[0].to(video_rows.dtype)
+            audio_rows[num_cond_audio:] = lcm_rows[1].to(audio_rows.dtype)
 
         # RuntimeError, not AssertionError: these are real failures of the loop, not caller errors, and
         # they must not be strippable by `python -O`.

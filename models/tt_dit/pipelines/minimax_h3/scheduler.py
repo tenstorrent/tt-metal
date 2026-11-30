@@ -163,6 +163,27 @@ class MiniMaxH3Scheduler:
         """
         return float(self.sigmas[i] - self.sigmas[i + 1])
 
+    def lcm_step(
+        self, i: int, sample: torch.Tensor, model_output: torch.Tensor, generator: torch.Generator
+    ) -> torch.Tensor:
+        """Step ``i`` of the LCM sampler, ComfyUI's ``sample_lcm`` on this flow model: the clean latent
+        ``sample + sigma * model_output``, noised again to ``sigma_next`` with unit noise freshly drawn off
+        ``generator``. A step that lands on sigma 0 returns the clean latent and draws nothing.
+        """
+        sigma, sigma_next = float(self.sigmas[i]), float(self.sigmas[i + 1])
+        clean = sample + sigma * model_output
+        if sigma_next <= 0.0:
+            return clean
+        noise = torch.randn(clean.shape, generator=generator, dtype=clean.dtype)
+        return (1.0 - sigma_next) * clean + sigma_next * noise
+
+    @staticmethod
+    def lcm_noise_generator(seed: int) -> torch.Generator:
+        """The CPU generator an LCM run draws its fresh noise from: seeded with ``seed + 1``, wrapped into
+        the range ``manual_seed`` takes.
+        """
+        return torch.Generator().manual_seed((seed + 1) % 2**64)
+
     def window(self, start: int, stop: int, *, to_clean: bool = False) -> "MiniMaxH3Scheduler":
         """Steps ``[start, stop)`` of this schedule as a schedule of their own. ``to_clean`` makes the last
         of them land on sigma 0, the model's clean estimate, instead of on the next step's sigma.

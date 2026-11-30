@@ -124,3 +124,79 @@ def test_matches_diffusers_reference():
             sample_ours = ours.step(velocity, timestep, sample_ours)
             sample_theirs = theirs.step(velocity, theirs.timesteps[index], sample_theirs, return_dict=False)[0]
         assert torch.equal(sample_ours, sample_theirs)
+
+
+def _comfy_simple_sigmas(shift, steps):
+    """ComfyUI's `simple` schedule on its flow sigmas, typed out from `simple_scheduler` (comfy/samplers.py) and
+    `ModelSamplingDiscreteFlow` (comfy/model_sampling.py) at commit 77a66bf3."""
+    t = torch.arange(1, 1001) / 1000
+    table = shift * t / (1 + (shift - 1) * t)
+    return torch.tensor([float(table[-(1 + int(x * len(table) / steps))]) for x in range(steps)] + [0.0])
+
+
+def _comfy_sample_lcm(model, x, sigmas, noise_sampler):
+    """ComfyUI's `sample_lcm` (comfy/k_diffusion/sampling.py) with the flow model's `CONST` sampling
+    (comfy/model_sampling.py), typed out at commit 77a66bf3. `model` returns ComfyUI's output, noise minus clean."""
+    for i in range(len(sigmas) - 1):
+        x = x - model(x, sigmas[i]) * sigmas[i]  # CONST.calculate_denoised
+        if sigmas[i + 1] > 0:
+            x = sigmas[i + 1] * noise_sampler() + (1.0 - sigmas[i + 1]) * x  # CONST.noise_scaling
+    return x
+
+
+@pytest.mark.parametrize("shift", [VIDEO_SHIFT, AUDIO_SHIFT])
+@pytest.mark.parametrize("forwards, atol", [(8, 1e-6), (6, 1e-3)])
+def test_sigmas_are_comfy_simple_schedule(shift, forwards, atol):
+    scheduler = MiniMaxH3Scheduler(shift=shift)
+    scheduler.set_timesteps(forwards + 1)
+    assert torch.allclose(scheduler.sigmas, _comfy_simple_sigmas(shift, forwards), rtol=0, atol=atol)
+
+
+@pytest.mark.parametrize("shift", [VIDEO_SHIFT, AUDIO_SHIFT])
+def test_lcm_step_matches_comfy_sample_lcm(shift):
+    """Every step of a run equals ComfyUI's on the same sigmas, noise and model, whose output here is clean minus
+    noise, the other sign."""
+    scheduler = MiniMaxH3Scheduler(shift=shift)
+    scheduler.set_timesteps(9)
+
+    def comfy_model(x, sigma):
+        return torch.tanh(x) * sigma + 0.25 * x.flip(-1)
+
+    start = torch.randn(3, 128, generator=torch.Generator().manual_seed(11))
+    reference_noise = torch.Generator().manual_seed(12)
+    reference = _comfy_sample_lcm(
+        comfy_model, start, scheduler.sigmas, lambda: torch.randn(start.shape, generator=reference_noise)
+    )
+
+    sample, noise = start, torch.Generator().manual_seed(12)
+    for i in range(scheduler.num_inference_steps):
+        sample = scheduler.lcm_step(i, sample, -comfy_model(sample, scheduler.sigmas[i]), noise)
+    assert torch.equal(sample, reference)
+
+
+def test_lcm_last_step_is_the_clean_latent_and_draws_no_noise():
+    scheduler = MiniMaxH3Scheduler(shift=VIDEO_SHIFT)
+    scheduler.set_timesteps(9)
+    sample = torch.randn(2, 16, generator=torch.Generator().manual_seed(11))
+    velocity = torch.randn(2, 16, generator=torch.Generator().manual_seed(12))
+    noise = torch.Generator().manual_seed(13)
+    state = noise.get_state()
+
+    last = scheduler.num_inference_steps - 1
+    stepped = scheduler.lcm_step(last, sample, velocity, noise)
+    assert torch.equal(stepped, sample + float(scheduler.sigmas[last]) * velocity)
+    assert torch.equal(noise.get_state(), state)
+
+    scheduler.lcm_step(0, sample, velocity, noise)
+    assert not torch.equal(noise.get_state(), state)
+
+
+def test_lcm_noise_generator_is_seed_plus_one_and_wraps():
+    def draw(generator):
+        return torch.randn(4, generator=generator)
+
+    assert torch.equal(draw(MiniMaxH3Scheduler.lcm_noise_generator(41)), draw(torch.Generator().manual_seed(42)))
+    # the largest seed: seed + 1 is past what manual_seed takes
+    assert torch.equal(
+        draw(MiniMaxH3Scheduler.lcm_noise_generator(2**64 - 1)), draw(torch.Generator().manual_seed(0))
+    )

@@ -605,3 +605,23 @@ def test_admit_request_collects_every_error(expect_error):
     assert "at most 9 image references" in errors[0][1]
     assert all("within 1:4 and 4:1" in message for _, message in errors[1:])
     assert str(info.value) == "; ".join(message for _, message in errors)
+
+
+def test_sampler_is_euler_unless_the_switch_or_a_listed_job_says_lcm(monkeypatch, expect_error):
+    """LCM only for a listed (weights, job) under an attention it lists; `MINIMAX_H3_SAMPLER` overrides both ways."""
+    monkeypatch.setattr(policy, "SAMPLER_LCM_DEFAULT", {"w": {("text", 8): ("dense",)}})
+    assert policy.sampler({}, "w", ("text", 8), "dense") == "lcm"
+    for weights, job, attention in (
+        ("w", ("text", 8), "sol"),
+        ("w", ("text", 8), None),
+        ("w", ("text", 4), "dense"),
+        ("w", ("image", 8), "dense"),
+        ("x", ("text", 8), "dense"),
+        (None, ("text", 8), "dense"),
+    ):
+        assert policy.sampler({}, weights, job, attention) == "euler"
+
+    assert policy.sampler({policy.SAMPLER_ENV: "euler"}, "w", ("text", 8), "dense") == "euler"
+    assert policy.sampler({policy.SAMPLER_ENV: "lcm"}, None, ("image", 4), None) == "lcm"
+    with expect_error(ValueError, "MINIMAX_H3_SAMPLER"):
+        policy.sampler({policy.SAMPLER_ENV: "LCM"}, "w", ("text", 8), "dense")
