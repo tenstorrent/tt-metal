@@ -1,71 +1,81 @@
 # t1057 refine switch: state and next step (times PST, 2026-11-30)
 
-Code: one commit on `ttp/t1057-same-resolution-refine-pass-as-an-opt-in`, 8f79ff9811f4 (parent 88df83e0c5e = origin/ltx-rt at 06:35):
-`MINIMAX_H3_REFINE_STEPS`, 268 added lines, host gate 288 passed. Commit hook `check-models-do-not-import-tests` fails on the
-untouched LTX file `models/tt_dit/tools/diffvae_bench.py:756` (also on base): committed with `SKIP=check-models-do-not-import-tests`.
+Landed: `MINIMAX_H3_REFINE_STEPS` is on ltx-rt since 07:30 as 8f79ff9811f4 (268 added lines, checks 4 passed, review pass; the
+5x rerun of the 7 added tests was skipped by checks: say so in the hand-off). The coordinator posted the landing and sent
+sulphur a note: send no second landing note. No code change is open. Follow-up kept from the review: a host test of the hook in
+`_denoise_and_decode`.
 
-Rule: `RULES.txt` (copy of the result folder's, written 06:38 before any clip; sha256 08471191b081...; never rewritten).
-Result folder: `/home/smarton/fasth3/private/dense-parity-v1t/refine-switch/`. Data: `/home/smarton/fasth3/data/t1057/`.
+Rule: `RULES.txt` (written 06:38 before any clip; never rewritten). Result folder:
+`/home/smarton/fasth3/private/dense-parity-v1t/refine-switch/`. Data: `/home/smarton/fasth3/data/t1057/`.
 
-Device jobs (blx04 broker, 600 s, preemptable), chain `chain1057.sh` (detached, state `chain1057.state`, rows `chain1057.results`):
-- job A = broker job 632 (turbo), 07:02-07:06, exit 0, 2 clips. Judged 07:10 (`post1057.py joba`, `job-a.json`):
-  - `v1t-unset-identical`: pass. 243 of 243 frames and the sound identical to task 1048's clip.
-  - `v1t-8p3-lcm-match`: MISS by the rule. PSNR 36.26 dB against 1045's clip (bar E - 3 = 38.99 dB; E = 41.99), spike height
-    0.0325 against 0.0319 (+1.9%), worst tenth +3.0% (bar 2%). Starting and refine noise are 1045's (hashes equal). The known
-    differences (RULES cell 2): 1045 ran the refine as a second call from saved rows with task 1030's host edit of the LCM
-    step. `joba` now also compares the two earlier main-pass-only clips (1048 landed LCM against 1045 host edit) to say
-    whether the main pass alone already differs that much: read `main_pass_only` in `job-a.json`.
-  - raw frames `.yuv` of the 8+3 clip deleted 07:14 once scored (E is kept in `job-a.json`).
-- job B = broker job 634 (mystic), started 07:08: 4 arms as blocks (ctl, dense, 8+3 LCM, 6+3 LCM), each after one untimed
-  warm-up clip, cases 4 and 1, seeds 42 and 43 = 16 kept clips. Resumes as mystic.2 if the 570 s budget ends first.
-  The 4 dense clips are beyond the spec's 12: RULES' background and VBench reference.
+## What is left (updates of 07:46 and 08:00): the all-dense Mystic set, then the chat message
 
-Measures: `after1057.sh` (detached as `post1057`, rc in run 3804's folder) waits for `chain1057.done`, then runs
-`post1057.py joba numbers bg pairs stills page` through fasth3-cpu, VBench through `fasth3-score --list
-/home/smarton/fasth3/data/t1057/vbench.list`, then `page` again. `smoke1057.py <scratch>` is a dry run on made-up numbers.
+The user's look is on all-dense arms (control and refine arms dense, refine forwards too). Job 634's arms ran the tree
+default (Sol main pass): they stay as the second, labelled set.
 
-Next step (the wake after `post1057.rc` exists):
-1. Read `after1057`'s log tail, `REFINE-SWITCH.txt` (line 1), `judge.json`; a failed stage: fix and rerun that stage
-   (`fasth3-cpu python -I post1057.py <stage>`; it skips what is on disk).
-2. AI look: the sheets in `stills/` (stills.json); write `looks.json` `{"lines": [...]}` in the result folder; `gap.txt` there
-   (clip time against 3.7 s, open cuts with seconds a clip, the gap left); rerun `page`.
-3. Land if not yet landed (see "Landing" below), write `landed.json` `{"text": "<sha> on ltx-rt at HH:MM PST"}`, rerun `page`.
-4. `ttp note "landed: ..."`, `ttp note --to sulphur` (switch, cost, valid files, measured cells, a cell that swims),
-   `ttp obligation receipt o278`, remove `"1057": 4` from `harness/bin/fasth3-blx04-ranks.json` (commit in the harness repo)
-   and `ttp machines change close 6747`; `tp-commit --check`; delete `/home/smarton/fasth3/data/t1057/tmp`, `tree-8f79ff9811f4`,
-   `dit_cache` (reflink copy) once no job of ours waits; result.json with `cells` as the list of the six names.
+- Chain `chain1057d` (run 3818, detached): `chain1057.sh 8f79ff9811f4... mysticd chain1057d` -> blx04 broker job 647,
+  submitted 08:19:56, 600 s preemptable, one model load: `mysticd-{ctl,8p3-lcm,6p3-lcm}-c{4,1}-s{42,43}` = 12 clips, every
+  request with H3_SOL_DENSE_JOB=1, each arm a block after one untimed warm-up. Clips:
+  `/home/smarton/fasth3/data/t1057/out/8f79ff9811f4-mysticd/`. Resumes as mysticd.2 if cut. State `chain1057d.state`, rows
+  `chain1057d.results`, end marker `chain1057d.done`.
+- Measures: `after1057d.sh` (detached as `post1057d`, rc `state/runs/3818/post1057d.rc`, log beside it) waits for
+  `chain1057d.done`, then `T1057_SET=dense post1057.py numbers bg pairs stills page` through fasth3-cpu, VBench through
+  `fasth3-score --list /home/smarton/fasth3/data/t1057/vbench-dense.list`, then `page`.
+- `post1057.py`: `T1057_SET` (default dense) picks the set for the stages. Dense files: `times-dense.json`,
+  `firstpass-dense.json`, `judge-dense.json`, `bg-pairs-dense.txt`, `bg-dense/`, `stills-dense.json`,
+  `pairs/dense_mystic-c*-s*_{8p3,6p3}_control-left_refine-right.mp4`, `stills/dense_*.png`. `page` always writes both sets:
+  dense first, then "SECOND SET" (Sol). Line 1 of REFINE-SWITCH.txt names the attention mode and the export line.
+- Rank line `"1057": 4` is back in `harness/bin/fasth3-blx04-ranks.json` (harness 68e6aa33): remove it (commit in the
+  harness repo) once job 647 and any resubmit have ended.
 
-Landing: `git switch -c <branch>-land origin/ltx-rt`, cherry-pick 8f79ff9811f4 (only the code commit), `ttp slop --diff
-origin/ltx-rt..HEAD`, `ttp checks --target origin/ltx-rt`, `ttp push --detach`. See the "Landing state" lines appended below.
+## The wake after `post1057d.rc` exists
 
-## Landing state (07:30 PST)
+1. `tail -30 state/runs/3818/post1057d.log`; `cat t1057/chain1057d.results`; a failed stage: fix and rerun it
+   (`T1057_SET=dense fasth3-cpu python -I post1057.py <stage>`; it skips what is on disk). Job 647 failed: quote its last
+   20 log lines and first error line.
+2. Read `judge-dense.json` and `times-dense.json`. Cross-check the dense control's render time with job 634's dense clips
+   (median 16.35 s, host less loaded then; host load at 08:20 was 35-48 from others' work and is recorded with each clip).
+3. AI look on `stills/dense_*.png` -> `looks.json` `{"lines": [...]}` in the result folder (say it is an AI's look on stills).
+4. Rewrite `gap.txt` there: dense set first (control, 8+3, 6+3 render seconds, gap to 3.7 s, open cuts with seconds a clip,
+   the gap left), the Sol set's numbers (control 13.81, 8+3 20.32, 6+3 17.55, dense 16.35) second. The page's Speed block
+   already carries the reconcile parts per arm from `times-dense.json`.
+5. `page` again; check line 1, the background column (a cell that swims is not proposed) and VBench against the dense control.
+6. `ttp obligation receipt o278 "<evidence>"`; remove the rank line; `tp-commit` what changed; `tp-commit --check`; delete
+   `/home/smarton/fasth3/data/t1057/tmp`, `tree-8f79ff9811f4`, `dit_cache` (reflink copy) once no job of ours waits.
+7. result.json in the new run folder: `message` = the chat deliverable itself (no AI tag): Mystic rows beside Chili (dense
+   set), playable pair links, the export line, attention mode, render seconds, gap to 3.7 s, cell-2 miss and cause, that the
+   look was by AI on stills, landed sha as a link, the open condition (his look at the pairs and his word on the seconds a
+   clip). `cells`: dict name -> row for v1t-unset-identical, v1t-8p3-lcm-match, mystic-c4-s42, mystic-c4-s43, mystic-c1-s42,
+   mystic-c1-s43 (a list of rows is read as 0 cells). No default changes; a default-on change is a `followups` entry only.
 
-- Review (fresh opus, tt-ponytail-review): pass; `state/runs/3804/ponytail.json` names 8f79ff9811f4. One should-fix kept as a
-  follow-up (budget): a host test of the hook in `_denoise_and_decode` (switch unset: one stage, prompt not kept; N=3: main stage
-  keeps the prompt, a refine stage follows, prompt freed once; warm-up: no refine). Nice-to-have: `_refine_schedulers()` runs twice.
-- `ttp slop --diff 88df83e0c5e4..HEAD`: "models: magic +10 (longest function now 497 lines)".
-- `ttp checks --target origin/ltx-rt` on 8f79ff9811f4: 4 checks passed 07:25 (rc 0, `state/runs/3804/checks.log`); the 5x rerun of
-  the 7 added tests was SKIPPED (ltx-unit-tests.sh collects none of them; h3-host-tests.sh ran them once): say so in the hand-off.
-- Size: 268 added lines against origin/ltx-rt (88df83e0c5e4, unchanged at 07:29). The branch holds only the code commit.
-- Push: `ttp push --detach` started 07:26:22. Result:
-  `ttp push --result /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1057-20261130-152622-1229990.json`.
-  Once landed: `ttp note "landed: <sha> ..."`, write `landed.json` `{"text": "<sha> on ltx-rt at HH:MM PST 2026-11-30"}` in the
-  result folder, rerun `page`.
-- Rank line removed (harness 83329f24), ledger entry 6747 closed. Entries 6748 (data folder) and 6749 (result folder) stay.
-- `gap.txt` is written (timing split below). `looks.json` is not: look at `stills/*.png` first.
-- o278 progress recorded 07:24; next by 09:20. Receipt once REFINE-SWITCH.txt is checked.
+## Attention modes of every clip (note sent 08:17)
 
-Timing, medians of 4 Mystic clips (job 634): control 13.81 s; dense 16.35 s; 8+3 LCM 20.32 s (+6.51: refine forwards 5.54,
-refine set-up 0.25, LCM main pass +0.79, around -0.07); 6+3 LCM 17.55 s (+3.74). Job A: plain 13.60 s, 8+3 LCM dense 22.91 s.
+Tree default, nothing set, 10 s text, both files: Sol-Attn preset 10eros-max; 8 forwards = 3 dense + 5 Sol, 6 = 3 + 3.
+- Job 632 (v1 Turbo): plain = tree default (Sol), 13.60 s; 8+3 LCM = H3_SOL_ATTN=0 and MINIMAX_H3_LOWRES_STEPS=0, all 11
+  forwards dense, 22.91 s.
+- Job 634 (Mystic): control Sol (median 13.81 s); 8+3 and 6+3 LCM = Sol main pass + 3 dense refine forwards (20.32 s,
+  17.55 s); 4 reference clips all dense via H3_SOL_DENSE_JOB=1 (16.35 s). Split: 8+3 = control + 6.51 s (refine forwards
+  5.54, refine set-up 0.25, LCM main pass +0.79, about -0.07).
+- Job 647 (Mystic): all 12 clips all dense. Step cache unset everywhere.
 
-Cell 2 miss, narrowed (not pinned to a line): the 8-forward LCM main pass alone is frame-identical between 1048's landed LCM
-step and 1045's host edit (job-a.json `main_pass_only`), the refine seed (1042) and the LCM step's generator seed (1043) are
-the same in both, and the re-noise formula is the same; so the difference arises inside the refine pass run in one request
-against 1045's second request from rows saved at the decoder. 36.26 dB between two encodes that each lose 41.99 dB means the
-frames before the encode differ by about 39.6 dB: the size of a rounding difference grown over 3 forwards, not another noise.
-Shimmer is the same within 2-3% (spike height 0.0325 against 0.0319).
+## Cell v1t-8p3-lcm-match: cause and control (done 08:30; `cell2.txt` in the result folder, shown by `page`)
 
-Message for the chat (result.json `message`) must carry: line 1 of REFINE-SWITCH.txt, the `export:` line, the six cells, render
-seconds, the gap to 3.7 s, the cell-2 miss, that the look was by AI on stills, links to index.html and the pairs, the landed sha,
-the open condition (the user's look and his word on about 6 s a clip), and that 4 dense reference clips were added to job B.
-`cells` in result.json: the list of the six names.
+Miss by the rule (36.26 dB against bar 38.99; worst tenth +3.0% against bar 2%); the rule stays, the miss is reported.
+- Cause: no defect. Same attention (all dense), sigmas, noise hashes, refine seed 1042, LCM generator seed 1043; the LCM main
+  pass alone is frame-identical between 1048's landed step and 1045's host edit. The re-noise differs by rounding: the
+  switch's `scale_noise` uses t = 1 - 0.813 in float32 (rows weight 0.1869999766), 1045 used Python floats (0.1870000064).
+  `renoise1057.py` (host): with 1045's saved rows and the same noise (hash edc20f665521b218) 1045's formula gives its
+  recorded start ce7e89fb9c7ec50a, the switch's gives 69e9f26c6b33cf48; 48.8% of values differ in the last bit (largest
+  2.4e-07). Growth over the 3 forwards (to about 39.6 dB before the encode) was not measured on its own.
+- Cut against no refine, same export, all dense (`cell2ctl1057.py`, `cell2-controls.json`): against 1045's dense Euler
+  8-forward clip spike height 0.0355 -> 0.0325 (-8.5%), worst tenth 0.039 -> 0.034 (-12.8%); against its dense LCM
+  8-forward clip 0.0410 -> 0.0325 (-20.7%), 0.043 -> 0.034 (-20.9%). Holds, 1.5 to 2.6 points smaller than 1045's clip.
+
+## First (Sol) set, on file since 07:51 (export /v1, x264 ultrafast crf 20, no sharpen)
+
+Spike height ctl / dense ref / 8+3 / 6+3 / Chili: c4-s42 0.0534 / 0.0417 / 0.0343 / 0.0351 / 0.0300; c4-s43 0.0601 /
+0.0492 / 0.0302 / 0.0319 / 0.0263; c1-s42 0.0357 / 0.0267 / 0.0170 / 0.0183 / 0.0179; c1-s43 0.0321 / 0.0241 / 0.0170 /
+0.0170 / 0.0136. All four cells pass the arm rule against the Sol control; 8+3 reaches Chili on both measures in 1 of 4
+cells, 6+3 in 0 of 4. Background: all inside.
+
+Ledger entries 6748 (data folder) and 6749 (result folder) stay open.

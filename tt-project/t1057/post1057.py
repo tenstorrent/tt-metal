@@ -37,11 +37,36 @@ EXPORT = "/v1 path, x264 ultrafast crf 20, no sharpen (the tree's default export
 KEYS = ("shimmer", "shimmer_p90", "spike_height", "between", "detail")
 
 
+# Two sets of the same cells: `dense` (job C, label mysticd: every forward of every arm dense, as serving asks for Mystic
+# text jobs over 6 s; the set scored for the look) and `sol` (job B: the tree default's Sol main pass; the second set).
+SET = os.environ.get("T1057_SET", "dense")
+MODE = {"dense": "all dense (H3_SOL_DENSE_JOB=1 on every request: main and refine forwards, control and arms alike)",
+        "sol": "Sol-Attn on the main pass as the tree default runs it (3 dense + 5 Sol forwards of 8, 3 + 3 of 6), refine forwards dense"}
+TAG = {"dense": " all dense", "sol": " Sol"}
+
+
+def use(name):
+    global SET, OUT_M
+    SET, OUT_M = name, DATA / "out" / f"{SHA}-{'mysticd' if name == 'dense' else 'mystic'}"
+
+
+def sf(name):
+    """A file or folder of the current set."""
+    stem, dot, ext = name.partition(".")
+    return name if SET == "sol" else f"{stem}-dense{dot}{ext}"
+
+
+def kinds():
+    return ("ctl", "dense", "8p3", "6p3") if SET == "sol" else ("ctl", "8p3", "6p3")  # in the dense set the control is the dense clip
+
+
 def cell_name(c, s):
     return f"mystic-c{c}-s{s}"
 
 
 def clip(kind, c, s):
+    if SET == "dense":
+        return f"mysticd-{ {'ctl': 'ctl', 'dense': 'ctl', '8p3': '8p3-lcm', '6p3': '6p3-lcm'}[kind] }-c{c}-s{s}"
     return f"mystic-{ {'ctl': 'ctl', 'dense': 'dense', '8p3': '8p3-lcm', '6p3': '6p3-lcm'}[kind] }-c{c}-s{s}"
 
 
@@ -250,9 +275,14 @@ def joba_lines(j):
              f"{fmt(c2['mine']['shimmer_p90'])} against {fmt(c2['reference']['shimmer_p90'])} ({sg(c2['p90_pct'])}), bar 2%: {'met' if c2['rule_b_measures'] else 'NOT met'}; "
              f"starting and refine noise the same as 1045's: {c2['noise_as_1045']}; {c2['verdict']}")
     mp = c2.get("main_pass_only")
-    if mp:
-        L.append(f"v1t-8p3-lcm-match, where the difference comes from: the 8-forward LCM main pass alone, with no refine, already differs between the landed LCM step (task 1048's clip) "
-                 f"and task 1030's host edit of it (task 1045's clip) by luma PSNR {mp['psnr_mean_db']} dB (lowest frame {mp['psnr_min_db']}, PCC {mp['pcc']}), same case, seed and noise, both all dense")
+    if mp and mp.get("luma_identical_frames") == mp["frames"][1]:
+        L.append(f"v1t-8p3-lcm-match, where the difference is not: the 8-forward LCM main pass alone, with no refine, is frame-identical ({mp['luma_identical_frames']} of "
+                 f"{mp['frames'][1]} frames) between the landed LCM step (task 1048's clip) and task 1030's host edit of it (task 1045's clip), same case, seed and noise, both all dense")
+    elif mp:
+        L.append(f"v1t-8p3-lcm-match: the 8-forward LCM main pass alone, with no refine, differs between the landed LCM step (task 1048's clip) and task 1030's host edit of it "
+                 f"(task 1045's clip) by luma PSNR {mp['psnr_mean_db']} dB (lowest frame {mp['psnr_min_db']}, PCC {mp['pcc']}), same case, seed and noise, both all dense")
+    if (DEST / "cell2.txt").exists():  # the cause and the cut against the no-refine controls, written once both were checked
+        L += [x.strip() for x in (DEST / "cell2.txt").read_text().splitlines() if x.strip()]
     return L
 
 
@@ -281,7 +311,7 @@ def timing(r):
 
 def times(res):
     out = {"target_s": TARGET_S, "clips": {n: timing(r) for n, r in res.items()}, "arms": {}}
-    for kind in ("ctl", "dense", "8p3", "6p3"):
+    for kind in kinds():
         ts = [out["clips"][clip(kind, c, s)] for c, s in CELLS if clip(kind, c, s) in out["clips"]]
         if ts:
             med = {k: round(statistics.median(t[k] for t in ts), 3) for k in (
@@ -310,7 +340,7 @@ def numbers():
         if src and not (DEST / src.name).exists():
             shutil.copy2(src, DEST / (src.name + ".part"))
             (DEST / (src.name + ".part")).rename(DEST / src.name)
-    dump("times.json", times(res))
+    dump(sf("times.json"), times(res))
     have = {r["name"]: r for r in rows(DEST / "shimmer.jsonl")}
     todo = [c for c in clip_list() if c[0] not in have and c[1].exists()]
     if todo:
@@ -330,39 +360,43 @@ def numbers():
                     f.write(json.dumps(rec) + "\n")
                 have[rec["name"]] = rec
                 print("measured", rec["name"], rec["shimmer"], rec["shimmer_p90"], rec["spike_height"], rec["detail"], now(), flush=True)
-    fp = load("firstpass.json", {})
+    fp = load(sf("firstpass.json"), {})
     for c, s in CELLS:
         cell = cell_name(c, s)
-        paths = {k: DEST / f"{clip(k, c, s)}.mp4" for k in ("dense", "ctl", "8p3", "6p3")}
+        paths = {k: DEST / f"{clip(k, c, s)}.mp4" for k in kinds()}
         if cell in fp or not all(p.exists() for p in paths.values()):
             continue
         fr, au = {k: frames(p) for k, p in paths.items()}, {k: pcm(p) for k, p in paths.items()}
         fp[cell] = {f"{a}_vs_{b}": {**compare(fr[a], fr[b]), "sound_cosine": cosine(au[a], au[b])}
-                    for a, b in (("ctl", "dense"), ("8p3", "ctl"), ("8p3", "dense"), ("6p3", "ctl"), ("6p3", "dense"))}
-        dump("firstpass.json", fp)
+                    for a, b in (("ctl", "dense"), ("8p3", "ctl"), ("8p3", "dense"), ("6p3", "ctl"), ("6p3", "dense")) if a in fr and b in fr}
+        dump(sf("firstpass.json"), fp)
         print("first pass", cell, json.dumps(fp[cell]), flush=True)
     bg, vb = [], []
     (DATA / "vb").mkdir(exist_ok=True)
     for c, s in CELLS:
-        for k in ("ctl", "8p3", "6p3", "dense"):
+        for k in sorted(kinds(), key=lambda k: k == "dense"):
             p = DEST / f"{clip(k, c, s)}.mp4"
             if not p.exists():
                 continue
             vb.append(f"{p} {p.stem} {','.join(DIMS)} {DATA / 'vb' / (p.stem + '.log')}")
-            if k != "dense" and (DEST / f"{clip('dense', c, s)}.mp4").exists():
+            if clip(k, c, s) != clip("dense", c, s) and (DEST / f"{clip('dense', c, s)}.mp4").exists():
                 bg.append(f"{cell_name(c, s)}_{k} {DEST / (clip('dense', c, s) + '.mp4')} {p}")
-    (DEST / "bg-pairs.txt").write_text("\n".join(bg) + "\n")
-    (DATA / "vbench.list").write_text("\n".join(vb) + "\n")
+    (DEST / sf("bg-pairs.txt")).write_text("\n".join(bg) + "\n")
+    (DATA / sf("vbench.list")).write_text("\n".join(vb) + "\n")
     print(f"ROWS: {len(have)} clips measured; " + "; ".join(
         f"{cell_name(c, s)} spike ctl {have[clip('ctl', c, s)]['spike_height']} 8+3 {have[clip('8p3', c, s)]['spike_height']} 6+3 {have[clip('6p3', c, s)]['spike_height']} "
         f"Chili {have.get(f'chili-c{c}-s{s}', {}).get('spike_height')}" for c, s in CELLS if all(clip(k, c, s) in have for k in ("ctl", "8p3", "6p3"))), flush=True)
 
 
 def bgrun():
-    (DEST / "bg").mkdir(exist_ok=True)
-    r = subprocess.run(["nice", "-n", "19", sys.executable, str(HERE.parent / "t990" / "bgstab.py"), "--pairs", str(DEST / "bg-pairs.txt"),
-                        "--out", str(DEST / "bg" / "rows.jsonl")], capture_output=True, text=True)
+    (DEST / sf("bg")).mkdir(exist_ok=True)
+    r = subprocess.run(["nice", "-n", "19", sys.executable, str(HERE.parent / "t990" / "bgstab.py"), "--pairs", str(DEST / sf("bg-pairs.txt")),
+                        "--out", str(DEST / sf("bg") / "rows.jsonl")], capture_output=True, text=True)
     print("bgstab rc", r.returncode, r.stdout[-1500:], r.stderr[-1500:], flush=True)
+
+
+def pre():
+    return "dense_" if SET == "dense" else ""
 
 
 def pairs():
@@ -370,14 +404,14 @@ def pairs():
     for c, s in CELLS:
         for k, lab in ARMS.items():
             a, b = DEST / f"{clip('ctl', c, s)}.mp4", DEST / f"{clip(k, c, s)}.mp4"
-            out = DEST / "pairs" / f"{cell_name(c, s)}_{k}_control-left_refine-right.mp4"
+            out = DEST / "pairs" / f"{pre()}{cell_name(c, s)}_{k}_control-left_refine-right.mp4"
             if out.exists() or not (a.exists() and b.exists()):
                 continue
 
             def text(t):
                 return f"drawtext=text='{t}':x=10:y=8:fontsize=22:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=6"
-            fc = (f"[0:v]crop=640:768:352:0,{text(f'case {c} seed {s} control 8 Euler')}[l];"
-                  f"[1:v]crop=640:768:352:0,{text(f'case {c} seed {s} refine {lab}')}[r];[l][r]hstack=inputs=2[v]")
+            fc = (f"[0:v]crop=640:768:352:0,{text(f'case {c} seed {s} control 8 Euler{TAG[SET]}')}[l];"
+                  f"[1:v]crop=640:768:352:0,{text(f'case {c} seed {s} refine {lab}{TAG[SET]}')}[r];[l][r]hstack=inputs=2[v]")
             subprocess.run(["nice", "-n", "19", "ffmpeg", "-v", "error", "-y", "-i", str(a), "-threads", "1", "-i", str(b), "-filter_complex_threads", "1",
                             "-filter_complex", fc, "-map", "[v]", "-map", "1:a?", "-c:v", "libx264", "-preset", "veryfast", "-threads", "2", "-crf", "14",
                             "-pix_fmt", "yuv420p", "-c:a", "copy", str(out.with_suffix(".part.mp4"))], check=True)
@@ -416,18 +450,18 @@ def stills():
                     tiles.append(np.concatenate([f[0], f[1], d], axis=1))
                 sheet = Image.fromarray(np.concatenate(tiles, axis=0))
                 draw = ImageDraw.Draw(sheet)
-                for row, who in enumerate(("control 8 Euler", f"refine {lab}")):
+                for row, who in enumerate((f"control 8 Euler{TAG[SET]}", f"refine {lab}{TAG[SET]}")):
                     for col, what in enumerate((f"frame {i}", f"frame {i + 1}", "|difference| x8")):
                         draw.rectangle([col * 672 + 4, row * 384 + 4, col * 672 + 330, row * 384 + 20], fill=(0, 0, 0))
                         draw.text((col * 672 + 8, row * 384 + 6), f"case {c} seed 42 {who}: {what}", fill=(255, 255, 255))
-                name = f"{cell_name(c, 42)}_{k}_pair{i}-{i + 1}.png"
+                name = f"{pre()}{cell_name(c, 42)}_{k}_pair{i}-{i + 1}.png"
                 sheet.save(DEST / "stills" / name)
                 entry["arms"][k] = {"sheet": f"stills/{name}", "sh_arm": arm["sh"][i] if len(arm["sh"]) > i else None,
                                     "mean_abs_diff_control": round(float(np.abs(fa[0].astype(np.int16) - fa[1].astype(np.int16)).mean()), 3),
                                     "mean_abs_diff_arm": round(float(np.abs(fb[0].astype(np.int16) - fb[1].astype(np.int16)).mean()), 3)}
                 print("sheet", DEST / "stills" / name, flush=True)
             picks[c].append(entry)
-    dump("stills.json", picks)
+    dump(sf("stills.json"), picks)
 
 
 def vbench():
@@ -442,12 +476,13 @@ def vbench():
 def judge():
     """Each Mystic cell by RULES.txt, and the parts of line 1."""
     have = {r["name"]: r for r in rows(DEST / "shimmer.jsonl")}
-    bg = {r.get("label"): r for r in rows(DEST / "bg" / "rows.jsonl")}
-    t, fp, vb = load("times.json", {"clips": {}, "arms": {}}), load("firstpass.json", {}), vbench()
+    bg = {r.get("label"): r for r in rows(DEST / sf("bg") / "rows.jsonl")}
+    t, fp, vb = load(sf("times.json"), {"clips": {}, "arms": {}}), load(sf("firstpass.json"), {}), vbench()
     out = {"cells": {}, "arms": {}, "vbench": {}}
     for c, s in CELLS:
         cell = cell_name(c, s)
-        ctl, chili, chat, dense = have.get(clip("ctl", c, s)), have.get(f"chili-c{c}-s{s}"), have.get(f"mystic8e-c{c}-s{s}"), have.get(clip("dense", c, s))
+        ctl, chili, dense = have.get(clip("ctl", c, s)), have.get(f"chili-c{c}-s{s}"), have.get(clip("dense", c, s)) if SET == "sol" else None
+        chat = have.get(f"mystic8e-c{c}-s{s}") if SET == "sol" else None  # a Sol clip: never beside a dense row (correction #1875)
         if not ctl:
             out["cells"][cell] = {"done": False}
             continue
@@ -488,6 +523,7 @@ def judge():
                 elif b:
                     x[who] = {"not_measured": b.get("why", "the tool found no valid static background")}
             x["swims"] = bool((x.get("bg") or {}).get("outside") and not (x.get("bg_control") or {}).get("outside"))
+            x["bg_miss"] = bool((x.get("bg") or {}).get("outside"))
             sc, sa_ = ctl.get("sound"), a.get("sound")
             if sc and sa_ and sc["lufs"] is not None and sa_["lufs"] is not None:
                 why = []
@@ -520,12 +556,14 @@ def judge():
     return out, have, t
 
 
-def text(j, have, t):
-    landed, ja, looks = load("landed.json"), load("job-a.json"), load("looks.json")
+def text(j, have, t, full=True):
+    landed, ja, looks = load("landed.json"), load("job-a.json") if full else None, load("looks.json")
+    ctl_lab = "all dense" if SET == "dense" else "tree default (Sol)"
+    arm_lab = ", all dense" if SET == "dense" else ", Sol main pass + dense refine"
     arms = "; ".join(f"{a['label']}: at or below Chili on both measures in {a['reaches_chili']} of {a['cells']} cells, passes the arm rule in {a['passes_rule']} of {a['cells']}, "
                      f"render {fmt(a['render_s'], 2)} s a clip beside the control's {fmt(a['control_render_s'], 2)} s" for a in j["arms"].values())
-    L = [f"{'yes' if j['yes'] else 'no'}: does the opt-in refine pass (MINIMAX_H3_REFINE_STEPS=3) reach Chili's worst tenth and spike height on Mystic 0.25? {arms}. "
-         f"export: {EXPORT}; arms and controls compared at this one export only. Landed: {landed['text'] if landed else 'not yet'}.",
+    L = [f"{'yes' if j['yes'] else 'no'}: does the opt-in refine pass (MINIMAX_H3_REFINE_STEPS=3) reach Chili's worst tenth and spike height on Mystic 0.25 with attention {'all dense' if SET == 'dense' else 'Sol on the main pass'}? {arms}. "
+         f"attention: {MODE[SET]}. export: {EXPORT}; arms and controls compared at this one export only. Landed: {landed['text'] if landed else 'not yet'}.",
          "", f"written {now()} 2026-11-30 by task 1057; the rule is RULES.txt (written 06:38 PST, before any clip was rendered).",
          "Like for like: Chili is Mystic at 8 calls in one pass, so the first rows of each cell are our Mystic 0.25 at 8 forwards beside Chili's clip of the same case and seed.",
          "", "cell | clip | median | worst tenth | spike height | between spikes | detail | render s | against the control | toward Chili | by the rule",
@@ -541,26 +579,26 @@ def text(j, have, t):
         if d["chili"]:
             L.append(row(cell, "Chili (its own encode)", d["chili"]))
         if d.get("controls_check"):
-            L.append(row(cell, "chat agent's Mystic 8 Euler (its own encode)", d["controls_check"]["chat_clip"]))
-        L.append(row(cell, "control: Mystic 0.25, 8 forwards Euler, tree default", d["control"], d["render_control_s"]))
+            L.append(row(cell, "chat agent's Mystic 8 Euler, a Sol clip (its own encode)", d["controls_check"]["chat_clip"]))
+        L.append(row(cell, f"control: Mystic 0.25, 8 forwards Euler, {ctl_lab}", d["control"], d["render_control_s"]))
         if d["dense"]:
             L.append(row(cell, "dense reference: 8 forwards Euler, all dense", d["dense"], (t["clips"].get(clip("dense", d["case"], d["seed"])) or {}).get("render_s")))
         for k, x in d["arms"].items():
             ch = ("reaches Chili" if x.get("reaches_chili") else "above Chili") + "; gap closed: spike " + (
                 "no gap" if x.get("no_gap_spike") else fmt(x.get("gap_closed_spike"), 2)) + ", worst tenth " + ("no gap" if x.get("no_gap_p90") else fmt(x.get("gap_closed_p90"), 2))
-            L.append(row(cell, ARMS[k], x["clip"], x["render_s"], f"spike {sg(x['spike_pct'])}, worst tenth {sg(x['p90_pct'])}, detail {sg(x['detail_pct'])}", ch if d["chili"] else "", x["verdict"]))
+            L.append(row(cell, ARMS[k] + arm_lab, x["clip"], x["render_s"], f"spike {sg(x['spike_pct'])}, worst tenth {sg(x['p90_pct'])}, detail {sg(x['detail_pct'])}", ch if d["chili"] else "", x["verdict"]))
         L.append(f"{cell} | cell: {d['verdict']} | | | | | | | | | ")
     L += ["", "export: " + EXPORT + ". The Chili and chat-agent rows carry their own encode: " + "; ".join(sorted({
         f"{n.split('-')[0]}: {enc_text(r['encode'])}" for n, r in have.items() if r["group"] == "reference" and n.startswith(("chili", "mystic8e"))})) + "."]
     if ja:
         L += ["", "v1 Turbo cells (job A, on the landing head):"] + ["- " + x for x in joba_lines(ja)]
-    L += ["", "Controls check (changes no verdict):"]
+    L += ["", "Controls check (changes no verdict):"] if SET == "sol" else []
     for cell, d in j["cells"].items():
         cc = d.get("controls_check") if d.get("done") else None
         if cc:
             L.append(f"- {cell}: our control's worst tenth {fmt(d['control']['shimmer_p90'])} against the chat agent's clip {fmt(cc['chat_clip']['shimmer_p90'])} ({sg(cc['p90_pct'])})"
                      + (f": OVER 15% apart; its encode: {cc['encode_chat']}; ours: {cc['encode_ours']}" if cc["over_15"] else ": within 15%"))
-    L += ["", "Background (bgstab, each clip against the dense reference of the same case, seed and noise):"]
+    L += ["", "Background (bgstab, each clip against the " + ("dense control" if SET == "dense" else "dense reference") + " of the same case, seed and noise):"]
     for cell, d in j["cells"].items():
         for k, x in (d.get("arms") or {}).items():
             b, cb = x.get("bg"), x.get("bg_control")
@@ -585,12 +623,16 @@ def text(j, have, t):
     for cell, d in j["cells"].items():
         for k, x in (d.get("arms") or {}).items():
             f1, f2 = x["first_pass"].get(f"{k}_vs_ctl"), x["first_pass"].get(f"{k}_vs_dense")
+            if f1 and not f2:
+                L.append(f"- {cell} {ARMS[k]}: against its dense control luma PSNR {f1['psnr_mean_db']} dB, PCC {f1['pcc']}, sound cosine {f1['sound_cosine']}: a first-pass miss, reported")
             if f1 and f2:
                 L.append(f"- {cell} {ARMS[k]}: against its control luma PSNR {f1['psnr_mean_db']} dB, PCC {f1['pcc']}, sound cosine {f1['sound_cosine']}; against the dense reference "
                          f"PSNR {f2['psnr_mean_db']} dB, PCC {f2['pcc']}, sound cosine {f2['sound_cosine']}: a first-pass miss, reported")
     L += ["", "VBench (mean over the four Mystic cells; not worse than dense = within 1% of the dense reference's mean):"]
     if j["vbench"]:
         for kind, v in j["vbench"].items():
+            if SET == "dense" and kind == "dense":
+                continue  # the control is the dense clip
             L.append(f"- {({'dense': 'dense reference', 'ctl': 'control'} | ARMS)[kind]}: " + ", ".join(f"{dim} {v[dim]}" for dim in DIMS)
                      + ("" if kind == "dense" else ("; WORSE than dense on " + ", ".join(v["worse_than_dense"]) if v.get("worse_than_dense") else "; not worse than dense")))
     else:
@@ -603,12 +645,14 @@ def text(j, have, t):
                  f"audio decode {fmt(a.get('audio_s'), 2)}) + {fmt(a.get('step_jitter_s'), 2)} step jitter (medians of parts, so the sum can differ from the median clip by the residue "
                  f"{fmt(round(a['render_s'] - sum(a.get(q, 0) for q in ('main_forwards_s', 'main_setup_s', 'refine_forwards_s', 'refine_setup_s', 'before_denoise_s', 'after_denoise_s', 'step_jitter_s')), 2), 2)} s); "
                  f"clips {a['renders_s']}; gap to {TARGET_S} s: {fmt(a['gap_to_target_s'], 2)} s; export beside it {fmt(a.get('export_s'), 2)} s; host load {a['load1']}")
+    if not full:
+        return L
     if (DEST / "gap.txt").exists():
         L += ["", (DEST / "gap.txt").read_text().strip()]
     L += ["", "Model card (https://huggingface.co/TenStrip/10Eros-Max, section v1.0; quoted in ../card-workflow/CARD.txt) beside what ran here:",
           "- sampler: card LCM / simple; here Euler is the tree's default (the control), and LCM is the two arms.",
           "- steps: card 8-12; here 8 (control, 8+3) and 6 (6+3).",
-          "- sparse attention: card 10% VSA or 13% SLA on all blocks from 0.2; here the tree's Sol attention as serving runs it (control and the arms' main pass), with the all-dense clip as the reference row; the refine forwards are dense.",
+          "- sparse attention: card 10% VSA or 13% SLA on all blocks from 0.2; here every forward dense in the first set (what serving asks for on Mystic text jobs over 6 s), and the tree's Sol attention on the main pass in the second set; the refine forwards are dense in both.",
           "- second pass: card an upscale pass, then a refine at denoise 0.3; here the same refine sigmas (0.813, 0.618, 0.347) at the same resolution, no upscale (no trilinear or learned-upscaler arm, by the task's rule).",
           "- shift: card 12 video / 3 audio; the same here."]
     L += ["", "AI look (an AI's look on stills, not a person's):"]
@@ -618,27 +662,37 @@ def text(j, have, t):
 
 
 def page():
-    j, have, t = judge()
-    dump("judge.json", j)
-    L = text(j, have, t)
+    sets = {}
+    for name in ("dense", "sol"):
+        use(name)
+        j, have, t = judge()
+        dump(sf("judge.json"), j)
+        sets[name] = (j, text(j, have, t, full=name == "dense"))
+    L = sets["dense"][1] + ["", "", "SECOND SET, for the record (not the set to judge the look by): the same cells with " + MODE["sol"] + " (job 634).", ""] + sets["sol"][1]
     H_ = ["<!doctype html><meta charset=utf-8><title>t1057 refine switch</title><style>body{font:14px sans-serif;margin:20px;max-width:1400px}table{border-collapse:collapse}"
           "td,th{border:1px solid #999;padding:3px 6px;font-size:12px}video{max-width:100%}pre{white-space:pre-wrap}</style>",
           f"<h2>Refine switch (MINIMAX_H3_REFINE_STEPS) on Mystic 0.25 beside Chili</h2><p><b>{html.escape(L[0])}</b></p>",
-          "<p><a href=REFINE-SWITCH.txt>REFINE-SWITCH.txt</a> | <a href=RULES.txt>RULES.txt</a> | <a href=shimmer.jsonl>shimmer.jsonl</a> | <a href=times.json>times.json</a> | "
-          "<a href=judge.json>judge.json</a> | <a href=job-a.json>job-a.json</a></p><h3>Pairs: control left, refine right (centre 640 px of each at 1:1; the pair file is a crf 14 re-encode for the look, the numbers are from each clip's own export)</h3>"]
-    for cell, d in j["cells"].items():
-        for k, x in (d.get("arms") or {}).items():
-            p = f"pairs/{cell}_{k}_control-left_refine-right.mp4"
-            if (DEST / p).exists():
-                H_.append(f"<h4>{cell}: control 8 Euler | {ARMS[k]} ({x['verdict']}; spike {sg(x['spike_pct'])}, worst tenth {sg(x['p90_pct'])}, detail {sg(x['detail_pct'])}; "
-                          f"render {fmt(d['render_control_s'], 2)} -> {fmt(x['render_s'], 2)} s)</h4><video controls loop preload=metadata src='{p}'></video>")
+          "<p><a href=REFINE-SWITCH.txt>REFINE-SWITCH.txt</a> | <a href=RULES.txt>RULES.txt</a> | <a href=shimmer.jsonl>shimmer.jsonl</a> | <a href=times-dense.json>times-dense.json</a> | "
+          "<a href=judge-dense.json>judge-dense.json</a> | <a href=times.json>times.json</a> | <a href=judge.json>judge.json</a> | <a href=job-a.json>job-a.json</a></p>"]
+    for name in ("dense", "sol"):
+        use(name)
+        H_.append(f"<h3>{'Pairs to judge by' if name == 'dense' else 'Second set'}: {html.escape(MODE[name])}. Control left, refine right (centre 640 px of each at 1:1; "
+                  "the pair file is a crf 14 re-encode for the look, the numbers are from each clip's own export)</h3>")
+        for cell, d in sets[name][0]["cells"].items():
+            for k, x in (d.get("arms") or {}).items():
+                p = f"pairs/{pre()}{cell}_{k}_control-left_refine-right.mp4"
+                if (DEST / p).exists():
+                    H_.append(f"<h4>{cell}: control 8 Euler{TAG[name]} | {ARMS[k]}{TAG[name]} ({x['verdict']}; spike {sg(x['spike_pct'])}, worst tenth {sg(x['p90_pct'])}, detail {sg(x['detail_pct'])}; "
+                              f"render {fmt(d['render_control_s'], 2)} -> {fmt(x['render_s'], 2)} s)</h4><video controls loop preload=metadata src='{p}'></video>")
     tab = [x for x in L if " | " in x and not x.startswith("---")]
-    H_.append("<h3>Table</h3><table>" + "".join("<tr>" + "".join(f"<td>{html.escape(c.strip())}</td>" for c in r.split("|")) + "</tr>" for r in tab) + "</table>")
+    H_.append("<h3>Table (the all-dense set first, then the Sol set)</h3><table>" + "".join("<tr>" + "".join(f"<td>{html.escape(c.strip())}</td>" for c in r.split("|")) + "</tr>" for r in tab) + "</table>")
     H_.append("<h3>Each clip alone</h3><p>" + " | ".join(f"<a href='{p.name}'>{p.stem}</a>" for p in sorted(DEST.glob("*.mp4"))) + "</p>")
-    st = load("stills.json", {})
-    if st:
-        H_.append("<h3>Look sheets (frames i and i+1 at the two highest border pairs of the control, |difference| x8)</h3>" + "".join(
-            f"<p>{html.escape(a['sheet'])}<br><img src='{a['sheet']}' style='max-width:100%'></p>" for es in st.values() for e in es for a in e["arms"].values()))
+    for name in ("dense", "sol"):
+        use(name)
+        st = load(sf("stills.json"), {})
+        if st:
+            H_.append(f"<h3>Look sheets, {html.escape(TAG[name].strip())} set (frames i and i+1 at the two highest border pairs of the control, |difference| x8)</h3>" + "".join(
+                f"<p>{html.escape(a['sheet'])}<br><img src='{a['sheet']}' style='max-width:100%'></p>" for es in st.values() for e in es for a in e["arms"].values()))
     H_.append("<h3>Everything</h3><pre>" + html.escape("\n".join(L)) + "</pre>")
     (DEST / "index.html").write_text("\n".join(H_) + "\n")
     (DEST / "REFINE-SWITCH.txt.part").write_text("\n".join(L) + "\n")
@@ -647,5 +701,6 @@ def page():
 
 
 if __name__ == "__main__":
+    use(SET)
     for stage in sys.argv[1:]:
         {"joba": joba, "numbers": numbers, "bg": bgrun, "pairs": pairs, "stills": stills, "page": page}[stage]()
