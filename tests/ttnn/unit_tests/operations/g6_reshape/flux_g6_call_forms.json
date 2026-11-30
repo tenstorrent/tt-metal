@@ -1,0 +1,2281 @@
+[
+{
+"op": "fill",
+"first_seq": 57,
+"count": 6,
+"form": [
+"fill",
+[
+[
+"T",
+[
+512
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+1.0
+],
+[
+[
+"output_tensor",
+[
+"T",
+[
+512
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+]
+]
+]
+},
+{
+"op": "unsqueeze",
+"first_seq": 59,
+"count": 2,
+"form": [
+"unsqueeze",
+[
+[
+"T",
+[
+1,
+512
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+2
+],
+[]
+]
+},
+{
+"op": "concat",
+"first_seq": 61,
+"count": 2,
+"form": [
+"concat",
+[
+[
+[
+"T",
+[
+1,
+512,
+64
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+1,
+512,
+64
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+]
+],
+[
+[
+"dim",
+-1
+]
+]
+]
+},
+{
+"op": "typecast",
+"first_seq": 62,
+"count": 4,
+"form": [
+"typecast",
+[
+[
+"T",
+[
+1,
+512,
+128
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"DataType.BFLOAT16"
+],
+[]
+]
+},
+{
+"op": "pad",
+"first_seq": 64,
+"count": 2,
+"form": [
+"pad",
+[
+[
+"T",
+[
+1,
+512
+],
+"DataType.UINT32",
+"Layout.ROW_MAJOR",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+[
+0,
+0
+]
+]
+],
+[
+[
+"value",
+0
+]
+]
+]
+},
+{
+"op": "pad",
+"first_seq": 65,
+"count": 4,
+"form": [
+"pad",
+[
+[
+"T",
+[
+1,
+512,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+[
+0,
+0
+],
+[
+0,
+0
+]
+]
+],
+[
+[
+"value",
+0
+]
+]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 67,
+"count": 2,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+512
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 68,
+"count": 2,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+512
+],
+"DataType.BFLOAT16",
+"Layout.ROW_MAJOR",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+1,
+512
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 69,
+"count": 2,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+1,
+1,
+512
+],
+"DataType.BFLOAT16",
+"Layout.ROW_MAJOR",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.TILE"
+],
+[]
+]
+},
+{
+"op": "expand",
+"first_seq": 70,
+"count": 2,
+"form": [
+"expand",
+[
+[
+"T",
+[
+1,
+1,
+1,
+512
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+512,
+512
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 75,
+"count": 2,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+512
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+1,
+512
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 76,
+"count": 2,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+512
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+512,
+1
+]
+],
+[]
+]
+},
+{
+"op": "typecast",
+"first_seq": 77,
+"count": 2,
+"form": [
+"typecast",
+[
+[
+"T",
+[
+1,
+1,
+512,
+512
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"DataType.BFLOAT16"
+],
+[]
+]
+},
+{
+"op": "pad",
+"first_seq": 78,
+"count": 2,
+"form": [
+"pad",
+[
+[
+"T",
+[
+1,
+1,
+512,
+512
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+[
+0,
+0
+],
+[
+0,
+0
+]
+]
+],
+[
+[
+"value",
+-1.7014118346046923e+38
+]
+]
+]
+},
+{
+"op": "embedding",
+"first_seq": 79,
+"count": 2,
+"form": [
+"embedding",
+[
+[
+"T",
+[
+1,
+512
+],
+"DataType.UINT32",
+"Layout.ROW_MAJOR",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+131072,
+2560
+],
+"DataType.BFLOAT16",
+"Layout.ROW_MAJOR",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+],
+[
+[
+"layout",
+"Layout.TILE"
+],
+[
+"runtime_rows",
+false
+]
+]
+]
+},
+{
+"op": "reshape",
+"first_seq": 80,
+"count": 162,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+512,
+2560
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+512,
+2560
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 81,
+"count": 162,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+512,
+5120
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+512,
+5120
+]
+],
+[]
+]
+},
+{
+"op": "clone",
+"first_seq": 82,
+"count": 2,
+"form": [
+"clone",
+[
+[
+"T",
+[
+1,
+512,
+5120
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+],
+[]
+]
+},
+{
+"op": "slice",
+"first_seq": 85,
+"count": 80,
+"form": [
+"slice",
+[
+[
+"T",
+[
+1,
+16,
+512,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+0,
+0,
+0,
+0
+],
+[
+1,
+16,
+512,
+64
+],
+[
+1,
+1,
+1,
+1
+]
+],
+[]
+]
+},
+{
+"op": "slice",
+"first_seq": 86,
+"count": 80,
+"form": [
+"slice",
+[
+[
+"T",
+[
+1,
+16,
+512,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+0,
+0,
+0,
+64
+],
+[
+1,
+16,
+512,
+128
+],
+[
+1,
+1,
+1,
+1
+]
+],
+[]
+]
+},
+{
+"op": "concat",
+"first_seq": 87,
+"count": 80,
+"form": [
+"concat",
+[
+[
+[
+"T",
+[
+1,
+16,
+512,
+64
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+1,
+16,
+512,
+64
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+]
+],
+[
+[
+"dim",
+-1
+]
+]
+]
+},
+{
+"op": "slice",
+"first_seq": 90,
+"count": 80,
+"form": [
+"slice",
+[
+[
+"T",
+[
+1,
+4,
+512,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+0,
+0,
+0,
+0
+],
+[
+1,
+4,
+512,
+64
+],
+[
+1,
+1,
+1,
+1
+]
+],
+[]
+]
+},
+{
+"op": "slice",
+"first_seq": 91,
+"count": 80,
+"form": [
+"slice",
+[
+[
+"T",
+[
+1,
+4,
+512,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+0,
+0,
+0,
+64
+],
+[
+1,
+4,
+512,
+128
+],
+[
+1,
+1,
+1,
+1
+]
+],
+[]
+]
+},
+{
+"op": "concat",
+"first_seq": 92,
+"count": 80,
+"form": [
+"concat",
+[
+[
+[
+"T",
+[
+1,
+4,
+512,
+64
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+1,
+4,
+512,
+64
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+]
+],
+[
+[
+"dim",
+-1
+]
+]
+]
+},
+{
+"op": "pad",
+"first_seq": 94,
+"count": 160,
+"form": [
+"pad",
+[
+[
+"T",
+[
+1,
+4,
+512,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+[
+0,
+0
+],
+[
+0,
+0
+]
+]
+],
+[
+[
+"value",
+0
+]
+]
+]
+},
+{
+"op": "reshape",
+"first_seq": 96,
+"count": 80,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+512,
+2048
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+512,
+2048
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 97,
+"count": 80,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+512,
+4096
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+512,
+4096
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 100,
+"count": 80,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+512,
+5120
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+512,
+5120
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 101,
+"count": 80,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+512,
+2560
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+512,
+2560
+]
+],
+[]
+]
+},
+{
+"op": "concat",
+"first_seq": 923,
+"count": 2,
+"form": [
+"concat",
+[
+[
+[
+"T",
+[
+1,
+512,
+5120
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+1,
+512,
+5120
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+1,
+512,
+5120
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+]
+],
+[
+[
+"dim",
+-1
+]
+]
+]
+},
+{
+"op": "concat",
+"first_seq": 924,
+"count": 4,
+"form": [
+"concat",
+[
+[
+[
+"T",
+[
+1,
+1,
+2048,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+1,
+1,
+256,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+]
+],
+[
+[
+"dim",
+2
+]
+]
+]
+},
+{
+"op": "concat",
+"first_seq": 926,
+"count": 3,
+"form": [
+"concat",
+[
+[
+[
+"T",
+[
+1,
+1,
+1,
+128
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+1,
+1,
+1,
+128
+],
+"DataType.FLOAT32",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+]
+],
+[
+[
+"dim",
+-1
+]
+]
+]
+},
+{
+"op": "concat",
+"first_seq": 927,
+"count": 3,
+"form": [
+"concat",
+[
+[
+[
+"T",
+[
+1,
+1,
+1,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+1,
+1,
+1,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+]
+],
+[
+[
+"dim",
+-1
+]
+]
+]
+},
+{
+"op": "reshape",
+"first_seq": 930,
+"count": 130,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+6144,
+9216
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+6144,
+9216
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 931,
+"count": 51,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+2048,
+3072
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+2048,
+3072
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 932,
+"count": 51,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+2048,
+6144
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+2048,
+6144
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 937,
+"count": 49,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+256,
+3072
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+256,
+3072
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 938,
+"count": 49,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+256,
+6144
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+256,
+6144
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 942,
+"count": 33,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+6144,
+3072
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+6144,
+3072
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 952,
+"count": 128,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+6144,
+18432
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+6144,
+18432
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 953,
+"count": 32,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+9216,
+6144
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+9216,
+6144
+]
+],
+[]
+]
+},
+{
+"op": "concat",
+"first_seq": 1184,
+"count": 2,
+"form": [
+"concat",
+[
+[
+[
+"T",
+[
+1,
+2048,
+3072
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+"T",
+[
+1,
+256,
+3072
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+]
+]
+],
+[
+[
+"dim",
+1
+]
+]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1187,
+"count": 190,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+2304,
+3072
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+2304,
+3072
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1188,
+"count": 190,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+2304,
+6144
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+2304,
+6144
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1195,
+"count": 96,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+12288,
+6144
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+12288,
+6144
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1196,
+"count": 94,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+2304,
+6144
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+2304,
+6144
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1197,
+"count": 94,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+2304,
+3072
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+2304,
+3072
+]
+],
+[]
+]
+},
+{
+"op": "slice",
+"first_seq": 1803,
+"count": 6,
+"form": [
+"slice",
+[
+[
+"T",
+[
+1,
+2304,
+3072
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+0,
+0,
+0
+],
+[
+1,
+2048,
+3072
+],
+[
+1,
+1,
+1
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1810,
+"count": 2,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+2048,
+6144
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+2048,
+6144
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1811,
+"count": 2,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+2048,
+3072
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+2048,
+3072
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1813,
+"count": 2,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+2048,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+2048,
+128
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1814,
+"count": 2,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+1024,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1024,
+128
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1815,
+"count": 2,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1024,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+1,
+1024,
+128
+]
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 1816,
+"count": 2,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+2048,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+2048,
+128
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2708,
+"count": 1,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+2048,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "permute",
+"first_seq": 2709,
+"count": 1,
+"form": [
+"permute",
+[
+[
+"T",
+[
+1,
+32,
+64,
+32,
+2,
+2
+],
+"DataType.BFLOAT16",
+"Layout.ROW_MAJOR",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+0,
+1,
+4,
+2,
+5,
+3
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2710,
+"count": 1,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+64,
+128,
+32
+],
+"DataType.BFLOAT16",
+"Layout.ROW_MAJOR",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.TILE"
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2711,
+"count": 1,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+64,
+128,
+32
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 2713,
+"count": 1,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+8192,
+256
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+64,
+128,
+-1
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2714,
+"count": 10,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+64,
+128,
+256
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 2716,
+"count": 10,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+8192,
+512
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+64,
+128,
+-1
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2720,
+"count": 1,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+128,
+128,
+256
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2721,
+"count": 1,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+64,
+128,
+256
+],
+"DataType.BFLOAT16",
+"Layout.ROW_MAJOR",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.TILE"
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 2747,
+"count": 7,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+32768,
+512
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+128,
+256,
+-1
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2748,
+"count": 6,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+128,
+256,
+256
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 2767,
+"count": 1,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+131072,
+512
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+256,
+512,
+-1
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2768,
+"count": 1,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+256,
+512,
+256
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 2770,
+"count": 6,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+131072,
+256
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+256,
+512,
+-1
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2771,
+"count": 5,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+256,
+512,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 2787,
+"count": 1,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+524288,
+256
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+512,
+1024,
+-1
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2788,
+"count": 2,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+512,
+1024,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 2790,
+"count": 6,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+524288,
+128
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+512,
+1024,
+-1
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2791,
+"count": 5,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+512,
+1024,
+64
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "reshape",
+"first_seq": 2808,
+"count": 1,
+"form": [
+"reshape",
+[
+[
+"T",
+[
+1,
+1,
+524288,
+3
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+[
+1,
+512,
+1024,
+-1
+]
+],
+[]
+]
+},
+{
+"op": "to_layout",
+"first_seq": 2810,
+"count": 1,
+"form": [
+"to_layout",
+[
+[
+"T",
+[
+1,
+1024,
+1024,
+3
+],
+"DataType.BFLOAT16",
+"Layout.TILE",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"Layout.ROW_MAJOR"
+],
+[]
+]
+},
+{
+"op": "typecast",
+"first_seq": 2811,
+"count": 1,
+"form": [
+"typecast",
+[
+[
+"T",
+[
+1,
+1024,
+1024,
+3
+],
+"DataType.BFLOAT16",
+"Layout.ROW_MAJOR",
+"MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffer_type=BufferType::DRAM,shard_spec=std::nullopt,nd_shard_spec=std::nullopt,created_with_nd_shard_spec=0,per_core_allocation=0,range_lockstep_allocation=0)"
+],
+"DataType.UINT8"
+],
+[]
+]
+}
+]
