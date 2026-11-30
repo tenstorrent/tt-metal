@@ -1,0 +1,71 @@
+t1048 rules, written 05:27 PST 2026-11-30, before any clip of this task was rendered, opened or scored
+(the chat agent's reference clips included: none was opened or scored by this task before this file).
+Never rewritten after a result; a miss is reported as a miss.
+
+Clips: 10 s text jobs with sound, 1344x768, 243 frames, 8 forwards (9 schedule points), video shift 12 / audio 3,
+tt-metal origin/ltx-rt 044720054576, the pipeline's own export (x264 ultrafast crf 20). Wording s4 of
+/home/smarton/chat-run/ref/orbit-slow.json on cases 4 and 1 of /home/smarton/chat-run/fx-old/fixtures.json, seeds 42
+and 43: 4 clips an arm. Every arm of a clip starts from the same noise (same seed; the noise sha256 is recorded).
+Files: 10Eros-Max v1.0 Turbo (v1t.safetensors) and Mystic 0.25 (v1tm025.safetensors). Like-for-like with Chili
+(Mystic, 8 calls, one pass) is Mystic 0.25; the Turbo rows are the other file we serve, not like-for-like.
+
+Three switches, 8 arms a file:
+- sampler: Euler / LCM (MINIMAX_H3_SAMPLER, set for every request and checked against the log line).
+- math: served (no math switch set) / exact (MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_QKV_MM_FIDELITY=hifi4,
+  MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4, MINIMAX_H3_SDPA_MM_FIDELITY=hifi4, H3_VAE_DECODER_MM_FIDELITY=HiFi4).
+- attention: the tree's default / dense. Read from policy.py before this file was written: with no switch set a
+  t2va pipeline runs both files' 10 s text 8-forward jobs with Sol attention (preset 10eros-max: tau 1.13, 3 dense
+  steps then 5 sparse ones); low-res first forwards and the step cache are off in this cell. So the spec's
+  "served math" arms run Sol attention, and "Sol off" is a switch of its own. Dense here = H3_SOL_DENSE_JOB=1 on the
+  request (every step dense, same model load). The per-step dense flags of every clip are recorded.
+- Base arm of a file = Euler, served math, tree default attention (no switch set at all).
+  Dense base arm = Euler, served math, dense (the state the chat agent's turbo8e/mystic8e clips record: sol off).
+- The spec's cells: euler-served, euler-exact, lcm-served, lcm-exact = the four arms on the tree default attention;
+  each also runs dense. An arm that could not be rendered is named with its reason; nothing is filled in for it.
+
+Measures, the same tools on every clip in one run (CPU):
+- shimmer.py (/home/smarton/chat-run/shimmer.py): median ("shimmer"), worst tenth ("shimmer_p90"), detail.
+- shimser.py (/home/smarton/chat-run/shimser.py): the series sh[i] of frame i against frame i+1, i = 0..241.
+  Border pairs: i mod 17 in {0, 4, 8, 12, 16} (the pairs that cross a VAE latent-frame border; #1045's rule).
+  Spike height = median of sh over the border pairs. Level between spikes = median over the other pairs.
+  A series with fewer than 242 values: that clip's spike height is "not measured" and left out of the mean, by name.
+- An arm's value on a measure = the mean over its 4 clips. Chili's value = the mean over its 4 clips
+  (/home/smarton/chat-run/ref/chili-slo-ex{4,1}-t2v-10s_{42,43}.mp4). Per-clip values are in shimmer.jsonl.
+- Encode: Chili's clips carry another export encode than ours. It is stated, not corrected (the chat agent measured
+  the export: not the cause).
+
+Noise floor (per file, per measure): N = the mean over the two cases of |seed 42 - seed 43| of the Euler served arm
+(the base arm; for a comparison against the dense base arm, the dense base arm's own).
+
+An arm against its base arm (same file), on the worst tenth and on the spike height separately:
+- "closes the gap" = base - arm > N on the 4-clip means AND the arm's clip is lower than the base arm's clip of the
+  same case and seed in at least 3 of the 4 clips.
+- "worse" = arm - base > N AND higher in at least 3 of the 4 clips.
+- else "no change (inside the seed spread)".
+- gap closed = (base - arm) / (base - Chili), in percent, on the 4-clip means. Where the base arm is already at or
+  below Chili on a measure there is no gap on it and the line says so. "At Chili's level" = arm - Chili <= N on the
+  worst tenth and on the spike height.
+- Softer: an arm whose detail (4-clip mean) is more than 5% under its base arm's is named "lower, but softer"; it
+  cannot be named in line 1 (a blur does not count).
+- Every arm is given against both base arms (tree default and dense), so each single switch can be read alone.
+
+Line 1 of SWITCH.txt, per file: among the arms that close the gap on the worst tenth against the base arm and are
+not softer, the one with the lowest worst tenth. If another such arm with fewer switches is within N of it, the one
+with fewer switches is named (a tie inside the seed spread does not name the dearer arm). None closes it: "none".
+The numbers: base arm, named arm and Chili (worst tenth), gap closed, spike height the same way, render seconds added.
+Whether the named arm also closes the gap on the spike height is said in the same line.
+
+Cross-check (not part of line 1): the chat agent's turbo8e-slo and mystic8e-slo clips of the same cases and seeds,
+scored in the same run, beside our Euler served rows (dense, and tree default), clip by clip. A difference over 15%
+on the worst tenth or the spike height between its clip and our dense Euler served clip is named with what differs
+(box, tree, serving's encode), not hidden. Its h3-slo clips (full H3) are scored as a reference row.
+
+Cost: render seconds a clip from the job's records (request to frames, plus the export), median over the arm's
+clips, beside the base arm's; the distance to the 3.7 s target is given for every arm.
+
+Background (tt-project/t990/bgstab.py), after the shimmer table: every arm's clip against the dense base arm's clip
+of the same file, case and seed; outside when ratio_own - 1 is over 0.5 or the arm keeps under 0.7 of that clip's
+static_frac. An arm that is outside is named in its row; it cannot be proposed for a default.
+
+Nothing lands from this task: a switch that helps is a proposal with its pairs of clips.
+A row from fewer than the 4 clips is marked "first look" and replaced when the 4 exist.
