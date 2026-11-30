@@ -39,7 +39,7 @@ class GLM54Adapter(GLM53Adapter):
     l1_small_size = GLM53Adapter.l1_small_size + 2 * 2 * 16
     # GLM-5.4 is validated on TtMoe; moving it to GLM-5.3's MoE block (moe_impl.py) is a separate decision.
     moe_impl = "ttmoe"
-    # The loop runs per chunk: TtPrefillTransformer.forward_packed does not run it.
+    # The loop runs per chunk: TtGlm54Transformer runs no packed forward.
     supports_packed_forward = False
     supports_packed_forward_trace = False
     supports_packed_forward_d2h_acks = False
@@ -70,6 +70,15 @@ class GLM54Adapter(GLM53Adapter):
 
         return synthetic_gates(hf_config.hidden_size, hf_config.loop_count, seed=GLM54_SYNTHETIC_SEED)
 
+    def _new_runtime(self, *, mesh_device, hf_config, params, runtime_config):
+        """TtGlm54Runtime over GLM-5.3's runtime config plus the stage's loop passes and the damp gates."""
+        from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
+
+        config = TtGlm54RuntimeConfig.extend(
+            runtime_config, loop_passes=params.loop_passes, loop_gates=self.loop_gate_weights(hf_config)
+        )
+        return TtGlm54Runtime(mesh_device=mesh_device, hf_config=hf_config, state_dict={}, config=config)
+
     def allocate_kv_cache(self, *, mesh_device, hf_config, params) -> MlaKvCaches:
         """GLM-5.3's caches, sized for the stage: a stage running the loop only in passes >= 2 (G2) has no indexer,
         so no index cache; its KVPE cache holds the loop layers' pass-1 KV copy (bank A), never migrated."""
@@ -88,7 +97,7 @@ class GLM54Adapter(GLM53Adapter):
         stage that runs a loop layer in pass 2 (one rank, or G2) keeps pass 2's window in a ring past each slot's
         pass-1 positions (tt.mla.two_bank). Such a cache is never migrated (prefill_runner builds no chunk table for a
         looped model), so its slots need no bank alignment; any other stage's are GLM-5.3's."""
-        from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import stage_kv_cache_seq_len
+        from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len
 
         rows = stage_kv_cache_seq_len(
             hf_config,

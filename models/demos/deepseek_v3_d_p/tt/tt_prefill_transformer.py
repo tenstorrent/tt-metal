@@ -23,20 +23,9 @@ from transformers.configuration_utils import PretrainedConfig
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
-from models.demos.common.prefill.runners.pass_schedule import loop_ack_id
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
-    LoopStep,
-    loop_count,
-    loop_schedule,
-    runs_later_loop_pass,
-    runs_only_later_loop_passes,
-    stage_config,
-)
-from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
+from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import PushStep
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import loop_pass2_layers, pass1_index_set, pass2_kv_cache_seq_len
 from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     create_balanced_chunk_order,
     global_to_local_token_id,
@@ -79,28 +68,6 @@ def rank_loads_embedding(is_first_rank: bool, is_last_rank: bool, mtp_levels: in
     chunk's generated tokens.
     """
     return bool(is_first_rank or (mtp_levels and is_last_rank))
-
-
-def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple]) -> list:
-    """The GLM-5.4 loop layers this stage (layers [first_layer_idx, first_layer_idx + num_layers), ``loop_passes``)
-    runs in loop pass 2 (two-bank attention, A2-A6): all of its loop layers when it runs pass 2 (every pass, or G2),
-    else none."""
-    if not runs_later_loop_pass(loop_passes):
-        return []
-    return [i for i in loop_pass2_layers(config) if first_layer_idx <= i < first_layer_idx + num_layers]
-
-
-def stage_kv_cache_seq_len(
-    config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple], max_seq_len, chunk_size: int
-):
-    """KVPE positions per cache slot of a stage: ``max_seq_len``, plus pass 2's window ring past every slot's pass-1
-    positions when the stage runs a loop layer in pass 2 (``pass2_kv_cache_seq_len``). The cache allocator sizes the
-    slots with it (``GLM54Adapter.kv_cache_slot_rows``), and every block that addresses the stage's KVPE cache is built
-    with it, the MTP block included: its slot past the trunk's has the same length."""
-    if stage_pass2_layers(config, first_layer_idx, num_layers, loop_passes):
-        assert max_seq_len is not None, "loop pass 2 runs chunked over a max_seq_len cache"
-        return pass2_kv_cache_seq_len(max_seq_len, chunk_size)
-    return max_seq_len
 
 
 class TtPrefillTransformer(LightweightModule):
@@ -239,15 +206,9 @@ class TtPrefillTransformer(LightweightModule):
         mtp_predictor=None,
         use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
-        loop_passes: Optional[tuple] = None,
+        kv_cache_seq_len: Optional[int] = None,
     ):
         super().__init__()
-        # GLM-5.4 stage placement: the loop passes this instance runs its loop layers in (None: every pass of the
-        # loop it holds). A stage running only passes >= 2 (G2) builds its loop layers as 'shared' layers: it runs no
-        # indexer and takes pass 1's top-k sets instead (A5), so its blocks see the stage's full/shared map.
-        self._loop_passes = None if loop_passes is None else tuple(loop_passes)
-        model_config = config  # the model's own full/shared map: pass 1's top-k sets are numbered by it
-        config = stage_config(config, self._loop_passes)
         self.mesh_device = mesh_device
         self.seq_len = seq_len
         # Chunks per packed forward (forward(..., chunks=...)); seq_len stays the per-chunk size.
@@ -304,17 +265,9 @@ class TtPrefillTransformer(LightweightModule):
         )
 
         self.num_kvpe_cache_layers = num_layers + num_mtp_levels
-
-        # GLM-5.4 loop pass 2 (two-bank attention, A2-A6): the loop layers this instance holds run it with the
-        # pass-1 blocks (shared weights) when this stage runs pass 2 (all passes, or G2; not G1). Their window lives
-        # in a ring past each cache slot's pass-1 positions, so the KVPE cache holds kv_cache_seq_len positions per
-        # slot; allocate it (and the index cache) with that (pass2_kv_cache_seq_len).
-        self._model_config = model_config
-        self._pass2_layers = stage_pass2_layers(config, first_layer_idx, num_layers, self._loop_passes)
-        assert not self._pass2_layers or is_chunked, "loop pass 2 runs chunked over a max_seq_len cache"
-        self.kv_cache_seq_len = stage_kv_cache_seq_len(
-            config, first_layer_idx, num_layers, self._loop_passes, max_seq_len, seq_len
-        )
+        # KVPE positions per cache slot as the blocks address it: max_seq_len, unless a model variant's slots hold
+        # more (GLM-5.4's loop pass-2 stages keep a window ring past the pass-1 positions).
+        self.kv_cache_seq_len = max_seq_len if kv_cache_seq_len is None else kv_cache_seq_len
 
         # --- Transformer layers ---
         # layer_idx is the GLOBAL index (drives weight cache keys + dense/MoE selection);
@@ -367,29 +320,9 @@ class TtPrefillTransformer(LightweightModule):
                 llama4_scale_cache=self._llama4_scale_cache,
                 use_fused_rmsnorm=use_fused_rmsnorm,
                 forward_chunks=forward_chunks,
-                loop_pass2=layer_idx in self._pass2_layers,
+                mla_cls=self._layer_mla_cls(layer_idx),
             )
             self.layers.append(layer)
-
-        # GLM-5.4 loop: the order the blocks run in, and one damp gate per loop pass (see _build_schedule).
-        self.steps, self.loop_gates = self._build_schedule(config, state_dict, num_links, tp_topology, tp_axis)
-        self._num_model_layers = config.num_hidden_layers
-        self._loop_count = loop_count(config)
-        # The loop's pass-1 top-k sets (A5), one persistent set per full loop layer in layer order, numbered by the
-        # model's own indexer map (pass1_index_set). Pass 1 fills them as each full layer makes its top-k (its output
-        # can alias scratch the next full layer reuses); pass 2 injects them into every layer of that reuse group;
-        # the loop handoff sends them G1 -> G2 (tt.loop_handoff), so G2 receives straight into them.
-        self.loop_index_sets = []
-        if self.loop_gates:
-            mla = self.layers[max(config.loop_first_layer, first_layer_idx) - first_layer_idx].mla
-            num_sets = pass1_index_set(model_config, config.loop_last_layer) + 1
-            spec = ttnn.TensorSpec(
-                shape=ttnn.Shape(list(mla.indexer_indices_shape())),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                buffer_type=ttnn.BufferType.DRAM,
-            )
-            self.loop_index_sets = [ttnn.allocate_tensor_on_device(spec, mesh_device) for _ in range(num_sets)]
 
         build_tail = mtp_predictor is not None and is_last_rank and not kv_only_last_layer
         self.norm = (
@@ -444,7 +377,6 @@ class TtPrefillTransformer(LightweightModule):
         self._has_indexer = resolve_has_indexer(config)
         self.indexed_rope = (
             self.rope_setup.get_rope_tensors_indexed(
-                # Positions only: pass 2's window ring past them is written from already-rotated KV.
                 cache_seq_len_global=max_seq_len if max_seq_len is not None else seq_len,
                 chunk_size_global=seq_len,
                 tail_slack=is_chunked,
@@ -463,6 +395,7 @@ class TtPrefillTransformer(LightweightModule):
         self.tp_factor = mesh_device.shape[tp_axis]
         self.emb_dim_per_chip = config.hidden_size // self.tp_factor
         self.num_links = num_links
+        self.tp_topology = tp_topology
         self.sp_topology = sp_topology
 
         self.mtp_predictor = mtp_predictor
@@ -502,7 +435,7 @@ class TtPrefillTransformer(LightweightModule):
             mtp_rows = getattr(mtp_predictor.module.layer.mla, "max_seq_len", None)
             assert not is_chunked or mtp_rows in (None, self.kv_cache_seq_len), (
                 f"the MTP block addresses {mtp_rows} positions per KVPE slot but the stage's slots hold "
-                f"{self.kv_cache_seq_len}; build the predictor with max_seq_len=stage_kv_cache_seq_len(...)"
+                f"{self.kv_cache_seq_len}; build the predictor with max_seq_len={self.kv_cache_seq_len}"
             )
             mtp_stride = getattr(mtp_predictor.module.layer.mla, "layer_num", None)
             assert mtp_stride in (None, self.num_kvpe_cache_layers), (
@@ -519,71 +452,6 @@ class TtPrefillTransformer(LightweightModule):
         )
 
         logger.info(f"TtPrefillTransformer construction complete ({num_layers} layers)")
-
-    def _build_schedule(self, config, state_dict: dict, num_links: int, tp_topology, tp_axis: int):
-        """(steps, gates): the blocks' execution order as ``LoopStep``s and the damp gates, ``{loop pass: gate}``.
-
-        Without loop fields in ``config`` every block runs once, in order. With them (GLM-5.4: layers
-        loop_first_layer..loop_last_layer run loop_count times with shared weights), the order is the reference
-        ``loop_schedule`` restricted to this instance's layers and loop passes: prelude, then per loop pass the
-        loop's blocks (the same TtPrefillBlock objects every pass) and that pass's gate, then coda. Gate k reads the
-        pass input x_{k-1} and the pass output h_k (A1c); its weights are ``state_dict["loop_gates"][k - 1]``
-        (``synthetic_gates`` form), always host tensors.
-
-        An instance holds the whole loop or none of it, and runs a contiguous run of its passes (``loop_passes``):
-        a pipeline stage holds whole loop passes (GLM-5.4: G1 pass 1, G2 pass 2). Prelude layers need pass 1 to
-        follow on the same instance, coda layers the last pass to precede them.
-        """
-        first, end = self.first_layer_idx, self.first_layer_idx + self.num_layers
-        plain = [LoopStep("layer", 0, i) for i in range(first, end)]
-        count = loop_count(config)
-        holds_loop = count > 0 and not (config.loop_last_layer < first or config.loop_first_layer >= end)
-        if not holds_loop:
-            if self._loop_passes:
-                raise ValueError(f"layers {first}..{end - 1} hold no loop layer to run passes {self._loop_passes} of")
-            return plain, {}
-        loop_first, loop_last = config.loop_first_layer, config.loop_last_layer
-        if not (first <= loop_first and loop_last < end):
-            raise NotImplementedError(
-                f"layers {first}..{end - 1} hold part of the loop {loop_first}..{loop_last}; an instance runs the "
-                "whole loop or none of it"
-            )
-        passes = tuple(range(1, count + 1)) if self._loop_passes is None else self._loop_passes
-        if not passes or list(passes) != list(range(passes[0], passes[0] + len(passes))) or passes[-1] > count:
-            raise ValueError(f"loop passes {passes} are not a contiguous run of 1..{count}")
-        if first < loop_first and passes[0] != 1:
-            raise ValueError(f"prelude layers {first}..{loop_first - 1} must precede loop pass 1, not {passes}")
-        if end - 1 > loop_last and passes[-1] != count:
-            raise ValueError(f"coda layers {loop_last + 1}..{end - 1} must follow loop pass {count}, not {passes}")
-        if self.kv_only_last_layer and loop_last == end - 1:
-            raise ValueError("a kv-only last layer cannot be a loop layer: its pass-1 output feeds pass 2")
-        gate_weights = state_dict.get("loop_gates")
-        if gate_weights is None or len(gate_weights) != count:
-            raise ValueError(
-                f"the loop runs {count} passes, so state_dict['loop_gates'] needs {count} gate weight "
-                f"dicts, got {None if gate_weights is None else len(gate_weights)}"
-            )
-        steps = [
-            s
-            for s in loop_schedule(config.num_hidden_layers, loop_first, loop_last, count)
-            if (s.loop_pass in passes if s.loop_pass else first <= s.layer < end)
-        ]
-        gates = {
-            k: TtDampGate(
-                self.mesh_device,
-                gate_weights[k - 1],
-                eps=config.rms_norm_eps,
-                tp_axis=tp_axis,
-                num_links=num_links,
-                topology=tp_topology,
-            )
-            for k in passes
-        }
-        logger.info(
-            f"GLM-5.4 loop: layers {loop_first}..{loop_last} x{count}, this instance runs passes {passes}, "
-            f"gate widths {[g.width for g in gates.values()]}"
-        )
-        return steps, gates
 
     def set_trace_controller(self, controller):
         """Attach (or clear with None) a SubDeviceTraceController on every layer's MoE, so a ttnn
@@ -634,49 +502,14 @@ class TtPrefillTransformer(LightweightModule):
         return host
 
     @property
-    def num_layer_passes(self) -> int:
-        """Block runs per forward, one layer ack each: num_layers, plus a loop's later passes."""
-        return sum(1 for s in self.steps if s.kind == "layer")
-
-    @property
-    def receives_loop_handoff(self) -> bool:
-        """A stage running the loop only in passes >= 2 (GLM-5.4 G2): its loop layers read pass 1's KV (a copy in
-        this stage's cache) at pass 1's top-k, both sent by the previous pass's stage (tt/loop_handoff.py)."""
-        return bool(self.loop_gates) and runs_only_later_loop_passes(self._loop_passes)
-
-    @property
-    def sends_loop_handoff(self) -> bool:
-        """A stage whose last loop pass is not the loop's last (GLM-5.4 G1): the next pass runs downstream."""
-        return bool(self.loop_gates) and max(self.loop_gates) < self._loop_count
-
-    @property
     def receives_indexer_indices(self) -> bool:
-        # A loop pass-2 stage receives its top-k in the loop handoff, not as one inherited set.
-        return (
-            self.indexer_types is not None
-            and self.indexer_types[self.first_layer_idx] == "shared"
-            and not self.receives_loop_handoff
-        )
-
-    def _pass2_presends_next(self, k: int) -> bool:
-        """Whether loop pass-2 step ``k`` pre-sends for the next step: that step is this instance's pass-2 run of the
-        next layer and reuses the same pass-1 top-k set (A5), so it pushes the same rows (ttMLA._two_bank_attn)."""
-        step = self.steps[k]
-        nxt = self.steps[k + 1] if k + 1 < len(self.steps) else None
-        return (
-            nxt is not None
-            and nxt.kind == "layer"
-            and nxt.loop_pass == step.loop_pass
-            and nxt.layer == step.layer + 1
-            and pass1_index_set(self._model_config, nxt.layer) == pass1_index_set(self._model_config, step.layer)
-        )
+        return self.indexer_types is not None and self.indexer_types[self.first_layer_idx] == "shared"
 
     @property
     def forwards_indexer_indices(self) -> bool:
         next_idx = self.first_layer_idx + self.num_layers
         return (
             not self.is_last_rank
-            and not self.sends_loop_handoff
             and self.indexer_types is not None
             and next_idx < len(self.indexer_types)
             and self.indexer_types[next_idx] == "shared"
@@ -718,6 +551,60 @@ class TtPrefillTransformer(LightweightModule):
         if n == 1:
             return [packed]
         return [ttnn.slice(packed, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, packed.shape[-1])) for k in range(n)]
+
+    def _layer_mla_cls(self, layer_idx: int) -> type:
+        """The MLA class of global layer ``layer_idx``'s block: ttMLA, unless a model variant's layer adds a mode."""
+        return ttMLA
+
+    def _run_layers(
+        self, h, rope_tensors, kvpe_cache, *, seed_indexer_indices, intermediates, read_profiler, **block_kwargs
+    ):
+        """Run this instance's blocks on ``h``, each once, in order. ``block_kwargs`` are the per-chunk arguments
+        every block call takes (TtPrefillBlock.forward); ``intermediates`` (None: off) collects each block's output.
+        Returns (h, the last full layer's top-k indices or None); h is None when a kv-only last layer ended the
+        stack. A model variant with another block order overrides this (GLM-5.4's loop)."""
+        # GLM-5.3 reuse: hold the most recent "full" layer's top-k indices and inject them into the
+        # following "shared" layers. reuse=False (no indexer_types) leaves the call + 2-tuple return
+        # exactly as before.
+        reuse = self.indexer_types is not None
+        if reuse:
+            assert self.indexer_types[self.first_layer_idx] == "full" or seed_indexer_indices is not None, (
+                f"first layer {self.first_layer_idx} is '{self.indexer_types[self.first_layer_idx]}': "
+                "a stack starting on a shared layer needs seed_indexer_indices from the upstream rank"
+            )
+        indexer_indices = seed_indexer_indices if reuse else None
+        for i, layer in enumerate(self.layers):
+            signpost(f"forward_layer_{i}_start")
+            mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
+            inject = indexer_indices if (reuse and mode == "shared") else None
+            ret = layer(
+                h,
+                rope_tensors,
+                kvpe_cache,
+                cache_layer_idx=i,
+                indexer_indices=inject,
+                return_indexer_indices=reuse,
+                **block_kwargs,
+            )
+            if reuse:
+                h, _, new_idx = ret
+                if mode == "full":
+                    # Keep the full layer's indices alive through every shared consumer. TP sequence
+                    # shards own their top-k allocation; reference replacement releases it when no
+                    # consumer holds it. Gathered outputs can alias persistent scratch, so do not
+                    # explicitly deallocate the old tensor (it may back new_idx as well).
+                    indexer_indices = new_idx
+            else:
+                h, _ = ret
+            signpost(f"forward_layer_{i}_end")
+            if self.kv_only_last_layer and i == len(self.layers) - 1:
+                return None, None
+            if intermediates is not None:
+                ttnn.synchronize_device(self.mesh_device)
+                intermediates[f"layer_{i}"] = self._to_host(h)
+            if read_profiler:
+                ttnn.ReadDeviceProfiler(self.mesh_device)
+        return h, indexer_indices
 
     def forward(
         self,
@@ -875,116 +762,31 @@ class TtPrefillTransformer(LightweightModule):
         else:
             h = token_ids
 
-        # GLM-5.3 reuse: hold the most recent "full" layer's top-k indices and inject them into the
-        # following "shared" layers. reuse=False (no indexer_types) leaves the call + 2-tuple return
-        # exactly as before.
-        reuse = self.indexer_types is not None
-        if reuse:
-            assert (
-                self.indexer_types[self.first_layer_idx] == "full"
-                or seed_indexer_indices is not None
-                or self.receives_loop_handoff  # its loop layers take the received sets (self.loop_index_sets)
-            ), (
-                f"first layer {self.first_layer_idx} is '{self.indexer_types[self.first_layer_idx]}': "
-                "a stack starting on a shared layer needs seed_indexer_indices from the upstream rank"
-            )
-        indexer_indices = seed_indexer_indices if reuse else None
         self.last_indexer_indices = None
-        # GLM-5.4 loop: the input of the loop pass in flight (x_{k-1}), held for that pass's gate.
-        pass_input = None
-        for k, step in enumerate(self.steps):
-            if step.kind == "gate":
-                name = f"gate{step.loop_pass}"
-                signpost(f"forward_{name}_start")
-                h = self.loop_gates[step.loop_pass](pass_input, h)
-                pass_input = None
-                signpost(f"forward_{name}_end")
-                if return_intermediates:
-                    ttnn.synchronize_device(self.mesh_device)
-                    intermediates[name] = self._to_host(h)
-                continue
-            i = step.layer - self.first_layer_idx
-            layer = self.layers[i]
-            if step.loop_pass and pass_input is None:  # first block of a loop pass
-                pass_input = h
-            # A later loop pass reruns the pass-1 block (shared weights) and names its output by pass.
-            name = f"layer_{i}" if step.loop_pass <= 1 else f"layer_{i}.pass{step.loop_pass}"
-            signpost(f"forward_{name}_start")
-            if step.loop_pass >= 2:
-                # Loop pass 2 (A2-A6): two-bank attention at the pass-1 group's top-k; no indexer, no pass-1 writes.
-                h, _ = layer(
-                    h,
-                    rope_tensors,
-                    kvpe_cache,
-                    cache_layer_idx=i,
-                    return_intermediates=return_intermediates,
-                    on_layer_hidden=on_layer_hidden,
-                    actual_start=actual_start,
-                    actual_end=actual_end,
-                    cache_user_id=cache_user_id,
-                    actual_isl=actual_isl,
-                    padding_side=self.padding_side,
-                    indexer_indices=self.loop_index_sets[pass1_index_set(self._model_config, step.layer)],
-                    metadata=metadata,
-                    loop_pass2=True,
-                    d2h_service=d2h_service,
-                    metadata_msg=metadata_msg,
-                    on_layer_complete=on_layer_complete,
-                    # A later loop pass acks under its own id, never under the pass-1 layer's (pass_schedule).
-                    ack_layer_idx=loop_ack_id(step.layer, step.loop_pass, self._num_model_layers),
-                    next_step=PushStep(layer_offset=1) if self._pass2_presends_next(k) else None,
-                )
-                signpost(f"forward_{name}_end")
-                if return_intermediates:
-                    ttnn.synchronize_device(self.mesh_device)
-                    intermediates[name] = self._to_host(h)
-                if read_profiler:
-                    ttnn.ReadDeviceProfiler(self.mesh_device)
-                continue
-            mode = self.indexer_types[step.layer] if reuse else "full"
-            inject = indexer_indices if (reuse and mode == "shared") else None
-            ret = layer(
-                h,
-                rope_tensors,
-                kvpe_cache,
-                cache_layer_idx=i,
-                return_intermediates=return_intermediates,
-                d2h_service=d2h_service,
-                metadata_msg=metadata_msg,
-                on_layer_complete=on_layer_complete,
-                on_layer_hidden=on_layer_hidden,
-                actual_start=actual_start,
-                actual_end=actual_end,
-                cache_user_id=cache_user_id,
-                actual_isl=actual_isl,
-                padding_side=self.padding_side,
-                indexer_indices=inject,
-                return_indexer_indices=reuse,
-                index_kv_cache=index_kv_cache,
-                metadata=metadata,
-            )
-            if reuse:
-                h, _, new_idx = ret
-                if mode == "full" and step.loop_pass == 1:
-                    ttnn.copy(new_idx, self.loop_index_sets[pass1_index_set(self._model_config, step.layer)])
-                if mode == "full":
-                    # Keep the full layer's indices alive through every shared consumer. TP sequence
-                    # shards own their top-k allocation; reference replacement releases it when no
-                    # consumer holds it. Gathered outputs can alias persistent scratch, so do not
-                    # explicitly deallocate the old tensor (it may back new_idx as well).
-                    indexer_indices = new_idx
-            else:
-                h, _ = ret
-            signpost(f"forward_{name}_end")
-            if self.kv_only_last_layer and i == len(self.layers) - 1:
-                # Last layer was kv-only: KV cache filled, migration callback fired, no hidden state
-                # produced. Nothing more to run or snapshot; the populated cache is the output.
-                return intermediates
-            if return_intermediates:
-                ttnn.synchronize_device(self.mesh_device)
-                intermediates[name] = self._to_host(h)
-            if read_profiler:
-                ttnn.ReadDeviceProfiler(self.mesh_device)
+        h, indexer_indices = self._run_layers(
+            h,
+            rope_tensors,
+            kvpe_cache,
+            seed_indexer_indices=seed_indexer_indices,
+            intermediates=intermediates,
+            read_profiler=read_profiler,
+            return_intermediates=return_intermediates,
+            d2h_service=d2h_service,
+            metadata_msg=metadata_msg,
+            on_layer_complete=on_layer_complete,
+            on_layer_hidden=on_layer_hidden,
+            actual_start=actual_start,
+            actual_end=actual_end,
+            cache_user_id=cache_user_id,
+            actual_isl=actual_isl,
+            padding_side=self.padding_side,
+            index_kv_cache=index_kv_cache,
+            metadata=metadata,
+        )
+        if h is None:
+            # Last layer was kv-only: KV cache filled, migration callback fired, no hidden state
+            # produced. Nothing more to run or snapshot; the populated cache is the output.
+            return intermediates
         if self.forwards_indexer_indices:
             self.last_indexer_indices = indexer_indices
         # Drop the held reference. Python reference counting releases owned top-k allocations after
@@ -1105,7 +907,6 @@ class TtPrefillTransformer(LightweightModule):
         (empty ones in the scratch slot).
         """
         assert self.is_chunked, "a packed forward is chunked prefill; build with is_chunked=True"
-        assert not self.loop_gates, "a packed forward does not run the GLM-5.4 loop; use forward() per chunk"
         n = len(metadata) if metadata is not None else len(chunks)
         assert n == self.forward_chunks, f"{n} chunks for a model built for {self.forward_chunks}"
         assert (mtp_unions is not None) == (

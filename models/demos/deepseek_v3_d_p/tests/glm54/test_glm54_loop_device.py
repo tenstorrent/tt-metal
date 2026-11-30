@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """GLM-5.4 loop schedule and damp gates on device: the tier-1 reduced stack (tests/glm54_weights.py) as one
-TtPrefillTransformer on the 8x4 mesh, running
+TtGlm54Transformer on the 8x4 mesh, running
 
     L0 prelude | L1 L2 (pass 1) | gate 1 | L1 L2 again, the same blocks (pass 2) | gate 2 | L3 coda
 
@@ -61,7 +61,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
+from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 
@@ -208,7 +208,7 @@ def _build(mesh_device, device_params, num_links, config, weights, num_slots: in
     """The stack and its caches: num_slots user slots of max_seq pass-1 positions (the cache adds the window ring)."""
     sp_axis, tp_axis = 0, 1
     n = config.num_hidden_layers
-    transformer = TtPrefillTransformer(
+    transformer = TtGlm54Transformer(
         mesh_device=mesh_device,
         config=config,
         model_cfg=GLM54ReducedConfig,

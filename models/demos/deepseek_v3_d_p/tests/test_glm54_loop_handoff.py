@@ -180,7 +180,7 @@ def test_glm54_loop_handoff(mesh_device, traced):
         index_shape=(1, 1, CHUNK // (half * cols), TOP_K),
         num_index_sets=INDEX_SETS,
     )
-    # G1's model sets (TtPrefillTransformer.loop_index_sets), which its pass 1 fills and the sender sends.
+    # G1's model sets (TtGlm54Transformer.loop_index_sets), which its pass 1 fills and the sender sends.
     model_sets = [
         ttnn.allocate_tensor_on_device(
             ttnn.TensorSpec(

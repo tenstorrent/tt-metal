@@ -5,7 +5,7 @@
 loop schedule) plus a looped stack built on the GLM-5.3 reference. Assumptions A1-A9: ``glm_5_4_config``.
 
 The schedule (``schedule``) is torch-free and imported eagerly; the ops and the stack load on first use, so device
-code that imports only the schedule (TtPrefillTransformer) does not import the CPU reference stack.
+code that imports only the schedule (TtGlm54Transformer) does not import the CPU reference stack.
 """
 
 import importlib

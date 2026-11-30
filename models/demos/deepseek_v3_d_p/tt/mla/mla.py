@@ -5,7 +5,7 @@ import contextlib
 import math
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from loguru import logger
@@ -28,7 +28,6 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import (
     SparseKvPushPart,
     sparse_kv_push_supported,
 )
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import ring_rows, window_kv_format
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, resolve_per_axis_topology
@@ -454,12 +453,7 @@ class ttMLA:
         sparse_mla_overlap_profile: Optional[str] = None,
         tp_shard_kv: Optional[bool] = None,
         use_fused_rmsnorm: bool = False,
-        loop_pass2: bool = False,
     ):
-        # loop_pass2: a GLM-5.4 loop layer that runs loop pass 2 (forward(loop_pass2=True), A2-A6): two-bank attention
-        # over the pass-1 KVPE in `kvpe_cache` at the injected pass-1 top-k plus this pass's own KVPE in a
-        # config.loop_window_size window, kept in a ring past each slot's pass-1 rows (two_bank.py). `seq_len` is then
-        # the cache capacity, pass-1 positions plus ring_rows(active_seq_len). Needs the sparse KV push.
         # DSA indexer weights (v3.2 / GLM): extract NON-mutating, so the caller's state_dict survives
         # repeated construction / cache build+load (the old pop() emptied it on the first pass). Dense
         # v3.1 has none. Sparse capability is resolved below via resolve_has_indexer (config DSA fields /
@@ -951,61 +945,10 @@ class ttMLA:
         # Bind the attention core once, by config. Sparse ALWAYS uses the block-cyclic
         # _sparse_chunked_attn (single-shot = one full-seq chunk); dense splits by chunking. forward()
         # then calls self._attention(...) with no mode ladder: the decision is made here, not per call.
-        self._two_bank = self._build_two_bank_index() if loop_pass2 else None
         if self._has_indexer:
             self._attention = self._sparse_chunked_attn
         else:
             self._attention = self._dense_chunked_attn if self.is_chunked else self._dense_single_attn
-
-    def _build_two_bank_index(self):
-        """Pass 2's index math (two_bank.py), shared with the mesh's other pass-2 layers, and its ring placement."""
-        if not (self._has_indexer and self.is_chunked and not self.kv_only):
-            raise ValueError(f"loop pass-2 layer {self.layer_idx} must be a chunked, non-kv-only sparse layer")
-        if self._push is None:
-            raise ValueError(
-                "loop pass 2 needs the sparse KV push (its keys reach attention through it); this mesh or cache does "
-                "not support it (sparse_kv_push_supported)"
-            )
-        window_format = window_kv_format(self.config)
-        if window_format != self.sparse_kv_cache_format:
-            raise ValueError(
-                f"the window lives in the KVPE cache: window format {window_format} must equal the cache format "
-                f"{self.sparse_kv_cache_format}"
-            )
-        ring_base = self.max_seq_len - ring_rows(self.active_seq_len)
-        if ring_base < self.active_seq_len:
-            raise ValueError(
-                f"a loop pass-2 layer's cache capacity seq_len={self.max_seq_len} must hold its pass-1 positions plus "
-                f"the window ring ({ring_rows(self.active_seq_len)} positions)"
-            )
-        _, _, query_rows, topk = self.indexer_indices_shape()
-        window = int(self.config.loop_window_size)
-        self._pass2_push_geometry = dict(
-            self._push_geometry, distinct_rows=query_rows * (window + topk)  # window ids beside the top-k
-        )
-        # Pass 2 runs no full layer, so the dense gather buffer is idle while it runs: its push output goes there when
-        # it fits (as GLM-5.3's shared layers do, _push_reuses_dense), else to a buffer of its own. Safe because the
-        # layers use the buffer serially (pass 1 is done before pass 2 writes it) and _two_bank_attn calls
-        # self._push.invalidate() whenever it builds an index list, which the loop's first pass-2 layer always does
-        # (start_chunk drops the held one): that drops any pre-send record a pass-1 layer left for a buffer pass 2 is
-        # about to overwrite.
-        dense = self._sparse_kv_gather_buffer
-        self._pass2_push_reuses_dense = (
-            self._push.buffer_spec(dense, **self._pass2_push_geometry).shape[2] <= dense.shape[2]
-        )
-        # Pass 2's push plan splits its rows at the ring: bank A (the slot's pass-1 rows, all written before pass 2
-        # runs: by pass 1 on one rank, by the handoff on G2) is the prefix a pre-send may push one layer early; the
-        # window ring rows, which this chunk's pass-2 layers write themselves, are the rest.
-        self._pass2_prefix_rows = ring_base
-        return self.tt_ccl.get_two_bank_index(
-            ring_base=ring_base,
-            window=window,
-            chunk_global=self.active_seq_len,
-            query_rows=query_rows,
-            topk=topk,
-            sp_axis=self.sp_axis,
-            tp_sequence_sharded=self._needs_head_to_seq_reshard,
-        )
 
     def release_sparse_mla_overlap_manager(self) -> None:
         """Forward shared sparse-MLA overlap teardown to the model-wide TT_CCL owner."""
@@ -2235,11 +2178,11 @@ class ttMLA:
         force_kv_only: bool = False,
         next_step: "PushStep | str | None" = SAME_CHUNK_NEXT_LAYER,
         push_new_indices: Optional[bool] = None,
-        loop_pass2: bool = False,
+        attention: Optional[Callable] = None,
     ) -> "ttnn.Tensor | tuple[ttnn.Tensor, Optional[dict]]":
-        # loop_pass2: run GLM-5.4 loop pass 2 (layer built with loop_pass2=True): attention over the pass-1 KVPE at the
-        # injected pass-1 top-k (indexer_indices, required) plus the window of this pass's own KVPE, which goes to the
-        # slot's window ring, never to its pass-1 rows.
+        # attention: an attention core to run instead of the one bound at construction (self._attention), with the
+        # same keyword arguments: a model variant's own mode of this layer (GLM-5.4's loop pass 2,
+        # TtGlm54LoopMLA.pass2_attention). None: the bound core.
         # next_step: the attention step after this one, whose prefix rows this step pushes beside its attention when
         # that step is a pushed (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step on
         # this chunk. A packed forward passes its next step (PushStep), or None for no pre-send.
@@ -2401,9 +2344,8 @@ class ttMLA:
                 selection_state=selection_state,
                 **attention_kwargs,
             )
-        elif loop_pass2:
-            assert self._two_bank is not None, f"layer {self.layer_idx} was not built for loop pass 2 (loop_pass2=True)"
-            attn_out = self._two_bank_attn(**attention_kwargs)
+        elif attention is not None:
+            attn_out = attention(**attention_kwargs)
         else:
             attn_out = self._attention(**attention_kwargs)
 
@@ -2620,149 +2562,6 @@ class ttMLA:
             compact=True,
         )
 
-    def _two_bank_attn(
-        self,
-        *,
-        tt_q,
-        tt_kvpe,
-        indices,
-        kvpe_cache,
-        kv_actual_isl,
-        cache_layer_idx,
-        cache_user_id,
-        seq_len_local,
-        actual_end=None,
-        metadata=None,
-        injected=False,
-        next_step=None,
-        **_,
-    ):
-        """Loop pass-2 attention (A2-A6, two_bank.py): this chunk's KV goes to the slot's window ring (two writes), then
-        one sparse KV push of [window ring ids | injected pass-1 top-k] and one sparse_sdpa over the pushed rows.
-        next_step == PushStep(layer_offset=1) (the caller's word that the next layer runs pass 2 on this chunk with the
-        same top-k set): beside this attention, pre-send that layer's bank-A rows into the other push buffer
-        (_pass2_presend); a layer whose rows were pre-sent pushes only its ring rows. Any other next_step, the default
-        SAME_CHUNK_NEXT_LAYER included, pre-sends nothing: ttMLA cannot tell whether the next layer shares its set.
-        The slot's pass-1 rows are read, never written. One path, trace-safe: the ring writes, the index list, the push
-        slot and the plan's chunk start read the chunk's metadata on device (an eager call uploads it)."""
-        if not injected:
-            raise ValueError("loop pass 2 runs no indexer: inject the pass-1 group's top-k (indexer_indices)")
-        expected_shape = self.indexer_indices_shape()
-        if tuple(indices.shape) != expected_shape:
-            raise ValueError(f"pass-2 attention needs this chip's top-k {expected_shape}, got {tuple(indices.shape)}")
-        index = self._two_bank
-        # One path: an eager call builds the chunk's metadata triple and takes the trace-safe branch too.
-        host_metadata = metadata is None
-        if host_metadata:
-            start = kv_actual_isl or 0
-            end = start + seq_len_local * self.sp_factor if actual_end is None else actual_end
-            metadata = [
-                ttnn.from_torch(
-                    torch.tensor([[[[value]]]], dtype=torch.int32),
-                    device=self.mesh_device,
-                    dtype=ttnn.uint32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-                )
-                for value in (cache_user_id, start, end)
-            ]
-        for write in index.ring_write_metadata(metadata):
-            self._update_kv_cache(
-                kvpe_cache,
-                tt_kvpe,
-                cache_user_id=cache_user_id,
-                cache_layer_idx=cache_layer_idx,
-                kv_actual_isl=None,
-                metadata=write,
-                tp_axis=self.tp_shard_kv_axis,
-            )
-        for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
-            ttnn.deallocate(value)
-
-        # The window part of the index list depends only on the chunk, the joint list and its push plan only on the
-        # chunk and the pass-1 top-k set. The loop's first layer starts the chunk (dropping the held joint list); a
-        # layer whose top-k set has no held joint list builds it (and drops the planner's cached plan and any pass-1
-        # pre-send record); the set's other layers reuse both (the plan through the planner's address-keyed cache).
-        if self.layer_idx == self.config.loop_first_layer:
-            index.start_chunk(metadata[1], metadata[2])
-        joint, built = index.joint_for(indices)
-        if built:
-            self._push.invalidate()
-        # The split is a constant row, so one plan serves every chunk's replay; the joint list's contents change per
-        # chunk but start_chunk rebuilds it, and a rebuild invalidates the plan.
-        plan = self._sparse_push_plan(joint, self._pass2_prefix_rows, None)
-        # The previous layer pre-sent this layer's bank-A rows into a buffer iff it recorded this very plan (same set).
-        entry = self._push.prefetched.pop(self.layer_idx, None)
-        prefetched = entry is not None and entry[0] is plan
-        parity = entry[1] if prefetched else None
-        part = SparseKvPushPart.REST if prefetched else SparseKvPushPart.ALL
-        cache_batch_idx = self._cache_batch_idx(cache_user_id, cache_layer_idx)
-        storage = kvpe_cache.storage
-        self._push.pushes[part.name] += 1
-        compact = ttnn.experimental.sparse_kv_push(
-            storage,
-            output_tensor=self._pass2_push_output(parity),
-            table=plan.table,
-            stripe_chunk=plan.stripe_chunk,
-            max_rows=plan.max_rows,
-            part=part,
-            num_links=self.ccl_num_links,
-            sp_axis=self.sp_axis,
-            **self._sparse_push_slot_kwargs(storage, cache_batch_idx, metadata),
-            ready_semaphore=self._push.ready_semaphore,
-            done_semaphore=self._push.done_semaphore,
-        )
-        out = self._finish_sparse_chunked_attn(
-            tt_q=tt_q,
-            kvpe_dev=MlaKvCache(format=kvpe_cache.format, storage=compact, geometry=kvpe_cache.geometry),
-            indices=plan.compact_indices,
-            kvpe_cache=kvpe_cache,
-            seq_len_local=seq_len_local,
-            compact=True,
-            prefetch=self._pass2_presend(
-                next_step,
-                plan,
-                parity,
-                kvpe_cache=kvpe_cache,
-                cache_user_id=cache_user_id,
-                cache_layer_idx=cache_layer_idx,
-                metadata=metadata,
-            ),
-        )
-        if host_metadata:
-            for t in metadata:
-                ttnn.deallocate(t)
-        return out
-
-    def _pass2_push_output(self, parity=None):
-        """Where pass 2's push writes its rows. Parity None: the idle dense gather buffer when it fits (see
-        _build_two_bank_index), else a buffer of its own. Parity "presend": the second buffer, which a layer's pre-send
-        fills while that layer reads the first (consecutive layers of a top-k set alternate the two)."""
-        dense = self._sparse_kv_gather_buffer
-        if parity is None and self._pass2_push_reuses_dense:
-            return dense
-        key = "loop_pass2" if parity is None else "loop_pass2_presend"
-        return self._push.push_buffer(key, dense, **self._pass2_push_geometry)
-
-    def _pass2_presend(self, next_step, plan, parity, *, kvpe_cache, cache_user_id, cache_layer_idx, metadata):
-        """The pre-send for the next pass-2 layer when the caller says it runs on this chunk with this layer's top-k set
-        (next_step == PushStep(layer_offset=1), indices None): a push of its bank-A rows (``plan``'s prefix, so the same
-        plan it builds) from its own cache slot into the buffer this layer does not read, on the push sub-device beside
-        this attention, recorded in the planner's ``prefetched``. None when there is nothing to pre-send for."""
-        explicit = isinstance(next_step, PushStep) and next_step.layer_offset == 1 and next_step.indices is None
-        if not explicit or self._push_prefetch_grids is None or not self._push.presend:
-            return None
-        target_layer_idx = cache_layer_idx + 1
-        if self.layer_num is None or target_layer_idx >= self.layer_num:
-            return None
-        other = "presend" if parity is None else None
-        self._push.prefetched[self.layer_idx + 1] = (plan, other)
-        storage = kvpe_cache.storage
-        output = self._pass2_push_output(other)
-        slot = self._sparse_push_slot_kwargs(storage, self._cache_batch_idx(cache_user_id, target_layer_idx), metadata)
-        return self._prefix_push(storage, output, plan, slot)
-
     def _sparse_push_slot_kwargs(self, storage, cache_batch_idx, metadata):
         """Cache slot of a push. On the metadata path it is recomposed on device from the user id tensor, so a captured
         replay pushes the live slot rather than the captured one."""
@@ -2870,7 +2669,7 @@ class ttMLA:
         return self._prefix_push(storage, output, plan, slot)
 
     def _prefix_push(self, storage, output, plan, slot):
-        """A pre-send (pass 1's _presend, pass 2's _pass2_presend): the PREFIX push of ``plan`` from ``storage``'s slot
+        """A pre-send (_presend, or a model variant's own): the PREFIX push of ``plan`` from ``storage``'s slot
         ``slot`` into ``output`` on the push sub-device, as a callable for _beside_prefetch; counted when enqueued."""
         self._push.pushes[SparseKvPushPart.PREFIX.name] += 1
         _, push_grid = self._push_prefetch_grids
