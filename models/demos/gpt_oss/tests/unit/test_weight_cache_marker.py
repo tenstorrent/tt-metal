@@ -7,6 +7,7 @@ say) makes the next build load the HF weights, while builds that read none of th
 GPTQ dense weights are read by every build (prefill and decode)."""
 
 import json
+import os
 import types
 
 import pytest
@@ -33,6 +34,7 @@ def _args(tmp_path, routed=False, n_layers=24):
     ):
         setattr(a, name, getattr(ModelArgs, name))
     a._settings = ModelArgs._settings
+    a._built_with = ModelArgs._built_with
     a._routed_decode_bf8_layers = ModelArgs._routed_decode_bf8_layers
     # Every layer's dense MoE weight files are checked in test_weight_cache_dense_moe.py; here they count as present.
     a._dense_moe_weights_cached = lambda cache_path: True
@@ -206,3 +208,71 @@ def test_marker_before_per_expert_entry(tmp_path, monkeypatch):
     meta["routed_prefill_settings"] = {PREFILL_GPTQ: "1"}
     marker.write_text(json.dumps(meta))
     assert _args(tmp_path, routed="1:gptq2").weight_cache_is_complete("bf8", fused_decode=True)
+
+
+def _release(monkeypatch, on):
+    """The weight settings of a gpt-oss-20b release build (models/demos/gpt_oss/__init__.py) or a
+    GPT_OSS_RELEASE_DEFAULTS=0 one (none set)."""
+    for k, v in ((DENSE, "hf://o/r@rev1/dense.pt"), (ROUND_DIR, "hf://o/r@rev1/experts"), (PREFILL_GPTQ, "1")):
+        if on:
+            monkeypatch.setenv(k, v)
+        else:
+            monkeypatch.delenv(k, raising=False)
+
+
+def test_release_and_legacy_builds_share_a_cache(tmp_path, monkeypatch):
+    """CI (models_e2e_tests.yaml, QuietBox 2) runs the release text demo, then DFlash with GPT_OSS_RELEASE_DEFAULTS=0, on
+    one cache: their settings name different files, so once each has been built neither loads the HF weights again."""
+    a = _args(tmp_path, routed=True)
+    a._routed_prefill_weights_version = lambda: "1:gptq" if os.environ.get(PREFILL_GPTQ) else "1"
+    _release(monkeypatch, True)
+    a.mark_weight_cache_complete("bf8", fused_decode=True)
+    _release(monkeypatch, False)
+    assert not a.weight_cache_is_complete("bf8", fused_decode=True)  # its files were never written: load once
+    a.mark_weight_cache_complete("bf8", fused_decode=True)
+    for on in (True, False, True):
+        _release(monkeypatch, on)
+        assert a.weight_cache_is_complete("bf8", fused_decode=True)
+        # fused builds alone do not write the conventional weights a non-fused build loads
+        assert not a.weight_cache_is_complete("bf8", fused_decode=False)
+    # A combination no build wrote still loads.
+    monkeypatch.setenv(ROUND_DIR, "hf://o/r@rev2/experts")
+    assert not a.weight_cache_is_complete("bf8", fused_decode=True)
+    # A non-fused build's record does not vouch for the fused streams of its settings.
+    monkeypatch.setenv(DENSE, "hf://o/r@rev2/dense.pt")
+    a.mark_weight_cache_complete("bf8", fused_decode=False)
+    assert a.weight_cache_is_complete("bf8", fused_decode=False)
+    assert not a.weight_cache_is_complete("bf8", fused_decode=True)
+
+
+def test_records_of_another_layer_count_are_dropped(tmp_path, monkeypatch):
+    monkeypatch.setenv(DENSE, "hf://o/r@rev1/dense.pt")
+    a = _args(tmp_path)
+    a.n_layers = 1  # a partial build: its files cover one layer
+    a.mark_weight_cache_complete("bf8")
+    monkeypatch.delenv(DENSE)
+    a.n_layers = 24
+    a.mark_weight_cache_complete("bf8")
+    monkeypatch.setenv(DENSE, "hf://o/r@rev1/dense.pt")
+    assert not a.weight_cache_is_complete("bf8")
+
+
+def test_read_only_and_old_markers(tmp_path, monkeypatch):
+    """A marker without complete_settings (an older build) is read from its top-level entries; a marker that cannot be
+    written (a read-only cache) is left as it is and still read."""
+    marker = tmp_path / ModelArgs.WEIGHT_CACHE_MARKER
+    a = _args(tmp_path)
+    old = {"format_version": ModelArgs.WEIGHT_CACHE_FORMAT_VERSION, "model_name": "gpt-oss-20b", "n_layers": 24}
+    marker.write_text(json.dumps(dict(old, dense_settings={DENSE: "hf://o/r@rev1/dense.pt"})))
+    monkeypatch.setenv(DENSE, "hf://o/r@rev1/dense.pt")
+    assert a.weight_cache_is_complete("bf8")
+    monkeypatch.delenv(DENSE)
+    assert not a.weight_cache_is_complete("bf8")
+    marker.chmod(0o444)
+    try:
+        before = marker.read_text()
+        a.mark_weight_cache_complete("bf8")  # logs a warning, writes nothing
+        assert marker.read_text() == before
+        assert not a.weight_cache_is_complete("bf8")
+    finally:
+        marker.chmod(0o644)

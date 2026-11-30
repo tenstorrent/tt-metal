@@ -137,7 +137,11 @@ class ModelArgs:
             self.model_name == "gpt-oss-20b" and determine_device_name(self.mesh_device) == "P150x4"
         )
         if self.warm_every_bucket:
-            self.capped_warmup_seq_len = 1 << (self.max_seq_len.bit_length() - 1)
+            # The bucket a max_seq_len prompt pads to (get_padded_prefill_len), which can exceed max_seq_len (32768 for
+            # 32000), at most the prefill chunk: a longer prompt is prefilled in chunks of that size.
+            self.capped_warmup_seq_len = min(
+                self.get_padded_prefill_len(self.max_seq_len), self.max_prefill_chunk_size
+            )
         else:
             self.capped_warmup_seq_len = 2048
         self.trace_prefill_supported_seq_lens = self.get_trace_prefill_supported_seq_lens()
@@ -409,6 +413,21 @@ class ModelArgs:
         (the raw GPT_OSS_DECODE_SPLIT_ROUND_DIR value, "" for the checkpoint values)."""
         return f"{self.DENSE_MOE_DECODE_WEIGHTS_VERSION}:{os.environ.get('GPT_OSS_DECODE_SPLIT_ROUND_DIR', '').strip()}"
 
+    @staticmethod
+    def _built_with(meta, **fields):
+        """Whether a completed build of this cache had every field (a settings group, with its weight version) at the
+        given value: the marker's top-level entries (the last build; a settings group an old marker lacks counts as
+        none set) or one of its complete_settings records (every build of this cache with its n_layers). Each setting
+        names the cache files it changes (the dense ones: weight_source.dense_rounded_tag; the decode expert streams:
+        "_g" + hash of the round dir; the routed prefill experts: "_tt" + hash), so the files of every recorded
+        combination are still on disk: CI alternates release and GPT_OSS_RELEASE_DEFAULTS=0 builds on one cache."""
+        if all(meta.get(k, {} if k.endswith("_settings") else None) == v for k, v in fields.items()):
+            return True
+        records = meta.get("complete_settings")
+        return isinstance(records, list) and any(
+            isinstance(r, dict) and all(k in r and r[k] == v for k, v in fields.items()) for r in records
+        )
+
     def weight_cache_is_complete(self, dtype, fused_decode=False, dense_moe=False):
         """True when the on-disk ttnn weight cache for this (model, dtype, mesh shape) was
         fully built by a previous run.
@@ -440,12 +459,14 @@ class ModelArgs:
             return False
         if meta.get("model_name") != self.model_name or meta.get("n_layers") != self.n_layers:
             return False
-        if meta.get("dense_settings", {}) != self._settings(self.DENSE_SETTING_VARS):
+        if not self._built_with(meta, dense_settings=self._settings(self.DENSE_SETTING_VARS)):
             # the dense weights' caches (prefill and decode) are named by their values: checkpoint or GPTQ-rounded
             return False
-        if fused_decode and meta.get("fused_decode_settings", {}) != self._settings(self.FUSED_DECODE_SETTING_VARS):
-            return False
-        if fused_decode and meta.get("fused_decode_weights") != self.FUSED_DECODE_WEIGHTS_VERSION:
+        if fused_decode and not self._built_with(
+            meta,
+            fused_decode_settings=self._settings(self.FUSED_DECODE_SETTING_VARS),
+            fused_decode_weights=self.FUSED_DECODE_WEIGHTS_VERSION,
+        ):
             return False
         if not fused_decode and not meta.get("conventional_weights", True):
             # Only fused (batch-1) builds wrote this cache: they read QKV, o_proj, the router and the LM head from
@@ -475,11 +496,11 @@ class ModelArgs:
             # weights so the build writes them.
             return False
         routed_version = self._routed_prefill_weights_version()
-        if routed_version and meta.get("routed_prefill_settings", {}) != self._settings(
-            self.ROUTED_PREFILL_SETTING_VARS
+        if routed_version and not self._built_with(
+            meta,
+            routed_prefill_settings=self._settings(self.ROUTED_PREFILL_SETTING_VARS),
+            routed_prefill_weights=routed_version,
         ):
-            return False
-        if routed_version and meta.get("routed_prefill_weights") != routed_version:
             # The routed prefill experts (experts/prefill_routed.py) cache their own weight layout; a cache built
             # without them must cold-load once so they get written.
             return False
@@ -576,6 +597,23 @@ class ModelArgs:
         same_files = previous.get("n_layers") == self.n_layers and previous.get("dense_settings", {}) == self._settings(
             self.DENSE_SETTING_VARS
         )
+
+        # This build's settings, added to those of the earlier builds of the same files (complete_settings; see
+        # _built_with). A build with another layer count wrote other files: its records are dropped.
+        record = {"dense_settings": self._settings(self.DENSE_SETTING_VARS)}
+        if fused_decode:
+            record["fused_decode_settings"] = self._settings(self.FUSED_DECODE_SETTING_VARS)
+            record["fused_decode_weights"] = self.FUSED_DECODE_WEIGHTS_VERSION
+        routed_version = self._routed_prefill_weights_version()
+        if routed_version:
+            record["routed_prefill_settings"] = self._settings(self.ROUTED_PREFILL_SETTING_VARS)
+            record["routed_prefill_weights"] = routed_version
+        complete_settings = previous.get("complete_settings") if previous.get("n_layers") == self.n_layers else None
+        if not isinstance(complete_settings, list):
+            complete_settings = []
+        complete_settings = [r for r in complete_settings if isinstance(r, dict)]
+        if record not in complete_settings:
+            complete_settings.append(record)
         try:
             marker.write_text(
                 json.dumps(
@@ -631,6 +669,7 @@ class ModelArgs:
                                 | ({self._routed_decode_bf8_layers(fused_decode)} - {""})
                             )
                         ),
+                        "complete_settings": complete_settings,
                     }
                 )
             )
