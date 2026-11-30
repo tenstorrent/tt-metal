@@ -1,0 +1,57 @@
+t1048 exact-math split: rule written 08:51 PST 2026-11-30, before any split clip was rendered, opened or scored.
+Never rewritten after a result; a miss is reported as a miss. RULES.txt (05:27 PST) applies unchanged to the new
+cells (measures, seed spread N, "closes the gap", "at Chili's level", softer, background, cost); this file only adds
+what the split needs. Order: the coordinator's update of 08:44 PST 11-30 under o278.
+
+Arms: each of the five exactness switches alone on top of the served math (not leave-one-out: alone-on-top clips
+cost 15-23 s against 21-23 s, and each switch's own seconds are read directly), 10Eros-Max v1.0 Turbo
+(v1t.safetensors), 8 forwards, Euler, the same 4 clips (wording s4, cases 4 and 1, seeds 42 and 43), the same noise
+as the base row, the /v1 export (x264 ultrafast crf 20, no sharpen), tree 044720054576.
+  split-agmm  MINIMAX_H3_AGMM_MODE=accurate
+  split-qkv   MINIMAX_H3_QKV_MM_FIDELITY=hifi4
+  split-ffup  MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4
+  split-sdpa  MINIMAX_H3_SDPA_MM_FIDELITY=hifi4
+  split-vae   H3_VAE_DECODER_MM_FIDELITY=HiFi4
+Every switch is read when the model is built, so each arm has its own model load and its own untimed warm-up clip.
+Earlier per-switch rows: none. EXACT.txt (#1030) measured the five together; approximations.md (#1033) lists the
+switches without a measurement each. Nothing like-for-like to reuse.
+
+Attention of every split arm: Sol (the tree's default for this job: 3 dense forwards, then 5 sparse), named in
+every row. Why Sol: its existing base and full-exact rows bracket the split best. Base row = Turbo, Euler, served
+math, Sol: worst tenth 0.0473, spike height 0.0438, 14.9 s a clip (job 620). Full row = Turbo, Euler, all five
+switches, Sol: 0.0343 / 0.0314, 23.2 s (job 631). The gain to split is 0.0130 on the worst tenth = 1.5 x N
+(N = 0.0085, the base arm's seed spread); on dense it is 0.0085 (0.0355 -> 0.0270), about 1 x N. Read from the tree
+before any clip: under Sol the attention matmul of this job runs at LoFi unless MINIMAX_H3_SDPA_MM_FIDELITY is set
+(pipeline_minimax_h3.py:3736, policy.RING_MATMUL_LOFI_TEXT), so split-sdpa also undoes that Sol-only setting.
+
+Per arm, on the worst tenth and on the spike height (4-clip means):
+- n lower = clips lower than the base row's clip of the same case and seed.
+- verdict by RULES.txt against the base row (N = 0.0085 worst tenth, 0.0093 spike height).
+- share of the full exact-math gain = (base - arm) / (base - full), in percent.
+- clip seconds (median render + export over the arm's 4 timed clips), seconds added to the base row, seconds over
+  the 3.7 s target. The seconds are given for every switch, also where its shimmer change is inside the seed spread.
+- softer by RULES.txt (detail more than 5% under the base row's) is named.
+
+Can 4 clips separate the switches: only a switch with more than 65% of the gain (0.0085 of 0.0130) can read
+"closes the gap" by RULES.txt. A smaller share reads "no change (inside the seed spread)" and is reported as that,
+with its share and n lower. Two switches whose worst tenths differ by less than N are not ranked against each other:
+the table says the 4 clips do not separate them. No more clips are rendered for it.
+
+Pick for the confirm arm ("carries most of the gain"), on the worst tenth:
+- one switch with a share of at least 67% that is lower in at least 3 of 4 clips: that switch;
+- else the two switches with the largest shares, if their shares add to at least 67% and each is lower in at least
+  3 of 4 clips: that pair (the sum assumes the two add up; the confirm arm tests it);
+- else none: no confirm arm, and the table says the gain is spread over three or more switches or not separated.
+
+Confirm arm (split-subset-mystic): Mystic 0.25, 8 forwards, Euler, dense, the picked switches, same 4 clips and
+noise. Against the Mystic dense served row (0.0375 / 0.0354, 16.8 s) by RULES.txt with that row's own N; its share
+of the Mystic dense full-exact gain (full row 0.0260 / 0.0247, 30.7 s); "at Chili's level" by RULES.txt
+(arm - Chili <= N on the worst tenth and on the spike height; Chili 0.0235 / 0.0220).
+
+Proposal line: among all rows of this task (the 16 rows of the switch table, the split arms, the confirm arm) that
+are at Chili's level by RULES.txt on both measures, not softer and not outside on the background, the one with the
+fewest clip seconds, with its seconds a clip and seconds over 3.7 s; none: "none". No default changes: a proposal.
+
+Jobs: at most three 600 s preemptable blx04 broker jobs for all of it (never 1200): the split arms in the first
+two (a job that runs out of time is resumed from its clips by the next), the confirm arm in the last. If the split
+needs all three, the confirm arm is not rendered and the table says so.

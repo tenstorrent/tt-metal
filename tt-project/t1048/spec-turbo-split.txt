@@ -1,0 +1,7 @@
+ID=t1048-turbo-split
+TASK=t1048
+CONFIG=t1048-turbo-split
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1048
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1048/runsplit1048.sh 044720054576 turbo-split_sdpa,turbo-split_vae,turbo-split_agmm,turbo-split_qkv,turbo-split_ffup

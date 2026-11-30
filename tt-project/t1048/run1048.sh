@@ -30,7 +30,8 @@ SHA=${W##*/tree-}
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 case $LABEL in
   turbo-served|turbo-exact|turbo-exactsol|turbo6-served) FILE=v1t ;;
-  mystic-served|mystic-exact|mystic-exactsol) FILE=v1tm025 ;;
+  mystic-served|mystic-exact|mystic-exactsol|mystic-subset) FILE=v1tm025 ;;
+  turbo-split_agmm|turbo-split_qkv|turbo-split_ffup|turbo-split_sdpa|turbo-split_vae) FILE=v1t ;;
   *) die "label $LABEL: <turbo|mystic>-<served|exact|exactsol> or turbo6-served" ;;
 esac
 # a label switched off after a result made it moot: `touch skip-<label>` beside this script (the chain then ends there)
@@ -59,6 +60,18 @@ for v in $(env | sed -n 's/^\(H3_SOL_[A-Z0-9_]*\)=.*/\1/p'); do unset $v; done
 case $LABEL in *-exact|*-exactsol)
   export MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4
   export MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
+esac
+# the exact-math split (SPLIT-RULE.txt): one switch alone, or the switches of $R/subset.pick (e.g. "sdpa,vae")
+one() { case $1 in agmm) export MINIMAX_H3_AGMM_MODE=accurate ;; qkv) export MINIMAX_H3_QKV_MM_FIDELITY=hifi4 ;;
+  ffup) export MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 ;; sdpa) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 ;;
+  vae) export H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;; *) die "no exactness switch named $1" ;; esac; }
+case $LABEL in *-split_*|*-subset)
+  unset MINIMAX_H3_AGMM_MODE MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_SDPA_MM_FIDELITY H3_VAE_DECODER_MM_FIDELITY ;;
+esac
+case $LABEL in
+  *-split_*) one ${LABEL##*-split_} ;;
+  *-subset) T1048_SUBSET=$(head -1 $R/subset.pick 2>/dev/null); [ -n "$T1048_SUBSET" ] || die "no pick in $R/subset.pick"
+    export T1048_SUBSET; for x in ${T1048_SUBSET//,/ }; do one $x; done ;;
 esac
 # turbo6: arm S is the attention as serving runs this job, so sulphur's serving switches are set before the load
 case $LABEL in turbo6-*)

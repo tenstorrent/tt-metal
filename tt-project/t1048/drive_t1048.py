@@ -63,7 +63,18 @@ WEIGHTS = {
     "mystic": policy.EROS_MAX_V1_TURBO_MYSTIC_025,
 }[FILE]
 SERVING = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.13", "H3_SOL_DENSE_STEPS": "3"} if SIX else {}
-MATH = "served" if PART == "served" else "exact"
+# split_<switch>: one exactness switch alone on the served math (Euler, Sol); subset: the switches named in
+# T1048_SUBSET (run1048.sh reads subset.pick), Euler, dense. SPLIT-RULE.txt.
+SPLIT = {
+    "agmm": "MINIMAX_H3_AGMM_MODE",
+    "qkv": "MINIMAX_H3_QKV_MM_FIDELITY",
+    "ffup": "MINIMAX_H3_FF_UP_MM_FIDELITY",
+    "sdpa": "MINIMAX_H3_SDPA_MM_FIDELITY",
+    "vae": "H3_VAE_DECODER_MM_FIDELITY",
+}
+ONE = PART.startswith("split_") or PART == "subset"
+MATH = PART if ONE else "served" if PART == "served" else "exact"
+ON = [SPLIT[x] for x in ([PART[6:]] if PART.startswith("split_") else os.environ["T1048_SUBSET"].split(","))] if ONE else []
 EXACT = {
     "MINIMAX_H3_AGMM_MODE": "accurate",
     "MINIMAX_H3_QKV_MM_FIDELITY": "hifi4",
@@ -75,7 +86,8 @@ ARMS = {
     "served": (("euler", "sol"), ("lcm", "sol"), ("euler", "dense"), ("lcm", "dense")),
     "exact": (("euler", "dense"), ("lcm", "dense")),
     "exactsol": (("euler", "sol"), ("lcm", "sol")),
-}[PART]
+}.get(PART) or ((("euler", "dense"),) if PART == "subset" else (("euler", "sol"),))
+assert ONE or PART in ("served", "exact", "exactsol"), PART
 if SIX:
     ARMS = (("euler", "sol"), ("euler", "dense"))
 # (sampler, attention, case, seed): a seed at a time, so a job that is cut short leaves whole clips of every arm
@@ -149,7 +161,7 @@ def test_t1048(mesh_device):
             del os.environ[k]
     assert {k: os.environ.get(k) for k in SERVING} == SERVING, {k: os.environ.get(k) for k in SERVING}
     math_env = {k: os.environ.get(k) for k in EXACT}
-    assert math_env == (EXACT if MATH == "exact" else dict.fromkeys(EXACT)), math_env
+    assert math_env == (EXACT if MATH == "exact" else {k: EXACT[k] if k in ON else None for k in EXACT}), math_env
     stopped = []
     switches = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_"))}
 
