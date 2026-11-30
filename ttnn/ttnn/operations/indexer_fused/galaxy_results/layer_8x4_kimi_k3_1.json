@@ -1,0 +1,19 @@
+{
+ "variant": "kimi_k3_1",
+ "mesh": "8x4",
+ "chunk": 5120,
+ "cache": 51200,
+ "chain": {
+  "untraced_ms_min": 3.151315962895751,
+  "traced_ms_median": 2.5723084690980613,
+  "traced_ms_min": 2.482879033777863,
+  "traced_vs_untraced_pcc": 1.0
+ },
+ "fused": {
+  "untraced_ms_min": 26.894991984590888,
+  "traced_ms_median": 2.493931009666994,
+  "traced_ms_min": 2.424230973701924,
+  "traced_vs_untraced_pcc": 1.0
+ },
+ "output_pcc_fused_vs_chain": 0.9884981340369371
+}

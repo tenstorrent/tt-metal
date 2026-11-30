@@ -1,0 +1,19 @@
+{
+ "variant": "glm_5_3",
+ "mesh": "8x4",
+ "chunk": 5120,
+ "cache": 51200,
+ "chain": {
+  "untraced_ms_min": 3.3698950428515673,
+  "traced_ms_median": 2.577771490905434,
+  "traced_ms_min": 2.5103999651037157,
+  "traced_vs_untraced_pcc": 1.0
+ },
+ "fused": {
+  "untraced_ms_min": 19.66982102021575,
+  "traced_ms_median": 2.4998544831760228,
+  "traced_ms_min": 2.4449420161545277,
+  "traced_vs_untraced_pcc": 1.0
+ },
+ "output_pcc_fused_vs_chain": 0.9878137931601546
+}
