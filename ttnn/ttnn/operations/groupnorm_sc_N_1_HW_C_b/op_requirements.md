@@ -421,6 +421,33 @@ The target caller is XTTS v1 conditioning, `models/experimental/xtts/tt/xtts_con
 - **Next.** The XTTS shapes are tiny per core (S = 505: 5 tiles on 96 cores), so launch and combine overhead dominate.
   That is perf-tournament territory, not this refinement's.
 
+### [ ] Refinement 20 — Wormhole support (W1): compile and pass the golden suite on Wormhole, Blackhole unchanged
+
+**Goal**: the op runs on Wormhole (WH B0, the card on this machine) for every config native `ttnn.group_norm` runs on WH, with the Blackhole path unchanged. Every refinement so far was built and measured on Blackhole only; this is the first WH run.
+
+**Verifier notes** (from the WH device checks of 2026-11-30 at `c1811676`: unit dir 496 failed / 2 passed, native-arg proofs 14 failed / 1 passed, smoke 20/20 failed):
+- **Blocking class: knob-turn first, then a re-evaluation.**
+- **1. Compute kernel does not compile on WH.** `kernels/groupnorm_sc_N_1_HW_C_b_compute.cpp`, 441 of 450 programs fail in JIT:
+  - l.490–491: `TT_OP_UNPACR_NOP(...)` is called with the Blackhole 9-argument form. The WH macro (`tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_ops.h:935`) takes 2 arguments (`Unpack_block_selection, NoOp`).
+  - l.296: `load_replay_buf` is not declared on WH. The WH replay API differs (see `tt_llk_wormhole_b0` for the replay-buffer helpers).
+  - Fix these and anything else the WH compiler reports. Keep the Blackhole instruction words exactly as they are: put the WH variant under an arch guard (`#ifdef ARCH_WORMHOLE` / `ARCH_BLACKHOLE` in the kernel, an arch check on the host). Do not rewrite the BH path.
+- **2. WH refusals to re-evaluate once it compiles.** The host plan currently refuses on WH:
+  - bf8b `C = 2080 / 2112` (`test_groupnorm_sc_N_1_HW_C_b_bf8b.py::test_more_than_64_channel_tiles`, e.g. `(2,1,1024,2080)`, `(2,1,4096,2112)`): `no feasible column-slice count`.
+  - ragged block-sharded out of place, straddle / grpcol / padcol cases (`test_groupnorm_sc_N_1_HW_C_b_ragged.py::test_ragged_oop`, e.g. `rm_1024x1280_7x8_grpcol`, `rm_4096x640_6x8_padcol`): `static CBs (… B) exceed the L1 left beside the shards (… B)` / fully resident.
+  - WH L1 per core is smaller than BH's. Read the L1 size and the kernel-config ring size from the device / HAL; do not use the BH constants.
+  - **A refusal is acceptable only where native `ttnn.group_norm` also cannot run that config on WH.** For every refused config, run native on WH (same shape, grid, layout, dtypes, in_place, memory config) and record the result. Where native runs, make ours run (e.g. a smaller column-slice / chunk plan, streaming instead of fully resident, fewer static CBs). Where native also fails, keep the refusal as a WH-only `ValueError` / `NotImplementedError` and list it.
+- **SUPPORTED / EXCLUSIONS.** Blackhole's SUPPORTED, EXCLUSIONS and INVALID stay exactly as they are. Any WH-only exclusion must be arch-conditional, carry the native-on-WH evidence in a comment, and be listed in the Outcome.
+- **Kernel-config ring.** Kernel text is close to the BH ring (70 688 B, see `l1_ledger.md`). Check the WH ring with `--dev`. If WH code overflows it, split by CT-specialized role, as the queue rule says.
+- **Blackhole must not change**, in behaviour or speed. There is no BH card on this machine.
+  - Every BH-visible change must be behind an arch guard, so the BH kernel text and host plan are byte-for-byte what they were.
+  - State in the Outcome which files changed and why each change is BH-neutral. The BH re-check runs separately on a BH machine after this refinement.
+- **WH speed is not a goal here.** For information, record WH device-ns of the PERF FOCUS cases next to native on WH in `changelog.md`. Do not compare them with BH numbers.
+
+**Done when**:
+- The WH golden suite (`eval/golden_tests/groupnorm_sc_N_1_HW_C_b`) shows supported_fail = 0 with every SUPPORTED cell passing, apart from WH-only exclusions that carry native-on-WH failure evidence.
+- The op's unit test directory `tests/ttnn/unit_tests/operations/groupnorm_sc_N_1_HW_C_b/` passes on WH, `--dev` and plain, including `test_native_arg_proofs.py`. Tests that hit a WH-only exclusion assert the refusal.
+- No BH-path code changes outside arch guards. `l1_ledger.md` gets a WH column for whatever differs.
+
 ### [ ] Refinement 8 — Speed up the SDXL U-Net / refiner resnet norms (block-sharded RM, in place, 8×8)
 
 **Type**: perf
