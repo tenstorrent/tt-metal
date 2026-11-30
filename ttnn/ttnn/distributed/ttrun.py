@@ -1298,6 +1298,9 @@ def default_multihost_mpi_args(tcp_interface: Optional[str]) -> List[str]:
             "--mca",
             "btl_tcp_if_include",
             tcp_interface,
+            "--mca",
+            "btl_tcp_eager_limit",
+            "262144",
         ]
     return [
         "--mca",
@@ -1306,6 +1309,9 @@ def default_multihost_mpi_args(tcp_interface: Optional[str]) -> List[str]:
         "--mca",
         "btl_tcp_if_exclude",
         "docker0,lo",
+        "--mca",
+        "btl_tcp_eager_limit",
+        "262144",
     ]
 
 
