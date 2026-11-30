@@ -55,6 +55,9 @@ namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_exper
 //     weights_n_down / weights_k_gate_up / weights_k_down, the tile format from weights_dtype (and weights_tile: a
 //     transposed tile, default the normal 32x32 one), and tile k of a column sits gate_up_k_stride / down_k_stride
 //     bytes after tile k - 1. Without weight_pages the weight tensors' own tiles say whether they are transposed.
+//   up_weight_source (optional, with weight_pages only): up's tiles in their own allocation. The table's up entries
+//     are then relative to its buffer address (and bounded by its allocation per bank) instead of
+//     gate_up_weight_source's; gate entries stay relative to gate_up_weight_source. Up uses gate_up_k_stride.
 //
 // Returns:
 //   ttnn::Tensor: expert outputs, same shape as dispatched_buffer.
@@ -85,6 +88,7 @@ ttnn::Tensor unified_routed_expert_moe(
     const std::optional<ttnn::Tensor>& weight_pages = std::nullopt,
     const std::optional<ttnn::Tensor>& gate_up_weight_source = std::nullopt,
     const std::optional<ttnn::Tensor>& down_weight_source = std::nullopt,
+    const std::optional<ttnn::Tensor>& up_weight_source = std::nullopt,
     uint32_t gate_up_k_stride = 0,
     uint32_t down_k_stride = 0,
     uint32_t weights_n_gate_up = 0,

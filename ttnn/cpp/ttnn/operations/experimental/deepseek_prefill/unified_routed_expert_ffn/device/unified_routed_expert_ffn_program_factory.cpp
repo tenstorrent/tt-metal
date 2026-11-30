@@ -114,21 +114,30 @@ void visit_weight_buffers(const std::vector<ttnn::Tensor>& tensors, const Fn& fn
     }
 }
 
-// Table-addressed weights: gate/up source, down source, then the page table (3 slots instead of the 3 per-expert
-// weight blocks).
+// Table-addressed weights: the source the table's up entries are relative to -- up_weight_source when given (up in
+// its own allocation), else gate_up_weight_source (gate and up in one).
+const ttnn::Tensor& up_weight_source(const UnifiedRoutedExpertFfnInputs& t) {
+    return t.up_weight_source.has_value() ? *t.up_weight_source : *t.gate_up_weight_source;
+}
+
+// Table-addressed weights: gate source, up source (up_weight_source(t)), down source, then the page table (4 slots
+// instead of the 3 per-expert weight blocks). The up slot is always present, so the kernels and the slot layout are
+// the same with or without a separate up source; override_runtime_arguments walks this too, so a cache hit takes
+// the up source's current address either way.
 template <typename Fn>
 void visit_weight_page_buffers(const UnifiedRoutedExpertFfnInputs& t, const Fn& fn) {
     TT_FATAL(
         t.gate_up_weight_source.has_value() && t.down_weight_source.has_value() && t.weight_pages.has_value(),
-        "weights_from_pages needs weight_pages and both weight sources");
-    for (const auto* tensor : {&*t.gate_up_weight_source, &*t.down_weight_source, &*t.weight_pages}) {
+        "weights_from_pages needs weight_pages, gate_up_weight_source and down_weight_source");
+    for (const auto* tensor :
+         {&*t.gate_up_weight_source, &up_weight_source(t), &*t.down_weight_source, &*t.weight_pages}) {
         auto* buffer = tensor->buffer();
         TT_FATAL(buffer != nullptr, "weight_pages / weight source buffer must be allocated on device");
         fn(buffer);
     }
 }
 
-// Reader common args: x, counts, index table, region offsets, gate/up/down weights (or the table-mode triple),
+// Reader common args: x, counts, index table, region offsets, gate/up/down weights (or the table-mode four),
 // optional biases.
 template <typename Fn>
 void visit_reader_common_buffers(
@@ -165,7 +174,7 @@ void visit_reader_common_buffers(
     }
 }
 
-// Writer common args: output, region offsets, up/down weights (or the table-mode triple).
+// Writer common args: output, region offsets, up/down weights (or the table-mode four).
 template <typename Fn>
 void visit_writer_common_buffers(
     const UnifiedRoutedExpertFfnInputs& t, tt::tt_metal::Buffer* out_buffer, bool weights_from_pages, const Fn& fn) {
@@ -723,7 +732,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // are plain DRAM-interleaved descriptors; the sources' buffers below stand in for the null checks.
     const auto* x_buffer = &t.x.mesh_buffer();
     const auto* gate_buffer = from_pages ? &t.gate_up_weight_source->mesh_buffer() : &t.gate_projs[0].mesh_buffer();
-    const auto* up_buffer = from_pages ? &t.gate_up_weight_source->mesh_buffer() : &t.up_projs[0].mesh_buffer();
+    const auto* up_buffer = from_pages ? &up_weight_source(t).mesh_buffer() : &t.up_projs[0].mesh_buffer();
     const auto* down_buffer = from_pages ? &t.down_weight_source->mesh_buffer() : &t.down_projs[0].mesh_buffer();
     const auto* counts_buffer = &t.counts.mesh_buffer();
     const auto* idx_buffer = &t.global_expert_idx_table.mesh_buffer();
@@ -1130,16 +1139,19 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     tt::tt_metal::TensorAccessorArgs(start_buffer).append_to(reader_ct_args);
 
     // WEIGHT_PAGES (weights_from_pages): right after the `start` accessor, the gate/up and down k strides, the
-    // reader's table scratch CB, the gate/up and down sources' allocation per bank, then the weight_pages accessor.
+    // reader's table scratch CB, the gate, up and down sources' allocation per bank, then the weight_pages accessor.
     // The optional blocks below follow it. The per-bank sizes bound every table read under the watcher (ASSERT in
-    // WeightTable): the table lives on device, so its byte offsets are never checked on the host. They follow from
-    // the sources' tensor specs, which are in the program hash, so a cache hit cannot change them. Saturated to
-    // uint32: the kernel compares a 64-bit end against it, and table offsets are uint32 anyway.
+    // WeightTable): the table lives on device, so its byte offsets are never checked on the host. The up size is
+    // up_weight_source's when given, else gate_up_weight_source's (the source the table's up entries are relative
+    // to). They follow from the sources' tensor specs, which are in the program hash (tensor_args, including whether
+    // up_weight_source is present), so a cache hit cannot change them. Saturated to uint32: the kernel compares a
+    // 64-bit end against it, and table offsets are uint32 anyway.
     const auto bank_bytes = [](const ttnn::Tensor& src) {
         return static_cast<uint32_t>(
             std::min<uint64_t>(src.buffer()->aligned_size_per_bank(), std::numeric_limits<uint32_t>::max()));
     };
     const uint32_t gu_bank_bytes = from_pages ? bank_bytes(*t.gate_up_weight_source) : 0;
+    const uint32_t up_bank_bytes = from_pages ? bank_bytes(up_weight_source(t)) : 0;
     const uint32_t d_bank_bytes = from_pages ? bank_bytes(*t.down_weight_source) : 0;
     tt::tt_metal::KernelDescriptor::Defines reader_defines;
     if (from_pages) {
@@ -1147,6 +1159,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         reader_ct_args.push_back(op.down_k_stride);
         reader_ct_args.push_back(CB_PAGES_READER);
         reader_ct_args.push_back(gu_bank_bytes);
+        reader_ct_args.push_back(up_bank_bytes);
         reader_ct_args.push_back(d_bank_bytes);
         tt::tt_metal::TensorAccessorArgs(t.weight_pages->buffer()).append_to(reader_ct_args);
         reader_defines.emplace_back("WEIGHT_PAGES", "1");
@@ -1249,14 +1262,15 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     weight_args(up_buffer).append_to(writer_ct_args);
     // DOWN_SPLIT: down accessor follows up in the writer's compile-arg stream.
     weight_args(down_buffer).append_to(writer_ct_args);
-    // WEIGHT_PAGES: after the down accessor, the k strides, the writer's table scratch CB, the two sources'
-    // allocation per bank (as in the reader) and the table accessor.
+    // WEIGHT_PAGES: after the down accessor, the k strides, the writer's table scratch CB, the three sources'
+    // allocation per bank (as in the reader; the writer reads up and down only) and the table accessor.
     tt::tt_metal::KernelDescriptor::Defines writer_defines;
     if (from_pages) {
         writer_ct_args.push_back(op.gate_up_k_stride);
         writer_ct_args.push_back(op.down_k_stride);
         writer_ct_args.push_back(CB_PAGES_WRITER);
         writer_ct_args.push_back(gu_bank_bytes);
+        writer_ct_args.push_back(up_bank_bytes);
         writer_ct_args.push_back(d_bank_bytes);
         tt::tt_metal::TensorAccessorArgs(t.weight_pages->buffer()).append_to(writer_ct_args);
         writer_defines.emplace_back("WEIGHT_PAGES", "1");

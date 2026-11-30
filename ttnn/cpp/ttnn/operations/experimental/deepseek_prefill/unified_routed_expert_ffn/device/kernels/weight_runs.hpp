@@ -34,8 +34,9 @@
 //
 // The table is produced on device and the host never sees it, so nothing bounds an entry's byte_offset in normal
 // builds (BankView adds it to the bank base unchecked). bank_bytes is the source's allocation per bank
-// (Buffer::aligned_size_per_bank()); read() ASSERTs every tile read ends inside it. ASSERT compiles to nothing unless
-// the watcher is on (api/debug/assert.h), so the hot path carries no extra work otherwise.
+// (Buffer::aligned_size_per_bank()); read() ASSERTs every entry's bank id is below NUM_DRAM_BANKS and every tile read
+// ends inside bank_bytes. ASSERT compiles to nothing unless the watcher is on (api/debug/assert.h), so the hot path
+// carries no extra work otherwise.
 namespace unified_routed_expert_ffn {
 
 template <class Acc>
@@ -115,8 +116,11 @@ struct WeightRuns {
         const uint32_t row_offset = row * table.k_stride;
         uint32_t l1 = l1_base;
         for (uint32_t j = j0; j < jend; ++j) {
-            // The entry's tile `row` must end inside the source's share of bank entry[0]. 64-bit, so a huge
-            // byte_offset cannot wrap past the bound. Watcher builds only; elsewhere ASSERT is not evaluated.
+            // The entry's bank must exist (BankView indexes the per-bank NoC / offset tables by it), and its tile
+            // `row` must end inside the source's share of that bank. 64-bit, so a huge byte_offset cannot wrap past
+            // the bound. Watcher builds only; elsewhere ASSERT is not evaluated. NUM_DRAM_BANKS: the kernel build's
+            // DRAM bank count define.
+            ASSERT(entry[0] < NUM_DRAM_BANKS);
             ASSERT(static_cast<uint64_t>(entry[1]) + row_offset + page_bytes <= table.bank_bytes);
             noc.async_read(
                 table.src,
