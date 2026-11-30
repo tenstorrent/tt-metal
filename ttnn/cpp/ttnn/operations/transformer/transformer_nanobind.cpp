@@ -18,6 +18,7 @@
 #include "chunk_gated_delta_rule/chunk_gated_delta_rule_nanobind.hpp"
 #include "gdn_decode/gdn_decode_nanobind.hpp"
 #include "gdn_conv_decode/gdn_conv_decode_nanobind.hpp"
+#include "gdn_rms_norm_gated/gdn_rms_norm_gated_nanobind.hpp"
 #include "sdpa/sdpa_nanobind.hpp"
 #include "sdpa_config.hpp"
 #include "sdpa_decode/sdpa_decode_nanobind.hpp"
@@ -81,6 +82,7 @@ void py_module(nb::module_& mod) {
     bind_chunk_gated_delta_rule(mod);
     bind_gdn_decode(mod);
     bind_gdn_conv_decode(mod);
+    bind_gdn_rms_norm_gated(mod);
 }
 
 }  // namespace ttnn::operations::transformer
