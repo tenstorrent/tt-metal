@@ -1,72 +1,52 @@
 # t1013: 20-seed check of the 10 s step cache on 10Eros-Max Non-Turbo (user msg 1613)
 
-## State (run 3605, 2026-11-28 23:15 PST)
-- Branch `ttp/t1013-20-seed-check-of-the-10-s-step-cache-on-` (worktree `tt-project/worktrees/t1013`). ltx-rt moved at
-  about 23:00 PST (c70e2d5810b, Mystic 0.25 Sol-Attn defaults: other lines of policy.py, the Non-Turbo path untouched),
-  so the three commits were rebased onto it at 23:07 PST:
-  - d11671662c3 clean-ups (`text_only` without default; the policy test asks `step_cache_default`)
-  - f760e198163 image table entry: Non-Turbo, 243 frames, 0.06276 (the image-only landing head)
-  - 6a9cb0b21cf text table entry: Non-Turbo, 243 frames, 0.06276 (HEAD; the both-cells landing head)
-  On 6a9cb0b21cf: host tests 318 passed (policy, step cache, decode order, Sol schedule), `ttp checks --target
-  origin/ltx-rt` 4 checks passed (runs/3605/checks.log), 17 lines added against ltx-rt. Nothing is pushed.
-  The device jobs run the same three commits before the rebase: b8512e3204a on 4b3cd3a9569 (tag
-  `archive/t1013-eval-b8512e3204a`; `ttp checks` passed on it too, runs/3605/out/checks-b8512e3204a.log). Arm
-  `default` sets no switch and reuses steps on both kinds of job; arm `off` sets MINIMAX_H3_STEP_CACHE=0.
-- Head run (detached, `after1013.sh`, rc `runs/3605/after1013.rc`, log `after1013.log` here): once the chain and the
-  scoring ended clean it runs `report1013.py --no-media` into `$R/after` and, for the cells whose mean imaging delta is
-  above -0.010, the default-path device run on the landing head: part `hi` (plan.hi, image-only head f760e198163) or
-  part `hb` (plan.hb, both-cells head 6a9cb0b21cf); clips and records in `$R/e2e/hi|hb`. It runs beside the wake:
-  read `after1013.log` first. Text alone passing, or a moved ltx-rt tip that touches the Non-Turbo path: make that
-  head, `setup1013.sh <sha>`, a plan file, `chain1013e.sh <sha> 243 <part>`.
-- `prog1013.sh` (detached) posts a progress entry on orders o174 and o225 every 100 minutes while the chain runs.
-- Device chain (detached from run 3605): `run1013.sh b8512e3204a` = parts a, t, b through `chain1013e.sh`
-  (600 s preemptable blx04 broker jobs, one at a time; job ids in `chain1013-e2e-<part>.results` / `.state`).
-  rc file: `tt-project/state/runs/3605/chain1013.rc`; log `run1013.log` here. First job: broker job 296.
-  Relaunch after a stop (same command, finished clips and submitted jobs are kept):
-  `ttp detach --step none --resumable --idle-ok "waits on the blx04 broker" chain1013 -- bash tt-project/t1013/run1013.sh b8512e3204a`
-- Scoring loop (detached): `score1013.sh <chain rc file>`; rc file `tt-project/state/runs/3605/score1013.rc`.
-  Writes per part `$R/e2e/<part>/{vb/<tag>.log, m/<tag>.json, bg.jsonl, rows.txt}` and posts the first-rows note
-  once 5 pairs of a part are scored (`first-rows.<part>.txt`, `.sent`). If it was not taken, post it by hand.
-- Data: `/home/smarton/fasth3/data/t1013` (ledger #6637); sheet folder `/home/smarton/fasth3/private/stepcache-nt-20seeds`
-  (ledger #6638). Kernel cache = hard links to task 932's; `run1013.sh` checks 40 files after the first job
-  (`$R/jit.checked` says `ok` or `reflink`).
+## Result (run 3709, 2026-11-29 evening PST): neither cell holds, nothing lands
+Rule (fixed before scoring): per cell, mean VBench imaging delta over the 20 pairs >= -0.005 holds on numbers;
+<= -0.010 misses on numbers; between, the look decides. In every case the worst three pairs are looked at: visible
+softening, seams, doubled figures or a swimming background mean the cell does not hold.
+- Text cell (10 s text jobs, camera prompts, 20 pairs = task 932's 5 + 15 new): imaging 0.6191 -> 0.6069, mean delta
+  -0.0122 +- 0.003 (SE), -2.1%, lower on 16 of 20, worst -0.0398 (seed 1). Misses on numbers. Keeps full steps.
+- Start-frame cell (10 s image jobs with a start frame, camera prompts, part b): imaging mean delta about -0.005
+  +- 0.002, about -1%, lower on about 3 of 4 pairs; sharpness about -1.5%. Between the two limits, so the look decided:
+  blind same-frame crops at native resolution (`look/` in the sheet folder: crops, key, calls) of the four worst pairs:
+  full steps called sharper in 7 of 16, the cache in 0 (9 no difference); control on three median and three best pairs:
+  3 to 1 (8 no difference). The softening is slight and grows toward the end of the clip, but it is there. No seams,
+  no doubled figures, no swimming background (ratio median 1.01, max 1.23, limit about 1.6). Does not hold. Keeps full steps.
+- First+last-frame group (part a, still prompts, task 932's test, 20 pairs): imaging delta +0.00004 +- 0.0013, lower
+  on 10 of 20: no softening there, and task 932's '2 of 5 softer' was noise on this group. For information only: since
+  0e37c03133a the image default table covers start-frame requests only, a request with a last frame runs every step.
+- Task 932's text result (5 pairs, mean -0.0216) overstated the size (its seeds 1 and 2 are the two worst of the 20)
+  but not the direction.
+- Clip time (steady clips): start frame 91.5 s -> 52.0 s with the cache (21-23 of 49 forwards reused), text 86.5 s ->
+  51.2 s (21-22 reused), first+last frame 95.9 s -> 43.9 s (28 reused). Not a row of the 3.7 s table (50-step model).
+- Sheet: `/home/smarton/fasth3/private/stepcache-nt-20seeds/index.html` (VERDICT.txt on top, tables.txt, numbers.json,
+  side-by-sides of the worst three, median and best pair per cell, `look/index.html`).
+
+## State
+- Branch `ttp/t1013-20-seed-check-of-the-10-s-step-cache-on-` = origin/ltx-rt b4e392ce433, no commit of its own
+  (`no_push`). The default-on commits made ahead of the result (d11671662c3 clean-ups, f760e198163 image entry,
+  6a9cb0b21cf text entry, on c70e2d5810b) are kept under tag `archive/t1013-unlanded-defaults-6a9cb0b21cf`; they are
+  stale: `step_cache_default` changed in 0e37c03133a (`keyframe_anchors`, start-frame requests only). The evaluated
+  commit is tag `archive/t1013-eval-b8512e3204a`.
+- If the user orders the start-frame default on anyway: one entry `video_latent_num_frames(get_num_frames(10)): "0.06276"`
+  under `EROS_MAX_V1_NON_TURBO` in `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` (policy.py), the policy test
+  `test_step_cache_default_is_the_listed_weights_at_their_checked_lengths` asking `step_cache_default(50, ten, non_turbo,
+  keyframe_anchors=("first",)) == "0.06276"` and `""` for text, `("first", "last")` and `("last",)`, then the head run
+  (`setup1013.sh <sha>`, `chain1013e.sh <sha> 243 hi`), checks and push.
+- Device chain: `run1013.sh b8512e3204a` = parts a, t, b (`chain1013e.sh`, 600 s preemptable blx04 broker jobs; job
+  ids in `chain1013-e2e-<part>.results` / `.state`); rc `tt-project/state/runs/3605/chain1013.rc`. First job 296, last
+  job 482 (seed 19 of part b). Scoring loop `score1013.sh`, rc `tt-project/state/runs/3605/score1013.rc`.
+  `after1013.sh` (the head run on the stale heads) was stopped in run 3709 before it could start anything.
+- Data: `/home/smarton/fasth3/data/t1013` (ledger #6637; `look/` holds the blind crops and their scripts); sheet
+  folder `/home/smarton/fasth3/private/stepcache-nt-20seeds` (ledger #6638).
+- Report in one command (tables, numbers.json, media, sheet):
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1013/report1013.py`
 
 ## The pairs
 | part | what | pairs | plan |
 |---|---|---|---|
-| a | image cell, group A: first+last-frame jobs, still prompts ex1/ex2 (task 932's 10 s image test) | 15 new (seeds 5-19) + ex2 seed 0 again | `plan.a` |
+| a | first+last-frame jobs, still prompts ex1/ex2 (task 932's 10 s image test) | 15 new (seeds 5-19) + ex2 seed 0 again | `plan.a` |
 | t | text cell: camera prompts cam1-cam4 | 15 new (seeds 5-19) + cam1 seed 0 again | `plan.t` |
-| b | image cell, group B: start-frame jobs, camera prompts (what msg 1613 asked) | 20 (seeds 0-19) | `plan.b` |
-Task 932's five pairs a cell are seeds 0-4 of groups A and text: `rows1013.py a932`, `rows1013.py t932`
-(image clips `data/t932/out/f243/fl2v_*_{off,0.06276}.mp4`, text clips `data/t932/e2e/df9398148_f243/t2v_*_{off,default}.mp4`).
-The seed-0 pairs rendered again (last pair of parts a and t) say whether 932's clips still match today's code:
-compare the new full-steps clip with 932's (PSNR); far apart (well under 40 dB) means the code moved, then render
-that group's other four pairs again (add them to the plan file and relaunch the chain).
-
-## Rule (fixed before scoring)
-Per cell, mean VBench imaging delta over the 20 pairs: >= -0.005 holds on numbers; <= -0.010 misses on numbers;
-between, the look decides. In every case look at the worst three pairs: visible softening, seams, doubled figures or
-a swimming background mean the cell does not hold. The image cell holds only if group A (932's 5 + 15) and group B
-(20) both hold: the image table covers every keyframe request.
-
-## Next steps (the wake after the chain and the scoring loop ended)
-1. `python -I rows1013.py <a|t|b|a932|t932>`; per cell the per-seed table (full steps, cache, delta, percent) for
-   imaging and sharpness, count lower, median, worst, count beyond the full-steps arm's seed-to-seed spread,
-   mean and standard error; where 932's five seeds fall among the 20.
-2. Worst / median / best pair by imaging delta per group: side-by-side clip and same-frame stills; look at the worst
-   three pairs; background rows (`bg.jsonl`, rule in /home/smarton/fasth3/private/background-stability/TOOL); audio
-   (`m/*.json`: lufs, true_peak_db, clipped).
-3. Sheet `/home/smarton/fasth3/private/stepcache-nt-20seeds/index.html` and `VERDICT.txt`.
-   Steps 1-3 in one command (tried on task 932's pairs in run 3605: tables, numbers.json, side-by-sides and stills):
-   `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1013/report1013.py`
-   It writes index.html, tables.txt, numbers.json and per cell (text, imageA = first+last frame, imageB = start frame)
-   the worst three, median and best pairs (sbs_*.mp4, over_*.png whole frames, det_*.png centre crop) and the
-   PSNR of each pair rendered again against task 932's clip. Write VERDICT.txt after the look, then run it again
-   (it puts VERDICT.txt at the top of the sheet). The image cell holds only if imageA and imageB both hold.
-4. Each cell that holds lands alone, in its own commit: image = d11671662c3 + f760e198163; text = 6a9cb0b21cf on top
-   (a text-only landing needs the test hunk of 6a9cb0b21cf re-applied by hand: it is stacked on the image commit).
-   Rebase onto the ltx-rt tip if it moved again, host tests by exact id, `ttp checks --target origin/ltx-rt` (3 min),
-   the head run's clips (`$R/e2e/hi|hb/gen_*.json`: wall_s and reused of `default` against `off`, `first` clips left
-   out), `ttp push --detach`, the `landed:` note with sha and PST push time, and
-   `ttp note --reply 7251c71da2cf1dd2 "<sha, cell, seconds before and after, off switch> [Authored by AI]"`.
-5. Receipts for obligations o174 and o225; result.json `message` = the answer to the user.
+| b | start-frame jobs, camera prompts (what msg 1613 asked) | 20 (seeds 0-19) | `plan.b` |
+Task 932's five pairs a cell are seeds 0-4 of parts a and t: `rows1013.py a932`, `rows1013.py t932`. The seed-0 pairs
+rendered again match task 932's clips exactly (PSNR inf), so its clips stand for today's code.
