@@ -67,3 +67,40 @@ no_push: renders, drivers and a table only. Nothing lands from this task.
    like-for-like = Mystic 0.25 at 8 forwards), run `fasth3-cpu python -I post1048.py page`, check index.html plays.
 4. `ttp note "result: ..."`, `ttp obligation receipt o278 "<evidence>"`, remove the ranks line (harness commit),
    result.json with the table in `message`, every cell named, `no_push`, the follow-up proposal if a switch helps.
+
+## Run 3817 (08:00-08:50 PST 11-30): message id 1905, Turbo 6 forwards Sol against dense
+- 8-forward chain ended 08:20 PST, fail=0, 64 clips, 56 background rows. Checks of the old step 0-2 done: web note rc 0,
+  judge.json paths.bad empty, exports as expected.
+- `conclusion.txt` written in the result folder (8-forward reading, the Mystic-8 answer, the proposal for the Mystic
+  0.25 text 8-forward Sol cell, like-for-like and model card lines) and the page rebuilt; posted as a `result:` note
+  at 08:42 PST. Reference labels in `post1048.py` name the attention: mystic8e and mysticw are Sol clips (sulphur's
+  note 0a09bd55a413a236), turbo8e reads as dense. BUILD.md section 5 of the sister folder carries the dated answer.
+  No note sent to sulphur.
+- Turbo 6: rule `TURBO6-RULE.txt` (commit deaa6f6d5b5, before the job; never rewrite). Job = label turbo6-served,
+  blx04 broker job 648 (submitted 08:24 PST, 600 s, preemptable), chain `chain1048t6` (detached in run 3817; log
+  tt-project/state/runs/3817/chain1048t6.log and t1048/chain1048t6.log; one line a step in chain1048t6.results).
+  After the job the chain runs `t6_1048.py score`, `pairs`, posts the `result:` note itself and writes
+  `chain1048t6.scored`; then `web` (the web app's encode from the kept frames, 4 threads), background rows, VBench
+  through `fasth3-score --list`, `page`; the end writes `chain1048t6.done`.
+  Output: /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/turbo6-sol/ (TURBO6.txt, index.html,
+  t6.json with cells t6-sol and t6-dense, clips/, pairs/, web/, bg-rows.jsonl, vb/).
+- `t6_1048.py` was dry-run on the 8-forward Turbo clips before the marker `t6_1048.ready` was written (all four
+  stages ran; scratch folder removed).
+- `cells1048.py --out t1048/cells.json` builds the hand-off's `cells` record (8 spec cells as [Sol row, dense row],
+  plus t6-sol and t6-dense once t6.json exists).
+
+## Next steps (the wake after `wait1048.sh chain1048t6` passes)
+1. `cat t1048/chain1048t6.results`; job failed: quote the last 20 lines of
+   /home/smarton/fasth3/data/t1048/out/044720054576-turbo6-served/batch/run.last.log and its first error line; a
+   preempted job (exit 7) is resumed by the chain itself.
+2. Read turbo6-sol/TURBO6.txt: faults line (must be none), the rows, the rule's line, the web-way rows and their
+   cross-check against turbow (mean 0.0097 / 0.0385 / 0.0336 / 11.38), seconds, reconcile and gap lines, background
+   and VBench rows. Open one pair file and one frame of it. Check the `result:` note of the rows went out
+   (`chain1048t6.scored` exists).
+3. Add the Turbo-6 answer to `conclusion.txt` (by the rule; multiple of the seed spread 0.0065 / 0.0074; what dense
+   costs a clip; what the tree does with serving's switches and with nothing set), rerun
+   `harness/bin/fasth3-cpu $PY -I t1048/post1048.py page`.
+4. `python -I t1048/cells1048.py --out t1048/cells.json`; result.json: `message` = the two tables and the answers,
+   `cells` from cells.json, `no_push`, follow-up = the Mystic 0.25 ("text", 8) Sol cell proposal.
+5. `ttp obligation receipt o278`, remove `"1048": 2` from harness/bin/fasth3-blx04-ranks.json (harness commit),
+   `tp-commit` the task files, `tp-commit --check`.

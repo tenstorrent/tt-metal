@@ -1,0 +1,666 @@
+{
+ "turbo-euler-served": [
+  {
+   "file": "turbo",
+   "arm": "euler-served-sol",
+   "attention": "Sol (3 dense forwards, then 5 sparse)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.016,
+   "shimmer_p90": 0.0473,
+   "spike_height": 0.0438,
+   "between": 0.0143,
+   "detail": 9.965,
+   "clip_s": 14.921,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "worse",
+     "diff": 0.0118
+    },
+    "spike_height": {
+     "verdict": "worse",
+     "diff": 0.0104
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 1.043
+   }
+  },
+  {
+   "file": "turbo",
+   "arm": "euler-served-dense",
+   "attention": "dense (all 8 forwards)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.015,
+   "shimmer_p90": 0.0355,
+   "spike_height": 0.0334,
+   "between": 0.0135,
+   "detail": 9.665,
+   "clip_s": 16.976,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0118
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0104
+    },
+    "softer": false
+   }
+  }
+ ],
+ "turbo-lcm-served": [
+  {
+   "file": "turbo",
+   "arm": "lcm-served-sol",
+   "attention": "Sol (3 dense forwards, then 5 sparse)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.015,
+   "shimmer_p90": 0.04,
+   "spike_height": 0.0377,
+   "between": 0.0136,
+   "detail": 10.9125,
+   "clip_s": 15.065,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0072
+    },
+    "spike_height": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0061
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": 0.0045
+    },
+    "spike_height": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": 0.0044
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.965
+   }
+  },
+  {
+   "file": "turbo",
+   "arm": "lcm-served-dense",
+   "attention": "dense (all 8 forwards)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0145,
+   "shimmer_p90": 0.0328,
+   "spike_height": 0.0311,
+   "between": 0.0132,
+   "detail": 10.79,
+   "clip_s": 17.777,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0145
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0127
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0027
+    },
+    "spike_height": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0022
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.985
+   }
+  }
+ ],
+ "turbo-euler-exact": [
+  {
+   "file": "turbo",
+   "arm": "euler-exact-sol",
+   "attention": "Sol (3 dense forwards, then 5 sparse)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.015,
+   "shimmer_p90": 0.0343,
+   "spike_height": 0.0314,
+   "between": 0.0132,
+   "detail": 10.6175,
+   "clip_s": 23.211,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.013
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0124
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0012
+    },
+    "spike_height": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.002
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 1.097
+   }
+  },
+  {
+   "file": "turbo",
+   "arm": "euler-exact-dense",
+   "attention": "dense (all 8 forwards)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0132,
+   "shimmer_p90": 0.027,
+   "spike_height": 0.0255,
+   "between": 0.0121,
+   "detail": 10.3075,
+   "clip_s": 30.644,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0203
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0183
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0085
+    },
+    "spike_height": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0079
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 1.062
+   }
+  }
+ ],
+ "turbo-lcm-exact": [
+  {
+   "file": "turbo",
+   "arm": "lcm-exact-sol",
+   "attention": "Sol (3 dense forwards, then 5 sparse)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0135,
+   "shimmer_p90": 0.0295,
+   "spike_height": 0.0276,
+   "between": 0.0124,
+   "detail": 11.4525,
+   "clip_s": 24.355,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0178
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0162
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.006
+    },
+    "spike_height": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0058
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.867
+   }
+  },
+  {
+   "file": "turbo",
+   "arm": "lcm-exact-dense",
+   "attention": "dense (all 8 forwards)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.013,
+   "shimmer_p90": 0.024,
+   "spike_height": 0.0232,
+   "between": 0.0119,
+   "detail": 11.3425,
+   "clip_s": 31.95,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0232
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0206
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0115
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0102
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.809
+   }
+  }
+ ],
+ "mystic-euler-served": [
+  {
+   "file": "mystic",
+   "arm": "euler-served-sol",
+   "attention": "Sol (3 dense forwards, then 5 sparse)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0163,
+   "shimmer_p90": 0.0495,
+   "spike_height": 0.0453,
+   "between": 0.0147,
+   "detail": 9.7825,
+   "clip_s": 14.09,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "worse",
+     "diff": 0.012
+    },
+    "spike_height": {
+     "verdict": "worse",
+     "diff": 0.0099
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 1.027
+   }
+  },
+  {
+   "file": "mystic",
+   "arm": "euler-served-dense",
+   "attention": "dense (all 8 forwards)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0155,
+   "shimmer_p90": 0.0375,
+   "spike_height": 0.0354,
+   "between": 0.0141,
+   "detail": 9.575,
+   "clip_s": 16.768,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.012
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0099
+    },
+    "softer": false
+   }
+  }
+ ],
+ "mystic-lcm-served": [
+  {
+   "file": "mystic",
+   "arm": "lcm-served-sol",
+   "attention": "Sol (3 dense forwards, then 5 sparse)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0152,
+   "shimmer_p90": 0.0432,
+   "spike_height": 0.0407,
+   "between": 0.0137,
+   "detail": 10.55,
+   "clip_s": 15.392,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0063
+    },
+    "spike_height": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0046
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "worse",
+     "diff": 0.0057
+    },
+    "spike_height": {
+     "verdict": "worse",
+     "diff": 0.0053
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.824
+   }
+  },
+  {
+   "file": "mystic",
+   "arm": "lcm-served-dense",
+   "attention": "dense (all 8 forwards)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.015,
+   "shimmer_p90": 0.0357,
+   "spike_height": 0.0343,
+   "between": 0.0134,
+   "detail": 10.2875,
+   "clip_s": 17.91,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0138
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.011
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0018
+    },
+    "spike_height": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0011
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.77
+   }
+  }
+ ],
+ "mystic-euler-exact": [
+  {
+   "file": "mystic",
+   "arm": "euler-exact-sol",
+   "attention": "Sol (3 dense forwards, then 5 sparse)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0137,
+   "shimmer_p90": 0.0345,
+   "spike_height": 0.0318,
+   "between": 0.0125,
+   "detail": 10.4425,
+   "clip_s": 23.242,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.015
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0136
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.003
+    },
+    "spike_height": {
+     "verdict": "no change (inside the seed spread)",
+     "diff": -0.0037
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.963
+   }
+  },
+  {
+   "file": "mystic",
+   "arm": "euler-exact-dense",
+   "attention": "dense (all 8 forwards)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0128,
+   "shimmer_p90": 0.026,
+   "spike_height": 0.0247,
+   "between": 0.0116,
+   "detail": 10.1475,
+   "clip_s": 30.666,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0235
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0207
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0115
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0108
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.943
+   }
+  }
+ ],
+ "mystic-lcm-exact": [
+  {
+   "file": "mystic",
+   "arm": "lcm-exact-sol",
+   "attention": "Sol (3 dense forwards, then 5 sparse)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0135,
+   "shimmer_p90": 0.0318,
+   "spike_height": 0.03,
+   "between": 0.0125,
+   "detail": 11.28,
+   "clip_s": 24.115,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0178
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0153
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0057
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0055
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.745
+   }
+  },
+  {
+   "file": "mystic",
+   "arm": "lcm-exact-dense",
+   "attention": "dense (all 8 forwards)",
+   "forwards": 8,
+   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+   "clips": 4,
+   "shimmer": 0.0123,
+   "shimmer_p90": 0.0257,
+   "spike_height": 0.0239,
+   "between": 0.0112,
+   "detail": 11.365,
+   "clip_s": 31.684,
+   "chili_worst_tenth": 0.0235,
+   "chili_spike_height": 0.022,
+   "vs_base": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0238
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0214
+    },
+    "softer": false
+   },
+   "vs_dense": {
+    "shimmer_p90": {
+     "verdict": "closes the gap",
+     "diff": -0.0118
+    },
+    "spike_height": {
+     "verdict": "closes the gap",
+     "diff": -0.0115
+    },
+    "softer": false
+   },
+   "background": {
+    "n": 4,
+    "outside": 0,
+    "not_valid": 0,
+    "ratio_own_median": 0.722
+   }
+  }
+ ]
+}
