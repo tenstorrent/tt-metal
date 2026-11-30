@@ -1,0 +1,53 @@
+RULES for task 1039: when LCM counts as better than Euler at a step count (written 2026-11-30 02:06 PST,
+before any clip of this task was rendered or opened; never rewritten after a result, message id 1701).
+
+Clips: 10Eros-Max v1.0 Turbo (and, with the same rules, Mystic 0.25), text jobs, 10 s (243 frames), 1344x768, dense
+(no Sol, no low-res steps, no step cache), served math, shift 12 / 3, the pipeline's export preset. Cases 1-4 of
+/home/smarton/chat-run/fx-old/fixtures.json (key video_prompt), seeds 42-44. A pair = the Euler clip and the LCM clip
+of one case and seed from the same starting noise. All numbers only between clips of the same pixel size and export.
+Lower is better for floor25 and for flicker.
+
+A. Background boil: floor25 of /home/smarton/chat-run/floor.py on every clip (8 forwards: 12 pairs).
+   S = the Euler arm's own seed spread: the standard deviation of Euler's floor25 over seeds 42-44 inside a case
+       (n-1), pooled over the four cases (root of the mean of the four variances), divided by sqrt(3): how far a
+       3-seed case mean moves with other seeds.
+   A1 over all 12 pairs: LCM is lower in at least 10 of the 12 pairs (sign test, p = 0.019), and
+   A2 over all 12 pairs: the mean of (Euler - LCM) is larger than S, and
+   A3 per case over seeds 42-44: in no case is LCM's mean above Euler's mean + S, and in at least 3 of the 4 cases
+      LCM's mean is below Euler's mean - S.
+   floor25 is "better" only when A1, A2 and A3 all hold.
+
+B. Logo: flicker of /home/smarton/chat-run/cropboil.py on case 1 seed 42, box 920 430 240 190, both arms in one sheet.
+   The sampler changes the picture, so the door logo may sit elsewhere in a clip. The box is first checked on a still
+   of each clip (by the AI, said so): where the fixed box does not hold the door logo, a box of the same size is put
+   on it for that clip, and both boxes' numbers are reported. A clip with no readable door logo has no logo number.
+   L = the Euler arm's own seed spread on this measure: the standard deviation (n-1) of Euler's door-logo flicker over
+       case 1 seeds 42, 43, 44 (same box size on the logo of each clip).
+   The logo is "better" only when LCM's flicker at seed 42 is below Euler's at seed 42 by more than L, and the mean of
+   LCM's door-logo flicker over seeds 42-44 is below Euler's mean (drift is reported, not judged).
+   If fewer than two Euler seeds or the LCM seed-42 clip show a door logo, B cannot be judged: that is a miss.
+
+"Better on both" = A and B both "better". Anything else is "not better (<which>)": no landing; the user gets the
+pairs as a proposal.
+
+C. What stops a landing even when A and B pass (each checked on the 8-forward clips; 6-forward and Mystic cells by
+   the same rules on their own clips, where a cell with one seed uses the 8-forward S and L of its own model file,
+   needs LCM lower in all 4 of its pairs and a mean gain over S*sqrt(3), and the logo gain over L):
+   C1 a new artifact in the side-by-side look: something in the LCM clips that the Euler clip of the same pair does
+      not have (washed-out or over-smooth texture, ghosting or double edges, a colour or brightness shift, flashing,
+      broken faces, hands or text, a scene change mid-clip) in 2 or more of the 12 pairs, or one severe case.
+      The look is an AI's on stills and contact sheets, not a person's; said so wherever it is reported.
+   C2 VBench (harness/bin/fasth3-score, the five dimensions of vb444.py): the LCM arm's mean over the 12 clips is
+      more than 0.005 below the Euler arm's mean on any dimension (the -0.005 hold line).
+   C3 audio's own quality worse than Euler's (t863's rule, on the track after the served export and raw): a new
+      CLIPS, NON-FINITE or NEAR SILENT flag that the Euler clip of the pair does not have; or the arm's mean
+      loudness more than 1 LU from Euler's; or loudness range or crest factor under Euler's by more than Euler's own
+      seed-to-seed spread; or, where speech can be transcribed on the host, fewer of the prompt's spoken words
+      recognised than in the Euler arm by more than Euler's own seed spread. Sync is looked at on the pairs' pages
+      only by a person: not judged here, said so.
+   C4 background stability (/home/smarton/fasth3/private/background-stability/TOOL, LCM against Euler dense of the
+      same seeds): the cell is "outside" by the tool's own rule (it swims).
+   C5 the device run of the default path on the exact landing head does not reproduce the measured LCM clip (same
+      starting noise, floor25 within 5 %).
+
+Cost is reported, not judged: render seconds of both arms per clip, set-up apart from the per-forward time.
