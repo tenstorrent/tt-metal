@@ -447,6 +447,18 @@ class TestTrays(unittest.TestCase):
         self.assertTrue(lines[-2].startswith("Final verdict: FAIL: 12 fault(s)"), lines[-2])
         self.assertEqual(self.trays(phase("tests", *many))[1], "Tray 2: FAIL (12 fault(s))")
 
+    def test_a_tray_fault_cap_lists_the_failures_before_the_warnings(self):
+        chips = [f"0000:4{u}:00.0 (UBB2/U{u})" for u in range(1, 9)]
+        warns = [check(f"gddr_act_c{i}", WARN, parts=[chips[i % 8]]) for i in range(11)]
+        drop = check("tray_power", cause="POWER", parts=TRAY2)
+        lines = verdict_lines(report(phase("tests", *warns, drop)))
+        self.assertEqual(sum(x.startswith("Fault ") for x in lines), 10)
+        fail = next(i for i, x in enumerate(lines) if x.startswith("Fault 12: FAIL "))
+        self.assertEqual(lines[fail + 1], "  Cause: POWER")
+        self.assertIn("replace UBB2's bus bar set", lines[fail + 2])
+        self.assertIn("  ... 2 more fault(s) on UBB2: all are in the report's checks", lines)
+        self.assertFalse([x for x in lines if x.startswith(("Fault 10:", "Fault 11:"))])
+
 
 class TestCauses(unittest.TestCase):
     """Cause classes, the folds of the repair line and the cause counts."""

@@ -421,9 +421,9 @@ def _tray_lines(faults: list[dict], known: Collection[int], unread: set[int], in
 
 def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str]:
     """Fault, Cause and Repair lines per WARN/FAIL check of a gating phase (one per check and chips, the stages that
-    found it named, at most CAP per tray), the Evidence lines, one line per tray, the final verdict (INCOMPLETE when
-    a gating phase errored or an HSC was not read and nothing failed) and the repairs. A fault only on a known
-    dropped tray is not reported."""
+    found it named, at most CAP per tray, FAILs first), the Evidence lines, one line per tray, the final verdict
+    (INCOMPLETE when a gating phase errored or an HSC was not read and nothing failed) and the repairs. A fault only
+    on a known dropped tray is not reported."""
     faults, stages, times, incomplete, unread, ran = {}, {}, Counter(), [], set(), False
     for name, phase in report["phases"].items():
         if not phase.get("gates", True):
@@ -449,6 +449,12 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
     rows = {k: row_of(c) for k, c in faults.items()}
     dos = _folded(faults, rows)
     lines, repairs, shown, hidden, by_cause = [], {}, Counter(), Counter(), Counter()
+    kept = set()  # the faults that take a cap slot on their tray: FAILs before WARNs
+    for key in sorted(faults, key=lambda k: faults[k]["status"] != FAIL):
+        tray = min(_trays(faults[key]), default=0)
+        if not tray or shown[tray] < CAP:
+            kept.add(key)
+            shown[tray] += 1
     for i, (key, c) in enumerate(faults.items(), 1):
         rid, row = rows[key]
         cause = c.get("cause") or (row.cause if row else "")
@@ -457,10 +463,9 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
         overheat = c["name"] == SEL_THERMAL and "power brick" in c["details"]
         repairs.setdefault((not overheat, c["status"] != FAIL, do), []).append(i)
         tray = min(_trays(c), default=0)
-        if tray and shown[tray] >= CAP:
+        if key not in kept:
             hidden[tray] += 1
             continue
-        shown[tray] += 1
         what = f"{rid} {row.fault}: " if row else ""
         lines.append(
             f"Fault {i}: {c['status']} {what}{_one_line(c, 200)} | {'; '.join(map(_chip_name, _chips(c))) or 'host'}"
