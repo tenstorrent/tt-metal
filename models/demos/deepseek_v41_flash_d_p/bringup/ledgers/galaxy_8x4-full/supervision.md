@@ -1671,3 +1671,29 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   matmul; the code is kept on branch wip/wb1-xmcast (stash 'WB.1 attempts 1-2 WIP'). FRAMEWORK F312 (no gate re-run
   before an agent after a hang; selftest, 61 passed). Lesson for the shared knowledge at curation: multicast rules above.
 - 16:40 wrap-up: nothing running, no chip locks, both branches committed (model_bringup 31, batching 59 ahead of origin; not pushed). Removed my native-port worktree (/scratch/dnijemcevic/native/tt-metal; its port/* branches stay in the repo). Owner may release the reservation after pushing.
+
+### 2026-11-30 Phase 1 (overseer, fresh session after the power cycle; node bh-glx-110-c10u02, job 245919, booted 16:16)
+- Owner plan: /home/dnijemcevic/handoff_20261130/PHASE1_PLAN.md (both branches up to date with main; steps 1-9; batching
+  first, model_bringup at steps 1 and 9). Owner: fully autonomous; never push; no tt-smi -r / scancel; /data read only.
+- Owner testing policy: correctness at op / layer level wherever possible; full-model loads only at step 1 (baselines),
+  step 2 (cross-branch single-request reference) and the final check after step 9. Every device open / model load is
+  logged here with its reason and host RAM before / after (the node was rebooted for a KMD host-RAM leak).
+- Owner (17:5x): at the end, proof of NO PERF REGRESSIONS. Method: reference = EH.L (8192 single / 4x2k / 4x1792s) and
+  MB.EHL (5120, model_bringup), same node; every step's ladder compared with the previous step and the reference by
+  overseer_tools/phase1_compare.py (device ms per rung; flag > +1.5 ms: NC.10 -> EH.L, a host-only change, already moved
+  device ms by up to +1.4 ms load to load); a flagged rung is re-measured in the same session (old tip from the backup
+  ref when needed) before it counts; a real one gets a fix task. Final table per branch: pre-Phase-1 vs final.
+- 17:36 RAM after boot: 44 GB used (36.4 GB hugetlb, 5 GB anon, ~2.5 GB unaccounted), 328 avail; / 94 GB free.
+- 17:37 backups: backup/model_bringup_pre_phase1_0ec637742fb, backup/model_bringup_batching_pre_phase1_d657e12bd61 (the 3
+  local commits F312, WB.1, wrap-up included); WB.1's uncommitted ledger state committed 1109cf46b49.
+- 17:38 box: chip locks free, no other users' device jobs; recover-hosts --skip-reset: recovery succeeded (cluster-health
+  store write failed on the /data quota, harmless).
+- 17:40 DEVICE OPEN: test_box (reason: box check after the power cycle). RAM 44 -> 44 GB used (328 avail). PASS (first try
+  failed at collection: BRINGUP_SPEC unset; my error).
+- 17:45 main pick: d8954a394ca (newest main commit, Merge Gate green; no reverts after; the nightlies / Galaxy / BH e2e
+  fail on every commit, so they cannot pick one). The owner's llk_helper_library_2711 (helper library rebased onto
+  338f065afb6, 212 commits) replaces model_bringup's older 199-commit copy of it.
+- 17:50 rebase started by a background agent in a scratch worktree (no device): A helper library -> d8954a394ca, B
+  model_bringup's 2799 commits onto it, C build + fix commits, D batching's 177 commits onto the rebased fork point.
+  Shared history rebased once (owner asked why model_bringup first: batching = model_bringup @ bcab6af973b + 177).
+- Phase 1 tasks drafted (P1.1-P1.8 batching, MB.P1 model_bringup); queued when the rebased branches land.
