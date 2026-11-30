@@ -192,7 +192,8 @@ public:
     // Byte `offset` of DRAM bank `bank`, any bank of the chip. Throws when the chip has no such bank.
     Endpoint dram(uint32_t bank, uint64_t offset) const;
 
-    // Host memory at `device_addr`, an IOVA from allocate_host_buffer() for this chip.
+    // Host memory at `device_addr`: an IOVA pinned for this chip without a NoC mapping, from allocate_host_buffer() or
+    // the caller's own pinning. Not checked: it must lie below 1 << 58 and stay pinned until copies using it finish.
     Endpoint host(uint64_t device_addr) const;
 
     // Byte `addr` of the L1 of Tensix `core`, in any coordinate system. Throws when `core` is not a Tensix.
