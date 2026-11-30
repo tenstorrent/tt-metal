@@ -6,14 +6,14 @@
 
 #include <algorithm>
 #include <tt_stl/span.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <utility>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
 #include "allocator/allocator.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include "device.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "device/device_manager.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
@@ -22,9 +22,9 @@
 #include "dispatch/dispatch_settings.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include "sub_device_types.hpp"
+#include "tt-metalium/mesh/sub_device_types.hpp"
 #include "tt_metal/impl/dispatch/device_command.hpp"
 #include "tt_metal/impl/dispatch/device_command_calculator.hpp"
 #include "tt_metal/impl/dispatch/topology.hpp"
@@ -216,13 +216,6 @@ void read_events_from_completion_queue(
     uint16_t channel,
     uint8_t cq_id,
     SystemMemoryManager& sysmem_manager) {
-    // For mock devices, the sysmem_manager is a stubbed singleton
-    // Mock cluster.read_sysmem returns zeros, so validate that and handle gracefully
-    if (sysmem_manager.env_impl().get_cluster().is_mock_or_emulated()) {
-        sysmem_manager.set_last_completed_event(cq_id, event_descriptor.get_global_event_id());
-        return;
-    }
-
     uint32_t read_ptr = sysmem_manager.get_completion_queue_read_ptr(cq_id);
     thread_local static std::vector<uint32_t> dispatch_cmd_and_event(
         (sizeof(CQDispatchCmd) + DispatchSettings::EVENT_PADDED_SIZE) / sizeof(uint32_t));
