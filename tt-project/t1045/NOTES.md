@@ -32,12 +32,18 @@ All times PST, 2026-11-30.
   in looks.json `encode_note`; do not repeat the export-encode comparison.
 - Ranks entry `"1045": 2` in harness/bin/fasth3-blx04-ranks.json (harness commit a8f5eafd): remove at the hand-off.
 
+- 04:52 job 608 ended clean (390 s, all 24 clips, results.jsonl 26 records with the two warm-ups). No second job:
+  every clip fit, and the c4 8-forward Euler control's worst tenth is 0.039 against the served clip's 0.040 (-2.5%).
+- 04:54-04:57 c4 measured and sent as two `result:` notes: 8+3 Euler miss (spike height -8.7%, worst tenth -10.3%),
+  8+3 LCM pass (-22.2%, -23.3%), 6+3 Euler pass (-20.3%, -21.2%), 6+3 LCM pass (-32.5%, -33.3%); detail up 2-7%;
+  Chili c4: 0.017 / 0.032 / 0.0300; the LCM arms land at 0.032-0.033 worst tenth, 0.031-0.032 spike height.
+- 04:59 run 3792: the measuring step (pid 2756817, nice 19, 4 threads) goes on with c1 and alley, a group in about
+  3 min; then the look sheets (numbers.done), pairs, bgstab, judge.json, first page (post.done). The CPU rule update
+  of 04:25 is acked; this run starts no CPU job beside it. Hand-off `waiting` on numbers.done.
+
 ## Next steps
-1. When first.done exists: read chain1045.results and results.jsonl (a failed job: its last 20 log lines and first
-   error line first). Controls check: c4 8-forward Euler control's worst tenth against 0.040 (turbo8e-c4); over
-   15% apart and the dense chain used one job: launch the served cross-check after `ttp occupancy blx04 --step test`:
-   `ttp detach chain1045-served --idle-ok "waits on the blx04 broker" -- bash tt-project/t1045/chain1045.sh
-   4dd5215c522ca005507889234727e1adc3a0d9cb served 1`. Else say why not.
-2. When post.done exists: the AI look on the sheets in stills/ (RULES.txt questions), write looks.json, run
-   `harness/bin/fasth3-cpu python_env/bin/python t1045/post1045.py page`, check REFINE.txt line 1 against RULES.txt.
+1. Done (04:57): job read, controls check within 15%, no served cross-check job.
+2. When numbers.done exists (stills/ and stills.json are there; pairs and bgstab may still run): the AI look on the sheets in stills/ (RULES.txt questions), write looks.json (fields:
+   looks{cell: text}, look_note, timing_note, encode_note, line1_note, not_done[], alley_reason); when post.done
+   exists run `harness/bin/fasth3-cpu python_env/bin/python t1045/post1045.py page`, check REFINE.txt line 1 against RULES.txt.
 3. Hand-off: ranks line out, tp-commit, result.json with the table as `message`, `no_push`, `cells`.
