@@ -3,7 +3,7 @@
 Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`. Result folder
 `/home/smarton/fasth3/private/lcm-sampler/` (LCM.txt holds the tables), raw data `/home/smarton/fasth3/data/t1039/`.
 
-## State at 03:10 PST 11-30
+## State at 03:18 PST 11-30
 - Step 1, comfy-check: **yes** (LCM.txt, cites at ComfyUI 77a66bf3; host test `test_lcm_step_matches_comfy_sample_lcm`).
 - Rule written first: `tt-project/t1039/RULES.txt` (commit 3b6f34716e6; never rewrite it).
 - **v1t-8f: keeps Euler (not better: floor25).** 12 pairs: Euler 0.490, LCM 0.441, LCM lower in 7 of 12, S 0.088; per
@@ -12,7 +12,11 @@ Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`. Resul
   Result note sent 03:04 PST.
 - **v1t-6f: keeps Euler (not better: floor25).** Seed 42, cases 1-4 Euler/LCM: 0.316/0.255, 0.562/0.605, 0.084/0.144,
   0.333/0.284; LCM lower in 2 of 4 (the one-seed rule needs 4). Render 13.04 s against 13.64 s. Note sent 03:08 PST.
-  Its logo crop and `verdict_v1t-6f.txt` are still to come (the table chain, or `page1039`).
+  Logo (boxes checked): Euler 0.87, LCM 0.75, L 0.046: better. `verdict_v1t-6f.txt`. Note sent 03:15 PST.
+- The pairs page exists: `lcm-sampler/index.html` (12 pairs at 8 forwards, 4 at 6; made 03:13 PST by `page1039`).
+- v1t 8f audio (C3, 12 pairs, served export, Euler/LCM): -11.4/-12.0 LUFS, range 5.1/5.5 LU, crest 13.9/14.3 dB, words
+  98.8 %/98.8 %, no flags: not worse. Note sent 03:17 PST. VBench (C2) and the background tool (C4) still run in
+  `table1039`; their lines go into LCM.txt at the next wake (they gate nothing after the miss).
 - mystic-8f, mystic-6f: pending. `chain1039` label `mystic`: blx04 job 599 submitted 03:08 PST (24 clips: 8 and 6
   forwards seed 42 both arms, then Euler seeds 43-44 at 8 forwards for Mystic's own S and L; resumes over 600 s jobs).
 - Nothing landed. A miss is a proposal with playable pairs (`index.html`, made by `judge1039.py page`), never a landing.
@@ -33,18 +37,18 @@ Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`. Resul
 - `table1039` (rc `table1039.rc`): per cell stills, logo, rule, a `result:` note, then VBench (`fasth3-score --list`),
   audio, the background tool, rule again, page. Order v1t 8, v1t 6, mystic 8, mystic 6, then the Sol cells (not
   judged: no clips). Files `tt-project/t1039/table1039.{results,log,done}`.
-- `page1039` (03:08 PST): stills and logo for v1t 6, then `judge1039.py page` (index.html) ahead of the table chain.
+- `page1039` and `rule6f1039` ended rc 0 (03:13 PST).
 - Probe for the whole thing: `ttp detach --check tt-project/state/runs/3771/table1039.rc`.
 
 ## Mine at the next wake (the chains cannot do these)
-1. Logo boxes: look at `lcm-sampler/logo/stills_<model>-<fw>f_ex1.jpg` for v1t 6, mystic 8, mystic 6; add each stem to
+1. Logo boxes: look at `lcm-sampler/logo/stills_<model>-<fw>f_ex1.jpg` for mystic 8, mystic 6 (v1t 6 is done); add each stem to
    `lcm-sampler/logo/boxes.json` (fixed box `[920, 430, 240, 190]` when it holds the door logo, else a moved same-size
    box or `"none"`); then `judge1039.py logo <model> <fw>` and `rule <model> <fw>` through
    `harness/bin/fasth3-cpu <python_env python>`; then `page`.
 2. Read `table1039.results` and the verdict files; per-cell lines 5-6 of LCM.txt (`mystic-8f: ...`, `mystic-6f: ...`);
    a `result:` note per Mystic cell with PST times; the guards of v1t 8 (VBench, audio, background tool) into LCM.txt.
-3. Look at `lcm-sampler/look/*.jpg` for the pairs not yet seen (AI on stills: say so). Seen so far: 5 of the 12
-   8-forward pairs.
+3. Look at `lcm-sampler/look/*.jpg` for the pairs not yet seen (AI on stills: say so). Seen so far: all 12 8-forward
+   pairs of v1t and cases 2 and 3 at 6 forwards (no new artifact; LCM.txt 'Looks'). Open: v1t 6f cases 1 and 4, Mystic.
 4. Only if a Mystic cell passes its own rows (LCM lower in all 4 pairs, mean gain over Mystic's S*sqrt(3), logo gain over
    its L, guards C1-C4): a landing head on origin/ltx-rt = `8c6b0079adf1` + `fd5c6682578` + one commit with the
    Mystic entry in `policy.SAMPLER_LCM_DEFAULT` and its test (model on commit2's patch; `("text", 8)` or `("text", 6)`,
