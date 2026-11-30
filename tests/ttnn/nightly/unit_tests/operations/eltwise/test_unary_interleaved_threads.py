@@ -76,7 +76,7 @@ def random_input(op_name, shape, torch_dtype):
     return (torch.rand(shape) * (hi - lo) + lo).to(torch_dtype)
 
 
-# celu runs in bf16 only: on Quasar its fp32 Dest kernel does not compile for alpha != 1 ("too few lregs").
+# celu runs in bf16 only: on Quasar its fp32 Dest kernel does not compile with alpha as a runtime arg ("too few lregs").
 OP_DTYPES = [(op, dtype) for op in OPS for dtype in DTYPES if not (op == "celu" and dtype == ttnn.float32)]
 
 
