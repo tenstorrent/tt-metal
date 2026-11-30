@@ -197,7 +197,7 @@ tile-row, tilize, REDUCE_ROW mean, subtract, untilize, copy back):
 | helps: narrow sticks, many per Tensix core | [65536, 8], S = 1024 | 64 | 35 472 | 7 721 | **4.59×** |
 | | [32768, 8], S = 512 | 64 | 18 576 | 7 087 | 2.62× |
 | | [131072, 16], S = 2048 | 64 | 69 141 | 16 364 | **4.23×** |
-| does not help: narrow, few sticks (the S_j / E_j build dominates) | [8192, 8], S = 128 | 64 | 6 057 | 6 649 | **0.91×** |
+| does not help *here*: narrow, few sticks (the S_j / E_j build dominates this cheap baseline) | [8192, 8], S = 128 | 64 | 6 057 | 6 649 | **0.91×** |
 | | [8192, 16], S = 128 | 64 | 6 016 | 11 625 | **0.52×** |
 | helps: `padded`, 1 stick per Tensix core | [64, 544], S = 1 | 64 | 5 247 | 1 324 | **3.96×** |
 | | [64, 1056], S = 1 | 64 | 7 618 | 1 584 | **4.81×** |
@@ -213,7 +213,11 @@ tile-row, tilize, REDUCE_ROW mean, subtract, untilize, copy back):
   the baseline's tile-row wastes (32 − S) / 32. The crossover is near S = 16 at W = 544 and S ≈ 4–8 at W = 96.
 - **`narrow` has a fixed cost per launch** (2W constant tiles built by the reader: one NoC zero-fill plus 32
   stores per tile) and then wins by 32 / W-fold less work per stick; it pays from ~150 sticks per Tensix core at
-  W = 8 and ~300 at W = 16 here. The same per-core step serves a `WIDTH_SHARDED` / `BLOCK_SHARDED` shard whose
+  W = 8 and ~300 at W = 16 **in this example**, whose baseline is a cheap single-step reduce. That is not a
+  threshold: in a generated per-row reduce + apply op on `WIDTH_SHARDED` / `BLOCK_SHARDED` shards, where the tilize
+  path also carries the padding through a cross-core combine, narrow flat tiles won **4.0–21.8×** at 333–10 000 sticks
+  of 4–16 elements per Tensix core (BH p150b; 2 048 sticks of 8 on 32 Tensix cores: 145 243 → 11 601 ns), and
+  building the constants with whole-word stores cut that step 3.7 → 1.7 µs. Measure on your op against its own tilize path. The same per-core step serves a `WIDTH_SHARDED` / `BLOCK_SHARDED` shard whose
   width divides 16, before the cross-core combine (see `tensix_all_reduce*` for the combine).
 - **Zero-filling L1 with RISC-V word stores is slow**: a first version of this example zeroed its staging CBs that
   way and both variants were 3–5× slower (a 128 KB fill took tens of µs). `Noc::async_write_zeros` +
