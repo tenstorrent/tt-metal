@@ -83,15 +83,20 @@ TEST_F(RouterCountersOptionTest, MaskWithoutChannelsOrPortsRejected) {
     EXPECT_ANY_THROW(with("0x1000000"));
 }
 
-TEST_F(RouterCountersOptionTest, WormholeBuildIsRefusedAndBlackholeIsNot) {
-    const RunTimeOptions opts = with("on");
+TEST_F(RouterCountersOptionTest, WormholeIsRefusedWhenTheHalIsKnownAndBlackholeIsNot) {
+    RunTimeOptions wormhole = with("on");
+    RunTimeOptions blackhole = with("on");
     const tt::tt_metal::Hal wh_hal(tt::ARCH::WORMHOLE_B0, false, false, 0, false);
     const tt::tt_metal::Hal bh_hal(tt::ARCH::BLACKHOLE, false, false, 0, false);
-    const tt::tt_metal::JitDeviceConfig wh_config{.hal = &wh_hal, .arch = tt::ARCH::WORMHOLE_B0, .max_dfbs = 32};
+    EXPECT_ANY_THROW(wormhole.ParseAllFeatureEnv(wh_hal));
+    EXPECT_NO_THROW(blackhole.ParseAllFeatureEnv(bh_hal));
+}
+
+TEST_F(RouterCountersOptionTest, BlackholeBuildAcceptsTheMask) {
+    const RunTimeOptions opts = with("0x30002");
+    const tt::tt_metal::Hal bh_hal(tt::ARCH::BLACKHOLE, false, false, 0, false);
     const tt::tt_metal::JitDeviceConfig bh_config{.hal = &bh_hal, .arch = tt::ARCH::BLACKHOLE, .max_dfbs = 32};
-    tt::tt_metal::JitBuildEnv wormhole;
     tt::tt_metal::JitBuildEnv blackhole;
-    EXPECT_ANY_THROW(wormhole.init(1, wh_config, opts, {}));
     EXPECT_NO_THROW(blackhole.init(2, bh_config, opts, {}));
 }
 

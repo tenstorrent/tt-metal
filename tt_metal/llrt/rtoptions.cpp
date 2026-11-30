@@ -4,6 +4,7 @@
 
 #include "rtoptions.hpp"
 #include "llrt/hal.hpp"  // Hal — needed for ParseAllFeatureEnv, ParseFeatureEnv, ParseFeatureRiscvMask
+#include "perf_counters/router_counters_types.h"
 
 #include <algorithm>
 #include <bit>
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -475,18 +477,21 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
                                               profiler_riscv_pmc_dm_event5 | profiler_riscv_pmc_dm_event6) != 0) {
         log_warning(tt::LogMetal, "TT_METAL_PROFILE_RISCV_PMC_DM is ignored without TT_METAL_PROFILE_RISCV_PMC.");
     }
-    TT_FATAL(
-        !(get_profiler_riscv_pmc_enabled() && get_streaming_profiler_enabled()),
-        "TT_METAL_PROFILE_RISCV_PMC writes into the device profiler buffers and cannot be combined with "
-        "TT_METAL_STREAMING_PROFILER.");
-    TT_FATAL(
-        !(get_profiler_noc_counters_enabled() && get_streaming_profiler_enabled()),
-        "TT_METAL_PROFILE_NOC_COUNTERS writes into the device profiler buffers and cannot be combined with "
-        "TT_METAL_STREAMING_PROFILER.");
-    TT_FATAL(
-        !(get_profiler_router_counters_enabled() && get_streaming_profiler_enabled()),
-        "TT_METAL_PROFILE_ROUTER_COUNTERS writes into the device profiler buffers and cannot be combined with "
-        "TT_METAL_STREAMING_PROFILER.");
+    // The counter captures write markers into the device profiler buffers. Trace-only profiling points every Tensix
+    // RISC at the first RISC's buffer, where the markers collide.
+    const std::pair<const char*, bool> marker_captures[] = {
+        {"TT_METAL_PROFILE_RISCV_PMC", get_profiler_riscv_pmc_enabled()},
+        {"TT_METAL_PROFILE_NOC_COUNTERS", get_profiler_noc_counters_enabled()},
+        {"TT_METAL_PROFILE_ROUTER_COUNTERS", get_profiler_router_counters_enabled()},
+    };
+    for (const auto& [env_name, enabled] : marker_captures) {
+        TT_FATAL(
+            !(enabled && get_streaming_profiler_enabled()),
+            "{} writes into the device profiler buffers and cannot be combined with TT_METAL_STREAMING_PROFILER.",
+            env_name);
+        TT_FATAL(
+            !(enabled && get_profiler_trace_only()), "{} cannot be combined with TT_METAL_TRACE_PROFILER.", env_name);
+    }
     // The DRAM (TT_METAL_DEVICE_PROFILER) and streaming (TT_METAL_STREAMING_PROFILER) device profilers are
     // mutually exclusive modes: their device producers overlay the same L1 profiler region with different
     // layouts, and their hosts would both drive it. Refuse here, at MetalContext construction, before any
@@ -504,22 +509,12 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
         !(get_experimental_noc_debug_dump_enabled() && (get_profiler_trace_only() || get_profiler_accumulate())),
         "TT_METAL_NOC_DEBUG_DUMP cannot be combined with TT_METAL_TRACE_PROFILER or TT_METAL_PROFILER_ACCUMULATE: "
         "the debug dump only reads the profiler DRAM buffers, and those modes keep part of their data in L1.");
-    // Trace-only profiling points every Tensix RISC at the first RISC's buffer, where the counter markers collide.
-    TT_FATAL(
-        !(get_profiler_riscv_pmc_enabled() && get_profiler_trace_only()),
-        "TT_METAL_PROFILE_RISCV_PMC cannot be combined with TT_METAL_TRACE_PROFILER.");
-    TT_FATAL(
-        !(get_profiler_noc_counters_enabled() && get_profiler_trace_only()),
-        "TT_METAL_PROFILE_NOC_COUNTERS cannot be combined with TT_METAL_TRACE_PROFILER.");
     if (get_profiler_noc_counters_enabled() && get_profiler_perf_counter_mode() != 0) {
         log_warning(
             tt::LogMetal,
             "TT_METAL_PROFILE_NOC_COUNTERS writes its markers while the Tensix counter window of "
             "TT_METAL_PROFILE_PERF_COUNTERS is open, which can move that window's L1 counters.");
     }
-    TT_FATAL(
-        !(get_profiler_router_counters_enabled() && get_profiler_trace_only()),
-        "TT_METAL_PROFILE_ROUTER_COUNTERS cannot be combined with TT_METAL_TRACE_PROFILER.");
     TT_FATAL(
         !get_profiler_dram_controller_enabled() || get_profiler_dram_counters_enabled(),
         "TT_METAL_PROFILE_DRAM_CONTROLLER needs TT_METAL_PROFILE_DRAM_COUNTERS, which opens the capture window.");
@@ -1452,17 +1447,14 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         }
 
         // TT_METAL_PROFILE_ROUTER_COUNTERS
-        // Per-launch deltas of the NoC router counters of each Tensix tile, captured by one core per tile. Value is
-        // "on" (every virtual channel summed per port, every port) or an integer mask, hex or decimal: bits 0-15 select
-        // virtual channels, bits 16-23 select ports (banks of the architecture's table), bit 24 keeps the selected
-        // virtual channels apart instead of adding them up. See
+        // Per-launch NoC router counters of each Tensix tile: "on" or a mask, see
         // tt_metal/tt-llk/docs/performance_counters/router_counters.md. Default: disabled Usage: export
         // TT_METAL_PROFILE_ROUTER_COUNTERS=0x30002
         case EnvVarID::TT_METAL_PROFILE_ROUTER_COUNTERS: {
-            constexpr unsigned long kVcBits = 0x0000FFFFul;
-            constexpr unsigned long kBankBits = 0x00FF0000ul;
-            constexpr unsigned long kPerVc = 0x01000000ul;
-            unsigned long mask = kVcBits | kBankBits;
+            constexpr unsigned long kVcBits = llk::perf::router::VC_MASK_ALL;
+            constexpr unsigned long kBankBits = llk::perf::router::BANKS_ALL;
+            constexpr unsigned long kPerVc = llk::perf::router::PER_VC;
+            unsigned long mask = llk::perf::router::OPTION_ALL;
             if (std::strcmp(value, "on") != 0) {
                 mask = parse_u32_list("TT_METAL_PROFILE_ROUTER_COUNTERS", value, 1)[0];
                 if (mask > (kVcBits | kBankBits | kPerVc)) {
@@ -2547,6 +2539,17 @@ void RunTimeOptions::ParseFabricTelemetryEnv(const char* value) {
 void RunTimeOptions::ParseAllFeatureEnv(const tt_metal::Hal& hal) {
     for (int i = 0; i < RunTimeDebugFeatureCount; i++) {
         ParseFeatureEnv((RunTimeDebugFeatures)i, hal);
+    }
+    if (get_profiler_router_counters_enabled()) {
+        TT_FATAL(
+            hal.get_arch() != tt::ARCH::WORMHOLE_B0,
+            "TT_METAL_PROFILE_ROUTER_COUNTERS is only supported on Blackhole and Quasar: Wormhole has no router "
+            "counters.");
+        if (hal.get_arch() == tt::ARCH::QUASAR) {
+            log_warning(
+                tt::LogMetal,
+                "TT_METAL_PROFILE_ROUTER_COUNTERS: the Quasar router counters are not verified on silicon.");
+        }
     }
 }
 
