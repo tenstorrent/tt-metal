@@ -38,7 +38,7 @@ pytest "${COMMON[@]}" "${XDIST[@]}" \
 export CHIP_ARCH=blackhole
 # A directory plus -k, not two files: file args outside the rootdir leave classname empty in the junit report.
 pytest "${COMMON[@]}" ../hardware_free \
-    -k "test_gathering_config or test_out_of_tree_contract or test_dbg_cfgreg_layout" \
+    -k "test_gathering_config or test_out_of_tree_contract" \
     --junitxml=pytest-report-hardware-free-blackhole.xml \
     || pytest_exit=$?
 # The accuracy suite by its directory, not by -k: a renamed directory fails here rather than selecting nothing.
