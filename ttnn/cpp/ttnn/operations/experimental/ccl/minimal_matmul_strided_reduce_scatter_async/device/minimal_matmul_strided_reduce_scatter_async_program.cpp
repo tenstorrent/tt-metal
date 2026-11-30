@@ -451,6 +451,16 @@ tt::tt_metal::WorkloadDescriptor MinimalMatmulStridedReduceScatterAsyncProgramFa
 
         std::optional<MeshCoordinate> backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
             tensor_args.input_tensor, mesh_coordinate, -1, attributes.topology, attributes.cluster_axis);
+        // A 2-device "ring" on an axis with no wrap (a pair carved from a larger mesh) has one
+        // physical neighbour; both ring directions then target it (the RS program puts the backward direction on
+        // the next link so the two fabric muxes do not share a channel).
+        if (attributes.ring_size == 2 && forward_coord.has_value() != backward_coord.has_value()) {
+            if (!forward_coord.has_value()) {
+                forward_coord = backward_coord;
+            } else {
+                backward_coord = forward_coord;
+            }
+        }
 
         // output_tensor[0] = MM output (= RS input)
         // output_tensor[1] = RS intermediate

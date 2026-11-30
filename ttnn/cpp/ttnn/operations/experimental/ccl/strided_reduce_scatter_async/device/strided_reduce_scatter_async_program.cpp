@@ -892,6 +892,10 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
 
                 std::vector<uint32_t> mux_rt_args = {};
                 const auto src_node_id = mesh_device->get_fabric_node_id(sender_device_coord);
+                // When both directions target the same neighbour (2-device pair), the backward
+                // direction rides the links after the forward direction's so each mux owns its own channel
+                const bool pair_same_neighbour =
+                    forward_coord.has_value() && backward_coord.has_value() && forward_coord.value() == backward_coord.value();
                 if (dir) {  // forward
                     const auto dst_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
@@ -899,7 +903,8 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
                 } else {
                     const auto dst_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                        *mesh_device, src_node_id, dst_node_id, link, program, {mux_logical_core});
+                        *mesh_device, src_node_id, dst_node_id, pair_same_neighbour ? link + num_links : link, program,
+                        {mux_logical_core});
                 }
                 KernelDescriptor::RTArgList mux_args;
                 mux_args.append(mux_rt_args);
@@ -1075,10 +1080,18 @@ RingStridedReduceScatterMeshWorkloadFactory::create_at(
     auto& intermediate_tensor = tensor_return_value.at(0);
     auto& output_tensor = tensor_return_value.at(1);
 
-    const auto forward_coord = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
+    auto forward_coord = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
         input_tensor, mesh_coordinate, 1, operation_attributes.topology, operation_attributes.cluster_axis);
-    const auto backward_coord = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
+    auto backward_coord = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
         input_tensor, mesh_coordinate, -1, operation_attributes.topology, operation_attributes.cluster_axis);
+    // A 2-device ring on a non-wrapping axis: both directions target the single neighbour
+    if (operation_attributes.ring_size == 2 && forward_coord.has_value() != backward_coord.has_value()) {
+        if (!forward_coord.has_value()) {
+            forward_coord = backward_coord;
+        } else {
+            backward_coord = forward_coord;
+        }
+    }
     TT_FATAL(forward_coord.has_value() || backward_coord.has_value(), "forward_coord or backward_coord is null");
 
     const uint32_t ring_index = ::ttnn::ccl::get_linearized_index_from_physical_coord(
