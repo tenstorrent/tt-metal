@@ -68,6 +68,11 @@ setting's shimmer as a multiple of full H3's on the same seeds.
 - 2026-11-29 23:22 PST: chain launched (detached, run 3751), blx04 job 557 = served.1 queued behind quad's 555 and
   FastH3's 556 (t983). Hand-off `waiting` on `bash tt-project/t1036/wait1036.sh served` (then on
   `bash tt-project/t1036/wait1036.sh all`).
+- 2026-11-29 23:48 PST: blx04 power-cycled by its broker (1 of 32 chips off the bus after quad's job 555, which the
+  broker had preempted; idle escalation). Job 557 never started: `expired` in the queue, `out/` empty, no clip lost.
+  The chain died with the host. 23:51 PST: chain relaunched (run 3759, `ttp detach chain1036 --resumable --idle-ok
+  ...`, same command); it adopted 557 as expired (no try) and submits served.2. `wait1036.sh` reads run 3759's rc.
+  Ledger entries for the data and result folders: #6728, #6729.
 - At the wake: read `chain1036.results` (one line a job, with rows), then the sheets in
   `/home/smarton/fasth3/private/dense-parity-v1t/single-pass/crops/sheets/` by the rules in RULES.txt; write each
   call into `looks.json` (`looks`: stem -> "yes" or "no: why"); when all 48 are in: line 1, summary, notes, card in
