@@ -169,7 +169,8 @@ ROWS: dict[str, Row] = {
         LOST + RESET_LOST,
         "CHIP/BOARD",
         f"{_REGLOW}; if it is lost on reset again, replace that tray's board",
-        lambda c: c.get("cause") == "CHIP/BOARD" or _named(RESET_LOST, c["name"]),
+        lambda c: c.get("cause") == "CHIP/BOARD"
+        or (_named(RESET_LOST, c["name"]) and c.get("cause") != "POWER-DOWNSTREAM"),
     ),
     "F07": Row(
         "chip drops off PCIe with 12 V good",
@@ -332,18 +333,24 @@ def row_of(check: dict) -> tuple[str, Row | None]:
 
 
 def attribute_causes(report: dict, causes: dict[int, TrayCause]) -> None:
-    """Give each WARN/FAIL lost-chip check its cause. A tray with a power finding: that cause, its reading first in the
-    details. With every HSC read and no finding: a whole tray gone is PCIE/LINK, fewer chips CHIP/BOARD."""
+    """Give each WARN/FAIL lost-chip check its cause. A tray with a power finding (its tray_power cause, else a failed
+    check caused by power, like a bus-bar HSC trip): that cause, its reading first in the details. With every HSC read
+    and no finding: a whole tray gone is PCIE/LINK, fewer chips CHIP/BOARD."""
     checks = [c for p in report["phases"].values() for c in p["checks"]]
     power = [c for c in checks if c["name"] == TRAY_POWER]
     read = bool(power) and not any(c["status"] == SKIP or HSC_UNREAD in c["details"] for c in power)
+    found = {t: (tc.cause, tc.why) for t, tc in causes.items()}
+    for c in checks:
+        if c["status"] == FAIL and c.get("cause") == "POWER" and not _named(LOST + RESET_LOST, c["name"]):
+            for t in _trays(c):
+                found.setdefault(t, ("POWER", c["details"]))
     for c in checks:
         if c["status"] not in (FAIL, WARN) or c.get("cause") or not _named(LOST + RESET_LOST, c["name"]):
             continue
-        trays = sorted(set(_trays(c)) & set(causes))
+        trays = sorted(set(_trays(c)) & set(found))
         if trays:
-            c["cause"] = causes[trays[0]].cause
-            c["details"] = "; ".join(causes[t].why for t in trays) + " — " + c["details"]
+            c["cause"] = found[trays[0]][0]
+            c["details"] = "; ".join(found[t][1] for t in trays) + " — " + c["details"]
         elif read and _trays(c):
             c["cause"] = "PCIE/LINK" if max(_trays(c).values()) >= CHIPS_PER_TRAY else "CHIP/BOARD"
 
@@ -361,8 +368,8 @@ def _repair(check: dict, row: Row | None) -> str:
 
 def _folded(faults: dict, rows: dict) -> dict:
     """Each fault's repair after the folds: a chip loss that the tray's own 12 V fault explains (power-caused, or a
-    whole tray) takes that fault's repair; a link fault with no row of its own, or a bandwidth or data fault, under a
-    bad QSFP-DD cable takes the cable's."""
+    whole tray) takes that fault's repair; a link fault with no row of its own, or a bandwidth or data fault, that
+    shares a chip with a bad QSFP-DD cable (or names none) takes the cable's."""
     dos = {k: _repair(c, rows[k][1]) for k, c in faults.items()}
     feed = {
         t: dos[k]
@@ -370,13 +377,14 @@ def _folded(faults: dict, rows: dict) -> dict:
         if c["status"] == FAIL and _named((TRAY_POWER, BUSBAR_HSC_TRIP), c["name"])
         for t in _trays(c)
     }
-    cable = next((dos[k] for k in faults if rows[k][0] == "F14"), "")
+    cables = [(set(_chips(c)), dos[k]) for k, c in faults.items() if rows[k][0] == "F14"]
     for k, c in faults.items():
         mine = [t for t, n in _trays(c).items() if t in feed and (n >= CHIPS_PER_TRAY or c.get("cause") == "POWER")]
         if mine and _named(LOST + RESET_LOST, c["name"]):
             dos[k] = feed[mine[0]]
-        elif cable and c.get("ip") == "eth" and rows[k][0] in ("", "F30", "F31"):
-            dos[k] = cable
+        elif c.get("ip") == "eth" and rows[k][0] in ("", "F30", "F31"):
+            chips = set(_chips(c))
+            dos[k] = next((do for on, do in cables if not chips or chips & on), dos[k])
     return dos
 
 

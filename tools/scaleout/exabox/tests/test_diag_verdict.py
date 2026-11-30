@@ -26,7 +26,8 @@ from diag import triage  # noqa: E402
 from diag.triage import name_root_ports  # noqa: E402
 from diag.external import normalize_external_check  # noqa: E402
 from diag.sensors import TrayCause  # noqa: E402
-from diag.verdict import NOT_DETECTED, ROWS, attribute_causes, verdict_lines  # noqa: E402
+from diag.resets import RECOUNT  # noqa: E402
+from diag.verdict import NOT_DETECTED, ROWS, attribute_causes, row_of, verdict_lines  # noqa: E402
 
 CHIP = "0000:46:00.0 (UBB2/U6)"
 TRAY2 = [f"0000:4{u}:00.0 (UBB2/U{u})" for u in range(1, 9)]
@@ -425,6 +426,11 @@ class TestCauses(unittest.TestCase):
         self.assertIn("  Cause: PCIE/LINK", lines)
         self.assertIn("lost on reset again, replace UBB3's board", lines[-1])
 
+    def test_a_reset_loss_with_a_power_downstream_cause_is_the_power_good_row(self):
+        self.assertEqual(row_of(asdict(check(RECOUNT + "_1", cause="POWER-DOWNSTREAM", parts=[CHIP])))[0], "F07")
+        self.assertEqual(row_of(asdict(check(RECOUNT + "_1", cause="CHIP/BOARD", parts=[CHIP])))[0], "F06")
+        self.assertEqual(row_of(asdict(check(RECOUNT + "_1", cause="PCIE/LINK", parts=self.TRAY3)))[0], "F06")
+
     def test_power_that_was_not_read_leaves_the_loss_unattributed(self):
         lines = self.causes(check("pcie_enum_count", parts=self.TRAY3), power=check("tray_power", SKIP, "skipped"))
         self.assertIn("  Cause: UNKNOWN", lines)
@@ -456,6 +462,12 @@ class TestCauses(unittest.TestCase):
         lines = verdict_lines(report(phase("tray_power", trip), phase("snapshot", far)))
         self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1: "), lines[-1])
         self.assertIn("; Fault 2: ", lines[-1])
+        hsc = check("busbar_hsc_trip", parts=self.TRAY3, cause="POWER", details="HSC 0x40 OFF")
+        lines = self.causes(hsc, check("busbar_chip_lost", parts=self.TRAY3))
+        self.assertIn("  Cause: POWER", lines)
+        self.assertNotIn("  Cause: PCIE/LINK", lines)
+        self.assertTrue(any(x.startswith("Fault 2: FAIL F04 ") for x in lines), lines)
+        self.assertIn("busbar_chip_lost: HSC 0x40 OFF — bad", " ".join(lines))
 
     def test_only_a_failed_power_check_lends_its_repair_to_a_chip_loss(self):
         warn = check("tray_power", WARN, "HSC 0x40 input low", parts=TRAY2)
@@ -480,6 +492,14 @@ class TestCauses(unittest.TestCase):
         self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1, 2, 3: reseat, then replace"), lines[-1])
         self.assertNotIn("slow link", lines[-1])
         self.assertIn("; Fault 4: a trace port stays inside the tray", lines[-1])
+
+    def test_a_cable_fault_lends_its_repair_only_to_faults_on_its_chips(self):
+        cable = check("eth_status_links_down", details=f"{CHIP} ch8, QSFP-DD port 5 down", ip="eth")
+        near = check("eth_bandwidth", ip="eth", parts=[CHIP])
+        far = check("eth_bandwidth", ip="eth", parts=["0000:c1:00.0 (UBB3/U1)"])
+        lines = verdict_lines(report(phase("eth", cable, near, far)))
+        self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1, 2: reseat, then replace"), lines[-1])
+        self.assertIn("; Fault 3: reseat, then replace, the cable on the slow link", lines[-1])
 
     def test_without_a_cable_fault_a_link_down_keeps_the_ip_fallback(self):
         lines = verdict_lines(report(phase("eth", check("eth_link_up", details="link 5 down", ip="eth"))))
