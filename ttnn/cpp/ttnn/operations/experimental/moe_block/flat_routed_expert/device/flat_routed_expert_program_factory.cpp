@@ -248,13 +248,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     dyn.a(FlatAddr::Counts).a(FlatAddr::Regions).lit(ng_bytes).lit(1).lit(1000000000).a(FlatAddr::Ids).lit(4 * E);
 
     // ---- compile-time options (kernels/flat_options.hpp) ----
-    const uint32_t max_experts = flat_max_experts(p);
-    const uint32_t meta_bytes = max_experts == 16 ? 512 : (max_experts == 32 ? 1024 : 2048);
-    const uint32_t dyn_need = (ng_bytes + 63) / 64 * 64 + (4 * E + 63) / 64 * 64;
-    uint32_t dyn_half = 512;
-    while (dyn_half < dyn_need) {
-        dyn_half *= 2;
-    }
+    // (the schedule page and one scratch buffer: the plan's sizes, flat_routed_expert_plan.hpp)
+    const uint32_t meta_bytes = flat_schedule_page_bytes(E);
+    const uint32_t dyn_half = flat_schedule_scratch_bytes(p.global_experts, E);
     const uint32_t nreg_gu = p.gate_up_weight_ring_blocks / p.gate_up_k_blocks;
     bool dn_reg = PIN != 0;
     for (uint32_t d = 0; d < ND && dn_reg; ++d) {

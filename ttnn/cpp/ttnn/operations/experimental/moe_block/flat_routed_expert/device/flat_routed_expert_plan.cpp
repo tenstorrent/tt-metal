@@ -120,6 +120,27 @@ std::vector<std::vector<uint32_t>> chains(
 }  // namespace plan_detail
 using namespace plan_detail;
 
+uint32_t flat_schedule_max_experts(uint32_t experts_per_chip) {
+    if (experts_per_chip <= 16) {
+        return 16;
+    }
+    return experts_per_chip <= 32 ? 32 : 64;
+}
+
+uint32_t flat_schedule_page_bytes(uint32_t experts_per_chip) {
+    // (32 B an expert of capacity >= the page's (2 + 6 x capacity) x 4 B)
+    return 32 * flat_schedule_max_experts(experts_per_chip);
+}
+
+uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip) {
+    const uint32_t need = (4 * global_experts + 63) / 64 * 64 + (4 * experts_per_chip + 63) / 64 * 64;
+    uint32_t bytes = 512;
+    while (bytes < need) {
+        bytes *= 2;
+    }
+    return bytes;
+}
+
 uint32_t FlatRoutedExpertPlan::down_k_block_tiles(uint32_t columns, uint32_t intermediate_tiles) {
     for (uint32_t k : {8u, 4u, 2u, 1u}) {
         if (k * columns <= 16 && intermediate_tiles % k == 0) {
@@ -645,7 +666,7 @@ FlatRoutedExpertPlan make_plan(
             }
             double best = worst_mean;
             int swap_i = -1, swap_slot = -1, swap_j = -1;  // (worst slot's i-th core <-> swap_slot's j-th)
-            std::vector<uint32_t> totals(n_slots);  // (each slot's total hops, once an iteration)
+            std::vector<uint32_t> totals(n_slots);         // (each slot's total hops, once an iteration)
             for (uint32_t r = 0; r < n_slots; ++r) {
                 totals[r] = slot_hops(r);
             }
@@ -702,10 +723,6 @@ FlatRoutedExpertPlan make_plan(
     }
     p.down_h_offset = al(dn_ring_max * p.weight_tile_bytes);
     const uint32_t out_bytes = al(2 * out_tiles * kBf8Tile);
-    uint32_t dyn_half = 512;  // as the program factory: CB 7 holds 4 halves of the counts / regions / ids
-    while (dyn_half < (p.global_experts * 4 + 63) / 64 * 64 + (4 * p.experts_per_chip + 63) / 64 * 64) {
-        dyn_half *= 2;
-    }
     p.down_h_buffers =
         hbuf_max >= 3 && p.down_h_offset + al(3 * p.down_h_buffer_tiles * p.h_tile_bytes) + out_bytes + 2048 <= budget
             ? 3
@@ -718,12 +735,10 @@ FlatRoutedExpertPlan make_plan(
     p.pack_cb_offset =
         p.h_local_offset + al(p.down_h_buffers * p.row_tiles_per_sub_block * p.h_tiles_per_core * p.h_tile_bytes);
     const uint32_t gu_bytes = p.pack_cb_offset + al(2048);
-    {  // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 x schedule_scratch_bytes)
-        const uint32_t se_max_e = p.experts_per_chip <= 16 ? 16 : (p.experts_per_chip <= 32 ? 32 : 64);
-        p.schedule_page_bytes = se_max_e == 16 ? 512 : (se_max_e == 32 ? 1024 : 2048);
-        p.dynamic_counts_bytes = 4 * dyn_half;
-        p.static_l1_bytes = 0;  // (every CB is in the arena)
-    }
+    // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 x schedule_scratch_bytes)
+    p.schedule_page_bytes = flat_schedule_page_bytes(p.experts_per_chip);
+    p.dynamic_counts_bytes = 4 * flat_schedule_scratch_bytes(p.global_experts, p.experts_per_chip);
+    p.static_l1_bytes = 0;  // (every CB is in the arena)
     TT_FATAL(gu_bytes <= budget, "flat_routed_expert: gate/up core arena does not fit");
     for (uint32_t t : {32u, 16u, 8u}) {
         if (p.hidden_tiles % t == 0 && t % kKBlk == 0) {
@@ -778,7 +793,8 @@ FlatRoutedExpertPlan make_plan(
         const uint32_t banks = p.dram_banks;
         TT_FATAL(
             banks >= 1 && banks <= 8 && banks == nbanks,
-            "flat_routed_expert: down bank patterns need 1-8 banks, the same as the device's (dram_banks {}, device {})",
+            "flat_routed_expert: down bank patterns need 1-8 banks, the same as the device's (dram_banks {}, device "
+            "{})",
             banks,
             nbanks);
         std::vector<std::vector<uint32_t>> pat(ND, std::vector<uint32_t>(banks, 0));
