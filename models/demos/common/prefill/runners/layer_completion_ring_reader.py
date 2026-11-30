@@ -322,9 +322,10 @@ def wait_for_layer_completions(drain, expected_layers: int, *, timeout_s: float 
         drain.wait_for(expected_layers, timeout_s=timeout_s)
     except TimeoutError as e:
         logger.warning(f"[layer-completion] {e}")
+    failed = reader.failed_chunks + sum(cov.failed for cov in reader.chunks.values())
     logger.info(
         f"[layer-completion] drain: {reader.total_layers}/{expected_layers} layers, "
-        f"{reader.completed_chunks} chunk(s) complete ({reader.failed_chunks} failed), {len(reader.chunks)} open, "
+        f"{reader.completed_chunks} chunk(s) complete, {len(reader.chunks)} open, {failed} failed, "
         f"{reader.processed} messages"
     )
     return reader.total_layers

@@ -81,6 +81,7 @@ def test_try_pop_refuses_a_flagged_record(ring, expect_error):
     writer_mod.LayerCompletionRingWriter(ring).chunk_failed(slot_id=5, pos_start=5120, pos_end=10213)
     with expect_error(RuntimeError, "use try_pop_with_flags"):
         ring.try_pop()
+    assert ring.try_pop_with_flags() is None
 
 
 def test_unknown_flags_are_refused(ring, expect_error):

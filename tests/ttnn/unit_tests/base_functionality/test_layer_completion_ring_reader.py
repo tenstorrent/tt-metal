@@ -255,6 +255,7 @@ def test_a_failed_chunk_record_may_follow_some_of_its_layers():
     while d.step():
         pass
     assert completed == [((0, 0, 128), True)]
+    assert d.failed_chunks == 1
 
 
 def test_unknown_flags_raise():
