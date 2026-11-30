@@ -82,7 +82,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterProgramFactory::create
     const uint32_t unpadded_row_size_nbytes = a.padded_shape()[3] * a.element_size();
     const uint32_t padded_row_size_nbytes =
         output_shape[3] * a.element_size();  // Assuming output is same datatype as input
-    TT_ASSERT(
+    TT_FATAL(
         unpadded_row_size_nbytes <= padded_row_size_nbytes, "Padded output tensor size should be >= input tensor size");
     const uint32_t padded_row_diff_size_nbytes = padded_row_size_nbytes - unpadded_row_size_nbytes;
 

@@ -145,7 +145,7 @@ std::vector<SegmentMapData> reshape_map_output_page(
     const uint32_t ho_sz = std::min(output_shape[-2] - ho_0, tile_shape[0]);
     const uint32_t wo_sz = std::min(output_shape[-1] - wo_0, tile_shape[1]);
 
-    TT_ASSERT(co_0 < output_shape[0]);
+    TT_FATAL(co_0 < output_shape[0], "co_0 < output_shape[0]");
 
     TileIterator output_tile_iterator(ho_0, wo_0, ho_sz, wo_sz);
 
@@ -156,18 +156,18 @@ std::vector<SegmentMapData> reshape_map_output_page(
         const auto [ho, wo] = *output_tile_iterator;
         const auto offset_o = tensor_idxs_to_faced_tile_offset(ho, wo, tile_shape, face_shape);
 
-        TT_ASSERT(ho < output_shape[1], "{} {}", ho, output_shape[1]);
-        TT_ASSERT(wo < output_shape[2], "{} {}", wo, output_shape[2]);
-        TT_ASSERT(offset_o < tile_shape[0] * tile_shape[1]);
+        TT_FATAL(ho < output_shape[1], "{} {}", ho, output_shape[1]);
+        TT_FATAL(wo < output_shape[2], "{} {}", wo, output_shape[2]);
+        TT_FATAL(offset_o < tile_shape[0] * tile_shape[1], "offset_o < tile_shape[0] * tile_shape[1]");
 
         const auto [ci, hi, wi] = idxs_to_reshaped_idxs(co_0, ho, wo, output_shape, input_shape);
         const auto page_idx_i = tensor_idxs_to_page_idx(ci, hi, wi, input_shape, tile_shape, tile_dims_input);
         const auto offset_i = tensor_idxs_to_faced_tile_offset(hi, wi, tile_shape, face_shape);
 
-        TT_ASSERT(ci < input_shape[0]);
-        TT_ASSERT(hi < input_shape[1], "hi: {} input_shape[1]: {} ", hi, input_shape[1]);
-        TT_ASSERT(wi < input_shape[2], "wi: {} input_shape[2]: {} ", wi, input_shape[2]);
-        TT_ASSERT(offset_i < tile_shape[0] * tile_shape[1]);
+        TT_FATAL(ci < input_shape[0], "ci < input_shape[0]");
+        TT_FATAL(hi < input_shape[1], "hi: {} input_shape[1]: {} ", hi, input_shape[1]);
+        TT_FATAL(wi < input_shape[2], "wi: {} input_shape[2]: {} ", wi, input_shape[2]);
+        TT_FATAL(offset_i < tile_shape[0] * tile_shape[1], "offset_i < tile_shape[0] * tile_shape[1]");
 
         if (map_data.contains(page_idx_i)) {
             if (page_idx_i == prev_page_idx_i && offset_i - prev_offset_i == 1 && offset_o - prev_offset_o == 1) {
@@ -319,7 +319,7 @@ tt::tt_metal::ProgramDescriptor build_reshape_tiled_program(
                 ? split_work_to_cores(operation_attributes.sub_core_grid.value(), num_output_pages)
                 : split_work_to_cores(grid, num_output_pages);
 
-    TT_ASSERT(num_cores <= num_output_pages);
+    TT_FATAL(num_cores <= num_output_pages, "num_cores <= num_output_pages");
 
     ProgramDescriptor desc;
 

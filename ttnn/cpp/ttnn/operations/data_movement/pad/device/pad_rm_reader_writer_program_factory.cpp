@@ -60,7 +60,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterProgramFactory::create
 
     uint32_t unpadded_row_size_nbytes = a.padded_shape()[3] * a.element_size();
     uint32_t padded_row_size_nbytes = output_shape[3] * a.element_size();  // Assuming output is same datatype as input
-    TT_ASSERT(
+    TT_FATAL(
         unpadded_row_size_nbytes <= padded_row_size_nbytes, "Padded output tensor size should be >= input tensor size");
 
     TT_FATAL(output.is_allocated(), "Output buffer should be allocated on device!");
