@@ -40,20 +40,16 @@ inline void calculate_swiglu_gate_bw() {
         vFloat es;
         {
             vFloat a = setsgn(vFloat(dst_reg[d]), 0);
-            vFloat core_t = (-a) * 1.4426950216293335f;
+            vFloat core_t = (-a) * vConstFloatPrgm0;  // log2(e); core_t <= 0
             v_if(core_t < -191.0f) {
                 core_t = -191.0f;
-            }
-            v_elseif(core_t > 127.0f) {
-                core_t = 127.0f;
             }
             v_endif;
             vFloat core_f = core_t + 12582912.0f;
             vFloat core_n = core_f - 12582912.0f;
             vInt core_k = as<vInt>(core_f) - 1262485504;
             vFloat core_r = core_t - core_n;
-            vFloat core = 0.00958237424492836f;
-            core = core * core_r + 0.05590646713972092f;
+            vFloat core = vConstFloatPrgm1 * core_r + vConstFloatPrgm2;
             core = core * core_r + 0.24024108052253723f;
             core = core * core_r + 0.6931241750717163f;
             core = core * core_r + 1.0f;
@@ -67,21 +63,16 @@ inline void calculate_swiglu_gate_bw() {
             v_endif;
             es = core;
         }
-        // P = 1 / (1 + e) by Newton's method, e = exp(-|x|): s(x) and s(-x) are P and N = e * P in the order of x's
-        // sign.
+        // P = 1 / (1 + e), e = exp(-|x|): the hardware's 7-bit reciprocal and two Newton steps, an error of about
+        // 2^-28 on 1 + e in [1, 2]. s(x) and s(-x) are P and N = e * P in the order of x's sign.
         vFloat P;
         vFloat N;
         {
             vFloat e = es * 5.421010862427522e-20f;
             vFloat denominator = e + 1.0f;
-            P = denominator * -0.5f + 1.4571068286895752f;
+            P = approx_recip(denominator);
             P = P * (-denominator * P + 2.0f);
             P = P * (-denominator * P + 2.0f);
-            P = P * (-denominator * P + 2.0f);
-            v_if(e < 2.9802322387695312e-08f) {
-                P = 1.0f;
-            }
-            v_endif;
             N = e * P;
         }
         vFloat x = dst_reg[d];
@@ -90,10 +81,10 @@ inline void calculate_swiglu_gate_bw() {
         v_if(x < 0.0f) {
             S = N;
             T = P;
-            // For x <= -ln(2) * 100, s(x) < 2^-100: both products are formed with s(x) at 2^64 times its value, so
-            // they stay in range near the bottom of fp32, rounded to BF16 there and scaled back below. s(x) * 2^64 is
-            // below 2^-36, so they cannot overflow.
-            v_if(x <= -69.31472778320312f) {
+            // For x <= -64, s(x) < 2^-92: both products are formed with s(x) at 2^64 times its value, so they stay
+            // in range near the bottom of fp32, rounded to BF16 there and scaled back below. s(x) * 2^64 is below
+            // 2^-28, so they cannot overflow.
+            v_if(x <= -64.0f) {
                 S = es * P;
             }
             v_endif;
@@ -102,7 +93,7 @@ inline void calculate_swiglu_gate_bw() {
         vFloat dup = vFloat(dst_reg[kTile + d]) * (x * S);
         vFloat dgate = vFloat(dst_reg[kTile + d]) * (vFloat(dst_reg[2 * kTile + d]) * (S * (1.0f + (T * x))));
         x = dst_reg[d];
-        v_if(x <= -69.31472778320312f) {
+        v_if(x <= -64.0f) {
             dgate = convert<vFloat16b>(dgate, RoundMode::Nearest) * 5.421010862427522e-20f;
             dup = convert<vFloat16b>(dup, RoundMode::Nearest) * 5.421010862427522e-20f;
         }
@@ -123,6 +114,13 @@ inline void calculate_swiglu_gate_bw() {
         dst_reg[d] = dgate;
         dst_reg[kTile + d] = dup;
     }
+}
+
+// Three constants of calculate_swiglu_gate_bw that are neither BF16 nor FP16, which would take two loads each.
+inline void swiglu_gate_bw_init() {
+    sfpi::vConstFloatPrgm0 = 1.4426950216293335f;   // log2(e)
+    sfpi::vConstFloatPrgm1 = 0.00958237424492836f;  // the two highest coefficients of 2^r on [-0.5, 0.5]
+    sfpi::vConstFloatPrgm2 = 0.05590646713972092f;
 }
 
 #endif  // TRISC_MATH
@@ -150,6 +148,7 @@ MATH(static_assert(!DST_ACCUM_MODE, "swiglu_gate_bw_tile evaluates BF16 DEST"));
  */
 ALWI void swiglu_gate_bw_tile_init() {
     MATH(SFPU_UNARY_INIT(unused));
+    MATH(ttml::metal::sfpu::swiglu_gate_bw_init());
 }
 
 /**
