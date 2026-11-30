@@ -1,21 +1,23 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Refinement 13 same-session device-time A/B (not collected by default: leading underscore).
+r"""Refinement 13 same-session device-time A/B (not collected by default: leading underscore).
 
 Every golden perf case (feature_spec._PERF_CASES, in its golden placement / layout / in_place / output memory) runs
-twice in one process: first through a pre-R13 copy of the op (package ttnn.operations._gn_r13_base: this tree with
-the compute kernel from commit 1f04bfa4), then through the current op. Build the copy first:
+twice in one process: first through a pre-R13 copy of the op (package ttnn.operations._gn_r13_base: the whole op -
+Python, compute, reader, writer, vendor - at commit 1f04bfa4; the R13 debug changed the writer and the program
+descriptor too), then through the current op. Build the copy first:
 
     B=ttnn/ttnn/operations/_gn_r13_base; S=ttnn/ttnn/operations/groupnorm_sc_N_1_HW_C_b
-    mkdir -p $B/kernels && cp $S/*.py $B/ && cp -r $S/kernels/vendor $S/kernels/*_reader.cpp $S/kernels/*_writer.cpp \
-        $B/kernels/ && git show 1f04bfa4:$S/kernels/groupnorm_sc_N_1_HW_C_b_compute.cpp > $B/kernels/<same name>
+    mkdir -p $B/kernels/vendor && for f in $(git ls-tree -r --name-only 1f04bfa4 $S/ | grep -E "^$S/[^/]+\.py$|^$S/kernels/"); \
+        do git show 1f04bfa4:$f > $B/${f#$S/}; done
 
 and run under the profiler:
 
     [R13_AB_CASES=rm_ip,tile_] scripts/run_safe_pytest.sh --profile --no-py-zones <this file>
 
-The GenericOp rows of ops_perf_results alternate base, r13 per case (case order = test order); the large-mean cases
+The GenericOp rows of ops_perf_results alternate base, r13 per case (case order = test order; R13_AB_REPS repeats the
+sequence; perf_experiments/r13_ab/parse_abn.py groups them); the large-mean cases
 (LARGE_MEAN, centred pass 2 on r13) are informational, not part of the 3% gate. No correctness check here.
 """
 
@@ -47,14 +49,26 @@ def _pick(cases):
     return [c for c in cases if not _SEL or any(t in c[0] for t in _SEL)]
 
 
-def _variants():
-    base_mod = importlib.import_module("ttnn.operations._gn_r13_base")
-    if os.environ.get("R13_AB_ZONES"):  # per-chunk device zones in both builds (breakdowns only)
-        import ttnn.operations.groupnorm_sc_N_1_HW_C_b as cur_mod
+# R13_AB_EXTRA=<package>[,<package>...]: more ttnn.operations.<package> op copies, run between base and r13 (e.g.
+# _gn_r13_commit, the op at the Refinement 13 commit 13718f2c), so the CSV holds 2 + len(extra) rows per case.
+_EXTRA = [t for t in os.environ.get("R13_AB_EXTRA", "").split(",") if t]
 
-        base_mod.TUNING_OVERRIDES["chunk_zones"] = True
-        cur_mod.TUNING_OVERRIDES["chunk_zones"] = True
-    return [("base", base_mod.groupnorm_sc_N_1_HW_C_b), ("r13", op_r13)]
+
+# R13_AB_REPS=<n>: run the variant sequence n times per case (interleaved), for cases whose single-run device time is
+# noisy (the L1-interleaved xtts cases swing several % between identical builds); parse_abn.py takes the median.
+_REPS = int(os.environ.get("R13_AB_REPS", "1"))
+
+
+def _variants():
+    import ttnn.operations.groupnorm_sc_N_1_HW_C_b as cur_mod
+
+    mods = [("base", importlib.import_module("ttnn.operations._gn_r13_base"))]
+    mods += [(e, importlib.import_module(f"ttnn.operations.{e}")) for e in _EXTRA]
+    mods += [("r13", cur_mod)]
+    if os.environ.get("R13_AB_ZONES"):  # per-chunk device zones in every build (breakdowns only)
+        for _, m in mods:
+            m.TUNING_OVERRIDES["chunk_zones"] = True
+    return [(name, m.groupnorm_sc_N_1_HW_C_b) for name, m in mods]
 
 
 def _input_cfg(inputs, layout, device):
@@ -80,7 +94,7 @@ def _run(device, inputs, layout, in_place, eps, mean=0.0, std=1.0):
     cfg = _input_cfg(inputs, layout, device)
     out_kw = {"memory_config": ttnn.L1_MEMORY_CONFIG} if inputs[2:] == ("L1",) else {}
     budgets = []
-    for name, fn in _variants():
+    for name, fn in _variants() * _REPS:
         tt_x = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=cfg)
         budgets.append(l1_cb_budget(device))
         out = fn(tt_x, G, gamma=g, beta=b, eps=eps, in_place=in_place, **out_kw)

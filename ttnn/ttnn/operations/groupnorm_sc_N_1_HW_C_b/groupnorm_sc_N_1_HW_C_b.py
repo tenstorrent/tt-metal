@@ -33,7 +33,10 @@ TUNING_OVERRIDES = {
     "max_resident_chunks": None,
     "chunk_tiles_target": None,
     "max_cores": None,
-    # Gathered rows per unit core (1 or 2); None = GATHER_ROWS_CHOICES (2 where it fits, else 1). Tests of the fallback.
+    # Exact (hi / lo) moment combine, Refinement 13 debug; None = a Float32 input only (program descriptor
+    # GATHER_ROWS_CHOICES comment). Gathered rows per unit core (1 or 2; exact plans only); None = 2 where it fits,
+    # else 1. Tests of the precision paths and the fallback.
+    "exact_moments": None,
     "gather_rows": None,
     # Profiling only: compile the per-chunk device zones in (perf_instrumentation.hpp). No effect without the profiler.
     "chunk_zones": None,

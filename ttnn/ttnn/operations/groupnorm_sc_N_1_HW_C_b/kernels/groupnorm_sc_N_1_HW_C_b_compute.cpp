@@ -142,6 +142,12 @@ constexpr uint32_t VC_LAST = get_compile_time_arg_val(15);
 // row, which the root's sender sum reads as tf32 (one truncation stage, the collapse stays exact).
 constexpr uint32_t GATHER_ROWS = get_compile_time_arg_val(16);
 static_assert(GATHER_ROWS == 1 || GATHER_ROWS == 2, "gather rows per sender: 1 or 2");
+// Refinement 13 debug: the exact moment combine (CT 17; plan.exact_moments, a Float32 input's default). 1: the
+// per-channel moments are split hi / lo before the collapse (moments_finish_sfpu) and the collapse post-compute
+// re-splits (GATHER_ROWS 2) or folds (1) its partial. 0 (bf16 / bfloat8_b): neither - both matmuls read the moments
+// as tf32, which a bf16 / bfloat8_b output's own rounding (2^-9 / 2^-7) dominates.
+constexpr bool EXACT_MOMENTS = get_compile_time_arg_val(17) != 0;
+static_assert(GATHER_ROWS == 1 || EXACT_MOMENTS, "the hi / lo gathered pair needs the exact moments");
 constexpr uint32_t OP_ROWS = 0xFFFF;
 constexpr uint32_t OP_STAGED = 1u << 16;
 constexpr uint32_t OP_SEG_END = 1u << 17;
@@ -495,7 +501,7 @@ sfpi_inline void fold_partial_sfpu() {
 
 // The end of the last window: shift correction (when the window captured -k), then the COL_MASK lane mask (which
 // also clears whatever the correction made of a padding lane's unspecified pilot value), then the hi / lo split of
-// both moments (a window with no rows holds zeros, whose split is zero: nothing to do).
+// both moments (EXACT_MOMENTS; a window with no rows holds zeros, whose split is zero: nothing to do).
 sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int vc) {
     if (shift) {
         shift_correct_vector<0, 0>();
@@ -511,9 +517,11 @@ sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int 
             col_mask_vector<1, 1>(base, vc);
         }
     }
-    if (shift) {
-        split_hi_lo_tile<0>();   // S at DEST 0
-        split_hi_lo_tile<32>();  // Q at DEST 1
+    if constexpr (EXACT_MOMENTS) {
+        if (shift) {
+            split_hi_lo_tile<0>();   // S at DEST 0
+            split_hi_lo_tile<32>();  // Q at DEST 1
+        }
     }
 }
 #endif
@@ -531,7 +539,10 @@ struct FoldPartialLo {
         MATH((_llk_math_eltwise_unary_sfpu_params_(fold_partial_sfpu, 0, ckernel::VectorMode::None)));
     }
 };
-using CollapsePostCompute = std::conditional_t<GATHER_ROWS == 2, SplitPartialHiLo, FoldPartialLo>;
+using CollapsePostCompute = std::conditional_t<
+    GATHER_ROWS == 2,
+    SplitPartialHiLo,
+    std::conditional_t<EXACT_MOMENTS, FoldPartialLo, gn_kernel_lib::NoPostCompute>>;
 
 // rows tile rows of W tiles from ring tile row row0 of cb_input_tiles (row r, channel tile c at (row0 + r)*W + c).
 // Channel tiles c >= w_valid (a padded TILE slice) contribute nothing (their accumulators stay at DEST's zero).
@@ -932,7 +943,7 @@ ALWI void normalize_untilize_chunk(uint32_t rows_valid, bool centred) {
 // Collapse: [1 x W] per-channel row x the map [W x 1] (in1, resident, never popped) -> one tile. The matmul keeps
 // rows apart, so the sums row adds the channel lanes' hi values and row PARTIAL_LO_ROW their lo values; the
 // post-compute re-splits the sums row for the root's tf32 sender sum (split_hi_lo_vector), or (GATHER_ROWS == 1)
-// folds the lo row back into it.
+// folds the lo row back into it; without EXACT_MOMENTS the row is the plain fp32 sum of tf32 lanes (no post-compute).
 ALWI void collapse_with_map(CircularBuffer& in0, CircularBuffer& map, CircularBuffer& out) {
     matmul_block<
         false,

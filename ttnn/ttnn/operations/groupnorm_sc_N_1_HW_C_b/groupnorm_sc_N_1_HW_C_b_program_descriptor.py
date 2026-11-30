@@ -86,12 +86,17 @@ BF16_TILE_BYTES = 2048  # the bf16 CBs whatever the tensors' dtypes: group map, 
 F32_TILE_BYTES = 4096  # the Float32 statistic CBs
 FACE_ROW0_READ_BYTES = 64  # a TILE pilot / gamma read: row 0 (+ row 1 for bf16) of one face, one 64 B DRAM read
 GATHER_SEMAPHORE_ID = 0
-# Gathered rows per unit core (plan.gather_rows; writer CT 16 GATHER_ROWS_PER_CORE, compute CT 16 GATHER_ROWS). 2: each
-# partial lane travels as hi (tf32-exact) + lo, so the root's tf32 sender-sum matmul adds it whole (Refinement 13
-# debug, compute split_hi_lo_vector). 1: the lo row folds back into the sums row, which the sender sum reads as tf32 -
-# only where the 2 * R extra Float32 tiles of the hi / lo pair leave no feasible plan (bfloat8_b at W >= 65 channel
-# tiles; no golden shape's blocking changes). R, the gathered tile pairs per image, is ceil(gather_rows * unit
-# cores / 32). Tried in this order; tuning "gather_rows" pins one (tests of the fallback).
+# Exact moment combine (plan.exact_moments; compute CT 17 EXACT_MOMENTS; Refinement 13 debug). The collapse and the
+# root's sender sum are matmuls that read their fp32 moments as tf32; with a pilot far from its group mean that
+# truncation (2^-11) is amplified by the var = Q2/n - mean'^2 cancellation past a Float32 output's tolerance. Exact:
+# every moment lane crosses both matmuls as hi (tf32-exact) + lo. Default: a Float32 input only - a bf16 / bfloat8_b
+# output rounds at 2^-9 / 2^-7 and every such golden cell passes without it, while its SFPU splits and the second
+# gathered row cost +1..4 % on the short sharded bf16 perf cases (changelog). Tuning "exact_moments" pins it.
+# Gathered rows per unit core (plan.gather_rows; writer CT 16 GATHER_ROWS_PER_CORE, compute CT 16 GATHER_ROWS), exact
+# plans only: 2 = hi + lo rows, so the root's tf32 sender sum adds each lane whole; 1 = the lo row folds back into the
+# sums row (the collapse stays exact, the sender sum truncates) - only where the 2 * R extra Float32 tiles leave no
+# feasible plan. R, the gathered tile pairs per image, is ceil(gather_rows * unit cores / 32). Tried in this order;
+# tuning "gather_rows" pins one (tests of the fallback). A plain plan gathers 1 row.
 GATHER_ROWS_CHOICES = (2, 1)
 MCAST_FIRST_SEMAPHORE_ID = 1
 
@@ -420,6 +425,7 @@ class GroupNormPlan:
     ring_pages: int = 0  # RM ops path: the tilized ring holds every piece's tile rows
     pilot_cols: int = 1  # sharded: core columns of a statistic unit (the RM pilot's span reads, one per column)
     gather_rows: int = 2  # gathered rows per unit core (GATHER_ROWS_CHOICES): 2 = hi + lo, 1 = the folded sum
+    exact_moments: bool = False  # hi / lo moments through the collapse (and gather_rows 2: the sender sum)
     fmt: Formats = field(default_factory=Formats)  # page formats (Refinement 4)
 
 
@@ -550,39 +556,50 @@ def plan_or_raise(input_tensor, num_groups, *, has_gamma, has_beta, in_place=Fal
     """Build the blocking plan; NotImplementedError when no feasible column-slice count exists. fmt: the page
     formats (formats_of(input, gamma, beta)); None = the input's dtype with bf16 ROW_MAJOR gamma / beta. out_l1
     (interleaved input only): the output will be an L1 interleaved TILE tensor, allocated after this plan.
-    The gathered rows per unit core follow GATHER_ROWS_CHOICES: the first that leaves a feasible plan."""
+    Exact moments (a Float32 input, or tuning "exact_moments"): the gathered rows per unit core follow
+    GATHER_ROWS_CHOICES, the first that leaves a feasible plan; otherwise 1."""
     tuning = _tuning()
     if fmt is None:
         fmt = Formats(in_dtype=input_tensor.dtype)
+    exact = tuning.get("exact_moments")
+    exact = fmt.in_dtype == ttnn.float32 if exact is None else bool(exact)
     pinned = tuning.get("gather_rows")
-    choices = GATHER_ROWS_CHOICES if pinned is None else (int(pinned),)
+    choices = (GATHER_ROWS_CHOICES if exact else (1,)) if pinned is None else (int(pinned),)
+    assert exact or choices == (1,), "the hi / lo gathered pair needs the exact moments"
     for i, gather_rows in enumerate(choices):
         try:
-            if input_tensor.is_sharded():
-                assert not out_l1, "a sharded input's output keeps the input's shard spec"
-                return _plan_sharded(
-                    input_tensor,
-                    num_groups,
-                    has_gamma=has_gamma,
-                    has_beta=has_beta,
-                    in_place=in_place,
-                    tuning=tuning,
-                    fmt=fmt,
-                    gather_rows=gather_rows,
-                )
-            return _plan_interleaved(
-                input_tensor,
-                num_groups,
-                has_gamma=has_gamma,
-                has_beta=has_beta,
-                tuning=tuning,
-                fmt=fmt,
-                out_l1=out_l1,
-                gather_rows=gather_rows,
-            )
+            plan = _plan_for(input_tensor, num_groups, has_gamma, has_beta, in_place, tuning, fmt, out_l1, gather_rows)
+            plan.exact_moments = exact
+            return plan
         except NotImplementedError:
             if i == len(choices) - 1:
                 raise
+
+
+def _plan_for(input_tensor, num_groups, has_gamma, has_beta, in_place, tuning, fmt, out_l1, gather_rows):
+    """The sharded / interleaved plan at gather_rows gathered rows per unit core (NotImplementedError: none)."""
+    if input_tensor.is_sharded():
+        assert not out_l1, "a sharded input's output keeps the input's shard spec"
+        return _plan_sharded(
+            input_tensor,
+            num_groups,
+            has_gamma=has_gamma,
+            has_beta=has_beta,
+            in_place=in_place,
+            tuning=tuning,
+            fmt=fmt,
+            gather_rows=gather_rows,
+        )
+    return _plan_interleaved(
+        input_tensor,
+        num_groups,
+        has_gamma=has_gamma,
+        has_beta=has_beta,
+        tuning=tuning,
+        fmt=fmt,
+        out_l1=out_l1,
+        gather_rows=gather_rows,
+    )
 
 
 def _plan_interleaved(input_tensor, num_groups, *, has_gamma, has_beta, tuning, fmt, out_l1, gather_rows):
@@ -1235,7 +1252,8 @@ def create_program_descriptor(plan, input_tensor, output_tensor, *, gamma=None, 
             int(plan.ops_path),
             plan.gx,  # Refinement 6: interleaved column slices per image (the last one holds VC_LAST channels)
             plan.vc_last or map_period,
-            plan.gather_rows,  # Refinement 13 debug: gathered rows per sender (2: hi + lo, 1: folded)
+            plan.gather_rows,  # Refinement 13 debug: gathered rows per sender (2: hi + lo, 1: folded / plain)
+            int(plan.exact_moments),  # Refinement 13 debug: hi / lo moments through the collapse
         ]
 
     # The writer is built once per role (IS_ROOT is compile-time): each binary carries only its own mcast pipe
