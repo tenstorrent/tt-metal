@@ -60,22 +60,28 @@ ALWI void matmul_block_math_dynamic_throttle(
     std::uint32_t rt_dim) {
     LLK_SAN_FUNCTION();
 #ifndef ARCH_QUASAR
-    // Dynamic throttling is only available on Blackhole architecture
-    // Check firmware-controlled throttle enable flag (even = no throttle, odd = throttle)
-    volatile std::uint32_t mm_throttle_en = *(throttle_ptr) % 2;
-    if (mm_throttle_en) {
-        if (throttled_mop_status != 1) {
-            MATH((
-                llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE_MAX>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
-            throttled_mop_status = 1;
-        }
-        MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE_MAX>(idst, ct_dim, rt_dim)));
-    } else {
-        if (throttled_mop_status != 0) {
-            MATH((llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
-            throttled_mop_status = 0;
-        }
+    if constexpr (MM_THROTTLE >= MM_THROTTLE_MAX) {
+        // Already at or above the firmware dynamic-throttle ceiling; never weaken a stricter compile-time throttle.
         MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(idst, ct_dim, rt_dim)));
+    } else {
+        // Dynamic throttling is only available on Blackhole architecture
+        // Check firmware-controlled throttle enable flag (even = no throttle, odd = throttle)
+        volatile std::uint32_t mm_throttle_en = *(throttle_ptr) % 2;
+        if (mm_throttle_en) {
+            if (throttled_mop_status != 1) {
+                MATH((llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE_MAX>(
+                    in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
+                throttled_mop_status = 1;
+            }
+            MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE_MAX>(idst, ct_dim, rt_dim)));
+        } else {
+            if (throttled_mop_status != 0) {
+                MATH((
+                    llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
+                throttled_mop_status = 0;
+            }
+            MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(idst, ct_dim, rt_dim)));
+        }
     }
 #endif
 }

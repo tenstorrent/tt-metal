@@ -647,7 +647,6 @@ inline void _llk_math_matmul_no_mop_(
                     }
                 }
             }
-        }
             else
             {
                 // Non-throttled execution - use replay

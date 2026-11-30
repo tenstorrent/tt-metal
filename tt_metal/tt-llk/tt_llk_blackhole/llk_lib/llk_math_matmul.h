@@ -455,10 +455,10 @@ inline void matmul_configure_mop(
 /**
  * @brief Emit one throttled MVMUL sequence for a full 32x32 tile, interleaving NOPs to cap matmul throughput.
  *
- * Each Level specialization (1..5) uses a different NOP-to-MVMUL ratio, yielding progressively lower throughput
- * (Level 1 ~73% of max down to Level 5 ~33%).
+ * Each Level specialization (1..6) uses a different NOP-to-MVMUL ratio, yielding progressively lower throughput
+ * (Level 1 ~73% of max down to Level 6 ~25%).
  *
- * @tparam Level: Throttle level, values = <1/2/3/4/5>
+ * @tparam Level: Throttle level, values = <1/2/3/4/5/6>
  */
 template <int Level>
 void run_throttled_sequence();
@@ -731,13 +731,10 @@ inline void matmul_configure_mop_throttled(
  * @ref matmul_throttle_supports_tile rejects the geometry and the fallback below applies.
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; 0 disables throttling, valid throttled range is {1,2,3,4,5}.
- *         Throttling is a throughput cap, not a correctness input, so a requested level is silently
- *         dropped where the throttled MOP cannot serve the geometry: levels 1-3 fall back to the
- *         unthrottled MOP on any tile @ref matmul_throttle_supports_tile rejects. Levels 4-5 at high
- *         fidelity do NOT -- @ref matmul_throttle_drives_phases holds there, so the fallback would
- *         execute every fidelity phase math_fidelity times over, and those levels keep the throttled
- *         MOP. Pairing them with a tile the throttled MOP does not support wedges the math thread.
+ * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; 0 disables throttling, valid throttled range is {1,2,3,4,5,6}.
+ *         Throttling is a throughput cap, not a correctness input, so a requested level falls back to
+ *         the unthrottled MOP on any tile @ref matmul_throttle_supports_tile rejects; @ref llk_matmul_throttled_mop_live
+ *         tells @ref _llk_math_matmul_ which MOP is live so levels 4-6 at high fidelity also fall back safely.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
  * @param in0_tile_c_dim: Column dimension of an in0 tile.
  * @param in1_tile_r_dim: Row dimension of an in1 tile.
