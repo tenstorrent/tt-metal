@@ -20,30 +20,16 @@ def from_channel_last_ttnn(ttnn_tensor, output_shape):
     return torch_tensor
 
 
-def prepare_gn_mask(device, C, G, num_cores):
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, G, num_cores, ttnn.DataType.BFLOAT8_B)
-    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
-    return input_mask_tensor
-
-
-def prepare_gn_mask_negative_mask(device, C, G, num_cores):
-    input_mask_tensor = ttnn.create_group_norm_input_negative_mask(C, G, num_cores, ttnn.DataType.BFLOAT8_B)
-    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
-    return input_mask_tensor
-
-
-def prepare_gn_beta_gamma(device, weights, bias, num_cores):
-    gamma = ttnn.create_group_norm_weight_bias_rm(weights, weights.shape[0], num_cores)
-    beta = ttnn.create_group_norm_weight_bias_rm(bias, bias.shape[0], num_cores)
+def prepare_gn_beta_gamma(device, weights, bias):
     tt_gamma = ttnn.from_torch(
-        gamma,
+        weights.reshape(1, 1, 1, -1),
         dtype=ttnn.DataType.BFLOAT16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     tt_bias = ttnn.from_torch(
-        beta,
+        bias.reshape(1, 1, 1, -1),
         dtype=ttnn.DataType.BFLOAT16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
