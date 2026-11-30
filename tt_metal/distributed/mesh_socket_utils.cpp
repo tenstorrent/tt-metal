@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string_view>
 #include <tt_stl/fmt.hpp>
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -13,8 +15,8 @@
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
-#include <tt-metalium/distributed_context.hpp>
-#include <tt-metalium/system_mesh.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 #include <internal/mesh_device.hpp>
 
 using namespace tt::tt_metal::distributed::multihost;
@@ -35,6 +37,11 @@ void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoor
     uint32_t service_core = 0;
     context->all_reduce(
         ttsl::Span<uint32_t>(&local_service_core, 1), ttsl::Span<uint32_t>(&service_core, 1), ReduceOp::MAX);
+    // TT_METAL_SOCKET_COOWNERS_MIRROR=1 (see mesh_socket.cpp): every co-owner builds the same host socket on its own
+    // chips' service cores, so the claim is symmetric across the shared mesh.
+    if (mesh_device.impl().metal_env().get_rtoptions().get_socket_coowners_mirror()) {
+        return;
+    }
     TT_FATAL(service_core == 0, "Host sockets on shared meshes do not support claimed service-core endpoints.");
 }
 
