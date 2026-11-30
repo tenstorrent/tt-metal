@@ -43,9 +43,6 @@ jobs:
   review:
     runs-on: ubuntu-latest
     timeout-minutes: 150         # measured full reviews can exceed 85 minutes
-    # The llk-review environment admits only main, so the review command and
-    # knowledge read below are always main's copy, never a PR's.
-    environment: llk-review
     # This job runs the AI on text anyone can write, so its GitHub token can only
     # read. The action hands that token to the AI's process; nothing here can
     # write to the repository with it. The job `post` below does the writing.
