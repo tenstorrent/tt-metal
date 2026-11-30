@@ -110,10 +110,7 @@ void set_flat_combine_report(
 
 // The schedule's local expert capacity (expert_schedule.hpp sizes its arrays by it): 16, 32 or 64.
 inline uint32_t flat_max_experts(const FlatRoutedExpertPlan& plan) {
-    if (plan.experts_per_chip <= 16) {
-        return 16;
-    }
-    return plan.experts_per_chip <= 32 ? 32 : 64;
+    return flat_schedule_max_experts(plan.experts_per_chip);
 }
 
 // The compile-time options that decide the schedule (kernels/flat_options.hpp, expert_schedule.hpp: expert capacity,
