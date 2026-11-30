@@ -32,15 +32,18 @@ CLIPS = [("4", 42), ("1", 42), ("4", 43), ("1", 43)]
 ARMS = [f"{s}-{m}-{a}" for a in ("sol", "dense") for m in ("served", "exact") for s in ("euler", "lcm")]
 BASE, DENSE_BASE = "euler-served-sol", "euler-served-dense"
 SPEC_CELL = {"euler-served-sol": "euler-served", "euler-exact-sol": "euler-exact", "lcm-served-sol": "lcm-served", "lcm-exact-sol": "lcm-exact"}
-REFS = {"chili": "Chili", "turbo8e": "chat agent's Turbo 8 Euler (served, sol off)", "mystic8e": "chat agent's Mystic 8 Euler (served, sol off)", "h3": "full H3"}
+# attention of the reference rows (message id 1905): mystic8e and mysticw are Sol clips (box f302q ran a tree without
+# 9cf21b09f31, which ignored the dense request: sulphur's note 0a09bd55a413a236, 07:45 PST 11-30); never a dense Mystic row
+REFS = {"chili": "Chili", "turbo8e": "chat agent's Turbo 8 Euler (served; reads as dense)", "mystic8e": "chat agent's Mystic 8 Euler (served; Sol clips)",
+        "h3": "full H3 (as served; attention not recorded)"}
 CHAT_8E = {"turbo": "turbo8e", "mystic": "mystic8e"}
 # message id 1875: serving has two exports; arms are compared at one export only, and the table says which
 EXPORT = "export: /v1 path, x264 ultrafast crf 20, no sharpen"
 # the chat agent's web-app renders (veryfast crf 17 with a luma unsharp 1.0) beside its /v1 renders: scoring only,
 # one extra row a pair, never part of the switch verdict
-WEB = {"mysticw": ("mystic8e", "Mystic, 8 forwards", "Mystic, 8 forwards", "same model, forwards and seeds: differs in export and sharpen"),
-       "turbow": ("turbo8e", "Turbo, its default 6 forwards", "Turbo, 8 forwards",
-                  "differs in export and sharpen AND in forwards (6 against 8): this row does not tell the two apart")}
+WEB = {"mysticw": ("mystic8e", "Mystic, 8 forwards, Sol", "Mystic, 8 forwards, Sol", "same model, forwards, seeds and attention (Sol): differs in export and sharpen"),
+       "turbow": ("turbo8e", "Turbo, its default 6 forwards, Sol", "Turbo, 8 forwards, reads as dense",
+                  "differs in export and sharpen AND in forwards (6 against 8) AND in attention (Sol against dense): this row does not tell them apart")}
 CHILI_JOBS = TOOLS / "ref" / "chili-jobs"
 MEAS = [("shimmer", "median", 4), ("shimmer_p90", "worst tenth", 4), ("spike_height", "spike height", 4), ("between", "between spikes", 4), ("detail", "detail", 2)]
 RULED = ("shimmer_p90", "spike_height")
@@ -428,7 +431,9 @@ def chili_jobs():
 
 def web_text(j):
     L = ["== Web export against /v1 export (scoring only; NOT part of the switch verdict) ==",
-         "The chat agent's clips of our served models, box f302q, sol off, the same cases and seeds, scored here with the same tools in the same run.",
+         "The chat agent's clips of our served models, the same cases and seeds, scored here with the same tools in the same run.",
+         "Attention: mystic8e and mysticw are Sol clips (box f302q ran a tree without 9cf21b09f31, which ignored the dense request: sulphur, 07:45 PST 11-30); "
+         "turbow is Turbo at its default 6 forwards, which runs Sol; turbo8e reads as dense (it matches our dense arm clip by clip).",
          "web = the web app's export (x264 veryfast crf 17 with a luma unsharp 1.0); /v1 = x264 ultrafast crf 20, no sharpen (the export of every arm above).",
          "This is the only place where two exports stand side by side; no arm row and no line-1 verdict uses it.",
          f"{'row':58} {'clips':>5} {'median':>7} {'worst10':>8} {'spike':>7} {'between':>8} {'detail':>7}"]
