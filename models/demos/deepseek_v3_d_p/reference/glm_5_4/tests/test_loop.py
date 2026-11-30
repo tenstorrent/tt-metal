@@ -19,7 +19,6 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4 import (
     two_bank_sparse_mla,
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import (
-    pcc,
     tiny_gate_weights,
     tiny_glm54_config,
     tiny_layer_weights,
@@ -30,6 +29,8 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import (
     check_assumptions,
     glm_5_4_hf_config,
 )
+from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import nrmse
 
 # --- config ---------------------------------------------------------------------------------------------------
 
@@ -127,7 +128,8 @@ def test_pass2_tail_reproduces_pass1_attention():
     kvpe_a = ref.kvpe_cache[0, 0]
     latent = two_bank_sparse_mla(q, kvpe_a, idx_a, kvpe_a[:1], idx_b, ref.softmax_scale, latent_dim=config.kv_lora_rank)
     got = ref.latent_attention_output(latent, x)
-    assert pcc(got, expected) > 0.999
+    failures = check("pass-2 tail", expected, got, BARS["ref.pass2_tail"])[1]
+    assert not failures, failures
 
 
 @pytest.mark.parametrize("window, chunk", [(4, 5), (8, 3)], ids=["window_lt_chunk", "window_spans_chunks"])
@@ -209,7 +211,7 @@ def test_looped_stack_runs_and_wires(per_channel):
     assert (cp["L1.pass1.topk"][0, 0, 0] == MASKED_INDEX).sum() == config.index_topk - 1
     # Pass 2 writes its own latents (different input), not the pass-1 cache.
     assert cp["L1.pass2.kvpe"].shape == cp["L1.pass1.kvpe"].shape
-    assert pcc(cp["L1.pass2.kvpe"], cp["L1.pass1.kvpe"]) < 0.999
+    assert nrmse(cp["L1.pass1.kvpe"].float(), cp["L1.pass2.kvpe"].float()) > 0.1  # measured 0.52
 
 
 def test_looped_stack_sparse_chunked_first_chunk_exact_and_deterministic():
@@ -235,6 +237,7 @@ def test_looped_stack_dense_selection_chunked_matches_single_shot():
     # bf16 branch rounding only (measured 0.99987 at the output).
     _, _, single = _stack(24, None, index_topk=24)
     _, _, chunked = _stack(24, 8, index_topk=24)
-    assert pcc(chunked.output, single.output) > 0.999
+    failures = check("output", single.output, chunked.output, BARS["ref.chunked_vs_single"])[1]
     for name in ("gate1.out", "L1.pass2.kvpe", "L2.pass2.kvpe", "gate2.out"):
-        assert pcc(chunked.checkpoints[name], single.checkpoints[name]) > 0.999, name
+        failures += check(name, single.checkpoints[name], chunked.checkpoints[name], BARS["ref.chunked_vs_single"])[1]
+    assert not failures, failures

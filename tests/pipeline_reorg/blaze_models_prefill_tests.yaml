@@ -1069,10 +1069,12 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_push[blackhole-8x4-torus-xy-dense_buffer]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_loop_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_loop_chunks_on_device[blackhole-torus-xy-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4-eager]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4-traced]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_beta_on_glm53_activations" \
+          "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_counts_non_finite_rows[blackhole-8x4]" \
           -vvv --tb=short
     '
   test_type: glm54_components_suite

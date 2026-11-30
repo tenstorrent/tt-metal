@@ -5,11 +5,12 @@
 ``damp_gate_reference`` (FP32) on the device's own bf16 inputs, on the 8x4 mesh (SP 8 rows, TP 4 hidden).
 
 Both gate widths (A1a) through the one code path: scalar per token (the synthetic weights' form) and per channel.
-Each case checks beta, x_k and the update x_k - x_{k-1} = beta * (h - x_{k-1}) at PCC >= GATE_PCC (the approved
-bar), beta's largest absolute error (a scale check PCC cannot make), that a second eager run is bit-identical,
-and that a captured trace replays bit-identical to eager. Negative controls hold the bar against the faults it
-exists for: a gate that reads the pass output h instead of the pass input (A1c), one that drops the norm gain
-(A1e), and one that drops the bias (A1d) must each score below it.
+Each case checks beta, x_k and the update x_k - x_{k-1} = beta * (h - x_{k-1}) under their bars (``accuracy.BARS``:
+the approved PCC 0.999, NRMSE, and the update's fitted gain, a scale check PCC cannot make), beta's largest absolute
+error, that a second eager run is bit-identical, and that a captured trace replays bit-identical to eager. Negative
+controls hold the bars against the faults they exist for: a gate that reads the pass output h instead of the pass
+input (A1c), one that drops the norm gain (A1e), one that drops the bias (A1d), and an update scaled by 1.0078125
+(one bf16 step) must each fail them.
 """
 
 import pytest
@@ -19,15 +20,13 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import pcc
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
-# Approved acceptance (epic q171 DESIGN): gate PCC >= 0.999 vs the reference op.
-GATE_PCC = 0.999
 # beta lies in (0, 1); a dropped bias or a wrong gate moves it by >= 0.1 (pass-1 centre 0.2 vs sigmoid(0) = 0.5).
 BETA_MAX_ABS_ERR = 0.01
 SEQ = 1024  # 128 rows per SP chip
@@ -121,13 +120,14 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
 
     def verdict(out_ref, beta_ref):
         """(scores, beta max abs error, failures) of the device against one reference result."""
-        scores = {
-            "beta": pcc(beta_dev, beta_ref),
-            "x_k": pcc(out_dev, out_ref),
-            "update": pcc(out_dev - x.float(), out_ref - x.float()),
+        results = {
+            "beta": check("beta", beta_ref, beta_dev, BARS["gate.beta"]),
+            "x_k": check("x_k", out_ref, out_dev, BARS["gate.x_k"]),
+            "update": check("update", out_ref - x.float(), out_dev - x.float(), BARS["gate.update"]),
         }
+        scores = {k: m for k, (m, _) in results.items()}
+        failures = [f for _, fails in results.values() for f in fails]
         err = float((beta_dev - beta_ref).abs().max())
-        failures = [f"{k} PCC {v:.6f} < {GATE_PCC}" for k, v in scores.items() if v < GATE_PCC]
         if err > BETA_MAX_ABS_ERR:
             failures.append(f"beta max abs err {err:.3e} > {BETA_MAX_ABS_ERR}")
         return scores, err, failures
@@ -135,7 +135,7 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
     out_ref, beta_ref = ref()
     scores, beta_err, failures = verdict(out_ref, beta_ref)
     logger.info(
-        f"{width} gate (width {w}): PCC {scores}; beta max abs err {beta_err:.2e}; "
+        f"{width} gate (width {w}): {scores}; beta max abs err {beta_err:.2e}; "
         f"beta range {float(beta_ref.min()):.3f}..{float(beta_ref.max()):.3f}"
     )
     # Negative controls: the same checks against a faulty gate must fail (they say nothing otherwise).
@@ -145,10 +145,12 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
         "beta reads pass output (A1c)": (x.float() + beta_from_h * (h.float() - x.float()), beta_from_h),
         "no norm gain (A1e)": ref(norm_weight=torch.ones_like(gate["norm_weight"])),
         "no bias (A1d)": ref(proj_bias=torch.zeros_like(gate["proj_bias"])),
+        # A scale fault PCC cannot see: the reference update scaled by one bf16 step (as if the device were).
+        "update x1.0078125": (x.float() + (out_ref - x.float()) * 1.0078125, beta_ref),
     }
     for name, fault in faults.items():
         f_scores, f_err, f_failures = verdict(*fault)
-        logger.info(f"{width} gate control '{name}': PCC {f_scores}; beta max abs err {f_err:.2e}")
+        logger.info(f"{width} gate control '{name}': {f_scores}; beta max abs err {f_err:.2e}")
         if not f_failures:
             failures.append(f"control '{name}' passes the checks: they cannot see it")
 
