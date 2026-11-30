@@ -21,56 +21,69 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 namespace ckl = compute_kernel_lib;
 
 // SPLIT REDUCE across Cores
 void kernel_main() {
-    constexpr bool is_mcast_sender = get_compile_time_arg_val(0) == 1;
-    constexpr bool do_gamma = get_compile_time_arg_val(1) == 1;
-    constexpr bool do_beta = get_compile_time_arg_val(2) == 1;
-    constexpr uint32_t num_cores_per_mcast_group = get_compile_time_arg_val(3);
+    constexpr bool is_mcast_sender = get_arg(args::is_mcast_sender) == 1;
+#ifdef FUSE_GAMMA
+    constexpr bool do_gamma = true;
+#else
+    constexpr bool do_gamma = false;
+#endif
+#ifdef FUSE_BETA
+    constexpr bool do_beta = true;
+#else
+    constexpr bool do_beta = false;
+#endif
+    constexpr uint32_t num_cores_per_mcast_group = get_arg(args::num_cores_per_mcast_group);
     // True when a reconfig-relevant operand is fp32: the per-group reconfig_data_format calls below
     // are then required. All-bf16 compiles them out (no-ops). See program factory.
-    constexpr bool enable_fp32_reconfig = get_named_compile_time_arg_val("enable_fp32_reconfig") != 0;
+    constexpr bool enable_fp32_reconfig = get_arg(args::enable_fp32_reconfig) != 0;
 
-    constexpr uint32_t batch = get_compile_time_arg_val(4);
-    constexpr uint32_t group = get_compile_time_arg_val(5);
+    constexpr uint32_t batch = get_arg(args::batch);
+    constexpr uint32_t group = get_arg(args::group);
 
-    constexpr uint32_t num_cols_per_group = get_compile_time_arg_val(6);
+    constexpr uint32_t num_cols_per_group = get_arg(args::num_cols_per_group);
 
-    const volatile uint32_t block_h = get_compile_time_arg_val(7);
-    constexpr uint32_t block_w = get_compile_time_arg_val(8);
-    constexpr uint32_t block_hw = get_compile_time_arg_val(9);
+    const volatile uint32_t block_h = get_arg(args::block_h);
+    constexpr uint32_t block_w = get_arg(args::block_w);
+    constexpr uint32_t block_hw = get_arg(args::block_hw);
 
-    constexpr uint32_t subblock_w = get_compile_time_arg_val(10);
-    constexpr uint32_t num_subblocks_w = get_compile_time_arg_val(11);
+    constexpr uint32_t subblock_w = get_arg(args::subblock_w);
+    constexpr uint32_t num_subblocks_w = get_arg(args::num_subblocks_w);
 
-    constexpr uint32_t per_core_M = get_compile_time_arg_val(12);
-    constexpr uint32_t per_core_N = get_compile_time_arg_val(13);
-    constexpr uint32_t per_core_MN = get_compile_time_arg_val(14);
+    constexpr uint32_t per_core_M = get_arg(args::per_core_M);
+    constexpr uint32_t per_core_N = get_arg(args::per_core_N);
+    constexpr uint32_t per_core_MN = get_arg(args::per_core_MN);
 
-    constexpr uint32_t per_core_N_tile_bytes = get_compile_time_arg_val(15);
-    constexpr uint32_t num_groups_per_reset = get_compile_time_arg_val(16);
+    constexpr uint32_t per_core_N_tile_bytes = get_arg(args::per_core_N_tile_bytes);
+    constexpr uint32_t num_groups_per_reset = get_arg(args::num_groups_per_reset);
 
-    constexpr uint32_t single_tile_size_bytes = get_compile_time_arg_val(17);
-    constexpr uint32_t num_tiles_per_batch = get_compile_time_arg_val(18);
+    constexpr uint32_t single_tile_size_bytes = get_arg(args::single_tile_size_bytes);
+    constexpr uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
 
-    constexpr uint32_t num_tiles_input_mask = get_compile_time_arg_val(19);
-    constexpr uint32_t block_w_last = get_compile_time_arg_val(20);
-    constexpr bool GROUP_SIZE_IS_POWER_OF_2 = get_compile_time_arg_val(21) == 1;
-    constexpr bool GROUP_SIZE_SMALLER_THAN_TILE_W = get_compile_time_arg_val(22) == 1;
-    constexpr uint32_t group_row_offset = get_compile_time_arg_val(23);
-    constexpr uint32_t tile_width = get_compile_time_arg_val(24);
+    constexpr uint32_t num_tiles_input_mask = get_arg(args::num_tiles_input_mask);
+    constexpr uint32_t block_w_last = get_arg(args::block_w_last);
+    constexpr bool GROUP_SIZE_IS_POWER_OF_2 = get_arg(args::GROUP_SIZE_IS_POWER_OF_2) == 1;
+    constexpr bool GROUP_SIZE_SMALLER_THAN_TILE_W = get_arg(args::GROUP_SIZE_SMALLER_THAN_TILE_W) == 1;
+    constexpr uint32_t group_row_offset = get_arg(args::group_row_offset);
+    constexpr uint32_t tile_width = get_arg(args::tile_width);
 
     // Non-tile-aligned H*W; see compute/groupnorm.cpp. logical_hw / padded_hw only keep two shapes
     // padding to the same size out of one cached program; has_row_mask is what this branches on.
-    constexpr uint32_t logical_hw [[maybe_unused]] = get_compile_time_arg_val(25);
-    constexpr uint32_t padded_hw [[maybe_unused]] = get_compile_time_arg_val(26);
-    constexpr bool has_row_mask = get_compile_time_arg_val(27) == 1;
+    constexpr uint32_t logical_hw [[maybe_unused]] = get_arg(args::logical_hw);
+    constexpr uint32_t padded_hw [[maybe_unused]] = get_arg(args::padded_hw);
+#ifdef PAD_CORRECTION
+    constexpr bool has_row_mask = true;
+#else
+    constexpr bool has_row_mask = false;
+#endif
     // Composed-mask protocol: the writer ships ONE row-0-only column-selector set per (batch,
     // group) unconditionally; under has_row_mask this kernel composes the batch's final
-    // row-tile's mask on device as rowvalid (c_18) x column selector -> c_19.
+    // row-tile's mask on device as rowvalid x column selector -> mask_last.
     constexpr uint32_t mask_tiles_per_group = block_w;
 
     constexpr uint32_t block_w_minus_one = block_w - 1;
@@ -86,15 +99,19 @@ void kernel_main() {
     constexpr uint32_t scaler0 = 0;
 
     // input cbs
-    constexpr uint32_t dfb_in0_id = tt::CBIndex::c_0;
-    constexpr uint32_t dfb_in_id = tt::CBIndex::c_1;
-    constexpr uint32_t dfb_scaler_id = tt::CBIndex::c_2;
-    constexpr uint32_t dfb_scaler_global_id = tt::CBIndex::c_4;
-    constexpr uint32_t dfb_eps_id = tt::CBIndex::c_3;
-    constexpr uint32_t dfb_gamma_id = tt::CBIndex::c_5;
-    constexpr uint32_t dfb_beta_id = tt::CBIndex::c_6;
-    constexpr uint32_t dfb_input_mask_id = tt::CBIndex::c_7;
-    // Pass-1 operand source: tilized-input CB when the reader tilizes, raw input CB otherwise.
+    constexpr uint32_t dfb_in0_id = dfb::in0;
+    constexpr uint32_t dfb_in_id = dfb::in;
+    constexpr uint32_t dfb_scaler_id = dfb::scaler;
+    constexpr uint32_t dfb_scaler_global_id = dfb::scaler_global;
+    constexpr uint32_t dfb_eps_id = dfb::eps;
+#ifdef FUSE_GAMMA
+    constexpr uint32_t dfb_gamma_id = dfb::gamma;
+#endif
+#ifdef FUSE_BETA
+    constexpr uint32_t dfb_beta_id = dfb::beta;
+#endif
+    constexpr uint32_t dfb_input_mask_id = dfb::input_mask;
+    // Pass-1 operand source: tilized-input DFB when the reader tilizes, raw input DFB otherwise.
     // (The init calls keep using dfb_in0_id, as before -- only the ops switch.)
 #ifdef TILIZE_IN
     constexpr uint32_t dfb_pass1_src_id = dfb_in_id;
@@ -103,26 +120,35 @@ void kernel_main() {
 #endif
 
     // interm cbs
-    constexpr uint32_t dfb_repack_id = tt::CBIndex::c_11;
-    constexpr uint32_t dfb_repack_out_id = tt::CBIndex::c_12;
-    constexpr uint32_t dfb_x_id = tt::CBIndex::c_13;
-    constexpr uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;
-    constexpr uint32_t dfb_ex_id = tt::CBIndex::c_9;
-    constexpr uint32_t dfb_ex_external_id = tt::CBIndex::c_10;
-    constexpr uint32_t dfb_ex_global_mcast_id = tt::CBIndex::c_15;
+#ifdef READER_REPACK
+    constexpr uint32_t dfb_repack_id = dfb::repack;
+    constexpr uint32_t dfb_repack_out_id = dfb::repack_out;
+#endif
+    constexpr uint32_t dfb_x_id = dfb::x;
+    constexpr uint32_t dfb_ex_partial_id = dfb::ex_partial;
+    constexpr uint32_t dfb_ex_id = dfb::ex;
+    constexpr uint32_t dfb_ex_external_id = dfb::ex_external;
+    constexpr uint32_t dfb_ex_global_mcast_id = dfb::ex_global;
     constexpr uint32_t dfb_ex_global_id = num_cores_per_mcast_group == 1 ? dfb_ex_partial_id : dfb_ex_global_mcast_id;
-    constexpr uint32_t dfb_ex2pe_id = tt::CBIndex::c_17;
-    constexpr uint32_t dfb_ones_id = tt::CBIndex::c_26;
-    // Composed-mask CBs, created only under pad correction (has_row_mask); aliased to
-    // always-present CBs otherwise.
-    constexpr uint32_t dfb_rowvalid_id = has_row_mask ? tt::CBIndex::c_18 : tt::CBIndex::c_26;
-    constexpr uint32_t dfb_mask_last_id = has_row_mask ? tt::CBIndex::c_19 : tt::CBIndex::c_7;
+    constexpr uint32_t dfb_ex2pe_id = dfb::ex2pe;
+    constexpr uint32_t dfb_ones_id = dfb::ones;
+    // Composed-mask DFBs, created only under pad correction (has_row_mask); aliased to
+    // always-present DFBs otherwise.
+#ifdef PAD_CORRECTION
+    constexpr uint32_t dfb_rowvalid_id = dfb::rowvalid;
+    constexpr uint32_t dfb_mask_last_id = dfb::mask_last;
+#else
+    constexpr uint32_t dfb_rowvalid_id = dfb_ones_id;
+    constexpr uint32_t dfb_mask_last_id = dfb_input_mask_id;
+#endif
 
-    // output cb
-    constexpr uint32_t dfb_out0_id = tt::CBIndex::c_16;
+    // output dfb
+    constexpr uint32_t dfb_out0_id = dfb::out0;
 #ifdef UNTILIZE_OUT
+#ifndef FUSE_NEGATIVE_MASK
     // not used in cases of negative mask
-    constexpr uint32_t dfb_out_id = tt::CBIndex::c_30;
+    constexpr uint32_t dfb_out_id = dfb::out_rm;
+#endif
 #else
     // Exactly one of gamma/beta writes through dfb_in_id; both-or-neither goes to dfb_out0_id.
     constexpr bool only_one_of_gamma_beta = do_gamma != do_beta;
@@ -174,13 +200,9 @@ void kernel_main() {
     constexpr int dfb_outbeta_id = dfb_out0_id;
 #endif
 
-    // Used in cases of negative mask provided
-    constexpr uint32_t dfb_in_negative_mask_id = tt::CBIndex::c_14;
-
 #ifdef FUSE_NEGATIVE_MASK
-    constexpr bool use_negative_mask = true;
-#else
-    constexpr bool use_negative_mask = false;
+    // Used in cases of negative mask provided
+    constexpr uint32_t dfb_in_negative_mask_id = dfb::negative_mask;
 #endif
 
     constexpr auto x_strided_col_input = ckl::input(
@@ -197,6 +219,7 @@ void kernel_main() {
         ckl::InputTileMapping::Block,
         ckl::DataFormatReconfig::Disabled,
         ckl::TileAddressing::Strided);
+#ifndef FUSE_NEGATIVE_MASK
     constexpr auto out_strided_col_input = ckl::input(
         dfb_out_id,
         ckl::WaitPolicy::None,
@@ -204,6 +227,7 @@ void kernel_main() {
         ckl::InputTileMapping::Col,
         ckl::DataFormatReconfig::Disabled,
         ckl::TileAddressing::Strided);
+#endif
     constexpr auto in_strided_block_input = ckl::input(
         dfb_in_id,
         ckl::WaitPolicy::None,
@@ -211,12 +235,14 @@ void kernel_main() {
         ckl::InputTileMapping::Block,
         ckl::DataFormatReconfig::Disabled,
         ckl::TileAddressing::Strided);
+#ifndef FUSE_NEGATIVE_MASK
     constexpr auto out_strided_output = ckl::output(
         dfb_out_id,
         ckl::ReservePolicy::None,
         ckl::PushPolicy::None,
         ckl::DataFormatReconfig::Disabled,
         ckl::TileAddressing::Strided);
+#endif
     constexpr auto in_strided_output = ckl::output(
         dfb_in_id,
         ckl::ReservePolicy::None,
@@ -224,24 +250,34 @@ void kernel_main() {
         ckl::DataFormatReconfig::Disabled,
         ckl::TileAddressing::Strided);
 
+#ifdef FUSE_BETA
     DataflowBuffer dfb_beta(dfb_beta_id);
+#endif
     DataflowBuffer dfb_eps(dfb_eps_id);
     DataflowBuffer dfb_ex2pe(dfb_ex2pe_id);
     DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
     DataflowBuffer dfb_ex_global_mcast(dfb_ex_global_mcast_id);
     auto& dfb_ex_global = num_cores_per_mcast_group == 1 ? dfb_ex_partial : dfb_ex_global_mcast;
+#ifdef FUSE_GAMMA
     DataflowBuffer dfb_gamma(dfb_gamma_id);
+#endif
     DataflowBuffer dfb_in(dfb_in_id);
+#ifdef FUSE_NEGATIVE_MASK
     DataflowBuffer dfb_in_negative_mask(dfb_in_negative_mask_id);
+#endif
     DataflowBuffer dfb_input_mask(dfb_input_mask_id);
     DataflowBuffer dfb_mask_last(dfb_mask_last_id);
     DataflowBuffer dfb_ones(dfb_ones_id);
+#ifndef FUSE_NEGATIVE_MASK
     DataflowBuffer dfb_out(dfb_out_id);
+#endif
     DataflowBuffer dfb_outbeta(dfb_outbeta_id);
     DataflowBuffer dfb_outgamma(dfb_outgamma_id);
+#ifndef FUSE_NEGATIVE_MASK
     // dfb_inbeta_id always aliases one of these buffers; bind the existing object.
     static_assert(dfb_inbeta_id == dfb_in_id || dfb_inbeta_id == dfb_out_id || dfb_inbeta_id == dfb_outgamma_id);
     auto& dfb_inbeta = dfb_inbeta_id == dfb_in_id ? dfb_in : dfb_inbeta_id == dfb_out_id ? dfb_out : dfb_outgamma;
+#endif
     DataflowBuffer dfb_rowvalid(dfb_rowvalid_id);
     DataflowBuffer dfb_scaler(dfb_scaler_id);
     DataflowBuffer dfb_scaler_global(dfb_scaler_global_id);
@@ -334,7 +370,7 @@ void kernel_main() {
                     for (uint32_t w = 0; w < subblock_w; ++w) {
                         uint32_t index = w + index_subblock_w_offset + index_h_offset;
                         // When the last group spans fewer than block_w tiles, the index can
-                        // exceed the CB tile count. Clamp it so the read stays in bounds;
+                        // exceed the DFB tile count. Clamp it so the read stays in bounds;
                         // the input mask guarantees the result from the clamped tile is zeroed.
                         if (index >= per_core_MN) {
                             index = per_core_MN - 1;
@@ -625,76 +661,75 @@ void kernel_main() {
 
             // if we are using negative mask, we are overlapping tilized in and out, otherwise they are 2 separate
             // buffers.
-            if constexpr (!use_negative_mask) {
-                for (uint32_t w = 0; w < block_w_curr; ++w) {
-                    const ckl::StridedTileRange input_range{.base = w, .row_stride = block_w};
-                    const ckl::StridedTileRange output_range{
-                        .base = index_b_offset + index_g_offset + w, .row_stride = per_core_N};
-                    if (copy_or_add) {
-                        ckl::eltwise_chain(
-                            ckl::IterationShape::col(block_h),
-                            ckl::CopyTile<x_strided_col_input>{dfb_x, input_range},
-                            ckl::PackTile<out_strided_output>{dfb_out, output_range});
-                    } else {
-                        ckl::eltwise_chain(
-                            ckl::IterationShape::col(block_h),
-                            ckl::BinaryFpu<ckl::BinaryFpuOp::Add, out_strided_col_input, x_strided_col_input>{
-                                dfb_out, dfb_x, output_range, input_range},
-                            ckl::PackTile<out_strided_output>{dfb_out, output_range});
-                    }
-
-                    // update group tile offset
-                    if (index_block_w >= block_w_curr - 1) {
-                        index_block_w = 0;
-
-                        if (group_reset_index == num_groups_per_reset - 1) {
-                            copy_or_add = true;
-
-                            group_reset_index = 0;
-                        } else {
-                            copy_or_add = false;
-
-                            group_reset_index += 1;
-                        }
-                    } else {
-                        copy_or_add = true;
-                        index_block_w += 1;
-                    }
-                }
-            } else {
-                // in = in * negative_mask + x in one chain: the masked tile stays in DEST, so dfb_in is never
-                // unpacked while a pack to it may still be in flight. x is valid only for the current group.
-                dfb_in_negative_mask.wait_front(block_w);
+#ifndef FUSE_NEGATIVE_MASK
+            for (uint32_t w = 0; w < block_w_curr; ++w) {
+                const ckl::StridedTileRange input_range{.base = w, .row_stride = block_w};
                 const ckl::StridedTileRange output_range{
-                    .base = index_b_offset + index_g_offset, .row_stride = per_core_N};
-                // srcB alternates between the mask and x, so both inputs reconfigure it and the op inits
-                // re-run per block; blocking the group's row runs them once per row instead of per tile.
-                ckl::eltwise_chain(
-                    ckl::IterationShape::grid(block_h, block_w_curr).block_size(block_w_curr),
-                    ckl::BinaryFpu<
-                        ckl::BinaryFpuOp::Mul,
-                        in_strided_block_input,
-                        ckl::input(
-                            dfb_in_negative_mask_id,
-                            ckl::BroadcastDim::Row,
-                            ckl::WaitPolicy::None,
-                            ckl::PopPolicy::None,
-                            ckl::InputTileMapping::Row,
-                            ckl::DataFormatReconfig::Enabled)>{dfb_in, dfb_in_negative_mask, output_range},
-                    ckl::DestReuseBinary<
-                        ckl::BinaryFpuOp::Add,
-                        ckl::input(
-                            dfb_x_id,
-                            ckl::WaitPolicy::None,
-                            ckl::PopPolicy::None,
-                            ckl::InputTileMapping::Block,
-                            ckl::DataFormatReconfig::Enabled,
-                            ckl::TileAddressing::Strided),
-                        ckl::DestReuseType::DEST_TO_SRCA>{
-                        dfb_x, ckl::StridedTileRange{.base = 0u, .row_stride = block_w}},
-                    ckl::PackTile<in_strided_output>{dfb_in, output_range});
-                dfb_in_negative_mask.pop_front(block_w);
+                    .base = index_b_offset + index_g_offset + w, .row_stride = per_core_N};
+                if (copy_or_add) {
+                    ckl::eltwise_chain(
+                        ckl::IterationShape::col(block_h),
+                        ckl::CopyTile<x_strided_col_input>{dfb_x, input_range},
+                        ckl::PackTile<out_strided_output>{dfb_out, output_range});
+                } else {
+                    ckl::eltwise_chain(
+                        ckl::IterationShape::col(block_h),
+                        ckl::BinaryFpu<ckl::BinaryFpuOp::Add, out_strided_col_input, x_strided_col_input>{
+                            dfb_out, dfb_x, output_range, input_range},
+                        ckl::PackTile<out_strided_output>{dfb_out, output_range});
+                }
+
+                // update group tile offset
+                if (index_block_w >= block_w_curr - 1) {
+                    index_block_w = 0;
+
+                    if (group_reset_index == num_groups_per_reset - 1) {
+                        copy_or_add = true;
+
+                        group_reset_index = 0;
+                    } else {
+                        copy_or_add = false;
+
+                        group_reset_index += 1;
+                    }
+                } else {
+                    copy_or_add = true;
+                    index_block_w += 1;
+                }
             }
+#else
+            // in = in * negative_mask + x in one chain: the masked tile stays in DEST, so dfb_in is never
+            // unpacked while a pack to it may still be in flight. x is valid only for the current group.
+            dfb_in_negative_mask.wait_front(block_w);
+            const ckl::StridedTileRange output_range{.base = index_b_offset + index_g_offset, .row_stride = per_core_N};
+            // srcB alternates between the mask and x, so both inputs reconfigure it and the op inits
+            // re-run per block; blocking the group's row runs them once per row instead of per tile.
+            ckl::eltwise_chain(
+                ckl::IterationShape::grid(block_h, block_w_curr).block_size(block_w_curr),
+                ckl::BinaryFpu<
+                    ckl::BinaryFpuOp::Mul,
+                    in_strided_block_input,
+                    ckl::input(
+                        dfb_in_negative_mask_id,
+                        ckl::BroadcastDim::Row,
+                        ckl::WaitPolicy::None,
+                        ckl::PopPolicy::None,
+                        ckl::InputTileMapping::Row,
+                        ckl::DataFormatReconfig::Enabled)>{dfb_in, dfb_in_negative_mask, output_range},
+                ckl::DestReuseBinary<
+                    ckl::BinaryFpuOp::Add,
+                    ckl::input(
+                        dfb_x_id,
+                        ckl::WaitPolicy::None,
+                        ckl::PopPolicy::None,
+                        ckl::InputTileMapping::Block,
+                        ckl::DataFormatReconfig::Enabled,
+                        ckl::TileAddressing::Strided),
+                    ckl::DestReuseType::DEST_TO_SRCA>{
+                    dfb_x, ckl::StridedTileRange{.base = 0u, .row_stride = block_w}},
+                ckl::PackTile<in_strided_output>{dfb_in, output_range});
+            dfb_in_negative_mask.pop_front(block_w);
+#endif
 
             dfb_x.pop_front(block_hw);
 
@@ -737,126 +772,112 @@ void kernel_main() {
         index_b_offset += num_tiles_per_batch;
     }
 
-    if constexpr (!use_negative_mask) {
-        dfb_out.push_back(per_core_MN);
+#ifndef FUSE_NEGATIVE_MASK
+    dfb_out.push_back(per_core_MN);
 #ifdef TILIZE_IN
-        // Only the tilize path fills dfb_in (and waits on it above); without TILIZE_IN nothing was
-        // pushed, so a pop would over-acknowledge and break the later gamma/beta waits on this CB.
-        dfb_in.pop_front(per_core_MN);
+    // Only the tilize path fills dfb_in (and waits on it above); without TILIZE_IN nothing was
+    // pushed, so a pop would over-acknowledge and break the later gamma/beta waits on this DFB.
+    dfb_in.pop_front(per_core_MN);
 #endif
 
-    } else {
-        // nothing, for the negative mask implementation, cb_in_id is the only cb in use, and it already has the data
-        // required for the rest of kernel.
-    }
+#else
+    // nothing, for the negative mask implementation, dfb_in_id is the only dfb in use, and it already has the data
+    // required for the rest of kernel.
+#endif
 
-    if constexpr (do_gamma) {
-        if constexpr (!use_negative_mask) {
-            // fp32: reset both srcs so bf16 gamma isn't read through the normalization loop's fp32 format.
-            if constexpr (enable_fp32_reconfig) {
-                reconfig_data_format_srca(dfb_out_id);
-                reconfig_data_format_srcb(dfb_gamma_id);
-            }
-            ckl::mul<
-                ckl::input(
-                    dfb_out_id,
-                    ckl::WaitPolicy::None,
-                    ckl::PopPolicy::AtEnd,
-                    ckl::InputTileMapping::Block,
-                    ckl::DataFormatReconfig::Disabled),
-                ckl::input(
-                    dfb_gamma_id,
-                    ckl::BroadcastDim::Row,
-                    ckl::WaitPolicy::Upfront,
-                    ckl::PopPolicy::None,
-                    ckl::InputTileMapping::Row,
-                    ckl::DataFormatReconfig::Disabled),
-                ckl::output(
-                    dfb_outgamma_id,
-                    ckl::ReservePolicy::Upfront,
-                    ckl::PushPolicy::AtEnd,
-                    ckl::DataFormatReconfig::Disabled)>(
-                ckl::IterationShape::grid(per_core_M, per_core_N), dfb_out, dfb_gamma, dfb_outgamma);
-            dfb_outgamma.wait_front(per_core_MN);
-        } else {
-            // cb in has data required for gamma, so we do it inplace
-            // fp32: see non-negative-mask branch above.
-            if constexpr (enable_fp32_reconfig) {
-                reconfig_data_format_srca(dfb_in_id);
-                reconfig_data_format_srcb(dfb_gamma_id);
-            }
-            ckl::mul<
-                ckl::input(
-                    dfb_in_id, ckl::WaitPolicy::Upfront, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Disabled),
-                ckl::input(
-                    dfb_gamma_id,
-                    ckl::BroadcastDim::Row,
-                    ckl::WaitPolicy::Upfront,
-                    ckl::PopPolicy::None,
-                    ckl::InputTileMapping::Row,
-                    ckl::DataFormatReconfig::Disabled),
-                ckl::output(
-                    dfb_in_id,
-                    ckl::ReservePolicy::PerTile,
-                    ckl::PushPolicy::PerTile,
-                    ckl::DataFormatReconfig::Disabled)>(
-                ckl::IterationShape::grid(per_core_M, per_core_N), dfb_in, dfb_gamma, dfb_in);
-        }
+#ifdef FUSE_GAMMA
+#ifndef FUSE_NEGATIVE_MASK
+    // fp32: reset both srcs so bf16 gamma isn't read through the normalization loop's fp32 format.
+    if constexpr (enable_fp32_reconfig) {
+        reconfig_data_format_srca(dfb_out_id);
+        reconfig_data_format_srcb(dfb_gamma_id);
     }
+    ckl::mul<
+        ckl::input(
+            dfb_out_id,
+            ckl::WaitPolicy::None,
+            ckl::PopPolicy::AtEnd,
+            ckl::InputTileMapping::Block,
+            ckl::DataFormatReconfig::Disabled),
+        ckl::input(
+            dfb_gamma_id,
+            ckl::BroadcastDim::Row,
+            ckl::WaitPolicy::Upfront,
+            ckl::PopPolicy::None,
+            ckl::InputTileMapping::Row,
+            ckl::DataFormatReconfig::Disabled),
+        ckl::output(
+            dfb_outgamma_id, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, ckl::DataFormatReconfig::Disabled)>(
+        ckl::IterationShape::grid(per_core_M, per_core_N), dfb_out, dfb_gamma, dfb_outgamma);
+    dfb_outgamma.wait_front(per_core_MN);
+#else
+    // dfb_in has data required for gamma, so we do it inplace
+    // fp32: see non-negative-mask branch above.
+    if constexpr (enable_fp32_reconfig) {
+        reconfig_data_format_srca(dfb_in_id);
+        reconfig_data_format_srcb(dfb_gamma_id);
+    }
+    ckl::mul<
+        ckl::input(dfb_in_id, ckl::WaitPolicy::Upfront, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Disabled),
+        ckl::input(
+            dfb_gamma_id,
+            ckl::BroadcastDim::Row,
+            ckl::WaitPolicy::Upfront,
+            ckl::PopPolicy::None,
+            ckl::InputTileMapping::Row,
+            ckl::DataFormatReconfig::Disabled),
+        ckl::output(
+            dfb_in_id, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, ckl::DataFormatReconfig::Disabled)>(
+        ckl::IterationShape::grid(per_core_M, per_core_N), dfb_in, dfb_gamma, dfb_in);
+#endif
+#endif
 
-    if constexpr (do_beta) {
-        if constexpr (!use_negative_mask) {
-            // fp32: reset both srcs so bf16 beta isn't read as fp32 (matters especially when do_gamma=false).
-            if constexpr (enable_fp32_reconfig) {
-                reconfig_data_format_srca(dfb_inbeta_id);
-                reconfig_data_format_srcb(dfb_beta_id);
-            }
-            ckl::add<
-                ckl::input(
-                    dfb_inbeta_id,
-                    ckl::WaitPolicy::None,
-                    ckl::PopPolicy::AtEnd,
-                    ckl::InputTileMapping::Block,
-                    ckl::DataFormatReconfig::Disabled),
-                ckl::input(
-                    dfb_beta_id,
-                    ckl::BroadcastDim::Row,
-                    ckl::WaitPolicy::Upfront,
-                    ckl::PopPolicy::None,
-                    ckl::InputTileMapping::Row,
-                    ckl::DataFormatReconfig::Disabled),
-                ckl::output(
-                    dfb_outbeta_id,
-                    ckl::ReservePolicy::Upfront,
-                    ckl::PushPolicy::AtEnd,
-                    ckl::DataFormatReconfig::Disabled)>(
-                ckl::IterationShape::grid(per_core_M, per_core_N), dfb_inbeta, dfb_beta, dfb_outbeta);
-            dfb_outbeta.wait_front(per_core_MN);
-        } else {
-            // cb_in_id has data required for beta, so we do it inplace
-            // fp32: see non-negative-mask branch above.
-            if constexpr (enable_fp32_reconfig) {
-                reconfig_data_format_srca(dfb_in_id);
-                reconfig_data_format_srcb(dfb_beta_id);
-            }
-            ckl::add<
-                ckl::input(
-                    dfb_in_id, ckl::WaitPolicy::Upfront, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Disabled),
-                ckl::input(
-                    dfb_beta_id,
-                    ckl::BroadcastDim::Row,
-                    ckl::WaitPolicy::Upfront,
-                    ckl::PopPolicy::None,
-                    ckl::InputTileMapping::Row,
-                    ckl::DataFormatReconfig::Disabled),
-                ckl::output(
-                    dfb_in_id,
-                    ckl::ReservePolicy::PerTile,
-                    ckl::PushPolicy::PerTile,
-                    ckl::DataFormatReconfig::Disabled)>(
-                ckl::IterationShape::grid(per_core_M, per_core_N), dfb_in, dfb_beta, dfb_in);
-        }
+#ifdef FUSE_BETA
+#ifndef FUSE_NEGATIVE_MASK
+    // fp32: reset both srcs so bf16 beta isn't read as fp32 (matters especially when do_gamma=false).
+    if constexpr (enable_fp32_reconfig) {
+        reconfig_data_format_srca(dfb_inbeta_id);
+        reconfig_data_format_srcb(dfb_beta_id);
     }
+    ckl::add<
+        ckl::input(
+            dfb_inbeta_id,
+            ckl::WaitPolicy::None,
+            ckl::PopPolicy::AtEnd,
+            ckl::InputTileMapping::Block,
+            ckl::DataFormatReconfig::Disabled),
+        ckl::input(
+            dfb_beta_id,
+            ckl::BroadcastDim::Row,
+            ckl::WaitPolicy::Upfront,
+            ckl::PopPolicy::None,
+            ckl::InputTileMapping::Row,
+            ckl::DataFormatReconfig::Disabled),
+        ckl::output(
+            dfb_outbeta_id, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, ckl::DataFormatReconfig::Disabled)>(
+        ckl::IterationShape::grid(per_core_M, per_core_N), dfb_inbeta, dfb_beta, dfb_outbeta);
+    dfb_outbeta.wait_front(per_core_MN);
+#else
+    // dfb_in_id has data required for beta, so we do it inplace
+    // fp32: see non-negative-mask branch above.
+    if constexpr (enable_fp32_reconfig) {
+        reconfig_data_format_srca(dfb_in_id);
+        reconfig_data_format_srcb(dfb_beta_id);
+    }
+    ckl::add<
+        ckl::input(dfb_in_id, ckl::WaitPolicy::Upfront, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Disabled),
+        ckl::input(
+            dfb_beta_id,
+            ckl::BroadcastDim::Row,
+            ckl::WaitPolicy::Upfront,
+            ckl::PopPolicy::None,
+            ckl::InputTileMapping::Row,
+            ckl::DataFormatReconfig::Disabled),
+        ckl::output(
+            dfb_in_id, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, ckl::DataFormatReconfig::Disabled)>(
+        ckl::IterationShape::grid(per_core_M, per_core_N), dfb_in, dfb_beta, dfb_in);
+#endif
+#endif
 
     // Buffers that hold a value reused for the whole core's work are waited once (or re-waited) and
     // never popped inside the loops above; pop them here so they are left balanced. This mirrors the
@@ -865,7 +886,7 @@ void kernel_main() {
     // leaves it unpopped so that one pushed tile serves all of this kernel's reduce calls. Popping
     // it is left to this kernel.
     dfb_scaler.pop_front(1);
-    // The all-ones tile is one tile the writer generates once into c_26 and this kernel re-waits
+    // The all-ones tile is one tile the writer generates once into ones and this kernel re-waits
     // inside the loops above, so pop that one tile here.
     dfb_ones.pop_front(1);
     // With a row mask this kernel waits one more single-use tile near the top, the row-validity
@@ -880,12 +901,12 @@ void kernel_main() {
         dfb_scaler_global.pop_front(1);
     }
     dfb_eps.pop_front(1);
-    if constexpr (do_beta) {
-        dfb_beta.pop_front(per_core_N);
-    }
-    if constexpr (do_gamma) {
-        dfb_gamma.pop_front(per_core_N);
-    }
+#ifdef FUSE_BETA
+    dfb_beta.pop_front(per_core_N);
+#endif
+#ifdef FUSE_GAMMA
+    dfb_gamma.pop_front(per_core_N);
+#endif
 
 #ifdef UNTILIZE_OUT
     // untilize - DEST capacity auto-detected
