@@ -16,6 +16,10 @@ otherwise brings up the real cluster in every worker, so the workers run tt-meta
 card. Experts already cached are skipped. Each file is written to a scratch directory inside the
 cache and renamed into place, so an interrupted run leaves no truncated entries.
 
+``--model-dir`` chooses the checkpoint and the cache subdirectory it is written under. A HuggingFace
+``models--*`` checkout and a ``snapshots/<hash>`` inside it share that subdirectory, the same one the
+server reads. The default checkpoint keeps ``../cache/models--deepseek-ai--DeepSeek-V4.1-Flash-1017``.
+
 The files are the ones experts built for a 1x4 mesh read, one per expert and part holding all four
 ranks' shards. ``--tp-size N`` writes a 1xN mesh's instead, and ``--tp-size 1`` the single-chip
 files ``test_moe.py`` and the TP1 decoder-layer test read. A file records its mesh's shape, so a TP
@@ -45,8 +49,8 @@ from loguru import logger
 
 import ttnn
 from models.experimental.deepseek_v41_flash.tt.config import (
-    CACHE_DIR,
     DEFAULT_MODEL_DIR,
+    cache_model_name,
     dspark_expert_provider,
     expert_provider,
     load_config,
@@ -173,78 +177,81 @@ def _fill(group: str, e: int) -> None:
     _writer(group, e)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    layers = parser.add_mutually_exclusive_group(required=True)
-    layers.add_argument("--layers", type=int, nargs="+", help="decoder layer ids")
-    layers.add_argument("--all-layers", action="store_true", help="every decoder layer of the checkpoint")
-    layers.add_argument("--dspark", action="store_true", help="the DSpark drafter's stages (mtp.*)")
-    parser.add_argument("--workers", type=int, default=min(32, os.cpu_count()), help="worker processes")
-    parser.add_argument("--dtype", default="bfloat4_b", help="ttnn dtype of the experts, as the test builds them")
-    parser.add_argument("--cache-dir", default=CACHE_DIR)
-    parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
-    parser.add_argument("--tp-size", type=int, default=4, help="TP ranks of the mesh the experts are built for")
-    parser.add_argument("--mesh-rows", type=int, default=1, help="rows of that mesh, which spans tp-size chips")
-    parser.add_argument(
-        "--balance-dram-banks",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="K-split gate_up shards over every DRAM bank, as the model's experts read them (default)",
-    )
-    parser.add_argument("--force", action="store_true", help="rewrite experts that are already cached")
-    args = parser.parse_args()
-    if args.tp_size % args.mesh_rows != 0:
-        parser.error(f"--mesh-rows {args.mesh_rows} does not divide --tp-size {args.tp_size}")
+def fill_expert_cache(
+    model_dir,
+    cache_dir: str,
+    *,
+    layers: list[int] | None = None,
+    all_layers: bool = False,
+    dspark: bool = False,
+    workers: int | None = None,
+    dtype: str = "bfloat4_b",
+    tp_size: int = 4,
+    mesh_rows: int = 1,
+    balance_dram_banks: bool = True,
+    force: bool = False,
+) -> int:
+    """Write the routed-expert cache files ``DeepSeekV41PreloadedExperts`` reads, skipping ones already there.
 
-    snapshot = resolve_snapshot_dir(args.model_dir)
+    ``cache_dir`` is the checkpoint's own directory (``<root>/<cache_model_name>``), not the cache root.
+    Returns how many experts were converted. Host only: workers pack tiles against a mock cluster and never
+    open the device. The mock-cluster env is set for those workers and removed again afterwards, so a caller
+    that opens the real device next (the server) is not left on the mock cluster.
+    """
+    if tp_size % mesh_rows != 0:
+        raise ValueError(f"mesh_rows {mesh_rows} does not divide tp_size {tp_size}")
+    if workers is None:
+        workers = min(32, os.cpu_count() or 1)
+    snapshot = resolve_snapshot_dir(Path(model_dir).expanduser())
     config = load_config(snapshot)
-    if args.dspark:
+    if dspark:
         groups = {f"mtp.{s}": config.dspark_n_routed_experts for s in range(config.num_nextn_predict_layers)}
     else:
-        if args.all_layers:
-            args.layers = list(range(config.num_hidden_layers))
-        bad = [i for i in args.layers if not 0 <= i < config.num_hidden_layers]
+        if all_layers or not layers:
+            layers = list(range(config.num_hidden_layers))
+        bad = [i for i in layers if not 0 <= i < config.num_hidden_layers]
         if bad:
-            parser.error(f"layers {bad} outside [0, {config.num_hidden_layers})")
-        groups = {f"layers.{i}": config.num_local_experts for i in args.layers}
-    dtype = getattr(ttnn, args.dtype)
-    cache = WeightCache(args.cache_dir)
-    k_shards = _layout(config, args.tp_size, args.balance_dram_banks)[3]
-    if args.balance_dram_banks and k_shards == 1:
-        logger.warning(f"TP{args.tp_size}'s gate_up already covers every DRAM bank; writing the whole-K files")
-    parts = _part_names(args.tp_size, k_shards)
+            raise ValueError(f"layers {bad} outside [0, {config.num_hidden_layers})")
+        groups = {f"layers.{i}": config.num_local_experts for i in layers}
+    tt_dtype = getattr(ttnn, dtype)
+    cache = WeightCache(cache_dir)
+    k_shards = _layout(config, tp_size, balance_dram_banks)[3]
+    if balance_dram_banks and k_shards == 1:
+        logger.warning(f"TP{tp_size}'s gate_up already covers every DRAM bank; writing the whole-K files")
+    parts = _part_names(tp_size, k_shards)
     todo = [
         (group, e)
         for group, count in groups.items()
         for e in range(count)
-        if args.force or not all(cache.sub(f"{group}.ffn").hit(f"experts.{e}.{p}", dtype) for p in parts)
+        if force or not all(cache.sub(f"{group}.ffn").hit(f"experts.{e}.{p}", tt_dtype) for p in parts)
     ]
     total = sum(groups.values())
-    logger.info(
-        f"{len(todo)} of {total} experts to convert into {args.cache_dir} ({', '.join(parts)}), {args.workers} workers"
-    )
+    logger.info(f"{len(todo)} of {total} experts to convert into {cache_dir} ({', '.join(parts)}), {workers} workers")
     if not todo:
-        return
+        return 0
 
-    # Before the workers spawn, so each one starts with it.
+    # Set only for the workers. They inherit it at spawn, before importing ttnn; the caller must not keep it,
+    # or its own later device open comes up as the mock cluster.
+    owned_mock = "TT_METAL_MOCK_CLUSTER_DESC_PATH" not in os.environ
     os.environ.setdefault("TT_METAL_MOCK_CLUSTER_DESC_PATH", str(_MOCK_CLUSTER_DESC))
-    os.makedirs(args.cache_dir, exist_ok=True)
-    scratch = tempfile.mkdtemp(prefix=".fill_expert_cache.", dir=args.cache_dir)
+    scratch = None
     start = time.monotonic()
     try:
+        os.makedirs(cache_dir, exist_ok=True)
+        scratch = tempfile.mkdtemp(prefix=".fill_expert_cache.", dir=cache_dir)
         with ProcessPoolExecutor(
-            args.workers,
+            workers,
             mp_context=multiprocessing.get_context("spawn"),
             initializer=_init_worker,
             initargs=(
                 snapshot,
-                args.dtype,
-                args.cache_dir,
+                dtype,
+                cache_dir,
                 scratch,
-                max(1, os.cpu_count() // args.workers),
-                args.tp_size,
-                args.mesh_rows,
-                args.balance_dram_banks,
+                max(1, (os.cpu_count() or 1) // workers),
+                tp_size,
+                mesh_rows,
+                balance_dram_banks,
             ),
         ) as pool:
             futures = [pool.submit(_fill, group, e) for group, e in todo]
@@ -257,7 +264,57 @@ def main():
                 pool.shutdown(cancel_futures=True)
                 raise
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if owned_mock:
+            os.environ.pop("TT_METAL_MOCK_CLUSTER_DESC_PATH", None)
+    return len(todo)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    layers = parser.add_mutually_exclusive_group(required=True)
+    layers.add_argument("--layers", type=int, nargs="+", help="decoder layer ids")
+    layers.add_argument("--all-layers", action="store_true", help="every decoder layer of the checkpoint")
+    layers.add_argument("--dspark", action="store_true", help="the DSpark drafter's stages (mtp.*)")
+    parser.add_argument("--workers", type=int, default=min(32, os.cpu_count() or 1), help="worker processes")
+    parser.add_argument("--dtype", default="bfloat4_b", help="ttnn dtype of the experts, as the test builds them")
+    parser.add_argument(
+        "--cache-dir",
+        default=None,
+        help="directory to write (default: $DEEPSEEK_V4_CACHE_DIR or ../cache, plus the checkpoint's cache name)",
+    )
+    parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
+    parser.add_argument("--tp-size", type=int, default=4, help="TP ranks of the mesh the experts are built for")
+    parser.add_argument("--mesh-rows", type=int, default=1, help="rows of that mesh, which spans tp-size chips")
+    parser.add_argument(
+        "--balance-dram-banks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="K-split gate_up shards over every DRAM bank, as the model's experts read them (default)",
+    )
+    parser.add_argument("--force", action="store_true", help="rewrite experts that are already cached")
+    args = parser.parse_args()
+    cache_dir = args.cache_dir
+    if cache_dir is None:
+        root = os.environ.get("DEEPSEEK_V4_CACHE_DIR", "../cache")
+        cache_dir = os.path.join(root, cache_model_name(args.model_dir))
+    try:
+        fill_expert_cache(
+            args.model_dir,
+            cache_dir,
+            layers=None if args.all_layers or args.dspark else args.layers,
+            all_layers=args.all_layers,
+            dspark=args.dspark,
+            workers=args.workers,
+            dtype=args.dtype,
+            tp_size=args.tp_size,
+            mesh_rows=args.mesh_rows,
+            balance_dram_banks=args.balance_dram_banks,
+            force=args.force,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

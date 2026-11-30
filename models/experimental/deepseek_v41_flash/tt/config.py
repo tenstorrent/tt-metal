@@ -13,9 +13,36 @@ import torch
 from models.experimental.deepseek_v4_flash.tt.quant import dequantize_fp8_block, dequantize_mxfp4
 from models.experimental.deepseek_v4_flash.tt.weight_loader import DeepseekV4WeightLoader, resolve_snapshot_dir
 
-DEFAULT_MODEL_DIR = Path("~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017").expanduser()
+DEFAULT_MODEL_DIR = Path(
+    "~/.cache/huggingface/hub/models--mrfakename--DeepSeek-V4.1-Flash-1017-abliterated"
+).expanduser()
 # Converted ttnn weights: the V4-Flash cache root, one subdirectory per checkpoint, as its demos keep it.
 CACHE_DIR = os.path.join(os.environ.get("DEEPSEEK_V4_CACHE_DIR", "../cache"), DEFAULT_MODEL_DIR.name)
+
+
+def cache_model_name(model_dir) -> str:
+    """Subdirectory of the weight-cache root that holds ``model_dir``'s converted weights.
+
+    A HuggingFace hub repo (``models--org--name``) and a ``snapshots/<hash>`` directory inside it
+    share the repo name, so ``--model-dir`` set to either path reads the cache
+    ``fill_expert_cache`` writes for that checkpoint. A directory that is not inside such a repo
+    uses its own name.
+    """
+    raw = Path(model_dir).expanduser()
+    paths = [raw]
+    try:
+        resolved = raw.resolve()
+    except OSError:
+        resolved = None
+    if resolved is not None and resolved != raw:
+        paths.append(resolved)
+    for path in paths:
+        for candidate in (path, *path.parents):
+            if candidate.name.startswith("models--"):
+                return candidate.name
+    return raw.name
+
+
 # AngelSpec's DFly2 drafter for this checkpoint (AngelSlim/DS-V4.1-Flash-DFly2-B6); DEEPSEEK_V41_DFLY2_DIR overrides it.
 DFLY2_MODEL_DIR = Path(
     os.environ.get("DEEPSEEK_V41_DFLY2_DIR", "~/.cache/huggingface/hub/models--AngelSlim--DS-V4.1-Flash-DFly2-B6")

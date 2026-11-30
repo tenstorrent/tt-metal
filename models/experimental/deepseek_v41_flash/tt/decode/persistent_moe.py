@@ -143,7 +143,11 @@ def _build_layers(config, loader, moe_mesh, cache, layer_ids, log) -> dict:
     from models.experimental.deepseek_v41_flash.tt.config import expert_provider, moe_weights
 
     moes = {}
-    for layer in layer_ids:
+    for n, layer in enumerate(layer_ids, 1):
+        # Before the expert constructor: a cold layer converts every routed expert here, and until
+        # this line nothing is logged between "opened mesh" and the next layer.
+        logger.info(f"MoE layer {layer} ({n}/{len(layer_ids)}): routed experts")
+        start = time.perf_counter()
         layer_cache = cache.sub(f"layers.{layer}.ffn")
         experts = DeepSeekV41PreloadedExperts(
             config,
@@ -154,8 +158,14 @@ def _build_layers(config, loader, moe_mesh, cache, layer_ids, log) -> dict:
             tp_size=TP_SIZE,
             balance_dram_banks=True,
         )
+        experts_seconds = time.perf_counter() - start
         moe = DeepSeekV41SparseMoeBlock(
             config, moe_weights(loader, layer), moe_mesh, experts, cache=layer_cache, tp_size=TP_SIZE
+        )
+        logger.info(
+            f"MoE layer {layer} ({n}/{len(layer_ids)}) built in {time.perf_counter() - start:.0f}s "
+            f"(routed experts {experts_seconds:.0f}s, router and shared expert "
+            f"{time.perf_counter() - start - experts_seconds:.0f}s)"
         )
         moes[layer] = moe
         if log is not None:
@@ -324,6 +334,12 @@ def build_moe_layers(config, loader, moe_mesh, cache, layer_ids: Sequence[int], 
     chips run once with ``DEEPSEEK_V41_MOE_WARM_START=0``. The router and its bias always load cold.
     """
     layer_ids = list(layer_ids)
+    if layer_ids:
+        where = getattr(cache, "path", None)
+        logger.info(
+            f"MoE layers {layer_ids[0]}..{layer_ids[-1]} ({len(layer_ids)})"
+            + (f", weight cache {where}" if where else ", weight cache off")
+        )
     if warm_start is None:
         warm_start = warm_start_requested()
     manifest_path = _manifest_path(cache, layer_ids)
@@ -482,10 +498,13 @@ def build_dspark_server_layers(config, loader, moe_mesh, cache) -> dict:
         loader = DFly2Loader()
         # Its own converted files; the first run converts them, whatever the target's cache requires.
         cache = cache.sub("dfly2").require(False)
-    return {
-        DSPARK_LAYER_BASE + s: DSparkServerMoE(config, loader, s, moe_mesh, cache)
-        for s in range(config.num_nextn_predict_layers)
-    }
+    layers = {}
+    for s in range(config.num_nextn_predict_layers):
+        logger.info(f"MoE drafter stage {s} ({DRAFTER}): routed experts")
+        start = time.perf_counter()
+        layers[DSPARK_LAYER_BASE + s] = DSparkServerMoE(config, loader, s, moe_mesh, cache)
+        logger.info(f"MoE drafter stage {s} built in {time.perf_counter() - start:.0f}s")
+    return layers
 
 
 def launch_instances_server(

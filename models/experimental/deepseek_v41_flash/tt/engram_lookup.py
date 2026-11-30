@@ -134,13 +134,28 @@ def map_into_memory(
     return file[offset:end].view(dtype).reshape(shape)
 
 
+def _blob_name(path) -> str:
+    """The name a staged copy of checkpoint file ``path`` goes by: its HuggingFace blob's, the file's SHA-256, which
+    is the same in every cache holding the file -- also where the blob is itself a link into a shared store, which a
+    full ``resolve()`` would follow to that store's own name (so two caches of one checkpoint would not share their
+    copies). Outside a HuggingFace cache, the name of the file ``path`` resolves to."""
+    p = Path(path)
+    for _ in range(40):
+        if p.parent.name == "blobs":
+            return p.name
+        if not p.is_symlink():
+            break
+        p = p.parent / os.readlink(p)
+    return Path(path).resolve().name
+
+
 def staged_copy(path) -> Optional[Path]:
     """The :data:`STAGE_DIR` copy of checkpoint file ``path``, or ``None`` if it has not been staged.
 
-    A copy is named after the file ``path`` resolves to -- in the HuggingFace cache a blob named by its
-    SHA-256, so a copy matches only the file it was made from -- and must be as long as it."""
+    A copy is named after the file's blob (:func:`_blob_name`) -- its SHA-256, so a copy matches only the file it
+    was made from -- and must be as long as it."""
+    copy = STAGE_DIR / _blob_name(path)
     path = Path(path).resolve()
-    copy = STAGE_DIR / path.name
     if copy.is_file() and copy.stat().st_size == path.stat().st_size:
         return copy
     return None
@@ -161,8 +176,8 @@ def _table_regions(loader: DeepseekV4WeightLoader, layer_idx: int):
 
 def staged_packed_path(loader: DeepseekV4WeightLoader, layer_idx: int) -> Path:
     """Path in :data:`STAGE_DIR` where layer ``layer_idx``'s row-packed ``[weight | scale]`` table lives."""
-    w_path = Path(loader.shard_of(f"layers.{layer_idx}.engram.embed.weight", translate=False)).resolve()
-    return STAGE_DIR / f"{w_path.name}.layer{layer_idx}.packed"
+    w_path = loader.shard_of(f"layers.{layer_idx}.engram.embed.weight", translate=False)
+    return STAGE_DIR / f"{_blob_name(w_path)}.layer{layer_idx}.packed"
 
 
 def staged_packed_copy(loader: DeepseekV4WeightLoader, layer_idx: int) -> Optional[Path]:

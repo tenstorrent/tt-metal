@@ -236,7 +236,16 @@ tt::tt_metal::ProgramDescriptor DeepseekV4PrefillSDPAOperation::ProgramFactory::
         qsb,
         /*packed_row_bytes=*/0,
         static_cast<uint32_t>(use_attention_sink),
-        cb_attention_sink};
+        cb_attention_sink,
+        /*split_k=*/0,
+        /*cb_head_ready=*/0,
+        /*cb_head_ack=*/0,
+        /*cb_recv_out=*/0,
+        /*cb_recv_max=*/0,
+        /*cb_recv_sum=*/0,
+        /*cb_merge_ctrl=*/0,
+        /*cb_corr2=*/0,
+        /*fused_dequant=*/0};
     TT_FATAL(
         compute_ct.size() == ::sparse_sdpa::compute_ct_arg::END,
         "deepseek_v4_prefill_sdpa compute compile-time argument layout is out of sync");
@@ -282,7 +291,8 @@ tt::tt_metal::ProgramDescriptor DeepseekV4PrefillSDPAOperation::ProgramFactory::
         const uint32_t tok_count = base + (i < extra ? 1u : 0u);
         reader_desc.emplace_runtime_args(core, {tok_start, tok_count});
         writer_desc.emplace_runtime_args(core, {tok_start, tok_count});
-        compute_desc.emplace_runtime_args(core, {tok_start, tok_count});
+        // sparse_sdpa's split_rt_arg layout: no split-K HEAD / TAIL segments.
+        compute_desc.emplace_runtime_args(core, {tok_start, tok_count, 0u, 0u, 0u, 0u});
     }
 
     desc.kernels.push_back(std::move(reader_desc));

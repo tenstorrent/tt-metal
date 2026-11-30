@@ -248,6 +248,7 @@ from models.experimental.deepseek_v41_flash.tt import host_rs
 from models.experimental.deepseek_v41_flash.tt.config import (
     DEFAULT_MODEL_DIR,
     VISION_STAGE,
+    cache_model_name,
     dequantized,
     load_config,
     load_vision_config,
@@ -3527,8 +3528,7 @@ def _serve_instances(args) -> int:
     loader = DeepseekV4WeightLoader(args.model_dir)
     config = load_config(loader.snapshot_dir)
     num_layers = min(args.num_layers or config.num_hidden_layers, config.num_hidden_layers)
-    model_name = os.path.basename(os.path.normpath(str(args.model_dir)))
-    cache = WeightCache(os.path.join(args.cache_dir, model_name)) if args.cache_dir else None
+    cache = _weight_cache(args)
     args.tp_size, args.num_stages = _TP_SIZE, 1
     with v4_server.open_mesh_device(
         args.trace_region_size,
@@ -3717,8 +3717,7 @@ class V41ChatEngine(ChatEngine):
         self.rope = _build_rope(config, loader.snapshot_dir, self.max_seq)
         # Kept for the prefill model, built on the same weights.
         self.loader = loader
-        model_name = os.path.basename(os.path.normpath(str(args.model_dir)))
-        self.weight_cache = WeightCache(os.path.join(args.cache_dir, model_name)) if args.cache_dir else None
+        self.weight_cache = _weight_cache(args)
 
         system_config = load_system_config(
             profile=args.system_profile,
@@ -4898,6 +4897,60 @@ class _PrefillAhead:
         )
 
 
+def _weight_cache(args) -> WeightCache | None:
+    """The converted-weight cache for ``args.model_dir``, or ``None`` when ``--cache-dir`` is off.
+
+    The subdirectory is :func:`cache_model_name`, so a hub checkout and its ``snapshots/<hash>``
+    directory share the files ``fill_expert_cache`` writes.
+    """
+    if not args.cache_dir:
+        return None
+    return WeightCache(os.path.join(args.cache_dir, cache_model_name(args.model_dir)))
+
+
+def _prefill_expert_cache(args) -> None:
+    """Convert routed experts that are not cached yet, on the host, before the mesh is opened.
+
+    ``DeepSeekV41PreloadedExperts`` otherwise converts each missing expert on the device thread, one
+    after another, which is almost all of a cold start once ``--model-dir`` points at a checkpoint
+    whose cache is empty. The persistent MoE reads TP12 files (a 3x4 mesh); the stage pipeline reads
+    TP4. A cache that already has them returns without converting.
+    """
+    cache = _weight_cache(args)
+    if cache is None:
+        return
+    from models.experimental.deepseek_v41_flash.tools.fill_expert_cache import fill_expert_cache
+
+    if args.persistent_moe:
+        tp_size, mesh_rows = pmoe.TP_SIZE, pmoe.MOE_MESH_SHAPE[0]
+        # The persistent server's drafter stages are bfloat4_b, same as its target experts.
+        dspark_dtype = "bfloat4_b"
+    else:
+        tp_size, mesh_rows = _TP_SIZE, 1
+        dspark_dtype = {"bf8": "bfloat8_b", "bf4": "bfloat4_b"}[os.environ.get("DEEPSEEK_V4_DSPARK_EXPERTS", "bf4")]
+    config = load_config(args.model_dir)
+    num_layers = min(args.num_layers or config.num_hidden_layers, config.num_hidden_layers)
+    fill_expert_cache(
+        args.model_dir,
+        cache.path,
+        layers=list(range(num_layers)),
+        tp_size=tp_size,
+        mesh_rows=mesh_rows,
+        dtype="bfloat4_b",
+        balance_dram_banks=True,
+    )
+    if args.dspark:
+        fill_expert_cache(
+            args.model_dir,
+            cache.path,
+            dspark=True,
+            tp_size=tp_size,
+            mesh_rows=mesh_rows,
+            dtype=dspark_dtype,
+            balance_dram_banks=True,
+        )
+
+
 def _stage_engram_tables(args) -> bool:
     """Stage the Engram tables in ``STAGE_DIR`` (tmpfs) before the mesh is opened, and check that what is left
     for the model to read or map fits in host RAM.
@@ -5277,9 +5330,12 @@ def parse_args(argv: list[str] | None = None):
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if not Path(args.model_dir).expanduser().exists():
+    args.model_dir = str(Path(args.model_dir).expanduser())
+    if not Path(args.model_dir).exists():
         print(f"checkpoint not found: {args.model_dir}", file=sys.stderr)
         return 1
+    # Host-only, and before the Engram tables take the RAM the workers dequantize into.
+    _prefill_expert_cache(args)
     if args.rust_host:
         host_rs.build()
         if args.monitor_port:

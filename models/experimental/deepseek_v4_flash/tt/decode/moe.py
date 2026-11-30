@@ -15,6 +15,7 @@ moe_intermediate_size; ``k`` num_experts_per_tok; ``K`` / ``N`` matmul in/out fe
 import contextlib
 import math
 import os
+import time
 from typing import NamedTuple, Optional
 
 import ttnn
@@ -1093,9 +1094,35 @@ class DeepSeekV4PreloadedExperts(DeepSeekV4Module):
 
         self._gate_up_fused: list[ttnn.Tensor] = []
         self._down_fused: list[ttnn.Tensor] = []
-        for e in range(self.num_experts):
-            gu_f_name, dn_f_name = f"experts.{e}.gate_up_fused{tp_tag}{k_tag}", f"experts.{e}.down_fused{tp_tag}"
+        names = [
+            (f"experts.{e}.gate_up_fused{tp_tag}{k_tag}", f"experts.{e}.down_fused{tp_tag}")
+            for e in range(self.num_experts)
+        ]
+        missing = [e for e, (gu, dn) in enumerate(names) if not (cache.hit(gu, dtype) and cache.hit(dn, dtype))]
+        label = cache.prefix or "routed experts"
+        if not cache.path:
+            logger.info(f"{label}: converting {self.num_experts} experts (TP{self.tp_size}, weight cache off)")
+        elif missing:
+            first = missing[0]
+            absent = next(n for n in names[first] if not cache.hit(n, dtype))
+            logger.info(
+                f"{label}: {self.num_experts - len(missing)}/{self.num_experts} experts cached (TP{self.tp_size}), "
+                f"converting {len(missing)} from the checkpoint; first miss "
+                f"{cache.file(absent)}_dtype_{dtype.name}_layout_{ttnn.TILE_LAYOUT.name}.tensorbin"
+            )
+        else:
+            logger.info(f"{label}: all {self.num_experts} experts cached (TP{self.tp_size}), loading from {cache.path}")
+        start = time.perf_counter()
+        converted = 0
+        for e, (gu_f_name, dn_f_name) in enumerate(names):
+            if e and e % 64 == 0:
+                elapsed = time.perf_counter() - start
+                logger.info(
+                    f"{label}: {e}/{self.num_experts} experts in {elapsed:.0f}s ({converted} converted), "
+                    f"~{elapsed * (self.num_experts - e) / e:.0f}s left"
+                )
             need_torch = not (cache.hit(gu_f_name, dtype) and cache.hit(dn_f_name, dtype))
+            converted += need_torch
             if cache.require_cache and need_torch:
                 raise RuntimeError(f"weight cache miss for routed expert {e} (gate_up/down) with require_cache=True")
             gate_up_w, down_w = provider(e) if need_torch else (None, None)
@@ -1140,6 +1167,10 @@ class DeepSeekV4PreloadedExperts(DeepSeekV4Module):
                     mesh_mapper=down_mapper,
                 )
             )
+        logger.info(
+            f"{label}: {self.num_experts} experts in {time.perf_counter() - start:.0f}s "
+            f"({converted} converted, {self.num_experts - converted} from the cache)"
+        )
 
     def core_grid(self, router: bool = False) -> ttnn.CoreRangeSet:
         """Compute cores the fused_experts op occupies for this layer's ``top_k``, as the

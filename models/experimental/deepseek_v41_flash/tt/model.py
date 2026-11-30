@@ -112,7 +112,7 @@ from models.experimental.deepseek_v41_flash.tt.engram_lookup import (
     staged_packed_copy,
 )
 from models.experimental.deepseek_v41_flash.tt.lm_head import DeepSeekV41DeviceSampler, DeepSeekV41LMHead
-from models.experimental.deepseek_v41_flash.tt.pipeline_parallel_prefill.model import DeepSeekV41PrefillModel
+from models.experimental.deepseek_v41_flash.tt.prefill.model import DeepSeekV41PrefillModel
 from models.experimental.deepseek_v41_flash.tt.vision import (
     ImageSockets,
     extend_embedding,
@@ -671,6 +671,8 @@ class DeepSeekV41Model(DeepSeekV4Model):
             for li in layer_ids:
                 current_device = self.layer_devices[li]
                 logger.debug(f"Layer {li} is on device {self.layer_submesh_ids[li]}")
+                start = time.perf_counter()
+                who = f"requester {self.moe_requester}: " if self.moe_server is not None else ""
                 layer_cache = cache.sub(f"layers.{li}")
                 prefetch_buffers = (
                     self._prefetch_buffers_for(current_device, weight_dtype, num_prefetch_pages)
@@ -694,6 +696,7 @@ class DeepSeekV41Model(DeepSeekV4Model):
                         verify_rows=verify_rows,
                     )
                     _profile(current_device)
+                    logger.info(f"{who}layer {li} built in {time.perf_counter() - start:.1f}s ({li + 1}/{n})")
                     logger.debug(f"Layer {li} built: {_l1_report(current_device)}")
                     continue
                 experts = DeepSeekV41PreloadedExperts(
@@ -720,6 +723,7 @@ class DeepSeekV41Model(DeepSeekV4Model):
                     verify_rows=verify_rows,
                 )
                 _profile(current_device)
+                logger.info(f"layer {li} built in {time.perf_counter() - start:.1f}s ({li + 1}/{n})")
             # After the stage's decode layers, so their allocations land where they do without the copies.
             for li in prefill_layer_ids:
                 prefill_device = self.submeshes[self.prefill_layer_submesh_ids[li]]

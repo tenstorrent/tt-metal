@@ -128,6 +128,8 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* cp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctrl_cb.get_write_ptr());
             cp[sparse_sdpa::control_message::ACTIVE_CHUNKS] = n_active;
             cp[sparse_sdpa::control_message::VALID_KEYS] = nv;
+            cp[sparse_sdpa::control_message::CHUNK_BASE] = 0;
+            cp[sparse_sdpa::control_message::SEG_KIND] = sparse_sdpa::seg_kind::FULL;
         }
         ctrl_cb.push_back(1);
 
