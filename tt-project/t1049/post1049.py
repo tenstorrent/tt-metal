@@ -419,6 +419,9 @@ def page():
          f"<h2>Table ({html.escape(EXPORT)})</h2><pre>{html.escape(txt)}</pre>",
          "<p>Files: <a href='BUILD.md'>BUILD.md</a> (how the served file is built, Chili's records beside ours), <a href='RULES.txt'>RULES.txt</a> "
          "(written before any clip), <a href='shimmer.jsonl'>shimmer.jsonl</a>, <a href='times.json'>times.json</a>, <a href='judge.json'>judge.json</a>.</p>"]
+    if (DEST / "CROSS.txt").exists():
+        h.append("<h2>Cross-check: the chat agent's clips beside blx04's renders (<a href='CROSS.txt'>CROSS.txt</a>; reading in BUILD.md section 5)</h2>"
+                 f"<pre>{html.escape((DEST / 'CROSS.txt').read_text())}</pre>")
     if look.get("summary"):
         h.append(f"<h2>What a lower strength costs (an AI look: a model's reading of stills, not a person's eye)</h2><p class='ai'>{html.escape(look['summary'])}</p>")
     for S in ("s020", "s015"):

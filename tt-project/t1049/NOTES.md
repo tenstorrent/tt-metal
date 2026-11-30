@@ -15,7 +15,7 @@ dit_cache/; out/; tmp/).
 - Scripts: drive_t1049.py (the test the device job runs), run1049.sh (one job), chain1049.sh (the chain),
   post1049.py (scoring, rule, page, stills), wait1049.sh (the wait probe).
 
-## Running
+## Ran (ended 07:14 PST 11-30, chain1049.done = 0)
 - Chain `chain1049`, first detached 06:11 PST 11-30 from run 3798, then stopped by its pid and started again at
   06:32 PST 11-30 as detach name `chain1049b` (the coordinator's disk update of 06:23 PST), where it adopted job 625:
   `ttp detach --idle-ok "waits on the blx04 broker" chain1049b -- bash tt-project/t1049/chain1049.sh 044720054576`
@@ -49,19 +49,26 @@ dit_cache/; out/; tmp/).
   then start the chain again with the same command (a label already published and scored is skipped).
 - 99 or `chain1049.safety_stop`: a device fault; read the job log's last 20 lines and first error line first.
 
-## Exact next step (after the chain ends; `tt-project/t1049/wait1049.sh` exits 0)
-1. `cat tt-project/t1049/chain1049.results`; TABLE.txt and judge.json in the result folder (equality check first).
-2. `fasth3-cpu python -I post1049.py stills` -> sheets under `/home/smarton/fasth3/data/t1049/tmp/stills/`
-   (`<strength>-c<case>-s<seed>-{stills,mid,run}.jpg`: rows 0.25, lower strength, Turbo anchor). Read them and write
-   `look.json` in the result folder: `{"summary": "...", "pairs": {"s020-c4-s42": "Mystic look kept|weaker|lost; prompt
-   elements ...", ...}}` by RULES.txt 6b, marked as an AI look.
-3. Write MYSTIC.txt: line 1 `our Mystic 0.25 is built as Chili's: unknown (...); export: /v1 path, x264 ultrafast
-   crf 20, no sharpen`; line 2 from judge.json `line2_by_rule` plus the parenthesis (second readings, lost look).
-   Then `post1049.py page` again (index.html takes MYSTIC.txt and look.json).
-4. `ttp note "result: ..."` with the rows; the rows to sulphur (`ttp note --to sulphur`, ends `[Authored by AI]`).
-5. Clean-up: both cache folders and both test fuses gone (chain's drop_cache and drop_fuse lines in
-   chain1049.results; `ls /home/smarton/fasth3/data/t1049/w`). A proposed strength keeps no file: its sha256 is in
-   `fuse_rows.jsonl` and `fuse1049.sh` makes it again in about 7 min (say so). Remove `"1049": 3` from
-   `tt-project/harness/bin/fasth3-blx04-ranks.json` (commit in the harness repo); `tp-commit --check`.
-6. `ttp obligation receipt o278 "<evidence>"`; result.json with `message`, `cells` as a dict name -> row
-   (build-read, s025-control, s020, s015; a list of rows is read as 0 cells), `no_push`.
+## Final state (07:28 PST 11-30): all deliverables written, nothing runs
+- Jobs on blx04: 625 (s025), 630 (s020), 633 (s015), each 600 s, preemptable. The chain ended with 0; both test
+  fuses and both converted caches are deleted; this task's leftover VAE and audio conversions too. The data folder
+  holds 441 M (out/, tmp/stills/, the tree copy). `"1049": 3` is out of fasth3-blx04-ranks.json (harness 9e6be1d1).
+- Result folder: MYSTIC.txt (the two lines), TABLE.txt, CROSS.txt (cross1049.py), psnr.tsv (psnr1049.sh), look.json
+  (an AI look), BUILD.md (section 5 = what the renders say), index.html (post1049.py page), judge.json, times.json.
+- Answer. Line 1: built as Chili's = unknown (Chili's 46 job records name no model, LoRA, strength, sampler or
+  precision). Line 2: no. First, RULES.txt section 4 failed: our dense render of the served 0.25 file reads worst
+  tenth 0.0375 / spike height 0.0354, the chat agent's Mystic 8 clips 0.0485 / 0.0448, so in this run Mystic has no
+  extra over Turbo (0.0347 / 0.0328; seed spread 0.0065 / 0.0074). 0.20 and 0.15 change nothing (0.0395 / 0.0372,
+  0.0393 / 0.0364), and nothing is lost. Nothing is proposed; no default and no served file changed.
+- Not proven: the chat agent's Mystic clips read like Sol sparse-attention clips (1.22 to 1.36 times our dense clips;
+  Sol on Turbo reads 1.25 to 1.41 times dense in #1048's rows). Likely f302q ran an ltx-rt tree without commit
+  9cf21b09f31 (18:43 PST 11-29), which ignores `H3_SOL_DENSE_JOB`.
+- Posted: the result note; the rows and the question to sulphur (note 787e9872ee9764e8: which ltx-rt commit f302q
+  ran at 02:43-02:48 PST 11-30); obligation o278 receipt.
+
+## What is left (not this task's)
+- The two confirmations of the Sol reading: sulphur's answer to note 787e9872ee9764e8, and #1048's Mystic-with-Sol
+  row on blx04 (near 0.048 on the worst tenth confirms it). If confirmed, the fix is sulphur's deploy of an ltx-rt
+  tree with 9cf21b09f31 on the F3 boxes, not a file or strength change.
+- A fused test file can be made again: its sha256 is in `/home/smarton/fasth3/data/t1049/fuse_rows.jsonl` and
+  `fuse1049.sh` makes it in about 7 min.
