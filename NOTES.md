@@ -55,3 +55,31 @@ softest and every flagged pair (say it is an AI on stills); decide clause (e); a
 `ttp push --detach`, landed note, reply to sulphur (`ttp note --reply aab2592a7dfa3a9a`, facts only).
 Fail: rows to sulphur on the same thread, no code change, `no_push`.
 Owed either way: `ttp obligation receipt o174 "<evidence>"` once the deliverable is checked.
+
+## State at 09:05 PST 11-30 (run 3821)
+
+- All 40 clips exist (`out_kf6_f158/complete`). go1046 ended (rc 0) at 08:54 PST, but its table ran early
+  (`table rc=1`, no scored pairs): at 08:46 PST I had started a second driver (`fasth3-score --exabox --list`)
+  that took the 20 cache-on rows, so the first list loop skipped them. gate.txt, cam.txt and table.txt of that
+  run are invalid; pairs1046.sh built all 20 `pair_s<seed>.mp4` and failed only at its README (no pick.json).
+- The exabox job (Slurm 245820, bh-glx-110-a08u14) never started (another user's 6 h job holds the node). I
+  stopped that driver at 09:01 PST and cancelled 245820 (recorded in /data/smarton/fasth3/alloc.log).
+- Scoring now: all 20 off clips and `i2v_cam1_s0_on` have a `VB ` line. The 19 on clips left run as three
+  detached list calls of run 3821 (`score1046a`, `score1046b`, `score1046c`:
+  `nice -n 19 fasth3-score --local --list /home/smarton/fasth3/data/t927/vb-kf6-on-{a,b,c}.list`), about 8 min a
+  clip. Done when all 40 `out_kf6_f158/vb/*.log` have a `VB ` line (a dead call: relaunch the same line, scored
+  rows are skipped).
+- After scoring, by hand (every CPU step at nice 19, at most 4 threads, through `harness/bin/fasth3-cpu`):
+  the lines 30-40 of `tt-project/t1046/after1046.sh`: cam932.py > cam.txt; `gate932.py $O/vb off on > gate.txt`;
+  `table1046.py $O > table.txt`; copy `table.txt gate.txt cam.txt pick.json` to the sheet folder;
+  `pairs1046.sh $O $S` (writes README-pairs.txt; `CHECK 20 of 20 pairs`).
+- Looks done (an AI on reduced stills): cam2_s3 (softest, sharpness -10.7%, LPIPS 0.305): the two arms differ in
+  scene content (stall fronts), the woman's face and coat are equally sharp, no seams or doubled figures;
+  cam2_s15 (-2.8%): arms nearly identical. Still to look at: the worst three by imaging, flagged background pairs.
+- Pass path prepared: branch `ttp/t1046-base-50-step-h3-step-cache-the-6-s-start-land` from origin/ltx-rt
+  8f79ff9811f4 with WIP commit 58d301b2df7 (policy.py image table gets `None: {6 s: "0.06276"}`, the policy test,
+  a docstring word). The changed test fails on base sources (1 failed, 173 passed) and h3-host-tests.sh passes
+  with the change (288 passed, 1 skipped). On a pass: amend the message (numbers of the verdict), then e2e, lean
+  lane, checks, push. On a fail: delete that branch, push nothing.
+- First pass: LPIPS mean about 0.09 (max 0.305 cam2_s3), sharpness mean -0.97% (softer on 14 of 20),
+  swim x0.991 over 17 counting pairs, off about 68 s a clip, cache about 37 s (23-24 of 49 steps reused).
