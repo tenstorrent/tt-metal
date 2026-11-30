@@ -1,0 +1,403 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""MAGI-2 operations that ttnn does not provide as one op, built from existing ttnn ops (stage 1b: correct, not
+fast). CPU references: `reference_magi2.py`.
+
+- `mhc_sinkhorn`: MAGI's mHC Sinkhorn-Knopp (exp(h - max), column then row normalisation, eps 1e-12). DeepSeek's
+  fused `mhc_split_sinkhorn` starts from a row softmax and normalises row-then-column with eps 1e-6, so it is not
+  used. 4x4 per token, kept flat as [T, 16] (padded to one tile wide); each normalisation is a matmul with a 0/1
+  matrix that sums a column (or row) and broadcasts it back.
+- `apply_attention_sink`: attention sinks for non-causal ring attention. `ring_joint_scaled_dot_product_attention`
+  takes `attention_sink` only when causal, but returns the log-sum-exp: a sink is one extra softmax logit with no
+  value, so the sinked output is `out * sigmoid(lse - sink)` (as the model's FA3 path corrects it).
+- `swiglu7`: the GPT-OSS clamped SwiGLU on separate gate / up tensors.
+- `MultiHeadMoEDense`: the preview's multi-head MoE (12 heads x 256 experts, top-6, 256 -> 1280 -> 256). Router in
+  fp32 (bf16 hi + lo weight split, so the top-k matches an fp32 router), dense routing weights, then every expert on
+  every token in chunks of `experts_per_chunk`: one gate and one up matmul over the chunk's concatenated weights,
+  swiglu7, the routing weight broadcast over each expert's 1280 columns, and one down matmul that sums the chunk's
+  experts. About 40x the FLOPs of routed dispatch; the routed path (gpt-oss `RoutedPrefillExperts`) is a stage 4
+  optimization.
+- `RefinerWindowLayout` / `refiner_window_attention`: the refiner's 3D block-window attention on
+  `sparse_ring_sdpa`. Each 8x4x4 window (<= 128 tokens) takes two 64-token blocks, the tail (text) its own blocks;
+  a static block mask built on host, `block_counts` for ragged windows, KV heads repeated for GQA.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+import ttnn
+
+from .reference_magi2 import RefinerWindowGeometry
+
+TILE = 32
+SPARSE_BLOCK = 64
+
+
+def _hifi4(device) -> ttnn.DeviceComputeKernelConfig:
+    return ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+
+
+def _hifi2(device) -> ttnn.DeviceComputeKernelConfig:
+    return ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+
+
+def _replicated(x: torch.Tensor, device, dtype, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
+    return ttnn.from_torch(
+        x,
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(device),
+    )
+
+
+# ---------------------------------------------------------------- mHC Sinkhorn
+
+
+class MHCSinkhorn:
+    """h_res = Sinkhorn(alpha * matmul_scale * x + bias) for x [..., T, n*n] fp32 (the res slice of the mHC
+    projection, flattened row-major), output [..., T, n*n] fp32."""
+
+    def __init__(self, device, alpha: float, bias: torch.Tensor, matmul_scale: float, n: int = 4, num_iters: int = 20,
+                 eps: float = 1e-12):  # fmt: skip
+        assert n * n <= TILE
+        self.device, self.n, self.num_iters, self.eps = device, n, num_iters, eps
+        self.scale = float(alpha) * matmul_scale
+        nn_ = n * n
+        bias_row = torch.zeros(1, 1, 1, TILE)
+        bias_row[..., :nn_] = bias.float().reshape(-1)
+        self.bias = _replicated(bias_row, device, ttnn.float32)
+        idx = torch.arange(nn_)
+        # Pad entries map to themselves, so their (meaningless) values stay finite through the divisions.
+        col, row = torch.eye(TILE), torch.eye(TILE)
+        col[:nn_, :nn_] = (idx[:, None] % n == idx[None, :] % n).float()  # sum over rows i of column j
+        row[:nn_, :nn_] = (idx[:, None] // n == idx[None, :] // n).float()  # sum over columns j of row i
+        self.col_sum = _replicated(col.view(1, 1, TILE, TILE), device, ttnn.float32)
+        self.row_sum = _replicated(row.view(1, 1, TILE, TILE), device, ttnn.float32)
+        self.compute = _hifi4(device)
+
+    def _normalize(self, m: ttnn.Tensor, sums: ttnn.Tensor) -> ttnn.Tensor:
+        s = ttnn.matmul(m, sums, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        return ttnn.divide(m, ttnn.add(s, self.eps))
+
+    def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        nn_ = self.n * self.n
+        shape = list(x.shape)
+        if shape[-1] != TILE:
+            x = ttnn.pad(x, [(0, 0)] * (len(shape) - 1) + [(0, TILE - shape[-1])], 0.0)
+        h = ttnn.add(ttnn.multiply(x, self.scale), self.bias)
+        m = ttnn.exp(ttnn.subtract(h, ttnn.max(h, dim=-1, keepdim=True)))
+        for _ in range(self.num_iters):
+            m = self._normalize(m, self.col_sum)
+            m = self._normalize(m, self.row_sum)
+        return ttnn.slice(m, [0] * len(shape), shape[:-1] + [nn_])
+
+
+# ---------------------------------------------------------------- attention sink
+
+
+def apply_attention_sink(out: ttnn.Tensor, lse: ttnn.Tensor, sink: ttnn.Tensor) -> ttnn.Tensor:
+    """out [B, H, N, D] and lse [B, H, N, 1] from a non-causal SDPA, sink [1, H, 1, 1] fp32 -> out with the sink in
+    the softmax denominator: out * exp(lse) / (exp(lse) + exp(sink)) = out * sigmoid(lse - sink)."""
+    factor = ttnn.sigmoid(ttnn.subtract(ttnn.typecast(lse, ttnn.float32), sink))
+    return ttnn.typecast(ttnn.multiply(ttnn.typecast(out, ttnn.float32), factor), out.dtype)
+
+
+def ring_attention_with_sink(q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, sink: ttnn.Tensor, **kwargs) -> ttnn.Tensor:
+    """Non-causal ring attention over the sequence-parallel axis with a per-head sink. q / k / v [B, H, N/sp, D]."""
+    out, lse = ring_attention_lse(q, k, v, **kwargs)
+    return apply_attention_sink(out, lse, sink)
+
+
+def ring_attention_lse(
+    q: ttnn.Tensor,
+    k: ttnn.Tensor,
+    v: ttnn.Tensor,
+    *,
+    ccl_manager,
+    sp_axis: int,
+    logical_n: int,
+    program_config: ttnn.SDPAProgramConfig,
+    compute_kernel_config: ttnn.DeviceComputeKernelConfig,
+    ccl_core_grid_offset: tuple[int, int],
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """Non-causal ring attention without joint tokens: (output [B, H, N/sp, D], log-sum-exp [B, H, N/sp, 1])."""
+    mesh_device = q.device()
+    empty = ttnn.zeros([q.shape[0], q.shape[1], 0, q.shape[3]], device=mesh_device, layout=q.layout, dtype=q.dtype)
+    out, _, lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        empty,
+        empty,
+        empty,
+        persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis),
+        persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis),
+        joint_strategy="rear",
+        logical_n=logical_n,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
+        dim=2,
+        multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(sp_axis),
+        num_links=ccl_manager.num_links,
+        cluster_axis=sp_axis,
+        mesh_device=mesh_device,
+        topology=ccl_manager.topology,
+        subdevice_id=ccl_manager.ccl_sub_device_id,
+        ccl_core_grid_offset=ccl_core_grid_offset,
+    )
+    return out, lse
+
+
+# ---------------------------------------------------------------- activation
+
+
+def swiglu7(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: float = 7.0) -> ttnn.Tensor:
+    """clamp(gate, max=limit) * sigmoid(alpha * clamp(gate)) * (clamp(up, +-limit) + 1), in the inputs' dtype."""
+    g = ttnn.clamp(gate, min=-3.0e38, max=limit)
+    u = ttnn.clamp(up, min=-limit, max=limit)
+    return ttnn.multiply(ttnn.multiply(g, ttnn.sigmoid(ttnn.multiply(g, alpha))), ttnn.add(u, 1.0))
+
+
+# ---------------------------------------------------------------- multi-head MoE
+
+
+class MultiHeadMoEDense:
+    """MAGI-2 CoreMultiHeadMoE forward on one device (or one device's experts: pass `heads`).
+
+    gate [H, E, d] fp32, expert_bias [H, E], w_gate / w_up [H*E, d, I], w_down [H*E, I, d]. Input [1, 1, S, H*d]
+    bf16, output [1, 1, S, H*d] bf16. `experts_per_chunk` sets the dense chunk width (a multiple of 32)."""
+
+    def __init__(self, device, gate, expert_bias, w_gate, w_up, w_down, *, top_k: int = 6, route_scale: float = 4.9,
+                 experts_per_chunk: int = 32, weight_dtype=ttnn.bfloat16):  # fmt: skip
+        self.device = device
+        self.num_heads, self.num_experts, self.d = gate.shape
+        self.inter = w_gate.shape[-1]
+        self.top_k, self.route_scale, self.ec = top_k, route_scale, experts_per_chunk
+        assert self.num_experts % self.ec == 0 and self.ec % TILE == 0
+        h, e, d, inter, ec = self.num_heads, self.num_experts, self.d, self.inter, self.ec
+        self.router_compute = _hifi4(device)
+        self.expert_compute = _hifi2(device)
+
+        # Router: an fp32 gate as bf16 hi + bf16 lo; x is bf16, so the two matmuls give an fp32-accurate logit.
+        g_t = gate.float().transpose(1, 2).unsqueeze(0)  # [1, H, d, E]
+        g_hi = g_t.bfloat16()
+        g_lo = (g_t - g_hi.float()).bfloat16()
+        self.gate_hi = _replicated(g_hi, device, ttnn.bfloat16)
+        self.gate_lo = _replicated(g_lo, device, ttnn.bfloat16)
+        self.bias = _replicated(expert_bias.float().view(1, h, 1, e), device, ttnn.float32)
+        self.iota = _replicated(torch.arange(e, dtype=torch.float32).view(1, 1, 1, e), device, ttnn.float32)
+
+        # Chunk c of head h: experts h*E + c*ec ... + ec, concatenated along N (gate, up) and K (down).
+        self.w_gate, self.w_up, self.w_down = [], [], []
+        for hh in range(h):
+            rows_g, rows_u, rows_d = [], [], []
+            for c in range(e // ec):
+                sl = slice(hh * e + c * ec, hh * e + (c + 1) * ec)
+                cat_n = lambda w: w[sl].permute(1, 0, 2).reshape(1, 1, d, ec * inter)
+                rows_g.append(_replicated(cat_n(w_gate), device, weight_dtype))
+                rows_u.append(_replicated(cat_n(w_up), device, weight_dtype))
+                rows_d.append(_replicated(w_down[sl].reshape(1, 1, ec * inter, d), device, weight_dtype))
+            self.w_gate.append(rows_g)
+            self.w_up.append(rows_u)
+            self.w_down.append(rows_d)
+        # [ec, ec*I] 0/1: broadcasts each expert's routing weight over its I hidden columns.
+        expand = torch.zeros(TILE * math.ceil(ec / TILE), ec * inter)
+        for j in range(ec):
+            expand[j, j * inter : (j + 1) * inter] = 1.0
+        self.expand = _replicated(expand.view(1, 1, *expand.shape), device, ttnn.float32)
+
+    def route(self, x_heads: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """x_heads [1, H, S, d] bf16 -> (dense routing weights [1, H, S, E] fp32, top-k indices [1, H, S, K])."""
+        mm = lambda w: ttnn.matmul(x_heads, w, dtype=ttnn.float32, compute_kernel_config=self.router_compute)
+        logits = ttnn.add(mm(self.gate_hi), mm(self.gate_lo))
+        scores = ttnn.sigmoid(logits)
+        _, indices = ttnn.topk(ttnn.add(scores, self.bias), k=self.top_k, dim=-1, sorted=True)
+        idx_f = ttnn.typecast(indices, ttnn.float32)
+        shape = list(idx_f.shape)
+        mask = None
+        for j in range(self.top_k):
+            col = ttnn.slice(idx_f, [0, 0, 0, j], shape[:-1] + [j + 1])
+            hit = ttnn.eq(col, self.iota)
+            mask = hit if mask is None else ttnn.add(mask, hit)
+        probs = ttnn.multiply(scores, mask)
+        weights = ttnn.multiply(ttnn.divide(probs, ttnn.sum(probs, dim=-1, keepdim=True)), self.route_scale)
+        return weights, indices
+
+    def experts(self, x_h: ttnn.Tensor, w_h: ttnn.Tensor, head: int) -> ttnn.Tensor:
+        """x_h [1, 1, S, d] bf16, w_h [1, 1, S, E] fp32 -> [1, 1, S, d] fp32."""
+        s = x_h.shape[2]
+        acc = None
+        for c in range(self.num_experts // self.ec):
+            w_c = ttnn.slice(w_h, [0, 0, 0, c * self.ec], [1, 1, s, (c + 1) * self.ec])
+            mm = lambda a, b, dt: ttnn.matmul(a, b, dtype=dt, compute_kernel_config=self.expert_compute)
+            g = mm(x_h, self.w_gate[head][c], ttnn.float32)
+            u = mm(x_h, self.w_up[head][c], ttnn.float32)
+            weight = ttnn.matmul(w_c, self.expand, dtype=ttnn.float32, compute_kernel_config=self.router_compute)
+            hidden = ttnn.typecast(ttnn.multiply(swiglu7(g, u), weight), ttnn.bfloat16)
+            y = mm(hidden, self.w_down[head][c], ttnn.float32)
+            acc = y if acc is None else ttnn.add(acc, y)
+        return acc
+
+    def __call__(self, x: ttnn.Tensor, return_indices: bool = False):
+        s = x.shape[2]
+        x_heads = ttnn.permute(ttnn.reshape(x, [1, s, self.num_heads, self.d]), (0, 2, 1, 3))
+        weights, indices = self.route(x_heads)
+        outs = []
+        for h in range(self.num_heads):
+            x_h = ttnn.slice(x_heads, [0, h, 0, 0], [1, h + 1, s, self.d])
+            w_h = ttnn.slice(weights, [0, h, 0, 0], [1, h + 1, s, self.num_experts])
+            outs.append(self.experts(x_h, w_h, h))
+        out = ttnn.typecast(ttnn.concat(outs, dim=-1), ttnn.bfloat16)
+        return (out, indices) if return_indices else out
+
+
+# ---------------------------------------------------------------- refiner block-window attention
+
+
+class RefinerWindowLayout:
+    """Device row layout and block mask for the refiner's window attention on `sparse_ring_sdpa`.
+
+    Global blocks: each window's tokens (refiner order, real tokens first) in `blocks_per_window` 64-token blocks,
+    then the tail in 64-token blocks. Shard s holds blocks s*bps ... s*bps + bps - 1 (bps = blocks per shard), as
+    rows s*rows_per_shard + b*64 + i."""
+
+    def __init__(self, geometry: RefinerWindowGeometry, sp: int):
+        self.geometry, self.sp = geometry, sp
+        g = geometry
+        bpw = math.ceil(int(g.block_len.max()) / SPARSE_BLOCK)
+        n_tail_blocks = math.ceil(g.n_tail / SPARSE_BLOCK)
+        n_blocks = g.n_windows * bpw + n_tail_blocks
+        self.bps = math.ceil(n_blocks / sp)
+        self.rows_per_shard = self.bps * SPARSE_BLOCK
+        self.nb_pad = TILE * math.ceil(self.bps / TILE)
+        self.padded_len = sp * self.rows_per_shard
+
+        start = torch.zeros(sp * self.bps, dtype=torch.int64)
+        count = torch.zeros(sp * self.bps, dtype=torch.int64)
+        window_of_block = torch.full((sp * self.bps,), -1, dtype=torch.int64)
+        for j in range(bpw):
+            blk = torch.arange(g.n_windows) * bpw + j
+            start[blk] = g.block_start + j * SPARSE_BLOCK
+            count[blk] = (g.block_len - j * SPARSE_BLOCK).clamp(0, SPARSE_BLOCK)
+            window_of_block[blk] = torch.arange(g.n_windows)
+        tail0 = g.n_windows * bpw
+        for j in range(n_tail_blocks):
+            start[tail0 + j] = g.n_video + j * SPARSE_BLOCK
+            count[tail0 + j] = min(SPARSE_BLOCK, g.n_tail - j * SPARSE_BLOCK)
+        self.block_count = count
+
+        # Row r (global, shard-major) -> refiner token index, -1 for pad rows.
+        offs = torch.arange(SPARSE_BLOCK)
+        token = start[:, None] + offs[None, :]
+        token[offs[None, :] >= count[:, None]] = -1
+        self.token_of_row = token.reshape(-1)
+
+        # Block adjacency in global block ids: windows within the radius, every block <-> the tail.
+        adj_w = torch.zeros(g.n_windows, g.n_windows, dtype=torch.bool)
+        for w in range(g.n_windows):
+            adj_w[w, g.neighbours(w)] = True
+        real = count > 0
+        is_tail = torch.zeros_like(real)
+        is_tail[tail0 : tail0 + n_tail_blocks] = True
+        is_video = window_of_block >= 0
+        adj = torch.zeros(sp * self.bps, sp * self.bps, dtype=torch.bool)
+        wv = window_of_block[is_video]
+        adj[torch.nonzero(is_video).squeeze(1)[:, None], torch.nonzero(is_video).squeeze(1)[None, :]] = adj_w[
+            wv[:, None], wv[None, :]
+        ]
+        adj[:, is_tail] = True
+        adj[is_tail, :] = True
+        adj &= real[:, None] & real[None, :]
+
+        # Columns s*nb_pad + b; rows per shard padded to nb_pad.
+        col_of_block = (torch.arange(sp * self.bps) // self.bps) * self.nb_pad + torch.arange(sp * self.bps) % self.bps
+        mask = torch.zeros(sp * self.bps, sp * self.nb_pad, dtype=torch.int32)
+        mask[:, col_of_block] = adj.to(torch.int32)
+        mask = mask.view(sp, self.bps, sp * self.nb_pad)
+        self.mask = torch.zeros(sp, 1, self.nb_pad, sp * self.nb_pad, dtype=torch.int32)
+        self.mask[:, 0, : self.bps] = mask
+        self.counts = torch.zeros(1, 1, 1, sp * self.nb_pad, dtype=torch.int32)
+        self.counts[0, 0, 0, col_of_block] = count.to(torch.int32)
+
+    def to_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """[H, S, D] in refiner token order -> [sp, H, rows_per_shard, D] device rows (zeros at pad rows)."""
+        out = torch.zeros(x.shape[0], self.padded_len, x.shape[-1], dtype=x.dtype)
+        real = self.token_of_row >= 0
+        out[:, real] = x[:, self.token_of_row[real]]
+        return out.view(x.shape[0], self.sp, self.rows_per_shard, -1).permute(1, 0, 2, 3).contiguous()
+
+    def from_rows(self, y: torch.Tensor) -> torch.Tensor:
+        """[sp, H, rows_per_shard, D] -> [H, S, D] in refiner token order."""
+        flat = y.permute(1, 0, 2, 3).reshape(y.shape[1], self.padded_len, -1)
+        out = torch.zeros(flat.shape[0], self.geometry.n_tokens, flat.shape[-1], dtype=flat.dtype)
+        real = self.token_of_row >= 0
+        out[:, self.token_of_row[real]] = flat[:, real]
+        return out
+
+    def upload(self, mesh_device, num_heads: int, sp_axis: int) -> dict:
+        mapper_dims = [None, None]
+        mapper_dims[sp_axis] = 0
+        mask = ttnn.from_torch(
+            self.mask.expand(-1, num_heads, -1, -1).contiguous(),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mapper_dims),
+        )
+        counts = _replicated(self.counts, mesh_device, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        return {"block_mask": mask, "block_counts": counts}
+
+
+def refiner_window_attention(
+    q: ttnn.Tensor,
+    k: ttnn.Tensor,
+    v: ttnn.Tensor,
+    routing: dict,
+    *,
+    ccl_manager,
+    sp_axis: int,
+    logical_n: int,
+    program_config: ttnn.SDPAProgramConfig,
+    compute_kernel_config: ttnn.DeviceComputeKernelConfig,
+    ccl_core_grid_offset: tuple[int, int],
+) -> ttnn.Tensor:
+    """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] in `RefinerWindowLayout` rows. KV heads are repeated to Hq
+    (sparse_ring_sdpa needs equal head counts)."""
+    group = q.shape[1] // k.shape[1]
+    if group > 1:
+        k = ttnn.repeat_interleave(k, group, dim=1)
+        v = ttnn.repeat_interleave(v, group, dim=1)
+    mesh_device = q.device()
+    return ttnn.transformer.sparse_ring_sdpa(
+        q,
+        k,
+        v,
+        routing["block_mask"],
+        persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis, dtype=k.dtype),
+        persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis, dtype=v.dtype),
+        logical_n=logical_n,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
+        dim=2,
+        multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(sp_axis),
+        num_links=ccl_manager.num_links,
+        cluster_axis=sp_axis,
+        mesh_device=mesh_device,
+        topology=ccl_manager.topology,
+        subdevice_id=ccl_manager.ccl_sub_device_id,
+        ccl_core_grid_offset=ccl_core_grid_offset,
+        use_column_major_ccl=True,
+        block_counts=routing["block_counts"],
+    )

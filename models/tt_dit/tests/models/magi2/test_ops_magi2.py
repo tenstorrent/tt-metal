@@ -1,0 +1,288 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""MAGI-2 operations on device vs the CPU reference (`reference_magi2.py`, copied from SandAI-org/MAGI-2-preview).
+
+Every check compares PCC and relative RMS error (RMSE / std of the reference). fp32 operations (mHC Sinkhorn, fp32
+swiglu7) must reach PCC >= 0.99999 and RMSE/std <= 0.5 %; bf16 ones (attention, MoE, bf16 swiglu7) PCC >= 0.9999 and
+RMSE/std <= 1 %. Shapes are the model's: preview 512x896 (57,344 video + 250 audio + 512 text tokens, CFG batch 2 for
+the mHC), refiner 1088x1920 latent (63, 68, 120) with 8x4x4 windows of radius 2 and 512 text tokens. Weights and
+activations are synthetic, scaled like the trained model's (unit-RMS activations, 1/sqrt(fan_in) weights).
+
+Set MAGI2_CHECKS=<file> to append one JSON line per check.
+
+Run: pytest models/tt_dit/tests/models/magi2/test_ops_magi2.py -s --tb=short (one-chip tests on any Blackhole;
+the attention tests need a 4x8 Galaxy).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.tt_dit.models.transformers.magi2 import ops_magi2 as ops
+from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
+from models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3 import vsa_k_chunk_size
+from models.tt_dit.parallel.manager import CCLManager
+from models.tt_dit.utils import tensor
+from models.tt_dit.utils.padding import get_padded_vision_seq_len
+from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
+
+FP32_PCC, FP32_RMSE = 0.99999, 0.005
+BF16_PCC, BF16_RMSE = 0.9999, 0.01
+
+PREVIEW_TOKENS = 57344 + 250 + 512  # video (32 x 32 x 56) + audio + text
+HEAD_DIM = 128
+
+ONE_CHIP = pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+GALAXY = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 65536}, id="4x8")],
+    indirect=True,
+)
+SP_AXIS, TP_AXIS, NUM_LINKS = 1, 0, 2
+
+
+def _record(**record) -> None:
+    path = os.environ.get("MAGI2_CHECKS")
+    if path:
+        with open(path, "a") as f:
+            f.write(json.dumps(record) + "\n")
+
+
+def _metrics(out: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
+    a = expected.detach().flatten().double()
+    b = out.detach().flatten().double()
+    cov = torch.cov(torch.stack([a, b]))
+    pcc = (cov[0, 1] / (cov[0, 0].sqrt() * cov[1, 1].sqrt())).item()
+    rmse = (torch.nn.functional.mse_loss(a, b).sqrt() / cov[0, 0].sqrt()).item()
+    return pcc, rmse
+
+
+def _check(name: str, out, expected, *, pcc: float, rmse: float, asserted: bool = True, **details) -> bool:
+    pcc_found, rmse_found = _metrics(out, expected)
+    passed = not math.isnan(pcc_found) and pcc_found >= pcc and rmse_found <= rmse
+    logger.info(f"{name}: PCC {pcc_found:.7f} (>= {pcc}), RMSE/std {rmse_found:.2e} (<= {rmse}) {details}")
+    for metric, value, threshold in (("pcc", pcc_found, pcc), ("rel_rmse", rmse_found, rmse)):
+        _record(name=name, metric=metric, value=value, threshold=threshold, passed=passed, asserted=asserted, **details)
+    if asserted:
+        assert passed, f"{name}: PCC {pcc_found:.7f} < {pcc} or RMSE/std {rmse_found:.2e} > {rmse}"
+    return passed
+
+
+# ---------------------------------------------------------------- mHC Sinkhorn
+
+
+@ONE_CHIP
+@pytest.mark.parametrize(
+    ("tokens", "spread"),
+    [
+        pytest.param(4096, 1.0, id="4096-unit"),
+        pytest.param(4096, 6.0, id="4096-sharp"),
+        pytest.param(2 * PREVIEW_TOKENS, 1.0, id="preview-cfg2"),
+    ],
+)
+def test_mhc_sinkhorn(mesh_device, tokens, spread):
+    """20 Sinkhorn iterations on per-token 4x4 matrices; `spread` is the std of the affine logits h."""
+    gen = torch.Generator().manual_seed(1)
+    alpha, matmul_scale = 0.8, 12288**-0.5
+    x = torch.randn(tokens, 4, 4, generator=gen) * spread / (alpha * matmul_scale)
+    bias = 0.5 * torch.randn(4, 4, generator=gen)
+    expected = ref.sinkhorn_knopp_affine(x, alpha, bias, matmul_scale)
+
+    op = ops.MHCSinkhorn(mesh_device, alpha, bias, matmul_scale)
+    x_tt = tensor.from_torch(x.reshape(1, 1, tokens, 16), device=mesh_device, dtype=ttnn.float32)
+    out = tensor.to_torch(op(x_tt)).reshape(tokens, 4, 4)
+    logger.info(f"max column-sum error {(out.sum(-2) - 1).abs().max():.2e}, row {(out.sum(-1) - 1).abs().max():.2e}")
+    _check(f"mhc_sinkhorn[{tokens}x4x4, h std {spread}]", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
+
+
+# ---------------------------------------------------------------- swiglu7
+
+
+@ONE_CHIP
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_swiglu7(mesh_device, dtype):
+    """Expert / dense-MLP activation; inputs of std 4 so the clamps at +-7 are hit."""
+    gen = torch.Generator().manual_seed(2)
+    torch_dtype = getattr(torch, dtype)
+    gate = (4 * torch.randn(1, 1, 1024, 2560, generator=gen)).to(torch_dtype)
+    up = (4 * torch.randn(1, 1, 1024, 2560, generator=gen)).to(torch_dtype)
+    expected = ref.swiglu7_split(gate, up)
+    tt_dtype = ttnn.float32 if dtype == "float32" else ttnn.bfloat16
+    out = tensor.to_torch(
+        ops.swiglu7(
+            tensor.from_torch(gate, device=mesh_device, dtype=tt_dtype),
+            tensor.from_torch(up, device=mesh_device, dtype=tt_dtype),
+        )
+    )
+    bars = dict(pcc=FP32_PCC, rmse=FP32_RMSE) if dtype == "float32" else dict(pcc=BF16_PCC, rmse=BF16_RMSE)
+    _check(f"swiglu7[{dtype}]", out.float(), expected, **bars)
+
+
+# ---------------------------------------------------------------- multi-head MoE
+
+
+@ONE_CHIP
+@pytest.mark.parametrize("tokens", [2048])
+def test_mh_moe(mesh_device, tokens):
+    """The preview's CoreMultiHeadMoE at its real shape: 12 heads x 256 experts (3072), top-6, 256 -> 1280 -> 256,
+    sigmoid router with bias, L1-normalised, x4.9. All 3072 experts on one chip (6 GB of bf16 weights).
+
+    Gates: the device's top-6 sets equal the fp32 reference's for >= 99.9 % of (token, head); the MoE output matches
+    the reference fed the device's expert choice. The fully independent comparison (reference routing) is recorded."""
+    h, e, d, inter, k, scale = 12, 256, 256, 1280, 6, 4.9
+    gen = torch.Generator().manual_seed(3)
+    x = torch.randn(tokens, h * d, generator=gen).bfloat16()
+    gate = torch.randn(h, e, d, generator=gen) / math.sqrt(d)
+    bias = 0.02 * torch.randn(h, e, generator=gen)
+    w_gate = (torch.randn(h * e, d, inter, generator=gen) / math.sqrt(d)).bfloat16()
+    w_up = (torch.randn(h * e, d, inter, generator=gen) / math.sqrt(d)).bfloat16()
+    w_down = (torch.randn(h * e, inter, d, generator=gen) / math.sqrt(inter)).bfloat16()
+
+    moe = ops.MultiHeadMoEDense(mesh_device, gate, bias, w_gate, w_up, w_down, top_k=k, route_scale=scale)
+    out_tt, idx_tt = moe(tensor.from_torch(x.view(1, 1, tokens, h * d), device=mesh_device), return_indices=True)
+    out = tensor.to_torch(out_tt).float().view(tokens, h * d)
+    idx_dev = tensor.to_torch(idx_tt).view(h, tokens, k).long()
+
+    x_heads = x.view(tokens, h, d)
+    probs_ref, idx_ref, selection = ref.mh_moe_route(x_heads, gate, bias, k, scale)
+    agreement = (idx_dev.sort(-1).values == idx_ref.sort(-1).values).all(-1).float().mean().item()
+    logger.info(f"top-{k} sets equal to the fp32 reference for {agreement:.5f} of (head, token)")
+    _record(name="mh_moe_router_agreement", metric="fraction", value=agreement, threshold=0.999,
+            passed=agreement >= 0.999, asserted=True)  # fmt: skip
+
+    scores = selection - bias.view(h, 1, e)
+    probs_given = torch.nn.functional.normalize(scores.gather(-1, idx_dev), p=1, dim=-1, eps=1e-12) * scale
+    given = ref.mh_moe_experts(x_heads, probs_given, idx_dev, w_gate, w_up, w_down).view(tokens, h * d)
+    independent = ref.mh_moe_experts(x_heads, probs_ref, idx_ref, w_gate, w_up, w_down).view(tokens, h * d)
+    _check("mh_moe_independent", out, independent, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False, tokens=tokens)
+    _check("mh_moe_given_routing", out, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tokens)
+    assert agreement >= 0.999, agreement
+
+
+# ---------------------------------------------------------------- ring attention with sinks
+
+
+def _sdpa_setup(mesh_device, q_chunk: int, k_chunk: int, reserve: str):
+    grid = mesh_device.compute_with_storage_grid_size()
+    if reserve == "row":
+        worker, offset = (grid.x, grid.y - 1), (0, grid.y - 1)
+    else:
+        worker, offset = (grid.x - 1, grid.y), (grid.x - 1, 0)
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(*worker),
+        q_chunk_size=q_chunk,
+        k_chunk_size=k_chunk,
+        exp_approx_mode=False,
+    )
+    compute = ttnn.init_device_compute_kernel_config(
+        mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
+    )
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
+    return program_config, compute, ccl_manager, offset
+
+
+def _reference_lse_attention(q, k, v, scale, chunk=256):
+    """q [1, H, R, D] (sampled rows), k / v [1, H, N, D] -> (out [1, H, R, D], lse [1, H, R]) in fp32."""
+    outs, lses = [], []
+    for i in range(0, q.shape[2], chunk):
+        o, l = ref.attention_with_sink(q[:, :, i : i + chunk], k, v, torch.full((q.shape[1],), -math.inf), scale)
+        outs.append(o)
+        lses.append(l)
+    return torch.cat(outs, 2), torch.cat(lses, 2)
+
+
+@GALAXY
+@pytest.mark.parametrize("tokens", [pytest.param(8192, id="8k"), pytest.param(PREVIEW_TOKENS, id="preview")])
+def test_ring_attention_sink(mesh_device, tokens):
+    """Preview attention: 24 heads x 128, full non-causal attention over the whole sequence, sequence-parallel 8,
+    heads over 4, with one learned sink logit per head. Sinks are set around each head's mean log-sum-exp (-3 ... +3)
+    so the sink takes 5 % to 95 % of the softmax mass: a wrong correction cannot hide."""
+    heads = 24
+    sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
+    scale = HEAD_DIM**-0.5
+    gen = torch.Generator().manual_seed(4)
+    q, k, v = (torch.randn(1, heads, tokens, HEAD_DIM, generator=gen).bfloat16() for _ in range(3))
+    q = (2 * q.float()).bfloat16()  # logits of std 2: peakier than unit
+    rows = torch.randperm(tokens, generator=gen)[:2048].sort().values
+    out_nosink, lse_ref = _reference_lse_attention(q[:, :, rows], k, v, scale)
+    sink = lse_ref.mean(dim=(0, 2)) + torch.linspace(-3, 3, heads)
+    expected = out_nosink * torch.sigmoid(lse_ref - sink.view(1, -1, 1)).unsqueeze(-1)
+
+    padded = get_padded_vision_seq_len(tokens, sp)
+    pad = lambda t: torch.nn.functional.pad(t, (0, 0, 0, padded - tokens))
+    axes = [None, TP_AXIS, SP_AXIS, None]
+    tq, tk, tv = (tensor.from_torch(pad(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
+    tsink = tensor.from_torch(sink.view(1, heads, 1, 1), device=mesh_device, dtype=ttnn.float32,
+                              mesh_axes=[None, TP_AXIS, None, None])  # fmt: skip
+    program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, 256, 512, "row")
+    out_tt, lse_tt = ops.ring_attention_lse(
+        tq, tk, tv, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, program_config=program_config,
+        compute_kernel_config=compute, ccl_core_grid_offset=offset,
+    )  # fmt: skip
+    sinked = ops.apply_attention_sink(out_tt, lse_tt, tsink)
+
+    lse = tensor.to_torch(lse_tt, mesh_axes=axes).float()[:, :heads, rows, 0]
+    raw = tensor.to_torch(out_tt, mesh_axes=axes).float()[:, :heads, rows]
+    out = tensor.to_torch(sinked, mesh_axes=axes).float()[:, :heads, rows]
+    logger.info(f"device lse - reference lse: mean {(lse - lse_ref).mean():.4f}, max |.| {(lse - lse_ref).abs().max():.4f}")
+    _check(f"ring_sdpa_lse[{tokens}]", lse, lse_ref, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
+    _check(f"ring_sdpa_no_sink[{tokens}]", raw, out_nosink, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
+    _check(f"ring_sdpa_with_sink[{tokens}]", out, expected, pcc=BF16_PCC, rmse=BF16_RMSE, heads=heads, sp=sp, tp=tp)
+
+
+# ---------------------------------------------------------------- refiner block-window attention
+
+
+@GALAXY
+@pytest.mark.parametrize(
+    ("latent", "n_tail"),
+    [pytest.param((16, 16, 24), 100, id="quick"), pytest.param((63, 68, 120), 512, id="refiner-1088x1920")],
+)
+def test_refiner_window_attention(mesh_device, latent, n_tail):
+    """Refiner attention: 8x4x4 windows, radius 2 windows per axis, plus the text tail (tail queries attend
+    everything). GQA 4:1 as the model's 32:8 (4 q heads and 1 kv head per device, replicated over the TP axis),
+    sequence-parallel 8. Reference: dense SDPA over each window's key set, on sampled windows (corners,
+    edges, random) and every tail query."""
+    hq, hkv = 4, 1
+    sp = tuple(mesh_device.shape)[SP_AXIS]
+    scale = HEAD_DIM**-0.5
+    geometry = ref.RefinerWindowGeometry(latent, (8, 4, 4), (2, 2, 2), n_tail)
+    layout = ops.RefinerWindowLayout(geometry, sp)
+    density = layout.mask[:, 0].float().mean().item()
+    logger.info(
+        f"{geometry.n_video} video + {n_tail} tail tokens, {geometry.n_windows} windows {geometry.grid}, "
+        f"{layout.rows_per_shard} rows/device, nb_pad {layout.nb_pad}, mask density {density:.4f}"
+    )
+
+    gen = torch.Generator().manual_seed(5)
+    q = (2 * torch.randn(hq, geometry.n_tokens, HEAD_DIM, generator=gen)).bfloat16()
+    k = torch.randn(hkv, geometry.n_tokens, HEAD_DIM, generator=gen).bfloat16()
+    v = torch.randn(hkv, geometry.n_tokens, HEAD_DIM, generator=gen).bfloat16()
+    axes = [SP_AXIS, None, None, None]
+    tq, tk, tv = (tensor.from_torch(layout.to_rows(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
+    routing = layout.upload(mesh_device, hq, SP_AXIS)
+
+    program_config, compute, ccl_manager, offset = _sdpa_setup(
+        mesh_device, ops.SPARSE_BLOCK, vsa_k_chunk_size(layout.rows_per_shard), "column"
+    )
+    out_tt = ops.refiner_window_attention(
+        tq, tk, tv, routing, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=layout.padded_len,
+        program_config=program_config, compute_kernel_config=compute, ccl_core_grid_offset=offset,
+    )  # fmt: skip
+    out = layout.from_rows(tensor.to_torch(out_tt, mesh_axes=axes).float())
+
+    nw = geometry.n_windows
+    edges = {0, nw - 1, geometry.grid[2] - 1, nw // 2, nw - geometry.grid[2]}
+    windows = sorted(edges | set(torch.randint(0, nw, (min(48, nw),), generator=gen).tolist()))
+    rows, expected = ref.refiner_window_attention(q, k, v, geometry, windows, True, scale)
+    _check(f"refiner_window_attention[{latent}+{n_tail}]", out[:, rows], expected, pcc=BF16_PCC, rmse=BF16_RMSE,
+           windows=len(windows), sp=sp)  # fmt: skip
