@@ -155,7 +155,17 @@ void kernel_main() {
         return;
     }
     const uint32_t n_tokens = first_page & ~kMetaActive;
+    // The accumulating setup, once: the multiply's init and the snap's SFPU init hold for every row and DEST chunk -
+    // the broadcast multiply uses ADDR_MOD 0-3 and its own unpack / math MOPs, the SFPU init sets only ADDR_MOD 7, the
+    // SFPU config and the RWC counters, so neither undoes the other. Only an early write-out changes the setup, and it
+    // puts it back (below).
     mul_bcast_scalar_init(cb_row, cb_w);
+    if constexpr (snap) {
+        snap_sfpu_init();
+    }
+    // the packer's L1 accumulate as last set: off for a token's first row (overwrites its cb_acc slot), on after
+    pack_reconfig_l1_acc(0);
+    uint32_t l1_acc = 0;
     uint8_t rows_seen[max_tokens];  // (each token's rows added so far)
     for (uint32_t i = 0; i < max_tokens; ++i) {
         rows_seen[i] = 0;
@@ -172,6 +182,7 @@ void kernel_main() {
     // early is a run of one (switch, write it, switch back); the end of the call is one run for all the tokens left.
     auto begin_output = [&]() {
         pack_reconfig_l1_acc(0);
+        l1_acc = 0;
         reconfig_data_format_srca(cb_acc);
         pack_reconfig_data_format(cb_out);
         // (the copy is an unpack straight to DEST - no math datacopy - so the SFPU init alongside it holds)
@@ -244,18 +255,18 @@ void kernel_main() {
         ASSERT(rows_seen[token] < top_k);
         cb_wait_front(cb_row, tiles_per_row);
         cb_wait_front(cb_w, 1);
-        pack_reconfig_l1_acc(rows_seen[token] ? 1 : 0);
+        // (a packer config write waits for the packs in flight: only when the value changes, not every row)
+        if (const uint32_t want = rows_seen[token] ? 1 : 0; want != l1_acc) {
+            pack_reconfig_l1_acc(want);
+            l1_acc = want;
+        }
         for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
             const uint32_t count = chunk_tiles<tiles_per_row>(first);
             tile_regs_acquire();
-            if constexpr (snap) {
-                mul_bcast_scalar_init(cb_row, cb_w);
-            }
             for (uint32_t j = 0; j < count; ++j) {
                 mul_tiles_bcast_scalar(cb_row, cb_w, first + j, 0, j);
             }
             if constexpr (snap) {  // every term to its int32 count of q
-                snap_sfpu_init();
                 for (uint32_t j = 0; j < count; ++j) {
                     snap_to_sign_magnitude_count_tile<inverse_snap_step_bits>(j);
                 }
@@ -279,10 +290,13 @@ void kernel_main() {
             begin_output();
             output(token);
             cb_pop_front(cb_sync, 1);
-            // back to accumulating (begin_output()'s reverse)
+            // back to accumulating (begin_output()'s reverse; L1 accumulate comes back on with the next row)
             reconfig_data_format_srca(cb_row);
             pack_reconfig_data_format(cb_acc);
             mul_bcast_scalar_init(cb_row, cb_w);
+            if constexpr (snap) {
+                snap_sfpu_init();
+            }
         }
     }
     // The end of the call: every row is in. Once all the packs are in L1, switch to writing once and write every token
