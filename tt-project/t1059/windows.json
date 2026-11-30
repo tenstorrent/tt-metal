@@ -1,4 +1,10 @@
 {
+ "hf-exact-dense-c4-s42": {"fur": [310, 490], "edge": [150, 230]},
+ "hf-exact-dense-c4-s43": {"fur": [270, 460], "edge": [560, 150]},
  "hf-served-default-c4-s42": {"fur": [310, 490], "edge": [100, 170]},
- "hf-served-default-c4-s43": {"fur": [270, 460], "edge": [560, 150]}
+ "hf-served-default-c4-s43": {"fur": [270, 460], "edge": [560, 150]},
+ "hf-served-dense-c4-s42": {"fur": [310, 490], "edge": [150, 230]},
+ "hf-served-dense-c4-s43": {"fur": [270, 460], "edge": [560, 150]},
+ "hf-served-sol-c4-s42": {"fur": [310, 490], "edge": [150, 230]},
+ "hf-served-sol-c4-s43": {"fur": [270, 460], "edge": [560, 150]}
 }
