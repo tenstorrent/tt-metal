@@ -386,6 +386,42 @@ def test_recurrence_inputs_of_all_rows_are_the_per_token_inputs_concatenated(n, 
     assert not any(id(t) in ops.freed for t in (conv, beta_all, g_all))
 
 
+class _DtypeOps(TorchOps):
+    """TorchOps that keep bf16 tensors bf16 (the conv output, beta) and honour a binary op's output dtype, as the device
+    does: a cast is only what it is, so a missing or extra one shows in the result's dtype."""
+
+    def multiply(self, a, b, dtype=None, **_):
+        self._op()
+        out = a.float() * b.float()
+        return out if dtype is not None or a.dtype == torch.float32 else out.to(a.dtype)
+
+    def typecast(self, x, dtype, **_):
+        self._op()
+        self.casts = getattr(self, "casts", 0) + 1
+        return x.float()
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("n", [1, 4])
+def test_cast_once_gives_the_same_recurrence_inputs_with_fewer_casts(n, held):
+    """TEN-151 cast_once: one fp32 cast of the conv output (and beta's only without a gate) gives q, k, v, beta, g bit
+    for bit as the five casts after the cuts, all fp32; the caller's conv / beta_all / g_all are not freed."""
+    gen = torch.Generator().manual_seed(20 + n)
+    rows = n * USERS
+    conv = torch.randn(n, USERS, C, generator=gen).to(torch.bfloat16)  # conv_verify_rows' output layout, bf16
+    beta_all = torch.rand(1, rows, NV, generator=gen).to(torch.bfloat16)  # sigmoid's bf16
+    g_all = -torch.rand(1, rows, NV, generator=gen)  # the fp32 g gate
+    gate = _keep(torch.tensor([True, False, True, True])).gate if held else None
+    dims = (NK, NV, DK, DV, KEY_DIM)
+    five, once = _DtypeOps(), _DtypeOps()
+    want = verify_rows_inputs(five, conv, beta_all, g_all, n, USERS, dims, gate)
+    got = verify_rows_inputs(once, conv, beta_all, g_all, n, USERS, dims, gate, cast_once=True)
+    for name, a, b in zip(("q", "k", "v", "beta", "g"), want, got):
+        assert b.dtype == torch.float32 and torch.equal(a.view(torch.int32), b.view(torch.int32)), name
+    assert (five.casts, once.casts) == (5, 1 if held else 3)
+    assert not any(id(t) in once.freed for t in (conv, beta_all, g_all))
+
+
 class _NoSliceShape(tuple):
     """A shape that, like ttnn.Shape, takes an int index but no slice."""
 

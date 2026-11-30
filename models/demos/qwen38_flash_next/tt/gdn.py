@@ -654,8 +654,9 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         dims = (self.Nk, self.Nv, self.Dk, self.Dv, self.key_dim_tp)
         gate = None if keep is None else keep.gate
         gate_rows = None if keep_rows is None else keep_rows.gate
+        cast_once = getattr(self.args, "verify_gdn_cast_once", False)  # run_config.VERIFY_GDN_CAST_ONCE_ENV
         q, k, v, beta, g = verify_rows_inputs(
-            ttnn, conv, beta_all, g_all, n, users, dims, gate, memory_config=_L1, gate_rows=gate_rows
+            ttnn, conv, beta_all, g_all, n, users, dims, gate, _L1, gate_rows=gate_rows, cast_once=cast_once
         )
         ttnn.deallocate(conv)
         o = self._scan(q, k, v, beta, g, n)
@@ -1429,16 +1430,26 @@ def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, m
     return out
 
 
-def verify_rows_inputs(ops, conv, beta_all, g_all, n, users, dims, gate=None, memory_config=None, gate_rows=None):
+def verify_rows_inputs(
+    ops, conv, beta_all, g_all, n, users, dims, gate=None, memory_config=None, gate_rows=None, cast_once=False
+):
     """The recurrence inputs of all n inputs per user from the pass's conv output and gates, as the per-token step
     makes them (Qwen38GatedDeltaNet._verify_token_inputs) but over every row at once: conv [n, users, C] (conv_verify_rows;
     or [1, n * users, C], the same rows token-major), beta_all,
     g_all [1, n * users, Nv]; dims (Nk, Nv, Dk, Dv, key_dim); gate: keep.gate [users, 1, 1] (None: every user takes the
     step) -> fp32 q, k [n * users, 1, Nv, Dk], v [n * users, 1, Nv, Dv], beta, g [n * users, 1, Nv], token-major (the
     gdn_verify program's inputs). Held users get beta = g = 0 (the identity step) on every input. gate_rows: gate over
-    every input already (verify_keep_rows' gate, once per pass; default: concatenated here)."""
+    every input already (verify_keep_rows' gate, once per pass; default: concatenated here).
+
+    cast_once (TEN-151, QWEN38_VERIFY_GDN_CAST_ONCE): the conv output is cast to fp32 once, before q / k / v are cut
+    and repeated, instead of q, k, v one by one after (the repeated q / k: rf times the values), and the held-user gate
+    multiply writes beta and g as fp32 directly (beta's bf16 values times 0 / 1 are exact in fp32), so only beta of a
+    pass without a gate is still cast. Bitwise the same inputs: a typecast is per element and exact (bf16 -> fp32), and
+    the slices, reshapes and repeats only move values. 1 + (no gate) casts per GDN layer and pass instead of 5."""
     Nk, Nv, Dk, Dv, kd = dims
     rows, C = n * users, conv.shape[-1]
+    if cast_once:
+        return _verify_rows_inputs_cast_once(ops, conv, beta_all, g_all, n, users, dims, gate, memory_config, gate_rows)
     # Every row (ttnn.Shape takes no slice: tuple first); the channel slices are on the last dim (tile-aligned).
     lead = tuple(conv.shape)[:-1]
     q = ops.reshape(ops.slice(conv, (0, 0, 0), (*lead, kd)), (rows, Nk, Dk))
@@ -1464,3 +1475,32 @@ def verify_rows_inputs(ops, conv, beta_all, g_all, n, users, dims, gate=None, me
     for x in owned:
         ops.deallocate(x)
     return out
+
+
+def _verify_rows_inputs_cast_once(ops, conv, beta_all, g_all, n, users, dims, gate, memory_config, gate_rows):
+    """verify_rows_inputs with cast_once: the same fp32 q, k, v, beta, g with one typecast of the conv output."""
+    Nk, Nv, Dk, Dv, kd = dims
+    rows, C = n * users, conv.shape[-1]
+    conv32 = ops.typecast(conv, ttnn.float32, memory_config=memory_config)  # exact, per element
+    lead = tuple(conv32.shape)[:-1]
+    q = ops.reshape(ops.slice(conv32, (0, 0, 0), (*lead, kd)), (rows, Nk, Dk))
+    k = ops.reshape(ops.slice(conv32, (0, 0, kd), (*lead, 2 * kd)), (rows, Nk, Dk))
+    v = ops.reshape(ops.slice(conv32, (0, 0, 2 * kd), (*lead, C)), (rows, Nv, Dv))
+    ops.deallocate(conv32)  # the slices are copies
+    rf = Nv // Nk
+    q = ops.reshape(ops.repeat_interleave(q, rf, dim=1), (rows, 1, Nv, Dk), memory_config=memory_config)
+    k = ops.reshape(ops.repeat_interleave(k, rf, dim=1), (rows, 1, Nv, Dk), memory_config=memory_config)
+    v = ops.reshape(v, (rows, 1, Nv, Dv), memory_config=memory_config)
+    # Views of the caller's beta_all / g_all (which it frees): replaced by new tensors before they are returned.
+    beta = ops.reshape(beta_all, (rows, 1, Nv))
+    g = ops.reshape(g_all, (rows, 1, Nv))
+    if gate is not None or gate_rows is not None:
+        own_rows = gate_rows is None
+        if own_rows:
+            gate_rows = ops.concat([gate] * n, dim=0)  # token-major: input t's users in rows t * users ..
+        beta, g = (ops.multiply(x, gate_rows, dtype=ttnn.float32) for x in (beta, g))
+        if own_rows:
+            ops.deallocate(gate_rows)
+    else:  # no gate: copies (the caller frees beta_all / g_all), cast as before
+        beta, g = (ops.typecast(x, ttnn.float32, memory_config=memory_config) for x in (beta, g))
+    return [q, k, v, beta, g]

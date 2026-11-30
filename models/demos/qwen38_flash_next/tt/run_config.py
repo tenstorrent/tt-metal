@@ -54,6 +54,9 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_MTP_FUSE_HIFI4         | MTP fuse norms / projections HiFi4 + fp32  | 1       |
 | QWEN38_SPEC_READ_CQ           | spec step reads on a 2nd command queue     | 1       |
 | QWEN38_VERIFY_NGRAM_BF16      | verify n-gram embeddings in a bf16 row     | 1       |
+| QWEN38_VERIFY_CHIP_ROWS       | verify inputs: one per-chip row, one write | 1       |
+| QWEN38_VERIFY_GDN_CAST_ONCE   | verify GDN inputs: one fp32 cast per layer | 1       |
+| QWEN38_PLE_TAP_CHAIN          | PLE decode / verify conv as a tap chain    | 0       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -236,6 +239,33 @@ SPEC_ACCEPT_ON_DEVICE_ENV = "QWEN38_SPEC_ACCEPT_ON_DEVICE"
 # the row token rows (the default). On by default (an optimization, the same bf16 values reach the PLE layer); off is
 # the old layout, for comparing the two on the Galaxy.
 VERIFY_NGRAM_BF16_ENV = "QWEN38_VERIFY_NGRAM_BF16"
+# TEN-150: a speculative verify step's host inputs as ONE per-chip uint32 row (tt/slots.py VerifyChipRowLayout): every
+# input set's state row, the row's token ids and only the chip's own user's n-gram embeddings (gathered along the mesh
+# row on device, once for every set), filled in place in a persistent host buffer whose host tensor is borrowed, not
+# built (PersistentChipRows). One host-to-device write per step instead of two, ~4x fewer bytes, no host tensor
+# construction. On by default: the unpacked inputs are bitwise the old ones (host emulation in
+# tests/test_speculative.py; Galaxy check tests/test_galaxy_verify_inputs.py chip-rows). Off is the old layout (per-chip
+# position rows + row token rows, QWEN38_VERIFY_ROW_TOKENS), for comparing the two on the Galaxy.
+VERIFY_CHIP_ROWS_ENV = "QWEN38_VERIFY_CHIP_ROWS"
+# TEN-151: a verify pass's GDN recurrence inputs (tt/gdn.py verify_rows_inputs) cast to fp32 once per layer (the conv
+# output, before q / k / v are cut and repeated) instead of five casts over the pass's rows, the held-user gate writing
+# beta and g as fp32 directly. On by default: bitwise the same inputs (a cast is per element and exact, the rest only
+# moves values; tests/test_gdn_verify_rows.py), so verify == plain decode stays bitwise (Galaxy check
+# test_galaxy_verify_drift). Off is the five casts, for comparing the two on the Galaxy.
+VERIFY_GDN_CAST_ONCE_ENV = "QWEN38_VERIFY_GDN_CAST_ONCE"
+# TEN-151: the PLE layer's conv in decode and in a verify pass as a tap chain on packed rows (tt/ple_slots.py
+# ple_tap_conv: time-major row-major rows, one contiguous slice per tap, multiply + mac over the 4 taps) instead of the
+# masked-window sum over [rows, 1, L + 1 -> 32, C] fp32 windows built by tile cuts at row offsets (the verify pass's PLE
+# extra, ~0.35 ms per verify row). Plain decode and the verify rows run the same chain, so verify == plain stays
+# bitwise (tests/test_ple_verify_rows.py; Galaxy: test_galaxy_verify_drift).
+# OFF by default, against the ship-on rule, because it changes the generated text and its accuracy is not checked yet:
+# the chain adds the 4 tap products in its own fp32 order (multiply, then mac by mac) where the window form sums the
+# masked window in the reduction's order. Galaxy 2026-11-30 (48 layers, real checkpoint, ISL 1024, OSL 64, batch 32,
+# greedy): speculative users stay identical to plain decode (32/32), but plain decode's tokens differ from the window
+# form's for 17 of 32 users (2 from the second token); verify step -0.8 ms (82.7 -> 81.9), mean acceptance 0.527 ->
+# 0.523 (different text). Turn it on once both forms' PLE conv output on device is compared with an fp64 reference
+# on real activations and the chain is at least as close as the window form.
+PLE_TAP_CHAIN_ENV = "QWEN38_PLE_TAP_CHAIN"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -290,6 +320,9 @@ SWITCH_ENVS = (
     VERIFY_NGRAM_BF16_ENV,
     ROW_READ_MESH_ENV,
     PLAIN_READ_CQ_ENV,
+    VERIFY_CHIP_ROWS_ENV,
+    VERIFY_GDN_CAST_ONCE_ENV,
+    PLE_TAP_CHAIN_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -670,6 +703,12 @@ class RunConfig:
     # wait for the writes and they overlap the host's token work. On by default (an optimization, the same ids); it
     # needs the second command queue (run_config.command_queues), else the step reads on DECODE_CQ as before.
     plain_read_cq: bool = True
+    # A verify step's inputs in one per-chip row, one write per step (VERIFY_CHIP_ROWS_ENV).
+    verify_chip_rows: bool = True
+    # A verify pass's GDN recurrence inputs with one fp32 cast per layer (VERIFY_GDN_CAST_ONCE_ENV).
+    verify_gdn_cast_once: bool = True
+    # The PLE conv in decode and verify as a tap chain (PLE_TAP_CHAIN_ENV: why it is off).
+    ple_tap_chain: bool = False
 
     @classmethod
     def from_env(cls, environ=None):
@@ -739,6 +778,9 @@ class RunConfig:
             verify_ngram_bf16=env_flag(VERIFY_NGRAM_BF16_ENV, default=True, environ=environ),
             row_read_mesh=env_flag(ROW_READ_MESH_ENV, default=True, environ=environ),
             plain_read_cq=env_flag(PLAIN_READ_CQ_ENV, default=True, environ=environ),
+            verify_chip_rows=env_flag(VERIFY_CHIP_ROWS_ENV, default=True, environ=environ),
+            verify_gdn_cast_once=env_flag(VERIFY_GDN_CAST_ONCE_ENV, default=True, environ=environ),
+            ple_tap_chain=env_flag(PLE_TAP_CHAIN_ENV, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -749,7 +791,8 @@ class RunConfig:
         args.boundary_fused into the layer's DecodeBoundary); the weight loaders and layers read args.fused_input_proj,
         the model args.fused_candidates. args.spec_gdn_scan into Qwen38GatedDeltaNet(prefix_scan=...),
         args.kv_write_transposed into Qwen38SlotAttention; args.mtp_fuse_hifi4 into the MTP head (tt/mtp.py
-        fuse_compute_config)."""
+        fuse_compute_config); args.verify_gdn_cast_once into the GDN verify scan; args.ple_tap_chain into the PLE
+        layers (Qwen38PLE.tap_chain)."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -780,6 +823,8 @@ class RunConfig:
         args.spec_gdn_scan = self.spec_gdn_scan
         args.kv_write_transposed = self.kv_write_transposed
         args.mtp_fuse_hifi4 = self.mtp_fuse_hifi4
+        args.verify_gdn_cast_once = self.verify_gdn_cast_once
+        args.ple_tap_chain = self.ple_tap_chain
 
     def as_dict(self):
         return asdict(self)
@@ -943,6 +988,8 @@ def active_config(model, traced, sample_on_device=False):
         or "n/a",
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
+        # The PLE conv as a tap chain (PLE_TAP_CHAIN_ENV), read from the built layers.
+        "ple_tap_chain": _on_off(_same(bool(getattr(p, "tap_chain", False)) for p in ple)),
         # n/a in the row layout: the sampling candidates are a slot-decode output.
         "fused_candidates": _on_off(getattr(model, "fused_candidates", None)) if model.slots is not None else "n/a",
         # n/a in the row layout: only the slot decode (one user per chip) has the shared token-id input.
@@ -960,6 +1007,11 @@ def active_config(model, traced, sample_on_device=False):
     }
     mtp = getattr(model, "mtp", None)
     if mtp is not None:  # the draft head's fuse arithmetic (Task 143), read from the built head; only with a head
+        # The verify step's input layout (chip / row / one: Qwen38FlashNextModel._verify_row_mode, TEN-150) and its
+        # GDN input casts (TEN-151): speculative decoding needs the head.
+        row_mode = getattr(model, "_verify_row_mode", None)
+        config["verify_inputs"] = row_mode() if callable(row_mode) else "n/a"
+        config["verify_gdn_cast_once"] = _on_off(bool(getattr(args, "verify_gdn_cast_once", False)))
         config["mtp_fuse"] = "hifi4" if mtp.fuse_compute is not None else "default"
     config["tt_metal"] = tt_metal_commit()
     return config

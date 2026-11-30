@@ -429,6 +429,157 @@ def pack_verify_sets(position_rows, token_rows):
     return torch.cat([x for pair in zip(position_rows, token_rows) for x in pair], dim=-1)
 
 
+@dataclass(frozen=True)
+class VerifyChipRowLayout:
+    """The one per-chip uint32 row of a verify step's n input sets with chip rows (Qwen38FlashNextModel.verify_inputs,
+    QWEN38_VERIFY_CHIP_ROWS): each value at the width it needs and each chip only what is its own or tiny.
+
+    [ states: set t's state row (tt/decode_pack_device.py, STATE_WIDTH 32-bit integers: positions need > 16 bits) at
+      t * state_width | ids: set t's token ids of the chip's mesh row (cols values, vocabulary ids need > 16 bits; a
+      few bytes, so every chip of the row holds them) at ids_at(t) | n-gram: the chip's OWN user's n-gram embeddings
+      of every set, PLE layer l's set t at ngram_at(l, t), embed_dim values each ]
+
+    The n-gram embeddings are bf16 values, sent as their fp32 bit patterns (exact): the device takes them back with the
+    bitcast + typecast the old token rows used, the only conversion of 16-bit halves out of a 32-bit word validated on
+    the Galaxy (a uint32 -> float32 bitcast keeps the top 19 bits, decode_pack_device.state_rows_values), and one row
+    of one dtype is what makes the step one write (the step's write cost is per write, not per byte: 160 -> 80 KiB per
+    chip moved the write by ~0.1 ms). Every chip sends 1 / cols of the row's embeddings and the
+    device gathers them along the mesh row (all_gather on the last dim: row (l, t) of the result is the row's users'
+    embeddings user-major, the layout of the old token row's n-gram field). Every offset is a PACK_ALIGN multiple and
+    every n-gram chunk a whole number of 64-byte pages (the all_gather moves aligned pages as they are)."""
+
+    n: int
+    cols: int
+    state_width: int
+    embed_dims: tuple  # ((PLE layer index, embed_dim), ...) in layer order
+
+    def __post_init__(self):
+        assert self.n >= 1 and self.cols >= 1, f"{self.n} sets, {self.cols} users per row"
+        assert self.state_width % PACK_ALIGN == 0, "state rows must be PACK_ALIGN multiples"
+        dims = {e for _, e in self.embed_dims}
+        assert len(dims) <= 1, f"PLE layers of different embed dims {sorted(dims)}: one gathered chunk size"
+        assert all(e % PACK_ALIGN == 0 for e in dims), "n-gram chunks must be PACK_ALIGN multiples"
+
+    @property
+    def ids_width(self):
+        return -(-self.cols // PACK_ALIGN) * PACK_ALIGN
+
+    @property
+    def embed_dim(self):
+        return self.embed_dims[0][1] if self.embed_dims else 0
+
+    def state_at(self, t):
+        return t * self.state_width
+
+    def ids_at(self, t):
+        return self.n * self.state_width + t * self.ids_width
+
+    @property
+    def ngram_start(self):
+        return self.n * (self.state_width + self.ids_width)
+
+    def ngram_at(self, layer, t):
+        """Offset of PLE layer number `layer` (0-based position in embed_dims) of set t: layer-major, so a layer's n
+        sets are n consecutive chunks (n consecutive rows after the gather)."""
+        return self.ngram_start + (layer * self.n + t) * self.embed_dim
+
+    @property
+    def width(self):
+        return self.ngram_start + len(self.embed_dims) * self.n * self.embed_dim
+
+
+def fill_chip_rows(row, layout, states, tokens, ngram):
+    """Host, in place: the chip rows of a verify step into row (int32 [rows, cols, 1, layout.width], a persistent
+    buffer: only the value columns are written, the pad columns keep their zeros). states: int32 [rows, cols, n,
+    state_width] (decode_pack_device.state_row_ints of each set); tokens: int [rows, cols, n] (user c's input t at
+    [r, c, t]); ngram: {PLE layer index: bf16 [rows, users, n, E]} (users = cols: chip c gets user c's)."""
+    rows, cols, n = tokens.shape
+    sw, iw = layout.state_width, layout.ids_width
+    assert (n, cols) == (layout.n, layout.cols), f"{n} sets of {cols} users for a layout of {layout.n} x {layout.cols}"
+    assert tuple(row.shape) == (rows, cols, 1, layout.width) and row.dtype == torch.int32, "the chip-row buffer"
+    flat = row[:, :, 0]
+    flat[..., : n * sw] = torch.as_tensor(states, dtype=torch.int32).reshape(rows, cols, n * sw)
+    ids = flat[..., layout.ids_at(0) : layout.ids_at(0) + n * iw].view(rows, cols, n, iw)
+    # chip (r, c), set t: the ids of mesh row r's users (bits32: vocabulary ids are below 2^31)
+    ids[..., :cols] = bits32(tokens).permute(0, 2, 1)[:, None, :, :]
+    if layout.embed_dims:
+        e = layout.embed_dim
+        chunks = flat[..., layout.ngram_start :].view(rows, cols, len(layout.embed_dims), n, e)
+        for li, (layer, _) in enumerate(layout.embed_dims):
+            values = ngram[layer]
+            assert values.dtype == torch.bfloat16, "n-gram embeddings are bf16"
+            chunks[:, :, li] = values.float().view(torch.int32)  # bf16 values as fp32 bits: exact
+    return row
+
+
+def emulate_chip_rows(row, layout):
+    """Host emulation of what VerifyInputs.device_sets / Qwen38FlashNextModel.verify_ngram_rows read from the chip rows
+    (row: int32 [rows, cols, 1, layout.width]), op for op on the bits -> per set t: {"state": int32 [rows, cols, 1,
+    state_width], "ids": int32 [rows, cols, 1, ids_width] (slices), "ngram": {PLE layer index: fp32 bit patterns int32
+    [rows, cols, users, E]} (the row's all_gather on the last dim, each chip's own user's chunk at user c's place, then
+    the rows of the layer's sets reshaped user-major)}."""
+    rows, cols = row.shape[:2]
+    out = []
+    for t in range(layout.n):
+        s, i = layout.state_at(t), layout.ids_at(t)
+        one = {"state": row[..., s : s + layout.state_width], "ids": row[..., i : i + layout.ids_width], "ngram": {}}
+        for li, (layer, e) in enumerate(layout.embed_dims):
+            at = layout.ngram_at(li, t)
+            own = row[:, :, 0, at : at + e]  # [rows, chips, E]: each chip's own user's chunk
+            gathered = own.reshape(rows, 1, cols * e).expand(rows, cols, cols * e)  # every chip of the row
+            one["ngram"][layer] = gathered.reshape(rows, cols, cols, e)
+        out.append(one)
+    return out
+
+
+class PersistentChipRows:
+    """The host side of the chip rows: one int32 buffer [rows, cols, 1, width] allocated once and filled in place every
+    step (fill_chip_rows), and its host tensor. The host tensor maps chip r * cols + c to row [r, c] with a one-dim
+    mapper over every chip (shard_tensor_to_mesh_mapper dim 0, row-major as the mesh's chips) on the buffer viewed as
+    uint32: one shard dim and no dtype conversion, so ttnn borrows the buffer's memory and the next steps write it
+    with no host-tensor construction at all. Checked once (borrowed): a sentinel written into the buffer must show in
+    the host tensor; if not (another ttnn), the host tensor is made again from the buffer every step (a plain copy, no
+    dtype conversion)."""
+
+    def __init__(self, rows, cols, width):
+        self.buffer = torch.zeros(rows, cols, 1, width, dtype=torch.int32)
+        self.host = None
+        self.borrowed = None
+        self.builds = 0
+
+    def _make(self, mesh):
+        rows, cols, _, width = self.buffer.shape
+        self.builds += 1
+        return ttnn.from_torch(
+            self.buffer.view(rows * cols, 1, 1, width).view(torch.uint32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.shard_tensor_to_mesh_mapper(mesh, 0),
+        )
+
+    def _shows(self, mesh, host):
+        """Whether host reads the buffer's memory: the last value written with a sentinel shows in it."""
+        flat = self.buffer.view(-1)
+        saved = int(flat[-1])
+        try:
+            flat[-1] = 0x5A5A5A5A
+            composer = ttnn.concat_mesh_to_tensor_composer(mesh, 0)
+            seen = ttnn.to_torch(host, mesh_composer=composer).reshape(-1)[-1]
+            return int(seen.to(torch.int64)) & 0xFFFFFFFF == 0x5A5A5A5A
+        finally:
+            flat[-1] = saved
+
+    def host_tensor(self, mesh):
+        """The host tensor of the buffer as it is now (no device)."""
+        if self.host is None:
+            self.host = self._make(mesh)
+            self.borrowed = self._shows(mesh, self.host)
+            return self.host
+        if not self.borrowed:
+            self.host = self._make(mesh)
+        return self.host
+
+
 class VerifyInputs:
     """The device inputs of a verify step's n input sets in one packed uint32 row per chip (pack_verify_sets): one
     host-to-device write per step where n SlotDecodeInputs take two each. sets[t] holds set t's host view (tokens,
@@ -447,6 +598,8 @@ class VerifyInputs:
         self.widths = None  # (position width, token width)
         self.split = None
         self.writes = 0
+        self.chip_layout = None  # VerifyChipRowLayout of chip rows (write_chip_rows); None: the rows above
+        self.chip_host = None  # PersistentChipRows: the chip rows' host buffer and host tensor
 
     def __len__(self):
         return len(self.sets)
@@ -484,6 +637,38 @@ class VerifyInputs:
             else:
                 ttnn.copy_host_to_device_tensor(value, getattr(self, name), cq_id=DECODE_CQ)
 
+    def chip_rows(self, layout, rows):
+        """The persistent host buffer of chip rows of this layout (PersistentChipRows; allocated on the first call, the
+        layout is then fixed) -> its int32 buffer [rows, cols, 1, layout.width], for fill_chip_rows."""
+        assert self.chip_layout in (None, layout), f"chip rows {layout}, the inputs have {self.chip_layout}"
+        assert self.tensor is None or self.chip_layout is not None, "a verify row's layout is fixed by its first write"
+        if self.chip_host is None:
+            self.chip_layout = layout
+            self.chip_host = PersistentChipRows(rows, layout.cols, layout.width)
+        return self.chip_host.buffer
+
+    def write_chip_rows(self, mesh):
+        """The chip rows as filled now (chip_rows' buffer) -> the device row, allocated on the first write and written
+        in place after (copy_host_to_device_tensor), on DECODE_CQ as SlotDecodeInputs.write: one write per step. Both
+        from the buffer's host tensor (PersistentChipRows: chip r * cols + c over every chip, borrowed): a copy gives
+        the device tensor the host tensor's topology (tt_metal tensor_apis enqueue_write_tensor), so allocating from
+        the same mapping keeps the device row's metadata the same in the compile, the capture and every replay."""
+        assert self.chip_host is not None, "write_chip_rows before chip_rows"
+        self.writes += 1
+        host = self.chip_host.host_tensor(mesh)
+        if self.tensor is None:
+            self.tensor = ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, queue_id=DECODE_CQ)
+        else:
+            ttnn.copy_host_to_device_tensor(host, self.tensor, cq_id=DECODE_CQ)
+
+    def state_at(self, t):
+        """Where set t's position (state) row starts in the device row: the chip rows' state_at, else the written
+        row's layout."""
+        assert self.tensor is not None, "state_at before the first write"
+        if self.chip_layout is not None:
+            return self.chip_layout.state_at(t)
+        return self.layout[t][0]
+
     def device_sets(self, owned, build_positions=None):
         """Device: every set as a SlotDecodeInputs whose packed / token_packed are slices of the row (new tensors, put
         in owned for the caller to free after the step) and whose host view is sets[t]'s -> [SlotDecodeInputs].
@@ -491,6 +676,8 @@ class VerifyInputs:
         verify_device_positions, tt/decode_pack_device.py); build_positions([every set's state slice]) -> the sets'
         packs on device (one build for all of them)."""
         assert self.tensor is not None, "device_sets before the first write"
+        if self.chip_layout is not None:
+            return self._chip_sets(owned, build_positions)
         position_width, token_width = self.widths
         out = []
         for view, (position_at, token_at) in zip(self.sets, self.layout):
@@ -509,6 +696,29 @@ class VerifyInputs:
                 at = t * self.ngram_width
                 one.tensors["ngram"] = ttnn.slice(self.ngram_tensor, (0, 0, 0, at), (1, 1, 1, at + self.ngram_width))
                 owned.append(one.tensors["ngram"])
+            out.append(one)
+        if build_positions is not None:
+            packs = build_positions([one.tensors["packed"] for one in out])
+            for one, pack in zip(out, packs):
+                one.tensors["packed"] = pack
+                owned.append(pack)
+        return out
+
+    def _chip_sets(self, owned, build_positions):
+        """device_sets of chip rows: set t's state row and its ids slice of the row (its packed / token_packed: the ids
+        pack of Qwen38FlashNextModel.verify_id_pack, ids_in_token_pack); the n-gram embeddings are gathered once for
+        every set (Qwen38FlashNextModel.verify_ngram_rows), not per set."""
+        layout, out = self.chip_layout, []
+        for t, view in enumerate(self.sets):
+            one = SlotDecodeInputs()
+            one.tokens, one.positions, one.active, one.width = view.tokens, view.positions, view.active, view.width
+            one.ids_in_token_pack = True
+            for name, at, width in (
+                ("packed", layout.state_at(t), layout.state_width),
+                ("token_packed", layout.ids_at(t), layout.ids_width),
+            ):
+                one.tensors[name] = ttnn.slice(self.tensor, (0, 0, 0, at), (1, 1, 1, at + width))
+                owned.append(one.tensors[name])
             out.append(one)
         if build_positions is not None:
             packs = build_positions([one.tensors["packed"] for one in out])

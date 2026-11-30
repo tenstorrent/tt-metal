@@ -10,7 +10,8 @@ the Galaxy, on the bounded random-weight stack of test_galaxy_slots. Short: one 
   same bits as decode_inputs of a plain decode step (the n-gram contexts are put back in between, so both look up the
   same embeddings).
 
-Prepared 2026-11-23, NOT run (no Galaxy access in the session that wrote it).
+Prepared 2026-11-23, NOT run (no Galaxy access in the session that wrote it). The chip-rows case (TEN-150) added
+2026-11-29, not run yet either.
 """
 
 import pytest
@@ -90,11 +91,15 @@ def _prefilled(mesh_device, seed):
 @parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
 @pytest.mark.timeout(1800)
 @pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
-@pytest.mark.parametrize("row_tokens", [False, True], ids=["one-row", "row-tokens"])
-def test_packed_sets_unpack_like_separate_writes(mesh_device, row_tokens):
-    """row_tokens: the token rows once per mesh row in their own tensor (model.verify_row_tokens)."""
+@pytest.mark.parametrize("layout", ["one-row", "row-tokens", "chip-rows"])
+def test_packed_sets_unpack_like_separate_writes(mesh_device, layout):
+    """layout: one row per chip; the token rows once per mesh row in their own tensor (model.verify_row_tokens); the
+    TEN-150 chip rows (model.verify_chip_rows: one per-chip row, each chip its own user's n-gram embeddings gathered
+    along the mesh row on device, the borrowed persistent host buffer; written twice, so the second write goes through
+    the in-place path)."""
     model, gen, cfg, first = _prefilled(mesh_device, seed=41)
-    model.verify_row_tokens = row_tokens
+    model.verify_row_tokens = layout != "one-row"
+    model.verify_chip_rows = layout == "chip-rows"
     users = first.shape[0]
     g = torch.Generator().manual_seed(43)
     drafts = torch.randint(10, min(cfg.vocab_size, VOCAB_LIMIT), (users, K), generator=g)
@@ -106,7 +111,13 @@ def test_packed_sets_unpack_like_separate_writes(mesh_device, row_tokens):
 
     contexts = _ngram_contexts(model)
     packed = VerifyInputs(K + 1)
+    if layout == "chip-rows":  # a first write of other values, then the step's: the in-place write is the one checked
+        model.verify_inputs(tokens + 1, activity, packed)
+        _set_ngram_contexts(model, contexts)
     model.verify_inputs(tokens, activity, packed)
+    if layout == "chip-rows":
+        host = packed.chip_host
+        print(f"VERIFY_INPUTS chip rows: host tensor borrowed {host.borrowed}, builds {host.builds}")
     after = _ngram_contexts(model)
     # The old path's host packs of the same sets: the same n-gram lookups from the same contexts.
     _set_ngram_contexts(model, contexts)

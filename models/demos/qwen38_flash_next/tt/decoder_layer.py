@@ -47,7 +47,7 @@ from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
 from models.demos.qwen38_flash_next.tt.matmul_configs import decode_configs_in_layout
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.ple import PLEConfig, Qwen38PLE
-from models.demos.qwen38_flash_next.tt.ple_slots import ple_settle, ple_start_history, ple_write_slots
+from models.demos.qwen38_flash_next.tt.ple_slots import ple_settle, ple_start_history, ple_write_parts, ple_write_slots
 from models.demos.qwen38_flash_next.tt.ple_state import PLEUserState
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.row_split import zero_
@@ -158,6 +158,7 @@ class Qwen38FlashNextDecoderLayer:
                 _sub(sd, "ple"),
                 cache_dir=None if cache_dir is None else cache_dir / "ple",
             )
+            self.ple.tap_chain = bool(getattr(args, "ple_tap_chain", False))  # run_config.PLE_TAP_CHAIN_ENV
             self.ple_state = PLEUserState.empty(
                 ngram.cfg.eos_token_id, batch_size=mesh.shape[0], ngram_size=ngram.cfg.ngram_size
             )
@@ -564,14 +565,27 @@ class Qwen38FlashNextDecoderLayer:
         users that do not take the step keep their history; a user's padding inputs (fewer drafts) are never selected
         (sel <= its kept inputs - 1). Nothing is recorded for the rollback."""
         n, sel = slots.n_tokens, self._ple_selection
-        emb = ttnn.concat([step.ngram[self.layer_idx] for step in slots.steps], dim=2)  # [1, 1, n * users, E]
+        stacked = getattr(slots, "ple_rows", None)  # every input's rows at once (chip rows), owned by the pass
+        if stacked is not None:
+            emb = stacked[self.layer_idx]  # [1, 1, n * users, E]: the concat below, already made
+        else:
+            emb = ttnn.concat([step.ngram[self.layer_idx] for step in slots.steps], dim=2)  # [1, 1, n * users, E]
         masks = getattr(slots, "ple_masks", None)  # made once per pass (Qwen38FlashNextModel._verify_pass)
         start = ple_start_history(ttnn, self.ple_history, self._ple_ahead, sel.ple_sel, sel.slots, masks=masks)
         injection, ext = self.ple.forward_rows(h, emb, start, n)
-        ttnn.deallocate(emb)
-        ple_write_slots(ttnn, ext, self.ple_history, self._ple_ahead, start, n, slots.steps[0].keep)
-        for t in (ext, start):
-            ttnn.deallocate(t)
+        if stacked is None:
+            ttnn.deallocate(emb)
+        keep = slots.steps[0].keep
+        if isinstance(ext, tuple):  # the tap chain's parts (PLE.tap_chain): the history after input 0, the later inputs
+            after_first, later = ext
+            ple_write_parts(ttnn, after_first, later, self.ple_history, self._ple_ahead, start, keep)
+            for t in (after_first, later):
+                if t is not None:
+                    ttnn.deallocate(t)
+        else:
+            ple_write_slots(ttnn, ext, self.ple_history, self._ple_ahead, start, n, keep)
+            ttnn.deallocate(ext)
+        ttnn.deallocate(start)
         return injection
 
     def decode_ngram(self, ids, active):

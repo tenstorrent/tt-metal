@@ -33,6 +33,7 @@ Each mesh row keeps its own full-length caches (max_seq_len positions).
 
 import os
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
@@ -95,7 +96,9 @@ from models.demos.qwen38_flash_next.tt.slots import (
     SlotDecodeInputs,
     SlotPass,
     SlotTable,
+    VerifyChipRowLayout,
     VerifyInputs,
+    fill_chip_rows,
     pack_verify_sets,
     packed_host_tensor,
     per_chip,
@@ -174,6 +177,23 @@ def _on_queue(cq_id):
     """ttnn.to_torch's keyword for a read on command queue cq_id; none for the default queue (test fakes of to_torch
     take no cq_id)."""
     return {} if cq_id is None else {"cq_id": cq_id}
+
+
+# The largest row (page) a ROW_MAJOR all_gather may move: below the fabric's packet (8704 B on the Galaxy's
+# FABRIC_2D_TORUS_XY). 2026-11-29: the verify n-gram gather of [1, 1, 1, 2560] uint32 rows (10240 B pages, the real
+# PLE width, one input set) hung on the Galaxy (triage: the all_gather RUNNING on all 32 chips, an erisc's NOC counters
+# mismatched), right after "Fabric packet size 8704 B is suboptimal for transporting 10240 B pages"; the same test's
+# 2048 / 4096 B gathers ran.
+MAX_GATHER_ROW_WORDS = 2048  # 8192 B of uint32
+
+
+def gather_pieces(words):
+    """Rows of `words` uint32 per gathered row: the fewest equal pieces each at most MAX_GATHER_ROW_WORDS -> pieces
+    (1: the row fits)."""
+    for pieces in range(1, words + 1):
+        if words % pieces == 0 and words // pieces <= MAX_GATHER_ROW_WORDS:
+            return pieces
+    raise ValueError(words)
 
 
 def slot_prefill_trace_shape(passes):
@@ -296,6 +316,30 @@ FP32_EXACT_INTEGERS = 1 << 24
 # use_composite_all_gather), whose concat transposes the unaligned fp32 rows through a compute kernel that loses their
 # low mantissa bits, so values one fp32 ulp apart on different chips compared equal (Galaxy, 2026-11-18).
 GREEDY_GATHER_COLS = 16
+
+
+class VerifySetRows(Mapping):
+    """One verify input set's PLE n-gram embeddings as a SlotPass.ngram ({PLE layer index: bf16 TILE [1, 1, users, E]})
+    taken from every set's rows at once (Qwen38FlashNextModel.verify_ngram_rows: [1, 1, n * users, E], token-major):
+    set t's rows are sliced out on first use only (a verify pass whose PLE runs over all rows reads the stacked rows,
+    VerifyPass.ple_rows, and makes no slice). Slices go into owned."""
+
+    def __init__(self, stacked, t, users, owned):
+        self.stacked, self.t, self.users, self.owned = stacked, t, users, owned
+        self._rows = {}
+
+    def __getitem__(self, layer):
+        if layer not in self._rows:
+            x, lo = self.stacked[layer], self.t * self.users
+            self._rows[layer] = ttnn.slice(x, (0, 0, lo, 0), (1, 1, lo + self.users, x.shape[-1]))
+            self.owned.append(self._rows[layer])
+        return self._rows[layer]
+
+    def __iter__(self):
+        return iter(self.stacked)
+
+    def __len__(self):
+        return len(self.stacked)
 
 
 def greedy_part_starts(cols, part):
@@ -581,6 +625,15 @@ class Qwen38FlashNextModel:
         # (run_config.VERIFY_NGRAM_BF16_ENV): Galaxy 2026-11-28, test_galaxy_verify_inputs bitwise and 48L e2e identical
         # 32/32, inputs_host_tensor_ms 1.04 -> 0.43 per verify step (fp32 bit patterns, 160 KiB per chip -> 80 KiB).
         self.verify_ngram_bf16 = run_config.verify_ngram_bf16
+        # TEN-150: a verify step's inputs in ONE per-chip row (slots.VerifyChipRowLayout): every set's state row, the
+        # row's ids, and only the chip's own user's n-gram embeddings (the device gathers them along the mesh row, once
+        # for all sets: verify_ngram_rows), filled in place in a persistent host buffer whose borrowed host tensor needs
+        # no construction per step (slots.PersistentChipRows). One write instead of two (the write's cost is per write),
+        # ~41 KiB per chip instead of ~161 KiB, no fp32 conversion of the embeddings and no host tensor build. The
+        # unpacked inputs are bitwise the row-token path's (tests/test_speculative.py emulation; Galaxy:
+        # test_galaxy_verify_inputs chip-rows). On by default (run_config.VERIFY_CHIP_ROWS_ENV); needs the device-built
+        # position packs (verify_device_positions), else the rows above are used.
+        self.verify_chip_rows = run_config.verify_chip_rows
         self._accept_ops = None
         self._chain_state_zero = None
         self._pack_ops = None
@@ -964,7 +1017,7 @@ class Qwen38FlashNextModel:
         assert sel is not None, "accept on device needs the GDN prefix scan's selection"
         lay = self.accept_layout(k)
         ops = self.accept_ops(k)
-        position_at = inputs.layout[0][0]
+        position_at = inputs.state_at(0)  # set 0's state row: chip rows or the written row's layout
         state_bits = ttnn.slice(inputs.tensor, (0, 0, 0, position_at), (1, 1, 1, position_at + STATE_WIDTH))
         ops.owned.append(state_bits)
         out = accept_device(ops, ids, picks, drafts, state_bits, lay)
@@ -1010,7 +1063,54 @@ class Qwen38FlashNextModel:
                 ttnn.deallocate(packs)
                 return rows
 
-        return inputs.device_sets(owned, build_positions=build)
+        sets = inputs.device_sets(owned, build_positions=build)
+        layout = getattr(inputs, "chip_layout", None)
+        if layout is not None and layout.embed_dims:
+            stacked = self.verify_ngram_rows(inputs.tensor, layout, owned)
+            for t, one in enumerate(sets):
+                one.ngram_values = VerifySetRows(stacked, t, self.cols, owned)
+            inputs.ngram_stacked = stacked  # the pass's PLE layers take all rows at once (_verify_pass)
+        return sets
+
+    def verify_ngram_rows(self, row, layout, owned):
+        """Device: the chip rows' n-gram embeddings (slots.VerifyChipRowLayout: each chip its own user's) -> {PLE layer
+        index: bf16 TILE [1, 1, n * users, E], token-major (row t * users + u: user u's input t)}, every set at once.
+        One all_gather along the mesh row on the last dim ([1, 1, L * n, E] per chip -> [1, 1, L * n, users * E]: row
+        (l, t) holds the row's users' chunks side by side, user-major, as the old token row's n-gram field), then per
+        layer its n rows reshaped to n * users rows of E and converted as _unpack_decode converts one set (tilize,
+        bitcast, typecast: exact, the values are bf16). The gather moves whole aligned pages (E * 4 bytes) as they are.
+        Tensors made go into owned."""
+        TILE, n, e = ttnn.TILE_LAYOUT, layout.n, layout.embed_dim
+        dram, users, chunks = ttnn.DRAM_MEMORY_CONFIG, self.cols, len(layout.embed_dims) * layout.n
+
+        def own_new(out, source):  # out made from source: owned unless it shares source's buffer (freed with it)
+            if out.buffer_address() != source.buffer_address():
+                owned.append(out)
+            return out
+
+        start = layout.ngram_start
+        part = own_new(ttnn.slice(row, (0, 0, 0, start), (1, 1, 1, start + chunks * e)), row)
+        pieces = gather_pieces(e)
+        if pieces == 1:
+            mine = own_new(ttnn.reshape(part, (1, 1, chunks, e)), part)
+            gathered = ttnn.all_gather(mine, dim=3, cluster_axis=self.args.tp_axis, memory_config=dram)
+            owned.append(gathered)
+        else:  # rows wider than a fabric packet: each chunk as `pieces` rows, gathered on dim 2 (see gather_pieces)
+            mine = own_new(ttnn.reshape(part, (1, chunks, pieces, e // pieces)), part)
+            joined = ttnn.all_gather(mine, dim=2, cluster_axis=self.args.tp_axis, memory_config=dram)
+            owned.append(joined)  # [1, chunks, users * pieces, e / pieces]: per chunk the users' rows in chip order
+            gathered = own_new(ttnn.reshape(joined, (1, 1, chunks, users * e)), joined)
+        out = {}
+        for li, (layer, _) in enumerate(layout.embed_dims):
+            if chunks == n:  # one PLE layer: every gathered row is its
+                rows = gathered
+            else:
+                rows = own_new(ttnn.slice(gathered, (0, 0, li * n, 0), (1, 1, (li + 1) * n, users * e)), gathered)
+            bits = own_new(ttnn.reshape(rows, (1, 1, n * users, e)), rows)
+            tiled = own_new(ttnn.to_layout(bits, TILE), bits)
+            values = own_new(ttnn.bitcast(tiled, ttnn.float32), tiled)
+            out[layer] = own_new(ttnn.typecast(values, ttnn.bfloat16), values)  # exact: the values are bf16
+        return out
 
     def _check_rope_rows(self, positions, takes):
         """decode_fields' bound check for a state the device turns into a pack: ttnn.embedding does not check the RoPE
@@ -3565,7 +3665,8 @@ class Qwen38FlashNextModel:
         return getattr(self, "verify_ngram_bf16", False) and getattr(self, "verify_row_tokens", False)
 
     def verify_id_pack(self):
-        """The token pack of a verify input set whose n-gram embeddings are in their own row: the ids only."""
+        """The token pack of a verify input set whose n-gram embeddings come separately: the ids of the set's mesh
+        row only (their own bf16 row, verify_ngram_in_own_row; or, with chip rows, verify_ngram_rows)."""
         if getattr(self, "_verify_id_pack", None) is None:
             self._verify_id_pack = DecodePack({"ids": self.cols})
         return self._verify_id_pack
@@ -3579,6 +3680,15 @@ class Qwen38FlashNextModel:
             layout[layer.layer_idx] = (offset, width)
             offset += width
         return layout, offset
+
+    def uses_verify_chip_rows(self):
+        """Whether verify_inputs writes chip rows (verify_chip_rows; it needs the device-built position packs)."""
+        return getattr(self, "verify_chip_rows", False) and getattr(self, "verify_device_positions", False)
+
+    def verify_chip_layout(self, n):
+        """The VerifyChipRowLayout of a verify step of n input sets."""
+        dims = tuple((layer.layer_idx, layer.ngram.cfg.embed_dim) for layer in self._ple_layers())
+        return VerifyChipRowLayout(n, self.cols, STATE_WIDTH, dims)
 
     def token_fields(self, tokens, active, ngram=None, with_ids=None):
         """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts.
@@ -3700,11 +3810,14 @@ class Qwen38FlashNextModel:
             return t if dtype is None else own_new(ttnn.bitcast(t, dtype), t)
 
         # A verify step's input sets carry their own ids in the token row (verify_token_pack), feedback or not; with
-        # their n-gram embeddings in their own bf16 row (VerifyInputs.device_sets: "ngram") the row has the ids only.
+        # their n-gram embeddings in their own bf16 row (VerifyInputs.device_sets: "ngram") or with chip rows
+        # (ngram_values: the set's embeddings gathered on device, verify_ngram_rows) the row has the ids only.
         ids_in_pack = getattr(inputs, "ids_in_token_pack", False)
         own_ngram = getattr(inputs, "tensors", {}).get("ngram")
+        gathered_ngram = getattr(inputs, "ngram_values", None)
         if ids_in_pack:
-            tokens = self.verify_id_pack() if own_ngram is not None else self.verify_token_pack()
+            ids_only = own_ngram is not None or gathered_ngram is not None
+            tokens = self.verify_id_pack() if ids_only else self.verify_token_pack()
         else:
             tokens = self.token_pack()
 
@@ -3752,6 +3865,8 @@ class Qwen38FlashNextModel:
             t["tail"] = rm("qsa.tail")
             t["q_cos"], t["q_sin"] = rope("qsa.q_pos")
             t["store_cos"], t["store_sin"] = rope("qsa.store_pos")
+        if gathered_ngram is not None:  # converted once for every set (verify_ngram_rows); sliced on first use
+            return ids, rows, cos, sin, qsa, keep, gathered_ngram
         ngram = {}
         if own_ngram is not None:  # bf16 values as the PLE takes them: sliced, shaped and tiled, nothing converted
             layout, _ = self.verify_ngram_layout()
@@ -3857,6 +3972,9 @@ class Qwen38FlashNextModel:
         ngram, contexts = self._verify_ngram(tokens, active[..., 0])
         t1 = time.perf_counter()
         position_rows = ahead["rows"] if ahead is not None else self._verify_position_rows(start, active, limits)
+        if self.uses_verify_chip_rows():
+            self._verify_chip_rows(tokens, active, inputs, width, start, ngram, position_rows, ahead, t0, t1)
+            return contexts
         # With the n-gram embeddings in their own bf16 row (verify_ngram_in_own_row) the token rows hold the ids only
         # and each set's embeddings go as they are (bf16, user-major per PLE layer, verify_ngram_layout).
         own_ngram = self.verify_ngram_in_own_row()
@@ -3915,6 +4033,32 @@ class Qwen38FlashNextModel:
         }
         return contexts
 
+    def _verify_chip_rows(self, tokens, active, inputs, width, start, ngram, position_rows, ahead, t0, t1):
+        """verify_inputs with chip rows (uses_verify_chip_rows): the sets' host views, then every set's state row, ids
+        and own-user n-gram embeddings filled in place into the inputs' persistent buffer (fill_chip_rows); one
+        write."""
+        n = tokens.shape[-1]
+        for t, view in enumerate(inputs.sets):
+            takes = active[..., t]
+            self._check_tokens(tokens[..., t], "verify")
+            view.tokens, view.positions, view.active = tokens[..., t], torch.where(takes, start + t, start), takes
+            view.width = self.decode_width(takes, view.positions) if width is None else width
+        layout = self.verify_chip_layout(n)
+        row = inputs.chip_rows(layout, self.rows)
+        states = torch.cat(position_rows, dim=2)  # [rows, cols, n, STATE_WIDTH]: set t's state row in [.., t, :]
+        t2 = time.perf_counter()
+        fill_chip_rows(row, layout, states, tokens, ngram)
+        t3 = time.perf_counter()
+        inputs.write_chip_rows(self.mesh)
+        inputs.last_times = {
+            "inputs_ngram_ms": 1e3 * (t1 - t0),
+            "inputs_fields_ms": 1e3 * (t2 - t1),
+            "inputs_host_tensor_ms": 1e3 * (t3 - t2),  # the fill of the persistent buffer (no host tensor is built)
+            "inputs_write_ms": 1e3 * (time.perf_counter() - t3),
+            "inputs_ahead_ms": ahead["ms"] if ahead is not None else 0.0,
+            "inputs_ahead_hit": float(ahead is not None),
+        }
+
     def _verify_position_rows(self, start, active, limits=None):
         """The position part of a verify step's inputs (verify_inputs): per input set t, every chip's state row (the
         device builds its pack from it) or, without device positions, its host position pack, at p + t of each slot
@@ -3949,11 +4093,19 @@ class Qwen38FlashNextModel:
         start = self.slots.position.clone()
         active = torch.as_tensor(active, dtype=torch.bool).clone()
         rows = self._verify_position_rows(start, active, limits)
-        row_tokens = getattr(self, "verify_row_tokens", False)
-        host = packed_host_tensor(self.mesh, torch.cat(rows, dim=-1)) if row_tokens else None
+        mode = self._verify_row_mode()
+        host = packed_host_tensor(self.mesh, torch.cat(rows, dim=-1)) if mode == "row" else None
         limits = None if limits is None else torch.as_tensor(limits).clone()
         self._positions_ahead = {"start": start, "active": active, "limits": limits, "rows": rows, "host": host}
+        self._positions_ahead["mode"] = mode
         self._positions_ahead["ms"] = 1e3 * (time.perf_counter() - t0)
+
+    def _verify_row_mode(self):
+        """The host layout of a verify step's inputs: "chip" (chip rows), "row" (per-chip positions + row token rows,
+        verify_row_tokens) or "one" (one row per chip)."""
+        if self.uses_verify_chip_rows():
+            return "chip"
+        return "row" if getattr(self, "verify_row_tokens", False) else "one"
 
     def _take_positions_ahead(self, start, active, limits):
         """verify_positions_ahead's rows, if they were built for exactly these positions, inputs and limits (and the
@@ -3966,7 +4118,7 @@ class Qwen38FlashNextModel:
             and limits is not None
             and torch.equal(ahead["limits"], torch.as_tensor(limits).to(ahead["limits"].dtype))
         )
-        same_layout = (ahead["host"] is not None) == bool(getattr(self, "verify_row_tokens", False))
+        same_layout = ahead.get("mode") == self._verify_row_mode()
         holds = (
             same_limits
             and same_layout
@@ -4052,6 +4204,9 @@ class Qwen38FlashNextModel:
         if ids_device is not None:
             owned.append(ids_device)
         vpass = VerifyPass(steps, ids, ids_device=ids_device)
+        vpass.ple_rows = getattr(inputs, "ngram_stacked", None)  # every set's n-gram rows at once (chip rows)
+        if vpass.ple_rows is not None:
+            inputs.ngram_stacked = None  # this pass's tensors (owned): not the next pass's
         if any(layer.attention_scan_ready for layer in self.layers if not layer.is_linear):  # P4: once per pass
             vpass.attention_rows = verify_attention_rows(steps, owned, self.args.max_seq_len)
         self._verify_slot_masks(vpass, owned)

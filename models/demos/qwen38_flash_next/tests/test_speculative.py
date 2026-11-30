@@ -333,6 +333,10 @@ def _stub_model(monkeypatch, rows=2, cols=4, start=(10, 20)):
         "verify_ngram_in_own_row",
         "verify_id_pack",
         "verify_ngram_layout",
+        "_verify_row_mode",
+        "uses_verify_chip_rows",
+        "verify_chip_layout",
+        "_verify_chip_rows",
     ):
         setattr(m, name, getattr(Qwen38FlashNextModel, name).__get__(m))
     m._ple_layers = lambda: []
@@ -533,6 +537,266 @@ def test_positions_built_ahead_hold_the_same_bits(monkeypatch, row_tokens, devic
     assert written()[1] == 0.0, "one prediction, one step"
 
 
+class _ChipRowInputs:
+    """slots.VerifyInputs with chip rows, its writes recorded on the host (each one a copy of the persistent buffer)."""
+
+    def __new__(cls, n):
+        from models.demos.qwen38_flash_next.tt.slots import VerifyInputs
+
+        class Recording(VerifyInputs):
+            def write_chip_rows(self, mesh):
+                self.writes += 1
+                self.written = getattr(self, "written", []) + [self.chip_host.buffer.clone()]
+
+        return Recording(n)
+
+
+def _chip_row_model(monkeypatch, k, embed_dim=64, seed=0):
+    """_stub_model with the device-built position packs (real decode pack and QSA fields), the accept's state columns,
+    one PLE layer of embed_dim and fixed bf16 n-gram embeddings per (user, input)."""
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.tests.test_decode_pack_device import _model as pack_model
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    m = _stub_model(monkeypatch)
+    monkeypatch.setattr(model_module, "row_host_tensor", lambda mesh, rows_int32: rows_int32)
+    real = pack_model(rope_offset=4096)
+    m.decode_pack, m.decode_fields = real.decode_pack, real.decode_fields
+    m._check_rope_rows = lambda positions, takes: None
+    m.verify_device_positions, m.spec_accept_on_device = True, True
+    m.slots.position = torch.tensor([[2045, 2046, 2047, 2048], [4, 7, 100, 3000]])
+    layer = SimpleNamespace(layer_idx=1, ngram=SimpleNamespace(cfg=SimpleNamespace(embed_dim=embed_dim), dtype=None))
+    m._ple_layers = lambda: [layer]
+    m.verify_token_pack = lambda: model_module.token_pack_of(m, with_ids=True)  # ids + the n-gram field
+    g = torch.Generator().manual_seed(seed)
+    looked_up = {1: torch.randn(2, 4, k + 1, embed_dim, generator=g).to(torch.bfloat16)}
+    looked_up[1][0, 0, 0, :3] = torch.tensor([-0.0, float("inf"), 1e-40])  # sign, inf, a subnormal: bits, not values
+    m._verify_ngram = lambda tokens, active: (looked_up, [{} for _ in range(tokens.shape[-1] - 1)])
+    m.token_fields = model_module.Qwen38FlashNextModel.token_fields.__get__(m)
+    m.device_token_feedback = True
+    return m, looked_up
+
+
+def _takes(k):
+    takes = torch.arange(k + 1)[None, None, :] <= torch.tensor([[3, 0, 1, 2], [0, 3, 3, 1]])[..., None].clamp(max=k)
+    takes[1, 0] = False  # an inactive user
+    return takes
+
+
+@pytest.mark.parametrize("k", [0, 1, 3])
+def test_verify_chip_rows_unpack_to_the_row_token_bits(monkeypatch, k):
+    """TEN-150: the one per-chip row (slots.VerifyChipRowLayout) read as the device reads it (slots.emulate_chip_rows:
+    slices, the row's all_gather of each chip's own n-gram chunk) gives every set exactly the bits of the old layout
+    (per-chip state rows + the row token rows with ids and the n-gram embeddings as fp32 bits): the state row, the ids
+    field and every user's n-gram embeddings. One write per step."""
+    from models.demos.qwen38_flash_next.tt.slots import emulate_chip_rows
+
+    m, _ = _chip_row_model(monkeypatch, k)
+    tokens = torch.arange(2 * 4 * (k + 1)).reshape(2, 4, k + 1) + 151000  # ids past 2^16
+    takes, limits = _takes(k), torch.tensor([[5, 0, 1, 2], [9, 4, 3, 1]])
+
+    m.verify_row_tokens, m.verify_chip_rows = True, False
+    old = _StubVerifyInputs(k + 1)
+    m.verify_inputs(tokens, takes, old, limits=limits)
+    positions, pw, tw, token_rows = old.written[0]
+
+    m.verify_chip_rows = True
+    new = _ChipRowInputs(k + 1)
+    m.verify_inputs(tokens, takes, new, limits=limits)
+    assert new.writes == 1 and len(new.written) == 1, "one write per step"
+    for t in range(k + 1):  # the host views are the old path's
+        assert torch.equal(new.sets[t].active, takes[..., t]) and torch.equal(new.sets[t].tokens, tokens[..., t])
+    layout = new.chip_layout
+    sets = emulate_chip_rows(new.written[0], layout)
+    pack = m.verify_token_pack()
+    ids_at, ids_w = pack.fields["ids"]
+    ng_at, ng_w = pack.fields["ngram.1"]
+    for t, got in enumerate(sets):
+        assert torch.equal(got["state"], positions[..., t * pw : (t + 1) * pw]), f"set {t} state row"
+        row = token_rows[..., t * tw : (t + 1) * tw].expand(-1, 4, -1, -1)  # every chip of the row
+        assert torch.equal(got["ids"][..., :ids_w], row[..., ids_at : ids_at + ids_w]), f"set {t} ids"
+        assert not got["ids"][..., ids_w:].any(), f"set {t}: the ids' pad columns are zeros"
+        want = row[:, :, 0, ng_at : ng_at + ng_w].reshape(2, 4, 4, -1)  # the old field reshaped (users, E)
+        assert torch.equal(got["ngram"][1], want), f"set {t} n-gram bits"
+    assert new.chip_layout.width * 4 < (pw + tw) * (k + 1) * 4, "fewer bytes per chip"
+
+
+def test_verify_chip_rows_fill_in_place_and_need_the_device_positions(monkeypatch):
+    """The persistent buffer is filled in place step after step (no new buffer, a step's values only: the next step's
+    bits equal a fresh fill), and without the device-built position packs the switch falls back to the old rows."""
+    from models.demos.qwen38_flash_next.tt.slots import emulate_chip_rows
+
+    k = 2
+    m, looked_up = _chip_row_model(monkeypatch, k)
+    m.verify_chip_rows = True
+    tokens = torch.arange(2 * 4 * (k + 1)).reshape(2, 4, k + 1) + 7
+    inputs = _ChipRowInputs(k + 1)
+    m.verify_inputs(tokens, _takes(k), inputs)
+    buffer = inputs.chip_host.buffer
+    looked_up[1].copy_(torch.randn(looked_up[1].shape).to(torch.bfloat16))
+    m.verify_inputs(tokens + 1000, torch.ones(2, 4, k + 1, dtype=torch.bool), inputs)
+    assert inputs.chip_host.buffer is buffer and inputs.writes == 2
+    fresh = _ChipRowInputs(k + 1)
+    m.verify_inputs(tokens + 1000, torch.ones(2, 4, k + 1, dtype=torch.bool), fresh)
+    assert torch.equal(inputs.written[1], fresh.written[0])
+    assert emulate_chip_rows(inputs.written[1], inputs.chip_layout)[0]["ngram"][1].shape == (2, 4, 4, 64)
+
+    m.verify_device_positions = False  # the host position packs: the chip rows need the state rows
+    old = _StubVerifyInputs(k + 1)
+    m.verify_inputs(tokens, _takes(k), old)
+    assert old.written and m._verify_row_mode() == "one"
+
+
+def test_verify_chip_rows_with_positions_built_ahead(monkeypatch):
+    """verify_positions_ahead's state rows land in the chip rows bit for bit as verify_inputs' own; a prediction made
+    for another layout (row tokens) is not used."""
+    k = 3
+    m, _ = _chip_row_model(monkeypatch, k)
+    m.verify_chip_rows = True
+    tokens = torch.arange(2 * 4 * (k + 1)).reshape(2, 4, k + 1) + 100
+    takes, limits = _takes(k), torch.tensor([[5, 0, 1, 2], [9, 4, 3, 1]])
+    alone = _ChipRowInputs(k + 1)
+    m.verify_inputs(tokens, takes, alone, limits=limits)
+    assert alone.last_times["inputs_ahead_hit"] == 0.0
+    ahead = _ChipRowInputs(k + 1)
+    m.verify_positions_ahead(takes, limits)
+    m.verify_inputs(tokens, takes, ahead, limits=limits)
+    assert ahead.last_times["inputs_ahead_hit"] == 1.0
+    assert torch.equal(ahead.written[0], alone.written[0])
+    m.verify_chip_rows = False
+    m.verify_positions_ahead(takes, limits)  # a row-token prediction
+    m.verify_chip_rows = True
+    other = _ChipRowInputs(k + 1)
+    m.verify_inputs(tokens, takes, other, limits=limits)
+    assert other.last_times["inputs_ahead_hit"] == 0.0 and torch.equal(other.written[0], alone.written[0])
+
+
+class _Chips:
+    """A mesh tensor on the host: every chip's tensor stacked on two leading dims [rows, cols, *chip shape]."""
+
+    def __init__(self, t):
+        self.t = t
+
+    @property
+    def shape(self):
+        return tuple(self.t.shape[2:])
+
+    def buffer_address(self):
+        return id(self)
+
+
+def _fake_chip_ttnn(monkeypatch):
+    """The ttnn ops verify_ngram_rows / VerifySetRows / VerifyInputs._chip_sets run, on _Chips: slices, reshapes and
+    layout changes per chip, the all_gather along the mesh row (cluster axis 1) on the last dim, bit casts."""
+    import ttnn
+
+    def slice_(x, start, end, **kwargs):
+        index = (slice(None), slice(None)) + tuple(slice(a, b) for a, b in zip(start, end))
+        return _Chips(x.t[index].clone())
+
+    def reshape(x, shape, **kwargs):
+        return _Chips(x.t.reshape(*x.t.shape[:2], *shape))
+
+    def all_gather(x, dim, cluster_axis, memory_config=None):
+        assert cluster_axis == 1 and dim in (2, 3), "along the mesh row, on the last dim or the rows"
+        rows, cols = x.t.shape[:2]
+        joined = torch.cat([x.t[:, c] for c in range(cols)], dim=dim - 4)  # [rows, *chip shape]: chips in order
+        return _Chips(joined[:, None].expand(rows, cols, *joined.shape[1:]).clone())
+
+    monkeypatch.setattr(ttnn, "slice", slice_)
+    monkeypatch.setattr(ttnn, "reshape", reshape)
+    monkeypatch.setattr(ttnn, "all_gather", all_gather)
+    monkeypatch.setattr(ttnn, "to_layout", lambda x, layout, **kw: _Chips(x.t.clone()))
+    monkeypatch.setattr(ttnn, "bitcast", lambda x, dtype: _Chips(x.t.view(torch.float32)))
+    monkeypatch.setattr(ttnn, "typecast", lambda x, dtype: _Chips(x.t.to(torch.bfloat16)))
+
+
+@pytest.mark.parametrize("row_words", [None, 32], ids=["rows fit a packet", "rows split in pieces"])
+@pytest.mark.parametrize("k", [0, 3])
+def test_verify_ngram_rows_gather_every_users_embeddings(monkeypatch, k, row_words):
+    """TEN-150: the device ops of the chip rows' n-gram unpack (verify_ngram_rows: one slice, one row
+    all_gather, one conversion for every set), run on a per-chip host stand-in, give every chip of a row the row's
+    users' bf16 embeddings token-major ([1, 1, n * users, E], row t * users + u = user u's input t), bit for bit;
+    set t's SlotPass.ngram (VerifySetRows) slices its users' rows on first use only, and _chip_sets slices the state /
+    ids."""
+    from types import SimpleNamespace
+
+    import models.demos.qwen38_flash_next.tt.model as model_module
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel, VerifySetRows
+
+    if row_words is not None:  # the gather's row limit below the 64-word embedding: 2 pieces per row, gathered on dim 2
+        monkeypatch.setattr(model_module, "MAX_GATHER_ROW_WORDS", row_words)
+    m, looked_up = _chip_row_model(monkeypatch, k)
+    m.verify_chip_rows = True
+    tokens = torch.arange(2 * 4 * (k + 1)).reshape(2, 4, k + 1) + 100
+    inputs = _ChipRowInputs(k + 1)
+    m.verify_inputs(tokens, _takes(k), inputs)
+    _fake_chip_ttnn(monkeypatch)
+    row = _Chips(inputs.written[0][:, :, None, None].clone())  # chip (r, c): [1, 1, 1, width]
+    m.args = SimpleNamespace(tp_axis=1)
+    owned = []
+    stacked = Qwen38FlashNextModel.verify_ngram_rows(m, row, inputs.chip_layout, owned)
+    want = looked_up[1].permute(0, 2, 1, 3).reshape(2, 1, (k + 1) * 4, 64)  # token-major rows per mesh row
+    got = stacked[1].t[:, :, 0, 0]
+    assert got.dtype == torch.bfloat16
+    assert torch.equal(got.view(torch.int16), want.expand(2, 4, -1, -1).view(torch.int16)), "every chip, bit for bit"
+    made = len(owned)
+    one = VerifySetRows(stacked, k, 4, owned)
+    assert len(owned) == made and len(one) == 1 and list(one) == [1], "no slice before use"
+    rows_k = one[1].t[:, :, 0, 0]
+    assert torch.equal(rows_k.view(torch.int16), looked_up[1][:, None, :, k].expand(2, 4, 4, 64).view(torch.int16))
+    assert one[1] is one[1] and len(owned) == made + 1, "one slice, kept"
+
+    inputs.tensor = row
+    sets = inputs.device_sets(owned)
+    for t, step in enumerate(sets):
+        s0 = inputs.chip_layout.state_at(t)
+        assert torch.equal(step.packed.t[:, :, 0, 0, 0], inputs.written[0][:, :, 0, s0 : s0 + 64])
+        assert torch.equal(step.token_packed.t[:, :, 0, 0, 0, :4], tokens[..., t][:, None, :].expand(2, 4, 4).int())
+        assert step.ids_in_token_pack and torch.equal(step.active, _takes(k)[..., t])
+
+
+@pytest.mark.parametrize("borrows", [True, False])
+def test_persistent_chip_rows_build_the_host_tensor_once_when_borrowed(monkeypatch, borrows):
+    """PersistentChipRows: the host tensor is made once when ttnn borrows the buffer (a sentinel shows through it) and
+    the buffer is left as it was by the check; otherwise it is made from the buffer at every step."""
+    from models.demos.qwen38_flash_next.tt import slots as slots_module
+    from models.demos.qwen38_flash_next.tt.slots import PersistentChipRows
+
+    made = []
+
+    def from_torch(t, **kwargs):
+        assert t.dtype == torch.uint32 and t.shape == (8, 1, 1, 64) and kwargs["dtype"] == slots_module.ttnn.uint32
+        made.append(t if borrows else t.clone())
+        return made[-1]
+
+    monkeypatch.setattr(slots_module.ttnn, "from_torch", from_torch)
+    monkeypatch.setattr(slots_module.ttnn, "shard_tensor_to_mesh_mapper", lambda mesh, dim: ("shard", dim))
+    monkeypatch.setattr(slots_module.ttnn, "concat_mesh_to_tensor_composer", lambda mesh, dim: ("concat", dim))
+    monkeypatch.setattr(slots_module.ttnn, "to_torch", lambda t, mesh_composer: t.view(torch.int32))
+    rows = PersistentChipRows(2, 4, 64)
+    rows.buffer[1, 3, 0, 63] = 77
+    first = rows.host_tensor(None)
+    assert rows.borrowed is borrows and int(rows.buffer[1, 3, 0, 63]) == 77, "the check leaves the buffer as it was"
+    for step in range(3):
+        rows.buffer.fill_(step)
+        host = rows.host_tensor(None)
+        assert int(host.view(torch.int32)[0, 0, 0, 0]) == step, "the host tensor reads this step's values"
+    assert rows.builds == (1 if borrows else 4) and (host is first) is borrows
+
+
+def test_chip_row_layout_offsets_are_aligned():
+    from models.demos.qwen38_flash_next.tt.slots import PACK_ALIGN, VerifyChipRowLayout
+
+    layout = VerifyChipRowLayout(4, 4, 64, ((1, 2560),))
+    assert layout.ids_width == PACK_ALIGN and layout.ngram_start == 4 * (64 + 32)
+    assert [layout.ngram_at(0, t) for t in range(4)] == [384 + t * 2560 for t in range(4)]
+    assert layout.width == 384 + 4 * 2560  # 41.5 KiB per chip at k = 3 (the row tokens: ~161 KiB)
+    assert all(x % PACK_ALIGN == 0 for x in (layout.ids_at(3), layout.ngram_start, layout.width))
+    assert VerifyChipRowLayout(2, 4, 64, ()).width == 2 * 96  # no PLE layer: no n-gram chunks
+
+
 @pytest.mark.parametrize("width", [1, 2, 3])
 def test_ahead_activity_is_the_batchs_with_chain_drafts(width):
     """SlotVerifyTrace._build_ahead predicts the inputs each user's next step takes from (active, limits, width): equal
@@ -586,3 +850,13 @@ def test_bench_spec_reports_the_mean_users_rate():
     assert r["step_ms_full"] == pytest.approx(200.0)
     assert r["ms_per_token_mean_user"] == pytest.approx(80.0)
     assert r["speedup_mean_user"] == pytest.approx(1.25)
+
+
+def test_gather_pieces_keep_every_row_below_a_fabric_packet():
+    from models.demos.qwen38_flash_next.tt.model import MAX_GATHER_ROW_WORDS, gather_pieces
+
+    assert gather_pieces(64) == 1 and gather_pieces(MAX_GATHER_ROW_WORDS) == 1
+    assert gather_pieces(2560) == 2, "the real PLE width: 2 rows of 1280 words (5120 B) instead of 10240 B"
+    for words in (2049, 2560, 4096, 6144):
+        p = gather_pieces(words)
+        assert words % p == 0 and words // p <= MAX_GATHER_ROW_WORDS and words // p * 4 < 8704

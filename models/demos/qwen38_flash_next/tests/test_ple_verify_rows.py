@@ -21,6 +21,8 @@ from models.demos.qwen38_flash_next.tt.ple_slots import (
     ple_conv_rows,
     ple_settle,
     ple_start_history,
+    ple_tap_conv,
+    ple_write_parts,
     ple_write_slots,
     slot_masks,
 )
@@ -31,6 +33,12 @@ L = (KERNEL - 1) * DILATION  # history rows
 
 
 class PleOps(TorchOps):
+    ROW_MAJOR_LAYOUT, TILE_LAYOUT = "row_major", "tile"
+
+    def to_layout(self, x, layout, **_):  # a copy on the device (tilize / untilize), the same values
+        self._op()
+        return x.clone()
+
     def permute(self, x, order, **_):
         self._op()
         return x.permute(order).contiguous()
@@ -220,3 +228,132 @@ def test_a_verify_pass_takes_the_rows_path_only_with_the_slots():
     assert Fake(True, object())._ple_slots(None, verify) == "rows"
     for switch, ahead in ((False, object()), (True, None)):
         assert not Fake(switch, ahead).ple_scan_ready
+
+
+# ------------------------------------------------------------------------------------- tap chain (QWEN38_PLE_TAP_CHAIN)
+def _taps_of(mask):
+    """PLE.conv_taps of a window mask: tap i = mask row i * DILATION, [1, 1, 1, C], oldest first."""
+    return [mask[:, :, i * DILATION : i * DILATION + 1].clone() for i in range(KERNEL)]
+
+
+def _tap_token_conv(history, x, taps):
+    """PLE._conv_users with tap_chain, n = 1 (the plain decode step): ple_tap_conv itself."""
+    out, after, later = ple_tap_conv(PleOps(), x, history, taps, DILATION, 1, USERS)
+    assert later is None
+    return out, after
+
+
+def _tap_pass(ops, live, ahead, sel, slots, x, n, taps, keep=None):
+    """Qwen38FlashNextDecoderLayer._ple_verify_rows with the tap chain: start, the conv's parts, the write."""
+    start = ple_start_history(ops, live, ahead, _sel(sel), slots)
+    out, after_first, later = ple_tap_conv(ops, x, start, taps, DILATION, n, USERS)
+    ple_write_parts(ops, after_first, later, live, ahead, start, keep)
+    return out
+
+
+def test_the_tap_chain_is_the_window_conv_up_to_fp32_order():
+    """The tap chain computes the window conv (the same 4 taps on the same rows): equal up to the fp32 order of the
+    sum, and its next history is the window form's bit for bit (copies)."""
+    taps, mask = _taps_of(_mask()), _mask()
+    history, _ = _state(4)
+    x = torch.randn(1, 1, USERS, C, generator=torch.Generator().manual_seed(2))
+    want, want_history = _token_conv(history.clone(), x, mask)
+    got, got_history = _tap_token_conv(history.clone(), x, taps)
+    torch.testing.assert_close(got, want, rtol=1e-6, atol=1e-6)
+    assert torch.equal(got_history, want_history)
+
+
+@pytest.mark.parametrize("n", [1, 2, 4])
+def test_tap_chain_pass_equals_its_per_token_steps(n):
+    """A verify pass with the tap chain from the live history is bitwise its n plain decode steps with the tap chain
+    (outputs, the live history after input 0, every slot's history)."""
+    taps, slots = _taps_of(_mask()), 4
+    live, ahead = _state(slots)
+    x = torch.randn(1, 1, n * USERS, C, generator=torch.Generator().manual_seed(n))
+    history, outs, after = live.clone(), [], []
+    for t in range(n):
+        out, history = _tap_token_conv(history, x[:, :, t * USERS : (t + 1) * USERS], taps)
+        outs.append(out)
+        after.append(history)
+    got = _tap_pass(PleOps(), live, ahead, torch.zeros(USERS, dtype=torch.long), slots, x, n, taps)
+    assert torch.equal(got, torch.cat(outs, dim=2))
+    assert torch.equal(live, after[0])
+    for t in range(1, n):
+        assert torch.equal(torch.cat([live, ahead], dim=2)[:, :, t : t + L], after[t]), f"slot {t}"
+
+
+def test_tap_chain_passes_with_random_accepts_held_users_and_short_passes():
+    """As the window form's slot test: random accepts, held users, passes shorter than the slots, the settle."""
+    taps, slots = _taps_of(_mask()), 5
+    live, ahead = _state(slots)
+    truth = live.clone()
+    sel = torch.zeros(USERS, dtype=torch.long)
+    gen = torch.Generator().manual_seed(29)
+    for step, n in enumerate([4, 5, 1, 3, 5, 2, 4]):
+        active = torch.rand(USERS, generator=gen) > 0.25
+        x = torch.randn(1, 1, n * USERS, C, generator=gen)
+        history, outs, after = truth.clone(), [], []
+        for t in range(n):
+            out, history = _tap_token_conv(history, x[:, :, t * USERS : (t + 1) * USERS], taps)
+            outs.append(out)
+            after.append(history)
+        got = _tap_pass(PleOps(), live, ahead, sel, slots, x, n, taps, keep=_keep(active))
+        assert torch.equal(got, torch.cat(outs, dim=2)), f"step {step}: outputs"
+        for b in range(USERS):
+            if not active[b]:
+                assert torch.equal(live[b], truth[b]), f"step {step}: held user {b} keeps its history"
+        kept = torch.randint(1, n + 1, (USERS,), generator=gen)
+        for b in range(USERS):
+            if active[b]:
+                truth[b] = after[kept[b] - 1][b]
+        sel = selection_after_commit(kept[None], active[None])[0]
+        start = ple_start_history(PleOps(), live, ahead, _sel(sel), slots)
+        assert torch.equal(start, truth), f"step {step}: next start"
+    ple_settle(PleOps(), live, ahead, _sel(sel), slots)
+    assert torch.equal(live, truth)
+
+
+def test_tap_chain_op_count_is_flat_in_the_rows_and_frees_no_caller_tensor():
+    """Every op of the tap chain takes all rows (the count does not grow with n past n = 2); nothing the caller owns
+    is freed."""
+    taps, counts = _taps_of(_mask()), {}
+    for n in (2, 3, 4, 5):
+        history, _ = _state(4)
+        x = torch.randn(1, 1, n * USERS, C, generator=torch.Generator().manual_seed(n))
+        ops = PleOps()
+        ple_tap_conv(ops, x, history, taps, DILATION, n, USERS)
+        counts[n] = ops.ops
+        assert not any(id(t) in ops.freed for t in (x, history, *taps))
+    assert counts[2] == counts[3] == counts[4] == counts[5]
+
+
+def test_the_layer_takes_the_tap_chain_parts(monkeypatch):
+    """Qwen38FlashNextDecoderLayer._ple_verify_rows writes the tap chain's parts (PLE.forward_rows returns a pair with
+    tap_chain) through ple_write_parts and the window form's ext through ple_write_slots; it frees what it made, not
+    the pass's stacked n-gram rows (VerifyPass.ple_rows)."""
+    import ttnn
+    from models.demos.qwen38_flash_next.tt import decoder_layer as dl
+
+    calls, freed = [], []
+
+    class Fake:
+        _ple_verify_rows = dl.Qwen38FlashNextDecoderLayer._ple_verify_rows
+
+        def __init__(self, ext):
+            self.layer_idx, self.ple_history, self._ple_ahead = 1, "live", "ahead"
+            self._ple_selection = SimpleNamespace(ple_sel="sel", slots=2)
+            self.ple = SimpleNamespace(forward_rows=lambda h, emb, start, n: ("injection", ext))
+
+    monkeypatch.setattr(dl, "ple_start_history", lambda *a, **k: "start")
+    monkeypatch.setattr(
+        dl, "ple_write_parts", lambda ops, a, b, live, ahead, start, keep: calls.append(("parts", a, b))
+    )
+    monkeypatch.setattr(
+        dl, "ple_write_slots", lambda ops, ext, live, ahead, start, n, keep: calls.append(("slots", ext))
+    )
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: freed.append(t))
+    slots = SimpleNamespace(n_tokens=2, steps=[SimpleNamespace(keep=None)] * 2, ple_rows={1: "emb"})
+    assert Fake(("after", "later"))._ple_verify_rows("h", slots) == "injection"
+    assert Fake("ext")._ple_verify_rows("h", slots) == "injection"
+    assert calls == [("parts", "after", "later"), ("slots", "ext")]
+    assert freed == ["after", "later", "start", "ext", "start"]

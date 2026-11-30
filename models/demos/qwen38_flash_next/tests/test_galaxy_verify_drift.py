@@ -47,6 +47,7 @@ Asserts nothing about bitwise equality (a diagnostic): it fails only when the ru
 """
 
 import os
+from collections.abc import Mapping
 
 import pytest
 import torch
@@ -284,6 +285,7 @@ def _passes(model, gen, first, width_mode, owned):
     steps = [model._decode_pass(s, owned) for s in model.verify_device_sets(vin, owned)]
     ids = torch.stack([s.ids.reshape(model.rows, -1) for s in steps], dim=1).reshape(model.rows, -1)
     vpass = VerifyPass(steps, ids, ids_device=model._verify_ids(steps))
+    vpass.ple_rows = getattr(vin, "ngram_stacked", None)  # the chip rows' stacked n-gram rows, as _verify_pass
     if vpass.ids_device is not None:
         owned.append(vpass.ids_device)
     if any(layer.attention_scan_ready for layer in model.layers if not layer.is_linear):  # P4, as _verify_pass
@@ -300,7 +302,7 @@ def _compare_inputs(log, plain, step0, rows, cols):
             return {}
         if isinstance(obj, ttnn.Tensor):
             return {prefix: obj}
-        if isinstance(obj, dict):
+        if isinstance(obj, Mapping):  # a dict, or a verify set's lazily sliced n-gram rows (model.VerifySetRows)
             out = {}
             for key, v in obj.items():
                 out.update(tensors(v, f"{prefix}.{key}"))
