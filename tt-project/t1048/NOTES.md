@@ -322,3 +322,12 @@ Job 653 ended exit 7 = the split job stopped by its own time budget before a lab
 - Sulphur told of the web-app sharpen finding, information only: note 9b0632f3ba964655 (15:49 PST).
 - The rank line "1048" is no longer in harness/bin/fasth3-blx04-ranks.json (found already gone in this run).
 - Left: nothing. The hand-off (result.json of run 3862) carries the rows not relayed before.
+
+- 15:58 PST 11-30 (run 3862): `lowres-upscale/notrun.txt` got a dated correction line (15:52 PST): its third item
+  ("the Turbo 6-forward background number of the earlier switch table: not run") is wrong as written; that check is in
+  `turbo6-sol/TURBO6.txt` line 56 (own / dense swim 0.991, 1.078, 1.028, 1.027; 0 of 4 outside; /v1 export).
+  Run 3848's outside-folder record (`state/runs/3848/outside.json`, 73 entries, high=false): 24 writes, all under
+  `/home/smarton/fasth3/private/fine-noise/`, `/home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches`
+  or `/tmp` (t1048-spec, websol_patch, websol_idx_1048.py), plus three scan artifacts that are not files (`//`, `/==`,
+  `/home/smarton/chat-run/tn/%s.png`: the last is an `Image.open` read pattern inside inline Python). None of the 38
+  scripts of this task names `chat-run/tn`. The hand-off is in `state/runs/3862/result.json`.
