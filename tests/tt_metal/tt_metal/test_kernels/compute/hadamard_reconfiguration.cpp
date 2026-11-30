@@ -4,14 +4,18 @@
 #include <cstdint>
 
 #include "api/compute/eltwise_unary/fill.h"
-#include "api/compute/experimental/hadamard.h"
+#include "api/compute/experimental/2_0/hadamard.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
+#include "tests/tt_metal/tt_metal/test_kernels/compute/cb_operand_helpers.h"
 
 void kernel_main() {
     constexpr std::uint32_t count = get_compile_time_arg_val(0);
     constexpr bool normalize = get_compile_time_arg_val(1) != 0;
     constexpr std::uint32_t input_pages = get_compile_time_arg_val(2);
+    // Pass H16 as an LLKOperand instead of a CB id.
+    constexpr bool h16_operand = get_compile_time_arg_val(3) != 0;
+    using H16 = experimental::LLKOperand<DataFormat::Float16_b, TensorShape{16, 16, 1, 1}>;
     CircularBuffer input(tt::CBIndex::c_0);
     CircularBuffer weights(tt::CBIndex::c_1);
     CircularBuffer copy_input(tt::CBIndex::c_2);
@@ -22,6 +26,11 @@ void kernel_main() {
     // The reader preloads all inputs and H16 copies before streaming c_2.
     // Keep the first H16 tile at a fixed address throughout the kernel.
     weights.wait_front(count);
+    const H16 h16(experimental::cb_read_address(tt::CBIndex::c_1));
+    if constexpr (h16_operand) {
+        // Run the full init once too; each iteration still short-inits after the copy.
+        hadamard_h128_init<normalize>(tt::CBIndex::c_0, h16, tt::CBIndex::c_16);
+    }
     for (std::uint32_t tile = 0; tile < count; ++tile) {
         copy_input.wait_front(1);
         copy_output.reserve_back(1);
@@ -50,14 +59,22 @@ void kernel_main() {
 #ifdef TRISC_PACK
         const auto saved_pack_tile_ptr = pack_sync_tile_dst_ptr;
 #endif
-        hadamard_h128_init_short<normalize>(tt::CBIndex::c_0, tt::CBIndex::c_1, tt::CBIndex::c_16);
+        if constexpr (h16_operand) {
+            hadamard_h128_init_short<normalize>(tt::CBIndex::c_0, h16, tt::CBIndex::c_16);
+        } else {
+            hadamard_h128_init_short<normalize>(tt::CBIndex::c_0, tt::CBIndex::c_1, tt::CBIndex::c_16);
+        }
 #if defined(TRISC_MATH) || defined(TRISC_PACK)
         LLK_ASSERT(ckernel::dest_offset_id == saved_dest_offset, "Hadamard short init changed the DEST section");
 #endif
 #ifdef TRISC_PACK
         LLK_ASSERT(pack_sync_tile_dst_ptr == saved_pack_tile_ptr, "Hadamard short init reset the pack tile pointer");
 #endif
-        hadamard_h128_tile<normalize>(tt::CBIndex::c_0, tt::CBIndex::c_1, 0, 0, 0);
+        if constexpr (h16_operand) {
+            hadamard_h128_tile<normalize>(tt::CBIndex::c_0, h16, 0, 0, 0);
+        } else {
+            hadamard_h128_tile<normalize>(tt::CBIndex::c_0, tt::CBIndex::c_1, 0, 0, 0);
+        }
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, tt::CBIndex::c_16);

@@ -27,6 +27,7 @@ void run_hadamard_reconfiguration(
     bool normalize,
     bool fp32_dest,
     bool full_sync,
+    bool h16_operand,
     const Tile& input_tile = Tile({16, 16}),
     std::uint32_t input_pages = 1) {
     constexpr std::uint32_t count = 3;
@@ -89,7 +90,8 @@ void run_hadamard_reconfiguration(
             .fp32_dest_acc_en = fp32_dest,
             .dst_full_sync_en = full_sync,
             .math_approx_mode = false,
-            .compile_args = {count, static_cast<std::uint32_t>(normalize), input_pages}});
+            .compile_args = {
+                count, static_cast<std::uint32_t>(normalize), input_pages, static_cast<std::uint32_t>(h16_operand)}});
 
     std::vector<bfloat16> inputs(count * input_elements);
     std::vector<bfloat16> h16(count * face_elements);
@@ -156,10 +158,14 @@ TEST_F(LLKBlackholeSingleCardFixture, HadamardShortInitPreservesDestState) {
                     if (normalize && fp32_dest) {
                         continue;  // The API explicitly rejects this combination.
                     }
-                    SCOPED_TRACE(
-                        ::testing::Message() << "fidelity=" << static_cast<int>(fidelity) << ", full_sync=" << full_sync
-                                             << ", fp32_dest=" << fp32_dest << ", normalize=" << normalize);
-                    run_hadamard_reconfiguration(*devices_.at(0), fidelity, normalize, fp32_dest, full_sync);
+                    for (const bool h16_operand : {false, true}) {
+                        SCOPED_TRACE(
+                            ::testing::Message() << "fidelity=" << static_cast<int>(fidelity)
+                                                 << ", full_sync=" << full_sync << ", fp32_dest=" << fp32_dest
+                                                 << ", normalize=" << normalize << ", h16_operand=" << h16_operand);
+                        run_hadamard_reconfiguration(
+                            *devices_.at(0), fidelity, normalize, fp32_dest, full_sync, h16_operand);
+                    }
                 }
             }
         }
@@ -173,17 +179,21 @@ TEST_F(LLKBlackholeSingleCardFixture, HadamardMultiFaceInput) {
     for (const auto& [input_tile, input_pages] : inputs) {
         for (const auto fidelity : {MathFidelity::LoFi, MathFidelity::HiFi4}) {
             for (const bool normalize : {false, true}) {
-                SCOPED_TRACE(
-                    ::testing::Message() << "input_tile=" << input_tile.get_height() << "x" << input_tile.get_width()
-                                         << ", fidelity=" << static_cast<int>(fidelity) << ", normalize=" << normalize);
-                run_hadamard_reconfiguration(
-                    *devices_.at(0),
-                    fidelity,
-                    normalize,
-                    /*fp32_dest=*/false,
-                    /*full_sync=*/false,
-                    input_tile,
-                    input_pages);
+                for (const bool h16_operand : {false, true}) {
+                    SCOPED_TRACE(
+                        ::testing::Message() << "input_tile=" << input_tile.get_height() << "x"
+                                             << input_tile.get_width() << ", fidelity=" << static_cast<int>(fidelity)
+                                             << ", normalize=" << normalize << ", h16_operand=" << h16_operand);
+                    run_hadamard_reconfiguration(
+                        *devices_.at(0),
+                        fidelity,
+                        normalize,
+                        /*fp32_dest=*/false,
+                        /*full_sync=*/false,
+                        h16_operand,
+                        input_tile,
+                        input_pages);
+                }
             }
         }
     }
