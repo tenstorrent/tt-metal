@@ -290,3 +290,19 @@ Job 653 ended exit 7 = the split job stopped by its own time budget before a lab
   fur flicker 1.5 times coarser (3-7 px band 1.84 -> 2.03, 1.51 -> 1.71), it does not remove it.
 - Left: `score1048l.py page` after `meas1048a` ends (owl and alley grain rows only), the o278 receipt, the rank line,
   result.json.
+
+### State at 15:13 PST 11-30 (run 3848): everything measured, hand-off being written
+- `meas1048a` ended 15:02 PST, rc 0: `lowres-upscale/measures.jsonl` has all 227 rows; all 24 cell notes sent.
+- Web-app sharpen and Sol add-on (CPU only, existing clips; `websol1048.py check|measure|sharp|table`,
+  `websol_idx1048.py`): rule `lowres-upscale/WEBSOL-RULE.txt` written 15:05 PST before the measure (dated additions
+  15:05, 15:07, 15:08 PST), table `lowres-upscale/websol.txt`, rows `websol-measures.jsonl`, sharpened encodes of the
+  controls' lossless frames and a page of same-frame pairs in `lowres-upscale/websol/`, crops
+  `sheets/websol-windows.png`. Finding: the web app's luma unsharp 1.0 about doubles the hedgehog fur's 1-3 px
+  flicker / amount on the same frames and encoder (Turbo 8 forwards 3.06 / 5.11 -> 5.84 / 9.78; Turbo 6 forwards
+  2.75 / 4.79 -> 5.26 / 9.15; Mystic 0.25 3.02 / 4.88 -> 5.73 / 9.43; Chili 2.06 / 3.15): 1.3-1.5 times Chili without
+  it, 2.6-2.8 times with it. Sol does not add by the rule (+0.32 / +0.14 at /v1, +0.71 / +0.37 at the web export, line
+  0.37). Shelf edge: no row of ours above Chili's; still not found. A proposal only; the sharpen is serving's setting.
+  Chili's job records name no export or sharpen setting (only resolution 768P, 9 steps, prompt_enhancement false).
+- `lowres-upscale/conclusion.txt` has the addition of 15:09 PST; `notrun.txt` too; page rebuilt 15:12 PST
+  (`LOWRES.txt` 446 lines, `index.html` 135 clips); `result:` note for the sharpen sent 15:13 PST.
+- Nothing is left to run. No device job, no detached process of this task is alive.
