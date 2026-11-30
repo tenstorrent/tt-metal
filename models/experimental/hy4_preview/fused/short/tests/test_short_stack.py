@@ -38,6 +38,7 @@ ROWS = [int(v) for v in os.environ.get("HY4_SP_ROWS", "4096,1024,2048").split(",
 MAX_SEQ = int(os.environ.get("HY4_SP_MAX_SEQ", "131072"))
 PROMPT = int(os.environ.get("HY4_SP_PROMPT", "5000"))
 DELTA = int(os.environ.get("HY4_SP_DELTA", "1400"))
+GRID = int(os.environ.get("HY4_SP_GRID", "512"))  # (the second turn's restart grid; 32 = a cut off the SP slab)
 CTX = int(os.environ.get("HY4_SP_CTX", "94208"))
 REPS = int(os.environ.get("HY4_SP_REPS", "5"))
 LAYOUT = os.environ.get("HY4_PD_PREFILL", "tp32")
@@ -196,7 +197,7 @@ def test_stack_alone(mesh_device, rows):
         # ---- the prompt: a first turn from 0, a second turn that restarts on the 512 grid below its end
         ids = prompt_ids(max(PROMPT + DELTA, CTX + 2 * pb.CHUNK))
         first = run.write(ids, 0, PROMPT)
-        restart = (PROMPT - 1) // 512 * 512  # (a finer grid never keeps the row decode would rewrite)
+        restart = (PROMPT - 1) // GRID * GRID  # (a finer grid never keeps the row decode would rewrite)
         total = PROMPT + DELTA
         second = run.write(ids, restart, total)
         bridge.lengths[0] = total
