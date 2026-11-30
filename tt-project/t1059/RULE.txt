@@ -1,0 +1,39 @@
+t1059 rule for 'has the artifact' (the fine noise of chat message 1948: fur and shelf edge flicker)
+Written 13:35 PST 2026-11-30, before any HyperFlow or LightX2V clip of this task was rendered, opened or scored.
+This file is not rewritten. Later facts go in ROW1.txt.
+
+Case: hedgehog slow-camera (case 4, wording s4), 10 s, 243 frames, 1344x768, seeds 42 and 43.
+Export the rule is read at: lossless (x264 qp 0 from the decoded frames). The /v1 export (x264 ultrafast crf 20, no
+sharpen) and x264 veryfast crf 17 without sharpen are extra rows and never decide a cell.
+
+Measures (the chat agent's tools, unchanged):
+  F / A  bandnoise.py, pixel-size band (b1, 1-3 px): flicker / amount in a fur window; also given for the whole frame
+  T      finenoise.py tex_ratio, whole frame
+Fur window: 96x96 on the animal's body fur, placed on a still of frame 100 of each clip before that clip is measured
+(each model draws its own scene, so the window is placed per clip), then not moved. Shelf-edge window: the same way, on
+the front edge of the shelf or counter; it is for the sheet, not for the rule.
+
+References, hedgehog seed 42 (from the task's spec): fur F / A Chili 2.13 / 3.27, our 10Eros-Max Mystic 8 dense
+3.62 / 5.68; T Chili 0.447, our Mystic dense 0.470 (full H3 50 steps 0.138). This task re-measures both reference clips
+first. If its fur numbers differ from these by more than 10% (another window than the chat agent's), the re-measured
+pair replaces them as F_chili and F_mystic below, and ROW1.txt says so.
+
+The line. A cell (model, arm) is called on the fur-window flicker F of seed 42 at the lossless export:
+  absent  F <= F_chili                          (at or below Chili's: note 'result: ABSENT' at once)
+  weaker  F_chili < F < (F_chili + F_mystic)/2  (2.13 < F < 2.875 with the spec's references)
+  yes     F >= (F_chili + F_mystic)/2           (has the artifact)
+Seed 43 is called the same way. Seeds in different classes: the cell takes the worse class and is marked 'seeds differ'.
+T is the second reading: T <= 0.447 (Chili's) is reported as 'tex_ratio at or below Chili's', T >= 0.470 as 'at our
+Mystic dense level'. T alone does not call a cell: it differs by 5% between Chili and ours and so hardly separates them.
+A / F ratio and the whole-frame F / A are reported beside each cell, because F grows with the amount of fine detail in
+the window (Chili F/A 0.65, our Mystic dense 0.64): a cell with low F and low A has less fine detail, not a steadier one.
+The AI look at the look.py sheets (stills, not playback) is reported apart. Where the look and the line disagree, both
+are given and the cell is marked 'unclear'.
+
+Which way a result points (fixed here too):
+  both models 'yes' in both arms               every 8-step or 4-step model from this tree has it: the tree or the
+                                               shared parts (VAE decode, sampler, export), not the 10Eros-Max recipe
+  default 'yes', dense-exact 'absent/weaker'   our optimizations (Sol attention, low-res steps, step cache, fast math)
+  both arms 'absent/weaker' for a model        that model does not have it from this tree: the 10Eros-Max recipe
+                                               (weights, shift, steps) is where to debug
+The tt-metal main row (another task, same start noise) then says tree or model.
