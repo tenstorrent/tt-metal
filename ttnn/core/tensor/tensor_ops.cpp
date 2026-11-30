@@ -607,6 +607,16 @@ Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, Layout target_la
     // differently, so keeping it would give a page size that doesn't match the spec. Building it from the spec is safe
     // because a reinterpretation leaves every shard on the same node with the same shape.
     auto new_mesh_buffer = create_view_buffer(input_tensor, new_spec, /*shards_from_spec=*/true);
+    // Row padding can make a shard larger in the new layout: a {32, 32} UINT8 tile takes 1024 bytes, but its 32-byte
+    // rows each take 64 bytes at a 64-byte DRAM alignment, so 2048. A view whose shard is larger than the source's
+    // would reach past the source's allocation in each bank.
+    const auto source_bytes_per_bank = input_tensor.device_storage().get_mesh_buffer().aligned_size_per_bank();
+    TT_FATAL(
+        new_mesh_buffer->aligned_size_per_bank() <= source_bytes_per_bank,
+        "Reinterpreting the tensor as {} would take {} bytes per bank, more than the {} its buffer holds",
+        target_layout,
+        new_mesh_buffer->aligned_size_per_bank(),
+        source_bytes_per_bank);
 
     MeshTensor reinterpreted = mesh_tensor_from_buffer_with_topology(std::move(*new_mesh_buffer), new_spec, topology);
     DeviceStorage reinterpreted_storage(input_tensor.device_storage(), std::move(reinterpreted));

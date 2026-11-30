@@ -16,7 +16,9 @@
 #include "ttnn/tensor/tensor_spec.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn_test_fixtures.hpp"
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
 
 using namespace tt::tt_metal;
@@ -95,6 +97,28 @@ TEST_F(UncheckedReinterpretLayoutDeviceTest, ShardedBufferPageSizeFollowsNewLayo
     EXPECT_EQ(
         rm_tensor.device_storage().get_mesh_buffer().address(),
         tile_tensor.device_storage().get_mesh_buffer().address());
+}
+
+// A {32, 32} UINT8 tile takes 1024 bytes. As ROW_MAJOR its 32 rows take 32 bytes each, padded to the DRAM alignment,
+// which on Blackhole (64 bytes) doubles the shard, so a ROW_MAJOR view would reach past the source's allocation.
+TEST_F(UncheckedReinterpretLayoutDeviceTest, ShardedRejectsLargerShard) {
+    MemoryConfig mem_cfg{
+        TensorMemoryLayout::HEIGHT_SHARDED,
+        BufferType::DRAM,
+        ShardSpec{NodeRangeSet(NodeRange({0, 0}, {0, 0})), {32, 32}, ShardOrientation::ROW_MAJOR}};
+    ttnn::Shape shape({1, 1, 32, 32});
+    tt::tt_metal::TensorSpec spec(shape, TensorLayout(DataType::UINT8, PageConfig(Layout::TILE), mem_cfg));
+    Tensor tile_tensor = ttnn::create_device_tensor(spec, device_);
+
+    const auto row_major_shard_bytes =
+        32 * tt::align(32u, static_cast<uint32_t>(device_->allocator()->get_alignment(BufferType::DRAM)));
+    if (row_major_shard_bytes > 32 * 32) {
+        EXPECT_THAT(
+            [&] { unchecked_reinterpret_layout(tile_tensor, Layout::ROW_MAJOR); },
+            ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("bytes per bank, more than the")));
+    } else {
+        EXPECT_NO_THROW(unchecked_reinterpret_layout(tile_tensor, Layout::ROW_MAJOR));
+    }
 }
 
 TEST_F(UncheckedReinterpretLayoutDeviceTest, AliasesTheSameDeviceAddress) {
