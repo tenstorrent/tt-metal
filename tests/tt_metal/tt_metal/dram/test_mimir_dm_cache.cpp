@@ -457,6 +457,7 @@ TEST_P(MimirCacheProbe, EightHartLaunch) {
 // The hart's read of the snoop-master config matches the host's read of the same register and the 0x6 reset default,
 // and the L2 CONFIGURATION fields give 64 B lines and a 128 KiB L2. Both registers are recorded.
 TEST_P(MimirCacheProbe, SnoopConfig) {
+    skip_unless_mimir_local_package();
     const uint32_t cce_index = GetParam();
     IDevice* device = open_device();
     const Cluster& cluster = MetalContext::instance().get_cluster();
