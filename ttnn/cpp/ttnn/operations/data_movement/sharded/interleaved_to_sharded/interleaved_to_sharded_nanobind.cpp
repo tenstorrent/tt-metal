@@ -25,9 +25,10 @@ void bind_interleaved_to_sharded(nb::module_& mod) {
         A second overload builds an L1 sharded memory configuration from a core grid: ``ttnn.interleaved_to_sharded(input_tensor, grid, shard_shape, shard_scheme, shard_orientation, output_dtype=None, *, keep_l1_aligned=False)``.
         ``grid`` is a ``ttnn.CoreRangeSet`` of the cores to use, or a ``ttnn.CoreCoord`` grid size from which one core
         per shard is taken, a row of the grid at a time for ``ROW_MAJOR`` orientation or a column at a time for
-        ``COL_MAJOR``. For ``BLOCK_SHARDED`` with a ``ttnn.CoreCoord`` grid, the grid's x size (``ROW_MAJOR``) or y size
-        (``COL_MAJOR``) must equal the number of shards across the width. ``shard_shape`` is the ``[height, width]`` of
-        each shard, ``shard_scheme`` is ``ttnn.TensorMemoryLayout.HEIGHT_SHARDED``, ``WIDTH_SHARDED`` or
+        ``COL_MAJOR``. For ``BLOCK_SHARDED`` with a ``ttnn.CoreCoord`` grid, the cores taken must form a rectangle whose
+        x size (``ROW_MAJOR``) or y size (``COL_MAJOR``) equals the number of shards across the width. A grid with that x
+        or y size gives one, and so does a wider (``ROW_MAJOR``) or taller (``COL_MAJOR``) grid when the shards form a
+        single row. ``shard_shape`` is the ``[height, width]`` of each shard, ``shard_scheme`` is ``ttnn.TensorMemoryLayout.HEIGHT_SHARDED``, ``WIDTH_SHARDED`` or
         ``BLOCK_SHARDED``, and ``shard_orientation`` is a ``ttnn.ShardOrientation``.
 
         Args:

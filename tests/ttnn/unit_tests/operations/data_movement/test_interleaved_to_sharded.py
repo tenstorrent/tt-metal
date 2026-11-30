@@ -600,6 +600,50 @@ def test_interleaved_to_sharded_docstring_output_dtype(input_dtype, output_dtype
         assert_exact(expected, ttnn.to_torch(output))
 
 
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_interleaved_to_sharded_docstring_block_sharded_core_coord_grid(layout, device, expect_error):
+    """The BLOCK_SHARDED rule for a ttnn.CoreCoord grid in the ttnn.interleaved_to_sharded docstring: the cores taken
+    must form a rectangle whose x size (ROW_MAJOR) or y size (COL_MAJOR) equals the number of shards across the width.
+    A grid with that x or y size gives one, and so does a wider (ROW_MAJOR) or taller (COL_MAJOR) grid when the shards
+    form a single row. Grids whose cores form no such rectangle raise."""
+    row_major, col_major = ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR
+
+    def shard(shape, grid_size, orientation):
+        input_tensor = ttnn.from_torch(
+            full_range_input(shape, ttnn.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=layout,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        output = ttnn.interleaved_to_sharded(
+            input_tensor, ttnn.CoreCoord(*grid_size), (32, 64), ttnn.TensorMemoryLayout.BLOCK_SHARDED, orientation
+        )
+        return input_tensor, output
+
+    # 2 shards across the width of each input, in 2 rows or in 1. (shape, grid size, orientation, last core taken)
+    for shape, grid_size, orientation, last_core in [
+        # a grid with that x or y size
+        ((1, 1, 64, 128), (2, 2), row_major, (1, 1)),
+        ((1, 1, 64, 128), (2, 4), row_major, (1, 1)),
+        ((1, 1, 64, 128), (4, 2), col_major, (1, 1)),
+        # a wider or taller grid, with the shards in a single row
+        ((1, 1, 32, 128), (4, 1), row_major, (1, 0)),
+        ((1, 1, 32, 128), (4, 4), row_major, (1, 0)),
+        ((1, 1, 32, 128), (1, 4), col_major, (0, 1)),
+        ((1, 1, 32, 128), (4, 4), col_major, (0, 1)),
+    ]:
+        input_tensor, output = shard(shape, grid_size, orientation)
+        taken = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*last_core))})
+        assert output.memory_config().shard_spec.grid == taken, (shape, grid_size, orientation)
+        assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
+
+    # 2 rows of shards: 4 cores in one row or column of a wider or taller grid, or 3 cores and then 1
+    for grid_size, orientation in [((4, 1), row_major), ((3, 2), row_major), ((1, 4), col_major), ((2, 3), col_major)]:
+        with expect_error(RuntimeError, r"Number of shards along|Shard grid must be one full rectangular grid"):
+            shard((1, 1, 64, 128), grid_size, orientation)
+
+
 def _single_core_l1(layout, shard_shape):
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
     return ttnn.MemoryConfig(
