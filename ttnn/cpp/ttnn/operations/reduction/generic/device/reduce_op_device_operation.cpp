@@ -283,6 +283,7 @@ ReduceDeviceOperation::spec_return_value_t ReduceDeviceOperation::compute_output
             output_shape[2] = 1;
             output_shape[3] = 1;
             break;
+        default: TT_THROW("Unsupported reduce dimension");
     }
 
     return build_reduce_output_tensor_spec(
