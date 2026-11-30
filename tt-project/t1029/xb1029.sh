@@ -11,12 +11,14 @@
 #     difference and PCC). Not the same: nothing from exabox is used.
 #   - only bh-glx-120-a07u08 (a CPU-only node for us, taken only while Slurm shows it idle): on a busy device node
 #     the job would queue behind another user's job while blx04 waits for the marker.
+#   - 09:45 PST 11-30 (run 3824): a07u08 is drained; xb1029b.sh sets XB_NODES, XB_PART and XB_GIVEUP for an idle node
+#     it has pre-checked and staged first (none worked on 11-30: see NOTES.md, "State at 09:55 PST").
 # After a reboot or a stop: the same command again; the state file adopts the job that runs.
 set -o pipefail
 i=3
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1029; T=$P/t1029; Y=$D/tf$i
 R=/data/smarton/fasth3/t1029; CONN=$P/harness/bin/fasth3-exabox-conn; XL="ttp lock exabox --"; CPU=$P/harness/bin/fasth3-cpu
-NODES=bh-glx-120-a07u08; PART=bh_rev_c_sp4_A2A9; MAXJOBS=5; GIVEUP=$(date -d '2026-11-30 17:30 UTC' +%s)
+NODES=${XB_NODES:-bh-glx-120-a07u08}; PART=${XB_PART:-bh_rev_c_sp4_A2A9}; MAXJOBS=5; GIVEUP=$(date -d "${XB_GIVEUP:-2026-11-30 17:30 UTC}" +%s)
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
 source $P/harness/templates/chain/chainlib.sh

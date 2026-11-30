@@ -410,3 +410,42 @@ Next wake and final wake: as written under "State at 03:55 PST", plus the shimse
   new times), which the coordinator's 06:15 PST update says was posted in chat at about 06:15 PST; receipt
   recorded in this run.
 - Next wake (`deliver4/crops.ready`) and final wake (`tf23.ready`): as under "State at 07:40 PST" above.
+
+## State at 09:55 PST 11-30 (run 3824, wake on the 09:33 PST update)
+
+- Cause of the late torch clip: the free-running decode (`ref1029.py decode`, pid 2437838) took 106 min
+  (07:51-09:37 PST) against 52 min for the same decode at 00:55 PST, and prints nothing until it ends. It was
+  working: 361 CPU-s in 30 s at 09:35 PST (12.0 CPUs, 95 threads). On cores 16-31/48-63 about 11.5 CPUs went
+  to FastH3's own daily `ttp model-bench suite` (pid 2970991, since about 03:00 PST, nice 10, pytest workers in
+  `/tmp/inject-*/venv`), 2 to our scoring at nice 19; idle 0.1 of 32. No nice-0 work of others; this shell has
+  `ulimit -e` 0 at nice 10, so nice 0 cannot be set anyway. The forwards stay at nice 10.
+- Step D ended 09:38 PST: `deliver4/` (clips, side-by-side, face crop, psnr, shimmer), copied with a README to
+  `/home/smarton/fasth3/private/dense-parity-v1t/torch-free-running-4s/`. First look by AI on stills (note
+  09:50 PST): PSNR Y 20.81 dB mean (content differs); shimmer, export: frames before export through one encode
+  (libx264 crf 18): torch reference (exact attention) 0.242, device (dense) 0.279, device own export 0.277;
+  device 15.3% above the reference (limit 15%). `shimsum1029.py` on the two shimser series: 34 / 35 spikes, 31
+  at the same frames, spacing 2/4/5 in both, series correlation 0.944. The face is broken in both clips.
+  So the clip criterion as written fails by 0.3 points on shimmer (first look; the final table is made at
+  assembly), while the look is the same in both.
+- Forward-2 check from the device's input: started 09:39 PST by `tf2now.sh` (detached job `tf2now` of run
+  3824; marker `tf2/exabox.active` = its bash pid, reference pid in `state/runs/3824/tf2now.pid`), 16 threads,
+  nice 10. 108 s a block (blocks 1-4). The driver go1029n waits at forward 2 on the marker; at `tf2/tf2.json`
+  it goes on to forward 3 itself and writes `tf23.ready`. If tf2now dies, the driver takes forward 2 over from
+  `tf2/blk_tf2.pt` (a checkpoint every 10 blocks).
+- Exabox for forward 3, tried and dropped: `xb1029b.sh` on bh-glx-110-a10u02 (bh_110a_quad9) was refused by
+  sbatch ("Unspecified error"; `--test-only` shows the partition refuses every single-node job, although
+  `fh-submit.sh --check` says "usable now" and FH_FALLBACK lists the node); bh-glx-110-a09u20 (bh_110a_sc16)
+  has 21 G free memory (the toolkit needs 64 G, the run about 91 G). No Slurm job of ours was created; only
+  `job-chk-*`/`job-stg-*` folders with a job.sh under `/data/smarton/fasth3/t1029/`.
+- Heartbeat: `hb1029.sh` (detached job `hb1029` of run 3824, log `state/runs/3824/hb1029.log`): a line every
+  9 minutes (step, CPU-s growth of the working pid, STALL when under 60 CPU-s, last block line). It ends when
+  the driver and tf2now are gone. Probe: `probe1029.sh <none|tf2>` (exit 0 on tf2.json not yet judged,
+  tf23.ready, driver gone, tf2now failed, or 90 min without a line in any of the three logs).
+- Times sent 09:48 PST (likely / conservative, PST): forward-2 check 11:15 / 12:30; forward-3 check 13:00 /
+  15:15; PARITY.txt 13:20 / 15:30 (o278 is due 16:30 PST).
+- Next wake, at `tf2/tf2.json`: judge it by the rule (video and audio: velocity PCC, rel err, x0 PCC, channel
+  mean and std). Departs: PARITY.txt at once (match: no, forward 2), with the folder's files from `deliver4/`,
+  `tf4/` and the 10 s VAE/export numbers; stop the driver's forward 3 only by its own recorded pids. Matches or
+  drifts: note the result (the tf2now script already sends the line), hand off waiting with
+  `probe1029.sh tf2`. Final wake at `tf23.ready`: judge tf3, `final1029.py assemble`, deliverables, PARITY.txt
+  last, the notes, the o278 receipt, the rank line out of `harness/bin/fasth3-blx04-ranks.json`.
