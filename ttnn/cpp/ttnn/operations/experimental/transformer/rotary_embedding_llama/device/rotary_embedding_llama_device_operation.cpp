@@ -80,6 +80,16 @@ void RotaryEmbeddingLlamaDeviceOperation::validate_on_program_cache_miss(
     // Check that cos and sin have same dims
     TT_FATAL(cos.logical_shape() == sin.logical_shape(), "Cos and Sin dims must match");
 
+    // Only the interleaved prefill factory places its work on sub_core_grids.
+    if (operation_attributes.sub_core_grids.has_value()) {
+        TT_FATAL(!operation_attributes.sub_core_grids->empty(), "sub_core_grids must not be empty");
+        TT_FATAL(!operation_attributes.is_decode_mode, "sub_core_grids is not supported in decode mode");
+        TT_FATAL(
+            cos.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
+                trans_mat.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED,
+            "sub_core_grids is not supported with HEIGHT_SHARDED cos/sin or trans_mat");
+    }
+
     if (operation_attributes.is_decode_mode) {  // Decode mode validation
         TT_FATAL(head_dim % TILE_WIDTH == 0, "Head dim must be a multiple of TILE_WIDTH in decode mode");
 
@@ -237,7 +247,8 @@ ttnn::Tensor rotary_embedding_llama(
     const ttnn::Tensor& trans_mat,
     bool is_decode_mode,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-    const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
+    const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using OperationType = ttnn::experimental::prim::RotaryEmbeddingLlamaDeviceOperation;
 
     auto arch = input_tensor.storage_type() == StorageType::DEVICE ? input_tensor.device()->arch()
@@ -253,7 +264,8 @@ ttnn::Tensor rotary_embedding_llama(
     auto operation_attributes = OperationType::operation_attributes_t{
         .is_decode_mode = is_decode_mode,
         .output_mem_config = memory_config.value_or(default_memory_config),
-        .compute_kernel_config = kernel_config_val};
+        .compute_kernel_config = kernel_config_val,
+        .sub_core_grids = sub_core_grids};
     auto tensor_args = OperationType::tensor_args_t{
         .input_tensor = input_tensor, .cos_cache = cos_cache, .sin_cache = sin_cache, .trans_mat = trans_mat};
 
