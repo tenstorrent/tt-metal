@@ -42,6 +42,7 @@ from .common import (
     to_tile,
 )
 from .decode_mhc import stream_mean
+from .prefill_mhc import PACKED_MHC, pack_streams, unpack_streams
 from .decoder_layer import DecoderLayer
 from .weights import ModelSource
 
@@ -145,6 +146,14 @@ class Stage:
 
     def run_layers(self, streams: ttnn.Tensor, states: list, info: ChunkInfo):
         new_states = []
+        if PACKED_MHC:  # token-packed TILE streams through all the stage's layers (prefill_mhc.py)
+            xp = pack_streams(self.ctx, streams, self.hc)
+            for layer, st in zip(self.layers, states):
+                out, st = layer.forward_packed(xp, st, info)
+                ttnn.deallocate(xp)
+                xp = out
+                new_states.append(st)
+            return unpack_streams(self.ctx, xp, self.hc), new_states
         for layer, st in zip(self.layers, states):
             streams, st = layer.forward(streams, st, info)
             new_states.append(st)

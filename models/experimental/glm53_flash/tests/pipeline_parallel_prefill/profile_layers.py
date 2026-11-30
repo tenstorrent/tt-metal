@@ -89,6 +89,18 @@ def main():
         return sublayer(self, streams_rm, hcon, norm, marked_body)
 
     DecoderLayer._sublayer = marked_sublayer
+    sublayer_packed = DecoderLayer._sublayer_packed
+
+    def marked_sublayer_packed(self, xp, hcon, norm, body):
+        def marked_body(h):
+            mark(ttnn.log)
+            y = body(h)
+            mark(ttnn.sin)
+            return y
+
+        return sublayer_packed(self, xp, hcon, norm, marked_body)
+
+    DecoderLayer._sublayer_packed = marked_sublayer_packed
     decode_sublayer = DecoderLayer._decode_sublayer
 
     def marked_decode_sublayer(self, packed, hcon, norm, body):

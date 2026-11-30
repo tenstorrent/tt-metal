@@ -32,6 +32,7 @@ from .decode_mhc import DecodeHyperConnection, DecodeHyperConnectionN, fn_blocks
 from .ffn import MoEEP, SwiGLUTP
 from .kda import KDA_FUSED_DECODE, KDAFusedCache, KDAFusedSpecCache, KDAPrefill
 from .mla import MLAPrefill, MLAState
+from .prefill_mhc import PACKED_MHC, PackedHyperConnection, fn_packed, pack_streams, unpack_streams
 
 
 class DecoderLayer:
@@ -60,6 +61,17 @@ class DecoderLayer:
 
         self.attn_hc = hc("attn")
         self.ffn_hc = hc("ffn")
+
+        def hc_packed(name, hcon):  # the token-packed prefill form (prefill_mhc.py), same constants
+            fn_p = load(
+                f"hc_{name}.fn_p",
+                lambda: fn_packed(src[f"hc_{name}_fn"], cfg.hc_mult, cfg.hidden_size),
+                dtype=ttnn.bfloat16,
+            )
+            return PackedHyperConnection(ctx, hcon, fn_p, cfg.hc_mult, cfg.hidden_size)
+
+        self.attn_hc_p = hc_packed("attn", self.attn_hc)
+        self.ffn_hc_p = hc_packed("ffn", self.ffn_hc)
 
         def hc_dec(name, hcon):  # the packed-stream decode form, same constants (fn is bf16 in the checkpoint)
             fn_dec = load(
@@ -96,8 +108,13 @@ class DecoderLayer:
         ttnn.deallocate(x)
         return to_rm(out, ttnn.bfloat16)
 
-    def forward(self, streams_rm: ttnn.Tensor, state, info: ChunkInfo):
-        """streams_rm bf16 RM [1, 1, T, hc * D] -> (bf16 RM [1, 1, T, hc * D], new state)."""
+    def _sublayer_packed(self, xp, hcon, norm, body):
+        h, post, comb = hcon.pre(xp)
+        h = ttnn.rms_norm(h, weight=norm, epsilon=self.eps, compute_kernel_config=self.ctx.hifi4)
+        y = body(h)
+        return hcon.post(y, xp, post, comb)
+
+    def _bodies(self, state, info: ChunkInfo):
         new_state = [None]
 
         def attn(h):
@@ -107,12 +124,31 @@ class DecoderLayer:
                 y, new_state[0] = self.attn.forward(h, state, info)
             return y
 
-        s = self._sublayer(streams_rm, self.attn_hc, self.attn_norm, attn)
         if info.n_valid == 1 and info.t == TILE:
             # a one-token chunk (an eager decode step): the decode FFN, as the traced graph runs it (row 0)
             ffn = lambda h: self.mlp.decode_forward(h, info.valid())
         else:
             ffn = lambda h: self.mlp.forward(h, info.valid())
+        return attn, ffn, new_state
+
+    def forward_packed(self, xp: ttnn.Tensor, state, info: ChunkInfo):
+        """Token-packed streams (``prefill_mhc.py``): bf16 TILE [1, 1, hc T, D] -> (same, new state)."""
+        attn, ffn, new_state = self._bodies(state, info)
+        s = self._sublayer_packed(xp, self.attn_hc_p, self.attn_norm, attn)
+        out = self._sublayer_packed(s, self.ffn_hc_p, self.ffn_norm, ffn)
+        ttnn.deallocate(s)
+        return out, new_state[0]
+
+    def forward(self, streams_rm: ttnn.Tensor, state, info: ChunkInfo):
+        """streams_rm bf16 RM [1, 1, T, hc * D] -> (bf16 RM [1, 1, T, hc * D], new state)."""
+        n = self.attn_hc.n
+        if PACKED_MHC:
+            xp = pack_streams(self.ctx, streams_rm, n)
+            out, st = self.forward_packed(xp, state, info)
+            ttnn.deallocate(xp)
+            return unpack_streams(self.ctx, out, n), st
+        attn, ffn, new_state = self._bodies(state, info)
+        s = self._sublayer(streams_rm, self.attn_hc, self.attn_norm, attn)
         s = self._sublayer(s, self.ffn_hc, self.ffn_norm, ffn)
         return s, new_state[0]
 
