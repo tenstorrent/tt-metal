@@ -7,23 +7,28 @@
 // Per block (op_design.md "Block schedule"):
 //   accumulate_moments  : [RM: tilize] -> per channel tile, elementwise fp32 DEST accumulators S += x - k and
 //                         Q += x*(x - k) over every tile row of the window, one SFPU column collapse at the end
-//                         (moments_rows, raw LLK) -> S1' = Sigma (x - k), T2 = Sigma x*(x - k) in the chan CBs
+//                         (moments_rows, raw LLK), then the fp32 shift correction Q2 = Q + (-k)*S per lane
+//                         -> S1' = Sigma (x - k), Q2 = Sigma (x - k)^2 in the chan CBs
 //   collapse            : matmul(chan row [1 x W], map [W x 1]) -> 2 local partial tiles (row 0 = group lanes)
 //   combine (root)      : finalize_raw (raw LLK): -k = (-1 tile) x [k row; zeros] into DEST 2 before the gather
-//                         wait, then (-1 tile) x gathered [R x 2] -> [-S1', -T2] in DEST 0/1, finalized in the same
-//                         DEST window (raw SFPU, -inv_n) -> [rstd, mean*rstd] (rows replicated)
+//                         wait, then (-1 tile) x gathered [R x 2] -> [-S1', -Q2] in DEST 0/1, finalized in the same
+//                         DEST window (raw SFPU, -inv_n) -> [rstd, (mean*rstd | mean'*rstd)] (stats page 1: rows
+//                         0..15 mean*rstd, rows 16..31 mean'*rstd, mean' = mean - k)
 //   expand              : two matmuls against the reader's gamma map (+ beta map), raw LLK (expand_matmul), in0
-//                         read from cb_group_stats = [rstd, mean*rstd, e] (e = 1.0, written once by the writer):
-//                         a = rstd x gmap, b' = [mean*rstd, e] x [gmap; bmap] = mean*rstd*gamma - beta, per
-//                         channel (rows replicated); no affine: the group map, transposed
-//   normalize           : per chunk y = x*a - b': DEST seeded with 0 - b' (raw LLK, one unpacker context per DEST
-//                         window), then DEST += x*a (ELWMUL, srcB a row broadcast); resident chunks first; sharded
-//                         RM packs untilized straight into the output shard (pack_untilize_dest)
+//                         read from cb_group_stats = [rstd, mean*rstd | mean'*rstd, e] (e = 1.0, written once by the
+//                         writer): a = rstd x gmap, b' = mean*rstd*gamma - beta (rows 0..15) and b'' =
+//                         mean'*rstd*gamma - beta (rows 16..31), per channel; no affine: the group map, transposed
+//   normalize           : per chunk, folded y = x*a - b': DEST seeded with 0 - b' (raw LLK, one unpacker context per
+//                         DEST window), then DEST += x*a (ELWMUL, srcB a row broadcast); or, when centred_gate
+//                         fires (|mean|*rstd > 4), centred y = (x - k)*a - b'' (centred_window); resident chunks
+//                         first; sharded RM packs untilized straight into the output shard (pack_untilize_dest)
 // Shift k (Refinement 1): one sample per group, x[image row 0, first channel of the group], identical on every
-// core of a unit, so the shifted sums combine with no correction. With mean' = S1'/n and T2 = Sigma x*(x - k),
-//   var = T2/n - mean'*(mean' + k) = E[(x - k)^2] - mean'^2,
-// whose cancellation scales with |k|*|mean - k| ~ |mean|*std instead of mean^2 (the one-pass E[x^2] - mean^2
-// it replaces), and the 19-bit srcA/srcB truncation hits moments of that reduced size.
+// core of a unit, so the shifted sums combine with no correction. Refinement 13: with mean' = S1'/n and
+// Q2 = Sigma (x - k)^2 (fp32, per lane, before any tf32 truncation),
+//   var = Q2/n - mean'^2,
+// whose operands carry no |k| factor (the Refinement 1 form T2/n - mean'*(mean' + k), T2 = Sigma x*(x - k), lost
+// 2^-11 * |k| * |mean - k| to the tf32 collapse; see changelog Refinement 13). The pilot (-k rows, cb_pilot_rows) is
+// held through pass 2 for the centred normalize.
 // Every helper keeps its default INPUT_AND_OUTPUT data-format reconfig; the one boot is the matmul
 // contract compute_kernel_hw_startup<SrcOrder::Reverse>.
 
@@ -80,7 +85,7 @@ constexpr uint32_t cb_local_partials = 15;
 constexpr uint32_t cb_gathered_partials = 16;
 constexpr uint32_t cb_stats_out = 19;
 constexpr uint32_t cb_group_stats = 20;
-constexpr uint32_t cb_pilot_rows = 22;   // -k per channel (row 0), held for pass 1
+constexpr uint32_t cb_pilot_rows = 22;   // -k per channel (row 0), held through pass 2 (centred normalize)
 constexpr uint32_t cb_group_shift = 24;  // root: k per group lane in row 0, rows 1..31 zero (finalize_raw)
 // Sharded RM (Refinement 3, alias group F): partial / image-mixed tile rows staged k-filled by the reader (tilized
 // in pass 1), and their normalized rows (untilized in pass 2, copied back to the output shard by the writer).
@@ -227,7 +232,8 @@ ALWI void skip_chunk(uint32_t cb) {
 //   Q  += x * d           ELWMUL (native DEST accumulate on WH/BH) at the user's fidelity. srcA = x, the same
 //                         unpacked bank. srcB = d, moved DEST -> srcB (MOVD2B, fp32 -> bf16-style srcB), exactly
 //                         the baseline chain's x*(x - k) product.
-// S ends at S1' = Sigma (x - k) and Q at T2 = Sigma x*(x - k), the moments the finalize already consumes.
+// S ends at S1' = Sigma (x - k) and Q at T2 = Sigma x*(x - k); the last window's finish step turns Q into
+// Q2 = T2 + (-k)*S1' = Sigma (x - k)^2 (Refinement 13, shift_correct_vector), the moment the finalize consumes.
 //
 // One unpack per x tile feeds all three ops. The unpacker moves the WHOLE x tile into one srcA bank (faces 0..3 ->
 // rows 0..63) and pilot faces 0 / 1 into one srcB bank (-k cols 0..15 in row 0, cols 16..31 in row 16). It uses one
@@ -262,7 +268,7 @@ ALWI void skip_chunk(uint32_t cb) {
 // copy.
 constexpr uint32_t S_DST = 0;
 constexpr uint32_t Q_DST = 1;
-// Refinement 13: slot 3 holds the shift capture (x + (-k), x - (-k)) of the last window's first tile.
+// Refinement 13: slot 3 (K) holds -k per column lane: the pilot row broadcast by MOVB2D in the last window.
 static_assert(DEST_AUTO_LIMIT >= 4, "moments window needs 4 fp32 DEST tiles (S, Q, scratch D, shift capture K)");
 // DEST rows relative to slot S_DST (fp32: 64 rows per tile slot), used as instruction DstRow immediates.
 constexpr uint32_t MOM_S_ROW = S_DST * 64;
@@ -322,21 +328,16 @@ inline void moments_math_program() {
     tmp.program();
 }
 
-// capture (Refinement 13, once per channel tile of the last window): while srcB still holds the pilot row, write
-// x + (-k) and x - (-k) for rows 0..7 of x faces 0 / 1 into slot K (faces 0 / 1 and 2 / 3 respectively). Both sums
-// of two bf16-exact operands are exact in fp32 DEST, so the finish step recovers -k = ((x - k) - (x + k)) / 2 per
-// lane exactly, in the lane layout of the column sums (the pilot itself never reaches DEST).
+// capture (Refinement 13, once per channel tile of the last window): while srcB still holds the pilot, MOVB2D
+// broadcasts its row 0 (-k, cols 0..15) and row 16 (-k, cols 16..31) into 8 rows each of slot K (faces 0 / 1 lane
+// layout of the column sums). A move of a bf16 value is exact and independent of x. The slot is zero on entry (the
+// packer clears each DEST half after packing), as MOVB2D's DEST_NORM write of the high 16 bits requires.
 inline void moments_math_tile(const bool capture) {
     lltt::replay(0, 16);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_AB);  // srcA ended at row 64
     if (capture) {
-        TTI_ELWADD(p_elwise::CLR_NONE, 0, p_elwise::SRCB_BCAST_ROW, AM_MOM_NONE, MOM_K_ROW + 0);
-        TTI_ELWSUB(p_elwise::CLR_NONE, 0, p_elwise::SRCB_BCAST_ROW, AM_MOM_NONE, MOM_K_ROW + 32);
-        TTI_INCRWC(0, 0, 8, 8);
-        TTI_INCRWC(0, 0, 8, 8);  // srcA row 16 (x face 1), srcB row 16 (pilot face 1)
-        TTI_ELWADD(p_elwise::CLR_NONE, 0, p_elwise::SRCB_BCAST_ROW, AM_MOM_NONE, MOM_K_ROW + 16);
-        TTI_ELWSUB(p_elwise::CLR_NONE, 0, p_elwise::SRCB_BCAST_ROW, AM_MOM_NONE, MOM_K_ROW + 48);
-        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_AB);
+        TTI_MOVB2D(p_mov::DEST_NORM, 0, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 0);
+        TTI_MOVB2D(p_mov::DEST_NORM, 16, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 16);
     }
     // D must be in DEST before the moves read it (the stock dest-reuse path stalls the same way; once per tile).
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH);
@@ -419,7 +420,7 @@ sfpi_inline void col_mask_vector(const int base, const int vc) {
 template <int F, int PAR>
 sfpi_inline void shift_correct_vector() {
     constexpr int i = 8 * F + PAR;
-    const sfpi::vFloat nk = (sfpi::vFloat(sfpi::dst_reg[96 + i]) - sfpi::vFloat(sfpi::dst_reg[96 + 16 + i])) * 0.5f;
+    const sfpi::vFloat nk = sfpi::dst_reg[96 + i];
     sfpi::dst_reg[32 + i] = sfpi::vFloat(sfpi::dst_reg[32 + i]) + nk * sfpi::vFloat(sfpi::dst_reg[i]);
 }
 // The end of the last window: shift correction (when the window captured -k), then the COL_MASK lane mask (which
@@ -663,8 +664,8 @@ NOINLINE_BLOCK_OP void centred_window(uint32_t x_cb, uint32_t cnt, uint32_t xi0,
 // The gate: centred when any group lane of the stats page (mean * rstd, row 0 of faces 0 / 1, Float32) has
 // |mean| * rstd above CENTRE_MR. The unpacker reads the waited page and hands the flag to the math thread (the
 // cb_api read_tile_value pattern; the packer gets it too, so all three threads take the same branches). Below the
-// gate the folded form's
-// ~2^-11 * |mean| / std term stays under the bf16 output rounding; above it the centred form wins.
+// gate the folded form's ~2^-11 * |mean| / std term stays under the bf16 output rounding; above it the centred
+// form wins.
 constexpr uint32_t CENTRE_MR_BITS = 0x40800000u;  // 4.0f
 ALWI bool centred_gate(uint32_t page) {
     uint32_t flag = 0;
@@ -926,7 +927,7 @@ constexpr uint32_t E_IDX = 2 * NU;             // e's page
 // itself after its input waits, so nothing can be staged in the DEST window ahead of the gathered partials; the k
 // tile had to be a fully replicated UnpackToDestFp32 copy issued after the matmul. Here the matmul init and the k
 // product (-1 tile x [k row; zero rows] = -k on every row, exact: k is a bf16 value) run before the gather wait, and
-// the sum uses the resident -1 tile as in0 (no ones tiles), so -S1' / -T2 / -k feed the finalize with -inv_n.
+// the sum uses the resident -1 tile as in0 (no ones tiles), so -S1' / -Q2 / -k feed the finalize with -inv_n.
 // One finalize per image of the unit (n_img): its R gathered pairs (image i at pair offset R*i) -> [rstd, mean*rstd]
 // in cb_stats_out (2 pages per image, image order).
 ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
