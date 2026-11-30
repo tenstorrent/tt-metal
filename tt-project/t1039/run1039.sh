@@ -28,6 +28,8 @@ case $LABEL in
   mystic|mysticsol) FILE=v1tm025 ;;
   *) die "label $LABEL: v1t, v1tsol, v1tdefault, mystic or mysticsol" ;;
 esac
+# a label switched off after a result made it moot: `touch skip-<label>` beside this script (the chain then ends there)
+[ ! -e "$D/skip-$LABEL" ] || die "label $LABEL is switched off ($D/skip-$LABEL): $(head -1 "$D/skip-$LABEL")"
 T0=$(date +%s); END=$((T0 + BUDGET))
 want=$(cat $W/COMMIT 2>/dev/null)
 [ -n "$want" ] && [ "${want:0:${#SHA}}" = "$SHA" ] || die "no tree copy of $SHA at $W"

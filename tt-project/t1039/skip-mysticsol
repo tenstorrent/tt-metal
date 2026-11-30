@@ -1,0 +1,1 @@
+03:04 PST 11-30: the v1t 8-forward rule missed (not better: floor25), so no dense LCM cell of this label can land yet; remove this file and relaunch the chain for the label if a dense cell passes
