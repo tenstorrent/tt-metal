@@ -133,7 +133,8 @@ void validate_weight_pages(const UnifiedRoutedExpertFfnParams& op, const Unified
             tile_bytes,
             dram_align);
         // A column stays in one DRAM bank (tile k at byte_offset + k * k_stride), so it must fit in one bank's share
-        // of the source, not in the whole buffer.
+        // of the source, not in the whole buffer. This bounds the stride only: the table's byte offsets live on
+        // device, so the kernels ASSERT (watcher builds only) that every table read ends inside this per-bank size.
         TT_FATAL(
             static_cast<uint64_t>(k_tiles - 1) * k_stride + tile_bytes <= src.buffer()->aligned_size_per_bank(),
             "{}: one column spans {} B ({} tiles at a {} B stride), more than the source's allocation per DRAM bank "

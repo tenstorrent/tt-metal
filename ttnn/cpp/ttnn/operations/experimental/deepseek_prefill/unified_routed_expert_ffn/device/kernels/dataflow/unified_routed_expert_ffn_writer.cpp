@@ -202,7 +202,10 @@ void kernel_main() {
     constexpr uint32_t gu_k_stride = get_compile_time_arg_val(pages_ct_offset + 0);
     constexpr uint32_t d_k_stride = get_compile_time_arg_val(pages_ct_offset + 1);
     constexpr uint32_t cb_weight_pages = get_compile_time_arg_val(pages_ct_offset + 2);
-    constexpr auto pages_args = TensorAccessorArgs<pages_ct_offset + 3>();
+    // Each source's allocation per bank: the watcher-only bound on every table read (WeightTable::bank_bytes).
+    constexpr uint32_t gu_bank_bytes = get_compile_time_arg_val(pages_ct_offset + 3);
+    constexpr uint32_t d_bank_bytes = get_compile_time_arg_val(pages_ct_offset + 4);
+    constexpr auto pages_args = TensorAccessorArgs<pages_ct_offset + 5>();
     const auto gu_src_acc = TensorAccessor(up_args, get_common_arg_val<uint32_t>(COMMON_PAGES + 0));
     const auto d_src_acc = TensorAccessor(down_args, get_common_arg_val<uint32_t>(COMMON_PAGES + 1));
     const auto pages_acc = TensorAccessor(pages_args, get_common_arg_val<uint32_t>(COMMON_PAGES + 2));
@@ -321,7 +324,7 @@ void kernel_main() {
             noc_up.async_read_barrier();
         }
         const auto up_acc = unified_routed_expert_ffn::make_weight_table(
-            gu_src_acc, pages_l1 + N_gate_tiles_full * kEntryBytes, gu_k_stride);
+            gu_src_acc, pages_l1 + N_gate_tiles_full * kEntryBytes, gu_k_stride, gu_bank_bytes);
 #else
         const auto up_acc =
             TensorAccessor(up_args, get_common_arg_val<uint32_t>(COMMON_UP + local_expert_id), up_tile_bytes);
@@ -458,7 +461,7 @@ void kernel_main() {
                 if (is_up_sender) {
 #ifdef WEIGHT_PAGES
                     const auto down_acc = unified_routed_expert_ffn::make_weight_table(
-                        d_src_acc, pages_l1 + 2 * N_gate_tiles_full * kEntryBytes, d_k_stride);
+                        d_src_acc, pages_l1 + 2 * N_gate_tiles_full * kEntryBytes, d_k_stride, d_bank_bytes);
 #else
                     const auto down_acc = TensorAccessor(
                         down_args, get_common_arg_val<uint32_t>(COMMON_DOWN + local_expert_id), down_tile_bytes);
