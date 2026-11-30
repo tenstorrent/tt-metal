@@ -1062,7 +1062,7 @@
 # handoff over D2D. Plus the synthetic gates' beta range on GLM-5.3 activations, which reads the GLM-5.3 golden
 # trace on Weka (read only; under CI it fails without it). Its host tests run in the LB leg of ops_unit_tests.yaml, and the
 # SC4 perf leg is the GLM-5.4 entry of the disaggregated prefill section.
-# Measured on bh-glx-120-b06u02 at this leg's environment (CI=true, torus_xy profile), one pytest process, warm JIT:
+# Measured on one BH Galaxy at this leg's environment (CI=true, torus_xy profile), one pytest process, warm JIT:
 # 21 items in 1531 s (25.5 min; free-running stack 7.2 with its two CPU reference stacks, stage 4.3, loop 4.7, two-bank
 # 7.6, damp gate + handoff + output checks 1.2 min of it). The 40 min bound covers a cold JIT; it is the shield team's
 # first bh_sc1 leg (120 min budget, none used before).

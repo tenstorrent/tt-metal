@@ -11,7 +11,7 @@ activation.
   complete-mesh mode, whose row-major chip order is the ``sp * tp`` linearization G1 wrote with. The copy is bit-exact
   by construction and the payload is the stored rows, not the 640-row TP-replicated fields the write consumed (~4x).
   On the wire the rows travel packed, ``KVPE_ROWS_PER_PAGE`` consecutive rows per D2D page: the D2D relay's cost
-  follows its page count, and one cache row is a small page (q171.3.20: the whole 5120-token handoff 9.89 -> 5.78 ms
+  follows its page count, and one cache row is a small page (the whole 5120-token handoff 9.89 -> 5.78 ms
   on a 4-cable relay proxy). Packing is a row-major regrouping (same bytes, same order), undone before the write.
 * Top-k sets (Q2.2). The indices of every full indexer layer of the loop, one segment per set; pass-2 layer ``L``
   reuses the set of pass-1 layer ``L``'s reuse group, so G2 runs no indexer.
@@ -27,7 +27,7 @@ from typing import Sequence
 import ttnn
 from models.demos.common.prefill.runners.runner_utils import axis_mapper_config, indexer_indices_global_spec
 
-# Cache rows per D2D page of the KVPE segment (q171.3.20): the smallest packing at the measured plateau (16, 32 and
+# Cache rows per D2D page of the KVPE segment: the smallest packing at the measured plateau (16, 32 and
 # 160 rows per page moved the handoff equally fast); it divides a chip's rows per layer.
 KVPE_ROWS_PER_PAGE = 16
 
