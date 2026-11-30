@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import ast
 import pandas as pd
 import os
 import re
@@ -22,7 +23,7 @@ def perf_report(file_path):
         keys_to_remove = ["receiver_device_id", "ring_index", "sender_device_id"]
 
         try:
-            attributes_dict = eval(attributes)
+            attributes_dict = ast.literal_eval(attributes)
 
             attributes_dict["topology"] = attributes_dict.get("topology", "").split("::")[-1]
 
@@ -47,7 +48,7 @@ def perf_report(file_path):
         attributes = attributes.replace(";", ",")
 
         try:
-            attr_dict = eval(attributes)
+            attr_dict = ast.literal_eval(attributes)
             return attr_dict
         except Exception as e:
             print(f"Error processing attributes: {e}")
