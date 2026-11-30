@@ -753,6 +753,8 @@ def test_l1_interleaved_everything(device):
     ids=["bfp8_inputs", "bfp8_weights_only", "bfp8_out"],
 )
 def test_bfp8(device, in0_dtype, in1_dtype, out_dtype, rtol):
+    if _on_quasar(device):
+        pytest.skip("Quasar has no Bfp8_b format")
     M, K, N = 4 * TILE, 8 * TILE, 4 * TILE
     torch.manual_seed(9)
     a, b = _randn(1, 1, M, K), _randn(1, 1, K, N)
@@ -931,6 +933,8 @@ def test_bias_with_fp32_dest_acc_is_added_separately(device):
 
 
 def test_fused_bias_bfp8(device):
+    if _on_quasar(device):
+        pytest.skip("Quasar has no Bfp8_b format")
     M, K, N = 2 * TILE, 2 * TILE, 4 * TILE
     torch.manual_seed(7)
     a, b, bias = _randn(1, 1, M, K), _randn(1, 1, K, N), _bias_row(N)
@@ -1657,10 +1661,6 @@ def test_auto_config_block_sharded_caps_per_core_to_output(
     The auto-config used to start per_core_M/N at 16 tiles and never cap them to the output, so a 13x13 tile output
     came back with a 512x512 shard.
     """
-    if fp32_dest_acc_en and _on_quasar(device):
-        # On Quasar the auto-config takes the unified matmul, whose fp32 partials unpack to Dest; without a Dest
-        # section hand-off its matmul section deadlocks once the SrcA/SrcB run outgrows the source banks.
-        pytest.skip("#62102: unified matmul with fp32 accumulation hangs on Quasar")
     torch.manual_seed(0)
     a, b = _randn(*a_shape), _randn(*b_shape)
     a_t = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
