@@ -44,7 +44,9 @@ FRACS, CW, CH, W, H = (0.62, 0.75, 0.87, 0.97), 672, 576, 1344, 768
 FONT = ImageFont.load_default(size=22)
 DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 # pair name -> (x0, y0) where the default window (672, 192) misses the can; filled from the overview, both arms alike
-WIN: dict[str, tuple[int, int]] = {}
+WIN: dict[str, tuple[int, int]] = {
+    "t2va-mystic-t2v-10s-8_s4261": (672, 96),  # the can's rim is above y 192 at frame 235 in both arms
+}
 SKIP: set[str] = set()  # pairs whose clips show no can, or whose can fits no one window in both arms
 
 
