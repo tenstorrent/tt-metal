@@ -1,0 +1,72 @@
+RECIPE TABLE (every item compared; S = same, D = different)
+Sources. Ours: tt-metal ltx-rt 044720054576, models/tt_dit/pipelines/minimax_h3/ (file:line below). ComfyUI: commit
+77a66bf383752e8de414fded865bbe72d27e7e7f (https://github.com/comfyanonymous/ComfyUI/tree/77a66bf383752e8de414fded865bbe72d27e7e7f),
+read as data, none of it run. Card workflow: H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json and ..._Ref_advanced_v1b.json from
+the 10Eros-Max model card. HyperFlow: hyperflow_minimax_h3.py in our tree and the file's own metadata. Chili: its job
+records and clips (read only): config.resolution 768P, aspect_ratio 16:9, metrics.steps 9, chili_nfe 8, 1344x768 x 243
+frames at 24 fps; fields not named here are not in the records.
+
+WEIGHTS
+ 1 Model file. Ours: v1t.safetensors (10Eros-Max v1.0 8stepTurbo, BF16), converted by convert_comfy_minimax_h3.py.
+   ComfyUI: the same file, loaded as is. Card workflow: a quantised build of it (..._activation_learned_HQ). Chili: the
+   file is not in the record. S for the file against ComfyUI; the workflow's quantised build is D: no arm, a quantised
+   file cannot be less noisy for a reason we could copy, and ours is the original.
+ 2 Key map: qkv split; fc1 halves swapped to fit our [up, gate] op against ComfyUI's silu(first half) x second half
+   (comfy/ops.py:1039-1041). S.
+ 3 RoPE frequencies. Ours: formula 1/10000^(k/16) in fp32 (packing.py:372-378); the converter drops the file's key
+   (convert_comfy_minimax_h3.py:45). ComfyUI: loads the file's 16 values rope.inv_freq (comfy/ldm/minimax/model.py:540,
+   :561), BF16-rounded, up to 0.37% off the formula (index 6: 0.0317383 against 0.0316228); the cos/sin tables of a 10 s
+   1344x768 clip differ by up to 0.119 (measured in blx04 job 743). HyperFlow in our tree: formula, as ours. Task 1029's fp32 torch reference
+   (official diffusers code): formula too (transformer_minimax_h3.py:82-88, a non-persistent buffer), so its parity
+   verdict did not clear this. D -> arm ropefile.
+ 4 RoPE positions (sqrt-area normalised; the only thing that depends on size or token count):
+   comfy/ldm/minimax/model.py:77-130 against packing.py:232-349. S.
+ 5 adaln_basis, adaln_mean: unused by ComfyUI and by us. Curve AdaLN (1025-point lerp, no SiLU, tags video 0 / text 1 /
+   audio 2). Norm eps 1e-5, t = 1 - sigma, output sign, patchify order, one output head. S.
+ 6 Precision inside the DiT. Ours: latent, patch projections, output heads and final modulation in BF16; ComfyUI: fp32
+   there. D: no switch of its own; no arm: task 1029 matched the device against fp32 torch on exactly this (row 3 of
+   the bug hunt, /home/smarton/fasth3/private/fine-noise/row3-torch-vs-device/ROW3.txt).
+ 7 MINIMAX_H3_FOLD_NORM_WEIGHT (norm weights folded at load). Ours only. D: no arm: a load-time rewrite inside the same
+   device-against-torch match (task 1029).
+ 8 Text encoder: raw prompt, no template, last of 50 layers, no final norm, no pad tokens to the DiT. S. Precision:
+   ours the BF16 original; the card workflow a 4/6-bit build (qwen3vl_32b_..._w4w6int8). D: no arm (ours is the
+   original; task 1029 covers its device precision).
+ 9 VAE: latent mean and std (24 + 24 numbers equal in fp32: comfy/ldm/minimax/vae.py:25-41 against vae/config.json),
+   7-latent chunks, 5-frame cross-fade, 256 px tiles, no decode noise. S. Tile-corner blend order and the uint8
+   cross-fade differ by at most 1 level of 255. D: no arm: one level is under the measure's floor. Card workflow: an
+   int8 VAE build; ours the original.
+10 Mystic 0.25 LoRA merge: fp32 merge, strength 0.25, rank 16, no alpha tensors so scale = strength (the rule of
+   comfy/weight_adapter/lora.py:47), all 202 pairs fused; task 1049 rebuilt the served file byte for byte. S.
+
+SAMPLER
+11 Shift: 12 video, 3 audio, a constant at every size and token count (comfy/supported_models.py:992-995,
+   comfy/model_base.py:156-158, comfy/model_sampling.py:294-316 and 338-357; workflow node MiniMaxH3SigmaShift [12, 3],
+   comfy_extras/nodes_minimax_h3.py:412-452). Ours 12 / 3 (scheduler.py:27-34). HyperFlow 12 / 3. S.
+12 Sigma list, 8 forwards (9 points). ComfyUI `simple`: 1, 0.9882, 0.9730, 0.9524, 0.9231, 0.8780, 0.8000, 0.6316, 0.
+   Ours (scheduler.py:67-97): the same to 5 digits; audio list the same. Chili: steps 9 / nfe 8 fits this grid.
+   HyperFlow (grid stored in its file, hyperflow_minimax_h3.py:30-40, 138-143): 1, 0.9939, 0.9843, 0.9661, 0.9231,
+   0.8349, 0.6969, 0.4688, 0 (last forward from 0.469 against 0.632). S against ComfyUI; D against HyperFlow -> arm
+   hfsig (10Eros-Max under HyperFlow's list). The reverse arm (HyperFlow under 10Eros-Max's list): see ARMS.
+13 Forwards: 8 in one pass. Card text: 8; Chili: 8. S. Task 1048 row 4: 12, 16 and 24 forwards do not lower it.
+14 Sampler. Ours: Euler (the card text for the Turbo file says Euler / simple). Card workflow: lcm / simple
+   (KSamplerSelect). D -> no new arm: already measured, LCM exact dense fur 3.93 / 5.95 against Euler exact dense
+   3.70 / 5.57 and Chili 2.13 / 3.27 (chat message 1953, the chat agent's bandnoise in the fur window), so LCM does not
+   lower it. Our LCM step is ComfyUI's: clean = x + sigma * v, re-noised to the next sigma with fresh unit noise from a
+   generator seeded seed + 1 (scheduler.py:166-185 against comfy/k_diffusion/sampling.py:78-88 and :1083); no
+   difference to cite.
+15 Guidance: none on both sides (BasicGuider in the workflow; ours one forward per step, no unconditional branch). S.
+16 Start noise: N(0,1) fp32 from manual_seed(seed), video then audio. S in form; Chili's generator is not recorded, so
+   Chili's clips are other draws of the same prompt and seed number.
+17 Attention. These rows: dense in all 8 forwards, exact math. Card workflow: BlockSparseAttention on (sla, 13, 0.2).
+   D: no arm here: this task's arms are dense by order (the user: 'the dense already looks horrible'), and sparse
+   attention approximates dense.
+18 Render size. Ours: one pass at 1344x768 (1.03 MP). Card workflow: first pass at 0.3 MP (card text: 0.4-0.6 MP), a
+   learned latent upscale, a second pass of 3 forwards (lcm, linear_quadratic, denoise 0.3), RTX Video Super
+   Resolution 1.3x, grain 0.005, CRF 18. Chili: 1344x768 output, one pass of 8 forwards, render size not recorded.
+   D: arms already run: task 1048 (896x512 then Lanczos: fur 2.08 / 3.72 against 3.06 / 5.11 for the 1344x768
+   control and 2.06 / 3.15 for Chili, crf 17 export, mean of seeds) and task 1037 (the card's two-pass).
+19 Length and rate: 243 frames, 24 fps, sizes rounded to 32. S.
+20 Export. Measures here: x264 qp 0 of the raw frames. Serving: /v1 = x264 ultrafast crf 20, no sharpen; web app =
+   veryfast crf 17 with luma unsharp 1.0, which about doubles the fur's pixel-size flicker (3.06 / 5.11 -> 5.84 / 9.78).
+   Chili's clips: crf 17, veryfast-like, no B-frames (x264 header); sharpen unknown. Card workflow: CRF 18 after grain.
+   D: not an arm of the model: every row of ours is compared at one export, without sharpen.
