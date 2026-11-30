@@ -47,11 +47,11 @@ namespace ttml::metal::ops::swiglu_packed_bw::device {
 
 namespace {
 
-// The packed tensor's blocks over the device's compute grid. create_descriptor() and override_runtime_arguments() walk
-// the same cores from it.
-WorkSplit make_work_split(const ttnn::Tensor& packed) {
+// The packed tensor's blocks over compute_grid. create_descriptor() and override_runtime_arguments() walk the same
+// cores from it.
+WorkSplit make_work_split(const ttnn::Tensor& packed, const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     return compute_work_split(
-        packed.device()->compute_with_storage_grid_size(),
+        compute_grid(*packed.device(), sub_core_grids),
         swiglu_packed::block_geometry(packed.padded_shape()).total_blocks);
 }
 
@@ -71,11 +71,11 @@ tt::tt_metal::ProgramDescriptor SwigluPackedBwProgramFactory::create_descriptor(
     const auto geometry = swiglu_packed::block_geometry(packed.padded_shape());
     const uint32_t Wt = geometry.Wt;
     const uint32_t block_size = geometry.block_size;
-    const auto grid_size = device->compute_with_storage_grid_size();
+    const auto grid_size = compute_grid(*device, args.sub_core_grids);
 
     const auto [num_cores, all_cores, core_group_1, core_group_2, num_blocks_g1, num_blocks_g2] =
         tt::tt_metal::split_work_to_cores(grid_size, geometry.total_blocks);
-    const WorkSplit split = make_work_split(packed);
+    const WorkSplit split = make_work_split(packed, args.sub_core_grids);
 
     const uint32_t twice_block = 2U * block_size;
     program.cbs.push_back(make_cb_descriptor(all_cores, kGateCbIndex, data_format, tile_size_bytes, twice_block));
@@ -113,7 +113,7 @@ tt::tt_metal::ProgramDescriptor SwigluPackedBwProgramFactory::create_descriptor(
     }
 
     // Slots as named at the top of the file; override_runtime_arguments() rewrites the addresses on every cache hit.
-    // num_blocks/start_block follow from the hashed packed shape.
+    // num_blocks/start_block follow from the hashed packed shape and sub_core_grids.
     auto& reader = program.kernels[kReaderKernelIdx];
     auto& writer = program.kernels[kWriterKernelIdx];
     for_each_core_with_work(split, [&](const CoreWork& work) {
@@ -127,11 +127,11 @@ tt::tt_metal::ProgramDescriptor SwigluPackedBwProgramFactory::create_descriptor(
 
 void SwigluPackedBwProgramFactory::override_runtime_arguments(
     tt::tt_metal::Program& program,
-    const operation_attributes_t& /*operation_attributes*/,
+    const operation_attributes_t& args,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    const WorkSplit split = make_work_split(tensor_args.packed);
+    const WorkSplit split = make_work_split(tensor_args.packed, args.sub_core_grids);
 
     const uint32_t packed_addr = tensor_args.packed.mesh_buffer().address();
     const uint32_t dh_addr = tensor_args.dL_dh.mesh_buffer().address();

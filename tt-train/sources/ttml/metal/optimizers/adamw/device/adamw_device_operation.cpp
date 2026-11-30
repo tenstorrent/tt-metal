@@ -141,7 +141,8 @@ ttml::metal::optimizers::adamw::device::AdamWDeviceOperation::tensor_return_valu
     float weight_decay,
     bool amsgrad,
     ttml::metal::StochasticRounding stochastic_rounding,
-    std::optional<uint32_t> stochastic_rounding_seed) {
+    std::optional<uint32_t> stochastic_rounding_seed,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using OperationType = ttml::metal::optimizers::adamw::device::AdamWDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -155,6 +156,7 @@ ttml::metal::optimizers::adamw::device::AdamWDeviceOperation::tensor_return_valu
         .amsgrad = amsgrad,
         .stochastic_rounding = stochastic_rounding,
         .stochastic_rounding_seed = stochastic_rounding_seed,
+        .sub_core_grids = sub_core_grids,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .param = param,

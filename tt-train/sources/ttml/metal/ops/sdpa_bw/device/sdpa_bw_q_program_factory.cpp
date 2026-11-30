@@ -235,9 +235,9 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     const uint32_t minus_one = std::bit_cast<uint32_t>(-1.0F);
     const uint32_t custom_inf = std::bit_cast<uint32_t>(tt::tt_metal::hal::get_inf());
 
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-    const uint32_t num_cores_y = compute_with_storage_grid_size.y;
-    const uint32_t num_available_cores = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
+    const auto grid_size = compute_grid(*device, args.sub_core_grids);
+    const uint32_t num_cores_y = grid_size.y;
+    const uint32_t num_available_cores = grid_size.x * grid_size.y;
 
     // -------------------------------------------------------------------------
     // Balanced Parallelism Decision
@@ -257,13 +257,13 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
 
     if (use_balanced_parallelism) {
         num_cores = std::min(num_available_cores, total_pairs);
-        all_cores = tt::tt_metal::num_cores_to_corerangeset(num_cores, compute_with_storage_grid_size, false);
+        all_cores = tt::tt_metal::num_cores_to_corerangeset(num_cores, grid_size, false);
         core_group_1 = all_cores;
 
         pair_distribution = calculate_balanced_pair_distribution(total_pairs, num_cores);
         num_rows_per_core_group_1 = pair_distribution.empty() ? 0 : pair_distribution[0].second * 2;
     } else {
-        auto work_split = tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, total_rows_to_process);
+        auto work_split = tt::tt_metal::split_work_to_cores(grid_size, total_rows_to_process);
         num_cores = std::get<0>(work_split);
         all_cores = std::get<1>(work_split);
         core_group_1 = std::get<2>(work_split);
@@ -527,7 +527,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     // 5) Assign runtime args for each core
     // -------------------------------------------------------------------------
     // On a cache hit override_runtime_arguments() rewrites the buffer addresses (the k*BufferIdx slots) on the reader
-    // and the writer. Row counts and offsets follow from the input shapes, which the program hash keys on.
+    // and the writer. Row counts and offsets follow from the input shapes and sub_core_grids, which the program hash
+    // keys on.
     if (use_balanced_parallelism) {
         assign_per_core_runtime_args_balanced(
             desc,
@@ -592,7 +593,8 @@ void SDPABackwardQProgramFactory::override_runtime_arguments(
     const q::tensor_args_t& tensor_args,
     q::tensor_return_value_t& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
-    // Only buffer addresses change: row counts follow from the input shapes, which the program hash keys on.
+    // Only buffer addresses change: row counts follow from the input shapes and sub_core_grids, which the program hash
+    // keys on.
     const auto* grad_output_buffer = tensor_args.grad_output.buffer();
     const auto* attn_output_buffer = tensor_args.attn_output.buffer();
     const auto* query_buffer = tensor_args.query.buffer();
@@ -610,7 +612,7 @@ void SDPABackwardQProgramFactory::override_runtime_arguments(
         gated_grad_output_tensor.has_value() ? gated_grad_output_tensor.value().buffer() : nullptr;
 
     const auto [qB, qNH, qS, qEmbd] = tensor_args.query.padded_shape().to_array_4D();
-    const auto grid = tensor_args.query.device()->compute_with_storage_grid_size();
+    const auto grid = compute_grid(*tensor_args.query.device(), args.sub_core_grids);
     const RowSplit row_split = choose_row_split(
         args.mask_type, qS / tt::constants::TILE_HEIGHT, qB * qNH, static_cast<uint32_t>(grid.x * grid.y));
 

@@ -127,7 +127,8 @@ ttml_swiglu_elemwise_bw(
     const ttnn::Tensor& gate,
     const ttnn::Tensor& dL_dprod,
     const std::optional<ttnn::Tensor>& preallocated_dL_dlinear1,
-    const std::optional<ttnn::Tensor>& preallocated_dL_dgate) {
+    const std::optional<ttnn::Tensor>& preallocated_dL_dgate,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using Op = ttml::metal::ops::swiglu_elemwise_bw::device::SwigluElemwiseBwDeviceOperation;
 
     const auto tensor_args = Op::tensor_args_t{
@@ -138,7 +139,8 @@ ttml_swiglu_elemwise_bw(
         .preallocated_dL_dgate = preallocated_dL_dgate,
     };
 
-    return ttnn::device_operation::launch<Op>(Op::operation_attributes_t{}, tensor_args);
+    return ttnn::device_operation::launch<Op>(
+        Op::operation_attributes_t{.sub_core_grids = sub_core_grids}, tensor_args);
 }
 
 }  // namespace ttnn::prim

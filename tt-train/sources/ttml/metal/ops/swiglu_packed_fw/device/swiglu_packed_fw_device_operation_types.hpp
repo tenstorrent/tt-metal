@@ -8,7 +8,9 @@
 
 namespace ttml::metal::ops::swiglu_packed_fw::device {
 
-struct SwigluPackedFwParams {};
+struct SwigluPackedFwParams {
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
+};
 
 // `packed` [.., R, 2*I] = [gate | up]; output h = silu(gate) * up, [.., R, I].
 struct SwigluPackedFwInputs {

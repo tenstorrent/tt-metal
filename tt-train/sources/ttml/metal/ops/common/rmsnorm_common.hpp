@@ -137,14 +137,18 @@ RowSlicePlan plan_row_slices(
     return plan;
 }
 
-// plan_row_slices over input's tile rows, keeping slices whose required_l1_bytes fit in free L1; gated rows are never
-// sliced. The plan carries the chosen split's L1, which for whole rows may not fit (they then stream).
+// plan_row_slices over input's tile rows on `grid`, keeping slices whose required_l1_bytes fit in free L1; gated rows
+// are never sliced. The plan carries the chosen split's L1, which for whole rows may not fit (they then stream).
 template <typename RequiredL1Bytes>
 RowSlicePlan make_row_slice_plan(
-    const ttnn::Tensor& input, const bool gated, const uint32_t max_row_slices, RequiredL1Bytes&& required_l1_bytes) {
+    const ttnn::Tensor& input,
+    const tt::tt_metal::CoreCoord grid,
+    const bool gated,
+    const uint32_t max_row_slices,
+    RequiredL1Bytes&& required_l1_bytes) {
     const uint64_t l1_bytes_available = available_l1_bytes(*input.device());
     auto plan = plan_row_slices(
-        input.device()->compute_with_storage_grid_size(),
+        grid,
         num_tile_rows(input),
         input.padded_shape()[-1] / tt::constants::TILE_WIDTH,
         /* max_slices */ gated ? 1U : max_row_slices,

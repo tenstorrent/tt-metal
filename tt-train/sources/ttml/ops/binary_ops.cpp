@@ -18,6 +18,7 @@
 #include "autograd/graph_utils.hpp"
 #include "autograd/tensor.hpp"
 #include "core/compute_kernel_config.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn/operations/data_movement/reshape_on_device/reshape.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
@@ -73,7 +74,9 @@ ttnn::Tensor unbroadcast_grad(const autograd::TensorPtr& input, const ttnn::Tens
             broadcast_dims,
             /* keepdim */ true,
             /* memory_config */ std::nullopt,
-            core::ComputeKernelConfig::precise());
+            core::ComputeKernelConfig::precise(),
+            /* scalar */ 1.0F,
+            core::sub_core_grids());
     }
 
     // Restore the input's rank after reducing any genuinely expanded dimensions.
@@ -84,10 +87,38 @@ ttnn::Tensor unbroadcast_grad(const autograd::TensorPtr& input, const ttnn::Tens
     return reduced;
 }
 
+// ttnn's binary ops on this thread's ttml placement: their full overloads, every other argument at its default.
+constexpr ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> none{};
+
+ttnn::Tensor ttnn_add(const ttnn::Tensor& a, const ttnn::Tensor& b) {
+    return ttnn::add(
+        a, b, std::nullopt, std::nullopt, std::nullopt, none, none, none, std::nullopt, core::sub_core_grids());
+}
+
+ttnn::Tensor ttnn_subtract(const ttnn::Tensor& a, const ttnn::Tensor& b) {
+    return ttnn::subtract(
+        a, b, std::nullopt, std::nullopt, std::nullopt, none, none, none, std::nullopt, core::sub_core_grids());
+}
+
+template <typename Rhs>
+ttnn::Tensor ttnn_multiply(const ttnn::Tensor& a, const Rhs& b, std::optional<bool> fast_and_approximate_mode) {
+    return ttnn::multiply(
+        a,
+        b,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        none,
+        none,
+        none,
+        fast_and_approximate_mode,
+        core::sub_core_grids());
+}
+
 }  // namespace
 
 autograd::TensorPtr operator+(const autograd::TensorPtr& a, const ttnn::Tensor& b) {
-    auto out = autograd::create_tensor(ttnn::add(a->get_value(), b));
+    auto out = autograd::create_tensor(ttnn_add(a->get_value(), b));
     autograd::GradFunction grad = [a, out]() {
         if (was_broadcasted(a, out->get_grad())) {
             a->add_grad(unbroadcast_grad(a, out->get_grad()));
@@ -100,7 +131,7 @@ autograd::TensorPtr operator+(const autograd::TensorPtr& a, const ttnn::Tensor& 
 }
 
 autograd::TensorPtr operator+(const autograd::TensorPtr& a, const autograd::AutocastTensor& b) {
-    auto out = autograd::create_tensor(ttnn::add(a->get_value(), b.get_tensor()));
+    auto out = autograd::create_tensor(ttnn_add(a->get_value(), b.get_tensor()));
     autograd::GradFunction grad = [a, out]() {
         if (was_broadcasted(a, out->get_grad())) {
             a->add_grad(unbroadcast_grad(a, out->get_grad()));
@@ -115,9 +146,7 @@ autograd::TensorPtr operator+(const autograd::TensorPtr& a, const autograd::Auto
 autograd::TensorPtr operator+(const autograd::TensorPtr& a, const autograd::TensorPtr& b) {
     auto out = autograd::create_tensor();
 
-    constexpr ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> none{};
-    out->set_value(
-        ttnn::add(a->get_value(), b->get_value(), std::nullopt, std::nullopt, std::nullopt, none, none, none));
+    out->set_value(ttnn_add(a->get_value(), b->get_value()));
     autograd::GradFunction grad = [a, b, out]() {
         if (a->get_requires_grad()) {
             if (was_broadcasted(a, out->get_grad())) {
@@ -143,7 +172,7 @@ autograd::TensorPtr operator+(const autograd::TensorPtr& a, const autograd::Tens
 autograd::TensorPtr operator-(const autograd::TensorPtr& a, const autograd::TensorPtr& b) {
     auto out = autograd::create_tensor();
 
-    out->set_value(ttnn::subtract(a->get_value(), b->get_value()));
+    out->set_value(ttnn_subtract(a->get_value(), b->get_value()));
     autograd::GradFunction grad = [a, b, out]() {
         if (a->get_requires_grad()) {
             if (was_broadcasted(a, out->get_grad())) {
@@ -155,9 +184,10 @@ autograd::TensorPtr operator-(const autograd::TensorPtr& a, const autograd::Tens
 
         if (b->get_requires_grad()) {
             if (was_broadcasted(b, out->get_grad())) {
-                b->add_grad(ttnn::neg(unbroadcast_grad(b, out->get_grad())));
+                b->add_grad(ttnn::neg(
+                    unbroadcast_grad(b, out->get_grad()), std::nullopt, std::nullopt, core::sub_core_grids()));
             } else {
-                b->add_grad(ttnn::neg(out->get_grad()));
+                b->add_grad(ttnn::neg(out->get_grad(), std::nullopt, std::nullopt, core::sub_core_grids()));
             }
         }
     };
@@ -170,16 +200,10 @@ autograd::TensorPtr operator-(const autograd::TensorPtr& a, const autograd::Tens
 autograd::TensorPtr operator*(const autograd::TensorPtr& a, const autograd::TensorPtr& b) {
     auto out = autograd::create_tensor();
 
-    out->set_value(ttnn::multiply(
-        a->get_value(),
-        b->get_value(),
-        /* fast_and_approximate_mode*/ true));
+    out->set_value(ttnn_multiply(a->get_value(), b->get_value(), /* fast_and_approximate_mode*/ true));
     autograd::GradFunction grad = [a, b, out]() {
         if (a->get_requires_grad()) {
-            auto a_grad = ttnn::multiply(
-                out->get_grad(),
-                b->get_value(),
-                /* fast_and_approximate_mode*/ true);
+            auto a_grad = ttnn_multiply(out->get_grad(), b->get_value(), /* fast_and_approximate_mode*/ true);
             if (was_broadcasted(a, a_grad)) {
                 a->add_grad(unbroadcast_grad(a, a_grad));
             } else {
@@ -188,10 +212,7 @@ autograd::TensorPtr operator*(const autograd::TensorPtr& a, const autograd::Tens
         }
 
         if (b->get_requires_grad()) {
-            auto b_grad = ttnn::multiply(
-                out->get_grad(),
-                a->get_value(),
-                /* fast_and_approximate_mode*/ true);
+            auto b_grad = ttnn_multiply(out->get_grad(), a->get_value(), /* fast_and_approximate_mode*/ true);
             if (was_broadcasted(b, b_grad)) {
                 b->add_grad(unbroadcast_grad(b, b_grad));
             } else {
@@ -205,9 +226,9 @@ autograd::TensorPtr operator*(const autograd::TensorPtr& a, const autograd::Tens
 }
 
 autograd::TensorPtr operator*(const autograd::TensorPtr& a, float b) {
-    auto out = autograd::create_tensor(ttnn::multiply(a->get_value(), b));
+    auto out = autograd::create_tensor(ttnn_multiply(a->get_value(), b, /* fast_and_approximate_mode */ std::nullopt));
     autograd::GradFunction grad = [a, b, out]() {
-        auto a_grad = ttnn::multiply(out->get_grad(), b, /* fast_and_approximate_mode*/ true);
+        auto a_grad = ttnn_multiply(out->get_grad(), b, /* fast_and_approximate_mode*/ true);
 
         a->add_grad(a_grad);
     };

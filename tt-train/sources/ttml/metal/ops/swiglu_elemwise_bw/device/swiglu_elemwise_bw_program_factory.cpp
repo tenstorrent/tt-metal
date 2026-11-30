@@ -64,12 +64,12 @@ tt::tt_metal::ProgramDescriptor SwigluElemwiseBwProgramFactory::create_descripto
     const uint32_t Wt = padded_shape[-1] / tt::constants::TILE_WIDTH;
     const uint32_t total_rows = num_tile_rows(linear1);
 
-    const auto grid_size = device->compute_with_storage_grid_size();
+    const auto grid_size = compute_grid(*device, args.sub_core_grids);
     constexpr uint32_t block_size = 4U;
 
     const auto [num_cores, all_cores, core_group_1, core_group_2, num_rows_g1, num_rows_g2] =
         tt::tt_metal::split_work_to_cores(grid_size, total_rows);
-    const auto split = compute_tile_row_work_split(linear1);
+    const auto split = compute_tile_row_work_split(linear1, args.sub_core_grids);
 
     const uint32_t twice_block = 2U * block_size;
     program.cbs.push_back(make_cb_descriptor(all_cores, kLinear1CbIndex, data_format, tile_size_bytes, twice_block));
@@ -125,7 +125,7 @@ tt::tt_metal::ProgramDescriptor SwigluElemwiseBwProgramFactory::create_descripto
 
 void SwigluElemwiseBwProgramFactory::override_runtime_arguments(
     tt::tt_metal::Program& program,
-    const operation_attributes_t&,
+    const operation_attributes_t& args,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output,
     const std::optional<ttnn::MeshCoordinate>&) {
@@ -138,7 +138,7 @@ void SwigluElemwiseBwProgramFactory::override_runtime_arguments(
     const uint32_t dL_dgate_addr = output.dL_dgate.mesh_buffer().address();
 
     const auto& linear1 = tensor_args.linear1;
-    const auto split = compute_tile_row_work_split(linear1);
+    const auto split = compute_tile_row_work_split(linear1, args.sub_core_grids);
 
     auto& reader_rt = tt::tt_metal::GetRuntimeArgs(program, kReaderKernelIdx);
     auto& writer_rt = tt::tt_metal::GetRuntimeArgs(program, kWriterKernelIdx);

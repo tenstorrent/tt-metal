@@ -4,6 +4,7 @@
 
 #include "rmsnorm_bw.hpp"
 
+#include "core/sub_devices.hpp"
 #include "device/rmsnorm_bw_device_operation.hpp"
 #include "ttnn_fixed/trivial_ttnn_ops.hpp"
 
@@ -17,7 +18,17 @@ std::vector<std::optional<ttnn::Tensor>> rmsnorm_bw(
     bool compute_dgamma,
     const std::optional<ttnn::Tensor>& gate_tensor) {
     auto result = ttnn::prim::ttml_rmsnorm_bw(
-        input_tensor, gamma_tensor, rms_tensor, dL_dout_tensor, gate_tensor, compute_dgamma);
+        input_tensor,
+        gamma_tensor,
+        rms_tensor,
+        dL_dout_tensor,
+        gate_tensor,
+        compute_dgamma,
+        ttml::metal::ops::rmsnorm::kMaxRowSlices,
+        /*preallocated_da=*/std::nullopt,
+        /*preallocated_dgamma_components=*/std::nullopt,
+        /*preallocated_dgate=*/std::nullopt,
+        core::sub_core_grids());
 
     // dL_dgamma requires sum over batches so we cannot perform this sum in the kernel. Instead we return the
     // dL_dgamma_components and reduce it here.

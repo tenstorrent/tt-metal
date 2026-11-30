@@ -8,7 +8,9 @@
 
 namespace ttml::metal::ops::swiglu_elemwise_bw::device {
 
-struct SwigluElemwiseBwParams {};
+struct SwigluElemwiseBwParams {
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids{std::nullopt};
+};
 
 struct SwigluElemwiseBwInputs {
     ttnn::Tensor linear1;

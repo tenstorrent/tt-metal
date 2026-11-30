@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/compute_kernel_config.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/ops/gumbel_sample/gumbel_sample.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -67,7 +68,9 @@ ttnn::Tensor sum_over_leading_dims(const ttnn::Tensor& t) {
         dims,
         /* keep_dim */ true,
         /* output_mem_config */ std::nullopt,
-        /* compute_kernel_config */ core::ComputeKernelConfig::precise());
+        /* compute_kernel_config */ core::ComputeKernelConfig::precise(),
+        /* scalar */ 1.0F,
+        core::sub_core_grids());
 }
 
 // Stable log-softmax implementation
@@ -99,11 +102,13 @@ ttnn::Tensor divide(const ttnn::Tensor& a, const ttnn::Tensor& b) {
 }
 
 ttnn::Tensor mean_ttnn(const ttnn::Tensor& t, int dim, bool keep_dim) {
-    return ttnn::mean(t, dim, keep_dim, std::nullopt, core::ComputeKernelConfig::precise());
+    return ttnn::mean(
+        t, dim, keep_dim, std::nullopt, core::ComputeKernelConfig::precise(), 1.0F, core::sub_core_grids());
 }
 
 ttnn::Tensor sum_ttnn(const ttnn::Tensor& t, int dim, bool keep_dim) {
-    return ttnn::sum(t, dim, keep_dim, std::nullopt, core::ComputeKernelConfig::precise());
+    return ttnn::sum(
+        t, dim, keep_dim, std::nullopt, core::ComputeKernelConfig::precise(), 1.0F, core::sub_core_grids());
 }
 
 ttnn::Tensor sample(

@@ -32,6 +32,8 @@ struct SwigluPackedFwDeviceOperation {
 namespace ttnn::prim {
 
 ttml::metal::ops::swiglu_packed_fw::device::SwigluPackedFwDeviceOperation::tensor_return_value_t ttml_swiglu_packed_fw(
-    const ttnn::Tensor& packed, const std::optional<ttnn::Tensor>& preallocated_output = std::nullopt);
+    const ttnn::Tensor& packed,
+    const std::optional<ttnn::Tensor>& preallocated_output = std::nullopt,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::prim

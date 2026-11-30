@@ -8,7 +8,9 @@
 
 namespace ttml::metal::ops::cross_entropy_fw::device {
 
-struct CrossEntropyForwardParams {};
+struct CrossEntropyForwardParams {
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
+};
 
 struct CrossEntropyForwardInputs {
     const ttnn::Tensor& input;

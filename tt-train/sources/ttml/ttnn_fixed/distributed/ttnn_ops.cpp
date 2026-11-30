@@ -12,6 +12,7 @@
 #include "autograd/auto_context.hpp"
 #include "core/compute_kernel_config.hpp"
 #include "core/distributed/socket_manager.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "tt-metalium/experimental/fabric/fabric.hpp"
 #include "ttnn/distributed/types.hpp"
@@ -109,7 +110,7 @@ ttnn::Tensor all_gather(const ttnn::Tensor& tensor, const int dim, const std::op
         num_links,
         /* memory_config */ std::nullopt,
         topology,
-        /* subdevice_id */ std::nullopt,
+        /* subdevice_id */ core::sub_device_id(),
         cluster_axis,
         /* use_optimal_ccl_for_llama */ false,
         /* barrier_semaphore */ ccl_resources.get_barrier_semaphore());
@@ -151,7 +152,7 @@ ttnn::Tensor all_reduce(const ttnn::Tensor& tensor, const std::optional<uint32_t
             /* memory_config */ std::nullopt,
             topology,
             std::optional<size_t>(num_links),
-            /* worker_subdevice_id_opt */ std::nullopt);
+            /* worker_subdevice_id_opt */ core::sub_device_id());
     } else {
         // Use original overload for 1D mesh
         return ttnn::experimental::all_reduce_async(
@@ -163,7 +164,8 @@ ttnn::Tensor all_reduce(const ttnn::Tensor& tensor, const std::optional<uint32_t
             reduction_common::ReduceType::Sum,
             /* memory_config */ std::nullopt,
             topology,
-            /* num_preferred_links */ num_links);
+            /* num_preferred_links */ num_links,
+            /* worker_subdevice_id_opt */ core::sub_device_id());
     }
 }
 
@@ -186,7 +188,7 @@ ttnn::Tensor reduce_scatter(const ttnn::Tensor& tensor, const int dim, const std
         /* memory_config */ std::nullopt,
         /* intermediate_memory_config */ std::nullopt,
         topology,
-        /* subdevice_id */ std::nullopt,
+        /* subdevice_id */ core::sub_device_id(),
         /* cluster_axis */ cluster_axis);
 }
 

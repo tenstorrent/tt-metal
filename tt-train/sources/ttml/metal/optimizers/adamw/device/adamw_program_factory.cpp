@@ -194,11 +194,11 @@ tt::tt_metal::ProgramDescriptor AdamWProgramFactory::create_descriptor(
     uint32_t total_tiles_to_process = padded_tensor_volume / tt::constants::TILE_HW;
 
     // get number of free cores
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+    const auto grid_size = compute_grid(*device, operation_attributes.sub_core_grids);
 
     auto [num_cores, all_cores, core_group_1, core_group_2, num_tiles_per_core_group_1, num_tiles_per_core_group_2] =
-        tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, total_tiles_to_process);
-    const WorkSplit split = compute_tile_work_split(param);
+        tt::tt_metal::split_work_to_cores(grid_size, total_tiles_to_process);
+    const WorkSplit split = compute_tile_work_split(param, operation_attributes.sub_core_grids);
 
     uint32_t block_size = std::min(2U, num_tiles_per_core_group_1);
     // -------------------------------------------------------------------------
@@ -332,7 +332,7 @@ tt::tt_metal::ProgramDescriptor AdamWProgramFactory::create_descriptor(
     // 5) Assign runtime args for each core
     // -------------------------------------------------------------------------
     // Slots as named at the top of the file; override_runtime_arguments() rewrites the addresses, the scalars and the
-    // seeds on every cache hit. num_tiles/start_tile follow from the hashed param shape.
+    // seeds on every cache hit. num_tiles/start_tile follow from the hashed param shape and sub_core_grids.
     const ComputeScalarArgs scalars = make_compute_scalar_args(operation_attributes);
     auto& reader = desc.kernels[kReaderKernelIdx];
     auto& writer = desc.kernels[kWriterKernelIdx];
@@ -375,8 +375,9 @@ void AdamWProgramFactory::override_runtime_arguments(
     tensor_return_value_t& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // Nothing else runs on a cache hit, so every address, scalar and seed is rewritten on every core. The tile counts
-    // and offsets (reader 5-6, writer 4-5) follow from the hashed param shape and keep their create_descriptor() value.
-    const WorkSplit split = compute_tile_work_split(tensor_args.param);
+    // and offsets (reader 5-6, writer 4-5) follow from the hashed param shape and sub_core_grids, so they keep their
+    // create_descriptor() value.
+    const WorkSplit split = compute_tile_work_split(tensor_args.param, operation_attributes.sub_core_grids);
 
     const uint32_t param_addr = tensor_args.param.buffer()->address();
     const uint32_t grad_addr = tensor_args.grad.buffer()->address();

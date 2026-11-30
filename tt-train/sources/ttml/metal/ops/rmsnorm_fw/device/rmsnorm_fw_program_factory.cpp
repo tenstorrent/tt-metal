@@ -112,7 +112,11 @@ rmsnorm::RowSlicePlan make_plan(const operation_attributes_t& args, const tensor
     const bool gated = tensor_args.gate.has_value();
     const uint32_t input_single_tile_size_bytes = tt::tile_size(datatype_to_dataformat_converter(input.dtype()));
     return rmsnorm::make_row_slice_plan(
-        input, gated, args.max_row_slices, [&](const uint32_t slice_tiles, const uint32_t num_slices) {
+        input,
+        compute_grid(*input.device(), args.sub_core_grids),
+        gated,
+        args.max_row_slices,
+        [&](const uint32_t slice_tiles, const uint32_t num_slices) {
             return required_l1_bytes(slice_tiles, num_slices, input_single_tile_size_bytes, gated);
         });
 }
@@ -171,7 +175,7 @@ tt::tt_metal::ProgramDescriptor RMSNormForwardProgramFactory::create_descriptor(
     const uint32_t layout_Ht = gated ? Ht : 1U;
     const uint32_t layout_num_heads = gated ? get_num_heads_of_head_merged(input, gate.value()) : 1U;
 
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+    const auto grid_size = compute_grid(*device, args.sub_core_grids);
 
     uint32_t num_inner = input.logical_shape()[-1];
 
@@ -183,7 +187,7 @@ tt::tt_metal::ProgramDescriptor RMSNormForwardProgramFactory::create_descriptor(
     const auto plan = make_plan(args, tensor_args);
     const uint32_t St = plan.slice_tiles;
     const uint32_t num_slices = plan.num_slices;
-    const auto cores = rmsnorm::row_slice_cores(plan, compute_with_storage_grid_size);
+    const auto cores = rmsnorm::row_slice_cores(plan, grid_size);
     const auto& all_cores = cores.all_cores;
     const auto& core_group_1 = cores.core_group_1;
     const auto& core_group_2 = cores.core_group_2;
@@ -352,7 +356,8 @@ tt::tt_metal::ProgramDescriptor RMSNormForwardProgramFactory::create_descriptor(
     // 5) Assign runtime args for each core
     // -------------------------------------------------------------------------
     // Slots as named at the top of the file; override_runtime_arguments() rewrites the addresses on every cache hit.
-    // An absent gate or rms goes in as nullptr, which writes 0. The rest follows from the hashed input spec and device.
+    // An absent gate or rms goes in as nullptr, which writes 0. The rest follows from the hashed input spec, device and
+    // sub_core_grids.
     auto& reader = desc.kernels[kReaderKernelIdx];
     auto& writer = desc.kernels[kWriterKernelIdx];
     rmsnorm::for_each_row_slice_core(plan, [&](const rmsnorm::RowSliceWork& work) {
@@ -378,7 +383,7 @@ tt::tt_metal::ProgramDescriptor RMSNormForwardProgramFactory::create_descriptor(
 
 void RMSNormForwardProgramFactory::override_runtime_arguments(
     tt::tt_metal::Program& program,
-    const operation_attributes_t& /*operation_attributes*/,
+    const operation_attributes_t& args,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {

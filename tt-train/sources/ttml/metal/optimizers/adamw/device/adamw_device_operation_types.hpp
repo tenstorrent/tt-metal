@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
 #include "metal/common/const_utils.hpp"
@@ -24,6 +25,7 @@ struct operation_attributes_t {
     StochasticRounding stochastic_rounding{StochasticRounding::Disabled};
     // Host-drawn entropy, spread over the cores by the program factory. Engaged iff SR is enabled.
     std::optional<uint32_t> stochastic_rounding_seed{std::nullopt};
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids{std::nullopt};
 };
 
 struct tensor_args_t {

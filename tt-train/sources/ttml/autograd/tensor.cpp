@@ -5,6 +5,7 @@
 #include "tensor.hpp"
 
 #include "autograd/auto_context.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn_fixed/trivial_ttnn_ops.hpp"
 
@@ -65,10 +66,21 @@ void Tensor::add_grad(const ttnn::Tensor& grad) {
     if (sum_in_fp32) {
         // Both operands in fp32 (see core::as_fp32); casting m_grad first frees a bf16 one before the add.
         m_grad = core::as_fp32(m_grad);
-        m_grad = ttnn::add(m_grad, core::as_fp32(grad), std::nullopt, std::nullopt, std::nullopt, none, none, none);
+        m_grad = ttnn::add(
+            m_grad,
+            core::as_fp32(grad),
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            none,
+            none,
+            none,
+            std::nullopt,
+            core::sub_core_grids());
         return;
     }
-    m_grad = ttnn::add(m_grad, grad, std::nullopt, std::nullopt, std::nullopt, none, none, none);
+    m_grad = ttnn::add(
+        m_grad, grad, std::nullopt, std::nullopt, std::nullopt, none, none, none, std::nullopt, core::sub_core_grids());
 }
 
 void Tensor::mark_as_parameter() {

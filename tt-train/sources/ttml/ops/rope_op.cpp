@@ -12,6 +12,7 @@
 #include "autograd/graph_utils.hpp"
 #include "autograd/tensor.hpp"
 #include "core/compute_kernel_config.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -126,7 +127,8 @@ ttnn::Tensor rotate_per_head(
         trans_mat,
         /*is_decode_mode=*/false,
         /*memory_config=*/std::nullopt,
-        /*compute_kernel_config=*/core::ComputeKernelConfig::precise());
+        /*compute_kernel_config=*/core::ComputeKernelConfig::precise(),
+        core::sub_core_grids());
     return ttnn::reshape(rotated, shape);
 }
 
@@ -371,13 +373,18 @@ RotaryEmbeddingParams build_rope_params(
     auto [sin_freqs, cos_freqs] = gen_freqs(head_dim, sequence_length, theta, scaling_params, mapper.get());
     auto trans_mat = gen_trans_mat();
     auto to_table = [local_seq_len, head_dim](const ttnn::Tensor& freqs) {
-        return ttnn::to_layout(ttnn::reshape(freqs, ttnn::Shape{local_seq_len, head_dim}), ttnn::Layout::ROW_MAJOR);
+        return ttnn::to_layout(
+            ttnn::reshape(freqs, ttnn::Shape{local_seq_len, head_dim}),
+            ttnn::Layout::ROW_MAJOR,
+            std::nullopt,
+            std::nullopt,
+            core::sub_core_grids());
     };
     return {
         .cos_cache = cos_freqs,
         .sin_cache = sin_freqs,
-        .neg_cos_cache = cos_freqs,             // cos(θ) = cos(-θ): symmetry over x-axis
-        .neg_sin_cache = ttnn::neg(sin_freqs),  // sin(-θ) = -sin(θ)
+        .neg_cos_cache = cos_freqs,  // cos(θ) = cos(-θ): symmetry over x-axis
+        .neg_sin_cache = ttnn::neg(sin_freqs, std::nullopt, std::nullopt, core::sub_core_grids()),  // sin(-θ) = -sin(θ)
         .cos_table = to_table(cos_freqs),
         .sin_table = to_table(sin_freqs),
         .trans_mat = trans_mat,

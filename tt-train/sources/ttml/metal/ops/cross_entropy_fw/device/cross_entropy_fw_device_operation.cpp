@@ -91,10 +91,11 @@ ttml::metal::ops::cross_entropy_fw::device::CrossEntropyForwardDeviceOperation::
 ttml_cross_entropy_fw(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& target_tensor,
-    const std::optional<ttnn::Tensor>& preallocated_output) {
+    const std::optional<ttnn::Tensor>& preallocated_output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using OperationType = ttml::metal::ops::cross_entropy_fw::device::CrossEntropyForwardDeviceOperation;
 
-    auto operation_attributes = OperationType::operation_attributes_t{};
+    auto operation_attributes = OperationType::operation_attributes_t{.sub_core_grids = sub_core_grids};
     auto tensor_args = OperationType::tensor_args_t{
         .input = input_tensor,
         .target = target_tensor,

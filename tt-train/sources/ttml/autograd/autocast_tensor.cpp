@@ -6,6 +6,7 @@
 
 #include <enchantum/enchantum.hpp>
 
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 
 namespace ttml::autograd {
@@ -29,6 +30,11 @@ struct AutocastState {
 }  // namespace detail
 
 namespace {
+
+// The cores a cast of `tensor` runs on: this thread's ttml placement for a device tensor; a host cast runs no program.
+std::optional<tt::tt_metal::CoreRangeSet> device_cores(const ttnn::Tensor &tensor) {
+    return tensor.storage_type() == ttnn::StorageType::DEVICE ? core::sub_core_grids() : std::nullopt;
+}
 
 // bf16 or fp32, the dtypes an AutocastTensor casts between. False for an empty tensor.
 bool is_float_tensor(const ttnn::Tensor &tensor) {
@@ -94,7 +100,7 @@ void AutocastTensor::assign(const ttnn::Tensor &tensor) {
         "assign() casts only between bf16 and fp32, got a {} value for a tensor stored as {}",
         enchantum::to_string(tensor.dtype()),
         enchantum::to_string(native.dtype()));
-    set_tensor(ttnn::typecast(tensor, native.dtype()));
+    set_tensor(ttnn::typecast(tensor, native.dtype(), std::nullopt, std::nullopt, device_cores(tensor)));
 }
 
 uint64_t AutocastTensor::native_version() const {
@@ -122,10 +128,10 @@ const ttnn::Tensor &AutocastTensor::get_tensor(PreferredPrecision preferred_prec
     }
     if (has_derived && state.native.storage_type() == ttnn::StorageType::DEVICE) {
         // Refresh into the existing buffer: no allocation, and the buffer address stays the same.
-        ttnn::typecast(state.native, dtype, std::nullopt, state.derived);
+        ttnn::typecast(state.native, dtype, std::nullopt, state.derived, core::sub_core_grids());
     } else {
         // First use, or a host tensor: ttnn has no in-place typecast for host tensors.
-        state.derived = ttnn::typecast(state.native, dtype);
+        state.derived = ttnn::typecast(state.native, dtype, std::nullopt, std::nullopt, device_cores(state.native));
     }
     state.derived_version = native_version();
     return state.derived;

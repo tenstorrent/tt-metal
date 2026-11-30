@@ -127,11 +127,15 @@ ttml::metal::ops::rmsnorm_fw::device::RMSNormForwardDeviceOperation::tensor_retu
     float epsilon,
     uint32_t max_row_slices,
     const std::optional<ttnn::Tensor>& preallocated_rms,
-    const std::optional<ttnn::Tensor>& preallocated_output) {
+    const std::optional<ttnn::Tensor>& preallocated_output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using OperationType = ttml::metal::ops::rmsnorm_fw::device::RMSNormForwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
-        .return_intermediates = return_intermediates, .epsilon = epsilon, .max_row_slices = max_row_slices};
+        .return_intermediates = return_intermediates,
+        .epsilon = epsilon,
+        .max_row_slices = max_row_slices,
+        .sub_core_grids = sub_core_grids};
     auto tensor_args = OperationType::tensor_args_t{
         .input = input_tensor,
         .gamma = gamma_tensor,

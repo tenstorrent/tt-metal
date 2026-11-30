@@ -4,6 +4,7 @@
 
 #include "adamw.hpp"
 
+#include "core/sub_devices.hpp"
 #include "device/adamw_device_operation.hpp"
 
 namespace ttml::metal {
@@ -41,7 +42,8 @@ ttnn::Tensor adamw(
         weight_decay,
         max_exp_avg_sq.has_value(),
         stochastic_rounding,
-        stochastic_rounding_seed);
+        stochastic_rounding_seed,
+        core::sub_core_grids());
 }
 
 }  // namespace ttml::metal

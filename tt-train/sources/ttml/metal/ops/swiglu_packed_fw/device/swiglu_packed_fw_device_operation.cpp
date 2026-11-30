@@ -62,7 +62,9 @@ ttsl::hash::hash_t SwigluPackedFwDeviceOperation::compute_program_hash(
 namespace ttnn::prim {
 
 ttml::metal::ops::swiglu_packed_fw::device::SwigluPackedFwDeviceOperation::tensor_return_value_t ttml_swiglu_packed_fw(
-    const ttnn::Tensor& packed, const std::optional<ttnn::Tensor>& preallocated_output) {
+    const ttnn::Tensor& packed,
+    const std::optional<ttnn::Tensor>& preallocated_output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using Op = ttml::metal::ops::swiglu_packed_fw::device::SwigluPackedFwDeviceOperation;
 
     const auto tensor_args = Op::tensor_args_t{
@@ -70,7 +72,8 @@ ttml::metal::ops::swiglu_packed_fw::device::SwigluPackedFwDeviceOperation::tenso
         .preallocated_output = preallocated_output,
     };
 
-    return ttnn::device_operation::launch<Op>(Op::operation_attributes_t{}, tensor_args);
+    return ttnn::device_operation::launch<Op>(
+        Op::operation_attributes_t{.sub_core_grids = sub_core_grids}, tensor_args);
 }
 
 }  // namespace ttnn::prim
