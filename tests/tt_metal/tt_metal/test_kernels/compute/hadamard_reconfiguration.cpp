@@ -37,6 +37,22 @@ void kernel_main() {
             return static_cast<std::uint32_t>(tt::CBIndex::c_1);
         }
     }();
+    // One full-tile BF16 copy c_2 -> c_17, the tile the writer pairs with each output.
+    const auto copy_one = [&] {
+        copy_input.wait_front(1);
+        copy_output.reserve_back(1);
+        reconfig_full_operand<SrcOrder::Regular>(tt::CBIndex::c_2, tt::CBIndex::c_2);
+        copy_init(tt::CBIndex::c_2);
+        pack_reconfig_data_format<true>(tt::CBIndex::c_17);
+        tile_regs_acquire();
+        copy_tile(tt::CBIndex::c_2, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, tt::CBIndex::c_17);
+        tile_regs_release();
+        copy_input.pop_front(1);
+        copy_output.push_back(1);
+    };
     if constexpr (full_init) {
         // Nothing runs between the full init and the transforms, so no later init can hide a full-init setup
         // error. A transform needs a zeroed tile: every section is cleared on acquire.
@@ -53,39 +69,15 @@ void kernel_main() {
             input.pop_front(input_pages);
             output.push_back(1);
         }
-        // Then the copies the writer pairs with the outputs (c_16 holds all of them).
-        reconfig_full_operand<SrcOrder::Regular>(tt::CBIndex::c_2, tt::CBIndex::c_2);
-        copy_init(tt::CBIndex::c_2);
-        pack_reconfig_data_format<true>(tt::CBIndex::c_17);
+        // Then the copies (c_16 holds all the outputs).
         for (std::uint32_t tile = 0; tile < count; ++tile) {
-            copy_input.wait_front(1);
-            copy_output.reserve_back(1);
-            tile_regs_acquire_math_clear();
-            copy_tile(tt::CBIndex::c_2, 0, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, tt::CBIndex::c_17);
-            tile_regs_release_math_clear();
-            copy_input.pop_front(1);
-            copy_output.push_back(1);
+            copy_one();
         }
         weights.pop_front(count);
         return;
     }
     for (std::uint32_t tile = 0; tile < count; ++tile) {
-        copy_input.wait_front(1);
-        copy_output.reserve_back(1);
-        reconfig_full_operand<SrcOrder::Regular>(tt::CBIndex::c_2, tt::CBIndex::c_2);
-        copy_init(tt::CBIndex::c_2);
-        pack_reconfig_data_format<true>(tt::CBIndex::c_17);
-        tile_regs_acquire();
-        copy_tile(tt::CBIndex::c_2, 0, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, tt::CBIndex::c_17);
-        tile_regs_release();
-        copy_input.pop_front(1);
-        copy_output.push_back(1);
+        copy_one();
 
         input.wait_front(input_pages);
         output.reserve_back(1);
