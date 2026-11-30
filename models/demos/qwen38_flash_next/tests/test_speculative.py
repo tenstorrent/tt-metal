@@ -287,8 +287,10 @@ class _StubVerifyInputs:
     def __len__(self):
         return len(self.sets)
 
-    def write(self, mesh, host, position_width, token_width, token_host=None):
+    def write(self, mesh, host, position_width, token_width, token_host=None, ngram_host=None, ngram_width=None):
         self.written.append((host, position_width, token_width) + (() if token_host is None else (token_host,)))
+        if ngram_host is not None:
+            self.ngram = (ngram_host, ngram_width)
 
 
 def _stub_model(monkeypatch, rows=2, cols=4, start=(10, 20)):
@@ -328,8 +330,12 @@ def _stub_model(monkeypatch, rows=2, cols=4, start=(10, 20)):
         "_verify_position_rows",
         "verify_positions_ahead",
         "_take_positions_ahead",
+        "verify_ngram_in_own_row",
+        "verify_id_pack",
+        "verify_ngram_layout",
     ):
         setattr(m, name, getattr(Qwen38FlashNextModel, name).__get__(m))
+    m._ple_layers = lambda: []
     return m
 
 
@@ -435,6 +441,50 @@ def test_verify_row_tokens_split_holds_the_same_bits(monkeypatch):
         assert torch.equal(positions[..., t * pw : (t + 1) * pw], host[..., position_at : position_at + pw])
         row = token_rows[..., t * tw : (t + 1) * tw].expand(-1, 4, -1, -1)
         assert torch.equal(row, host[..., token_at : token_at + tw]), f"set {t} tokens"
+
+
+def test_verify_ngram_in_its_own_bf16_row(monkeypatch):
+    """verify_ngram_bf16 with row token rows: the token rows hold the ids only (verify_id_pack, the same bits as the
+    ids of the full token rows) and every set's n-gram embeddings go as they are into one bf16 row per mesh row (set t
+    at t * width, PLE layers in order, each the row's users user-major); without row token rows the switch does
+    nothing (the per-chip rows keep the embeddings in the token row)."""
+    from types import SimpleNamespace
+
+    import ttnn
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    m = _stub_model(monkeypatch)
+    monkeypatch.setattr(model_module, "row_host_tensor", lambda mesh, rows, dtype=None: (rows, dtype))
+    rows, cols, k, dims = 2, 4, 2, {5: 3, 9: 2}  # two PLE layers of embed dims 3 and 2
+    m._ple_layers = lambda: [
+        SimpleNamespace(layer_idx=i, ngram=SimpleNamespace(cfg=SimpleNamespace(embed_dim=e))) for i, e in dims.items()
+    ]
+    g = torch.Generator().manual_seed(0)
+    looked_up = {i: torch.randn(rows, cols, k + 1, e, generator=g).to(torch.bfloat16) for i, e in dims.items()}
+    m._verify_ngram = lambda tokens, active: (looked_up, [{} for _ in range(tokens.shape[-1] - 1)])
+    tokens = torch.arange(rows * cols * (k + 1)).reshape(rows, cols, k + 1) + 100
+    takes = torch.ones(rows, cols, k + 1, dtype=torch.bool)
+
+    m.verify_row_tokens, m.verify_ngram_bf16 = True, True
+    own = _StubVerifyInputs(k + 1)
+    m.verify_inputs(tokens, takes, own)
+    _, _, token_width, (token_rows, token_dtype) = own.written[0]
+    (ngram_rows, ngram_dtype), ngram_width = own.ngram
+    assert token_width == m.verify_id_pack().width and token_dtype is None  # the uint32 default
+    assert ngram_dtype == ttnn.bfloat16 and ngram_rows.dtype == torch.bfloat16
+    layout, width = m.verify_ngram_layout()
+    assert ngram_width == width == cols * sum(dims.values()) and ngram_rows.shape == (rows, 1, 1, (k + 1) * width)
+    for t in range(k + 1):
+        ids = token_rows[..., t * token_width : (t + 1) * token_width]
+        assert torch.equal(ids, m.verify_id_pack().host({"ids": tokens[..., t][:, None, :]})), f"set {t} ids"
+        for i, (at, w) in layout.items():
+            got = ngram_rows[..., t * width + at : t * width + at + w]
+            assert torch.equal(got, looked_up[i][:, :, t].reshape(rows, 1, 1, -1)), f"set {t} layer {i}"
+
+    m.verify_row_tokens = False  # per-chip rows: the switch alone changes nothing
+    per_chip = _StubVerifyInputs(k + 1)
+    m.verify_inputs(tokens, takes, per_chip)
+    assert not hasattr(per_chip, "ngram") and per_chip.written[0][2] == m.verify_token_pack().width
 
 
 @pytest.mark.parametrize("row_tokens", [False, True])
