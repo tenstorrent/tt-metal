@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/data_formats/tile_constants.hpp>
+
 #include "device/fused_recurrent_gated_delta_rule_device_operation.hpp"
 
 #include "ttnn/device.hpp"
@@ -42,6 +44,31 @@ void require_on_device(const ttnn::Tensor& t, const char* name, const ttnn::Tens
         kOp,
         name);
     TT_FATAL(t.device() == q.device(), "{}: {} must be on the same device as q", kOp, name);
+}
+
+// The kernels find pages from the logical shape. Checked on every call: the program hash ignores tile transposes.
+void require_plain_tiles(const ttnn::Tensor& t, const char* name) {
+    TT_FATAL(t.layout() == Layout::TILE, "{}: {} must be TILE layout", kOp, name);
+    TT_FATAL(!t.is_sharded(), "{}: {} must be interleaved, not sharded", kOp, name);
+    const auto& tile = t.tensor_spec().tile();
+    const auto ts = tile.get_tile_shape();
+    const bool transposed = tile.get_transpose_within_face() || tile.get_transpose_of_faces();
+    TT_FATAL(
+        ts[0] == tt::constants::TILE_HEIGHT && ts[1] == tt::constants::TILE_WIDTH && !transposed,
+        "{}: {} must use 32x32 tiles that are not transposed, got {}x{}{}",
+        kOp,
+        name,
+        ts[0],
+        ts[1],
+        transposed ? " transposed" : "");
+    const TensorSpec plain(t.logical_shape(), TensorLayout(t.dtype(), PageConfig(Layout::TILE), t.memory_config()));
+    TT_FATAL(
+        t.padded_shape() == plain.padded_shape(),
+        "{}: {} must have the default tile padding {}, got {}",
+        kOp,
+        name,
+        plain.padded_shape(),
+        t.padded_shape());
 }
 
 // Shape rules: ranks, consistent dimensions, dtypes and layouts, head dimensions, the token cap.
@@ -92,8 +119,7 @@ Dims check_shapes(
     for (const auto& [t, name] : {std::pair{&q, "q"}, {&k, "k"}, {&v, "v"}, {&g, "g"}, {&beta, "beta"}}) {
         require_on_device(*t, name, q);
         TT_FATAL(is_floating_input(*t), "{}: {} must be bfloat16 or float32, got {}", kOp, name, t->dtype());
-        TT_FATAL(t->layout() == Layout::TILE, "{}: {} must be TILE layout", kOp, name);
-        TT_FATAL(!t->is_sharded(), "{}: {} must be interleaved, not sharded", kOp, name);
+        require_plain_tiles(*t, name);
     }
     TT_FATAL(
         k.dtype() == q.dtype() && v.dtype() == q.dtype(),
@@ -132,6 +158,7 @@ uint32_t check_rules(
                 ss);
             Bs = ss[0];
         }
+        require_plain_tiles(*initial_state, "initial_state");
     }
     TT_FATAL(!inplace_final_state || initial_state.has_value(), "{}: inplace_final_state requires initial_state", kOp);
     TT_FATAL(
@@ -154,6 +181,7 @@ uint32_t check_rules(
             kOp,
             output_tensor->dtype(),
             os);
+        require_plain_tiles(*output_tensor, "output_tensor");
     }
     TT_FATAL(!ring || output_per_token_state, "{}: initial_state_block_idx requires output_per_token_state", kOp);
     // The geometry: the fields are validated as the contract defines them, and this build serves the defaults.

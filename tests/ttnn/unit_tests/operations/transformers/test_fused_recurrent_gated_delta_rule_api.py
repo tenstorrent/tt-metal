@@ -29,8 +29,15 @@ _hw_only = pytest.mark.skipif(bool(os.environ.get("TT_METAL_SIMULATOR")), reason
 _VALID = object()  # "the valid call's initial_state"
 
 
-def _dev(device, t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT):
-    return ttnn.from_torch(t, dtype=dtype, layout=layout, device=device)
+def _dev(device, t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=None):
+    return ttnn.from_torch(t, dtype=dtype, layout=layout, device=device, tile=tile)
+
+
+def _extra_padding(device, t):
+    """t in TILE layout with its rows padded to 64 instead of 32."""
+    shape = list(t.shape)
+    host = ttnn.from_torch(t, dtype=ttnn.float32).pad(shape[:-2] + [64, shape[-1]], [0] * len(shape), 0.0)
+    return host.to(ttnn.TILE_LAYOUT).to(device)
 
 
 def _i32(device, values):
@@ -78,6 +85,16 @@ RULES = [
         r"q must be TILE layout",
     ),
     (
+        "transposed tiles",
+        lambda d, x: dict(dev_repl={"q": _dev(d, x["q"], tile=ttnn.Tile((32, 32), transpose_tile=True))}),
+        r"q must use 32x32 tiles that are not transposed",
+    ),
+    (
+        "extra padding",
+        lambda d, x: dict(dev_repl={"q": _extra_padding(d, x["q"])}),
+        r"q must have the default tile padding",
+    ),
+    (
         "one dtype",
         lambda d, x: dict(dev_repl={"k": _dev(d, x["k"], dtype=ttnn.bfloat16)}),
         r"q, k and v must share one dtype",
@@ -121,6 +138,20 @@ RULES = [
         r"Bs >= B",
     ),
     (
+        "state tiles",
+        lambda d, x: dict(initial_state=_dev(d, x["initial_state"], tile=ttnn.Tile((32, 16)))),
+        r"initial_state must use 32x32 tiles",
+    ),
+    (
+        "ring tiles",
+        lambda d, x: dict(
+            initial_state=_dev(d, torch.zeros(T * B * HV, K, V), tile=ttnn.Tile((32, 16))),
+            initial_state_block_idx=_i32(d, list(range(B * HV))),
+            output_per_token_state=True,
+        ),
+        r"initial_state must use 32x32 tiles",
+    ),
+    (
         "output shape",
         lambda d, x: dict(output_tensor=_dev(d, torch.zeros(B, T, HV, 64))),
         r"output_tensor must be \[B, T, HV, V\]",
@@ -129,6 +160,11 @@ RULES = [
         "output dtype",
         lambda d, x: dict(output_tensor=_dev(d, torch.zeros(B, T, HV, V), dtype=ttnn.bfloat16)),
         r"output_tensor must be \[B, T, HV, V\] in the input dtype",
+    ),
+    (
+        "output tiles",
+        lambda d, x: dict(output_tensor=_dev(d, torch.zeros(B, T, HV, V), tile=ttnn.Tile((16, 32)))),
+        r"output_tensor must use 32x32 tiles",
     ),
     (
         "ring needs per-token",
@@ -213,27 +249,47 @@ def test_qk_l2norm_in_kernel_matches_host_norm(device, shape):
         assert passed and rel <= 5e-3, f"{label}: pcc {pcc}, max |delta| / max |ref| {rel:.2e}"
 
 
-def test_bf16_inputs_match_the_golden(device):
-    """bf16 q, k, v (g and beta fp32): o comes back bf16, and o and the state match the golden run on the same
-    bf16-rounded values at the accuracy gate."""
-    x = _inputs(seed=14)
-    bf = {n: x[n].to(torch.bfloat16) for n in ("q", "k", "v")}
-    dev = {n: _dev(device, bf[n], dtype=ttnn.bfloat16) for n in bf}
-    o, state = _op(device, x, dev_repl=dev, output_final_state=True)
-    assert o.dtype == ttnn.bfloat16
-    golden = ttnn.get_golden_function(OP)
-    o_ref, s_ref = golden(
-        bf["q"].float(),
-        bf["k"].float(),
-        bf["v"].float(),
-        x["g"],
-        x["beta"],
-        initial_state=x["initial_state"],
-        output_final_state=True,
+@pytest.mark.parametrize(
+    "gate_dtype, norm_in_kernel, with_state",
+    [
+        pytest.param(ttnn.bfloat16, True, True, id="bf16_gates-norm-s0"),
+        pytest.param(ttnn.bfloat16, False, False, id="bf16_gates-zero_state", marks=_hw_only),
+        pytest.param(ttnn.float32, True, False, id="norm-zero_state", marks=_hw_only),
+        pytest.param(ttnn.float32, False, True, id="s0", marks=_hw_only),
+    ],
+)
+def test_bf16_inputs_match_the_golden(device, gate_dtype, norm_in_kernel, with_state):
+    """bf16 q, k, v: o comes back bf16, and o and the state after each token match the golden on the same rounded
+    values. The four cases cover each pair of options: bf16 g and beta, the norm in the kernel, a zero state."""
+    x = _inputs(seed=14, normalize_qk=not norm_in_kernel, with_state=with_state)
+    names = ["q", "k", "v"] + (["g", "beta"] if gate_dtype == ttnn.bfloat16 else [])
+    rounded = {n: x[n].to(torch.bfloat16).float() for n in names}
+    dev = {n: _dev(device, rounded[n], dtype=ttnn.bfloat16) for n in names}
+    s0 = _dev(device, x["initial_state"]) if with_state else None
+    o, state = _op(
+        device,
+        x,
+        dev_repl=dev,
+        initial_state=s0,
+        output_per_token_state=True,
+        use_qk_l2norm_in_kernel=norm_in_kernel,
     )
-    for label, ref, got in (("o", o_ref, ttnn.to_torch(o).float()), ("state", s_ref, ttnn.to_torch(state))):
-        passed, pcc = comp_pcc(ref.double(), got.double(), 0.999)
-        assert passed, f"{label}: pcc {pcc}"
+    assert o.dtype == ttnn.bfloat16
+    ref = {**x, **rounded}
+    o_ref, s_ref = ttnn.get_golden_function(OP)(
+        ref["q"],
+        ref["k"],
+        ref["v"],
+        ref["g"],
+        ref["beta"],
+        initial_state=x["initial_state"],
+        output_per_token_state=True,
+        use_qk_l2norm_in_kernel=norm_in_kernel,
+    )
+    assert_accuracy(o_ref, ttnn.to_torch(o).float(), "o")
+    state = ttnn.to_torch(state)
+    for t in range(T):
+        assert_accuracy(s_ref[:, t], state[:, t], f"state after token {t}")
 
 
 def test_inplace_final_state_with_leading_rows(device):

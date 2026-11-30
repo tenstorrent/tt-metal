@@ -107,7 +107,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         are later keyword additions.
 
         Limits of this build: B*HV must fit the compute grid (one core per head); T is at most 32 per call;
-        the inputs are TILE. Every combination rule is checked in a fixed order, so a wrong call fails on its own
+        every tensor but the ring's block index is TILE and interleaved, in plain 32x32 tiles (not transposed) with the
+        default tile padding. Every combination rule is checked in a fixed order, so a wrong call fails on its own
         message: HV a multiple of H; K and V multiples of 32; q, k and v of one dtype; initial_state [Bs >= B, HV, K,
         V] fp32; inplace_final_state needs initial_state; output_tensor of o's shape in the input dtype; ring mode
         needs output_per_token_state. The indexed state pool and the in-kernel gate options are not in this
