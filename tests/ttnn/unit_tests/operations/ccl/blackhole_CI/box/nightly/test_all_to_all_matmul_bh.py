@@ -1,0 +1,331 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""ttnn.experimental.all_to_all_matmul, forward direction (in_dim=1, out_dim=2), on a Blackhole QuietBox 2.
+
+The whole box runs as one 1x4 ring under FABRIC_2D_TORUS_XY. Within the ring along cluster_axis 1 (G = 4 devices),
+device q ends with rows [q*S/G, (q+1)*S/G) of every source's chunk for all H = G*Hl heads, each head multiplied by
+its own (K, N) matrix of a replicated weight:
+
+    a2a[q] = cat_p(x[p][:, :, q*S/G:(q+1)*S/G], dim=1);   out[q] = a2a[q] @ w   (per head)
+
+q-stem mode (qk_rope_head_dim set) takes the unsplit MLA q_b_proj output (1, 1, S, Hl*(K+R)) per device: head j's
+columns [j*(K+R), j*(K+R)+K) go through the exchange and the matmul (prefix), its R rope columns through the same
+exchange only (rope_seq, an exact copy).
+
+Shapes: the MLA early-Q stem of Kimi K3.1 (H=96, K=128, R=64, N=512) and GLM-5.3 (H=64, K=192, R=64, N=512) at S=640
+per device, plus small, re-tiled (S/G not a multiple of 32) and batched cases. HiFi2 with 16-bit DEST as MLA runs it.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+import ttnn
+from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
+from tt_py_test_utils_common.utility_functions import skip_for_wormhole_b0
+
+G = 4
+CLUSTER_AXIS = 1
+MESH = (1, 4)
+
+# (H, K, R, N, S)
+KIMI = (96, 128, 64, 512, 640)
+GLM = (64, 192, 64, 512, 640)
+
+PCC = {ttnn.bfloat16: 0.999, ttnn.bfloat8_b: 0.998}
+
+
+def router_config(payload=None):
+    config = ttnn._ttnn.fabric.FabricRouterConfig()
+    config.max_packet_payload_size_bytes = payload or 14 * 1024 + 64  # the production Blackhole payload
+    return config
+
+
+def ring_device_params(payload=None, trace_region_size=None):
+    """The whole box as one ring (a QuietBox 2 opened as 1x4 under FABRIC_2D_TORUS_XY closes its snake cycle)."""
+    params = {
+        "fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+        "fabric_router_config": router_config(payload),
+        "require_exact_physical_num_devices": True,
+    }
+    if trace_region_size is not None:
+        params["trace_region_size"] = trace_region_size
+    return params
+
+
+def compute_config(math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=False):
+    cfg = ttnn.ComputeConfigDescriptor()
+    cfg.math_fidelity = math_fidelity
+    cfg.fp32_dest_acc_en = fp32_dest_acc_en
+    cfg.math_approx_mode = False
+    return cfg
+
+
+RING = pytest.mark.parametrize(
+    "mesh_device, device_params", [pytest.param(MESH, ring_device_params(), id="ring4")], indirect=True
+)
+
+
+def quantize_like_device(w, w_dtype):
+    """The weight as the device holds it, so the reference measures the op, not the block-float rounding."""
+    if w_dtype == ttnn.bfloat16:
+        return w
+    return ttnn.to_torch(ttnn.from_torch(w, dtype=w_dtype, layout=ttnn.TILE_LAYOUT)).to(torch.bfloat16)
+
+
+def weight_to_mesh(w, mesh_device, w_dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    return ttnn.from_torch(
+        w,
+        dtype=w_dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=memory_config,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+
+
+def per_device(t):
+    return [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)]
+
+
+# --------------------------------------------------------------------------- forward (plain)
+
+
+def forward_inputs(B, Hl, S, K, N, seed):
+    torch.manual_seed(seed)
+    x = torch.randn(B, G * Hl, S, K, dtype=torch.float32).to(torch.bfloat16)  # device p: heads [p*Hl, (p+1)*Hl)
+    w = (torch.randn(1, G * Hl, K, N, dtype=torch.float32) / K**0.5).to(torch.bfloat16)
+    return x, w
+
+
+def forward_to_mesh(x, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    return ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=memory_config,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=(None, 1)),
+    )
+
+
+def forward_reference(x, w_dev, Hl, S):
+    """Per destination q: (B, H, S/G, N) fp32. x holds every source's heads in ring order, so the exchange is a slice."""
+    Mq = S // G
+    return [x[:, :, q * Mq : (q + 1) * Mq].float() @ w_dev.float() for q in range(G)]
+
+
+def forward(x_tt, w_tt, **kwargs):
+    kwargs.setdefault("cluster_axis", CLUSTER_AXIS)
+    kwargs.setdefault("compute_kernel_config", compute_config())
+    return ttnn.experimental.all_to_all_matmul(x_tt, w_tt, **kwargs)
+
+
+def check_forward(out, ref, w_dtype, tag):
+    got = per_device(out)
+    for q, (g, r) in enumerate(zip(got, ref)):
+        assert tuple(g.shape) == tuple(r.shape), f"{tag} device {q}: shape {tuple(g.shape)} != {tuple(r.shape)}"
+        ok, pcc = comp_pcc(r, g.float(), PCC[w_dtype])
+        assert ok, f"{tag} device {q}: PCC {pcc} < {PCC[w_dtype]}"
+    return got
+
+
+# (B, Hl, S, K, N)
+FORWARD_SHAPES = [
+    pytest.param((1, 24, 640, 128, 512), id="kimi_k31"),
+    pytest.param((1, 16, 640, 192, 512), id="glm_53"),
+    pytest.param((1, 4, 256, 64, 128), id="small"),
+    pytest.param((1, 8, 192, 64, 128), id="retile_rows48"),  # S/G = 48: each quarter starts mid-tile
+    pytest.param((2, 4, 256, 64, 128), id="batch2"),
+]
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+@pytest.mark.parametrize("w_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["w_bf16", "w_bfp8"])
+@pytest.mark.parametrize("shape", FORWARD_SHAPES)
+def test_forward_vs_reference(mesh_device, device_params, shape, w_dtype):
+    B, Hl, S, K, N = shape
+    x, w = forward_inputs(B, Hl, S, K, N, seed=0)
+    w = quantize_like_device(w, w_dtype)
+    out = forward(forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, w_dtype))
+    check_forward(out, forward_reference(x, w, Hl, S), w_dtype, f"{shape} {w_dtype}")
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_forward_l1_output_and_cache_hits_with_scratch(mesh_device, device_params):
+    """The persistent scratch_tensor and an L1 output, three calls on one cached program with new data each time."""
+    B, Hl, S, K, N = 1, 24, 640, 128, 512
+    _, w = forward_inputs(B, Hl, S, K, N, seed=0)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    x0, _ = forward_inputs(B, Hl, S, K, N, seed=1)
+    kw = dict(memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=compute_config())
+    scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(
+        forward_to_mesh(x0, mesh_device), w_tt, cluster_axis=CLUSTER_AXIS, **kw
+    )
+    n0 = mesh_device.num_program_cache_entries()
+    for seed in (1, 2, 3):
+        x, _ = forward_inputs(B, Hl, S, K, N, seed=seed)
+        out = forward(forward_to_mesh(x, mesh_device), w_tt, scratch_tensor=scratch, **kw)
+        assert out.memory_config().buffer_type == ttnn.BufferType.L1
+        check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, f"seed {seed}")
+        ttnn.deallocate(out)
+    assert mesh_device.num_program_cache_entries() - n0 == 1, "the calls should share one cached program"
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_forward_caller_errors(mesh_device, device_params, expect_error):
+    B, Hl, S, K, N = 1, 4, 256, 64, 128
+    x, w = forward_inputs(B, Hl, S, K, N, seed=0)
+    x_tt = forward_to_mesh(x, mesh_device)
+    with expect_error(ValueError, "weight K"):
+        forward(x_tt, weight_to_mesh(torch.zeros(1, G * Hl, 2 * K, N).to(torch.bfloat16), mesh_device, ttnn.bfloat16))
+    with expect_error(ValueError, "heads"):
+        forward(x_tt, weight_to_mesh(torch.zeros(1, G * Hl + G, K, N).to(torch.bfloat16), mesh_device, ttnn.bfloat16))
+    with expect_error(ValueError, "cluster_axis"):
+        forward(x_tt, weight_to_mesh(w, mesh_device, ttnn.bfloat16), cluster_axis=2)
+    with expect_error(ValueError, "in_dim, out_dim"):
+        forward(x_tt, weight_to_mesh(w, mesh_device, ttnn.bfloat16), in_dim=1, out_dim=1)
+
+
+# --------------------------------------------------------------------------- q-stem mode
+
+
+def qstem_inputs(shape, seed):
+    H, K, R, N, S = shape
+    torch.manual_seed(seed)
+    q = torch.randn(1, G, S, (H // G) * (K + R), dtype=torch.float32).to(torch.bfloat16)  # device c: q[:, c]
+    w = (torch.randn(1, H, K, N, dtype=torch.float32) / K**0.5).to(torch.bfloat16)
+    return q, w
+
+
+def qstem_split(q, shape):
+    """(1, G, S, Hl*(K+R)) -> nope (G, Hl, S, K), rope (G, Hl, S, R): each device's own head split."""
+    H, K, R, N, S = shape
+    heads = q[0].view(G, S, H // G, K + R).permute(0, 2, 1, 3)
+    return heads[..., :K].contiguous(), heads[..., K:].contiguous()
+
+
+def qstem_reference(q, w_dev, shape):
+    """Per destination q: (prefix (1, H, S/G, N) fp32, rope_seq (1, H, S/G, R) bf16)."""
+    H, K, R, N, S = shape
+    Mq = S // G
+    nope, rope = qstem_split(q, shape)
+    out = []
+    for d in range(G):
+        a = torch.cat([nope[p, :, d * Mq : (d + 1) * Mq] for p in range(G)], dim=0).unsqueeze(0)
+        r = torch.cat([rope[p, :, d * Mq : (d + 1) * Mq] for p in range(G)], dim=0).unsqueeze(0)
+        out.append((a.float() @ w_dev.float(), r))
+    return out
+
+
+def qstem_to_mesh(q, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    return ttnn.from_torch(
+        q,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=memory_config,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=(None, 1)),
+    )
+
+
+def qstem(q_tt, w_tt, shape, **kwargs):
+    kwargs.setdefault("compute_kernel_config", compute_config())
+    return ttnn.experimental.all_to_all_matmul(
+        q_tt, w_tt, cluster_axis=CLUSTER_AXIS, qk_rope_head_dim=shape[2], **kwargs
+    )
+
+
+def check_qstem(prefix, rope_seq, ref, w_dtype, tag):
+    got_p, got_r = per_device(prefix), per_device(rope_seq)
+    for d, (want_p, want_r) in enumerate(ref):
+        assert tuple(got_p[d].shape) == tuple(want_p.shape), f"{tag} prefix shape {got_p[d].shape}"
+        assert tuple(got_r[d].shape) == tuple(want_r.shape), f"{tag} rope shape {got_r[d].shape}"
+        assert torch.equal(got_r[d].view(torch.int16), want_r.view(torch.int16)), f"{tag} device {d}: rope_seq"
+        ok, pcc = comp_pcc(want_p, got_p[d].float(), PCC[w_dtype])
+        assert ok, f"{tag} device {d}: prefix PCC {pcc} < {PCC[w_dtype]}"
+    return got_p
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+@pytest.mark.parametrize("w_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["w_bf16", "w_bfp8"])
+@pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
+def test_qstem_vs_reference_and_plain(mesh_device, device_params, shape, w_dtype):
+    """Torch reference (rope_seq bit-exact), and prefix bit-identical to the plain op on the pre-split nope."""
+    H, K, R, N, S = shape
+    q, w = qstem_inputs(shape, seed=0)
+    w = quantize_like_device(w, w_dtype)
+    w_tt = weight_to_mesh(w, mesh_device, w_dtype)
+    prefix, rope_seq = qstem(qstem_to_mesh(q, mesh_device), w_tt, shape)
+    got_p = check_qstem(prefix, rope_seq, qstem_reference(q, w, shape), w_dtype, f"H{H} K{K} {w_dtype}")
+
+    nope, _ = qstem_split(q, shape)
+    plain = forward(forward_to_mesh(nope.reshape(1, H, S, K), mesh_device), w_tt)
+    for d, got in enumerate(per_device(plain)):
+        assert torch.equal(got.view(torch.int16), got_p[d].view(torch.int16)), f"device {d}: q-stem != plain"
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+@pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
+def test_qstem_cache_hits_with_scratch(mesh_device, device_params, shape):
+    """MLA's call: a persistent scratch_tensor, three calls on the cached program with new data each time."""
+    _, w = qstem_inputs(shape, seed=0)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    q0, _ = qstem_inputs(shape, seed=1)
+    scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(
+        qstem_to_mesh(q0, mesh_device),
+        w_tt,
+        cluster_axis=CLUSTER_AXIS,
+        compute_kernel_config=compute_config(),
+        qk_rope_head_dim=shape[2],
+    )
+    n0 = mesh_device.num_program_cache_entries()
+    for seed in (1, 2, 3):
+        q, _ = qstem_inputs(shape, seed=seed)
+        prefix, rope_seq = qstem(qstem_to_mesh(q, mesh_device), w_tt, shape, scratch_tensor=scratch)
+        check_qstem(prefix, rope_seq, qstem_reference(q, w, shape), ttnn.bfloat16, f"seed {seed}")
+        ttnn.deallocate(prefix)
+        ttnn.deallocate(rope_seq)
+    assert mesh_device.num_program_cache_entries() - n0 == 1, "the q-stem calls should share one cached program"
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_qstem_l1_placements(mesh_device, device_params):
+    """The q_b_proj output in L1, prefix and rope_seq in L1."""
+    q, w = qstem_inputs(KIMI, seed=5)
+    prefix, rope_seq = qstem(
+        qstem_to_mesh(q, mesh_device, memory_config=ttnn.L1_MEMORY_CONFIG),
+        weight_to_mesh(w, mesh_device, ttnn.bfloat16),
+        KIMI,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        rope_memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    assert prefix.memory_config().buffer_type == ttnn.BufferType.L1
+    assert rope_seq.memory_config().buffer_type == ttnn.BufferType.L1
+    check_qstem(prefix, rope_seq, qstem_reference(q, w, KIMI), ttnn.bfloat16, "L1")
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_qstem_caller_errors(mesh_device, device_params, expect_error):
+    H, K, R, N, S = KIMI
+    q, w = qstem_inputs(KIMI, seed=0)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    q_tt = qstem_to_mesh(q, mesh_device)
+    with expect_error(ValueError, "q-stem input must be"):
+        qstem(q_tt, w_tt, (H, K, 2 * R, N, S))  # width != Hl*(K+R)
+    with expect_error(ValueError, "multiple of 32"):
+        qstem(q_tt, w_tt, (H, K, 48, N, S))
+    with expect_error(ValueError, "rope_memory_config needs qk_rope_head_dim"):
+        forward(q_tt, w_tt, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    q_odd = torch.randn(1, G, 96, (H // G) * (K + R)).to(torch.bfloat16)  # S/G = 24: not tile-aligned
+    with expect_error(ValueError, "S/G to be a multiple of 32"):
+        qstem(qstem_to_mesh(q_odd, mesh_device), w_tt, KIMI)
