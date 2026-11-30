@@ -548,15 +548,25 @@ class TestBricks(unittest.TestCase):
         (d / "brick_mode.json").write_text(json.dumps({f"U{n}": 0x16 for n in range(1, 9)}))
         a = _args(ipmitool=str(f.ipmi), i2c_lock=str(f.d / "lock"), brick_mux=True, site_data=str(site))
         slow = lambda b, *x, lock=True: (time.sleep(0.02), f.raw(b, *x, lock=lock))[1]  # noqa: E731
-        stopper = threading.Timer(1.0, (d / "poll.stop").touch)
+        stopped = []
+
+        def stop_after_first_pass():  # the poller's first brick rows, however loaded the host is; 30 s at most
+            deadline = time.time() + 30
+            while time.time() < deadline and not (d / "brick.tsv").exists():
+                time.sleep(0.05)
+            time.sleep(0.2)
+            stopped.append(time.time())
+            (d / "poll.stop").touch()
+
+        stopper = threading.Thread(target=stop_after_first_pass, daemon=True)
         stopper.start()
-        self.addCleanup(stopper.cancel)
         t0 = time.time()
         with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(
             captures, "BRICK_LOAD_S", 0.3
         ), mock.patch.object(captures.Bmc, "raw", slow), mock.patch.object(captures.signal, "signal"):
             captures.poll(d, os.getpgrp(), a, "busbar")
-        self.assertLess(time.time() - t0, 2.0)  # the stop is seen between reads, not after a cadence sleep
+        stopper.join()
+        self.assertLess(time.time() - stopped[0], 1.0)  # the stop is seen between reads, not after a cadence sleep
         rows = [r.split("\t") for r in (d / "brick.tsv").read_text().splitlines()]
         self.assertTrue(rows and all(r[1] == "during busbar" for r in rows), rows[:2])
         line = captures._brick_load(d, "busbar", t0)
