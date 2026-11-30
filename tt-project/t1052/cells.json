@@ -1,0 +1,389 @@
+{
+ "rules_sha256_unchanged": true,
+ "cells": {
+  "c4-8p3-euler": {
+   "valid": true,
+   "verdict": "miss",
+   "control": "c4-8f-euler",
+   "spike_height_x1000": [
+    35.5,
+    32.4
+   ],
+   "spike_height_pct": -8.7,
+   "worst_tenth": [
+    0.039,
+    0.035
+   ],
+   "worst_tenth_pct": -10.3,
+   "median": [
+    0.015,
+    0.016
+   ],
+   "detail": [
+    8.15,
+    8.46
+   ],
+   "detail_pct": 3.8,
+   "render_s": [
+    16.491,
+    22.044
+   ],
+   "added_render_s": 5.553,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "c4-8p3-lcm": {
+   "valid": true,
+   "verdict": "pass",
+   "control": "c4-8f-lcm",
+   "spike_height_x1000": [
+    41.0,
+    31.9
+   ],
+   "spike_height_pct": -22.2,
+   "worst_tenth": [
+    0.043,
+    0.033
+   ],
+   "worst_tenth_pct": -23.3,
+   "median": [
+    0.019,
+    0.019
+   ],
+   "detail": [
+    8.49,
+    8.66
+   ],
+   "detail_pct": 2.0,
+   "render_s": [
+    17.385,
+    23.159
+   ],
+   "added_render_s": 5.774,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "c4-6p3-euler": {
+   "valid": true,
+   "verdict": "pass",
+   "control": "c4-6f-euler",
+   "spike_height_x1000": [
+    47.8,
+    38.1
+   ],
+   "spike_height_pct": -20.3,
+   "worst_tenth": [
+    0.052,
+    0.041
+   ],
+   "worst_tenth_pct": -21.2,
+   "median": [
+    0.018,
+    0.019
+   ],
+   "detail": [
+    7.58,
+    8.14
+   ],
+   "detail_pct": 7.4,
+   "render_s": [
+    12.926,
+    18.466
+   ],
+   "added_render_s": 5.54,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "c4-6p3-lcm": {
+   "valid": true,
+   "verdict": "pass",
+   "control": "c4-6f-lcm",
+   "spike_height_x1000": [
+    45.9,
+    31.0
+   ],
+   "spike_height_pct": -32.5,
+   "worst_tenth": [
+    0.048,
+    0.032
+   ],
+   "worst_tenth_pct": -33.3,
+   "median": [
+    0.019,
+    0.018
+   ],
+   "detail": [
+    7.85,
+    8.34
+   ],
+   "detail_pct": 6.2,
+   "render_s": [
+    13.613,
+    19.405
+   ],
+   "added_render_s": 5.792,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "c1-8p3-euler": {
+   "valid": true,
+   "verdict": "miss",
+   "control": "c1-8f-euler",
+   "spike_height_x1000": [
+    22.7,
+    21.2
+   ],
+   "spike_height_pct": -6.6,
+   "worst_tenth": [
+    0.024,
+    0.023
+   ],
+   "worst_tenth_pct": -4.2,
+   "median": [
+    0.012,
+    0.012
+   ],
+   "detail": [
+    11.51,
+    11.87
+   ],
+   "detail_pct": 3.1,
+   "render_s": [
+    16.432,
+    21.991
+   ],
+   "added_render_s": 5.559,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "c1-8p3-lcm": {
+   "valid": true,
+   "verdict": "pass",
+   "control": "c1-8f-lcm",
+   "spike_height_x1000": [
+    19.3,
+    15.3
+   ],
+   "spike_height_pct": -20.7,
+   "worst_tenth": [
+    0.02,
+    0.016
+   ],
+   "worst_tenth_pct": -20.0,
+   "median": [
+    0.009,
+    0.009
+   ],
+   "detail": [
+    12.99,
+    12.98
+   ],
+   "detail_pct": -0.1,
+   "render_s": [
+    17.529,
+    23.333
+   ],
+   "added_render_s": 5.804,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "c1-6p3-euler": {
+   "valid": true,
+   "verdict": "pass",
+   "control": "c1-6f-euler",
+   "spike_height_x1000": [
+    23.8,
+    20.7
+   ],
+   "spike_height_pct": -13.0,
+   "worst_tenth": [
+    0.026,
+    0.023
+   ],
+   "worst_tenth_pct": -11.5,
+   "median": [
+    0.01,
+    0.011
+   ],
+   "detail": [
+    11.67,
+    12.09
+   ],
+   "detail_pct": 3.6,
+   "render_s": [
+    12.97,
+    19.754
+   ],
+   "added_render_s": 6.784,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "c1-6p3-lcm": {
+   "valid": true,
+   "verdict": "pass",
+   "control": "c1-6f-lcm",
+   "spike_height_x1000": [
+    23.0,
+    15.9
+   ],
+   "spike_height_pct": -30.9,
+   "worst_tenth": [
+    0.024,
+    0.017
+   ],
+   "worst_tenth_pct": -29.2,
+   "median": [
+    0.009,
+    0.009
+   ],
+   "detail": [
+    12.19,
+    12.4
+   ],
+   "detail_pct": 1.7,
+   "render_s": [
+    13.574,
+    19.424
+   ],
+   "added_render_s": 5.85,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "alley-8p3-euler": {
+   "valid": true,
+   "verdict": "miss",
+   "control": "alley-8f-euler",
+   "spike_height_x1000": [
+    199.1,
+    142.8
+   ],
+   "spike_height_pct": -28.3,
+   "worst_tenth": [
+    0.233,
+    0.219
+   ],
+   "worst_tenth_pct": -6.0,
+   "median": [
+    0.143,
+    0.112
+   ],
+   "detail": [
+    8.66,
+    8.86
+   ],
+   "detail_pct": 2.3,
+   "render_s": [
+    16.868,
+    22.408
+   ],
+   "added_render_s": 5.54,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "alley-8p3-lcm": {
+   "valid": true,
+   "verdict": "pass",
+   "control": "alley-8f-lcm",
+   "spike_height_x1000": [
+    197.9,
+    156.8
+   ],
+   "spike_height_pct": -20.8,
+   "worst_tenth": [
+    0.216,
+    0.172
+   ],
+   "worst_tenth_pct": -20.4,
+   "median": [
+    0.133,
+    0.113
+   ],
+   "detail": [
+    10.46,
+    10.76
+   ],
+   "detail_pct": 2.9,
+   "render_s": [
+    17.389,
+    23.21
+   ],
+   "added_render_s": 5.821,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "alley-6p3-euler": {
+   "valid": true,
+   "verdict": "pass",
+   "control": "alley-6f-euler",
+   "spike_height_x1000": [
+    205.6,
+    138.1
+   ],
+   "spike_height_pct": -32.8,
+   "worst_tenth": [
+    0.243,
+    0.21
+   ],
+   "worst_tenth_pct": -13.6,
+   "median": [
+    0.142,
+    0.111
+   ],
+   "detail": [
+    8.33,
+    8.82
+   ],
+   "detail_pct": 5.9,
+   "render_s": [
+    12.875,
+    18.442
+   ],
+   "added_render_s": 5.567,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  },
+  "alley-6p3-lcm": {
+   "valid": true,
+   "verdict": "pass",
+   "control": "alley-6f-lcm",
+   "spike_height_x1000": [
+    234.0,
+    169.3
+   ],
+   "spike_height_pct": -27.6,
+   "worst_tenth": [
+    0.248,
+    0.186
+   ],
+   "worst_tenth_pct": -25.0,
+   "median": [
+    0.155,
+    0.129
+   ],
+   "detail": [
+    9.82,
+    10.08
+   ],
+   "detail_pct": 2.6,
+   "render_s": [
+    13.515,
+    19.373
+   ],
+   "added_render_s": 5.858,
+   "background_outside_limit": false,
+   "sound_differs_from_control": false,
+   "source": "blx04 job 608 (task #1045), judge.json and shimmer.jsonl"
+  }
+ }
+}
