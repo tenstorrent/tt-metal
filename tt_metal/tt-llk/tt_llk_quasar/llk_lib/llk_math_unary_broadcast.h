@@ -201,6 +201,7 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
         const std::uint32_t rows_per_face = padded_face_rows(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
         const std::uint32_t outer         = (use_elwadd || BROADCAST_TYPE != BroadcastType::SCALAR) ? num_faces : 1U;
         const std::uint32_t inner         = (use_elwadd || BROADCAST_TYPE != BroadcastType::SCALAR) ? rows_per_face : num_faces * rows_per_face;
+        const bool wait_srcb_per_face     = tensor_shape.face_r_dim < FACE_R_DIM;
 
         if constexpr (use_elwadd)
         {
@@ -218,6 +219,10 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
                 temp.set_last_inner_loop_instr(elwadd_bcast_instr(p_elwise::CLR_SRCB_VLD, last_inner_addr_mod));
             }
             temp.set_last_outer_loop_instr(elwadd_bcast_instr(p_elwise::CLR_SRCAB_VLD, ADDR_MOD_0));
+            if (wait_srcb_per_face)
+            {
+                temp.set_start_op(TT_OP_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::MATH, p_stall::SRCB_VLD));
+            }
             temp.program_bank0_sw_cntl(instrn_buffer);
         }
         else
@@ -236,6 +241,10 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
             else if constexpr (BROADCAST_TYPE == BroadcastType::COL)
             {
                 temp.set_last_inner_loop_instr(movb2d(ADDR_MOD_1));
+            }
+            if (wait_srcb_per_face)
+            {
+                temp.set_start_op(TT_OP_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::MATH, p_stall::SRCB_VLD));
             }
             temp.program_bank0_sw_cntl(instrn_buffer);
         }

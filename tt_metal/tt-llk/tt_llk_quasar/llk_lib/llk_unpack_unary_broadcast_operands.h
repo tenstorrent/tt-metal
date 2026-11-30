@@ -34,9 +34,6 @@ template <std::uint32_t UNP_SEL, BroadcastType BROADCAST_TYPE, bool EN_32BIT_DES
 inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles)
 {
     static_assert(!(acc_to_dest && unpack_to_dest), "acc_to_dest is not supported when unpacking to dest");
-    static_assert(
-        unpack_to_dest || (UNP_SEL == p_unpacr::UNP_B),
-        "UNP_SEL must be p_unpacr::UNP_B when unpack_to_dest is false - movA2D broadcast is not working on Quasar");
     static_assert((BROADCAST_TYPE != BroadcastType::NONE), "Broadcast type cannot be NONE for this operation");
 
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
