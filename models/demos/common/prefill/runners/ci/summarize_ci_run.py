@@ -359,21 +359,20 @@ def _stage_timing(acks, stages):
 
 
 def _stage_times(spans, stages, cpf):
-    """Per forward, keyed by its last chunk: ([working ms per stage, per chunk], queued ms, latency ms); {} when no
-    forward splits by stage.
+    """Per forward, keyed by its last chunk: ([working ms per stage, per chunk], queued ms, latency ms), and whether
+    any forward splits by stage.
 
     A packed forward's stage time is divided by its real chunk count. queued sums, over stages k >= 1, how long stage
     k was still busy with the previous forward after stage k-1 finished this one; a queue before stage 0 is not seen.
-    latency is the forward's first to last layer ack, over all its chunks. A forward that does not split has NaN stage
-    times and queued,
-    as has the next forward's queued."""
+    latency is the forward's first to last layer ack, over all its chunks; it needs no stages, so a looped model (no
+    stage split, _stage_ranges) has it too. A forward that does not split has NaN stage times and queued, as has the
+    next forward's queued."""
     ends = [i for i in range(len(spans)) if (i + 1) % cpf == 0 or i == len(spans) - 1]
     timing = {i: _stage_timing(spans[i][3], stages) for i in ends} if stages else {}
-    if not any(timing.values()):
-        return {}
+    split = any(timing.values())
     out, prev = {}, None
     for j, i in enumerate(ends):
-        t = timing[i]
+        t = timing.get(i)
         first = min(span[0] for span in spans[(ends[j - 1] + 1 if j else 0) : i + 1])
         latency = (spans[i][1] - first) * 1000.0
         if t is None:
@@ -388,7 +387,7 @@ def _stage_times(spans, stages, cpf):
             chunks = i - (ends[j - 1] if j else -1)
             out[i] = ([work / chunks for work, _last in t], queued, latency)
         prev = t
-    return out
+    return out, split
 
 
 def _finite_median(xs):
@@ -476,27 +475,23 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
     A pipeline holds about one forward in front of its slowest stage. A chunk's first to last layer ack (latency)
     counts that wait only when the slowest stage is past the first, and with near-equal stages which one is slowest
     changes from run to run. Summed stage work leaves the wait out, along with hand-offs between stages."""
-    per_forward = _stage_times(spans, stages, cpf)
-    if not per_forward:
-        out.append("chunk_time: n/a (no per-stage layer acks, a runner rank did not log its layers, or a looped model)")
-        rec["chunk_time_curve_ms"] = [math.nan] * len(spans)
-        for lbl, d in probe_list:
-            rec["chunk_index"][lbl], rec["chunk_time_ms"][lbl] = d, math.nan
-        return
+    per_forward, split = _stage_times(spans, stages, cpf)
     fwd = sorted(per_forward)
 
     def windowed(at):
         window = fwd[max(0, at - _TPUT_WINDOW // 2) : at + _TPUT_WINDOW // 2 + 1]
         stage = [_finite_median([per_forward[i][0][k] for i in window]) for k in range(len(stages))]
-        total = _finite_median([sum(per_forward[i][0]) for i in window])
+        total = _finite_median([sum(per_forward[i][0]) for i in window]) if split else math.nan
         queued = _finite_median([per_forward[i][1] for i in window])
         return total, stage, queued, _finite_median([per_forward[i][2] for i in window])
 
     smoothed = [windowed(at) for at in range(len(fwd))]  # chunk c is in forward c // cpf
     rec["chunk_time_curve_ms"] = [smoothed[c // cpf][0] for c in range(len(spans))]
     rec["latency_curve_ms"] = [smoothed[c // cpf][3] for c in range(len(spans))]
-    measured = any(math.isfinite(sum(stage)) for stage, _queued, _latency in per_forward.values())
-    if not measured:
+    measured = split and any(math.isfinite(sum(stage)) for stage, _queued, _latency in per_forward.values())
+    if not split:
+        out.append("chunk_time: n/a (no per-stage layer acks, a runner rank did not log its layers, or a looped model)")
+    elif not measured:
         out.append(
             "chunk_time: n/a (every forward has a stage whose acks do not show when it started: acked as a batch or "
             "in one ack)"
@@ -510,6 +505,11 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
         out.append("  stages: per stage; queued: waits between stages (not before stage 0); latency: first to last ack")
         if cpf > 1:
             out.append("  packed: chunk_time and stages per chunk; queued and latency per forward")
+    if not measured:
+        out.append(
+            f"latency = a forward's first to last layer ack; median of the probe's forward and {_TPUT_WINDOW // 2} "
+            "either side"
+        )
 
     def ms(x, fmt=".0f"):
         return f"{x:{fmt}}" if math.isfinite(x) else "n/a"
@@ -526,6 +526,8 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
                 f"{' '.join(ms(x) for x in stage)} (slowest {max(timed, key=stage.__getitem__) if timed else '-'}), "
                 f"queued {ms(queued)}, latency {ms(latency)}"
             )
+        else:
+            out.append(f"  latency    {lbl:>14} (chunk {d:>3}): {ms(latency, '.3f'):>12} ms")
 
 
 def main():
