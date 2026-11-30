@@ -662,6 +662,23 @@ FORCE_INLINE bool shared_prefetched(const Noc& noc, uint32_t& have, uint32_t add
 }
 #endif
 
+#ifndef FE_SHARED_K_SHARD_TILES
+#define FE_SHARED_K_SHARD_TILES 0u
+#endif
+// Where tile-row `krow` of shared I-tile `tile`'s gate_up sits: its shard and the offset in it. One [K, 2] shard per
+// I-tile, or (FE_SHARED_K_SHARD_TILES, an L1-resident shared expert spread over the cores) K-ranges of that many
+// tile-rows, numbered row-major over [K-ranges, I-tiles].
+FORCE_INLINE void shared_gate_up_at(
+    const SharedExpert& shared, uint32_t tile, uint32_t krow, uint32_t& shard, uint32_t& offset_bytes) {
+    if constexpr (FE_SHARED_K_SHARD_TILES != 0u) {
+        shard = (krow / FE_SHARED_K_SHARD_TILES) * shared.i_tiles + tile;
+        offset_bytes = (krow % FE_SHARED_K_SHARD_TILES) * 2u * shared.gate_up_tile_bytes;
+    } else {
+        shard = tile;
+        offset_bytes = krow * 2u * shared.gate_up_tile_bytes;
+    }
+}
+
 // Stream rows [k_begin, k_begin + k_tiles) of shared I-tile `tile`'s [K, 2] gate_up shard (row-major, so a K-range
 // is contiguous) into cb_gate_up, one chunk at a time.
 template <typename Args>
@@ -674,7 +691,6 @@ inline void fetch_shared_gate_up(
     uint32_t k_begin = 0) {
     const uint32_t chunk_tiles = 2u * shared.chunk_k;
     const uint32_t chunk_bytes = chunk_tiles * shared.gate_up_tile_bytes;
-    const uint32_t begin_bytes = k_begin * 2u * shared.gate_up_tile_bytes;
     const auto w = TensorAccessor(args, shared.gate_up_addr);
     ShardView w_shard(w);
     CircularBuffer cb(shared.cb_gate_up);
@@ -688,15 +704,13 @@ inline void fetch_shared_gate_up(
     constexpr bool resident = false;
 #endif
     for (uint32_t c = 0; c < k_tiles / shared.chunk_k; ++c) {
+        uint32_t shard = 0;
+        uint32_t offset = 0;
+        shared_gate_up_at(shared, tile, k_begin + c * shared.chunk_k, shard, offset);
         cb.reserve_back(chunk_tiles);
         if (!kFeResidentSharedSim && !resident) {  // FE_RESIDENT_SHARED_SIM (perf experiment only): the weights are
                                                    // taken as already in L1
-            noc.async_read(
-                w_shard,
-                cb,
-                chunk_bytes,
-                {.shard_id = tile, .offset_bytes = begin_bytes + c * chunk_bytes},
-                {.offset_bytes = 0});
+            noc.async_read(w_shard, cb, chunk_bytes, {.shard_id = shard, .offset_bytes = offset}, {.offset_bytes = 0});
             noc.async_read_barrier();
         }
         cb.push_back(chunk_tiles);
@@ -811,16 +825,18 @@ inline void shared_prefetch_next(
     }
     if (p.gate_up) {
         const uint32_t chunk_bytes = 2u * shared.chunk_k * shared.gate_up_tile_bytes;
-        const uint32_t begin_bytes = p.gate_up_k_begin * 2u * shared.gate_up_tile_bytes;
         const auto w = TensorAccessor(gate_up_args, p.next_gate_up);
         ShardView w_shard(w);
         const uint32_t front = cb_front(shared.cb_gate_up);
         for (uint32_t c = 0; c < p.gate_up_k / shared.chunk_k; ++c) {
+            uint32_t shard = 0;
+            uint32_t offset = 0;
+            shared_gate_up_at(shared, p.gate_up_tile, p.gate_up_k_begin + c * shared.chunk_k, shard, offset);
             noc.async_read<NocOptions::TXN_ID>(
                 w_shard,
                 CoreLocalMem<uint32_t>(front + c * chunk_bytes),
                 chunk_bytes,
-                {.shard_id = p.gate_up_tile, .offset_bytes = begin_bytes + c * chunk_bytes},
+                {.shard_id = shard, .offset_bytes = offset},
                 {.offset_bytes = 0},
                 {.trid = kSharedPrefetchTrid});
         }

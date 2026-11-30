@@ -553,9 +553,10 @@ void FusedExpertsDeviceOperation::validate_on_program_cache_miss(
                 w->storage_type() == StorageType::DEVICE, "fused_experts: shared expert weights must be on device");
             TT_FATAL(
                 w->layout() == tt::tt_metal::Layout::TILE, "fused_experts: shared expert weights must be TILE layout");
+            // DRAM, or L1 (resident: K-split shards over the cores, read over the NoC; see below).
             TT_FATAL(
-                w->buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM,
-                "fused_experts: shared expert weights must be in DRAM");
+                w->buffer()->buffer_type() == gu.buffer()->buffer_type(),
+                "fused_experts: shared expert weights must both be in DRAM or both in L1");
             TT_FATAL(
                 w->memory_config().nd_shard_spec().has_value(),
                 "fused_experts: shared expert weights must be ND-sharded");
@@ -573,11 +574,15 @@ void FusedExpertsDeviceOperation::validate_on_program_cache_miss(
             shared_two_i,
             2u * TILE_DIM);
         const auto& gu_shard = gu.memory_config().nd_shard_spec()->shard_shape;
+        // One I-tile's [gate | up], or a K-range of it (an L1-resident shared expert spreads its K over the cores).
         TT_FATAL(
-            static_cast<uint32_t>(gu_shard[-2]) == hidden && static_cast<uint32_t>(gu_shard[-1]) == 2u * TILE_DIM,
-            "fused_experts: shared_gate_up_weights shard must be [{}, {}] (one I-tile's [gate | up]), got [{}, {}]",
-            hidden,
+            static_cast<uint32_t>(gu_shard[-2]) % TILE_DIM == 0 && hidden % static_cast<uint32_t>(gu_shard[-2]) == 0 &&
+                static_cast<uint32_t>(gu_shard[-1]) == 2u * TILE_DIM,
+            "fused_experts: shared_gate_up_weights shard must be [K, {}] with K dividing {} in whole tiles (one "
+            "I-tile's "
+            "[gate | up], or a K-range of it), got [{}, {}]",
             2u * TILE_DIM,
+            hidden,
             gu_shard[-2],
             gu_shard[-1]);
         TT_FATAL(

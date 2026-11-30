@@ -376,9 +376,21 @@ ProgramDescriptor build_program_descriptor(
     // The model's decode keeps L1 buffers right above the op's CBs (48 KB chunks overflowed into
     // them at V4.1, D = 5120), so the chunk stays small: ~44 KB of CB at V4.1, ~35 KB at V4.
     constexpr uint32_t kSharedChunkBytes = 24u * 1024u;
+    // A K-split gate_up (an L1-resident shared expert, its K spread over the cores): FE_SHARED_K_SHARD_TILES tile-rows
+    // per shard, and a chunk never straddles two shards. 0: one shard per I-tile.
+    const uint32_t shared_k_shard_tiles =
+        has_shared && tensor_args.shared_gate_up_weights->memory_config().nd_shard_spec()->shard_shape[-2] !=
+                          k_tiles * TILE_DIM
+            ? static_cast<uint32_t>(
+                  tensor_args.shared_gate_up_weights->memory_config().nd_shard_spec()->shard_shape[-2]) /
+                  TILE_DIM
+            : 0u;
+    const bool shared_in_l1 =
+        has_shared && tensor_args.shared_gate_up_weights->buffer()->buffer_type() == tt::tt_metal::BufferType::L1;
+    const uint32_t shared_chunk_span = shared_k_shard_tiles != 0u ? shared_k_shard_tiles : k_tiles;
     uint32_t shared_chunk_k = 1u;
-    for (uint32_t c = 1; c <= k_tiles; ++c) {
-        if (k_tiles % c == 0 && c * 2u * shared_gate_up_tile_bytes <= kSharedChunkBytes) {
+    for (uint32_t c = 1; c <= shared_chunk_span; ++c) {
+        if (shared_chunk_span % c == 0 && c * 2u * shared_gate_up_tile_bytes <= kSharedChunkBytes) {
             shared_chunk_k = c;
         }
     }
@@ -913,8 +925,8 @@ ProgramDescriptor build_program_descriptor(
     constexpr uint32_t kSharedPrefetchMaxCbBytes = 192u * 1024u;
     const bool shared_prefetch = [&] {
         const char* env = std::getenv("DEEPSEEK_V41_MOE_SHARED_PREFETCH");
-        return (env == nullptr || std::string(env) != "0") && persistent != nullptr && has_shared && parallel_experts &&
-               group_experts == 1u && shared_slots == 1u &&
+        return (env == nullptr || std::string(env) != "0") && persistent != nullptr && has_shared && !shared_in_l1 &&
+               parallel_experts && group_experts == 1u && shared_slots == 1u &&
                operation_attributes.persistent->input_socket_config_addresses.size() == 1u &&
                shared_prefetch_cb_bytes <= kSharedPrefetchMaxCbBytes;
     }();
@@ -2850,6 +2862,7 @@ ProgramDescriptor build_program_descriptor(
         if (shared_prefetch) {
             kernel.defines.emplace_back("FE_SHARED_PREFETCH", "1");
         }
+        kernel.defines.emplace_back("FE_SHARED_K_SHARD_TILES", std::to_string(shared_k_shard_tiles) + "u");
         // Perf experiment only, wrong outputs (fetch_gate_up.h): FE_RESIDENT_SHARED_SIM=1 stands in for an L1-resident
         // shared expert by skipping its DRAM reads.
         if (std::getenv("FE_RESIDENT_SHARED_SIM") != nullptr) {

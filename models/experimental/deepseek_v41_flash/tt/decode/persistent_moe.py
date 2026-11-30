@@ -403,6 +403,31 @@ def _replicated_copy(tensor, mesh, **kwargs):
     return ttnn.from_torch(host, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), **kwargs)
 
 
+def shared_l1_config(mesh, shared) -> tuple:
+    """The L1 ND-shard configs that keep a layer's shared expert resident, spread over every worker core:
+    ``(gate_up, down)``. The gate_up ``[K, 2I]`` (I-tiles of ``[gate | up]``) is cut along K too, into ``[K / ks, 64]``
+    shards with ``i_tiles * ks`` about one per core; the down keeps its ``[32, 64]`` shards. Each core then holds
+    ~14 KB of a layer at bf4 (40 layers ~550 KB), the same address range on every core."""
+    grid = mesh.compute_with_storage_grid_size()
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+    k_tiles = shared.gate_up.shape[-2] // 32
+    i_tiles = shared.gate_up.shape[-1] // 64
+    ks = max(d for d in range(1, k_tiles + 1) if k_tiles % d == 0 and i_tiles * d <= grid.x * grid.y)
+
+    def nd(shard_shape):
+        return ttnn.MemoryConfig(
+            ttnn.BufferType.L1,
+            ttnn.NdShardSpec(
+                shard_shape=shard_shape,
+                grid=cores,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                shard_distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+            ),
+        )
+
+    return nd([shared.gate_up.shape[-2] // ks, 64]), nd([32, 64])
+
+
 class RequesterRouter:
     """The persistent MoE's router on one requester mesh, for its one-row decode.
 
@@ -783,6 +808,7 @@ class PersistentMoE:
         on_demand: Sequence[int] = (),
         image_bias: bool = False,
         route_on_requester: bool | None = None,
+        shared_in_l1: bool | None = None,
     ):
         if not isinstance(moes, Mapping):
             moes = dict(enumerate(moes))
@@ -851,6 +877,23 @@ class PersistentMoE:
         )
         if self.route_on_requester:
             self.router_in_l1 = False
+        # Every layer's shared expert resident in L1 (shared_in_l1, default DEEPSEEK_V41_MOE_SHARED_IN_L1, else on with
+        # route_on_requester, whose router columns leave the L1 it takes): no DRAM read of it per row at all.
+        if shared_in_l1 is None:
+            env = os.environ.get("DEEPSEEK_V41_MOE_SHARED_IN_L1")
+            shared_in_l1 = self.route_on_requester if env is None else env == "1"
+        self._shared_l1 = {}
+        if shared_in_l1:
+            if self.router_in_l1:
+                raise ValueError("the shared experts go to L1 only with the router columns in DRAM")
+            config = shared_l1_config(moe_mesh, moes[self.layer_ids[0]].fused_shared)
+            for layer in self.layer_ids:
+                shared = moes[layer].fused_shared
+                self._shared_l1[layer] = (
+                    ttnn.to_memory_config(shared.gate_up, config[0]),
+                    ttnn.to_memory_config(shared.down, config[1]),
+                )
+            logger.info(f"persistent MoE: shared experts of {len(self.layer_ids)} layers resident in L1")
         # A block mode's launch needs the L1 the resident router columns take, so it reads them from DRAM: the
         # server keeps a DRAM copy and frees (and on the way back rebuilds) the L1 one when it switches.
         self._router_dram = None
@@ -967,8 +1010,8 @@ class PersistentMoE:
             moe = self._moes[layer]
             header = [
                 row,
-                moe.fused_shared.gate_up.buffer_address(),
-                moe.fused_shared.down.buffer_address(),
+                self._shared_weights(layer)[0].buffer_address(),
+                self._shared_weights(layer)[1].buffer_address(),
                 routers[self.table_rows[layer]].buffer_address(),
                 bias.buffer_address(),
                 # kFeHdrTopK: a layer picking fewer than the op's top_k per row (the drafter's).
@@ -1044,8 +1087,8 @@ class PersistentMoE:
             routed_scaling_factor=experts.routed_scaling_factor,
             routing_eps=experts.routing_eps,
             experts_block_size=experts.experts_block_size,
-            shared_gate_up_weights=shared.gate_up,
-            shared_down_weights=shared.down,
+            shared_gate_up_weights=self._shared_weights(self.layer_ids[0])[0],
+            shared_down_weights=self._shared_weights(self.layer_ids[0])[1],
             shared_swiglu_limit=shared.swiglu_limit,
             memory_config=output_memory_config,
             all_reduce_cluster_axes=experts.fused_all_reduce_axes,
@@ -1189,6 +1232,13 @@ class PersistentMoE:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.request_meshes[requester]),
         )
         ttnn.copy_host_to_device_tensor(host, self.inputs[requester] if tensor is None else tensor)
+
+    def _shared_weights(self, layer: int):
+        """``layer``'s shared expert ``(gate_up, down)`` as the op reads it: its L1 copy when resident, else DRAM."""
+        if layer in self._shared_l1:
+            return self._shared_l1[layer]
+        shared = self._moes[layer].fused_shared
+        return shared.gate_up, shared.down
 
     def requester_router(self, requester: int) -> RequesterRouter:
         """``requester``'s :class:`RequesterRouter` (built at launch with ``route_on_requester``)."""
