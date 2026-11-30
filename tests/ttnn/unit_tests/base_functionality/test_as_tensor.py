@@ -77,6 +77,13 @@ AS_TENSOR_TILES = [
 ]
 
 
+def _assert_tile(actual, expected):
+    """Tile.__eq__ compares the shapes only, so the transpose flags are checked too."""
+    assert actual == expected
+    assert actual.transpose_within_face == expected.transpose_within_face
+    assert actual.transpose_of_faces == expected.transpose_of_faces
+
+
 @pytest.mark.parametrize("tile", AS_TENSOR_TILES)
 def test_as_tensor_with_tile(device, tile):
     """as_tensor(tile=) passes the tile to from_torch: the tensor keeps the tile and its values."""
@@ -89,7 +96,7 @@ def test_as_tensor_with_tile(device, tile):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         tile=tile,
     )
-    assert tensor.tile == tile
+    _assert_tile(tensor.tile, tile)
     assert torch.equal(ttnn.to_torch(tensor), torch_input_tensor)
 
 
@@ -107,13 +114,13 @@ def test_as_tensor_with_tile_and_cache(tmp_path, device, tile):
     )
 
     created = ttnn.as_tensor(torch_input_tensor, **kwargs)
-    assert created.tile == tile
+    _assert_tile(created.tile, tile)
     assert torch.equal(ttnn.to_torch(created), torch_input_tensor)
     assert len(list(tmp_path.iterdir())) == 1, "the cache miss should write one cache file"
 
     # A cache hit ignores the input, so the values and the tile must come from the file written above.
     loaded = ttnn.as_tensor(torch.zeros_like(torch_input_tensor), **kwargs)
-    assert loaded.tile == tile
+    _assert_tile(loaded.tile, tile)
     assert torch.equal(ttnn.to_torch(loaded), torch_input_tensor)
 
 
