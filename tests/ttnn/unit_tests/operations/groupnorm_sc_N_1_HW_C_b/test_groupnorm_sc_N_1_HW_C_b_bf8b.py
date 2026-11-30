@@ -122,10 +122,10 @@ def test_op_error_quantized_input(device, shape, num_groups):
     check_output(out, expected, shape=shape, dtype=B8, expected_layout=TILE, tolerance=(0.9995, 0.03))
 
 
-def _run_in_regime(device, assert_inputs_regime, inputs, regime):
-    """Runs a shape after checking the default plan puts it in `regime` (shapes are sized for a
-    110-core Blackhole grid)."""
+def _run_in_regime(device, assert_inputs_regime, fit_to_grid, inputs, regime):
+    """Runs a shape after checking the default plan puts it in `regime` (fit to the device grid first)."""
     kw = dict(dtype=B8, layout=TILE, affine_dtype=B8, affine_layout=TILE)
+    inputs = (fit_to_grid(inputs[0], regime), *inputs[1:])
     assert_inputs_regime(regime, inputs, **kw)
     torch.manual_seed(0)
     run_groupnorm_sc_N_1_HW_C(inputs, device=device, affine="gamma_beta", **kw)
@@ -135,16 +135,17 @@ def _run_in_regime(device, assert_inputs_regime, inputs, regime):
     "inputs, regime",
     [
         # No hw-non-aligned bfloat8_b shape streams with default tuning; the streaming re-read is
-        # the same as the aligned case's.
-        pytest.param(((2, 1, 4096, 4096), 8), {"stream"}, id="aligned-stream_only"),
+        # the same as the aligned case's. One span (G = 1) pins the slice at 64 tiles on any grid: with
+        # several spans the column split, and with it whether a chunk fits, follows the core count.
+        pytest.param(((2, 1, 4096, 2048), 1), {"stream"}, id="aligned-stream_only"),
         pytest.param(((2, 1, 32768, 1280), 32), {"partial"}, id="aligned-partial"),
         pytest.param(((2, 1, 32744, 1280), 32), {"partial"}, id="hw_non_aligned-partial"),
     ],
 )
-def test_bf8b_residency(device, assert_inputs_regime, inputs, regime):
+def test_bf8b_residency(device, assert_inputs_regime, fit_to_grid, inputs, regime):
     """K < B: the non-resident head is re-read in bfloat8_b for pass 2 (hw_non_aligned: the k-filled last chunk
     resident or re-read)."""
-    _run_in_regime(device, assert_inputs_regime, inputs, regime)
+    _run_in_regime(device, assert_inputs_regime, fit_to_grid, inputs, regime)
 
 
 @pytest.mark.parametrize(
@@ -155,9 +156,9 @@ def test_bf8b_residency(device, assert_inputs_regime, inputs, regime):
         pytest.param(((112, 1, 100, 32), 32), {"full", "multi"}, id="hw_non_aligned-resident"),
     ],
 )
-def test_bf8b_multi_unit_per_core(device, assert_inputs_regime, inputs, regime):
+def test_bf8b_multi_unit_per_core(device, assert_inputs_regime, fit_to_grid, inputs, regime):
     """Several statistic units per core: the per-block pilot decode / k quantization / affine decode."""
-    _run_in_regime(device, assert_inputs_regime, inputs, regime)
+    _run_in_regime(device, assert_inputs_regime, fit_to_grid, inputs, regime)
 
 
 @pytest.mark.parametrize(

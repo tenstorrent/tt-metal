@@ -130,8 +130,8 @@ def test_groupnorm_large(device, shape, num_groups, eps):
     _run_and_check(device, shape, num_groups, layout=ttnn.TILE_LAYOUT, affine="gamma_beta", eps=eps)
 
 
-# Regime shapes are sized for the default plan on a 110-core Blackhole grid; assert_regime checks
-# that the planner still picks the intended regime.
+# Regime shapes are written for the reference grid; fit_to_grid adapts them to the device and
+# assert_regime checks that the planner still picks the intended regime.
 @pytest.mark.parametrize(
     "layout, shape, num_groups, regime",
     [
@@ -143,7 +143,8 @@ def test_groupnorm_large(device, shape, num_groups, eps):
         pytest.param(ttnn.ROW_MAJOR_LAYOUT, (1, 1, 1024, 64), 1, {"full"}, id="RM-fully_resident"),
     ],
 )
-def test_groupnorm_residency_regimes(device, assert_regime, layout, shape, num_groups, regime):
+def test_groupnorm_residency_regimes(device, assert_regime, fit_to_grid, layout, shape, num_groups, regime):
+    shape = fit_to_grid(shape, regime)
     _run_and_check(
         device, shape, num_groups, layout=layout, affine="gamma_beta", check_regime=assert_regime, regime=regime
     )
@@ -157,9 +158,10 @@ def test_groupnorm_residency_regimes(device, assert_regime, layout, shape, num_g
         pytest.param((112, 1, 8192, 96), 2, {"partial", "multi"}, id="partial"),
     ],
 )
-def test_groupnorm_multi_unit_per_core(device, assert_regime, layout, shape, num_groups, regime):
+def test_groupnorm_multi_unit_per_core(device, assert_regime, fit_to_grid, layout, shape, num_groups, regime):
     # U = N * gx > P units, so cpi = 1 and every core runs several blocks back to back.
     # This exercises the per-block pointer cycles of the alias groups and the gather semaphore reset.
+    shape = fit_to_grid(shape, regime)
     _run_and_check(
         device, shape, num_groups, layout=layout, affine="gamma_beta", check_regime=assert_regime, regime=regime
     )

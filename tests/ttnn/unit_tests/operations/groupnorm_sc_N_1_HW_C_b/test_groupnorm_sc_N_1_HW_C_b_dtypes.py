@@ -100,10 +100,10 @@ def test_fp32_input_odd_cg(device, inputs, layout):
     )
 
 
-def _run_in_regime(device, assert_inputs_regime, inputs, layout, regime):
-    """Runs a Float32 shape after checking the default plan puts it in `regime` (shapes are sized
-    for a 110-core Blackhole grid)."""
+def _run_in_regime(device, assert_inputs_regime, fit_to_grid, inputs, layout, regime):
+    """Runs a Float32 shape after checking the default plan puts it in `regime` (fit to the device grid first)."""
     kw = dict(dtype=F32, layout=layout, affine_dtype=F32, affine_layout=TILE)
+    inputs = (fit_to_grid(inputs[0], regime), *inputs[1:])
     assert_inputs_regime(regime, inputs, **kw)
     torch.manual_seed(0)
     run_groupnorm_sc_N_1_HW_C(inputs, device=device, affine="gamma_beta", **kw)
@@ -118,9 +118,9 @@ def _run_in_regime(device, assert_inputs_regime, inputs, layout, regime):
         pytest.param(RM, ((1, 1, 32768, 640), 32), {"partial"}, id="rm-partial"),
     ],
 )
-def test_fp32_residency(device, assert_inputs_regime, layout, inputs, regime):
+def test_fp32_residency(device, assert_inputs_regime, fit_to_grid, layout, inputs, regime):
     """K < B: the non-resident head is re-read in Float32 for pass 2 (and re-tilized for RM)."""
-    _run_in_regime(device, assert_inputs_regime, inputs, layout, regime)
+    _run_in_regime(device, assert_inputs_regime, fit_to_grid, inputs, layout, regime)
 
 
 @pytest.mark.parametrize(
@@ -132,9 +132,9 @@ def test_fp32_residency(device, assert_inputs_regime, layout, inputs, regime):
         pytest.param(RM, ((112, 1, 8192, 32), 4), {"partial", "multi"}, id="rm-partial"),
     ],
 )
-def test_fp32_multi_unit_per_core(device, assert_inputs_regime, layout, inputs, regime):
+def test_fp32_multi_unit_per_core(device, assert_inputs_regime, fit_to_grid, layout, inputs, regime):
     """Several statistic units per core (U > P): the per-block pilot / affine / output share in Float32."""
-    _run_in_regime(device, assert_inputs_regime, inputs, layout, regime)
+    _run_in_regime(device, assert_inputs_regime, fit_to_grid, inputs, layout, regime)
 
 
 @pytest.mark.parametrize(

@@ -1,3 +1,5 @@
+import math
+
 import pytest
 
 from ttnn.operations.groupnorm_sc_N_1_HW_C_b import validate
@@ -18,11 +20,42 @@ def plan_regime(plan):
     return regime
 
 
+# Core count of the grid the regime shapes are written for (Blackhole 11x10). fit_to_grid adapts them to the device.
+REF_CORES = 110
+
+
+@pytest.fixture
+def fit_to_grid(device):
+    """Adapts an interleaved regime shape written for REF_CORES cores to this device's compute grid.
+
+    * "multi" (U > P): N becomes N - REF_CORES + P, so each core still runs the same number of whole blocks.
+    * "full": HW scales with P / REF_CORES, so each core keeps the rows it has on the reference grid.
+    * "partial" / "stream": HW scales up on a larger grid only. On a smaller one each core gets more rows, which
+      moves the plan further from full residency, never toward it; whether a chunk fits at all depends on the
+      slice width, not the row count.
+    HW % 32 is kept. assert_regime still checks the plan, since L1 size and the column split also differ per arch.
+    """
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+
+    def fit(shape, regime):
+        N, one, HW, C = shape
+        if "multi" in regime:
+            return (N - REF_CORES + cores, one, HW, C)
+        ratio = cores / REF_CORES if "full" in regime else max(cores / REF_CORES, 1.0)
+        if ratio == 1.0:
+            return tuple(shape)
+        tile_rows = max(1, math.ceil(math.ceil(HW / 32) * ratio))
+        HW = tile_rows * 32 if HW % 32 == 0 else (tile_rows - 1) * 32 + HW % 32
+        return (N, one, HW, C)
+
+    return fit
+
+
 @pytest.fixture
 def assert_regime():
-    """Checks that the default planner puts these tensors in the regime a test is meant to cover.
-    The regime shapes are sized for a 110-core Blackhole grid; on another grid the check fails
-    instead of the test silently covering a different path."""
+    """Checks that the default planner puts these tensors in the regime a test is meant to cover, so a
+    shape that lands in another regime fails instead of silently covering a different path."""
 
     def check(want, tt_input, num_groups, *, gamma=None, beta=None, eps=1e-5, in_place=False):
         plan = validate(tt_input, num_groups, gamma=gamma, beta=beta, eps=eps, in_place=in_place)

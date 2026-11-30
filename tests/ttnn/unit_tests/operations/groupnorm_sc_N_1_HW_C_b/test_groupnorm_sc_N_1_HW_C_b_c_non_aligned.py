@@ -145,10 +145,10 @@ def test_offset_heavy(device, layout, dtype):
     _run_direct(device, x, 8, dtype, layout)
 
 
-def _run_in_regime(device, assert_inputs_regime, inputs, layout, dtype, regime):
-    """Runs a shape after checking the default plan puts it in `regime` (shapes are sized for a
-    110-core Blackhole grid)."""
+def _run_in_regime(device, assert_inputs_regime, fit_to_grid, inputs, layout, dtype, regime):
+    """Runs a shape after checking the default plan puts it in `regime` (fit to the device grid first)."""
     kw = dict(dtype=dtype, layout=layout, affine_dtype=BF16, affine_layout=RM)
+    inputs = (fit_to_grid(inputs[0], regime), *inputs[1:])
     assert_inputs_regime(regime, inputs, **kw)
     torch.manual_seed(0)
     run_groupnorm_sc_N_1_HW_C(inputs, device=device, affine="gamma_beta", **kw)
@@ -167,9 +167,9 @@ def _run_in_regime(device, assert_inputs_regime, inputs, layout, dtype, regime):
         pytest.param(F32, RM, ((1, 1, 16360, 1290), 43), {"partial"}, id="fp32-rm-partial"),
     ],
 )
-def test_residency(device, assert_inputs_regime, dtype, layout, inputs, regime):
+def test_residency(device, assert_inputs_regime, fit_to_grid, dtype, layout, inputs, regime):
     """K < B: several chunks per core, the partial slice's chunks re-read in pass 2 (RM: valid bytes, re-tilized)."""
-    _run_in_regime(device, assert_inputs_regime, inputs, layout, dtype, regime)
+    _run_in_regime(device, assert_inputs_regime, fit_to_grid, inputs, layout, dtype, regime)
 
 
 @pytest.mark.parametrize("layout", [TILE, RM], ids=["tile", "rm"])
@@ -180,6 +180,6 @@ def test_residency(device, assert_inputs_regime, dtype, layout, inputs, regime):
         pytest.param(((112, 1, 8192, 66), 1), {"partial", "multi"}, id="partial"),
     ],
 )
-def test_multi_unit_per_core(device, assert_inputs_regime, layout, inputs, regime):
+def test_multi_unit_per_core(device, assert_inputs_regime, fit_to_grid, layout, inputs, regime):
     """Several units (images x slices) per core: full and partial slices alternate on one core (per-block vc)."""
-    _run_in_regime(device, assert_inputs_regime, inputs, layout, BF16, regime)
+    _run_in_regime(device, assert_inputs_regime, fit_to_grid, inputs, layout, BF16, regime)
