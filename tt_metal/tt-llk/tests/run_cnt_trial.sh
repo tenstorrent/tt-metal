@@ -9,7 +9,6 @@ set -uo pipefail
 JOB="${1:?usage: run_cnt_trial.sh <job> <split group>}"
 GROUP="${2:?usage: run_cnt_trial.sh <job> <split group>}"
 LLK="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REPO="$(git -C "$LLK" rev-parse --show-toplevel)"
 TMP="${RUNNER_TEMP:-$(mktemp -d)}/cnt"
 OUT="$TMP/out"
 START=$(date +%s)
@@ -58,8 +57,8 @@ pass() {
 variant() {
   VAR="$TMP/var"
   mkdir -p "$VAR"
-  git -C "$REPO" archive HEAD tt_metal/tt-llk tt_metal/hw tt_metal/hostdevcommon tt_metal/sfpi-version \
-    ttnn/cpp/ttnn/operations/experimental | tar -x -C "$VAR"
+  tar -C "$LLK/../.." --exclude=tt_metal/tt-llk/tests/sfpi --exclude=tt_metal/tt-llk/perf_data --exclude=__pycache__ \
+    -c tt_metal/tt-llk tt_metal/hw tt_metal/hostdevcommon tt_metal/sfpi-version ttnn/cpp/ttnn/operations/experimental | tar -x -C "$VAR"
   (cd "$VAR" && GIT_CEILING_DIRECTORIES="$TMP" git apply ${2:-} "$LLK/tests/cnt_trial/$1") || { echo "::error::$1 does not apply"; exit 1; }
   ln -s "$LLK/tests/sfpi" "$VAR/tt_metal/tt-llk/tests/sfpi"
   VAR="$VAR/tt_metal/tt-llk"
@@ -72,7 +71,7 @@ check() {
 }
 case "$JOB" in
   A0|A1)
-    { nodes 40 "${MATMUL[@]}"; nodes 32 perf_reduce.py perf_pack.py; nodes 40 perf_eltwise_unary_sfpu.py; } > "$OUT/nodes.txt"
+    { nodes 100 "${MATMUL[@]}" perf_eltwise_unary_sfpu.py; nodes 80 perf_reduce.py perf_pack.py; } > "$OUT/nodes.txt"
     check
     if [[ $JOB == A0 ]]; then
       pass plain "$LLK" off "$OUT/nodes.txt"
@@ -83,14 +82,14 @@ case "$JOB" in
     fi
     ;;
   nop)
-    { nodes 96 perf_reduce.py; nodes 16 perf_pack.py; } > "$OUT/nodes.txt"
+    { nodes 200 perf_reduce.py; nodes 32 perf_pack.py; } > "$OUT/nodes.txt"
     check
     variant nop.patch
     pass self "$LLK" 0 "$OUT/nodes.txt"
     pass var "$VAR" 0 "$OUT/nodes.txt"
     ;;
   pr63390|pr67131)
-    nodes 80 "${MATMUL[@]}" > "$OUT/nodes.txt"
+    nodes 200 "${MATMUL[@]}" > "$OUT/nodes.txt"
     check
     variant "$JOB.patch" -R
     pass self "$LLK" 0 "$OUT/nodes.txt"
