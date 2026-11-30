@@ -2,13 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Example: exp on Dest through the SFPU op-type compute API. The unary loop of eltwise_sfpu_2_0.cpp with
-// exp_tile_init(); exp_tile(0); replaced by ExpOp::init(); ExpOp::tile(DstIndex{0});
+// SFPU op alone on Dest: copy a tile to Dest, exp in place, pack. out = exp(in).
+// Bindings: dfb::in CONSUMER and dfb::out PRODUCER.
 
 #include <cstdint>
 
 #include "api/compute/common.h"
-#include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/experimental/sfpu.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -35,7 +34,6 @@ void kernel_main() {
 
             tile_regs_acquire();
             tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-            copy_init(in_id);
             copy_tile(in_id, /*tile_index=*/0, /*dst_index=*/0);
             tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
             ExpOp::tile(DstIndex{0});  // exp(Dest[0]) in place

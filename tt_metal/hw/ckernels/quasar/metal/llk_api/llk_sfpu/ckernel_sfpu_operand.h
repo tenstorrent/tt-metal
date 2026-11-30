@@ -4,11 +4,10 @@
 
 #pragma once
 
-#include <cstdint>
 #include <type_traits>
 #include <utility>
 
-#include "llk_defs.h"
+#include "ckernel_defs.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_ops.h"
 #include "sfpu_reg.h"
@@ -69,25 +68,6 @@ using layout_value_t =
     std::conditional_t<LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32, sfpi::vInt, sfpi::vFloat>;
 
 /**
- * @brief SFPLOAD/SFPSTORE layout of a register holding tiles of a format; any other format is a compile error.
- *
- * @tparam FMT: Format the register holds, values = <Float16/Float16_b/Float32/Int32>
- */
-template <DataFormat FMT>
-constexpr sfpi::DataLayout sfpu_layout() {
-    if constexpr (FMT == DataFormat::Int32) {
-        return sfpi::DataLayout::I32;
-    } else if constexpr (FMT == DataFormat::Float32) {
-        return sfpi::DataLayout::F32;
-    } else if constexpr (FMT == DataFormat::Float16) {
-        return sfpi::DataLayout::F16a;
-    } else {
-        static_assert(FMT == DataFormat::Float16_b, "SFPU layouts exist for Float16, Float16_b, Float32 and Int32");
-        return sfpi::DataLayout::F16b;
-    }
-}
-
-/**
  * @brief SFPLOAD/SFPSTORE layout of SrcS for tiles unpacked from L1 in a format. MX formats exist only in L1 and
  *        unpack to Float16_b; a format with no SrcS layout is a compile error.
  *
@@ -95,7 +75,18 @@ constexpr sfpi::DataLayout sfpu_layout() {
  */
 template <DataFormat L1_FMT>
 constexpr sfpi::DataLayout srcs_layout() {
-    return sfpu_layout<is_mx_format(L1_FMT) ? DataFormat::Float16_b : L1_FMT>();
+    if constexpr (L1_FMT == DataFormat::Int32) {
+        return sfpi::DataLayout::I32;
+    } else if constexpr (L1_FMT == DataFormat::Float32) {
+        return sfpi::DataLayout::F32;
+    } else if constexpr (L1_FMT == DataFormat::Float16) {
+        return sfpi::DataLayout::F16a;
+    } else {
+        static_assert(
+            L1_FMT == DataFormat::Float16_b || is_mx_format(L1_FMT),
+            "SrcS layouts exist for Float16, Float16_b, Float32, Int32 and the MX formats");
+        return sfpi::DataLayout::F16b;
+    }
 }
 
 /**
@@ -142,7 +133,6 @@ sfpi_inline auto math_setup() {
 template <sfpi::DataLayout LAYOUT, typename VALUE, int STORE_ADDR_MODE = sfpi::SFPSTORE_ADDR_MODE_NOINC>
 struct SfpiFormat {
     using value_type = VALUE;
-    static constexpr sfpi::DataLayout layout = LAYOUT;
 
     template <SfpuReg REG>
     sfpi_inline static value_type load(int index) {
@@ -210,7 +200,8 @@ sfpi_inline void calculate_operands(const Setup& setup, const Output& output, co
 
 /**
  * @brief Two rows per call, issued as load x4, op x2, store x2, so the second row's op fills the op -> store stall.
- *        Bit-identical to two @ref calculate_operands calls; MATH must be one instruction, the store plain.
+ *        Bit-identical to two @ref calculate_operands calls. MATH must be one instruction and the output store
+ *        must not increment.
  */
 template <typename MATH, typename Input0, typename Input1, typename Output>
 sfpi_inline void calculate_binary_operands_two_rows(

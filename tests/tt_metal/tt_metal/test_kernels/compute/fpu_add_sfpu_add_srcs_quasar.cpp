@@ -30,7 +30,7 @@ void kernel_main() {
     using AddOp = SfpuOp<op::Add<>, SfpuReg::SrcS, Dest<in_id>, Unpack<in1_id>, Pack<out_id>>;
 
     // Packer 0 packs nothing here; it is set up for the output format only.
-    compute_kernel_hw_startup(in_id, in_id, dfb_out.get_id());
+    compute_kernel_hw_startup(in_id, in_id, out_id);
     add_init(in_id, in_id);
     AddOp::init();
 

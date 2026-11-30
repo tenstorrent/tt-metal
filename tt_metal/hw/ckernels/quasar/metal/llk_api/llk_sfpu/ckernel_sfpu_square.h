@@ -62,7 +62,7 @@ inline void calculate_square() {
     }
 }
 
-/** @brief Dest square op type: the tuned loop, keeps the ADDR_MOD_6 store of @ref calculate_square. */
+/** @brief Dest square op type: ADDR_MOD_6 store, see @ref calculate_square. */
 template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<SquareMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<SquareMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {

@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "llk_defs.h"
+#include "ckernel_defs.h"
 
 // SFPU op tags: the name of an op and its variants, no code, so this header is included on every TRISC thread.
 // The math behind a tag is sfpu::math_for<OP, LAYOUT>, defined next to the op (ckernel_sfpu_<op>.h).
@@ -19,7 +19,7 @@ struct Exp {};
 struct Square {};
 
 /**
- * @brief in0 + in1: float on a float layout, Int32 on an I32 layout.
+ * @brief in0 + in1: float on a float layout, Int32 on an I32 or SM32 layout.
  * @tparam ROUNDING: NearestEven rounds a float result to bf16 on a 16-bit register; Default leaves it to the store.
  */
 template <DstRoundingMode ROUNDING = DstRoundingMode::Default>

@@ -1868,7 +1868,7 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
     {
         if (math_format == DataFormat::Int32)
         {
-            ckernel::sfpu::SfpuDestOp<ckernel::sfpu::AddIntMath<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>::
+            ckernel::sfpu::dest_op_t<ckernel::op::Add<>, SIGN_MAGNITUDE_FORMAT ? sfpi::DataLayout::SM32 : sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>::
                 template run<DST_SYNC, is_fp32_dest_acc_en>(DstIndex {src0_tile}, DstIndex {src1_tile}, DstIndex {dst_tile}, vector_mode);
         }
         else if constexpr (kComputeApiKernels)

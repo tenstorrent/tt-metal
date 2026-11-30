@@ -4431,7 +4431,8 @@ void run_quasar_sfpu_unpack_to_dest_fp32(
     size_t num_tiles,
     const std::string& sfpu_op,
     bool dst_full_sync_en,
-    size_t out_dfb_entries = 0) {
+    size_t out_dfb_entries = 0,
+    const std::string& compute_kernel = {}) {
     CoreRange core_range({0, 0}, {0, 0});
     CoreRangeSet core_range_set({core_range});
     unit_tests::compute::sfpu::SfpuConfig cfg{
@@ -4446,6 +4447,7 @@ void run_quasar_sfpu_unpack_to_dest_fp32(
         .unpack_to_dest = true,
         .en_32bit_dest = true,
         .out_dfb_entries = out_dfb_entries,
+        .compute_kernel = compute_kernel,
     };
     log_info(
         tt::LogTest,
@@ -4462,7 +4464,8 @@ void run_quasar_sfpu_unpack_to_dest_16b(
     size_t num_tiles,
     const std::string& sfpu_op,
     bool dst_full_sync_en,
-    size_t out_dfb_entries = 0) {
+    size_t out_dfb_entries = 0,
+    const std::string& compute_kernel = {}) {
     CoreRange core_range({0, 0}, {0, 0});
     CoreRangeSet core_range_set({core_range});
     unit_tests::compute::sfpu::SfpuConfig cfg{
@@ -4476,6 +4479,7 @@ void run_quasar_sfpu_unpack_to_dest_16b(
         .dst_full_sync_en = dst_full_sync_en,
         .unpack_to_dest = true,  // 16-bit operand unpack-to-dest (fp32_dest_acc_en stays false)
         .out_dfb_entries = out_dfb_entries,
+        .compute_kernel = compute_kernel,
     };
     log_info(
         tt::LogTest,
@@ -5741,35 +5745,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarSfpuUnpackToDest16b) {
     }
 }
 
-// SfpuOp tile() on Dest (api/compute/experimental/sfpu.h), tile format taken from the DFB: the exp pipeline of
-// QuasarSfpuUnpackToDest16b with sfpu_exp_dest_quasar.cpp, on a 16-bit and a 32-bit Dest.
-void run_quasar_sfpu_op_type_exp_dest(
-    distributed::MeshDevice& dev, size_t num_tiles, bool en_32bit_dest, bool dst_full_sync_en) {
-    CoreRange core_range({0, 0}, {0, 0});
-    CoreRangeSet core_range_set({core_range});
-    const tt::DataFormat fmt = en_32bit_dest ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    unit_tests::compute::sfpu::SfpuConfig cfg{
-        .num_tiles = num_tiles,
-        .tile_byte_size = (en_32bit_dest ? 4u : 2u) * 32 * 32,
-        .l1_input_data_format = fmt,
-        .l1_output_data_format = fmt,
-        .cores = core_range_set,
-        .sfpu_op = "exponential",
-        .approx_mode = false,
-        .dst_full_sync_en = dst_full_sync_en,
-        .unpack_to_dest = true,
-        .en_32bit_dest = en_32bit_dest,
-        .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/sfpu_exp_dest_quasar.cpp",
-    };
-    log_info(
-        tt::LogTest,
-        "Quasar SFPU op type exp on Dest: {} num_tiles={} {}",
-        en_32bit_dest ? "Float32" : "Float16_b",
-        num_tiles,
-        dst_full_sync_en ? "SyncFull" : "SyncHalf");
-    EXPECT_TRUE(unit_tests::compute::sfpu::run_sfpu_all_same_buffer(dev, cfg));
-}
-
+// SfpuOp on Dest takes the Dest layout from the DFB: the same kernel must give exp on a 16-bit and on a 32-bit Dest,
+// in SyncFull and SyncHalf.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarSfpuOpTypeExpDest) {
     for (const bool en_32bit_dest : {false, true}) {
         for (const bool dst_full_sync_en : {true, false}) {
@@ -5777,7 +5754,14 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarSfpuOpTypeExpDest) {
                 SCOPED_TRACE(
                     std::string(en_32bit_dest ? "Float32" : "Float16_b") + " num_tiles=" + std::to_string(num_tiles) +
                     (dst_full_sync_en ? " SyncFull" : " SyncHalf"));
-                run_quasar_sfpu_op_type_exp_dest(this->device(), num_tiles, en_32bit_dest, dst_full_sync_en);
+                const std::string kernel = "tests/tt_metal/tt_metal/test_kernels/compute/sfpu_exp_dest_quasar.cpp";
+                if (en_32bit_dest) {
+                    run_quasar_sfpu_unpack_to_dest_fp32(
+                        this->device(), num_tiles, "exponential", dst_full_sync_en, 0, kernel);
+                } else {
+                    run_quasar_sfpu_unpack_to_dest_16b(
+                        this->device(), num_tiles, "exponential", dst_full_sync_en, 0, kernel);
+                }
             }
         }
     }

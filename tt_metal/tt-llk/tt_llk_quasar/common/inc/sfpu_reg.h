@@ -16,8 +16,7 @@ enum class SfpuReg : std::uint8_t
     SrcS,
 };
 
-// Index of a tile in Dest, written DstIndex{n}. A scoped enum, so a bare number is not accepted where a Dest index is
-// meant, and it compiles to the plain integer it wraps.
+// Index of a tile in Dest, written DstIndex{n}; a bare number is not accepted where a Dest index is meant.
 enum class DstIndex : std::uint32_t
 {
 };

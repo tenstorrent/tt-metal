@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // SfpuOp (api/compute/experimental/sfpu.h) end to end on Quasar: DM -> dfb_in -> compute kernel -> dfb_out -> DM,
-// one bfloat16 tile per entry. One test per route (SfpuOpRoute).
+// one bfloat16 tile per entry.
 
 #include <cmath>
 #include <string>
@@ -166,7 +166,6 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     std::vector<uint32_t> output;
     slow_dispatch::ReadFromBuffer(out_tensor.mesh_buffer(), output);
 
-    // Same tolerance as the bf16 exponential check in test_sfpu_compute.cpp.
     const auto in_values = unpack_uint32_vec_into_bfloat16_vec(input);
     const auto in1_values = unpack_uint32_vec_into_bfloat16_vec(input1);
     const auto out_values = unpack_uint32_vec_into_bfloat16_vec(output);

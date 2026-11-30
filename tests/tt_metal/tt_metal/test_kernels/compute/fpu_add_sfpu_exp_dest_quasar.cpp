@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // FPU op, then SFPU op on Dest. out = exp(in + in).
-// The SfpuOp alias names the two DFBs the FPU op read (SrcA and SrcB); here both are dfb::in.
+// Dest<in_id> names the DFB the FPU add read, on both SrcA and SrcB.
 // Bindings: dfb::in CONSUMER and dfb::out PRODUCER.
 
 #include <cstdint>

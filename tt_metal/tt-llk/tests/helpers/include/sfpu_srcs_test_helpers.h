@@ -10,7 +10,7 @@
 #include "sfpu_impl.h"
 
 // Test-only: the harness knows the SrcS format at runtime, a kernel knows it at compile time and names
-// srcs_op_t<OP, LAYOUT> directly. Not part of any production SFPU API.
+// srcs_op_t<OP, LAYOUT> directly.
 namespace ckernel::sfpu
 {
 

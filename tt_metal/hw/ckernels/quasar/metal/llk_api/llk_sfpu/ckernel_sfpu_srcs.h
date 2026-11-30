@@ -73,7 +73,7 @@ struct SrcsLayout {
  */
 template <typename Op, int L1_INPUTS>
 struct SfpuSrcsOpBase {
-    static_assert(sizeof(Op) == 0, "SrcS has no pipeline for an SFPU op with this many L1 inputs");
+    static_assert(L1_INPUTS == 1 || L1_INPUTS == 2, "SrcS has no pipeline for an SFPU op with this many L1 inputs");
 };
 
 /** @brief What every SrcS pipeline shares. */
@@ -146,7 +146,6 @@ struct SfpuSrcsOp<MATH, LAYOUT, SfpuImpl::Sfpi>
     static_assert(
         std::is_same_v<typename MATH::value_type, layout_value_t<LAYOUT>>,
         "this SFPU op does not take tiles of this SrcS layout");
-    static_assert(math_arity<MATH> <= Layout::inputs, "SrcS has input slices for two operands");
 
     sfpi_inline static void calculate() { calculate(std::make_index_sequence<math_arity<MATH>>{}); }
 
@@ -171,7 +170,7 @@ inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout:
  * @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout.
  *
  * @tparam OP: Op tag (ckernel::op).
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the slices, see @ref sfpu_layout.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the slices, see @ref srcs_layout.
  * @tparam IMPL: Sfpi or LoadMacro, see @ref resolve_sfpu_impl.
  */
 template <typename OP, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
@@ -214,6 +213,6 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT>
 
 /** @brief The @ref SfpuSrcsDestOp of an op tag. */
 template <typename OP, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT>
-using srcs_dest_op_t = SfpuSrcsDestOp<math_for_t<OP, srcs_math_layout<LAYOUT>>, LAYOUT, DEST_LAYOUT>;
+using srcs_dest_op_t = SfpuSrcsDestOp<math_for_t<OP, LAYOUT>, LAYOUT, DEST_LAYOUT>;
 
 }  // namespace ckernel::sfpu

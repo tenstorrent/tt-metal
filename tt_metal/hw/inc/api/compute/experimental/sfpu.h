@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar SFPU op types: SfpuOp<OP, REG, TILES...> names one op, the route it runs on and the tiles it works on; its
-// functions run it. The tile formats come from TILES at compile time. Call init() once, then the per-tile calls.
+// Quasar SFPU compute API: SfpuOp<OP, REG, TILES...> names one op, the route it runs on and the tiles it works on; its
+// functions run it. The tile formats come from TILES at compile time. Call init() before the per-tile calls, and
+// again after any other SFPU init.
 
 #pragma once
 
@@ -17,6 +18,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_ops.h"
+#include "sfpi.h"  // sfpi::DataLayout in Dest<> is named on every thread
 #include "sfpu_reg.h"
 
 // The ops, on the two threads that run them. Each op header brings both op types.
@@ -67,9 +69,10 @@ struct Pack {};
 namespace detail {
 
 #if defined(TRISC_MATH) || defined(TRISC_ISOLATE_SFPU)
-// True when every one of these DFBs holds 32x32 tiles: the only Dest slot an op addresses. Compile time.
+// True when every one of these DFBs holds 32x32 tiles: the only Dest slot an op addresses, and what the SrcS pipeline
+// moves (a smaller DFB entry would be overrun).
 template <auto... DFB_IDS>
-inline constexpr bool sfpu_dest_tiles_32x32 =
+inline constexpr bool sfpu_tiles_32x32 =
     ((unpack_tile_r_dim[DFB_IDS] == TILE_R_DIM && unpack_tile_c_dim[DFB_IDS] == TILE_C_DIM) && ...);
 
 // Layout of float Dest tiles that came from one DFB. An integer DFB does not say how Dest encodes its values.
@@ -84,7 +87,7 @@ constexpr sfpi::DataLayout sfpu_dest_layout_of() {
     return sfpu::dest_layout<format, DST_ACCUM_MODE>();
 }
 
-// Layout of the Dest tiles a Dest<> tag names. Compile time.
+// Layout of the Dest tiles a Dest<> tag names.
 template <typename DEST>
 struct sfpu_dest_tiles {
     static_assert(sizeof(DEST) == 0, "Dest tiles are named Dest<dfb ids...> or Dest<sfpi::DataLayout>");
@@ -99,7 +102,7 @@ struct sfpu_dest_tiles<Dest<FIRST, MORE...>> {
             static_assert(is_32bit == DST_ACCUM_MODE, "this layout does not match the Dest width of the kernel");
             return FIRST;
         } else {
-            static_assert(sfpu_dest_tiles_32x32<FIRST, MORE...>, "SfpuOp takes 32x32 Dest tiles");
+            static_assert(sfpu_tiles_32x32<FIRST, MORE...>, "SfpuOp takes 32x32 Dest tiles");
             static_assert(
                 ((sfpu_dest_layout_of<FIRST>() == sfpu_dest_layout_of<MORE>()) && ...),
                 "the DFBs of Dest<> must give the same Dest layout");
@@ -120,16 +123,12 @@ ALWI void sfpu_op_check_init() {
 #endif
 
 #ifdef TRISC_ISOLATE_SFPU
-// L1 format of a DFB unpack() reads, and of a DFB pack() writes. Compile time.
+// L1 format of a DFB unpack() reads, and of a DFB pack() writes.
 template <auto DFB_ID>
 inline constexpr DataFormat sfpu_l1_in_format = static_cast<DataFormat>(unpack_src_format[DFB_ID]);
 template <auto DFB_ID>
 inline constexpr DataFormat sfpu_l1_out_format = static_cast<DataFormat>(pack_dst_format[DFB_ID]);
 
-// The SrcS pipeline moves a whole 32x32 tile, so a smaller DFB entry would be overrun.
-template <auto... DFB_IDS>
-inline constexpr bool sfpu_l1_in_tiles_32x32 =
-    ((unpack_tile_r_dim[DFB_IDS] == TILE_R_DIM && unpack_tile_c_dim[DFB_IDS] == TILE_C_DIM) && ...);
 template <auto DFB_ID>
 inline constexpr bool sfpu_l1_out_tiles_32x32 =
     pack_tile_r_dim[DFB_ID] == TILE_R_DIM && pack_tile_c_dim[DFB_ID] == TILE_C_DIM;
@@ -188,7 +187,7 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
     // Set up the SFPU for this op.
     ALWI static void init() {
         MATH((Op::init()));
-        MATH((sfpu_init_owner = &detail::sfpu_op_key<Op>));
+        MATH(LLK_ASSERT_BLOCK(sfpu_init_owner = &detail::sfpu_op_key<Op>));
     }
 
     // clang-format off
@@ -240,13 +239,13 @@ private:
     static constexpr sfpi::DataLayout layout = detail::sfpu_dest_tiles<DEST>::layout;
     static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
     static constexpr int inputs = sfpu::math_arity<sfpu::math_for_t<OP, layout>>;
-    using Op = sfpu::dest_op_t<OP, layout, SFPU_ITERATIONS, trisc::DstTileShape::Tile32x32>;
+    using Op = sfpu::dest_op_t<OP, layout>;
 #endif
 };
 
 // clang-format off
 /**
- * OP on the SrcS pipeline, on the SFPU thread (TRISC3), every input from L1. Call init() once. Per tile: unpack() and
+ * OP on the SrcS pipeline, on the SFPU thread (TRISC3), every input from L1. Call init() first. Per tile: unpack() and
  * pack() take the L1 tiles, then tile() runs the op on them. Int32 tiles are sign-magnitude in SrcS.
  *
  * | Template Parameter | Description                                                         | Type   | Valid Range                                     | Required |
@@ -260,15 +259,13 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
     ALWI static void init() {
         SFPU_SRCS((Op::init()));
-        SFPU_SRCS((sfpu_init_owner = &detail::sfpu_op_key<Op>));
+        SFPU_SRCS(LLK_ASSERT_BLOCK(sfpu_init_owner = &detail::sfpu_op_key<Op>));
     }
 
     // The tiles unpacker 2 unpacks into SrcS: the front entry of each DFB of Unpack<>, in that order.
     template <typename... DFBS>
     ALWI static void unpack([[maybe_unused]] const DFBS&... in) {
-#ifdef TRISC_ISOLATE_SFPU
         static_assert(sizeof...(DFBS) == sizeof...(IN_DFB_IDS), "unpack() takes the DFBs of Unpack<>, in that order");
-#endif
         SFPU_SRCS(((detail::sfpu_srcs_check_dfb(in, IN_DFB_IDS), ...)));
         SFPU_SRCS((Op::unpack(in.get_read_ptr()..., l1_in_format)));
     }
@@ -292,16 +289,17 @@ private:
     static_assert(sizeof...(IN_DFB_IDS) >= 1, "Unpack<> names the DFB of every L1 input");
     static constexpr DataFormat l1_in_format = detail::sfpu_l1_first_format<IN_DFB_IDS...>;
     static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<l1_in_format>();
-    static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
     static_assert(
-        sizeof...(IN_DFB_IDS) == sfpu::math_arity<sfpu::math_for_t<OP, layout>>,
+        sfpu::op_takes_layout<OP, sfpu::srcs_math_layout<layout>>, "this op does not take tiles of this format");
+    static_assert(
+        sizeof...(IN_DFB_IDS) == sfpu::math_arity<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>,
         "Unpack<> names one DFB per input of the op");
     static_assert(detail::sfpu_l1_same_format<IN_DFB_IDS...>, "the DFBs of Unpack<> must have the same L1 format");
     static_assert(
         detail::sfpu_l1_out_packs_from<layout, OUT_DFB_ID>,
         "the packer does not convert the SrcS format of this op to the L1 format of the DFB of Pack<>");
     static_assert(
-        detail::sfpu_l1_in_tiles_32x32<IN_DFB_IDS...> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,
+        detail::sfpu_tiles_32x32<IN_DFB_IDS...> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,
         "SfpuOp: SrcS takes DFBs of 32x32 tiles");
     using Op = sfpu::srcs_op_t<OP, layout>;
 #endif
@@ -309,7 +307,7 @@ private:
 
 // clang-format off
 /**
- * A two-input float OP on the SrcS pipeline with a Dest tile as input 0 and an L1 tile as input 1. Call init() once.
+ * A two-input float OP on the SrcS pipeline with a Dest tile as input 0 and an L1 tile as input 1. Call init() first.
  * Per tile: unpack() and pack() take the L1 tiles, then tile(idst) runs the op.
  *
  * | Template Parameter | Description                                                      | Type   | Valid Range                                     | Required |
@@ -324,7 +322,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
     ALWI static void init() {
         SFPU_SRCS((Op::init()));
-        SFPU_SRCS((sfpu_init_owner = &detail::sfpu_op_key<Op>));
+        SFPU_SRCS(LLK_ASSERT_BLOCK(sfpu_init_owner = &detail::sfpu_op_key<Op>));
     }
 
     // The tile unpacker 2 unpacks into SrcS: the front entry of the DFB of Unpack<>.
@@ -359,7 +357,7 @@ private:
         detail::sfpu_l1_out_packs_from<layout, OUT_DFB_ID>,
         "the packer does not convert the SrcS format of this op to the L1 format of the DFB of Pack<>");
     static_assert(
-        detail::sfpu_l1_in_tiles_32x32<IN_DFB_ID> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,
+        detail::sfpu_tiles_32x32<IN_DFB_ID> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,
         "SfpuOp: SrcS takes DFBs of 32x32 tiles");
     using Op = sfpu::srcs_dest_op_t<OP, layout, detail::sfpu_dest_tiles<DEST>::layout>;
 #endif

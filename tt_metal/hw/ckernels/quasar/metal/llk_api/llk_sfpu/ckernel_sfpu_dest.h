@@ -31,18 +31,15 @@ constexpr bool format_in(const std::uint64_t format_mask, const DataFormat forma
 }  // namespace detail
 
 /**
- * @brief SFPLOAD/SFPSTORE layout of Dest tiles copied or unpacked from a DFB (for FPU results see
- *        @ref fpu_dest_layout). A format with no layout is a compile error.
+ * @brief SFPLOAD/SFPSTORE layout of float Dest tiles that came from a DFB. A format with no float layout is a compile
+ *        error: integer tiles do not say how Dest encodes them (I32 or SM32), so their layout is stated.
  *
  * @tparam FAMILY: Register format of the DFB the tiles came from.
- * @tparam EN_32BIT_DEST: Dest is in 32-bit mode (Float32/Int32).
+ * @tparam EN_32BIT_DEST: Dest is in 32-bit mode.
  */
 template <DataFormat FAMILY, bool EN_32BIT_DEST>
 constexpr sfpi::DataLayout dest_layout() {
-    if constexpr (FAMILY == DataFormat::Int32) {
-        static_assert(EN_32BIT_DEST, "Int32 tiles need a 32-bit Dest");
-        return sfpi::DataLayout::I32;
-    } else if constexpr (EN_32BIT_DEST) {
+    if constexpr (EN_32BIT_DEST) {
         static_assert(
             detail::format_in(kFp32DestCompatibleMask, FAMILY),
             "a 32-bit Dest holds Float32 only for a float family; this format has no SFPU layout on Dest");
@@ -58,33 +55,6 @@ constexpr sfpi::DataLayout dest_layout() {
 }
 
 /**
- * @brief SFPLOAD/SFPSTORE layout of the Dest tiles an FPU math op leaves; mirrors the ALU format rule
- *        (_build_alu_words_ in llk_math_common.h).
- *
- * @tparam SRCA: Register format of the FPU op's SrcA.
- * @tparam SRCB: Register format of the FPU op's SrcB.
- * @tparam EN_32BIT_DEST: Dest is in 32-bit mode (Float32/Int32).
- */
-template <DataFormat SRCA, DataFormat SRCB, bool EN_32BIT_DEST>
-constexpr sfpi::DataLayout fpu_dest_layout() {
-    constexpr bool int_math =
-        detail::format_in(kInt32DestCompatibleMask, SRCA) && detail::format_in(kInt32DestCompatibleMask, SRCB);
-    if constexpr (EN_32BIT_DEST && int_math) {
-        return sfpi::DataLayout::I32;
-    } else if constexpr (EN_32BIT_DEST) {
-        static_assert(
-            detail::format_in(kFp32DestCompatibleMask, SRCA) && detail::format_in(kFp32DestCompatibleMask, SRCB),
-            "these FPU source formats do not leave Float32 or Int32 in a 32-bit Dest");
-        return sfpi::DataLayout::F32;
-    } else {
-        static_assert(
-            dest_layout<SRCA, false /*EN_32BIT_DEST*/>() == dest_layout<SRCB, false /*EN_32BIT_DEST*/>(),
-            "on a 16-bit Dest the FPU sources must share one exponent width: both Float16 or both Float16_b family");
-        return dest_layout<SRCA, false /*EN_32BIT_DEST*/>();
-    }
-}
-
-/**
  * @brief CRTP base of a Dest op with ARITY inputs: init() and run(). Op supplies calculate(), tile_shape and
  *        optionally init_op().
  *
@@ -93,18 +63,22 @@ constexpr sfpi::DataLayout fpu_dest_layout() {
  */
 template <typename Op, int ARITY>
 struct SfpuDestOpBase {
-    static_assert(sizeof(Op) == 0, "Dest has no walk for an SFPU op with this many inputs");
+    static_assert(ARITY == 1 || ARITY == 2, "Dest has no walk for an SFPU op with this many inputs");
 };
 
+/** @brief What every Dest op shares: init(), and an empty init_op() an op overrides. */
 template <typename Op>
-struct SfpuDestOpBase<Op, 1> {
+struct SfpuDestOpCommon {
     static void init_op() {}
 
     static void init() {
         _llk_math_eltwise_sfpu_init_();
         Op::init_op();
     }
+};
 
+template <typename Op>
+struct SfpuDestOpBase<Op, 1> : SfpuDestOpCommon<Op> {
     /**
      * @brief Check the Dest index and vector mode, then run Op on one Dest tile, in place; vector_mode selects the
      *        faces.
@@ -112,34 +86,21 @@ struct SfpuDestOpBase<Op, 1> {
      * @tparam DST_SYNC: Dest sync mode; with DST_ACCUM it bounds the tile index.
      * @tparam DST_ACCUM: True for a 32-bit Dest.
      */
-    template <DstSync DST_SYNC, bool DST_ACCUM, trisc::DstTileShape SLOT>
-    static void run(const DstIndex dst_index, const VectorMode vector_mode = VectorMode::RC) {
-        const std::uint32_t index = static_cast<std::uint32_t>(dst_index);
-        _sfpu_check_<DST_SYNC, DST_ACCUM, SLOT>(index, vector_mode);
-        _llk_math_eltwise_unary_sfpu_params_<SLOT>(Op::calculate, index, vector_mode);
-    }
-
-    /** @brief run<DST_SYNC, DST_ACCUM, SLOT>() with the tile shape of Op. */
     template <DstSync DST_SYNC, bool DST_ACCUM>
     static void run(const DstIndex dst_index, const VectorMode vector_mode = VectorMode::RC) {
-        run<DST_SYNC, DST_ACCUM, Op::tile_shape>(dst_index, vector_mode);
+        const std::uint32_t index = static_cast<std::uint32_t>(dst_index);
+        _sfpu_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(index, vector_mode);
+        _llk_math_eltwise_unary_sfpu_params_<Op::tile_shape>(Op::calculate, index, vector_mode);
     }
 };
 
 template <typename Op>
-struct SfpuDestOpBase<Op, 2> {
-    static void init_op() {}
-
-    static void init() {
-        _llk_math_eltwise_sfpu_init_();
-        Op::init_op();
-    }
-
+struct SfpuDestOpBase<Op, 2> : SfpuDestOpCommon<Op> {
     /**
      * @brief The two-input form of @ref SfpuDestOpBase<Op, 1>::run: two Dest tiles into a third (the output may be
      *        one of the inputs).
      */
-    template <DstSync DST_SYNC, bool DST_ACCUM, trisc::DstTileShape SLOT>
+    template <DstSync DST_SYNC, bool DST_ACCUM>
     static void run(
         const DstIndex dst_index_in0,
         const DstIndex dst_index_in1,
@@ -148,18 +109,8 @@ struct SfpuDestOpBase<Op, 2> {
         const std::uint32_t in0 = static_cast<std::uint32_t>(dst_index_in0);
         const std::uint32_t in1 = static_cast<std::uint32_t>(dst_index_in1);
         const std::uint32_t out = static_cast<std::uint32_t>(dst_index_out);
-        _sfpu_binary_check_<DST_SYNC, DST_ACCUM, SLOT>(in0, in1, out, vector_mode);
-        _llk_math_eltwise_binary_sfpu_params_<SLOT>(Op::calculate, in0, in1, out, vector_mode);
-    }
-
-    /** @brief run<DST_SYNC, DST_ACCUM, SLOT>() with the tile shape of Op. */
-    template <DstSync DST_SYNC, bool DST_ACCUM>
-    static void run(
-        const DstIndex dst_index_in0,
-        const DstIndex dst_index_in1,
-        const DstIndex dst_index_out,
-        const VectorMode vector_mode = VectorMode::RC) {
-        run<DST_SYNC, DST_ACCUM, Op::tile_shape>(dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+        _sfpu_binary_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(in0, in1, out, vector_mode);
+        _llk_math_eltwise_binary_sfpu_params_<Op::tile_shape>(Op::calculate, in0, in1, out, vector_mode);
     }
 };
 
@@ -190,7 +141,6 @@ struct DestLoop<2, MATH, LAYOUT, ITERATIONS, TILE_SHAPE> {
         // sfpi dst_reg indexes in SFP_ROWS (2) units, so the tile stride is dest-rows / 2
         // (32 for Tile32x32; same as BH/WH 64/SFP_DESTREG_STRIDE).
         constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-        // Single-instruction math over an even row count walks two rows per iteration.
         constexpr bool two_rows = ITERATIONS % 2 == 0 && is_single_instruction_math<MATH>;
         if constexpr (two_rows) {
             // The second row's offset is formed before the cast to int: with an unsigned offset GCC reuses the
@@ -256,7 +206,7 @@ struct SfpuDestOp : SfpuDestOpBase<SfpuDestOp<MATH, LAYOUT, ITERATIONS, TILE_SHA
  * @brief The Dest op type of an op tag on a layout.
  *
  * @tparam OP: Op tag (ckernel::op).
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the tiles, see @ref dest_layout and @ref fpu_dest_layout.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the tiles, see @ref dest_layout.
  * @tparam ITERATIONS: Number of SFPI rows per face.
  * @tparam TILE_SHAPE: Dest tile shape the indices are measured in.
  * @note SM32 tiles are loaded and stored as I32 (raw); their math converts to and from sign-magnitude.

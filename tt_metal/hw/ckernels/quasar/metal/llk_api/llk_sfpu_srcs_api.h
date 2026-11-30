@@ -12,7 +12,6 @@
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_math_eltwise_sfpu_common.h"
-#include "llk_sfpu/ckernel_sfpu_dest.h"
 #include "llk_sfpu/ckernel_sfpu_srcs.h"
 #include "llk_srcs.h"
 
@@ -40,13 +39,12 @@ inline void llk_sfpu_srcs_set_l1(
 /**
  * @brief Configure the unary SrcS SFPU pipeline: unpack (UNP_S), pack (PACK1) and SFPU.
  *
- * @param unpack_S_dst_format: SrcS format (also selects 32-bit SrcS mode).
- * @param pack_S_src_format: SrcS source format for the packer.
+ * @param srcs_format: SrcS register format (unpack destination and pack source); selects 32-bit SrcS mode.
  */
-inline void llk_sfpu_srcs_unary_configure(const DataFormat unpack_S_dst_format, const DataFormat pack_S_src_format) {
-    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(unpack_S_dst_format);
-    _llk_unpack_configure_unary_<p_unpacr::UNP_S>(unpack_S_dst_format);
-    _llk_pack_hw_configure_<p_pacr::PACK1, false>(pack_S_src_format, ckernel::ReluConfig::none());
+inline void llk_sfpu_srcs_unary_configure(const DataFormat srcs_format) {
+    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(srcs_format);
+    _llk_unpack_configure_unary_<p_unpacr::UNP_S>(srcs_format);
+    _llk_pack_hw_configure_<p_pacr::PACK1, false>(srcs_format, ckernel::ReluConfig::none());
     _llk_unpack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(srcs_32bit_mode);
     _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(srcs_32bit_mode);
     _llk_math_eltwise_sfpu_init_();
@@ -55,13 +53,12 @@ inline void llk_sfpu_srcs_unary_configure(const DataFormat unpack_S_dst_format, 
 /**
  * @brief Configure the binary SrcS SFPU pipeline: unpack (UNP_S), pack (PACK1) and SFPU.
  *
- * @param unpack_S_dst_format: SrcS format (also selects 32-bit SrcS mode).
- * @param pack_S_src_format: SrcS source format for the packer.
+ * @param srcs_format: SrcS register format (unpack destination and pack source); selects 32-bit SrcS mode.
  */
-inline void llk_sfpu_srcs_binary_configure(const DataFormat unpack_S_dst_format, const DataFormat pack_S_src_format) {
-    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(unpack_S_dst_format);
-    _llk_unpack_configure_unary_<p_unpacr::UNP_S>(unpack_S_dst_format);
-    _llk_pack_hw_configure_<p_pacr::PACK1, false>(pack_S_src_format, ckernel::ReluConfig::none());
+inline void llk_sfpu_srcs_binary_configure(const DataFormat srcs_format) {
+    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(srcs_format);
+    _llk_unpack_configure_unary_<p_unpacr::UNP_S>(srcs_format);
+    _llk_pack_hw_configure_<p_pacr::PACK1, false>(srcs_format, ckernel::ReluConfig::none());
     _llk_unpack_srcs_config_<1 /*INSTRN_COUNT*/, 1 /*INSTRN_LOOP_COUNT*/>();
     _llk_unpack_srcs_binary_mop_config_(ckernel::trisc::BFD_ID_UNP2_SLICE0, ckernel::trisc::BFD_ID_UNP2_SLICE1);
     _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(srcs_32bit_mode);
@@ -78,7 +75,7 @@ inline void SfpuSrcsOpCommon<Op>::pack(const std::uint32_t l1_addr_16B, const Da
 // Op::init_op() runs after the SFPU init so its state (e.g. the LoadMacro replay) is not reset.
 template <typename Op>
 inline void SfpuSrcsOpBase<Op, 1>::init() {
-    llk_sfpu_srcs_unary_configure(Op::Layout::format, Op::Layout::format);
+    llk_sfpu_srcs_unary_configure(Op::Layout::format);
     Op::init_op();
 }
 
@@ -118,7 +115,7 @@ inline void SfpuSrcsOpBase<Op, 1>::run(const std::uint32_t num_tiles) {
 
 template <typename Op>
 inline void SfpuSrcsOpBase<Op, 2>::init() {
-    llk_sfpu_srcs_binary_configure(Op::Layout::format, Op::Layout::format);
+    llk_sfpu_srcs_binary_configure(Op::Layout::format);
     Op::init_op();
 }
 
