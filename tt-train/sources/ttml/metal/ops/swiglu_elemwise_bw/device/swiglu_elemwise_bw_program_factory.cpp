@@ -95,7 +95,7 @@ tt::tt_metal::ProgramDescriptor SwigluElemwiseBwProgramFactory::create_descripto
         make_writer_kernel_descriptor(all_cores, writer_ct_args, {}, kWriterKernelPath));
 
     std::vector<uint32_t> compute_g1_args = {num_rows_g1, block_size, Wt};
-    // BF16 DEST: swiglu_gate_bw_block's silu_bw_tile evaluates a BF16 DEST (see swiglu_gate_bw_compute.hpp).
+    // BF16 DEST: swiglu_gate_bw_block's swiglu_gate_bw_tile evaluates a BF16 DEST (see swiglu_gate_bw_compute.hpp).
     program.kernels.push_back(make_compute_kernel_descriptor(
         core_group_1, compute_g1_args, {}, kComputeKernelPath, /*fp32_dest_acc_en=*/false));
 
