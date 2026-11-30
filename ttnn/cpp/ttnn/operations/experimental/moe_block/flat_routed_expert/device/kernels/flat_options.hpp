@@ -111,8 +111,9 @@ constexpr uint32_t row_tiles_per_pass = get_named_compile_time_arg_val("row_tile
 // x blocks), else a sub-block's
 constexpr uint32_t x_row_tiles = get_named_compile_time_arg_val("x_row_tiles");
 constexpr uint32_t x_rows_per_sub_block = x_row_tiles * 32;
-// x blocks (of x_row_tiles row tiles) the gate/up core's x ring holds
-constexpr uint32_t x_ring_blocks = get_named_compile_time_arg_val("x_ring_blocks");
+// x blocks (of x_row_tiles row tiles) the gate/up core's x ring holds (the plan's x_ring_blocks counts blocks of a
+// sub-block's row tiles: x_ring_xblocks is that x row_tiles_per_sub_block / x_row_tiles)
+constexpr uint32_t x_ring_xblocks = get_named_compile_time_arg_val("x_ring_xblocks");
 
 // ---- down and y ----
 // down cores

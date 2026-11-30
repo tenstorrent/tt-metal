@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/assert.h"
 #include "expert_schedule.hpp"
 #include "flat_accessors.hpp"
 #include "flat_options.hpp"
@@ -329,6 +330,7 @@ private:
         // the trailers in flight, this writer's turns: 32 rows of a unit each. Row r's trailer is writer
         // (first_row + r) % W's: one division a unit, then a counter.
         const uint32_t first = state.tile_rows_issued;
+        ASSERT(state.trailer_writers != 0);  // (set_flat_combine_report fills it: every y writer)
         const uint32_t first_owner = (first_row + first) % state.trailer_writers;
         auto next_owner = [&](uint32_t owner) { return owner + 1 == state.trailer_writers ? 0 : owner + 1; };
         const uint32_t stage = state.words + kWordsTrailerStageBytes + unit * 32 * fmt::kTrailerBytes;

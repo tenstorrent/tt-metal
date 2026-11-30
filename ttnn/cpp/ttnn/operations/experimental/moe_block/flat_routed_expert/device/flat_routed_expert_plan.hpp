@@ -52,7 +52,7 @@ struct FlatRoutedExpertPlan {
     // whole gate / up tile pairs a gate/up core (0 with 16-column units: units_per_core)
     uint32_t gate_up_pairs_per_core = 1;
     uint32_t row_tiles_per_sub_block = 1;  // row tiles (32 rows) a gate/up sub-block
-    uint32_t x_ring_blocks = 24;           // the gate/up cores' x ring (K-blocks)
+    uint32_t x_ring_blocks = 24;           // the gate/up cores' x ring: K-blocks of row_tiles_per_sub_block row tiles
     uint32_t gate_up_dst_tiles = 8;        // DST tiles a gate/up sub-block may use
     bool gate_up_row_passes = false;     // gate/up runs a sub-block's K-blocks once a row tile (the x ring holds them)
     uint32_t sub_blocks_per_expert = 1;  // the capacity's sub-blocks (m rounded up to whole sub-blocks)

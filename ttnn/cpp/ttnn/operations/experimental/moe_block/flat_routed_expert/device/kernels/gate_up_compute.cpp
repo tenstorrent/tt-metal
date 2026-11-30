@@ -93,14 +93,19 @@ FORCE_INLINE void matmul_rows_init(uint32_t rows) {
 uint32_t weight_blocks_freed = 0;
 uint32_t weight_blocks_landed = 0;  // stream blocks known to have landed (waited for once, not every pass)
 
-// Waits for stream block `block` (in ring slot `ring_slot`) and returns its tile offset from the weight CB's read
-// pointer, which sits at ring slot weight_blocks_freed % ring_blocks (blocks are freed by count). A block is waited for
-// once: the unpack thread's waits are on the matmul's critical path.
-FORCE_INLINE uint32_t weight_block(uint32_t block, uint32_t ring_slot) {
+// Waits for stream block `block` to land. A block is waited for once: the unpack thread's waits are on the matmul's
+// critical path.
+FORCE_INLINE void wait_weight_block(uint32_t block) {
     if (block + 1 > weight_blocks_landed) {
         cb_wait_front(weight_cb, (block + 1 - weight_blocks_freed) * weight_block_tiles);
         weight_blocks_landed = block + 1;
     }
+}
+
+// Waits for stream block `block` (in ring slot `ring_slot`) and returns its tile offset from the weight CB's read
+// pointer, which sits at ring slot weight_blocks_freed % ring_blocks (blocks are freed by count).
+FORCE_INLINE uint32_t weight_block(uint32_t block, uint32_t ring_slot) {
+    wait_weight_block(block);
     return static_cast<uint32_t>(
                static_cast<int32_t>(ring_slot) - static_cast<int32_t>(weight_blocks_freed % ring_blocks)) *
            weight_block_tiles;
@@ -217,11 +222,7 @@ FORCE_INLINE void compute_sub_block_in_row_passes(
         for (uint32_t block = 0; block < blocks_per_load; ++block) {
             // (block by block: grouped waits / frees cost the x chain its slack)
             cb_wait_front(x_cb, x_block_tiles);
-            const uint32_t wb = first_block + block;
-            if (wb + 1 > weight_blocks_landed) {
-                cb_wait_front(weight_cb, (wb + 1 - weight_blocks_freed) * weight_block_tiles);
-                weight_blocks_landed = wb + 1;
-            }
+            wait_weight_block(first_block + block);
             const uint32_t w_offset =
                 static_cast<uint32_t>(freeing ? w_base : w_base + static_cast<int32_t>(block * weight_block_tiles));
             matmul_x_block<pass_row_tiles>(0, w_offset, pass_rows);
