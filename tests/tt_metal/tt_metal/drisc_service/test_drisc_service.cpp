@@ -277,7 +277,7 @@ TEST_F(DriscService, KernelServesSlotCommands) {
     device().umd.read_from_device(batch_single_dst.data(), chip_id, tensix, batch_single_dst_addr, batch_bytes);
     constexpr uint32_t entry_words = entry_bytes / sizeof(uint32_t);
     for (uint32_t i = 0; i < batch_copies; i++) {
-        const auto first = static_cast<std::ptrdiff_t>(i * entry_words);
+        const auto first = static_cast<std::ptrdiff_t>(i) * entry_words;
         const std::vector<uint32_t>& dst = is_local(i) ? batch_local_dst : batch_single_dst;
         EXPECT_TRUE(std::equal(dst.begin() + first, dst.begin() + first + entry_words, batch_pattern.begin() + first))
             << "batch " << i / batch_entries << " entry " << i % batch_entries;
