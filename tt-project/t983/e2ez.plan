@@ -1,0 +1,2 @@
+# t983: e2e on the landing head 14ba7cfd9dda (base 10 s step-cache default; same tree as 1b931ed8ef05, message rewritten): 2 seeds, cache off against the default, the pipeline's own warm-up on rung 73728
+e2e10z 14ba7cfd9dda e2e10z 243 t2v:cam1:0,t2v:cam2:1 off:default /home/smarton/fasth3/data/t932/cases-cam 73728
