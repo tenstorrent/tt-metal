@@ -3,7 +3,7 @@
 Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`. Result folder
 `/home/smarton/fasth3/private/lcm-sampler/` (LCM.txt holds the tables), raw data `/home/smarton/fasth3/data/t1039/`.
 
-## State at 03:18 PST 11-30
+## State at 03:21 PST 11-30
 - Step 1, comfy-check: **yes** (LCM.txt, cites at ComfyUI 77a66bf3; host test `test_lcm_step_matches_comfy_sample_lcm`).
 - Rule written first: `tt-project/t1039/RULES.txt` (commit 3b6f34716e6; never rewrite it).
 - **v1t-8f: keeps Euler (not better: floor25).** 12 pairs: Euler 0.490, LCM 0.441, LCM lower in 7 of 12, S 0.088; per
@@ -15,8 +15,10 @@ Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`. Resul
   Logo (boxes checked): Euler 0.87, LCM 0.75, L 0.046: better. `verdict_v1t-6f.txt`. Note sent 03:15 PST.
 - The pairs page exists: `lcm-sampler/index.html` (12 pairs at 8 forwards, 4 at 6; made 03:13 PST by `page1039`).
 - v1t 8f audio (C3, 12 pairs, served export, Euler/LCM): -11.4/-12.0 LUFS, range 5.1/5.5 LU, crest 13.9/14.3 dB, words
-  98.8 %/98.8 %, no flags: not worse. Note sent 03:17 PST. VBench (C2) and the background tool (C4) still run in
-  `table1039`; their lines go into LCM.txt at the next wake (they gate nothing after the miss).
+  98.8 %/98.8 %, no flags: not worse. Note sent 03:16 PST.
+- v1t 8f background tool (C4): swim Euler 0.094, LCM 0.093 px a frame, ratio 1.026, no pair counts by the tool's rule
+  (still camera): LCM swims no more. In LCM.txt; note sent 03:24 PST. VBench (C2) still scores through `fasth3-score`
+  (exabox jobs 244873, 244874; `table1039` waits on it); its line goes into LCM.txt at the next wake (gates nothing).
 - mystic-8f, mystic-6f: pending. `chain1039` label `mystic`: blx04 job 599 submitted 03:08 PST (24 clips: 8 and 6
   forwards seed 42 both arms, then Euler seeds 43-44 at 8 forwards for Mystic's own S and L; resumes over 600 s jobs).
 - Nothing landed. A miss is a proposal with playable pairs (`index.html`, made by `judge1039.py page`), never a landing.
@@ -24,7 +26,9 @@ Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`. Resul
 ## Code on the branch (not on ltx-rt)
 - `8c6b0079adf1` LCM sampler behind `MINIMAX_H3_SAMPLER=euler|lcm`, Euler by default (`policy.SAMPLER_LCM_DEFAULT` empty).
 - `fd5c6682578` the lean review's two fixes: the noise seed wraps at 2**64; LCM with step endpoints (HyperFlow) raises.
-  Host suite on it: 269 passed, 1 skipped. No test of its own for these lines yet.
+  Host suite on it: 269 passed, 1 skipped.
+- `92511d28a96` the seed as one helper, `MiniMaxH3Scheduler.lcm_noise_generator(seed)`, with its test (seed + 1, wraps).
+  Host suite on it: 270 passed, 1 skipped. The endpoints refusal still has no test of its own.
 - Commit 2 as a patch, unused after the miss: `tt-project/t1039/commit2-v1t-8f-default.patch`.
 - Prepared landing head L2 `2c43806c270c` (branch ref `...-land`, never pushed) is OUT OF DATE: it lacks the fixes and
   holds the v1t 8-forward default that missed. Lean review of it: fail (`runs/3771/ponytail.json`). Its default-path run
@@ -48,9 +52,9 @@ Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`. Resul
 2. Read `table1039.results` and the verdict files; per-cell lines 5-6 of LCM.txt (`mystic-8f: ...`, `mystic-6f: ...`);
    a `result:` note per Mystic cell with PST times; the guards of v1t 8 (VBench, audio, background tool) into LCM.txt.
 3. Look at `lcm-sampler/look/*.jpg` for the pairs not yet seen (AI on stills: say so). Seen so far: all 12 8-forward
-   pairs of v1t and cases 2 and 3 at 6 forwards (no new artifact; LCM.txt 'Looks'). Open: v1t 6f cases 1 and 4, Mystic.
+   pairs of v1t and all 4 at 6 forwards (no new artifact; LCM.txt 'Looks'). Open: Mystic.
 4. Only if a Mystic cell passes its own rows (LCM lower in all 4 pairs, mean gain over Mystic's S*sqrt(3), logo gain over
-   its L, guards C1-C4): a landing head on origin/ltx-rt = `8c6b0079adf1` + `fd5c6682578` + one commit with the
+   its L, guards C1-C4): a landing head on origin/ltx-rt = `8c6b0079adf1` + `fd5c6682578` + `92511d28a96` + one commit with the
    Mystic entry in `policy.SAMPLER_LCM_DEFAULT` and its test (model on commit2's patch; `("text", 8)` or `("text", 6)`,
    `("dense",)`). Then a tree copy `/home/smarton/fasth3/data/t1039/tree-<sha12>`, a default-path device run on that
    exact head (a `mysticdefault` label must be added to drive_t1039.py, run1039.sh and post1039.py, as `v1tdefault`),
