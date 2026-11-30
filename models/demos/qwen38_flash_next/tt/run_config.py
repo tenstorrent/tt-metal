@@ -54,6 +54,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_MTP_FUSE_HIFI4         | MTP fuse norms / projections HiFi4 + fp32  | 1       |
 | QWEN38_SPEC_READ_CQ           | spec step reads on a 2nd command queue     | 1       |
 | QWEN38_VERIFY_NGRAM_BF16      | verify n-gram embeddings in a bf16 row     | 1       |
+| QWEN38_VERIFY_CHIP_ROWS       | verify inputs: one per-chip row, one write | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -236,6 +237,14 @@ SPEC_ACCEPT_ON_DEVICE_ENV = "QWEN38_SPEC_ACCEPT_ON_DEVICE"
 # the row token rows (the default). On by default (an optimization, the same bf16 values reach the PLE layer); off is
 # the old layout, for comparing the two on the Galaxy.
 VERIFY_NGRAM_BF16_ENV = "QWEN38_VERIFY_NGRAM_BF16"
+# TEN-150: a speculative verify step's host inputs as ONE per-chip uint32 row (tt/slots.py VerifyChipRowLayout): every
+# input set's state row, the row's token ids and only the chip's own user's n-gram embeddings (gathered along the mesh
+# row on device, once for every set), filled in place in a persistent host buffer whose host tensor is borrowed, not
+# built (PersistentChipRows). One host-to-device write per step instead of two, ~4x fewer bytes, no host tensor
+# construction. On by default: the unpacked inputs are bitwise the old ones (host emulation in
+# tests/test_speculative.py; Galaxy check tests/test_galaxy_verify_inputs.py chip-rows). Off is the old layout (per-chip
+# position rows + row token rows, QWEN38_VERIFY_ROW_TOKENS), for comparing the two on the Galaxy.
+VERIFY_CHIP_ROWS_ENV = "QWEN38_VERIFY_CHIP_ROWS"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -290,6 +299,7 @@ SWITCH_ENVS = (
     VERIFY_NGRAM_BF16_ENV,
     ROW_READ_MESH_ENV,
     PLAIN_READ_CQ_ENV,
+    VERIFY_CHIP_ROWS_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -670,6 +680,8 @@ class RunConfig:
     # wait for the writes and they overlap the host's token work. On by default (an optimization, the same ids); it
     # needs the second command queue (run_config.command_queues), else the step reads on DECODE_CQ as before.
     plain_read_cq: bool = True
+    # A verify step's inputs in one per-chip row, one write per step (VERIFY_CHIP_ROWS_ENV).
+    verify_chip_rows: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -739,6 +751,7 @@ class RunConfig:
             verify_ngram_bf16=env_flag(VERIFY_NGRAM_BF16_ENV, default=True, environ=environ),
             row_read_mesh=env_flag(ROW_READ_MESH_ENV, default=True, environ=environ),
             plain_read_cq=env_flag(PLAIN_READ_CQ_ENV, default=True, environ=environ),
+            verify_chip_rows=env_flag(VERIFY_CHIP_ROWS_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -960,6 +973,10 @@ def active_config(model, traced, sample_on_device=False):
     }
     mtp = getattr(model, "mtp", None)
     if mtp is not None:  # the draft head's fuse arithmetic (Task 143), read from the built head; only with a head
+        # The verify step's input layout (chip / row / one: Qwen38FlashNextModel._verify_row_mode, TEN-150):
+        # speculative decoding needs the head.
+        row_mode = getattr(model, "_verify_row_mode", None)
+        config["verify_inputs"] = row_mode() if callable(row_mode) else "n/a"
         config["mtp_fuse"] = "hifi4" if mtp.fuse_compute is not None else "default"
     config["tt_metal"] = tt_metal_commit()
     return config

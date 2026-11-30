@@ -47,6 +47,7 @@ Asserts nothing about bitwise equality (a diagnostic): it fails only when the ru
 """
 
 import os
+from collections.abc import Mapping
 
 import pytest
 import torch
@@ -300,7 +301,7 @@ def _compare_inputs(log, plain, step0, rows, cols):
             return {}
         if isinstance(obj, ttnn.Tensor):
             return {prefix: obj}
-        if isinstance(obj, dict):
+        if isinstance(obj, Mapping):  # a dict, or a verify set's lazily sliced n-gram rows (model.VerifySetRows)
             out = {}
             for key, v in obj.items():
                 out.update(tensors(v, f"{prefix}.{key}"))
