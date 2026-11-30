@@ -30,6 +30,7 @@ driver that lives outside ``tests/sources/``.
 
 import atexit
 import collections
+import contextlib
 import datetime
 import gc
 import json
@@ -38,30 +39,25 @@ import os
 import re
 import signal
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn, Optional
 
-from helpers.target_config import is_ttsim
+from helpers.chip_architecture import cli_flag_given
+from helpers.target_config import is_ttsim, simulator_path
 from ttsim_error import parse_ttsim_error
 
-# ttsim runs in-process (no SimulationServer). Its init must complete before the
-# skip_for_* markers in this plugin call get_chip_architecture() (which reaches
-# check_context()) at module-load time.
-# TT_METAL_SIMULATOR is the canonical env var (matches tt-metal runtime and the ttsim README);
-# TT_UMD_SIMULATOR_PATH is kept as an alias for the existing RTL-simulator workflow.
-# Gate on --run-simulator so the env var being set doesn't force a ttsim init on silicon runs,
+# Gate on --run-simulator so a set simulator path doesn't force a ttsim init on silicon runs,
 # and skip --compile-producer (it only compiles ELFs and never talks to a device). xdist workers
 # inherit env vars but not the controller's argv, so trust the env var when PYTEST_XDIST_WORKER
-# is set.
-_SIMULATOR_PATH = os.environ.get("TT_METAL_SIMULATOR") or os.environ.get(
-    "TT_UMD_SIMULATOR_PATH"
-)
+# is set. simulator_path() reads TT_METAL_SIMULATOR, then TT_UMD_SIMULATOR_PATH.
+_SIMULATOR_PATH = simulator_path() or None
 _IS_XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ
 # Skips ttexalens after setup_build fills the paths, and the session-end perf combine.
 _HARDWARE_FREE = os.environ.get("LLK_HARDWARE_FREE") == "1"
 _SHOULD_RUN_SIMULATOR = _IS_XDIST_WORKER or (
-    "--run-simulator" in sys.argv and "--compile-producer" not in sys.argv
+    cli_flag_given("--run-simulator") and not cli_flag_given("--compile-producer")
 )
 if _SHOULD_RUN_SIMULATOR and is_ttsim(_SIMULATOR_PATH):
     from ttexalens import tt_exalens_init as _tt_exalens_init
@@ -82,11 +78,23 @@ import helpers.order_processing as order_processing
 import helpers.utils as utils_module
 import pytest
 import torch
-from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from helpers.chip_architecture import (
+    ChipArchitecture,
+    chip_architecture_detected,
+    get_chip_architecture,
+    no_simulator_architecture_error,
+    pcie_architecture,
+    simulator_architecture,
+)
 from helpers.device import LLKAssertException
 from helpers.format_config import InputOutputFormat
 from helpers.logger import configure_logger, logger
-from helpers.perf.core import PerfConfig, PerfReport, combine_perf_reports
+from helpers.perf.core import (
+    CODE_SHIFTS,
+    PerfConfig,
+    PerfReport,
+    combine_perf_reports,
+)
 from helpers.simulation_server import SimulationServer, pid_alive
 from helpers.test_config import BuildMode, TestConfig, process_coverage_run_artefacts
 from ttexalens import check_context, tt_exalens_init
@@ -104,8 +112,8 @@ _SIM_HOST_PID_KEY = "llk_sim_host_pid"
 
 
 # This is a workaround for this issue: https://github.com/tenstorrent/tt-exalens/issues/958
-# In a nutshell, everything except Tensix GPRs is accessible over NoC, thus ignoring that allows us to dump
-# most of the Tensix state, without causing any runtime issues.
+# In a nutshell, everything except Tensix GPRs is accessible over NoC; TensixState.fetch reads GPRs
+# from a BRISC-made L1 copy instead (silicon only).
 # Quasar is a no-op: ttexalens has no Tensix register description yet
 # (hardware/quasar/device.py raises NotImplementedError).
 def override_gprs_used_by_tensix_dump():
@@ -248,6 +256,13 @@ def pytest_addoption(parser):
         "truncated at session start; one that cannot be is a usage error). Reporting "
         "only, except that the sweep's records are required: a sweep cell whose record "
         "is not written fails.",
+    )
+    parser.addoption(
+        "--ulp-variants",
+        default=None,
+        metavar="PATH",
+        help="Write one JSON record per SFPU ULP sweep cell built (its node, op, key and "
+        "build directory) to PATH, truncated at session start; for helpers.ulp_affected.",
     )
     parser.addoption(
         "--ulp-emit",
@@ -429,6 +444,32 @@ _RECORD_TEST_ORDER: bool = False
 _UNIFIED_ORDER_FILE: str = "DEFAULT"
 
 
+def _verify_chip_architecture() -> None:
+    """Refuse a session whose architecture is not the one the hardware in front of it reports.
+
+    The architecture is resolved at import, from ``CHIP_ARCH`` or by probing, before pytest has
+    parsed ``--run-simulator`` (a flag that comes from the ini file's ``addopts`` is invisible
+    that early). Checking it here, against the target pytest settled on, is what keeps a stale
+    ``CHIP_ARCH`` or a missed flag from compiling for one architecture and running on another.
+    """
+    if TestConfig.TEST_TARGET.run_simulator:
+        present, where = simulator_architecture(), "the simulator's soc_descriptor.yaml"
+        # The descriptor is the only thing that can disagree here, so a session that detected its
+        # architecture without one took it from the card and would run those kernels on the
+        # simulator. No simulator at all is a plainer mistake, reported further down.
+        if present is None and simulator_path() and chip_architecture_detected():
+            raise pytest.UsageError(no_simulator_architecture_error())
+    else:
+        present, where = pcie_architecture(), "the card this harness runs on"
+    if present is None or present == TestConfig.CHIP_ARCH:
+        return
+
+    raise pytest.UsageError(
+        f"This session targets {TestConfig.CHIP_ARCH.value}, but {where} is {present.value}. "
+        f"Set CHIP_ARCH={present.value}, or unset CHIP_ARCH to take the detected one."
+    )
+
+
 def pytest_configure(config):
     _ensure_suite_pythonpath(config)
 
@@ -513,6 +554,18 @@ def pytest_configure(config):
 
     TestConfig.TEST_TARGET.update_from_pytest_config(config)
 
+    # Nothing to check where no kernel will run: a hardware-free session picks its architecture
+    # with CHIP_ARCH, and a producer or a collection only compiles (collection still reads the
+    # card's architecture, it just runs nothing on it). Workers inherit the architecture the
+    # controller already checked.
+    if (
+        worker_id == "master"
+        and not _HARDWARE_FREE
+        and TestConfig.BUILD_MODE is not BuildMode.PRODUCE
+        and not config.option.collectonly
+    ):
+        _verify_chip_architecture()
+
     global _RECORD_TEST_ORDER, _UNIFIED_ORDER_FILE
 
     if _RECORD_TEST_ORDER := config.getoption("--record-test-order"):
@@ -545,6 +598,11 @@ def pytest_configure(config):
     if config.getoption("--ulp-measure"):
         # Set in the workers too; only the file preparation below is master-only.
         utils_module._ULP_MEASURE_PATH = config.getoption("--ulp-measure")
+    if config.getoption("--ulp-variants"):
+        from . import ulp_affected
+
+        # Set in the workers too; only the truncation below is master-only.
+        ulp_affected.VARIANTS_PATH = Path(config.getoption("--ulp-variants")).absolute()
 
     log_file = "pytest_errors.log"
     if not hasattr(config, "workerinput"):  # executed only by master pytest runner
@@ -560,6 +618,9 @@ def pytest_configure(config):
             raise pytest.UsageError(
                 f"--ulp-measure: cannot prepare the file: {exc}"
             ) from exc
+        if config.getoption("--ulp-variants"):
+            ulp_affected.VARIANTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            ulp_affected.VARIANTS_PATH.write_text("")
         # Refresh order folder with setup_files function
         order_processing.setup_files(TestConfig.ARTEFACTS_DIR / "order_records", True)
         if os.path.exists(log_file):
@@ -748,7 +809,15 @@ def _select_node_list(config, items):
     wanted = {
         line.strip() for line in Path(path).read_text().splitlines() if line.strip()
     }
-    selected = [item for item in items if item.nodeid in wanted]
+    order, module_order = {}, {}
+    for line in Path(path).read_text().splitlines():
+        if line.strip():
+            order.setdefault(line.strip(), len(order))
+            module_order.setdefault(line.strip().split("::")[0], len(module_order))
+    selected = sorted(
+        (item for item in items if item.nodeid in wanted),
+        key=lambda item: (module_order[item.nodeid.split("::")[0]], order[item.nodeid]),
+    )
     config.hook.pytest_deselected(
         items=[item for item in items if item.nodeid not in wanted]
     )
@@ -857,12 +926,19 @@ def _store_split_durations(session):
     reporter = config.pluginmanager.get_plugin("terminalreporter")
     if reporter is None:
         return
-    for reports in reporter.stats.values():
-        for report in reports:
-            if isinstance(report, pytest.TestReport):
-                durations[report.nodeid] = (
-                    durations.get(report.nodeid, 0.0) + report.duration / workers
-                )
+    reports = [
+        r
+        for rs in reporter.stats.values()
+        for r in rs
+        if isinstance(r, pytest.TestReport)
+    ]
+    total = sum(r.duration for r in reports)
+    start = getattr(config, "_llk_split_start", None)
+    scale = (time.perf_counter() - start) / total if start and total else 1 / workers
+    for report in reports:
+        durations[report.nodeid] = (
+            durations.get(report.nodeid, 0.0) + report.duration * scale
+        )
     path.write_text(json.dumps(durations))
 
 
@@ -1148,6 +1224,10 @@ def pytest_runtest_setup(item):
     if _worker_fatal is not None:
         _fail_xdist_worker(item, _worker_fatal)
 
+    stop_at = os.environ.get("LLK_STOP_AT")
+    if stop_at and datetime.datetime.now().timestamp() > float(stop_at):
+        pytest.skip("past the LLK_STOP_AT deadline")
+
     if _sim_host_pid is not None and not pid_alive(_sim_host_pid):
         _fail_xdist_worker(
             item, f"Simulation host (PID {_sim_host_pid}) is no longer running."
@@ -1172,6 +1252,7 @@ def pytest_runtest_setup(item):
 def pytest_sessionstart(session):
     if hasattr(session.config, "workerinput"):
         return
+    session.config._llk_split_start = time.perf_counter()
     # Under xdist no test runs on the controller; start the host before xdist's (trylast)
     # pytest_sessionstart spawns the workers.
     if (
@@ -1209,8 +1290,12 @@ def _dump_perf_report(test_module: str, worker_id: str, report: PerfReport):
     """Write this worker's raw and post-processed CSVs of the module, over every chunk of it the worker ran."""
     # More than one schema means two unrelated tests/ops share this module (split them into separate files) or one
     # test emits inconsistent columns across its sweep.
+    # Keyed by the output directory too: each code position dumps into its own directory, and a
+    # shared key would carry position 0's rows into every other position's file.
     merged = _module_report(
-        f"{test_module}.{worker_id}", report, f"{test_module} (worker {worker_id})"
+        f"{TestConfig.PERF_DATA_DIR}/{test_module}.{worker_id}",
+        report,
+        f"{test_module} (worker {worker_id})",
     )
     merged.dump_csv(TestConfig.PERF_DATA_DIR / f"{test_module}.{worker_id}.csv")
 
@@ -1261,6 +1346,7 @@ def perf_report(request, worker_id):
     test_module = request.path.stem
 
     temp_report = PerfReport()
+    PerfConfig.SHIFT_REPORTS = {shift: PerfReport() for shift in CODE_SHIFTS[1:]}
 
     try:
         yield temp_report
@@ -1274,6 +1360,24 @@ def perf_report(request, worker_id):
         return
 
     _dump_perf_report(test_module, worker_id, temp_report)
+    for shift, report in PerfConfig.SHIFT_REPORTS.items():
+        with _shift_output(shift):
+            _dump_perf_report(test_module, worker_id, report)
+
+
+@contextlib.contextmanager
+def _shift_output(shift):
+    saved_dir, saved_tag = TestConfig.PERF_DATA_DIR, os.environ.get("PERF_RUN_TAG")
+    TestConfig.PERF_DATA_DIR = TestConfig.ARTEFACTS_DIR / f"temp_perf_data_p{shift}"
+    os.environ["PERF_RUN_TAG"] = f"p{shift}"
+    try:
+        yield
+    finally:
+        TestConfig.PERF_DATA_DIR = saved_dir
+        if saved_tag is None:
+            os.environ.pop("PERF_RUN_TAG", None)
+        else:
+            os.environ["PERF_RUN_TAG"] = saved_tag
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -1343,6 +1447,9 @@ def pytest_sessionfinish(session):
 
     if not _HARDWARE_FREE and TestConfig.BUILD_MODE != BuildMode.PRODUCE:
         combine_perf_reports()
+        for shift in CODE_SHIFTS[1:]:
+            with _shift_output(shift):
+                combine_perf_reports()
 
         # This was set by pytest CLI argument in pytest_configure call
         if _RECORD_TEST_ORDER:
