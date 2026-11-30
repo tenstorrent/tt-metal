@@ -36,18 +36,6 @@ inline void calculate_swiglu_gate_bw() {
     // The SFPU has few LRegs: x, dL/dh and up are read from DEST where they are used rather than held.
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-#if defined(ARCH_WORMHOLE)
-        // Wormhole's multiply gives a NaN the sign of its product, which the pack stores as an infinity of that
-        // sign: a NaN input becomes the positive NaN first.
-        v_if(sfpi::is_nan(vFloat(dst_reg[kTile + d]))) {
-            dst_reg[kTile + d] = std::numeric_limits<float>::quiet_NaN();
-        }
-        v_endif;
-        v_if(sfpi::is_nan(vFloat(dst_reg[2 * kTile + d]))) {
-            dst_reg[2 * kTile + d] = std::numeric_limits<float>::quiet_NaN();
-        }
-        v_endif;
-#endif
         // es = exp(-|x|) * 2^64, from 2^t with t = -|x| / ln 2 split into an integer and a polynomial in the rest.
         vFloat es;
         {
@@ -112,16 +100,6 @@ inline void calculate_swiglu_gate_bw() {
             // For x <= -ln(2) * 100, s(x) < 2^-100: both products are rounded to BF16 at 2^64 times their value,
             // then scaled back. Above that, scaling back first is exact.
             v_if(x <= -69.31472778320312f) {
-#if defined(ARCH_WORMHOLE)
-                v_if(sfpi::is_nan(dgate)) {
-                    dgate = std::numeric_limits<float>::quiet_NaN();
-                }
-                v_endif;
-                v_if(sfpi::is_nan(dup)) {
-                    dup = std::numeric_limits<float>::quiet_NaN();
-                }
-                v_endif;
-#endif
                 dgate = convert<vFloat16b>(dgate, RoundMode::Nearest);
                 dup = convert<vFloat16b>(dup, RoundMode::Nearest);
             }
@@ -130,16 +108,6 @@ inline void calculate_swiglu_gate_bw() {
             dup = dup * 5.421010862427522e-20f;
         }
         v_endif;
-#if defined(ARCH_WORMHOLE)
-        v_if(sfpi::is_nan(dgate)) {
-            dgate = std::numeric_limits<float>::quiet_NaN();
-        }
-        v_endif;
-        v_if(sfpi::is_nan(dup)) {
-            dup = std::numeric_limits<float>::quiet_NaN();
-        }
-        v_endif;
-#endif
         dgate = convert<vFloat16b>(dgate, RoundMode::Nearest);
         dup = convert<vFloat16b>(dup, RoundMode::Nearest);
         // DEST holds x as BF16 bits: exponent 7:0, mantissa 14:8, sign 15. An infinite or NaN x gives a NaN dL/d(gate),
