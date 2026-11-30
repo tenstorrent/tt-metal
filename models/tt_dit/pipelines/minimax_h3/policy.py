@@ -173,12 +173,13 @@ SOL_DEFAULT_ON_REF = {
     # weights is taken out. Its reference jobs at 4 and at 8 steps reach 15 s on rows of their own: at 768x1344 and
     # at 1344x768, 3 seeds each, VBench, the background and the served audio stay level with dense. Its start-frame
     # jobs at 8 steps have no entry: on 20 seeds at 6 s and at 10 s, read blind on stills, Sol-Attn blurs the print on
-    # a moving object (a can's label) more often than dense does.
+    # a moving object (a can's label) more often than dense does. Its text jobs at 8 steps stop at 6 s for the same
+    # reason: at 10 s that look fails too (the can's print, a door's lettering, an object drawn twice).
     EROS_MAX_V1_TURBO_MYSTIC_025: {
         ("reference", 4): get_num_frames(15),
         ("reference", 8): get_num_frames(15),
         ("text", 4): get_num_frames(10),
-        ("text", 8): get_num_frames(10),
+        ("text", 8): get_num_frames(6),
         ("image", 4): get_num_frames(10),
     },
     # Turbo's reference jobs at 4 steps, 6 s and 10 s: VBench not under dense on 4 of 4 dimensions, the look level.
