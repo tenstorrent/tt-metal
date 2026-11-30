@@ -323,7 +323,10 @@ jobs:
       - name: Pack CPM cache
         if: steps.cpm-cache.outputs.save == 'true'
         run: |
-          [ -d .cpmcache ] && tar -I 'zstd -T0 --long -9' -cf .cpmcache.tar.zst .cpmcache || true
+          if [ -d .cpmcache ] && ! tar -I 'zstd -T0 --long -9' -cf .cpmcache.tar.zst .cpmcache; then
+            rm -f .cpmcache.tar.zst
+            echo "::warning::CPM cache pack failed; this job does not save the cache."
+          fi
 
       - name: Save CPM source cache (Garage S3)
         if: steps.cpm-cache.outputs.save == 'true'
