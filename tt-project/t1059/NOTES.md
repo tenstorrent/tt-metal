@@ -23,3 +23,16 @@ Next steps:
 4. ROW1.txt, index.html, sheets and clips in /home/smarton/fasth3/private/fine-noise/row1-ltx-rt/.
 5. `ttp obligation progress o278 "<evidence>"` every 2 h; `ttp obligation receipt o278 "<evidence>"` once ROW1 is checked.
 6. result.json: cells hyperflow-default, hyperflow-dense-exact, lightx2v-default, lightx2v-dense-exact; no_push.
+
+## State at 13:57 PST 11-30
+- Job 710 (hf-default) ended clean in 255 s with 6 clips: the two cells' clips (hf-served-default s42, s43) and the
+  bisect arms hf-served-dense and hf-served-sol for both seeds. Defaults resolved at run time: 8 forwards = 2 low-res
+  dense (latent 32x56) + 3 dense + 3 Sol-Attn sparse (record dense_steps DDDDDSSS, first two with first_stage true),
+  Euler, step cache default '', shifts 12 / 3, the file's 9-point grid. The denoise is bucketed but NOT traced
+  (trace_denoise false: the 4x8 preset traces none; LTX_TRACED is read by no H3 code). ROW1-tail.txt says so.
+- Job 712 (hf-exact) queued at 13:55 PST behind #1048's job 711. lx-default and lx-exact follow from the chain.
+- post1059.sh runs after each job by itself (stills, tex and whole-frame measures in /home/smarton/fasth3/data/t1059/meas).
+- Windows go in windows.json, placed on meas/stills/<name>-f100.png BEFORE any measure file of that clip is opened.
+  Placed so far: see windows.json. Then `fasth3-cpu python_env/bin/python -I score1059.py` (rerun skips what exists),
+  a `ttp note "result: ..."` per cell, `ttp obligation progress o278`, then ROW1-head.txt, `python -I row1059.py`,
+  the receipt and result.json.

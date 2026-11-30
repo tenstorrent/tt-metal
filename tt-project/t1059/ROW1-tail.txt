@@ -1,0 +1,55 @@
+HOW IT WAS RUN
+- Tree: tt-metal ltx-rt at 8f79ff9811f4b75d5310d3cafb52e41ce23fdb2c, its own Turbo pipeline
+  (models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_turbo.py, MiniMaxH3TurboPipeline), called from a pytest
+  driver on blx04's 4x8 mesh through the broker. No ltx-server, no sulphur code, no 10Eros or Mystic weights.
+- Like for like: the same prompt (wording s4 of /home/smarton/chat-run/ref/orbit-slow.json, case 4), seeds 42 and 43,
+  243 frames (10 s) at 24 fps, 1344x768, text-to-video with audio, in every arm of both models. Within a model the two
+  arms start from the same noise (sha256 in /home/smarton/fasth3/private/fine-noise/noise/).
+- "default" arm: no H3, MiniMax or LTX switch set for the request, so the tree's own policy picks attention, low-res
+  steps, step cache, sampler and math. "dense-exact" arm: H3_SOL_DENSE_JOB=1 (the tree's per-request switch for an
+  all-dense job), MINIMAX_H3_LOWRES_STEPS=0, MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_QKV_MM_FIDELITY=hifi4,
+  MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4, MINIMAX_H3_SDPA_MM_FIDELITY=hifi4, H3_VAE_DECODER_MM_FIDELITY=HiFi4,
+  MINIMAX_H3_STEP_CACHE=0, no refine.
+- One set-up difference from "nothing set", in every arm: the denoise runs on the bucketed path serving uses
+  (MINIMAX_H3_DYNAMIC_LENGTH=0, bucket ladder 21760, 33536, 48896, 76800, 120320) instead of the 4x8 preset's
+  dynamic-length path. Reason: it is what every served clip and every earlier clip of this hunt ran on, and it
+  changes the padded sequence length, not which attention, steps or math the policy picks. The denoise is not
+  traced: the tree's 4x8 preset traces none (set-up record: trace_denoise false), and the LTX_TRACED=1 the job
+  script also sets is read by no H3 code in this tree. The audio decode ran untraced for every clip.
+- Exports: all three from the same returned frames with the tree's own exporter (models/tt_dit/utils/video.py):
+  lossless = LTX_EXPORT_LOSSLESS=1 (x264 veryfast qp 0, decodes bit-exact); /v1 = the exporter's default (x264
+  ultrafast crf 20, no sharpen); crf 17 = LTX_EXPORT_PRESET=veryfast LTX_EXPORT_CRF=17, no sharpen.
+- Measures: the chat agent's tools, unchanged (/home/smarton/chat-run/finenoise.py, bandnoise.py, look.py). They
+  reproduce the reference numbers exactly (measures/refs-*.jsonl): Chili tex_ratio 0.447, fur 2.13 / 3.27, whole frame
+  1.90 / 3.47; our Mystic 8 dense 0.470, 3.62 / 5.68, 2.26 / 3.94.
+- Windows: placed for each clip on its frame-100 still (stills/) before any measure of that clip was read, and not
+  moved after. The fur window is 128x128, the size at which the tools reproduce the reference fur numbers; RULE.txt
+  says 96x96 (the size of a look.py crop). The thresholds of the rule are unchanged.
+- The Mystic 8 dense reference clip is a /v1-export file and Chili's clip is Chili's own crf 17 + grain file, so the
+  /v1 table is the like-for-like one against our Mystic clip, and no table of ours is like for like with Chili's file.
+
+MODEL CARDS BESIDE WHAT RAN
+HyperFlow v1.0 (https://huggingface.co/VideoRebirthAI/hyperflow, https://github.com/Video-Rebirth/hyperflow;
+the adapter credits AnyFlow, arXiv 2605.13724):
+  card: "8 forward passes on a fixed sigma grid stored in the file (video shift 12, audio shift 3)"; "Do not pass
+  num_inference_steps"; a PEFT LoRA of rank 256, alpha 256; tasks t2va, fl2va, ref2va; benchmark clip fl2va, 124
+  frames, 1344x768, seed 0; Sol-Attn (arXiv 2607.24027) is optional. The card names no sampler, CFG, LoRA strength,
+  fps, upscale or refine pass, grain or lower render size.
+  ran: the file minimax_h3_hyperflow_8step_v1.0.safetensors (sha256 9297f450..., equal to the card's) at strength
+  1.0, 8 forwards on the file's own grid (num_inference_steps not passed), video shift 12, audio shift 3, the tree's
+  Euler sampler, no CFG, 24 fps.
+  differences: 243 frames text-to-video instead of the card's 124-frame fl2va benchmark clip (reason: the user's case
+  is the 10 s text clip). In the default arm the tree adds its own low-res first stage and Sol-Attn, which the card
+  does not ask for: the dense-exact arm is the arm without them.
+LightX2V 4-step v1.3 (https://huggingface.co/lightx2v/Minimax-h3-Turbo, https://github.com/ModelTC/Minimax-H3-Turbo,
+https://github.com/ModelTC/LightX2V scripts/minimax_h3/README.md; no paper found):
+  card: v1.3 has no settings table; its only guidance is in the repo's discussion 57: "we recommend using a video
+  flow shift of 6", 4 steps. The table of the earlier versions (v1.2) says: Steps 4, Video shift 6, Audio shift 3,
+  Sampler Euler, Resolution up to 768p, CFG off, LoRA strength 1.0 (alpha 128), 24 fps, frame counts 17*n+5.
+  ran: minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors at strength 1.0, 4 forwards, video shift 6, audio shift
+  3, Euler, no CFG, 24 fps, 1344x768 (768p).
+  differences: none in the settings the card names; 243 frames is 17*14+5. In the default arm the tree adds Sol-Attn
+  and LoFi ring matmuls for this model at 10 s: the dense-exact arm is the arm without them.
+Vendor claims above are quoted from those pages (read 11-30); neither card claims a noise or flicker level.
+
+verdict / background / landing: nothing lands from this task (no_push): it is a look and a measurement.
