@@ -233,6 +233,7 @@ struct SharedExpertSizing {
     // the kernels' gate / up pass words: width | latent tiles << 8
     std::vector<uint32_t> gate_up_pass_words(uint32_t column) const {
         std::vector<uint32_t> out;
+        out.reserve(gate_up_pass_widths[column].size());
         for (size_t pass = 0; pass < gate_up_pass_widths[column].size(); ++pass) {
             out.push_back(gate_up_pass_widths[column][pass] | (gate_up_pass_latent[column][pass] << 8));
         }
