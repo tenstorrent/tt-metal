@@ -6,8 +6,9 @@ the NVlabs `alpamayo2_edge` package. The check runs once, or again after a refer
 
 ## Official venv
 
-The official stack needs Python 3.12 and transformers 5.17. The repo stays on transformers 5.12.1, so
-the official stack gets its own venv outside the repo, at `$VENV_DIR/alpamayo-official`.
+The repo venv takes transformers 5.17 from `../requirements.txt`, which carries the checkpoint's Cosmos3
+Edge VLM. The NVlabs package, which adds the expert and the action head, needs Python 3.12, numpy 2 and
+torch 2.8, so the official stack gets its own venv outside the repo, at `$VENV_DIR/alpamayo-official`.
 
 ```bash
 cd $VENV_DIR

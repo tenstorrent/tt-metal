@@ -1,0 +1,3 @@
+# The checkpoint's VLM is transformers' cosmos3_edge, which tt_metal/python_env/requirements-dev.txt's
+# transformers does not carry. 5.17.0 is the release the official NVlabs alpamayo2-edge package pins.
+transformers==5.17.0
