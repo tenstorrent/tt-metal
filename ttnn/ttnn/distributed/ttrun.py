@@ -2445,6 +2445,8 @@ def default_multihost_mpi_args(tcp_interface: Optional[str], mpi_args: Optional[
     the exabox hosts do), then the default: exclude docker0 and lo. Warns when one choice replaces another."""
     user = list(mpi_args or [])
     args = [] if has_mca_param(user, "btl") else ["--mca", "btl", "self,tcp"]
+    if not has_mca_param(user, "btl_tcp_eager_limit"):
+        args += ["--mca", "btl_tcp_eager_limit", "262144"]  # #67692: the 64 KiB default costs multi-host bandwidth
     user_chose = [k for k in ("btl_tcp_if_include", "btl_tcp_if_exclude") if has_mca_param(user, k)]
     env_chose = {
         k: os.environ[f"OMPI_MCA_{k}"]

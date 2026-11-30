@@ -8,10 +8,10 @@
 
 #include <tracy/Tracy.hpp>
 
-#include <mesh_device.hpp>
-#include <mesh_event.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include "mesh_event_impl.hpp"
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -21,8 +21,8 @@
 #include <utility>
 
 #include <tt_stl/assert.hpp>
-#include "buffer.hpp"
-#include "device.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/device/device_impl.hpp"
 #include "llrt.hpp"
 #include "impl/context/metal_context.hpp"
@@ -31,14 +31,14 @@
 #include "dispatch/device_command.hpp"
 #include "dispatch/device_command_calculator.hpp"
 #include "event/dispatch.hpp"
-#include <tt-metalium/hal_types.hpp>
-#include "mesh_config.hpp"
-#include "mesh_coord.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include "tt-metalium/mesh/mesh_config.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
 #include "mesh_coord_utils.hpp"
-#include "mesh_workload.hpp"
+#include "tt-metalium/workload/mesh_workload.hpp"
 #include "mesh_workload_impl.hpp"
 #include "sub_device/sub_device_manager_tracker.hpp"
-#include "tt-metalium/program.hpp"
+#include "tt-metalium/workload/program.hpp"
 #include "dispatch/system_memory_manager.hpp"
 #include "trace/trace_buffer.hpp"
 #include "trace/trace_capture_buffer.hpp"
@@ -53,7 +53,7 @@
 #include "tt_metal/tools/profiler/tt_metal_tracy.hpp"
 #include "tt_metal/impl/device/dispatch.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/graph_tracking.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include <internal/mesh_device.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
 #include <distributed/mesh_device_impl.hpp>
@@ -980,8 +980,6 @@ void FDMeshCommandQueue::read_shard_from_device(
 
     auto* device = shard_view->device();
     sub_device_ids = buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids);
-    // Reading from device would clobber prefetcher cache, so reset it now
-    this->reset_prefetcher_cache_manager();
 
     if (is_sharded(shard_view->buffer_layout())) {
         auto dispatch_params = buffer_dispatch::initialize_sharded_buf_read_dispatch_params(
@@ -2186,6 +2184,9 @@ std::pair<bool, size_t> FDMeshCommandQueue::query_prefetcher_cache(uint64_t work
 void FDMeshCommandQueue::reset_prefetcher_cache_manager() { prefetcher_cache_manager_->reset(); }
 
 void FDMeshCommandQueue::invalidate_prefetcher_cache_after_pinned_write() { this->reset_prefetcher_cache_manager(); }
+
+// Reading from device would clobber prefetcher cache
+void FDMeshCommandQueue::prepare_shard_reads() { this->reset_prefetcher_cache_manager(); }
 
 int FDMeshCommandQueue::get_prefetcher_cache_sizeB() const {
     return this->prefetcher_cache_manager_->get_cache_sizeB();
