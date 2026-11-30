@@ -60,7 +60,16 @@ SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {256: 
 # residual on a 2-device Ring with one direction per link, instead of a matmul, a standalone reduce-scatter and an
 # addcmul; this blocking (12 x 8 matmul grid, M 5 / K 8 / N 8) beat the table's at the 2x2 shapes
 PAIR_PROJ_OUT_MMRS_CONFIGS: dict[tuple[int, int], FusedMMRSConfig] = {
-    (2, 2): FusedMMRSConfig(ttnn.CoreCoord(12, 8), 5, 8, 8, 1, 4, None, 1),
+    (2, 2): FusedMMRSConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(12, 8),
+        M_block_size=5,
+        K_block_size=8,
+        N_block_size=8,
+        subblock_h=1,
+        subblock_w=4,
+        num_buffers_per_channel=None,
+        chunk_width_in_mm_blocks=1,
+    ),
 }
 # SP2 x TP2 (DP8 groups): k 256 and a q chunk per local row count so each ring step's work units fit one round of the
 # 12 x 9 grid (2560 rows: 8 q chunks x 12 heads = 96 units on 108 cores) instead of two
@@ -446,6 +455,4 @@ class Flux3KleinTransformerBlock(Module):
     def pair_proj_out_mmrs_config(self) -> FusedMMRSConfig | None:
         """The fused proj_out's config on a TP pair without wrap-around, None where proj_out stays unfused."""
         parallel = self._parallel_config
-        if parallel.tensor_parallel.factor != 2:
-            return None
         return PAIR_PROJ_OUT_MMRS_CONFIGS.get((parallel.sequence_parallel.factor, parallel.tensor_parallel.factor))

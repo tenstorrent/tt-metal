@@ -548,9 +548,9 @@ class Flux3KleinModulationRows(NamedTuple):
     final_scale_plus_one: ttnn.Tensor
 
     def deallocate(self) -> None:
-        for t in (*(t for mod in self.early.values() for t in mod), *self.single, self.final_shift):
+        early = (t for mod in self.early.values() for t in mod)
+        for t in (*early, *self.single, self.final_shift, self.final_scale_plus_one):
             ttnn.deallocate(t)
-        ttnn.deallocate(self.final_scale_plus_one)
 
 
 class Flux3KleinCarry(NamedTuple):

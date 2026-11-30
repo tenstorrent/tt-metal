@@ -247,7 +247,8 @@ class Flux3KleinPipeline:
         With ``upsample``, the prompt upsampler shares the first chip of ``mesh_device``, which must be opened
         with upsampler_flux3_klein.SHARED_MESH_PARAMS, and every prompt is rewritten before it is encoded. With
         ``free_other_sizes``, a request of another size than the last one frees the CCL pairs and plans only other sizes
-        used (rebuilt on their next request), so a DP4 group holds one size's working set, not every size's."""
+        used (rebuilt on their next request), so a DP4 group holds one size's working set, not every size's. ``trace``
+        runs a text-only distilled request as one replayed trace and sets ``text_batch`` and ``decode_batch`` to 1."""
         self._upsampler_ranges = reserve_upsampler_ranges(mesh_device) if upsample else None
         self._device = mesh_device
         self._sp_axis = sp_axis
@@ -329,10 +330,10 @@ class Flux3KleinPipeline:
         if not 0 < decode_batch <= DECODE_BATCH_MAX:
             raise ValueError(f"decode_batch {decode_batch} must be 1 to {DECODE_BATCH_MAX}")
         self._decode_batch = decode_batch
-        # `trace`: a text-only distilled request (no reference, no cache) runs as ONE replayed trace (prompt encoder, every
-        # denoise step, VAE decode and uint8), one per text layout, so the host issues a handful of commands per image
-        # instead of ~10k ops. The mesh must have a trace region (TRACE_REGION_BYTES). Batched text encodes and decodes
-        # are eager-only: with `trace` they are off, so nothing allocated between replays outlives a request.
+        # `trace`: a text-only distilled request (no reference, no cache) runs as ONE replayed trace (prompt encoder,
+        # every denoise step, VAE decode and uint8), one per text layout, so the host issues a handful of commands per
+        # image instead of ~10k ops. The mesh must have a trace region (TRACE_REGION_BYTES). Batched text encodes and
+        # decodes are eager-only: with `trace` they are off, so nothing allocated between replays outlives a request.
         self._trace = trace
         self._traces: OrderedDict[tuple, tuple[Tracer, Flux3KleinPlan]] = OrderedDict()
         self._trace_scalars: dict[tuple[str, int], list] = {}
@@ -558,7 +559,8 @@ class Flux3KleinPipeline:
         """The device part of a prepared request: its image as `[size, size * 3]` uint8 rows on the host."""
         if self._traceable(prepared):
             return self._run_traced(prepared)
-        self._release_traces()  # the eager path may allocate long-lived buffers (plans, CCL pairs) a replay would overwrite
+        # the eager path may allocate long-lived buffers (plans, CCL pairs) a replay would overwrite
+        self._release_traces()
         return self._decode_rows([(prepared, *self._denoised(prepared))])[0]
 
     def _traceable(self, prepared: _Prepared) -> bool:
@@ -574,8 +576,8 @@ class Flux3KleinPipeline:
 
     def _release_traces(self) -> None:
         """Frees every image trace. Called before anything long-lived is allocated (a plan, a mask, scalars, the eager
-        path's buffers): a replay writes its intermediates where they were free at capture, so a buffer allocated after a
-        capture can be overwritten by that trace's replays."""
+        path's buffers): a replay writes its intermediates where they were free at capture, so a buffer allocated after
+        a capture can be overwritten by that trace's replays."""
         if self._traces:
             ttnn.synchronize_device(self._device)
         for tracer, _ in self._traces.values():
@@ -594,6 +596,8 @@ class Flux3KleinPipeline:
 
         t0 = time.time()
         if self._pair_freeing_size or self._free_other_sizes:
+            # frees nothing. A new text layout's pairs are allocated during its capture, after the plan miss below has
+            # released every earlier trace; a layout whose plan an eager request built already has its pairs
             self._claim_pairs((model, size, 0, prepared.text_rows), free_others=False)
         lengths = {"image": h * w, "image_cond": 0, "text": length}
         sample_ids = {"image": image_ids(h, w), "text": text_ids(length)}
