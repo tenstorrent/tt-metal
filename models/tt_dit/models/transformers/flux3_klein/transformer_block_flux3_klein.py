@@ -56,6 +56,13 @@ SP4_TP2_QFAST_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
 }
 # SP4 x TP2: k 256 where a 512 K chunk would be half padding (bit-identical to (128, 512))
 SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {256: (128, 256)}
+# SP2 x TP2 (DP8 groups): k 256 and a q chunk per local row count so each ring step's work units fit one round of the
+# 12 x 9 grid (2560 rows: 8 q chunks x 12 heads = 96 units on 108 cores) instead of two
+SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
+    2560: (320, 256),
+    2048: (256, 256),
+    512: (128, 256),
+}
 # The ring all-gather keeps the CCL row's cores x < 4 with 2 links
 RING_SDPA_CCL_ROW_START_X = 4
 # linear1 (QKV + MLP-in as one all-gather matmul): N cores of its transposed grid, and the rows from which it runs
@@ -100,6 +107,8 @@ class Flux3KleinAttention(Attention):
                 if tp == 2:
                     chunks = SP4_TP2_QFAST_RING_SDPA_CHUNKS_BY_LOCAL_ROWS.get(rows, chunks)
                     chunks = SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS.get(rows, chunks)
+            elif (sp, tp) == (2, 2):
+                chunks = SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS.get(rows, chunks)
             if chunks is None and (True, sp, tp) not in self.ring_sdpa_chunk_size_map:
                 chunks = SP4_TP2_RING_SDPA_CHUNKS
             if chunks is None:

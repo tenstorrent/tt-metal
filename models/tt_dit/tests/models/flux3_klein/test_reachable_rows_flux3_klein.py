@@ -54,7 +54,7 @@ def reachable_rows(sp: int) -> set[int]:
                 {m for m, *_ in transformer.DP4_MLP_BLOCKINGS},
             ],
         ),
-        (2, [block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)]]),
+        (2, [block.SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS, block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)]]),
     ],
     ids=["sp8", "sp4", "sp2"],
 )
