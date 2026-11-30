@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <variant>
+
+#include "ttnn/device_operation.hpp"
+#include "ttnn/operation.hpp"
+#include "ttnn/types.hpp"
+#include "indexer_fused_device_operation_types.hpp"
+#include "indexer_fused_planner.hpp"
+#include "indexer_fused_program_factory.hpp"
+
+namespace ttnn::operations::indexer_fused {
+
+// The fused DSA indexer stem: k (LayerNorm'd, written into index_kv_cache), weights (1, 1, S/G, H) and
+// q (1, H, S/G, 128), one program per chip.
+//
+// Call order (ttnn/api/ttnn/device_operation.hpp): create_output_tensors, compute_program_hash, then on a hit
+// validate_on_program_cache_hit and the factory's override_runtime_arguments, on a miss
+// validate_on_program_cache_miss and the factory's create_descriptor. The support contract and the caller
+// errors of the Python contract check are checked by the public entry before anything is allocated.
+struct IndexerFusedDeviceOperation {
+    using operation_attributes_t = IndexerFusedParams;
+    using tensor_args_t = IndexerFusedInputs;
+    using spec_return_value_t = IndexerFusedSpecs;
+    using tensor_return_value_t = IndexerFusedOutputs;
+    using program_factory_t = std::variant<IndexerFusedProgramFactory>;
+
+    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
+
+    // Given outputs, in-place refusal and the exchange scratch against the plan.
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    // The key fixes the plan and the scratch spec; only the given outputs are checked again.
+    static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
+
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
+
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
+};
+
+// The planner inputs of a call (everything Plan.__init__ reads except free L1).
+planner::PlanInputs plan_inputs_of(
+    const IndexerFusedParams& attrs,
+    const Tensor& hidden_states,
+    const Tensor& qr,
+    const Tensor& wk,
+    const Tensor& wq_b,
+    const Tensor& weights_proj,
+    const Tensor& k_norm_weight);
+
+// The memoized plan of a launched call (attributes carry the solved blocking).
+const planner::Plan& plan_of(const IndexerFusedParams& attrs, const IndexerFusedInputs& tensors);
+
+}  // namespace ttnn::operations::indexer_fused
+
+namespace ttnn::prim {
+
+ttnn::operations::indexer_fused::IndexerFusedOutputs indexer_fused(
+    const ttnn::operations::indexer_fused::IndexerFusedParams& params,
+    const ttnn::operations::indexer_fused::IndexerFusedInputs& tensors);
+
+}  // namespace ttnn::prim

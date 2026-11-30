@@ -14,26 +14,29 @@
 #include "api/tensor/noc_traits.h"
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+#include "indexer_fused_args.hpp"
 #include "indexer_fused_injector.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace dataflow_kernel_lib;
 
 void kernel_main() {
-    constexpr uint32_t cb_wk_block = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_wp_block = get_compile_time_arg_val(1);
-    constexpr uint32_t kb_a = get_compile_time_arg_val(2);
-    constexpr uint32_t Kt_a = get_compile_time_arg_val(3);
-    constexpr uint32_t Hw = get_compile_time_arg_val(4);
-    constexpr uint32_t wk_tile_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t wp_tile_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t depth_wk = get_compile_time_arg_val(7);
-    constexpr bool rope = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t cb_rot = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_trans = get_compile_time_arg_val(10);
-    constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(11);
-    constexpr uint32_t depth_wp = get_compile_time_arg_val(12);
-    constexpr auto wk_args = TensorAccessorArgs<13>();
+    namespace ct = indexer_fused::kw_inj_ct;
+    namespace ca = indexer_fused::kw_inj_common;
+    constexpr uint32_t cb_wk_block = get_compile_time_arg_val(ct::CB_WK_BLOCK);
+    constexpr uint32_t cb_wp_block = get_compile_time_arg_val(ct::CB_WP_BLOCK);
+    constexpr uint32_t kb_a = get_compile_time_arg_val(ct::KB_A);
+    constexpr uint32_t Kt_a = get_compile_time_arg_val(ct::KT_A);
+    constexpr uint32_t Hw = get_compile_time_arg_val(ct::HW);
+    constexpr uint32_t wk_tile_bytes = get_compile_time_arg_val(ct::WK_TILE_BYTES);
+    constexpr uint32_t wp_tile_bytes = get_compile_time_arg_val(ct::WP_TILE_BYTES);
+    constexpr uint32_t depth_wk = get_compile_time_arg_val(ct::DEPTH_WK);
+    constexpr bool rope = get_compile_time_arg_val(ct::ROPE) != 0;
+    constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
+    constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
+    constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(ct::ROPE_TILE_BYTES);
+    constexpr uint32_t depth_wp = get_compile_time_arg_val(ct::DEPTH_WP);
+    constexpr auto wk_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto wp_args = TensorAccessorArgs<wk_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto rot_args = TensorAccessorArgs<wp_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto trans_args = TensorAccessorArgs<rot_args.next_compile_time_args_offset()>();
@@ -41,8 +44,8 @@ void kernel_main() {
         McastArgs<get_named_compile_time_arg_val("kw_ct_offset"), get_named_compile_time_arg_val("kw_rt_offset")>();
     constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 
-    const auto wk = TensorAccessor(wk_args, get_common_arg_val<uint32_t>(0), wk_tile_bytes);
-    const auto wp = TensorAccessor(wp_args, get_common_arg_val<uint32_t>(1), wp_tile_bytes);
+    const auto wk = TensorAccessor(wk_args, get_common_arg_val<uint32_t>(ca::WK_ADDR), wk_tile_bytes);
+    const auto wp = TensorAccessor(wp_args, get_common_arg_val<uint32_t>(ca::WP_ADDR), wp_tile_bytes);
 
 #ifdef IF_ABL_A
     return;
@@ -80,8 +83,8 @@ void kernel_main() {
         MaybeDeviceZoneScope("inj_wp");
         wp_blocks.send(mc, pipe);
     } else {
-        const auto rot = TensorAccessor(rot_args, get_common_arg_val<uint32_t>(2), rope_tile_bytes);
-        const auto trans = TensorAccessor(trans_args, get_common_arg_val<uint32_t>(3), rope_tile_bytes);
+        const auto rot = TensorAccessor(rot_args, get_common_arg_val<uint32_t>(ca::ROT_ADDR), rope_tile_bytes);
+        const auto trans = TensorAccessor(trans_args, get_common_arg_val<uint32_t>(ca::TRANS_ADDR), rope_tile_bytes);
         auto rot_round = indexer_fused::round_class(
             2 * num_k_blocks, 1, cb_rot, 1, 16, rope_tile_bytes, [&](uint32_t, uint32_t dst) {
                 for (uint32_t t = 0; t < 16; ++t) {

@@ -34,6 +34,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/scalar.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
+#include "indexer_fused_args.hpp"
 #include "indexer_fused_roles.hpp"
 #include "indexer_fused_rope.hpp"
 #include "key_ln_sfpu.hpp"
@@ -44,43 +45,44 @@
 namespace ckl = compute_kernel_lib;
 using namespace indexer_fused;
 
-constexpr uint32_t cb_hidden_band = get_compile_time_arg_val(0);
-constexpr uint32_t cb_wk_block = get_compile_time_arg_val(1);
-constexpr uint32_t cb_wp_block = get_compile_time_arg_val(2);
-constexpr uint32_t cb_meta = get_compile_time_arg_val(3);
-constexpr uint32_t cb_gamma = get_compile_time_arg_val(4);
-constexpr uint32_t cb_beta = get_compile_time_arg_val(5);
-constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(6);
-constexpr uint32_t cb_land_k_fwd = get_compile_time_arg_val(7);
+namespace ct = indexer_fused::a_compute_ct;
+constexpr uint32_t cb_hidden_band = get_compile_time_arg_val(ct::CB_HIDDEN_BAND);
+constexpr uint32_t cb_wk_block = get_compile_time_arg_val(ct::CB_WK_BLOCK);
+constexpr uint32_t cb_wp_block = get_compile_time_arg_val(ct::CB_WP_BLOCK);
+constexpr uint32_t cb_meta = get_compile_time_arg_val(ct::CB_META);
+constexpr uint32_t cb_gamma = get_compile_time_arg_val(ct::CB_GAMMA);
+constexpr uint32_t cb_beta = get_compile_time_arg_val(ct::CB_BETA);
+constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(ct::CB_REDUCE_SCALER);
+constexpr uint32_t cb_land_k_fwd = get_compile_time_arg_val(ct::CB_LAND_K_FWD);
 constexpr uint32_t cb_land_k_bwd = cb_land_k_fwd + 1;
 constexpr uint32_t cb_land_w_fwd = cb_land_k_fwd + 2;
 constexpr uint32_t cb_land_w_bwd = cb_land_k_fwd + 3;
-constexpr uint32_t cb_k_partial = get_compile_time_arg_val(8);
-constexpr uint32_t cb_w_partial = get_compile_time_arg_val(9);
-constexpr uint32_t cb_kw_send = get_compile_time_arg_val(10);
-constexpr uint32_t cb_k_sum = get_compile_time_arg_val(11);
-constexpr uint32_t cb_k_cent = get_compile_time_arg_val(12);
-constexpr uint32_t cb_ln_stat = get_compile_time_arg_val(13);
-constexpr uint32_t cb_k_cache = get_compile_time_arg_val(14);
-constexpr uint32_t cb_weights_out = get_compile_time_arg_val(15);
-constexpr uint32_t R = get_compile_time_arg_val(16);
-constexpr uint32_t Kt_a = get_compile_time_arg_val(17);
-constexpr uint32_t kb_a = get_compile_time_arg_val(18);
-constexpr uint32_t Hw = get_compile_time_arg_val(19);
-constexpr uint32_t S_t = get_compile_time_arg_val(20);
-constexpr uint32_t Rb = get_compile_time_arg_val(21);
-constexpr uint32_t G = get_compile_time_arg_val(22);
-constexpr uint32_t ring = get_compile_time_arg_val(23);
-constexpr uint32_t eps_bits = get_compile_time_arg_val(24);
-constexpr bool rope = get_compile_time_arg_val(25) != 0;
-constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(26);
-constexpr uint32_t cb_rot = get_compile_time_arg_val(27);
-constexpr uint32_t cb_trans = get_compile_time_arg_val(28);
-constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(29);
-constexpr uint32_t cb_rope_in = get_compile_time_arg_val(30);
-constexpr uint32_t cb_k_norm = get_compile_time_arg_val(31);
-constexpr bool early_k_relay = get_compile_time_arg_val(32) != 0;
-constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(33);
+constexpr uint32_t cb_k_partial = get_compile_time_arg_val(ct::CB_K_PARTIAL);
+constexpr uint32_t cb_w_partial = get_compile_time_arg_val(ct::CB_W_PARTIAL);
+constexpr uint32_t cb_kw_send = get_compile_time_arg_val(ct::CB_KW_SEND);
+constexpr uint32_t cb_k_sum = get_compile_time_arg_val(ct::CB_K_SUM);
+constexpr uint32_t cb_k_cent = get_compile_time_arg_val(ct::CB_K_CENT);
+constexpr uint32_t cb_ln_stat = get_compile_time_arg_val(ct::CB_LN_STAT);
+constexpr uint32_t cb_k_cache = get_compile_time_arg_val(ct::CB_K_CACHE);
+constexpr uint32_t cb_weights_out = get_compile_time_arg_val(ct::CB_WEIGHTS_OUT);
+constexpr uint32_t R = get_compile_time_arg_val(ct::R);
+constexpr uint32_t Kt_a = get_compile_time_arg_val(ct::KT_A);
+constexpr uint32_t kb_a = get_compile_time_arg_val(ct::KB_A);
+constexpr uint32_t Hw = get_compile_time_arg_val(ct::HW);
+constexpr uint32_t S_t = get_compile_time_arg_val(ct::S_T);
+constexpr uint32_t Rb = get_compile_time_arg_val(ct::RB);
+constexpr uint32_t G = get_compile_time_arg_val(ct::G);
+constexpr uint32_t ring = get_compile_time_arg_val(ct::RING);
+constexpr uint32_t eps_bits = get_compile_time_arg_val(ct::EPS_BITS);
+constexpr bool rope = get_compile_time_arg_val(ct::ROPE) != 0;
+constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(ct::CB_ROPE_CS);
+constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
+constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
+constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(ct::CB_ROT_EXT);
+constexpr uint32_t cb_rope_in = get_compile_time_arg_val(ct::CB_ROPE_IN);
+constexpr uint32_t cb_k_norm = get_compile_time_arg_val(ct::CB_K_NORM);
+constexpr bool early_k_relay = get_compile_time_arg_val(ct::EARLY_K_RELAY) != 0;
+constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(ct::CB_RELAY_ACC);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 // The identity tile (I @ arrival) for the in-DEST k sum; the reader fills it.
 constexpr uint32_t cb_ident = cb_reduce_scaler;
@@ -277,9 +279,9 @@ ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb
 }
 
 void kernel_main() {
-    const uint32_t p = get_common_arg_val<uint32_t>(0);
-    const uint32_t r0 = get_arg_val<uint32_t>(0);
-    const uint32_t rows = get_arg_val<uint32_t>(1);
+    const uint32_t p = get_common_arg_val<uint32_t>(a_compute_common::P);
+    const uint32_t r0 = get_arg_val<uint32_t>(a_core_rt::R0);
+    const uint32_t rows = get_arg_val<uint32_t>(a_core_rt::ROWS);
     if (rows == 0) {
         return;
     }

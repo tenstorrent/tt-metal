@@ -20,6 +20,7 @@
 #include "api/tensor/noc_traits.h"
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+#include "indexer_fused_args.hpp"
 #include "indexer_fused_roles.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
@@ -27,32 +28,34 @@ using namespace dataflow_kernel_lib;
 using namespace indexer_fused;
 
 void kernel_main() {
-    constexpr uint32_t cb_hidden_band = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_wk_block = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_wp_block = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_meta = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_gamma = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_beta = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(6);
-    constexpr uint32_t R = get_compile_time_arg_val(7);
-    constexpr uint32_t Kt_a = get_compile_time_arg_val(8);
-    constexpr uint32_t kb_a = get_compile_time_arg_val(9);
-    constexpr uint32_t Hw = get_compile_time_arg_val(10);
-    constexpr uint32_t S_t = get_compile_time_arg_val(11);
-    constexpr uint32_t Rb = get_compile_time_arg_val(12);
-    constexpr uint32_t G = get_compile_time_arg_val(13);
-    constexpr uint32_t ring = get_compile_time_arg_val(14);
-    constexpr uint32_t sp = get_compile_time_arg_val(15);
-    constexpr uint32_t S = get_compile_time_arg_val(16);
-    constexpr uint32_t hidden_tile_bytes = get_compile_time_arg_val(17);
-    constexpr uint32_t affine_tile_bytes = get_compile_time_arg_val(18);
-    constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(19);
-    constexpr bool rope = get_compile_time_arg_val(20) != 0;
-    constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(21);
-    constexpr uint32_t cb_rot = get_compile_time_arg_val(22);
-    constexpr uint32_t cb_trans = get_compile_time_arg_val(23);
-    constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(24);
-    constexpr auto hidden_args = TensorAccessorArgs<25>();
+    namespace ct = a_reader_ct;
+    namespace ca = a_reader_common;
+    constexpr uint32_t cb_hidden_band = get_compile_time_arg_val(ct::CB_HIDDEN_BAND);
+    constexpr uint32_t cb_wk_block = get_compile_time_arg_val(ct::CB_WK_BLOCK);
+    constexpr uint32_t cb_wp_block = get_compile_time_arg_val(ct::CB_WP_BLOCK);
+    constexpr uint32_t cb_meta = get_compile_time_arg_val(ct::CB_META);
+    constexpr uint32_t cb_gamma = get_compile_time_arg_val(ct::CB_GAMMA);
+    constexpr uint32_t cb_beta = get_compile_time_arg_val(ct::CB_BETA);
+    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(ct::CB_REDUCE_SCALER);
+    constexpr uint32_t R = get_compile_time_arg_val(ct::R);
+    constexpr uint32_t Kt_a = get_compile_time_arg_val(ct::KT_A);
+    constexpr uint32_t kb_a = get_compile_time_arg_val(ct::KB_A);
+    constexpr uint32_t Hw = get_compile_time_arg_val(ct::HW);
+    constexpr uint32_t S_t = get_compile_time_arg_val(ct::S_T);
+    constexpr uint32_t Rb = get_compile_time_arg_val(ct::RB);
+    constexpr uint32_t G = get_compile_time_arg_val(ct::G);
+    constexpr uint32_t ring = get_compile_time_arg_val(ct::RING);
+    constexpr uint32_t sp = get_compile_time_arg_val(ct::SP);
+    constexpr uint32_t S = get_compile_time_arg_val(ct::S);
+    constexpr uint32_t hidden_tile_bytes = get_compile_time_arg_val(ct::HIDDEN_TILE_BYTES);
+    constexpr uint32_t affine_tile_bytes = get_compile_time_arg_val(ct::AFFINE_TILE_BYTES);
+    constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
+    constexpr bool rope = get_compile_time_arg_val(ct::ROPE) != 0;
+    constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(ct::CB_ROPE_CS);
+    constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
+    constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
+    constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(ct::ROPE_TILE_BYTES);
+    constexpr auto hidden_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto gamma_args = TensorAccessorArgs<hidden_args.next_compile_time_args_offset()>();
     constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
     constexpr auto pos_args = TensorAccessorArgs<beta_args.next_compile_time_args_offset()>();
@@ -64,17 +67,16 @@ void kernel_main() {
     constexpr uint32_t band_block = R * kb_a;
     constexpr uint32_t rope_rounds = rope ? 2 : 0;  // rotation, trans_matrix
 
-    uint32_t a = 0;
-    const uint32_t hidden_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t gamma_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t beta_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t kv_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t p = get_common_arg_val<uint32_t>(a++);
-    const uint32_t s = get_common_arg_val<uint32_t>(a++);
-    [[maybe_unused]] const uint32_t cos_addr = get_common_arg_val<uint32_t>(a++);
-    [[maybe_unused]] const uint32_t sin_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t r0 = get_arg_val<uint32_t>(0);
-    const uint32_t rows = get_arg_val<uint32_t>(1);
+    const uint32_t hidden_addr = get_common_arg_val<uint32_t>(ca::HIDDEN_ADDR);
+    const uint32_t gamma_addr = get_common_arg_val<uint32_t>(ca::GAMMA_ADDR);
+    const uint32_t beta_addr = get_common_arg_val<uint32_t>(ca::BETA_ADDR);
+    const uint32_t kv_addr = get_common_arg_val<uint32_t>(ca::KV_ADDR);
+    const uint32_t p = get_common_arg_val<uint32_t>(ca::P);
+    const uint32_t s = get_common_arg_val<uint32_t>(ca::S);
+    [[maybe_unused]] const uint32_t cos_addr = get_common_arg_val<uint32_t>(ca::COS_ADDR);
+    [[maybe_unused]] const uint32_t sin_addr = get_common_arg_val<uint32_t>(ca::SIN_ADDR);
+    const uint32_t r0 = get_arg_val<uint32_t>(a_core_rt::R0);
+    const uint32_t rows = get_arg_val<uint32_t>(a_core_rt::ROWS);
 
 #ifdef IF_ABL_A
     return;

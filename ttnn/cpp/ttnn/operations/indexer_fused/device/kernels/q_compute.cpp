@@ -17,29 +17,31 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
+#include "indexer_fused_args.hpp"
 #include "indexer_fused_rope.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 namespace ckl = compute_kernel_lib;
 
 void kernel_main() {
-    constexpr uint32_t cb_qr_block = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_wqb_block = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_q_interm = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_q_out = get_compile_time_arg_val(3);
-    constexpr uint32_t Rb = get_compile_time_arg_val(4);
-    constexpr uint32_t C = get_compile_time_arg_val(5);
-    constexpr uint32_t kb_q = get_compile_time_arg_val(6);
-    constexpr uint32_t num_k_blocks = get_compile_time_arg_val(7);
-    constexpr uint32_t sb_h = get_compile_time_arg_val(8);
-    constexpr uint32_t sb_w = get_compile_time_arg_val(9);
-    constexpr bool rope = get_compile_time_arg_val(10) != 0;
-    constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(11);
-    constexpr uint32_t cb_rot = get_compile_time_arg_val(12);
-    constexpr uint32_t cb_trans = get_compile_time_arg_val(13);
-    constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(14);
-    constexpr uint32_t cb_rope_in = get_compile_time_arg_val(15);
-    constexpr uint32_t rope_rows = get_compile_time_arg_val(16);
+    namespace ct = indexer_fused::q_compute_ct;
+    constexpr uint32_t cb_qr_block = get_compile_time_arg_val(ct::CB_QR_BLOCK);
+    constexpr uint32_t cb_wqb_block = get_compile_time_arg_val(ct::CB_WQB_BLOCK);
+    constexpr uint32_t cb_q_interm = get_compile_time_arg_val(ct::CB_Q_INTERM);
+    constexpr uint32_t cb_q_out = get_compile_time_arg_val(ct::CB_Q_OUT);
+    constexpr uint32_t Rb = get_compile_time_arg_val(ct::RB);
+    constexpr uint32_t C = get_compile_time_arg_val(ct::C);
+    constexpr uint32_t kb_q = get_compile_time_arg_val(ct::KB_Q);
+    constexpr uint32_t num_k_blocks = get_compile_time_arg_val(ct::NUM_K_BLOCKS);
+    constexpr uint32_t sb_h = get_compile_time_arg_val(ct::SB_H);
+    constexpr uint32_t sb_w = get_compile_time_arg_val(ct::SB_W);
+    constexpr bool rope = get_compile_time_arg_val(ct::ROPE) != 0;
+    constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(ct::CB_ROPE_CS);
+    constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
+    constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
+    constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(ct::CB_ROT_EXT);
+    constexpr uint32_t cb_rope_in = get_compile_time_arg_val(ct::CB_ROPE_IN);
+    constexpr uint32_t rope_rows = get_compile_time_arg_val(ct::ROPE_ROWS);
 
 #ifdef IF_ABL_Q
     return;

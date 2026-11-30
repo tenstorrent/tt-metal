@@ -14,6 +14,7 @@
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "indexer_fused_args.hpp"
 
 using namespace tt::tt_fabric;
 
@@ -37,26 +38,28 @@ struct Desc {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_port_stage = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_port_desc = get_compile_time_arg_val(1);
-    constexpr uint32_t payload = get_compile_time_arg_val(2);
-    constexpr uint32_t slot_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t xtile_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t depth = get_compile_time_arg_val(5);
+    namespace ct = indexer_fused::port_sender_ct;
+    namespace rt = indexer_fused::port_sender_rt;
+    constexpr uint32_t cb_port_stage = get_compile_time_arg_val(ct::CB_PORT_STAGE);
+    constexpr uint32_t cb_port_desc = get_compile_time_arg_val(ct::CB_PORT_DESC);
+    constexpr uint32_t payload = get_compile_time_arg_val(ct::PAYLOAD);
+    constexpr uint32_t slot_tiles = get_compile_time_arg_val(ct::SLOT_TILES);
+    constexpr uint32_t xtile_bytes = get_compile_time_arg_val(ct::XTILE_BYTES);
+    constexpr uint32_t depth = get_compile_time_arg_val(ct::DEPTH);
 
-    size_t a = 0;
-    const uint32_t active = get_arg_val<uint32_t>(a++);
+    const uint32_t active = get_arg_val<uint32_t>(rt::ACTIVE);
     if (!active) {
         return;
     }
 #ifdef IF_ABL_A
     return;
 #endif
-    const uint32_t ready_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t ready_x = get_arg_val<uint32_t>(a++);
-    const uint32_t ready_y = get_arg_val<uint32_t>(a++);
-    const uint16_t dst_chip = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
-    const uint16_t dst_mesh = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
+    const uint32_t ready_addr = get_arg_val<uint32_t>(rt::READY_ADDR);
+    const uint32_t ready_x = get_arg_val<uint32_t>(rt::READY_X);
+    const uint32_t ready_y = get_arg_val<uint32_t>(rt::READY_Y);
+    const uint16_t dst_chip = static_cast<uint16_t>(get_arg_val<uint32_t>(rt::DST_CHIP));
+    const uint16_t dst_mesh = static_cast<uint16_t>(get_arg_val<uint32_t>(rt::DST_MESH));
+    size_t a = rt::FABRIC;
     auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
 
     volatile tt_l1_ptr PACKET_HEADER_TYPE* ready_hdr = PacketHeaderPool::allocate_header();

@@ -9,33 +9,36 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "indexer_fused_args.hpp"
 #include "indexer_fused_q.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_q_out = get_compile_time_arg_val(0);
-    constexpr uint32_t Rb = get_compile_time_arg_val(1);
-    constexpr uint32_t C = get_compile_time_arg_val(2);
-    constexpr uint32_t sb_h = get_compile_time_arg_val(3);
-    constexpr uint32_t sb_w = get_compile_time_arg_val(4);
-    constexpr uint32_t q_tile_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t out_rows = get_compile_time_arg_val(6);
-    constexpr bool wqb_on_writer = get_compile_time_arg_val(7) != 0;
-    constexpr uint32_t cb_wqb_block = get_compile_time_arg_val(8);
-    constexpr uint32_t kb_q = get_compile_time_arg_val(9);
-    constexpr uint32_t Nq_t = get_compile_time_arg_val(10);
-    constexpr uint32_t num_k_blocks = get_compile_time_arg_val(11);
-    constexpr uint32_t wqb_tile_bytes = get_compile_time_arg_val(12);
-    constexpr uint32_t wqb_depth = get_compile_time_arg_val(13);
-    constexpr uint32_t col_stride = get_compile_time_arg_val(14);
-    constexpr auto q_args = TensorAccessorArgs<15>();
+    namespace ct = indexer_fused::q_writer_ct;
+    namespace ca = indexer_fused::q_writer_common;
+    constexpr uint32_t cb_q_out = get_compile_time_arg_val(ct::CB_Q_OUT);
+    constexpr uint32_t Rb = get_compile_time_arg_val(ct::RB);
+    constexpr uint32_t C = get_compile_time_arg_val(ct::C);
+    constexpr uint32_t sb_h = get_compile_time_arg_val(ct::SB_H);
+    constexpr uint32_t sb_w = get_compile_time_arg_val(ct::SB_W);
+    constexpr uint32_t q_tile_bytes = get_compile_time_arg_val(ct::Q_TILE_BYTES);
+    constexpr uint32_t out_rows = get_compile_time_arg_val(ct::OUT_ROWS);
+    constexpr bool wqb_on_writer = get_compile_time_arg_val(ct::WQB_ON_WRITER) != 0;
+    constexpr uint32_t cb_wqb_block = get_compile_time_arg_val(ct::CB_WQB_BLOCK);
+    constexpr uint32_t kb_q = get_compile_time_arg_val(ct::KB_Q);
+    constexpr uint32_t Nq_t = get_compile_time_arg_val(ct::NQ_T);
+    constexpr uint32_t num_k_blocks = get_compile_time_arg_val(ct::NUM_K_BLOCKS);
+    constexpr uint32_t wqb_tile_bytes = get_compile_time_arg_val(ct::WQB_TILE_BYTES);
+    constexpr uint32_t wqb_depth = get_compile_time_arg_val(ct::WQB_DEPTH);
+    constexpr uint32_t col_stride = get_compile_time_arg_val(ct::COL_STRIDE);
+    constexpr auto q_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto wqb_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr uint32_t out_tiles = out_rows * C;
     constexpr uint32_t sb_tiles = sb_h * sb_w;
     constexpr uint32_t in1_num_subblocks = C / sb_w;
 
-    const uint32_t q_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t n0 = get_arg_val<uint32_t>(0);
+    const uint32_t q_addr = get_common_arg_val<uint32_t>(ca::Q_ADDR);
+    const uint32_t n0 = get_arg_val<uint32_t>(indexer_fused::q_core_rt::N0);
     const auto q = TensorAccessor(q_args, q_addr, q_tile_bytes);
 #ifdef IF_ABL_Q
     return;
@@ -43,7 +46,7 @@ void kernel_main() {
 
     if constexpr (wqb_on_writer) {
         MaybeDeviceZoneScope("q_wqb");
-        const auto wqb = TensorAccessor(wqb_args, get_common_arg_val<uint32_t>(1), wqb_tile_bytes);
+        const auto wqb = TensorAccessor(wqb_args, get_common_arg_val<uint32_t>(ca::WQB_ADDR), wqb_tile_bytes);
         indexer_fused::stream_wqb<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, wqb_tile_bytes, wqb_depth, col_stride>(
             wqb, n0);
     }

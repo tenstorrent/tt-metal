@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "indexer_fused_args.hpp"
 #include "indexer_fused_roles.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
@@ -28,50 +29,51 @@ struct Entry {
 };
 
 void kernel_main() {
-    constexpr uint32_t cb_port_stage = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_port_desc = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_port_meta = get_compile_time_arg_val(2);
-    constexpr uint32_t R = get_compile_time_arg_val(3);
-    constexpr uint32_t Hw = get_compile_time_arg_val(4);
-    constexpr uint32_t S_t = get_compile_time_arg_val(5);
-    constexpr uint32_t Rb = get_compile_time_arg_val(6);
-    constexpr uint32_t G = get_compile_time_arg_val(7);
-    constexpr uint32_t ring = get_compile_time_arg_val(8);
-    constexpr uint32_t sp = get_compile_time_arg_val(9);
-    constexpr uint32_t S = get_compile_time_arg_val(10);
-    constexpr uint32_t L = get_compile_time_arg_val(11);
-    constexpr uint32_t xtile_bytes = get_compile_time_arg_val(12);
-    constexpr uint32_t slot_tiles = get_compile_time_arg_val(13);
-    constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(14);
-    constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(15);
-    constexpr uint32_t meta_head_bytes = get_compile_time_arg_val(16);
-    constexpr uint32_t depth = get_compile_time_arg_val(17);
-    constexpr bool early_k_relay = get_compile_time_arg_val(18) != 0;
-    constexpr auto pos_args = TensorAccessorArgs<19>();
+    namespace ct = port_reader_ct;
+    namespace ca = port_reader_common;
+    constexpr uint32_t cb_port_stage = get_compile_time_arg_val(ct::CB_PORT_STAGE);
+    constexpr uint32_t cb_port_desc = get_compile_time_arg_val(ct::CB_PORT_DESC);
+    constexpr uint32_t cb_port_meta = get_compile_time_arg_val(ct::CB_PORT_META);
+    constexpr uint32_t R = get_compile_time_arg_val(ct::R);
+    constexpr uint32_t Hw = get_compile_time_arg_val(ct::HW);
+    constexpr uint32_t S_t = get_compile_time_arg_val(ct::S_T);
+    constexpr uint32_t Rb = get_compile_time_arg_val(ct::RB);
+    constexpr uint32_t G = get_compile_time_arg_val(ct::G);
+    constexpr uint32_t ring = get_compile_time_arg_val(ct::RING);
+    constexpr uint32_t sp = get_compile_time_arg_val(ct::SP);
+    constexpr uint32_t S = get_compile_time_arg_val(ct::S);
+    constexpr uint32_t L = get_compile_time_arg_val(ct::L);
+    constexpr uint32_t xtile_bytes = get_compile_time_arg_val(ct::XTILE_BYTES);
+    constexpr uint32_t slot_tiles = get_compile_time_arg_val(ct::SLOT_TILES);
+    constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
+    constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(ct::MAILBOX_SLOT_BYTES);
+    constexpr uint32_t meta_head_bytes = get_compile_time_arg_val(ct::META_HEAD_BYTES);
+    constexpr uint32_t depth = get_compile_time_arg_val(ct::DEPTH);
+    constexpr bool early_k_relay = get_compile_time_arg_val(ct::EARLY_K_RELAY) != 0;
+    constexpr auto pos_args = TensorAccessorArgs<ct::COUNT>();
     constexpr uint32_t max_entries = 2 * R;
 
-    uint32_t a = 0;
-    const uint32_t kv_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t p = get_common_arg_val<uint32_t>(a++);
-    const uint32_t s = get_common_arg_val<uint32_t>(a++);
-    const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t send_base = get_common_arg_val<uint32_t>(a++);
+    const uint32_t kv_addr = get_common_arg_val<uint32_t>(ca::KV_ADDR);
+    const uint32_t p = get_common_arg_val<uint32_t>(ca::P);
+    const uint32_t s = get_common_arg_val<uint32_t>(ca::S);
+    const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(ca::MAILBOX_ADDR);
+    const uint32_t send_base = get_common_arg_val<uint32_t>(ca::SEND_BASE);
     uint32_t landing_base[2][2], arrive_addr[2][2];
     for (uint32_t part = 0; part < 2; ++part) {
         for (uint32_t dir = 0; dir < 2; ++dir) {
-            landing_base[part][dir] = get_common_arg_val<uint32_t>(a++);
+            landing_base[part][dir] = get_common_arg_val<uint32_t>(ca::LAND_K_FWD + 2 * part + dir);
         }
     }
     for (uint32_t part = 0; part < 2; ++part) {
         for (uint32_t dir = 0; dir < 2; ++dir) {
-            arrive_addr[part][dir] = get_common_arg_val<uint32_t>(a++);
+            arrive_addr[part][dir] = get_common_arg_val<uint32_t>(ca::ARRIVE_K_FWD + 2 * part + dir);
         }
     }
-    const uint32_t num_cells = get_common_arg_val<uint32_t>(a++);
-    const uint32_t cells_idx = a;  // (x, y) per A cell
-    const uint32_t my_dir = get_arg_val<uint32_t>(0);
-    const uint32_t link = get_arg_val<uint32_t>(1);
-    const uint32_t active = get_arg_val<uint32_t>(2);
+    const uint32_t num_cells = get_common_arg_val<uint32_t>(ca::NUM_CELLS);
+    const uint32_t cells_idx = ca::CELLS;  // (x, y) per A cell
+    const uint32_t my_dir = get_arg_val<uint32_t>(port_reader_rt::DIR);
+    const uint32_t link = get_arg_val<uint32_t>(port_reader_rt::LINK);
+    const uint32_t active = get_arg_val<uint32_t>(port_reader_rt::ACTIVE);
     if (!active) {
         return;
     }

@@ -13,64 +13,67 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "indexer_fused_args.hpp"
 #include "indexer_fused_roles.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace indexer_fused;
 
 void kernel_main() {
-    constexpr uint32_t cb_kw_send = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_k_cache = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_weights_out = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_meta_writer = get_compile_time_arg_val(3);
-    constexpr uint32_t R = get_compile_time_arg_val(4);
-    constexpr uint32_t Hw = get_compile_time_arg_val(5);
-    constexpr uint32_t S_t = get_compile_time_arg_val(6);
-    constexpr uint32_t Rb = get_compile_time_arg_val(7);
-    constexpr uint32_t G = get_compile_time_arg_val(8);
-    constexpr uint32_t ring = get_compile_time_arg_val(9);
-    constexpr uint32_t sp = get_compile_time_arg_val(10);
-    constexpr uint32_t S = get_compile_time_arg_val(11);
-    constexpr uint32_t L = get_compile_time_arg_val(12);
-    constexpr uint32_t cache_tile_bytes = get_compile_time_arg_val(13);
-    constexpr uint32_t weights_tile_bytes = get_compile_time_arg_val(14);
-    constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(15);
-    constexpr uint32_t T_local_tiles = get_compile_time_arg_val(16);
-    constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(17);
-    constexpr uint32_t meta_stride = get_compile_time_arg_val(18);
-    constexpr uint32_t cb_land_first = get_compile_time_arg_val(19);  // k_fwd, k_bwd, w_fwd, w_bwd consecutive
-    constexpr bool early_k_relay = get_compile_time_arg_val(20) != 0;
-    constexpr auto cache_args = TensorAccessorArgs<21>();
+    namespace ct = a_writer_ct;
+    namespace ca = a_writer_common;
+    constexpr uint32_t cb_kw_send = get_compile_time_arg_val(ct::CB_KW_SEND);
+    constexpr uint32_t cb_k_cache = get_compile_time_arg_val(ct::CB_K_CACHE);
+    constexpr uint32_t cb_weights_out = get_compile_time_arg_val(ct::CB_WEIGHTS_OUT);
+    constexpr uint32_t cb_meta_writer = get_compile_time_arg_val(ct::CB_META_WRITER);
+    constexpr uint32_t R = get_compile_time_arg_val(ct::R);
+    constexpr uint32_t Hw = get_compile_time_arg_val(ct::HW);
+    constexpr uint32_t S_t = get_compile_time_arg_val(ct::S_T);
+    constexpr uint32_t Rb = get_compile_time_arg_val(ct::RB);
+    constexpr uint32_t G = get_compile_time_arg_val(ct::G);
+    constexpr uint32_t ring = get_compile_time_arg_val(ct::RING);
+    constexpr uint32_t sp = get_compile_time_arg_val(ct::SP);
+    constexpr uint32_t S = get_compile_time_arg_val(ct::S);
+    constexpr uint32_t L = get_compile_time_arg_val(ct::L);
+    constexpr uint32_t cache_tile_bytes = get_compile_time_arg_val(ct::CACHE_TILE_BYTES);
+    constexpr uint32_t weights_tile_bytes = get_compile_time_arg_val(ct::WEIGHTS_TILE_BYTES);
+    constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
+    constexpr uint32_t T_local_tiles = get_compile_time_arg_val(ct::T_LOCAL_TILES);
+    constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(ct::MAILBOX_SLOT_BYTES);
+    constexpr uint32_t meta_stride = get_compile_time_arg_val(ct::META_STRIDE);
+    // k_fwd, k_bwd, w_fwd, w_bwd consecutive
+    constexpr uint32_t cb_land_first = get_compile_time_arg_val(ct::CB_LAND_FIRST);
+    constexpr bool early_k_relay = get_compile_time_arg_val(ct::EARLY_K_RELAY) != 0;
+    constexpr auto cache_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto weights_args = TensorAccessorArgs<cache_args.next_compile_time_args_offset()>();
     constexpr auto pos_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
     constexpr uint32_t CG = sp * S;
     constexpr uint32_t w = S / G;
     constexpr uint32_t MAX_ENTRIES = 2 * R;
 
-    uint32_t a = 0;
-    const uint32_t cache_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t weights_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t slot_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t kv_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t valid_addr = get_common_arg_val<uint32_t>(a++);
-    const uint32_t layer_idx = get_common_arg_val<uint32_t>(a++);
-    const uint32_t num_layers = get_common_arg_val<uint32_t>(a++);
-    const uint32_t p = get_common_arg_val<uint32_t>(a++);
-    const uint32_t s = get_common_arg_val<uint32_t>(a++);
-    const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(a++);
+    const uint32_t cache_addr = get_common_arg_val<uint32_t>(ca::CACHE_ADDR);
+    const uint32_t weights_addr = get_common_arg_val<uint32_t>(ca::WEIGHTS_ADDR);
+    const uint32_t slot_addr = get_common_arg_val<uint32_t>(ca::SLOT_ADDR);
+    const uint32_t kv_addr = get_common_arg_val<uint32_t>(ca::KV_ADDR);
+    const uint32_t valid_addr = get_common_arg_val<uint32_t>(ca::VALID_ADDR);
+    const uint32_t layer_idx = get_common_arg_val<uint32_t>(ca::LAYER_IDX);
+    const uint32_t num_layers = get_common_arg_val<uint32_t>(ca::NUM_LAYERS);
+    const uint32_t p = get_common_arg_val<uint32_t>(ca::P);
+    const uint32_t s = get_common_arg_val<uint32_t>(ca::S);
+    const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(ca::MAILBOX_ADDR);
     uint32_t arrive_addr[2][2];
     for (uint32_t part = 0; part < 2; ++part) {
         for (uint32_t dir = 0; dir < 2; ++dir) {
-            arrive_addr[part][dir] = get_common_arg_val<uint32_t>(a++);
+            arrive_addr[part][dir] = get_common_arg_val<uint32_t>(ca::ARRIVE_K_FWD + 2 * part + dir);
         }
     }
-    const uint32_t num_cells = get_common_arg_val<uint32_t>(a++);
-    const uint32_t ports_idx = a;  // (x, y) of port 2 * link + dir
+    const uint32_t num_cells = get_common_arg_val<uint32_t>(ca::NUM_CELLS);
+    const uint32_t ports_idx = ca::PORTS;  // (x, y) of port 2 * link + dir
     // cb_k_cache / cb_weights_out hold every fin row of the call, so a popped page is never rewritten before the
     // single write barrier at the end.
-    const uint32_t r0 = get_arg_val<uint32_t>(0);
-    const uint32_t rows = get_arg_val<uint32_t>(1);
-    const uint32_t cell = get_arg_val<uint32_t>(2);
+    const uint32_t r0 = get_arg_val<uint32_t>(a_writer_rt::R0);
+    const uint32_t rows = get_arg_val<uint32_t>(a_writer_rt::ROWS);
+    const uint32_t cell = get_arg_val<uint32_t>(a_writer_rt::CELL);
     if (rows == 0) {
         return;
     }

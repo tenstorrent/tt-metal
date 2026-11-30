@@ -87,6 +87,7 @@
 #include "ttnn/operations/rand/rand_nanobind.hpp"
 #include "ttnn/operations/randn/randn_nanobind.hpp"
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
+#include "ttnn/operations/indexer_fused/indexer_fused_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -231,6 +232,9 @@ void py_module(nb::module_& mod) {
 
     auto m_point_to_point = mod.def_submodule("point_to_point", "point_to_point operations");
     point_to_point::bind_point_to_point(m_point_to_point);
+
+    auto m_indexer_fused = mod.def_submodule("indexer_fused", "indexer_fused operation");
+    indexer_fused::bind_indexer_fused_operation(m_indexer_fused);
 }
 }  // namespace ttnn::operations
 

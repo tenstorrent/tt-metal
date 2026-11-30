@@ -1,0 +1,395 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Circular buffers, kernel indices and argument slots of the indexer_fused kernels, shared by the kernels and the
+// program factory. Values are the generic op's, unchanged.
+#pragma once
+
+#include <cstdint>
+
+namespace indexer_fused {
+
+namespace cb {
+constexpr uint32_t QR_BLOCK = 0;
+constexpr uint32_t WQB_BLOCK = 1;
+constexpr uint32_t Q_INTERM = 2;
+constexpr uint32_t Q_OUT = 3;
+constexpr uint32_t HIDDEN_BAND = 4;
+constexpr uint32_t WK_BLOCK = 5;
+constexpr uint32_t WP_BLOCK = 6;
+constexpr uint32_t META = 7;
+constexpr uint32_t GAMMA = 8;
+constexpr uint32_t BETA = 9;
+constexpr uint32_t REDUCE_SCALER = 10;
+constexpr uint32_t LAND_K_FWD = 11;  // LAND_K_FWD .. LAND_W_BWD consecutive (kernels index them by offset)
+constexpr uint32_t LAND_K_BWD = 12;
+constexpr uint32_t LAND_W_FWD = 13;
+constexpr uint32_t LAND_W_BWD = 14;
+constexpr uint32_t K_PARTIAL = 15;
+constexpr uint32_t W_PARTIAL = 16;
+constexpr uint32_t KW_SEND = 17;
+constexpr uint32_t K_SUM = 18;
+constexpr uint32_t K_CENT = 19;
+constexpr uint32_t LN_STAT = 20;
+constexpr uint32_t K_CACHE = 21;
+constexpr uint32_t WEIGHTS_OUT = 22;
+constexpr uint32_t META_WRITER = 23;
+constexpr uint32_t PORT_STAGE = 24;
+constexpr uint32_t PORT_DESC = 25;
+constexpr uint32_t PORT_META = 26;
+constexpr uint32_t Q_ROPE_CS = 27;
+constexpr uint32_t Q_ROT = 28;
+constexpr uint32_t Q_TRANS = 29;
+constexpr uint32_t Q_ROT_EXT = 30;
+constexpr uint32_t Q_ROPE_IN = 31;
+constexpr uint32_t A_ROPE_CS = 32;
+constexpr uint32_t A_ROT = 33;
+constexpr uint32_t A_TRANS = 34;
+constexpr uint32_t A_ROT_EXT = 35;
+constexpr uint32_t A_ROPE_IN = 36;
+constexpr uint32_t K_NORM = 37;
+constexpr uint32_t RELAY_ACC = 38;
+constexpr uint32_t MAX_ID = RELAY_ACC;
+}  // namespace cb
+
+// Kernel order in each program: QR_INJ, the Q readers (one per Q NoC group), Q_COMPUTE, the Q writers (one per
+// group), then KW_INJ, A_READER, A_COMPUTE, A_WRITER, PORT_READER, PORT_SENDER. n = number of Q NoC groups (1 or 2).
+namespace kernel_index {
+constexpr uint32_t QR_INJ = 0;
+constexpr uint32_t q_reader(uint32_t g) { return 1 + g; }
+constexpr uint32_t q_compute(uint32_t n) { return 1 + n; }
+constexpr uint32_t q_writer(uint32_t n, uint32_t g) { return 2 + n + g; }
+constexpr uint32_t kw_inj(uint32_t n) { return 2 + (2 * n); }
+constexpr uint32_t a_reader(uint32_t n) { return 3 + (2 * n); }
+constexpr uint32_t a_compute(uint32_t n) { return 4 + (2 * n); }
+constexpr uint32_t a_writer(uint32_t n) { return 5 + (2 * n); }
+constexpr uint32_t port_reader(uint32_t n) { return 6 + (2 * n); }
+constexpr uint32_t port_sender(uint32_t n) { return 7 + (2 * n); }
+constexpr uint32_t count(uint32_t n) { return 8 + (2 * n); }
+}  // namespace kernel_index
+
+// ---- qr_injector.cpp ----
+// ct: then TensorAccessorArgs of qr, kv_actual_global, cos, sin, rotation, trans (gamma placeholders under nope).
+namespace qr_inj_ct {
+enum : uint32_t {
+    CB_QR_BLOCK,
+    RB,
+    KB_Q,
+    KT_Q,
+    TILE_BYTES,
+    DEPTH,
+    ROPE,
+    CB_ROPE_CS,
+    CB_ROT,
+    CB_TRANS,
+    ROPE_TILE_BYTES,
+    S,
+    SP,
+    POS_PAGE_BYTES,
+    ROPE_ROWS,  // q_out_rows
+    CS_DEPTH,   // q_out_depth
+    COUNT
+};
+}
+namespace qr_inj_common {
+enum : uint32_t { QR_ADDR, KV_ADDR, COS_ADDR, SIN_ADDR, ROT_ADDR, TRANS_ADDR, P, S, COUNT };
+}
+
+// ---- q_reader.cpp ---- ct then TensorAccessorArgs of wq_b; then the "qr" multicast.
+namespace q_reader_ct {
+enum : uint32_t {
+    CB_QR_BLOCK,
+    CB_WQB_BLOCK,
+    RB,
+    KB_Q,
+    C,
+    KT_Q,
+    NQ_T,
+    WQB_TILE_BYTES,
+    ROPE,
+    CB_ROPE_CS,
+    CB_ROT,
+    CB_TRANS,
+    ROPE_ROWS,  // q_out_rows
+    WQB_ON_WRITER,
+    WQB_READ_AHEAD,
+    COL_STRIDE,
+    COUNT
+};
+}
+namespace q_reader_common {
+enum : uint32_t { WQB_ADDR, COUNT };
+}
+// Per-core args of the Q reader and the Q writer.
+namespace q_core_rt {
+enum : uint32_t { N0, COUNT };
+}
+
+// ---- q_compute.cpp ----
+namespace q_compute_ct {
+enum : uint32_t {
+    CB_QR_BLOCK,
+    CB_WQB_BLOCK,
+    CB_Q_INTERM,
+    CB_Q_OUT,
+    RB,
+    C,
+    KB_Q,
+    NUM_K_BLOCKS,
+    SB_H,
+    SB_W,
+    ROPE,
+    CB_ROPE_CS,
+    CB_ROT,
+    CB_TRANS,
+    CB_ROT_EXT,
+    CB_ROPE_IN,
+    ROPE_ROWS,
+    COUNT
+};
+}
+
+// ---- q_writer.cpp ---- ct then TensorAccessorArgs of q_out, wq_b.
+namespace q_writer_ct {
+enum : uint32_t {
+    CB_Q_OUT,
+    RB,
+    C,
+    SB_H,
+    SB_W,
+    Q_TILE_BYTES,
+    OUT_ROWS,
+    WQB_ON_WRITER,
+    CB_WQB_BLOCK,
+    KB_Q,
+    NQ_T,
+    NUM_K_BLOCKS,
+    WQB_TILE_BYTES,
+    WQB_DEPTH,
+    COL_STRIDE,
+    COUNT
+};
+}
+namespace q_writer_common {
+enum : uint32_t { Q_ADDR, WQB_ADDR, COUNT };
+}
+
+// ---- wkwp_injector.cpp ---- ct then TensorAccessorArgs of wk, weights_proj, rotation, trans; then "kw" multicast.
+namespace kw_inj_ct {
+enum : uint32_t {
+    CB_WK_BLOCK,
+    CB_WP_BLOCK,
+    KB_A,
+    KT_A,
+    HW,
+    WK_TILE_BYTES,
+    WP_TILE_BYTES,
+    DEPTH_WK,
+    ROPE,
+    CB_ROT,
+    CB_TRANS,
+    ROPE_TILE_BYTES,
+    DEPTH_WP,
+    COUNT
+};
+}
+namespace kw_inj_common {
+enum : uint32_t { WK_ADDR, WP_ADDR, ROT_ADDR, TRANS_ADDR, COUNT };
+}
+
+// ---- indexer_fused_reader.cpp ---- ct then TensorAccessorArgs of hidden, gamma, beta, kv, cos, sin; then "kw".
+namespace a_reader_ct {
+enum : uint32_t {
+    CB_HIDDEN_BAND,
+    CB_WK_BLOCK,
+    CB_WP_BLOCK,
+    CB_META,
+    CB_GAMMA,
+    CB_BETA,
+    CB_REDUCE_SCALER,
+    R,
+    KT_A,
+    KB_A,
+    HW,
+    S_T,
+    RB,
+    G,
+    RING,
+    SP,
+    S,
+    HIDDEN_TILE_BYTES,
+    AFFINE_TILE_BYTES,
+    POS_PAGE_BYTES,
+    ROPE,
+    CB_ROPE_CS,
+    CB_ROT,
+    CB_TRANS,
+    ROPE_TILE_BYTES,
+    COUNT
+};
+}
+namespace a_reader_common {
+enum : uint32_t { HIDDEN_ADDR, GAMMA_ADDR, BETA_ADDR, KV_ADDR, P, S, COS_ADDR, SIN_ADDR, COUNT };
+}
+// Per-core args of the A reader and the A compute.
+namespace a_core_rt {
+enum : uint32_t { R0, ROWS, COUNT };
+}
+
+// ---- indexer_fused_compute.cpp ----
+namespace a_compute_ct {
+enum : uint32_t {
+    CB_HIDDEN_BAND,
+    CB_WK_BLOCK,
+    CB_WP_BLOCK,
+    CB_META,
+    CB_GAMMA,
+    CB_BETA,
+    CB_REDUCE_SCALER,
+    CB_LAND_K_FWD,
+    CB_K_PARTIAL,
+    CB_W_PARTIAL,
+    CB_KW_SEND,
+    CB_K_SUM,
+    CB_K_CENT,
+    CB_LN_STAT,
+    CB_K_CACHE,
+    CB_WEIGHTS_OUT,
+    R,
+    KT_A,
+    KB_A,
+    HW,
+    S_T,
+    RB,
+    G,
+    RING,
+    EPS_BITS,
+    ROPE,
+    CB_ROPE_CS,
+    CB_ROT,
+    CB_TRANS,
+    CB_ROT_EXT,
+    CB_ROPE_IN,
+    CB_K_NORM,
+    EARLY_K_RELAY,
+    CB_RELAY_ACC,
+    COUNT
+};
+}
+namespace a_compute_common {
+enum : uint32_t { P, COUNT };
+}
+
+// ---- indexer_fused_writer.cpp ---- ct then TensorAccessorArgs of index_kv_cache, weights out, kv.
+namespace a_writer_ct {
+enum : uint32_t {
+    CB_KW_SEND,
+    CB_K_CACHE,
+    CB_WEIGHTS_OUT,
+    CB_META_WRITER,
+    R,
+    HW,
+    S_T,
+    RB,
+    G,
+    RING,
+    SP,
+    S,
+    L,
+    CACHE_TILE_BYTES,
+    WEIGHTS_TILE_BYTES,
+    POS_PAGE_BYTES,
+    T_LOCAL_TILES,
+    MAILBOX_SLOT_BYTES,
+    META_STRIDE,
+    CB_LAND_FIRST,
+    EARLY_K_RELAY,
+    COUNT
+};
+}
+// PORTS: the tail, (x, y) virtual coords of port port_index(d, l) for l < L, d in (FWD, BWD), 4 * L words.
+namespace a_writer_common {
+enum : uint32_t {
+    CACHE_ADDR,
+    WEIGHTS_ADDR,
+    SLOT_ADDR,
+    KV_ADDR,
+    VALID_ADDR,
+    LAYER_IDX,
+    NUM_LAYERS,
+    P,
+    S,
+    MAILBOX_ADDR,
+    ARRIVE_K_FWD,
+    ARRIVE_K_BWD,
+    ARRIVE_W_FWD,
+    ARRIVE_W_BWD,
+    NUM_CELLS,
+    PORTS
+};
+}
+namespace a_writer_rt {
+enum : uint32_t { R0, ROWS, CELL, COUNT };
+}
+
+// ---- port_reader.cpp ---- ct then TensorAccessorArgs of kv.
+namespace port_reader_ct {
+enum : uint32_t {
+    CB_PORT_STAGE,
+    CB_PORT_DESC,
+    CB_PORT_META,
+    R,
+    HW,
+    S_T,
+    RB,
+    G,
+    RING,
+    SP,
+    S,
+    L,
+    XTILE_BYTES,
+    SLOT_TILES,
+    POS_PAGE_BYTES,
+    MAILBOX_SLOT_BYTES,
+    META_HEAD_BYTES,
+    DEPTH,
+    EARLY_K_RELAY,
+    COUNT
+};
+}
+// SEND_BASE and LAND_* are scratch address + offset (plain scalars the hit hook rewrites). CELLS: the tail, (x, y)
+// virtual coords per A cell, 2 * num_cells words.
+namespace port_reader_common {
+enum : uint32_t {
+    KV_ADDR,
+    P,
+    S,
+    MAILBOX_ADDR,
+    SEND_BASE,
+    LAND_K_FWD,
+    LAND_K_BWD,
+    LAND_W_FWD,
+    LAND_W_BWD,
+    ARRIVE_K_FWD,
+    ARRIVE_K_BWD,
+    ARRIVE_W_FWD,
+    ARRIVE_W_BWD,
+    NUM_CELLS,
+    CELLS
+};
+}
+namespace port_reader_rt {
+enum : uint32_t { DIR, LINK, ACTIVE, COUNT };
+}
+
+// ---- port_sender.cpp ----
+namespace port_sender_ct {
+enum : uint32_t { CB_PORT_STAGE, CB_PORT_DESC, PAYLOAD, SLOT_TILES, XTILE_BYTES, DEPTH, COUNT };
+}
+// An inactive port has only ACTIVE (= 0). An active one: the fixed slots, then the fabric connection args from
+// FABRIC (append_fabric_connection_rt_args).
+namespace port_sender_rt {
+enum : uint32_t { ACTIVE, READY_ADDR, READY_X, READY_Y, DST_CHIP, DST_MESH, FABRIC };
+}
+
+}  // namespace indexer_fused

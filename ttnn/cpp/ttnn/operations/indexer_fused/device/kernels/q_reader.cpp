@@ -14,35 +14,37 @@
 #include "api/tensor/noc_traits.h"
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+#include "indexer_fused_args.hpp"
 #include "indexer_fused_q.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace dataflow_kernel_lib;
 
 void kernel_main() {
-    constexpr uint32_t cb_qr_block = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_wqb_block = get_compile_time_arg_val(1);
-    constexpr uint32_t Rb = get_compile_time_arg_val(2);
-    constexpr uint32_t kb_q = get_compile_time_arg_val(3);
-    constexpr uint32_t C = get_compile_time_arg_val(4);
-    constexpr uint32_t Kt_q = get_compile_time_arg_val(5);
-    constexpr uint32_t Nq_t = get_compile_time_arg_val(6);
-    constexpr uint32_t wqb_tile_bytes = get_compile_time_arg_val(7);
-    constexpr bool rope = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_rot = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_trans = get_compile_time_arg_val(11);
-    constexpr uint32_t rope_rows = get_compile_time_arg_val(12);
-    constexpr bool wqb_on_writer = get_compile_time_arg_val(13) != 0;
-    constexpr uint32_t wqb_read_ahead = get_compile_time_arg_val(14);
-    constexpr uint32_t col_stride = get_compile_time_arg_val(15);
-    constexpr auto wqb_args = TensorAccessorArgs<16>();
+    namespace ct = indexer_fused::q_reader_ct;
+    constexpr uint32_t cb_qr_block = get_compile_time_arg_val(ct::CB_QR_BLOCK);
+    constexpr uint32_t cb_wqb_block = get_compile_time_arg_val(ct::CB_WQB_BLOCK);
+    constexpr uint32_t Rb = get_compile_time_arg_val(ct::RB);
+    constexpr uint32_t kb_q = get_compile_time_arg_val(ct::KB_Q);
+    constexpr uint32_t C = get_compile_time_arg_val(ct::C);
+    constexpr uint32_t Kt_q = get_compile_time_arg_val(ct::KT_Q);
+    constexpr uint32_t Nq_t = get_compile_time_arg_val(ct::NQ_T);
+    constexpr uint32_t wqb_tile_bytes = get_compile_time_arg_val(ct::WQB_TILE_BYTES);
+    constexpr bool rope = get_compile_time_arg_val(ct::ROPE) != 0;
+    constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(ct::CB_ROPE_CS);
+    constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
+    constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
+    constexpr uint32_t rope_rows = get_compile_time_arg_val(ct::ROPE_ROWS);
+    constexpr bool wqb_on_writer = get_compile_time_arg_val(ct::WQB_ON_WRITER) != 0;
+    constexpr uint32_t wqb_read_ahead = get_compile_time_arg_val(ct::WQB_READ_AHEAD);
+    constexpr uint32_t col_stride = get_compile_time_arg_val(ct::COL_STRIDE);
+    constexpr auto wqb_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto mc =
         McastArgs<get_named_compile_time_arg_val("qr_ct_offset"), get_named_compile_time_arg_val("qr_rt_offset")>();
     constexpr uint32_t num_k_blocks = Kt_q / kb_q;
 
-    const uint32_t wqb_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t n0 = get_arg_val<uint32_t>(0);
+    const uint32_t wqb_addr = get_common_arg_val<uint32_t>(indexer_fused::q_reader_common::WQB_ADDR);
+    const uint32_t n0 = get_arg_val<uint32_t>(indexer_fused::q_core_rt::N0);
     const auto wqb = TensorAccessor(wqb_args, wqb_addr, wqb_tile_bytes);
 
 #ifdef IF_ABL_Q
