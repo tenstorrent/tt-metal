@@ -35,7 +35,6 @@ from helpers.llk_params import (
     BroadcastType,
     DestSync,
     EltwiseBinaryReuseDestType,
-    EnforceFP32Accumulation,
     L1Accumulation,
     MathFidelity,
     MathOperation,
@@ -670,7 +669,6 @@ class FpuMathSchemaBase(BlockSchema):
     reuse_dest: EltwiseBinaryReuseDestType = EltwiseBinaryReuseDestType.NONE
     reduce_pool: Optional[ReducePool] = None
     reduce_dim: Optional[ReduceDimension] = None
-    enforce_fp32_accumulation: EnforceFP32Accumulation = EnforceFP32Accumulation.No
     acc_to_dest: AccToDest = AccToDest.No
     transpose_within_face: Transpose = Transpose.No
     transpose_faces: Transpose = Transpose.No
