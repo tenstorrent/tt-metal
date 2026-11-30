@@ -642,6 +642,8 @@ How the blind look is run (committed 17:46:22 PST as f08e672acc6, before any mar
 - Seams or grid artifacts marked in the default arm by either reader: this run opens that pair's pictures itself
   before the verdict; confirmed = the cell fails.
 
+SUPERSEDED at 18:05 PST by "Verdicts with both looks" below: all three cells FAIL. What this section says of the
+first look's marks, VBench, background, first pass and clip times stands; its verdict line and its last paragraph do not.
 Event postx20 judged (17:55 PST): all three cells pass by the rule of Run 3659; 20 of 20 Mystic 0.25 cells are judged
 - Blind look, key applied by `tally20.py` (`x20/m025/post/blind-tally.txt`; 12 marks files, 20 pairs a cell and
   reader; no seams or grid marked by either reader in any of the 60 pairs; every mark is "side-by-side only"):
@@ -709,7 +711,7 @@ overview showed the can inside the fixed window on all 8 pairs, no window moved)
   the can's print or label: softer, blurred, washed out or smeared. No seams.
 - The verdicts follow below, after the text cell's can pairs.
 
-Second look, text cell (written 18:05 PST, before any picture, key or mark of it exists; this takes back the line
+Second look, text cell (committed 18:01:57 PST as 4fa597e2533, before any picture, key or mark of it existed; this takes back the line
 "The text cell is left out" above, in the stricter direction only)
 - Why: the image cells' second look shows the first look's pictures missed the can's softer print on most pairs, so
   mystic-t2v-10s-8's first-look pass rests on the same weak pictures for the one flaw the default is now known to make.
@@ -718,3 +720,30 @@ Second look, text cell (written 18:05 PST, before any picture, key or mark of it
   for both arms; a pair whose clips show no can, or whose can does not fit one window in both arms, is left out and
   named. Pictures, key (`can-key.json`, added to), readers, prompt, counting, "by kind" and the stricter-reader rule:
   as for the image cells. Marks: `can-marks-t-r<1|2>.json`.
+- Windows: the overview (`can-overview-t.jpg`, both arms) shows a can in all four pairs; the window is moved up 96 px
+  on 4243 and 4261 (the can's top sat on the window's upper edge), both arms alike; no pair left out.
+- Marks in at 18:03 PST. Reader 1: the default worse on 4249 and 4261 (the can's print and the fingers blurred or
+  smeared), neither on 4243 and 4255. Reader 2: the default worse on 4249 (mild), neither on the rest. Dense worse: 0.
+
+Verdicts with both looks (18:05 PST; `tally20.py` -> `x20/m025/post/blind-tally2.txt`): all three cells FAIL
+- Can look in all: 12 pairs, two readers, 24 marks: the default worse on 14, dense worse on 0, neither on 10.
+  | cell | reader 1 d / e | reader 2 d / e | verdict |
+  |---|---|---|---|
+  | mystic-i2v-10s-8 | 4 / 1 (d - e 3) | 3 / 0 (3) | fail: by kind, the can's label smeared (4243 "plain" for both readers) |
+  | mystic-i2v-6s-8 | 4 / 0 (4) | 2 / 0 (2) | fail: d - e >= 4 for reader 1; by kind for reader 2 |
+  | mystic-t2v-10s-8 | 4 / 1 (3) | 1 / 0 (1) | fail by reader 1 (second stick, door decal, can print on 2 pairs); reader 2 alone would pass; the stricter stands |
+- The first look's pictures missed the can's softer print on 5 of the 6 image pairs reader 1 marked in the second
+  look (4255 at 10 s was the one it caught). VBench imaging had the direction (lower with the default on 17 of 20
+  image 10 s pairs) but stays inside the seed spread, so the written imaging clause still does not fail.
+- What it means: at 8 steps on the 0.25 fuse Sol softens fine print on a moving object (the can), on about 2 of 3
+  can pairs, visible at full size beside dense; on 2 pairs a reader calls it visible without dense beside it.
+- Limits: AI readers on stills and full-size crops, no playback by a person. The second look is aimed at one object
+  of one request (4 of 20 seeds a cell); it was added after the first look's marks, in the stricter direction, with
+  procedure and counting committed before its pictures (042afa0f434, 4fa597e2533).
+- The other 17 cells of the 0.25 re-run keep their 3-seed verdicts. Seven of them are 8-step cells (r2v 10 s and
+  6 s, text 6 s, the four keyframe cells): all three 8-step cells that got 20 seeds fail, so those seven passes are
+  weak evidence.
+- Code: `("image", 8)` comes out of `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO_MYSTIC_025]` (both image cells fail) and
+  `("text", 8)` goes from `get_num_frames(10)` to `get_num_frames(6)` (text 10 s fails; text 6 s keeps its 3-seed
+  verdict), each in its own commit on a `-land` branch off origin/ltx-rt. Sulphur's Mystic workers set
+  `H3_SOL_ATTN=1` themselves, so what they serve does not change with it: they are told.
