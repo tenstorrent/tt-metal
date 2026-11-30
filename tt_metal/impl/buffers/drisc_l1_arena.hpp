@@ -59,17 +59,17 @@ private:
 //                                                 pages, and the sender state of
 //                                                 pipe sets whose receivers are DRAM
 //                                                 cores).
-//   [receiver_zone_base(), + receiver_zone_size())    — Quasar only: receiver config
-//                                                 pages and FIFOs of pipe sets whose
-//                                                 receivers are DRAM cores.
+//   [receiver_zone_base(), + receiver_zone_size())    — receiver config pages and FIFOs
+//                                                 of pipe sets whose receivers are
+//                                                 DRAM cores; empty unless the caller
+//                                                 sizes it.
 //   [kernel_working_region_base(), END)               — kernel working region for any
 //                                                 long-lived DRISC kernel that
 //                                                 co-exists with those senders.
 //
 // The zones are *fixed* so that allocating a sender after such a kernel has
 // started doesn't move the kernel's L1 layout: the kernel sits above them at
-// a stable address. Blackhole has a kSenderStateZoneSize sender-state zone and no
-// receiver zone; CCE DRAM cores have kCceSenderStateZoneSize and kCceReceiverZoneSize.
+// a stable address. The caller picks both zone sizes (for_dram_cores).
 //
 // A range is reserved either on a single named DRAM sender core (`allocate_on`), so
 // two such ranges collide only when they are on the same core, or on every core
@@ -91,16 +91,14 @@ public:
     // holds two such sets live on a core at once. The remaining ~92 KB above the
     // zone is reported by kernel_working_region_size() so callers placing a
     // co-resident DRISC kernel know how much L1 they have.
-    //
-    // CCE DRAM cores: kCceSenderStateZoneSize and kCceReceiverZoneSize. A pipe set with DRAM receivers
-    // gives each pages_sent and pages_acked counter its own line (dram_receiver_config_page.hpp),
-    // and the receiver zone holds those sets' receiver config pages and FIFOs.
     static constexpr uint32_t kSenderStateZoneSize = 1 * 1024;
-    static constexpr uint32_t kCceSenderStateZoneSize = 16 * 1024;
-    static constexpr uint32_t kCceReceiverZoneSize = 1024 * 1024;
 
-    explicit DriscL1Arena(ContextId context_id);
     ~DriscL1Arena() = default;
+
+    // Zones above UNRESERVED on every programmable DRAM core: a sender-state zone of
+    // `sender_state_zone_size` bytes, then a receiver zone of `receiver_zone_size` bytes (0 for none).
+    static std::shared_ptr<DriscL1Arena> for_dram_cores(
+        ContextId context_id, uint32_t sender_state_zone_size, uint32_t receiver_zone_size);
 
     // Sender-state zone [zone_base, zone_base + zone_size) of the dispatch engine that hosts every
     // DRAM-sender endpoint (DramSenderPlacement::DispatchEngine).
@@ -124,7 +122,7 @@ public:
 
     // Allocate `size` bytes at one offset in the receiver zone, reserved on every DRAM core, for a
     // pipe set whose receivers are DRAM cores. Not keyed by logical core: two logical coords can name one
-    // core. TT_FATAL when the arch has no receiver zone or on invalid alignment; TT_THROW on zone full.
+    // core. TT_FATAL when the arena has no receiver zone or on invalid alignment; TT_THROW on zone full.
     std::shared_ptr<DriscL1Allocation> allocate_receiver(uint32_t size, uint32_t alignment);
 
     uint32_t sender_state_zone_size() const { return sender_state_zone_size_; }
@@ -146,6 +144,8 @@ private:
     // Whether every endpoint's ranges live in one shared L1.
     enum class EndpointL1 : uint8_t { PerEndpoint, Shared };
 
+    // Zones on every programmable DRAM core (for_dram_cores).
+    DriscL1Arena(ContextId context_id, uint32_t sender_state_zone_size, uint32_t receiver_zone_size);
     // A zone every endpoint shares (for_dispatch_engine).
     DriscL1Arena(DeviceAddr zone_base, uint32_t zone_size);
 

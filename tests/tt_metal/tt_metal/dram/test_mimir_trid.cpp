@@ -27,8 +27,9 @@
 #include <vector>
 
 #include "distributed/mesh_device_impl.hpp"
-#include "hostdev/dram_receiver_config_page.hpp"
+#include "hostdev/cce_prefetcher_pipe_layout.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
+#include "impl/buffers/tensor_prefetcher_cce_sender.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/program/slow_dispatch.hpp"
@@ -1450,7 +1451,6 @@ INSTANTIATE_TEST_SUITE_P(
 namespace pipe_abi = cce_pipe_receiver_abi;
 
 using prefetcher::bank_with_sender_cce;
-using prefetcher::DramReceiverPipeSet;
 using prefetcher::kPipeDiscardReceiverKernel;
 using prefetcher::kUint32TilePageBytes;
 using prefetcher::kUint32TileWords;
@@ -1529,7 +1529,9 @@ TEST_P(MimirTridConcurrent, WithPrefetcher) {
     const metal_SocDescriptor& soc = soc_desc_of(device);
     record_descriptor_properties(soc);
     ASSERT_TRUE(mimir_remote_remap_result().empty()) << mimir_remote_remap_result();
-    ASSERT_TRUE(experimental::IsTensorPrefetcherSupported(*mesh));
+    const distributed::TensorPrefetcherPreconditions preconditions =
+        distributed::cce_tensor_prefetcher_preconditions(*mesh);
+    ASSERT_TRUE(preconditions.ok) << preconditions.reason;
     const std::optional<uint32_t> sender_bank = bank_with_sender_cce(*mesh, route.sender_cce);
     ASSERT_TRUE(sender_bank.has_value()) << "no DRAM view's prefetcher sender is CCE " << route.sender_cce;
     const std::string label = fmt::format(
@@ -1612,13 +1614,13 @@ TEST_P(MimirTridConcurrent, WithPrefetcher) {
     while (rounds_at_queue == 0 && std::chrono::steady_clock::now() < first_round_end) {
         rounds_at_queue = stream_rounds();
     }
-    experimental::QueueTensorPrefetcherRequest(
+    distributed::queue_cce_tensor_prefetcher_request(
         *mesh,
-        pipe_set.pipes(),
+        pipe_set,
         std::nullopt,
         {experimental::TensorPrefetcherInput{.tensor = tensor, .block_count = kPrefetchTiles}});
-    // pages_sent counts kDramReceiverCreditUnitBytes units.
-    const uint32_t prefetch_units = kPrefetchTiles * kUint32TilePageBytes / kDramReceiverCreditUnitBytes;
+    // pages_sent counts kCceReceiverCreditUnitBytes units.
+    const uint32_t prefetch_units = kPrefetchTiles * kUint32TilePageBytes / kCceReceiverCreditUnitBytes;
     const std::chrono::steady_clock::time_point prefetch_end = std::chrono::steady_clock::now() + kOverlapWindow;
     uint32_t units_sent = pages_sent();
     while (units_sent == 0 && std::chrono::steady_clock::now() < prefetch_end) {

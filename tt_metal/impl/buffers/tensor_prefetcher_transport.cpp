@@ -6,7 +6,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <thread>
 #include <vector>
 
 #include <tt-metalium/device.hpp>
@@ -33,7 +32,7 @@ H2DSocketTransport::H2DSocketTransport(
     const Hal& hal = mesh_device.impl().metal_env().get_hal();
     const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
     page_bytes_ = tt::align(kRequestPageBytes, pcie_alignment);
-    const uint32_t fifo_size = tt::align(page_bytes_ * TensorPrefetcherManager::kSocketFifoPages, pcie_alignment);
+    const uint32_t fifo_size = tt::align(page_bytes_ * kSocketFifoPages, pcie_alignment);
 
     sockets_.reserve(devices.size() * sender_logical_cores.size());
 
@@ -59,29 +58,6 @@ H2DSocketTransport::H2DSocketTransport(
 }
 
 H2DSocketTransport::~H2DSocketTransport() = default;
-
-bool H2DSocketTransport::try_write(uint32_t endpoint, const std::vector<uint8_t>& page) {
-    H2DSocket& socket = *sockets_.at(endpoint);
-    const uint8_t* const data = page.data();
-    if (experimental::detail::try_stage(socket, ttsl::Span<const uint8_t* const>(&data, 1)) == 0) {
-        return false;
-    }
-    H2DSocket* const staged = &socket;
-    experimental::detail::publish_staged(ttsl::Span<H2DSocket* const>(&staged, 1));
-    return true;
-}
-
-bool H2DSocketTransport::target_exited(uint32_t /*endpoint*/) { return false; }
-
-bool H2DSocketTransport::gave_up_on(uint32_t /*endpoint*/) const { return false; }
-
-bool H2DSocketTransport::give_up_on_stalled(
-    uint32_t /*endpoint*/, uint8_t /*command*/, std::chrono::steady_clock::duration /*without_progress*/) {
-    return false;
-}
-
-// Yield rather than busy-spin at 100% CPU until a receiver frees a page.
-void H2DSocketTransport::pause_after_stalled_pass() const { std::this_thread::yield(); }
 
 std::optional<std::chrono::steady_clock::duration> H2DSocketTransport::gave_up_after() const { return std::nullopt; }
 

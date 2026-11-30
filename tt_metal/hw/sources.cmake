@@ -245,11 +245,12 @@ set(HW_JIT_API_HEADERS
     inc/api/core_local_mem.h
     inc/api/tensor/noc_traits.h
     inc/hostdev/buf_rw_common.h
+    inc/hostdev/cce_prefetcher_pipe_layout.hpp
+    inc/hostdev/cce_spa_routes.h
     inc/hostdev/debug_ring_buffer_common.h
     inc/hostdev/dev_msgs.h
     inc/hostdev/device_print_common.h
     inc/hostdev/device_print_structures.h
-    inc/hostdev/dram_receiver_config_page.hpp
     inc/hostdev/profiler_common.h
     inc/hostdev/observability_event_descriptor.h
     inc/hostdev/realtime_profiler_msgs.h
@@ -277,6 +278,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/cross_node_dfb_init.h
     inc/internal/prefetcher_pipe_init.h
     inc/internal/prefetcher_pipe_dram_sender.h
+    inc/internal/cce_prefetcher_pipe_sender.h
     inc/internal/cross_node_dfb_interface.h
     inc/internal/firmware_common.h
     inc/internal/llk_metadata.h

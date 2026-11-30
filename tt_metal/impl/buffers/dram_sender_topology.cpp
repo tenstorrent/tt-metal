@@ -69,8 +69,8 @@ std::vector<std::pair<CoreCoord, CoreRangeSet>> build_dram_sender_mapping(
         mesh_device->shape());
     if (mesh_device->impl().metal_env().get_hal().has_cce_dram_cores()) {
         TT_THROW(
-            "DRAM sender mappings for worker receivers are not supported on CCE DRAM cores: each DRAM view has one "
-            "CCE sender and there are no worker receivers");
+            "DRAM sender mappings for worker receivers are not supported on devices with CCE DRAM cores: a CCE "
+            "sender delivers only to receivers that are CCEs");
     }
     const IDevice* reference_device = devices.front();
     std::vector<std::pair<CoreCoord, CoreRangeSet>> mapping;
@@ -235,53 +235,6 @@ void write_dram_sender_l1(
     const CoreCoord virtual_core = dram_sender_virtual_core(mesh_device, device, sender_logical);
     mesh_device.impl().metal_env().get_cluster().write_core(
         device->id(), tt_cxy_pair(device->id(), virtual_core), bytes, dram_sender_l1_noc_addr(mesh_device, local_addr));
-}
-
-DramCoreL1Address dram_core_l1_address(
-    const distributed::MeshDevice& mesh_device, IDevice* device, const CoreCoord& dram_logical, DeviceAddr local_addr) {
-    return DramCoreL1Address{
-        .virtual_core = device->virtual_core_from_logical_core(dram_logical, CoreType::DRAM),
-        .noc_addr = mesh_device.impl().metal_env().get_hal().get_l1_noc_offset(HalProgrammableCoreType::DRAM) +
-                    static_cast<uint64_t>(local_addr),
-    };
-}
-
-void write_dram_core_l1(
-    const distributed::MeshDevice& mesh_device,
-    IDevice* device,
-    const CoreCoord& dram_logical,
-    DeviceAddr local_addr,
-    std::span<const std::byte> bytes,
-    std::optional<tt::umd::IoOrdering> ordering) {
-    const DramCoreL1Address target = dram_core_l1_address(mesh_device, device, dram_logical, local_addr);
-    mesh_device.impl().metal_env().get_cluster().write_core(
-        bytes.data(),
-        static_cast<uint32_t>(bytes.size()),
-        tt_cxy_pair(device->id(), target.virtual_core),
-        target.noc_addr,
-        ordering);
-}
-
-void read_dram_core_l1(
-    const distributed::MeshDevice& mesh_device,
-    IDevice* device,
-    const CoreCoord& dram_logical,
-    DeviceAddr local_addr,
-    std::span<std::byte> bytes) {
-    const DramCoreL1Address source = dram_core_l1_address(mesh_device, device, dram_logical, local_addr);
-    mesh_device.impl().metal_env().get_cluster().read_core(
-        bytes.data(),
-        static_cast<uint32_t>(bytes.size()),
-        tt_cxy_pair(device->id(), source.virtual_core),
-        source.noc_addr);
-}
-
-uint32_t package_dram_core_index(const metal_SocDescriptor& soc_desc, const CoreCoord& dram_logical) {
-    const CoreCoord translated = soc_desc.get_physical_dram_core_from_logical(dram_logical);
-    const tt::umd::CoreCoord location = soc_desc.translate_coord_to(
-        tt::umd::CoreCoord(translated.x, translated.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
-        tt::CoordSystem::LOGICAL);
-    return soc_desc.get_dram_core_index(location.x, location.y);
 }
 
 }  // namespace tt::tt_metal

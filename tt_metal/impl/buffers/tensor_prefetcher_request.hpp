@@ -4,8 +4,8 @@
 
 // Wire format of one Tensor prefetcher request page, shared by the host
 // (TensorPrefetcherManager composes the bytes) and the sender kernels (read them out
-// of their H2D socket page on Blackhole, their TL1 request ring on Quasar, via the
-// same structs). Keep all structs packed so the L1 byte layout matches on both sides.
+// of the request page their transport delivers, via the same structs). Keep all structs
+// packed so the L1 byte layout matches on both sides.
 //
 // Every page starts with a TensorPrefetcherRequestHeader: a one-byte command id
 // (TensorPrefetcherBaseCmd) followed by a union of the per-command payloads,

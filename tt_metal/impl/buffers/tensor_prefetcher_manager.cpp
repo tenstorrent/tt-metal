@@ -13,7 +13,8 @@
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/h2d_socket_internal.hpp"
 #include "impl/buffers/prefetcher_pipe_dram_sender_internal.hpp"
-#include "impl/buffers/tensor_prefetcher_cce_sender.hpp"
+#include "impl/buffers/tensor_prefetcher_blackhole_sender.hpp"
+#include "impl/buffers/tensor_prefetcher_layout.hpp"
 #include "impl/buffers/tensor_prefetcher_sender_backend.hpp"
 #include "impl/buffers/tensor_prefetcher_transport.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
@@ -48,6 +49,7 @@
 #include <tt-metalium/device.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/host_api.hpp>
+#include <tt-metalium/math.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
 #include <tt-metalium/mesh_command_queue.hpp>
 #include <tt-metalium/mesh_device.hpp>
@@ -60,13 +62,11 @@
 
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
-#include "impl/kernels/kernel.hpp"  // DramConfig + CreateKernel(DramConfig)
 #include "impl/program/program_impl.hpp"
 #include "impl/program/slow_dispatch.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/tt_cluster.hpp"
-#include "tt_metal/hw/inc/hostdev/socket.h"  // receiver_socket_md (for L1 layout sizing)
 
 namespace tt::tt_metal::distributed {
 
@@ -76,13 +76,7 @@ static_assert(
     kNumOpSignalSlots == experimental::kTensorPrefetcherNumSignals,
     "Every op signal needs its slot in the signal slot table");
 
-// Blackhole MPFE round-robin weights occupy the 3-bit field defined by
-// GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_MASK in the DRISC-only register map.
-constexpr uint32_t kMaxMpfeWeight = 7;
-constexpr std::string_view kBenchmarkMpfeEnvPrefix = "TT_METAL_BENCHMARK_TENSOR_PREFETCHER_";
 constexpr std::string_view kBenchmarkTimerName = "TENSOR_PREFETCHER_MPFE_ACTIVE_LIFETIME";
-
-inline uint32_t align_up(uint32_t a, uint32_t align) { return (a + align - 1) & ~(align - 1); }
 
 }  // namespace
 
@@ -143,75 +137,6 @@ KernelRegionCarve carve_kernel_region(
 }
 
 namespace {
-
-uint32_t get_mpfe_port(const metal_SocDescriptor& soc_desc, const CoreCoord& sender_logical_core) {
-    const CoreCoord sender_physical = soc_desc.get_physical_dram_core_from_logical(sender_logical_core);
-    const tt::umd::CoreCoord sender_subchannel = soc_desc.translate_coord_to(
-        tt::umd::CoreCoord(sender_physical.x, sender_physical.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
-        tt::CoordSystem::LOGICAL);
-    // MPFE P0 is tied off. Blackhole DRAM tiles D0..D2 (logical subchannels 0..2)
-    // enter through the register-map ports P1..P3.
-    return sender_subchannel.y + 1;
-}
-
-// Look up a Tensor Prefetcher benchmark environment variable by suffix.
-const char* benchmark_mpfe_env(std::string_view suffix, std::string& name) {
-    name = std::string(kBenchmarkMpfeEnvPrefix) + std::string(suffix);
-    return std::getenv(name.c_str());
-}
-
-// Benchmark overrides and their telemetry are opt-in so stale individual weight
-// variables cannot silently alter a normal caller's explicit configuration.
-bool benchmark_mpfe_enabled() {
-    std::string name;
-    const char* value = benchmark_mpfe_env("ENABLE", name);
-    if (value == nullptr) {
-        return false;
-    }
-    TT_FATAL((value[0] == '0' || value[0] == '1') && value[1] == '\0', "{} must be 0 or 1, got '{}'", name, value);
-    return value[0] == '1';
-}
-
-// Use the benchmark environment override when set, validating it as an MPFE weight.
-uint32_t benchmark_mpfe_weight(std::string_view suffix, uint32_t fallback, bool benchmark_enabled) {
-    if (!benchmark_enabled) {
-        return fallback;
-    }
-    std::string name;
-    const char* value = benchmark_mpfe_env(suffix, name);
-    if (value == nullptr) {
-        return fallback;
-    }
-    const uint32_t parsed = static_cast<uint32_t>(value[0] - '0');
-    TT_FATAL(
-        value[0] >= '0' && parsed <= kMaxMpfeWeight && value[1] == '\0',
-        "{} must be one digit in [0, {}], got '{}'",
-        name,
-        kMaxMpfeWeight,
-        value);
-    if (parsed != fallback) {
-        log_info(tt::LogMetal, "{}={} overrides configured value {}", name, parsed, fallback);
-    }
-    return parsed;
-}
-
-// Use the benchmark environment override when set, validating it as a boolean.
-bool benchmark_mpfe_bool(std::string_view suffix, bool fallback, bool benchmark_enabled) {
-    if (!benchmark_enabled) {
-        return fallback;
-    }
-    std::string name;
-    const char* value = benchmark_mpfe_env(suffix, name);
-    if (value == nullptr) {
-        return fallback;
-    }
-    TT_FATAL((value[0] == '0' || value[0] == '1') && value[1] == '\0', "{} must be 0 or 1, got '{}'", name, value);
-    const bool parsed = value[0] == '1';
-    if (parsed != fallback) {
-        log_info(tt::LogMetal, "{}={} overrides configured value {}", name, parsed ? 1 : 0, fallback ? 1 : 0);
-    }
-    return parsed;
-}
 
 // Largest `page` (multiple of tile_size, <= max_page_size) such that num_tiles*tile_size
 // is divisible by page. Returns (page_size, num_pages). Identical to the existing
@@ -571,12 +496,6 @@ TensorPrefetcherTensorLayout compute_tensor_layout(
     return compute_tensor_layout_recv_contig(t, block_count, stage_third, context_id);
 }
 
-// Virtual coords `xy` packed the way the DRISC kernel decodes a NoC endpoint from a request page or
-// runtime arg: x in the low 16 bits, y in the high 16 (TensorPrefetcherEntry::selector_noc_xy).
-uint32_t pack_virtual_xy(const CoreCoord& xy) {
-    return static_cast<uint32_t>(xy.x) | (static_cast<uint32_t>(xy.y) << 16);
-}
-
 // Where the sender reads a group selector's mask page: a NoC endpoint packed by pack_virtual_xy, or a DRAM
 // bank, and the page's address there.
 struct SelectorLocation {
@@ -675,336 +594,41 @@ SelectorLocation resolve_group_selector(
     return location.value_or(SelectorLocation{});
 }
 
-struct MpfeWeights {
-    uint32_t free_sender;
-    uint32_t noc1_sender;
-    uint32_t ordinary;
-};
-
-struct MpfePolicy {
-    MpfeWeights active;
-    bool dynamic;
-};
-
-}  // namespace
-
-QuasarTensorPrefetcherConfig resolve_quasar_config(
-    const MeshDevice& mesh_device,
-    const experimental::TensorPrefetcherConfig& config,
-    const std::optional<QuasarTensorPrefetcherConfig>& quasar_config) {
-    TT_FATAL(
-        !config.blackhole.has_value(),
-        "Blackhole tensor prefetcher configuration cannot be used on architecture {}",
-        mesh_device.arch());
-    return quasar_config.value_or(QuasarTensorPrefetcherConfig{});
-}
-
-namespace {
-
-// Blackhole: two DRISC senders per bank, each fed by its own H2D socket.
-class BlackholeSenderBackend final : public PrefetcherSenderBackend {
-public:
-    TensorPrefetcherPreconditions preconditions(const MeshDevice& /*mesh_device*/) const override {
-        return {.ok = true, .reason = ""};
-    }
-
-    void resolve_config(
-        const MeshDevice& mesh_device,
-        const experimental::TensorPrefetcherConfig& config,
-        const std::optional<QuasarTensorPrefetcherConfig>& quasar_config) override {
-        benchmark_enabled_ = benchmark_mpfe_enabled();
-        const experimental::BlackholeTensorPrefetcherConfig requested_config =
-            config.blackhole.value_or(experimental::BlackholeTensorPrefetcherConfig{});
-        const experimental::BlackholeTensorPrefetcherConfig effective_config{
-            .free_sender_mpfe_weight = benchmark_mpfe_weight(
-                "FREE_SENDER_WEIGHT", requested_config.free_sender_mpfe_weight, benchmark_enabled_),
-            .noc1_sender_mpfe_weight = benchmark_mpfe_weight(
-                "NOC1_SENDER_WEIGHT", requested_config.noc1_sender_mpfe_weight, benchmark_enabled_),
-            .ordinary_mpfe_weight =
-                benchmark_mpfe_weight("ORDINARY_WEIGHT", requested_config.ordinary_mpfe_weight, benchmark_enabled_),
-            .dynamic_mpfe_weighting = benchmark_mpfe_bool(
-                "DYNAMIC_MPFE_WEIGHTING", requested_config.dynamic_mpfe_weighting, benchmark_enabled_),
-        };
-        TT_FATAL(
-            effective_config.free_sender_mpfe_weight <= kMaxMpfeWeight &&
-                effective_config.noc1_sender_mpfe_weight <= kMaxMpfeWeight &&
-                effective_config.ordinary_mpfe_weight <= kMaxMpfeWeight,
-            "Tensor prefetcher MPFE weights must be in [0, {}], got {}/{}/{}",
-            kMaxMpfeWeight,
-            effective_config.free_sender_mpfe_weight,
-            effective_config.noc1_sender_mpfe_weight,
-            effective_config.ordinary_mpfe_weight);
-
-        mpfe_policy_ = MpfePolicy{
-            .active =
-                {
-                    .free_sender = effective_config.free_sender_mpfe_weight,
-                    .noc1_sender = effective_config.noc1_sender_mpfe_weight,
-                    .ordinary = effective_config.ordinary_mpfe_weight,
-                },
-            .dynamic = effective_config.dynamic_mpfe_weighting,
-        };
-        if (benchmark_enabled_) {
-            log_info(
-                tt::LogMetal,
-                "TENSOR_PREFETCHER_MPFE_POLICY active={}/{}/{} dynamic={} source=benchmark_env",
-                mpfe_policy_->active.free_sender,
-                mpfe_policy_->active.noc1_sender,
-                mpfe_policy_->active.ordinary,
-                mpfe_policy_->dynamic ? 1 : 0);
-        }
-        TT_FATAL(
-            !quasar_config.has_value(),
-            "Quasar tensor prefetcher configuration cannot be used on architecture {}",
-            mesh_device.arch());
-    }
-
-    std::vector<uint32_t> sender_banks() const override { return {}; }
-
-    uint32_t senders_per_bank() const override { return kSendersPerBank; }
-
-    KernelRegionCarve carve(const MeshDevice& mesh_device) const override {
-        const Hal& hal = mesh_device.impl().metal_env().get_hal();
-        return carve_kernel_region(
-            hal,
-            mesh_device.impl().drisc_l1_arena(),
-            "socket buffers",
-            /*stage_ring_cap_bytes=*/std::nullopt,
-            /*stage_ring_alignment_bytes=*/std::nullopt,
-            [&hal](KernelRegionCarve& carve, uint32_t kernel_region_base) {
-                const SocketBufferLayout layout = socket_buffer_layout(hal, kernel_region_base);
-                carve.signal_slots_l1_addr = layout.signal_slots_l1_addr;
-                carve.signal_slot_stride = layout.signal_slot_stride;
-                carve.stage_ring_base = layout.stage_ring_base;
-            });
-    }
-
-    PreparedSenders prepare_senders(
-        MeshDevice& mesh_device,
-        const std::vector<IDevice*>& devices,
-        const std::vector<CoreCoord>& sender_logical_cores,
-        const KernelRegionCarve& carve) const override {
-        const SocketBufferLayout layout = socket_buffer_layout(
-            mesh_device.impl().metal_env().get_hal(),
-            static_cast<uint32_t>(mesh_device.impl().drisc_l1_arena().kernel_working_region_base()));
-        std::unique_ptr<H2DSocketTransport> sockets = std::make_unique<H2DSocketTransport>(
-            mesh_device, devices, sender_logical_cores, layout.socket_config_l1_addr, layout.socket_data_l1_addr);
-        std::vector<std::unique_ptr<Program>> programs =
-            build_programs(mesh_device, devices, sender_logical_cores, carve, layout, *sockets);
-        zero_signal_slots(mesh_device, devices, sender_logical_cores, carve);
-        H2DSocketTransport* const socket_transport = sockets.get();
-        return PreparedSenders{
-            .programs = std::move(programs), .transport = std::move(sockets), .sockets = socket_transport};
-    }
-
-    bool benchmark_enabled() const override { return benchmark_enabled_; }
-
-    bool delivers_to_dram_receivers() const override { return false; }
-
-    bool serves_op_signals() const override { return true; }
-
-    void require_receivers_off_senders(
-        const MeshDevice& /*mesh_device*/,
-        const std::vector<IDevice*>& /*devices*/,
-        const std::vector<CoreCoord>& /*sender_logical_cores*/,
-        const std::vector<std::pair<CoreCoord, CoreRangeSet>>& /*mapping*/) const override {}
-
-    void validate_request_tensors(
-        const MeshDevice& /*mesh_device*/,
-        const std::vector<experimental::TensorPrefetcherInput>& /*tensors*/) const override {}
-
-    void validate_tensor_before_layout(
-        const MeshDevice& /*mesh_device*/,
-        const experimental::TensorPrefetcherInput& /*input*/,
-        uint32_t /*total_receivers*/,
-        size_t /*tensor_idx*/) const override {}
-
-    void validate_tensor_after_layout(
-        const MeshDevice& /*mesh_device*/,
-        IDevice* /*reference_device*/,
-        const MeshTensor& /*tensor*/,
-        const TensorPrefetcherTensorLayout& /*layout*/,
-        const std::vector<std::pair<CoreCoord, CoreRangeSet>>& /*mapping*/,
-        const std::vector<uint32_t>& /*recv_index_base_per_sender*/,
-        size_t /*tensor_idx*/) const override {}
-
-    void validate_tensor_groups(
-        const MeshDevice& /*mesh_device*/,
-        const experimental::TensorPrefetcherInput& /*input*/,
-        uint16_t /*num_groups*/,
-        size_t /*tensor_idx*/) const override {}
-
-private:
-    static constexpr const char* kKernelPath = "tt_metal/impl/buffers/kernels/tensor_prefetcher.cpp";
-    static constexpr uint32_t kSendersPerBank = 2;
-    // GDDR subchannels per bank the sender roles assume.
-    static constexpr uint32_t kGddrSubchannelsPerBank = 3;
-
-    // [signal slots | socket_config | socket_data FIFO | selector scratch], then the stage ring. Each DRAM core hosts
-    // exactly one H2DSocket recv (for its own sender), so the layout is uniform across all DRAM cores. The MeshBuffer
-    // L1 allocator can't reach DRAM-core L1, so the addresses go to the H2DSocket bypass ctor directly (see
-    // h2d_socket_internal.hpp).
-    struct SocketBufferLayout {
-        uint32_t signal_slots_l1_addr = 0;
-        uint32_t signal_slot_stride = 0;
-        uint32_t socket_config_l1_addr = 0;
-        uint32_t socket_data_l1_addr = 0;
-        uint32_t selector_scratch_l1_addr = 0;
-        uint32_t stage_ring_base = 0;
-    };
-
-    static SocketBufferLayout socket_buffer_layout(const Hal& hal, uint32_t kernel_region_base) {
-        const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
-        const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
-        const uint32_t page_size = align_up(kRequestPageBytes, pcie_alignment);
-        const uint32_t socket_fifo_size =
-            align_up(page_size * TensorPrefetcherManager::kSocketFifoPages, pcie_alignment);
-        const uint32_t socket_config_bytes = align_up(sizeof(receiver_socket_md), pcie_alignment);
-        const uint32_t socket_data_bytes = socket_fifo_size + pcie_alignment;
-        SocketBufferLayout layout;
-        // Signal slots at the front of the region: a uint32 counter per command queue, written by the
-        // dispatcher for WaitForCqOnTensorPrefetcher, then one per op signal, incremented by device
-        // kernels; the kernel's WAIT_SIGNAL handler polls them.
-        layout.signal_slot_stride = l1_alignment;
-        const uint32_t signal_slots_bytes = kNumSignalSlots * layout.signal_slot_stride;
-        layout.signal_slots_l1_addr = align_up(kernel_region_base, l1_alignment);
-        layout.socket_config_l1_addr = align_up(layout.signal_slots_l1_addr + signal_slots_bytes, pcie_alignment);
-        layout.socket_data_l1_addr = align_up(layout.socket_config_l1_addr + socket_config_bytes, pcie_alignment);
-        // The selector scratch takes a NoC read from DRAM, which lands at the same offset within a
-        // DRAM-alignment word as its source, and selector pages start DRAM-aligned.
-        const uint32_t dram_alignment = hal.get_alignment(HalMemType::DRAM);
-        layout.selector_scratch_l1_addr = align_up(layout.socket_data_l1_addr + socket_data_bytes, dram_alignment);
-        layout.stage_ring_base =
-            align_up(layout.selector_scratch_l1_addr + kTensorPrefetcherSelectorScratchBytes, l1_alignment);
-        return layout;
-    }
-
-    std::vector<std::unique_ptr<Program>> build_programs(
-        MeshDevice& mesh_device,
-        const std::vector<IDevice*>& devices,
-        const std::vector<CoreCoord>& sender_logical_cores,
-        const KernelRegionCarve& carve,
-        const SocketBufferLayout& layout,
-        const H2DSocketTransport& sockets) const {
-        const uint32_t socket_page_size = sockets.page_bytes();
-        const uint32_t num_senders = static_cast<uint32_t>(sender_logical_cores.size());
-
-        std::vector<std::unique_ptr<Program>> programs;
-        for (uint32_t d = 0; d < devices.size(); ++d) {
-            auto program = std::make_unique<Program>(CreateProgram(mesh_device));
-            const auto& soc_desc = mesh_device.impl().metal_env().get_cluster().get_soc_desc(devices[d]->id());
-            TT_FATAL(
-                soc_desc.get_grid_size(tt::CoreType::DRAM).y == kGddrSubchannelsPerBank,
-                "Tensor prefetcher expected {} GDDR subchannels per bank, found {}",
-                kGddrSubchannelsPerBank,
-                soc_desc.get_grid_size(tt::CoreType::DRAM).y);
-
-            for (uint32_t s = 0; s < num_senders; ++s) {
-                const CoreCoord sender_logical = sender_logical_cores[s];
-                const uint32_t bank_id = static_cast<uint32_t>(sender_logical.x);
-                const uint32_t bank_sender_base = kSendersPerBank * bank_id;
-                const bool controls_ordinary_mpfe = mpfe_policy_.has_value() && s == bank_sender_base;
-                uint32_t own_mpfe_port = 0;
-                uint32_t ordinary_mpfe_port = 0;
-                uint32_t own_active_mpfe_weight = 0;
-                uint32_t ordinary_mpfe_weight = 0;
-                bool dynamic_mpfe_weighting = false;
-                if (mpfe_policy_.has_value()) {
-                    const uint32_t free_sender_port = get_mpfe_port(soc_desc, sender_logical_cores[bank_sender_base]);
-                    const uint32_t noc1_sender_port =
-                        get_mpfe_port(soc_desc, sender_logical_cores[bank_sender_base + 1]);
-                    own_mpfe_port = controls_ordinary_mpfe ? free_sender_port : noc1_sender_port;
-                    own_active_mpfe_weight =
-                        controls_ordinary_mpfe ? mpfe_policy_->active.free_sender : mpfe_policy_->active.noc1_sender;
-                    ordinary_mpfe_weight = mpfe_policy_->active.ordinary;
-                    dynamic_mpfe_weighting = mpfe_policy_->dynamic;
-                    // Logical DRAM y=0 is the harvest-stable NOC0 worker-endpoint role, not raw
-                    // hardware subchannel 0. get_mpfe_port resolves that role through this device's
-                    // physical subchannel and maps hardware subchannels 0..2 to MPFE P1..P3.
-                    ordinary_mpfe_port = get_mpfe_port(soc_desc, CoreCoord{bank_id, 0});
-                }
-
-                std::vector<uint32_t> compile_args = {
-                    carve.stage_ring_base,
-                    carve.stage_ring_size,
-                    socket_page_size,
-                    carve.signal_slots_l1_addr,
-                    carve.signal_slot_stride,
-                    static_cast<uint32_t>(controls_ordinary_mpfe),
-                    own_active_mpfe_weight,
-                    ordinary_mpfe_weight,
-                    static_cast<uint32_t>(dynamic_mpfe_weighting),
-                    static_cast<uint32_t>(mpfe_policy_.has_value()),
-                    layout.selector_scratch_l1_addr,
-                };
-
-                // WATCHER_NOINLINE only takes effect in watcher builds: it lets the compiler outline the
-                // FORCE_INLINE helpers there, without which the watcher's NoC checks inlined at every
-                // call push this kernel past the DRISC firmware window. Other builds are unaffected.
-                KernelHandle kernel_id = CreateKernel(
-                    *program,
-                    kKernelPath,
-                    sender_logical,
-                    DramConfig{
-                        .noc = NOC::NOC_0, .compile_args = compile_args, .defines = {{"WATCHER_NOINLINE", "1"}}});
-
-                const uint32_t socket_addr = sockets.config_buffer_address(d * num_senders + s);
-                // The free sender passes the op signal counts it waits for on to the bank's NOC1-endpoint sender,
-                // which no signal reaches (see the kernel's WAIT_SIGNAL handler), at coords DRAM harvesting may
-                // move per device.
-                uint32_t op_signal_forward_xy = 0;
-                if (s == bank_sender_base) {
-                    op_signal_forward_xy = pack_virtual_xy(devices[d]->virtual_core_from_logical_core(
-                        sender_logical_cores[bank_sender_base + 1], CoreType::DRAM));
-                }
-                std::vector<uint32_t> rt_args = {
-                    bank_id, socket_addr, own_mpfe_port, ordinary_mpfe_port, op_signal_forward_xy};
-                SetRuntimeArgs(*program, kernel_id, sender_logical, rt_args);
-            }
-
-            programs.push_back(std::move(program));
-        }
-        return programs;
-    }
-
-    // Zero every sender's signal slots before its kernel starts. An op may signal as soon as Start
-    // returns, possibly before the kernel runs its first instruction, and an increment that lands on
-    // a zeroed slot is never lost; zeroing from the kernel could erase it.
-    static void zero_signal_slots(
-        const MeshDevice& mesh_device,
-        const std::vector<IDevice*>& devices,
-        const std::vector<CoreCoord>& sender_logical_cores,
-        const KernelRegionCarve& carve) {
-        const std::vector<std::byte> zero_slots(kNumSignalSlots * carve.signal_slot_stride, std::byte{0});
-        for (IDevice* device : devices) {
-            for (const CoreCoord& sender : sender_logical_cores) {
-                write_dram_sender_l1(mesh_device, device, sender, carve.signal_slots_l1_addr, zero_slots);
-            }
-            mesh_device.impl().metal_env().get_cluster().l1_barrier(device->id());
-        }
-    }
-
-    bool benchmark_enabled_ = false;
-    std::optional<MpfePolicy> mpfe_policy_;
-};
-
-// The backend for the senders on `mesh_device`'s own DRAM cores. None when its senders run on the dispatch engine
-// or it runs none, or on an architecture without a Tensor prefetcher.
+// The backend for the senders on `mesh_device`'s own DRAM cores that StartTensorPrefetcher starts. None when its
+// senders run on the dispatch engine or it runs none, or when its DRAM cores are CCEs.
 std::unique_ptr<PrefetcherSenderBackend> make_prefetcher_sender_backend(const MeshDevice& mesh_device) {
     if (mesh_device.impl().dram_sender_placement() != DramSenderPlacement::DramCore) {
         return nullptr;
     }
     if (mesh_device.arch() == tt::ARCH::BLACKHOLE) {
-        return std::make_unique<BlackholeSenderBackend>();
-    }
-    if (mesh_device.impl().metal_env().get_hal().has_cce_dram_cores()) {
-        return make_cce_sender_backend();
+        return make_blackhole_sender_backend();
     }
     return nullptr;
 }
 
-// What StartTensorPrefetcher requires of `mesh_device`; see TensorPrefetcherManagerTestAccess::preconditions.
+// What StartTensorPrefetcher requires of `mesh_device`. IsTensorPrefetcherSupported is this.
 TensorPrefetcherPreconditions tensor_prefetcher_preconditions(const MeshDevice& mesh_device) {
+    const TensorPrefetcherPreconditions shared_preconditions = shared_tensor_prefetcher_preconditions(mesh_device);
+    if (!shared_preconditions.ok) {
+        return shared_preconditions;
+    }
+    const std::unique_ptr<PrefetcherSenderBackend> backend = make_prefetcher_sender_backend(mesh_device);
+    if (backend != nullptr) {
+        return backend->preconditions(mesh_device);
+    }
+    if (mesh_device.impl().dram_sender_placement() == DramSenderPlacement::DramCore) {
+        return {
+            .ok = false,
+            .reason =
+                "StartTensorPrefetcher runs no sender on this device's DRAM cores; CCE senders start through the "
+                "internal distributed::start_cce_tensor_prefetcher"};
+    }
+    return {.ok = true, .reason = ""};
+}
+
+}  // namespace
+
+TensorPrefetcherPreconditions shared_tensor_prefetcher_preconditions(const MeshDevice& mesh_device) {
     const MetalContext& metal = MetalContext::instance(mesh_device.impl().get_context_id());
     // The streaming profiler owns the same DRISCs. On Blackhole a bank's senders are its free (non-endpoint)
     // subchannel and its NOC1 worker endpoint (dram_sender_logical_cores), and a streaming-profiler
@@ -1027,15 +651,8 @@ TensorPrefetcherPreconditions tensor_prefetcher_preconditions(const MeshDevice& 
                 "on Blackhole with firmware >= 19.12.0.0 and on Quasar with programmable DRAM views in the SoC "
                 "descriptor, or Quasar fast dispatch on a dispatch engine serving one command queue)"};
     }
-    // The rest are the sender backend's; a dispatch engine's senders need none.
-    const std::unique_ptr<PrefetcherSenderBackend> backend = make_prefetcher_sender_backend(mesh_device);
-    if (backend == nullptr) {
-        return {.ok = true, .reason = ""};
-    }
-    return backend->preconditions(mesh_device);
+    return {.ok = true, .reason = ""};
 }
-
-}  // namespace
 
 TensorPrefetcherManager::TensorPrefetcherManager(
     MeshDevice* mesh_device, std::function<std::lock_guard<std::mutex>()> lock_api_function) :
@@ -1195,11 +812,6 @@ TensorPrefetcherManager::RequestTarget TensorPrefetcherManager::target_for(
         target.config_page_addr_per_sender.push_back(
             static_cast<uint32_t>(experimental::sender_state_drisc_l1_base(pipe)));
         target.config_page_alloc_per_sender.emplace_back(experimental::sender_state_drisc_l1_allocation(pipe));
-        // One factory call's pipes share a space, so they share its receiver kind and receiver zone range.
-        target.has_dram_receivers = pipe.impl().space().has_dram_receivers();
-        if (target.has_dram_receivers) {
-            target.receiver_alloc = pipe.impl().space().receiver_zone_allocation();
-        }
     }
     TT_FATAL(
         distinct_receivers.size() == total_receivers,
@@ -1240,16 +852,18 @@ std::vector<uint32_t> TensorPrefetcherManager::sender_indices_for_target(const R
 }
 
 void TensorPrefetcherManager::start(
-    const experimental::TensorPrefetcherConfig& config,
-    const std::optional<QuasarTensorPrefetcherConfig>& quasar_config) {
+    const experimental::TensorPrefetcherConfig& config, std::unique_ptr<PrefetcherSenderBackend> sender_backend) {
     auto lock = lock_api_function_();
     TT_FATAL(!active_, "A Tensor prefetcher is already active on this mesh device. Call StopTensorPrefetcher first.");
-    backend_ = make_prefetcher_sender_backend(*mesh_device_);
+    backend_ = std::move(sender_backend);
     // The dispatch engine has no sender backend: fast dispatch already runs the kernels that serve its endpoints, and
     // the engine holds every bank's endpoint, so each bank has one role.
     if (on_dispatch_engine()) {
-        enumerate_dram_senders(
-            resolve_quasar_config(*mesh_device_, config, quasar_config).dram_sender_banks, /*roles_per_bank=*/1);
+        TT_FATAL(
+            !config.blackhole.has_value(),
+            "Blackhole tensor prefetcher configuration cannot be used on architecture {}",
+            mesh_device_->arch());
+        enumerate_dram_senders(/*sender_banks=*/{}, /*roles_per_bank=*/1);
         start_on_dispatch_engine();
         return;
     }
@@ -1260,7 +874,7 @@ void TensorPrefetcherManager::start(
         "Tensor prefetcher requires programmable DRAM cores, which auto-enable on Blackhole with firmware "
         ">= 19.12.0.0, or fast dispatch on a dispatch engine serving one command queue");
     PrefetcherSenderBackend& backend = this->backend();
-    backend.resolve_config(*mesh_device_, config, quasar_config);
+    backend.resolve_config(config);
     // Roles per bank on DRAM cores come from the sender kind (two on Blackhole: the free subchannel, then the
     // NOC1-endpoint subchannel).
     enumerate_dram_senders(backend.sender_banks(), backend.senders_per_bank());
@@ -1294,7 +908,8 @@ void TensorPrefetcherManager::start(
     if (senders.sockets != nullptr) {
         host_worker_ = std::thread(&TensorPrefetcherManager::worker_loop, this, std::ref(*senders.sockets));
     } else {
-        host_worker_ = std::thread(&TensorPrefetcherManager::worker_loop_request_ring, this);
+        host_worker_ =
+            std::thread(&TensorPrefetcherManager::worker_loop_request_ring, this, std::ref(*senders.request_ring));
     }
     ++run_id_;
     active_ = true;
@@ -1355,7 +970,7 @@ std::vector<std::vector<std::vector<uint8_t>>> TensorPrefetcherManager::serializ
     };
 
     const uint32_t pcie_alignment = mesh_device_->impl().metal_env().get_hal().get_alignment(HalMemType::HOST);
-    const uint32_t aligned_page_bytes = align_up(kRequestPageBytes, pcie_alignment);
+    const uint32_t aligned_page_bytes = tt::align(kRequestPageBytes, pcie_alignment);
 
     constexpr uint32_t kHeaderBytes = sizeof(TensorPrefetcherRequestHeader);
     constexpr uint32_t kEntryBytes = sizeof(TensorPrefetcherEntry);
@@ -1740,7 +1355,14 @@ void TensorPrefetcherManager::queue(
     MeshCommandQueue* trace_capture_cq) {
     // target_for validates the list: banks in contiguous runs appearing once each, one to two DRAM
     // senders per bank and in sender order, one shared geometry, and disjoint receivers.
-    const RequestTarget target = target_for(prefetcher_pipes);
+    queue_target(target_for(prefetcher_pipes), device_subset, tensors, trace_capture_cq);
+}
+
+void TensorPrefetcherManager::queue_target(
+    const RequestTarget& target,
+    ttsl::optional_reference<const MeshCoordinateRangeSet> device_subset,
+    const std::vector<experimental::TensorPrefetcherInput>& tensors,
+    MeshCommandQueue* trace_capture_cq) {
     auto lock = lock_api_function_();
     TT_FATAL(active_, "QueueTensorPrefetcherRequest called before StartTensorPrefetcher");
     validate_own_cq(trace_capture_cq, "QueueTensorPrefetcherRequest");
@@ -1841,7 +1463,7 @@ std::vector<TensorPrefetcherManager::Request> TensorPrefetcherManager::build_dra
     }
 
     const uint32_t pcie_alignment = mesh_device_->impl().metal_env().get_hal().get_alignment(HalMemType::HOST);
-    const uint32_t page_bytes = align_up(kRequestPageBytes, pcie_alignment);
+    const uint32_t page_bytes = tt::align(kRequestPageBytes, pcie_alignment);
     const MeshCoordinateRangeSet full_subset = full_mesh_subset();
     std::vector<MeshCoordinate> all_devices;
     for (const auto& range : full_subset.ranges()) {
@@ -1884,7 +1506,7 @@ void TensorPrefetcherManager::validate_request_pages(const std::vector<std::vect
     for (const auto& page : sender_pages) {
         TT_FATAL(
             page.size() == transport_page_bytes,
-            "Tensor prefetcher request page is {} B, but its socket's pages are {} B",
+            "Tensor prefetcher request page is {} B, but its transport's pages are {} B",
             page.size(),
             transport_page_bytes);
     }
@@ -1943,7 +1565,7 @@ void TensorPrefetcherManager::replay_trace(const MeshTraceId& trace_id) {
 
 std::vector<uint8_t> TensorPrefetcherManager::wait_signal_page(uint32_t slot_index, uint32_t wait_value) const {
     const uint32_t pcie_alignment = mesh_device_->impl().metal_env().get_hal().get_alignment(HalMemType::HOST);
-    std::vector<uint8_t> page(align_up(kRequestPageBytes, pcie_alignment), 0);
+    std::vector<uint8_t> page(tt::align(kRequestPageBytes, pcie_alignment), 0);
     auto* header = reinterpret_cast<TensorPrefetcherRequestHeader*>(page.data());
     header->base.cmd_id = DRAM_PREFETCHER_CMD_WAIT_SIGNAL;
     header->wait_signal.slot_index = static_cast<uint8_t>(slot_index);
@@ -2272,7 +1894,7 @@ void TensorPrefetcherManager::worker_loop(H2DSocketTransport& sockets) {
     }
 }
 
-void TensorPrefetcherManager::worker_loop_request_ring() {
+void TensorPrefetcherManager::worker_loop_request_ring(RequestRingTransport& request_ring) {
     while (true) {
         std::shared_ptr<const Request> request;
         {
@@ -2341,7 +1963,7 @@ void TensorPrefetcherManager::worker_loop_request_ring() {
         };
         std::erase_if(remaining_targets, [&](const TargetEndpoint& target) {
             const uint8_t command = req.sender_pages[target.page_index].front();
-            if (!transport_->gave_up_on(target.endpoint_index) || command == DRAM_PREFETCHER_CMD_STOP) {
+            if (!request_ring.gave_up_on(target.endpoint_index) || command == DRAM_PREFETCHER_CMD_STOP) {
                 return false;
             }
             log_warning(
@@ -2360,15 +1982,15 @@ void TensorPrefetcherManager::worker_loop_request_ring() {
             std::vector<TargetEndpoint> next_pending;
             next_pending.reserve(still_pending.size());
             for (const TargetEndpoint& target : still_pending) {
-                if (!transport_->try_write(target.endpoint_index, req.sender_pages[target.page_index])) {
+                if (!request_ring.try_write(target.endpoint_index, req.sender_pages[target.page_index])) {
                     next_pending.push_back(target);
                 }
             }
             // If no endpoint drained this pass, every remaining target is back-pressured or gone. A sender
             // that has exited takes no more pages, so drop its page rather than wait for room.
             if (next_pending.size() == still_pending.size()) {
-                std::erase_if(next_pending, [this, &req, &sender_name](const TargetEndpoint& target) {
-                    if (!transport_->target_exited(target.endpoint_index)) {
+                std::erase_if(next_pending, [this, &request_ring, &req, &sender_name](const TargetEndpoint& target) {
+                    if (!request_ring.target_exited(target.endpoint_index)) {
                         return false;
                     }
                     log_warning(
@@ -2382,11 +2004,11 @@ void TensorPrefetcherManager::worker_loop_request_ring() {
                 // A sender that took no page since the request was taken may be given up on, dropping its page.
                 const std::chrono::steady_clock::duration without_progress =
                     std::chrono::steady_clock::now() - request_taken;
-                std::erase_if(next_pending, [this, &req, without_progress](const TargetEndpoint& target) {
-                    return transport_->give_up_on_stalled(
+                std::erase_if(next_pending, [&request_ring, &req, without_progress](const TargetEndpoint& target) {
+                    return request_ring.give_up_on_stalled(
                         target.endpoint_index, req.sender_pages[target.page_index].front(), without_progress);
                 });
-                transport_->pause_after_stalled_pass();
+                request_ring.pause_after_stalled_pass();
             }
             still_pending = std::move(next_pending);
         }
@@ -2402,10 +2024,12 @@ void TensorPrefetcherManager::require_deliverable_receivers(const RequestTarget&
     TT_FATAL(
         target.has_dram_receivers == delivers_to_dram_receivers,
         "QueueTensorPrefetcherRequest: the pipes have {} receivers, but this prefetcher's senders deliver only to {} "
-        "receivers. Build the pipes from a PrefetcherPipeSpace whose receiver_core_type is {}.",
+        "receivers. {}",
         target.has_dram_receivers ? "DRAM-core" : "worker",
         delivers_to_dram_receivers ? "DRAM-core" : "worker",
-        delivers_to_dram_receivers ? "Dram" : "Worker");
+        delivers_to_dram_receivers ? "Queue a DramReceiverPipeSet through queue_cce_tensor_prefetcher_request."
+                                   : "Queue PrefetcherPipes from CreatePrefetcherPipesForTensorPrefetcher through "
+                                     "QueueTensorPrefetcherRequest.");
 }
 
 void TensorPrefetcherManager::stop() {
@@ -2422,7 +2046,7 @@ void TensorPrefetcherManager::stop() {
     // stop_requested_ is set.
     Request sentinel;
     const uint32_t pcie_alignment = mesh_device_->impl().metal_env().get_hal().get_alignment(HalMemType::HOST);
-    const uint32_t page_bytes = align_up(kRequestPageBytes, pcie_alignment);
+    const uint32_t page_bytes = tt::align(kRequestPageBytes, pcie_alignment);
     // STOP is all-zero (cmd_id 0) and rotation-free, so one page broadcast to every sender.
     sentinel.sender_pages.assign(1, std::vector<uint8_t>(page_bytes, 0));
     const MeshCoordinateRangeSet full_subset = full_mesh_subset();
@@ -2549,26 +2173,6 @@ void TensorPrefetcherManager::join_worker() {
     host_worker_.join();
 }
 
-TensorPrefetcherPreconditions TensorPrefetcherManagerTestAccess::preconditions(const MeshDevice& mesh_device) {
-    return tensor_prefetcher_preconditions(mesh_device);
-}
-
-void TensorPrefetcherManagerTestAccess::register_drain_target(
-    TensorPrefetcherManager& manager,
-    const std::vector<std::reference_wrapper<const experimental::PrefetcherPipe>>& prefetcher_pipes) {
-    // Validated as queue() validates them, and outside the API lock for the same reason.
-    const TensorPrefetcherManager::RequestTarget target = manager.target_for(prefetcher_pipes);
-    const std::lock_guard<std::mutex> lock = manager.lock_api_function_();
-    TT_FATAL(manager.active_, "register_drain_target called before StartTensorPrefetcher");
-    manager.require_deliverable_receivers(target);
-    const std::vector<uint32_t> target_sender_indices = manager.sender_indices_for_target(target);
-    if (manager.backend_ != nullptr) {
-        manager.backend_->require_receivers_off_senders(
-            *manager.mesh_device_, manager.devices_, manager.sender_logical_cores_, target.mapping);
-    }
-    manager.record_drain_targets(target, target_sender_indices);
-}
-
 TensorPrefetcherManagerTestAccess::UnsignaledCqWait TensorPrefetcherManagerTestAccess::queue_cq_wait_without_signal(
     TensorPrefetcherManager& manager) {
     // Under the api lock for the reason enqueue_cq_signal_and_wait gives: stop() cannot slip its STOP ahead of this
@@ -2588,10 +2192,7 @@ TensorPrefetcherManagerTestAccess::UnsignaledCqWait TensorPrefetcherManagerTestA
     return UnsignaledCqWait{.slot_address = manager.signal_slot_addr(kCqId), .value = signal_value};
 }
 
-void start_tensor_prefetcher(
-    MeshDevice& mesh_device,
-    const experimental::TensorPrefetcherConfig& config,
-    const std::optional<QuasarTensorPrefetcherConfig>& quasar_config) {
+void start_tensor_prefetcher(MeshDevice& mesh_device, const experimental::TensorPrefetcherConfig& config) {
     const TensorPrefetcherPreconditions preconditions = tensor_prefetcher_preconditions(mesh_device);
     TT_FATAL(
         preconditions.ok,
@@ -2599,7 +2200,7 @@ void start_tensor_prefetcher(
         "skip the prefetcher path.",
         preconditions.reason);
     TensorPrefetcherManager& manager = mesh_device.impl().tensor_prefetcher(&mesh_device);
-    manager.start(config, quasar_config);
+    manager.start(config, make_prefetcher_sender_backend(mesh_device));
 }
 
 }  // namespace tt::tt_metal::distributed
@@ -2614,7 +2215,7 @@ bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device) {
 }
 
 void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPrefetcherConfig& config) {
-    distributed::start_tensor_prefetcher(mesh_device, config, std::nullopt);
+    distributed::start_tensor_prefetcher(mesh_device, config);
 }
 
 void QueueTensorPrefetcherRequest(

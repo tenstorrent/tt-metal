@@ -55,6 +55,7 @@
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 #include "impl/streaming_profiler/receiver.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
+#include "impl/buffers/cce_tl1_access.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
@@ -1916,7 +1917,12 @@ bool MeshDeviceImpl::initialize_impl(
     // so users don't observe a lazy side-effect on first DRAM-sender pipe creation.
     dram_sender_placement_ = ::tt::tt_metal::dram_sender_placement(context_id_, num_hw_cqs());
     if (dram_sender_placement_ == DramSenderPlacement::DramCore) {
-        drisc_l1_arena_ = std::make_shared<::tt::tt_metal::DriscL1Arena>(context_id_);
+        const bool has_cce_dram_cores = metal_env().get_hal().has_cce_dram_cores();
+        drisc_l1_arena_ = ::tt::tt_metal::DriscL1Arena::for_dram_cores(
+            context_id_,
+            has_cce_dram_cores ? ::tt::tt_metal::kCceSenderStateZoneSize
+                               : ::tt::tt_metal::DriscL1Arena::kSenderStateZoneSize,
+            has_cce_dram_cores ? ::tt::tt_metal::kCceReceiverZoneSize : 0);
     } else if (dram_sender_placement_ == DramSenderPlacement::DispatchEngine) {
         const auto layout = ::tt::tt_metal::tensor_prefetcher_region_layout(metal_env().get_cluster());
         drisc_l1_arena_ = ::tt::tt_metal::DriscL1Arena::for_dispatch_engine(

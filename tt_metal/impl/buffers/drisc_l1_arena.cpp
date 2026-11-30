@@ -13,7 +13,8 @@
 
 namespace tt::tt_metal {
 
-DriscL1Arena::DriscL1Arena(ContextId context_id) {
+DriscL1Arena::DriscL1Arena(ContextId context_id, uint32_t sender_state_zone_size, uint32_t receiver_zone_size) :
+    sender_state_zone_size_(sender_state_zone_size), receiver_zone_size_(receiver_zone_size) {
     const auto& hal = MetalContext::instance(context_id).hal();
     TT_FATAL(
         hal.has_programmable_core_type(HalProgrammableCoreType::DRAM),
@@ -22,9 +23,6 @@ DriscL1Arena::DriscL1Arena(ContextId context_id) {
 
     unreserved_base_ = hal.get_dev_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::UNRESERVED);
     drisc_unreserved_size_ = hal.get_dev_size(HalProgrammableCoreType::DRAM, HalL1MemAddrType::UNRESERVED);
-    const bool has_receiver_zone = hal.has_cce_dram_cores();
-    sender_state_zone_size_ = has_receiver_zone ? kCceSenderStateZoneSize : kSenderStateZoneSize;
-    receiver_zone_size_ = has_receiver_zone ? kCceReceiverZoneSize : 0;
     TT_FATAL(
         sender_state_zone_size_ + receiver_zone_size_ < drisc_unreserved_size_,
         "DRISC L1 sender-state zone ({} B) and receiver zone ({} B) must leave room for the above-zone kernel "
@@ -40,6 +38,11 @@ DriscL1Arena::DriscL1Arena(DeviceAddr zone_base, uint32_t zone_size) :
     sender_state_zone_size_(zone_size),
     endpoint_l1_(EndpointL1::Shared) {}
 
+std::shared_ptr<DriscL1Arena> DriscL1Arena::for_dram_cores(
+    ContextId context_id, uint32_t sender_state_zone_size, uint32_t receiver_zone_size) {
+    return std::shared_ptr<DriscL1Arena>(new DriscL1Arena(context_id, sender_state_zone_size, receiver_zone_size));
+}
+
 std::shared_ptr<DriscL1Arena> DriscL1Arena::for_dispatch_engine(DeviceAddr zone_base, uint32_t zone_size) {
     TT_FATAL(zone_size > 0, "Dispatch-engine sender-state zone is empty");
     return std::shared_ptr<DriscL1Arena>(new DriscL1Arena(zone_base, zone_size));
@@ -54,7 +57,7 @@ std::shared_ptr<DriscL1Allocation> DriscL1Arena::allocate(uint32_t size, uint32_
 }
 
 std::shared_ptr<DriscL1Allocation> DriscL1Arena::allocate_receiver(uint32_t size, uint32_t alignment) {
-    TT_FATAL(receiver_zone_size_ > 0, "This architecture's DRISC L1 arena has no receiver zone");
+    TT_FATAL(receiver_zone_size_ > 0, "This DRISC L1 arena has no receiver zone");
     return allocate_impl(/*core=*/std::nullopt, receiver_zone_base(), receiver_zone_size_, size, alignment);
 }
 

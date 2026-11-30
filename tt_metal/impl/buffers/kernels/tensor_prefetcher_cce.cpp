@@ -20,6 +20,7 @@
 #include "experimental/cce_gddr.h"
 #include "experimental/cce_hart.h"
 #include "experimental/cce_prefetcher_pipe.h"
+#include "internal/cce_prefetcher_pipe_sender.h"
 #include "tt_metal/impl/buffers/tensor_prefetcher_cce_abi.hpp"
 #include "tt_metal/impl/buffers/tensor_prefetcher_request.hpp"
 
@@ -141,11 +142,8 @@ void deliver_chunk(
     uint32_t stage_slot_addr,
     uint32_t fifo_byte_offset,
     uint32_t bytes) {
-    // No invalidate before the loads. On the Mimir emulator a CCE re-reading GDDR after each host rewrite saw no stale
-    // word in four rounds (2026-10-19). A reference model not checked against the hardware puts these SPAs on the
-    // hart's MMIO port, which a Rocket core does not cache; the emulator result fits that but also fits a snooped
-    // cache. The host issues the tensor's DRAM writes before the write that releases a WAIT_SIGNAL; that the Mimir
-    // transport lands them in that order is assumed, not confirmed.
+    // GDDR SPA loads are not invalidated before reading; the host transport is expected to land DRAM writes before
+    // releasing WAIT_SIGNAL.
     const uint32_t num_words = bytes / sizeof(uint32_t);
     experimental::cce_gddr_read(
         context.mimir, context.view_offset + view_byte_offset, stage_slot_addr + MEM_L1_UNCACHED_BASE, num_words);
@@ -159,13 +157,8 @@ void deliver_chunk(
 // One receiver-contiguous tensor, batched: receiver r reads slab recv_index_base + r, whose block_count blocks of
 // page_bytes_per_recv are contiguous. Each round takes the most blocks every receiver has room for (up to
 // target_per_visit_pages, and never across the FIFO's page-aligned limit), copies that many from each slab in
-// stage-third chunks, then credits the round. Each chunk is a load loop and a store loop, not an iDMA copy. The CCE
-// has no NoC, so the Blackhole round's NoC reads and writes have no counterpart. Its iDMA moves the same data (see
-// "Data-movement port probe results" in tests/tt_metal/tt_metal/dram/README.md), but its trid ack can come before the
-// data is visible: a sibling CCE's iDMA write into TL1 was acked and never became visible (row 106, DirtyLineRace, in
-// that README), and in RTL simulation the CCE TL1 write bridges return a write's ack before the bank write after an
-// all-zero-strobe beat. So the sender could not order a credit behind the data without loading the receiver's TL1
-// back, and a CCE kernel load of remote TL1 hung the emulator in the probes (iDMA case 3c).
+// stage-third chunks, then credits the round. Each chunk uses hart load/store loops rather than iDMA because a CCE has
+// no NoC and an iDMA write ack does not guarantee visibility in the receiver's TL1 before the subsequent credit store.
 RequestOutcome deliver_tensor(
     prefetcher_pipe::Sender& sender,
     const TensorPrefetcherEntry& entry,
@@ -292,9 +285,9 @@ void kernel_main() {
 
     const uint32_t ring_meta_addr = control_base + tt::tt_metal::kCceRingMetaOffset;
     const volatile uint32_t* bytes_sent =
-        hart::own_tl1_words(ring_meta_addr + offsetof(tt::tt_metal::RingMeta, bytes_sent));
+        hart::own_tl1_words(ring_meta_addr + offsetof(tt::tt_metal::CceRequestRingCounters, bytes_sent));
     volatile uint32_t* bytes_acked =
-        hart::own_tl1_words(ring_meta_addr + offsetof(tt::tt_metal::RingMeta, bytes_acked));
+        hart::own_tl1_words(ring_meta_addr + offsetof(tt::tt_metal::CceRequestRingCounters, bytes_acked));
     const uint32_t status_addr = control_base + tt::tt_metal::kCceSenderStatusOffset;
     const uint32_t ring_addr = control_base + tt::tt_metal::kCceRequestRingOffset;
 

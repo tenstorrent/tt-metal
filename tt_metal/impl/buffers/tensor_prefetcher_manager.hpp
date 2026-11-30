@@ -44,23 +44,9 @@ class H2DSocketTransport;
 class MeshCommandQueue;
 class MeshDevice;
 class PrefetcherSenderBackend;
+class RequestRingTransport;
 class RequestTransport;
 class TensorPrefetcherManagerTestAccess;
-
-struct QuasarTensorPrefetcherConfig {
-    // DRAM banks whose CCE runs a prefetch sender; empty provisions every bank. A CCE runs one
-    // launch at a time, so receiver Programs need CCEs outside this set.
-    std::vector<uint32_t> dram_sender_banks;
-
-    // Cycles a sender waits on credits, a drain or a command-queue signal before it writes a
-    // timeout status and exits. 0 waits forever.
-    uint64_t wait_budget_cycles = 0;
-
-    // Caps the sender's TL1 staging ring. A multiple of 384 B keeps each third of the ring on
-    // whole 64 B lines. The default's third holds one K-row of a UINT32 tensor one tile wide per
-    // receiver (4 KiB).
-    uint32_t stage_ring_bytes = 12288;
-};
 
 struct TensorPrefetcherPreconditions {
     bool ok = false;
@@ -109,14 +95,10 @@ public:
     TensorPrefetcherManager(TensorPrefetcherManager&&) = delete;
     TensorPrefetcherManager& operator=(TensorPrefetcherManager&&) = delete;
 
-    // FIFO depth — how many in-flight requests a single Blackhole socket can hold before
-    // back-pressuring. kSocketFifoPages × tt::align(kRequestPageBytes, pcie) per socket: 128 pages
-    // of 128 B is a 16 KiB DRISC L1 FIFO that holds many small one-matmul requests in flight.
-    static constexpr uint32_t kSocketFifoPages = 128;
-
+    // `sender_backend` runs the senders on the device's own DRAM cores; null runs them on the dispatch engine, which
+    // provisions every bank.
     void start(
-        const experimental::TensorPrefetcherConfig& config,
-        const std::optional<QuasarTensorPrefetcherConfig>& quasar_config);
+        const experimental::TensorPrefetcherConfig& config, std::unique_ptr<PrefetcherSenderBackend> sender_backend);
 
     // Receiver-contiguous tensors support batched delivery and streaming rotation; K-row-major
     // tensors need one pipe per bank. Block sizes may vary per tensor and need not match the initial
@@ -209,11 +191,9 @@ public:
 
     bool is_active() const { return active_; }
 
-private:
-    friend class TensorPrefetcherManagerTestAccess;
-
     // Everything the request path needs to know about a delivery target, built by target_for() from
-    // the DRAM-sender PrefetcherPipes of one factory call. Owns its mapping by value: the pipes'
+    // the DRAM-sender PrefetcherPipes of one factory call, or from a DramReceiverPipeSet by
+    // request_target_for() (tensor_prefetcher_cce_sender.cpp). Owns its mapping by value: the pipes'
     // mapping is assembled at queue time and has no home on the pipe objects.
     //
     // It holds no reference to the target itself, and must not start to. The queue call only borrows
@@ -243,6 +223,16 @@ private:
         uint32_t total_receivers = 0;
     };
 
+    // queue() for a target already built; queue() calls it after target_for().
+    void queue_target(
+        const RequestTarget& target,
+        ttsl::optional_reference<const MeshCoordinateRangeSet> device_subset,
+        const std::vector<experimental::TensorPrefetcherInput>& tensors,
+        MeshCommandQueue* trace_capture_cq);
+
+private:
+    friend class TensorPrefetcherManagerTestAccess;
+
     // Validate and serialize one Queue call into shared requests, one per logical page, and record its
     // drain targets. Caller holds the API lock and has checked active_.
     std::vector<std::shared_ptr<const Request>> build_requests(
@@ -252,8 +242,8 @@ private:
     // The host worker for H2D-socket senders: batches each socket's pages and publishes them together.
     void worker_loop(H2DSocketTransport& sockets);
     // The host worker for CCE senders: one request at a time into each sender's TL1 request ring through
-    // transport_, dropping pages to a sender that has exited or that the transport gave up on.
-    void worker_loop_request_ring();
+    // `request_ring`, dropping pages to a sender that has exited or that the transport gave up on.
+    void worker_loop_request_ring(RequestRingTransport& request_ring);
     // Whether the senders keep op signal slots. The caller holds the API lock and has checked active_.
     bool serves_op_signals() const;
     // Throws unless the senders deliver to the target's kind of receiver. The caller holds the API lock and has
@@ -449,10 +439,7 @@ private:
     std::optional<tt::ScopedTimer<std::chrono::microseconds>> active_lifetime_timer_;
 };
 
-void start_tensor_prefetcher(
-    MeshDevice& mesh_device,
-    const experimental::TensorPrefetcherConfig& config,
-    const std::optional<QuasarTensorPrefetcherConfig>& quasar_config);
+void start_tensor_prefetcher(MeshDevice& mesh_device, const experimental::TensorPrefetcherConfig& config);
 
 }  // namespace distributed
 }  // namespace tt::tt_metal

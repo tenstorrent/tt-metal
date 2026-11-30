@@ -147,7 +147,7 @@ private:
     std::unique_ptr<PrefetcherPipeImpl> pimpl_;
 };
 
-// Which worker L1 a PrefetcherPipeSpace takes its data ring and config pages from.
+// Which L1 a PrefetcherPipeSpace takes its data ring and config pages from.
 enum class PrefetcherPipeL1Source : uint8_t {
     // Allocator for a space with DRAM senders, PersistentArena for a worker-only space.
     Default,
@@ -160,16 +160,6 @@ enum class PrefetcherPipeL1Source : uint8_t {
     // taken on every worker core, not only the space's. Config pages are written through the
     // command queue the space was created on, so they land after the work already enqueued on it.
     Allocator,
-};
-
-// The kind of core a PrefetcherPipeSpace's receivers are.
-enum class ReceiverCoreType : uint8_t {
-    Worker = 0,
-    // DRAM cores (Quasar CCEs), named by DRAM-logical coordinate. Each receiver's config page and then
-    // its ring sit in one range of the DRISC L1 receiver zone, at one offset on every DRAM core; the host
-    // writes the pages directly. Such a space has no worker senders and takes no worker L1, and its pipes
-    // come from the DRAM-receiver overload of CreatePrefetcherPipesForTensorPrefetcher.
-    Dram = 1,
 };
 
 /**
@@ -186,18 +176,15 @@ struct PrefetcherPipeSpaceConfig {
     // Capacity for DRAM-sender endpoints (0 = worker-only space). Names no cores; exact DRAM
     // sender cores are selected and reserved by the tensor-prefetcher factory before carving.
     uint32_t num_dram_senders = 0;
-    // Cores of `receiver_core_type` that may act as pipe receivers. Non-empty: every pipe has at least one
-    // receiver.
+    // Worker cores that may act as pipe receivers. Non-empty: every pipe has at least one receiver.
     CoreRangeSet receiver_domain;
-    ReceiverCoreType receiver_core_type = ReceiverCoreType::Worker;
     // Per-core data ring size in bytes, shared by every pipe carved here. Multiple of L1 alignment.
     uint32_t ring_size = 0;
     // Largest receiver count of any pipe carved here; sizes every core's config page. In
     // [1, receiver_domain.num_cores()].
     uint32_t max_receivers_per_pipe = 0;
     BufferType buffer_type = BufferType::L1;
-    // A space with DRAM senders must use PrefetcherPipeL1Source::Allocator (Default resolves to it). A
-    // space with DRAM receivers takes no worker L1 and must leave this Default.
+    // A space with DRAM senders must use PrefetcherPipeL1Source::Allocator (Default resolves to it).
     PrefetcherPipeL1Source l1_source = PrefetcherPipeL1Source::Default;
 };
 
@@ -314,16 +301,6 @@ std::vector<PrefetcherPipe> CreatePrefetcherPipesForTensorPrefetcher(
     PrefetcherPipeSpace& space,
     const std::vector<std::pair<uint32_t, CoreRangeSet>>& bank_to_receivers,
     bool support_multi_receiver_shards = false);
-
-// Quasar form, whose receivers are DRAM cores (CCEs) rather than worker cores. `space` must have
-// ReceiverCoreType::Dram receivers. Each bank's sender is its DRAM view's CCE;
-// `bank_to_dram_receivers` names each bank's receivers as DRAM-logical coords, in the order of that
-// sender's receiver table and slab indices. Every receiver must be a different CCE from every other
-// receiver and from every sender, counting two logical coords that name one CCE as the same. Each
-// receiver gets its config page and ring in its DRISC L1 receiver zone, at one offset on every CCE.
-// The CoreRangeSet overload throws on such a space and this one on any other.
-std::vector<PrefetcherPipe> CreatePrefetcherPipesForTensorPrefetcher(
-    PrefetcherPipeSpace& space, const std::vector<std::pair<uint32_t, std::vector<CoreCoord>>>& bank_to_dram_receivers);
 
 // The part of a weight the Tensor prefetcher delivers to one receiver: for a receiver-contiguous
 // weight, the shard it holds at bank-local index `bank_local_shard` of DRAM bank `bank`; for a legacy

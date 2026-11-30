@@ -16,7 +16,6 @@
 //   * per-sender DRISC L1 placement: a pipe reserves its config page on its own sender core, so a
 //     whole set of pipes costs the small DRISC zone one offset.
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -25,7 +24,6 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -49,7 +47,6 @@
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/prefetcher_pipe_dram_sender_internal.hpp"
-#include "impl/buffers/tensor_prefetcher_manager.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe_dram_sender_internal.hpp"
@@ -882,19 +879,10 @@ TEST_F(PrefetcherPipeDramSenderFixture, DriscKernelReadsDramAndWorkerL1OverNoc) 
     }
 }
 
-TEST_F(PrefetcherPipeDramSenderFixture, TensorPrefetcherGateKeepsBlackholeResultAndRejectsQuasarConfig) {
+TEST_F(PrefetcherPipeDramSenderFixture, TensorPrefetcherGateKeepsBlackholeResult) {
     const bool streaming_profiler_enabled =
         mesh_device_->impl().metal_env().get_rtoptions().get_streaming_profiler_enabled();
     EXPECT_EQ(experimental::IsTensorPrefetcherSupported(*mesh_device_), !streaming_profiler_enabled);
-    if (streaming_profiler_enabled) {
-        GTEST_SKIP();
-    }
-    EXPECT_THAT(
-        [this] {
-            distributed::start_tensor_prefetcher(*mesh_device_, {}, distributed::QuasarTensorPrefetcherConfig{});
-        },
-        ::testing::ThrowsMessage<std::runtime_error>(
-            ::testing::HasSubstr("Quasar tensor prefetcher configuration cannot be used on architecture")));
 }
 
 // One MeshDevice spanning two chips, which is what makes the per-device fan-out inside one pipe set

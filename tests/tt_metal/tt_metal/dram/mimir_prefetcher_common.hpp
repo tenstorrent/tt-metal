@@ -16,19 +16,18 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "distributed/mesh_device_impl.hpp"
-#include "hostdev/dram_receiver_config_page.hpp"
+#include "hostdev/cce_prefetcher_pipe_layout.hpp"
+#include "impl/buffers/dram_receiver_pipe_set.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
+#include "impl/buffers/tensor_prefetcher_cce_sender.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
-#include "impl/dataflow_buffer/prefetcher_pipe.hpp"
 #include "impl/program/slow_dispatch.hpp"
 #include <tt-metalium/constants.hpp>
-#include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include "tt_metal/tt_metal/dram/mimir_access.hpp"
@@ -38,74 +37,14 @@ namespace tt::tt_metal::mimir_test::prefetcher {
 
 using BankToDramReceivers = std::vector<std::pair<uint32_t, std::vector<CoreCoord>>>;
 
-// One DRAM-receiver pipe set: a ReceiverCoreType::Dram space of `size` bytes per receiver and the
-// pipes CreatePrefetcherPipesForTensorPrefetcher carves from it, one per bank. The space is sized for exactly
-// these pipes, so a second DramReceiverPipeSet over the same CCEs takes its own ranges in both DRISC L1 zones.
-class DramReceiverPipeSet {
-public:
-    DramReceiverPipeSet(
-        distributed::MeshDevice& mesh, const BankToDramReceivers& bank_to_dram_receivers, uint32_t size) :
-        space_(create_space(mesh, bank_to_dram_receivers, size)),
-        pipes_(experimental::CreatePrefetcherPipesForTensorPrefetcher(space_, bank_to_dram_receivers)) {}
-
-    uint64_t config_address() const { return space_.config_address(); }
-    uint64_t buffer_address() const { return space_.buffer_address(); }
-    uint32_t size() const { return space_.ring_size(); }
-    // The pipes, in bank order, as QueueTensorPrefetcherRequest takes them.
-    std::vector<std::reference_wrapper<const experimental::PrefetcherPipe>> pipes() const {
-        return {pipes_.begin(), pipes_.end()};
-    }
-
-    // Every sender holds its counters and state block at these two addresses.
-    uint64_t pages_sent_drisc_l1_base() const { return pipes_.front().impl().pages_sent_drisc_l1_base(); }
-    uint64_t sender_state_drisc_l1_base() const { return pipes_.front().impl().sender_state_drisc_l1_base(); }
-    std::shared_ptr<DriscL1Allocation> sender_state_drisc_l1_allocation() const {
-        return pipes_.front().impl().sender_state_drisc_l1_allocation();
-    }
-    std::vector<std::vector<CoreCoord>> receiver_logical_cores_per_sender() const {
-        std::vector<std::vector<CoreCoord>> receivers;
-        for (const experimental::PrefetcherPipe& pipe : pipes_) {
-            receivers.push_back(pipe.impl().dram_sender_receiver_table());
-        }
-        return receivers;
-    }
-
-private:
-    static experimental::PrefetcherPipeSpace create_space(
-        distributed::MeshDevice& mesh, const BankToDramReceivers& bank_to_dram_receivers, uint32_t size) {
-        // A set, so a list the factory will reject for naming one coord twice still makes a valid domain.
-        std::set<CoreCoord> domain;
-        for (const auto& [bank, receivers] : bank_to_dram_receivers) {
-            domain.insert(receivers.begin(), receivers.end());
-        }
-        const std::vector<CoreCoord> domain_cores(domain.begin(), domain.end());
-        uint32_t max_receivers = 1;
-        for (const auto& [bank, receivers] : bank_to_dram_receivers) {
-            max_receivers = std::max(max_receivers, static_cast<uint32_t>(receivers.size()));
-        }
-        return experimental::CreatePrefetcherPipeSpace(
-            mesh.mesh_command_queue(),
-            experimental::PrefetcherPipeSpaceConfig{
-                .num_dram_senders = static_cast<uint32_t>(bank_to_dram_receivers.size()),
-                .receiver_domain = CoreRangeSet(ttsl::Span<const CoreCoord>(domain_cores)),
-                .receiver_core_type = experimental::ReceiverCoreType::Dram,
-                .ring_size = size,
-                .max_receivers_per_pipe = std::min(max_receivers, static_cast<uint32_t>(domain_cores.size()))});
-    }
-
-    experimental::PrefetcherPipeSpace space_;
-    std::vector<experimental::PrefetcherPipe> pipes_;
-};
-
 inline constexpr const char* kPipeDiscardReceiverKernel =
     "tests/tt_metal/tt_metal/test_kernels/cce/cce_pipe_discard_receiver.cpp";
 inline constexpr uint32_t kUint32TileWords = tt::constants::TILE_HW;
 inline constexpr uint32_t kUint32TilePageBytes = kUint32TileWords * sizeof(uint32_t);
 
-// rdcycle budgets per wait. On the Mimir emulator the chip clock was measured at ~85,000 cycles/s while the host polls
-// it and ~90 cycles/s while the host is idle, so these count host activity rather than wall time. The wait budget
-// bounds waits that should succeed (~200 s of polling, under TT_METAL_OPERATION_TIMEOUT_SECONDS=600); the stall budget
-// is the sender's in the stall case (~12 s of polling), which must expire while the receiver holds its credits.
+// Per-wait rdcycle budgets: the wait budget bounds waits that should succeed under host polling (well under
+// TT_METAL_OPERATION_TIMEOUT_SECONDS=600); the stall budget is shorter so the sender expires while the receiver holds
+// its credits.
 inline constexpr uint64_t kPipeSmokeWaitBudgetCycles = 1ull << 24;
 inline constexpr uint64_t kPipeSmokeStallBudgetCycles = 1ull << 20;
 
@@ -132,12 +71,11 @@ public:
         distributed::MeshDevice& mesh,
         std::vector<uint32_t> sender_banks,
         uint64_t wait_budget_cycles = kPipeSmokeWaitBudgetCycles,
-        uint32_t stage_ring_bytes = distributed::QuasarTensorPrefetcherConfig{}.stage_ring_bytes) :
+        uint32_t stage_ring_bytes = distributed::CceSenderConfig{}.stage_ring_bytes) :
         mesh_(mesh) {
-        distributed::start_tensor_prefetcher(
+        distributed::start_cce_tensor_prefetcher(
             mesh_,
-            {},
-            distributed::QuasarTensorPrefetcherConfig{
+            distributed::CceSenderConfig{
                 .dram_sender_banks = std::move(sender_banks),
                 .wait_budget_cycles = wait_budget_cycles,
                 .stage_ring_bytes = stage_ring_bytes});

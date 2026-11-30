@@ -70,8 +70,6 @@ struct TensorPrefetcherConfig {
 //   - the streaming profiler is off. TT_METAL_STREAMING_PROFILER=1 parks a resident relay
 //     on the same free DRAM subchannel a bank's first prefetch sender uses, with both of
 //     that DRISC's NIUs in stream mode, so the two cannot coexist.
-// On Quasar with CCE senders (programmable DRAM views), every DRAM view must also have its own
-// programmable sender CCE, slow dispatch must be on, and every sender CCE must have initialized firmware.
 // When this returns false, StartTensorPrefetcher TT_FATALs, so callers (e.g. tests) can
 // use this to skip rather than fail.
 bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device);
@@ -132,17 +130,14 @@ struct TensorPrefetcherInput {
     // each receiver's (bank, slab index) to its global position accordingly. For the standard
     // ring matmul, rotation[r] = r reproduces the natural topology order. The matmul must be
     // built to consume in the matching order, else it deadlocks. The host is responsible for
-    // supplying a rotation consistent with the consumer's ring topology. CCE senders deliver batched
-    // tensors only, so it must be empty there.
+    // supplying a rotation consistent with the consumer's ring topology.
     std::vector<uint32_t> rotation;
-    // Grouped weights only. Unset streams every group in ascending order. CCE senders deliver
-    // ungrouped tensors only, so it must be unset there.
+    // Grouped weights only. Unset streams every group in ascending order.
     std::optional<TensorPrefetcherGroupSelector> group_selector = std::nullopt;
 };
 
 // Start the prefetcher's device kernels where they are not already running (on
-// Blackhole, two per DRAM bank; on Quasar CCE senders, one per DRAM bank, fed through
-// a TL1 request ring), open the per-device request transport, and spawn
+// Blackhole, two per DRAM bank), open the per-device request transport, and spawn
 // the host worker thread that drains the request queue. Returns immediately. No
 // prefetch work is scheduled yet; the kernels wait for requests.
 //
@@ -157,7 +152,6 @@ struct TensorPrefetcherInput {
 // Preconditions (TT_FATAL):
 //   - No other prefetcher is currently active on this mesh device.
 //   - IsTensorPrefetcherSupported(mesh_device).
-//   - On Quasar with CCE senders, slow dispatch and initialized firmware on every sender CCE.
 void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPrefetcherConfig& config);
 
 // Queue one prefetch request. Non-blocking.
@@ -195,11 +189,7 @@ void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPre
 //   - a K-row-major tensor (legacy WIDTH_SHARDED, one shard per bank sliced across that bank's
 //     receivers) needs one sender per bank, i.e. pipes created with support_multi_receiver_shards.
 //     One receiver per bank is the exception: a bank's whole shard is then that receiver's slab, so
-//     such a weight is read as receiver-contiguous (the two layouts name the same bytes);
-//   - CCE senders take pipes from a ReceiverCoreType::Dram space only, and every other
-//     sender takes worker-receiver pipes only;
-//   - on CCE senders every tensor is receiver-contiguous and ungrouped, with no rotation and no group
-//     selector.
+//     such a weight is read as receiver-contiguous (the two layouts name the same bytes).
 //
 // A tensor's per-receiver block size need not equal the pipes' `entry_size` nor divide the ring --
 // the sender re-grids its write cursor per tensor, and any trailing remainder of the ring is a gap
@@ -241,8 +231,7 @@ inline constexpr uint32_t kTensorPrefetcherNumSignals = 8;
 // ttnn.experimental.signal_tensor_prefetcher is an op that does only that. The address is the same on
 // every device of the mesh, so one program signals them all. It stays valid until StopTensorPrefetcher.
 //
-// Preconditions (TT_FATAL): a prefetcher is active on `mesh_device`, signal_id is in range, and the senders
-// are not CCEs, which keep no op signal slots.
+// Preconditions (TT_FATAL): a prefetcher is active on `mesh_device`, and signal_id is in range.
 uint32_t GetTensorPrefetcherSignalAddress(distributed::MeshDevice& mesh_device, uint32_t signal_id);
 
 // Queue a wait on op signal `signal_id`. On each device of the mesh, the prefetcher processes no request
@@ -260,9 +249,8 @@ uint32_t GetTensorPrefetcherSignalAddress(distributed::MeshDevice& mesh_device, 
 // every replay, and each replay waits for one further signal rather than the count seen at capture, so
 // a trace that also captures the signaling op releases its own wait on every run.
 //
-// Preconditions (TT_FATAL): a prefetcher is active on `mesh_device`, signal_id is in range,
-// `trace_capture_cq`, if given, belongs to `mesh_device`, and the senders are not CCEs, which wait on
-// CQ fence slots only.
+// Preconditions (TT_FATAL): a prefetcher is active on `mesh_device`, signal_id is in range, and
+// `trace_capture_cq`, if given, belongs to `mesh_device`.
 void QueueTensorPrefetcherWaitForSignal(
     distributed::MeshDevice& mesh_device,
     uint32_t signal_id,
@@ -271,11 +259,6 @@ void QueueTensorPrefetcherWaitForSignal(
 // Block until all previously queued requests have been delivered and the
 // kernels have exited, then release the prefetcher's resources. No-op if no
 // prefetcher is active.
-//
-// Throws, after releasing the resources, if a sender kernel did not finish cleanly. On Quasar that
-// includes a CCE sender that ended Failed (a credit, drain or CQ wait timed out, or a request it
-// cannot deliver): the message names each such sender, its status, and how many request pages the
-// host dropped because that sender had already exited.
 void StopTensorPrefetcher(distributed::MeshDevice& mesh_device);
 
 }  // namespace experimental

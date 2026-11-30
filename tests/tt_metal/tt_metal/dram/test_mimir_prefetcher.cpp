@@ -29,8 +29,8 @@
 #include <vector>
 
 #include "distributed/mesh_device_impl.hpp"
-#include "hostdev/dram_receiver_config_page.hpp"
-#include "impl/buffers/dram_sender_state_block.hpp"
+#include "hostdev/cce_prefetcher_pipe_layout.hpp"
+#include "impl/buffers/cce_tl1_access.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/tensor_prefetcher_cce_abi.hpp"
 #include "impl/buffers/tensor_prefetcher_cce_sender.hpp"
@@ -145,9 +145,8 @@ TEST_F(MimirPrefetcher, SupportPreconditionsHold) {
     distributed::MeshDevice& mesh = device_guard.mesh();
 
     const distributed::TensorPrefetcherPreconditions preconditions =
-        distributed::TensorPrefetcherManagerTestAccess::preconditions(mesh);
+        distributed::cce_tensor_prefetcher_preconditions(mesh);
     EXPECT_TRUE(preconditions.ok) << preconditions.reason;
-    EXPECT_TRUE(experimental::IsTensorPrefetcherSupported(mesh));
 
     IDevice* device = mesh.get_devices().front();
     const metal_SocDescriptor& soc_desc = soc_desc_of(device);
@@ -180,7 +179,7 @@ TEST_F(MimirPrefetcher, SupportPreconditionsFailOnUninitializedSender) {
 
     const ScopedInitGoSignal uninitialized_sender(device, cce_index);
     const distributed::TensorPrefetcherPreconditions preconditions =
-        distributed::TensorPrefetcherManagerTestAccess::preconditions(mesh);
+        distributed::cce_tensor_prefetcher_preconditions(mesh);
     log_info(tt::LogTest, "Support CCE {} at RUN_MSG_INIT: {}", cce_index, preconditions.reason);
     EXPECT_FALSE(preconditions.ok);
     EXPECT_NE(preconditions.reason.find(fmt::format("CCE {} ", cce_index)), std::string::npos) << preconditions.reason;
@@ -220,24 +219,22 @@ uint32_t pipe_layout_max_receivers(const std::vector<PipeLayoutSender>& senders)
 
 // Fills the sender state and receiver config pages the pipe set will take with a pattern, creates the pipe set on a
 // fresh mesh, and checks every sender's state block and counters and every receiver's config page against
-// dram_receiver_config_page.hpp and dram_sender_state_block.hpp. Returns the pipe set so a caller can keep it alive.
+// cce_prefetcher_pipe_layout.hpp. Returns the pipe set so a caller can keep it alive.
 DramReceiverPipeSet expect_dram_receiver_pipe_layout(
     distributed::MeshDevice& mesh, const std::vector<PipeLayoutSender>& senders) {
     IDevice* device = mesh.get_devices().front();
     const metal_SocDescriptor& soc_desc = soc_desc_of(device);
     const DriscL1Arena& arena = mesh.impl().drisc_l1_arena();
     const uint64_t unreserved_base = tl1_test_base();
-    EXPECT_EQ(arena.sender_state_zone_size(), DriscL1Arena::kCceSenderStateZoneSize);
-    EXPECT_EQ(arena.receiver_zone_base(), unreserved_base + DriscL1Arena::kCceSenderStateZoneSize);
-    EXPECT_EQ(arena.receiver_zone_size(), DriscL1Arena::kCceReceiverZoneSize);
-    EXPECT_EQ(
-        arena.kernel_working_region_base(),
-        unreserved_base + DriscL1Arena::kCceSenderStateZoneSize + DriscL1Arena::kCceReceiverZoneSize);
+    EXPECT_EQ(arena.sender_state_zone_size(), kCceSenderStateZoneSize);
+    EXPECT_EQ(arena.receiver_zone_base(), unreserved_base + kCceSenderStateZoneSize);
+    EXPECT_EQ(arena.receiver_zone_size(), kCceReceiverZoneSize);
+    EXPECT_EQ(arena.kernel_working_region_base(), unreserved_base + kCceSenderStateZoneSize + kCceReceiverZoneSize);
 
     // The mesh is fresh, so this pipe set takes the first range of each zone.
     const uint32_t max_receivers = pipe_layout_max_receivers(senders);
     const uint32_t sender_region_bytes =
-        dram_receiver_sender_counters_bytes(max_receivers) + dram_sender_state_block_size(max_receivers);
+        cce_receiver_sender_counters_bytes(max_receivers) + cce_sender_state_block_size(max_receivers);
     std::vector<uint32_t> sender_cces;
     BankToDramReceivers bank_to_dram_receivers;
     for (const PipeLayoutSender& sender : senders) {
@@ -246,7 +243,7 @@ DramReceiverPipeSet expect_dram_receiver_pipe_layout(
         std::vector<CoreCoord> receivers;
         for (const uint32_t receiver_cce : sender.receiver_cces) {
             receivers.push_back(logical_cce_core(soc_desc, receiver_cce));
-            fill_pipe_layout_pattern(device, receiver_cce, arena.receiver_zone_base(), kDramReceiverConfigPageBytes);
+            fill_pipe_layout_pattern(device, receiver_cce, arena.receiver_zone_base(), kCceReceiverConfigPageBytes);
         }
         bank_to_dram_receivers.emplace_back(sender.bank, std::move(receivers));
     }
@@ -265,45 +262,37 @@ DramReceiverPipeSet expect_dram_receiver_pipe_layout(
         config_address,
         buffer_address);
     EXPECT_EQ(pages_sent_base, unreserved_base);
-    EXPECT_EQ(state_base, pages_sent_base + dram_receiver_sender_counters_bytes(max_receivers));
+    EXPECT_EQ(state_base, pages_sent_base + cce_receiver_sender_counters_bytes(max_receivers));
     EXPECT_EQ(config_address, arena.receiver_zone_base());
-    EXPECT_EQ(buffer_address, config_address + kDramReceiverConfigPageBytes);
+    EXPECT_EQ(buffer_address, config_address + kCceReceiverConfigPageBytes);
     std::vector<std::vector<CoreCoord>> expected_receivers_per_sender;
     for (const auto& [bank, receivers] : bank_to_dram_receivers) {
         expected_receivers_per_sender.push_back(receivers);
     }
-    EXPECT_EQ(pipe_set.receiver_logical_cores_per_sender(), expected_receivers_per_sender);
+    EXPECT_EQ(pipe_set.receivers_per_sender(), expected_receivers_per_sender);
 
     for (size_t sender_slot = 0; sender_slot < senders.size(); ++sender_slot) {
         const uint32_t sender_cce = sender_cces[sender_slot];
         const std::vector<uint32_t>& receiver_cces = senders[sender_slot].receiver_cces;
         const uint32_t num_receivers = static_cast<uint32_t>(receiver_cces.size());
         const std::vector<uint32_t> counters =
-            read_cce_tl1(device, sender_cce, pages_sent_base, dram_receiver_sender_counters_bytes(max_receivers));
+            read_cce_tl1(device, sender_cce, pages_sent_base, cce_receiver_sender_counters_bytes(max_receivers));
         EXPECT_EQ(counters, std::vector<uint32_t>(counters.size(), 0u))
             << "sender CCE " << sender_cce << " counters are not zeroed";
 
         const std::vector<uint32_t> state_words =
-            read_cce_tl1(device, sender_cce, state_base, dram_sender_state_block_size(max_receivers));
-        DramSenderStateBlock state_block{};
+            read_cce_tl1(device, sender_cce, state_base, cce_sender_state_block_size(max_receivers));
+        CceSenderStateBlock state_block{};
         std::memcpy(&state_block, state_words.data(), sizeof(state_block));
-        EXPECT_EQ(state_block.config_ptr, state_base + offsetof(DramSenderStateBlock, is_sender));
         EXPECT_EQ(state_block.fifo_start_addr, buffer_address);
         EXPECT_EQ(state_block.fifo_wr_ptr, buffer_address);
-        EXPECT_EQ(state_block.receiver_noc_xy_ptr, state_base + sizeof(DramSenderStateBlock));
+        EXPECT_EQ(state_block.receiver_cce_index_table_ptr, state_base + sizeof(CceSenderStateBlock));
         EXPECT_EQ(state_block.aligned_pages_sent_ptr, pages_sent_base);
-        EXPECT_EQ(
-            state_block.num_receivers_and_remote_pages_sent_ptr >> dev_msgs::REMOTE_CB_PACKED_COUNT_SHIFT,
-            num_receivers)
+        EXPECT_EQ(state_block.remote_pages_sent_ptr, config_address + kCceReceiverCreditLineOffset)
             << "sender CCE " << sender_cce;
-        EXPECT_EQ(
-            state_block.num_receivers_and_remote_pages_sent_ptr & dev_msgs::REMOTE_CB_PACKED_ADDR_MASK,
-            config_address + kDramReceiverCreditLineOffset);
-        EXPECT_EQ(state_block.is_sender, 1u);
         EXPECT_EQ(state_block.num_receivers, num_receivers) << "sender CCE " << sender_cce;
-        EXPECT_EQ(state_block.buffer_address, buffer_address);
         EXPECT_EQ(state_block.fifo_size_per_receiver, kPipeLayoutFifoBytes);
-        const size_t receiver_table_word = sizeof(DramSenderStateBlock) / sizeof(uint32_t);
+        const size_t receiver_table_word = sizeof(CceSenderStateBlock) / sizeof(uint32_t);
         for (uint32_t receiver_slot = 0; receiver_slot < max_receivers; ++receiver_slot) {
             const uint32_t expected_cce = receiver_slot < num_receivers ? receiver_cces[receiver_slot] : 0u;
             EXPECT_EQ(state_words.at(receiver_table_word + (2 * receiver_slot)), expected_cce)
@@ -313,21 +302,21 @@ DramReceiverPipeSet expect_dram_receiver_pipe_layout(
         }
 
         // The acked block follows this sender's own receiver count, not the pipe-set-wide maximum.
-        const uint64_t pages_acked_base = pages_sent_base + dram_receiver_sender_pages_acked_offset(num_receivers);
+        const uint64_t pages_acked_base = pages_sent_base + cce_receiver_sender_pages_acked_offset(num_receivers);
         for (uint32_t receiver_slot = 0; receiver_slot < num_receivers; ++receiver_slot) {
             const uint32_t receiver_cce = receiver_cces[receiver_slot];
             const std::vector<uint32_t> page =
-                read_cce_tl1(device, receiver_cce, config_address, kDramReceiverConfigPageBytes);
+                read_cce_tl1(device, receiver_cce, config_address, kCceReceiverConfigPageBytes);
             std::vector<uint32_t> expected_page(page.size(), 0u);
-            expected_page[kDramReceiverFifoStartAddrOffset / sizeof(uint32_t)] = buffer_address;
-            expected_page[kDramReceiverFifoSizeOffset / sizeof(uint32_t)] = kPipeLayoutFifoBytes;
-            expected_page[kDramReceiverSenderIndexOffset / sizeof(uint32_t)] = sender_cce;
-            expected_page[kDramReceiverRemotePagesAckedAddrOffset / sizeof(uint32_t)] =
-                pages_acked_base + (receiver_slot * kDramReceiverCreditStrideBytes);
-            expected_page[kDramReceiverFifoRdPtrOffset / sizeof(uint32_t)] = buffer_address;
+            expected_page[kCceReceiverFifoStartAddrOffset / sizeof(uint32_t)] = buffer_address;
+            expected_page[kCceReceiverFifoSizeOffset / sizeof(uint32_t)] = kPipeLayoutFifoBytes;
+            expected_page[kCceReceiverSenderIndexOffset / sizeof(uint32_t)] = sender_cce;
+            expected_page[kCceReceiverRemotePagesAckedAddrOffset / sizeof(uint32_t)] =
+                pages_acked_base + (receiver_slot * kCceReceiverCreditStrideBytes);
+            expected_page[kCceReceiverFifoRdPtrOffset / sizeof(uint32_t)] = buffer_address;
             EXPECT_EQ(page, expected_page) << "receiver CCE " << receiver_cce;
-            EXPECT_EQ(pipe_layout_word(page, kDramReceiverCreditLineOffset), 0u) << "receiver CCE " << receiver_cce;
-            EXPECT_EQ(pipe_layout_word(page, kDramReceiverPagesAckedOffset), 0u) << "receiver CCE " << receiver_cce;
+            EXPECT_EQ(pipe_layout_word(page, kCceReceiverCreditLineOffset), 0u) << "receiver CCE " << receiver_cce;
+            EXPECT_EQ(pipe_layout_word(page, kCceReceiverPagesAckedOffset), 0u) << "receiver CCE " << receiver_cce;
         }
     }
     return pipe_set;
@@ -346,8 +335,8 @@ void expect_pipe_layout_ranges_disjoint(const DramReceiverPipeSet& first, const 
                first_sender->size(),
                second_sender->addr(),
                second_sender->size());
-    const uint64_t first_receiver_end = first.buffer_address() + first.size();
-    const uint64_t second_receiver_end = second.buffer_address() + second.size();
+    const uint64_t first_receiver_end = first.buffer_address() + first.ring_size();
+    const uint64_t second_receiver_end = second.buffer_address() + second.ring_size();
     EXPECT_TRUE(first_receiver_end <= second.config_address() || second_receiver_end <= first.config_address())
         << fmt::format(
                "receiver ranges [0x{:x}, 0x{:x}) and [0x{:x}, 0x{:x}) overlap",
@@ -540,10 +529,10 @@ PipeFifoEndState expected_pipe_fifo_end_state(const std::vector<PipeSmokeRequest
         const uint32_t aligned_offset =
             ((state.fifo_offset + request.page_bytes - 1) / request.page_bytes) * request.page_bytes;
         if (aligned_offset >= limit) {
-            state.credit_units += (fifo_bytes - state.fifo_offset) / kDramReceiverCreditUnitBytes;
+            state.credit_units += (fifo_bytes - state.fifo_offset) / kCceReceiverCreditUnitBytes;
             state.fifo_offset = 0;
         } else {
-            state.credit_units += (aligned_offset - state.fifo_offset) / kDramReceiverCreditUnitBytes;
+            state.credit_units += (aligned_offset - state.fifo_offset) / kCceReceiverCreditUnitBytes;
             state.fifo_offset = aligned_offset;
         }
         for (uint32_t page = 0; page < request.num_pages; ++page) {
@@ -553,7 +542,7 @@ PipeFifoEndState expected_pipe_fifo_end_state(const std::vector<PipeSmokeRequest
                 bytes += fifo_bytes - limit;
                 state.fifo_offset -= limit;
             }
-            state.credit_units += bytes / kDramReceiverCreditUnitBytes;
+            state.credit_units += bytes / kCceReceiverCreditUnitBytes;
         }
     }
     return state;
@@ -730,10 +719,10 @@ public:
         write_cce_tl1(
             device_,
             sender_cce_,
-            pipe_set_.pages_sent_drisc_l1_base() + (slot * kDramReceiverCreditStrideBytes),
+            pipe_set_.pages_sent_drisc_l1_base() + (slot * kCceReceiverCreditStrideBytes),
             {units});
         write_cce_tl1(
-            device_, receiver_cces_.at(slot), pipe_set_.config_address() + kDramReceiverCreditLineOffset, {units});
+            device_, receiver_cces_.at(slot), pipe_set_.config_address() + kCceReceiverCreditLineOffset, {units});
     }
 
     // Acks `units` on the sender's pages_acked slot for receiver `slot`, as the receiver's remote ack store would.
@@ -742,8 +731,8 @@ public:
         write_cce_tl1(
             device_,
             sender_cce_,
-            pipe_set_.pages_sent_drisc_l1_base() + dram_receiver_sender_pages_acked_offset(num_receivers) +
-                (slot * kDramReceiverCreditStrideBytes),
+            pipe_set_.pages_sent_drisc_l1_base() + cce_receiver_sender_pages_acked_offset(num_receivers) +
+                (slot * kCceReceiverCreditStrideBytes),
             {units});
     }
 
@@ -756,24 +745,24 @@ public:
         const uint64_t state_base = pipe_set_.sender_state_drisc_l1_base();
         const uint32_t fifo_start = static_cast<uint32_t>(pipe_set_.buffer_address());
         EXPECT_EQ(
-            read_tl1_word(sender_cce_, pages_sent_base + (slot * kDramReceiverCreditStrideBytes)), sent.credit_units)
+            read_tl1_word(sender_cce_, pages_sent_base + (slot * kCceReceiverCreditStrideBytes)), sent.credit_units)
             << "sender pages_sent for receiver CCE " << receiver_cce;
         EXPECT_EQ(
             read_tl1_word(
                 sender_cce_,
-                pages_sent_base + dram_receiver_sender_pages_acked_offset(num_receivers) +
-                    (slot * kDramReceiverCreditStrideBytes)),
+                pages_sent_base + cce_receiver_sender_pages_acked_offset(num_receivers) +
+                    (slot * kCceReceiverCreditStrideBytes)),
             acked_units)
             << "sender pages_acked for receiver CCE " << receiver_cce;
         EXPECT_EQ(
-            read_tl1_word(sender_cce_, state_base + offsetof(DramSenderStateBlock, fifo_wr_ptr)),
+            read_tl1_word(sender_cce_, state_base + offsetof(CceSenderStateBlock, fifo_wr_ptr)),
             fifo_start + sent.fifo_offset);
         const uint64_t config_address = pipe_set_.config_address();
-        EXPECT_EQ(read_tl1_word(receiver_cce, config_address + kDramReceiverCreditLineOffset), sent.credit_units)
+        EXPECT_EQ(read_tl1_word(receiver_cce, config_address + kCceReceiverCreditLineOffset), sent.credit_units)
             << "receiver CCE " << receiver_cce << " credit line";
-        EXPECT_EQ(read_tl1_word(receiver_cce, config_address + kDramReceiverPagesAckedOffset), acked_units)
+        EXPECT_EQ(read_tl1_word(receiver_cce, config_address + kCceReceiverPagesAckedOffset), acked_units)
             << "receiver CCE " << receiver_cce << " pages_acked";
-        EXPECT_EQ(read_tl1_word(receiver_cce, config_address + kDramReceiverFifoRdPtrOffset), fifo_start + rd_offset)
+        EXPECT_EQ(read_tl1_word(receiver_cce, config_address + kCceReceiverFifoRdPtrOffset), fifo_start + rd_offset)
             << "receiver CCE " << receiver_cce << " fifo_rd_ptr";
         EXPECT_EQ(read_cce_tl1(device_, receiver_cce, guard_->addr(), kPipeSmokeGuardBytes), guard_pattern())
             << "receiver CCE " << receiver_cce << ": a write landed past the FIFO end";
@@ -842,9 +831,9 @@ CceKernelLaunch validator_launch(const PipeSmoke& smoke, uint32_t slot, const st
 }
 
 void queue_tensor(distributed::MeshDevice& mesh, const PipeSmoke& smoke, const MeshTensor& tensor, uint32_t blocks) {
-    experimental::QueueTensorPrefetcherRequest(
+    distributed::queue_cce_tensor_prefetcher_request(
         mesh,
-        smoke.pipe_set().pipes(),
+        smoke.pipe_set(),
         std::nullopt,
         {experimental::TensorPrefetcherInput{.tensor = tensor, .block_count = blocks}});
 }
@@ -1160,7 +1149,7 @@ TEST_F(MimirPrefetcher, PipeSmokeRelaunchResumes) {
 }
 
 // The support preconditions check firmware presence, not idleness, so they stay ok while a receiver Program runs on
-// another bank's sender CCE. This test sits here because it needs PipeSmoke.
+// another bank's sender CCE.
 TEST_F(MimirPrefetcher, SupportPreconditionsHoldWhileReceiverRuns) {
     if (const std::string skip_reason = mimir_watcher_skip_reason(); !skip_reason.empty()) {
         GTEST_SKIP() << skip_reason;
@@ -1186,7 +1175,7 @@ TEST_F(MimirPrefetcher, SupportPreconditionsHoldWhileReceiverRuns) {
             schedule)});
     EXPECT_EQ(read_go_signal(device, other_sender_cce), dev_msgs::RUN_MSG_GO) << "CCE " << other_sender_cce;
     const distributed::TensorPrefetcherPreconditions preconditions =
-        distributed::TensorPrefetcherManagerTestAccess::preconditions(mesh);
+        distributed::cce_tensor_prefetcher_preconditions(mesh);
     EXPECT_TRUE(preconditions.ok) << preconditions.reason;
 
     receivers.stop_and_wait();
@@ -1210,7 +1199,8 @@ uint32_t lifecycle_bytes_acked(distributed::MeshDevice& mesh, uint32_t cce_index
     return read_cce_tl1(
                mesh.get_devices().front(),
                cce_index,
-               distributed::cce_sender_control_base(mesh) + kCceRingMetaOffset + offsetof(RingMeta, bytes_acked),
+               distributed::cce_sender_control_base(mesh) + kCceRingMetaOffset +
+                   offsetof(CceRequestRingCounters, bytes_acked),
                sizeof(uint32_t))
         .front();
 }
@@ -1276,16 +1266,30 @@ bool sender_exited(const CceSenderStatus& status) {
            status.state == static_cast<uint32_t>(CceSenderState::Failed);
 }
 
-// IsTensorPrefetcherSupported reports the CCE sender path supported, and Start then Stop with no requests do not throw.
+// start_cce_tensor_prefetcher, which checks cce_tensor_prefetcher_preconditions, then Stop with no requests do not
+// throw.
 TEST_F(MimirPrefetcher, SupportStartStopSucceeds) {
     if (const std::string skip_reason = mimir_watcher_skip_reason(); !skip_reason.empty()) {
         GTEST_SKIP() << skip_reason;
     }
     ScopedDevice device_guard;
     distributed::MeshDevice& mesh = device_guard.mesh();
-    ASSERT_TRUE(experimental::IsTensorPrefetcherSupported(mesh));
     PrefetcherSession session(mesh, {0});
     session.stop();
+}
+
+// The public pair leaves CCE senders to the internal entry point: IsTensorPrefetcherSupported reports false, and
+// StartTensorPrefetcher throws naming start_cce_tensor_prefetcher.
+TEST_F(MimirPrefetcher, SupportPublicStartRejectsCceSenders) {
+    if (const std::string skip_reason = mimir_watcher_skip_reason(); !skip_reason.empty()) {
+        GTEST_SKIP() << skip_reason;
+    }
+    ScopedDevice device_guard;
+    distributed::MeshDevice& mesh = device_guard.mesh();
+    EXPECT_FALSE(experimental::IsTensorPrefetcherSupported(mesh));
+    const std::string start_error = lifecycle_error([&mesh]() { experimental::StartTensorPrefetcher(mesh, {}); });
+    log_info(tt::LogTest, "Support public Start: {}", start_error);
+    EXPECT_NE(start_error.find("start_cce_tensor_prefetcher"), std::string::npos) << start_error;
 }
 
 // Start with no requests: the sender runs until STOP, then reports Stopped with OK.
@@ -1339,7 +1343,10 @@ TEST_F(MimirPrefetcher, LifecycleStartStopTwice) {
     expect_lifecycle_sender_stopped(mesh, sender_cce, 1);
     EXPECT_EQ(
         read_cce_tl1(
-            device, sender_cce, control_base + kCceRingMetaOffset + offsetof(RingMeta, bytes_sent), sizeof(uint32_t))
+            device,
+            sender_cce,
+            control_base + kCceRingMetaOffset + offsetof(CceRequestRingCounters, bytes_sent),
+            sizeof(uint32_t))
             .front(),
         kRequestPageBytes);
     const std::vector<uint32_t> cq_slots = read_cce_tl1(
@@ -1412,7 +1419,7 @@ TEST_F(MimirPrefetcher, LifecycleQueueRejectsReceiverOnSender) {
 
     PrefetcherSession session(mesh, {0, *other_bank});
     const std::string queue_error = lifecycle_error([&mesh, &smoke]() {
-        experimental::QueueTensorPrefetcherRequest(mesh, smoke.pipe_set().pipes(), std::nullopt, {});
+        distributed::queue_cce_tensor_prefetcher_request(mesh, smoke.pipe_set(), std::nullopt, {});
     });
     log_info(tt::LogTest, "Lifecycle Queue to CCE {}: {}", other_sender_cce, queue_error);
     EXPECT_NE(queue_error.find(fmt::format("receiver CCE {} ", other_sender_cce)), std::string::npos) << queue_error;
@@ -1485,10 +1492,10 @@ TEST_F(MimirPrefetcher, LifecycleDrainAtStop) {
     distributed::MeshDevice& mesh = device_guard.mesh();
     PipeSmoke smoke(mesh, 0, {pipe_smoke_local_receiver(mesh)});
     const uint32_t sender_cce = pipe_layout_sender_cce(smoke.device(), mesh, 0);
-    const uint32_t page_units = kLifecycleDrainPageBytes / kDramReceiverCreditUnitBytes;
+    const uint32_t page_units = kLifecycleDrainPageBytes / kCceReceiverCreditUnitBytes;
     PrefetcherSession session(mesh, {0});
     distributed::TensorPrefetcherManagerTestAccess::register_drain_target(
-        mesh.impl().tensor_prefetcher(&mesh), smoke.pipe_set().pipes());
+        mesh.impl().tensor_prefetcher(&mesh), smoke.pipe_set());
     smoke.credit_from_host(0, page_units);
 
     std::string stop_error;
@@ -1822,7 +1829,7 @@ struct CaseTensor {
 
 struct SinglePipeCase {
     uint32_t fifo_bytes = kPipeSmokeFifoBytes;
-    uint32_t stage_ring_bytes = distributed::QuasarTensorPrefetcherConfig{}.stage_ring_bytes;
+    uint32_t stage_ring_bytes = distributed::CceSenderConfig{}.stage_ring_bytes;
     std::vector<CaseTensor> tensors;
     // One entry per Queue call: positions in `tensors`, in order.
     std::vector<std::vector<uint32_t>> queue_calls;
@@ -1874,7 +1881,7 @@ void run_single_pipe_case(uint32_t receiver_cce, const SinglePipeCase& test_case
             inputs.push_back(experimental::TensorPrefetcherInput{
                 .tensor = tensors.at(position), .block_count = test_case.tensors.at(position).geometry.blocks});
         }
-        experimental::QueueTensorPrefetcherRequest(mesh, smoke.pipe_set().pipes(), std::nullopt, inputs);
+        distributed::queue_cce_tensor_prefetcher_request(mesh, smoke.pipe_set(), std::nullopt, inputs);
     }
     session.stop();
     expect_lifecycle_sender_stopped(mesh, kSenderCce, test_case.sender_requests);
@@ -2265,7 +2272,8 @@ TEST_F(MimirPrefetcher, PrefetchRecoversAfterCreditTimeoutD2d1To3) {
             << stop_error;
         const uint64_t ring_meta_address = distributed::cce_sender_control_base(mesh) + kCceRingMetaOffset;
         const uint32_t bytes_sent =
-            read_cce_tl1(device, 1, ring_meta_address + offsetof(RingMeta, bytes_sent), sizeof(uint32_t)).front();
+            read_cce_tl1(device, 1, ring_meta_address + offsetof(CceRequestRingCounters, bytes_sent), sizeof(uint32_t))
+                .front();
         EXPECT_EQ(bytes_sent - lifecycle_bytes_acked(mesh, 1), kCceRequestRingBytes);
         receivers.stop_and_wait();
         EXPECT_EQ(smoke.read_receiver_status(0)[pipe_abi::kStatusCode], pipe_abi::kCodeReleased);
@@ -2358,9 +2366,9 @@ TEST_F(MimirPrefetcher, QueueRejectsKRowMajorTensor) {
                 TensorSpec(
                     Shape{32, 32}, TensorLayout(DataType::UINT32, Layout::TILE, MemoryConfig(BufferType::DRAM))));
             return lifecycle_error([&mesh, &pipe_set, &interleaved_tensor]() {
-                experimental::QueueTensorPrefetcherRequest(
+                distributed::queue_cce_tensor_prefetcher_request(
                     mesh,
-                    pipe_set.pipes(),
+                    pipe_set,
                     std::nullopt,
                     {experimental::TensorPrefetcherInput{.tensor = interleaved_tensor, .block_count = 1}});
             });
@@ -2375,9 +2383,9 @@ TEST_F(MimirPrefetcher, QueueRejectsStreamingTensor) {
     run_rejected_queue_case(
         [](distributed::MeshDevice& mesh, const DramReceiverPipeSet& pipe_set, const MeshTensor& valid_tensor) {
             return lifecycle_error([&mesh, &pipe_set, &valid_tensor]() {
-                experimental::QueueTensorPrefetcherRequest(
+                distributed::queue_cce_tensor_prefetcher_request(
                     mesh,
-                    pipe_set.pipes(),
+                    pipe_set,
                     std::nullopt,
                     {experimental::TensorPrefetcherInput{.tensor = valid_tensor, .block_count = 1, .rotation = {0}}});
             });
@@ -2397,9 +2405,9 @@ TEST_F(MimirPrefetcher, QueueRejectsRangePastTensor) {
         [](distributed::MeshDevice& mesh, const DramReceiverPipeSet& pipe_set, const MeshTensor&) {
             const MeshTensor other_bank_tensor = MeshTensor::allocate_on_device(mesh, single_bank_tensor_spec(1, {}));
             return lifecycle_error([&mesh, &pipe_set, &other_bank_tensor]() {
-                experimental::QueueTensorPrefetcherRequest(
+                distributed::queue_cce_tensor_prefetcher_request(
                     mesh,
-                    pipe_set.pipes(),
+                    pipe_set,
                     std::nullopt,
                     {experimental::TensorPrefetcherInput{.tensor = other_bank_tensor, .block_count = 1}});
             });
@@ -2427,9 +2435,9 @@ TEST_F(MimirPrefetcher, QueueRejectsRangePastView) {
                 view_bytes - (kUint32TilePageBytes / 2));
             const MeshTensor past_view_tensor = MeshTensor::from_buffer(std::move(*buffer), spec);
             return lifecycle_error([&mesh, &pipe_set, &past_view_tensor]() {
-                experimental::QueueTensorPrefetcherRequest(
+                distributed::queue_cce_tensor_prefetcher_request(
                     mesh,
-                    pipe_set.pipes(),
+                    pipe_set,
                     std::nullopt,
                     {experimental::TensorPrefetcherInput{.tensor = past_view_tensor, .block_count = 1}});
             });

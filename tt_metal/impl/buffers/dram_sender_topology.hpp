@@ -21,7 +21,6 @@
 #include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/device_types.hpp>
 #include <tt-metalium/hal_types.hpp>
-#include <tt-umd/types/io_window_config.hpp>
 
 #include "impl/context/context_types.hpp"
 
@@ -122,39 +121,5 @@ void write_dram_sender_l1(
     const CoreCoord& sender_logical,
     DeviceAddr local_addr,
     std::span<const std::byte> bytes);
-
-struct DramCoreL1Address {
-    CoreCoord virtual_core;
-    uint64_t noc_addr;
-};
-
-// Where DRAM-logical core `dram_logical`'s own L1 on `device`, at DRISC-L1 address `local_addr`, is
-// reached over NOC, wherever the sender endpoints run.
-DramCoreL1Address dram_core_l1_address(
-    const distributed::MeshDevice& mesh_device, IDevice* device, const CoreCoord& dram_logical, DeviceAddr local_addr);
-
-// Write `bytes` into DRAM-logical core `dram_logical`'s own L1 on `device`, at DRISC-L1 address
-// `local_addr`, wherever the sender endpoints run: a DRAM receiver's config page. An unset `ordering`
-// takes the Cluster's default for a DRAM core.
-void write_dram_core_l1(
-    const distributed::MeshDevice& mesh_device,
-    IDevice* device,
-    const CoreCoord& dram_logical,
-    DeviceAddr local_addr,
-    std::span<const std::byte> bytes,
-    std::optional<tt::umd::IoOrdering> ordering = std::nullopt);
-
-// Read `bytes.size()` bytes of DRAM-logical core `dram_logical`'s own L1 on `device`, from DRISC-L1
-// address `local_addr`.
-void read_dram_core_l1(
-    const distributed::MeshDevice& mesh_device,
-    IDevice* device,
-    const CoreCoord& dram_logical,
-    DeviceAddr local_addr,
-    std::span<std::byte> bytes);
-
-// Package index of a DRAM core: its channel times the DRAM cores per channel, plus its subchannel. On
-// Quasar this is the CCE index cce_sram_address takes. Two logical coords can name one core.
-uint32_t package_dram_core_index(const metal_SocDescriptor& soc_desc, const CoreCoord& dram_logical);
 
 }  // namespace tt::tt_metal
