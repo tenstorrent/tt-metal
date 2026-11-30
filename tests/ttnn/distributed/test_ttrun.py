@@ -2313,7 +2313,8 @@ class TestJobOwnership:
             monkeypatch.delenv("OMPI_MCA_btl_tcp_if_include", raising=False)
         out = {}
         text = self._logged(lambda: out.setdefault("args", m.default_multihost_mpi_args(tcp_interface, mpi_args)))
-        assert out["args"] == ["--mca", "btl", "self,tcp"] + (["--mca"] + adds if adds else []), out["args"]
+        eager = ["--mca", "btl_tcp_eager_limit", "262144"]  # #67692, unless --mpi-args sets it
+        assert out["args"] == ["--mca", "btl", "self,tcp"] + eager + (["--mca"] + adds if adds else []), out["args"]
         if warns:
             assert warns in text, text
         else:
