@@ -74,9 +74,7 @@ def _read_kernel_source(kernel_desc: "ttnn.KernelDescriptor") -> Tuple[str, Opti
     try:
         resolved = _require_within_tt_metal_home(full_path)
     except ValueError as exc:
-        raise FileNotFoundError(
-            f"Kernel source '{source}' must stay inside TT_METAL_HOME ({home})."
-        ) from exc
+        raise FileNotFoundError(f"Kernel source '{source}' must stay inside TT_METAL_HOME ({home}).") from exc
     if os.path.isfile(resolved):
         with open(resolved, "r") as f:
             return f.read(), os.path.dirname(resolved)
