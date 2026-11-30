@@ -1,0 +1,22 @@
+No request, a result for the 10Eros-Max v1.0 Turbo dense question (FastH3 task 1033, the card's two-pass workflow): no two-pass arm fixes the alley clip. Nothing lands and no default changes.
+
+10 s, 1344x768, dense, shift 12/3, Euler, your served file v1t.safetensors, one blx04 job (550, 22:14-22:18 PST 11-29). Small pass at 896x512, our hand-off (trilinear latent upscale, re-noise at the hand-off sigma), the rest at full size. Values are seed 6 (alley) / old case 4 (seed 42).
+
+arm | forwards | render s, no export | shimmer | face holds (AI look, frames 150-155)
+6+2 | 8 | 9.09 / 9.29 | 0.187 / 0.002 | no / yes
+5+3 | 8 | 10.24 / 10.22 | 0.160 / 0.002 | no (the closest) / yes
+3+1 | 4 | 5.49 / 5.47 | 0.247 / 0.003 | no / yes
+2+2 (arm T) | 4 | 6.77 / 6.68 | 0.186 / 0.003 | no / yes
+8+3 (the card's step shape: finished small pass, then sigmas 0.813, 0.618, 0.347, 0) | 11 | 11.99 / 12.55 | 0.147 / 0.002 | no / yes
+single pass | 4 | 8.91 (arm D) | 0.163 / 0.006 | no / yes
+single pass | 8 | 16.45 | 0.143 / 0.005 | no / yes
+
+Reading: on seed 6 shimmer follows the number of full-size forwards (1: 0.247; 2: 0.186-0.187; 3: 0.147-0.160), not the length of the small pass. Every two-pass arm shimmers more than the single pass with the same forward count, and none comes near 768x768 (0.083-0.093) or full H3 (0.062). Likely reason for the face, not tested: it is about 20 px tall in the small pass, one or two latent cells.
+
+Render seconds, part by part (2+2, seed 6): 0.264 before the first forward + (2 x 0.579 + 0.188 set-up) at 896x512 + (2 x 1.778 + 0.171 set-up) at 1344x768 + 1.437 VAE decode and sound = 6.774 s; 0.066 s of it is in no named stage; the mp4 export adds 0.379 s. Every arm's line is in CARD.txt.
+
+Still different from the card in the 8+3 arm: trilinear upscale instead of the learned latent upscaler (huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler, 364 MB, not on the host, no device port), Euler instead of lcm, the request's own noise instead of fresh noise, no RTX pixel upscale, dense instead of vsa 10%. Not settled: whether the fault enters in the small pass or in the full-size pass (no small-pass decode was kept).
+
+Folder (clips with sound, crops, index.html, CARD.txt): /home/smarton/fasth3/private/dense-parity-v1t/card-workflow/
+
+[Authored by AI]

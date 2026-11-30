@@ -1,0 +1,65 @@
+{
+  "best": "none (no arm's seed-6 face holds; the closest is 5+3, the fastest is 3+1 with the worst shimmer)",
+  "summary": "No two-pass arm fixes the alley clip (seed 6): the seated person's face fails in every arm, as it does in the single pass at 4 and 8 forwards. Shimmer on that clip follows the number of full-size forwards, not the length of the small pass: 0.247 with 1 full-size forward, 0.186-0.187 with 2, 0.147-0.160 with 3; the single pass has 0.163 at 4 forwards and 0.143 at 8. Old case 4 (the rabbit) looks fine in every arm. One blx04 job (550, 22:14-22:18 PST 11-29), dense attention, the served weights file.",
+  "rule": "yes only when in all six frames (150-155) the face reads as one face (two eyes, a nose and a mouth in their places), its features keep place and shape from frame to frame, and the skin is not broken into dots or patches that change each frame; no when any frame fails one of these. Old case 4 has no person: the same rule on the rabbit's face, as a second column that never overrides seed 6. Best arm: the seed-6 face holds and shimmer on both prompts is below the single pass at 4 forwards; none when no face holds.",
+  "split": {
+    "6p2": "6 at 896x512 + 2 at 1344x768 (8 in all, hand-off at sigma 0.8)",
+    "5p3": "5 at 896x512 + 3 at 1344x768 (8 in all, hand-off at sigma 0.878)",
+    "3p1": "3 at 896x512 + 1 at 1344x768 (4 in all, hand-off at sigma 0.8)",
+    "2p2": "2 at 896x512 + 2 at 1344x768 (4 in all, hand-off at sigma 0.923; this is arm T)",
+    "c8p3": "8 at 896x512, run to the end, + 3 at 1344x768 on the card's sigmas 0.813, 0.618, 0.347, 0 (11 in all)"
+  },
+  "face": {
+    "s6-6p2": "no (smeared; the features change every frame)",
+    "s6-5p3": "no (the closest: one face with glasses in frames 150-153, a dark patch over one eye in 154-155)",
+    "s6-3p1": "no (smeared; see-through outlines on the scooter and the wall)",
+    "s6-2p2": "no (a pink smudge, no readable eyes, nose or mouth)",
+    "s6-c8p3": "no (unreadable; ghost shapes over the face and on the wall)",
+    "ex4-6p2": "yes",
+    "ex4-5p3": "yes",
+    "ex4-3p1": "yes",
+    "ex4-2p2": "yes",
+    "ex4-c8p3": "yes (a slight mottled pattern on the cheek, the same in all six frames)"
+  },
+  "refs": {
+    "s6": {
+      "single 4f": {"render_s": "8.91 (arm D's record; this clip was its job's first, with warm-up)", "shimmer": "0.163<br>detail 8.24", "face": "no (dark stripes across eyes and mouth, moving each frame; task 1030's look)"},
+      "single 8f": {"render_s": "16.45 (task 1030)", "shimmer": "0.143<br>detail 8.66", "face": "no (striped glasses, features shift; task 1030's look)"}
+    },
+    "ex4": {
+      "single 4f": {"render_s": "9.46 (task 1030; arm D's old clip 9.27)", "shimmer": "0.006<br>detail 7.13", "face": "yes (task 1030's look)"},
+      "single 8f": {"render_s": "16.49 (task 1030)", "shimmer": "0.005<br>detail 8.31", "face": "yes (task 1030's look)"}
+    }
+  },
+  "beside": [
+    "(a) Each arm beside the single pass with the same forward count. Seed 6 (the alley), shimmer / render seconds without the export:",
+    "4 forwards: single pass at 1344x768 0.163 / 8.91 s (arm D) | 3+1 0.247 / 5.49 s | 2+2 0.186 / 6.77 s (arm T again: 6.73 s on record)",
+    "8 forwards: single pass at 1344x768 0.143 / 16.45 s (task 1030's clip) | 6+2 0.187 / 9.09 s | 5+3 0.160 / 10.24 s",
+    "11 forwards: 8+3 0.147 / 11.99 s | no single pass at 11 forwards was rendered; the nearest is the 8-forward single pass, 0.143",
+    "Every two-pass arm shimmers more than the single pass with the same forward count, and none is below the 8-forward single pass. For scale (the chat agent's numbers, same measure): single pass at 768x768 0.093 at 4 forwards and 0.083 at 8; full H3 at 1344x768 0.062.",
+    "Old case 4 (seed 42): single pass 0.006 at 4 forwards and 0.005 at 8; two-pass arms 0.002-0.003. Its old clips measured again here: arm D 0.006, arm T 0.003 (the same as 2+2 today, as it should be). The two-pass clips of this prompt are a different picture with more fine detail (detail measure 11-14 against 7-8), so their lower shimmer is not like for like."
+  ],
+  "notes": [
+    "What the numbers say on seed 6: shimmer follows the number of full-size forwards. 1 full-size forward: 0.247 (3+1). 2: 0.186 (2+2) and 0.187 (6+2), though 6+2 has three times the small-pass forwards. 3: 0.160 (5+3) and 0.147 (8+3). A longer or finished small pass buys nothing by itself; each full-size forward does. With 3 full-size forwards the two-pass clip is back at the single pass's level (0.143-0.163), not below it.",
+    "So the two-pass route with our hand-off does not remove the damage seen at 1344x768. The full-size pass starts at sigma 0.8-0.92, where most of the picture is noise again, and redraws the fine detail at full size in 1-3 forwards.",
+    "The face (seed 6): fails in every arm and in both single-pass clips. Likely reason, not tested: the face is about 30 px tall at 1344x768, so about 20 px, one or two latent cells, in the 896x512 pass. The small pass cannot draw it, and the full-size pass has 1-3 forwards to do so.",
+    "(c) Does the fault enter in the small pass or in the full-size pass? Not settled by data on disk: job 550 kept no decode of a small pass, and no 896x512 clip of this model exists here. What there is: the 8+3 arm hands off a finished 8-forward small pass and still ends at 0.147 with an unreadable face, while the chat agent's 768x768 single pass at 8 forwards has 0.083. That points at the hand-off and the full-size pass rather than the small pass, but 768x768 is another size and picture. The exact check (decode the 8+3 arm's small pass at 896x512; shimmer and face) is a follow-up to ride on a later root-cause device job; no job was added for it.",
+    "Render seconds are the pipeline's wall time, as arms D (8.91 s) and T (6.73 s) are timed; the mp4 export adds 0.29-0.45 s. A steady forward takes 0.58 s at 896x512 and 1.78 s at 1344x768; each stage's first forward carries 0.13-0.24 s of set-up. The parts below are cut from one clock, so they add up to the whole clip; the residue line is the time inside them that no named stage covers.",
+    "Against the 3.7 s target for the 10 s clip: 3+1 5.5 s (1.8 s over, and the worst shimmer), 2+2 6.7-6.8 s (3.0-3.1 s over), 6+2 9.1-9.3 s, 5+3 10.2 s, 8+3 12.0-12.5 s. No arm here is both faster than T and no worse to look at.",
+    "The job: blx04 broker job 550, 22:14-22:18 PST 11-29, exit 0, one model load, the file sulphur serves (/home/sulphur/models/v1/v1t.safetensors, sha256 3b00e4c4...), dense attention, video shift 12, audio shift 3, Euler. Each arm ran one untimed clip first; no program was compiled during a timed clip; each prompt's noise is the same in every arm.",
+    "Not done: the card's learned latent upscaler, the lcm sampler and fresh noise at the hand-off, the RTX pixel upscale, sparse attention (dense on purpose), a decode of the small pass, a second seed, a person's look. Nothing lands from this task and no default changes."
+  ],
+  "card": [
+    "Card (huggingface.co/TenStrip/10Eros-Max, v1.0): 'Samples LCM/simple, 8-12 steps with 10% VSA sparsity or 13% SLA sparsity on all blocks with start at 0.2. Using an upscale pass like in the workflows is still optimal but single pass is better than the beta7 version. First pass MP resolution around 0.4-0.6 will produce better quality.' Shift 12 video / 3 audio.",
+    "Its two-pass workflow (huggingface.co/LokkenJP/TenEros_Max_optimized_learned, H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json): first pass 8 steps, lcm, simple, run to the end, at 0.3 MP by default (its note: try 0.4 or 0.5 MP). The latent is upscaled to 1 MP by a learned 2D upscaler (minimax_h3_latent_upscaler_2d_conv_v1_fp16). Fresh noise is added at the second pass's first sigma. Second pass: 3 steps, lcm, linear_quadratic, denoise 0.3, which is sigmas 0.813, 0.618, 0.347, 0. Sound is the first pass's. Sparse attention vsa 10%. After decode: RTX Video Super Resolution 1.3x on the pixels, CRF 18, grain 0.005.",
+    "What we run as the card says: first pass 896x512 = 0.46 MP; shift 12 / 3.",
+    "Where the four arms' hand-off differs: the small pass is cut after 2-6 forwards of the one 4- or 8-forward list (its last forward jumps to sigma 0), not finished; the full-size pass continues that list from sigma 0.8-0.92 and ends with a jump from 0.63 or 0.8 to 0, where the card's ends 0.347 to 0; trilinear upscale of the latent, 1.5x a side; the request's own noise, not fresh noise; Euler, not lcm; 4 or 8 forwards in all, not 11.",
+    "(b) The 8+3 arm closes the step differences: a finished 8-forward small pass, hand-off at 0.813, then 0.618, 0.347, 0. Result: shimmer 0.147 (seed 6), 0.002 (old case 4); 12.0-12.5 s; seed-6 face no. What still differs from the card in it:",
+    "  - upscale: trilinear, not the learned latent upscaler. Not run: the file is not on the host and there is no device port. Task 808's A/B on the beta7 model found the learned 3D upscaler level with trilinear (+0.15 to +0.4 dB) at about 290 s a clip on the host CPU.",
+    "  - sampler: Euler, not lcm (our pipeline has Euler only). Task 1030's single-pass ladder has an lcm clip: at 8 forwards shimmer 0.109 against 0.110 for Euler on its own encoding.",
+    "  - noise at the hand-off: the request's own full-size noise, not fresh noise (no switch for it).",
+    "  - pixel upscale: none. The card's RTX Video Super Resolution 1.3x is an NVIDIA-only filter on the decoded pixels.",
+    "  - attention: dense, not vsa 10% (on purpose: the question is the dense look). Sound: stepped through both stages, not taken from the first pass (no picture difference).",
+    "(d) Follow-up, not built here: run the card's learned latent upscaler. Published at huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler (Apache-2.0, not gated), file minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors, 364,308,928 bytes, 182 M parameters in 262 tensors. Layers: conv_in 24 to 640 channels (3x3), 20 residual blocks of 640-channel 3x3 2D convs with norms and a 128-wide embedding input, two temporal blocks (a 5-frame depthwise and a pointwise 3D conv, 640 channels), norm, conv_out 640 to 24; 50 2D conv weights in all. Code: github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler (MIT). What it takes: download the file; run it on the host CPU between the two passes for a first look (minutes a clip, so a look only, not serving), with fresh noise and lcm done in the driver; a served version needs its convs ported to the device."
+  ]
+}
