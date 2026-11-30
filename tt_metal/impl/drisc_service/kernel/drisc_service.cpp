@@ -119,6 +119,10 @@ void publish_control_page(const Client& client) {
     volatile uint32_t* scratch = reinterpret_cast<volatile uint32_t*>(l1::SCRATCH);
     scratch[0] = client.completed;
     scratch[1] = command_block->header.heartbeat;
+    // L1 and the NoC registers are separate memory regions, so the stores could land after the NIU reads them. The
+    // read-back returns once they are in L1, and the fence holds the NoC write until it has.
+    (void)scratch[1];
+    asm volatile("fence" ::: "memory");
     while (!noc_try_write_packet_with_trid(
         l1::SCRATCH,
         client.control_page.at_offset(offsetof(abi::ControlPage, done_count)),
