@@ -119,12 +119,11 @@ def f32_to_bf16_bits(x):
 
 
 def key_columns(row192_u8, cols, row0_entry=0):
-    """P's row192 records of entries [row0_entry, row0_entry + n) -> [cols] of (first slab row, uint16 bf16 bits [rows, 128]): D's keys_to_slab_cols(unpack_row192(.))
-    layout. A delta must start at a multiple of cols entries (ship_from / ratio % cols == 0)."""
-    assert row0_entry % cols == 0, f"delta key entry {row0_entry} is not a multiple of {cols} columns"
+    """P's row192 records of entries [row0_entry, row0_entry + n) -> [cols] of (first slab row, uint16 bf16 bits [rows_c, 128]): D's keys_to_slab_cols(unpack_row192(.))
+    layout (entry e at column e % cols, slab row e // cols). row0_entry must be a multiple of cols (chunk edges are 32-aligned); n may be anything (the last chunk ends at n):
+    then the columns get different row counts, as D's assembler expects for the complete groups up to n."""
+    assert row0_entry % cols == 0, f"key entry {row0_entry} is not a multiple of {cols} columns"
     k = f32_to_bf16_bits(unpack_row192_np(row192_u8))
-    n = k.shape[0]
-    assert n % cols == 0, f"{n} key entries are not a multiple of {cols} columns"
     return [(row0_entry // cols, np.ascontiguousarray(k[c::cols])) for c in range(cols)]
 
 
@@ -226,3 +225,98 @@ class PageAssembler:
         last = -(-n_tokens // self.P)
         n = last - self.k_next
         return self._take(n) if n > 0 else None
+
+
+def bf16_to_fp8_bytes(bf16_u8):
+    """bf16 rows (raw bytes, little endian) -> fp8_e4m3fn bytes (round to nearest even, torch's conversion). REFERENCE ON THE HOST: the device typecast must be
+    byte-checked against D's write kernel (S2) before this is trusted."""
+    import torch
+
+    a = np.frombuffer(bytes(bf16_u8), dtype=np.int16) if not isinstance(bf16_u8, np.ndarray) else np.asarray(bf16_u8).view(np.int16).reshape(-1)
+    t = torch.from_numpy(a.copy()).view(torch.bfloat16)
+    return t.to(torch.float8_e4m3fn).view(torch.uint8).numpy()
+
+
+class ZcExporter:
+    """P_ZC exporter (same call interface as export.Exporter for the worker thread): ``on_layer_ack(layer, cs, ce, pre)`` with ``pre`` = {cfg: bytes} from TtnnReader.finalize
+    (cfg 1/3 bf16 latents of layers 2/8/14 and 20, cfg 2/4 row192 keys), the read ranges cut at ceil32(n); entries are kept up to the complete groups of n.
+    Emits v2 records: PAGE (fp8 page blocks, streamed), KEYCOL (bf16 slab columns), and at ``window(rings)``: HALO + RING of every layer at n. ``send(frame)`` as Exporter."""
+
+    LAT_CFG = {2: 1, 8: 1, 14: 1, 20: 3}
+    KEY_CFG = {2: 2, 8: 2, 14: 2, 20: 4}
+    RATIO = {2: 2, 8: 2, 14: 2, 20: 1}
+
+    def __init__(self, rid, n, ship_from, send, cols=8, ring_rows=128, pack_rec=None, pack_json=None, crc=True):
+        from . import frames as Fr
+
+        assert ship_from % PAGE_TOKENS == 0, f"ship_from {ship_from} must be page aligned"
+        self.rid, self.n, self.sf, self.send, self.cols, self.ring_rows, self.crc = rid, int(n), int(ship_from), send, int(cols), int(ring_rows), crc
+        self.F = Fr
+        self.pages = PageAssembler(self.sf)
+        self.seq = 0
+        self.total_frames = self.total_bytes = 0
+        self.counts = {"pages": 0, "keyrows": 0, "halo": 0, "ring": 0}
+        self.cap = self.n  # (the worker / tests read it)
+        self.send_s = 0.0
+        self.t_first = None
+
+    def _frame(self, body):
+        fr = self.F.pack_frame(self.F.T_REC, body, self.rid, self.crc)
+        import time as _t
+
+        t0 = _t.perf_counter()
+        self.send(fr)
+        self.send_s += _t.perf_counter() - t0
+        self.seq += 1
+        self.total_frames += 1
+        self.total_bytes += len(body) - SUB.size
+
+    def _emit_pages(self, got):
+        if got is None:
+            return
+        k0, blocks = got
+        for r in page_records(k0, blocks, self.seq):
+            self._frame(r)
+        self.counts["pages"] += blocks.shape[0]
+
+    def on_layer_ack(self, layer, cs, ce, pre=None):
+        if self.t_first is None:
+            import time as _t
+
+            self.t_first = _t.perf_counter()
+        if not pre or layer not in self.RATIO:
+            return
+        r = self.RATIO[layer]
+        e0 = cs // r
+        e_end = self.n // r  # complete groups only
+        lat = pre.get(self.LAT_CFG[layer])
+        if lat:
+            rows = np.frombuffer(bytes(lat), dtype=np.uint8).reshape(-1, 2 * HEAD)  # bf16 rows of 512
+            keep = max(0, min(rows.shape[0], e_end - e0))
+            fp8 = bf16_to_fp8_bytes(rows[:keep]).reshape(-1, HEAD)
+            self.pages.feed(layer, e0, fp8)
+            self._emit_pages(self.pages.pop())
+        keys = pre.get(self.KEY_CFG[layer])
+        if keys:
+            kr = np.frombuffer(bytes(keys), dtype=np.uint8).reshape(-1, 192)
+            keep = max(0, min(kr.shape[0], e_end - e0))
+            for c, (row0, arr) in enumerate(key_columns(kr[:keep], self.cols, e0)):
+                if arr.shape[0]:
+                    self._frame(rec(CFG_KEYCOL, layer, row0, arr.shape[0], 2 * KEY_DIM, self.seq, arr.tobytes(), rsv=c))
+                    self.counts["keyrows"] += arr.shape[0]
+
+    def window(self, rings):
+        """rings: {layer: [128, 512] bf16 tensor/array (ring_host(n) layout, slot p % 128)} of every window layer: HALO (bf16, position order) + RING (fp8, slot order) at n;
+        then the last partial page."""
+        self._emit_pages(self.pages.flush(self.n))
+        for L, ring in sorted(rings.items()):
+            bits = np.asarray(ring.contiguous().view(__import__("torch").int16).numpy() if hasattr(ring, "contiguous") else ring).reshape(WIN, HEAD).astype(np.int16)
+            h = halo_at(bits, self.n)
+            self._frame(rec(CFG_HALO, L, self.n, WIN, 2 * HEAD, self.seq, h.tobytes()))
+            slots = ring_slots(bits, self.n, self.ring_rows)
+            self._frame(rec(CFG_RING, L, self.n, self.ring_rows, HEAD, self.seq, bf16_to_fp8_bytes(slots).tobytes()))
+            self.counts["halo"] += 1
+            self.counts["ring"] += 1
+
+    def end_payload(self, timing=None):
+        return {"request_id": self.rid, "cap": self.n, "zc": 1, "zc_counts": dict(self.counts), "total_frames": self.total_frames, "total_bytes": self.total_bytes, "timing": timing or {}}
