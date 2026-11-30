@@ -68,21 +68,6 @@ bool quasar_native_binary_at_default() {
     return tuning.enabled && !tuning.any_knob_set();
 }
 
-// Per-core L1 that the native program's rings take at its default configuration, measured on the Quasar simulator
-// (8 and 16 KiB for the unary program). Keep in sync with the native factory's default ring depths.
-std::uint64_t quasar_native_trig_ring_bytes(DataType dtype) {
-    if (dtype == DataType::BFLOAT16) {
-        return 264 * 1024;
-    }
-    if (dtype == DataType::FLOAT32) {
-        return 144 * 1024;
-    }
-    TT_THROW("Unreachable");
-}
-
-// Headroom over the measured ring bytes, in case the native factory's default depths outgrow them.
-constexpr std::uint64_t quasar_native_trig_l1_headroom = 2;
-
 // On Quasar, a lone sin / cos / tan on a large DRAM-interleaved tensor of 32x32 tiles runs as add(x, -0.0) with the
 // op as a post activation. x + -0.0 == x for every x, NaN and -0.0 included, so the result matches the unary
 // program bit for bit. Returns nothing when the unary program should run.
@@ -119,9 +104,12 @@ std::optional<Tensor> quasar_native_trig(
     if (cores == 0 || (tiles + cores - 1) / cores < min_tiles_per_core || !quasar_native_binary_at_default()) {
         return std::nullopt;
     }
-    // Route only with the rings' L1 free, with headroom; otherwise the unary program runs.
-    if (ttnn::operations::core::usable_program_l1_capacity(input_tensor.device()) <
-        quasar_native_trig_l1_headroom * quasar_native_trig_ring_bytes(dtype)) {
+    // Route only with L1 free for the native program's rings, sized as its factory sizes them; otherwise the unary
+    // program runs.
+    namespace qbng = ttnn::operations::experimental::quasar::binary_ng;
+    const std::uint64_t ring_bytes =
+        qbng::native_tensor_scalar_ring_bytes(qbng::native_tuning(), qbng::BinaryOpType::ADD, dtype, tile);
+    if (ttnn::operations::core::usable_program_l1_capacity(input_tensor.device()) < ring_bytes) {
         return std::nullopt;
     }
     // The native program pads the output to tiles only; the unary program keeps the input's padded shape.

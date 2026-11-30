@@ -126,6 +126,30 @@ def test_routed_padded_shape_matches_unary(device):
     assert _same_bits(routed, torch.cat(halves, dim=0)), "cos on a padded shape: routed result differs from unary"
 
 
+@pytest.mark.parametrize("op, dtype", list(CUTOFF))
+def test_matmul_activation_matches_unary(device, op, dtype):
+    # matmul runs a trig activation after its program, through the unary op, so a large output routes as well.
+    torch.manual_seed(0)
+    a = (torch.rand(1, 1, 32, 64) * 2 - 1).to(dtype)
+    b = (torch.rand(1, 1, 64, 32 * CUTOFF[(op, dtype)] * _cores(device)) * 2 - 1).to(dtype)
+    ta, tb = _to_device(device, a), _to_device(device, b)
+    activation = ttnn.UnaryWithParam(getattr(ttnn.UnaryOpType, op.upper()))
+    out, ops = _device_ops(lambda: ttnn.matmul(ta, tb, activation=activation, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+    assert ops == {"MatmulDeviceOperation", "BinaryNgDeviceOperation"}, f"matmul with {op} {dtype} ran {ops}"
+
+    # The op on the matmul output in two halves, each below the cutoff, so each stays on the unary program.
+    product = ttnn.to_torch(ttnn.matmul(ta, tb, memory_config=ttnn.DRAM_MEMORY_CONFIG)).to(dtype)
+    width = product.shape[-1] // 2
+    halves = []
+    for i in range(2):
+        part, part_ops = _run(device, op, product[..., i * width : (i + 1) * width].contiguous())
+        assert part_ops == {"UnaryDeviceOperation"}, f"{op} {dtype} half ran {part_ops}"
+        halves.append(part)
+    assert _same_bits(
+        ttnn.to_torch(out).to(dtype), torch.cat(halves, dim=-1)
+    ), f"matmul with {op} {dtype}: routed activation differs from the unary program"
+
+
 def test_cutoff_rounds_tiles_per_core_up(device):
     # One tile past (cutoff - 1) tiles a core: the busiest core holds the cutoff, so the op routes.
     torch.manual_seed(0)

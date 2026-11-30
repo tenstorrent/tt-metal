@@ -195,6 +195,31 @@ uint32_t native_compute_threads(const NativeTuning& tuning);
 // and W <= C, else 1; ring depth is two batches per thread.
 NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves);
 
+namespace utils {
+// Whether the op runs the SFPU kernel at these input dtypes; a tensor-scalar op passes a's dtype twice.
+bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false);
+}  // namespace utils
+
+// The DST mode of a native program: 32-bit where an operand is Float32 or the op is a 32-bit integer op.
+bool native_dst_32bit(tt::DataFormat a, tt::DataFormat b, tt::DataFormat c);
+
+// The scalar operand's dtype in a tensor-scalar program: a's on the SFPU kernel, unless a is block float, else bf16.
+DataType native_scalar_dtype(bool is_sfpu, DataType a);
+
+// Entries of a program's rings at config. A ring filled or drained over the NoC holds entries_per_thread per thread on
+// its wider side: max(R, C) for an input, max(C, W) for the output. A VALUE operand's ring holds one per compute thread.
+struct NativeRingEntries {
+    uint32_t in = 0;
+    uint32_t out = 0;
+    uint32_t value = 0;
+};
+NativeRingEntries native_ring_entries(const NativeConfig& config);
+
+// L1 a core takes for the rings of a native tensor-scalar op whose input and output move over the NoC, at tuning: the
+// input, scalar and output rings the factory creates.
+uint64_t native_tensor_scalar_ring_bytes(
+    const NativeTuning& tuning, BinaryOpType op, DataType dtype, const tt::tt_metal::Tile& tile);
+
 // "8 (rule)" or "8 (TTNN_QSR_DM_BATCH)": a value the knob or the rule gave, with its source, for messages.
 std::string describe_native_value(const NativeKnob& knob, uint32_t value);
 
