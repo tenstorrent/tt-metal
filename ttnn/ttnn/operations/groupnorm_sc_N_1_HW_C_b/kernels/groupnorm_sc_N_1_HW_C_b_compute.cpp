@@ -275,6 +275,15 @@ constexpr uint32_t AM_MOM_A8_BCLR = 3;  // srcA += 8, srcB = 0  (end of faces 1 
 constexpr uint32_t AM_MOM_MUL = 4;      // srcA, srcB, Dst += 8
 constexpr uint32_t AM_MOM_MUL_PH = 5;   // srcA = srcB = Dst = 0, fidelity += 1
 
+#if defined(TRISC_MATH) && defined(ARCH_WORMHOLE)
+// Wormhole (Refinement 20): no ckernel::load_replay_buf (Blackhole wraps lltt::record to suspend instruction
+// gathering, which Wormhole does not have); record directly, as the WH LLK does.
+template <typename Callable>
+inline void load_replay_buf(uint32_t start, uint32_t len, Callable&& callable) {
+    lltt::record(start, len);
+    callable();
+}
+#endif
 #ifdef TRISC_MATH
 constexpr uint32_t MOM_PHASES =
     ckernel::math::is_high_fidelity(MATH_FIDELITY) ? ckernel::to_underlying(MATH_FIDELITY) : 1;
@@ -312,11 +321,24 @@ inline void moments_math_program() {
         TTI_ELWADD(p_elwise::CLR_NONE, 1, p_elwise::SRCB_BCAST_ROW, AM_MOM_A8_BCLR, MOM_S_ROW + 56);
     });
     // Q += x * D: outer = fidelity phases, inner = the tile's 8 row blocks; the very last multiply flips both banks.
+#if defined(ARCH_WORMHOLE)
+    // Wormhole (Refinement 20): an FPU instruction's AddrMod is a 2-bit slot index; slots 4..7 are reached only with
+    // ThreadConfig ADDR_MOD_SET_Base = 1 (tt-isa-documentation WormholeB0 RWCs.md, ApplyAddrMod). Blackhole encodes
+    // the 3-bit slot directly. So the multiplies encode AM_MOM_MUL / AM_MOM_MUL_PH relative to slot 4, and
+    // moments_math_tile runs this MOP with the base set.
+    ckernel_template tmp(
+        MOM_PHASES, 8, TT_OP_ELWMUL(p_elwise::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, AM_MOM_MUL - 4, MOM_Q_ROW));
+    tmp.set_last_inner_loop_instr(
+        TT_OP_ELWMUL(p_elwise::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, AM_MOM_MUL_PH - 4, MOM_Q_ROW));
+    tmp.set_last_outer_loop_instr(
+        TT_OP_ELWMUL(p_elwise::CLR_AB, 0, p_elwise::SRCB_NO_BCAST, AM_MOM_MUL_PH - 4, MOM_Q_ROW));
+#else
     ckernel_template tmp(
         MOM_PHASES, 8, TT_OP_ELWMUL(p_elwise::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, AM_MOM_MUL, MOM_Q_ROW));
     tmp.set_last_inner_loop_instr(
         TT_OP_ELWMUL(p_elwise::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, AM_MOM_MUL_PH, MOM_Q_ROW));
     tmp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_AB, 0, p_elwise::SRCB_NO_BCAST, AM_MOM_MUL_PH, MOM_Q_ROW));
+#endif
     tmp.program();
 }
 
@@ -341,7 +363,18 @@ inline void moments_math_tile() {
     TTI_MOVD2B(0, 52, AM_MOM_NONE, p_movd2b::MOV_4_ROWS, MOM_D_ROW + 52);
     TTI_MOVD2B(0, 56, AM_MOM_NONE, p_movd2b::MOV_4_ROWS, MOM_D_ROW + 56);
     TTI_MOVD2B(0, 60, AM_MOM_NONE, p_movd2b::MOV_4_ROWS, MOM_D_ROW + 60);
+#if defined(ARCH_WORMHOLE)
+    // Slots 4 / 5 for the multiplies (moments_math_program). The base is thread config: switch it only with the
+    // FPU drained, so no in-flight move / multiply applies the other bank's address mods (the WH SFPU start / done
+    // protocol, llk_math_eltwise_sfpu_common.h).
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+    math::set_addr_mod_base();
     ckernel_template::run();
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+    math::clear_addr_mod_base();
+#else
+    ckernel_template::run();
+#endif
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
 }
 #endif
@@ -487,8 +520,15 @@ NOINLINE_BLOCK_OP void moments_rows(
 constexpr ckernel::TensorShape P2_ROWB_SHAPE = ckernel::make_tensor_shape(1, 16, 1, 2);
 static constexpr uint32_t P2_UNP_B_ROW =
     TT_OP_UNPACR(SrcB, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+#if defined(ARCH_WORMHOLE)
+// Wormhole (Refinement 20): UNPACR_NOP is (block, NoOp); zero srcA, then publish it - the stock WH acc-to-dest ROW
+// unpack's pair (llk_unpack_A.h).
+static constexpr uint32_t P2_UNP_A_ZERO = TT_OP_UNPACR_NOP(SrcA, p_unpacr_nop::UNP_ZEROSRC);
+static constexpr uint32_t P2_UNP_A_DVALID = TT_OP_UNPACR_NOP(SrcA, p_unpacr_nop::UNP_SET_DVALID);
+#else
 static constexpr uint32_t P2_UNP_A_ZERO = TT_OP_UNPACR_NOP(
     SrcA, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+#endif
 // Seed unpack of DEST tiles 0..cnt-1 from b' tiles ww, ww+1, ... (wrapping from wrap_at back to reset_to):
 // _llk_unpack_A_'s context protocol around per-tile (Z = 4 * (ww % 64), (b' row, zero A) x 2). The ADC Z counter is
 // 8 bits, so Z = 4 * ww only reaches b' tile 63: the context's base address is b' tile 64 * (ww / 64), and a window
@@ -511,8 +551,14 @@ inline void p2_seed_unpack_window(uint32_t cnt, uint32_t ww, uint32_t wrap_at, u
             TT_SETADC(p_setadc::UNP_B, p_setadc::CH_0, p_setadc::SET_Z, (ww % Z_TILES) << 2);
             TTI_INSN(P2_UNP_B_ROW);
             TTI_INSN(P2_UNP_A_ZERO);
+#if defined(ARCH_WORMHOLE)
+            TTI_INSN(P2_UNP_A_DVALID);
+#endif
             TTI_INSN(P2_UNP_B_ROW);
             TTI_INSN(P2_UNP_A_ZERO);
+#if defined(ARCH_WORMHOLE)
+            TTI_INSN(P2_UNP_A_DVALID);
+#endif
             ww = ww + 1 == wrap_at ? reset_to : ww + 1;
         } while (--cnt > 0 && ww / Z_TILES == grp);
         t6_semaphore_get(semaphore::UNPACK_SYNC);
