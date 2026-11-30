@@ -8,6 +8,7 @@ set(UNIT_TESTS_TTNN_SMOKE_SOURCES
     sdpa/test_sliding_window_work_plan.cpp
     test_quasar_matmul_unified_subblock.cpp
     test_to_and_from_json.cpp
+    test_compute_throttle_utils.cpp
     test_sliding_window_infra.cpp
     test_async_runtime.cpp
     conv/test_conv2d.cpp
