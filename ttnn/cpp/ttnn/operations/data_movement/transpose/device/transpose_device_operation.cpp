@@ -55,6 +55,10 @@ TransposedShapes transposed_shapes(const Tensor& input_tensor, TransposeOpDim di
         case TransposeOpDim::WH:
             std::swap(output_shape[2], output_shape[3]);
             std::swap(output_padded_shape[2], output_padded_shape[3]);
+            if (input_tensor.layout() == Layout::ROW_MAJOR) {
+                // The kernels stride by logical rows, so the swapped-in column padding must not become row padding.
+                output_padded_shape[2] = output_shape[2];
+            }
             break;
         default: TT_THROW("Unsupported transpose dim"); break;
     }
