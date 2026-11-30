@@ -68,7 +68,9 @@ MODES = ("untraced", "traced")
 # process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
 # traced replay. Galaxy 4x4 subtorus has no CI leg: measured on a subtorus-cabled Galaxy. Galaxy 4x4 GLM-5.3
 # no-indexer long: re-centred once the sparse KV push ran on its TORUS_X fabric (the shared layer had gathered the
-# whole prefix). Galaxy 4x4 GLM-5.3 no-indexer warm traced and long: re-centred on CI (run 46357280204).
+# whole prefix). Galaxy 4x4 GLM-5.3 no-indexer warm traced and long: re-centred on CI (run 46357280204). Galaxy 4x4
+# GLM-5.3: re-centred on CI (run 46357280204); with the push on TORUS_X the full layer pushes its successor's prefix
+# beside its sparse SDPA (#64501).
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.88, 2.53, 6.34, 6.09),
@@ -77,7 +79,7 @@ _TARGETS_MS = {
     },
     "Galaxy 4x4": {
         "kimi_k3_1": (3.12, 2.92, 7.05, 6.80),
-        "glm_5_3": (2.85, 2.54, 6.69, 6.35),
+        "glm_5_3": (3.04, 2.73, 7.00, 6.69),
         "glm_5_3-no_indexer": (2.17, 2.02, 2.18, 2.05),
     },
     "Galaxy 4x4 subtorus": {
