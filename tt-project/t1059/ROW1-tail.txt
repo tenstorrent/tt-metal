@@ -49,7 +49,8 @@ https://github.com/ModelTC/LightX2V scripts/minimax_h3/README.md; no paper found
   ran: minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors at strength 1.0, 4 forwards, video shift 6, audio shift
   3, Euler, no CFG, 24 fps, 1344x768 (768p).
   differences: none in the settings the card names; 243 frames is 17*14+5. In the default arm the tree adds Sol-Attn
-  and LoFi ring matmuls for this model at 10 s: the dense-exact arm is the arm without them.
+  (2 dense forwards, then 2 Sol-Attn) and LoFi ring matmuls for this model at 10 s, with no low-res stage and no step
+  cache: the dense-exact arm is the arm without them.
 Vendor claims above are quoted from those pages (read 11-30); neither card claims a noise or flicker level.
 
 verdict / background / landing: nothing lands from this task (no_push): it is a look and a measurement.

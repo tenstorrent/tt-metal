@@ -4,7 +4,8 @@
 from the tree's own Turbo pipeline, no ltx-server: text jobs with sound, 10 s (243 frames) at 1344x768, the hedgehog
 slow-camera prompt (cases.json, case 4, wording s4), seeds 42 and 43.
 
-One process, one model load, warmup=False, yuv420, the traced bucketed path on serving's five-rung ladder. Labels
+One process, one model load, warmup=False, yuv420, the bucketed path on serving's five-rung ladder (not traced: the
+4x8 preset traces no denoise and no H3 code reads LTX_TRACED). Labels
 (T1059_LABEL = <model>-<part>; run1059.sh sets the math switches before the load):
   hf-default, lx-default   no attention, math, low-res, cache or sampler switch set: the tree's own defaults (arm
                            `default`, both seeds). Then, when time is left (an error there does not fail the job),

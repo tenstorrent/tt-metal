@@ -1,12 +1,13 @@
 ROW 1: HyperFlow 8 steps and LightX2V 4 steps straight from our ltx-rt tree (8f79ff9811f4), no ltx-server, no sulphur
 code, no 10Eros or Mystic weights. Hedgehog slow-camera case, seeds 42 and 43, 10 s, 1344x768.
-State at 14:15 PST 11-30: both HyperFlow cells are rendered and scored. LightX2V is not in yet: its first job (blx04
-job 719) is queued; its rows and the final answer are added when it is scored.
+State at 15:05 PST 11-30: final. Both models, both arms and both seeds are rendered and scored (blx04 jobs 710, 712,
+719 and 723, all clean; 14 clips with the bisect arms).
 Page with every clip playing on its own: index.html beside this file. Rule, written before any clip: RULE.txt.
 
-ANSWER SO FAR (HyperFlow only)
-HyperFlow from the tree does not read at our Mystic 8 dense level in any arm, and running it all dense with exact math
-does not make it read lower than the tree's defaults.
+ANSWER
+Neither model from the tree reads at our Mystic 8 dense level, in any arm. The fine noise is weaker in both, not
+absent: fur flicker sits about half-way between Chili's and our Mystic dense. All dense with exact math takes 5 to 9%
+off it on LightX2V and nothing on HyperFlow.
 
   cell                    seed 42 fur F / A   seed 43 fur F / A   by the rule (lossless export, fur F)
   hyperflow-default       1.90 / 4.11         2.85 / 5.47         seed 42 'absent' (at or below Chili's 2.13), seed 43
@@ -14,45 +15,84 @@ does not make it read lower than the tree's defaults.
   hyperflow-dense-exact   2.88 / 5.81         2.85 / 6.05         seed 42 'yes' by 0.005 over the 2.875 line, seed 43
                                                                   'weaker': seeds differ, the cell takes 'yes'; the AI
                                                                   look does not see it, so by the rule: 'unclear'
+  lightx2v-default        2.91 / 6.15         2.92 / 5.60         'yes' on both seeds, by 0.04 over the line; the AI
+                                                                  look does not see it, so by the rule: 'unclear'
+  lightx2v-dense-exact    2.65 / 5.53         2.77 / 5.74         'weaker' on both seeds; the AI look agrees
   references              Chili 2.13 / 3.27, our Mystic 8 dense 3.62 / 5.68; the line between them is 2.875
 
 - export: lossless for the rows above (the rule's export). The /v1 and crf 17 rows are in the tables below and never
-  decide a cell. At the /v1 export every clip reads 0.1 to 0.4 higher in fur F.
-- All eight HyperFlow clips (two cells and two bisect arms, two seeds): fur F 1.90 to 3.14, all under our Mystic dense
-  3.62; six of the eight are under the line, two are on it (2.88 and 3.14).
-- Flicker per unit of fine detail (fur F:A): 0.46 to 0.52 on every HyperFlow clip, against 0.65 for Chili and 0.64 for
-  our Mystic dense. HyperFlow's fur windows hold more fine detail than Chili's (A 4.1 to 6.2 against 3.27) and it
-  jumps less for its amount than in either reference.
-- tex_ratio T, whole frame: 0.10 to 0.27 on every HyperFlow clip, far under Chili's 0.447 and our Mystic dense 0.470
-  (the full 50-step H3 reads 0.138). Whole-frame F: 1.51 to 1.73, under Chili's 1.90 and our 2.26.
-- Arms: the default (2 low-res + 3 dense + 3 Sol-Attn forwards, served math) reads lowest on seed 42 (1.90) because
-  its window holds less fine detail (A 4.11 against 5.5 to 5.8); its F:A is the same as the other arms. All dense at
-  served math reads 2.66 and 2.74, all dense with exact math 2.88 and 2.85, Sol-Attn without the low-res stage 2.43 and
-  3.14. No arm order holds on both seeds: the spread between arms is as large as the spread between seeds.
+  decide a cell. Our Mystic 8 dense reference is a /v1 file, so /v1 is the like-for-like export against it: there the
+  four cells read 2.29 and 3.01 (hyperflow-default), 3.19 and 2.98 (hyperflow-dense-exact), 3.09 and 3.20
+  (lightx2v-default), 2.87 and 3.00 (lightx2v-dense-exact), against 3.62: 63 to 88% of our Mystic dense.
+- All 14 clips (four cells and three bisect arms, two seeds) at lossless: fur F 1.90 to 3.14, all under our Mystic
+  dense 3.62 and all but one over Chili's 2.13; nine are under the line, five on or over it (2.88 to 3.14).
+- Flicker per unit of fine detail (fur F:A): 0.46 to 0.54 on every clip, against 0.65 for Chili and 0.64 for our
+  Mystic dense. Both models draw more fine detail in the fur than Chili (A 4.1 to 6.2 against 3.27), about as much as
+  our Mystic dense (5.68), and it jumps less for its amount than in either reference.
+- tex_ratio T, whole frame: HyperFlow 0.10 to 0.27, LightX2V 0.17 to 0.27, far under Chili's 0.447 and our Mystic
+  dense 0.470 (the full 50-step H3 reads 0.138).
+- Whole frame F / A: HyperFlow 1.51 to 1.73 / 3.8 to 4.8, under Chili's 1.90 and our 2.26. LightX2V 1.99 to 2.02 /
+  5.1 to 5.2 on seed 42 and 2.43 to 2.47 / 6.5 to 6.6 on seed 43, the same in all three of its arms: over Chili's on
+  both seeds and over our Mystic dense's 2.26 on seed 43. LightX2V draws far more fine detail across the frame than
+  either reference (A 3.47 and 3.94); for its amount it jumps less (F:A 0.37 to 0.39 against 0.55 and 0.57). The rule
+  does not call a cell on the whole frame, and the stills cannot say whether that reads as flicker in playback.
+- Arms, HyperFlow: the default (2 low-res + 3 dense + 3 Sol-Attn forwards, served math) reads lowest on seed 42 (1.90)
+  because its window holds less fine detail (A 4.11 against 5.5 to 5.8); its F:A is the same as the other arms. All
+  dense at served math reads 2.66 and 2.74, all dense with exact math 2.88 and 2.85, Sol-Attn without the low-res
+  stage 2.43 and 3.14. No arm order holds on both seeds: the spread between arms is as large as between seeds.
+- Arms, LightX2V: the default (2 dense + 2 Sol-Attn forwards, LoFi ring matmuls, no low-res stage, no step cache)
+  reads 2.91 and 2.92, all dense at served math 2.68 and 2.93, all dense with exact math 2.65 and 2.77. Dense-exact is
+  under the default on both seeds and at all three exports, by 0.15 to 0.26 (5 to 9%). Which step lowers it differs
+  by seed: on seed 42 it is Sol-Attn to dense, with less fine detail in the window (A 6.15 to 5.78, F:A 0.47 to
+  0.46); on seed 43 it is exact math (F:A 0.54 to 0.48), and Sol-Attn to dense changes nothing.
 
-AI LOOK (an AI reading still sheets, not playback: sheets/hf-s42-fur.png, hf-s43-fur.png, hf-s42-edge.png, hf-s43-edge.png)
-- Fur: in every HyperFlow row the frame-to-frame differences are strand-shaped lines that follow the fur as it moves,
+AI LOOK (an AI reading still sheets, not playback: sheets/hf-s42-fur.png, hf-s43-fur.png, hf-s42-edge.png,
+hf-s43-edge.png, lx-s42-fur.png, lx-s43-fur.png, lx-s42-edge.png, lx-s43-edge.png)
+- HyperFlow fur: in every row the frame-to-frame differences are strand-shaped lines that follow the fur as it moves,
   on a flat grey ground. The fine speckle between the strands that fills the difference panels of our Mystic 8 dense
   row is not there in any HyperFlow arm. HyperFlow draws the fur with fewer, thicker, higher-contrast strands than
   Chili or Mystic. The arms look alike; exact + dense is not visibly cleaner than the default.
-- Shelf edge: the exact + dense rows have the flattest difference panels on both seeds. The served-math Sol rows show
-  faint patches at the edge in a few frames; the default seed 43 row shows small patches on the wire shelf. The
-  default seed 42 window sits on a railing whose bars move with the camera: its strong differences are motion.
-- The look says 'not seen' for HyperFlow in both cells. It agrees with the line for hyperflow-default and disagrees
-  with it for hyperflow-dense-exact (on the line by 0.005), which the rule then marks 'unclear'.
+- HyperFlow shelf edge: the exact + dense rows have the flattest difference panels on both seeds. The served-math Sol
+  rows show faint patches at the edge in a few frames; the default seed 43 row shows small patches on the wire shelf.
+  The default seed 42 window sits on a railing whose bars move with the camera: its strong differences are motion.
+- LightX2V fur: all three rows show sparse, sharp strand lines on a flat grey ground in the difference panels, as
+  HyperFlow does. The Mystic row's speckle is not there. On seed 43 a faint even grain lies on the flat parts of the
+  panels in all three arms, far weaker than Mystic's. LightX2V draws smoother fur with fewer, brighter strands than
+  Chili or Mystic. The three arms look alike; the default is not visibly noisier than exact + dense.
+- LightX2V shelf edge: the difference panels are near flat with a faint even grain. The default and the served-math
+  dense rows show soft patches in two to four frames, on seed 43 with faint horizontal streaks on the shelf posts.
+  The exact + dense rows are the flattest, but on seed 42 that arm's window sits on another part of its scene. The
+  blocky patches of the Mystic row are in no LightX2V row (the Mystic clip is a /v1 file, so part of those is its
+  encode; the LightX2V rows are lossless).
+- The look says 'not seen at Mystic's level' in all four cells. It agrees with the line for hyperflow-default and
+  lightx2v-dense-exact, and disagrees with it for hyperflow-dense-exact (on the line by 0.005) and lightx2v-default
+  (over it by 0.04), which the rule then marks 'unclear'.
 
-WHICH WAY IT POINTS (so far; LightX2V and the tt-metal main row of task #1060 are still to come)
-- By the letter, the HyperFlow pair fits none of the three lines fixed in RULE.txt: default 'weaker (seeds differ)',
-  dense-exact 'yes (seeds differ)' on a 0.005 margin.
-- What the numbers do support: HyperFlow from this tree is steadier in its fine detail than both references on F:A
-  and T, in every arm, and exact math with all-dense attention changes nothing. So our optimizations (Sol attention,
-  low-res steps, fast math) are not what puts the fine noise into a clip, and the tree does not put it into HyperFlow.
-  That points at the 10Eros-Max recipe (its weights, shift and steps), not at the tree's shared parts.
-- The user's eye on the playing clips is the check of this: the measures separate Chili from our Mystic dense by 5%
-  in T and by fur F only.
+WHICH WAY IT POINTS
+- By the letter of the three lines fixed in RULE.txt: HyperFlow fits none (default 'weaker', dense-exact 'yes' on a
+  0.005 margin). LightX2V fits the second (default 'yes', dense-exact 'weaker': our optimizations), on a 0.04 margin
+  and with the default cell marked 'unclear' by the look.
+- What the numbers support:
+  1. Base HyperFlow is not where the user's noise comes from, and not every model from this tree has it at Mystic's
+     level: no clip of either model reaches our Mystic dense at either export, and the stills show none of its
+     speckle. The larger part points at the 10Eros-Max recipe (its weights, shift and steps, and the serving settings
+     around it).
+  2. Our optimizations (Sol attention, low-res steps, fast math) are a small part at most: all dense with exact math
+     takes 0.15 to 0.26 off LightX2V's fur F and nothing off HyperFlow's, against 1.49 between Chili and our Mystic
+     dense. Our Mystic 8 exact + dense clip reads 3.70 against 3.62 for served-math dense: it does not remove it there
+     either.
+  3. Not settled by this row: both models still read over Chili (fur F 2.65 to 2.92 at lossless in seven of the
+     eight cell clips, against 2.13), and LightX2V's whole frame reads over it too. That can be the models (they draw
+     more fine detail than Chili) or something the tree adds to every model (VAE decode, sampler, export). The
+     tt-metal main row of task #1060, from the same start noise, says which.
+- The user's eye on the playing clips is the check of all this: the measures separate Chili from our Mystic dense by
+  5% in T and by fur F only.
 
 LIMITS
 - One case, two seeds. Each model draws its own scene, so each clip has its own windows (placed on its frame-100
   still before its numbers were read, not moved after). Fur F also grows with how fast the camera and the animal
-  move in a clip. The seed 43 exact + dense fur window has a paw in one corner.
+  move in a clip. The HyperFlow seed 43 exact + dense fur window has a paw in one corner; the top of each LightX2V
+  fur window is in shadow.
+- The line of the rule was fixed for lossless against a Mystic reference that is a /v1 file; our own clips read 0.1
+  to 0.4 higher in fur F at /v1 than at lossless, so the lossless rows flatter our clips by that much against it.
 - No table of ours is like for like with Chili's file (its own crf 17 + grain encode).

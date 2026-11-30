@@ -60,3 +60,17 @@ Next steps:
      RULE.txt; `python -I row1059.py`; check the page; `ttp obligation receipt o278`.
   7. Fix the stale "traced" comments in run1059.sh line 13 and drive_t1059.py line 7 (temp file + rename, chain ended).
   8. tp-commit, `tp-commit --check`, result.json (cells, no_push, message with the table).
+
+## State at 15:10 PST 11-30: finished
+- All four jobs clean (blx04 710, 712, 719, 723; no more device jobs: the cap of 4 is used). All 14 clips scored at
+  three exports (meas/table.json); four cells and the LightX2V bisect arm noted; obligation o278 receipt recorded.
+- By the rule (fur F, lossless): hyperflow-default 'weaker, seeds differ' (1.90, 2.85); hyperflow-dense-exact
+  'unclear' (2.88 on the line, 2.85; the AI look does not see it); lightx2v-default 'unclear' (2.91, 2.92: 'yes' by
+  0.04, the AI look does not see it); lightx2v-dense-exact 'weaker' (2.65, 2.77). References: Chili 2.13, our Mystic 8
+  dense 3.62, line 2.875. No clip reaches Mystic's level at either export; dense + exact takes 5 to 9% off LightX2V's
+  fur F and nothing off HyperFlow's.
+- Final ROW1.txt (= ROW1-head.txt + tables + ROW1-tail.txt), index.html (14 videos), sheets, clips, stills, measures:
+  /home/smarton/fasth3/private/fine-noise/row1-ltx-rt/. Rebuild: `python_env/bin/python -I tt-project/t1059/row1059.py`.
+- The stale "traced" comments in run1059.sh and drive_t1059.py are corrected (the bucketed denoise is not traced).
+- Nothing lands on ltx-rt (no_push). Open question left for the tt-metal main row (task #1060): both models still read
+  over Chili; main from the same start noise says whether that is the models or the tree.

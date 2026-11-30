@@ -10,7 +10,8 @@
 # exact: MINIMAX_H3_AGMM_MODE=accurate, the QKV, FF-up and SDPA matmuls at hifi4, the VAE decoder matmuls at HiFi4
 # and MINIMAX_H3_STEP_CACHE=0, set here before the load; dense attention (H3_SOL_DENSE_JOB=1) and
 # MINIMAX_H3_LOWRES_STEPS=0 are set by the driver per request. No refine in any label.
-# Both: the traced bucketed denoise serving runs (LTX_TRACED=1, MINIMAX_H3_DYNAMIC_LENGTH=0, the driver's ladder).
+# Both: the bucketed denoise serving runs (MINIMAX_H3_DYNAMIC_LENGTH=0, the driver's ladder). It is not traced: the
+# 4x8 preset traces none (set-up record: trace_denoise false) and no H3 code in this tree reads LTX_TRACED=1.
 # Python: this task's own snapshot of <commit> (/home/smarton/fasth3/data/t1059/tree-<sha12>); binaries: #889's
 # built tree, whose ttnn and tt_metal equal that commit. Converted weights: this task's own cache folder (its two
 # transformer leaves link to sulphur's cache, read only). Kernel cache: this task's own copy of task 1030's.
