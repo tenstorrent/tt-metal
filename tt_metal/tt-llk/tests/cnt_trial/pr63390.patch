@@ -1,0 +1,1783 @@
+diff --git a/tt_metal/tt-llk/tests/helpers/include/sfpu_operations.h b/tt_metal/tt-llk/tests/helpers/include/sfpu_operations.h
+index d2aef48a9138..d90b1d29f96e 100644
+--- a/tt_metal/tt-llk/tests/helpers/include/sfpu_operations.h
++++ b/tt_metal/tt-llk/tests/helpers/include/sfpu_operations.h
+@@ -720,7 +720,7 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
+         // Comparison-to-zero ops pair the generic per-op init with the matching metal
+         // *_init from llk_sfpu/ckernel_sfpu_comp.h, mirroring production SFPU_UNARY_INIT
+         // (eqz_tile_init -> equal_zero_init, etc.). All six of those *_init are byte-identical
+-        // (program ADDR_MOD_6 + reset the dest RWC counter), so one representative init covers
++        // (reset the dest RWC counter), so one representative init covers
+         // the whole group; OPERATION is still forwarded so the per-op init tag stays correct.
+         llk_math_eltwise_unary_sfpu_init<OPERATION>(sfpu::equal_zero_init);
+     }
+@@ -1730,7 +1730,8 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
+         BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL || BINOP == BinaryOp::DIV || BINOP == BinaryOp::RSUB ||
+         BINOP == BinaryOp::XLOGY)
+     {
+-        // BinaryOps without a dedicated SfpuType use the baseline binary addrmod setup.
++        // BinaryOps without a dedicated SfpuType use the baseline binary init
++        // (config reg + counter reset).
+         SFPU_BINARY_INIT_FN(add1, sfpu_binary_init, (APPROXIMATION_MODE, BINOP));
+     }
+     else if constexpr (BINOP == BinaryOp::POW)
+@@ -1756,11 +1757,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
+     }
+     else if constexpr (BINOP == BinaryOp::MAX)
+     {
+-        // binary_max_min uses SFPLOADMACRO templates programmed by its init.
+-        // The SfpuType must be max/min (not a generic placeholder): the LLK init
+-        // selects a max/min-specific address-mod setup (ADDR_MOD_6 with dest incr=2)
+-        // that the kernel's load/swap/store sequence depends on. Using add1 skips
+-        // that setup and leaves the output tile holding in0. Mirrors binary_max_tile_init.
++        // binary_max_min uses SFPLOADMACRO templates programmed by its init. Mirrors binary_max_tile_init.
+         SFPU_BINARY_INIT_FN(max, binary_max_min_init, (true /* IS_MAX */));
+     }
+     else if constexpr (BINOP == BinaryOp::MIN)
+@@ -1777,8 +1774,8 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
+     {
+         // logaddexp's log1p reads its polynomial coefficients from the program
+         // constant registers; the coefficient set differs by destination precision,
+-        // so the init is templated on DST_ACCUM_MODE. Baseline (add1) addrmod setup,
+-        // like fmod/remainder. Mirrors logaddexp_binary_tile_init().
++        // so the init is templated on DST_ACCUM_MODE. Baseline (add1) init, like
++        // fmod/remainder. Mirrors logaddexp_binary_tile_init().
+         SFPU_BINARY_INIT_FN(add1, sfpu::calculate_sfpu_logaddexp_init, (DST_ACCUM_MODE));
+     }
+     else if constexpr (BINOP == BinaryOp::LOGADDEXP2)
+@@ -1831,7 +1828,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
+     }
+     else if constexpr (BINOP == BinaryOp::ATAN2)
+     {
+-        // atan2 has no dedicated SfpuType, so use the baseline add1 addrmod. Its init
++        // atan2 has no dedicated SfpuType, so use the baseline add1 init. Its init
+         // just loads the reciprocal polynomial; the is_fp32_dest_acc_en variant selects
+         // the fp32 vs bf16 reciprocal (matching the minimax branch in the kernel), so it
+         // must match DST_ACCUM_MODE used by the paired call_binary_sfpu_operation().
+@@ -1839,12 +1836,11 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
+     }
+     else if constexpr (BINOP == BinaryOp::MUL_INT32)
+     {
+-        // mul_int32 is on the LLK init's ADDR_MOD_6 dest+=2 allow-list, so drive its
+-        // addrmod through SfpuType::mul_int32; the init loads the 11-bit chunk masks
++        // The init loads the 11-bit chunk masks
+         // and the 2**23 fp32-to-int bias constants into vConst registers.
+         SFPU_BINARY_INIT_FN(mul_int32, sfpu::mul_int32_init, (APPROXIMATION_MODE));
+     }
+-    // Integer relational eq/ne: no extra init function, just the eq_int/ne_int addrmod.
++    // Integer relational eq/ne: no extra init function.
+     else if constexpr (BINOP == BinaryOp::EQ_INT)
+     {
+         SFPU_BINARY_INIT(eq_int);
+@@ -1854,7 +1850,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
+         SFPU_BINARY_INIT(ne_int);
+     }
+     // Integer max/min: binary_max_min_int32_init programs the SFPLOADMACRO templates
+-    // and is keyed on the matching {max,min}_{int32,uint32} SfpuType addrmod allow-list.
++    // keyed on the matching {max,min}_{int32,uint32} SfpuType.
+     else if constexpr (BINOP == BinaryOp::MAX_INT32)
+     {
+         SFPU_BINARY_INIT_FN(max_int32, binary_max_min_int32_init, (true /* IS_MAX */, false /* IS_UNSIGNED */));
+@@ -1938,12 +1934,12 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
+     }
+     else if constexpr (BINOP == BinaryOp::COPY_DEST)
+     {
+-        // copy_dest_value_init is empty. The baseline addrmod setup is enough.
++        // copy_dest_value_init is empty. The baseline init is enough.
+         SFPU_BINARY_INIT(add1);
+     }
+     else if constexpr (BINOP == BinaryOp::LOGSIGMOID)
+     {
+-        // logsigmoid_tile_init: baseline addrmod setup plus logsigmoid_init, which loads the
++        // logsigmoid_tile_init: baseline init plus logsigmoid_init, which loads the
+         // polynomial coefficients the Wormhole kernel keeps in vConstFloatPrgm0..2.
+         SFPU_BINARY_INIT_FN(add1, logsigmoid_init, (APPROXIMATION_MODE));
+     }
+@@ -1955,9 +1951,9 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
+ #endif
+     else
+     {
+-        // BinaryOps without a dedicated SfpuType use the baseline binary addrmod setup.
++        // BinaryOps without a dedicated SfpuType use the baseline binary init.
+         // BITWISE_AND/OR/XOR, RSUB_INT32 and MASK(_POSINF) land here: those kernels need
+-        // no per-op init beyond the standard binary addrmod configuration.
++        // no per-op init beyond the standard config-reg + counter reset.
+         SFPU_BINARY_INIT(add1);
+     }
+ }
+@@ -2431,7 +2427,7 @@ void call_binary_sfpu_operation(
+     {
+         // logsigmoid(x) = -softplus(-x), with x = in0 and exp(-x) = in1 (the compute
+         // kernel is expected to supply exp(-x) as the second operand; the test bakes
+-        // it into the paired stimuli). Init: baseline add1 addrmod + logsigmoid_init.
++        // it into the paired stimuli). Init: baseline add1 init + logsigmoid_init.
+         SFPU_BINARY_CALL(
+             DST_SYNC_MODE,
+             DST_ACCUM_MODE,
+@@ -2669,7 +2665,7 @@ void call_ternary_sfpu_operation_init()
+     }
+     else if constexpr (OPERATION == SfpuType::addcmul)
+     {
+-        // addcmul has no per-op init beyond the shared addrmod setup.
++        // addcmul has no per-op init beyond the shared init.
+         SFPU_TERNARY_INIT(addcmul);
+     }
+     else if constexpr (OPERATION == SfpuType::addcdiv)
+diff --git a/tt_metal/tt-llk/tests/python_tests/test_sdpa_weighted_reduce.py b/tt_metal/tt-llk/tests/python_tests/test_sdpa_weighted_reduce.py
+index 4de44934591f..d030dc2bdca5 100644
+--- a/tt_metal/tt-llk/tests/python_tests/test_sdpa_weighted_reduce.py
++++ b/tt_metal/tt-llk/tests/python_tests/test_sdpa_weighted_reduce.py
+@@ -31,9 +31,9 @@ pack relies on, so its C++ driver runs the header's MATH core verbatim (the two
+ then does a standard full-tile _llk_pack_ (see sources/sdpa_weighted_reduce_test.cpp). Under that
+ path only ONE lane group is provably defined:
+ 
+-  - MVMUL #1 (ADDR_MOD_6) writes the reduced row into DEST row 0, cols 0..15 == logical row 0,
++  - MVMUL #1 (ADDR_MOD_5) writes the reduced row into DEST row 0, cols 0..15 == logical row 0,
+     cols 0..15 (Dest face0 row 0).
+-  - ADDR_MOD_6 then advances DEST by 8 rows, so MVMUL #2 (qk face1) writes DEST row 8 -- still
++  - ADDR_MOD_5 then advances DEST by 8 rows, so MVMUL #2 (qk face1) writes DEST row 8 -- still
+     inside face0, NOT the physical face1 (DEST rows 16..31) that carries logical row 0 cols
+     16..31. The header's real pack reaches that data with a custom face-stepping addrmod; a plain
+     full-tile pack does not, and that Dest<->face mapping is Blackhole hardware detail we cannot
+diff --git a/tt_metal/tt-llk/tests/python_tests/test_sfpu_rand_stale_addrmod.py b/tt_metal/tt-llk/tests/python_tests/test_sfpu_rand_stale_addrmod.py
+index 00a88c8edfa8..4624a16c973e 100644
+--- a/tt_metal/tt-llk/tests/python_tests/test_sfpu_rand_stale_addrmod.py
++++ b/tt_metal/tt-llk/tests/python_tests/test_sfpu_rand_stale_addrmod.py
+@@ -1,9 +1,11 @@
+ # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+ # SPDX-License-Identifier: Apache-2.0
+ 
+-"""Regression test: rand stores the whole tile even when another op's init (topk) last programmed
+-the dest address-mode slot it stores under; with a 16-bit Dest only the top half of each face's rows
+-carry draws (32-bit stores over a 16-bit Dest), so the checks cover those rows."""
++"""Regression test: rand stores the whole tile even when a preceding op's execute (square) last
++owned the dest address-mode slot it stores under; square restores the slot's dest += 2 invariant at
++exit, so the draws land on every row only if that restore held -- a stale stride leaves rows holding
++the squared sentinel, outside the draw interval. With a 16-bit Dest only the top half of each face's
++rows carry draws (32-bit stores over a 16-bit Dest), so the checks cover those rows."""
+ 
+ import struct
+ 
+@@ -45,6 +47,7 @@ PRNG_SEED = 7919
+ DRAW_LOW = struct.unpack("<f", struct.pack("<I", RAND_FROM_BITS))[0]
+ DRAW_HIGH = DRAW_LOW + struct.unpack("<f", struct.pack("<I", RAND_SCALE_BITS))[0]
+ SENTINEL = 2.0  # exact in every format; outside the draw interval
++SQUARED_SENTINEL = 4.0  # what the square polluter leaves; outside the draw interval
+ assert not (
+     DRAW_LOW <= SENTINEL <= DRAW_HIGH
+ ), "the sentinel must lie outside the draw interval"
+@@ -119,13 +122,12 @@ def test_sfpu_rand_stale_addrmod(formats, dest_acc):
+     draw_elements = draw_rows.nonzero().flatten()
+     draws = tile[draw_rows]
+ 
+-    sentinel_count = int((draws == SENTINEL).sum().item())
+-    survivors = draw_elements[
+-        (draws == SENTINEL).nonzero().flatten()[:SURVIVORS_SHOWN]
+-    ].tolist()
+-    assert sentinel_count == 0, (
+-        f"{sentinel_count} of {draws.numel()} draw elements still hold the sentinel after rand: rand "
+-        f"stored under the address mode the topk init left (first survivors at elements {survivors})"
++    missed = (draws == SENTINEL) | (draws == SQUARED_SENTINEL)
++    missed_count = int(missed.sum().item())
++    survivors = draw_elements[missed.nonzero().flatten()[:SURVIVORS_SHOWN]].tolist()
++    assert missed_count == 0, (
++        f"{missed_count} of {draws.numel()} draw elements still hold the (squared) sentinel after rand: "
++        f"rand stored under the address mode the square execute left (first survivors at elements {survivors})"
+     )
+     in_range = (draws >= DRAW_LOW) & (draws <= DRAW_HIGH)  # False for NaN as well
+     out_of_range = draws[~in_range]
+diff --git a/tt_metal/tt-llk/tests/sources/experimental_reconfig_escape_test.cpp b/tt_metal/tt-llk/tests/sources/experimental_reconfig_escape_test.cpp
+index 5fa74ec57a8a..44cb7ea9dbfd 100644
+--- a/tt_metal/tt-llk/tests/sources/experimental_reconfig_escape_test.cpp
++++ b/tt_metal/tt-llk/tests/sources/experimental_reconfig_escape_test.cpp
+@@ -30,9 +30,9 @@
+ //
+ // POLLUTER selects which experimental op X is:
+ //   0 = matmul_custom_no_mop     (MATH: at THROTTLE_LEVEL 0 clobbers ADDR_MODs — BH full-tile path
+-//                                 writes 0/1/2/4/5, WH writes 0..5; ADDR_MOD_6 is programmed only at
+-//                                 nonzero throttling — and loads a replay image; empty uninit)
+-//   1 = reduce_block_max_row     (MATH: clobbers ADDR_MOD_1/2/3/6 + programs a MOP template; empty uninit.
++//                                 writes 0/1/2/4/5, WH writes 0..5; ADDR_MOD_6 is set and restored
++//                                 in the execute only at nonzero throttling — and loads a replay image; empty uninit)
++//   1 = reduce_block_max_row     (MATH: clobbers ADDR_MOD_1/2/3 + programs a MOP template (the execute restores ADDR_MOD_6 to its invariant); empty uninit.
+ //                                 UNPACK: RMWs Haloize_mode, and under fp32 DEST also
+ //                                 ALU_ACC_CTRL_Zero_Flag_disabled_src + ALU_FORMAT_SPEC SrcA, none restored
+ //                                 by its uninit — armed only when the sweep runs dest_acc=Yes.)
+@@ -190,7 +190,7 @@ static inline void math_experimental_(RUNTIME_PARAMETERS params, [[maybe_unused]
+     {
+         // matmul_custom_no_mop: this THROTTLE_LEVEL 0 full-tile init clobbers ADDR_MODs (BH writes
+         // 0/1/2/4/5 — no ADDR_MOD_3 in the full-tile custom path; WH writes 0..5) and records the
+-        // replay image; empty uninit. ADDR_MOD_6 is only programmed at nonzero throttling.
++        // replay image; empty uninit. ADDR_MOD_6 is only set (and restored) in the execute at nonzero throttling.
+         _llk_math_matmul_init_no_mop_<MATH_FIDELITY, 0 /* THROTTLE_LEVEL */>(
+             TILE_R_DIM /* in0_tile_r_dim */,
+             TILE_C_DIM /* in0_tile_c_dim */,
+@@ -207,7 +207,8 @@ static inline void math_experimental_(RUNTIME_PARAMETERS params, [[maybe_unused]
+     }
+     else if constexpr (POLLUTER == 1)
+     {
+-        // reduce_block_max_row: init sets ADDR_MOD_1/2/3/6 + a MOP template; empty uninit.
++        // reduce_block_max_row: init sets ADDR_MOD_1/2/3 + a MOP template; the execute sets
++        // and restores ADDR_MOD_6; empty uninit.
+         _llk_math_reduce_block_max_row_init_<1 /* block_ct_dim */, is_fp32_dest_acc_en>(tensor_shape);
+         _llk_math_wait_for_dest_available_<DST_SYNC>();
+         _llk_math_reduce_block_max_row_<1 /* block_ct_dim */, is_fp32_dest_acc_en>(0 /* dst_index */, tensor_shape);
+diff --git a/tt_metal/tt-llk/tests/sources/reduce_block_max_test.cpp b/tt_metal/tt-llk/tests/sources/reduce_block_max_test.cpp
+index 33168797e807..e9822caa6b36 100644
+--- a/tt_metal/tt-llk/tests/sources/reduce_block_max_test.cpp
++++ b/tt_metal/tt-llk/tests/sources/reduce_block_max_test.cpp
+@@ -183,10 +183,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
+ //   0 = none.
+ //   1 = eltwise binary (ELWADD) init: reprograms ALL of ADDR_MOD_0..3 + the MOP — the
+ //       full escape that reinit_short (reprogram MOP + reconfigure all addrmods) restores.
+-//   2 = scramble ONLY ADDR_MOD_1/2/6, preserving ADDR_MOD_3 + the MOP — the narrow escape
+-//       reinit_minimal expects (it restores 1/2/6 and relies on 3 + MOP being intact, as
++//   2 = scramble ONLY ADDR_MOD_1/2, preserving ADDR_MOD_3 + the MOP — the narrow escape
++//       reinit_minimal expects (it restores 1/2 and relies on 3 + MOP being intact, as
+ //       the real SDPA predecessors matmul / sub_exp / copy_tile_custom leave them).
+-//   3 = scramble ADDR_MOD_1/2/3/6 (every addrmod the reduce consumes), but preserve the MOP
++//   3 = scramble ADDR_MOD_1/2/3 (every addrmod the reduce consumes), but preserve the MOP
+ //       and the replay buffer, which is the escape the addrmod-only reinit (mode 3) expects.
+ //       Unlike clobber 2 this also destroys ADDR_MOD_3.
+ static inline void clobber_reduce_config([[maybe_unused]] const ckernel::TensorShape& tensor_shape)
+@@ -206,12 +206,11 @@ static inline void clobber_reduce_config([[maybe_unused]] const ckernel::TensorS
+     }
+     else if constexpr (CLOBBER_OP == 2)
+     {
+-        // Overwrite ADDR_MOD_1/2/6; leave ADDR_MOD_3 and the reduce MOP intact, matching
+-        // reinit_minimal's contract. reinit_minimal must then restore 1/2/6 for the reduce
++        // Overwrite ADDR_MOD_1/2; leave ADDR_MOD_3 and the reduce MOP intact, matching
++        // reinit_minimal's contract. reinit_minimal must then restore 1/2 for the reduce
+         // to produce the correct row-max.
+         zeroed.set(ckernel::ADDR_MOD_1);
+         zeroed.set(ckernel::ADDR_MOD_2);
+-        zeroed.set(ckernel::ADDR_MOD_6);
+     }
+     else if constexpr (CLOBBER_OP == 3)
+     {
+@@ -219,7 +218,6 @@ static inline void clobber_reduce_config([[maybe_unused]] const ckernel::TensorS
+         zeroed.set(ckernel::ADDR_MOD_1);
+         zeroed.set(ckernel::ADDR_MOD_2);
+         zeroed.set(ckernel::ADDR_MOD_3);
+-        zeroed.set(ckernel::ADDR_MOD_6);
+     }
+ }
+ 
+diff --git a/tt_metal/tt-llk/tests/sources/sdpa_weighted_reduce_test.cpp b/tt_metal/tt-llk/tests/sources/sdpa_weighted_reduce_test.cpp
+index c00a0faab68a..beae61c2b0ad 100644
+--- a/tt_metal/tt-llk/tests/sources/sdpa_weighted_reduce_test.cpp
++++ b/tt_metal/tt-llk/tests/sources/sdpa_weighted_reduce_test.cpp
+@@ -19,7 +19,7 @@
+ //     Rows 1..7 are zero, so only Dst row 0 is populated.
+ //   - SrcA holds qk: face0 = qk[0:8, 0:16] (SrcA rows 0..15), face1 = qk[0:8, 16:32]
+ //     (SrcA rows 16..31).
+-//   - MVMUL #1 (ADDR_MOD_6): qk face0 -> Dst row 0 cols 0..15 (out[0:16]); then SrcA += 16
++//   - MVMUL #1 (ADDR_MOD_5): qk face0 -> Dst row 0 cols 0..15 (out[0:16]); then SrcA += 16
+ //     rows (-> face1), Dst += 8 rows.
+ //   - MVMUL #2 (ADDR_MOD_3, CLR_AB): qk face1 -> Dst row 16 cols 0..15 (out[16:32]).
+ //   So DEST logical row 0 == out[0:32]. Only logical row 0 is meaningful; the rest of the
+@@ -36,7 +36,7 @@
+ //     we feed WEIGHTS as buffer_A (-> SrcB) and QK as buffer_B (-> SrcA). This lands the same
+ //     SrcA=qk / SrcB=weights operands the two MVMULs consume.
+ //   - MATH: the header's weighted_reduce_math_impl call-for-call -- weighted_reduce_addrmod_init
+-//     (ADDR_MOD_6 = SrcA+16 / Dst+8; ADDR_MOD_3 set here too so the test is self-contained,
++//     (ADDR_MOD_5 = SrcA+16 / Dst+8; ADDR_MOD_3 set here too so the test is self-contained,
+ //     standing in for sdpa_custom_mm_init), then reset_counters, TT_SETC16 DEST target, and the
+ //     two TTI_MVMUL. This is the numeric heart of the op, byte-for-byte.
+ //   - PACK: standard _llk_pack_ of DEST tile 0. The header's raw two-PACR path only differs in
+@@ -56,9 +56,9 @@
+ // ----------------------------------------------------------------------
+ // This test runs the header's MATH core verbatim but packs with a standard full-tile _llk_pack_
+ // instead of the header's raw two-PACR face-stepping pack. Under that path:
+-//   - MVMUL #1 (ADDR_MOD_6) writes the reduced row into DEST row 0, cols 0..15 == logical row 0
++//   - MVMUL #1 (ADDR_MOD_5) writes the reduced row into DEST row 0, cols 0..15 == logical row 0
+ //     cols 0..15 (Dest face0 row 0).
+-//   - ADDR_MOD_6 then advances DEST by 8 rows (dest.incr = 8), so MVMUL #2 (qk face1) writes DEST
++//   - ADDR_MOD_5 then advances DEST by 8 rows (dest.incr = 8), so MVMUL #2 (qk face1) writes DEST
+ //     row 8 -- still inside face0, NOT physical face1 (DEST rows 16..31), which is where logical
+ //     row 0 cols 16..31 lives. The header's real pack reaches that face1 data via a custom
+ //     face-stepping addrmod; a plain full-tile pack does not, and that Dest<->face mapping is BH
+@@ -168,7 +168,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
+ #include "llk_math_common.h"
+ 
+ // Replicates ckernel::weighted_reduce_addrmod_init() (MATH side) from
+-// api/compute/experimental/sdpa_weighted_reduce.h: after MVMUL #1, ADDR_MOD_6 advances SrcA by
++// api/compute/experimental/sdpa_weighted_reduce.h: after MVMUL #1, ADDR_MOD_5 advances SrcA by
+ // one 16-row face (-> qk face1) and DEST by 8 rows. In the real pipeline ADDR_MOD_3 is left by
+ // sdpa_custom_mm_init; here we program it too so MVMUL #2 is self-contained (SrcA/DEST hold on
+ // the CLR_AB close).
+@@ -179,7 +179,7 @@ inline void weighted_reduce_addrmod_init_math()
+         .srcb = {.incr = 0, .clr = 0, .cr = 0},
+         .dest = {.incr = 8, .clr = 0, .cr = 0},
+     }
+-        .set(ADDR_MOD_6);
++        .set(ADDR_MOD_5);
+     addr_mod_t {
+         .srca = {.incr = 0, .clr = 0, .cr = 0},
+         .srcb = {.incr = 0, .clr = 0, .cr = 0},
+@@ -194,8 +194,8 @@ inline void weighted_reduce_math_impl(const std::uint32_t dst_slot = 0)
+     constexpr std::uint32_t weighted_dest_slot_rows = 16;
+     math::reset_counters(p_setrwc::SET_ABD_F);
+     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, get_dest_buffer_base() + dst_slot * weighted_dest_slot_rows);
+-    // MVMUL #1: qk face0 -> Dst row 0 (out[0:16]); then advance SrcA+16, Dst+8 (ADDR_MOD_6).
+-    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_6, 0);
++    // MVMUL #1: qk face0 -> Dst row 0 (out[0:16]); then advance SrcA+16, Dst+8 (ADDR_MOD_5).
++    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0);
+     // MVMUL #2: qk face1 -> Dst row 16 (out[16:32]); clear SrcA/SrcB (ADDR_MOD_3).
+     TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+ }
+diff --git a/tt_metal/tt-llk/tests/sources/sfpu_rand_stale_addrmod_test.cpp b/tt_metal/tt-llk/tests/sources/sfpu_rand_stale_addrmod_test.cpp
+index f881a0d55c66..09c58135ddba 100644
+--- a/tt_metal/tt-llk/tests/sources/sfpu_rand_stale_addrmod_test.cpp
++++ b/tt_metal/tt-llk/tests/sources/sfpu_rand_stale_addrmod_test.cpp
+@@ -2,8 +2,11 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
+-// Regression test: rand must store the whole tile when another op's init (topk, slot 6 = dest incr 32)
+-// last programmed its dest address mode; seed once, sentinel into Dest, topk init, rand with no rand init.
++// Regression test: rand must store the whole tile when a preceding op's execute (square) last
++// owned the dest address-mode slot it stores under. Seed once, sentinel into Dest, then square:
++// its execute sets slot 6 to +4 per face call and restores the dest += 2 invariant at exit.
++// The draws land on every row only if that restore held; a stale stride would leave rows
++// holding the squared sentinel (outside the draw interval). No rand init follows the seed.
+ 
+ #include <cstdint>
+ 
+@@ -50,6 +53,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
+ #include "llk_math_eltwise_unary_sfpu.h"
+ #include "llk_math_eltwise_unary_sfpu_params.h"
+ #include "llk_sfpu/ckernel_sfpu_rand.h"
++#include "llk_sfpu/ckernel_sfpu_square.h"
+ 
+ using namespace ckernel;
+ 
+@@ -79,8 +83,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
+     _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DST_SYNC, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+         dst_index, formats.math, formats.math);
+ 
+-    // Another op's init between the seed and the draw: programs slot 6 to dest incr 32.
+-    _llk_math_eltwise_unary_sfpu_init_<SfpuType::topk_local_sort>();
++    // square's execute sets slot 6 to +4 and must restore dest += 2 on exit; the draw below fills every
++    // row only if it did. square_init loads the constants square's bf16 rounding reads.
++    _llk_math_eltwise_unary_sfpu_init_<SfpuType::square>();
++    ckernel::sfpu::square_init();
++    _llk_math_eltwise_unary_sfpu_params_(
++        ckernel::sfpu::calculate_square<APPROX_MODE, is_fp32_dest_acc_en, 32 /* ITERATIONS */>, dst_index, VECTOR_MODE);
+ 
+     // The draw. rand must overwrite the whole tile regardless of what slot 6 held.
+     _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::rand<APPROX_MODE>, dst_index, VECTOR_MODE, RAND_FROM_BITS, RAND_SCALE_BITS);
+diff --git a/tt_metal/tt-llk/tests/sources/top32_rm_test.cpp b/tt_metal/tt-llk/tests/sources/top32_rm_test.cpp
+index 8b38a7f2a5b6..9b7976949f9f 100644
+--- a/tt_metal/tt-llk/tests/sources/top32_rm_test.cpp
++++ b/tt_metal/tt-llk/tests/sources/top32_rm_test.cpp
+@@ -8,7 +8,7 @@
+ //   llk_lib/experimental/llk_unpack_A_top32_rm.h      _llk_unpack_A_top32_rm_init_ / _
+ //   llk_lib/experimental/llk_math_top32_rm.h          _llk_math_top32_rm_init_ / _
+ //   sfpu/experimental/ckernel_sfpu_deepseek_top32_rm.h
+-//       _top32_rm_init_ (and _top32_rm_configure_addrmod_ through it),
++//       _top32_rm_init_,
+ //       _bitonic_top32_phases_steps_, _bitonic_top32_merge_, _bitonic_top32_rebuild_
+ // Before this file every one of them was uncalled from tests/sources -- the only occurrence
+ // of _top32_rm_init_ in the test tree was inside a comment in sort_headers_coexist_test.cpp.
+@@ -675,10 +675,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
+                     _llk_math_wait_for_dest_available_<DST_SYNC>();
+                 }
+ 
+-                // _top32_rm_init_ programs this family's ADDR_MODs, MOP and REPLAY buffer. It cannot
+-                // coexist with _topk_xl_init_<K, fused>() in one kernel -- they overlap in all three
+-                // (measured on BH p100a: the math thread hangs) -- which is why nothing here touches
+-                // the topk_xl family.
++                // _top32_rm_init_ programs this family's ADDR_MODs (each execute sets and restores ADDR_MOD_6),
++                // MOP and REPLAY buffer. It cannot coexist with _topk_xl_init_<K, fused>() in one kernel -- they
++                // overlap in all three (measured on BH p100a: the math thread hangs) -- which is why nothing here
++                // touches the topk_xl family.
+                 if constexpr (PRE_SORTED_MODE)
+                 {
+                     // Chunk 0 seeds the running top32. The transpose init is re-run before every
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_deepseek_top32_rm.h b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_deepseek_top32_rm.h
+index 6088eed38e4a..da2c704cb09a 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_deepseek_top32_rm.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_deepseek_top32_rm.h
+@@ -262,6 +262,9 @@ inline void bitonic_top32_inc_x4_dest(std::uint32_t inc, bool cr)
+ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+ inline void _bitonic_top32_phases_steps_(const int idir)
+ {
++    // The alternate stores advance dest through ADDR_MOD_6 by 16 rows.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 16}}.set(ADDR_MOD_6);
++
+     bool dir = idir;
+     // produce bitonic sequences len=16
+     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+@@ -313,6 +316,9 @@ inline void _bitonic_top32_phases_steps_(const int idir)
+         bitonic_top32_store16<is_fp32_dest_acc_en, true>(4, 8);
+         dir = !dir;
+     }
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+ 
+ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool top_min>
+@@ -331,7 +337,7 @@ inline void _bitonic_top32_merge_(const bool across_tiles)
+ }
+ 
+ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+-inline void _bitonic_top32_rebuild_(const bool idir, const bool skip_second)
++inline void _bitonic_top32_rebuild_body_(const bool idir, const bool skip_second)
+ {
+     // Step 5
+     bool dir = idir;
+@@ -365,6 +371,18 @@ inline void _bitonic_top32_rebuild_(const bool idir, const bool skip_second)
+     }
+ }
+ 
++template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
++inline void _bitonic_top32_rebuild_(const bool idir, const bool skip_second)
++{
++    // The alternate stores advance dest through ADDR_MOD_6 by 16 rows.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 16}}.set(ADDR_MOD_6);
++
++    _bitonic_top32_rebuild_body_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(idir, skip_second);
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
++}
++
+ // clang-format off
+ /**
+  * Produces bitonic top32 on 16 independent columns of 1024 elements
+@@ -384,6 +402,9 @@ inline void _bitonic_top32_rebuild_(const bool idir, const bool skip_second)
+ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool top_min>
+ inline void _bitonic_top32_of_1024_rm_pre_sorted_prep_(std::uint32_t dst_index)
+ {
++    // The alternate stores advance dest through ADDR_MOD_6 by 16 rows.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 16}}.set(ADDR_MOD_6);
++
+     constexpr std::uint32_t odd_col_offset = 2;
+     constexpr bool decreasing              = false;
+     const std::uint32_t tile_offset        = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+@@ -401,7 +422,7 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_prep_(std::uint32_t dst_index)
+             bitonic_top32_store16<is_fp32_dest_acc_en, true>(4, 8);
+             dir = !dir;
+         }
+-        _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(
++        _bitonic_top32_rebuild_body_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(
+             /* idir */ decreasing, /* skip_second */ false);
+         set_dst_write_addr_offset(tile_offset + odd_col_offset);
+     }
+@@ -413,11 +434,14 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_prep_(std::uint32_t dst_index)
+     for (int col = 0; col < 2; col++)
+     {
+         _bitonic_top32_merge_<APPROXIMATION_MODE, is_fp32_dest_acc_en, decreasing>(/* across_tiles */ false);
+-        _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(/* idir */ dir, /* skip_second */ true);
++        _bitonic_top32_rebuild_body_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(/* idir */ dir, /* skip_second */ true);
+         dir = !dir;
+         set_dst_write_addr_offset(tile_offset + odd_col_offset);
+     }
+     set_dst_write_addr_offset(tile_offset);
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+ 
+ // clang-format off
+@@ -430,16 +454,22 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_prep_(std::uint32_t dst_index)
+ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+ inline void _bitonic_top32_of_1024_rm_pre_sorted_combine_(std::uint32_t dst_index)
+ {
++    // The alternate stores advance dest through ADDR_MOD_6 by 16 rows.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 16}}.set(ADDR_MOD_6);
++
+     constexpr std::uint32_t odd_col_offset = 2;
+     constexpr bool decreasing              = false;
+     constexpr bool increasing              = true;
+     const std::uint32_t tile_offset        = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+     _bitonic_top32_merge_<APPROXIMATION_MODE, is_fp32_dest_acc_en, decreasing>(/* across_tiles */ true);
+-    _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(/* idir */ decreasing, /* skip_second */ true);
++    _bitonic_top32_rebuild_body_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(/* idir */ decreasing, /* skip_second */ true);
+     set_dst_write_addr_offset(tile_offset + odd_col_offset);
+     _bitonic_top32_merge_<APPROXIMATION_MODE, is_fp32_dest_acc_en, decreasing>(/* across_tiles */ true);
+-    _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(/* idir */ increasing, /* skip_second */ true);
++    _bitonic_top32_rebuild_body_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(/* idir */ increasing, /* skip_second */ true);
+     set_dst_write_addr_offset(tile_offset);
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+ 
+ // clang-format off
+@@ -469,6 +499,9 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_combine_(std::uint32_t dst_inde
+ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+ inline void _bitonic_top32_of_1024_rm_pre_sorted_final_(std::uint32_t dst_index)
+ {
++    // The alternate stores advance dest through ADDR_MOD_6 by 16 rows.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 16}}.set(ADDR_MOD_6);
++
+     constexpr bool decreasing              = false;
+     constexpr std::uint32_t odd_col_offset = 2;
+     const std::uint32_t tile_offset        = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+@@ -664,22 +697,14 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_final_(std::uint32_t dst_index)
+         bitonic_top32_ph3_st4_to_1(decreasing);
+         bitonic_top32_store16<is_fp32_dest_acc_en, true>(4, 8);
+     }
+-}
+ 
+-inline void _top32_rm_configure_addrmod_()
+-{
+-    addr_mod_t {
+-        .srca = {.incr = 0},
+-        .srcb = {.incr = 0},
+-        .dest = {.incr = 16},
+-    }
+-        .set(ADDR_MOD_6);
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+ 
+ inline void _top32_rm_init_()
+ {
+     _sfpu_load_config32_(0xF, 0x0, 0x4); // Set bit [2] of the SFPU_CONTROL_REG to enable index tracking mode
+-    _top32_rm_configure_addrmod_();
+ }
+ 
+ } // namespace sfpu
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_pack_indices.h b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_pack_indices.h
+index a9d028bb52ff..d9e8cb3bdc40 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_pack_indices.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_pack_indices.h
+@@ -14,20 +14,11 @@ namespace ckernel::sfpu
+ /**
+  * @brief Configure the advancing output store for supplied-index packing.
+  * @note Call after shared SFPU initialization and operand copy initialization, before
+- *       @ref _topk_xl_pack_supplied_indices_. Programs ADDR_MOD_0; leaves the TopK
+- *       bitonic address modifiers intact. Reinitialize datacopy before the next copy.
++ *       @ref _topk_xl_pack_supplied_indices_. The store advances through the ADDR_MOD_6
++ *       dest += 2 invariant that hw_configure establishes.
+  */
+ inline void _topk_xl_pack_supplied_indices_init_()
+ {
+-    // Keep ADDR_MOD_6's +32 stride live for the subsequent TopK sort/rebuild.
+-    // Using it for +2 here would require restoring it in addition to the MOP.
+-    // ADDR_MOD_0 is unused by those bitonic kernels; datacopy is reinitialized separately.
+-    addr_mod_t {
+-        .srca = {.incr = 0},
+-        .srcb = {.incr = 0},
+-        .dest = {.incr = 2},
+-    }
+-        .set(ADDR_MOD_0);
+ }
+ 
+ /**
+@@ -71,14 +62,14 @@ inline void _topk_xl_pack_supplied_indices_(const std::uint32_t scores, const st
+             packed = padding;
+         }
+         v_endif;
+-        sfpi::dst_reg[output_offset].mode<sfpi::DataLayout::I32>(ADDR_MOD_0) = packed;
++        sfpi::dst_reg[output_offset].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) = packed;
+     }
+     if constexpr (K == 512)
+     {
+ #pragma GCC unroll 8
+         for (std::uint32_t i = 0; i < half_slots; ++i)
+         {
+-            sfpi::dst_reg[output_offset].mode<sfpi::DataLayout::I32>(ADDR_MOD_0) = padding;
++            sfpi::dst_reg[output_offset].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) = padding;
+         }
+     }
+ }
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl.h b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl.h
+index 13f75314d848..f65460416b47 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl.h
+@@ -70,10 +70,11 @@
+ // The kernel programs several ADDR_MODs at init time so that SFPSTORE can
+ // advance Dst by configurable strides without a separate INCRWC issue:
+ //
+-//   ADDR_MOD_7 : zero advance (used by SFPLOAD/SFPSTORE that don't move Dst).
+-//                On MATH it arrives via `_llk_math_eltwise_unary_sfpu_init_`,
+-//                and PACK gets it through `_topk_xl_remove_msb_values_init_`.
+-//   ADDR_MOD_6 : +32 (two faces)
++//   ADDR_MOD_7 : zero advance (its SFPU-wide invariant, set by hw_configure).
++//                Used by SFPLOAD/SFPSTORE that don't move Dst.
++//   ADDR_MOD_6 : +32 (two faces) — the execute-scoped stride: each execute
++//                that stores through it sets it at entry and restores the
++//                dest += 2 invariant on exit.
+ //   ADDR_MOD_5 : +16 (one face)
+ //   ADDR_MOD_4 : +8     (unfused) / +16 (add_lsb_indices reuses this slot)
+ //   ADDR_MOD_3 : +40 = 32 + 8     (folds trailing +8 into the last store)
+@@ -2439,9 +2440,6 @@ inline void _topk_xl_init_()
+ {
+     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024, or 2048");
+ 
+-    // ADDR_MOD_6 — +32 (two faces).
+-    detail::set_dst_addr_mode<ADDR_MOD_6, TWO_FACE_INC>();
+-
+     // ADDR_MOD_5 — +16 (one face).
+     detail::set_dst_addr_mode<ADDR_MOD_5, FACE_INC>();
+ 
+@@ -2504,6 +2502,9 @@ inline void _topk_xl_init_()
+ template <std::uint32_t K, bool early_exit_K64 = false>
+ inline void _topk_xl_local_sort_generic_(const std::uint32_t dst_index, const bool ascending)
+ {
++    // The sort's alternate stores advance dest through ADDR_MOD_6 by two faces (+32).
++    detail::set_dst_addr_mode<ADDR_MOD_6, TWO_FACE_INC>();
++
+     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024, or 2048");
+     // The length-64 build lives in the K >= 1024 block, so a K=512 instantiation would return before it runs.
+     static_assert(!early_exit_K64 || K >= 1024, "early_exit_K64 requires K >= 1024: the length-64 build phase lives in the K >= 1024 block");
+@@ -2525,6 +2526,8 @@ inline void _topk_xl_local_sort_generic_(const std::uint32_t dst_index, const bo
+     [[maybe_unused]] const bool dir = detail::local_sort_head<K, use_loadmacro, early_exit>(tile_offset, ascending);
+     if constexpr (early_exit_K64)
+     {
++        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++        detail::set_dst_addr_mode<ADDR_MOD_6, EIGHTH_FACE_INC>();
+         return;
+     }
+     else
+@@ -2550,6 +2553,9 @@ inline void _topk_xl_local_sort_generic_(const std::uint32_t dst_index, const bo
+ 
+         // Clear SrcA and SrcB valids — the next caller might issue a DST transpose, which requires them invalid.
+         TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_ABD);
++
++        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++        detail::set_dst_addr_mode<ADDR_MOD_6, EIGHTH_FACE_INC>();
+     }
+ }
+ 
+@@ -2722,6 +2728,9 @@ inline void _topk_xl_merge_(const std::uint32_t dst_index)
+ template <std::uint32_t K, bool fused>
+ inline void _topk_xl_rebuild_(const std::uint32_t dst_index, const bool ascending)
+ {
++    // The rebuild's alternate stores advance dest through ADDR_MOD_6 by two faces (+32).
++    detail::set_dst_addr_mode<ADDR_MOD_6, TWO_FACE_INC>();
++
+     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024, or 2048");
+     bool dir                             = ascending;
+     constexpr int num_tiles_per_sequence = K == 512 ? 1 : K == 1024 ? 1 : 2;
+@@ -2841,6 +2850,9 @@ inline void _topk_xl_rebuild_(const std::uint32_t dst_index, const bool ascendin
+ 
+     // Clear SrcA / SrcB valids — the next caller might issue a DST transpose, which requires both to be invalid.
+     TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_ABD);
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    detail::set_dst_addr_mode<ADDR_MOD_6, EIGHTH_FACE_INC>();
+ }
+ 
+ /**
+@@ -2852,6 +2864,8 @@ template <std::uint32_t K>
+ inline void _topk_xl_rebuild_columns_(const std::uint32_t dst_index, const bool ascending)
+ {
+     static_assert(K == 1024, "K must be 1024: the column rebuild sorts the 64 row columns of one tile");
++    // The sort's alternate stores advance dest through ADDR_MOD_6 by two faces (+32).
++    detail::set_dst_addr_mode<ADDR_MOD_6, TWO_FACE_INC>();
+     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+     const std::uint32_t tile_offset = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+     for (int col = 0; col < 2; col++)
+@@ -2859,6 +2873,9 @@ inline void _topk_xl_rebuild_columns_(const std::uint32_t dst_index, const bool
+         canonical_big_block_with_replay<2>(ascending);
+         set_dst_write_addr_offset(tile_offset + (col ? 0 : 2));
+     }
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    detail::set_dst_addr_mode<ADDR_MOD_6, EIGHTH_FACE_INC>();
+ }
+ 
+ // =============================================================================
+@@ -2873,14 +2890,11 @@ inline void _topk_xl_rebuild_columns_(const std::uint32_t dst_index, const bool
+ //                           end, leaving only the index in each DST word so
+ //                           the caller can pack the indices to output.
+ 
+-// Programs the ADDR_MODs used by `_topk_xl_add_lsb_indices_`. Reuses
+-// ADDR_MOD_4 for a +16 advance — the other ADDR_MOD_4 user is the unfused
++// Programs the ADDR_MOD_4 used by `_topk_xl_add_lsb_indices_` (the execute sets and restores its own ADDR_MOD_6).
++// Reuses ADDR_MOD_4 for a +16 advance — the other ADDR_MOD_4 user is the unfused
+ // topk path, but `distributed_topk` runs fused, so the reuse is safe.
+ inline void _topk_xl_add_lsb_indices_init_()
+ {
+-    // ADDR_MOD_6 — +4 (a quarter face).
+-    detail::set_dst_addr_mode<ADDR_MOD_6, QUARTER_FACE_INC>();
+-
+     // ADDR_MOD_4 — +16 (one face).
+     // Completes the advance to the next face pair after the inner loop.
+     // Replaces two +8 no-op SFPLOADs with one +16 issue.
+@@ -3022,6 +3036,8 @@ template <std::uint32_t K, std::uint32_t core_id, bool row_major = false>
+ inline void _topk_xl_add_lsb_indices_()
+ {
+     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024, or 2048");
++    // The index stores advance dest through ADDR_MOD_6 by a quarter face (+4).
++    detail::set_dst_addr_mode<ADDR_MOD_6, QUARTER_FACE_INC>();
+ 
+     if constexpr (row_major)
+     {
+@@ -3067,11 +3083,16 @@ inline void _topk_xl_add_lsb_indices_()
+                 TTI_REPLAY(0, 16, 0, 0);
+             }
+         }
++        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++        detail::set_dst_addr_mode<ADDR_MOD_6, EIGHTH_FACE_INC>();
+         return;
+     }
+ 
+     detail::add_lsb_indices_column_major<K, ADDR_MOD_6, topk_xl_blaze_compat ? p_sfpu::LREG4 : p_sfpu::LCONST_0>(
+         [] { TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, core_id); });
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    detail::set_dst_addr_mode<ADDR_MOD_6, EIGHTH_FACE_INC>();
+ }
+ 
+ // Runtime-chunk-id variant of `_topk_xl_add_lsb_indices_`: the 5-bit id in bits [15:11] comes from a runtime argument
+@@ -3081,10 +3102,20 @@ template <std::uint32_t K, std::uint8_t advance_mod = ADDR_MOD_6>
+ inline void _topk_xl_add_lsb_indices_rt_(const std::uint32_t chunk_id)
+ {
+     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024, or 2048");
++    if constexpr (advance_mod == ADDR_MOD_6)
++    {
++        // The index stores advance dest through ADDR_MOD_6 by a quarter face (+4).
++        detail::set_dst_addr_mode<ADDR_MOD_6, QUARTER_FACE_INC>();
++    }
+     // The id is masked to the 5-bit field at composition: an out-of-contract id can only wrap within the index field,
+     // never spill into the BF16 value half (RISC-side arithmetic on the composed immediate, zero SFPU cost).
+     detail::add_lsb_indices_column_major<K, advance_mod, p_sfpu::LCONST_0>([chunk_id]
+                                                                            { TT_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, chunk_id & 0x1Fu); });
++    if constexpr (advance_mod == ADDR_MOD_6)
++    {
++        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++        detail::set_dst_addr_mode<ADDR_MOD_6, EIGHTH_FACE_INC>();
++    }
+ }
+ 
+ // =============================================================================
+@@ -3471,7 +3502,7 @@ constexpr int split_row_scale = K == 512    ? 1
+ template <std::uint32_t K>
+ constexpr int split_n_iters = 2 * split_row_scale<K>;
+ 
+-// PACK, once per row: ADDR_MOD_3 takes the stamp's +4 so ADDR_MOD_6 keeps the sort's +32; ADDR_MOD_4 is the K >= 1024
++// PACK, once per row: ADDR_MOD_3 takes the stamp's +4 (pack_row sets ADDR_MOD_6 to the sort's +32); ADDR_MOD_4 is the K >= 1024
+ // stamp's face skip. With `macros` (default K >= 1024) the row's segments share one fused macro configuration,
+ // programmed here. The column-pair len 8 and len 16 passes program their own swap layer and put the step-group one
+ // back; MATH must issue no SFPLOADMACRO while theirs is installed.
+@@ -3480,7 +3511,6 @@ inline void _topk_xl_split_sfpu_init_()
+ {
+     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024 or 2048");
+     _init_sfpu_config_reg();
+-    detail::set_dst_addr_mode<ADDR_MOD_6, TWO_FACE_INC>();
+     detail::set_dst_addr_mode<ADDR_MOD_5, FACE_INC>();
+     detail::set_dst_addr_mode<ADDR_MOD_1, THREE_FACE_INC>();
+     detail::set_dst_addr_mode<ADDR_MOD_3, QUARTER_FACE_INC>();
+@@ -3686,13 +3716,11 @@ inline void _topk_xl_split_transpose_(const std::uint32_t tile_offset)
+ 
+ // The first fused chunk in each row runs the full TopK init. Later chunks can
+ // use this hot-path reinit because copy init only clobbers ADDR_MOD_0/3 and the
+-// MOP, while index stamping additionally changes ADDR_MOD_6 from +32 to +4.
+-// Fused sort/merge never consumes ADDR_MOD_0/3/4; ADDR_MOD_1/5 and the other
+-// TopK state remain live. Restoring +32 and the fused MOP therefore avoids the
+-// two redundant ADDR_MOD writes in every subsequent chunk's full init.
++// MOP. Fused sort/merge never consumes ADDR_MOD_0/3/4, sets ADDR_MOD_6 itself,
++// and ADDR_MOD_1/5 and the other TopK state remain live. Restoring the fused MOP
++// therefore avoids the redundant ADDR_MOD writes in every subsequent chunk's full init.
+ inline void _topk_large_indices_reinit_fused_after_stamp_()
+ {
+-    detail::set_dst_addr_mode<ADDR_MOD_6, TWO_FACE_INC>();
+     topk_mop_config<true>();
+ }
+ 
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h
+index 903d4494114d..cb337e131257 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h
+@@ -25,14 +25,14 @@
+ namespace topk_xl_split
+ {
+ 
+-constexpr std::uint8_t F2S                   = ckernel::semaphore::FPU_SFPU;
+-constexpr std::uint8_t S2F                   = ckernel::semaphore::UNPACK_MATH_DONE;
++constexpr std::uint8_t F2S = ckernel::semaphore::FPU_SFPU;
++constexpr std::uint8_t S2F = ckernel::semaphore::UNPACK_MATH_DONE;
+ // The schedule runs ahead of PACK, so the shared semaphores need more than their default depth of 1.
+ constexpr std::uint8_t TOKEN_DEPTH             = 15;
+ constexpr std::uint8_t DEFAULT_SEMAPHORE_DEPTH = 1;
+-constexpr std::uint32_t STEPS_PER_CHUNK      = 9;
+-constexpr std::uint32_t STAGES_FIRST_CHUNK   = 7;
+-constexpr std::uint32_t STAGES_MERGING_CHUNK = 9;
++constexpr std::uint32_t STEPS_PER_CHUNK        = 9;
++constexpr std::uint32_t STAGES_FIRST_CHUNK     = 7;
++constexpr std::uint32_t STAGES_MERGING_CHUNK   = 9;
+ 
+ inline bool decode_step(const std::uint32_t c1, const std::uint32_t r, const std::uint32_t num_chunks, std::uint32_t& chunk, std::uint32_t& stage)
+ {
+@@ -559,6 +559,9 @@ inline __attribute__((noinline)) void pack_head(const std::uint32_t num_chunks,
+ template <std::uint32_t K, typename Epilogue>
+ inline void pack_row(const std::uint32_t num_chunks, const bool mirror_last, Epilogue&& epilogue)
+ {
++    // The sort's alternate stores advance dest through ADDR_MOD_6 by one face row (+32).
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 32}}.set(ADDR_MOD_6);
++
+     static_assert(supported_split<K>, "the split takes fused K = 512, 1024 and 2048 rows");
+     LLK_ASSERT(num_chunks >= 1, "pack_row needs at least one chunk");
+     // Only stages 7 and 8 read the rebuild direction, and a single-chunk row never reaches them, so it would
+@@ -578,6 +581,11 @@ inline void pack_row(const std::uint32_t num_chunks, const bool mirror_last, Epi
+         pack_slot<K>(c1, num_chunks, mirror_last);
+     }
+     epilogue();
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next PACK SFPU op. ADDR_MOD slots
++    // are per-thread config, so this restore is PACK-local -- it cannot land in MATH's section;
++    // MATH's own sections program their slot themselves.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+     ckernel::t6_semaphore_post<ckernel::p_stall::WAIT_SFPU>(S2F);
+ }
+ 
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_custom_mm.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_custom_mm.h
+index 598e65218d15..8be5d39a090e 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_custom_mm.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_custom_mm.h
+@@ -101,13 +101,6 @@ inline void custom_mm_configure_addrmod()
+         .dest = {.incr = 0, .clr = 0, .cr = 0},
+     }
+         .set(ADDR_MOD_5); // Move SrcB to 32 in preparation for finalization ELWADD
+-
+-    addr_mod_t {
+-        .srca = {.incr = 16, .clr = 0, .cr = 0},
+-        .srcb = {.incr = 16, .clr = 0, .cr = 0},
+-        .dest = {.incr = 16, .clr = 0, .cr = 0},
+-    }
+-        .set(ADDR_MOD_6); // Move to next face in all three regs, used for final accumulation
+ }
+ 
+ // Narrow in1: each MVMUL steps to the next k-face in SrcA and SrcB, accumulating onto the same output rows (+8 if
+@@ -313,6 +306,13 @@ inline void _llk_math_custom_mm_(
+ 
+     if constexpr (finalize)
+     {
++        addr_mod_t {
++            .srca = {.incr = 16, .clr = 0, .cr = 0},
++            .srcb = {.incr = 16, .clr = 0, .cr = 0},
++            .dest = {.incr = 16, .clr = 0, .cr = 0},
++        }
++            .set(ADDR_MOD_6); // Move to next face in all three regs, used for final accumulation
++
+         // Run the full replay ct_dim - 1 times as it has the full finalization sequence for cases where SrcB is reused
+         for (std::uint32_t i = 0; i < ct_dim - 1; i++)
+         {
+@@ -321,6 +321,9 @@ inline void _llk_math_custom_mm_(
+         // Run the full replay - the last ELWADD as it differs on the last ct_dim iteration and is issued directly after
+         TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len - 1, 0, 0);
+         TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
++
++        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+     }
+     else
+     {
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_eltwise_binary_custom.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_eltwise_binary_custom.h
+index 4da5d9be99cb..9a12681c9c9c 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_eltwise_binary_custom.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_eltwise_binary_custom.h
+@@ -212,8 +212,9 @@ inline void _llk_math_bcast_cols_reuse_custom_(
+     // Restore the dest base offset so the next op starts from tile slot 0.
+     math::clear_dst_reg_addr();
+ 
+-    // Restore the ADDR_MOD_7 invariant (zero advance) for the next op.
++    // Restore the ADDR_MOD_7 and ADDR_MOD_6 invariants (zero advance, dest += 2) for the next op.
+     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+ 
+ /**
+@@ -238,7 +239,7 @@ inline void _llk_math_sub_bcast_cols_compensated_init_()
+ {
+     addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}}.set(ADDR_MOD_3);
+     addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 0x3F & -8}, .dest = {.incr = 8}}.set(ADDR_MOD_5);
+-    addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 24}, .dest = {.incr = 8}}.set(ADDR_MOD_6);
++    addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 24}, .dest = {.incr = 8}}.set(ADDR_MOD_2);
+     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_4);
+     TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
+     math::reset_counters(p_setrwc::SET_ABD_F);
+@@ -297,7 +298,7 @@ inline void _llk_math_sub_bcast_cols_compensated_(
+             TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_3, 0);
+             TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_5, 0);
+             TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_3, 0);
+-            TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_6, 0);
++            TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_2, 0);
+         }
+ 
+         // Publish SrcA for the next input tile while keeping the split mean resident.
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_hw_cleanup.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_hw_cleanup.h
+index 6516668fe291..4cbd9e28ba12 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_hw_cleanup.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_hw_cleanup.h
+@@ -29,13 +29,19 @@ inline void _llk_math_hw_cleanup_init_dest_sync_()
+     _llk_math_pack_sync_init_<Dst, is_fp32_dest_acc_en>();
+ }
+ 
+-/** Zero math/unpack-style ADDR_MOD_0..7 so stale increments cannot survive. */
++/**
++ * @brief Zero the transient math/unpack-style ADDR_MOD_0..5 so stale increments cannot survive.
++ *
++ * ADDR_MOD_6/7 are left at their @ref _llk_math_hw_configure_ invariants (dest += 2 / zero advance),
++ * which the SFPU ops after cleanup assume.
++ */
+ inline void _llk_math_hw_cleanup_poison_addr_mods_()
+ {
+-    for (std::uint8_t mod_index = 0; mod_index < 8; ++mod_index)
++    for (std::uint8_t mod_index = 0; mod_index < 6; ++mod_index)
+     {
+         addr_mod_t {}.set(mod_index);
+     }
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+ 
+ /**
+@@ -44,8 +50,8 @@ inline void _llk_math_hw_cleanup_poison_addr_mods_()
+  * @tparam is_fp32_dest_acc_en Kernel DST_ACCUM_MODE (re-asserted, not changed).
+  * @note On return cfg bank 0 uses Float16_b formats, the global Blackhole dest remap is
+  *       enabled, and bank 0 is selected.
+- * @note On return dest half-sync is on section 0, MOP CFG is NOP-poisoned, and ADDR_MOD_0..7
+- *       are zero.
++ * @note On return dest half-sync is on section 0, MOP CFG is NOP-poisoned, ADDR_MOD_0..5 are
++ *       zero, and ADDR_MOD_6/7 hold their hw_configure invariants (dest += 2 / zero advance).
+  */
+ template <DstSync Dst, bool is_fp32_dest_acc_en>
+ inline void _llk_math_hw_cleanup_canonical_()
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_matmul_custom_no_mop.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_matmul_custom_no_mop.h
+index 74892e266212..54ea71245c1b 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_matmul_custom_no_mop.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_matmul_custom_no_mop.h
+@@ -87,18 +87,6 @@ inline void matmul_configure_addrmod_no_mop(
+     }
+         .set(ADDR_MOD_5);
+ 
+-    if constexpr (THROTTLE_LEVEL)
+-    {
+-        // reset all, including fidelity
+-        addr_mod_t {
+-            .srca     = {.incr = 0, .clr = 1, .cr = 1},
+-            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
+-            .dest     = {.incr = 0, .clr = 1, .cr = 1},
+-            .fidelity = {.incr = 0, .clr = 1},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-
+     if (transpose)
+     {
+         addr_mod_t {
+@@ -160,7 +148,8 @@ inline void matmul_configure_addrmod_reinit(
+ {
+     // Reinit must restore the address-modifier contract used by replay. For tiny tiles this
+     // re-establishes the shape-aware addrmods (see matmul_configure_addrmod_no_mop); for full tiles
+-    // it restores the hardcoded 32x32 addrmods. transpose affects ADDR_MOD_1/4, fidelity uses ADDR_MOD_5/6.
++    // it restores the hardcoded 32x32 addrmods. transpose affects ADDR_MOD_1/4, fidelity uses ADDR_MOD_5
++    // (slot 6 is the throttled-execute counter reset, programmed in the execute itself).
+     matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(
+         transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+ }
+@@ -466,6 +455,18 @@ inline void _llk_math_matmul_no_mop_(
+     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
+     const bool partial_face            = false)
+ {
++    if constexpr (THROTTLE_LEVEL > 0)
++    {
++        // The throttled sequence's last MVMUL resets all counters, including fidelity, through ADDR_MOD_6.
++        addr_mod_t {
++            .srca     = {.incr = 0, .clr = 1, .cr = 1},
++            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
++            .dest     = {.incr = 0, .clr = 1, .cr = 1},
++            .fidelity = {.incr = 0, .clr = 1},
++        }
++            .set(ADDR_MOD_6);
++    }
++
+     const bool reuse_a                = ct_dim >= rt_dim;
+     const std::uint32_t t_dim         = reuse_a ? rt_dim : ct_dim;
+     const std::uint32_t rut_dim       = reuse_a ? ct_dim : rt_dim; // reuse-dim
+@@ -643,4 +644,10 @@ inline void _llk_math_matmul_no_mop_(
+             }
+         }
+     }
++
++    if constexpr (THROTTLE_LEVEL > 0)
++    {
++        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
++    }
+ }
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_reduce_custom.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_reduce_custom.h
+index 23d1e661fa7a..3d4d0123b9cb 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_reduce_custom.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_reduce_custom.h
+@@ -37,16 +37,6 @@ using namespace ckernel;
+  */
+ inline void reduce_max_row_configure_addrmod()
+ {
+-    // ADDR_MOD_6: Default mode used with pool operations (GMPOOL/GAPOOL)
+-    // No auto-increment on any counter - keeps all address pointers at their current positions
+-    // Used for initial pooling operations where we want explicit control over counter advancement
+-    addr_mod_t {
+-        .srca     = {.incr = 0, .clr = 0, .cr = 0},
+-        .srcb     = {.incr = 0, .clr = 0, .cr = 0},
+-        .dest     = {.incr = 0, .clr = 0, .cr = 0},
+-        .fidelity = {.incr = 0, .clr = 1}}
+-        .set(ADDR_MOD_6);
+-
+     // ADDR_MOD_1: Face-to-face advancement mode used with GMPOOL operations
+     // Increments SrcA by 16 rows to advance to the next face (F0->F1, F2->F3)
+     // Clears SrcB counter to prepare for subsequent MOVD2B operations that write transposed results
+@@ -81,19 +71,11 @@ inline void reduce_max_row_configure_addrmod()
+         .set(ADDR_MOD_3);
+ }
+ 
+-// Minimal reinit: ADDR_MOD_1 + ADDR_MOD_2 (clobbered by matmul) and ADDR_MOD_6
+-// (clobbered by sub_exp runtime). Skips ADDR_MOD_3 which is preserved from the
++// Minimal reinit: ADDR_MOD_1 + ADDR_MOD_2 (clobbered by matmul). Skips ADDR_MOD_3 which is preserved from the
+ // previous reduce (matmul doesn't touch 3, sub_exp custom doesn't touch 3,
+ // copy_tile_custom_v2 doesn't touch 3).
+ inline void reduce_max_row_configure_addrmod_reinit_minimal()
+ {
+-    addr_mod_t {
+-        .srca     = {.incr = 0, .clr = 0, .cr = 0},
+-        .srcb     = {.incr = 0, .clr = 0, .cr = 0},
+-        .dest     = {.incr = 0, .clr = 0, .cr = 0},
+-        .fidelity = {.incr = 0, .clr = 1}}
+-        .set(ADDR_MOD_6);
+-
+     addr_mod_t {
+         .srca = {.incr = 16, .clr = 0, .cr = 1},
+         .srcb = {.incr = 0, .clr = 1, .cr = 0},
+@@ -378,6 +360,14 @@ inline void _llk_math_reduce_block_max_row_(const std::uint32_t dst_index, const
+     // Packer indexes at the 32x32 slot stride regardless of the operand's face count.
+     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+ 
++    // The pool and transpose instructions run through ADDR_MOD_6: no counter advance, fidelity phase cleared.
++    addr_mod_t {
++        .srca     = {.incr = 0, .clr = 0, .cr = 0},
++        .srcb     = {.incr = 0, .clr = 0, .cr = 0},
++        .dest     = {.incr = 0, .clr = 0, .cr = 0},
++        .fidelity = {.incr = 0, .clr = 1}}
++        .set(ADDR_MOD_6);
++
+     // Run the MOP. For num_faces=4 this reduces both face-rows (F0&F1 then F2&F3); for num_faces=2
+     // it reduces the single face-row (F0&F1). The MOP only emits the GMPOOLs; the transpose is
+     // replayed below.
+@@ -409,6 +399,7 @@ inline void _llk_math_reduce_block_max_row_(const std::uint32_t dst_index, const
+             // face-row. 7th instruction (CLR_B) releases SrcB bank and clears all address counters.
+             TTI_REPLAY(2, 7, 0, 0);
+         }
++        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+         return;
+     }
+ 
+@@ -427,4 +418,7 @@ inline void _llk_math_reduce_block_max_row_(const std::uint32_t dst_index, const
+         TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 0);
+         math::_configure_src_zero_flag_(false);
+     }
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_reduce_runtime_custom.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_reduce_runtime_custom.h
+index c0ec41febc00..7cc08094df73 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_reduce_runtime_custom.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_reduce_runtime_custom.h
+@@ -33,16 +33,6 @@ using namespace ckernel;
+  */
+ inline void reduce_max_row_configure_addrmod_runtime()
+ {
+-    // ADDR_MOD_6: Default mode used with pool operations (GMPOOL/GAPOOL)
+-    // No auto-increment on any counter - keeps all address pointers at their current positions
+-    // Used for initial pooling operations where we want explicit control over counter advancement
+-    addr_mod_t {
+-        .srca     = {.incr = 0, .clr = 0, .cr = 0},
+-        .srcb     = {.incr = 0, .clr = 0, .cr = 0},
+-        .dest     = {.incr = 0, .clr = 0, .cr = 0},
+-        .fidelity = {.incr = 0, .clr = 1}}
+-        .set(ADDR_MOD_6);
+-
+     // ADDR_MOD_1: Face-to-face advancement mode used with GMPOOL operations
+     // Increments SrcA by 16 rows to advance to the next face (F0->F1, F2->F3)
+     // Clears SrcB counter to prepare for subsequent MOVD2B operations that write transposed results
+@@ -79,13 +69,6 @@ inline void reduce_max_row_configure_addrmod_runtime()
+ 
+ inline void reduce_max_row_configure_addrmod_reinit_runtime()
+ {
+-    addr_mod_t {
+-        .srca     = {.incr = 0, .clr = 0, .cr = 0},
+-        .srcb     = {.incr = 0, .clr = 0, .cr = 0},
+-        .dest     = {.incr = 0, .clr = 0, .cr = 0},
+-        .fidelity = {.incr = 0, .clr = 1}}
+-        .set(ADDR_MOD_6);
+-
+     addr_mod_t {
+         .srca = {.incr = 16, .clr = 0, .cr = 1},
+         .srcb = {.incr = 0, .clr = 1, .cr = 0},
+@@ -108,19 +91,11 @@ inline void reduce_max_row_configure_addrmod_reinit_runtime()
+         .set(ADDR_MOD_3);
+ }
+ 
+-// Minimal reinit: ADDR_MOD_1 + ADDR_MOD_2 (clobbered by matmul) and ADDR_MOD_6
+-// (clobbered by sub_exp runtime). Skips ADDR_MOD_3 which is preserved from the
++// Minimal reinit: ADDR_MOD_1 + ADDR_MOD_2 (clobbered by matmul). Skips ADDR_MOD_3 which is preserved from the
+ // previous reduce (matmul doesn't touch 3, sub_exp custom doesn't touch 3,
+ // copy_tile_custom_v2 doesn't touch 3).
+ inline void reduce_max_row_configure_addrmod_reinit_minimal_runtime()
+ {
+-    addr_mod_t {
+-        .srca     = {.incr = 0, .clr = 0, .cr = 0},
+-        .srcb     = {.incr = 0, .clr = 0, .cr = 0},
+-        .dest     = {.incr = 0, .clr = 0, .cr = 0},
+-        .fidelity = {.incr = 0, .clr = 1}}
+-        .set(ADDR_MOD_6);
+-
+     addr_mod_t {
+         .srca = {.incr = 16, .clr = 0, .cr = 1},
+         .srcb = {.incr = 0, .clr = 1, .cr = 0},
+@@ -376,6 +351,14 @@ inline void _llk_math_reduce_block_max_row_runtime_(const std::uint32_t dst_inde
+     // Packer indexes at the 32x32 slot stride regardless of the operand's face count.
+     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+ 
++    // The pool and transpose instructions run through ADDR_MOD_6: no counter advance, fidelity phase cleared.
++    addr_mod_t {
++        .srca     = {.incr = 0, .clr = 0, .cr = 0},
++        .srcb     = {.incr = 0, .clr = 0, .cr = 0},
++        .dest     = {.incr = 0, .clr = 0, .cr = 0},
++        .fidelity = {.incr = 0, .clr = 1}}
++        .set(ADDR_MOD_6);
++
+     // Run the MOP. For num_faces=4 this reduces both face-rows (F0&F1 then F2&F3); for num_faces=2
+     // it reduces the single face-row (F0&F1). The MOP only emits the GMPOOLs; the transpose is
+     // replayed below.
+@@ -405,6 +388,7 @@ inline void _llk_math_reduce_block_max_row_runtime_(const std::uint32_t dst_inde
+             // Replay the 7 instructions (slots 2-8) to transpose the single reduced face-row + CLR_B.
+             TTI_REPLAY(2, 7, 0, 0);
+         }
++        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+         return;
+     }
+ 
+@@ -423,6 +407,9 @@ inline void _llk_math_reduce_block_max_row_runtime_(const std::uint32_t dst_inde
+         TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 0);
+         math::_configure_src_zero_flag_(false);
+     }
++
++    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+ 
+ /**
+@@ -457,7 +444,7 @@ inline void _llk_math_reduce_block_max_row_reinit_short_runtime_(std::uint32_t b
+ 
+ /**
+  * Minimal reinitialization for block-based reduce_max_row operation.
+- * Only reconfigures ADDR_MOD_1, ADDR_MOD_2, and ADDR_MOD_6 (preserves ADDR_MOD_3).
++ * Only reconfigures ADDR_MOD_1 and ADDR_MOD_2 (preserves ADDR_MOD_3).
+  * Used when only specific addrmods were clobbered by previous operations.
+  */
+ inline void _llk_math_reduce_block_max_row_reinit_minimal_runtime_()
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_common.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_common.h
+index b5813c8282c0..e1b704d37625 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_common.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_common.h
+@@ -26,6 +26,8 @@ using namespace ckernel::math;
+  * @note The SFPU reads ALU_FORMAT_SPEC_REG1_SrcB (the SrcB ALU format, programmed unpack-side on Blackhole, not here) to
+  *       interpret data it loads from DEST. For SFPU work, ensure that format's exponent family (BF16 vs FP16) matches
+  *       the data in DEST (tt-llk #951).
++ * @note Establishes the ADDR_MOD_6/7 invariants (dest += 2 / zero advance) this thread's SFPU ops assume.
++ *       Any op that reprograms either slot must restore its invariant before returning.
+  */
+ template <bool is_fp32_dest_acc_en = false>
+ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const std::uint32_t srcb_data_format)
+@@ -35,6 +37,8 @@ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const
+ 
+     // ADDR_MOD_7 is invariant state: zero advance, so it behaves like a NOOP.
+     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
++    // ADDR_MOD_6 is invariant state: dest += 2, so it behaves like dst_reg++.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ 
+     // Configure ZEROACC to auto-detect destination bank (non-legacy mode).
+     cfg_reg_rmw_tensix<DEST_ACCESS_CFG_zeroacc_absolute_tile_mode_RMW>(0);
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_binary_sfpu.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_binary_sfpu.h
+index 56d21a63a276..4259d8be5669 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_binary_sfpu.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_binary_sfpu.h
+@@ -18,34 +18,9 @@
+ 
+ using namespace ckernel;
+ 
+-// local function declarations
+-template <SfpuType sfpu_op>
+-inline void eltwise_binary_sfpu_configure_addrmod()
+-{
+-    // NOTE: this kernel is typically used in conjunction with
+-    //       A2D, which is using ADDR_MOD_0 and ADDR_MOD_2, so use one
+-    //       that doesn't conflict!
+-
+-    if constexpr (
+-        sfpu_op == SfpuType::mul_int32 || sfpu_op == SfpuType::mul_uint16 || sfpu_op == SfpuType::max || sfpu_op == SfpuType::min ||
+-        sfpu_op == SfpuType::max_int32 || sfpu_op == SfpuType::min_int32 || sfpu_op == SfpuType::max_uint32 || sfpu_op == SfpuType::min_uint32 ||
+-        sfpu_op == SfpuType::lt_int || sfpu_op == SfpuType::gt_int || sfpu_op == SfpuType::le_int || sfpu_op == SfpuType::ge_int ||
+-        sfpu_op == SfpuType::eq_int || sfpu_op == SfpuType::ne_int || sfpu_op == SfpuType::lt || sfpu_op == SfpuType::gt || sfpu_op == SfpuType::le ||
+-        sfpu_op == SfpuType::ge || sfpu_op == SfpuType::eq || sfpu_op == SfpuType::ne)
+-    {
+-        addr_mod_t {
+-            .srca = {.incr = 0},
+-            .srcb = {.incr = 0},
+-            .dest = {.incr = 2},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-}
+-
+ template <SfpuType sfpu_op>
+ inline void _llk_math_eltwise_binary_sfpu_init_()
+ {
+     sfpu::_init_sfpu_config_reg();
+-    eltwise_binary_sfpu_configure_addrmod<sfpu_op>();
+     math::reset_counters(p_setrwc::SET_ABD_F);
+ }
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_ternary_sfpu.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_ternary_sfpu.h
+index ced074d7ec41..f9e6c6fc889f 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_ternary_sfpu.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_ternary_sfpu.h
+@@ -15,25 +15,9 @@
+ #include "llk_math_eltwise_sfpu_common.h"
+ #include "llk_sfpu_types.h"
+ 
+-// local function declarations
+-template <SfpuType sfpu_op>
+-inline void eltwise_ternary_sfpu_configure_addrmod()
+-{
+-    if constexpr (sfpu_op == SfpuType::where)
+-    {
+-        addr_mod_t {
+-            .srca = {.incr = 0},
+-            .srcb = {.incr = 0},
+-            .dest = {.incr = 2},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-}
+-
+ template <SfpuType sfpu_op>
+ inline void _llk_math_eltwise_ternary_sfpu_init_()
+ {
+     sfpu::_init_sfpu_config_reg();
+-    eltwise_ternary_sfpu_configure_addrmod<sfpu_op>();
+     math::reset_counters(p_setrwc::SET_ABD_F);
+ }
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_unary_sfpu.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_unary_sfpu.h
+index 505e5f45023d..62a426a86a81 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_unary_sfpu.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_unary_sfpu.h
+@@ -17,45 +17,10 @@
+ 
+ using namespace ckernel;
+ 
+-// local function declarations
+-template <SfpuType sfpu_op>
+-inline void eltwise_unary_sfpu_configure_addrmod()
+-{
+-    // NOTE: this kernel is typically used in conjunction with
+-    //       A2D, which is using ADDR_MOD_0 and ADDR_MOD_2, so use one
+-    //       that doesn't conflict!
+-
+-    if constexpr (sfpu_op == SfpuType::topk_local_sort)
+-    {
+-        addr_mod_t {
+-            .srca = {.incr = 0},
+-            .srcb = {.incr = 0},
+-            .dest = {.incr = 32},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-
+-    if constexpr (
+-        sfpu_op == SfpuType::reciprocal || sfpu_op == SfpuType::typecast || sfpu_op == SfpuType::unary_max || sfpu_op == SfpuType::unary_min ||
+-        sfpu_op == SfpuType::unary_max_int32 || sfpu_op == SfpuType::unary_min_int32 || sfpu_op == SfpuType::unary_max_uint32 ||
+-        sfpu_op == SfpuType::unary_min_uint32 || sfpu_op == SfpuType::signbit || sfpu_op == SfpuType::equal_zero || sfpu_op == SfpuType::not_equal_zero ||
+-        sfpu_op == SfpuType::less_than_zero || sfpu_op == SfpuType::greater_than_equal_zero || sfpu_op == SfpuType::less_than_equal_zero ||
+-        sfpu_op == SfpuType::greater_than_zero)
+-    {
+-        addr_mod_t {
+-            .srca = {.incr = 0},
+-            .srcb = {.incr = 0},
+-            .dest = {.incr = 2},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-}
+-
+ template <SfpuType sfpu_op>
+ inline void _llk_math_eltwise_unary_sfpu_init_()
+ {
+     sfpu::_init_sfpu_config_reg();
+-    eltwise_unary_sfpu_configure_addrmod<sfpu_op>();
+     math::reset_counters(p_setrwc::SET_ABD_F);
+ }
+ 
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_matmul.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_matmul.h
+index 87bb88252b4e..a46beba27d4f 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_matmul.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_matmul.h
+@@ -29,24 +29,50 @@ extern std::uint32_t llk_assert_matmul_row_mop_ct_dim;
+ extern std::uint32_t llk_assert_matmul_row_mop_rt_dim;
+ #endif
+ 
++/**
++ * @brief Program ADDR_MOD_6 with the row MOP's step to the next tile of the reuse row.
++ *
++ * Resets src and fidelity and steps dest cr (and the counter with it) to the base row of the next tile: the next
++ * column when SrcB is reused along a row, the next row when SrcA is reused down a column.
++ *
++ * @param ct_dim: Number of column tiles in the output block.
++ * @param rt_dim: Number of row tiles in the output block.
++ * @note Called by @ref _llk_math_matmul_ at entry of a row-MOP call, which restores the ADDR_MOD_6 invariant
++ *       (dest += 2) before returning.
++ */
++inline void matmul_row_mop_set_next_tile_addrmod(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
++{
++    const bool reuse_a                   = ct_dim >= rt_dim;
++    const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[DstTileShape::Tile32x32];
++    LLK_ASSERT(dest_tile_stride <= DEST_INCR_MASK, "matmul row MOP: the DEST step to the next tile does not fit the dest increment");
++    const addr_mod_t next_tile {
++        .srca     = {.incr = 0, .clr = 1, .cr = 1},
++        .srcb     = {.incr = 0, .clr = 1, .cr = 1},
++        .dest     = {.incr = static_cast<std::int16_t>(dest_tile_stride), .clr = 0, .cr = 1},
++        .fidelity = {.incr = 0, .clr = 1},
++    };
++    // next_tile.set(ADDR_MOD_6), but the dest word via TT_SETC16: its DEST step depends on run-time ct_dim / rt_dim.
++    TTI_SETC16(addr_mod_t::addr_mod_src_reg_addr[ADDR_MOD_6], next_tile.srca.val() | (next_tile.srcb.val() << 8));
++    TT_SETC16(addr_mod_t::addr_mod_dest_reg_addr[ADDR_MOD_6], next_tile.dest.val() | (next_tile.fidelity.val() << 13));
++    TTI_SETC16(addr_mod_t::addr_mod_bias_reg_addr[ADDR_MOD_6], next_tile.bias.val());
++}
++
+ /**
+  * @brief Program the matmul address-mod slots for the given tile shapes, transpose, and fidelity.
+  *
+- * Sets up the SrcA/SrcB/dest increments and the fidelity-phase reset mods (ADDR_MOD_5, plus ADDR_MOD_6 when
+- * throttling or running the row MOP). The increment pattern branches on the in0/in1 face geometry (16x32, 32x16,
+- * full 32x32) and transpose.
++ * Sets up the SrcA/SrcB/dest increments and the fidelity-phase reset mod (ADDR_MOD_5). ADDR_MOD_6, which the
++ * row MOP and the throttled MOP both use, is programmed by @ref _llk_math_matmul_ for the duration of each call.
++ * The increment pattern branches on the in0/in1 face geometry (16x32, 32x16, full 32x32) and transpose.
+  *
+  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+- * @tparam THROTTLE_LEVEL: Non-zero adds the extra fidelity-clear address mod used by the throttled MOP.
+- * @tparam ROW_MOP: True to program the address mods of the row MOP (@ref matmul_runs_row_mop): ADDR_MOD_5, 6 and 3.
++ * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; does not change the slots programmed here.
++ * @tparam ROW_MOP: True to program the address mods of the row MOP (@ref matmul_runs_row_mop): ADDR_MOD_5 and 3.
+  * @param transpose: True to transpose in1 faces during the multiply.
+  * @param in0_tile_r_dim: Row dimension of an in0 tile.
+  * @param in0_tile_c_dim: Column dimension of an in0 tile.
+  * @param in1_tile_r_dim: Row dimension of an in1 tile.
+  * @param in1_tile_c_dim: Column dimension of an in1 tile.
+  * @param partial_face: True when the tile has fewer than the full set of faces.
+- * @param ct_dim: Number of column tiles in the output block; sets the row MOP's DEST step.
+- * @param rt_dim: Number of row tiles in the output block; sets the row MOP's DEST step.
+  */
+ template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool ROW_MOP>
+ inline void matmul_configure_addrmod(
+@@ -55,9 +81,7 @@ inline void matmul_configure_addrmod(
+     const std::uint32_t in0_tile_c_dim = TILE_C_DIM,
+     const std::uint32_t in1_tile_r_dim = TILE_R_DIM,
+     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
+-    const bool partial_face            = false,
+-    const std::uint32_t ct_dim         = 1,
+-    const std::uint32_t rt_dim         = 1)
++    const bool partial_face            = false)
+ {
+     static_assert(!(ROW_MOP && THROTTLE_LEVEL), "The row MOP and the throttled MOP both own ADDR_MOD_6");
+     constexpr std::uint32_t fidelity_increment = is_high_fidelity(math_fidelity) ? 1 : 0;
+@@ -96,22 +120,6 @@ inline void matmul_configure_addrmod(
+         }
+             .set(ADDR_MOD_5);
+ 
+-        // reset src and fidelity, step dest cr (and the counter with it) to the base row of the next tile of the
+-        // reuse row: the next column when SrcB is reused along a row, the next row when SrcA is reused down a column
+-        const bool reuse_a                   = ct_dim >= rt_dim;
+-        const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[DstTileShape::Tile32x32];
+-        LLK_ASSERT(dest_tile_stride <= DEST_INCR_MASK, "matmul row MOP: the DEST step to the next tile does not fit the dest increment");
+-        const addr_mod_t next_tile {
+-            .srca     = {.incr = 0, .clr = 1, .cr = 1},
+-            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
+-            .dest     = {.incr = static_cast<std::int16_t>(dest_tile_stride), .clr = 0, .cr = 1},
+-            .fidelity = {.incr = 0, .clr = 1},
+-        };
+-        // next_tile.set(ADDR_MOD_6), but the dest word via TT_SETC16: its DEST step depends on run-time ct_dim / rt_dim.
+-        TTI_SETC16(addr_mod_t::addr_mod_src_reg_addr[ADDR_MOD_6], next_tile.srca.val() | (next_tile.srcb.val() << 8));
+-        TT_SETC16(addr_mod_t::addr_mod_dest_reg_addr[ADDR_MOD_6], next_tile.dest.val() | (next_tile.fidelity.val() << 13));
+-        TTI_SETC16(addr_mod_t::addr_mod_bias_reg_addr[ADDR_MOD_6], next_tile.bias.val());
+-
+         // The row's last MVMUL: reset srca/srcb/fidelity and return DEST (counter and CR) to the block base, as the
+         // SETRWC(SET_ABD_F) after the per-tile MOP does, so the next run starts from the same state.
+         addr_mod_t {
+@@ -134,18 +142,6 @@ inline void matmul_configure_addrmod(
+             .set(ADDR_MOD_5);
+     }
+ 
+-    if constexpr (THROTTLE_LEVEL)
+-    {
+-        // reset all, including fidelity
+-        addr_mod_t {
+-            .srca     = {.incr = 0, .clr = 1, .cr = 1},
+-            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
+-            .dest     = {.incr = 0, .clr = 1, .cr = 1},
+-            .fidelity = {.incr = 0, .clr = 1},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-
+     if ((is_in0_16x32 && (!is_in1_32x16)) || is_in0_32x16)
+     {
+         if (transpose)
+@@ -824,7 +820,7 @@ inline void matmul_configure_mop_throttled(
+  * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; 0 disables throttling, valid throttled range is {1,2,3,4,5}.
+  *         Init records the MOP it programmed in @ref ckernel::math::matmul_mop_throttle_level.
+  * @tparam ROW_MOP: Build the row MOP of @ref matmul_runs_row_mop (ignored when THROTTLE_LEVEL > 0); also programs
+- *         ADDR_MOD_3 and ADDR_MOD_6.
++ *         ADDR_MOD_3.
+  * @param in0_tile_r_dim: Row dimension of an in0 tile.
+  * @param in0_tile_c_dim: Column dimension of an in0 tile.
+  * @param in1_tile_r_dim: Row dimension of an in1 tile.
+@@ -865,7 +861,7 @@ inline void _llk_math_matmul_init_(
+     }
+ 
+     matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, row_mop>(
+-        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, ct_dim, rt_dim);
++        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+ 
+     // The throttled replay sequence is written for full 32x32 tiles and wedges the math thread on any
+     // other geometry; throttling is only a throughput cap, so those tiles take the unthrottled MOP.
+@@ -928,6 +924,8 @@ inline void _llk_math_matmul_uninit_()
+  * @note Call @ref _llk_math_matmul_init_ with matching template args before this
+  *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state. With the row MOP,
+  *       ct_dim and rt_dim must also match the init.
++ * @note With the row MOP or the throttled MOP, programs ADDR_MOD_6 at entry and restores its dest += 2
++ *       invariant before returning, so SFPU ops can follow in the same kernel.
+  * @note On the unpack thread, @ref _llk_unpack_AB_matmul_ must feed the operand tiles into SrcA/SrcB.
+  */
+ template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
+@@ -944,6 +942,18 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
+         "matmul: Src zero-substitution flag does not hold the operand-driven value — a prior op (copy_init/datacopy) left "
+         "a keep flag before MVMUL without a format-changing reconfig; denormal Src results will differ");
+ 
++    if constexpr (THROTTLE_LEVEL)
++    {
++        // The throttled MOP's last MVMUL resets all counters, including fidelity, through ADDR_MOD_6.
++        addr_mod_t {
++            .srca     = {.incr = 0, .clr = 1, .cr = 1},
++            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
++            .dest     = {.incr = 0, .clr = 1, .cr = 1},
++            .fidelity = {.incr = 0, .clr = 1},
++        }
++            .set(ADDR_MOD_6);
++    }
++
+     const bool reuse_a          = ct_dim >= rt_dim;
+     const std::uint32_t t_dim   = reuse_a ? rt_dim : ct_dim;
+     const std::uint32_t rut_dim = reuse_a ? ct_dim : rt_dim; // reuse-dim
+@@ -958,7 +968,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
+     {
+         LLK_ASSERT(
+             ct_dim == llk_assert_matmul_row_mop_ct_dim && rt_dim == llk_assert_matmul_row_mop_rt_dim,
+-            "matmul row MOP: ct_dim / rt_dim must match the init's, which set the MOP's tile count and DEST step");
++            "matmul row MOP: ct_dim / rt_dim must match the init's, which set the MOP's tile count");
++        matmul_row_mop_set_next_tile_addrmod(ct_dim, rt_dim);
+         // One MOP run per reuse row: it steps DEST from tile to tile, clears both sources and leaves every counter
+         // reset at the block base, so consecutive runs need only the row's DEST offset
+         if (t_dim == 1)
+@@ -969,16 +980,20 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
+             {
+                 ckernel_template::run();
+             }
+-            return;
+         }
+-        for (std::uint32_t k = 0; k < k_steps; k++)
++        else
+         {
+-            for (std::uint32_t t = 0; t < t_dim; t++)
++            for (std::uint32_t k = 0; k < k_steps; k++)
+             {
+-                math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t : t));
+-                ckernel_template::run();
++                for (std::uint32_t t = 0; t < t_dim; t++)
++                {
++                    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t : t));
++                    ckernel_template::run();
++                }
+             }
+         }
++        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+         return;
+     }
+ 
+@@ -1025,4 +1040,10 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
+             }
+         }
+     }
++
++    if constexpr (THROTTLE_LEVEL)
++    {
++        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
++    }
+ }
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_pack.h b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_pack.h
+index 0e207d4d5c49..f2cf118802a2 100644
+--- a/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_pack.h
++++ b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_pack.h
+@@ -465,6 +465,8 @@ inline void _llk_pack_reconfig_data_format_(
+  * @param relu_config: Packed relu mode and threshold configuration (0 disables relu).
+  * @note For 8-bit unpack-source datums, do not use PackMode::Tilize: the Blackhole row-unswizzling workaround is skipped (and is unnecessary, as 8-bit formats
+  * are unaffected by the issue).
++ * @note Establishes the ADDR_MOD_6/7 invariants (dest += 2 / zero advance) this thread's SFPU ops assume.
++ *       Any op that reprograms either slot must restore its invariant before returning.
+  */
+ template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+ inline void _llk_pack_hw_configure_(
+@@ -484,6 +486,8 @@ inline void _llk_pack_hw_configure_(
+ 
+     // ADDR_MOD_7 is invariant state: zero advance, so it behaves like a NOOP. SFPU ops also run from this thread.
+     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
++    // ADDR_MOD_6 is invariant state: dest += 2, so it behaves like dst_reg++.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+ 
+ /**
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_common.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_common.h
+index 2b9c8e5ea9f7..e8aed234ba52 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_common.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_common.h
+@@ -28,6 +28,8 @@ using namespace ckernel::math;
+  *       shift, as the unpacker does. Shifting the raw value would land SrcA's bit 4 on SrcB's LSB.
+  * @note srcb_data_format programs ALU_FORMAT_SPEC_REG1_SrcB, which the SFPU also reads to interpret data it loads from DEST.
+  *       For SFPU work, pass a srcb_data_format whose exponent family (BF16 vs FP16) matches the data in DEST (tt-llk #951).
++ * @note Establishes the ADDR_MOD_6/7 invariants (dest += 2 / zero advance) this thread's SFPU ops assume.
++ *       Any op that reprograms either slot must restore its invariant before returning.
+  */
+ template <bool is_fp32_dest_acc_en = false>
+ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const std::uint32_t srcb_data_format)
+@@ -36,6 +38,8 @@ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const
+ 
+     // ADDR_MOD_7 is invariant state: zero advance, so it behaves like a NOOP.
+     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
++    // ADDR_MOD_6 is invariant state: dest += 2, so it behaves like dst_reg++.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ 
+     std::uint32_t int8_math_enabled     = is_int8_or_int32_format(srca_data_format) || is_int8_or_int32_format(srcb_data_format);
+     std::uint32_t config_data           = alu_src_format_cfg(srca_data_format, srcb_data_format) | (int8_math_enabled << ALU_ACC_CTRL_INT8_math_enabled_SHAMT);
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary_sfpu.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary_sfpu.h
+index c2349c11c96a..c3c22d6dcbff 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary_sfpu.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary_sfpu.h
+@@ -19,34 +19,9 @@
+ 
+ using namespace ckernel;
+ 
+-// local function declarations
+-template <SfpuType sfpu_op>
+-inline void eltwise_binary_sfpu_configure_addrmod()
+-{
+-    // NOTE: this kernel is typically used in conjunction with
+-    //       A2D, which is using ADDR_MOD_0 and ADDR_MOD_2, so use one
+-    //       that doesn't conflict!
+-
+-    if constexpr (
+-        sfpu_op == SfpuType::mul_int32 || sfpu_op == SfpuType::mul_uint16 || sfpu_op == SfpuType::max || sfpu_op == SfpuType::min ||
+-        sfpu_op == SfpuType::max_int32 || sfpu_op == SfpuType::min_int32 || sfpu_op == SfpuType::max_uint32 || sfpu_op == SfpuType::min_uint32 ||
+-        sfpu_op == SfpuType::lt_int || sfpu_op == SfpuType::gt_int || sfpu_op == SfpuType::le_int || sfpu_op == SfpuType::ge_int ||
+-        sfpu_op == SfpuType::eq_int || sfpu_op == SfpuType::ne_int || sfpu_op == SfpuType::lt || sfpu_op == SfpuType::gt || sfpu_op == SfpuType::le ||
+-        sfpu_op == SfpuType::ge || sfpu_op == SfpuType::eq || sfpu_op == SfpuType::ne)
+-    {
+-        addr_mod_t {
+-            .srca = {.incr = 0},
+-            .srcb = {.incr = 0},
+-            .dest = {.incr = 2},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-}
+-
+ template <SfpuType sfpu_op>
+ inline void _llk_math_eltwise_binary_sfpu_init_()
+ {
+     sfpu::_init_sfpu_config_reg();
+-    eltwise_binary_sfpu_configure_addrmod<sfpu_op>();
+     math::reset_counters(p_setrwc::SET_ABD_F);
+ }
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_ternary_sfpu.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_ternary_sfpu.h
+index a4cc7441f374..672618f2461a 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_ternary_sfpu.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_ternary_sfpu.h
+@@ -16,25 +16,9 @@
+ #include "llk_math_eltwise_sfpu_common.h"
+ #include "llk_sfpu_types.h"
+ 
+-// local function declarations
+-template <SfpuType sfpu_op>
+-inline void eltwise_ternary_sfpu_configure_addrmod()
+-{
+-    if constexpr (sfpu_op == SfpuType::where)
+-    {
+-        addr_mod_t {
+-            .srca = {.incr = 0},
+-            .srcb = {.incr = 0},
+-            .dest = {.incr = 2},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-}
+-
+ template <SfpuType sfpu_op>
+ inline void _llk_math_eltwise_ternary_sfpu_init_()
+ {
+     sfpu::_init_sfpu_config_reg();
+-    eltwise_ternary_sfpu_configure_addrmod<sfpu_op>();
+     math::reset_counters(p_setrwc::SET_ABD_F);
+ }
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_unary_sfpu.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_unary_sfpu.h
+index 47416dcc6786..e9bc6cca268a 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_unary_sfpu.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_unary_sfpu.h
+@@ -18,45 +18,10 @@
+ 
+ using namespace ckernel;
+ 
+-// local function declarations
+-template <SfpuType sfpu_op>
+-inline void eltwise_unary_sfpu_configure_addrmod()
+-{
+-    // NOTE: this kernel is typically used in conjunction with
+-    //       A2D, which is using ADDR_MOD_0 and ADDR_MOD_2, so use one
+-    //       that doesn't conflict!
+-
+-    if constexpr (sfpu_op == SfpuType::topk_local_sort)
+-    {
+-        addr_mod_t {
+-            .srca = {.incr = 0},
+-            .srcb = {.incr = 0},
+-            .dest = {.incr = 32},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-
+-    if constexpr (
+-        sfpu_op == SfpuType::typecast || sfpu_op == SfpuType::unary_max || sfpu_op == SfpuType::unary_min || sfpu_op == SfpuType::unary_max_int32 ||
+-        sfpu_op == SfpuType::unary_min_int32 || sfpu_op == SfpuType::unary_max_uint32 || sfpu_op == SfpuType::unary_min_uint32 ||
+-        sfpu_op == SfpuType::signbit || sfpu_op == SfpuType::not_equal_zero || sfpu_op == SfpuType::equal_zero || sfpu_op == SfpuType::less_than_zero ||
+-        sfpu_op == SfpuType::greater_than_equal_zero || sfpu_op == SfpuType::greater_than_zero || sfpu_op == SfpuType::less_than_equal_zero ||
+-        sfpu_op == SfpuType::abs_int32)
+-    {
+-        addr_mod_t {
+-            .srca = {.incr = 0},
+-            .srcb = {.incr = 0},
+-            .dest = {.incr = 2},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-}
+-
+ template <SfpuType sfpu_op>
+ inline void _llk_math_eltwise_unary_sfpu_init_()
+ {
+     sfpu::_init_sfpu_config_reg();
+-    eltwise_unary_sfpu_configure_addrmod<sfpu_op>();
+     math::reset_counters(p_setrwc::SET_ABD_F);
+ }
+ 
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h
+index 230a4e0f975c..4e2f3fb299ef 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h
+@@ -22,11 +22,12 @@ using namespace ckernel;
+ /**
+  * @brief Program the matmul address-mod slots for the given tile shapes, transpose, and fidelity.
+  *
+- * Sets up the SrcA/SrcB/dest increments and the fidelity-phase reset mods (ADDR_MOD_5, plus ADDR_MOD_6 when
+- * throttling). The increment pattern branches on the in0/in1 face geometry (16x32, 32x16, full 32x32) and transpose.
++ * Sets up the SrcA/SrcB/dest increments and the fidelity-phase reset mod (ADDR_MOD_5). The throttled MOP's
++ * ADDR_MOD_6 reset is programmed by @ref _llk_math_matmul_. The increment pattern branches on the in0/in1 face
++ * geometry (16x32, 32x16, full 32x32) and transpose.
+  *
+  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+- * @tparam THROTTLE_LEVEL: Non-zero adds the extra fidelity-clear address mod used by the throttled MOP.
++ * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; does not change the slots programmed here.
+  * @param transpose: True to transpose in1 faces during the multiply.
+  * @param in0_tile_r_dim: Row dimension of an in0 tile.
+  * @param in0_tile_c_dim: Column dimension of an in0 tile.
+@@ -86,19 +87,6 @@ inline void matmul_configure_addrmod(
+     }
+         .set(ADDR_MOD_5);
+ 
+-    if constexpr (THROTTLE_LEVEL)
+-    {
+-        // reset all, including fidelity
+-        addr_mod_t {
+-            .srca     = {.incr = 0, .clr = 1, .cr = 1},
+-            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
+-            .dest     = {.incr = 0, .clr = 1, .cr = 1},
+-            .fidelity = {.incr = 0, .clr = 1},
+-            .bias     = {.incr = 1},
+-        }
+-            .set(ADDR_MOD_6);
+-    }
+-
+     if ((is_in0_16x32 && (!is_in1_32x16)) || is_in0_32x16)
+     {
+         if (transpose)
+@@ -923,6 +911,19 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
+         "matmul: Src zero-substitution flag does not hold the operand-driven value — a prior op (copy_init/datacopy) left "
+         "a keep flag before MVMUL without a format-changing reconfig; denormal Src results will differ");
+ 
++    if constexpr (THROTTLE_LEVEL)
++    {
++        // The throttled MOP resets all counters, including fidelity, through ADDR_MOD_6 (ADDR_MOD_2 with the bias bit set).
++        addr_mod_t {
++            .srca     = {.incr = 0, .clr = 1, .cr = 1},
++            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
++            .dest     = {.incr = 0, .clr = 1, .cr = 1},
++            .fidelity = {.incr = 0, .clr = 1},
++            .bias     = {.incr = 1},
++        }
++            .set(ADDR_MOD_6);
++    }
++
+     const bool reuse_a          = ct_dim >= rt_dim;
+     const std::uint32_t t_dim   = reuse_a ? rt_dim : ct_dim;
+     const std::uint32_t rut_dim = reuse_a ? ct_dim : rt_dim; // reuse-dim
+@@ -1081,6 +1082,12 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
+         }
+         t++;
+     }
++
++    if constexpr (THROTTLE_LEVEL)
++    {
++        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
++        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
++    }
+ }
+ 
+ /**
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_pack.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_pack.h
+index 2a9166649857..54d5e174c168 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_pack.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_pack.h
+@@ -326,6 +326,8 @@ inline void _llk_pack_reconfig_data_format_(
+  * @param partial_face: True if packing a partial (sub-face-row) face.
+  * @param narrow_tile: True if the tile occupies fewer than the full set of packer interfaces.
+  * @param relu_config: Packed relu mode and threshold configuration (0 disables relu).
++ * @note Establishes the ADDR_MOD_6/7 invariants (dest += 2 / zero advance) this thread's SFPU ops assume.
++ *       Any op that reprograms either slot must restore its invariant before returning.
+  */
+ template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+ inline void _llk_pack_hw_configure_(
+@@ -345,6 +347,8 @@ inline void _llk_pack_hw_configure_(
+ 
+     // ADDR_MOD_7 is invariant state: zero advance, so it behaves like a NOOP. SFPU ops also run from this thread.
+     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
++    // ADDR_MOD_6 is invariant state: dest += 2, so it behaves like dst_reg++.
++    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+ }
+ 
+ /**

@@ -23,10 +23,10 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_wormhole.sh {split_group} 5
+    ./tests/run_cnt_trial.sh A0 {split_group}
   skus:
     wh_n150_civ2:
-      timeout: 150
+      timeout: 30
   owner_id: U09UC143684 # Nemanja Divnic
   workdir: tt_metal/tt-llk
   env:
@@ -41,10 +41,10 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_wormhole.sh {split_group} 5
+    ./tests/run_cnt_trial.sh A1 {split_group}
   skus:
     wh_n150_civ2:
-      timeout: 150
+      timeout: 30
   owner_id: U09UC143684 # Nemanja Divnic
   workdir: tt_metal/tt-llk
   env:
@@ -59,10 +59,10 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_wormhole.sh {split_group} 5
+    ./tests/run_cnt_trial.sh nop {split_group}
   skus:
     wh_n150_civ2:
-      timeout: 150
+      timeout: 30
   owner_id: U09UC143684 # Nemanja Divnic
   workdir: tt_metal/tt-llk
   env:
@@ -77,10 +77,10 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_wormhole.sh {split_group} 5
+    ./tests/run_cnt_trial.sh pr63390 {split_group}
   skus:
     wh_n150_civ2:
-      timeout: 150
+      timeout: 30
   owner_id: U09UC143684 # Nemanja Divnic
   workdir: tt_metal/tt-llk
   env:
@@ -95,10 +95,10 @@
   budget_type: perf
   cmd: |
     set -euo pipefail
-    ./tests/run_llk_perf_wormhole.sh {split_group} 5
+    ./tests/run_cnt_trial.sh pr67131 {split_group}
   skus:
     wh_n150_civ2:
-      timeout: 150
+      timeout: 30
   owner_id: U09UC143684 # Nemanja Divnic
   workdir: tt_metal/tt-llk
   env:

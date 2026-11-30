@@ -1,0 +1,817 @@
+diff --git a/tt_metal/tt-llk/common/ckernel_sfpu_welfords_common.h b/tt_metal/tt-llk/common/ckernel_sfpu_welfords_common.h
+index 3e79d3c3b292..d798a34c474b 100644
+--- a/tt_metal/tt-llk/common/ckernel_sfpu_welfords_common.h
++++ b/tt_metal/tt-llk/common/ckernel_sfpu_welfords_common.h
+@@ -26,7 +26,6 @@
+ #include "api/numeric/bfloat16.h"
+ #include "ckernel.h"
+ #include "ckernel_defs.h"
+-#include "lltt.h"
+ #include "sfpi.h"
+ 
+ /**
+@@ -184,7 +183,7 @@ sfpi_inline void _program_welfords_replay_buffer_()
+             _compute_welfords_row_<ckernel::p_sfpu::LREG3>();
+         });
+ #else
+-    lltt::record(0, WELFORD_INSTR_PER_ROW * 4);
++    TTI_REPLAY(0, WELFORD_INSTR_PER_ROW * 4, 0, 1);
+ 
+     _compute_welfords_row_<ckernel::p_sfpu::LREG0>();
+     _compute_welfords_row_<ckernel::p_sfpu::LREG1>();
+@@ -203,7 +202,7 @@ sfpi_inline void _program_welfords_replay_buffer_()
+ template <std::uint32_t input_lreg>
+ sfpi_inline void _execute_welfords_row_replay_buffer_()
+ {
+-    lltt::replay(WELFORD_INSTR_PER_ROW * input_lreg, WELFORD_INSTR_PER_ROW);
++    TTI_REPLAY(WELFORD_INSTR_PER_ROW * input_lreg, WELFORD_INSTR_PER_ROW, 0, 0);
+ }
+ 
+ /**
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_code_sequence.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_code_sequence.h
+index 64298cb183a0..890a9a262b99 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_code_sequence.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_code_sequence.h
+@@ -10,7 +10,6 @@
+ #include <type_traits>
+ 
+ #include "ckernel.h"
+-#include "lltt.h"
+ 
+ // Code sequences: driving an execution unit from a table instead of from branches.
+ //
+@@ -54,7 +53,7 @@ public:
+      * @brief Resolve an instruction fragment to a replay handle over this sequence.
+      *
+      * @param needle: The fragment to replay, as characters of the sequence.
+-     * @note Returns 0 when unrepresentable; lltt::replay_insn always sets an opcode bit, so 0 is never a
++     * @note Returns 0 when unrepresentable; TT_OP_REPLAY always sets an opcode bit, so 0 is never a
+      *       real handle. @ref make_table rejects those, a standalone handle needs its own static_assert.
+      */
+     constexpr std::uint32_t fragment(const char* needle) const
+@@ -80,7 +79,7 @@ public:
+             }
+             if (k == needle_len)
+             {
+-                return lltt::replay_insn(m_replay_base + i, needle_len);
++                return TT_OP_REPLAY(m_replay_base + i, needle_len, 0, 0);
+             }
+         }
+         return 0; // not a substring of this sequence
+@@ -133,7 +132,7 @@ public:
+ 
+         // The only arch-divergent code in this file: Blackhole disables instruction gathering around the
+         // record window via ckernel::load_replay_buf; Wormhole has no gathering and records directly.
+-        lltt::record(m_replay_base, CodeLen);
++        TTI_REPLAY(m_replay_base, CodeLen, 0, 1);
+         emit_all();
+     }
+ 
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/experimental/ckernel_sfpu_generalized_moe_gate_topk_single_face.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/experimental/ckernel_sfpu_generalized_moe_gate_topk_single_face.h
+index 64bd58146b41..36211ed760c1 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/experimental/ckernel_sfpu_generalized_moe_gate_topk_single_face.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/experimental/ckernel_sfpu_generalized_moe_gate_topk_single_face.h
+@@ -12,7 +12,6 @@
+ #include "ckernel_ops.h"
+ #include "llk_sfpu/ckernel_sfpu_exp.h"
+ #include "llk_sfpu/ckernel_sfpu_recip.h"
+-#include "lltt.h"
+ #include "sfpi.h"
+ #include "sfpu/ckernel_sfpu_load_config.h"
+ 
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_generalized_moe_gate_eltwise_binary.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_generalized_moe_gate_eltwise_binary.h
+index 7f3c9e5e4215..a27ddf3bbeb6 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_generalized_moe_gate_eltwise_binary.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_generalized_moe_gate_eltwise_binary.h
+@@ -100,7 +100,7 @@ inline void generalized_moe_gate_eltwise_binary_configure_mop(const std::uint32_
+     {
+         // Record (without executing) the 5 instructions that move a whole face from DEST to SRCA, then
+         // replay them as the mop's start op. The count below must match the 5 instructions recorded here.
+-        lltt::record<lltt::NoExec>(ckernel::math::replay_buf_offset, 5);
++        TTI_REPLAY(ckernel::math::replay_buf_offset, 5, 0, 1);
+         TTI_STALLWAIT(
+             p_stall::STALL_MATH,
+             p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCA_VLD); // MOVD2A for a whole face assumes unpacker will set a dummy
+@@ -109,7 +109,7 @@ inline void generalized_moe_gate_eltwise_binary_configure_mop(const std::uint32_
+         TTI_MOVD2A(0, p_mova2d::MATH_HALO_ROWS + 4, ADDR_MOD_1, p_movd2a::MOV_4_ROWS, 4);
+         TTI_MOVD2A(0, p_mova2d::MATH_HALO_ROWS + 8, ADDR_MOD_1, p_movd2a::MOV_4_ROWS, 8);
+         TTI_MOVD2A(0, p_mova2d::MATH_HALO_ROWS + 12, ADDR_MOD_1, p_movd2a::MOV_4_ROWS, 12);
+-        std::uint32_t replay_instr = lltt::replay_insn(math::replay_buf_offset, 5);
++        std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 5, 0, 0);
+         ckernel_template tmp(outerloop, innerloop, math_op);
+         tmp.set_start_op(replay_instr);
+         tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_AB));
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_generalized_moe_gate_transpose_dest_single_face.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_generalized_moe_gate_transpose_dest_single_face.h
+index daa8be470626..3e4baaec23a2 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_generalized_moe_gate_transpose_dest_single_face.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_generalized_moe_gate_transpose_dest_single_face.h
+@@ -45,7 +45,7 @@ inline void generalized_moe_gate_transpose_dest_single_face_step0_configure_mop(
+     static_assert(!is_32bit, "32-bit is not supported for single face transpose");
+     // For 16-bit data, simple single-pass transpose
+     // Load replay buffer with the transpose sequence for one 16x16 face (face 0: rows 0-15)
+-    lltt::record<lltt::NoExec>(ckernel::math::replay_buf_offset, 16);
++    TTI_REPLAY(ckernel::math::replay_buf_offset, 16, 0, 1);
+     // Move 8 rows from DEST to SrcB interleaved (1 row at a time)
+     TTI_MOVD2B(0, 16, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 0);
+     TTI_MOVD2B(0, 18, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 1);
+@@ -66,8 +66,8 @@ inline void generalized_moe_gate_transpose_dest_single_face_step0_configure_mop(
+     TTI_MOVB2D(0, 28, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 6);
+     TTI_MOVB2D(0, 30, ADDR_MOD_2, p_movb2d::MOV_1_ROW, 7);
+ 
+-    std::uint32_t d2b_instr = lltt::replay_insn(math::replay_buf_offset, 8);
+-    std::uint32_t b2d_instr = lltt::replay_insn(math::replay_buf_offset + 8, 8);
++    std::uint32_t d2b_instr = TT_OP_REPLAY(math::replay_buf_offset, 8, 0, 0);
++    std::uint32_t b2d_instr = TT_OP_REPLAY(math::replay_buf_offset + 8, 8, 0, 0);
+ 
+     ckernel_template tmp(num_tiles, 1, d2b_instr, TT_OP_TRNSPSRCB);
+     tmp.set_end_op(b2d_instr);
+@@ -80,7 +80,7 @@ inline void generalized_moe_gate_transpose_dest_single_face_step1_configure_mop(
+     static_assert(!is_32bit, "32-bit is not supported for single face transpose");
+     // For 16-bit data, simple single-pass transpose
+     // Load replay buffer with the transpose sequence for one 16x16 face (face 0: rows 0-15)
+-    lltt::record<lltt::NoExec>(ckernel::math::replay_buf_offset, 11);
++    TTI_REPLAY(ckernel::math::replay_buf_offset, 11, 0, 1);
+     // Move 4 rows from DEST to SrcB (4 rows at a time)
+     // This will place the first 2 rows in the first 2 columns, and the last 2 rows in the last 2 columns
+     TTI_MOVD2B(0, 16, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 0);
+@@ -97,7 +97,7 @@ inline void generalized_moe_gate_transpose_dest_single_face_step1_configure_mop(
+     TTI_MOVB2D(0, 26, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 5);
+     TTI_MOVB2D(0, 28, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 6);
+     TTI_MOVB2D(0, 30, ADDR_MOD_2, p_movb2d::MOV_1_ROW, 7);
+-    std::uint32_t replay_instr = lltt::replay_insn(math::replay_buf_offset, 11);
++    std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 11, 0, 0);
+ 
+     ckernel_template tmp(num_tiles, 1, replay_instr);
+     tmp.program();
+@@ -112,7 +112,7 @@ template <std::uint32_t num_tiles, bool is_32bit, std::uint32_t d2b_dst, std::ui
+ inline void generalized_moe_gate_transpose_dest_single_face_step1_hi_configure_mop()
+ {
+     static_assert(!is_32bit, "32-bit is not supported for single face transpose");
+-    lltt::record<lltt::NoExec>(ckernel::math::replay_buf_offset, 11);
++    TTI_REPLAY(ckernel::math::replay_buf_offset, 11, 0, 1);
+     TTI_MOVD2B(0, 16, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, d2b_dst);
+     TTI_MOVD2B(0, 28, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, d2b_dst);
+ 
+@@ -126,7 +126,7 @@ inline void generalized_moe_gate_transpose_dest_single_face_step1_hi_configure_m
+     TTI_MOVB2D(0, 26, ADDR_MOD_3, p_movb2d::MOV_1_ROW, b2d_base + 5);
+     TTI_MOVB2D(0, 28, ADDR_MOD_3, p_movb2d::MOV_1_ROW, b2d_base + 6);
+     TTI_MOVB2D(0, 30, ADDR_MOD_2, p_movb2d::MOV_1_ROW, b2d_base + 7);
+-    std::uint32_t replay_instr = lltt::replay_insn(math::replay_buf_offset, 11);
++    std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 11, 0, 0);
+ 
+     ckernel_template tmp(num_tiles, 1, replay_instr);
+     tmp.program();
+@@ -142,13 +142,13 @@ inline void generalized_moe_gate_copy4rows_configure_mop()
+     static_assert(!is_32bit, "32-bit is not supported");
+     // srcb selects the 4-row SrcB scratch window (16/20/24/28). Back-to-back copy4rows calls use
+     // DISJOINT srcb windows so a later MOVB2D cannot read a previous copy's SrcB leftover.
+-    lltt::record<lltt::NoExec>(ckernel::math::replay_buf_offset, 5);
++    TTI_REPLAY(ckernel::math::replay_buf_offset, 5, 0, 1);
+     TTI_MOVD2B(0, srcb, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, src);        // DEST rows src..+3 -> SrcB srcb..+3
+     TTI_MOVB2D(0, srcb + 0, ADDR_MOD_3, p_movb2d::MOV_1_ROW, dst + 0); // SrcB srcb -> DEST dst+0 (no transpose)
+     TTI_MOVB2D(0, srcb + 1, ADDR_MOD_3, p_movb2d::MOV_1_ROW, dst + 1);
+     TTI_MOVB2D(0, srcb + 2, ADDR_MOD_3, p_movb2d::MOV_1_ROW, dst + 2);
+     TTI_MOVB2D(0, srcb + 3, ADDR_MOD_2, p_movb2d::MOV_1_ROW, dst + 3); // ADDR_MOD_2 advances base by 64
+-    std::uint32_t replay_instr = lltt::replay_insn(math::replay_buf_offset, 5);
++    std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 5, 0, 0);
+     ckernel_template tmp(num_tiles, 1, replay_instr);
+     tmp.program();
+ }
+@@ -157,7 +157,7 @@ template <std::uint32_t num_tiles = 1, bool is_32bit>
+ inline void generalized_moe_gate_transpose_dest_single_face_step2_configure_mop()
+ {
+     static_assert(!is_32bit, "32-bit is not supported for single face transpose");
+-    lltt::record<lltt::NoExec>(ckernel::math::replay_buf_offset, 4);
++    TTI_REPLAY(ckernel::math::replay_buf_offset, 4, 0, 1);
+     // Move 8 rows from DEST to SrcB (4 rows at a time)
+     TTI_MOVD2B(0, 16, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 0);
+     TTI_MOVD2B(0, 20, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 4);
+@@ -166,7 +166,7 @@ inline void generalized_moe_gate_transpose_dest_single_face_step2_configure_mop(
+ 
+     // Move 1 row from SrcB back to DEST
+     TTI_MOVB2D(0, 16, ADDR_MOD_2, p_movb2d::MOV_1_ROW, 0);
+-    std::uint32_t replay_instr = lltt::replay_insn(math::replay_buf_offset, 4);
++    std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 4, 0, 0);
+ 
+     ckernel_template tmp(num_tiles, 1, replay_instr);
+     tmp.program();
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_matmul_custom_no_mop.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_matmul_custom_no_mop.h
+index d7ccad7e11ef..ab868a76e93f 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_matmul_custom_no_mop.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_matmul_custom_no_mop.h
+@@ -165,7 +165,7 @@ inline void matmul_load_replay_no_mop(const std::uint32_t ct_dim, const std::uin
+ 
+     // WH records the replay image explicitly at init/reinit time rather than
+     // assuming it persists like the BH path does.
+-    lltt::record<lltt::NoExec>(ckernel::math::replay_buf_offset, replay_buf_len);
++    TTI_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 1);
+     matmul_emit_replay_program_no_mop<math_fidelity>(ct_dim, rt_dim);
+ }
+ 
+@@ -174,7 +174,7 @@ inline void matmul_execute_replay_no_mop(const std::uint32_t replay_buf_len, con
+ {
+     if constexpr (!is_high_fidelity(math_fidelity))
+     {
+-        lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
++        TTI_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0);
+         return;
+     }
+ 
+@@ -184,7 +184,7 @@ inline void matmul_execute_replay_no_mop(const std::uint32_t replay_buf_len, con
+     constexpr std::uint32_t num_replay = to_underlying(math_fidelity);
+     for (std::uint32_t replay = 0; replay < num_replay; replay++)
+     {
+-        lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
++        TTI_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0);
+     }
+ 
+     if (t_dim > 1)
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_reduce_custom.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_reduce_custom.h
+index ca3394b04729..96c15d905ddd 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_reduce_custom.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_reduce_custom.h
+@@ -13,7 +13,6 @@
+ #include "cmath_common.h"
+ #include "llk_assert.h"
+ #include "llk_math_common.h"
+-#include "lltt.h"
+ #include "tensor_shape.h"
+ 
+ using namespace ckernel;
+@@ -118,7 +117,7 @@ inline void _llk_math_reduce_block_max_row_mop_config_(const ckernel::TensorShap
+         {
+             // FP32 path records the same 15-instruction layout as num_faces=4 (2 GMPOOLs + hi/lo
+             // transpose + CLR_B). Only the execute-side replay differs (single face-row, done below).
+-            lltt::record(0, 15);
++            TTI_REPLAY(0, 15, 0, 1);
+ 
+             TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+             TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+@@ -148,7 +147,7 @@ inline void _llk_math_reduce_block_max_row_mop_config_(const ckernel::TensorShap
+         else
+         {
+             // Non-FP32 single face-row: 2 GMPOOLs + one transpose block (6 instrs) + CLR_B = 9 instructions.
+-            lltt::record(0, 9);
++            TTI_REPLAY(0, 9, 0, 1);
+ 
+             TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+             TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+@@ -187,7 +186,7 @@ inline void _llk_math_reduce_block_max_row_mop_config_(const ckernel::TensorShap
+ 
+     // See _llk_math_reduce_max_row_ for a full algorithm explanation
+     // Put the following 15 instructions in a REPLAY buffer
+-    lltt::record(0, 15);
++    TTI_REPLAY(0, 15, 0, 1);
+ 
+     // Two GMPOOLs to pool F0 and F1 (or F2 and F3) together
+     TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+@@ -317,7 +316,7 @@ inline void _llk_math_reduce_block_max_row_(const std::uint32_t dst_index, const
+ 
+             // Replay the 13 instructions (recorded slots 2-14) to transpose the single reduced
+             // face-row: hi/lo transpose + CLR_B.
+-            lltt::replay(2, 13);
++            TTI_REPLAY(2, 13, 0, 0);
+ 
+             cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(0);
+             math::_configure_src_zero_flag_(false);
+@@ -326,7 +325,7 @@ inline void _llk_math_reduce_block_max_row_(const std::uint32_t dst_index, const
+         {
+             // Replay the 7 instructions (recorded slots 2-8) to transpose the single reduced
+             // face-row. 7th instruction (CLR_B) releases SrcB bank and clears all address counters.
+-            lltt::replay(2, 7);
++            TTI_REPLAY(2, 7, 0, 0);
+         }
+         return;
+     }
+@@ -339,7 +338,7 @@ inline void _llk_math_reduce_block_max_row_(const std::uint32_t dst_index, const
+     }
+ 
+     // Replay the 13 instructions to transpose the reduced results
+-    lltt::replay(2, 13);
++    TTI_REPLAY(2, 13, 0, 0);
+ 
+     if constexpr (is_fp32_dest_acc_en)
+     {
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_reduce_runtime_custom.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_reduce_runtime_custom.h
+index 3d21d12511a5..4ef9a6d9e7b3 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_reduce_runtime_custom.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/llk_math_reduce_runtime_custom.h
+@@ -13,7 +13,6 @@
+ #include "cmath_common.h"
+ #include "llk_assert.h"
+ #include "llk_math_common.h"
+-#include "lltt.h"
+ #include "tensor_shape.h"
+ 
+ using namespace ckernel;
+@@ -78,7 +77,7 @@ inline void _llk_math_reduce_block_max_row_mop_config_runtime_(std::uint32_t blo
+         if constexpr (is_fp32_dest_acc_en)
+         {
+             // FP32 path records the same 15-instruction layout; only the execute-side replay differs.
+-            lltt::record(0, 15);
++            TTI_REPLAY(0, 15, 0, 1);
+ 
+             TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+             TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+@@ -101,7 +100,7 @@ inline void _llk_math_reduce_block_max_row_mop_config_runtime_(std::uint32_t blo
+         else
+         {
+             // Non-FP32 single face-row: 2 GMPOOLs + one transpose block (6 instrs) + CLR_B = 9 instructions.
+-            lltt::record(0, 9);
++            TTI_REPLAY(0, 9, 0, 1);
+ 
+             TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+             TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+@@ -131,7 +130,7 @@ inline void _llk_math_reduce_block_max_row_mop_config_runtime_(std::uint32_t blo
+ 
+     // See _llk_math_reduce_max_row_ for a full algorithm explanation
+     // Put the following 15 instructions in a REPLAY buffer
+-    lltt::record(0, 15);
++    TTI_REPLAY(0, 15, 0, 1);
+ 
+     // Two GMPOOLs to pool F0 and F1 (or F2 and F3) together
+     TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+@@ -294,7 +293,7 @@ inline void _llk_math_reduce_block_max_row_runtime_(const std::uint32_t dst_inde
+             cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
+ 
+             // Replay the 13 instructions (slots 2-14): hi/lo transpose of the single face-row + CLR_B.
+-            lltt::replay(2, 13);
++            TTI_REPLAY(2, 13, 0, 0);
+ 
+             cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(0);
+             math::_configure_src_zero_flag_(false);
+@@ -302,7 +301,7 @@ inline void _llk_math_reduce_block_max_row_runtime_(const std::uint32_t dst_inde
+         else
+         {
+             // Replay the 7 instructions (slots 2-8) to transpose the single reduced face-row + CLR_B.
+-            lltt::replay(2, 7);
++            TTI_REPLAY(2, 7, 0, 0);
+         }
+         return;
+     }
+@@ -315,7 +314,7 @@ inline void _llk_math_reduce_block_max_row_runtime_(const std::uint32_t dst_inde
+     }
+ 
+     // Replay the 13 instructions to transpose the reduced results
+-    lltt::replay(2, 13);
++    TTI_REPLAY(2, 13, 0, 0);
+ 
+     if constexpr (is_fp32_dest_acc_en)
+     {
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary.h
+index 72d281f072c7..4c302f09eaf3 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary.h
+@@ -12,7 +12,6 @@
+ #include "cmath_common.h"
+ #include "llk_assert.h"
+ #include "llk_math_common.h"
+-#include "lltt.h"
+ #include "tensor_shape.h"
+ #include "tensor_shape_coverage_math.h"
+ 
+@@ -814,7 +813,7 @@ inline void _llk_math_eltwise_binary_init_(std::uint32_t srca_reuse_count = 4)
+ 
+     // Setup eltwise operation for one tile
+     // TTI_REPLAY(0, 10, 0, 1);
+-    lltt::record<lltt::NoExec>(0, 10);
++    TTI_REPLAY(0, 10, 0, 1);
+ 
+     // Dest address is always incremented by 8 in address mode
+     eltwise_op(ADDR_MOD_0); // srca_increment -> 0 | srcb_increment -> 8
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h
+index 693051aee570..230a4e0f975c 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h
+@@ -12,7 +12,6 @@
+ #include "cmath_common.h"
+ #include "llk_assert.h"
+ #include "llk_math_common.h"
+-#include "lltt.h"
+ 
+ #ifndef HF
+ #define HF 0
+@@ -361,7 +360,7 @@ inline void matmul_configure_mop(
+     const std::uint32_t replay_buf_len =
+         (is_in0_16x32 && is_in1_32x16) ? 4 : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16);
+ 
+-    lltt::record(ckernel::math::replay_buf_offset, replay_buf_len);
++    TTI_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 1);
+ 
+     if (is_in1_32x16)
+     {
+@@ -467,7 +466,7 @@ inline void matmul_configure_mop(
+ 
+     // TODO: can we commonize this?
+     constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
+-    ckernel_template tmp(1 /* outer loop */, inner_loops, lltt::replay_insn(ckernel::math::replay_buf_offset, replay_buf_len));
++    ckernel_template tmp(1 /* outer loop */, inner_loops, TT_OP_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0));
+ 
+     if constexpr (high_fidelity)
+     {
+@@ -740,7 +739,7 @@ inline void matmul_configure_mop_throttled(
+         (is_in0_16x32 && is_in1_32x16) ? 4
+                                        : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : replay_buff_len_throttle);
+ 
+-    lltt::record(ckernel::math::replay_buf_offset, replay_buf_len);
++    TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 1);
+     if (!is_in1_32x16 && !is_in1_16x32 && !is_in0_32x16 && !is_in0_16x32)
+     {
+         run_throttled_sequence<THROTTLE_LEVEL, high_fidelity>(t_dim, reuse_a);
+@@ -748,23 +747,23 @@ inline void matmul_configure_mop_throttled(
+ 
+     constexpr std::uint32_t outer_loops        = (THROTTLE_LEVEL > 3) ? 2 : (high_fidelity ? to_underlying(math_fidelity) : 1);
+     const std::uint32_t inner_loops            = (!is_in1_16x32) ? 2 : 1;
+-    constexpr std::uint32_t loop_instruction_0 = (THROTTLE_LEVEL == 5)   ? lltt::replay_insn(ckernel::math::replay_buf_offset + 1, 8)
+-                                                 : (THROTTLE_LEVEL == 4) ? lltt::replay_insn(ckernel::math::replay_buf_offset + 2, 6)
+-                                                                         : lltt::replay_insn(ckernel::math::replay_buf_offset, replay_buff_len_throttle);
+-    constexpr std::uint32_t loop_instruction_1 = (THROTTLE_LEVEL == 5)   ? lltt::replay_insn(ckernel::math::replay_buf_offset + 9, 4)
+-                                                 : (THROTTLE_LEVEL == 4) ? lltt::replay_insn(ckernel::math::replay_buf_offset + 8, 4)
++    constexpr std::uint32_t loop_instruction_0 = (THROTTLE_LEVEL == 5)   ? TT_OP_REPLAY(ckernel::math::replay_buf_offset + 1, 8, 0, 0)
++                                                 : (THROTTLE_LEVEL == 4) ? TT_OP_REPLAY(ckernel::math::replay_buf_offset + 2, 6, 0, 0)
++                                                                         : TT_OP_REPLAY(ckernel::math::replay_buf_offset, replay_buff_len_throttle, 0, 0);
++    constexpr std::uint32_t loop_instruction_1 = (THROTTLE_LEVEL == 5)   ? TT_OP_REPLAY(ckernel::math::replay_buf_offset + 9, 4, 0, 0)
++                                                 : (THROTTLE_LEVEL == 4) ? TT_OP_REPLAY(ckernel::math::replay_buf_offset + 8, 4, 0, 0)
+                                                                          : TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+     ckernel_template tmp(outer_loops, inner_loops, loop_instruction_0, loop_instruction_1);
+ 
+     if constexpr (THROTTLE_LEVEL == 5)
+     {
+-        tmp.set_last_inner_loop_instr(lltt::replay_insn(ckernel::math::replay_buf_offset, 4));
+-        tmp.set_last_outer_loop_instr(lltt::replay_insn(ckernel::math::replay_buf_offset + 13, 3));
++        tmp.set_last_inner_loop_instr(TT_OP_REPLAY(ckernel::math::replay_buf_offset, 4, 0, 0));
++        tmp.set_last_outer_loop_instr(TT_OP_REPLAY(ckernel::math::replay_buf_offset + 13, 3, 0, 0));
+     }
+     else if constexpr (THROTTLE_LEVEL == 4)
+     {
+-        tmp.set_last_inner_loop_instr(lltt::replay_insn(ckernel::math::replay_buf_offset, 4));
+-        tmp.set_last_outer_loop_instr(lltt::replay_insn(ckernel::math::replay_buf_offset + 12, 4));
++        tmp.set_last_inner_loop_instr(TT_OP_REPLAY(ckernel::math::replay_buf_offset, 4, 0, 0));
++        tmp.set_last_outer_loop_instr(TT_OP_REPLAY(ckernel::math::replay_buf_offset + 12, 4, 0, 0));
+     }
+     else
+     {
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_reduce.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_reduce.h
+index 6d7c21b6bf73..49d079bf7a38 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_reduce.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_reduce.h
+@@ -14,7 +14,6 @@
+ #include "cmath_common.h"
+ #include "llk_assert.h"
+ #include "llk_math_common.h"
+-#include "lltt.h"
+ #include "tensor_shape.h"
+ #include "tensor_shape_coverage_math.h"
+ 
+@@ -163,7 +162,7 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
+             constexpr std::uint32_t inner_loops    = high_fidelity ? to_underlying(math_fidelity) : 1;
+             const std::uint32_t replay_start       = ckernel::math::replay_buf_offset;
+ 
+-            lltt::record(replay_start, replay_buf_len);
++            TTI_REPLAY(replay_start, replay_buf_len, 0, 1);
+             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+@@ -173,7 +172,7 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
+             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+             TTI_MVMUL(last_clr, 0, ADDR_MOD_3, 0);
+ 
+-            ckernel_template tmp(1, inner_loops, lltt::replay_insn(replay_start, replay_buf_len));
++            ckernel_template tmp(1, inner_loops, TT_OP_REPLAY(replay_start, replay_buf_len, 0, 0));
+             if constexpr (high_fidelity)
+             {
+                 tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_ABD_F));
+@@ -186,7 +185,7 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
+             const std::uint32_t replay_buf_len = tensor_shape.num_faces_c_dim * 2 * fid_count;
+             const std::uint32_t replay_start   = ckernel::math::replay_buf_offset;
+ 
+-            lltt::record<lltt::NoExec>(replay_start, replay_buf_len);
++            TT_REPLAY(replay_start, replay_buf_len, 0, 1);
+             for (std::uint32_t faces_remaining = tensor_shape.num_faces_c_dim; faces_remaining > 0; faces_remaining--)
+             {
+                 for (std::uint32_t p = 0; p < fid_count - 1; p++)
+@@ -209,7 +208,7 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
+                 }
+             }
+ 
+-            const std::uint32_t replay_op = lltt::replay_insn(replay_start, replay_buf_len);
++            const std::uint32_t replay_op = TT_OP_REPLAY(replay_start, replay_buf_len, 0, 0);
+             ckernel_template tmp(tensor_shape.num_faces_r_dim, 1, replay_op);
+             tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_B));
+             tmp.program();
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_transpose_dest.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_transpose_dest.h
+index 4eab2de2e1bb..d300ee5ac7cb 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_transpose_dest.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_transpose_dest.h
+@@ -13,7 +13,6 @@
+ #include "ckernel_template.h"
+ #include "cmath_common.h"
+ #include "llk_math_common.h"
+-#include "lltt.h"
+ 
+ using namespace ckernel;
+ 
+@@ -57,19 +56,19 @@ inline void transpose_dest_32b()
+     {
+         // Transpose Face 0 hi bits and put back in Dest register.
+         cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
+-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
++        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
+         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // Dest=16, SrcA=0
+ 
+         // Transpose Face 1 hi bits and put back in Dest register.
+-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
++        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
+         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // Dest=32, SrcA=0
+ 
+         // Transpose Face 2 hi bits and put back in Dest register.
+-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
++        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
+         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // Dest=48, SrcA=0
+ 
+         // Transpose Face 3 hi bits and put back in Dest register.
+-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
++        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
+         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12); // Dest=0, SrcA=0
+ 
+         // Since all high bits have been written. We can set the appropriate formats and
+@@ -89,7 +88,7 @@ inline void transpose_dest_32b()
+     {
+         // Transpose Face 0 hi bits and put back in Dest register.
+         cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
+-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
++        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
+         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 12); // Dest=0, SrcA=0
+ 
+         cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Float32));
+@@ -100,12 +99,12 @@ inline void transpose_dest_32b()
+ 
+         // Transpose Face 1 hi bits and move to SrcA
+         cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
+-        lltt::replay(ckernel::math::replay_buf_offset + 8, 5);
+-        lltt::replay(ckernel::math::replay_buf_offset + 5, 3);
++        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 5, 0, 0);
++        TTI_REPLAY(ckernel::math::replay_buf_offset + 5, 3, 0, 0);
+         TTI_MOVB2A(12, ADDR_MOD_0, p_movb2a::MOV_4_ROWS, 28); // Dest=32, SrcA=0
+ 
+         // Transpose Face 2 hi bits and move to Face 1's area in Dest
+-        lltt::replay(ckernel::math::replay_buf_offset + 8, 5);
++        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 5, 0, 0);
+         TTI_MOVB2D(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 0)));
+         TTI_MOVB2D(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 4)));
+         TTI_MOVB2D(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 8)));
+@@ -116,7 +115,7 @@ inline void transpose_dest_32b()
+         TTI_MOVA2D(p_mov::DEST_NORM, 8, ADDR_MOD_0, p_mova2d::MOV_8_ROWS, 8); // Dest=48, SrcA=0
+ 
+         // Transpose Face 3 hi bits and put back in Dest register
+-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
++        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
+         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12);
+ 
+         // Since all high bits have been written. We can set the appropriate formats and
+@@ -279,7 +278,7 @@ inline void transpose_dest_configure_mop()
+ {
+     if constexpr (is_32bit)
+     {
+-        lltt::record<lltt::NoExec>(ckernel::math::replay_buf_offset, 16);
++        TTI_REPLAY(ckernel::math::replay_buf_offset, 16, 0, 1);
+ 
+         TTI_MOVD2B(p_mov::DEST_32B_LOW, 16, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
+         TTI_MOVD2B(p_mov::DEST_32B_LOW, 20, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
+@@ -303,7 +302,7 @@ inline void transpose_dest_configure_mop()
+         TTI_MOVB2D(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 4);
+         TTI_MOVB2D(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 8);
+ 
+-        std::uint32_t loop_op_0          = lltt::replay_insn(ckernel::math::replay_buf_offset, 8);
++        std::uint32_t loop_op_0          = TT_OP_REPLAY(ckernel::math::replay_buf_offset, 8, 0, 0);
+         std::uint32_t loop_op_1          = TT_OP_MOVB2A(12, ADDR_MOD_2, p_movb2a::MOV_4_ROWS, 28);
+         std::uint32_t loop_op_last_outer = TT_OP_MOVB2A(12, ADDR_MOD_3, p_movb2a::MOV_4_ROWS, 28);
+ 
+@@ -313,7 +312,7 @@ inline void transpose_dest_configure_mop()
+     }
+     else
+     {
+-        lltt::record(16, 15);
++        TTI_REPLAY(16, 15, 0, 1);
+ 
+         // ABCD
+         TTI_MOVB2A(0, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 16);
+@@ -344,13 +343,13 @@ inline void transpose_dest_configure_mop()
+         // Face 3: 4x MOVD2B, TRNSPSRCB, 4x MOVB2D, dst += 16 (EFGHIJKLM..)
+         // Face 1: 2x MOVA2D (2x dst -= 16) (..NO)
+ 
+-        std::uint32_t EFGHIJKLM   = lltt::replay_insn(20, 9);
+-        std::uint32_t EFGHI       = lltt::replay_insn(20, 5);
+-        std::uint32_t ABCDEFG     = lltt::replay_insn(16, 7);
++        std::uint32_t EFGHIJKLM   = TT_OP_REPLAY(20, 9, 0, 0);
++        std::uint32_t EFGHI       = TT_OP_REPLAY(20, 5, 0, 0);
++        std::uint32_t ABCDEFG     = TT_OP_REPLAY(16, 7, 0, 0);
+         std::uint32_t P           = TT_OP_MOVD2B(p_mov::DEST_NORM, 28, ADDR_MOD_2, p_movd2b::MOV_4_ROWS, 12); // dst -= 16
+-        std::uint32_t IJKL        = lltt::replay_insn(24, 4);
++        std::uint32_t IJKL        = TT_OP_REPLAY(24, 4, 0, 0);
+         std::uint32_t Q           = TT_OP_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12); // dst += 32
+-        std::uint32_t EFGHIJKLMNO = lltt::replay_insn(20, 11);
++        std::uint32_t EFGHIJKLMNO = TT_OP_REPLAY(20, 11, 0, 0);
+ 
+         // The following MOP config simply runs the above 7 instructions in order (when executed with zmask 0b10):
+         ckernel_unpack_template tmp(true, true, EFGHIJKLM, EFGHI, ABCDEFG, P, /* skip A */ Q, /* B */ IJKL, /* skip B */ EFGHIJKLMNO);
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_pack_untilize.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_pack_untilize.h
+index 452fc1f421ce..8b3928767eb3 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_pack_untilize.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_pack_untilize.h
+@@ -13,7 +13,6 @@
+ #include "llk_assert.h"
+ #include "llk_defs.h"
+ #include "llk_pack_common.h"
+-#include "lltt.h"
+ #include "sfpi.h"
+ 
+ using namespace ckernel;
+@@ -135,7 +134,7 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
+         if (block_ct_dim != full_ct_dim)
+         {
+             const std::uint32_t replay_buf_len = 10;
+-            lltt::record(ckernel::packer::replay_buf_offset, replay_buf_len);
++            TTI_REPLAY(ckernel::packer::replay_buf_offset, replay_buf_len, 0, 1);
+             TTI_PACR(ADDR_MOD_3, 0, 0xf, 0, 0, 1, 1); // close block
+             // update l1 address
+             TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR, p_gpr_pack::OUTPUT_ADDR, p_gpr_pack::OUTPUT_ADDR_OFFSET);
+@@ -266,7 +265,7 @@ inline void _llk_pack_untilize_(
+             TTI_ADDRCRXY(p_setadc::PAC, 0, 0, 1, 0, 0b0010); // Read new row in the tile
+             if constexpr (block_ct_dim != full_ct_dim)
+             {
+-                lltt::replay(ckernel::packer::replay_buf_offset, 10); // update row address
++                TTI_REPLAY(ckernel::packer::replay_buf_offset, 10, 0, 0); // update row address
+             }
+         }
+     }
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_A.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_A.h
+index f87c3b015c34..e9f44a573d29 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_A.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_A.h
+@@ -14,7 +14,6 @@
+ #include "cunpack_common.h"
+ #include "llk_assert.h"
+ #include "llk_unpack_common.h"
+-#include "lltt.h"
+ #include "sfpi.h"
+ #include "tensor_shape.h"
+ #include "tensor_shape_coverage_unpack.h"
+@@ -115,13 +114,13 @@ inline void _llk_unpack_A_mop_config_(
+     static constexpr std::uint32_t srca_set_z_1           = TT_OP_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 1, 0b0001);  // set srcA ch0_z = 1
+     static constexpr std::uint32_t srcb_set_z_2           = TT_OP_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 2, 0b0001);  // set srcB ch0_z = 2
+     static constexpr std::uint32_t srcb_clear_z           = TT_OP_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0001);  // set srcB ch0_z = 0
+-    lltt::record(0, 4);
++    TTI_REPLAY(0, 4, 0, 1);
+     TTI_UNPACR_NOP(SrcA, p_unpacr_nop::UNP_ZEROSRC);
+     TTI_UNPACR_NOP(SrcA, p_unpacr_nop::UNP_SET_DVALID);
+     TTI_UNPACR(SrcB, 0b1 /*Z inc*/, 0, 0, 0, 1 /* Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+     TTI_UNPACR(SrcB, 0b1 /*Z inc*/, 0, 0, 0, 1 /* Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+-    static constexpr std::uint32_t unpack_srca_zerosrc_set_dvalid = lltt::replay_insn(0, 2);
+-    static constexpr std::uint32_t unpack_srcb_unpack_srcb        = lltt::replay_insn(2, 2);
++    static constexpr std::uint32_t unpack_srca_zerosrc_set_dvalid = TT_OP_REPLAY(0, 2, 0, 0);
++    static constexpr std::uint32_t unpack_srcb_unpack_srcb        = TT_OP_REPLAY(2, 2, 0, 0);
+ 
+     if (should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format))
+     {
+@@ -195,7 +194,7 @@ inline void _llk_unpack_A_mop_config_(
+         if (transpose_of_faces)
+         {
+             constexpr std::uint32_t replay_buf_len = 3;
+-            lltt::record(4, replay_buf_len);
++            TTI_REPLAY(4, replay_buf_len, 0, 1);
+             TTI_UNPACR_NOP(SrcB, p_unpacr_nop::UNP_ZEROSRC);
+             TTI_UNPACR_NOP(SrcB, p_unpacr_nop::UNP_SET_DVALID);
+             if (num_faces > 2)
+@@ -209,7 +208,7 @@ inline void _llk_unpack_A_mop_config_(
+ 
+             const std::uint32_t outerloop = num_faces < 4 ? 1 : 2;
+             const std::uint32_t innerloop = num_faces < 2 ? 1 : 2;
+-            ckernel_template tmp(outerloop, innerloop, lltt::replay_insn(4, replay_buf_len)); // Unpack faces 0/2 && 1/3 to srcA
++            ckernel_template tmp(outerloop, innerloop, TT_OP_REPLAY(4, replay_buf_len, 0, 0)); // Unpack faces 0/2 && 1/3 to srcA
+                                                                                               // or 0/1 for 2 face tile
+             if (num_faces > 2)
+             {
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB.h
+index 2f5df6dc4785..063a84958798 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB.h
+@@ -15,7 +15,6 @@
+ #include "llk_assert.h"
+ #include "llk_defs.h"
+ #include "llk_unpack_common.h"
+-#include "lltt.h"
+ #include "tensor_shape.h"
+ #include "tensor_shape_coverage_unpack.h"
+ 
+@@ -383,7 +382,7 @@ inline void _llk_unpack_bcastA_B_init_()
+ 
+     */
+ 
+-    lltt::record<lltt::NoExec>(0, 16);
++    TTI_REPLAY(0, 16, 0, 1);
+     // ************************************
+     // F0
+     TTI_UNPACR(SrcA, ADDRMOD_CH1Y_1_CH1Z_0_CH0Y_0_CH0Z_0, 0, 0, 0, 1, 0 /* dvalid */, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB_matmul.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB_matmul.h
+index 2d0da5573c0c..5b1ae563c40b 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB_matmul.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB_matmul.h
+@@ -14,7 +14,6 @@
+ #include "cunpack_common.h"
+ #include "llk_assert.h"
+ #include "llk_unpack_common.h"
+-#include "lltt.h"
+ #include "sfpi.h"
+ 
+ using namespace ckernel;
+@@ -63,7 +62,7 @@ inline void _llk_unpack_AB_matmul_mop_config_(
+     if (reuse_a)
+     {
+         static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled!");
+-        lltt::record(0, replay_buf_prog_len);
++        TTI_REPLAY(0, replay_buf_prog_len, 0, 1);
+         if (unpA_partial_face)
+         {
+             TTI_UNPACR_NOP(SrcA, p_unpacr_nop::UNP_ZEROSRC);
+@@ -116,7 +115,7 @@ inline void _llk_unpack_AB_matmul_mop_config_(
+     else
+     {
+         static_assert(kernel_broadcast_a <= 1, "kernel_broadcast>1 on matmul input 0 is not supported with reuse enabled!");
+-        lltt::record(0, replay_buf_prog_len);
++        TTI_REPLAY(0, replay_buf_prog_len, 0, 1);
+         if (unpB_partial_face)
+         {
+             TTI_UNPACR_NOP(SrcB, p_unpacr_nop::UNP_ZEROSRC);
+@@ -170,11 +169,11 @@ inline void _llk_unpack_AB_matmul_mop_config_(
+     ckernel_unpack_template tmp = ckernel_unpack_template(
+         false,                                    // src B
+         false,                                    // halo - just used for 4 unpacks
+-        lltt::replay_insn(0, replay_buf_run_len), // runs when context is 0
++        TT_OP_REPLAY(0, replay_buf_run_len, 0, 0), // runs when context is 0
+         0,
+         0,
+         0,
+-        lltt::replay_insn(replay_buf_run_len, replay_buf_run_len), // runs when context is 1
++        TT_OP_REPLAY(replay_buf_run_len, replay_buf_run_len, 0, 0), // runs when context is 1
+         0,
+         0);
+ 
+diff --git a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB_reduce.h b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB_reduce.h
+index 588def40d6dc..8b77cdd71f7e 100644
+--- a/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB_reduce.h
++++ b/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_unpack_AB_reduce.h
+@@ -23,7 +23,6 @@
+ #include "cunpack_common.h"
+ #include "llk_assert.h"
+ #include "llk_unpack_common.h"
+-#include "lltt.h"
+ #include "tensor_shape.h"
+ #include "tensor_shape_coverage_unpack.h"
+ 
+@@ -110,15 +109,15 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
+         if (_llk_unpack_AB_reduce_scaler_whole_tile_(tensor_shape, tensor_shape_scaler))
+         {
+             constexpr std::uint32_t whole_tile_replay_len = 2;
+-            lltt::record<lltt::NoExec>(0, whole_tile_replay_len);
++            TTI_REPLAY(0, whole_tile_replay_len, 0, 1);
+             TTI_UNPACR(SrcA, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+             TTI_UNPACR(SrcB, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+-            ckernel_template tmp(1, 1, lltt::replay_insn(0, whole_tile_replay_len));
++            ckernel_template tmp(1, 1, TT_OP_REPLAY(0, whole_tile_replay_len, 0, 0));
+             tmp.program();
+             return;
+         }
+         const std::uint32_t replay_len = (clear_scaler ? 1 : 0) + 3;
+-        lltt::record<lltt::NoExec>(0, replay_len);
++        TTI_REPLAY(0, replay_len, 0, 1);
+         if (clear_scaler)
+         {
+             TTI_UNPACR_NOP(p_unpacr_nop::UNP0, p_unpacr_nop::UNP_ZEROSRC);
+@@ -127,7 +126,7 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
+         TTI_UNPACR(SrcA, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+         TTI_UNPACR(SrcB, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+ 
+-        ckernel_template tmp(1, 1, lltt::replay_insn(0, replay_len));
++        ckernel_template tmp(1, 1, TT_OP_REPLAY(0, replay_len, 0, 0));
+         tmp.program();
+         return;
+     }
+@@ -143,7 +142,7 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
+     const bool clear_scaler       = swap_operands && _llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler);
+ 
+     const std::uint32_t replay_len = (clear_data ? 1 : 0) + (clear_scaler ? 1 : 0) + 2;
+-    lltt::record<lltt::NoExec>(0, replay_len);
++    TT_REPLAY(0, replay_len, 0, 1);
+     if (clear_data)
+     {
+         TTI_UNPACR_NOP(data_unpacker, data_clear_val);
+@@ -155,7 +154,7 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
+     TTI_UNPACR(SrcA, 0b01 /*ch0_z+=1*/, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+     TTI_UNPACR(SrcB, 0b01 /*ch0_z+=1*/, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+ 
+-    ckernel_template tmp(outerloop, innerloop, lltt::replay_insn(0, replay_len));
++    ckernel_template tmp(outerloop, innerloop, TT_OP_REPLAY(0, replay_len, 0, 0));
+     if (wrap_scaler)
+     {
+         tmp.set_end_op(TT_OP_SETADCZW(scaler_adc, 0, 0, 0, 0, 0b0001));

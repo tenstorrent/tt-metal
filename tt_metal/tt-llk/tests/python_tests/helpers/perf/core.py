@@ -1229,6 +1229,7 @@ class PerfConfig(TestConfig):
                 self.passed_templates,
                 self.passed_runtimes,
             )
+            sweep.insert(0, "code_shift", TestConfig.CODE_SHIFT)
             counter_combined = sweep.merge(counter_run_results, how="cross")
             PerfConfig.COUNTER_REPORT.append(counter_combined, label=self.test_name)
 
