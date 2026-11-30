@@ -677,8 +677,8 @@ Nothing is left for this task. If the user wants the can flaw to count against i
 `("image", 8)` in `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO_MYSTIC_025]` from `get_num_frames(10)` to `get_num_frames(6)`
 in its own commit (costs 2.6 s a clip on those jobs; 6 s image jobs keep Sol).
 
-Instrument miss found after the reports of 17:56 PST went out, and how it is repaired (written 18:00 PST 11-29, before
-any can picture, key or mark of this second look exists)
+Instrument miss found after the reports of 17:56 PST went out, and how it is repaired (committed 17:58:42 PST 11-29 as 042afa0f434,
+before any can picture, key or mark of this second look existed)
 - Miss: the blind detail windows are picked by the fine-detail measure and need not cover the object that is flawed.
   For mystic-i2v-10s-8 seed 4243 neither window shows the drink can, where the first look (line "seed 4243, the drink
   can's print is clearly softer, frames 150-237") had the default softer; the readers saw that can only at half size
@@ -701,3 +701,20 @@ any can picture, key or mark of this second look exists)
   (fur, spines, fabric) that only differs.
 - The stricter of the two readers' verdicts stands, as before. A failing image 10 s cell: `("image", 8)` of the 0.25
   fuse goes from `get_num_frames(10)` to `get_num_frames(6)`; if image 6 s fails too the entry comes out.
+
+Second look, image cells: marks in at 18:00 PST (`can-marks-r1.json`, `can-marks-r2.json`, key `can-key.json`; the
+overview showed the can inside the fixed window on all 8 pairs, no window moved)
+- Reader 1: the default worse on 6 of 8 pairs (10 s: 4243, 4255, 4261; 6 s: 4243, 4255, 4261), dense worse on 0.
+  Reader 2: the default worse on 5 of 8 (10 s: 4243, 4249, 4255; 6 s: 4255, 4261), dense worse on 0. Every mark is
+  the can's print or label: softer, blurred, washed out or smeared. No seams.
+- The verdicts follow below, after the text cell's can pairs.
+
+Second look, text cell (written 18:05 PST, before any picture, key or mark of it exists; this takes back the line
+"The text cell is left out" above, in the stricter direction only)
+- Why: the image cells' second look shows the first look's pictures missed the can's softer print on most pairs, so
+  mystic-t2v-10s-8's first-look pass rests on the same weak pictures for the one flaw the default is now known to make.
+- The four ex2 seeds of mystic-t2v-10s-8 (4243, 4249, 4255, 4261). Window per pair: 672x576, placed by this run on
+  an overview of both arms at quarter size so that it holds the can in both arms at the four frames, the same window
+  for both arms; a pair whose clips show no can, or whose can does not fit one window in both arms, is left out and
+  named. Pictures, key (`can-key.json`, added to), readers, prompt, counting, "by kind" and the stricter-reader rule:
+  as for the image cells. Marks: `can-marks-t-r<1|2>.json`.

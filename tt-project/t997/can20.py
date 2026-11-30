@@ -4,9 +4,11 @@ blind20.py's detail windows are picked by the fine-detail measure and missed the
 Here: the four seeds of the can request (ex2) of the two image cells, one full-size 672x576 window, the same for both
 arms, at 62%, 75%, 87% and 97% of the clip, A beside B in an order drawn per pair; 2 pictures a pair (2 frames each)
 in <sheet>/can/, the key in <data>/m025/post/can-key.json, apart from the pictures.
-can20.py overview  writes <data>/m025/post/can-overview.jpg first: the dense arm at quarter size with the window drawn,
-to check the can is inside it (WIN moves a pair's window, the same for both arms).
-Run: tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t997/can20.py [overview]
+can20.py overview  writes <data>/m025/post/can-overview[-t].jpg first: both arms at quarter size with the window
+drawn, to check the can is inside it (WIN moves a pair's window, the same for both arms).
+can20.py [overview] t  does the text cell's four pairs instead (mystic-t2v-10s-8; no shared first image, so WIN holds
+a window per pair); the key file is added to, not rewritten.
+Run: tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t997/can20.py [overview] [t]
 """
 from __future__ import annotations
 
@@ -22,7 +24,9 @@ import cells20 as X  # noqa: E402
 import closer025  # noqa: E402
 from blind20 import label  # noqa: E402
 
-CELLS, SEEDS = ("mystic-i2v-10s-8", "mystic-i2v-6s-8"), tuple(s for s in X.C.SEEDS if X.EX.get(s) == "ex2")
+TEXT = sys.argv[-1] == "t"
+CELLS = ("mystic-t2v-10s-8",) if TEXT else ("mystic-i2v-10s-8", "mystic-i2v-6s-8")
+SEEDS = tuple(s for s in X.C.SEEDS if X.EX.get(s) == "ex2")
 FRACS, CW, CH = (0.62, 0.75, 0.87, 0.97), 672, 576
 WIN = {}  # pair name -> (x0, y0) where the default window misses the can
 
@@ -36,22 +40,23 @@ def pairs():
 
 
 def overview():
-    rows = list(pairs())
+    rows = [(name, c, clips[a], win) for name, c, clips, win in pairs() for a in X.C.ARMS]
     sheet = Image.new("RGB", (336 * len(FRACS), 192 * len(rows)))
-    for r, (name, c, clips, (x0, y0)) in enumerate(rows):
+    for r, (name, c, clip, (x0, y0)) in enumerate(rows):
         picks = [int(c["frames"] * f) for f in FRACS]
-        for k, frame in enumerate(closer025.frames(clips["dense"], picks)):
+        for k, frame in enumerate(closer025.frames(clip, picks)):
             sheet.paste(Image.fromarray(frame).resize((336, 192), Image.LANCZOS), (k * 336, r * 192))
             ImageDraw.Draw(sheet).rectangle((k * 336 + x0 // 4, r * 192 + y0 // 4, k * 336 + (x0 + CW) // 4 - 1, r * 192 + (y0 + CH) // 4 - 1), outline=(255, 255, 0))
         ImageDraw.Draw(sheet).text((4, r * 192 + 2), name, fill=(255, 255, 0), stroke_width=2, stroke_fill=(0, 0, 0))
-    sheet.save(X.C.POST / "can-overview.jpg", quality=90)
-    print(X.C.POST / "can-overview.jpg")
+    path = X.C.POST / f"can-overview{'-t' if TEXT else ''}.jpg"
+    sheet.save(path, quality=90)
+    print(path)
 
 
 def main():
     out, keyfile = X.C.SHEET / "can", X.C.POST / "can-key.json"
     out.mkdir(parents=True, exist_ok=True)
-    key = {}
+    key = json.loads(keyfile.read_text()) if keyfile.exists() else {}
     for name, c, clips, (x0, y0) in pairs():
         order = list(X.C.ARMS)
         random.Random(f"t997 can {name}").shuffle(order)
@@ -71,4 +76,4 @@ def main():
 
 
 if __name__ == "__main__":
-    overview() if sys.argv[1:] == ["overview"] else main()
+    overview() if sys.argv[1:2] == ["overview"] else main()
