@@ -17,20 +17,16 @@
 #include <thread>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
 
 #include "tt_metal/impl/context/metal_context.hpp"
 #include "tt_metal/impl/kernels/kernel.hpp"
 #include "tt_metal/impl/program/program_impl.hpp"
+#include "tt_metal/impl/program/slow_dispatch.hpp"  // LaunchProgramAsync, WaitProgramDone
 #include "tt_metal/llrt/hal.hpp"
 
-namespace tt::tt_metal::slow_dispatch {
-void WriteRuntimeArgsToDevice(IDevice& device, Program& program, bool force_slow_dispatch);
-void LaunchProgramAsync(IDevice& device, Program& program, bool force_slow_dispatch);
-void WaitProgramDone(IDevice& device, const Program& program);
-}  // namespace tt::tt_metal::slow_dispatch
 
 namespace ttnn::operations::bringup::flat_routed_expert {
 
