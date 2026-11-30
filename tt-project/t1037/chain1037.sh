@@ -42,7 +42,7 @@ yield_1036() {
   local n=0
   while [ $n -lt 20 ]; do
     bash $P/t1036/wait1036.sh all > /dev/null 2>&1 && return 0
-    pgrep -f "t1036/chain1036[.]sh" > /dev/null 2>&1 || return 0
+    grep -qsa "t1036/chain1036[.]sh" /proc/[0-9]*/cmdline || return 0  # read only: is its chain alive
     tt-device-mcp status 2>/dev/null | awk '/^RECENT/ { exit } /t1036\/run1036/ { f = 1 } END { exit !f }' && return 0
     n=$((n + 1)); sleep 60
   done
