@@ -626,3 +626,17 @@ Next wake: postx20 = the blind look (subagents read `<sheet>/m025/x20/blind/*.jp
 `x20/m025/post/blind-key.json` is applied), the per-pair table and the three cells' verdicts by the rule written
 in Run 3659, then `ttp obligation receipt o225` for this task's part (all 20 judged). runx20 ended 1 or 6 =
 relaunch under a new name, new rc file in `wait997.watchers`, postx20 relaunched on it.
+
+## Run 3708 (11-29, from 17:44 PST): the extension is rendered and scored; the blind look
+
+Event postx20 (probe 17:44 PST): runx20 rc 0, postx20 rc 0 (17:44:22 PST, score lines left 0 0 0), 60 pairs in the
+key, 120 pictures in `<sheet>/m025/x20/blind/`.
+
+How the blind look is run (written at 17:55 PST, before any mark exists and before this run opened the key)
+- Two independent readers per pair (subagents; 10 pairs each; reader 1 on the run's model, reader 2 on opus), given
+  only the pictures' folder and the pair names. Marks go to `x20/m025/post/blind-marks-r<1|2>-<cell>-<a|b>.json`.
+- Reader 1's marks decide by the rule written in Run 3659 (d - e and the kind of flaw). Reader 2 is a check: if
+  reader 2's marks alone give a cell a stricter verdict than reader 1's, the stricter verdict stands. Never the
+  looser one.
+- Seams or grid artifacts marked in the default arm by either reader: this run opens that pair's pictures itself
+  before the verdict; confirmed = the cell fails.
