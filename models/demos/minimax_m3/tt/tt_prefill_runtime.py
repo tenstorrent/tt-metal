@@ -109,16 +109,17 @@ def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[
     be served (missing, not image rows, a key the store rejects or cannot read). Without isolate, a failed fetch raises.
 
     A bad key fails the whole batch, so a one-byte fetch per key finds the bad ones and the rest are fetched together
-    again, until a batch succeeds; a store that is down fails every key the same way. When no key is found bad, the
-    batch is retried once before the rest fail. A value on another host is a view into the reader's buffer that the
-    next fetch overwrites, so the values the splice uses come from that one last fetch."""
+    again, until a batch succeeds. When no key is found bad, the batch is retried once; if it fails again (a store that
+    is down, or a batch too large for the reader's buffer), each key is read alone and fails on its own. A value on
+    another host is a view into the reader's buffer that the next fetch overwrites, so the values the splice uses come
+    from one last batch, or are copied out of each lone read."""
     keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
     errors, retried = {}, False
     for _ in range(len(keys) + 2):  # one retry, then each round drops at least one key; the last fetches none
         try:
             bufs = reader.fetch_batch([FetchRequest(k) for k in keys]) if keys else []
             break
-        except (Missing, ValueError, StoreUnavailable) as e:
+        except (Missing, ValueError, StoreUnavailable):
             if not isolate:
                 raise
             bad = {}
@@ -130,7 +131,16 @@ def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[
             if not bad and not retried:
                 retried = True
                 continue
-            errors.update(bad or {k: e for k in keys})
+            if not bad:
+                bufs = []
+                for k in keys:
+                    try:
+                        bufs.append(bytes(reader.fetch_batch([FetchRequest(k)])[0]))
+                    except (Missing, ValueError, StoreUnavailable) as read_error:
+                        errors[k] = read_error
+                keys = [k for k in keys if k not in errors]
+                break
+            errors.update(bad)
             keys = [k for k in keys if k not in errors]
     values = {}
     for key, buf in zip(keys, bufs, strict=True):
@@ -417,7 +427,9 @@ class TtPrefillRuntime:
 
         A chunk with an image that cannot be served fails its request alone: it is reported through
         _chunk_failure_sink, its image positions keep their token embeddings, and the other chunks splice as usual.
-        This runs in the embedding, before the forward's first layer, which is when the consumer needs the report."""
+        This runs in the embedding, before the forward's first layer, which is when the consumer needs the report. It
+        is sent once refill has copied the other chunks' rows: a full ring can hold it past the store's lease on the
+        fetched values."""
         if not media_refs:
             return None
         sink = self._chunk_failure_sink
@@ -431,16 +443,19 @@ class TtPrefillRuntime:
                 failed.setdefault(ref.chunk_index, errors[ref.media_key])
             elif len(rows) != ref.num_tokens:
                 failed.setdefault(ref.chunk_index, ValueError(f"{ref}: stored value has {len(rows)} tokens"))
-        if failed:
-            if sink is None:
-                raise next(iter(failed.values()))
+        if failed and sink is None:
+            raise next(iter(failed.values()))
+
+        def report_failed():
             for k, e in failed.items():
                 c = chunks[k]
                 logger.error(f"prefill: failing slot {c.slot_id} chunk [{c.actual_start}, {c.actual_end}): {e!r}")
                 sink.chunk_failed(c.slot_id, c.actual_start, c.actual_end)
-            media_refs = [ref for ref in media_refs if ref.chunk_index not in failed]
-            if not media_refs:
-                return None
+
+        media_refs = [ref for ref in media_refs if ref.chunk_index not in failed]
+        if not media_refs:
+            report_failed()
+            return None
         cfg = self.config
         by_position = not self.model.embedding.shard_vocab_on_sp
         plan = plan_media_splice(
@@ -464,6 +479,7 @@ class TtPrefillRuntime:
                 by_position=by_position,
             )
         buffers.refill(plan)
+        report_failed()
         return buffers
 
     def compile(self, kv_cache) -> None:

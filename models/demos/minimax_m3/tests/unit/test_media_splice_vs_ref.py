@@ -391,13 +391,16 @@ def test_bad_media_fails_only_its_chunk(bad):
     errors = {"rejected_key": ValueError("not valid UTF-8"), "unreadable_key": StoreUnavailable("2 replicas")}
     store = RejectingStore(embs, other, errors[bad]) if bad in errors else Store(embs)
     runtime = runtime_with(store, sp=sp, chunk_size=chunk, mesh_shape=(sp, 1))
-    failed, plans = [], []
-    runtime._chunk_failure_sink = SimpleNamespace(chunk_failed=lambda *chunk_range: failed.append(chunk_range))
-    runtime._media_splice_buffers = SimpleNamespace(refill=plans.append)
+    failed, plans, order = [], [], []
+    runtime._chunk_failure_sink = SimpleNamespace(
+        chunk_failed=lambda *chunk_range: (failed.append(chunk_range), order.append("failed"))
+    )
+    runtime._media_splice_buffers = SimpleNamespace(refill=lambda plan: (plans.append(plan), order.append("refill")))
 
     TtPrefillRuntime._media_splice(runtime, chunks, refs)
 
     assert failed == [(1, 0, chunk)]
+    assert order == ["refill", "failed"], "the report waits on the ring, so the other images are copied first"
     u16 = lambda r: embs[r.media_key].view(torch.int16).numpy().view(np.uint16)
     want = plan_media_splice(refs[:1], chunks, u16, sp, chunk // sp)
     assert len(plans) == 1 and torch.equal(plans[0].lookup, want.lookup)
@@ -455,6 +458,44 @@ def test_a_briefly_unreadable_value_is_retried_once():
     assert failed == []
     u16 = lambda r: embs[r.media_key].view(torch.int16).numpy().view(np.uint16)
     assert torch.equal(plans[0].lookup, plan_media_splice(refs, chunks, u16, sp, chunk // sp).lookup)
+
+
+class SizeCappedStore(SharedBufferStore):
+    """Fails a fetch_batch of more than `cap` bytes, as the store does when it cannot register a read buffer that
+    large."""
+
+    def __init__(self, embs: dict, cap: int):
+        super().__init__(embs)
+        self.cap = cap
+
+    def fetch_batch(self, requests) -> list:
+        if sum(len(value) for value in Store.fetch_batch(self, requests)) > self.cap:
+            raise StoreUnavailable("registering a read buffer")
+        return super().fetch_batch(requests)
+
+
+def test_a_batch_too_large_to_read_reads_each_image_alone():
+    """A batch that fails for its size while every image reads on its own: each is read alone and copied out before
+    the next read overwrites the buffer, and no chunk fails."""
+    sp, chunk = 2, 128
+    a, b = bytes([1]) * 32, bytes([2]) * 32
+    embs = {a: torch.randn(30, HIDDEN).to(torch.bfloat16), b: torch.randn(20, HIDDEN).to(torch.bfloat16)}
+    chunks = [PrefillChunk(0, 0, chunk), PrefillChunk(1, 0, chunk)]
+    refs = [MediaRef(0, 10, 40, a), MediaRef(1, 20, 40, b)]
+    store = SizeCappedStore(embs, cap=len(Store.value(embs[a])))
+    runtime = runtime_with(store, sp=sp, chunk_size=chunk, mesh_shape=(sp, 1))
+    failed, got = [], []
+    runtime._chunk_failure_sink = SimpleNamespace(chunk_failed=lambda *chunk_range: failed.append(chunk_range))
+    runtime._media_splice_buffers = SimpleNamespace(
+        refill=lambda plan: got.extend(run.rows.copy() for run in plan.runs)
+    )
+
+    TtPrefillRuntime._media_splice(runtime, chunks, refs)
+
+    assert failed == []
+    u16 = lambda r: embs[r.media_key].view(torch.int16).numpy().view(np.uint16)
+    want = [run.rows for run in plan_media_splice(refs, chunks, u16, sp, chunk // sp).runs]
+    assert len(got) == len(want) and all(np.array_equal(g, w) for g, w in zip(got, want))
 
 
 def test_missing_media_refetches_the_rest_in_one_batch():
