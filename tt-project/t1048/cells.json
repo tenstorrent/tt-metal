@@ -820,9 +820,116 @@
   "forwards": 8
  },
  "split-subset-mystic": {
-  "state": "not rendered yet",
+  "state": "done",
+  "attention": "dense (all 8 forwards dense)",
+  "switches": [
+   "sdpa"
+  ],
+  "worst_tenth": 0.0297,
+  "spike_height": 0.0282,
+  "lower_of_4": 4,
+  "verdict": "closes the gap",
+  "share_of_full_gain_pct": 67.4,
+  "clip_s": 27.181,
+  "added_s": 10.413,
+  "over_target_s": 23.481,
+  "at_chili": false,
+  "softer": false,
   "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
   "file": "Mystic 0.25",
   "forwards": 8
+ },
+ "turbo8-sol-qkv": {
+  "state": "done",
+  "attention": "Sol (3 dense forwards, then 5 sparse)",
+  "switches": [
+   "qkv"
+  ],
+  "file": "10Eros-Max v1.0 Turbo",
+  "forwards": 8,
+  "export": "export: /v1 path, x264 ultrafast crf 20, no sharpen",
+  "pairs": 12,
+  "planned": 12,
+  "worst_tenth_control": 0.0564,
+  "worst_tenth": 0.0468,
+  "spike_height_control": 0.0518,
+  "spike_height": 0.0427,
+  "seed_spread": [
+   0.0078,
+   0.008
+  ],
+  "lower_of_pairs": 12,
+  "verdict": "lowers it beyond the seed spread",
+  "verdict_spike_height": "lowers it beyond the seed spread",
+  "consistent_small": false,
+  "passes": true,
+  "clip_s": 14.966,
+  "added_s": 0.781,
+  "over_target_s": 11.266,
+  "at_chili": false,
+  "softer": false,
+  "bg_outside": false
+ },
+ "mystic025-8-dense-qkv": {
+  "state": "done",
+  "attention": "dense (all 8 forwards dense, H3_SOL_DENSE_JOB=1)",
+  "switches": [
+   "qkv"
+  ],
+  "file": "Mystic 0.25",
+  "forwards": 8,
+  "export": "export: /v1 path, x264 ultrafast crf 20, no sharpen",
+  "pairs": 16,
+  "planned": 16,
+  "worst_tenth_control": 0.0447,
+  "worst_tenth": 0.0411,
+  "spike_height_control": 0.0415,
+  "spike_height": 0.0376,
+  "seed_spread": [
+   0.0067,
+   0.0062
+  ],
+  "lower_of_pairs": 13,
+  "verdict": "no change (inside the seed spread)",
+  "verdict_spike_height": "no change (inside the seed spread)",
+  "consistent_small": true,
+  "passes": false,
+  "clip_s": 17.804,
+  "added_s": 0.851,
+  "over_target_s": 14.104,
+  "at_chili": false,
+  "softer": false,
+  "bg_outside": true
+ },
+ "turbo6-sol-qkv": {
+  "state": "done",
+  "attention": "Sol (3 dense forwards, then 3 sparse)",
+  "switches": [
+   "qkv"
+  ],
+  "file": "10Eros-Max v1.0 Turbo",
+  "forwards": 6,
+  "export": "export: /v1 path, x264 ultrafast crf 20, no sharpen",
+  "pairs": 12,
+  "planned": 12,
+  "worst_tenth_control": 0.0588,
+  "worst_tenth": 0.0484,
+  "spike_height_control": 0.0543,
+  "spike_height": 0.045,
+  "seed_spread": [
+   0.0057,
+   0.0062
+  ],
+  "lower_of_pairs": 12,
+  "verdict": "lowers it beyond the seed spread",
+  "verdict_spike_height": "lowers it beyond the seed spread",
+  "consistent_small": false,
+  "passes": true,
+  "clip_s": 12.379,
+  "added_s": 0.737,
+  "over_target_s": 8.679,
+  "at_chili": false,
+  "softer": false,
+  "bg_outside": false
  }
 }
