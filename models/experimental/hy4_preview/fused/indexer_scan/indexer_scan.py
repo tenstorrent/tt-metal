@@ -138,6 +138,10 @@ class ScanConfig:
     # [32 dims x 32 heads]: what a query assembled on the chips from per-head pieces is (layer_attn/PLAN.md section
     # 21). Default (None): off, unless HY4_SCAN_QT_ROWS=1 (tests: every case of the piece in this form).
     query_rows: bool | None = None
+    # the reader takes the query and the zeros of its mask tiles with the step page instead of reading the query
+    # afterwards and zeroing 4 KB (8 KB with a centre) word by word (kernels/scan_reader.cpp HY4_SCAN_FAST_SETUP):
+    # the same bytes for the compute kernel. Default (None): off, unless HY4_SCAN_FAST_SETUP=1.
+    fast_setup: bool | None = None
     # measurement only (results are garbage): 1 = no key reads from DRAM, 2 = no scoring arithmetic, 4 = every
     # kernel returns at once (the program's launch floor), 8 = with 4: the program carries no semaphores
     ablate: int = 0
@@ -147,6 +151,9 @@ class ScanConfig:
         assert self.selectors in ("dram", "l1"), self.selectors
         if self.query_rows is None:
             self.query_rows = os.environ.get("HY4_SCAN_QT_ROWS") == "1"
+        if self.fast_setup is None:
+            self.fast_setup = os.environ.get("HY4_SCAN_FAST_SETUP") == "1"
+        self.fast_setup = bool(self.fast_setup) and self.stream_depth > 0 and self.selectors == "l1" and not self.ablate
         assert 1 <= self.users <= 8
         assert self.stripe_rows % (TILE * BANKS) == 0, "every slot must start on DRAM bank 0"
         assert self.num_chips & (self.num_chips - 1) == 0 and self.chip_block & (self.chip_block - 1) == 0
@@ -312,6 +319,9 @@ class Scan:
                 "bank_rows": lambda: bank_row_cores(mesh_device, cfg.users, self.reader_noc),
                 "rows": lambda: row_cores(mesh_device, cfg.users),
             }[cfg.placement]()
+        # measurement: the L1 address of 16 words on every core where the scan's and the cut's data-movement kernels
+        # leave wall-clock stamps (kernels/scan_common.hpp HY4_SEL_STAMPS); None: no stamps, the kernels' text as it is
+        self.stamps = None
         self.slots = list(slots)
         assert len(self.slots) == cfg.users
         shape = tuple(keys.shape)
@@ -572,7 +582,9 @@ class Scan:
                 core_ranges=cores,
                 compile_time_args=reader_ct,
                 runtime_args=reader_rt,
-                defines=[("HY4_SCAN_FRAMES", "1")] if self.geometry is not None else [],
+                defines=([("HY4_SCAN_FRAMES", "1")] if self.geometry is not None else [])
+                + ([("HY4_SCAN_FAST_SETUP", "1")] if cfg.fast_setup else [])
+                + ([("HY4_SEL_STAMPS", f"{int(self.stamps)}u")] if self.stamps is not None else []),
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_1, noc=self.reader_noc
                 ),
@@ -583,6 +595,7 @@ class Scan:
                 core_ranges=cores,
                 compile_time_args=[scores_only, cfg.score_tiles, semaphore_base, cfg.ablate],
                 runtime_args=writer_rt,
+                defines=[("HY4_SEL_STAMPS", f"{int(self.stamps)}u")] if self.stamps is not None else [],
                 config=ttnn.WriterConfigDescriptor(),
                 compiler_include_paths=[str(KERNEL_DIR)],
             ),
@@ -591,7 +604,13 @@ class Scan:
                 core_ranges=cores,
                 compile_time_args=[cfg.blocks_per_pass, scores_only, cfg.score_tiles, cfg.ablate],
                 runtime_args=compute_rt,
-                defines=[("HY4_SCAN_QT_ROWS", "1")] if cfg.query_rows else [],
+                defines=([("HY4_SCAN_QT_ROWS", "1")] if cfg.query_rows else [])
+                # (the kernel built for size: kernels/scan_compute.cpp; read when the program is built)
+                + (
+                    [("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))]
+                    if os.environ.get("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE"))
+                    else []
+                ),
                 config=compute_config,
                 compiler_include_paths=[str(KERNEL_DIR)],
             ),
@@ -773,6 +792,11 @@ class Cut:
                         core_ranges=cores,
                         compile_time_args=[cfg.users, cfg.chunks_per_bank.bit_length() - 1],
                         runtime_args=rt,
+                        defines=(
+                            [("HY4_SEL_STAMPS", f"{int(self.scan.stamps)}u")]
+                            if getattr(self.scan, "stamps", None) is not None
+                            else []
+                        ),
                         config=ttnn.WriterConfigDescriptor(),
                         compiler_include_paths=[str(KERNEL_DIR)],
                     )

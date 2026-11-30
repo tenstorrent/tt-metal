@@ -33,7 +33,14 @@ referenced across the end/begin split; trace replay reproduces them at the same 
 `CapturedCall` below applies the same idea to a single call: one region, one trace id.
 """
 
+import os
+
 import ttnn
+
+# Measurement only (HY4_TTFT_MARKS=1): the capture is also split at the stage marks the block, the MLA and the MoE
+# call (``mark``), so that a replay which waits for the device after every segment gives the pass by stage. Off (the
+# default) a mark does nothing and the capture is the one it always was.
+MARKS = os.environ.get("HY4_TTFT_MARKS", "0") == "1"
 
 
 class SubDeviceTraceController:
@@ -52,6 +59,7 @@ class SubDeviceTraceController:
     _CLEAR = "clear"
     _ACK = "ack"  # per-layer migration ack (host shm bump): split the capture here, call the callback at replay
     _VARIANTS = "variants"  # {name: sub-program}: alternative captures of one region, replay walks exactly one
+    _MARK = "mark"  # a stage boundary of a measurement capture (MARKS): no host action, at capture or at replay
 
     def __init__(self, mesh_device, cq_id=0):
         self.mesh_device = mesh_device
@@ -125,6 +133,13 @@ class SubDeviceTraceController:
             ttnn.synchronize_device(self.mesh_device)
             for layer_idx in layer_ids:
                 self._on_layer_complete(layer_idx)
+
+    def mark(self, label):
+        """A stage ends here (label: (stage, layer)). Capturing with MARKS: split the capture and record the label;
+        otherwise nothing. The caller guarantees device work since the previous split (an empty segment cannot be
+        closed)."""
+        if MARKS and self._capturing and self._current_tid is not None:
+            self._split(self._MARK, label)
 
     def capture_variants(self, variants):
         """Record each ``variants`` callable as an alternative capture of the same region; ``replay(variant=)``
@@ -200,6 +215,8 @@ class SubDeviceTraceController:
             elif kind == self._VARIANTS:
                 assert variant in payload, f"replay(variant={variant!r}): the capture recorded {sorted(payload)}"
                 self._replay_steps(payload[variant], variant)
+            elif kind == self._MARK:
+                pass
             else:  # _ACK: per-layer migration ack (callback set => non-None here). Flush the preceding
                 # segment(s) so the out-of-band migration worker sees post-write KV, THEN fire the ack.
                 ttnn.synchronize_device(self.mesh_device)

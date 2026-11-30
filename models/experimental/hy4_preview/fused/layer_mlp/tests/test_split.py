@@ -50,6 +50,7 @@ from models.experimental.hy4_preview.fused.layer_mlp.program import (
     E,
     HIDDEN,
     REDUCE,
+    REDUCE_CORES,
     ROOT_REDUCE,
     SENDER,
     MlpLayer,
@@ -157,13 +158,15 @@ def cb_bytes(desc):
 @pytest.mark.parametrize("form", ["arena", "tensors"])
 @pytest.mark.parametrize("split", SPLITS)
 def test_mock(mesh_device, split, form, expect_error):
-    """form "tensors": the half with a transport and hub buffers of its own tensors (the default of tp32); the
-    grouped layout is expected NOT to fit the root in it: the figures are logged and the compile's refusal is the
-    pass."""
+    """form "tensors": the half with a transport and hub buffers of its own tensors (the default of tp32); with 4
+    reduce cores a head (HY4_MLP_REDUCE=4) the grouped layout is expected NOT to fit the root in it: the figures are
+    logged and the compile's refusal is the pass."""
     if not is_mock():
         pytest.skip("the mock's compile and size check")
     g = torch.Generator().manual_seed(1)
-    fits = not (split == GROUPED and form == "tensors")
+    # (with 8 reduce cores a head, the default since 2026-11-26, the two landings are 147,456 B smaller and the
+    # grouped layout fits in the form with tensors of its own as well: it was 46,656 B over with 4)
+    fits = not (split == GROUPED and form == "tensors" and REDUCE_CORES == 4)
     mlp = MlpLayer(mesh_device, split=split, timing=bool(os.environ.get("HY4_MLP_TIMING")), arena=form == "arena")
     split = f"{split} [{form}]"
     site = ((torch.randn(8, 4 * HIDDEN, generator=g) * 0.02), torch.randn(8, generator=g), torch.tensor([0.01, 0.005]))

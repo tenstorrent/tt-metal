@@ -69,7 +69,34 @@ class StackPrefill:
         ttnn.synchronize_device(self.mesh)
         t0 = time.perf_counter()
         md = self.runtime._meta_words_dev((slot, start, end)) if self.trace else None
-        self.runtime.prefill_chunk(tt_in, self.kv, slot_id=slot, actual_start=start, actual_end=end, metadata_msg=md)
+        extra = {}
+        levels = int(getattr(self.runtime.config, "mtp_levels", 0))
+        if levels:
+            # the stack's own MTP level (tt/prefill_bridge.py PrefillBridge(mtp_levels=)): the chunk's lookahead ids
+            # (the next chunk's first; 0 behind the prompt's end) are the caller's, no level generates a token
+            from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_mtp_tokens
+
+            n = self.runtime._num_mtp_tokens()
+            stream = [int(v) for v in ids[start : start + CHUNK + n]]
+            stream += [0] * (CHUNK + n - len(stream))
+            cfg = self.runtime.config
+            extra = dict(
+                mtp_tokens=prepare_prefill_mtp_tokens(
+                    stream,
+                    self.mesh,
+                    self.sp,
+                    self.mesh_shape,
+                    cfg.sp_axis,
+                    num_mtp_tokens=n,
+                    num_levels=levels,
+                    chunk_start=start,
+                    chunk_end=end,
+                ),
+                provided_levels=levels,
+            )
+        self.runtime.prefill_chunk(
+            tt_in, self.kv, slot_id=slot, actual_start=start, actual_end=end, metadata_msg=md, **extra
+        )
         ttnn.synchronize_device(self.mesh)
         t1 = time.perf_counter()
         if md is not None:

@@ -35,6 +35,31 @@ constexpr uint32_t MAX_USERS = 8;
 static_assert(rounds >= 1 && rounds <= 4 && users <= MAX_USERS);
 
 constexpr uint32_t ST_RECORD = 16, ST_GO = 32, ST_STAMPS = 8, ST_STATUS = 1;
+// HY4_TOPK_HUB2 (topk_merge.py TopkMergeHub(hub2=True)): the decisions of a round on BOTH data-movement processors
+// of the hub core: this kernel keeps users [0, users / 2), the same source built with HY4_TOPK_HELPER on the core's
+// other processor takes [users / 2, users). The same search and the same records, each user's by one processor:
+// the results are those of the one-processor hub, word for word. Hand-over, all in the hub's state tile and all
+// consumed inside the round (at rest zero, as word ST_GO): the hub writes the landing's parity and its status
+// (words ST_H_PARITY, ST_H_STATUS), then counts the round in ST_GO2; the helper waits for that count (bounded),
+// takes it off, writes its users' records into the hub's record buffer (the same L1) and counts itself in ST_GO,
+// which the hub waits for (bounded) before it sends the records. Between a round's landing and its records no
+// user core counts in ST_GO (they wait for the records). The helper raises no op and touches no Use.
+// HY4_TOPK_HUB2 == 2: the users dealt by parity instead (hub 0, 2, 4, 6; helper 1, 3, 5, 7), so that a pass with
+// rows 0..3 alone (one conversation on a block of 4) has its decisions on both processors too.
+constexpr uint32_t ST_GO2 = 33, ST_H_PARITY = 34, ST_H_STATUS = 35;
+#if defined(HY4_TOPK_HUB2) && HY4_TOPK_HUB2 == 2
+#if defined(HY4_TOPK_HELPER)
+constexpr uint32_t U0 = 1, U1 = users, US = 2;
+#else
+constexpr uint32_t U0 = 0, U1 = users, US = 2;
+#endif
+#elif defined(HY4_TOPK_HELPER)
+constexpr uint32_t U0 = users / 2, U1 = users, US = 1;
+#elif defined(HY4_TOPK_HUB2)
+constexpr uint32_t U0 = 0, U1 = users / 2, US = 1;
+#else
+constexpr uint32_t U0 = 0, U1 = users, US = 1;
+#endif
 
 // One user's vectors in a landing: chip c's at `first + c * stride`.
 struct Column {
@@ -115,22 +140,59 @@ void kernel_main() {
 
     volatile tt_l1_ptr uint32_t* st = hy4_collective::word(state);
     volatile tt_l1_ptr uint32_t* records = hy4_collective::word(get_write_ptr(cb_records));  // 16 bytes per user
+#ifndef HY4_TOPK_HELPER
     st[ST_STAMPS + 0] = hy4_collective::now();
     hy4_collective::stamp(use[0].ctrl, hy4_collective::STAMP_START);
+#endif
     const uint32_t sx = use[0].sender_xy & 0xFFFF;
     const uint32_t sy = use[0].sender_xy >> 16;
+#ifdef HY4_TOPK_HELPER
+    (void)sx;
+    (void)sy;
+    (void)cuts_addr;
+    (void)user_xy;
+#endif
     uint32_t base[MAX_USERS], flags[MAX_USERS];
     for (uint32_t u = 0; u < MAX_USERS; ++u) {
         base[u] = 0;
         flags[u] = 0;
     }
     uint32_t shift = 16, status = 0;
+#ifdef HY4_TOPK_WIN
+    // The windowed first round (topk_merge.hpp): round 0 has the windows' WIN_N buckets, and a user's round 1 the
+    // classes of 2^sh[u] keys of its bucket (0 in a window: the key itself).
+    static_assert(rounds == 2 && bits[1] == 6 && hy4_topk::win_valid(HY4_TOPK_WIN_NEG, HY4_TOPK_WIN_POS));
+    uint32_t sh[MAX_USERS];
+    for (uint32_t u = 0; u < MAX_USERS; ++u) {
+        sh[u] = 0;
+    }
+#endif
 
     for (uint32_t r = 0; r < rounds; ++r) {
+#ifdef HY4_TOPK_WIN
+        const uint32_t n = r == 0 ? hy4_topk::WIN_N : (1u << bits[r]);
+#else
         const uint32_t n = 1u << bits[r];
+#endif
         const bool last = r + 1 == rounds;
         shift -= bits[r];
 
+#ifdef HY4_TOPK_HELPER
+        // The helper: the hub's count of this round (the round has landed; its parity and the hub's status are
+        // in the state tile). No count within the bound: the hub's own wait for the helper runs out too.
+        uint32_t parity = 0;
+        {
+            uint32_t got = 0;
+            if (!hy4_collective::wait_min(state + 4 * ST_GO2, 1, got)) {
+                return;
+            }
+            noc_semaphore_inc(get_noc_addr(state + 4 * ST_GO2), 0u - 1u);
+            noc_async_atomic_barrier();
+            invalidate_l1_cache();
+            parity = st[ST_H_PARITY];
+            status = st[ST_H_STATUS];
+        }
+#else
         // The users' vectors of this round are in the sender's staging buffer.
         WAYPOINT("THDW");
         uint32_t arrived = 0;
@@ -155,10 +217,17 @@ void kernel_main() {
             st[ST_STAMPS + 2 + 3 * r] = hy4_collective::now();
         }
         invalidate_l1_cache();
+#ifdef HY4_TOPK_HUB2
+        st[ST_H_PARITY] = parity;
+        st[ST_H_STATUS] = status;
+        noc_semaphore_inc(get_noc_addr(state + 4 * ST_GO2), 1);
+        noc_async_atomic_barrier();
+#endif
+#endif  // HY4_TOPK_HELPER
 
         WAYPOINT("THDC");
         const uint32_t landing = use[r].landing + parity * use[r].parity_stride;
-        for (uint32_t u = 0; u < users; ++u) {
+        for (uint32_t u = U0; u < U1; u += US) {
             const Column column{landing + u * vector_bytes, use[r].slot_stride, use[r].members};
             volatile tt_l1_ptr uint32_t* record = records + 4 * u;
             if (r == 0 && column.total(0) < topk) {
@@ -167,7 +236,16 @@ void kernel_main() {
             const bool all = (flags[u] & hy4_topk::FLAG_ALL) != 0;
             const uint32_t i = all ? 0 : column.last_reaching(n, topk, column.at(chip, n + 1));
             if (!last) {
+#ifdef HY4_TOPK_WIN
+                base[u] = hy4_topk::win_threshold(i, HY4_TOPK_WIN_NEG, HY4_TOPK_WIN_POS);
+                sh[u] = hy4_topk::win_shift(i);
+                (void)shift;
+                if (sh[u] != 0 && !all) {
+                    flags[u] |= hy4_topk::FLAG_COARSE;
+                }
+#else
                 base[u] += i << shift;
+#endif
                 record[0] = i;
                 record[1] = flags[u];
                 record[2] = 0;
@@ -187,13 +265,35 @@ void kernel_main() {
                 const uint32_t own_tied = column.at(chip, i) - own_above;
                 const uint32_t left = topk - above;
                 keep = own_above + (before >= left ? 0 : (left - before < own_tied ? left - before : own_tied));
+#ifdef HY4_TOPK_WIN
+                key = base[u] + (i << sh[u]);
+#else
                 key = base[u] + i;
+#endif
             }
             record[0] = (1u << 31) | keep;
             record[1] = key | ((flags[u] | status) << 16);
             record[2] = above;
             record[3] = before;
         }
+#ifdef HY4_TOPK_HELPER
+        // (this half's records are in the hub's buffer: counted for the hub, which sends them)
+        noc_semaphore_inc(get_noc_addr(state + 4 * ST_GO), 1);
+        noc_async_atomic_barrier();
+        continue;
+#endif
+#ifdef HY4_TOPK_HUB2
+        {
+            uint32_t got = 0;
+            if (hy4_collective::wait_min(state + 4 * ST_GO, 1, got)) {
+                noc_semaphore_inc(get_noc_addr(state + 4 * ST_GO), 0u - 1u);
+                noc_async_atomic_barrier();
+            } else {
+                status |= hy4_topk::FLAG_TIMEOUT;
+            }
+            invalidate_l1_cache();
+        }
+#endif
         if (r < 2) {
             st[ST_STAMPS + 3 + 3 * r] = hy4_collective::now();
         }
@@ -215,6 +315,7 @@ void kernel_main() {
         hy4_collective::finish(use[r]);
     }
 
+#ifndef HY4_TOPK_HELPER
     // The chip's cut page for the scan's cut program: the users' cut words.
     for (uint32_t u = 0; u < users; ++u) {  // ascending: word u is read (as word 4 k, k <= u) before it is written
         records[u] = records[4 * u];
@@ -224,8 +325,27 @@ void kernel_main() {
     }
     noc_async_write(get_write_ptr(cb_records), get_noc_addr_from_bank_id<true>(0, cuts_addr), 64);
     noc_async_write_barrier();
+#endif
+#ifdef HY4_TOPK_WIN
+    // counters for the host (never read by a kernel; zeroed with the state tile): words 48 + u = merges of user u
+    // whose cut lay outside the windows (FLAG_COARSE), 64 + u = merges in which everything was kept (FLAG_ALL),
+    // 56 = merges
+    for (uint32_t u = U0; u < U1; u += US) {
+        if (flags[u] & hy4_topk::FLAG_COARSE) {
+            st[48 + u] = st[48 + u] + 1;
+        }
+        if (flags[u] & hy4_topk::FLAG_ALL) {
+            st[64 + u] = st[64 + u] + 1;
+        }
+    }
+#ifndef HY4_TOPK_HELPER
+    st[56] = st[56] + 1;
+#endif
+#endif
+#ifndef HY4_TOPK_HELPER
     st[ST_STATUS] = status;
     st[ST_STAMPS + 7] = hy4_collective::now();
+#endif
     WAYPOINT("THDN");
 #endif
 }

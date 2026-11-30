@@ -406,6 +406,17 @@ class TtPrefillRuntime:
 
         num_devices = self.config.mesh_shape[0] * self.config.mesh_shape[1]
         experts_per_chip = self.config.model_cfg.NUM_ROUTED_EXPERTS // num_devices
+        # PREFILL_MTP_BLOCK_KV_ONLY=1 (off by default): ONE level that only fills its KV slot (kv_only_last_mtp_level,
+        # no decode levels beyond it) has its block BUILT kv-only: attn_norm, the KV projections and the indexer's key
+        # side: no Q / output projections, no MoE, i.e. the layer's 256 experts are neither read nor loaded.
+        block_kv_only = (
+            os.environ.get("PREFILL_MTP_BLOCK_KV_ONLY", "0") == "1"
+            and k == 1
+            and self.config.kv_only_last_mtp_level
+            and self.config.mtp_ack_levels == 1
+        )
+        self._mtp_block_kv_only = block_kv_only
+        kv_only_kwargs = {"kv_only": True, "hf_config": self.hf_config} if block_kv_only else {}
         mtp_cached = mtp_cache_path.is_dir()
         if mtp_cached:
             init_checker(mtp_cache_path)
@@ -415,6 +426,7 @@ class TtPrefillRuntime:
                 cache_name_prefix=MTP_CACHE_PREFIX,
                 experts_per_chip=experts_per_chip,
                 model_cfg=self.config.model_cfg,
+                **kv_only_kwargs,
             )
             init_checker(eff)
         mtp_state_dict = {"mtp": {}, "layer": {}}
@@ -431,7 +443,11 @@ class TtPrefillRuntime:
             )
             mtp_cache_path.mkdir(parents=True, exist_ok=True)
             mtp_state_dict = self._load_mtp_state_dict(
-                self.config.hf_model_path, self.hf_config, self.config.model_cfg, mtp_cfg.mtp_layer_idx
+                self.config.hf_model_path,
+                self.hf_config,
+                self.config.model_cfg,
+                mtp_cfg.mtp_layer_idx,
+                **({"kv_only": True} if block_kv_only else {}),
             )
 
         logger.info(
@@ -473,6 +489,7 @@ class TtPrefillRuntime:
             slot_num=self.config.num_users,
             is_balanced=False,
             layer_num=self.config.num_layers + k,
+            **({"kv_only": True} if block_kv_only else {}),
         )
 
     # The MTP weight reader and its cache dir name; a model whose checkpoint stores the MTP layer differently
@@ -836,6 +853,8 @@ class TtPrefillRuntime:
                     slot_id=0,
                     actual_start=0,
                     actual_end=chunk,
+                    # (PREFILL_MTP_PROVIDED_ONLY: the tail has no LM head: the warm-up's lookahead is "provided" too)
+                    provided_levels=self.config.mtp_levels if getattr(self.model, "lm_head", None) is None else 0,
                     mtp_tokens=tt_mtp_tokens,
                     indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
                     mtp_id_segments=mtp_id_segments,
@@ -1376,6 +1395,10 @@ class TtPrefillRuntime:
                 ), "traced MTP needs actual_start/actual_end on host to build the level geometry"
                 self._trace_mtp_geometry.write(actual_start, actual_end, provided_levels)
                 if provided_levels < self.config.mtp_levels:
+                    assert getattr(self.model, "lm_head", None) is not None, (
+                        "PREFILL_MTP_PROVIDED_ONLY: the tail has no LM head and the capture no 'generate' variant: "
+                        "pass provided_levels = mtp_levels with every chunk's lookahead tokens"
+                    )
                     mtp_variant = "generate"
                 elif self._trace_mtp_geometry.has_split_chip and self._trace_mtp_geometry.split is None:
                     mtp_variant = "provided_aligned"

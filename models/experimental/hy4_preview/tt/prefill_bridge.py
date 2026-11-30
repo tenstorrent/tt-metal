@@ -335,6 +335,49 @@ def l1_small(mesh_device) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------
+class WeightMemo:
+    """One set of the stack's weights under several stacks (a second one built for another chunk length): while
+    ``active()``, every ``ttnn.as_tensor(..., cache_file_name=)`` on a device is answered from the tensors an earlier
+    build under this memo loaded from the same file with the same dtype, layout and memory configuration. What a
+    build makes for itself (buffers, tables without a cache file) is its own. ``hits`` / ``misses`` count the calls.
+    The stacks must be closed together: a shared tensor lives while one of them holds it."""
+
+    def __init__(self):
+        self.tensors, self.hits, self.misses = {}, 0, 0
+
+    def active(self):
+        import contextlib
+
+        import ttnn
+
+        memo = self
+
+        @contextlib.contextmanager
+        def patched():
+            real = ttnn.as_tensor
+
+            def as_tensor(*args, **kwargs):
+                name = kwargs.get("cache_file_name")
+                if name is None or kwargs.get("device") is None:
+                    return real(*args, **kwargs)
+                key = tuple(str(kwargs.get(k)) for k in ("cache_file_name", "dtype", "layout", "memory_config"))
+                held = memo.tensors.get(key)
+                if held is not None and held.is_allocated():
+                    memo.hits += 1
+                    return held
+                memo.misses += 1
+                memo.tensors[key] = real(*args, **kwargs)
+                return memo.tensors[key]
+
+            ttnn.as_tensor = as_tensor
+            try:
+                yield memo
+            finally:
+                ttnn.as_tensor = real
+
+        return patched()
+
+
 @dataclass
 class PrefillBridge:
     """The prefill stack's runtime for layers ``0 .. num_layers - 1`` on ``mesh_device``, its two
@@ -345,6 +388,32 @@ class PrefillBridge:
     default, 704 bytes per token per layer) or "bf16_rm" (1152 bytes, the one ``fill_on_device``
     can convert). ``expert_dtype`` (a ttnn dtype) overrides the stack's BFP4 routed experts for an
     A/B run; None keeps them. ``seconds`` collects the wall time of every step.
+    ``use_trace``: the stack in trace mode (PrefillRunParams(use_trace=True)): build() warms the traced chunk and the
+    caller records the capture later with ``runtime.capture_trace(kv_caches)``; a pass is then a replay.
+    ``layout``: the stack's layout by name (PREFILL_HY4_LAYOUT) instead of this module's PREFILL_LAYOUT. "tp32"
+    still declares one blocker there, the vocab-sharded embedding (#65892); it is about where the embedding table
+    lives (the stack shards it over the hidden meanwhile), not about whether the trunk runs, and is cleared for this
+    process the way the stack's own tests clear it.
+    ``mtp_levels`` (0 | 1; off by default): the stack's OWN MTP level behind its trunk
+    (PrefillRunParams(mtp_levels=1)): one more layer slot of the KVPE cache a user (slot ``num_layers``: the MTP
+    layer's latent row of every prompt position, what the drafter's layer reads behind a prefilled prompt) and one
+    more slot of the index cache (its index keys). The level only fills those slots (kv-only: its block is built
+    without its attention's output side and without its MoE: PREFILL_MTP_BLOCK_KV_ONLY), every chunk's lookahead
+    token is the caller's (provided_levels: PREFILL_MTP_PROVIDED_ONLY, no LM head in the stack), and the trunk's
+    last layer runs whole (the level is seeded by its output): kv_only_last_layer is off with it.
+    goal50/draft/PROMPT_ENTRIES.md.
+    ``chunk``: the stack's chunk in tokens. Only CHUNK (4,096) writes the 128-token stripe decode addresses (the
+    stack's block is chunk / 32 on this mesh); any other value builds a stack whose caches decode cannot read: for
+    timing a pass of another chunk length only (``stripe`` is then None).
+    ``overlap_dispatch``: None keeps the stack's default (its MoE loads a two-sub-device manager around dispatch, so a
+    captured pass is 2 segments a MoE layer with host switches between them); False builds it without (the stack's
+    PREFILL_OVERLAP_SHARED_EXPERT=0): the capture is ONE segment. With the tp32 layout's 2D shared expert, which runs
+    before dispatch on the whole grid, the window holds dispatch alone.
+    ``memo``: a WeightMemo: this stack's weights are the tensors another stack built under the same memo loaded (two
+    stacks of different ``chunk`` resident on one set of weights). ``caches_from``: another PrefillBridge whose two
+    cache tensors this stack takes instead of allocating its own (same ``num_users`` / ``max_seq_len``). Both are
+    for the study of a second, shorter stack beside the 4,096 one (goal50/ttft/NOTES.md); a stack of another chunk
+    still reads and writes the caches in ITS stripe.
     """
 
     mesh_device: object
@@ -355,12 +424,21 @@ class PrefillBridge:
     kv_only_last_layer: bool = True
     weight_cache: str | None = None
     expert_dtype: object = None
+    use_trace: bool = False
+    layout: str | None = None
+    mtp_levels: int = 0
+    chunk: int = CHUNK
+    overlap_dispatch: bool | None = None
+    memo: object = None
+    caches_from: object = None
     seconds: dict = field(default_factory=dict)
 
     def __post_init__(self):
         assert self.kv_format in KV_FORMATS, self.kv_format
         assert self.max_seq_len % (2 * CHUNK) == 0, f"max_seq_len {self.max_seq_len} is not a multiple of {2 * CHUNK}"
         assert tuple(self.mesh_device.shape) == MESH, f"the prefill stack runs on {MESH}, got {self.mesh_device.shape}"
+        assert self.mtp_levels in (0, 1), self.mtp_levels
+        self.cache_layers = self.num_layers + self.mtp_levels  # layer slots a user has in the KVPE cache
         self.runtime = None
         self.kv_caches = None
         self.lengths = [0] * self.num_users  # context length per user; the caches keep none
@@ -386,6 +464,13 @@ class PrefillBridge:
             f"the prefill stack writes {hy4_checkpoint.HY4_ROPE_PAIRING} rows; this process runs "
             f"{ROPE_PAIRING_ENV}={rope_pairing()!r}, which only reads goldens recorded before 2026-11-20"
         )
+        if self.layout is not None:
+            import dataclasses
+
+            os.environ[hy4_layout.LAYOUT_ENV] = self.layout
+            chosen = hy4_layout.HY4_PREFILL_LAYOUTS[self.layout]
+            if chosen.blockers:
+                hy4_layout.HY4_PREFILL_LAYOUTS[self.layout] = dataclasses.replace(chosen, blockers=())
         os.environ.setdefault(hy4_layout.LAYOUT_ENV, PREFILL_LAYOUT)
         os.environ.setdefault("PREFILL_TTNN_CACHE", self.weight_cache or DEFAULT_WEIGHT_CACHE)
         os.environ["PREFILL_MAX_SEQ_LEN"] = str(self.max_seq_len)
@@ -393,6 +478,19 @@ class PrefillBridge:
         hf_config = adapter.load_hf_config()
         hf_config.max_seq_len = self.max_seq_len
         self.indexer_types = tuple(hf_config.indexer_types[: self.num_layers])
+        # (the caches' slots: the trunk's layers, then the MTP level's: a full-indexer layer of its own)
+        self.cache_indexer_types = self.indexer_types + ("full",) * self.mtp_levels
+        if self.mtp_levels:
+            os.environ["PREFILL_MTP_BLOCK_KV_ONLY"] = "1"
+            os.environ["PREFILL_MTP_PROVIDED_ONLY"] = "1"
+            if self.num_layers < int(hf_config.num_hidden_layers):
+                # A truncated trunk (tests: 6 layers): the stack numbers the level's block num_hidden_layers and
+                # ranks its index slot over config.indexer_types up to there (the checkpoint's 78 entries: rank 21 in
+                # a cache of this trunk's full layers + 1). The level is this trunk's layer ``num_layers``: the map
+                # cut to the trunk (enable_mtp_indexer_slot then appends the level's "full") and the layer count with
+                # it; the level's weights are model.mtp_layers.0 whatever its number (hy4_checkpoint).
+                hf_config.indexer_types = list(hf_config.indexer_types[: self.num_layers])
+                hf_config.num_hidden_layers = self.num_layers
         params = PrefillRunParams(
             mesh_shape=MESH,
             num_layers=self.num_layers,
@@ -400,17 +498,24 @@ class PrefillBridge:
             is_first_rank=True,
             is_last_rank=True,
             max_seq_len=self.max_seq_len,
-            chunk_size=CHUNK,
+            chunk_size=self.chunk,
             num_users=self.num_users,
             capacity_factor=8,
             num_links=2,
             gate_mode_name=adapter.default_gate_mode,
-            kv_only_last_layer=self.kv_only_last_layer,
+            kv_only_last_layer=self.kv_only_last_layer and not self.mtp_levels,
+            **({"mtp_levels": self.mtp_levels} if self.mtp_levels else {}),
             weight_cache_path=adapter.weight_cache_path(MESH, sp_axis=0),
             tp_shard_kv=adapter.tp_shard_kv_default,
             sp_axis=0,
             tp_axis=1,
             sparse_kv_cache_format=MlaKvCacheFormat(self.kv_format),
+            **({"use_trace": True} if self.use_trace else {}),
+            **(
+                {}
+                if self.overlap_dispatch is None
+                else {"overlap_shared_expert_with_dispatch": bool(self.overlap_dispatch)}
+            ),
         )
         restore = None
         if self.expert_dtype is not None:
@@ -426,7 +531,13 @@ class PrefillBridge:
             adapter._runtime_cls = lambda: _ExpertDtypeRuntime
         t0 = time.perf_counter()
         try:
-            self.runtime = adapter.build_runtime(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+            if self.memo is not None:
+                with self.memo.active():
+                    self.runtime = adapter.build_runtime(
+                        mesh_device=self.mesh_device, hf_config=hf_config, params=params
+                    )
+            else:
+                self.runtime = adapter.build_runtime(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
         finally:
             if self.expert_dtype is not None:
                 if restore is None:
@@ -436,15 +547,72 @@ class PrefillBridge:
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["build_runtime"] = time.perf_counter() - t0
         t0 = time.perf_counter()
-        self.kv_caches = adapter.allocate_kv_cache(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+        if self.chunk != CHUNK:
+            # (timing only: the adapter refuses a chunk that writes another stripe; this stack's caches are never
+            # handed to decode)
+            from models.demos.deepseek_v3_d_p.tt.hy4.kv_cache import KvStripe
+
+            adapter.kv_stripe = lambda p: KvStripe.from_mesh(tuple(p.mesh_shape), p.sp_axis, p.chunk_size)
+        try:
+            if self.caches_from is not None:
+                other = self.caches_from
+                assert (other.num_users, other.max_seq_len, other.kv_format) == (
+                    self.num_users,
+                    self.max_seq_len,
+                    self.kv_format,
+                )
+                self.kv_caches = other.kv_caches
+            else:
+                self.kv_caches = adapter.allocate_kv_cache(
+                    mesh_device=self.mesh_device, hf_config=hf_config, params=params
+                )
+        finally:
+            adapter.__dict__.pop("kv_stripe", None)
         self.runtime.compile(self.kv_caches)
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["compile"] = time.perf_counter() - t0
+        if self.chunk != CHUNK:  # (a stack for timing only: its stripe is not the one decode reads)
+            self.stripe = None
+            return self
         self.stripe = self.runtime.kv_stripe
         self.rows_per_chip = self.stripe.rows_per_chip(self.max_seq_len)
         layout = BlockCyclicLayout()
         assert (self.stripe.num_chips, self.stripe.block) == (layout.num_chips, layout.block), self.stripe
+        slots = int(self.kv_caches.kvpe.storage.shape[0]), int(self.kv_caches.index.shape[0])
+        assert slots == (
+            self.num_users * self.cache_layers,
+            self.num_users * len(full_layers(self.cache_indexer_types)),
+        ), (
+            f"the stack's caches have {slots} slots (KVPE, index) for {self.num_users} users of {self.cache_layers} "
+            f"layer slots and {len(full_layers(self.cache_indexer_types))} full-indexer slots"
+        )
         return self
+
+    def lookahead(self, ids, start: int, end: int):
+        """mtp_levels: the device tensor of a chunk's lookahead ids for ``runtime.prefill_chunk(mtp_tokens=,
+        provided_levels=mtp_levels)``: the chunk [start, end) of ``ids`` (a list of ints) and the ids behind it
+        (the next chunk's first; 0 where the prompt ends: the entry of the prompt's last position is then made
+        with a wrong next token, and the decode pass that reruns that position writes it again). None with the
+        level off."""
+        if not self.mtp_levels:
+            return None
+        from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_mtp_tokens
+
+        rt = self.runtime
+        n = rt._num_mtp_tokens()
+        stream = [int(v) for v in ids[start : start + CHUNK + n]]
+        stream += [PAD_ID] * (CHUNK + n - len(stream))
+        return prepare_prefill_mtp_tokens(
+            stream,
+            self.mesh_device,
+            rt.config.sp_factor,
+            rt.config.mesh_shape,
+            rt.config.sp_axis,
+            num_mtp_tokens=n,
+            num_levels=self.mtp_levels,
+            chunk_start=start,
+            chunk_end=end,
+        )
 
     def prefill(self, token_ids, user: int = 0) -> int:
         """Prefill ``token_ids`` (ints, N of them) into ``user``'s slot from position 0, in chunks of
@@ -463,7 +631,12 @@ class PrefillBridge:
             end = min(start + CHUNK, n)
             chunk = ids[start:end] + [PAD_ID] * (CHUNK - (end - start))
             self.runtime.prefill_chunk(
-                self.runtime.make_chunk_input(chunk), self.kv_caches, slot_id=user, actual_start=start, actual_end=end
+                self.runtime.make_chunk_input(chunk),
+                self.kv_caches,
+                slot_id=user,
+                actual_start=start,
+                actual_end=end,
+                **({"mtp_tokens": self.lookahead(ids, start, end), "provided_levels": 1} if self.mtp_levels else {}),
             )
         ttnn.synchronize_device(self.mesh_device)
         self.seconds.setdefault("prefill", []).append(time.perf_counter() - t0)
@@ -497,14 +670,14 @@ class PrefillBridge:
         host = HostCaches(
             kvpe=kvpe,
             index=index,
-            num_layers=self.num_layers,
-            indexer_types=self.indexer_types,
+            num_layers=self.cache_layers,
+            indexer_types=self.cache_indexer_types,
             destripe=self.stripe.destripe,
             unpack=self.kv_caches.kvpe.unpack_host,
             seconds=time.perf_counter() - t0,
         )
-        assert kvpe.shape[1] == self.num_users * self.num_layers, tuple(kvpe.shape)
-        assert index.shape[1] == self.num_users * len(full_layers(self.indexer_types)), tuple(index.shape)
+        assert kvpe.shape[1] == self.num_users * self.cache_layers, tuple(kvpe.shape)
+        assert index.shape[1] == self.num_users * len(full_layers(self.cache_indexer_types)), tuple(index.shape)
         self.seconds.setdefault("read_host", []).append(host.seconds)
         return host
 
@@ -566,7 +739,7 @@ class PrefillBridge:
         for layer in layers:
             if self.indexer_types[layer] != "full":
                 continue
-            x = self._slot_rows(self.kv_caches.index, index_slot(user, layer, self.indexer_types), rows)
+            x = self._slot_rows(self.kv_caches.index, index_slot(user, layer, self.cache_indexer_types), rows)
             if x.dtype != cache.dtype:
                 x = ttnn.typecast(x, cache.dtype)
             ttnn.kv_cache.fill_cache_for_user_(cache.index_key[layer], x, cache_user, update_idx=0)
@@ -579,7 +752,7 @@ class PrefillBridge:
         else:
             t0 = time.perf_counter()
             for layer in layers:
-                x = self._slot_rows(self.kv_caches.kvpe.storage, kvpe_slot(user, layer, self.num_layers), rows)
+                x = self._slot_rows(self.kv_caches.kvpe.storage, kvpe_slot(user, layer, self.cache_layers), rows)
                 x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
                 if x.dtype != cache.dtype:
                     x = ttnn.typecast(x, cache.dtype)
@@ -641,6 +814,9 @@ class PrefillBridge:
         import ttnn
 
         if self.kv_caches is None:
+            return
+        if self.caches_from is not None:  # (another bridge's: it frees them)
+            self.kv_caches = None
             return
         ttnn.deallocate(self.kv_caches.kvpe.storage)
         if self.kv_caches.index is not None:
