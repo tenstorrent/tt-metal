@@ -1,0 +1,80 @@
+From 58d301b2df7758b306c8dfaeff7c5df639c448c4 Mon Sep 17 00:00:00 2001
+From: Steve Marton <smarton@tenstorrent.com>
+Date: Mon, 30 Nov 2026 16:53:27 +0000
+Subject: [PATCH] WIP (only on a pass): base 50-step start-frame jobs reuse
+ steps by default at 6 s
+
+---
+ .../tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py   | 2 +-
+ models/tt_dit/pipelines/minimax_h3/policy.py             | 4 +++-
+ .../tests/models/minimax_h3/test_policy_minimax_h3.py    | 9 ++++++---
+ 3 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+index 05f0a94a515..6d8aa8448d9 100644
+--- a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
++++ b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+@@ -3985,7 +3985,7 @@ class MiniMaxH3Pipeline:
+     ) -> str:
+         """MINIMAX_H3_STEP_CACHE for a request where the variable is unset. Only the text-only requests of the
+         weights `MINIMAX_H3_STEP_CACHE_DEFAULTS` lists (the base checkpoint or a transformer file), and the start-frame
+-        requests of a file `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` lists, have lengths whose quality was checked with
++        requests of the weights `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` lists, have lengths whose quality was checked with
+         the cache, and only on the denoise the cache serves: any other transformer file (fine-tuned or pruned), an
+         adapter pipeline, the reference weights, a request with a last frame (alone or beside a first frame) and a
+         traced, dynamic-length or multi-host denoise stay off.
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index ee79d4f73a2..b10b988b972 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -278,8 +278,10 @@ MINIMAX_H3_STEP_CACHE_DEFAULTS = {
+     EROS_MAX_V1_NON_TURBO: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
+ }
+ # The same for a model's start-frame requests (image jobs). They were judged with a start frame only: a request with a
+-# last frame, alone or beside a first frame, has no entry and runs every step.
++# last frame, alone or beside a first frame, has no entry and runs every step. The base model's 6 s entry is here only:
++# with a start frame its camera shots held with the cache, tracking shots too.
+ MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS = {
++    None: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
+     EROS_MAX_V1_NON_TURBO: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
+ }
+ 
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+index f14c1cf0986..2eda34aa4ad 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+@@ -202,10 +202,14 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
+     listed = policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_MYSTIC_FULL]
+     monkeypatch.setitem(policy.MINIMAX_H3_STEP_CACHE_DEFAULTS, hashlib.sha256(b"[]").hexdigest(), listed)
+ 
+-    # The base model is listed at 10 s only. An unlisted file runs every step, in warm-up too.
++    # The base model is listed at 10 s for text requests and at 6 s for start-frame requests. An unlisted file runs
++    # every step, in warm-up too.
+     assert default() == ""
+     assert default(seconds=10) == "0.06276"
++    assert default(anchors=("first",)) == "0.06276"
+     assert default(seconds=10, anchors=("first",)) == ""
++    assert default(anchors=("last",)) == ""
++    assert default(anchors=("first", "last")) == ""
+     assert default(warming=True) == "0.06276"
+     assert default(transformer_file=other) == ""
+     assert default(seconds=5, steps=2, anchors=("first",), warming=True, transformer_file=other) == ""
+@@ -225,14 +229,13 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
+     assert policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_MYSTIC_FULL_025] == listed
+     # 10Eros-Max Non-Turbo is listed with the same length and value, for its keyframe requests too.
+     assert policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_NON_TURBO] == listed
+-    assert policy.MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS == {policy.EROS_MAX_V1_NON_TURBO: listed}
++    assert policy.MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS == {None: listed, policy.EROS_MAX_V1_NON_TURBO: listed}
+     monkeypatch.setitem(policy.MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS, hashlib.sha256(b"[]").hexdigest(), listed)
+     assert default(transformer_file=mystic_full, anchors=("first",)) == "0.06276"
+     assert default(transformer_file=mystic_full, anchors=("first",), seconds=10) == ""
+     assert default(transformer_file=mystic_full, anchors=("first",), steps=8) == ""
+     assert default(transformer_file=mystic_full, anchors=("first",), task="ref2va") == ""
+     assert default(Adapter, transformer_file=mystic_full, anchors=("first",)) == ""
+-    assert default(anchors=("first",)) == ""
+     # The image entries were judged with a start frame only: a last frame, alone or beside a first frame, stays off.
+     assert default(transformer_file=mystic_full, anchors=("last",)) == ""
+     assert default(transformer_file=mystic_full, anchors=("first", "last")) == ""
+-- 
+2.34.1
+
