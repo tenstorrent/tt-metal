@@ -871,6 +871,9 @@ static bool validate_compute_output(IDevice* device, const MaxUtilConfig& cfg) {
 // log_output_hashes – logs an FNV-1a hash of the last output tile of each
 // worker core (logical coords). Inputs are fixed-seed and
 // all cores run the same math, so hashes can be voted across chips.
+// A core whose last tile still holds only the pre-fill sentinel was not
+// written (see validate_compute_output); it is logged as skipped, not hashed,
+// so its sentinel hash never enters the vote.
 // ---------------------------------------------------------------------------
 
 static void log_output_hashes(IDevice* device, const MaxUtilConfig& cfg) {
@@ -880,6 +883,15 @@ static void log_output_hashes(IDevice* device, const MaxUtilConfig& cfg) {
         for (uint32_t x = cfg.grid_start.x; x <= cfg.grid_end.x; ++x) {
             std::vector<uint32_t> tile;
             detail::ReadFromDeviceL1(device, CoreCoord{x, y}, last_tile_addr, tile_bytes, tile, CoreType::WORKER);
+            if (std::all_of(tile.begin(), tile.end(), [](uint32_t w) { return w == kOutputSentinel; })) {
+                log_info(
+                    LogTest,
+                    "Device {}: output hash core {},{} skipped: last output tile not written",
+                    device->id(),
+                    x,
+                    y);
+                continue;
+            }
             // Byte-wise FNV-1a: word-wise mixing is blind to changes that
             // cancel across the two halves of a word (paired BF16 sign flips).
             uint32_t h = 0x811c9dc5u;
