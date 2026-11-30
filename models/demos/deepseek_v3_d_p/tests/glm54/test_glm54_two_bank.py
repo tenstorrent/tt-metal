@@ -186,7 +186,12 @@ def test_ring_survives_random_requests_and_slot_reuse():
                 start = end
 
 
-INDEX_STARTS = [0, 32, 96, 160, 640 + 96, 3 * 640 + 608, 5120, 5120 + 96, 2 * 5120 + 7 * 640 + 32, 99840 + 4064]
+# Aligned, mid-block, boundary-chip and late starts; the last two at production magnitude: 1,039,360 = 203 x 5120 is the
+# last chunk of a 1M-token request (fp32 device index math, exact below 2**24), aligned and mid-block.
+INDEX_STARTS = [
+    0, 32, 96, 160, 640 + 96, 3 * 640 + 608, 5120, 5120 + 96, 2 * 5120 + 7 * 640 + 32, 99840 + 4064,
+    1039360, 1039360 + 3 * 640 + 608,
+]  # fmt: skip
 
 
 def expected_index_list(index, start: int, topk: torch.Tensor, query_rows: int, sp: int, tp: int) -> torch.Tensor:
