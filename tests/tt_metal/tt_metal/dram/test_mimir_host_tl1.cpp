@@ -720,6 +720,14 @@ TEST(MimirEmu, CceSramChannelsDoNotAliasThroughMetalCluster) {
     // channel has landed on top of an earlier one.
     constexpr uint64_t address = MEM_CCE_L1_NOC_OFFSET + kCceSramTestOffset;
     for (uint32_t cce_index = 0; cce_index < num_cces; ++cce_index) {
+        const uint32_t poison = ~(0xC0FFEE01 + cce_index);
+        uint32_t poison_read_back = 0;
+        cluster.write_core(&poison, sizeof(poison), {chip_id, translated_dram_core(soc_desc, cce_index)}, address);
+        cluster.read_core(
+            &poison_read_back, sizeof(poison_read_back), {chip_id, translated_dram_core(soc_desc, cce_index)}, address);
+        ASSERT_EQ(poison_read_back, poison) << "CCE" << cce_index;
+    }
+    for (uint32_t cce_index = 0; cce_index < num_cces; ++cce_index) {
         const uint32_t written = 0xC0FFEE01 + cce_index;
         cluster.write_core(&written, sizeof(written), {chip_id, translated_dram_core(soc_desc, cce_index)}, address);
     }
