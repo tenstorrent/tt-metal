@@ -478,7 +478,7 @@ def stage_config(text: str) -> dict:
     gdir = cfg.get("galaxy_dir")
     if gdir is not None:
         if isinstance(gdir, str) and all((Path(gdir) / f).is_file() for f in READBACKS):
-            # absolute: the parts run from tt_metal, the readbacks from here
+            # absolute: the parts and the readbacks run from here
             gdir = cfg["galaxy_dir"] = str(Path(gdir).resolve())
         else:
             bad.append(f"galaxy_dir (a directory of the part programs, with {', '.join(READBACKS)})")

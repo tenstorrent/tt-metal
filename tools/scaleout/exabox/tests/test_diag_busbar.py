@@ -234,14 +234,14 @@ class TestPartRunner(PartCase):
         own = self.dir / "own"
         own.mkdir()
         (own / "chunk_sched.py").symlink_to(self.galaxy / "chunk_sched.py")
-        (own / "mine.py").write_text("print('mine')")
+        (own / "mine.py").write_text("import os; print('mine'); print(os.getcwd())")
         phase = Phase(name="busbar")
         st = Step("p1", 0, "part", 1, argv=("mine.py",))
         self.assertFalse(busbar.part_ok(st.argv))
         self.assertTrue(busbar.part_ok(st.argv, own))
         busbar.run_busbar(self.dir, (st,), phase, sensors.Bmc(), None, False, self.dir / "logs", self.sys, 0.02, own)
         self.assertEqual({c.name: c.status for c in phase.checks}["busbar_p1"], PASS)
-        self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().strip(), "mine")
+        self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().split(), ["mine", str(own)])
 
     def test_a_fail_line_fails_the_step_even_at_exit_0_and_names_the_line(self):
         step = self.prog("prog.py", "print('NUMERIC FAIL 81:00.0 (tray 2) chip 3: 2/9 mismatched')")
