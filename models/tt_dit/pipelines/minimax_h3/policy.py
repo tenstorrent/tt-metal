@@ -171,14 +171,15 @@ SOL_DEFAULT_ON_REF = {
     },
     # The 0.25 fuse starts with the 0.75 fuse's entries, ahead of its own rows: an entry that does not hold on these
     # weights is taken out. Its reference jobs at 4 and at 8 steps reach 15 s on rows of their own: at 768x1344 and
-    # at 1344x768, 3 seeds each, VBench, the background and the served audio stay level with dense.
+    # at 1344x768, 3 seeds each, VBench, the background and the served audio stay level with dense. Its start-frame
+    # jobs at 8 steps have no entry: on 20 seeds at 6 s and at 10 s, read blind on stills, Sol-Attn blurs the print on
+    # a moving object (a can's label) more often than dense does.
     EROS_MAX_V1_TURBO_MYSTIC_025: {
         ("reference", 4): get_num_frames(15),
         ("reference", 8): get_num_frames(15),
         ("text", 4): get_num_frames(10),
         ("text", 8): get_num_frames(10),
         ("image", 4): get_num_frames(10),
-        ("image", 8): get_num_frames(10),
     },
     # Turbo's reference jobs at 4 steps, 6 s and 10 s: VBench not under dense on 4 of 4 dimensions, the look level.
     EROS_MAX_V1_TURBO: {("reference", 4): get_num_frames(10)},

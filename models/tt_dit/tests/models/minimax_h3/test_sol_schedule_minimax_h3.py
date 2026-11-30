@@ -187,8 +187,9 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
         ("v1tm025", {}, "text", 8, 243, True),
         ("v1tm025", {}, "image", 4, 243, True),
         ("v1tm025", {}, "image", 4, 362, False),  # 15 s start frame: judged on a t2va pipeline only
-        ("v1tm025", {}, "image", 8, 243, True),
-        ("v1tm025", {}, "image", 8, 362, False),  # 15 s
+        ("v1tm025", {}, "image", 8, 243, False),  # a start frame at 8 steps: fails its 20-seed look at 6 s and 10 s
+        ("v1tm025", {}, "image", 8, 158, False),
+        ("v1tm025", {"H3_SOL_ATTN": "1"}, "image", 8, 243, True),
         ("v1tm025", {}, "last-frame", 4, 243, False),
         ("v1t", {}, "reference", 4, 243, True),  # Turbo
         ("v1t", {}, "reference", 4, 362, False),
