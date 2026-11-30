@@ -10,7 +10,6 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.tt_dit.utils.scratch_off import off
 
 # Track unique warning signatures to avoid stdout spam
 _warned_matmul_signatures = set()
@@ -486,9 +485,7 @@ _BH_GALAXY_MAX_CORE_GRID = (11, 10)
 def get_matmul_core_grid(mesh_device):
     """Return the compute core grid, clamped to 11x10 on Blackhole Galaxy (power constraint)."""
     core_grid = mesh_device.compute_with_storage_grid_size()
-    # Ask the device, not ttnn.device.is_blackhole(): without a device that builds a fresh
-    # RunTimeOptions on every call, about 140 us, and this runs once per matmul.
-    if mesh_device.get_num_devices() >= _BH_GALAXY_MIN_DEVICES and ttnn.device.is_blackhole(mesh_device):
+    if ttnn.device.is_blackhole() and mesh_device.get_num_devices() >= _BH_GALAXY_MIN_DEVICES:
         core_grid = ttnn.CoreCoord(
             min(core_grid.x, _BH_GALAXY_MAX_CORE_GRID[0]),
             min(core_grid.y, _BH_GALAXY_MAX_CORE_GRID[1]),
@@ -769,7 +766,7 @@ def _row_independent_matmul_config(
                 subblock_h=subblock_h,
                 subblock_w=subblock_w,
                 compute_with_storage_grid_size=core_grid,
-                **({} if off("transpose_pin") else {"transpose_core_grid": transpose}),
+                transpose_core_grid=transpose,
             )
         else:
             log_warning(
@@ -778,9 +775,6 @@ def _row_independent_matmul_config(
             )
         _row_independent_config_cache[key] = config
     return _row_independent_config_cache[key]
-
-
-_matmul_config_cache: dict[tuple, ttnn.MinimalMatmulConfig] = {}
 
 
 def get_matmul_config(
@@ -796,29 +790,16 @@ def get_matmul_config(
 ) -> ttnn.MinimalMatmulConfig:
     """Get the matmul config for the given shape and core grid, see `_compute_matmul_config`.
 
-    The result depends only on the arguments and the static tables, and every matmul of every
-    forward pass asks again, so it is cached. An exact table miss otherwise scans the whole grid
-    table (`_same_m_per_core_match`) on every call.
-
     `row_independent` is for a matmul whose row count follows the input size: it returns the
     shape's one config for every M on the mesh of `mesh_shape` (`_ROW_INDEPENDENT_CONFIGS`), so the
     op compiles one program, and takes precedence over `default_block_size`, `use_heuristic` and
     `num_k_shards`. A shape without one warns and gets the config for M.
     """
-    if row_independent and core_grid is not None and not off("row_independent_matmul"):
+    if row_independent and core_grid is not None:
         config = _row_independent_matmul_config(K, N, core_grid, mesh_shape)
         if config is not None:
             return config
-    grid = None if core_grid is None else (getattr(core_grid, "x", None), getattr(core_grid, "y", None))
-    block = None if default_block_size is None else tuple(default_block_size)
-    key = (M, K, N, grid, block, use_heuristic, num_k_shards)
-    if off("matmul_config_cache"):
-        return _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
-    config = _matmul_config_cache.get(key)
-    if config is None:
-        config = _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
-        _matmul_config_cache[key] = config
-    return config
+    return _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
 
 
 def _compute_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic=False, num_k_shards=-1):

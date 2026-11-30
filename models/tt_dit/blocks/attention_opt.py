@@ -18,7 +18,6 @@ from ..layers.normalization import DistributedRMSNorm
 from ..utils.matmul import get_matmul_config, get_matmul_core_grid
 from ..utils.mochi import get_rot_transformation_mat
 from ..utils.padding import PaddingConfig, pad_weight_tensor
-from ..utils.scratch_off import off
 from ..utils.substate import pop_substate
 from ..utils.tensor import from_torch
 
@@ -108,6 +107,10 @@ class Attention(Module):
         per_head_norm: bool = False,
         is_fsdp: bool = False,
         shard_prompt: bool = False,
+        ring_sdpa_q_chunk_max: int | None = None,
+        ring_sdpa_k_chunk_max: int | None = None,
+        ring_sdpa_exp_approx: bool = False,
+        sdpa_fp32_dest_acc: bool = False,
         row_capacity: int | None = None,
         row_independent_matmul_config: bool = False,
     ) -> None:
@@ -129,6 +132,9 @@ class Attention(Module):
         self.ccl_manager = ccl_manager
         self.parallel_config = parallel_config
         self.shard_prompt = shard_prompt
+        self.ring_sdpa_q_chunk_max = ring_sdpa_q_chunk_max
+        self.ring_sdpa_k_chunk_max = ring_sdpa_k_chunk_max
+        self.ring_sdpa_exp_approx = ring_sdpa_exp_approx
         self.padding_config = padding_config
         self.use_spatial_weights_for_prompt = use_spatial_weights_for_prompt
         # True = per-head RMS (head_dim divisor, stats stay local); False = global RMS over
@@ -169,6 +175,7 @@ class Attention(Module):
             q_chunk_size=resolved_q_chunk,
             k_chunk_size=resolved_k_chunk,
             exp_approx_mode=False,  # NOTE: False is more correct
+            min_blocked_pack_tiles=2,
         )
 
         self.ring_sdpa_program_config = {}
@@ -176,7 +183,7 @@ class Attention(Module):
             self.mesh_device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
-            fp32_dest_acc_en=False,  # NOTE: Set to True if there's a correctness issue
+            fp32_dest_acc_en=sdpa_fp32_dest_acc,
         )
         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             self.mesh_device.arch(),
@@ -311,12 +318,18 @@ class Attention(Module):
                     f"No ring SDPA chunk size found for resolution {per_device_seq_len}, using default {ring_chunk_size[-1]}"
                 )
                 ring_chunk_size = ring_chunk_size[-1]
+            q_chunk_size, k_chunk_size = ring_chunk_size
+            if self.ring_sdpa_q_chunk_max is not None:
+                q_chunk_size = min(q_chunk_size, self.ring_sdpa_q_chunk_max)
+            if self.ring_sdpa_k_chunk_max is not None:
+                k_chunk_size = min(k_chunk_size, self.ring_sdpa_k_chunk_max)
 
             self.ring_sdpa_program_config[per_device_seq_len] = ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=self.get_ring_sdpa_core_grid(per_device_seq_len),
-                q_chunk_size=ring_chunk_size[0],
-                k_chunk_size=ring_chunk_size[1],
-                exp_approx_mode=False,  # NOTE: False is more correct
+                q_chunk_size=q_chunk_size,
+                k_chunk_size=k_chunk_size,
+                exp_approx_mode=self.ring_sdpa_exp_approx,
+                min_blocked_pack_tiles=2,
             )
         return self.ring_sdpa_program_config[per_device_seq_len]
 
@@ -574,7 +587,7 @@ class Attention(Module):
         self,
         *,
         sequence_1: ttnn.Tensor,
-        sequence_1_length: int,
+        sequence_1_length: int | ttnn.Tensor,
         sequence_2: ttnn.Tensor | None = None,
         sequence_2_length: int = 0,
         sequence_1_rope: tuple[ttnn.Tensor, ttnn.Tensor] | None = None,
@@ -607,7 +620,7 @@ class Attention(Module):
 
         shard_prompt = self.shard_prompt and self.parallel_config.sequence_parallel.factor > 1
 
-        runtime_rows = self.row_capacity is not None and not off("runtime_rows")
+        runtime_rows = self.row_capacity is not None
 
         def _split_heads(x: ttnn.Tensor) -> ttnn.Tensor:
             # V only — Q/K head-split is fused inside DistributedRMSNorm.
@@ -642,7 +655,7 @@ class Attention(Module):
             rope_sin=sequence_1_sin,
             trans_mat=trans_mat,
             per_head_norm=self.per_head_norm,
-            row_capacity=None if off("runtime_rows") else self.row_capacity,
+            row_capacity=self.row_capacity,
         )
 
         k = self.norm_k(
@@ -652,7 +665,7 @@ class Attention(Module):
             rope_sin=sequence_1_sin,
             trans_mat=trans_mat,
             per_head_norm=self.per_head_norm,
-            row_capacity=None if off("runtime_rows") else self.row_capacity,
+            row_capacity=self.row_capacity,
         )
 
         v = _split_heads(v_flat_c)  # [1, H, M_s+M_p, D]
@@ -706,9 +719,10 @@ class Attention(Module):
 
         # A replicated prompt, folded here or concatenated by the single blocks, would repeat its keys
         # on every device.
+        # A tensor sequence_1_length (a caller's own run-time length) takes the sequence-parallel path below.
         dynamic_sdpa = (
             runtime_rows
-            and not off("ring_sdpa_runtime_n")
+            and not isinstance(sequence_1_length, ttnn.Tensor)
             and shard_prompt
             and _whole_tiles(q, k, v)
             and (not has_prompt or _whole_tiles(add_q, add_k, add_v))
@@ -736,6 +750,11 @@ class Attention(Module):
             spatial = self._ring_sdpa_dynamic(q, k, v, logical_n=total_sequence_length)
             sequence_2 = None
         elif self.parallel_config.sequence_parallel.factor > 1:
+            config_length = (
+                sequence_1.shape[1] * self.parallel_config.sequence_parallel.factor
+                if isinstance(sequence_1_length, ttnn.Tensor)
+                else sequence_1_length
+            )
             spatial, sequence_2, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
                 q,
                 k,
@@ -752,7 +771,7 @@ class Attention(Module):
                 joint_strategy="rear",
                 logical_n=sequence_1_length,
                 logical_l=sequence_2_length,
-                program_config=self.get_ring_sdpa_program_config(sequence_1_length),
+                program_config=self.get_ring_sdpa_program_config(config_length),
                 compute_kernel_config=self.sdpa_compute_kernel_config,
                 dim=2,
                 multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(
@@ -763,12 +782,14 @@ class Attention(Module):
                 mesh_device=self.mesh_device,
                 topology=self.ccl_manager.topology,
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
-                ccl_core_grid_offset=(0, self.get_ring_sdpa_core_grid(sequence_1_length)[1]),
+                ccl_core_grid_offset=(0, self.get_ring_sdpa_core_grid(config_length)[1]),
                 persistent_output_buffer_joint_k=persistent_joint_k,
                 persistent_output_buffer_joint_v=persistent_joint_v,
             )
         else:
-            assert sequence_1_length == q.shape[2], "spatial sequence must not be padded without sequence parallelism"
+            assert (
+                not isinstance(sequence_1_length, ttnn.Tensor) and sequence_1_length == q.shape[2]
+            ), "sequence_1_length must be an int equal to the sequence length without sequence parallelism"
 
             spatial, sequence_2 = ttnn.transformer.joint_scaled_dot_product_attention(
                 q,

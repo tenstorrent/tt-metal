@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "neighbor_pad_async_program_factory.hpp"
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -14,15 +13,15 @@
 #include "ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
 #include "ttnn/operations/ccl/common/host/command_backend_runtime_args_overrider.hpp"
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <algorithm>
 #include <array>
 #include <utility>
@@ -265,9 +264,6 @@ ProgramDescriptor build_program_descriptor_at(
 
 bool neighbor_pad_async_is_shape_free(
     const NeighborPadAsyncParams& args, const NeighborPadAsyncInputs& /*tensor_args*/) {
-    if (ttnn::scratch::off("rs_neighbor_pad")) {
-        return false;
-    }
     // The input is never sharded (validated); a sharded output's accessor args would carry its shard shape.
     return args.runtime_shapes && args.dim > 0 && !args.output_mem_config.is_sharded();
 }

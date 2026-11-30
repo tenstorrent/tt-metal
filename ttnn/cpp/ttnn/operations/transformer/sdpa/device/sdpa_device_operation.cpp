@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/transformer/sdpa/device/sdpa_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
@@ -10,7 +9,7 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/device.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/common/hash_without_rows.hpp"
 
 using namespace tt::tt_metal;
@@ -107,6 +106,16 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
                 "Head dimension of V must be less than or equal to head dim of K, got {} and {}",
                 attrs.head_dim_v.value(),
                 q_shape[3]);
+            if (tensors.v.has_value()) {
+                // The K/V chain grouping divides Q heads by V heads.
+                const uint32_t nvh = tensors.v->logical_shape()[1];
+                TT_FATAL(
+                    nvh > 0 && nqh >= nvh && nqh % nvh == 0,
+                    "Q num_heads must be >= V num_heads and divisible by V num_heads, and V num_heads must be greater "
+                    "than 0. Got Q: {}, V: {}",
+                    nqh,
+                    nvh);
+            }
         } else {
             TT_FATAL(
                 k_shape[0] == B && v_shape[0] == B,
@@ -217,6 +226,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             const auto& map_shape = map.logical_shape();
             const uint32_t qc = attrs.program_config->q_chunk_size;
             const uint32_t kc = attrs.program_config->k_chunk_size;
+            TT_FATAL(qc > 0 && kc > 0, "q_chunk_size ({}) and k_chunk_size ({}) must be greater than 0", qc, kc);
             const uint32_t nq = (q.logical_shape()[2] + qc - 1) / qc;
             const uint32_t nk = (k.logical_shape()[2] + kc - 1) / kc;
             TT_FATAL(
@@ -457,6 +467,10 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
                     attention_sink.dtype() == DataType::BFLOAT4_B,
                 "Attention sink must be in BF16, BFP8, or BFP4 dataformat");
             TT_FATAL(
+                attention_sink.dtype() == DataType::BFLOAT16 || !get_fp32_dest_acc_en(attrs.compute_kernel_config),
+                "Attention sink must be BF16 when fp32_dest_acc_en=true (non-streaming compute), got {}",
+                attention_sink.dtype());
+            TT_FATAL(
                 attention_sink.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM,
                 "Attention sink must be in DRAM");
 
@@ -594,9 +608,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
 
 SDPAOperation::program_factory_t SDPAOperation::select_program_factory(
     const SDPAParams& attrs, const SDPAInputs& /*tensors*/) {
-    // Scratch: KLEIN_OFF=sdpa_one_program keys runtime_seq_len calls on their full shapes again (before
-    // 935d98031c62).
-    if (attrs.runtime_seq_len && !ttnn::scratch::off("sdpa_one_program")) {
+    if (attrs.runtime_seq_len) {
         return SDPARuntimeSeqLenFactory{};
     }
     return SDPAProgramFactory{};
@@ -604,7 +616,7 @@ SDPAOperation::program_factory_t SDPAOperation::select_program_factory(
 
 ttsl::hash::hash_t SDPAOperation::compute_program_hash(const SDPAParams& attrs, const SDPAInputs& tensors) {
     const auto factory = select_program_factory(attrs, tensors);
-    if (attrs.runtime_seq_len && !ttnn::scratch::off("sdpa_one_program")) {
+    if (attrs.runtime_seq_len) {
         // The kernels and runtime args take the sequence lengths (dim 2 of q, k and v) at run time; only the Q
         // buffer factor, which sizes a circular buffer, follows them into the program. validate_on_program_cache_miss
         // allows no other tensor under the flag.

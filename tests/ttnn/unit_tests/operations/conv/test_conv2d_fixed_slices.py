@@ -79,13 +79,6 @@ CASES = {
 }
 
 
-def _flatten_key(n: int, out_h: int, out_w: int, out_channels: int, num_cores: int) -> int:
-    """The core-set part of the key of conv2d's final flatten to [1, 1, n * h * w, c]: it runs on every core once
-    there are at least as many output tiles as cores, otherwise on one core per tile."""
-    pages = math.ceil(n * out_h * out_w / TILE) * math.ceil(out_channels / TILE)
-    return 0 if pages >= num_cores else pages
-
-
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
 @pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
 def test_conv2d_fixed_slices(device, case):
@@ -111,8 +104,6 @@ def test_conv2d_fixed_slices(device, case):
     tt_weight = ttnn.from_torch(weight, dtype=ttnn.bfloat16)
     tt_bias = ttnn.from_torch(bias, dtype=ttnn.bfloat16) if bias is not None else None
 
-    grid = device.compute_with_storage_grid_size()
-    num_cores = grid.x * grid.y
     entries = []
     for oh, ow in out_sizes:
         h = (oh - 1) * stride[0] + dilation[0] * (kernel[0] - 1) + 1 - padding[0] - padding[1]
@@ -154,13 +145,6 @@ def test_conv2d_fixed_slices(device, case):
             f"output scale {scale:.3f}"
         )
     print(f"new program-cache entries per size: {entries}")
-    # The first size builds the layer's programs and prepares the weights. After it, the slices' programs are reused,
-    # and only the final flatten can add an entry: its core set follows the output tile count when there are fewer
-    # tiles than cores, so each such new tile count adds one.
-    seen = {_flatten_key(n, *out_sizes[0], out_channels, num_cores)}
-    expected_entries = []
-    for oh, ow in out_sizes[1:]:
-        key = _flatten_key(n, oh, ow, out_channels, num_cores)
-        expected_entries.append(0 if key in seen else 1)
-        seen.add(key)
-    assert entries[1:] == expected_entries, (entries, expected_entries)
+    # The first size builds the layer's programs and prepares the weights. After it, every program is reused, the
+    # final flatten's too: its RUNTIME_SHAPES mode serves every shape, also with fewer output tiles than cores.
+    assert entries[1:] == [0] * (len(entries) - 1), entries

@@ -5,8 +5,8 @@
 #pragma once
 #include "ttnn/operations/ccl/all_broadcast/device/all_broadcast_device_operation_types.hpp"
 
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 
 namespace ttnn::prim {
 // A tiled interleaved input and output: the program copies the pages in per-link ranges that are runtime args, so

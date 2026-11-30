@@ -2,13 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "slice_write.hpp"
 #include "device/slice_write_device_operation.hpp"
 #include <tt_stl/assert.hpp>
-#include "tt-metalium/constants.hpp"
+#include "tt-metalium/data_formats/tile_constants.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include "tt-metalium/math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
@@ -24,7 +23,6 @@ ttnn::Tensor slice_write(
     const ttsl::SmallVector<uint32_t>& ends,
     const ttsl::SmallVector<uint32_t>& step,
     bool runtime_shapes) {
-    runtime_shapes = runtime_shapes && !ttnn::scratch::off("rs_slice_write");
     const auto& logical_input_shape = input_tensor.logical_shape();
     const auto& padded_input_shape = input_tensor.padded_shape();
     const auto& padded_output_shape = output_tensor.padded_shape();

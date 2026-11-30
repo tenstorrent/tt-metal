@@ -2,17 +2,16 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "tilize_with_val_padding_multi_core_default_program_factory.hpp"
 
 #include <cmath>
 
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.hpp"
 
@@ -176,9 +175,6 @@ McdRunArgs mcd_run_args(
 
 bool tilize_with_val_padding_interleaved_is_shape_free(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor) {
-    if (ttnn::scratch::off("rs_tilize_val_pad")) {
-        return false;
-    }
     // The kernels take every count at run time and the buffers and page sizes follow the row widths alone, and
     // the program spans the whole available grid, so it serves any shape with the same last dims. That costs host
     // time on every hit (all cores' runtime args are rebuilt) and idle cores below one block per core, hence the
@@ -368,6 +364,11 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
         ComputeHardwareConfig compute_gen2;
         compute_gen2.enable_32_bit_dest = compute_gen1.enable_32_bit_dest;
         compute_gen2.unpack_modes = compute_gen1.unpack_modes;  // TODO(#52269): copied from WH/BH
+        // Quasar unpacks Int32 only into DEST.
+        if (a.dtype() == DataType::INT32) {
+            compute_gen2.enable_32_bit_dest = true;
+            compute_gen2.unpack_modes.insert({IN, UnpackMode::UnpackToDest});
+        }
         compute_hw = compute_gen2;
     }
 

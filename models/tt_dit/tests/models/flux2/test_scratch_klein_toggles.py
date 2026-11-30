@@ -98,6 +98,10 @@ def test_klein_toggles(*, mesh_device: ttnn.MeshDevice, model_location_generator
     runs = int(os.environ.get("KLEIN_RUNS", "5"))
     ab = [t for t in os.environ.get("KLEIN_AB", "").split(",") if t]
     reference = Image.effect_noise((1536, 1152), 64).convert("RGB")
+    ref_sizes = [
+        tuple(int(v) for v in r.split("x")) for r in os.environ.get("KLEIN_REF_WH", "").split(",") if r
+    ]
+    refs = {None: reference, **{r: Image.effect_noise(r, 64).convert("RGB") for r in ref_sizes}}
     entries = mesh_device.num_program_cache_entries
 
     sections: dict[str, float] = defaultdict(float)
@@ -109,12 +113,12 @@ def test_klein_toggles(*, mesh_device: ttnn.MeshDevice, model_location_generator
         elif isinstance(event, SectionEnd) and event.name in starts:
             sections[event.name] += time.perf_counter() - starts.pop(event.name)
 
-    def request(w: int, h: int, edit: bool) -> tuple[Image.Image, float, dict[str, float]]:
+    def request(w: int, h: int, edit: bool, ref: tuple[int, int] | None = None) -> tuple[Image.Image, float, dict[str, float]]:
         sections.clear()
         t0 = time.perf_counter()
         images = pipeline(
             prompts=[_PROMPT],
-            images=[reference] if edit else None,
+            images=[refs[ref]] if edit else None,
             num_inference_steps=4,
             seed=0,
             width=w,
@@ -150,12 +154,15 @@ def test_klein_toggles(*, mesh_device: ttnn.MeshDevice, model_location_generator
         }
     )
 
-    cases = [(w, h, edit) for w, h in [(1024, 1024), *sizes] for edit in (False, True)]
-    for w, h, edit in cases:
+    cases = [(w, h, edit, None) for w, h in [(1024, 1024), *sizes] for edit in (False, True)]
+    cases += [(1024, 1024, True, r) for r in ref_sizes]
+    for w, h, edit, ref in cases:
         record = {**base, "phase": "size", "size": f"{w}x{h}", "edit": edit}
+        if ref is not None:
+            record["ref"] = f"{ref[0]}x{ref[1]}"
         try:
             k, e, d, rss = kernel_count(kernel_root), entries(), _dram(mesh_device), _rss()
-            image, wall, _ = request(w, h, edit)
+            image, wall, _ = request(w, h, edit, ref)
             record.update(
                 first_s=round(wall, 3),
                 kernels=kernel_count(kernel_root) - k,
@@ -165,7 +172,7 @@ def test_klein_toggles(*, mesh_device: ttnn.MeshDevice, model_location_generator
             )
             walls, secs = [], defaultdict(list)
             for _ in range(runs):
-                image, wall, sec = request(w, h, edit)
+                image, wall, sec = request(w, h, edit, ref)
                 walls.append(wall)
                 for name, s in sec.items():
                     secs[name].append(s)
@@ -197,7 +204,7 @@ def test_klein_toggles(*, mesh_device: ttnn.MeshDevice, model_location_generator
                 for i in range(2 * runs + 2):
                     state = "off" if i % 2 else "on"
                     os.environ["KLEIN_OFF"] = ",".join(t for t in (toggle, name if state == "off" else "") if t)
-                    image, wall, sec = request(w, h, edit)
+                    image, wall, sec = request(w, h, edit, ref)
                     images[state] = image
                     if i >= 2:  # one warm run each
                         walls[state].append(wall)

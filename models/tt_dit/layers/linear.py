@@ -17,8 +17,7 @@ from ..utils.matmul import (
     get_matmul_config,
     get_matmul_core_grid,
 )
-from ..utils.scratch_off import off
-from ..utils.tensor import prepare_for_fused_swiglu, shape_tuple
+from ..utils.tensor import prepare_for_fused_swiglu
 from .module import Module, Parameter
 
 # Fidelity per weight dtype. Quantized dtypes (e.g. bfloat8_b) are deliberately absent: callers
@@ -417,6 +416,7 @@ class ColParallelLinear(Module):
                 raise ValueError(msg)
 
         x = maybe_cast_activation(x, self.activation_dtype)
+        fabric_keeps_dtype = dtype is None or dtype == x.get_dtype()
         if self.pin_output_bf16:
             dtype = resolve_output_dtype(dtype, x)
 
@@ -453,6 +453,7 @@ class ColParallelLinear(Module):
                 and has_unit_batch
                 and addcmul_a is None
                 and persistent_buffer_rows is None
+                and fabric_keeps_dtype
             ):
                 return self._forward_fabric_agmm(
                     x, weight, fabric_cfg, parallel_config, compute_kernel_config, dtype, use_persistent_buffer
@@ -538,8 +539,7 @@ class ColParallelLinear(Module):
                     dim=-1,
                     mesh_axis=parallel_config.tensor_parallel.mesh_axis,
                     use_hyperparams=True,
-                    use_persistent_buffer=use_persistent_buffer
-                    and (persistent_buffer_rows is None or off("ccl_capacity")),
+                    use_persistent_buffer=use_persistent_buffer and persistent_buffer_rows is None,
                 )
 
             if self.chunks is not None:
@@ -696,6 +696,7 @@ class RowParallelLinear(Module):
         dtype=None,
         gather_output: bool = False,
         reduce_scatter_dim: int = -1,
+        matmul_config=None,
         persistent_buffer_rows: int | None = None,
     ) -> ttnn.Tensor:
         """
@@ -704,6 +705,7 @@ class RowParallelLinear(Module):
         Return output fractured on columns.
 
         `reduce_scatter_dim` selects the reduce-scatter axis (default -1, hidden); -2 splits on the sequence dim.
+        `matmul_config` is a frozen `MinimalMatmulConfig` that bypasses the shape-keyed table.
 
         `persistent_buffer_rows` is the largest row count `x` takes. With it, every row count up to it shares one
         persistent reduce-scatter intermediate on the line topology (see `CCLManager.reduce_scatter`), and the
@@ -724,16 +726,17 @@ class RowParallelLinear(Module):
             K = weight.padded_shape[-2]
             M, N = x[0].padded_shape[-2], weight.padded_shape[-1]
 
-            core_grid = get_matmul_core_grid(self.mesh_device)
-            matmul_config = get_matmul_config(
-                M,
-                K,
-                N,
-                core_grid,
-                default_block_size,
-                row_independent=self._row_independent_matmul_config,
-                mesh_shape=tuple(self.mesh_device.shape),
-            )
+            if matmul_config is None:
+                core_grid = get_matmul_core_grid(self.mesh_device)
+                matmul_config = get_matmul_config(
+                    M,
+                    K,
+                    N,
+                    core_grid,
+                    default_block_size,
+                    row_independent=self._row_independent_matmul_config,
+                    mesh_shape=tuple(self.mesh_device.shape),
+                )
             output = ttnn.experimental.minimal_matmul(
                 input_tensor=list(x),
                 weight_tensor=weight,
@@ -751,6 +754,7 @@ class RowParallelLinear(Module):
                 compute_kernel_config=compute_kernel_config or self.compute_config,
                 dtype=dtype,
                 default_block_size=default_block_size,
+                matmul_config=matmul_config,
                 row_independent_matmul_config=self._row_independent_matmul_config,
             )
 
@@ -770,8 +774,7 @@ class RowParallelLinear(Module):
                     dim=dim,
                     mesh_axis=self.mesh_axis,
                     use_hyperparams=True,
-                    use_persistent_buffer=use_persistent_buffer
-                    and (persistent_buffer_rows is None or off("ccl_capacity")),
+                    use_persistent_buffer=use_persistent_buffer and persistent_buffer_rows is None,
                 )
 
         return output
@@ -900,11 +903,9 @@ def _linear(
     config for every row count (see `get_matmul_config`) and skip the 1D kernel, whose program
     depends on it."""
     core_grid = get_matmul_core_grid(mesh_device)
-    # Index the shapes rather than unpack them: unpacking a ttnn.Shape costs about 2.5 us.
-    x_shape = shape_tuple(x.padded_shape)
-    *_, rows, in_features = x_shape
-    out_features = weight.padded_shape[-1]
-    total_rows = math.prod(x_shape[:-1])
+    *_, rows, in_features = x.padded_shape
+    *_, out_features = weight.padded_shape
+    total_rows = math.prod(list(x.padded_shape)[:-1])
 
     if (
         total_rows <= MAX_1D_MATMUL_ROWS

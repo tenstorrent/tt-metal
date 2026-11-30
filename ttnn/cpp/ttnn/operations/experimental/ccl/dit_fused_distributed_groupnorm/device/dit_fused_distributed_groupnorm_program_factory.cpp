@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "dit_fused_distributed_groupnorm_program_factory.hpp"
 
 #include <algorithm>
@@ -15,12 +14,12 @@
 #include <unordered_set>
 #include <vector>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/cb_utils.hpp"
@@ -62,11 +61,6 @@ DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupno
     for (uint32_t cr = 1; cr <= col_rep_max; ++cr) {
         for (uint32_t nr = 1; nr <= grid_size.y; ++nr) {
             const uint32_t vr = cr * nr;
-            // Scratch: KLEIN_OFF=gn_one_program or rt_groupnorm restore the divisor grid (before 56441bdbccef).
-            const bool divisor_grid = ttnn::scratch::off("gn_one_program") || ttnn::scratch::off("rt_groupnorm");
-            if (divisor_grid && Ht % vr != 0) {
-                continue;
-            }
             if (vr <= Ht && (grid.num_virtual_cols * vr) <= reduction_core_budget && vr > grid.num_virtual_rows) {
                 grid.num_virtual_rows = vr;
                 grid.num_actual_rows = nr;
@@ -197,10 +191,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     const auto& beta = tensor_args.beta;
     const auto& input_mask = tensor_args.input_mask;
 
-    Program program = CreateProgram();
-
     MeshDevice* device = input_tensor.device();
     auto* mesh_device = input_tensor.device();
+    Program program = CreateProgram(*device);
 
     const bool is_local = (args.ring_size <= 1);
     const bool use_mux = !is_local;
@@ -683,14 +676,6 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         }
     };
     reader_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
-    // Scratch: KLEIN_OFF=rt_groupnorm makes the kernels follow the spatial size again (before 509d857772d3), so
-    // every new size compiles them; the values stay runtime args.
-    const std::string scratch_size_define =
-        std::to_string(input_tensor.padded_shape()[-2]) + "_" + std::to_string(input_tensor.logical_shape()[-2]);
-    const bool scratch_size_kernels = ttnn::scratch::off("rt_groupnorm");
-    if (scratch_size_kernels) {
-        reader_defines["SCRATCH_GN_SIZE"] = scratch_size_define;
-    }
     zero_size_args(reader_named_ct);
 
     // Master / sender reader (fabric AG when distributed).
@@ -770,10 +755,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     TensorAccessorArgs(has_beta ? beta->buffer() : nullptr).append_to(writer_ct);
     TensorAccessorArgs(input_mask->buffer()).append_to(writer_ct);
 
-    std::map<std::string, std::string> writer_defines = {{"GN_RUNTIME_SIZE_ARGS", "1"}};
-    if (scratch_size_kernels) {
-        writer_defines["SCRATCH_GN_SIZE"] = scratch_size_define;
-    }
+    const std::map<std::string, std::string> writer_defines = {{"GN_RUNTIME_SIZE_ARGS", "1"}};
     zero_size_args(writer_named_ct);
     KernelHandle writer_kernel_id = CreateKernel(
         program,
@@ -785,19 +767,19 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     // Forwarders, one per exchanged axis (fabric line all-gather, coalescing all masters' sub-sticks).
     // ------------------------------------------------------------------------
     std::vector<KernelHandle> forwarder_kernel_ids(num_forwarders, 0);
+    // Each exchange's fabric routes: forwarder runtime args (with its device index), as the fused rmsnorm passes them.
+    std::vector<std::array<uint32_t, 6>> forward_routes(num_forwarders);
+    std::vector<std::array<uint32_t, 6>> backward_routes(num_forwarders);
     for (uint32_t f = 0; f < num_forwarders; f++) {
         const auto& ex = exchanges[f];
         std::vector<uint32_t> fwd_ct = {
             packet_cb_id,
             reserved_packet_header_cb_id,
             ex.ring_size,
-            ex.device_index,
-            ex.num_targets_forward,
-            ex.num_targets_backward,
             // forwarder_index: the kernel writes page device_index * num_chunks_per_device +
             // forwarder_index * max_rounds, so this places the axis's pages at page_offset.
             ex.page_offset,
-            1u,           // num_forwarders on this axis
+            1u,  // num_forwarders on this axis
             num_masters,  // group_size (masters coalesced by this forwarder)
             max_rounds,
             stick_bytes,
@@ -806,20 +788,18 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
             go_sem_ids[f],
         };
         TensorAccessorArgs(stats_dram_buffer).append_to(fwd_ct);
-        // 2D fabric multicasts N hops in one physical direction: the cluster axis must be a straight physical line.
+        // 2D fabric multicasts N hops in one physical direction: each exchanged axis must be a straight physical line.
         TT_FATAL(
-            !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig()) ||
+            !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)) ||
                 ttnn::ccl::is_axis_straight(*mesh_device, ex.cluster_axis),
             "Fused distributed norm requires a straight physical cluster axis on 2D fabric");
-        const auto [forward_route, backward_route] = ttnn::ccl::get_forward_backward_line_mcast_configuration(
+        std::tie(forward_routes[f], backward_routes[f]) = ttnn::ccl::get_forward_backward_line_mcast_configuration(
             mesh_coordinate,
             ex.forward_coord,
             ex.backward_coord,
             ex.num_targets_forward,
             ex.num_targets_backward,
             mesh_device);
-        fwd_ct.insert(fwd_ct.end(), forward_route.begin(), forward_route.end());
-        fwd_ct.insert(fwd_ct.end(), backward_route.begin(), backward_route.end());
         // The coalescing forwarder is fully parameterized by these CT args (stick_bytes,
         // max_rounds, num_chunks_per_device), so it is shared verbatim with the fused rmsnorm op.
         forwarder_kernel_ids[f] = CreateKernel(
@@ -870,9 +850,6 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         }
     }
     compute_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
-    if (scratch_size_kernels) {
-        compute_defines["SCRATCH_GN_SIZE"] = scratch_size_define;
-    }
     zero_size_args(compute_named_ct);
 
     ComputeConfig compute_config{
@@ -1117,7 +1094,10 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         for (uint32_t f = 0; f < num_forwarders; f++) {
             const auto& core = forwarder_cores[f];
             const auto& ex = exchanges[f];
-            std::vector<uint32_t> fwd_rt = {stats_dram_addr, args.multi_device_global_semaphore.at(f).address()};
+            std::vector<uint32_t> fwd_rt = {
+                stats_dram_addr, args.multi_device_global_semaphore.at(f).address(), ex.device_index};
+            fwd_rt.insert(fwd_rt.end(), forward_routes[f].begin(), forward_routes[f].end());
+            fwd_rt.insert(fwd_rt.end(), backward_routes[f].begin(), backward_routes[f].end());
             for (uint32_t m = 0; m < num_masters; m++) {
                 CoreCoord mv = device->worker_core_from_logical_core(mcast_groups[m].front());
                 fwd_rt.push_back(static_cast<uint32_t>(mv.x));

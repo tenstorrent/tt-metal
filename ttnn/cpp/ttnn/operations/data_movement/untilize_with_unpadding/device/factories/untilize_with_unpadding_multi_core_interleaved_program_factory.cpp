@@ -2,16 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "untilize_with_unpadding_multi_core_interleaved_program_factory.hpp"
 #include "ttnn/operations/data_movement/untilize_with_unpadding/device/untilize_with_unpadding_device_operation.hpp"
 
 #include "ttnn/operations/math.hpp"
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/common/constants.hpp"
@@ -81,7 +80,9 @@ MciRunArgs mci_run_args(
         ttnn::split_blocks_for_tilize(available_grid, num_blocks);
     const bool has_cliff = !core_range_cliff.empty();
 
-    const uint32_t element_size = input.dtype() == DataType::BFLOAT8_B ? output.element_size() : input.element_size();
+    const uint32_t element_size = input.dtype() == DataType::BFLOAT8_B || tt::tt_metal::is_mx(input.dtype())
+                                      ? output.element_size()
+                                      : input.element_size();
     const uint32_t padded_row_size_bytes = input_shape[-1] * element_size;
 
     const uint32_t tile_height = input.tensor_spec().tile().get_height();
@@ -171,11 +172,6 @@ MciRunArgs mci_run_args(
 
 bool untilize_with_unpadding_interleaved_is_shape_free(
     const UntilizeWithUnpaddingParams& operation_attributes, const Tensor& input) {
-    // Scratch: KLEIN_OFF=rt_untilize_unpad restores one compute kernel per core group with the block count as a
-    // compile-time arg (before 51dcf3492bf0), which needs the shapes in the key.
-    if (ttnn::scratch::off("rs_untilize_unpad") || ttnn::scratch::off("rt_untilize_unpad")) {
-        return false;
-    }
     // The kernels take every count at run time and the buffers follow the row width alone, and the program spans
     // the whole available grid, so it serves any shape with the same last dim. That costs host time on every hit
     // (all cores' runtime args are rebuilt) and idle cores below one block per core, hence the opt-in.
@@ -235,7 +231,9 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     auto [ncores, all_cores, core_range, core_range_cliff, nblocks_per_core, nblocks_per_core_cliff] =
         ttnn::split_blocks_for_tilize(available_grid, mci_num_blocks(input));
 
-    const uint32_t element_size = a.dtype() == DataType::BFLOAT8_B ? output.element_size() : a.element_size();
+    const uint32_t element_size = a.dtype() == DataType::BFLOAT8_B || tt::tt_metal::is_mx(a.dtype())
+                                      ? output.element_size()
+                                      : a.element_size();
     const uint32_t unpadded_row_size_bytes = output_shape[-1] * element_size;
 
     TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
@@ -319,29 +317,6 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     // One compute kernel for the full and the cliff cores: the block count per core is a runtime
     // arg, so the groups differ only in their runtime args and the binary does not depend on the
     // height.
-    const bool ct_block_cnt = ttnn::scratch::off("rt_untilize_unpad");
-    const KernelSpecName MCI_COMPUTE_FULL{"mci_compute_full"};
-    const KernelSpecName MCI_COMPUTE_CLIFF{"mci_compute_cliff"};
-    const auto make_ct_compute = [&](const KernelSpecName& id, uint32_t block_cnt) {
-        return KernelSpec{
-            .unique_id = id,
-            .source = "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp",
-            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-            .dfb_bindings =
-                {DFBBinding{
-                     .dfb_spec_name = MCI_IN,
-                     .accessor_name = "src",
-                     .endpoint_type = DFBEndpointType::CONSUMER,
-                 },
-                 DFBBinding{
-                     .dfb_spec_name = MCI_OUT,
-                     .accessor_name = "out",
-                     .endpoint_type = DFBEndpointType::PRODUCER,
-                 }},
-            .compile_time_args = {{"per_core_block_tile_cnt", num_tiles_per_row}, {"per_core_block_cnt", block_cnt}},
-            .hw_config = compute_hw_config,
-        };
-    };
     Group<KernelSpec> kernels = {
         std::move(reader),
         KernelSpec{
@@ -371,25 +346,7 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     // core set does not follow the block count. One work unit serves both groups: the block count per core is a
     // runtime arg.
     Group<WorkUnitSpec> work_units;
-    if (ct_block_cnt) {
-        kernels.pop_back();
-        if (!core_range.empty()) {
-            kernels.push_back(make_ct_compute(MCI_COMPUTE_FULL, nblocks_per_core));
-            work_units.push_back(WorkUnitSpec{
-                .name = "full",
-                .kernels = {MCI_READER, MCI_WRITER, MCI_COMPUTE_FULL},
-                .target_nodes = core_range,
-            });
-        }
-        if (!core_range_cliff.empty()) {
-            kernels.push_back(make_ct_compute(MCI_COMPUTE_CLIFF, nblocks_per_core_cliff));
-            work_units.push_back(WorkUnitSpec{
-                .name = "cliff",
-                .kernels = {MCI_READER, MCI_WRITER, MCI_COMPUTE_CLIFF},
-                .target_nodes = core_range_cliff,
-            });
-        }
-    } else if (shape_free) {
+    if (shape_free) {
         work_units.push_back(WorkUnitSpec{
             .name = "all",
             .kernels = {MCI_READER, MCI_WRITER, MCI_COMPUTE},
@@ -413,9 +370,6 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     }
 
     MciRunArgs run_args = mci_run_args(operation_attributes, input, output, shape_free);
-    if (ct_block_cnt) {
-        run_args.run_args.kernel_run_args.pop_back();  // the compute kernels take no runtime args
-    }
     // A shape-free program gives every core the same vararg count. Otherwise the run count differs per core,
     // which is what the per-node vararg-count override says.
     if (shape_free) {

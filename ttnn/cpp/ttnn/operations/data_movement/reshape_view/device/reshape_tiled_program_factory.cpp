@@ -2,16 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/data_movement/reshape_view/device/reshape_tiled_program_factory.hpp"
 
 #include <cmath>
 #include <numeric>
 
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
@@ -398,13 +397,12 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
                 TensorBinding{.tensor_parameter_name = INPUT_T, .accessor_name = "input"},
                 TensorBinding{.tensor_parameter_name = MAPPING_T, .accessor_name = "map"},
             },
-        // The mapping page size depends on the shapes, so it is a runtime arg.
         .compile_time_args =
             {
+                {"Max_Map_Size_Bytes", mapping_page_size_bytes},
                 {"Tile_size_bytes", input_tile_size_bytes},
             },
-        .runtime_arg_schema =
-            {.runtime_arg_names = {"start_output_page_idx", "end_output_page_idx", "Max_Map_Size_Bytes"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"start_output_page_idx", "end_output_page_idx"}},
         .hw_config = create_reader_datamovement_config(),
     };
 
@@ -429,29 +427,17 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
         .compile_time_args =
             {
                 {"Tile_size_bytes", input_tile_size_bytes},
+                {"Max_Map_Entries", max_map_entries},
                 {"element_sz_bytes", tt::datum_size(output_dfb_data_format)},
             },
-        .runtime_arg_schema = {.runtime_arg_names = {"start_output_page", "end_output_page", "Max_Map_Entries"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"start_output_page", "end_output_page"}},
         .hw_config = create_writer_datamovement_config(),
     };
 
-    // Scratch: KLEIN_OFF=rt_reshape_map keeps the mapping page size and entry count as compile-time args and the
-    // mapping's page size fixed (before 70bc5315654f).
-    const bool ct_map = ttnn::scratch::off("rt_reshape_map");
-    if (ct_map) {
-        reader.compile_time_args.insert({"Max_Map_Size_Bytes", mapping_page_size_bytes});
-        reader.runtime_arg_schema.runtime_arg_names = {"start_output_page_idx", "end_output_page_idx"};
-        writer.compile_time_args.insert({"Max_Map_Entries", max_map_entries});
-        writer.runtime_arg_schema.runtime_arg_names = {"start_output_page", "end_output_page"};
-    }
     spec.kernels = {reader, writer};
     spec.tensor_parameters = {
         TensorParameter{.unique_id = INPUT_T, .spec = input_mt.tensor_spec()},
-        // The mapping is an interleaved row-major tensor whose page size follows the shapes; a
-        // dynamic shape makes the accessor take that page size at runtime, so the reader binary
-        // does not depend on it. The program is still built per shape (the hash covers them).
-        TensorParameter{
-            .unique_id = MAPPING_T, .spec = mapping_owned.tensor_spec(), .relaxations = {.dynamic_tensor_shape = !ct_map}},
+        TensorParameter{.unique_id = MAPPING_T, .spec = mapping_owned.tensor_spec()},
         TensorParameter{.unique_id = OUTPUT_T, .spec = output_mt.tensor_spec()},
     };
     spec.work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER}, .target_nodes = all_cores}};
@@ -478,11 +464,9 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
             c,
             {{"start_output_page_idx", page_idx_start}, {"end_output_page_idx", page_idx_end}});
         AddRuntimeArgsForNode(
-            writer_kra.runtime_arg_values, c, {{"start_output_page", page_idx_start}, {"end_output_page", page_idx_end}});
-        if (!ct_map) {
-            AddRuntimeArgsForNode(reader_kra.runtime_arg_values, c, {{"Max_Map_Size_Bytes", mapping_page_size_bytes}});
-            AddRuntimeArgsForNode(writer_kra.runtime_arg_values, c, {{"Max_Map_Entries", max_map_entries}});
-        }
+            writer_kra.runtime_arg_values,
+            c,
+            {{"start_output_page", page_idx_start}, {"end_output_page", page_idx_end}});
 
         page_idx_start += increment;
     }
@@ -718,9 +702,6 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledRowsProgramFactory::cre
 }
 
 bool reshape_view_tiled_rows_is_shape_free(const ReshapeViewParams& operation_attributes, const Tensor& input) {
-    if (ttnn::scratch::off("rs_reshape")) {
-        return false;
-    }
     return operation_attributes.runtime_shapes && !operation_attributes.sub_core_grid.has_value() &&
            !input.memory_config().is_sharded() && !operation_attributes.output_mem_config.is_sharded() &&
            reshape_view_tiled_keeps_last_dim(operation_attributes, input);

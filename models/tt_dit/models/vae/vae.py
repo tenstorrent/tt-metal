@@ -16,10 +16,9 @@ from models.tt_dit.layers.conv2d import Conv2d
 from models.tt_dit.layers.linear import ColParallelLinear, RowParallelLinear, _apply_activation_fn
 from models.tt_dit.layers.module import Module, ModuleList, Parameter
 from models.tt_dit.layers.normalization import DistributedGroupNorm, DistributedRMSNorm, GroupNorm, RMSNorm
-from models.tt_dit.parallel.manager import CCLManager
+from models.tt_dit.parallel.manager import AG_LARGE_ROWS, CCLManager
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.conv3d import aligned_channels, get_conv3d_config
-from models.tt_dit.utils.scratch_off import off
 from models.tt_dit.utils.substate import rename_substate
 from models.tt_dit.utils.tensor import local_device_to_torch
 
@@ -44,6 +43,9 @@ class VaeContext:
     w_mesh_axis: int | None = None
     w_factor: int = 1
     use_conv3d: bool = False
+    # VaeAttention always attends from each device's own tokens; this also splits them over tp_axis where even.
+    local_query_attention: bool = False
+    group_norm_max_block_rows: int | None = None
     # Layout conversions of interleaved bfloat16 and float32 activations, row-major upsamples and the convs' halo
     # exchange use one program for every image size (`runtime_shapes=True` of `ttnn.to_layout`, `ttnn.upsample` and
     # `ttnn.experimental.neighbor_pad_async`), at more host time per call. Sharded and other activations keep a
@@ -129,7 +131,7 @@ def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     assert ctx.ccl_manager is not None
     # T follows the image size, and CCLManager's hyperparameters, whose worker count is compiled into
     # the gather's kernels, change at T = 512, within FLUX.2's size range on a BH Galaxy.
-    gather = dict(dim=2, use_hyperparams=True, size_independent_hyperparams=True)
+    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=AG_LARGE_ROWS)
     if ctx.h_factor > 1:
         x = ctx.ccl_manager.all_gather(x, mesh_axis=ctx.h_mesh_axis, **gather)
     if ctx.w_factor > 1:
@@ -670,7 +672,7 @@ class VaeAttention(Module):
                 is_causal=False,
                 program_config=self._sdpa_program_config,
                 compute_kernel_config=self._sdpa_compute_kernel_config,
-                runtime_seq_len=not off("vae_sdpa_runtime_seq_len"),
+                runtime_seq_len=True,
             )
             for t in (out, q, k, v):
                 ttnn.deallocate(t)
@@ -753,6 +755,23 @@ class VaeAttention(Module):
         k = _all_gather_tokens(self._ctx, zero_padding(k, mask))
         v = _all_gather_tokens(self._ctx, zero_padding(v, mask))
 
+        # With local_query_attention, the tensor-parallel devices, which hold the same tokens, also split
+        # the queries between them and gather the result.
+        program_config = self._sdpa_program_config
+        tp_split = self._ctx.local_query_attention and self._tp_factor > 1 and (h * w) % (32 * self._tp_factor) == 0
+        if tp_split:
+            q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
+            q = ttnn.mesh_partition(q, dim=2, cluster_axis=self._tp_axis, memory_config=q.memory_config())
+            q = ttnn.to_layout(q, ttnn.TILE_LAYOUT)
+            rows = q.shape[2]
+            if rows % program_config.q_chunk_size:
+                program_config = ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=program_config.compute_with_storage_grid_size,
+                    q_chunk_size=max(d for d in range(32, program_config.q_chunk_size + 1, 32) if rows % d == 0),
+                    k_chunk_size=program_config.k_chunk_size,
+                    exp_approx_mode=program_config.exp_approx_mode,
+                )
+
         # The token counts change with the image size; with runtime_seq_len a new size builds its
         # program from the compiled kernels.
         x = ttnn.transformer.scaled_dot_product_attention(
@@ -760,10 +779,13 @@ class VaeAttention(Module):
             k,
             v,
             is_causal=False,
-            program_config=self._sdpa_program_config,
+            program_config=program_config,
             compute_kernel_config=self._sdpa_compute_kernel_config,
-            runtime_seq_len=not off("vae_sdpa_runtime_seq_len"),
+            runtime_seq_len=True,
         )
+
+        if tp_split:
+            x = self._ccl_manager.all_gather(x, dim=2, mesh_axis=self._tp_axis, use_hyperparams=True)
 
         x = self.to_out.forward(x, compute_kernel_config=self._mm_compute_kernel_config)
 
@@ -781,6 +803,7 @@ class VaeMidBlock(Module):
         num_layers: int = 1,
         norm: VaeNormDesc,
         ctx: VaeContext,
+        sdpa_k_chunk_size: int | None = None,
     ) -> None:
         super().__init__()
 
@@ -789,7 +812,8 @@ class VaeMidBlock(Module):
             for _ in range(num_layers + 1)
         )
         self.attentions = ModuleList(
-            VaeAttention(num_channels=num_channels, norm=norm, ctx=ctx) for _ in range(num_layers)
+            VaeAttention(num_channels=num_channels, norm=norm, ctx=ctx, k_chunk_size=sdpa_k_chunk_size)
+            for _ in range(num_layers)
         )
 
         self._num_layers = num_layers
@@ -986,6 +1010,7 @@ def _norm(
             mesh_axis=ctx.tp_axis,
             mesh_device=ctx.device,
             activation_fn=activation_fn,
+            max_block_rows=ctx.group_norm_max_block_rows,
         )
     if isinstance(norm, VaeNormDescRms):
         # VaeRmsNorm normalizes per spatial position over the channel dim → SP-safe as-is.

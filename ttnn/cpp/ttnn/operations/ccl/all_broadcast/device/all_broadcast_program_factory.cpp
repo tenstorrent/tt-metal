@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 ///
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/ccl/all_broadcast/device/all_broadcast_program_factory.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
@@ -13,12 +12,12 @@
 #include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 #include "ttnn/global_semaphore.hpp"
 
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <algorithm>
 
 namespace ttnn::prim {
@@ -413,9 +412,6 @@ tt::tt_metal::WorkloadDescriptor AllBroadcastProgramFactory::create_workload_des
 }
 
 bool all_broadcast_program_is_row_free(const AllBroadcastParams& operation_attributes, const Tensor& input) {
-    if (ttnn::scratch::off("all_broadcast_row_free")) {
-        return false;
-    }
     return input.layout() == ttnn::TILE_LAYOUT &&
            input.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
            operation_attributes.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED;

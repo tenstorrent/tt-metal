@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_tile.hpp"
 
@@ -10,10 +9,10 @@
 
 #include <optional>
 #include <span>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
@@ -139,9 +138,6 @@ SliceTileRunArgs slice_tile_run_args(const SliceParams& args, const SliceInputs&
 }  // namespace
 
 bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& tensor_args) {
-    if (ttnn::scratch::off("slice_row_free")) {
-        return false;
-    }
     const auto& input = tensor_args.input;
     const uint32_t rank = input.padded_shape().rank();
     if (input.layout() != Layout::TILE || input.is_sharded() || rank < 2 || args.output_mem_config.is_sharded() ||
@@ -156,9 +152,6 @@ bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& 
     }
     // Every value that follows the input's shape and the row bounds is a runtime argument; only the core
     // set follows the output's tile count (see slice_tile_program_fills_grid).
-    if (ttnn::scratch::off("slice_small_output") && !slice_tile_program_fills_grid(args, tensor_args)) {
-        return false;
-    }
     return true;
 }
 
@@ -311,8 +304,8 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
 SliceTileProgramFactory::cached_program_t SliceTileProgramFactory::create(
     const SliceParams& args, const SliceInputs& tensor_args, Tensor& output) {
     auto artifacts = create_program_artifacts(args, tensor_args, output);
-    auto program = tt::tt_metal::experimental::MakeProgramFromSpec(*tensor_args.input.device(), artifacts.spec);
-    tt::tt_metal::experimental::SetProgramRunArgs(program, artifacts.run_params);
+    tt::tt_metal::Program program(*tensor_args.input.device(), artifacts.spec);
+    program.set_program_run_args(artifacts.run_params);
     // Outside the row-free case the cache key includes the full input/output geometry, slice bounds
     // and core grid. Reuse the resulting work assignments, but re-apply them on hits to preserve
     // scalar restoration (#52651); a row-free hit recomputes them instead.
@@ -327,14 +320,12 @@ void SliceTileProgramFactory::override_runtime_arguments(
     if (slice_tile_program_is_row_free(args, tensor_args)) {
         // The hash leaves the rows out, so the counts, start tiles and dims may differ from the miss's.
         auto [all_cores, run_args] = slice_tile_run_args(args, tensor_args, output);
-        tt::tt_metal::experimental::UpdateProgramRunArgs(
-            cached_program.program, run_args, !ttnn::CONFIG.get<"validate_program_args">());
+        cached_program.program.update_program_run_args(run_args, ttnn::device_operation::program_args_validation_mode());
         return;
     }
     auto& run_args = cached_program.shared_variables.run_args;
     run_args.tensor_args = {{INPUT, tensor_args.input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
-    tt::tt_metal::experimental::UpdateProgramRunArgs(
-        cached_program.program, run_args, !ttnn::CONFIG.get<"validate_program_args">());
+    cached_program.program.update_program_run_args(run_args, ttnn::device_operation::program_args_validation_mode());
     run_args.tensor_args.clear();
 }
 

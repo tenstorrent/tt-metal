@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import itertools
 import math
 import os
 from typing import TYPE_CHECKING, TypeVar
@@ -30,9 +29,9 @@ from ...parallel.config import DiTGParallelConfigNoCFG, EncoderParallelConfig, F
 from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
 from ...utils.padding import PaddingConfig
-from ...utils.scratch_off import off
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch
 from ...utils.tracing import StateTensor, Tracer
+from ..pipeline_api import PipelineAPIMixin
 from .prompt_encoder import PromptEncoder
 
 if TYPE_CHECKING:
@@ -59,6 +58,15 @@ _PROMPT_SEQUENCE_LENGTH = 512
 # channels: a channel split adds a reduce-scatter and all-gathers whose programs compile at every new
 # image size. Rows go on the longer mesh axis.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
+    (1, 8): {
+        "sp_axis": 0,
+        "tp_axis": 1,
+        "encoder_tp_axis": 1,
+        "vae_h_axis": 1,
+        "vae_w_axis": 0,
+        "num_links": 1,
+        "topology": ttnn.Topology.Linear,
+    },
     # SP4/TP2 denoised Klein 1% faster than SP2/TP4 at 1024². H4xW2 decoded faster than H2xW4 (0.56 s
     # against 0.78); a channel split TP2 + H4 was faster still (0.47 s).
     (2, 4): {
@@ -103,17 +111,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
 }
 
 
-def _release_module_trace(module: object | None) -> None:
-    """Release the trace captured on ``module.forward``, if it has one."""
-    forward = getattr(type(module), "forward", None)
-    tracers = getattr(forward, "_tracers", None)
-    if tracers is None:
-        return
-    tracer = tracers.get(module)
-    if tracer is not None:
-        tracer.release_trace()
-
-
 class Flux2TransformerState:
     def __init__(self) -> None:
         self._tt_embedded_prompt = StateTensor()
@@ -142,7 +139,7 @@ class _DenoiseState:
         self.combined_rope_sin = StateTensor()
 
 
-class Flux2Pipeline:
+class Flux2Pipeline(PipelineAPIMixin):
     def __init__(
         self,
         *,
@@ -287,10 +284,9 @@ class Flux2Pipeline:
             ccl_manager=self._vae_ccl_manager,
             use_conv3d=self._vae_use_conv3d,
         )
-        # The attention takes as many tokens per device as the resolutions reach, no more: past a threshold it
-        # needs a second program, which may not fit in L1 next to the pipeline (VaeAttention.warm_sdpa).
-        self._vae_tokens = max(self._vae_decoder.attention_tokens((h, w)) for w, h in self._resolutions)
-        self._vae_decoder.warm_sdpa((height, width) for width, height in self._resolutions)
+        # Every size up to the pixel budget, which on a 2x4 mesh takes the attention past one Q chunk per core
+        # (VaeAttention.warm_sdpa).
+        self._vae_decoder.warm_sdpa((height, width) for width, height in self._largest_sizes())
 
         # Editing is not supported with dynamic loading, which would have to evict the encoder too.
         if self.dynamic_load:
@@ -327,10 +323,34 @@ class Flux2Pipeline:
             self._torch_vae.bn.running_var.float() + self._torch_vae.config.batch_norm_eps
         )
 
-        if self.dynamic_load:
-            self.transformer.register_coresident_exclusions(self._prompt_encoder._encoder, self._vae_decoder)
-            self._prompt_encoder._encoder.register_coresident_exclusions(self.transformer)
-            self._vae_decoder.register_coresident_exclusions(self.transformer)
+        encoder = self._prompt_encoder.encoder
+        dynamic = self.dynamic_load
+        self.residency.register(
+            self.transformer,
+            {
+                "get_torch_state_dict": self._torch_transformer.state_dict,
+                "model_name": os.path.basename(self.checkpoint_name),
+                "subfolder": "transformer",
+                "parallel_config": self._parallel_config,
+                "mesh_shape": tuple(self._mesh_device.shape),
+                "mesh_device": self._mesh_device,
+                "is_fsdp": self.is_fsdp,
+            },
+            evicts=[encoder, self._vae_decoder] if dynamic else [],
+        )
+        self.residency.register(encoder, self._prompt_encoder.spec, evicts=[self.transformer] if dynamic else [])
+        self.residency.register(
+            self._vae_decoder,
+            {
+                "get_torch_state_dict": self._torch_vae.state_dict,
+                "model_name": os.path.basename(self.checkpoint_name),
+                "subfolder": "vae",
+                "parallel_config": self._vae_parallel,
+                "mesh_shape": tuple(self._mesh_device.shape),
+                "mesh_device": self._mesh_device,
+            },
+            evicts=[self.transformer] if dynamic else [],
+        )
 
         # Load in reverse order of use so the first-used model (encoder) stays loaded before __call__.
         self._prepare_vae()
@@ -361,7 +381,7 @@ class Flux2Pipeline:
         # would otherwise be allocated after an earlier trace was captured, and that trace's replay
         # would overwrite them.
         edits = (False, True) if self._vae_encoder is not None else (False,)
-        warm_sizes = self._resolutions if trace_warmup or off("warm_default_only") else ((self._width, self._height),)
+        warm_sizes = self._resolutions if trace_warmup else ((self._width, self._height),)
         for width, height in warm_sizes:
             for edit in edits:
                 self.warmup(width=width, height=height, edit=edit, warmup_info="e2e warmup")
@@ -398,13 +418,6 @@ class Flux2Pipeline:
         if width * height > self._max_pixels:
             msg = f"{width}x{height}: more than the {self._max_pixels} pixels the pipeline was built for"
             raise ValueError(msg)
-        decoder = getattr(self, "_vae_decoder", None)
-        if decoder is not None and decoder.attention_tokens((height, width)) > self._vae_tokens:
-            msg = (
-                f"{width}x{height}: {decoder.attention_tokens((height, width))} VAE attention tokens per device, more "
-                f"than the {self._vae_tokens} that the resolutions {self._resolutions} reach"
-            )
-            raise ValueError(msg)
 
     def _largest_sizes(self) -> list[tuple[int, int]]:
         """Per width that `__call__` takes, the size (width, height) with the most pixels, and the
@@ -433,58 +446,16 @@ class Flux2Pipeline:
             traced=traced,
         )
 
-    def _release_denoise_trace(self) -> None:
-        """Release the captured denoise traces, if any."""
-        for state in self._denoise_states.values():
-            state.step_tracer.release_trace()
-
-    def _release_vae_traces(self) -> None:
-        for tracer in itertools.chain(self._vae_decoder_tracers.values(), self._vae_encoder_tracers.values()):
-            tracer.release_trace()
-
-    def release_traces(self) -> None:
-        """Release every trace captured by this pipeline or its submodules."""
-        self._release_denoise_trace()
-        self._release_vae_traces()
-        _release_module_trace(getattr(self._prompt_encoder, "_encoder", None))
-
     def _prepare_transformer(self) -> None:
-        # A trace bakes its weights' addresses, so drop the traces this load will evict.
-        if self.dynamic_load and not self.transformer.is_loaded():
-            self._release_vae_traces()
-            _release_module_trace(getattr(self._prompt_encoder, "_encoder", None))
-        cache.load_model(
-            tt_model=self.transformer,
-            get_torch_state_dict=self._torch_transformer.state_dict,
-            model_name=os.path.basename(self.checkpoint_name),
-            subfolder="transformer",
-            parallel_config=self._parallel_config,
-            mesh_shape=tuple(self._mesh_device.shape),
-            mesh_device=self._mesh_device,
-            is_fsdp=self.is_fsdp,
-        )
+        self.residency.load(self.transformer)
         ttnn.synchronize_device(self._mesh_device)
 
     def _prepare_prompt_encoder(self) -> None:
-        encoder = getattr(self._prompt_encoder, "_encoder", None)
-        encoder_is_loaded = getattr(encoder, "is_loaded", None)
-        if self.dynamic_load and encoder_is_loaded is not None and not encoder_is_loaded():
-            self._release_denoise_trace()
-        self._prompt_encoder.load_weights()
+        self.residency.load(self._prompt_encoder.encoder)
         ttnn.synchronize_device(self._mesh_device)
 
     def _prepare_vae(self) -> None:
-        if self.dynamic_load and not self._vae_decoder.is_loaded():
-            self._release_denoise_trace()
-        cache.load_model(
-            tt_model=self._vae_decoder,
-            get_torch_state_dict=self._torch_vae.state_dict,
-            model_name=os.path.basename(self.checkpoint_name),
-            subfolder="vae",
-            parallel_config=self._vae_parallel,
-            mesh_shape=tuple(self._mesh_device.shape),
-            mesh_device=self._mesh_device,
-        )
+        self.residency.load(self._vae_decoder)
         ttnn.synchronize_device(self._mesh_device)
 
     @staticmethod
@@ -803,7 +774,7 @@ class Flux2Pipeline:
         """Whether a call keeps its size's denoising state and VAE tracers. A trace fixes its inputs'
         buffers, so a traced size needs its own. A pipeline with trace warmup also keeps them for its
         untraced calls, which allocate them before the first capture."""
-        return traced or self._trace_warmup or off("per_size_state")
+        return traced or self._trace_warmup
 
     def _denoise_state(self, width: int, height: int, *, edit: bool, traced: bool) -> _DenoiseState:
         # The step updates the latents in place, so the run before the capture works on copies.
@@ -819,8 +790,6 @@ class Flux2Pipeline:
         """Convert a tensor whose size follows the image size to bfloat16 tiles on the host, then move
         it to the device. Converting on the device, as ttnn.from_torch does when it can, runs a
         tilize and a typecast whose programs compile at every new size."""
-        if off("host_tiling"):
-            return from_torch(x, device=self._mesh_device, mesh_axes=mesh_axes)
         host = from_torch(x, device=self._mesh_device, mesh_axes=mesh_axes, on_host=True)
         return ttnn.to_device(host, self._mesh_device)
 

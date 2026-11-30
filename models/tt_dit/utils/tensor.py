@@ -20,24 +20,6 @@ if TYPE_CHECKING:
     from types import EllipsisType
 
 
-def shape_tuple(shape: ttnn.Shape | tuple[int, ...]) -> tuple[int, ...]:
-    """The dimensions of a `ttnn.Shape` as a tuple; a tuple is returned as is.
-
-    `ttnn.Shape` has no `__iter__`, so `tuple(shape)`, `list(shape)` and unpacking fall back to the
-    sequence protocol and its terminating `IndexError`, about 2.5 us per call. Indexing costs a
-    fraction of that, which matters on the eager path where this runs several times per block.
-    `ttnn.Shape` also hashes by identity, so it cannot be used in a cache key; the tuple can.
-    """
-    if isinstance(shape, tuple):
-        return shape
-    n = len(shape)
-    if n == 4:
-        return (shape[0], shape[1], shape[2], shape[3])
-    if n == 3:
-        return (shape[0], shape[1], shape[2])
-    return tuple([shape[i] for i in range(n)])
-
-
 def prepare_for_fused_swiglu(
     tensor: torch.Tensor, ndev: int, tile_width: int = 32, *, gate_is_first: bool = False
 ) -> torch.Tensor:
@@ -228,6 +210,17 @@ def from_torch_to_devices(
 ) -> list[ttnn.Tensor]:
     """Replicate a torch tensor across submesh devices, returning one ttnn.Tensor per device."""
     return [from_torch(x, device=d, mesh_axes=mesh_axes, on_host=on_host) for d in devices]
+
+
+def logical_length_tensor(value: int, *, device: ttnn.MeshDevice) -> ttnn.Tensor:
+    """`value` as the replicated `[1, 1, 1, 1]` uint32 device tensor that carries a runtime row count."""
+    return from_torch(
+        torch.tensor([value], dtype=torch.int64).reshape(1, 1, 1, 1),
+        device=device,
+        dtype=ttnn.uint32,
+        layout=ttnn.Layout.ROW_MAJOR,
+        mesh_axes=[..., None, None],
+    )
 
 
 def to_torch(

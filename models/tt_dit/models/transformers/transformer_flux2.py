@@ -16,7 +16,6 @@ from ...layers.embeddings import CombinedTimestepGuidanceTextProjEmbeddings
 from ...layers.linear import ColParallelLinear, Linear, RowParallelLinear, prepare_chunked_linear_output
 from ...layers.module import Module, ModuleList
 from ...layers.normalization import DistributedLayerNorm
-from ...utils.scratch_off import off
 from ...utils.substate import rename_substate
 from ...utils.tensor import prepare_weight_for_concatenated_input
 
@@ -205,11 +204,11 @@ class Flux2SingleTransformerBlock(Module):
 
         if self._ccl_manager.topology == ttnn.Topology.Ring:
             return self.proj_out.forward_fused_addcmul([x_c_attn, x_c_mlp], spatial_prompt_concat, gate_msa, scalar=1.0)
-        # Not addcmul, which compiles a program per row count.
-        projected = self.proj_out([x_c_attn, x_c_mlp], persistent_buffer_rows=self._row_capacity)
-        if off("addcmul_split"):
-            return ttnn.addcmul(spatial_prompt_concat, projected, gate_msa)
-        return ttnn.add(spatial_prompt_concat, ttnn.multiply(projected, gate_msa))
+        return ttnn.addcmul(
+            spatial_prompt_concat,
+            self.proj_out([x_c_attn, x_c_mlp], persistent_buffer_rows=self._row_capacity),
+            gate_msa,
+        )
 
 
 # adapted from https://github.com/huggingface/diffusers/blob/v0.31.0/src/diffusers/models/transformers/transformer_flux.py
@@ -333,15 +332,9 @@ class Flux2Transformer(Module):
         # takes the token count at run time. A split layer would reduce-scatter its 128 output
         # channels over the token rows (too few channels to scatter over TP 8), and that
         # reduce-scatter compiles a program per token count. The weights are 0.75 MB.
-        self._proj_out_split = off("final_proj_replicated")
-        if self._proj_out_split:
-            self.proj_out = RowParallelLinear(
-                inner_dim, out_channels, bias=False, mesh_device=device, mesh_axis=tp_axis, ccl_manager=ccl_manager
-            )
-        else:
-            self.proj_out = Linear(
-                inner_dim, out_channels, bias=False, mesh_device=device, row_independent_matmul_config=True
-            )
+        self.proj_out = Linear(
+            inner_dim, out_channels, bias=False, mesh_device=device, row_independent_matmul_config=True
+        )
 
         self.device = device
         self._ccl_manager = ccl_manager
@@ -491,7 +484,5 @@ class Flux2Transformer(Module):
             self.norm_out(ttnn.unsqueeze(spatial, 0), dynamic_weight=norm_out_scale, dynamic_bias=norm_out_shift), 0
         )
 
-        if self._proj_out_split:
-            return self.proj_out(spatial, gather_output=True)
         spatial = self._ccl_manager.all_gather(spatial, dim=-1, mesh_axis=self._tp_axis, use_hyperparams=True)
         return self.proj_out(spatial)

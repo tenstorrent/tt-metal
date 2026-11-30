@@ -2,11 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/scratch_off.hpp"
 #include "dit_fused_distributed_groupnorm_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include "ttnn/device.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -224,7 +223,7 @@ ttsl::hash::hash_t DitFusedDistributedGroupnormDeviceOperation::compute_program_
     const auto spec_of = [](const std::optional<Tensor>& t) -> std::optional<TensorSpec> {
         return t.has_value() ? std::optional<TensorSpec>(t->tensor_spec()) : std::nullopt;
     };
-    const auto hash = tt::tt_metal::operation::hash_operation<DitFusedDistributedGroupnormDeviceOperation>(
+    return tt::tt_metal::operation::hash_operation<DitFusedDistributedGroupnormDeviceOperation>(
         args.num_groups,
         args.eps,
         // The activation is a compile-time define on the compute kernel, so it MUST be hashed:
@@ -254,12 +253,6 @@ ttsl::hash::hash_t DitFusedDistributedGroupnormDeviceOperation::compute_program_
         spec_of(tensor_args.beta),
         spec_of(tensor_args.input_mask),
         spec_of(tensor_args.persistent_output_buffer));
-    // Scratch: KLEIN_OFF=gn_one_program or rt_groupnorm key on the input's shape again (before 56441bdbccef).
-    if (ttnn::scratch::off("gn_one_program") || ttnn::scratch::off("rt_groupnorm")) {
-        return tt::tt_metal::operation::hash_operation<DitFusedDistributedGroupnormDeviceOperation>(
-            hash, input.logical_shape(), input.padded_shape());
-    }
-    return hash;
 }
 
 }  // namespace ttnn::experimental::prim
@@ -285,8 +278,14 @@ Tensor dit_fused_distributed_groupnorm(
     std::optional<uint32_t> second_cluster_axis) {
     using OperationType = ttnn::experimental::prim::DitFusedDistributedGroupnormDeviceOperation;
 
-    auto kernel_config_val = init_device_compute_kernel_config(
-        mesh_device.arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4, false, true, false);
+    const auto arch = mesh_device.arch();
+    // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
+    // Use HiFi3 when fp32_dest_acc_en is True on Wormhole (less likely to give bad results).
+    const auto math_fidelity =
+        arch == tt::ARCH::WORMHOLE_B0 ? tt::tt_metal::MathFidelity::HiFi3 : tt::tt_metal::MathFidelity::HiFi4;
+    ttnn::verify_numerical_configuration(arch, compute_kernel_config);
+    auto kernel_config_val =
+        init_device_compute_kernel_config(arch, compute_kernel_config, math_fidelity, false, true, false);
 
     const auto& mesh_view = mesh_device.get_view();
     const auto axis_width = [&](uint32_t axis) -> uint32_t {

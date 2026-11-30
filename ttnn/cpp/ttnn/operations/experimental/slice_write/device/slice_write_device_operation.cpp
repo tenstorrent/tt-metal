@@ -5,7 +5,7 @@
 #include "slice_write_device_operation.hpp"
 
 #include <algorithm>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt_stl/assert.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
