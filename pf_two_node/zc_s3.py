@@ -112,9 +112,15 @@ class S3Capture:
         self.armed = None
         self.cur_layer = None
         self.res = {}
+        self.check, self.verified = {}, 0
         orig_layer = self.m.layer
         orig_pool = CMP.TtCompressor._pool
         cap = self
+
+        def full(t):  # P_ZC_S3_VERIFY: the whole boundary tensor through the model's own host path (to check the row extraction)
+            import os as _os
+
+            return _os.environ.get("P_ZC_S3_VERIFY") == "1" and cap.verified < 1
 
         def layer(i, h, start, st, end=None):
             if cap.armed is None:
@@ -126,11 +132,20 @@ class S3Capture:
                 if len(pos) == TAP_ROWS:
                     x = own_rows(h.streams, pos, s0, cap.sp, cap.tp, rows)  # [128, 4H]
                     cap.res.setdefault("taps", {})[i] = x.reshape(TAP_ROWS, HC, HIDDEN).mean(dim=1)
+                    if full(h):
+                        ref = cap.m.to_host(h).float()[pos[0] - s0 : pos[-1] - s0 + 1, : HC * HIDDEN]
+                        cap.check[f"taps_L{i}"] = float((ref - x).abs().max())
             out = orig_layer(i, h, start, st, end=end)
             if i == cap.last_layer and hasattr(out, "streams"):
                 x = own_rows(out.streams, [n - 1], s0, cap.sp, cap.tp, rows)[0].reshape(HC, HIDDEN)
                 p = own_rows(out.pre, [n - 1], s0, cap.sp, cap.tp, rows)[0][:HC]
                 cap.res["headin"] = (x, p)
+                if full(out):
+                    ref = cap.m.to_host(out).float()[n - 1 - s0]
+                    cap.check["head_x"] = float((ref[: HC * HIDDEN] - x.reshape(-1)).abs().max())
+                    cap.check["head_pre"] = float((ref[HC * HIDDEN : HC * HIDDEN + HC] - p).abs().max())
+                    cap.verified += 1
+                    print(f"PQ ZC S3 VERIFY (row extraction vs model.to_host, max abs diff, 0 = same rows): {cap.check}", flush=True)
             cap.cur_layer = None
             return out
 

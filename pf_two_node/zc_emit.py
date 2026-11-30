@@ -98,8 +98,18 @@ def unpack_row192_np(rows_u8):
     return q * sc
 
 
+_E4M3_F32 = None
+
+
 def _e4m3_to_f32(u8):
-    """OCP float8_e4m3fn decode (no inf; 0x7f/0xff = NaN)."""
+    """OCP float8_e4m3fn decode (no inf; 0x7f/0xff = NaN) via a 256-entry table (the key columns of a 1M catch-up decode ~100 M bytes)."""
+    global _E4M3_F32
+    if _E4M3_F32 is None:
+        _E4M3_F32 = _e4m3_to_f32_formula(np.arange(256, dtype=np.uint8))
+    return _E4M3_F32[np.asarray(u8, dtype=np.uint8)]
+
+
+def _e4m3_to_f32_formula(u8):
     u = np.asarray(u8, dtype=np.uint8).astype(np.int32)
     s = np.where(u & 0x80, -1.0, 1.0).astype(np.float32)
     e = (u >> 3) & 0xF
