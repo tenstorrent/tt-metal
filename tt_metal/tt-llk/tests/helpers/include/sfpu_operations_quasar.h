@@ -638,16 +638,8 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::ema)
     {
-        if constexpr (EMA_OUT_TILE_DELTA == EMA_OUTPUT_TILE_DELTA)
-        {
-            // ema_init's expression: the result lands in dst + EMA_OUTPUT_TILE_DELTA, which the unary kernel packs.
-            ::ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(init_ema<EMA_OUTPUT_TILE_DELTA>);
-        }
-        else
-        {
-            // In place, as the fused Ema cases.
-            init_ema<EMA_OUT_TILE_DELTA>();
-        }
+        // ema_init's callback; the caller has already run _llk_math_eltwise_sfpu_init_, the rest of ema_init.
+        init_ema<EMA_OUT_TILE_DELTA>();
         ema_load_alpha_beta(kEmaAlphaBits, kEmaBetaBits);
     }
     else if constexpr (OPERATION == SfpuType::dropout)
