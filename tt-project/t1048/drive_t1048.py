@@ -21,6 +21,10 @@ Labels (T1048_LABEL = <file>-<part>; run1048.sh picks the model file and the mat
                    (H3_SOL_ATTN=1, H3_SOL_TAU=1.13, H3_SOL_DENSE_STEPS=3; run1048.sh sets them): Euler, Sol (3 dense
                    steps then 3 sparse ones) and dense (8 clips); the decoded yuv420p frames of every clip are also
                    written raw to frames/<clip>.yuv, before the export, for the pairs and the web app's encode
+  <turbo|mystic>-cq_base, -cq_qkv   the QKV confirm (CONFIRM-RULE.txt): served math, and QKV hifi4 alone on it; Euler.
+                   turbo: Sol, cases 4, 1, 2, 3 x seeds 42-44 at 8 forwards (12 clips), then the same 12 at 6
+                   forwards (clips named sol6; an error there ends the add-on, not the job); mystic: dense, cases
+                   4, 1, 2, 3 x seeds 42-45 (16 clips)
 Order: one untimed warm-up clip (8 forwards, the attention of the label's first arm, seed 1, not kept), then the
 clips. Clips are <file>-<euler|lcm>-<served|exact>-<sol|dense>-c<case>-s<seed>.mp4; a clip on disk is skipped, so a
 rerun resumes. Copied into the job's tree copy for one broker job, removed after; never on a code branch.
@@ -73,8 +77,9 @@ SPLIT = {
     "vae": "H3_VAE_DECODER_MM_FIDELITY",
 }
 ONE = PART.startswith("split_") or PART == "subset"
-MATH = PART if ONE else "served" if PART == "served" else "exact"
-ON = [SPLIT[x] for x in ([PART[6:]] if PART.startswith("split_") else os.environ["T1048_SUBSET"].split(","))] if ONE else []
+CQ = PART in ("cq_base", "cq_qkv")  # the QKV confirm
+MATH = PART.replace("_", "") if CQ else PART if ONE else "served" if PART == "served" else "exact"
+ON = [SPLIT[x] for x in ([PART[6:]] if PART.startswith("split_") else os.environ["T1048_SUBSET"].split(","))] if ONE else [SPLIT["qkv"]] if PART == "cq_qkv" else []
 EXACT = {
     "MINIMAX_H3_AGMM_MODE": "accurate",
     "MINIMAX_H3_QKV_MM_FIDELITY": "hifi4",
@@ -87,13 +92,18 @@ ARMS = {
     "exact": (("euler", "dense"), ("lcm", "dense")),
     "exactsol": (("euler", "sol"), ("lcm", "sol")),
 }.get(PART) or ((("euler", "dense"),) if PART == "subset" else (("euler", "sol"),))
-assert ONE or PART in ("served", "exact", "exactsol"), PART
+assert ONE or CQ or PART in ("served", "exact", "exactsol"), PART
 if SIX:
     ARMS = (("euler", "sol"), ("euler", "dense"))
 # (sampler, attention, case, seed): a seed at a time, so a job that is cut short leaves whole clips of every arm
 CLIPS = [(s, a, c, seed) for seed in (42, 43) for c in ("4", "1") for s, a in ARMS]
-FLAGS = {"dense": [True] * FORWARDS, "sol": [True] * 3 + [False] * (FORWARDS - 3)}
-FORWARD_S = 1.95 if MATH == "served" else 3.6  # a dense forward before this label's jobs have measured one
+if CQ:
+    ARMS = (("euler", "dense" if FILE == "mystic" else "sol"),)
+    CLIPS = [("euler", ARMS[0][1], c, seed) for seed in (42, 43, 44, 45)[: 4 if FILE == "mystic" else 3] for c in "4123"]
+    if FILE == "turbo":  # the add-on: the same clips at 6 forwards, after the 8-forward ones
+        CLIPS += [("euler", "sol6", c, seed) for _, _, c, seed in list(CLIPS)]
+FLAGS = {"dense": [True] * FORWARDS, "sol": [True] * 3 + [False] * (FORWARDS - 3), "sol6": [True] * 3 + [False] * 3}
+FORWARD_S = 1.95 if MATH == "served" or CQ else 3.6  # a dense forward before this label's jobs have measured one
 KEEP = (
     "packed sequence",
     "adaLN tables",
@@ -106,6 +116,10 @@ KEEP = (
     "low-res",
     "attention: ",
 )
+
+
+def forwards_of(attention):
+    return 6 if attention == "sol6" else FORWARDS
 
 
 def name_of(sampler, attention, case, seed):
@@ -233,9 +247,9 @@ def test_t1048(mesh_device):
 
     pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build, draw, dense_step
 
-    def fits(name, first):
+    def fits(name, first, forwards=FORWARDS):
         per = _forward_s() or FORWARD_S
-        need = 12.0 + FORWARDS * per * 1.04 + (60.0 if first else 0.0)
+        need = 12.0 + forwards * per * 1.04 + (60.0 if first else 0.0)
         if time.time() + need > DEADLINE:
             if not stopped:
                 stopped.append(
@@ -247,6 +261,7 @@ def test_t1048(mesh_device):
 
     def render(name, sampler, attention, case, seed, keep=True):
         marks, steps, lines = {}, [], []
+        forwards = forwards_of(attention)
 
         def on_event(event):
             now = time.perf_counter()
@@ -272,7 +287,7 @@ def test_t1048(mesh_device):
         t = time.perf_counter()
         try:
             out = pipeline(
-                CASES[case]["video_prompt"], seed=seed, on_event=on_event, num_inference_steps=FORWARDS + 1, **REQUEST
+                CASES[case]["video_prompt"], seed=seed, on_event=on_event, num_inference_steps=forwards + 1, **REQUEST
             )
         except Exception as e:
             error = e
@@ -291,13 +306,14 @@ def test_t1048(mesh_device):
             "attention": attention,
             "case": case,
             "seed": seed,
-            "forwards": FORWARDS,
+            "forwards": forwards,
+            "math_env": math_env,
             "sampler_ran": "lcm" if lcm_ran else "euler",
             "sol_schedule": str(getattr(pipeline, "_sol_schedule", None)),
             "audio_shift": pipeline.audio_shift,
             "video_shift": pipeline.video_shift,
             **req,
-            "num_inference_steps": FORWARDS + 1,
+            "num_inference_steps": forwards + 1,
             "render_s": round(end - t, 3),
             "to_denoise_s": round(start - t, 3),
             "step_s": [round(b - a, 3) for a, b in zip([start, *steps], steps)],
@@ -309,9 +325,9 @@ def test_t1048(mesh_device):
             rec["warm_up"] = True
         if error is None and rec["sampler_ran"] != sampler:
             error = AssertionError(f"{name}: asked for {sampler}, the pipeline ran {rec['sampler_ran']}")
-        if error is None and len(steps) != FORWARDS:
-            error = AssertionError(f"{name}: {len(steps)} forwards ran, not {FORWARDS}")
-        if error is None and req.get("dense_steps", [])[-FORWARDS:] != FLAGS[attention]:
+        if error is None and len(steps) != forwards:
+            error = AssertionError(f"{name}: {len(steps)} forwards ran, not {forwards}")
+        if error is None and req.get("dense_steps", [])[-forwards:] != FLAGS[attention]:
             error = AssertionError(f"{name}: attention {attention}, dense flags {req.get('dense_steps')}")
         if error is None and any("low-res" in line for line in lines):
             error = AssertionError(f"{name}: a low-res line in the log: {[x for x in lines if 'low-res' in x][:2]}")
@@ -356,9 +372,13 @@ def test_t1048(mesh_device):
                 raise error
             for sampler, attention, case, seed in todo:
                 name = name_of(sampler, attention, case, seed)
-                if not fits(name, False):
+                if not fits(name, False, forwards_of(attention)):
                     break
                 error = render(name, sampler, attention, case, seed)
+                if error is not None and attention == "sol6":  # the add-on must not cost the 8-forward cell its job
+                    (ROOT / "addon_stopped").write_text(f"{name}: {type(error).__name__}: {error}"[:800] + "\n")
+                    logger.warning(f"t1048 the 6-forward add-on ends at {name}: {error}")
+                    break
                 if error is not None:
                     raise error
     except KeyboardInterrupt:
@@ -366,5 +386,5 @@ def test_t1048(mesh_device):
         logger.warning("t1048 stopped by SIGTERM: a rerun resumes")
     if stopped:
         (ROOT / "stopped").write_text(stopped[0] + "\n")
-    elif all((ROOT / f"{name_of(*c)}.mp4").exists() for c in CLIPS):
+    elif all((ROOT / f"{name_of(*c)}.mp4").exists() for c in CLIPS if c[1] != "sol6" or not (ROOT / "addon_stopped").exists()):
         (ROOT / "done").write_text(time.strftime("%F %T %Z") + "\n")

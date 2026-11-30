@@ -32,7 +32,9 @@ case $LABEL in
   turbo-served|turbo-exact|turbo-exactsol|turbo6-served) FILE=v1t ;;
   mystic-served|mystic-exact|mystic-exactsol|mystic-subset) FILE=v1tm025 ;;
   turbo-split_agmm|turbo-split_qkv|turbo-split_ffup|turbo-split_sdpa|turbo-split_vae) FILE=v1t ;;
-  *) die "label $LABEL: <turbo|mystic>-<served|exact|exactsol> or turbo6-served" ;;
+  turbo-cq_base|turbo-cq_qkv) FILE=v1t ;;
+  mystic-cq_base|mystic-cq_qkv) FILE=v1tm025 ;;
+  *) die "label $LABEL: <turbo|mystic>-<served|exact|exactsol|cq_base|cq_qkv> or turbo6-served" ;;
 esac
 # a label switched off after a result made it moot: `touch skip-<label>` beside this script (the chain then ends there)
 [ ! -e "$D/skip-$LABEL" ] || die "label $LABEL is switched off ($D/skip-$LABEL): $(head -1 "$D/skip-$LABEL")"
@@ -73,6 +75,8 @@ case $LABEL in
   *-subset) T1048_SUBSET=$(head -1 $R/subset.pick 2>/dev/null); [ -n "$T1048_SUBSET" ] || die "no pick in $R/subset.pick"
     export T1048_SUBSET; for x in ${T1048_SUBSET//,/ }; do one $x; done ;;
 esac
+# the QKV confirm (CONFIRM-RULE.txt): cq_base is the served math, cq_qkv adds QKV hifi4 alone
+case $LABEL in *-cq_qkv) one qkv ;; esac
 # turbo6: arm S is the attention as serving runs this job, so sulphur's serving switches are set before the load
 case $LABEL in turbo6-*)
   export H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160 ;;
