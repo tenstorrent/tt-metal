@@ -625,6 +625,15 @@ notes:
   closed: '2026-11-23T17:13:55'
   why_closed: agent showed the switch reaches the ladder run (hits counted); outputs identical by construction on that chunk;
     proof metric in the gate
+- id: OV-59
+  tasks:
+  - MB.P1
+  status: closed
+  t: '2026-11-30T22:35:59'
+  text: 'The overseer stopped attempt 2 (test): ledger error (mine): role test cannot write the task''s paths; role changed
+    to perf; nothing for the agent to change'
+  closed: '2026-11-30T22:38:08'
+  why_closed: the role was fixed in tasks.yaml (test -> perf); the agent writes the cross-branch tool as briefed
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
