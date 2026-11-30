@@ -768,34 +768,56 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             )
         )
 
-    # 14. ASIC thermal pre-check — kept in JSON only.
-    temps = []
+    # 14. ASIC thermal pre-check (JSON only). Each chip is judged against its own
+    # thm_limit (110 °C when missing): FAIL at or over it, WARN within 20 °C below it.
+    # Readings outside 1-150 °C are torn reads and are ignored.
+    temps, ignored, limits = [], [], {}
     for d in devs:
         t = d.get("telemetry", {}).get("asic_temperature")
-        if t is not None:
-            try:
-                temps.append((d["board_info"]["bus_id"], float(t)))
-            except (ValueError, TypeError):
-                pass
-    if temps:
-        hottest_bdf, hottest_t = max(temps, key=lambda x: x[1])
-        thm_limit = float(devs[0].get("limits", {}).get("thm_limit", 110))
-        threshold = thm_limit - 20  # idle should be well below throttle
-        status = PASS if hottest_t < threshold else WARN
+        if t is None:
+            continue
+        bdf = d["board_info"]["bus_id"]
+        try:
+            t = float(t)
+        except (ValueError, TypeError):
+            ignored.append(bdf)
+            continue
+        if not 1 <= t <= 150:
+            ignored.append(bdf)
+            continue
+        try:
+            lim = float(d.get("limits", {}).get("thm_limit", 110))
+        except (ValueError, TypeError):
+            lim = 110.0
+        temps.append((bdf, t))
+        limits[bdf] = lim
+    if temps or ignored:
+        hottest_bdf, hottest_t = max(temps, key=lambda x: x[1]) if temps else ("", None)
+        over = [b for b, t in temps if t >= limits[b]]
+        warm = [b for b, t in temps if limits[b] - 20 <= t < limits[b]]
+        status = FAIL if over else WARN if warm else PASS
+        hot = dict(temps)
+        notes = [f"{b} {hot[b]:.1f}°C at limit {limits[b]:g}°C" for b in over + warm]
+        notes = notes or ["no chip within 20°C of its limit"]
+        if ignored:
+            notes.append(f"{len(ignored)} implausible readings ignored")
         phase.add(
             Check(
                 name=ASIC_THERMAL_PRECHECK,
                 status=status,
-                details=f"hottest chip {hottest_bdf} @ {hottest_t:.1f}°C (limit {thm_limit}°C)",
+                details="; ".join(notes),
                 data={
                     "hottest_chip": hottest_bdf,
                     "hottest_temp_c": hottest_t,
-                    "thm_limit_c": thm_limit,
-                    "all_temps_c": dict(temps),
+                    "thm_limit_c": limits.get(hottest_bdf),
+                    "all_temps_c": hot,
+                    "over": over,
+                    "warm": warm,
+                    "ignored": ignored,
                 },
                 ip="thermal",
                 console_visible=False,
-                parts=_parts([hottest_bdf] if status == WARN else []),
+                parts=_parts(over + warm),
             )
         )
 

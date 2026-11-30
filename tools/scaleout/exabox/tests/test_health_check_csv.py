@@ -21,7 +21,7 @@ sys.path.insert(0, str(SUITE_DIR / "test_infrastructure"))
 
 import analyze_health_check_results as A  # noqa: E402
 from diag.galaxy import BOARD_ID_PREFIX_REVC, ETH_EXAMAX_BY_ASIC, ETH_INTERNAL_BY_ASIC, expected_bdf  # noqa: E402
-from diag.model import FAIL, PASS, Check, Phase  # noqa: E402
+from diag.model import FAIL, PASS, WARN, Check, Phase  # noqa: E402
 from diag.snapshot_checks import validate_snapshot  # noqa: E402
 from utils.health_check_models import CheckRecord  # noqa: E402
 
@@ -117,6 +117,50 @@ class TestMaxAsicTemp(unittest.TestCase):
             )
         )
         self.assertEqual(_analyze(snap)[1]["max_asic_temp_c"], 58.0)
+
+
+class TestThermalPrecheck(unittest.TestCase):
+    """Each chip is judged against its own thm_limit; torn readings are ignored."""
+
+    def check(self, temps: dict, limits: dict | None = None) -> Check:
+        devs = [_device(t, a) for t in range(1, 5) for a in range(1, 9)]
+        for d in devs:
+            bdf = d["board_info"]["bus_id"]
+            d["telemetry"] = {"asic_temperature": temps.get(bdf, 40.0)}
+            if limits and bdf in limits:
+                d["limits"] = {"thm_limit": limits[bdf]}
+        snap = Phase(name="snapshot")
+        validate_snapshot({"device_info": devs}, snap)
+        return next(c for c in snap.checks if c.name == "asic_thermal_precheck")
+
+    def test_cool_chips_pass(self):
+        c = self.check({})
+        self.assertEqual((c.status, c.parts), (PASS, []))
+        self.assertEqual(c.details, "no chip within 20°C of its limit")
+
+    def test_a_chip_is_judged_against_its_own_limit(self):
+        c = self.check({BDFS[0]: 85.0, BDFS[1]: 85.0}, {BDFS[1]: 100})  # 85 is 25 below 110 but 15 below 100
+        self.assertEqual(c.status, WARN)
+        self.assertEqual((c.data["warm"], c.data["over"]), ([BDFS[1]], []))
+
+    def test_at_the_limit_fails(self):
+        c = self.check({BDFS[2]: 110.0, BDFS[3]: 95.0})
+        self.assertEqual((c.status, c.data["over"], c.data["warm"]), (FAIL, [BDFS[2]], [BDFS[3]]))
+        self.assertEqual(len(c.parts), 2)
+        self.assertEqual(c.data["hottest_chip"], BDFS[2])
+
+    def test_implausible_readings_are_ignored(self):
+        c = self.check({BDFS[4]: 0.0, BDFS[5]: 4000.0})
+        self.assertEqual((c.status, c.data["ignored"]), (PASS, [BDFS[4], BDFS[5]]))
+        self.assertIn("2 implausible readings ignored", c.details)
+        self.assertNotIn(BDFS[5], c.data["all_temps_c"])
+
+    def test_all_readings_torn_still_writes_the_check(self):
+        c = self.check({b: 0.0 for b in BDFS})
+        self.assertEqual((c.status, c.details, c.data["hottest_temp_c"]), (PASS, "no chip within 20°C of its limit; 32 implausible readings ignored", None))
+        snap = Phase(name="snapshot")
+        snap.add(c)
+        self.assertEqual(_analyze(snap)[1]["max_asic_temp_c"], "")
 
 
 if __name__ == "__main__":
