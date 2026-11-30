@@ -1,12 +1,46 @@
 {
  "line1": "closest to full H3: (not decided: the sweep is still rendering)",
- "summary": "",
+ "summary": "Interim, 01:25 PST 11-30: the 24 served-math clips are measured and judged; the 24 exact-math clips are still to render (blx04 job 581 and its follow-ons). Served math so far: the lowest mean is 12 forwards, shift 12, LCM at 0.116 (about 1.5 times full H3's 0.078) for 25.1 s of render; the seed-6 face holds in none of the eight served settings.",
  "rules": {
   "s6": "yes only if in all six frames the face reads as one face (two eyes, a nose and a mouth in the usual places), the features keep their place and shape from frame to frame, and the skin is not broken into dots or patches that change each frame.",
   "s15": "yes only if in all six frames the pots, the tap, the knives and the plates read as those objects with their parts in the usual places and the tile lines read as lines, they keep their place and shape from frame to frame (moving only as the camera moves), and the steel and tile surfaces are not broken into dots or patches that change each frame. The box is the window with the most fine moving detail in the study's dense 4-forward clip of the seed.",
   "s7": "yes only if in all six frames the spokes read as separate straight lines and the spring and the chain as regular rows, they keep their place and shape from frame to frame (moving only as the camera or the wheel moves), and the metal and the tyre are not broken into dots or patches that change each frame. The box is the window with the most fine moving detail in the study's dense 4-forward clip of the seed."
  },
- "looks": {},
- "notes": [],
- "card": ""
+ "looks": {
+  "s6_8f_sh12_served_euler": "no: bands of dark and light across the eyes and nose that change every frame",
+  "s6_8f_sh12_served_lcm": "no: the eyes and nose are broken into dark bars and a white patch that change each frame",
+  "s6_8f_sh6_served_euler": "no: the dark glasses hold, but the lower face changes shape each frame (bands in 150-152, a smile in 153-154, a dark patch in 155)",
+  "s6_8f_sh6_served_lcm": "no: no two readable eyes; a dark smear across the eye line and nose that changes between frames",
+  "s6_12f_sh12_served_euler": "no: the eye region swirls and changes shape each frame; the mouth moves place",
+  "s6_12f_sh12_served_lcm": "no (the nearest of the served seed-6 clips): outline and open mouth hold, but a white patch at the left eye changes shape every frame and the right eye fades in and out",
+  "s6_12f_sh6_served_euler": "no: the tinted glasses tilt and smear across the cheek (frame 155); the mouth changes",
+  "s6_12f_sh6_served_lcm": "no: a dark red smear from the left eye over the nose in every frame; the eyes do not read as two eyes",
+  "s15_8f_sh12_served_euler": "yes (soft: knives read as blade and handle and keep shape as the camera pans; tile lines faint)",
+  "s15_8f_sh12_served_lcm": "yes (knives with handles, tap and tile lines hold)",
+  "s15_8f_sh6_served_euler": "no: the big blades are a doubled grey smear, and a blue speckled patch and a red-and-tan shape on the rail do not read as knives; the specks change each frame",
+  "s15_8f_sh6_served_lcm": "yes (four or five distinct knives on a black rail, utensil holder and tile lines hold)",
+  "s15_12f_sh12_served_euler": "yes (knives and a sharpening steel read clearly and keep shape; tile lines soft)",
+  "s15_12f_sh12_served_lcm": "yes (the sharpest of the set: a row of knives with red and black handles, all distinct, holding frame to frame)",
+  "s15_12f_sh6_served_euler": "yes (knives distinct and steady; small blue and red patches on the rail do not read as objects but hold their shape)",
+  "s15_12f_sh6_served_lcm": "yes (knives with handles, tap and tile lines hold)",
+  "s7_8f_sh12_served_euler": "no: the spokes are a tangle of bent, crossing lines that changes each frame, not separate straight lines",
+  "s7_8f_sh12_served_lcm": "yes (spokes separate and mostly straight from hub to rim, nipples at the rim, sprocket teeth a regular row, holding frame to frame)",
+  "s7_8f_sh6_served_euler": "no: below the hub the spokes are straight and separate, but over the hub they are faint broken wisps on a grey fan-shaped smear",
+  "s7_8f_sh6_served_lcm": "yes (spokes separate and straight, nipples at the rim, steady across the frames)",
+  "s7_12f_sh12_served_euler": "no: the upper spokes are faint wisps that bend and fork, and the hub is a dark smear; only the lower three or four spokes read as straight lines",
+  "s7_12f_sh12_served_lcm": "yes (thin straight spokes with nipples, sprocket teeth and holes clear, steady across the frames)",
+  "s7_12f_sh6_served_euler": "no: kinked spokes over a grey fan-shaped smear whose feathered edge changes each frame",
+  "s7_12f_sh6_served_lcm": "yes (spokes separate and nearly straight, nipples at the rim, steady across the frames)"
+ },
+ "notes": [
+  "Notes.",
+  "- Like for like: every number here is a 1344x768, 243-frame clip in the pipeline's export preset (x264 ultrafast crf 20), exported by the pipeline inside the device job with 24 encoder threads (read from each clip's x264 header); the three full H3 reference clips are the same size, preset and thread count.",
+  "- Seed 6, 12 forwards, shift 12, served math, Euler reads 0.131 here (render 23.85 s) and 0.128 (23.79 s) in task 1030's ladder (LADDER.txt; its served rows are blx04 job 549, job 547 was its exact-math job). It is the same render path, noise, sigmas and export preset, and the same frames bit for bit: the ladder's lossless render, encoded again with 24 encoder threads, equals this sweep's export in all 243 frames and reads 0.131. The two numbers differ only by the encoder's thread count: the pipeline's export in a device job uses 24 threads, the ladder's 0.128 was read from a copy encoded afterwards on 8 CPU cores with 12 threads (1 thread reads 0.125). Request order and re-rendering play no part. The table uses 0.131, the pipeline's own export, like every other clip here. Record: reconcile_s6_12f_sh12_served_euler.txt.",
+  "- Job 572 ended with exit 7 after 516.8 s by its own rule, not by a fault: a job stops itself before a clip that would not fit in its time (29 s were left, the next 12-forward clip needed about 37 s), so the broker's 600 s limit never cuts a clip. The chain then queued job 577, which rendered the three clips left in 156 s. No clip was lost or rendered twice.",
+  "- The two seed-6 served Euler 8-forward clips are task 1030's job 544 clips (same tree, binaries, prompt, noise hash, settings, preset and encoder threads); all seed-6 clips of the sweep start from the same noise (sha256 4e80fa05c9671667 video, fa2e445e20600562 audio).",
+  "- Timing: render seconds are the steady render of a warm clip (the schedule's first clip pays a table write of 0.2-0.4 s, left out and shown in the row). No timed served clip compiled a program (0 cache misses in all 24). The host was busy with other tenants' CPU work during the jobs (load 35-57); the 12-forward Euler time still equals task 1030's within 0.06 s.",
+  "- LCM here is this project's host-side step, checked against ComfyUI's sample_lcm before the first job (same update; the fresh noise comes from another generator, so an LCM clip is another sample of the scene than ComfyUI's and than the Euler clip)."
+ ],
+ "card": "",
+ "line1_rule": "Written 2026-11-30 01:23 PST, before any exact-math clip existed (RULES.txt): a setting counts only if its seed-6 face call is yes; of those the lowest three-seed mean is named; if none counts, line 1 is 'none below <lowest mean of all 16 settings>'."
 }

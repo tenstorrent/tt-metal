@@ -285,9 +285,22 @@ def page():
     (DEST / "index.html").write_text("<!doctype html><meta charset='utf-8'><title>single-pass sweep</title><style>body{font:14px sans-serif}"
                                      ".g{display:grid;grid-template-columns:repeat(4,430px);gap:10px}.c{border-top:1px solid #ccc;padding:4px}</style>"
                                      + head + "".join(html) + js + "\n")
-    text = [best, *table, "", "Mean of the three seeds for each setting:", *means, "", "Each switch, over the other cells:", *switch, "",
+    # The first served means went to the chat at 00:38 PST 11-30 as a first look (coordinator's update): line 2 says so
+    # if the table differs from them; if not, a note says they stand.
+    first = {(8, 12, "served", "eu"): 0.169, (8, 6, "served", "eu"): 0.150, (8, 12, "served", "lcm"): 0.136, (8, 6, "served", "lcm"): 0.129,
+             (12, 12, "served", "eu"): 0.143, (12, 6, "served", "eu"): 0.146, (12, 12, "served", "lcm"): 0.116}
+    moved = []
+    for key, was in first.items():
+        m = mean([x["shimmer"] for x in by.get(key, [])])
+        if m is None or len([x for x in by[key] if x["shimmer"] is not None]) < 3 or abs(round(m, 3) - was) > 0.0005:
+            moved.append(f"{key[0]} forwards, shift {key[1]}, {SMP_TEXT[key[3]]} {'not complete' if m is None else f'{m:.3f}'} (posted {was:.3f})")
+    line2 = ["differs from the first look posted in chat at 00:38 PST 11-30 (served math, mean of three seeds): " + "; ".join(moved)] if moved else []
+    same = [] if moved else ["- The first look posted in chat at 00:38 PST 11-30 stands: the seven served means in this table equal the posted ones "
+                             "(8 forwards: Euler 0.169 at shift 12, 0.150 at shift 6, LCM 0.136 and 0.129; 12 forwards: Euler 0.143 and 0.146, "
+                             "LCM 0.116 at shift 12; full H3 0.078). 12 forwards, shift 6, LCM was not in it."]
+    text = [best, *line2, *table, "", "Mean of the three seeds for each setting:", *means, "", "Each switch, over the other cells:", *switch, "",
             *rules, "The yes/no is an AI's look at 2x crops, not a person's; the rules were written before any crop of a new clip was opened.",
-            "", *v["notes"], "", "Card: " + v["card"]]
+            "", *v["notes"], *same, "", "Card: " + v["card"]]
     (DEST / "SINGLE.txt").write_text("\n".join(text) + "\n")
     print("\n".join(text))
 

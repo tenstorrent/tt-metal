@@ -73,10 +73,34 @@ setting's shimmer as a multiple of full H3's on the same seeds.
   The chain died with the host. 23:51 PST: chain relaunched (run 3759, `ttp detach chain1036 --resumable --idle-ok
   ...`, same command); it adopted 557 as expired (no try) and submits served.2. `wait1036.sh` reads run 3759's rc.
   Ledger entries for the data and result folders: #6728, #6729.
-- At the wake: read `chain1036.results` (one line a job, with rows), then the sheets in
-  `/home/smarton/fasth3/private/dense-parity-v1t/single-pass/crops/sheets/` by the rules in RULES.txt; write each
-  call into `looks.json` (`looks`: stem -> "yes" or "no: why"); when all 48 are in: line 1, summary, notes, card in
-  looks.json, then `fasth3-cpu python post1036.py page` -> index.html and SINGLE.txt; notes (`ttp note`, `--to
-  sulphur`), `ttp obligation progress o278` and `receipt o278`.
-- Checks left for the result: noise hash of the new seed-6 clips against the two reused ones; program cache misses
-  of the timed clips (times.json); host load of each clip; where full H3's 0.062 was measured (size, encode).
+- 2026-11-30 00:28 PST, job 572 (served.2): exit 7 after 516.8 s with three clips left is the job script's own
+  out-of-time stop, not a fault: the driver's deadline is 540 s from the job's start, 29 s were left and the next
+  12-forward clip needed about 37 s, so it stopped before starting it; job 577 (served.3) rendered the three in 156 s.
+  No cell is lost this way: each job is at most 600 s (never 1200), one model load, and the chain resubmits a label
+  until its clips are all on disk (up to 8 ran jobs a label). Exact math (about 30 s and 44 s a clip, about 120 s of
+  load and warm-up a job) needs about 3-4 such jobs for its 24 clips.
+- 2026-11-30 01:08 PST: served done, 24 of 24 (jobs 572, 577; two clips reused from 1030's job 544). 01:10-01:20 PST:
+  the 24 served looks written into `looks.json` (seed 6 face: 0 of 8 yes; seed 15 counter: 7 of 8; seed 7 wheel: the
+  four LCM clips yes, the four Euler clips no). `closer1036.py <stem> <cx> <cy> [size] [zoom]` makes the closer cuts
+  used for them (`crops/closer/` in the result folder; window centres read off the wide sheets, as the camera pans).
+- 01:15 PST, the coordinator's update of 00:38 PST: (1) 0.131 here against the ladder's 0.128 for seed 6, 12 forwards,
+  shift 12, served, Euler: the same frames bit for bit (1030's lossless render of job 549 encoded with 24 x264 threads
+  equals this sweep's export, PSNR inf, and reads 0.131); the ladder's number came from a copy encoded afterwards
+  with 12 threads (1 thread: 0.125). The table uses the pipeline's own export (24 threads, as the full H3 reference
+  clips). Record: `reconcile_s6_12f_sh12_served_euler.txt` in the result folder and a note in `looks.json`.
+  (2) the job 572 line above. (3) `post1036.py page` compares the served means with the first look posted in chat
+  and writes line 2 of SINGLE.txt only if one differs (none does; 12 forwards, shift 6, LCM 0.121 is new).
+- 01:23 PST: line-1 rule appended to RULES.txt before any exact-math clip existed (job 581 = exact.1 still queued):
+  a setting counts only if its seed-6 face call is yes; of those the lowest three-seed mean is named; if none
+  counts, `none below <lowest mean of all 16 settings>`. Interim index.html and SINGLE.txt written (served only).
+- Checks done: all seed-6 clips share the noise hash (the two reused ones too); 0 program cache misses in the 24
+  timed served clips; host load 35-57 during the jobs (others' CPU work); every clip and the three full H3 reference
+  clips were encoded with 24 x264 threads (x264 header).
+- At the wake (exact jobs ended, `bash tt-project/t1036/wait1036.sh all` passes): read `chain1036.results`, check the
+  exact clips' x264 header says threads=24 and their noise hashes, view the exact sheets in
+  `/home/smarton/fasth3/private/dense-parity-v1t/single-pass/crops/sheets/` (`*_exact_1.jpg`, `_2.jpg`) and closer
+  cuts by the rules in RULES.txt; write the 24 calls into `looks.json`; then line 1 by the line-1 rule, `summary`
+  (drop "Interim"), the exact rows in `notes`, `card` (the model card's settings against the best cell); then
+  `fasth3-cpu python_env/bin/python tt-project/t1036/post1036.py page`; `ttp note` and `ttp note --to sulphur` with
+  line 1 and the path (the second ends `[Authored by AI]`); `ttp obligation receipt o278`; delete the lossless
+  intermediates of this task under `/home/smarton/fasth3/data/t1036/` (none so far: every clip is the export).
