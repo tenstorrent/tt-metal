@@ -188,7 +188,7 @@ def round_all(out, calib_files, damp, only=None):
         H = sum(p["hessians"][hkey] for p in parts)
         w = dense.get(name)  # [out, in]
         q = gptq_n(w.t().contiguous(), H, damp).t().contiguous()
-        if not torch.equal(bfp8_rne(q), q):
+        if not torch.equal(bfp8_rne(q.t()), q.t()):  # blocks along out, as gptq_n rounds them (and check())
             raise RuntimeError(f"{name} is not on the bfloat8_b grid after GPTQ")
         if not torch.equal(q.bfloat16().float(), q):
             raise RuntimeError(f"{name} is not exact in bfloat16")

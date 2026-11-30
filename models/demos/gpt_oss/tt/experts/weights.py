@@ -510,11 +510,18 @@ def _load_split_decode_expert_weights(
         assert layer_idx is not None, "GPT_OSS_DECODE_SPLIT_ROUND_DIR needs the layer index"
         tag += "_g" + hashlib.sha1(round_spec.rstrip("/").encode()).hexdigest()[:10]
     names = {s: f"{s}_stream_{tag}" for s in streams}
-    # as_tensor's cache file names (ttnn/operations/core.py): a cached stream is loaded, so skip the CPU packing
-    cached = cache_path is not None and all(
-        os.path.isfile(f"{get_cache_file_name(cache_path, n)}_dtype_UINT8_layout_ROW_MAJOR.tensorbin")
-        for n in names.values()
-    )
+
+    def stream_cached(name):  # as_tensor's cache file name (ttnn/operations/core.py)
+        return cache_path is not None and os.path.isfile(
+            f"{get_cache_file_name(cache_path, name)}_dtype_UINT8_layout_ROW_MAJOR.tensorbin"
+        )
+
+    def round_only(s):  # GPT_OSS_DECODE_SPLIT_ROUND_ONLY: the stream keeps only its rounded parts ("_ro", below)
+        return DECODE_SPLIT_ROUND_ONLY and with_round and decode_split_dtype(layer_idx, s) == "split_r0"
+
+    # a cached stream is loaded (a round-only one from its "_ro" cache, or cut from the cached full stream), so skip
+    # the CPU packing
+    cached = all(stream_cached(n) or (round_only(s) and stream_cached(n + "_ro")) for s, n in names.items())
     gu_dev = dn_dev = None
     if state_dict and not cached:
         gu, gub = state_dict["gate_up_proj"].float(), state_dict["gate_up_proj_bias"].float()  # [E, H, 2I], [E, 2I]
@@ -550,14 +557,13 @@ def _load_split_decode_expert_weights(
     for s in ("gate_up", "down"):
         if s not in streams:
             continue
-        round_only = DECODE_SPLIT_ROUND_ONLY and with_round and decode_split_dtype(layer_idx, s) == "split_r0"
-        if not round_only:
+        if not round_only(s):
             out[s] = _split_stream_tensor(mesh_device, per_device[s], names[s], cache_path, full_bank[s])
             continue
         ro_name = names[s] + "_ro"
         ro_bank = full_bank[s] // seg[s] * part4[s]
         ro_dev = None
-        if not os.path.isfile(f"{get_cache_file_name(cache_path, ro_name)}_dtype_UINT8_layout_ROW_MAJOR.tensorbin"):
+        if not stream_cached(ro_name):
             full = per_device[s]
             if full is None:  # the full stream from its cache, back to host bytes per device and bank
                 t = _split_stream_tensor(mesh_device, None, names[s], cache_path, full_bank[s])
