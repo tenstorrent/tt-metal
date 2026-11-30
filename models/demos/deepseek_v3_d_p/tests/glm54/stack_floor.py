@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """The free-running GLM-5.4 stack's accuracy floor: how far ``glm54_stack_reference`` drifts from itself when every
 component output carries the error the device's components carry.
 
@@ -16,7 +19,10 @@ Also scores faults through the same reference: gate 2 skipped, pass 2 without it
 empty caches (cross-chunk state lost). Run (CPU only, about 23 GB of RAM for the tier-1 weights, ~4 min per stack):
 
     python -m models.demos.deepseek_v3_d_p.tests.glm54.stack_floor --seeds 5 --faults --out floor.json \
-        --site-noise layer_0=0.24 layer_1=0.3 ...   # one level per step name (step_names), from the site checks
+        --site-noise layer_0=0.26 layer_1=0.19 layer_2=0.17 gate1=0.005 layer_1.pass2=0.19 layer_2.pass2=0.17 \
+        gate2=0.002 layer_3=0.16
+
+(the run behind accuracy.BARS: one level per step, step_names; each the site's NRMSE ceiling there).
 """
 
 import argparse

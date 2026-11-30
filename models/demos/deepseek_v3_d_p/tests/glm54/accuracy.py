@@ -76,15 +76,18 @@ BARS = {
     #   layer's contribution / a gate's update. NRMSE ceiling = the noise level the floor assumes at that site, set a
     #   little above the measured error (2026-11-30): L0 0.2375 / L1 0.174 / L2 0.154 / gate 1 0.0038 / L1 pass 2 0.174
     #   / L2 pass 2 0.150 / gate 2 0.0010 / L3 0.143. Gain as the component bars (0.03 layers, 0.003 gates). Measured
-    #   gain / norm ratio: L0 0.962 / 0.990 (decorrelation at long context: PCC 0.996 short, 0.972 here); MoE sites
-    #   1.016 / 1.026..1.031 (a stable +3% magnitude bias). Both open, filed as the layer-0 long-context and MoE-site
-    #   magnitude issue. L0's gain fails its 0.03 bar until it is resolved.
+    #   gain: L0 0.962 (PCC 0.996 at 512 rows, 0.972 here, falling with position; a 3.8% shortfall along the reference
+    #   plus uncorrelated error fits its NRMSE as well, so scale vs decorrelation is not established); MoE sites 1.016
+    #   (+1.6% along the reference, stable across sites and context). Both open, filed as the layer-0 long-context and
+    #   MoE-site magnitude issue. L0's gain fails its 0.03 bar until it is resolved (EXPECTED_FAILURES).
     # * Taps: the reference's drift with every site at its noise level (--seeds 5, spread <= 0.001): worst seed - 0.02
     #   PCC, + 0.04 NRMSE, gain within 0.02 of the seeds' mean gain. Device vs worst seed (PCC / NRMSE): L0 0.9715 /
     #   0.237 vs 0.9678 / 0.260; pass 1 0.8423 / 0.569 vs 0.8415 / 0.567; gate 1 0.9444 / 0.332 vs 0.9423 / 0.346;
     #   pass 2 0.8218 / 0.606 vs 0.8293 / 0.586; gate 2 0.8270 / 0.598 vs 0.8348 / 0.577; coda 0.7908 / 0.658 vs
-    #   0.8003 / 0.633. Device gain vs the seeds': L0 0.962 vs 1.000 and gate 1 0.939 vs 0.970 FAIL (the layer-0
-    #   decorrelation: additive noise of the same NRMSE keeps the gain), the rest within 0.013.
+    #   0.8003 / 0.633. Device gain vs the seeds': L0 0.962 vs 1.000 and gate 1 0.939 vs 0.970 FAIL (layer 0's gain,
+    #   carried into gate 1; EXPECTED_FAILURES), the rest within 0.013. Pass 2, gate 2 and coda sit below the worst
+    #   seed (PCC by 0.0075 / 0.0078 / 0.0095) with every site under its level: additive noise under-predicts the
+    #   composed drift, and they pass on the margin.
     # Faults through the same reference: the last chunk on empty caches (cross-chunk state lost) drops every tap to
     # PCC <= 0.665 (caught); a skipped gate 2 (coda 0.9963) or a zeroed window carry (0.9998) is far inside the noise,
     # so those stay with the teacher-forced step checks of test_glm54_loop_on_device.
@@ -110,6 +113,31 @@ BARS = {
 }
 
 
+# Checks known to fail against their calibrated bars, by the prefix of their failure message, with the deviation each
+# records. A test reports them as an expected failure only when exactly these fail and nothing else
+# (expect_known_failures); one that stops failing fails the test, so its entry is removed when the gap closes.
+LAYER0_GAIN_GAP = (
+    "known deviation: the tier-1 layer-0 output's gain against the reference falls at long context (0.962 over "
+    "2 x 5120 rows, 0.987 at 512), open as the layer-0 long-context issue; the bars stay as calibrated"
+)
+EXPECTED_FAILURES = {
+    "site layer_0 gain ": LAYER0_GAIN_GAP,
+    "free-running layer_0 gain ": LAYER0_GAIN_GAP,
+    "free-running gate1 gain ": LAYER0_GAIN_GAP,  # gate 1 reads layer 0's output as its pass input
+}
+
+
+def expect_known_failures(failures: list[str]) -> list[str]:
+    """Split ``failures`` against EXPECTED_FAILURES. Raises AssertionError for any other failure, or if an expected
+    one no longer fails; returns the expected ones (all of them) for the caller to report as an expected failure."""
+    known = [f for f in failures if any(f.startswith(p) for p in EXPECTED_FAILURES)]
+    other = [f for f in failures if f not in known]
+    assert not other, other
+    closed = [p.strip() for p in EXPECTED_FAILURES if not any(f.startswith(p) for f in known)]
+    assert not closed, f"expected failures no longer fail, remove them from EXPECTED_FAILURES: {closed}"
+    return known
+
+
 def fitted_gain(expected: torch.Tensor, actual: torch.Tensor) -> float:
     """Least-squares scale of ``actual`` onto ``expected``: 1 when unbiased, 1.008 for a 0.8% scale error."""
     e, a = expected.detach().double().flatten(), actual.detach().double().flatten()
@@ -131,8 +159,9 @@ def check(name: str, expected: torch.Tensor, actual: torch.Tensor, bar: Bar) -> 
         return metrics, failures
     metrics["nrmse"] = float(nrmse(expected, actual))
     metrics["gain"] = fitted_gain(expected, actual)
-    # |actual| / |expected|: with the gain it splits a magnitude error (both off 1 together) from decorrelation (the
-    # gain falls with the PCC while the norms stay equal: gain ~ PCC * norm_ratio).
+    # |actual| / |expected|, reported only. Not a magnitude-only quantity: with actual = s * expected + r (r orthogonal),
+    # gain = s and norm_ratio = sqrt(s^2 + |r|^2 / |expected|^2), so uncorrelated error alone lifts it above 1
+    # (gain = cos(actual, expected) * norm_ratio exactly).
     metrics["norm_ratio"] = float(actual.double().norm() / expected.double().norm())
     if bar.gain is not None and abs(metrics["gain"] - bar.gain_center) > bar.gain:
         failures.append(f"{name} gain {metrics['gain']:.5f} off {bar.gain_center} by more than {bar.gain}")

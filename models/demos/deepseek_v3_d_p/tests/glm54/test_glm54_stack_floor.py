@@ -5,7 +5,8 @@
 fault scores claim, on the tiny reference stack. Component noise of level 0 changes nothing and noise > 0 moves every
 stream tap; teacher forcing on the reference's own step outputs reproduces them bit for bit (site errors 0) and on a
 perturbed input moves only that site's input; each fault leaves the steps before it untouched and moves the steps
-after it; the reference is restored afterwards."""
+after it; the reference is restored afterwards. The expected-failure split (accuracy.expect_known_failures) passes
+exactly the named failures and fails on any other or on a named one that stopped failing."""
 
 import torch
 
@@ -16,6 +17,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import (
     tiny_glm54_config,
     tiny_layer_weights,
 )
+from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import EXPECTED_FAILURES, expect_known_failures
 from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
     STREAM_TAPS,
     _patch_steps,
@@ -128,3 +130,14 @@ def test_teacher_forcing_on_the_references_own_steps_reproduces_them():
         _run()
     assert all(torch.equal(forced[name], steps[name]) for name in ("layer_0", "layer_1"))
     assert not torch.equal(forced["layer_2"], steps["layer_2"])
+
+
+def test_expected_failures_match_exactly_the_named_checks(expect_error):
+    expected = [f"{prefix}0.96 off 1.0 by more than 0.02" for prefix in EXPECTED_FAILURES]
+    assert expect_known_failures(expected) == expected
+    # Any other failure still fails, even beside the expected ones.
+    with expect_error(AssertionError, "free-running layer_3 PCC"):
+        expect_known_failures(expected + ["free-running layer_3 PCC 0.7 < 0.78"])
+    # An expected failure that stops failing fails, so its entry is removed when the gap closes.
+    with expect_error(AssertionError, "no longer fail"):
+        expect_known_failures(expected[1:])
