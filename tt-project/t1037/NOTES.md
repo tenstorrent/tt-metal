@@ -13,7 +13,7 @@ Order o278. Measurement and look only: nothing lands (`no_push`). Result folder:
 - `upscale1037.py`: 262 tensors, 182,140,312 parameters, all keys matched; latent [1,24,72,32,56] -> [1,24,72,48,84]
   (factor 1.5 a side), sharpness tier 1, 32-frame chunks as the workflow node sets; host fp32 on CPU where the
   workflow runs cuda fp16. 746 s a clip on 4 threads (cores 16-23). Not a serving number.
-- Latent space (corrected 2026-11-30 02:20 PST; the first version of this note was wrong): the node does
+- Latent space (corrected 2026-11-30 01:40 PST; the first version of this note was wrong): the node does
   (s - LATENTS_MEAN) / LATENTS_STD before the network and out * LATENTS_STD + LATENTS_MEAN after it (node file lines
   104-119, 1110-1115) on the ComfyUI LATENT. ComfyUI's H3 latent format is the identity (comfy/latent_formats.py
   `MiniMaxH3Video`: scale_factor 1.0, no mean or std; copy in data/t1037/dl-comfy-lf/), so that LATENT is the
@@ -73,10 +73,13 @@ of the same seed minus device seconds (an estimate). Gap = device seconds minus 
   upscaled latents (spread 7.67, channel means to -25) and the second pass's latents (channel spread 0.12-0.85) are
   not valid. Their files are in `out/4dd5215c522c/void-asis/` (README.txt there), their rows out of results.jsonl and
   real/shimmer.jsonl. Job 573's small passes and the s6-small-pass row (0.172) stand.
-- 2026-11-30 02:35 PST: `upscale1037.py` applies the node's step and refuses to write a latent that fails its
+- 2026-11-30 01:46 PST: `upscale1037.py` applies the node's step and refuses to write a latent that fails its
   space check (mean channel correlation with the resize >= 0.4, spread 0.6-1.8 times the resize's); checked on 4
   frames of seed 15 (correlation 0.84, spread ratio 1.05). `chain1037.sh` relaunched for the rerun: host upscale of
   the three seeds, then the full job under the key full-node.<try>, then post1037.py numbers.
+  Detached from run 3768 (rc file tt-project/state/runs/3768/chain1037.rc); upscales end about 02:25 PST, the
+  full job and the numbers about 02:45 PST if the queue is short. At the wake also check upscale.jsonl (space node,
+  sane true) before reading any row.
 - At the wake: read chain1037.results and chain1037.log (the ROWS line), results.jsonl for errors; if post1037.py
   numbers did not run, run it (fasth3-cpu python post1037.py numbers). Then look at
   real/crops/sheets/wide_*.jpg, close*_*.jpg and frame152_*.jpg by RULES.txt (a moved box goes into boxes.json
