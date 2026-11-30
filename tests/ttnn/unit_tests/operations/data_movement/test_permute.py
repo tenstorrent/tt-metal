@@ -1157,9 +1157,10 @@ def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
 
 
 # ROW_MAJOR ND shards that don't divide the tensor leave padded rows or columns in the input; with more than one
-# batch the transposed output must not inherit them (#67038).
+# batch the transposed output must not inherit them.
 @pytest.mark.parametrize("op", ["transpose", "permute"])
 @pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.bfloat16])
+@pytest.mark.parametrize("out_config", [None, ttnn.DRAM_MEMORY_CONFIG], ids=["default", "dram"])
 @pytest.mark.parametrize(
     "shape, shard_shape, grid",
     [
@@ -1170,6 +1171,8 @@ def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
         ([2, 2, 64, 48], [1, 1, 64, 16], ((0, 0), (0, 0))),
         ([2, 2, 64, 50], [1, 1, 8, 50], ((0, 0), (0, 0))),
         ([1, 1, 128, 50], [1, 1, 64, 16], ((0, 0), (0, 0))),
+        ([4, 1, 64, 50], [2, 1, 32, 50], ((0, 0), (0, 0))),
+        ([1, 1, 70, 50], [1, 1, 8, 50], ((0, 0), (0, 0))),
     ],
     ids=[
         "w_ragged",
@@ -1179,9 +1182,11 @@ def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
         "even",
         "even_rows",
         "batch1",
+        "leading_dim_sharded",
+        "batch1_h_ragged",
     ],
 )
-def test_transpose_permute_rm_ragged_nd_shards(device, op, dtype, shape, shard_shape, grid):
+def test_transpose_permute_rm_ragged_nd_shards(device, op, dtype, out_config, shape, shard_shape, grid):
     if dtype == ttnn.int32:
         x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape).to(torch.int32)
     else:
@@ -1189,13 +1194,23 @@ def test_transpose_permute_rm_ragged_nd_shards(device, op, dtype, shape, shard_s
     config = _nd_shards(shard_shape, _core_grid(grid))
     t = ttnn.to_memory_config(ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device), config)
 
-    for memory_config in (None, ttnn.DRAM_MEMORY_CONFIG):
-        if op == "transpose":
-            output = ttnn.transpose(t, -2, -1, memory_config=memory_config)
-        else:
-            output = ttnn.permute(t, (0, 1, 3, 2), memory_config=memory_config)
+    if op == "transpose":
+        output = ttnn.transpose(t, -2, -1, memory_config=out_config)
+    else:
+        output = ttnn.permute(t, (0, 1, 3, 2), memory_config=out_config)
 
-        assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+    assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+
+
+# The output, not the input, is the ragged ND tensor.
+def test_transpose_rm_interleaved_to_ragged_nd_output(device):
+    shape = [2, 2, 70, 50]
+    x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape).to(torch.int32)
+    t = ttnn.from_torch(x, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.transpose(t, -2, -1, memory_config=_nd_shards([1, 1, 50, 8], _core_grid(((0, 0), (0, 0)))))
+
+    assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
 
 
 # INT8 -128 regression (#67429): the Int8 CB format is sign-magnitude, so unpack/pack turned -128 into 0.
