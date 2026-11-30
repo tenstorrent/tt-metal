@@ -31,7 +31,7 @@ void bind_untilize_with_unpadding(nb::module_& mod) {
             sub_core_grids (ttnn.CoreRangeSet, optional): Cores to run the operation on. Defaults to `None`, which lets the operation choose its cores. It needs an interleaved input.
 
         Returns:
-            ttnn.Tensor: the output tensor, in ROW_MAJOR layout with the input's dtype. A ``BFLOAT8_B`` input gives a ``BFLOAT16`` output.
+            ttnn.Tensor: the output tensor, in ROW_MAJOR layout with the input's dtype. A ``BFLOAT8_B`` or MX input gives a ``BFLOAT16`` output.
 
         Note:
             Supported dtypes and layouts:
@@ -41,7 +41,9 @@ void bind_untilize_with_unpadding(nb::module_& mod) {
 
                * - Dtypes
                  - Layouts
-               * - BFLOAT16, FLOAT32, BFLOAT8_B, INT32, UINT32, UINT16, UINT8
+               * - BFLOAT16, FLOAT32, BFLOAT8_B, INT32, UINT32, UINT16, UINT8, INT8
+                 - TILE
+               * - ``ttnn.MX_DTYPES`` (Quasar only)
                  - TILE
 
             ``BFLOAT16`` input values must not be NaN.
@@ -53,6 +55,8 @@ void bind_untilize_with_unpadding(nb::module_& mod) {
             - A BLOCK_SHARDED input must hold one matrix: every dimension before the last two has size 1
             - A WIDTH_SHARDED input keeps every dimension before the last two. With an interleaved output it must hold one matrix, and its padded width minus the output width must be less than its shard width. With a WIDTH_SHARDED output, the output width must equal the input's padded width or need every input shard: ``ceil(output_width / shard_width)`` equals the number of input cores
             - A HEIGHT_SHARDED output from a HEIGHT_SHARDED input that holds more than one matrix keeps every row
+            - ND sharded: L1 and DRAM input with ROUND_ROBIN_1D shard distribution (the default), with an interleaved or sharded output; an ND sharded output needs an ND sharded input
+            - A sharded output from an ND sharded input needs a shard width, in bytes, that is a multiple of the output buffer's alignment
     )doc";
 
     ttnn::bind_function<"untilize_with_unpadding">(
