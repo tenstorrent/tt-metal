@@ -154,6 +154,8 @@ class PrefillModelAdapter(ABC):
     dflash_rope_convention: str = "interleaved"
     supports_mtp: bool = False
     # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
+    # Its metadata_msg then carries the refs after the chunk records, so a D2H ack sends only the leading
+    # metadata_size_bytes=d2h_service.metadata_size_bytes().
     supports_media: bool = False
     supports_tp_shard_kv: bool = False
     # Builds any missing TTNN weight-cache pieces from the HF checkpoint (PREFILL_HF_MODEL) at start-up.

@@ -287,10 +287,13 @@ ttnn::Tensor outbound_socket_service_sync_impl(
     attrs.scratch_cb_index = 0;
     const uint32_t metadata_width_bytes =
         metadata.has_value() ? static_cast<uint32_t>(metadata->logical_shape()[-1] * sizeof(uint32_t)) : 0;
+    TT_FATAL(
+        metadata.has_value() || !metadata_size_bytes.has_value(),
+        "outbound_socket_service_sync: metadata_size_bytes needs a metadata tensor");
     attrs.metadata_size_bytes = metadata_size_bytes.value_or(metadata_width_bytes);
     TT_FATAL(
-        attrs.metadata_size_bytes <= metadata_width_bytes && (attrs.metadata_size_bytes > 0) == metadata.has_value(),
-        "outbound_socket_service_sync: metadata_size_bytes ({}) must be within the metadata tensor ({} B) and above 0",
+        !metadata.has_value() || (attrs.metadata_size_bytes > 0 && attrs.metadata_size_bytes <= metadata_width_bytes),
+        "outbound_socket_service_sync: metadata_size_bytes ({}) must be above 0 and within the metadata tensor ({} B)",
         attrs.metadata_size_bytes,
         metadata_width_bytes);
     attrs.metadata_only = metadata_only;
