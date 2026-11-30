@@ -72,6 +72,9 @@ def one_pass():
         print(f"note {arm}: rc={done.returncode} {done.stdout.strip()[-200:]} {done.stderr.strip()[-200:]}", flush=True)
         if done.returncode == 0:
             mark.write_text(text + "\n")
+            for duty in ("o271", "o272", "o93"):  # the orders this render serves: progress on record, model-free
+                subprocess.run(["ttp", "obligation", "progress", duty, f"t1026 {text} (render-seconds.json there)"],
+                               capture_output=True, text=True)
 
 
 if __name__ == "__main__":
