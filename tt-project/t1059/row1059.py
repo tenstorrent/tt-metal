@@ -78,11 +78,11 @@ def fmt_pair(p):
 
 def table(rows, export, recs):
     lines = [EXPORT_LINE[export]]
-    head = ("cell", "clip", "attention by forward", "math", "tex_ratio T", "fur F / A", "whole frame F / A", "by the rule")
+    head = ("cell", "clip", "attention by forward", "math", "tex_ratio T", "fur F / A", "fur F:A", "whole frame F / A", "by the rule")
     body = []
     if True:
         for ref in REFS:
-            body.append((ref[0], ref[1], ref[2], ref[3], f"{ref[4]:.3f}", fmt_pair(ref[5]), fmt_pair(ref[6]), ref[7]))
+            body.append((ref[0], ref[1], ref[2], ref[3], f"{ref[4]:.3f}", fmt_pair(ref[5]), f"{ref[5][0] / ref[5][1]:.2f}", fmt_pair(ref[6]), ref[7]))
     for row in rows:
         if row["export"] != export:
             continue
@@ -98,6 +98,7 @@ def table(rows, export, recs):
                 math,
                 f"{row['tex_ratio']:.3f}" if "tex_ratio" in row else "-",
                 fmt_pair((row["fur_F"], row["fur_A"])),
+                f"{row['fur_F'] / row['fur_A']:.2f}",
                 fmt_pair((row["whole_F"], row["whole_A"])) if "whole_F" in row else "-",
                 row.get("class", "(read at lossless)"),
             )
@@ -106,7 +107,7 @@ def table(rows, export, recs):
     for r in [head, *body]:
         lines.append("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip())
     lines.append("attention by forward: L = low-res first stage forward (dense, at the smaller latent), D = dense ring, S = Sol-Attn sparse.")
-    lines.append("F = bandnoise flicker of the finest band, A = its amount; fur = the clip's 128x128 fur window.")
+    lines.append("F = bandnoise flicker of the finest band (1-3 px), in gray levels a frame; A = that band's amount (RMS); F:A = flicker per unit of fine detail; fur = the clip's 128x128 fur window.")
     return lines
 
 

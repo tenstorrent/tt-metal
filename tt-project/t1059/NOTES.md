@@ -36,3 +36,27 @@ Next steps:
   Placed so far: see windows.json. Then `fasth3-cpu python_env/bin/python -I score1059.py` (rerun skips what exists),
   a `ttp note "result: ..."` per cell, `ttp obligation progress o278`, then ROW1-head.txt, `python -I row1059.py`,
   the receipt and result.json.
+
+## State at 14:15 PST 11-30
+- HyperFlow is done: jobs 710 and 712 clean, all eight clips scored (meas/table.json), both cells noted (14:02 and
+  14:08 PST; hyperflow-default with `result: ABSENT`, seed 42 fur F 1.90), sheets looked at, ROW1-head.txt written
+  (HyperFlow answer, LightX2V marked as not in), ROW1.txt + index.html + tables.txt built by `python -I row1059.py` in
+  /home/smarton/fasth3/private/fine-noise/row1-ltx-rt/ (8 videos, 46 links checked).
+- LightX2V: lx-default is blx04 job 719 (submitted 14:04 PST, first in the queue at 14:12 PST behind #1048's job 718);
+  the chain (`chain1059`, log and rc in tt-project/state/runs/3849/) submits lx-exact after it. chain1059.results
+  gets one line a job; post1059.sh writes meas/post-lx-default.done and meas/post-lx-exact.done.
+- Next, once state/runs/3849/chain1059.rc exists:
+  1. chain1059.results: both lx lines `status=completed exit=0`. A failed job: its last 20 log lines and first error
+     line before any cause.
+  2. out/8f79ff9811f4-lx-default/results.jsonl and setup.jsonl: 4 forwards, dense flags by forward, sigmas, Sol
+     schedule, ring LoFi, step cache, noise sha equal in both arms; correct ROW1-tail.txt's LightX2V "ran" and
+     "differences" lines to what the records say.
+  3. View meas/stills/lx-*-f100.png, add each clip's fur (128x128 corner) and edge (96x96 corner) windows to
+     windows.json BEFORE opening any measure of it; commit windows.json.
+  4. `fasth3-cpu python_env/bin/python -I tt-project/t1059/score1059.py`; view sheets lx-s42-fur/edge, lx-s43-fur/edge.
+  5. `ttp note "$(python -I cellnote.py lx-served-default)"`, the same for lx-exact-dense, a bisect note for
+     lx-served-dense; `ttp obligation progress o278`.
+  6. ROW1-head.txt: replace the "so far" parts with the final answer for both models and the direction line of
+     RULE.txt; `python -I row1059.py`; check the page; `ttp obligation receipt o278`.
+  7. Fix the stale "traced" comments in run1059.sh line 13 and drive_t1059.py line 7 (temp file + rename, chain ended).
+  8. tp-commit, `tp-commit --check`, result.json (cells, no_push, message with the table).
