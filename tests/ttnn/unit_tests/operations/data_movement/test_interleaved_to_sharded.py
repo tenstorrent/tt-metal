@@ -626,6 +626,7 @@ def test_interleaved_to_sharded_row_major_dram_under_l1_pressure(device):
 
     # Caches the bank-run program so the pressured calls below must not hit it.
     check(ttnn.interleaved_to_sharded(tt_input, sharded_config))
+    bank_runs_entries = device.num_program_cache_entries()
 
     tile_bytes = 2048
     output_shard_bytes = rows_per_core * width * 2
@@ -644,6 +645,13 @@ def test_interleaved_to_sharded_row_major_dram_under_l1_pressure(device):
         free_after = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
         assert output_shard_bytes + 1024 < free_after < output_shard_bytes + bank_runs_stage_bytes, free_after
         check(ttnn.interleaved_to_sharded(tt_input, sharded_config))
+        # The key includes the scratch size picked from free L1, so the pressured call builds its own program.
+        assert device.num_program_cache_entries() == bank_runs_entries + 1
         check(ttnn.to_memory_config(tt_input, sharded_config))
     finally:
         ttnn.deallocate(blocker)
+
+    # With L1 free again the key picks the bank-run scratch and reuses the first program.
+    entries = device.num_program_cache_entries()
+    check(ttnn.interleaved_to_sharded(tt_input, sharded_config))
+    assert device.num_program_cache_entries() == entries
