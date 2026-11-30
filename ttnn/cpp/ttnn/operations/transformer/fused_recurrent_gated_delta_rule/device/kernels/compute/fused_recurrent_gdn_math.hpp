@@ -165,23 +165,18 @@ void constants_pass(
     if constexpr (Norm) {
         sync_cb_view(cb_qk16_utd, cb_qk16);
         copy_init(cb_qk16_utd);  // 16x32 utd
-        gdn_decode_sfpu::square_acc_init();
         for (uint32_t ki = 0; ki < Kt; ki++) {
             copy_tile(cb_qk16_utd, ki, 1);
             gdn_decode_sfpu::square_acc_rows4(2, 1, ki == 0);
         }
     }
     gdn_decode_sfpu::norm_scalars<Norm>(2);  // N: column 0 = ik (row 0), 1/|q| (row 2)
+    gdn_decode_sfpu::vector_chain_init();
+    gdn_decode_sfpu::scale_row2(2, 1, scale_bits);  // N: row 2 = s_q = scale/|q|
+    ckernel::copy_dest_row(1, 0, 2, 2);             // slot 1: row 0 = s_q (the scalar load reads [0,0] only)
     ckernel::sfpu_bcast_scalar_init();
     ckernel::sfpu_bcast_scalar_load(2);                            // ik
     ckernel::sfpu_mul_bcast_scalar<2>(0, ckernel::VectorMode::R);  // c <- d * ik (rows 0..3)
-    gdn_decode_sfpu::vector_chain_init();
-    gdn_decode_sfpu::copy_rows4(1, 2);
-    gdn_decode_sfpu::move_row2_to_row0(1);       // slot 1: [0,0] = 1/|q|
-    gdn_decode_sfpu::scale_col0(1, scale_bits);  // slot 1: [0,0] = s_q = scale/|q|
-    ckernel::copy_dest_values_init();
-    ckernel::copy_dest_row(2, 2, 1, 0);  // N: row 2 = s_q
-    ckernel::sfpu_bcast_scalar_init();
     ckernel::sfpu_bcast_scalar_load(1);                            // s_q
     ckernel::sfpu_mul_bcast_scalar<2>(0, ckernel::VectorMode::R);  // c <- d * ik * s_q
     tile_regs_commit();

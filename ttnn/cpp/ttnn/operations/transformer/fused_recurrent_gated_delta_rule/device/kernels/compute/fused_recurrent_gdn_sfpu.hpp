@@ -4,10 +4,10 @@
 //
 // DEST-level compositions of the GDN decode compute kernel (fused_recurrent_gated_delta_rule, two-pass form), written
 // on the compute API only: every SFPU primitive the passes use (column broadcast on a 4-row band, the parked scalar,
-// the rows forms of the binary and copy ops, fill rows, row and band copies, the exact exp, the norm's row sum and
-// rsqrt) is a compute-API op with its own tests. Each composition is called between tile_regs_acquire() and
-// tile_regs_commit() on DEST slot indices (0..3 with an fp32 DEST in half-sync) and is a no-op off the MATH thread, as
-// the ops it is made of.
+// the rows forms of the binary and copy ops, fill rows, row and band copies, the exact exp, the norm's band row sum,
+// multiply-add, scalar add and rsqrt) is a compute-API op with its own tests. Each composition is called between
+// tile_regs_acquire() and tile_regs_commit() on DEST slot indices (0..3 with an fp32 DEST in half-sync) and is a no-op
+// off the MATH thread, as the ops it is made of.
 //
 // DEST geometry the compositions rely on (the API's contract, tested in tests/tt_metal/tt_metal/llk/): a 16x32 tile
 // occupies faces 0 and 1 of its slot; the vector-mode R forms touch those two faces and the ITERATIONS = 2 forms
@@ -32,34 +32,39 @@
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/addcmul.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
-#include "api/compute/compute_kernel_api.h"
+#include "api/compute/sfpu_row_sum.h"
 
 namespace gdn_decode_sfpu {
 
 // The in-kernel norm, in the constants pass:
-//   square_acc_rows4(acc, src, first): rows 0..3 of acc <- (first ? 0 : acc) + src * src, src overwritten (src: an
-//     exact copy of a qk16 tile, row 0 = k, row 2 = q), once per K tile, after square_acc_init;
-//   norm_scalars<Norm>(acc): column 0 of acc <- 1 / sqrt(row sum + eps) (row 0 = ik = 1/|k|, row 2 = 1/|q|), eps = 1e-6
-//     inside the root as the golden's l2_norm; without Norm, 1. Only column 0 of rows 0 and 2 is meaningful afterwards.
+//   square_acc_rows4(acc, src, first): rows 0..3 of acc <- (first ? 0 : acc) + src * src, one rounding (the band forms
+//     of mul_binary_tile and addcmul_tile; src: an exact copy of a qk16 tile, row 0 = k, row 2 = q), once per K tile;
+//   norm_scalars<Norm>(acc): column 0 of acc <- 1 / sqrt(row sum + eps) (row 0 = ik = 1/|k|, row 2 = 1/|q|): the band's
+//     row sums, then eps and the rsqrt on one SFPU vector (rows 0..3, the even columns of face 0); eps = 1e-6 inside
+//     the root as the golden's l2_norm; without Norm, 1. Only column 0 of rows 0 and 2 is meaningful afterwards.
 //     Programs the SFPU's sqrt constants (LREG12, 13); park a scalar with sfpu_bcast_scalar_load after it.
-inline void square_acc_init() { ckernel::mul_binary_tile_init(); }  // the add's init is the same
 inline void square_acc_rows4(uint32_t acc, uint32_t src, bool first) {
-    ckernel::mul_binary_tile<DST_ACCUM_MODE, 2>(src, src, first ? acc : src, ckernel::VectorMode::R);
-    if (!first) {
-        ckernel::add_binary_tile<ckernel::DstRoundingMode::Default, true, 2>(acc, src, acc, ckernel::VectorMode::R);
+    constexpr uint32_t kOne = 0x3F800000u;  // 1.0f
+    if (first) {
+        ckernel::mul_binary_tile_init();
+        ckernel::mul_binary_tile<DST_ACCUM_MODE, 2>(src, src, acc, ckernel::VectorMode::R);
+        ckernel::addcmul_tile_init();
+    } else {
+        ckernel::addcmul_tile<DataFormat::Float32, DST_ACCUM_MODE, 2>(acc, src, src, acc, kOne, ckernel::VectorMode::R);
     }
 }
 template <bool Norm>
 inline void norm_scalars(uint32_t acc) {
     if constexpr (Norm) {
         constexpr uint32_t kEps = 0x358637BDu;  // 1e-6f
-        ckernel::sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-        ckernel::sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(acc);
+        ckernel::sfpu_row_sum_init();
+        ckernel::sfpu_row_sum_band(acc, 0);
         ckernel::binop_with_scalar_tile_init();
-        ckernel::add_unary_tile(acc, kEps, ckernel::VectorMode::None);
+        ckernel::add_unary_tile<DST_ACCUM_MODE, 1>(acc, kEps, ckernel::VectorMode::None);
         ckernel::rsqrt_tile_init();
-        ckernel::rsqrt_tile(acc, ckernel::VectorMode::None);
+        ckernel::rsqrt_tile<ckernel::RsqrtMode::Default, DST_ACCUM_MODE, 1>(acc, ckernel::VectorMode::None);
     } else {
         ckernel::fill_tile_init();
         ckernel::fill_rows_tile<0, 4>(acc, 1.0f);
@@ -134,10 +139,13 @@ inline void move_row2_to_row0(uint32_t dst) {
     ckernel::fill_rows_tile<1, 16>(dst, 0.0f);
 }
 
-// Column 0 of rows 0..3 of DEST[dst] <- * the fp32 scalar (face 0 is scaled; only column 0 is read).
-inline void scale_col0(uint32_t dst, uint32_t scale_bits) {
-    ckernel::binop_with_scalar_tile_init();
-    ckernel::mul_unary_tile(dst, scale_bits, ckernel::VectorMode::None);
+// Row 2 of the norm tile in DEST[n] <- * scale, rows 0, 1 and 3 kept (the even columns of face 0; column 0 is read):
+// a multiply by the factor rows 1, 1, scale, 1 built in DEST[tmp]. After vector_chain_init.
+inline void scale_row2(uint32_t n, uint32_t tmp, uint32_t scale_bits) {
+    ckernel::fill_rows_tile<0, 4>(tmp, 1.0f);
+    ckernel::fill_rows_tile<2, 3>(tmp, __builtin_bit_cast(float, scale_bits));
+    ckernel::mul_binary_tile_init();
+    ckernel::mul_binary_tile<DST_ACCUM_MODE, 1>(n, tmp, n, ckernel::VectorMode::None);
 }
 
 }  // namespace gdn_decode_sfpu
