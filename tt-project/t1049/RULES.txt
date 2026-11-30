@@ -1,0 +1,80 @@
+RULES for FastH3 task #1049, step 2: does a lower Mystic LoRA strength remove Mystic's extra shimmer over Turbo?
+Written 06:10 PST 2026-11-30, before any clip of this task was rendered, opened or scored. Never rewritten after
+the result; a later remark goes in a dated line under "After the result" at the end.
+
+1. Clips
+   Cases 4 and 1 with the slow-camera wording s4 (tt-project/t1049/cases.json), seeds 42 and 43: 4 clips a row.
+   Ours, rendered on blx04 (tt-metal origin/ltx-rt 044720054576), 10 s text, 243 frames, 1344x768, 8 forwards, Euler,
+   served math (no exact-math switch), shift 12 video / 3 audio, dense attention on every forward (what sulphur
+   serves for a Mystic text job at 8 forwards longer than 6 s):
+     s025  the served file /home/sulphur/models/v1/v1tm025.safetensors (the fuse control equals it byte for byte)
+     s020  the same base and LoRA fused at 0.20 with the same script
+     s015  the same, at 0.15
+   Checked equal across the three rows before any number is read: the starting noise (sha256 per clip), the sigma
+   list, 8 forwards, the dense flag of every forward, the sampler. A row that fails this check is not judged.
+   References, scored in the same run with the same tools: the chat agent's clips in /home/smarton/chat-run/ref/
+     chili-slo-ex{4,1}-t2v-10s_{42,43}.mp4     Chili
+     turbo8e-slo-ex{4,1}-t2v-10s_{42,43}.mp4   our Turbo, 8 forwards, Euler = "Turbo" (T) in the rule
+     mystic8e-slo-ex{4,1}-t2v-10s_{42,43}.mp4  our Mystic 0.25, 8 forwards, Euler (cross-check of s025)
+
+2. Measures (a row's value is the mean over its 4 clips)
+   worst tenth   = shimmer.py `shimmer_p90`
+   spike height  = median of the shimser.py series sh[i] over the border pairs, i mod 17 in {0, 4, 8, 12, 16}
+   Reported beside them, not ruled: median (shimmer.py `shimmer`), level between spikes (median of sh[i] over the
+   other pairs), detail (shimmer.py `detail`).
+   Seed spread of a row on a measure = mean over the two cases of |seed 42 - seed 43|.
+   N (per measure, per strength) = the largest seed spread among the three rows compared: T, s025 and the strength.
+
+3. The rule, per strength S (s020, s015) and per ruled measure, with M = the s025 row and T = the Turbo row
+   extra over Turbo      M - T > N. If M - T <= N: "no extra over Turbo on this measure in this run".
+   removes the extra     S <= T and M - S > N   (at or below Turbo's, and the drop from 0.25 is beyond the seed spread)
+   reduces, not to Turbo M - S > N and S > T    (with "within the seed spread of Turbo" added when S - T <= N)
+   no change             |M - S| <= N
+   worse                 S - M > N
+   A strength removes the extra over Turbo only when BOTH ruled measures say "removes the extra".
+   MYSTIC.txt line 2 is "yes at <s>" for the highest strength that does (it changes the file least), else "no (...)"
+   with the nearest outcome in words. "No extra over Turbo in this run" on both measures is a "no (...)" that says so.
+   Chili (C) is a second reference line, not the rule: "at Chili's level" when S <= C + N.
+
+4. Cross-check and second reading (reported beside the rule; neither replaces T after the fact)
+   - s025 against the chat agent's mystic8e-slo row: within 15% on worst tenth = "reproduces it". If not, the answer
+     says so first: our render of the served file is then not the chat agent's Mystic clips, and its Turbo row is
+     not like for like with our rows.
+   - Known before the result: the chat agent's Turbo and Mystic clips come from another box (f302q), and their
+     attention state is not recorded. By sulphur's and the tree's code a served Turbo 10 s text job runs Sol sparse
+     attention and a Mystic one runs dense. So the same rule is also read against the sister task #1048's own Turbo
+     clips rendered on blx04 with this tree and export, when they exist at scoring time: `turbo-euler-served-sol`
+     (Turbo as served, by the code) and `turbo-euler-served-dense` (the attention of our rows). If a second reading
+     gives another verdict than T, line 2's parenthesis says so.
+
+5. Export encode (compare only at the same pixel size and export encode)
+   Every clip of ours exists in two encodes made from the same raw frames:
+     plain  the pipeline's own export (x264 ultrafast, crf 20: the settings line the chat agent's Turbo and Mystic
+            clips carry)
+     sharp  sulphur's luma filter `unsharp=5:5:1.0:5:5:0` ahead of the same x264 settings
+   The chat agent's clips are fragmented mp4s; by sulphur's code of that hour that path had no filter, but the file
+   does not say. So: the ruled encode is the one whose s025 row's mean `detail` is nearer the chat agent's
+   mystic8e-slo row's mean `detail`. The other encode's table is reported beside it; if its verdict differs, line 2's
+   parenthesis says so. #1048's clips exist only in the plain encode: the second reading uses plain.
+
+6. What counts as a lost look (the cost of a lower strength)
+   a. Measured: the strength's row `detail` more than 5% under the s025 row's = "softer".
+   b. An AI look, marked as an AI look (a model's reading of stills, not a person's eye; the page has the playable
+      pairs for the user). For each of the 4 pairs (0.25 left, lower strength right): stills at frames 0, 60, 121,
+      181 and 242, and the 8 consecutive frames 100-107 as the stand-in for playback, with the Turbo clip of the same
+      case and seed as the anchor.
+      Mystic look: "kept" = the lower strength's rendering of the characters and scene (shading, surface detail,
+      colour and light) is not told apart from the 0.25 clip's; "lost" = it looks like the Turbo clip rather than the
+      0.25 clip; "weaker" = between the two. If 0.25 and Turbo are not told apart on a pair, that pair says "no
+      Mystic look to lose on this prompt".
+      Prompt adherence: the elements the prompt names (hedgehog, rabbit, hose reel, counter, garden centre for case
+      4; owl mascot with apron and visor, white hatchback with logo, store front with awning for case 1; the slow
+      drift to the right for both) are marked present or absent in each clip; an element present at 0.25 and absent
+      at the lower strength is "lost".
+   c. A strength "loses the look" when a. says softer, or 2 or more of its 4 pairs say "lost" on the Mystic look, or
+      any pair loses a prompt element.
+
+7. Not judged here: speed (render seconds a clip are only reported; the strengths run the same forwards), VBench,
+   exact math (task #1048), Chili's export. A strength that passes is a proposal to the user, never a served change.
+
+After the result
