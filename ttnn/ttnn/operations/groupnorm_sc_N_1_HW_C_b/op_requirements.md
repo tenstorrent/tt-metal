@@ -421,6 +421,29 @@ The target caller is XTTS v1 conditioning, `models/experimental/xtts/tt/xtts_con
 - **Next.** The XTTS shapes are tiny per core (S = 505: 5 tiles on 96 cores), so launch and combine overhead dominate.
   That is perf-tournament territory, not this refinement's.
 
+### [x] Refinement 11b — interleaved output memory_config (L1 or DRAM), L1-interleaved input (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 11 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 2 FAIL: acceptance/refinement tests failing:
+  - tests/ttnn/unit_tests/operations/groupnorm_sc_N_1_HW_C_b/test_zz_bf8b_map_tmp.py::test_map[shape=(2, 1, 4096, 2080)-G=1] - AttributeError: 'GroupNormPlan' object has no attribute 'items'
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+**Outcome**: Done (2026-11-30). No op change was needed.
+- **Cause.** The failing test was not an op test. Three untracked scratch probes (`test_zz_bf8b_{map,map2,pre}_tmp.py`) were left in the unit test directory on 2026-11-27. Each is headed "Temporary triage probe (not for commit)". The bullet-2 gate globs `test_*.py`, so it collected them. `test_map` calls `.items()` on the `GroupNormPlan` that `validate()` returns.
+- **Fix.** The probes were moved to `probes/probe_zz_bf8b_*_tmp.py`, out of collection, and left untracked as their headers ask.
+- **Unit directory.** 483 / 483 pass in one `run_safe_pytest.sh` invocation (87 s).
+- **Full golden suite.** All 9 278 non-INVALID `test_op` / `test_op_loose` cells were run in chunks: 9 234 pass, 44 skip as infeasible (L1 buffer OOM), 0 fail, 0 hang. This matches the harness's `verify_supported`: 9 234 `supported_pass`, 0 drift.
+- **`test_regression.py`.** 35 pass. The other 8 sharded tests report XPASS(strict): "axis 'out_mem' missing from values dict". They were already XPASS in this launch's `golden_phase0` baseline, before R11.
+  - The cause is the golden file. `_xfail_unless_supported` builds its axes dict without the free `out_mem` axis that the pre-launch plumbing added to SUPPORTED.
+  - Proposed golden fix: add `out_mem="default"` to that dict.
+  - The op cannot supply the axis. An `out_mem` tagger would collapse the cartesian onto one value and drop every L1-output cell.
+
 ### [ ] Refinement 8 — Speed up the SDXL U-Net / refiner resnet norms (block-sharded RM, in place, 8×8)
 
 **Type**: perf

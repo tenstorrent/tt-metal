@@ -1193,3 +1193,30 @@ Ragged shards (newly supported; the base op refuses them) vs the same tensor thr
     - `test_interleaved_out_mem_cache[dram->l1, l1->dram]`: two correct outputs, and the descriptors hash apart;
     - the sharded / HEIGHT_SHARDED / in-place `memory_config` ValueErrors, and the sharded input's own config.
   - `_op_bench_xtts.py`: the XTTS device-time bench (L1 → L1, L1 → DRAM, DRAM → DRAM).
+
+## Refinement 11 — interleaved output memory_config (L1 or DRAM), L1-interleaved input (debug attempt, Refinement 11b)
+- Date: 2026-11-30
+- What was done:
+  - **Gate failure.** Bullet 2 failed on `test_zz_bf8b_map_tmp.py::test_map`: `AttributeError: 'GroupNormPlan' object has no attribute 'items'`.
+    - That file is not an op test. It is one of three untracked scratch probes (`test_zz_bf8b_{map,map2,pre}_tmp.py`) left in the unit test directory on 2026-11-27, each headed "Temporary triage probe (not for commit)".
+    - The bullet-2 gate globs `tests/.../groupnorm_sc_N_1_HW_C_b/test_*.py`, so it collected them. `test_map` treats `validate()`'s return value as a dict.
+  - **Fix.** The three probes were moved to `probes/probe_zz_bf8b_*_tmp.py`. That keeps their content but takes them out of `test_*` collection. They stay untracked, as their headers ask.
+  - **No op, kernel or registry change.** SUPPORTED / EXCLUSIONS / INPUT_TAGGERS are as Refinement 11 left them.
+- Accuracy achieved: unchanged from Refinement 11. Every supported golden cell passes at its default tolerance, and both `xtts_l1_*` LOOSE cases pass at `PERF_TOLERANCE`.
+- Golden test progress (the full suite, run here as the retry note requires):
+  - All 9 278 non-INVALID `test_op` / `test_op_loose` cells were run with `--precompile --run-all`, in chunks sized to the 10-minute tool limit:
+    - **9 234 pass, 44 skip as infeasible (L1 buffer OOM), 0 fail, 0 hang.**
+    - The other 90 107 collected cells are INVALID skips.
+    - This matches the harness's own post-attempt `verify_supported`: 9 234 `supported_pass`, 44 `infeasible_skipped`, 0 `xpass_drift` / `supported_fail`.
+  - The slowest cells are bfloat8_b `28×6360×768`, at about 12.8 s each.
+    - The op call is 0.03 s of that, measured with a probe. The rest is the harness converting a 136 M-element tensor to and from bfloat8_b on the host.
+    - The DRAM-output twins cost the same. This is not a hang risk: pytest's per-test timeout is 300 s.
+  - `test_regression.py`: 35 pass and 8 report XPASS(strict) — `test_sharded_offset_heavy[*]` and `test_sharded_program_cache_fresh_address[*]`.
+  - Unit directory: 483 / 483 pass in a single `run_safe_pytest.sh` invocation of the whole directory, the same file set the bullet-2 gate runs.
+- Issues encountered:
+  - **The 8 `test_regression.py` XPASS(strict) results are a golden-suite bug that predates R11.** They are already XPASS in this launch's `golden_phase0` baseline.
+    - `_xfail_unless_supported` builds its axes dict from fixed keys plus INPUT_TAGGERS. It has no entry for `out_mem`, the free TARGET axis that the pre-launch plumbing added to SUPPORTED. `unsupported_reason` therefore returns "axis 'out_mem' missing", which turns the test into a strict xfail, and the op then succeeds.
+    - The harness records these as `xpass` (FAILED=0), and `verify_supported` files them under `no_axes_found`.
+    - The op cannot supply the axis. An `out_mem` INPUT_TAGGER would make `cartesian()` stop iterating it, and every L1-output golden cell would collapse onto one value (the registry model's "cartesian collapse").
+    - **Proposed golden fix (for a human — the golden suite is read-only):** add `out_mem="default"` to the axes dict in `test_regression.py::_xfail_unless_supported`.
+- Tests added: none. The three scratch probes were relocated to `tests/.../probes/`.
