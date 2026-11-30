@@ -36,7 +36,8 @@ EXPORT = "export: /v1 path, x264 ultrafast crf 20, no sharpen"
 SIZE = "1344x768, 10 s text, 243 frames, 8 forwards, Euler, served math"
 MINE = {"s025": (0.25, "Mystic 0.25 (the served file), dense"), "s020": (0.20, "Mystic 0.20 (test fuse), dense"),
         "s015": (0.15, "Mystic 0.15 (test fuse), dense")}
-REFS = {"chili": "Chili (chat agent's clips)", "turbo8e": "our Turbo, 8 forwards, Euler (chat agent's /v1 clips, box f302q) = T",
+REFS = {"chili": "Chili (chat agent's clips; Chili's own export, by the files' x264 line crf 17, High profile, deblocking on: "
+                 "not the /v1 encode, a reference line only)", "turbo8e": "our Turbo, 8 forwards, Euler (chat agent's /v1 clips, box f302q) = T",
         "mystic8e": "our Mystic 0.25, 8 forwards, Euler (chat agent's /v1 clips, box f302q)"}
 # the sister task #1048's own renders on blx04 with this tree and export: (its out folder, its clip prefix, label)
 X48 = {"t1048-turbo-sol": ("turbo-served", "turbo-euler-served-sol", "Turbo, Sol attention (as served, by the code), task #1048 on blx04"),
@@ -377,7 +378,7 @@ def table(j):
         lines += ["", f"strength {st['strength']:.2f} ({S}){'' if st['judged'] else ': not judged (equality check not passed or rows incomplete)'}"]
         for T, rd in st["readings"].items():
             if not rd["complete"]:
-                lines.append(f"  {rd['what']}: its clips are not all measured")
+                lines.append(f"  {rd['what']}: not read yet (a row of the three, s025, {S} or this Turbo, has not all 4 clips measured)")
                 continue
             lines.append(f"  {rd['what']}")
             for k in RULED:
