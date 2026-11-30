@@ -524,6 +524,8 @@ void kernel_main() {
             current_N_block_tiles = n_tile_end - n_tile;
             current_subblock_w = std::min(current_N_block_tiles, subblock_w);
 
+            reconfig_data_format(in1_cb_id, in0_cb_id);
+            pack_reconfig_data_format(intermediate_cb_id);
             matmul_block_init<row_mop>(
                 in0_cb_id,
                 in1_cb_id,
@@ -531,8 +533,6 @@ void kernel_main() {
                 current_subblock_w /*ct_dim*/,
                 current_subblock_h /*rt_dim*/,
                 K_block_tiles /*kt_dim*/);
-            reconfig_data_format(in1_cb_id, in0_cb_id);
-            pack_reconfig_data_format(intermediate_cb_id);
             // Accumulation buffer
             intermediate_cb.reserve_back(out_block_num_tiles);
             for (uint32_t k_block = 0; k_block < K_num_blocks; k_block++) {

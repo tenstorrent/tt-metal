@@ -1141,6 +1141,7 @@ ALWI void matmul_blocks(
     CircularBuffer cb_mask(mask_cb);
     CircularBuffer cb_zero(zero_cb);
 
+    reconfig_data_format(in1_cb, in0_cb);
     matmul_block_init(
         in0_cb, in1_cb, transpose /*transpose*/, subblock_w /*ct_dim*/, subblock_h /*rt_dim*/, in0_block_w /*kt_dim*/);
 
@@ -1153,7 +1154,6 @@ ALWI void matmul_blocks(
     const uint32_t in0_subblock_num_tiles = subblock_h * in0_block_w;
     uint32_t in0_wait_tiles = in0_subblock_num_tiles;
 
-    reconfig_data_format(in1_cb, in0_cb);
     cb_in1.wait_front(K * N);
     cb_out.reserve_back(output_num_tiles);
 
