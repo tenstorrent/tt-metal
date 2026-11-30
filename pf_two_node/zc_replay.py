@@ -43,7 +43,8 @@ def load(dirpath, rid, d_tree="/mnt/tt-data/ssinghal/wt/two_node_full"):
     for t, r, p in frames(os.path.join(dirpath, f"req_{rid}.frames")):
         if t == T_REQ_BEGIN:
             begin = json.loads(bytes(p))
-            A = ZC.ZcAssembler(int(begin.get("n") or begin["cap"]), ship_from=int(begin.get("ship_from") or 0), layers=range(40), geom=geom, s3=bool(begin.get("zc_s3")))
+            kw = {"halo_m": int(begin["halo_m"])} if begin.get("halo_m") else {}  # (P_ZC_HALO_M records: a D assembler with halo_m support, pfrate's ssinghal/dsv4p1-halo-m)
+            A = ZC.ZcAssembler(int(begin.get("n") or begin["cap"]), ship_from=int(begin.get("ship_from") or 0), layers=range(40), geom=geom, s3=bool(begin.get("zc_s3")), **kw)
         elif t == T_REC:
             cfg, layer, rsv, pos, n, rb, _s, _r = SUB.unpack_from(p, 0)
             A.add(dict(cfg=cfg, layer=layer, rsv=rsv, pos=pos, n=n, rb=rb, body=p[SUB.size :]))
