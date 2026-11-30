@@ -162,16 +162,9 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
             end = n
         elif align:
             end = end // align * align  # D's tail must start on its 512 grid (pf2D Q-2a): actual_end = (N-1)//512*512
-        ls = model.last_start(end)
-        if PLAN == "tailfit" and end > chunk:
-            # model.last_start: "start the last chunk there or EARLIER, ending the chunk before it at that start" (model.py). A partial chunk before the
-            # tail costs ~a full chunk, so move the tail start down to the chunk grid (from `base`) whenever the longer tail still fits one chunk:
-            # saves one whole chunk in ~half of the requests. Rows/records of the tail are the same set; only the split changes.
-            ls2 = base + max(0, (ls - base) // chunk * chunk)
-            ls2 = ls2 // 32 * 32
-            if ls2 >= base and end - ls2 <= chunk:
-                ls = ls2
-        return end, (end if (ZCC[0] and ZEND[0]) or end_to is not None else end // 64 * 64), [(lo, min(lo + chunk, ls), False) for lo in range(base, ls, chunk)] + [(ls, end, True)]
+        from pf_two_node import p_plan as PL
+
+        return end, (end if (ZCC[0] and ZEND[0]) or end_to is not None else end // 64 * 64), PL.chunks_to(end, base, chunk, model.last_start, tailfit=(PLAN == "tailfit"))
 
     rx = None
     if PEER:
@@ -664,185 +657,204 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 if typ == F.T_ABORT:
                     print("PQ ABORT from D", payload, flush=True)
                     continue
-                meta, ids_ = unpack_prefill_req(payload)
-                try:  # D's send time (D adds t_send_wall from 11-30): lag D send -> P reader
-                    _arr = sender.arrival.get(rid)
-                    SW.note_arrival_lag(rid, (_arr[0] - float(meta["t_send_wall"])) if _arr is not None and meta.get("t_send_wall") else None, log=lambda m_: print(m_, flush=True))
-                except Exception:  # noqa: BLE001
-                    pass
-                n = int(meta["n"])
-                if _zend_saved[0] is not None:  # (end of a per-request tail override: back to the session's mode)
-                    ZEND[0], _zend_saved[0] = _zend_saved[0], None
-                if ZCC[0] and ZEND[0] and meta.get("zc_tail") and not PREFIX:  # pfrate 11-30 (gate record sets): D asks for a TAIL-mode state (at the cap) in a no-tail session; only without the resident store (its entries are per mode)
-                    _zend_saved[0], ZEND[0] = ZEND[0], False
-                align = int(meta.get("cap_align") or 0)
-                ids = np.asarray(ids_, dtype=np.int64)
-                end, cap, chunks = plan(n, align)
-                if (end < 512 and not (ZCC[0] and ZEND[0])) or end < 1 or chunks[-1][0] + chunk > MAXSEQ or chunks[-1][1] - chunks[-1][0] > chunk:  # (pfrate 11-30, user: every prefill on P: no-tail serves any N >= 1, one padded chunk)
-                    # unservable here (too short / beyond max_seq): tell D instead of crashing the mesh process
-                    reason = f"N={n} end={end} not servable (max_seq {MAXSEQ}, chunk {chunk})"
-                    print(f"PQ SERVE ABORT rid={rid}: {reason}", flush=True)
-                    sender.send(F.pack_json(F.T_ABORT, {"reason": reason, "request_id": rid}, rid))
-                    continue
-                d_hit = int(meta.get("d_hit") or 0) // 32 * 32
-                d_hit = min(d_hit, cap)
-                # ---- P-resident prefix (ResidentStore): the slot whose stored ids are a prefix of this prompt (rows [0, cap_s) final, ring at cap_s) with cap_s <= last_start (bit-exact, resume_c [M]); else LRU slot, cold
-                dec = store.begin(ids, n, align)
-                if dec is None:
-                    reason = f"N={n}: no free resident slot"
-                    print(f"PQ SERVE ABORT rid={rid}: {reason}", flush=True)
-                    sender.send(F.pack_json(F.T_ABORT, {"reason": reason, "request_id": rid}, rid))
-                    continue
-                slot, base, chunks = dec.slot, dec.base, dec.chunks
-                if dec.kind in ("resume", "cold"):  # P_PLAN (classic | tailfit) decides the split of the chunks; the resume kinds below use their own plans
-                    _e2, _c2, chunks = plan(n, align, base)
-                elif dec.kind == "ckpt":
-                    _e2, _c2, chunks = plan(n, align, base)  # from the checkpoint position p: chunks [p, ls) on the grid + the exact tail
-                halo_m = 0  # (pfrate 11-30, P_ZC_HALO_M=1, no-tail only: compute to m = floor512(n) first, read the halo at m for D's APC import of [0, m), then ONE cont chunk [m, n))
-                if ZCC[0] and ZEND[0] and os.environ.get("P_ZC_HALO_M", "1") == "1" and zc_cfg.get("halo_m") and n % 512 and n // 512 * 512 >= 512:
-                    m_ = n // 512 * 512
-                    if dec.kind in ("resume", "cold", "ckpt") and base < m_:
-                        chunks = plan(n, align, base, end_to=m_)[2] + [(m_, n, True)]
-                        halo_m = m_
-                    elif dec.kind == "cont" and base < m_ and m_ - base <= chunk:
-                        chunks = [(base, m_, True), (m_, n, True)]
-                        halo_m = m_
-                mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})" if base else f"COLD slot {slot} ({dec.reason or 'no resident prefix'})"
-                ship_from = min(d_hit, cap)
-                if ZCC[0]:
-                    pt_ = int(zc_cfg.get("page_tokens", 128))
-                    ship_from = ship_from // pt_ * pt_  # whole pages of D's page geometry (D's d_hit is 512-aligned in practice)
-                print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
-                tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), resume_kind=dec.kind, evicted=[k.hex() for k in dec.evicted])
-                first = [None]
+                _dec_ref, _orig_check_req = [None], model._check_last_start  # (pfrate 11-30: a failing request is aborted alone, the serve loop goes on)
+                try:
+                    meta, ids_ = unpack_prefill_req(payload)
+                    try:  # D's send time (D adds t_send_wall from 11-30): lag D send -> P reader
+                        _arr = sender.arrival.get(rid)
+                        SW.note_arrival_lag(rid, (_arr[0] - float(meta["t_send_wall"])) if _arr is not None and meta.get("t_send_wall") else None, log=lambda m_: print(m_, flush=True))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    n = int(meta["n"])
+                    if _zend_saved[0] is not None:  # (end of a per-request tail override: back to the session's mode)
+                        ZEND[0], _zend_saved[0] = _zend_saved[0], None
+                    if ZCC[0] and ZEND[0] and meta.get("zc_tail") and not PREFIX:  # pfrate 11-30 (gate record sets): D asks for a TAIL-mode state (at the cap) in a no-tail session; only without the resident store (its entries are per mode)
+                        _zend_saved[0], ZEND[0] = ZEND[0], False
+                    align = int(meta.get("cap_align") or 0)
+                    ids = np.asarray(ids_, dtype=np.int64)
+                    end, cap, chunks = plan(n, align)
+                    if (end < 512 and not (ZCC[0] and ZEND[0])) or end < 1 or chunks[-1][0] + chunk > MAXSEQ or chunks[-1][1] - chunks[-1][0] > chunk:  # (pfrate 11-30, user: every prefill on P: no-tail serves any N >= 1, one padded chunk)
+                        # unservable here (too short / beyond max_seq): tell D instead of crashing the mesh process
+                        reason = f"N={n} end={end} not servable (max_seq {MAXSEQ}, chunk {chunk})"
+                        print(f"PQ SERVE ABORT rid={rid}: {reason}", flush=True)
+                        sender.send(F.pack_json(F.T_ABORT, {"reason": reason, "request_id": rid}, rid))
+                        continue
+                    d_hit = int(meta.get("d_hit") or 0) // 32 * 32
+                    d_hit = min(d_hit, cap)
+                    # ---- P-resident prefix (ResidentStore): the slot whose stored ids are a prefix of this prompt (rows [0, cap_s) final, ring at cap_s) with cap_s <= last_start (bit-exact, resume_c [M]); else LRU slot, cold
+                    dec = store.begin(ids, n, align)
+                    _dec_ref[0] = dec
+                    if dec is None:
+                        reason = f"N={n}: no free resident slot"
+                        print(f"PQ SERVE ABORT rid={rid}: {reason}", flush=True)
+                        sender.send(F.pack_json(F.T_ABORT, {"reason": reason, "request_id": rid}, rid))
+                        continue
+                    slot, base, chunks = dec.slot, dec.base, dec.chunks
+                    from pf_two_node import p_plan as PL
 
-                def send(fr, first=first, rid=rid, sender=sender, tl=tl):
-                    if first[0] is None and int.from_bytes(fr[6:8], "little") == F.T_REC:
-                        first[0] = time.perf_counter()
-                        tl[rid]["t_first_sent"] = first[0]
-                    sender.send(fr)
-                    tl[rid]["t_last_sent"] = time.perf_counter()
+                    halo_on = bool(ZCC[0] and ZEND[0] and os.environ.get("P_ZC_HALO_M", "1") == "1" and zc_cfg.get("halo_m"))  # (P_ZC_HALO_M, no-tail only: compute to m = floor512(n), its halo for D's import of [0, m), then ONE cont chunk [m, n))
+                    if dec.kind in ("resume", "cold", "ckpt", "cont"):  # (pfrate 11-30: one planner for every computing kind; a last chunk never starts after last_start except as a cont from the resident cap)
+                        chunks, halo_m, bypass_lo = PL.plan_request(n, base, dec.kind, chunk, model.last_start, end=end, halo=halo_on, tailfit=(PLAN == "tailfit"))
+                    else:  # (xconv / same: the store's plan, checked the same way)
+                        halo_m, bypass_lo = 0, set()
+                        for lo_, hi_, last_ in chunks:
+                            if last_ and lo_ > model.last_start(hi_):
+                                raise ValueError(f"plan ({dec.kind}): last chunk [{lo_}, {hi_}) starts after last_start {model.last_start(hi_)}")
+                    mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})" if base else f"COLD slot {slot} ({dec.reason or 'no resident prefix'})"
+                    ship_from = min(d_hit, cap)
+                    if ZCC[0]:
+                        pt_ = int(zc_cfg.get("page_tokens", 128))
+                        ship_from = ship_from // pt_ * pt_  # whole pages of D's page geometry (D's d_hit is 512-aligned in practice)
+                    print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
+                    tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), resume_kind=dec.kind, evicted=[k.hex() for k in dec.evicted])
+                    first = [None]
 
-                zn = (n if ZEND[0] else cap) if ZCC[0] else n  # P_ZC: the position of the shipped state (REQ_BEGIN "n" = what D's ZcAssembler completes)
-                s3on = bool(ZCC[0] and ZEND[0] and s3cap is not None)
-                if ZCC[0]:
-                    from pf_two_node.zc_emit import ZcExporter
+                    def send(fr, first=first, rid=rid, sender=sender, tl=tl):
+                        if first[0] is None and int.from_bytes(fr[6:8], "little") == F.T_REC:
+                            first[0] = time.perf_counter()
+                            tl[rid]["t_first_sent"] = first[0]
+                        sender.send(fr)
+                        tl[rid]["t_last_sent"] = time.perf_counter()
 
-                    ex = ZcExporter(rid, zn, ship_from, send, geom=zc_cfg)  # every layout parameter from D's HELLO_ACK (B=16 / B=32 entries differ)
-                    last_served = None  # (the end-of-session re-read compares v1 records)
-                    cur.update(ex=ex, cap=-(-zn // 32) * 32, slot=slot, ship_from=ship_from, zc=True)
-                else:
-                    ex = Exporter(reader, slot, rid, cap, LBC, VALID, send, keep=(os.environ.get("P_KEEP") == "1"))
-                    last_served = (ex, slot)
-                    cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from, zc=False)
-                jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": zn, "prompt_n": n, "mode": "exact", "cap": cap, "chunk": chunk, "n_chunks": len(chunks), "window_valid_layers": VALID,
-                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT, **({"halo_m": halo_m} if halo_m else {}), **({"zc": 1, "zc_end": "n" if ZEND[0] else "cap", "zc_s3": int(s3on), "cfgs": [5, 6, 7, 8] + ([9, 10, 11] if s3on else []), "page_k0": ship_from // int(zc_cfg.get("page_tokens", 128)), "pages": -(-zn // int(zc_cfg.get("page_tokens", 128))) - ship_from // int(zc_cfg.get("page_tokens", 128))} if ZCC[0] else {})}, rid)))
-                t_prep = time.perf_counter()
-                pre_in = [C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp)) for lo, hi, _l in chunks] if PREUP else None
-                tl[rid]["prep_s"] = time.perf_counter() - t_prep
-                ttnn.synchronize_device(mesh_device)
-                tl[rid]["t_start"] = time.perf_counter()
-                tl[rid]["chunk_disp"] = []
-                tl[rid]["chunk_done"] = []
-                st_ = runtime.state(kv, slot)
-                if dec.kind == "xconv":  # another conversation's shared prefix: device-to-device copy of the donor's served rows [0, base) (byte-exact, pf_two_node/slab_copy.py); the donor stays resident
-                    from pf_two_node.slab_copy import bump_versions, copy_prefix_d2d
+                    zn = (n if ZEND[0] else cap) if ZCC[0] else n  # P_ZC: the position of the shipped state (REQ_BEGIN "n" = what D's ZcAssembler completes)
+                    s3on = bool(ZCC[0] and ZEND[0] and s3cap is not None)
+                    if ZCC[0]:
+                        from pf_two_node.zc_emit import ZcExporter
 
-                    copy_prefix_d2d(kv, dec.donor_slot, slot, base, chunk)
-                    bump_versions(st_)
+                        ex = ZcExporter(rid, zn, ship_from, send, geom=zc_cfg)  # every layout parameter from D's HELLO_ACK (B=16 / B=32 entries differ)
+                        last_served = None  # (the end-of-session re-read compares v1 records)
+                        cur.update(ex=ex, cap=-(-zn // 32) * 32, slot=slot, ship_from=ship_from, zc=True)
+                    else:
+                        ex = Exporter(reader, slot, rid, cap, LBC, VALID, send, keep=(os.environ.get("P_KEEP") == "1"))
+                        last_served = (ex, slot)
+                        cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from, zc=False)
+                    jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": zn, "prompt_n": n, "mode": "exact", "cap": cap, "chunk": chunk, "n_chunks": len(chunks), "window_valid_layers": VALID,
+                                                               "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT, **({"halo_m": halo_m} if halo_m else {}), **({"zc": 1, "zc_end": "n" if ZEND[0] else "cap", "zc_s3": int(s3on), "cfgs": [5, 6, 7, 8] + ([9, 10, 11] if s3on else []), "page_k0": ship_from // int(zc_cfg.get("page_tokens", 128)), "pages": -(-zn // int(zc_cfg.get("page_tokens", 128))) - ship_from // int(zc_cfg.get("page_tokens", 128))} if ZCC[0] else {})}, rid)))
+                    t_prep = time.perf_counter()
+                    pre_in = [C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp)) for lo, hi, _l in chunks] if PREUP else None
+                    tl[rid]["prep_s"] = time.perf_counter() - t_prep
                     ttnn.synchronize_device(mesh_device)
-                if base > ship_from:
-                    catch_up(ex, ship_from, base, rid)  # rows kept in the slot, shipped now (D does not hold them)
-                ckpt_new = None
-                ckpt_at = None
-                extra_ck = {}
-                if dec.kind in ("ckpt", "xconv"):  # restart at the stored ring checkpoint: layers 0-19 window rows [base-128, base) + the slot's ids (Engram tails)
-                    for l_ in range(20):
-                        st_.window[l_].load_ring(dec.load_ckpt[l_], base)
-                    st_.load_tokens(torch.tensor(ids[:base], dtype=torch.int64))
-                if dec.kind == "same" and not ZCC[0]:  # nothing to compute: the slot already holds rows [0, cap) and the ring at cap; read the snapshots (+ kept rows above) out of it
-                    after_chunk(ex, cap, cap, True, rid, True)
-                orig_check = model._check_last_start
-                if dec.kind == "cont":  # continue from the resident cap with the decoder ON (the decoder rings at cap are valid, T2): the floor check is for a masked carry
-                    model._check_last_start = lambda *a_, **k_: None
-                grid_cur = live_int("grid_max", CKPT_GRID_MAX)
-                store.grid_max = grid_cur
-                for k_, (lo, hi, last) in enumerate(chunks):
-                    t_c = time.perf_counter()
-                    final = k_ == len(chunks) - 1  # (P_ZC_HALO_M: two 'last' chunks; S3 and the request's end belong to the final one)
-                    if halo_m and lo == halo_m:  # the cont chunk [m, n): continues from the exact state at m with the decoder on (P's 'cont', device-validated)
+                    tl[rid]["t_start"] = time.perf_counter()
+                    tl[rid]["chunk_disp"] = []
+                    tl[rid]["chunk_done"] = []
+                    st_ = runtime.state(kv, slot)
+                    if dec.kind == "xconv":  # another conversation's shared prefix: device-to-device copy of the donor's served rows [0, base) (byte-exact, pf_two_node/slab_copy.py); the donor stays resident
+                        from pf_two_node.slab_copy import bump_versions, copy_prefix_d2d
+
+                        copy_prefix_d2d(kv, dec.donor_slot, slot, base, chunk)
+                        bump_versions(st_)
+                        ttnn.synchronize_device(mesh_device)
+                    if base > ship_from:
+                        catch_up(ex, ship_from, base, rid)  # rows kept in the slot, shipped now (D does not hold them)
+                    ckpt_new = None
+                    ckpt_at = None
+                    extra_ck = {}
+                    if dec.kind in ("ckpt", "xconv"):  # restart at the stored ring checkpoint: layers 0-19 window rows [base-128, base) + the slot's ids (Engram tails)
+                        for l_ in range(20):
+                            st_.window[l_].load_ring(dec.load_ckpt[l_], base)
+                        st_.load_tokens(torch.tensor(ids[:base], dtype=torch.int64))
+                    if dec.kind == "same" and not ZCC[0]:  # nothing to compute: the slot already holds rows [0, cap) and the ring at cap; read the snapshots (+ kept rows above) out of it
+                        after_chunk(ex, cap, cap, True, rid, True)
+                    orig_check = model._check_last_start
+                    if dec.kind == "cont":  # continue from the resident cap with the decoder ON (the decoder rings at cap are valid, T2): the floor check is for a masked carry
                         model._check_last_start = lambda *a_, **k_: None
-                    if grid_cur and not last and 0 < lo <= grid_cur and lo % chunk == 0:  # grid checkpoint (shared system prefix)
-                        ck_ = store.find_ckpt(ids, lo) if live_int("grid_reuse", int(GRID_REUSE)) else None  # P_GRID_REUSE=1: another resident entry with the same ids[:lo] already holds this ring: no device sync, no reads
-                        if ck_ is not None:
-                            extra_ck[lo] = ck_
-                            grid_reused[0] += 1
-                        else:
+                    grid_cur = live_int("grid_max", CKPT_GRID_MAX)
+                    store.grid_max = grid_cur
+                    for k_, (lo, hi, last) in enumerate(chunks):
+                        t_c = time.perf_counter()
+                        final = k_ == len(chunks) - 1  # (P_ZC_HALO_M: two 'last' chunks; S3 and the request's end belong to the final one)
+                        if lo in bypass_lo:  # (cont semantics: continues the slot's exact state at lo with the decoder on, P's 'cont', device-validated)
+                            model._check_last_start = lambda *a_, **k_: None
+                        if grid_cur and not last and 0 < lo <= grid_cur and lo % chunk == 0:  # grid checkpoint (shared system prefix)
+                            ck_ = store.find_ckpt(ids, lo) if live_int("grid_reuse", int(GRID_REUSE)) else None  # P_GRID_REUSE=1: another resident entry with the same ids[:lo] already holds this ring: no device sync, no reads
+                            if ck_ is not None:
+                                extra_ck[lo] = ck_
+                                grid_reused[0] += 1
+                            else:
+                                ttnn.synchronize_device(mesh_device)
+                                extra_ck[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
+                                grid_read[0] += 1
+                                if CKPT_VERIFY and ck_verified[0] < CKPT_VERIFY and os.environ.get("P_CKPT_FAST") in ("0", "1") and live_int("ckpt_fast", int(os.environ.get("P_CKPT_FAST", "0"))):  # P_CKPT_VERIFY=K: the first K grid checkpoints are read again the original (eager, all chips) way and compared
+                                    from pf_two_node import ckpt_fast as _cf
+
+                                    ck_verified[0] += 1
+                                    _cf.FORCE_EAGER[0] = True
+                                    try:
+                                        ref_ck = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
+                                    finally:
+                                        _cf.FORCE_EAGER[0] = False
+                                    bad_ck = [l_ for l_ in range(20) if not torch.equal(ref_ck[l_], extra_ck[lo][l_])]
+                                    print(f"PQ CKPT_VERIFY lo={lo}: lazy vs eager ring checkpoints differ in layers {bad_ck}", flush=True)
+                                    if bad_ck:  # never crash the server: use the eager rings and stay eager from now on
+                                        print(f"PQ CKPT_VERIFY MISMATCH: P_CKPT_FAST disabled for the rest of the run (layers {bad_ck})", flush=True)
+                                        extra_ck[lo] = ref_ck
+                                        _cf.DISABLED[0] = True
+                        if last and SMALL in ("ckpt", "both") and live_int("tail_ckpt", 1):  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
                             ttnn.synchronize_device(mesh_device)
-                            extra_ck[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
-                            grid_read[0] += 1
-                            if CKPT_VERIFY and ck_verified[0] < CKPT_VERIFY and os.environ.get("P_CKPT_FAST") in ("0", "1") and live_int("ckpt_fast", int(os.environ.get("P_CKPT_FAST", "0"))):  # P_CKPT_VERIFY=K: the first K grid checkpoints are read again the original (eager, all chips) way and compared
-                                from pf_two_node import ckpt_fast as _cf
+                            ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
+                        inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
+                        if s3on and last:  # (the split request [.., m) + [m, n): both chunks may hold positions of the tap window [n - 128, n))
+                            s3cap.arm(n, lo, chunk, keep=not (k_ == 0 or not chunks[k_ - 1][2]))
+                        if tracer is None or not tracer.handle(inp, kv, slot, lo, hi, last, lo, req_ids=ids):
+                            runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
+                        if s3on and last and final:
+                            res_ = s3cap.take()
+                            from pf_two_node.zc_s3 import merge_taps
 
-                                ck_verified[0] += 1
-                                _cf.FORCE_EAGER[0] = True
-                                try:
-                                    ref_ck = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
-                                finally:
-                                    _cf.FORCE_EAGER[0] = False
-                                bad_ck = [l_ for l_ in range(20) if not torch.equal(ref_ck[l_], extra_ck[lo][l_])]
-                                print(f"PQ CKPT_VERIFY lo={lo}: lazy vs eager ring checkpoints differ in layers {bad_ck}", flush=True)
-                                if bad_ck:  # never crash the server: use the eager rings and stay eager from now on
-                                    print(f"PQ CKPT_VERIFY MISMATCH: P_CKPT_FAST disabled for the rest of the run (layers {bad_ck})", flush=True)
-                                    extra_ck[lo] = ref_ck
-                                    _cf.DISABLED[0] = True
-                    if last and SMALL in ("ckpt", "both") and live_int("tail_ckpt", 1):  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
+                            prev_ = s3_tapbuf.get(slot) if dec.kind in ("cont", "resume", "ckpt") else None  # (the slot's previous window: same conversation up to base)
+                            taps_ = merge_taps(res_, n, prev_, prev_below=base)
+                            if taps_ is not None:
+                                res_["taps"] = taps_
+                                s3_tapbuf[slot] = (n, taps_)
+                            else:
+                                res_.pop("taps", None)
+                                print(f"PQ ZC S3: tap window [{n - 128}, {n}) not complete for rid={rid} (base {base}): no S3 records", flush=True)
+                            s3_resident[slot] = (n, res_)
+                        ttnn.deallocate(inp)
+                        if ACK == "nosync":
+                            after_chunk(ex, lo, hi, last, rid, last and final)
+                        if halo_m and hi == halo_m:  # the state is exactly at m: its halo for D's import (the ring holds [m - 192, m))
+                            t_h0 = time.perf_counter()
+                            ttnn.synchronize_device(mesh_device)
+                            rings_m = {l_: st_.window[l_].ring_host(halo_m).to(torch.bfloat16) for l_ in range(40)}
+                            jobs.put(("zchalom", ex, rings_m, halo_m))
+                            tl[rid]["halo_m_s"] = round(time.perf_counter() - t_h0, 4)
+                        tl[rid]["chunk_disp"].append(time.perf_counter() - t_c)
+                    model._check_last_start = orig_check
+                    tl[rid]["t_dispatch_end"] = time.perf_counter()
+                    if ACK != "nosync":
                         ttnn.synchronize_device(mesh_device)
-                        ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
-                    inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
-                    if s3on and last:  # (the split request [.., m) + [m, n): both chunks may hold positions of the tap window [n - 128, n))
-                        s3cap.arm(n, lo, chunk, keep=not (k_ == 0 or not chunks[k_ - 1][2]))
-                    if tracer is None or not tracer.handle(inp, kv, slot, lo, hi, last, lo, req_ids=ids):
-                        runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
-                    if s3on and last and final:
-                        res_ = s3cap.take()
-                        from pf_two_node.zc_s3 import merge_taps
+                        flush_pending(jobs)
+                        tl[rid]["t_pf_end"] = time.perf_counter()
+                    if ZCC[0]:  # window state at zn (n, or the cap in tail mode) of all 40 layers (ring_host: P_CKPT_FAST reads only the owning chips) -> HALO + RING records on the worker
+                        t_w0 = time.perf_counter()
+                        ttnn.synchronize_device(mesh_device)
+                        rings_ = {l_: st_.window[l_].ring_host(zn).to(torch.bfloat16) for l_ in range(40)}
+                        tl[rid]["zc_window_s"] = time.perf_counter() - t_w0
+                        jobs.put(("zcwin", ex, rings_))
+                        if s3on and s3_resident.get(slot, (None,))[0] == n:  # computed now, or kept from the request that computed this slot to n ('same')
+                            jobs.put(("zcs3", ex, s3_resident[slot][1]))
+                    jobs.put(("end", ex, rid))
+                    store.commit(dec, ids, ckpt=ckpt_new, ckpt_pos=ckpt_at, extra=extra_ck or None)
+                except Exception as e_req:  # noqa: BLE001
+                    import traceback as _tb
 
-                        prev_ = s3_tapbuf.get(slot) if dec.kind in ("cont", "resume", "ckpt") else None  # (the slot's previous window: same conversation up to base)
-                        taps_ = merge_taps(res_, n, prev_, prev_below=base)
-                        if taps_ is not None:
-                            res_["taps"] = taps_
-                            s3_tapbuf[slot] = (n, taps_)
-                        else:
-                            res_.pop("taps", None)
-                            print(f"PQ ZC S3: tap window [{n - 128}, {n}) not complete for rid={rid} (base {base}): no S3 records", flush=True)
-                        s3_resident[slot] = (n, res_)
-                    ttnn.deallocate(inp)
-                    if ACK == "nosync":
-                        after_chunk(ex, lo, hi, last, rid, last and final)
-                    if halo_m and hi == halo_m:  # the state is exactly at m: its halo for D's import (the ring holds [m - 192, m))
-                        t_h0 = time.perf_counter()
+                    model._check_last_start = _orig_check_req
+                    print(f"PQ SERVE REQUEST ERROR rid={rid}: {e_req!r} -> ABORT to D, serving continues\n{_tb.format_exc()}", flush=True)
+                    if _dec_ref[0] is not None:
+                        store.abort(_dec_ref[0])  # (the slot's contents are undefined now)
+                        s3_resident.pop(_dec_ref[0].slot, None)
+                        s3_tapbuf.pop(_dec_ref[0].slot, None)
+                    try:
                         ttnn.synchronize_device(mesh_device)
-                        rings_m = {l_: st_.window[l_].ring_host(halo_m).to(torch.bfloat16) for l_ in range(40)}
-                        jobs.put(("zchalom", ex, rings_m, halo_m))
-                        tl[rid]["halo_m_s"] = round(time.perf_counter() - t_h0, 4)
-                    tl[rid]["chunk_disp"].append(time.perf_counter() - t_c)
-                model._check_last_start = orig_check
-                tl[rid]["t_dispatch_end"] = time.perf_counter()
-                if ACK != "nosync":
-                    ttnn.synchronize_device(mesh_device)
-                    flush_pending(jobs)
-                    tl[rid]["t_pf_end"] = time.perf_counter()
-                if ZCC[0]:  # window state at zn (n, or the cap in tail mode) of all 40 layers (ring_host: P_CKPT_FAST reads only the owning chips) -> HALO + RING records on the worker
-                    t_w0 = time.perf_counter()
-                    ttnn.synchronize_device(mesh_device)
-                    rings_ = {l_: st_.window[l_].ring_host(zn).to(torch.bfloat16) for l_ in range(40)}
-                    tl[rid]["zc_window_s"] = time.perf_counter() - t_w0
-                    jobs.put(("zcwin", ex, rings_))
-                    if s3on and s3_resident.get(slot, (None,))[0] == n:  # computed now, or kept from the request that computed this slot to n ('same')
-                        jobs.put(("zcs3", ex, s3_resident[slot][1]))
-                jobs.put(("end", ex, rid))
-                store.commit(dec, ids, ckpt=ckpt_new, ckpt_pos=ckpt_at, extra=extra_ck or None)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        sender.send(F.pack_json(F.T_ABORT, {"reason": f"P error: {e_req!r}"[:400], "request_id": rid}, rid))
+                    except Exception:  # noqa: BLE001 - the session is gone: the loop reconnects
+                        pass
+                    t_idle = time.time()
+                    continue
                 served += 1
                 t_idle = time.time()
                 v = tl[rid]
