@@ -43,7 +43,9 @@ TUNING_OVERRIDES = {
 
 
 def _placement(inputs):
-    return inputs[2] if len(inputs) > 2 else None
+    """The block-shard (grid_x, grid_y), or None for an interleaved entry (2-tuple or `"L1"`)."""
+    p = inputs[2] if len(inputs) > 2 else None
+    return p if isinstance(p, tuple) else None
 
 
 def _ceil(n, m):
@@ -66,6 +68,11 @@ def tag_memory_layout(inputs, axes):
     return ttnn.TensorMemoryLayout.BLOCK_SHARDED
 
 
+def tag_in_buffer(inputs, axes):
+    # "L1" for an L1-interleaved (`"L1"`) entry and for every sharded entry; "DRAM" for a 2-tuple entry.
+    return "L1" if len(inputs) > 2 and inputs[2] is not None else "DRAM"
+
+
 def tag_shard_fit(inputs, axes):
     p = _placement(inputs)
     if p is None:
@@ -86,6 +93,7 @@ def tag_shard_fit(inputs, axes):
 INPUT_TAGGERS = {
     "alignment": tag_alignment,
     "memory_layout": tag_memory_layout,
+    "in_buffer": tag_in_buffer,
     "shard_fit": tag_shard_fit,
 }
 
@@ -111,6 +119,10 @@ SUPPORTED = {
     # True only on a BLOCK_SHARDED input (an interleaved input has no L1 shard to write over: ValueError
     # in validate(), INVALID in feature_spec).
     "in_place": [False, True],
+    # Input buffer: DRAM interleaved, or L1 (sharded; L1 interleaved is an EXCLUSION until Refinement 11).
+    "in_buffer": ["DRAM", "L1"],
+    # Requested output memory config: "default" = no memory_config argument (Refinement 11 adds L1_INTERLEAVED).
+    "out_mem": ["default"],
 }
 
 
@@ -136,6 +148,8 @@ EXCLUSIONS = [
     # Refinement 6 scope is DRAM interleaved too (feature_spec INPUTS holds no block-sharded C % 32 != 0 entry): the
     # sharded planner's tile-granular TILE shards and the RM shard path are not verified on a partial last tile column.
     {"memory_layout": ttnn.TensorMemoryLayout.BLOCK_SHARDED, "alignment": "c_non_aligned"},
+    # L1-interleaved input (Refinement 11 candidate).
+    {"memory_layout": ttnn.TensorMemoryLayout.INTERLEAVED, "in_buffer": "L1"},
 ]
 
 
@@ -172,7 +186,15 @@ def _affine_axes(gamma, beta):
     return affine, ref.dtype, ref.layout
 
 
-def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_place=False):
+def _out_mem_axis(memory_config):
+    if memory_config is None:
+        return "default"
+    if memory_config == ttnn.L1_MEMORY_CONFIG:
+        return "L1_INTERLEAVED"
+    return repr(memory_config)
+
+
+def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_place=False, memory_config=None):
     # (1) Structural ValueErrors.
     shape = tuple(input_tensor.shape)
     if len(shape) != 4:
@@ -206,6 +228,9 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
         axes[axis_name] = tagger(inputs, axes)
     # memory_layout is read from the tensor itself (a non-block sharding is not a BLOCK_SHARDED cell).
     axes["memory_layout"] = input_tensor.memory_config().memory_layout
+    # So is the input buffer (an interleaved tensor may live in L1), and the requested output memory config.
+    axes["in_buffer"] = "L1" if input_tensor.memory_config().buffer_type == ttnn.BufferType.L1 else "DRAM"
+    axes["out_mem"] = _out_mem_axis(memory_config)
     if gamma is not None and beta is not None and (gamma.dtype != beta.dtype or gamma.layout != beta.layout):
         raise UnsupportedAxisValue(
             "groupnorm_sc_N_1_HW_C_b: gamma and beta must share dtype and layout "
@@ -238,8 +263,13 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
 # ---------------------------------------------------------------------------
 
 
-def groupnorm_sc_N_1_HW_C_b(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_place=False):
-    plan = validate(input_tensor, num_groups, gamma=gamma, beta=beta, eps=eps, in_place=in_place)
+def groupnorm_sc_N_1_HW_C_b(
+    input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_place=False, memory_config=None
+):
+    # memory_config: only None (the default output placement) is supported until Refinement 11.
+    plan = validate(
+        input_tensor, num_groups, gamma=gamma, beta=beta, eps=eps, in_place=in_place, memory_config=memory_config
+    )
 
     from .groupnorm_sc_N_1_HW_C_b_program_descriptor import create_program_descriptor
 

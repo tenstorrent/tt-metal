@@ -22,7 +22,7 @@
 > **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
 > **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
 
-> **Queue shape**: the op prompt (`eval/prompts/groupnorm_sc_N_1_HW_C_b.txt`, PREFERRED REFINEMENT QUEUE) fixes Refinements 1–7, in this order and unmerged. Measured perf refinements come after Refinement 7 (8–10), and the runner adds its own trailing perf rounds after Refinement 2. This replaces the default 2:1 cadence.
+> **Queue shape**: the op prompt (`eval/prompts/groupnorm_sc_N_1_HW_C_b.txt`, PREFERRED REFINEMENT QUEUE) fixes Refinements 1–7, in this order and unmerged. Measured perf refinements come after Refinement 7 (8–10), and the runner adds its own trailing perf rounds after Refinement 2. This replaces the default 2:1 cadence. Refinements 11–12 are generality gap items (landing-test-plan §10a) queued ahead of the perf items 8–10: the runner takes the first unchecked entry in file order.
 > The perf-anchor rule still holds: Refinements 1 + 2 land the full contract of the first perf target (`unet_rm_ip_*`: BLOCK_SHARDED 8×8, ROW_MAJOR, in place, bf16, γ+β bf16 ROW_MAJOR, fixed HiFi3 + fp32 DEST).
 > **Every refinement**:
 > - re-runs the acceptance suite with `--dev`. Kernel text sits close to the 70 688 B kernel-config ring (see the deviation table in `l1_ledger.md`). If it overflows, split the compute kernel by CT-specialized role; do not drop `--dev`.
@@ -45,6 +45,8 @@
 | `affine_layout` | `TILE` | Refinement 4 |
 | `alignment` | `hw_non_aligned` | Refinement 5 |
 | `alignment` | `c_non_aligned` | Refinement 6 |
+| `in_buffer` | `L1` on interleaved input | Refinement 11 (EXCLUSION until then) |
+| `out_mem` | `L1_INTERLEAVED` | Refinement 11. On sharded input it is structural INVALID / `ValueError`. |
 
 `layout` and `affine` are already complete.
 
@@ -345,6 +347,56 @@ The output is fp32 for fp32 input. Statistics and intermediates stay Float32 wit
   - The unit directory passes 445/445; the new bf8b file also passes 104/104 under `--dev`.
 - **Accuracy.** PCC ≥ 0.99991, relative RMS 0.0125–0.0130. The op's own error against a quantized-input reference is 0.0086–0.0093.
 - **Speed.** bf8b runs at 0.50–0.70× its bf16 twin's device time: it moves half the bytes, and its `K_max` is about 1.9× larger.
+
+### [ ] Refinement 11 — interleaved output memory_config (L1 or DRAM), L1-interleaved input
+
+**Goal**:
+- Add an optional `memory_config: ttnn.MemoryConfig = None` keyword to `groupnorm_sc_N_1_HW_C_b`, and update the Definition's signature and its "no `memory_config` parameter" line to match.
+- **Interleaved input** (DRAM or L1):
+  - `None` keeps today's output, DRAM-interleaved TILE.
+  - `ttnn.L1_MEMORY_CONFIG` or `ttnn.DRAM_MEMORY_CONFIG` places the TILE output in that buffer type.
+- **BLOCK_SHARDED / HEIGHT_SHARDED input:**
+  - `None` or a config equal to the input's keeps the output's layout and shard spec.
+  - Any other value is a `ValueError`. No caller converts sharded to interleaved inside the norm.
+  - `in_place=True` with a `memory_config` other than the input's is a `ValueError`.
+- **L1-interleaved input** (XTTS feeds the norm from L1 ops) is a supported placement, in every dtype and alignment the DRAM path supports.
+
+The target caller is XTTS v1 conditioning, `models/experimental/xtts/tt/xtts_conditioning.py:260`:
+- shape `[1,1,S,1024]`, G = 32, bf16, TILE, with γ/β;
+- `memory_config=L1` interleaved;
+- S is the mel length: variable and not tile aligned (`hw_non_aligned`, R5's path).
+
+**Implementation skill**: /memory-layouts
+
+**Verifier notes**:
+- **Blocking class.** Knob-turn. The writer's output accessor already takes the buffer from the output tensor, and the input reader uses a `TensorAccessor`, which is bank-agnostic. The change is the output spec, plus the L1 budget.
+- **L1 budget.**
+  - With L1 in and L1 out, `l1_cb_budget(device)` already caps the budget at the lowest live L1 buffer. Check that the output is allocated before the plan reads the budget (the framework allocates it before validation), so `K_max` accounts for it.
+  - Record the S = 505 and S = 4096 footprints in `l1_ledger.md`. At C = 1024, one L1-interleaved bf16 tensor is S·2 KB spread over the banks.
+  - A plan that does not fit must raise `NotImplementedError`. It must not overlap CBs with the L1 output.
+- **Program cache.** The output buffer type must be part of the program hash, or be patched on a hit. Add `test_interleaved_out_mem_cache[dram->l1, l1->dram]`: the same shape run twice with different output memory configs must produce two correct outputs.
+- **Not in scope:** sharded output from interleaved input, and an output dtype or output layout argument (G8, router-level).
+
+**Golden-suite axes** (added pre-launch, by us; already in feature_spec / helpers / the op's INPUT_TAGGERS, SUPPORTED and EXCLUSIONS):
+- New op-specific axis `out_mem ∈ {"default", "L1_INTERLEAVED"}`. The harness passes `memory_config=ttnn.L1_MEMORY_CONFIG` for `L1_INTERLEAVED` and checks `out.memory_config().buffer_type == L1`.
+- New INPUTS placement for L1-interleaved input, `(shape, G, "L1")`, tagged `memory_layout=INTERLEAVED` and `in_buffer=L1`. Entries:
+  - `((1,1,505,1024),32,"L1")`
+  - `((1,1,1024,1024),32,"L1")`
+  - `((1,1,33,1024),32,"L1")`
+  - `((1,1,4096,320),32,"L1")`
+  - `((2,1,100,128),1,"L1")`
+- INVALID (structural): `{memory_layout: BLOCK_SHARDED, out_mem: L1_INTERLEAVED}` and the HEIGHT_SHARDED twin.
+- Scope-park `{out_mem: L1_INTERLEAVED, alignment: c_non_aligned}`, since no caller uses it. This keeps the interleaved universe from doubling.
+- LOOSE (PERF_TOLERANCE, native ns to be measured on BH): `xtts_l1_505x1024`, `xtts_l1_1024x1024`. Both use L1 in, L1 out, bf16, γ+β bf16 RM.
+  - Replace S with the captured S values once `xtts/tests/pcc/test_conditioning.py` is captured (census §5).
+
+- **Pre-launch op plumbing (by us).** The op already takes `memory_config=None`; `validate()` reads `in_buffer` from the tensor and `out_mem` from `memory_config`. `SUPPORTED["out_mem"] = ["default"]` and EXCLUSIONS `{memory_layout: INTERLEAVED, in_buffer: L1}` keep the new cells xfail until this refinement lifts them.
+
+**Done when**:
+- Every `out_mem=L1_INTERLEAVED` cell and every `(…,"L1")` input cell passes, and the output buffer type matches the request.
+- Sharded and in-place mismatches raise `ValueError` (unit test).
+- The `xtts_l1_*` LOOSE cases pass at `PERF_TOLERANCE` and are no slower than the same case with DRAM output. Device ns is recorded in `changelog.md`.
+- All R1–R7 cells stay green, the DRAM perf cases do not regress, and `verify_supported` is clean.
 
 ### [ ] Refinement 8 — Speed up the SDXL U-Net / refiner resnet norms (block-sharded RM, in place, 8×8)
 
