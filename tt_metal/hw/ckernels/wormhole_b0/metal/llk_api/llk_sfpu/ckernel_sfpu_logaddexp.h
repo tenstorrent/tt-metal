@@ -60,7 +60,7 @@ sfpi_inline sfpi::vFloat _sfpu_logaddexp_log1p_unit_bf16_(const sfpi::vFloat& y)
 // The two inputs are dead once max(a, b) and the gap are known, and the exponential and
 // the correction reuse their registers. The straightforward version, holding the two
 // inputs plus max, difference, exponential and result at once, does not fit: the SFPI
-// compiler reports "cannot store sfpu register (register spill)".
+// compiler reports "there are too few lregs to hold live values".
 //
 // APPROXIMATION_MODE is accepted and ignored, as in log1p_init: the exponential below is
 // chosen by the destination precision instead, and is never the approximate body, which is
