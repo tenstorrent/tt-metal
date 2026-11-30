@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 import torch
 
 import ttnn
+from models.demos.qwen38_flash_next.tt.gumbel_coupling import coupled_requests
 from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs, chip_blocks
 
 # How a state tensor lays out the users it holds, for the per-user select masks:
@@ -271,7 +272,9 @@ class _Verifier:
         drafts, model.verify_input_activity) -> greedy picks int64 [rows, cols, k + 1] (pick i follows input i). The
         state then holds the inputs taken until commit(). sampling: a tt/spec_sampling.py VerifySampling; when one of
         its requests samples, the step returns its sampled targets instead (sample_verify_targets: accept() of them
-        is the point-mass rejection sampling of the drafts); None or all greedy: the greedy step."""
+        is the point-mass rejection sampling of the drafts); None or all greedy: the greedy step. With the model's
+        spec_gumbel (one pass only) a sampled step whose requests the device draw serves is Gumbel-coupled instead
+        (tt/gumbel_coupling.py: the picks and the MTP drafts drawn on device with shared noise; the greedy accept)."""
         model, k = self.model, self.k
         assert self._pending is None, "verify: commit the previous step first"
         tokens = torch.as_tensor(tokens, dtype=torch.long)
@@ -280,17 +283,26 @@ class _Verifier:
         active = inputs_taken[..., 0]
         model.check_verify_positions(inputs_taken)
         start = model.slots.position.clone()
-        sample = None
+        sample = coupled = None
         if sampling is not None and sampling.active:
-            sample = lambda outputs: sampling.targets(outputs, tokens, inputs_taken)  # noqa: E731
-        picks, snapshots, contexts = self._run(tokens, inputs_taken, sample)
+            requests = coupled_requests(sampling.requests) if self.couples() else None
+            if requests is not None:  # (rows, the sampled users, the positions before the step)
+                coupled = (model.coupled_rows(k + 1), requests, start)
+            else:
+                sample = lambda outputs: sampling.targets(outputs, tokens, inputs_taken)  # noqa: E731
+        picks, snapshots, contexts = self._run(tokens, inputs_taken, sample, coupled)
         self._pending = (start, active, snapshots, contexts)
         return picks
 
-    def _run(self, tokens, active, sample=None):
+    def couples(self):
+        """Whether this verifier's sampled steps may be Gumbel-coupled (tt/gumbel_coupling.py): one pass, the model's
+        spec_gumbel."""
+        return False
+
+    def _run(self, tokens, active, sample=None, coupled=None):
         """active: the inputs each slot takes [rows, cols, k + 1]; sample: None or the sampled step's targets callable
-        (model.verify_slots) -> (picks [rows, cols, k + 1], k state snapshots {name: copy}, k host n-gram contexts); the
-        active slots' positions + k + 1."""
+        (model.verify_slots); coupled: None or a coupled step's (CoupledRows, requests, start) -> (picks [rows, cols,
+        k + 1], k state snapshots {name: copy}, k host n-gram contexts); the active slots' positions + k + 1."""
         raise NotImplementedError
 
     def commit(self, kept):
@@ -328,8 +340,11 @@ class OnePassVerifier(_Verifier):
         drafts 2..k chained on the MTP head (Qwen38FlashNextModel.mtp_chain_drafts) -> int64 [rows, cols, k]."""
         return self.model.mtp_chain_drafts(first, kept, active, limits, self.k, from_verify, depth=depth)
 
-    def _run(self, tokens, active, sample=None):
-        picks, vpass, contexts, self.drafts = self.model.verify_slots(tokens, active, sample=sample)
+    def couples(self):
+        return bool(getattr(self.model, "spec_gumbel", False))
+
+    def _run(self, tokens, active, sample=None, coupled=None):
+        picks, vpass, contexts, self.drafts = self.model.verify_slots(tokens, active, sample=sample, coupled=coupled)
         self._draft_candidates = getattr(self.model, "verify_draft_candidates", None)
         return picks, vpass.snapshots, contexts
 
@@ -342,8 +357,8 @@ class OnePassVerifier(_Verifier):
 class ReferenceVerifier(_Verifier):
     """The k + 1 inputs as k + 1 plain decode steps (the semantics; the test reference of OnePassVerifier)."""
 
-    def _run(self, tokens, active, sample=None):
-        assert sample is None, "the reference verify step is greedy only"
+    def _run(self, tokens, active, sample=None, coupled=None):
+        assert sample is None and coupled is None, "the reference verify step is greedy only"
         model, k = self.model, self.k
         snapshots, contexts, picks = [], [], []
         try:

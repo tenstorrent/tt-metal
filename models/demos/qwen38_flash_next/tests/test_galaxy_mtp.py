@@ -270,6 +270,7 @@ def test_sampled_mtp_draft_1_from_the_heads_distribution(mesh_device):
     model, _, cfg = _model(mesh_device)
     _, sd = _mtp_state(cfg)
     model.load_mtp(StateDictCheckpoint(sd))
+    model.spec_gumbel = False  # Task 146's sampled verify (the Gumbel-coupled one: test_galaxy_gumbel_spec)
     assert model.spec_sampled_drafts, "spec_sampled_drafts is on by default"
     gen = Qwen38FlashNextGenerator(model)
     prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(71))

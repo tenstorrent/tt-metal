@@ -872,7 +872,7 @@ def test_device_sampling_distribution_galaxy(mesh_device):
         tokens = _galaxy_draws(mesh_device, sampler, ACCEPT_DRAWS, cands)
         again = _galaxy_draws(mesh_device, sampler, 20, cands)
         assert torch.equal(tokens[:20], again), "the same seeds and positions drew other tokens"
-        aggregated, pvalues, outside = statistic(tokens, "gumbel")
+        aggregated, pvalues, outside = statistic(tokens, sampler.draw)  # the default draw (token-keyed since TEN-146)
         assert not any(outside.values()), f"draws outside the kept set: { {k: n for k, n in outside.items() if n} }"
         assert accepted(aggregated, pvalues), (
             f"the device draw is not vLLM's: aggregated p {aggregated:.3g} (>= {ACCEPT_ALPHA}), smallest per-user p "

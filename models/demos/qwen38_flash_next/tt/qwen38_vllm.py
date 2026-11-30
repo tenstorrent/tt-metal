@@ -37,9 +37,10 @@ are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slo
   drafts. vLLM's own speculative-token accounting (num_computed_tokens + 1 + drafts - rejected) then equals the
   model's position. Greedy and sampled requests share the verify step (Task 146): a sampled request's drafts are
   accepted by exact rejection sampling (tt/spec_sampling.py), with its own seeded generator, the one its plain steps
-  draw from. A step with a request the sampled verify does not serve (spec_plain_step_reason: logprobs, penalties,
-  top-k off or beyond the candidates) is a plain sampled decode step instead (decode_forward), every slot emitting one
-  token and getting no drafts.
+  draw from (with QWEN38_SPEC_GUMBEL, the default, the sampled step is Gumbel-coupled instead: tt/gumbel_coupling.py,
+  the greedy step with shared noise, exact). A step with a request the sampled verify does not serve
+  (spec_plain_step_reason: logprobs, penalties, top-k off or beyond the candidates) is a plain sampled decode step
+  instead (decode_forward), every slot emitting one token and getting no drafts.
 
 The model keeps its own per-chip KV caches and GDN / PLE state, so the paged KV cache and page tables vLLM passes in
 are accepted but unused, as in qwen36_vllm. The model owns its RoPE (text only, no M-RoPE deltas), up to the
@@ -947,7 +948,8 @@ class Qwen38FlashNextForCausalLM:
                     f"Qwen3.8-Flash-Next warmup: capturing the decode traces and the verify traces of widths "
                     f"{self.spec_widths} (speculative decoding, k={self.spec_tokens}) of every QSA width"
                 )
-                # sampled: each width also captures the sampled verify variant, for steps with a sampled request.
+                # sampled: each width also captures the sampled verify variant (the Gumbel-coupled one with
+                # QWEN38_SPEC_GUMBEL, the default: tt/gumbel_coupling.py), for steps with a sampled request.
                 self._verify_traces = {w: SlotVerifyTrace(self.model, w, sampled=True) for w in self.spec_widths}
                 warm_up_all(list(self._verify_traces.values()), self._decode_trace)
             else:

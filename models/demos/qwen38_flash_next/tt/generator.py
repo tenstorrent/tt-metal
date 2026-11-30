@@ -23,6 +23,7 @@ from typing import NamedTuple
 
 import torch
 
+from models.demos.qwen38_flash_next.tt.gumbel_coupling import coupled_requests, first_token
 from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_row_split
@@ -293,6 +294,56 @@ class Qwen38FlashNextGenerator:
         decode_s = time.perf_counter() - t0
         return Generation(torch.stack(out, dim=1), (end >= 0).tolist(), prefill_s, decode_s, len(out) - 1)
 
+    def coupled(self, params):
+        """Whether sampled steps of these params (a list of UserParams) are Gumbel-coupled (tt/gumbel_coupling.py): the
+        model's spec_gumbel and every sampled request served by the device draw."""
+        return (
+            getattr(self.model, "spec_gumbel", False)
+            and coupled_requests({(0, i): p for i, p in enumerate(params)}) is not None
+        )
+
+    def _first_tokens(self, prefill_logits, prompts, params):
+        """Each user's first token from its prefill logits [batch, vocab]: the argmax, or a sampled user's draw. With
+        coupled params the draw is the coupled one at the token's index (the prompt length; gumbel_coupling.first_token,
+        the chip's request base), so a speculative and a plain sampled generation of a seeded request start alike and
+        stay alike (the coupled noise of every later index); otherwise the host sampler's, as a plain sampled request
+        draws it."""
+        first = prefill_logits.argmax(dim=-1)
+        if params is None:
+            return first
+        coupled = self.coupled(params)
+        for i, (s, p) in enumerate(zip(self.slots, params)):
+            if p.greedy:
+                continue
+            if coupled:
+                chip = divmod(s, self.model.cols)
+                first[i] = first_token(self.model.noise_bases, chip, p, prefill_logits[i], len(prompts[i]))
+            else:
+                first[i] = self.sampler.from_logits(s, p, prefill_logits[i])[0]
+        return first
+
+    @torch.no_grad()
+    def generate_sampled(self, prompts, max_new_tokens, sampling):
+        """Plain (non-speculative) sampled decoding with one UserParams for every user: prompts (see prefill_forward) ->
+        Generation (stop_at_eos off: max_new_tokens each). The first token as generate_speculative draws it
+        (_first_tokens), then one decode_forward(sampling=...) per token. With the model's device_sampling (the
+        token-keyed draw, device_sampling.DEFAULT_DRAW) and coupled params this is the reference a Gumbel-coupled
+        speculative generation of the same seeded requests equals token for token (tt/gumbel_coupling.py); with host
+        sampling it is only distributed alike."""
+        assert max_new_tokens >= 1, f"max_new_tokens={max_new_tokens}"
+        t0 = time.perf_counter()
+        prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
+        logits = self.prefill_forward(prompts)
+        prefill_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        tokens = self._first_tokens(logits, prompts, [sampling] * len(prompts))
+        out = [tokens]
+        while len(out) < max_new_tokens:
+            tokens = self.decode_forward(tokens, sampling=sampling)
+            out.append(tokens)
+        decode_s = time.perf_counter() - t0
+        return Generation(torch.stack(out, dim=1), [False] * len(prompts), prefill_s, decode_s, len(out) - 1)
+
     def join_slot(self, busy):
         """The slot a joining request takes: the first slot in user_slots order (rows first, as vLLM's lanes fill, so
         up to 8 users share column 0) that is not in busy (the slots of running users); None when every slot is."""
@@ -338,7 +389,9 @@ class Qwen38FlashNextGenerator:
         one per user (item 6, sampled verify: the first token is drawn from the prefill logits, each verify step's
         tokens by point-mass rejection sampling of the drafts on the verify rows' candidates, tt/spec_sampling.py
         sample_verify_targets: distributed as decode_forward(sampling=...)'s tokens; one-pass only, traced it needs
-        spec_sampled before the warm-up). Greedy users (temperature 0) take the greedy step's tokens bit for bit; a step
+        spec_sampled before the warm-up; with the model's spec_gumbel, the default, the sampled steps are Gumbel-coupled
+        instead, tt/gumbel_coupling.py: the first token and every step's tokens equal generate_sampled's of the same
+        seeded requests). Greedy users (temperature 0) take the greedy step's tokens bit for bit; a step
         where every user is greedy replays the greedy traces. Not with joins (a join's sampling is not wired here; the
         serving path, tt/spec_serving.py, takes per-request params).
 
@@ -384,11 +437,7 @@ class Qwen38FlashNextGenerator:
                 assert self.spec_sampled, "traced sampled verify steps: set spec_sampled before the warm-up"
         t0 = time.perf_counter()
         prefill_logits = self.prefill_forward(prompts)
-        first = prefill_logits.argmax(dim=-1)
-        if params is not None:  # the sampled users' first token, as a plain sampled request draws it
-            for i, (s, p) in enumerate(zip(self.slots, params)):
-                if not p.greedy:
-                    first[i] = self.sampler.from_logits(s, p, prefill_logits[i])[0]
+        first = self._first_tokens(prefill_logits, prompts, params)
         prefill_s = time.perf_counter() - t0
         assert (
             not mtp or self.last_prefill_path == "slots"

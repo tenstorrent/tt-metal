@@ -506,12 +506,17 @@ def test_mtp_verify_device_without_candidates_keeps_its_calls(monkeypatch):
     freed -> (idx, val, cidx, cval)."""
     log = []
     monkeypatch.setattr(model_module.ttnn, "deallocate", lambda t: log.append(("free", t)))
+
+    class Logits(str):  # compares as "L" in the log, with the device tensor's shape
+        shape = (1, 1, 8, 9)
+
     fake = SimpleNamespace(
         rows=2,
         mtp_chains={},
-        mtp=SimpleNamespace(logits=lambda h, shape, vpass, ids, residual_out: log.append(("logits",)) or "L"),
+        mtp=SimpleNamespace(logits=lambda h, shape, vpass, ids, residual_out: log.append(("logits",)) or Logits("L")),
         _greedy_device=lambda logits: log.append(("greedy", logits)) or ("idx", "val", "rm"),
         _verify_candidates_device=lambda logits, rm: log.append(("candidates", logits, rm)) or ("cidx", "cval"),
+        _verify_candidate_op=lambda users: None,  # the bf16 top-k chain: the greedy head runs
     )
     h = SimpleNamespace(shape=(1, 1, 8, 16))
     vpass = SimpleNamespace(n_tokens=2)
@@ -521,6 +526,13 @@ def test_mtp_verify_device_without_candidates_keeps_its_calls(monkeypatch):
     out = Qwen38FlashNextModel.mtp_verify_device(fake, h, vpass, "ids", candidates=True)
     assert out == ("idx", "val", "cidx", "cval")
     assert log == [("logits",), ("greedy", "L"), ("candidates", "L", "rm"), ("free", "L"), ("free", "rm")]
+    # With the candidate program the greedy pair is the program's: no greedy head, no ROW_MAJOR copy.
+    log.clear()
+    fake._verify_candidate_op = lambda users: (
+        lambda logits: log.append(("program", users)) or ("ci", "cv", "gi", "gv")
+    )
+    out = Qwen38FlashNextModel.mtp_verify_device(fake, h, vpass, "ids", candidates=True)
+    assert out == ("gi", "gv", "ci", "cv") and [e[0] for e in log] == ["logits", "program", "free"]
 
 
 def test_draft_candidates_read_once_in_the_verify_rows_layout():

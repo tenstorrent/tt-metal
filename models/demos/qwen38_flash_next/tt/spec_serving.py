@@ -33,6 +33,12 @@ point-mass drafts, the switch off, it does while the verify rows' candidates equ
 wrapper keeps a plain decode step only for what the sampled verify does not serve (logprobs, penalties, top-k beyond
 the candidates: qwen38_vllm.spec_plain_step_reason).
 
+Gumbel-coupled sampled steps (TEN-146, the model's spec_gumbel, on by default; tt/gumbel_coupling.py): with it a
+sampled slot's verify step is the greedy step with shared noise instead of the rejection sampling above: its picks and
+the MTP head's drafts are drawn on device (argmax of the filtered logits + Gumbel noise keyed by the request and the
+absolute token index), the greedy accept keeps its drafts, the device accept and the deferred chain run as for greedy
+steps, and its tokens equal plain sampled decode's with the same noise (exact; SampledDrafts draws nothing then).
+
 Positions: a verify step moves each slot to its start + kept inputs (verifier.commit), which is what vLLM computes from
 its speculative-token accounting (num_computed_tokens + 1 + drafts - rejected), so the wrapper's position check holds
 on the next step.

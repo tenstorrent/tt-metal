@@ -352,7 +352,7 @@ def test_capture_records_each_traces_bytes_and_the_warm_up_logs_them(monkeypatch
         _resolve_greedy_device=lambda idx, val, users: "resolved",
         mtp_verify_device=lambda h, vp, ids: ("midx", "mval"),
         accept_ops=lambda k: None,
-        accept_verify_device=lambda *args: [],
+        accept_verify_device=lambda *args, **kwargs: [],
         mtp_chain_device=lambda inputs, chain, feedback, device_positions: ("cidx", "cval", "cids"),
     )
     trace = SlotVerifyTrace.__new__(SlotVerifyTrace)

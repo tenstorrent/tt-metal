@@ -333,8 +333,15 @@ def sample_step(outputs, requests, sampler, on_device=False):
                 took(chip, PATH_CANDIDATES)
     if full:
         logits = outputs.logits()
+        # A device user the coverage check flags: the device draw's own rule on the full logits when the outputs have it
+        # (the token-keyed draw: the same token a covered draw would give, so a coupled speculative run stays equal).
+        redraw = getattr(outputs, "coupled_full_draw", None)
         for chip in full:
             req = requests[chip]
+            token = redraw(chip, logits[chip], req.params) if redraw is not None and chip in device else None
+            if token is not None:
+                tokens[chip] = token
+                continue
             tokens[chip], logprobs[chip] = sampler.from_logits(
                 req.slot, req.params, logits[chip], req.prompt_ids, req.output_ids
             )
