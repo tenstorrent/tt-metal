@@ -174,3 +174,55 @@ def page_records(k0, blocks, seq0=0, max_payload=8 << 20):
         out.append(rec(CFG_PAGE, 0, k0 + a, b.shape[0], rb, seq, b.tobytes()))
         seq += 1
     return out
+
+
+class PageAssembler:
+    """Streaming page blocks: P's export delivers each source's rows chunk by chunk with chunk edges that are NOT page aligned (the exact tail starts at a
+    32-aligned last_start); a page is complete when every source has all its rows. feed() rows in entry order per source, pop() complete pages, flush() the
+    last partial page (zero rows past the real entries, as D's freshly allocated page)."""
+
+    def __init__(self, first_token=0, page_tokens=PAGE_TOKENS, sources=SOURCES, ratios=RATIOS, row_bytes=HEAD):
+        assert first_token % page_tokens == 0, first_token
+        self.P, self.sources, self.ratios, self.rb = page_tokens, tuple(sources), tuple(ratios), row_bytes
+        self.k_next = first_token // page_tokens  # next page to emit
+        self.e_next = {s: first_token // r for s, r in zip(self.sources, self.ratios)}  # next entry expected per source
+        self.buf = {s: [] for s in self.sources}  # pending row arrays per source (entries [page k_next start, e_next))
+        self.rpp = rows_per_page(page_tokens, ratios)
+
+    def feed(self, src, entry0, rows):
+        rows = np.asarray(rows, dtype=np.uint8).reshape(-1, self.rb)
+        if entry0 != self.e_next[src]:
+            raise ValueError(f"source {src}: rows start at entry {entry0}, expected {self.e_next[src]} (rows must arrive in order, without gaps)")
+        if rows.shape[0]:
+            self.buf[src].append(rows)
+            self.e_next[src] += rows.shape[0]
+
+    def _pages_ready(self):
+        return min(self.e_next[s] * r // self.P for s, r in zip(self.sources, self.ratios)) - self.k_next
+
+    def _take(self, n_pages, final_entries=None):
+        out = np.zeros((n_pages, self.rpp, self.rb), dtype=np.uint8)
+        for s_pos, (s, r) in enumerate(zip(self.sources, self.ratios)):
+            per = self.P // r
+            have = np.concatenate(self.buf[s]) if self.buf[s] else np.zeros((0, self.rb), dtype=np.uint8)
+            take = min(n_pages * per, have.shape[0])
+            off = row_offset(s_pos, self.P, self.ratios)
+            blk = np.zeros((n_pages * per, self.rb), dtype=np.uint8)
+            blk[:take] = have[:take]
+            out[:, off : off + per] = blk.reshape(n_pages, per, self.rb)
+            rest = have[take:]
+            self.buf[s] = [rest] if rest.shape[0] else []
+        k0 = self.k_next
+        self.k_next += n_pages
+        return k0, out
+
+    def pop(self):
+        """-> (k0, blocks [n, rows_per_page, row_bytes]) of every complete page, or None"""
+        n = self._pages_ready()
+        return self._take(n) if n > 0 else None
+
+    def flush(self, n_tokens):
+        """the pages up to ceil(n_tokens / page_tokens), the last one partial (zeros past the real entries)"""
+        last = -(-n_tokens // self.P)
+        n = last - self.k_next
+        return self._take(n) if n > 0 else None

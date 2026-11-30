@@ -86,3 +86,30 @@ if __name__ == "__main__":
     test_pages_equal_d_addressing()
     test_keys_equal_d_slab()
     test_window_at_n()
+
+
+def test_page_assembler_streaming_equals_whole():
+    for n_tokens, first, cuts in ((13001, 0, (5120, 10240, 10432)), (20480, 512, (5632, 7104, 12224, 17344)), (300, 0, ())):
+        lat = _lat(n_tokens, first)
+        k0, whole = Z.page_blocks(lat, n_tokens, first)
+        A = Z.PageAssembler(first)
+        got = []
+        edges = [first] + [c for c in cuts if first < c < n_tokens] + [n_tokens]
+        for a, b in zip(edges[:-1], edges[1:]):  # chunk edges like the exact plan (32-aligned, not page aligned)
+            for s, r in zip(Z.SOURCES, Z.RATIOS):
+                e0, e1 = a // r - first // r, b // r - first // r
+                A.feed(s, a // r, lat[s][e0:e1])
+            p = A.pop()
+            if p is not None:
+                got.append(p)
+        p = A.flush(n_tokens)
+        if p is not None:
+            got.append(p)
+        assert got[0][0] == k0
+        blocks = np.concatenate([b for _, b in got])
+        assert np.array_equal(blocks, whole), (n_tokens, first)
+    print("page assembler: streamed chunks with unaligned edges == whole-request page blocks")
+
+
+if __name__ == "__main__":
+    test_page_assembler_streaming_equals_whole()
