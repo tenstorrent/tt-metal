@@ -24,7 +24,8 @@ the ttnn weight cache out of the model folder, which is shared.
 
 Uses the ttsim-private `qsr` build, staged next to a `soc_descriptor.yaml` that declares 3 GiB per DRAM channel (a copy
 of `tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml` with `dram_view_size` and `dram_bank_size` set to 3221225472),
-on the 2x1 grid the emulator has. About 40 to 60 minutes.
+on the 2x1 grid the emulator has. About 75 minutes (about 45 with `DEMO_SKIP_COMPILE_PREFILL=1`, which skips the
+compile-only prefill).
 
 ```bash
 source python_env/bin/activate
@@ -41,8 +42,8 @@ QSR_N_LAYERS=2 DEMO_NO_PROGRAM_CACHE=1 DEMO_MAX_TOKENS=3 DEMO_TIMEOUT_S=172800 \
 ## Quasar emulator
 
 Uses a copy of the `emu-quasar-2x3` build directory whose `soc_descriptor.yaml` declares two DRAM channels of 3 GiB
-(`/proj_sw/user_dev/fplavec/emu-quasar-2x3_2ch3g/`; see `gpt_oss_emulator_hang_investigation.md`). `NNG_SOCKET_ADDR` is the reservation's physical
-machine and its `P_USER_DBD_PORT`. The run takes about 6.5 hours once the farm starts it (about 5 hours with
+(`/proj_sw/user_dev/fplavec/emu-quasar-2x3_2ch3g/`; see `gpt_oss_emulator_hang_investigation.md`).
+`NNG_SOCKET_ADDR` is the reservation's physical machine and its `P_USER_DBD_PORT`. The run takes about 6.5 hours once the farm starts it (about 5 hours with
 `DEMO_SKIP_COMPILE_PREFILL=1`), plus the time in the farm queue; `DEMO_TIMEOUT_S` covers the queue wait as well,
 because the device open waits for the remote job. Check that no earlier job of yours is on the ZeBu dashboard and that
 port 5555 is free before launching.
@@ -60,3 +61,10 @@ QSR_N_LAYERS=2 DEMO_NO_PROGRAM_CACHE=1 DEMO_MAX_TOKENS=3 DEMO_TIMEOUT_S=259200 \
 
 If the run is stopped early or aborts, the ZeBu job keeps running until `EMULATOR_TIMEOUT`; only a kill from the ZeBu
 dashboard releases it.
+
+## Results of these exact commands (2026-11-25, branch at `aad28cb0683`)
+
+| Target | Result | Log |
+|---|---|---|
+| ttsim | **Passed**, `1 passed in 4542.33s (1:15:42)`: compile-only prefill 22:19 to 22:52 UTC, prefill 22:52 to 23:22 (first token), 3 decode tokens by 23:33 | `/localdev/fplavec/temp/gpt_oss_ops_runs/20261125_verify_ttsim/demo.log` |
+| Quasar emulator | **Passed**, `1 passed in 23994.21s (6:39:54)`: queued 22:27 UTC, connected 22:33, weights loaded by 01:21, compile-only prefill 01:21 to 03:08, prefill 03:08 to 04:41 (first token), 3 decode tokens by 05:07; the ZeBu job ended cleanly | `/localdev/fplavec/temp/gpt_oss_ops_runs/20261125_verify_emu/demo.log` |
