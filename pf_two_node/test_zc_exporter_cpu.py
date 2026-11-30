@@ -47,6 +47,8 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=12
     geom_d = DZ.default_geometry(users_per_row=users_per_row, cols=cols, ring_rows=ring_rows)
     geom_d["page_tokens"] = page_tokens
     A = DZ.ZcAssembler(n, ship_from, layers=range(40), geom=geom_d, s3=s3_on)
+    big = max(len(fr) - 32 for fr in frames)
+    assert big <= F.MAX_PAYLOAD, (big, F.MAX_PAYLOAD)  # (pf2X 11-30 B=16 stall: every record type must fit one frame at any N)
     for fr in frames:
         ftype, flags, rid, plen, crc = F.unpack_header(fr[:32])
         assert ftype == F.T_REC and rid == 77
@@ -81,6 +83,7 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=12
         assert np.array_equal(st.halo[L], TS.window_to_halo(rings[L], n).view(torch.int16).numpy().view(np.uint16)), L
         ids, data = TS.ring_writes(rings[L], n, n, ring_rows, 0, 0)
         assert np.array_equal(st.ring[L][ids.numpy()], Z.bf16_to_e4m3_np(data.view(torch.int16).numpy().view(np.uint16))), L
+    ex.max_payload_seen = big
     return ex, st
 
 
@@ -108,6 +111,27 @@ def test_tail_mode_state_at_cap():
         print(f"tail mode n_prompt={n_prompt} align={align} cap={cap} (cap % 128 = {cap % 128}): {ex.counts} -> D assembler (s3=False) complete, state == D conversion")
 
 
+def test_max_seq_shipped_from_0_every_frame_fits():
+    """pfrate 11-30 audit after the KEYCOL oversize stall: N = 1,044,480 (P_MAXSEQ) shipped from 0, chunk 5120, S3 on, B=16 and B=32 geometries: every frame (PAGE, KEYCOL,
+    HALO, RING, TAPS, HEADIN, PREVCS) <= frames.MAX_PAYLOAD, D's assembler complete, digests equal, state == D's conversion"""
+    n = 1044480
+    # two delivery shapes: chunk by chunk (a cold compute), and ONE read of the whole history (catch_up of a resumed / 'same' request: the shape that broke the B=16 arm;
+    # without the KEYCOL split it fails here: 438,784 tokens in one read -> a 14.0 MB KEYCOL record [M])
+    for upr, edges in ((4, ()), (8, tuple(range(5120, n, 5120)))):
+        ex, st = run(n, 0, edges, ring_rows=288, users_per_row=upr)
+        print(f"N={n} from 0, users_per_row {upr}, {'one catch-up read' if not edges else 'chunked'}: {ex.counts} frames={ex.total_frames} bytes={ex.total_bytes} largest payload {ex.max_payload_seen} <= {F.MAX_PAYLOAD}")
+
+
 if __name__ == "__main__":
     test_cold_and_delta()
     test_b32_geometry()
+
+
+def test_keycol_split_into_records_below_max_payload(monkeypatch):
+    """pf2X 11-30 (B=16 arm stall): a key column of a long state in ONE KEYCOL record (10.3 MB) broke frames.MAX_PAYLOAD (8 MiB) -> session break loop. The exporter
+    now splits each column's rows into records of <= MAX_KEYCOL_BYTES; D's assembler must still be complete, the digests equal and the state equal to D's conversion."""
+    monkeypatch.setattr(Z, "MAX_KEYCOL_BYTES", 64 << 10)  # (small, so a 13k state already needs several records per column)
+    for n, sf, edges in ((13001, 0, ()), (20001, 512, (5632,))):
+        ex, st = run(n, sf, edges, ring_rows=288, s3=False, users_per_row=4)
+        assert ex.counts["keyrows"] > 0
+        print(f"n={n} ship_from={sf}: frames={ex.total_frames} (KEYCOL split at 64 KiB) -> D assembler complete, digests equal, state == D conversion")

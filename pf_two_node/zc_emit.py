@@ -31,6 +31,7 @@ HEAD = 512
 KEY_DIM = 128
 WIN = 128
 CFG_PAGE, CFG_KEYCOL, CFG_HALO, CFG_RING = 5, 6, 7, 8
+MAX_KEYCOL_BYTES = 4 << 20  # (one KEYCOL record's body, well under frames.MAX_PAYLOAD)
 SUB = struct.Struct("<BBHIIIII")
 
 
@@ -360,10 +361,12 @@ class ZcExporter:
         if keys:
             kr = np.frombuffer(bytes(keys), dtype=np.uint8).reshape(-1, 192)
             keep = max(0, min(kr.shape[0], e_end - e0))
+            per = max(1, (MAX_KEYCOL_BYTES) // (2 * KEY_DIM))  # (pf2X 11-30: a column of a long state in ONE record exceeded frames.MAX_PAYLOAD (8 MiB) -> split by rows)
             for c, (row0, arr) in enumerate(key_columns(kr[:keep], self.cols, e0)):
-                if arr.shape[0]:
-                    self._frame(rec(CFG_KEYCOL, layer, row0, arr.shape[0], 2 * KEY_DIM, self.seq, arr.tobytes(), rsv=c))
-                    self.counts["keyrows"] += arr.shape[0]
+                for a in range(0, arr.shape[0], per):
+                    part = arr[a : a + per]
+                    self._frame(rec(CFG_KEYCOL, layer, row0 + a, part.shape[0], 2 * KEY_DIM, self.seq, part.tobytes(), rsv=c))
+                    self.counts["keyrows"] += part.shape[0]
 
     def _dump(self, layer, bf16_rows, fp8_rows):
         """P_ZC_DUMP=dir: the first P_ZC_DUMP_ROWS (default 2048) latent rows of each source of the FIRST zc request, bf16 input and fp8 output, for the byte compare
