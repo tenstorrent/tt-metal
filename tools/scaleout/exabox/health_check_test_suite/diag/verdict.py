@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from typing import TYPE_CHECKING, Callable, Collection, NamedTuple
+from typing import Callable, Collection, NamedTuple
 
 from .aer import END_AER, PCIE_AER_DIFF
 from .busbar import (
@@ -46,7 +46,7 @@ from .links import LINKS_PAIR, LINKS_SWEEP
 from .model import FAIL, SKIP, WARN
 from .resets import POST_RESET_STATE_STABLE, POST_TEST_RESET_OK, RECOUNT, RESET
 from .retest import RETEST_RESET_OK
-from .sensors import TRAY_POWER
+from .sensors import TRAY_POWER, TrayCause
 from .snapshot_checks import (
     ASIC_LOCATION_PER_UBB,
     ASIC_THERMAL_PRECHECK,
@@ -58,9 +58,6 @@ from .snapshot_checks import (
     PCIE_GEN,
     PCIE_LANE_WIDTH,
 )
-
-if TYPE_CHECKING:
-    from .sensors import TrayCause
 
 # Cause classes: one is printed before the repair of every lost chip or tray.
 CAUSES = ("POWER", "POWER-DOWNSTREAM", "PCIE/LINK", "CHIP/BOARD", "UNKNOWN")
@@ -339,18 +336,18 @@ def attribute_causes(report: dict, causes: dict[int, TrayCause]) -> None:
     checks = [c for p in report["phases"].values() for c in p["checks"]]
     power = [c for c in checks if c["name"] == TRAY_POWER]
     read = bool(power) and not any(c["status"] == SKIP or HSC_UNREAD in c["details"] for c in power)
-    found = {t: (tc.cause, tc.why) for t, tc in causes.items()}
+    found = dict(causes)
     for c in checks:
-        if c["status"] == FAIL and c.get("cause") == "POWER" and not _named(LOST + RESET_LOST, c["name"]):
+        if c["status"] == FAIL and c.get("cause") == "POWER":
             for t in _trays(c):
-                found.setdefault(t, ("POWER", c["details"]))
+                found.setdefault(t, TrayCause("POWER", c["details"], True, {}))
     for c in checks:
         if c["status"] not in (FAIL, WARN) or c.get("cause") or not _named(LOST + RESET_LOST, c["name"]):
             continue
         trays = sorted(set(_trays(c)) & set(found))
         if trays:
-            c["cause"] = found[trays[0]][0]
-            c["details"] = "; ".join(found[t][1] for t in trays) + " — " + c["details"]
+            c["cause"] = found[trays[0]].cause
+            c["details"] = "; ".join(found[t].why for t in trays) + " — " + c["details"]
         elif read and _trays(c):
             c["cause"] = "PCIE/LINK" if max(_trays(c).values()) >= CHIPS_PER_TRAY else "CHIP/BOARD"
 

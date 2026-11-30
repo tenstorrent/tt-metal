@@ -454,12 +454,13 @@ class TestCauses(unittest.TestCase):
         self.assertNotIn("glx_reset", lines[-1])
 
     def test_a_whole_tray_lost_beside_an_hsc_trip_folds_into_the_feed(self):
-        trip = check("tray_power", parts=TRAY2, details="HSC 0x40 OFF")
-        lost = check("pcie_enum_count", parts=TRAY2)  # no cause: the reads did not name one
-        lines = verdict_lines(report(phase("tray_power", trip), phase("snapshot", lost)))
+        trip = check("tray_power", cause="POWER", parts=TRAY2, details="HSC 0x40 OFF")
+        feed = {2: TrayCause("POWER", "UBB2 12 V: HSC 0x40 OFF", True, {})}
+        lost = check("pcie_enum_count", parts=TRAY2)
+        lines = self.causes(lost, power=trip, trip=feed)
         self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1, 2: "), lines[-1])
         far = check("pcie_enum_count", parts=self.TRAY3)
-        lines = verdict_lines(report(phase("tray_power", trip), phase("snapshot", far)))
+        lines = self.causes(far, power=trip, trip=feed)
         self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1: "), lines[-1])
         self.assertIn("; Fault 2: ", lines[-1])
         hsc = check("busbar_hsc_trip", parts=self.TRAY3, cause="POWER", details="HSC 0x40 OFF")
@@ -468,6 +469,14 @@ class TestCauses(unittest.TestCase):
         self.assertNotIn("  Cause: PCIE/LINK", lines)
         self.assertTrue(any(x.startswith("Fault 2: FAIL F04 ") for x in lines), lines)
         self.assertIn("busbar_chip_lost: HSC 0x40 OFF — bad", " ".join(lines))
+
+    def test_a_whole_tray_lost_with_its_power_good_low_folds_into_the_feed(self):
+        trip = check("tray_power", cause="POWER-DOWNSTREAM", parts=TRAY2, details="UBB2 VR power-good low")
+        feed = {2: TrayCause("POWER-DOWNSTREAM", "UBB2 VR power-good low", True, {})}
+        lines = self.causes(check("pcie_enum_count", parts=TRAY2 + self.TRAY3[:1]), power=trip, trip=feed)
+        self.assertIn("  Cause: POWER-DOWNSTREAM", lines)
+        self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1, 2: "), lines[-1])
+        self.assertIn("replace UBB2's board", lines[-1])
 
     def test_only_a_failed_power_check_lends_its_repair_to_a_chip_loss(self):
         warn = check("tray_power", WARN, "HSC 0x40 input low", parts=TRAY2)
