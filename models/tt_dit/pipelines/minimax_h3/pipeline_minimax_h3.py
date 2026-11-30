@@ -160,6 +160,7 @@ from .policy import (
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
+    REFINE_STEPS_ENV,
     RING_MATMUL_LOFI_IMAGE,
     RING_MATMUL_LOFI_TEXT,
     SOL_DEFAULT_ON_REF,
@@ -171,6 +172,7 @@ from .policy import (
     align_num_frames,
     decodable_canvases,
     get_num_frames,
+    refine_steps,
     sampler,
     served_canvases,
     served_envelope,
@@ -181,7 +183,7 @@ from .policy import (
     validate_request,
 )
 from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
-from .scheduler import MiniMaxH3Scheduler
+from .scheduler import MiniMaxH3Scheduler, refine_sigmas, shift_sigmas
 from .vsa_geometry import MiniMaxH3VSAGeometry, build_vsa_geometry, prefix_segments_from_layout, vsa_min_padded_len
 from .weights_minimax_h3 import resolve_weights_dir
 
@@ -227,6 +229,8 @@ def _requested_audio_t_factor(audio_t_factor: int | None, default: int = _DEFAUL
 
 _DYNAMIC_LENGTH_ENV = "MINIMAX_H3_DYNAMIC_LENGTH"
 _STEP_CACHE_ENV = "MINIMAX_H3_STEP_CACHE"
+#: A refine pass draws its fresh noise at the request's seed plus this, clear of the first pass's draws.
+_REFINE_SEED_OFFSET = 1000
 
 
 def _step_cache_threshold(default: str = "") -> float:
@@ -2548,6 +2552,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             # Warmup's forced runs shrink num_frames below the served range to fit the smaller rungs.
             num_frames=num_frames if self._force_bucket is None and self._force_pad_to is None else None,
         )
+        self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
 
         if references is not None:
             return self._call_ref2va(
@@ -2681,6 +2686,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 num_inference_steps, num_latent_frames, keyframe_anchors=keyframe_anchors
             ),
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
+            seed=seed,
         )
 
     @torch.no_grad()
@@ -2843,6 +2849,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             on_video_frames=on_video_frames,
             on_audio=on_audio,
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
+            seed=seed,
         )
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
@@ -2872,6 +2879,27 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
         """Per-step model state a subclass swaps in ahead of forward `step`; nothing by default."""
 
+    def _refine_schedulers(self) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler] | None:
+        """The video and audio schedules of the refine pass `MINIMAX_H3_REFINE_STEPS` asks for, None without one.
+        The audio grid is the video one with the video shift taken out and the audio shift put in, as ComfyUI's
+        MiniMaxH3SigmaShift pairs them. Raises for what the pass has no form for: PDD heads, step endpoints, and a
+        step cache `MINIMAX_H3_STEP_CACHE` forces, which its forwards would run under."""
+        steps = refine_steps(os.environ)
+        if steps == 0:
+            return None
+        scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
+        audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
+        sigmas = refine_sigmas(steps)
+        scheduler.set_timesteps(sigmas=sigmas)
+        audio_scheduler.set_timesteps(sigmas=shift_sigmas(sigmas, self.audio_shift / self.video_shift))
+        if self._pdd is not None or self._step_endpoints(scheduler, audio_scheduler) is not None:
+            raise ValueError(f"{REFINE_STEPS_ENV}: no refine pass for a file with PDD heads or step endpoints")
+        if _step_cache_threshold() != 0.0:
+            raise ValueError(
+                f"{REFINE_STEPS_ENV}: the refine pass runs without the step cache: unset {_STEP_CACHE_ENV}"
+            )
+        return scheduler, audio_scheduler
+
     def _denoise_and_decode(
         self,
         *,
@@ -2894,12 +2922,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         step_cache_default: str = "",
         keyframe_anchors: Sequence[str] = (),
         sampler_noise: torch.Generator | None = None,
+        seed: int = 0,
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
         Only `ref2va` passes `condition_spec` and `reference_kinds`, and only an image job its `keyframe_anchors`.
         `sampler_noise` is the request's generator for the noise an LCM step draws (ComfyUI seeds its own with
-        the seed plus one), apart from the one the starting latents came off.
+        the seed plus one), apart from the one the starting latents came off. `seed` is the request's, for the
+        noise of a refine pass (`MINIMAX_H3_REFINE_STEPS`).
         """
         transformer = self._prepare_transformer()
         if self.dynamic_length and self.resident_kv_gather_pair:
@@ -2911,6 +2941,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             vsa_grid = (num_latent_frames // p_t, latent_height // p_h, latent_width // p_w)
         with self._track_cache_misses(on_event, "denoising"):
             whole_schedule = scheduler
+            refine = self._refine_schedulers()
+            if refine is not None and self._warming:
+                refine = None  # warm-up runs no refine pass: its forwards are a job's dense ones
             video_rows, audio_rows, scheduler, audio_scheduler = self._denoise_lowres(
                 transformer,
                 layout,
@@ -2945,7 +2978,28 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 after_lowres=scheduler is not whole_schedule,
                 sampler_noise=sampler_noise,
                 vsa_grid=vsa_grid,
+                keep_prompt=refine is not None,
             )
+            if refine is not None:
+                video_rows = self._denoise_refine(
+                    transformer,
+                    layout,
+                    prompt_embeds,
+                    video_rows,
+                    audio_rows,
+                    *refine,
+                    seed,
+                    num_latent_frames,
+                    latent_height,
+                    latent_width,
+                    num_audio_latents,
+                    condition_spec=condition_spec,
+                    reference_kinds=reference_kinds,
+                    keyframe_anchors=keyframe_anchors,
+                    on_event=on_event,
+                    vsa_grid=vsa_grid,
+                )
+                ttnn.deallocate(prompt_embeds)
 
         def decode_audio() -> torch.Tensor:
             with self._track_cache_misses(on_event, "audio"):
@@ -3880,6 +3934,61 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if named == weights and frames in served
         ]
 
+    def _denoise_refine(
+        self,
+        transformer: MiniMaxH3Transformer3DModel,
+        layout: MiniMaxH3PackedSequence,
+        prompt_embeds: ttnn.Tensor,
+        video_rows: torch.Tensor,
+        audio_rows: torch.Tensor,
+        scheduler: MiniMaxH3Scheduler,
+        audio_scheduler: MiniMaxH3Scheduler,
+        seed: int,
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        num_audio_latents: int,
+        **job,
+    ) -> torch.Tensor:
+        """The refine pass of `MINIMAX_H3_REFINE_STEPS` on its two schedules: the target rows go back to the grid's
+        first sigma under fresh noise and are denoised from there, at this size. Returns the video rows. The sound
+        stays the first pass's: the pass steps a copy of the audio rows. `job` is what `_denoise` takes of the job.
+        """
+        refine_seed = (seed + _REFINE_SEED_OFFSET) % 2**64
+        _, video_noise, audio_noise = draw_request_latents(
+            torch.Generator().manual_seed(refine_seed),
+            condition_latent_shapes=(),
+            latent_channels=self.vae_config.latent_channels,
+            num_latent_frames=num_latent_frames,
+            latent_height=latent_height,
+            latent_width=latent_width,
+            num_audio_latents=num_audio_latents,
+            audio_latent_channels=self.audio_config["latent_channels"],
+            patch_size=self.patch_size,
+        )
+        audio_rows = audio_rows.clone()
+        for rows, first, schedule, noise in (
+            (video_rows, layout.num_condition_video_rows, scheduler, video_noise),
+            (audio_rows, layout.num_condition_audio_rows, audio_scheduler, audio_noise),
+        ):
+            rows[first:] = schedule.scale_noise(rows[first:], schedule.timesteps[0], noise)
+        self._log(f"refine pass: {scheduler.num_inference_steps} forwards from sigma {scheduler.sigmas[0]:.3f}")
+        video_rows, _ = self._denoise(
+            transformer,
+            layout,
+            prompt_embeds,
+            video_rows,
+            audio_rows,
+            scheduler,
+            audio_scheduler,
+            # for what it gives a stage: every forward dense, no step cache default, the prompt left in place
+            first_stage=True,
+            num_latent_frames=num_latent_frames,
+            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(refine_seed),
+            **job,
+        )
+        return video_rows
+
     def _denoise_lowres(
         self,
         transformer: MiniMaxH3Transformer3DModel,
@@ -4046,6 +4155,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         after_lowres: bool = False,
         sampler_noise: torch.Generator | None = None,
         vsa_grid: tuple[int, int, int] | None = None,
+        keep_prompt: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -4259,8 +4369,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # The refiner has consumed the prompt (its rows now live in the source table); nothing reads
         # `prompt_embeds` after this point, but as a caller's local it would stay pinned in the middle of
         # the heap through the whole denoise and decode, where the DiT's pairs and activations need to fit.
-        # A low-res first stage leaves it for the full-resolution stage to consume.
-        if not first_stage:
+        # A low-res first stage leaves it for the full-resolution stage to consume, and so does a stage a refine
+        # pass follows (`keep_prompt`).
+        if not (first_stage or keep_prompt):
             ttnn.deallocate(prompt_device)
         dram_probe.report(f"after prepare_static_sources, rung {rung}")
 

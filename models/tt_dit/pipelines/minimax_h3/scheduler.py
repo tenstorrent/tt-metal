@@ -34,6 +34,24 @@ def shift_sigmas(sigmas: torch.Tensor, shift: float) -> torch.Tensor:
     return shift * sigmas / (1 + (shift - 1) * sigmas)
 
 
+def refine_sigmas(steps: int) -> torch.Tensor:
+    """The video sigmas of a refine pass of ``steps`` forwards, terminal 0 included: ComfyUI's
+    ``BasicScheduler("linear_quadratic", steps, denoise=0.3)``, the grid of the 10Eros-Max card's second pass.
+    That is the last ``steps`` sigmas of the schedule over ``int(steps / 0.3)`` steps, all on its quadratic half;
+    3 steps give 0.813, 0.618, 0.347.
+    """
+    denoise, threshold_noise = 0.3, 0.025
+    total = int(steps / denoise)
+    linear = total // 2
+    quadratic = total - linear
+    gap = linear - threshold_noise * total
+    a = gap / (linear * quadratic**2)
+    b = threshold_noise / linear - 2 * gap / quadratic**2
+    c = a * linear**2
+    sigmas = [1.0 - (a * i**2 + b * i + c) for i in range(total - steps, total)]
+    return torch.tensor([*sigmas, 0.0], dtype=torch.float64)
+
+
 class MiniMaxH3Scheduler:
     """Rectified-flow Euler scheduler (``eta = 0``) with an exponential sigma shift."""
 
