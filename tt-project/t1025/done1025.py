@@ -113,10 +113,18 @@ def result(run_dir):
     parts = {k: "\n".join(v).strip() for k, v in parts.items()}
     out = [f"{LOOK[k][0]}, {SHORT[d]}: {x['verdict']} (gap {x['gap']:+.4f}, dense's seed spread {x['seed_sd']:.4f})"
            for k in LOOK for d, x in c[k]["vbench"].items() if x["verdict"] != "within spread"]
-    parts["after_numbers"] = parts["after_numbers"].replace("{vbench}", "Outside the spread: " + "; ".join(out) + "." if out else
-                                                            "Every gap of every cell is within it: no cell is lower on any of the three scores.")
-    if not any(c[k]["vbench"]["imaging_quality"]["verdict"] == "lower" for k in LOOK if LOOK[k][3].startswith("fail")):
-        parts["after_numbers"] = parts["after_numbers"].replace("three scores.", "three scores. So VBench does not see the softer print the readers marked in the three failing cells.")
+    failing = [k for k in LOOK if LOOK[k][3].startswith("fail")]
+    img = {k: c[k]["vbench"]["imaging_quality"]["verdict"] for k in LOOK}
+    vb = "Every gap of every cell is within it: no cell is lower on any of the three scores."
+    if out:
+        vb = "Outside the spread: " + "; ".join(out) + "." + ("" if any(" lower " in o for o in out) else " No cell is lower on any of the three scores.")
+    if not any(img[k] == "lower" for k in failing):
+        vb += " So VBench does not see the softer print the readers marked in the three failing cells."
+    up = [LOOK[k][0].lower() for k in failing if img[k] == "higher"]
+    if up:
+        vb += (f" On {' and '.join(up)} its imaging score even rates Sol above dense, against both readers. The cell still fails:"
+               " the rule written first fails a cell on smeared-label pairs whatever VBench says, and it was not changed.")
+    parts["after_numbers"] = parts["after_numbers"].replace("{vbench}", vb)
     msg = "\n".join([parts["head"], "", *t1, "", parts["after_look"], "", parts["landed"], "", "**Numbers beside the look, Sol against dense**", "", *t2, "", parts["after_numbers"], "",
                      "**First pass, Sol against dense of the same seed (never a verdict)**", *first, "", parts["after_first"], "",
                      "**Where the time goes** (4 timed clips an arm; steps + stages + residue = the clip)", *rec, "", parts["tail"]])

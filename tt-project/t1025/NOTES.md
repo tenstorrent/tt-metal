@@ -122,3 +122,23 @@ Correction to the heading above: that section was written at 19:48 PST, not 19:5
   `first1025.py table`) builds result.json from post/cells.json, handoff1025.md (the texts) and handoff1025.json.
 - Left at this line: VBench of t2va-mystic-i2v-10s-8 and t2va-mystic-i2v-6s-8 (both fail by the look; streams
   vb1025-1..4 are scoring them, expected about 20:20 PST); then the obligation receipts (o225, o93) and result.json.
+
+## Run 3723 (appended 20:25 PST 11-29): after the host reboot, the task is finished
+
+- The host rebooted at about 20:08 PST 11-29 and cut run 3715 while the last 10 clips were being scored. Nothing of the
+  deliverable was lost: ltx-rt is still at 983cab267a14 (`git ls-remote`, 20:18 PST), the landing's evidence is in
+  tt-project/state/runs/3715/ (hostsuite.log, checks.out, base-check-1..3.txt, ponytail.json), no device job was open.
+- Scoring streams vb1025-1..4 restarted 20:14 PST in run 3723; all four ended rc 0 by 20:23 PST; all 40 clips have a
+  `^VB ` line.
+- t2va-mystic-i2v-10s-8, VBench on 8 of 8 clips: subject 0.8504 / 0.8516, background 0.9096 / 0.9123, imaging
+  0.7325 / 0.7341: all within spread. The cell fails by the look (4/0, 4/0).
+- t2va-mystic-i2v-6s-8, VBench on 8 of 8 clips: subject 0.8775 / 0.8777 and background 0.9238 / 0.9218 within spread;
+  imaging 0.7277 / 0.7345, gap +0.0067 against dense's seed sd 0.0066 (gap se 0.0024): HIGHER for Sol. The cell still
+  fails by the rule written first (label pairs, 3/0 and 3/1): the rule has no clause by which a higher VBench score
+  lifts a look failure, and it was not rewritten. The hand-off says so, and the 20-seed follow-up names this cell first.
+- So VBench is lower in no cell and sees none of the three look failures.
+- done1025.py words that line from the data (a higher score in a failing cell gets its own sentence); handoff1025.md
+  names tt-project/state/runs/3715/ for the base-check files and the third sulphur note; `done1025.py result
+  tt-project/state/runs/3723` wrote the hand-off (status done). No further sulphur note: the two cells were reported
+  as failing and are dense already.
+- Nothing is left open in this task. Follow-ups are in the hand-off (three can looks).

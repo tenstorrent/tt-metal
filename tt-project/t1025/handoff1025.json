@@ -21,11 +21,11 @@
   "landed_pst": "19:49 PST 2026-11-29"
  },
  "tried": [
-  {"title": "Start frame, 10 s, 8 steps: Sol against dense on the can", "outcome": "rejected", "result": "both readers 4 of 4 pairs against Sol; now dense (84177bc268e); +2.6 s a clip"},
-  {"title": "Start frame, 6 s, 8 steps: Sol against dense on the can", "outcome": "rejected", "result": "readers 3/0 and 3/1 against Sol, label pairs; now dense (e228d1598d4); +1.1 s a clip"},
+  {"title": "Start frame, 10 s, 8 steps: Sol against dense on the can", "outcome": "rejected", "result": "both readers 4 of 4 pairs against Sol; VBench within spread; now dense (84177bc268e); +2.6 s a clip"},
+  {"title": "Start frame, 6 s, 8 steps: Sol against dense on the can", "outcome": "rejected", "result": "readers 3/0 and 3/1 against Sol, label pairs; VBench imaging higher for Sol (+0.0067, dense's seed spread 0.0066), the look rule stands; now dense (e228d1598d4); +1.1 s a clip"},
   {"title": "Text, 10 s, 8 steps: Sol against dense on the can", "outcome": "kept", "result": "readers 1/0 and 1/1; VBench within spread; Sol stays, 13.37 s against 16.05 s dense"},
-  {"title": "Start frame, 10 s, 4 steps: Sol against dense on the can", "outcome": "kept", "result": "both readers 2/1, passes by one pair; Sol stays, 8.70 s against 9.15 s dense"},
-  {"title": "Text, 10 s, 4 steps: Sol against dense on the can", "outcome": "rejected", "result": "readers 2/0 and 3/0 against Sol, label pairs; Sol now up to 6 s only (983cab267a1); +0.6 s a clip at 10 s"}
+  {"title": "Start frame, 10 s, 4 steps: Sol against dense on the can", "outcome": "kept", "result": "both readers 2/1, passes by one pair; VBench within spread; Sol stays, 8.70 s against 9.15 s dense"},
+  {"title": "Text, 10 s, 4 steps: Sol against dense on the can", "outcome": "rejected", "result": "readers 2/0 and 3/0 against Sol, label pairs; VBench within spread; Sol now up to 6 s only (983cab267a1); +0.6 s a clip at 10 s"}
  ],
  "context_gaps": [
   "The spec did not say whether a cell that fails at 10 s, with no look at 6 s, stops at 6 s or goes dense at every length. I stopped text jobs at 4 steps at 6 s (as the ref2va entries do) and name 6 s as not checked.",
