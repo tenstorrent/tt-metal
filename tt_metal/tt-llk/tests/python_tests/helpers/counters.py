@@ -410,7 +410,7 @@ def parse_noc_groups(text: str, arch=None) -> int:
     name = _arch_name(arch)
     if name == "quasar":
         raise ValueError(
-            "--perf-noc-counters: the Quasar harness has no BRISC and no TRISC is known to read the tile's NoC registers"
+            "--perf-noc-counters: on Quasar the tile's NoC registers are read from a data-movement core, which the harness does not start"
         )
     groups = _llk_headers.NOC_GROUPS
     try:
@@ -458,7 +458,7 @@ def parse_router_option(text: str, arch=None) -> int:
     name = _arch_name(arch)
     if name == "quasar":
         raise ValueError(
-            "--perf-router-counters: the Quasar harness has no BRISC and no TRISC is known to read the tile's NoC registers"
+            "--perf-router-counters: on Quasar the tile's NoC registers are read from a data-movement core, which the harness does not start"
         )
     consts = _llk_headers.router_constants()
     table = _llk_headers.router_counter_table(name)

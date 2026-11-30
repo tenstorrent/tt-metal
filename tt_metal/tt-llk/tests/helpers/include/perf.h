@@ -27,8 +27,9 @@ constexpr std::uint32_t PERF_OUTPUT     = PERF_INPUT_C + PERF_RING_TILES * 4096;
 
 // Perf-counter shared config + per-zone data. Must stay below the profiler boundary at
 // 0x16AFF0 (asserted in counters.h) and must not overlap the stimuli buffers above; both builds use it.
-// The Tensix banks need at most 110 slots (Wormhole), so 128 leave room; the RISC-V monitor keeps one block per thread
-// in each zone and the tile counters one block per launch (counters.h lays them out).
+// The Tensix banks need at most 110 slots (Wormhole), so 128 leave room. The RISC-V monitor keeps one block per thread in
+// each zone, four threads for Quasar's four TRISCs (three on the others) of eight words (seven used, one spare); the tile
+// counters keep one block per launch (counters.h lays them out).
 #define PERF_COUNTERS_BASE_ADDR          0x169000
 #define PERF_COUNTERS_CONFIG_WORDS       128
 #define PERF_COUNTERS_DATA_WORDS         128
