@@ -1,0 +1,16 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+index cdaa581642d..4a8a9c05893 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+@@ -115,7 +115,10 @@ using namespace factory_detail;
+ std::vector<std::pair<std::string, uint32_t>> flat_schedule_options(
+     const FlatRoutedExpertConfig& cfg, const FlatRoutedExpertPlan& p) {
+     // pinning (expert_schedule.hpp): only a dominant expert, at least this many times the others' mean sub-blocks
+-    constexpr uint32_t kPinMinRatio = 8;
++    uint32_t kPinMinRatio = 8;
++    if (const char* e = std::getenv("FLAT_PIN_RATIO"); e != nullptr && e[0] != 0) {  // EXPERIMENT
++        kPinMinRatio = static_cast<uint32_t>(std::atoi(e));
++    }
+     return {
+         {"max_experts", flat_max_experts(p)},
+         {"rows_per_sub_block", p.row_tiles_per_sub_block * 32},

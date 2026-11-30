@@ -310,3 +310,38 @@ CAVEATS - read before counting this as a win:
 - The persistent arena must not be touched between the two launches (nothing checks it; the MoE head also uses the arena).
   A normal launch allocates its own arena and does not fit next to a persistent one (L1): free it (`op.close()`) first.
 - Only the weights are preloaded (x not): the doc's emulation says x adds 1-2.5% on top, and alone gains nothing.
+
+## 2026-11-30 - zipf routing: how close to its bound, and the hot expert's time slicing (pinning)
+
+Context (user): real routing is zipf-like with 1-2 hot experts a chip, not one expert with every token, and those hot
+experts are time-sliced (pinned); the stall regime is the rare all-average one. So zipf is the target, not the 'hot' case.
+
+Bounds from the actual per-expert counts of the zipf cases (DRAM = active experts x 21.2 MB / 512 GB/s; math = row
+tiles x 4.55 us, the ideal LoFi rate; best bound = the larger):
+
+| case | experts | rows max / min | row tiles | DRAM bound | math bound | measured | bound / measured |
+|---|---|---|---|---|---|---|---|
+| glm53-4x4-10240-zipf | 16 | 1906 / 68 | 170 | 664 | 774 | 1261 | 61% |
+| glm53-8x4-10240-zipf | 8 | 1072 / 88 | 81 | 332 | 369 | 615 | 60% |
+| glm53-8x4-5120-zipf | 8 | 530 / 44 | 43 | 332 | 196 | 482 | 69% |
+
+Same total tokens as the uniform case, but 4x4-10240 zipf takes 1261 us against 1063 (+19%), and its bound is only 774.
+Counts of that case (rows): 1906 830 510 361 276 222 184 157 136 120 107 97 88 80 74 68.
+
+Pinning (`expert_schedule.hpp::pin_hot_expert`): the hot expert is cut into chunks with the cold experts (<= 2
+sub-blocks) between them, ONLY if its sub-blocks >= `kPinMinRatio` (8, in the program factory) x the mean of the others'.
+For these zipf cases the ratio is 7.0 (4x4-10240: 15 sub-blocks vs a mean of 2.1), 4.5 and 3.5, so NONE of them is
+pinned: the hot expert computes as one load while the DRAM stream idles.
+
+Sweep of the ratio (`FLAT_PIN_RATIO`, `x_pin_ratio_override.patch`, host env; op us, default 8 / 4 / 3 / 2 / 1):
+glm53-4x4-10240-zipf 1261.7 / 1181.0 / 1183.8 / 1178.5 / 1188.4 (-6.4% at 4, -6.6% at 2);
+glm53-8x4-10240-zipf 617.1 / 611.5 / 611.6 / 611.4 / 612.1; glm53-8x4-5120-zipf 479.9 / 481.3 / 478.2 / 476.9 / 477.5;
+k3-8x4-5120-zipf 1291.7 / 1289.1 / 1288.4 / 1287.6 / 1288.9;
+dsv41_flash-8x4-5120-zipf 602.1 / 628.2 / 628.4 / 627.3 / 628.1 (+4.3% WORSE at any lower ratio);
+uniform (glm53 4x4-10240, 8x4-5120) and hot (glm53, k3, dsv41_flash) cases within ~1%.
+
+So a lower ratio gains 6.6% on the one 16-expert zipf case and loses 4.3% on dsv41_flash zipf. Pinned slices re-read the hot
+expert's down weights per chunk unless `down_weights_per_load`; that is the likely cost, not checked. The threshold wants
+a rule that weighs the re-reads against the overlap (or per-model values), and REAL routing counts to tune on - zipf 1.2
+is my test's distribution, not the production routing; if real routing is skewed enough to pin, nothing changes.
+Not committed as a change; reverted.
