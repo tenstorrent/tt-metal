@@ -56,6 +56,7 @@ inline void WAIT(uint32_t cb, uint32_t n) { CircularBuffer(cb).wait_front(n); }
 // that puts the prep program over the 70,656 B kernel-config buffer. The Ct == 2 build passes the tile count
 // through this identity-asm so the compiler treats it as a runtime value and compiles each loop body once
 // (the Ct == 1 build keeps the constant: its loops are single iterations anyway).
+// See tenstorrent/tt-metal#67152.
 template <uint32_t Ct>
 inline uint32_t tiles_dim(uint32_t v) {
     if constexpr (Ct > 1) {
@@ -914,6 +915,7 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
             // put the Ct==2 prep program over the kernel-config buffer (70752 > 70656 B on QB2), and the
             // LLK's inline asm forbids the out-of-line (noinline / -Os) alternatives. Same ops, same
             // order, same pack boundaries -> bit-exact with the unrolled form.
+            // See tenstorrent/tt-metal#67152.
             {
                 const uint32_t neg_tile[2] = {0, 3};
                 const uint32_t inv_out[2] = {cb.supd, cb.stmp};

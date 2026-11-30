@@ -34,6 +34,7 @@ struct SoftmaxDeviceOperation {
     // NOTE: the shared w_large compute kernel must be built at -O3 in the fp32 path (the factory sets the
     // compute KernelSpec opt_level to O3, matching legacy). At -O2 the LLK addrmod SETC16 asm immediate
     // fails to fold ("impossible constraint in 'asm'"); at O3 no source workaround is needed.
+    // See tenstorrent/tt-metal#67145.
     struct SoftmaxProgramFactoryGeneralWLarge {
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);

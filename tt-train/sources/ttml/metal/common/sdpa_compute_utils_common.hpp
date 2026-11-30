@@ -82,6 +82,7 @@ inline void sdpa_calculate_exponential_first_column() {
 #ifdef ARCH_WORMHOLE
 // Wormhole scaled exp workaround: pre-multiply by the scaler in sfpi inline,
 // then call the sfpi accurate exp path directly, avoiding the TTI variant.
+// See tenstorrent/tt-metal#67164.
 namespace _sdpa_detail {
 template <int ITERATIONS, bool is_fp32_dest_acc_en, uint32_t DST_STRIDE = 1>
 inline void sfpi_exp() {
