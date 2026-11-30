@@ -166,9 +166,13 @@ public:
         size_t num_buffers = 0;
         DeviceAddr total_bytes = 0;
         DeviceAddr lockstep_bytes_per_bank = 0;
-        std::unordered_map<CoreCoord, DeviceAddr> per_core_bytes;
+        // Largest per-core sum on any one chip's allocator.
+        DeviceAddr largest_per_core_bytes = 0;
     };
-    using MemoryUsageAccumulator = std::map<std::pair<uint32_t, BufferType>, MemoryUsageEntry>;
+    struct MemoryUsageAccumulator {
+        std::map<std::pair<uint32_t, BufferType>, MemoryUsageEntry> entries;
+        std::unordered_set<size_t> counted_buffer_ids;
+    };
     void accumulate_memory_usage_by_owner(MemoryUsageAccumulator& usage) const;
 
     // Device-global L1 arena for allocations that outlive individual programs.

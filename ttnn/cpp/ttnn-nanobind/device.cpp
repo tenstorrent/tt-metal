@@ -214,7 +214,9 @@ void py_device_module_types(nb::module_& m_device) {
 
     using tt::tt_metal::experimental::MemoryUsageByOwner;
     nb::class_<MemoryUsageByOwner>(
-        m_device, "MemoryUsageByOwner", "Live device buffers of one owner and buffer type (see ttnn.memory_owner).")
+        m_device,
+        "MemoryUsageByOwner",
+        "Live device buffers of one owner and buffer type (see ttnn.experimental_memory_owner).")
         .def_ro("owner", &MemoryUsageByOwner::owner, "Owner name; empty for buffers allocated with no owner set")
         .def_ro("buffer_type", &MemoryUsageByOwner::buffer_type)
         .def_ro("num_buffers", &MemoryUsageByOwner::num_buffers)
@@ -625,14 +627,15 @@ void device_module(nb::module_& m_device) {
 
     m_device.def(
         "push_memory_owner",
-        [](const std::string& owner) { tt::tt_metal::experimental::push_memory_owner(owner); },
+        [](const std::string& owner) { return tt::tt_metal::experimental::push_memory_owner(owner); },
         nb::arg("owner"),
-        "Attribute device buffers allocated on this thread to ``owner`` until the matching pop. Prefer "
-        "ttnn.memory_owner.");
+        "Attribute device buffers allocated on this thread to ``owner`` until the scope closes; returns the scope id "
+        "for pop_memory_owner. Prefer ttnn.experimental_memory_owner.");
     m_device.def(
         "pop_memory_owner",
-        []() { tt::tt_metal::experimental::pop_memory_owner(); },
-        "Restore the memory owner that was set before the matching push.");
+        [](uint64_t scope_id) { tt::tt_metal::experimental::pop_memory_owner(scope_id); },
+        nb::arg("scope_id"),
+        "Close the scope, restoring the owner set when it opened. Raises if scopes on this thread interleaved.");
     m_device.def(
         "current_memory_owner",
         []() { return tt::tt_metal::experimental::current_memory_owner(); },

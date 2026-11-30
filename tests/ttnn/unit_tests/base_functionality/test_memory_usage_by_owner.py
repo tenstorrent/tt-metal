@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import threading
 
 import ttnn
@@ -14,7 +15,7 @@ def _allocate(device, memory_config):
 
 
 def _usage(device, owner, buffer_type):
-    for entry in ttnn.get_memory_usage_by_owner(device):
+    for entry in ttnn.experimental_get_memory_usage_by_owner(device):
         if entry.owner == owner and entry.buffer_type == buffer_type:
             return entry
     return None
@@ -26,15 +27,15 @@ def test_memory_usage_is_attributed_to_the_innermost_owner(device):
     ttnn.neg(l1_input)
     unowned_before = _usage(device, "", ttnn.BufferType.L1)
 
-    with ttnn.memory_owner("model_a"):
+    with ttnn.experimental_memory_owner("model_a"):
         a_l1 = _allocate(device, ttnn.L1_MEMORY_CONFIG)
         a_dram = _allocate(device, ttnn.DRAM_MEMORY_CONFIG)
-        with ttnn.memory_owner("model_b"):
+        with ttnn.experimental_memory_owner("model_b"):
             b_l1 = [_allocate(device, ttnn.L1_MEMORY_CONFIG) for _ in range(3)]
         # Outputs of ops run inside the scope belong to the owner as well.
         a_out = ttnn.neg(l1_input)
-        assert ttnn.current_memory_owner() == "model_a"
-    assert ttnn.current_memory_owner() == ""
+        assert ttnn.experimental_current_memory_owner() == "model_a"
+    assert ttnn.experimental_current_memory_owner() == ""
     unowned = _allocate(device, ttnn.L1_MEMORY_CONFIG)
 
     # A one-page interleaved buffer reserves one page in every bank.
@@ -67,13 +68,13 @@ def test_memory_owner_is_per_thread(device):
 
     def allocate_without_owner():
         ready.wait()
-        results["owner"] = ttnn.current_memory_owner()
+        results["owner"] = ttnn.experimental_current_memory_owner()
         results["tensor"] = _allocate(device, ttnn.L1_MEMORY_CONFIG)
         release.set()
 
     worker = threading.Thread(target=allocate_without_owner)
     worker.start()
-    with ttnn.memory_owner("model_a"):
+    with ttnn.experimental_memory_owner("model_a"):
         ready.set()
         release.wait()
     worker.join()
@@ -81,3 +82,69 @@ def test_memory_owner_is_per_thread(device):
     assert results["owner"] == ""
     assert _usage(device, "model_a", ttnn.BufferType.L1) is None
     results["tensor"].deallocate()
+
+
+def test_memory_owner_scopes_that_interleave_raise():
+    """Two asyncio tasks on one thread that await inside their scopes interleave them: both exits raise."""
+    seen_by_a = []
+
+    async def task_a(a_entered, b_entered, a_done):
+        try:
+            with ttnn.experimental_memory_owner("model_a"):
+                a_entered.set()
+                await b_entered.wait()
+                # model_b's scope opened after this one, so the thread's owner is now model_b.
+                seen_by_a.append(ttnn.experimental_current_memory_owner())
+        except RuntimeError as error:
+            return str(error)
+        finally:
+            a_done.set()
+        return None
+
+    async def task_b(a_entered, b_entered, a_done):
+        await a_entered.wait()
+        try:
+            with ttnn.experimental_memory_owner("model_b"):
+                b_entered.set()
+                await a_done.wait()
+        except RuntimeError as error:
+            return str(error)
+        return None
+
+    async def main():
+        events = (asyncio.Event(), asyncio.Event(), asyncio.Event())
+        return await asyncio.gather(task_a(*events), task_b(*events))
+
+    a_error, b_error = asyncio.run(main())
+    assert seen_by_a == ["model_b"]
+    # model_a's exit finds model_b's scope still open: it closes both and says so.
+    assert a_error and "(owner 'model_b') was still open" in a_error
+    # model_b's exit then finds its scope already closed.
+    assert b_error and "is not open on this thread" in b_error
+    assert ttnn.experimental_current_memory_owner() == ""
+
+    # Scopes that close in order still work afterwards.
+    with ttnn.experimental_memory_owner("model_a"):
+        with ttnn.experimental_memory_owner("model_b"):
+            assert ttnn.experimental_current_memory_owner() == "model_b"
+        assert ttnn.experimental_current_memory_owner() == "model_a"
+    assert ttnn.experimental_current_memory_owner() == ""
+
+
+def test_memory_owner_scope_from_another_thread_raises():
+    scope_id = ttnn._ttnn.device.push_memory_owner("model_a")
+    errors = []
+
+    def pop_elsewhere():
+        try:
+            ttnn._ttnn.device.pop_memory_owner(scope_id)
+        except RuntimeError as error:
+            errors.append(str(error))
+
+    worker = threading.Thread(target=pop_elsewhere)
+    worker.start()
+    worker.join()
+    assert errors and "is not open on this thread" in errors[0]
+    assert ttnn.experimental_current_memory_owner() == "model_a"
+    ttnn._ttnn.device.pop_memory_owner(scope_id)
+    assert ttnn.experimental_current_memory_owner() == ""

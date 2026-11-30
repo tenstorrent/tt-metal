@@ -356,7 +356,16 @@ void MeshDeviceImpl::push_corruptible_allocation_scope() {
 void MeshDeviceImpl::pop_corruptible_allocation_scope() { tt::tt_metal::pop_corruptible_allocation_scope(); }
 
 std::vector<tt::tt_metal::experimental::MemoryUsageByOwner> MeshDeviceImpl::get_memory_usage_by_owner() const {
-    return tt::tt_metal::experimental::memory_usage_by_owner(this->trace_allocators());
+    // Per-core buffers (experimental_set_per_core_allocation) are allocated by each chip's own allocator, which the
+    // mesh's allocators do not see.
+    std::vector<AllocatorImpl*> allocators = this->trace_allocators();
+    for (IDevice* device : this->get_devices()) {
+        AllocatorImpl* chip_allocator = device->allocator_impl().get();
+        if (std::find(allocators.begin(), allocators.end(), chip_allocator) == allocators.end()) {
+            allocators.push_back(chip_allocator);
+        }
+    }
+    return tt::tt_metal::experimental::memory_usage_by_owner(allocators);
 }
 
 namespace trace_allocation_tracker {
