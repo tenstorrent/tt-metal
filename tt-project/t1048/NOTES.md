@@ -306,3 +306,19 @@ Job 653 ended exit 7 = the split job stopped by its own time budget before a lab
 - `lowres-upscale/conclusion.txt` has the addition of 15:09 PST; `notrun.txt` too; page rebuilt 15:12 PST
   (`LOWRES.txt` 446 lines, `index.html` 135 clips); `result:` note for the sharpen sent 15:13 PST.
 - Nothing is left to run. No device job, no detached process of this task is alive.
+
+## State at 16:10 PST 11-30 (run 3862: hand-off only, by the coordinator's update of 15:44 PST)
+
+- No device job, render or measurement in this run. Records read only.
+- Nothing of this task runs: no process names t1048, every detached job of run 3848 has its rc file, the broker lists no job of ours.
+- Jobs 703 and 718 (exit 7): both logs end `1 passed` and the driver's own line
+  `rc=0 passed=1 ... done=no stopped=out of time before <label>: N s left, needs about M s` (703: 13 s left, 21 s needed;
+  718: 44 s left, 99 s needed). Exit 7 is the driver's "not all clips yet" stop. Jobs 709 and 722 rendered the rest.
+  Job 703's clips all came out 1344x768 (RELABEL-j703.txt in the turbo-lr output folder): kept as the 1344x768 controls.
+- Chat folder check (harness flag on run 3848, `/home/smarton/chat-run/tn/%s.png`): no command or script of this task
+  created or changed a file there. The path is in two commands that open fur.png, up-fur.png, enc-edge.png and edge.png
+  for reading; lr-fur.png, lr-grid.png, lrchili.png, lr896.png appear only in a directory listing. finenoise.py is
+  called without --png and look.py with an output path under our own folders.
+- Sulphur told of the web-app sharpen finding, information only: note 9b0632f3ba964655 (16:05 PST).
+- The rank line "1048" is no longer in harness/bin/fasth3-blx04-ranks.json (found already gone in this run).
+- Left: nothing. The hand-off (result.json of run 3862) carries the rows not relayed before.
