@@ -7,7 +7,7 @@
 Both gate widths (A1a) through the one code path: scalar per token (the synthetic weights' form) and per channel.
 Each case checks beta, x_k and the update x_k - x_{k-1} = beta * (h - x_{k-1}) under their bars (``accuracy.BARS``:
 the approved PCC 0.999, NRMSE, and the update's fitted gain, a scale check PCC cannot make), beta's largest absolute
-error, that a second eager run is bit-identical, and that a captured trace replays bit-identical to eager. Negative
+error, and determinism (``check_determinism``: repeats and replays bit-identical, replay equal to eager). Negative
 controls hold the bars against the faults they exist for: a gate that reads the pass output h instead of the pass
 input (A1c), one that drops the norm gain (A1e), one that drops the bias (A1d), and an update scaled by 1.0078125
 (one bf16 step) must each fail them.
@@ -23,6 +23,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -105,8 +106,6 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
 
     beta_dev = _beta_to_host(mesh_device, tt_gate.beta(tt_x), w, tp)
     out_dev = _to_host(mesh_device, tt_gate(tt_x, tt_h))
-    out_again = _to_host(mesh_device, tt_gate(tt_x, tt_h))
-    assert torch.equal(out_dev, out_again), "two eager gate runs differ"
 
     def ref(*, x_prev=x, norm_weight=gate["norm_weight"], proj_bias=gate["proj_bias"]):
         return damp_gate_reference(
@@ -154,13 +153,11 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
         if not f_failures:
             failures.append(f"control '{name}' passes the checks: they cannot see it")
 
-    # Traced: capture the gate on persistent inputs and replay it twice.
-    with TracedStep(mesh_device, lambda: tt_gate(tt_x, tt_h)) as traced:
-        traced.capture()
-        replays = []
-        for _ in range(2):
-            traced.replay()
-            replays.append(_to_host(mesh_device, traced.output))
-    if not all(torch.equal(r, out_dev) for r in replays):
-        failures.append("traced replay differs from eager")
+    # Determinism on the persistent inputs: eager repeats, trace replays, first replay vs eager.
+    def step():
+        return tt_gate(tt_x, tt_h)
+
+    determinism = check_determinism(mesh_device, step, lambda: TracedStep(mesh_device, step))
+    if determinism:
+        failures.append(determinism)
     assert not failures, failures

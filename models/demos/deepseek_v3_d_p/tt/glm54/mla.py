@@ -4,7 +4,7 @@
 """GLM-5.4 loop layer attention: ttMLA plus loop pass 2's two-bank attention (A2-A6, ``tt.mla.two_bank``).
 
 A loop layer runs pass 1 as a GLM-5.3 layer (``forward``) and pass 2 with the same weights
-(``forward(..., attention=pass2_attention)``):
+(``forward(..., indexer_indices=<set>, attention=partial(pass2_attention, index_set=<its number>))``):
 attention over the pass-1 KVPE in its cache slot at the injected pass-1 top-k plus this pass's own KVPE in a
 ``config.loop_window_size`` window, kept in a ring past each slot's pass-1 rows. The layer is built with ``seq_len``
 = the cache capacity, pass-1 positions plus ``ring_rows(active_seq_len)``, and needs the sparse KV push.
@@ -89,6 +89,7 @@ class TtGlm54LoopMLA(ttMLA):
         tt_q,
         tt_kvpe,
         indices,
+        index_set: int,
         kvpe_cache,
         kv_actual_isl,
         cache_layer_idx,
@@ -106,8 +107,9 @@ class TtGlm54LoopMLA(ttMLA):
         layer runs pass 2 on this chunk with the same top-k set): beside this attention, pre-send that layer's bank-A
         rows into the other push buffer (_pass2_presend); a layer whose rows were pre-sent pushes only its ring rows.
         Any other next_step, the default SAME_CHUNK_NEXT_LAYER included, pre-sends nothing: the layer cannot tell
-        whether the next layer shares its set. The slot's pass-1 rows are read, never written. One path, trace-safe:
-        the ring writes, the index list, the push slot and the plan's chunk start read the chunk's metadata on device
+        whether the next layer shares its set. index_set: the number of the pass-1 top-k set in indices
+        (pass1_index_set), which keys the chunk's held index list. The slot's pass-1 rows are read, never written. One
+        path, trace-safe: the ring writes, the index list, the push slot and the plan's chunk start read the chunk's metadata on device
         (an eager call uploads it)."""
         if not injected:
             raise ValueError("loop pass 2 runs no indexer: inject the pass-1 group's top-k (indexer_indices)")
@@ -150,7 +152,7 @@ class TtGlm54LoopMLA(ttMLA):
         # pre-send record); the set's other layers reuse both (the plan through the planner's address-keyed cache).
         if self.layer_idx == self.config.loop_first_layer:
             index.start_chunk(metadata[1], metadata[2])
-        joint, built = index.joint_for(indices)
+        joint, built = index.joint_for(index_set, indices)
         if built:
             self._push.invalidate()
         # The split is a constant row, so one plan serves every chunk's replay; the joint list's contents change per

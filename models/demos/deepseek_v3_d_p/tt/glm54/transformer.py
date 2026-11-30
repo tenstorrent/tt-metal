@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 from loguru import logger
@@ -270,13 +271,14 @@ class TtGlm54Transformer(TtPrefillTransformer):
             signpost(f"forward_{name}_start")
             if step.loop_pass >= 2:
                 # Loop pass 2 (A2-A6): two-bank attention at the pass-1 group's top-k; no indexer, no pass-1 writes.
+                index_set = pass1_index_set(self._model_config, step.layer)
                 h, _ = layer(
                     h,
                     rope_tensors,
                     kvpe_cache,
                     cache_layer_idx=i,
-                    indexer_indices=self.loop_index_sets[pass1_index_set(self._model_config, step.layer)],
-                    attention=layer.mla.pass2_attention,
+                    indexer_indices=self.loop_index_sets[index_set],
+                    attention=functools.partial(layer.mla.pass2_attention, index_set=index_set),
                     # A later loop pass acks under its own id, never under the pass-1 layer's (pass_schedule).
                     ack_layer_idx=loop_ack_id(step.layer, step.loop_pass, self._num_model_layers),
                     next_step=PushStep(layer_offset=1) if self._pass2_presends_next(k) else None,

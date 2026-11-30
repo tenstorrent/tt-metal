@@ -173,7 +173,7 @@ class TwoBankIndex:
         self._perm = None  # the current chunk's compacting permutation (start_chunk), its first compacted columns
         # Columns the compaction can change (see the module docstring): the rest of a row is a copy.
         self.compacted = min(self.width, 2 * self.window)
-        self._joint = None  # (top-k buffer address, index list) held for the set's other pass-2 layers
+        self._joint = None  # (pass-1 top-k set number, index list) held for the set's other pass-2 layers
 
     def ring_write_metadata(self, metadata) -> list[list[ttnn.Tensor]]:
         """The ring writes of the chunk (slot, start, end) in ``metadata``: one metadata triple per copy, whose start and
@@ -242,16 +242,16 @@ class TwoBankIndex:
             ttnn.deallocate(self._perm)
         self._perm = to_rm_u32(perm, self.compacted)
 
-    def joint_for(self, topk_indices: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
-        """The chunk's index list for the top-k set in ``topk_indices`` and whether it was built now: the held one when
-        it was built from this set (same buffer) since ``start_chunk``, else ``joint_list`` (held, the previous one
-        freed). The loop's top-k sets are distinct live buffers within a chunk; a set's buffer is the same across
-        chunks while its contents change, which is why ``start_chunk`` drops the held list."""
-        source = topk_indices.buffer_address()
-        if self._joint is None or self._joint[0] != source:
+    def joint_for(self, index_set: int, topk_indices: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
+        """The chunk's index list for pass-1 top-k set number ``index_set`` (``pass1_index_set``), whose indices are
+        ``topk_indices``, and whether it was built now: the held one when it was built for this set since
+        ``start_chunk``, else ``joint_list`` (held, the previous one freed). Keyed by the set's number, not its buffer:
+        a set's contents change per chunk (``start_chunk`` drops the held list), and a buffer freed within a chunk can
+        come back as another set's."""
+        if self._joint is None or self._joint[0] != index_set:
             if self._joint is not None:
                 ttnn.deallocate(self._joint[1])
-            self._joint = (source, self.joint_list(topk_indices))
+            self._joint = (index_set, self.joint_list(topk_indices))
             return self._joint[1], True
         return self._joint[1], False
 
