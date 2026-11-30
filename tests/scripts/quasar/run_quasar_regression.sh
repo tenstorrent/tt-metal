@@ -40,6 +40,10 @@ SHARD_INDEX=1
 SHARD_COUNT=1
 # --results-file: where a --shard copy leaves its result lines for the --jobs parent.
 RESULTS_FILE=""
+# --shuffle / --seed: run gtest tests in an order drawn from SEED, to expose state a test
+# leaves behind that the next one fails to reinitialize.
+SHUFFLE=false
+SEED=""
 ORIG_ARGS=("$@")
 if [[ ! "$TTSIM_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: QUASAR_TTSIM_TEST_TIMEOUT must be a positive integer"
@@ -97,11 +101,17 @@ process, or prints nothing for QUASAR_TTSIM_TEST_TIMEOUT seconds (default 600),
 is recorded as failed and a new process runs the tests of the suite that have
 not run yet. Some tests leave simulator state behind that breaks the next test,
 so a test that ends the process after other tests ran is first run again alone;
-if it passes alone it counts as passed, with the earlier error in its result.
+if it passes alone, an earlier test left state behind that the next one did not
+reset: it counts as failed, and its result names the error it hit after the earlier
+tests.
 With --jobs N, N copies of this script run at once, each on every Nth test
 (--shard K/N), with its own TT_METAL_CACHE/shardK kernel cache and its own
 log directory shardK/ holding its full output (run.log); the console shows
 their progress lines, and one summary merges their results.
+--shuffle passes --gtest_shuffle --gtest_random_seed=SEED to every gtest process
+(pytest entries keep their order), and with --jobs it also deals the tests to the
+shards in an order drawn from SEED, so tests meet different neighbours on each run.
+The summary counts those tests under PASSED ALONE as well as under FAILED.
 
 Options:
   --ttsim                          Run against ttsim instead of the ZeBu emulator
@@ -115,6 +125,9 @@ Options:
   --jobs <N>                       --ttsim: run the tests in N parallel shards (default: 1)
   --shard <K/N>                    --ttsim: run only shard K of N (what --jobs runs)
   --results-file <path>            Write result lines to <path> (used by --jobs)
+  --shuffle                        Run gtest tests in a random order; the seed is printed
+  --seed <1-99999>                 Shuffle with this seed, to repeat the order of an earlier
+                                   run (same tests and --jobs N give the same shards)
   --dry-run                        Print commands without executing
   -h, --help                       Show this help message
 
@@ -140,6 +153,8 @@ while [[ $# -gt 0 ]]; do
         --jobs)        need_arg "$1" "${2:-}"; JOBS="$2"; shift 2 ;;
         --shard)       need_arg "$1" "${2:-}"; SHARD_SPEC="$2"; shift 2 ;;
         --results-file) need_arg "$1" "${2:-}"; RESULTS_FILE="$2"; shift 2 ;;
+        --shuffle)     SHUFFLE=true; shift ;;
+        --seed)        need_arg "$1" "${2:-}"; SEED="$2"; SHUFFLE=true; shift 2 ;;
         --dry-run)     DRY_RUN=true; shift ;;
         -h|--help)     usage ;;
         *) echo "Unknown option: $1"; usage ;;
@@ -170,6 +185,14 @@ fi
 if [[ "$SIM_KIND" != ttsim && ( $JOBS -gt 1 || $SHARD_COUNT -gt 1 ) ]]; then
     echo "ERROR: --jobs and --shard need --ttsim"
     exit 1
+fi
+# gtest takes seeds 1..99999 (0 would make it pick its own from the clock).
+if [[ -n "$SEED" ]] && { [[ ! "$SEED" =~ ^[1-9][0-9]*$ ]] || [[ ${#SEED} -gt 5 ]]; }; then
+    echo "ERROR: --seed must be an integer from 1 to 99999, got '$SEED'"
+    exit 1
+fi
+if [[ "$SHUFFLE" == true && -z "$SEED" ]]; then
+    SEED=$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))
 fi
 # A dry run only prints commands, so there is nothing to run in parallel.
 [[ "$DRY_RUN" == true ]] && JOBS=1
@@ -367,6 +390,7 @@ else
 fi
 [[ -n "$FILTER_CONFIG" ]] && echo "Filter: config=$FILTER_CONFIG"
 [[ -n "$FILTER_GROUP" ]]  && echo "Filter: group=$FILTER_GROUP"
+[[ "$SHUFFLE" == true ]] && echo "Order:  shuffled, seed $SEED (repeat with --seed $SEED)"
 if [[ "$SIM_KIND" == ttsim ]]; then
     echo "Sim:    ttsim $TT_METAL_SIMULATOR (TT_METAL_SLOW_DISPATCH_MODE=1)"
     echo "Cache:  TT_METAL_CACHE=$TT_METAL_CACHE"
@@ -887,11 +911,20 @@ print_summary() {
     echo "  PASSED:  $passed"
     echo "  FAILED:  $failed"
     echo "  SKIPPED: $skipped"
+    # PASS/SKIP lines of tests that ended their process after earlier tests and were rerun alone.
+    local r n_alone=0
+    for r in "${results[@]}"; do
+        [[ "$r" == *" alone; after earlier tests: "* ]] && n_alone=$((n_alone + 1))
+    done
+    if [[ $n_alone -gt 0 ]]; then
+        echo "  PASSED ALONE: $n_alone (counted as FAILED: each failed after earlier tests in its process)"
+    fi
     if [[ $filtered -gt 0 ]]; then
         echo "  NOT SELECTED: $filtered YAML entries (--group/--config)"
     fi
     local total_elapsed=$((SECONDS - run_start))
     echo "  ELAPSED: $(fmt_duration $total_elapsed)"
+    [[ "$SHUFFLE" == true ]] && echo "  SEED:    $SEED"
     echo "========================================="
     if [[ -n "$RESULTS_FILE" ]]; then
         if [[ ${#results[@]} -gt 0 ]]; then
@@ -1097,8 +1130,9 @@ ttsim_abort_reason() {
 #
 # Some tests leave simulator state behind (tile counters, unpacker config) that
 # makes the next test end the process or hang. So a test that ends the process
-# after other tests ran in it is run again alone: if it passes alone, it counts
-# as passed and its result line names the error it hit after the earlier tests.
+# after other tests ran in it is run again alone. If it passes alone, some earlier
+# test left that state, which is a bug: it counts as failed, and its result line
+# says it passes alone and names the error it hit after the earlier tests.
 run_gtest_ttsim_resumable() {
     local config="$1" group="$2" label="$3" combined_filter="$4" log_base="$5"
     shift 5
@@ -1198,11 +1232,11 @@ run_gtest_ttsim_resumable() {
         done < "$retry_out"
         case "$retry_status" in
             OK)
-                record_ttsim_result PASS "[$config] $group $current" "$retry_detail alone; after earlier tests: $reason"
-                inv_passed=$((inv_passed + 1)) ;;
+                record_ttsim_result FAIL "[$config] $group $current" "$retry_detail alone; after earlier tests: $reason"
+                inv_failed=$((inv_failed + 1)) ;;
             SKIPPED)
-                record_ttsim_result SKIP "[$config] $group $current" "$retry_detail alone; after earlier tests: $reason"
-                inv_skipped=$((inv_skipped + 1)) ;;
+                record_ttsim_result FAIL "[$config] $group $current" "skipped alone; after earlier tests: $reason"
+                inv_failed=$((inv_failed + 1)) ;;
             FAILED)
                 record_ttsim_result FAIL "[$config] $group $current" "$reason; alone it failed ($retry_detail)"
                 inv_failed=$((inv_failed + 1)) ;;
@@ -1226,12 +1260,29 @@ run_gtest_ttsim_resumable() {
 # runs on across suites and invocations, so the shards stay even when suites are
 # small, and every shard of a run computes the same split from the same listing.
 shard_next_test=0
+
+# Shuffle the array named $1 with a generator seeded by SEED. Every shard of a run, on
+# any machine, gets the same order from the same seed; bash's RANDOM sequence changes
+# between bash versions, so it is not used here.
+shuffle_array() {
+    local -n arr="$1"
+    local i j tmp state=$SEED
+    for ((i = ${#arr[@]} - 1; i > 0; i--)); do
+        state=$(( (state * 1103515245 + 12345) % 2147483648 ))
+        j=$(( (state >> 8) % (i + 1) ))
+        tmp="${arr[$i]}"
+        arr[$i]="${arr[$j]}"
+        arr[$j]="$tmp"
+    done
+}
+
 run_gtest_ttsim_shard() {
     local config="$1" group="$2" label="$3" combined_filter="$4" log_base="$5" listing="$6"
     shift 6
     local -a suites=()
     local -A suite_tests=()
     local suite name i n_mine=0
+    local -a tests=()
     if [[ -z "$listing" ]]; then
         # The binary did not list any tests: shard 1 runs the filter so the failure is
         # recorded once.
@@ -1240,14 +1291,19 @@ run_gtest_ttsim_shard() {
         fi
         return 0
     fi
-    while IFS=$'\t' read -r suite name; do
+    mapfile -t tests < <(awk '/^[^ \t]/ { s = $1; next } NF { print substr(s, 1, length(s) - 1) "\t" s $1 }' <<< "$listing")
+    # Shuffled, the deal pairs each test with different neighbours, and the suites run in
+    # a different order; gtest then shuffles the order inside each process.
+    [[ "$SHUFFLE" == true ]] && shuffle_array tests
+    for i in "${!tests[@]}"; do
+        IFS=$'\t' read -r suite name <<< "${tests[$i]}"
         if [[ $((shard_next_test % SHARD_COUNT)) -eq $((SHARD_INDEX - 1)) ]]; then
             [[ -z "${suite_tests[$suite]+set}" ]] && suites+=("$suite")
             suite_tests[$suite]="${suite_tests[$suite]:+${suite_tests[$suite]}:}$name"
             n_mine=$((n_mine + 1))
         fi
         shard_next_test=$((shard_next_test + 1))
-    done < <(awk '/^[^ \t]/ { s = $1; next } NF { print substr(s, 1, length(s) - 1) "\t" s $1 }' <<< "$listing")
+    done
 
     echo "  SHARD $SHARD_INDEX/$SHARD_COUNT: $n_mine test(s) in ${#suites[@]} suite(s); one process per suite"
     for i in "${!suites[@]}"; do
@@ -1321,9 +1377,12 @@ run_test_invocation() {
     local sim_path
     sim_path="$(simulator_path_for_config "$config")"
 
-    local gtest_repeat_args=()
+    local gtest_extra_args=()
     if [[ "$runner" == "gtest" && -n "$gtest_repeat" ]]; then
-        gtest_repeat_args+=("--gtest_repeat=$gtest_repeat")
+        gtest_extra_args+=("--gtest_repeat=$gtest_repeat")
+    fi
+    if [[ "$runner" == "gtest" && "$SHUFFLE" == true ]]; then
+        gtest_extra_args+=(--gtest_shuffle "--gtest_random_seed=$SEED")
     fi
 
     # A ttsim gtest invocation is split by test (run_gtest_ttsim_shard); anything
@@ -1421,7 +1480,7 @@ run_test_invocation() {
         if [[ -n "$combined_filter" ]]; then
             cmd_display+=" --gtest_filter=$combined_filter"
         fi
-        cmd_display+="${gtest_repeat_args[*]:+ ${gtest_repeat_args[*]}}"
+        cmd_display+="${gtest_extra_args[*]:+ ${gtest_extra_args[*]}}"
         echo "  CMD: $cmd_display"
     fi
 
@@ -1457,7 +1516,7 @@ run_test_invocation() {
         local ttsim_log_base=""
         [[ -n "$LOG_DIR" ]] && ttsim_log_base="$LOG_DIR/${config}_${group_stem}_${log_stem}"
         run_gtest_ttsim_per_suite "$config" "$group" "$label" "$combined_filter" "$ttsim_log_base" \
-            "${gtest_repeat_args[@]}"
+            "${gtest_extra_args[@]}"
         echo ""
         return
     fi
@@ -1507,7 +1566,7 @@ run_test_invocation() {
             if [[ -n "$combined_filter" ]]; then
                 emu_run_cmd+=(--gtest_filter="$combined_filter")
             fi
-            emu_run_cmd+=("${gtest_repeat_args[@]}")
+            emu_run_cmd+=("${gtest_extra_args[@]}")
             if [[ -n "$result_file" ]]; then
                 emu_run_cmd+=("--gtest_output=json:${result_file}")
             fi
@@ -1679,11 +1738,13 @@ run_parallel_shards() {
     i=0
     while [[ $i -lt ${#ORIG_ARGS[@]} ]]; do
         case "${ORIG_ARGS[$i]}" in
-            --jobs|--log-dir|--results-file) i=$((i + 2)) ;;
-            --build) i=$((i + 1)) ;;
+            --jobs|--log-dir|--results-file|--seed) i=$((i + 2)) ;;
+            --build|--shuffle) i=$((i + 1)) ;;
             *) child_args+=("${ORIG_ARGS[$i]}"); i=$((i + 1)) ;;
         esac
     done
+    # One seed for all shards, so they deal the tests the same way.
+    [[ "$SHUFFLE" == true ]] && child_args+=(--seed "$SEED")
     shard_root="${LOG_DIR:-$(mktemp -d)}"
 
     # What the main loop would have counted as not selected.

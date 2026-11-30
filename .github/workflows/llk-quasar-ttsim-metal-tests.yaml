@@ -8,13 +8,18 @@ name: "LLK Quasar ttsim metal tests"
 # ttsim cannot run a program on a device that was closed and reopened in the same process.
 # --jobs 4 deals the tests round-robin into 4 shards that run at once, one per vCPU of the
 # runner; nearly all of a test's time is JIT kernel compilation, about one core per process.
+# Every run shuffles the tests (which shard, and the order within each process) with a new
+# seed, to expose state a test leaves behind that the next one fails to reinitialize. The seed
+# is in the job summary and the Slack message; pass it as the seed input to repeat the order.
+# A test that ends its process after earlier tests but passes alone is such leaked state: it
+# fails the run, and the summary counts it under PASSED ALONE.
 #
 # ttsim has no fast dispatch, so the runner exports TT_METAL_SLOW_DISPATCH_MODE=1.
 # The simulator release is the one pinned in tt_metal/ttsim-version.
 #
 # Triggers:
 #   - on demand from the Actions tab (workflow_dispatch)
-#   - nightly at 03:00 UTC
+#   - nightly at 03:00 UTC; it posts the result to the LLK CI status Slack channel
 
 on:
   workflow_dispatch:
@@ -33,6 +38,11 @@ on:
         required: false
         type: boolean
         default: false
+      seed:
+        description: "Test order seed (1-99999) from an earlier run, to repeat its order; empty picks a new one"
+        required: false
+        type: string
+        default: ""
   schedule:
     - cron: "0 3 * * *"
 
@@ -93,6 +103,9 @@ jobs:
     # image must be the canonical (non-Harbor) ci-test tag.
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      seed: ${{ steps.seed.outputs.seed }}
+      passed-alone: ${{ steps.summary.outputs.passed-alone }}
     container:
       image: ${{ needs.build-artifact.outputs.ci-test-docker-image || 'docker-image-unresolved!' }}
       env:
@@ -129,24 +142,43 @@ jobs:
         timeout-minutes: 5
         with:
           sku: ${{ env.TTSIM_SKU }}
+      # Picked here, not by the runner, so the seed is known even if the runner dies early.
+      - name: Pick test order seed
+        id: seed
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          seed="${INPUT_SEED:-$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))}"
+          echo "Test order seed: $seed"
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
       - name: Run unit_tests_llk on ttsim
         timeout-minutes: 90
+        env:
+          SEED: ${{ steps.seed.outputs.seed }}
         run: |
           set -euo pipefail
           mkdir -p generated/test_logs
           tests/scripts/quasar/run_quasar_regression.sh \
             --ttsim \
             --jobs 4 \
+            --seed "$SEED" \
             --group unit_tests_llk \
             --build-dir /work/build \
             --log-dir /work/generated/test_logs/quasar_ttsim \
             2>&1 | tee generated/test_logs/run_quasar_regression.log
       - name: Summarize results
+        id: summary
         if: ${{ !cancelled() }}
+        env:
+          SEED: ${{ steps.seed.outputs.seed }}
         run: |
           log=generated/test_logs/run_quasar_regression.log
+          passed_alone="$(sed -n 's/^  PASSED ALONE: \([0-9]*\).*/\1/p' "$log" 2>/dev/null | tail -n 1)"
+          echo "passed-alone=${passed_alone:-0}" >> "$GITHUB_OUTPUT"
           {
             echo "## unit_tests_llk on Quasar ttsim ($(tr -d '[:space:]' < tt_metal/ttsim-version))"
+            echo ""
+            echo "Test order seed: \`$SEED\` (run the workflow with this seed to repeat the order)"
             echo ""
             echo '```'
             if [[ -f "$log" ]] && grep -q 'REGRESSION SUMMARY' "$log"; then
@@ -167,3 +199,39 @@ jobs:
           if-no-files-found: warn
       - uses: tenstorrent/tt-metal/.github/actions/cleanup@main
         if: always()
+
+  report-status:
+    name: "Report status"
+    runs-on: ubuntu-slim
+    # Nightly runs only: manual runs are usually debugging and would be noise in the channel.
+    if: ${{ always() && github.event_name == 'schedule' }}
+    needs: unit-tests-llk
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          sparse-checkout: .github/actions/report-failure
+          fetch-depth: 1
+      # One line for the action's message, which joins its lines with literal \n.
+      - name: Build message details
+        id: details
+        shell: bash
+        env:
+          SEED: ${{ needs.unit-tests-llk.outputs.seed }}
+          PASSED_ALONE: ${{ needs.unit-tests-llk.outputs.passed-alone }}
+        run: |
+          details="Test order seed: \`${SEED:-none}\`"
+          if [[ "${PASSED_ALONE:-0}" -gt 0 ]]; then
+            details+="\n${PASSED_ALONE} of the failures passed when rerun alone: an earlier test left state behind."
+            details+=" See PASSED ALONE in the run summary."
+          fi
+          echo "text=$details" >> "$GITHUB_OUTPUT"
+      - name: Report status
+        uses: ./.github/actions/report-failure
+        with:
+          test_name: "LLK Quasar ttsim metal tests"
+          slack_bot_token: ${{ secrets.LLK_SLACK_REPORTING_BOT_TOKEN }}
+          slack_channel_id: ${{ secrets.LLK_CI_STATUS_CHANNEL_ID }}
+          status: ${{ needs.unit-tests-llk.result }}
+          details: ${{ steps.details.outputs.text }}
