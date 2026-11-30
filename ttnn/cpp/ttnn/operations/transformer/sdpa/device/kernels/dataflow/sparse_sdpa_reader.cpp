@@ -8,9 +8,9 @@
 //
 // Sentinels are a contiguous tail (producer contract): nv = first-sentinel index = valid-key count, so only
 // ceil(nv/k_chunk) chunks are active; all-sentinel chunks are skipped (no read/fill/compute), compute learns
-// nv + the active count via cb_ctrl. The per-chunk K gather is split across both NoCs: the reader gathers half the rows
-// on its NoC and hands the other half to the writer (cb_kreq/kack), which gathers them on its NoC into the same shared
-// cb_k_rm L1.
+// nv + the active count via cb_ctrl. The per-chunk K gather is split across BOTH NoCs (the op is NoC-link
+// bound): the reader gathers half the rows on its NoC and hands the other half to the writer (cb_kreq/kack),
+// which gathers them on its NoC into the same shared cb_k_rm L1.
 
 #include <stdint.h>
 #include "api/tile_constants.h"  // tt::constants::TILE_HEIGHT
@@ -110,7 +110,7 @@ void kernel_main() {
     const uint32_t kv_batch_page_offset =
         get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_BATCH_PAGE_OFFSET);
 
-    constexpr uint32_t q_row_bytes = k_dim * q_elem_bytes;   // Q row (bf16 or fp8)
+    constexpr uint32_t q_row_bytes = k_dim * q_elem_bytes;   // Q row (bf16)
     constexpr uint32_t k_row_bytes = k_dim * kv_elem_bytes;  // K row (native dtype: fp8 or bf16)
     constexpr uint32_t latent_row_bytes = latent_width;
     constexpr uint32_t scale_blocks = sparse_sdpa::scale_block_count(latent_width);
@@ -253,7 +253,11 @@ void kernel_main() {
                 // K chunk rows -> cb_k_rm: read the `valid` real keys, zero-fill the sentinel suffix.
                 k_cb.reserve_back(k_chunk);
                 const uint32_t k_write_ptr = k_cb.get_write_ptr();
-                // Both NoCs fill disjoint halves of the same reserved L1 buffer.
+                // Dual-NoC split gather: the K-row response data is the op's bottleneck (NoC-link bound, not
+                // DRAM-controller bound), so we spread it across BOTH NoCs. The reader (this NoC) gathers
+                // rows [half,valid); it hands the writer rows [0,half) via cb_kreq, and the writer gathers
+                // them on ITS NoC into the same reserved cb_k_rm L1 (shared on-core), then acks via cb_kack -- each
+                // link then carries half the gather traffic.
                 const uint32_t half = valid >> 1;
                 send_gather_request(
                     kreq_cb,

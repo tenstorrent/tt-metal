@@ -372,6 +372,7 @@ void kernel_main() {
     constexpr uint32_t Sqt = H / tt::constants::TILE_HEIGHT;  // total query tile-rows (32 heads each)
     constexpr uint32_t q_groups = Sqt / qsb;                  // DST-bound work runs in this many query-row passes
     static_assert(!split_k || qsb == Sqt, "split-K merges all query rows in one DST group");
+    constexpr uint32_t KT_stride = Skt;  // cb_qk_im physical row width
     constexpr uint32_t k_chunk_keys = Skt * tt::constants::TILE_WIDTH;
     // Scaled KV: cb_k_in holds only the latent (= V) columns; RoPE lives in cb_k_rope_tile.
     constexpr uint32_t rope_DHt = DHt - vDHt;
@@ -539,7 +540,7 @@ void kernel_main() {
 
             // cb_qk_im / sum_cur / out_cur span all Sqt rows; the qg loop fills them band-by-band (sub_exp & PV
             // pack at absolute row offsets; reduce/corr reserve+push per band).
-            qk_cb.reserve_back(Sqt * Skt);
+            qk_cb.reserve_back(Sqt * KT_stride);
             sum_cur.reserve_back(Sqt);
             out_cur.reserve_back(Sqt * vDHt);
             k_in_cb.wait_front(Skt * k_in_row_tiles);  // shared by every query group (QK + PV)
@@ -602,7 +603,7 @@ void kernel_main() {
                         qk_field<k_fidelity, Skt, qsb, 1>(cb_q_in, cb_k_in, cb_qk_im, DHt, 0, DHt, row_base, qsb);
                     }
                     // Publish the band to UNPACK while holding wr_ptr (for the in-place mask/sub_exp).
-                    cb_push_back_hold_wr_ptr(cb_qk_im, qsb * Skt);
+                    cb_push_back_hold_wr_ptr(cb_qk_im, qsb * KT_stride);
                 }
 
                 {
@@ -610,7 +611,7 @@ void kernel_main() {
                     // cb_qk_im (srcA) + bf16 scalers (srcB); restore both to bf16.
                     reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im, cb_q_in, cb_scale);
                     if (has_mask) {
-                        qk_cb.wait_front((qg + 1) * qsb * Skt);  // band visible before the in-place mask
+                        qk_cb.wait_front((qg + 1) * qsb * KT_stride);  // band visible before the in-place mask
                         // Same mask for every query row: stamp each masked key tile across this group's rows
                         // (cb_qk_im row row_base+r, key tile t = (row_base+r)*Skt + t).
                         if (full_start < Skt) {
@@ -636,7 +637,7 @@ void kernel_main() {
                     // running row-max (MAX-only; eltwise-max against prev on chunk>0)
                     max_cur.reserve_back(qsb);
                     configure_single_tile_pack(max_cur.get_cb_id());
-                    reduce_c_row_group<cb_qk_im, cb_scale, Skt>(
+                    reduce_c_row_group<cb_qk_im, cb_scale, KT_stride>(
                         max_cur.get_cb_id(),
                         max_prev.get_cb_id(),
                         /*row_group_index=*/qg,
@@ -667,7 +668,7 @@ void kernel_main() {
 
                 // ===== Phase 2: probs@V -> out_cur band =====
                 {
-                    qk_cb.wait_front((qg + 1) * qsb * Skt);
+                    qk_cb.wait_front((qg + 1) * qsb * KT_stride);
                     // out[q,vd]=Σprobs·K, V = the latent feature cols. PV reads V into srcA and
                     // probs (cb_qk_im) into srcB (operands swap); set srcA=cb_k_in, srcB=cb_qk_im.
                     reconfig_data_format(cb_qk_im, cb_k_in, cb_scale, cb_qk_im);
@@ -826,7 +827,7 @@ void kernel_main() {
             }
 
             // Release the held cb_qk_im rows + this chunk's K (consumed by QK and PV).
-            qk_cb.pop_front(Sqt * Skt);
+            qk_cb.pop_front(Sqt * KT_stride);
             k_in_cb.pop_front(Skt * k_in_row_tiles);
             if constexpr (scaled_kv) {
                 rope_tile_cb.pop_front(Skt * rope_DHt);

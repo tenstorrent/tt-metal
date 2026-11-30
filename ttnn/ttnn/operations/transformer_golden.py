@@ -784,7 +784,7 @@ def sparse_mla(q, kvpe, indices, scale, v_dim, attention_sink=None):
     B, H, S, Dk = q.shape
     k = indices.shape[-1]
     T = kvpe.shape[0]
-    # Evaluate mixed Q/KV in a common dtype and preserve the caller's reference precision.
+    # TTNN accepts mixed Q/KV formats; both contractions need one dtype, while the output follows Q.
     compute_dtype = torch.promote_types(q.dtype, kvpe.dtype)
     output_dtype = q.dtype
     q = q.to(compute_dtype)
