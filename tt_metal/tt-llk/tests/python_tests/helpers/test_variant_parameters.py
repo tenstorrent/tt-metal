@@ -70,9 +70,8 @@ def fp32_bits(value: float) -> int:
 
 @dataclass
 class TemplateParameter(ABC):
-    # False for a parameter that only labels the perf report: it emits no code and mirrors no build
-    # input, so it must stay out of the variant id. Otherwise a value taken from a runtime() axis
-    # gives the ids of one compile group different ids, and the producer builds only one of them.
+    # False for a perf-report label that emits no code: it stays out of the variant id, so a
+    # runtime() axis cannot split a compile group.
     in_variant_hash: ClassVar[bool] = True
 
     @abstractmethod
@@ -2364,8 +2363,8 @@ class RELU_TYPE(TemplateParameter):
 
     ``RELU_CONFIG`` packs the mode together with a threshold, so this states the mode on its own.
     It is a template, not a runtime parameter, because every runtime field is serialised to L1.
-    It stays out of the variant id: tests sweep the mode as a ``runtime()`` axis, so ids that differ
-    only in it share one ELF.
+    It stays out of the variant id, so ids that differ only in it share one ELF where it is swept
+    as a ``runtime()`` axis (``test_pack_quasar``).
     """
 
     in_variant_hash = False

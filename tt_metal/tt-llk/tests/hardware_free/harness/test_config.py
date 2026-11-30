@@ -32,7 +32,8 @@ import re
 
 import pytest
 from helpers import variant_collapse_check
-from helpers.llk_params import DestSync, PackerReluType
+from helpers.llk_params import DestSync, PackerReluType, PerfRunType
+from helpers.perf.core import PerfConfig, PerfReport
 from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     COMPRESSED_META,
@@ -140,7 +141,7 @@ def test_report_only_templates_do_not_change_the_variant_id():
     """RELU_TYPE only labels the perf report, and tests sweep it as a runtime() axis.
 
     The producer compiles one id per compile group, so ids that differ only in it must share
-    that id's ELF (#66490: hashing it left three ReLU modes in four without an ELF).
+    that id's ELF.
     """
     ids = {
         template_variant_id([DEST_SYNC(DestSync.Half), RELU_TYPE(relu_type)])
@@ -194,10 +195,35 @@ def test_hash_only_records_the_id_and_builds_nothing(hash_only):
     ):
         configuration.prepare()
     assert TestConfig.HASHED_VARIANT_IDS == [configuration.variant_id]
+    configuration.build_elfs()
+    assert not (
+        TestConfig.ARTEFACTS_DIR / configuration.test_name / configuration.variant_id
+    ).exists()
+
+
+@pytest.fixture
+def hash_only_producer(hash_only, monkeypatch):
+    monkeypatch.delenv("LLK_PERF_RUN_TYPES", raising=False)
+    saved = TestConfig.BUILD_MODE
+    TestConfig.BUILD_MODE = BuildMode.PRODUCE
+    try:
+        yield
+    finally:
+        TestConfig.BUILD_MODE = saved
+
+
+def test_hash_only_hashes_every_perf_run_config(hash_only_producer):
+    """A perf test builds one config per run type in a loop; the check must see each one."""
+    configuration = PerfConfig(
+        DRIVER,
+        run_types=[PerfRunType.L1_TO_L1, PerfRunType.PACK_ISOLATE],
+        skip_build_header=True,
+    )
     with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
-        pytest.skip.Exception, match=TestConfig.SKIP_JUST_FOR_HASH_MARKER
+        pytest.skip.Exception, match=TestConfig.SKIP_JUST_FOR_COMPILE_MARKER
     ):
-        configuration.build_elfs()
+        configuration._run_at_position(PerfReport(), 1, first=True, last=True)
+    assert len(set(TestConfig.HASHED_VARIANT_IDS)) == 2
 
 
 @pytest.fixture

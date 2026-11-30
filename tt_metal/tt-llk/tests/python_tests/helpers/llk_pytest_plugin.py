@@ -529,7 +529,9 @@ def pytest_configure(config):
         config.getoption("--compile-producer", default=False),
         config.getoption("--stimuli-only"),
         config.getoption("--use-stimuli"),
-        collect_only=bool(config.option.collectonly),
+        # A hash-only check builds nothing either, so it must keep the tree it inspects.
+        collect_only=bool(config.option.collectonly)
+        or config.getoption("--check-variant-collapse", default=False),
     )
 
     if config.getoption("--check-variant-collapse", default=False):
@@ -539,6 +541,11 @@ def pytest_configure(config):
             raise pytest.UsageError(
                 "--check-variant-collapse does not apply to --speed-of-light, "
                 "which compiles every id"
+            )
+        if config.getoption("forked", default=False):
+            # A forked test records its ids in the child, which never hands them back.
+            raise pytest.UsageError(
+                "--check-variant-collapse does not support --forked"
             )
         TestConfig.HASH_ONLY = True
         variant_collapse_check.ENABLED = True

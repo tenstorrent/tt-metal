@@ -1882,8 +1882,9 @@ class TestConfig:
         )
 
     def build_elfs(self):
+        # Return rather than skip: PerfConfig builds each run config in a loop and must hash them all.
         if TestConfig.HASH_ONLY:
-            pytest.skip(TestConfig.SKIP_JUST_FOR_HASH_MARKER)
+            return
 
         VARIANT_DIR = TestConfig.ARTEFACTS_DIR / self.test_name / self.variant_id
         if not self.skip_build_header:
