@@ -340,8 +340,8 @@ k3-8x4-5120-zipf 1291.7 / 1289.1 / 1288.4 / 1287.6 / 1288.9;
 dsv41_flash-8x4-5120-zipf 602.1 / 628.2 / 628.4 / 627.3 / 628.1 (+4.3% WORSE at any lower ratio);
 uniform (glm53 4x4-10240, 8x4-5120) and hot (glm53, k3, dsv41_flash) cases within ~1%.
 
-So a lower ratio gains 6.6% on the one 16-expert zipf case and loses 4.3% on dsv41_flash zipf. Pinned slices re-read the hot
-expert's down weights per chunk unless `down_weights_per_load`; that is the likely cost, not checked. The threshold wants
+So a lower ratio gains 6.6% on the one 16-expert zipf case and loses 4.3% on dsv41_flash zipf. [WRONG - see the CORRECTION at the end: pinned slices do NOT re-read the hot
+expert's down weights in the default path.] The threshold wants
 a rule that weighs the re-reads against the overlap (or per-model values), and REAL routing counts to tune on - zipf 1.2
 is my test's distribution, not the production routing; if real routing is skewed enough to pin, nothing changes.
 Not committed as a change; reverted.
@@ -406,8 +406,8 @@ hotk detail (k hot experts, fraction f; mean over stages and seeds), 4:1:1 / 4:1
 
 So the earlier zipf-only choice (4:1:1) is wrong for the regime the user cares about (1-2 hot experts): with one expert
 at 30-50% of the tokens the other experts are mid-sized (2 sub-blocks) and cold 1 leaves none cold, so the pinning gain is
-lost (and worse). Cold 2 wins there; cold 1 wins on zipf / dirichlet (many small experts; fewer chunks = fewer re-reads of
-the hot expert's down weights - my reading, not measured).
+lost (and worse). Cold 2 wins there; cold 1 wins on zipf / dirichlet (many small experts). [The reason I gave first - fewer chunks =
+fewer down-weight re-reads - is WRONG, see the CORRECTION at the end; the reason is not known.]
 
 Adaptive rule, from the counts alone: cold = 1 if (active experts of <= 1 sub-block) x 4 >= active experts, else 2
 (`pin_cold_sub_blocks = 0` in `expert_schedule.hpp::pin_hot_expert`; every core computes it from the same counts).
@@ -439,3 +439,20 @@ By stage vs auto: glm53 4x4-10240 +5.3, glm53 8x4-10240 +4.6, glm53_flash +3.5, 
 k27 +1.4, k3 4x4-2560 +0.5. Worst vs default: glm53 4x4-10240 dirichlet 1.0 (+20.4%), glm53 4x4 hotk (1, 0.5) (+18%).
 Pinning matters where one expert dominates or the skew is smooth (zipf, dirichlet), and only a little for k3 / k27 (64-row
 sub-blocks, many small experts). Not measured: how much of the pin-off cost is the smaller down ring versus the missing slicing.
+
+## CORRECTION (2026-11-30): slicing the hot expert does not re-read its down weights
+
+I wrote above (and told the user) that every slice of the hot expert re-reads its down weights (~7 MB, ~15 us) unless
+`down_weights_per_load`. That is not how the default path works: in `flat_routed_expert_program_factory.cpp`,
+`dn_reg = PIN != 0` (then checked against the down ring size), and the plan sets `down_weight_ring_experts = pin ? 2.0 : 1.5`,
+which equals the gate/up ring's 2 regions - so `down_weights_per_load` is ON whenever pinning is on. The down weights of a
+load are read once into the load's ring region and freed after its last use, as the gate/up weights are. The comment in
+`expert_schedule.hpp` ("Down weights are not pinned: each chunk reads ... again, unless down_weights_per_load") describes
+the pin = 0 case, where nothing is sliced anyway.
+Consequences: (1) there is no per-slice re-read cost; (2) the explanation offered for 'cold 1 beats cold 2 on zipf' (fewer
+chunks -> fewer re-reads) is unsupported - the measurement stands, the mechanism is unknown; (3) a second sliced hot expert
+(one phase after the first, reusing the freed pinned region) needs neither extra gate/up nor extra down ring space; its cost
+would be the entries and the cold experts to share, and the region-assignment rule in `assign_ring_regions` has to be checked
+for two pinned loads in sequence; (4) the 'pin off' measurement also changed the down ring (1.5 experts, no per-load reads);
+the other half of that confound - the slicing - is the dominant part by the family pattern (hot-expert routings lose most)
+but the split was not measured.
