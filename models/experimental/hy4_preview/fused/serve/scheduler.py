@@ -200,6 +200,10 @@ class Scheduler:
         # last decode pass did not queue the next one ahead (None: it did)
         self._walk = getattr(engine, "walk", False) is True
         self._walk_why = "first"
+        # A host that steps this loop (``turn``) and holds what arrives BETWEEN two turns in a queue of its own (the
+        # vLLM adapter: the engine reads its input queue between two steps): a function that says whether something
+        # waits there. _walk_still asks it, as it asks for ``_incoming``: no pass is queued ahead past it.
+        self.pending = None
         # a decode pass by (conversations decoding, rows in use): passes, the engine's seconds, committed tokens
         self.joint = {}
         self.c = {  # counters
@@ -370,40 +374,77 @@ class Scheduler:
     def _loop(self) -> None:
         while not self._stop:
             self._wake.clear()
-            self._take_incoming()
-            if self._walk and self.engine.in_flight:
-                # (a decode pass is queued ahead of this loop: it is the next device call, as it is. Cancels, the
-                # admission (a copy inside the pool is a device call), a clear and the policy wait one iteration)
-                self._decode_pass_walk()
-                continue
-            if self._clear_asked:
-                self._apply_clear()
-            if self._work_area_asked:
-                self._apply_work_area()
-            if self._policy_next is not None:
-                asked, self._policy_next = self._policy_next, None
-                self.policy = pol.make(*asked, self.cfg.prefill_cap)
-                self._decode_since_prefill = 0
-            if self._park_next is not None:
-                self.park, self._park_next = self._park_next, None
-            self._drop_cancelled()
-            self._admit()
-            view = self._view()
-            what = self.policy.choose(view)
-            if what == pol.PREFILL:
-                self._prefill_pass()
-            elif what == pol.DECODE:
-                if self._walk:
-                    self._decode_pass_walk()
-                else:
-                    self._decode_pass()
-            else:
+            if self._turn() == pol.IDLE:
                 t0 = time.perf_counter()
                 self._wake.wait(timeout=0.5)
                 self.c["idle_s"] += time.perf_counter() - t0
+        self._rest()
+
+    def _turn(self) -> str:
+        """One iteration of the loop: what arrived, the orders of other threads, the admission, the policy's choice
+        and AT MOST ONE pass on the device. Returns what it ran (policy.PREFILL / DECODE; IDLE: nothing to run)."""
+        self._take_incoming()
+        if self._walk and self.engine.in_flight:
+            # (a decode pass is queued ahead of this loop: it is the next device call, as it is. Cancels, the
+            # admission (a copy inside the pool is a device call), a clear and the policy wait one iteration)
+            self._decode_pass_walk()
+            return pol.DECODE
+        if self._clear_asked:
+            self._apply_clear()
+        if self._work_area_asked:
+            self._apply_work_area()
+        if self._policy_next is not None:
+            asked, self._policy_next = self._policy_next, None
+            self.policy = pol.make(*asked, self.cfg.prefill_cap)
+            self._decode_since_prefill = 0
+        if self._park_next is not None:
+            self.park, self._park_next = self._park_next, None
+        self._drop_cancelled()
+        self._admit()
+        view = self._view()
+        what = self.policy.choose(view)
+        if what == pol.PREFILL:
+            self._prefill_pass()
+        elif what == pol.DECODE:
+            if self._walk:
+                self._decode_pass_walk()
+            else:
+                self._decode_pass()
+        return what
+
+    def _rest(self) -> None:
         if self._walk and self.engine.in_flight:  # (stopped with a pass queued ahead: the device at rest before the close)
             self.c["walk_dropped"] = self.c.get("walk_dropped", 0) + 1
             self.engine.drop_flight()
+
+    # ---- the loop driven from outside (a host that owns the thread of the device and steps it: the vLLM adapter) ----
+    def turn(self) -> str:
+        """``_turn`` for a caller that IS the device's thread and has no ``start`` / ``run_here`` loop of this class
+        running: one iteration, at most one device pass. The caller calls it again at once unless it returns
+        policy.IDLE (then: when it has submitted or cancelled something, or after a short wait). An exception of
+        the pass ends the requests in flight with an error, as the loop's thread does, and is raised to the caller."""
+        if self.fatal is not None:
+            return pol.IDLE
+        self.thread = threading.current_thread()
+        self._wake.clear()
+        try:
+            return self._turn()
+        except BaseException:
+            import traceback
+
+            self.fatal = traceback.format_exc()
+            print(self.fatal, flush=True)
+            for req in list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+                req.emit(None, "error: the device thread stopped")
+            raise
+
+    def rest(self) -> None:
+        """The outside driver's end: no pass stays queued ahead (the walk), the requests in flight end with an error."""
+        self._stop = True
+        if self.fatal is None:
+            self._rest()
+        for req in list(self._incoming) + list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+            req.emit(None, "error: the server is stopping")
 
     def _view(self) -> pol.View:
         # (a parked request is bound: it counts as a row that decodes, in rows_active and in ``decoding``. It is in
@@ -800,6 +841,7 @@ class Scheduler:
             self._stop or self._incoming or self._clear_asked or self._policy_next is not None
             or self._block_max_next is not None or self._grid_next is not None or self._park_next is not None
             or any(r is not None and r.cancelled for r in self.rows)
+            or (self.pending is not None and self.pending())
         )  # fmt: skip
 
     def _walk_ahead(self, active, blocks):

@@ -78,11 +78,25 @@ class BoardEngine:
         """Open the mesh and build the model (PrefillDecodeModel.open's arguments; pool_frames defaults to "auto")."""
         from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
 
+        return cls._built(PrefillDecodeModel.open, kwargs)
+
+    @classmethod
+    def on_mesh(cls, mesh_device, factory=None, **kwargs) -> "BoardEngine":
+        """``open`` on a mesh SOMEONE ELSE opened and will close (a vLLM worker's): the same arguments, the model
+        built by ``factory(mesh_device, **arguments)`` (default: PrefillDecodeModel)."""
+        if factory is None:
+            from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel as factory
+
+        return cls._built(lambda **kw: factory(mesh_device, **kw), kwargs)
+
+    @classmethod
+    def _built(cls, build, kwargs) -> "BoardEngine":
+        kwargs = dict(kwargs)
         kwargs.setdefault("pool_frames", "auto")
         clock = kwargs.pop("pass_clock", None)
         sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
         spin = kwargs.pop("spin_wait", None)  # (serve/spin_wait.py: the host busy for most of a pass's wait)
-        engine = cls(PrefillDecodeModel.open(**kwargs), clock=clock)
+        engine = cls(build(**kwargs), clock=clock)
         if sync is not None:
             engine.model.dm.sync_before_read = bool(sync)
         if spin:

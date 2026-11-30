@@ -18,18 +18,28 @@
 # The log is $HY4_LOGS/<log-name>.log (appended).
 #
 # Env:
-#   HY4_VLLM_CLASS      engine (default): generator_vllm_engine.HYV4EngineForCausalLM (the prefill stack, the pool,
+#   HY4_VLLM_CLASS      sched: generator_vllm_sched.HYV4ScheduledForCausalLM: the serving loop's own Scheduler decides
+#                       every device pass (the plugin's model-scheduled path). HY4_VLLM_SERVE: ServeConfig fields as
+#                       JSON; HY4_VLLM_ADMIN_PORT: /stats and /admin on a second port; HY4_VLLM_OUT: the loop's
+#                       records. SEQS is then the requests vLLM hands the loop at once (default 64), and BLOCK, MNBT
+#                       and --speculative-config have no meaning.
+#                       engine (default): generator_vllm_engine.HYV4EngineForCausalLM (the prefill stack, the pool,
 #                       the fused decode model); topup: generator_vllm_topup.HYV4EngineTopUp (the same, and the lower
 #                       half of a freed frame copied instead of prefilled again); decode: generator_vllm.HYV4ForCausalLM
 #                       (decode-only: a prompt is fed token by token); or module.path:Class
-#   verify blocks       HY4_VLLM_MODEL_ARGS with "draft_steps" and, as an argument,
-#                       --speculative-config '{"method": "custom_class", "model": "vllm_tt_plugin.model_owned_drafter",
-#                       "num_speculative_tokens": 1}'; HY4_VLLM_BLOCK_RULE young (default) | equal
+#   verify blocks       HY4_VLLM_MODEL_ARGS with "draft_steps" (0 .. 2: blocks of up to 2 + draft_steps rows) and, as
+#                       an argument, --speculative-config '{"method": "custom_class", "model":
+#                       "vllm_tt_plugin.model_owned_drafter", "num_speculative_tokens": K}' (K = 1 .. 1 + draft_steps);
+#                       HY4_VLLM_BLOCK_RULE auto (default: short with the plugin's output budgets) | short | young |
+#                       equal; HY4_VLLM_ACCEPT_HIST, HY4_VLLM_DRAFT_PASS_S, HY4_VLLM_DEAL_LOG (generator_vllm_engine.py)
 #   HY4_VLLM_MODEL, HY4_VLLM_MODEL_ARGS     the class's model factory and its keyword arguments (JSON)
 #   HY4_VLLM_MOCK=1     the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock
 #   HY4_KTREE           the tt-metal worktree with the model's Python and kernels (default: this file's)
 #   HY4_KBUILD          the tt-metal BUILD for Python >= 3.11 whose python_env has vLLM and the plugin installed
 #                       (default /mnt/data/zni/hy4/kernel/tt-metal-py312)
+#   HY4_PLUGIN          a checkout of the plugin to use INSTEAD of the one the env has installed (its src/ goes first
+#                       on PYTHONPATH; the env is not changed)
+#   HY4_VLLM_CPUS       the server's processes at nice 19 on these cores (taskset -c list; mock runs beside others)
 #   MAX_LEN (65536), SEQS (8), BLOCK (8192: a pool frame), MNBT (4096: one pass of the prefill stack a step),
 #   TT_EXTRA            JSON merged into --additional-config's "tt" (decode_interleave_*, sample_on_device_mode, ...)
 #   TRACE_REGION        bytes (default 268435456), GEN_CONFIG (--override-generation-config JSON), REASONING (1)
@@ -51,6 +61,10 @@ ss -ltn 2>/dev/null | grep -q ":$PORT " && { echo "[vllm] port $PORT is in use";
 cd "$tree" || exit 2  # (the model's kernel sources resolve against the CWD first)
 source "$BUILD/python_env/bin/activate"
 export TT_METAL_HOME=$BUILD TT_METAL_RUNTIME_ROOT=$BUILD PYTHONPATH=$tree:$BUILD/ttnn:$BUILD/tools
+if [ -n "${HY4_PLUGIN:-}" ]; then  # (a checkout of the plugin in front of the one the env has installed)
+    [ -d "$HY4_PLUGIN/src/vllm_tt_plugin" ] || { echo "[vllm] no plugin in $HY4_PLUGIN"; exit 2; }
+    export PYTHONPATH=$HY4_PLUGIN/src:$PYTHONPATH
+fi
 export TT_METAL_CACHE=/mnt/data/zni/hy4/kernel/jit-cache
 export HY4_HF_MODEL=${HY4_HF_MODEL:-/mnt/data/zni/models/Hy4-preview}
 export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-/mnt/data/zni/hy4/decode-cache/weights}
@@ -71,25 +85,36 @@ case "${HY4_VLLM_CLASS:-engine}" in
     engine) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM ;;
     topup) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_topup:HYV4EngineTopUp ;;
     decode) cls=models.experimental.hy4_preview.fused.serve.generator_vllm:HYV4ForCausalLM ;;
+    sched) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_sched:HYV4ScheduledForCausalLM ;;
     *) cls=$HY4_VLLM_CLASS ;;
 esac
 export TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=$cls"
-MAX_LEN=${MAX_LEN:-65536}; SEQS=${SEQS:-8}; BLOCK=${BLOCK:-8192}; MNBT=${MNBT:-4096}
+MAX_LEN=${MAX_LEN:-65536}; BLOCK=${BLOCK:-8192}; MNBT=${MNBT:-4096}
+# class sched: the loop owns the store, the prefix reuse, the passes and the drafts: vLLM gets no KV block, no prefix
+# cache, no chunked prefill and no sampling mode, and hands a request to the loop when it arrives (SEQS at once)
+if [ "${HY4_VLLM_CLASS:-engine}" = sched ]; then SEQS=${SEQS:-64}; export HY4_TT_OWN=1; else SEQS=${SEQS:-8}; export HY4_TT_OWN=0; fi
 TT=$(python - <<EOF
 import json, os
 tt = {"trace_mode": "decode_only", "trace_region_size": int(os.environ.get("TRACE_REGION", 268435456)),
-      "l1_small_size": 32768, "dispatch_core_axis": "col", "sample_on_device_mode": "all",
-      "prefill_chunk_alignment": 4096}
+      "l1_small_size": 32768, "dispatch_core_axis": "col"}
+if os.environ["HY4_TT_OWN"] == "1":
+    tt.update(enable_model_warmup=False)
+else:
+    tt.update(sample_on_device_mode="all", prefill_chunk_alignment=4096)
 tt.update(json.loads(os.environ.get("TT_EXTRA", "{}")))
 print(json.dumps({"tt": tt}))
 EOF
 )
 GEN_CONFIG=${GEN_CONFIG:-'{"temperature": 0.0, "max_new_tokens": null}'}
 ARGS=(serve "$HY4_HF_MODEL" --served-model-name tencent/Hy4-preview --port "$PORT"
-      --data-parallel-size 1 --max-num-seqs "$SEQS" --max-model-len "$MAX_LEN" --block-size "$BLOCK"
+      --data-parallel-size 1 --max-num-seqs "$SEQS" --max-model-len "$MAX_LEN"
       --additional-config "$TT" --override-generation-config "$GEN_CONFIG" --enable-prompt-tokens-details)
-if [ "${HY4_VLLM_CLASS:-engine}" != decode ]; then
-    ARGS+=(--enable-chunked-prefill --max-num-batched-tokens "$MNBT" --enable-prefix-caching)
+if [ "$HY4_TT_OWN" = 1 ]; then
+    ARGS+=(--no-async-scheduling)
+elif [ "${HY4_VLLM_CLASS:-engine}" != decode ]; then
+    ARGS+=(--block-size "$BLOCK" --enable-chunked-prefill --max-num-batched-tokens "$MNBT" --enable-prefix-caching)
+else
+    ARGS+=(--block-size "$BLOCK")
 fi
 # REASONING=0: no reasoning / tool-call parsers (everything the model writes is streamed as content, as server.py does)
 [ "${REASONING:-1}" = 1 ] && ARGS+=(--reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice)
@@ -141,9 +166,13 @@ echo "$quiet"
     echo "$quiet"
     echo "vllm ${ARGS[*]}"
     echo "HY4_VLLM_MODEL=${HY4_VLLM_MODEL:-} HY4_VLLM_MODEL_ARGS=${HY4_VLLM_MODEL_ARGS:-}"
+    echo "HY4_VLLM_SERVE=${HY4_VLLM_SERVE:-} HY4_VLLM_ADMIN_PORT=${HY4_VLLM_ADMIN_PORT:-} HY4_VLLM_OUT=${HY4_VLLM_OUT:-} plugin=${HY4_PLUGIN:-the env's}"
+    echo "switches: $(env | grep -E '^HY4_' | grep -vE '^HY4_(VLLM|KTREE|KBUILD|HF_MODEL|LOGS|LOCK|PLUGIN|TT_OWN)' | sort | tr '\n' ' ')PREFILL_TTNN_CACHE=$PREFILL_TTNN_CACHE"
 } >> "$log"
+PRE=()
+[ -n "${HY4_VLLM_CPUS:-}" ] && PRE=(nice -n 19 taskset -c "$HY4_VLLM_CPUS")
 # vLLM in a session of its own: its process group is what must be gone before the lock is released
-setsid "$BUILD/python_env/bin/vllm" "${ARGS[@]}" >> "$log" 2>&1 < /dev/null &
+setsid "${PRE[@]}" "$BUILD/python_env/bin/vllm" "${ARGS[@]}" >> "$log" 2>&1 < /dev/null &
 front=$!
 echo "[vllm] pid=$$ front=$front port=$PORT mock=$MOCK lock=$LOCK log=$log (SIGTERM to $$ ends it cleanly)"
 stopping=0

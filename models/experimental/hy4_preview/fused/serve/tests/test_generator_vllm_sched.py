@@ -1,0 +1,419 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""serve/generator_vllm_sched.py (the vLLM model class that hands every request to the serving loop's own Scheduler
+and turns that loop one iteration per engine step) on the host: no device, no vLLM.
+
+The main case: ONE request script (first turns of several lengths, second turns that continue a stored conversation,
+short answers arriving on top of long ones) through
+    a. the serving loop as server.py runs it (Scheduler.start: its own thread, requests submitted to it), and
+    b. the vLLM path: ``serve_step`` called as the plugin's runner calls it from vLLM's engine step (arrivals handed
+       over between two steps, a request ended by vLLM's own count of its tokens, its id among the next step's
+       departures),
+on the same engine (BoardEngine over scripted_pool.ScriptedPoolModel, whose tokens are a function of everything a
+row's frames hold) and a clock that only the engine's operations advance. Required: the same sequence of device
+operations, argument for argument (every copy, every prefill pass with its positions, every table write with its
+rows, every pass of blocks with rows, positions, tokens and drafts: so the same passes, rows and parks), and the
+model's own tokens for every request.
+"""
+
+from __future__ import annotations
+
+import threading
+import time as real_time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from models.experimental.hy4_preview.fused.serve import policy as pol
+from models.experimental.hy4_preview.fused.serve import scheduler as sched_mod
+from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig
+from models.experimental.hy4_preview.fused.serve.generator_vllm_sched import HYV4ScheduledForCausalLM, StepResult
+from models.experimental.hy4_preview.fused.serve.scheduler import Request, Scheduler
+from models.experimental.hy4_preview.fused.serve.scripted_pool import ScriptedPoolModel, expected
+
+FRAME = 8192
+EOS = 7
+# r22's serving form: policy guard 256 / 7 s, queue sjf, the cap, blocks up to 4 by rule short, park K 5 / 256 / 2 s
+FORM = dict(
+    time_scale=0.0, pass_rows=True, rows=8, policy="guard", policy_k=256, max_wait_s=7.0, queue="sjf", prefill_cap=8,
+    block_max=4, block_rule="short", park_rows=5, park_short=256, park_max_s=2.0,
+)  # fmt: skip
+
+
+class Clock:
+    """scheduler.py's ``time``: perf_counter is advanced by the engine's operations and by nothing else."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def perf_counter(self):
+        return self.t
+
+    def __getattr__(self, name):
+        return getattr(real_time, name)
+
+
+class Recorded(BoardEngine):
+    """Every device operation with its arguments, in order; each advances the clock by about what it costs."""
+
+    COST = dict(copy_in=0.002, copy_out=0.003, copy_pool=0.002, prefill=0.9, tables=0.004, blocks=0.026)
+
+    def __init__(self, clock, grid=512, eos_at=None):
+        model = ScriptedPoolModel(max_positions=4 * FRAME, pool_frames=96, draft_steps=2, prefill_grid=grid)
+        super().__init__(model, clock=False)
+        self.vclock, self.ops = clock, []
+
+    def _op(self, name, *what):
+        self.ops.append((name,) + what)
+        self.vclock.t += self.COST[name]
+
+    def copy_in(self, pairs):
+        self._op("copy_in", tuple(map(tuple, pairs)))
+        super().copy_in(pairs)
+
+    def copy_out(self, pairs):
+        self._op("copy_out", tuple(map(tuple, pairs)))
+        super().copy_out(pairs)
+
+    def copy_pool(self, pairs):
+        self._op("copy_pool", tuple(map(tuple, pairs)))
+        super().copy_pool(pairs)
+
+    def prefill_pass(self, start, end, ids):
+        self._op("prefill", int(start), int(end), len(ids), int(ids[start]))
+        super().prefill_pass(start, end, ids)
+
+    def write_tables(self, tables):
+        rows = tuple(tuple(f) for f in tables.get("frames_by_row", tables["frames"]))
+        self._op("tables", rows, tuple(sorted((k, tuple(v)) for k, v in tables.get("blocks", {}).items())))
+        super().write_tables(tables)
+
+    def decode_blocks(self, blocks, ahead=False):
+        self._op("blocks", tuple((b.start, tuple(b.rows), b.position, b.token, tuple(b.drafts), b.want) for b in blocks))
+        return super().decode_blocks(blocks)
+
+
+def script(seed=41):
+    """[(when, prompt, limit)]: when = None (at the start) or (request, tokens): sent once that request has that
+    many tokens (or has ended). Six long answers behind prompts of one to three passes; two waves of short answers
+    on top; second turns of two conversations (the stored prompt, its answer, new text: the store continues them
+    on the 512 grid); a prompt that shares nothing."""
+    rng = np.random.default_rng(seed)
+    text = lambda n: rng.integers(1000, 120000, n).astype(np.int32)
+    out = []
+    for i, (n, m) in enumerate([(600, 700), (4500, 800), (9000, 900), (700, 650), (5200, 750), (800, 850)]):
+        out.append((None, text(n), m))
+    for m in (90, 200):
+        out.append(((0, 40), text(650 + m), m))
+    for m in (64, 150, 30):
+        out.append(((1, 420), text(5000 + m), m))
+    # second turns: request 8 (a short answer of the second wave) and request 4 (a long one), continued (the store's
+    # index is in blocks of 4,096 tokens: a conversation is found again from its first whole block on)
+    for first, extra, m in ((8, 300, 120), (4, 2500, 60)):
+        _, prompt, limit = out[first]
+        again = np.concatenate([prompt, np.asarray(expected(prompt, limit), dtype=np.int32), text(extra)])
+        out.append(((first, limit), again, m))
+    out.append(((2, 880), text(12000), 40))
+    return out
+
+
+class Trace:
+    """What a run leaves: the engine's operations and every request's tokens and end."""
+
+    def __init__(self, eng, texts, reasons, stats):
+        self.ops, self.texts, self.reasons, self.stats = getattr(eng, "ops", None), texts, reasons, stats
+
+
+def due(items, sent, generated, ended):
+    """Indices of the script not sent yet whose condition holds, in the script's order."""
+    out = []
+    for i, (when, _, _) in enumerate(items):
+        if i in sent:
+            continue
+        if when is None or (when[0] in sent and (generated(when[0]) >= when[1] or ended(when[0]))):
+            out.append(i)
+    return out
+
+
+def run_loop(items, cfg, clock, eos_id=None):
+    """a. the loop in its own thread; a request is submitted from the device thread (inside the emit of the token
+    that makes it due), so the loop takes it at its next iteration."""
+    eng = Recorded(clock)
+    sched = Scheduler(cfg, eng, eos_id=eos_id)
+    reqs, texts, reasons = {}, {}, {}
+    cv = threading.Condition()
+
+    def send(i):
+        _, prompt, limit = items[i]
+
+        def emit(tok, fin):
+            if tok is not None:
+                texts[i].append(int(tok))
+            else:
+                with cv:
+                    reasons[i] = fin
+                    cv.notify_all()
+            more()
+
+        texts[i] = []
+        reqs[i] = Request(np.asarray(prompt, dtype=np.int32), limit, emit, ignore_eos=eos_id is None)
+        sched.submit(reqs[i])
+
+    def more():
+        for i in due(items, reqs, lambda j: reqs[j].generated, lambda j: j in reasons):
+            send(i)
+
+    more()
+    sched.start()
+    try:
+        with cv:
+            assert cv.wait_for(lambda: len(reasons) == len(items), 120), f"requests did not end: {sorted(reasons)}"
+    finally:
+        sched.stop()
+    assert sched.fatal is None, sched.fatal
+    return Trace(eng, texts, reasons, sched.stats())
+
+
+def arrival(i, prompt, limit, eos_id=None):
+    return SimpleNamespace(request_id=f"cmpl-{i}", prompt_token_ids=[int(t) for t in prompt], max_tokens=int(limit), eos_token_id=eos_id)
+
+
+def run_vllm(items, cfg, clock, eos_id=None, stop_ids=(), probe=None, engine=None):
+    """b. vLLM's engine step in miniature (EngineCore.step with the plugin's model-scheduled scheduler and runner):
+    schedule (every request that arrived becomes an arrival of this step; the ids of the requests that ended since
+    the last step are its departures) -> the model's serve_step -> update_from_output (the tokens appended one by
+    one under vLLM's stop checks: the request's end token, another stop token, its limit; what follows a stop is
+    dropped)."""
+    eng = engine or Recorded(clock)
+    model = HYV4ScheduledForCausalLM(eng, cfg, eos_id=eos_id)
+    if probe is not None:
+        model.set_pending_input_probe(probe)
+    sent, texts, reasons, live = {}, {}, {}, {}
+    waiting, finished, cached = [], [], {}
+    steps = 0
+
+    def more():
+        for i in due(items, sent, lambda j: len(texts[j]), lambda j: j in reasons):
+            sent[i] = True
+            texts[i] = []
+            waiting.append(i)
+
+    more()
+    while len(reasons) < len(items):
+        steps += 1
+        assert steps < 200000, "the engine does not end"
+        arrivals = [arrival(i, items[i][1], items[i][2], eos_id) for i in waiting]
+        for i in waiting:
+            live[f"cmpl-{i}"] = i
+        departures, waiting[:], finished[:] = tuple(finished), [], []
+        result = model.serve_step(arrivals, departures)
+        assert isinstance(result, StepResult)
+        cached.update({live[rid]: n for rid, n in result.cached_tokens.items() if rid in live})
+        for rid, why in result.errors.items():
+            if rid in live:
+                reasons[live.pop(rid)] = why
+                finished.append(rid)
+        for rid, tokens in result.tokens.items():
+            if rid not in live:
+                continue  # (vLLM ended it before these arrived)
+            i = live[rid]
+            for tok in tokens:
+                texts[i].append(int(tok))
+                why = None
+                if eos_id is not None and tok == eos_id:
+                    why = "stop"
+                elif tok in stop_ids:
+                    why = "stop_id"
+                elif len(texts[i]) >= items[i][2]:
+                    why = "length"
+                if why is not None:
+                    reasons[i] = why
+                    del live[rid]
+                    finished.append(rid)
+                    break
+        more()
+    result = model.serve_step([], tuple(finished))  # (the step that only carries the last departures)
+    assert not result.tokens and model.sched.fatal is None, model.sched.fatal
+    trace = Trace(eng, texts, reasons, model.stats())
+    trace.cached, trace.model, trace.steps = cached, model, steps
+    return trace
+
+
+@pytest.fixture
+def clock():
+    clock, saved = Clock(), sched_mod.time
+    sched_mod.time = clock
+    try:
+        yield clock
+    finally:
+        sched_mod.time = saved
+
+
+def test_the_vllm_path_runs_the_loops_device_steps(clock):
+    """The same script through the loop's own thread and through serve_step: the same device operations in the same
+    order with the same arguments, and every request gets the model's tokens."""
+    items = script()
+    cfg = ServeConfig.load(**FORM)
+    a = run_loop(items, cfg, clock)
+    clock.t = 0.0
+    b = run_vllm(items, cfg, clock)
+    right = {i: expected(p, m) for i, (_, p, m) in enumerate(items)}
+    assert a.texts == right and b.texts == right
+    assert set(a.reasons.values()) == {"length"} and set(b.reasons.values()) == {"length"}
+    assert len(a.ops) == len(b.ops), (len(a.ops), len(b.ops))
+    for n, (x, y) in enumerate(zip(a.ops, b.ops)):
+        assert x == y, f"device operation {n}: the loop {x[:3]} .. the vLLM path {y[:3]} .."
+    # what the script exercises (so that the equality above says something about each rule)
+    kinds = [op[0] for op in a.ops]
+    passes = [op[1] for op in a.ops if op[0] == "blocks"]
+    assert kinds.count("prefill") >= 12 and kinds.count("copy_in") >= 2 and kinds.count("tables") >= 10
+    assert any(len(rows) == 4 for p in passes for _, rows, *_ in p) and any(len(p) >= 6 for p in passes)
+    for key in ("parks", "park_changes", "prefill_passes", "decode_passes", "table_writes", "continued", "new", "draft_rows", "drafts_accepted", "swaps"):
+        assert a.stats[key] == b.stats[key], (key, a.stats[key], b.stats[key])
+    assert a.stats["parks"] > 0 and a.stats["continued"] == 2 and a.stats["prefill_run_max"] <= cfg.prefill_cap
+    # a second turn restarts on the 512 grid below what the store holds; vLLM is told what was reused
+    # (the store keeps a conversation's rows up to its prompt: the answer's are given back when the request ends)
+    assert b.cached[11] == len(items[8][1]) // 512 * 512 == 4608 and b.cached[0] == 0
+    assert b.cached[12] == len(items[4][1]) // 512 * 512 == 5120
+    v = b.stats["vllm"]
+    assert v["arrivals"] == len(items) == v["departures"] and v["cancels"] == 0 and v["errors"] == 0 and v["live"] == 0
+    assert v["steps"]["decode"] == b.stats["decode_passes"] and v["steps"]["prefill"] == b.stats["prefill_passes"]
+    print(f"\nHY4_VSCHED same steps: {len(a.ops)} device operations ({kinds.count('prefill')} prefill passes, {len(passes)} decode passes, "
+          f"{kinds.count('tables')} table writes), parks {a.stats['parks']}, set changes {a.stats['park_changes']}, engine steps {b.steps}")  # fmt: skip
+
+
+@pytest.mark.parametrize("form", [dict(park_rows=0), dict(block_max=1, park_rows=0), dict(policy="ratio", policy_k=4, queue="fifo")])
+def test_the_same_steps_in_other_forms(clock, form):
+    """Without the park rule, without blocks, and under another policy and queue order: still the loop's steps."""
+    items = script(seed=7)
+    cfg = ServeConfig.load(**{**FORM, **form})
+    a = run_loop(items, cfg, clock)
+    clock.t = 0.0
+    b = run_vllm(items, cfg, clock)
+    assert a.ops == b.ops and a.texts == b.texts == {i: expected(p, m) for i, (_, p, m) in enumerate(items)}
+
+
+def test_end_token_ends_the_request_on_both_sides(clock):
+    """A request vLLM ends on the model's end token: the loop ends it on that token itself (no pass runs for it
+    afterwards) and hands the token to vLLM, which stops on it; the same passes as the loop's own."""
+    rng = np.random.default_rng(3)
+    prompts = [rng.integers(1000, 120000, 700 + 40 * i).astype(np.int32) for i in range(3)]
+    eos = [expected(p, 60)[k] for p, k in zip(prompts, (17, 33, 59))]
+    cfg = ServeConfig.load(**{**FORM, "park_rows": 0})
+    for p, e, k in zip(prompts, eos, (17, 33, 59)):
+        clock.t = 0.0
+        a = run_loop([(None, p, 400)], cfg, clock, eos_id=e)
+        clock.t = 0.0
+        b = run_vllm([(None, p, 400)], cfg, clock, eos_id=e)
+        first = expected(p, 60).index(e)  # (the token may come earlier than where it was taken from)
+        assert a.reasons[0] == "stop" and len(a.texts[0]) == first, "the loop does not emit the end token"
+        assert b.reasons[0] == "stop" and b.texts[0] == expected(p, first + 1), "vLLM gets the end token and stops on it"
+        assert a.ops == b.ops
+        assert b.stats["vllm"]["ended_by_loop"] == 1 and b.stats["vllm"]["cancels"] == 0
+
+
+def test_a_stop_of_vllms_own_reaches_the_loop_as_a_cancel(clock):
+    """vLLM ends a request on a stop token the loop does not know (or a stop string, or an abort): the loop learns
+    it from the next step's departures, takes the request off its rows and gives its frames back; the others'
+    tokens are the model's."""
+    rng = np.random.default_rng(5)
+    prompts = [rng.integers(1000, 120000, 800 + 50 * i).astype(np.int32) for i in range(4)]
+    stop = expected(prompts[1], 200)[90]
+    items = [(None, p, 300) for p in prompts]
+    b = run_vllm(items, ServeConfig.load(**FORM), clock, stop_ids={stop})
+    cut = expected(prompts[1], 200).index(stop)
+    assert b.reasons[1] == "stop_id" and b.texts[1] == expected(prompts[1], cut + 1)
+    for i in (0, 2, 3):
+        if stop in expected(prompts[i], 300):
+            continue
+        assert b.reasons[i] == "length" and b.texts[i] == expected(prompts[i], 300)
+    v, s = b.stats["vllm"], b.stats
+    assert v["cancels"] >= 1 and s["cancelled"] == v["cancels"] and v["live"] == 0
+    assert s["rows_bound"] == 0 and s["waiting_prefill"] == 0 and s["parked_now"] == 0
+
+
+def test_a_request_the_loop_refuses_is_an_error(clock):
+    """A prompt beyond the longest conversation: the loop's refusal reaches vLLM as the request's error, the other
+    request is served."""
+    rng = np.random.default_rng(9)
+    good = rng.integers(1000, 120000, 900).astype(np.int32)
+    long = rng.integers(1000, 120000, 4 * FRAME - 10).astype(np.int32)
+    b = run_vllm([(None, good, 50), (None, long, 64)], ServeConfig.load(**FORM), clock)
+    assert b.reasons[0] == "length" and b.texts[0] == expected(good, 50)
+    assert b.reasons[1].startswith("error: prompt") and b.texts[1] == []
+    assert b.stats["vllm"]["errors"] == 1 and b.stats["rejected"] == 1
+
+
+def test_the_engines_input_queue_keeps_a_pass_from_being_queued_ahead():
+    """On an engine that walks (a decode pass queued ahead behind the read of the one before): while the plugin's
+    probe says something waits in vLLM's input queue, no pass is queued ahead; without it they are. The tokens are
+    the text either way."""
+    from models.experimental.hy4_preview.fused.serve.tests import test_device_walk as TW
+
+    def run(probe):
+        cfg = ServeConfig.load(time_scale=0.0, pass_rows=True, rows=8, block_max=4, kv_tokens=400 * FRAME, accept_seed=3, block_rule="short")
+        eng = TW.WalkEngine(cfg)
+        rng = np.random.default_rng(3)
+        items = []
+        for i, m in enumerate((300, 260, 220)):
+            n = 4100 + 300 * i + int(rng.integers(0, 50))
+            items.append((None, rng.integers(1000, 120000, n).astype(np.int32), m))
+            eng.last[n - 1] = n - 1 + m - 1
+        out = run_vllm(items, cfg, Clock(), probe=probe, engine=eng)
+        for i, (_, p, m) in enumerate(items):
+            assert out.texts[i] == [eng.text(len(p) - 1, len(p) - 1 + k) for k in range(1, m + 1)], i
+        assert not eng.problems and eng.wd.c["mismatch"] == 0 and not eng.wd.in_flight
+        return out.stats, eng.wd.c
+
+    stats, c = run(None)
+    assert stats["walk_ahead"] > 0.8 * stats["decode_passes"] and c["device"] > c["host"]
+    held, c2 = run(lambda: True)  # (something always waits: every pass is the host's)
+    assert held.get("walk_ahead", 0) == 0 and c2["device"] == 0 and held["vllm"]["pending_probe"] is True
+    assert held["decode_passes"] == c2["host"]
+
+
+def test_stats_and_close(tmp_path):
+    """What the server's drivers read is in stats(); the files of HY4_VLLM_OUT; release_persistent_capture closes the
+    model once and leaves no request behind."""
+    import json
+
+    rng = np.random.default_rng(1)
+    eng = Recorded(Clock())
+    model = HYV4ScheduledForCausalLM(eng, ServeConfig.load(**FORM), out=str(tmp_path))
+    p = rng.integers(1000, 120000, 5000).astype(np.int32)
+    got, n = [], 0
+    result = model.serve_step([arrival(0, p, 40)], ())
+    while len(got) < 40:
+        got += result.tokens.get("cmpl-0", [])
+        n += 1
+        assert n < 500
+        result = model.serve_step([], ("cmpl-0",) if len(got) >= 40 else ())
+    assert got == expected(p, 40)
+    s = model.stats()
+    for key in ("park", "parks", "park_changes", "parked_now", "policy", "queue", "prefill_grid", "block_max", "kv_conversations", "blocks_by_rows", "passes_by_users_rows", "vllm"):
+        assert key in s, key
+    assert s["policy"].startswith("guard(") and s["queue"] == "sjf" and s["prefill_grid"] == 512 and s["block_max"] == 4
+    assert s["vllm"]["steps"]["prefill"] == 2 and s["vllm"]["steps"]["decode"] == s["decode_passes"]
+    stuck = model.serve_step([arrival(1, rng.integers(1000, 120000, 6000).astype(np.int32), 400)], ())  # (in flight at the close)
+    model.release_persistent_capture()
+    model.release_persistent_capture()
+    assert eng.model.closed == 1 and model.sched._stop
+    record = [json.loads(line) for line in open(tmp_path / "requests.jsonl")]
+    assert record[0]["prompt"] == 5000 and record[0]["generated"] == 40 and record[0]["host"]["vllm_id"] == "cmpl-0"
+    final = json.loads(open(tmp_path / "stats_final.json").read())
+    assert stuck.tokens == {} and final["vllm"]["arrivals"] == 2 and (tmp_path / "prefill_passes.log").read_text().count("prefill rid") == 3
+    assert json.loads(open(tmp_path / "config.json").read())["policy"] == "guard"
+
+
+def test_the_class_declares_the_capability_and_the_defaults():
+    from models.experimental.hy4_preview.fused.serve import generator_vllm_sched as G
+
+    assert HYV4ScheduledForCausalLM.model_capabilities["schedules_device_steps"] is True
+    assert callable(HYV4ScheduledForCausalLM.serve_step)
+    cfg = ServeConfig.load(None, **G.SERVE_DEFAULTS)
+    assert pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap).describe() == (
+        "guard(no prefill while an answer of <= 256 tokens decodes, or after 7 s), at most 8 prefill passes in a row"
+    )
