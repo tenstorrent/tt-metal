@@ -139,4 +139,49 @@ inline void llk_mm_throttle_emit_3mvmul_sequence()
     }
 }
 
+// Emit 0..6 straight-line TTI_NOPs without a RISC-V loop (avoids ~3-4x -O2 loop overhead).
+inline void llk_mm_throttle_emit_unrolled_nops(const std::uint32_t n)
+{
+    switch (n)
+    {
+        case 6:
+            TTI_NOP;
+            [[fallthrough]];
+        case 5:
+            TTI_NOP;
+            [[fallthrough]];
+        case 4:
+            TTI_NOP;
+            [[fallthrough]];
+        case 3:
+            TTI_NOP;
+            [[fallthrough]];
+        case 2:
+            TTI_NOP;
+            [[fallthrough]];
+        case 1:
+            TTI_NOP;
+            break;
+        default:
+            break;
+    }
+}
+
+// Unrolled NOP pad for a 2-face bitmask (bits [1:0], 0..2 MVMULs) used by face_compressed_mm, whose
+// 16-entry FPU replay buffer is 100% full (16-char code_seq). Two halves per 4-face meta give exact
+// per-level ratios: L1 4/5 (80%), L2 4/6 (67%), L3 4/8 (50%), L4 4/10 (40%), L5 4/12 (33%), L6 4/16 (25%).
+template <std::uint32_t variant_bit, std::uint32_t half_idx>
+inline void llk_mm_throttle_emit_face_pair_nops([[maybe_unused]] const std::uint32_t mask2)
+{
+    if constexpr (llk_mm_throttle_enabled<variant_bit>())
+    {
+        constexpr int level = llk_mm_throttle_level();
+        // Map 2-bit mask {00, 01, 10, 11} -> {0, 1, 1, 2} MVMULs -> exact NOP count.
+        constexpr std::uint32_t nops_for_1 = level == 1 ? 0 : level == 2 ? 0 : level == 3 ? 1 : level == 4 ? 2 : level == 5 ? 2 : 3;
+        constexpr std::uint32_t nops_for_2 = level == 1 ? (half_idx == 0 ? 1u : 0u) : level == 2 ? 1 : level == 3 ? 2 : level == 4 ? 3 : level == 5 ? 4 : 6;
+        const std::uint32_t n              = (mask2 == 0) ? 0u : (mask2 == 3 ? nops_for_2 : nops_for_1);
+        llk_mm_throttle_emit_unrolled_nops(n);
+    }
+}
+
 } // namespace ckernel
