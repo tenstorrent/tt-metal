@@ -485,3 +485,27 @@ def test_find_ckpt_reuses_shared_prefix_ring():
     # a ring is only reused if the ids before lo are IDENTICAL (one differing token before lo -> None)
     b2 = b.copy(); b2[1000] ^= 1
     assert st.find_ckpt(b2, 5120) is None and st.find_ckpt(b2, 25600) is None
+
+
+# ---- P_ZC: entries at an exact n ----------------------------------------------------------------------------------------------------------
+def test_zc_store_exact_caps():
+    st = PP.ResidentStore(4, 307200, small="ckpt", multi=True, zc=True)
+    a = ids_of(11, 13001)
+    d = st.begin(a, len(a))
+    assert d.end == 13001 and d.cap == 13001 and d.kind == "cold"  # computes the whole prompt
+    e = st.commit(d, a, ckpt={0: 1}, ckpt_pos=d.last_start)
+    assert e is not None and e.cap == 13001  # cacheable although 13001 is not a block multiple
+    same = st.begin(a, len(a))
+    assert same.kind == "same" and same.base == 13001  # identical prompt: nothing to compute
+    st.commit(same, a)  # (the serve loop commits a 'same' request; it keeps the entry's checkpoints)
+    longer = np.concatenate([a, ids_of(12, 7000)])
+    d2 = st.begin(longer, len(longer))
+    assert d2.kind == "ckpt" and d2.base == d.last_start and d2.base % 32 == 0  # cannot continue from 13001 (not on the 32 grid): restart at the tail checkpoint
+    st.abort(d2)
+    # an n on the 32 grid keeps the normal resume path
+    b = ids_of(13, 20480)
+    db = st.begin(b, len(b))
+    st.commit(db, b)
+    lb = np.concatenate([b, ids_of(14, 9000)])
+    d3 = st.begin(lb, len(lb))
+    assert d3.kind == "resume" and d3.base == 20480

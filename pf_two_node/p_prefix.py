@@ -57,6 +57,11 @@ def plan_end(n, align=0):
     return end, snapshot_cap(end)
 
 
+def plan_end_zc(n):
+    """P_ZC (zero-conversion restore, D runs no tail): P computes the WHOLE prompt: end = cap = n (no 512 / 64 rounding)."""
+    return int(n), int(n)
+
+
 def chunk_plan(base, end, last_start, chunk=CHUNK, kind="resume"):
     """[(lo, hi, last)] of a request that starts at ``base`` (0 = cold, else resumed from a resident slot) and ends at ``end``: the chunks below ``last_start`` on the chunk grid starting at ``base``, then the exact last chunk.
     kind "cont": ONE chunk (base, end, True) (the decoder runs on it; requires end - base <= chunk)."""
@@ -70,12 +75,14 @@ def chunk_plan(base, end, last_start, chunk=CHUNK, kind="resume"):
 SMALL_MODES = ("off", "cont", "ckpt", "both")  # both: small deltas continue from the cap (cont, no recompute), divergences restart at a ring checkpoint (ckpt)
 
 
-def resume_option(cap_e, ckpt_pos, end, ls, small, chunk, max_seq, cap=None):
+def resume_option(cap_e, ckpt_pos, end, ls, small, chunk, max_seq, cap=None, zc=False):
     """how a request ending at ``end`` (exact last chunk start ``ls``) can use a resident prefix of length ``cap_e`` (and an optional ring checkpoint at ``ckpt_pos``): -> (base, kind) | None.
     resume: cap_e <= ls (deployed v2 rule, bit-exact vs same grid [M resume_c]). cont (small deltas, needs device test T2): continue from cap_e with the decoder layers ON as ONE last chunk (the decoder rings at cap_e are valid:
     the previous last chunk wrote them); ckpt (fallback): restart at the checkpoint position p <= ls, recompute layers 0-19 over [p, ls) and the exact tail."""
     if cap is not None and cap_e == cap:
         return cap_e, "same"  # the prompt ends where the resident prefix ends: nothing to compute, the slot (rows + ring at cap) is the answer
+    if zc and cap_e % 32:  # P_ZC: the slot's state ends at an arbitrary n; a chunk can only start on the 32 grid: resume / cont from it are impossible, restart at a checkpoint
+        return (ckpt_pos, "ckpt") if small in ("ckpt", "both") and 0 <= ckpt_pos <= ls else None
     if cap_e <= ls:
         return cap_e, "resume"
     if small in ("cont", "both") and end - cap_e <= chunk and cap_e + chunk <= max_seq:
@@ -130,8 +137,9 @@ class Decision:
 class ResidentStore:
     """K resident slots, one prefix each. Not thread safe by itself: the serve loop (one request at a time on the mesh) is the only writer."""
 
-    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic, enabled=True, small="off", allow_same=True, multi=False, xconv=False, grid_max=0, ckpt_max=64, xconv_min=CHUNK, evict_w=0.0):
+    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic, enabled=True, small="off", allow_same=True, multi=False, xconv=False, grid_max=0, ckpt_max=64, xconv_min=CHUNK, evict_w=0.0, zc=False):
         self.evict_w = float(evict_w)  # 0 = LRU
+        self.zc = bool(zc)  # P_ZC: requests end at n exactly (plan_end_zc); entries hold caps that are not block multiples (keyed by the block floor + an exact ids compare)
         self.multi, self.xconv, self.grid_max, self.ckpt_max, self.xconv_min = bool(multi), bool(xconv), int(grid_max), int(ckpt_max), int(xconv_min)  # new levers (off): checkpoint per turn / cross-conversation prefix / grid checkpoints below grid_max
         self.allow_same = bool(allow_same)  # 'same' (prompt ends at the resident cap, zero compute) needs the snapshot read path of the nosync ack mode
         assert small in SMALL_MODES, small
@@ -145,7 +153,7 @@ class ResidentStore:
     # ---- queries -----------------------------------------------------------------------------------------------------------------------
     def servable(self, n, align=0):
         """can a request of n tokens run at all (v2 rule: the last chunk must fit max_seq, a chunk <= ``chunk`` rows, end >= block)"""
-        end, cap = plan_end(n, align)
+        end, cap = plan_end_zc(n) if self.zc else plan_end(n, align)
         if end < self.block:
             return False, "too_short"
         ls = last_start_exact(end)
@@ -166,14 +174,14 @@ class ResidentStore:
         """-> (slot, base, why_not, kind): the resident slot the request can resume from (longest usable prefix; ``base`` is the position the new request starts at). ``why_not`` names the reason when none qualifies.
         kind xconv (levers xconv): the prompt shares a prefix with an entry that is NOT its own conversation (the common divergence point is far below the entry's cap): restart at a checkpoint of the donor, which stays resident."""
         ids = np.asarray(ids)
-        cap = snapshot_cap(end)
+        cap = int(end) if self.zc else snapshot_cap(end)
         ls = last_start_exact(end)
         chain = chain_hashes(ids[:end], self.block, self.salt) if chain is None else chain
         best, why = None, ""
         for e in self.slots if self.enabled else ():
-            if e is None or e.cap <= 0 or e.cap % self.block:
+            if e is None or e.cap <= 0 or (e.cap % self.block if not self.zc else e.cap < self.block):
                 continue
-            k = key_at(chain, e.cap, self.block) if e.cap <= cap else None
+            k = key_at(chain, e.cap // self.block * self.block if self.zc else e.cap, self.block) if e.cap <= cap else None
             if k is not None and k == e.key and np.array_equal(ids[: e.cap], e.ids):  # (the array_equal is the hash collision guard)
                 if e.pins:  # a pinned base (seed) slot is never rewritten in place: only copied from
                     cand = [q for q in e.ckpts if q <= ls and q >= self.xconv_min]
@@ -183,7 +191,7 @@ class ResidentStore:
                     if best is None or key_ > best[3]:
                         best = (e, max(cand), "xconv", key_)
                     continue
-                opt = resume_option(e.cap, -1, end, ls, self.small, self.chunk, self.max_seq, cap if self.allow_same else None)
+                opt = resume_option(e.cap, -1, end, ls, self.small, self.chunk, self.max_seq, cap if self.allow_same else None, zc=self.zc)
                 if opt is None and self.small in ("ckpt", "both"):
                     cand = [q for q in e.ckpts if q <= ls]
                     opt = (max(cand), "ckpt") if cand else None
@@ -216,7 +224,7 @@ class ResidentStore:
         ok, why = self.servable(n, align)
         if not ok:
             return 0, why
-        end, _ = plan_end(n, align)
+        end, _ = plan_end_zc(n) if self.zc else plan_end(n, align)
         slot, base, w, kind = self.lookup(ids, end)
         return base, (kind if base else (w or "cold"))
 
@@ -228,7 +236,7 @@ class ResidentStore:
         if not ok:
             self.stats["unservable"] += 1
             return None
-        end, cap = plan_end(n, align)
+        end, cap = plan_end_zc(n) if self.zc else plan_end(n, align)
         ls = last_start_exact(end)
         slot, base, why, kind = self.lookup(ids, end)
         evicted = []
@@ -279,7 +287,7 @@ class ResidentStore:
         into another slot because of the floor leaves the older, shorter prefix of the conversation in its slot: it may still serve a later turn whose delta is large enough, and LRU evicts it first."""
         ids = np.asarray(ids)
         chain = chain_hashes(ids[: d.cap], self.block, self.salt)
-        key = key_at(chain, d.cap, self.block)
+        key = key_at(chain, d.cap // self.block * self.block if self.zc else d.cap, self.block)
         self.busy.discard(d.slot)
         if key is None:  # cap not a block multiple (align 0): not cacheable
             return None
@@ -357,7 +365,7 @@ class PMirror:
 
     def predict(self, ids, n, align=0):
         """-> (base, p_seconds): the start position P would use (0 = cold) and the P compute time the router should charge"""
-        end, cap = plan_end(n, align)
+        end, cap = plan_end_zc(n) if getattr(self, "zc", False) else plan_end(n, align)
         chain = chain_hashes(ids[:end], self.block, self.salt)
         ls = last_start_exact(end)
         best = None
