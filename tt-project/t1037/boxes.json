@@ -1,0 +1,5 @@
+{
+ "s6": {"tag": "face", "what": "the woman's face", "box": "320:280:650:315", "frames": [150, 155], "zoom": ["96:96:754:389"], "zoom_at": {}},
+ "s15": {"tag": "counter", "what": "the back counter: pots, tap, knives, plates, tiles", "box": "320:280:844:368", "frames": [150, 155], "zoom": ["130:130:1000:372", "130:130:860:470"], "zoom_at": {}},
+ "s7": {"tag": "wheel", "what": "the rear wheel: spokes, chain, shock spring", "box": "320:280:792:488", "frames": [150, 155], "zoom": ["130:130:960:560", "130:130:800:500"], "zoom_at": {}}
+}

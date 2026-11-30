@@ -1,0 +1,41 @@
+Look rules of the real two-pass (task 1037). Written 2026-11-29 23:54 PST, while this task's first device job (blx04 job 573)
+still waited in the queue: no clip of this task existed, and no crop of one had been opened.
+The yes/no is an AI's look at 2x crops of frames 150-155, not a person's. The shimmer number never changes a yes or no.
+The boxes and the wording are task 1036's (the single-pass sweep), so both tasks' clips are judged on the same region
+by the same rule: /home/smarton/fasth3/private/dense-parity-v1t/single-pass/RULES.txt, boxes in tt-project/t1036/boxes.json
+(copied to tt-project/t1037/boxes.json). Seed 6's rule is task 1033's in card-workflow/CARD.txt.
+
+Seed 6: crop w:h:x:y = 320:280:650:315 (the woman's face), frames 150-155, shown at 2x. Yes only if in all six
+frames the face reads as one face (two eyes, a nose and a mouth in the usual places), the features keep their place
+and shape from frame to frame, and the skin is not broken into dots or patches that change each frame. Anything
+else is no.
+
+Seed 15: crop w:h:x:y = 320:280:844:368 (the back counter right of the chef: pots, the tap, the knives on the wall
+rail, the stack of plates, the tiled wall), frames 150-155, shown at 2x. Yes only if in all six frames the pots, the
+tap, the knives and the plates read as those objects with their parts in the usual places and the tile lines read as
+lines, they keep their place and shape from frame to frame (moving only as the camera moves), and the steel and tile
+surfaces are not broken into dots or patches that change each frame. Anything else is no.
+
+Seed 7: crop w:h:x:y = 320:280:792:488 (the motorcycle's rear wheel: spokes, chain and sprocket, the spring of the
+rear shock), frames 150-155, shown at 2x. Yes only if in all six frames the spokes read as separate straight lines
+and the spring and the chain as regular rows, they keep their place and shape from frame to frame (moving only as
+the camera or the wheel moves), and the metal and the tyre are not broken into dots or patches that change each
+frame. Anything else is no.
+
+How the regions of seeds 15 and 7 were picked (by task 1036, before any new render): the 320x280 window with the
+most fine detail that changes from frame to frame in the study's dense 4-forward clip of the seed
+(/home/smarton/fasth3/data/t1020/out/1bdbeebd963c-ab/dense_s15.mp4 and dense_s7.mp4, frames 144-161, measured by
+tt-project/t1036/region1036.py).
+
+A two-pass clip starts from noise drawn at the small size (896x512), so its picture can be composed differently from
+the single pass of the same seed. The box is tried first, the same in every clip. If the box of a clip holds none of
+the named things:
+- seed 6: the face is found on the whole frame 152 and a 320x280 box is centred on it; the same rule applies there.
+  No person in the frame at all: the row says "no face in the clip" and the call is "not judged".
+- seeds 15 and 7: the call is made on the window tt-project/t1037/region1037.py (a copy of region1036.py) ranks
+  first on that clip itself, by the same wording applied to the fine detail there.
+The row names the box used and says that it was moved.
+
+Row s6-small-pass (the finished small pass of seed 6, decoded at 896x512): the clip is resized to 1344x768 first
+(lanczos), and the same seed-6 box and rule apply to the resized clip. It tells whether the face is already lost in
+the small pass. A face that is whole there but soft from the resize counts as yes (soft is not broken).
