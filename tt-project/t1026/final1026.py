@@ -7,7 +7,8 @@ from pathlib import Path
 
 OUT = Path(os.environ.get("T1026_OUT", "/home/smarton/fasth3/data/t1022/out/4dd5215c522c-oldcases"))
 DEST = Path(os.environ.get("T1026_DEST", "/home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases"))
-ARMS, CLIPS, TARGET = "DFTS", 12, 3.7
+# arms D and T since the coordinator update of 21:18 PST 11-29 (message id 1761)
+ARMS, CLIPS, TARGET = os.environ.get("T1026_ARMS", "DT"), 12, 3.7
 
 
 def rows(name):

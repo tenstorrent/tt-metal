@@ -17,7 +17,8 @@ from pathlib import Path
 OUT = Path(os.environ.get("T1026_OUT", "/home/smarton/fasth3/data/t1022/out/4dd5215c522c-oldcases"))
 DEST = Path(os.environ.get("T1026_DEST", "/home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases"))
 HERE = Path(__file__).resolve().parent
-ARMS, CLIPS = "DFTS", 12
+# arms D and T only (coordinator update of 21:18 PST 11-29, message id 1761): F and S clips a job made stay in OUT
+ARMS, CLIPS = "DT", 12
 
 
 def main():
@@ -40,7 +41,7 @@ def one_pass():
             rec = json.loads(line)
         except ValueError:
             continue  # a line being written
-        if rec.get("kind") != "timed" or "error" in rec:
+        if rec.get("kind") != "timed" or "error" in rec or rec.get("arm") not in ARMS:
             continue
         name = f"{rec['arm']}_{rec['key']}.mp4"
         src, dst = OUT / name, DEST / name
@@ -68,6 +69,8 @@ def one_pass():
         if mark.exists() or sum(r["arm"] == arm for r in order) < CLIPS:
             continue
         text = f"result: arm {arm} done, {CLIPS} clips in {DEST}/"
+        if len(order) == CLIPS * len(ARMS):
+            text += f" ({len(order)} clips with the other arm: all there)"
         done = subprocess.run(["ttp", "note", text], capture_output=True, text=True)
         print(f"note {arm}: rc={done.returncode} {done.stdout.strip()[-200:]} {done.stderr.strip()[-200:]}", flush=True)
         if done.returncode == 0:

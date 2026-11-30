@@ -1,6 +1,6 @@
 # t1026: old test cases for the low-res first-2 look (user msgs 1731, 1734; 19:32 and 19:34 PST 11-29)
 
-48 clips: 10Eros-Max v1.0 Turbo (/home/sulphur/models/v1/v1t.safetensors), text, 10 s, 1344x768, 4 forwards,
+24 clips (48 until the coordinator update of 21:18 PST 11-29: arms F and S dropped): 10Eros-Max v1.0 Turbo (/home/sulphur/models/v1/v1t.safetensors), text, 10 s, 1344x768, 4 forwards,
 cases 1-4 of /home/smarton/chat-run/fx-old/fixtures.json (key video_prompt) x seeds 42-44 x arms D, F, T, S, all on
 the snapshot of ltx-rt 4dd5215c522c (t1022's tree, binaries, kernel cache and weights, read as they are).
 
@@ -23,7 +23,8 @@ the snapshot of ltx-rt 4dd5215c522c (t1022's tree, binaries, kernel cache and we
   batch/run.log).
 - User's folder: /home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases/ (<arm>_ex<case>_s<seed>.mp4 and
   render-seconds.json).
-- Chain: `ttp detach chain1026` from run 3730 (rc file tt-project/state/runs/3730/chain1026.rc; run 3721's died
+- Chain: `ttp detach chain1026` from run 3740 (rc file tt-project/state/runs/3740/chain1026.rc; run 3730's was
+  stopped at 21:24 PST for the relaunch with arms D and T; run 3721's died
   with the host reboot of 20:12 PST 11-29, run 3725's ended failed with job 529); state chain1026oldcases.state, results chain1026oldcases.results,
   end marker chain1026oldcases.done. After another reboot: relaunch the same command
   (`ttp detach chain1026 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1026/chain1026.sh 4dd5215c522c`);
@@ -70,11 +71,44 @@ the snapshot of ltx-rt 4dd5215c522c (t1022's tree, binaries, kernel cache and we
   its whole limit: about 22:59 PST. Request to sulphur to let 540 pass: note 395719f914339ce5 (20:52 PST), no
   answer seen. Nothing cancelled or preempted.
 
-## Next step (when the chain's rc file exists)
-1. `cat chain1026oldcases.results`; `python3 tt-project/t1026/final1026.py` (read only: per arm the clips in the
-   user's folder of 12, mean render seconds beside 3.7 s, job ids, the path fields, mismatches from
-   proof-mismatch.jsonl and one clip's stage times for the reconcile line; 48 clips wanted); `cat noted-*`.
-2. Fewer than 48 and the chain ended: read batch/run.log's last lines and first error, fix, relaunch the same
-   chain (the driver resumes; clips on disk are kept).
-3. 48 there: remove the rank line (commit in the harness repo), `tp-commit` this folder's changed tracked files,
-   hand off done with per arm: clips of 12, mean render seconds beside 3.7 s, job ids, the path-proof lines.
+- 21:19 PST: job 540 started (its wait in the queue: 1787 s). Arm list of that job: D, F, T, S (set when it started).
+- 21:22 PST (run 3740, coordinator update of 21:18 PST, message id 1761: arms D and T only, 24 clips; the
+  root-cause tasks 1029 and 1030 go first): job 540 was already running when the update was read, so it was left to
+  end (not withdrawn). Done in this order:
+  - `collect1026.py` links only D and T clips (installed before the job's first F row; no F or S clip ever reached
+    the user's folder). F clips the job made stay in the job's output folder.
+  - rank: "1026": 2 in harness/bin/fasth3-blx04-ranks.json (harness commit 059656f5); 1030 is listed at 1 and 1029
+    takes 1 from its task record's priority.
+  - `run1026.sh`: label oldcases sets T1022_ARMS=D,T; `T1026_CHECK_ONLY=1` ends it after the input check (host side).
+  - `chain1026.sh`: before a new submit it (1) ends without a job when 12 D and 12 T clips are in the user's
+    folder, (2) waits until the broker lists a job of t1029 and one of t1030, or 22:00 PST, checked every 30 s,
+    (3) runs the broken-link find and run1026.sh's input check on the host (a miss stops the chain, exit 12).
+  - the old chain (run 3730) stopped with `ttp detach --stop-pids old-chain-3730.pids` (its two shells only, rc
+    143; the broker job untouched: `ttp detach --stop` would also have stopped job 540), the new one started from
+    run 3740 and adopted job 540.
+  - `final1026.py` prints arms D and T (T1026_ARMS=DFTS for the rows of all four).
+- 21:22 PST: arm D complete, 12 clips in the user's folder; note `result: arm D done, 12 clips in ...` sent by the
+  collector (marker noted-D).
+
+- 21:26 PST: arm T complete, 12 clips in the user's folder; note `result: arm T done, 12 clips in ... (24 clips
+  with the other arm: all there)` sent by the collector (marker noted-T). ffprobe of all 24: h264 1344x768, 243
+  frames, 10.125 s, aac sound.
+- 21:28 PST: job 540 ended, completed, exit 0, 511.6 s on the device (its start-time arm list ran to the end: 12
+  clips each of D, F, T, S). The chain (run 3740) ended with it, fail=0, rc 0: no further job was submitted, so the
+  release wait for 1029/1030 was never needed. Nothing of t1026 is queued or running (broker status 21:30 PST:
+  quad's 541 running, t1030's 544 queued; `ttp detach --list`: all four chain1026 entries ended or lost).
+- F and S (dropped by the update of 21:18 PST) are only in the job folder
+  /home/smarton/fasth3/data/t1022/out/4dd5215c522c-oldcases/ (12 clips each, rows in results.jsonl: F mean 8.46 s,
+  S mean 6.20 s); none in the user's folder, none in render-seconds.json.
+- One path-proof mismatch (proof-mismatch.jsonl): D_ex4_s42 compiled 22 programs inside its timed pass, so its
+  9.27 s holds compile time; the other 11 D clips are 8.82-8.94 s (mean 8.86 s; 8.90 s with it). A timing matter
+  only: the clip is the same dense path as the rest (sol_steps and sparse fields equal).
+- 21:31 PST: rank line of 1026 removed from harness/bin/fasth3-blx04-ranks.json (harness commit ccf93614).
+- Ledger: #6711 (the two folders) and #6713 (the restored v1t weights leaf at t807's path, which 20 other task
+  folders link to) stay, each with its end date.
+
+## Ended (run 3740, 21:31 PST 11-29)
+Delivered: /home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases/ with 12 D and 12 T clips and
+render-seconds.json (24 rows), all from broker job 540. `python3 tt-project/t1026/final1026.py` prints the
+hand-off table from the job's own rows (`T1026_ARMS=DFTS` adds nothing for F and S: it counts the user's folder).
+Not done: arms F and S for the user (dropped); no scores, no verdict.

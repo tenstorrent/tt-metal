@@ -61,12 +61,14 @@ NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.s
 NEED="$NEED $E/text_encoder $E/vae_decoder_t7_h16_w16_pxdenorm $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3"
 NEED="$NEED $LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json $D/cases.json $D/drive_t1026.py $D/fasth3_ab.py $TT_METAL_CACHE"
 for f in $NEED; do [ -r $f ] || die "missing $f"; done
+# chain1026.sh runs this check on the host before each resubmit (job 529 died on it after half an hour of queue)
+[ -z "$T1026_CHECK_ONLY" ] || { echo "[t1026] inputs ok"; exit 0; }
 O=$R/out/${SHA:0:12}-$LABEL
 rm -f $O/done $O/stopped
 OUT=$O/batch; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 export HOME=$OUT/home T1022_ROOT=$O T1022_CASES=$D/cases.json T1022_DIR=$D
 case $LABEL in
-  oldcases) export T1022_ARMS=D,F,T,S ;;
+  oldcases) export T1022_ARMS=D,T ;;  # F and S dropped (coordinator update of 21:18 PST 11-29, message id 1761)
   *) die "label $LABEL: oldcases" ;;
 esac
 export T1022_DEADLINE=$((END - 40)) T1022_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
