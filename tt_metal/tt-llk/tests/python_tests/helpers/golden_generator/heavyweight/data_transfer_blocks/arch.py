@@ -172,9 +172,9 @@ _WH_BH_EARLY_CONVERSION = {
     DataFormat.Float16_b: (BF16_MANT_BITS, True),
     # Block floats leave early as E8M6; the late stage applies the shared block
     # exponent as a bit-slice, so it drops the low bits on every architecture.
-    DataFormat.Bfp8_b: (E8M6_MANT_BITS, False),
-    DataFormat.Bfp4_b: (E8M6_MANT_BITS, False),
-    DataFormat.Bfp2_b: (E8M6_MANT_BITS, False),
+    DataFormat.Bfp8_b: (E8M6_MANT_BITS, True),
+    DataFormat.Bfp4_b: (E8M6_MANT_BITS, True),
+    DataFormat.Bfp2_b: (E8M6_MANT_BITS, True),
 }
 
 # The multiplier's phase split, as (srcA, srcB) mantissa bits per phase. srcA
@@ -267,15 +267,8 @@ class BlackholeArch(ArchGolden):
     pack = Pack(
         _BLACKHOLE_L1,
         early_conversion=_WH_BH_EARLY_CONVERSION,
-        truncating_outputs=frozenset(
-            {
-                DataFormat.Fp8_e4m3,
-                DataFormat.Float16_b,
-                DataFormat.Bfp8_b,
-                DataFormat.Bfp4_b,
-                DataFormat.Bfp2_b,
-            }
-        ),
+        truncating_outputs=frozenset({DataFormat.Fp8_e4m3}),
+        truncating_from_16_bit_dest=frozenset({DataFormat.Float16_b}),
     )
 
 

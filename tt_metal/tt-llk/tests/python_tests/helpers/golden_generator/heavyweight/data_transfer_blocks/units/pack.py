@@ -55,6 +55,7 @@ class Pack:
         promotes_outlier_to_32_bit_dest: bool = True,
         gasket_converts_wide_dest: bool = True,
         truncating_outputs: FrozenSet[DataFormat] = frozenset(),
+        truncating_from_16_bit_dest: FrozenSet[DataFormat] = frozenset(),
         early_conversion: Optional[Mapping[DataFormat, Tuple[int, bool]]] = None,
     ) -> None:
         #: Legal ``Dest -> L1`` pairs, the pack-side counterpart of the
@@ -81,6 +82,11 @@ class Pack:
         #: here is quantized before they see it.
         self.truncating_outputs = truncating_outputs
 
+        #: Output formats truncated only out of a **16-bit** Dest. From a
+        #: 32-bit one the gasket has already converted, so the packer has
+        #: nothing left to truncate and rounds instead.
+        self.truncating_from_16_bit_dest = truncating_from_16_bit_dest
+
         #: What the early conversion keeps, by output format: the explicit
         #: mantissa bits, and whether getting there rounds. The packer converts
         #: in two stages and runs ReLU and the edge mask between them, so a
@@ -90,6 +96,15 @@ class Pack:
         self.early_conversion = early_conversion or {}
 
         self.l1 = l1
+
+    def truncates_to(self, l1_format: DataFormat, dest_format: DataFormat) -> bool:
+        """Whether this packer truncates converting `dest_format` to `l1_format`."""
+        if l1_format in self.truncating_outputs:
+            return True
+        return (
+            l1_format in self.truncating_from_16_bit_dest
+            and dest_format not in DEST_32_BIT_FORMATS
+        )
 
     def check_pack_pair(self, dest_format: DataFormat, l1_format: DataFormat) -> None:
         """Refuse a ``Dest -> L1`` pair this architecture's packer cannot do.
@@ -200,7 +215,7 @@ class Pack:
                 # A packer that truncates on the way to this output truncates
                 # here too. Rounding early would survive the late stage and move
                 # the bytes on a path with no effect to justify it.
-                if stage_rounds and l1_format not in self.truncating_outputs:
+                if stage_rounds and not self.truncates_to(l1_format, dest_format):
                     values = round_mantissa_even(values, early_bits)
                 else:
                     values = truncate_mantissa(values, early_bits)
@@ -212,7 +227,7 @@ class Pack:
             edge_mask=edge_mask,
             edge_mask_masked_when_set=self.edge_mask_masked_when_set,
         )
-        if l1_format in self.truncating_outputs:
+        if self.truncates_to(l1_format, dest_format):
             truncated = truncate_to_l1_lattice(values, l1_format)
             if truncated is None:
                 warnings.warn(
