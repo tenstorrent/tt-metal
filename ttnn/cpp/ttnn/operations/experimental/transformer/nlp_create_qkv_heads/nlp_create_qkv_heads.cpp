@@ -126,7 +126,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> nlp_create_qkv_heads(
     const bool kv_tied,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<std::vector<std::optional<Tensor>>>& optional_output_tensors,
-    const bool runtime_rows) {
+    const bool runtime_rows,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     TT_FATAL(num_q_heads > 0, "num_q_heads must be greater than 0");
     const uint32_t num_kv_heads_val = num_kv_heads.value_or(num_q_heads);
     // Every head takes at least one column, so bounding the head counts by the width they split also keeps
@@ -222,6 +223,11 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> nlp_create_qkv_heads(
             "nlp_create_qkv_heads does not support output_tensors with a sub-tile head_dim ({}); the row-major "
             "fallback allocates its own outputs",
             head_dim);
+        // permute takes no placement, so the row-major route cannot keep to sub_core_grids.
+        TT_FATAL(
+            !sub_core_grids.has_value(),
+            "nlp_create_qkv_heads does not support sub_core_grids with a sub-tile head_dim ({})",
+            head_dim);
         return nlp_create_qkv_heads_subtile_head_dim(
             input_tensor_q,
             input_tensor_kv,
@@ -244,7 +250,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> nlp_create_qkv_heads(
         memory_config,
         optional_output_tensors,
         std::nullopt,
-        runtime_rows);
+        runtime_rows,
+        sub_core_grids);
 }
 
 std::tuple<Tensor, Tensor> nlp_create_q_heads_split(

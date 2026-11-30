@@ -45,5 +45,8 @@ struct NLPConcatHeadsDeviceOperation {
 
 namespace ttnn::prim {
 Tensor nlp_concat_heads(
-    const Tensor& input_tensor, const std::optional<MemoryConfig>& memory_config, bool runtime_rows = false);
+    const Tensor& input_tensor,
+    const std::optional<MemoryConfig>& memory_config,
+    bool runtime_rows = false,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 }  // namespace ttnn::prim

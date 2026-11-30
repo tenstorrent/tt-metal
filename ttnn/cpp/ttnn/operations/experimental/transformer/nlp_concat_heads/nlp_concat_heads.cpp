@@ -50,7 +50,10 @@ ttnn::Tensor nlp_concat_heads_subtile_head_dim(
 }  // namespace
 
 ttnn::Tensor nlp_concat_heads(
-    const Tensor& input_tensor, const std::optional<MemoryConfig>& memory_config, bool runtime_rows) {
+    const Tensor& input_tensor,
+    const std::optional<MemoryConfig>& memory_config,
+    bool runtime_rows,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     // TILE-aligned head dims keep the fused TM kernel.
     if (input_tensor.logical_shape()[3] % tt::constants::TILE_WIDTH != 0) {
         // The composite fallback is shape-specific and cannot take a runtime row count.
@@ -59,9 +62,15 @@ ttnn::Tensor nlp_concat_heads(
             "nlp_concat_heads: runtime_rows needs a head dim that is a multiple of {} (got {})",
             tt::constants::TILE_WIDTH,
             input_tensor.logical_shape()[3]);
+        // permute takes no placement, so the composite cannot keep to sub_core_grids.
+        TT_FATAL(
+            !sub_core_grids.has_value(),
+            "nlp_concat_heads: sub_core_grids needs a head dim that is a multiple of {} (got {})",
+            tt::constants::TILE_WIDTH,
+            input_tensor.logical_shape()[3]);
         return nlp_concat_heads_subtile_head_dim(input_tensor, memory_config);
     }
-    return ttnn::prim::nlp_concat_heads(input_tensor, memory_config, runtime_rows);
+    return ttnn::prim::nlp_concat_heads(input_tensor, memory_config, runtime_rows, sub_core_grids);
 }
 
 }  // namespace ttnn::experimental
