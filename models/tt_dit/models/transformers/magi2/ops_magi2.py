@@ -174,6 +174,20 @@ def swiglu7(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: flo
 
 # ---------------------------------------------------------------- multi-head MoE
 
+ROUTER_PIECES = 5
+
+
+def mantissa_pieces(t: torch.Tensor, pieces: int = ROUTER_PIECES, bits: int = 3) -> list[torch.Tensor]:
+    """t ~= sum of `pieces` tensors, each value rounded to `bits` fractional mantissa bits (<= bits + 1 significant
+    bits, exact in bf16). 5 pieces of 3 bits keep ~20 bits of t."""
+    out, rest = [], t.double()
+    for _ in range(pieces):
+        m, e = torch.frexp(rest)
+        piece = torch.ldexp(torch.round(m * 2**bits) / 2**bits, e)
+        out.append(piece.bfloat16())
+        rest = rest - piece
+    return out
+
 
 class MultiHeadMoEDense:
     """MAGI-2 CoreMultiHeadMoE forward on one device (or one device's experts: pass `heads`).
@@ -192,17 +206,13 @@ class MultiHeadMoEDense:
         self.router_compute = _hifi4(device)
         self.expert_compute = _hifi4(device)  # HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %)
 
-        # Router: an fp32 gate as bf16 hi + bf16 lo. A matmul over K > 32 rounds its result to ~tf32 (mean logit
-        # error 2.5e-4, which flipped the top-6 for 0.26 % of (token, head)), so the logit is summed from one-tile-K
-        # matmuls (x is bf16: bf16 x bf16 products are exact) with fp32 adds.
+        # Router: the fp32 gate as a sum of ROUTER_PIECES bf16 pieces of at most 4 significant bits each, stacked
+        # along K against x repeated: each bf16 x piece product then has at most 12 significant bits. A bf16 hi + lo
+        # split left the same mean logit error (2.5e-4) as plain bf16 x bf16, whether summed in one matmul or from
+        # one-tile-K matmuls: the matmul keeps ~12 bits of each product. That error flipped the top-6 for 0.26 % of
+        # (token, head).
         g_t = gate.float().transpose(1, 2).unsqueeze(0)  # [1, H, d, E]
-        g_hi = g_t.bfloat16()
-        g_lo = (g_t - g_hi.float()).bfloat16()
-        self.gate_pieces = [
-            _replicated(g[:, :, k0 : k0 + TILE], device, ttnn.bfloat16)
-            for k0 in range(0, d, TILE)
-            for g in (g_hi, g_lo)
-        ]
+        self.gate_pieces = _replicated(torch.cat(mantissa_pieces(g_t), dim=2), device, ttnn.bfloat16)
         self.bias = _replicated(expert_bias.float().view(1, h, 1, e), device, ttnn.float32)
         self.iota = _replicated(torch.arange(e, dtype=torch.float32).view(1, 1, 1, e), device, ttnn.float32)
 
@@ -228,13 +238,12 @@ class MultiHeadMoEDense:
     def route(self, x_heads: ttnn.Tensor, debug: dict | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """x_heads [1, H, S, d] bf16 -> (dense routing weights [1, H, S, E] fp32, top-k indices [1, H, S, K]).
         `debug`, if given, receives the logits, scores and selection scores."""
-        h, s = x_heads.shape[1], x_heads.shape[2]
-        logits = None
-        for i, g in enumerate(self.gate_pieces):
-            k0 = (i // 2) * TILE
-            x_k = ttnn.slice(x_heads, [0, 0, 0, k0], [1, h, s, k0 + TILE])
-            part = ttnn.matmul(x_k, g, dtype=ttnn.float32, compute_kernel_config=self.router_compute)
-            logits = part if logits is None else ttnn.add(logits, part)
+        logits = ttnn.matmul(
+            ttnn.concat([x_heads] * ROUTER_PIECES, dim=-1),
+            self.gate_pieces,
+            dtype=ttnn.float32,
+            compute_kernel_config=self.router_compute,
+        )
         scores = ttnn.sigmoid(logits)
         selection = ttnn.add(scores, self.bias)
         _, indices = ttnn.topk(selection, k=self.top_k, dim=-1, sorted=True)
