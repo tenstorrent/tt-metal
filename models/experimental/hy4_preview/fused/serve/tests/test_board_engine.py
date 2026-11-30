@@ -50,9 +50,10 @@ keyslots (HY4_BE_STAGES=...,keyslots; with HY4_KEY_SLOTS=auto | K: PrefillDecode
        below the first) and to frames of different slots, each binding decoded alone on another row with the same
        forced tokens: tokens, logits and the last full layer's selection of every step against the binding in slot 0.
 million (HY4_BE_STAGES=million HY4_BE_MAX_SEQ=1048576 and a pool of at least 140 frames; HY4_BE_MILLION: the prompt's
-       tokens at least, default 1,000,000) ONE conversation of a million tokens beside a short one: a document of
-       numbered records (serve/engine_requests.py document) with "the access codes of record 40 and of the 40th
-       record from the end?" behind it, prefilled in passes of 4,096 (its frames in two key slots when the store has
+       tokens at least, default 1,000,000; HY4_BE_MILLION_LADDER: shorter prompts of the same kind first) ONE
+       conversation of a million tokens beside a short one: a document of numbered records
+       (serve/engine_requests.py document) with a notice planted behind record 40 and one 40 records before the end,
+       and a question that needs both, prefilled in passes of 4,096 (its frames in two key slots when the store has
        them), decoded greedily next to a short conversation on another row, which must give the tokens it gives
        alone; the picks of the last full layer by where they lie; the pass at that context (probes: the same pass
        replayed back to back) against the short conversation's alone; the time to the first token.
@@ -766,7 +767,15 @@ def keyslots(eng, label):
 def million(eng, label):
     """Stage "million" (the module docstring). Frames by hand: the short conversation on the pool's last frame, the
     long one on consecutive frames from HY4_BE_MILLION_FIRST (default: 28 frames below the end of key slot 0, so
-    that it lies in two key slots when the store has two)."""
+    that it lies in two key slots when the store has two). The prompt: a document of numbered records
+    (serve/engine_requests.py document) with TWO NOTICES planted in it, one behind record 40 and one 40 records
+    before the end, each a sentence of its own with a code; the question needs both codes. (The first form of the
+    stage asked for the codes of record 40 and of the 40th record from the end: at 22,729 records the model answered
+    with the codes of record 1 and of record 22,405: rows of both ends, the wrong records.) HY4_BE_MILLION_LADDER
+    ("": none; lengths in tokens): the same prompt at these lengths first, each decoded alone: where the answer
+    stops being right is the model's, not the store's."""
+    import random
+
     from models.experimental.hy4_preview.fused.serve import engine_requests as ER
     from models.experimental.hy4_preview.fused.serve.engine import Block
     from models.experimental.hy4_preview.fused.serve.prompt import PromptEncoder
@@ -775,39 +784,53 @@ def million(eng, label):
     key = model.pool[1][1]
     cap, slots, pool = key.cap, key.slots, model.pool_frames
     want_n = int(os.environ.get("HY4_BE_MILLION", "1000000"))
+    ladder = [int(v) for v in os.environ.get("HY4_BE_MILLION_LADDER", "").split(",") if v]
     answer, short_steps, edge = 40, 24, 40
     limit = model.max_positions - answer - 8
-    assert want_n <= limit - 4096, (want_n, model.max_positions)
+    assert want_n <= limit - 4096 and all(v < want_n for v in ladder), (want_n, ladder, model.max_positions)
     enc = PromptEncoder(os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"))
     t0 = time.perf_counter()
-
-    def ask(records, seed, question):
-        text, codes = ER.document(records, seed=seed)
-        body = {"messages": [{"role": "user", "content": f"{text}\n\n{question(records)}"}], "reasoning_effort": "no_think"}
-        return text, codes, [int(v) for v in enc.prepare(body).ids]
-
-    both = lambda r: (
-        f"What are the access codes of record {edge} and of record {r - edge}? Answer with the two codes only, "
-        f"the code of record {edge} first."
+    question = (
+        "What is the master passphrase of the northern vault, and what is the entry phrase of the reserve bunker? "
+        "Answer with the two codes only, the vault's first."
     )
-    # the number of records for the length wanted: from the tokens a record takes in a first document
-    records = 2000
-    text, codes, ids = ask(records, 3, both)
-    for _ in range(6):
-        if want_n <= len(ids) <= min(want_n + 30000, limit):
-            break
-        records = int(records * (want_n + 12000) / len(ids))
-        text, codes, ids = ask(records, 3, both)
+
+    def encode(content):
+        body = {"messages": [{"role": "user", "content": content}], "reasoning_effort": "no_think"}
+        return [int(v) for v in enc.prepare(body).ids]
+
+    def planted(want, seed=3):
+        """The prompt of at least ``want`` tokens: (ids, the two codes, the notices' token spans, records)."""
+        rng = random.Random(seed + 1)
+        records = max(int(want / 44.5), 4 * edge)
+        for _ in range(8):
+            text, codes = ER.document(records, seed=seed)
+            taken = set(codes.values())
+            c1, c2 = None, None
+            while c1 is None or c1 in taken or c2 in taken or c1 == c2:
+                c1, c2 = (f"{rng.choice(ER.WORDS)}-{rng.choice(ER.WORDS)}-{rng.randrange(1000, 9999)}" for _ in range(2))
+            lines = text.split("\n")
+            lines.insert(edge, f"Special notice: the master passphrase of the northern vault is {c1}.")
+            j2 = len(lines) - edge
+            lines.insert(j2, f"Special notice: the entry phrase of the reserve bunker is {c2}.")
+            ids = encode("\n".join(lines) + "\n\n" + question)
+            if want <= len(ids) <= min(want + 30000, limit):
+                break
+            records = int(records * (want + 12000) / len(ids))
+        n = len(ids)
+        assert want <= n <= limit, (n, want, limit)
+        # where the notices are, in tokens (the lines encoded up to them; the template's tokens are around the content)
+        head = n - len(enc.encode_whole("\n".join(lines) + "\n\n" + question))
+        upto = lambda k: len(enc.encode_whole("\n".join(lines[:k])))
+        rest = lambda k: len(enc.encode_whole("\n".join(lines[k:]) + "\n\n" + question))
+        span_e = (max(upto(edge) - 16, 0), upto(edge + 1) + head + 16)
+        span_l = (n - rest(j2) - head - 16, n - rest(j2 + 1) + 16)
+        return ids, (c1, c2), (span_e, span_l), records
+
+    ids, (code_e, code_l), (span_e, span_l), records = planted(want_n)
     n = len(ids)
-    assert want_n <= n <= limit, (n, want_n, limit)
-    # where the two records are, in tokens (the document's lines encoded up to them; the template's head is in front)
-    lines = text.split("\n")
-    head = n - len(enc.encode_whole(f"{text}\n\n{both(records)}"))  # (the template's tokens around the content)
-    upto = lambda k: len(enc.encode_whole("\n".join(lines[:k])))
-    rest = lambda k: len(enc.encode_whole("\n".join(lines[k:]) + f"\n\n{both(records)}"))
-    span_e = (max(upto(edge - 1) - 16, 0), upto(edge) + head + 16)
-    span_l = (n - rest(records - edge - 1) - head - 16, n - rest(records - edge) + 16)
-    s_text, s_codes, s_ids = ask(70, 11, lambda r: f"What is the access code of record {r // 3}? Answer with the code only.")
+    s_text, s_codes = ER.document(70, seed=11)
+    s_ids = encode(f"{s_text}\n\nWhat is the access code of record {70 // 3}? Answer with the code only.")
     n_s = len(s_ids)
     encode_s = time.perf_counter() - t0
     frames_l = -(-(n + answer + 64) // FRAME)  # (the answer and the probes' passes behind it)
@@ -815,10 +838,10 @@ def million(eng, label):
     long_frames, short_frames = list(range(first, first + frames_l)), [pool - 1]
     assert first + frames_l <= pool - 1 and n_s + short_steps < FRAME, (first, frames_l, pool, n_s)
     logger.info(
-        f"HY4_BE {label} million: the prompt {n} tokens ({records} records, the question on records {edge} and "
-        f"{records - edge}: tokens about {span_e} and {span_l}; template head {head}), encoded in {encode_s:.0f} s; frames "
+        f"HY4_BE {label} million: the prompt {n} tokens ({records} records, a notice behind record {edge} and one "
+        f"{edge} records before the end: tokens about {span_e} and {span_l}), encoded in {encode_s:.0f} s; frames "
         f"{long_frames[0]} .. {long_frames[-1]} ({frames_l}; key slots {sorted({f // cap for f in long_frames})} of "
-        f"{slots} x {cap}); the short conversation {n_s} tokens on frame {short_frames[0]}"
+        f"{slots} x {cap}); the short conversation {n_s} tokens on frame {short_frames[0]}; ladder {ladder or 'none'}"
     )
 
     def bind(rows):
@@ -853,6 +876,23 @@ def million(eng, label):
     eng.copy_out([(0, short_frames[0])])
     bind({1: short_frames})
     alone, _, _ = greedy({1: (s_ids[-1], n_s - 1)}, short_steps)
+    # the ladder: the same kind of prompt at shorter lengths, each alone on row 0 (the long one's first frames)
+    steps_up = []
+    for want in ladder:
+        l_ids, (l_e, l_l), _, l_records = planted(want)
+        m = len(l_ids)
+        for start in range(0, m, CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, m), l_ids)
+        l_frames = long_frames[: -(-(m + answer) // FRAME)]
+        eng.copy_out([(k, f) for k, f in enumerate(l_frames)])
+        bind({0: l_frames})
+        got, _, _ = greedy({0: (l_ids[-1], m - 1)}, answer, stop={0: enc.eos_id})
+        detok, text = enc.detokenizer(), ""
+        for tok in got[0]:
+            if tok == enc.eos_id:
+                break
+            text += detok.step(tok)
+        steps_up.append((m, l_records, text[:80], f"wanted {l_e}, {l_l}", l_e in text, l_l in text))
     # the long conversation
     t_pre = time.perf_counter()
     k0 = eng.count["prefill"]
@@ -860,7 +900,13 @@ def million(eng, label):
         eng.prefill_pass(start, min(start + CHUNK, n), ids)
     t_copy = time.perf_counter()
     passes = eng.count["prefill"] - k0
-    pass_s = sorted(eng.calls.get("prefill", [0.0])[-passes:])
+    each = eng.calls.get("prefill", [0.0])[-passes:]  # (the passes in order: pass j starts at position 4,096 j)
+    pass_s = sorted(each)
+    by_start = []
+    for lo, hi in ((0, 65536), (65536, 131072), (131072, 262144), (262144, 524288), (524288, 786432), (786432, 1 << 20)):
+        v = sorted(t for j, t in enumerate(each) if lo <= j * CHUNK < hi)
+        if v:
+            by_start.append((f"{lo} ..", len(v), round(1e3 * v[len(v) // 2])))
     eng.copy_out([(k, f) for k, f in enumerate(long_frames)])
     t_bound = time.perf_counter()
     bind({0: long_frames, 1: short_frames})
@@ -926,13 +972,19 @@ def million(eng, label):
         f"{1e3 * pass_s[len(pass_s) // 2]:.0f} ms, max {1e3 * pass_s[-1]:.0f} ms), copy-out of {frames_l} frames "
         f"{1e3 * (t_bound - t_copy):.1f} ms, the first decode pass {1e3 * secs[0]:.1f} ms: FIRST TOKEN {t_first - t_pre:.1f} s after "
         f"the first pass started; decode passes on the host (with the read of the picks between them): median "
-        f"{1e3 * sorted(secs)[len(secs) // 2]:.1f} ms"
+        f"{1e3 * sorted(secs)[len(secs) // 2]:.1f} ms; the prefill pass by where it starts (from position, passes, "
+        f"median ms): {by_start}"
     )
+    if steps_up:
+        logger.info(
+            f"HY4_BE {label} million: THE LADDER (prompt tokens, records, the answer, wanted, the early code in it, "
+            f"the late code in it), each alone: {steps_up}"
+        )
     logger.info(
-        f"HY4_BE {label} million: THE ANSWER ({len(tokens)} tokens) {text_out!r}; wanted {codes[edge]} (record {edge}) and "
-        f"{codes[records - edge]} (record {records - edge}): the early code in the answer {codes[edge] in text_out}, the "
-        f"late code {codes[records - edge] in text_out}; the last full layer's picks a pass (count, lowest position, "
-        f"picks below 8,192, in the early record's tokens {span_e}, in the late record's {span_l}, in the last 8,192): "
+        f"HY4_BE {label} million: THE ANSWER ({len(tokens)} tokens) {text_out!r}; wanted {code_e} (the early notice) and "
+        f"{code_l} (the late notice): the early code in the answer {code_e in text_out}, the "
+        f"late code {code_l in text_out}; the last full layer's picks a pass (count, lowest position, "
+        f"picks below 8,192, in the early notice's tokens {span_e}, in the late notice's {span_l}, in the last 8,192): "
         f"{reach[:4]} .. {reach[-2:]}"
     )
     logger.info(

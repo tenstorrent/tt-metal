@@ -554,8 +554,23 @@ class PrefillDecodeModel:
             f"the workbench is one user slot of {frames} frames: {[tuple(t.shape) for t in bench]}"
         )
         self.bench_frames = frames
+        key_tensor = None
         if self.key_slots is not None:  # (K slots of max_positions: read through tables only)
+            auto = pool_frames == "auto"
             pool_frames, keys = self._key_slots(lat, idx, frames, pool_frames, need_mb)
+            if auto:
+                # The key store FIRST, and the pool from what the largest free block then has: a key store of few
+                # slots may fit a free block below the largest one (measured at 78 layers and 1,048,576 positions:
+                # its 267 MB did, and the rule above, which takes both tensors out of the largest block, left that
+                # much of the block unused: 19 frames). Never fewer frames than the rule's but for the allocator's
+                # alignment; at most the key store's.
+                key_tensor = kv_device.allocate(mesh, keys.geometry, keys.slots)
+                ttnn.synchronize_device(mesh)
+                view = RS.dram_view(mesh)
+                room = view["largest"] * banks - (need_mb + POOL_MARGIN_MB.get(self.layers, 128) << 20)
+                planned, pool_frames = pool_frames, min(room // lat.frame_bytes_per_chip, keys.frames)
+                assert pool_frames >= ROWS, (pool_frames, planned)
+                self.key_first = (planned, pool_frames)
         else:
             keys = kv_frames.Store(idx, ROWS, frames)  # (8 slots of max_positions: Stack.set_indexer's shape)
         if pool_frames == "auto":
@@ -577,7 +592,7 @@ class PrefillDecodeModel:
         latent = kv_frames.Store(lat, pool_frames, 1)  # (frame-major: a frame a slot)
         self.pool = [
             (kv_device.allocate(mesh, latent.geometry, latent.slots), latent),
-            (kv_device.allocate(mesh, keys.geometry, keys.slots), keys),
+            (kv_device.allocate(mesh, keys.geometry, keys.slots) if key_tensor is None else key_tensor, keys),
         ]
         self.pool_frames = pool_frames
         ttnn.synchronize_device(mesh)
@@ -597,6 +612,12 @@ class PrefillDecodeModel:
                 if self.key_slots is None
                 else f"; key_slots={self.key_slots}: the key store is {keys.slots} slots of {frames} frames "
                 f"({keys.frames} key frames; 8 slots would be {ROWS * frames * idx.frame_bytes_per_chip >> 20} MB)"
+                + (
+                    ""
+                    if key_tensor is None
+                    else f", allocated first: {self.key_first[1]} frames where both tensors out of the largest "
+                    f"block would be {self.key_first[0]}"
+                )
             )
         )
         return self.pool[0][0], self.pool[1][0]
