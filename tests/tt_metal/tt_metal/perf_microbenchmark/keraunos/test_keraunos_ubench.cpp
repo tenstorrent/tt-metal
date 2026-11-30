@@ -44,8 +44,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <memory>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -54,13 +52,8 @@
 #include <utility>
 #include <vector>
 
-#include "impl/context/metal_context.hpp"
-#include "impl/dispatch/slow_dispatch.hpp"
 #include "impl/kernels/kernel.hpp"
-#include "llrt/hal.hpp"
 #include "dev_mem_map.h"
-#include "env_lib.hpp"
-#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tests/tt_metal/tt_metal/context/keraunos_cce_fixture.hpp"
@@ -211,7 +204,7 @@ public:
         }
     }
     static void TearDownTestSuite() {}
-    static void close_session() { mesh_.reset(); }
+    static void close_session() { KeraunosCceTest::TearDownTestSuite(); }
 
 protected:
     void SetUp() override {

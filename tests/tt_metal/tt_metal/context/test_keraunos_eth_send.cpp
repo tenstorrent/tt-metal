@@ -36,7 +36,6 @@
 #include "llrt/hal.hpp"
 #include "dev_mem_map.h"
 #include "common/env_lib.hpp"
-#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "keraunos_cce_fixture.hpp"
