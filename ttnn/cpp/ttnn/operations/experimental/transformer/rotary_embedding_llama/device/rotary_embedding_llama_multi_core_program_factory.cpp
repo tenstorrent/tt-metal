@@ -73,11 +73,15 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), operation_attributes.compute_kernel_config);
 
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-    uint32_t num_cores_x = compute_with_storage_grid_size.x;
-    uint32_t num_cores_y = compute_with_storage_grid_size.y;
-
-    CoreRange all_cores = CoreRange({0, 0}, {num_cores_x - 1, num_cores_y - 1});
+    // The work goes to sub_core_grids when given, else to the whole compute grid.
+    CoreRangeSet all_cores;
+    if (operation_attributes.sub_core_grids.has_value()) {
+        all_cores = *operation_attributes.sub_core_grids;
+    } else {
+        auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+        all_cores = CoreRangeSet(
+            CoreRange({0, 0}, {compute_with_storage_grid_size.x - 1, compute_with_storage_grid_size.y - 1}));
+    }
 
     const uint32_t num_input_tiles = 2 * head_dim_t;
     const uint32_t num_output_tiles = num_input_tiles;
@@ -85,7 +89,7 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     bool row_major = true;
 
     // Parallelization
-    const uint32_t num_cores = num_cores_x * num_cores_y;
+    const uint32_t num_cores = all_cores.num_cores();
     const uint32_t batch_parallel_factor = std::min(batch, num_cores);
     const uint32_t seq_parallel_factor = std::min(num_cores / batch_parallel_factor, seq_len_t);
     const uint32_t batch_per_core = (batch + batch_parallel_factor - 1) / batch_parallel_factor;
@@ -295,8 +299,9 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
 
     // ------------------------------------------------------------------
     // Per-node runtime args (batch×seq parallelization; idle cores zero-filled exactly as legacy).
+    // core_idx below indexes this walk of all_cores, so any core set works.
     // ------------------------------------------------------------------
-    const auto& cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, row_major);
+    const auto& cores = corerange_to_cores(all_cores, std::nullopt, row_major);
 
     struct CoreArgs {
         uint32_t start_batch = 0;
