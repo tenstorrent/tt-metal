@@ -79,7 +79,11 @@ if [ ! -s $X/tf$K.pt ] || [ ! -s $X/ref.rgb.npy ]; then
 fi
 if [ ! -s $X/tf$K.pt ]; then
   python cmp1029.py tfin --dump $O --tag $TAG --step $K --out $X/in$K.pt --embeds $X/emb_dev.pt || { say "tfin failed"; exit 21; }
-  tell tf$K-start "t1029: reference forward $K alone from the device's own input started $(now) (about 76 min on 16 cores); the free-running reference is paused meanwhile and continues after it"
+  if [ -s $X/blk_tf$K.pt ]; then
+    tell tf$K-resume "t1029: reference forward $K from the device's own input continues $(now) from its last block checkpoint (the host rebooted at 23:48 PST 11-29)"
+  else
+    tell tf$K-start "t1029: reference forward $K alone from the device's own input started $(now) (about 76 min on 16 cores); the free-running reference is paused meanwhile and continues after it"
+  fi
   nice -n 10 python -u ref1029.py run $C --ckpt $CKPT --embeds $X/emb_dev.pt --seed 6 --frames 107 --from-step $K --state $X/in$K.pt \
     --only-step --out $X || { say "reference forward $K failed"; exit 22; }
 fi
@@ -101,6 +105,8 @@ if [ -s $X/ref.rgb.npy ] && [ ! -s $X/deliver.json ]; then
 fi
 date > $X/ready
 say "forward $K part done"
+
+[ -n "$TF_ONLY" ] && exit 0  # go1029.sh runs the free-running reference itself (after the reboot of 23:48 PST 11-29)
 
 # 6. the free-running reference's later forwards
 for i in 2 3 4; do

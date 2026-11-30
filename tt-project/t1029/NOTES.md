@@ -192,3 +192,34 @@ Other stages
   (2) `tf4/fwd3.line` (about 04:00 PST): forwards 2 and 3 judged; if any drifts, one teacher-forced forward decides;
   (3) `deliver4/crops.ready` (about 06:00 PST): final page, psnr.csv, clips, PARITY.txt last, the notes, receipt
   o278, rank line removed. PARITY.txt is written at once at any wake where a forward departs clearly.
+
+## State at 00:05 PST 11-30 (run 3758, after the host reboot)
+
+blx04 was power-cycled at 23:48 PST 11-29. It killed tf1029.sh (teacher-forced forward 4 was at block 27 of 50), the
+paused free-running forward 2, post1029.sh (the dec4 decode) and crop1029.sh. Nothing of the device dump was lost.
+On disk: `tf4/blk_tf4.pt` (block 20), `ref4/fwd1.pt`, `dec10/*` (1b done), `dec4/dev4a_final.pt`.
+
+One driver now does everything left, one step after another, each step skipping what exists:
+`ttp detach go1029 --resumable --cores 16 -- bash tt-project/t1029/go1029.sh` (pid 672539, log and rc in
+`tt-project/state/runs/3758/go1029.{log,rc}`; `--resumable`: the daemon reruns it after another reboot).
+  A. `TF_ONLY=1 tf1029.sh 4 dev4a`: forward 4 from the device's own input, from block 20 -> `tf4/tf4.json`, its note by
+     itself (`tf4/notes.sent`), torch decode, clips, `tf4/ready`
+  B. face crops, same-encode device clip (`device-sameenc.mp4`), shimmer -> `tf4/crops.ready`
+  C. free-running forwards 2, 3, 4 (`ref4/fwd<i>.pt`), each judged and noted by itself (`tf4/fwd<i>.line`), decode
+  D. `deliver4/` clips, psnr.csv, crops, shimmer -> `deliver4/crops.ready`, a note
+  E. forward 2 or 3 from the device's own input (`tf2/`, `tf3/`) only where the free-running line is not "matches"
+  F. torch VAE on the device's 4 s latents -> `dec4/`
+Estimates: A ends about 01:00 PST, B about 01:35; forward 2 about 03:05, forward 3 about 04:30, forward 4 about
+05:55; D about 06:40 PST. E adds about 90 min a forward, F about 20 min.
+
+Shimmer: the old shim1029.sh compared the reference's libx264 crf 18 clip with the pipeline's export mp4: two
+encodes, which the 22:33 PST correction forbids. go1029.sh encodes the device's frames before export with the same
+encode() (`device-sameenc.mp4`) and measures that pair; the pipeline's mp4 is a third line, for the record only.
+
+Next wake (probe: `tf4/crops.ready`): judge `tf4/tf4.json` by the written thresholds, look at
+`tf4/deliver/face-strip-fwd4.png` and the fwd4 clip, send the piece. If forward 4 from the device's input matches
+and its decoded clip shows the device's broken face, the fault is upstream of forward 4 (forwards 2-3 or the
+sampler's steps): the free-running forwards 2 and 3 then say which. The final wake (probe: `deliver4/crops.ready`
+and `tf23.ready`) writes TEXT.json, runs `final1029.py assemble`, writes PARITY.txt last, sends the notes and the
+o278 receipt, and removes the `"1029": 1` rank line. The 8-forward torch reference (7 more forwards, about 10 h)
+does not fit: say so in the hand-off.
