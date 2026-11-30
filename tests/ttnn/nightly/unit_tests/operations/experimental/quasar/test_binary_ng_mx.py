@@ -204,8 +204,9 @@ def test_add_mx_placement(device, dtype, placement):
 
 @quasar_only
 def test_add_mx_outer_broadcast(device):
-    """An outer-dim broadcast stays in the native slice: a subtile broadcast is admitted too (test_add_mx_subtile_broadcast). b has 1 where a has
-    2 in dim 0, so the reader reads each tile of b twice through b's Map."""
+    """An outer-dim broadcast stays in the native slice: a subtile broadcast is admitted too
+    (test_add_mx_subtile_broadcast). b has 1 where a has 2 in dim 0, so the reader reads each tile of b twice through
+    b's Map."""
     torch.manual_seed(0)
     ta, a = _mx_input(device, torch.randn((2, 2, 2 * 32, 2 * 32), dtype=torch.float32), ttnn.mxint8)
     tb, b = _mx_input(device, torch.randn((1, 2, 2 * 32, 2 * 32), dtype=torch.float32), ttnn.mxint8)
