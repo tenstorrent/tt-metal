@@ -37,6 +37,9 @@
 #include "api/compute/common.h"
 #ifdef TRISC_MATH
 #include "llk_math_common_api.h"
+#if defined(ARCH_BLACKHOLE)
+#include "experimental/llk_math_mm_throttle_pad.h"
+#endif
 #endif
 #ifdef TRISC_UNPACK
 #include "llk_unpack_AB_api.h"
@@ -98,9 +101,11 @@ inline void weighted_reduce_math_impl(const std::uint32_t dst_slot = 0) {
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, get_dest_buffer_base() + dst_slot * weighted_dest_slot_rows);
     // MVMUL #1: qk face0 -> Dst row 0 (out[0:16]); then advance SrcA+16, Dst+16.
     TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_6, 0);
+    llk_mm_throttle_emit_mvmul_nops<0x80, 0>();
     // MVMUL #2: qk face1 -> Dst row 16 (out[16:32]); clear SrcA/SrcB.
     // ADDR_MOD_3 is set in sdpa_custom_mm_init
     TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+    llk_mm_throttle_emit_mvmul_nops<0x80, 1>();
 }
 #endif
 
