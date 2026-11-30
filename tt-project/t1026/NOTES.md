@@ -1,0 +1,35 @@
+# t1026: old test cases for the low-res first-2 look (user msgs 1731, 1734; 19:32 and 19:34 PST 11-29)
+
+48 clips: 10Eros-Max v1.0 Turbo (/home/sulphur/models/v1/v1t.safetensors), text, 10 s, 1344x768, 4 forwards,
+cases 1-4 of /home/smarton/chat-run/fx-old/fixtures.json (key video_prompt) x seeds 42-44 x arms D, F, T, S, all on
+the snapshot of ltx-rt 4dd5215c522c (t1022's tree, binaries, kernel cache and weights, read as they are).
+
+## What is here
+- `drive_t1026.py`, `run1026.sh`, `chain1026.sh`, `blx04-submit.sh`, `fasth3_ab.py`: copies of t1022's, changed
+  only in the arm table (D, F, T, S), the case key (ex<case>_s<seed>), the clip name and the label `oldcases`.
+  T is t1022's arm A and S its arm S, with t1022's path proof asserted. D and F are checked the same way, but a
+  mismatch goes to `proof-mismatch.jsonl` in the output folder (and into the hand-off) instead of failing the job.
+- `cases.json`: the 12 rows (4 prompts x 3 seeds).
+- `collect1026.py`: run by the chain every 20 s; hard-links finished clips into the user's folder, rewrites
+  `render-seconds.json` there and runs `ttp note "arm X done: ..."` once per arm (marker `noted-X` here).
+
+## Where things are
+- Job output: /home/smarton/fasth3/data/t1022/out/4dd5215c522c-oldcases/ (results.jsonl, setup.jsonl, clips,
+  batch/run.log).
+- User's folder: /home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases/ (<arm>_ex<case>_s<seed>.mp4 and
+  render-seconds.json).
+- Chain: `ttp detach chain1026` from run 3721 (rc file tt-project/state/runs/3721/chain1026.rc); state
+  chain1026oldcases.state, results chain1026oldcases.results, end marker chain1026oldcases.done.
+- Rank: "1026": 1 in harness/bin/fasth3-blx04-ranks.json (harness commit d51b2217). Remove the line and commit
+  again in the harness repo at the final hand-off.
+
+## State
+- 19:54 PST 11-29: blx04 job 515 queued behind another project's job 514 (its 25 min limit ends about 20:05 PST).
+
+## Next step (when the chain's rc file exists)
+1. `cat chain1026oldcases.results`; `ls /home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases/*.mp4 | wc -l`
+   (48 wanted); `cat noted-*`; `cat /home/smarton/fasth3/data/t1022/out/4dd5215c522c-oldcases/proof-mismatch.jsonl`.
+2. Fewer than 48 and the chain ended: read batch/run.log's last lines and first error, fix, relaunch the same
+   chain (the driver resumes; clips on disk are kept).
+3. 48 there: remove the rank line (commit in the harness repo), `tp-commit` this folder's changed tracked files,
+   hand off done with per arm: clips of 12, mean render seconds beside 3.7 s, job ids, the path-proof lines.
