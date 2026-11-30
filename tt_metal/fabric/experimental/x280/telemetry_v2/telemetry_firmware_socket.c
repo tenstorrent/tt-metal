@@ -102,6 +102,7 @@ void write_data_to_socket(
         goto cleanup;
     }
 
+    heart_beat();
     *bytes_sent_ptr = total_bytes;
     
 cleanup:
@@ -110,7 +111,6 @@ cleanup:
 
 int main(uint64_t hartid) {
     if (hartid == 0) {
-        heart_beat();
         clear_memory(g_heartbeat, sizeof(Heartbeat));
         g_heartbeat->counter = 0;
         x280_fence_ow();
@@ -120,6 +120,7 @@ int main(uint64_t hartid) {
         // TODO: Should we give up at some point.
         for(;;) {
             x280_fence_iorw();
+            heart_beat();
             if (g_socket_config->is_d2h == 1 &&
                 g_socket_config->fifo_size >= 1) {
                 break;
@@ -161,10 +162,6 @@ int main(uint64_t hartid) {
 
             if (x280_mtime() >= next_work) {
                 next_work += g_ticks_per_2s;
-                // result = read_arc();
-                // if (result) {
-                //     update_arc_data_in_table();
-                // }       
             }
 
             heart_beat();

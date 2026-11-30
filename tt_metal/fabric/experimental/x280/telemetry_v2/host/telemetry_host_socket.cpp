@@ -17,6 +17,7 @@
 
 #include "common/heart_beat.h"
 
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
@@ -45,6 +46,21 @@ std::optional<Heartbeat> read_heartbeat(
     }
 
     return std::nullopt;
+}
+
+void dump_page(const std::vector<uint8_t>& page) {
+    for(int i = 0; i < 8; ++i) {
+        for(int j = 0; j < 8; ++j) {
+            auto index = (i*8) + j;
+            std::cout << std::hex << std::setfill('0') << std::setw(2) << static_cast<int>(page[index]) << " ";
+            if (std::isprint(page[index])) {
+                std::cout << "[" << page[index] << "]" << " ";
+            } else {
+                std::cout << "[?] ";
+            }
+        }
+        std::cout << "\n";
+    }
 }
 
 }  // namespace
@@ -90,14 +106,16 @@ int main() {
         return 1;
     }    
 
-    std::vector<uint32_t> page(kPageSize / sizeof(uint32_t));
+    std::vector<uint8_t> page(kPageSize);
     //const auto deadline = std::chrono::steady_clock::now() + kRunTime;
     uint32_t pages_read = 0;
     for(;;) {
         if (socket.has_data()) {
             socket.read(page.data(), 1);
             ++pages_read;
-            std::cout << "page " << pages_read << ": word0=0x" << std::hex << page[0] << std::dec << "\n";
+            //std::cout << "page " << pages_read << ": word0=0x" << std::hex << page[0] << std::dec << "\n";
+            std::cout << "page: " << pages_read << "\n";
+            dump_page(page);  
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
