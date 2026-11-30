@@ -6523,3 +6523,123 @@ tasks:
       steady_tok_s_p*: '> 0'
       program_builds_after_warmup_serving*: == 0
       ids_uploads_per_chunk*: == 0
+- id: MB.P1A
+  title: 'OWNER 2026-11-30 Phase 1 step 1 (model_bringup): port the rebase''s kernel fixes from the batching branch (a4a2644508b:
+    indexer_score / sdpa kernel API ports, DS41-416 topk_large_indices SFPU index-tracking reset)'
+  step: perf
+  role: fix
+  device: true
+  ab_mode: none
+  deps: []
+  paths:
+  - ttnn/ttnn/bringup
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.P1A_report.md
+  brief:
+    prior_work: 'Batching P1.1 (a4a2644508b): DS41-415 (symptom), DS41-416 (cause, fix), the indexer_score / sdpa / topk_large_indices
+      CHANGELOG entries ''API port after rebase onto d8954a394ca''.'
+    details: 'After the rebase onto main d8954a394ca, the batching branch''s P1.1 found and fixed (a4a2644508b, BREADCRUMBS
+      P1.1, DS41-415 / DS41-416 on dnijemcevic/model_bringup_batching): (1) fork kernels that no longer JIT-compile on main''s
+      kernel_lib (ttnn/ttnn/bringup/indexer_score and ttnn/ttnn/bringup/sdpa compute kernels); (2) the model''s nondeterminism:
+      the topk_large_indices fork''s K''512 body leaves SFPU index tracking on and the next program on those cores (the re-index
+      layers'' moe_head) inherits it. This branch has the same forks. Bring the same changes over: `git show a4a2644508b --
+      ttnn/ttnn/bringup` plus the DS41-415 / DS41-416 entries, adapted only where this branch''s fork files differ (e.g. sparse_sdpa
+      without the batching lanes). Nothing else. Check: the forks'' kernels compile (op tests that build them, on the held
+      mesh) and the model is deterministic (the gate).
+
+
+      Phase 1 rules (owner 2026-11-30, binding; plan: /home/dnijemcevic/handoff_20261130/PHASE1_PLAN.md): be as up to date
+      with main as possible; NO upstream PRs; forks stay forks; no di/dt or core-cap hardware measurements; the single-request
+      path must not be affected by any batching change; op maintenance only. Check correctness at op level or per layer wherever
+      possible (a model load only where the gate below needs it); every device run through the resident runner (README section
+      5) or scripts/run_safe_pytest.sh; no fork regression suites on the 8x4 (only the tests you add + the gate); new kernels:
+      bounded waits, every semaphore signalled, smallest shape first. PERFORMANCE: the ladder must not get worse than the
+      previous step (judged by device ms per rung, slowest chip; the overseer compares with models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/overseer_tools/phase1_compare.py).
+      Every Python-built op stays prepared (ttnn.bringup.prepare_program / run_prepared). Rebuild after C++ changes: cmake
+      --build build --target install.'
+  gate:
+    cmd: BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py
+    metrics:
+      determinism_max_abs_diff: == 0
+- id: MB.P1
+  title: 'OWNER 2026-11-30 Phase 1 step 1 (model_bringup): the new baseline after the rebase onto main d8954a394ca (accuracy,
+    determinism, 5120 ladder, cold no-rebuild) + the cross-branch single-request records (new test, no model change)'
+  step: perf
+  role: test
+  device: true
+  ab_mode: none
+  deps:
+  - MB.P1A
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+  - models/demos/deepseek_v41_flash_d_p/tests/cross_branch_common.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.P1_report.md
+  brief:
+    prior_work: 'none found: cross-branch, sha256 layer records (no gate has ever compared the two branches, plan section ''Single-request differences found''); baseline method as MB.EHL / MB.9 (results/MB.9_ladder.md).'
+    details: 'The rebase onto main d8954a394ca was done by the overseer''s rebase agent (supervision.md 2026-11-30); this
+      gate''s numbers are model_bringup''s new reference (compared by the overseer with MB.EHL).
+
+      Your job: write the cross-branch tool models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py (TEST ONLY: no
+      change to tt/ or to any op; this branch''s single-request path is the reference and must not change). The same file
+      will be copied unchanged to dnijemcevic/model_bringup_batching, so use only APIs both branches have (the model''s public
+      step API / the hooks the framework tests use; no batching-only modules). It runs ONE fixed single-request workload:
+      a history prefix loaded from the golden (a length that is a whole number of chunks at 5120 AND 8192 and that the goldens
+      cover, e.g. 40960; say which), then ONE chunk on the device at BRINGUP_CHUNK (5120 or 8192), all 40 layers, DS41_DECODER_SKIP=off,
+      shipped defaults otherwise. It records a sha256 of the bytes of every layer output (each layer''s residual / mHC stream
+      output, gathered to the host in a fixed order, all chips) and of every served cache record the chunk writes (window_kv
+      snapshot, compress_kv r1/r2, index_k r1/r2, engram tail: whatever kv_contract serves), plus the final hidden; writes
+      them as JSON to /scratch/$USER/bringup/deepseek_v41_flash_d_p/cross_branch/<CROSS_LABEL>.json (with the branch, HEAD
+      sha, chunk, prefix, env). With CROSS_REF_LABEL=<label> it also compares with that record and reports cross_branch_mismatch_<chunk>
+      (count of differing entries), cross_branch_compared_<chunk> (entries compared), and names the first differing layer
+      / record; without a reference it reports cross_branch_compared_<chunk> only. Run it twice in one process to check it
+      is deterministic (repeat hashes equal: cross_branch_repeat_mismatch_<chunk> == 0). BATCH_SHARED = True so it runs in
+      the resident runner. If this branch cannot run an 8192 single-request chunk, say so with the evidence (do not change
+      the model) and record 5120 only.
+
+
+      Phase 1 rules (owner 2026-11-30, binding; plan: /home/dnijemcevic/handoff_20261130/PHASE1_PLAN.md): be as up to date
+      with main as possible; NO upstream PRs; forks stay forks; no di/dt or core-cap hardware measurements; the single-request
+      path must not be affected by any batching change; op maintenance only. Check correctness at op level or per layer wherever
+      possible (a model load only where the gate below needs it); every device run through the resident runner (README section
+      5) or scripts/run_safe_pytest.sh; no fork regression suites on the 8x4 (only the tests you add + the gate); new kernels:
+      bounded waits, every semaphore signalled, smallest shape first. PERFORMANCE: the ladder must not get worse than the
+      previous step (judged by device ms per rung, slowest chip; the overseer compares with models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/overseer_tools/phase1_compare.py).
+      Every Python-built op stays prepared (ttnn.bringup.prepare_program / run_prepared). Rebuild after C++ changes: cmake
+      --build build --target install.'
+  gate:
+    cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=mb_p1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+      && BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
+      && BRINGUP_CHUNK=5120 DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,131072,139264,262144,524288,786432,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+      && BRINGUP_CHUNK=5120 DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cross_branch_compared_*: '> 0'
+      cross_branch_repeat_mismatch_*: == 0
+      err_layer_L*: <= limit
+      err_state_*_L*: <= limit
+      err_final_hidden: <= limit
+      top5_overlap: '>= limit'
+      steady_tok_s_p*: '> 0'
+      program_builds_after_warmup_serving*: == 0
+      ids_uploads_per_chunk*: == 0
+- id: MB.P1x
+  title: 'MB.P1''s 8192 half (one load per chunk per gate): the cross-branch single-request record at the 8192 chunk'
+  step: perf
+  device: true
+  ab_mode: none
+  deps:
+  - MB.P1
+  brief:
+    details: 'Measurement only: run MB.P1''s cross-branch tool at BRINGUP_CHUNK=8192 (label mb_p1_8192). If this branch cannot
+      run an 8192 single-request chunk, the task is dropped by the overseer (MB.P1''s report says so).'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=mb_p1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics:
+      cross_branch_compared_*: '> 0'
+      cross_branch_repeat_mismatch_*: == 0
