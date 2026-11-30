@@ -512,12 +512,15 @@ inline constexpr uint32_t kL2EvictingReads = 24;
 // reader's cached copy without an invalidate (SiblingSpa and RemoteCce in SnoopOffInvalidate).
 inline constexpr bool kSiblingSpaWritesSnooped = false;
 inline constexpr bool kRemoteSpaWritesSnooped = false;
-// The iDMA snoop packet tag applies to writes from a sibling CCE into this CCE's TL1: the receiving CCE's snoop master
-// refreshes its cached copy (seen on the emulator). The hardware never snoops an iDMA write from a CCE into its own
-// TL1.
-inline constexpr const char* kIdmaSnoopNote =
-    "iDMA snoop packet tag not honoured; it applies only to a sibling CCE's iDMA writes into this CCE's TL1, "
-    "and the hardware never snoops a CCE's iDMA writes into its own TL1";
+inline constexpr const char* kSiblingOnlySnoopNote =
+    "the snoop tag applies to a sibling CCE's iDMA writes into this CCE's TL1; a CCE's iDMA writes into its own TL1 "
+    "are never snooped";
+inline constexpr const char* kSnoopMasterBit0InvalidateNote =
+    "with NOC_SNOOP_TL_MASTER_CFG bit 0 set, the snoop master's invalidate is cut to 22 address bits and lands in TL1, "
+    "so the hart's stale dirty line is written back over the external words";
+inline constexpr const char* kSnoopMasterBeatLimitNote =
+    "with 16 snooped 128 B beats awaiting TL1 responses, later beats land in TL1 without their L2 update, so a snooped "
+    "iDMA write over 2 KiB can leave the cached copy stale; the snoop tag itself is honoured";
 
 // Up to three sequential polls plus launch, the same 400 s test_mimir_dm_idma.cpp gives three polls.
 inline constexpr std::chrono::seconds kCaseHostDeadline{400};
@@ -1797,7 +1800,7 @@ TEST_P(MimirCacheCoherence, CrossCceSnoopOn) {
         << label << ": reader " << full_status_detail(reader) << cache_code_note(reader[abi::kStatusCode]);
     EXPECT_EQ(reader[abi::kStatusWarmOld], kCacheWords) << label << ": warm read; " << verdict;
     EXPECT_EQ(reader[abi::kStatusStaleBefore], 0u)
-        << label << ": snooped write left the cached copy stale (" << verdict << "): " << kIdmaSnoopNote;
+        << label << ": snooped write left the cached copy stale (" << verdict << "): " << kSiblingOnlySnoopNote;
     EXPECT_EQ(reader[abi::kStatusMatches], kCacheWords) << label << ": cached read after the invalidate";
     expect_host_on_cce(device, cce_index, region_offset, pattern_words(value, kCacheWords), tag, label);
 }
@@ -2010,19 +2013,17 @@ TEST_P(MimirCacheCoherenceRace, DirtyLineRace) {
                 fresh_session_required() = true;
                 FAIL() << label << ": the hart's budget ran out before it read the external words, so the iDMA "
                        << "may still be in flight; " << writer_state << " (" << idma_status_detail(writer_status)
-                       << "); " << result << (config == kSnoopMasterDefault ? std::string("; ") + kIdmaSnoopNote : "")
-                       << kFreshSessionNote;
+                       << "); " << result << kFreshSessionNote;
             }
             ASSERT_EQ(writer_status[idma_abi::kStatusCode], idma_success_code(writer))
                 << label << ": writer " << idma_status_detail(writer_status)
                 << idma_code_note(writer_status[idma_abi::kStatusCode]);
-            EXPECT_EQ(hart_status[abi::kStatusCode], abi::kCodeDone)
-                << label << ": " << result << ": " << kIdmaSnoopNote;
-            EXPECT_EQ(external_kept, kRaceHartWords)
-                << label << ": external write lost; " << result << ": " << kIdmaSnoopNote;
+            const std::string bit0_note =
+                (config & 1u) != 0 ? std::string("; ") + kSnoopMasterBit0InvalidateNote : std::string();
+            EXPECT_EQ(hart_status[abi::kStatusCode], abi::kCodeDone) << label << ": " << result << bit0_note;
+            EXPECT_EQ(external_kept, kRaceHartWords) << label << ": external write lost; " << result << bit0_note;
             if (target == RaceTarget::Neighbour && inline_writes_enabled && action != abi::kRaceActionInvalidate) {
-                EXPECT_EQ(hart_new, kRaceHartWords)
-                    << label << ": hart's dirty words lost; " << result << ": " << kIdmaSnoopNote;
+                EXPECT_EQ(hart_new, kRaceHartWords) << label << ": hart's dirty words lost; " << result << bit0_note;
             }
         }
     }
@@ -2234,7 +2235,7 @@ void run_churn_leg(distributed::MeshDevice& unit_mesh, IDevice* device, uint32_t
         << label << ": " << full_status_detail(status) << cache_code_note(status[abi::kStatusCode]);
     EXPECT_EQ(status[abi::kStatusWarmOld], kChurnWords) << label << ": warm read of the hot set";
     EXPECT_EQ(status[abi::kStatusPasses], kChurnRounds) << label;
-    const std::string note = snoop ? std::string(": ") + kIdmaSnoopNote : std::string();
+    const std::string note = snoop ? std::string(": ") + kSnoopMasterBeatLimitNote : std::string();
     EXPECT_EQ(status[abi::kStatusStaleBefore], 0u) << label << ": stale words consumed; " << result << note;
     EXPECT_EQ(status[abi::kStatusMatches], kChurnRounds) << label << ": " << result << note;
     expect_host_on_cce(
