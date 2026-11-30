@@ -408,9 +408,10 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             break;
         }
     }
-    // Scaled FP8 KV has power-of-two scales, so the dequantized latent (K's latent and V) carries FP8's four
-    // significant bits. With BF16 q, QK's latent matmul and PV then give the same results at LoFi as at HiFi2 and at
-    // HiFi3 as at HiFi4: bit-identical outputs, except values below 1e-30 in magnitude (measured; FP8 q differs).
+    // Scaled FP8 KV has power-of-two scales (an unchecked contract, see sparse_sdpa.hpp), so the dequantized latent
+    // (K's latent and V) carries FP8's four significant bits. With BF16 q, QK's latent matmul and PV then give the same
+    // results at LoFi as at HiFi2 and at HiFi3 as at HiFi4: bit-identical outputs, except values below 1e-30 in
+    // magnitude (measured; FP8 q differs).
     const bool reduce_k_fidelity = d.scaled_kv && d.q_df != tt::DataFormat::Fp8_e4m3;
     using tt::tt_metal::MathFidelity;
     const MathFidelity k_matmul_fidelity = !reduce_k_fidelity                     ? math_fidelity
