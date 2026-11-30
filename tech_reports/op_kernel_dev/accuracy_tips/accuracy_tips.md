@@ -179,13 +179,10 @@ program_config = ttnn.LayerNormDefaultProgramConfig(<other configs>, use_welford
 program_config=ttnn.LayerNormShardedMultiCoreProgramConfig(<other configs>, use_welford=True)
 ```
 
-GroupNorm (specified as boolean input to `ttnn.group_norm`):
+GroupNorm: `ttnn.group_norm` takes no `use_welford` argument; the op chooses its statistics path itself.
+<!-- TODO(group_norm generated op): describe the generated op's statistics path once it is bound. -->
 
-```python
-output_tensor = ttnn.group_norm(<other inputs>, use_welford=True)
-```
-
-GroupNorm's shifted two-pass kernel accumulates each local group with a compile-time-known population, so its final scaling uses a reciprocal constant and needs no reciprocals tensor. LayerNorm's blockwise SFPU kernels also combine statistics from successive blocks: they look up reciprocals for the block population, the accumulated population (including a partial final block) and the final width. Distributed LayerNorm additionally uses reciprocals for online Welford updates. These LayerNorm kernels retain the lookup table to avoid runtime division; the compact interleaved SFPU kernel and the tile-reduction kernels do not consume it. Replacing the blockwise lookups with compile-time merge weights would require a separate kernel change, rather than simply removing the tensor. Callers selecting a kernel that consumes the table must supply it as follows:
+LayerNorm's blockwise SFPU kernels also combine statistics from successive blocks: they look up reciprocals for the block population, the accumulated population (including a partial final block) and the final width. Distributed LayerNorm additionally uses reciprocals for online Welford updates. These LayerNorm kernels retain the lookup table to avoid runtime division; the compact interleaved SFPU kernel and the tile-reduction kernels do not consume it. Replacing the blockwise lookups with compile-time merge weights would require a separate kernel change, rather than simply removing the tensor. Callers selecting a kernel that consumes the table must supply it as follows:
 
 LayerNorm:
 

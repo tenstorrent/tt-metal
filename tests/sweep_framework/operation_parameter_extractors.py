@@ -3403,6 +3403,9 @@ OperationParameterExtractors.register_extractor("repeat", extract_func=_extract_
 OperationParameterExtractors.register_extractor("ttnn::repeat", extract_func=_extract_repeat_parameters)
 
 
+# TODO(group_norm generated op): arg indices below follow the deleted native ttnn::group_norm signature
+# (input_mask at arg3, num_out_blocks at arg11, use_welford at arg14). Re-map them to the generated op's
+# signature once it is bound; traces captured before the switch keep the native layout.
 def _extract_group_norm_parameters(config: List) -> Optional[Dict]:
     """Extract parameters for group_norm operation."""
     try:

@@ -14,11 +14,9 @@ USE_PERF_TEST_MODE = True
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 def test_dram_group_norm_two_pass_vae(device):
-    from tt_py_test_utils_common.group_norm_dram import run_group_norm_DRAM_with_input_mask
+    from models.demos.stable_diffusion_xl_base.tests.sdxl_group_norm import run_sdxl_vae_dram_group_norm
 
-    run_group_norm_DRAM_with_input_mask(
-        device, 1, 256, 256, 256, 32, 4, 8, 8, "two_pass", perf_test_mode=USE_PERF_TEST_MODE
-    )
+    run_sdxl_vae_dram_group_norm(device, (1, 256, 256, 256), perf_test_mode=USE_PERF_TEST_MODE)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
@@ -124,6 +122,8 @@ def test_dram_group_norm_vae_two_pass_performance():
     command = f'pytest "models/demos/stable_diffusion_xl_base/tests/test_sdxl_op_unit_test_perf.py::test_dram_group_norm_two_pass_vae" -v'
     subdir = f"dram_group_norm_vae_two_pass_perf"
     cols = ["DEVICE KERNEL"]
+    # TODO(group_norm generated op): set to the generated op's device-operation name and re-baseline
+    # expected_duration_ns below (current values were measured on the deleted native group_norm).
     op_name = "GroupNormDeviceOperation"
 
     # Run the performance test and get detailed results
@@ -161,6 +161,8 @@ def test_block_sharded_group_norm_sdxl_performance():
     command = f'pytest "models/demos/stable_diffusion_xl_base/tests/test_sdxl_op_unit_test_perf.py::test_block_sharded_group_norm_sdxl" -v'
     subdir = f"block_sharded_group_norm_sdxl_perf"
     cols = ["DEVICE KERNEL"]
+    # TODO(group_norm generated op): set to the generated op's device-operation name and re-baseline
+    # expected_duration_ns below (current values were measured on the deleted native group_norm).
     op_name = "GroupNormDeviceOperation"
 
     # Run the performance test and get detailed results
@@ -202,6 +204,8 @@ def test_block_sharded_group_norm_negative_mask_sdxl_performance():
     command = f'pytest "models/demos/stable_diffusion_xl_base/tests/test_sdxl_op_unit_test_perf.py::test_block_sharded_group_norm_negative_mask_sdxl" -v'
     subdir = f"block_sharded_group_norm_negative_mask_sdxl_perf"
     cols = ["DEVICE KERNEL"]
+    # TODO(group_norm generated op): set to the generated op's device-operation name and re-baseline
+    # expected_duration_ns below (current values were measured on the deleted native group_norm).
     op_name = "GroupNormDeviceOperation"
 
     # Run the performance test and get detailed results
