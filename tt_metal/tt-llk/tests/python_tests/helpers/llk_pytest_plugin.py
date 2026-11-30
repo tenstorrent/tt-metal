@@ -33,6 +33,7 @@ import collections
 import contextlib
 import datetime
 import gc
+import hashlib
 import json
 import logging
 import os
@@ -362,6 +363,11 @@ def pytest_addoption(parser):
         "--node-list",
         default=None,
         help="File of test node ids, one per line; only those tests run.",
+    )
+    parser.addoption(
+        "--drop-list",
+        default=None,
+        help="File of sha1(node id)[:8], one per line; those tests do not run.",
     )
     parser.addoption(
         "--perf-splits",
@@ -929,6 +935,21 @@ def _select_node_list(config, items):
     items[:] = selected
 
 
+def _select_drop_list(config, items):
+    path = config.getoption("--drop-list")
+    if not path:
+        return
+    drop = set(Path(path).read_text().split())
+    dropped = [
+        item
+        for item in items
+        if hashlib.sha1(item.nodeid.encode()).hexdigest()[:8] in drop
+    ]
+    config.hook.pytest_deselected(items=dropped)
+    dropped = set(dropped)
+    items[:] = [item for item in items if item not in dropped]
+
+
 def _split_by_cost(config, items):
     """Cut the tests, in collection order, into --perf-splits chunks of equal estimated time.
 
@@ -1090,6 +1111,7 @@ def pytest_collection_modifyitems(config, items):
     result = yield
     _select_tests_by_op(config, items)
     _select_node_list(config, items)
+    _select_drop_list(config, items)
     _split_by_cost(config, items)
     _restore_test_order(config, items)
 
