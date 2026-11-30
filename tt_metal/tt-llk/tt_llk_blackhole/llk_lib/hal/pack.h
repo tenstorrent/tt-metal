@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel.h"
+#include "utils/address_modifier.h"
 #include "utils/helpers.h"
 #include "utils/operation.h"
 #include "utils/validate.h"
@@ -74,17 +75,21 @@ enum class TileBoundary : bool
 class Transfer
 {
 public:
-    std::uint8_t address_modifier = 0;                     ///< ADDR_MOD_PACK section applied after the transfer, in [0, 3].
-    ReadInterfaces interfaces     = ReadInterfaces::All;   ///< Dst rows read, relative to the start row.
-    DatumOverride datum_override  = DatumOverride::None;   ///< Whether datums keep their values or become zero.
-    DestAccess dest_access        = DestAccess::RowMajor;  ///< Adjacent or strided Dst rows.
-    Concatenation concatenation   = Concatenation::NewRow; ///< Whether the next transfer continues this compression row; ignored without compression.
-    TileBoundary boundary         = TileBoundary::NotLast; ///< Whether this transfer closes the tile.
+    AddressModifier address_modifier = AddressModifier::AddrMod0; ///< Packer address modifier applied after the transfer, AddrMod0 to AddrMod3.
+    ReadInterfaces interfaces        = ReadInterfaces::All;       ///< Dst rows read, relative to the start row.
+    DatumOverride datum_override     = DatumOverride::None;       ///< Whether datums keep their values or become zero.
+    DestAccess dest_access           = DestAccess::RowMajor;      ///< Adjacent or strided Dst rows.
+    Concatenation concatenation      = Concatenation::NewRow;     ///< Whether the next transfer continues this compression row; ignored without compression.
+    TileBoundary boundary            = TileBoundary::NotLast;     ///< Whether this transfer closes the tile.
 };
 
 namespace detail
 {
-inline constexpr std::uint32_t ADDRESS_MODIFIER_WIDTH = 2; ///< Width of the PACR AddrMode field.
+// The packer has four address modifiers: PACR's AddrMode field is two bits.
+constexpr bool is_valid_pack_address_modifier(const AddressModifier modifier)
+{
+    return hal::detail::value(modifier) < 4u;
+}
 
 constexpr bool is_valid(const ReadInterfaces interfaces)
 {
@@ -115,13 +120,13 @@ constexpr bool is_valid(const TileBoundary boundary)
 
 constexpr bool is_valid(const Transfer options)
 {
-    return hal::detail::is_valid(options.address_modifier, ADDRESS_MODIFIER_WIDTH) && is_valid(options.interfaces) && is_valid(options.datum_override) &&
+    return is_valid_pack_address_modifier(options.address_modifier) && is_valid(options.interfaces) && is_valid(options.datum_override) &&
            is_valid(options.dest_access) && is_valid(options.concatenation) && is_valid(options.boundary);
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const Transfer options)
 {
-    hal::detail::require(hal::detail::is_valid(options.address_modifier, ADDRESS_MODIFIER_WIDTH), "PACR address modifier must be in [0, 3]");
+    hal::detail::require(is_valid_pack_address_modifier(options.address_modifier), "PACR address modifier must be AddrMod0 to AddrMod3");
     hal::detail::require(is_valid(options.interfaces), "PACR read interfaces must be a ReadInterfaces value");
     hal::detail::require(is_valid(options.datum_override), "PACR datum override must be None or Zero");
     hal::detail::require(is_valid(options.dest_access), "PACR Dst access must be RowMajor or Strided");
@@ -135,7 +140,7 @@ constexpr std::uint32_t transfer_operation(const Transfer options)
         0 /*CfgContext*/,
         0 /*RowPadZero*/,
         hal::to_underlying(options.dest_access) /*DstAccessMode*/,
-        options.address_modifier /*AddrMode*/,
+        hal::detail::value(options.address_modifier) /*AddrMode*/,
         0 /*AddrCntContext*/,
         hal::to_underlying(options.datum_override) /*ZeroWrite*/,
         hal::to_underlying(options.interfaces) /*ReadIntfSel*/,
@@ -162,7 +167,7 @@ constexpr bool is_valid(const Transfer options)
  * @code
  * Packer0.transfer<Transfer {.interfaces = ReadInterfaces::Row0To1, .boundary = TileBoundary::Last}>();
  *
- * constexpr std::uint32_t pack_row = Packer0.operation().transfer<Transfer {.address_modifier = 1}>();
+ * constexpr std::uint32_t pack_row = Packer0.operation().transfer<Transfer {.address_modifier = AddressModifier::AddrMod1}>();
  * @endcode
  */
 class Packer

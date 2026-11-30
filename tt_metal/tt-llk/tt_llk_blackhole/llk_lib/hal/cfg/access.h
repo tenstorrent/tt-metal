@@ -174,6 +174,15 @@ inline __attribute__((always_inline)) void read(hal::Gpr<GprIndex>)
  * Write interface
  ************************************************************************************************/
 
+namespace detail
+{
+/** @brief Return the largest value a field of the given width holds; widths of 32 or more hold any 32-bit value. */
+constexpr std::uint32_t max_field_value(const std::uint32_t width)
+{
+    return width >= 32 ? 0xffffffffu : ((std::uint32_t {1} << width) - 1u);
+}
+} // namespace detail
+
 /**
  * @brief Write a runtime value to field F in the selected register section S.
  *
@@ -196,8 +205,7 @@ inline __attribute__((always_inline)) void write(const std::uint32_t value)
     static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
 
     constexpr std::uint32_t cfg_word_addr = F.addr32(S);
-    constexpr std::uint32_t max_value     = F.width == 32 ? 0xffffffffu : ((std::uint32_t {1} << F.width) - 1u);
-    LLK_ASSERT(value <= max_value, "value exceeds field width");
+    LLK_ASSERT(value <= detail::max_field_value(F.width), "value exceeds field width");
 
     if constexpr (A == Access::MMIO)
     {
@@ -348,6 +356,185 @@ inline __attribute__((always_inline)) void write(const std::array<std::uint32_t,
 {
     static_assert(A == Access::MMIO, "array writes require Access::MMIO");
     detail::write_array_mmio<detail::word_anchor<Anchor>, S, Count>(detail::state_cfg_bank(), values);
+}
+
+/*************************************************************************************************
+ * State-CFG bank
+ ************************************************************************************************/
+
+namespace detail
+{
+template <std::size_t N>
+constexpr bool all_equal(const std::array<std::uint32_t, N>& values)
+{
+    for (std::size_t i = 1; i < N; ++i)
+    {
+        if (values[i] != values[0])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Increasing, with the same distance between every pair of neighbours.
+template <std::size_t N>
+constexpr bool is_evenly_spaced(const std::array<std::uint32_t, N>& words)
+{
+    if (N < 2 || words[1] <= words[0])
+    {
+        return false;
+    }
+    for (std::size_t i = 2; i < N; ++i)
+    {
+        if (words[i] <= words[i - 1] || words[i] - words[i - 1] != words[1] - words[0])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace detail
+
+/**
+ * @brief The state-CFG bank that RISC MMIO accesses target, looked up once.
+ *
+ * write<Access::MMIO> and read<Access::MMIO> look the bank up on every call. A function that makes several
+ * MMIO accesses, or makes them after a wait, takes the bank once with @ref state_bank and accesses fields
+ * through it, as production does with get_cfg_pointer().
+ *
+ * @code
+ * const StateBank bank = state_bank();
+ * wait_for_next_context(2);
+ * if (context == 0)
+ * {
+ *     bank.write<Unpacker[0].Cntx[0].Base, Sec::S0>(address);
+ * }
+ * else
+ * {
+ *     bank.write<Unpacker[0].Cntx[1].Base, Sec::S0>(address);
+ * }
+ * @endcode
+ *
+ * When the context is a runtime value and the per-context registers are evenly spaced copies of one register, use
+ * @ref write_indexed instead of the branch: it stores without branching, which keeps the address computation out
+ * of tile loops.
+ *
+ * @note The bank follows ckernel::cfg_state_id when @ref state_bank is called; take it again after changing the state ID.
+ */
+class StateBank
+{
+public:
+    /**
+     * @brief Write a runtime value to state-CFG field F in section S through RISC MMIO.
+     *
+     * @tparam F: State-CFG field descriptor selecting the bits to write.
+     * @tparam S: Register section; must be within F.count.
+     * @param value: Field value, before shifting to its bit position; must fit the field width.
+     * @note A field narrower than its word is a non-atomic read/modify/write of that word.
+     */
+    template <const Field& F, Sec S>
+    inline __attribute__((always_inline)) void write(const std::uint32_t value) const
+    {
+        static_assert(F.scope == RegisterScope::State, "RISC writes target state CFG; use Access::TensixCfgUnit for thread CFG");
+        static_assert(F.width <= 32, "field wider than 32b cannot be written through a single value");
+        static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+
+        LLK_ASSERT(value <= detail::max_field_value(F.width), "value exceeds field width");
+        detail::write_word<Access::MMIO, F.scope, F.addr32(S), F.shamt(S), F.mask(S)>(value, words_);
+    }
+
+    /**
+     * @brief Write a runtime value to the field that a runtime index selects from a list of state-CFG fields.
+     *
+     * Use this when the same kind of register exists once per hardware context and the context is known only at
+     * run time, for example the unpacker base address of the active unpack config context:
+     *
+     * @code
+     * const StateBank bank = state_bank();
+     * wait_for_next_context(2);
+     * bank.write_indexed<Sec::S0, Unpacker[0].Cntx[0].Base, Unpacker[0].Cntx[1].Base>(unp_cfg_context, address);
+     * @endcode
+     *
+     * It issues one store, at the first field's word plus index times the spacing between the fields, with no branch.
+     * Production writes these registers the same way (`cfg[context == 0 ? reg0 : reg1] = value`). Inside a tile
+     * loop this keeps the bank lookup and the address computation out of the loop, which a branch between two
+     * @ref write calls does not: the branch costs code size in every kernel that inlines the loop.
+     *
+     * When to use which form:
+     * - The field is known at compile time: @ref write.
+     * - One of a few fields is chosen at run time and they are evenly spaced copies of one register (per-context
+     *   base addresses): write_indexed.
+     * - The candidates are not evenly spaced or not the same shape: branch between @ref write calls. That case
+     *   fails to compile here rather than silently writing the wrong word.
+     * - A compile-time index: @ref write with that field; write_indexed would only add the runtime check.
+     *
+     * @tparam S: Register section, the same for every field; must be within each field's count.
+     * @tparam Fields: Candidate state-CFG fields, in index order. At least two; same width and bit position, and
+     *         consecutive fields the same number of words apart.
+     * @param index: Which field to write, in [0, number of Fields).
+     * @param value: Field value, before shifting to its bit position; must fit the field width.
+     * @note A field narrower than its word is a non-atomic read/modify/write of that word.
+     */
+    template <Sec S, const Field&... Fields>
+    inline __attribute__((always_inline)) void write_indexed(const std::uint32_t index, const std::uint32_t value) const
+    {
+        constexpr std::size_t count = sizeof...(Fields);
+        static_assert(count >= 2, "write_indexed selects between at least two fields; use write for one");
+        static_assert(((Fields.scope == RegisterScope::State) && ...), "RISC writes target state CFG; use Access::TensixCfgUnit for thread CFG");
+        static_assert(((static_cast<std::uint32_t>(S) < Fields.count) && ...), "section index out of range for this register");
+        static_assert(((Fields.width <= 32) && ...), "field wider than 32b cannot be written through a single value");
+
+        constexpr std::array<std::uint32_t, count> words {Fields.addr32(S)...};
+        constexpr std::array<std::uint32_t, count> shifts {Fields.shamt(S)...};
+        constexpr std::array<std::uint32_t, count> widths {Fields.width...};
+        constexpr std::array<std::uint32_t, count> masks {Fields.mask(S)...};
+        static_assert(detail::all_equal(shifts) && detail::all_equal(widths), "write_indexed fields must have the same width and bit position");
+        static_assert(detail::is_evenly_spaced(words), "write_indexed fields must be evenly spaced, increasing words; branch between write calls otherwise");
+
+        constexpr std::uint32_t stride = words[1] - words[0];
+        LLK_ASSERT(index < count, "write_indexed index out of range");
+        LLK_ASSERT(value <= detail::max_field_value(widths[0]), "value exceeds field width");
+
+        // Offset the bank as an integer, then store at the first field's constant word: GCC can then keep the bank and
+        // offset computation out of a caller's loop, which an indexed pointer store (words_[words[0] + index * stride]) prevents.
+        volatile std::uint32_t tt_reg_ptr* selected =
+            reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(reinterpret_cast<std::uintptr_t>(words_) + index * stride * sizeof(std::uint32_t));
+        detail::write_word<Access::MMIO, RegisterScope::State, words[0], shifts[0], masks[0]>(value, selected);
+    }
+
+    /**
+     * @brief Read state-CFG field F in section S through RISC MMIO.
+     *
+     * @tparam F: State-CFG field descriptor selecting the bits to read.
+     * @tparam S: Register section; must be within F.count.
+     * @return The field value, shifted down to bit zero.
+     */
+    template <const Field& F, Sec S>
+    inline __attribute__((always_inline)) std::uint32_t read() const
+    {
+        static_assert(F.scope == RegisterScope::State, "the state bank holds state CFG only; read thread CFG with read<Access::MMIO>");
+        return extract<F, S>(words_[F.addr32(S)]);
+    }
+
+private:
+    explicit StateBank(volatile std::uint32_t tt_reg_ptr* words) : words_(words)
+    {
+    }
+
+    volatile std::uint32_t tt_reg_ptr* words_;
+
+    friend StateBank state_bank();
+};
+
+/**
+ * @brief Return the state-CFG bank that RISC MMIO accesses currently target.
+ *
+ * @return The bank selected by ckernel::cfg_state_id.
+ */
+inline __attribute__((always_inline)) StateBank state_bank()
+{
+    return StateBank {detail::state_cfg_bank()};
 }
 
 /*************************************************************************************************
