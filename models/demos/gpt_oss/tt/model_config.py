@@ -439,6 +439,12 @@ class ModelArgs:
             return False
         if fused_decode and meta.get("fused_decode_weights") != self.FUSED_DECODE_WEIGHTS_VERSION:
             return False
+        if not fused_decode and not meta.get("conventional_weights", True):
+            # Only fused (batch-1) builds wrote this cache: they read QKV, o_proj, the router and the LM head from
+            # their decode streams and do not write those weights' own files (wqkv, o_proj, router weight,
+            # lm_head_padded_pow2), which every other build loads. A marker without the entry predates that and
+            # every build then wrote them.
+            return False
         decode_bf8 = self._routed_decode_bf8_layers(fused_decode)
         built = str(meta.get("routed_decode_bf8_layers", "")).split(";")
         if decode_bf8 and decode_bf8 not in built and "all" not in built:  # "all" wrote every layer's bf8 streams
@@ -465,14 +471,24 @@ class ModelArgs:
         # Belt-and-suspenders: the cache dir must still actually hold tensor files.
         return any(cache_path.glob("*.tensorbin"))
 
-    DENSE_MOE_CACHED_WEIGHTS = ("dense_decode_gate", "dense_decode_up", "dense_decode_down")
+    def _dense_moe_weight_names(self):
+        """Cache names of the batched dense MoE weights gate / up / down this model builds, as
+        experts/weights.py load_dense_decode_expert_weights names them (fused_decode/config.py dense_moe_weight_tag):
+        the padded width per expert at the dense MoE's TP and the GPTQ source (GPT_OSS_DECODE_SPLIT_ROUND_DIR)."""
+        from models.demos.gpt_oss.tt.fused_decode.config import DENSE_MOE_TP, dense_moe_weight_tag
+
+        inter_local = self.hf_config.intermediate_size // DENSE_MOE_TP
+        inter_padded = -(-inter_local // 32) * 32  # experts/dense_layout.py padded_expert_width
+        tag = dense_moe_weight_tag(inter_padded, os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_DIR", "").strip())
+        return tuple(f"{tag}_{w}" for w in ("gate", "up", "down"))
 
     def _dense_moe_weights_cached(self, cache_path):
         """Whether every layer's batched dense MoE weights (experts/weights.py load_dense_decode_expert_weights) have a
         cache file: model.layers.<i>/mlp/experts/<name>_dtype_..._layout_TILE.tensorbin."""
+        names = self._dense_moe_weight_names()
         for i in range(self.n_layers):
             experts = cache_path / f"model.layers.{i}" / "mlp" / "experts"
-            for name in self.DENSE_MOE_CACHED_WEIGHTS:
+            for name in names:
                 if not any(experts.glob(f"{name}_dtype_*.tensorbin")):
                     return False
         return True
@@ -541,6 +557,12 @@ class ModelArgs:
                             self._dense_moe_decode_version()
                             if dense_moe
                             else previous.get("dense_moe_decode_weights", False)
+                        ),
+                        # whether a build wrote the conventional QKV / o_proj / router / LM-head weights (a fused
+                        # build does not, see weight_cache_is_complete); a previous marker without the entry predates
+                        # the fused builds that skip them
+                        "conventional_weights": (
+                            not fused_decode or previous.get("conventional_weights", bool(previous))
                         ),
                         "routed_prefill_weights": (
                             self._routed_prefill_weights_version() or previous.get("routed_prefill_weights", False)

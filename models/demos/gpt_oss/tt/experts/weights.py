@@ -228,7 +228,7 @@ def load_dense_decode_expert_weights(
     weight_dtype=ttnn.bfloat4_b,
     tensor_cache_path=None,
 ) -> DenseDecodeExpertWeights:
-    from ..fused_decode.config import DENSE_MOE_WORKERS_PER_BANK
+    from ..fused_decode.config import DENSE_MOE_WORKERS_PER_BANK, dense_moe_weight_tag
     from . import dense_layout as dl
 
     tp = mesh_config.decode.tp
@@ -260,15 +260,10 @@ def load_dense_decode_expert_weights(
         down = dl.down_rows(down_w, tp, il_pad)
         down_bias = dl.down_bias_rows(state_dict["down_proj_bias"].reshape(E, H), tp)
     # Cache names carry the padded width (the unpadded 720-column layout had the same names without it). The GPTQ
-    # weights (transposed tiles) are named per source: a hash of the source as given, which names the pinned Hub
-    # revision (as the routed prefill's GPTQ caches, prefill_routed.py).
-    # "_i": the experts' tiles interleaved (dense_layout.py expert_tile); the expert-contiguous layout was "_p".
-    tag = f"dense_decode_i{il_pad}"
-    wtag = tag
-    if gptq_dir:
-        import hashlib
-
-        wtag += "_gptq_tt_" + hashlib.sha1(gptq_dir.rstrip("/").encode()).hexdigest()[:10]
+    # weights (transposed tiles) are named per source (as the routed prefill's GPTQ caches, prefill_routed.py). The
+    # weight-cache marker check derives the same names (fused_decode/config.py dense_moe_weight_tag).
+    tag = dense_moe_weight_tag(il_pad)
+    wtag = dense_moe_weight_tag(il_pad, gptq_dir)
     tile = ttnn.Tile((ttnn.TILE_SIZE, ttnn.TILE_SIZE), transpose_tile=True) if gptq_dir else None
 
     def weight(t, name, mapper, k, n):

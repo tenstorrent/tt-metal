@@ -6,6 +6,7 @@ settings that choose the rounded weights are recorded per build kind, so a chang
 say) makes the next build load the HF weights, while builds that read none of those weights are not affected. The
 GPTQ dense weights are read by every build (prefill and decode)."""
 
+import json
 import types
 
 import pytest
@@ -57,6 +58,7 @@ def _clean_env(monkeypatch):
 def test_fused_settings_change_invalidates(tmp_path, monkeypatch):
     monkeypatch.setenv(ROUND_DIR, "hf://o/r@rev1/experts")
     a = _args(tmp_path)
+    a.mark_weight_cache_complete("bf8", fused_decode=False)  # the conventional weights (see below)
     a.mark_weight_cache_complete("bf8", fused_decode=True)
     assert a.weight_cache_is_complete("bf8", fused_decode=True)
     monkeypatch.setenv(ROUND_DIR, "hf://o/r@rev2/experts")
@@ -104,3 +106,31 @@ def test_old_marker_without_settings(tmp_path, monkeypatch):
     assert a.weight_cache_is_complete("bf8", fused_decode=True)
     monkeypatch.setenv(DENSE, "hf://o/r@rev1/dense.pt")
     assert not a.weight_cache_is_complete("bf8", fused_decode=True)
+
+
+def test_fused_only_cache_lacks_conventional_weights(tmp_path):
+    """A fused (batch-1) build reads QKV, o_proj, the router and the LM head from its decode streams and does not write
+    their conventional files: a cache only fused builds wrote is incomplete for every other build until one of them
+    loads the HF weights (and writes them)."""
+    a = _args(tmp_path)
+    a.mark_weight_cache_complete("bf8", fused_decode=True)
+    assert a.weight_cache_is_complete("bf8", fused_decode=True)
+    assert not a.weight_cache_is_complete("bf8", fused_decode=False)
+    assert not a.weight_cache_is_complete("bf8", dense_moe=True)
+    a.mark_weight_cache_complete("bf8", fused_decode=False)  # e.g. a batch-32 build that loaded the HF weights
+    assert a.weight_cache_is_complete("bf8", fused_decode=False)
+    a.mark_weight_cache_complete("bf8", fused_decode=True)  # a later fused build keeps them recorded
+    assert a.weight_cache_is_complete("bf8", fused_decode=False)
+
+
+def test_marker_before_conventional_entry(tmp_path):
+    """A marker written before the conventional-weights entry: every build then wrote those weights."""
+    a = _args(tmp_path)
+    a.mark_weight_cache_complete("bf8", fused_decode=True)
+    marker = tmp_path / a.WEIGHT_CACHE_MARKER
+    meta = json.loads(marker.read_text())
+    del meta["conventional_weights"]
+    marker.write_text(json.dumps(meta))
+    assert a.weight_cache_is_complete("bf8", fused_decode=False)
+    a.mark_weight_cache_complete("bf8", fused_decode=True)  # rewritten by a fused build: still recorded
+    assert a.weight_cache_is_complete("bf8", fused_decode=False)
