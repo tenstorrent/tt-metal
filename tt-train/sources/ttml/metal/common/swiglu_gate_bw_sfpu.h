@@ -90,7 +90,13 @@ inline void calculate_swiglu_gate_bw() {
             v_endif;
         }
         v_endif;
+        // For |x| >= 1, x * s(x) is normal; for |x| < 1 it can fall below the smallest normal, and dL/dh * x cannot
+        // overflow, so dL/dh * x is formed first.
         vFloat dup = vFloat(dst_reg[kTile + d]) * (x * S);
+        v_if(setsgn(x, 0) < 1.0f) {
+            dup = (vFloat(dst_reg[kTile + d]) * x) * S;
+        }
+        v_endif;
         vFloat dgate = vFloat(dst_reg[kTile + d]) * (vFloat(dst_reg[2 * kTile + d]) * (S * (1.0f + (T * x))));
         x = dst_reg[d];
         v_if(x <= -64.0f) {

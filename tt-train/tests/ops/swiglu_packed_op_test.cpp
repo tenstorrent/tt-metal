@@ -16,8 +16,12 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -137,6 +141,95 @@ void check_backward(uint32_t batch, uint32_t seq, uint32_t inner) {
     expect_backward_matches_reference(dL_dpacked, in, in.dL_dh_stored, "backward");
 }
 
+// ----------------------------------------------------------------------------
+// Every BF16 gate
+// ----------------------------------------------------------------------------
+
+constexpr float kBf16Max = 3.3895313892515355e+38F;
+constexpr float kSmallestNormal = 1.1754943508222875e-38F;
+
+// Fixed (dL/dh, up) pairs: ordinary values, then ttnn::silu_bw's exhaustive-test extremes (the largest BF16 and
+// the smallest normal) on either operand.
+struct GradAndUp {
+    float dh;
+    float up;
+};
+constexpr std::array<GradAndUp, 7> kEveryGatePairs{{
+    {1.0F, 1.0F},
+    {-0.5F, 3.0F},
+    {kBf16Max, 1.0F},
+    {-kBf16Max, 1.0F},
+    {1.0F, kBf16Max},
+    {kSmallestNormal, 1.0F},
+    {1.0F, -kSmallestNormal},
+}};
+
+float bf16_bits_to_float(uint32_t bits) {
+    return std::bit_cast<float>(bits << 16U);
+}
+
+// float64 correctly rounded to BF16: round to odd into float32, then to nearest even, overflowing to infinity.
+float round_to_bf16(double value) {
+    if (std::isnan(value)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    auto bits = std::bit_cast<uint32_t>(static_cast<float>(value));
+    const double back = static_cast<double>(std::bit_cast<float>(bits));
+    if (std::isfinite(value) && back != value) {
+        if (std::abs(back) > std::abs(value)) {
+            --bits;
+        }
+        bits |= 1U;
+    }
+    bits += 0x7FFFU + ((bits >> 16U) & 1U);
+    return std::bit_cast<float>(bits & 0xFFFF0000U);
+}
+
+struct GateGrads {
+    double dgate;
+    double dup;
+};
+
+// float64 gradients, with ttnn::silu_bw's conventions: NaN dL/d(gate) for an infinite or NaN gate, zero for a
+// finite gate below -131.75, where exp(gate) * 2^64 is below the smallest normal; dL/d(up) = dL/dh * gate * s(gate)
+// is NaN for gate = -inf, as -inf * 0.
+GateGrads every_gate_reference(double gate, double dh, double up) {
+    constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+    if (std::isnan(gate)) {
+        return {kNaN, kNaN};
+    }
+    if (std::isinf(gate)) {
+        return {kNaN, gate > 0.0 ? dh * gate : kNaN};
+    }
+    if (gate < -131.75) {
+        return {0.0, 0.0};
+    }
+    const double s = 1.0 / (1.0 + std::exp(-gate));
+    const double s_minus = 1.0 / (1.0 + std::exp(gate));
+    return {dh * up * (s * (1.0 + gate * s_minus)), dh * gate * s};
+}
+
+// Whether `got` is `expected` rounded to BF16 within kMaxUlpBackward: the infinity of an overflow, zero for a result
+// below the smallest normal, which BF16 DEST flushes, and NaN and +inf as one class, as in ttnn's
+// test_silu_bw_exhaustive_bfloat16: a BF16 DEST stores a NaN as +inf.
+bool matches_every_gate_reference(float got, double expected) {
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    const float rounded = std::isnan(expected) ? kInf : round_to_bf16(expected);
+    if (std::isnan(got)) {
+        return rounded == kInf;
+    }
+    if (std::isinf(rounded)) {
+        return got == rounded;
+    }
+    if (!std::isfinite(got)) {
+        return false;
+    }
+    if (got == 0.0F && std::abs(expected) < static_cast<double>(kSmallestNormal)) {
+        return true;
+    }
+    return std::abs(static_cast<double>(got) - expected) / ttml::test_utils::bf16_spacing(expected) <= kMaxUlpBackward;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -168,6 +261,66 @@ TEST_F(SwigluPackedOpTest, Backward_MatchesReference_1x128x96) {
 
 TEST_F(SwigluPackedOpTest, Backward_MatchesReference_2x64x512) {
     check_backward(2U, 64U, 512U);
+}
+
+// Every one of the 65536 BF16 bit patterns as the gate, with each pair in kEveryGatePairs. This reaches what the
+// random gates above do not: the clamp of the exponent, the underflow of exp(-|gate|), the 2^64-scaled products for
+// gate <= -64, overflow to infinity, and infinite gates. The reference takes the gates as stored, where a NaN gate is
+// +inf, and a subnormal gate may be read as zero.
+TEST_F(SwigluPackedOpTest, Backward_EveryBf16Gate) {
+    using namespace ttml;
+    constexpr uint32_t kGates = 65536U;
+    constexpr uint32_t kInner = 256U;
+    constexpr uint32_t kRowsPerPair = kGates / kInner;
+    const uint32_t rows = kRowsPerPair * static_cast<uint32_t>(kEveryGatePairs.size());
+
+    std::vector<float> packed_host(static_cast<size_t>(rows) * 2U * kInner);
+    std::vector<float> dh_host(static_cast<size_t>(rows) * kInner);
+    for (size_t pair = 0; pair < kEveryGatePairs.size(); ++pair) {
+        for (uint32_t gate_bits = 0; gate_bits < kGates; ++gate_bits) {
+            const size_t row = pair * kRowsPerPair + gate_bits / kInner;
+            const size_t column = gate_bits % kInner;
+            packed_host[row * 2U * kInner + column] = bf16_bits_to_float(gate_bits);
+            packed_host[row * 2U * kInner + kInner + column] = kEveryGatePairs[pair].up;
+            dh_host[row * kInner + column] = kEveryGatePairs[pair].dh;
+        }
+    }
+    auto* device = &autograd::ctx().get_device();
+    const auto packed = core::from_vector(packed_host, ttnn::Shape({1U, 1U, rows, 2U * kInner}), device);
+    const auto dL_dh = core::from_vector(dh_host, ttnn::Shape({1U, 1U, rows, kInner}), device);
+    const auto got = core::to_vector(metal::swiglu_packed_bw(packed, dL_dh));
+    const auto packed_stored = core::to_vector(packed);
+    const auto dh_stored = core::to_vector(dL_dh);
+    ASSERT_EQ(got.size(), packed_stored.size());
+
+    size_t mismatches = 0;
+    std::ostringstream first_mismatches;
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t column = 0; column < kInner; ++column) {
+            const size_t g = row * 2U * kInner + column;
+            const double gate = packed_stored[g];
+            const double up = packed_stored[g + kInner];
+            const double dh = dh_stored[row * kInner + column];
+            const auto expected = every_gate_reference(gate, dh, up);
+            bool dgate_ok = matches_every_gate_reference(got[g], expected.dgate);
+            bool dup_ok = matches_every_gate_reference(got[g + kInner], expected.dup);
+            if (gate != 0.0 && std::abs(gate) < static_cast<double>(kSmallestNormal)) {
+                const auto flushed = every_gate_reference(0.0, dh, up);
+                dgate_ok = dgate_ok || matches_every_gate_reference(got[g], flushed.dgate);
+                dup_ok = dup_ok || matches_every_gate_reference(got[g + kInner], flushed.dup);
+            }
+            if (dgate_ok && dup_ok) {
+                continue;
+            }
+            if (mismatches++ < 8U) {
+                first_mismatches << "\n  gate " << gate << ", dL/dh " << dh << ", up " << up << ": dgate " << got[g]
+                                 << " (expected " << expected.dgate << "), dup " << got[g + kInner] << " (expected "
+                                 << expected.dup << ")";
+            }
+        }
+    }
+    EXPECT_EQ(mismatches, 0U) << "gradients beyond " << kMaxUlpBackward << " bf16 ULP or of the wrong class"
+                              << first_mismatches.str();
 }
 
 // ============================================================================
