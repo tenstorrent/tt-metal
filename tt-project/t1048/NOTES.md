@@ -163,3 +163,49 @@ no_push: renders, drivers and a table only. Nothing lands from this task.
 Follow-ups to name (proposals, no change here): Mystic 0.25 ("text", 8) cell dense over 6 s (+2.7 s a clip);
 Turbo 10 s text Sol default back to 6 s or dense asked by serving (+1.43 s a clip at 6 forwards); one job for
 sdpa=hifi2 alone (what full H3 runs; not rendered here, the three jobs are used).
+
+## Run 3838 (11:25-12:15 PST 11-30): the split's confirm arm read, the QKV confirm queued
+- The split is final (`exact-split/SPLIT.txt`, made 11:29 PST, with its 24 background rows and 24 VBench logs). Confirm
+  arm (blx04 job 668): Mystic 0.25 dense + sdpa alone 0.0297 / 0.0282 against 0.0375 / 0.0354, 4 of 4 lower, 1.56 x
+  the seed spread 0.0050, 67% of the full gain, +10.4 s a clip (27.2 s), 0.0062 above Chili: not at Chili's level.
+- `conclusion.txt` addendum of 11:55 PST: the confirm arm, which row "the cheapest row at Chili's level" means, 9.15 s
+  against 8.3 s, the status of each table. `post1048.py page` rerun after it (see the hand-off).
+- Job 653 exit 7: the split job stops by its own budget before a label that does not fit (52 s left); job 662 resumed.
+- The coordinator's update of 11:25 PST: the QKV confirm. Rule first: `CONFIRM-RULE.txt` (commit 1b56a5a11f5a, also
+  in RULES.txt), never rewritten. Driver, specs, chain: commit 83f35558f4da. Cells: `turbo8-sol-qkv` (12 pairs, seeds
+  42-44), `mystic025-8-dense-qkv` (16 pairs, seeds 42-45), add-on `turbo6-sol-qkv` (12 pairs at 6 forwards, same jobs).
+- Chain `chain1048q` (detached from run 3838): 4 blx04 jobs, 600 s each, one at a time: `turbo-cq_base` (job 675, done
+  11:53 PST, 24 clips), `turbo-cq_qkv` (job 678), `mystic-cq_base`, `mystic-cq_qkv`. Clips:
+  `/home/smarton/fasth3/data/t1048/out/044720054576-{turbo,mystic}-cq_{base,qkv}/`. A job that started counts.
+- `confirm1048.py` (score | pairs | page | measure) writes `qkv-confirm/` under the private folder: `CONFIRM.txt`,
+  `confirm.json`, `index.html`, `clips/`, `pairs/`, `shimmer.jsonl`, `firstpass.jsonl`, `bg-rows.jsonl`, `vb/`.
+  The chain scores once `confirm1048.ready` exists (touched after the dry run on stand-in clips passed).
+- `premeasure1048q.sh` (detached as `pre1048q`): measures the clips on disk while later jobs run (the host is loaded:
+  load average about 90, a clip takes minutes at nice 19). The chain's score reads its rows.
+- `mergecells1048.py` now also merges `qkv-confirm/confirm.json` into `cells.json` (run it after the chain is done).
+
+## Next wake (after `wait1048q.sh` passes: `chain1048q.done`, or 15:45 PST)
+1. `chain1048q.results`: one line a job, "score:", "with the background rows:", "with VBench:", "chain done". A failed
+   job: quote its last 20 log lines and first error line. If "score: none", read `chain1048q.log` for the Traceback,
+   fix `confirm1048.py`, rerun `fasth3-cpu python -I confirm1048.py score` and `pairs` by hand.
+2. `qkv-confirm/CONFIRM.txt`: per cell the verdict by the rule, seconds a clip, background, VBench, first pass,
+   run-to-run; look at 2-3 side-by-sides (`pairs/`).
+3. Add the reading to `conclusion.txt` (dated), rerun `post1048.py page`; run `mergecells1048.py`; tp-commit
+   `cells.json` and this file.
+4. Final `result.json`: tables, the four explanations asked at 11:25 PST (job 653, 9.15 s against 8.3 s, "the
+   cheapest row", final or first look), cells, follow-ups. `ttp obligation receipt o278`. Remove `"1048": 2` from
+   `harness/bin/fasth3-blx04-ranks.json` (temp-file rename, tp-commit). `tp-commit --check`.
+
+### Added 12:10 PST 11-30 (run 3838, before the hand-off)
+
+- `confirm1048.ready` is touched: the chain scores by itself after its last job. `score` was checked on stand-in clips
+  (scratch `/home/smarton/fasth3/data/t1048/scratch-confirm/`, never a result); `pairs` was checked with the encode
+  stubbed out (8 pairs, 12 background rows, 16 VBench rows) and its ffmpeg line on a half-second test pattern.
+- Detached helpers of this run (all end with the chain): `pre1048q` (`premeasure1048q.sh`: measures the clips on disk and
+  builds their side-by-sides every minute, so the chain's own score and pairs have little left), `prog1048q`
+  (`progress1048q.sh`: o278 progress every 85 min with the chain's last result line), `dry1048q` (the stand-in dry run;
+  ends after its pairs step).
+- blx04 job 675 (Turbo control) completed 11:53 PST with 24 clips; job 678 (Turbo QKV arm) started 12:02 PST. The two
+  Mystic jobs follow behind other projects' jobs.
+- Chili reads 0.0328 / 0.0292 (worst tenth / spike height) over its 8 clips with cases 2 and 3 in (0.0235 / 0.0220 on
+  cases 4 and 1 alone): the confirm tables compare with the 8-clip mean.
