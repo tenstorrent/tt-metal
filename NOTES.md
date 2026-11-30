@@ -34,6 +34,32 @@ Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`.
 - Probes: `bash tt-project/worktrees/t1039/tt-project/t1039/wait1039.sh v1t` (v1t jobs ended; `all` = whole chain);
   `grep -q '^v1t 8f table' tt-project/worktrees/t1039/tt-project/t1039/table1039.results`.
 
+## Landing head, prepared (02:47 PST; nothing lands before the rule and its guards pass)
+- Commit 2 as a patch: `tt-project/t1039/commit2-v1t-8f-default.patch` (policy table entry + test; host suite with it:
+  270 passed, 1 skipped).
+- Landing commits built without a branch switch (temp index + commit-tree), on origin/ltx-rt 14ba7cfd9dda:
+  L1 `4b01cbc52501` (= commit 1) and L2 `2c43806c270c` (commit 2); branch ref
+  `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and--land` points at L2. 192 added, 14 deleted lines (under 400).
+  Tree copy `/home/smarton/fasth3/data/t1039/tree-2c43806c270c` (reflink of the first copy + the two changed files;
+  `git diff` against L2 empty).
+- `chain1039d` (02:47 PST; rc `chain1039d.rc`): `chain1039.sh 2c43806c270c v1tdefault chain1039d`: the default-path
+  device run on L2 (8 forwards must log `sampler: lcm` and match `v1t-lcm-8f_ex1_s42`; 6 forwards must run Euler).
+  Submitted ahead of the table so a pass can land at once; a miss just leaves the clip unused.
+- HAZARD: `git switch` to the land branch in this worktree removes the tracked `tt-project/t1039/` scripts while the
+  chains and broker jobs call them by path. Do `git switch <land>; ttp push --detach; git switch <mine>` as ONE
+  command, only while a job of mine is mid-run (not near its end) and the table chain sits in a long stage or a wait.
+- If origin/ltx-rt moved: rebuild L1/L2 on the new tip the same way (see the commands in the run's transcript:
+  `git read-tree <tip>` into a temp `GIT_INDEX_FILE`, `git diff --binary C1^ C1 | git apply --cached`, write-tree,
+  commit-tree; then the patch), a new tree copy and a new `v1tdefault` run.
+
+## Cross-check: the chat agent's served-Euler clips through the same tools (refcheck1039, 02:41 PST)
+- floor25 of `/home/smarton/chat-run/ref/turbo8e-ex<case>-t2v-10s_<seed>.mp4`: case 1 0.320/0.271/0.221, case 2
+  1.281/1.335/1.209, case 3 0.100/0.112/0.098, case 4 0.371/0.377/0.391; mean of 12 = 0.507. Their own
+  `ref/floor-e.jsonl` holds 11 of the 12 rows (mean 0.544): the "0.54" is over 11 clips; per-clip values equal ours.
+- Logo crop (box 920 430 240 190): served Euler seed 42 flicker 0.94 (their 0.94), seeds 43/44 0.73/0.91; Chili 0.38.
+  The fixed box holds the whole door logo only in seed 42: the box content moves with the composition.
+- Their clips: h264 Constrained Baseline 1344x768 yuv420p 24 fps 243 frames, 7.8-10.4 Mb/s.
+
 ## Mine at each wake (the chains cannot do these)
 - Logo box: look at `lcm-sampler/logo/stills_<model>-<fw>f_ex1.jpg`; write `lcm-sampler/logo/boxes.json`
   (`{"<stem>": [x, y, w, h]}`: the fixed box `[920, 430, 240, 190]` when it holds the door logo, a moved same-size

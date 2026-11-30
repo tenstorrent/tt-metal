@@ -1,0 +1,40 @@
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index 29998cc5ab7..fe66a621070 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -308,7 +308,9 @@ SAMPLER_ENV = "MINIMAX_H3_SAMPLER"
+ #: unset: per weights, `(job kind, forwards)` with the attention it was judged under: `dense` on every step, or `sol`,
+ #: the job's Sol-Attn schedule. Every other job steps with Euler, and so does every job with a low-res first stage or
+ #: the step cache.
+-SAMPLER_LCM_DEFAULT: Mapping[str, Mapping[tuple[str, int], tuple[str, ...]]] = {}
++SAMPLER_LCM_DEFAULT: Mapping[str, Mapping[tuple[str, int], tuple[str, ...]]] = {
++    EROS_MAX_V1_TURBO: {("text", 8): ("dense",)},
++}
+ 
+ 
+ def sampler(env: Mapping[str, str], weights: str | None, job: tuple[str, int], attention: str | None) -> str:
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+index 56e7cd98d0b..3a6c7bc59aa 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+@@ -607,6 +607,20 @@ def test_admit_request_collects_every_error(expect_error):
+     assert str(info.value) == "; ".join(message for _, message in errors)
+ 
+ 
++def test_lcm_is_the_default_only_for_the_cells_judged_with_it():
++    """10Eros-Max v1.0 Turbo text jobs at 8 dense forwards step with LCM; the cells not yet judged keep Euler."""
++    turbo, mystic = policy.EROS_MAX_V1_TURBO, policy.EROS_MAX_V1_TURBO_MYSTIC_025
++    assert policy.sampler({}, turbo, ("text", 8), "dense") == "lcm"
++    for weights, job, attention in (
++        (turbo, ("text", 8), "sol"),
++        (turbo, ("text", 6), "dense"),
++        (turbo, ("text", 4), "dense"),
++        (turbo, ("image", 8), "dense"),
++        (mystic, ("text", 8), "dense"),
++    ):
++        assert policy.sampler({}, weights, job, attention) == "euler"
++
++
+ def test_sampler_is_euler_unless_the_switch_or_a_listed_job_says_lcm(monkeypatch, expect_error):
+     """LCM only for a listed (weights, job) under an attention it lists; `MINIMAX_H3_SAMPLER` overrides both ways."""
+     monkeypatch.setattr(policy, "SAMPLER_LCM_DEFAULT", {"w": {("text", 8): ("dense",)}})
