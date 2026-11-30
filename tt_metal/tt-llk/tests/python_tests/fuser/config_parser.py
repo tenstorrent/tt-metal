@@ -306,13 +306,20 @@ class FuserConfigSchema(BaseModel):
                 rtol=op_def.rtol,
             )
 
+        config = GlobalConfig(
+            architecture=arch,
+            dest_acc=self.dest_acc,
+            test_name=test_name,
+            loop_factor=resolve_loop_factor(self.loop_factor),
+            quasar_use_dvalid=self.quasar_use_dvalid,
+            skip_for_perf=self.skip_for_perf,
+        )
+
         pipeline = []
         errors = []
         for i, op in enumerate(self.operations):
             try:
-                pipeline.append(
-                    op.to_l1_operation(operands, dest_acc=self.dest_acc.value)
-                )
+                pipeline.append(op.to_l1_operation(operands, config))
             except ValueError as e:
                 errors.append(f"Operation {i + 1}\n{indent(str(e), '  ')}")
 
@@ -334,14 +341,6 @@ class FuserConfigSchema(BaseModel):
                 i + 1 < num_stages and pipeline[i + 1].needs_pack_sync
             )
 
-        config = GlobalConfig(
-            architecture=arch,
-            dest_acc=self.dest_acc,
-            test_name=test_name,
-            loop_factor=resolve_loop_factor(self.loop_factor),
-            quasar_use_dvalid=self.quasar_use_dvalid,
-            skip_for_perf=self.skip_for_perf,
-        )
         plans = validate_pipeline(pipeline, config, self.operations)
         return FuserConfig(
             pipeline=pipeline,
