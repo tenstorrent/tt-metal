@@ -123,18 +123,6 @@ class GroupNorm3D:
             fp32_dest_acc_en=False,
             packer_l1_acc=False,
         )
-        self.input_mask_tensor_dict = {
-            i: ttnn.to_device(
-                ttnn.create_group_norm_input_mask(
-                    num_channel=self.num_channels + self.channels_padding,
-                    num_groups=self.num_groups + self.num_groups_padding,
-                    num_cores_across_channel=i,
-                    data_type=ttnn.bfloat8_b,
-                ),
-                device,
-            )
-            for i in [1, 2, 4, 8]
-        }
 
     def load_state_dict(self, device, params_dict: dict[str, torch.Tensor], module_prefix: Optional[str] = None):
         weight_str = f"{module_prefix}.weight" if module_prefix else "weight"
@@ -144,42 +132,25 @@ class GroupNorm3D:
         )
         bias_tensor_padded = torch.nn.functional.pad(params_dict[bias_str], (0, self.channels_padding), "constant", 0)
 
-        weight = ttnn.create_group_norm_weight_bias_rm(
-            input_tensor=weight_tensor_padded, num_channels=self.num_channels + self.channels_padding, num_cores_x=1
-        )
-        bias = ttnn.create_group_norm_weight_bias_rm(
-            input_tensor=bias_tensor_padded, num_channels=self.num_channels + self.channels_padding, num_cores_x=1
-        )
-
         self.weight = ttnn.from_torch(
-            weight,
+            weight_tensor_padded.reshape(1, 1, 1, -1),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.bias = ttnn.from_torch(
-            bias,
+            bias_tensor_padded.reshape(1, 1, 1, -1),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        # TODO: Negative mask seems buggy, disable for now
-        # self.input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
-
-        # self.negative_mask = ttnn.create_group_norm_input_negative_mask(
-        #     num_channel=self.num_channels + self.channels_padding,
-        #     num_groups=self.num_groups + self.num_groups_padding,
-        #     num_cores_across_channel=1,  # As explained in the Limitations, supply 1 for height sharded input tensors
-        #     data_type=ttnn.bfloat8_b,
-        # )
-        # self.negative_mask = ttnn.to_device(self.negative_mask, device)
 
     def __call__(self, x: ttnn.Tensor, device) -> ttnn.Tensor:
         N, D, H, W, C = x.shape
         is_height_sharded = is_height_sharded_gn_from_dims(N, D, H, W, C)
-        sharded_mem_config, grid_size = determine_expected_group_norm_sharded_config_and_grid_size(
+        sharded_mem_config, _ = determine_expected_group_norm_sharded_config_and_grid_size(
             device=device,
             num_channels=self.num_channels + self.channels_padding,
             num_groups=self.num_groups + self.num_groups_padding,
@@ -195,13 +166,11 @@ class GroupNorm3D:
 
         x2 = ttnn.group_norm(
             x1,
-            input_mask=self.input_mask_tensor_dict[1 if is_height_sharded else grid_size.x],
             num_groups=self.num_groups + self.num_groups_padding,
             weight=self.weight,
             bias=self.bias,
             epsilon=1e-5,
             compute_kernel_config=self.compute_kernel_config,
-            core_grid=grid_size,
             memory_config=sharded_mem_config,
             inplace=True,
         )
