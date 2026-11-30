@@ -296,7 +296,8 @@ def test_packed_stage_times_are_per_chunk(tmp_path):
     rec = _measure(logs, 38, 4)
     assert rec["stage_ms"]["@95k"] == pytest.approx([30.0, 25.0], abs=0.2)
     assert rec["chunk_time_ms"]["@95k"] == pytest.approx(55.0, abs=0.2)
-    per_forward = _stage_times(_spans_from_logs(logs, 38), _stage_ranges(logs), 4)
+    per_forward, split = _stage_times(_spans_from_logs(logs, 38), _stage_ranges(logs), 4)
+    assert split
     assert per_forward[37][0] == pytest.approx([60.0, 50.0], abs=0.2)  # chunks 36 and 37
 
 
@@ -342,9 +343,10 @@ def test_scaling_report_shows_an_unmeasured_probe_as_missing_and_drops_an_unmeas
 
 
 # A looped model's pass-2 stage logs the loop's layers but acks under ids past the model's layers, so its stages
-# cannot be split by layer range: chunk_time is n/a, not the pass-1 stage's acks counted twice.
+# cannot be split by layer range: chunk_time is n/a, not the pass-1 stage's acks counted twice. Its latency (first to
+# last layer ack) needs no split and is still reported.
 def test_a_looped_model_has_no_stage_split(tmp_path):
-    from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_ranges
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics, _spans_from_logs, _stage_ranges
 
     logs = _pipeline_logs(tmp_path / "logs", _uniform([100.0, 100.0], [4, 4]))
     assert _stage_ranges(logs) == [(0, 4), (4, 8)]
@@ -355,3 +357,12 @@ def test_a_looped_model_has_no_stage_split(tmp_path):
     assert _stage_ranges(logs) == []
     rec = _measure(logs)
     assert rec["chunk_time_ms"]["@100k"] != rec["chunk_time_ms"]["@100k"]
+    # Two 100 ms stages back to back, every forward queued at the start: each forward's first ack comes 100 ms after
+    # the previous one's, its last 200 ms after its first ack minus one layer (stage 0's first layer, 25 ms).
+    assert rec["latency_ms"]["@100k"] == pytest.approx(175.0, abs=0.5)
+    assert len(rec["latency_curve_ms"]) == 40 and all(
+        v == pytest.approx(175.0, abs=0.5) for v in rec["latency_curve_ms"]
+    )
+    lines, _ = _perf_metrics(_spans_from_logs(logs, 40), 2560, 2, {39}, stages=_stage_ranges(logs))
+    assert "a looped model" in next(line for line in lines if line.startswith("chunk_time"))
+    assert any(line.startswith("  latency") and "175." in line for line in lines)

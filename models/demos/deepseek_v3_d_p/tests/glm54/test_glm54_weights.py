@@ -3,11 +3,13 @@
 
 """CPU tests for the GLM-5.4 tier-1 test weights (tests/glm54_weights.py) and the synthetic damp gates.
 
-``test_gate_beta_on_glm53_activations`` reads the GLM-5.3 golden trace on Weka (read only) and skips where it is
-absent; a skip is not evidence for it.
+``test_gate_beta_on_glm53_activations`` reads the GLM-5.3 golden trace on Weka (read only). It skips where the trace
+is absent off CI (a skip is not evidence for it) and fails where it is absent in CI, so its leg cannot pass green
+without running it.
 """
 
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -32,7 +34,8 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapte
 
 HIDDEN = GLM54Config.EMB_SIZE
 GOLDEN = Path(GLM53Adapter.test_prefill_trace_default) / "decoder_io"
-needs_golden = pytest.mark.skipif(not GOLDEN.is_dir(), reason="GLM-5.3 golden trace absent")
+ON_CI = os.environ.get("CI") == "true" or "TT_GH_CI_INFRA" in os.environ
+needs_golden = pytest.mark.skipif(not ON_CI and not GOLDEN.is_dir(), reason="GLM-5.3 golden trace absent")
 
 
 def _golden_rows(layer: int, rows) -> torch.Tensor:
@@ -93,6 +96,7 @@ def test_gate_spread_on_independent_unit_rms_inputs():
 def test_gate_beta_on_glm53_activations():
     """The documented tier-2 range (synthetic_gates docstring): gate 1 on x0 = layer-25 output with h1 = layer-53
     output, gate 2 on x1 = gate-1 output, 8192 rows spread over the 56320-token golden prompt."""
+    assert GOLDEN.is_dir(), f"GLM-5.3 golden trace absent at {GOLDEN}: in CI this test must run, not skip"
     rows = torch.linspace(0, 56319, 8192).long()
     x0, h1 = _golden_rows(25, rows), _golden_rows(53, rows)
     g1, g2 = synthetic_gates(HIDDEN, 2, seed=GLM54_SYNTHETIC_SEED)

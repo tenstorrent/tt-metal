@@ -1056,7 +1056,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_SP_AXIS", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
         self.assertEqual(runner["PREFILL_D2D_TIMING"], "1")
-        self.assertEqual(runner["PREFILL_NUM_USERS"], "32")
+        # Slots are the manifest's (32), as GLM-5.3's are glm53.json's: the launcher does not override them.
+        self.assertNotIn("PREFILL_NUM_USERS", runner)
         # One stock producer process on runner rank 0's host: it feeds and drains acks, no PCC, no validators.
         producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
         self.assertEqual(len(producer_mpi), 1)
