@@ -2577,7 +2577,7 @@ class MiniMaxH3Pipeline:
             step_cache_default=self._step_cache_default(
                 num_inference_steps, num_latent_frames, keyframe_anchors=keyframe_anchors
             ),
-            sampler_noise=torch.Generator().manual_seed(seed + 1),
+            sampler_noise=torch.Generator().manual_seed((seed + 1) % 2**64),
         )
 
     @torch.no_grad()
@@ -2739,7 +2739,7 @@ class MiniMaxH3Pipeline:
             reference_kinds=[reference.kind for reference in prepared],
             on_video_frames=on_video_frames,
             on_audio=on_audio,
-            sampler_noise=torch.Generator().manual_seed(seed + 1),
+            sampler_noise=torch.Generator().manual_seed((seed + 1) % 2**64),
         )
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
@@ -4263,6 +4263,10 @@ class MiniMaxH3Pipeline:
             attention = "dense" if self._sol_schedule is None or all(sol_dense_steps) else "sol"
         lcm_rows = None
         if sampler(os.environ, self._lowres_weights(), (job_kind, len(timesteps)), attention) == "lcm":
+            if endpoints is not None:
+                raise ValueError(
+                    "the LCM step has no form for a model that takes step endpoints: use the Euler sampler"
+                )
             lcm_rows = (video_rows[num_cond:].float().clone(), audio_rows[num_cond_audio:].float().clone())
             self._log(f"sampler: lcm, {len(timesteps)} steps")
 
