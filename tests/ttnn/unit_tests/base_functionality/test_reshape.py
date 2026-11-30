@@ -1388,7 +1388,6 @@ def test_reshape_uint8_interleaved_to_sharded(device, pad_value):
         assert (padded[:, in_padding] == pad_value).all(), f"expected tile padding to equal {pad_value}"
 
 
-
 @pytest.mark.parametrize(
     "input_shape, output_shape",
     [

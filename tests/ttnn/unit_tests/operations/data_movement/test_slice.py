@@ -3173,6 +3173,7 @@ def test_slice_rm_into_one_row_block_shard_on_one_shard_column(device, rows, dty
 
     assert_exact(x[:, :, 1 : 1 + rows, :], ttnn.to_torch(output))
 
+
 @pytest.mark.parametrize(
     "heads, out_rows",
     [(3, 128), (1, 32)],

@@ -803,6 +803,7 @@ class VaeMidBlock(Module):
         num_layers: int = 1,
         norm: VaeNormDesc,
         ctx: VaeContext,
+        sdpa_q_chunk_size: int | None = None,
         sdpa_k_chunk_size: int | None = None,
     ) -> None:
         super().__init__()
@@ -812,7 +813,13 @@ class VaeMidBlock(Module):
             for _ in range(num_layers + 1)
         )
         self.attentions = ModuleList(
-            VaeAttention(num_channels=num_channels, norm=norm, ctx=ctx, k_chunk_size=sdpa_k_chunk_size)
+            VaeAttention(
+                num_channels=num_channels,
+                norm=norm,
+                ctx=ctx,
+                q_chunk_size=sdpa_q_chunk_size,
+                k_chunk_size=sdpa_k_chunk_size,
+            )
             for _ in range(num_layers)
         )
 

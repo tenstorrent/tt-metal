@@ -1766,7 +1766,6 @@ def test_untilize_with_unpadding_rank_5_empty_crop_of_folded_dim(device):
     assert output.layout == ttnn.ROW_MAJOR_LAYOUT
 
 
-
 @pytest.mark.parametrize(
     "shapes",
     [

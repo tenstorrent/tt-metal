@@ -933,7 +933,6 @@ def test_rmsnorm_row_capacity(
         tt_model(tt_x, program_config=ttnn.LayerNormDefaultProgramConfig(), row_capacity=row_capacity)
 
 
-
 def _spatial_chunks_to_mesh(x: torch.Tensor, mesh_device: ttnn.MeshDevice, h_axis: int) -> ttnn.Tensor:
     """NCHW -> one flattened [1, 1, h*w, C] chunk per device: H split over h_axis, W over the other."""
     mesh_shape = tuple(mesh_device.shape)

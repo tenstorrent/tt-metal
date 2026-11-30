@@ -357,7 +357,10 @@ class Flux2VaeEncoder(Module):
             for i, (ch_in, ch_out) in enumerate(itertools.pairwise(channel_counts))
         )
 
-        self.mid_block = VaeMidBlock(num_channels=channel_counts[-1], norm=norm, ctx=ctx)
+        # A Q chunk of 64 halves the Q buffer that the SDPA's second program doubles, which it reaches where a
+        # chip holds all of the image's tokens, as in FLUX 3 Image Klein's encode. A smaller K chunk would do
+        # the same, but doubles the encoder's error.
+        self.mid_block = VaeMidBlock(num_channels=channel_counts[-1], norm=norm, ctx=ctx, sdpa_q_chunk_size=64)
 
         self.conv_norm_out = _norm(norm, num_channels=channel_counts[-1], ctx=ctx, activation_fn="silu")
         # The quant_conv mean half is folded into conv_out, which then has z_channels outputs, too few

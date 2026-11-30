@@ -680,7 +680,6 @@ def test_upsample_bilinear_rejects_invalid_scale(device, expect_error, scale_fac
         ttnn.upsample(input_tensor, scale_factor, mode="bilinear")
 
 
-
 @pytest.mark.parametrize(
     "shapes, scale",
     [

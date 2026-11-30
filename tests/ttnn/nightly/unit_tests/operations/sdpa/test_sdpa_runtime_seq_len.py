@@ -119,17 +119,17 @@ def test_sdpa_runtime_seq_len_gqa(device, lengths: list[tuple[int, int]]) -> Non
     _run(device, b=2, nh=8, nkv=2, d=128, lengths=lengths, q_chunk=128, k_chunk=256)
 
 
-def test_sdpa_runtime_seq_len_rejects_causal(device) -> None:
+def test_sdpa_runtime_seq_len_rejects_causal(device, expect_error) -> None:
     t = ttnn.from_torch(torch.randn(1, 1, 64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    with pytest.raises(RuntimeError, match="runtime_seq_len"):
+    with expect_error(RuntimeError, "runtime_seq_len"):
         ttnn.transformer.scaled_dot_product_attention(t, t, t, is_causal=True, runtime_seq_len=True)
 
 
 # fp32_dest_acc_en=False selects the streaming compute path, which bakes the K length into its kernel.
-def test_sdpa_runtime_seq_len_rejects_streaming(device) -> None:
+def test_sdpa_runtime_seq_len_rejects_streaming(device, expect_error) -> None:
     t = ttnn.from_torch(torch.randn(1, 1, 64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     compute_kernel_config = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=False)
-    with pytest.raises(RuntimeError, match="fp32_dest_acc_en"):
+    with expect_error(RuntimeError, "fp32_dest_acc_en"):
         ttnn.transformer.scaled_dot_product_attention(
             t, t, t, is_causal=False, compute_kernel_config=compute_kernel_config, runtime_seq_len=True
         )

@@ -10,7 +10,6 @@ import ttnn
 
 from ..utils.tensor import local_device_to_torch
 
-
 # get_ag_hyperparams gives inputs with at least this many rows (shape[2]) more workers per link. A gather whose
 # rows follow the input size passes it as all_gather's hyperparam_rows to use those at every size.
 AG_LARGE_ROWS = 513

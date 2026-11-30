@@ -1337,7 +1337,6 @@ def test_tilize_with_val_padding_returns_host_tile_input(module_name, entry):
     assert torch.equal(ttnn.to_torch(output), torch_input)
 
 
-
 @pytest.mark.parametrize(
     "shapes",
     [
