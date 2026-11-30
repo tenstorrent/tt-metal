@@ -234,6 +234,9 @@ def fill_expert_cache(
     # or its own later device open comes up as the mock cluster.
     owned_mock = "TT_METAL_MOCK_CLUSTER_DESC_PATH" not in os.environ
     os.environ.setdefault("TT_METAL_MOCK_CLUSTER_DESC_PATH", str(_MOCK_CLUSTER_DESC))
+    # A tt-run rank's TT_VISIBLE_DEVICES names chips of the real cluster, which the mock one lacks ("Invalid chip ID in
+    # TT_VISIBLE_DEVICES"): hidden from the workers, put back for the caller.
+    visible = os.environ.pop("TT_VISIBLE_DEVICES", None)
     scratch = None
     start = time.monotonic()
     try:
@@ -268,6 +271,8 @@ def fill_expert_cache(
             shutil.rmtree(scratch, ignore_errors=True)
         if owned_mock:
             os.environ.pop("TT_METAL_MOCK_CLUSTER_DESC_PATH", None)
+        if visible is not None:
+            os.environ["TT_VISIBLE_DEVICES"] = visible
     return len(todo)
 
 
