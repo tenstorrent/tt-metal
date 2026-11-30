@@ -116,6 +116,19 @@ def changed(before: dict, after: dict) -> list:
     return [p for p in before if p in after and before[p]["sha"] != after[p]["sha"]]
 
 
+def cache_hash(bridge) -> dict:
+    """sha1 of a stack's two cache tensors, whole, as the stack's own reader returns them (it reads the packed FP8
+    tensor, which a chip-by-chip host read refuses)."""
+    import hashlib
+
+    out = {}
+    for name, tensor in (("kvpe", bridge.kv_caches.kvpe.storage), ("index", bridge.kv_caches.index)):
+        slabs = bridge.read_slabs(tensor)
+        raw = slabs.view(torch.uint8) if slabs.dtype != torch.bool else slabs.to(torch.uint8)
+        out[name] = hashlib.sha1(raw.contiguous().numpy().tobytes()).hexdigest()
+    return out
+
+
 def cache_rows(bridge, tokens):
     """Both caches of a stack in token order: ({layer slot: latent rows}, {full layer slot: index keys})."""
     bridge.lengths[0] = tokens
@@ -251,9 +264,7 @@ def test_ladder(mesh_device):
     between = {}
 
     def on_stack_built(model, i):
-        first = model.stacks[0]["bridge"]
-        caches = {"kvpe": first.kv_caches.kvpe.storage, "index": first.kv_caches.index}
-        between[i] = hashed(mesh, caches)
+        between[i] = cache_hash(model.stacks[0]["bridge"])
 
     PrefillDecodeModel.on_stack_built = on_stack_built
     try:
@@ -278,10 +289,8 @@ def test_ladder(mesh_device):
             f"{model.work_area_built['stack']}"
         )
         # (c) the first stack's caches across the second's build
-        (h0, r0), (h1, r1) = between[0], between[1]
-        moved = changed(h0, h1)
-        say(f"(c) the first stack's caches across the second stack's build: changed {moved or 'none'} ({r0 + r1} unreadable)")
-        assert own is (not moved) or not own, moved
+        moved = [name for name in between[0] if between[0][name] != between[1][name]]
+        say(f"(c) the first stack's caches across the second stack's build: changed {moved or 'none'}")
         if own:
             assert not moved, f"the second stack's build wrote the first stack's caches: {moved}"
         # (b) what the second holds, across 29 passes of the first
