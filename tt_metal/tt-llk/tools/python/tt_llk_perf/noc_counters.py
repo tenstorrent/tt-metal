@@ -12,7 +12,7 @@ table order of the selected groups. All markers of a launch carry the same times
 
 from typing import Dict, List, NamedTuple
 
-from . import headers, noc_metrics
+from . import headers, noc_metrics, tile_launch
 
 _MASK32 = 0xFFFFFFFF
 
@@ -48,12 +48,7 @@ def capture_core(arch, risc_type) -> bool:
 
 def unpack_launch(header: int, pairs: Dict[int, int]) -> Launch:
     """Rebuild one launch from the header payload and {pair index: payload}; raises when a pair is missing."""
-    group_mask, num_nocs = header & _MASK32, header >> 32
-    flat: List[int] = []
-    for k in range(len(pairs)):
-        if k not in pairs:
-            raise ValueError(f"pair {k} missing from the launch")
-        flat += [pairs[k] & _MASK32, pairs[k] >> 32]
+    group_mask, num_nocs, flat = tile_launch.unpack_pairs(header, pairs)
     return Launch(group_mask, num_nocs, flat)
 
 
@@ -96,22 +91,5 @@ def decode_noc_launch(arch, launch: Launch, include_dir=None) -> Dict[str, objec
 
 
 def group_launches(rows) -> Dict[tuple, Dict[int, int]]:
-    """(device_id, run_host_id, core_x, core_y, risc_type, record_time) -> {marker id: payload} for the NoC counter
-    markers. A mesh op gives every chip one run_host_id, so launches are keyed by device too.
-    """
-    launches: Dict[tuple, Dict[int, Dict[int, int]]] = {}
-    marker_ids = __getattr__("MARKER_IDS")
-    for row in rows:
-        marker_id = int(row["marker_id"])
-        if marker_id not in marker_ids:
-            continue
-        key = (
-            row["device_id"],
-            row["run_host_id"],
-            row["core_x"],
-            row["core_y"],
-            row["risc_type"],
-            int(row["record_time"]),
-        )
-        launches.setdefault(key, {})[marker_id] = int(row["data"])
-    return launches
+    """NoC counter markers of the rows grouped per launch; see tile_launch.group_launches."""
+    return tile_launch.group_launches(rows, __getattr__("MARKER_IDS"))
