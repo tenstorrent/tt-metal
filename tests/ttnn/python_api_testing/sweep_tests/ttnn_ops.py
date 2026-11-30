@@ -2278,7 +2278,9 @@ def groupnorm_noweights(
     **kwargs,
 ):
     t0 = setup_ttnn_tensor(x, device, layout[0], input_mem_config[0], dtype[0])
-    t1 = ttnn.group_norm(t0, num_groups=1, weight=None, bias=None, memory_config=output_mem_config)
+    t1 = ttnn.group_norm(
+        t0, num_groups=1, epsilon=1e-12, weight=None, bias=None, inplace=True, memory_config=output_mem_config
+    )
 
     return ttnn_tensor_to_torch(t1)
 

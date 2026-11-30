@@ -71,7 +71,7 @@ Other recovered facts:
 |---|---|
 | `test_conv2d.py` | Cache #1: 13 convs (stem 4 DRAM slices, layer1/2, lat8 1x1, topdown, head, NMS 5x5). Cache #2 (`v2`): 14 height-sharded convs with bfloat8_b weights and `packer_l1_acc` (stem TILE-in, layer1-4 + downsamples, topdown 256-ch DRAM-sliced row-major, head 256->9), 3 auto-sharded lateral 1x1 convs (matmul path). Auto grid, pinned 5x4 grid, emulator proxies |
 | `test_max_pool2d.py` | stem maxpool (bfloat8_b TILE; cache #2: bf16 DRAM input, 2 width slices), NMS pool with `return_indices` |
-| `test_group_norm.py` | sharded GroupNorm (HS / BS, TILE / row-major, negative mask, in-place), DRAM GroupNorm with `num_out_blocks` |
+| `test_group_norm.py` | sharded GroupNorm (HS / BS, TILE / row-major, in-place), DRAM GroupNorm |
 | `test_intimg.py` | `ttnn.experimental.intimg`, float32 [1, 48, 160, 256] (cache #1) |
 | `test_cumsum.py`, `test_typecast.py` | uint32 `cumsum` over dims 1 and 2 at 3 scales, the full quantize -> cumsum -> dequantize chain; bf16 <-> uint32 `typecast` (cache #2) |
 | `test_grid_sample.py` | nearest (cache #1) and bilinear (cache #2), precomputed grid, 7-point channel batching, sharded output |

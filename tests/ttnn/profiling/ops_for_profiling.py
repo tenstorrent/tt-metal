@@ -1328,7 +1328,7 @@ def fill_ones_rm(x):
 
 
 def group_norm_no_weights(x):
-    ttnn.group_norm(x, num_groups=32, epsilon=0.00001, weight=None, bias=None)
+    ttnn.group_norm(x, num_groups=32, epsilon=0.00001, weight=None, bias=None, inplace=True)
 
 
 def logical_not_(x):
@@ -2317,7 +2317,7 @@ def add_layernorm(x, y, z):
 
 
 def group_norm(x, y, z):
-    ttnn.group_norm(x, num_groups=32, epsilon=0.0001, weight=y, bias=x)
+    ttnn.group_norm(x, num_groups=32, epsilon=0.0001, weight=y, bias=x, inplace=True)
 
 
 def primary_moreh_groupnorm(x, y, z):

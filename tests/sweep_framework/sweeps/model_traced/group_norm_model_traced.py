@@ -201,6 +201,35 @@ def invalidate_vector(test_vector) -> Tuple[bool, Optional[str]]:
     return False, None
 
 
+# Keys traced configs record that ttnn.group_norm does not take as arguments.
+_NON_OP_KEYS = {
+    "inplace",
+    "core_grid",
+    "input_mask",
+    "negative_mask",
+    "num_out_blocks",
+    "use_welford",
+    "dtype",
+    "output_layout",
+    "reciprocals",
+}
+
+
+def _affine_to_device(torch_affine, C, device, dtype, memory_config, placement, is_mesh_device):
+    """Plain (1, 1, 1, C) gamma / beta. A traced channel shard on a mesh axis maps to the last dim."""
+    t = torch_affine.reshape(1, 1, 1, C)
+    dtype = dtype or ttnn.bfloat16
+    layout = ttnn.ROW_MAJOR_LAYOUT if dtype == ttnn.bfloat16 else ttnn.TILE_LAYOUT
+    memory_config = memory_config or ttnn.DRAM_MEMORY_CONFIG
+    if is_mesh_device and placement:
+        placement = dict(placement)
+        placement["placement"] = re.sub(
+            r"PlacementShard\((?:dim=)?-?\d+\)", "PlacementShard(-1)", str(placement.get("placement", ""))
+        )
+        return create_tensor_on_mesh(t, device, dtype, layout, memory_config, placement)
+    return ttnn.from_torch(t, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+
+
 def run(
     input_a_shape,
     input_a_dtype,
@@ -210,7 +239,8 @@ def run(
     num_groups=None,
     epsilon=1e-5,
     storage_type="StorageType::DEVICE",
-    # Optional traced arguments
+    # Optional traced arguments. input_mask_*, num_out_blocks and use_welford are recorded by
+    # traced configs but are not ttnn.group_norm arguments; they are accepted and ignored.
     input_mask_shape=None,
     input_mask_dtype=None,
     input_mask_memory_config=None,
@@ -239,9 +269,6 @@ def run(
     def _clean(v):
         return None if v == "__ABSENT__" else v
 
-    input_mask_shape = _clean(input_mask_shape)
-    input_mask_dtype = _clean(input_mask_dtype)
-    input_mask_memory_config = _clean(input_mask_memory_config)
     weight_shape = _clean(weight_shape)
     weight_dtype = _clean(weight_dtype)
     weight_memory_config = _clean(weight_memory_config)
@@ -250,22 +277,16 @@ def run(
     bias_memory_config = _clean(bias_memory_config)
     output_memory_config = _clean(output_memory_config)
     inplace = False if inplace == "__ABSENT__" else inplace
-    num_out_blocks = _clean(num_out_blocks)
-    use_welford = False if use_welford == "__ABSENT__" else use_welford
 
     input_a_tensor_placement = kwargs.get("input_a_tensor_placement", None)
     weight_tensor_placement = kwargs.get("weight_tensor_placement", None)
     bias_tensor_placement = kwargs.get("bias_tensor_placement", None)
     is_mesh_device = hasattr(device, "get_num_devices")
 
-    # Let core_grid, memory_config, num_groups, epsilon flow through op_kwargs
-    # so they get parsed from dicts. Exclude only non-op params.
-    # `reciprocals` is excluded because ttnn.group_norm no longer takes it (#54786 replaced the
-    # Welford recurrence with two-pass statistics that compute reciprocals at compile time), but
-    # configs traced before that still record it.
+    # Let memory_config, num_groups, epsilon flow through op_kwargs so they get parsed from dicts.
     op_kwargs = build_op_kwargs(
         kwargs,
-        exclude={"inplace", "negative_mask", "num_out_blocks", "use_welford", "reciprocals"},
+        exclude=_NON_OP_KEYS,
         output_memory_config=output_memory_config,
     )
 
@@ -392,220 +413,42 @@ def run(
     else:
         input_tensor_a = ttnn.from_torch(torch_input_tensor_a, dtype=input_a_dtype, layout=input_a_layout)
 
-    # Create optional tensors if traced config provides them
-    input_mask = None
+    # ttnn.group_norm takes plain per-channel gamma / beta of shape (1, 1, 1, C).
     weight_tensor = None
     bias_tensor = None
-
-    # Determine core_grid early - needed for proper mask/weight/bias creation
-    # The core_grid.y value determines the num_cores_across_channel parameter
-    _op_kwargs_copy = build_op_kwargs(
-        kwargs,
-        exclude={"inplace", "negative_mask", "num_out_blocks", "use_welford", "reciprocals"},
-        output_memory_config=output_memory_config,
-    )
-    if "core_grid" in _op_kwargs_copy:
-        _early_core_grid = _op_kwargs_copy["core_grid"]
-    else:
-        _early_core_grid = ttnn.CoreGrid(y=1, x=1)
-    # num_cores_across_channel is the channel-tile count: group_norm RM weight/
-    # bias/mask split channels into tiles of 32 per core, so the master records
-    # weight.original_shape == [1, 1, C/32, 32]. Deriving this from core_grid.y
-    # (=8) produced the wrong weight/bias/mask shapes (and wrong grouping ->
-    # PCC ~0.5-0.7). Prefer the traced weight_shape[-2] when present; else C/32.
-    num_cores_across_channel = max(1, (C + 31) // 32)
-    if weight_shape and len(weight_shape) >= 2 and int(weight_shape[-2]) > 0:
-        num_cores_across_channel = int(weight_shape[-2])
-    # For block-sharded group_norm the channels are split across the core grid's
-    # x dimension, so the op's real num_cores_across_channel is core_grid.x. The
-    # mask/weight/bias must be built for that exact count or the channel->group
-    # mapping is wrong (≈0.79 PCC). weight_shape[-2] (=C/32) often does not even
-    # divide num_groups (so create_group_norm_input_mask rejects it and a wrong
-    # fallback count is silently used). Prefer core_grid.x when it validly tiles
-    # both the channels (C/32) and the groups.
-    try:
-        _cgx = int(getattr(_early_core_grid, "x", 0))
-    except Exception:
-        _cgx = 0
-    if _cgx > 0 and num_groups % _cgx == 0 and (C // 32) % _cgx == 0:
-        num_cores_across_channel = _cgx
-
-    # Most authoritative source: when the input is BLOCK_SHARDED, the device
-    # splits the channels across the shard grid's WIDTH, so the real number of
-    # cores across the channel axis is C / (channel shard width). The mask /
-    # weight / bias must be built for exactly this count, otherwise the
-    # channel->group mapping is wrong and PCC collapses to ~0.707 (1/sqrt(2)).
-    # core_grid is often absent for these configs (-> _cgx defaults to 1) and
-    # weight_shape[-2] (=C/32) doesn't match the shard split either.
-    def _channel_shard_width(mc):
-        try:
-            if isinstance(mc, dict):
-                ss = (mc.get("data") or {}).get("shard_spec") or mc.get("shard_spec")
-                if isinstance(ss, dict):
-                    shp = ss.get("shape")
-                    if isinstance(shp, (list, tuple)) and len(shp) >= 2:
-                        return int(shp[1])
-            elif mc is not None and getattr(mc, "is_sharded", lambda: False)():
-                return int(mc.shard_spec.shape[1])
-        except Exception:
-            return None
-        return None
-
-    _sw = _channel_shard_width(input_a_memory_config)
-    if _sw and _sw > 0 and C % _sw == 0:
-        _nc_shard = C // _sw
-        if _nc_shard > 0 and num_groups % _nc_shard == 0:
-            num_cores_across_channel = _nc_shard
-
-    # Use ttnn.create_group_norm_input_mask for proper channel-group mapping.
-    # create_group_norm_input_mask only accepts num_cores values that evenly
-    # tile the channel/group layout (e.g. 24 crashes for C=768,groups=32 while
-    # powers of two work); its resulting mask shape is the same for every valid
-    # value, so when the weight-derived num_cores is rejected, fall back to
-    # other candidates until one succeeds — the recorded mask still matches.
-    if input_mask_shape and not is_host:
-        mask_dtype = input_mask_dtype or ttnn.bfloat8_b
-        _mask_candidates = [num_cores_across_channel] + [
-            n for n in (max(1, (C + 31) // 32), 8, 4, 2, 1) if n != num_cores_across_channel
-        ]
-        for _nc in _mask_candidates:
-            try:
-                input_mask = ttnn.create_group_norm_input_mask(C, num_groups, _nc, mask_dtype)
-                input_mask = ttnn.to_device(input_mask, device)
-                break
-            except Exception:
-                input_mask = None
-        if input_mask is None:
-            print("Warning: create_group_norm_input_mask failed for all num_cores candidates, skipping mask")
-
-    # Use ttnn.create_group_norm_weight_bias_rm for proper weight formatting
-    if weight_shape and torch_weight is not None and not is_host:
-        w_dtype = weight_dtype or ttnn.bfloat16
-        w_mem = weight_memory_config or ttnn.DRAM_MEMORY_CONFIG
-        try:
-            torch_weight_rm = ttnn.create_group_norm_weight_bias_rm(
-                torch_weight.reshape(C), C, num_cores_across_channel
-            )
-            # Place weight with its traced placement (the master shards weight on
-            # the same mesh axis as the input); replicating it produced a
-            # tensor_placement diff vs the master.
-            if is_mesh_device and weight_tensor_placement:
-                weight_tensor = create_tensor_on_mesh(
-                    torch_weight_rm, device, w_dtype, ttnn.ROW_MAJOR_LAYOUT, w_mem, weight_tensor_placement
-                )
-            else:
-                weight_tensor = ttnn.from_torch(
-                    torch_weight_rm,
-                    dtype=w_dtype,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    device=device,
-                    memory_config=w_mem,
-                )
-        except Exception as e:
-            print(f"Warning: create_group_norm_weight_bias_rm for weight failed: {e}")
-            weight_tensor = None
-
-    # Use ttnn.create_group_norm_weight_bias_rm for proper bias formatting
-    if bias_shape and torch_bias is not None and not is_host:
-        b_dtype = bias_dtype or ttnn.bfloat16
-        b_mem = bias_memory_config or ttnn.DRAM_MEMORY_CONFIG
-        try:
-            torch_bias_rm = ttnn.create_group_norm_weight_bias_rm(torch_bias.reshape(C), C, num_cores_across_channel)
-            if is_mesh_device and bias_tensor_placement:
-                bias_tensor = create_tensor_on_mesh(
-                    torch_bias_rm, device, b_dtype, ttnn.ROW_MAJOR_LAYOUT, b_mem, bias_tensor_placement
-                )
-            else:
-                bias_tensor = ttnn.from_torch(
-                    torch_bias_rm,
-                    dtype=b_dtype,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    device=device,
-                    memory_config=b_mem,
-                )
-        except Exception as e:
-            print(f"Warning: create_group_norm_weight_bias_rm for bias failed: {e}")
-            bias_tensor = None
+    if torch_weight is not None and not is_host:
+        weight_tensor = _affine_to_device(
+            torch_weight, C, device, weight_dtype, weight_memory_config, weight_tensor_placement, is_mesh_device
+        )
+    if torch_bias is not None and not is_host:
+        bias_tensor = _affine_to_device(
+            torch_bias, C, device, bias_dtype, bias_memory_config, bias_tensor_placement, is_mesh_device
+        )
 
     start_time = start_measuring_time()
 
     # inplace groupnorm is only supported for sharded tensors
     actual_inplace = inplace and input_is_sharded
 
-    # Use traced core_grid if provided via op_kwargs, otherwise compute a default
-    if "core_grid" not in op_kwargs:
-        if use_welford and num_groups > 16:
-            min_cores = (num_groups + 15) // 16
-            try:
-                grid_size = device.compute_with_storage_grid_size()
-                if grid_size.y * grid_size.x >= min_cores:
-                    core_grid = ttnn.CoreGrid(y=grid_size.y, x=grid_size.x)
-                else:
-                    core_grid = ttnn.CoreGrid(y=1, x=min_cores)
-            except Exception:
-                core_grid = ttnn.CoreGrid(y=1, x=min_cores)
-        else:
-            core_grid = ttnn.CoreGrid(y=1, x=1)
-    else:
-        core_grid = op_kwargs.pop("core_grid")
-
     # Build group_norm arguments. Pass epsilon explicitly: when omitted the op
     # uses its C++ default and the trace records no epsilon arg, while the master
     # always records the traced epsilon (an extra_key diff).
     group_norm_kwargs = {
         "inplace": actual_inplace,
-        "core_grid": core_grid,
         "memory_config": output_memory_config,
         "epsilon": epsilon,
     }
-
-    # Add optional arguments if they exist
-    if input_mask is not None:
-        group_norm_kwargs["input_mask"] = input_mask
     if weight_tensor is not None:
         group_norm_kwargs["weight"] = weight_tensor
     if bias_tensor is not None:
         group_norm_kwargs["bias"] = bias_tensor
-    if num_out_blocks is not None:
-        group_norm_kwargs["num_out_blocks"] = num_out_blocks
-    if use_welford:
-        group_norm_kwargs["use_welford"] = use_welford
 
     # Merge op_kwargs but don't overwrite explicitly set params
     for k, v in op_kwargs.items():
         if k not in group_norm_kwargs:
             group_norm_kwargs[k] = v
 
-    def _retryable(msg):
-        m = msg.lower()
-        # An L1/CB overflow (try a bigger split) or num_out_blocks exceeding block_h
-        # (try a smaller split — the op requires num_out_blocks in [1, block_h]).
-        return any(s in m for s in ("clash", "circular buffer", "out of memory", "l1 buffer", "num_out_blocks"))
-
-    try:
-        output_tensor = ttnn.group_norm(input_tensor_a, **group_norm_kwargs)
-    except Exception as e:
-        # Genuinely-oversized configs are invalidated upstream; here we only relieve
-        # borderline L1 pressure by splitting the per-core height into num_out_blocks
-        # compute sub-blocks (smaller CBs, identical math). Try a few valid splits;
-        # keep the count small so a hopeless config can't wedge the device with many
-        # large failed program builds.
-        if not _retryable(str(e)) or "num_out_blocks" in group_norm_kwargs:
-            raise
-        output_tensor = None
-        _last = e
-        for _nob in (4, 8, 16):
-            try:
-                _gk = dict(group_norm_kwargs)
-                _gk["num_out_blocks"] = _nob
-                output_tensor = ttnn.group_norm(input_tensor_a, **_gk)
-                break
-            except Exception as e2:
-                _last = e2
-                if not _retryable(str(e2)):
-                    raise
-        if output_tensor is None:
-            raise _last
+    output_tensor = ttnn.group_norm(input_tensor_a, **group_norm_kwargs)
     mesh_composer = get_mesh_composer(device, input_a_tensor_placement) if is_mesh_device else None
     output_tensor = mesh_tensor_to_torch(output_tensor, device if is_mesh_device else None, mesh_composer=mesh_composer)
     e2e_perf = stop_measuring_time(start_time)

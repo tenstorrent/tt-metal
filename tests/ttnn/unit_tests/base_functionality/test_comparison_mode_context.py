@@ -1437,10 +1437,10 @@ def test_group_norm_without_optional_arguments_in_comparison_mode(device):
         torch.rand((1, 1, 256, 1024), dtype=torch.bfloat16), device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
-    # weight, bias, memory_config and core_grid are optional, but the golden unpacked them unconditionally and
+    # weight, bias and memory_config are optional, but the golden unpacked them unconditionally and
     # raised on None; an omitted weight or bias must leave the output unscaled or unshifted.
     with comparison_mode():
-        ttnn.group_norm(input_tensor, num_groups=32, inplace=False)
+        ttnn.group_norm(input_tensor, num_groups=32, epsilon=1e-12, inplace=False)
 
 
 @pytest.mark.requires_fast_runtime_mode_off
@@ -1920,7 +1920,7 @@ def test_global_golden_tracks_op_writes(device, tmp_path, operation, make_inputs
 def test_group_norm_default_inplace_updates_global_golden(device, tmp_path):
     batch_size, channels, height, width, num_groups = 1, 64, 32, 1, 2
     torch_input = torch.rand((batch_size, 1, height * width, channels), dtype=torch.bfloat16)
-    sharded_memory_config, grid_size = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
+    sharded_memory_config, _ = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
         device=device,
         num_channels=channels,
         num_groups=num_groups,
@@ -1928,23 +1928,9 @@ def test_group_norm_default_inplace_updates_global_golden(device, tmp_path):
         is_height_sharded=True,
         is_row_major=True,
     )
-    num_cores_across_channel = ttnn.get_group_norm_cores_across_channel(
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED, grid_size, ttnn.ShardOrientation.ROW_MAJOR
-    )
-    input_mask = ttnn.to_device(
-        ttnn.create_group_norm_input_mask(
-            num_channel=channels,
-            num_groups=num_groups,
-            num_cores_across_channel=num_cores_across_channel,
-            data_type=ttnn.bfloat8_b,
-        ),
-        device,
-    )
     weight, bias = (
         _to_device(
-            ttnn.create_group_norm_weight_bias_rm(
-                input_tensor=torch_parameter, num_channels=channels, num_cores_x=num_cores_across_channel
-            ),
+            torch_parameter.reshape(1, 1, 1, channels),
             device,
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -1956,7 +1942,7 @@ def test_group_norm_default_inplace_updates_global_golden(device, tmp_path):
         )
     )
 
-    # group_norm writes its result back into the input by default; the stored global golden of the input must be
+    # An in-place group_norm writes its result back into the input; the stored global golden of the input must be
     # replaced with the normalized output, otherwise the to_torch comparison uses the pre-norm values.
     with _global_comparison_mode(tmp_path):
         input_tensor = _to_device(
@@ -1969,11 +1955,11 @@ def test_group_norm_default_inplace_updates_global_golden(device, tmp_path):
         ttnn.group_norm(
             input_tensor,
             num_groups=num_groups,
-            input_mask=input_mask,
+            epsilon=1e-12,
             weight=weight,
             bias=bias,
             memory_config=sharded_memory_config,
-            core_grid=grid_size,
+            inplace=True,
         )
         ttnn.to_torch(input_tensor)
 

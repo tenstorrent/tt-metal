@@ -30,8 +30,8 @@ fp16b), gamma / beta present (ROW_MAJOR DRAM, 64-B sticks), HiFi4, approx on, no
   * The stem GroupNorm(16, 64) runs as two ``ttnn.split`` halves of 32 channels (``num_splits=2``:
     8 groups each), with ``negative_mask`` and the input untilized + ``ttnn.move``-d first, so it
     runs ``inplace`` on ROW_MAJOR data.                                                     [H]
-  * The model passes ``core_grid = CoreGrid(5, 4)`` for both HS and BS; masks / gamma / beta are
-    built for 1 core across channels (HS) or 4 (BS), exactly as ``GroupNorm.__call__`` does.
+  * The model passes ``core_grid = CoreGrid(5, 4)`` for both HS and BS; the test keeps that grid in
+    the input shard spec and passes plain per-channel gamma / beta.
   * Model bug, not reproduced: the stem passes the full 64-channel gamma / beta to
     ``create_group_norm_weight_bias_rm(w, 32, 1)``, which keeps only the first 32 values for both
     halves. The test gives each call its own 32-channel gamma / beta.
@@ -78,9 +78,7 @@ def _torch_group_norm(x, groups, weight, bias):
 
 def _run_sharded(mesh, shape, groups, shard, rm, neg, grid):
     c = shape[3]
-    gx, gy = grid
     memcfg = _shard_memcfg(mesh, shape, shard, grid)
-    cores_across_channel = 1 if shard == "hs" else gy  # GroupNorm.__call__: HS folds the grid to (x*y, 1)
 
     x = U.torch_rand(shape)
     weight = U.torch_rand((c,))
@@ -95,27 +93,15 @@ def _run_sharded(mesh, shape, groups, shard, rm, neg, grid):
         layout = ttnn.ROW_MAJOR_LAYOUT if rm else ttnn.TILE_LAYOUT
         tt_x = U.op("to_memory_config")(U.to_tt(x, mesh, layout=layout), memcfg)
 
-    mask = ttnn.to_device(ttnn.create_group_norm_input_mask(c, groups, cores_across_channel, ttnn.bfloat16), mesh)
-    nmask = None
-    if neg:
-        nmask = ttnn.create_group_norm_input_negative_mask(c, groups, cores_across_channel, ttnn.bfloat16)
-        nmask = ttnn.to_device(nmask, mesh)
-    gamma = U.to_tt(
-        ttnn.create_group_norm_weight_bias_rm(weight, c, cores_across_channel), mesh, layout=ttnn.ROW_MAJOR_LAYOUT
-    )
-    beta = U.to_tt(
-        ttnn.create_group_norm_weight_bias_rm(bias, c, cores_across_channel), mesh, layout=ttnn.ROW_MAJOR_LAYOUT
-    )
+    gamma = U.to_tt(weight.reshape(1, 1, 1, c), mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    beta = U.to_tt(bias.reshape(1, 1, 1, c), mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
 
     out = ttnn.group_norm(
         tt_x,
         num_groups=groups,
-        input_mask=mask,
-        negative_mask=nmask,
         weight=gamma,
         bias=beta,
         memory_config=memcfg,
-        core_grid=ttnn.CoreGrid(y=gy, x=gx),
         epsilon=EPS,
         inplace=tt_x.layout == ttnn.ROW_MAJOR_LAYOUT,
     )
@@ -161,11 +147,10 @@ def test_group_norm_sharded_small(ttnn_mesh_device, reset_seeds, shape, groups, 
     _run_sharded(ttnn_mesh_device, shape, groups, shard, rm, neg, grid)
 
 
-def _run_dram(mesh, shape, groups, grid, num_out_blocks, pad_rows):
+def _run_dram(mesh, shape, groups, grid, pad_rows):
     gx, gy = grid
     U.model_grid(mesh, gx, gy)
     c = shape[3]
-    core_grid = ttnn.CoreGrid(y=gy, x=gx)
 
     x = U.torch_rand(shape)
     if pad_rows:
@@ -174,20 +159,15 @@ def _run_dram(mesh, shape, groups, grid, num_out_blocks, pad_rows):
     bias = U.torch_rand((c,))
 
     tt_x = U.to_tt(x, mesh)  # DRAM interleaved bf16 TILE
-    [gamma, beta], mask = ttnn.dram_group_norm_params_from_torch(
-        [weight, bias], c, groups, mesh, core_grid=core_grid, return_mask=True
-    )
+    gamma = U.to_tt(weight.reshape(1, 1, 1, c), mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    beta = U.to_tt(bias.reshape(1, 1, 1, c), mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
     out = ttnn.group_norm(
         tt_x,
         num_groups=groups,
-        input_mask=mask,
         weight=gamma,
         bias=beta,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        output_layout=ttnn.TILE_LAYOUT,
-        core_grid=core_grid,
         inplace=False,
-        num_out_blocks=num_out_blocks,
         epsilon=EPS,
     )
     U.assert_pcc(_torch_group_norm(x, groups, weight, bias), out, pcc=0.99, mesh_device=mesh)
@@ -196,25 +176,25 @@ def _run_dram(mesh, shape, groups, grid, num_out_blocks, pad_rows):
 @pytest.mark.blackhole_scale
 @U.with_default_mesh()
 @pytest.mark.parametrize(
-    "shape, groups, grid, num_out_blocks, pad_rows",
+    "shape, groups, grid, pad_rows",
     [
         pytest.param(
-            (1, 1, BEV_PADDED, 256), 16, (4, 4), 2, BEV_PADDED - U.BEV_NHW, id="topdown-c256-dram-4x4-nob2-240754"
+            (1, 1, BEV_PADDED, 256), 16, (4, 4), BEV_PADDED - U.BEV_NHW, id="topdown-c256-dram-4x4-nob2-240754"
         ),
     ],
 )
-def test_group_norm_dram(ttnn_mesh_device, reset_seeds, shape, groups, grid, num_out_blocks, pad_rows):
+def test_group_norm_dram(ttnn_mesh_device, reset_seeds, shape, groups, grid, pad_rows):
     if ttnn.device.is_wormhole_b0(ttnn_mesh_device):
         # The model's config (4x4 grid, num_out_blocks=2) puts ~1.48 MiB of CBs on the mcast
         # sender core: fits Blackhole's 1.5 MiB L1, not Wormhole's 1464 KiB.
         pytest.skip("model-faithful DRAM group_norm CBs exceed Wormhole L1")
-    _run_dram(ttnn_mesh_device, shape, groups, grid, num_out_blocks, pad_rows)
+    _run_dram(ttnn_mesh_device, shape, groups, grid, pad_rows)
 
 
 @U.with_default_mesh()
 @pytest.mark.parametrize(
-    "shape, groups, grid, num_out_blocks, pad_rows",
-    [pytest.param((1, 1, 512, 256), 16, (2, 1), 2, 0, id="proxy-c256-dram-2x1-nob2")],
+    "shape, groups, grid, pad_rows",
+    [pytest.param((1, 1, 512, 256), 16, (2, 1), 0, id="proxy-c256-dram-2x1-nob2")],
 )
-def test_group_norm_dram_small(ttnn_mesh_device, reset_seeds, shape, groups, grid, num_out_blocks, pad_rows):
-    _run_dram(ttnn_mesh_device, shape, groups, grid, num_out_blocks, pad_rows)
+def test_group_norm_dram_small(ttnn_mesh_device, reset_seeds, shape, groups, grid, pad_rows):
+    _run_dram(ttnn_mesh_device, shape, groups, grid, pad_rows)
