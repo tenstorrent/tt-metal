@@ -676,3 +676,28 @@ Event postx20 judged (17:55 PST): all three cells pass by the rule of Run 3659; 
 Nothing is left for this task. If the user wants the can flaw to count against image 10 s at 8 steps: lower
 `("image", 8)` in `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO_MYSTIC_025]` from `get_num_frames(10)` to `get_num_frames(6)`
 in its own commit (costs 2.6 s a clip on those jobs; 6 s image jobs keep Sol).
+
+Instrument miss found after the reports of 17:56 PST went out, and how it is repaired (written 18:00 PST 11-29, before
+any can picture, key or mark of this second look exists)
+- Miss: the blind detail windows are picked by the fine-detail measure and need not cover the object that is flawed.
+  For mystic-i2v-10s-8 seed 4243 neither window shows the drink can, where the first look (line "seed 4243, the drink
+  can's print is clearly softer, frames 150-237") had the default softer; the readers saw that can only at half size
+  and marked nothing. So "image 10 s passes" rests on pictures that hid a known flaw. The pass reported at 17:56 PST
+  (ttp note, o93 progress, o225 receipt, sulphur note 782706b92ba08544) is not final until this look is in.
+- Second look, blind, can region only: the four seeds of the can request (ex2 = 4243, 4249, 4255, 4261) of the two
+  image cells (mystic-i2v-10s-8, mystic-i2v-6s-8): 8 pairs. `can20.py` cuts one full-size window, x 672-1344,
+  y 192-768 (672x576), the same for both arms, at 62%, 75%, 87% and 97% of the clip, A beside B in an order drawn
+  fresh per pair (seed string "t997 can <pair>"), 2 pictures a pair so nothing is scaled down; the key goes to
+  `x20/m025/post/can-key.json`. If the overview (dense arm only, quarter size, the window drawn) shows the can
+  outside the window on a pair, that pair's window moves, the same for both arms. The text cell is left out: its
+  clips have no shared first image, so no fixed window holds the can, and no miss is known there.
+- Readers: two, as before (reader 1 on the run's model, reader 2 on opus), new subagents given only these pictures,
+  the first look's prompt with the picture description changed. Marks: `x20/m025/post/can-marks-r<1|2>.json`.
+- Counting, per reader: a pair is default-worse (d) if that reader's first mark or their can mark says so; it is
+  dense-worse (e) only if a mark says dense is worse and none says the default is. Then the rule of Run 3659, unchanged.
+- "By kind" at d - e of 2 or 3, fixed here before the marks: the cell fails if any counted default-worse pair is a
+  smeared or blurred label or print, a doubled, missing or extra object, or a deformed face or hand (the rule's own
+  examples), whatever the reader's `plain` field says; it passes with the note only if every such pair is texture
+  (fur, spines, fabric) that only differs.
+- The stricter of the two readers' verdicts stands, as before. A failing image 10 s cell: `("image", 8)` of the 0.25
+  fuse goes from `get_num_frames(10)` to `get_num_frames(6)`; if image 6 s fails too the entry comes out.
