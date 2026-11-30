@@ -674,11 +674,11 @@ and a read that cannot run SKIPs with one line.
 
 Every tier reads each tray's two HSCs (VIN, IOUT, STATUS_WORD, STATUS_INPUT), the CPLD's VR power-good byte and the
 power bricks through `ipmitool raw 0x06 0x52` (root or `sudo -n`) before the first `tt-smi -glx_reset` and after the
-post-test one, under `$HSC_I2C_LOCK`, the lock tray-test uses. `tray_power` FAILs `POWER` for an HSC OFF, over-current or VIN
-under 11 V, FAILs `POWER-DOWNSTREAM` for 12 V good with a VR's power-good low, FAILs `POWER` for an under-voltage latch set during
-the run, and WARNs for a latch already set before it or an HSC that did not answer; a lost chip on such a tray takes that cause. With `--hsc-clear`, after a loaded run each HSC
-gets CLEAR_FAULTS once (`hsc_latch_clear`), never when one reads OFF. With no route the phase is one `skipped: <why>`
-line.
+post-test one, under `$HSC_I2C_LOCK`, the lock tray-test uses. `tray_power` FAILs `POWER` for an HSC OFF, over-current
+or VIN under 11 V, FAILs `POWER-DOWNSTREAM` for 12 V good with a VR's power-good low, FAILs `POWER` for an under-voltage
+latch set during the run, and WARNs for a latch already set before it or an HSC that did not answer; a lost chip on such
+a tray takes that cause. With `--hsc-clear`, after a loaded run each HSC gets CLEAR_FAULTS once (`hsc_latch_clear`),
+never when one reads OFF. With no route the phase is one `skipped: <why>` line.
 
 ## Verdict
 
