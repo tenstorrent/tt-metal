@@ -48,8 +48,6 @@ struct Seat {
     uint64_t bank_size;    // NoC-addressable bytes of the bank (dram_view_size)
     std::array<uint16_t, abi::BANK_ENDPOINTS> bank_noc_xy_addr;  // every endpoint of the bank, TRANSLATED
     abi::NocEndpoint bank_base;  // the bank's first byte, through its endpoint for `noc`
-    // The chip's DRAM cores whose NIU for `noc` is in stream mode, TRANSLATED: traffic there reaches the DRISC's L1.
-    std::vector<uint16_t> stream_dram_noc_xy_addr;
 };
 
 // The two seats of DRAM view `bank`, as named by dram_sender_logical_cores: [0] is the bank's NOC1-endpoint DRISC,
@@ -99,21 +97,13 @@ public:
     // True once this seat issues through a window of its own (see IssuePath); false before its first issue.
     bool has_window() const { return window_ != nullptr; }
 
-    // Writes `command` into the slot's next queue entry and rings its doorbell, and returns its ticket for done().
-    // Returns nothing and does nothing when abi::CLIENT_QUEUE_CAPACITY commands are in flight. A CMD_SINGLE whose
-    // source and destination both lie in this seat's bank, in 16 B units, is sent as the CMD_LOCAL that copies it.
-    // Throws, issuing nothing, when the command is not CMD_SINGLE or CMD_LOCAL, its size is 0, its source coords do not
-    // fit in abi::CMD_KIND_SHIFT bits, src or dst is not 64 B aligned, src and dst overlap on one endpoint, a CMD_LOCAL
-    // size is not a multiple of abi::LOCAL_SIZE_ALIGN or runs past the NoC-addressable part of the bank. Endpoints
-    // and sizes are otherwise not checked.
-    // Commands run concurrently and complete in issue order, with no ordering between their data: drain() between a
-    // command and one that reads what it wrote.
-    [[nodiscard]] std::optional<uint64_t> issue(const abi::KernelCommand& command);
+    // Writes `copy`'s command into the slot's next queue entry and rings its doorbell, as SeatClient::issue()
+    // describes.
+    [[nodiscard]] std::optional<uint64_t> issue(const Copy& copy);
 
-    // Copies `commands` into the host batch slot of the next queue entry and issues one CMD_BATCH for them, and returns
-    // its one ticket. Returns nothing and does nothing when the queue is full. Throws, issuing nothing, when `commands`
-    // is empty, longer than abi::BATCH_MAX_COMMANDS, or holds a command issue() would reject.
-    [[nodiscard]] std::optional<uint64_t> issue_batch(std::span<const abi::KernelCommand> commands);
+    // Writes `copies`' commands into the host batch slot of the next queue entry and issues one CMD_BATCH for them, as
+    // SeatClient::issue_batch() describes.
+    [[nodiscard]] std::optional<uint64_t> issue_batch(std::span<const Copy> copies);
 
     // Commands issued and not yet completed (a CMD_BATCH counts once). Submitting thread only, like completed() and
     // done().
@@ -145,10 +135,12 @@ public:
     // The seat's state, L1 heartbeat and slot words, and the control page's done_count, for error messages.
     std::string describe_state() const;
 
-    // The endpoint a command names for host memory at `device_addr` (a sysmem IOVA on this chip): `device_addr` paired
-    // with the chip's PCIe tile coords.
-    abi::NocEndpoint host_endpoint(uint64_t device_addr) const;
-    abi::NocEndpoint bank_endpoint(uint64_t offset) const { return seat_.bank_base.at_offset(offset); }
+    // `endpoint` as this seat's commands name it: through the tile's endpoint for the seat's NoC.
+    abi::NocEndpoint resolve(const Endpoint& endpoint) const { return {endpoint.addr_, endpoint.noc_xy_[seat_.noc]}; }
+
+    // The command that runs `copy`: CMD_LOCAL within this seat's bank, else CMD_SINGLE. Throws if issue() would reject
+    // it.
+    abi::KernelCommand prepare(const Copy& copy) const;
 
     const Seat& seat() const { return seat_; }
     uint32_t slot() const { return slot_; }
@@ -165,19 +157,12 @@ private:
     void request_attach(uint32_t slot);
     bool acked() const;
     std::optional<uint64_t> post(const abi::KernelCommand& command);
-    uint8_t endpoint_flags(uint16_t noc_xy_addr) const;
-    bool in_own_bank(uint16_t noc_xy_addr, uint64_t addr, uint32_t size) const;
-    // The command as sent: a CMD_SINGLE within this seat's bank becomes CMD_LOCAL. Throws if issue() would reject it.
-    abi::KernelCommand prepare(const abi::KernelCommand& command) const;
+    bool in_own_bank(const abi::NocEndpoint& endpoint, uint32_t size) const;
     // The kernel's live heartbeat counter in L1, over PCIe. For when the control page copy has nothing yet (classify(),
     // before attach) or may lag (describe_state()).
     uint32_t l1_heartbeat() const;
-    void validate(const abi::KernelCommand& command, bool src_in_own_bank) const;
 
     Seat seat_;
-    static constexpr uint8_t own_bank_endpoint = 1;
-    static constexpr uint8_t stream_mode_endpoint = 2;
-    std::array<uint8_t, size_t{1} << abi::CMD_KIND_SHIFT> endpoint_flags_{};  // indexed by noc_xy_addr
     DriscCore core_;
     std::optional<SeatLock> lock_;
     // Pinned on exit_write_'s fd, so the KMD sends the detach before unpinning them.

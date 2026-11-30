@@ -46,11 +46,13 @@ namespace {
 
 namespace abi = internal::drisc_service::abi;
 using internal::drisc_service::Client;
+using internal::drisc_service::Copy;
 using internal::drisc_service::DriscCore;
 using internal::drisc_service::IssuePath;
 using internal::drisc_service::Seat;
 using internal::drisc_service::seat_of;
 using internal::drisc_service::SeatClient;
+using internal::drisc_service::SeatClientAccess;
 
 const ChipId chip_id = [] {
     const char* chip = std::getenv("DRISC_SERVICE_TEST_CHIP");
@@ -191,16 +193,16 @@ public:
         TT_FATAL(started_ == nullptr, "finish() the started round first");
         started_ = &client_.seat(bank, noc);
         started_name_ = fmt::format("{} on bank {} NoC{} ({})", op_name(op), bank, noc, batch ? "batch" : "single");
-        std::vector<abi::KernelCommand> commands;
-        commands.reserve(count);
+        std::vector<Copy> copies;
+        copies.reserve(count);
         for (uint32_t i = 0; i < count; i++) {
-            commands.push_back(stage(*started_, op, bank, noc, checks_));
+            copies.push_back(stage(op, bank, checks_));
         }
         if (batch) {
-            issue_with_room(*started_, [&] { return started_->issue_batch(commands); });
+            issue_with_room(*started_, [&] { return started_->issue_batch(copies); });
         } else {
-            for (const auto& command : commands) {
-                issue_with_room(*started_, [&] { return started_->issue(command); });
+            for (const Copy& copy : copies) {
+                issue_with_room(*started_, [&] { return started_->issue(copy); });
             }
         }
     }
@@ -267,51 +269,43 @@ private:
         device_.write_dram(bank, addr, words.data(), size);
     }
 
-    abi::KernelCommand stage(SeatClient& seat, Op op, uint32_t bank, uint32_t noc, std::vector<Check>& checks) {
+    // A copy of `op` for a seat of `bank`. Op::local stays in the bank, so the seat runs it on the DMA engine.
+    Copy stage(Op op, uint32_t bank, std::vector<Check>& checks) {
         const uint32_t size = random_size();
         const uint64_t nonce = next_nonce();
-        abi::NocEndpoint src{};
-        abi::NocEndpoint dst{};
         switch (op) {
             case Op::h2d: {
                 const uint64_t host = next_host();
                 const uint64_t addr = next_dram(bank);
                 fill_pattern(host_.at(host), size, nonce, bank, addr);
-                src = seat.host_endpoint(host_.device_addr(host));
-                dst = device_.dram_endpoint(bank, addr, noc);
                 checks.push_back({false, bank, addr, size, nonce, bank, addr});
-                break;
+                return {client_.host(host_.device_addr(host)), client_.dram(bank, addr), size};
             }
             case Op::d2h: {
                 const uint64_t addr = next_dram(bank);
                 const uint64_t host = next_host();
                 seed_dram(bank, addr, size, nonce);
                 std::memset(host_.at(host), 0, size);
-                src = device_.dram_endpoint(bank, addr, noc);
-                dst = seat.host_endpoint(host_.device_addr(host));
                 checks.push_back({true, 0, host, size, nonce, bank, addr});
-                break;
+                return {client_.dram(bank, addr), client_.host(host_.device_addr(host)), size};
             }
             case Op::d2d: {
                 const uint64_t src_addr = next_dram(bank);
                 const auto dst_bank = static_cast<uint32_t>(below(device_.num_banks()));
                 const uint64_t dst_addr = next_dram(dst_bank);
                 seed_dram(bank, src_addr, size, nonce);
-                src = device_.dram_endpoint(bank, src_addr, noc);
-                dst = device_.dram_endpoint(dst_bank, dst_addr, noc);
                 checks.push_back({false, dst_bank, dst_addr, size, nonce, bank, src_addr});
-                break;
+                return {client_.dram(bank, src_addr), client_.dram(dst_bank, dst_addr), size};
             }
             case Op::local: {
                 const uint64_t src_addr = next_dram(bank);
                 const uint64_t dst_addr = next_dram(bank);
                 seed_dram(bank, src_addr, size, nonce);
                 checks.push_back({false, bank, dst_addr, size, nonce, bank, src_addr});
-                return abi::make_local_command(
-                    device_.bank_offset(bank) + src_addr, device_.bank_offset(bank) + dst_addr, size);
+                return {client_.dram(bank, src_addr), client_.dram(bank, dst_addr), size};
             }
         }
-        return abi::make_single_command(src, dst, size);
+        TT_THROW("unknown op {}", static_cast<uint32_t>(op));
     }
 
     std::string verify(const Check& check) {
@@ -644,7 +638,7 @@ TEST_F(DriscService, FirstClientLaunchesAndLastStops) {
     for (uint32_t noc = 0; noc < 2; noc++) {
         const SeatClient& seat = client->seat(0, noc);
         EXPECT_TRUE(seat.launched()) << "NoC" << noc;
-        EXPECT_EQ(seat.state(), abi::SERVICE_RUNNING) << "NoC" << noc;
+        EXPECT_TRUE(seat.running()) << "NoC" << noc;
         EXPECT_TRUE(heartbeat_moves(seat)) << "NoC" << noc << " kernel loop is not running";
     }
     client.reset();
@@ -659,7 +653,8 @@ TEST_F(DriscService, CopiesOnBothSeatsOfTwoBanks) {
     for (const uint32_t bank : client->banks()) {
         for (uint32_t noc = 0; noc < 2; noc++) {
             const abi::NocEndpoint expected = device().dram_endpoint(bank, dram_test_offset, noc);
-            const abi::NocEndpoint named = client->seat(bank, noc).bank_endpoint(dram_test_offset);
+            const abi::NocEndpoint named =
+                SeatClientAccess::impl(client->seat(bank, noc)).resolve(client->dram(bank, dram_test_offset));
             EXPECT_EQ(named.local_addr, expected.local_addr) << "bank " << bank << " NoC" << noc;
             EXPECT_EQ(named.noc_xy_addr, expected.noc_xy_addr) << "bank " << bank << " NoC" << noc;
             for (const Op op : all_ops) {
@@ -690,10 +685,8 @@ TEST_F(DriscService, ClientDrainWaitsForEverySeat) {
             fill_pattern(words.data(), copy_size, nonce, bank, src(noc));
             device().write_dram(bank, src(noc), words.data(), copy_size);
             SeatClient& seat = client->seat(bank, noc);
-            EXPECT_TRUE(seat.issue(abi::make_single_command(
-                device().dram_endpoint(bank, src(noc), noc),
-                seat.host_endpoint(host.device_addr(nonces.size() * copy_size)),
-                copy_size)));
+            EXPECT_TRUE(seat.issue(
+                {client->dram(bank, src(noc)), client->host(host.device_addr(nonces.size() * copy_size)), copy_size}));
             nonces.push_back(nonce);
         }
     }
@@ -721,7 +714,7 @@ TEST_F(DriscService, SecondClientJoinsAndOutlivesTheFirst) {
     first.reset();
     Exerciser exerciser(device(), *second, 0, 2);
     for (uint32_t noc = 0; noc < 2; noc++) {
-        EXPECT_EQ(second->seat(0, noc).state(), abi::SERVICE_RUNNING) << "NoC" << noc;
+        EXPECT_TRUE(second->seat(0, noc).running()) << "NoC" << noc;
         for (const Op op : all_ops) {
             const std::string mismatch = exerciser.round(0, noc, op, 4, false);
             EXPECT_TRUE(mismatch.empty()) << mismatch;
@@ -766,7 +759,7 @@ TEST_F(DriscService, StaleDetachIsIgnored) {
         core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(seat.slot())),
         abi::slot_word(abi::SLOT_ATTACH, seat.gen()))
         << "a DETACH of another generation detached the slot";
-    EXPECT_EQ(seat.state(), abi::SERVICE_RUNNING);
+    EXPECT_TRUE(seat.running());
     Exerciser exerciser(device(), *client, 0, 4);
     const std::string mismatch = exerciser.round(0, 0, Op::d2h, 4, false);
     EXPECT_TRUE(mismatch.empty()) << mismatch;
@@ -847,17 +840,17 @@ TEST_F(DriscService, RejectsBadBanksAndSeats) {
     expect_all_stopped({0});
 }
 
-TEST_F(DriscService, RejectsInvalidCommands) {
+// dram() refuses a bank the chip does not have, and l1() a core that is not a Tensix.
+TEST_F(DriscService, RejectsInvalidCopies) {
     std::optional<Client> client;
     attach(client, {0});
     SeatClient& seat = client->seat(0, 0);
-    const uint64_t base = device().bank_offset(0) + dram_test_offset;
     // Far enough apart that only the check named by each case below can reject it.
-    const abi::KernelCommand valid = abi::make_local_command(base, base + 2 * slot_size, slot_size);
+    const Copy valid{client->dram(0, dram_test_offset), client->dram(0, dram_test_offset + 2 * slot_size), slot_size};
     const auto with = [&](auto change) {
-        abi::KernelCommand command = valid;
-        change(command);
-        return command;
+        Copy copy = valid;
+        change(copy);
+        return copy;
     };
     const auto expect_rejected = [](auto issue, std::string_view reason, const std::string& what) {
         try {
@@ -868,46 +861,26 @@ TEST_F(DriscService, RejectsInvalidCommands) {
                 << what << " was rejected for another reason: " << e.what();
         }
     };
-    constexpr uint16_t wide_coords = 1u << abi::CMD_KIND_SHIFT;
-    const std::vector<std::tuple<std::string, std::string_view, abi::KernelCommand>> invalid = {
-        {"batch kind", "neither CMD_SINGLE nor CMD_LOCAL", abi::make_batch_command(seat.host_endpoint(0), 1)},
+    const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
+    const std::vector<std::tuple<std::string, std::string_view, Copy>> invalid = {
         {"size 0", "size is 0", with([](auto& c) { c.size = 0; })},
-        {"wide src coords", "do not fit", with([&](auto& c) { c.src_noc_xy_addr = wide_coords; })},
-        {"misaligned src", "B aligned", with([](auto& c) { c.src_addr += 16; })},
-        {"misaligned dst", "B aligned", with([](auto& c) { c.dst_addr += 16; })},
-        {"overlap", "overlap", with([](auto& c) { c.dst_addr = c.src_addr + 64; })},
-        {"local size off the 16 B grid", "is not a multiple of", with([](auto& c) { c.size += 8; })},
-        {"local past the bank", "runs past", with([&](auto& c) { c.dst_addr = seat_of(seat).bank_size - 64; })},
+        {"misaligned src", "B aligned", with([](auto& c) { c.src = c.src.at_offset(16); })},
+        {"misaligned dst", "B aligned", with([](auto& c) { c.dst = c.dst.at_offset(16); })},
+        {"overlap in the bank", "overlap", with([](auto& c) { c.dst = c.src.at_offset(64); })},
+        {"overlap in L1", "overlap", Copy{client->l1(tensix, 64 * 1024), client->l1(tensix, 64 * 1024 + 64), 4096}},
     };
-    for (const auto& [what, reason, command] : invalid) {
-        expect_rejected([&] { return seat.issue(command); }, reason, what);
-        expect_rejected([&] { return seat.issue_batch(std::array{valid, command}); }, reason, "batch with " + what);
+    for (const auto& [what, reason, copy] : invalid) {
+        expect_rejected([&] { return seat.issue(copy); }, reason, what);
+        expect_rejected([&] { return seat.issue_batch(std::array{valid, copy}); }, reason, "batch with " + what);
     }
     EXPECT_ANY_THROW((void)seat.issue_batch({})) << "empty batch";
-    const std::vector<abi::KernelCommand> too_long(abi::BATCH_MAX_COMMANDS + 1, valid);
-    EXPECT_ANY_THROW((void)seat.issue_batch(too_long)) << abi::BATCH_MAX_COMMANDS + 1 << " commands";
-    EXPECT_EQ(seat.in_flight(), 0u) << "a rejected command was issued";
+    const std::vector<Copy> too_long(abi::BATCH_MAX_COMMANDS + 1, valid);
+    EXPECT_ANY_THROW((void)seat.issue_batch(too_long)) << abi::BATCH_MAX_COMMANDS + 1 << " copies";
+    EXPECT_EQ(seat.in_flight(), 0u) << "a rejected copy was issued";
 
-    // On this NoC0 seat a NoC1 endpoint reaches a stream-mode NIU, except as an own-bank source read by DMA.
-    const abi::NocEndpoint noc0_own = device().dram_endpoint(0, dram_test_offset + 2 * slot_size, 0);
-    const abi::NocEndpoint noc1_own = device().dram_endpoint(0, dram_test_offset, 1);
-    const abi::NocEndpoint noc1_other = device().dram_endpoint(1, dram_test_offset, 1);
-    const abi::NocEndpoint noc0_other = device().dram_endpoint(1, dram_test_offset + 2 * slot_size, 0);
-    const std::vector<std::pair<std::string, abi::KernelCommand>> wrong_noc = {
-        {"src at another bank's NoC1 endpoint", abi::make_single_command(noc1_other, noc0_own, slot_size)},
-        {"dst at another bank's NoC1 endpoint", abi::make_single_command(noc0_own, noc1_other, slot_size)},
-        {"dst at its own bank's NoC1 endpoint", abi::make_single_command(noc0_other, noc1_own, slot_size)},
-        {"own-bank src off the 16 B grid at its NoC1 endpoint", abi::make_single_command(noc1_own, noc0_own, 72)},
-    };
-    for (const auto& [what, command] : wrong_noc) {
-        expect_rejected([&] { return seat.issue(command); }, "stream mode", what);
-        expect_rejected(
-            [&] { return seat.issue_batch(std::array{valid, command}); }, "stream mode", "batch with " + what);
-    }
-    EXPECT_EQ(seat.in_flight(), 0u) << "a command naming a stream-mode NIU was issued";
-    ASSERT_TRUE(seat.issue(abi::make_single_command(noc1_own, noc0_other, slot_size)))
-        << "an own-bank source at its NoC1 endpoint, read by DMA, found the queue full";
-    seat.drain(drain_timeout);
+    EXPECT_ANY_THROW((void)client->dram(device().num_banks(), 0)) << "a bank past the chip's last";
+    const tt::umd::CoreCoord dram = device().soc->get_cores(tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED).at(0);
+    EXPECT_ANY_THROW((void)client->l1(dram, 0)) << "the L1 of a DRAM core";
 
     Exerciser exerciser(device(), *client, 0, 8);
     const std::string mismatch = exerciser.round(0, 0, Op::h2d, 4, true);
@@ -916,35 +889,43 @@ TEST_F(DriscService, RejectsInvalidCommands) {
     expect_all_stopped({0});
 }
 
-// A single command within the seat's bank runs as a local copy, so it lands whichever endpoints it names; one off
-// the 16 B grid stays a single command.
-TEST_F(DriscService, SameBankSingleRunsAsLocal) {
+// A copy within the seat's bank runs on its DMA engine; one off the 16 B grid, or into another bank, runs over the NoC.
+// Each lands.
+TEST_F(DriscService, SameBankCopyRunsAsLocal) {
     std::optional<Client> client;
     attach(client, {0});
     SeatClient& seat = client->seat(0, 0);
     constexpr uint32_t size = 64 * 1024;
     const uint64_t src = dram_test_offset;
     const uint64_t dst = dram_test_offset + slot_size;
-    std::vector<uint32_t> payload(size / sizeof(uint32_t));
+    std::vector<uint32_t> payload((size + 16) / sizeof(uint32_t));
     for (uint32_t i = 0; i < payload.size(); i++) {
         payload[i] = 0x5A5A0000u ^ i;
     }
-    device().write_dram(0, src, payload.data(), size);
-    for (const bool batched : {false, true}) {
-        const std::vector<uint32_t> zeros(payload.size(), 0);
-        device().write_dram(0, dst, zeros.data(), size);
-        // NoC1 endpoints on a NoC0 seat: refused as a single command, fine as a local copy.
-        const abi::KernelCommand command =
-            abi::make_single_command(device().dram_endpoint(0, src, 1), device().dram_endpoint(0, dst, 1), size);
-        ASSERT_TRUE(batched ? seat.issue_batch(std::array{command}) : seat.issue(command));
-        seat.drain(drain_timeout);
-        std::vector<uint32_t> landed(payload.size());
-        device().read_dram(0, dst, landed.data(), size);
-        EXPECT_EQ(landed, payload) << (batched ? "batched" : "single") << " same-bank copy";
+    device().write_dram(0, src, payload.data(), size + 16);
+    struct Case {
+        const char* what;
+        uint32_t dst_bank;
+        uint32_t size;
+        abi::CommandKind kind;
+    };
+    for (const Case& c :
+         {Case{"same bank", 0, size, abi::CMD_LOCAL},
+          Case{"same bank off the 16 B grid", 0, size + 8, abi::CMD_SINGLE},
+          Case{"another bank", 1, size, abi::CMD_SINGLE}}) {
+        const Copy copy{client->dram(0, src), client->dram(c.dst_bank, dst), c.size};
+        EXPECT_EQ(abi::command_kind(SeatClientAccess::impl(seat).prepare(copy)), c.kind) << c.what;
+        for (const bool batched : {false, true}) {
+            const std::vector<uint32_t> zeros(payload.size(), 0);
+            device().write_dram(c.dst_bank, dst, zeros.data(), size + 16);
+            ASSERT_TRUE(batched ? seat.issue_batch(std::array{copy}) : seat.issue(copy));
+            seat.drain(drain_timeout);
+            std::vector<uint32_t> landed(c.size / sizeof(uint32_t));
+            device().read_dram(c.dst_bank, dst, landed.data(), c.size);
+            EXPECT_TRUE(std::equal(landed.begin(), landed.end(), payload.begin()))
+                << c.what << ", " << (batched ? "batched" : "single");
+        }
     }
-    EXPECT_ANY_THROW((void)seat.issue(
-        abi::make_single_command(device().dram_endpoint(0, src, 1), device().dram_endpoint(0, dst, 1), size + 8)))
-        << "a same-bank copy off the 16 B grid stayed a single command at stream-mode endpoints";
     client.reset();
     expect_all_stopped({0});
 }
@@ -1010,7 +991,7 @@ TEST_F(DriscService, HungKernelIsRelaunchedOnlyBySoleClient) {
     attach(first, {0});
     const Seat seat = seat_of(first->seat(0, 0));
     device().core(seat).force_stop();
-    ASSERT_EQ(first->seat(0, 0).state(), abi::SERVICE_RUNNING) << "the forced stop changed the kernel's state word";
+    ASSERT_TRUE(first->seat(0, 0).running()) << "the forced stop changed the kernel's state word";
     ASSERT_FALSE(heartbeat_moves(first->seat(0, 0))) << "the kernel kept running through a forced stop";
 
     std::optional<Client> joiner;
@@ -1026,7 +1007,7 @@ TEST_F(DriscService, HungKernelIsRelaunchedOnlyBySoleClient) {
     std::optional<Client> sole;
     attach(sole, {0});
     EXPECT_TRUE(sole->seat(0, 0).launched()) << "the sole client did not relaunch the hung kernel";
-    EXPECT_EQ(sole->seat(0, 0).state(), abi::SERVICE_RUNNING);
+    EXPECT_TRUE(sole->seat(0, 0).running());
     EXPECT_TRUE(heartbeat_moves(sole->seat(0, 0))) << "the relaunched kernel is not running";
     Exerciser exerciser(device(), *sole, 0, 9);
     for (const Op op : all_ops) {
@@ -1044,8 +1025,7 @@ TEST_F(DriscService, Tickets) {
     attach(client, {0});
     SeatClient& seat = client->seat(0, 0);
     constexpr uint32_t big = 64 << 20;
-    const uint64_t big_base = device().bank_offset(0) + (3ull << 30);
-    const abi::KernelCommand slow = abi::make_local_command(big_base, big_base + big, big);
+    const Copy slow{client->dram(0, 3ull << 30), client->dram(0, (3ull << 30) + big), big};
     std::vector<uint64_t> tickets;
     for (uint32_t i = 0; i + 1 < abi::CLIENT_QUEUE_CAPACITY; i++) {
         const std::optional<uint64_t> ticket = seat.issue(slow);
@@ -1077,13 +1057,10 @@ TEST_F(DriscService, DetachWithWorkInFlight) {
     attach(client, {0});
     SeatClient& seat = client->seat(0, 0);
     constexpr uint32_t big = 64 << 20;
-    const uint64_t big_base = device().bank_offset(0) + (3ull << 30);
-    ASSERT_TRUE(seat.issue(abi::make_local_command(big_base, big_base + big, big)));
+    ASSERT_TRUE(seat.issue({client->dram(0, 3ull << 30), client->dram(0, (3ull << 30) + big), big}));
     HostMemory host(device(), slot_size);
     std::memset(host.at(0), 0xA5, slot_size);
-    const abi::NocEndpoint src = device().dram_endpoint(0, dram_test_offset, 0);
-    const abi::NocEndpoint dst = seat.host_endpoint(host.device_addr(0));
-    ASSERT_TRUE(seat.issue(abi::make_single_command(src, dst, slot_size)));
+    ASSERT_TRUE(seat.issue({client->dram(0, dram_test_offset), client->host(host.device_addr(0)), slot_size}));
 
     const DriscCore core = device().core(seat_of(seat));
     core.write_l1_u32(
@@ -1185,13 +1162,13 @@ TEST_F(DriscService, DetachMidBatch) {
     for (uint32_t v = 0; v < victims; v++) {
         SeatClient& seat = victim[v]->seat(0, 0);
         std::memset(hosts[v]->at(0), 0, host_span);
-        std::vector<abi::KernelCommand> batch;
+        std::vector<Copy> batch;
         batch.reserve(abi::BATCH_MAX_COMMANDS);
         for (uint32_t i = 0; i < abi::BATCH_MAX_COMMANDS; i++) {
-            batch.push_back(abi::make_single_command(
-                device().dram_endpoint(0, dram + uint64_t{i % 8} * (host_span / 2), 0),
-                seat.host_endpoint(hosts[v]->device_addr(uint64_t{i % 2} * (host_span / 2))),
-                entry_sizes[i % entry_sizes.size()]));
+            batch.push_back(
+                {victim[v]->dram(0, dram + uint64_t{i % 8} * (host_span / 2)),
+                 victim[v]->host(hosts[v]->device_addr(uint64_t{i % 2} * (host_span / 2))),
+                 entry_sizes[i % entry_sizes.size()]});
         }
         for (uint32_t b = 0; b < abi::CLIENT_QUEUE_CAPACITY; b++) {
             ASSERT_TRUE(seat.issue_batch(batch)) << "victim " << v << " batch " << b;
