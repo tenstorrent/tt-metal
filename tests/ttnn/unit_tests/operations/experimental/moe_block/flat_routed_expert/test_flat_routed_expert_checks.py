@@ -49,27 +49,28 @@ FLAT_OPS = {"flat_routed_expert": "moe_block/flat_routed_expert/device/kernels"}
 CALLS = 10  # (determinism calls; perf: PERF_RUNS)
 PCC = 0.99
 # The op's device time (us; the median of PERF_RUNS calls) by case id, on one chip of a Blackhole Galaxy - gated there
-# only (a p150's chip runs at its own clock: its numbers are logged, not checked).
+# only (a p150's chip runs at its own clock: its numbers are logged, not checked). The moe_block CI leg's numbers
+# (bh_sc1_high_power), the mean of two runs, re-centred where a case moved 1% or more.
 FLAT_US = {
-    "dsv41_flash-8x4-10240-uniform": 730.4,
-    "dsv41_flash-8x4-5120-hot": 1736.5,
-    "dsv41_flash-8x4-5120-uniform": 641.9,
-    "dsv41_flash-8x4-5120-zipf": 684.8,
-    "glm53-4x4-5120-uniform": 1005.8,
-    "glm53-4x4-7680-uniform": 1115.4,
-    "glm53-8x4-10240-uniform": 721.2,
+    "dsv41_flash-8x4-10240-uniform": 721.2,
+    "dsv41_flash-8x4-5120-hot": 1690.2,
+    "dsv41_flash-8x4-5120-uniform": 582.1,
+    "dsv41_flash-8x4-5120-zipf": 626.8,
+    "glm53-4x4-5120-uniform": 964.5,
+    "glm53-4x4-7680-uniform": 1063.1,
+    "glm53-8x4-10240-uniform": 698.6,
     "glm53-8x4-10240-zipf": 714.5,
-    "glm53-8x4-5120-hot": 1426.4,
-    "glm53-8x4-5120-uniform": 529.4,
+    "glm53-8x4-5120-hot": 1385.9,
+    "glm53-8x4-5120-uniform": 516.8,
     "glm53-8x4-5120-zipf": 551.1,
-    "glm53_flash-8x4-5120-uniform": 387.9,
-    "k27-8x4-5120-uniform": 848.7,
+    "glm53_flash-8x4-5120-uniform": 367.0,
+    "k27-8x4-5120-uniform": 801.0,
     "k3-4x4-2560-uniform": 2606.5,
-    "k3-8x4-10240-uniform": 1446.8,
-    "k3-8x4-5120-hot": 1860.7,
+    "k3-8x4-10240-uniform": 1412.1,
+    "k3-8x4-5120-hot": 1722.8,
     "k3-8x4-5120-uniform": 1348.8,
-    "k3-8x4-5120-zipf": 1460.9,
-    "m3-8x4-5120-uniform": 415.5,
+    "k3-8x4-5120-zipf": 1426.0,
+    "m3-8x4-5120-uniform": 397.4,
 }
 
 
