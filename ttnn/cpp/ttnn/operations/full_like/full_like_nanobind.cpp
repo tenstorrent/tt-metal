@@ -18,7 +18,7 @@ namespace ttnn::operations::full_like {
 
 void bind_full_like_operation(nb::module_& mod) {
     const auto* doc =
-        R"doc(full_like(tensor: Tensor, fill_value: float or value, dtype: DataType, layout: Layout, memory_config: MemoryConfig) -> Tensor
+        R"doc(full_like(tensor: Tensor, fill_value: float or value, dtype: DataType, layout: Layout, memory_config: MemoryConfig, *, sub_core_grids: CoreRangeSet) -> Tensor
 
     Create a tensor with the same shape of the given tensor and filled with given fill_value, with the specified `memory_config` and converting its data type to `dtype`.
     This operation only supports TILE_LAYOUT for now.
@@ -33,6 +33,7 @@ void bind_full_like_operation(nb::module_& mod) {
         * :attr:`dtype`: The target data type of the output tensor.
         * :attr:`layout`: The target layout of the output tensor.
         * :attr:`memory_config`: The memory configuration for the output tensor.
+        * :attr:`sub_core_grids`: The cores to run the operation on. It needs an interleaved `memory_config`. Defaults to `None`, which uses the whole compute grid.
     )doc";
 
     ttnn::bind_function<"moreh_full_like">(
@@ -43,7 +44,9 @@ void bind_full_like_operation(nb::module_& mod) {
         nb::arg("fill_value"),
         nb::arg("dtype") = nb::none(),
         nb::arg("layout") = nb::none(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::kw_only(),
+        nb::arg("sub_core_grids") = nb::none());
 }
 
 }  // namespace ttnn::operations::full_like
