@@ -510,6 +510,9 @@ class Flux3KleinPlan:
     image_out: ttnn.Tensor
     early_logical_n: dict[str, int | ttnn.Tensor]
     single_logical_n: int | ttnn.Tensor
+    # Per schedule (a key such as the step count): each step's modulation rows, computed once (Flux3KleinTransformer.
+    # modulation_rows) by a caller whose timestep inputs stay the same tensors for the plan's lifetime
+    step_modulation: dict[object, list[Flux3KleinModulationRows]] = field(default_factory=dict)
 
     def deallocate(self) -> None:
         for t in (
@@ -521,6 +524,27 @@ class Flux3KleinPlan:
             self.image_out,
         ):
             ttnn.deallocate(t)
+        self.deallocate_step_modulation()
+
+    def deallocate_step_modulation(self) -> None:
+        for rows in (rows for steps in self.step_modulation.values() for rows in steps):
+            rows.deallocate()
+        self.step_modulation.clear()
+
+
+class Flux3KleinModulationRows(NamedTuple):
+    """One step's modulation for a plan: each early mode's and the single stage's per-row (shift, scale + 1, gate),
+    and the output layer's shift and scale + 1. Depends only on the step's timestep inputs and the plan."""
+
+    early: dict[str, tuple[ttnn.Tensor, ...]]
+    single: tuple[ttnn.Tensor, ...]
+    final_shift: ttnn.Tensor
+    final_scale_plus_one: ttnn.Tensor
+
+    def deallocate(self) -> None:
+        for t in (*(t for mod in self.early.values() for t in mod), *self.single, self.final_shift):
+            ttnn.deallocate(t)
+        ttnn.deallocate(self.final_scale_plus_one)
 
 
 class Flux3KleinCarry(NamedTuple):
@@ -692,15 +716,18 @@ class Flux3KleinTransformer(Module):
         t_embed: ttnn.Tensor,
         t_ref_embed: ttnn.Tensor | None,
         plan: Flux3KleinPlan,
+        modulation: Flux3KleinModulationRows | None = None,
     ) -> tuple[ttnn.Tensor, Flux3KleinCarry]:
+        """``modulation``: this step's rows from `modulation_rows` (t_embed / t_ref_embed then go unused)."""
         layout = plan.layout
-        table, (final_shift, final_scale_plus_one) = self.modulation(t_embed, t_ref_embed)
+        if modulation is None:
+            modulation = self.modulation_rows(t_embed, t_ref_embed, plan)
 
         x = {"image": self.emb_in_image(image_tokens, parallel_config=self._parallel_config), "text": text_embedded}
         if image_cond_embedded is not None:
             x["image_cond"] = image_cond_embedded
         for mode in layout.modes:
-            mod = tuple(gather_rows(table, idx) for idx in plan.early_mod[mode])
+            mod = modulation.early[mode]
             logical_length = plan.early_logical_n.get(mode, layout.attended(mode))
             x[mode] = self.early(mode, x[mode], rope=plan.early_rope[mode], mod=mod, logical_length=logical_length)
 
@@ -710,9 +737,25 @@ class Flux3KleinTransformer(Module):
         for part in parts:
             ttnn.deallocate(part)
 
-        mod = tuple(gather_rows(table, idx) for idx in plan.single_mod)
         return h, Flux3KleinCarry(
-            plan.single_rope, mod, plan.single_logical_n, final_shift, final_scale_plus_one, plan.image_out
+            plan.single_rope,
+            modulation.single,
+            plan.single_logical_n,
+            modulation.final_shift,
+            modulation.final_scale_plus_one,
+            plan.image_out,
+        )
+
+    def modulation_rows(
+        self, t_embed: ttnn.Tensor, t_ref_embed: ttnn.Tensor | None, plan: Flux3KleinPlan
+    ) -> Flux3KleinModulationRows:
+        """A step's modulation table gathered into the plan's per-row (shift, scale + 1, gate) for every stage."""
+        table, (final_shift, final_scale_plus_one) = self.modulation(t_embed, t_ref_embed)
+        return Flux3KleinModulationRows(
+            early={mode: tuple(gather_rows(table, idx) for idx in plan.early_mod[mode]) for mode in plan.layout.modes},
+            single=tuple(gather_rows(table, idx) for idx in plan.single_mod),
+            final_shift=final_shift,
+            final_scale_plus_one=final_scale_plus_one,
         )
 
     def run_blocks(

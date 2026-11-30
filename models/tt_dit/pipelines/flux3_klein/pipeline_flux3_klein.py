@@ -635,6 +635,13 @@ class Flux3KleinPipeline:
                     )
                 )
             self._trace_scalars[(model, steps)] = scalars
+        # each step's modulation rows for this plan, computed once: the trace then holds no modulation work
+        modulation = plan.step_modulation.get(steps)
+        if modulation is None:
+            self._release_traces()
+            modulation = plan.step_modulation[steps] = [
+                transformer.modulation_rows(t_embed, t_ref_embed, plan) for t_embed, t_ref_embed, _ in scalars
+            ]
 
         trace_key = (key, size, steps)
         entry = self._traces.get(trace_key)
@@ -657,7 +664,7 @@ class Flux3KleinPipeline:
                 ttnn.deallocate(tokens)
                 embedded = transformer.embed_text(part)
                 ttnn.deallocate(part)
-                for index, (t_embed, t_ref_embed, dt) in enumerate(scalars):
+                for index, ((t_embed, t_ref_embed, dt), step_modulation) in enumerate(zip(scalars, modulation)):
                     image_tokens = ttnn.typecast(x, ttnn.bfloat16)
                     velocity = transformer(
                         plan=plan,
@@ -666,6 +673,7 @@ class Flux3KleinPipeline:
                         image_tokens=image_tokens,
                         t_embed=t_embed,
                         t_ref_embed=t_ref_embed,
+                        modulation=step_modulation,
                     )
                     ttnn.deallocate(image_tokens)
                     x_new = euler_update(x, velocity, dt, mask)
