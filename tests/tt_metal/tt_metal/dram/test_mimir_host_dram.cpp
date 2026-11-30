@@ -134,6 +134,22 @@ std::string view_param_name(const ::testing::TestParamInfo<uint32_t>& info) {
         fmt::format("{} straddles {} 0x{:x}", info.host_string(), boundary_name, boundary));
 }
 
+namespace {
+
+// Emulator GDDR keeps its contents across runs, so each run's walk values differ through the seed and a dropped write
+// cannot read back an earlier run's value.
+std::vector<uint32_t> alias_walk_word(size_t index) {
+    const uint32_t tag_word = make_guard(kAliasWalkTagBase + static_cast<uint32_t>(index), 1).front();
+    return {tag_word ^ (mimir_test_seed() * 0x9E3779B9u)};
+}
+
+void record_leg_not_run(const std::string& leg, const std::string& reason) {
+    ::testing::Test::RecordProperty(leg, "not run: " + reason);
+    log_info(tt::LogTest, "{} not run: {}", leg, reason);
+}
+
+}  // namespace
+
 struct PersistedDramRegion {
     uint32_t view;
     std::string name;
@@ -246,13 +262,7 @@ TEST_P(MimirHostDramView, BoundaryAndAlias) {
     }
     // All words are written before any is read, so a stuck or swapped address bit shows as an overwritten word.
     for (size_t index = 0; index < alias_walk_offsets.size(); ++index) {
-        mimir_host_dram_write(
-            cluster,
-            soc,
-            kChipId,
-            view,
-            alias_walk_offsets[index],
-            make_guard(kAliasWalkTagBase + static_cast<uint32_t>(index), 1));
+        mimir_host_dram_write(cluster, soc, kChipId, view, alias_walk_offsets[index], alias_walk_word(index));
     }
     for (size_t index = 0; index < alias_walk_offsets.size(); ++index) {
         EXPECT_TRUE(read_and_compare(
@@ -260,17 +270,34 @@ TEST_P(MimirHostDramView, BoundaryAndAlias) {
             soc,
             view,
             alias_walk_offsets[index],
-            make_guard(kAliasWalkTagBase + static_cast<uint32_t>(index), 1),
+            alias_walk_word(index),
             fmt::format("view {} alias walk offset 0x{:x}", view, alias_walk_offsets[index])));
     }
 
-    // The 128 KiB anchor edge is not straddled separately: every GiB edge below is also a 128 KiB edge.
     for (uint64_t centre : kStartAnchorStraddleCentres) {
         EXPECT_TRUE(write_straddle_and_read_back(cluster, soc, view, centre, "start anchor offset"));
+    }
+    // Straddled on its own because a view of 1 GiB or less has no internal GiB edge to stand in for it.
+    EXPECT_TRUE(write_straddle_and_read_back(cluster, soc, view, kAnchorBytes, "128 KiB anchor edge"));
+    if (topology.view_size <= kGiB) {
+        record_leg_not_run(
+            "gib_boundary_straddle",
+            fmt::format("view {} size 0x{:x} has no internal GiB edge", view, topology.view_size));
     }
     for (uint64_t boundary = kGiB; boundary < topology.view_size; boundary += kGiB) {
         EXPECT_TRUE(write_straddle_and_read_back(cluster, soc, view, boundary, "GiB boundary"));
     }
+
+    const uint64_t view_end_offset = topology.view_size - kBoundaryTransferBytes;
+    const MimirDramAddressInfo view_end_info =
+        mimir_dram_address(soc, kChipId, view, view_end_offset, kBoundaryTransferBytes);
+    EXPECT_TRUE(write_then_read_back(
+        cluster,
+        soc,
+        view,
+        view_end_offset,
+        make_pattern(MimirPattern::Prng, boundary_words, view_end_info.flat_address, mimir_test_seed()),
+        fmt::format("{} ends at the end of view {}", view_end_info.host_string(), view)));
 
     // When the next view on the same Mimir starts where this one ends, a write that straddles the end of this view
     // reads back through the next view at offset 0. The GDDR path resolves on the channel only, so this is
@@ -295,6 +322,10 @@ TEST_P(MimirHostDramView, BoundaryAndAlias) {
             fmt::format("view {} offset 0 returns the bytes written past the end of view {}", next_view, view),
             upper_half,
             next_view_words));
+    } else {
+        record_leg_not_run(
+            "view_end_straddle_into_next_view",
+            fmt::format("view {} is not continued by the next view on the same Mimir", view));
     }
 
     log_info(tt::LogTest, "Legal unaligned host DRAM access: N/A, host DRAM access is 4 B aligned only.");
