@@ -190,18 +190,28 @@ def test_mh_moe(mesh_device, tokens):
 
 
 FIDELITY = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}
-# Attention bars are asserted at HiFi4. HiFi2 (the tt_dit default for SDPA) is measured and recorded: it misses the
-# bf16 bar at long sequences (run 246400: ring SDPA without sink, 58,106 tokens, logit std 2: PCC 0.99905, RMSE/std
-# 4.4 %), so the choice is stage 4's speed / accuracy trade.
-ATTENTION_CASES = pytest.mark.parametrize(
-    ("fidelity", "logit_std"),
-    [
-        pytest.param("hifi4", 1.0, id="hifi4-std1"),
-        pytest.param("hifi4", 2.0, id="hifi4-std2"),
-        pytest.param("hifi2", 1.0, id="hifi2-std1"),
-        pytest.param("hifi2", 2.0, id="hifi2-std2"),
-    ],
-)
+# Attention inputs. "structured" (asserted): tokens carry low-rank features shared by q, k and v, so a query attends
+# to similar tokens whose values are similar, as in a trained model; q and k unit-RMS as after the QK RMSNorm,
+# logits of std ~2. "random" (recorded only): i.i.d. q, k, v. With i.i.d. values the output is an average of
+# thousands of unrelated vectors, close to zero, and bf16 rounding of the softmax weights is several % of it: run
+# 246413 measured RMSE/std 2.5-4.6 % at 58k tokens for ring SDPA and sparse SDPA alike, at HiFi2 and HiFi4 alike,
+# with or without the sink.
+ATTENTION_CASES = pytest.mark.parametrize("inputs", ["structured", "random"])
+
+
+def _attention_inputs(kind: str, hq: int, hkv: int, n: int, gen: torch.Generator, rank: int = 32, noise: float = 0.3):
+    """q [hq, n, D], k / v [hkv, n, D] bf16 (q head i reads kv head i // (hq / hkv))."""
+    if kind == "random":
+        return tuple(torch.randn(h, n, HEAD_DIM, generator=gen).bfloat16() for h in (hq, hkv, hkv))
+    rms = lambda t: t / t.pow(2).mean(-1, keepdim=True).sqrt()
+    z = torch.randn(n, rank, generator=gen) / math.sqrt(rank)
+    qs, ks, vs = [], [], []
+    for _ in range(hkv):
+        base = z @ torch.randn(rank, HEAD_DIM, generator=gen)
+        ks.append(rms(base + noise * torch.randn(n, HEAD_DIM, generator=gen)))
+        vs.append(z @ torch.randn(rank, HEAD_DIM, generator=gen) + 0.5 * torch.randn(n, HEAD_DIM, generator=gen))
+        qs += [rms(base + noise * torch.randn(n, HEAD_DIM, generator=gen)) for _ in range(hq // hkv)]
+    return tuple(torch.stack(t).bfloat16() for t in (qs, ks, vs))
 
 
 def _sdpa_setup(mesh_device, q_chunk: int, k_chunk: int, reserve: str, fidelity: str, worker=None):
@@ -236,19 +246,17 @@ def _reference_lse_attention(q, k, v, scale, chunk=256):
 @GALAXY
 @ATTENTION_CASES
 @pytest.mark.parametrize("tokens", [pytest.param(8192, id="8k"), pytest.param(PREVIEW_TOKENS, id="preview")])
-def test_ring_attention_sink(mesh_device, tokens, fidelity, logit_std):
+def test_ring_attention_sink(mesh_device, tokens, inputs):
     """Preview attention: 24 heads x 128, full non-causal attention over the whole sequence, sequence-parallel 8,
-    heads over 4, with one learned sink logit per head. Sinks are set around each head's mean log-sum-exp (-3 ... +3)
-    so the sink takes 5 % to 95 % of the softmax mass: a wrong correction cannot hide. q and k are unit-RMS (as after
-    the model's QK RMSNorm) and q is scaled so the logits have std `logit_std`."""
+    heads over 4, with one learned sink logit per head, HiFi2. Sinks are set around each head's mean log-sum-exp
+    (-3 ... +3) so the sink takes 5 % to 95 % of the softmax mass: a wrong correction cannot hide."""
     heads = 24
     sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
     scale = HEAD_DIM**-0.5
     gen = torch.Generator().manual_seed(4)
-    q, k, v = (torch.randn(1, heads, tokens, HEAD_DIM, generator=gen).bfloat16() for _ in range(3))
-    q = (logit_std * q.float()).bfloat16()
-    name = f"{tokens},{fidelity},logit std {logit_std}"
-    asserted = fidelity == "hifi4"
+    q, k, v = (t.unsqueeze(0) for t in _attention_inputs(inputs, heads, heads, tokens, gen))
+    name = f"{tokens},{inputs}"
+    asserted = inputs == "structured"
     rows = torch.randperm(tokens, generator=gen)[:2048].sort().values
     out_nosink, lse_ref = _reference_lse_attention(q[:, :, rows], k, v, scale)
     sink = lse_ref.mean(dim=(0, 2)) + torch.linspace(-3, 3, heads)
@@ -259,7 +267,7 @@ def test_ring_attention_sink(mesh_device, tokens, fidelity, logit_std):
     axes = [None, TP_AXIS, SP_AXIS, None]
     tq, tk, tv = (tensor.from_torch(pad(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
     tsink = ops.sink_tensor(sink, scale, mesh_device, TP_AXIS)
-    program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, 256, 512, "row", fidelity)
+    program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, 256, 512, "row", "hifi2")
     run = lambda s: ops.ring_attention_with_sink(
         tq, tk, tv, s, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, scale=scale,
         program_config=program_config, compute_kernel_config=compute, ccl_core_grid_offset=offset,
@@ -290,7 +298,7 @@ def test_ring_attention_sink(mesh_device, tokens, fidelity, logit_std):
         pytest.param((63, 68, 120), 512, 1024, (8, 8), id="refiner-1088x1920"),
     ],
 )
-def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard, worker, fidelity, logit_std):
+def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard, worker, inputs):
     """Refiner attention: 8x4x4 windows, radius 2 windows per axis, plus the text tail (tail queries attend
     everything). GQA 4:1 as the model's 32:8 (4 q heads and 1 kv head per device, replicated over the TP axis),
     sequence-parallel 8. Reference: dense SDPA over each window's key set, on sampled windows (corners,
@@ -298,8 +306,8 @@ def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard,
     hq, hkv = 4, 1
     sp = tuple(mesh_device.shape)[SP_AXIS]
     scale = HEAD_DIM**-0.5
-    name = f"{latent}+{n_tail},{fidelity},logit std {logit_std}"
-    asserted = fidelity == "hifi4"
+    name = f"{latent}+{n_tail},{inputs}"
+    asserted = inputs == "structured"
     geometry = ref.RefinerWindowGeometry(latent, (8, 4, 4), (2, 2, 2), n_tail)
     layout = ops.RefinerWindowLayout(geometry, sp, blocks_per_shard)
     density = layout.mask[:, 0].float().mean().item()
@@ -309,15 +317,13 @@ def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard,
     )
 
     gen = torch.Generator().manual_seed(5)
-    q = (logit_std * torch.randn(hq, geometry.n_tokens, HEAD_DIM, generator=gen)).bfloat16()
-    k = torch.randn(hkv, geometry.n_tokens, HEAD_DIM, generator=gen).bfloat16()
-    v = torch.randn(hkv, geometry.n_tokens, HEAD_DIM, generator=gen).bfloat16()
+    q, k, v = _attention_inputs(inputs, hq, hkv, geometry.n_tokens, gen)
     axes = [SP_AXIS, None, None, None]
     tq, tk, tv = (tensor.from_torch(layout.to_rows(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
     routing = layout.upload(mesh_device, hq, SP_AXIS)
 
     program_config, compute, ccl_manager, offset = _sdpa_setup(
-        mesh_device, ops.SPARSE_BLOCK, vsa_k_chunk_size(layout.rows_per_shard), "column", fidelity, worker
+        mesh_device, ops.SPARSE_BLOCK, vsa_k_chunk_size(layout.rows_per_shard), "column", "hifi2", worker
     )
     run = lambda r: layout.from_rows(
         tensor.to_torch(

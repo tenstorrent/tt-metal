@@ -192,13 +192,17 @@ class MultiHeadMoEDense:
         self.router_compute = _hifi4(device)
         self.expert_compute = _hifi4(device)  # HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %)
 
-        # Router: an fp32 gate as bf16 hi + bf16 lo stacked along K, against [x, x]: x is bf16, so one matmul with
-        # fp32 accumulation gives an fp32-accurate logit. (Adding two matmul outputs instead rounds the sum to tf32:
-        # mean logit error 2.5e-4, which flipped the top-6 for 0.26 % of (token, head).)
+        # Router: an fp32 gate as bf16 hi + bf16 lo. A matmul over K > 32 rounds its result to ~tf32 (mean logit
+        # error 2.5e-4, which flipped the top-6 for 0.26 % of (token, head)), so the logit is summed from one-tile-K
+        # matmuls (x is bf16: bf16 x bf16 products are exact) with fp32 adds.
         g_t = gate.float().transpose(1, 2).unsqueeze(0)  # [1, H, d, E]
         g_hi = g_t.bfloat16()
         g_lo = (g_t - g_hi.float()).bfloat16()
-        self.gate_hilo = _replicated(torch.cat([g_hi, g_lo], dim=2), device, ttnn.bfloat16)
+        self.gate_pieces = [
+            _replicated(g[:, :, k0 : k0 + TILE], device, ttnn.bfloat16)
+            for k0 in range(0, d, TILE)
+            for g in (g_hi, g_lo)
+        ]
         self.bias = _replicated(expert_bias.float().view(1, h, 1, e), device, ttnn.float32)
         self.iota = _replicated(torch.arange(e, dtype=torch.float32).view(1, 1, 1, e), device, ttnn.float32)
 
@@ -224,12 +228,13 @@ class MultiHeadMoEDense:
     def route(self, x_heads: ttnn.Tensor, debug: dict | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """x_heads [1, H, S, d] bf16 -> (dense routing weights [1, H, S, E] fp32, top-k indices [1, H, S, K]).
         `debug`, if given, receives the logits, scores and selection scores."""
-        logits = ttnn.matmul(
-            ttnn.concat([x_heads, x_heads], dim=-1),
-            self.gate_hilo,
-            dtype=ttnn.float32,
-            compute_kernel_config=self.router_compute,
-        )
+        h, s = x_heads.shape[1], x_heads.shape[2]
+        logits = None
+        for i, g in enumerate(self.gate_pieces):
+            k0 = (i // 2) * TILE
+            x_k = ttnn.slice(x_heads, [0, 0, 0, k0], [1, h, s, k0 + TILE])
+            part = ttnn.matmul(x_k, g, dtype=ttnn.float32, compute_kernel_config=self.router_compute)
+            logits = part if logits is None else ttnn.add(logits, part)
         scores = ttnn.sigmoid(logits)
         selection = ttnn.add(scores, self.bias)
         _, indices = ttnn.topk(selection, k=self.top_k, dim=-1, sorted=True)
