@@ -27,3 +27,24 @@ mixed into the table.
 4. What the verdict means: 'same' on both models: the fine noise is not from ltx-rt's changes (upstream of them:
    the model port shared by both trees, the weights, or the models themselves). 'weaker' or 'ABSENT' on main:
    the cause is among ltx-rt's changes since the merge base 504644efadce, and the next bisect is over those.
+
+Addendum 2026-11-30 14:08 PST (no main clip exists yet: the first main job, 713, is a weights job still in the queue).
+Nothing above changes; these lines say how its terms are read.
+a. Windows. Fur window 128x128 for the measure (the size that reproduces the reference pairs 2.13 / 3.27 and
+   3.62 / 5.68), shelf-edge window for the sheet only, as in row 1. The ltx-rt clip keeps the window row 1 placed on
+   it (tt-project/t1059/windows.json). Main's window is put on the same patch before any measure of main's clip is
+   read: frame 100 of both, luma blurred (sigma 3), the ltx-rt window matched by normalised correlation within
+   96 px of its place; a score of 0.6 or more places main's window at the match (written to
+   tt-project/t1060/windows.json with the score). Below 0.6 main drew another picture there: the window is then
+   placed by a look at main's frame-100 still, by where the fur and the shelf edge are, before F and A of that clip
+   are computed (the whole-frame numbers may be reported meanwhile).
+b. Reference arm not rendered yet. If row 1 has not rendered a model's all-dense exact arm when main's clips are
+   scored, main is compared with the arms that exist (dense at served math first, then the tree default), the
+   row is marked 'provisional', and the verdict is read again once the exact arm exists.
+c. Chili's line in rule 2. 'ABSENT' and 'weaker' are about main against ltx-rt: a measure counts for them only where
+   main is at or below Chili's and the ltx-rt clip of the same model is above it. Where both trees are at or below
+   Chili's on a measure, that measure does not separate the trees and the row says so.
+d. Chili's 0.447 and 2.13 / 3.27 were read on its /v1 clip, the only form we have of it. The rule stays at the
+   lossless export (as row 1's); main's /v1 export is given as the extra row, beside Chili's, never mixed in.
+e. Beside the verdict each main clip also gets row 1's class by its own line (fur F on seed 42 at lossless: absent
+   at or below 2.13, weaker under 2.875, yes from 2.875), so the two rows read together.

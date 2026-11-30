@@ -1,0 +1,54 @@
+HOW IT WAS RUN
+- Main side: tt-metal main at a98a1131f38ff0f681043e9516672fe3f5332eb7, built Release in its own worktree on blx04
+  (all 1683 build steps, rc 0, 13:38 PST 11-30), main's own Turbo pipeline called as main's own test calls it (task
+  t2va, dit_fsdp=False, yuv420 frames, warmup=False) on blx04's 4x8 mesh through the broker. No ltx-rt code, no
+  ltx-server, no sulphur code, no 10Eros or Mystic weights. No switch is set: main's 4x8 preset decides (all-dense
+  attention, no low-res stage, no Sol, agmm balanced, dynamic length, eager). Main has its own weight cache folder
+  (/home/smarton/fasth3/data/t1060), filled by main's own conversion in jobs of their own.
+- ltx-rt side: row 1's clips (task #1059; /home/smarton/fasth3/private/fine-noise/row1-ltx-rt/ROW1.txt says how they
+  ran). The reference arm for main is row 1's all-dense exact arm (H3_SOL_DENSE_JOB=1, MINIMAX_H3_LOWRES_STEPS=0, agmm
+  accurate, HiFi4 matmuls, step cache off): the arm with nothing of ltx-rt's speed work left on. The all-dense arm at
+  served math and the tree-default arm are given beside it.
+- Like for like, and where it is not: same adapter files, strength 1.0, same shifts and forward counts, same prompt,
+  seeds, frame count, size and start noise. Not the same: main runs its dynamic-length path, ltx-rt the bucketed
+  path serving uses (MINIMAX_H3_DYNAMIC_LENGTH=0); that changes the padded sequence length, not which attention,
+  steps or math run. Main's math is its default (agmm balanced), the reference arm's is exact: the served-math dense
+  arm is the row at ltx-rt's default math.
+- Exports: both trees' frames go through the same exporter, ltx-rt's (models/tt_dit/utils/video.py at 8f79ff9811f4),
+  from the raw decoded yuv420p frames: lossless = LTX_EXPORT_LOSSLESS=1 (x264 qp 0, decodes bit-exact); /v1 = the
+  exporter's default (x264 ultrafast crf 20, no sharpen). The main table is at lossless only; PSNR is on the raw
+  frames. Main's own exporter file (veryfast crf 23) is not used for any number.
+- Measures: the chat agent's tools, unchanged (/home/smarton/chat-run/finenoise.py, bandnoise.py, look.py), the same
+  calls as row 1. Fur window 128x128.
+- Windows: the ltx-rt clips keep row 1's windows. Main's window is row 1's window matched on frame 100 (RULE.txt,
+  addendum a) or, where the match scored under 0.6, placed by a look at main's frame-100 still, in both cases before
+  any measure of that clip was read. FACTS PER CLIP says which.
+- Chili's clip is Chili's own export and our Mystic 8 dense control is a /v1-export file: neither is like for like
+  with the lossless table; they are the yardsticks the user's order names, given beside it.
+
+MODEL CARDS BESIDE WHAT RAN (the cards as row 1 read them on 11-30; the same files and settings ran in both trees)
+HyperFlow v1.0 (https://huggingface.co/VideoRebirthAI/hyperflow, https://github.com/Video-Rebirth/hyperflow):
+  card: "8 forward passes on a fixed sigma grid stored in the file (video shift 12, audio shift 3)"; "Do not pass
+  num_inference_steps"; a PEFT LoRA of rank 256, alpha 256; tasks t2va, fl2va, ref2va; benchmark clip fl2va, 124
+  frames, 1344x768, seed 0; Sol-Attn is optional. The card names no sampler, CFG, LoRA strength, fps, upscale or
+  refine pass, grain or lower render size.
+  ran on main: minimax_h3_hyperflow_8step_v1.0.safetensors at strength 1.0, 8 forwards on the file's own grid
+  (num_inference_steps not passed; the sigmas main ran are under FACTS PER CLIP), video shift 12, audio shift 3, no
+  CFG, 24 fps, all-dense, one pass at full size, no upscaler, no refine.
+  differences: 243 frames text-to-video instead of the card's 124-frame fl2va benchmark clip (reason: the user's case
+  is the 10 s text clip). Nothing else: main adds no low-res stage and no Sol-Attn.
+LightX2V 4-step v1.3 (https://huggingface.co/lightx2v/Minimax-h3-Turbo, https://github.com/ModelTC/Minimax-H3-Turbo):
+  card: v1.3 has no settings table; its guidance is in the repo's discussion 57: "we recommend using a video flow
+  shift of 6", 4 steps. The table of the earlier versions (v1.2): Steps 4, Video shift 6, Audio shift 3, Sampler
+  Euler, Resolution up to 768p, CFG off, LoRA strength 1.0 (alpha 128), 24 fps, frame counts 17*n+5.
+  ran on main: minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors at strength 1.0, 4 forwards, video shift 6,
+  audio shift 3, no CFG, 24 fps, 1344x768 (768p), all-dense, one pass, no upscaler, no refine.
+  differences: none in the settings the card names; 243 frames is 17*14+5.
+Neither card claims a noise or flicker level.
+
+reconcile: FACTS PER CLIP gives, for each main clip, the pipeline's sections and the forwards inside the denoise
+section, summed to the whole call, with what lies outside the sections named.
+gap: this row changes no speed and proposes no cut. The target for the 10 s clip is 3.7 s on the serving tree; main's
+call time (eager, untuned, first clips of a process) is under FACTS PER CLIP with its distance to 3.7 s, for the
+record only.
+landing: nothing lands from this task (no_push): it is a build, a look and a measurement. No pull request.

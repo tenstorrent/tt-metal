@@ -1,0 +1,10 @@
+ROW 2 OF THE FINE-NOISE BUG HUNT (task #1060, order of 12:32 PST 11-30)
+HyperFlow v1.0 (8 forwards) and LightX2V 4-step v1.3 (4 forwards) rendered from a plain tt-metal main build
+(a98a1131f38ff0f681043e9516672fe3f5332eb7, none of our ltx-rt changes), beside the same models on ltx-rt
+(8f79ff9811f4b75d5310d3cafb52e41ce23fdb2c, row 1, task #1059).
+Question: is the fine noise on main as on ltx-rt (same, weaker, absent), and so is the bug in ltx-rt's changes or
+upstream of them?
+Case: hedgehog slow-camera prompt (case 4, wording s4), seeds 42 and 43, 10 s (243 frames) at 24 fps, 1344x768, text
+with sound; the same prompt, seeds and start noise in both trees (sha256 of the noise under FACTS PER CLIP).
+The verdict line under each model's table is the answer. The rule it follows was written before any main clip existed
+(RULE.txt beside this file, with its addendum of 14:08 PST 11-30).
