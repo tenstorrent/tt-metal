@@ -24,6 +24,12 @@ All times PST, 2026-11-30.
   forwards) at a time, sends a `ttp note "result: ..."` per group, writes
   /home/smarton/fasth3/data/t1045/first.done once c4's 8-forward group is measured, then the look sheets
   (numbers.done), the side-by-side pairs, bgstab, judge.json and a first page (post.done).
+- 04:44 job 607 (#1039, 10 min) runs since 04:42; 608 (mine) is next, expected 04:52-05:02; 609 (sulphur) behind it.
+  Hand-off `waiting` on first.done or chain1045.done (run 3784). The post step's whole path (numbers, notes,
+  stills, pairs, bgstab, judge, page) was dry-run tested in a scratch folder with stand-in clips.
+- Like-for-like: every clip is 1344x768, 24 fps, 243 frames, but the Chili reference clips carry another encode
+  (H.264 High, crf 17, deblock on) than our pipeline's clips (Constrained Baseline, crf 20, no deblock): name it
+  in looks.json `encode_note`; do not repeat the export-encode comparison.
 - Ranks entry `"1045": 2` in harness/bin/fasth3-blx04-ranks.json (harness commit a8f5eafd): remove at the hand-off.
 
 ## Next steps
