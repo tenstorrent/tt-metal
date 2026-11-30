@@ -63,6 +63,7 @@ void write_data_to_socket(
     uint64_t fifo_addr,
     uint64_t bytes_sent_addr
 ) {
+    heart_beat();
     // Write the data.
     volatile uint8_t* fifo_ptr = NULL;
     noc_window_status_t win_status = noc_open_window_2m(
@@ -75,6 +76,7 @@ void write_data_to_socket(
         goto cleanup;
     }
 
+    heart_beat();
     copy_memory(fifo_ptr, src_bytes, num_bytes);
 
     // 0 Pad any left-over data.
@@ -83,6 +85,7 @@ void write_data_to_socket(
     for(int i = num_bytes; i < num_bytes + pad_bytes; ++i) {
         *(fifo_ptr + i) = 0;
         ++total_bytes;
+        heart_beat();
     }
 
     x280_fence_iorw();
@@ -107,6 +110,7 @@ cleanup:
 
 int main(uint64_t hartid) {
     if (hartid == 0) {
+        heart_beat();
         clear_memory(g_heartbeat, sizeof(Heartbeat));
         g_heartbeat->counter = 0;
         x280_fence_ow();

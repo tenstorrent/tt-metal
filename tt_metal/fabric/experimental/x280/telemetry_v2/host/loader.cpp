@@ -3,13 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "x280/device/x280_runtime.hpp"
+#include "x280_metal_transport.hpp"
 
 #include <tt-metalium/mesh_device.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 
 using namespace x280;
@@ -66,6 +69,7 @@ int start_firmware(const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>&
     auto& runtime = *result.runtime;
 
     auto tile_ids = runtime.tile_ids();
+    auto transport = X280MetalTransport::bind(*mesh);
 
     // We only start one tile per chip. tile_ids() is sorted by chip, so unique() keeps the first of each.
     auto last = std::unique(std::begin(tile_ids), std::end(tile_ids), [](const auto& t1, const auto& t2) {
@@ -79,6 +83,30 @@ int start_firmware(const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>&
     }
 
     for (const auto& curr_tile_id : tile_ids) {
+        // Clear the D2H socket config block so the firmware sees zeros until the host fills it in.
+        std::cout << "Clearing out socket info.\n";
+
+        std::optional<tt::umd::CoreCoord> tile_core;
+        for (const auto& core : transport->l2cpu_cores(curr_tile_id.chip_id)) {
+            if (core.x == curr_tile_id.noc_x && core.y == curr_tile_id.noc_y) {
+                tile_core = core;
+            }
+        }
+        if (!tile_core) {
+            std::cout << "Could not find the core for chip " << curr_tile_id.chip_id << "\n";
+            return 1;
+        }
+
+        // Zero the D2H socket config before reset is released.
+        // TODO: Put these consts in a common place.
+        constexpr uint32_t kSocketConfigAddr = 0x08133000;
+        const std::array<uint8_t, 64> socket_zeros{};
+        transport->write_block(curr_tile_id.chip_id, *tile_core, kSocketConfigAddr, socket_zeros.data(), socket_zeros.size());
+        if (transport->read_u64(curr_tile_id.chip_id, *tile_core, kSocketConfigAddr) != 0) {
+            std::cout << "Socket config did not clear on chip " << curr_tile_id.chip_id << "\n";
+            return 1;
+        }
+
         std::cout << "Starting firmware on chip " << curr_tile_id.chip_id << "\n";
 
         MultiTileBootRequest boot;

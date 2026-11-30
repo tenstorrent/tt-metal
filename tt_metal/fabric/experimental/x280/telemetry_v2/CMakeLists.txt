@@ -17,6 +17,14 @@ target_link_libraries(
         TT::Metalium
 )
 
+target_include_directories(
+      x280_telemetry_v2_loader
+      PRIVATE
+          ${CMAKE_CURRENT_SOURCE_DIR}/..
+          ${CMAKE_CURRENT_SOURCE_DIR}/../src/device
+          "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
+      )
+
 # Test app: reads the heartbeat after the loader has exited. It uses the runtime's private Metal
 # transport header (src/device), as the device tests do.
 add_executable(x280_telemetry_v2_heartbeat_check host/heartbeat_check.cpp)
