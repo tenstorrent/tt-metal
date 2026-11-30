@@ -354,6 +354,13 @@ class PrefixRetention:
         self.p_hashes: dict[int, bytes] = {}
         self._cur: Optional[tuple] = None  # (start, end, parent hash, hash) of the chunk being processed
         self.pending_spills: list[tuple[bytes, int]] = []  # (chain hash, pinned slot) read after the burst
+        # the in-flight prompt's reuse as the runner reports it to the prefill worker (reuse_report.py, tt-blaze G53F-0331):
+        # [0, p_reused) is the prefix no chunk of this prompt computed -- skipped (the device held it) or restored from
+        # the host store, and not recomputed by a silent rebuild of the KDA carries; p_restored_spans the restored chunks
+        self.p_reused = 0
+        self.p_restored_spans: list[tuple[int, int]] = []
+        self.p_rebuilt = 0
+        self.last_kind = "computed"  # what begin_chunk decided for the latest chunk: computed / retained / restored
 
     # ------------------------------------------------------------------ state
     def reset(self, why: str) -> None:
@@ -391,22 +398,35 @@ class PrefixRetention:
             may_be_last = last is None or last or (end - start) < self.chunk
             if not may_be_last:
                 self._skipped(start, end)
+                self.last_kind = "retained"
                 return True
             at = self.carries_at(end)
             if at is not None:
                 self._export(at[1])
                 self.stats.kda_slab_writes += 1
                 self._skipped(start, end)
+                self.last_kind = "retained"
                 return True
             # a possible last chunk whose end carries are not held: compute it (resumed at start below)
         elif self.store is not None and self.matching and start == self.cursor and self._try_restore(ids, last):
+            self.last_kind = "restored"
             return True
         self._prepare_compute(start, last)
+        self.last_kind = "computed"
         return False
 
     def note_empty(self) -> None:
         """An EMPTY chunk (a burst declined before compute): nothing computed or skipped, but it ends a request."""
         self.matching = False
+        self.p_reused, self.p_restored_spans, self.p_rebuilt = 0, [], 0
+        self.last_kind = "empty"
+
+    def prompt_reuse(self) -> tuple[int, int, int]:
+        """The in-flight prompt so far: (not computed, of it restored from the host store, rebuilt silently). "Not
+        computed" is the prefix [0, n) no chunk of this prompt computed -- neither its own chunks nor a silent rebuild of
+        the KDA carries; final once the burst's last chunk was handled."""
+        restored = sum(min(e, self.p_reused) - s for s, e in self.p_restored_spans if s < self.p_reused)
+        return self.p_reused, restored, self.p_rebuilt
 
     def end_compute(self, ids: torch.Tensor, start: int, end: int) -> None:
         """After the model computed ``[start, end)`` (the live carries are at ``end``): retain it."""
@@ -454,6 +474,7 @@ class PrefixRetention:
         self.matching = self.length > 0
         self.cursor = 0
         self.prompt_resumed = False
+        self.p_reused, self.p_restored_spans, self.p_rebuilt = 0, [], 0
 
     def _chain_step(self, ids: torch.Tensor, start: int, end: int) -> None:
         """Phase 2: the in-flight prompt's chain hash at ``end`` (full chunks only; a ragged chunk ends the chain)."""
@@ -495,6 +516,7 @@ class PrefixRetention:
         self.stats.restored_chunks += 1
         self.stats.restored_tokens += end - start
         self._skipped(start, end)
+        self.p_restored_spans.append((start, end))
         return True
 
     def _leaving(self, pos: int, last: Optional[bool]) -> None:
@@ -520,6 +542,8 @@ class PrefixRetention:
             self.flush_spills()
 
     def _skipped(self, start: int, end: int) -> None:
+        if start == self.p_reused:  # always, while matching: skips run contiguously from the prompt's start
+            self.p_reused = end
         self.cursor = end
         self.stats.skipped_chunks += 1
         self.stats.skipped_tokens += end - start
@@ -533,6 +557,7 @@ class PrefixRetention:
         self.last_resume = None
         if resume or start == 0:
             self._leaving(start, last)
+        self.p_reused = min(self.p_reused, start)  # this chunk computes [start, ...)
         if not resume:
             if start == 0:
                 # a new prompt computed from scratch (the model zeroes the KDA carries at start 0): only [0, 0) stays
@@ -578,6 +603,8 @@ class PrefixRetention:
                 self._record(self.tokens[x:y], x, y)
                 n += 1
             self.stats.silent_chunks += n
+            self.p_reused = min(self.p_reused, b)  # [b, start) was recomputed (silently) after all
+            self.p_rebuilt += start - b
             self.last_resume = {"start": start, "how": f"rebuilt from {b}", "silent": n}
             self.log(f"[glm53f-prefix] rebuilt the KDA carries at {start} from {b} ({n} chunk(s), no export)")
         self._truncate(start)

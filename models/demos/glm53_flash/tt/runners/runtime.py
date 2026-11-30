@@ -23,7 +23,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.runners.migration import KvCacheStage
 from models.demos.glm53_flash.tt.indexer import fixed_shapes_enabled
-from models.demos.glm53_flash.tt.runners import prefix_reuse
+from models.demos.glm53_flash.tt.runners import prefix_reuse, reuse_report
 from models.demos.glm53_flash.tt.runners.kv_export import (
     DSA_LAYERS,
     LATENT_DIM,
@@ -107,6 +107,9 @@ class GLM53FlashPrefillRuntime:
         self._prefix_on = False
         self._ckpt: list[dict] = []
         self._kv = None
+        # tt-blaze G53F-0331 (GLM53F_REUSE_REPORT=1): per chunk, what the prompt reused, for the prefill worker's
+        # cached_tokens; created at the end of compile() (the warm-up writes no records)
+        self._report: reuse_report.ReuseReport | None = None
         if self._async:
             threading.Thread(target=self._export_worker, name="glm53f-export", daemon=True).start()
         logger.info(f"[glm53f-runtime] model built in {time.time() - t0:.0f} s (max_seq_len {params.max_seq_len})")
@@ -172,6 +175,13 @@ class GLM53FlashPrefillRuntime:
             self._prefix.reset("warm-up done")
             self._prefix_on = True
         self._arm_dram_guard()
+        if reuse_report.enabled():
+            path = reuse_report.report_path(os.environ.get("PREFILL_H2D_SERVICE_ID", "ds_prefill"))
+            self._report = reuse_report.ReuseReport(path)
+            logger.info(
+                f"[glm53f-prefix] reuse report ON: {path} ({self._report.n} records)"
+                + ("" if self._prefix is not None else "; GLM53F_PREFIX_REUSE is off, so every record reports 0")
+            )
 
     def _dram_note(self) -> str:
         """DRAM held after a warm-up item (tt-blaze G53F-0256: each padded chunk length keeps DRAM resident and the
@@ -374,6 +384,7 @@ class GLM53FlashPrefillRuntime:
 
     def prefill_chunk(self, input_tensor, kv_caches, *, slot_id, actual_start, actual_end, request_id=0, **_):
         # tt-d-gen device.prefill.mark_last_chunk: bit 29 of the slot word on every chunk, bit 30 on a burst's last one
+        word = slot_id
         slot_id, last = prefix_reuse.split_slot_word(slot_id)
         pr = self._prefix if self._prefix_on else None
         if not isinstance(input_tensor, torch.Tensor) and actual_end <= actual_start:
@@ -381,6 +392,7 @@ class GLM53FlashPrefillRuntime:
         if actual_end <= actual_start:
             if pr is not None:
                 pr.note_empty()
+            self._report_chunk(word, actual_start, actual_end, "empty", last)
             # tt-d-gen prefill_wait_for_arm_us: a request the decode side declined before its first chunk sends one
             # EMPTY chunk only to retire its burst -- nothing to compute or export, every layer acknowledged
             logger.info(f"[glm53f-runtime] chunk {request_id} slot {slot_id} empty (declined before compute)")
@@ -400,6 +412,7 @@ class GLM53FlashPrefillRuntime:
                 rss = f"; runner RSS {self._rss_gib():.1f} GiB" if pr.store is not None else ""
                 logger.info(f"[glm53f-prefix] new prompt at chunk {request_id}: {pr.summary()}{rss}")
             if pr.begin_chunk(ids, actual_start, actual_end, last):
+                self._report_chunk(word, actual_start, actual_end, pr.last_kind, last)
                 self._skip_chunk(slot_id, actual_start, actual_end, request_id, t0)
                 self._after_last(pr, last)
                 return None
@@ -428,6 +441,7 @@ class GLM53FlashPrefillRuntime:
             for layer in kv_caches.kda_layers:
                 kv_caches.export_kda(layer, self.decs[layer].kda_batched)
             ttnn.synchronize_device(self.mesh_device)
+            self._report_chunk(word, actual_start, actual_end, "computed", last)
             self._xq.put(("chunk", kv_caches, actual_start, actual_end, request_id, rows))
             logger.info(
                 f"[glm53f-runtime] chunk {request_id} slot {slot_id} [{actual_start}, {actual_end}): prefill {t1 - t0:.3f} s, "
@@ -443,11 +457,26 @@ class GLM53FlashPrefillRuntime:
             f"[glm53f-runtime] chunk {request_id} slot {slot_id} [{actual_start}, {actual_end}): prefill {t1 - t0:.3f} s, "
             f"export {time.perf_counter() - t1:.3f} s{self._growth_note()}"
         )
+        self._report_chunk(word, actual_start, actual_end, "computed", last)
         if self._sink is not None:
             for layer in range(TABLE_LAYERS):
                 self._sink(layer, request_id)
         self._after_last(pr, last)
         return None
+
+    def _report_chunk(self, word, start, end, kind, last) -> None:
+        """tt-blaze G53F-0331: this chunk's record for the prefill worker (reuse_report.py), written BEFORE the chunk's
+        acks go out (the worker reads it once it has them all). Nothing without GLM53F_REUSE_REPORT=1."""
+        if self._report is None:
+            return
+        pr = self._prefix if self._prefix_on else None
+        reused, restored, rebuilt = pr.prompt_reuse() if pr is not None else (0, 0, 0)
+        self._report.write(word, start, end, reused, restored, reuse_report.KINDS[kind])
+        if last and pr is not None and kind != "empty":
+            logger.info(
+                f"[glm53f-prefix] prompt [0, {end}) reported: {reused} tokens not computed (restored {restored}, "
+                f"rebuilt {rebuilt}), {end - reused} computed"
+            )
 
     # ------------------------------------------------------------------ prefix reuse (tt-blaze G53F-0311)
     def _skip_chunk(self, slot_id, start, end, request_id, t0) -> None:
