@@ -1237,14 +1237,15 @@ def test_wan_resample(
         (1, 384, 384, 1, 90, 160, "upsample3d", 2),  # decoder.up_blocks.0
         (1, 192, 384, 2, 180, 320, "upsample3d", 2),  # decoder.up_blocks.1
         (1, 192, 192, 4, 360, 640, "upsample2d", 2),  # decoder.up_blocks.2
-        (1, 96, 96, 4, 720, 1280, None, 2),  # decoder.up_blocks.3
-        # (1, 192, 192, 4, 480, 832, None, 2),  # decoder.up_blocks.3 on 480p input
+        (1, 96, 96, 4, 720, 1280, None, 2),  # decoder.up_blocks.3 on 720p input
+        (1, 96, 96, 4, 480, 832, None, 2),  # decoder.up_blocks.3 on 480p input
     ],
     ids=[
         "upblock_0",
         "upblock_1",
         "upblock_2",
         "upblock_3",
+        "upblock_3_480p",
     ],
 )
 @pytest.mark.parametrize("mean, std", [(0, 1)])
