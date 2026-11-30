@@ -61,6 +61,17 @@ RING_SDPA_CCL_ROW_START_X = 4
 # linear1 (QKV + MLP-in as one all-gather matmul): N cores of its transposed grid, and the rows from which it runs
 LINEAR1_N_CORES = 9
 LINEAR1_MIN_ROWS = 8192
+# Gather once: at these (SP, TP) splits and per-device row counts a block all-gathers x_norm over TP once, then runs QKV
+# (split into q, k, v) and MLP-in (fused SwiGLU) as plain matmuls on the full grid with these (M, K, N, subblock h,
+# subblock w) blocks. The two all-gather matmuls it replaces do not overlap their gathers with compute. Same HiFi2 /
+# fp32 accumulation; the K order differs from the all-gather matmuls (not bit-identical). K blocks keep the CBs in L1.
+GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
+    (2, 2): {
+        2560: ((8, 6, 12, 2, 2), (8, 6, 12, 2, 2)),
+        2048: ((7, 6, 12, 1, 4), (7, 6, 12, 1, 4)),
+        512: ((2, 8, 12, 2, 2), (2, 8, 12, 2, 2)),
+    },
+}
 
 
 class Flux3KleinAttention(Attention):
@@ -299,6 +310,52 @@ class Flux3KleinTransformerBlock(Module):
             )
         )
 
+    def _gather_once_blocks(self, rows: int) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+        parallel = self._parallel_config
+        split = (parallel.sequence_parallel.factor, parallel.tensor_parallel.factor)
+        return GATHER_ONCE_MATMUL_BLOCKS.get(split, {}).get(rows)
+
+    def _gather_once_qkv_mlp(
+        self, x_norm: ttnn.Tensor, blocks: tuple[tuple[int, ...], tuple[int, ...]]
+    ) -> tuple[ttnn.Tensor, ...]:
+        """q, k, v and MLP-in from one TP all-gather of x_norm and two plain matmuls on the full grid."""
+        gathered = self._ccl_manager.all_gather(
+            x_norm,
+            dim=-1,
+            mesh_axis=self._parallel_config.tensor_parallel.mesh_axis,
+            use_hyperparams=True,
+            use_persistent_buffer=True,
+        )
+        grid = self._mesh_device.compute_with_storage_grid_size()
+
+        def config(block: tuple[int, ...]) -> ttnn.MinimalMatmulConfig:
+            m, k, n, sub_h, sub_w = block
+            return ttnn.MinimalMatmulConfig(
+                M_block_size=m,
+                K_block_size=k,
+                N_block_size=n,
+                subblock_h=sub_h,
+                subblock_w=sub_w,
+                compute_with_storage_grid_size=grid,
+            )
+
+        q, k, v = ttnn.experimental.minimal_matmul_split(
+            gathered,
+            self.attn.to_qkv.weight.data,
+            chunks=3,
+            dim=-1,
+            config=config(blocks[0]),
+            compute_kernel_config=self.attn.mm_compute_kernel_config,  # as Attention's own QKV call
+        )
+        mlp = ttnn.experimental.minimal_matmul(
+            input_tensor=gathered,
+            weight_tensor=self.proj_mlp.weight.data,
+            config=config(blocks[1]),
+            compute_kernel_config=self.proj_mlp.compute_config,
+            fuse_swiglu=True,
+        )
+        return q, k, v, mlp
+
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         for src, dst in (("q_proj", "attn.to_q"), ("k_proj", "attn.to_k"), ("v_proj", "attn.to_v")):
             state[f"{dst}.weight"] = state.pop(f"{src}.weight")
@@ -339,13 +396,25 @@ class Flux3KleinTransformerBlock(Module):
             # reduce-scatter writes into its peers
             self._tp_barrier()
             return self.proj_out.forward_fused_addcmul([attn, mlp], x, gate, scalar=1.0)
-        attn, _ = self.attn.forward(sequence_1=x_norm, sequence_1_rope=rope, sequence_1_length=logical_length)
-        mlp = self.proj_mlp(
-            x_norm,
-            parallel_config=self._parallel_config,
-            use_heuristic_mmcfg=True,
-            core_grid=Attention.get_core_grid(x_norm.shape[-2], self._mesh_device.compute_with_storage_grid_size()),
-        )
+        blocks = self._gather_once_blocks(rows)
+        if blocks is not None:
+            q, k, v, mlp = self._gather_once_qkv_mlp(x_norm, blocks)
+            attn, _ = self.attn.forward(
+                sequence_1=x_norm,
+                sequence_1_rope=rope,
+                sequence_1_length=logical_length,
+                precomputed_qkv_flat=(q, k, v),
+            )
+            # the TP gather ran before the attention: as with linear1, a TP sync point before proj_out's reduce-scatter
+            self._tp_barrier()
+        else:
+            attn, _ = self.attn.forward(sequence_1=x_norm, sequence_1_rope=rope, sequence_1_length=logical_length)
+            mlp = self.proj_mlp(
+                x_norm,
+                parallel_config=self._parallel_config,
+                use_heuristic_mmcfg=True,
+                core_grid=Attention.get_core_grid(x_norm.shape[-2], self._mesh_device.compute_with_storage_grid_size()),
+            )
         if self._ccl_manager.axis_topology(self._parallel_config.tensor_parallel.mesh_axis) == ttnn.Topology.Ring:
             return self.proj_out.forward_fused_addcmul([attn, mlp], x, gate, scalar=1.0)
         return ttnn.addcmul(x, self.proj_out([attn, mlp]), gate)

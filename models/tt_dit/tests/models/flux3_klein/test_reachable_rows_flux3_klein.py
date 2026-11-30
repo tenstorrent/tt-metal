@@ -54,8 +54,9 @@ def reachable_rows(sp: int) -> set[int]:
                 {m for m, *_ in transformer.DP4_MLP_BLOCKINGS},
             ],
         ),
+        (2, [block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)]]),
     ],
-    ids=["sp8", "sp4"],
+    ids=["sp8", "sp4", "sp2"],
 )
 def test_every_table_row_is_reachable(sp, tables):
     reachable = reachable_rows(sp)
