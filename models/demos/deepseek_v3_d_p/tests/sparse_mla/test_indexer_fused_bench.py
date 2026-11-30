@@ -3,10 +3,11 @@
 
 """indexer_fused against the unfused indexer stem it replaces, inside main's sparse MLA layer.
 
-QuietBox as a 1x4 ring (SP=1, TP=4, FABRIC_2D_TORUS_X) and as 2x2 (SP=2, TP=2, Fabric2D), a 640-row chunk per SP chip
-after a warm cache (perf_cases' scaling: each chip does Galaxy 8x4's per-chip work). The layer is main's ttMLA built by
-perf_cases.build_sparse_perf_case. Main's sparse layer runs on the QuietBox only as 2x2 (its ring indexer score and
-full-mesh KVPE gather need both mesh dimensions > 1), so test_indexer_layer runs 2x2 only.
+Meshes by box (only the shapes that use every chip are collected): QuietBox as a 1x4 ring (SP=1, TP=4,
+FABRIC_2D_TORUS_X) and as 2x2 (SP=2, TP=2, Fabric2D); Galaxy as 8x4 (SP=8, TP=4, FABRIC_2D_TORUS_XY, production). A
+640-row chunk per SP chip after a warm cache (perf_cases' scaling: each chip does Galaxy 8x4's per-chip work). The layer
+is main's ttMLA built by perf_cases.build_sparse_perf_case. Main's full-mesh KVPE gather
+(ring_attention_all_gather_async) needs both mesh dimensions > 1, so test_indexer_layer runs 2x2 and 8x4 only.
 
 test_indexer_stem: TtIndexerBase._chain_stem (write_k + q stem + head weights, main's ops and program configs) and
 _fused_stem (indexer_fused) on the same layer and inputs. Checks q, weights and the written index-cache rows agree,
@@ -37,16 +38,22 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
     model_fabric_payload,
     torus_x_device_params,
+    torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.timing import time_untraced
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import WARM_CACHE_TOKENS, build_sparse_perf_case
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
-# (mesh, fabric profile): the QuietBox as a 1x4 ring, and as main's 2x2 sparse-MLA box (SP=2, TP=2). Chunk and cache
-# scale with SP as in perf_cases._scaled_box, so each chip does Galaxy 8x4's per-chip work.
-MESHES = {"1x4": ((1, 4), torus_x_device_params), "2x2": ((2, 2), fabric2d_device_params)}
+# (mesh, fabric profile): the QuietBox as a 1x4 ring and as main's 2x2 sparse-MLA box (SP=2, TP=2); Galaxy as the
+# production 8x4. Chunk and cache scale with SP as in perf_cases._scaled_box, so each chip does Galaxy 8x4's work.
+MESHES = {
+    "1x4": ((1, 4), torus_x_device_params),
+    "2x2": ((2, 2), fabric2d_device_params),
+    "8x4": ((8, 4), torus_xy_device_params),
+}
 OUT = Path(os.environ.get("INDEXER_BENCH_OUT", "generated/indexer_fused_bench"))
 EXPERIMENTS = int(os.environ.get("INDEXER_BENCH_EXPERIMENTS", "20"))
 ITERS = 5
@@ -69,6 +76,7 @@ def _params(meshes):
             id=f"{m}-{v}",
         )
         for m in meshes
+        if MESHES[m][0][0] * MESHES[m][0][1] == detect_num_devices()
         for v in ("kimi_k3_1", "glm_5_3")
     ]
 
@@ -202,7 +210,7 @@ def _stats(windows, busy):
 
 
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _params(("1x4", "2x2")), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params, variant", _params(("1x4", "2x2", "8x4")), indirect=True)
 def test_indexer_stem(mesh_device, device_params, variant, config_only):
     case = _case(mesh_device, device_params, variant, config_only)
     mla, idx = case.mla, case.mla._indexer
@@ -253,7 +261,7 @@ def test_indexer_stem(mesh_device, device_params, variant, config_only):
 
 
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _params(("2x2",)), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params, variant", _params(("2x2", "8x4")), indirect=True)
 def test_indexer_layer(mesh_device, device_params, variant, config_only):
     case = _case(mesh_device, device_params, variant, config_only)
     chunk, cache = _sizes(mesh_device)

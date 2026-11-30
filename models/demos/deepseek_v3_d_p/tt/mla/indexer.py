@@ -1097,6 +1097,13 @@ class TtIndexerBase:
         tpsp = self.tp_factor > 1
         sq_local = seq_len // self.tp_factor
         stem = self._fused_stem if self._use_fused_stem() else self._chain_stem
+        logged = self.__dict__.setdefault("_logged_stems", set())
+        if stem.__name__ not in logged:
+            logged.add(stem.__name__)
+            logger.info(
+                f"indexer stem: {stem.__name__} (layer slot {cache_layer_idx}, tp {self.tp_factor}, "
+                f"key_only {self.key_only}, DS_INDEXER_FUSED={os.environ.get('DS_INDEXER_FUSED')})"
+            )
         q_dev, weights = stem(
             hidden_states,
             qr,

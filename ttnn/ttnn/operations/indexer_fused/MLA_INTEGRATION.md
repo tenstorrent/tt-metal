@@ -42,16 +42,17 @@ moved into main's new `create_and_cache_mesh_workload`), `generic_op.hpp` / `gen
 
 ## Results (QuietBox 2, Blackhole, 2026-11-28)
 
-Main's sparse MLA layer runs on the QuietBox only as 2x2: `ring_indexer_score_dsa` and the full-mesh KVPE gather
-(`ring_attention_all_gather_async`) require both mesh dimensions > 1, so `test_sparse_mla.py`'s 1x4 cases fail on
-main with either stem. Layer tests therefore ran on 2x2 (SP=2, TP=2); the stem alone also ran on the 1x4 ring.
+Main's sparse MLA layer runs on the QuietBox only as 2x2: its full-mesh KVPE gather (`ring_attention_all_gather_async`,
+program factory line 755) requires both mesh dimensions > 1, so `test_sparse_mla.py`'s 1x4 cases abort there with
+either stem. Layer tests therefore ran on 2x2 (SP=2, TP=2); the stem alone also ran on the 1x4 ring
+(`test_indexer_stem`: the stem only, no scoring or attention). Galaxy 8x4 is untested: `GALAXY_TEST.md`.
 
 Layer accuracy, `test_sparse_mla.py`, all 15 2x2 cases, against the CPU reference (`--no-precompile`: the precompile
 warm pass writes CPU references from a no-dispatch run, and the graded pass then reads them back as PCC 0.0):
 
 | | chain | fused |
 |---|---|---|
-| passed | 15 / 15 | 15 / 15 |
+| passed | 15 / 15 | 15 / 15 (each logs `indexer stem: _fused_stem`) |
 | chunked index-cache PCC, GLM-5.3 / K3.1 | 0.999899 / 0.999922 | 0.999924 / 0.999934 |
 | layer output PCC | 0.99478 - 0.99931 | equal or higher in every case (+0.00000 - +0.00015) |
 | KVPE cache PCC | identical | identical |
@@ -84,3 +85,4 @@ Open items:
 - The op reports an out-of-range `layer_idx` as an `index_kv_cache` shape error (`validate()`).
 - DeepSeek-V3.2 wiring (fold `_rope_perm` into the weights).
 - Host time of the eager path (cache the descriptor per plan, patch runtime args only).
+- Galaxy 8x4 (production): not run. `GALAXY_TEST.md` lists the runs.
