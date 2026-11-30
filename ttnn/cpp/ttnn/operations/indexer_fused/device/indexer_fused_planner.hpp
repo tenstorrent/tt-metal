@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <vector>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 
