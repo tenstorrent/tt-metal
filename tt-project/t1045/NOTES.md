@@ -54,8 +54,8 @@ All times PST, 2026-11-30.
 - 05:25 `result:` note sent, receipt on o278 recorded. c1 6+3 Euler's refine forwards ran at 2.41 s each against
   1.77-1.90 s in the other 11 cells: its +6.8 s is the outlier, the others add 5.5-5.9 s. Cause not known: the host
   load was 59-75 for every clip of the job (60.8 for this one), so load alone does not explain it.
-- 05:36 correction note sent: 8+3 Euler's misses are c4 by spike height (-8.7%), c1 by both, alley by worst tenth (-6.0%).
-- 05:27 hand-off `done`, outcome shelved, no_push: nothing lands; no second device job and no further arms.
+- 05:27 correction note sent: 8+3 Euler's misses are c4 by spike height (-8.7%), c1 by both, alley by worst tenth (-6.0%).
+- 05:29 hand-off `done`, outcome shelved, no_push: nothing lands; no second device job and no further arms.
 
 ## Next steps
 None: the task is handed off `done` (run 3795). The table is REFINE.txt in
