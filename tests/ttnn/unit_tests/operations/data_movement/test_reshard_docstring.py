@@ -233,6 +233,31 @@ def test_reshard_docstring_blackhole_inputs(dtype, layout, input_placement, outp
         assert_exact(expected, read(output))
 
 
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_reshard_docstring_output_tensor_memory_config(layout, device):
+    """The ttnn.reshard docstring's output_tensor and Returns: with an output_tensor, the output has output_tensor's
+    memory configuration, here another than output_memory_config, and holds the input's values."""
+    torch.manual_seed(0)
+    input_tensor = ttnn.from_torch(
+        full_range_input(_SHAPE, ttnn.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=layout,
+        device=device,
+        memory_config=_sharded_memory_config(HEIGHT, ttnn.BufferType.L1, *_INPUT_SHARDS[HEIGHT]),
+    )
+    expected = ttnn.to_torch(input_tensor)
+    output_memory_config = _sharded_memory_config(WIDTH, ttnn.BufferType.L1, *_OUTPUT_SHARDS[WIDTH])
+    for memory_layout in (BLOCK, HEIGHT):
+        memory_config = _sharded_memory_config(memory_layout, ttnn.BufferType.L1, *_OUTPUT_SHARDS[memory_layout])
+        output_tensor = _differing_tensor(expected, torch.bfloat16, ttnn.bfloat16, layout, memory_config, device)
+
+        output = ttnn.reshard(input_tensor, output_memory_config, output_tensor=output_tensor)
+
+        assert output.buffer_address() == output_tensor.buffer_address(), memory_layout
+        assert output.memory_config() == memory_config, memory_layout
+        assert_exact(expected, ttnn.to_torch(output))
+
+
 @pytest.mark.parametrize(
     "dtype, input_buffer_type, output_buffer_type", _docstring_row_major_height_params(ttnn.reshard)
 )

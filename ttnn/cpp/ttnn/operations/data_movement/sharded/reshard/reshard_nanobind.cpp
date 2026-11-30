@@ -24,10 +24,10 @@ void bind_reshard(nb::module_& mod) {
         Args:
             input_tensor (ttnn.Tensor): the sharded input tensor, on device, see Memory Support. A TILE input must have 32x32 tiles.
             output_memory_config (ttnn.MemoryConfig): sharded memory configuration of the output, see Memory Support. Its shards must cover the input's shape: HEIGHT_SHARDED shards span the full width, WIDTH_SHARDED shards span the full height, and the grid has a core for each shard (for BLOCK_SHARDED with ROW_MAJOR orientation, one rectangle of cores with a row for each row of shards and a column for each column of shards). For a TILE tensor, the shard height and width must be multiples of 32. For a ROW_MAJOR WIDTH_SHARDED or BLOCK_SHARDED tensor, the input and output shard widths in bytes must be multiples of 16.
-            output_tensor (ttnn.Tensor, optional): Tensor to write the output into, on the input's device. It must have the input's shape, dtype and layout and `output_memory_config` as its memory configuration. Defaults to `None`.
+            output_tensor (ttnn.Tensor, optional): Tensor to write the output into, on the input's device. It must have the input's shape, dtype and layout, and a memory configuration that meets the requirements for `output_memory_config`. The output has that memory configuration. Defaults to `None`.
 
         Returns:
-            ttnn.Tensor: the resharded tensor, with the memory configuration `output_memory_config`.
+            ttnn.Tensor: the resharded tensor, with the memory configuration of `output_tensor` when one is given, otherwise `output_memory_config`.
 
         Note:
             Supported dtypes and layouts:
