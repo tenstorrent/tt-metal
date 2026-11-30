@@ -137,6 +137,16 @@ def cmd_clips(a):
                       "psnr_rgb_mean": round(float(pr.mean()), 2), "out": str(out)}))
 
 
+def cmd_crop(a):
+    """The 2x crop pair alone (left: --a FILE or --ref/--ref-name, right: the device clip of --dump/--tag) -> --out (mp4)."""
+    _, rr = load_clip(a.a if a.a else Path(a.ref) / f"{a.ref_name}.rgb.npy")
+    _, dr = load_clip(Path(a.dump) / f"{a.tag}.yuv.npy")
+    n = min(len(rr), len(dr))
+    crop = [int(x) for x in a.crop.split(",")]
+    encode(side(rr[:n], dr[:n], (a.left, "device dense (blx04)"), crop=crop, zoom=a.zoom), Path(a.out), 24, crf=14)
+    print(f"{a.out}: {n} frames, crop {crop}")
+
+
 def cmd_strip(a):
     crop = [int(x) for x in a.crop.split(",")]
     x, y, w, h = crop
@@ -161,7 +171,7 @@ def cmd_strip(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["clips", "strip"])
+    p.add_argument("cmd", choices=["clips", "strip", "crop"])
     p.add_argument("--ref")
     p.add_argument("--ref-name", default="ref")
     p.add_argument("--dump")
@@ -179,7 +189,7 @@ def main():
     p.add_argument("--firsts", help="strip: clip frame number of the first frame of a and of b, e.g. 119,0")
     p.add_argument("--out")
     a = p.parse_args()
-    {"clips": cmd_clips, "strip": cmd_strip}[a.cmd](a)
+    {"clips": cmd_clips, "strip": cmd_strip, "crop": cmd_crop}[a.cmd](a)
 
 
 if __name__ == "__main__":
