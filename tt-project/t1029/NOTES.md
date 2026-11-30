@@ -36,6 +36,38 @@ Running (all detached; they survive this run)
 - `dectest` (`state/runs/3732/dectest.log`): one VAE chunk (22 frames) on 8 threads to time the torch decode: over
   6.5 min a chunk beside the reference at 21:48 PST. The 10 s clip has 14 chunks, the 4 s clip 6.
 
+## State at 22:20 PST 11-29 (run 3743)
+
+Done since
+- blx04 job 545 (21:58-22:00 PST): the 10 s clip and its dump are whole (`dev10.*`). Both 4 s clips failed after
+  their denoise: `RuntimeError: release audio traces before eager warmup` (`vocoder_ltx.py:501`). My driver's fault:
+  it had captured the 10 s audio trace in the same process and then decoded the 4 s clip untraced. Fixed in
+  `drive_t1029.py` (305d3da28b5): it releases the audio trace before the 4 s clips and keeps the latents
+  (`<tag>.err.pt`) when a stage after the denoise fails.
+- blx04 job 548 (chain `chain1029b`, state `chain1029dumpb.*`; 22:06-22:08 PST): `dev4a` and `dev4b` whole.
+- Inputs compared (`/home/smarton/fasth3/data/t1029/tf4/early_in.json`, sent as `result:` note 22:10 PST): starting
+  noise bit-equal (video and audio), sigmas equal, token layout and position ids equal, text encoder PCC 0.99997
+  against the fp32 torch encoder (per token: min 0.9961, mean 0.99987) -> text encoder matches. `dev4b` is
+  bit-identical to `dev4a` after every forward (the device run is deterministic).
+- The 4 s device clip shows the same alley with the seated person, the camera moving toward them; head at about
+  x 730-810, y 420-460 (my look at `look/dev4a_sheet.png`, AI). Face box to try at 4 s: 690,380,180,150.
+
+Running (detached jobs of run 3743 unless said; logs and rc in `state/runs/3743/`)
+- `tf1029` (`tf1029.sh 4 dev4a`): the cheaper exact reference of the 21:50 PST update. Waits for `ref4/fwd1.pt`
+  (about 22:57 PST), writes `tf4/early_f1.json` and `tf4/fwd1.line` and sends the forward-1 `result:` note; then
+  pauses the free-running reference (SIGSTOP of its python, pid in `tf4/paused.pid` while paused; a trap continues
+  it), runs the reference's forward 4 alone from the device's own state after forward 3 with the device's
+  embeddings (`tf4/tf4.pt`, about 76 min), judges it (`tf4/tf4.json`, `result:` note), decodes it with the torch VAE
+  (`tf4/ref.rgb.npy`), continues the reference, makes the clips beside the device's (`tf4/deliver/`), writes
+  `tf4/ready`; then follows the reference's forwards 2-4 with a note each (`tf4/fwd<i>.line`). Notes it sent are in
+  `tf4/notes.sent` (rc 0 = accepted).
+  If `tf4/paused.pid` exists and no `tf1029.sh` runs, the reference is still stopped: `kill -CONT $(cat tf4/paused.pid)`.
+  While it is paused the daemon may raise an under-use alarm for `ref1029`: it is paused on purpose.
+- `shim1029` (`shim1029.sh`): shimmer.py on the forward-4 clip and the device's 4 s clip after `tf4/ready`
+  (`tf4/shimmer.jsonl`), and on the free-running reference's clip after `parity4.ready` (`deliver4/shimmer.jsonl`).
+- `ref1029` and `post1029b` of run 3732, as above. With the pause the reference's forwards 2, 3, 4 come about 01:50,
+  03:05, 04:20 PST 11-30 and its clip about 04:45 PST; the 8-forward run after that (about 13:30 PST).
+
 ## Match thresholds (written 21:59 PST 11-29, before any device-against-reference comparison; never rewritten after)
 
 Per forward, video and audio apart, device against the fp32 torch reference. Measured on the forward's velocity
@@ -66,6 +98,12 @@ Other stages
   no: a stage departs, or the device clip shows noise, shimmer or a garbled face the reference does not.
 
 ## Next steps
+0. (run 3743) When `tf4/tf4.json` and `tf4/ready` exist: check `tf4/notes.sent` (forward 1 and forward 4 notes went
+   out; send them if rc was not 0), judge forward 4 by the thresholds, look at `tf4/deliver/` (the reference's
+   forward 4 from the device's input, beside the device's clip) and at face crops of both (`deliver1029.py strip`),
+   compare with `dec4/dev4a_torch.rgb.npy` (same VAE on both sides: forward 4 alone) and `tf4/shimmer.jsonl`.
+   A forward that departs clearly by the thresholds: PARITY.txt at once. Else PARITY.txt after the free-running
+   forwards 2-4 and the decode (step 3).
 1. When `dec10/split1b.ready` exists: read `early.json`, `dec10/frames_*.json`, `dec10/ffprobe.txt`, look at
    `dec10/strip_140_160.png` (my own look, AI). Send `ttp note "result: 1b ..."`: garbled in the torch decode of the
    device latents too -> before the VAE; clean -> device VAE or export. Also the text-encoder PCC, the noise check
