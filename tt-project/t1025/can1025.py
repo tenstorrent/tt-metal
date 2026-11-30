@@ -47,6 +47,7 @@ DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 # pair name -> (x0, y0) where the default window (672, 192) misses the can; filled from the overview, both arms alike
 WIN: dict[str, tuple[int, int]] = {
     "t2va-mystic-t2v-10s-8_s4261": (672, 96),  # the can's rim is above y 192 at frame 235 in both arms
+    "t2va-mystic-t2v-10s-4_s4261": (672, 96),  # the same seed at 4 steps: the rim is above y 192 at frames 150 and 235 in both arms
 }
 SKIP: set[str] = set()  # pairs whose clips show no can, or whose can fits no one window in both arms
 
