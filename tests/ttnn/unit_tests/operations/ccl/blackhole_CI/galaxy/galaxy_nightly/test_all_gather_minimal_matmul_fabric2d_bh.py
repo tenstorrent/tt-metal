@@ -290,9 +290,10 @@ def _run_gather_in1(
     subblock_h,
     subblock_w,
     transpose_b,
+    **op_arguments,
 ):
     """in0 [rows, K], whole on every device, times in1 [K, n] gathered along K (gather_in1). in1 is held as it is,
-    [K / ring, n], or with transpose_b as its transpose, [n, K / ring]."""
+    [K / ring, n], or with transpose_b as its transpose, [n, K / ring]. Returns how many programs the calls added."""
     full_grid = mesh_device.compute_with_storage_grid_size()
     grid = ttnn.CoreCoord(full_grid.x - 1, full_grid.y)
     matmul_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
@@ -342,7 +343,9 @@ def _run_gather_in1(
         gather_in1=True,
         transpose_b=transpose_b,
     )
+    arguments.update(op_arguments)
     # Back to back, no synchronisation in between.
+    programs_before = mesh_device.num_program_cache_entries()
     outputs = [ttnn.experimental.all_gather_minimal_matmul_async(input_tensor=x, **arguments)[0] for x in tt_inputs]
     ttnn.synchronize_device(mesh_device)
 
@@ -353,6 +356,7 @@ def _run_gather_in1(
             assert actual.shape == expected.shape, (call, index, actual.shape, expected.shape)
             passed, pcc = comp_pcc(expected, actual, 0.9999)
             assert passed, f"call {call}, device {index}: {pcc}"
+    return mesh_device.num_program_cache_entries() - programs_before
 
 
 # gather_in1 runs the transposed product: the op's M is in1's N, over the 10 rows of the 11 x 10 matmul grid, and its N
@@ -377,4 +381,35 @@ _GATHER_IN1 = dict(
 )
 @pytest.mark.parametrize("transpose_b", [False, True], ids=["in1", "in1_transposed"])
 def test_all_gather_minimal_matmul_fabric2d_gather_in1(mesh_device, case, transpose_b):
-    _run_gather_in1(mesh_device, **case, transpose_b=transpose_b)
+    # One program: the second and third calls, on other activations, take it from the cache.
+    assert _run_gather_in1(mesh_device, **case, transpose_b=transpose_b) == 1
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+@pytest.mark.parametrize(
+    "case, transpose_b",
+    [
+        # Two M blocks of 1 tile row and two N blocks of 4 tile columns per core.
+        pytest.param(dict(_GATHER_IN1, M_block=1, N_block=4, subblock_h=1, subblock_w=4), False, id="in1-two_blocks"),
+        # 3 tile rows of in1's N per core: M blocks of 2 rows and of 1, each in two N blocks.
+        pytest.param(dict(_GATHER_IN1, n=10 * 3 * 32, N_block=4), True, id="in1_transposed-short_last_m_block"),
+    ],
+)
+def test_all_gather_minimal_matmul_fabric2d_gather_in1_blocks(mesh_device, case, transpose_b):
+    assert _run_gather_in1(mesh_device, **case, transpose_b=transpose_b) == 1
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+def test_all_gather_minimal_matmul_fabric2d_gather_in1_rejections(mesh_device, expect_error):
+    case = dict(_GATHER_IN1, rows=11 * 32, K=1024)
+    with expect_error(RuntimeError, "transpose_b needs gather_in1"):
+        _run_gather_in1(mesh_device, **case, transpose_b=True, gather_in1=False)
+    for unsupported in (dict(use_mcast=True), dict(chunks=2)):
+        with expect_error(RuntimeError, "gather_in1 does not support"):
+            _run_gather_in1(mesh_device, **case, transpose_b=False, **unsupported)
+    with expect_error(RuntimeError, "gather_in1 requires subblock_h"):
+        _run_gather_in1(mesh_device, **dict(case, subblock_h=2, subblock_w=4), transpose_b=False)

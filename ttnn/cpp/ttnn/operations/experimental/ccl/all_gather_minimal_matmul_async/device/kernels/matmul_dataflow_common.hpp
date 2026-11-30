@@ -450,7 +450,7 @@ FORCE_INLINE uint32_t tile_page(const TensorShape2D& shape, uint32_t d0, uint32_
 #endif
 }
 
-// Page of the program's tile (d0, k) of this device's own stripe. With GATHER_IN1 and no TRANSPOSE_B the stripe is in1
+// Page of the program's tile (d0, k) of this device's own shard. With GATHER_IN1 and no TRANSPOSE_B the shard is in1
 // as stored, [K / n, N]: tile (k, d0) of it.
 FORCE_INLINE uint32_t in0_stripe_page(const TensorShape2D& shape, uint32_t d0, uint32_t k, uint32_t stripe_Wt) {
 #if defined(GATHER_IN1) && !defined(TRANSPOSE_B)

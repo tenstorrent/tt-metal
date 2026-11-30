@@ -65,11 +65,11 @@ struct AllGatherMinimalMatmulAsyncParams {
     // relay. Independent of the fabric config.
     bool use_mcast = false;
 
-    // Gather in1 instead of in0. The caller passes the whole in0, [M, K], and a stripe of in1, [K / ring_size, N], and
+    // Gather in1 instead of in0. The caller passes the whole in0, [M, K], and a shard of in1, [K / ring_size, N], and
     // gets in0 @ gathered(in1), [M, N]. Inside the op the two tensors trade places: input_tensor, the one the op
-    // gathers, holds the in1 stripe and weight_tensor holds in0.
+    // gathers, holds the in1 shard and weight_tensor holds in0.
     bool gather_in1 = false;
-    // With gather_in1: the caller's stripe is in1's transpose, [N, K / ring_size].
+    // With gather_in1: the caller's shard is in1's transpose, [N, K / ring_size].
     bool transpose_b = false;
 
     AllGatherMinimalMatmulAsyncParams(
@@ -198,12 +198,9 @@ inline bool resolve_transpose_core_grid(
         params, M, N, tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device)));
 }
 
-// The M, N and K per device the program runs with, read from the tensors in its two slots:
-//
-//                              input_tensor (gathered)      weight_tensor (local)    M      N      K per device
-//   default                    in0 stripe [rows, K / n]     in1 [K, N]               rows   N      K / n
-//   gather_in1                 in1 stripe [K / n, N]        in0 [rows, K]            N      rows   K / n
-//   gather_in1 + transpose_b   in1 stripe [N, K / n]        in0 [rows, K]            N      rows   K / n
+// The M, N and K per device the program runs with. With gather_in1 the two tensors are swapped: the gathered one is
+// in1's shard, [K / n, N], or [N, K / n] with transpose_b, and the local one is in0, [M, K]. The program then runs
+// with M and N exchanged: its M is in1's N and its N is in0's M.
 inline bool agmm_stripes_are_rows(const AllGatherMinimalMatmulAsyncParams& params) {
     return params.gather_in1 && !params.transpose_b;
 }

@@ -275,9 +275,14 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
             !has_bias && !attributes.fused_ternary_scalar.has_value() &&
                 !tensor_args.fused_ternary_input_a.has_value() && !tensor_args.fused_ternary_input_b.has_value() &&
                 !attributes.fuse_swiglu && !attributes.fused_activation.has_value() && attributes.chunks == 1 &&
-                attributes.chunk_sizes.empty() && !attributes.fsdp_cluster_axis.has_value() && !attributes.use_mcast,
+                attributes.chunk_sizes.empty() && !attributes.fsdp_cluster_axis.has_value() && !attributes.use_mcast &&
+                !resolve_transpose_core_grid(
+                    attributes,
+                    agmm_m(attributes, act_tensor),
+                    agmm_n(attributes, weight_tensor),
+                    *act_tensor.device()),
             "all_gather_minimal_matmul_async gather_in1 does not support a bias, addcmul, SwiGLU, an activation, "
-            "chunks, FSDP fusion or use_mcast");
+            "chunks, FSDP fusion, use_mcast or the transposed core grid.");
     }
 
     if (attributes.fuse_swiglu) {
@@ -645,24 +650,31 @@ std::vector<tt::tt_metal::TensorTopology> AllGatherMinimalMatmulAsyncOp::compute
                          .value_or(tensor_args.weight_tensor.tensor_topology())
                    : tensor_args.weight_tensor.tensor_topology();
 
-    // With in1 held as its transpose, its rows are the result's last dim: its label goes to the result with the last
-    // two dims swapped.
-    std::optional<TensorTopology> transposed_label;
-    if (attributes.transpose_b) {
-        const auto rank = static_cast<int32_t>(tensor_args.input_tensor.logical_shape().rank());
-        auto placements = activation_topology.placements();
-        for (auto& placement : placements) {
-            auto* shard = std::get_if<tt::tt_metal::distributed::MeshMapperConfig::Shard>(&placement);
-            if (shard != nullptr && shard->dim >= rank - 2) {
-                shard->dim = 2 * rank - 3 - shard->dim;
+    // With gather_in1 the gathered operand is in1. A Shard of its N (its rows when it is held as its transpose) is a
+    // Shard of the result's last dim, numbered in the result's rank, and of the rows of the gather buffer, [N, K].
+    std::optional<TensorTopology> in1_in_result;
+    std::optional<TensorTopology> in1_in_buffer;
+    if (attributes.gather_in1) {
+        const auto in1_rank = static_cast<uint32_t>(tensor_args.input_tensor.logical_shape().rank());
+        const uint32_t in1_n_dim = in1_rank - (attributes.transpose_b ? 2 : 1);
+        const auto with_n_at = [&](int dim) {
+            auto placements = activation_topology.placements();
+            for (auto& placement : placements) {
+                auto* shard = std::get_if<tt::tt_metal::distributed::MeshMapperConfig::Shard>(&placement);
+                if (shard != nullptr &&
+                    ttnn::operations::ccl::common::normalize_tensor_dim(shard->dim, in1_rank) == in1_n_dim) {
+                    shard->dim = dim;
+                }
             }
-        }
-        transposed_label.emplace(
-            activation_topology.distribution_shape(), std::move(placements), activation_topology.mesh_coords());
+            return TensorTopology(
+                activation_topology.distribution_shape(), std::move(placements), activation_topology.mesh_coords());
+        };
+        in1_in_result = with_n_at(static_cast<int>(tensor_args.weight_tensor.logical_shape().rank()) - 1);
+        in1_in_buffer = with_n_at(static_cast<int>(in1_rank) - 2);
     }
 
     std::vector<std::reference_wrapper<const TensorTopology>> operands{
-        std::cref(transposed_label ? *transposed_label : activation_topology), std::cref(weight_topology)};
+        std::cref(in1_in_result ? *in1_in_result : activation_topology), std::cref(weight_topology)};
     if (tensor_args.bias_tensor.has_value()) {
         operands.emplace_back(tensor_args.bias_tensor->tensor_topology());
     }
@@ -677,11 +689,12 @@ std::vector<tt::tt_metal::TensorTopology> AllGatherMinimalMatmulAsyncOp::compute
                                                              : attributes.chunk_sizes.size();
     std::vector<TensorTopology> topologies;
     topologies.reserve(1 + (fsdp_fused ? 1 : 0) + num_chunks);
-    topologies.push_back(activation_topology);
+    topologies.push_back(in1_in_buffer ? *in1_in_buffer : activation_topology);
     if (fsdp_fused) {
         topologies.push_back(weight_topology);
     }
-    topologies.insert(topologies.end(), num_chunks, matmul_topology);
+    // gather_in1 has one output (compute_output_specs), validation then rejects chunks with its own message.
+    topologies.insert(topologies.end(), attributes.gather_in1 ? 1 : num_chunks, matmul_topology);
     return topologies;
 }
 

@@ -362,7 +362,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     uint32_t M = ttnn::operations::common::folded_rows(input_tensor);
     uint32_t N = in1_tensor_shape[-1];
     if (gather_in1) {
-        // The slots hold in1 and in0 (table at agmm_m): M is in1's N and N is in0's rows.
+        // The slots hold in1 and in0 (see agmm_m): M is in1's N and N is in0's rows.
         M = input_tensor.padded_shape()[transpose_b ? -2 : -1];
         N = ttnn::operations::common::folded_rows(weight_tensor);
     }

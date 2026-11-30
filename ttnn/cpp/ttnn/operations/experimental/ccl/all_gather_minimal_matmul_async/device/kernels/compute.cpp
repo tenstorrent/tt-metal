@@ -352,7 +352,7 @@ void add_bias_and_addcmul_block(
 
 #ifdef GATHER_IN1
 // The gathered tiles (in0_cb) are the right-hand operand of the tile multiply, which needs them as [K, N] tiles. With
-// TRANSPOSE_B the stripe is [N, K / n] and the unpacker transposes them; otherwise they are [K, N] tiles already.
+// TRANSPOSE_B the shard is [N, K / n] and the unpacker transposes them; otherwise they are [K, N] tiles already.
 #ifdef TRANSPOSE_B
 constexpr bool transpose_gathered = true;
 #else
@@ -454,10 +454,12 @@ void matmul_blocks_k(
                 }
             } else {
                 uint32_t dst = 0;
+#ifdef GATHER_IN1  // DST holds subblock_w rows of subblock_h tiles
+                for (uint32_t w = 0; w < subblock_w; w++) {
+                    for (uint32_t h = 0; h < subblock_h; h++) {
+#else
                 for (uint32_t h = 0; h < subblock_h; h++) {
                     for (uint32_t w = 0; w < subblock_w; w++) {
-#ifdef GATHER_IN1
-                        dst = w * subblock_h + h;  // DST holds subblock_w rows of subblock_h tiles
 #endif
                         pack_tile<true>(
                             dst++, partials_cb.get_cb_id(), (M_start + h) * full_N_block_tiles + N_start + w);
@@ -565,8 +567,9 @@ void kernel_main() {
             current_subblock_w = std::min(current_N_block_tiles, subblock_w);
 
 #ifdef GATHER_IN1
-            // The multiply takes subblock_h >= subblock_w or subblock_h == 1 (see the column stride). A short last M
-            // block that is neither goes one tile row at a time.
+            // The multiply takes subblock_h >= subblock_w or subblock_h == 1 (see the column stride). An output block
+            // of a short last M block that is neither goes one tile row at a time.
+            current_subblock_h = std::min(current_M_block_tiles, subblock_h);
             if (current_subblock_h < current_subblock_w) {
                 current_subblock_h = 1;
             }
