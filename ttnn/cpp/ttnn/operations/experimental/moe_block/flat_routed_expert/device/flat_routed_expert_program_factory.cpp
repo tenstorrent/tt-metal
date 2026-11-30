@@ -121,7 +121,8 @@ std::vector<std::pair<std::string, uint32_t>> flat_schedule_options(
         {"gate_up_ring_regions", p.gate_up_weight_ring_blocks / p.gate_up_k_blocks},
         {"pin_chunk_sub_blocks", cfg.pin},
         {"pin_min_ratio", cfg.pin ? cfg.layout.pin_min_ratio : 0u},
-        {"pin_cold_sub_blocks", cfg.layout.pin_cold_sub_blocks}};
+        {"pin_cold_sub_blocks", cfg.layout.pin_cold_sub_blocks},
+        {"pin_hot_experts", cfg.layout.pin_hot_experts}};
 }
 
 FlatProgramHandles add_flat_routed_expert_program(

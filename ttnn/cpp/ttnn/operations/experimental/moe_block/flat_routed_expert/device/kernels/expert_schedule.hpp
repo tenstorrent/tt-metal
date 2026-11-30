@@ -212,6 +212,7 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
         }
         kColdSubBlocks = few * 4 >= schedule.entries ? 1 : 2;
     }
+    constexpr uint32_t kNone = 0xFFFF;
     uint32_t hot = 0;
     for (uint32_t entry = 1; entry < schedule.entries; ++entry) {
         hot = schedule.sub_blocks[entry] > schedule.sub_blocks[hot] ? entry : hot;
@@ -226,6 +227,27 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
             return;
         }
     }
+    // A second hot expert (pin_hot_experts 2): the next largest, if it is not cold and is itself pin_min_ratio times
+    // the mean of the rest. It is sliced after the first one - its load lands in the ring region the last cold load of
+    // the first phase frees (see assign_ring_regions), no extra ring space.
+    uint32_t hot2 = kNone;
+    if constexpr (flat_options::pin_hot_experts >= 2) {
+        uint32_t best = kNone;
+        for (uint32_t entry = 0; entry < schedule.entries; ++entry) {
+            if (entry != hot && (best == kNone || schedule.sub_blocks[entry] > schedule.sub_blocks[best])) {
+                best = entry;
+            }
+        }
+        if (best != kNone && schedule.sub_blocks[best] > kColdSubBlocks && schedule.entries >= 3) {
+            uint32_t rest = 0;
+            for (uint32_t entry = 0; entry < schedule.entries; ++entry) {
+                rest += (entry == hot || entry == best) ? 0 : schedule.sub_blocks[entry];
+            }
+            if (schedule.sub_blocks[best] * (schedule.entries - 2) >= flat_options::pin_min_ratio * rest) {
+                hot2 = best;
+            }
+        }
+    }
     // the other experts in their new order: the cold ones first (they go between the hot chunks), then the larger ones
     uint8_t others[flat_options::max_experts];
     uint32_t cold = 0, other_count = 0;
@@ -237,8 +259,30 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
             }
         }
     }
+    // the cold experts shared between the hot ones in proportion to their sub-blocks (each at least one)
+    uint32_t cold1 = cold, chunks2 = 0;
+    const uint32_t hot2_sub_blocks = hot2 == kNone ? 0 : schedule.sub_blocks[hot2];
+    if (hot2 != kNone) {
+        cold1 = (cold * hot_sub_blocks + (hot_sub_blocks + hot2_sub_blocks) / 2) / (hot_sub_blocks + hot2_sub_blocks);
+        cold1 = cold1 < 1 ? 1 : (cold1 + 1 > cold ? cold - 1 : cold1);
+        chunks2 = hot2_sub_blocks / chunk_sub_blocks;
+        chunks2 = chunks2 < (cold - cold1) + 1 ? chunks2 : (cold - cold1) + 1;
+        if (cold < 2 || chunks2 < 2) {  // nothing to hide the second hot expert's slices behind: it stays a plain
+            hot2 = kNone;               // 'larger' expert, after the first one's chunks
+            cold1 = cold;
+        } else {  // sliced: out of the plain others
+            uint32_t at = 0;
+            while (others[at] != hot2) {
+                ++at;
+            }
+            for (; at + 1 < other_count; ++at) {
+                others[at] = others[at + 1];
+            }
+            --other_count;
+        }
+    }
     uint32_t chunks = hot_sub_blocks / chunk_sub_blocks;
-    chunks = chunks < cold + 1 ? chunks : cold + 1;  // one chunk per cold expert, and one more
+    chunks = chunks < cold1 + 1 ? chunks : cold1 + 1;  // one chunk per cold expert (of this phase), and one more
     if (chunks < 2) {
         return;
     }
@@ -256,7 +300,7 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
         plain.expert[entry] = schedule.expert[entry];
     }
     constexpr uint32_t rows_per_sub_block = flat_options::rows_per_sub_block;
-    uint32_t placed = 0, hot_done = 0, next_other = 0;
+    uint32_t placed = 0, next_other = 0, next_load = 0;
     auto put =
         [&](uint32_t source, uint32_t first_row, uint32_t tokens, uint32_t sub_blocks, uint32_t load, bool last_use) {
             schedule.expert[placed] = plain.expert[source];
@@ -267,30 +311,44 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
             schedule.last_use[placed] = last_use;
             ++placed;
         };
-    // the hot expert is load 0; other expert i (in the new order) is load 1 + i
-    auto put_other = [&](uint32_t i) {
-        const uint32_t source = others[i];
-        put(source, plain.first_row[source], plain.tokens[source], plain.sub_blocks[source], 1 + i, true);
+    // loads are numbered in the order of their first use (the ring is filled in load order): a hot expert's load is
+    // taken when its first chunk goes in, an other expert's when it does
+    auto put_other = [&]() {
+        const uint32_t source = others[next_other++];
+        schedule.load_expert[next_load] = plain.expert[source];
+        put(source, plain.first_row[source], plain.tokens[source], plain.sub_blocks[source], next_load++, true);
     };
-    for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
-        const uint32_t sub_blocks = hot_sub_blocks / chunks + (chunk < hot_sub_blocks % chunks ? 1 : 0);
-        const uint32_t tokens_left = plain.tokens[hot] - hot_done * rows_per_sub_block;
-        const uint32_t tokens =
-            tokens_left < sub_blocks * rows_per_sub_block ? tokens_left : sub_blocks * rows_per_sub_block;
-        put(hot, plain.first_row[hot] + hot_done * rows_per_sub_block, tokens, sub_blocks, 0, chunk + 1 == chunks);
-        hot_done += sub_blocks;
-        if (next_other < other_count) {
-            put_other(next_other++);
+    // one hot expert in `n_chunks` chunks, a cold expert after each of the first `cold_slots` of them
+    auto slice = [&](uint32_t hot_entry, uint32_t n_chunks, uint32_t cold_slots) {
+        const uint32_t load = next_load++;
+        schedule.load_expert[load] = plain.expert[hot_entry];
+        const uint32_t total = plain.sub_blocks[hot_entry];
+        uint32_t done = 0;
+        for (uint32_t chunk = 0; chunk < n_chunks; ++chunk) {
+            const uint32_t sub_blocks = total / n_chunks + (chunk < total % n_chunks ? 1 : 0);
+            const uint32_t tokens_left = plain.tokens[hot_entry] - done * rows_per_sub_block;
+            const uint32_t tokens =
+                tokens_left < sub_blocks * rows_per_sub_block ? tokens_left : sub_blocks * rows_per_sub_block;
+            put(hot_entry,
+                plain.first_row[hot_entry] + done * rows_per_sub_block,
+                tokens,
+                sub_blocks,
+                load,
+                chunk + 1 == n_chunks);
+            done += sub_blocks;
+            if (chunk < cold_slots && next_other < other_count) {
+                put_other();
+            }
         }
+    };
+    slice(hot, chunks, cold1);
+    if (hot2 != kNone) {
+        slice(hot2, chunks2, cold - cold1);
     }
     while (next_other < other_count) {
-        put_other(next_other++);
+        put_other();
     }
     schedule.entries = placed;
-    schedule.load_expert[0] = plain.expert[hot];
-    for (uint32_t i = 0; i < other_count; ++i) {
-        schedule.load_expert[1 + i] = plain.expert[others[i]];
-    }
     if (!assign_ring_regions(schedule)) {  // back to the plain order
         schedule.entries = plain.entries;
         for (uint32_t entry = 0; entry < plain.entries; ++entry) {

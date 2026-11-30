@@ -456,3 +456,47 @@ would be the entries and the cold experts to share, and the region-assignment ru
 for two pinned loads in sequence; (4) the 'pin off' measurement also changed the down ring (1.5 experts, no per-load reads);
 the other half of that confound - the slicing - is the dominant part by the family pattern (hot-expert routings lose most)
 but the split was not measured.
+
+## 2026-11-30 - slicing a second hot expert (`pin_hot_experts = 2`)
+
+Why (user): there is no need for extra ring space - the second hot expert can be sliced later in time, after the first one,
+if there are enough entries and cold experts. Right: `assign_ring_regions` already supports it. Loads are numbered in order of
+first use; load l lands in the region of the (l - R)-th load to RETIRE, so the second hot expert's load takes the region the
+last cold load of the first phase frees - before the first hot expert's last chunk finishes (its weights prefetch behind that
+chunk) - and the cycling region then becomes the one the first hot expert frees. At any time: one pinned load + one cycling load.
+The down ring follows the same load order (`down_weights_per_load` is on whenever pin is on).
+
+Implementation (`expert_schedule.hpp::pin_hot_expert`, option `pin_hot_experts`, default 1 = unchanged): hot = the largest;
+hot2 = the next largest if it is not cold and is itself >= pin_min_ratio x the mean of the rest; the cold experts are split
+between the two in proportion to their sub-blocks (each gets at least one); each hot expert is cut into at most
+(its cold experts + 1) chunks, one cold expert after each; the larger experts follow. A second hot expert with fewer than 2
+cold experts to share, or fewer than 2 chunks, stays a plain 'larger' expert. Loads in first-use order; falls back to the plain
+order if the regions cannot be assigned, as before.
+`pin_schedule_model.py` is a host model of the schedule logic (pin_hot_expert + assign_ring_regions): over the 364 sweep routings
+the second hot expert is sliced in 27 of 63 zipf, 30 of 126 hot-k, 12 of 42 dirichlet, 3 of 63 lognormal routings; over 20000
+random routings (4-64 experts, 64 / 128-row sub-blocks, random ratios / cold / chunk) 6486 sliced two hot experts and NONE
+fell back on the region check.
+
+Correctness: accuracy + determinism, watcher + asserts, with ratio 4 / auto cold / 2 hot, on 4 stages x 3 routings (two hot
+experts at 50% of the tokens, at 30%, zipf 1.2; the model says 'sliced 2' for five of them: glm53 4x4 two-hot-50, glm53_flash
+two-hot-50 and zipf, k3 8x4 two-hot-50 and zipf): 24/24, worst-expert PCC 0.998 (as the plain order). Default settings
+(`pin_hot_experts` 1): 62/62 and the default timings unchanged (471.7 / 1061.5 / 1188.6 / zipf 4x4 1259.4 us).
+
+Perf (`pin_sweep2.py`, config 'ratio:chunk:cold:hot', the same 364 cases, one run), vs the default 8:1:2:
+| setting | mean | worst | best | cases > +1% | > +3% | < -1% |
+|---|---|---|---|---|---|---|
+| auto cold, 1 hot (4:1:0:1) | -1.33% | +3.0% | -13.3% | 13 | 1 | 101 |
+| auto cold, 2 hot (4:1:0:2) | -1.86% | +1.3% | -17.1% | 3 | 0 | 107 |
+| cold 2, 2 hot (4:1:2:2) | -1.20% | +3.0% | -15.3% | 12 | 0 | 83 |
+2 hot vs 1 hot (both auto): mean -0.55%, worst +1.3%, 61 cases better than -1%.
+By family, 2 hot vs default (1 hot vs default): zipf -4.05% (-3.37%), dirichlet -3.43% (-2.60%), hotk -1.72% (-0.90%), lognormal
+-0.99% (-0.86%), uniform / sparse / bimodal ~0. hotk detail, 2 hot vs default (1 hot): (1, 0.3) -3.04% (-3.20%), (1, 0.5)
+-1.87% (-1.95%), (2, 0.3) -0.15% (+0.05%), (2, 0.5) -5.69% (-1.52%), (3, 0.3) +0.11% (+0.13%), (3, 0.5) +0.31% (+1.10%).
+By stage, 2 hot vs default (1 hot): glm53 4x4-10240 -3.55% (-2.77%), glm53_flash -3.31% (-2.44%), glm53 8x4-10240 -1.68%
+(-1.68%), k3 8x4 -1.84% (-0.94%), k27 -1.55% (-0.75%), glm53 8x4-5120 -0.56% (-0.58%), k3 4x4-2560 -0.52% (-0.13%).
+The case it was for - two hot experts holding half the tokens - goes from -1.5% to -5.7% (best single case -7.7% vs the 1-hot
+slicing), and nothing with one hot expert moves (+0.1..+0.2%, noise). Worst case vs 1 hot: +1.3% (glm53 8x4-10240, one hot
+expert at 50%).
+Defaults unchanged. Opt in: `layout=dict(pin_min_ratio=4, pin_cold_sub_blocks=0, pin_hot_experts=2)`; Galaxy / the combine path
+first (pinning also runs there). Not done: three hot experts (hotk (3, 0.5) is +0.3% vs default with two sliced, where the third
+runs plain); the entries budget (`kMaxEntries`) was not stressed beyond the random model, which stays under 2 x experts.

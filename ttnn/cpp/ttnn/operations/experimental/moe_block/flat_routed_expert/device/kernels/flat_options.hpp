@@ -31,6 +31,8 @@ constexpr uint32_t pin_chunk_sub_blocks = get_named_compile_time_arg_val("pin_ch
 constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio");
 // an expert of at most this many sub-blocks is weight-bound (worth hiding under a hot chunk)
 constexpr uint32_t pin_cold_sub_blocks = get_named_compile_time_arg_val("pin_cold_sub_blocks");
+// hot experts that may be sliced, 1 or 2
+constexpr uint32_t pin_hot_experts = get_named_compile_time_arg_val("pin_hot_experts");
 // with pinning, the down weights are read once per gate/up load into that load's ring region (as the gate/up weights)
 // instead of once per schedule entry
 constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weights_per_load") != 0;

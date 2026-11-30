@@ -223,6 +223,7 @@ FLAT_LAYOUT_FIELDS = (
     "preload_only",
     "pin_min_ratio",
     "pin_cold_sub_blocks",
+    "pin_hot_experts",
 )
 
 

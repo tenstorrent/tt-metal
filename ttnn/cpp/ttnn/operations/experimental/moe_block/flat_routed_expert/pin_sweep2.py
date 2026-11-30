@@ -1,7 +1,7 @@
 """Pinning sweep over many routing distributions on one chip (copy under tests/.../flat_routed_expert/ to run).
 Per model stage: weights "uninitialized", zero-filled x (timing only), routings from several families with the SAME token
 total as the uniform routing (zipf, lognormal, dirichlet, hotk = k hot experts taking a share, sparse = empty experts,
-bimodal) x seeds, and uniform; per config 'ratio:chunk:cold' the op device time, switched through the op's layout
+bimodal) x seeds, and uniform; per config 'ratio:chunk:cold[:hot]' (hot = pin_hot_experts, default 1) the op device time, switched through the op's layout
 (FlatLayoutOptions pin_min_ratio / pin_cold_sub_blocks; pin = chunk). Output: 'PINSW2 model stage chunk dist/seed cfg: us'.
 Env: PIN_CONFIGS, PIN_STAGES (model:stage:chunk,...), PIN_SEEDS."""
 import os
@@ -14,7 +14,10 @@ from tests.ttnn.unit_tests.operations.experimental.moe_block.flat_routed_expert 
 )
 from op_checks import PERF_RUNS, median_us, op_device_times
 
-CONFIGS = [tuple(int(v) for v in c.split(":")) for c in os.environ.get("PIN_CONFIGS", "8:1:2,4:1:1").split(",")]
+CONFIGS = [
+    tuple(int(v) for v in c.split(":")) + (1,) * (4 - len(c.split(":")))
+    for c in os.environ.get("PIN_CONFIGS", "8:1:2,4:1:1").split(",")
+]
 STAGES = [
     tuple(s.split(":"))
     for s in os.environ.get(
@@ -99,8 +102,10 @@ def test_pin_sweep2(device, model, stage, chunk):
             T._rm(c_, ttnn.uint32, device),
             T._rm(r_, ttnn.uint32, device),
         )
-    for ratio, pin, cold in CONFIGS:
-        op.layout = T.weights_py.flat_layout(base_layout, pin_min_ratio=ratio, pin_cold_sub_blocks=cold)
+    for ratio, pin, cold, hot in CONFIGS:
+        op.layout = T.weights_py.flat_layout(
+            base_layout, pin_min_ratio=ratio, pin_cold_sub_blocks=cold, pin_hot_experts=hot
+        )
         op.pin = pin
         for name, seed, _ in routings:
             args = inputs[(name, seed)]
@@ -111,5 +116,5 @@ def test_pin_sweep2(device, model, stage, chunk):
                     ttnn.deallocate(op(*args))
 
             t = op_device_times(device, run, T.FLAT_OPS)["flat_routed_expert"][-PERF_RUNS:]
-            logger.info(f"PINSW2 {model} {stage} {chunk} {name}/{seed} {ratio}:{pin}:{cold}: {median_us(t):.1f}")
+            logger.info(f"PINSW2 {model} {stage} {chunk} {name}/{seed} {ratio}:{pin}:{cold}:{hot}: {median_us(t):.1f}")
     op.close()

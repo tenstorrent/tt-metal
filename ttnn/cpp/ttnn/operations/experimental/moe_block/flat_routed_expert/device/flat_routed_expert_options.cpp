@@ -17,12 +17,13 @@ std::vector<uint32_t> FlatLayoutOptions::key() const {
         preload_loads,
         preload_only ? 1u : 0u,
         pin_min_ratio,
-        pin_cold_sub_blocks};
+        pin_cold_sub_blocks,
+        pin_hot_experts};
 }
 
 std::string FlatLayoutOptions::str() const {
     return fmt::format(
-        "arena_bytes {}, x {}, h {}, x ring {}, preload {}{}, pin ratio {} cold {}",
+        "arena_bytes {}, x {}, h {}, x ring {}, preload {}{}, pin ratio {} cold {} hot {}",
         arena_bytes,
         x_bf16 ? "bf16" : "bfp8",
         h_bf16 ? "bf16" : "bfp8",
@@ -30,7 +31,8 @@ std::string FlatLayoutOptions::str() const {
         preload_loads,
         preload_only ? " (only)" : "",
         pin_min_ratio,
-        pin_cold_sub_blocks);
+        pin_cold_sub_blocks,
+        pin_hot_experts);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::flat_routed_expert

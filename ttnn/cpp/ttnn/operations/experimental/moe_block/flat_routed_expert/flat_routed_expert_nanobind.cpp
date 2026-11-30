@@ -112,6 +112,7 @@ void bind_flat_routed_expert(nb::module_& mod) {
                 sub-blocks (default 8; 4 is better on zipf routings, see the layout options' header).
             pin_cold_sub_blocks (int): an expert of at most this many sub-blocks is cold (default 2; 0: chosen per call,
                 1 or 2 - best measured with pin_min_ratio 4).
+            pin_hot_experts (int): how many hot experts may be sliced, 1 (default) or 2.
     )doc")
         .def(
             "__init__",
@@ -123,7 +124,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
                uint32_t preload_loads,
                bool preload_only,
                uint32_t pin_min_ratio,
-               uint32_t pin_cold_sub_blocks) {
+               uint32_t pin_cold_sub_blocks,
+               uint32_t pin_hot_experts) {
                 new (self) FlatLayoutOptions{
                     .arena_bytes = arena_bytes,
                     .x_bf16 = x_bf16,
@@ -132,7 +134,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
                     .preload_loads = preload_loads,
                     .preload_only = preload_only,
                     .pin_min_ratio = pin_min_ratio,
-                    .pin_cold_sub_blocks = pin_cold_sub_blocks};
+                    .pin_cold_sub_blocks = pin_cold_sub_blocks,
+                    .pin_hot_experts = pin_hot_experts};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
@@ -142,13 +145,15 @@ void bind_flat_routed_expert(nb::module_& mod) {
             nb::arg("preload_loads") = 0,
             nb::arg("preload_only") = false,
             nb::arg("pin_min_ratio") = 8,
-            nb::arg("pin_cold_sub_blocks") = 2)
+            nb::arg("pin_cold_sub_blocks") = 2,
+            nb::arg("pin_hot_experts") = 1)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_ring_fill", &FlatLayoutOptions::x_ring_fill)
         .def_rw("preload_loads", &FlatLayoutOptions::preload_loads)
         .def_rw("preload_only", &FlatLayoutOptions::preload_only)
         .def_rw("pin_min_ratio", &FlatLayoutOptions::pin_min_ratio)
         .def_rw("pin_cold_sub_blocks", &FlatLayoutOptions::pin_cold_sub_blocks)
+        .def_rw("pin_hot_experts", &FlatLayoutOptions::pin_hot_experts)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
         .def("key", &FlatLayoutOptions::key)

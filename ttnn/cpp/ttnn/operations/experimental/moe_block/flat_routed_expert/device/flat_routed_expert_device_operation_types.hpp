@@ -56,6 +56,12 @@ struct FlatLayoutOptions {
     // holding half the tokens.
     uint32_t pin_min_ratio = 8;
     uint32_t pin_cold_sub_blocks = 2;
+    // how many hot experts may be sliced (1 or 2): the second, if it is itself pin_min_ratio x the mean of the rest and
+    // not cold, is sliced after the first one, against its share of the cold experts, in the ring region the first
+    // phase's last cold load frees (no extra ring space). With pin_min_ratio 4 and pin_cold_sub_blocks 0 over 364 stage
+    // x routing cases on one p150: 2 is -1.9% on average vs the default (1 hot expert: -1.3%), worst +1.3%; with two
+    // hot experts holding half the tokens -5.7% (1: -1.5%).
+    uint32_t pin_hot_experts = 1;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return x_bf16 ? 2048u : 1088u; }
