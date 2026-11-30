@@ -71,8 +71,9 @@ the snapshot of ltx-rt 4dd5215c522c (t1022's tree, binaries, kernel cache and we
   answer seen. Nothing cancelled or preempted.
 
 ## Next step (when the chain's rc file exists)
-1. `cat chain1026oldcases.results`; `ls /home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases/*.mp4 | wc -l`
-   (48 wanted); `cat noted-*`; `cat /home/smarton/fasth3/data/t1022/out/4dd5215c522c-oldcases/proof-mismatch.jsonl`.
+1. `cat chain1026oldcases.results`; `python3 tt-project/t1026/final1026.py` (read only: per arm the clips in the
+   user's folder of 12, mean render seconds beside 3.7 s, job ids, the path fields, mismatches from
+   proof-mismatch.jsonl and one clip's stage times for the reconcile line; 48 clips wanted); `cat noted-*`.
 2. Fewer than 48 and the chain ended: read batch/run.log's last lines and first error, fix, relaunch the same
    chain (the driver resumes; clips on disk are kept).
 3. 48 there: remove the rank line (commit in the harness repo), `tp-commit` this folder's changed tracked files,
