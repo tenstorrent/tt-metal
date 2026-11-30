@@ -126,3 +126,40 @@ no_push: renders, drivers and a table only. Nothing lands from this task.
   from the split; `ttp obligation receipt o278`; remove "1048": 2 from harness/bin/fasth3-blx04-ranks.json.
 - Seconds to set beside the split's: approximations.md "~16% less denoise time per step" for LoFi attention, and the
   whole exact set: +8.3 s a clip on Sol (14.9 -> 23.2 s), +13.6 s on dense (17.0 -> 30.6 s).
+
+## Run 3830 (10:00-10:30 PST 11-30)
+- Turbo 6 pair checked complete: `turbo6-sol/TURBO6.txt` has the /v1 rows, the web-way rows, seconds, reconcile, gap,
+  background (0 of 4 outside) and VBench.
+- Cross-check finding, appended to TURBO6.txt as a dated addendum (rows unchanged): the chat agent's f302q Turbo clips
+  (turbow 6 forwards, turbo8e 8 forwards) are dense clips, not Sol. Records: turbow web-way worst tenth 0.0385 = our dense
+  0.0380 (our Sol 0.0565); device seconds turbow 12.4-12.8 s = our dense 12.77 s (Sol 11.34 s), turbowt on f301q
+  10.8-11.1 s = Sol, turbo8e 15.6 s on f302q; serving sets the Sol env only for the Mystic modes
+  (`/home/smarton/sulphur/ltx-server/ltx_server/h3.py` SOL_MODES), and tree 372c0cd8 has the Turbo Sol default up to
+  6 s only; b8c2bb486491 (task #933, 11-28 06:08 PST) raised it to 10 s. Not checked: f302's own job log.
+  `qbench_web.py`'s `"sol": "off"` field is a script label (KEEP_SOL), not evidence.
+- Split chain: job 653 (exit 7 = cut at the 600 s limit, 12 clips), job 662 completed exit 0 at 10:16 PST, all 20
+  split clips on disk; scoring started 10:17 PST. The confirm arm (third job) follows only if the rule picks.
+- 10:25 PST: split scored (`exact-split/SPLIT.txt`, `split.json`): sdpa alone 0.0367 / 0.0347 (81% / 73% of the full
+  gain, 4 of 4 lower, closes the gap on the worst tenth), qkv 0.0400 / 0.0367 (56%, 4 of 4, inside the seed spread),
+  agmm 10%, vae 2%, ffup -50% (all inside). Pick: sdpa alone. Seconds from the changed parts: sdpa +5.96 s, ffup +1.37,
+  qkv +0.88, agmm +0.37, vae +0.49 (sum 9.07 s; all five 9.15 s). The base row's 14.9 s carries 0.84 s of step jitter,
+  so the table's clip-seconds column understates each switch.
+- 10:26 PST: confirm arm submitted, blx04 job 668 (Mystic 0.25 dense, sdpa alone; third and last job), queued.
+- `conclusion.txt` has the cross-check finding (10:22) and the split answer (10:28); `post1048.py page` rerun 10:28.
+- `mergecells1048.py` rebuilds `cells.json` with the split cells (run:
+  `python_env/bin/python -I -c "import sys; sys.path.insert(0,'tt-project/t1048'); import mergecells1048; mergecells1048.main()"`).
+
+## Next wake (after `wait1048s.sh` passes)
+1. `chain1048s.results`: the subset.1 line (job 668), "score with the confirm arm", "chain done". A failed job: quote
+   its last 20 log lines and first error line.
+2. `exact-split/SPLIT.txt`: the subset row (Mystic 0.25 dense + sdpa against 0.0375 / 0.0354 and the full row
+   0.0260 / 0.0247 at 30.7 s; at Chili's level or not), background rows, VBench rows, the proposal line.
+3. Add the confirm arm's reading to `conclusion.txt` (dated), rerun `post1048.py page` through `fasth3-cpu`.
+4. Rerun `mergecells1048.py`; final `result.json` (message with the full tables: SWITCH.txt rows per file, Turbo 6
+   pair, split rows, confirm arm, cross-check finding, proposals; lines export, conclusion, verdict, background,
+   reconcile, gap, sources, model card, like-for-like).
+5. `ttp obligation receipt o278`; remove `"1048": 2` from `harness/bin/fasth3-blx04-ranks.json` (temp-file rename,
+   tp-commit); tp-commit NOTES.md and cells.json; `tp-commit --check`.
+Follow-ups to name (proposals, no change here): Mystic 0.25 ("text", 8) cell dense over 6 s (+2.7 s a clip);
+Turbo 10 s text Sol default back to 6 s or dense asked by serving (+1.43 s a clip at 6 forwards); one job for
+sdpa=hifi2 alone (what full H3 runs; not rendered here, the three jobs are used).

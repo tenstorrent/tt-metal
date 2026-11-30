@@ -662,5 +662,167 @@
     "ratio_own_median": 0.722
    }
   }
- ]
+ ],
+ "t6-sol": {
+  "attention": "Sol (3 dense forwards, then 3 sparse)",
+  "export": "/v1 path",
+  "clips": 4,
+  "shimmer": 0.01625,
+  "shimmer_p90": 0.05275,
+  "spike_height": 0.04802,
+  "between": 0.01475,
+  "detail": 9.555,
+  "render_s": 11.341,
+  "clip_s": 11.698,
+  "dense_forward_s": 1.782,
+  "sparse_forward_s": 1.239,
+  "gap_to_target_s": 7.998,
+  "web_export": {
+   "shimmer": 0.01,
+   "shimmer_p90": 0.0565,
+   "spike_height": 0.05065,
+   "between": 0.00868,
+   "detail": 11.703
+  },
+  "vbench": {
+   "clips": 4,
+   "subject_consistency": 0.962,
+   "background_consistency": 0.9508,
+   "imaging_quality": 0.7595
+  }
+ },
+ "t6-dense": {
+  "attention": "dense (all 6 forwards dense)",
+  "export": "/v1 path",
+  "clips": 4,
+  "shimmer": 0.015,
+  "shimmer_p90": 0.0405,
+  "spike_height": 0.0375,
+  "between": 0.01355,
+  "detail": 9.475,
+  "render_s": 12.768,
+  "clip_s": 13.055,
+  "dense_forward_s": 1.782,
+  "sparse_forward_s": null,
+  "gap_to_target_s": 9.355,
+  "web_export": {
+   "shimmer": 0.0095,
+   "shimmer_p90": 0.038,
+   "spike_height": 0.03333,
+   "between": 0.00822,
+   "detail": 11.56
+  },
+  "vbench": {
+   "clips": 4,
+   "subject_consistency": 0.9644,
+   "background_consistency": 0.9532,
+   "imaging_quality": 0.7593
+  }
+ },
+ "split-agmm": {
+  "state": "done",
+  "attention": "Sol (3 dense forwards, then 5 sparse)",
+  "switches": [
+   "agmm"
+  ],
+  "worst_tenth": 0.046,
+  "spike_height": 0.0425,
+  "lower_of_4": 1,
+  "verdict": "no change (inside the seed spread)",
+  "share_of_full_gain_pct": 9.6,
+  "clip_s": 14.641,
+  "added_s": -0.28,
+  "over_target_s": 10.941,
+  "at_chili": false,
+  "softer": false,
+  "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+  "file": "10Eros-Max v1.0 Turbo",
+  "forwards": 8
+ },
+ "split-qkv": {
+  "state": "done",
+  "attention": "Sol (3 dense forwards, then 5 sparse)",
+  "switches": [
+   "qkv"
+  ],
+  "worst_tenth": 0.04,
+  "spike_height": 0.0367,
+  "lower_of_4": 4,
+  "verdict": "no change (inside the seed spread)",
+  "share_of_full_gain_pct": 55.8,
+  "clip_s": 15.313,
+  "added_s": 0.392,
+  "over_target_s": 11.613,
+  "at_chili": false,
+  "softer": false,
+  "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+  "file": "10Eros-Max v1.0 Turbo",
+  "forwards": 8
+ },
+ "split-ffup": {
+  "state": "done",
+  "attention": "Sol (3 dense forwards, then 5 sparse)",
+  "switches": [
+   "ffup"
+  ],
+  "worst_tenth": 0.0537,
+  "spike_height": 0.0491,
+  "lower_of_4": 1,
+  "verdict": "no change (inside the seed spread)",
+  "share_of_full_gain_pct": -50.0,
+  "clip_s": 15.447,
+  "added_s": 0.526,
+  "over_target_s": 11.747,
+  "at_chili": false,
+  "softer": false,
+  "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+  "file": "10Eros-Max v1.0 Turbo",
+  "forwards": 8
+ },
+ "split-sdpa": {
+  "state": "done",
+  "attention": "Sol (3 dense forwards, then 5 sparse)",
+  "switches": [
+   "sdpa"
+  ],
+  "worst_tenth": 0.0367,
+  "spike_height": 0.0347,
+  "lower_of_4": 4,
+  "verdict": "closes the gap",
+  "share_of_full_gain_pct": 80.8,
+  "clip_s": 20.007,
+  "added_s": 5.086,
+  "over_target_s": 16.307,
+  "at_chili": false,
+  "softer": false,
+  "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+  "file": "10Eros-Max v1.0 Turbo",
+  "forwards": 8
+ },
+ "split-vae": {
+  "state": "done",
+  "attention": "Sol (3 dense forwards, then 5 sparse)",
+  "switches": [
+   "vae"
+  ],
+  "worst_tenth": 0.047,
+  "spike_height": 0.0436,
+  "lower_of_4": 1,
+  "verdict": "no change (inside the seed spread)",
+  "share_of_full_gain_pct": 1.9,
+  "clip_s": 14.55,
+  "added_s": -0.371,
+  "over_target_s": 10.85,
+  "at_chili": false,
+  "softer": false,
+  "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+  "file": "10Eros-Max v1.0 Turbo",
+  "forwards": 8
+ },
+ "split-subset-mystic": {
+  "state": "not rendered yet",
+  "export": "/v1 path, x264 ultrafast crf 20, no sharpen",
+  "file": "Mystic 0.25",
+  "forwards": 8
+ }
 }
