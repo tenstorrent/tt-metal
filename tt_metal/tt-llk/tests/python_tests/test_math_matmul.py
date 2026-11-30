@@ -117,11 +117,17 @@ TINY_TILES_THROTTLE_COMBINATIONS = representative_tiny_tile_combinations()
 # Throttle level standing in for 1-3, where _llk_math_matmul_init_ takes the unthrottled
 # fallback regardless of fidelity.
 TINY_TILE_LOW_THROTTLE = 1
-# Throttle level standing in for 4-5, where the fallback is taken only at LoFi: above level 3
-# the execute path runs the MOP once per fidelity phase, which the unthrottled MOP already
-# does internally, so the LLK keeps high-fidelity matmuls on the throttled path. MM_THROTTLE_MAX
-# in tt_metal/hw/inc/api/compute/matmul.h is 5, so cover 5 rather than 4.
-TINY_TILE_HIGH_THROTTLE = 5
+# Throttle level standing in for 4-6 on tiny tiles: Blackhole throttles supported tiny-tile shapes
+# (e.g. 1x32 @ 32x32, 32x32 @ 1x32) and falls back cleanly on all others at every fidelity.
+# Wormhole still keeps high-fidelity tiny tiles on the throttled path above level 3, so cover LoFi only there.
+TINY_TILE_HIGH_THROTTLE = (
+    6 if get_chip_architecture() == ChipArchitecture.BLACKHOLE else 5
+)
+TINY_TILE_HIGH_THROTTLE_FIDELITIES = (
+    MATH_FIDELITIES
+    if get_chip_architecture() == ChipArchitecture.BLACKHOLE
+    else [MathFidelity.LoFi]
+)
 
 
 ALL_TEST_PARAMS = list(
@@ -140,23 +146,19 @@ ALL_TEST_PARAMS = list(
                 MATH_FIDELITIES, TINY_TILES_MATMUL_COMBINATIONS
             )
         ),
-        # Tiny tiles at a throttled level <= 3: the fallback to the unthrottled MOP is taken
-        # at every fidelity.
+        # Tiny tiles at a throttled level <= 3: all fidelities.
         (
             (fidelity, combinations, TINY_TILE_LOW_THROTTLE)
             for fidelity, combinations in product(
                 MATH_FIDELITIES, TINY_TILES_THROTTLE_COMBINATIONS
             )
         ),
-        # Tiny tiles above level 3, LoFi only: the one case where the fallback depends on
-        # fidelity as well as geometry. HiFi is deliberately absent -- there the LLK keeps the
-        # throttled path, which the geometry cannot serve. Measured on Blackhole: HiFi4 at
-        # throttle 5 on a tiny tile wedges the math thread, with asserts on (some geometries hit
-        # the LLK assert, others time out first) and with asserts off. Adding it here would wedge
-        # the board rather than fail the case.
+        # Tiny tiles at high throttle (level 6 on Blackhole across all fidelities; level 5 LoFi on Wormhole).
         (
-            (MathFidelity.LoFi, combinations, TINY_TILE_HIGH_THROTTLE)
-            for combinations in TINY_TILES_THROTTLE_COMBINATIONS
+            (fidelity, combinations, TINY_TILE_HIGH_THROTTLE)
+            for fidelity, combinations in product(
+                TINY_TILE_HIGH_THROTTLE_FIDELITIES, TINY_TILES_THROTTLE_COMBINATIONS
+            )
         ),
     )
 )
