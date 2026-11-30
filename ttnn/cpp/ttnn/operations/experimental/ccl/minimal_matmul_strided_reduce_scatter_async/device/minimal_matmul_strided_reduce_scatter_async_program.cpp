@@ -322,7 +322,8 @@ FusedProgram minimal_matmul_strided_reduce_scatter_async_program(
     /* Caller-owned per-MM-core progress counter scratch shared across MMRS programs. */
     const std::optional<const Tensor>& mm_progress_counters = std::nullopt,
     /* Fused concat (concat-free): second in0 source (suffix half of K; input_tensor is the prefix). */
-    const std::optional<const Tensor>& mm_optional_input_tensor = std::nullopt) {
+    const std::optional<const Tensor>& mm_optional_input_tensor = std::nullopt,
+    bool pair_shared_neighbour = false) {
     tt::tt_metal::ProgramDescriptor program{};
 
     // Derive matmul geometry parameters for the RS factory.
@@ -389,7 +390,8 @@ FusedProgram minimal_matmul_strided_reduce_scatter_async_program(
         fused_ternary_scalar,
         addcmul_input_tensor1,
         addcmul_input_tensor2,
-        mm_progress_counters);
+        mm_progress_counters,
+        pair_shared_neighbour);
 
     // =========================================================================
     // STEP 2: Create the Matmul program SECOND
@@ -451,16 +453,8 @@ tt::tt_metal::WorkloadDescriptor MinimalMatmulStridedReduceScatterAsyncProgramFa
 
         std::optional<MeshCoordinate> backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
             tensor_args.input_tensor, mesh_coordinate, -1, attributes.topology, attributes.cluster_axis);
-        // A 2-device "ring" on an axis with no wrap (a pair carved from a larger mesh) has one
-        // physical neighbour; both ring directions then target it (the RS program puts the backward direction on
-        // the next link so the two fabric muxes do not share a channel).
-        if (attributes.ring_size == 2 && forward_coord.has_value() != backward_coord.has_value()) {
-            if (!forward_coord.has_value()) {
-                forward_coord = backward_coord;
-            } else {
-                backward_coord = forward_coord;
-            }
-        }
+        const bool pair_shared_neighbour =
+            ::ttnn::ring_pair_share_neighbour(attributes.ring_size, forward_coord, backward_coord);
 
         // output_tensor[0] = MM output (= RS input)
         // output_tensor[1] = RS intermediate
@@ -506,7 +500,8 @@ tt::tt_metal::WorkloadDescriptor MinimalMatmulStridedReduceScatterAsyncProgramFa
             /* Shared MM->RS progress counter scratch */
             tensor_args.mm_progress_counters,
             /* Fused concat: second in0 source */
-            tensor_args.mm_optional_input_tensor);
+            tensor_args.mm_optional_input_tensor,
+            pair_shared_neighbour);
 
         auto park = [&](const std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>& mesh_buffer) {
             if (!mesh_buffer) {
