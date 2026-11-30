@@ -79,6 +79,37 @@ constexpr uint32_t kRelayLandingSlots = 2;
 // at least 256 tokens an expert (the helper relays' x split), at most 64 local experts (the schedule's capacity)
 constexpr uint32_t kMinTokensPerExpert = 256;
 constexpr uint32_t kMaxLocalExperts = 64;
+// ---- The grid geometry: a hand-tuned layout for the Blackhole worker grid
+// Ten rows, the DRAM banks' anchor cores (each bank's optimal worker core) in column 0 and an east column E (a p150's
+// 11 x 10 grid: E = 6; a Galaxy chip's 12 x 10, one column less harvested: E = 7), the x relays in the columns east of
+// the anchors (1, E + 1). The layout is written for the p150 (E = 6) and moved east by E - 6 on a wider grid. Its
+// rectangles, rows and relay search orders were placed by hand for that grid, not derived from it.
+struct BlackholeLayout {
+    // the rows the layout uses (a 10-row grid)
+    static constexpr uint32_t kRow0 = 0, kRow1 = 9, kRows = 10;
+    // the anchors' columns: west 0; east 6 on the p150 the layout is written for, whose grid is 11 wide
+    static constexpr uint32_t kWestAnchorColumn = 0, kP150EastAnchorColumn = 6, kP150GridWidth = 11;
+    // the fixed gate/up rectangles (p150 columns): 4 x 10 west in columns 2 .. 5, 3 x 8 east in columns 8 .. 10
+    static constexpr uint32_t kWestX0 = 2, kWestX1 = 5, kEastX0 = 8, kEastX1 = 10, kEastRows = 8;
+    // the rectangles shaped to a smaller split: the west one at least 4 columns wide, the east one at most 4
+    static constexpr uint32_t kMinWestWidth = 4, kMaxEastWidth = 4;
+    // the relays' rows in their column, by preference: the primaries' (west, east), then the helpers' (west, east)
+    static constexpr std::array<uint32_t, 6> kWestPrimaryRows = {4, 5, 3, 6, 2, 7};
+    static constexpr std::array<uint32_t, 6> kEastPrimaryRows = {3, 4, 2, 5, 1, 6};
+    static constexpr std::array<uint32_t, 9> kWestHelperRows = {5, 3, 6, 2, 7, 1, 8, 0, 9};
+    static constexpr std::array<uint32_t, 9> kEastHelperRows = {4, 2, 5, 1, 6, 0, 7, 8, 9};
+    // a relay column with no free core: the free core nearest it, a column away counting as 2 rows from the middle
+    static constexpr int kRelayColumnWeight = 2;
+};
+using Layout = BlackholeLayout;
+// (the fixed rectangles hold the most gate/up cores the split takes; the relay columns sit between the anchors and
+// the rectangles)
+static_assert(
+    (Layout::kWestX1 - Layout::kWestX0 + 1) * Layout::kRows +
+        (Layout::kEastX1 - Layout::kEastX0 + 1) * Layout::kEastRows ==
+    kMaxGateUpCores);
+static_assert(Layout::kWestX0 == Layout::kWestAnchorColumn + 2 && Layout::kEastX0 == Layout::kP150EastAnchorColumn + 2);
+
 // ---- Search constants
 // the gate/up min-max bank swap search: at most this many swaps; a swap must lower the worst mean by more than this
 constexpr uint32_t kMaxSlotSwaps = 4096;
@@ -341,8 +372,8 @@ FlatRoutedExpertPlan make_plan(
     const auto phys = [device](const Core& c) { return device->worker_core_from_logical_core(c); };
 
     const auto grid = device->compute_with_storage_grid_size();
-    TT_FATAL(grid.y >= 10, "flat_routed_expert: laid out for a 10-row Blackhole grid (got {} rows)", grid.y);
-    constexpr uint32_t row0 = 0, row1 = 9, nrows = 10;
+    TT_FATAL(grid.y >= Layout::kRows, "flat_routed_expert: laid out for a 10-row Blackhole grid (got {} rows)", grid.y);
+    constexpr uint32_t row0 = Layout::kRow0, row1 = Layout::kRow1, nrows = Layout::kRows;
     // The banks' anchors: each DRAM bank's optimal worker core, in columns 0 and E (E = 6 on a p150's 11 x 10, 7 on
     // a Galaxy chip's 12 x 10). Queried before the rectangles are sized: the rectangles stay off the anchor columns
     // and the columns east of them (1, E + 1: the x relays).
@@ -370,17 +401,21 @@ FlatRoutedExpertPlan make_plan(
     for (const auto& c : opt) {
         east0 = std::max<uint32_t>(east0, c.x);
     }
-    TT_FATAL(east0 >= 6, "flat_routed_expert: east bank anchors in column {} (expected >= 6)", east0);
+    TT_FATAL(
+        east0 >= Layout::kP150EastAnchorColumn,
+        "flat_routed_expert: east bank anchors in column {} (expected >= 6)",
+        east0);
     // The gate/up rectangles: the fixed 4 x 10 west (columns 2..5) and 3 x 8 east, or (shaped below) the columns
     // between and beyond the anchor / relay column pairs: west from column 2 up to E - 1, east from E + 2 to the
     // grid's edge (at most 4 wide).
-    const uint32_t a_x0 = 2u, b_x0 = east0 + 2;
+    const uint32_t a_x0 = Layout::kWestX0, b_x0 = east0 + (Layout::kEastX0 - Layout::kP150EastAnchorColumn);
     TT_FATAL(
         grid.x > b_x0,
         "flat_routed_expert: no column east of the east anchor and relay columns on a {}-wide grid",
         grid.x);
-    const uint32_t hb_max = std::min(nrows, 8u);
-    p.gate_up_rectangles = {{2, 5, row0, row1}, {8, 10, row0, row0 + hb_max - 1}};
+    const uint32_t hb_max = std::min(nrows, Layout::kEastRows);
+    p.gate_up_rectangles = {
+        {Layout::kWestX0, Layout::kWestX1, row0, row1}, {Layout::kEastX0, Layout::kEastX1, row0, row0 + hb_max - 1}};
     // even split: the 2 It weight tiles a K row ([gate | up] 16-column units) over at most 64 gate/up cores, the fewest
     // tiles a core that divide them evenly over a multiple of the DRAM banks (one weight slot a bank: every bank holds
     // and serves the same share of each expert's gate/up weights); whole gate / up tile pairs (NP = tiles / 2) where
@@ -430,11 +465,12 @@ FlatRoutedExpertPlan make_plan(
     const bool auto_shape =
         p.column_groups < kMaxGateUpCores || (p.units_per_core && p.column_groups != kMaxGateUpCores);
     if (auto_shape) {  // rectangles of exactly the split's cores (aw columns x hA + bw columns x hB)
-        const uint32_t aw_max = east0 - a_x0, bw_cap = std::min<uint32_t>(4u, uint32_t(grid.x) - b_x0);
+        const uint32_t aw_max = east0 - a_x0,
+                       bw_cap = std::min<uint32_t>(Layout::kMaxEastWidth, uint32_t(grid.x) - b_x0);
         const uint32_t want = p.column_groups;
         bool shaped = false;
         int best = kNoCandidate;
-        for (uint32_t aw = 4; aw <= aw_max; ++aw) {
+        for (uint32_t aw = Layout::kMinWestWidth; aw <= aw_max; ++aw) {
             for (uint32_t bw = 1; bw <= bw_cap; ++bw) {
                 for (uint32_t hb = 1; hb <= hb_max; ++hb) {
                     if (want < bw * hb || (want - bw * hb) % aw || (want - bw * hb) / aw > nrows ||
@@ -448,7 +484,10 @@ FlatRoutedExpertPlan make_plan(
                         // west anchored against the east anchor column; east in p150 columns (shifted by E - 6 below)
                         p.gate_up_rectangles = {
                             {east0 - aw, east0 - 1, row0, row0 + ha - 1},
-                            {b_x0 - (east0 - 6), b_x0 - (east0 - 6) + bw - 1, row0, row0 + hb - 1}};
+                            {b_x0 - (east0 - Layout::kP150EastAnchorColumn),
+                             b_x0 - (east0 - Layout::kP150EastAnchorColumn) + bw - 1,
+                             row0,
+                             row0 + hb - 1}};
                         shaped = true;
                     }
                 }
@@ -497,7 +536,8 @@ FlatRoutedExpertPlan make_plan(
     // leaves its extra column to the down cores (as are all columns east of the east rectangle).
     const uint32_t east = rcols.size() == 2 ? *rcols.rbegin() : 0;
     TT_FATAL(
-        rcols.size() == 2 && *rcols.begin() == 0 && east >= 6 && grid.x >= 11 + (east - 6),
+        rcols.size() == 2 && *rcols.begin() == Layout::kWestAnchorColumn && east >= Layout::kP150EastAnchorColumn &&
+            grid.x >= Layout::kP150GridWidth + (east - Layout::kP150EastAnchorColumn),
         "flat_routed_expert: laid out for Blackhole grids with the DRAM banks' anchor cores in columns 0 and E "
         "(E >= 6) and room for the east rectangle; got a {} x {} grid with anchors in columns {}",
         grid.x,
@@ -509,9 +549,9 @@ FlatRoutedExpertPlan make_plan(
             }
             return cols;
         }());
-    const uint32_t shift = east - 6;
+    const uint32_t shift = east - Layout::kP150EastAnchorColumn;
     for (auto& [x0, x1, y0, y1] : p.gate_up_rectangles) {
-        if (x0 > 6) {  // the east rectangle
+        if (x0 > Layout::kP150EastAnchorColumn) {  // the east rectangle
             x0 += shift;
             x1 += shift;
         }
@@ -528,7 +568,7 @@ FlatRoutedExpertPlan make_plan(
     for (const auto& c : gu_all) {
         taken.insert({c.x, c.y});
     }
-    auto first_free = [&](uint32_t x, std::initializer_list<uint32_t> ys) {
+    auto first_free = [&](uint32_t x, const auto& ys) {
         for (uint32_t y : ys) {
             if (y >= row0 && y <= row1 && !taken.contains({x, y})) {
                 return Core(x, y);
@@ -544,7 +584,8 @@ FlatRoutedExpertPlan make_plan(
         Core bc(0, 0);
         for (uint32_t y = row0; y <= row1; ++y) {
             for (uint32_t xx = 0; xx < grid.x; ++xx) {
-                const int d = 2 * std::abs(int(xx) - int(x)) + std::abs(int(y) - int(row0 + row1) / 2);
+                const int d =
+                    Layout::kRelayColumnWeight * std::abs(int(xx) - int(x)) + std::abs(int(y) - int(row0 + row1) / 2);
                 if (!taken.contains({xx, y}) && d < best) {
                     best = d;
                     bc = Core(xx, y);
@@ -554,14 +595,14 @@ FlatRoutedExpertPlan make_plan(
         TT_FATAL(best < kNoCandidate, "flat_routed_expert: no free relay core near column {}", x);
         return bc;
     };
-    const uint32_t rx_w = 1, rx_e = east + 1;
-    p.relay_cores = {first_free(rx_w, {4, 5, 3, 6, 2, 7}), first_free(rx_e, {3, 4, 2, 5, 1, 6})};
+    const uint32_t rx_w = Layout::kWestAnchorColumn + 1, rx_e = east + 1;
+    p.relay_cores = {first_free(rx_w, Layout::kWestPrimaryRows), first_free(rx_e, Layout::kEastPrimaryRows)};
     for (const auto& c : p.relay_cores) {
         taken.insert({c.x, c.y});
     }
     {  // the helpers: relay NR + k is rectangle k's
-        Core a = first_free(rx_w, {5, 3, 6, 2, 7, 1, 8, 0, 9});
-        Core b = first_free(rx_e, {4, 2, 5, 1, 6, 0, 7, 8, 9});
+        Core a = first_free(rx_w, Layout::kWestHelperRows);
+        Core b = first_free(rx_e, Layout::kEastHelperRows);
         p.relay_cores.push_back(a);
         p.relay_cores.push_back(b);
         taken.insert({a.x, a.y});
