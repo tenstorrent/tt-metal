@@ -31,15 +31,15 @@
           }
         },
         "8kw": {
-          "throughput_tok_s": 34442,
-          "ttft_s": 22.08,
-          "chunk_time_ms": 469
+          "throughput_tok_s": 34473,
+          "ttft_s": 22.14,
+          "chunk_time_ms": 472
         }
       },
       "sc1": {
         "probe": "@1020k",
         "14kw": {
-          "throughput_tok_s": 11945,
+          "throughput_tok_s": 11938,
           "ttft_s": 70.13,
           "chunk_time_ms": 421
         }
@@ -54,9 +54,9 @@
       "sc1_4x4": {
         "probe": "@1020k",
         "14kw": {
-          "throughput_tok_s": 10741,
-          "ttft_s": 75.29,
-          "chunk_time_ms": 448
+          "throughput_tok_s": 10703,
+          "ttft_s": 75.66,
+          "chunk_time_ms": 451
         }
       }
     },
