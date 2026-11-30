@@ -1,0 +1,7 @@
+ID=t1059-hf-default
+TASK=t1059
+CONFIG=t1059-hf-default
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1059
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1059/run1059.sh 8f79ff9811f4 hf-default
