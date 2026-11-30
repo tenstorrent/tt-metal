@@ -33,10 +33,6 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
-    // Let the planner grow the gate/up cores' x ring into the arena's spare L1 (plans with row passes and whole-tile
-    // gate/up only): more x can then arrive ahead of the compute. Off keeps the ring the planner first picked, leaving
-    // that L1 free - the combine turns it off for its landing pool.
-    bool x_ring_fill = true;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return x_bf16 ? 2048u : 1088u; }
