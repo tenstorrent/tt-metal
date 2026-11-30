@@ -143,6 +143,7 @@ class RefReceiver:
         self.ls.listen(64)
         self.port = self.ls.getsockname()[1]
         self.ns, self.credit0, self.keep = ns, credit, keep
+        self.save = os.environ.get("FAKE_D_SAVE")  # dir: every frame of every request as received (header + payload), req_<rid>.frames (offline replay into D's writer)
         self.zc = zc  # P_ZC test receiver: dict for HELLO_ACK "zc" (ring_rows, key_cols, ...) or None (v1 only)
         self.req = {}  # rid -> dict(rec, nframes, nacks, nbytes, t_first, t_last, end)
         self.kept = {}
@@ -185,6 +186,9 @@ class RefReceiver:
                 t, rid, p = F.read_frame(s)
                 now = time.time()
                 with self.lk:
+                    if self.save and rid:
+                        with open(os.path.join(self.save, f"req_{rid}.frames"), "ab") as fh:
+                            fh.write(F.pack_frame(t, bytes(p), rid))
                     st = self._state(rid)
                     if t == F.T_REC and p[0] >= 5:  # P_ZC v2 record (cfg 5-8): kept raw, checked at REQ_END
                         st.setdefault("zc", []).append(bytes(p))

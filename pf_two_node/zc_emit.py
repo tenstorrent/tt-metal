@@ -20,6 +20,7 @@ rec_bytes u32, seq u32, rsv u32), new cfg ids:
   8 RING   : layer, pos_start = n, n_rec = ring_rows, rec_bytes = 512 (fp8 rows, slot order)
 """
 import struct
+import zlib
 
 import numpy as np
 
@@ -309,11 +310,16 @@ class ZcExporter:
         self.seq = 0
         self.total_frames = self.total_bytes = 0
         self.counts = {"pages": 0, "keyrows": 0, "halo": 0, "ring": 0}
+        self.digests = {}
         self.cap = self.n  # (the worker / tests read it)
         self.send_s = 0.0
         self.t_first = None
 
     def _frame(self, body):
+        # REQ_END digest per "cfg:layer:rsv" = crc32 of the record bodies in POSITION order (D's ZcAssembler.digest); P emits pages and each key column's rows ascending
+        cfg, layer, rsv = body[0], body[1], int.from_bytes(bytes(body[2:4]), "little")
+        k = f"{cfg}:{layer if cfg != CFG_PAGE else 0}:{rsv if cfg == CFG_KEYCOL else 0}"
+        self.digests[k] = zlib.crc32(memoryview(body)[SUB.size :], self.digests.get(k, 0))
         fr = self.F.pack_frame(self.F.T_REC, body, self.rid, self.crc)
         import time as _t
 
@@ -397,8 +403,8 @@ class ZcExporter:
 
         if not res:
             return
-        tap_layers = tuple(self.geom.get("taps", S.TAP_LAYERS))
-        taps = S.taps_slots(res["taps"], self.n, tap_layers=tap_layers, tap_rows=int(self.geom.get("tap_rows", S.TAP_ROWS))) if len(res.get("taps", {})) == len(tap_layers) else None
+        tap_layers = tuple(self.geom.get("tap_layers", self.geom.get("taps", S.TAP_LAYERS)))  # (D's HELLO_ACK: tap_layers, tap_rows_per_pos = 10 rows of 512 per position; the window is 128 positions)
+        taps = S.taps_slots(res["taps"], self.n, tap_layers=tap_layers, tap_rows=S.TAP_ROWS) if len(res.get("taps", {})) == len(tap_layers) else None
         hb = S.headin_bytes(*res["headin"]) if "headin" in res else None
         recs = S.s3_records(self.n, taps, hb, res.get("prevcs", {}), self.seq, tap_layers=tap_layers) if taps is not None else []
         for r in recs:
@@ -406,7 +412,7 @@ class ZcExporter:
         self.counts["s3"] = len(recs)
 
     def end_payload(self, timing=None):
-        return {"request_id": self.rid, "cap": self.n, "ship_from": self.sf, "zc": 1, "zc_counts": dict(self.counts), "total_frames": self.total_frames, "total_bytes": self.total_bytes, "timing": timing or {}}
+        return {"request_id": self.rid, "cap": self.n, "ship_from": self.sf, "zc": 1, "digest": {k: f"{v & 0xFFFFFFFF:08x}" for k, v in sorted(self.digests.items())}, "zc_counts": dict(self.counts), "total_frames": self.total_frames, "total_bytes": self.total_bytes, "timing": timing or {}}
 
 
 class ZcCheck:

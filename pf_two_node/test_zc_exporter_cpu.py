@@ -15,7 +15,7 @@ D_TREE = os.environ.get("D_TREE", "/mnt/tt-data/ssinghal/wt/two_node_full")
 sys.path.insert(0, D_TREE)
 from models.demos.blackhole.deepseek_v41_flash.tt import two_node_state as TS  # noqa: E402
 
-ASM = os.environ.get("ZC_D_ASM", "/tmp/claude-1000/-mnt-tt-data-ssinghal-tests-tt-metal/9f313510-26a3-47cd-8736-0cc09623d5a0/scratchpad/dzc/two_node_zc.py")
+ASM = os.environ.get("ZC_D_ASM", os.path.join(D_TREE, "models/demos/blackhole/deepseek_v41_flash/tt/two_node_zc.py"))  # pf2X's current D assembler (geometry + S3)
 spec = importlib.util.spec_from_file_location("two_node_zc", ASM)
 DZ = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(DZ)
@@ -30,7 +30,7 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=12
     rings = {L: (torch.randn(128, 512, generator=g)).to(torch.bfloat16) for L in range(40)}
     frames = []
     geom = {"key_cols": cols, "ring_rows": ring_rows, "page_tokens": page_tokens}
-    ex = Z.ZcExporter(77, n, ship_from, frames.append, geom=geom)
+    ex = Z.ZcExporter(77, n, ship_from, frames.append, geom=dict(geom, tap_layers=[37, 38, 39], tap_rows_per_pos=10))
     edges = [ship_from] + [e for e in chunk_edges if ship_from < e < n] + [n]
     for lo, hi in zip(edges[:-1], edges[1:]):
         ce = min(-(-hi // 32) * 32, c32)  # the worker's read range (ceil32)
@@ -39,15 +39,27 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=12
                    Z.ZcExporter.KEY_CFG[L]: keys[L][lo // r : ce // r].numpy().tobytes()}
             ex.on_layer_ack(L, lo, ce, pre)
     ex.window(rings)
-    # D side: parse frames -> ZcAssembler
-    A = DZ.ZcAssembler(n, ship_from, layers=range(40), cols=cols, ring_rows=ring_rows, page_tokens=page_tokens)
+    s3 = {"taps": {L: torch.randn(128, 5120, generator=g) for L in (37, 38, 39)}, "headin": (torch.randn(4, 5120, generator=g), torch.rand(4, generator=g)),
+          "prevcs": {L: torch.randn(1024, generator=g) for L in (2, 8, 14)}}
+    ex.s3(s3)
+    # D side: parse frames -> ZcAssembler with the geometry D would send (default_geometry + the test's values), S3 on
+    geom_d = DZ.default_geometry(users_per_row=4, cols=cols, ring_rows=ring_rows)
+    geom_d["page_tokens"] = page_tokens
+    A = DZ.ZcAssembler(n, ship_from, layers=range(40), geom=geom_d, s3=True)
     for fr in frames:
         ftype, flags, rid, plen, crc = F.unpack_header(fr[:32])
         assert ftype == F.T_REC and rid == 77
         F.check_payload(flags, crc, memoryview(fr)[32:])
         A.add(Z.unrec(bytes(fr[32:])))
     assert A.missing() == [], A.missing()[:4]
+    end = ex.end_payload()
+    bad = [k for k, want in end["digest"].items() if f"{A.digest(*map(int, k.split(':'))):08x}" != want]  # D's _maybe_finish check
+    assert not bad and len(end["digest"]) == 1 + 4 * cols + 80 + 7, (bad[:4], len(end["digest"]))
+    assert end["total_bytes"] == A.bytes, (end["total_bytes"], A.bytes)
     st = A.state()
+    assert np.array_equal(np.asarray(st.head_x), s3["headin"][0].numpy()) and np.allclose(np.asarray(st.head_pres), s3["headin"][1].numpy())
+    for L in (2, 8, 14):
+        assert np.array_equal(np.asarray(st.prev_cs[L]), s3["prevcs"][L].numpy()), L
     # D's own conversion of the same data
     pages_ref = {L: Z.bf16_to_e4m3_np(lat[L][ship_from // r : n // r].view(torch.int16).numpy().view(np.uint16)) for L, r in Z.ZcExporter.RATIO.items()}  # D's conversion (pfdec port)
     k0, blocks = Z.page_blocks(pages_ref, n, ship_from, page_tokens=page_tokens)

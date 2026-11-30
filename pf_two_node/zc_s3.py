@@ -7,7 +7,13 @@ P layouts (branch tree e9d1913, code read): OWN_ROWS boundary tensors (DevH.stre
 (tt/compressor.TtCompressor.__call__ -> _pool(p)).
 v2 records (proposal to pf2X; same 24-byte sub-header): 9 TAPS (layer 37/38/39, pos n, n_rec 1280 = 128 slots x 10 rows, rec_bytes 1024 bf16), 10 HEADIN (layer 0, pos n-1, n_rec 1,
 rec_bytes 4*5120*4 + 4*4: x fp32 then pres fp32), 11 PREVCS (layer 2/8/14, pos n-1, n_rec 1, rec_bytes 4096 fp32)."""
+import os
+
 import numpy as np
+
+
+def _os_env(k):
+    return os.environ.get(k)
 
 CFG_TAPS, CFG_HEADIN, CFG_PREVCS = 9, 10, 11
 TAP_LAYERS = (37, 38, 39)
@@ -112,7 +118,7 @@ class S3Capture:
         self.armed = None
         self.cur_layer = None
         self.res = {}
-        self.check, self.verified = {}, 0
+        self.check, self.verified, self.prev_verified = {}, 0, 0
         orig_layer = self.m.layer
         orig_pool = CMP.TtCompressor._pool
         cap = self
@@ -153,6 +159,13 @@ class S3Capture:
             if cap.armed is not None and cap.cur_layer in PREVCS_LAYERS:
                 n, s0, rows = cap.armed
                 cap.res.setdefault("prevcs", {})[cap.cur_layer] = own_rows(p, [n - 1], s0, cap.sp, cap.tp, rows)[0][:1024]
+                if full(p) or (_os_env("P_ZC_S3_VERIFY") == "1" and cap.prev_verified < len(PREVCS_LAYERS)):  # the model's own host path for row-split tensors (tt/layout.row_split_to_host)
+                    from models.demos.deepseek_v41_flash_d_p.tt.layout import row_split_to_host
+
+                    ref = row_split_to_host(cap.m.mesh, p).float()[n - 1 - s0][:1024]
+                    cap.check[f"prev_cs_L{cap.cur_layer}"] = float((ref - cap.res["prevcs"][cap.cur_layer]).abs().max())
+                    cap.prev_verified += 1
+                    print(f"PQ ZC S3 VERIFY prev_cs L{cap.cur_layer} (vs row_split_to_host, max abs diff): {cap.check[f'prev_cs_L{cap.cur_layer}']}", flush=True)
             return orig_pool(self_c, p)
 
         self.m.layer = layer

@@ -13,6 +13,8 @@ def main():
     base = np.asarray(json.load(open(ids_file))["token_ids"], dtype=np.int64)
     import os as _os
 
+    if _os.environ.get("FAKE_D_SAVE"):
+        _os.makedirs(_os.environ["FAKE_D_SAVE"], exist_ok=True)
     zc = json.loads(_os.environ["FAKE_D_ZC"]) if _os.environ.get("FAKE_D_ZC") else None  # e.g. {"ring_rows": 128, "key_cols": 8}: offer zero-conversion records
     rx = RefReceiver(port=port, ns=4, host="0.0.0.0", keep=not zc, zc=zc)
     print("fake D listening", rx.port, flush=True)
@@ -33,6 +35,9 @@ def main():
         payload_json = json.dumps({"request_id": rid, "n": int(ids.size), "mode": "exact", "allow_approx": False, "ids_crc32": __import__("zlib").crc32(ids.astype("<u4").tobytes()) & 0xFFFFFFFF, **meta}, separators=(",", ":")).encode()
         import struct
         fr = F.pack_frame(F.T_PREFILL_REQ, struct.pack("<I", len(payload_json)) + payload_json + ids.astype("<u4").tobytes(), rid)
+        if _os.environ.get("FAKE_D_SAVE"):  # the prompt of the saved record stream
+            np.save(_os.path.join(_os.environ["FAKE_D_SAVE"], f"ids_{rid}.npy"), ids.astype(np.uint32))
+            json.dump(dict(p, rid=rid, n=int(ids.size), cap_align=512), open(_os.path.join(_os.environ["FAKE_D_SAVE"], f"req_{rid}.json"), "w"))
         t0 = time.time()
         with rx.slk:
             rx.s0.sendall(fr)
