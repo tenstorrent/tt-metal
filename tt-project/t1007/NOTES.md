@@ -14,8 +14,9 @@ on ltx-rt with `ttp push --detach` from the `-land` branch. Deadline for a landi
   `t1007/land1007b.{sha,posted}`).
 - `0d808657ad15` 15:29 PST 11-29: text 4 steps to 15 s on a t2va pipeline (qt4p 17.02 -> 15.94 s, qt4l 15.83 ->
   14.73 s; `t1007/land1007d.{sha,posted}`).
-- start frame 4 steps: commit `b4e392ce4336`, landing by land1007e (run 3701 below); landed once
-  `t1007/land1007e.sha` is there.
+- `b4e392ce4336` 17:09 PST 11-29: start frame 4 steps to 15 s on a t2va pipeline (qi4p 17.61 -> 16.40 s, qi4l
+  16.30 -> 15.27 s; `t1007/land1007e.{sha,posted}`, land1007e rc 0).
+- Not landed: text 8 steps (a miss by the rules, run 3713 below) and start frame 8 steps (not rendered, run 3701).
 
 ## State at 06:50 PST 11-29 (run 3648)
 
@@ -313,3 +314,45 @@ fail on base (the 8-step text row at 362 frames is `False` today), host tests, c
 k` with a plan `default=t2va-mystic025-t2v-15s-8-portrait/1` (expect flags `dddsssss`, 5 sparse forwards), then a
 copy of land1007e.sh with those values. A miss: no landing; numbers and side-by-side mp4s to the coordinator, numbers
 and sheet path to sulphur. Then the final hand-off (table per cell, Full-steps sizing from the 06:50 PST section).
+
+## Run 3713 (18:37 PST 11-29 on): text 8 steps is a miss by the rules; proposal sent, nothing landed; final hand-off
+
+Coordinator update of about 18:40 PST (acked): #997 found on 20 seeds that Sol at 8 steps blurs print on a moving
+object on these weights (ref2va, 6 s and 10 s), so a 3-seed pass cannot clear a text 8-step default at 15 s: no
+landing from qt8p/qt8l, no more renders for them; report the rows as a proposal with playable pairs. The coordinator
+queues the landing itself if #997's can check on a t2va pipeline passes.
+
+Verdict by the rules as written (run 3693's section, commit f4b37c8afba; nothing rewritten), dense -> Sol, 3 seeds:
+- Rule 1 holds: all 12 clips 362 frames at 24 fps, 768x1344 or 1344x768; Sol is faster.
+- `qt8p` (768x1344): clip 30.44 -> 24.76 s (dense forward 3345 ms, sparse 2201 ms, 5 sparse of 8); VBench means
+  subject 0.861 -> 0.868, background 0.905 -> 0.904, imaging 0.783 -> 0.786 (rule 2 holds); background ratio 0.86,
+  -, 1.13 (rule 3 holds; seed 1 has no textured static background); audio: seed 1 Sol 1.4 LU under dense after
+  export, `still quieter`, level on 2 of 3: rule 4 misses.
+- `qt8l` (1344x768): clip 29.16 -> 23.68 s (3344 ms, 2221 ms); VBench subject 0.892 -> 0.892, background 0.915 ->
+  0.902 (-0.013; per seed -0.013, -0.027, +0.001): rule 2 misses; imaging 0.790 -> 0.793; background ratio 1.19,
+  1.07, 1.12 (seed 0 goes to the look: its crop shows the wall as in dense); audio: seed 0 Sol 1.5 LU under dense,
+  level on 2 of 3: rule 4 misses.
+- Look (AI on stills `sbs/qt8*.{frames,crop}.jpg`, nobody played the clips): same scenes and motion, stone and brick
+  walls alike, no seams or blocks. Sign and chalkboard lettering differs between the arms; on qt8p seed 1 the Sol
+  clip gives the walking woman glasses that dense does not have.
+- So both orientations miss, whatever #997's can check says: these rows cannot land the cell by themselves.
+- Time split (reconciles to 0.01 s): qt8p dense = encoder 0.20 + audio 0.07 + set-up 0.17 + forwards 26.75 +
+  decode 3.15 + other 0.10 = 30.44 s; Sol = 0.21 + 0.07 + 0.24 + 21.00 (3 x 3334 + 5 x 2201 ms) + 3.15 + 0.08 =
+  24.75 s against 24.76 s on the clock. qt8l dense forwards 26.75 s of 29.16 s; Sol 21.13 s of 23.68 s.
+
+Sent: the proposal `ttp note` to the coordinator and the numbers with the sheet path to sulphur (note
+e2947bbc06fa2dad, a reply to 77fab95792b0a9ad). Playable pairs, dense left, Sol right, labelled in the picture, no
+audio: `/home/smarton/fasth3/private/sol-mystic-15s-sheet/play/qt8{p,l}.s{0,1,2}.mp4` (362 frames, 24 fps; made by
+`fasth3-cpu python3 -I tt-project/t1007/sbs1007.py <label>=<cell> ...`, detached as `sbs1007` in run 3713, rc 0).
+
+In-tree at 15 s on the 0.25 fuse after this task: reference 4 and 8 steps (ref2va), text 4 and start frame 4 steps
+(t2va) run Sol by default. Text 8 steps on a t2va pipeline runs Sol by default up to 10 s (the preset bound
+`SOL_DEFAULT_ON["10eros-max"]`) and dense at 15 s; start frame 8 steps the same. Sulphur's explicit `H3_SOL_ATTN=1`
+still runs Sol on both at 15 s.
+
+Left, each only on an order:
+- Text 8 steps at 15 s: #997's can check on a t2va pipeline, then more than these 3-seed rows (they miss on audio
+  and on landscape background consistency by their own rules).
+- Start frame 8 steps at 15 s: nothing rendered (`taken-qi8p`, `taken-qi8l` hold `stopped`); #997 took the
+  start-frame 8-step default out at 6 s and 10 s on ref2va, so 15 s has no case today.
+- Nothing of this task runs: chain q, fastq1007a, the watchers and land1007e all ended with rc 0.
