@@ -11,6 +11,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#include "experimental/kernel_args.h"
 #include "groupnorm_reader_rm.hpp"
 
 void kernel_main() {
@@ -64,85 +65,85 @@ void kernel_main() {
     //
     //      // clang-format on
 
-    constexpr uint32_t reduce_receiver_semaphore_id = get_named_compile_time_arg_val("reduce_receiver_semaphore_id");
-    constexpr uint32_t reduce_sender_semaphore_id = get_named_compile_time_arg_val("reduce_sender_semaphore_id");
-
-    constexpr uint32_t num_batch_group = get_named_compile_time_arg_val("num_batch_group");
-    constexpr uint32_t num_batches = get_named_compile_time_arg_val("num_batches");
+    constexpr uint32_t num_batch_group = get_arg(args::num_batch_group);
+    constexpr uint32_t num_batches = get_arg(args::num_batches);
 
     constexpr uint32_t num_groups = num_batch_group / num_batches;
 
-    constexpr uint32_t per_core_N = get_named_compile_time_arg_val("per_core_N");
-    const uint32_t per_core_N_bytes = get_named_compile_time_arg_val("per_core_N_bytes");
-    const uint32_t per_core_N_bytes_with_stride = get_named_compile_time_arg_val("per_core_N_bytes_with_stride");
-    constexpr uint32_t datum_size_bytes = get_named_compile_time_arg_val("datum_size_bytes");
-    constexpr uint32_t per_core_M = get_named_compile_time_arg_val("per_core_M");
-    constexpr uint32_t tile_height = get_named_compile_time_arg_val("TILE_HEIGHT");
+    constexpr uint32_t per_core_N = get_arg(args::per_core_N);
+    const uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
+    const uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
+    constexpr uint32_t datum_size_bytes = get_arg(args::datum_size_bytes);
+    constexpr uint32_t per_core_M = get_arg(args::per_core_M);
+    constexpr uint32_t tile_height = get_arg(args::tile_height);
 
-    constexpr uint32_t block_h = get_named_compile_time_arg_val("block_h");
-    constexpr uint32_t block_w = get_named_compile_time_arg_val("block_w");
-    constexpr uint32_t block_hw = get_named_compile_time_arg_val("block_hw");
+    constexpr uint32_t block_h = get_arg(args::block_h);
+    constexpr uint32_t block_w = get_arg(args::block_w);
+    constexpr uint32_t block_hw = get_arg(args::block_hw);
 
-    constexpr uint32_t num_cols_per_group = get_named_compile_time_arg_val("num_cols_per_group");
-    constexpr uint32_t num_tiles_per_batch = get_named_compile_time_arg_val("num_tiles_per_batch");
+    constexpr uint32_t num_cols_per_group = get_arg(args::num_cols_per_group);
+    constexpr uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
 
-    constexpr uint32_t block_w_last = get_named_compile_time_arg_val("block_w_last");
-    constexpr bool GROUP_SIZE_IS_POWER_OF_2 = get_named_compile_time_arg_val("GROUP_SIZE_IS_POWER_OF_2") == 1;
-    constexpr bool GROUP_SIZE_SMALLER_THAN_TILE_W = get_named_compile_time_arg_val("GROUP_SIZE_SMALLER_THAN_TILE_W") == 1;
-    constexpr uint32_t group_row_offset = get_named_compile_time_arg_val("group_row_offset");
-    constexpr uint32_t num_out_blocks = get_named_compile_time_arg_val("num_out_blocks");
-
-    // 19 and 20 are used in welford version but unused in this version
-    constexpr auto src0_args = TensorAccessorArgs<0>();
-    constexpr auto out_args = TensorAccessorArgs<decltype(src0_args)::next_compile_time_args_offset()>();
+    constexpr uint32_t block_w_last = get_arg(args::block_w_last);
+    constexpr bool GROUP_SIZE_IS_POWER_OF_2 = get_arg(args::GROUP_SIZE_IS_POWER_OF_2) == 1;
+    constexpr bool GROUP_SIZE_SMALLER_THAN_TILE_W = get_arg(args::GROUP_SIZE_SMALLER_THAN_TILE_W) == 1;
+    constexpr uint32_t group_row_offset = get_arg(args::group_row_offset);
+    constexpr uint32_t num_out_blocks = get_arg(args::num_out_blocks);
 
     constexpr uint32_t block_w_minus_one = block_w - 1;
     constexpr uint32_t block_w_minus_two = block_w - 2;
-    constexpr uint32_t tile_width = get_named_compile_time_arg_val("TILE_WIDTH");
+    constexpr uint32_t tile_width = get_arg(args::tile_width);
     constexpr uint32_t tile_w_minux_group_size = tile_width - num_cols_per_group;
     uint32_t row_offset = num_cols_per_group;
     uint32_t index_g_offset = 0;
     uint32_t index_b_offset = 0;
 
-    const uint32_t src_addr = get_arg_val<uint32_t>(0);
-    const uint32_t out_addr = get_arg_val<uint32_t>(1);
-    const uint32_t start_id = get_arg_val<uint32_t>(2);
-    const uint32_t out_start_id = get_arg_val<uint32_t>(3);
-    const uint32_t num_channels_tiles = get_arg_val<uint32_t>(4);
-    const uint32_t mcast_sender_noc_x = get_arg_val<uint32_t>(5);
-    const uint32_t mcast_sender_noc_y = get_arg_val<uint32_t>(6);
+    const uint32_t start_id = get_arg(args::start_id);
+    const uint32_t out_start_id = get_arg(args::out_start_id);
+    const uint32_t num_channels_tiles = get_arg(args::num_channels_tiles);
+    const uint32_t mcast_sender_noc_x = get_arg(args::mcast_sender_noc_x);
+    const uint32_t mcast_sender_noc_y = get_arg(args::mcast_sender_noc_y);
 
-    constexpr uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;    // E[x] partial reduce
-    constexpr uint32_t dfb_ex2_partial_id = tt::CBIndex::c_21;  // E[x] partial reduce
-    constexpr uint32_t dfb_ex_id = tt::CBIndex::c_9;            // E[x] partial reduce
-    constexpr uint32_t dfb_ex_global_id = tt::CBIndex::c_15;    // E[x] global reduce
-    constexpr uint32_t dfb_ex2_id = tt::CBIndex::c_13;          // E[x]^2 partial reduce
-    constexpr uint32_t dfb_ex2_global_id = tt::CBIndex::c_14;   // E[x]^2 global reduce
-    constexpr uint32_t dfb_in0_id = tt::CBIndex::c_0;           // input cb
-    constexpr uint32_t dfb_repack_id = tt::CBIndex::c_26;
-    constexpr uint32_t dfb_repack_out_id = tt::CBIndex::c_31;
-    constexpr uint32_t dfb_out0_id = tt::CBIndex::c_16;
-    constexpr uint32_t dfb_x_id = tt::CBIndex::c_24;
-    constexpr uint32_t dfb_reread_out_id = tt::CBIndex::c_23;
+    constexpr uint32_t dfb_ex_partial_id = dfb::ex_partial;    // E[x] partial reduce
+    constexpr uint32_t dfb_ex2_partial_id = dfb::ex2_partial;  // E[x] partial reduce
+    constexpr uint32_t dfb_ex_id = dfb::ex;                    // E[x] partial reduce
+    constexpr uint32_t dfb_ex_global_id = dfb::ex_global;      // E[x] global reduce
+    constexpr uint32_t dfb_ex2_id = dfb::ex2;                  // E[x]^2 partial reduce
+    constexpr uint32_t dfb_ex2_global_id = dfb::ex2_global;    // E[x]^2 global reduce
+    constexpr uint32_t dfb_in0_id = dfb::in0;                  // input dfb
+#ifdef READER_REPACK
+    constexpr uint32_t dfb_repack_id = dfb::repack;
+    constexpr uint32_t dfb_repack_out_id = dfb::repack_out;
+#endif
+#if defined(READER_REPACK) and defined(UNTILIZE_OUT)
+    constexpr uint32_t dfb_out0_id = dfb::out0;
+#endif
 #ifdef UNTILIZE_OUT
-    // Scratch for the row-major output reread; compute tilizes it into c_23.
-    constexpr uint32_t dfb_reread_rm_id = tt::CBIndex::c_20;
+    // Scratch for the row-major output reread; compute tilizes it into reread_out.
+    constexpr uint32_t dfb_reread_rm_id = dfb::reread_rm;
+#else
+    constexpr uint32_t dfb_reread_out_id = dfb::reread_out;
 #endif
 
     const Noc noc;
-    Semaphore<> reduce_receiver_sem(reduce_receiver_semaphore_id);
-    Semaphore<> reduce_sender_sem(reduce_sender_semaphore_id);
+    Semaphore<> reduce_receiver_sem(sem::reduce_receiver);
+    Semaphore<> reduce_sender_sem(sem::reduce_sender);
     DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
     DataflowBuffer dfb_ex2_partial(dfb_ex2_partial_id);
     DataflowBuffer dfb_ex_global(dfb_ex_global_id);
     DataflowBuffer dfb_ex2_global(dfb_ex2_global_id);
     DataflowBuffer dfb_in0(dfb_in0_id);
+#ifdef READER_REPACK
     DataflowBuffer dfb_repack(dfb_repack_id);
     DataflowBuffer dfb_repack_out(dfb_repack_out_id);
+#endif
+#if defined(READER_REPACK) and defined(UNTILIZE_OUT)
     const DataflowBuffer dfb_out0(dfb_out0_id);
-    DataflowBuffer dfb_reread_out(dfb_reread_out_id);
+#endif
 #ifdef UNTILIZE_OUT
     DataflowBuffer dfb_reread_rm(dfb_reread_rm_id);
+#else
+    DataflowBuffer dfb_reread_out(dfb_reread_out_id);
 #endif
 
     const uint32_t single_tile_size_bytes = dfb_ex_partial.get_tile_size();
@@ -204,7 +205,7 @@ void kernel_main() {
 #ifdef TILIZE_IN
                     // Read once: the tilized group stays in L1 for all three passes.
                     if (cur_read_iteration == 0) {
-                        const auto src_a = TensorAccessor(src0_args, src_addr);
+                        const auto src_a = TensorAccessor(tensor::src);
                         groupnorm_gather_rm_block<tile_width, tile_height, block_w, datum_size_bytes>(
                             noc,
                             src_a,
@@ -219,7 +220,7 @@ void kernel_main() {
                     }
 #else
                     const uint32_t src0_tile_bytes = dfb_in0.get_tile_size();
-                    const auto src_a = TensorAccessor(src0_args, src_addr);
+                    const auto src_a = TensorAccessor(tensor::src);
                     uint32_t l1_write_addr;
                     l1_write_addr = dfb_in0.get_write_ptr();
                     dfb_in0.reserve_back(static_cast<uint16_t>(out_block_hw_normal));
@@ -260,7 +261,7 @@ void kernel_main() {
                         }
                     } else if (cur_read_iteration == 2) {
                         // add or copy with previous output results
-                        const auto dst_a = TensorAccessor(out_args, out_addr);
+                        const auto dst_a = TensorAccessor(tensor::out);
 
                         const uint32_t block_w_curr = index_g_offset == (per_core_N - block_w_last) ? block_w_last : block_w;
 

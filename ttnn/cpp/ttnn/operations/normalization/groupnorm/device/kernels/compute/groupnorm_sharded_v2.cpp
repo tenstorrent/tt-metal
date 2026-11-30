@@ -447,7 +447,7 @@ void kernel_main() {
             // packer-zero contract (e.g. a `pack_tile` / `pack_block`
             // path like welford_groupnorm_sharded_v2.cpp uses), the sharded
             // reader's "single-tile-overwrite trick" must be adjusted accordingly
-            // (e.g. use `zero_whole_cb` from groupnorm_zero_fill.hpp, mirroring the
+            // (e.g. use `zero_whole_dfb` from groupnorm_zero_fill.hpp, mirroring the
             // mcast reader). Same applies to the second REDUCE_SCALAR pack into
             // dfb_ex_partial later in this kernel (variance).
             compute_kernel_lib::
