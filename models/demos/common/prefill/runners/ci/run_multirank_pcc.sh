@@ -352,6 +352,12 @@ case "${MODEL}" in
     ;;
 esac
 
+# A perf-only leg has no golden, but still gates its output: the last rank checks that every KV row of its last cache
+# layer it wrote is finite (deepseek_v3_d_p/tt/runners/output_check.py), and the output gate below demands that verdict.
+if [ "${PERF_ONLY}" = 1 ]; then
+  RUNNER_ENV+=" export PREFILL_CHECK_OUTPUT_FINITE=1;"
+fi
+
 if [ -n "${VARIANT}" ]; then
   [ "${MANIFEST##*/}" = "${RUN_NAME}.json" ] || [ "${MANIFEST##*/}" = "${MODEL}_4x4${VARIANT}.json" ] ||
     { echo "${MODEL} has no ${VARIANT#_} variant" >&2; exit 2; }
@@ -950,6 +956,9 @@ fi
 PCC_GATE_RC=0
 if [ "${PERF_ONLY}" = 1 ]; then
   echo "PCC GATE SKIPPED: ${RUN_NAME} is a perf-only leg (no golden, no KV table)" | tee -a "${GATE_LOG}"
+  # Instead, the last rank's output must be finite: its verdict line, from the rank logs by content.
+  python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
+    --ranklogs "${RANKLOGS}" --output-check "$((EXPECTED_RANKS - 1))" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 else
 python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 import glob, json, math, os, sys

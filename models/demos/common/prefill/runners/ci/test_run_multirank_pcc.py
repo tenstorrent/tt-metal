@@ -153,6 +153,12 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_runner"):
             log.parent.mkdir(parents=True, exist_ok=True)
             with log.open("a") as f:
                 f.write("[pp rank %d] setup complete, entering request loop\n" % rank)
+                # The last rank's output check (output_check.py), when the leg asks for it: TEST_OUTPUT_CHECK picks
+                # its verdict, "none" writes none.
+                verdict = os.environ.get("TEST_OUTPUT_CHECK", "ok")
+                last = int(os.environ.get("TEST_READY_RANKS", "4")) - 1
+                if os.environ.get("PREFILL_CHECK_OUTPUT_FINITE") == "1" and rank == last and verdict != "none":
+                    f.write("[pp rank %d] OUTPUT_FINITE_CHECK %s nonfinite_rows=0 rows=1\n" % (rank, verdict))
     if crash:
         # Rank 1's device times out: it leaves a traceback and an Inspector dump, then hangs in
         # teardown, as in run 40947298596. Only the watchdog's kill ends it. Mid-request, as there,
@@ -218,8 +224,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
         filename_rank = num_ranks if rank == last and mode == "wrong_rank" else rank
         (verdict_dir / ("rank%d.json" % filename_rank)).write_text(json.dumps(verdict))
     (root / "producer_done").touch()
-elif args and args[0].endswith("summarize_ci_run.py") and "--ready-ranks" in args:
-    # The launcher's readiness check runs the real lookup.
+elif args and args[0].endswith("summarize_ci_run.py") and ("--ready-ranks" in args or "--output-check" in args):
+    # The launcher's readiness check and the perf-only output gate run the real lookup.
     os.execv(os.environ["TEST_REAL_PYTHON"], [os.environ["TEST_REAL_PYTHON"], *args])
 elif args and args[0].endswith("summarize_ci_run.py"):
     record("summary")
@@ -1117,6 +1123,31 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("runner not ready within 10s", result.stdout)
         self.assertIn("tt-run never wrote its rankfile: Phase 1 discovery did not finish", result.stdout)
+
+    def test_glm54_gates_the_last_ranks_output_check(self):
+        # A perf-only leg still gates something: the runner is asked for the output check, and the leg passes only on
+        # the last rank's ok verdict.
+        result, records = self.run_harness("glm54")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_CHECK_OUTPUT_FINITE"], "1")
+        self.assertIn("OUTPUT GATE PASS: rank 3 output check ok", result.stdout)
+
+    def test_glm54_fails_on_non_finite_output(self):
+        # Fault control: the last rank found non-finite rows.
+        result, _ = self.run_harness("glm54", extra_env={"TEST_OUTPUT_CHECK": "FAIL"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OUTPUT GATE FAIL: rank 3 output check FAIL", result.stdout)
+
+    def test_glm54_fails_when_the_output_check_did_not_run(self):
+        # A leg whose last rank never reported its check cannot pass green.
+        result, _ = self.run_harness("glm54", extra_env={"TEST_OUTPUT_CHECK": "none"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OUTPUT GATE FAIL: rank 3 output check missing", result.stdout)
+
+    def test_gated_legs_do_not_run_the_output_check(self):
+        # Legs with a golden gate their PCC verdicts; the runner is not asked for the output check.
+        _, records = self.run_harness("glm53")
+        self.assertNotIn("PREFILL_CHECK_OUTPUT_FINITE", self.one_record(records, "runner")["env"])
 
     def test_glm54_demands_a_measurement(self):
         result, _ = self.run_harness("glm54", extra_env={"TEST_TPS": ""})
