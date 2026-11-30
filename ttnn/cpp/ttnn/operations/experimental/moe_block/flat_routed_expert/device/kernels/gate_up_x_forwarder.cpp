@@ -75,7 +75,6 @@ void kernel_main() {
             6,
             flat_options::gate_up_block_bytes,
             flat_options::gate_up_blocks_per_expert,
-            flat_options::gate_up_reads_in_flight,
             mailbox[0],
             mailbox + 1,
             sem(flat_options::gate_up_grant_sem),

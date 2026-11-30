@@ -101,6 +101,110 @@ std::vector<std::vector<uint32_t>> chains(
     }
     return out;
 }
+
+// Weight slots of the gate/up cores balanced by NOC0 link load: per_slot (the nearest-first placement) permuted so the
+// busiest NOC0 link carries the least weight traffic, then the least sum of squared link loads, then the fewest cores
+// off their bank's row. Every weight read response travels NOC0 from its bank's anchor east along the anchor's row,
+// then south down the core's column; the model counts on every link the gate/up cores' reads (1 each: a core reads as
+// many bytes as its slot's other cores) and the down cores' (down_load[d] each, spread evenly over the banks). A core
+// off its bank's row (its responses turn south) read about half as fast as one on it on M3 even on lightly loaded
+// links, so each costs as much as a busy link. Swaps of two cores of different slots, annealed (a fixed seed: the same
+// plan on every host). pos: a core's NOC0 position (column, row) on the NX x NY torus.
+void balance_gate_up_slots(
+    std::vector<std::vector<uint32_t>>& per_slot,
+    const std::vector<Core>& anchors,
+    const std::vector<Core>& gu_all,
+    const std::vector<Core>& down,
+    const std::vector<double>& down_load,
+    const std::function<std::pair<int, int>(const Core&)>& pos) {
+    const uint32_t n_slots = per_slot.size(), n_banks = anchors.size();
+    std::vector<double> load(NOC_X * NOC_Y * 2, 0.0);
+    // the links of the response path from anchor a to core c: east along a's row, then south down c's column
+    const auto for_path = [&](const Core& a, const Core& c, const auto& fn) {
+        const auto [ax, ay] = pos(a);
+        const auto [cx, cy] = pos(c);
+        for (int x = ax; x != cx; x = (x + 1) % NOC_X) {
+            fn((x * NOC_Y + ay) * 2);
+        }
+        for (int y = ay; y != cy; y = (y + 1) % NOC_Y) {
+            fn((cx * NOC_Y + y) * 2 + 1);
+        }
+    };
+    for (uint32_t d = 0; d < down.size(); ++d) {
+        for (const auto& a : anchors) {
+            for_path(a, down[d], [&](int l) { load[l] += down_load[d] / n_banks; });
+        }
+    }
+    std::vector<uint32_t> slot_of, core_of;  // the placed cores (slot-major) and their slots
+    for (uint32_t r = 0; r < n_slots; ++r) {
+        for (uint32_t ci : per_slot[r]) {
+            slot_of.push_back(r);
+            core_of.push_back(ci);
+        }
+    }
+    const auto off_row = [&](uint32_t r, uint32_t ci) { return pos(anchors[r]).second != pos(gu_all[ci]).second; };
+    double sumsq = 0.0;
+    int off = 0;
+    for (uint32_t i = 0; i < core_of.size(); ++i) {
+        for_path(anchors[slot_of[i]], gu_all[core_of[i]], [&](int l) { load[l] += 1.0; });
+        off += off_row(slot_of[i], core_of[i]);
+    }
+    for (double v : load) {
+        sumsq += v * v;
+    }
+    constexpr double kMax = 1e5, kOffRow = 2000.0;
+    const auto cost = [&] { return kMax * *std::max_element(load.begin(), load.end()) + sumsq + kOffRow * off; };
+    // core i's flow out (sign -1) or in (+1)
+    const auto move = [&](uint32_t i, double sign) {
+        for_path(anchors[slot_of[i]], gu_all[core_of[i]], [&](int l) {
+            sumsq += 2.0 * sign * load[l] + 1.0;
+            load[l] += sign;
+        });
+        off += int(sign) * int(off_row(slot_of[i], core_of[i]));
+    };
+    double cur = cost(), best = cur, temp = 5000.0;
+    std::vector<uint32_t> best_core = core_of;
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    const auto next = [&] {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+    const uint32_t n = core_of.size();
+    for (uint32_t it = 0; it < 100000 && n > 1; ++it) {
+        const uint32_t i = next() % n, j = next() % n;
+        const double u = double(next() >> 11) / double(1ull << 53);
+        temp = std::max(50.0, temp * 0.99997);
+        if (slot_of[i] == slot_of[j]) {
+            continue;
+        }
+        move(i, -1.0);
+        move(j, -1.0);
+        std::swap(core_of[i], core_of[j]);
+        move(i, 1.0);
+        move(j, 1.0);
+        const double c = cost();
+        if (c <= cur || u < std::exp((cur - c) / temp)) {
+            cur = c;
+            if (cur < best) {
+                best = cur;
+                best_core = core_of;
+            }
+        } else {  // (undo)
+            move(i, -1.0);
+            move(j, -1.0);
+            std::swap(core_of[i], core_of[j]);
+            move(i, 1.0);
+            move(j, 1.0);
+        }
+    }
+    for (uint32_t r = 0, i = 0; r < n_slots; ++r) {
+        for (auto& ci : per_slot[r]) {
+            ci = best_core[i++];
+        }
+    }
+}
 }  // namespace plan_detail
 using namespace plan_detail;
 
@@ -525,19 +629,18 @@ FlatRoutedExpertPlan make_plan(
     // hops from its bank's anchor (the bank's optimal worker core, next to its endpoint) to the core, the direction its
     // reads' responses travel (exact on this chip: harvesting- and routing-aware); all pairs (slot, core) taken nearest
     // first rather than round-robin nearest (which left the last slots 15-21 hops)
+    const auto coord = flat_reference_coord(mesh_device);
+    const auto hop0 = [&](const Core& a, const Core& b) {
+        return int(tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+            &mesh_device, coord, a, b, tt::tt_metal::NOC::NOC_0));
+    };
     std::vector<std::vector<uint32_t>> per_slot(n_slots);
     std::vector<bool> placed(gu_all.size(), false);
     {
-        const auto coord = flat_reference_coord(mesh_device);
         std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;  // (hops, slot, core)
         for (uint32_t r = 0; r < n_slots; ++r) {
-            const Core anchor = opt.at(r);
             for (uint32_t ci = 0; ci < gu_all.size(); ++ci) {
-                pairs.emplace_back(
-                    tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                        &mesh_device, coord, anchor, gu_all[ci], tt::tt_metal::NOC::NOC_0),
-                    r,
-                    ci);
+                pairs.emplace_back(hop0(opt.at(r), gu_all[ci]), r, ci);
             }
         }
         std::sort(pairs.begin(), pairs.end());
@@ -548,9 +651,28 @@ FlatRoutedExpertPlan make_plan(
             }
         }
     }
+    // M3 (H 6144, I 3072; measured on a LoudBox's chips, the only shape measured): the slots balanced by NOC0 link
+    // load (balance_gate_up_slots), and the cores on their bank's row reading one piece at a time, the rest
+    // gate_up_reads_in_flight - the banks then serve the cores off their row (their responses turn south) more.
+    // Flat us at the 2x4 load, c5120 / c2048: nearest-first 1405 / 1289, balanced 1294 / 1163, + the row depths
+    // 1248 / 1126. Other shapes keep the nearest-first slots, every core gate_up_reads_in_flight.
+    const bool balanced = cfg.hidden == 6144 && cfg.intermediate == 3072;
+    // a core's NOC0 position from logical (0, 0)'s column and row (harvesting-aware: the hops along its row / column)
+    const auto noc0_pos = [&](const Core& c) { return std::pair{hop0(Core(0, c.y), c), hop0(Core(c.x, 0), c)}; };
+    if (balanced) {
+        std::vector<double> down_load(ND);
+        for (uint32_t d = 0; d < ND; ++d) {  // (a down core's weight bytes an expert over a gate/up core's)
+            down_load[d] = double(p.intermediate_tiles * p.down_columns_per_core[d]) /
+                           double(p.hidden_tiles * p.gate_up_weight_tiles_per_row);
+        }
+        const std::vector<Core> anchors(opt.begin(), opt.begin() + n_slots);
+        balance_gate_up_slots(per_slot, anchors, gu_all, p.down_cores, down_load, noc0_pos);
+    }
     for (uint32_t r = 0; r < n_slots; ++r) {
         for (uint32_t ci : per_slot[r]) {
             p.gate_up_cores.push_back(gu_all[ci]);
+            const bool on_row = noc0_pos(gu_all[ci]).second == noc0_pos(opt.at(r)).second;
+            p.gate_up_read_depth.push_back(balanced && on_row ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight);
         }
     }
     for (uint32_t ci = 0; ci < gu_all.size(); ++ci) {

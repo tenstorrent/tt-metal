@@ -5,19 +5,19 @@
 // Gate/up weights read by the gate/up core itself (on NOC0 from its NCRISC, gate_up_x_forwarder.cpp), through a grant /
 // landing-slot protocol with the receiver. Chunk c of the call (load
 // l = c / PER_E, chunk ce = c % PER_E) is read from this core's slot bank once the receiver has granted it (the
-// receiver's grant counter >= c + 1) into landing slot (region of l) x PER_E + ce, DEPTH reads in flight (transaction
-// ids TRID0 ..), and the receiver's DATA count is set as chunks land, in order: the receiver loop
-// (gate_up_core_reader.cpp) and the compute publish blocks by that count.
+// receiver's grant counter >= c + 1) into landing slot (region of l) x PER_E + ce, DEPTH reads in flight (this core's,
+// at most flat_options::gate_up_reads_in_flight; transaction ids TRID0 ..), and the receiver's DATA count is set as
+// chunks land, in order: the receiver loop (gate_up_core_reader.cpp) and the compute publish blocks by that count.
 //
 // Runtime args (kGateUpReadArgs from the index init takes): 0 gate/up weights address (bank-local), 1 bank id, 2 this
-// core's first block in the bank (slot region + block j), 3 chunk bytes (RG blocks), 4 landing ring address
+// core's first block in the bank (slot region + block j), 3 chunk bytes (RG blocks), 4 landing ring address, 5 DEPTH
 #pragma once
 #include <stdint.h>
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "flat_options.hpp"
 
-constexpr uint32_t kGateUpReadArgs = 5;
+constexpr uint32_t kGateUpReadArgs = 6;
 constexpr uint32_t kGateUpReadFirstTrid = 8;  // (x forwarding writes use ids 1..; the h writes id 0)
 
 // The loads list a BRISC hands its NCRISC: [loads, load l's expert | region << 8 ..] in the NCRISC's half of CB 7,
@@ -37,7 +37,6 @@ struct GateUpWeightReads {
         uint32_t a0,
         uint32_t blk_bytes,
         uint32_t per_e_,
-        uint32_t depth_,
         uint32_t n_load,
         const volatile tt_l1_ptr uint32_t* loads_,
         volatile tt_l1_ptr uint32_t* grant_,
@@ -48,7 +47,7 @@ struct GateUpWeightReads {
         land = moe_block_args::arg(a0 + 4);
         blk = blk_bytes;
         per_e = per_e_;
-        depth = depth_;
+        depth = moe_block_args::arg(a0 + 5);
         pbytes = blk / pieces;
         total = n_load * per_e * pieces;
         loads = loads_;

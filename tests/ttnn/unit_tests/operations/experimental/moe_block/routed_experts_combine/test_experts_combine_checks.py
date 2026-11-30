@@ -55,9 +55,9 @@ COMBINE_US = {
     "glm53-8x4-5120": {"uniform": 673.5, "zipf": 1123.9, "hotchip": 2166.5},
     "kimi_k3-4x4-y-2560": {"uniform": 2724.4, "zipf": 2760.0, "hotchip": 3148.6},
     "kimi_k3-8x4-5120": {"uniform": 1447.1, "zipf": 1614.7, "hotchip": 3237.5},
-    "minimax_m3-2x4-2048": {"uniform": 1344.7, "zipf": 1434.4, "hotchip": 1965.2},
-    "minimax_m3-2x4-4096": {"uniform": 1422.0, "zipf": 1802.9, "hotchip": 3070.9},
-    "minimax_m3-2x4-5120": {"uniform": 1496.9, "zipf": 2109.6, "hotchip": 3686.9},
+    "minimax_m3-2x4-2048": {"uniform": 1155.7, "zipf": 1219.1, "hotchip": 1808.2},
+    "minimax_m3-2x4-4096": {"uniform": 1262.4, "zipf": 1733.5, "hotchip": 2911.8},
+    "minimax_m3-2x4-5120": {"uniform": 1338.9, "zipf": 2032.2, "hotchip": 3542.5},
 }
 
 

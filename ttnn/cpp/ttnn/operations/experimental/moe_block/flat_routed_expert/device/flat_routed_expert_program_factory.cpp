@@ -554,13 +554,14 @@ FlatProgramHandles add_flat_routed_expert_program(
                 a.lit(GRANT).lit(cg_).lit(head_xy.size()).lit(GATH).a(FlatAddr::Arena, p.down_h_offset).cat(dyn);
                 // the gate/up weight reads (gate_up_weight_read.hpp, on this core's NCRISC): weights, bank, this core's
                 // first block (block j of its slot's region, which is the whole of bank r's), chunk bytes, landing ring
-                // (the arena's start)
+                // (the arena's start), reads in flight
                 Args gw;
                 gw.a(FlatAddr::GateUp)
                     .lit(r)
                     .lit(j * p.weight_block_tiles * w_tile)
                     .lit(p.column_groups_per_weight_slot * p.weight_block_tiles * w_tile)
-                    .a(FlatAddr::Arena, 0);
+                    .a(FlatAddr::Arena, 0)
+                    .lit(p.gate_up_read_depth.at(ci));
                 add_rt(kr, gc, a);
                 // x ring, predecessor (+ its free word's sem), successor, relay + this core's word there
                 Args f;
