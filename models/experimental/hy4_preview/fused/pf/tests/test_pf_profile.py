@@ -24,6 +24,7 @@ import statistics
 import time
 
 import pytest
+import torch
 from loguru import logger
 
 import ttnn
@@ -350,8 +351,29 @@ def test_profile(mesh_device, rows):
             split(kind, payload)
             seg_bytes.append(used())
 
+        # A capture that an exception leaves OPEN takes the device's close down with it (2026-11-30 18:33: the board
+        # had to be reset). With the fine marks a segment with no program in it would be such an exception, so: one
+        # small program compiled now, and if the capture fails while a segment is open, that program is run into the
+        # segment and the segment closed before the exception goes on.
+        spare = ttnn.from_torch(
+            torch.zeros(1, 1, ttnn.TILE_SIZE, ttnn.TILE_SIZE), layout=ttnn.TILE_LAYOUT, device=mesh, dtype=ttnn.bfloat16
+        )
+        ttnn.deallocate(ttnn.add(spare, spare))
+        ttnn.synchronize_device(mesh)
         ctrl._split = split_and_measure
-        bridge.capture()
+        try:
+            bridge.capture()
+        except BaseException:
+            if ctrl._capturing and ctrl._current_tid is not None:
+                logger.error("HY4_PF the capture failed with a segment open: closing the segment before going on")
+                try:
+                    ttnn.deallocate(ttnn.add(spare, spare))
+                    ttnn.end_trace_capture(mesh, ctrl._current_tid, cq_id=ctrl.cq_id)
+                    ctrl._program.append((ctrl._TRACE, ctrl._current_tid))
+                except BaseException as e:  # noqa: BLE001
+                    logger.error(f"HY4_PF the open segment could not be closed: {e!r}")
+                ctrl._current_tid, ctrl._capturing = None, False
+            raise
         ttnn.synchronize_device(mesh)
         ctrl._split = split
         total_bytes = used()
