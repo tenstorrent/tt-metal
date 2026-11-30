@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 import ttnn
-from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable, StoreUnreachable
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.media_embedding import plan_media_splice, table_height
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
@@ -525,6 +525,44 @@ def test_a_batch_too_large_fails_only_the_image_too_large_alone():
     u16 = lambda r: embs[r.media_key].view(torch.int16).numpy().view(np.uint16)
     want = [run.rows for run in plan_media_splice(refs[1:], chunks, u16, sp, chunk // sp).runs]
     assert len(got) == len(want) and all(np.array_equal(g, w) for g, w in zip(got, want))
+
+
+class DownStore(SizeCappedStore):
+    """Unreachable from fetch_batch call number `down_at` on, as when the master goes down."""
+
+    def __init__(self, embs: dict, down_at: int, cap: int):
+        super().__init__(embs, cap)
+        self.down_at, self.fetches = down_at, 0
+
+    def fetch_batch(self, requests) -> list:
+        self.fetches += 1
+        if self.fetches >= self.down_at:
+            raise StoreUnreachable("Mooncake master is unreachable")
+        return super().fetch_batch(requests)
+
+
+@pytest.mark.parametrize(
+    "down_at, missing, cap, fetches, errors",
+    [
+        (1, False, 1 << 40, 2, [StoreUnreachable] * 3),  # the batch and its one retry
+        (3, True, 1 << 40, 3, [Missing, StoreUnreachable, StoreUnreachable]),  # the probe after one that missed
+        # Too large to read together twice, 6 clean probes, then the second read alone.
+        (10, False, media_format.stored_nbytes(20, HIDDEN), 10, [None, StoreUnreachable, StoreUnreachable]),
+    ],
+    ids=["batch", "probe", "read_alone"],
+)
+def test_an_unreachable_store_stops_the_fetches(down_at, missing, cap, fetches, errors):
+    """Every image not read yet fails as unreachable, with no further fetch; one found missing keeps its error."""
+    keys = [bytes([i]) * 32 for i in range(1, 4)]
+    embs = {k: torch.randn(20, HIDDEN).to(torch.bfloat16) for k in (keys[1:] if missing else keys)}
+    store = DownStore(embs, down_at, cap)
+    refs = [MediaRef(i, 10, 30, k) for i, k in enumerate(keys)]
+
+    values, got = tt_prefill_runtime._fetch_media(store, HIDDEN, refs, isolate=True)
+
+    assert store.fetches == fetches
+    assert [type(got[k]) if k in got else None for k in keys] == errors
+    assert list(values) == [k for k, e in zip(keys, errors) if e is None]
 
 
 def test_missing_media_refetches_the_rest_in_one_batch():

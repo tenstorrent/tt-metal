@@ -38,7 +38,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable, StoreUnreachable
 from models.common.utils import block_cyclic_reorder
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.media_embedding import plan_media_splice, warm_media_refs
@@ -104,10 +104,24 @@ class TtPrefillRuntimeConfig:
         return self.mesh_shape[self.tp_axis]
 
 
+def _probe(reader, keys: list) -> dict:
+    """{key: error} for each key whose first byte cannot be fetched; every key once the store is unreachable."""
+    bad = {}
+    for k in keys:
+        try:
+            reader.fetch_batch([FetchRequest(k, 0, 1)])
+        except StoreUnreachable as down:
+            return {**dict.fromkeys(keys, down), **bad}
+        except (Missing, ValueError, StoreUnavailable) as probe_error:
+            bad[k] = probe_error
+    return bad
+
+
 def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[dict, dict]:
     """({key: rows}, {key: error}) for the forward's refs; without isolate, a failed fetch raises. A key is an error
-    when its value is missing or not image rows, or it cannot be fetched on its own. The rows come from one last
-    fetch_batch, or are copied out of single reads: another host's value is a view the next fetch overwrites."""
+    when its value is missing or not image rows, it cannot be fetched on its own, or the store is unreachable. The rows
+    come from one last fetch_batch, or are copied out of single reads: another host's value is a view the next fetch
+    overwrites."""
     keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
     errors, retried = {}, False
     for _ in range(len(keys) + 2):  # one retry, then each round drops at least one key; the last fetches none
@@ -118,21 +132,22 @@ def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[
             if not isolate:
                 raise
             if not retried and not errors:
-                logger.warning(f"prefill: fetching {len(keys)} media value(s) failed ({batch_error!r}); checking each")
-            bad = {}
-            for k in keys:
-                try:
-                    reader.fetch_batch([FetchRequest(k, 0, 1)])
-                except (Missing, ValueError, StoreUnavailable) as probe_error:
-                    bad[k] = probe_error
+                logger.warning(f"prefill: fetching {len(keys)} media value(s) failed: {batch_error!r}")
+            if isinstance(batch_error, StoreUnreachable):  # retried once, never probed key by key
+                bad = {} if not retried else dict.fromkeys(keys, batch_error)
+            else:
+                bad = _probe(reader, keys)
             if not bad and not retried:
                 retried = True
                 continue
             if not bad:
                 bufs = []
-                for k in keys:
+                for i, k in enumerate(keys):
                     try:
                         bufs.append(bytes(reader.fetch_batch([FetchRequest(k)])[0]))
+                    except StoreUnreachable as down:
+                        errors.update(dict.fromkeys(keys[i:], down))
+                        break
                     except (Missing, ValueError, StoreUnavailable) as read_error:
                         errors[k] = read_error
                 keys = [k for k in keys if k not in errors]

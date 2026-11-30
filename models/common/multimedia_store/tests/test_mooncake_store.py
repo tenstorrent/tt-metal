@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable, StoreUnreachable
 
 if not sys.platform.startswith("linux"):
     pytest.skip("Mooncake publishes Linux wheels only", allow_module_level=True)
@@ -240,19 +240,19 @@ def test_replicated_value_is_unavailable(setup, expect_error):
         reader.fetch(_key(5))
 
 
-def test_unreachable_master_is_unavailable(setup, expect_error):
+def test_unreachable_master_is_unreachable(setup, expect_error):
     client, reader, _, _ = setup
     client.master_up = False
-    with expect_error(StoreUnavailable, "unreachable"):
+    with expect_error(StoreUnreachable, "unreachable"):
         reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
     assert reader.stats.snapshot()["errors"] == 1
 
 
-def test_closed_reader_is_unavailable(setup, expect_error):
+def test_closed_reader_is_unreachable(setup, expect_error):
     _, reader, _, _ = setup
     reader.close()
     for read in (reader.fetch, reader.size):
-        with expect_error(StoreUnavailable, "closed"):
+        with expect_error(StoreUnreachable, "closed"):
             read(_key(1))
 
 
