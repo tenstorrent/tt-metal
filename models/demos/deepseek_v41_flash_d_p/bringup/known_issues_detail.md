@@ -1723,3 +1723,69 @@ The op rows that move at 1024000 (section engram_rows: the prefetch runs at the 
 0.28; tilize 0.33 vs 0.23. Host: a 2048-row piece = alloc + page copy + tilize + ckv_bfp4 (~0.45 ms), ~4 pieces a
 source at 1M, 3 sources. POS_DYNAMIC=off equals 11-19 within noise at every point: the harness (the serving runtime's
 load, the real previous chunk) adds nothing. The fix's numbers: BREADCRUMBS MB.4 and results/MB.4_slowdown.md.
+
+## After a rebase, fork kernels fail the JIT build only at their first model use
+
+- The kernel cache cannot be replayed without a device. `~/.cache/tt-metal-cache/<key>/kernels/<name>/<hash>/` keeps
+  the generated chlkc / defines files but not the compile command, and the compile-time args are passed as
+  `-DKERNEL_COMPILE_TIME_ARGS` (not stored). An older build key (`built/tt-metal-cache8180754491656336024`, 205 kernel
+  names from 2026-11-28) does show which kernel names the model used before the rebase. Compare it with the new key's
+  `kernels/` to list what has not compiled since the rebase.
+- Static pass, to find which APIs changed: `git diff <old merge-base> d8954a394ca -- tt_metal/hw/inc/api
+  ttnn/cpp/ttnn/kernel_lib tt_metal/hw/ckernels/blackhole/metal/llk_api`. Then grep the forks, native ops and model
+  kernels for the removed or changed functions. Found: `reduce_block_max_row_init` in indexer_score and in sdpa
+  compute_common.hpp. The other changed signatures only gained defaulted arguments (add/sub/mul_binary_tile,
+  copy_dest_values). Every quoted `#include` in the 285 kernel files still resolves.
+- Silent change (not a compile error): #63390 made ADDR_MOD_6 an invariant (dest += 2, set once by hw_configure).
+  Per-op inits no longer set it. Only the topk_large_indices fork writes ADDR_MOD_6 (its own copies of the topk_xl
+  headers, +32). Its compute kernel runs no stock op that reads the slot (copy_tile, transpose_dest, pack_untilize).
+  The block-select probe matched.
+- Op sweep, resident runner, 0 model loads. Passed: the 6 native tests (sends, chunk programs, fusions, lowbit, block
+  select, reduce scatter); packed owned_send / range_gather / glued_ops / lane_rows / chunk8192_ops; ckv_bfp4_rows,
+  cwrite_window, grouped_matmul_wo_a, mhc_post fast / v2, moe_head_scatter_columns, gmm_fork_nsub, woa_fork_bank,
+  gmm_native_layer; perf/test_block_select_probe (topk_large_indices, block_gather / block_keys).
+- `tests/packed/test_gather_hide_ops.py` fails with a TypeError: it passes one function where
+  `gather_hide.Split.region` takes lists. This is a stale test, not the rebase.
+- Fork tests under `ttnn/` cannot go through the resident runner. `core/batch.shareable` accepts only `models/` paths.
+  indexer_score's `tests/unit/test_held_mesh.py` (BATCH_SHARED, spec mesh) therefore runs only under the safe runner.
+- The second break surfaced only in the gate's first model unit: sparse_sdpa_compute with SPARSE_SDPA_ROW_BFP4.
+  - #67131 (fe5626bee9d) made `_llk_math_matmul_no_mop_` issue `TTI_REPLAY(offset, replay_buf_len, 0, 0)`, and that
+    length must be a compile-time immediate. It is derived from the operand CBs' tile geometry
+    (`matmul_no_mop_geom`), so it is constant only when the CB ids constant-fold.
+  - The fork picks K per chunk at run time (`cb_k = bfp4_chunk ? cb_k4 : cb_k8`).
+  - Fix: `sdpa_matmul_block_no_mop<true>` takes the full-tile geometry (the LLK's defaults; sparse_sdpa has no tiny
+    tiles) and is used only on those call sites.
+  - The static API diff missed it: the signature did not change, only an argument's constness.
+  - The op sweep missed it: none of the 29 mesh-only tests ran a ROW_BFP4 sparse_sdpa. perf/test_attention_roofline_probe.py
+    does (mesh only).
+
+## A top-k with SFPU index tracking on makes the next program on its cores nondeterministic
+
+How it was localized (P1.1 fix attempt 3). Every probe used the resident model (40 layers, chunk 5120), DET_CHUNKS=2 or
+4 and DET_RUNS=3, through a temporary test that wrapped the model's ops in process. The test was deleted afterwards.
+- A sync after the final-hidden read, a sync after every layer, and syncs before / after every MoE stage: still
+  nondeterministic. So it is not a readback race (OV-89) and not chip skew.
+- Per-layer digests of the layer outputs: chunk 0 is always exact. In chunk 1 the first layer that differs is a
+  re-index layer (24 or 28), with 1-3 rows at first, then about 254 more rows a layer.
+- Per-op digests (every ttnn / ttnn.bringup op output, layers 24-27): every op up to the MoE is exact.
+  ttnn.bringup.moe_block.moe_head's counts / plan / route_words / routing_rows differ on 1-6 rows, while its shared
+  expert output is exact.
+- moe_head called 3 times on the same inputs (syncs between): call 1 differs from calls 2 and 3, which agree. Only in
+  layers 24 / 28 / 32 / 36. With 3 calls the model is bit-identical.
+- An op-level repeat of moe_head (30 calls, DS41 dims, ties forced by duplicated router rows) is deterministic, also
+  right after the fork top-k on the same cores. So it does not reproduce outside the model.
+- INDEX_TOPK_OP=stock gives a bit-identical model for 2 chunks. Order tests: with the fork's result used and the stock
+  op run after it, bit-identical. Also bit-identical with ttnn.add, ttnn.typecast, the stock op at k 512 or 1024, or
+  the fork at k 1024 after it. Not with the fork at k 512 after it.
+- The fork at k 512 takes its K' 512 FusedSegmented body; stock takes FusedEndToEnd. Giving K' 512 the stock selection
+  fixed chunks 0-2 but not chunk 3 (40 chunks: the Classic body). Classic and the fork's K' 512 segmented body are the
+  unfused bodies: their init sets SFPU_CONTROL bit 2 (`_sfpu_load_config32_(0xF, 0x0, 0x4)`), the fused bodies set it
+  to 0, and nothing clears it at the end.
+- Fix: `PACK((ckernel::sfpu::_init_sfpu_config_reg()))` after the kernel body. 4 chunks x 3 runs x 2 prompts
+  bit-identical, states too, with the K' 512 segmented body kept.
+- Not the cause:
+  - a 3-way sync of the fork's LLK copies to main (clean merge, reverted);
+  - binding the program to the mesh (#63526; kept as a port);
+  - pre-filling the moe arena.
+- Open: which instruction of the head reads SFPU_CONTROL before its first SFPU init. Main's stock op has the same
+  unfused bodies (Classic), so it is likely affected too.

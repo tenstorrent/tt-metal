@@ -1,0 +1,74 @@
+{
+ "used": [
+  {
+   "id": "K-67",
+   "how": "checked home / scratch free space and the JIT cache size before blaming the kernels (server.log had an old 'Disk quota exceeded'); 90 GB free, not the cause",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-235",
+   "how": "ruled out the known combine arrival-order nondeterminism pattern for the new determinism failure: that one shifts later layers' states, here every served state is bit-identical (DS41-415)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-237",
+   "how": "relied on the gate's built-in model determinism check (testing/model_determinism.py) to read the regression: final hidden vs states, per chunk",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how to compile every kernel a model uses without a device after a rebase: the cache keeps no compile command or compile-time args (DS41-414 detail)",
+  "fork unit tests under ttnn/ttnn/bringup cannot run on the resident runner (core/batch.shareable accepts only models/ paths), so a fork op check needs a model-side wrapper or a device open",
+  "an LLK change can turn a runtime argument into a required compile-time immediate (#67131 TTI_REPLAY) with no signature change: a static API diff does not find it, only a build of every define combination does",
+  "a per-layer / per-op determinism localizer for the model (which op first differs between two identical runs) usable without editing model tests"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: kernel API call sites ported to main's signatures; the sdpa full-tile path runs the same replay as before"
+  },
+  {
+   "id": "OV-86",
+   "answer": "done",
+   "evidence": "static diff of main's kernel APIs vs forks / native ops / model kernels + 30 mesh-only op tests on the held mesh before any model load: found indexer_score compute_indexer_score.cpp:394 and sdpa compute_common.hpp:225 (reduce_block_max_row_init, #62521), ported as main ported stock sdpa; 29/30 passed (native ops mismatch 0, repeat 0; the failure test_gather_hide_ops is a stale-test TypeError). One more break (sparse_sdpa ROW_BFP4, #67131 TTI_REPLAY immediate) no op test covered; the first gate check showed it, fixed and verified at op level (perf/test_attention_roofline_probe: builds, repeat 0.0) before the second gate check. Each recorded in the fork CHANGELOG as 'API port after rebase onto d8954a394ca'."
+  },
+  {
+   "id": "OV-87",
+   "answer": "done",
+   "evidence": "the sweep used 0 model loads (resident requests 20261130-184543, 20261130-185926, 20261130-190854); model loads only in the two gate checks"
+  }
+ ],
+ "cited_only": [
+  "DS41-414",
+  "DS41-415"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.1",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-11-30T20:09:27",
+  "head": "a317601209a",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.1.fix.2.json",
+   "ttnn/ttnn/bringup/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/indexer_score/tests/unit/test_held_mesh.py",
+   "ttnn/ttnn/bringup/sdpa/CHANGELOG.md",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/compute_common.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/compute_streaming.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_sdpa_compute.cpp"
+  ]
+ }
+}

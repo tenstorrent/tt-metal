@@ -2439,3 +2439,80 @@
   'one' sender is bound by one core's DRAM read rate (2.2 MB per call: ~40-70 us, hidden only with read-ahead);
   'all' senders inside the bounding box wrap round the chip on NoC 0 (DS41-393).
 - Loads: none ("needs no model: an op probe on the held mesh, fixed-seed bfp8 tensors of wo_b's real shapes").
+
+## P1.1 fix (attempt 2): kernel API port after the rebase onto d8954a394ca
+
+- Loads: none for the sweep. It needed no model: each mesh-only op test builds its own op's programs on the held mesh.
+- The gate log showed one compile error: compute_indexer_score.cpp:394 `reduce_block_max_row_init<block_tiles>(out_cb)`.
+  Main's #62521 (5d5bdbbfac1) made the init take `(icb, icb_scaler, ocb)`. On Blackhole the math init ignores the
+  two new CBs, so behaviour is unchanged.
+- Fixes (DS41-414), each ported the way main ported the stock sdpa:
+  - indexer_score: `reduce_block_max_row_init<block_tiles>(acc_cb, scaler_cb, out_cb)`.
+  - sdpa `compute_common.hpp:225`: `reduce_block_max_row_init<cols>(in0_cb, scale_cb, out_cb)`.
+  - Both CHANGELOGs have an "API port after rebase onto d8954a394ca" entry.
+- Sweep (OV-86):
+  - Static: diffed main's compute / dataflow / kernel_lib / llk_api headers and grepped every changed or removed
+    function in the forks, native ops and model kernels. The other changed signatures only gained defaulted
+    arguments. Every quoted `#include` in the 285 kernel files resolves.
+  - Runtime: 29 mesh-only op tests in one resident request (0 model loads; 1 fresh process because the kernel sources
+    changed), then perf/test_block_select_probe. 29 of 30 passed. The native ops' tests showed mismatch 0.
+  - test_packed/test_gather_hide_ops fails with a TypeError (`Split.region` takes lists). It is a stale test, not the
+    rebase.
+- ADDR_MOD_6 invariant (#63390): only the topk_large_indices fork writes the slot. It keeps its own topk_xl header
+  copies, and its kernel runs no stock op that reads the slot.
+- Not built at op level, so the gate's model units compile them first:
+  - indexer_score itself: fork tests cannot go through the resident runner (`core/batch.shareable` accepts `models/`
+    only). The new `tests/unit/test_held_mesh.py` runs it under the safe runner.
+  - slice_write, and ckv_bfp4 (non-rows).
+- Second break, found by the first gate check (packed group): sparse_sdpa_compute with SPARSE_SDPA_ROW_BFP4.
+  - Error: `'__builtin_rvtt_ttreplay' immediate operand 3 is not known at compile time` (main's
+    llk_math_matmul_custom_no_mop.h:614).
+  - Cause: #67131 made the no-mop matmul's replay length an immediate derived from the operand CBs, and the fork
+    picks `cb_k = bfp4_chunk ? cb_k4 : cb_k8` at run time.
+  - Fix: `sdpa_matmul_block_no_mop<full_tiles>` / `blocked_matmul_and_pack<..., full_tiles>` (compute_streaming.hpp,
+    default off), set only on the cb_k matmuls under ROW_BFP4 (`k_full_tiles`). The math takes the LLK's full-tile
+    default geometry, the same replay as for 32x32 CBs.
+  - Checked at op level: perf/test_attention_roofline_probe.py on the held mesh (0 model loads) builds it and repeats
+    bit-exact (`sdpa repeat max |diff| 0.0`).
+- Determinism regression (DS41-415): the first gate check's determinism group (default path, 40 layers, 4 x 8192)
+  failed.
+  - Measured: max |diff| 1.43, chunks 0-2 differ on 774-6094 of 8192 rows, chunk 3 always 0, every layer's served
+    state bit-identical.
+  - Pre-rebase gates were 0.0 (WA.2-WA.4R5, QB.1).
+  - Not caused by the kernel ports: the BH reduce init ignores the new CBs, and the sdpa full-tile change came after
+    that run.
+  - Not localized. That needs a model-level per-layer / per-op comparison, which this step's paths do not allow.
+- Gate check on the final code (second run, 944 s):
+  - Passed, on the packed config: no_rebuild, packed walls (4x2k, 4x1792s), skip positions. For example
+    ladder_lanes4x1792s_device_ms 90.0 at p51200 and 122.3 at p1024000.
+  - FAIL: determinism_max_abs_diff 1.954 (DS41-415, second sample).
+  - MISSING: err_layer / err_final_hidden / top5. test_chunk8192_reference shares the determinism process and did
+    not run after it failed.
+  - Note: the gate uses DS41_PACKED / glued / decoder-skip env only for the perf units. The determinism unit runs the
+    default (unpacked) path.
+- Per-chunk values: none touched (kernel API calls only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.1 --spec $BRINGUP_SPEC --check`.
+
+## P1.1 fix (attempt 3): determinism after the rebase (DS41-415 -> DS41-416)
+
+- Cause: the topk_large_indices fork's unfused bodies leave SFPU index tracking on (SFPU_CONTROL bit 2). These are
+  Classic and the K' 512 segmented body, used for k 512 over long rows.
+  - The re-index layers (24 / 28 / 32 / 36) run that top-k last on its cores before the layer's moe_head.
+  - The head's first call then routed 1-3 rows to other experts, run to run.
+  - Not a readback race (OV-89): a sync after the read changed nothing.
+- Fix (ttnn/ttnn/bringup/topk_large_indices):
+  - compute.cpp: `kernel_main` = the body, then `PACK((ckernel::sfpu::_init_sfpu_config_reg()))`.
+  - Program factory: main's #63526 binding (`CreateProgram(*device)`, `mesh_buffer()`).
+  - Entry in the fork's CHANGELOG. The K' 512 segmented body (DS41-151 speed) is kept.
+- Evidence and method: known_issues_detail.md "A top-k with SFPU index tracking on ...".
+  - The probes were temporary tests on the resident model: op wrappers, per-layer / per-op digests, head repeats, and
+    op orderings after the top-k. They were deleted.
+  - Result before the fix: 4 / 4 sequences differ. After: 4 chunks x 3 runs x 2 prompts bit-identical, states too.
+- Loads: the model stayed resident for the probes. 5 reloads came from the restart after each kernel / C++ change
+  (an LLK merge, the binding, a body revert, the fix). Op-level stress tests ran on the held mesh.
+- Tried and reverted: a 3-way sync of the fork's LLK copies to main (clean, no effect) and the stock K' 512 body
+  selection (fixed chunks 0-2, not the Classic body of chunk 3).
+- Not used: INDEX_TOPK_OP=stock is also deterministic for short rows. It is outside this step's paths, and its
+  Classic body has the same unfused init.
+- Per-chunk values: none touched (one SFPCONFIG at the end of a kernel; host binding only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.1 --spec $BRINGUP_SPEC --check`.

@@ -1,0 +1,84 @@
+{
+ "used": [
+  {
+   "id": "DS41-415",
+   "how": "started from its symptom (served states exact, final hidden of non-last chunks differs) and replaced its open cause with the localized one (DS41-416)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-401",
+   "how": "knew the shipped MoE is MOE_BLOCK_SRC=block (moe_block_v2_adapter on ttnn.bringup.moe_block), so wrapped ttnn.bringup.moe_block's moe_head / dispatch / combine / tail to localize",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-340",
+   "how": "the op-level moe_head stress test in the resident runner set the model's set_max_grid first",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-415",
+   "evidence": "its 'only the last layer's post-state path or the readback can differ' was wrong: with chunk 5120 the first differing layer is a re-index layer (24/28) and later layers' served states differ too; a sync after the readback changed nothing (probe 20261130-202552); cause = moe_head after topk_large_indices with SFPU index tracking left on (entry rewritten)",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "Tensix / SFPU config state persists across programs and compute_kernel_hw_startup does not reset SFPU_CONTROL: an op that leaves index tracking on breaks the next program on its cores (now DS41-416)",
+  "an in-model op tracer for determinism (wrap every ttnn / ttnn.bringup op, digest outputs per layer and chunk, compare repeats) as a framework tool; this attempt built one in a temporary test",
+  "how to tell a cross-program state leak from a race cheaply: repeat the suspect op 3x in place (first call differs, repeats agree = inherited state) and insert any stock op before it"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work; the fix is one SFPCONFIG at the end of the top-k kernel"
+  },
+  {
+   "id": "OV-86",
+   "answer": "n/a",
+   "evidence": "the compile sweep was attempt 2's; this attempt's kernel change (compute.cpp) compiled at its first use in the resident runner (request 20261130-212806, rc 0)"
+  },
+  {
+   "id": "OV-87",
+   "answer": "done",
+   "evidence": "the model stayed resident; reloads happened only when a kernel or C++ change forced a fresh process (5); the op-level checks ran on the held mesh"
+  },
+  {
+   "id": "OV-88",
+   "answer": "done",
+   "evidence": "localized per layer, then per op on the resident model: first divergence = moe_head (suspect 1's MoE block) on 1-6 routing rows in re-index layers, its first call only; cause traced back to the preceding topk_large_indices fork leaving SFPU index tracking on; fixed at the cause (fork kernel), not masked; the MoE block code is unchanged vs the old tip (git diff d657e12bd61: includes only)"
+  },
+  {
+   "id": "OV-89",
+   "answer": "disagree",
+   "evidence": "not a readback race: a synchronize_device after the final-hidden read (and after every layer, and around every MoE stage) left it nondeterministic (probes 20261130-202552, -203104, -204229, -204321); with chunk 5120 the last chunk differs too and later layers' served states differ; the cause is inherited SFPU state (DS41-416)"
+  }
+ ],
+ "cited_only": [
+  "DS41-416"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.1",
+  "role": "fix",
+  "attempt": 3,
+  "agent": "bringup-engineer",
+  "t": "2026-11-30T21:50:56",
+  "head": "a317601209a",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.1.fix.3.json",
+   "ttnn/ttnn/bringup/topk_large_indices/CHANGELOG.md",
+   "ttnn/ttnn/bringup/topk_large_indices/device/kernels/compute.cpp",
+   "ttnn/ttnn/bringup/topk_large_indices/device/topk_large_indices_program_factory.cpp"
+  ]
+ }
+}

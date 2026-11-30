@@ -93,6 +93,14 @@ ALWI void sum_round_tf32_packthread_tile0() {
 // DEST_AUTO_LIMIT); include it first. Only compute_streaming primitives are used.
 #include "compute_common.hpp"
 #include "compute_streaming.hpp"
+// SPARSE_SDPA_ROW_BFP4 picks the K CB per chunk at run time (bf16 / bfp8 window, bfp4 rows): its matmuls take the
+// full-tile no-mop path (compute_streaming.hpp sdpa_matmul_block_no_mop<true>; the replay length must be an immediate
+// since d8954a394ca). Every sparse_sdpa operand is a full 32x32 tile.
+#ifdef SPARSE_SDPA_ROW_BFP4
+constexpr bool k_full_tiles = true;
+#else
+constexpr bool k_full_tiles = false;
+#endif
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "api/dataflow/circular_buffer.h"  // CircularBuffer: COMPILE_FOR_TRISC-aware CB lifecycle
@@ -543,7 +551,7 @@ void kernel_main() {
                         mm_no_mop_init_short(cb_q_in, cb_k, /*transpose=*/true, 1, qsb, q_row_stride);
                         configure_row_pack_width(cb_qk_im, 1);
                         for (uint32_t kt = 0; kt < Skt; ++kt) {
-                            blocked_matmul_and_pack<true, /*in1_stride=*/1, /*out_num_cols=*/KT_stride>(
+                            blocked_matmul_and_pack<true, /*in1_stride=*/1, /*out_num_cols=*/KT_stride, k_full_tiles>(
                                 cb_q_in,
                                 cb_k,
                                 cb_qk_im,
@@ -587,7 +595,7 @@ void kernel_main() {
                         for (uint32_t kt = 0; kt < Skt; ++kt) {
                             tile_regs_acquire();
                             for (uint32_t inner = 0; inner < DHt; ++inner) {
-                                sdpa_matmul_block_no_mop(
+                                sdpa_matmul_block_no_mop<k_full_tiles>(
                                     cb_q_in,
                                     cb_k,
                                     row_base * DHt + inner,
@@ -609,7 +617,7 @@ void kernel_main() {
                         }
 #else
                         for (uint32_t kt = 0; kt < Skt; ++kt) {
-                            blocked_matmul_and_pack<true, /*in1_stride=*/1, /*out_num_cols=*/KT_stride>(
+                            blocked_matmul_and_pack<true, /*in1_stride=*/1, /*out_num_cols=*/KT_stride, k_full_tiles>(
                                 cb_q_in,
                                 cb_k,
                                 cb_qk_im,
@@ -787,7 +795,7 @@ void kernel_main() {
                     for (uint32_t vd = 0; vd < vDHt; ++vd) {
                         tile_regs_acquire();
                         for (uint32_t inner = 0; inner < Skt; ++inner) {
-                            sdpa_matmul_block_no_mop(
+                            sdpa_matmul_block_no_mop<k_full_tiles>(
                                 cb_qk_im,
                                 cb_k,
                                 row_base * Skt + inner,
@@ -809,7 +817,11 @@ void kernel_main() {
                     }
 #else
                     for (uint32_t vd = 0; vd < vDHt; ++vd) {
-                        blocked_matmul_and_pack<false, /*in1_stride=*/scaled_kv ? vDHt : DHt, /*out_num_cols=*/vDHt>(
+                        blocked_matmul_and_pack<
+                            false,
+                            /*in1_stride=*/scaled_kv ? vDHt : DHt,
+                            /*out_num_cols=*/vDHt,
+                            k_full_tiles>(
                             cb_qk_im,
                             cb_k,
                             out_cur.get_cb_id(),

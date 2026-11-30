@@ -500,7 +500,9 @@ FORCE_INLINE void settle_next_program(uint32_t input_cb) {
 
 }  // namespace
 
-void kernel_main() {
+namespace {
+
+FORCE_INLINE void topk_main() {
     const uint32_t num_rows = get_arg_val<uint32_t>(topk_core_args::compute_num_rows);
     constexpr bool row_split = get_named_compile_time_arg_val("row_split") != 0;
     constexpr bool split_whole_rows = get_named_compile_time_arg_val("split_whole_rows") != 0;
@@ -723,4 +725,16 @@ void kernel_main() {
     if (receives_survivor || sends_survivor) {
         settle_next_program(input_cb);
     }
+}
+
+}  // namespace
+
+void kernel_main() {
+    topk_main();
+    // DS41-416 (P1.1, after the rebase onto d8954a394ca): the unfused top-k bodies (Classic, and the fork's K' 512
+    // segmented body) leave SFPU index tracking on (SFPU_CONTROL bit 2, set by their init). Every SFPU op init
+    // resets that register, but the next program on these cores can run work before any SFPU init that reads it
+    // (deepseek_v41_flash_d_p: the following moe_head's first call picked other experts for 1-3 rows, run to run).
+    // Back to the reset value once the kernel is done; PACK finishes last, after every SFPU instruction of the op.
+    PACK((ckernel::sfpu::_init_sfpu_config_reg()));
 }

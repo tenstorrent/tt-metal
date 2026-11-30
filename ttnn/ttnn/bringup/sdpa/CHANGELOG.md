@@ -612,3 +612,29 @@ Build fixes after fork_op.py (no behaviour change):
   fork suite on the 8x4 (PACKED_RULES).
 - Files: device/sparse_sdpa_lanes_device_operation.hpp, device/sparse_sdpa_lanes_device_operation.cpp,
   sparse_sdpa.hpp, sparse_sdpa.cpp, sdpa_nanobind.cpp, README.md
+
+### API port after rebase onto d8954a394ca (reduce_block_max_row_init)
+- What: `reduce_c` (the row max) in `device/kernels/compute/compute_common.hpp` calls
+  `reduce_block_max_row_init<cols>(in0_cb, scale_cb, out_cb)`, exactly main's port of the stock sdpa's
+  `compute_common.hpp:225` for #62521 (5d5bdbbfac1: the init takes the input and scaler CBs before the output CB; on
+  Blackhole the math init ignores them). Behaviour unchanged.
+- Why: the old one-argument call no longer compiles after the rebase (any kernel instantiating that template).
+- Needed by: deepseek_v41_flash_d_p P1.1 (batching branch baseline after the rebase)
+- Files: device/kernels/compute/compute_common.hpp
+
+### API port after rebase onto d8954a394ca (no-mop matmul replay length is an immediate)
+- What: `sdpa_matmul_block_no_mop<full_tiles>` and `blocked_matmul_and_pack<..., full_tiles>` (compute_streaming.hpp,
+  default false = the stock `matmul_block_no_mop` call as before). With `full_tiles` the unpack reads the real CBs
+  and the math calls `_llk_math_matmul_no_mop_<fidelity, MM_THROTTLE>(idst, ct, rt)` with the LLK's full-tile
+  default geometry. That is the replay `matmul_block_no_mop` derives for 32x32 CBs (length 16, no partial face), so
+  the arithmetic is unchanged. sparse_sdpa_compute.cpp sets it (`k_full_tiles`) on every matmul whose in1 is
+  `cb_k` when SPARSE_SDPA_ROW_BFP4 is defined, where `cb_k = bfp4_chunk ? cb_k4 : cb_k8` (or `cb_k_in`) is chosen
+  at run time. Every sparse_sdpa operand is a full tile (no tiny tiles in its program factory).
+- Why: main's #67131 (fe5626bee9d) replaced `lltt::replay(offset, len)` (len at run time) with
+  `TTI_REPLAY(..., replay_buf_len, ...)` (an instruction immediate) in `_llk_math_matmul_no_mop_`. The length comes
+  from the operand CBs' tile geometry, so a runtime CB id no longer builds: `'__builtin_rvtt_ttreplay' immediate
+  operand 3 is not known at compile time` (llk_math_matmul_custom_no_mop.h:614, from sparse_sdpa_compute.cpp:612).
+- Needed by: deepseek_v41_flash_d_p P1.1 (batching branch baseline after the rebase)
+- Run: the model's perf/test_attention_roofline_probe.py on the 8x4 held mesh (ROW_BFP4 sparse_sdpa, repeat
+  determinism), then the P1.1 gate (accuracy, determinism).
+- Files: device/kernels/compute/compute_streaming.hpp, device/kernels/compute/sparse_sdpa_compute.cpp

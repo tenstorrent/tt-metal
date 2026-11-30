@@ -1697,3 +1697,36 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   model_bringup's 2799 commits onto it, C build + fix commits, D batching's 177 commits onto the rebased fork point.
   Shared history rebased once (owner asked why model_bringup first: batching = model_bringup @ bcab6af973b + 177).
 - Phase 1 tasks drafted (P1.1-P1.8 batching, MB.P1 model_bringup); queued when the rebased branches land.
+- 18:05 rebase DONE (agent, scratch worktree; report kept in the session scratchpad, summary here): helper library
+  rebase/llk 9196266b39a (212/212; carried re-applied on main code: precompile hook, defer_compile, CompileProgram);
+  model_bringup 2797/2799 (MoE block [2/6], [6b/6] empty: in main) + 6 fix commits ("Fix ... after rebase onto
+  d8954a394ca": main's moe_block op dir restored exactly, generic_op compile/run, Program::append, rotary fork Metal 2.0,
+  flat_routed_expert link, 230 deprecated tt-metalium includes) -> 6c4500f9eeb; batching 177/177 clean + the same fixes
+  -> af502ce8db0. Builds ninja -k 0 rc 0, imports OK; selftests 17 failed / 870 passed (the same 17 fail on the old tip).
+  Taken main's side: 26 files of deepseek_v3_d_p / common/prefill / moe_block op tests (our MoE-block PR copy). Kept the
+  branch's run_safe_pytest.sh / tt-probe.sh (llk2711's #65123 / #62701 not merged). Device kernels not compiled by the build.
+- 18:22 dnijemcevic/model_bringup -> 6c4500f9eeb, dnijemcevic/model_bringup_batching -> af502ce8db0 (+ ledger a317601209a);
+  batching rebuilt in the main tree (clean build), import OK; worktree removed. Phase 1 queued (validate: valid).
+- 18:3x resident runner started (ready in 20 s; RAM 44 GB used, 328 avail); orchestrator resume --until P1.1b (tmux orch_p1).
+- 18:39 P1.1 unit test_determinism FAIL (227 s): device-kernel JIT errors after the rebase (indexer_score fork:
+  reduce_block_max_row_init signature changed on main). Classification: rebase API port (model/fork code). Fix attempt 1
+  aborted by me (OV-87) with note OV-86: sweep every kernel compile error at op level first, no model load per error.
+  Fix attempt 2 running (paths: ttnn/ttnn/bringup).
+- 18:49 heartbeat: P1.1 fix attempt 2 active (indexer_score + sdpa kernels ported so far, op-level held-mesh test added); RAM used 49 GB; / 90G free.
+- 19:19 heartbeat: P1.1 fix attempt 2 running its gate check on the resident runner (model loaded: RAM used 248 GB, avail 123); 10 files changed (indexer_score, sdpa kernels + CHANGELOGs, knowledge); / 88G free.
+- 19:41 heartbeat: P1.1 fix attempt 2 iterating (6 runner requests; last determinism check 19:24 rc 1); RAM used 62 GB; / 88G free.
+- 19:45 P1.1: the agent's 19:24 determinism check shows REAL nondeterminism after the rebase (max abs diff 1.95, 231M elements, 4 chunks; old tip exact). Note OV-88 for any next attempt: localize per layer; suspects MoE (main's moe_block restored / [2/6] dropped), kernel_lib under the ported kernels, fabric.
+- 19:55 P1.1 attempt 2 ended unresolved (DS41-415: served states exact, last chunk exact, final hidden of chunks 0-2 differs). Note OV-89: likely a readback race (next chunk overwrites the final hidden buffer before the read completes; main changed read / event semantics?); test with a sync after the read on a few layers.
+- 20:11 heartbeat: P1.1 attempt 2 agent exited; orchestrator gating it (runner restarted); RAM 253 GB used; / 88G free.
+- 20:19 heartbeat: P1.1 gate of attempt 2 running (model loaded); RAM used 253 GB; / 88G free.
+- 20:24 P1.1 gate (attempt 2's code): determinism FAIL again (perf units pass). Fix attempt 3 started with OV-88 / OV-89 (localize; readback race).
+- 20:5x OWNER: find where the determinism issue is; no bailing out on an attempt cap. Plan (overseer): override the cap
+  (`orchestrator resume --attempts N`) as long as attempts make progress; (1) readback race vs compute: repeat with a
+  blocking read / sync after the final-hidden read (few layers, minutes); (2) if compute: first differing layer, then op,
+  between two repeats (per layer on the runner); (3) diff that op / runtime path 8a317f39a8d vs d8954a394ca, confirm with
+  the op alone in a loop; (4) if not localizable in the model: bisect main for that op / runtime path. Verified: the MoE
+  fork ttnn.bringup.moe_block is unchanged by the rebase except include paths; main's experimental/moe_block (main's
+  version restored) is not on the shipped path.
+- 20:52 heartbeat: P1.1 attempt 3 localizing: real compute differences (moe_head repeat diffs at L24/28/32/36; first differing layer state L37 window); a 5120 probe is exact; current lead: main's LLK change on ADDR_MOD_7 (ops must restore the slot; kernels relying on another op's init). RAM used 69 GB; / 87G free.
+- 21:19 heartbeat: P1.1 attempt 3 localized to the indexer top-k (topk_large_indices fork: stale LLK copy vs main's LLK rework / ADDR_MOD_7 restore rule); factory aligned to stock except the K'512 extension; rebuilt; determinism probe running. RAM used 64 GB; / 87G free.
+- 21:51 P1.1 attempt 3: OV-89 (readback race) DISAGREED with evidence and closed: syncs everywhere change nothing; real compute nondeterminism; at 5120 too (first differing layer 24/28, re-index layers; later served states differ). DS41-415 corrected by the agent. Work continues on the indexer top-k fork.
