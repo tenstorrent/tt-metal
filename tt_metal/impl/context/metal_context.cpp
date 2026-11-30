@@ -74,8 +74,7 @@ bool teardown_registered_after_silicon_open = false;
 
 void register_exit_teardown() {
     std::atexit([]() {
-        // Don't check device count because the destruction order is complicated and we can't guarantee that the
-        // client isn't holding onto devices on process exit.
+        // Exit closes any devices still open instead of throwing.
         MetalContext::destroy_all_instances(false);
     });
     install_simulator_exit_guard();
