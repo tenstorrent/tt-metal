@@ -260,7 +260,14 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
     }
 
     const uint32_t M = stripes_are_rows ? a_logical[-1] : a_logical[-2];
-    const uint32_t K = (stripes_are_rows ? a_logical[-2] : a_logical[-1]) * attributes.ring_size;
+    const uint32_t K_per_device = stripes_are_rows ? a_logical[-2] : a_logical[-1];
+    const uint32_t K = K_per_device * attributes.ring_size;
+    // The shards are gathered tile by tile, so one that ends inside a tile would leave padding inside K.
+    TT_FATAL(
+        !gather_in1 || attributes.ring_size == 1 || K_per_device % TILE_WIDTH == 0,
+        "all_gather_minimal_matmul_async gather_in1 requires K per device ({}) to be a multiple of {}",
+        K_per_device,
+        TILE_WIDTH);
     // When FSDP fusion is active, the weight is sharded along K across `fsdp_ring_size`
     // devices, so the per-device weight only holds K/fsdp_ring_size of the K dim.
     const uint32_t K_w = gather_in1 ? w_logical[-1] : w_logical[-2] * attributes.fsdp_ring_size;

@@ -413,3 +413,7 @@ def test_all_gather_minimal_matmul_fabric2d_gather_in1_rejections(mesh_device, e
             _run_gather_in1(mesh_device, **case, transpose_b=False, **unsupported)
     with expect_error(RuntimeError, "gather_in1 requires subblock_h"):
         _run_gather_in1(mesh_device, **dict(case, subblock_h=2, subblock_w=4), transpose_b=False)
+    # 48 of K per device: every shard ends inside a tile.
+    for transpose_b in (False, True):
+        with expect_error(RuntimeError, "gather_in1 requires K per device"):
+            _run_gather_in1(mesh_device, **dict(case, K=4 * 48), transpose_b=transpose_b)
