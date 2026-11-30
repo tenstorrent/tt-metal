@@ -159,6 +159,70 @@ def segments_replay(stack, ids, start, end, say):
 
 @galaxy
 @pytest.mark.timeout(0)
+def test_two_stacks_build_on_the_mock(mesh_device):
+    """The mock's part of two stacks in one process: the long stack and the short one built in turn on one set of
+    weights (the memo, the routed experts too) and one pair of cache tensors, the short one under a TT_CCL of its
+    own; both warm passes compile. No capture, nothing runs (and no sub-device window: the mock cannot load one)."""
+    if not is_mock():
+        pytest.skip("the mock's test; on the board two stacks are the ladder's (test_ladder)")
+    import contextlib
+
+    from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
+    from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
+
+    mesh, n = mesh_device, TD.LAYERS
+    rows = int(os.environ.get("HY4_PREFILL_SHORT", "1024"))
+    mtp = {"mtp_levels": 1} if os.environ.get("HY4_PROMPT_ENTRIES", "0") == "1" else {}
+    keep = ttMLA._sub_device_manager
+    ttMLA._sub_device_manager = contextlib.contextmanager(lambda self, manager_id: (yield))
+    os.environ["TT_SPARSE_MLA_OVERLAP_PROFILE"] = "off"
+    shared = first = second = None
+    try:
+        if SHARED:
+            from models.experimental.hy4_preview.fused.moe.shared import SharedLayers
+
+            shared = SharedLayers(mesh, SHARED)
+            shared.register()
+        memo = pb.WeightMemo()
+        common = dict(num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout="tp32", overlap_dispatch=False, memo=memo, **mtp)
+        d0 = pb.dram(mesh)
+        first = pb.PrefillBridge(mesh, **common).build()
+        d1, after_first = pb.dram(mesh), (memo.hits, memo.misses, memo.routed_hits, memo.routed_misses)
+        l1_before, small_before = set(RS.buffers(mesh, "L1")), pb.l1_small(mesh)["allocated"]
+        second = pb.PrefillBridge(mesh, chunk=rows, cache_chunk=pb.CHUNK, own_ccl=True, caches_from=first, **common).build()
+        d2 = pb.dram(mesh)
+        kept = sorted(set(RS.buffers(mesh, "L1")) - l1_before)
+        logger.info(
+            f"HY4_SP2 two stacks on the mock: main-L1 buffers the short stack holds after its build: {kept or 'none'}; "
+            f"L1_SMALL in use {small_before} -> {pb.l1_small(mesh)['allocated']} of {pb.l1_small(mesh)['bytes']} B a core"
+        )
+        assert not kept, f"the short stack holds main-L1 buffers a pass of the long stack can write over: {kept[:6]}"
+        mine, theirs = second._ccl, get_tt_ccl(mesh)
+        logger.info(
+            f"HY4_SP2 two stacks on the mock [{n} layers, shared {SHARED or 'none'}, {4096} and {rows} rows]: the long "
+            f"stack + {1e3 * (d1['allocated_gb'] - d0['allocated_gb']):.0f} MB a chip (mock books), the short one + "
+            f"{1e3 * (d2['allocated_gb'] - d1['allocated_gb']):.0f} MB; weight files: the first build loaded "
+            f"{after_first[1]} (routed-expert layers {after_first[3]}), the second took {memo.hits - after_first[0]} from "
+            f"the memo and loaded {memo.misses - after_first[1]} (routed-expert layers taken {memo.routed_hits - after_first[2]}, "
+            f"loaded {memo.routed_misses - after_first[3]}); the short stack's TT_CCL is its own: {mine is not None and mine is not theirs}"
+        )
+        assert mine is not None and mine is not theirs, "the short stack has no TT_CCL of its own"
+        assert mine.cache_restripe is not None and theirs.cache_restripe is None
+        assert second.kv_caches is first.kv_caches and second.stripe.block == first.stripe.block == 128
+        assert memo.hits > after_first[0] and memo.routed_misses == after_first[3], "the second build loaded routed experts of its own"
+        assert memo.misses - after_first[1] <= 3, f"the short stack loaded {memo.misses - after_first[1]} weight files of its own"
+    finally:
+        ttMLA._sub_device_manager = keep
+        os.environ.pop("TT_SPARSE_MLA_OVERLAP_PROFILE", None)
+        for bridge in (second, first):
+            if bridge is not None:
+                bridge.close()
+        if shared is not None:
+            shared.close()
+
+
+@galaxy
+@pytest.mark.timeout(0)
 def test_ladder(mesh_device):
     if is_mock():
         pytest.skip("the prefill stack does not run on the mock: the ladder is the board's")

@@ -86,6 +86,23 @@ def test_host_restripe_lands_in_the_stripe():
                     assert int(stripe.chip(pos)) // TP == r, (slab, start, r, j, pos)
 
 
+def test_host_stack_choice():
+    """A pass goes to the stack with the fewest rows that holds it; a short stack on caches of its own takes none."""
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+
+    model = PrefillDecodeModel.__new__(PrefillDecodeModel)
+    model.stacks = [{"rows": 4096, "pf": "long"}, {"rows": 1024, "pf": "short"}]
+    model.short_routed = True
+    assert [model._stack_for(n) for n in (1, 32, 956, 1024, 1025, 1600, 4096)] == ["short"] * 4 + ["long"] * 3
+    assert (model.stacks[0]["passes"], model.stacks[1]["passes"]) == (3, 4)
+    model.short_routed = False  # (the ladder's R1 / R2: the second stack on caches of its own)
+    assert [model._stack_for(n) for n in (32, 1024, 4096)] == ["long"] * 3
+    model.stacks, model.short_routed = [{"rows": 2048, "pf": "alone"}], True  # (the short stack alone)
+    assert model._stack_for(2048) == "alone"
+    with pytest.raises(ValueError):
+        model._stack_for(2049)
+
+
 # ------------------------------------------------------------------------------------------------ helpers
 def per_chip(mesh, host, dtype, layout, memory_config=None):
     """host [32, ...]: one slice a chip (row-major mesh order)."""

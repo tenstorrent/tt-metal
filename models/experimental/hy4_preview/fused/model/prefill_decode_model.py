@@ -311,7 +311,16 @@ class PrefillDecodeModel:
                         **({"caches_from": self.stacks[0]["bridge"]} if i > 0 and short_caches == "shared" else {}),
                     )
                     self.stacks.append({"rows": rows, "bridge": bridge, "pf": None})
+                    l1_before = set(RS.buffers(mesh_device, "L1"))
                     bridge.build()
+                    if i > 0:
+                        # A later stack may keep NOTHING in main L1: the earlier stack's programs were compiled
+                        # without it and write over it (its TT_CCL's semaphores are in L1_SMALL for that reason).
+                        kept = sorted(set(RS.buffers(mesh_device, "L1")) - l1_before)
+                        assert not kept, (
+                            f"prefill stack {i} holds {len(kept)} buffers in main L1 after its build (a pass of an "
+                            f"earlier stack can write over them): {kept[:6]}"
+                        )
                     if self.on_stack_built is not None:  # (a test's look at the device between two builds)
                         self.on_stack_built(self, i)
                     d1 = pb.dram(mesh_device)
@@ -964,9 +973,10 @@ class PrefillDecodeModel:
         prefill stacks TRACE_REGION_TWO) and build the model on it; the mesh is then this object's to close."""
         from tt_py_test_utils_common.device_params import get_updated_device_params
 
-        if trace_region_size is None:
-            two = kwargs.get("prefill_short") is not None and kwargs.get("prefill_long", True)
-            trace_region_size = TRACE_REGION_TWO if two else TRACE_REGION
+        if trace_region_size is None:  # (the switch by argument or, as __init__ reads it, by the environment)
+            short = kwargs.get("prefill_short") or int(os.environ.get("HY4_PREFILL_SHORT", "0"))
+            long = kwargs.get("prefill_long", "prefill_short" in kwargs or os.environ.get("HY4_PREFILL_LONG", "1") != "0")
+            trace_region_size = TRACE_REGION_TWO if short and long else TRACE_REGION
 
         # (HY4_RING_EXTRA=16384: the kernel config ring that much longer, fused/model/program.py worker_l1_size,
         # goal50/model2/REQUEST_RING.md. The DEFAULT ring unless it is set: the one serving life on the longer ring,

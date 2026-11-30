@@ -505,12 +505,20 @@ class PrefillBridge:
 
             mesh_id = bridge.mesh_device.id()
             outer = CCL._tt_ccl_cache.pop(mesh_id, None)
-            if bridge._ccl is not None:
-                CCL._tt_ccl_cache[mesh_id] = bridge._ccl
+            if bridge._ccl is None:
+                # Made here, not by the stack's first get_tt_ccl: its global semaphores go into L1_SMALL. Another
+                # stack's programs are compiled by now, and their circular buffers and L1 arenas (the routed expert
+                # takes every free byte of L1) write over main L1 allocated behind them.
+                import ttnn
+
+                small = ttnn.get_memory_view(bridge.mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank > 0
+                assert small, "a stack's own TT_CCL keeps its semaphores in L1_SMALL: the mesh has no such region"
+                bridge._ccl = CCL.TT_CCL(bridge.mesh_device, semaphore_buffer_type=ttnn.BufferType.L1_SMALL)
+            CCL._tt_ccl_cache[mesh_id] = bridge._ccl
             try:
                 yield
             finally:
-                bridge._ccl = CCL._tt_ccl_cache.pop(mesh_id, bridge._ccl)
+                CCL._tt_ccl_cache.pop(mesh_id, None)
                 if outer is not None:
                     CCL._tt_ccl_cache[mesh_id] = outer
 

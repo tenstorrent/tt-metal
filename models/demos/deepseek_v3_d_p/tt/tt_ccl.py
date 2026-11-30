@@ -92,8 +92,15 @@ class TT_CCL:
     def __init__(
         self,
         mesh_device,
+        semaphore_buffer_type=None,
     ):
+        """semaphore_buffer_type: None (every model's default): the global semaphores go where
+        ttnn.create_global_semaphore puts them (main L1). ttnn.BufferType.L1_SMALL: all of this object's semaphores
+        in the mesh's L1_SMALL region: for a SECOND stack's TT_CCL in one process, made when the first stack's
+        programs are already compiled: their circular buffers and L1 arenas were laid out without these semaphores
+        and write over whatever main L1 is allocated behind them."""
         self.mesh_device = mesh_device
+        self.semaphore_buffer_type = semaphore_buffer_type
         full_compute_grid = self.mesh_device.compute_with_storage_grid_size()
         self.sub_device_crs = ttnn.CoreRangeSet(
             {
@@ -110,7 +117,7 @@ class TT_CCL:
         self.ring_attention_ccl_core_grid_offset = (full_compute_grid.x - 1, 0)
 
         # create global semaphore handles
-        self.ring_attention_ccl_semaphore_handles = create_global_semaphores(mesh_device, self.sub_device_crs, 0)
+        self.ring_attention_ccl_semaphore_handles = [self._global_semaphore() for _ in range(2)]
 
         self.barrier_semaphore_idx = [0, 0, 0]
         self.barrier_semaphore_handles = [[], [], []]
@@ -125,17 +132,11 @@ class TT_CCL:
         for i in range(3):
             # double buffered semaphores
             for _ in range(2):
-                self.barrier_semaphore_handles[i].append(
-                    ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0)
-                )
+                self.barrier_semaphore_handles[i].append(self._global_semaphore())
 
-                self.ag_semaphore_handles[i].append(
-                    [ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0) for _ in range(2)]
-                )
+                self.ag_semaphore_handles[i].append([self._global_semaphore() for _ in range(2)])
 
-                self.rs_semaphore_handles[i].append(
-                    [ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0) for _ in range(3)]
-                )
+                self.rs_semaphore_handles[i].append([self._global_semaphore() for _ in range(3)])
 
         # Single, stable-address reduce_scatter INTERMEDIATE accumulator, shared by ALL layers'
         # shared experts. Giving the shared-expert reduce_scatter a persistent, fixed-address
@@ -201,6 +202,13 @@ class TT_CCL:
         # ready/data_valid pair for MLA's TP high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
         self.mla_high_bw_gather_semaphores = None
 
+    def _global_semaphore(self):
+        """One global semaphore on every worker core, zero: in main L1 (the default), or where
+        ``semaphore_buffer_type`` says."""
+        if self.semaphore_buffer_type is None:
+            return ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0)
+        return ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0, self.semaphore_buffer_type)
+
     def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links):
         resources = self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links)
         index = resources["next"]
@@ -229,7 +237,7 @@ class TT_CCL:
         if resources is None:
             pairs = []
             for _ in range(2):
-                semaphores = [ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0)]
+                semaphores = [self._global_semaphore()]
                 stats = ttnn.experimental.dit_fused_distributed_rmsnorm_create_stats_buffer(
                     x, cluster_axis, self.mesh_device, num_links=num_links, weight=weight
                 )
@@ -255,9 +263,7 @@ class TT_CCL:
             channels = ttnn.experimental.deepseek_prefill.hybrid_routed_expert_moe_channel_semaphore_count(
                 self.mesh_device
             )
-            self.combine_overlap_semaphores = tuple(
-                ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0) for _ in range(3 + channels)
-            )
+            self.combine_overlap_semaphores = tuple(self._global_semaphore() for _ in range(3 + channels))
             # Every chip must have zeroed its copies before any neighbour bumps them.
             ttnn.synchronize_device(self.mesh_device)
         return self.combine_overlap_semaphores
