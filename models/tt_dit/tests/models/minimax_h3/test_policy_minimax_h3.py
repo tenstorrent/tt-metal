@@ -625,3 +625,12 @@ def test_sampler_is_euler_unless_the_switch_or_a_listed_job_says_lcm(monkeypatch
     assert policy.sampler({policy.SAMPLER_ENV: "lcm"}, None, ("image", 4), None) == "lcm"
     with expect_error(ValueError, "MINIMAX_H3_SAMPLER"):
         policy.sampler({policy.SAMPLER_ENV: "LCM"}, "w", ("text", 8), "dense")
+
+
+def test_refine_steps_is_zero_unless_the_switch_names_a_count(expect_error):
+    assert policy.refine_steps({}) == 0
+    assert policy.refine_steps({policy.REFINE_STEPS_ENV: "0"}) == 0
+    assert policy.refine_steps({policy.REFINE_STEPS_ENV: "3"}) == 3
+    for raw in ("", "-1", "3.0", "on"):
+        with expect_error(ValueError, "MINIMAX_H3_REFINE_STEPS"):
+            policy.refine_steps({policy.REFINE_STEPS_ENV: raw})

@@ -32,7 +32,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     lowres_noise_rows,
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
-from ....pipelines.minimax_h3.policy import EROS_MAX_V1_TURBO, SolSchedule, sol_schedule
+from ....pipelines.minimax_h3.policy import EROS_MAX_V1_TURBO, REFINE_STEPS_ENV, SolSchedule, sol_schedule
 from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
 from .test_decode_order_minimax_h3 import _pipeline as _decode_pipeline
 
@@ -195,6 +195,93 @@ def test_lowres_stage_never_runs_sol():
     assert all(
         pipeline._is_sol_dense_step(step, first_stage=True, num_latent_frames=1, keyframes=False) for step in range(4)
     )
+
+
+def _refine_pipeline(calls=None, cls=MiniMaxH3Pipeline):
+    pipeline = _stage_pipeline(calls)
+    pipeline.__class__ = cls
+    pipeline._pdd, pipeline.hyperflow = None, None
+    pipeline.video_shift, pipeline.audio_shift = 12.0, 3.0
+    pipeline.audio_config = {"latent_channels": 3}
+    return pipeline
+
+
+def test_no_refine_pass_unless_the_switch_names_one_and_the_jobs_own_steps_never_change(monkeypatch):
+    pipeline = _refine_pipeline()
+    monkeypatch.delenv(REFINE_STEPS_ENV, raising=False)
+    assert pipeline._refine_schedulers() is None
+    unset = [schedule.sigmas for schedule in pipeline._build_schedulers(9)]
+    monkeypatch.setenv(REFINE_STEPS_ENV, "0")
+    assert pipeline._refine_schedulers() is None
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    assert all(torch.equal(schedule.sigmas, was) for schedule, was in zip(pipeline._build_schedulers(9), unset))
+
+
+def test_three_refine_forwards_run_the_cards_second_pass_grid_on_both_modalities(monkeypatch):
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    video, audio = _refine_pipeline()._refine_schedulers()
+    assert video.num_inference_steps == audio.num_inference_steps == 3
+    assert torch.allclose(video.sigmas, torch.tensor([0.813, 0.618, 0.347, 0.0]), rtol=0, atol=1e-6)
+    # ComfyUI's MiniMaxH3SigmaShift on the audio side: the video shift (12) taken out, the audio shift (3) put in.
+    base = video.sigmas / (12 - 11 * video.sigmas)
+    assert torch.allclose(audio.sigmas, 3 * base / (1 + 2 * base), rtol=0, atol=1e-6)
+    assert torch.allclose(audio.sigmas, torch.tensor([0.521, 0.288, 0.117, 0.0]), rtol=0, atol=5e-4)
+
+
+def test_a_refine_pass_is_refused_for_pdd_heads_and_for_step_endpoints(monkeypatch, expect_error):
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    pdd = _refine_pipeline()
+    pdd._pdd = {}
+    two_time = _refine_pipeline(cls=MiniMaxH3TurboPipeline)
+    two_time.hyperflow = SimpleNamespace(endpoints=lambda sigmas: 1.0 - sigmas[1:])
+    for pipeline in (pdd, two_time):
+        with expect_error(ValueError, "MINIMAX_H3_REFINE_STEPS: no refine pass for a file with PDD heads or step"):
+            pipeline._refine_schedulers()
+    two_time.hyperflow = None  # a Turbo adapter is single-time
+    assert two_time._refine_schedulers() is not None
+
+
+def test_a_refine_pass_under_a_forced_step_cache_is_refused_before_any_device_work(monkeypatch, expect_error):
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    monkeypatch.setenv("MINIMAX_H3_STEP_CACHE", "0.08807")
+    pipeline = _refine_pipeline()
+    pipeline.vae_output_type, pipeline._force_bucket, pipeline._force_pad_to = "pt", None, None
+    # This pipeline has no device and no modules: a request that got as far as the prompt would not raise this.
+    with expect_error(ValueError, "MINIMAX_H3_REFINE_STEPS: the refine pass runs without the step cache"):
+        pipeline("a prompt")
+    monkeypatch.setenv("MINIMAX_H3_STEP_CACHE", "0")
+    assert pipeline._refine_schedulers() is not None
+
+
+@pytest.mark.parametrize("anchors", [(), ("first",)])
+def test_the_refine_pass_renoises_the_target_rows_and_leaves_the_sound_alone(monkeypatch, anchors):
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    calls = []
+    pipeline = _refine_pipeline(calls)
+    layout = _layout(anchors=anchors)
+    first = layout.num_condition_video_rows
+    assert bool(first) == bool(anchors)
+    video = torch.ones((first + FRAMES * (HEIGHT // 2) * (WIDTH // 2), CHANNELS * 4))
+    audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
+    refine = pipeline._refine_schedulers()
+    result = pipeline._denoise_refine(
+        "transformer", layout, "prompt", video, audio, *refine, 42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS
+    )
+
+    _layout_, prompt, start, scheduler, audio_scheduler, _pdd, kwargs = calls[0]
+    assert len(calls) == 1 and kwargs["first_stage"] is True and prompt == "prompt"
+    assert (scheduler, audio_scheduler) == refine
+    # Fresh noise at the seed plus 1000, drawn as a request draws its latents, at the grid's first sigma.
+    noise = torch.randn((1, CHANNELS, FRAMES, HEIGHT, WIDTH), generator=torch.Generator().manual_seed(1042))
+    sigma = float(scheduler.sigmas[0])
+    assert torch.allclose(start[first:], (1.0 - sigma) + sigma * patchify_video_latents(noise, PATCH))
+    assert torch.equal(start[:first], torch.ones_like(start[:first]))
+    # The noise an LCM step draws: ComfyUI's seed plus one, of the pass's own seed.
+    drawn = torch.randn(4, generator=kwargs["sampler_noise"])
+    assert torch.equal(drawn, torch.randn(4, generator=torch.Generator().manual_seed(1043)))
+    # The stand-in model's video comes back; its audio steps ran on a copy.
+    assert torch.equal(result, torch.full_like(video, 2.0))
+    assert torch.equal(audio, torch.zeros_like(audio))
 
 
 def _fullres_stage(weights, frames, forwards):

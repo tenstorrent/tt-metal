@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_KEYFRAME_NOISE_AUG
-from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
+from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler, refine_sigmas
 
 # shift -> (num sigmas, model evaluations, sha256[:16] of sigmas) at 50 grid points
 GOLDEN = {
@@ -200,3 +200,28 @@ def test_lcm_noise_generator_is_seed_plus_one_and_wraps():
     assert torch.equal(
         draw(MiniMaxH3Scheduler.lcm_noise_generator(2**64 - 1)), draw(torch.Generator().manual_seed(0))
     )
+
+
+def _comfy_linear_quadratic_sigmas(steps, denoise, threshold_noise=0.025):
+    """ComfyUI's `BasicScheduler("linear_quadratic", steps, denoise)` on a flow model (sigma_max 1), typed out from
+    `BasicScheduler.get_sigmas` (comfy_extras/nodes_custom_sampler.py) and `linear_quadratic_schedule`
+    (comfy/samplers.py) at commit 77a66bf3."""
+    total = int(steps / denoise)
+    linear_steps = total // 2
+    linear = [i * threshold_noise / linear_steps for i in range(linear_steps)]
+    threshold_noise_step_diff = linear_steps - threshold_noise * total
+    quadratic_steps = total - linear_steps
+    quadratic_coef = threshold_noise_step_diff / (linear_steps * quadratic_steps**2)
+    linear_coef = threshold_noise / linear_steps - 2 * threshold_noise_step_diff / (quadratic_steps**2)
+    const = quadratic_coef * (linear_steps**2)
+    quadratic = [quadratic_coef * (i**2) + linear_coef * i + const for i in range(linear_steps, total)]
+    return torch.FloatTensor([1.0 - x for x in linear + quadratic + [1.0]])[-(steps + 1) :]
+
+
+@pytest.mark.parametrize("steps", [1, 2, 3, 4, 6])
+def test_refine_sigmas_are_comfy_linear_quadratic_at_denoise_0_3(steps):
+    sigmas = refine_sigmas(steps)
+    assert torch.allclose(sigmas.float(), _comfy_linear_quadratic_sigmas(steps, 0.3), rtol=0, atol=1e-6)
+    scheduler = MiniMaxH3Scheduler(shift=VIDEO_SHIFT)
+    scheduler.set_timesteps(sigmas=sigmas)  # strictly decreasing to 0, or this raises
+    assert scheduler.num_inference_steps == steps

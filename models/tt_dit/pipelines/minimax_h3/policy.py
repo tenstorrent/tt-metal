@@ -323,6 +323,19 @@ def sampler(env: Mapping[str, str], weights: str | None, job: tuple[str, int], a
     return "lcm" if attention in SAMPLER_LCM_DEFAULT.get(weights, {}).get(job, ()) else "euler"
 
 
+#: `MINIMAX_H3_REFINE_STEPS=N` adds a refine pass of N forwards after every job's denoise (`scheduler.refine_sigmas`).
+#: Opt-in: no default table sets it, and unset or 0 runs none.
+REFINE_STEPS_ENV = "MINIMAX_H3_REFINE_STEPS"
+
+
+def refine_steps(env: Mapping[str, str]) -> int:
+    """The forwards of the refine pass `MINIMAX_H3_REFINE_STEPS` asks for, 0 for none."""
+    raw = env.get(REFINE_STEPS_ENV, "0")
+    if not raw.isdecimal():
+        raise ValueError(f"{REFINE_STEPS_ENV} is a number of forwards, 0 for none, got {raw!r}")
+    return int(raw)
+
+
 # fl2va keyframe rows in the prompt arena, fixed by the checkpoint. Per keyframe: "<Picture i>: "
 # label (6 tokens), <|vision_start|>, one <|image_pad|> per merged 32x32 patch, <|vision_end|>.
 # The largest canvas resolve_canvas_size can produce is 576x1856 (a 1:4 keyframe snaps above the
