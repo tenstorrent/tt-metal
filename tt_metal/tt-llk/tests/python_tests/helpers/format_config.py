@@ -269,18 +269,12 @@ REG_EXP_FLUSH_AT = -127
 def e8m0_scale_factors(scales_e8m0_array):
     """E8M0 scale codes decoded to float32 multipliers, NaN where the code is 0xFF.
 
-    0xFF is the reserved NaN scale, not an exponent, and unpacking applies that
-    NaN to all 32 datums -- so a 0xFF block reads back entirely NaN even where
-    every element decoded to zero.
+    Only an *all*-NaN block takes 0xFF, and unpacking then NaNs all 32 datums.
+    A partial NaN block keeps its NaN only where the element format has one:
+    MXFP8 does, MXFP4 and MxInt do not, matching the hardware.
 
-    Only an *all*-NaN block gets 0xFF, so what a partial NaN block keeps depends
-    on the element format: MXFP8 holds a NaN in the element encoding, while MXFP4
-    and MxInt have none and the packer's NaN-to-zero coercion loses it. The
-    hardware drops NaN from the max-exponent tree the same way, so for those
-    formats NaN is recorded at block granularity only.
-
-    A harmless code is substituted before exponentiating: ``exp2(128)`` overflows
-    float32 and would raise a spurious warning at every call site.
+    A harmless code is substituted before exponentiating, since ``exp2(128)``
+    overflows float32.
     """
     nan_scales = scales_e8m0_array == E8M0_NAN_CODE
     safe_scales = np.where(nan_scales, E8M0_BIAS, scales_e8m0_array).astype(np.float32)

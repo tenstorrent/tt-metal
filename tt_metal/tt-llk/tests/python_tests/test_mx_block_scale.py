@@ -127,12 +127,8 @@ def test_mxint8_just_below_one_eighth():
     assert packed[FIRST_ELEMENT_BYTE + 2 : FIRST_ELEMENT_BYTE + BLOCK_SIZE] == [0] * 30
 
 
-# ---------------------------------------------------------------------------
-# Special blocks: NaN, Inf and all-zero take reserved or derived scales. These
-# bytes changed when MXFP8 moved onto the shared derivation, and nothing pinned
-# them -- the device sweep cannot, because --compile-producer never reaches the
-# packer and the compile-consumer sweep never generates a whole block of NaN.
-# ---------------------------------------------------------------------------
+# Special blocks: NaN, Inf and all-zero take reserved or derived scales. The
+# device sweep cannot pin these bytes -- it never generates a whole NaN block.
 
 E8M0_NAN = 0xFF
 E8M0_INF = 0xFE
@@ -224,10 +220,8 @@ def test_an_all_zero_block_takes_the_zero_exponent_scale(fmt):
     assert _pack_values(fmt, [0.0] * BLOCK_SIZE)[0] == _expected_scale(fmt, 0)
 
 
-# ---------------------------------------------------------------------------
 # The comparator derives the same block scale, and has to agree with the packer
 # or it judges a block against the wrong tolerance.
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("k", EXPONENTS)

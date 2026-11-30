@@ -65,7 +65,6 @@ def _decode_first(fmt, scale, element):
     return _decode(fmt, scale, payload)[0].item()
 
 
-# ---------------------------------------------------------------------------
 # 0xFF block scale
 
 
@@ -88,7 +87,6 @@ def test_the_same_payload_under_a_unit_scale_is_not_nan(fmt):
     assert (decoded != 0).any()
 
 
-# ---------------------------------------------------------------------------
 # Range clamp at unbiased exponents 127/128 and -126/-127
 #
 # (format, scale byte, positive element encoding, decoded positive value).

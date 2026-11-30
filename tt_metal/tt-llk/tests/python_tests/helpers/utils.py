@@ -691,10 +691,9 @@ _MXFP_COMPARE_PARAMS = {
 def floor_log2(values: torch.Tensor) -> torch.Tensor:
     """``floor(log2(x))`` for positive `x`, computed exactly.
 
-    ``torch.log2`` of a float32 just below a power of two rounds up to the exact
-    integer, so ``floor`` lands a binade high; ``frexp`` gives the exponent
-    directly. The packers derive the E8M0 block scale this way and the
-    comparators must agree, or they disagree about a block's tolerance.
+    ``torch.log2`` of a float32 just below a power of two rounds up, landing a
+    binade high; ``frexp`` gives the exponent directly. The packers derive the
+    E8M0 block scale this way and the comparators must agree.
     """
     _, exponent = torch.frexp(values)
     return (exponent - 1).to(values.dtype)
@@ -708,14 +707,10 @@ def mxfp_local_step(
 ) -> torch.Tensor:
     """The MX-float lattice step at each element, including the block's floor.
 
-    An element carries its own exponent above the block's E8M0 scale, so the
-    spacing follows the element's magnitude -- but only until the element format
-    goes subnormal, below which it is constant at the scaled element minimum.
-    The normal-value formula alone underestimates the step there, making zero and
-    the smallest subnormal look many steps apart when MX has them adjacent.
-
-    Public so a failure report ranks datums by the same step
-    :func:`_mxfp_block_aware_compare` judged them with.
+    Spacing follows the element's own magnitude until the element format goes
+    subnormal, below which it is constant at the scaled element minimum. The
+    normal-value formula alone underestimates the step there, making zero and the
+    smallest subnormal look many steps apart when MX has them adjacent.
     """
     n = magnitude.numel()
     if n == 0:

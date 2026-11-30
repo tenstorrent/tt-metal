@@ -262,8 +262,7 @@ def _align16(n: int) -> int:
 def _mx_tile_sections(packed_bytes, tile_count, num_scales, element_bytes_len):
     """Scale bytes and element bytes of `tile_count` back-to-back MX tiles.
 
-    Every tile is [scales padded to 16B][elements padded to 16B] and the tiles
-    are the same length, so both sections come out as one array each, in tile
+    Tiles are equal length, so both sections come out as one array each, in tile
     order. Bytes past a tile's element section are padding and are dropped.
     """
     tiles = np.frombuffer(bytes(packed_bytes), dtype=np.uint8).reshape(tile_count, -1)
@@ -282,13 +281,9 @@ def _unpack_mxfp8(
 
     One E8M0 scale byte per 32-element block.
 
-    Two register-level effects are applied, both shared with the other MX
-    formats via ``_apply_gasket_range``:
-
-      - **Block scale 0xFF NaNs the whole block**, zeros included.
-      - **No subnormals.** The gasket lands the result in an 8-bit-exponent
-        register, so a decoded value saturates to +/-Inf at unbiased exponent
-        >= 128 and flushes to +/-0 at <= -127.
+    ``_apply_gasket_range`` adds the two register-level effects every MX format
+    takes: a 0xFF scale NaNs the whole block, and the 8-bit-exponent register has
+    no subnormals.
 
     Args:
         packed_bytes: List of bytes in [all scales][all elements] format
@@ -493,10 +488,8 @@ def unpack_mxfp4(
 
     nan_blocks = scales_u8 == E8M0_NAN_CODE
     block_exp_unbiased = scales_u8.astype(np.int32) - E8M0_BIAS
-    # float64 keeps element * 2^block_exp exact across the whole E8M0 range,
-    # as in _unpack_mxfp8, so the range clamp below (not a float32 overflow)
-    # decides Inf. In float32 a 0xFE scale with a +-6 element, which the packer
-    # emits for Inf-only blocks, overflows; so does the 0xFF NaN scale (2^128).
+    # float64 keeps element * 2^block_exp exact across the whole E8M0 range, so
+    # the range clamp decides Inf rather than a float32 overflow.
     scaled_blocks = (
         fp4_values * np.exp2(block_exp_unbiased.astype(np.float64))[:, np.newaxis]
     )
@@ -516,13 +509,10 @@ def _apply_gasket_range(scaled_blocks, nan_blocks):
     """Clamp decoded MX values to what the gasket's register format can hold.
 
     Every MX format decodes into the same 8-bit-exponent register, which has no
-    subnormals: Inf at unbiased exponent ``>= 128``, zero at ``<= -127``.
-
-    The exponent is read off the decoded value rather than summed as
-    ``block_exp + element_exp``, because the hardware normalises a subnormal
-    element first and the stored exponent field never shows that shift.
-
-    `nan_blocks` outranks the clamp: a 0xFF scale NaNs the block, zeros included.
+    subnormals: Inf at unbiased exponent ``>= 128``, zero at ``<= -127``. The
+    exponent is read off the decoded value, not summed as ``block_exp +
+    element_exp``, because the hardware normalises a subnormal element first.
+    `nan_blocks` outranks the clamp.
     """
     # floor(log2|x|) >= k is |x| >= 2^k and <= k is |x| < 2^(k+1), so no exponent
     # is extracted. Inf and zero map to themselves; NaN fails both compares.
@@ -552,12 +542,8 @@ def _mxint_decode_blocks(scales_e8m0, int_blocks, elem_scale_divisor: float):
     denominator (64 for MxInt8's 2^-6, 4 for MxInt4's 2^-2, 1 for MxInt2's
     2^0).
 
-    A 0xFF scale NaNs the whole block, zeros included, as the unpacker does and
-    as `_unpack_mxfp8` and `unpack_mxfp4` already do. The MxInt packer does
-    reach this: it coerces NaN *elements* to 0, but an all-NaN block still gets
-    scale 255, so the two are separate decisions and only the element one is a
-    coercion. No current stimulus builds an all-NaN block, so nothing exercises
-    it today.
+    A 0xFF scale NaNs the whole block, zeros included: the packer coerces NaN
+    *elements* to 0, but an all-NaN block still takes scale 255.
     """
     scales_array = np.frombuffer(bytes(scales_e8m0), dtype=np.uint8)
     int_blocks = int_blocks.reshape(-1, MX_FORMAT_BLOCK_SIZE)
@@ -587,9 +573,7 @@ def unpack_mxint8(
     Layout: [scales padded to 16B][signed-int8 elements padded to 16B], one E8M0
     scale per 32-element block. Decoded value = (int8 / 64) × 2^(scale_e8m0 − 127).
 
-    A 0xFF block scale NaNs the whole block, zeros included -- the packer emits
-    it for a block whose datums are all NaN, since MxInt elements have no NaN
-    encoding of their own.
+    A 0xFF block scale NaNs the whole block, zeros included.
     """
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for unpack_mxint8")
@@ -627,9 +611,7 @@ def unpack_mxint4(
     scale per 32-element block, 2 elements per byte (low nibble = even index).
     Decoded value = (int4 / 4) × 2^(scale_e8m0 − 127).
 
-    A 0xFF block scale NaNs the whole block, zeros included -- the packer emits
-    it for a block whose datums are all NaN, since MxInt elements have no NaN
-    encoding of their own.
+    A 0xFF block scale NaNs the whole block, zeros included.
     """
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for unpack_mxint4")
@@ -680,9 +662,7 @@ def unpack_mxint2(
     scale per 32-element block, 4 elements per byte (crumb layout: bits[1:0]
     = even-most index, then [3:2], [5:4], [7:6]). Decoded value = int2 × 2^(scale_e8m0 − 127).
 
-    A 0xFF block scale NaNs the whole block, zeros included -- the packer emits
-    it for a block whose datums are all NaN, since MxInt elements have no NaN
-    encoding of their own.
+    A 0xFF block scale NaNs the whole block, zeros included.
     """
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for unpack_mxint2")
@@ -750,9 +730,8 @@ _UNPACKERS = {
 def _as_result_tensor(values: torch.Tensor, output_dtype) -> torch.Tensor:
     """A decoded tile tensor in `output_dtype`, with every NaN the same quiet NaN.
 
-    The tile decoders can leave a NaN with any sign and payload. Results used
-    to be rebuilt from Python floats, which collapsed them all to one pattern,
-    so this keeps the returned bits what they have always been.
+    The tile decoders can leave a NaN with any sign and payload; the per-tile
+    path collapses them all to one pattern, so match it.
     """
     values = values.to(output_dtype)
     if values.is_floating_point():
@@ -800,11 +779,9 @@ def _unpack_tiles_batched(
 ):
     """Decode every tile in one call, or return None to go tile by tile.
 
-    Covers the formats whose tiles decode independently of their position: the
-    fixed-width ones and the MX ones outside the SrcS slice layout. Gathers the
-    `bytes_per_tile` wanted from each `tile_stride_bytes` stride first, so the
-    decoder sees the tiles back to back, exactly the bytes the per-tile loop
-    would have handed it one tile at a time.
+    Covers the formats whose tiles decode independently of their position. The
+    wanted bytes are gathered out of each stride first, so the decoder sees
+    exactly what the per-tile loop would have handed it.
     """
     decoder = _ARRAY_DECODERS.get(output_format)
     mx_unpacker = None if use_srcs else _MX_TILE_UNPACKERS.get(output_format)

@@ -391,9 +391,7 @@ def _pad_to_l1_alignment(data: list[int]) -> list[int]:
 def _mx_tile_layout(scales, elements, tile_count: int = 1) -> bytes:
     """Lay MX blocks out as `tile_count` back-to-back L1 tiles.
 
-    Each tile is [its block scales][its element bytes], both sections padded
-    with zeros to the 16-byte L1 alignment. `scales` and `elements` cover every
-    tile, in tile order.
+    Each tile is [scales][elements], both zero-padded to the 16-byte L1 alignment.
     """
     scales = np.ascontiguousarray(scales, dtype=np.uint8).reshape(tile_count, -1)
     elements = np.ascontiguousarray(elements).view(np.uint8).reshape(tile_count, -1)
@@ -411,10 +409,9 @@ def _mx_shared_exponents(blocks, elem_exp_max_unbiased):
 
         E8M0 = floor(log2(amax)) - elem_exp_max_unbiased + 127
 
-    The *floor*, never a ceiling: a block whose amax has a significand above the
-    element format's max saturates that datum rather than taking another exponent
-    step. ``np.frexp`` rather than ``floor(log2())`` because float32 ``log2()`` of
-    the largest value below 2^k rounds up to exactly k.
+    The *floor*, never a ceiling, so a block whose amax exceeds the element
+    format's max saturates that datum. ``np.frexp`` rather than ``log2()``, which
+    rounds the largest value below 2^k up to exactly k.
     """
     # amax is taken over finite datums only.
     finite = np.isfinite(blocks)
@@ -425,18 +422,13 @@ def _mx_shared_exponents(blocks, elem_exp_max_unbiased):
     _, frexp_exp = np.frexp(max_abs_values)
     shared_exp = np.where(max_abs_values == 0, 0, frexp_exp - 1)
 
-    # The shared exponent is always the floor of log2(amax). The packer has a
-    # round-the-block-exponent-toward-infinity setting that would add one here,
-    # but it is not the default and nothing in this harness configures it, so it
-    # is deliberately not modelled rather than modelled and left untested.
-
+    # The packer's round-toward-infinity block-exponent setting would add one
+    # here; it is not the default and nothing here configures it.
     shared_exp_adj = np.maximum(shared_exp - elem_exp_max_unbiased, -E8M0_BIAS)
     scales_e8m0_array = shared_exp_adj.astype(np.int32) + E8M0_BIAS
 
-    # Special block exponents:
-    # - every datum NaN                                   -> 0xFF (NaN block)
-    # - only {Inf, NaN, 0} and at least one Inf           -> 0xFE
-    # Both need a non-finite datum, so the usual all-finite input is done.
+    # All-NaN -> 0xFF, {Inf, NaN, 0} with an Inf -> 0xFE. Both need a
+    # non-finite datum, so an all-finite input is already done.
     if all_finite:
         return scales_e8m0_array
     all_nan_blocks = np.all(np.isnan(blocks), axis=1)
@@ -525,13 +517,9 @@ def _pack_mxfp8_tiles(
 
     scale_factors = e8m0_scale_factors(scales_e8m0_array)
 
-    # Scale blocks and convert to FP8. With the floor block scale the largest
-    # datum can land above the element format's max normal, and the clamp is
-    # what makes that saturate, which is what the packer does by default. Left
-    # unclamped the fp8 cast would overflow natively instead -- Inf for E5M2,
-    # NaN for E4M3 -- which is the packer's non-default overflow setting and is
-    # deliberately not modelled, since nothing here configures it. NaN survives
-    # the clamp, and Inf clamps to the saturation value.
+    # The floor block scale can put the largest datum above the element max, and
+    # the clamp is what saturates it, as the packer does by default. Unclamped,
+    # the fp8 cast would overflow to Inf/NaN -- its non-default setting.
     scaled_blocks = blocks / scale_factors[:, np.newaxis]
     scaled_blocks = np.clip(scaled_blocks, -element_max_normal, element_max_normal)
     fp8_blocks = scaled_blocks.astype(fp8_dtype)
@@ -776,14 +764,9 @@ def _pack_mxfp4_tiles(tensor, num_faces=4, face_r_dim=16, tile_count=1) -> bytes
 def _quantize_fp4_storage_model(scaled_blocks: np.ndarray) -> np.ndarray:
     """Quantize scaled values to FP4 nibbles.
 
-    Served from :data:`_FP4_NIBBLE_TABLE`; :func:`_quantize_fp4_bitwise` fills it
-    and stays the definition. Every E2M1 rounding boundary has at most two
-    mantissa bits, so sign, exponent, the top three mantissa bits and one sticky
-    bit decide the nibble -- 13 bits of key.
-
-    One deliberate exception: in [0.25, 0.5) the bitwise model drops the two
-    lowest mantissa bits before rounding, so 0.25 plus one to three ULPs reads as
-    the tie and rounds to zero. The table reproduces it.
+    Served from :data:`_FP4_NIBBLE_TABLE`, which :func:`_quantize_fp4_bitwise`
+    fills and defines. Every E2M1 rounding boundary has at most two mantissa bits,
+    so sign, exponent, three mantissa bits and a sticky bit are key enough.
     """
     bits = np.ascontiguousarray(scaled_blocks, dtype=np.float32).ravel().view(np.uint32)
     sticky = ((bits & 0xFFFFF) != 0) & ((bits & 0x7FFFFFFC) != _FP4_QUARTER_BITS)
@@ -935,11 +918,9 @@ def _mxint_block_scale_and_quantize(
     # Element-level NaN -> 0 (no NaN representation in MxInt).
     blocks = np.where(np.isnan(blocks_raw), 0.0, blocks_raw)
 
-    # elem_exp_max_unbiased is 0 for MxInt: an element is an integer on an
-    # implicit fixed scale topping out just under 2, where a float element
-    # reaches 2**2, 2**8 or 2**15, so the shared exponent is amax's own binade.
-    # blocks_raw, not blocks: the all-NaN test behind the 0xFF scale has to see
-    # the NaNs zeroed above, or an all-NaN block scales as 0x7F and reads zero.
+    # elem_exp_max_unbiased is 0 for MxInt: an element tops out just under 2,
+    # so the shared exponent is amax's own binade. blocks_raw, not blocks: the
+    # all-NaN test behind the 0xFF scale has to see the NaNs zeroed above.
     scales_e8m0_array = _mx_shared_exponents(blocks_raw, elem_exp_max_unbiased=0)
 
     scales_e8m0 = scales_e8m0_array.astype(np.uint8)
