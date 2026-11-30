@@ -114,10 +114,14 @@ class Server:
         try:
             params, enc, host = await self.loop.run_in_executor(self.pool, self._prepare, raw, t_arrive, t_read)
         except Exception as e:  # malformed body, template error
-            return web.json_response({"error": {"message": f"{type(e).__name__}: {e}", "type": "invalid_request_error"}}, status=400)
+            return web.json_response(
+                {"error": {"message": f"{type(e).__name__}: {e}", "type": "invalid_request_error"}}, status=400
+            )
         self.host_s += host["total"]
         max_new = params.get("max_completion_tokens") or params.get("max_tokens") or 1024
-        room = self.scheduler.max_context - len(enc.ids)  # (a prompt that fits is served with what is left of the context)
+        room = self.scheduler.max_context - len(
+            enc.ids
+        )  # (a prompt that fits is served with what is left of the context)
         if 0 < room < int(max_new):
             max_new = room
         stream = bool(params.get("stream"))
@@ -138,7 +142,9 @@ class Server:
         # vLLM's hy_v4 parser decides it, a request thinks unless its reasoning_effort is no_think
         split = None
         if params.get("reasoning_split", self.reasoning_split):
-            effort = (params.get("chat_template_kwargs") or {}).get("reasoning_effort") or params.get("reasoning_effort")
+            effort = (params.get("chat_template_kwargs") or {}).get("reasoning_effort") or params.get(
+                "reasoning_effort"
+            )
             split = self.encoder.split_detokenizer((effort or "high") != "no_think")
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": self.served_name}
 
@@ -189,16 +195,31 @@ class Server:
             def sse(obj) -> bytes:
                 return b"data: " + orjson.dumps(obj) + b"\n\n"
 
-            await resp.write(sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}))
+            await resp.write(
+                sse(
+                    {
+                        **base,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                    }
+                )
+            )
             while True:
                 if tok is not None and split is not None:
                     got = split.step(tok)  # (None: a think token, which is no text and no delta)
                     if got is not None:
-                        delta = {"content": got[1]} if got[0] == "content" else {"reasoning": got[1], "reasoning_content": got[1]}
-                        await resp.write(sse({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}))
+                        delta = (
+                            {"content": got[1]}
+                            if got[0] == "content"
+                            else {"reasoning": got[1], "reasoning_content": got[1]}
+                        )
+                        await resp.write(
+                            sse({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
+                        )
                 elif tok is not None:
                     piece = detok.step(tok)
-                    await resp.write(sse({**base, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}))
+                    await resp.write(
+                        sse({**base, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]})
+                    )
                 elif finish.startswith("error"):  # after the stream began: cut it, so the client counts an error
                     if request.transport is not None:
                         request.transport.close()
@@ -217,7 +238,19 @@ class Server:
         return resp
 
     async def models(self, request):
-        return web.json_response({"object": "list", "data": [{"id": self.served_name, "object": "model", "owned_by": "hy4-serve", "max_model_len": self.scheduler.max_context}]})
+        return web.json_response(
+            {
+                "object": "list",
+                "data": [
+                    {
+                        "id": self.served_name,
+                        "object": "model",
+                        "owned_by": "hy4-serve",
+                        "max_model_len": self.scheduler.max_context,
+                    }
+                ],
+            }
+        )
 
     async def health(self, request):
         if self.scheduler.fatal is not None:  # the device thread ended by itself: nothing is served any more
@@ -270,7 +303,9 @@ class Server:
         except (KeyError, ValueError):
             return web.json_response({"error": "value=<rows of the widest block>"}, status=400)
         self.scheduler.set_block_max(value)
-        return web.json_response({"block_max_asked": value, "engine_max_block": getattr(self.scheduler.engine, "max_block", 1)})
+        return web.json_response(
+            {"block_max_asked": value, "engine_max_block": getattr(self.scheduler.engine, "max_block", 1)}
+        )
 
     async def model_switch(self, request):
         """POST /admin/model?sync_before_read=0|1&spin_wait=0|1: switches of the decode model on the device, from
@@ -343,8 +378,14 @@ class Server:
                 dm.spin = SpinWait(**kw)
         out["spin_wait"] = dm.spin is not None
         if dm.spin is not None:
-            out["spin"] = dict(share=dm.spin.share, margin_ms=1e3 * dm.spin.margin_s, probe_every=dm.spin.probe_every, at_once_ms=1e3 * dm.spin.AT_ONCE_S,
-                               track=dm.spin.track, aim_ms=1e3 * dm.spin.aim_s)
+            out["spin"] = dict(
+                share=dm.spin.share,
+                margin_ms=1e3 * dm.spin.margin_s,
+                probe_every=dm.spin.probe_every,
+                at_once_ms=1e3 * dm.spin.AT_ONCE_S,
+                track=dm.spin.track,
+                aim_ms=1e3 * dm.spin.aim_s,
+            )
         return web.json_response(out)
 
     async def metrics(self, request):
@@ -412,7 +453,7 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--model-dir", default=os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"))
+    ap.add_argument("--model-dir", default=os.environ.get("HY4_HF_MODEL", "/path/to/Hy4-preview"))
     ap.add_argument("--served-name", default="tencent/Hy4-preview")
     ap.add_argument("--config", help="JSON file with ServeConfig fields")
     ap.add_argument("--set", action="append", default=[], metavar="FIELD=VALUE", help="override a ServeConfig field")
@@ -457,7 +498,9 @@ def serve_board(args, cfg: ServeConfig, out, dump) -> None:
         stopping.set()
 
         def act():
-            say(f"{signal.Signals(signum).name}: {'shutting down' if first else 'already shutting down, waiting for the device'}")
+            say(
+                f"{signal.Signals(signum).name}: {'shutting down' if first else 'already shutting down, waiting for the device'}"
+            )
             if first and "server" in holder:
                 holder["server"].scheduler.request_stop()
 

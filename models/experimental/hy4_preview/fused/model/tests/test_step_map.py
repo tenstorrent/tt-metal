@@ -36,7 +36,6 @@ from loguru import logger
 
 import ttnn
 from models.experimental.hy4_preview.fused.layer_attn import program as A
-from models.experimental.hy4_preview.fused.layer_common import transport as tp
 from models.experimental.hy4_preview.fused.model import decode_model as DM
 from models.experimental.hy4_preview.fused.model.program import ROWS, Stack, is_mock
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
@@ -51,7 +50,9 @@ BOUNDS = os.environ.get("HY4_MAP_BOUNDS", "1") != "0"
 # at these contexts (test_shape_cost.py's form): the scan then reads what a conversation of that length holds
 _ctx = os.environ.get("HY4_MAP_CONTEXTS", "")
 CONTEXTS = (
-    [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958] if _ctx == "agentx" else [int(v) for v in _ctx.split(",") if v]
+    [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958]
+    if _ctx == "agentx"
+    else [int(v) for v in _ctx.split(",") if v]
 )
 assert len(CONTEXTS) in (0, 8), CONTEXTS
 CHIPS_LINE = os.environ.get("HY4_MAP_CHIPS", "0") == "1"  # a line per mapped MoE layer: every chip's expert phase
@@ -280,7 +281,8 @@ def test_step_map(monkeypatch):
             )
         logger.info(
             f"HY4_MAP {label} PREFIXES (IN | layers 0..k-1, ms, min of three rounds of 20): IN alone "
-            f"{min(in_ms):.3f}; " + "; ".join(f"k={k} {ms(k):.3f}" for k in sorted(times) if k)
+            f"{min(in_ms):.3f}; "
+            + "; ".join(f"k={k} {ms(k):.3f}" for k in sorted(times) if k)
             + f"; the step's trace {min(totals[8]):.3f}"
             + (
                 f" (HEAD with its launch {1e3 * (min(totals[8]) - ms(len(order))):.1f} us)"
@@ -348,7 +350,9 @@ def test_step_map(monkeypatch):
                     cutc = sw[sw[:, 8] != 0]
                     m = st.merge.coords.index(tuple(root)) if tuple(root) in [tuple(c) for c in st.merge.coords] else 0
                     hub, usr = mr["hub_stamps"][m], mr["stamps"][m]
-                    rng = lambda col, rows=sc: f"{min(b(v) for v in rows[:, col]):.1f} .. {max(b(v) for v in rows[:, col]):.1f}"
+                    rng = (
+                        lambda col, rows=sc: f"{min(b(v) for v in rows[:, col]):.1f} .. {max(b(v) for v in rows[:, col]):.1f}"
+                    )
                     logger.info(
                         f"HY4_MAP {label} SELECT layer {state.key}, the root chip, us from P2's first instruction (negative: "
                         f"before it): SCAN ({len(sc)} cores) reader starts {rng(0)}, its last key block pushed {rng(1)}, "
@@ -403,7 +407,9 @@ def test_step_map(monkeypatch):
 
                 from models.experimental.hy4_preview.fused.layer_attn.tests import test_p2 as TP2
 
-                TP2.stage_times(SimpleNamespace(a=st._set_of(st.layers[max(PREFIXES) - 1])), f"step map layer {rows[-1]['layer']}")
+                TP2.stage_times(
+                    SimpleNamespace(a=st._set_of(st.layers[max(PREFIXES) - 1])), f"step map layer {rows[-1]['layer']}"
+                )
             except Exception as e:  # (another piece's reader: its lines are a courtesy)
                 logger.info(f"HY4_MAP {label}: the attention half's stage reader did not run: {type(e).__name__}: {e}")
     finally:

@@ -21,7 +21,7 @@ import urllib.request
 
 import pytest
 
-MODEL_DIR = os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview")
+MODEL_DIR = os.environ.get("HY4_HF_MODEL", "/path/to/Hy4-preview")
 
 DRIVER = """
 import sys, threading
@@ -90,7 +90,9 @@ def test_board_path_with_a_stand_in(tmp_path):
         assert stats["kv_capacity_tokens"] == 6 * 8192 and stats["done"] == 2
         # POST /admin/model?prefill_grid=: asked, in force once the store is cleared; a bad grid is refused
         assert stats["prefill_grid"] == 4096
-        with urllib.request.urlopen(urllib.request.Request(f"{base}/admin/model?prefill_grid=512", b""), timeout=5) as r:
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{base}/admin/model?prefill_grid=512", b""), timeout=5
+        ) as r:
             assert json.load(r)["prefill_grid_asked"] == 512
         for _ in range(100):
             with urllib.request.urlopen(f"{base}/stats", timeout=5) as r:
@@ -105,8 +107,13 @@ def test_board_path_with_a_stand_in(tmp_path):
         except urllib.error.HTTPError as error:
             assert error.code == 400
         # POST /admin/model?park_rows=: the scheduler's rule from its next pass on (/stats "park"); off by default
-        assert stats["park"] == {"rows": 0, "short": 256, "max_s": 2.0} and (stats["parks"], stats["parked_now"]) == (0, 0)
-        with urllib.request.urlopen(urllib.request.Request(f"{base}/admin/model?park_rows=5&park_max_s=1.5", b""), timeout=5) as r:
+        assert stats["park"] == {"rows": 0, "short": 256, "max_s": 2.0} and (stats["parks"], stats["parked_now"]) == (
+            0,
+            0,
+        )
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{base}/admin/model?park_rows=5&park_max_s=1.5", b""), timeout=5
+        ) as r:
             assert json.load(r) == {"park_asked": {"rows": 5, "short": 256, "max_s": 1.5}}
         for _ in range(100):
             with urllib.request.urlopen(f"{base}/stats", timeout=5) as r:
@@ -177,7 +184,9 @@ def test_reasoning_split(tmp_path):
     base = f"http://127.0.0.1:{port}"
 
     def ask(max_tokens, **more):
-        body = json.dumps({"messages": [{"role": "user", "content": "which one?"}], "max_tokens": max_tokens, **more}).encode()
+        body = json.dumps(
+            {"messages": [{"role": "user", "content": "which one?"}], "max_tokens": max_tokens, **more}
+        ).encode()
         req = urllib.request.Request(f"{base}/v1/chat/completions", body, {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             if not more.get("stream"):
@@ -198,29 +207,43 @@ def test_reasoning_split(tmp_path):
         # off (the default): one content string, the marker's text in it
         whole = ask(N)
         m = whole["choices"][0]["message"]
-        assert "</think:opensource>" in m["content"] and "reasoning" not in m and m["content"].rstrip().endswith("Answer: C")
+        assert (
+            "</think:opensource>" in m["content"]
+            and "reasoning" not in m
+            and m["content"].rstrip().endswith("Answer: C")
+        )
         assert whole["usage"]["completion_tokens"] == N and "completion_tokens_details" not in whole["usage"]
         plain_stream = ask(N, stream=True, stream_options={"include_usage": True})
-        assert "".join(c["choices"][0]["delta"].get("content", "") for c in plain_stream if c["choices"]) == m["content"]
+        assert (
+            "".join(c["choices"][0]["delta"].get("content", "") for c in plain_stream if c["choices"]) == m["content"]
+        )
         assert not any("reasoning" in c["choices"][0]["delta"] for c in plain_stream if c["choices"])
         # a request's own switch
         one = ask(N, reasoning_split=True)["choices"][0]["message"]
-        assert one["reasoning"].strip() == tk.decode(think).strip() and one["content"].strip() == tk.decode(answer).strip()
+        assert (
+            one["reasoning"].strip() == tk.decode(think).strip() and one["content"].strip() == tk.decode(answer).strip()
+        )
         # the server's switch
-        with urllib.request.urlopen(urllib.request.Request(f"{base}/admin/model?reasoning_split=1", b""), timeout=5) as r:
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{base}/admin/model?reasoning_split=1", b""), timeout=5
+        ) as r:
             assert json.load(r) == {"reasoning_split": True}
         got = ask(N)
         m2 = got["choices"][0]["message"]
         assert m2["reasoning"].strip() == tk.decode(think).strip() and m2["reasoning_content"] == m2["reasoning"]
         assert m2["content"].strip() == tk.decode(answer).strip() and got["choices"][0]["finish_reason"] == "length"
         assert "think" not in m2["reasoning"] + m2["content"]
-        assert got["usage"]["completion_tokens"] == N and got["usage"]["completion_tokens_details"] == {"reasoning_tokens": T}
+        assert got["usage"]["completion_tokens"] == N and got["usage"]["completion_tokens_details"] == {
+            "reasoning_tokens": T
+        }
         # the split text is the unsplit text without the marker
         assert m2["reasoning"] + "</think:opensource>" + m2["content"] == m["content"]
         # cut inside the thinking: no content, finish "length"
         cut = ask(T - 3)
         assert cut["choices"][0]["message"]["content"] is None and cut["choices"][0]["finish_reason"] == "length"
-        assert cut["choices"][0]["message"]["reasoning"] and cut["usage"]["completion_tokens_details"] == {"reasoning_tokens": T - 3}
+        assert cut["choices"][0]["message"]["reasoning"] and cut["usage"]["completion_tokens_details"] == {
+            "reasoning_tokens": T - 3
+        }
         # streaming: reasoning deltas, then content deltas; the same texts; the usage chunk as without streaming
         chunks = ask(N, stream=True, stream_options={"include_usage": True})
         deltas = [c["choices"][0]["delta"] for c in chunks if c["choices"]]
@@ -229,10 +252,16 @@ def test_reasoning_split(tmp_path):
         assert "".join(d.get("reasoning", "") for d in deltas) == m2["reasoning"]
         assert "".join(d.get("content", "") or "" for d in deltas) == m2["content"]
         assert all(d.get("reasoning_content") == d["reasoning"] for d in deltas if "reasoning" in d)
-        assert chunks[-1]["usage"] == got["usage"] | {"prompt_tokens_details": chunks[-1]["usage"]["prompt_tokens_details"]}
+        assert chunks[-1]["usage"] == got["usage"] | {
+            "prompt_tokens_details": chunks[-1]["usage"]["prompt_tokens_details"]
+        }
         # a request that does not think: everything is content, the think token gives no text
         flat = ask(N, reasoning_effort="no_think")["choices"][0]["message"]
-        assert flat["reasoning"] == "" and "think" not in flat["content"] and flat["content"].rstrip().endswith("Answer: C")
+        assert (
+            flat["reasoning"] == ""
+            and "think" not in flat["content"]
+            and flat["content"].rstrip().endswith("Answer: C")
+        )
         # a request may turn the split off for itself
         off = ask(N, reasoning_split=False)["choices"][0]["message"]
         assert off["content"] == m["content"] and "reasoning" not in off

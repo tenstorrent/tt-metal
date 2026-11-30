@@ -168,7 +168,11 @@ FORCE_INLINE uint32_t win_shift(uint32_t j) {
 // out[j] = entries with key >= win_threshold(j), j = 0 .. WIN_N (out[WIN_N] = 0); `hi` = the visible entries.
 // count_vector's walk over the thresholds, with the windows' buckets.
 inline void count_vector_win(
-    const volatile tt_l1_ptr uint32_t* words, volatile tt_l1_ptr uint16_t* out, uint32_t neg, uint32_t pos, uint32_t hi) {
+    const volatile tt_l1_ptr uint32_t* words,
+    volatile tt_l1_ptr uint16_t* out,
+    uint32_t neg,
+    uint32_t pos,
+    uint32_t hi) {
     uint32_t r = 0;
     out[WIN_N] = 0;
     uint32_t i = WIN_N - 1;

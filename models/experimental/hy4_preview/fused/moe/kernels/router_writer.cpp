@@ -170,8 +170,8 @@ void kernel_main() {
         if (hy4moe::wait_ge(cut_done, 1)) {
             invalidate_l1_cache();
             for (uint32_t i = 0; i < NR; ++i) {
-                volatile tt_l1_ptr uint32_t* half = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                    hy4moe::scan_half(rowbuf) + i * hy4moe::ROW_SLOT);
+                volatile tt_l1_ptr uint32_t* half =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::scan_half(rowbuf) + i * hy4moe::ROW_SLOT);
                 for (uint32_t j = 0; j < K; ++j) {  // (ids above this RISC's: an equal key stays behind)
                     hy4moe::insert_candidate<K>(
                         best[i],

@@ -441,8 +441,8 @@ void kernel_main() {
                 }
             }
             for (uint32_t i = 0; i < NR; ++i) {
-                volatile tt_l1_ptr uint32_t* half = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                    hy4moe::scan_half(rowbuf) + i * hy4moe::ROW_SLOT);
+                volatile tt_l1_ptr uint32_t* half =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::scan_half(rowbuf) + i * hy4moe::ROW_SLOT);
                 for (uint32_t j = 0; j < K; ++j) {
                     half[3 * j] = static_cast<uint32_t>(best[i][j].key);
                     half[3 * j + 1] = static_cast<uint32_t>(best[i][j].score);

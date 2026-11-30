@@ -76,7 +76,7 @@ def packed_bytes(elf: Path) -> int:
     """The bytes of an ELF's loadable segments (ll_api::memory::get_packed_size: what a launch writes)."""
     raw = elf.read_bytes()
     assert raw[:5] == b"\x7fELF\x01", elf
-    phoff, = struct.unpack_from("<I", raw, 0x1C)
+    (phoff,) = struct.unpack_from("<I", raw, 0x1C)
     phentsize, phnum = struct.unpack_from("<HH", raw, 0x2A)
     total = 0
     for i in range(phnum):
@@ -215,16 +215,32 @@ def program_entry(desc, mesh_shape, cache):
         total = sum(parts.values())
         if coord == (0, 0):
             groups_root = len(groups)
-            if os.environ.get("HY4_RING_GROUPS") == "1":  # (the root's kernel groups, largest first: what a pad acts on)
+            if (
+                os.environ.get("HY4_RING_GROUPS") == "1"
+            ):  # (the root's kernel groups, largest first: what a pad acts on)
                 rows_ = sorted(
-                    ((sum(s for _, s, _ in per_core[cores[0]]), cores[0], len(cores), names) for names, cores in groups.items()),
+                    (
+                        (sum(s for _, s, _ in per_core[cores[0]]), cores[0], len(cores), names)
+                        for names, cores in groups.items()
+                    ),
                     reverse=True,
                 )[:5]
-                logger.info(f"HY4_RING root groups (text B, a core, cores, kernels): {rows_}; rta {rta} sems {parts['sems']} cbs {parts['cbs']}")
+                logger.info(
+                    f"HY4_RING root groups (text B, a core, cores, kernels): {rows_}; rta {rta} sems {parts['sems']} cbs {parts['cbs']}"
+                )
                 # (the groups a pad of this line's acts on: the site's, and the one the riding site fetch is in)
                 site = max((r[0] for r in rows_ if any(n.startswith("ihc_site:") for n in r[3])), default=None)
-                fetch = max((sum(s for _, s, _ in per_core[cores[0]]) for names, cores in groups.items() if "site_fetch:brisc" in names), default=None)
-                logger.info(f"HY4_RING root pads: largest group {rows_[0][0]} B; the site's group {site}; the largest group with site_fetch {fetch}")
+                fetch = max(
+                    (
+                        sum(s for _, s, _ in per_core[cores[0]])
+                        for names, cores in groups.items()
+                        if "site_fetch:brisc" in names
+                    ),
+                    default=None,
+                )
+                logger.info(
+                    f"HY4_RING root pads: largest group {rows_[0][0]} B; the site's group {site}; the largest group with site_fetch {fetch}"
+                )
         if total > worst[0]:
             worst = (total, parts, coord, text_core, [(n, s) for n, s, _ in per_core[text_core]])
     return worst, groups_root
@@ -482,7 +498,8 @@ def test_launch_ring(monkeypatch):
                 last[name] = "-" if g[0] is None else f"{g[0]}{'*' if g[1] else ''}"
     logger.info(
         f"HY4_RING {label} RING {RING} B, the LAST launch of the trace that ends with it (test_step_map.py's prefixes "
-        f"and BOUNDS traces; 1 = stalled on the program directly before): " + " ".join(f"{k}:{v}" for k, v in last.items())
+        f"and BOUNDS traces; 1 = stalled on the program directly before): "
+        + " ".join(f"{k}:{v}" for k, v in last.items())
     )
     # ---- the 78-layer step's trace from the same programs (the checkpoint's full-indexer layers; layer 0 dense)
     if TD.LAYERS != 78 and {("p1", False, False), ("p1", True, False), ("p1", True, True)} <= set(size_of):
@@ -496,7 +513,9 @@ def test_launch_ring(monkeypatch):
                 long.append((pid, *size_of[pid]))
         names.append("HEAD")
         long.append((("HEAD",), *size_of[("HEAD",)]))
-        for ring in sorted({RING, DEFAULT_RING} | {DEFAULT_RING + k * 8192 for k in (1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 15, 16, 24)}):
+        for ring in sorted(
+            {RING, DEFAULT_RING} | {DEFAULT_RING + k * 8192 for k in (1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 15, 16, 24)}
+        ):
             got = trace_stalls(long, ring)
             by_kind = {}
             for i, g in enumerate(got):
@@ -532,7 +551,9 @@ def test_launch_ring(monkeypatch):
                     f"HY4_RING {label} EQUAL ENTRIES: P1 (resident) {p1s}, P2 {p2s}, MLP {mlps} B of binaries; a stall on "
                     f"the program directly before at {sum(by_kind.values())} of {len(long)} launches"
                 )
-                assert 24_928 <= S <= 25_440, f"the MLP program's binaries {S} B: equal entries rotate from 24,928 to 25,440 B"
+                assert (
+                    24_928 <= S <= 25_440
+                ), f"the MLP program's binaries {S} B: equal entries rotate from 24,928 to 25,440 B"
                 assert all(S - 64 <= v <= S for v in p1s), f"P1 {p1s} against {S}"
                 assert all(S - 384 <= v <= S for v in p2s), f"P2 {p2s} against {S}"
                 assert sum(by_kind.values()) <= 5, by_kind

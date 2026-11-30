@@ -586,7 +586,8 @@ void kernel_main() {
             row_tokens_at = first & 15u;
             const uint32_t words = (row_tokens_at + valid_tile_rows * TILE_HEIGHT + 15u) & ~15u;
             noc_async_read(
-                get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(X_ROW_INDEX) + (first - row_tokens_at) * 4),
+                get_noc_addr_from_bank_id<true>(
+                    0, get_common_arg_val<uint32_t>(X_ROW_INDEX) + (first - row_tokens_at) * 4),
                 reinterpret_cast<uint32_t>(row_tokens),
                 words * 4);
             noc_async_read_barrier();

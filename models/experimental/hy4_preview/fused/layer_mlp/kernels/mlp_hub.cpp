@@ -98,8 +98,8 @@ void kernel_main() {
         constexpr uint32_t n_ranges = (part_bytes + chunk - 1) / chunk;  // packets of a part
         static_assert(parts >= 1 && parts <= 2 && part_bytes * parts == x_bytes, "x as equal parts");
         static_assert(chunk % 16 == 0 && chunk <= NOC_MAX_BURST_SIZE && n_ranges <= 16, "a packet's range");
-        const uint32_t x_src = get_arg_val<uint32_t>(0);   // where x lands on this core
-        const uint32_t x_dst = get_write_ptr(cb_x);        // the x buffer of every core
+        const uint32_t x_src = get_arg_val<uint32_t>(0);  // where x lands on this core
+        const uint32_t x_dst = get_write_ptr(cb_x);       // the x buffer of every core
         // the end of range k of part p (bytes from the part's start)
         const auto range_end = [&](uint32_t k) { return (k + 1) * chunk < part_bytes ? (k + 1) * chunk : part_bytes; };
         const auto forward = [&](uint32_t p, uint32_t from, uint32_t to) {

@@ -127,9 +127,9 @@ inline void feed_reduce(size_t arg, uint32_t source) {
         const uint32_t ready2 = get_arg_val<uint32_t>(arg + 7);
         const uint32_t bits2 = get_arg_val<uint32_t>(arg + 8);
         for (uint32_t k = 0; k < parts; ++k) {
-            const uint64_t to = k < split
-                                    ? get_noc_addr(sender & 0xFFFF, sender >> 16, staging + k * part_bytes)
-                                    : get_noc_addr(sender2 & 0xFFFF, sender2 >> 16, staging2 + (k - split) * part_bytes);
+            const uint64_t to =
+                k < split ? get_noc_addr(sender & 0xFFFF, sender >> 16, staging + k * part_bytes)
+                          : get_noc_addr(sender2 & 0xFFFF, sender2 >> 16, staging2 + (k - split) * part_bytes);
             noc_async_write(source + k * part_bytes, to, part_bytes);
         }
         noc_async_write_barrier();

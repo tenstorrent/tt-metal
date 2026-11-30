@@ -134,7 +134,11 @@ def build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=Non
 TRACE_REGION = 96 << 20
 _mesh = base.MESHES[0]
 MESH = pytest.param(
-    _mesh.values[0], dict(_mesh.values[1], trace_region_size=TRACE_REGION), _mesh.values[2], marks=_mesh.marks, id=_mesh.id
+    _mesh.values[0],
+    dict(_mesh.values[1], trace_region_size=TRACE_REGION),
+    _mesh.values[2],
+    marks=_mesh.marks,
+    id=_mesh.id,
 )
 
 

@@ -4,7 +4,7 @@
 """The router's picks with the checkpoint's router weights, form by form of its matmul (RoutedExperts(router_mm)):
 does another order of the FP32 additions move a pick?
 
-    HY4_MOCK=1 run_in_ktree.sh mlpt_scores_mock <this file>
+    TT_METAL_MOCK_CLUSTER_DESC_PATH=<blackhole_galaxy.yaml> pytest <this file>
     HY4_MOE_BOARD=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mlpt_scores_<form> <this file> -x -k "board and <form>"
     run_in_ktree.sh mlpt_scores_cmp <this file> -k compare       (host only: the forms' dumps against each other)
 
@@ -12,7 +12,7 @@ One chip. Inputs: the HF golden's mlp_in (the MoE's input after the norm) of lay
 rounded to BF16 as the device holds x: 640 rows, 8 per run. The expert streams are zeros (only the router matters).
 Per form: scores, picks and weights against a host router on the same x (fused/moe/layout.py route_golden): rows
 with the host's 8 experts, rows in the host's order, the score error, and for rows that differ the host's 8th-to-9th
-margin. The dumps go to /mnt/data/zni/hy4/logs/mlpt_hist/scores_<form>.pt; ``compare`` reads them: scores bit-equal
+margin. The dumps go to generated/hy4_preview/logs/mlpt_hist/scores_<form>.pt; ``compare`` reads them: scores bit-equal
 between forms, picks and weights equal row by row. Log lines start with HY4_MLPT."""
 
 from pathlib import Path
@@ -21,7 +21,6 @@ import pytest
 import torch
 from loguru import logger
 
-import ttnn
 from models.experimental.hy4_preview.fused.moe import layout as L
 from models.experimental.hy4_preview.fused.moe import prepare
 from models.experimental.hy4_preview.fused.moe.program import MOCK, RoutedExperts
@@ -42,7 +41,7 @@ FORMS = {
     "cut2": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True),
     "all": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, fin_count="relay", row_mask=True),
 }
-DUMP = Path("/mnt/data/zni/hy4/logs/mlpt_hist")
+DUMP = Path("generated/hy4_preview/logs/mlpt_hist")
 LAYERS = range(1, 6)
 
 

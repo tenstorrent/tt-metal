@@ -420,13 +420,25 @@ class Transport:
         planes = self._planes(planes, coord)
         if x_planes == 2 and coord == self.topo.root:
             second = Sender(
-                self.mesh_device, coord, self.x_sender2, self.word_address(W_READY), self.wait_limit, link=1, served=served
+                self.mesh_device,
+                coord,
+                self.x_sender2,
+                self.word_address(W_READY),
+                self.wait_limit,
+                link=1,
+                served=served,
             )
             self.broadcast_op2(second)
             second.finish(desc)
         if planes == 2:
             second = Sender(
-                self.mesh_device, coord, self.sender2, self.word_address(W_READY), self.wait_limit, link=1, served=served
+                self.mesh_device,
+                coord,
+                self.sender2,
+                self.word_address(W_READY),
+                self.wait_limit,
+                link=1,
+                served=served,
             )
             self.reduce_ops2(second, coord)
             second.finish(desc)

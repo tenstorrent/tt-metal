@@ -24,9 +24,18 @@ def expected(top, start, chip, cap):
 
 def test_row_range(tmp_path):
     exe = tmp_path / "host_ranges"
-    subprocess.run(["g++", "-std=c++17", "-O2", "-Wall", "-Werror", "-o", str(exe), str(HERE / "host_ranges.cpp")], check=True)
+    subprocess.run(
+        ["g++", "-std=c++17", "-O2", "-Wall", "-Werror", "-o", str(exe), str(HERE / "host_ranges.cpp")], check=True
+    )
     rng = random.Random(5)
-    cases = [(IDLE, 0, 3, 2048), (0, 0, 0, 2048), (0, 0, 1, 2048), (2047, 0, 31, 2048), (2048, 0, 0, 2048), (5, 9, 0, 2048)]
+    cases = [
+        (IDLE, 0, 3, 2048),
+        (0, 0, 0, 2048),
+        (0, 0, 1, 2048),
+        (2047, 0, 31, 2048),
+        (2048, 0, 0, 2048),
+        (5, 9, 0, 2048),
+    ]
     for _ in range(4000):
         top = rng.choice([rng.randrange(0, 5000), rng.randrange(0, 1 << 20), rng.randrange(4000, 4200)])
         start = rng.choice([0, rng.randrange(0, top + 2), max(0, top - rng.randrange(0, 3000))])
@@ -45,4 +54,6 @@ def test_row_range(tmp_path):
         lo = max(start, top + 1 - 2048)
         ns = [len(expected(top, start, c, 2048)) for c in range(32)]
         assert sum(ns) == top + 1 - lo
-    print(f"HY4_SM ranges host: {len(cases)} (top, start, chip, cap) cases, {total} rows: first .. first + n - 1 as wanted")
+    print(
+        f"HY4_SM ranges host: {len(cases)} (top, start, chip, cap) cases, {total} rows: first .. first + n - 1 as wanted"
+    )

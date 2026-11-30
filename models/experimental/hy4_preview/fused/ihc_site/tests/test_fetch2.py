@@ -37,7 +37,11 @@ from models.experimental.hy4_preview.reference.ihc import IHCConfig
 pytestmark = pytest.mark.use_module_device({"trace_region_size": TRACE_REGION_BYTES})
 
 
-FORMS = {"fetch2": dict(fetch2=True), "stream": dict(stream_table=True), "stream2": dict(stream_table=True, fetch2=True)}
+FORMS = {
+    "fetch2": dict(fetch2=True),
+    "stream": dict(stream_table=True),
+    "stream2": dict(stream_table=True, fetch2=True),
+}
 
 
 def _state(site, d_x, d_y, T):
@@ -78,7 +82,9 @@ def test_equal(device, K, form):
         names = ("y", "1 / RMS(y)", "pre", "post", "streams")
         differ = [n for n, u, v in zip(names, a, b) if not torch.equal(u, v)]
         chk.true(f"site {index}: bit-equal to the default fetch (differ: {differ or 'nothing'})", not differ)
-        chk.true(f"site {index}: y is finite and not zero", bool(torch.isfinite(b[0]).all()) and float(b[0].abs().max()) > 0)
+        chk.true(
+            f"site {index}: y is finite and not zero", bool(torch.isfinite(b[0]).all()) and float(b[0].abs().max()) > 0
+        )
         # the second site object's post-mix must use the coefficients its own pre left
         for t in (y_one, y_two):
             ttnn.deallocate(t)

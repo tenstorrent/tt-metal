@@ -114,13 +114,25 @@ def build(mesh_device, rung, parse_only):
         ctrl = word(W_CTRL)
         # (a two-chip row: the east neighbour is the west one as well; it then gets the E op only)
         if east in chips and east != coord:
-            ops["e"] = s.op(base + A_SLOTS, PIECE, chunk, LW, base, ctrl, [unicast(east)], own=False, handovers=8 * PARTS)
+            ops["e"] = s.op(
+                base + A_SLOTS, PIECE, chunk, LW, base, ctrl, [unicast(east)], own=False, handovers=8 * PARTS
+            )
         if west in chips and west not in (coord, east):
-            ops["w"] = s.op(base + A_SLOTS, PIECE, chunk, LE, base, ctrl, [unicast(west)], own=False, handovers=8 * PARTS)
+            ops["w"] = s.op(
+                base + A_SLOTS, PIECE, chunk, LE, base, ctrl, [unicast(west)], own=False, handovers=8 * PARTS
+            )
         for g in range(8):
             if g != r and (g, c) in chips:
                 ops["col"][g] = s.op(
-                    base + A_SLOTS, PIECE, chunk, GROUP[r], base + A_COL_LAND, ctrl, [unicast((g, c))], own=False, handovers=2 * PARTS
+                    base + A_SLOTS,
+                    PIECE,
+                    chunk,
+                    GROUP[r],
+                    base + A_COL_LAND,
+                    ctrl,
+                    [unicast((g, c))],
+                    own=False,
+                    handovers=2 * PARTS,
                 )
         if opp in chips and opp not in (coord, east, west):
             ops["opp"] = s.op(base + A_SLOTS, PIECE, chunk, LO, base, ctrl, [unicast(opp)], own=False, handovers=PARTS)
@@ -177,9 +189,7 @@ def build(mesh_device, rung, parse_only):
 def images(mesh_device, arena):
     """Per chip the arena of the rectangle's cores, [cores, words] int64."""
     cores = (RECT[1][0] - RECT[0][0] + 1) * (RECT[1][1] - RECT[0][1] + 1)
-    return [
-        (ttnn.to_torch(t).to(torch.int64) & 0xFFFFFFFF).reshape(cores, -1) for t in ttnn.get_device_tensors(arena)
-    ]
+    return [(ttnn.to_torch(t).to(torch.int64) & 0xFFFFFFFF).reshape(cores, -1) for t in ttnn.get_device_tensors(arena)]
 
 
 def fill(mesh_device, arena, topo):

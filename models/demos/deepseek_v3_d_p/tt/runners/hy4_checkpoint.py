@@ -382,7 +382,9 @@ class _Hy4MtpCheckpoint(Hy4Checkpoint):
         return super()._last_dim(self._real(key))
 
 
-def load_hy4_mtp_state_dict(checkpoint_path, config, model_cfg: type, mtp_layer_idx: int, kv_only: bool = False) -> dict:
+def load_hy4_mtp_state_dict(
+    checkpoint_path, config, model_cfg: type, mtp_layer_idx: int, kv_only: bool = False
+) -> dict:
     """``{"mtp": {enorm, hnorm, eh_proj, shared_head_norm}, "layer": {...}}`` for ``TtMTPPredictor``, from Hy4's
     ``model.mtp_layers.0``. ``mtp_layer_idx`` is the index the block is built at (its cache keys; ``config``'s
     indexer map must already cover it, ``enable_mtp_indexer_slot``). The layer has no iHC tensors: it is a

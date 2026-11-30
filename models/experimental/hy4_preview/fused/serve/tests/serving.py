@@ -13,7 +13,7 @@ from aiohttp import web
 
 from models.experimental.hy4_preview.fused.serve.decode_server import DecodeServer
 
-MODEL_DIR = os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview")
+MODEL_DIR = os.environ.get("HY4_HF_MODEL", "/path/to/Hy4-preview")
 
 
 class Running:

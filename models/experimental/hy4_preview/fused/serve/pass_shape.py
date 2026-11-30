@@ -37,7 +37,7 @@ ACCEPT = (0.65, 0.37, 0.18)
 
 
 def layout_key(widths) -> str:
-    """"4+2+2": the layout's name in a measured table (widest block first)."""
+    """ "4+2+2": the layout's name in a measured table (widest block first)."""
     return "+".join(str(w) for w in sorted((int(w) for w in widths), reverse=True))
 
 

@@ -85,9 +85,8 @@ ttnn::Tensor unified_routed_expert_moe(
     TT_FATAL(!x_row_index.has_value() || x_is_row_major, "x_row_index needs a ROW_MAJOR x (a table of token rows)");
     // With a row index the regions live in the index's row space, not in x's: the output has the index's rows.
     const ttnn::Shape output_shape =
-        x_row_index.has_value()
-            ? ttnn::Shape({x_row_index->logical_shape()[-1], dispatched_buffer.logical_shape()[-1]})
-            : dispatched_buffer.logical_shape();
+        x_row_index.has_value() ? ttnn::Shape({x_row_index->logical_shape()[-1], dispatched_buffer.logical_shape()[-1]})
+                                : dispatched_buffer.logical_shape();
     const ttnn::Tensor output =
         x_is_row_major ? ttnn::empty(
                              output_shape,

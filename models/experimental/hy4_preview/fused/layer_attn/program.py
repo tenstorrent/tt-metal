@@ -653,7 +653,10 @@ class AttnLayer:
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
         holds what each chip's page must be. The other kernels run into their bounded waits."""
         self.parse_only, self.parsed, self.hand_overs = parse_only, {}, {}
-        self.hand_overs2, self.col_groups = {}, {}  # (link2: the second sender's ops; the groups of each sender, in order)
+        self.hand_overs2, self.col_groups = (
+            {},
+            {},
+        )  # (link2: the second sender's ops; the groups of each sender, in order)
         self.col2_lanes = {}
         # watch_x3 (with timing, and ONLY when P1 runs alone): a measurement kernel on the landing cores of X3 stamps
         # the last arrival and takes the arrival counts, which are P2's relays' to take when P2 follows
@@ -872,7 +875,11 @@ class AttnLayer:
             assert A_CHAIN + self.site.chain_bytes() <= ARENA_BYTES and A_CHAIN >= A_M_COL
             arena_root = ttnn.get_device_tensors(self.arena)[self.topo.chip(self.topo.root)]
             self.site.set_chain(
-                arena_root, A_CHAIN, self.at(A_CHAIN), lambda index: index + 1 if index % 2 == 1 else None, io=self.arena
+                arena_root,
+                A_CHAIN,
+                self.at(A_CHAIN),
+                lambda index: index + 1 if index % 2 == 1 else None,
+                io=self.arena,
             )
         # site_split (with the site chain; HY4_SITE_SPLIT=1; off by default): the attention site in its split form
         # (fused/ihc_site IhcSite.split): the MLP program before leaves, in the chain's range, the terms of this
@@ -974,8 +981,7 @@ class AttnLayer:
         self.post_unicast = bool(post_unicast)
         self.proj_kw = dict(
             fmt=fmt,
-            defines=list(proj_defines)
-            + ([("HY4_TIMING", "1")] if timing else [])
+            defines=list(proj_defines) + ([("HY4_TIMING", "1")] if timing else [])
             # (timing: the units' stream and release stamps in their cores' transport stamp words: proj_reader.cpp,
             # proj_writer.cpp HY4_RD_STAMP; a unit core runs no kernel that stamps there)
             + ([("HY4_RD_STAMP", f"{self.t.word_address(tp.W_STAMP)}u")] if timing else [])
@@ -1106,7 +1112,11 @@ class AttnLayer:
         if x_own is None:
             x_own = _os.environ.get("HY4_P1_X_OWN") == "1"
         self.x_own = (
-            bool(x_own) and rows == L.ROWS and self.lay.cap == L.ROWS and self.x_planes == 1 and len(self.topo.chips) > 1
+            bool(x_own)
+            and rows == L.ROWS
+            and self.lay.cap == L.ROWS
+            and self.x_planes == 1
+            and len(self.topo.chips) > 1
         )
         assert not self.xstream or (self.lay.payload - 1) // self.x_packet <= 30, "the arm cell keeps 30 words"
         # cb_over (HY4_ATTN_CB_OVER; default: on a 16-row layout): P2's attention cores hold their query pages and
@@ -1131,7 +1141,10 @@ class AttnLayer:
         self.col_bal = int(_os.environ.get("HY4_ATTN_COL_BAL", "0")) if rows == L.ROWS and self.link2 else 0
         assert self.col_bal in (0, 1, 4), self.col_bal
         assert self.col_order in ("index", "rot", "alt"), self.col_order
-        if self.x4 in ("col2", "push"):  # (two lanes: the nearest partner on each side first, so every chip ends together)
+        if self.x4 in (
+            "col2",
+            "push",
+        ):  # (two lanes: the nearest partner on each side first, so every chip ends together)
             self.col_order = "alt"
         self._check_cores()
         self._programs = {}
@@ -2363,7 +2376,9 @@ class AttnLayer:
         the place of ``r`` in each one's col_sequence, ties by index): the order a merge core takes its column
         partners in under fixed_order."""
         n = self.topo.mesh_shape[0]
-        if self.col_order == "rot":  # (whatever col_bal makes of the service order: the default order of the merges stays)
+        if (
+            self.col_order == "rot"
+        ):  # (whatever col_bal makes of the service order: the default order of the merges stays)
             return sorted((s for s in range(n) if s != r), key=lambda s: ((r - s) % n, s))
         return sorted((s for s in range(n) if s != r), key=lambda s: (self.col_sequence(s).index(r), s))
 
@@ -2931,7 +2946,9 @@ class AttnLayer:
         from_west, from_east, from_opp = self.x4q_senders(coord)
         assert (from_opp is not None) == has_opp, (coord, from_opp, opp)
         self.feeds[("p2", coord)] = []
-        assert self.sink_args and self.sink_peer is not None, "x4='quad' builds the sink peer from arguments: sink_args, set_sink"
+        assert (
+            self.sink_args and self.sink_peer is not None
+        ), "x4='quad' builds the sink peer from arguments: sink_args, set_sink"
         assert self.merge_fp32, "x4='quad': the merges' Float32 DEST"
         b0, b1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
         absent = 0xFFFFFFFF
@@ -3008,7 +3025,9 @@ class AttnLayer:
         row_in += [(W_ROWMASK | (1 << 8), X4Q_LE)] if X4Q_LE in relays else []
         sequence = self.x4q_col_sources(r, rows)
         scale = int.from_bytes(np.float32(self.sm.cfg.scale).tobytes(), "little")
-        own_bits = self.sink_peer[8 * r + 2 * c : 8 * r + 2 * c + 2].to(torch.bfloat16).view(torch.int16).to(torch.int32)
+        own_bits = (
+            self.sink_peer[8 * r + 2 * c : 8 * r + 2 * c + 2].to(torch.bfloat16).view(torch.int16).to(torch.int32)
+        )
         sink_words = [int(own_bits[k % 2]) & 0xFFFF for k in range(8)]  # tile row 2 i + j: head j of the pair
         cb_ct = [M_ACC_MS, M_ACC_O, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN]
 
@@ -3019,7 +3038,9 @@ class AttnLayer:
             rt = ttnn.RuntimeArgs()
             for k, core in enumerate(cores):
                 a = args_of(k)
-                passes_rt = [v for p in range(2) for v in (a["passes"][p] if p < len(a["passes"]) else [absent, 0, absent, 0])]
+                passes_rt = [
+                    v for p in range(2) for v in (a["passes"][p] if p < len(a["passes"]) else [absent, 0, absent, 0])
+                ]
                 rt[core[0]][core[1]] = (
                     [a["need"], noc(a["local"][0]), a["local"][1]]
                     + list(a.get("tell", [absent, absent]))
@@ -3064,7 +3085,9 @@ class AttnLayer:
 
         def group_args(g):  # merge core g: its group's own pair with the two row neighbours' pieces, both quads
             if g == r:
-                passes = [[noc(X4Q_FINAL[q]), self.at(A_X4Q_LOCAL), noc(X4Q_FINAL[q]), self.aword(W_LOCAL)] for q in range(2)]
+                passes = [
+                    [noc(X4Q_FINAL[q]), self.at(A_X4Q_LOCAL), noc(X4Q_FINAL[q]), self.aword(W_LOCAL)] for q in range(2)
+                ]
             elif g in col_ops:
                 slot = stage2 + g * X4Q_PIECE
                 passes = [[noc(SENDER), slot, absent, 0], [noc(SENDER), slot + PART, noc(SENDER), self.aword(g)]]
@@ -3534,7 +3557,9 @@ class AttnLayer:
             f2 = torch.cat(
                 [
                     L.from_row_tiles(
-                        bytes_bf16(self.arena_bytes(image, (c.x, c.y), lay.s2_f, lay.s2_sizes["f"]), (-1, ROW_TILE // 2))
+                        bytes_bf16(
+                            self.arena_bytes(image, (c.x, c.y), lay.s2_f, lay.s2_sizes["f"]), (-1, ROW_TILE // 2)
+                        )
                     )
                     for c in self.site2.cores
                 ],

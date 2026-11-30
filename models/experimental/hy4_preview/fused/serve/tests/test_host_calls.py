@@ -80,7 +80,9 @@ def test_host_calls(mesh_device):
     mapper = ttnn.ReplicateTensorToMesh(mesh)
 
     def page_a(i):
-        host = ttnn.from_torch(words(i), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        host = ttnn.from_torch(
+            words(i), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+        )
         ttnn.copy_host_to_device_tensor(host, page)
 
     def page_a2(i):  # (the mapper object kept)
@@ -97,7 +99,10 @@ def test_host_calls(mesh_device):
         host = ttnn.from_torch(ready[i], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
         ttnn.copy_host_to_device_tensor(host, page)
 
-    hosts = [ttnn.from_torch(ready[i], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper) for i in range(REPS)]
+    hosts = [
+        ttnn.from_torch(ready[i], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
+        for i in range(REPS)
+    ]
 
     def page_copy_only(i):
         ttnn.copy_host_to_device_tensor(hosts[i], page)
@@ -161,7 +166,9 @@ def test_host_calls(mesh_device):
         got["A"] = [int(v) for v in (ttnn.to_torch(ids_root).to(torch.int64).flatten() & 0xFFFFFFFF)[:ROWS]]
 
     def read_b(i):
-        got["B"] = [int(v) for v in (ttnn.from_device(ids_root).to_torch().to(torch.int64).flatten() & 0xFFFFFFFF)[:ROWS]]
+        got["B"] = [
+            int(v) for v in (ttnn.from_device(ids_root).to_torch().to(torch.int64).flatten() & 0xFFFFFFFF)[:ROWS]
+        ]
 
     def read_c(i):
         got["C"] = [int(v) & 0xFFFFFFFF for v in ids_root.cpu(blocking=True).to_numpy().flatten()[:ROWS]]
@@ -212,8 +219,15 @@ def test_host_calls(mesh_device):
         f = lambda v: 1e3 * sorted(v)[len(v) // 2]
         return f"first write {f(first):.3f}, the next three {f(w):.3f} each, the read behind them {f([a for a, _ in r]):.3f}, a second read {f([b for _, b in r]):.3f}"
 
-    for name, gap, spin in (("no gap", 0.0, False), ("5 ms asleep", 0.005, False), ("30 ms asleep", 0.03, False), ("30 ms spinning", 0.03, True)):
-        notes.append(f"a pass's calls in the loop's rhythm, {name} before them (medians of 100, ms): {rhythm(gap, spin)}")
+    for name, gap, spin in (
+        ("no gap", 0.0, False),
+        ("5 ms asleep", 0.005, False),
+        ("30 ms asleep", 0.03, False),
+        ("30 ms spinning", 0.03, True),
+    ):
+        notes.append(
+            f"a pass's calls in the loop's rhythm, {name} before them (medians of 100, ms): {rhythm(gap, spin)}"
+        )
     logger.info(
         f"HY4_HC host calls [{chips} chips, {REPS} each, {'MOCK: the host part only' if is_mock() else 'the board'}], ms a call: "
         + "; ".join(f"{k}: {v:.3f}" for k, v in out.items())

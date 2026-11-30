@@ -204,9 +204,9 @@ constexpr bool split = true;
 #else
 constexpr bool split = false;
 #endif
-constexpr uint32_t xchg_n = split ? (K + 3) / 4 : xchg_pages;       // exchange pages the root takes
-constexpr uint32_t part_bytes = split ? 1024 : PART_BYTES;          // a core's partial
-constexpr uint32_t coef_bytes = split ? 4096 : COEF_BYTES;          // what the root multicasts after the exchange
+constexpr uint32_t xchg_n = split ? (K + 3) / 4 : xchg_pages;  // exchange pages the root takes
+constexpr uint32_t part_bytes = split ? 1024 : PART_BYTES;     // a core's partial
+constexpr uint32_t coef_bytes = split ? 4096 : COEF_BYTES;     // what the root multicasts after the exchange
 #ifdef HY4_IHC_TERMS
 constexpr uint32_t cb_tw = HY4_IHC_CB_TW;
 constexpr uint32_t cb_tg = HY4_IHC_CB_TG;
@@ -460,8 +460,7 @@ void kernel_main() {
         {
             // the next site's pages are another kernel's to bring: its count in the high half of this core's
             // sem_stat. Runtime arg 5 (the resident form has no site arguments): the status word on the root core.
-            volatile tt_l1_ptr uint32_t* sem =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stat));
+            volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stat));
             bool landed = false;
             for (uint32_t polls = 0; polls < norm_wait_limit && !landed; ++polls) {
                 invalidate_l1_cache();
@@ -785,7 +784,8 @@ namespace {
 // 4 consecutive fp32 pages of `cb` from page `first` into DEST slots 0..3 (the unpacker programmed for 4 pages).
 IHC_ALWI void copy_block(uint32_t cb, uint32_t first) {
     UNPACK((ihc_unpack::run(cb, first)));
-    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(0, cb)));
+    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
+        0, cb)));
 }
 #endif
 

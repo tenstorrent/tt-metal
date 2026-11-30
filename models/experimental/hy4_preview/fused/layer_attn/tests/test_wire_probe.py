@@ -78,7 +78,9 @@ def bfp8(o, mode="nearest"):
 
 
 MODELS = ("nearest", "trunc", "away", "dev")
-SAVE = os.environ.get("HY4_WIREP_SAVE", "")  # a file for the values, the packed tiles and the unpacked ones of every run
+SAVE = os.environ.get(
+    "HY4_WIREP_SAVE", ""
+)  # a file for the values, the packed tiles and the unpacked ones of every run
 
 
 def values(seed=0):
@@ -87,7 +89,9 @@ def values(seed=0):
     g = torch.Generator().manual_seed(seed)
     x = torch.randn(ROWS, TILE * TILES, generator=g)
     x = x * torch.pow(2.0, torch.randint(-7, 1, x.shape, generator=g).float())
-    x = x * torch.pow(2.0, torch.randint(-12, 9, (ROWS, TILES * 2, 1), generator=g).float()).expand(-1, -1, 16).reshape(x.shape)
+    x = x * torch.pow(2.0, torch.randint(-12, 9, (ROWS, TILES * 2, 1), generator=g).float()).expand(-1, -1, 16).reshape(
+        x.shape
+    )
     x[0, :16] = 0.0
     x[1, 16:32] = x[1, 16:32].abs()
     x[2, 32:40] = 0.0
@@ -99,7 +103,9 @@ def test_host_format():
     tile = ttnn.Tile([ROWS, TILE])
     for seed in range(4):
         x = values(seed)
-        t = ttnn.from_torch(x.reshape(1, 1, *x.shape).contiguous(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, tile=tile)
+        t = ttnn.from_torch(
+            x.reshape(1, 1, *x.shape).contiguous(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, tile=tile
+        )
         got = ttnn.to_torch(t).float().reshape(x.shape)
         want = bfp8(x)
         differ = int((got != want).sum())
@@ -123,7 +129,12 @@ class Probe:
             ttnn.ShardSpec(self.cores, (ROWS, TILE * TILES), ttnn.ShardOrientation.ROW_MAJOR),
         )
         make = lambda dtype: ttnn.from_torch(
-            torch.zeros(ROWS, TILE * TILES), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config, tile=self.tile
+            torch.zeros(ROWS, TILE * TILES),
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=config,
+            tile=self.tile,
         )
         self.x, self.wire, self.out = make(ttnn.bfloat16), make(ttnn.bfloat8_b), make(ttnn.bfloat16)
         kernel = ttnn.KernelDescriptor(
@@ -163,7 +174,9 @@ class Probe:
 @pytest.mark.parametrize("fp32_dest", [True, False], ids=["dest32", "dest16"])
 def test_probe(device, fp32_dest):
     probe = Probe(device, fp32_dest=fp32_dest)
-    logger.info(f"HY4_WIREP probe [{'Float32' if fp32_dest else '16-bit'} DEST]: buffers (bytes, [(index, page)]) {probe.sizes}")
+    logger.info(
+        f"HY4_WIREP probe [{'Float32' if fp32_dest else '16-bit'} DEST]: buffers (bytes, [(index, page)]) {probe.sizes}"
+    )
     assert probe.sizes[1][1][0][1] == 272, "a BFP8 [8, 32] tile is 16 exponent bytes + 256 mantissa bytes"
     try:
         for seed in range(2):
@@ -184,7 +197,10 @@ def test_probe(device, fp32_dest):
                 f"differ from each host model: {counts}"
             )
             rel = lambda a: float(
-                ((a - x).abs().reshape(ROWS, -1, 16) / x.abs().reshape(ROWS, -1, 16).amax(-1, keepdim=True).clamp(min=1e-30)).max()
+                (
+                    (a - x).abs().reshape(ROWS, -1, 16)
+                    / x.abs().reshape(ROWS, -1, 16).amax(-1, keepdim=True).clamp(min=1e-30)
+                ).max()
             )
             logger.info(
                 f"HY4_WIREP probe [{'Float32' if fp32_dest else '16-bit'} DEST] seed {seed}: the packed BFP8 tiles (as ttnn decodes "
@@ -197,7 +213,12 @@ def test_probe(device, fp32_dest):
             if bad:
                 logger.info(
                     "HY4_WIREP probe first differing (row, column, value, packed, nearest, truncating): "
-                    + str([(r, c, float(x[r, c]), float(wire[r, c]), float(near[r, c]), float(trunc[r, c])) for r, c in bad])
+                    + str(
+                        [
+                            (r, c, float(x[r, c]), float(wire[r, c]), float(near[r, c]), float(trunc[r, c]))
+                            for r, c in bad
+                        ]
+                    )
                 )
             assert int((out != wire).sum()) == 0, "the unpacker's values are not the packed tiles'"
             assert min(counts.values()) == 0, f"the packer is none of the host models: {counts}"

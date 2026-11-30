@@ -136,9 +136,7 @@ async def main(args):
                 doc, cds = document(max(args.user_tokens // 40, 30), seed=seed + u)
                 prompts.append([{"role": "user", "content": f"{doc}\n\n{ask(7 + u)} Then describe the depot."}])
             t0 = time.perf_counter()
-            rs = await asyncio.gather(
-                *[chat(session, base, p, args.tokens, ignore_eos=True, **extra) for p in prompts]
-            )
+            rs = await asyncio.gather(*[chat(session, base, p, args.tokens, ignore_eos=True, **extra) for p in prompts])
             wall = time.perf_counter() - t0
             rates = [rate(r) for r in rs]
             good = [v for v in rates if v is not None]

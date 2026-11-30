@@ -221,11 +221,11 @@ def test_refusals():
     model = ScriptedModel(rows=2, max_positions=64)
     loop = make(model)
     sink = Sink()
-    with pytest.raises(PromptTooLong, match="exceeds the 64 positions"):
+    with pytest.raises(PromptTooLong, match="exceeds the 64 positions"):  # allow-pytest.raises: host-side check
         loop.submit(DecodeRequest(prompt(30, 40), 25, sink))
-    with pytest.raises(PromptTooLong, match="empty"):
+    with pytest.raises(PromptTooLong, match="empty"):  # allow-pytest.raises: host-side check
         loop.submit(DecodeRequest([], 5, sink))
-    with pytest.raises(PromptTooLong, match="at least 1"):
+    with pytest.raises(PromptTooLong, match="at least 1"):  # allow-pytest.raises: host-side check
         loop.submit(DecodeRequest([1], 0, sink))
     assert sink.tokens == [] and sink.finish is None and loop.stats()["refused"] == 3
     # exactly at the limit: accepted, and no position reaches max_positions (the scripted model asserts it)
@@ -286,7 +286,7 @@ def test_model_failure_ends_everything():
     assert sink_b.wait() == ([], "error: RuntimeError: device is unrecoverable")
     assert len(sink_a.tokens) == 4  # passes 0 .. 4 ran: 2 prompt tokens, outputs of passes 1 .. 4
     loop._thread.join(WAIT)
-    with pytest.raises(RuntimeError, match="not running"):
+    with pytest.raises(RuntimeError, match="not running"):  # allow-pytest.raises: host-side check
         loop.submit(DecodeRequest([1], 1, Sink()))
     assert model.passes == 5  # nothing touched the model after the failure
 

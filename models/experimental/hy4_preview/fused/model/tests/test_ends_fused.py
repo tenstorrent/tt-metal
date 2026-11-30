@@ -183,8 +183,6 @@ def test_in(mesh_device, rung, form):
     assert torch.equal(f, ein.host_f(table, fed)) and not status
 
 
-
-
 # ------------------------------------------------------------------------------------------------ HEAD
 from models.experimental.hy4_preview.fused.layer_attn import program as A  # noqa: E402
 from models.experimental.hy4_preview.reference.ihc import IHCConfig, IHCHead  # noqa: E402
@@ -1157,9 +1155,13 @@ def test_in_walk(mesh_device, rung):
         if fed != tokens + positions:
             failed.append(f"{what}: the root says it fed {fed}, the walk gives {tokens + positions}")
         if [int(v) for v in wrote[8 * 5][:32]] != dev["page"]:
-            failed.append(f"{what}: the walk page holds {[int(v) for v in wrote[8 * 5][:32]]}, the host's count {dev['page']}")
+            failed.append(
+                f"{what}: the walk page holds {[int(v) for v in wrote[8 * 5][:32]]}, the host's count {dev['page']}"
+            )
         if [int(v) for v in wrote[8 * 3][:16]] != dev["forced"]:
-            failed.append(f"{what}: the forced page holds {[int(v) for v in wrote[8 * 3][:16]]}, expected {dev['forced']}")
+            failed.append(
+                f"{what}: the forced page holds {[int(v) for v in wrote[8 * 3][:16]]}, expected {dev['forced']}"
+            )
         at = [None if p >= W.IDLE_FROM else p for p in positions]
         want = sin.expected(at)
         for chip in chips:
@@ -1174,7 +1176,9 @@ def test_in_walk(mesh_device, rung):
             for name in ("positions", "rope", "cs", "contexts"):
                 same = got[name].flatten() == want[name].flatten()
                 if not bool(same.all()):
-                    failed.append(f"{what}, chip {chip}, the step kernel's {name}: {int((~same).sum())} of {same.numel()} differ")
+                    failed.append(
+                        f"{what}, chip {chip}, the step kernel's {name}: {int((~same).sum())} of {same.numel()} differ"
+                    )
         f = st.a.read_root()["f"]
         if not torch.equal(f, ein.host_f(table, tokens)):
             failed.append(f"{what}: F is not the table's rows of {tokens}")
@@ -1185,7 +1189,11 @@ def test_in_walk(mesh_device, rung):
         return tokens, positions
 
     rand = lambda: [int(v) for v in torch.randint(1, here, (8,), generator=g)]
-    wiring = [W.wiring_word(0, k, 4) for k in range(4)] + [W.wiring_word(4, k, 2) for k in range(2)] + [W.wiring_word(6, 0, 1), 0]
+    wiring = (
+        [W.wiring_word(0, k, 4) for k in range(4)]
+        + [W.wiring_word(4, k, 2) for k in range(2)]
+        + [W.wiring_word(6, 0, 1), 0]
+    )
     last = [300] * 4 + [1200] * 2 + [W.IDLE_FROM - 1] * 2
     t0, p0 = rand(), [100, None, None, None, 1000, 1001, 2000, None]
     t0 = [t if p is not None else None for t, p in zip(t0, p0)]
@@ -1207,14 +1215,21 @@ def test_in_walk(mesh_device, rung):
 
     patterns = [(0, 0), (3, 1), (2, 0), (1, 1), (0, 0), (3, 0), (3, 1)]
     for n, (a4, a2) in enumerate(patterns):
-        fed = run(f"the walk's pass {n + 1} ({a4} of 3 and {a2} of 1 drafts right)", outputs=outputs(fed, {0: a4, 4: a2}))
+        fed = run(
+            f"the walk's pass {n + 1} ({a4} of 3 and {a2} of 1 drafts right)", outputs=outputs(fed, {0: a4, 4: a2})
+        )
     assert not failed, failed[:6]
     # the limit: block 0's request may run to position 300 only, block 4's to 1,200
     near = (rand(), [297, 298, 299, 300, 1199, 1200, 2100, None], wiring, last)
     fed = run("a host-written pass near the limits", host=near)
-    fed = run("the walk's pass behind it, one draft right (rows beyond the last position idle)", outputs=outputs(fed, {0: 1, 4: 0}))
+    fed = run(
+        "the walk's pass behind it, one draft right (rows beyond the last position idle)",
+        outputs=outputs(fed, {0: 1, 4: 0}),
+    )
     assert fed[1][0:6] == [299, 300, W.IDLE, W.IDLE, 1200, W.IDLE], fed
-    fed = run("the next, every draft right (block 0 and block 4 end: all their rows idle)", outputs=outputs(fed, {0: 1, 4: 0}))
+    fed = run(
+        "the next, every draft right (block 0 and block 4 end: all their rows idle)", outputs=outputs(fed, {0: 1, 4: 0})
+    )
     assert fed[1][0:6] == [W.IDLE] * 6, fed
     fed = run("a block that idled stays idle", outputs=outputs(fed, {}))
     assert fed[1][0:6] == [W.IDLE] * 6 and fed[1][6] < W.IDLE_FROM, fed

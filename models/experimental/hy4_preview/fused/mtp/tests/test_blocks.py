@@ -58,8 +58,8 @@ FRAMES = os.environ.get("HY4_BLK_FRAMES", "1") == "1"
 FEED = os.environ.get("HY4_BLK_FEED", "1") == "1"
 # "long": 8 windows of the longest recording, for prompts above the top-k (2048), where a selection is made by scores
 SEQS = os.environ.get("HY4_BLK_SEQS", "mixed")
-KEEP_DIR = os.environ.get("HY4_BLK_KEEP", "/mnt/data/zni/hy4/kernel/goal50/draft/plain")
-REC = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
+KEEP_DIR = os.environ.get("HY4_BLK_KEEP", "generated/hy4_preview/draft/plain")
+REC = os.environ.get("HY4_MTP_REC", "generated/hy4_preview/mtp/rec")
 BOS = 120000
 TRACE_REGION = 64 << 20
 galaxy = pytest.mark.parametrize(
@@ -215,9 +215,14 @@ def run_blocks(blocks, name, layout, conv_ids, slots, truth, kept, right, label)
 def keep_plain(model, truth, kept, label):
     """The plain run's generated tokens, the logits of its last generated rows and the last full layer's selection of
     its last pass, kept per variant of the build (frame tables / no frame tables; before the trunk's
-    Stack gave the scan its rank there was a third, "norank": goal50/draft/NOTES.md), and compared with the variants already kept: the same rows on the same stores must give the same bits."""
+    Stack gave the scan its rank there was a third, "norank": goal50/draft/NOTES.md), and compared with the variants already kept: the same rows on the same stores must give the same bits.
+    """
     # (HY4_DM_WALK=1: a variant of its own, held against the same build with the switch off: "frames_feed")
-    variant = ("frames" if FRAMES else "noframes") + ("_feed" if FEED else "") + ("_walk" if getattr(model, "walk", False) else "")
+    variant = (
+        ("frames" if FRAMES else "noframes")
+        + ("_feed" if FEED else "")
+        + ("_walk" if getattr(model, "walk", False) else "")
+    )
     name = lambda v: os.path.join(KEEP_DIR, f"plain_L{LAYERS}_{SPLIT}_{SEQS}_P{PROMPT}_G{GEN}_{v}.pt")
     os.makedirs(KEEP_DIR, exist_ok=True)
     last = [sorted(k)[-min(GEN, 6) :] for k in kept]
@@ -278,9 +283,7 @@ def run_time(blocks, truth, label):
         ]
         unions = probe.union()
         largest = probe.group_max()
-        per_group = [
-            round(statistics.mean(probe.union(list(layout.rows_of(g)))), 2) for g in range(layout.groups)
-        ]
+        per_group = [round(statistics.mean(probe.union(list(layout.rows_of(g)))), 2) for g in range(layout.groups)]
         blocks.step(plan)  # (the traced pass on these inputs)
         runs = [time_pass(model) for _ in range(3)]
         status = model.status()
@@ -382,7 +385,9 @@ def run_walk(blocks, name, layout, conv_ids, slots, truth, kept, right, label):
             s = state[g]
             w = max(1, min(widths[g], 1 + len(s["drafts"]), s["left"]))
             rows = tuple(range(firsts[g], firsts[g] + w))
-            out.append(Block(rows, s["token"], s["position"], tuple(s["drafts"][: w - 1]), widths[g] - 1, PROMPT - 1, last))
+            out.append(
+                Block(rows, s["token"], s["position"], tuple(s["drafts"][: w - 1]), widths[g] - 1, PROMPT - 1, last)
+            )
         return out
 
     while live():
@@ -460,9 +465,15 @@ def test_blocks(mesh_device):
             if walked:  # (the walk's path through the model: on the mock every pass is host-written)
                 from models.experimental.hy4_preview.fused.serve.engine import Block
 
-                both = [Block((0, 1), seqs[0][8], 8, (seqs[0][9],), 3, 0, 100), Block((4,), seqs[4][8], 8, (), 3, 0, 100)]
+                both = [
+                    Block((0, 1), seqs[0][8], 8, (seqs[0][9],), 3, 0, 100),
+                    Block((4,), seqs[4][8], 8, (), 3, 0, 100),
+                ]
                 out = model.decode_blocks_walk(both, ahead=True)
-                assert len(out) == 2 and not model.in_flight and model.walk_stats()["host"] == 1, (out, model.walk_stats())
+                assert len(out) == 2 and not model.in_flight and model.walk_stats()["host"] == 1, (
+                    out,
+                    model.walk_stats(),
+                )
         logger.info(
             f"HY4_G50D {label}: built {'with' if FRAMES else 'WITHOUT'} the readers' frame tables and compiled on the mock: {len(model.programs) + 2} "
             f"programs a step, L1 tensors {model.st.l1_bytes()} B per core"
@@ -491,14 +502,18 @@ def test_blocks(mesh_device):
         )
     if walked and "walk" in os.environ.get("HY4_BLK_PHASES", "walk"):
         results["walk4"] = run_walk(blocks, "WALK 4", P.Layout.uniform(8, 4), [0, 4], [3, 7], truth, kept, mixed, label)
-        results["walk2"] = run_walk(blocks, "WALK 2", P.Layout.uniform(8, 2), [0, 2, 4, 6], [1, 5, 2, 6], truth, kept, mixed, label)
+        results["walk2"] = run_walk(
+            blocks, "WALK 2", P.Layout.uniform(8, 2), [0, 2, 4, 6], [1, 5, 2, 6], truth, kept, mixed, label
+        )
         for name in ("walk4", "walk2"):
             same, diverged, low, hist = results.pop(name)
             assert all(d[3] < 0.5 for d in diverged.values()), f"{name}: {diverged}"
             assert low > 0.99, f"{name}: a committed row's logits are far from the plain run's ({low})"
             assert all(v == GEN for c, v in same.items() if c not in diverged), (name, same)
             k = 3 if name == "walk4" else 1
-            assert all(hist.get((k, a), 0) > 0 for a in range(k + 1)), f"{name}: not every acceptance pattern ran: {hist}"
+            assert all(
+                hist.get((k, a), 0) > 0 for a in range(k + 1)
+            ), f"{name}: not every acceptance pattern ran: {hist}"
     logger.info(f"HY4_G50D {label}: canary {model.st.canary_summary()}")
     for name in ("b4_oracle", "b4_mixed", "b2_mixed"):
         if name in results:

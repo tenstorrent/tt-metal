@@ -3,7 +3,7 @@
 
 """One chip: where the router phase and the tail of the expert phase go, variant by variant (fused/moe/program.py).
 
-    HY4_MOCK=1 run_in_ktree.sh mlpt_rt_mock <this file>
+    TT_METAL_MOCK_CLUSTER_DESC_PATH=<blackhole_galaxy.yaml> pytest <this file>
     HY4_MOE_BOARD=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mlpt_rt_<variant> <this file> -x -k <variant>
 
 The chip program of tests/test_latency.py (router on the chip with the crafted weight, union of UNION + the shared
@@ -401,7 +401,7 @@ def test_router_time(device, variant):
     report(label, samples)
     if samples[0]["events"] is not None:
         report_events(label, samples)
-        torch.save(samples, f"/mnt/data/zni/hy4/logs/mlpt_hist/events_{variant}.pt")
+        torch.save(samples, f"generated/hy4_preview/logs/mlpt_hist/events_{variant}.pt")
 
 
 @pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)

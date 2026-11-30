@@ -220,7 +220,13 @@ class Scheduler:
         requests still in flight are then ended with an error."""
         self.thread = threading.current_thread()
         self._run()
-        for req in list(self._incoming) + list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+        for req in (
+            list(self._incoming)
+            + list(self.wait_kv)
+            + list(self.pfq)
+            + list(self.ready)
+            + [r for r in self.rows if r is not None]
+        ):
             req.emit(None, "error: the server is stopping")
 
     def request_stop(self) -> None:
@@ -231,7 +237,13 @@ class Scheduler:
         self._stop = True
         self._wake.set()
         self.thread.join(timeout=30)
-        for req in list(self._incoming) + list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+        for req in (
+            list(self._incoming)
+            + list(self.wait_kv)
+            + list(self.pfq)
+            + list(self.ready)
+            + [r for r in self.rows if r is not None]
+        ):
             req.emit(None, "error: the server is stopping")  # so that no HTTP handler waits for ever
 
     def submit(self, req: Request) -> None:
@@ -294,7 +306,9 @@ class Scheduler:
             for req in list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
                 req.emit(None, "error: the device thread stopped")
 
-    def set_policy(self, name: str, k: Optional[int] = None, max_wait_s: Optional[float] = None, queue: Optional[str] = None) -> None:
+    def set_policy(
+        self, name: str, k: Optional[int] = None, max_wait_s: Optional[float] = None, queue: Optional[str] = None
+    ) -> None:
         """From any thread: how the loop chooses between a prefill pass and a decode pass, from its next choice on
         (policy.make's names; k and max_wait_s default to the configuration's); queue: the prefill queue's order
         (fifo | srpt | sjf; None: as it is)."""
@@ -310,7 +324,11 @@ class Scheduler:
         next decode pass on: at most ``rows`` requests have a row while an answer of at most ``short`` tokens decodes
         (0: off: whoever is parked returns in that pass); short and max_s default to what is in force."""
         k, s, cap = self.park
-        self._park_next = (max(0, int(rows)), s if short is None else int(short), cap if max_s is None else float(max_s))
+        self._park_next = (
+            max(0, int(rows)),
+            s if short is None else int(short),
+            cap if max_s is None else float(max_s),
+        )
         self._wake.set()
 
     def ask_work_area(self) -> None:
@@ -401,7 +419,9 @@ class Scheduler:
                 t0 = time.perf_counter()
                 self._wake.wait(timeout=0.5)
                 self.c["idle_s"] += time.perf_counter() - t0
-        if self._walk and self.engine.in_flight:  # (stopped with a pass queued ahead: the device at rest before the close)
+        if (
+            self._walk and self.engine.in_flight
+        ):  # (stopped with a pass queued ahead: the device at rest before the close)
             self.c["walk_dropped"] = self.c.get("walk_dropped", 0) + 1
             self.engine.drop_flight()
 
@@ -634,7 +654,9 @@ class Scheduler:
             k = 0
         bound = [r for r in self.rows if r is not None]
         now = time.perf_counter()
-        state = pol.park_rows([(r.max_new, r.t_first is not None, r.park_since, r.park_hold) for r in bound], k, short, cap, now)
+        state = pol.park_rows(
+            [(r.max_new, r.t_first is not None, r.park_since, r.park_hold) for r in bound], k, short, cap, now
+        )
         changed = False
         for r, (parked, since, hold) in zip(bound, state):
             if parked and not r.parked:
@@ -749,12 +771,23 @@ class Scheduler:
             for r in active:
                 w = max(1, min(r.width, 1 + len(r.drafts), r.max_new - r.generated))
                 blocks.append(
-                    Block(r.block_rows[:w], r.next_token, r.n - 1 + r.generated, tuple(r.drafts[: w - 1]), r.width - 1, r.n - 1)
+                    Block(
+                        r.block_rows[:w],
+                        r.next_token,
+                        r.n - 1 + r.generated,
+                        tuple(r.drafts[: w - 1]),
+                        r.width - 1,
+                        r.n - 1,
+                    )
                 )
             results = self.engine.decode_blocks(blocks)
             committed = [res.tokens for res in results]
             for r, b, res in zip(active, blocks, results):
-                assert 1 <= len(res.tokens) == res.accepted + 1 <= len(b.rows), (res.accepted, len(res.tokens), len(b.rows))
+                assert 1 <= len(res.tokens) == res.accepted + 1 <= len(b.rows), (
+                    res.accepted,
+                    len(res.tokens),
+                    len(b.rows),
+                )
                 r.drafts = tuple(res.drafts)
                 self.c["draft_rows"] += len(b.rows) - 1
                 self.c["drafts_accepted"] += res.accepted
@@ -1006,12 +1039,19 @@ class Scheduler:
         consecutive rows from row 0 in the order of the binding (fused/mtp/plan.py Layout: a block's rows on
         different S-blocks, rows 0 .. 7 filled first). A parked request (_park) is dealt nothing: the rows go to the
         others as if it were not there."""
-        users = [r for r in self.rows if r is not None and not getattr(r, "parked", False)]  # (a parked request: no row)
+        users = [
+            r for r in self.rows if r is not None and not getattr(r, "parked", False)
+        ]  # (a parked request: no row)
         if not users:
             return
         if self.cfg.block_rule in ("rate", "rate_whole"):  # (a row only while it pays for its own milliseconds)
             width = pol.deal_rows_rate(
-                len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost, self._rotate,
+                len(users),
+                self.cfg.rows,
+                self.block_max,
+                self._accept_ge,
+                self.engine.pass_cost,
+                self._rotate,
                 self.cfg.block_rule == "rate_whole",
             )
             self._rotate += 1
@@ -1025,8 +1065,14 @@ class Scheduler:
             self.cfg.block_rule, [r.max_new for r in users], [r.generated for r in users], self.cfg.block_young
         )
         width = pol.deal_rows(
-            len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost,
-            0.0 if self.cfg.draft_always else self.cfg.draft_pass_s, self._rotate, weights,
+            len(users),
+            self.cfg.rows,
+            self.block_max,
+            self._accept_ge,
+            self.engine.pass_cost,
+            0.0 if self.cfg.draft_always else self.cfg.draft_pass_s,
+            self._rotate,
+            weights,
             self.cfg.block_rule == "short_floor",
         )
         self._rotate += 1

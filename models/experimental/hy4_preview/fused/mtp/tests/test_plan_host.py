@@ -84,7 +84,9 @@ class Toy:
         self.store, self.writer, self.passes, self.row_passes = {}, {}, 0, 0
 
     def reset(self, keys):
-        self.store = {k: torch.full((self.layers, MAX_POSITIONS, HIDDEN), float("nan"), dtype=torch.float64) for k in keys}
+        self.store = {
+            k: torch.full((self.layers, MAX_POSITIONS, HIDDEN), float("nan"), dtype=torch.float64) for k in keys
+        }
         self.writer = {k: [None] * MAX_POSITIONS for k in keys}
         self.passes = self.row_passes = 0
 
@@ -177,9 +179,7 @@ class Scripted:
     def after(self, key, conv, verdict, hiddens, depth):
         want = self.truth[key][conv.position + 1 : conv.position + 1 + depth]
         m = self.right(key, conv.position)
-        return tuple(
-            t if j < m or (self.resume and j > m) else (t + 1 + j) % VOCAB for j, t in enumerate(want)
-        )
+        return tuple(t if j < m or (self.resume and j > m) else (t + 1 + j) % VOCAB for j, t in enumerate(want))
 
 
 class MtpChain:
@@ -478,7 +478,9 @@ def test_mtp_drafter_accepts(toy):
             drafts = super().after(key, conv, verdict, hiddens, depth)  # (the layer runs: its entries are written)
             want = self.truth[key][conv.position + 1 : conv.position + 1 + len(drafts)]
             m = ((conv.position + 3 * key) * 2654435761 >> 9) % 4  # right on the first m drafts, then the layer's own
-            return tuple(t if j < m else (d if d != t else (t + 1) % VOCAB) for j, (t, d) in enumerate(zip(want, drafts)))
+            return tuple(
+                t if j < m else (d if d != t else (t + 1) % VOCAB) for j, (t, d) in enumerate(zip(want, drafts))
+            )
 
     layer = small_mtp()
     prompts = prompts_of(2)

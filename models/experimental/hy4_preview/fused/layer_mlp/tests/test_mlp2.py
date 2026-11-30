@@ -68,9 +68,7 @@ def shape_cases(samples=SAMPLES, seed=0):
         u_med, b_med = med([f[0] for f in found]), med([f[1] for f in found])
         shares[shape] = {k: sum(1 for f in found if f[2] == k) / len(found) for k in (0, 1, 2)}
         for cls, name in ((0, "x"), (PLAIN_ENTRIES, "s")):
-            best = min(
-                (f for f in found if f[2] == cls), key=lambda f: (abs(f[1] - b_med), abs(f[0] - u_med))
-            )
+            best = min((f for f in found if f[2] == cls), key=lambda f: (abs(f[1] - b_med), abs(f[0] - u_med)))
             out[f"{shape} {name}"] = (
                 best[3],
                 len(best[3]),
@@ -149,7 +147,8 @@ def test_latency(mesh_device, timing):
                     f"{s['router_max']:.1f}; experts root {s['experts_root']:.1f}, other chips min {eo[0]:.1f} median "
                     f"{eo[len(eo) // 2]:.1f} max {eo[-1]:.1f}; slowest chip {s['slowest'][0]} x-to-partial "
                     f"{s['slowest'][1]:.1f}; X6 from the last partial to F {s['x6']:.1f}; x-to-partial by group "
-                    f"(min / median / max): " + "; ".join(f"g{c} {v[0]:.0f} / {v[4]:.0f} / {v[-1]:.0f}" for c, v in enumerate(cols))
+                    f"(min / median / max): "
+                    + "; ".join(f"g{c} {v[0]:.0f} / {v[4]:.0f} / {v[-1]:.0f}" for c, v in enumerate(cols))
                 )
             logger.info(line)
         if mlp.row_mask:

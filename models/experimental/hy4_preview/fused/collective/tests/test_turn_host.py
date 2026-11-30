@@ -30,7 +30,9 @@ def test_schedules(binary, seed):
     out = subprocess.run([str(binary), "25000", str(seed)], capture_output=True, text=True)
     assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
     schedules, packets, longest = (int(v) for v in out.stdout.split())
-    print(f"HY4_TURN host seed {seed}: {schedules} schedules, {packets} packets, the longest {longest} passes: as wanted")
+    print(
+        f"HY4_TURN host seed {seed}: {schedules} schedules, {packets} packets, the longest {longest} passes: as wanted"
+    )
 
 
 @pytest.mark.parametrize("seed", [5, 6])

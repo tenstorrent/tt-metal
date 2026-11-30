@@ -107,7 +107,9 @@ def accept_hist(cfg) -> tuple:
     if value in ACCEPT_HIST:
         return tuple(ACCEPT_HIST[value])
     hist = tuple(int(v) for v in value.split(","))
-    assert len(hist) == 4 and sum(hist) > 0 and min(hist) >= 0, f"{ACCEPT_ENV}={value}: a name of ACCEPT_HIST or four counts"
+    assert (
+        len(hist) == 4 and sum(hist) > 0 and min(hist) >= 0
+    ), f"{ACCEPT_ENV}={value}: a name of ACCEPT_HIST or four counts"
     return hist
 
 
@@ -161,7 +163,9 @@ class HYV4EngineForCausalLM:
         self.max_positions = int(model.max_positions)
         assert self.pool_frames >= pool_frames, f"the pool has {self.pool_frames} frames, {POOL_ENV}={pool_frames}"
         assert 1 <= max_batch_size <= self.rows, f"--max-num-seqs {max_batch_size}: a pass has {self.rows} rows"
-        assert max_seq_len <= self.max_positions, f"--max-model-len {max_seq_len}: a conversation holds {self.max_positions}"
+        assert (
+            max_seq_len <= self.max_positions
+        ), f"--max-model-len {max_seq_len}: a conversation holds {self.max_positions}"
         assert FRAME % self.grid == 0 and self.chunk <= FRAME
         self.max_batch_size, self.max_seq_len = int(max_batch_size), int(max_seq_len)
         self.supports_logits = bool(getattr(getattr(model, "dm", None), "supports_logits", False))
@@ -173,12 +177,16 @@ class HYV4EngineForCausalLM:
         self._onehot_said, self._split = False, False
         # verify blocks: rows of the widest block (1: the model has no drafts)
         self.max_block = int(getattr(model, "max_block", 1))
-        self._cap = self.max_block - 1  # drafts a conversation: the model's, cut to the launch's K at the first proposal
+        self._cap = (
+            self.max_block - 1
+        )  # drafts a conversation: the model's, cut to the launch's K at the first proposal
         # per slot: the request's first decode position, n - 1 of a prompt of n tokens: the MTP layer's first entry
         # (the draft tail runs in EVERY pass of a model with drafts, the plain first-token pass included; the prefill
         # stack does not run the layer). A block's ``start``: the fill's and the steps' range begins there.
         self._start = [None] * self.rows
-        self._kept = [None] * self.rows  # per slot: (position of the last committed token, its id, the drafts behind it)
+        self._kept = [
+            None
+        ] * self.rows  # per slot: (position of the last committed token, its id, the drafts behind it)
         self._extra, self._dealt = {}, None  # row -> the rows dealt to its blocks; the live rows they were dealt for
         self._turn = 0
         self._born = [None] * self.rows  # per slot: the position of the request's first decode step
@@ -190,7 +198,14 @@ class HYV4EngineForCausalLM:
         self.deals = {"short": 0, "young": 0, "equal": 0}
         self.blocks, self.accepted = {}, {}  # blocks by rows; by (drafts, accepted)
         self.count = {k: 0 for k in ("prefill_steps", "prefill_passes", "prefill_tokens", "decode_steps", "decode_passes", "first_token_passes", "rows_in_passes", "copy_in", "copy_out", "frames_copied", "tables", "split_steps", "logit_reads", "onehot_steps", "block_passes", "tokens_committed", "drafts_cut", "drafts_not_sent", "draftless_first_steps")}  # fmt: skip
-        self.busy_s = {"prefill": 0.0, "decode": 0.0, "copy": 0.0, "tables": 0.0, "prefill_call": 0.0, "decode_call": 0.0}
+        self.busy_s = {
+            "prefill": 0.0,
+            "decode": 0.0,
+            "copy": 0.0,
+            "tables": 0.0,
+            "prefill_call": 0.0,
+            "decode_call": 0.0,
+        }
         self._stats_path, self._stats_at, self._t0 = os.environ.get(STATS_ENV), 0.0, time.time()
 
     # ---- construction ------------------------------------------------------------------------------------------
@@ -238,7 +253,9 @@ class HYV4EngineForCausalLM:
 
         steps = json.loads(os.environ.get(MODEL_ARGS_ENV, "{}")).get("draft_steps")
         if steps is None:
-            return SpecReject(reason=f"the model is built without drafts ({MODEL_ARGS_ENV} has no draft_steps)", supported_k=())
+            return SpecReject(
+                reason=f"the model is built without drafts ({MODEL_ARGS_ENV} has no draft_steps)", supported_k=()
+            )
         k = min(int(requested_k), 1 + int(steps))
         return SpecPlan(
             effective_k=k,
@@ -256,7 +273,9 @@ class HYV4EngineForCausalLM:
         num_blocks, block_size = int(shape[0]), int(shape[2])
         assert block_size == FRAME, f"--block-size {block_size}: a KV block must be a pool frame ({FRAME} positions)"
         assert num_blocks <= self.pool_frames, f"{num_blocks} KV blocks for a pool of {self.pool_frames} frames"
-        logger.info(f"HY4_VLLM engine class: {num_blocks} KV blocks of {block_size} positions on a pool of {self.pool_frames} frames")
+        logger.info(
+            f"HY4_VLLM engine class: {num_blocks} KV blocks of {block_size} positions on a pool of {self.pool_frames} frames"
+        )
         return [None] * int(num_layers)
 
     # ---- warmup and shutdown -----------------------------------------------------------------------------------
@@ -419,7 +438,9 @@ class HYV4EngineForCausalLM:
         if rule == "auto" or (rule == "short" and not known):
             rule = "short" if known else "young"
         weights = policy.block_weights(rule, limits if known else [1] * len(live), generated, cfg.block_young)
-        width = policy.deal_rows(len(live), self.rows, 1 + self._cap, gains, cfg.decode_cost, draft_s, self._turn, weights)
+        width = policy.deal_rows(
+            len(live), self.rows, 1 + self._cap, gains, cfg.decode_cost, draft_s, self._turn, weights
+        )
         if self._deal_log:
             with open(self._deal_log, "a") as f:
                 f.write(json.dumps({
@@ -443,7 +464,9 @@ class HYV4EngineForCausalLM:
 
         live, left = sorted(steps), left or {}
         # the tokens a request has so far: the step runs its last one, at ``position``; the first sat at ``born``
-        generated = [max(steps[row][2] + 1 - (self._born[row] if self._born[row] is not None else 0), 0) for row in live]
+        generated = [
+            max(steps[row][2] + 1 - (self._born[row] if self._born[row] is not None else 0), 0) for row in live
+        ]
         limits = [None if left.get(row) is None else left[row] + g for row, g in zip(live, generated)]
         self._deal(live, generated, limits)
         wanted = [[] for _ in range(self.rows)]
@@ -462,7 +485,12 @@ class HYV4EngineForCausalLM:
             mine = tuple(int(t) for t in drafts.get(row, ()))
             if not mine:  # (counted: a step that could have verified drafts the device had made, and was sent none)
                 kept = self._kept[row]
-                if kept is not None and kept[2] and kept[:2] == (position, token) and (left.get(row) is None or left[row] > 1):
+                if (
+                    kept is not None
+                    and kept[2]
+                    and kept[:2] == (position, token)
+                    and (left.get(row) is None or left[row] > 1)
+                ):
                     self.count["drafts_not_sent"] += 1
                 elif kept is None and position == self._born[row]:
                     self.count["draftless_first_steps"] += 1  # (the plugin asks for drafts after a decode step only)
@@ -625,14 +653,18 @@ class HYV4EngineForCausalLM:
         ``accepted_counts`` selects nothing here: what a block wrote above its accepted rows is rewritten by the
         next block before anything reads it."""
         if "reset_batch" in kwargs:
-            raise TypeError("decode_forward: reset_batch belongs to the reload contract's version 0; this class declares 1")
+            raise TypeError(
+                "decode_forward: reset_batch belongs to the reload contract's version 0; this class declares 1"
+            )
         unknown = set(kwargs) - _IGNORED
         if unknown:
             raise TypeError(f"decode_forward: unsupported arguments {sorted(unknown)}")
         if not reload_inputs:
             raise ValueError("decode_forward(reload_inputs=False): every pass takes the host's tokens and positions")
         if spec_mode is not None and (spec_mode != "fused_sample" or self.max_block <= 1):
-            raise ValueError(f"decode_forward(spec_mode={spec_mode!r}): this class verifies in the fused_sample form, with a model built with draft_steps (max_block {self.max_block})")
+            raise ValueError(
+                f"decode_forward(spec_mode={spec_mode!r}): this class verifies in the fused_sample form, with a model built with draft_steps (max_block {self.max_block})"
+            )
         t_call = time.perf_counter()
         self._remap(slot_remap)
         B = int(tokens.shape[0])
@@ -688,7 +720,9 @@ class HYV4EngineForCausalLM:
             out[:, 0] = 0
             for row, token in ids.items():
                 out[row, 0] = token
-            return VerifyOutput(spec_mode="fused_sample", accepted_token_ids=out, accepted_counts=torch.ones(B, dtype=torch.int32))
+            return VerifyOutput(
+                spec_mode="fused_sample", accepted_token_ids=out, accepted_counts=torch.ones(B, dtype=torch.int32)
+            )
         if on_device:
             out = torch.zeros(B, dtype=torch.int32)
             for row, token in ids.items():
@@ -716,7 +750,9 @@ class HYV4EngineForCausalLM:
             "block_rule": self.block_rule,
             # the draft form the model runs ("rows": the range form, every live row runs the draft steps), and the
             # host's writes of the starts page (one when a row is bound to another request)
-            "draft_chain": getattr(getattr(self.model, "dm", None), "draft_chain", None) if self.max_block > 1 else None,
+            "draft_chain": getattr(getattr(self.model, "dm", None), "draft_chain", None)
+            if self.max_block > 1
+            else None,
             "starts_writes": getattr(getattr(self.model, "dm", None), "starts_writes", None),
             "pool_zeroed_s": getattr(self.model, "zero_pool_s", None),  # (None: a model that says nothing of it)
             "deals": dict(self.deals),

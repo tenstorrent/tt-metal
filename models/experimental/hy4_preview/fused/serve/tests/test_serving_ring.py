@@ -66,7 +66,9 @@ def test_serving_ring(monkeypatch):
     )
     try:
         parts = BI.Parts()
-        model.set_draft_input(BI.DeviceBlockInput(model, parts, BI.token_table(parts, None, MTP_TABLE_DIR)), steps=STEPS)
+        model.set_draft_input(
+            BI.DeviceBlockInput(model, parts, BI.token_table(parts, None, MTP_TABLE_DIR)), steps=STEPS
+        )
         monkeypatch.setattr(ttnn.experimental, "prepare_generic_op", wrapped)
         view = ttnn.get_memory_view(model.mesh, ttnn.BufferType.L1)
         l1 = (view.total_bytes_per_bank, view.total_bytes_allocated_per_bank)
@@ -103,7 +105,9 @@ def test_serving_ring(monkeypatch):
         f"{len(distinct)} programs with binaries of {sum(distinct.values())} B together (the tail's own: "
         f"{sorted(b for i, b in distinct.items() if i in {t[0] for t in tail[1:]} and i not in {s[0] for s in seen[:head_at + 1]})})"
     )
-    for ring in sorted({DEFAULT_RING + EXTRA, DEFAULT_RING} | {DEFAULT_RING + k * 8192 for k in (1, 2, 3, 4, 6, 8, 12, 16)}):
+    for ring in sorted(
+        {DEFAULT_RING + EXTRA, DEFAULT_RING} | {DEFAULT_RING + k * 8192 for k in (1, 2, 3, 4, 6, 8, 12, 16)}
+    ):
         out = {}
         for what, launches in (("the serving pass", long), ("the plain step", plain)):
             got = LR.trace_stalls(launches, ring)

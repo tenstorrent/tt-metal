@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The serving loop's policies in the AgentX trace simulator (``/mnt/data/zni/hy4/agentx_model/sim.py``, used
+"""The serving loop's policies in the AgentX trace simulator (``generated/hy4_preview/agentx_model/sim.py``, used
 read-only): ``PolicySim`` keeps the simulator's client and KV accounting and replaces its engine with the
 loop's own rules, driven by the SAME policy objects (``policy.py``) and the same costs (``config.ServeConfig``):
 
@@ -22,11 +22,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from collections import deque
 
-AGENTX_MODEL = "/mnt/data/zni/hy4/agentx_model"
+AGENTX_MODEL = "generated/hy4_preview/agentx_model"
 if AGENTX_MODEL not in sys.path:
     sys.path.insert(0, AGENTX_MODEL)
 
@@ -357,7 +356,11 @@ def fmt(label: str, r: dict) -> str:
 
 
 VARIANTS = [  # label, ServeConfig overrides, PolicySim options
-    ("simulator's rules (round robin, no store costs)", dict(policy="prefill_first", trim=False), dict(round_robin=True, store_costs=False, fix_compaction=False)),
+    (
+        "simulator's rules (round robin, no store costs)",
+        dict(policy="prefill_first", trim=False),
+        dict(round_robin=True, store_costs=False, fix_compaction=False),
+    ),
     ("  + compaction prefix fixed", dict(policy="prefill_first"), dict(round_robin=True, store_costs=False)),
     ("  + store copies", dict(policy="prefill_first"), dict(round_robin=True)),
     ("prefill_first, rows kept to the end", dict(policy="prefill_first"), {}),
@@ -371,17 +374,53 @@ VARIANTS = [  # label, ServeConfig overrides, PolicySim options
     ("prefill_first, burst 8", dict(policy="prefill_first", row_quantum=8, first_burst=8), {}),
     ("prefill_first, burst 32", dict(policy="prefill_first", row_quantum=8, first_burst=32), {}),
     ("prefill_first, srpt, burst 8", dict(policy="prefill_first", queue="srpt", row_quantum=8, first_burst=8), {}),
-    ("fill_rows 1:4, srpt, burst 8, short 128", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=128), {}),
-    ("fill_rows 1:4, srpt, burst 8, short 512", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=512), {}),
-    ("fill_rows 1:4, srpt, burst 8, short 2048", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=2048), {}),
-    ("fill_rows 1:4, srpt, burst 8, short 100000", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=100000), {}),
-    ("prefill_first, burst 8, short 512", dict(policy="prefill_first", row_quantum=8, first_burst=8, short_first=512), {}),
+    (
+        "fill_rows 1:4, srpt, burst 8, short 128",
+        dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=128),
+        {},
+    ),
+    (
+        "fill_rows 1:4, srpt, burst 8, short 512",
+        dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=512),
+        {},
+    ),
+    (
+        "fill_rows 1:4, srpt, burst 8, short 2048",
+        dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=2048),
+        {},
+    ),
+    (
+        "fill_rows 1:4, srpt, burst 8, short 100000",
+        dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=100000),
+        {},
+    ),
+    (
+        "prefill_first, burst 8, short 512",
+        dict(policy="prefill_first", row_quantum=8, first_burst=8, short_first=512),
+        {},
+    ),
     ("ratio 1:4, srpt, burst 8", dict(policy="ratio", policy_k=4, queue="srpt", row_quantum=8, first_burst=8), {}),
     ("ratio 1:12, srpt, burst 8", dict(policy="ratio", policy_k=12, queue="srpt", row_quantum=8, first_burst=8), {}),
-    ("fill_rows 1:4, srpt, burst 8", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8), {}),
-    ("fill_rows 1:12, srpt, burst 8", dict(policy="fill_rows", policy_k=12, queue="srpt", row_quantum=8, first_burst=8), {}),
-    ("decode_first, wait <= 2 s, srpt, burst 8", dict(policy="decode_first", max_wait_s=2.0, queue="srpt", row_quantum=8, first_burst=8), {}),
-    ("decode_first, wait <= 10 s, srpt, burst 8", dict(policy="decode_first", max_wait_s=10.0, queue="srpt", row_quantum=8, first_burst=8), {}),
+    (
+        "fill_rows 1:4, srpt, burst 8",
+        dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8),
+        {},
+    ),
+    (
+        "fill_rows 1:12, srpt, burst 8",
+        dict(policy="fill_rows", policy_k=12, queue="srpt", row_quantum=8, first_burst=8),
+        {},
+    ),
+    (
+        "decode_first, wait <= 2 s, srpt, burst 8",
+        dict(policy="decode_first", max_wait_s=2.0, queue="srpt", row_quantum=8, first_burst=8),
+        {},
+    ),
+    (
+        "decode_first, wait <= 10 s, srpt, burst 8",
+        dict(policy="decode_first", max_wait_s=10.0, queue="srpt", row_quantum=8, first_burst=8),
+        {},
+    ),
     ("ratio 1:4, quantum 8", dict(policy="ratio", policy_k=4, row_quantum=8), {}),
     ("ratio 1:12, quantum 8", dict(policy="ratio", policy_k=12, row_quantum=8), {}),
     ("ratio 1:12, srpt, quantum 8", dict(policy="ratio", policy_k=12, queue="srpt", row_quantum=8), {}),
@@ -392,8 +431,16 @@ VARIANTS = [  # label, ServeConfig overrides, PolicySim options
     ("fill_rows 1:48, srpt, quantum 8", dict(policy="fill_rows", policy_k=48, queue="srpt", row_quantum=8), {}),
     ("decode_first, wait <= 2 s, quantum 8", dict(policy="decode_first", max_wait_s=2.0, row_quantum=8), {}),
     ("decode_first, wait <= 10 s, quantum 8", dict(policy="decode_first", max_wait_s=10.0, row_quantum=8), {}),
-    ("decode_first, wait <= 10 s, srpt, quantum 8", dict(policy="decode_first", max_wait_s=10.0, queue="srpt", row_quantum=8), {}),
-    ("decode_first, wait <= 60 s, srpt, quantum 8", dict(policy="decode_first", max_wait_s=60.0, queue="srpt", row_quantum=8), {}),
+    (
+        "decode_first, wait <= 10 s, srpt, quantum 8",
+        dict(policy="decode_first", max_wait_s=10.0, queue="srpt", row_quantum=8),
+        {},
+    ),
+    (
+        "decode_first, wait <= 60 s, srpt, quantum 8",
+        dict(policy="decode_first", max_wait_s=60.0, queue="srpt", row_quantum=8),
+        {},
+    ),
 ]
 
 
@@ -405,19 +452,29 @@ def main(argv=None):
     ap.add_argument("--pass-ms", type=float, nargs="+", default=[43.0, 26.3])
     ap.add_argument("--kv", type=float, nargs="+", default=[6e6])
     ap.add_argument("--rows", type=int, default=8)
-    ap.add_argument("--client-end", action="store_true", help="end the run as the client does (30 s grace, the rest cancelled) and print its figure")
+    ap.add_argument(
+        "--client-end",
+        action="store_true",
+        help="end the run as the client does (30 s grace, the rest cancelled) and print its figure",
+    )
     ap.add_argument("--out")
     args = ap.parse_args(argv)
     reqs, trees = workload.load(args.export)
     out, lines = {"export": args.export, "duration": args.duration, "runs": []}, []
     for ms in args.pass_ms:
         for kv in args.kv:
-            lines += ["", f"C = {args.concurrency}, {args.duration:g} s, decode pass {ms:g} ms, {args.rows} rows, KV {kv / 1e6:g} M tokens, traced prefill", HEADER]
+            lines += [
+                "",
+                f"C = {args.concurrency}, {args.duration:g} s, decode pass {ms:g} ms, {args.rows} rows, KV {kv / 1e6:g} M tokens, traced prefill",
+                HEADER,
+            ]
             print("\n".join(lines[-2:]), flush=True)
             for label, over, opts in VARIANTS:
                 cfg = ServeConfig.load(decode_pass_s=ms / 1e3, kv_tokens=kv, rows=args.rows, **over)
                 if args.client_end:
-                    r = run(reqs, trees, cfg, args.concurrency, args.duration + 30.0, stop_arrivals_at=args.duration, **opts)
+                    r = run(
+                        reqs, trees, cfg, args.concurrency, args.duration + 30.0, stop_arrivals_at=args.duration, **opts
+                    )
                 else:
                     r = run(reqs, trees, cfg, args.concurrency, args.duration, **opts)
                 r.update(label=label, pass_ms=ms, kv=kv)

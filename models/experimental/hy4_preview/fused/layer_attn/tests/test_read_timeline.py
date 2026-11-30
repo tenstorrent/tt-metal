@@ -98,11 +98,15 @@ def units_rows(tab, a, words, chip, group, prog, t_ref, ref_name):
         by_kind.setdefault(kind_of(unit.name), []).append(w)
     for kind, ws in by_kind.items():
         n = f"{group} units '{kind}' ({len(ws)})"
-        tab.add(f"{n}: stream's first read issued, us after {ref_name} (earliest)", chip, mn(us(t_ref, w[0]) for w in ws))
+        tab.add(
+            f"{n}: stream's first read issued, us after {ref_name} (earliest)", chip, mn(us(t_ref, w[0]) for w in ws)
+        )
         tab.add(f"{n}: stream complete, us after {ref_name} (latest)", chip, mx(us(t_ref, w[1]) for w in ws))
         tab.add(f"{n}: stream's first read to complete (longest)", chip, mx(us(w[0], w[1]) for w in ws))
         tab.add(f"{n}: release seen, us after {ref_name} (latest)", chip, mx(us(t_ref, w[2]) for w in ws))
-        tab.add(f"{n}: STREAM COMPLETE AFTER THE RELEASE (largest; < 0: before it)", chip, mx(us(w[2], w[1]) for w in ws))
+        tab.add(
+            f"{n}: STREAM COMPLETE AFTER THE RELEASE (largest; < 0: before it)", chip, mx(us(w[2], w[1]) for w in ws)
+        )
         tab.add(f"{n}: release to output handed (longest)", chip, mx(us(w[2], w[3]) for w in ws))
 
 
@@ -155,26 +159,54 @@ def p2_rows(label, a, words, root):
         rd = [five(a.t, words, c, core) for blk in a.sm.blocks for core in blk.readers]
         rd = [w for w in rd if w[1] != 0 and w[2] != 0]
         if rd:
-            tab.add("reader cores: kernel start, us after the post hub's start (latest)", c, mx(us(t0, w[0]) for w in rd))
-            tab.add("reader cores: count row read (rows' addresses known on the core), us after start (latest)", c, mx(us(w[0], w[1]) for w in rd))
+            tab.add(
+                "reader cores: kernel start, us after the post hub's start (latest)", c, mx(us(t0, w[0]) for w in rd)
+            )
+            tab.add(
+                "reader cores: count row read (rows' addresses known on the core), us after start (latest)",
+                c,
+                mx(us(w[0], w[1]) for w in rd),
+            )
             tab.add("reader cores: rows landed from DRAM, us after start (latest)", c, mx(us(w[0], w[2]) for w in rd))
             tab.add("reader cores: count row read to rows landed (longest)", c, mx(us(w[1], w[2]) for w in rd))
             cv = [w for w in rd if w[3] != 0 and w[4] != 0]
             if cv:
-                tab.add("reader cores: first slab converted, us after start (latest)", c, mx(us(w[0], w[3]) for w in cv))
-                tab.add("reader cores: K landed on the attention cores, us after start (latest)", c, mx(us(w[0], w[4]) for w in cv))
+                tab.add(
+                    "reader cores: first slab converted, us after start (latest)", c, mx(us(w[0], w[3]) for w in cv)
+                )
+                tab.add(
+                    "reader cores: K landed on the attention cores, us after start (latest)",
+                    c,
+                    mx(us(w[0], w[4]) for w in cv),
+                )
         at = [five(a.t, words, c, core) for blk in a.sm.blocks for core in blk.attention]
         at = [w for w in at if w[3] != 0]
         if at:
-            tab.add("attention cores: K published, us after start (latest)", c, mx(us(w[0], w[4]) for w in at if w[4] != 0))
-            tab.add("attention cores: the queries' go (stamp 1), us after start (latest)", c, mx(us(w[0], w[1]) for w in at))
-            tab.add("attention cores: query pages assembled, us after start (latest)", c, mx(us(w[0], w[2]) for w in at))
+            tab.add(
+                "attention cores: K published, us after start (latest)", c, mx(us(w[0], w[4]) for w in at if w[4] != 0)
+            )
+            tab.add(
+                "attention cores: the queries' go (stamp 1), us after start (latest)", c, mx(us(w[0], w[1]) for w in at)
+            )
+            tab.add(
+                "attention cores: query pages assembled, us after start (latest)", c, mx(us(w[0], w[2]) for w in at)
+            )
             tab.add("attention cores: go to pages assembled (longest)", c, mx(us(w[1], w[2]) for w in at))
-            tab.add("attention cores: K PUBLISHED AFTER THE PAGES (largest; < 0: the rows were there first)", c, mx(us(w[2], w[4]) for w in at if w[4] != 0))
-            tab.add("attention cores: later of pages and K to the final partial (longest)", c, mx(us(later(w), w[3]) for w in at))
+            tab.add(
+                "attention cores: K PUBLISHED AFTER THE PAGES (largest; < 0: the rows were there first)",
+                c,
+                mx(us(w[2], w[4]) for w in at if w[4] != 0),
+            )
+            tab.add(
+                "attention cores: later of pages and K to the final partial (longest)",
+                c,
+                mx(us(later(w), w[3]) for w in at),
+            )
             tab.add("attention cores: final partial, us after start (latest)", c, mx(us(w[0], w[3]) for w in at))
         mg = [five(a.t, words, c, m) for m in A.MERGE]
-        tab.add("merge cores: local partial in, us after the post hub's start (latest)", c, mx(us(t0, m[1]) for m in mg))
+        tab.add(
+            "merge cores: local partial in, us after the post hub's start (latest)", c, mx(us(t0, m[1]) for m in mg)
+        )
         tab.add("merge cores: column partials merged in", c, mx(us(t0, m[2]) for m in mg))
         tab.add("merge cores: row partials merged in", c, mx(us(t0, m[3]) for m in mg))
         tab.add("merge cores: ctx written", c, mx(us(t0, m[4]) for m in mg))
@@ -213,14 +245,30 @@ def boundary_rows(label, a, st, words1, mlp1, words2, mlp2, root):
         tab.add("the MLP program before: its hub's partial handed on to P1's start (pre hub)", c, us(ref1, ph[0]))
         tab.add("P1's start (pre hub) to P2's start (post hub)", c, t_p2 - us(ref1, ph[0]))
         tab.add("x landed to P2's start", c, t_p2 - us(ref1, ph[1]))
-        tab.add("X3 HANDED TO THE SENDER to P2's start (the sender's service and close, the append, the launch)", c, t_p2 - us(ref1, qh[4]))
+        tab.add(
+            "X3 HANDED TO THE SENDER to P2's start (the sender's service and close, the append, the launch)",
+            c,
+            t_p2 - us(ref1, qh[4]),
+        )
         if a.append is not None:
             ap = five(a.t, words1, c, A.APPEND)
             if ap[4] != 0:
-                tab.add("the append's rows written to P2's start (near 0: the append is P1's last kernel)", c, t_p2 - us(ref1, ap[4]))
+                tab.add(
+                    "the append's rows written to P2's start (near 0: the append is P1's last kernel)",
+                    c,
+                    t_p2 - us(ref1, ap[4]),
+                )
         if at:
-            tab.add("X3 handed to the sender (this chip) to the last source's go on its attention cores", c, mx(us(ref2, w[1]) for w in at) - us(ref1, qh[4]))
-            tab.add("X3 handed to the sender (this chip) to its final partial (latest core)", c, mx(us(ref2, w[3]) for w in at) - us(ref1, qh[4]))
+            tab.add(
+                "X3 handed to the sender (this chip) to the last source's go on its attention cores",
+                c,
+                mx(us(ref2, w[1]) for w in at) - us(ref1, qh[4]),
+            )
+            tab.add(
+                "X3 handed to the sender (this chip) to its final partial (latest core)",
+                c,
+                mx(us(ref2, w[3]) for w in at) - us(ref1, qh[4]),
+            )
     tab.log()
 
 

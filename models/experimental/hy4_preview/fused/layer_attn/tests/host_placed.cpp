@@ -27,7 +27,12 @@
 namespace {
 constexpr uint32_t LIMIT = 64;
 
-bool run(const std::vector<uint32_t>& order, const std::vector<uint32_t>& gap, uint32_t never, uint32_t n, uint64_t& longest) {
+bool run(
+    const std::vector<uint32_t>& order,
+    const std::vector<uint32_t>& gap,
+    uint32_t never,
+    uint32_t n,
+    uint64_t& longest) {
     const uint32_t mask = (1u << n) - 1u;
     std::vector<uint32_t> at(32, 0xFFFFFFFFu);
     uint32_t t = 0;

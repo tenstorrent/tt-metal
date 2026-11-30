@@ -491,9 +491,7 @@ class ProjProgram:
                 consumers = []
                 if self.act_unicast and u.dst_act:
                     consumers = [
-                        self._noc(self.core_of[k])
-                        for k, v in enumerate(self.units)
-                        if v.src_act and v.wait[0] == u.ctr
+                        self._noc(self.core_of[k]) for k, v in enumerate(self.units) if v.src_act and v.wait[0] == u.ctr
                     ]
                     assert consumers, f"unit {u.name}: nobody waits for counter {u.ctr}"
                 w_rt[c.x][c.y] = [

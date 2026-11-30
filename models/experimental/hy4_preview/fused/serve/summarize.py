@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
-import sys
 from pathlib import Path
 
 from models.experimental.hy4_preview.fused.serve import sim_policy
@@ -115,7 +114,11 @@ def client_side(run: Path) -> dict:
     t1 = max(r["metadata"]["request_end_ns"] for r in prof)
     out.update(t0=t0 / 1e9, t1=t1 / 1e9)
     osl, isl = vals("output_sequence_length"), vals("input_sequence_length")
-    gaps = [max(r["metrics"]["inter_chunk_latency"]["value"]) / 1e3 for r in ok if r["metrics"].get("inter_chunk_latency", {}).get("value")]
+    gaps = [
+        max(r["metrics"]["inter_chunk_latency"]["value"]) / 1e3
+        for r in ok
+        if r["metrics"].get("inter_chunk_latency", {}).get("value")
+    ]
     ttft, itl = [v / 1e3 for v in vals("time_to_first_token")], vals("inter_token_latency")
     lat = [v / 1e3 for v in vals("request_latency")]
     out.update(latency_p50=pct(lat, 0.5), latency_p90=pct(lat, 0.9), latency_mean=statistics.fmean(lat))
@@ -230,7 +233,13 @@ def goal_row(run: Path) -> dict:
     turns, the per-user rate it saw, and the server's own count."""
     export = run / "agentx" / "profile_export.jsonl"
     recs = [json.loads(line) for line in open(export)]
-    prof = [r for r in recs if r["metadata"]["benchmark_phase"] == "profiling" and "output_sequence_length" in r["metrics"] and not r.get("error")]
+    prof = [
+        r
+        for r in recs
+        if r["metadata"]["benchmark_phase"] == "profiling"
+        and "output_sequence_length" in r["metrics"]
+        and not r.get("error")
+    ]
     cfg = json.loads((run / "server" / "config.json").read_text())
     argv = (run / "run.log").read_text()
     lanes = int(argv.split("--concurrency ")[1].split()[0])
@@ -251,7 +260,9 @@ def goal_row(run: Path) -> dict:
             gaps.append((b["metadata"]["request_start_ns"] - a["metadata"]["request_end_ns"]) / 1e9)
     osl = [val(r, "output_sequence_length") for r in prof]
     lat = [val(r, "request_latency") / 1e3 for r in prof]
-    per_user = [val(r, "output_token_throughput_per_user") for r in prof if "output_token_throughput_per_user" in r["metrics"]]
+    per_user = [
+        val(r, "output_token_throughput_per_user") for r in prof if "output_token_throughput_per_user" in r["metrics"]
+    ]
     ttft = [val(r, "time_to_first_token") / 1e3 for r in prof]
     srv = [json.loads(line) for line in open(run / "server" / "requests.jsonl")]
     cut = [q for q in srv if q["reason"] == "cancelled" and q["max_new"] > 1]
@@ -278,9 +289,11 @@ def goal_row(run: Path) -> dict:
 
 def goal_table(runs) -> None:
     rows = [goal_row(Path(r)) for r in runs]
-    print("| run | lanes | decode pass ms | prefill pass | client tok/s | requests completed | mean output tokens / request | mean (p50) gap return -> next send s | "
-          "per-user rate the client saw, p50 tok/s | TTFT p50 s | request p50 s | cancelled at the end (tokens) | server: emitted tok/s in the profiling time | "
-          "server: tokens of completed requests | rows / pass | device prefill / decode / idle | host per request p50 ms |")
+    print(
+        "| run | lanes | decode pass ms | prefill pass | client tok/s | requests completed | mean output tokens / request | mean (p50) gap return -> next send s | "
+        "per-user rate the client saw, p50 tok/s | TTFT p50 s | request p50 s | cancelled at the end (tokens) | server: emitted tok/s in the profiling time | "
+        "server: tokens of completed requests | rows / pass | device prefill / decode / idle | host per request p50 ms |"
+    )
     print("|" + "---|" * 17)
     for g in rows:
         print(f"| `{g['run']}` | {g['lanes']} | {g['decode_pass_ms']:g} | {g['prefill_pass_s'] * 1e3:.0f} ms | **{g['client_tok_s']:.1f}** | {g['requests']} | {g['mean_osl']:.0f} | "
@@ -308,7 +321,9 @@ def main(argv=None):
         cfg = json.loads((run / "server" / "config.json").read_text())
         dur = c.get("aiperf_benchmark_duration") or 900.0
         argv = (run / "run.log").read_text()
-        profiling = float(argv.split("--benchmark-duration ")[1].split()[0]) if "--benchmark-duration " in argv else 900.0
+        profiling = (
+            float(argv.split("--benchmark-duration ")[1].split()[0]) if "--benchmark-duration " in argv else 900.0
+        )
         sim = simulate(run, profiling) if c.get("ok") else {}
         w = server_window(run, c["t0"], c["t0"] + profiling) if c.get("ok") else {}
         if c.get("ok"):
@@ -350,15 +365,25 @@ def main(argv=None):
         Path(args.json).write_text(json.dumps(allout, indent=1, default=str))
     if args.table:
         print()
-        print("| run | pass ms | KV M | prefill policy / queue | rows | client tok/s | sim | diff | emitted tok/s | sim | diff | completed | cancelled (tokens) | TTFT p50 / p90 / p99 s | ITL p50 / p90 ms | longest gap p90 / max s | request p50 / p90 s | prefill | rows/pass | evictions |")
+        print(
+            "| run | pass ms | KV M | prefill policy / queue | rows | client tok/s | sim | diff | emitted tok/s | sim | diff | completed | cancelled (tokens) | TTFT p50 / p90 / p99 s | ITL p50 / p90 ms | longest gap p90 / max s | request p50 / p90 s | prefill | rows/pass | evictions |"
+        )
         print("|" + "---|" * 20)
         for name, o in allout.items():
             cfg, c, w, sim = o["config"], o["client"], o["server_profiling"], o["sim"]
             if not c.get("ok"):
                 continue
             r = sim["loop_rules"]
-            polname = cfg["policy"] + (f" 1:{cfg['policy_k']}" if cfg["policy"] in ("ratio", "fill_rows") else "") + (f" <= {cfg['max_wait_s']:g} s" if cfg["policy"] == "decode_first" else "")
-            rows = f"burst {cfg['first_burst']}" if cfg.get("first_burst") else (f"quantum {cfg['row_quantum']}" if cfg["row_quantum"] else "kept")
+            polname = (
+                cfg["policy"]
+                + (f" 1:{cfg['policy_k']}" if cfg["policy"] in ("ratio", "fill_rows") else "")
+                + (f" <= {cfg['max_wait_s']:g} s" if cfg["policy"] == "decode_first" else "")
+            )
+            rows = (
+                f"burst {cfg['first_burst']}"
+                if cfg.get("first_burst")
+                else (f"quantum {cfg['row_quantum']}" if cfg["row_quantum"] else "kept")
+            )
             print(f"| `{name}` | {cfg['decode_pass_s'] * 1e3:g} | {cfg['kv_tokens'] / 1e6:g} | {polname} / {cfg['queue']} | {rows} | {c['aiperf_output_token_throughput']:.1f} | "
                   f"{r['client_tokens_per_s']:.1f} | {r['measured_vs_sim']:+.1%} | {w['emitted_per_s']:.1f} | {r['emitted_in_profiling']:.1f} | {r['emitted_vs_sim']:+.1%} | {c['ok']} | "
                   f"{c['cancelled_at_end']} ({c['cancelled_tokens']}) | {c['ttft_p50']:.2f} / {c['ttft_p90']:.1f} / {c['ttft_p99']:.1f} | {c['itl_p50_ms']:.0f} / {c['itl_p90_ms']:.0f} | "

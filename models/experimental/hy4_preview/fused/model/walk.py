@@ -73,7 +73,11 @@ def host_page(tokens, positions, wiring, last, sticky=False):
     page, forced = [0] * 32, [0] * 16
     for r in range(ROWS):
         live = tokens[r] is not None and positions[r] is not None
-        assert not live or (0 <= int(tokens[r]) < FORCED and 0 <= int(positions[r]) < IDLE_FROM), (r, tokens[r], positions[r])
+        assert not live or (0 <= int(tokens[r]) < FORCED and 0 <= int(positions[r]) < IDLE_FROM), (
+            r,
+            tokens[r],
+            positions[r],
+        )
         page[r] = int(tokens[r]) if live else 0
         page[8 + r] = int(positions[r]) if live else IDLE
         page[16 + r], page[24 + r] = int(wiring[r]), int(last[r])
@@ -139,7 +143,9 @@ class WalkDriver:
         # real disagreement one pass later, recoverable); "below": the device gets a position below the host's
         # (WalkMismatch on the board); "stop": WalkMismatch raised by the driver itself (the stop path on the mock)
         self.fault = None
-        self.fault_at = None  # (kind, n): ``fault`` = kind at the n-th host-written pass (HY4_WALK_FAULT=kind:n, a test's)
+        self.fault_at = (
+            None  # (kind, n): ``fault`` = kind at the n-th host-written pass (HY4_WALK_FAULT=kind:n, a test's)
+        )
         self.c = {"host": 0, "device": 0, "ahead": 0, "mismatch": 0, "fallback": 0, "stale_rows": 0, "stale_passes": 0,
                   "dropped": 0, "faults": 0}  # fmt: skip
 
@@ -205,7 +211,10 @@ class WalkDriver:
 
     @staticmethod
     def _fed_is(got, flight) -> bool:
-        return got.fed is None or (list(got.fed[0:8]), list(got.fed[8:16])) == (list(flight["fed"][0]), list(flight["fed"][1]))
+        return got.fed is None or (list(got.fed[0:8]), list(got.fed[8:16])) == (
+            list(flight["fed"][0]),
+            list(flight["fed"][1]),
+        )
 
     def _layout(self, blocks):
         """The blocks' rows as the device holds them: wiring[8], last[8], the layout's rows (a block's rows in the
@@ -249,7 +258,9 @@ class WalkDriver:
     def _unexplained(self, why, flight, got) -> None:
         self.c["mismatch"] += 1
         ran = [flight["fed"][1]] + ([list(got.fed[8:16])] if got.fed is not None else [])
-        below = [(r, p[r], self.floor[r]) for p in ran for r in range(ROWS) if p[r] < IDLE_FROM and p[r] < self.floor[r]]
+        below = [
+            (r, p[r], self.floor[r]) for p in ran for r in range(ROWS) if p[r] < IDLE_FROM and p[r] < self.floor[r]
+        ]
         self.log(
             f"HY4_WALK MISMATCH {self.c['mismatch']}: {why}. The host's walk: {flight['fed']}; the device fed: "
             f"{None if got.fed is None else (list(got.fed[0:8]), list(got.fed[8:16]))}; the page {self.page}. The pass is "

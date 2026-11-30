@@ -309,7 +309,9 @@ class IhcSite:
         # change of their build, not of a statement: the results stay bit-equal)
         # ("a:b": a for the split site's build, b for the build that carries the tail)
         _os = os.environ.get("HY4_SITE_SPLIT_OS", "")
-        _mask = lambda v: (3 if "1" in v else 0) | (1 if "u" in v else 0) | (2 if "p" in v else 0) | (4 if "d" in v else 0)
+        _mask = (
+            lambda v: (3 if "1" in v else 0) | (1 if "u" in v else 0) | (2 if "p" in v else 0) | (4 if "d" in v else 0)
+        )
         _two = _os.split(":") if ":" in _os else [_os, _os]
         self.split_os = {"split": _mask(_two[0]), "terms": _mask(_two[1])}
         self.split_nt = {"split": "n" in _two[0], "terms": "n" in _two[1]}
@@ -451,7 +453,11 @@ class IhcSite:
         )
         config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard)
         w = ttnn.from_torch(
-            m.reshape(1, 1, *m.shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=config
+            m.reshape(1, 1, *m.shape),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=config,
         )
         return SiteTable(
             w=w,
@@ -776,7 +782,11 @@ class IhcSite:
             tail_args = lambda k: (
                 []
                 if tail is None
-                else [self.chain["address"], tail * pages + k * per_page * self.px, tail * copies + (k if copies > 1 else 0)]
+                else [
+                    self.chain["address"],
+                    tail * pages + k * per_page * self.px,
+                    tail * copies + (k if copies > 1 else 0),
+                ]
                 + ([tail * g_pages + k * self.py] if gamma_dram else [])
             )
             site_args = lambda k: [
@@ -819,9 +829,7 @@ class IhcSite:
             ncrisc_args=[
                 (
                     c,
-                    [int(k == 0), first.x, first.y, last.x, last.y]
-                    + site_args(k)
-                    + tail_args(k)
+                    [int(k == 0), first.x, first.y, last.x, last.y] + site_args(k) + tail_args(k)
                     # (terms by a relay: the resident form has no site arguments; argument 5 is the status word)
                     + ([norm_out.status] if terms == "relay" else []),
                 )
@@ -864,7 +872,12 @@ class IhcSite:
                     ("HY4_IHC_DEAD", f"{int(dead['sem'])}u"),
                     (
                         "HY4_IHC_DEAD_ARG",
-                        str(3 + 2 * K + len(norm_args(0)) + (len(site_args(0) if stream else site_args(0)[0:3:2]) if fetch_half else 0)),
+                        str(
+                            3
+                            + 2 * K
+                            + len(norm_args(0))
+                            + (len(site_args(0) if stream else site_args(0)[0:3:2]) if fetch_half else 0)
+                        ),
                     ),
                 ]
                 if dead is not None
@@ -884,7 +897,11 @@ class IhcSite:
                 else []
             )
             # (the compute part built for size: kernels/ihc_site.cpp; read when the program is built)
-            + ([("HY4_IHC_OPT_SIZE", os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))] if os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")) else [])
+            + (
+                [("HY4_IHC_OPT_SIZE", os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))]
+                if os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE"))
+                else []
+            )
             + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else []),
         )
         semaphores = [

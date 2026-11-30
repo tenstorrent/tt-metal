@@ -21,7 +21,6 @@ the layer runs it today), and both are compared with reference/ihc.py in float64
 On the mock Galaxy the programs are built and compiled; nothing runs. Log lines start with HY4_IHC_SITE.
 """
 
-import os
 
 import pytest
 import torch
@@ -212,7 +211,9 @@ def test_equal(device, K, kind):
         "program B: the streams are bit-equal (the same post-mix)",
         torch.equal(b["plain"]["streams"], b["split"]["streams"]),
     )
-    chk.true(f"program B: x differs from the unsplit site's by more than two BF16 steps in {beyond} elements", beyond == 0)
+    chk.true(
+        f"program B: x differs from the unsplit site's by more than two BF16 steps in {beyond} elements", beyond == 0
+    )
     chk.true(
         "program B: x is finite and not zero",
         bool(torch.isfinite(b["split"]["x"]).all()) and float(b["split"]["x"].abs().max()) > 0,
@@ -341,13 +342,19 @@ def test_relay(device):
     b = {"ref": ref.state(T), "tst": tst.state(T)}
     differ = [n for n in names if not torch.equal(b["ref"][n], b["tst"][n])]
     chk.true(f"B with the relay behind it: differs from B without in {differ}", not differ)
-    chk.true(f"B: status {b['tst']['status']:#x} gather {b['tst']['gather']}", (b["tst"]["status"], b["tst"]["gather"]) == (0, 0))
+    chk.true(
+        f"B: status {b['tst']['status']:#x} gather {b['tst']['gather']}",
+        (b["tst"]["status"], b["tst"]["gather"]) == (0, 0),
+    )
     ref.run(0, d[id(ref)][0])
     tst.run(0, d[id(tst)][0], resident=True)
     c = {"ref": ref.state(T), "tst": tst.state(T)}
     differ = [n for n in names if not torch.equal(c["ref"][n], c["tst"][n])]
     chk.true(f"C resident on what the relay left: differs from C fetched in {differ}", not differ)
-    chk.true(f"C: status {c['tst']['status']:#x} gather {c['tst']['gather']}", (c["tst"]["status"], c["tst"]["gather"]) == (0, 0))
+    chk.true(
+        f"C: status {c['tst']['status']:#x} gather {c['tst']['gather']}",
+        (c["tst"]["status"], c["tst"]["gather"]) == (0, 0),
+    )
     # ---- the run-out: the same pair with a wait of no polls
     for h in (ref, tst):
         h.run(0, d[id(h)][0])  # (A again: its reader leaves site 1's data in the chain's range)

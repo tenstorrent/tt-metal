@@ -11,12 +11,13 @@
 #       dealK: the row rule of a speculating launch (vllm_check_deal.py: the rows the class deals from the plugin's
 #       output budgets against the serving loop's own Scheduler._layout, deal by deal)
 # Needs the Python >= 3.11 build with vLLM and the plugin (serve_vllm.sh's HY4_KBUILD). Exit status: the check's.
+: "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -u
 MODE=${1:-plain}; PORT=${2:-18771}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TREE=$(cd "$HERE/../../../../../.." && pwd)
-BUILD=${HY4_KBUILD:-/mnt/data/zni/hy4/kernel/tt-metal-py312}
-LOGS=${HY4_LOGS:-/mnt/data/zni/hy4/logs}
+BUILD=${HY4_KBUILD:-$HY4_HOST_ROOT/hy4/kernel/tt-metal-py312}
+LOGS=${HY4_LOGS:-$HY4_HOST_ROOT/hy4/logs}
 NAME=${NAME:-vllm_mock_check_$MODE}
 ARGS='{"pass_s": 0.002, "prefill_s": 0.02}'; EXTRA=()
 case $MODE in

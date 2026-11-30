@@ -147,9 +147,13 @@ def test_attend_relay(device, counts, monkeypatch):
     for name, got in (("first launch", two), ("second launch", again)):
         o1, m1, s1, st1 = one
         o2, m2, s2, st2 = got
-        assert (st2[:, :, 0] == STATUS_MAGIC).all() and (st2[:, :, 1] == 0).all(), f"relay {counts} {name}: status {st2[:, :, 1].tolist()}"
+        assert (st2[:, :, 0] == STATUS_MAGIC).all() and (
+            st2[:, :, 1] == 0
+        ).all(), f"relay {counts} {name}: status {st2[:, :, 1].tolist()}"
         differ = int((o1 != o2).sum()) + int((m1 != m2).sum()) + int((s1 != s2).sum())
-        logger.info(f"HY4_SM relay [{counts}] {name}: {differ} values of the partials differ from the one-converter form")
+        logger.info(
+            f"HY4_SM relay [{counts}] {name}: {differ} values of the partials differ from the one-converter form"
+        )
         assert differ == 0, f"relay {counts} {name}: {differ} values differ"
 
 
@@ -398,7 +402,9 @@ def test_attend_ranges(device, case, fidelity):
     sink = torch.randn(cfg.heads, generator=gen)
     op = SparseMla(cfg, device)
     page = lambda v: hs.to_dev(
-        torch.tensor([x - (1 << 32) if x >= 1 << 31 else x for x in list(v) + [0] * (16 - len(v))], dtype=torch.int32).reshape(1, 1, 1, 16),
+        torch.tensor(
+            [x - (1 << 32) if x >= 1 << 31 else x for x in list(v) + [0] * (16 - len(v))], dtype=torch.int32
+        ).reshape(1, 1, 1, 16),
         device,
         ttnn.uint32,
     )
@@ -420,7 +426,8 @@ def test_attend_ranges(device, case, fidelity):
         out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
         if hs.MOCK:
             ttnn.experimental.prepare_generic_op(
-                [kv, table_t, q, out] + op.io_extra(), op.attend_program(kv, table_t, q, out, layer, fidelity=FIDELITY[fidelity], **kw)
+                [kv, table_t, q, out] + op.io_extra(),
+                op.attend_program(kv, table_t, q, out, layer, fidelity=FIDELITY[fidelity], **kw),
             )
             continue
         op.attend(kv, table_t, q, out, layer, fidelity=FIDELITY[fidelity], **kw)

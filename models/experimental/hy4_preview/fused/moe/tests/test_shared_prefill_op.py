@@ -39,7 +39,7 @@ from models.experimental.hy4_preview.tests.common import pcc
 LAYER = int(os.environ.get("HY4_SHARE_LAYER", "8"))
 SLICE = int(os.environ.get("HY4_SHARE_SLICE", "2"))
 TEXT = os.environ.get("HY4_SHARE_TEXT", "heapq")
-PICKS = os.environ.get("HY4_SHARE_PICKS", "/mnt/data/zni/hy4/logs/mk11_picks.pt")
+PICKS = os.environ.get("HY4_SHARE_PICKS", "generated/hy4_preview/logs/mk11_picks.pt")
 CHUNK = 4096  # tokens of a prefill chunk; also the op's rows per expert (max_dispatched_tokens_per_expert)
 ROUTED = 256
 GROUP_EXPERTS = 64
@@ -269,7 +269,12 @@ def test_shared_views_golden_and_time(device):
     measure(f"whole 8 x 2048, experts {ep_chip * 8}..", c_whole, lists, weights)
     # the same rows on both forms: the slices' rows through whole experts would be 8 chips' worth; the whole
     # experts' busiest load on the slices says what the 64-expert program costs at a small load
-    measure(f"slices 64 x 256 at the whole-expert chip's row count", (c_slices.float() * c_whole.sum() / c_slices.sum()).long(), (gate, up, down), (g, u, d))
+    measure(
+        f"slices 64 x 256 at the whole-expert chip's row count",
+        (c_slices.float() * c_whole.sum() / c_slices.sum()).long(),
+        (gate, up, down),
+        (g, u, d),
+    )
     if results:
         (a, _, _, ra) = list(results.values())[0]
         (b, _, _, rb) = next(v for k, v in results.items() if k.startswith("whole"))

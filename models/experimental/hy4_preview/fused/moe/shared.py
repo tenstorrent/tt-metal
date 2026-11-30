@@ -28,7 +28,7 @@ import ttnn
 from . import prepare
 
 SPLIT = "tp8g4"
-ROOT = os.environ.get("HY4_SHARED_STREAMS", "/mnt/data/zni/hy4/kernel/weights/moe_shared")
+ROOT = os.environ.get("HY4_SHARED_STREAMS", "generated/hy4_preview/weights/moe_shared")
 KINDS = ("gate_up", "down")
 DEFINES = {"gate_up": ("HY4_GATE_UP_SHARED", "1"), "down": ("HY4_DOWN_SHARED", "1")}
 
@@ -47,7 +47,8 @@ class SharedLayers:
         self.layers = sorted({int(layer) for layer in layers})
         self.routed = prepare.container_stamp(split)["routed_entries"]
         self.tensors = {
-            layer: prepare.load_shared(mesh_device, self.root, layer, split, kinds=tuple(kinds)) for layer in self.layers
+            layer: prepare.load_shared(mesh_device, self.root, layer, split, kinds=tuple(kinds))
+            for layer in self.layers
         }
         self._registered = False
 
@@ -62,7 +63,9 @@ class SharedLayers:
 
     def bytes_per_chip(self) -> int:
         """DRAM a chip the tensors take."""
-        return sum(int(t.shape[-2]) * int(t.shape[-1]) // 1024 * 576 for ts in self.tensors.values() for t in ts.values())
+        return sum(
+            int(t.shape[-2]) * int(t.shape[-1]) // 1024 * 576 for ts in self.tensors.values() for t in ts.values()
+        )
 
     def register(self) -> None:
         """The prefill stack built after this runs these layers' routed experts sliced on views of the tensors

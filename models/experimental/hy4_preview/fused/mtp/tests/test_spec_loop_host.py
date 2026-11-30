@@ -118,10 +118,7 @@ def test_spec_pass_on_the_host():
     spec = HostSpec(toy, layer)
     truth = [p + t for p, t in zip(prompts, plain)]
     spec.oracle = {
-        (key, q): truth[gi][q + 2]
-        for gi, key in enumerate([1, 3, 5, 7])
-        for q in range(len(truth[gi]) - 2)
-        if q % 3
+        (key, q): truth[gi][q + 2] for gi, key in enumerate([1, 3, 5, 7]) for q in range(len(truth[gi]) - 2) if q % 3
     }
     got, fast, hist, _, _ = run(spec, prompts, [1, 3, 5, 7], 20, own_table=False)
     assert got == plain and fast < passes and hist.get((2, 1), 0) > hist.get((2, 0), 0), (fast, passes, hist)

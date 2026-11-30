@@ -21,8 +21,8 @@ import pytest
 from models.experimental.hy4_preview.fused.kv_store.manager import PrefixIndex
 from models.experimental.hy4_preview.fused.serve.prompt import PromptEncoder, common_prefix_chars, text_chain
 
-MODEL = os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview")
-BODIES = Path(os.environ.get("HY4_SERVE_BODIES", "/mnt/data/zni/hy4/serve_runs/capture1/bodies"))
+MODEL = os.environ.get("HY4_HF_MODEL", "/path/to/Hy4-preview")
+BODIES = Path(os.environ.get("HY4_SERVE_BODIES", "generated/hy4_preview/serve_runs/capture1/bodies"))
 LIMIT = int(os.environ.get("HY4_SERVE_BODIES_LIMIT", "120"))
 
 needs_model = pytest.mark.skipif(not Path(MODEL, "tokenizer.json").exists(), reason="no Hy4-preview tokenizer")
@@ -67,7 +67,18 @@ def test_template_is_what_transformers_renders():
 def test_incremental_on_synthetic_turns():
     enc, whole = PromptEncoder(MODEL), PromptEncoder(MODEL, incremental=False)
     rng = np.random.default_rng(0)
-    words = ["alpha", " beta", "\n", "12345", " (x)", "日本語", " naïve", "<｜hy_place▁holder▁no▁3｜>", "</think:opensource>", " 🙂"]
+    words = [
+        "alpha",
+        " beta",
+        "\n",
+        "12345",
+        " (x)",
+        "日本語",
+        " naïve",
+        "<｜hy_place▁holder▁no▁3｜>",
+        "</think:opensource>",
+        " 🙂",
+    ]
     msgs = [{"role": "user", "content": "[rid:1]" + "".join(rng.choice(words, 4000))}]
     for turn in range(6):
         e = enc.prepare({"messages": msgs})

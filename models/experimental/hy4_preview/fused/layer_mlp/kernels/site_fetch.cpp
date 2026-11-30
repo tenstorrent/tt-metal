@@ -129,7 +129,8 @@ void kernel_main() {
         if (!handed) {
             const uint32_t root = get_arg_val<uint32_t>(wait + 1);
             noc_semaphore_inc(
-                get_noc_addr(root & 0xFFFF, root >> 16, get_arg_val<uint32_t>(wait + 2)), get_arg_val<uint32_t>(wait + 3));
+                get_noc_addr(root & 0xFFFF, root >> 16, get_arg_val<uint32_t>(wait + 2)),
+                get_arg_val<uint32_t>(wait + 3));
             noc_async_atomic_barrier();
             stamp(3);
             return;

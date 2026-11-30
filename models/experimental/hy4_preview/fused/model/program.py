@@ -759,9 +759,9 @@ class Stack:
     def _use16(self, state):
         """rows16: the layer's 16-row sets as the current ones of the 16-row AttnLayer and MlpLayer."""
         a = self.a16
-        assert a is not None and state.attn16 is not None and (state.mlp16 or state.dense2) is not None, (
-            f"layer {state.key} has no 16-row program set (a full-indexer layer)"
-        )
+        assert (
+            a is not None and state.attn16 is not None and (state.mlp16 or state.dense2) is not None
+        ), f"layer {state.key} has no 16-row program set (a full-indexer layer)"
         for k in A.LayerSet.FIELDS:
             setattr(a, k, getattr(state.attn16, k))
         state.attn16.programs = {}
@@ -787,7 +787,9 @@ class Stack:
         a._programs = {}
         out = [("p1", *p1), ("p2", *p2)]
         # (a dense layer: its 8-row program on the first site, then on the second: Stack._dense2)
-        for name, m in (("mlp", state.mlp16),) if state.mlp16 is not None else (("mlp", state.mlp), ("mlp2", state.dense2)):
+        for name, m in (
+            (("mlp", state.mlp16),) if state.mlp16 is not None else (("mlp", state.mlp), ("mlp2", state.dense2))
+        ):
             io, desc = m.program(post=bool(mlp_post))
             out.append((name, [t for t in io if not isinstance(t, Alias)], desc))
         return out
@@ -894,7 +896,9 @@ class Stack:
             # (AttnLayer(link2 >= 3): the first sender has the first half of X5's parts as its first ops)
             first = a.t.split if getattr(a, "link2", 0) >= 3 else len(A.REDUCE)
             done = [a.noc_word(A.SENDER), a.aword(A.W_SERVED), (1 << first) - 1]
-            counters = [(a.noc_word(c), mt.word_address(tp.W_S1)) for c in self.mlp_reduce]  # the MLP's stage-1 arrivals
+            counters = [
+                (a.noc_word(c), mt.word_address(tp.W_S1)) for c in self.mlp_reduce
+            ]  # the MLP's stage-1 arrivals
             words, scratch, processor, noc = base, base + 128, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0
         else:  # finished: the reduce cores have staged the row sum (the MLP's last read of its stage-1 landing)
             # (MlpLayer.link2: the first sender has the first half of the parts; the second half's bits are on the

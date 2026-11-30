@@ -555,7 +555,12 @@ def arrival_times(a, label, t_words):
     # the coordinators (attn_coord.cpp's stamps on the two sender cores): 0 start, 1 the first column op's counts seen,
     # 2 that op handed over, 3 the last column op handed over, 4 the row op handed over
     for plane, core in ((0, A.SENDER), (1, A.SENDER2)):
-        per = {"first group's 8 partials packed": [], "first column op handed over (pulled)": [], "last column op handed over": [], "row op handed over": []}
+        per = {
+            "first group's 8 partials packed": [],
+            "first column op handed over (pulled)": [],
+            "last column op handed over": [],
+            "row op handed over": [],
+        }
         for c in a.topo.chips:
             t0 = int(a.t.core_words(t_words[c], A.MERGE[0])[8])
             w = [int(v) for v in a.t.core_words(t_words[c], core)[[8, 9, 10, 11, 15]]]
@@ -650,7 +655,9 @@ def stage_times(case, label):
                 for name, i in (("first hand-over", 1), ("last hand-over made", 2), ("every hand-over served", 3)):
                     more[f"coordinator: {name}"].append(us(co[i] - t0))
             w12 = [
-                (int(a.t.core_words(words[c], core)[12]), five(c, core)[3]) for blk in a.sm.blocks for core in blk.attention
+                (int(a.t.core_words(words[c], core)[12]), five(c, core)[3])
+                for blk in a.sm.blocks
+                for core in blk.attention
             ]
             more["attention cores: pair pieces written after the final partial (slowest core)"].append(
                 max(us(x - f) for x, f in w12 if f != 0)

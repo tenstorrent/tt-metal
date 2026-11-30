@@ -82,8 +82,15 @@ class StackPrefill:
             cfg = self.runtime.config
             extra = dict(
                 mtp_tokens=prepare_prefill_mtp_tokens(
-                    stream, self.mesh, self.sp, self.mesh_shape, cfg.sp_axis, num_mtp_tokens=n, num_levels=levels,
-                    chunk_start=start, chunk_end=end,
+                    stream,
+                    self.mesh,
+                    self.sp,
+                    self.mesh_shape,
+                    cfg.sp_axis,
+                    num_mtp_tokens=n,
+                    num_levels=levels,
+                    chunk_start=start,
+                    chunk_end=end,
                 ),
                 provided_levels=levels,
             )

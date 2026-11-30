@@ -54,8 +54,8 @@ GEN = int(os.environ.get("HY4_DL_GEN", "96"))
 SHARDED = os.environ.get("HY4_DL_SHARDED", "0") == "1"
 ORDER = os.environ.get("HY4_DL_ORDER", "present")
 ASSERT = os.environ.get("HY4_DL_ASSERT", "1") == "1"
-REC = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
-WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+REC = os.environ.get("HY4_MTP_REC", "generated/hy4_preview/mtp/rec")
+WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 ALL = "1x4,1x4hi,1x4sc,1x3,1x2,2x4,4x2,8x1,1x4mixed,2x4mixed"
 LAYOUTS = [v for v in os.environ.get("HY4_DL_LAYOUTS", ALL).split(",") if v]
 GROUPS = {  # the blocks' rows, one tuple a conversation (each on a slot of its own)

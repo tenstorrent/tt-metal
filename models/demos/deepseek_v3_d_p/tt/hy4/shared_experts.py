@@ -253,7 +253,15 @@ class TtSlicedRoutedExperts:
             kernel_source=str(KERNEL_DIR / "shared_index.cpp"),
             core_ranges=cores,
             compile_time_args=[
-                CB_SCRATCH, self.chunk, self.topk, self.local, self.cap, idx_page, out_page, off_page, int(inverse)
+                CB_SCRATCH,
+                self.chunk,
+                self.topk,
+                self.local,
+                self.cap,
+                idx_page,
+                out_page,
+                off_page,
+                int(inverse),
             ],  # fmt: skip
             runtime_args=rt,
             common_runtime_args=[
@@ -268,7 +276,9 @@ class TtSlicedRoutedExperts:
         cb = ttnn.CBDescriptor(
             total_size=scratch,
             core_ranges=cores,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=scratch)],
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=scratch)
+            ],
         )
         io = [indices_rm, all_offsets, self.local_ids] + ([inv] if inverse else []) + [out]
         self._run(io, ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]))
@@ -355,12 +365,26 @@ class TtSlicedRoutedExperts:
             kernel_source=str(KERNEL_DIR / "used_untilize_reader.cpp"),
             core_ranges=cores,
             compile_time_args=[
-                CB_UT_IN, CB_UT_PARAM_COMPUTE, CB_UT_PARAM_WRITER, CB_UT_SCRATCH, tiles_per_row, batch, in_tile,
-                tile_rows, gx * gy, self.local, experts_page, int(use_counts),
+                CB_UT_IN,
+                CB_UT_PARAM_COMPUTE,
+                CB_UT_PARAM_WRITER,
+                CB_UT_SCRATCH,
+                tiles_per_row,
+                batch,
+                in_tile,
+                tile_rows,
+                gx * gy,
+                self.local,
+                experts_page,
+                int(use_counts),
             ],  # fmt: skip
             runtime_args=rt,
             common_runtime_args=[t.buffer_address()]
-            + ([counts.buffer_address(), regions.buffer_address(), self.local_ids.buffer_address()] if use_counts else []),
+            + (
+                [counts.buffer_address(), regions.buffer_address(), self.local_ids.buffer_address()]
+                if use_counts
+                else []
+            ),
             config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
         )
         compute = ttnn.KernelDescriptor(
@@ -573,10 +597,10 @@ class TtSlicedRoutedExperts:
             ttnn.deallocate(summed)
             mark("reduce-scatter over the hidden axis")
         if self.stage_times and len(marks) > 1:
-            self.last_stage_ms = {
-                name: round((t - marks[i][1]) * 1e3, 3) for i, (name, t) in enumerate(marks[1:])
-            }
-            logger.info(f"HY4_G50S sliced routed experts, stages (ms, wall with a synchronize each): {self.last_stage_ms}")
+            self.last_stage_ms = {name: round((t - marks[i][1]) * 1e3, 3) for i, (name, t) in enumerate(marks[1:])}
+            logger.info(
+                f"HY4_G50S sliced routed experts, stages (ms, wall with a synchronize each): {self.last_stage_ms}"
+            )
         if getattr(self, "keep_output", False) and not MOCK:  # (a test's: the result of the last call, per chip)
             self.last_output = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)]
         return out

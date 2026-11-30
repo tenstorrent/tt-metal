@@ -110,7 +110,13 @@ def test_draft_ring(monkeypatch):
         cache.attribute(kernels, t0)
         (total, parts, coord, core, ks), _ = RL.program_entry(desc, shape, cache)
         seen.append(
-            (state["n"], structure(desc, shape), parts["rta"] + parts["sems"] + parts["cbs"], parts["text"], buffers(desc, shape))
+            (
+                state["n"],
+                structure(desc, shape),
+                parts["rta"] + parts["sems"] + parts["cbs"],
+                parts["text"],
+                buffers(desc, shape),
+            )
         )
         state["n"] += 1
         return out
@@ -144,7 +150,15 @@ def test_draft_ring(monkeypatch):
             tins = 2 if getattr(model.draft_block.tin, "sharded", False) else 1
             tail = lambda tag: (
                 [f"tin{'ab'[i] if tins == 2 else ''}{tag}" for i in range(tins)]
-                + [f"post{tag}", f"hidden{tag}", f"gather{tag}", f"p1[mtp]{tag}", f"p2[mtp]{tag}", f"mlp[mtp]{tag}", f"head{tag}"]
+                + [
+                    f"post{tag}",
+                    f"hidden{tag}",
+                    f"gather{tag}",
+                    f"p1[mtp]{tag}",
+                    f"p2[mtp]{tag}",
+                    f"mlp[mtp]{tag}",
+                    f"head{tag}",
+                ]
             )
             names += tail("") + [n for i in range(len(model.draft_steps)) for n in tail(f".s{i + 1}")]
         assert len(names) == len(seen), (len(names), len(seen))
@@ -172,7 +186,10 @@ def test_draft_ring(monkeypatch):
     )
 
     def report(seq, seq_names, what):
-        for r in sorted({ring, DEFAULT_RING} | {DEFAULT_RING + k * 2048 for k in (2, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128)}):
+        for r in sorted(
+            {ring, DEFAULT_RING}
+            | {DEFAULT_RING + k * 2048 for k in (2, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128)}
+        ):
             got = RL.trace_stalls(seq, r)
             direct = [seq_names[i] for i, g in enumerate(got) if g[0] == 1]
             by = {}

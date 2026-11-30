@@ -181,9 +181,7 @@ def test_chain16(mesh_device):
     for r in range(R):
         h, q = divmod(r, ROWS)
         picks8, streams8, logits8, tok8 = halves[h]
-        layers_same = [
-            sorted(picks16[n][r].tolist()) == sorted(picks8[n][q].tolist()) for n in range(LAYERS)
-        ]
+        layers_same = [sorted(picks16[n][r].tolist()) == sorted(picks8[n][q].tolist()) for n in range(LAYERS)]
         p_stream = pcc(streams8[q], streams16[r])
         p_logit = pcc(logits8[q], logits16[r])
         top2 = torch.topk(logits8[q], 2).values

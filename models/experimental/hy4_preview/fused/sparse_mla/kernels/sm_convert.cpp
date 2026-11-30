@@ -98,8 +98,8 @@ void kernel_main() {
 #ifdef SM_CONV_BATCH
             // SM_CONV_BATCH (op.py SparseMla(conv_batch=) / HY4_SM_CONV_BATCH=1; the define's value: tiles a DEST
             // section, at most the 4 a Float32 half-synchronised DEST holds): the same multiply and the same pack per
-            // tile, SM_CONV_BATCH tiles between one acquire / commit and one wait / release instead of one: a quarter of
-            // the math-to-pack hand-overs of a slab. Every output tile's bits are those of the loop below.
+            // tile, SM_CONV_BATCH tiles between one acquire / commit and one wait / release instead of one: a quarter
+            // of the math-to-pack hand-overs of a slab. Every output tile's bits are those of the loop below.
             static_assert(SM_CONV_BATCH >= 1 && SM_CONV_BATCH <= 4 && LATt % SM_CONV_BATCH == 0);
             for (uint32_t t = 0; t < LATt; t += SM_CONV_BATCH) {
                 tile_regs_acquire();

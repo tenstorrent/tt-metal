@@ -16,7 +16,7 @@ import torch
 
 from models.experimental.hy4_preview.fused.serve import generator_vllm
 from models.experimental.hy4_preview.fused.serve.generator_vllm import HYV4ForCausalLM
-from models.experimental.hy4_preview.fused.serve.scripted_model import ScriptedModel, hash_token
+from models.experimental.hy4_preview.fused.serve.scripted_model import hash_token
 
 V = 1000
 MESH = object()  # what the plugin hands over; the class must pass it on and never look inside
@@ -91,11 +91,11 @@ def test_built_on_the_plugins_mesh(monkeypatch):
         == 8 * 16384
     )
     assert len(m.allocate_kv_cache((100, 1, 64, 64), torch.float32, 78)) == 78
-    with pytest.raises(AssertionError, match="rows a pass"):
+    with pytest.raises(AssertionError, match="rows a pass"):  # allow-pytest.raises: host-side check
         build(monkeypatch, max_batch_size=9)
-    with pytest.raises(AssertionError, match="positions"):
+    with pytest.raises(AssertionError, match="positions"):  # allow-pytest.raises: host-side check
         build(monkeypatch, max_seq_len=4096, max_positions=1024)
-    with pytest.raises(AssertionError, match="tt_data_parallel"):
+    with pytest.raises(AssertionError, match="tt_data_parallel"):  # allow-pytest.raises: host-side check
         HYV4ForCausalLM.initialize_vllm_model(None, MESH, 8, 4096, tt_data_parallel=2)
 
 
@@ -150,15 +150,15 @@ def test_decode_refuses_what_it_cannot_honour(monkeypatch):
     m = build(monkeypatch)
     a = prompt(6, 4)
     t = int(prefill(m, [a], slots=[0])[0, 0].argmax())
-    with pytest.raises(ValueError, match="decodes position 9, the row holds 4"):
+    with pytest.raises(ValueError, match="decodes position 9, the row holds 4"):  # allow-pytest.raises: host-side check
         decode(m, {0: (t, 9)})
-    with pytest.raises(ValueError, match="reload_inputs=False"):
+    with pytest.raises(ValueError, match="reload_inputs=False"):  # allow-pytest.raises: host-side check
         decode(m, {0: (t, 4)}, reload_inputs=False)
-    with pytest.raises(TypeError, match="reset_batch"):
+    with pytest.raises(TypeError, match="reset_batch"):  # allow-pytest.raises: host-side check
         decode(m, {0: (t, 4)}, reset_batch=True)
-    with pytest.raises(TypeError, match="spec_mode"):
+    with pytest.raises(TypeError, match="spec_mode"):  # allow-pytest.raises: host-side check
         decode(m, {0: (t, 4)}, spec_mode="argmax_ids")
-    with pytest.raises(ValueError, match="holds None"):
+    with pytest.raises(ValueError, match="holds None"):  # allow-pytest.raises: host-side check
         decode(m, {3: (t, 0)})  # a slot that was never prefilled
     passes = m.model.passes
     assert (
@@ -227,7 +227,7 @@ def test_slot_remap_moves_nothing_and_follows_the_requests(monkeypatch):
     c = prompt(22, 4)
     assert int(prefill(m, [c], slots=[2])[0, 0].argmax()) == hash_token(c)
     assert m.model.calls[-1][1].index(3) in (0, 2)
-    with pytest.raises(AssertionError, match="not a permutation"):
+    with pytest.raises(AssertionError, match="not a permutation"):  # allow-pytest.raises: host-side check
         decode(m, {0: (1, 7)}, B=4, slot_remap=[0, 0, 1, 2])
 
 
@@ -246,9 +246,9 @@ def test_chunks_and_resumes(monkeypatch):
     third = m.prefill_forward(tokens=padded([b]), start_pos=np.array([4]), prompt_lens=np.array([7]), **kw)
     assert int(third[0, 0].argmax()) == hash_token(b) and m.model.rewinds == 1 and m.model.resets[4] == 1
     # beyond what the row holds (what a prefix-cache hit from another slot would look like): refused
-    with pytest.raises(ValueError, match="holds 7 positions"):
+    with pytest.raises(ValueError, match="holds 7 positions"):  # allow-pytest.raises: host-side check
         m.prefill_forward(tokens=padded([prompt(32, 12)]), start_pos=np.array([9]), prompt_lens=np.array([12]), **kw)
-    with pytest.raises(ValueError, match="holds 0 positions"):
+    with pytest.raises(ValueError, match="holds 0 positions"):  # allow-pytest.raises: host-side check
         m.prefill_forward(
             tokens=padded([prompt(32, 12)]),
             start_pos=np.array([2]),
@@ -260,7 +260,7 @@ def test_chunks_and_resumes(monkeypatch):
     # a model without the rewind says what it lacks
     m2 = build(monkeypatch, rewind=False)
     m2.prefill_forward(tokens=t, start_pos=np.array([0]), prompt_lens=np.array([10]), **kw)
-    with pytest.raises(NotImplementedError, match="keep="):
+    with pytest.raises(NotImplementedError, match="keep="):  # allow-pytest.raises: host-side check
         m2.prefill_forward(tokens=padded([b]), start_pos=np.array([4]), prompt_lens=np.array([7]), **kw)
 
 
@@ -268,12 +268,12 @@ def test_a_model_without_logits_serves_greedy_only(monkeypatch):
     m = build(monkeypatch)
     m.supports_logits = False
     a = prompt(40, 3)
-    with pytest.raises(NotImplementedError, match="returns ids only"):
+    with pytest.raises(NotImplementedError, match="returns ids only"):  # allow-pytest.raises: host-side check
         prefill(m, [a], slots=[0])
     ids = prefill(m, [a], slots=[0], sampling_params=object())
     assert ids.tolist() == [hash_token(a)]
     assert int(decode(m, {0: (int(ids[0]), 3)})[0]) == hash_token(a + [int(ids[0])])
-    with pytest.raises(NotImplementedError, match="returns ids only"):
+    with pytest.raises(NotImplementedError, match="returns ids only"):  # allow-pytest.raises: host-side check
         decode(m, {0: (5, 4)}, device=False)
 
 

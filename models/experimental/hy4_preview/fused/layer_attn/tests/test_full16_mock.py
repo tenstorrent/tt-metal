@@ -8,7 +8,7 @@ chain (scan, top-k merge, cut: test_full.py FullQueryCase with ``host=``). Every
 selection chain is named with its bytes, and every program's largest set of circular buffers is put against what is
 left: the 16-row P2's attention cores are the worst core.
 
-    HY4_MOCK=1 run_in_ktree.sh mk8a_full16_mock <this file>
+    TT_METAL_MOCK_CLUSTER_DESC_PATH=<blackhole_galaxy.yaml> pytest <this file>
 """
 
 import pytest
@@ -47,7 +47,11 @@ def test_l1(mesh_device):
         cls.__init__ = wrapper
         return init
 
-    keep = [(isc.Scan, counted(isc.Scan, "the scan")), (tm.TopkMergeHub, counted(tm.TopkMergeHub, "the top-k merge (hub form)")), (isc.Cut, counted(isc.Cut, "the cut"))]
+    keep = [
+        (isc.Scan, counted(isc.Scan, "the scan")),
+        (tm.TopkMergeHub, counted(tm.TopkMergeHub, "the top-k merge (hub form)")),
+        (isc.Cut, counted(isc.Cut, "the cut")),
+    ]
     try:
         case8 = TF.FullQueryCase(mesh_device, host=a16)
     finally:

@@ -46,7 +46,12 @@ class BlockSim(PolicySim):
                  commit=None, feed_exact=True, **kw):  # fmt: skip
         super().__init__(reqs, trees, cfg, concurrency, duration, **kw)
         assert verify in COMMIT and feed_width >= 1
-        self.feed_max, self.feed_width, self.verify, self.wide = int(feed_max), int(feed_width), int(verify), float(wide)
+        self.feed_max, self.feed_width, self.verify, self.wide = (
+            int(feed_max),
+            int(feed_width),
+            int(verify),
+            float(wide),
+        )
         self.commit = dict(COMMIT, **(commit or {}))
         self.feed_exact = feed_exact
         self.n_fed = self.fed_tokens = self.feed_passes = 0
@@ -176,7 +181,9 @@ class BlockSim(PolicySim):
                 self.n_swap += 1
             if run.pf_pos > 0:
                 extra += cfg.copy_cost(-(-run.pf_pos // sim_policy.FRAME), out=False)
-            self.bench = None  # (the workbench holds this request's rows for the pass; a prefill put aside copies in again)
+            self.bench = (
+                None  # (the workbench holds this request's rows for the pass; a prefill put aside copies in again)
+            )
         take = run.pf_left
         extra += cfg.copy_cost(-(-(run.pf_pos + take) // sim_policy.FRAME) - run.saved // sim_policy.FRAME, out=True)
         if not self.store_costs:
@@ -324,7 +331,9 @@ class BlockSim(PolicySim):
             users = self._park(users)
         if getattr(self, "_ge", None) is None:  # the rule's gains: of the histogram the drafts are drawn from
             h = cfg.hist()
-            self._ge = tuple(sum(h[k:]) / sum(h) for k in range(1, len(h)))  # (a histogram of n + 1 entries: chains of n drafts)
+            self._ge = tuple(
+                sum(h[k:]) / sum(h) for k in range(1, len(h))
+            )  # (a histogram of n + 1 entries: chains of n drafts)
         dt = 0.0
         # requests that FEED a small delta through decode rows (--feed): up to feed_width consecutive prompt
         # positions a pass on spare rows, no output until the last of them (whose pass gives the first token); the
@@ -347,11 +356,21 @@ class BlockSim(PolicySim):
             cost = (lambda n: base_cost(n + fed_rows)) if fed_rows else base_cost
             rows_left = cfg.rows - fed_rows
             if cfg.block_rule in ("rate", "rate_whole"):
-                dealt = pol.deal_rows_rate(len(users), rows_left, self.verify, self._ge, cost, self._rot, cfg.block_rule == "rate_whole")
+                dealt = pol.deal_rows_rate(
+                    len(users), rows_left, self.verify, self._ge, cost, self._rot, cfg.block_rule == "rate_whole"
+                )
             else:
                 dealt = pol.deal_rows(
-                    len(users), rows_left, self.verify, self._ge, cost, 0.0 if cfg.draft_always else cfg.draft_pass_s, self._rot,
-                    pol.block_weights(cfg.block_rule, [u.req.osl for u in users], [u.out for u in users], cfg.block_young),
+                    len(users),
+                    rows_left,
+                    self.verify,
+                    self._ge,
+                    cost,
+                    0.0 if cfg.draft_always else cfg.draft_pass_s,
+                    self._rot,
+                    pol.block_weights(
+                        cfg.block_rule, [u.req.osl for u in users], [u.out for u in users], cfg.block_young
+                    ),
                     cfg.block_rule == "short_floor",
                 )
             self._rot += 1
@@ -442,16 +461,23 @@ class BlockSim(PolicySim):
     def result(self) -> dict:
         r = super().result()
         D = self.stop_arrivals_at if self.stop_arrivals_at is not None else self.T
-        counted = [x for x in self.runs if x.done is not None and x.done <= D + (self.grace if self.stop_arrivals_at else 0.0)]
+        counted = [
+            x for x in self.runs if x.done is not None and x.done <= D + (self.grace if self.stop_arrivals_at else 0.0)
+        ]
         per_user = sorted((x.req.osl - 1) / (x.done - x.first) for x in counted if x.req.osl > 1 and x.done > x.first)
         ttft = sorted(x.first - x.arrive for x in counted if x.first is not None)
         # the client's "E2E Output Token Throughput": tokens / request latency (first-token time included)
         e2e = sorted(x.req.osl / (x.done - x.arrive) for x in counted if x.done > x.arrive)
         q = lambda a, f: a[min(len(a) - 1, int(len(a) * f))] if a else None
         r.update(
-            e2e_avg=statistics.fmean(e2e) if e2e else None, e2e_p50=q(e2e, 0.5), ttft_p50=q(ttft, 0.5),
-            passes_by_users_rows={f"{u}x{n}": v for (u, n), v in sorted(self.joint.items())}, short_prefills=self.n_short,
-            parks=self.n_parks, park_changes=self.n_park_changes, parked_s=self.parked_s,
+            e2e_avg=statistics.fmean(e2e) if e2e else None,
+            e2e_p50=q(e2e, 0.5),
+            ttft_p50=q(ttft, 0.5),
+            passes_by_users_rows={f"{u}x{n}": v for (u, n), v in sorted(self.joint.items())},
+            short_prefills=self.n_short,
+            parks=self.n_parks,
+            park_changes=self.n_park_changes,
+            parked_s=self.parked_s,
         )
         r.update(
             per_user_avg=statistics.fmean(per_user) if per_user else None, per_user_p50=q(per_user, 0.5),
@@ -476,7 +502,9 @@ def load(run: Path):
 
 def simulate(workload, cfg: ServeConfig, concurrency=8, duration=900.0, **opts) -> dict:
     reqs, trees = workload
-    sim = BlockSim(reqs, trees, cfg, concurrency, duration + 30.0, hold_truncated=True, stop_arrivals_at=duration, **opts)
+    sim = BlockSim(
+        reqs, trees, cfg, concurrency, duration + 30.0, hold_truncated=True, stop_arrivals_at=duration, **opts
+    )
     return sim.run()
 
 

@@ -279,7 +279,9 @@ def test_a_blocks_start_is_the_requests_first_decode_position():
     from models.experimental.hy4_preview.fused.serve.engine import Block
 
     position = len(turn2) + len(outs[2]) - 1
-    with pytest.raises(AssertionError, match="has no entry of this conversation"):
+    with pytest.raises(  # allow-pytest.raises: host-side check
+        AssertionError, match="has no entry of this conversation"
+    ):  # allow-pytest.raises: host-side check
         inner([Block((2,), outs[2][-1], position, (), 1, len(b) + len(outs[1]))])
 
 
@@ -386,7 +388,11 @@ def test_the_output_budgets_reach_the_deal_and_cut_a_block():
         B = 8
         tokens = torch.full((B, 1 + K), spec.PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
         pos = torch.full((B, 1 + K), -1, dtype=torch.int32)
-        valid, tables, budgets = torch.zeros(B, dtype=torch.int32), [[] for _ in range(B)], torch.full((B,), -1, dtype=torch.int32)
+        valid, tables, budgets = (
+            torch.zeros(B, dtype=torch.int32),
+            [[] for _ in range(B)],
+            torch.full((B,), -1, dtype=torch.int32),
+        )
         tokens[:, 0] = 0
         for row, p in prompts.items():
             at = len(p) + len(done[row]) - 1

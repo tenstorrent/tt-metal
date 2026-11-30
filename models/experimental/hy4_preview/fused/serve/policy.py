@@ -208,8 +208,15 @@ def pick_prefill(queue, order: str):
     raise ValueError(f"unknown queue order {order!r}")
 
 
-def rows_wanted(bound, ready, rows: int, burst: int, generated=lambda r: r.generated, short: int = 0,
-                remaining=lambda r: r.max_new - r.generated):
+def rows_wanted(
+    bound,
+    ready,
+    rows: int,
+    burst: int,
+    generated=lambda r: r.generated,
+    short: int = 0,
+    remaining=lambda r: r.max_new - r.generated,
+):
     """Burst mode: which requests should hold the ``rows`` decode rows now, in three classes:
       0  requests that have not had their first ``burst`` tokens yet (the stream starts at once);
       1  with ``short`` > 0, requests with at most ``short`` tokens left, fewest first: they end soon whatever
@@ -269,7 +276,14 @@ def park_rows(users, k: int, short: int = 256, cap_s: float = 0.0, now: float = 
 
 
 def deal_rows(
-    users: int, rows: int, block_max: int, gains, cost, draft_s: float = 0.0, rotate: int = 0, weights=None,
+    users: int,
+    rows: int,
+    block_max: int,
+    gains,
+    cost,
+    draft_s: float = 0.0,
+    rotate: int = 0,
+    weights=None,
     floor: bool = False,
 ) -> list:
     """Rows of a pass for ``users`` decoding requests (verify blocks): every request one row; a further row goes

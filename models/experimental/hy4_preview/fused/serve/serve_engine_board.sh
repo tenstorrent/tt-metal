@@ -11,32 +11,33 @@
 #   serve_engine_board.sh <log-name> [port] [server.py arguments ...]
 #
 #   serve_engine_board.sh g50e_serve 18760 --engine-arg layers=78 --engine-arg max_positions=262144 \
-#       --engine-arg check_every=512 --set policy=ratio --set policy_k=4 --out /mnt/data/zni/hy4/serve_runs/<dir>
+#       --engine-arg check_every=512 --set policy=ratio --set policy_k=4 --out $HY4_HOST_ROOT/hy4/serve_runs/<dir>
 #   kill -TERM <pid>          the loop finishes the pass it is in, ends its requests, closes the device and exits; the
 #                             lock is free when the process is gone. Never kill -9.
 # Ready when /health answers 200 (nothing listens while the engine is built: 4 minutes at 6 layers, 18 at 78); a
 # waiter must also watch the pid (kill -0): a failed build ends the process.
-# The log is /mnt/data/zni/hy4/logs/<log-name>.log (appended).
+# The log is $HY4_HOST_ROOT/hy4/logs/<log-name>.log (appended).
 # Env: HY4_KTREE, HY4_KBUILD, HY4_LOCK_WAIT, HY4_MOE_STREAMS, HY4_SHARED_STREAMS; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD.
+: "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -u
 [ $# -ge 1 ] || { sed -n '5,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 name=$1; PORT=${2:-18760}
 shift $(( $# >= 2 ? 2 : 1 ))
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-BUILD=${HY4_KBUILD:-/mnt/data/zni/hy4/kernel/tt-metal}
+BUILD=${HY4_KBUILD:-$HY4_HOST_ROOT/hy4/kernel/tt-metal}
 tree=$(readlink -f "${HY4_KTREE:-$HERE/../../../../..}")
-LOGS=${HY4_LOGS:-/mnt/data/zni/hy4/logs}
+LOGS=${HY4_LOGS:-$HY4_HOST_ROOT/hy4/logs}
 LOCK=${HY4_LOCK:-$LOGS/galaxy.lock}
 log=$LOGS/$name.log
 [ -f "$tree/conftest.py" ] || { echo "[serve] $tree is not a tt-metal tree"; exit 2; }
 ss -ltn 2>/dev/null | grep -q ":$PORT " && { echo "[serve] port $PORT is in use"; exit 2; }
 cd "$tree" || exit 2
-source /mnt/data/zni/hy4/tt-metal/python_env/bin/activate
+source $HY4_HOST_ROOT/hy4/tt-metal/python_env/bin/activate
 export TT_METAL_HOME=$BUILD TT_METAL_RUNTIME_ROOT=$BUILD PYTHONPATH=$tree:$BUILD/ttnn:$BUILD/tools
-export TT_METAL_CACHE=/mnt/data/zni/hy4/kernel/jit-cache
-export HY4_HF_MODEL=${HY4_HF_MODEL:-/mnt/data/zni/models/Hy4-preview}
-export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-/mnt/data/zni/hy4/decode-cache/weights}
-export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-/mnt/data/zni/hy4/prefill-cache/weights}
+export TT_METAL_CACHE=$HY4_HOST_ROOT/hy4/kernel/jit-cache
+export HY4_HF_MODEL=${HY4_HF_MODEL:-$HY4_HOST_ROOT/models/Hy4-preview}
+export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-$HY4_HOST_ROOT/hy4/decode-cache/weights}
+export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-$HY4_HOST_ROOT/hy4/prefill-cache/weights}
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
 export TOKENIZERS_PARALLELISM=false

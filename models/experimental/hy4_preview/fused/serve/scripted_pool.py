@@ -126,7 +126,9 @@ class ScriptedPoolModel:
         owner = {}
         for row in ids:
             for f in row:
-                assert owner.setdefault(f, row) == row, "a frame is in the tables of two rows of different conversations"
+                assert (
+                    owner.setdefault(f, row) == row
+                ), "a frame is in the tables of two rows of different conversations"
             assert len(set(row)) == len(row), "a frame twice in a row's table"
             assert all(0 <= f < self.pool_frames for f in row), (row, self.pool_frames)
             assert len(row) <= self.bench_frames, (len(row), self.bench_frames)
@@ -144,13 +146,13 @@ class ScriptedPoolModel:
             assert row not in seen, f"row {row} twice in one pass"
             seen.add(row)
             table = self.tables[row]
-            assert 0 <= position < self.max_positions and position // FRAME < len(table), (
-                f"row {row}: position {position}, its table maps {len(table)} frames"
-            )
+            assert 0 <= position < self.max_positions and position // FRAME < len(
+                table
+            ), f"row {row}: position {position}, its table maps {len(table)} frames"
             history = np.concatenate([self.pool[f] for f in table[: position // FRAME + 1]])[:position]
-            assert (history >= 0).all(), (
-                f"row {row}: position {int(np.argmax(history < 0))} below {position} was never written on frames {table}"
-            )
+            assert (
+                history >= 0
+            ).all(), f"row {row}: position {int(np.argmax(history < 0))} below {position} was never written on frames {table}"
             self.pool[table[position // FRAME]][position % FRAME] = token
             self.mtp[table[position // FRAME]][position % FRAME] = token
             nxt = pool_token(np.append(history, np.int32(token)))

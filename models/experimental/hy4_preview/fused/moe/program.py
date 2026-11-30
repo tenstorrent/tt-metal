@@ -151,6 +151,8 @@ def rowbuf_words(rows):
 def meta_page(rows):
     """kernels/moe_common.hpp META_PAGE_BYTES for ROWS = rows."""
     return 2 * (128 + rows * MAX_SLOTS) + 4 * MAX_SLOTS + 4 * MAX_UNITS + 64
+
+
 SCAN_BYTES = 8 * ROW_TILE_F32 + 1024  # kernels/router_pick.hpp SCAN_BYTES
 EVENT_WORDS = 96  # probe "events": words per core (0..63 a core's own events, 64..79 counter_dump.cpp, 80.. down cores)
 ROW_IDLE = 0xFFFF  # row_mask: what the picks buffer holds as the ids of a row that does not decode (weights 0)
@@ -501,7 +503,9 @@ class RoutedExperts:
             # stays under the router core's buffer set.
             gate_up_ring = (4, 1)
         if self.plain_early:
-            assert router and plain_terms == 2 and rows == ROWS and fidelity != "custom_mm", "plain_early: the routed MoE at 8 rows, two-term plain slots, the hifi kernels"
+            assert (
+                router and plain_terms == 2 and rows == ROWS and fidelity != "custom_mm"
+            ), "plain_early: the routed MoE at 8 rows, two-term plain slots, the hifi kernels"
         # fin_count: how a finisher tells the chip that a slot's activation tiles are in place. "atomic" (as it was): a
         # multicast atomic increment of its counter; "write": a multicast write of the counter's new value (the
         # finisher is the counter's only writer). With six finishers a multicast atomic waits 5 to 65 us in its command
@@ -524,7 +528,9 @@ class RoutedExperts:
         # router core's reader buffers from the kernel's START instead of streaming after x has arrived: the weights do
         # not depend on x and a chip waits 24 to 138 us for it. The reader then streams whatever happens and the
         # compute kernel always takes every block (ROUTER_DRAIN), also when the start word never came.
-        assert (router_prefetch % 48 == 0 or router_prefetch % 32 == 0) and 0 <= router_prefetch <= K_TILES, router_prefetch
+        assert (
+            router_prefetch % 48 == 0 or router_prefetch % 32 == 0
+        ) and 0 <= router_prefetch <= K_TILES, router_prefetch
         self.router_prefetch = router_prefetch
         # router_prefetch_delay: wall-clock cycles (1350 per us) the prefetching reader waits after its kernel's start
         # before its first read. For a chip whose other cores read DRAM at the launch: on the layer program's root the
@@ -547,7 +553,9 @@ class RoutedExperts:
         # router_rows (with router_candidates): the top 8 of row r is finished on router core r, the 8 rows at once,
         # instead of one after the other on the hub (kernels/router_writer.cpp ROUTER_ROWS, router_pick.hpp). The
         # merge and the weight arithmetic are the hub's, statement for statement: the same picks, order and weights.
-        assert not router_rows or (router and router_candidates and num_experts // TILE == ROUTER_COLS), "router_rows: 8 router cores"
+        assert not router_rows or (
+            router and router_candidates and num_experts // TILE == ROUTER_COLS
+        ), "router_rows: 8 router cores"
         self.router_rows = router_rows
         # router_cut2 (with router_rows): a router core's NCRISC, idle once the weights are in, cuts the upper half
         # of the rows while its BRISC cuts and sends the lower half (the cut of 256 candidates is 19 us on one RISC).
@@ -580,7 +588,19 @@ class RoutedExperts:
         # takes the plain-slot count from that word, as it did before 2026-11-26.
         # "trail": every data-movement RISC leaves where it is in 16 words of its core (self.trail, read_trail; HY4_MARK
         # in the kernels): for a dump of L1 after a launch that did not end.
-        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks", "stream_stamps", "late_x", "trail", "ctl_zero", "plain_ctl"}, probes
+        assert set(probes) <= {
+            "fin_prof",
+            "router_noread",
+            "events",
+            "router_stamps",
+            "no_start",
+            "end_marks",
+            "stream_stamps",
+            "late_x",
+            "trail",
+            "ctl_zero",
+            "plain_ctl",
+        }, probes
         assert "stream_stamps" not in probes or ("router_stamps" in probes and not router_cut2)
         self.probes = tuple(probes)
         self.bias_correction = bias_correction
@@ -687,26 +707,34 @@ class RoutedExperts:
         if tensors_from is not None:
             o = tensors_from
             same = lambda a, b: [(c.x, c.y) for c in a] == [(c.x, c.y) for c in b]
-            assert same(self.all_g, o.all_g) and same(self.all_d, o.all_d) and same(self.fin, o.fin), "tensors_from: placement"
+            assert (
+                same(self.all_g, o.all_g) and same(self.all_d, o.all_d) and same(self.fin, o.fin)
+            ), "tensors_from: placement"
             assert same(self.r_cores, o.r_cores) and (self.hub.x, self.hub.y) == (o.hub.x, o.hub.y)
             assert not self.router_rows or (o.router_rows and o.n_rows >= rows), "tensors_from: the row buffers"
         # the hand-over words: 16 uint32 on every core of the grid, host-zeroed, the same L1 address everywhere
         n_cores = pl.grid[0] * pl.grid[1]
-        self.sync = tensors_from.sync if tensors_from is not None else ttnn.from_torch(
-            torch.zeros(n_cores, 16, dtype=torch.int32),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=device,
-            memory_config=ttnn.MemoryConfig(
-                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                ttnn.BufferType.L1,
-                ttnn.ShardSpec(self.grid_crs, [1, 16], ttnn.ShardOrientation.ROW_MAJOR),
-            ),
+        self.sync = (
+            tensors_from.sync
+            if tensors_from is not None
+            else ttnn.from_torch(
+                torch.zeros(n_cores, 16, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.MemoryConfig(
+                    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                    ttnn.BufferType.L1,
+                    ttnn.ShardSpec(self.grid_crs, [1, 16], ttnn.ShardOrientation.ROW_MAJOR),
+                ),
+            )
         )
         self.defines.append(("HY4_SYNC", f"{self.sync.buffer_address()}u"))
         if self.router_rows and tensors_from is not None:
             self.rowbuf = tensors_from.rowbuf
-        elif self.router_rows:  # the router cores' row buffers (kernels/router_pick.hpp), the same address on every core
+        elif (
+            self.router_rows
+        ):  # the router cores' row buffers (kernels/router_pick.hpp), the same address on every core
             self.rowbuf = ttnn.from_torch(
                 torch.zeros(n_cores, rowbuf_words(rows), dtype=torch.int32),
                 dtype=ttnn.uint32,
@@ -811,11 +839,15 @@ class RoutedExperts:
             # region of the allocator that meets both the down rectangles and other cores then carries the larger
             # end: nothing later can be placed inside an activation buffer).
             taken = {(c.x, c.y) for c in self.act_cores + [self.hub] + list(self.fin)}
-            x_cores = [ttnn.CoreCoord(x, y) for y in range(pl.grid[1]) for x in range(pl.grid[0]) if (x, y) not in taken]
+            x_cores = [
+                ttnn.CoreCoord(x, y) for y in range(pl.grid[1]) for x in range(pl.grid[0]) if (x, y) not in taken
+            ]
             cbs = [
                 self._cb(CB_META, self.grid_crs, ttnn.uint32, META_PAGE, 1),
                 self._cb(CB_CTL, self.grid_crs, ttnn.uint32, 1024, 1),
-                self._cb(CB_ACT, _crs(self.act_cores + [self.hub]), ttnn.bfloat16, ROW_TILE, NF * SL * P, row_tile=True),
+                self._cb(
+                    CB_ACT, _crs(self.act_cores + [self.hub]), ttnn.bfloat16, ROW_TILE, NF * SL * P, row_tile=True
+                ),
                 self._cb(CB_PART, f_crs, ttnn.float32, ROW_TILE_F32, part_pages, row_tile=True),
                 self._cb(CB_X, _crs(x_cores), ttnn.bfloat16, ROW_TILE, K_TILES, row_tile=True),
             ]
@@ -888,10 +920,14 @@ class RoutedExperts:
             hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
             given_def = self._relay_defines() + (self._probe_defines() if self.fin_count == "relay" else [])
             assert not self.role_buffers, "role_buffers: the hub with the router"
-            kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg, given_def)]
+            kernels = [
+                kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg, given_def)
+            ]
         else:
             kernels = self._router_kernels(kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr)
-            io += [t for t in (self.w_router, self.scores, self.bias, self.picks, self.cand) if isinstance(t, ttnn.Tensor)]
+            io += [
+                t for t in (self.w_router, self.scores, self.bias, self.picks, self.cand) if isinstance(t, ttnn.Tensor)
+            ]
             if self.row_mask and isinstance(self.rows, ttnn.Tensor):
                 io.append(self.rows)
 
@@ -934,12 +970,18 @@ class RoutedExperts:
         fin_cc += [f32_bits(self.bias_correction[0]), f32_bits(self.bias_correction[1])]
         kernels += [
             kernel(
-                "finish_writer.cpp", f_crs, fin_ct, [], writer_cfg,
-                ([("HY4_FIN_PROF", "1")] if "fin_prof" in self.probes else []) + self._probe_defines()
+                "finish_writer.cpp",
+                f_crs,
+                fin_ct,
+                [],
+                writer_cfg,
+                ([("HY4_FIN_PROF", "1")] if "fin_prof" in self.probes else [])
+                + self._probe_defines()
                 + ([("FIN_COUNT_WRITE", "1")] if self.fin_count.startswith("write") else [])
                 + ([("FIN_COUNT_FLUSH", "1")] if self.fin_count.endswith("_flush") else [])
                 + ([("FIN_RELAY", "1")] if self.fin_count == "relay" else [])
-                + ([("FIN_SCALE_EARLY", "1")] if self.fin_scale_early else []) + early,
+                + ([("FIN_SCALE_EARLY", "1")] if self.fin_scale_early else [])
+                + early,
             ),  # fmt: skip
             kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg, early),
         ]
@@ -952,10 +994,16 @@ class RoutedExperts:
         kernels += [
             kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg, early, stream=w_down),
             kernel(
-                "down_writer.cpp", d_crs, writer_ct, [], writer_cfg,
+                "down_writer.cpp",
+                d_crs,
+                writer_ct,
+                [],
+                writer_cfg,
                 self._probe_defines() + ([("HY4_OUT_SPLIT", "1")] if self.out_split else []) + early,
             ),  # fmt: skip
-            kernel(down_compute, d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg, fid_defines + early),
+            kernel(
+                down_compute, d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg, fid_defines + early
+            ),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         return program, io + ([self.out] if isinstance(self.out, ttnn.Tensor) else [])
@@ -1029,7 +1077,23 @@ class RoutedExperts:
                 na, nb = self.placement.noc[a], self.placement.noc[b]
                 hub_ct += [na.x, na.y, nb.x, nb.y, (b[0] - a[0] + 1) * (b[1] - a[1] + 1)]
         item = K_TILES * bf16_tile
-        reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // rb, rb, rb * bf16_tile, rb // kb, ring, flight, 0, 1, 0, 0]
+        reader_ct = [
+            CB_W,
+            CB_CTL,
+            CB_META,
+            1,
+            item,
+            K_TILES // rb,
+            rb,
+            rb * bf16_tile,
+            rb // kb,
+            ring,
+            flight,
+            0,
+            1,
+            0,
+            0,
+        ]
         router_ct = [CB_X, CB_CTL, CB_OUT, K_TILES, hub_noc.x, hub_noc.y]
         router_ct += [self.scores.buffer_address(), self.bias.buffer_address(), self.cand.buffer_address()]
         w_def = [d for d in rdef if d[0] != "HY4_BIAS_ARG"]  # the router cores' BRISC
@@ -1119,7 +1183,9 @@ class RoutedExperts:
         """row_mask: the rows that decode in the next passes, bit r = row r (it stays until the next call)."""
         assert self.row_mask and 0 <= mask < 1 << self.n_rows, mask
         words = torch.full((1, 16), mask, dtype=torch.int32)
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(words, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.rows)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(words, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.rows
+        )
 
     def set_x(self, x):
         """Host -> the hub's x buffer: [8, 6144]."""
@@ -1215,7 +1281,6 @@ class RoutedExperts:
     def read_output(self):
         """The output buffer as [8, 6144] and the status words (word 0: runs; 1..4: last timeout or failed send of
         a gate|up / finisher / down / router core, 5: the hub could not send; 0 when none)."""
-        from .layout import from_row_tiles
 
         out = self.out_rows(ttnn.to_torch(self.out).float())
         status = ttnn.to_torch(self.status).flatten().tolist()
@@ -1317,7 +1382,9 @@ class RoutedExperts:
 
     def clear_events(self):
         zero = torch.zeros(self.placement.grid[0] * self.placement.grid[1], EVENT_WORDS, dtype=torch.int32)
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(zero, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.events)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(zero, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.events
+        )
 
     def dump_counters(self):
         """probes "events": run counter_dump.cpp on every core of the grid (a program of its own, after the MoE

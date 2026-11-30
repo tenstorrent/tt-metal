@@ -3,7 +3,7 @@
 
 """RoutedExperts(row_mask=True) on one chip: rows that do not decode in a pass pick nothing and cost nothing.
 
-    HY4_MOCK=1 run_in_ktree.sh mlpt_mask_mock <this file>
+    TT_METAL_MOCK_CLUSTER_DESC_PATH=<blackhole_galaxy.yaml> pytest <this file>
     HY4_MOE_BOARD=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mlpt_mask_chip <this file> -x -k chip
     ... mlpt_mask_none <this file> -x -k none      (no row decodes: its own job, the last one)
 
@@ -22,7 +22,6 @@ import pytest
 import torch
 from loguru import logger
 
-import ttnn
 from models.experimental.hy4_preview.fused.moe import layout as L
 from models.experimental.hy4_preview.fused.moe.program import MOCK, ROW_IDLE, RoutedExperts
 from models.experimental.hy4_preview.fused.moe.tests.test_moe_chip import random_router

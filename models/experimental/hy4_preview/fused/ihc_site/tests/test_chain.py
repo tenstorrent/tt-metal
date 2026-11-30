@@ -61,8 +61,14 @@ def test_equal(device, K):
     d_f = plain.rows_to_device(f)
     chk = Checks(f"chain K{K}")
     # (site, post-mix first, resident): site 2's tail leaves site 0; site 1's tail leaves site 2
-    for step, (index, post, resident) in enumerate(((2, False, False), (0, True, True), (1, True, False), (2, True, True))):
-        y_plain = plain.post_pre(x_plain, d_f, SiteRef(t_plain, index)) if post else plain.pre(x_plain, SiteRef(t_plain, index))
+    for step, (index, post, resident) in enumerate(
+        ((2, False, False), (0, True, True), (1, True, False), (2, True, True))
+    ):
+        y_plain = (
+            plain.post_pre(x_plain, d_f, SiteRef(t_plain, index))
+            if post
+            else plain.pre(x_plain, SiteRef(t_plain, index))
+        )
         y_chain = chained.empty_rows()
         _run(
             *chained.program(
@@ -74,10 +80,16 @@ def test_equal(device, K):
         a, b = _state(plain, x_plain, y_plain, T), _state(chained, x_chain, y_chain, T)
         names = ("y", "1 / RMS(y)", "pre", "post", "streams")
         differ = [n for n, u, v in zip(names, a, b) if not torch.equal(u, v)]
-        what = "resident" if resident else "fetched" + (", with a tail" if chained.chain_next(index) is not None else "")
-        logger.info(f"HY4_IHC_SITE chain K{K} step {step} site {index} ({what}): differs from the site without a chain in: {differ or 'nothing'}")
+        what = (
+            "resident" if resident else "fetched" + (", with a tail" if chained.chain_next(index) is not None else "")
+        )
+        logger.info(
+            f"HY4_IHC_SITE chain K{K} step {step} site {index} ({what}): differs from the site without a chain in: {differ or 'nothing'}"
+        )
         chk.true(f"step {step} site {index} ({what}): bit-equal (differ: {differ})", not differ)
-        chk.true(f"step {step}: y is finite and not zero", bool(torch.isfinite(b[0]).all()) and float(b[0].abs().max()) > 0)
+        chk.true(
+            f"step {step}: y is finite and not zero", bool(torch.isfinite(b[0]).all()) and float(b[0].abs().max()) > 0
+        )
         for t in (y_plain, y_chain):
             ttnn.deallocate(t)
     if not MOCK:

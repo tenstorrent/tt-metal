@@ -511,7 +511,11 @@ class PrefillBridge:
             tp_axis=1,
             sparse_kv_cache_format=MlaKvCacheFormat(self.kv_format),
             **({"use_trace": True} if self.use_trace else {}),
-            **({} if self.overlap_dispatch is None else {"overlap_shared_expert_with_dispatch": bool(self.overlap_dispatch)}),
+            **(
+                {}
+                if self.overlap_dispatch is None
+                else {"overlap_shared_expert_with_dispatch": bool(self.overlap_dispatch)}
+            ),
         )
         restore = None
         if self.expert_dtype is not None:
@@ -529,7 +533,9 @@ class PrefillBridge:
         try:
             if self.memo is not None:
                 with self.memo.active():
-                    self.runtime = adapter.build_runtime(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+                    self.runtime = adapter.build_runtime(
+                        mesh_device=self.mesh_device, hf_config=hf_config, params=params
+                    )
             else:
                 self.runtime = adapter.build_runtime(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
         finally:
@@ -550,10 +556,16 @@ class PrefillBridge:
         try:
             if self.caches_from is not None:
                 other = self.caches_from
-                assert (other.num_users, other.max_seq_len, other.kv_format) == (self.num_users, self.max_seq_len, self.kv_format)
+                assert (other.num_users, other.max_seq_len, other.kv_format) == (
+                    self.num_users,
+                    self.max_seq_len,
+                    self.kv_format,
+                )
                 self.kv_caches = other.kv_caches
             else:
-                self.kv_caches = adapter.allocate_kv_cache(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+                self.kv_caches = adapter.allocate_kv_cache(
+                    mesh_device=self.mesh_device, hf_config=hf_config, params=params
+                )
         finally:
             adapter.__dict__.pop("kv_stripe", None)
         self.runtime.compile(self.kv_caches)
@@ -567,7 +579,10 @@ class PrefillBridge:
         layout = BlockCyclicLayout()
         assert (self.stripe.num_chips, self.stripe.block) == (layout.num_chips, layout.block), self.stripe
         slots = int(self.kv_caches.kvpe.storage.shape[0]), int(self.kv_caches.index.shape[0])
-        assert slots == (self.num_users * self.cache_layers, self.num_users * len(full_layers(self.cache_indexer_types))), (
+        assert slots == (
+            self.num_users * self.cache_layers,
+            self.num_users * len(full_layers(self.cache_indexer_types)),
+        ), (
             f"the stack's caches have {slots} slots (KVPE, index) for {self.num_users} users of {self.cache_layers} "
             f"layer slots and {len(full_layers(self.cache_indexer_types))} full-indexer slots"
         )

@@ -6,8 +6,6 @@ streaming and not, usage, max_tokens / max_completion_tokens, stop strings and i
 refusals (logprobs, n, echo, too long, bad template arguments), concurrent requests on few rows, a client that
 goes away, a model that fails. CPU only."""
 
-import hashlib
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -326,7 +324,7 @@ def test_client_that_goes_away_frees_its_row():
             for _ in range(20):
                 next(lines)
         # a request that is not streamed, dropped by a client timeout
-        with pytest.raises(Exception):
+        with pytest.raises(Exception):  # allow-pytest.raises: host-side check
             s.client.post("/v1/completions", json={"prompt": "never ends either", "max_tokens": 50000}, timeout=0.3)
         deadline = time.time() + 20
         while time.time() < deadline:

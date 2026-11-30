@@ -47,7 +47,13 @@ from loguru import logger
 
 from models.experimental.hy4_preview.fused.ihc_site.op import golden_post, golden_pre
 from models.experimental.hy4_preview.fused.layer_mlp.tests.test_mlp_layer import DenseWeights
-from models.experimental.hy4_preview.fused.model.tests.test_chain import LAYERS, PROMPT, head_reference, host_logits, site
+from models.experimental.hy4_preview.fused.model.tests.test_chain import (
+    LAYERS,
+    PROMPT,
+    head_reference,
+    host_logits,
+    site,
+)
 from models.experimental.hy4_preview.fused.model.tests.test_control_rows import (
     E,
     Experts,
@@ -223,7 +229,9 @@ def test_wire():
         (gamma_attn,) = hy4_tensors([f"model.layers.{layer}.input_layernorm.weight"])
         s_attn, s_mlp = site(layer, "hc_attn_layer"), site(layer, "hc_mlp_layer")
         w = DenseWeights(0) if layer == 0 else Experts(layer)
-        stage, one = {}, {k: [] for k in ("ctx_ref", "ctx_bf16", "out_bf16", *[f"{p}_{o}" for o in others for p in ("ctx", "out")])}
+        stage, one = {}, {
+            k: [] for k in ("ctx_ref", "ctx_bf16", "out_bf16", *[f"{p}_{o}" for o in others for p in ("ctx", "out")])
+        }
         with torch.no_grad():
             for name in VARIANTS:
                 y, _, post, _ = golden_pre(cfg, *s_attn, streams[name])
@@ -253,7 +261,14 @@ def test_wire():
                 y2, _, post2, _ = golden_pre(cfg, *s_mlp, mid)
                 x2 = rms_norm(y2, w.gamma.float(), cfg.norm_eps)
                 ids_, weights = (None, None) if layer == 0 else ML.route_golden(x2, w.router_w, w.router_b)[1:]
-                stage[name] = {"attn_out": f_attn, "mid": mid, "post2": post2, "mlp_in": x2, "ids": ids_, "weights": weights}
+                stage[name] = {
+                    "attn_out": f_attn,
+                    "mid": mid,
+                    "post2": post2,
+                    "mlp_in": x2,
+                    "ids": ids_,
+                    "weights": weights,
+                }
             if layer:
                 need = set()
                 for name in VARIANTS:
@@ -267,13 +282,17 @@ def test_wire():
                 if layer == 0:
                     f_mlp, _ = w.ffn(st_["mlp_in"], rounded=plain_format("bfp4") != "x")
                 else:
-                    f_mlp = w.moe(st_["mlp_in"], st_["ids"], st_["weights"], routed_format("bfp4", layer), plain_format("bfp4"))
+                    f_mlp = w.moe(
+                        st_["mlp_in"], st_["ids"], st_["weights"], routed_format("bfp4", layer), plain_format("bfp4")
+                    )
                 st_["mlp_out"] = f_mlp
                 streams[name] = golden_post(cfg, st_["mid"], f_mlp, st_["post2"])
         del w
         if one["ctx_bf16"]:
             cat = {k: torch.cat([t.reshape(1, -1) for t in v]) for k, v in one.items() if v}
-            gain_of = lambda a: float((a.double() * cat["ctx_ref"].double()).sum() / cat["ctx_ref"].double().pow(2).sum())
+            gain_of = lambda a: float(
+                (a.double() * cat["ctx_ref"].double()).sum() / cat["ctx_ref"].double().pow(2).sum()
+            )
             line = (
                 "ctx GAIN against the reference attention (least squares, ctx = gain x reference): "
                 + ", ".join(f"{o} {gain_of(cat[f'ctx_{o}']):.5f}" for o in ["bf16", *others])
@@ -301,7 +320,9 @@ def test_wire():
             + (
                 "; streams_out against bf16: "
                 + ", ".join(
-                    f"{o} {pcc(streams['bf16'][N - 1 :], streams[o][N - 1 :]):.6f}" for o in VARIANTS if o not in ("bf16", "ref")
+                    f"{o} {pcc(streams['bf16'][N - 1 :], streams[o][N - 1 :]):.6f}"
+                    for o in VARIANTS
+                    if o not in ("bf16", "ref")
                 )
                 if "bf16" in streams
                 else ""

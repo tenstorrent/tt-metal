@@ -8,9 +8,7 @@ crosscheck_inspect.sh to hold run_gpqa.py against the harness the team runs."""
 import os
 import sys
 
-sys.path.insert(
-    0, os.environ.get("GPQA_TEAM_TASK_DIR", "/mnt/data/zni/mm/tt-inference-server/llm_module/openbench_tasks")
-)
+sys.path.insert(0, os.environ.get("GPQA_TEAM_TASK_DIR", "/path/to/tt-inference-server/llm_module/openbench_tasks"))
 from gpqa_shuffled import record_to_mcq_sample  # noqa: E402
 from inspect_ai import Epochs, task  # noqa: E402
 from inspect_ai.model import GenerateConfig  # noqa: E402

@@ -3,7 +3,7 @@
 State: 2026-11-20 UTC. Everything here is CPU only: the engine behind the loop is EMULATED (it sleeps for the
 measured cost of each device operation, `config.ServeConfig`), the client is the real AgentX client (`aiperf`, the
 MiMo kit's install, read only). (M) measured here, (S) simulated (`sim_policy.py` on `agentx_model/sim.py`),
-(E) estimate. Run directories are under `/mnt/data/zni/hy4/serve_runs/` (`<run>/agentx` = the client's artifacts,
+(E) estimate. Run directories are under `generated/hy4_preview/serve_runs/` (`<run>/agentx` = the client's artifacts,
 `<run>/server` = configuration, per-request log, 10 s snapshots of the scheduler).
 
 The token CONTENT of an emulated run is meaningless (filler text). What an emulated run measures is the loop: the
@@ -381,8 +381,8 @@ between passes, 6.2 s of late passes under machine load. Prompt tokens are Hy4's
 
 ## 7. What did not behave as documented
 
-- The interpreter named in the brief, `/mnt/data/zni/hy4/kernel/tt-metal/python_env/bin/python`, does not exist;
-  the kernel tree is run with `/mnt/data/zni/hy4/tt-metal/python_env` (`tools/run_in_ktree.sh`), which is what
+- The interpreter named in the brief, `generated/hy4_preview/tt-metal/python_env/bin/python`, does not exist;
+  the kernel tree is run with `python_env` (`tools/run_in_ktree.sh`), which is what
   this piece uses (it has aiohttp, tokenizers, jinja2, orjson: no venv was made, nothing installed).
 - The client refuses a tokenizer PATH when `HF_HUB_OFFLINE=1` (`aiperf/common/tokenizer.py:
   _from_pretrained_local` calls `snapshot_download` on the name: "Repo id must be in the form ..."). The MiMo
@@ -1091,7 +1091,7 @@ Which combinations still reach 50 (cells within 5 % of 50 are not safe: the simu
      (goal50/draft/REQUESTS.md B4a), which needs the start as a page written when a row is bound.
   2. With shared experts every MoE layer of the Stack is compiled for the shared order; `_load_mtp` asserts the
      present order. The MTP layer's experts in the shared order: `goal50/engine/r5/prepare_mtp_shared.py` (fused/moe
-     prepare.py format 2), `/mnt/data/zni/hy4/kernel/weights/moe_mtp_shared` (HY4_MTP_SHARED_STREAMS).
+     prepare.py format 2), `generated/hy4_preview/weights/moe_mtp_shared` (HY4_MTP_SHARED_STREAMS).
 - The restore after a prefill pass: the block input's parameter pages are host-written L1 and are in the registry
   before the restore is made (11 stored tensors, 39 zeroed ranges at 6 and at 78 layers); nothing of the draft form
   is host-written L1 per pass (feed=True); the fill's and the steps' tables are DRAM inside the range.

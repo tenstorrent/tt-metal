@@ -22,7 +22,7 @@ The protocol (what makes a number comparable with the team's):
             letter equals the target; no answer found = incorrect
   metric    accuracy = mean over questions of the mean over epochs; the team runs 10 epochs
 The prompt text and the answer extraction are openbench's own objects, imported, not copied: run this with the
-eval environment's interpreter (/mnt/data/zni/mm/evalenv/bin/python; run_gpqa.sh does). When the team's task file is
+eval environment's interpreter (/path/to/evalenv/bin/python; run_gpqa.sh does). When the team's task file is
 on the host, every sample built here is checked against the one its record_to_mcq_sample builds.
 
 The data is read from --data (jsonl / json / csv / parquet with the dataset's columns) or from the Hugging Face
@@ -62,8 +62,8 @@ from pathlib import Path
 DATASET = "nmayorga7/gpqa_diamond"
 COLUMNS = ("Question", "Correct Answer", "Incorrect Answer 1", "Incorrect Answer 2", "Incorrect Answer 3")
 TEAM_TASK_FILES = (
-    "/mnt/data/zni/mm/tt-inference-server/llm_module/openbench_tasks/gpqa_shuffled.py",
-    "/mnt/data/zni/mm/metal-trim/models/experimental/mimo_v2_6_flash/tests/evals/openbench_tasks/gpqa_shuffled.py",
+    "/path/to/tt-inference-server/llm_module/openbench_tasks/gpqa_shuffled.py",
+    "/path/to/tt-metal/models/experimental/mimo_v2_6_flash/tests/evals/openbench_tasks/gpqa_shuffled.py",
 )
 MISSING = f"""The GPQA-Diamond questions are not on this host.
 
@@ -89,7 +89,7 @@ def openbench_objects():
     except ImportError as e:
         sys.exit(
             f"openbench is not importable here ({e}): run with the eval environment, "
-            "e.g. /mnt/data/zni/mm/evalenv/bin/python (run_gpqa.sh)"
+            "e.g. /path/to/evalenv/bin/python (run_gpqa.sh)"
         )
     return MULTIPLE_CHOICE_PROMPT_TEMPLATE, SIMPLE_EVALS_SYSTEM_MESSAGE, extract_mcq_answer
 

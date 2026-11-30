@@ -20,7 +20,6 @@ HY4_COLLECTIVE_LINK=1 (tests/test_collective.py -k "test_collective and pair and
 import os
 
 import pytest
-import torch
 from loguru import logger
 
 import ttnn
@@ -91,4 +90,6 @@ def test_two_planes(mesh_device, pair):
             ttnn.deallocate(collective.output)
             site.release()
     if out:
-        logger.info(f"HY4_LINK {pair} SUMMARY, us a call (8 a trace): " + "; ".join(f"{k} {v[8]:.1f}" for k, v in out.items()))
+        logger.info(
+            f"HY4_LINK {pair} SUMMARY, us a call (8 a trace): " + "; ".join(f"{k} {v[8]:.1f}" for k, v in out.items())
+        )

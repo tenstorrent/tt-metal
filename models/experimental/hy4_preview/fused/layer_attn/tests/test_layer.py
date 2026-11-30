@@ -630,7 +630,9 @@ def test_slow_chip(mesh_device):
             )
     finally:
         ttnn.release_trace(mesh_device, trace_id)
-    logger.info(f"HY4_MK8A slow chip: over {replays} replays the last chip was: {sorted(last.items(), key=lambda kv: -kv[1])}")
+    logger.info(
+        f"HY4_MK8A slow chip: over {replays} replays the last chip was: {sorted(last.items(), key=lambda kv: -kv[1])}"
+    )
     for k, name in enumerate(names):
         grid = [[sums[(r, c)][k] / replays for c in range(a.topo.mesh_shape[1])] for r in range(a.topo.mesh_shape[0])]
         logger.info(

@@ -21,12 +21,11 @@ import torch
 from loguru import logger
 
 from models.experimental.hy4_preview.fused.mtp import block_input as BI
-from models.experimental.hy4_preview.fused.mtp import weights as W
 
 CHIPS = [int(v) for v in os.environ.get("HY4_BI_CHIPS", "0,13,31").split(",")]
 FMT = os.environ.get("HY4_BI_FMT", "bfp8")
-REF = os.environ.get("HY4_MTP_REF", "/mnt/data/zni/hy4/kernel/goal50/draft/ref")
-REC = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
+REF = os.environ.get("HY4_MTP_REF", "generated/hy4_preview/draft/ref")
+REC = os.environ.get("HY4_MTP_REC", "generated/hy4_preview/mtp/rec")
 
 
 @pytest.fixture(scope="module")
@@ -59,14 +58,14 @@ def test_host_form(parts):
     with torch.no_grad():
         want = layer.project(hidden, emb, torch.arange(1, 9))
     exact = parts.table_rows(emb) + parts.scale(hidden)[:, None] * (hidden @ parts.Hf.t())
-    by_chip = sum(
-        hidden[:, c * BI.COLUMNS : (c + 1) * BI.COLUMNS] @ parts.hidden_weights(c) for c in range(BI.CHIPS)
-    )
+    by_chip = sum(hidden[:, c * BI.COLUMNS : (c + 1) * BI.COLUMNS] @ parts.hidden_weights(c) for c in range(BI.CHIPS))
     assert torch.allclose(by_chip, hidden @ parts.Hf.t(), rtol=1e-4, atol=1e-4)
     assert torch.allclose(exact, want, rtol=1e-4, atol=1e-5), float((exact - want).abs().max())
     dev = parts.host_x(hidden, emb)
     err = float((dev - want).pow(2).mean().sqrt() / want.pow(2).mean().sqrt())
-    logger.info(f"HY4_G50D block input, host: the table form is project() (max difference {float((exact - want).abs().max()):.2e}); with BF16 parts relative rms {err:.2e}")
+    logger.info(
+        f"HY4_G50D block input, host: the table form is project() (max difference {float((exact - want).abs().max()):.2e}); with BF16 parts relative rms {err:.2e}"
+    )
     assert err < 5e-3
 
 
@@ -98,7 +97,9 @@ def test_hidden_chip(device, parts, chip):
     rounded = scale[:, None] * (mine @ stored)
     a = check(f"{label} vs exact arithmetic on the stored weights", rounded, out, prefix="HY4_G50D")
     b = check(f"{label} vs the fp32 share", exact, out, 0.999, prefix="HY4_G50D")
-    logger.info(f"HY4_G50D {label}: (pcc, relative rms, gain) against the stored weights {a}, against fp32 {b}; {len(op.units)} units")
+    logger.info(
+        f"HY4_G50D {label}: (pcc, relative rms, gain) against the stored weights {a}, against fp32 {b}; {len(op.units)} units"
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -108,9 +109,12 @@ from models.experimental.hy4_preview.fused.model.decode_model import ring_worker
 from models.experimental.hy4_preview.tt import prefill_bridge as _pb  # noqa: E402
 
 galaxy = pytest.mark.parametrize(
-    "device_params, mesh_device", [(dict(_pb.device_params(), trace_region_size=64 << 20, worker_l1_size=_ring(draft=True)), (8, 4))], indirect=True, ids=["8x4"]
+    "device_params, mesh_device",
+    [(dict(_pb.device_params(), trace_region_size=64 << 20, worker_l1_size=_ring(draft=True)), (8, 4))],
+    indirect=True,
+    ids=["8x4"],
 )
-WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 
 
 @galaxy

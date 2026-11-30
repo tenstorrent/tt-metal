@@ -37,7 +37,7 @@ from models.experimental.hy4_preview.tests.common import pcc
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MESH = (8, 4)
-REF = os.environ.get("HY4_MTP_REF", "/mnt/data/zni/hy4/kernel/goal50/draft/ref")
+REF = os.environ.get("HY4_MTP_REF", "generated/hy4_preview/draft/ref")
 # the rows' x from the files of ANOTHER directory (host_reference.py --formats device-table: the block input in the
 # table form), everything else still against REF's fp32 files
 X_DIR = os.environ.get("HY4_MTP_X")
@@ -200,7 +200,9 @@ def run_chain(model, refs, names, block_input, lengths, label):
             f"0 / 1 / 2 / 3 accepted: device {[int((a_dev == j).sum()) for j in range(DEPTH + 1)]}, reference "
             f"{[int((a_ref == j).sum()) for j in range(DEPTH + 1)]}"
         )
-    logger.info(f"HY4_G50D {label} CHAIN: {passes} passes in {time.perf_counter() - t0:.0f} s on the host; status at rest")
+    logger.info(
+        f"HY4_G50D {label} CHAIN: {passes} passes in {time.perf_counter() - t0:.0f} s on the host; status at rest"
+    )
     return out
 
 

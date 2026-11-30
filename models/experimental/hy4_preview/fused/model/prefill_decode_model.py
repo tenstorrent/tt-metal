@@ -107,7 +107,7 @@ DRAFT_MB = 1700
 # chip each in place of 1,417; fused/model DecodeModel(shard_tables=True)): what the decode range then needs less,
 # MiB a chip, a table
 TABLE_SHARD_MB = 1370
-MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 
 
 def trace_region(mesh_device) -> str:
@@ -115,7 +115,9 @@ def trace_region(mesh_device) -> str:
     fit ends in a fatal error at its end)."""
     try:
         v = ttnn.get_memory_view(mesh_device, ttnn.BufferType.TRACE)
-        return f"{v.total_bytes_allocated_per_bank * v.num_banks >> 20} of {v.total_bytes_per_bank * v.num_banks >> 20} MB"
+        return (
+            f"{v.total_bytes_allocated_per_bank * v.num_banks >> 20} of {v.total_bytes_per_bank * v.num_banks >> 20} MB"
+        )
     except Exception as error:  # (a measurement: never the reason a build fails)
         return f"not known ({error})"
 
@@ -197,14 +199,18 @@ class PrefillDecodeModel:
         t0 = time.perf_counter()
         if prefill_grid is not None:  # (the class default: the stripe period)
             grid = int(prefill_grid)
-            assert grid >= 32 and grid % 32 == 0 and pb.CHUNK % grid == 0, f"prefill_grid {grid}: a divisor of 4,096 on the 32-row tile"
+            assert (
+                grid >= 32 and grid % 32 == 0 and pb.CHUNK % grid == 0
+            ), f"prefill_grid {grid}: a divisor of 4,096 on the 32-row tile"
             self.prefill_grid = grid
         self.mesh, self.layers = mesh_device, int(layers)
         self.bridge = self.reserve = self.pf = self.restore = self.restore_trace = self.dm = None
         self.passes, self.prefill_s, self.restore_s = 0, 0.0, 0.0
         self.pooled = pool_frames is not None
         self.draft_steps = None if draft_steps is None else int(draft_steps)
-        assert self.draft_steps is None or (self.pooled and 0 <= self.draft_steps <= 2), "the draft form: the pool, 0 .. 2 steps"
+        assert self.draft_steps is None or (
+            self.pooled and 0 <= self.draft_steps <= 2
+        ), "the draft form: the pool, 0 .. 2 steps"
         if prompt_entries is None:
             prompt_entries = os.environ.get("HY4_PROMPT_ENTRIES", "0") == "1" and self.draft_steps is not None
         self.prompt_entries = bool(prompt_entries)
@@ -226,7 +232,9 @@ class PrefillDecodeModel:
             own = self.layers - 1 - len(self.shared_layers)  # (MoE layers whose streams the decode side holds itself)
             reserve = int(base + own * a_layer + RESERVE_HEADROOM_MB) << 20
         else:
-            reserve = int(float(reserve_gb if reserve_gb is not None else RESERVE_GB.get(self.layers, 16.5)) * (1 << 30))
+            reserve = int(
+                float(reserve_gb if reserve_gb is not None else RESERVE_GB.get(self.layers, 16.5)) * (1 << 30)
+            )
             if reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
                 reserve -= len(self.shared_layers) * SHARED_MB << 20
         self.shard_tables = bool(shard_tables)
@@ -435,9 +443,7 @@ class PrefillDecodeModel:
         stack's design: they are copied into the trace's persistent inputs before the replay)."""
         now = RS.buffers(self.mesh, "DRAM")
         new = [(a, size) for (name, a), size in now.items() if (name, a) not in self._at_capture]
-        return sorted(
-            (a, size) for a, size in new if any(a < hi and lo < a + size for lo, hi in self._capture_free)
-        )
+        return sorted((a, size) for a, size in new if any(a < hi and lo < a + size for lo, hi in self._capture_free))
 
     def _log_capture_books(self) -> None:
         """At the build's end: per capture of the decode side, what was allocated after it against the DRAM it used
@@ -499,7 +505,8 @@ class PrefillDecodeModel:
                 ""
                 if decode is None
                 else f"; decode captures ({decode['captures']}): {decode['buffers']} later buffers where a capture's "
-                f"temporaries were" + (f": {decode['mb']} MB a chip, first {decode['first']}" if decode["buffers"] else "")
+                f"temporaries were"
+                + (f": {decode['mb']} MB a chip, first {decode['first']}" if decode["buffers"] else "")
             )
             + f"; {self.passes} prefill passes since the build; the host's books in {out['took_ms']} ms"
         )
@@ -533,9 +540,9 @@ class PrefillDecodeModel:
         if self.draft_steps is not None:  # (the pool's frames: one more layer slot, the MTP layer's cache; a copy
             # between the workbench and the pool moves the stack's 78 and leaves that slot as it is)
             lat = kv_frames.Kind("latent", lat.layers + 1, lat.width, lat.shard_bytes, lat.row_stride)
-        assert all((st.slots, st.cap) == (1, frames) for _, st in self.bench), (
-            f"the workbench is one user slot of {frames} frames: {[tuple(t.shape) for t in bench]}"
-        )
+        assert all(
+            (st.slots, st.cap) == (1, frames) for _, st in self.bench
+        ), f"the workbench is one user slot of {frames} frames: {[tuple(t.shape) for t in bench]}"
         self.bench_frames = frames
         keys = kv_frames.Store(idx, ROWS, frames)  # (8 slots of max_positions: Stack.set_indexer's shape)
         if pool_frames == "auto":
@@ -550,9 +557,9 @@ class PrefillDecodeModel:
                 f"for a pool beside a pass's {need_mb} MB and the key store's {keys.bytes_per_chip() >> 20} MB"
             )
         pool_frames = int(pool_frames)
-        assert 0 < pool_frames <= keys.frames, (
-            f"{pool_frames} pool frames: the key store has 8 x {frames} = {keys.frames} (8 slots of the longest conversation)"
-        )
+        assert (
+            0 < pool_frames <= keys.frames
+        ), f"{pool_frames} pool frames: the key store has 8 x {frames} = {keys.frames} (8 slots of the longest conversation)"
         latent = kv_frames.Store(lat, pool_frames, 1)  # (frame-major: a frame a slot)
         self.pool = [
             (kv_device.allocate(mesh, latent.geometry, latent.slots), latent),

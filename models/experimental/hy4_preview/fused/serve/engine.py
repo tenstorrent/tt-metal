@@ -101,7 +101,9 @@ class EmulatedEngine:
         self.cfg = cfg
         self.rows, self.chunk = cfg.rows, cfg.chunk
         self.grid = cfg.grid or cfg.chunk  # a prefill pass starts at a multiple of it (set_grid changes it)
-        assert cfg.rows in (8, 16) or not cfg.pass_rows, "the measured pass model is for the 8-row and the 16-row program"
+        assert (
+            cfg.rows in (8, 16) or not cfg.pass_rows
+        ), "the measured pass model is for the 8-row and the 16-row program"
         self.filler = list(filler_ids)
         self.eos_id = eos_id
         self._cursor = [7919 * r % len(self.filler) for r in range(max(cfg.rows, 16))]

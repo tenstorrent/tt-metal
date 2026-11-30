@@ -5,7 +5,7 @@
 incremental), the prefix search, detokenising. CPU only, one thread.
 
 Input: request bodies captured from the AgentX client (``server.py --dump-bodies DIR``, or the capture of
-2026-11-20 in /mnt/data/zni/hy4/serve_runs/capture1/bodies), in arrival order. Every body is put through the
+2026-11-20 in generated/hy4_preview/serve_runs/capture1/bodies), in arrival order. Every body is put through the
 incremental encoder in that order (as the server does); the requests nearest to the target sizes that CONTINUE a
 conversation are then measured again in detail, each with the conversation's previous prompt as the stored one.
 
@@ -28,7 +28,7 @@ from models.experimental.hy4_preview.fused.kv_store.manager import PrefixIndex
 from models.experimental.hy4_preview.fused.serve.prompt import PromptEncoder
 from models.experimental.hy4_preview.fused.serve.scheduler import ChainIndex, block_chain, common_prefix
 
-MODEL = "/mnt/data/zni/models/Hy4-preview"
+MODEL = "/path/to/Hy4-preview"
 
 
 def best(fn, n=3):
@@ -65,7 +65,7 @@ def other_thread_share(fn) -> float:
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bodies", default="/mnt/data/zni/hy4/serve_runs/capture1/bodies")
+    ap.add_argument("--bodies", default="generated/hy4_preview/serve_runs/capture1/bodies")
     ap.add_argument("--targets", type=int, nargs="+", default=[37000, 94000, 225000, 756000])
     ap.add_argument("--out")
     args = ap.parse_args(argv)
@@ -95,7 +95,9 @@ def main(argv=None):
           f"encoder {enc.stats}")  # fmt: skip
     rows = []
     for target in args.targets:
-        i = min((k for k, s in enumerate(seen) if s[3] is not None and s[2] > 0), key=lambda k: abs(seen[k][1] - target))
+        i = min(
+            (k for k, s in enumerate(seen) if s[3] is not None and s[2] > 0), key=lambda k: abs(seen[k][1] - target)
+        )
         f, n_tok, _, prev, _ = seen[i]
         raw, raw_prev = f.read_bytes(), seen[prev][0].read_bytes()
         r = {"target": target, "file": f.name, "bytes": len(raw)}
@@ -105,7 +107,9 @@ def main(argv=None):
         r["encode_whole_s"], ids = best(lambda: whole.encode_whole(text), 2)
         r["tokens"] = len(ids)
         r["encode_whole_gil_held_s"], _ = best(lambda: whole.tokenizer.encode(text, add_special_tokens=False).ids, 1)
-        r["other_thread_share_encode"] = other_thread_share(lambda: whole.tokenizer.encode(text, add_special_tokens=False))
+        r["other_thread_share_encode"] = other_thread_share(
+            lambda: whole.tokenizer.encode(text, add_special_tokens=False)
+        )
         r["other_thread_share_batch_fast"] = other_thread_share(lambda: whole.encode_whole(text))
         # incremental: the conversation's previous prompt is the stored one
         prev_text = whole.render(orjson.loads(raw_prev))
@@ -147,7 +151,13 @@ def main(argv=None):
         base = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0, "model": "tencent/Hy4-preview"}
         t0 = time.perf_counter()
         for _ in range(4000):
-            b"data: " + orjson.dumps({**base, "choices": [{"index": 0, "delta": {"content": " word"}, "finish_reason": None}]}) + b"\n\n"
+            (
+                b"data: "
+                + orjson.dumps(
+                    {**base, "choices": [{"index": 0, "delta": {"content": " word"}, "finish_reason": None}]}
+                )
+                + b"\n\n"
+            )
         r["sse_chunk_s"] = (time.perf_counter() - t0) / 4000
         rows.append(r)
         print(json.dumps(r), flush=True)
@@ -178,7 +188,16 @@ def main(argv=None):
             cells = [ms(r[key]) for r in rows]
         print(f"| {label} | " + " | ".join(cells) + " |")
     if args.out:
-        Path(args.out).write_text(json.dumps({"bodies": args.bodies, "all": {"n": len(seen), "continuations": len(cont), "encoder": enc.stats}, "rows": rows}, indent=1))
+        Path(args.out).write_text(
+            json.dumps(
+                {
+                    "bodies": args.bodies,
+                    "all": {"n": len(seen), "continuations": len(cont), "encoder": enc.stats},
+                    "rows": rows,
+                },
+                indent=1,
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -12,10 +12,10 @@ Equivalent to the reference Transformer class (models/demos/deepseek_v3/referenc
 but targeting the TT prefill path with SP+TP parallelism.
 """
 
+import os
 from pathlib import Path
 from typing import Callable, Optional
 
-import os
 import torch
 from loguru import logger
 from tracy import signpost

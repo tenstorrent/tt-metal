@@ -7,12 +7,13 @@
 # environment (vLLM 0.31.0 "empty" build) and the plugin checkout's sources, with the plugin's ttnn STUB first on the
 # path (tests/host-stubs: no real ttnn is imported, no device can be opened), offline.
 #   run_plugin_tests.sh [pytest arguments]
-# Env: PLUGIN (default /mnt/data/zni/mm/plugin-dev), PLUGIN_PY (default /mnt/data/zni/mm/tt-metal/python_env/bin/python)
+# Env: PLUGIN (default $HY4_HOST_ROOT/mm/plugin-dev), PLUGIN_PY (default $HY4_HOST_ROOT/mm/tt-metal/python_env/bin/python)
+: "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TREE=$(cd "$HERE/../../../../../.." && pwd)
-PLUGIN=${PLUGIN:-/mnt/data/zni/mm/plugin-dev}
-PY=${PLUGIN_PY:-/mnt/data/zni/mm/tt-metal/python_env/bin/python}
+PLUGIN=${PLUGIN:-$HY4_HOST_ROOT/mm/plugin-dev}
+PY=${PLUGIN_PY:-$HY4_HOST_ROOT/mm/tt-metal/python_env/bin/python}
 [ -d "$PLUGIN/tests/host-stubs/ttnn" ] || { echo "no ttnn stub under $PLUGIN/tests/host-stubs" >&2; exit 2; }
 cd "$TREE"
 exec env -i PATH=/usr/bin:/bin HOME="${TMPDIR:-/tmp}" HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
