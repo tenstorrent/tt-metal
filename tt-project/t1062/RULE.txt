@@ -1,0 +1,30 @@
+t1062 rule for 'the fine noise is absent / weaker / the same' in a recipe arm
+Written 14:58 PST 2026-11-30, before any arm of this task was rendered, opened or scored. Not rewritten; later facts go in RECIPE.txt.
+
+Case: hedgehog slow-camera (case 4, wording s4 of /home/smarton/chat-run/ref/orbit-slow.json), 10 s, 243 frames,
+1344x768, seeds 42 and 43. Model: 10Eros-Max Turbo (v1t.safetensors), 8 forwards, all dense (DDDDDDDD), exact math.
+Every arm starts from the control's start noise (saved with its sha256 under this task).
+Export the rule is read at: lossless (x264 qp 0 from the decoded frames). The /v1 export (x264 ultrafast crf 20, no
+sharpen) is for the playable clips only and never decides an arm.
+
+Measures (the chat agent's tools in /home/smarton/chat-run, unchanged):
+  F / A  bandnoise.py, pixel-size band (1-3 px): flicker / amount, in a fur window and for the whole frame
+  T      finenoise.py tex_ratio, whole frame
+Fur window: 96x96 on the animal's body fur, placed on a still of frame 100 of the clip before that clip is measured,
+then not moved (the rule of task 1059). Arms that share the control's start noise and draw the same scene take the
+control's window; an arm whose frame-100 still shows the animal elsewhere gets its own, placed on the still before its
+numbers are read. Shelf-edge window: the same way, for the sheet only.
+
+The line (task 1059's, with the spec's references: Chili fur F 2.13, our Mystic 8 dense 3.62). An arm is called on the
+fur-window F at the lossless export, each seed:
+  absent  F <= 2.13            (at or below Chili's; noted 'result: ABSENT <arm>' at once if both seeds are)
+  weaker  2.13 < F < 2.875
+  same    F >= 2.875
+Seeds in different classes: the arm takes the worse class, marked 'seeds differ'.
+Beside each call: A, F/A, whole-frame F / A and T, and the control's numbers. A low F with a low A means less fine
+detail, not steadier detail, and is said so. An arm is 'better than control' only if its F is lower on both seeds by
+more than the control's own seed-to-seed spread would explain; otherwise 'no change'.
+Background: the whole-frame F / A and the shelf-edge crop on the sheet; an arm whose background swims on the sheet is
+marked so whatever its fur F.
+The AI look at the look.py sheets is on stills, not playback, and is reported apart. PSNR/PCC against the control are a
+first pass only and call nothing.
