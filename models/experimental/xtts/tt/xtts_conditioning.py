@@ -4,8 +4,6 @@
 import torch
 import ttnn
 
-from ttnn.operations.normalization import dram_group_norm_virtual_columns
-
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.xtts.config import (  # noqa: F401 — re-exported for callers
     ENC_HEAD_DIM,
@@ -69,6 +67,16 @@ def _lin(torch_tensor, device):
 def _vec(torch_tensor, device):
     """Upload a bias/vector tensor to device tiles."""
     return ttnn.from_torch(torch_tensor.to(torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device, dtype=ttnn.bfloat16)
+
+
+def _gn_affine(torch_tensor, device):
+    """Upload a group-norm gamma/beta as a (1, 1, 1, C) row-major tensor."""
+    return ttnn.from_torch(
+        torch_tensor.float().reshape(1, 1, 1, -1),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+    )
 
 
 def _perm_qkv_out(t):
@@ -164,17 +172,14 @@ class TtXttsConditioning(LightweightModule):
         self._grid = device.compute_with_storage_grid_size()
         self._pc_cache = {}
         self._perc_qkv_pc = {}
-        self._gn_masks = {}
 
         self.blocks = []
         i = 0
         while (e + f"attn.{i}.qkv.weight") in state_dict:
             self.blocks.append(
                 {
-                    "gn_host": (
-                        state_dict[e + f"attn.{i}.norm.weight"].float(),
-                        state_dict[e + f"attn.{i}.norm.bias"].float(),
-                    ),
+                    "gn_w": _gn_affine(state_dict[e + f"attn.{i}.norm.weight"], device),
+                    "gn_b": _gn_affine(state_dict[e + f"attn.{i}.norm.bias"], device),
                     "qkv_w": _lin(_perm_qkv_out(state_dict[e + f"attn.{i}.qkv.weight"]), device),
                     "qkv_b": _vec(_perm_qkv_out(state_dict[e + f"attn.{i}.qkv.bias"]), device),
                     "proj_w": _lin(state_dict[e + f"attn.{i}.proj_out.weight"], device),
@@ -209,65 +214,17 @@ class TtXttsConditioning(LightweightModule):
             )
         self.perc_norm_gamma = _vec(state_dict[p + "norm.gamma"], device)
 
-    def _gn_operands(self, s, blk):
-        # Cache DRAM mask/affine: host->device writes are fatal inside a trace capture.
-        """Cache group-norm mask and affine operands for length S."""
-        cached = blk.setdefault("_gn", {}).get(s)
-        if cached is None:
-            grid = ttnn.determine_expected_group_norm_dram_grid_size(
-                device=self.device,
-                num_channels=HIDDEN_SIZE,
-                num_groups=GROUP_NORM_GROUPS,
-                input_nhw=s,
-                num_batches=1,
-            )
-            cols = dram_group_norm_virtual_columns(grid, HIDDEN_SIZE, GROUP_NORM_GROUPS)
-            # A non-tile-aligned S needs the doubled mask (second set with rows >= S % TILE zeroed,
-            # selected on the final row-tile). Build it here: given a single-set mask, group_norm
-            # derives the second set itself with a host build + upload per call, which is fatal
-            # inside a trace capture.
-            rows_in_last_tile = s % TILE
-            mask = self._gn_masks.get((cols, rows_in_last_tile))
-            if mask is None:
-                mask = ttnn.to_device(
-                    ttnn.create_group_norm_input_mask(
-                        HIDDEN_SIZE,
-                        GROUP_NORM_GROUPS,
-                        cols,
-                        ttnn.bfloat16,
-                        rows_in_last_tile=rows_in_last_tile,
-                    ),
-                    self.device,
-                )
-                self._gn_masks[(cols, rows_in_last_tile)] = mask
-            affine = [
-                ttnn.from_torch(
-                    ttnn.create_group_norm_weight_bias_rm(t, HIDDEN_SIZE, cols),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    device=self.device,
-                )
-                for t in blk["gn_host"]
-            ]
-            cached = (grid, mask, *affine)
-            blk["_gn"][s] = cached
-        return cached
-
     def _group_norm(self, x, blk):
         """Apply group norm over the sequence channel axis."""
         s = x.shape[1]
-        grid, mask, gamma, beta = self._gn_operands(s, blk)
         y = ttnn.group_norm(
             ttnn.reshape(x, (1, 1, s, HIDDEN_SIZE)),
             num_groups=GROUP_NORM_GROUPS,
             epsilon=GROUP_NORM_EPS,
-            input_mask=mask,
-            weight=gamma,
-            bias=beta,
+            weight=blk["gn_w"],
+            bias=blk["gn_b"],
             memory_config=L1,
-            core_grid=grid,
             inplace=False,
-            output_layout=ttnn.TILE_LAYOUT,
             compute_kernel_config=STATS_KERNEL_CONFIG,
         )
         ttnn.deallocate(x)
