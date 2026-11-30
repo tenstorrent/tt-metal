@@ -872,7 +872,7 @@ def test_code_first_report_of_unmeasured_changed_code(tmp_path):
     assert report.startswith("## Wormhole stage 2: ❌ 1 not re-measured")
 
 
-def _gate_main(tmp_path, monkeypatch, legs, rows="[]", stage1="none.csv"):
+def _gate_main(tmp_path, monkeypatch, legs, rows="[]", stage1="none.csv", work=""):
     monkeypatch.setattr(placement_check, "POSITIONS", placement_check.POSITIONS)
     leg = tmp_path / "legs" / "1"
     leg.mkdir(parents=True, exist_ok=True)
@@ -897,6 +897,7 @@ def _gate_main(tmp_path, monkeypatch, legs, rows="[]", stage1="none.csv"):
             _CODE_POSITIONS,
             "--legs",
             str(legs),
+            *(["--work", str(tmp_path / work)] if work else []),
         ]
     )
 
@@ -1048,10 +1049,12 @@ def test_a_leg_with_changed_code_measures_it_at_eight_positions(tmp_path, monkey
     assert _outcomes(results) == {"INIT": "changed", "TILE_LOOP": "changed-slower"}
     assert [len(r["deltas"]) for r in results] == [8, 8]
     assert "at 8 positions" in (tmp_path / "stage2.md").read_text()
+    assert (tmp_path / "stage2.nodes").read_text().split() == [_NODE]
 
 
 def test_a_leg_with_the_same_code_measures_nothing(tmp_path, monkeypatch):
     assert _leg(tmp_path, monkeypatch, "code-a", "code-a", []) == ([], [])
+    assert (tmp_path / "stage2.nodes").read_text() == ""
 
 
 def test_a_leg_with_no_baseline_fingerprints_measures_every_test(tmp_path, monkeypatch):
@@ -1063,3 +1066,99 @@ def test_a_leg_with_no_baseline_fingerprints_measures_every_test(tmp_path, monke
 
 def test_a_leg_that_compared_nothing_measures_nothing(tmp_path, monkeypatch):
     assert _leg(tmp_path, monkeypatch, "code-a", "code-b", [], points=False) == ([], [])
+
+
+def _counts(path, **counts):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "tile_cnt": 4,
+            "dest_acc": False,
+            "window_run_type": "L1_TO_L1",
+            "window_thread": list(counts),
+            "window_hash": list(counts.values()),
+            "nodeid": _NODE,
+        }
+    ).to_csv(path, index=False)
+    return str(path)
+
+
+def _work(tmp_path, head, base=None):
+    base = base or {"rv/TILE_LOOP/pack": 1000, "tensix/TILE_LOOP/pack": 100}
+    main(
+        [
+            "work",
+            "--baseline",
+            _counts(tmp_path / "b" / "x.windowhash", pack="aaa", **base),
+            "--current",
+            _counts(tmp_path / "h" / "x.windowhash", pack="bbb", **head),
+            "--out",
+            str(tmp_path / "work.json"),
+        ]
+    )
+    return json.loads((tmp_path / "work.json").read_text())
+
+
+@pytest.mark.parametrize(
+    "head, more",
+    [
+        ({"rv/TILE_LOOP/pack": 1000, "tensix/TILE_LOOP/pack": 100}, False),
+        ({"rv/TILE_LOOP/pack": 1010, "tensix/TILE_LOOP/pack": 100}, False),
+        ({"rv/TILE_LOOP/pack": 900, "tensix/TILE_LOOP/pack": 100}, False),
+        ({"rv/TILE_LOOP/pack": 1011, "tensix/TILE_LOOP/pack": 100}, True),
+        ({"rv/TILE_LOOP/pack": 900, "tensix/TILE_LOOP/pack": 102}, True),
+    ],
+)
+def test_more_work_is_a_count_that_rose_on_a_thread(tmp_path, head, more):
+    (row,) = _work(tmp_path, head)
+
+    assert (row["module"], row["marker"], row["more"]) == ("perf_x", "TILE_LOOP", more)
+
+
+def test_a_count_from_zero_is_more_work(tmp_path):
+    (row,) = _work(tmp_path, {"rv/INIT/pack": 1}, {"rv/INIT/pack": 0})
+
+    assert row["more"]
+
+
+def test_a_marker_counted_on_one_side_gets_no_row(tmp_path):
+    assert _work(tmp_path, {"rv/INIT/pack": 1}) == []
+
+
+@pytest.mark.parametrize(
+    "outcome, more, expected, code",
+    [
+        ("changed-slower", False, "same-work", 0),
+        ("changed", False, "same-work", 0),
+        ("changed-slower", True, "changed-slower", 1),
+        ("changed", True, "changed-ok", 0),
+        ("changed", None, "changed", 1),
+        ("unmeasured", False, "unmeasured", 1),
+    ],
+)
+def test_the_simulator_clears_changed_code_that_does_no_more_work(
+    tmp_path, monkeypatch, outcome, more, expected, code
+):
+    row = dict(
+        _candidates(tmp_path)[0],
+        deltas=[0.0] * 8,
+        threads=["pack"],
+        slower=0,
+        outcome=outcome,
+        why="",
+    )
+    work = (
+        []
+        if more is None
+        else [dict(row, more=more), dict(row, marker="INIT", more=True)]
+    )
+    (tmp_path / "work.json").write_text(json.dumps(work))
+
+    assert (
+        _gate_main(
+            tmp_path, monkeypatch, legs=1, rows=json.dumps([row]), work="work.json"
+        )
+        == code
+    )
+    report = (tmp_path / "r.md").read_text()
+    assert dict((k, t) for k, t, _, _ in placement_check._SECTIONS)[expected] in report

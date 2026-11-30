@@ -357,6 +357,15 @@ jobs:
           name: llk-perf-stage2-baseline${{ inputs.artifact-suffix }}
           path: stage2-baseline/
 
+  # Merge gate, Wormhole: ttsim has no timing, so its instruction counts tell more work from another code placement.
+  llk-perf-work:
+    needs: [build-images, llk-perf-exec]
+    if: ${{ !cancelled() && inputs.stage2-baseline-ref != '' && fromJSON(inputs.stage2-thresholds).wormhole.code_positions != '' }}
+    uses: ./.github/workflows/llk-perf-work-impl.yaml
+    with:
+      docker-image: ${{ needs.build-images.outputs.llk-ci-tag }}
+      base-ref: ${{ inputs.stage2-baseline-ref }}
+
   llk-perf-exec:
     needs: [load-test-matrix, build-images, llk-perf-shadow-compile, stage2-baseline]
     if: >-
