@@ -459,7 +459,7 @@ void bind_sdpa(nb::module_& mod) {
                                    interpretation is selected only by `kv_format`, never inferred from width.
                                    The packed DSA row is [512 FP8 | 4 FP32 scales | 64 BF16 RoPE] = 656 bytes.
                                    Every scale must be a power of two from 2^-23 to 2^7: per_token_cast_to_fp8
-                                   with round_scale_to_power_of_two=True, every 128-column block's max |x| at
+                                   with round_scale_to_power_of_two=True, every 128-column block's max abs value at
                                    most 448 * 2^7 = 57344. The op does not check this; other scales give
                                    incorrect output.
                                    When cache_batch_idx is set, B may exceed 1 and kv may be ND-sharded.
