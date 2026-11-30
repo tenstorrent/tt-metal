@@ -13,8 +13,11 @@ import torch
 from models.experimental.deepseek_v4_flash.tt.quant import dequantize_fp8_block, dequantize_mxfp4
 from models.experimental.deepseek_v4_flash.tt.weight_loader import DeepseekV4WeightLoader, resolve_snapshot_dir
 
+# DEEPSEEK_V41_MODEL_DIR overrides it (e.g. the original deepseek-ai checkpoint, which a host may hold alone).
 DEFAULT_MODEL_DIR = Path(
-    "~/.cache/huggingface/hub/models--mrfakename--DeepSeek-V4.1-Flash-1017-abliterated"
+    os.environ.get(
+        "DEEPSEEK_V41_MODEL_DIR", "~/.cache/huggingface/hub/models--mrfakename--DeepSeek-V4.1-Flash-1017-abliterated"
+    )
 ).expanduser()
 # Converted ttnn weights: the V4-Flash cache root, one subdirectory per checkpoint, as its demos keep it.
 CACHE_DIR = os.path.join(os.environ.get("DEEPSEEK_V4_CACHE_DIR", "../cache"), DEFAULT_MODEL_DIR.name)
