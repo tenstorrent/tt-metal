@@ -250,27 +250,18 @@ FOUR_BIT_INTEGER_RANGE = {
 MX_FORMAT_BLOCK_SIZE = 32
 
 #: E8M0 block-scale encoding, shared by every MX format: an 8-bit exponent with
-#: bias 127 and two reserved codes, 0xFF for a NaN block and 0xFE for a block
-#: that saturated to infinity.
-#:
-#: Use these names only for MX block scales. 127 is also the fp32 exponent bias
-#: and the BFP shared-exponent bias, and -127/128 also appear as a destination
-#: register's exponent floor and ceiling -- four different quantities that
-#: happen to share a number, which is why substituting the literal blindly is
-#: wrong.
+#: bias 127, 0xFF reserved for a NaN block and 0xFE for one that saturated.
+#: Use these names only for MX block scales -- 127 is also the fp32 and BFP
+#: exponent bias, and -127/128 the register's exponent floor and ceiling.
 E8M0_BIAS = 127
 E8M0_NAN_CODE = 0xFF
 E8M0_INF_CODE = 0xFE
 
 
-#: Unbiased exponent limits of the 8-bit-exponent register (TF32 / Float16_b)
-#: that the unpacker lands MX data in. That register has no subnormals, so a
-#: decoded value saturates to +/-Inf at or above the ceiling and flushes to
-#: +/-0 at or below the floor.
-#:
-#: The floor shares its magnitude with :data:`E8M0_BIAS` and is a different
-#: quantity: this is the register's smallest representable exponent, not a
-#: block scale's bias.
+#: Unbiased exponent limits of the 8-bit-exponent register the unpacker lands MX
+#: data in. It has no subnormals, so a decoded value saturates to +/-Inf at or
+#: above the ceiling and flushes to +/-0 at or below the floor. The floor only
+#: shares a magnitude with :data:`E8M0_BIAS`; it is a register limit, not a bias.
 REG_EXP_SATURATE_AT = 128
 REG_EXP_FLUSH_AT = -127
 
@@ -278,37 +269,18 @@ REG_EXP_FLUSH_AT = -127
 def e8m0_scale_factors(scales_e8m0_array):
     """E8M0 scale codes decoded to float32 multipliers, NaN where the code is 0xFF.
 
-    0xFF is the reserved NaN scale rather than an exponent, so it decodes to NaN
-    and that NaN propagates into whatever the caller does with the block.
-    Unpacking takes NaN-ness from the scale and applies it to all 32 datums,
-    overriding whatever the elements decoded to -- so a block scaled 0xFF reads
-    back entirely NaN even where every element decoded to zero.
+    0xFF is the reserved NaN scale, not an exponent, and unpacking applies that
+    NaN to all 32 datums -- so a 0xFF block reads back entirely NaN even where
+    every element decoded to zero.
 
-    **Only an all-NaN block gets 0xFF**, because the packer sets it from
-    ``np.all(np.isnan(block))``. What a *partial* NaN block keeps therefore
-    depends on whether the element format can hold one, and the two answers
-    differ:
+    Only an *all*-NaN block gets 0xFF, so what a partial NaN block keeps depends
+    on the element format: MXFP8 holds a NaN in the element encoding, while MXFP4
+    and MxInt have none and the packer's NaN-to-zero coercion loses it. The
+    hardware drops NaN from the max-exponent tree the same way, so for those
+    formats NaN is recorded at block granularity only.
 
-    * MXFP8 keeps it in the element encoding (0x7E for E5M2, 0x7F for E4M3), so
-      a lone NaN survives as a lone NaN.
-    * MXFP4 and MxInt have nowhere to put it -- fp4 has no NaN nibble and MxInt
-      no NaN at all -- so the packer's NaN-to-zero coercion loses it outright
-      and it reads back as 0.0, not NaN.
-
-    That loss is the format's, not the model's: the RTL excludes NaN from the
-    max-exponent tree the same way (``special_exp_flush``). It does mean NaN is
-    recorded at block granularity only, all-or-nothing, for those formats.
-
-    A harmless code is substituted before exponentiating because ``exp2(128)``
-    overflows float32. Computing it and masking afterwards gives the same
-    numbers but raises a spurious overflow warning, which then has to be
-    suppressed at every call site.
-
-    Args:
-        scales_e8m0_array: (num_blocks,) array of E8M0 scale codes, 0..255
-
-    Returns:
-        (num_blocks,) float32 array of multipliers, NaN at the 0xFF entries
+    A harmless code is substituted before exponentiating: ``exp2(128)`` overflows
+    float32 and would raise a spurious warning at every call site.
     """
     nan_scales = scales_e8m0_array == E8M0_NAN_CODE
     safe_scales = np.where(nan_scales, E8M0_BIAS, scales_e8m0_array).astype(np.float32)

@@ -3,15 +3,10 @@
 
 """Host-side guards for the MX block scale at binade boundaries in ``helpers/pack.py``.
 
-No kernel, no device. The packer derives each block's E8M0 scale from floor(log2(amax)),
-and taking that floor with ``np.floor(np.log2())`` is wrong for the float32 just below a
-power of two: ``log2`` rounds up to the exact integer and the whole block lands one scale
-step too high. Generated stimuli essentially never hit those values, so the device sweep
-would keep passing if the bug came back. These tests hit them on purpose.
-
-Every expected byte is written out here rather than computed by the packer's own helpers:
-the scale from a literal per-format max-exponent table, the payload from a literal
-saturated-element table.
+No kernel, no device. Taking floor(log2(amax)) with ``np.floor(np.log2())`` is wrong for
+the float32 just below a power of two -- ``log2`` rounds up and the block lands one scale
+step high. Generated stimuli essentially never hit those values; these tests do, on
+purpose, with every expected byte written out rather than computed by the packer.
 """
 
 import numpy as np
@@ -176,7 +171,7 @@ def test_a_partial_nan_block_survives_only_where_the_element_can_hold_it(fmt):
     from ``all(isnan(block))`` -- so a block that is NaN in one datum and finite
     elsewhere gets an ordinary exponent and the scale carries nothing. Whether
     the NaN then round-trips is entirely down to the element encoding, and the
-    two families differ. The loss is the format's, not the model's: the RTL
+    two families differ. The loss is the format's, not the model's: the hardware
     excludes NaN from the max-exponent tree the same way.
     """
     unpacker, element_holds_nan = UNPACKERS[fmt]

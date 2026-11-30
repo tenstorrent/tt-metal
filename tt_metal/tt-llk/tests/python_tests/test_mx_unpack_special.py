@@ -8,12 +8,10 @@ No kernel, no device. Two register-level rules the generated stimuli never reach
 - A 0xFF block scale is the reserved NaN scale and NaNs every datum of the block, zeros
   included, for every MX format.
 - The gasket lands every MX-float datum in an 8-bit-exponent register without subnormals:
-  a decoded value saturates to +-Inf at unbiased exponent >= 128 and flushes to a signed
-  zero at <= -127. The exponent is the decoded value's own, so a subnormal element is
-  normalised first rather than summed field by field, which used to put it too high.
+  it saturates to +-Inf at unbiased exponent >= 128 and flushes to a signed zero at
+  <= -127, reading the exponent off the decoded value so a subnormal is normalised first.
 
-Inputs are raw packed bytes and every expected value is written out here, so nothing is
-obtained from the packer.
+Inputs are raw packed bytes and every expected value is written out here.
 """
 
 import math
@@ -157,12 +155,8 @@ def test_the_decoded_value_is_clamped_to_the_register_range(case, negative):
         assert decoded == value
 
 
-# The MxInt decoders land in the same register and take the same range rule,
-# though the gasket spells it out differently: zero when `block_exp == 0` or
-# `i_exp <= num_of_leading_zeros`, where `block_exp = i_exp - leading_zeros`.
-# Together those are `block_exp <= 0`, the `rebiased_to_tf32_exp <= 0` the
-# float formats use. Element 1 is the smallest nonzero datum in each format,
-# so these are the scales where its decoded value crosses the floor.
+# MxInt takes the same register range rule as the MX floats. Element 1 is the
+# smallest nonzero datum, so these are the scales where it crosses the floor.
 MXINT_FLOOR_CASES = [
     (DataFormat.MxInt8, 0x01, 7, 6),
     (DataFormat.MxInt4, 0x1, 3, 2),

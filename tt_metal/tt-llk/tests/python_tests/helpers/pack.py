@@ -411,20 +411,10 @@ def _mx_shared_exponents(blocks, elem_exp_max_unbiased):
 
         E8M0 = floor(log2(amax)) - elem_exp_max_unbiased + 127
 
-    i.e. the *floor* of log2(amax) — never a ceiling. A block whose amax has a
-    significand above the element format's max (1.75 for E5M2/E4M3) therefore
-    saturates its largest datum rather than borrowing another exponent step.
-
-    ``np.frexp`` is used instead of ``floor(log2())`` because it is exact: in
-    float32 ``log2()`` of the largest value below 2^k rounds up to exactly k,
-    which would pick a block scale one step too large.
-
-    Args:
-        blocks: (num_blocks, MX_FORMAT_BLOCK_SIZE) float32 array of raw datums
-        elem_exp_max_unbiased: Element format's unbiased max exponent
-
-    Returns:
-        (num_blocks,) int32 array of E8M0 scale codes
+    The *floor*, never a ceiling: a block whose amax has a significand above the
+    element format's max saturates that datum rather than taking another exponent
+    step. ``np.frexp`` rather than ``floor(log2())`` because float32 ``log2()`` of
+    the largest value below 2^k rounds up to exactly k.
     """
     # amax is taken over finite datums only.
     finite = np.isfinite(blocks)
@@ -786,18 +776,14 @@ def _pack_mxfp4_tiles(tensor, num_faces=4, face_r_dim=16, tile_count=1) -> bytes
 def _quantize_fp4_storage_model(scaled_blocks: np.ndarray) -> np.ndarray:
     """Quantize scaled values to FP4 nibbles.
 
-    Served from :data:`_FP4_NIBBLE_TABLE`, which is filled in by
-    :func:`_quantize_fp4_bitwise` below, so that function stays the definition.
+    Served from :data:`_FP4_NIBBLE_TABLE`; :func:`_quantize_fp4_bitwise` fills it
+    and stays the definition. Every E2M1 rounding boundary has at most two
+    mantissa bits, so sign, exponent, the top three mantissa bits and one sticky
+    bit decide the nibble -- 13 bits of key.
 
-    A nibble is decided by the sign, the exponent and the top three mantissa
-    bits, plus whether any lower mantissa bit is set: every rounding boundary
-    of E2M1 (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5) has at most two mantissa
-    bits, so the lower twenty only ever break a tie. That is 13 bits of key.
-
-    One exception, kept so the table matches the bitwise model on every
-    float32: in [0.25, 0.5) that model shifts the mantissa right by two before
-    it rounds, which drops the two lowest bits, so 0.25 plus one to three ULPs
-    is read as the tie itself and rounds to zero.
+    One deliberate exception: in [0.25, 0.5) the bitwise model drops the two
+    lowest mantissa bits before rounding, so 0.25 plus one to three ULPs reads as
+    the tie and rounds to zero. The table reproduces it.
     """
     bits = np.ascontiguousarray(scaled_blocks, dtype=np.float32).ravel().view(np.uint32)
     sticky = ((bits & 0xFFFFF) != 0) & ((bits & 0x7FFFFFFC) != _FP4_QUARTER_BITS)
@@ -949,21 +935,11 @@ def _mxint_block_scale_and_quantize(
     # Element-level NaN -> 0 (no NaN representation in MxInt).
     blocks = np.where(np.isnan(blocks_raw), 0.0, blocks_raw)
 
-    # Block scale: the same derivation every MX format uses, including the
-    # reserved 0xFF/0xFE blocks.
-    #
-    # elem_exp_max_unbiased is the binade the element format tops out in, and
-    # for MxInt that is 0. An MxInt element is an integer read with an implicit
-    # fixed scale, so its largest magnitude is just under 2 -- 127/64 for
-    # MxInt8, 7/4 for MxInt4, 1 for MxInt2 -- where a float element reaches
-    # 2**2, 2**8 or 2**15. The shared exponent therefore comes out as amax's
-    # own binade, which lands amax in [1, 2): the range the implicit scale is
-    # built to cover. Elements below amax land proportionally lower.
-    #
+    # elem_exp_max_unbiased is 0 for MxInt: an element is an integer on an
+    # implicit fixed scale topping out just under 2, where a float element
+    # reaches 2**2, 2**8 or 2**15, so the shared exponent is amax's own binade.
     # blocks_raw, not blocks: the all-NaN test behind the 0xFF scale has to see
-    # the NaNs that were zeroed above, or an all-NaN block scales as 0x7F and
-    # reads back zeros. The 0xFE test is unaffected either way, since only NaN
-    # was zeroed and an Inf still reaches it.
+    # the NaNs zeroed above, or an all-NaN block scales as 0x7F and reads zero.
     scales_e8m0_array = _mx_shared_exponents(blocks_raw, elem_exp_max_unbiased=0)
 
     scales_e8m0 = scales_e8m0_array.astype(np.uint8)

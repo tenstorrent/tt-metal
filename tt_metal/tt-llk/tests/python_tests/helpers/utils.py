@@ -691,14 +691,10 @@ _MXFP_COMPARE_PARAMS = {
 def floor_log2(values: torch.Tensor) -> torch.Tensor:
     """``floor(log2(x))`` for positive `x`, computed exactly.
 
-    ``torch.log2`` on a float32 immediately below a power of two rounds up to
-    the exact integer, so ``floor`` lands a binade high. ``frexp`` returns the
-    exponent directly -- ``value = mantissa * 2^exp`` with the mantissa in
-    [0.5, 1), so the floor is ``exp - 1`` with no rounding involved.
-
-    The packers derive the E8M0 block scale this way, so the comparators have
-    to as well: disagreeing about a block's scale means disagreeing about its
-    tolerance, on exactly the datums a boundary-value test would use.
+    ``torch.log2`` of a float32 just below a power of two rounds up to the exact
+    integer, so ``floor`` lands a binade high; ``frexp`` gives the exponent
+    directly. The packers derive the E8M0 block scale this way and the
+    comparators must agree, or they disagree about a block's tolerance.
     """
     _, exponent = torch.frexp(values)
     return (exponent - 1).to(values.dtype)
@@ -712,17 +708,14 @@ def mxfp_local_step(
 ) -> torch.Tensor:
     """The MX-float lattice step at each element, including the block's floor.
 
-    An MX-float element carries its own exponent above the block's E8M0 scale,
-    so the spacing between representable values follows the element's own
-    magnitude -- but only down to the point where the element format goes
-    subnormal, below which the spacing is constant at the scaled element
-    minimum. The normal-value formula alone *underestimates* the step there,
-    which makes zero and the smallest nonzero subnormal look many steps apart
-    when MX has them adjacent.
+    An element carries its own exponent above the block's E8M0 scale, so the
+    spacing follows the element's magnitude -- but only until the element format
+    goes subnormal, below which it is constant at the scaled element minimum.
+    The normal-value formula alone underestimates the step there, making zero and
+    the smallest subnormal look many steps apart when MX has them adjacent.
 
-    Used by :func:`_mxfp_block_aware_compare`, which decides pass/fail, and
-    public so a failure report can rank datums by the same step and never
-    disagree with the verdict about how far apart two values are.
+    Public so a failure report ranks datums by the same step
+    :func:`_mxfp_block_aware_compare` judged them with.
     """
     n = magnitude.numel()
     if n == 0:
@@ -1208,15 +1201,10 @@ def passed_test(
 
     # After the failure report, so MX failures print their tiles too.
     if output_data_format.is_mx_format():
-        # Every MX low-bit format is judged by its lattice-aware compare
-        # (MxFp* via _mxfp_block_aware_compare on the E2M1/E5M2/E4M3 float
-        # lattices), which accepts disagreements up to a few lattice steps. At
-        # power-of-2 block-max boundaries the golden (fp32 amax) and HW (lower-
-        # precision amax) can pick block exponents one spec-legal step apart
-        # (OCP MX: scale = largest pow2 <= amax) — The per-element lattice
-        # check is the principled correctness criterion here, so trust its
-        # verdict rather than re-gating on PCC (sign flips and gross multi-step
-        # jumps still fail the lattice-aware check).
+        # The per-element lattice check is the correctness criterion for MX, so
+        # its verdict stands without a second PCC gate: at power-of-2 block-max
+        # boundaries the golden and the device can pick block exponents one
+        # spec-legal step apart. Sign flips and multi-step jumps still fail it.
         return bool(is_within_tolerance)
 
     if max_ulp is not None:

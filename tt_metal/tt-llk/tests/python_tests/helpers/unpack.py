@@ -501,29 +501,6 @@ def unpack_mxfp4(
         fp4_values * np.exp2(block_exp_unbiased.astype(np.float64))[:, np.newaxis]
     )
 
-    # The range clamp belongs to the destination, not to this format: every MX
-    # format is decoded into the same 8-bit-exponent register, so once an
-    # element is a value it no longer matters that it was fp4. MXFP8 and MxInt
-    # share this helper for that reason.
-    #
-    # Deciding what to clamp needs each datum's exponent, and there are two ways
-    # to get it. Summing block_exp + element_exp is the tempting one: a decoded
-    # value is literally element * 2^block_exp, both fields were just parsed out
-    # of the bytes above, and it costs no extra work. That is what this function
-    # used to do.
-    #
-    # It is wrong for a subnormal element. A subnormal is written 0.M * 2^e
-    # instead of 1.M * 2^e, and the hardware normalises it -- shifting the
-    # mantissa left until the leading 1 is in place and lowering the exponent by
-    # one per shift. The stored exponent field never shows that shift. E2M1's
-    # field 0 encodes 0.0 and 0.5, and 0.5's real exponent is -1, not the 0 the
-    # field suggests; E4M3 has 3 mantissa bits, so there it can be off by 3.
-    # Summing the fields therefore reads a subnormal as up to 8x larger than it
-    # is, and the flush misses values the device zeroes.
-    #
-    # Reading the exponent off the decoded value avoids this for free: by then
-    # the normalisation has already happened, so there is no shift left to
-    # forget.
     scaled_blocks = _apply_gasket_range(scaled_blocks, nan_blocks)
 
     return torch.tensor(scaled_blocks.ravel(), dtype=torch.bfloat16)
@@ -538,25 +515,17 @@ _REG_FLUSH_BELOW_MAGNITUDE = np.float64(2.0) ** (REG_EXP_FLUSH_AT + 1)
 def _apply_gasket_range(scaled_blocks, nan_blocks):
     """Clamp decoded MX values to what the gasket's register format can hold.
 
-    The gasket lands every MX format in an 8-bit-exponent register (TF32 /
-    Float16_b) that has no subnormals, so it forces Inf once the rebiased
-    exponent reaches 255 and zero once it drops to 0 -- in unbiased terms
-    ``>= 128`` and ``<= -127``. The rule is identical for MXFP8R, MXFP8P and
-    MXFP4; only the element decoding before it differs.
+    Every MX format decodes into the same 8-bit-exponent register, which has no
+    subnormals: Inf at unbiased exponent ``>= 128``, zero at ``<= -127``.
 
-    The exponent is taken from the decoded value itself rather than added up as
+    The exponent is read off the decoded value rather than summed as
     ``block_exp + element_exp``, because the hardware normalises a subnormal
-    element before rebiasing, subtracting its leading zeros. Summing the fields
-    instead puts a subnormal element one or more binades too high, so the flush
-    misses values that the device zeroes.
+    element first and the stored exponent field never shows that shift.
 
-    `nan_blocks` is applied last: a 0xFF block scale NaNs every datum of the
-    block, zeros included, and that outranks the range clamp.
+    `nan_blocks` outranks the clamp: a 0xFF scale NaNs the block, zeros included.
     """
-    # floor(log2|x|) >= k is |x| >= 2^k, and <= k is |x| < 2^(k+1), so the two
-    # exponent tests are two magnitude compares and no exponent is extracted.
-    # Inf passes the first and maps to itself, zero passes the second and maps
-    # to itself, and NaN fails both.
+    # floor(log2|x|) >= k is |x| >= 2^k and <= k is |x| < 2^(k+1), so no exponent
+    # is extracted. Inf and zero map to themselves; NaN fails both compares.
     magnitude = np.abs(scaled_blocks)
     saturate = magnitude >= _REG_SATURATE_MAGNITUDE
     if saturate.any():
@@ -598,13 +567,8 @@ def _mxint_decode_blocks(scales_e8m0, int_blocks, elem_scale_divisor: float):
     decoded = int_blocks.astype(np.float32) * (
         scale_factors[:, np.newaxis] / elem_scale_divisor
     )
-    # MxInt lands in the same register as the MX-float formats and takes the
-    # same range rule. The gasket spells it differently -- zero when
-    # `block_exp == 0` or `i_exp <= num_of_leading_zeros`, where
-    # `block_exp = i_exp - num_of_leading_zeros` -- but the two together are
-    # `block_exp <= 0`, which is the `rebiased_to_tf32_exp <= 0` the float
-    # formats use. An MxInt8 element of 1 under a scale of 6 or less lands at
-    # or below 2^-127 and has to flush.
+    # MxInt takes the same register range rule as the MX floats: the gasket's
+    # `block_exp <= 0` is their `rebiased_to_tf32_exp <= 0`.
     decoded = _apply_gasket_range(decoded, scales_array == E8M0_NAN_CODE)
     return torch.tensor(decoded.flatten(), dtype=torch.bfloat16)
 
