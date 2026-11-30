@@ -28,7 +28,11 @@ What differs from ``server.py`` and why.
     - What arrives while a pass runs waits in the engine's input queue until the step returns; the plugin hands
       this class a probe of that queue (``set_pending_input_probe``) and the loop does not queue a pass ahead past it
       (``Scheduler.pending``, asked where ``_incoming`` is).
-    - vLLM tokenizes every prompt whole; the store's chain is computed here, at admission, on the device's thread.
+    - vLLM's engine steps only while a request is live: an order from the admin port asks it for a step
+      (``set_step_request``), in which the loop's turn carries the order out.
+    - vLLM tokenises every prompt whole unless it is launched with ``--tokenizer-mode hy4_incremental``
+      (vllm_renderer.py: the host's incremental tokenising inside vLLM's renderer; registered when vLLM imports this
+      module). The store's chain is computed here, at admission, on the device's thread.
 
 Environment (the launch's):
     HY4_VLLM_MODEL_ARGS   JSON: BoardEngine.open's arguments (PrefillDecodeModel's: layers, shared_layers,
@@ -53,19 +57,41 @@ import importlib
 import json
 import os
 import sys
+import threading
 import time
 from typing import NamedTuple
 
 import numpy as np
 from loguru import logger
 
+from models.experimental.hy4_preview.fused.serve import vllm_renderer
 from models.experimental.hy4_preview.fused.serve.generator_vllm import MODEL_ARGS_ENV, MODEL_ENV, mesh_fabric
+
+# vLLM resolves the model class (and so imports this module) in its API server's process before it builds its
+# renderer: the mode `--tokenizer-mode hy4_incremental` (vllm_renderer.py: the host's incremental tokenising) is
+# registered here. Only where vLLM is the importer: the serving loop's own tests do not load vLLM for it.
+if "vllm" in sys.modules:
+    vllm_renderer.register()
 
 DEFAULT_MODEL = "models.experimental.hy4_preview.fused.model.prefill_decode_model:PrefillDecodeModel"
 SERVE_ENV, ADMIN_ENV, OUT_ENV = "HY4_VLLM_SERVE", "HY4_VLLM_ADMIN_PORT", "HY4_VLLM_OUT"
 FRAME = 8192
 # the serving form's choice between a prefill pass and a decode pass, unless HY4_VLLM_SERVE says another
 SERVE_DEFAULTS = dict(policy="guard", policy_k=256, max_wait_s=7.0, queue="sjf", prefill_cap=8)
+
+
+class _Wake(threading.Event):
+    """The loop's wake event; ``on_set``: called when a thread OTHER than the one that made it sets it."""
+
+    def __init__(self):
+        super().__init__()
+        self.owner, self.on_set = threading.get_ident(), None
+
+    def set(self):
+        super().set()
+        on_set = self.on_set
+        if on_set is not None and threading.get_ident() != self.owner:
+            on_set()
 
 
 class StepResult(NamedTuple):
@@ -131,6 +157,7 @@ class HYV4ScheduledForCausalLM:
                 f.write(cfg.to_json())
             self._log = open(os.path.join(out, "requests.jsonl"), "a", buffering=1)
         self.sched = Scheduler(cfg, engine, eos_id=eos_id, on_done=self._done)
+        self._wake = self.sched._wake = _Wake()  # (before any other thread has the scheduler: see set_step_request)
         if out is not None:  # (one line before every device call of a prefill pass: a hung pass is the last line)
             self.sched.pass_log = open(os.path.join(out, "prefill_passes.log"), "a", buffering=1)
         assert max_seq_len is None or int(max_seq_len) <= self.sched.max_context, (
@@ -207,6 +234,13 @@ class HYV4ScheduledForCausalLM:
         """The plugin's probe of the engine's input queue: the loop queues no pass ahead past what waits there."""
         self.sched.pending = probe
 
+    def set_step_request(self, request_step) -> None:
+        """The plugin's ``request_step``: vLLM's engine steps only while a request is live, and an order another
+        thread gives the loop (the admin port: clear the store, a policy, the park rule, the work area's books) is
+        carried out by the loop's turn, on the device's thread. Whoever wakes the loop from another thread
+        (Scheduler._wake.set(): every such order does) therefore also asks the engine for a step."""
+        self._wake.on_set = request_step
+
     # ---- the step ----------------------------------------------------------------------------------------------
     def serve_step(self, arrivals, departures) -> StepResult:
         """One engine step. arrivals: requests the loop has not seen (request_id, prompt_token_ids, max_tokens,
@@ -229,7 +263,7 @@ class HYV4ScheduledForCausalLM:
             ids = np.asarray(a.prompt_token_ids, dtype=np.int32)
             # the loop ends a request on the model's end token only where vLLM ends it on the same token
             own_eos = self.eos_id is not None and a.eos_token_id == self.eos_id
-            req = Request(ids, int(a.max_tokens), self._emitter(a.request_id), ignore_eos=not own_eos, host={"vllm_id": a.request_id})
+            req = Request(ids, int(a.max_tokens), self._emitter(a.request_id), ignore_eos=not own_eos, host={"vllm_id": a.request_id, "arrived": round(time.time(), 6)})
             self._live[a.request_id] = req
             self._new.append((a.request_id, req))
             self.c["arrivals"] += 1

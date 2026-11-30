@@ -110,7 +110,10 @@ ARGS=(serve "$HY4_HF_MODEL" --served-model-name tencent/Hy4-preview --port "$POR
       --data-parallel-size 1 --max-num-seqs "$SEQS" --max-model-len "$MAX_LEN"
       --additional-config "$TT" --override-generation-config "$GEN_CONFIG" --enable-prompt-tokens-details)
 if [ "$HY4_TT_OWN" = 1 ]; then
-    ARGS+=(--no-async-scheduling)
+    # TOKENIZER_MODE (default hy4_incremental: vllm_renderer.py, the host's incremental tokenising inside vLLM's
+    # renderer; "hf": vLLM's own, every prompt whole); RENDER_WORKERS: the API server's template / tokenising threads
+    # (server.py's host_workers: 4)
+    ARGS+=(--no-async-scheduling --tokenizer-mode "${TOKENIZER_MODE:-hy4_incremental}" --renderer-num-workers "${RENDER_WORKERS:-4}")
 elif [ "${HY4_VLLM_CLASS:-engine}" != decode ]; then
     ARGS+=(--block-size "$BLOCK" --enable-chunked-prefill --max-num-batched-tokens "$MNBT" --enable-prefix-caching)
 else

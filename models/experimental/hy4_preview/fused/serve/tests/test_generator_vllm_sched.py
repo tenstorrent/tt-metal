@@ -408,6 +408,39 @@ def test_stats_and_close(tmp_path):
     assert json.loads(open(tmp_path / "config.json").read())["policy"] == "guard"
 
 
+def test_an_order_of_another_thread_asks_the_engine_for_a_step():
+    """vLLM's engine steps only while a request is live. An order given on the admin port (another thread) wakes the
+    loop, and with the plugin's request_step in place asks the engine for a step; the step's turn carries the order
+    out. What the device's own thread does (submit, cancel inside serve_step) asks for nothing."""
+    eng = Recorded(Clock())
+    model = HYV4ScheduledForCausalLM(eng, ServeConfig.load(**FORM))
+    asked = []
+    model.set_step_request(lambda: asked.append(threading.get_ident()))
+    rng = np.random.default_rng(2)
+    p = rng.integers(1000, 120000, 5000).astype(np.int32)
+    got, result = [], model.serve_step([arrival(0, p, 8)], ())
+    while len(got) < 8:
+        got += result.tokens.get("cmpl-0", [])
+        result = model.serve_step([], ("cmpl-0",) if len(got) >= 8 else ())
+    assert got == expected(p, 8) and asked == [], "the device thread's own submits and cancels ask for no step"
+    assert model.stats()["kv_conversations"] == 1
+
+    def orders():
+        model.sched.clear_store()
+        model.sched.set_policy("ratio", 4, None, "fifo")
+        model.sched.set_park(2, 128, 1.0)
+
+    t = threading.Thread(target=orders)
+    t.start()
+    t.join()
+    assert len(asked) == 3 and set(asked) == {t.ident}
+    assert model.stats()["kv_conversations"] == 1, "nothing is carried out before the engine steps"
+    assert model.serve_step([], ()).idle  # (the step the engine runs for the request)
+    s = model.stats()
+    assert s["kv_conversations"] == 0 and s["policy"].startswith("ratio(1 prefill : 4 decode)") and s["queue"] == "fifo"
+    assert s["park"] == dict(rows=2, short=128, max_s=1.0)
+
+
 def test_the_class_declares_the_capability_and_the_defaults():
     from models.experimental.hy4_preview.fused.serve import generator_vllm_sched as G
 
@@ -417,3 +450,121 @@ def test_the_class_declares_the_capability_and_the_defaults():
     assert pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap).describe() == (
         "guard(no prefill while an answer of <= 256 tokens decodes, or after 7 s), at most 8 prefill passes in a row"
     )
+
+
+# ---- the same script through the PLUGIN's own scheduler and runner (needs vLLM and vllm_tt_plugin: skipped without) --
+def plugin_pair(max_model_len):
+    """vllm_tt_plugin's TTModelScheduledScheduler as vLLM's EngineCore builds it for the class (the platform's
+    config-time hook resolves it from the class's declaration) and a TTModelScheduledRunner."""
+    from contextlib import ExitStack
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import vllm_tt_plugin
+    from vllm.config import CacheConfig, DeviceConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.structured_output import StructuredOutputManager
+    from vllm_tt_plugin.config import TT_MODEL_SCHEDULED_SCHEDULER_CLS, TT_MODEL_SCHEDULED_WORKER_CLS
+    from vllm_tt_plugin.model_scheduled import TTModelScheduledRunner, TTModelScheduledScheduler
+
+    local = Path(vllm_tt_plugin.__file__).parents[2] / "tests" / "model_configs" / "qwen2"
+    if not local.is_dir():
+        pytest.skip(f"the plugin's test model configuration is not at {local}")
+    model_config = ModelConfig(model=str(local), dtype="float16", seed=42, skip_tokenizer_init=True)
+    model_config.max_model_len = max_model_len
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=64, max_num_batched_tokens=max_model_len, max_model_len=max_model_len, enable_chunked_prefill=False,
+        async_scheduling=False, is_encoder_decoder=model_config.is_encoder_decoder,
+    )  # fmt: skip
+    with ExitStack() as stack:
+        for target, kw in (
+            ("vllm_tt_plugin.platform.TTPlatform._tt_vllm_config", dict(new=None)),
+            ("vllm_tt_plugin.platform.register_tt_models", {}),
+            ("vllm_tt_plugin.platform._resolve_standard_dp_visible_device_groups", dict(return_value=None)),
+            ("vllm.model_executor.models.registry.ModelRegistry.get_supported_archs", dict(return_value=["TTQwen2ForCausalLM"])),
+            ("vllm.model_executor.model_loader.utils.get_model_architecture", dict(return_value=(HYV4ScheduledForCausalLM, None))),
+        ):
+            stack.enter_context(patch(target, **kw))
+        config = VllmConfig(
+            scheduler_config=scheduler_config, model_config=model_config, parallel_config=ParallelConfig(),
+            cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.9, cache_dtype="auto", enable_prefix_caching=False),
+            device_config=DeviceConfig(device="cpu"),
+        )  # fmt: skip
+    assert config.parallel_config.worker_cls == TT_MODEL_SCHEDULED_WORKER_CLS
+    assert config.scheduler_config.scheduler_cls == TT_MODEL_SCHEDULED_SCHEDULER_CLS
+    config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
+    config.cache_config.num_gpu_blocks = 1
+    scheduler = TTModelScheduledScheduler(
+        vllm_config=config, kv_cache_config=KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]),
+        block_size=16, log_stats=True, structured_output_manager=StructuredOutputManager(config),
+    )  # fmt: skip
+    return scheduler, TTModelScheduledRunner.__new__(TTModelScheduledRunner)
+
+
+def run_plugin(items, cfg, clock):
+    """c. the plugin's scheduler and runner around the class, stepped as vLLM's EngineCore.step steps them:
+    schedule -> execute_model -> update_from_output; requests are vLLM's own Request objects, ended by vLLM."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.request import Request as VRequest
+
+    init_none_hash(sha256)
+    scheduler, runner = plugin_pair(4 * FRAME)
+    eng = Recorded(clock)
+    runner.model = model = HYV4ScheduledForCausalLM(eng, cfg)
+    sent, texts, reasons, cached = {}, {}, {}, {}
+    steps = 0
+
+    def more():
+        for i in due(items, sent, lambda j: len(texts[j]), lambda j: j in reasons):
+            sent[i], texts[i] = True, []
+            params = SamplingParams(max_tokens=int(items[i][2]), ignore_eos=True)
+            params.update_from_generation_config({}, eos_token_id=EOS)
+            scheduler.add_request(
+                VRequest(request_id=f"cmpl-{i}", prompt_token_ids=[int(t) for t in items[i][1]], sampling_params=params, pooling_params=None, block_hasher=None)
+            )
+
+    more()
+    while scheduler.has_requests():
+        steps += 1
+        assert steps < 200000, "the engine does not end"
+        output = scheduler.schedule()
+        outputs = scheduler.update_from_output(output, runner.execute_model(output))
+        for client in outputs.values():
+            for o in client.outputs:
+                i = int(o.request_id.split("-")[1])
+                texts[i] += list(o.new_token_ids)
+                if o.prefill_stats is not None:
+                    cached[i] = o.prefill_stats.num_cached_tokens
+                if o.finish_reason is not None:
+                    reasons[i] = str(o.finish_reason)
+        more()
+    assert len(reasons) == len(items) and model.sched.fatal is None, (sorted(reasons), model.sched.fatal)
+    trace = Trace(eng, texts, reasons, model.stats())
+    trace.cached, trace.steps = cached, steps
+    return trace
+
+
+def test_the_plugins_scheduler_and_runner_run_the_loops_device_steps(clock):
+    """The script of the first test through vllm_tt_plugin's own TTModelScheduledScheduler and
+    TTModelScheduledRunner: the device operations are the serving loop's, operation for operation; vLLM ends every
+    request at its limit and reports the store's reuse as the request's cached tokens."""
+    pytest.importorskip("vllm")
+    pytest.importorskip("vllm_tt_plugin.model_scheduled")
+    items = script()
+    cfg = ServeConfig.load(**FORM)
+    a = run_loop(items, cfg, clock)
+    clock.t = 0.0
+    c = run_plugin(items, cfg, clock)
+    assert c.texts == a.texts == {i: expected(p, m) for i, (_, p, m) in enumerate(items)}
+    assert set(c.reasons.values()) == {"length"}
+    assert len(a.ops) == len(c.ops), (len(a.ops), len(c.ops))
+    for n, (x, y) in enumerate(zip(a.ops, c.ops)):
+        assert x == y, f"device operation {n}: the loop {x[:3]} .. the plugin's path {y[:3]} .."
+    assert c.stats["parks"] == a.stats["parks"] > 0 and c.stats["park_changes"] == a.stats["park_changes"]
+    assert c.cached[11] == 4608 and c.cached[12] == 5120 and c.cached[0] == 0
+    v = c.stats["vllm"]
+    assert v["arrivals"] == len(items) and v["cancels"] == 0 and v["errors"] == 0 and v["live"] == 0
+    print(f"\nHY4_VSCHED the plugin's scheduler and runner: {len(c.ops)} device operations equal to the loop's, {c.steps} engine steps")
