@@ -9,6 +9,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/core_local_mem.h"
+#include "api/debug/assert.h"
 #include "api/tensor/noc_traits.h"
 
 // Coalesced weight-tile DRAM reads, shared by the reader and the writer so the five weight read
@@ -30,6 +31,11 @@
 // (dram_bank_id, byte_offset) of its tile k = 0; tile k sits k_stride bytes further in the same bank. byte_offset
 // is relative to the source tensor's bank base address (BankView). Columns are independent placements, so there
 // is no run across n: one read per tile. The same read() call sites take either source.
+//
+// The table is produced on device and the host never sees it, so nothing bounds an entry's byte_offset in normal
+// builds (BankView adds it to the bank base unchecked). bank_bytes is the source's allocation per bank
+// (Buffer::aligned_size_per_bank()); read() ASSERTs every tile read ends inside it. ASSERT compiles to nothing unless
+// the watcher is on (api/debug/assert.h), so the hot path carries no extra work otherwise.
 namespace unified_routed_expert_ffn {
 
 template <class Acc>
@@ -37,12 +43,14 @@ struct WeightTable {
     BankView<Acc> src;    // the source tensor's banks
     uint32_t entries_l1;  // L1 address of entry 0 of this role (column j's entry: 2 words at entries_l1 + 8 j)
     uint32_t k_stride;    // bytes from tile k to tile k + 1 of one column
+    uint32_t bank_bytes;  // the source's allocation per bank: every read must end at or before it (watcher ASSERT)
 };
 
 // entries_l1 points at this role's first entry in the expert's weight_pages row (already in L1).
 template <class Acc>
-FORCE_INLINE WeightTable<Acc> make_weight_table(const Acc& src, uint32_t entries_l1, uint32_t k_stride) {
-    return WeightTable<Acc>{BankView<Acc>(src), entries_l1, k_stride};
+FORCE_INLINE WeightTable<Acc> make_weight_table(
+    const Acc& src, uint32_t entries_l1, uint32_t k_stride, uint32_t bank_bytes) {
+    return WeightTable<Acc>{BankView<Acc>(src), entries_l1, k_stride, bank_bytes};
 }
 
 template <uint32_t SHARD_W = 0>
@@ -107,6 +115,9 @@ struct WeightRuns {
         const uint32_t row_offset = row * table.k_stride;
         uint32_t l1 = l1_base;
         for (uint32_t j = j0; j < jend; ++j) {
+            // The entry's tile `row` must end inside the source's share of bank entry[0]. 64-bit, so a huge
+            // byte_offset cannot wrap past the bound. Watcher builds only; elsewhere ASSERT is not evaluated.
+            ASSERT(static_cast<uint64_t>(entry[1]) + row_offset + page_bytes <= table.bank_bytes);
             noc.async_read(
                 table.src,
                 CoreLocalMem<uint32_t>(l1),

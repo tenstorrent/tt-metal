@@ -258,7 +258,10 @@ void kernel_main() {
     constexpr uint32_t gu_k_stride = get_compile_time_arg_val(pages_ct_offset + 0);
     constexpr uint32_t d_k_stride = get_compile_time_arg_val(pages_ct_offset + 1);
     constexpr uint32_t cb_weight_pages = get_compile_time_arg_val(pages_ct_offset + 2);
-    constexpr auto pages_args = TensorAccessorArgs<pages_ct_offset + 3>();
+    // Each source's allocation per bank: the watcher-only bound on every table read (WeightTable::bank_bytes).
+    constexpr uint32_t gu_bank_bytes = get_compile_time_arg_val(pages_ct_offset + 3);
+    constexpr uint32_t d_bank_bytes = get_compile_time_arg_val(pages_ct_offset + 4);
+    constexpr auto pages_args = TensorAccessorArgs<pages_ct_offset + 5>();
     constexpr uint32_t after_start_ct_offset = pages_args.next_compile_time_args_offset();
     // The role accessors carry only each source's bank base address (BankView in weight_runs.hpp).
     const auto gu_src_acc = TensorAccessor(gate_args, get_common_arg_val<uint32_t>(COMMON_WEIGHTS + 0));
@@ -676,11 +679,12 @@ void kernel_main() {
         if (!prefetched) {
             read_pages(local_expert_id, ei, /*wait=*/true);
         }
-        const auto gate_acc = unified_routed_expert_ffn::make_weight_table(gu_src_acc, pages_e, gu_k_stride);
+        const auto gate_acc =
+            unified_routed_expert_ffn::make_weight_table(gu_src_acc, pages_e, gu_k_stride, gu_bank_bytes);
         const auto up_acc = unified_routed_expert_ffn::make_weight_table(
-            gu_src_acc, pages_e + N_gate_tiles_full * kEntryBytes, gu_k_stride);
+            gu_src_acc, pages_e + N_gate_tiles_full * kEntryBytes, gu_k_stride, gu_bank_bytes);
         const auto down_acc = unified_routed_expert_ffn::make_weight_table(
-            d_src_acc, pages_e + 2 * N_gate_tiles_full * kEntryBytes, d_k_stride);
+            d_src_acc, pages_e + 2 * N_gate_tiles_full * kEntryBytes, d_k_stride, d_bank_bytes);
 #else
         // Per-expert weight accessors, built from the shared layout descriptors
         // and this expert's base addresses (runtime-arg arrays after start).

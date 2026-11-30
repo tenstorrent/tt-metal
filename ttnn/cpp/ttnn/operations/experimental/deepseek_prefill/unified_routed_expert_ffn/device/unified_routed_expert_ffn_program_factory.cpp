@@ -1130,12 +1130,24 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     tt::tt_metal::TensorAccessorArgs(start_buffer).append_to(reader_ct_args);
 
     // WEIGHT_PAGES (weights_from_pages): right after the `start` accessor, the gate/up and down k strides, the
-    // reader's table scratch CB, then the weight_pages accessor. The optional blocks below follow it.
+    // reader's table scratch CB, the gate/up and down sources' allocation per bank, then the weight_pages accessor.
+    // The optional blocks below follow it. The per-bank sizes bound every table read under the watcher (ASSERT in
+    // WeightTable): the table lives on device, so its byte offsets are never checked on the host. They follow from
+    // the sources' tensor specs, which are in the program hash, so a cache hit cannot change them. Saturated to
+    // uint32: the kernel compares a 64-bit end against it, and table offsets are uint32 anyway.
+    const auto bank_bytes = [](const ttnn::Tensor& src) {
+        return static_cast<uint32_t>(
+            std::min<uint64_t>(src.buffer()->aligned_size_per_bank(), std::numeric_limits<uint32_t>::max()));
+    };
+    const uint32_t gu_bank_bytes = from_pages ? bank_bytes(*t.gate_up_weight_source) : 0;
+    const uint32_t d_bank_bytes = from_pages ? bank_bytes(*t.down_weight_source) : 0;
     tt::tt_metal::KernelDescriptor::Defines reader_defines;
     if (from_pages) {
         reader_ct_args.push_back(op.gate_up_k_stride);
         reader_ct_args.push_back(op.down_k_stride);
         reader_ct_args.push_back(CB_PAGES_READER);
+        reader_ct_args.push_back(gu_bank_bytes);
+        reader_ct_args.push_back(d_bank_bytes);
         tt::tt_metal::TensorAccessorArgs(t.weight_pages->buffer()).append_to(reader_ct_args);
         reader_defines.emplace_back("WEIGHT_PAGES", "1");
     }
@@ -1237,12 +1249,15 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     weight_args(up_buffer).append_to(writer_ct_args);
     // DOWN_SPLIT: down accessor follows up in the writer's compile-arg stream.
     weight_args(down_buffer).append_to(writer_ct_args);
-    // WEIGHT_PAGES: after the down accessor, the k strides, the writer's table scratch CB and the table accessor.
+    // WEIGHT_PAGES: after the down accessor, the k strides, the writer's table scratch CB, the two sources'
+    // allocation per bank (as in the reader) and the table accessor.
     tt::tt_metal::KernelDescriptor::Defines writer_defines;
     if (from_pages) {
         writer_ct_args.push_back(op.gate_up_k_stride);
         writer_ct_args.push_back(op.down_k_stride);
         writer_ct_args.push_back(CB_PAGES_WRITER);
+        writer_ct_args.push_back(gu_bank_bytes);
+        writer_ct_args.push_back(d_bank_bytes);
         tt::tt_metal::TensorAccessorArgs(t.weight_pages->buffer()).append_to(writer_ct_args);
         writer_defines.emplace_back("WEIGHT_PAGES", "1");
     }
