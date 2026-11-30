@@ -56,9 +56,9 @@ template <
 ALWI void generic_moe_gate(
     const std::uint32_t icb0,
     experimental::LLKOperand<F1, S1> bias,
-    uint32_t eps,
-    uint32_t scale,
-    uint32_t extra_scale = 0) {
+    std::uint32_t eps,
+    std::uint32_t scale,
+    std::uint32_t extra_scale = 0) {
     SAN_HOOK(unsupported());
     static_assert(num_selected_experts >= 1 && num_selected_experts <= 16);
     static_assert(
