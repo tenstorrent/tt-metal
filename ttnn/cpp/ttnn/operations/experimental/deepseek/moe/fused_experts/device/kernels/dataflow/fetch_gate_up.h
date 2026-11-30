@@ -113,7 +113,9 @@ inline void fetch_weight_one(
     uint32_t k_shards = 1,
     uint32_t col_shards = 0,
     uint32_t k_shard_first = 0,
-    bool reverse_pieces = false) {
+    bool reverse_pieces = false,
+    // FE_FAR_PIECES: bit k sends K-piece k (a piece is then one K-shard) to the core's writer, on the other NoC.
+    uint32_t far_mask = 0) {
     const uint32_t pieces = reserve_tiles < slice_tiles ? slice_tiles / reserve_tiles : 1u;
     const uint32_t piece_bytes = slice_tiles / pieces * tile_bytes;
     const uint32_t k_shard_bytes = slice_tiles / k_shards * tile_bytes;
@@ -136,8 +138,21 @@ inline void fetch_weight_one(
     ShardView w_shard(w);
     // Read the slice's piece p (or, reverse_pieces, its piece pieces - 1 - p: the compute takes them in that order)
     // into L1 at `dst`, tagged with `trid`.
+    // The writer's post number of each in-flight piece it reads (by trid parity), or kLocal.
+    constexpr uint32_t kLocal = 0xFFFFFFFFu;
+    uint32_t far_post[2] = {kLocal, kLocal};
     auto issue_piece = [&](uint32_t slot_p, uint32_t dst, uint32_t trid) {
         const uint32_t p = reverse_pieces ? pieces - 1u - slot_p : slot_p;
+#if defined(FE_FAR_PIECES)
+        if ((far_mask >> p) & 1u) {
+            far_post[slot_p % 2u] = fe_far_post(
+                dst,
+                w.get_shard_noc_addr((k_shard_first + p) * col_shards + shard_id, 0, 1u - noc.get_noc_id()),
+                piece_bytes);
+            return;
+        }
+#endif
+        far_post[slot_p % 2u] = kLocal;
         const uint32_t piece_end = (p + 1u) * piece_bytes;
         for (uint32_t b = p * piece_bytes; b < piece_end;) {
             const uint32_t k_shard = b / k_shard_bytes;
@@ -173,7 +188,14 @@ inline void fetch_weight_one(
             }
             issue_piece(p + 1u, next, kPieceTrid[(p + 1u) % 2u]);
         }
-        noc.async_read_barrier<NocOptions::TXN_ID>({.trid = kPieceTrid[p % 2u]});
+#if defined(FE_FAR_PIECES)
+        if (far_post[p % 2u] != kLocal) {
+            fe_far_wait(far_post[p % 2u]);
+        } else
+#endif
+        {
+            noc.async_read_barrier<NocOptions::TXN_ID>({.trid = kPieceTrid[p % 2u]});
+        }
         cb_weights.push_back(reserve_tiles);
     }
     noc_async_read_set_trid(0, noc.get_noc_id());
@@ -913,6 +935,13 @@ inline void run_reader_loop(
 #else
             auto reverse_of = [&](uint32_t) { return group_reverse; };
 #endif
+            // The K-pieces this core's writer reads on the other NoC (see the program factory).
+            uint32_t far_mask = 0;
+#if defined(FE_FAR_PIECES)
+            if (swiglu_core || routed_partner) {
+                far_mask = fe_far_mask();
+            }
+#endif
             for (uint32_t j = 0; j < my_experts; ++j) {
                 const bool reverse_pieces = reverse_of(j);
                 for (uint32_t s = 0; swiglu_core && s < i_shards_per_core; ++s) {
@@ -930,7 +959,8 @@ inline void run_reader_loop(
                         gate_up_k_shards / kSplit,
                         gate_up_col_shards,
                         0,
-                        reverse_pieces);
+                        reverse_pieces,
+                        far_mask);
                 }
                 if (routed_partner) {
                     fetch_weight_one(
@@ -947,7 +977,8 @@ inline void run_reader_loop(
                         gate_up_k_shards / kSplit,
                         gate_up_col_shards,
                         gate_up_k_shards / kSplit,
-                        reverse_pieces);
+                        reverse_pieces,
+                        far_mask);
                 }
             }
             if (shared_core && swiglu_core) {

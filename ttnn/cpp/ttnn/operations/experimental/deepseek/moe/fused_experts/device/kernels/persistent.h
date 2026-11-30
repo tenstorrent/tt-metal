@@ -148,6 +148,104 @@ FORCE_INLINE uint32_t fe_header(uint32_t word) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_HDR_ADDR)[word];
 }
 
+// Far gate_up pieces (FE_FAR_PIECES; see the program factory): a routed core's reader keeps cb_weights, but each
+// K-piece whose bank is in the other DRAM column than the core's half is read on its other NoC, by its writer. They
+// talk through the header words past the go words (the header is 32 words a core, zeroed at creation):
+//   kFeFarMaskWord: the writer's piece mask | kFeFarValid, set once at the writer's start (the reader waits for it).
+//   two slots of kFeFarSlotWords: [bytes, dst, src lo, src hi]. The reader fills a slot and sets its bytes word last;
+//   the writer reads the piece into dst on its NoC and zeroes bytes once it has landed. Posts alternate slots, and a
+//   slot is reposted only after the reader waited it out (it has at most two pieces in flight, waited in order), so
+//   each word has one writer at a time. Every post is served within its iteration, so the slots are all zero between
+//   launches, where both sides' counts restart.
+constexpr uint32_t kFeFarMaskWord = kFeHdrWords + kFeGoWords;
+constexpr uint32_t kFeFarSlotWord = kFeFarMaskWord + 1u;
+constexpr uint32_t kFeFarSlotWords = 4u;
+constexpr uint32_t kFeFarValid = 0x100u;
+static_assert(kFeFarSlotWord + 2u * kFeFarSlotWords <= 32u, "the far-piece slots must fit the 32-word header");
+
+FORCE_INLINE volatile tt_l1_ptr uint32_t* fe_far_slot(uint32_t n) {
+    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_HDR_ADDR) + kFeFarSlotWord + (n % 2u) * kFeFarSlotWords;
+}
+
+#if defined(FE_FAR_PIECES) && !defined(COMPILE_FOR_TRISC)
+// Reader side: the number of pieces posted so far (this launch).
+inline uint32_t fe_far_posted = 0;
+
+// The writer's piece mask (bit k: K-piece k of the core's slice goes to the writer).
+FORCE_INLINE uint32_t fe_far_mask() {
+    volatile tt_l1_ptr uint32_t* word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_HDR_ADDR) + kFeFarMaskWord;
+    uint32_t v;
+    do {
+        invalidate_l1_cache();
+        v = *word;
+    } while ((v & kFeFarValid) == 0u);
+    return v & (kFeFarValid - 1u);
+}
+
+// Posts a read of `bytes` from `src` (an address on the writer's NoC) into `dst`; returns its slot number for
+// fe_far_wait.
+FORCE_INLINE uint32_t fe_far_post(uint32_t dst, uint64_t src, uint32_t bytes) {
+    const uint32_t n = fe_far_posted++;
+    volatile tt_l1_ptr uint32_t* slot = fe_far_slot(n);
+    do {
+        invalidate_l1_cache();
+    } while (slot[0] != 0u);
+    slot[1] = dst;
+    slot[2] = static_cast<uint32_t>(src);
+    slot[3] = static_cast<uint32_t>(src >> 32);
+    slot[0] = bytes;
+    return n;
+}
+
+// Waits until post `n` has landed.
+FORCE_INLINE void fe_far_wait(uint32_t n) {
+    volatile tt_l1_ptr uint32_t* slot = fe_far_slot(n);
+    do {
+        invalidate_l1_cache();
+    } while (slot[0] != 0u);
+}
+
+// Writer side: the number of posts served so far (this launch).
+inline uint32_t fe_far_served = 0;
+
+// Publishes the writer's piece mask (once, at its start).
+FORCE_INLINE void fe_far_publish(uint32_t mask) {
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_HDR_ADDR)[kFeFarMaskWord] = kFeFarValid | mask;
+}
+
+// Serves the reader's next `total` posts on this RISC's NoC, two in flight on their own transaction ids, each
+// released as soon as it has landed (the reader may wait on one before posting the next).
+FORCE_INLINE void fe_far_serve(uint32_t total) {
+    constexpr uint32_t kTrid[2] = {3u, 4u};
+    const uint32_t base = fe_far_served;
+    uint32_t issued = 0;
+    uint32_t done = 0;
+    while (done < total) {
+        invalidate_l1_cache();
+        if (issued < total && issued - done < 2u) {
+            volatile tt_l1_ptr uint32_t* slot = fe_far_slot(base + issued);
+            const uint32_t bytes = slot[0];
+            if (bytes != 0u) {
+                const uint64_t src = (static_cast<uint64_t>(slot[3]) << 32) | slot[2];
+                noc_async_read_set_trid(kTrid[(base + issued) % 2u], noc_index);
+                noc_async_read(src, slot[1], bytes, noc_index);
+                ++issued;
+            }
+        }
+        if (done < issued) {
+            while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+            if (ncrisc_noc_read_with_transaction_id_flushed(noc_index, kTrid[(base + done) % 2u])) {
+                invalidate_l1_cache();
+                fe_far_slot(base + done)[0] = 0u;
+                ++done;
+            }
+        }
+    }
+    noc_async_read_set_trid(0, noc_index);
+    fe_far_served = base + total;
+}
+#endif
+
 // Waits for the go of iteration `iter`; false when it is the stop, after clearing this RISC's go word.
 FORCE_INLINE bool fe_wait_go(uint32_t iter) {
     DeviceZoneScopedN("FE_GO_WAIT");

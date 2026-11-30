@@ -16,6 +16,7 @@
 
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <tt-metalium/tt_align.hpp>
 
@@ -2048,6 +2049,66 @@ ProgramDescriptor build_program_descriptor(
     // odd column's same row, or -- several experts per group, where gate_up dominates -- two rows down, so the
     // gate_up readers span all 8 rows (rows 6-7 held only down and shared reads) and their NoC rows share the load.
     const uint32_t partner_base = cores_per_expert / 2u;
+
+    // Far gate_up pieces (FE_FAR_PIECES, persistent op with the routed split). The DRAM banks sit in two columns,
+    // banks 0-3 at the west edge and 4-7 in the middle, between the west and east Tensix halves. NoC 0 runs east
+    // (X first), so a west bank's data to an east core crosses the east half and an east bank's data to a west core
+    // wraps round the X ring: phase 1 piles two banks' traffic onto the X links leaving the bottom DRAM endpoints. A
+    // core instead reads its own half's banks on NoC 0 and the other column's on NoC 1 (Y first, then west), which
+    // keeps every bank's data inside the half it serves: 18.3 -> 15.0 us in a phase-1 replay on silicon
+    // (tests/decode/bench_gate_up_reads.py). The reader keeps the CB; a piece meant for its other NoC is read by the
+    // core's writer, which is on that NoC (see fe_far_post / fe_far_serve in persistent.h). Bit k of a routed core's
+    // mask: its k-th K-piece goes to the writer.
+    //
+    // The halves are physical, so they depend on the chip's harvested column: the logical columns up to the X gap of
+    // 3+ NoC hops (the DRAM / L2CPU columns, plus any harvested column beside them) are the west half.
+    // FE_NO_FAR_PIECES=1 turns it off (A/B).
+    const bool far_pieces = persistent != nullptr && routed_split > 1u && std::getenv("FE_NO_FAR_PIECES") == nullptr;
+    std::vector<bool> column_is_west(GRID_X, true);
+    if (far_pieces) {
+        uint32_t prev = 0;
+        bool west = true;
+        for (uint32_t x = 0; x < GRID_X; ++x) {
+            const uint32_t d = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+                device, all_reduce->coord, CoreCoord{0, 0}, CoreCoord{x, 0}, NOC::NOC_0);
+            if (x > 0 && d - prev >= 3u) {
+                west = false;
+            }
+            column_is_west[x] = west;
+            prev = d;
+        }
+    }
+    const auto& gate_up_dist = gate_up0_buffer->buffer_distribution_spec();
+    auto far_mask_for = [&](const CoreCoord& core) -> uint32_t {
+        if (!far_pieces || !gate_up_dist.has_value()) {
+            return 0u;
+        }
+        const uint32_t idx = core_index_for(core);
+        const uint32_t local = idx % cores_per_expert;
+        const bool producer = local < num_producers;
+        const bool partner = local >= partner_base && local < partner_base + num_producers;
+        if (!producer && !partner) {
+            return 0u;
+        }
+        const uint32_t col_shards = i_tiles / swiglu_tiles_per_core;
+        const uint32_t shard_id = producer ? local : local - partner_base;
+        const uint32_t k_per_core = gate_up_k_shards / routed_split;
+        const uint32_t k_first = producer ? 0u : k_per_core;
+        const auto& banks = gate_up_dist->cores_with_data();
+        const uint32_t num_banks = static_cast<uint32_t>(banks.size());
+        // The reader's NoC: {1,0} (the input sender) and an active hub1 read on NoC 1, every other core on NoC 0.
+        const uint32_t reader_noc = (core == input_sender || is_active_hub1(core)) ? 1u : 0u;
+        uint32_t mask = 0;
+        for (uint32_t k = 0; k < k_per_core; ++k) {
+            const uint32_t bank = static_cast<uint32_t>(banks[((k_first + k) * col_shards + shard_id) % num_banks].x);
+            const bool west_bank = bank < num_banks / 2u;
+            const uint32_t want_noc = west_bank == column_is_west[core.x] ? 0u : 1u;
+            if (want_noc != reader_noc) {
+                mask |= 1u << k;
+            }
+        }
+        return mask;
+    };
     // Several experts per group: the writer builds the weight tiles (FE_RSCALAR_CT: where these start).
     const uint32_t writer_rscalar_ct = static_cast<uint32_t>(writer_ct_args.size());
     writer_ct_args.insert(
@@ -2142,6 +2203,10 @@ ProgramDescriptor build_program_descriptor(
                         writer_args.push_back(static_cast<uint32_t>(fold_noc.x));
                         writer_args.push_back(static_cast<uint32_t>(fold_noc.y));
                     }
+                }
+                // FE_FAR_PIECES: the K-pieces this core's writer reads for its reader, last.
+                if (far_pieces) {
+                    writer_args.push_back(far_mask_for(core));
                 }
                 writer_desc.emplace_runtime_args(core, writer_args);
             }
@@ -2831,6 +2896,9 @@ ProgramDescriptor build_program_descriptor(
         kernel.defines.emplace_back("FE_GROUP_EXPERTS", std::to_string(group_experts) + "u");
         kernel.defines.emplace_back("FE_SEM_WEIGHTS", std::to_string(sem_weights_id));
         kernel.defines.emplace_back("FE_PARTNER_BASE", std::to_string(partner_base) + "u");
+        if (far_pieces) {
+            kernel.defines.emplace_back("FE_FAR_PIECES", "1");
+        }
     }
     return desc;
 }

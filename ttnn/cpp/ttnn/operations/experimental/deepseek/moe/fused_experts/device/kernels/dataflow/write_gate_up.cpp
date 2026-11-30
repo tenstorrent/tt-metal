@@ -197,6 +197,10 @@ void kernel_main() {
     // The routed split's peer (FE_ROUTED_SPLIT): a producer's partner, or a partner's producer.
     const uint32_t peer_noc_x = get_arg_val<uint32_t>(kAggArg + 2);
     const uint32_t peer_noc_y = get_arg_val<uint32_t>(kAggArg + 3);
+#if defined(FE_FAR_PIECES)
+    // The K-pieces this core reads for its reader on this NoC (persistent.h fe_far_serve), after the folders.
+    const uint32_t far_mask = get_arg_val<uint32_t>(kAggArg + 4u + (FE_GROUP_EXPERTS > 1u ? 2u * shards_per_core : 0u));
+#endif
     const bool down_core = down_local != 0xFFFFFFFFu;
     (void)down_core;
 
@@ -373,6 +377,17 @@ void kernel_main() {
         };
 
         if constexpr (num_expert_groups > 1) {
+#if defined(FE_FAR_PIECES)
+            // First, the reader's far gate_up pieces: one post per masked piece of each of the group's experts.
+            if (far_mask != 0u) {
+                DeviceZoneScopedN("FE_W_FAR_READS");
+                uint32_t n = 1u;
+#if FE_GROUP_EXPERTS > 1
+                n = fe_group_hits(fe_wait_hits(iter), expert_group, num_expert_groups);
+#endif
+                fe_far_serve(n * static_cast<uint32_t>(__builtin_popcount(far_mask)));
+            }
+#endif
 #if FE_GROUP_EXPERTS > 1
             // Several rows: the group's weight tiles, one per expert, once the route merge's weights (sent after the
             // ids, so the reads start first) have landed.
@@ -717,6 +732,9 @@ void kernel_main() {
     };
 
 #if defined(FE_PERSISTENT)
+#if defined(FE_FAR_PIECES)
+    fe_far_publish(far_mask);
+#endif
     uint32_t iter = 0;
     for (; fe_wait_go(iter); ++iter) {
         fe_rewind_cbs();
