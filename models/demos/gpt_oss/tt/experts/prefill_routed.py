@@ -667,7 +667,8 @@ class RoutedPrefillExperts:
             prefix += "_tt" + hashlib.sha1(gptq_spec.rstrip("/").encode()).hexdigest()[:10]
 
         has_weights = bool(state_dict) and "gate_up_proj" in state_dict
-        if has_weights and cache_dir is not None and not self._cache_complete(prefix):
+        cache_hit = self._cache_complete(prefix)
+        if has_weights and cache_dir is not None and not cache_hit:
             # A read-only cache (CI mounts the shared one read-only) cannot take the routed files: place the HF
             # weights without caching them.
             try:
@@ -678,14 +679,16 @@ class RoutedPrefillExperts:
             if not writable:
                 logger.warning(f"Routed prefill weight cache {cache_dir} is not writable; loading without caching.")
                 self.cache_dir = cache_dir = None
-        if not has_weights and not self._cache_complete(prefix):
+        if not has_weights and not cache_hit:
             raise RoutedWeightsUnavailable(
                 f"Routed prefill expert weights are not cached in {cache_dir} and no HF expert weights were loaded. "
                 f"Run once with GPT_OSS_FORCE_MODEL_LOAD=1 (or {ROUTED_PREFILL_ENV}=0 for the dense path)."
             )
 
         torch_weights = None
-        if has_weights:
+        # On a cache hit the loaders read the cached files (as without a state dict), so the host weights are not
+        # prepared: that would also resolve (download) the GPTQ source.
+        if has_weights and not cache_hit:
             from models.demos.gpt_oss_d_p.tt.moe.weights import prepare_routed_expert_weights
 
             weights_source = state_dict

@@ -18,9 +18,10 @@ DENSE = "GPT_OSS_DENSE_ROUNDED_DECODE"
 PREFILL_GPTQ = "GPT_OSS_PREFILL_GPTQ"
 
 
-def _args(tmp_path, routed=False):
-    """A stand-in carrying what the two marker methods use; routed: the routed prefill experts are built."""
-    a = types.SimpleNamespace(model_name="gpt-oss-20b", n_layers=24)
+def _args(tmp_path, routed=False, n_layers=24):
+    """A stand-in carrying what the two marker methods use; routed: the routed prefill experts are built (their marker
+    version, "1" for True)."""
+    a = types.SimpleNamespace(model_name="gpt-oss-20b", n_layers=n_layers)
     for name in (
         "WEIGHT_CACHE_MARKER",
         "WEIGHT_CACHE_FORMAT_VERSION",
@@ -37,7 +38,9 @@ def _args(tmp_path, routed=False):
     a._dense_moe_weights_cached = lambda cache_path: True
     a._dense_moe_decode_version = types.MethodType(ModelArgs._dense_moe_decode_version, a)
     a.weight_cache_path = lambda dtype: tmp_path
-    a._routed_prefill_weights_version = lambda: "1" if routed else None
+    a._routed_prefill_weights_version = lambda: ("1" if routed is True else routed) or None
+    a._expert_prefill_weights_built = types.MethodType(ModelArgs._expert_prefill_weights_built, a)
+    a._legacy_expert_prefill_weights = ModelArgs._legacy_expert_prefill_weights
     a.weight_cache_is_complete = types.MethodType(ModelArgs.weight_cache_is_complete, a)
     a.mark_weight_cache_complete = types.MethodType(ModelArgs.mark_weight_cache_complete, a)
     (tmp_path / "w.tensorbin").write_bytes(b"")  # the marker also needs a tensor file next to it
@@ -134,3 +137,72 @@ def test_marker_before_conventional_entry(tmp_path):
     assert a.weight_cache_is_complete("bf8", fused_decode=False)
     a.mark_weight_cache_complete("bf8", fused_decode=True)  # rewritten by a fused build: still recorded
     assert a.weight_cache_is_complete("bf8", fused_decode=False)
+
+
+def test_conventional_weights_kept_only_for_same_dense_settings(tmp_path, monkeypatch):
+    """A conventional build for dense weights A, then a fused-only build for B: B's conventional files were never
+    written, so a later non-fused build for B loads the HF weights (and A's conventional entry is not carried)."""
+    monkeypatch.setenv(DENSE, "hf://o/r@revA/dense.pt")
+    a = _args(tmp_path)
+    a.mark_weight_cache_complete("bf8", fused_decode=False)
+    monkeypatch.setenv(DENSE, "hf://o/r@revB/dense.pt")
+    a.mark_weight_cache_complete("bf8", fused_decode=True)
+    assert a.weight_cache_is_complete("bf8", fused_decode=True)
+    assert not a.weight_cache_is_complete("bf8", fused_decode=False)
+    a.mark_weight_cache_complete("bf8", fused_decode=False)  # B's conventional build writes them
+    a.mark_weight_cache_complete("bf8", fused_decode=True)
+    assert a.weight_cache_is_complete("bf8", fused_decode=False)
+
+
+def test_conventional_weights_kept_only_for_same_layers(tmp_path):
+    """Recorded weight sets of a build of another layer count do not cover this one's layers."""
+    _args(tmp_path, n_layers=12).mark_weight_cache_complete("bf8", fused_decode=False)
+    a = _args(tmp_path)
+    a.mark_weight_cache_complete("bf8", fused_decode=True)
+    assert a.weight_cache_is_complete("bf8", fused_decode=True)
+    assert not a.weight_cache_is_complete("bf8", fused_decode=False)
+
+
+def test_routed_gptq_fused_cache_lacks_per_expert_weights(tmp_path, monkeypatch):
+    """A fused build with the GPTQ routed prefill experts runs every prefill on them and does not write the per-expert
+    prefill weights (mlp.py routed_only_prefill). The same fused model with GPT_OSS_ROUTED_PREFILL=0 (no routed experts)
+    loads those weights, so it loads the HF weights once to write them."""
+    monkeypatch.setenv(PREFILL_GPTQ, "1")
+    routed = _args(tmp_path, routed="1:gptq2")
+    routed.mark_weight_cache_complete("bf8", fused_decode=True)  # only routed GPTQ fused builds wrote this cache
+    assert routed.weight_cache_is_complete("bf8", fused_decode=True)
+    plain = _args(tmp_path, routed=None)  # GPT_OSS_ROUTED_PREFILL=0
+    assert not plain.weight_cache_is_complete("bf8", fused_decode=True)
+    plain.mark_weight_cache_complete("bf8", fused_decode=True)  # that fused build loaded the HF weights
+    assert plain.weight_cache_is_complete("bf8", fused_decode=True)
+    routed.mark_weight_cache_complete("bf8", fused_decode=True)  # a later routed GPTQ build keeps them recorded
+    assert plain.weight_cache_is_complete("bf8", fused_decode=True)
+
+
+def test_per_expert_weights_of_a_conventional_build_count(tmp_path, monkeypatch):
+    """A conventional build writes the per-expert prefill weights: a routed GPTQ fused build afterwards keeps them."""
+    monkeypatch.setenv(PREFILL_GPTQ, "1")
+    _args(tmp_path).mark_weight_cache_complete("bf8", fused_decode=False)
+    _args(tmp_path, routed="1:gptq2").mark_weight_cache_complete("bf8", fused_decode=True)
+    assert _args(tmp_path).weight_cache_is_complete("bf8", fused_decode=True)
+    assert _args(tmp_path).weight_cache_is_complete("bf8", fused_decode=False)
+
+
+def test_marker_before_per_expert_entry(tmp_path, monkeypatch):
+    """A marker without the per-expert entry: assumed written unless it records GPTQ routed prefill experts."""
+    a = _args(tmp_path)
+    a.mark_weight_cache_complete("bf8", fused_decode=False)
+    a.mark_weight_cache_complete("bf8", fused_decode=True)
+    marker = tmp_path / a.WEIGHT_CACHE_MARKER
+    meta = json.loads(marker.read_text())
+    del meta["expert_prefill_weights"]
+    marker.write_text(json.dumps(meta))
+    assert a.weight_cache_is_complete("bf8", fused_decode=True)
+    meta["routed_prefill_weights"] = "1:gptq2"
+    marker.write_text(json.dumps(meta))
+    assert not a.weight_cache_is_complete("bf8", fused_decode=True)
+    # the routed GPTQ fused model itself does not read them
+    monkeypatch.setenv(PREFILL_GPTQ, "1")
+    meta["routed_prefill_settings"] = {PREFILL_GPTQ: "1"}
+    marker.write_text(json.dumps(meta))
+    assert _args(tmp_path, routed="1:gptq2").weight_cache_is_complete("bf8", fused_decode=True)

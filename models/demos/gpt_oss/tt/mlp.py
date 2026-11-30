@@ -208,6 +208,7 @@ class MLP:
                 dense_decode_tokens=DENSE_MOE_TOKENS if self.dense_decode else None,
                 decode_weight_dtype=routed_decode_weights_dtype(layer_idx),
                 prefill_weights=not routed_only_prefill,
+                layer_idx=layer_idx,
             )
 
         # Routed top-k prefill experts (experts/prefill_routed.py): only the routed (token, expert) pairs are computed,
@@ -252,8 +253,10 @@ class MLP:
 
         Any prefill qualifies: its leading dims and rows are flattened into one [1, 1, R, H] sequence (the experts are
         per token), stacked by user when batch_size > 1 (the routed path reduces per user, so each user's S = R / B
-        rows are padded alike). Each user is padded to whole 32-row tiles (64 rows for an odd B, so the total is a
-        multiple of 64), and further in those steps until the B users hold at least the routed minimum."""
+        rows are padded alike). Each user is padded to a multiple of 64 rows; for B > 1 also to a whole number of
+        32-row tiles per device of the mesh row (128 rows on 1x4), since batched_prefill.per_user_reduce reduce-scatters
+        each user's rows and reduce_scatter_minimal_direct rejects tiles that do not split over the devices (64 rows on
+        1x4). Then further in those steps until the B users hold at least the routed minimum."""
         if self.routed_prefill is None or not prefill_gptq_enabled():
             return None
         dims = [shape[i] for i in range(len(shape))]
@@ -262,7 +265,9 @@ class MLP:
         rows = math.prod(dims[:-1])
         if rows % batch_size:
             return None
-        step = ROUTED_PREFILL_SEQ_MULTIPLE // 2 if batch_size % 2 == 0 else ROUTED_PREFILL_SEQ_MULTIPLE
+        step = ROUTED_PREFILL_SEQ_MULTIPLE
+        if batch_size > 1:
+            step = math.lcm(step, ttnn.TILE_SIZE * self.routed_prefill.num_devices)
         per_user = -(-(rows // batch_size) // step) * step
         per_user = max(per_user, -(-self.routed_prefill.min_seq // (batch_size * step)) * step)
         return per_user if self.routed_prefill.supports([1, 1, batch_size * per_user, dims[-1]]) else None

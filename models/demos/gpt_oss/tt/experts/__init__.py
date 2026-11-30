@@ -60,6 +60,7 @@ class Experts:
         dense_decode_tokens=None,
         decode_weight_dtype=None,
         prefill_weights=True,
+        layer_idx=None,
     ):
         """
         Initialize expert layers.
@@ -82,6 +83,8 @@ class Experts:
             prefill_weights: Load the per-expert prefill weights. False when every prefill runs on the routed
                 experts (experts/prefill_routed.py, MLP.__call__ pads any prefill into it): they would be an unused
                 copy of the experts.
+            layer_idx: Decoder layer index (the per-layer GPT_OSS_DECODE_EXPERTS_SPLIT / GPT_OSS_DECODE_SPLIT_RANKS
+                settings of the fused decode streams).
         """
         self.config = config
         self.mesh_config = mesh_config
@@ -121,6 +124,7 @@ class Experts:
                 mesh_config=mesh_config,
                 weight_dtype=self.decode_weight_dtype,
                 tensor_cache_path=tensor_cache_path,
+                layer_idx=layer_idx,
             )
             self.decode_stream = ccl_manager.get_decode_expert_stream(
                 config.hidden_size,
