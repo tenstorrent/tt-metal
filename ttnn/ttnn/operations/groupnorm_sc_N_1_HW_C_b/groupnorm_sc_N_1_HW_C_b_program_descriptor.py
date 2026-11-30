@@ -355,7 +355,8 @@ class CoreWork:
     ops: list = field(default_factory=list)  # op words (OP_*), shard row order
     staged: list = field(default_factory=list)  # RM: (shard stick, position in its tile row, sticks) per staged row
     rm_credit_pages: int = 0  # RM: shard FIFO pages stepped through (full tile rows + skipped positions)
-    pilot_cols: list = field(default_factory=list)  # logical x of the unit's columns (pilot k sources)
+    # The band-first core of each of the unit's columns (pilot k sources; logical coordinates, any grid orientation)
+    pilot_cores: list = field(default_factory=list)
     w_valid: int = 0  # TILE: channel tiles holding data (the rest of the slice is padding)
 
 
@@ -409,7 +410,10 @@ class GroupNormPlan:
     stage_pages: int = 0  # RM staged tile rows + k-fill template (alias group F)
     # SFPU lane mask after the column collapse: sharded RM padded last column; interleaved C % 32 != 0 (last slice)
     col_mask: bool = False
-    mcast_row_major: bool = False  # unit = whole grid width x band rows (groups straddle core columns)
+    # Sharded: the physical core order a statistic unit is a consecutive run in (the stats mcast groups' order).
+    # BLOCK_SHARDED ROW_MAJOR: column bands -> ColumnMajor; band rows x the grid width (groups straddle core columns)
+    # -> RowMajor. COL_MAJOR swaps both; HEIGHT_SHARDED follows its orientation (ROW_MAJOR -> RowMajor).
+    mcast_row_major: bool = False
     ring_pages: int = 0  # RM ops path: the tilized ring holds every piece's tile rows
     pilot_cols: int = 1  # sharded: core columns of a statistic unit (the RM pilot's span reads, one per column)
     fmt: Formats = field(default_factory=Formats)  # page formats (Refinement 4)
@@ -725,7 +729,17 @@ def _plan_sharded(input_tensor, num_groups, *, has_gamma, has_beta, in_place, tu
     bands split the grid rows only where a core-row boundary is an image boundary, so a core's rows may hold
     several image segments (one statistic set each; the unit root finalizes one per image of the band). Padded
     edges: only valid rows / channels contribute (TILE: whole tiles; RM: a partial or image-mixed tile row is
-    staged k-filled, a padded last column is lane-masked after the column collapse)."""
+    staged k-filled, a padded last column is lane-masked after the column collapse).
+
+    Refinement 12: the plan works on a *logical* shard grid - gx channel slices x gy row slices, shard (ly, lx) =
+    rows [ly*sh, ..) x channels [lx*sw, ..) - and core_of(lx, ly) places it on a physical core:
+      - BLOCK_SHARDED ROW_MAJOR: gx = grid width, gy = grid height, core (x0 + lx, y0 + ly);
+      - BLOCK_SHARDED COL_MAJOR: the axes swap - the grid's x splits the rows, its y splits C: gx = grid height,
+        gy = grid width, core (x0 + ly, y0 + lx);
+      - HEIGHT_SHARDED: gx = 1 (every shard holds all C channels), gy = the grid's cores, shard ly on the ly-th
+        core in the orientation's order (ROW_MAJOR: row-major over the rectangle).
+    Every unit (a logical column band, or band rows x every column) is then a run of consecutive cores in one
+    physical core order (mcast_row_major), the order the stats multicast groups are cut in."""
     mem = input_tensor.memory_config()
     spec = mem.shard_spec
     N, _, HW, C = tuple(input_tensor.shape)
@@ -734,17 +748,55 @@ def _plan_sharded(input_tensor, num_groups, *, has_gamma, has_beta, in_place, tu
     sh, sw = int(spec.shape[0]), int(spec.shape[1])
     bbox = spec.grid.bounding_box()
     x0, y0 = bbox.start.x, bbox.start.y
-    gx, gy = bbox.end.x - x0 + 1, bbox.end.y - y0 + 1
+    bw, bh_grid = bbox.end.x - x0 + 1, bbox.end.y - y0 + 1  # the physical shard-grid rectangle
     is_rm = input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT
+    height = mem.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    col_major = spec.orientation == ttnn.ShardOrientation.COL_MAJOR
 
     def refuse(why):
-        raise NotImplementedError(f"groupnorm_sc_N_1_HW_C_b: block-sharded input: {why}")
+        kind = "height-sharded" if height else "block-sharded"
+        raise NotImplementedError(f"groupnorm_sc_N_1_HW_C_b: {kind} input: {why}")
 
     if mem.buffer_type != ttnn.BufferType.L1:
         refuse("only L1 shards are supported")
-    if spec.orientation != ttnn.ShardOrientation.ROW_MAJOR or spec.grid.num_cores() != gx * gy:
-        refuse("the shard grid must be one ROW_MAJOR rectangle")
+    if mem.memory_layout not in (ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED):
+        refuse(f"memory layout {mem.memory_layout} is not supported")
+    if spec.grid.num_cores() != bw * bh_grid:
+        refuse("the shard grid must be one rectangle")
+    # Logical grid (gx channel slices x gy row slices) -> physical core. lrow_along_x: consecutive row slices advance
+    # along the grid's x (so a unit along the row slices is a RowMajor run of cores).
+    if height:
+        if sw != C:
+            refuse(f"a height shard must hold all {C} channels (shard width {sw})")
+        gx, gy = 1, bw * bh_grid
+        lrow_along_x = not col_major
+
+        def core_of(lx, ly):
+            if col_major:
+                return ttnn.CoreCoord(x0 + ly // bh_grid, y0 + ly % bh_grid)
+            return ttnn.CoreCoord(x0 + ly % bw, y0 + ly // bw)
+
+    elif col_major:
+        gx, gy = bh_grid, bw
+        lrow_along_x = True
+
+        def core_of(lx, ly):
+            return ttnn.CoreCoord(x0 + ly, y0 + lx)
+
+    else:
+        gx, gy = bw, bh_grid
+        lrow_along_x = False
+
+        def core_of(lx, ly):
+            return ttnn.CoreCoord(x0 + lx, y0 + ly)
+
     NHW = N * HW
+    if height and (gy - 1) * sh >= NHW:
+        # More cores than shards (native's BH 10x7 helper grid for 64 shards; feature_spec shard_fit=sparse).
+        refuse(
+            f"{gy} cores for {_ceil_div(NHW, sh)} shards of {sh} rows (sparse grid): every core of the shard grid "
+            "must hold rows"
+        )
     vrows = [min(sh, NHW - y * sh) for y in range(gy)]
     vcols = [min(sw, C - x * sw) for x in range(gx)]
     if min(vrows) <= 0 or min(vcols) <= 0:
@@ -927,7 +979,9 @@ def _plan_sharded(input_tensor, num_groups, *, has_gamma, has_beta, in_place, tu
         ops_path=ops_path,
         stage_pages=stage_pages if ops_path else 0,
         col_mask=col_mask,
-        mcast_row_major=not split_cols,
+        # A unit along the row slices (split_cols) runs along the physical axis the row slices advance on; a unit
+        # of band rows x every column runs along the other one (BLOCK_SHARDED only: a height shard holds all of C).
+        mcast_row_major=lrow_along_x if split_cols else not lrow_along_x,
         ring_pages=max(ring_rows) * W if (is_rm and ops_path) else 0,
         pilot_cols=cl_cols,
         fmt=fmt,
@@ -951,14 +1005,14 @@ def _plan_sharded(input_tensor, num_groups, *, has_gamma, has_beta, in_place, tu
             slot = (y - yb) if split_cols else (y - yb) * gx + x
             plan.work.append(
                 CoreWork(
-                    core=ttnn.CoreCoord(x0 + x, y0 + y),
+                    core=core_of(x, y),
                     unit_start=segs[0][0] * gx + x,
                     num_blocks=1,
                     row_start=0,
                     rows_core=rows_full[y],  # whole tile rows (TILE: the valid ones; RM K < B: every one)
                     is_root=int(slot == 0),
                     slot=slot,
-                    root=ttnn.CoreCoord(x0 + cx0, y0 + yb),
+                    root=core_of(cx0, yb),
                     xs=xs,
                     vc=vcols[x],
                     l0=xs // Cg - g_lo,
@@ -970,11 +1024,16 @@ def _plan_sharded(input_tensor, num_groups, *, has_gamma, has_beta, in_place, tu
                     ops=ops,
                     staged=staged,
                     rm_credit_pages=rm_credit_pages,
-                    pilot_cols=[x0 + c for c in range(cx0, cx0 + cl_cols)],
+                    pilot_cores=[core_of(c, yb) for c in range(cx0, cx0 + cl_cols)],
                     w_valid=W if is_rm else vcols[x] // 32,
                 )
             )
     return plan
+
+
+def _virt_xy(device, core):
+    v = device.worker_core_from_logical_core(core)
+    return v.x, v.y
 
 
 def _used_core_range_set(num_cores, grid_x):
@@ -1243,8 +1302,8 @@ def create_program_descriptor(plan, input_tensor, output_tensor, *, gamma=None, 
             wk.off0,
             wk.g_unit,
             wk.rm_credit_pages,
-            len(wk.pilot_cols),
-            *[device.worker_core_from_logical_core(ttnn.CoreCoord(cx, wk.root.y)).x for cx in wk.pilot_cols],
+            len(wk.pilot_cores),
+            *[v for pc in wk.pilot_cores for v in _virt_xy(device, pc)],
             len(wk.staged),
             *[v for trip in wk.staged for v in trip],
         ]
@@ -1338,9 +1397,11 @@ def create_program_descriptor(plan, input_tensor, output_tensor, *, gamma=None, 
     descriptor = ttnn.ProgramDescriptor(kernels=[], semaphores=[gather_sem], cbs=cbs)
 
     # Stats multicast: one channel over all used cores, groups of cpi consecutive cores, sender = slot 0 (the
-    # unit root). DRAM: units are row-major core runs; sharded: a unit is a grid-column segment of one image band
-    # (ColumnMajor), or the band's whole grid rows when groups straddle core columns (RowMajor). cpi == 1
-    # degenerates to the sender's local copy.
+    # unit root). DRAM: units are row-major core runs; sharded: a unit is a run of consecutive cores in the order
+    # plan.mcast_row_major names (BLOCK_SHARDED ROW_MAJOR: a grid-column segment of one image band, ColumnMajor, or
+    # the band's whole grid rows when groups straddle core columns, RowMajor; COL_MAJOR swaps them; HEIGHT_SHARDED:
+    # the band's shards in the grid orientation's order - one rectangle when a unit fills the grid, else the helper
+    # splits a group that wraps a grid row into several multicasts). cpi == 1 degenerates to the sender's local copy.
     mcast = ttnn.Mcast(
         device,
         ttnn.McastConfig(noc=ttnn.NOC.NOC_1, handshake=True),

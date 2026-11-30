@@ -447,7 +447,7 @@ Bullet 2 FAIL: acceptance/refinement tests failing:
   - Proposed golden fix: add `out_mem="default"` to that dict.
   - The op cannot supply the axis. An `out_mem` tagger would collapse the cartesian onto one value and drop every L1-output cell.
 
-### [ ] Refinement 12 — L1 HEIGHT_SHARDED input (TILE + ROW_MAJOR, in place + out of place, even + ragged shards) and COL_MAJOR block-shard orientation
+### [x] Refinement 12 — L1 HEIGHT_SHARDED input (TILE + ROW_MAJOR, in place + out of place, even + ragged shards) and COL_MAJOR block-shard orientation
 
 **Goal**:
 - Add `ttnn.TensorMemoryLayout.HEIGHT_SHARDED` to `SUPPORTED["memory_layout"]`, with `shard_fit ∈ {even, ragged}` and `in_place ∈ {False, True}`, for bf16 input with γ/β bf16 RM.
@@ -542,6 +542,18 @@ Target callers (census §1 #3, §3) and their shapes, all `[N,1,NHW,C]`:
 - The three regression tests pass, and the OFT stem plans without a refusal.
 - R1–R7 and R11 cells stay green. Sharded and DRAM perf cases are within noise.
 - `--dev` passes, `verify_supported` is clean, and `l1_ledger.md` is current.
+
+**Outcome**: Done (2026-11-30).
+- `SUPPORTED["memory_layout"]` += `HEIGHT_SHARDED` and `SUPPORTED["shard_orientation"]` += `COL_MAJOR`. EXCLUSIONS for HEIGHT_SHARDED mirror BLOCK_SHARDED's scope-parks: fp32, bf8b, TILE γ/β, hw / c non-aligned.
+- **Realization.** `_plan_sharded` plans every sharded input on one logical grid (`gx` channel slices × `gy` row slices) and places shards with `core_of`.
+  - HS is `gx = 1` with shards in the orientation's core order; COL_MAJOR transposes the grid's axes.
+  - Each unit is a run of consecutive cores in the physical order `mcast_row_major` names. An `N = 1` HS unit is one rectangle multicast; a row-wrapping band is lowered by the Mcast helper to one multicast per row segment.
+  - The one kernel change: the reader's pilot sources are `(x, y)` pairs.
+  - Sparse HS grids are refused (`NotImplementedError`).
+- **Slice.** 204/204 new HS / COL cells pass plain and `--dev`, as do the 9/9 R12 LOOSE cases at `PERF_TOLERANCE`. The 24 `hw_non_aligned` HS / COL cells, which include the only `ragged`-tagged ones, xfail as EXCLUSIONS. 288/288 prior BS golden cells and the sharded / ragged / Phase 0 / out_mem unit files stay green, and the new unit file passes 27/27 under `--dev`.
+- **Speed.** The R12 cases run 3.84×–65.7× faster than native: OFT stem 50.0 µs vs 928 µs; unet_3d 131072×32 20.7 µs vs 427 µs; COL 480×512 TILE 7.2 µs vs 27.6 µs. BS guards are within noise (+0.2…+0.9%).
+- **L1.** The OFT stem plans stream-free (`K = B = 1`) with 614 KB to spare in place.
+- The queue's regression tests are not in the read-only golden `test_regression.py`, so they live in `test_groupnorm_sc_N_1_HW_C_b_height_sharded.py`. `verify_supported` runs in the harness. Its inputs were checked here: no XPASS, no wrong-mode xfail. The 8 pre-existing `test_regression.py` XPASS(strict) are R11's documented golden bug.
 
 ### [ ] Refinement 8 — Speed up the SDXL U-Net / refiner resnet norms (block-sharded RM, in place, 8×8)
 

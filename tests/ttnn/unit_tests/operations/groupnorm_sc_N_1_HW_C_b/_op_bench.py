@@ -212,12 +212,13 @@ def test_bench_sharded_inplace(device, name, shape, G, grid, layout, eps):
     _bench_sharded(device, shape, G, grid, layout, eps, in_place=True)
 
 
-def _bench_sharded(device, shape, G, grid, layout, eps, *, in_place):
-    from eval.golden_tests.groupnorm_sc_N_1_HW_C_b.helpers import block_shard_memory_config
+def _bench_sharded(device, shape, G, grid, layout, eps, *, in_place, kind="BS"):
+    """kind: the INPUTS shard kind - "BS" (BLOCK_SHARDED ROW_MAJOR), "COL" (BLOCK_SHARDED COL_MAJOR), "HS"."""
+    from eval.golden_tests.groupnorm_sc_N_1_HW_C_b.helpers import shard_memory_config
 
     torch.manual_seed(0)
     C = shape[-1]
-    mem = block_shard_memory_config(shape, grid, layout=layout, dtype=ttnn.bfloat16, device=device)
+    mem = shard_memory_config((shape, G, grid, kind), layout=layout, dtype=ttnn.bfloat16, device=device)
     x = ttnn.from_torch(
         torch.randn(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=mem
     )
@@ -308,3 +309,28 @@ C_NON_ALIGNED_CASES = [
 @pytest.mark.parametrize("name, shape, G, layout, eps", C_NON_ALIGNED_CASES, ids=[c[0] for c in C_NON_ALIGNED_CASES])
 def test_bench_c_non_aligned(device, name, shape, G, layout, eps):
     _bench(device, shape, G, layout, eps)
+
+
+# Refinement 12: L1 HEIGHT_SHARDED (unet_3d on its WH 8x8 helper grid, OFT on 5x4) and BLOCK_SHARDED COL_MAJOR (OFT
+# layer4 / bn32 on 5x4): the LOOSE PERF FOCUS cases with the callers' layout / in-place form (native BH ns in
+# feature_spec.MEASURED_NS_BLACKHOLE).
+R12_CASES = [
+    # name, shape, G, grid, kind, layout, in_place, eps
+    ("unet3d_hs_rm_ip_131072x32_g8", (1, 1, 131072, 32), 8, (8, 8), "HS", ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    ("unet3d_hs_rm_ip_16384x64_g8", (1, 1, 16384, 64), 8, (8, 8), "HS", ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    ("unet3d_hs_rm_ip_2048x128_g16", (1, 1, 2048, 128), 16, (8, 8), "HS", ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    ("oft_hs_rm_ip_122880x32_g8", (1, 1, 122880, 32), 8, (5, 4), "HS", ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    ("oft_hs_tile_30720x64_g16", (1, 1, 30720, 64), 16, (5, 4), "HS", ttnn.TILE_LAYOUT, False, 1e-5),
+    ("oft_hs_tile_1920x256_g16", (1, 1, 1920, 256), 16, (5, 4), "HS", ttnn.TILE_LAYOUT, False, 1e-5),
+    ("oft_hs_rm_ip_7680x256_g16", (1, 1, 7680, 256), 16, (5, 4), "HS", ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    ("oft_bs_col_tile_480x512_g16", (1, 1, 480, 512), 16, (5, 4), "COL", ttnn.TILE_LAYOUT, False, 1e-5),
+    ("oft_bs_col_rm_ip_480x256_g16", (1, 1, 480, 256), 16, (5, 4), "COL", ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    # ROW_MAJOR block-sharded twins of the COL_MAJOR pair (the same shards, the grid transposed: 4x5)
+    ("oft_bs_rowmajor_tile_480x512_g16", (1, 1, 480, 512), 16, (4, 5), "BS", ttnn.TILE_LAYOUT, False, 1e-5),
+    ("oft_bs_rowmajor_rm_ip_480x256_g16", (1, 1, 480, 256), 16, (4, 5), "BS", ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+]
+
+
+@pytest.mark.parametrize("name, shape, G, grid, kind, layout, in_place, eps", R12_CASES, ids=[c[0] for c in R12_CASES])
+def test_bench_r12(device, name, shape, G, grid, kind, layout, in_place, eps):
+    _bench_sharded(device, shape, G, grid, layout, eps, in_place=in_place, kind=kind)

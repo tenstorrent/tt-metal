@@ -243,8 +243,10 @@ void kernel_main() {
     const uint32_t rows_core = get_arg_val<uint32_t>(arg++);
     const uint32_t resident_chunks = get_arg_val<uint32_t>(arg++);
     const uint32_t is_root = get_arg_val<uint32_t>(arg++);
-    const uint32_t root_x = get_arg_val<uint32_t>(arg++);  // SHARDED: unit root (virtual), first core row of the band
-    const uint32_t root_y = get_arg_val<uint32_t>(arg++);
+    // The unit root (virtual). Unused here since Refinement 12 (the pilot sources carry their own coordinates); kept
+    // so the reader / writer RT layouts stay aligned.
+    [[maybe_unused]] const uint32_t root_x = get_arg_val<uint32_t>(arg++);
+    [[maybe_unused]] const uint32_t root_y = get_arg_val<uint32_t>(arg++);
     const uint32_t out_addr = get_arg_val<uint32_t>(arg++);
     // Sharded slice geometry (interleaved: derived per block below). Lanes count the statistic unit's groups.
     const uint32_t sh_xs = get_arg_val<uint32_t>(arg++);    // first channel of the slice
@@ -253,9 +255,11 @@ void kernel_main() {
     const uint32_t sh_off0 = get_arg_val<uint32_t>(arg++);  // its offset inside that group
     const uint32_t g_unit = get_arg_val<uint32_t>(arg++);   // group lanes of the unit
     const uint32_t rm_credit_pages = get_arg_val<uint32_t>(arg++);
-    const uint32_t n_cols = get_arg_val<uint32_t>(arg++);  // the unit's core columns (pilot sources), virtual x
+    // The unit's core columns: the band-first core of each (pilot sources), virtual (x, y) pairs. Refinement 12: a
+    // COL_MAJOR / HEIGHT_SHARDED grid places them off the root's physical row, so each carries its own y.
+    const uint32_t n_cols = get_arg_val<uint32_t>(arg++);
     const uint32_t cols_arg = arg;
-    arg += n_cols;
+    arg += 2 * n_cols;
     const uint32_t n_staged = get_arg_val<uint32_t>(arg++);  // RM staged rows: (shard stick, position, sticks)
     const uint32_t staged_arg = arg;
 
@@ -546,8 +550,9 @@ void kernel_main() {
                     }
                     const uint32_t b0 = (kv[lc] * 2) & ~15u;
                     const uint32_t b1 = (kv[l - 1] * 2 + 2 + 15) & ~15u;
-                    const uint32_t src_x = get_arg_val<uint32_t>(cols_arg + col);
-                    noc_async_read(get_noc_addr(src_x, root_y, in_addr + b0), staging + pos, b1 - b0);
+                    const uint32_t src_x = get_arg_val<uint32_t>(cols_arg + 2 * col);
+                    const uint32_t src_y = get_arg_val<uint32_t>(cols_arg + 2 * col + 1);
+                    noc_async_read(get_noc_addr(src_x, src_y, in_addr + b0), staging + pos, b1 - b0);
                     for (uint32_t j = lc; j < l; ++j) {
                         kv[j] = (pos + kv[j] * 2 - b0) >> 1;
                     }
@@ -566,7 +571,11 @@ void kernel_main() {
                     kv[l] = l * (PILOT_SLOT_BYTES / 2) + ((off & 15) >> 1);
                     if (col != state_col) {
                         noc_async_read_one_packet_set_state(
-                            get_noc_addr(get_arg_val<uint32_t>(cols_arg + col), root_y, in_addr), PILOT_SLOT_BYTES);
+                            get_noc_addr(
+                                get_arg_val<uint32_t>(cols_arg + 2 * col),
+                                get_arg_val<uint32_t>(cols_arg + 2 * col + 1),
+                                in_addr),
+                            PILOT_SLOT_BYTES);
                         state_col = col;
                     }
                     noc_async_read_one_packet_with_state(in_addr + (off & ~15u), staging + l * PILOT_SLOT_BYTES);

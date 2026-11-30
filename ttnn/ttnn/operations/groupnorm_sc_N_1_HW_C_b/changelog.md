@@ -1220,3 +1220,84 @@ Ragged shards (newly supported; the base op refuses them) vs the same tensor thr
     - The op cannot supply the axis. An `out_mem` INPUT_TAGGER would make `cartesian()` stop iterating it, and every L1-output golden cell would collapse onto one value (the registry model's "cartesian collapse").
     - **Proposed golden fix (for a human — the golden suite is read-only):** add `out_mem="default"` to the axes dict in `test_regression.py::_xfail_unless_supported`.
 - Tests added: none. The three scratch probes were relocated to `tests/.../probes/`.
+
+## Refinement 12 — L1 HEIGHT_SHARDED input (TILE + ROW_MAJOR, in place + out of place, even + ragged shards) and COL_MAJOR block-shard orientation
+- Date: 2026-11-30
+- What was done:
+  - **One logical shard grid for every sharded input.** `_plan_sharded` now plans on a logical grid of `gx` channel slices × `gy` row slices and places shard `(ly, lx)` with `core_of(lx, ly)`:
+    - BLOCK_SHARDED ROW_MAJOR: unchanged, `(x0 + lx, y0 + ly)`.
+    - BLOCK_SHARDED COL_MAJOR: the grid's axes swap. `gx` = grid height, `gy` = grid width, and the core is `(x0 + ly, y0 + lx)`.
+    - HEIGHT_SHARDED: `gx = 1` and `sw = C`, so every core-column boundary is a group boundary and lanes `= G ≤ 32`. `gy` = the grid's cores. Shard `ly` sits on the `ly`-th core in the orientation's order: row-major for ROW_MAJOR, column-major for COL_MAJOR.
+    - Units, slots, image bands, segments, staged / ragged rows, residency and `shard_fit` are all R1–R3 logic, run on the logical grid. A HEIGHT_SHARDED tensor is the block-sharded model with one column, as the verifier sketched.
+  - **Topology.** Every statistic unit is a run of consecutive cores in one physical order, `plan.mcast_row_major`:
+    - A unit along the row slices runs along the axis the row slices advance on: ColumnMajor for BLOCK ROW_MAJOR (as before), RowMajor for BLOCK COL_MAJOR and HS ROW_MAJOR, ColumnMajor for HS COL_MAJOR.
+    - A unit of band rows × every column (groups straddle core columns, R3) runs along the other axis.
+    - The stats `ttnn.Mcast` cuts its `cpi`-core groups in that order, with the root (slot 0) first. An HS unit that fills the rectangle (`N = 1`: unet_3d's 64 cores, OFT's 20) is one rectangle multicast. A band that wraps a grid row (`N > 1`, e.g. 6-core bands on 4×3) is an irregular group, which the helper lowers to one multicast per row segment.
+    - The gather is unchanged: each core unicasts its partial rows to the root's slot rows, `R = ceil(unit cores / 32)`.
+  - **Kernel change: one.** The reader's pilot sources are now passed as virtual `(x, y)` pairs; before, only `x` was passed and `root_y` was assumed. A COL_MAJOR unit's band-first cores form a physical column, so they no longer share the root's row. An HS unit's only pilot source is its own root. The writer and compute kernels are unchanged.
+  - **Sparse HS grids** (more cores than shards) are refused with `NotImplementedError` ("... (sparse grid) ..."), the same structural refusal as native's TT_FATAL.
+  - **Registry.**
+    - `SUPPORTED["memory_layout"]` += `HEIGHT_SHARDED`, and `SUPPORTED["shard_orientation"]` += `"COL_MAJOR"`.
+    - EXCLUSIONS for HEIGHT_SHARDED now mirror BLOCK_SHARDED's scope-parks: fp32 / bf8b input, fp32 / bf8b / TILE γ/β, plus `hw_non_aligned` and `c_non_aligned`, which were already excluded.
+    - `validate()` reads the shard orientation from the tensor, so an HS COL_MAJOR caller is classed correctly. In-place's `ValueError` now says "sharded".
+  - **Reused / added.**
+    - Reused: R1–R3's whole sharded planner, the zero-copy shard CBs, the in-place aliasing, the ragged / staged-row machinery, the gather, the `ttnn.Mcast` channel, and every kernel path.
+    - Added: `core_of` and `lrow_along_x` in `_plan_sharded`, `_virt_xy`, the reader's pilot `(x, y)` pairs, and the registry lines.
+    - No new CB, kernel file or descriptor branch.
+- Accuracy achieved (γ+β bf16 RM, randn): PCC ≥ 0.999997 and relative RMS 0.0018–0.0025 on:
+  - HS 131072×32 G8 8×8 RM in place: 0.00201;
+  - HS 122880×32 G8 5×4 RM in place: 0.00236;
+  - HS 30720×64 G16 5×4 TILE: 0.00246;
+  - HS 4096×1024 G32 8×4 TILE: 0.00209;
+  - HS 4096×256 G1 8×4 RM: 0.00216;
+  - HS 2×1024×128 G16 4×2 RM in place: 0.00189;
+  - COL 480×512 G16 5×4 TILE: 0.00204;
+  - COL 480×256 G16 5×4 RM in place: 0.00180;
+  - COL 1024×1280 G32 8×8 RM in place: 0.00195.
+  - `test_hs_offset_heavy[*-mean5 / mean10]` passes at the default bf16 tolerance.
+- Device time (BH, one fresh-cache run per case, `_op_bench.py::test_bench_r12`; native = `MEASURED_NS_BLACKHOLE`):
+
+| Case | This op (ns) | Native (ns) | Speed-up |
+|---|---|---|---|
+| `unet3d_hs_rm_ip_131072x32_g8` | 20 715 | 426 810 | 20.6× |
+| `unet3d_hs_rm_ip_16384x64_g8` | 9 122 | 297 866 | 32.7× |
+| `unet3d_hs_rm_ip_2048x128_g16` | 8 544 | 561 133 | 65.7× |
+| `oft_hs_rm_ip_122880x32_g8` | 50 041 | 928 216 | 18.5× |
+| `oft_hs_tile_30720x64_g16` | 18 623 | 526 141 | 28.3× |
+| `oft_hs_tile_1920x256_g16` | 13 353 | 221 096 | 16.6× |
+| `oft_hs_rm_ip_7680x256_g16` | 22 106 | 291 515 | 13.2× |
+| `oft_bs_col_tile_480x512_g16` | 7 170 | 27 562 | 3.84× |
+| `oft_bs_col_rm_ip_480x256_g16` | 6 562 | 27 810 | 4.24× |
+
+  - **COL_MAJOR vs ROW_MAJOR.** Each COL_MAJOR case is within noise of its ROW_MAJOR twin: the same shards on the transposed 4×5 grid run 7 016 ns (TILE) and 6 388 ns (RM in place), so COL_MAJOR is +2.2% / +2.7%. The only difference is that the stats multicast runs along a physical row rather than a column.
+  - **Block-sharded guards** (same session, against R3's recorded numbers), all within noise:
+    - `unet_rm_ip_1024x1280`: 10 916 ns vs 10 841 (+0.7%);
+    - `unet_tile_ip_1024x1280`: 8 868 vs 8 791 (+0.9%);
+    - `unet_rm_ip_16384x640`: 40 601 vs 40 509 (+0.2%);
+    - `unet_tile_4096x640_4x8`: 15 845 vs 15 744 (+0.6%).
+  - **L1 fit** (`l1_ledger.md` → Refinement 12). The OFT stem (6144×32 RM, the case native needed `negative_mask` for) plans stream-free: `K = B = 1`, the whole 192-tile tilized copy resident, with 614 KB to spare in place and 221 KB out of place. unet_3d 2048×32 has 1.1 MB to spare. The widest HS cell, 4096×1024 G32 RM out of place, has 102 KB.
+- Golden test progress:
+  - All **204/204** newly supported HS / COL cells pass, in plain mode and under `--dev`:
+    - 168 HEIGHT_SHARDED cells, all `tile_aligned`, which tag `shard_fit=even`;
+    - 36 BLOCK_SHARDED COL_MAJOR cells.
+  - All **9/9** R12 LOOSE PERF FOCUS cases pass at `PERF_TOLERANCE`, along with the 13 block-sharded LOOSE cases.
+  - The 24 HS / COL `hw_non_aligned` cells, which include the only `ragged`-tagged ones (`1000`-row images), xfail as EXCLUSIONS. The verifier notes keep hw / c non-aligned on sharded inputs out of scope.
+  - Regression on the edited path:
+    - 288/288 prior BLOCK_SHARDED golden cells (even + ragged);
+    - the sharded, ragged, Phase 0 and out_mem unit files, 76 + 83 tests.
+  - `test_regression.py`: the same 8 pre-existing XPASS(strict) as R11. The golden-suite bug is unchanged: `out_mem` is missing from `_xfail_unless_supported`'s axes dict, and the failures happen identically at HEAD.
+- Issues encountered:
+  - None in the op.
+  - The regression tests the queue names (`test_bs_col_major_output_spec`, `test_hs_program_cache_fresh_address`, `test_hs_offset_heavy`, `test_hs_sparse_grid_refused`) do not exist in the read-only golden `test_regression.py`, so they live in the new unit file below.
+  - Finding for the perf rounds: the `C = 32` HS RM cases (`W = 1`) run about 0.25 µs per tile per core. The OFT stem's 192 tiles per core take 50 µs. That is the same per-tile compute cost as the block-sharded RM path (tilize → moments → normalize → untilize at one tile per row), with no HS-specific overhead. The lever is R8's per-call granularity in the RM compute path.
+- Tests added: `tests/ttnn/unit_tests/operations/groupnorm_sc_N_1_HW_C_b/test_groupnorm_sc_N_1_HW_C_b_height_sharded.py`, 27 tests, all passing under `--dev`.
+  - Topology pins, TILE / RM × out of place / in place:
+    - an HS band that wraps a grid row (2×384×64 on 4×3);
+    - HS images straddling a core (3×64×64 on 2×1);
+    - BS COL_MAJOR with groups straddling core rows (1024×1280 on 8×7: a ColumnMajor unit, pilots off the root's row);
+    - HS COL_MAJOR orientation (2×384×64 on 3×4).
+  - `test_bs_col_major_output_spec` (×4).
+  - `test_hs_program_cache_fresh_address[rm-inplace, tile-oop]`.
+  - `test_hs_offset_heavy[{oop, inplace}-{mean5, mean10}]`.
+  - `test_hs_sparse_grid_refused`.
+  - The R12 bench section was added to `_op_bench.py`.
