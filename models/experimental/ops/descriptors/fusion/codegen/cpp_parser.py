@@ -10,6 +10,8 @@ import os
 import re
 from typing import List, Optional, Set, Tuple
 
+from models.experimental.ops.descriptors.fusion.common import _path_within, _tt_metal_home
+
 
 # Matches `void kernel_main() {` with optional ALWI prefix
 _KERNEL_MAIN_RE = re.compile(r"\b(?:ALWI\s+)?void\s+kernel_main\s*\(\s*\)\s*\{")
@@ -193,7 +195,7 @@ def inline_local_includes(source: str, kernel_dir: Optional[str]) -> Tuple[List[
                 inc_path = match.group(1)
                 if inc_path not in inlined:
                     full_inc = os.path.normpath(os.path.join(kernel_dir, inc_path))
-                    if os.path.exists(full_inc):
+                    if os.path.isfile(full_inc) and _path_within(_tt_metal_home(), full_inc):
                         with open(full_inc, "r") as f:
                             inc_content = f.read()
                         # Strip #pragma once and nested local includes
@@ -208,9 +210,10 @@ def inline_local_includes(source: str, kernel_dir: Optional[str]) -> Tuple[List[
                                     nested = nested_match.group(1)
                                     nested_full = os.path.normpath(os.path.join(os.path.dirname(full_inc), nested))
                                     # Only skip nested includes that resolve to
-                                    # local files.  Non-existent paths are kept
-                                    # as-is — they may be system/SDK includes.
-                                    if os.path.exists(nested_full):
+                                    # local files inside TT_METAL_HOME. Other
+                                    # paths are kept as-is — they may be system
+                                    # or SDK includes.
+                                    if os.path.isfile(nested_full) and _path_within(_tt_metal_home(), nested_full):
                                         continue
                             header_lines.append(inc_line)
                         headers.append((full_inc, "\n".join(header_lines)))

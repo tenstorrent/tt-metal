@@ -9,6 +9,7 @@ This module contains foundation types and utility functions used by multiple
 fusion submodules (codegen, cb_allocator, composition, graph).
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -316,12 +317,42 @@ _NOOP_OP = OpDescriptor(
 )
 
 
+def _tt_metal_home() -> str:
+    """Real path of TT_METAL_HOME. Kernel sources are required to live under it."""
+    home = os.environ.get("TT_METAL_HOME")
+    if not home:
+        raise RuntimeError("TT_METAL_HOME must be set; kernel sources must stay inside it")
+    return os.path.realpath(home)
+
+
+def _path_within(root: str, path: str) -> bool:
+    """True when realpath(path) is root or a file under it. Rejects prefix tricks like /tt-metal-other."""
+    root_real = os.path.realpath(root)
+    path_real = os.path.realpath(path)
+    try:
+        return os.path.commonpath([root_real, path_real]) == root_real
+    except ValueError:
+        return False
+
+
+def _require_within_tt_metal_home(path: str) -> str:
+    """Return the real path, or raise if it is not inside TT_METAL_HOME."""
+    home = _tt_metal_home()
+    resolved = os.path.realpath(path)
+    if not _path_within(home, resolved):
+        raise ValueError(f"kernel path {path!r} resolves to {resolved}, outside TT_METAL_HOME ({home})")
+    return resolved
+
+
 __all__ = [
     "BarrierConfig",
     "BarrierSegment",
     "MultiBarrierSpec",
     "_BuildResult",
     "_NOOP_OP",
+    "_path_within",
+    "_require_within_tt_metal_home",
+    "_tt_metal_home",
     "_SemaphoreSpec",
     "_allocate_fusion_semaphore_bank",
     "_core_range_set_to_coords",
