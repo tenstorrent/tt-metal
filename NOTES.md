@@ -84,7 +84,7 @@ Owed either way: `ttp obligation receipt o174 "<evidence>"` once the deliverable
 - First pass: LPIPS mean about 0.09 (max 0.305 cam2_s3), sharpness mean -0.97% (softer on 14 of 20),
   swim x0.991 over 17 counting pairs, off about 68 s a clip, cache about 37 s (23-24 of 49 steps reused).
 
-## Result, 10:20 PST 11-30 (run 3826): the cell FAILS, nothing landed
+## Result, 09:55 PST 11-30 (run 3826): the cell FAILS, nothing landed
 
 - All 40 clips scored at 09:49 PST (post1046 rc 0, `CHECK 20 of 20 pairs`). `out_kf6_f158/table.txt` is final:
   clauses (a), (b), (d) yes; (c) NO: cam2_s15 imaging -0.0146 (line -0.010); `NUMBERS: DO NOT HOLD`.
