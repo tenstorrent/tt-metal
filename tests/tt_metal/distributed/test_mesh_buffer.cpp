@@ -20,6 +20,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2479,3 +2480,82 @@ TEST_F(SDMeshBufferFixture, HostTransferStatsCountOnlyCoreFilteredPages) {
 
 }  // namespace
 }  // namespace tt::tt_metal::distributed::test
+
+// Diagnostic only: DMA a pattern into DRAM several ways and read each back over MMIO, printing what lands.
+TEST_F(SlowDispatchMeshBufferTest, DebugDmaWriteTargets) {
+    auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
+    const ChipId chip = mesh_device_->get_devices()[0]->id();
+    const auto& soc = cluster.get_soc_desc(chip);
+    constexpr uint32_t bytes = 256 * 1024;
+    std::vector<uint32_t> src(bytes / sizeof(uint32_t));
+    std::iota(src.begin(), src.end(), 0x1000);
+    const uint64_t base =
+        mesh_device_->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::DRAM) + (1u << 20);
+
+    auto report = [&](const std::string& label, const std::vector<uint32_t>& got) {
+        size_t bad = 0;
+        for (size_t i = 0; i < got.size(); i++) {
+            bad += got[i] != src[i];
+        }
+        std::cout << "[dma-debug] " << label << " mismatched_words=" << bad << " first=" << std::hex << got[0] << ","
+                  << got[1] << "," << got[2] << "," << got[3] << " last=" << got.back() << std::dec << std::endl;
+    };
+    auto mmio_read = [&](tt_cxy_pair core, uint64_t addr) {
+        std::vector<uint32_t> got(src.size(), 0);
+        for (uint32_t off = 0; off < bytes; off += 2048) {
+            cluster.read_core(reinterpret_cast<uint8_t*>(got.data()) + off, 2048, core, addr + off);
+        }
+        return got;
+    };
+    auto mmio_write = [&](tt_cxy_pair core, uint64_t addr) {
+        for (uint32_t off = 0; off < bytes; off += 2048) {
+            cluster.write_core(reinterpret_cast<const uint8_t*>(src.data()) + off, 2048, core, addr + off);
+        }
+        cluster.dram_barrier(chip);
+    };
+    auto clear = [&](tt_cxy_pair core, uint64_t addr) {
+        std::vector<uint32_t> zeros(src.size(), 0);
+        for (uint32_t off = 0; off < bytes; off += 2048) {
+            cluster.write_core(reinterpret_cast<const uint8_t*>(zeros.data()) + off, 2048, core, addr + off);
+        }
+        cluster.dram_barrier(chip);
+    };
+
+    std::cout << "[dma-debug] dram_views=" << soc.get_num_dram_views() << " base=0x" << std::hex << base << std::dec
+              << " dma_min=" << tt::tt_metal::MetalContext::instance().hal().get_dma_write_min_bytes(
+                                    tt::umd::IoOrdering::Relaxed)
+              << std::endl;
+    for (int view = 0; view < static_cast<int>(soc.get_num_dram_views()); view++) {
+        const CoreCoord w = soc.get_preferred_worker_core_for_dram_view(view, 0);
+        const tt_cxy_pair core(chip, w.x, w.y);
+        const uint64_t addr = base + soc.get_address_offset(view);
+        const std::string where = "view" + std::to_string(view) + " core=(" + std::to_string(w.x) + "," +
+                                  std::to_string(w.y) + ") addr=0x" + [&] {
+                                      std::ostringstream s;
+                                      s << std::hex << addr;
+                                      return s.str();
+                                  }();
+        clear(core, addr);
+        mmio_write(core, addr);
+        report(where + " mmio_write", mmio_read(core, addr));
+        clear(core, addr);
+        cluster.write_core(src.data(), bytes, core, addr, tt::umd::IoOrdering::Relaxed);
+        cluster.dram_barrier(chip);
+        report(where + " dma_bounce", mmio_read(core, addr));
+        clear(core, addr);
+        auto* tt_device = cluster.get_driver()->get_chip(chip)->get_tt_device();
+        tt_device->dma_write(src.data(), addr, bytes, tt::umd::CoreCoord(w.x, w.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED));
+        cluster.dram_barrier(chip);
+        report(where + " umd_dma_translated", mmio_read(core, addr));
+    }
+    const auto umd_dram = soc.get_cores(tt::CoreType::DRAM);
+    const tt::umd::CoreCoord u = umd_dram.at(0);
+    const tt::umd::CoreCoord ut = soc.translate_coord_to(u, tt::CoordSystem::TRANSLATED);
+    const tt_cxy_pair core(chip, ut.x, ut.y);
+    std::cout << "[dma-debug] umd dram[0]=(" << u.x << "," << u.y << ") sys=" << static_cast<int>(u.coord_system)
+              << " translated=(" << ut.x << "," << ut.y << ")" << std::endl;
+    clear(core, base);
+    cluster.get_driver()->get_chip(chip)->get_tt_device()->dma_write(src.data(), base, bytes, u);
+    cluster.dram_barrier(chip);
+    report("umd_dram0_as_umd_test", mmio_read(core, base));
+}
