@@ -152,10 +152,11 @@ def page():
         sig = ", ".join(f"{x:g}" for x in r.get("video_sigmas") or [])
         what = f"{CASES[case]}, {f} forwards, {label} settings, {r.get('sampler', 'euler (device)') if arm else 'euler (device)'}"
         u = enc.get(f"{src.stem} ultrafast crf 20", {}).get("shimmer", "not measured")
-        table.append(f"{what}: shimmer {u} in the pipeline's export preset, {s.get('shimmer')} in the page's copy | face holds: {face} | "
+        u, sc = (f"{x:.3f}" if isinstance(x, float) else x for x in (u, s.get("shimmer")))
+        table.append(f"{what}: shimmer {u} in the pipeline's export preset, {sc} in the page's copy | face holds: {face} | "
                      f"render seconds {r.get('render_s')} | sigmas {sig}")
         html.append(f"<tr><td><b>{what}</b><br>sigmas {sig}<br>shimmer {u} in the pipeline's export preset (x264 ultrafast crf 20: "
-                    f"compares with the shift table), {s.get('shimmer')} in this page's copy (worst tenth {s.get('shimmer_p90')})<br>"
+                    f"compares with the shift table), {sc} in this page's copy (worst tenth {s.get('shimmer_p90')})<br>"
                     f"face holds: {face}<br>render {r.get('render_s')} s</td><td><video src='{dst.name}' controls preload='none' "
                     f"width='480' poster='stills/{dst.stem}_frame152.jpg'></video></td><td><a href='stills/{dst.stem}_face_f150-155_2x.jpg'>"
                     f"<img src='stills/{dst.stem}_face_f150-155_2x.jpg' width='900' loading='lazy'></a></td></tr>")

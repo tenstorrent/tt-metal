@@ -108,11 +108,18 @@ The look is an AI's, on 2x crops of frames 150-155 (six frames side by side), no
 - EXACT.txt lines 8 and 10 corrected in `exact_verdict.json` (the tighter zoom shows fainter streaks in the exact
   4-forward face, not none; 12 forwards is the nearest to a face but does not pass, 8 does not either).
 
+### 22:40-22:55 PST: the ladder verdict
+
+- `post_enc2` ended: `ladder/shimmer_by_encode.jsonl` has the pipeline-preset number of every seed-6 ladder clip and of
+  case 4 at 4 and 12 forwards (exact). Seed 6, pipeline preset: served 0.160 / 0.143 / 0.128 at 4 / 8 / 12 forwards, exact
+  0.159 / 0.124 / 0.111, LCM-like 8 forwards 0.132 (served) and 0.129 (exact), host-state 4 forwards 0.158.
+- `ladder_verdict.py` writes `ladder_verdict.json` (face calls and wording by an AI's look; every number read from the
+  two jsonl files), `post_exact.py page` then writes `ladder/index.html`, `LADDER.txt` and rewrites `EXACT.txt`.
+- The `"1030"` line is out of `harness/bin/fasth3-blx04-ranks.json` (harness commit 2d374579): no device job is left.
+- Answers: face holds with all switchable items exact: no. Step count at which the noise goes away: none up to 12 in one
+  pass at 1344x768. Best 4-forward shift: none. The card's two-pass build is task 1033's, the torch reference task 1029's.
+
 ## Next steps
 
-1. Once `post_enc2.rc` exists: write `ladder_verdict.json` (first_line, summary, rule, faces, notes),
-   `python_env/bin/python tt-project/t1030/post_exact.py page` (index.html, LADDER.txt, EXACT.txt), then
-   `ttp note "result: ladder ..."`.
-2. Final hand-off: remove `"1030"` from `harness/bin/fasth3-blx04-ranks.json` (commit in the harness repository),
-   `ttp obligation receipt o278`, ledger entries #6715 and #6716 stay as recorded. The card's two-pass build is task
-   1033's (update of 21:50 PST): nothing of it here.
+None for this task: it hands off done. Ledger entries #6715 and #6716 stay as recorded. A fix lands by its own task
+(the hand-off's follow-ups name the candidates).
