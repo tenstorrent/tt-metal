@@ -92,9 +92,7 @@ def open_group_mesh(shape: tuple[int, int] = GROUP_SHAPE, trace_region_size: int
     else:
         fabric = ttnn.FabricConfig.FABRIC_1D_RING if 2 in shape else ttnn.FabricConfig.FABRIC_2D_TORUS_Y
     ttnn.set_fabric_config(fabric, router_config=router)
-    return ttnn.open_mesh_device(
-        ttnn.MeshShape(*shape), l1_small_size=65536, trace_region_size=trace_region_size
-    )
+    return ttnn.open_mesh_device(ttnn.MeshShape(*shape), l1_small_size=65536, trace_region_size=trace_region_size)
 
 
 def _send_error(conns, e: Exception) -> None:
