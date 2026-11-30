@@ -227,6 +227,7 @@ def load_dense_decode_expert_weights(
     tokens,
     weight_dtype=ttnn.bfloat4_b,
     tensor_cache_path=None,
+    layer_idx=None,
 ) -> DenseDecodeExpertWeights:
     from ..fused_decode.config import DENSE_MOE_WORKERS_PER_BANK, dense_moe_weight_tag
     from . import dense_layout as dl
@@ -238,11 +239,15 @@ def load_dense_decode_expert_weights(
     banks = mesh_device.dram_grid_size().x
     columns = mesh_config.column_parallel(mesh_device)
     rows = mesh_config.row_parallel(mesh_device)
-    # the layer index, as the fused decode streams take it (load_decode_expert_weights): from the cache path
-    import re
+    # The layer index comes from the caller (MLP), as for the fused decode streams (load_decode_expert_weights): the
+    # cache path is None without a weight cache, which must not switch the experts from GPTQ to the checkpoint values.
+    # Parsing the path is only the fallback for callers that do not pass it.
+    layer = layer_idx
+    if layer is None:
+        import re
 
-    layer_match = re.search(r"layers\.(\d+)", str(tensor_cache_path))
-    layer = layer_match.group(1) if layer_match else None
+        layer_match = re.search(r"layers\.(\d+)", str(tensor_cache_path))
+        layer = layer_match.group(1) if layer_match else None
     gptq_dir = dense_gptq_dir(layer, weight_dtype)
     gate = up = down = gate_bias = up_bias = down_bias = None
     if state_dict:
