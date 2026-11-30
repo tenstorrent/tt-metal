@@ -504,11 +504,11 @@ std::pair<double, Parts> head_cost(
     const int64_t tp_size = shape.tp_size, row_tiles_per_core = layout.row_tiles_per_core,
                   row_chunks = layout.row_chunks;
     const int64_t hidden_tiles = shape.hidden_dim / 32, shared_expert_tiles = shape.shared_expert_dim / 32;
-    int64_t gate_up_width = 0;
-    for (uint32_t pairs : sizing.column_pairs) {
-        gate_up_width = std::max<int64_t>(gate_up_width, 2 * pairs);
+    int64_t gate_up_width = 0;  // (the busiest column's gate / up and latent tiles)
+    for (uint32_t column = 0; column < sizing.column_pairs.size(); ++column) {
+        gate_up_width = std::max<int64_t>(
+            gate_up_width, 2 * sizing.column_pairs[column] + (shape.latent ? sizing.latent_column_tiles[column] : 0));
     }
-    gate_up_width += shape.latent ? sizing.max_latent_column_tiles : 0;
     int64_t down_width = 0;
     for (const auto& pass_widths : sizing.down_pass_widths) {
         int64_t sum = 0;

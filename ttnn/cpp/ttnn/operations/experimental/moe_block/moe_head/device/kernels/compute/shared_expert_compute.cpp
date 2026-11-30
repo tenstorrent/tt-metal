@@ -83,7 +83,6 @@ constexpr uint32_t latent_cb = get_named_compile_time_arg_val(names::kLatentCb);
 constexpr uint32_t latent_ready_cb = get_named_compile_time_arg_val(names::kLatentReadyCb);
 constexpr uint32_t latent_pages = get_named_compile_time_arg_val(names::kLatentPages);
 constexpr uint32_t latent_max_column_tiles = get_named_compile_time_arg_val(names::kLatentMaxColumnTiles);
-constexpr uint32_t shared_expert_gate_up_passes = get_named_compile_time_arg_val(names::kSharedExpertGateUpPasses);
 // the dispatch prep (the row chunks' units: 1: every chunk's in the last chunk's op)
 constexpr bool dispatch_prep_last = get_named_compile_time_arg_val(names::kDispatchPrepLast) != 0;
 constexpr uint32_t dispatch_prep_unit_cb = get_named_compile_time_arg_val(names::kDispatchPrepUnitCb);
@@ -148,7 +147,9 @@ struct SharedExpertComputeArgs {
     // common [skip_padding_args_offset]: the router-phase words (live chunks word; skip_padding_chunks only)
     uint32_t phase_words_address;
 
-    uint32_t gate_up_pass_width(uint32_t pass) const { return gate_up_pass_widths[pass]; }
+    uint32_t gate_up_pass_width(uint32_t pass) const { return gate_up_pass_widths[pass] & 0xFF; }
+    // (the pass's last tiles: latent columns, packed to latent_cb; the rest gate / up pairs)
+    uint32_t gate_up_pass_latent(uint32_t pass) const { return gate_up_pass_widths[pass] >> 8; }
     uint32_t h_column_first_k_tile(uint32_t column) const { return h_column_first_k_tiles[column]; }
     uint32_t operation(uint32_t index) const { return operations[index]; }
     uint32_t down_pass_width(uint32_t pass) const { return down_pass_table[pass * (1 + row_tiles_per_core)]; }
@@ -407,40 +408,44 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         continue;
                     }
                     tile_regs_wait();
-                    if constexpr (latent_enabled) {
-                        // (a latent-down pass: no activation, the chip's latent columns packed bf16 to latent_cb)
-                        if (pass >= shared_expert_gate_up_passes) {
-                            pack_reconfig_data_format(latent_cb);
-                            for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-                                for (uint32_t tile = 0; tile < pass_width; ++tile) {
-                                    pack_tile<true>(
-                                        row * pass_width + tile,
-                                        latent_cb,
-                                        row * latent_max_column_tiles + latent_column_offset + tile);
-                                }
+                    // (the pass's latent tiles: no activation, the chip's latent columns packed bf16 to latent_cb; then
+                    // its gate / up pairs: the activation, h)
+                    const uint32_t latent_width = latent_enabled ? args.gate_up_pass_latent(pass) : 0;
+                    const uint32_t pair_width = pass_width - latent_width;
+                    if (latent_width) {
+                        pack_reconfig_data_format(latent_cb);
+                        for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                            for (uint32_t tile = 0; tile < latent_width; ++tile) {
+                                pack_tile<true>(
+                                    row * pass_width + pair_width + tile,
+                                    latent_cb,
+                                    row * latent_max_column_tiles + latent_column_offset + tile);
                             }
-                            tile_regs_release();
-                            latent_column_offset += pass_width;
-                            continue;
                         }
+                        latent_column_offset += latent_width;
                     }
-                    pack_reconfig_data_format(cb_h_local);
-                    // the activation on the PACK thread's SFPU, (gate, up) tile pairs in place
-                    PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                    for (uint32_t tile = 0; tile < pass_tiles; tile += 2) {
-                        expert_activation::tile_pair<activation>(tile);
-                    }
-                    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-                    for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-                        for (uint32_t tile = 0; tile < pass_width; tile += 2) {
-                            pack_tile<true>(
-                                row * pass_width + tile,
-                                cb_h_local,
-                                row * max_column_pairs + h_column_offset + tile / 2);
+                    if (pair_width) {
+                        pack_reconfig_data_format(cb_h_local);
+                        // the activation on the PACK thread's SFPU, (gate, up) tile pairs in place
+                        PACK(TT_SETC16(
+                            DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                        for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                            for (uint32_t tile = 0; tile < pair_width; tile += 2) {
+                                expert_activation::tile_pair<activation>(row * pass_width + tile);
+                            }
                         }
+                        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+                        for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                            for (uint32_t tile = 0; tile < pair_width; tile += 2) {
+                                pack_tile<true>(
+                                    row * pass_width + tile,
+                                    cb_h_local,
+                                    row * max_column_pairs + h_column_offset + tile / 2);
+                            }
+                        }
+                        h_column_offset += pair_width / 2;
                     }
                     tile_regs_release();
-                    h_column_offset += pass_width / 2;
                 }
             }
             cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);

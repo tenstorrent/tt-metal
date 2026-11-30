@@ -246,13 +246,15 @@ public:
     // logits_first: the ports send the logits ahead of the x gather (meshes of up to 8 chips: x first only
     // with one router iteration - with several, every iteration's logits wait behind the whole gather's sends and the
     // matmul cores' router phase stalls; traced head, x first vs logits first: M3 2x4 5120 (4 iterations) 1179 vs
-    // 1050 us, M3 2560 (2) 623 vs 527, GLM-5.3 5120 (4) 1075 vs 1047)
+    // 1050 us, M3 2560 (2) 623 vs 527, GLM-5.3 5120 (4) 1075 vs 1047. Latent on a ring the same - logits first only
+    // with several iterations: K3 carve packed 5120 (2) 862 vs 778 us, 10240 1790 vs 1562; with one, x first stays
+    // ahead: K3.1 2560 395 vs 404)
     bool logits_first() const {
         if (mesh_rows * mesh_columns <= 8) {
             return router_iterations > 1;
         }
         if (config.shape.latent && ring) {
-            return false;
+            return router_iterations > 1;
         }
         return true;
     }
