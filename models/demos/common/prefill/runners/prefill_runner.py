@@ -1911,7 +1911,7 @@ def _serve_request(
         dram = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
         mib = 1 << 20
         print(
-            f"[pp rank {rank}/{num_ranks}] DRAM after trace capture, num_users={NUM_USERS}: "
+            f"[pp rank {rank}/{layout.num_ranks}] DRAM after trace capture, num_users={NUM_USERS}: "
             f"free {dram.total_bytes_free_per_bank / mib:.1f} MiB/bank, "
             f"largest free block {dram.largest_contiguous_bytes_free_per_bank / mib:.1f} MiB/bank, "
             f"bank {dram.total_bytes_per_bank / mib:.1f} MiB",
