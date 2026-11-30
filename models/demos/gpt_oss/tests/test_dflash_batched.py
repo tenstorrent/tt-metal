@@ -192,6 +192,8 @@ def test_dflash_batched(mesh_device, device_params, users):
                     "round_ms": round_ms,
                     "tokens_per_round": mean_accept,
                     "tok_s_user": mean_accept * 1000 / round_ms,
+                    # the tokens the users kept (after the prefill's, up to EOS or the limit): the Galaxy total
+                    "tokens_emitted": sum(max(len(t) - 1, 0) for t in toks),
                     "agreement": agree,
                     "t_start": t_start,  # (wall-clock time.time(): the timed rounds' window)
                     "t_end": t_end,

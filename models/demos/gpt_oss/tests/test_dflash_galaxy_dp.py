@@ -64,9 +64,18 @@ def run_replicas(rings, cpus, users, out_dir):
             with open(log, "w") as f:
                 procs.append((subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT,
                                                preexec_fn=galaxy_dp.pin(share)), log))  # fmt: skip
+        # all replicas at once: a failed one stops the rest (finally below) instead of leaving them at the barrier
+        while True:
+            rcs = [p.poll() for p, _ in procs]
+            for i, rc in enumerate(rcs):
+                if rc not in (None, 0):
+                    tail = procs[i][1].read_text()[-4000:]
+                    raise RuntimeError(f"replica {i} on {rings[i]} exited with {rc}:\n{tail}")
+            if all(rc is not None for rc in rcs):
+                break
+            time.sleep(0.5)
         out = []
-        for i, (p, log) in enumerate(procs):
-            rc = p.wait()
+        for i, (rc, (_, log)) in enumerate(zip(rcs, procs)):
             path = out_dir / f"replica{i}.json"
             out.append((rc, json.loads(path.read_text()) if path.exists() else None, log))
         return out
@@ -116,10 +125,10 @@ def test_dflash_galaxy_dp(users, tmp_path):
         )
     res = [r for _, r, _ in results]
     total_users = sum(r["users"] for r in res)
-    # the aggregate rate over the span of the timed windows (each replica's tokens / the first start to the last end):
-    # the summed rate only if the windows coincide
+    # the aggregate rate: the tokens every replica's users kept, over the span of the timed windows (the first start
+    # to the last end)
     common, longest, span = common_interval([(r["t_start"], r["t_end"]) for r in res])
-    total = sum(r["users"] * r["tok_s_user"] * (r["t_end"] - r["t_start"]) for r in res) / span
+    total = sum(r["tokens_emitted"] for r in res) / span
     logger.info(
         f"data-parallel DFlash: {n} replicas x {users} users = {total_users} users, "
         f"{total / total_users:.1f} tok/s/user, {total:.0f} tok/s in all (timed windows: {common:.1f} s in common, "
