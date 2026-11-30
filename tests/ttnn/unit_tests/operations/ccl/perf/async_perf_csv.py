@@ -2,12 +2,13 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-import ast
 import pandas as pd
 import os
 import re
 import time
 import shutil
+
+from tests.ttnn.unit_tests.operations.ccl.perf.attribute_dict import parse_attribute_dict
 
 
 def perf_report(file_path):
@@ -22,7 +23,7 @@ def perf_report(file_path):
         keys_to_remove = ["receiver_device_id", "ring_index", "sender_device_id", "forward_device", "backward_device"]
 
         try:
-            attributes_dict = ast.literal_eval(attributes)
+            attributes_dict = parse_attribute_dict(attributes)
 
             attributes_dict["topology"] = attributes_dict.get("topology", "").split("::")[-1]
 
@@ -47,7 +48,7 @@ def perf_report(file_path):
         attributes = attributes.replace(";", ",")
 
         try:
-            attr_dict = ast.literal_eval(attributes)
+            attr_dict = parse_attribute_dict(attributes)
             return attr_dict
         except Exception as e:
             print(f"Error processing attributes: {e}")
