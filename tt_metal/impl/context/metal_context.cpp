@@ -72,15 +72,12 @@ namespace {
 bool registered_handlers = false;
 bool teardown_registered_after_silicon_open = false;
 
-// atexit handlers and static destructors run in reverse order, so this teardown runs before the destructors of
-// statics that exist when it is registered.
 void register_exit_teardown() {
     std::atexit([]() {
         // Don't check device count because the destruction order is complicated and we can't guarantee that the
         // client isn't holding onto devices on process exit.
         MetalContext::destroy_all_instances(false);
     });
-    // Runs before the teardown, so a signal during the teardown bounds it instead of starting a second exit.
     install_simulator_exit_guard();
 }
 
@@ -470,7 +467,6 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
 
 ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
     std::lock_guard lock(g_instance_mutex);
-    // MetalEnv opened its cluster on construction.
     const bool silicon = !MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled();
     register_handlers_locked(/*silicon_cluster_open=*/silicon);
 
@@ -517,14 +513,12 @@ void MetalContext::destroy_all_instances(bool check_device_count) {
 
 void MetalContext::register_handlers_locked(bool silicon_cluster_open) {
     if (!registered_handlers) {
-        // Registered first so it runs after every exit teardown.
+        // Registered first so it runs after destroy_all_instances.
         install_simulator_termination_handler();
         register_exit_teardown();
         registered_handlers = true;
     } else if (silicon_cluster_open && !teardown_registered_after_silicon_open) {
-        // The teardown was registered before any silicon cluster opened, so statics built by the open that ~Cluster
-        // still uses (e.g. UMD's TLB tables) would be destroyed before it. Register it again to run first;
-        // destroy_all_instances is idempotent.
+        // Re-register: the statics ~Cluster uses (UMD's TLB tables) were built after the first registration.
         register_exit_teardown();
     }
     teardown_registered_after_silicon_open = teardown_registered_after_silicon_open || silicon_cluster_open;

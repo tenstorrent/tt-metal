@@ -253,8 +253,7 @@ private:
     // Caller holds the g_instance mutex.
     static ContextId create_default_instance_implicit_locked();
 
-    // Register the exit handlers -- caller already holds the instance lock. silicon_cluster_open: a silicon
-    // (non-mock) cluster is open by now.
+    // Register handlers -- caller already holds the instance lock
     static void register_handlers_locked(bool silicon_cluster_open);
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
