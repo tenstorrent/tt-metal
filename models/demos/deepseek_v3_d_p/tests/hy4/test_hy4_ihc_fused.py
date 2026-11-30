@@ -186,14 +186,26 @@ def timed(device, fn, repeats=3):
     return out, min(times)
 
 
+def free(out):
+    for t in out if isinstance(out, tuple) else (out,):
+        ttnn.deallocate(t)
+
+
 def traced_ms(device, fn, replays):
-    """``fn`` as a trace of its own: ms a replay over ``replays`` replays behind one wait."""
+    """``fn`` as a trace of its own: ms a replay over ``replays`` replays behind one wait. ``fn`` runs once eagerly
+    first (every program compiled); the capture is closed whatever ``fn`` does inside it."""
     warm = fn()
     ttnn.synchronize_device(device)
-    ttnn.deallocate(warm)
+    free(warm)
     tid = ttnn.begin_trace_capture(device, cq_id=0)
-    out = fn()
-    ttnn.end_trace_capture(device, tid, cq_id=0)
+    try:
+        try:
+            out = fn()
+        finally:
+            ttnn.end_trace_capture(device, tid, cq_id=0)
+    except BaseException:
+        ttnn.release_trace(device, tid)
+        raise
     ttnn.execute_trace(device, tid, cq_id=0, blocking=True)
     ttnn.synchronize_device(device)
     t0 = time.perf_counter()
@@ -202,7 +214,7 @@ def traced_ms(device, fn, replays):
     ttnn.synchronize_device(device)
     ms = 1e3 * (time.perf_counter() - t0) / replays
     ttnn.release_trace(device, tid)
-    ttnn.deallocate(out)
+    free(out)
     return ms
 
 
@@ -298,3 +310,86 @@ def test_ihc_site_one_chip(device, rows):
 @pytest.mark.parametrize("rows", ROWS)
 def test_ihc_site_mesh(mesh_device, rows):
     run(mesh_device, rows, mesh=True, trace=True)
+
+
+@pytest.mark.parametrize(
+    "device_params, mesh_device",
+    [(dict(pb.device_params(), trace_region_size=TRACE_REGION), pb.MESH)],
+    indirect=True,
+    ids=["8x4"],
+)
+@pytest.mark.parametrize("rows", ROWS)
+def test_ihc_site_whole(mesh_device, device_params, rows):
+    """A WHOLE site on the 32 chips as the prefill block runs it (``TtPrefillBlock._ihc_pre`` / ``_ihc_post`` on a
+    TtIHCWrap over the stack's PrefillMeshPlan: the projection, the hidden-axis all-gather on the stack's TT_CCL, the
+    coefficients, the mix, a sublayer output written by the host, the write-back), with HY4_PF_FUSE off and with each
+    of ihc / coef / both: the sublayer input (bf16) and the new streams (fp32) of every chip bit for bit against off;
+    then the site as a trace, off and with both."""
+    from models.demos.deepseek_v3_d_p.tt.hy4 import ihc as hy4_ihc
+    from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
+    from models.experimental.hy4_preview.reference.ihc import IHCConfig
+
+    mesh = mesh_device
+    cfg = IHCConfig()
+    assert cfg.n == N and cfg.dim == C * TP, (cfg.n, cfg.dim)
+    topo = per_axis_topology(device_params["fabric_config"])
+    plan = hy4_ihc.ihc_plan(mesh, 1, num_links=2, topology=topo[1] if isinstance(topo, tuple) else topo)
+    assert plan.hidden_tp == TP, plan.hidden_tp
+    gen = torch.Generator().manual_seed(11 + rows)
+    fn = torch.randn(2 * N, N * cfg.dim, generator=gen) * 0.02
+    base = torch.randn(2 * N, generator=gen) * 0.5
+    scale = torch.tensor([0.4, 1.7])
+    wrap = chain.TtIHCWrap(plan, cfg, fn, base, scale, dtype=ttnn.float32)
+    chips = mesh.get_num_devices()
+    hx, _, hh = host_inputs(rows, chips, seed=3 * rows + chips)
+    x = upload(hx, mesh, ttnn.float32, True)
+    h = upload(hh, mesh, ttnn.bfloat16, True)
+    label = f"iHC whole site [{chips} chips, {rows} rows a chip, the stack's plan and TT_CCL]"
+
+    def pre(names):
+        ihc_fused.set_override(names)
+        try:
+            return TtPrefillBlock._ihc_pre(wrap, x)
+        finally:
+            ihc_fused.set_override(None)
+
+    def site(names):
+        ihc_fused.set_override(names)
+        try:
+            y, post = TtPrefillBlock._ihc_pre(wrap, x)
+            return y, TtPrefillBlock._ihc_post(wrap, h, x, post, free_streams=False)
+        finally:
+            ihc_fused.set_override(None)
+
+    variants = (["ihc"], ["coef"], ["coef", "ihc"])
+    if MOCK:
+        for names in ([],) + variants:
+            free(site(names))
+            logger.info(f"HY4_PF {label} fusions {names or 'none'}: compiled and placed on the mock")
+        return
+    ref = site([])
+    ttnn.synchronize_device(mesh)
+    want = [download(t, mesh, True) for t in ref]
+    free(ref)
+    ok = True
+    for names in variants:
+        got = site(names)
+        ttnn.synchronize_device(mesh)
+        for what, w, t in zip(("the sublayer's input (bf16)", "the new streams (fp32)"), want, got):
+            same, line = compare(what, w, download(t, mesh, True))
+            ok = ok and same
+            logger.info(f"HY4_PF {label} fusions {'+'.join(names)} against off, {line}")
+        free(got)
+    # TWO sites a replay: the all-gather takes TT_CCL's two semaphore sets in turn (decided at capture), so with an
+    # even number a replay no two consecutive all-gathers share a set, across replays too (as in a pass of the stack,
+    # where a wait separates the passes): replays back to back are then safe to queue.
+    for names in ([], ["coef", "ihc"]):
+        a = traced_ms(mesh, lambda: pre(names) + pre(names), REPLAYS) / 2
+        b = traced_ms(mesh, lambda: site(names) + site(names), REPLAYS) / 2
+        logger.info(
+            f"HY4_PF {label} AS A TRACE, fusions {'+'.join(names) or 'none'}: the read side (projection, all-gather, "
+            f"coefficients, mix) {a:.3f} ms a site; the whole site with its write-back {b:.3f} ms ({REPLAYS} replays "
+            f"of two sites, one wait)"
+        )
+    assert ok, f"{label}: a fused site's values are not the unfused site's in every bit"
