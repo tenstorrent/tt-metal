@@ -9,9 +9,12 @@ Wormhole and Blackhole share files and are imported twice. Quasar files live in
 ``quasar/`` and drop a trailing ``_quasar``. ``CHIP_ARCH`` selects the architecture
 unless ``--arch`` is passed. Comparison is the union of values on each axis.
 
-``math_op`` joins ``mathop`` only when the sides disagree. A tuple axis whose name
+Axes join by name; ``AXIS_ALIASES`` renames one side's axis when the sides disagree. A tuple axis whose name
 is the other side's axes (``dest_sync_dest_acc``) splits when slot types match.
 ``CROSS_ARCH_FUNCTION_EXCEPTIONS`` pairs a function that lives in another module.
+After the per-axis verdicts, ``Strict overlap`` joins rows on the axes both sides share
+and counts the distinct configurations both launch; ``blockers`` ranks each shared axis
+by how many unmatched configurations would pair up if only that axis were ignored.
 Format lists print shared values first, then side-only values, each alphabetical.
 ``iterations``, ``loop_factor``, ``run_types``, and ``is_perf`` are shown and
 ignored. Composite axes are repeated one
@@ -84,6 +87,79 @@ def _reload_local_dependencies(module: ModuleType, root: Path) -> None:
         importlib.reload(value)
 
 
+# Fused cases come from YAML; the comparer expands it without building a FuserConfig.
+FUSER_MODULES = frozenset(
+    {"test_fused", "perf_fused", "test_fused_quasar", "perf_fused_quasar"}
+)
+
+
+def _import_fresh_fuser(root: Path, arch: str) -> ModuleType:
+    """Import ``fuser.sweep`` for ``arch``; its parsers bind the architecture at import."""
+    os.environ["CHIP_ARCH"] = arch
+    _clear_chip_arch_cache()
+    for name in [n for n in sys.modules if n == "fuser" or n.startswith("fuser.")]:
+        del sys.modules[name]
+    return importlib.import_module("fuser.sweep")
+
+
+def _fuser_case_fields(case_name: str, definition: dict) -> tuple:
+    """One row per expanded case: the YAML fields that identify its sweep point."""
+
+    def collect(nodes: list, key: str) -> str:
+        return "+".join(sorted({str(node[key]) for node in nodes if key in node}))
+
+    stages = definition.get("operations", [])
+    math_nodes = [node for stage in stages for node in stage.get("math", [])]
+    pack_nodes = [node for stage in stages for node in stage.get("pack", [])]
+    yaml_name, _, case = case_name.partition("__")
+    return (
+        yaml_name,
+        case,
+        bool(definition.get("dest_acc", False)),
+        collect(definition.get("operands", []), "format"),
+        collect(math_nodes + pack_nodes, "operation"),
+        collect(math_nodes, "unpack_to_dest"),
+    )
+
+
+_FUSER_AXES = "yaml,case,dest_acc,formats,operations,unpack_to_dest"
+
+
+def fuser_module(path: Path, root: Path, arch: str) -> ModuleType:
+    """Stand in for a fused test module: ``test_fuser`` carries one row per YAML case."""
+    sweep = _import_fresh_fuser(root, arch)
+    config_dir = sweep.FUSER_CONFIG_DIR
+    yaml_files = sorted(config_dir.glob("*.yaml"))
+    if path.stem.endswith("_quasar"):
+        yaml_files += sorted((config_dir / "quasar").glob("*.yaml"))
+
+    rows = []
+    for yaml_path in yaml_files:
+        test_name = str(yaml_path.relative_to(config_dir).with_suffix(""))
+        definition = sweep.FuserConfigSchema.load_definition(test_name)
+        supported = definition.get("supported_archs")
+        if supported is not None and arch not in supported:
+            continue
+        for case_name, case in sweep.expand_fuser_configs(test_name, definition):
+            rows.append(_fuser_case_fields(case_name, case))
+
+    def test_fuser():
+        raise NotImplementedError("comparer adapter, not a runnable test")
+
+    module = ModuleType(
+        ".".join(path.resolve().relative_to(root).with_suffix("").parts)
+    )
+    test_fuser.__module__ = module.__name__
+    marks = [pytest.mark.parametrize(_FUSER_AXES, rows)]
+    if path.stem.startswith("perf_"):
+        from helpers.llk_params import PERF_RUN_TYPES_QUASAR
+
+        marks.append(pytest.mark.parametrize("run_type", PERF_RUN_TYPES_QUASAR[0]))
+    test_fuser.pytestmark = marks
+    module.test_fuser = test_fuser
+    return module
+
+
 def import_test_module(path: Path, root: Path, arch: str) -> ModuleType:
     # tt_llk_perf lives outside the test tree; the pytest plugin adds it, this script must too.
     tools_python = str(root.parent.parent / "tools" / "python")
@@ -93,6 +169,8 @@ def import_test_module(path: Path, root: Path, arch: str) -> ModuleType:
     os.environ.setdefault("LLK_HOME", str(root.parent.parent))
     os.environ["CHIP_ARCH"] = arch
     _clear_chip_arch_cache()
+    if path.stem in FUSER_MODULES:
+        return fuser_module(path, root, arch)
     dotted = ".".join(path.resolve().relative_to(root).with_suffix("").parts)
     loaded = sys.modules.get(dotted)
     if loaded is not None:
@@ -195,7 +273,7 @@ def axis_value_sets(pmarks: list) -> Sweep:
 
 
 # Applied only when the two sides use different names.
-AXIS_ALIASES = {"math_op": "mathop"}
+AXIS_ALIASES: dict[str, str] = {}
 
 
 def _rename_key(mapping: dict, old: str, new: str) -> dict:
@@ -416,10 +494,9 @@ def normalize(name: str) -> str:
 
 # (left stem, left function) -> (right stem, right function), both normalized.
 CROSS_ARCH_FUNCTION_EXCEPTIONS: dict[tuple[str, str], tuple[str, str]] = {
-    ("eltwise_binary", "eltwise_binary_dest_reuse"): (
-        "eltwise_binary_reuse_dest",
-        "eltwise_binary_reuse_dest",
-    ),
+    # Quasar measures tiny-tile matmul next to the full-tile sweep; WH/BH measure it in
+    # perf_math_matmul (TINY_TILES_MATMUL_COMBINATIONS).
+    ("matmul", "matmul_tiny"): ("math_matmul", "math_matmul"),
 }
 
 
@@ -496,7 +573,9 @@ def pair_functions(
     return pairs
 
 
-MEASUREMENT_AXES = frozenset({"iterations", "loop_factor", "run_types", "is_perf"})
+MEASUREMENT_AXES = frozenset(
+    {"iterations", "loop_factor", "run_types", "run_type", "is_perf"}
+)
 IGNORED_AXES = MEASUREMENT_AXES
 
 
@@ -706,6 +785,102 @@ def compare(
         print(f"    ignored   : {', '.join(other)}")
     if unreadable:
         print(f"    UNREADABLE: {', '.join(unreadable)} (verdict withheld)")
+
+
+@dataclass
+class StrictOverlap:
+    """Distinct configurations both sides launch, keyed on the axes they share."""
+
+    shared_axes: list[str]
+    left_only_axes: list[str]
+    right_only_axes: list[str]
+    left_keys: set[tuple]
+    right_keys: set[tuple]
+
+    @property
+    def matched(self) -> set[tuple]:
+        return self.left_keys & self.right_keys
+
+    def unlocked_without(self, axis: str) -> int:
+        """Unmatched configurations, on either side, that find a partner once ``axis`` is dropped."""
+        index = self.shared_axes.index(axis)
+
+        def project(key: tuple) -> tuple:
+            return key[:index] + key[index + 1 :]
+
+        left_projected = {project(key) for key in self.left_keys}
+        right_projected = {project(key) for key in self.right_keys}
+        matched = self.matched
+        return sum(
+            1 for key in self.left_keys - matched if project(key) in right_projected
+        ) + sum(
+            1 for key in self.right_keys - matched if project(key) in left_projected
+        )
+
+
+def strict_overlap(
+    left: Sweep, right: Sweep, ignored_axes: frozenset[str]
+) -> StrictOverlap:
+    """Join rows, not value sets: a configuration matches when every shared axis agrees.
+
+    An axis on one side only is not in the key; the report lists it, because a match
+    then means "same on every axis both sides sweep", not "same kernel configuration".
+    """
+    shared = [
+        axis for axis in left.axes if axis in right.axes and axis not in ignored_axes
+    ]
+    left_only = [a for a in left.axes if a not in right.axes and a not in ignored_axes]
+    right_only = [a for a in right.axes if a not in left.axes and a not in ignored_axes]
+
+    def keys(sweep: Sweep) -> set[tuple]:
+        return {tuple(row[axis] for axis in shared) for row in sweep.rows}
+
+    return StrictOverlap(shared, left_only, right_only, keys(left), keys(right))
+
+
+def print_strict_overlap(
+    overlap: StrictOverlap, full: bool, sides: SideNames = FUNCTIONAL_PERF
+) -> None:
+    matched = overlap.matched
+    print(
+        f"\n  Strict overlap: {len(matched)} configuration(s) on "
+        f"{len(overlap.shared_axes)} shared axis/axes "
+        f"({sides.left}={len(overlap.left_keys)}, "
+        f"{sides.right}={len(overlap.right_keys)} distinct)"
+    )
+    if not overlap.shared_axes:
+        print("    no shared axes: nothing to join")
+        return
+    print(f"    key       : {', '.join(overlap.shared_axes)}")
+    if overlap.left_only_axes and overlap.right_only_axes:
+        print(
+            "    ! partial key: both sides sweep axes the other lacks, so a match only "
+            "means agreement on the key"
+        )
+    if overlap.left_only_axes:
+        print(
+            f"    {sides.left}-only    : {', '.join(overlap.left_only_axes)} (not in key)"
+        )
+    if overlap.right_only_axes:
+        print(
+            f"    {sides.right}-only    : {', '.join(overlap.right_only_axes)} (not in key)"
+        )
+    gains = sorted(
+        ((overlap.unlocked_without(axis), axis) for axis in overlap.shared_axes),
+        key=lambda item: (-item[0], item[1]),
+    )
+    blockers = [f"{axis} ({gain})" for gain, axis in gains if gain > 0]
+    if blockers:
+        print(
+            f"    blockers  : {', '.join(blockers)} "
+            "(unmatched configurations that pair up if only that axis is ignored)"
+        )
+    if full:
+        for key in sorted(matched):
+            print(
+                "      "
+                + ", ".join(f"{a}={v}" for a, v in zip(overlap.shared_axes, key))
+            )
 
 
 def compare_parameters(
@@ -986,6 +1161,9 @@ def compare_pair(
         )
         if composite_axes:
             compare_parameters(left_params, right_params, full, sides)
+        print_strict_overlap(
+            strict_overlap(left_sweep, right_sweep, ignored_axes), full, sides
+        )
         if csv_dir is not None:
             target = csv_dir / f"{left_path.stem}.{left_name}.csv"
             write_parameter_csv(target, left_params.values, right_params.values, sides)

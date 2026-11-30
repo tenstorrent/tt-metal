@@ -8,6 +8,13 @@ import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_equal
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
 from tests.ttnn.unit_tests.base_functionality.test_narrow import assert_quality
 
 
@@ -3544,6 +3551,15 @@ def test_untilize_dtype_uint8(device, tensor_shape):
     assert torch.equal(got, x)
 
 
+# INT8 regression: untilize moves the bytes as UInt8; the Int8 format turned -128 into 0.
+@pytest.mark.parametrize("tensor_shape", [[1, 1, 64, 64], [1, 2, 45, 70]], ids=["aligned", "padded"])
+def test_untilize_dtype_int8_min_value(device, tensor_shape):
+    x = torch.randint(-128, 128, tensor_shape, generator=torch.Generator().manual_seed(0), dtype=torch.int8)
+    x.view(-1)[::3] = -128
+    t = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.TILE_LAYOUT, device=device)
+    assert torch.equal(ttnn.to_torch(ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)), x)
+
+
 def _h3_untilize_rows():
     # Full packed sequence lengths of the MiniMax-H3 DiT on 4x8 (8 chips x 74..470 tile rows), 148 as the warm point.
     return [rows * 32 * 8 for rows in (148, 74, 287, 427, 470)]
@@ -3724,3 +3740,31 @@ def test_untilize_multicore_nd_shard_unaligned_height_to_legacy_shard(device, he
 
     output_tensor = ttnn.untilize(input_tensor, memory_config=output_memory_config, use_multicore=True)
     assert_equal(torch_input, ttnn.to_torch(output_tensor))
+
+
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.untilize))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.untilize))
+@pytest.mark.parametrize("shape", [(2, 3, 64, 96), (2, 3, 50, 70), (1, 1, 32, 2048)], ids=["aligned", "padded", "wide"])
+def test_untilize_docstring_supported_inputs(shape, dtype, layout, buffer_type, device):
+    """Runs every dtype, layout and interleaved buffer type the ttnn.untilize docstring lists, on a tile-aligned
+    shape, a shape with tile padding and a single wide tile row.
+
+    BFLOAT16 inputs leave out NaN, as the docstring requires, and compare zeros by value. A BFLOAT8_B input is compared
+    with its own block-float values, which its BFLOAT16 output holds exactly.
+    """
+    check_readable(dtype, layout, buffer_type)
+    memory_config = interleaved_memory_config(buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype, nan=dtype != ttnn.bfloat16),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=memory_config,
+    )
+    output = ttnn.untilize(input_tensor)
+
+    assert output.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert output.dtype == (ttnn.bfloat16 if dtype == ttnn.bfloat8_b else dtype)
+    assert output.memory_config() == memory_config
+    assert list(output.shape) == list(shape)
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output), signed_zeros=dtype != ttnn.bfloat16)
