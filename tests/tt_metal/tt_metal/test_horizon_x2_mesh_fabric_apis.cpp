@@ -8,10 +8,9 @@
 #include "common/device_fixture.hpp"
 #include "context/metal_context.hpp"
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 
 #include <cstdint>
@@ -150,7 +149,7 @@ void HorizonFabricUnicastCommon(
         }},
         .work_units = {WorkUnitSpec{.name = "main", .kernels = {SENDER}, .target_nodes = logical_core}},
     };
-    Program sender_prog = experimental::MakeProgramFromSpec(src_device, sender_spec);
+    Program sender_prog(src_device, sender_spec);
     ProgramRunArgs sender_run;
     sender_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
         .kernel = SENDER,
@@ -167,7 +166,7 @@ void HorizonFabricUnicastCommon(
              {"noc_packet_type", noc_packet_type},
              {"with_state", static_cast<uint32_t>(with_state)}}),
     }};
-    experimental::SetProgramRunArgs(sender_prog, sender_run);
+    sender_prog.set_program_run_args(sender_run);
     distributed::MeshWorkload sender_workload;
     sender_workload.add_program(distributed::MeshCoordinateRange(src_device.shape()), std::move(sender_prog));
     distributed::EnqueueMeshWorkload(src_cq, sender_workload, true);
@@ -194,7 +193,7 @@ void HorizonFabricUnicastCommon(
         }},
         .work_units = {WorkUnitSpec{.name = "main", .kernels = {CHECKER}, .target_nodes = logical_core}},
     };
-    Program checker_prog = experimental::MakeProgramFromSpec(tgt_device, checker_spec);
+    Program checker_prog(tgt_device, checker_spec);
     ProgramRunArgs checker_run;
     checker_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
         .kernel = CHECKER,
@@ -208,7 +207,7 @@ void HorizonFabricUnicastCommon(
              {"chunk_words_a", chunk_words_a},
              {"noc_packet_type", noc_packet_type}}),
     }};
-    experimental::SetProgramRunArgs(checker_prog, checker_run);
+    checker_prog.set_program_run_args(checker_run);
     distributed::MeshWorkload checker_workload;
     checker_workload.add_program(distributed::MeshCoordinateRange(tgt_device.shape()), std::move(checker_prog));
     distributed::EnqueueMeshWorkload(tgt_cq, checker_workload, true);
@@ -318,7 +317,7 @@ void HorizonConnectionManagerCommon(
         .kernels = {std::move(sender_kernel_spec)},
         .work_units = {WorkUnitSpec{.name = "main", .kernels = {SENDER}, .target_nodes = logical_core}},
     };
-    Program sender_prog = experimental::MakeProgramFromSpec(src_device, sender_spec);
+    Program sender_prog(src_device, sender_spec);
     ProgramRunArgs sender_run;
     sender_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
         .kernel = SENDER,
@@ -337,7 +336,7 @@ void HorizonConnectionManagerCommon(
                            {"cm_s0_dst_mesh", sender_rt_args[22]}, {"cm_s1_dst_dev", sender_rt_args[23]},
                            {"cm_s1_dst_mesh", sender_rt_args[24]}}),
     }};
-    experimental::SetProgramRunArgs(sender_prog, sender_run);
+    sender_prog.set_program_run_args(sender_run);
     distributed::MeshWorkload sender_workload;
     sender_workload.add_program(distributed::MeshCoordinateRange(src_device.shape()), std::move(sender_prog));
     distributed::EnqueueMeshWorkload(src_cq, sender_workload, true);
@@ -366,7 +365,7 @@ void HorizonConnectionManagerCommon(
     };
 
     auto run_checker = [&](uint32_t recv_addr_a, uint32_t recv_addr_b, uint32_t result_addr) {
-        Program prog = experimental::MakeProgramFromSpec(tgt_device, checker_spec);
+        Program prog(tgt_device, checker_spec);
         ProgramRunArgs run;
         run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
             .kernel = CHECKER,
@@ -380,7 +379,7 @@ void HorizonConnectionManagerCommon(
                  {"chunk_words_a", chunk_words_a},
                  {"noc_packet_type", noc_pkt_type}}),
         }};
-        experimental::SetProgramRunArgs(prog, run);
+        prog.set_program_run_args(run);
         distributed::MeshWorkload wl;
         wl.add_program(distributed::MeshCoordinateRange(tgt_device.shape()), std::move(prog));
         distributed::EnqueueMeshWorkload(tgt_cq, wl, true);
