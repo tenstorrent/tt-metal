@@ -785,3 +785,4 @@
   mb_p1_5120), MB.P1x (record mb_p1_8192). validate: valid.
 - 22:22 MB.P1A PASS -> a75ecbfc824, ACCEPTED (same files / changes as batching a4a2644508b; determinism 0.0, states 0.0 at 5120). MB.P1 next.
 - 22:4x MB.P1: my ledger error (role test may write only its tests: key, not paths) -> attempt 1 stopped with evidence, attempt 2 aborted; role -> perf (validate: valid), OV-59 closed; resume --attempts 3.
+- 23:06 MB.P1 PASS -> e4c6f32085a, ACCEPTED: 5120 baseline err_final_hidden 0.1339 / 0.2422, top-5 1.0, determinism 0.0, cold no-rebuild 0; device vs MB.EHL -0.3..+0.4 ms at every rung (no regression). tests/test_cross_branch.py: 91 entries (every layer output + served record), repeats equal; record mb_p1_5120. MB.P1x (8192 record) next.

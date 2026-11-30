@@ -3352,6 +3352,10 @@
  "MB.P1A": {
   "determinism_max_abs_diff": 0.0
  },
+ "MB.P1x": {
+  "cross_branch_compared_8192": 91,
+  "cross_branch_repeat_mismatch_8192": 0
+ },
  "MB.QB": {
   "native_cache_growth_emb5120": 0,
   "native_cache_growth_rot_ckv5120": 0,
