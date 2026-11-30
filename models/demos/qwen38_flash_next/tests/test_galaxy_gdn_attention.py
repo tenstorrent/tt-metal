@@ -73,12 +73,18 @@ TRACE_REPLAYS = 4
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=20_000_000)
 @pytest.mark.parametrize("seq_len", [128])
-def test_gdn_2d_tp_fused_decode_trace(mesh_device, seq_len):
+@pytest.mark.parametrize(
+    "conv_fused, norm_fused",
+    [(False, False), (True, False), (True, True)],
+    ids=["chain", "conv", "conv_norm"],  # run_config QWEN38_GDN_CONV_FUSED / QWEN38_GDN_NORM_FUSED (TEN-106)
+)
+def test_gdn_2d_tp_fused_decode_trace(mesh_device, seq_len, conv_fused, norm_fused):
     """Fused decode (decode_fused=True) through a captured trace with _stable_state, as in serving.
 
     One eager step compiles the ops, then forward_decode is captured once and replayed. gdn_decode
     updates the fixed-address fp32 rec_state in place, so every replay must continue the recurrence
-    and match the HF reference at its position.
+    and match the HF reference at its position. Once per decode path: the ttnn conv and norm chains, the conv as
+    gdn_conv_decode + gdn_decode_qkv, and also the norm as gdn_rms_norm_gated.
     """
     args = _args(mesh_device)
     hf_gdn = ref.gdn(ref.text_config())
@@ -88,6 +94,8 @@ def test_gdn_2d_tp_fused_decode_trace(mesh_device, seq_len):
         load_gdn_weights(mesh_device, ref.state_dict(hf_gdn), args),
         TT_CCL(mesh_device),
         decode_fused=True,
+        conv_fused=conv_fused,
+        norm_fused=norm_fused,
     )
     gdn.reset_state()
     gdn._stable_state = True  # fixed-address state, as the model sets it before decode trace capture
