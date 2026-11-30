@@ -45,8 +45,17 @@ no_push: renders, drivers and a table only. Nothing lands from this task.
     cases 4 and 1 only; seed 42 of both has none, and the table's footnote names that.
   - The first-look note of job 620 was posted by the script as loaded before the change, so it has no export line;
     every later note and file has it.
+  - Web rows now, without waiting for the chain: `webnote1048.sh` (detached in run 3805 as webnote1048, behind the
+    chain's scoring by fasth3-cpu's one-process lock; web1048 of the same run is the same `numbers` call) measures
+    the 8 web clips and posts one note 'result: web export against /v1 export ...'. Its log and rc:
+    tt-project/state/runs/3805/webnote1048.{log,rc}. A rerun measures nothing twice.
+- For the conclusion: the model card's v1.0 settings are quoted in
+  /home/smarton/fasth3/private/dense-parity-v1t/card-workflow/CARD.txt ('The card's workflow settings ...': LCM/simple,
+  8-12 steps, 10% VSA or 13% SLA sparsity on all blocks from 0.2, an upscale pass, shift 12 video / 3 audio).
 
 ## Next steps (the wake after `wait1048.sh` passes)
+0. Check that the web note went out (`cat tt-project/state/runs/3805/webnote1048.rc` is 0 and its log has a WEB
+   line); if not, run `tt-project/t1048/webnote1048.sh` once.
 1. `cat tt-project/t1048/chain1048.results tt-project/t1048/chain1048.labels`; a label that did not end 0: quote the
    last 20 lines of its job log (`/home/smarton/fasth3/data/t1048/out/044720054576-<label>/batch/run.last.log`) and its
    first error line before naming a cause; rerun the label with `chain1048.sh 044720054576 "<label>" chain1048b`.
