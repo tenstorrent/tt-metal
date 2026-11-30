@@ -6,21 +6,21 @@
 // Runs on: x primary relays (p.relays[0..NR-1], one kernel per primary), RISCV_1 (NCRISC), NoC 0
 // Responsibilities:
 //  - reads the helpers' tilized super-blocks from its own L1 landing rings (written by x_injector_helper_writer)
-//  - unicasts each x block as MT pieces into the snake head's x ring (a gate/up core), transaction-id tracked,
+//  - unicasts each x block as XR pieces into the snake head's x ring (a gate/up core), transaction-id tracked,
 //    kChainDepth batches in flight; bumps the head's XARR as batches are acked
 //  - waits on helper arrivals (sems 4 / 7), on the head's freed word (bumped by gate_up_x_forwarder), and returns
 //    freed landing slots to the helper (flat_options::x_credit_sem there)
 
-// Flat expert x injector writer (an x primary relay's NCRISC). Its source is the helpers' tilized super-blocks (MT row
+// Flat expert x injector writer (an x primary relay's NCRISC). Its source is the helpers' tilized super-blocks (XR row
 // tiles x super_block_tiles K tiles, row tile major) in its landing rings (x read once by the helper relays:
-// super-block b from helper b % kXnh, x_injector_helper_writer.cpp): each of a super-block's x blocks ([MT x KBLK]
-// tiles, row tile major in the gate/up cores' x ring) goes out as MT unicast pieces into the rectangle's snake head,
+// super-block b from helper b % kXnh, x_injector_helper_writer.cpp): each of a super-block's x blocks ([XR x KBLK]
+// tiles, row tile major in the gate/up cores' x ring) goes out as XR unicast pieces into the rectangle's snake head,
 // once the whole super-block's ring slots are free there (the head's freed word); the gate/up cores forward it along
 // the snake (gate_up_core_reader.cpp / gate_up_x_forwarder.cpp). The head's XARR moves by a batch's pieces once its
-// writes are acknowledged. Named CT args (flat_options): MT = x_row_tiles (an x block's row tiles), TILE_BYTES =
-// x_tile_bytes, X_SLOTS = x_ring_blocks, XARR_SEM = x_arrived_sem, KBLK = x_block_k_tiles, NUM_E = local_experts, NSB =
-// super_blocks_per_sub_block
-// RT: 0 x ring address, 1 snake head xy, 2 the head's freed word address (here), 3 helper 0 xy, 4 landing rings
+// writes are acknowledged. Named CT args (flat_options): XR = x_row_tiles (an x block's row tiles), TILE_BYTES =
+// x_tile_bytes, X_SLOTS = x_ring_xblocks, XARR_SEM = x_arrived_sem, KBLK = x_block_k_tiles, NUM_E = local_experts, NSB
+// = super_blocks_per_sub_block RT: 0 x ring address, 1 snake head xy, 2 the head's freed word address (here), 3 helper
+// 0 xy, 4 landing rings
 //     address, 5 landing slots, 6 helper 1 xy, 7.. the expert_schedule.hpp args
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
@@ -32,17 +32,17 @@ constexpr uint32_t kXnh = 2;  // the helper relays feeding a primary
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
-    constexpr uint32_t mt = flat_options::x_row_tiles;
+    constexpr uint32_t xr = flat_options::x_row_tiles;
     constexpr uint32_t tb = flat_options::x_tile_bytes;
-    constexpr uint32_t x_slots = flat_options::x_ring_blocks;
+    constexpr uint32_t x_slots = flat_options::x_ring_xblocks;
     constexpr uint32_t xarr_sem = flat_options::x_arrived_sem;
     constexpr uint32_t kblk = flat_options::x_block_k_tiles;
     constexpr uint32_t num_e = flat_options::local_experts, nsb = flat_options::super_blocks_per_sub_block;
     constexpr uint32_t sbt = flat_options::super_block_tiles;
     constexpr uint32_t per_sb = sbt / kblk;
-    constexpr uint32_t sb_tiles = mt * sbt;
+    constexpr uint32_t sb_tiles = xr * sbt;
     static_assert(sbt % kblk == 0);
-    constexpr uint32_t blk_bytes = mt * kblk * tb, piece = kblk * tb;
+    constexpr uint32_t blk_bytes = xr * kblk * tb, piece = kblk * tb;
     const uint32_t ring = moe_block_args::arg(0);
     const uint32_t hxy = moe_block_args::arg(1);
     const uint64_t head_xarr = get_noc_addr(hxy >> 16, hxy & 0xFFFF, get_semaphore(xarr_sem));
@@ -103,7 +103,7 @@ void kernel_main() {
         chain_retire(kChainDepth - 1);  // (room for this batch's id)
         // (a short last sub-block: only its row tiles holding tokens go; the head's XARR still counts every piece)
         const uint32_t lr = sub_block_row_tiles(schedule, b / nsb);
-        ASSERT(lr >= 1 && lr <= mt);  // (the pieces stay within the block's ring slot)
+        ASSERT(lr >= 1 && lr <= xr);  // (the pieces stay within the block's ring slot)
         for (uint32_t k = 0; k < per_sb; ++k) {
             const uint32_t dst = ring + ((sent + k) % x_slots) * blk_bytes;
             for (uint32_t m = 0; m < lr; ++m) {

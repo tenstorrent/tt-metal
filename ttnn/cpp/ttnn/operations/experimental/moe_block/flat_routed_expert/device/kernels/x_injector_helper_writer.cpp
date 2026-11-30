@@ -16,7 +16,7 @@
 // from DRAM itself: each tilized super-block goes into slot b % LAND_SLOTS of the primary's landing ring once the
 // primary freed it (CREDIT_SEM here counts freed slots), then the primary's DATA_SEM is bumped after the write is
 // acknowledged. Named CT args: x_super_block_cb, x_landing_slots (LAND_SLOTS), x_primary_data_sem (DATA_SEM, on the
-// primary), x_helper_credit_sem (CREDIT_SEM, here); flat_options: MT = x_row_tiles (an x block's row tiles),
+// primary), x_helper_credit_sem (CREDIT_SEM, here); flat_options: XR = x_row_tiles (an x block's row tiles),
 // x_tile_bytes, local_experts, super_blocks_per_sub_block (NSB)
 //
 // RT: 0 primary xy, 1 landing ring address, 2 super-blocks, 3 round, 4 place, 5.. expert_schedule.hpp args
@@ -30,13 +30,13 @@
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
     constexpr uint32_t sb_cb = get_named_compile_time_arg_val("x_super_block_cb");
-    constexpr uint32_t mt = flat_options::x_row_tiles;
+    constexpr uint32_t xr = flat_options::x_row_tiles;
     constexpr uint32_t tb = flat_options::x_tile_bytes;
     constexpr uint32_t land_slots = get_named_compile_time_arg_val("x_landing_slots");
     constexpr uint32_t data_sem = get_named_compile_time_arg_val("x_primary_data_sem");
     constexpr uint32_t credit_sem = get_named_compile_time_arg_val("x_helper_credit_sem");
     constexpr uint32_t sbt = flat_options::super_block_tiles;
-    constexpr uint32_t sb_tiles = mt * sbt, sb_bytes = sb_tiles * tb;
+    constexpr uint32_t sb_tiles = xr * sbt, sb_bytes = sb_tiles * tb;
     const uint32_t pxy = moe_block_args::arg(0), land = moe_block_args::arg(1);
     // The schedule: the odd super-blocks of the active experts' stream (the local experts, the super-blocks of a
     // sub-block; RT 3.. expert_schedule.hpp args, CB 7's upper half this RISC's scratch)
@@ -68,7 +68,7 @@ void kernel_main() {
         // (row tile major: a short last sub-block's rows are the super-block's first bytes - only those go)
         const uint32_t g = x2k + (place + b * round_) * x2s;
         const uint32_t bytes = sub_block_row_tiles(schedule, g / nsb) * sbt * tb;
-        ASSERT(bytes <= sb_bytes);  // (within its landing slot: the schedule and mt are both the x path's)
+        ASSERT(bytes <= sb_bytes);  // (within its landing slot: the schedule and xr are both the x path's)
         noc_async_write(get_read_ptr(sb_cb), prim_land + (b % land_slots) * sb_bytes, bytes);
         noc_async_write(get_read_ptr(sb_cb), prim2_land + (b % land_slots) * sb_bytes, bytes);
         noc_async_write_barrier();

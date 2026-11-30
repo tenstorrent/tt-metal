@@ -307,25 +307,9 @@ class TtMoEBlockFfn:
         return hit[2]
 
     # The flat plan's fields the routed experts' layout is made from (flat_weight_regions / flat_weight_shapes): the
-    # gate/up weight slots and their column groups, the down cores' columns, DRAM bank patterns and region bases, the
-    # banks.
-    _ROUTED_PACKING = (
-        "dram_banks",
-        "gate_up_weight_slots",
-        "column_groups_per_weight_slot",
-        "gate_up_pairs_per_core",
-        "units_per_core",
-        "gate_up_k_blocks",
-        "down_core_count",
-        "down_columns_per_core",
-        "down_first_columns",
-        "down_weight_region_tiles",
-        # (each down core's DRAM banks and region base: the plan picks them by the chip's bank anchors - its DRAM
-        # endpoints and harvesting - so the layout is a function of these, not of the layout options alone)
-        "down_bank_patterns",
-        "down_weight_region_bases",
-        "down_weight_regions_per_bank",
-    )
+    # weights module's FLAT_PACKING_FIELDS (the gate/up weight slots and their column groups, the down cores' columns,
+    # DRAM bank patterns and region bases, the banks).
+    _ROUTED_PACKING = flat_weights_module().FLAT_PACKING_FIELDS
 
     @classmethod
     def _routed_key(cls, flat: dict) -> tuple:

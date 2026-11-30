@@ -28,7 +28,7 @@
 //     x_block_k_tiles (an x block), SLOT_TILES = gate_up_block_tiles, NK_GU = gate_up_blocks_per_expert (weight blocks
 //     of a load; x blocks of an x row group), W_SLOTS = gate_up_weight_ring_blocks, MT = row_tiles_per_sub_block,
 //     H_TILE_BYTES = h_tile_bytes, NCC = gate_up_core_count, DATA_SEM = gate_up_data_sem, GO_SEM = go_sem, HBUF =
-//     h_buffers, XARR_SEM = x_arrived_sem, X_SLOTS = x_ring_blocks, NP = gate_up_tile_pairs, h_gather_sem_1 / _2 (the
+//     h_buffers, XARR_SEM = x_arrived_sem, X_SLOTS = x_ring_xblocks, NP = gate_up_tile_pairs, h_gather_sem_1 / _2 (the
 //     GATH ids of h buffers 1, 2), X_PIECES = x_chain_pieces (the x arrival semaphore counts pieces), NUM_E =
 //     local_experts
 // RT: 0 the grant counter's sem id here, 1 column group CG, 2 NH (chain heads of the group), 3 the GATH sem id, 4
@@ -47,8 +47,8 @@ void kernel_main() {
     constexpr uint32_t x_cb = get_named_compile_time_arg_val("x_cb");
     constexpr uint32_t mt = flat_options::row_tiles_per_sub_block;
     // (x blocks: flat_options::x_row_tiles row tiles - a row pass's with row passes, to_x_schedule)
-    constexpr uint32_t xmt = flat_options::x_row_tiles;
-    constexpr uint32_t x_blk = xmt * flat_options::x_block_k_tiles;
+    constexpr uint32_t xr = flat_options::x_row_tiles;
+    constexpr uint32_t x_blk = xr * flat_options::x_block_k_tiles;
     constexpr uint32_t in1_cb = get_named_compile_time_arg_val("weight_cb");
     constexpr uint32_t slot = flat_options::gate_up_block_tiles;
     constexpr uint32_t nk_gu = flat_options::gate_up_blocks_per_expert;
@@ -60,7 +60,7 @@ void kernel_main() {
     constexpr uint32_t go_sem_id = flat_options::go_sem;
     constexpr uint32_t hbuf = flat_options::h_buffers;
     constexpr uint32_t xarr_sem_id = flat_options::x_arrived_sem;
-    constexpr uint32_t x_slots = flat_options::x_ring_blocks;
+    constexpr uint32_t x_slots = flat_options::x_ring_xblocks;
     constexpr uint32_t np = flat_options::gate_up_tile_pairs;
     constexpr uint32_t xp = flat_options::x_chain_pieces;
     constexpr uint32_t num_e = flat_options::local_experts;
@@ -96,7 +96,7 @@ void kernel_main() {
     publish_schedule(schedule, tt::CBIndex::c_6);
     const uint32_t total_w = schedule.loads * nk_gu;  // gate/up loads
     const uint32_t num_v = schedule.total_sub_blocks;
-    uint32_t x_num_v = 0;  // (the x path's sub-blocks, below)
+    uint32_t x_num_v = 0;  // (the x path's sub-blocks: to_x_schedule, below)
     volatile tt_l1_ptr uint32_t* data_sem = sem(data_sem_id);
     volatile tt_l1_ptr uint32_t* go_sem = sem(go_sem_id);
     volatile tt_l1_ptr uint32_t* xarr_sem = sem(xarr_sem_id);
@@ -110,15 +110,16 @@ void kernel_main() {
         for (uint32_t l = 0; l < schedule.loads; ++l) {
             mb[1 + l] = schedule.load_expert[l] | (uint32_t(schedule.load_region[l]) << 8);
         }
-        // then the x forwarder's: the entries' x sub-blocks (to_x_schedule) and their last one's row tiles holding
-        // tokens
+        // then the x forwarder's: the entries' x sub-blocks and their last one's row tiles holding tokens - the x
+        // path's view of the schedule, from the helpers the x injectors use (to_x_schedule, last_sub_block_row_tiles),
+        // so the forwarder's pieces and the end count below agree with what the injectors send. Converted in place:
+        // the loads list above, total_w and num_v are read before, and nothing after this reads the schedule.
+        to_x_schedule(schedule);
+        x_num_v = schedule.total_sub_blocks;
         volatile tt_l1_ptr uint32_t* xe = mb + 1 + schedule.loads;
         xe[0] = schedule.entries;
         for (uint32_t a = 0; a < schedule.entries; ++a) {
-            constexpr uint32_t xr = flat_options::x_rows_per_sub_block;
-            const uint32_t xs = (schedule.tokens[a] + xr - 1) / xr;
-            x_num_v += xs;
-            xe[1 + a] = xs | (((schedule.tokens[a] - (xs - 1) * xr + kTileRows - 1) / kTileRows) << 16);
+            xe[1 + a] = schedule.sub_blocks[a] | (last_sub_block_row_tiles(schedule, a) << 16);
         }
         *sem(flat_options::gate_up_mailbox_sem) = 1;
     }

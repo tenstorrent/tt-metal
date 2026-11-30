@@ -199,6 +199,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     // reads, beside it on the NOC, it would slow). The
     // forwarder's transaction ids are 1 .. X_FWD_DEPTH; the weight reads' on the same RISC start at 8.
     constexpr uint32_t X_FWD_DEPTH = 6, X_FWD_SHALLOW = 3, X_FWD_DEEP_ROW_TILES = 6;
+    // (8: kGateUpReadFirstTrid, kernels/gate_up_weight_read.hpp - a kernel header; the forwarder asserts it too)
+    static_assert(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads'");
     log_info(
         tt::LogOp,
         "flat_routed_expert: x read once (helpers), unicast snakes: {} pieces a block, {} in flight for schedule "
@@ -323,7 +325,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["gate_up_units"] = p.units_per_core;
     options["gate_up_units_h_tiles"] = p.units_per_core ? p.h_tiles_per_core : 0;
     options["row_tiles_per_pass"] = RP;
-    options["x_ring_blocks"] = p.x_ring_blocks * (MT / XR);  // (in x blocks of XR row tiles)
+    options["x_ring_xblocks"] = p.x_ring_blocks * (MT / XR);  // (the plan's ring in x blocks of XR row tiles)
     options["x_row_tiles"] = XR;
     options["y_row_major"] = cfg.y_row_major ? 1 : 0;
     options["y_row_major_rows"] = 0;  // (the down kernels': their column width's)
