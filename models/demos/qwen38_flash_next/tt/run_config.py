@@ -10,6 +10,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 |-------------------------------|--------------------------------------------|---------|
 | QWEN38_GDN_DECODE_FUSED       | fused gdn_decode kernel for the GDN decode | 1       |
 | QWEN38_GDN_CONV_FUSED         | fused GDN decode conv (needs DECODE_FUSED) | 1       |
+| QWEN38_GDN_NORM_FUSED         | GDN output norm op (needs CONV_FUSED)      | 1       |
 | QWEN38_GDN_DRAM_READERS       | DRAM-sharded GDN in-proj, readers per bank | -       |
 | QWEN38_SPARSE_PREFILL         | sparse MoE experts in prefill              | 1       |
 | QWEN38_SPARSE_MIN_TOKENS      | fewest tokens per row of a sparse MoE pass | 1024    |
@@ -89,6 +90,9 @@ GDN_DECODE_FUSED_ENV = "QWEN38_GDN_DECODE_FUSED"
 # With the fused GDN decode: the conv (window shift, conv, SiLU) as gdn_conv_decode and q / k / v read by
 # gdn_decode_qkv straight from its output (TEN-106); off: the ttnn conv chain and slices before gdn_decode.
 GDN_CONV_FUSED_ENV = "QWEN38_GDN_CONV_FUSED"
+# With GDN_CONV_FUSED_ENV: the output norm and gate as one op, gdn_rms_norm_gated (TEN-106); off: the ttnn norm and
+# gate (reshape, rms_norm, reshape, sigmoid, multiply).
+GDN_NORM_FUSED_ENV = "QWEN38_GDN_NORM_FUSED"
 # The GDN input projection as a DRAM-sharded decode matmul with this many readers per DRAM bank (1-3, Task 65.4);
 # unset: the interleaved linear.
 GDN_DRAM_READERS_ENV = "QWEN38_GDN_DRAM_READERS"
@@ -288,6 +292,7 @@ QSA_FAST_SCORES_ENV = "QWEN38_QSA_FAST_SCORES"
 SWITCH_ENVS = (
     GDN_DECODE_FUSED_ENV,
     GDN_CONV_FUSED_ENV,
+    GDN_NORM_FUSED_ENV,
     GDN_DRAM_READERS_ENV,
     SPARSE_PREFILL_ENV,
     SPARSE_MIN_TOKENS_ENV,
@@ -594,6 +599,8 @@ class RunConfig:
     gdn_decode_fused: bool = True
     # With gdn_decode_fused: the GDN decode conv as gdn_conv_decode and gdn_decode_qkv (GDN_CONV_FUSED_ENV).
     gdn_conv_fused: bool = True
+    # With gdn_conv_fused: the output norm and gate as gdn_rms_norm_gated (GDN_NORM_FUSED_ENV).
+    gdn_norm_fused: bool = True
     # The GDN input projection as a DRAM-sharded decode matmul, this many readers per DRAM bank; None: interleaved.
     gdn_dram_readers: int | None = None
     # The routed experts of a prefill pass run sparsely (tt/sparse_moe.py) from SPARSE_MIN_TOKENS_PER_ROW tokens per
@@ -755,6 +762,7 @@ class RunConfig:
         return cls(
             gdn_decode_fused=gdn_decode_fused,
             gdn_conv_fused=env_flag(GDN_CONV_FUSED_ENV, default=True, environ=environ),
+            gdn_norm_fused=env_flag(GDN_NORM_FUSED_ENV, default=True, environ=environ),
             gdn_dram_readers=gdn_dram_readers(environ),
             sparse_prefill=env_flag(SPARSE_PREFILL_ENV, default=True, environ=environ),
             sparse_min_tokens=sparse_min_tokens,
@@ -815,6 +823,7 @@ class RunConfig:
         HyperConnection(read_v2=...), decode_matmul_configs into the MoE, QSA indexer, GDN and attention decode configs,
         args.boundary_fused into the layer's DecodeBoundary); the weight loaders and layers read args.fused_input_proj,
         the model args.fused_candidates. args.gdn_conv_fused into Qwen38GatedDeltaNet(conv_fused=...),
+        args.gdn_norm_fused into Qwen38GatedDeltaNet(norm_fused=...),
         args.spec_gdn_scan into Qwen38GatedDeltaNet(prefix_scan=...),
         args.kv_write_transposed into Qwen38SlotAttention; args.mtp_fuse_hifi4 into the MTP head (tt/mtp.py
         fuse_compute_config); args.verify_gdn_cast_once into the GDN verify scan; args.ple_tap_chain into the PLE
@@ -822,6 +831,7 @@ class RunConfig:
         fast_scores)."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.gdn_conv_fused = self.gdn_conv_fused
+        args.gdn_norm_fused = self.gdn_norm_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
         args.ngram_preload_wait_s = self.ngram_preload_wait_s
@@ -1012,6 +1022,8 @@ def active_config(model, traced, sample_on_device=False):
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
         # The decode conv as gdn_conv_decode + gdn_decode_qkv (QWEN38_GDN_CONV_FUSED); only with the fused decode.
         "gdn_conv_fused": _on_off(_same(bool(g.decode_fused and getattr(g, "conv_fused", False)) for g in gdn)),
+        # The output norm and gate as gdn_rms_norm_gated (QWEN38_GDN_NORM_FUSED); only with the fused conv.
+        "gdn_norm_fused": _on_off(_same(getattr(g, "_norm_w_rows", None) is not None for g in gdn)),
         # Readers per DRAM bank of the DRAM-sharded GDN input projection (QWEN38_GDN_DRAM_READERS), off: interleaved.
         "gdn_dram_readers": _same(
             getattr(args, "gdn_dram_readers", None) if getattr(g, "_dram_sharded", False) else "off" for g in gdn

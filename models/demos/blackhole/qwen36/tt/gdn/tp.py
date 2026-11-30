@@ -1103,7 +1103,7 @@ class TPGatedDeltaNet:
         ttnn.deallocate(qkv)
 
     def forward_decode(self, x):
-        tw, B, Nv, Dv = self.tw, self.B, self.Nv, self.Dv
+        tw, B = self.tw, self.B
         _L1 = ttnn.L1_MEMORY_CONFIG  # keep decode conv→recurrence→norm/gate chain L1-resident
         if self.conv_states is None:
             self.reset_state()
@@ -1112,7 +1112,18 @@ class TPGatedDeltaNet:
 
         qkv, z, a, b = self._project_qkvzab(x, B, out_mc=_L1)
         o = self._conv_recurrence_decode(qkv, a, b)
+        gated = self._output_gate_decode(o, z)
 
+        partial = self._row_proj(gated, tw["out"])
+        ttnn.deallocate(gated)
+        partial = ttnn.reshape(partial, (1, 1, B, partial.shape[-1]))
+        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
+
+    def _output_gate_decode(self, o, z):
+        """forward_decode from the recurrence to the output projection: the gated RMS norm (no +1) of o [B, 1, Nv, Dv]
+        per head, then the act(z) gate -> [1, B, value_dim_tp]. Consumes o and z."""
+        tw, B, Nv, Dv = self.tw, self.B, self.Nv, self.Dv
+        _L1 = ttnn.L1_MEMORY_CONFIG
         out_r = ttnn.reshape(o, (B, Nv, Dv))
         out_n = ttnn.rms_norm(out_r, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)  # gated norm (no +1)
         ttnn.deallocate(out_r)
@@ -1121,11 +1132,7 @@ class TPGatedDeltaNet:
         gated = _gate_mul(out_f, z, _L1, gate=self.out_gate)
         ttnn.deallocate(out_f)
         ttnn.deallocate(z)
-
-        partial = self._row_proj(gated, tw["out"])
-        ttnn.deallocate(gated)
-        partial = ttnn.reshape(partial, (1, 1, B, partial.shape[-1]))
-        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
+        return gated
 
     def _conv_recurrence_decode(self, qkv, a, b):
         """forward_decode from the input projection to the recurrence: the conv of qkv [1, B, qkv_dim_tp] (window shift,

@@ -32,6 +32,7 @@ def test_defaults_without_any_variable():
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
         "gdn_conv_fused": True,
+        "gdn_norm_fused": True,
         "gdn_dram_readers": None,
         "sparse_prefill": True,
         "sparse_min_tokens": 1024,
@@ -90,6 +91,7 @@ def test_defaults_without_any_variable():
     [
         (rc.GDN_DECODE_FUSED_ENV, "gdn_decode_fused"),
         (rc.GDN_CONV_FUSED_ENV, "gdn_conv_fused"),
+        (rc.GDN_NORM_FUSED_ENV, "gdn_norm_fused"),
         (rc.SPARSE_PREFILL_ENV, "sparse_prefill"),
         (rc.MULTICORE_ROUTER_ENV, "multicore_router"),
         (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
@@ -393,6 +395,9 @@ def test_the_switches_reach_the_model_args():
     assert args.gdn_conv_fused  # the default: on (TEN-106)
     RunConfig(gdn_conv_fused=False).apply_to_args(args)
     assert not args.gdn_conv_fused
+    assert args.gdn_norm_fused  # the default: on (TEN-106)
+    RunConfig(gdn_norm_fused=False).apply_to_args(args)
+    assert not args.gdn_norm_fused
     assert args.spec_gdn_scan  # the default: on (Galaxy 48-layer bench, 2026-11-26)
     RunConfig(spec_gdn_scan=False).apply_to_args(args)
     assert not args.spec_gdn_scan
@@ -437,7 +442,10 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
     )
     attention = (
         SimpleNamespace(
-            decode_fused=decode_fused, conv_fused=decode_fused, _row_rec=SimpleNamespace(dtype=ttnn.float32)
+            decode_fused=decode_fused,
+            conv_fused=decode_fused,
+            _norm_w_rows=object() if decode_fused else None,
+            _row_rec=SimpleNamespace(dtype=ttnn.float32),
         )
         if linear
         else SimpleNamespace(kv_dtype=kv_dtype)
@@ -508,6 +516,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
         "gdn_conv_fused": "on",
+        "gdn_norm_fused": "on",
         "gdn_dram_readers": "off",
         "gdn_state": "fp32",
         "tiled_ple": "off",

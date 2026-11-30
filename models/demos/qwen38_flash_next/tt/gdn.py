@@ -148,6 +148,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         decode_fused=True,
         decode_matmul_configs=False,
         conv_fused=True,
+        norm_fused=True,
         prefix_scan=False,
     ):
         """decode_matmul_configs: the decode projections (separate [qkv | z], out) on their DECODE_CONFIGS configs
@@ -158,6 +159,16 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         # With decode_fused: the decode conv as gdn_conv_decode and q / k / v read by gdn_decode_qkv
         # (_conv_recurrence_decode; run_config.GDN_CONV_FUSED_ENV); off: qwen36's conv chain before gdn_decode.
         self.conv_fused = conv_fused
+        # With conv_fused: the output norm and gate as gdn_rms_norm_gated (_output_gate_decode;
+        # run_config.GDN_NORM_FUSED_ENV); off: qwen36's norm and gate.
+        self.norm_fused = norm_fused
+        # gdn_rms_norm_gated takes the norm weight fp32 in every row of a tile [1, 32, V]; made here, once, not in a
+        # traced step.
+        self._norm_w_rows = (
+            ttnn.repeat(ttnn.typecast(self.tw["norm_w"], ttnn.float32), [1, ttnn.TILE_SIZE, 1])
+            if decode_fused and conv_fused and norm_fused and self.out_gate == "sigmoid"
+            else None
+        )
         self.decode_matmul_configs = decode_matmul_configs
         self.grid = mesh.compute_with_storage_grid_size()
         # Verify steps through the prefix-slot scan (tt/fused/gdn_verify.py) once enable_prefix_slots gave it slots.
@@ -451,6 +462,19 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         for w, new in zip(st, [*st[1:], qkv]):
             ttnn.where(keep.conv, new, w, output_tensor=w)
         ttnn.deallocate(qkv)
+
+    def _output_gate_decode(self, o, z):
+        """qwen36's decode from the recurrence to the output projection; with the fused decode (TEN-106) one op,
+        gdn_rms_norm_gated (the per-head RMS norm and the sigmoid(z) gate, straight into the [1, B, value_dim_tp]
+        layout). Flash-Next's output gate is sigmoid; any other gate keeps qwen36's chain."""
+        if self._norm_w_rows is None:
+            return super()._output_gate_decode(o, z)
+        gated = ttnn.transformer.gdn_rms_norm_gated(
+            o, z, self._norm_w_rows, eps=1e-6, memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        ttnn.deallocate(o)
+        ttnn.deallocate(z)
+        return gated
 
     def _conv_recurrence_decode(self, qkv, a, b):
         """qwen36's decode from the input projection to the recurrence; with the fused decode as two ops (TEN-106):
