@@ -2033,9 +2033,9 @@ class ttMLA:
 
         return tt_kvpe, tt_kv_nope, kv_intermediates
 
-    # The converse all_to_all_matmul's one shape: Kimi K3.1 after sparse_sdpa at 640 rows per SP chip, on a 4-ring.
-    _A2AMM_WKV_B2_ATTN_SHAPE = (1, 96, 160, 512)  # [1, H, rows per chip, kv_lora_rank]
-    _A2AMM_WKV_B2_V_HEAD_DIM = 128
+    # The converse all_to_all_matmul's contract (generic): a 4-ring, heads divisible by it, rows per chip / kv_lora_rank /
+    # v_head_dim tile-aligned, v_head_dim at most 8 tiles (one DEST subblock).
+    _A2AMM_WKV_B2_MAX_V_HEAD_DIM = 256
 
     def wkv_b2_full_weight(self) -> ttnn.Tensor:
         """wkv_b2 for ALL heads [1, H, kv_lora_rank, v_head_dim] on every chip (bf8_b TILE DRAM), as the fused converse
@@ -2054,10 +2054,14 @@ class ttMLA:
             return "not an early-Q sparse layer (sparse_sdpa's output is not handed over row-major)"
         if self.tp_factor != 4:
             return f"TP ring of {self.tp_factor}, the op needs 4"
-        if self.num_heads != self._A2AMM_WKV_B2_ATTN_SHAPE[1] or self.kv_lora_rank != self._A2AMM_WKV_B2_ATTN_SHAPE[3]:
-            return f"heads {self.num_heads}, kv_lora_rank {self.kv_lora_rank}: the op takes 96 and 512"
-        if self.v_head_dim != self._A2AMM_WKV_B2_V_HEAD_DIM:
-            return f"v_head_dim {self.v_head_dim}: the op takes 128"
+        if self.num_heads % self.tp_factor != 0:
+            return f"heads {self.num_heads} do not divide by the TP ring {self.tp_factor}"
+        if self.kv_lora_rank % 32 != 0:
+            return f"kv_lora_rank {self.kv_lora_rank} is not tile-aligned"
+        if self.v_head_dim % 32 != 0 or self.v_head_dim > self._A2AMM_WKV_B2_MAX_V_HEAD_DIM:
+            return (
+                f"v_head_dim {self.v_head_dim}: the op takes a multiple of 32 up to {self._A2AMM_WKV_B2_MAX_V_HEAD_DIM}"
+            )
         if self.ccl_num_links != 2:
             return f"ccl_num_links {self.ccl_num_links}: the op takes 2"
         return None
@@ -2072,8 +2076,8 @@ class ttMLA:
         if tt_q.layout != ttnn.ROW_MAJOR_LAYOUT:
             return "q is not the early-Q row-major stem output"
         rows = tt_q.shape[2]
-        if rows != self._A2AMM_WKV_B2_ATTN_SHAPE[2]:
-            return f"{rows} rows per chip after the reshard (seq_len_local {seq_len_local}): the op takes 160"
+        if rows % 32 != 0:
+            return f"{rows} rows per chip after the reshard (seq_len_local {seq_len_local}) is not tile-aligned"
         kw = self._get_mm_kwargs("wkv_b2", seq_len_local)
         mc = kw["memory_config"]
         if mc.buffer_type != ttnn.BufferType.L1 or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:

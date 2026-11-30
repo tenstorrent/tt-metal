@@ -37,8 +37,9 @@ namespace ttnn {
 //   memory_config          L1 interleaved (the default for this direction; nothing else)
 //   compute_kernel_config  default HiFi2, no fp32 DEST (fp32_dest_acc_en=True is refused), exact math
 //   scratch_tensor         none
-// Returns (1, H/G, T*G, V) per device, bfloat8_b, TILE, L1 interleaved. One shape today: Kimi K3.1's (1, 96, 160, 512)
-// x (1, 96, 512, 128) on a 4-chip ring (straight, or folded onto a 2x2 fabric mesh).
+// Returns (1, H/G, T*G, V) per device, bfloat8_b, TILE, L1 interleaved. Shapes: H divisible by G, T/L/V multiples of
+// 32, V <= 256 (e.g. Kimi K3.1 (1, 96, 160, 512) x (1, 96, 512, 128), GLM-5.3 (1, 64, 160, 512) x (1, 64, 512, 256)),
+// on a 4-chip ring (straight, or folded onto a 2x2 fabric mesh).
 Tensor all_to_all_matmul(
     const Tensor& input_tensor,
     const Tensor& weight,

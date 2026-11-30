@@ -60,22 +60,6 @@ void validate_scratch_placement(const AllToAllMatmulInputs& t) {
         "all_to_all_matmul: scratch_tensor shares memory with an input");
 }
 
-// The converse's one shape (Kimi K3.1 sparse MLA after sparse_sdpa at 640 rows per SP chip on a 4-ring).
-constexpr std::array<uint32_t, 4> kConverseAttnShape = {1, 96, 160, 512};  // per chip: [1, H, T, L]
-constexpr std::array<uint32_t, 4> kConverseWShape = {1, 96, 512, 128};     // per chip: [1, H, L, V]
-
-bool shape_is(const ttnn::Shape& shape, const std::array<uint32_t, 4>& want) {
-    if (shape.rank() != want.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < want.size(); ++i) {
-        if (shape[static_cast<int32_t>(i)] != want[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool is_dram_interleaved(const Tensor& t) {
     const auto& mc = t.memory_config();
     return mc.buffer_type() == BufferType::DRAM && mc.memory_layout() == TensorMemoryLayout::INTERLEAVED;
@@ -84,16 +68,31 @@ bool is_dram_interleaved(const Tensor& t) {
 void check_converse_shape_contract(const Tensor& input, const Tensor& weight, int64_t cluster_axis) {
     const auto& attn_shape = input.logical_shape();
     const auto& w_shape = weight.logical_shape();
-    if (!shape_is(attn_shape, kConverseAttnShape)) {
+    // Generic contract: what the planner and kernels need, not one model's shape. Per chip: attn [1, H, T, L] (all
+    // heads, this chip's tokens), W [1, H, L, V] (all heads). T, L, V tile-aligned; V fits DEST as one output subblock.
+    if (attn_shape.rank() != 4 || attn_shape[0] != 1) {
         throw std::invalid_argument(fmt::format(
-            "all_to_all_matmul (in_dim=2, out_dim=1): input (attn) must be [1, 96, 160, 512] per chip, got {}",
-            attn_shape));
+            "all_to_all_matmul (in_dim=2, out_dim=1): input (attn) must be [1, H, T, L] per chip, got {}", attn_shape));
     }
-    if (!shape_is(w_shape, kConverseWShape)) {
+    if (w_shape.rank() != 4 || w_shape[0] != 1) {
         throw std::invalid_argument(fmt::format(
-            "all_to_all_matmul (in_dim=2, out_dim=1): weight (W) must be [1, 96, 512, 128] per chip (all heads), "
-            "got {}",
+            "all_to_all_matmul (in_dim=2, out_dim=1): weight (W) must be [1, H, L, V] per chip (all heads), got {}",
             w_shape));
+    }
+    if (attn_shape[3] % tt::constants::TILE_WIDTH != 0) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul (in_dim=2, out_dim=1): input (attn) latent width L={} must be a multiple of {}",
+            attn_shape[3],
+            tt::constants::TILE_WIDTH));
+    }
+    if (w_shape[3] % tt::constants::TILE_WIDTH != 0 ||
+        w_shape[3] / tt::constants::TILE_WIDTH > converse::kDestTilesHalfSync16b) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul (in_dim=2, out_dim=1): weight (W) output width V={} must be a multiple of {} and at "
+            "most {}",
+            w_shape[3],
+            tt::constants::TILE_WIDTH,
+            converse::kDestTilesHalfSync16b * tt::constants::TILE_WIDTH));
     }
     const uint32_t H = attn_shape[1];
     const uint32_t T = attn_shape[2];

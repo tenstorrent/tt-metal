@@ -14,7 +14,7 @@ the switch read at call time, interleaved rounds, fastest sample per (path, mode
                             LoudBox 1x4 ring (MLA_PERF_RING4=1) as well.
   * test_wkv_b2_host_ops    host time per op (device synchronized before and after each call).
 The fused path needs wkv_b2 for ALL heads replicated (ttMLA.wkv_b2_full_weight, gathered once before timing). Cases the
-op does not take (GLM-5.3: 64 heads; v_head_dim 256) fall back to the chain in the layer and are skipped here.
+op does not take fall back to the chain in the layer and are skipped here (the contract is generic since GLM-5.3 support).
 
 Results: one JSON line per case under generated/early_q_fused_ab/results.jsonl (kind wkv_b2_*).
 """

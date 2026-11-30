@@ -35,7 +35,6 @@ NUM_LINKS = 2
 N = MESH[CLUSTER_AXIS]
 ATTN_SHAPE = (1, 96, 160, 512)
 W_SHAPE = (1, 96, 512, 128)
-OUT_SHAPE = [1, ATTN_SHAPE[1] // N, ATTN_SHAPE[2] * N, W_SHAPE[-1]]
 PCC = 0.9995  # eval/golden_tests/a2a_wkv_b2/helpers.py TOLERANCES[(bfloat8_b, False)]
 SCALE_BOUND = 0.03
 WEIGHT_SCALE = 0.05  # keeps |out| ~ 1 for unit-variance attn over L = 512
@@ -113,6 +112,7 @@ class Case:
     def __init__(
         self, mesh_device, seed, *, scale=1.0, attn_kw=None, w_kw=None, attn_shape=ATTN_SHAPE, w_shape=W_SHAPE
     ):
+        self.attn_shape, self.w_shape = attn_shape, w_shape
         self.chips = host_attn(seed, shape=attn_shape, scale=scale)
         self.w = host_weight(seed, shape=w_shape)
         self.attn_tt = attn_to_mesh(self.chips, mesh_device, **(attn_kw or {}))
@@ -142,7 +142,8 @@ def _pcc(a, b):
 
 
 def check_output(out, case, tag=""):
-    assert list(out.shape) == OUT_SHAPE, f"{tag} shape {list(out.shape)} != {OUT_SHAPE}"
+    want = [1, case.attn_shape[1] // N, case.attn_shape[2] * N, case.w_shape[-1]]
+    assert list(out.shape) == want, f"{tag} shape {list(out.shape)} != {want}"
     assert out.dtype == ttnn.bfloat8_b
     assert out.layout == ttnn.TILE_LAYOUT
     mc = out.memory_config()
@@ -179,6 +180,28 @@ def test_converse_vs_reference(mesh_device, device_params, seed):
     assert tuple(out.device().shape) == MESH
     check_output(out, case, tag=f"seed{seed}")
     assert_inputs_untouched(case)
+
+
+# Shapes beyond Kimi K3.1's: the contract is generic (H divisible by the ring, T/L/V tile-aligned, V <= 256).
+CONVERSE_SHAPES = [
+    pytest.param((1, 64, 160, 512), (1, 64, 512, 256), id="glm5_3"),  # GLM-5.3: 64 heads, v_head_dim 256
+    pytest.param((1, 128, 160, 512), (1, 128, 512, 128), id="h128"),
+    pytest.param((1, 96, 128, 512), (1, 96, 512, 64), id="t128_v64"),
+    pytest.param((1, 32, 64, 256), (1, 32, 256, 192), id="small_h32_v192"),
+    pytest.param((1, 8, 32, 512), (1, 8, 512, 128), id="tiny_h8_t32"),
+    pytest.param((1, 64, 320, 512), (1, 64, 512, 256), id="glm_t320"),
+]
+
+
+@_mesh
+@pytest.mark.parametrize("attn_shape, w_shape", CONVERSE_SHAPES)
+def test_converse_shapes(mesh_device, device_params, attn_shape, w_shape):
+    case = Case(mesh_device, 5, attn_shape=attn_shape, w_shape=w_shape)
+    out = converse(case.attn_tt, case.w_tt)
+    check_output(out, case, tag=f"{attn_shape}x{w_shape}")
+    out2 = converse(case.attn_tt, case.w_tt)
+    for chip, (a, b) in enumerate(zip(read_back(out), read_back(out2))):
+        assert torch.equal(a, b), f"chip {chip}: back-to-back differs"
 
 
 @_mesh
@@ -359,11 +382,11 @@ def test_converse_trace_replay_follows_input_buffer(mesh_device, device_params):
 
 _BAD_INPUTS = [
     # (id, Case overrides, call kwargs, exception, message regex)
-    ("attn_tokens_128", {"attn_shape": (1, 96, 128, 512)}, {}, ValueError, "(?i)attn|input"),
+    ("attn_tokens_100", {"attn_shape": (1, 96, 100, 512)}, {}, ValueError, "(?i)tokens"),
     ("attn_latent_256", {"attn_shape": (1, 96, 160, 256)}, {}, ValueError, "(?i)attn|input"),
     ("attn_heads_92", {"attn_shape": (1, 92, 160, 512)}, {}, ValueError, "(?i)attn|input"),
     ("w_heads_24", {"w_shape": (1, 24, 512, 128)}, {}, ValueError, "(?i)\\bW\\b|weight"),
-    ("w_v_64", {"w_shape": (1, 96, 512, 64)}, {}, ValueError, "(?i)\\bW\\b|weight"),
+    ("w_v_288", {"w_shape": (1, 96, 512, 288)}, {}, ValueError, "(?i)\\bW\\b|weight"),
     ("cluster_axis_2", {}, {"cluster_axis": 2}, ValueError, "cluster_axis"),
     ("cluster_axis_neg1", {}, {"cluster_axis": -1}, ValueError, "cluster_axis"),
     ("ring_axis_not_4", {}, {"cluster_axis": 1 - CLUSTER_AXIS}, ValueError, "(?i)4 chips|ring|axis"),
