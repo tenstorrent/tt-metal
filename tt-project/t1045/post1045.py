@@ -443,7 +443,8 @@ def table_text(j, have):
         c, a = d["control"], d["arm"]
         L.append(f"{cell} | control | {fmt(c['shimmer'])} | {fmt(c['shimmer_p90'])} | {fmt(c['spike_height'], 4)} | {fmt(c['between'], 4)} | {fmt(c['detail'], 2)} | {fmt(tm.get('control_render_s'), 2)}")
         L.append(f"{cell} | arm | {fmt(a['shimmer'])} | {fmt(a['shimmer_p90'])} | {fmt(a['spike_height'], 4)} | {fmt(a['between'], 4)} | {fmt(a['detail'], 2)} | {fmt(tm.get('arm_render_s'), 2)}")
-        L.append(f"{cell} | change, verdict | {fmt(d['median_pct'], 1)}% | {fmt(d['p90_pct'], 1)}% | {fmt(d['spike_pct'], 1)}% | {fmt(d['between_pct'], 1)}% | {fmt(d['detail_pct'], 1)}% | +{fmt(tm.get('added_s'), 2)} s: {d['verdict']}")
+        added = "-" if tm.get("added_s") is None else f"+{tm['added_s']:.2f} s"
+        L.append(f"{cell} | change, verdict | {sg(d['median_pct'])} | {sg(d['p90_pct'])} | {sg(d['spike_pct'])} | {sg(d['between_pct'])} | {sg(d['detail_pct'])} | {added}: {d['verdict']}")
     for case in CASES:
         for tag in REFS:
             r = have.get(f"{tag}-{case}")
