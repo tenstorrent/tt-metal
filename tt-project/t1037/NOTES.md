@@ -1,0 +1,71 @@
+# Task 1037: the card's two-pass in its real form (learned latent upscaler, LCM, fresh noise)
+
+Order o278. Measurement and look only: nothing lands (`no_push`). Result folder:
+`/home/smarton/fasth3/private/dense-parity-v1t/card-workflow/real/`. Data: `/home/smarton/fasth3/data/t1037/`.
+
+## Step 1 (done): the workflow's learned latent upscaler runs on the host as published: yes
+- Weights: huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler (Apache-2.0), HF commit 85a01870, file
+  `minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`, 364,308,928 bytes,
+  sha256 6e0f35692784ba2376704a48a90fb07f90aef76ef21200d5525d6627a54fe909, in `dl-weights/` (its own folder).
+- Node code: github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler (MIT), commit f34cadb19f10fee7e36091b690cac39b4eb40573,
+  in `dl-node/`. Read, not imported: the one module class `VideoLatentResizer` is copied into `h3up_model.py`.
+  No install script run, no pickle loaded; every Python that reads the files runs with -I and takes paths as arguments.
+- `upscale1037.py`: 262 tensors, 182,140,312 parameters, all keys matched; latent [1,24,72,32,56] -> [1,24,72,48,84]
+  (factor 1.5 a side), sharpness tier 1, 32-frame chunks as the workflow node sets; host fp32 on CPU where the
+  workflow runs cuda fp16. 746 s a clip on 4 threads (cores 16-23). Not a serving number.
+- The node normalizes with LATENTS_MEAN / LATENTS_STD (node file lines 104-119, 1110-1115): all 24 values equal the
+  pipeline VAE config's (/home/smarton/models/minimax-h3/vae/config.json), so the pipeline's denoise latents go in as
+  they are.
+
+## Step 2: what runs
+- Workflow: huggingface.co/LokkenJP/TenEros_Max_optimized_learned, SampleWorkFlowTwoPassOptimized,
+  'Previous Hybrid ErosMax/H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json'. First pass 8 steps, lcm, simple, shift 12
+  video / 3 audio; latent upscaler node (sharpness 1) to 1 MP; second pass linear_quadratic 3 steps denoise 0.3
+  = sigmas 0.813, 0.618, 0.347, 0; then an RTX pixel upscale x1.3 (not run here).
+- Small size 896x512 = 0.459 MP: the size the factor 1.5 turns into 1344x768. The card says 0.4-0.6 MP; the workflow
+  file's default is 0.3 MP (its note: try 0.4 or 0.5). The file's own ratio (0.3 MP -> 1 MP, about 1.83 a side) is
+  not run: a named difference.
+- LCM step x = (1 - s_next) x0 + s_next noise, checked in ComfyUI's source:
+  comfy/k_diffusion/sampling.py `sample_lcm` (x = denoised; then `model_sampling.noise_scaling(sigmas[i+1], noise, x)`;
+  `default_noise_sampler` seeded seed+1); comfy/model_sampling.py `CONST.noise_scaling` = sigma*noise + (1-sigma)*latent,
+  `CONST.calculate_denoised` = input - output*sigma; comfy/samplers.py `simple_scheduler`, `linear_quadratic_schedule`,
+  `KSampler.set_steps` (denoise < 1); comfy_extras/nodes_minimax_h3.py `MiniMaxH3SigmaShift` (audio sigma by
+  `time_shift_sigma`). URLs: https://raw.githubusercontent.com/comfyanonymous/ComfyUI/master/<path>.
+  Our noise stream is torch's with the same seeds, not ComfyUI's bit for bit.
+- The second pass denoises video and sound together from (upscaled video, first-pass sound), both re-noised at the
+  first sigma; its sound is dropped and the first pass's sound is kept, as the workflow does.
+- Device jobs (blx04 broker, 600 s, preemptable, one model load each): `small` renders the 896x512 passes of seeds
+  6, 15, 7 and saves the latents, then decodes seed 6's small pass at its own size (coordinator update 23:07 PST);
+  host upscale (`fasth3-cpu`, about 37 min for three); `full` runs the 1344x768 passes from the saved latents.
+  Dense attention, served math, /home/sulphur/models/v1/v1t.safetensors (read only), 243 frames, tree of ltx-rt
+  4dd5215c522c with task 1030's guarded LCM edit.
+- Queue order: task 1036's (single-pass sweep) jobs go first when both wait (`yield_1036` in chain1037.sh).
+
+## Files
+- `chain1037.sh` (reboot-safe: chainlib state `chain1037.state`), `run1037.sh`, `drive_t1037.py`, `cases.json`,
+  `blx04-submit.sh`, `upscale1037.py`, `h3up_model.py`, `post1037.py` (numbers | crops | page), `shimmer.py` (the
+  relayer's, byte-identical copy), `region1037.py`, `boxes.json`, `RULES.txt` (look rules and the line-1 rule,
+  written before any result).
+- Job outputs: `/home/smarton/fasth3/data/t1037/out/4dd5215c522c/` (`results.jsonl`, `upscale.jsonl`,
+  `<seed>-small.safetensors`, `<seed>-up.safetensors`, `<seed>-real.mp4`, `s6-small.mp4`, `s6-small.yuv.npy`).
+- `chain1037.results`: one line a step. `chain1037.done`: the chain's exit code.
+
+## Timing rule (times.json `parts`)
+small pass = small job's render minus its sound decode; full-size pass = full job's render minus its prompt encode,
+sound decode and video decode; decode = the first pass's sound decode + the full-size video decode. The full job's
+prompt encode and sound decode exist only because it is a second process (counted once, named). Device seconds =
+small pass + full-size pass + decode; the host upscale is beside it. Budget for a device upscale = single-pass render
+of the same seed minus device seconds (an estimate). Gap = device seconds minus 3.7 s.
+
+## State
+- 2026-11-29 23:44 PST: the host rebooted (broker's own power cycle for a chip); nothing was lost (no job submitted yet).
+- 2026-11-29 23:53 PST: chain launched detached with --resumable (run 3756; rc file
+  tt-project/state/runs/3756/chain1037.rc). blx04 job 573 = small, queued behind quad's 571 and task 1036's 572.
+- 2026-11-29 23:59 PST: rules, post script and these notes committed; hand-off waiting on the chain.
+- At the wake: read chain1037.results and chain1037.log (the ROWS line), results.jsonl for errors; if post1037.py
+  numbers did not run, run it (fasth3-cpu python post1037.py numbers). Then look at
+  real/crops/sheets/wide_*.jpg, close*_*.jpg and frame152_*.jpg by RULES.txt (a moved box goes into boxes.json
+  box_at / zoom_at by clip stem, then post1037.py crops again); write looks.json (line1, looks by row name
+  s6-real, s15-real, s7-real, s6-small-pass, summary, differs, notes); post1037.py page -> index.html, REAL.txt;
+  ttp note "result: real two-pass <line 1>", ttp note --to sulphur (line 1 and the path, [Authored by AI]),
+  ttp obligation receipt o278, tp-commit, result.json with the chat message.

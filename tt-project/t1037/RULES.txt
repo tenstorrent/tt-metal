@@ -39,3 +39,9 @@ The row names the box used and says that it was moved.
 Row s6-small-pass (the finished small pass of seed 6, decoded at 896x512): the clip is resized to 1344x768 first
 (lanczos), and the same seed-6 box and rule apply to the resized clip. It tells whether the face is already lost in
 the small pass. A face that is whole there but soft from the resize counts as yes (soft is not broken).
+
+Line 1 of REAL.txt (written 2026-11-29 23:59 PST, before job 573 started: no result existed). "real two-pass beats the single pass" is
+yes only if both hold: (a) on every seed rendered the two-pass clip's shimmer is below the lowest 8-forward single-pass
+number on record for that seed (served math, shift 12, Euler or LCM, 1344x768, pipeline export preset); (b) seed 6's
+face holds by the rule above. Anything else is no. A seed whose single pass the sweep task has not rendered is named;
+the line then rests on the seeds that have one. Render seconds are reported beside it and do not change the yes or no.
