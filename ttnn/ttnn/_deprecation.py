@@ -56,9 +56,8 @@ def warn_deprecated(what: str, instead: str, *, earliest_removal_date: str | Non
         else f"will be removed no earlier than {earliest_removal_date}"
     )
 
-    # Python 3.10 is supported, so warnings.warn's skip_file_prefixes (3.12+) isn't available: count the frames
-    # the way warnings.warn walks them. stacklevel 1 is this function's own frame. When a binding is called from
-    # C++ with no Python frame above it, the walk finds nothing and the warning stays at stacklevel 1.
+    # Find the first caller outside TTNN so the warning points to user code. Python 3.10 lacks skip_file_prefixes.
+    # Do not count importlib frames because warnings.warn skips them. If there is no caller, point here.
     stacklevel = 1
     frame = sys._getframe(0).f_back
     while frame is not None:
