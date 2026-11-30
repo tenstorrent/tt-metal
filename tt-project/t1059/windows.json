@@ -6,5 +6,11 @@
  "hf-served-dense-c4-s42": {"fur": [310, 490], "edge": [150, 230]},
  "hf-served-dense-c4-s43": {"fur": [270, 460], "edge": [560, 150]},
  "hf-served-sol-c4-s42": {"fur": [310, 490], "edge": [150, 230]},
- "hf-served-sol-c4-s43": {"fur": [270, 460], "edge": [560, 150]}
+ "hf-served-sol-c4-s43": {"fur": [270, 460], "edge": [560, 150]},
+ "lx-exact-dense-c4-s42": {"fur": [320, 480], "edge": [440, 170]},
+ "lx-exact-dense-c4-s43": {"fur": [290, 480], "edge": [190, 90]},
+ "lx-served-default-c4-s42": {"fur": [320, 480], "edge": [210, 90]},
+ "lx-served-default-c4-s43": {"fur": [290, 480], "edge": [190, 90]},
+ "lx-served-dense-c4-s42": {"fur": [320, 480], "edge": [210, 90]},
+ "lx-served-dense-c4-s43": {"fur": [290, 480], "edge": [190, 90]}
 }
