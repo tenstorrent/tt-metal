@@ -47,6 +47,21 @@ Order o278. Measurement and look only: nothing lands (`no_push`). Result folder:
   4dd5215c522c with task 1030's guarded LCM edit.
 - Queue order: task 1036's (single-pass sweep) jobs go first when both wait (`yield_1036` in chain1037.sh).
 
+## Order o302 item 1 (user msg #1829, update of 01:48 PST 11-30): our LCM step against ComfyUI's sample_lcm
+What this task's runs use, and what its record shows (no new run was made for it):
+- Step: yes. Tree copy `data/t1037/tree-4dd5215c522c/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`
+  lines 4283-4310 (task 1030's edit): x0 = x + sigma * v, then x = (1 - sigma_next) * x0 + sigma_next * noise, no
+  noise after the last step. ComfyUI: x = denoised, then `noise_scaling(sigmas[i+1], noise, x)` when sigmas[i+1] > 0.
+- Fresh noise each step: yes. `torch.randn` at every step from one generator seeded seed + 1 (drive_t1037.py line
+  277), as ComfyUI's `default_noise_sampler` (seed + 1). The values are not ComfyUI's bit for bit: torch's CPU stream
+  over our row layout, video rows then sound rows.
+- Simple schedule: yes. Job 573's recorded sigmas (results.jsonl `video_sigmas`, `audio_sigmas`) are 1, 0.9882,
+  0.973, 0.9524, 0.9231, 0.878, 0.8, 0.6316, 0 (video, shift 12) and 1, 0.9546, 0.9, 0.8333, 0.75, 0.6429, 0.5, 0.3,
+  0 (sound, shift 3); ComfyUI's `simple_scheduler` over its 1000-entry shifted table gives the same within 0.0001.
+- Not the same: the edit is a diagnosis switch that never landed (`_t1030_sampler`); it keeps the latent in fp32 on
+  the host and uploads it each step, where the served Euler step runs on the device in bf16. Landing LCM needs its
+  own step in the tree; the rows measured so far are of this host form.
+
 ## Files
 - `chain1037.sh` (reboot-safe: chainlib state `chain1037.state`), `run1037.sh`, `drive_t1037.py`, `cases.json`,
   `blx04-submit.sh`, `upscale1037.py`, `h3up_model.py`, `post1037.py` (numbers | crops | page), `shimmer.py` (the
