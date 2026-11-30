@@ -294,6 +294,7 @@ class ZcExporter:
             rows = np.frombuffer(bytes(lat), dtype=np.uint8).reshape(-1, 2 * HEAD)  # bf16 rows of 512
             keep = max(0, min(rows.shape[0], e_end - e0))
             fp8 = bf16_to_fp8_bytes(rows[:keep]).reshape(-1, HEAD)
+            self._dump(layer, rows[:keep], fp8)
             self.pages.feed(layer, e0, fp8)
             self._emit_pages(self.pages.pop())
         keys = pre.get(self.KEY_CFG[layer])
@@ -304,6 +305,25 @@ class ZcExporter:
                 if arr.shape[0]:
                     self._frame(rec(CFG_KEYCOL, layer, row0, arr.shape[0], 2 * KEY_DIM, self.seq, arr.tobytes(), rsv=c))
                     self.counts["keyrows"] += arr.shape[0]
+
+    def _dump(self, layer, bf16_rows, fp8_rows):
+        """P_ZC_DUMP=dir: the first P_ZC_DUMP_ROWS (default 2048) latent rows of each source of the FIRST zc request, bf16 input and fp8 output, for the byte compare
+        against D's write kernel (pfdec runs D's conversion on the same bf16 rows)."""
+        import os as _os
+
+        d = _os.environ.get("P_ZC_DUMP")
+        if not d or ZcExporter._dumped.get(layer, 0) >= int(_os.environ.get("P_ZC_DUMP_ROWS", "2048")):
+            return
+        k = min(bf16_rows.shape[0], int(_os.environ.get("P_ZC_DUMP_ROWS", "2048")) - ZcExporter._dumped.get(layer, 0))
+        if k <= 0:
+            return
+        _os.makedirs(d, exist_ok=True)
+        i = ZcExporter._dumped.get(layer, 0)
+        np.save(_os.path.join(d, f"L{layer}_rows{i}_bf16.npy"), np.ascontiguousarray(bf16_rows[:k]))
+        np.save(_os.path.join(d, f"L{layer}_rows{i}_fp8.npy"), np.ascontiguousarray(fp8_rows[:k]))
+        ZcExporter._dumped[layer] = i + k
+
+    _dumped = {}
 
     def window(self, rings):
         """rings: {layer: [128, 512] bf16 tensor/array (ring_host(n) layout, slot p % 128)} of every window layer: HALO (bf16, position order) + RING (fp8, slot order) at n;
