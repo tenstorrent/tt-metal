@@ -1,0 +1,99 @@
+t1057 rules, written 06:38 PST 2026-11-30, before any clip of this task was rendered, opened or scored.
+Never rewritten after a result; a miss is reported as a miss.
+export: /v1 path, x264 ultrafast crf 20, no sharpen (the tree's default export). Our arms and controls are compared
+at this one export only. The web app's export (veryfast crf 17, luma unsharp 1.0) is another export and is not used.
+Chili's and the chat agent's reference clips carry their own encode: stated beside their rows, not corrected.
+
+What is judged: the switch MINIMAX_H3_REFINE_STEPS=N (commit 8f79ff9811f on ltx-rt 88df83e0c5e at the time of
+writing): N refine forwards after the main pass, in the same request, dense, full resolution, no step cache, from the
+main pass's result noised again to sigma 0.813 (video) / 0.521 (audio) with fresh noise at seed + 1000; the sound is
+the main pass's. Unset or 0: today's path.
+
+Measures (same tools on every clip; every clip 1344x768, 243 frames, 10 s):
+- shimmer.py (/home/smarton/chat-run/shimmer.py): median, worst tenth ("shimmer_p90"), detail.
+- shimser.py (/home/smarton/chat-run/shimser.py): the series sh[i] of frame i against frame i+1, i = 0..241.
+- Border pairs: i mod 17 in {0, 4, 8, 12, 16} (the VAE's latent-frame borders, as in task 1045's RULES.txt).
+  Spike height = median of sh over the border pairs. Level between spikes = median over the other pairs.
+  A series with fewer than 242 values: that clip's spike height is reported as not measured.
+
+Cells (six):
+
+1. v1t-unset-identical (v1 Turbo, case 4, seed 42, 8 forwards Euler, tree default, switch unset; job A's first kept
+   clip after one untimed warm-up clip, the same order as the reference's job).
+   Reference: /home/smarton/fasth3/data/t1048/out/044720054576-turbo-served/turbo-euler-served-sol-c4-s42.mp4,
+   rendered by task 1048 on 044720054576 = the landing head without this task's commit and without the commit under
+   it (88df83e0c5e, task 1055: refusals only, no change to a step).
+   pass = all 243 decoded video frames and the decoded sound are identical (md5 of each decoded frame, md5 of the
+   decoded samples). Not identical: one more job renders the same clip, same order, on a tree copy of 88df83e0c5e
+   (the head without this task's commit), and the cell is judged against that clip; still not identical = miss.
+
+2. v1t-8p3-lcm-match (v1 Turbo, case 4, seed 42, MINIMAX_H3_SAMPLER=lcm, MINIMAX_H3_REFINE_STEPS=3, main pass dense
+   as task 1045's dense label: H3_SOL_ATTN=0 and MINIMAX_H3_LOWRES_STEPS=0 set after the load).
+   Reference: /home/smarton/fasth3/data/t1045/out/4dd5215c522c/c4-8p3-lcm.mp4 (task 1045's 8+3 LCM clip).
+   Known differences, stated up front: 1045 ran the refine as a second pipeline call from saved rows and used task
+   1030's host edit for the LCM step; here it is one request with the landed LCM step.
+   pass ("within the encode") = (a) the frames are identical, or the luma PSNR between the two decoded clips (mean
+   over the 243 frames) is at least E - 3 dB, where E is the luma PSNR of this clip's decoded export against the
+   frames the pipeline handed to its encoder (two separate encodes of the same frames differ by about that much);
+   AND (b) spike height and worst tenth each within 2% of the reference clip's, both measured here with the same
+   tools (2% = the largest change an export setting made to this measure on the same frames, task 1036).
+   Else miss, with the numbers.
+
+3-6. mystic-c4-s42, mystic-c4-s43, mystic-c1-s42, mystic-c1-s43 (Mystic 0.25, /home/sulphur/models/v1/v1tm025.safetensors,
+   slow-camera wording s4 of cases 4 and 1, text job, 10 s, 1344x768, shift 12 video / 3 audio, t2va pipeline).
+   Control of the cell: the 8-forward Euler clip at the tree's default (Sol attention for this job), same case, seed
+   and starting noise. This is the like-for-like row beside Chili (Chili is Mystic at 8 calls in one pass).
+   Arms, same starting noise, main pass at the tree's default, refine dense:
+     8+3 LCM = MINIMAX_H3_SAMPLER=lcm, 8 forwards, MINIMAX_H3_REFINE_STEPS=3
+     6+3 LCM = MINIMAX_H3_SAMPLER=lcm, 6 forwards, MINIMAX_H3_REFINE_STEPS=3
+   Arm rule (task 1045's thresholds): "lowers the shimmer" = spike height lower than the control's by more than 10%
+   AND worst tenth lower by more than 10% AND detail not lower by more than 5% (a blur does not count). Else miss;
+   both lower by more than 10% with detail lower by more than 5% is reported as "lower, but blurred: miss".
+   Cell = pass when at least one arm passes; the line names which (8+3, 6+3 or both). Else miss.
+
+Toward Chili (per Mystic cell and arm; Chili's clip of the same case and seed:
+/home/smarton/chat-run/ref/chili-slo-ex{4,1}-t2v-10s_{42,43}.mp4):
+- gap closed = (control - arm) / (control - Chili), for the spike height and for the worst tenth.
+  "Reaches Chili's level" = the arm at or below Chili on both. Where the control is already at or below Chili on a
+  measure there is no gap on it, and the line says so.
+
+Line 1 of REFINE-SWITCH.txt:
+- yes = one and the same arm (8+3 LCM or 6+3 LCM) reaches Chili's level in all four Mystic cells.
+- no = otherwise. Either way line 1 gives, per arm, in how many of the four cells it reaches Chili's level and in
+  how many it passes the arm rule, its render seconds a clip beside the control's, the export, and the landed sha.
+
+Controls check (reported, changes no verdict): our control beside the chat agent's Mystic 8-forward Euler clip of the
+same case and seed (/home/smarton/chat-run/ref/mystic8e-slo-ex{4,1}-t2v-10s_{42,43}.mp4). Over 15% apart on the worst
+tenth: said, with its encode beside ours.
+
+Background (tt-project/t990/bgstab.py; reference = a dense full-resolution 8-forward Euler clip of the same case,
+seed and noise, H3_SOL_DENSE_JOB=1, rendered in the same job): the control and each arm against it, with the sheet's
+rule: a pair counts when both cameras move 0.5 px a frame or more and within 3x of each other; outside when
+ratio_own - 1 is over 0.5, or when the clip keeps under 0.7 of the dense clip's static_frac. An arm that is outside
+while its control is not "swims": that cell is not proposed for default-on, and the note to sulphur names it. The
+switch itself changes no default, so its landing does not hang on this.
+
+Sound, by its own quality (the arm's sound is its own main pass's, so it is not the control's): integrated loudness
+(LUFS, ffmpeg ebur128), true peak and the share of samples at full scale, per clip. An arm is named when its
+loudness is more than 3 LU from its control's, when its true peak is above 0 dBTP while the control's is not, or when
+its full-scale share is over the control's by more than 0.1 point. Speech and sync are not measured by a tool: they
+are for the listen on the playable pairs.
+
+First pass (reported, never a gate here: the refine starts from fresh noise, so its frames are not the control's):
+luma PSNR and PCC of each arm against its control and against the dense reference; cosine of the two sounds.
+
+VBench (harness/bin/fasth3-score; subject_consistency, background_consistency, imaging_quality), on the four Mystic
+cells: "not worse than dense" = the arm's mean over the four cells is not lower than the dense reference's mean by
+more than 1% of it, per dimension. An arm that is worse is named; reported even when it is the only miss.
+
+Speed (reported beside every row): render seconds a clip on steady clips (each arm's first clip in a job is an untimed
+warm-up clip and is not kept), split as forwards x per-forward + refine set-up + other stages = whole clip with the
+residue named; against the 3.7 s target for this clip.
+
+AI look (an AI's look on stills, not a person's): per Mystic case at seed 42, the two border pairs with the highest
+sh in the control's series (picked by number): frames i and i+1 of control and arm, centre 672x384 crop at 1:1, and
+the absolute difference x8. Asked per pair: is the frame-to-frame change of fine texture visibly smaller in the arm,
+the same or larger; is the arm visibly softer. The user's own look at the playable pairs is the open condition.
+
+Landing head: job A runs on the head that lands. If ltx-rt moves before the landing and the rebase is clean, the
+commits that came in under this one are named; job A is run again only if one of them changes a step of the pipeline.
