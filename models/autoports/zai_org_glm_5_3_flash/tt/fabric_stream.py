@@ -175,7 +175,12 @@ class _FabricStream:
     sub-chunk's first pad page), each to its knob-off page (fs_read.cpp / fs_send.cpp FS_SUBPC / FS_SUBD); nb then
     divides the staged pages per chunk. sub=(stride, data, span0, spann) (GLM53_DSA_SHARD_RS1_TSPLIT): only the staged
     pages [span0, span0 + spann) of every chunk (both even: whole pairs; fs_read.cpp / fs_send.cpp FS_SPAN0 / FS_SPANN)
-    -- the split RS1's two lanes each take one half of every destination block; nb then divides spann."""
+    -- the split RS1's two lanes each take one half of every destination block; nb then divides spann.
+    kp_owner=True (rev 84, on keypack= and wait=; GLM53_DSA_SHARD_AG1_OWNERPACK, tt/tp_dsa_shard.py): the producers
+    already wrote every x chunk's key page into y at the page this lane ships it to (this chip's block: the owners,
+    kernels/mla/dsa_shard.hpp AG1 OWNERPACK) before their wait= increments -- the lane stages the chunk's q pages from x
+    and that key page from y, and packs nothing (fs_read.cpp FS_KP_OWNER); the batches, sends and pages are unchanged.
+    """
 
     scatter = False  # FabricStreamScatter: per-destination unicast (fs_send.cpp / fs_read.cpp FS_SCATTER)
     # rev 76 (tt/tp_dsa_shard.py GLM53_DSA_SHARD_RS1_SPLIT): the name of the stream whose consumers' signal releases this
@@ -188,7 +193,8 @@ class _FabricStream:
     def __init__(self, mesh, chunks: int, hidden: int, dst_rows: int, *, lanes=None, nb: int = 16, slots: int = 4,
                  wait: tuple | None = None, cons: tuple | None = None, link_base: int = 0,
                  after: int | None = None, axis: int | None = None, y=None, sync=None,
-                 keypack: tuple | None = None, sub: tuple | None = None, sync_cores=None):  # fmt: skip
+                 keypack: tuple | None = None, sub: tuple | None = None, sync_cores=None,
+                 kp_owner: bool = False):  # fmt: skip
         """link_base: lane h sends on ethernet link link_base + h. after=(semaphore id): the lane opens its
         connections only around its sends (fs_send.cpp FS_LATE_OPEN) and only once that semaphore on the lane core
         was incremented by the link's other holder (FS_AFTER_SEM); it closes before DONE / the consumers' signal.
@@ -241,12 +247,16 @@ class _FabricStream:
                 self.ppc,
             )
             self.keypack = (xp, qp, xper)
+        # rev 84: the owners' key pages (fs_read.cpp FS_KP_OWNER) -- on the key pack, behind the producers' gate
+        self.kp_owner = bool(kp_owner)
+        assert not self.kp_owner or (self.keypack is not None and wait is not None), ("kp_owner", keypack, wait)
         self.wait, self.cons = wait, cons
         self.link_base, self.after = int(link_base), after
         rep = ttnn.ReplicateTensorToMesh(mesh)
         words = SYNC_WORDS * WORD // 4
         score = [tuple(v) for v in sync_cores] if sync_cores is not None else self.lanes[:1]
         assert tuple(self.lanes[0]) in {tuple(v) for v in score} and len(set(score)) == len(score), (score, self.lanes)
+        self.sync_cores = score  # (parts' probe: every probed lane flushes through its own sync row)
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
                                ttnn.ShardSpec(_crs(score), [1, words], ttnn.ShardOrientation.ROW_MAJOR))  # fmt: skip
         # a shared sync tensor stays its owner's (release frees only an own one, as y: rs1a on rs1's, a SHARE_SYNC
@@ -268,6 +278,13 @@ class _FabricStream:
         self._srcs = {n: kernel_text(n) for n in ("fs_send.cpp", "fs_read.cpp")}
         l0 = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*self.lanes[0]))
         self.l0_noc = (int(l0.x), int(l0.y))
+
+    def kp_owner_page(self, row_base: int, c_lo: int) -> int:
+        """rev 84 (kp_owner, fs_read.cpp FS_KP_OWNER's ky0): y's key page of x chunk c_lo of the block at y chunk
+        row_base -- fs_send.cpp FS_KEYPACK's pair (q pages, key page) of that x chunk starts at (row_base xper + c_lo)
+        (qp + 1); the next x chunk's key page is qp + 1 pages on"""
+        _, qp, xper = self.keypack
+        return (row_base * xper + c_lo) * (qp + 1) + qp
 
     def _pos(self, r: int, c: int) -> tuple:
         """(position along the axis, line index) of mesh coordinate (r, c)"""
@@ -295,7 +312,9 @@ class _FabricStream:
         cores, cbs [the staging CB at index cb_stage], io, counters). Then call connect(prog, r, c, i) on the merged
         ProgramDescriptor, i = the index of fs_send in its kernel list. With wait= the lane cores also need a
         SemaphoreDescriptor of that id (semaphores(): the caller adds them). probe=(probe tensor address, row): the lane
-        BRISC's marks (fs_send.cpp MK_PROBE_ARG; one lane only: its flush scratch is the lane-0 sync tensor)."""
+        BRISC's marks (fs_send.cpp MK_PROBE_ARG; one lane: its flush scratch is the lane-0 sync tensor); rev 83
+        (probe=(address, row of lane 0, row of lane 1, ..)): one row per lane, each lane core holding its own sync row
+        (sync_cores = every lane) for the flush scratch."""
         p, line = self._pos(r, c)
         src_base, row_base, local, up, dn = self._block(p, line)
         per = self.chunks // len(self.lanes)
@@ -303,7 +322,7 @@ class _FabricStream:
         xp, xnb = (self.keypack[0], self.keypack[0]) if self.keypack else (self.ppc, self.nb)  # rev 68: the x chunk
         xper = self.keypack[2] if self.keypack else 1  # x chunks per y chunk (the AGK block chunks)
         ct_send = [xp, xnb, cb_stage] + acc(x) + acc(self.y)
-        ct_read = [xp, xnb, cb_stage] + acc(x)
+        ct_read = [xp, xnb, cb_stage] + acc(x) + (acc(self.y) if self.kp_owner else [])
         rt_send, rt_read = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         sync = self.sync.buffer_address()
         cons_rt = []
@@ -317,17 +336,23 @@ class _FabricStream:
         sc_read = ([len(dsts)] + [base for _, base, _, _ in dsts] + self._split_args(p, dsts)) if self.scatter else []
         pr = []
         if probe is not None:
-            assert len(self.lanes) == 1, "the stream probe: one lane (its scratch is the lane-0 sync tensor)"
-            pr = [int(probe[0]), int(probe[1])]
+            assert len(probe) == 1 + len(self.lanes), ("the stream probe: one row per lane", probe, self.lanes)
+            assert len(self.lanes) == 1 or {tuple(v) for v in self.lanes} <= set(self.sync_cores), (
+                "the stream probe on several lanes: each lane's flush scratch is its own sync row",
+                self.lanes,
+                self.sync_cores,
+            )
+            pr = [[int(probe[0]), int(row)] for row in probe[1:]]
         src_rt = self._src_args(p)
         for h, (lx, ly) in enumerate(self.lanes):
             args = [sync, self.l0_noc[0], self.l0_noc[1], p, up, dn, x.buffer_address(), self.y.buffer_address(),
                     h * per * xper, per * xper, row_base, int(h == 0), self.n, len(self.lanes), h, int(local), src_base,
                     *src_rt, per, per] + cons_rt + sc_send  # fmt: skip
             n_base = len(args)  # (the probe pair's index: before the fabric connections connect() appends)
-            rt_send[lx][ly] = args + pr
+            rt_send[lx][ly] = args + (pr[h] if pr else [])
             rt_read[lx][ly] = ([x.buffer_address(), h * per * xper, per * xper, src_base] + ([int(self.wait[1])] if self.wait else [])
-                               + sc_read)  # fmt: skip
+                               + sc_read
+                               + ([self.y.buffer_address(), self.kp_owner_page(row_base, h * per * xper)] if self.kp_owner else []))  # fmt: skip
         sdefs = [("FS_CONS", "1")] if self.cons is not None else []
         if self.after is not None:
             sdefs += [("FS_LATE_OPEN", "1"), ("FS_AFTER_SEM", str(int(self.after)))]
@@ -345,6 +370,8 @@ class _FabricStream:
             rdefs += [("FS_KEYPACK", str(yp)), ("FS_KP_QPAGES", str(self.keypack[1]))]
             if xper > 1:  # the AGK block chunks: one signal per y chunk of xper x chunks
                 sdefs.append(("FS_KP_XPER", str(xper)))
+            if self.kp_owner:  # rev 84: the owners wrote the key pages into y -- stage them, no pack
+                rdefs.append(("FS_KP_OWNER", "1"))
         if self.sub:  # GLM53_DSA_SHARD_RSNP: both lane kernels stage / send the sub-chunks' data pages only
             sd = [("FS_SUBPC", str(self.sub[0])), ("FS_SUBD", str(self.sub[1]))]
             if len(self.sub) > 3:  # GLM53_DSA_SHARD_RS1_TSPLIT: this stream's span of every chunk's staged pages
