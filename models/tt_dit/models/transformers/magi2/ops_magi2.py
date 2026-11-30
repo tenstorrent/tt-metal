@@ -223,7 +223,10 @@ class MultiHeadMoEDense:
         logits = ttnn.add(mm(self.gate_hi), mm(self.gate_lo))
         scores = ttnn.sigmoid(logits)
         _, indices = ttnn.topk(ttnn.add(scores, self.bias), k=self.top_k, dim=-1, sorted=True)
-        idx_f = ttnn.typecast(indices, ttnn.float32)
+        try:
+            idx_f = ttnn.typecast(indices, ttnn.float32)
+        except RuntimeError:
+            idx_f = ttnn.typecast(ttnn.typecast(indices, ttnn.uint32), ttnn.float32)
         shape = list(idx_f.shape)
         mask = None
         for j in range(self.top_k):
