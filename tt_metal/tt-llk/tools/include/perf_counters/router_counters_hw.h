@@ -6,6 +6,10 @@
 
 #include <cstdint>
 
+#if defined(ARCH_WORMHOLE) || defined(ARCH_WORMHOLE_B0)
+#error "Wormhole has no router counters, its capture reads registers that do not exist"
+#endif
+
 #include "perf_counters/router_counters_inventory.h"
 
 namespace llk::perf::router
