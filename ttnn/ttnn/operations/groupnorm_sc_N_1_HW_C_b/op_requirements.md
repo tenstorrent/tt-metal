@@ -444,6 +444,48 @@ Bullet 2 FAIL: acceptance/refinement tests failing:
   - Proposed golden fix: add `out_mem="default"` to that dict.
   - The op cannot supply the axis. An `out_mem` tagger would collapse the cartesian onto one value and drop every L1-output cell.
 
+### [ ] Refinement 13 — numerically stable variance at large mean (every path)
+
+**Type**: accuracy
+
+**Goal**: the op's variance stays accurate when the per-group mean is large compared with the std, and when the mean is large in absolute terms, on every path. This is the gate for dropping native's `use_welford=True` callers.
+
+**Finding** (bh-33, BH p100a, sweep `devchecks/large_mean/large_mean.md`). Rel-RMS against an fp64 GroupNorm of the bf16-quantized input, input N(mean, 1):
+
+| shape | mean 0 | 10 | 30 | 100 | 1000 |
+|---|---|---|---|---|---|
+| ours, sharded RM in place 4096x640 G32 8x8 | .0020 | .0039 | .0091 | .032 | 34.4 (broken) |
+| native welford, same | .0033 | .0038 | .0040 | .0041 | .0038 |
+| ours, DRAM TILE 512x768 G32 | .0019 | .0042 | .0119 | .041 | .405 |
+| native welford, same | .0035 | .026 | .021 | .0079 | .0068 |
+
+- Ours grows about 3.4x per mean step from mean 10 on; native welford stays flat.
+- R1 already replaced `E[x²] − mean²` with a shifted one-pass `Σ(x−k)`, `Σ(x−k)²` (per-channel pilot shift `k`, Chan-style combine). That fix held at mean/std = 10 (`offset_mean10`), but not beyond. **Find out why before changing anything.** Candidates: `k` too coarse (pilot sample, or `k` held in bf16 so the residual mean `mean − k` stays large); `x − k` formed with bf16 operands; the shift correction applied in a cancelling form at the combine; fp32 accumulation over a long reduction; a path that skips the shift. Record the cause in the changelog.
+- **Real callers** (capture `stats-bh33.md`, native ttnn.group_norm on real inputs): the worst per-group |mean|/std over every real call is 5.7. That is the SDXL VAE *encoder* mid-block, 1x1x16384x512 G32, TILE block-sharded 8x8 (shard 2048x64): |mean| up to 3e4 with std 3e3–4.5e3. So the fix must also hold for large absolute magnitudes at a moderate ratio, not only for large ratios at std 1. SDXL VAE decoder worst 2.5, U-Net 1.8, XTTS 1.1; the `use_welford=True` callers are the SDXL VAE DRAM norms (decoder ≤ 1.6, encoder ≤ 2.5).
+
+**Requirement**:
+- Compute the variance in a numerically stable form on every path: sharded RM and TILE (in place and out of place, even and ragged), L1-interleaved input, DRAM stream / partial / full residency, fp32, bf8b, hw/c non-aligned.
+  - Shifted data: subtract a per-group shift close to the group mean (for example the first tile's mean, held in fp32) before squaring, and combine with the exact shift correction.
+  - Or a centred second pass where the data is resident (sharded, DRAM full residency).
+  - Keep the variance math in one shared place (helper / one compute routine). Refinement 12 (height-sharded input) runs in parallel on another lineage and gets merged with this one; its path must pick the fix up by using the same code.
+- Do not loosen any tolerance and do not change the golden reference.
+
+**Golden-suite cases** (added pre-launch, by us; LOOSE, tolerance PERF_TOLERANCE = (0.999 PCC, 0.01 rel-RMS), fp64 reference, input N(mean, std) in bf16, id suffix `-mean<m>_std<s>`):
+- placements: sharded RM in place `((1,1,4096,640),32,(8,8))` eps 1e-5; sharded TILE out of place `((1,1,16384,512),32,(8,8))` eps 1e-6 (the VAE encoder mid-block); DRAM TILE `((1,1,512,768),32)` eps 1e-6.
+- stats: (mean 100, std 1), (mean 1000, std 1), (mean 3e4, std 4e3). 9 cases, all in SUPPORTED placements.
+- Pre-launch result on this tree (bh-33, before R13): 6 fail, 3 pass. rel-RMS / PCC:
+  - mean 100: sharded RM ip .0332 / .99946, sharded TILE .0335 / .99945, DRAM .0408 / .99918 (fail the 0.01 bar).
+  - mean 1000: sharded RM ip 51.4 / 0.166, sharded TILE 0.296 / 0.960, DRAM 99.9 / 0.120 (broken).
+  - mean 3e4, std 4e3: pass on all three (ratio 7.5 is inside what R1's shift handles). Keep them passing.
+
+**Unit test already in the op test dir**: `test_native_arg_proofs.py::test_large_mean_vs_native_welford` asserts the op's rel-RMS ≤ 1.02x native `use_welford=True` on large-mean input. It fails today and must pass.
+
+**Done when**:
+- rel-RMS ≤ 1.02x native welford for mean ∈ {0, 1, 10, 30, 100, 1000}, std 1, on both sweep shapes (sharded RM in place 4096x640 8x8, DRAM TILE 512x768), plus one shape per other path (sharded TILE, ragged, L1-interleaved, DRAM streaming, fp32, bf8b). Put the table in the changelog and add the sweep as a unit test (a few means per path is enough in the test; the full table in the changelog).
+- The 9 large-mean golden cases pass.
+- Golden suite unchanged otherwise: 0 supported fail, no new skip.
+- Perf: no golden perf case slower by more than 3% against pre-R13 (same-session A/B on this box, device time).
+
 ### [ ] Refinement 8 — Speed up the SDXL U-Net / refiner resnet norms (block-sharded RM, in place, 8×8)
 
 **Type**: perf
