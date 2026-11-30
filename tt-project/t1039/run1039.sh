@@ -3,7 +3,7 @@
 # place), then the LCM-against-Euler clips of drive_t1039.py for the label (10 s, 1344x768, text jobs with sound,
 # served math, shift 12 video / 3 audio), exported in the pipeline's own preset (x264 ultrafast crf 20).
 #   run1039.sh <commit> <label> [budget seconds, default 570 | check]
-#   v1t, v1tsol, v1tdefault: /home/sulphur/models/v1/v1t.safetensors (10Eros-Max v1.0 Turbo)
+#   v1t, v1tsol, v1tdefault, v1tswitch: /home/sulphur/models/v1/v1t.safetensors (10Eros-Max v1.0 Turbo)
 #   mystic, mysticsol:       /home/sulphur/models/v1/v1tm025.safetensors (Mystic 0.25)
 #   check: the input checks only, on the host, no device (run before every submit; exit 0 = ready).
 # The sampler is the tree's own switch, MINIMAX_H3_SAMPLER, set by the driver before each request (unset here).
@@ -24,9 +24,9 @@ W=$(ls -d $R/tree-${SHA:0:12}* 2>/dev/null | head -1); [ -n "$W" ] || die "no tr
 SHA=${W##*/tree-}
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 case $LABEL in
-  v1t|v1tsol|v1tdefault) FILE=v1t ;;
+  v1t|v1tsol|v1tdefault|v1tswitch) FILE=v1t ;;
   mystic|mysticsol) FILE=v1tm025 ;;
-  *) die "label $LABEL: v1t, v1tsol, v1tdefault, mystic or mysticsol" ;;
+  *) die "label $LABEL: v1t, v1tsol, v1tdefault, v1tswitch, mystic or mysticsol" ;;
 esac
 # a label switched off after a result made it moot: `touch skip-<label>` beside this script (the chain then ends there)
 [ ! -e "$D/skip-$LABEL" ] || die "label $LABEL is switched off ($D/skip-$LABEL): $(head -1 "$D/skip-$LABEL")"

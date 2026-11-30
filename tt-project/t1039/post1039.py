@@ -75,7 +75,75 @@ def times():
     return res
 
 
+def switch(sha):
+    """Label v1tswitch: the landing head's two clips (switch unset, switch = lcm) beside the measured Euler and LCM
+    clips of the same case, seed and step count. The clips stay in the job's folder; switch_<sha>.json has the rows."""
+    src, t, out = OUT / f"{sha}-v1tswitch", json.loads((DEST / "times.json").read_text()), {}
+    floor = {r["clip"]: r["floor25"] for r in rows(DEST / "floor.jsonl")}
+    ran = {r["name"]: r for r in rows(src / "results.jsonl") if "error" not in r}
+    parts = []
+    for smp, want, ref in (("auto", "euler", "v1t-euler-8f_ex1_s42"), ("lcm", "lcm", "v1t-lcm-8f_ex1_s42")):
+        name = f"v1tswitch_f8_{smp}_ex1_s42"
+        clip, r = src / f"{name}.mp4", ran[name]
+        f25 = json.loads(
+            subprocess.run([sys.executable, FLOOR, str(clip)], capture_output=True, text=True, check=True)
+            .stdout.strip()
+            .splitlines()[-1]
+        )["floor25"]
+        psnr = {}
+        for other in ("v1t-euler-8f_ex1_s42", "v1t-lcm-8f_ex1_s42"):
+            err = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "info",
+                    "-i",
+                    str(clip),
+                    "-i",
+                    str(DEST / f"{other}.mp4"),
+                    "-lavfi",
+                    "psnr",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+            ).stderr
+            psnr[other] = float(re.search(r"average:([0-9.]+|inf)", err).group(1))
+        out[name] = {
+            "sampler_ran": r["sampler_ran"],
+            "sampler_wanted": want,
+            "same_noise": r["noise_sha256"] == t[ref]["noise_sha256"],
+            "floor25": f25,
+            "floor25_measured": floor[ref],
+            "floor25_within_5pct": abs(f25 - floor[ref]) <= 0.05 * floor[ref],
+            "psnr_db": psnr,
+            "render_s": r["render_s"],
+            "render_s_measured": t[ref]["render_s"],
+        }
+        o = out[name]
+        parts.append(
+            f"switch {'unset' if smp == 'auto' else '=lcm'}: ran {o['sampler_ran']}, same noise as the measured "
+            f"{want} clip {'yes' if o['same_noise'] else 'NO'}, floor25 {f25:.3f} against {floor[ref]:.3f} "
+            f"({'within' if o['floor25_within_5pct'] else 'NOT within'} 5%), frame PSNR {psnr[ref]:.1f} dB to it "
+            f"({psnr[[k for k in psnr if k != ref][0]]:.1f} dB to the other sampler's clip), render {r['render_s']} s "
+            f"against {t[ref]['render_s']} s"
+        )
+    ok = all(
+        o["sampler_ran"] == o["sampler_wanted"] and o["same_noise"] and o["floor25_within_5pct"] for o in out.values()
+    )
+    (DEST / f"switch_{sha}.json").write_text(json.dumps({"tree": sha, "ok": ok, "clips": out}, indent=1) + "\n")
+    print(
+        f"ROWS: landing head {sha}, v1t file, case 1 seed 42, 8 forwards. "
+        + "; ".join(parts)
+        + f". Switch check: {'pass' if ok else 'FAIL'}"
+    )
+
+
 def numbers(sha, label):
+    if label == "v1tswitch":
+        return switch(sha)
     src = OUT / f"{sha}-{label}"
     DEST.mkdir(parents=True, exist_ok=True)
     have = {r["clip"] for r in rows(DEST / "floor.jsonl")}

@@ -20,6 +20,8 @@ the model file (run1039.sh sets it) and the clips:
              mystic's LCM clips.
   v1tdefault v1.0 Turbo dense with MINIMAX_H3_SAMPLER unset (the tree's default table decides): case 1 seed 42 at
              8 and at 6 forwards. For the run of the default path on a landing head.
+  v1tswitch  v1.0 Turbo dense, case 1 seed 42 at 8 forwards: MINIMAX_H3_SAMPLER unset, then =lcm. For the run of
+             the opt-in switch on its landing head (post1039.py sets both beside the measured Euler and LCM clips).
 Order: one untimed warm-up clip (4 forwards, not kept), then the clips in blocks of one step count, pairs together
 (Euler then LCM): a step-count change rewrites the device's adaLN tables before the first forward, so the first clip
 of a block carries that set-up. Clips are <label>_f<forwards>_<eu|lcm|auto>_ex<case>_s<seed>.mp4; a clip on disk is
@@ -78,6 +80,7 @@ LABELS = {
     ),
     "mysticsol": (policy.EROS_MAX_V1_TURBO_MYSTIC_025, SERVED_SOL, _pairs(6, (42,), ("lcm",))),
     "v1tdefault": (policy.EROS_MAX_V1_TURBO, DENSE, [(8, "auto", "1", 42), (6, "auto", "1", 42)]),
+    "v1tswitch": (policy.EROS_MAX_V1_TURBO, DENSE, [(8, "auto", "1", 42), (8, "lcm", "1", 42)]),
 }
 WEIGHTS, SWITCHES, CLIPS = LABELS[LABEL]
 SAMPLER = {"eu": "euler", "lcm": "lcm", "auto": None}

@@ -1,0 +1,7 @@
+ID=t1039-mystic
+TASK=t1039
+CONFIG=t1039-mystic
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1039
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1039/tt-project/t1039/run1039.sh 8c6b0079adf1 mystic
