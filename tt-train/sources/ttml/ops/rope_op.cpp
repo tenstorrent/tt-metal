@@ -158,6 +158,15 @@ autograd::TensorPtr rope(
     auto input_logical_shape = input->get_value().logical_shape();
     auto seq_len = input_logical_shape[2];
     auto head_dim = input_logical_shape[3];
+    if (token_position == 0U && autograd::ctx().is_parallelism_context_initialized() &&
+        autograd::ctx().get_parallelism_context().is_cp_enabled()) {
+        TT_FATAL(
+            seq_len == params.sequence_length,
+            "Under context parallelism the RoPE tables hold the CP positions of the full sequence, so the local "
+            "sequence ({}) must equal their length ({}): train at max_sequence_length",
+            seq_len,
+            params.sequence_length);
+    }
 
     // Slice cos/sin caches to the specific position if provided (for decode mode)
     ttnn::Tensor cos_cache_to_use = params.cos_cache;

@@ -70,6 +70,10 @@ class LlamaConfig:
     ``use_composite_sdpa`` runs the attention of the forward without a KV cache through
     ``scaled_dot_product_attention_composite``, which also accepts non-broadcast masks such as
     ``(B, 1, S, S)``. The KV-cache forward picks its SDPA from the mask shape.
+
+    ``use_cp`` runs the attention of the forward without a KV cache as ring attention over the context-parallel
+    axis; the parallelism context must have CP on before the model is built, since the RoPE tables are built at the
+    CP positions, and training must run at ``max_position_embeddings``.
     """
 
     hidden_size: int = 384
@@ -90,6 +94,7 @@ class LlamaConfig:
     tp_strategy: TPStrategy = TPStrategy.NONE
     embedding_placement: EmbeddingPlacement = EmbeddingPlacement.Replicated
     use_composite_sdpa: bool = False
+    use_cp: bool = False
 
     def __post_init__(self):
         if self.max_position_embeddings % 32 != 0:
@@ -320,6 +325,7 @@ class Llama(AbstractModuleBase):
                     out_proj_init=out_proj_init,
                     down_proj_init=down_proj_init,
                     use_composite_sdpa=config.use_composite_sdpa,
+                    use_cp=config.use_cp,
                 )
                 for _ in range(config.num_hidden_layers)
             ]

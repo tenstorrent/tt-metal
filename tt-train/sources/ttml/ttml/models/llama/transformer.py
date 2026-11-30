@@ -173,6 +173,7 @@ class LlamaBlock(AbstractModuleBase):
         out_proj_init: Optional[Callable] = None,
         down_proj_init: Optional[Callable] = None,
         use_composite_sdpa: bool = False,
+        use_cp: bool = False,
     ) -> None:
         super().__init__()
 
@@ -199,6 +200,7 @@ class LlamaBlock(AbstractModuleBase):
             tp_strategy=tp_strategy,
             out_proj_init=out_proj_init,
             use_composite_sdpa=use_composite_sdpa,
+            use_cp=use_cp,
         )
 
     def forward(
