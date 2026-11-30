@@ -4,7 +4,7 @@
 
 #include "fused_head_device_operation.hpp"
 
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/operation.hpp"

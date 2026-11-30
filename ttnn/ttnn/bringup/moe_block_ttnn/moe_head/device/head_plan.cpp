@@ -7,7 +7,7 @@
 #include "../../common/kernels/combine_plan_words.hpp"
 #include "kernels/head_shared_words.hpp"
 
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 
 #include <algorithm>
 #include <cmath>

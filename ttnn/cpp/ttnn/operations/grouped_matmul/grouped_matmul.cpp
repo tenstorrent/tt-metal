@@ -10,7 +10,7 @@
 
 #include <fmt/format.h>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "device/grouped_matmul_device_operation.hpp"

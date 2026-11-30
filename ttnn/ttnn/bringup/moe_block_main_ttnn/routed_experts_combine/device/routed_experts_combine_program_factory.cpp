@@ -6,9 +6,9 @@
 
 #include <unordered_map>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt_stl/assert.hpp>
 
 namespace ttnn::operations::bringup::moe_block_main::routed_experts_combine {

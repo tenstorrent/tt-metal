@@ -13,7 +13,7 @@
 
 #include <fmt/format.h>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt_stl/indestructible.hpp>
 
 #include "device/fabric_reduce_scatter_device_operation.hpp"

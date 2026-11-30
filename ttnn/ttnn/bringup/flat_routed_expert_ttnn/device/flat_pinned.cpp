@@ -4,9 +4,9 @@
 
 #include "flat_pinned.hpp"
 
-#include <tt-metalium/distributed_host_buffer.hpp>
-#include <tt-metalium/host_buffer.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/tensor/tensor.hpp"

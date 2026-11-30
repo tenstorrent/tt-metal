@@ -5,7 +5,7 @@
 
 #include "ttnn/operation.hpp"
 
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 namespace ttnn::operations::chunk_program {
 

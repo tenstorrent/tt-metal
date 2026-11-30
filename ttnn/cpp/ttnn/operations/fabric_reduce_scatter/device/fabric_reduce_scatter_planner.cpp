@@ -18,7 +18,7 @@
 
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/indestructible.hpp>
 
 namespace ttnn::operations::fabric_reduce_scatter::plan {

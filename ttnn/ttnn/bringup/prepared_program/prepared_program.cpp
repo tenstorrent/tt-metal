@@ -4,7 +4,7 @@
 
 #include "prepared_program.hpp"
 
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include "device/prepared_program_device_operation.hpp"
 #include "ttnn/device_operation.hpp"

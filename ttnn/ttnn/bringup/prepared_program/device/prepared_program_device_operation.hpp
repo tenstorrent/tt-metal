@@ -10,7 +10,7 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt_stl/reflection.hpp>
 
 #include "ttnn/distributed/types.hpp"

@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 #include "ttnn/distributed/types.hpp"
 #include "fabric_reduce_scatter_device_operation_types.hpp"

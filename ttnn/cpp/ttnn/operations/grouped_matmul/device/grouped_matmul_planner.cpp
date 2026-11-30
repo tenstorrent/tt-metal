@@ -11,7 +11,7 @@
 #include <span>
 #include <tuple>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt_stl/assert.hpp>
 
 namespace ttnn::operations::grouped_matmul {

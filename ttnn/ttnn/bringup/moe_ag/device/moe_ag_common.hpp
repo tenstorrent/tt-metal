@@ -12,9 +12,9 @@
 #include <cstdint>
 #include <string>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 

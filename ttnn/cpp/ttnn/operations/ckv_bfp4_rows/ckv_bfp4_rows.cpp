@@ -6,7 +6,7 @@
 
 #include <algorithm>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "device/ckv_bfp4_rows_device_operation.hpp"
 

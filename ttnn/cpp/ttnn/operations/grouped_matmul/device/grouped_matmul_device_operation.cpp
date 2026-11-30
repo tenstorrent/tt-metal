@@ -9,8 +9,8 @@
 
 #include <fmt/format.h>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tensor/tensor_types.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 
 #include "grouped_matmul_planner.hpp"
 

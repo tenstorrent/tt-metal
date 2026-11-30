@@ -12,12 +12,12 @@
 #include <map>
 #include <string>
 
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <unordered_map>
 
 namespace ttnn::operations::bringup::moe_block_main::flat_routed_expert {

@@ -4,8 +4,8 @@
 
 #include "prepared_program_device_operation.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 namespace ttnn::operations::bringup::prepared_program {
 

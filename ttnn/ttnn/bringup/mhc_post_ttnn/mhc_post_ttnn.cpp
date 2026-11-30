@@ -12,7 +12,7 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "device/mhc_post_ttnn_device_operation.hpp"
 #include "device/mhc_post_stats_device_operation.hpp"
