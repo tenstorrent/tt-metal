@@ -21,8 +21,9 @@ inline __attribute__((always_inline)) void emit_tile_counter_markers(
     uint32_t option,
     uint32_t total,
     Value value) {
-    // The firmware marks a launch that runs no kernel on this core as invalid, and such a launch publishes nothing.
-    if (get_profiler_zone_invalid() || !bufferHasRoom(reserved_words - 1)) {
+    // Skip when the profiler marked this iteration done (invalid launch or already finished). Accumulate mode never
+    // clears that mark after the first launch.
+    if ((!DO_ACCUMULATE && get_profiler_zone_invalid()) || !bufferHasRoom(reserved_words - 1)) {
         return;
     }
     const TsDataStamp stamp = ts_data_stamp();

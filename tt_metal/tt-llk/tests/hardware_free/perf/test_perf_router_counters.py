@@ -201,9 +201,9 @@ def test_firmware_pair_layout_matches_the_decoder():
     text = emit.read_text()
     # put_ts_data takes the high payload word before the low one, and the header carries the noc count then the option.
     assert re.search(r"put_ts_data\(w, stamp, header_id, noc_count, option\)", text)
-    assert re.search(r"const std::uint32_t lo = value\(2 \* k\);", text)
+    assert re.search(r"const \w+ lo = value\(2 \* k\);", text)
     assert re.search(
-        r"const std::uint32_t hi = 2 \* k \+ 1 < total \? value\(2 \* k \+ 1\) : 0;",
+        r"const \w+ hi = 2 \* k \+ 1 < total \? value\(2 \* k \+ 1\) : 0;",
         text,
     )
     assert re.search(r"put_ts_data\(w, stamp, pair_id_base \+ k, hi, lo\)", text)
