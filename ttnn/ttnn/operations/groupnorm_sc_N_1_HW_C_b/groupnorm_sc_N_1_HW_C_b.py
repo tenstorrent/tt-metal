@@ -44,9 +44,17 @@ TUNING_OVERRIDES = {
 
 
 def _placement(inputs):
-    """The block-shard (grid_x, grid_y), or None for an interleaved entry (2-tuple or `"L1"`)."""
+    """The shard (grid_x, grid_y), or None for an interleaved entry (2-tuple or `"L1"`)."""
     p = inputs[2] if len(inputs) > 2 else None
     return p if isinstance(p, tuple) else None
+
+
+def _shard_kind(inputs):
+    """None (interleaved), "BS" (BLOCK_SHARDED ROW_MAJOR), "COL" (BLOCK_SHARDED COL_MAJOR) or "HS" (HEIGHT_SHARDED,
+    ROW_MAJOR): the optional 4th INPUTS element (Refinement 12)."""
+    if _placement(inputs) is None:
+        return None
+    return inputs[3] if len(inputs) > 3 else "BS"
 
 
 def _ceil(n, m):
@@ -64,9 +72,19 @@ def tag_alignment(inputs, axes):
 
 
 def tag_memory_layout(inputs, axes):
-    if _placement(inputs) is None:
+    kind = _shard_kind(inputs)
+    if kind is None:
         return ttnn.TensorMemoryLayout.INTERLEAVED
+    if kind == "HS":
+        return ttnn.TensorMemoryLayout.HEIGHT_SHARDED
     return ttnn.TensorMemoryLayout.BLOCK_SHARDED
+
+
+def tag_shard_orientation(inputs, axes):
+    kind = _shard_kind(inputs)
+    if kind is None:
+        return "none"
+    return "COL_MAJOR" if kind == "COL" else "ROW_MAJOR"
 
 
 def tag_in_buffer(inputs, axes):
@@ -82,6 +100,17 @@ def tag_shard_fit(inputs, axes):
     N, _, HW, C = inputs[0]
     rows = N * HW
     hg, wg = (32, 32) if axes["layout"] == ttnn.TILE_LAYOUT else (1, 8)
+    kind = _shard_kind(inputs)
+    if kind == "HS":
+        # [sh, C] shards on gx * gy cores in row-major order; a core left with no rows is "sparse" (INVALID).
+        n = gx * gy
+        sh = _ceil(_ceil(rows, n), hg) * hg
+        if (n - 1) * sh >= rows:
+            return "sparse"
+        return "even" if sh * n == rows else "ragged"
+    if kind == "COL":
+        # COL_MAJOR: the grid's x splits the rows and its y splits C.
+        gx, gy = gy, gx
     sh = _ceil(_ceil(rows, gy), hg) * hg
     sw = _ceil(_ceil(C, gx), wg) * wg
     if (gy - 1) * sh >= rows or (gx - 1) * sw >= C:
@@ -95,6 +124,7 @@ INPUT_TAGGERS = {
     "alignment": tag_alignment,
     "memory_layout": tag_memory_layout,
     "in_buffer": tag_in_buffer,
+    "shard_orientation": tag_shard_orientation,
     "shard_fit": tag_shard_fit,
 }
 
@@ -128,6 +158,9 @@ SUPPORTED = {
     # or an explicit DRAM interleaved config on an interleaved one; "L1_INTERLEAVED" = an L1 interleaved TILE output
     # (interleaved input only: a sharded input keeps its shard spec, ValueError otherwise).
     "out_mem": ["default", "L1_INTERLEAVED"],
+    # Shard orientation ("none" on interleaved input). COL_MAJOR block sharding is a Refinement 12 candidate; the
+    # planner needs one ROW_MAJOR rectangle today.
+    "shard_orientation": ["none", "ROW_MAJOR"],
 }
 
 
@@ -156,6 +189,10 @@ EXCLUSIONS = [
     # Refinement 11: an L1 interleaved input / output runs the DRAM interleaved kernels unchanged (TensorAccessor
     # banks), so no exclusion. {out_mem: L1_INTERLEAVED, alignment: c_non_aligned} is scope-parked INVALID in
     # feature_spec only: the op runs it (unit-tested), nothing refuses it.
+    # HEIGHT_SHARDED (Refinement 12 candidate; not in SUPPORTED["memory_layout"] yet) mirrors BLOCK_SHARDED's scope:
+    # the callers pad C to 32 and N*HW to ncores*32.
+    {"memory_layout": ttnn.TensorMemoryLayout.HEIGHT_SHARDED, "alignment": "hw_non_aligned"},
+    {"memory_layout": ttnn.TensorMemoryLayout.HEIGHT_SHARDED, "alignment": "c_non_aligned"},
 ]
 
 
@@ -246,7 +283,17 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
         "affine_layout": affine_layout,
         "in_place": bool(in_place),
     }
-    inputs = (shape, num_groups) if placement is None else (shape, num_groups, placement)
+    if placement is None:
+        inputs = (shape, num_groups)
+    else:
+        mcfg = input_tensor.memory_config()
+        if mcfg.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+            kind = "HS"
+        elif mcfg.shard_spec.orientation == ttnn.ShardOrientation.COL_MAJOR:
+            kind = "COL"
+        else:
+            kind = "BS"
+        inputs = (shape, num_groups, placement, kind)
     for axis_name, tagger in INPUT_TAGGERS.items():
         axes[axis_name] = tagger(inputs, axes)
     # memory_layout is read from the tensor itself (a non-block sharding is not a BLOCK_SHARDED cell).

@@ -47,6 +47,9 @@
 | `alignment` | `c_non_aligned` | Refinement 6 |
 | `in_buffer` | `L1` on interleaved input | Refinement 11 (EXCLUSION until then) |
 | `out_mem` | `L1_INTERLEAVED` | Refinement 11. On sharded input it is structural INVALID / `ValueError`. |
+| `memory_layout` | `HEIGHT_SHARDED` | Refinement 12 |
+| `shard_orientation` | `COL_MAJOR` (BLOCK_SHARDED) | Refinement 12 |
+| `shard_fit` | `sparse` | structural INVALID (HEIGHT_SHARDED, more cores than shards) |
 
 `layout` and `affine` are already complete.
 
@@ -443,6 +446,102 @@ Bullet 2 FAIL: acceptance/refinement tests failing:
   - The cause is the golden file. `_xfail_unless_supported` builds its axes dict without the free `out_mem` axis that the pre-launch plumbing added to SUPPORTED.
   - Proposed golden fix: add `out_mem="default"` to that dict.
   - The op cannot supply the axis. An `out_mem` tagger would collapse the cartesian onto one value and drop every L1-output cell.
+
+### [ ] Refinement 12 — L1 HEIGHT_SHARDED input (TILE + ROW_MAJOR, in place + out of place, even + ragged shards) and COL_MAJOR block-shard orientation
+
+**Goal**:
+- Add `ttnn.TensorMemoryLayout.HEIGHT_SHARDED` to `SUPPORTED["memory_layout"]`, with `shard_fit ∈ {even, ragged}` and `in_place ∈ {False, True}`, for bf16 input with γ/β bf16 RM.
+- Each core's shard is `[sh, C]`: all channels, with a slice of the `N·HW` rows. The shard grid is one ROW_MAJOR rectangle, which can span several rows (5×4, 8×8). Shard `i` sits on the `i`-th core in row-major order.
+- **Output contract:** the same as for BLOCK_SHARDED.
+  - same layout as the input, same HEIGHT_SHARDED L1 memory config, identical shard spec;
+  - in place returns the input tensor at the input's buffer address (R2's aliasing).
+
+Target callers (census §1 #3, §3) and their shapes, all `[N,1,NHW,C]`:
+
+| Caller | Shape | G | Shard | Layout | Grid |
+|---|---|---|---|---|---|
+| unet_3d `GroupNorm3D` (WH 8×8 helper grid), RM in place, padded-group masks dropped | (1,1,131072,32) | 4 and 8 | 2048×32 | RM in place | 8×8 |
+| unet_3d | (1,1,16384,64) | 4 and 8 | 256×64 | RM in place | 8×8 |
+| unet_3d | (1,1,2048,128) | 16 | 32×128 | RM in place | 8×8 |
+| unet_3d model, C=16→32 with G 8→16 padded groups | from capture | | | | |
+| OFT stem (the native negative_mask user) | (1,1,122880,32) | 8 | 6144×32 | RM in place | 5×4 |
+| OFT layer1 | (1,1,30720,64) | 16 | 1536×64 | TILE out of place | 5×4 |
+| OFT layer2 | (1,1,7680,128) | 16 | 384×128 | TILE out of place | 5×4 |
+| OFT layer3 | (1,1,1920,256) | 16 | 96×256 | TILE out of place | 5×4 |
+| OFT bn8 | (1,1,7680,256) | 16 | 384×256 | RM in place | 5×4 |
+| OFT bn16 | (1,1,1920,256) | 16 | 96×256 | RM in place | 5×4 |
+
+- The unet_3d (1,1,256,256) G8 case has NHW/C = 1 < 4, so it is block-sharded (8×1), which R1 already covers.
+
+- **BLOCK_SHARDED, COL_MAJOR orientation** (user decision 2026-11-30: in R12, not a caller change). The OFT test runs two block-sharded norms with `ShardOrientation.COL_MAJOR` on a 5×4 grid, which the planner refuses today ("the shard grid must be one ROW_MAJOR rectangle"):
+
+| Caller | Shape | G | Shard | Layout | Grid (x×y) |
+|---|---|---|---|---|---|
+| OFT layer4 | (1,1,480,512) | 16 | 96×128 | TILE out of place | 5×4, COL_MAJOR |
+| OFT bn32 | (1,1,480,256) | 16 | 96×64 | RM in place | 5×4, COL_MAJOR |
+
+  - COL_MAJOR swaps the roles of the grid axes: the grid's x (5 cores) splits the N·HW rows and its y (4 cores) splits C. Shard `(i, j)` (row slice i, channel slice j) sits on core `(x=i, y=j)`.
+  - The output keeps the input's shard spec, orientation included (same contract as ROW_MAJOR).
+
+**Implementation skill**: /memory-layouts
+
+**Verifier notes**:
+- **COL_MAJOR is a relabelling, not a new path.** Map the shard grid to the planner's (gx = channel slices, gy = row slices) model with the axes transposed, and address cores through that map (gather to the root, stats mcast along the channel-slice line, now a physical column of cores). In place and ragged shards follow R2/R3 unchanged. `shard_fit` uses the transposed geometry. State the mapping in `op_design.md`.
+- **Blocking class: knob-turn on R1–R3's sharded path, plus one topology change.**
+  - A HEIGHT_SHARDED tensor is the BLOCK_SHARDED model with `gx = 1`: one "column" whose `gy = num_shards` cores split the rows.
+  - Shards are zero-copy (CBs backed on the shard, as in R1), in place aliases (R2), and a padded last shard uses R3's ragged-chunk and staged-row mechanisms.
+  - **Topology.** The unit's cores are not one physical column. They are a row-major run over a 2-D rectangle. The gather to the root and the stats mcast must address that set. When a unit fills the rectangle (N = 1), one rectangle mcast covers it. When images straddle cores (N > 1, R3's per-image slots), use one mcast per row segment or the unicast fallback. A column-only `ColumnMajor` mcast is wrong here. State the scheme in `op_design.md`.
+- **Group lanes.** `lanes = G`: the whole C is on each core, so groups never straddle cores. Keep the `G ≤ MAX_GROUP_LANES = 32` gate and refuse beyond it with `NotImplementedError`. The census G values are 4, 8 and 16.
+- **RM.** `k = lcm(C, 32) / C` (k = 1 at C = 32). Stick reads are `C·2 B`; C = 32 sticks are 64 B, which is NoC-aligned.
+- **L1 fit.** Compute and record in `l1_ledger.md`:
+  - the OFT stem: 6144 rows × 32 ch, RM in place. Its 384 KB shard, plus a fully tilized copy of 192 tiles (384 KB), plus `F_fixed`, is the case native needed `negative_mask` for (G2). It must plan stream-free or streamed. A refusal is not acceptable.
+  - unet_3d 2048×32 (128 KB shard).
+- **Grids with more cores than shards** (`sparse`): on BH the native helper puts 64 shards on a 10×7 grid. This is unet_3d on BH, which has no caller today (unet_3d is WH-only). Make it a structural refusal with a clear message. Do not silently misplace it.
+- **Not in scope:** fp32, bf8b and TILE γ/β on HEIGHT_SHARDED (scope-parked as for BLOCK_SHARDED); hw/c non-aligned on HEIGHT_SHARDED (EXCLUSION as for BLOCK_SHARDED: the callers pad C to 32 and NHW to `ncores·32`); `compute_kernel_config` HiFi2 (G8: ignored).
+- **Order.** Depends on R1–R3 (done). Independent of R11.
+
+**Golden-suite axes** (added pre-launch, by us; already in feature_spec / helpers / the op's INPUT_TAGGERS, SUPPORTED and EXCLUSIONS):
+- `TARGET["memory_layout"]` gets `HEIGHT_SHARDED`, and `TARGET["shard_fit"]` gets `"sparse"`, which is INVALID (structural).
+- New INPUTS form `(shape, G, (grid_x, grid_y), "HS")`:
+  - shard `[ceil(N·HW / (gx·gy)) rounded to the granule, C]`, ROW_MAJOR;
+  - `helpers.shard_memory_config` builds it through `eval.sharding.shard_config(..., HEIGHT_SHARDED)`;
+  - `tag_memory_layout` and `tag_shard_fit` read the 4th element.
+- INVALID (scope-parked) on `HEIGHT_SHARDED`, mirroring BLOCK_SHARDED: dtype fp32 and bf8b; affine_dtype fp32 and bf8b; affine_layout TILE. EXCLUSIONS: `hw_non_aligned` and `c_non_aligned`.
+- INPUTS:
+  - all 10 caller rows above, with their grids;
+  - a straddle case, `((2,1,1024,128),16,(4,2),"HS")`;
+  - a ragged case, `((1,1,1000,64),8,(4,2),"HS")`: RM last shard 125 rows, TILE 128/104;
+  - a single-core case, `((1,1,256,64),4,(1,1),"HS")`;
+  - one each of G = 1 and G = 32: `((1,1,4096,256),1,(8,4),"HS")` and `((1,1,4096,1024),32,(8,4),"HS")`.
+- LOOSE PERF FOCUS (PERF_TOLERANCE; native BH ns measured with the caller's args, input_mask included):
+  - `unet3d_hs_rm_ip_131072x32_g8`
+  - `unet3d_hs_rm_ip_16384x64_g8`
+  - `unet3d_hs_rm_ip_2048x128_g16`
+  - `oft_hs_rm_ip_122880x32_g8`
+  - `oft_hs_tile_30720x64_g16`
+  - `oft_hs_tile_1920x256_g16`
+  - `oft_hs_rm_ip_7680x256_g16`
+- COL_MAJOR block-shard golden cases:
+  - new free-ish INPUTS form `(shape, G, (grid_x, grid_y), "COL")` for a BLOCK_SHARDED COL_MAJOR entry (grid_x splits rows, grid_y splits C); `helpers.shard_memory_config` builds it with `ShardOrientation.COL_MAJOR`; new tagger `shard_orientation ∈ {ROW_MAJOR, COL_MAJOR}` (TARGET; SUPPORTED today = ROW_MAJOR only, `none` on interleaved entries, ROW_MAJOR on HEIGHT_SHARDED ones);
+  - INPUTS: `((1,1,480,512),16,(5,4),"COL")` and `((1,1,480,256),16,(5,4),"COL")`, plus a ragged twin `((1,1,1000,256),16,(5,4),"COL")` and an SDXL shape `((1,1,1024,1280),32,(8,8),"COL")` to cover 8×8;
+  - LOOSE PERF FOCUS: `oft_bs_col_tile_480x512_g16` (TILE out of place) and `oft_bs_col_rm_ip_480x256_g16` (RM in place), native BH ns measured with the OFT test's args;
+  - same scope-parks as ROW_MAJOR BLOCK_SHARDED (fp32, bf8b, TILE γ/β; hw/c non-aligned excluded).
+- Regression tests:
+  - `test_bs_col_major_output_spec` (output keeps COL_MAJOR shard spec, in place returns the input buffer)
+  - `test_hs_program_cache_fresh_address[rm-inplace, tile-oop]`
+  - `test_hs_offset_heavy[inplace-mean10]` (shifted-moment variance on HEIGHT_SHARDED)
+  - `test_hs_sparse_grid_refused`
+
+- **Pre-launch op plumbing (by us).** INPUT_TAGGERS read the 4th INPUTS element (`"HS"` / `"COL"`); new tag `shard_orientation` with `SUPPORTED["shard_orientation"] = ["none", "ROW_MAJOR"]`; `validate()` derives the shard kind from the tensor (HEIGHT_SHARDED memory layout, COL_MAJOR orientation). EXCLUSIONS hold HEIGHT_SHARDED × {hw_non_aligned, c_non_aligned}. `HEIGHT_SHARDED` is not in `SUPPORTED["memory_layout"]` and `COL_MAJOR` is not in `SUPPORTED["shard_orientation"]`: this refinement adds them.
+- **Native times** (BH p100a, caller args, `MEASURED_NS_BLACKHOLE`): unet_3d is measured on its WH 8×8 helper grid; on BH's own 10×7 helper grid native refuses it (TT_FATAL), so the sparse-grid refusal matches native.
+
+**Done when**:
+- Every `memory_layout=HEIGHT_SHARDED, shard_fit ∈ {even, ragged}` cell passes in both `in_place` modes and both layouts.
+- The 7 HS LOOSE cases pass at `PERF_TOLERANCE` and are no slower than native. Device ns is recorded in `changelog.md`.
+- Every `shard_orientation=COL_MAJOR` BLOCK_SHARDED cell passes (both layouts, both `in_place`), and the 2 OFT COL_MAJOR LOOSE cases pass at `PERF_TOLERANCE`, no slower than native.
+- The three regression tests pass, and the OFT stem plans without a refusal.
+- R1–R7 and R11 cells stay green. Sharded and DRAM perf cases are within noise.
+- `--dev` passes, `verify_supported` is clean, and `l1_ledger.md` is current.
 
 ### [ ] Refinement 8 — Speed up the SDXL U-Net / refiner resnet norms (block-sharded RM, in place, 8×8)
 
