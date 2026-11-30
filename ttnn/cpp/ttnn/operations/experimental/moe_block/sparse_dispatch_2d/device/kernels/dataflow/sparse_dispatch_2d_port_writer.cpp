@@ -19,12 +19,13 @@
 //  1. Start fence: tell the neighbour's opposite port this chip has started the op, wait for the same from it, and take
 //     the word back to zero. The neighbour's earlier ops are then done with the L1 and the xbuf (and the manifest
 //     rings and counters) this sender is about to write.
-//  2. Per group from the reader (cb_wait_front on both CBs): send each row as a fabric write (two rows a packet when
+//  2. Per sub-group (sub_group<group>) from the reader (cb_wait_front on both CBs): send each row as a fabric write
+//  (two rows a packet when
 //     rows_per_packet is 2), and after every sent row `follow` what the neighbour does with it, which `stage`s entries
 //     for its ports; an END entry is staged on every stream that carries it. A staged batch is sent by `send` when it
-//     is full. After the group: wait for the writes to leave the L1 (noc_async_writes_flushed) and pop it.
-//  3. Before blocking on the reader for the next group, send every partial staged batch (`flush_all`).
-//  4. Stop after the group that held END(GMAX), and send what is still staged.
+//     is full. After the sub-group: wait for the writes to leave the L1 (noc_async_writes_flushed) and pop it.
+//  3. Before blocking on the reader for the next sub-group, send every partial staged batch (`flush_all`).
+//  4. Stop after the sub-group that held END(GMAX), and send what is still staged.
 //
 // Why:
 //  - Staged entries must not sit while this sender waits for the reader: the neighbour's reader sees an entry only
@@ -231,17 +232,18 @@ void send(const SenderArgs& args, CONN& conn) {
     ManifestStager<CONN, manifest_batch> stager{conn, mhdr, args, stage_l1};
     const Neighbour neighbour{axis_x, args.neighbour_row, args.neighbour_col};
 
+    constexpr uint32_t SUB = sub_group<group>();  // the reader's hand-over unit
     bool done = false;
     while (!done) {
-        if (!cb_pages_available_at_front(cb_meta, group)) {
+        if (!cb_pages_available_at_front(cb_meta, SUB)) {
             stager.flush_all();  // about to wait: nothing may sit staged
         }
-        cb_wait_front(cb_meta, group);
-        cb_wait_front(cb_rows, group);
+        cb_wait_front(cb_meta, SUB);
+        cb_wait_front(cb_rows, SUB);
         invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta));
         const uint32_t rows_l1 = get_read_ptr(cb_rows);
-        for (uint32_t i = 0; i < group; ++i) {
+        for (uint32_t i = 0; i < SUB; ++i) {
             const uint32_t w0 = meta[i * META_WORDS], m = meta[i * META_WORDS + 1];
             if (w0 & END) {
                 const bool last = lay::kGeneration.get(w0) == GMAX;
@@ -261,7 +263,7 @@ void send(const SenderArgs& args, CONN& conn) {
             }
             volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[i];
             if constexpr (ROWS_PER_PKT == 2) {
-                const uint32_t next_w0 = i + 1 < group ? meta[(i + 1) * META_WORDS] : END;
+                const uint32_t next_w0 = i + 1 < SUB ? meta[(i + 1) * META_WORDS] : END;
                 if ((next_w0 & (END | SKIP)) == 0) {
                     const uint32_t next_mask = meta[(i + 1) * META_WORDS + 1];
                     linear::to_noc_unicast_scatter_write(
@@ -278,8 +280,8 @@ void send(const SenderArgs& args, CONN& conn) {
             follow(stager, neighbour, w0, m);
         }
         noc_async_writes_flushed();
-        cb_pop_front(cb_rows, group);
-        cb_pop_front(cb_meta, group);
+        cb_pop_front(cb_rows, SUB);
+        cb_pop_front(cb_meta, SUB);
     }
     stager.flush_all();
 }

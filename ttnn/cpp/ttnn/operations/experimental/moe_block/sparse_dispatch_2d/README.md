@@ -24,7 +24,8 @@ link's Ethernet core runs two kernels:
 - reader (RISCV_1, NoC0, `sparse_dispatch_2d_port_reader.cpp`): merges the port's own rows (those whose tree starts along
   its direction) with up to three input manifest rings (0: rows continuing in its direction; 1 / 2: rows turning
   into its axis that arrived moving + / -), reads each row from `xbuf` and hands rows plus 16-byte entries to the
-  sender `group` at a time.
+  sender a sub-group (`group / 2` when `group` >= 4, else `group`) at a time; each sub-group's row reads carry
+  their own NoC transaction id, so the next sub-group's reads are in flight while the previous one waits for its own.
 - sender (RISCV_0, NoC1, `sparse_dispatch_2d_port_writer.cpp`): fences with the neighbour's opposite port, writes each
   row one fabric hop into the same slot of the neighbour's `xbuf` (two rows a packet when `pack` is 2), and stages
   for the neighbour's ports the entries they need (continue / turn + / turn -), sent `manifest_batch` at a time

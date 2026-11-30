@@ -7,7 +7,8 @@
 // Responsibilities:
 //  - reads the route plan and each row to send from xbuf (`out`, DRAM) over NoC 0; polls the manifest rings (L1)
 //  - merges own rows (trees starting in its direction) with the input rings (continue, turn +, turn -) and END(g)s
-//  - pushes rows to CB_ROWS and 16-byte entries to CB_META `group` at a time for sparse_dispatch_2d_port_writer
+//  - pushes rows to CB_ROWS and 16-byte entries to CB_META a sub-group (sub_group<group>) at a time for
+//    sparse_dispatch_2d_port_writer; the next sub-group's reads are issued while the previous one's land
 //  - waits on the ring counters (bumped over the fabric by the neighbours' senders), resets them at the end
 // Note: rows land in xbuf through the fabric router's NoC-1 DRAM endpoint and are read here through NoC 0's. The BH
 //       DRAM cross-port stale read needs small pages under heavy DRAM background reads; these reads are whole rows.
@@ -134,37 +135,80 @@ struct OwnRows {
     }
 };
 
-// The rows and metadata pages being filled for the sender: `group` of each, pushed to the sender together. A group's
-// pages are reserved when its first row is put and pushed (after the row reads land) when it is full or flushed.
-// put / put_end / flush are the only places that reserve, push or read from xbuf.
+// The rows and metadata pages being filled for the sender: SUB of each, pushed to the sender together. A sub-group's
+// pages are reserved when its first row is put. When it is full it becomes pending: it is pushed (after its row reads,
+// its transaction id, land) when the next one is full or on a flush, so its reads overlap the next one's. Pushed
+// oldest first. put / put_end / flush are the only places that reserve, push or read from xbuf.
 template <uint32_t cb_rows, uint32_t cb_meta, uint32_t group, uint32_t row_bytes>
 struct RowBatch {
-    uint32_t filled = 0;  // pages of the open group already written
-    uint32_t rows_w = 0;  // the open group's first row page / metadata page (L1)
+    static constexpr uint32_t SUB = sub_group<group>();
+    // two sub-groups in flight: a full one (pending) and the open one, each with its own read transaction id
+    static constexpr bool kPipe = SUB < group;
+    uint32_t filled = 0;  // pages of the open sub-group already written
+    uint32_t rows_w = 0;  // the open sub-group's first row page / metadata page (L1)
     uint32_t meta_w = 0;
+    bool pending = false;  // a full sub-group not pushed yet (its reads may be in flight)
+    uint32_t pending_trid = 0;
+    uint32_t trid = 1;  // the open sub-group's transaction id (1 or 2)
 
-    // pad the open group's unused metadata pages with SKIP, wait for its row reads, and push it to the sender
+    static FORCE_INLINE uint32_t next_page(uint32_t cb, uint32_t addr, uint32_t bytes) {
+        addr += bytes;
+        if (addr == get_local_cb_interface(cb).fifo_limit) {
+            addr -= get_local_cb_interface(cb).fifo_size;
+        }
+        return addr;
+    }
+    FORCE_INLINE void push_pending() {
+        if (pending) {
+            noc_async_read_barrier_with_trid(pending_trid);
+            cb_push_back(cb_rows, SUB);
+            cb_push_back(cb_meta, SUB);
+            pending = false;
+        }
+    }
+    FORCE_INLINE void close_open() {
+        push_pending();
+        if constexpr (kPipe) {
+            pending = true;
+            pending_trid = trid;
+            trid ^= 3;
+        } else {
+            noc_async_read_barrier();
+            cb_push_back(cb_rows, SUB);
+            cb_push_back(cb_meta, SUB);
+        }
+        filled = 0;
+    }
+    // pad the open sub-group's unused metadata pages with SKIP, and push everything read to the sender
     FORCE_INLINE void flush() {
         if (filled) {
-            for (uint32_t i = filled; i < group; ++i) {
+            for (uint32_t i = filled; i < SUB; ++i) {
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[i * META_WORDS] = SKIP;
             }
-            noc_async_read_barrier();
-            cb_push_back(cb_rows, group);
-            cb_push_back(cb_meta, group);
-            filled = 0;
+            close_open();
         }
+        push_pending();
     }
-    // may block on the sender freeing a group: reserves both CBs' pages of a new group
+    // may block on the sender freeing a sub-group: reserves both CBs' pages of a new one (behind the pending one)
     FORCE_INLINE void open_group() {
         if (filled == 0) {
-            cb_reserve_back(cb_rows, group);
-            rows_w = get_write_ptr(cb_rows);
-            cb_reserve_back(cb_meta, group);
-            meta_w = get_write_ptr(cb_meta);
+            if (pending) {
+                cb_reserve_back(cb_rows, 2 * SUB);
+                cb_reserve_back(cb_meta, 2 * SUB);
+                rows_w = next_page(cb_rows, get_write_ptr(cb_rows), SUB * row_bytes);
+                meta_w = next_page(cb_meta, get_write_ptr(cb_meta), SUB * META_WORDS * sizeof(uint32_t));
+            } else {
+                cb_reserve_back(cb_rows, SUB);
+                rows_w = get_write_ptr(cb_rows);
+                cb_reserve_back(cb_meta, SUB);
+                meta_w = get_write_ptr(cb_meta);
+            }
+            if constexpr (kPipe) {
+                noc_async_read_set_trid(trid);
+            }
         }
     }
-    // read the row at `slot` of xbuf into the next page, with the entry words (may reserve, may push a full group)
+    // read the row at `slot` of xbuf into the next page, with the entry words (may reserve, may push a full sub-group)
     template <typename OUT>
     FORCE_INLINE void put(const OUT& out, uint32_t slot, uint32_t w0, uint32_t w1) {
         open_group();
@@ -172,16 +216,16 @@ struct RowBatch {
         volatile tt_l1_ptr uint32_t* mp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w) + filled * META_WORDS;
         mp[0] = w0;
         mp[1] = w1;
-        if (++filled == group) {
-            flush();
+        if (++filled == SUB) {
+            close_open();
         }
     }
     // an END(g) entry (no row; its row page is not written)
     FORCE_INLINE void put_end(uint32_t g) {
         open_group();
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[filled * META_WORDS] = lay::end_word0(g);
-        if (++filled == group) {
-            flush();
+        if (++filled == SUB) {
+            close_open();
         }
     }
 };
@@ -270,6 +314,7 @@ void read(const ReaderArgs& args) {
         }
     }
     batch.flush();
+    noc_async_read_set_trid(0);
     // the counters were raised by the neighbours' senders (END(GMAX) was their last entry): give back what was taken
     for (uint32_t k = 0; k < 3; ++k) {
         if (ring_consumed[k]) {

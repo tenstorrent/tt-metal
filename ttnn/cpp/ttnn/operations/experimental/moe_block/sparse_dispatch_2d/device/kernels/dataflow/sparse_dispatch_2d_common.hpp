@@ -47,6 +47,12 @@ constexpr uint32_t SKIP = lay::kSkipBit;
 constexpr uint32_t META_WORDS = lay::kEntryWords;
 constexpr uint32_t SEM_STRIDE = 16;  // bytes between the semaphore words
 constexpr uint32_t READY_SEM = 3;    // the fence's ready word (after the three ring counters)
+// The reader hands the sender rows a sub-group at a time: group / 2 when the CBs (2 group pages) hold four, so one
+// sub-group's DRAM reads are in flight while the previous one waits for its own; else the whole group.
+template <uint32_t group>
+constexpr uint32_t sub_group() {
+    return group >= 4 ? group / 2 : group;
+}
 
 constexpr uint32_t RW = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRouteWords);
 FORCE_INLINE uint32_t route_mask(const uint32_t* w, uint32_t t) {
