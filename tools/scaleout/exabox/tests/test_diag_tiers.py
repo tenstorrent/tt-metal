@@ -181,6 +181,7 @@ class TestStageConfig(unittest.TestCase):
         for bad in (
             '{"busbar_parts": {"mode": "plain", "nope": 1}}',
             '{"busbar_parts": {"heavy_s": 9}}',
+            '{"busbar_parts": {"mode": []}}',
             '{"busbar_parts": "plain", "busbar_steps": [{"name": "a", "quiet_s": 0, "load": "didt", "load_s": 1}]}',
             '{"busbar_parts": {"mode": "plain", "shape": "h3-replay", "trays": "2"}}',
         ):

@@ -340,7 +340,7 @@ class TestRunnerWiring(unittest.TestCase):
 
         seen = {}
 
-        def busbar(tt_metal, steps, phase, *a):
+        def busbar(tt_metal, steps, phase, *a, **kw):
             for c in busbar_checks:
                 phase.add(c)
 
