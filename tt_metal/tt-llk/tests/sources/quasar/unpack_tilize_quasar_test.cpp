@@ -212,10 +212,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         _llk_math_pack_sync_init_<dest_sync>();
     }
-    if constexpr (!unpack_to_dest)
-    {
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
-    }
+    // llk_math_hw_configure runs for every form, unpack-to-DEST included.
+    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
     {
         START_PERF_MEASURE("INIT")
         // copy_init's ALU config, unpack to dest included, before the datacopy init.
