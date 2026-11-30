@@ -4,7 +4,9 @@
 
 """g6_reshape: torch.reshape on the logical values, laid out again in the input's own layout.
 
-One generic_op dispatch, data-movement kernels only. Output-stationary: each mover owns whole output
+Where native ttnn.reshape returns a view of the input's buffer (last dim unchanged and, for TILE, no tile
+padding moves; stock_reshape_is_view), g6_reshape returns that same view and launches no program. Every
+other call: one generic_op dispatch, data-movement kernels only. Output-stationary: each mover owns whole output
 atoms, gathers their input face-rows into L1 staging with coalesced reads, permutes them into an
 image in output byte order with RISC-V copies, and writes contiguous output runs. TILE inputs take
 tile_face_row / tile_element_run (g6_reshape_mover.cpp); ROW_MAJOR inputs take rm_row_gather
@@ -171,6 +173,40 @@ def validate(input_tensor, shape):
     if not 1 <= len(in_shape) <= 4:
         raise ValueError(f"g6_reshape: input rank must be 1..4, got {len(in_shape)}")
     return _resolve_shape(math.prod(in_shape), shape)
+
+
+# ---------------------------------------------------------------------------
+# Stock view (Refinement 5): the calls native ttnn.reshape serves with no device program
+# ---------------------------------------------------------------------------
+
+
+def stock_reshape_is_view(in_shape, out_shape, layout) -> bool:
+    """True when native ttnn.reshape returns a view of the input's buffer for this call (no device program).
+
+    Native rule (reshape_dispatch, output config = the input's own, as g6_reshape always keeps it; for a DRAM
+    interleaved input the sharded / L1 parity terms hold trivially): the last dim is unchanged AND the layout is
+    ROW_MAJOR, or the second-to-last dim is unchanged, or both second-to-last dims are multiples of 32 (no tile
+    padding moves). Rank < 2 counts the missing dim as 1. Every other call launches a program (native copies)."""
+    in_last = in_shape[-1] if len(in_shape) >= 1 else 1
+    out_last = out_shape[-1] if len(out_shape) >= 1 else 1
+    if in_last != out_last:
+        return False
+    if layout == ttnn.ROW_MAJOR_LAYOUT:
+        return True
+    in_h = in_shape[-2] if len(in_shape) >= 2 else 1
+    out_h = out_shape[-2] if len(out_shape) >= 2 else 1
+    return in_h == out_h or (in_h % TILE == 0 and out_h % TILE == 0)
+
+
+def _stock_view(input_tensor, out_shape):
+    """The tensor native ttnn.reshape returns on a view call: the input itself when nothing changes, else
+    ttnn.view (native PerformView: same buffer and tensor topology, padded shape recomputed for the new logical
+    shape). Metadata only: no device program."""
+    if tuple(out_shape) == tuple(int(d) for d in input_tensor.shape) and tuple(out_shape) == tuple(
+        int(d) for d in input_tensor.padded_shape
+    ):
+        return input_tensor
+    return ttnn.view(input_tensor, ttnn.Shape(list(out_shape)))
 
 
 # ---------------------------------------------------------------------------
@@ -686,8 +722,13 @@ def _cache_key(input_tensor, out_shape):
 
 def g6_reshape(input_tensor: ttnn.Tensor, shape) -> ttnn.Tensor:
     """torch.reshape(input_tensor, shape) on the logical values, in the input's dtype, layout and
-    memory configuration, as one device program."""
+    memory configuration: a metadata-only view (no program) exactly where native ttnn.reshape returns one,
+    otherwise one device program."""
     out_shape = validate(input_tensor, shape)
+    in_shape = tuple(int(d) for d in input_tensor.shape)
+    if stock_reshape_is_view(in_shape, out_shape, input_tensor.layout):
+        # Refinement 5: native serves this call as a view of the same buffer; a copy can only lose to it.
+        return _stock_view(input_tensor, out_shape)
     device = input_tensor.device()
     output_tensor = ttnn.allocate_tensor_on_device(
         ttnn.Shape(out_shape),
@@ -743,6 +784,8 @@ def describe_plan(input_tensor: ttnn.Tensor, shape) -> dict:
                 }
             )
     return {
+        # True: g6_reshape returns a view for this call and never dispatches the plan below (Refinement 5).
+        "stock_view": stock_reshape_is_view(tuple(int(d) for d in input_tensor.shape), out_shape, input_tensor.layout),
         "regime": plan.regime,
         "output_shape": out_shape,
         "num_cores": plan.num_cores,
