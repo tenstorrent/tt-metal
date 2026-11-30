@@ -555,7 +555,9 @@ class DSparkServerMoE:
             moe_config,
             dram_banks=self.experts.system_config.moe.fused_dram_banks,
             cache=ffn_cache,
-            weight_dtype=ttnn.bfloat8_b,
+            # The target layers' dtype: one launch serves both, and its kernels read every layer's shared expert in the
+            # first layer's format.
+            weight_dtype=SHARED_DTYPE,
             clamp_swiglu=True,
             tp_size=TP_SIZE,
         )
@@ -673,6 +675,9 @@ def launch_instances_server(
             rows=1,
             block_rows=block_rows if blocks else 0,
             image_bias=image_bias,
+            # The prefill MoE's routed op needs the L1 the resident shared experts would take, and without them routing
+            # on the requesters only adds the idle router's DRAM reads on a busy server: off with a prefill MoE.
+            route_on_requester=False if prefill else None,
         )
     finally:
         ROUTER_L1_BUDGET = router_budget
