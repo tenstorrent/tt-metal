@@ -253,5 +253,5 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 245026 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 11-30 04:55:40 PST | 11-30 05:10:17 PST | CANCELLED exit=0:0 (cancelled by us: t1039 vbench lists stopped scores not needed) | t1039 scoring 6 clips |
 | 245716 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-30 09:41:58 PST | 11-30 09:45:21 PST | COMPLETED rc=0 | t1057 scoring 16 clips |
 | 245820 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: its clips are scored on blx04 t1046) | t1046 scoring 20 clips |
-| 245846 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1057 scoring 12 clips |
+| 245846 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: its clips were scored on blx04) | t1057 scoring 12 clips |
 | 245853 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | 11-30 09:09:39 PST | 11-30 09:13:23 PST | COMPLETED rc=0 | t1048 scoring 8 clips |
