@@ -200,3 +200,35 @@
 
 ### Helper bypasses — none
 No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls and TensorAccessor; the direct path uses `noc_async_read_one_packet` / `noc_async_write_one_packet`. The host_move_list experiment used `get_noc_addr_from_bank_id` directly, but it was not graduated.
+
+## Refinement 4 — FLUX.2-dev hangs on a 2x2 mesh when the group-6 ops are switched in: find the op and fix it
+- Date: 2026-11-30
+- What was done: found the culprit by FLUX bisection over `G6_SHIM_OPS` (7 runs, `/localdev/pmilojevic/e2e/flux_bisect_run.sh`):
+  **`g6_permute`**, the VAE decoder's latent unpatchify `ttnn.permute(x, (0, 1, 4, 2, 5, 3))` on bf16 ROW_MAJOR
+  `[1, 32, 64, 32, 2, 2]` (regime blocks_rm, grouped writes). Its writer issued `noc_async_write_one_packet_with_trid`
+  and exited with `NOC_PACKET_TAG = trid 1` on BRISC's write command buffer (NoC1); the tag is sticky, so every later
+  "untagged" write on every core carried trid 1, and the native `RingJointSDPA` writer — which barriers on trids 1..3 —
+  hung in `noc_async_write_barrier_with_trid` at the next denoising step (always the step after the first VAE decode,
+  hence "the warm-up call passes, the next one hangs"). Fix in `ttnn/ttnn/operations/g6_permute/kernels/
+  g6_permute_blocks_writer.cpp`: `noc_async_write_set_trid(0)` after the last group. g6_reshape itself was not at fault
+  and is unchanged. Full write-up: `flux_hang_findings.md` (this folder).
+- Accuracy achieved: bit-exact vs native for every FLUX g6 call form (76/76, two calls each with shifted DRAM addresses,
+  `test_flux_forms_cache_rebind.py`); FLUX spec check (`flux_spec_run.sh flux_fix_spec`): 0 output-spec mismatches.
+- Golden test progress: g6_permute golden ROW_MAJOR slice 7/7; g6_permute unit (`test_g6_permute.py`, `test_g6_permute_blocks_rm.py`) 70/70. g6_reshape untouched.
+- FLUX.2-dev: `flux_spec_run.sh flux_fix_spec` (all 22 ops, 1 step) passes; `flux_devtime_run.sh flux_fix_dev_on_b on 2` and
+  `flux_fix_dev_on_c on 2` pass (rc=0). With/without device-time table: `results/flux_fix_devtime_with_without.txt`
+  (measured pass without markers: stock 2.380 s, all g6 on 2.972 s; the difference is g6_reshape copying what stock
+  serves as views, ~1.17 s in 1366 programs). No op needs to stay switched off for correctness.
+- Issues encountered: (1) a first device-time run (`flux_fix_dev_on`) completed the model (test PASSED) but the device
+  profiler aborted at teardown ("End marker found without a corresponding start marker", 10 native Tilize TRISC zones +
+  1 g6_reshape mover zone) and wrote no CSV; the rerun passed. With g6 switched in the pass launches ~11% more programs (5177 vs 4654 per measured pass)
+  (views become programs) and per-block DeviceZoneScopedN zones of g6 kernels add markers; with the default
+  `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000` the marker windows come back incomplete (2429 of 2755), so the per-op
+  attribution of that table is not reliable (unchanged with the count raised to 40000, which flux_devtime_run.sh now
+  accepts as an override).
+  (2) The per-trid NIU counters are back at 0 when the permute ends: a counter-only probe misses this defect; the
+  packet tag is what persists.
+- Tests added: `tests/ttnn/unit_tests/operations/g6_reshape/noc_trid_probe.py` + `kernels/noc_trid_probe.cpp` (reusable:
+  `dirty_trid_counters(device)` reads the per-trid NIU counters and NOC_PACKET_TAG of all cmd bufs, both NoCs, every core),
+  `test_flux_noc_trid_hygiene.py` (76 FLUX forms; permute-2709 fails before the fix with the tag set on all 110 cores,
+  passes after), `test_flux_forms_cache_rebind.py`, `flux_g6_call_forms.json`.
