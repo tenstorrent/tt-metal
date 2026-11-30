@@ -16,7 +16,7 @@ from helpers.llk_params import (
 from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES
 
 from ...data_transfer_blocks.l1_codec import datums_per_tile
-from ..chain import Chain, Registers, StageRecord
+from ..chain import Chain, Reg, Registers, StageRecord
 from ..golden import OpConfig, check_source_layout
 from .eltwise import EltwiseBinaryGolden
 
@@ -54,7 +54,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         self.op_name = f"reuse_dest:{operation.name.lower()}"
 
     #: Register the seed tile is placed in before the chain runs.
-    SEED = "seed"
+    SEED = Reg.SEED
 
     def build_chain(self, cfg: OpConfig) -> Chain:
         # The seed reaches Dest through SrcA, not straight from L1. The kernel's
@@ -73,8 +73,8 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                 self.l1_to_srcA(cfg, source=self.SEED),
                 self.src_to_dest(
                     cfg,
-                    lambda regs: regs["srcA"],
-                    reads=("srcA",),
+                    lambda regs: regs[Reg.SRC_A],
+                    reads=(Reg.SRC_A,),
                     name="datacopy(A2D)",
                 ),
             ]
@@ -104,7 +104,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
             # Replaces Dest rather than accumulating: the feedback is the
             # operand, not an accumulator.
             self._math_steps(chain, cfg, accumulate=False)
-        return chain.then(self.dest_to_l1(cfg, into="out"))
+        return chain.then(self.dest_to_l1(cfg, into=Reg.OUT))
 
     def run(
         self,
@@ -182,11 +182,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
             block = out_tile // output_tiles_in_block
             in_block = out_tile % output_tiles_in_block
             regs = Registers(
-                **{
-                    self.SEED: self._tile_to_l1(
-                        flat_a, out_tile, in_formats[0], geometry
-                    )
-                }
+                {self.SEED: self._tile_to_l1(flat_a, out_tile, in_formats[0], geometry)}
             )
             for tile in range(inner_dim):
                 index = (
@@ -201,7 +197,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                     flat_b, index, in_formats[1], geometry
                 )
             finished = chain.run(regs, trace=trace)
-            packed.extend(finished["out"])
+            packed.extend(finished[Reg.OUT])
             if dest_out is not None:
-                dest_out.append(finished["dest"].flatten().float())
+                dest_out.append(finished[Reg.DEST].flatten().float())
         return self.blocks.unpack_from_l1(packed, out_format, **geometry)

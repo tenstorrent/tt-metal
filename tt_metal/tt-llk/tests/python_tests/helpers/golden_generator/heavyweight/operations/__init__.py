@@ -18,7 +18,7 @@ to pass ``blocks=`` directly.
 """
 
 from .arch import BLACKHOLE, QUASAR, WORMHOLE, ArchProfile, Op, get_golden
-from .chain import Chain, Registers, StageRecord, Step
+from .chain import Chain, In, Reg, Registers, Slot, StageRecord, Step
 from .golden import Golden, OpConfig
 from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
@@ -35,9 +35,12 @@ __all__ = [
     "EltwiseBinaryGolden",
     "EltwiseBinaryReuseDestGolden",
     "Golden",
+    "In",
     "MatmulGolden",
     "OpConfig",
+    "Reg",
     "Registers",
+    "Slot",
     "Op",
     "StageRecord",
     "Step",

@@ -10,7 +10,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import MathFidelity, MathOperation
 
-from ..chain import Chain, Registers
+from ..chain import Chain, Reg, Registers
 from ..golden import Golden, OpConfig
 
 
@@ -61,7 +61,7 @@ class EltwiseBinaryGolden(Golden):
                 self.l1_to_srcB(cfg, source=self.source(1, tile)),
             )
             self._math_steps(chain, cfg, accumulate=tile > 0)
-        return chain.then(self.dest_to_l1(cfg, into="out"))
+        return chain.then(self.dest_to_l1(cfg, into=Reg.OUT))
 
     def _math_steps(self, chain: Chain, cfg: OpConfig, *, accumulate: bool) -> Chain:
         """The maths for one input tile, appended to `chain`.
@@ -79,7 +79,7 @@ class EltwiseBinaryGolden(Golden):
                             phase=phase,
                             dest_format=cfg.dest_format,
                         ),
-                        reads=("srcA", "srcB"),
+                        reads=(Reg.SRC_A, Reg.SRC_B),
                         accumulate=accumulate or phase > 0,
                     )
                 )
@@ -88,7 +88,10 @@ class EltwiseBinaryGolden(Golden):
                 self.blocks.fpu_warn_split_unmodelled(self.op_name)
             chain.then(
                 self.src_to_dest(
-                    cfg, self.apply, reads=("srcA", "srcB"), accumulate=accumulate
+                    cfg,
+                    self.apply,
+                    reads=(Reg.SRC_A, Reg.SRC_B),
+                    accumulate=accumulate,
                 )
             )
         return chain
@@ -107,7 +110,7 @@ class EltwiseBinaryGolden(Golden):
         them itself rather than calling this.
         """
         return self.blocks.fpu_partial_product(
-            regs["srcA"], regs["srcB"], phase, dest_format
+            regs[Reg.SRC_A], regs[Reg.SRC_B], phase, dest_format
         )
 
     def apply(self, regs: Registers) -> torch.Tensor:
@@ -119,4 +122,6 @@ class EltwiseBinaryGolden(Golden):
         phase and not zero. Where the split *is* modelled, as on Quasar, a
         multiply goes through :meth:`partial_product` and never arrives here.
         """
-        return self.blocks.fpu_elementwise(self.operation, regs["srcA"], regs["srcB"])
+        return self.blocks.fpu_elementwise(
+            self.operation, regs[Reg.SRC_A], regs[Reg.SRC_B]
+        )

@@ -3,7 +3,7 @@
 
 """Datacopy."""
 
-from ..chain import Chain
+from ..chain import Chain, In, Reg
 from ..golden import Golden, OpConfig
 
 
@@ -19,8 +19,8 @@ class DataCopyGolden(Golden):
     def build_chain(self, cfg: OpConfig) -> Chain:
         return Chain(
             [
-                self.l1_to_srcA(cfg, source="in0"),
-                self.src_to_dest(cfg, lambda regs: regs["srcA"], reads=("srcA",)),
-                self.dest_to_l1(cfg, into="out"),
+                self.l1_to_srcA(cfg, source=In(0)),
+                self.src_to_dest(cfg, lambda regs: regs[Reg.SRC_A], reads=(Reg.SRC_A,)),
+                self.dest_to_l1(cfg, into=Reg.OUT),
             ]
         )

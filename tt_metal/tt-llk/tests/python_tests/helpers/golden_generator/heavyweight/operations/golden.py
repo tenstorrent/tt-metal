@@ -35,7 +35,7 @@ from ..data_transfer_blocks.data_transfer_blocks import (
     as_dest_acc,
 )
 from ..data_transfer_blocks.l1_codec import datums_per_tile, tile_bytes_for
-from .chain import Chain, Registers, StageRecord, Step
+from .chain import Chain, In, Reg, Registers, Slot, StageRecord, Step
 
 
 @dataclass
@@ -147,13 +147,9 @@ class Golden:
         raise NotImplementedError
 
     @staticmethod
-    def source(operand: int, tile: int = 0) -> str:
-        """Register holding one operand's L1 buffer for one tile of a block.
-
-        Tile 0 keeps the plain name, so an op that does not accumulate reads
-        ``in0``/``in1`` and its trace stays uncluttered.
-        """
-        return f"in{operand}" if tile == 0 else f"in{operand}_t{tile}"
+    def source(operand: int, tile: int = 0) -> In:
+        """Register holding one operand's L1 buffer for one tile of a block."""
+        return In(operand, tile)
 
     # ------------------------------------------------------------------
     # The data-transfer blocks, as chainable steps
@@ -172,9 +168,9 @@ class Golden:
     def _l1_to_register(
         self,
         cfg: OpConfig,
-        register: str,
-        source: str,
-        into: str,
+        register: Reg,
+        source: Slot,
+        into: Slot,
         index: int,
         src_format: Optional[DataFormat],
     ) -> Step:
@@ -185,8 +181,8 @@ class Golden:
         # a rename now breaks where grep and the linter can see it, instead of
         # at run time on whichever path happens to use that register.
         unpack = {
-            "srcA": self.blocks.l1_to_srcA,
-            "srcB": self.blocks.l1_to_srcB,
+            Reg.SRC_A: self.blocks.l1_to_srcA,
+            Reg.SRC_B: self.blocks.l1_to_srcB,
         }[register]
 
         def run(regs: Registers) -> None:
@@ -197,16 +193,16 @@ class Golden:
     def _dest_to_register(
         self,
         cfg: OpConfig,
-        register: str,
-        source: str,
-        into: str,
+        register: Reg,
+        source: Slot,
+        into: Slot,
         src_format: Optional[DataFormat],
     ) -> Step:
         """One Dest-feedback step, Dest -> `register`."""
         fmt = src_format or self._default_src_format(cfg, 0)
         convert = {
-            "srcA": self.blocks.dest_to_srcA,
-            "srcB": self.blocks.dest_to_srcB,
+            Reg.SRC_A: self.blocks.dest_to_srcA,
+            Reg.SRC_B: self.blocks.dest_to_srcB,
         }[register]
 
         def run(regs: Registers) -> None:
@@ -221,30 +217,30 @@ class Golden:
     def l1_to_srcA(
         self,
         cfg: OpConfig,
-        source: str = "in0",
-        into: str = "srcA",
+        source: Slot = In(0),
+        into: Slot = Reg.SRC_A,
         index: int = 0,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
         """Unpack the L1 buffer in `source` into srcA."""
-        return self._l1_to_register(cfg, "srcA", source, into, index, src_format)
+        return self._l1_to_register(cfg, Reg.SRC_A, source, into, index, src_format)
 
     def l1_to_srcB(
         self,
         cfg: OpConfig,
-        source: str = "in1",
-        into: str = "srcB",
+        source: Slot = In(1),
+        into: Slot = Reg.SRC_B,
         index: int = 1,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
         """Unpack the L1 buffer in `source` into srcB."""
-        return self._l1_to_register(cfg, "srcB", source, into, index, src_format)
+        return self._l1_to_register(cfg, Reg.SRC_B, source, into, index, src_format)
 
     def l1_to_srcS(
         self,
         cfg: OpConfig,
-        source: str = "in0",
-        into: str = "srcS",
+        source: Slot = In(0),
+        into: Slot = Reg.SRC_S,
         index: int = 0,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
@@ -260,7 +256,11 @@ class Golden:
         return Step(f"l1_to_srcS({source})", run, reads=(source,), writes=(into,))
 
     def l1_to_dest(
-        self, cfg: OpConfig, source: str = "in0", into: str = "dest", index: int = 0
+        self,
+        cfg: OpConfig,
+        source: Slot = In(0),
+        into: Slot = Reg.DEST,
+        index: int = 0,
     ) -> Step:
         """Seed Dest straight from an L1 buffer, bypassing the src registers.
 
@@ -278,25 +278,25 @@ class Golden:
     def dest_to_srcA(
         self,
         cfg: OpConfig,
-        source: str = "dest",
-        into: str = "srcA",
+        source: Slot = Reg.DEST,
+        into: Slot = Reg.SRC_A,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
         """Feed Dest back into SrcA, re-quantized to src-register precision."""
-        return self._dest_to_register(cfg, "srcA", source, into, src_format)
+        return self._dest_to_register(cfg, Reg.SRC_A, source, into, src_format)
 
     def dest_to_srcB(
         self,
         cfg: OpConfig,
-        source: str = "dest",
-        into: str = "srcB",
+        source: Slot = Reg.DEST,
+        into: Slot = Reg.SRC_B,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
         """Feed Dest back into SrcB, re-quantized to src-register precision."""
-        return self._dest_to_register(cfg, "srcB", source, into, src_format)
+        return self._dest_to_register(cfg, Reg.SRC_B, source, into, src_format)
 
     def dest_to_l1(
-        self, cfg: OpConfig, into: str = "out", source: str = "dest"
+        self, cfg: OpConfig, into: Slot = Reg.OUT, source: Slot = Reg.DEST
     ) -> Step:
         """Pack Dest out to the L1 buffer `into`, with the packer's effects."""
 
@@ -319,8 +319,8 @@ class Golden:
         cfg: OpConfig,
         fn: Callable[[Registers], torch.Tensor],
         *,
-        reads: tuple = ("srcA",),
-        into: str = "dest",
+        reads: Sequence[Slot] = (Reg.SRC_A,),
+        into: Slot = Reg.DEST,
         accumulate: bool = False,
         name: Optional[str] = None,
     ) -> Step:
@@ -538,8 +538,8 @@ class Golden:
         # reads the bytes the hardware read.
         check_source_layout(tile_counts[0], geometry, dense_layout)
         regs = Registers(
-            **{
-                f"in{i}": (
+            {
+                In(i): (
                     t if is_l1_image(t) else self.blocks.pack_to_l1(t, f, **geometry)
                 )
                 for i, (t, f) in enumerate(zip(stimuli, in_formats))
@@ -550,11 +550,12 @@ class Golden:
         if ignored:
             raise ValueError(
                 f"{type(self).__name__} was given {len(stimuli)} operands but "
-                f"its chain never reads {ignored}, so they would be dropped "
+                f"its chain never reads {[str(n) for n in ignored]}, so they "
+                f"would be dropped "
                 f"and the result computed from the rest. Pass only the "
                 f"operands this operation takes."
             )
-        l1_out = self.last_chain.run(regs, result="out", trace=trace)
+        l1_out = self.last_chain.run(regs, result=Reg.OUT, trace=trace)
         return self.blocks.unpack_from_l1(l1_out, out_format, **geometry)
 
     def _run_blocked(
@@ -618,12 +619,12 @@ class Golden:
                     regs[self.source(operand, tile)] = image[
                         index * tile_bytes : (index + 1) * tile_bytes
                     ]
-            packed_blocks.extend(chain.run(regs, result="out", trace=trace))
+            packed_blocks.extend(chain.run(regs, result=Reg.OUT, trace=trace))
         return self.blocks.unpack_from_l1(packed_blocks, cfg.out_format, **cfg.geometry)
 
     def run_l1(
         self,
-        l1_buffers: Union[Sequence, Mapping[str, Sequence[int]], Registers],
+        l1_buffers: Union[Sequence, Mapping[Slot, Sequence[int]], Registers],
         cfg: OpConfig,
         *,
         trace=None,
@@ -631,11 +632,11 @@ class Golden:
         """Run on L1 buffers and return an L1 buffer, for chaining ops together."""
 
         if isinstance(l1_buffers, Registers):
-            regs = Registers(**{n: l1_buffers[n] for n in l1_buffers.names()})
+            regs = Registers({n: l1_buffers[n] for n in l1_buffers.slots()})
         elif isinstance(l1_buffers, Mapping):
-            regs = Registers(**l1_buffers)
+            regs = Registers(l1_buffers)
         else:
-            regs = Registers(**{f"in{i}": b for i, b in enumerate(l1_buffers)})
+            regs = Registers({In(i): b for i, b in enumerate(l1_buffers)})
         chain = self.build_chain(cfg)
 
         # The chain's inputs: what a step reads before any earlier step wrote it.
@@ -644,17 +645,18 @@ class Golden:
             inputs += [r for r in step.reads if r not in written and r not in inputs]
             written.update(step.writes)
         missing = [name for name in inputs if name not in regs]
-        unused = chain.unread(regs.names())
+        unused = chain.unread(regs.slots())
         if missing or unused:
             raise ValueError(
-                f"{type(self).__name__}'s chain reads {inputs}; "
-                + (f"missing {missing}" if missing else "")
+                f"{type(self).__name__}'s chain reads "
+                f"{[str(n) for n in inputs]}; "
+                + (f"missing {[str(n) for n in missing]}" if missing else "")
                 + ("; " if missing and unused else "")
-                + (f"never reads {unused}" if unused else "")
+                + (f"never reads {[str(n) for n in unused]}" if unused else "")
                 + ". Pass the buffers as a mapping keyed by register name."
             )
 
         self.last_chain = chain
         # run_l1 takes a prebuilt cfg, so _make_config never ran for it.
         self.last_dest_format = cfg.dest_format
-        return chain.run(regs, result="out", trace=trace)
+        return chain.run(regs, result=Reg.OUT, trace=trace)

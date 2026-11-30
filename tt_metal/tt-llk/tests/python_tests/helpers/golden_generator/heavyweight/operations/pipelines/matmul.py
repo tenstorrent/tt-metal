@@ -17,7 +17,7 @@ from helpers.tile_constants import (
 from helpers.tilize_untilize import tilize_block, untilize_block
 
 from ...data_transfer_blocks.l1_codec import datums_per_tile
-from ..chain import Chain, Registers
+from ..chain import Chain, Reg, Registers
 from ..golden import Golden, OpConfig
 
 #: Datums along one edge of a tile. Aliased from the shared tile constants so
@@ -110,7 +110,7 @@ class MatmulGolden(Golden):
     #: ``llk_math_matmul.h`` states "D = in0 * in1, where in0 is loaded to SrcB
     #: and in1 to SrcA" on Wormhole and Blackhole alike, matching Quasar's
     #: ``_llk_unpack_matmul_init_``.
-    OPERAND_REGISTERS: Tuple[str, str] = ("srcB", "srcA")
+    OPERAND_REGISTERS: Tuple[Reg, Reg] = (Reg.SRC_B, Reg.SRC_A)
 
     def __init__(
         self,
@@ -130,7 +130,7 @@ class MatmulGolden(Golden):
         return self.blocks.fpu_models_fidelity(cfg.in_formats[0])
 
     def build_chain(self, cfg: OpConfig) -> Chain:
-        unpack = {"srcA": self.l1_to_srcA, "srcB": self.l1_to_srcB}
+        unpack = {Reg.SRC_A: self.l1_to_srcA, Reg.SRC_B: self.l1_to_srcB}
         chain = Chain(
             [
                 unpack[register](
@@ -152,7 +152,7 @@ class MatmulGolden(Golden):
                                 k_face=k_face,
                                 geometry=cfg.geometry,
                             ),
-                            reads=("srcA", "srcB"),
+                            reads=(Reg.SRC_A, Reg.SRC_B),
                             accumulate=(phase, k_face) != (0, 0),
                             name=f"{self.op_name}[p{phase}k{k_face}]",
                         )
@@ -167,12 +167,12 @@ class MatmulGolden(Golden):
                     self.src_to_dest(
                         cfg,
                         partial(self.apply, k_face=k_face, geometry=cfg.geometry),
-                        reads=("srcA", "srcB"),
+                        reads=(Reg.SRC_A, Reg.SRC_B),
                         accumulate=k_face > 0,
                         name=f"{self.op_name}[k{k_face}]",
                     )
                 )
-        return chain.then(self.dest_to_l1(cfg, into="out"))
+        return chain.then(self.dest_to_l1(cfg, into=Reg.OUT))
 
     # ------------------------------------------------------------------
 
@@ -250,7 +250,7 @@ class MatmulGolden(Golden):
 
     def apply(self, regs: Registers, *, geometry: Dict, k_face: int) -> torch.Tensor:
         """One K face's exact product, where the split is not modelled."""
-        return self._product(regs["srcA"], regs["srcB"], geometry, k_face)
+        return self._product(regs[Reg.SRC_A], regs[Reg.SRC_B], geometry, k_face)
 
     def partial_product(
         self, regs: Registers, *, phase: int, k_face: int, geometry: Dict
@@ -261,5 +261,5 @@ class MatmulGolden(Golden):
         those on the first phase and zeroes them on the rest, so an infinity
         reaches every output position that sums over it exactly once.
         """
-        a, b = self.blocks.fpu_operand_halves(regs["srcA"], regs["srcB"], phase)
+        a, b = self.blocks.fpu_operand_halves(regs[Reg.SRC_A], regs[Reg.SRC_B], phase)
         return self._product(a, b, geometry, k_face)

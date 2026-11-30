@@ -19,9 +19,63 @@ something stale.
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence
+from enum import Enum
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Union,
+)
 
 import torch
+
+
+class Reg(Enum):
+    """The fixed slots a chain names.
+
+    Members rather than strings, so a mistyped name is an ``AttributeError``
+    where it is written instead of a ``KeyError`` on whichever path happens to
+    run that step.
+    """
+
+    SRC_A = "srcA"
+    SRC_B = "srcB"
+    SRC_S = "srcS"
+    DEST = "dest"
+    SEED = "seed"
+    OUT = "out"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+@dataclass(frozen=True)
+class In:
+    """An input slot: one operand's L1 buffer for one tile of a block.
+
+    The one slot name a chain computes rather than spells, since an operation
+    takes as many operands and tiles as its block needs. Tile 0 keeps the plain
+    name, so an op that does not accumulate reads ``in0``/``in1`` and its trace
+    stays uncluttered.
+    """
+
+    operand: int
+    tile: int = 0
+
+    def __str__(self) -> str:
+        if self.tile == 0:
+            return f"in{self.operand}"
+        return f"in{self.operand}_t{self.tile}"
+
+
+#: Anything that names a register slot.
+Slot = Union[Reg, In]
 
 
 class Registers:
@@ -31,28 +85,33 @@ class Registers:
     tensors, Dest, loop counters. No slot is special.
     """
 
-    def __init__(self, **initial: Any):
-        self._slots: Dict[str, Any] = dict(initial)
+    def __init__(self, slots: Optional[Mapping[Slot, Any]] = None):
+        self._slots: Dict[Slot, Any] = dict(slots or {})
 
-    def __getitem__(self, name: str) -> Any:
+    def __getitem__(self, name: Slot) -> Any:
         if name not in self._slots:
             raise KeyError(
-                f"register {name!r} has not been written; "
-                f"available: {sorted(self._slots) or 'none'}"
+                f"register {str(name)!r} has not been written; "
+                f"available: {self.names() or 'none'}"
             )
         return self._slots[name]
 
-    def __setitem__(self, name: str, value: Any) -> None:
+    def __setitem__(self, name: Slot, value: Any) -> None:
         self._slots[name] = value
 
-    def __contains__(self, name: str) -> bool:
+    def __contains__(self, name: Slot) -> bool:
         return name in self._slots
 
-    def get(self, name: str, default: Any = None) -> Any:
+    def get(self, name: Slot, default: Any = None) -> Any:
         return self._slots.get(name, default)
 
+    def slots(self) -> List[Slot]:
+        """Every written slot, in name order."""
+        return sorted(self._slots, key=str)
+
     def names(self) -> List[str]:
-        return sorted(self._slots)
+        """:meth:`slots` as the names a trace or an error message shows."""
+        return [str(slot) for slot in self.slots()]
 
     def __repr__(self) -> str:
         return f"Registers({', '.join(self.names())})"
@@ -70,8 +129,8 @@ class Step:
 
     name: str
     run: Callable[[Registers], None]
-    reads: Sequence[str] = ()
-    writes: Sequence[str] = ()
+    reads: Sequence[Slot] = ()
+    writes: Sequence[Slot] = ()
 
 
 @dataclass
@@ -80,11 +139,11 @@ class StageRecord:
 
     index: int
     name: str
-    writes: Sequence[str]
+    writes: Sequence[Slot]
     summary: str
 
     def __str__(self) -> str:
-        wrote = ",".join(self.writes) or "-"
+        wrote = ",".join(str(w) for w in self.writes) or "-"
         return f"{self.index:>2}. {self.name:24} -> {wrote:10} {self.summary}"
 
 
@@ -141,7 +200,7 @@ class Chain:
         self,
         registers: Optional[Registers] = None,
         *,
-        result: Optional[str] = None,
+        result: Optional[Slot] = None,
         trace: Optional[List[StageRecord]] = None,
     ) -> Any:
         """Run every step in order.
@@ -164,7 +223,7 @@ class Chain:
                 )
         return regs[result] if result is not None else regs
 
-    def unread(self, available: Iterable[str]) -> List[str]:
+    def unread(self, available: Iterable[Slot]) -> List[Slot]:
         """Names in `available` that no step in the chain ever reads.
 
         The mirror of :meth:`dry_run`. That one catches a step reading a
@@ -175,7 +234,7 @@ class Chain:
         consumed = {name for step in self.steps for name in step.reads}
         return [name for name in available if name not in consumed]
 
-    def dry_run(self, available: Iterable[str] = ()) -> List[str]:
+    def dry_run(self, available: Iterable[Slot] = ()) -> List[str]:
         """Report steps that read a register nothing has written yet.
 
         Catches a mistyped or out-of-order register name without running any
@@ -186,6 +245,9 @@ class Chain:
         for index, step in enumerate(self.steps):
             missing = [name for name in step.reads if name not in known]
             if missing:
-                problems.append(f"step {index} ({step.name}) reads unwritten {missing}")
+                problems.append(
+                    f"step {index} ({step.name}) reads unwritten "
+                    f"{[str(name) for name in missing]}"
+                )
             known.update(step.writes)
         return problems
