@@ -193,14 +193,11 @@ class MiniMaxM3PrefillAdapter(PrefillModelAdapter):
         complete (empty state_dict, ~869GB bf16 source never read — DeepSeek's state_dict={} trick);
         otherwise the bf16 source is read (slow, first-run / cache-populate)."""
         from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
-        from models.demos.minimax_m3.tt.model_config import ModelArgs
-        from models.demos.minimax_m3.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
-        from models.demos.minimax_m3.tt.weight_cache import weight_cache_is_complete
 
         # The first rank injects media embeddings, so its host holds this runner's part of the media embedding
         # store. Start it before the weights load, so a bad store config fails in seconds, not minutes.
         media_embedding_reader = None
-        if params.is_first_rank and int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0)):
+        if params.is_first_rank and params.media_max_refs:
             media_store_config = MediaEmbeddingStoreConfig.from_env()
             if media_store_config is not None:  # imports Mooncake only when the store is on
                 from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
@@ -215,6 +212,27 @@ class MiniMaxM3PrefillAdapter(PrefillModelAdapter):
                     "PREFILL_MEDIA_MAX_REFS > 0 needs the media embedding store (PREFILL_MEDIA_STORE_MASTER) "
                     "or PREFILL_MEDIA_STUB_EMBEDDINGS=1"
                 )
+
+        try:
+            return self._build_runtime(
+                mesh_device=mesh_device,
+                hf_config=hf_config,
+                params=params,
+                media_embedding_reader=media_embedding_reader,
+            )
+        except BaseException:
+            if media_embedding_reader is not None:
+                try:
+                    media_embedding_reader.close()
+                except Exception:
+                    logger.exception("[minimax_m3] closing the media embedding reader after a failed build")
+            raise
+
+    def _build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams, media_embedding_reader):
+        """The rest of build_runtime, once the media reader is open: load the weights and build the runtime."""
+        from models.demos.minimax_m3.tt.model_config import ModelArgs
+        from models.demos.minimax_m3.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
+        from models.demos.minimax_m3.tt.weight_cache import weight_cache_is_complete
 
         # EXPERT_DTYPE selects the MoE routed-expert weight dtype (bf4 default here / bf8). The tilized
         # cache holds both, so either stays on the fast cache path. Same knob name as the M3 generate +

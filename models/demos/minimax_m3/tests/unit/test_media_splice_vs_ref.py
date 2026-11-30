@@ -283,7 +283,9 @@ def test_warm_media_leaves_nothing_to_compile(mesh_device, device_params, shard_
         mesh_device, torch.tensor(tokens[0], dtype=torch.int32)
     )
     runtime._embed_tokens = lambda inp, media_fn: emb.forward(inp, media_fn=media_fn)
-    runtime._media_splice = lambda chunks, refs: TtPrefillRuntime._media_splice(runtime, chunks, refs)
+    runtime._media_splice = lambda chunks, refs, rows_of=None: TtPrefillRuntime._media_splice(
+        runtime, chunks, refs, rows_of
+    )
     TtPrefillRuntime._warm_media(runtime, chunk, 1)
     entries = mesh_device.num_program_cache_entries()
 
@@ -332,13 +334,12 @@ def test_warm_media_reaches_packed_forwards(monkeypatch, shard_vocab_on_sp):
     """compile() warms every table height a packed forward can reach: images can fill all its chunks, not just one."""
     monkeypatch.setattr(tt_prefill_runtime.ttnn, "deallocate", lambda t: None)
     sp, chunk, n_chunks = 2, CHUNK, 2
-    zeros = lambda r: np.zeros((r.num_tokens, HIDDEN), np.uint16)
     heights = []
     runtime = runtime_with(None, sp=sp, chunk_size=chunk, mesh_shape=(sp, 1), shard_vocab_on_sp=shard_vocab_on_sp)
     runtime.make_forward_input = lambda tokens, starts: None
     runtime._embed_tokens = lambda inp, media_fn: media_fn()
-    runtime._media_splice = lambda chunks, refs: heights.append(
-        plan_media_splice(refs, chunks, zeros, sp, chunk // sp, not shard_vocab_on_sp).height
+    runtime._media_splice = lambda chunks, refs, rows_of: heights.append(
+        plan_media_splice(refs, chunks, rows_of, sp, chunk // sp, not shard_vocab_on_sp).height
     )
     runtime._media_splice_buffers = SimpleNamespace(release_tables=lambda: None)
     TtPrefillRuntime._warm_media(runtime, chunk, n_chunks)
@@ -367,6 +368,15 @@ def test_one_batched_fetch_per_forward(shard_vocab_on_sp):
     want = [run.rows for run in plan_media_splice(refs, chunks, u16, sp, chunk // sp, not shard_vocab_on_sp).runs]
     assert store.calls == 1
     assert len(got) == len(want) and all(np.array_equal(g, w) for g, w in zip(got, want))
+
+
+def test_one_batched_fetch_rejects_a_wrong_size_value(expect_error):
+    """A stored value whose row count is not its ref's fails the forward, even when only part of the ref is in it."""
+    key = bytes([1]) * 32
+    runtime = runtime_with(Store({key: torch.randn(30, HIDDEN)}), sp=2, chunk_size=CHUNK, mesh_shape=(2, 1))
+    chunks = [PrefillChunk(0, 0, CHUNK)]
+    with expect_error(ValueError, "stored value has 30 tokens"):
+        TtPrefillRuntime._media_splice(runtime, chunks, [MediaRef(0, CHUNK - 8, CHUNK + 32, key)])
 
 
 def test_failed_fetch_frees_the_input(monkeypatch, expect_error):

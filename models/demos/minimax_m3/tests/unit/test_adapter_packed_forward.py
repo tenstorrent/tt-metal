@@ -57,38 +57,37 @@ def test_build_runtime_forward_width(monkeypatch, chunk_size, forward_chunks):
 
 
 STORE = {"PREFILL_MEDIA_STORE_MASTER": "master:50051"}
-REFS = {"PREFILL_MEDIA_MAX_REFS": "4"}
 STUB = {"PREFILL_MEDIA_STUB_EMBEDDINGS": "1"}
 
 
 @pytest.mark.parametrize(
-    "env,is_first_rank,want",
+    "env,max_refs,is_first_rank,want",
     [
-        ({}, True, None),
-        (STORE, True, None),
-        (STORE | STUB, True, None),
-        (REFS | STORE, True, "mooncake"),
-        (REFS | STORE | STUB, True, "mooncake"),
-        (REFS | STUB, True, StubEmbeddingReader),
-        (REFS | STORE, False, None),
+        ({}, 0, True, None),
+        (STORE, 0, True, None),
+        (STORE | STUB, 0, True, None),
+        (STORE, 4, True, "mooncake"),
+        (STORE | STUB, 4, True, "mooncake"),
+        (STUB, 4, True, StubEmbeddingReader),
+        (STORE, 4, False, None),
     ],
     ids=["text_only", "store_without_refs", "stub_without_refs", "store", "store_over_stub", "stub", "later_rank"],
 )
-def test_build_runtime_media_reader(monkeypatch, env, is_first_rank, want):
+def test_build_runtime_media_reader(monkeypatch, env, max_refs, is_first_rank, want):
     """The first rank opens a media reader only when it takes media refs: the store when configured, else the stub."""
     built = {}
     monkeypatch.setattr(weight_cache, "weight_cache_is_complete", lambda *args, **kwargs: True)
     monkeypatch.setattr(tt_prefill_runtime, "TtPrefillRuntime", lambda **kwargs: built.update(kwargs))
     mooncake = SimpleNamespace(MooncakeEmbeddingReader=SimpleNamespace(open=lambda config: "mooncake"))
     monkeypatch.setitem(sys.modules, "models.common.multimedia_store.mooncake_store", mooncake)
-    for name in (*STORE, *REFS, *STUB):
+    for name in (*STORE, *STUB):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PREFILL_MEDIA_STORE_SEGMENT", "host")
     monkeypatch.setenv("PREFILL_MEDIA_STORE_METADATA", "http://master:8080/metadata")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
-    params = replace(run_params(1024, 1), is_first_rank=is_first_rank)
+    params = replace(run_params(1024, 1), is_first_rank=is_first_rank, media_max_refs=max_refs)
     MiniMaxM3PrefillAdapter().build_runtime(mesh_device=None, hf_config=SimpleNamespace(hidden_size=64), params=params)
 
     reader = built["media_embedding_reader"]
@@ -99,9 +98,46 @@ def test_build_runtime_media_refs_need_a_reader(monkeypatch, expect_error):
     monkeypatch.setattr(weight_cache, "weight_cache_is_complete", lambda *args, **kwargs: True)
     for name in (*STORE, *STUB):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("PREFILL_MEDIA_MAX_REFS", "4")
     with expect_error(ValueError, "PREFILL_MEDIA_STUB_EMBEDDINGS=1"):
-        MiniMaxM3PrefillAdapter().build_runtime(mesh_device=None, hf_config=None, params=run_params(1024, 1))
+        MiniMaxM3PrefillAdapter().build_runtime(
+            mesh_device=None, hf_config=None, params=replace(run_params(1024, 1), media_max_refs=4)
+        )
+
+
+@pytest.mark.parametrize("env", [STORE, STUB], ids=["store", "stub"])
+def test_media_reader_is_closed_when_the_build_fails(monkeypatch, expect_error, env):
+    closed = []
+    store_reader = SimpleNamespace(close=lambda: closed.append("store"))
+    mooncake = SimpleNamespace(MooncakeEmbeddingReader=SimpleNamespace(open=lambda config: store_reader))
+    monkeypatch.setitem(sys.modules, "models.common.multimedia_store.mooncake_store", mooncake)
+    monkeypatch.setattr(StubEmbeddingReader, "close", lambda self: closed.append("stub"))
+    for name in (*STORE, *STUB, "M3_FORCE_LOAD_WEIGHTS", "M3_WEIGHTS_FROM_CACHE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PREFILL_MEDIA_STORE_SEGMENT", "host")
+    monkeypatch.setenv("PREFILL_MEDIA_STORE_METADATA", "http://master:8080/metadata")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    def unreadable_cache(*args, **kwargs):
+        raise RuntimeError("weight cache unreadable")
+
+    monkeypatch.setattr(weight_cache, "weight_cache_is_complete", unreadable_cache)
+    with expect_error(RuntimeError, "weight cache unreadable"):
+        MiniMaxM3PrefillAdapter().build_runtime(
+            mesh_device=None,
+            hf_config=SimpleNamespace(hidden_size=64),
+            params=replace(run_params(1024, 1), media_max_refs=4),
+        )
+    assert closed == ["store" if env is STORE else "stub"]
+
+
+def test_release_trace_closes_the_media_reader():
+    closed = []
+    runtime = tt_prefill_runtime.TtPrefillRuntime.__new__(tt_prefill_runtime.TtPrefillRuntime)
+    runtime.model_built = False
+    runtime.media_embedding_reader = SimpleNamespace(close=lambda: closed.append(True))
+    runtime.release_trace()
+    assert closed == [True]
 
 
 def test_packed_forward_accepted():

@@ -270,6 +270,9 @@ def main():
     stage = int(os.getenv("PROFILE_STAGE", "0"))
     assert stages in (1, 2, 4), f"PROFILE_STAGES must be 1, 2 or 4 (got {stages})"
     assert 0 <= stage < stages, f"PROFILE_STAGE={stage} out of range for {stages} stages"
+    n_media = int(os.getenv("PROFILE_MEDIA", "0"))
+    media_tokens = int(os.getenv("PROFILE_MEDIA_TOKENS", "576"))
+    assert n_media * media_tokens <= chunk, f"PROFILE_MEDIA={n_media} images of {media_tokens} tokens exceed the chunk"
     fabric_config = fabric_config_from_env()
 
     n_chunks, cache, total = plan(chunk, cache_req)
@@ -336,8 +339,6 @@ def main():
 
         runtime._on_layer_complete = on_layer_complete
 
-        n_media = int(os.getenv("PROFILE_MEDIA", "0"))
-        media_tokens = int(os.getenv("PROFILE_MEDIA_TOKENS", "576"))
         if n_media:
             from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
 

@@ -230,8 +230,7 @@ class TtParallelEmbedding(LightweightModule):
         return emb
 
     def _splice(self, emb: ttnn.Tensor, media_fn) -> ttnn.Tensor:
-        """emb with media_fn's image rows (splice_media). Called after the token lookup is enqueued, so the host's
-        fetch and upload overlap it."""
+        """emb with media_fn's image rows (splice_media)."""
         media = media_fn() if media_fn is not None else None
         if media is None:
             return emb

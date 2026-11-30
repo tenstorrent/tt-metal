@@ -34,6 +34,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import torch
 from loguru import logger
 
@@ -104,8 +105,8 @@ class TtPrefillRuntimeConfig:
         return self.mesh_shape[self.tp_axis]
 
 
-def _media_rows_of(reader, hidden: int, media_refs: list):
-    """One fetch_batch for the forward's refs, as a rows_of(ref) callable.
+def _media_rows(reader, hidden: int, media_refs: list) -> dict:
+    """{media key: rows} for the forward's refs, from one fetch_batch, each value checked against every ref naming it.
 
     A value on another host is a view into the reader's buffer that the next fetch overwrites, so every
     value is fetched together and its rows are copied out before the next fetch."""
@@ -117,14 +118,10 @@ def _media_rows_of(reader, hidden: int, media_refs: list):
         if kind != "image":
             raise ValueError(f"media key {key.hex()} holds {kind!r}, not image rows")
         values[key] = media_format.embeddings(buf, hidden)
-
-    def rows_of(ref):
-        rows = values[ref.media_key]
-        if len(rows) != ref.num_tokens:
-            raise ValueError(f"{ref}: stored value has {len(rows)} tokens")
-        return rows
-
-    return rows_of
+    for ref in media_refs:
+        if len(values[ref.media_key]) != ref.num_tokens:
+            raise ValueError(f"{ref}: stored value has {len(values[ref.media_key])} tokens")
+    return values
 
 
 class TtPrefillRuntime:
@@ -287,7 +284,10 @@ class TtPrefillRuntime:
             self.model.release_sub_device_managers()
 
     def release_trace(self) -> None:
-        """The prefill runner's pre-close hook. M3 has no trace; this releases the sub-device managers."""
+        """The prefill runner's pre-close hook. M3 has no trace; this releases the sub-device managers and closes the
+        media embedding reader."""
+        if self.media_embedding_reader is not None:
+            self.media_embedding_reader.close()
         self.release_sub_device_managers()
 
     def make_placeholder_activation(self) -> ttnn.Tensor:
@@ -372,37 +372,40 @@ class TtPrefillRuntime:
         rather than a prefill forward. warm_media_refs climbs table_height's ladder up to the tallest table
         images filling all n_chunks chunks can need, so nothing compiles while serving whatever the image
         count. Each height's tables are released once it is warmed: the program cache keys on shapes, not
-        buffers, so serving allocates only the heights it reaches. StubEmbeddingReader stands in for the
-        store, which need not be reachable at compile time."""
-        from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
-
+        buffers, so serving allocates only the heights it reaches. Shapes are all it needs, so the rows are zeros
+        and the store need not be reachable at compile time."""
         chunks = [PrefillChunk(k, 0, chunk) for k in range(n_chunks)]
-        real_reader = self.media_embedding_reader
-        self.media_embedding_reader = StubEmbeddingReader(self.hf_config.hidden_size)
+        zeros = np.zeros((chunk, self.hf_config.hidden_size), np.uint16)
+        warmed = []
+        by_position = not self.model.embedding.shard_vocab_on_sp
+        inp = self.make_forward_input([[0] * chunk] * n_chunks, [0] * n_chunks)
         try:
-            warmed = []
-            by_position = not self.model.embedding.shard_vocab_on_sp
             for height, refs in warm_media_refs(self.config.sp_factor, chunk, n_chunks, by_position):
-                inp = self.make_forward_input([[0] * chunk] * n_chunks, [0] * n_chunks)
-                x = self._embed_tokens(inp, media_fn=lambda: self._media_splice(chunks, refs))
+                x = self._embed_tokens(
+                    inp,
+                    media_fn=lambda: self._media_splice(chunks, refs, rows_of=lambda ref: zeros[: ref.num_tokens]),
+                )
                 ttnn.deallocate(x)
-                ttnn.deallocate(inp)
                 self._media_splice_buffers.release_tables()
                 warmed.append(height)
-            logger.info(f"TtPrefillRuntime.compile() — media table heights warmed: {warmed}")
         finally:
-            self.media_embedding_reader = real_reader
+            ttnn.deallocate(inp)
+        logger.info(f"TtPrefillRuntime.compile() — media table heights warmed: {warmed}")
 
-    def _media_splice(self, chunks: list, media_refs: list):
-        """The forward's image rows per SP row, refilled into buffers kept per table height."""
+    def _media_splice(self, chunks: list, media_refs: list, rows_of=None):
+        """The forward's image rows per SP row, refilled into buffers kept per table height. rows_of(ref) gives a ref's
+        rows; by default they are read from media_embedding_reader."""
         if not media_refs:
             return None
+        if rows_of is None:
+            values = _media_rows(self.media_embedding_reader, self.hf_config.hidden_size, media_refs)
+            rows_of = lambda ref: values[ref.media_key]
         cfg = self.config
         by_position = not self.model.embedding.shard_vocab_on_sp
         plan = plan_media_splice(
             media_refs,
             chunks,
-            _media_rows_of(self.media_embedding_reader, self.hf_config.hidden_size, media_refs),
+            rows_of,
             cfg.sp_factor,
             cfg.chunk_size // cfg.sp_factor,
             by_position,
@@ -570,8 +573,6 @@ class TtPrefillRuntime:
         # First rank embeds the SP-sharded tokens. On a non-first rank the input is already the upstream
         # hidden state, fed straight in — the first decoder layer frees it, so don't deallocate it here.
         if cfg.is_first_rank:
-            # The embedding calls this after enqueuing the token lookup, so the host's fetch and upload
-            # overlap that work rather than delaying it.
             media_fn = (lambda: self._media_splice(chunks, media_refs)) if media_refs else None
             try:
                 x_embd = self._embed_tokens(input_tensor, media_fn=media_fn)
