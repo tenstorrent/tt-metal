@@ -14,7 +14,12 @@ from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
-from models.demos.common.prefill.prefill_chunk import PrefillChunk, metadata_size_bytes, validate_chunks
+from models.demos.common.prefill.prefill_chunk import (
+    PrefillChunk,
+    forward_metadata_words,
+    metadata_size_bytes,
+    validate_chunks,
+)
 from models.demos.common.prefill.runners.layer_completion_ring_writer import NullLayerCompletionSink
 from models.demos.common.prefill.runners.runner_utils import d2d_activation_width, num_mtp_tokens
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import DFlashDrafterConfig
@@ -135,6 +140,9 @@ class TtPrefillRuntimeConfig:
     overlap_shared_expert_with_dispatch: bool = True
     # KV dedup, must match the cache allocation. None: sparse dedups, dense does not.
     tp_shard_kv: Optional[bool] = None
+    # The MoE (tt/moe_impl.py): None = the model's default ($MOE_IMPL first); "block" / "ttmoe" force one. The runner
+    # opens its mesh with the block's fabric payload (moe_impl.moe_block_fabric_payload_size).
+    moe_impl: Optional[str] = None
 
     @property
     def sp_factor(self) -> int:
@@ -152,8 +160,9 @@ class TtPrefillRuntimeConfig:
     @property
     def cache_num_users(self) -> int:
         """KV-cache slots the model addresses: num_users, plus one scratch slot for a traced packed forward.
-        A capture runs every chunk position, so an empty chunk still runs attention, into slot num_users.
-        The KV caches must be allocated with this many users."""
+        Its warm passes and captures run chunk positions whose metadata is empty, as does the MTP layer in every
+        replay, so an empty position can still run attention, into slot num_users. The KV caches must be allocated
+        with this many users."""
         return kv_cache_slots(self.num_users, forward_chunks=self.forward_chunks, use_trace=self.use_trace)
 
     @property
@@ -210,11 +219,10 @@ class TtPrefillRuntime:
         assert budget is None or (
             budget > 0 and budget % config.chunk_size == 0
         ), f"forward_tokens_budget ({budget}) must be a positive multiple of chunk_size ({config.chunk_size})"
-        if config.forward_chunks > 1:
-            # The packed path runs without MTP or DFlash so far; fail at construction, not on the first forward.
-            assert not (
-                config.mtp_levels or config.dflash_enabled
-            ), "packed forwards (forward_tokens_budget > chunk_size) do not support MTP or DFlash"
+        # The packed path runs without DFlash; fail at construction, not on the first forward.
+        assert (
+            config.forward_chunks == 1 or not config.dflash_enabled
+        ), "packed forwards (forward_tokens_budget > chunk_size) do not support DFlash"
         assert (
             config.max_seq_len % config.chunk_size == 0
         ), f"max_seq_len ({config.max_seq_len}) must be a multiple of chunk_size ({config.chunk_size})"
@@ -256,6 +264,7 @@ class TtPrefillRuntime:
         self._trace_mtp_tokens = None  # MTP: persistent home of the lookahead ids
         self._trace_mtp_chunk_ids = None  # MTP, non-first rank: persistent home of the chunk ids
         self._trace_mtp_geometry = None  # MTP, last rank: per-chunk level geometry the replay reads
+        self._packed_mtp_geometries = None  # the same for a traced packed forward, one per chunk position
         self._send_warmup_activation = None
         self._trace_indices_in = None
         self._trace_indices_out = None
@@ -276,6 +285,11 @@ class TtPrefillRuntime:
         # refreshed from host before every forward and sent num_layers times per non-empty chunk once the
         # forward is done (_send_packed_acks).
         self._packed_ack_records = None
+        # Traced packed forward: {n: controller of the capture for n real chunks} for n < forward_chunks (the capture
+        # for a full forward stays in _controller). Every capture writes the same _trace_output / _trace_indices_out.
+        self._controllers_by_real_count = {}
+        # Programs each packed capture added to the program cache, by real-chunk count; every entry should be 0.
+        self.capture_new_programs = {}
 
         self._build_model(state_dict)
 
@@ -393,6 +407,7 @@ class TtPrefillRuntime:
             mtp_predictor=self.mtp_predictor,
             tp_shard_kv=self.config.tp_shard_kv,
             forward_chunks=self.config.forward_chunks,
+            moe_impl=self.config.moe_impl,
         )
 
     def _can_build_missing_cache(self) -> bool:
@@ -461,6 +476,8 @@ class TtPrefillRuntime:
         experts_per_chip = self.config.model_cfg.NUM_ROUTED_EXPERTS // num_devices
         mtp_cached = mtp_cache_path.is_dir()
         if mtp_cached:
+            from models.demos.deepseek_v3_d_p.tt.mla.indexer import indexer_layer_is_reused, resolve_has_indexer
+
             init_checker(mtp_cache_path)
             mtp_cached = TtMTPPredictor.check_cache_complete(
                 mtp_cache_path,
@@ -468,6 +485,10 @@ class TtPrefillRuntime:
                 cache_name_prefix=MTP_CACHE_PREFIX,
                 experts_per_chip=experts_per_chip,
                 model_cfg=self.config.model_cfg,
+                # Same rule as TtMTPPredictor.kv_only_module: one KV-only level loads only its cache-filling weights.
+                kv_only=k == 1 and self.config.kv_only_last_mtp_level,
+                owns_indexer=resolve_has_indexer(self.hf_config)
+                and not indexer_layer_is_reused(self.hf_config, mtp_cfg.mtp_layer_idx),
             )
             init_checker(eff)
         mtp_state_dict = {"mtp": {}, "layer": {}}
@@ -523,9 +544,14 @@ class TtPrefillRuntime:
             first_layer_idx=self.config.first_layer_idx,
             is_chunked=True,
             max_seq_len=self.config.max_seq_len,
-            slot_num=self.config.num_users,
+            # The trunk's slots: a traced packed forward also runs the MTP layer of an empty chunk position, in the
+            # scratch slot.
+            slot_num=self.config.cache_num_users,
             is_balanced=False,
             layer_num=self.config.num_layers + k,
+            # A packed forward runs the MTP block packed too: attention per chunk, one MoE over every chunk's rows.
+            forward_chunks=self.config.forward_chunks,
+            moe_impl=self.config.moe_impl,  # (the trunk's MoE: a packed forward's padding is one kind for both)
         )
 
     def _build_dflash_drafter(self) -> None:
@@ -694,6 +720,78 @@ class TtPrefillRuntime:
         ttnn.deallocate(mtp_ids)
         return union, input_tensor, None
 
+    def _mtp_packed_unions(self, chunk_ids: ttnn.Tensor, mtp_ids: ttnn.Tensor) -> list:
+        """One union per chunk position of a packed forward. ``chunk_ids`` holds every chunk's ids back to back per
+        chip and ``mtp_ids`` every chunk's num_mtp_tokens lookahead block, in chunk order (the H2D row's split, and
+        the D2D id segments). Chunk k's union comes from its own ids and lookahead block alone, so no window reaches
+        into another user's chunk."""
+        cfg = self.config
+        n, rows, n_mtp = cfg.forward_chunks, cfg.chunk_size // cfg.sp_factor, self._num_mtp_tokens()
+        ids_shape, mtp_shape = list(chunk_ids.shape), list(mtp_ids.shape)
+        assert ids_shape[-1] == n * rows and mtp_shape[-1] == n * n_mtp, (
+            f"packed MTP ids are {ids_shape[-1]} ids + {mtp_shape[-1]} lookahead ids per chip, expected "
+            f"{n} x ({rows} + {n_mtp}); the sending rank and this one disagree on PREFILL_MTP_LEVELS or the "
+            "forward's chunk count"
+        )
+        unions = []
+        for k in range(n):
+            ids_k = ttnn.slice(chunk_ids, [0] * (len(ids_shape) - 1) + [k * rows], ids_shape[:-1] + [(k + 1) * rows])
+            mtp_k = ttnn.slice(mtp_ids, [0] * (len(mtp_shape) - 1) + [k * n_mtp], mtp_shape[:-1] + [(k + 1) * n_mtp])
+            unions.append(MTPUnionEmbedding.from_ids(ids_k, mtp_k, self.model.mtp_embed_ids, num_levels=cfg.mtp_levels))
+            ttnn.deallocate(ids_k)
+            ttnn.deallocate(mtp_k)
+        return unions
+
+    def _mtp_prepare_packed_input(
+        self,
+        input_tensor: ttnn.Tensor,
+        mtp_tokens: Optional[ttnn.Tensor],
+        mtp_id_segments: tuple = (),
+        owned: bool = True,
+    ) -> tuple:
+        """:meth:`_mtp_prepare_input` for a packed forward: ``(unions or None, model input, id segments to forward or
+        None)``, one union per chunk position (:meth:`_mtp_packed_unions`). The first rank's model input is the
+        unions' trunks back to back; the ids go downstream unchanged. Whatever is not forwarded is freed here unless
+        ``owned`` is False."""
+        cfg = self.config
+        if cfg.is_first_rank:
+            assert mtp_tokens is not None, "the device MTP path needs every chunk's lookahead block with the forward"
+            unions = self._mtp_packed_unions(input_tensor, mtp_tokens)
+            model_input = ttnn.concat([u.trunk for u in unions], dim=2)
+            if not cfg.is_last_rank:
+                for u in unions:
+                    u.deallocate()
+                return None, model_input, [input_tensor, mtp_tokens]
+            if owned:
+                ttnn.deallocate(input_tensor)
+                ttnn.deallocate(mtp_tokens)
+            return unions, model_input, None
+        assert mtp_tokens is None, "only the first rank receives H2D MTP ids"
+        assert len(mtp_id_segments) == 2, (
+            f"expected the (chunk ids, lookahead ids) D2D segments with the activation, got "
+            f"{len(mtp_id_segments)}; the sending rank and this one disagree on PREFILL_MTP_LEVELS"
+        )
+        if not cfg.is_last_rank:
+            return None, input_tensor, list(mtp_id_segments)
+        chunk_ids, mtp_ids = mtp_id_segments
+        unions = self._mtp_packed_unions(chunk_ids, mtp_ids)
+        if owned:
+            ttnn.deallocate(chunk_ids)
+            ttnn.deallocate(mtp_ids)
+        return unions, input_tensor, None
+
+    def _mtp_zero_packed_ids(self) -> Tuple[ttnn.Tensor, ttnn.Tensor]:
+        """Zero ``(chunk ids, lookahead ids)`` for a packed forward, with the D2D id segments' specs."""
+        cfg = self.config
+
+        def zeros(row_len: int) -> ttnn.Tensor:
+            return _upload_ids(
+                torch.zeros(cfg.sp_factor, 1, row_len, dtype=torch.int32), self.mesh_device, cfg.mesh_shape, cfg.sp_axis
+            )
+
+        n = cfg.forward_chunks
+        return zeros(n * cfg.chunk_size // cfg.sp_factor), zeros(n * self._num_mtp_tokens())
+
     def make_placeholder_activation(self, dflash_packed: bool = True) -> ttnn.Tensor:
         """Allocate a zero activation matching what the D2D socket delivers, per chip.
 
@@ -838,6 +936,17 @@ class TtPrefillRuntime:
             return self.make_forward_input([[0] * chunk] * n, [c.actual_start for c in chunks])
         return self.make_placeholder_activation()
 
+    def make_forward_mtp_tokens(self, blocks: list) -> ttnn.Tensor:
+        """Build one packed forward's MTP lookahead input for `prefill_forward`: per SP chip, every chunk's
+        num_mtp_tokens block in chunk order (the layout the H2D producer emits after the chunks' ids). ``blocks``
+        holds one ``[sp, num_mtp_tokens]`` id block per chunk (MTP_PAD_TOKEN_ID past the prompt). First rank only."""
+        cfg = self.config
+        assert cfg.is_first_rank, "only the first rank builds an MTP token input"
+        assert len(blocks) == cfg.forward_chunks, f"{len(blocks)} MTP blocks for a forward of {cfg.forward_chunks}"
+        n = self._num_mtp_tokens()
+        rows = torch.cat([torch.as_tensor(b, dtype=torch.int64).reshape(cfg.sp_factor, 1, n) for b in blocks], dim=-1)
+        return _upload_ids(rows.to(torch.int32), self.mesh_device, cfg.mesh_shape, cfg.sp_axis)
+
     def make_mtp_tokens_input(self, token_ids: list[int]) -> ttnn.Tensor:
         """Build the MTP lookahead companion to :meth:`make_chunk_input`, out of the SAME
         `chunk_size + num_mtp_tokens` list. First rank only.
@@ -946,11 +1055,21 @@ class TtPrefillRuntime:
         self._layer_completion_sink = NullLayerCompletionSink()
         try:
             for chunks in plan:
+                mtp = {}
+                if cfg.mtp_levels:
+                    # Zero lookahead ids, and every level generating: the generation programs compile too.
+                    blocks = [torch.zeros(cfg.sp_factor, self._num_mtp_tokens(), dtype=torch.int64)] * n
+                    mtp = dict(
+                        mtp_tokens=self.make_forward_mtp_tokens(blocks) if cfg.is_first_rank else None,
+                        mtp_id_segments=() if cfg.is_first_rank else self._mtp_zero_packed_ids(),
+                        provided_levels=[0] * n,
+                    )
                 out = self.prefill_forward(
                     self._packed_warm_input(chunks),
                     kv_caches,
                     chunks,
                     indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
+                    **mtp,
                 )
                 if out is not None:
                     ttnn.deallocate(out)
@@ -1027,18 +1146,61 @@ class TtPrefillRuntime:
             if warm is not None and warm is not self._send_warmup_activation:
                 ttnn.deallocate(warm)
             ttnn.synchronize_device(self.mesh_device)
+        t0 = time.perf_counter()
+        programs_before = self.mesh_device.num_program_cache_entries()
+        region_before = controller.trace_bytes()  # (the whole trace region in use, not one controller's captures)
         controller.begin_capture()
         out = self._forward_traced(kv_caches)
         controller.end_capture()
         ttnn.synchronize_device(self.mesh_device)
+        full_bytes = controller.trace_bytes() - region_before
+        self.capture_new_programs = {n: self.mesh_device.num_program_cache_entries() - programs_before}
         get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
         self._trace_output = out if not self.config.is_last_rank else None
         self._trace_indices_out = getattr(self.model, "last_indexer_indices", None)
         self._trace_captured = True
         logger.info(
             f"[trace] captured {self.config.num_layers}-layer packed forward ({n} chunks) = "
-            f"{controller.num_segments} segments, {controller.trace_bytes() / (1024 * 1024):.2f} MB"
+            f"{controller.num_segments} segments, {full_bytes / 2**20:.2f} MB, "
+            f"{self.capture_new_programs[n]} new programs, {time.perf_counter() - t0:.1f} s"
         )
+        # One more capture per real-chunk count below F, in which the empty tail skips its attention half. Each was
+        # warmed in compile() (_prepare_trace_packed), so no program compiles here; prefill_forward replays the one
+        # that matches the forward, or the full capture for a count that has none.
+        counts = self._real_counts_with_empty_tail()
+        for real in counts:
+            region = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.TRACE)
+            free = region.total_bytes_free_per_bank * region.num_banks
+            if free < full_bytes:  # each of these captures is smaller than the full one
+                logger.warning(
+                    f"[trace] {free / 2**20:.1f} MB of the trace region left, less than the full capture's "
+                    f"{full_bytes / 2**20:.1f} MB: forwards with {real} to {n - 1} real chunks replay the full "
+                    "capture (raise PREFILL_TRACE_REGION_SIZE)"
+                )
+                break
+            t0 = time.perf_counter()
+            programs_before = self.mesh_device.num_program_cache_entries()
+            partial = SubDeviceTraceController(self.mesh_device)
+            self.model.set_trace_controller(partial)
+            partial.begin_capture()
+            self._forward_traced_with_empty_tail(kv_caches, real, capture=True)
+            partial.end_capture()
+            ttnn.synchronize_device(self.mesh_device)
+            self.capture_new_programs[real] = self.mesh_device.num_program_cache_entries() - programs_before
+            get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
+            self._controllers_by_real_count[real] = partial
+            logger.info(
+                f"[trace] captured packed forward with {real} of {n} chunks real = {partial.num_segments} segments, "
+                f"trace region now {partial.trace_bytes() / 2**20:.2f} MB, "
+                f"{self.capture_new_programs[real]} new programs, {time.perf_counter() - t0:.1f} s"
+            )
+        if counts:
+            self.model.set_trace_controller(controller)
+        if self._controllers_by_real_count:
+            logger.info(
+                f"[trace] {len(self._controllers_by_real_count) + 1} packed captures; trace region in use "
+                f"{controller.trace_bytes() / 2**20:.2f} MB"
+            )
 
     def _meta1_dev(self, val: int) -> ttnn.Tensor:
         """One persistent 1-element uint32 replicated-DRAM metadata scalar (captured address)."""
@@ -1172,14 +1334,58 @@ class TtPrefillRuntime:
             return activation, md
         return [activation, *(ttnn.zeros_like(b) for b in self._mtp_id_buffers())], md
 
-    def _forward_traced_packed(self, kv_caches: MlaKvCaches):
+    def _real_counts_with_empty_tail(self) -> list:
+        """Real-chunk counts 1..F-1 that get a capture of their own besides the full one, for a traced packed forward
+        of a model whose packed forward can skip empty positions (packed_trace_skips_empty_positions). Any other
+        model (e.g. Kimi-K3's) has one capture, in which empty positions run in the scratch slot."""
+        cfg = self.config
+        if not (cfg.use_trace and cfg.forward_chunks > 1):
+            return []
+        if not getattr(self.model, "packed_trace_skips_empty_positions", False):
+            return []
+        return list(range(1, cfg.forward_chunks))
+
+    def _forward_traced_with_empty_tail(self, kv_caches: MlaKvCaches, real: int, capture: bool) -> None:
+        """The traced packed forward for ``real`` real chunks (the empty tail skips its attention half), with its
+        outputs copied into the full capture's persistent buffers, so the traced D2D send (captured once on those
+        buffers) serves every capture. ``capture`` False is the warm pass: the copies then go to throwaway clones,
+        which compiles the same copy programs."""
+        out = self._forward_traced_packed(kv_caches, active_chunks=real)
+        idx = getattr(self.model, "last_indexer_indices", None)
+        for src, dst in ((out, self._trace_output), (idx, self._trace_indices_out)):
+            if src is None or (capture and dst is None):
+                continue
+            if src is dst:
+                continue
+            target = dst if capture else ttnn.clone(src)
+            ttnn.copy(src, target)
+            ttnn.deallocate(src)
+            if not capture:
+                ttnn.deallocate(target)
+        if idx is not None:
+            self.model.last_indexer_indices = self._trace_indices_out if capture else None
+
+    def _forward_traced_packed(self, kv_caches: MlaKvCaches, active_chunks: Optional[int] = None):
         """The captured/warmed packed forward: every chunk position reads its (slot, start, end) from its own
         persistent ChunkMetadata, and the MoE its padding config from a persistent tensor. On a pipeline rank
         the input is the persistent activation (the D2D drain fills it) and a rank starting on a GLM-5.3
         "shared" layer seeds from the persistent packed indices; a non-last rank returns its output
-        activation. Every chunk's KV pad window is zeroed in place (acks go out after the replay)."""
-        return self.model.forward_packed(
-            self._trace_input,
+        activation. Every chunk's KV pad window is zeroed in place (acks go out after the replay).
+
+        MTP: each chunk's union is rebuilt from the persistent ids per replay; the ids themselves travel as separate
+        D2D segments (see :meth:`_mtp_id_buffers`)."""
+        cfg = self.config
+        model_input, unions = self._trace_input, None
+        if cfg.mtp_levels:
+            first = cfg.is_first_rank
+            unions, model_input, _ = self._mtp_prepare_packed_input(
+                self._trace_input,
+                self._trace_mtp_tokens if first else None,
+                () if first else (self._trace_mtp_chunk_ids, self._trace_mtp_tokens),
+                owned=False,
+            )
+        out = self.model.forward_packed(
+            model_input,
             kv_caches.kvpe,
             None,
             index_kv_cache=kv_caches.index,
@@ -1187,7 +1393,25 @@ class TtPrefillRuntime:
             padding_config=self._packed_padding,
             seed_indexer_indices=self._trace_indices_in,
             zero_pad=True,
+            **({} if active_chunks is None else dict(active_chunks=active_chunks)),
+            # Only MTP models' forward_packed takes the MTP kwargs (Kimi-K3's doesn't).
+            **(
+                dict(
+                    mtp_unions=unions if self.mtp_predictor is not None else None,
+                    mtp_geometries=self._packed_mtp_geometries if self.mtp_predictor is not None else None,
+                    input_is_embedded=cfg.is_first_rank,
+                )
+                if cfg.mtp_levels
+                else {}
+            ),
         )
+        if not cfg.mtp_levels:
+            return out
+        if model_input is not self._trace_input:
+            ttnn.deallocate(model_input)
+        for union in unions or ():
+            union.deallocate()
+        return None if cfg.is_last_rank else out
 
     def _ack_record_words(self, chunk) -> torch.Tensor:
         return torch.tensor([chunk.slot_id, chunk.actual_start, chunk.actual_end], dtype=torch.int32).reshape(
@@ -1260,6 +1484,18 @@ class TtPrefillRuntime:
         cfg = self.config
         chunk_local = cfg.chunk_size // cfg.sp_factor
         padding = self._packed_padding
+        if not isinstance(padding, PackedPadding):  # (the MoE block's: the forward's metadata words, MoEBlockPacking)
+            # (the warm pass stages only empty chunks, which have no words: every row real, as PackedPadding starts)
+            real = chunks if any(not c.is_empty for c in chunks) else [PrefillChunk(0, 0, cfg.chunk_size)] * len(chunks)
+            words = forward_metadata_words(real, cfg.forward_chunks)
+            host = ttnn.from_torch(
+                torch.tensor([w & 0xFFFFFFFF for w in words], dtype=torch.int64).reshape(1, 1, 1, -1),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            )
+            ttnn.copy_host_to_device_tensor(host, padding.forward_metadata)
+            return
         self._write_sp_sharded(
             self._packed_padding_rows(packed_real_rows(chunks, cfg.sp_factor, chunk_local)),
             ttnn.uint32,
@@ -1278,17 +1514,38 @@ class TtPrefillRuntime:
         chunks: list,
         metadata_msg: Optional[ttnn.Tensor] = None,
         indexer_indices: Optional[ttnn.Tensor] = None,
-    ) -> None:
+        mtp_tokens: Optional[ttnn.Tensor] = None,
+        provided_levels=None,
+        mtp_id_segments: tuple = (),
+    ) -> Optional[str]:
         """Copy one packed forward's input, per-chunk metadata and MoE padding config into the captured
-        buffers. An empty chunk runs as a full chunk in the scratch slot; the padding config masks its rows.
+        buffers. An empty position's metadata names a full chunk in the scratch slot, which only a pass running
+        that position uses (the warm passes and captures, the MTP layer); the padding config masks its rows.
 
-        The input is skipped when the caller fills the persistent buffer itself (claim_persistent_input).
-        ``metadata_msg`` (the forward's socket record) is kept at a fixed address for the D2D send that
-        forwards it (trace_metadata_msg), and ``indexer_indices`` (packed) land in the persistent seed."""
+        The input is skipped when the caller fills the persistent buffer itself (claim_persistent_input), and
+        likewise the first rank's MTP lookahead blocks (claim_persistent_overhang) and a downstream rank's MTP id
+        segments (claim_persistent_extras). ``metadata_msg`` (the forward's
+        socket record) is kept at a fixed address for the D2D send that forwards it (trace_metadata_msg), and
+        ``indexer_indices`` (packed) land in the persistent seed.
+
+        MTP, last rank: writes each position's level geometry and returns the replay variant ("generate" if any
+        chunk generates a level, else "provided"; None without MTP)."""
         cfg = self.config
         if not (self._input_is_caller_filled and _same_buffer(input_tensor, self._trace_input)):
             ttnn.copy(input_tensor, self._trace_input)
             ttnn.deallocate(input_tensor)
+        if cfg.mtp_levels and cfg.is_first_rank:
+            if not (self._mtp_is_caller_filled and _same_buffer(mtp_tokens, self._trace_mtp_tokens)):
+                assert mtp_tokens is not None, "MTP is on but no lookahead blocks arrived with this forward"
+                ttnn.copy(mtp_tokens, self._trace_mtp_tokens)
+                ttnn.deallocate(mtp_tokens)
+        elif cfg.mtp_levels:
+            assert len(mtp_id_segments) == 2, "MTP is on but the id segments did not arrive with this forward"
+            # The drain fills claimed segments (claim_persistent_extras) in place: the persistent buffers themselves.
+            for src, dst in zip(mtp_id_segments, (self._trace_mtp_chunk_ids, self._trace_mtp_tokens)):
+                if not (self._extras_are_caller_filled and _same_buffer(src, dst)):
+                    ttnn.copy(src, dst)
+                    ttnn.deallocate(src)
         if metadata_msg is not None and metadata_msg is not self._trace_metadata_msg:
             ttnn.copy(metadata_msg, self._trace_metadata_msg)
         # A claimed top-k (claim_persistent_extras) is the persistent seed itself, which the drain filled.
@@ -1308,31 +1565,24 @@ class TtPrefillRuntime:
                 sp_axis=cfg.sp_axis,
             )
         self._write_packed_padding(chunks)
+        if self._packed_mtp_geometries is None:
+            return None
+        k = cfg.mtp_levels
+        levels = [0] * len(chunks) if provided_levels is None else [int(p) for p in provided_levels]
+        assert len(levels) == len(chunks), f"{len(levels)} provided-levels counts for {len(chunks)} chunks"
+        levels = [k if c.is_empty else p for c, p in zip(chunks, levels)]
+        generate = any(p < k for p in levels)
+        for geometry, c, p in zip(self._packed_mtp_geometries, chunks, levels):
+            start, end = (0, cfg.chunk_size) if c.is_empty else (c.actual_start, c.actual_end)
+            geometry.write(start, end, p, full=generate)
+        return "generate" if generate else "provided"
 
-    def _prepare_trace_packed(self, kv_caches: MlaKvCaches) -> None:
-        """Packed counterpart of _prepare_trace: persistent token input, one ChunkMetadata per chunk position,
-        the persistent MoE padding config and the controller; then a warm pass with every position in the
-        scratch slot. capture_trace() records the capture later."""
+    def _packed_padding_tensors(self, rows_per_chip: int) -> PackedPadding:
+        """TtMoe's persistent PackedPadding. Every row real until the first _stage_packed; the first MoE layer of the
+        warm pass builds the mask's device tensor (real_rows) from row_mask; _write_packed_padding refreshes both in
+        place from then on."""
         cfg = self.config
-        chunk, n = cfg.chunk_size, cfg.forward_chunks
-        rope_setup = getattr(self.model, "rope_setup", None)
-        assert (
-            rope_setup is None or rope_setup.make_llama4_scale_buffer(chunk) is None
-        ), "a traced packed forward has no per-chunk llama4 query scale yet"
-        empty = PrefillChunk(slot_id=0, actual_start=0, actual_end=0)
-        self._trace_input = self._packed_warm_input([empty] * n)
-        self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
-        self._input_is_caller_filled = False
-        # The forward's socket record (PrefillBatchMetadata), kept for the traced D2D send to forward.
-        self._trace_metadata_msg = self._meta_words_dev((0,) * (metadata_size_bytes(n) // 4))
-        self._ensure_packed_ack_records()
-        self._packed_metadata = [
-            ChunkMetadata(self._meta1_dev(cfg.num_users), self._meta1_dev(0), self._meta1_dev(chunk)) for _ in range(n)
-        ]
-        rows_per_chip = n * chunk // cfg.sp_factor
-        # Every row real until the first _stage_packed. The first MoE layer of the warm pass builds the mask's device
-        # tensor (real_rows) from row_mask; _write_packed_padding refreshes both in place from then on.
-        self._packed_padding = PackedPadding(
+        return PackedPadding(
             config=ttnn.from_torch(
                 self._packed_padding_rows((rows_per_chip,) * cfg.sp_factor),
                 device=self.mesh_device,
@@ -1345,19 +1595,83 @@ class TtPrefillRuntime:
             ),
             row_mask=((1,) * rows_per_chip,) * cfg.sp_factor,
         )
+
+    def _prepare_trace_packed(self, kv_caches: MlaKvCaches) -> None:
+        """Packed counterpart of _prepare_trace: persistent token input, one ChunkMetadata per chunk position,
+        the persistent MoE padding config and the controller; then a warm pass with every position in the
+        scratch slot, and one per real-chunk count with its own capture. capture_trace() records the captures later.
+
+        MTP: the first rank's persistent lookahead blocks, a downstream rank's persistent id segments, and on the
+        last rank one MTPTraceGeometry per chunk position."""
+        cfg = self.config
+        chunk, n = cfg.chunk_size, cfg.forward_chunks
+        rope_setup = getattr(self.model, "rope_setup", None)
+        assert (
+            rope_setup is None or rope_setup.make_llama4_scale_buffer(chunk) is None
+        ), "a traced packed forward has no per-chunk llama4 query scale yet"
+        empty = PrefillChunk(slot_id=0, actual_start=0, actual_end=0)
+        self._trace_input = self._packed_warm_input([empty] * n)
+        self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
+        self._input_is_caller_filled = False
+        self._mtp_is_caller_filled = False
+        warm_blocks = [torch.zeros(cfg.sp_factor, self._num_mtp_tokens(), dtype=torch.int64)] * n
+        mtp_first = bool(cfg.mtp_levels) and cfg.is_first_rank
+        if mtp_first:
+            self._trace_mtp_tokens = self.make_forward_mtp_tokens(warm_blocks)
+        elif cfg.mtp_levels:
+            self._trace_mtp_chunk_ids, self._trace_mtp_tokens = self._mtp_zero_packed_ids()
+        if self.mtp_predictor is not None:
+            self._packed_mtp_geometries = [
+                MTPTraceGeometry(
+                    self.mesh_device,
+                    sp_factor=cfg.sp_factor,
+                    chunk_size=chunk,
+                    mesh_shape=cfg.mesh_shape,
+                    sp_axis=cfg.sp_axis,
+                    num_mtp_tokens=self._num_mtp_tokens(),
+                    num_levels=cfg.mtp_levels,
+                )
+                for _ in range(n)
+            ]
+        # The forward's socket record (PrefillBatchMetadata), kept for the traced D2D send to forward. A downstream
+        # MTP rank's record also carries one provided-levels word per chunk, which it forwards.
+        level_words = n if cfg.mtp_levels and not cfg.is_first_rank else 0
+        words = (0,) * (metadata_size_bytes(n) // 4 + level_words)
+        self._trace_metadata_msg = self._meta_words_dev(words)
+        self._ensure_packed_ack_records()
+        self._packed_metadata = [
+            ChunkMetadata(self._meta1_dev(cfg.num_users), self._meta1_dev(0), self._meta1_dev(chunk)) for _ in range(n)
+        ]
+        rows_per_chip = n * chunk // cfg.sp_factor
+        if getattr(self.model, "moe_is_block", False):
+            # The MoE block reads the forward's metadata words itself (MoEBlockPacking): a persistent record of its own
+            # (not the socket record a pipeline rank forwards), which _write_packed_padding fills for every replay.
+            from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking
+
+            moe_words = self._meta_words_dev((0,) * (metadata_size_bytes(n) // 4))
+            self._packed_padding = MoEBlockPacking(forward_metadata=moe_words)
+        else:
+            self._packed_padding = self._packed_padding_tensors(rows_per_chip)
         controller = SubDeviceTraceController(self.mesh_device)
         self.model.set_trace_controller(controller)
         self._controller = controller
         # Warm the staging copies too: a program compiled after the capture can land on trace memory.
-        warm_md = self._meta_words_dev((0,) * (metadata_size_bytes(n) // 4))
+        warm_md = self._meta_words_dev(words)
         self._stage_packed(
             self._packed_warm_input([empty] * n),
             [empty] * n,
             metadata_msg=warm_md,
             indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
+            mtp_tokens=self.make_forward_mtp_tokens(warm_blocks) if mtp_first else None,
+            mtp_id_segments=self._mtp_zero_packed_ids() if cfg.mtp_levels and not mtp_first else (),
         )
         ttnn.deallocate(warm_md)
         self._write_packed_ack_records([empty] * n)
+        # Warm the forward of every real-chunk count with its own capture too (a capture cannot absorb a program-cache
+        # miss, and a program compiled after a capture can land on trace memory). Before the full warm pass, so
+        # compile() ends with that pass's output and packed top-k, which the runner's send warm-up reads.
+        for real in self._real_counts_with_empty_tail():
+            self._forward_traced_with_empty_tail(kv_caches, real, capture=False)
         # Keep a non-last rank's output: send_warmup_inputs needs its spec.
         self._send_warmup_activation = self._forward_traced(kv_caches)
         ttnn.synchronize_device(self.mesh_device)
@@ -1571,10 +1885,13 @@ class TtPrefillRuntime:
         *,
         metadata_msg: Optional[ttnn.Tensor] = None,
         indexer_indices: Optional[ttnn.Tensor] = None,
+        mtp_tokens: Optional[ttnn.Tensor] = None,
+        provided_levels=None,
+        mtp_id_segments: tuple = (),
     ) -> Optional[ttnn.Tensor]:
         """Prefill ONE packed forward of ``forward_chunks`` ``chunks`` (PrefillChunk) into the engine-owned
         ``kv_caches``. Each layer runs attention once per non-empty chunk against its slot_id at its
-        actual_start, then ffn_norm + MoE once over every chunk's rows (the model's forward_packed).
+        actual_start, then ffn_norm + MoE once over every chunk's rows (TtPrefillTransformer.forward_packed).
 
         Chunk rules are MiniMax-M3's (validate_chunks): a slot's chunks are one run of consecutive chunks,
         only the run's last may be partial, empties only at the tail.
@@ -1606,6 +1923,14 @@ class TtPrefillRuntime:
                 persistent trace_metadata_msg the D2D send forwards. Eager: unused.
             indexer_indices: the upstream rank's packed GLM-5.3 indices, exactly when receives_indexer_indices.
                 Deallocated here.
+            mtp_tokens: with MTP, the first rank's lookahead ids, one num_mtp_tokens block per chunk
+                (make_forward_mtp_tokens or the H2D row's tail). Deallocated here.
+            provided_levels: with MTP, per chunk, how many leading levels have their lookahead token
+                (chunk_provided_levels). None means 0 for every chunk.
+            mtp_id_segments: with MTP, a non-first rank's ``(chunk ids, lookahead ids)`` for every chunk, received as
+                D2D segments with the activation. A non-last rank returns ``[activation, *id segments]``.
+
+        MTP runs on the last rank, packed like a trunk layer; each chunk's D2H acks cover its MTP layers too.
         """
         cfg = self.config
         assert self.model_built, "build the model before prefill_forward()"
@@ -1628,11 +1953,25 @@ class TtPrefillRuntime:
             if self._trace_d2h_service is not None:
                 # Refresh the records ahead of the replay so the copies are not queued behind it.
                 self._write_packed_ack_records(chunks)
-            self._stage_packed(input_tensor, chunks, metadata_msg=metadata_msg, indexer_indices=indexer_indices)
-            self._controller.replay()
+            if not cfg.mtp_levels:
+                assert mtp_tokens is None, "mtp_tokens passed but this runtime runs no MTP"
+            mtp_variant = self._stage_packed(
+                input_tensor,
+                chunks,
+                metadata_msg=metadata_msg,
+                indexer_indices=indexer_indices,
+                mtp_tokens=mtp_tokens if cfg.is_first_rank else None,
+                provided_levels=provided_levels,
+                mtp_id_segments=mtp_id_segments,
+            )
+            # The capture for this forward's real-chunk count (validate_chunks: empties only at the tail).
+            n_real = sum(not c.is_empty for c in chunks)
+            self._controllers_by_real_count.get(n_real, self._controller).replay(variant=mtp_variant)
             if self._trace_d2h_service is not None:
                 self._send_packed_ack_records(self._trace_d2h_service, chunks)
-            return None if cfg.is_last_rank else self._trace_output
+            if cfg.is_last_rank:
+                return None
+            return self.trace_send_segments if cfg.mtp_levels else self._trace_output
         sink = self._layer_completion_sink
         assert (
             d2h_service is None or sink is None
@@ -1646,9 +1985,20 @@ class TtPrefillRuntime:
                 )
             )
         )
+        model_input, mtp_unions, mtp_ids_fwd, levels = input_tensor, None, None, 0
+        if cfg.mtp_levels:
+            mtp_unions, model_input, mtp_ids_fwd = self._mtp_prepare_packed_input(
+                input_tensor, mtp_tokens, mtp_id_segments
+            )
+            levels = [0] * cfg.forward_chunks if provided_levels is None else [int(p) for p in provided_levels]
+            assert (
+                len(levels) == cfg.forward_chunks
+            ), f"{len(levels)} provided-levels counts for {cfg.forward_chunks} chunks"
+        else:
+            assert mtp_tokens is None, "mtp_tokens passed but this runtime runs no MTP"
         # d2h_service here only zeroes each chunk's pad window; the acks follow the forward (_send_packed_acks).
         out = self.model.forward(
-            input_tensor,
+            model_input,
             kv_caches.kvpe,
             actual_isl=cfg.chunk_size,
             chunks=chunks,
@@ -1656,13 +2006,22 @@ class TtPrefillRuntime:
             on_layer_complete=on_layer_complete,
             d2h_service=d2h_service,
             **self._seed_kwargs(indexer_indices),
+            mtp_unions=mtp_unions if self.mtp_predictor is not None else None,
+            provided_levels=levels,
+            # With MTP the first rank's input is the unions' trunks, already embedded.
+            input_is_embedded=bool(cfg.mtp_levels) and cfg.is_first_rank,
         )
-        ttnn.deallocate(input_tensor)
+        ttnn.deallocate(model_input)
+        if mtp_unions is not None:
+            for union in mtp_unions:
+                union.deallocate()
         if indexer_indices is not None and indexer_indices is not getattr(self.model, "last_indexer_indices", None):
             ttnn.deallocate(indexer_indices)
         if d2h_service is not None:
             self._send_packed_acks(d2h_service, chunks)
-        return None if cfg.is_last_rank else out
+        if cfg.is_last_rank:
+            return None
+        return [out, *mtp_ids_fwd] if mtp_ids_fwd is not None else out
 
     def prefill_chunk(
         self,
@@ -1967,12 +2326,18 @@ class TtPrefillRuntime:
         TtPrefillTransformer.release_sub_device_managers() itself; the runner had no equivalent, so a
         traced runner run always segfaulted at shutdown (after a fully successful chunk loop).
         """
+        for partial in self._controllers_by_real_count.values():
+            partial.release()
+        self._controllers_by_real_count = {}
         if self._controller is not None:
             self._controller.release()
             self._trace_captured = False
         if self._trace_mtp_geometry is not None:
             self._trace_mtp_geometry.deallocate()
             self._trace_mtp_geometry = None
+        for geometry in self._packed_mtp_geometries or ():
+            geometry.deallocate()
+        self._packed_mtp_geometries = None
         # Drop the overlap sub-device managers too: they are what the trace buffers hang off, and
         # leaving them registered at close has been observed to segfault teardown on its own.
         release = getattr(self.model, "release_sub_device_managers", None)
@@ -2403,7 +2768,12 @@ class TtPrefillRuntime:
         layer at a time here, with the chunk's fields bound per prefill_chunk() call. Under trace the captured
         callback reads the published `_trace_*` fields instead."""
         assert self.compiled or self.config.use_trace, "Call compile() before set_layer_completion_sink()"
-        if self.config.use_trace and self.config.forward_chunks > 1:
+        if (
+            self.config.use_trace
+            and self.config.forward_chunks > 1
+            # A non-leader host of a multi-host stage reports nothing (its leader's D2H acks cover the stage).
+            and not isinstance(sink, NullLayerCompletionSink)
+        ):
             # A replay of a packed forward could only report after it finished, all layers at once, behind a
             # device sync per forward. Traced packed forwards report through D2H layer acks instead.
             raise NotImplementedError(

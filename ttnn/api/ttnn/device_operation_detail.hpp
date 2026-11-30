@@ -5,14 +5,16 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include <tt-metalium/workload/specification/tensor_parameter.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/small_vector.hpp>
 #include <ttnn/distributed/distributed_configs.hpp>
 
@@ -76,6 +78,27 @@ std::vector<tt::tt_metal::distributed::MeshCoordinate> extract_tensor_coordinate
     tt::tt_metal::distributed::MeshDevice* mesh_device);
 
 /**
+ * The mesh ranges a launch creates programs on: the whole mesh when every tensor has uniform storage, else the
+ * coordinates of the tensors. On a mesh that several hosts share, only the coordinates this process owns.
+ * Output placement keeps using the global coordinates of extract_tensor_coordinates_impl.
+ */
+tt::tt_metal::distributed::MeshCoordinateRangeSet launch_ranges_impl(
+    const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    bool uniform_storage);
+
+/**
+ * Which of `tensors` are backed by the same MeshTensor: for each tensor, the position of the first
+ * tensor holding the same MeshTensor (its own position if none precedes it). Returns an empty
+ * vector when no two tensors share a MeshTensor, so the common case allocates nothing.
+ *
+ * MeshTensor identity is what the spec-factory adapters bind tensors by, so two calls with equal
+ * signatures can share a cache entry's recorded tensor bindings (see compute_mesh_workload_cache_key).
+ */
+std::vector<std::uint32_t> compute_tensor_alias_signature(
+    const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors);
+
+/**
  * Fail if `tensor` is per-core allocated. Called by launch() for every tensor in tensor_args when
  * the operation does not satisfy SupportsPerCoreAllocation.
  *
@@ -112,11 +135,13 @@ struct CmdListProgramBindings {
 };
 
 // Adds `workload` to the CommandListBuilder recording on the calling thread instead of enqueueing it, recording as
-// TTNN command-list parameters the active binds that match `programs`.
+// TTNN command-list parameters the active binds that match `programs`. `op_owned_resources` are what the
+// workload's factory allocated for itself (tensors, GlobalSemaphores); lists built from the recording keep them alive.
 void record_to_command_list(
     std::string_view operation_name,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     tt::tt_metal::distributed::MeshWorkload& workload,
-    std::span<const CmdListProgramBindings> programs = {});
+    std::span<const CmdListProgramBindings> programs = {},
+    std::span<const std::shared_ptr<const void>> op_owned_resources = {});
 
 }  // namespace ttnn::device_operation::detail
