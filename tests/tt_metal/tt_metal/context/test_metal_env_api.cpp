@@ -569,7 +569,8 @@ TEST_F(MetalEnvSeatLocks, TurnsDramCoresOffWhenSeatLocksFail) {
             } else {
                 unsetenv(lock_dir_var);
             }
-            std::filesystem::remove(file);
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
         }
     } restore{std::filesystem::temp_directory_path() / ("seat_lock_dir_parent_" + std::to_string(::getpid()))};
     if (const char* value = std::getenv(lock_dir_var)) {

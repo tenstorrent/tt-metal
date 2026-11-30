@@ -176,7 +176,7 @@ std::optional<std::string> hold_dram_core_seats(
                      .noc0_y = static_cast<uint32_t>(core.y)});
             } catch (const std::exception& e) {
                 held.clear();
-                return fmt::format("taking their DRISC seat locks failed ({})", error_message(e));
+                return fmt::format("taking the DRAM cores' DRISC seat locks failed ({})", error_message(e));
             }
             if (!lock.has_value()) {
                 held.clear();
@@ -258,8 +258,8 @@ void MetalEnvImpl::initialize_base_objects() {
         if (auto reason = hold_dram_core_seats(*this->cluster_, this->dram_core_seat_locks_)) {
             TT_FATAL(
                 !dram_cores_override.has_value(),
-                "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1, but {}, so metal cannot reset them. Unset the "
-                "variable to run with the DRAM programmable cores off.",
+                "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1, but {}, so metal cannot safely turn its DRAM "
+                "programmable cores on. Unset the variable to run with them off.",
                 *reason);
             log_warning(tt::LogMetal, "Disabling Blackhole DRAM programmable cores for this process: {}", *reason);
             enable_dram_cores = false;
@@ -277,6 +277,10 @@ void MetalEnvImpl::initialize_base_objects() {
         this->rtoptions_->get_eth_ptp_trace(),
         // just take the descriptor of the first device
         this->cluster_->get_quasar_ip_variant());
+    if (!this->hal_->has_programmable_core_type(HalProgrammableCoreType::DRAM) && dram_cores_off_reason_.empty()) {
+        dram_cores_off_reason_ =
+            platform_arch == tt::ARCH::BLACKHOLE ? "the simulator does not support them" : "only Blackhole has them";
+    }
     if (platform_arch == tt::ARCH::QUASAR) {
         log_info(tt::LogMetal, "Quasar IP variant: {}", this->cluster_->get_quasar_ip_variant());
     }
