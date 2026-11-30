@@ -22,6 +22,7 @@
 
 #include "tensor/tensor_spec.hpp"
 #include "tensor/flatbuffer/tensor_file_layout.hpp"
+#include "tensor/flatbuffer/tensor_file_staging.hpp"
 #include "tensor/flatbuffer/tensor_flatbuffer.hpp"
 #include "ttnn/distributed/host_ccl.hpp"
 #include "ttnn/tensor/topology_check.hpp"
@@ -83,6 +84,12 @@ Tensor load_tensor_flatbuffer(const std::string& file_name, tt::tt_metal::distri
     TT_FATAL(fstat(fd, &file_stat) == 0, "Failed to get file stats for \"{}\"", file_name);
     size_t file_size = file_stat.st_size;
     TT_FATAL(file_size >= sizeof(uint64_t), "Tensor file \"{}\" is too small to be valid", file_name);
+
+    if (device != nullptr) {
+        if (auto tensor = load_tensor_file_staged(fd, file_size, file_name, device)) {
+            return std::move(*tensor);
+        }
+    }
 
     // Mmap the file to read tensor data lazily.
     std::shared_ptr<void> mapping = map_tensor_file(fd, file_size, file_name);
