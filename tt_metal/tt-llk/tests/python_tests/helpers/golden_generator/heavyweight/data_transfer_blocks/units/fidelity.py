@@ -12,6 +12,7 @@ sits beside :mod:`.fpu`. See `README.md`, "units/fidelity.py in full".
 """
 
 import warnings
+from enum import Enum
 from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
@@ -31,14 +32,31 @@ FIDELITY_PHASES = {
     MathFidelity.HiFi4: 4,
 }
 
+
+class MantissaHalf(Enum):
+    """Which slice of an operand's mantissa a fidelity phase multiplies."""
+
+    HIGH = "hi"
+    LOW = "lo"
+
+
+class MemoSlot(Enum):
+    """What a :class:`PhaseMemo` keeps for one operand pair."""
+
+    SPLIT = "split"
+    DEAD_LANES = "dead"
+
+
 #: Which half of each operand a phase multiplies, in the order the FPU runs
 #: them. Biggest term first, so stopping early drops the terms contributing
 #: least rather than something important.
 PHASE_OPERAND_HALVES = (
-    ("hi", "hi"),  # A-high x B-high, the biggest term, and all LoFi runs
-    ("lo", "hi"),  # A-low  x B-high
-    ("hi", "lo"),  # A-high x B-low
-    ("lo", "lo"),  # A-low  x B-low, the smallest, only HiFi4 pays for it
+    # A-high x B-high, the biggest term, and all LoFi runs
+    (MantissaHalf.HIGH, MantissaHalf.HIGH),
+    (MantissaHalf.LOW, MantissaHalf.HIGH),  # A-low  x B-high
+    (MantissaHalf.HIGH, MantissaHalf.LOW),  # A-high x B-low
+    # A-low x B-low, the smallest, only HiFi4 pays for it
+    (MantissaHalf.LOW, MantissaHalf.LOW),
 )
 
 
@@ -94,8 +112,8 @@ def operand_halves(
     a_hi, a_lo = split_mantissa(srcA, a_bits)
     b_hi, b_lo = split_mantissa(srcB, b_bits)
     return (
-        a_hi if a_half == "hi" else a_lo,
-        b_hi if b_half == "hi" else b_lo,
+        a_hi if a_half is MantissaHalf.HIGH else a_lo,
+        b_hi if b_half is MantissaHalf.HIGH else b_lo,
     )
 
 
@@ -140,8 +158,9 @@ class OperandSplit:
         self, srcA: torch.Tensor, srcB: torch.Tensor, split: Tuple[int, int]
     ) -> None:
         a_bits, b_bits = split
-        self._a = dict(zip(("hi", "lo"), split_mantissa(srcA, a_bits)))
-        self._b = dict(zip(("hi", "lo"), split_mantissa(srcB, b_bits)))
+        halves = (MantissaHalf.HIGH, MantissaHalf.LOW)
+        self._a = dict(zip(halves, split_mantissa(srcA, a_bits)))
+        self._b = dict(zip(halves, split_mantissa(srcB, b_bits)))
         self._srcA = srcA.float()
         self._srcB = srcB.float()
         self._bad_a = ~torch.isfinite(self._srcA)

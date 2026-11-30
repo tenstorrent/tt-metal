@@ -27,6 +27,7 @@ from ..storage import (
     truncate_mantissa,
 )
 from .fidelity import (
+    MemoSlot,
     OperandSplit,
     PhaseMemo,
     fidelity_phases,
@@ -158,7 +159,7 @@ class Fpu:
         them once per multiply and not once per phase.
         """
         slots = memo.slots(srcA, srcB) if memo is not None else {}
-        split = slots.get("split")
+        split = slots.get(MemoSlot.SPLIT)
         if split is None:
             reach = srcA
             if self.multiplier_srcA_bits is not None:
@@ -166,7 +167,9 @@ class Fpu:
                 # reach are missing from both halves and no fidelity recovers
                 # them.
                 reach = truncate_mantissa(srcA, self.multiplier_srcA_bits)
-            split = slots["split"] = OperandSplit(reach, srcB, self.mantissa_split)
+            split = slots[MemoSlot.SPLIT] = OperandSplit(
+                reach, srcB, self.mantissa_split
+            )
         return split.halves(phase)
 
     def flush_pre_carry(
@@ -190,10 +193,10 @@ class Fpu:
             return product
         # Which lanes flush depends on the operands, not on the phase.
         slots = memo.slots(srcA, srcB) if memo is not None else {}
-        dead = slots.get(("dead", min_exponent))
+        dead = slots.get((MemoSlot.DEAD_LANES, min_exponent))
         if dead is None:
             dead = pre_carry_dead_lanes(srcA, srcB, min_exponent)
-            slots[("dead", min_exponent)] = dead
+            slots[(MemoSlot.DEAD_LANES, min_exponent)] = dead
         return torch.where(dead, torch.zeros_like(product), product)
 
     def partial_product(
