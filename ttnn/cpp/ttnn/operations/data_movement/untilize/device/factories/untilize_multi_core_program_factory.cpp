@@ -39,6 +39,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     UntilizeTensorReturnValue& output) {
     const auto& a = tensor_args.input;
     const auto& fp32_dest_acc_en = operation_attributes.fp32_dest_acc_en;
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
 
     const DFBSpecName SRC0{"src0"};
     const DFBSpecName OUT{"out"};
@@ -92,6 +93,9 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     uint32_t num_tiles_per_row = tensor_width / tile_width;
     uint32_t num_tiles_per_col = tensor_height / tile_height;
 
+    // With sub_core_grids the rows are split over those cores instead of the grid from (0, 0). The
+    // arg loop below hands each full core the next run of rows and the cliff core the tail, so it
+    // works in any core order.
     auto grid_size = device->compute_with_storage_grid_size();
     auto
         [num_compute_cores,
@@ -99,14 +103,18 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
          full_compute_core_range,
          cliff_compute_core_range,
          num_rows_per_full_core,
-         num_rows_per_cliff_core] = ttnn::split_blocks_for_tilize(grid_size, num_tiles_per_col);
+         num_rows_per_cliff_core] =
+            sub_core_grids.has_value() ? ttnn::split_blocks_for_tilize(*sub_core_grids, num_tiles_per_col)
+                                       : ttnn::split_blocks_for_tilize(grid_size, num_tiles_per_col);
 
-    // Under runtime rows the program gets the full grid and each core derives its row range on device
-    // from the common row count, instead of host-computed per-core ranges. Interleaved input and output only.
+    // Under runtime rows the program gets every core of the grid (or of sub_core_grids) and each core
+    // derives its row range on device from the common row count, instead of host-computed per-core
+    // ranges. Interleaved input and output only.
     const bool runtime_rows = operation_attributes.runtime_rows && !input_is_sharded && !output.is_sharded();
     if (runtime_rows) {
-        num_compute_cores = grid_size.x * grid_size.y;
-        compute_core_range = CoreRangeSet(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
+        compute_core_range =
+            sub_core_grids.value_or(CoreRangeSet(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1})));
+        num_compute_cores = compute_core_range.num_cores();
         full_compute_core_range = compute_core_range;
         cliff_compute_core_range = CoreRangeSet();
     }

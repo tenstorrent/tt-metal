@@ -110,6 +110,7 @@ void UntilizeDeviceOperation::validate_on_program_cache_miss(
 
     // Special conditions for sub_core_grids special case
     if (operation_attributes.sub_core_grids.has_value()) {
+        TT_FATAL(!operation_attributes.sub_core_grids->empty(), "sub_core_grids must name at least one core");
         TT_FATAL(
             input_memory_layout == TensorMemoryLayout::INTERLEAVED,
             "Input memory layout must be interleaved when sub_core_grid argument provided");
@@ -119,19 +120,6 @@ void UntilizeDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             operation_attributes.use_multicore,
             "sub_core_grid implementation only supported when use_multicore flag argument is set to true");
-        // The sub_core_grid factory parallelizes over columns, and its writer derives its tile count
-        // from the tensor-wide stick count -- so it only agrees with the reader's per-core tile count
-        // when the tensor is one tile row tall. Taller tensors deadlock in the writer's wait_front
-        // rather than failing, so reject them here. `get_pf_type` holds the same restriction for the
-        // non-sub-core column-parallel factory this one derives from.
-        // The restriction protects a kernel that never runs for an empty input - there is no work
-        // to parallelize and no program is built - so a height of 0 is allowed through. It can only
-        // be 0 when the volume is 0, so this does not loosen anything for a non-empty tensor.
-        TT_FATAL(
-            tensor_height == 0 || tensor_height == input_tensor_a.tensor_spec().tile().get_tile_shape()[0],
-            "sub_core_grid untilize only supports tensors one tile row tall, got height {} with tile height {}",
-            tensor_height,
-            input_tensor_a.tensor_spec().tile().get_tile_shape()[0]);
     }
 
     // If input is sharded, then the shard shape must be in multiples of tiles
@@ -337,6 +325,7 @@ UntilizeDeviceOperation::program_factory_t UntilizeDeviceOperation::select_progr
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input_tensor_a = tensor_args.input;
     const auto& output_tensor = operation_attributes.output_mem_config;
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
 
     bool input_is_sharded = input_tensor_a.is_sharded();
     bool output_is_sharded = output_tensor.is_sharded();
@@ -347,15 +336,32 @@ UntilizeDeviceOperation::program_factory_t UntilizeDeviceOperation::select_progr
     TensorMemoryLayout input_memory_layout = input_tensor_a.memory_config().memory_layout();
     TensorMemoryLayout output_memory_layout = output_tensor.memory_layout();
 
+    uint32_t tensor_width = input_tensor_a.padded_shape()[-1];
+    // tensor_width is 0 for a zero-width input; the height is 0 there in any case.
+    uint32_t tensor_height = tensor_width == 0 ? 0 : input_tensor_a.physical_volume() / tensor_width;
+
+    const auto& tile_shape = input_tensor_a.tensor_spec().tile().get_tile_shape();
+    uint32_t tile_height = tile_shape[0];
+    uint32_t tile_width = tile_shape[1];
+
+    uint32_t num_tiles_per_row = tensor_width / tile_width;
+    uint32_t num_tiles_per_col = tensor_height / tile_height;
+
     if (!operation_attributes.use_multicore) {
         // Single core implementation
         return UntilizeSingleCoreProgramFactory{};
     }
-    if (operation_attributes.sub_core_grids.has_value()) {
-        // If sub_core_grids parameter is provided, use custom sub_core_grid implementation instead
-        // of the standard multicore implementation or the block multicore implementation.
-        // Note that this implementation does not support sharding, which is enforced in validate().
+    if (sub_core_grids.has_value() && num_tiles_per_col <= 1) {
+        // The sub-core-grid factory splits one tile row across cores by columns. Its writer counts
+        // tiles from the whole tensor's stick count, so a taller tensor would hang it. Taller
+        // tensors take the factories below, which also split over sub_core_grids. validate()
+        // rejects sharded input or output here.
         return UntilizeMultiCoreSubCoreGridsProgramFactory{};
+    }
+    if (sub_core_grids.has_value() && sub_core_grids->num_cores() == 1) {
+        // On one core the block split plans a block per tile and runs past the core list. The
+        // single-core factory runs on that core and splits a row too long for L1 into blocks.
+        return UntilizeSingleCoreProgramFactory{};
     }
     if (!operation_attributes.enough_space_height && !input_is_sharded && !output_is_sharded) {
         // Optimized special case implementation, only supported when neither input or output is sharded
@@ -382,20 +388,9 @@ UntilizeDeviceOperation::program_factory_t UntilizeDeviceOperation::select_progr
         }
     }
 
-    uint32_t tensor_width = input_tensor_a.padded_shape()[-1];
-    // tensor_width is 0 for a zero-width input; the height is 0 there in any case.
-    uint32_t tensor_height = tensor_width == 0 ? 0 : input_tensor_a.physical_volume() / tensor_width;
-
-    const auto& tile_shape = input_tensor_a.tensor_spec().tile().get_tile_shape();
-    uint32_t tile_height = tile_shape[0];
-    uint32_t tile_width = tile_shape[1];
-
-    uint32_t num_tiles_per_row = tensor_width / tile_width;
-    uint32_t num_tiles_per_col = tensor_height / tile_height;
-
     auto grid_size = input_tensor_a.device()->compute_with_storage_grid_size();
 
-    size_t grid_area = grid_size.x * grid_size.y;
+    size_t grid_area = sub_core_grids.has_value() ? sub_core_grids->num_cores() : grid_size.x * grid_size.y;
     auto [num_compute_cores, nblocks_per_core] = compute_ncores(grid_area, num_tiles_per_col);
 
     constexpr uint32_t threshold_row_block = 32;

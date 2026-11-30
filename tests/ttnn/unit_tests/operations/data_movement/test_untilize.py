@@ -3077,8 +3077,8 @@ def test_pc_untilize_codegen(device, tensor_shape):
 # (writer_unary_stick_layout_split_rows_interleaved_parallel_columns) with the
 # parallelize-column factory. That kernel consumes (num_sticks / TILE_HEIGHT) *
 # num_tiles_per_core tiles via wait_front, but reader/compute only push
-# num_tiles_per_core tiles per core. ntiles_per_column > 1 violates this
-# producer/consumer contract, so validate_on_program_cache_miss must reject it.
+# num_tiles_per_core tiles per core, so it would hang on ntiles_per_column > 1.
+# Taller tensors take the row-split factory instead, over the same cores.
 @pytest.mark.parametrize(
     "input_shape, num_cores",
     [
@@ -3086,8 +3086,8 @@ def test_pc_untilize_codegen(device, tensor_shape):
         ([1, 1, 96, 512], 8),  # ntiles_per_column=3
     ],
 )
-def test_untilize_sub_core_grids_multi_tile_height_rejected(device, input_shape, num_cores, expect_error):
-    """Tall tensors (ntiles_per_column > 1) with sub_core_grids must be rejected, not hung."""
+def test_untilize_sub_core_grids_multi_tile_height(device, input_shape, num_cores):
+    """Tall tensors (ntiles_per_column > 1) with sub_core_grids split their rows over those cores."""
     torch.manual_seed(0)
     input_torch = torch.randn(input_shape, dtype=torch.bfloat16)
     input_ttnn = ttnn.from_torch(
@@ -3097,8 +3097,8 @@ def test_untilize_sub_core_grids_multi_tile_height_rejected(device, input_shape,
         memory_config=ttnn.L1_MEMORY_CONFIG,
     )
     sub_core_grids = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))})
-    with expect_error(RuntimeError, "sub_core_grid untilize only supports"):
-        ttnn.untilize(input_ttnn, use_multicore=True, sub_core_grids=sub_core_grids)
+    output = ttnn.untilize(input_ttnn, use_multicore=True, sub_core_grids=sub_core_grids)
+    assert_equal(input_torch, ttnn.to_torch(output))
 
 
 def test_untilize_sub_core_grids_single_tile_height(device):

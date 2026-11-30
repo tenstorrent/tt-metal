@@ -46,7 +46,10 @@ ttnn::device_operation::ProgramArtifacts UntilizeSingleCoreProgramFactory::creat
     constexpr const char* COMPUTE_SRC =
         "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp";
 
-    const CoreCoord node{0, 0};
+    // With sub_core_grids, the first of those cores.
+    const CoreCoord node = operation_attributes.sub_core_grids.has_value()
+                               ? corerange_to_cores(*operation_attributes.sub_core_grids, 1).at(0)
+                               : CoreCoord{0, 0};
 
     tt::DataFormat input_data_format = cb_dataformat_for(a.dtype());
     uint32_t input_single_tile_size = tt::tile_size(input_data_format);
