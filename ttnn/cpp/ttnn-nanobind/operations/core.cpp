@@ -40,6 +40,7 @@ void py_module_types(nb::module_& mod) {
         - LEVEL_3: Throttle to 50% of max performance
         - LEVEL_4: Throttle to 40% of max performance
         - LEVEL_5: Throttle to 33% of max performance
+        - LEVEL_6: Throttle to 25% of max performance (Blackhole only)
 
         Used to prevent di/dt (power supply current) issues on large core counts.
     )doc");

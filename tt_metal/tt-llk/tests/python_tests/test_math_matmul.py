@@ -5,6 +5,8 @@ from itertools import chain, product
 
 import pytest
 import torch
+from helpers.chip_architecture import ChipArchitecture
+from helpers.device import get_chip_architecture
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
     TILE_DIM,
@@ -66,6 +68,10 @@ MATMUL_FORMATS = input_output_formats(
 )
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
 STOCHASTIC_ROUNDING_MODES = [StochasticRounding.No]
+THROTTLE_LEVELS = [1, 2, 3, 4, 5]
+if get_chip_architecture() == ChipArchitecture.BLACKHOLE:
+    THROTTLE_LEVELS.append(6)
+
 MATMUL_COMBINATIONS = sweep_matmul(
     MATMUL_FORMATS,
     DEST_ACC_MODES,
@@ -170,7 +176,7 @@ ALL_TEST_PARAMS = list(
         (
             (fidelity, combinations, throttle)
             for fidelity, combinations, throttle in product(
-                ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS, [1, 2, 3, 4, 5]
+                ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS, THROTTLE_LEVELS
             )
         ),
         # Tiny tiles at throttle 0: the full sweep, unchanged.
