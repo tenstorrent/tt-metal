@@ -1,89 +1,57 @@
 # t1039: LCM sampler (order msg 1829, obligation o302, due 2026-11-30 10:00 PST)
 
-Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`.
+Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`. Result folder
+`/home/smarton/fasth3/private/lcm-sampler/` (LCM.txt holds the tables), raw data `/home/smarton/fasth3/data/t1039/`.
 
-## Done
-- Step 1, comfy-check: **yes**. `/home/smarton/fasth3/private/lcm-sampler/LCM.txt` (cites at ComfyUI 77a66bf3), host test
-  `test_lcm_step_matches_comfy_sample_lcm` (bit-equal to a typed-out `sample_lcm`).
+## State at 03:10 PST 11-30
+- Step 1, comfy-check: **yes** (LCM.txt, cites at ComfyUI 77a66bf3; host test `test_lcm_step_matches_comfy_sample_lcm`).
 - Rule written first: `tt-project/t1039/RULES.txt` (commit 3b6f34716e6; never rewrite it).
-- Code commit 1: `8c6b0079adf1` "LCM sampler behind MINIMAX_H3_SAMPLER, Euler by default" (table `policy.SAMPLER_LCM_DEFAULT`
-  empty). Host suite `harness/checks/h3-host-tests.sh`: 269 passed, 1 skipped. New tests fail on the base (4 failed) and
-  pass on the head (8 passed). Committed with `SKIP=check-models-do-not-import-tests` (hook fails on
-  `models/tt_dit/tools/diffvae_bench.py:756`, a line already on origin/ltx-rt).
-- Job scripts: commit 516369a3650 (`tt-project/t1039/`: drive_t1039.py, run1039.sh, chain1039.sh, blx04-submit.sh,
-  wait1039.sh, post1039.py, cases.json).
+- **v1t-8f: keeps Euler (not better: floor25).** 12 pairs: Euler 0.490, LCM 0.441, LCM lower in 7 of 12, S 0.088; per
+  case Euler/LCM 0.274/0.193, 1.223/1.110, 0.098/0.175, 0.363/0.287. Logo (boxes checked on stills): Euler
+  0.96/0.88/0.88, LCM 0.74/0.76/0.83, L 0.046: better. Render 16.44 s against 17.41 s. `verdict_v1t-8f.txt`.
+  Result note sent 03:04 PST.
+- **v1t-6f: keeps Euler (not better: floor25).** Seed 42, cases 1-4 Euler/LCM: 0.316/0.255, 0.562/0.605, 0.084/0.144,
+  0.333/0.284; LCM lower in 2 of 4 (the one-seed rule needs 4). Render 13.04 s against 13.64 s. Note sent 03:08 PST.
+  Its logo crop and `verdict_v1t-6f.txt` are still to come (the table chain, or `page1039`).
+- mystic-8f, mystic-6f: pending. `chain1039` label `mystic`: blx04 job 599 submitted 03:08 PST (24 clips: 8 and 6
+  forwards seed 42 both arms, then Euler seeds 43-44 at 8 forwards for Mystic's own S and L; resumes over 600 s jobs).
+- Nothing landed. A miss is a proposal with playable pairs (`index.html`, made by `judge1039.py page`), never a landing.
 
-## Running (all detached from run folder `tt-project/state/runs/3771`; logs and rc files there)
-- `chain1039` (02:21 PST; rc `chain1039.rc`). Labels in order: `v1t` (32 clips: 8 forwards seeds 42-44 x cases 1-4 x
-  Euler/LCM, then 6 forwards seed 42), `mystic` (24 clips: 8 and 6 forwards seed 42 both arms, then Euler seeds 43-44 at
-  8 forwards for Mystic's own S and L), `v1tsol` (LCM with the tree's Sol default, 16 clips), `mysticsol` (LCM with
-  serving's Sol settings, 6 forwards, 4 clips). First job: blx04 job 590. Each job 600 s, preemptable, resumes from
-  the clips on disk. Chain files: `tt-project/t1039/chain1039.{state,log,results,labels,done}`. Raw output:
-  `/home/smarton/fasth3/data/t1039/out/8c6b0079adf1-<label>/`. After each job: `post1039.py numbers` (clips to
-  `/home/smarton/fasth3/private/lcm-sampler/`, floor.jsonl, times.json) and a `result:` note.
-- `early1039` (02:45 PST): `early1039.sh 8c6b0079adf1 v1t` runs the same `post1039.py numbers` every 15 s while the
-  v1t jobs run, so the table does not wait for a job's end. Ends with the label.
-- `table1039` (02:39 PST; rc `table1039.rc`): `table1039.sh` waits for each cell's pairs, then runs `judge1039.py`
-  (stills, logo, rule), sends the `result:` note with the table, then VBench (`fasth3-score --list`), audio, the
-  background tool, `rule` again and `page`. Order: v1t 8f, v1t 6f, mystic 8f, mystic 6f, then the Sol rows. Files:
-  `tt-project/t1039/table1039.{results,log,done}`; verdicts `lcm-sampler/verdict_<model>-<fw>f.{json,txt}`.
-- `refcheck1039` (02:41 PST): floor.py and cropboil.py on the chat agent's served-Euler clips
-  (`/home/smarton/chat-run/ref/turbo8e-ex<case>-t2v-10s_<seed>.mp4`, read only) ->
-  `/home/smarton/fasth3/data/t1039/post/ref/{floor.jsonl,crop.txt,probe.txt}`, sheet
-  `lcm-sampler/logo/crop_ref_served-euler_ex1.jpg`. Order 1837: set beside our Euler arm; a gap over 10% is named.
-- Probes: `bash tt-project/worktrees/t1039/tt-project/t1039/wait1039.sh v1t` (v1t jobs ended; `all` = whole chain);
-  `grep -q '^v1t 8f table' tt-project/worktrees/t1039/tt-project/t1039/table1039.results`.
+## Code on the branch (not on ltx-rt)
+- `8c6b0079adf1` LCM sampler behind `MINIMAX_H3_SAMPLER=euler|lcm`, Euler by default (`policy.SAMPLER_LCM_DEFAULT` empty).
+- `fd5c6682578` the lean review's two fixes: the noise seed wraps at 2**64; LCM with step endpoints (HyperFlow) raises.
+  Host suite on it: 269 passed, 1 skipped. No test of its own for these lines yet.
+- Commit 2 as a patch, unused after the miss: `tt-project/t1039/commit2-v1t-8f-default.patch`.
+- Prepared landing head L2 `2c43806c270c` (branch ref `...-land`, never pushed) is OUT OF DATE: it lacks the fixes and
+  holds the v1t 8-forward default that missed. Lean review of it: fail (`runs/3771/ponytail.json`). Its default-path run
+  (job 594): 8 forwards logged `sampler: lcm`, floor25 0.233 = the measured LCM clip; 6 forwards ran Euler, 0.316.
 
-## Landing head, prepared (02:47 PST; nothing lands before the rule and its guards pass)
-- Commit 2 as a patch: `tt-project/t1039/commit2-v1t-8f-default.patch` (policy table entry + test; host suite with it:
-  270 passed, 1 skipped).
-- Landing commits built without a branch switch (temp index + commit-tree), on origin/ltx-rt 14ba7cfd9dda:
-  L1 `4b01cbc52501` (= commit 1) and L2 `2c43806c270c` (commit 2); branch ref
-  `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and--land` points at L2. 192 added, 14 deleted lines (under 400).
-  Tree copy `/home/smarton/fasth3/data/t1039/tree-2c43806c270c` (reflink of the first copy + the two changed files;
-  `git diff` against L2 empty).
-- `chain1039d` (02:47 PST; rc `chain1039d.rc`): `chain1039.sh 2c43806c270c v1tdefault chain1039d`: the default-path
-  device run on L2 (8 forwards must log `sampler: lcm` and match `v1t-lcm-8f_ex1_s42`; 6 forwards must run Euler).
-  Submitted ahead of the table so a pass can land at once; a miss just leaves the clip unused.
-- HAZARD: `git switch` to the land branch in this worktree removes the tracked `tt-project/t1039/` scripts while the
-  chains and broker jobs call them by path. Do `git switch <land>; ttp push --detach; git switch <mine>` as ONE
-  command, only while a job of mine is mid-run (not near its end) and the table chain sits in a long stage or a wait.
-- If origin/ltx-rt moved: rebuild L1/L2 on the new tip the same way (see the commands in the run's transcript:
-  `git read-tree <tip>` into a temp `GIT_INDEX_FILE`, `git diff --binary C1^ C1 | git apply --cached`, write-tree,
-  commit-tree; then the patch), a new tree copy and a new `v1tdefault` run.
+## Running (detached from run folder `tt-project/state/runs/3771`)
+- `chain1039` (rc `chain1039.rc`): label `mystic` now; then it stops at `v1tsol` because `tt-project/t1039/skip-v1tsol`
+  and `skip-mysticsol` switch the Sol labels off (moot without a dense landing; remove the file and relaunch the chain
+  for the label if a dense cell passes). Files `tt-project/t1039/chain1039.{state,log,results,labels,done}`.
+- `table1039` (rc `table1039.rc`): per cell stills, logo, rule, a `result:` note, then VBench (`fasth3-score --list`),
+  audio, the background tool, rule again, page. Order v1t 8, v1t 6, mystic 8, mystic 6, then the Sol cells (not
+  judged: no clips). Files `tt-project/t1039/table1039.{results,log,done}`.
+- `page1039` (03:08 PST): stills and logo for v1t 6, then `judge1039.py page` (index.html) ahead of the table chain.
+- Probe for the whole thing: `ttp detach --check tt-project/state/runs/3771/table1039.rc`.
 
-## Cross-check: the chat agent's served-Euler clips through the same tools (refcheck1039, 02:41 PST)
-- floor25 of `/home/smarton/chat-run/ref/turbo8e-ex<case>-t2v-10s_<seed>.mp4`: case 1 0.320/0.271/0.221, case 2
-  1.281/1.335/1.209, case 3 0.100/0.112/0.098, case 4 0.371/0.377/0.391; mean of 12 = 0.507. Their own
-  `ref/floor-e.jsonl` holds 11 of the 12 rows (mean 0.544): the "0.54" is over 11 clips; per-clip values equal ours.
-- Logo crop (box 920 430 240 190): served Euler seed 42 flicker 0.94 (their 0.94), seeds 43/44 0.73/0.91; Chili 0.38.
-  The fixed box holds the whole door logo only in seed 42: the box content moves with the composition.
-- Their clips: h264 Constrained Baseline 1344x768 yuv420p 24 fps 243 frames, 7.8-10.4 Mb/s.
-
-## Mine at each wake (the chains cannot do these)
-- Logo box: look at `lcm-sampler/logo/stills_<model>-<fw>f_ex1.jpg`; write `lcm-sampler/logo/boxes.json`
-  (`{"<stem>": [x, y, w, h]}`: the fixed box `[920, 430, 240, 190]` when it holds the door logo, a moved same-size
-  box, or `"none"`), then `judge1039.py logo <model> <fw>` and `judge1039.py rule <model> <fw>` (through
-  `harness/bin/fasth3-cpu <python_env python>`). Until then the B line says BOX NOT YET CHECKED.
-- C1 look at `lcm-sampler/look/*.jpg` (AI on stills: say so). LCM.txt line 2 and the per-cell lines. `page`.
-
-## Next (in order)
-1. When the `v1t` label ends: apply RULES.txt to the 12 pairs at 8 forwards (rule A from floor.jsonl; rule B with
-   `/home/smarton/chat-run/cropboil.py OUT.jpg 920 430 240 190 name=clip...` on case 1, seeds 42-44, both arms; check
-   the box sits on the logo on a still of each clip). VBench through `harness/bin/fasth3-score --list` (C2), audio
-   numbers (C3, t863's rule), background tool on LCM against Euler (C4), a look at stills (C1). Send
-   `ttp note "result: ..."` with the 8-forward table the minute it exists; write LCM.txt line 2, index.html.
-2. If "better on both": commit 2 = `SAMPLER_LCM_DEFAULT = {EROS_MAX_V1_TURBO: {("text", 8): ("dense",)}}` in policy.py
-   plus a test of the real entry. Then one device run of the default path on that head: new tree copy
-   `/home/smarton/fasth3/data/t1039/tree-<sha12>` (git archive, `generated/` reflinked, `COMMIT`), chain with label
-   `v1tdefault` and its own name (`chain1039.sh <sha12> v1tdefault chain1039d`): the 8-forward clip must log
-   `sampler: lcm` and match `v1t-lcm-8f_ex1_s42` (same noise sha, floor25 within 5%, frame PSNR given); the 6-forward
-   clip must run Euler. Then host suite, `ttp checks --target origin/ltx-rt`, the lean lane (opus subagent) on the
-   exact head, a `-land` branch from origin/ltx-rt with the two code commits cherry-picked, `ttp push --detach`,
-   `ttp note "landed: ..."`, the note to sulphur.
-3. Further cells, each its own commit and push when its rows pass: v1t 6 forwards (dense), Mystic 0.25 at 8 and at 6
-   (dense), then `"sol"` for a cell whose LCM+Sol rows hold against LCM dense (floor25 and the background tool).
-   In serving v1t text jobs at 8 and 6 forwards run Sol by default up to 10 s, so the `v1tsol` rows decide whether
-   serving sees LCM there; Mystic text at 8 forwards over 6 s runs dense in serving, at 6 forwards Sol.
-4. A miss: a proposal with playable pairs, no landing.
-5. `ttp obligation receipt o302 "<evidence>"` once the deliverable is checked; hand-off message for the chat.
+## Mine at the next wake (the chains cannot do these)
+1. Logo boxes: look at `lcm-sampler/logo/stills_<model>-<fw>f_ex1.jpg` for v1t 6, mystic 8, mystic 6; add each stem to
+   `lcm-sampler/logo/boxes.json` (fixed box `[920, 430, 240, 190]` when it holds the door logo, else a moved same-size
+   box or `"none"`); then `judge1039.py logo <model> <fw>` and `rule <model> <fw>` through
+   `harness/bin/fasth3-cpu <python_env python>`; then `page`.
+2. Read `table1039.results` and the verdict files; per-cell lines 5-6 of LCM.txt (`mystic-8f: ...`, `mystic-6f: ...`);
+   a `result:` note per Mystic cell with PST times; the guards of v1t 8 (VBench, audio, background tool) into LCM.txt.
+3. Look at `lcm-sampler/look/*.jpg` for the pairs not yet seen (AI on stills: say so). Seen so far: 5 of the 12
+   8-forward pairs.
+4. Only if a Mystic cell passes its own rows (LCM lower in all 4 pairs, mean gain over Mystic's S*sqrt(3), logo gain over
+   its L, guards C1-C4): a landing head on origin/ltx-rt = `8c6b0079adf1` + `fd5c6682578` + one commit with the
+   Mystic entry in `policy.SAMPLER_LCM_DEFAULT` and its test (model on commit2's patch; `("text", 8)` or `("text", 6)`,
+   `("dense",)`). Then a tree copy `/home/smarton/fasth3/data/t1039/tree-<sha12>`, a default-path device run on that
+   exact head (a `mysticdefault` label must be added to drive_t1039.py, run1039.sh and post1039.py, as `v1tdefault`),
+   host suite, `ttp checks --target origin/ltx-rt`, the lean lane (opus subagent) on the exact head,
+   `git switch <land>; ttp push --detach; git switch <mine>` as ONE command (the chains call the scripts in
+   `tt-project/t1039/` by path), `ttp note "landed: ..."`, the note to sulphur.
+5. If no cell passes: the hand-off is the proposal (index.html with the pairs), `ttp obligation receipt o302`, and the
+   follow-up naming what a user's yes would land (the sampler switch alone, Euler everywhere by default).
