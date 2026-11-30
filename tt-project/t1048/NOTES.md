@@ -257,3 +257,21 @@ Job 653 ended exit 7 = the split job stopped by its own time budget before a lab
 - Table: `row4_1048.py sheet|table|notes` -> `ROW4.txt`, `index.html`, `sheets/fur-s42.png`, `fur-s43.png`.
 - Left when 722 ends: export again, look at the 24f seed 43 still (`stills`), add its window, rerun `measure1048r4.sh`,
   then `row4_1048.py sheet`, `table`, `notes`; write `conclusion.txt` there.
+
+### State at 14:50 PST 11-30 (run 3848)
+- All device work of this run is over: jobs 703, 709, 711 (low-res row), 718 and 722 (row 4; 722 ended 14:41 PST, exit 0).
+- Row 4 is complete: 8 clips measured, `ROW4.txt` + `index.html` + `conclusion.txt` + both fur sheets rebuilt 14:48 PST,
+  the four `result:` notes sent. Answer by ROW4-RULE.txt: tex_ratio, fur flicker and fur amount do not fall with forwards
+  (mean of two seeds at 8/12/16/24 forwards: 0.399/0.393/0.398/0.405; 2.93/3.23/3.06/3.10; 5.01/5.49/5.22/5.34;
+  Chili's fur 2.06 / 3.15, full H3's tex_ratio 0.138). 24f clip 86.0 s (24 x 3.476).
+- Low-res row: every hedgehog cell is measured with and without grain; no cell is ABSENT. `conclusion.txt` (14:46 PST),
+  `face.txt`, `bg.txt` (outside in 0 of 45 rows; writer `bgtxt1048.py`) and `notrun.txt` are in place. `meas1048a` still
+  measures owl and alley rows (171 of about 227 at 14:48 PST); after it ends: `score1048l.py page` once more.
+- Frame-cadence side check (`cadence1048.py`, `cadence_series1048.py`, `cadence_frames1048.py`; results in
+  `lowres-upscale/cadence/`): on the hedgehog prompt ("3D animated commercial") the frame-to-frame change of pixel-size
+  detail has a 3-frame rhythm: Chili strong (weakest / strongest phase 0.58 and 0.75 on the two slow-camera seeds), ours
+  weak (0.87, 0.88, in the lossless frames too), full H3 none (0.98); none on owl, alley or the 768x768 hedgehog clip.
+  Not the VAE (4 frames a latent, 17 a chunk) and not x264 (no B-frames in Chili's file). It lowers Chili's mean
+  whole-frame change by about 8-13% on those clips: a small part of the fur gap, not its cause.
+- Left for the hand-off: the final page, `ttp obligation receipt o278`, the rank line `"1048": 2` out of
+  `harness/bin/fasth3-blx04-ranks.json`, `tp-commit --check`, result.json (`no_push`).
