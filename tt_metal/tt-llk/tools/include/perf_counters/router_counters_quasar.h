@@ -10,8 +10,7 @@
 
 #include "perf_counters/router_counters_types.h"
 
-// Quasar: 32-bit counters on four output and four input ports. A count is a flit (head, body or tail), not a packet;
-// unproven on silicon.
+// Quasar: 32-bit counters on four output and four input ports. Not measured on silicon.
 
 namespace llk::perf::router
 {
