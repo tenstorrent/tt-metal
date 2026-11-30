@@ -36,8 +36,8 @@ struct IndexerFusedProgramFactory {
         IndexerFusedOutputs& outputs,
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
 
-    // Writes every tensor address (common args), the scratch-derived scalars (send / landing addresses), the
-    // scratch-backed CBs (re-pointed only when moved), layer_idx and num_layers. The key pins every other slot.
+    // Writes every tensor address (common args), the scratch address, the scratch-backed CBs, layer_idx and
+    // num_layers. The key pins every other slot.
     static void override_runtime_arguments(
         tt::tt_metal::Program& program,
         const IndexerFusedParams& attrs,

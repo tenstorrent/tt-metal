@@ -84,6 +84,47 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
     }
 }
 
+// The exchange scratch is the call's own memory: on the call's mesh and sharing no memory (buffer type and per-bank
+// address range) with an input or an output. Checked on every call, hits included: the key holds its spec only.
+void refuse_shared_scratch(const IndexerFusedInputs& t) {
+    TT_FATAL(
+        t.scratch.device() == t.hidden_states.device(),
+        "indexer_fused: scratch_tensor must be on the mesh of hidden_states");
+    const Buffer* scratch = t.scratch.buffer();
+    auto overlaps = [scratch](const Tensor& other) {
+        const Buffer* b = other.buffer();
+        if (b == scratch) {
+            return true;
+        }
+        if (b->buffer_type() != scratch->buffer_type()) {
+            return false;
+        }
+        const uint64_t s0 = scratch->address();  // smuggled-rta-ok: overlap check only, never a kernel argument
+        const uint64_t b0 = b->address();        // smuggled-rta-ok: overlap check only, never a kernel argument
+        return s0 < b0 + b->aligned_size_per_bank() && b0 < s0 + scratch->aligned_size_per_bank();
+    };
+    for (const Tensor* in :
+         {&t.hidden_states,
+          &t.qr,
+          &t.wk,
+          &t.k_norm_weight,
+          &t.k_norm_bias,
+          &t.wq_b,
+          &t.weights_proj,
+          &t.index_kv_cache,
+          &t.slot_idx,
+          &t.kv_actual_global,
+          &t.valid_global}) {
+        TT_FATAL(!overlaps(*in), "indexer_fused: scratch_tensor must not share memory with an input");
+    }
+    for (const auto* opt :
+         {&t.cos_matrix, &t.sin_matrix, &t.trans_matrix, &t.rotation, &t.q_output, &t.weights_output}) {
+        TT_FATAL(
+            !opt->has_value() || !overlaps(**opt),
+            "indexer_fused: scratch_tensor must not share memory with an input or an output");
+    }
+}
+
 void validate_outputs(const IndexerFusedParams& attrs, const IndexerFusedInputs& t) {
     const auto specs = IndexerFusedDeviceOperation::compute_output_specs(attrs, t);
     check_given_output(t.q_output, specs[0], "q");
@@ -156,6 +197,7 @@ IndexerFusedDeviceOperation::program_factory_t IndexerFusedDeviceOperation::sele
 void IndexerFusedDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     validate_outputs(attrs, t);
+    refuse_shared_scratch(t);
     const TensorSpec scratch_spec = planner::exchange_scratch_spec(plan_of(attrs, t));
     TT_FATAL(
         t.scratch.tensor_spec() == scratch_spec,
@@ -167,6 +209,7 @@ void IndexerFusedDeviceOperation::validate_on_program_cache_miss(
 void IndexerFusedDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     validate_outputs(attrs, t);
+    refuse_shared_scratch(t);
 }
 
 ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(

@@ -3,7 +3,13 @@
 
 #include "indexer_fused_nanobind.hpp"
 
+#include <cstdint>
 #include <exception>
+#include <map>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/map.h>
@@ -34,6 +40,81 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
     } catch (...) {
         throw;  // not a refusal: the next translator takes it
     }
+}
+
+// rope_tensors as the Python read it: rope_tensors[k] for each key, the call refused with ValueError when a read
+// failed. A key that cannot be read is left out of the map, so the C++ checks refuse it with that ValueError at the
+// same point of their order. GIL held.
+std::optional<std::map<std::string, Tensor>> rope_map_of(const nb::object& rope_tensors) {
+    std::optional<std::map<std::string, Tensor>> rope;
+    if (!rope_tensors.is_none()) {
+        rope.emplace();
+        for (const char* key : {"cos_matrix", "sin_matrix", "trans_matrix"}) {
+            std::optional<Tensor> value;
+            try {
+                const nb::object item = rope_tensors[key];
+                value = nb::cast<Tensor>(item);
+            } catch (const nb::python_error&) {
+                continue;  // KeyError / TypeError: the C++ entry refuses the missing key
+            }
+            rope->emplace(key, *value);
+        }
+    }
+    return rope;
+}
+
+// The indexer_fused overload for a rope_tensors the dict overload cannot convert (a list, a non-dict mapping):
+// nanobind reaches it only then, every other parameter typed as in the first overload.
+std::tuple<Tensor, Tensor> indexer_fused_any_rope(
+    const Tensor& hidden_states,
+    const Tensor& qr,
+    const Tensor& wk,
+    const Tensor& k_norm_weight,
+    const Tensor& k_norm_bias,
+    const Tensor& wq_b,
+    const Tensor& weights_proj,
+    const Tensor& index_kv_cache,
+    const Tensor& slot_idx,
+    const Tensor& kv_actual_global,
+    const Tensor& valid_global,
+    int32_t layer_idx,
+    int32_t num_layers,
+    int32_t sp_axis,
+    int32_t tp_axis,
+    double epsilon,
+    const nb::object& rope_tensors,
+    const std::optional<Tensor>& rotation,
+    tt::tt_fabric::Topology topology,
+    std::optional<int32_t> num_links,
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
+    const std::optional<Tensor>& scratch_tensor) {
+    const auto rope = rope_map_of(rope_tensors);
+    const nb::gil_scoped_release release;
+    return ttnn::indexer_fused(
+        hidden_states,
+        qr,
+        wk,
+        k_norm_weight,
+        k_norm_bias,
+        wq_b,
+        weights_proj,
+        index_kv_cache,
+        slot_idx,
+        kv_actual_global,
+        valid_global,
+        layer_idx,
+        num_layers,
+        sp_axis,
+        tp_axis,
+        epsilon,
+        rope,
+        rotation,
+        topology,
+        num_links,
+        compute_kernel_config,
+        output_tensors,
+        scratch_tensor);
 }
 
 }  // namespace
@@ -77,8 +158,9 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             topology (ttnn.Topology): Linear or Ring. Defaults to Linear.
             num_links (int, optional): fabric links per hop; all usable links when None.
             compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi2, fp32 DEST.
-            scratch_tensor (ttnn.Tensor, optional): exchange scratch of the call; allocated per call when None.
             output_tensors (list of ttnn.Tensor or None, optional): preallocated [q, weights].
+            scratch_tensor (ttnn.Tensor, optional): exchange scratch of the call (ttnn.indexer_fused_scratch_tensor);
+                allocated per call when None.
 
         Returns:
             tuple[ttnn.Tensor, ttnn.Tensor]: q (1, H, S / G, 128) bfloat8_b and weights (1, 1, S / G, H) bfloat16.
@@ -87,7 +169,108 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             UnsupportedAxisValue: an input outside the support contract.
             ValueError: inputs that do not fit together or that the cluster cannot satisfy.
         )doc",
-        &ttnn::indexer_fused,
+        ttnn::overload_t(
+            &ttnn::indexer_fused,
+            nb::arg("hidden_states"),
+            nb::arg("qr"),
+            nb::arg("wk"),
+            nb::arg("k_norm_weight"),
+            nb::arg("k_norm_bias"),
+            nb::arg("wq_b"),
+            nb::arg("weights_proj"),
+            nb::arg("index_kv_cache"),
+            nb::arg("slot_idx"),
+            nb::arg("kv_actual_global"),
+            nb::arg("valid_global"),
+            nb::kw_only(),
+            nb::arg("layer_idx"),
+            nb::arg("num_layers"),
+            nb::arg("sp_axis"),
+            nb::arg("tp_axis"),
+            nb::arg("epsilon") = 1e-6,
+            nb::arg("rope_tensors") = nb::none(),
+            nb::arg("rotation") = nb::none(),
+            nb::arg("topology") = tt::tt_fabric::Topology::Linear,
+            nb::arg("num_links") = nb::none(),
+            nb::arg("compute_kernel_config") = nb::none(),
+            nb::arg("output_tensors") = nb::none(),
+            nb::arg("scratch_tensor") = nb::none()),
+        ttnn::gil_held_overload_t(
+            &indexer_fused_any_rope,
+            nb::arg("hidden_states"),
+            nb::arg("qr"),
+            nb::arg("wk"),
+            nb::arg("k_norm_weight"),
+            nb::arg("k_norm_bias"),
+            nb::arg("wq_b"),
+            nb::arg("weights_proj"),
+            nb::arg("index_kv_cache"),
+            nb::arg("slot_idx"),
+            nb::arg("kv_actual_global"),
+            nb::arg("valid_global"),
+            nb::kw_only(),
+            nb::arg("layer_idx"),
+            nb::arg("num_layers"),
+            nb::arg("sp_axis"),
+            nb::arg("tp_axis"),
+            nb::arg("epsilon") = 1e-6,
+            nb::arg("rope_tensors") = nb::none(),
+            nb::arg("rotation") = nb::none(),
+            nb::arg("topology") = tt::tt_fabric::Topology::Linear,
+            nb::arg("num_links") = nb::none(),
+            nb::arg("compute_kernel_config") = nb::none(),
+            nb::arg("output_tensors") = nb::none(),
+            nb::arg("scratch_tensor") = nb::none()));
+
+    // The package's validate(): the entry's checks, without planning, allocating or dispatching.
+    mod.def(
+        "check_call",
+        [](const Tensor& hidden_states,
+           const Tensor& qr,
+           const Tensor& wk,
+           const Tensor& k_norm_weight,
+           const Tensor& k_norm_bias,
+           const Tensor& wq_b,
+           const Tensor& weights_proj,
+           const Tensor& index_kv_cache,
+           const Tensor& slot_idx,
+           const Tensor& kv_actual_global,
+           const Tensor& valid_global,
+           int32_t layer_idx,
+           int32_t num_layers,
+           int32_t sp_axis,
+           int32_t tp_axis,
+           double epsilon,
+           const nb::object& rope_tensors,
+           const std::optional<Tensor>& rotation,
+           tt::tt_fabric::Topology topology,
+           std::optional<int32_t> num_links,
+           const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config) {
+            const auto rope = rope_map_of(rope_tensors);
+            const nb::gil_scoped_release release;
+            ttnn::indexer_fused_check_call(
+                hidden_states,
+                qr,
+                wk,
+                k_norm_weight,
+                k_norm_bias,
+                wq_b,
+                weights_proj,
+                index_kv_cache,
+                slot_idx,
+                kv_actual_global,
+                valid_global,
+                layer_idx,
+                num_layers,
+                sp_axis,
+                tp_axis,
+                epsilon,
+                rope,
+                rotation,
+                topology,
+                num_links,
+                compute_kernel_config);
+        },
         nb::arg("hidden_states"),
         nb::arg("qr"),
         nb::arg("wk"),
@@ -109,9 +292,38 @@ void bind_indexer_fused_operation(nb::module_& mod) {
         nb::arg("rotation") = nb::none(),
         nb::arg("topology") = tt::tt_fabric::Topology::Linear,
         nb::arg("num_links") = nb::none(),
-        nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("scratch_tensor") = nb::none(),
-        nb::arg("output_tensors") = nb::none());
+        nb::arg("compute_kernel_config") = nb::none());
+
+    ttnn::bind_function<"indexer_fused_scratch_tensor">(
+        mod,
+        R"doc(
+        The exchange scratch tensor a call of ttnn.indexer_fused with these arguments uses (L1, height-sharded on the
+        call's A cells). Pass it as scratch_tensor to later calls with the same arguments to skip the per-call
+        allocation. Takes ttnn.indexer_fused's arguments and refuses what it refuses.
+        )doc",
+        &ttnn::indexer_fused_scratch_tensor,
+        nb::arg("hidden_states"),
+        nb::arg("qr"),
+        nb::arg("wk"),
+        nb::arg("k_norm_weight"),
+        nb::arg("k_norm_bias"),
+        nb::arg("wq_b"),
+        nb::arg("weights_proj"),
+        nb::arg("index_kv_cache"),
+        nb::arg("slot_idx"),
+        nb::arg("kv_actual_global"),
+        nb::arg("valid_global"),
+        nb::kw_only(),
+        nb::arg("layer_idx"),
+        nb::arg("num_layers"),
+        nb::arg("sp_axis"),
+        nb::arg("tp_axis"),
+        nb::arg("epsilon") = 1e-6,
+        nb::arg("rope_tensors") = nb::none(),
+        nb::arg("rotation") = nb::none(),
+        nb::arg("topology") = tt::tt_fabric::Topology::Linear,
+        nb::arg("num_links") = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none());
 }
 
 }  // namespace ttnn::operations::indexer_fused

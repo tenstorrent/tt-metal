@@ -24,16 +24,6 @@ using namespace tt::tt_metal;
 
 namespace {
 
-uint32_t largest_divisor_le(uint32_t n, uint32_t cap) {
-    TT_FATAL(n > 0 && cap > 0, "indexer_fused: no divisor of {} at most {}", n, cap);
-    for (uint32_t d = std::min(n, cap); d > 1; --d) {
-        if (n % d == 0) {
-            return d;
-        }
-    }
-    return 1;
-}
-
 uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
 int64_t dtype_tile_bytes(DataType dt) {
@@ -42,15 +32,6 @@ int64_t dtype_tile_bytes(DataType dt) {
 
 CoreRangeSet rect(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
     return CoreRangeSet(CoreRange(CoreCoord(x0, y0), CoreCoord(x1, y1)));
-}
-
-CoreRangeSet merged(const std::vector<CoreCoord>& cores) {
-    std::vector<CoreRange> ranges;
-    ranges.reserve(cores.size());
-    for (const auto& c : cores) {
-        ranges.emplace_back(c, c);
-    }
-    return CoreRangeSet(ranges).merge_ranges();
 }
 
 std::vector<uint32_t> inputs_key(const PlanInputs& in) {
@@ -266,6 +247,25 @@ std::string coord_str(uint32_t r, uint32_t c) { return fmt::format("({}, {})", r
 
 }  // namespace
 
+uint32_t largest_divisor_le(uint32_t n, uint32_t cap) {
+    TT_FATAL(n > 0 && cap > 0, "indexer_fused: no divisor of {} at most {}", n, cap);
+    for (uint32_t d = std::min(n, cap); d > 1; --d) {
+        if (n % d == 0) {
+            return d;
+        }
+    }
+    return 1;
+}
+
+CoreRangeSet merged(const std::vector<CoreCoord>& cores) {
+    std::vector<CoreRange> ranges;
+    ranges.reserve(cores.size());
+    for (const auto& c : cores) {
+        ranges.emplace_back(c, c);
+    }
+    return CoreRangeSet(ranges).merge_ranges();
+}
+
 std::array<uint32_t, 2> Plan::rows_of(uint32_t c) const {
     const uint32_t r0 = c * R;
     return {r0, r0 >= S_t ? 0u : std::min(R, S_t - r0)};
@@ -300,15 +300,14 @@ Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1) {
         throw std::invalid_argument(fmt::format("indexer_fused: the Q block (Rb={}, C={}) does not fit L1", p.Rb, p.C));
     }
     const uint32_t num_kb_a = p.Kt_a / p.kb_a;
+    // EARLY_K_RELAY: cb_wp_block deepens to up to kDepthWpMax K-blocks as L1 allows.
     uint32_t depth_wp = kDepthA;
-    if (kEarlyKRelay) {
-        for (uint32_t d = std::max(kDepthA, std::min(kDepthWpMax, num_kb_a)); d > kDepthA; --d) {
-            depth_wp = d;
-            if (a_cb_bytes(p, d) <= budget) {
-                break;
-            }
-            depth_wp = kDepthA;
+    for (uint32_t d = std::max(kDepthA, std::min(kDepthWpMax, num_kb_a)); d > kDepthA; --d) {
+        depth_wp = d;
+        if (a_cb_bytes(p, d) <= budget) {
+            break;
         }
+        depth_wp = kDepthA;
     }
     if (a_cb_bytes(p, depth_wp) > budget) {
         throw std::invalid_argument(
@@ -346,14 +345,8 @@ uint32_t discover_links(const tt::tt_metal::distributed::MeshDevice& mesh, uint3
     const auto& shape = mesh.shape();
     const uint32_t rows = shape[0];
     const uint32_t cols = shape[1];
+    // Keyed by the mesh id and shape (a reshape keeps the id), never walked per call: the hops are proved once.
     std::vector<uint32_t> key{static_cast<uint32_t>(mesh.id()), rows, cols, sp_axis, static_cast<uint32_t>(ring)};
-    for (uint32_t r = 0; r < rows; ++r) {
-        for (uint32_t c = 0; c < cols; ++c) {
-            const auto node = mesh.get_fabric_node_id(MeshCoordinate(r, c));
-            key.push_back(*node.mesh_id);
-            key.push_back(node.chip_id);
-        }
-    }
     const std::lock_guard<std::mutex> lock(planner_mutex());
     static std::map<std::vector<uint32_t>, uint32_t> cache;
     if (const auto it = cache.find(key); it != cache.end()) {

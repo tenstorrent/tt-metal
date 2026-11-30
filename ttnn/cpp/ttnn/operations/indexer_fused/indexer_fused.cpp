@@ -5,6 +5,7 @@
 
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 #include <fmt/format.h>
@@ -56,6 +57,11 @@ bool tail_equals(const ttnn::Shape& shape, const std::vector<uint32_t>& expected
         }
     }
     return true;
+}
+
+// A shape as the Python's list(t.shape): "[1, 2, 128, 1792]".
+std::string shape_list(const ttnn::Shape& shape) {
+    return fmt::format("[{}]", fmt::join(shape.cbegin(), shape.cend(), ", "));
 }
 
 bool dram_interleaved(const Tensor& t) {
@@ -115,7 +121,8 @@ Resolved resolve(
     const std::optional<Tensor>& rotation,
     Topology topology,
     std::optional<int32_t> num_links,
-    const std::optional<ComputeConfigDescriptor>& compute_kernel_config) {
+    const std::optional<ComputeConfigDescriptor>& compute_kernel_config,
+    bool with_plan) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
         value_error(
             fmt::format("indexer_fused: tp_axis must be 1 - sp_axis, got sp_axis={}, tp_axis={}", sp_axis, tp_axis));
@@ -161,7 +168,7 @@ Resolved resolve(
     }
     const auto& hs = hidden_states.logical_shape();
     if (hs.rank() != 4 || hs[0] != 1 || hs[1] != 1) {
-        value_error(fmt::format("indexer_fused: hidden_states must be (1, 1, S, Hs), got {}", hs));
+        value_error(fmt::format("indexer_fused: hidden_states must be (1, 1, S, Hs), got {}", shape_list(hs)));
     }
     const uint32_t S = hs[2];
     const uint32_t Hs = hs[3];
@@ -174,7 +181,8 @@ Resolved resolve(
     const uint32_t Q = wqb_shape[-2];
     const uint32_t HD = wqb_shape[-1];
     if (Q % 32 != 0 || HD % (32 * planner::kHeadDim) != 0) {
-        value_error(fmt::format("indexer_fused: wq_b must be (Q, H*128) with H % 32 == 0, got {}", wqb_shape));
+        value_error(
+            fmt::format("indexer_fused: wq_b must be (Q, H*128) with H % 32 == 0, got {}", shape_list(wqb_shape)));
     }
     const uint32_t H = HD / planner::kHeadDim;
     constexpr uint32_t D = planner::kHeadDim;
@@ -213,7 +221,10 @@ Resolved resolve(
     for (const auto& e : expect) {
         if (!tail_equals(e.tensor->logical_shape(), e.shape)) {
             value_error(fmt::format(
-                "indexer_fused: {} must be [{}], got {}", e.name, fmt::join(e.shape, ", "), e.tensor->logical_shape()));
+                "indexer_fused: {} must be [{}], got {}",
+                e.name,
+                fmt::join(e.shape, ", "),
+                shape_list(e.tensor->logical_shape())));
         }
     }
     if (wk.dtype() != wq_b.dtype()) {
@@ -235,7 +246,8 @@ Resolved resolve(
     if (cache_bad_before_div || static_cast<int64_t>(cs[0]) % num_layers != 0 || layer_idx < 0 ||
         layer_idx >= num_layers || index_kv_cache.memory_config().buffer_type() != BufferType::DRAM) {
         value_error(fmt::format(
-            "indexer_fused: index_kv_cache must be (U*L, 1, T_local, 128) bfloat8_b TILE in DRAM, got {}", cs));
+            "indexer_fused: index_kv_cache must be (U*L, 1, T_local, 128) bfloat8_b TILE in DRAM, got {}",
+            shape_list(cs)));
     }
     for (const auto& [name, t] :
          {std::pair<const char*, const Tensor*>{"hidden_states", &hidden_states},
@@ -246,6 +258,9 @@ Resolved resolve(
         if (!dram_interleaved(*t)) {
             value_error(fmt::format("indexer_fused: {} must be DRAM interleaved", name));
         }
+    }
+    if (!with_plan) {
+        return r;  // the Python validate() stops here: nothing allocated, nothing planned
     }
 
     // Per-mesh persistent L1 state before any L1 tensor of this call (scratch) is allocated.
@@ -300,8 +315,8 @@ std::tuple<Tensor, Tensor> indexer_fused(
     tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<Tensor>& scratch_tensor,
-    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
+    const std::optional<Tensor>& scratch_tensor) {
     const Resolved r = resolve(
         hidden_states,
         qr,
@@ -320,7 +335,8 @@ std::tuple<Tensor, Tensor> indexer_fused(
         rotation,
         topology,
         num_links,
-        compute_kernel_config);
+        compute_kernel_config,
+        /*with_plan=*/true);
     std::optional<Tensor> q_output;
     std::optional<Tensor> weights_output;
     if (output_tensors.has_value()) {
@@ -398,8 +414,53 @@ Tensor indexer_fused_scratch_tensor(
         rotation,
         topology,
         num_links,
-        compute_kernel_config);
+        compute_kernel_config,
+        /*with_plan=*/true);
     return create_device_tensor(planner::exchange_scratch_spec(*r.plan), r.mesh);
+}
+
+void indexer_fused_check_call(
+    const Tensor& hidden_states,
+    const Tensor& qr,
+    const Tensor& wk,
+    const Tensor& k_norm_weight,
+    const Tensor& k_norm_bias,
+    const Tensor& wq_b,
+    const Tensor& weights_proj,
+    const Tensor& index_kv_cache,
+    const Tensor& /*slot_idx*/,
+    const Tensor& /*kv_actual_global*/,
+    const Tensor& /*valid_global*/,
+    int32_t layer_idx,
+    int32_t num_layers,
+    int32_t sp_axis,
+    int32_t tp_axis,
+    double epsilon,
+    const std::optional<std::map<std::string, Tensor>>& rope_tensors,
+    const std::optional<Tensor>& rotation,
+    tt::tt_fabric::Topology topology,
+    std::optional<int32_t> num_links,
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config) {
+    resolve(
+        hidden_states,
+        qr,
+        wk,
+        k_norm_weight,
+        k_norm_bias,
+        wq_b,
+        weights_proj,
+        index_kv_cache,
+        layer_idx,
+        num_layers,
+        sp_axis,
+        tp_axis,
+        epsilon,
+        rope_tensors,
+        rotation,
+        topology,
+        num_links,
+        compute_kernel_config,
+        /*with_plan=*/false);
 }
 
 }  // namespace ttnn

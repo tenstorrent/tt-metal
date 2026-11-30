@@ -25,6 +25,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt_stl/indestructible.hpp>
 
+#include "indexer_fused_device_operation.hpp"
 #include "indexer_fused_planner.hpp"
 #include "kernels/indexer_fused_args.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
@@ -50,24 +51,6 @@ constexpr uint32_t kQSubblockDestLimit = 4;  // fp32 DEST (the Q matmul always a
 std::string indexer_fused_kernel(const char* name) { return std::string(kIndexerFusedKernelDir) + name; }
 
 uint32_t dtype_tile_bytes(DataType dt) { return tt::tile_size(datatype_to_dataformat_converter(dt)); }
-
-uint32_t largest_divisor_at_most(uint32_t n, uint32_t cap) {
-    for (uint32_t d = std::min(n, cap); d > 1; --d) {
-        if (n % d == 0) {
-            return d;
-        }
-    }
-    return 1;
-}
-
-CoreRangeSet merged_cores(const std::vector<CoreCoord>& cores) {
-    std::vector<CoreRange> ranges;
-    ranges.reserve(cores.size());
-    for (const auto& c : cores) {
-        ranges.emplace_back(c, c);
-    }
-    return CoreRangeSet(ranges).merge_ranges();
-}
 
 CBDescriptor local_cb(uint32_t id, DataType dt, uint32_t pages, const CoreRangeSet& cores, uint32_t page_size = 0) {
     const uint32_t page = page_size != 0 ? page_size : dtype_tile_bytes(dt);
@@ -109,37 +92,6 @@ std::array<ExchangeCb, 5> exchange_cbs(const pl::Plan& plan) {
         {ifa::cb::LAND_W_FWD, pl::landing_offset_tiles(plan, 1, pl::FWD), w_tiles},
         {ifa::cb::LAND_W_BWD, pl::landing_offset_tiles(plan, 1, pl::BWD), w_tiles},
     }};
-}
-
-// The memoized plan of this call (plan_for returns the cached solve; nothing is re-planned on a hit).
-const pl::Plan& indexer_fused_plan(const IndexerFusedParams& a, const IndexerFusedInputs& t) {
-    auto* mesh = t.hidden_states.device();
-    const CoreCoord grid = mesh->compute_with_storage_grid_size();
-    const auto& hs = t.hidden_states.logical_shape();
-    const auto& wqb = t.wq_b.logical_shape();
-    const pl::PlanInputs in{
-        .mesh_rows = a.mesh_rows,
-        .mesh_cols = a.mesh_cols,
-        .grid_x = static_cast<uint32_t>(grid.x),
-        .grid_y = static_cast<uint32_t>(grid.y),
-        .dram_banks = static_cast<uint32_t>(mesh->allocator()->get_num_banks(BufferType::DRAM)),
-        .S = hs[2],
-        .Hs = hs[3],
-        .Q = wqb[-2],
-        .H = wqb[-1] / pl::kHeadDim,
-        .sp_axis = a.sp_axis,
-        .ring = a.ring,
-        .num_links = a.num_links,
-        .dtypes =
-            pl::CallDtypes{
-                .act = t.hidden_states.dtype(),
-                .qr = t.qr.dtype(),
-                .weight = t.wk.dtype(),
-                .wp = t.weights_proj.dtype(),
-                .affine = t.k_norm_weight.dtype()},
-        .rope = a.rope,
-    };
-    return pl::plan_for(in, pl::Blocking{.kb_q = a.kb_q, .rope_rows = a.rope_rows, .depth_wp = a.depth_wp});
 }
 
 // The neighbour of `coord` along its TP group in direction dir, if any.
@@ -224,7 +176,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     TT_FATAL(mesh_dispatch_coordinate.has_value(), "indexer_fused: one program per mesh coordinate");
     const ttnn::MeshCoordinate& coord = *mesh_dispatch_coordinate;
 
-    const pl::Plan& plan = indexer_fused_plan(attrs, tensors);
+    const pl::Plan& plan = plan_of(attrs, tensors);
     auto* mesh = tensors.hidden_states.device();
     const MeshResources& res = mesh_resources(*mesh);
 
@@ -274,8 +226,8 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     Buffer* trans_ta = rope ? trans_buf : gamma.buffer();
     Buffer* rot_ta = rope ? rot_buf : gamma.buffer();
 
-    const CoreRangeSet q_inj_crs = merged_cores(plan.qr_senders);
-    const CoreRangeSet kw_inj_crs = merged_cores(plan.kw_senders);
+    const CoreRangeSet q_inj_crs = pl::merged(plan.qr_senders);
+    const CoreRangeSet kw_inj_crs = pl::merged(plan.kw_senders);
     const CoreRangeSet q_group = q_inj_crs.merge(plan.q_crs);
     const CoreRangeSet a_group = kw_inj_crs.merge(plan.cells_crs);
 
@@ -283,8 +235,8 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     uint32_t q_sb_h = 1;
     uint32_t q_sb_w = kTileRowTiles;
     if (!rope) {
-        q_sb_w = largest_divisor_at_most(plan.C, kQSubblockDestLimit);
-        q_sb_h = largest_divisor_at_most(plan.Rb, std::max(1u, kQSubblockDestLimit / q_sb_w));
+        q_sb_w = pl::largest_divisor_le(plan.C, kQSubblockDestLimit);
+        q_sb_h = pl::largest_divisor_le(plan.Rb, std::max(1u, kQSubblockDestLimit / q_sb_w));
     }
     const uint32_t q_wr_rows = rope ? plan.q_out_rows : q_sb_h;
 
@@ -516,7 +468,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         q_compute.compile_time_args = std::move(c);
         q_compute.config = ComputeConfigDescriptor{
             .math_fidelity = attrs.math_fidelity,
-            .fp32_dest_acc_en = attrs.fp32_dest_acc_en || pl::kQFp32Accumulate,
+            .fp32_dest_acc_en = true,  // Q_FP32_ACCUMULATE: the Q matmul accumulates in fp32 whatever the floor
             .math_approx_mode = false,
         };
     }
@@ -788,20 +740,20 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::EARLY_K_RELAY] = early_flag;
         TensorAccessorArgs(*kv.buffer()).append_to(c);
         port_reader.compile_time_args = std::move(c);
-        // SEND_BASE and LAND_* are the scratch address plus a fixed offset: plain scalars that
-        // override_runtime_arguments rewrites on every hit. The miss writes them here, the only other place.
-        const uint32_t scratch_base = scratch.buffer()->address();
+        // SCRATCH_ADDR is the scratch Buffer* (the send entries start at it); LAND_* are the landing zones' byte
+        // offsets from it, fixed by the plan.
+        static_assert(pl::kSendOffsetTiles == 0, "port_reader sends from the scratch base");
         const auto xcbs = exchange_cbs(plan);
         ArgVec common(cm::CELLS, 0u);
         common[cm::KV_ADDR] = kv.buffer();
         common[cm::P] = t;
         common[cm::S] = s;
         common[cm::MAILBOX_ADDR] = res.mailbox.buffer();
-        common[cm::SEND_BASE] = scratch_base + (xcbs[0].offset_tiles * xtile);
-        common[cm::LAND_K_FWD] = scratch_base + (xcbs[1].offset_tiles * xtile);
-        common[cm::LAND_K_BWD] = scratch_base + (xcbs[2].offset_tiles * xtile);
-        common[cm::LAND_W_FWD] = scratch_base + (xcbs[3].offset_tiles * xtile);
-        common[cm::LAND_W_BWD] = scratch_base + (xcbs[4].offset_tiles * xtile);
+        common[cm::SCRATCH_ADDR] = scratch.buffer();
+        common[cm::LAND_K_FWD] = xcbs[1].offset_tiles * xtile;
+        common[cm::LAND_K_BWD] = xcbs[2].offset_tiles * xtile;
+        common[cm::LAND_W_FWD] = xcbs[3].offset_tiles * xtile;
+        common[cm::LAND_W_BWD] = xcbs[4].offset_tiles * xtile;
         common[cm::ARRIVE_K_FWD] = arrive[0];
         common[cm::ARRIVE_K_BWD] = arrive[1];
         common[cm::ARRIVE_W_FWD] = arrive[2];
@@ -888,9 +840,9 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     IndexerFusedOutputs& outputs,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key pins every compile-time arg, the per-core args (work split, ports, fabric connections), (p, s),
-    // the mailbox and counter addresses (per-mesh, stable). A hit writes every tensor address, the scratch-derived
-    // addresses and CBs, layer_idx and num_layers.
-    const pl::Plan& plan = indexer_fused_plan(attrs, tensors);
+    // the mailbox and counter addresses (per-mesh, stable) and the landing offsets. A hit writes every tensor
+    // address, the scratch address and its CBs, layer_idx and num_layers.
+    const pl::Plan& plan = plan_of(attrs, tensors);
     const auto n = static_cast<uint32_t>(plan.q_noc_groups.size());
     auto addr_of = [](const Tensor& x) { return x.buffer()->address(); };
     auto opt_addr_of = [](const std::optional<Tensor>& x) { return x.has_value() ? x->buffer()->address() : 0u; };
@@ -947,20 +899,15 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
         c[cm::NUM_LAYERS] = attrs.num_layers;
     }
     const Buffer& scratch = *tensors.scratch.buffer();
-    const uint32_t scratch_base = scratch.address();
     const uint32_t xtile = dtype_tile_bytes(pl::kExchangeDtype);
     const auto xcbs = exchange_cbs(plan);
     {
         namespace cm = ifa::port_reader_common;
         auto& c = GetCommonRuntimeArgs(program, ifa::kernel_index::port_reader(n));
         c[cm::KV_ADDR] = kv;
-        c[cm::SEND_BASE] = scratch_base + (xcbs[0].offset_tiles * xtile);
-        c[cm::LAND_K_FWD] = scratch_base + (xcbs[1].offset_tiles * xtile);
-        c[cm::LAND_K_BWD] = scratch_base + (xcbs[2].offset_tiles * xtile);
-        c[cm::LAND_W_FWD] = scratch_base + (xcbs[3].offset_tiles * xtile);
-        c[cm::LAND_W_BWD] = scratch_base + (xcbs[4].offset_tiles * xtile);
+        c[cm::SCRATCH_ADDR] = scratch.address();
     }
-    // Scratch-backed CBs, found by CB index; re-pointed only when the scratch moved.
+    // Scratch-backed CBs, found by CB index and re-pointed on every hit: a per-call scratch is a new Buffer each call.
     for (const auto& circular_buffer : program.circular_buffers()) {
         if (!circular_buffer->globally_allocated()) {
             continue;
@@ -970,7 +917,6 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
             if (!indices.contains(x.id)) {
                 continue;
             }
-            // CircularBuffer exposes no address to compare against here, so the CB is re-pointed on every hit.
             UpdateDynamicCircularBufferAddress(program, circular_buffer->id(), scratch, x.offset_tiles * xtile);
             break;
         }

@@ -32,7 +32,7 @@ struct IndexerFusedDeviceOperation {
 
     // Given outputs, in-place refusal and the exchange scratch against the plan.
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    // The key fixes the plan and the scratch spec; only the given outputs are checked again.
+    // The key fixes the plan and the scratch spec; the given outputs and the scratch's placement are checked again.
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
 
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);

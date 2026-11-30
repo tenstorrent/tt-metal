@@ -33,13 +33,12 @@ constexpr uint32_t kDepthWqb = 1;  // q writer's wq_b depth ct arg (WQB_ON_WRITE
 constexpr uint32_t kDepthA = 2;
 constexpr uint32_t kDepthWpMax = 4;
 constexpr uint32_t kDepthPort = 8;
-constexpr bool kEarlyKRelay = true;
+constexpr bool kEarlyKRelay = true;  // kernel ct arg EARLY_K_RELAY; solve_blocking deepens cb_wp_block
 constexpr bool kWqbOnWriter = false;
 constexpr uint32_t kWqbReadAhead = 1;
 constexpr uint32_t kWqbNoc1Bank = 4;  // WQB_NOC1_BANKS = (4,), bank_stride map only
 constexpr uint32_t kRopeRowsMax = 2;
 constexpr uint32_t kDepthRope = 2;
-constexpr bool kQFp32Accumulate = true;
 constexpr uint32_t kRopeK = 6;
 constexpr uint32_t kMailboxSlotBytes = 16;
 constexpr uint32_t kMetaStride = 64;
@@ -129,7 +128,13 @@ Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1);
 // The memoized plan of (inputs, blocking); TT_FATALs where Plan.__init__ asserts.
 const Plan& plan_for(const PlanInputs& inputs, const Blocking& blocking);
 
-// Links usable on every hop of every TP group (discover_links), memoized per (mesh id, shape, fabric node ids,
+// The largest divisor of n at most cap (1 when none larger); TT_FATALs on a zero argument.
+uint32_t largest_divisor_le(uint32_t n, uint32_t cap);
+
+// The cores as merged rectangles.
+tt::tt_metal::CoreRangeSet merged(const std::vector<tt::tt_metal::CoreCoord>& cores);
+
+// Links usable on every hop of every TP group (discover_links), memoized per (mesh id, shape,
 // sp_axis, ring). Throws std::invalid_argument when a needed hop has no route or no link.
 uint32_t discover_links(const tt::tt_metal::distributed::MeshDevice& mesh, uint32_t sp_axis, bool ring);
 
