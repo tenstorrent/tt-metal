@@ -8,10 +8,13 @@
 //   accumulate_moments  : [RM: tilize] -> per channel tile, elementwise fp32 DEST accumulators S += x - k and
 //                         Q += x*(x - k) over every tile row of the window, one SFPU column collapse at the end
 //                         (moments_rows, raw LLK), then the fp32 shift correction Q2 = Q + (-k)*S per lane
-//                         -> S1' = Sigma (x - k), Q2 = Sigma (x - k)^2 in the chan CBs
-//   collapse            : matmul(chan row [1 x W], map [W x 1]) -> 2 local partial tiles (row 0 = group lanes)
+//                         -> S1' = Sigma (x - k), Q2 = Sigma (x - k)^2 in the chan CBs, each lane split into a
+//                         tf32-exact hi (row 0) + lo (row PARTIAL_LO_ROW) so no matmul truncates it
+//   collapse            : matmul(chan row [1 x W], map [W x 1]) -> 2 local partial tiles (row 0 = group lanes' hi,
+//                         row PARTIAL_LO_ROW their lo; the post-compute re-splits row 0)
 //   combine (root)      : finalize_raw (raw LLK): -k = (-1 tile) x [k row; zeros] into DEST 2 before the gather
-//                         wait, then (-1 tile) x gathered [R x 2] -> [-S1', -Q2] in DEST 0/1, finalized in the same
+//                         wait, then (-1 tile) x gathered [R x 2] (2 rows per sender: hi, lo; the matmul adds every
+//                         row) -> [-S1', -Q2] in DEST 0/1, finalized in the same
 //                         DEST window (raw SFPU, -inv_n) -> [rstd, (mean*rstd | mean'*rstd)] (stats page 1: rows
 //                         0..15 mean*rstd, rows 16..31 mean'*rstd, mean' = mean - k)
 //   expand              : two matmuls against the reader's gamma map (+ beta map), raw LLK (expand_matmul), in0
@@ -27,8 +30,10 @@
 // Q2 = Sigma (x - k)^2 (fp32, per lane, before any tf32 truncation),
 //   var = Q2/n - mean'^2,
 // whose operands carry no |k| factor (the Refinement 1 form T2/n - mean'*(mean' + k), T2 = Sigma x*(x - k), lost
-// 2^-11 * |k| * |mean - k| to the tf32 collapse; see changelog Refinement 13). The pilot (-k rows, cb_pilot_rows) is
-// held through pass 2 for the centred normalize.
+// 2^-11 * |k| * |mean - k| to the tf32 collapse; see changelog Refinement 13). Q2 / n ~ var + mean'^2 still cancels
+// by (var + mean'^2) / var for a pilot far from its group mean, so the moments cross both matmuls as hi + lo
+// (split_hi_lo_vector, Refinement 13 debug): ~2^-20 instead of 2^-10 of themselves. The pilot (-k rows,
+// cb_pilot_rows) is held through pass 2 for the centred normalize.
 // Every helper keeps its default INPUT_AND_OUTPUT data-format reconfig; the one boot is the matmul
 // contract compute_kernel_hw_startup<SrcOrder::Reverse>.
 
@@ -40,6 +45,7 @@
 #pragma GCC optimize("no-ipa-cp-clone")
 #endif
 #include <cstdint>
+#include <type_traits>
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -131,6 +137,11 @@ constexpr bool OPS = get_compile_time_arg_val(13) != 0;
 // Interleaved (Refinement 6): column slices per image; the last one holds VC_LAST valid channels (P when aligned).
 constexpr uint32_t GX = get_compile_time_arg_val(14);
 constexpr uint32_t VC_LAST = get_compile_time_arg_val(15);
+// Refinement 13 debug: gathered rows per sender (the plan's gather_rows; writer CT 16). 2: the partial travels as hi +
+// lo rows (exact sender sum); 1 (only plans the extra gathered rows would push off L1): lo folds back into the sums
+// row, which the root's sender sum reads as tf32 (one truncation stage, the collapse stays exact).
+constexpr uint32_t GATHER_ROWS = get_compile_time_arg_val(16);
+static_assert(GATHER_ROWS == 1 || GATHER_ROWS == 2, "gather rows per sender: 1 or 2");
 constexpr uint32_t OP_ROWS = 0xFFFF;
 constexpr uint32_t OP_STAGED = 1u << 16;
 constexpr uint32_t OP_SEG_END = 1u << 17;
@@ -423,8 +434,54 @@ sfpi_inline void shift_correct_vector() {
     const sfpi::vFloat nk = sfpi::dst_reg[96 + i];
     sfpi::dst_reg[32 + i] = sfpi::vFloat(sfpi::dst_reg[32 + i]) + nk * sfpi::vFloat(sfpi::dst_reg[i]);
 }
+// Refinement 13 debug, the exact moment collapse (split_hi_lo_vector): the collapse and the root's sender sum are
+// matmuls whose operands reach the FPU as tf32 (10 mantissa bits), so every moment lane lost 2^-11..2^-10 of itself
+// at each of the two stages. var = Q2/n - mean'^2 cancels Q2/n ~ var + mean'^2 down to var, so that truncation cost
+// ~2^-10 * 3 * mean'^2 / var of the variance: 1.7% for a pilot 2.3 std from a zero-mean group (the golden
+// 1x1x32x128 G4 fp32 cell). Each moment lane is therefore carried as hi + lo: hi = v with its 13 low mantissa bits
+// cleared (tf32-exact, so the FPU reads it whole) on the sums row, lo = v - hi (exact in fp32, |lo| < 2^-10 |v|) on
+// row PARTIAL_LO_ROW. Both matmuls keep rows apart (the collapse) or add every row (the sender sum: the gathered
+// pair holds each sender's hi and lo rows, GATHER_ROWS_PER_CORE), so the sums see v to ~2^-20 whatever the pilot.
+// ACC: lo adds onto the row instead of replacing it (the collapse output already carries the channel lanes' lo sum).
+constexpr uint32_t TF32_HI_MASK = 0xFFFFE000u;  // sign, exponent, the 10 mantissa bits srcA / srcB hold
+constexpr int PARTIAL_LO_ROW = 4;               // row-group 1 of faces 0 / 1: the same lanes as the sums row 0
+template <int I, bool ACC>
+sfpi_inline void split_hi_lo_vector() {
+    const sfpi::vFloat v = sfpi::dst_reg[I];
+    const sfpi::vFloat hi = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(v) & sfpi::vUInt(TF32_HI_MASK));
+    sfpi::dst_reg[I] = hi;
+    constexpr int LO = I + PARTIAL_LO_ROW / 2;  // sfpi index: 2 per row-group of 4 rows
+    if constexpr (ACC) {
+        sfpi::dst_reg[LO] = sfpi::vFloat(sfpi::dst_reg[LO]) + (v - hi);
+    } else {
+        sfpi::dst_reg[LO] = v - hi;
+    }
+}
+// The row-group-0 vectors (faces 0 / 1, both column parities) of the tile at sfpi offset OFF.
+template <int OFF, bool ACC>
+sfpi_inline void split_hi_lo_tile() {
+    split_hi_lo_vector<OFF + 0, ACC>();
+    split_hi_lo_vector<OFF + 1, ACC>();
+    split_hi_lo_vector<OFF + 8, ACC>();
+    split_hi_lo_vector<OFF + 9, ACC>();
+}
+// The collapse output (one partial tile at DEST 0): re-split its sums row, whose lanes are fp32 sums of hi values.
+sfpi_inline void split_partial_sfpu() { split_hi_lo_tile<0, true>(); }
+// GATHER_ROWS == 1: fold the lo row back into the sums row (fp32 add in DEST): the one gathered row carries v whole.
+template <int I>
+sfpi_inline void fold_lo_vector() {
+    sfpi::dst_reg[I] = sfpi::vFloat(sfpi::dst_reg[I]) + sfpi::vFloat(sfpi::dst_reg[I + PARTIAL_LO_ROW / 2]);
+}
+sfpi_inline void fold_partial_sfpu() {
+    fold_lo_vector<0>();
+    fold_lo_vector<1>();
+    fold_lo_vector<8>();
+    fold_lo_vector<9>();
+}
+
 // The end of the last window: shift correction (when the window captured -k), then the COL_MASK lane mask (which
-// also clears whatever the correction made of a padding lane's unspecified pilot value).
+// also clears whatever the correction made of a padding lane's unspecified pilot value), then the hi / lo split of
+// both moments (a window with no rows holds zeros, whose split is zero: nothing to do).
 sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int vc) {
     if (shift) {
         shift_correct_vector<0, 0>();
@@ -440,8 +497,27 @@ sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int 
             col_mask_vector<1, 1>(base, vc);
         }
     }
+    if (shift) {
+        split_hi_lo_tile<0, false>();   // S at DEST 0
+        split_hi_lo_tile<32, false>();  // Q at DEST 1
+    }
 }
 #endif
+
+// matmul_block PostComputeFn of the collapse (runs on every thread; the SFPU work is the math thread's).
+struct SplitPartialHiLo {
+    ALWI void operator()(uint32_t /* out_subblock_num_tiles: 1 */) const {
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(split_partial_sfpu, 0, ckernel::VectorMode::None)));
+    }
+};
+struct FoldPartialLo {
+    ALWI void operator()(uint32_t /* out_subblock_num_tiles: 1 */) const {
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(fold_partial_sfpu, 0, ckernel::VectorMode::None)));
+    }
+};
+using CollapsePostCompute = std::conditional_t<GATHER_ROWS == 2, SplitPartialHiLo, FoldPartialLo>;
 
 // rows tile rows of W tiles from ring tile row row0 of cb_input_tiles (row r, channel tile c at (row0 + r)*W + c).
 // Channel tiles c >= w_valid (a padded TILE slice) contribute nothing (their accumulators stay at DEST's zero).
@@ -839,7 +915,10 @@ ALWI void normalize_untilize_chunk(uint32_t rows_valid, bool centred) {
     cb_pop_front(x_cb, T);
 }
 
-// Collapse: [1 x W] per-channel row x the map [W x 1] (in1, resident, never popped) -> one tile.
+// Collapse: [1 x W] per-channel row x the map [W x 1] (in1, resident, never popped) -> one tile. The matmul keeps
+// rows apart, so the sums row adds the channel lanes' hi values and row PARTIAL_LO_ROW their lo values; the
+// post-compute re-splits the sums row for the root's tf32 sender sum (split_hi_lo_vector), or (GATHER_ROWS == 1)
+// folds the lo row back into it.
 ALWI void collapse_with_map(CircularBuffer& in0, CircularBuffer& map, CircularBuffer& out) {
     matmul_block<
         false,
@@ -848,7 +927,8 @@ ALWI void collapse_with_map(CircularBuffer& in0, CircularBuffer& map, CircularBu
         OutputCBLayout::SubblockMajor,
         matmul_config::InitMode::Short,
         InputPolicy::WaitAndPopPerKBlock,
-        InputPolicy::NoWaitNoPop>(in0, map, out, out, MatmulBlockShape::of(1, 1, 1, 1, W, 1));
+        InputPolicy::NoWaitNoPop,
+        CollapsePostCompute>(in0, map, out, out, MatmulBlockShape::of(1, 1, 1, 1, W, 1));
 }
 
 #ifdef TRISC_MATH

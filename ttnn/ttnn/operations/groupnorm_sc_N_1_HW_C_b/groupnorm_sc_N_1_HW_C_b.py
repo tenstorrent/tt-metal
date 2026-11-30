@@ -33,6 +33,8 @@ TUNING_OVERRIDES = {
     "max_resident_chunks": None,
     "chunk_tiles_target": None,
     "max_cores": None,
+    # Gathered rows per unit core (1 or 2); None = GATHER_ROWS_CHOICES (2 where it fits, else 1). Tests of the fallback.
+    "gather_rows": None,
     # Profiling only: compile the per-chunk device zones in (perf_instrumentation.hpp). No effect without the profiler.
     "chunk_zones": None,
 }
