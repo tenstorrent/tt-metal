@@ -40,8 +40,9 @@ void bind_clone_operation(nb::module_& mod) {
                * - BFLOAT8_B
                  - TILE
 
-            Converting the data type needs a TILE input. Converting to or from ``INT32`` is not supported: it is not
-            rejected, but gives wrong values.
+            Converting the data type needs a TILE input. Converting between an integer dtype (``INT32`` or ``UINT32``)
+            and a float dtype is not supported: it is not rejected, but gives wrong values. Converting between float
+            dtypes turns NaN into infinity and -0.0 into 0.0.
 
         Memory Support:
             - Interleaved: DRAM and L1
