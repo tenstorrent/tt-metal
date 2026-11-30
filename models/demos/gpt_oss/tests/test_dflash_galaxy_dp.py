@@ -59,8 +59,9 @@ def run_replicas(rings, cpus, users, out_dir):
             env[RESULT_ENV] = str(out_dir / f"replica{i}.json")
             env[BARRIER_ENV] = f"{len(rings)}:{out_dir / 'barrier'}"
             log = out_dir / f"replica{i}.log"
+            # its own JUnit report: the replicas would otherwise share pytest.ini's path (and its per-second CI suffix)
             cmd = [sys.executable, "-m", "pytest", str(BATCHED_TEST), "-k", f"users_{users}", "-s",
-                   "-p", "no:cacheprovider"]  # fmt: skip
+                   "-p", "no:cacheprovider", f"--junitxml={out_dir / f'replica{i}.xml'}"]  # fmt: skip
             with open(log, "w") as f:
                 procs.append((subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT,
                                                preexec_fn=galaxy_dp.pin(share)), log))  # fmt: skip
