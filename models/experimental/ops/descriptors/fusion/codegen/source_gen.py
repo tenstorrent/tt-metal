@@ -79,8 +79,7 @@ def _read_kernel_source(kernel_desc: "ttnn.KernelDescriptor") -> Tuple[str, Opti
         with open(resolved, "r") as f:
             return f.read(), os.path.dirname(resolved)
     raise FileNotFoundError(
-        f"Kernel source file not found: '{source}'. "
-        f"Looked for {resolved} inside TT_METAL_HOME ({home})."
+        f"Kernel source file not found: '{source}'. " f"Looked for {resolved} inside TT_METAL_HOME ({home})."
     )
 
 
