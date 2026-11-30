@@ -505,7 +505,7 @@ ttnn/cpp/ttnn/operations/normalization/ @tenstorrent/metalium-developers-mmfused
 ttnn/cpp/ttnn/operations/normalization/**/CMakeLists.txt @tenstorrent/metalium-developers-mmfusedreduce @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/reduction/ @tenstorrent/metalium-developers-mmfusedreduce
 ttnn/cpp/ttnn/operations/reduction/**/CMakeLists.txt @tenstorrent/metalium-developers-mmfusedreduce @tenstorrent/metalium-developers-infra
-ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/ @tenstorrent/cse-developer-ttnn @iwroszTT
+ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/ @tenstorrent/metalium-developers-gdn
 ttnn/cpp/ttnn/operations/transformer/sdpa/ @tenstorrent/metalium-developers-sdpa
 ttnn/cpp/ttnn/operations/transformer/sdpa_decode/ @tenstorrent/metalium-developers-sdpa
 ttnn/sources.cmake @mbezuljTT @ppetrovicTT @pavlepopovic
@@ -612,14 +612,14 @@ tests/ttnn/unit_tests/operations/experimental/test_attn_res_*.py @tenstorrent/me
 tests/ttnn/unit_tests/operations/experimental/test_sparse_kv_push.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py @tenstorrent/metalium-developers-sdpa
 tests/ttnn/unit_tests/operations/sdpa/ @tenstorrent/metalium-developers-sdpa
-tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_*.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_*.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/gdn_decode_test_utils.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule_api.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/nightly/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/fused_recurrent_gdn_goldens.json @tenstorrent/cse-developer-ttnn @iwroszTT
+tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_*.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_*.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/gdn_decode_test_utils.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule_api.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/nightly/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/fused_recurrent_gdn_goldens.json @tenstorrent/metalium-developers-gdn
 
 # OP docs examples
 tests/ttnn/docs_examples/test_backward_examples.py @tenstorrent/metalium-developers-eltwise
