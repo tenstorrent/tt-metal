@@ -2,7 +2,7 @@
 # t1046: the start frames of the 6 s start-frame cell. VERDICT.txt records no start-frame cell of the base model, so
 # (spec, step 1) each seed's start frame is frame 0 of its cache-off 6 s text clip of the cam-6s cell
 # (out_cam6_f158/t2v_<cam>_s<seed>_off.mp4, 1344x768), saved as PNG beside a cases.json with the same two prompts.
-#   nice -n 15 fasth3-cpu bash frames1046.sh      a rerun changes nothing
+#   nice -n 19 fasth3-cpu bash frames1046.sh      a rerun changes nothing
 set -euo pipefail
 R=/home/smarton/fasth3/data/t927; SRC=$R/out_cam6_f158; DST=$R/cases-kf6; CAM=/home/smarton/fasth3/data/t932/cases-cam
 mkdir -p $DST

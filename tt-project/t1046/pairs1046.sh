@@ -2,10 +2,10 @@
 # t1046: playable side-by-side pairs of the 6 s start-frame cell (from t1041/build_pairs.sh). Left = cache off,
 # right = cache on (0.06276), each half 640 px wide and labelled in the picture, the left clip's sound. All pairs of
 # the out folder are built (a pair already built is skipped); README-pairs.txt names the worst three and the two
-# typical pairs of pick.json (table1046.py) first. Host CPU only, through fasth3-cpu under nice -n 15.
+# typical pairs of pick.json (table1046.py) first. Host CPU only, through fasth3-cpu under nice -n 19.
 #   bash pairs1046.sh <out folder> <sheet folder>
 SRC=${1:?out folder}; OUT=${2:?sheet folder}
-CPU="nice -n 15 $(cd "$(dirname "$0")/../harness/bin" && pwd)/fasth3-cpu"
+CPU="nice -n 19 $(cd "$(dirname "$0")/../harness/bin" && pwd)/fasth3-cpu"
 FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
 mkdir -p "$OUT"; rc=0
 for off in $SRC/*_off.mp4; do
