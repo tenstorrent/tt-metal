@@ -347,6 +347,25 @@ ttnn::Tensor PerformView(
     if (logical_shape.rank() == 1) {
         return ttnn::experimental::view(tensor, logical_shape);
     }
+    // A TILE tensor padded past the next tile multiple (e.g. by tilize_with_val_padding) keeps its tiles where they are
+    // in a view. When the last two dims don't change, the view keeps the input's padded last two dims and so reads the
+    // same tiles; a padded shape rebuilt from the logical shape would read one slice's padding as the next slice.
+    const auto& input_logical_shape = tensor.logical_shape();
+    if (tensor.layout() == ttnn::TILE_LAYOUT && input_logical_shape.rank() >= 2 &&
+        logical_shape[-1] == input_logical_shape[-1] && logical_shape[-2] == input_logical_shape[-2]) {
+        const auto& input_padded_shape = tensor.padded_shape();
+        const auto& tile = tensor.tensor_spec().tile();
+        const auto round_up = [](uint32_t value, uint32_t multiple) {
+            return (value + multiple - 1) / multiple * multiple;
+        };
+        if (input_padded_shape[-2] != round_up(input_logical_shape[-2], tile.get_height()) ||
+            input_padded_shape[-1] != round_up(input_logical_shape[-1], tile.get_width())) {
+            ttsl::SmallVector<uint32_t> view_padded_shape(logical_shape.cbegin(), logical_shape.cend());
+            view_padded_shape[view_padded_shape.size() - 2] = input_padded_shape[-2];
+            view_padded_shape[view_padded_shape.size() - 1] = input_padded_shape[-1];
+            return ttnn::experimental::view(tensor, logical_shape, ttnn::Shape(view_padded_shape));
+        }
+    }
     if (tensor.layout() == ttnn::TILE_LAYOUT &&
         (logical_shape[-1] % tile_first_dim != 0 || logical_shape[-2] % tile_second_dim != 0)) {
         return ttnn::experimental::view(tensor, logical_shape, compute_padded_shape(logical_shape));
