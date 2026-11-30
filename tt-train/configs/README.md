@@ -62,7 +62,7 @@ Optimizer is configured inline under `training_config.optimizer`. See [Optimizer
 | `precision.master_dtype` | str | unset | Dtype trainable parameters (the master weights) are stored in: `"bfloat16"` or `"float32"`. `"float32"` gives fp32 master weights with fused `AdamW`; forward and backward still run in bf16. Not PyTorch FSDP2's `param_dtype`, which is the compute dtype. See [fp32 master weights](../docs/MIXED_PRECISION.md#fp32-master-weights). Unset keeps the model's dtype (bf16) |
 | `precision.reduce_dtype` | str | unset | Dtype gradients are summed in: `"float32"` sums them in fp32 across devices (the DDP sync writes a bf16 gradient's mean in bf16, FSDP keeps its mean shard in fp32) and over micro-batches, where a module parameter's gradient becomes fp32; `"bfloat16"` and unset keep the bf16 sums. See [Gradient reduction in fp32](../docs/MIXED_PRECISION.md#gradient-reduction-in-fp32) and [fp32 gradient accumulation](../docs/MIXED_PRECISION.md#fp32-gradient-accumulation) |
 
-Any other key under `precision`, or a `precision` that isn't a map, stops the run with an error. GRPO, and `SFTTrainer` given an optimizer dict, don't apply `precision` yet (a later PR covers them): they keep the model's dtype and the bf16 sums. In 2- and 3-tier training, the aggregators sum the workers' gradients in bf16 whatever `reduce_dtype` says.
+Any other key under `precision`, or a `precision` that isn't a map, stops the run with an error. The config parsers check the block before the model is built (`ttml.common.config.TrainingConfig`, which exposes it as `.precision`, and the `nano_gpt` runner's `parse_config`). It is applied once per run: by `create_optimizer` given the whole config (`train.py`), by `SFTTrainer` given it as `precision=` and by `GRPOTrainer` from `GRPOConfig.precision` (which `get_grpo_config` reads from this block), by the `nano_gpt` runner and by the 3-tier optimizer worker. In 2- and 3-tier training, the aggregators sum the workers' gradients in bf16 whatever `reduce_dtype` says.
 
 ### Example
 ```yaml
@@ -105,12 +105,15 @@ Device mesh and distributed training configuration.
 |-----------|------|---------|-------------|
 | `enable_ddp` | bool | false | Enable Distributed Data Parallelism |
 | `enable_tp` | bool | false | Enable Tensor Parallelism |
+| `enable_sp` | bool | false | Megatron sequence parallelism on top of TP: the residual stream is sharded along the sequence across the TP axis. Requires `enable_tp`; Llama only; read by `train.py` only |
 | `enable_cp` | bool | false | Enable Context Parallelism (C++ `nano_gpt` runner only) |
 
 ### Constraints
-- DDP and TP can be combined on a 2D mesh (e.g. `mesh_shape: [4, 8]` with `enable_ddp: true` and `enable_tp: true`)
+- DDP and TP can be combined on a 2D mesh (e.g. `mesh_shape: [4, 8]` with `enable_ddp: true` and `enable_tp: true`).
+  The C++ GPT-2 is the exception: its TP layers span the whole mesh, so at most one mesh axis can be larger than 1
 - For DDP: batch_size must be divisible by number of DDP devices
 - For TP: vocab_size is automatically rounded up to be divisible by (num_devices * 32)
+- For SP: the sequence length must be divisible by (TP devices * 32)
 
 ### Device Mesh Shapes
 - Single-device (N150, P150): [1, 1]
