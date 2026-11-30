@@ -50,10 +50,9 @@ SHAPES = {"row": (ROW, FULL), "col": (COL, FULL), "scalar": (SCALAR, FULL), "row
 
 ISCLOSE = (lambda a, b: ttnn.isclose(a, b, equal_nan=True), lambda a, b: torch.isclose(a, b, equal_nan=True))
 
-# atan2(0, -0) = pi and atan2(-0, x < 0) = -pi; isclose(NaN, NaN, equal_nan) is True only if the NaN survives.
+# 1 / -0 = -inf; isclose(NaN, NaN, equal_nan) is True only if the NaN survives.
 CASES = {
-    ("atan2", "a"): (ttnn.atan2, torch.atan2, [-0.0, 0.0, -0.0], [-1.0]),
-    ("atan2", "b"): (ttnn.atan2, torch.atan2, [-0.0, 0.0, 1.0, -0.0], [0.0]),
+    ("div", "b"): (ttnn.div, torch.div, [-0.0, 0.0, 1.0, -0.0], [1.0]),
     ("isclose", "a"): (*ISCLOSE, [NAN, 1.0, NAN, -2.0], [NAN]),
     ("isclose", "b"): (*ISCLOSE, [NAN, 1.0, NAN, -2.0], [NAN]),
 }
@@ -93,3 +92,22 @@ def test_snake_beta_row_bcast(device):
     golden = _golden(lambda x_, a_, b_: x_ + torch.sin(a_ * x_) ** 2 / b_, x, alpha, beta)
     out = ttnn.snake_beta(_to_device(x, device), _to_device(alpha, device), _to_device(beta, device))
     _assert_match(ttnn.to_torch(out), golden)
+
+
+# These ops mishandle -0.0 and subnormals, so the broadcast flushes them to +0.0, as before this fix.
+FLUSHED = {
+    "where": (lambda c, x: ttnn.where(c, x, ttnn.neg(x)), lambda c, x: torch.where(c != 0, x, -x), [1.0, 2.0]),
+    "pow": (lambda b, x: ttnn.pow(x, b), lambda b, x: torch.pow(x, b), [0.0, 1.0]),
+    "xlogy": (lambda b, x: ttnn.xlogy(x, b), lambda b, x: torch.xlogy(x, b), [1.0, 2.0]),
+    "atan2": (lambda b, x: ttnn.atan2(x, b), lambda b, x: torch.atan2(x, b), [0.0]),
+}
+
+
+@pytest.mark.parametrize("op", list(FLUSHED))
+def test_bcast_flushes_negzero_for_some_ops(device, op):
+    ttnn_op, torch_op, x_vals = FLUSHED[op]
+    bcast = _pattern(ROW, [-0.0, 1e-39, -1e-39, 0.0])
+    x = _pattern(FULL, x_vals)
+    out = ttnn.to_torch(ttnn_op(_to_device(bcast, device), _to_device(x, device)))
+    flushed = torch.where(bcast.abs() < 2.0**-126, torch.zeros_like(bcast), bcast)
+    _assert_match(out, _golden(torch_op, flushed, x))

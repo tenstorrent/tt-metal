@@ -65,7 +65,8 @@ ALWI void process_tile(
 
         tile_regs_acquire();
         reconfig_data_format_srca(cb_in0, CB_ROW);
-        unary_bcast_init<BroadcastType::ROW>(CB_ROW);
+        // where tests the condition's raw bits, so its -0.0 and subnormals must read as +0.0 (false).
+        unary_bcast_init<BroadcastType::ROW, DST_ACCUM_MODE, false, row_dst_offset != 0>(CB_ROW);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
             unary_bcast<BroadcastType::ROW>(CB_ROW, i, i * 3 + row_dst_offset);
         }

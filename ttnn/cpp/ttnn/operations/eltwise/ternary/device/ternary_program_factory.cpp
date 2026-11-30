@@ -1565,6 +1565,9 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         kernel_defines["BCAST_A"] = pred_is_bcast ? "1" : "0";
         kernel_defines["BCAST_B"] = true_is_bcast ? "1" : "0";
         kernel_defines["BCAST_C"] = false_is_bcast ? "1" : "0";
+        // where tests the condition's raw bits, so its -0.0 and subnormals must read as +0.0 (false).
+        kernel_defines["BCAST_A_FLUSH_ZEROS"] =
+            operation_attributes.ternary_op_type == TernaryOpType::WHERE ? "1" : "0";
     } else if (
         (variant == TernaryVariant::TTS || variant == TernaryVariant::TST) &&
         (broadcast_type == TernaryBroadcastType::COL_BCAST || broadcast_type == TernaryBroadcastType::ROW_COL_BCAST)) {

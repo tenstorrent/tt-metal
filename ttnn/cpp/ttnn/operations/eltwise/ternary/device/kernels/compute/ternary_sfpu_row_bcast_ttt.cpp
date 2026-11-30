@@ -26,11 +26,11 @@
 #include "experimental/kernel_args.h"
 
 // Wormhole MOVB2D needs SrcA on the broadcast operand; with all-bf16 operands these reconfigs are skipped.
-template <bool is_bcast>
+template <bool is_bcast, bool flush_zeros = false>
 ALWI void load_operand(const uint32_t dfb_id, const uint32_t dst_index) {
     if constexpr (is_bcast) {
         reconfig_data_format(dfb::in_a, dfb_id, dfb::in_a, dfb_id);
-        unary_bcast_init<BroadcastType::ROW>(dfb_id);
+        unary_bcast_init<BroadcastType::ROW, DST_ACCUM_MODE, false, !flush_zeros>(dfb_id);
         unary_bcast<BroadcastType::ROW>(dfb_id, 0, dst_index);
         reconfig_data_format(dfb_id, dfb::in_a, dfb_id, dfb::in_a);
     } else {
@@ -63,7 +63,7 @@ void kernel_main() {
         tile_regs_acquire();
 
         // Load A -> DST[0], B -> DST[1], C -> DST[2]
-        load_operand<BCAST_A != 0>(dfb::in_a, 0);
+        load_operand<BCAST_A != 0, BCAST_A_FLUSH_ZEROS != 0>(dfb::in_a, 0);
         load_operand<BCAST_B != 0>(dfb::in_b, 1);
         load_operand<BCAST_C != 0>(dfb::in_c, 2);
 

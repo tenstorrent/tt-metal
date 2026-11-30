@@ -95,7 +95,7 @@ void kernel_main() {
 #endif
         tile_regs_acquire();
         reconfig_data_format_srca(cb_srca_home, cb_bcast);
-        unary_bcast_init<BroadcastType::ROW>(cb_bcast);
+        unary_bcast_init<BroadcastType::ROW, DST_ACCUM_MODE, false, !BCAST_FLUSH_ZEROS>(cb_bcast);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
             unary_bcast<BroadcastType::ROW>(cb_bcast, i, i * 2 + bcast_dst_offset);
         }

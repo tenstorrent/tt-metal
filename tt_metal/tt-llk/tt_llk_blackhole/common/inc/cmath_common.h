@@ -116,11 +116,11 @@ inline void _configure_preserve_zero_flag_state_()
 // 16-bit integer datums survive the move. Exception: fp8 (e4m3 / e5m2) sources widen into a SrcA datum
 // whose zero carries a nonzero high residual, so preserve would read it back as ~2^-15; those must be
 // flushed (zero-substituted) to produce a clean 0. Src format carries extra high bits, so mask to 0x1F.
-inline void _configure_copy_zero_flag_state_(const std::uint32_t src_dst_format)
+inline void _configure_copy_zero_flag_state_(const std::uint32_t src_dst_format, const bool preserve = true)
 {
     const std::uint32_t fmt = src_dst_format & 0x1F;
     const bool flush_fp8    = (fmt == static_cast<std::uint32_t>(DataFormat::Fp8_e4m3)) || (fmt == static_cast<std::uint32_t>(DataFormat::Lf8));
-    _configure_src_zero_flag_(!flush_fp8);
+    _configure_src_zero_flag_(preserve && !flush_fp8);
 }
 
 // After a raw cfg write that bypassed the setter, mark the tracked value unknown so the next

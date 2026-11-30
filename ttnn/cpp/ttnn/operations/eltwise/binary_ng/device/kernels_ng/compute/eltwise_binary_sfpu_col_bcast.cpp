@@ -77,7 +77,7 @@ ALWI void process_tile(
 #endif
         tile_regs_acquire();
         reconfig_data_format_srca(cb_srca_home, cb_bcast);
-        unary_bcast_init<BroadcastType::COL, DST_ACCUM_MODE, true /*exact_col_bcast*/>(cb_bcast);
+        unary_bcast_init<BroadcastType::COL, DST_ACCUM_MODE, !BCAST_FLUSH_ZEROS, !BCAST_FLUSH_ZEROS>(cb_bcast);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
             unary_bcast<BroadcastType::COL>(cb_bcast, i, i * 2 + bcast_dst_offset);
         }

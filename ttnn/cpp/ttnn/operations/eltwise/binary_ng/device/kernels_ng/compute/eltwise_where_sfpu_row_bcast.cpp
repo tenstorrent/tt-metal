@@ -65,7 +65,8 @@ void kernel_main() {
 
         tile_regs_acquire();
         reconfig_data_format_srca(cb_in0, cb_bcast);
-        unary_bcast_init<BroadcastType::ROW>(cb_bcast);
+        // where tests the condition's raw bits, so its -0.0 and subnormals must read as +0.0 (false).
+        unary_bcast_init<BroadcastType::ROW, DST_ACCUM_MODE, false, bcast_dst_offset != 0>(cb_bcast);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
             unary_bcast<BroadcastType::ROW>(cb_bcast, i, i * 3 + bcast_dst_offset);
         }
