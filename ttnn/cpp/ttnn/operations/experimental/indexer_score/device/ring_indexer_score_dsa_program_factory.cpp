@@ -475,6 +475,10 @@ ProgramDescriptor build_ring_program_descriptor(
     reader_kernel.core_ranges = core_ranges;
     reader_kernel.compile_time_args = reader_ct;
     reader_kernel.config = ReaderConfigDescriptor{};
+    // Only when set, so the reader of every caller that leaves it unset is compiled exactly as before.
+    if (args.query_slab_rows.has_value()) {
+        reader_kernel.defines.emplace_back("INDEXER_QUERY_SLAB_ROWS", std::to_string(*args.query_slab_rows));
+    }
 
     KernelDescriptor writer_kernel{};
     writer_kernel.kernel_source = kdir + "writer_indexer_score.cpp";

@@ -877,8 +877,12 @@ class ttMLA:
         # (sparse_kv_push.py), on meshes the push can route and caches whose blocks it fits; elsewhere they gather the
         # whole prefix.
         self._push = None
-        # One chip's rows of a chunk: the cache's block-cyclic block.
-        push_stripe_chunk = self.active_seq_len_local // self.tp_factor
+        # One chip's rows of a chunk: the cache's block-cyclic block (the cache's own chunk's when this stack's pass
+        # holds fewer rows than the cache's period: tt/hy4/restripe.py).
+        restripe = self.tt_ccl.cache_restripe
+        push_stripe_chunk = (
+            restripe.cache_block if restripe is not None else self.active_seq_len_local // self.tp_factor
+        )
         if (
             self._sparse_kv_gather_buffer is not None
             and ttMLA.push_matches_stripe_order(self.sp_axis)
@@ -1923,6 +1927,25 @@ class ttMLA:
         )
 
         tt_kv_rope = self._apply_rope(tt_kv_rope, rope_tensors, kv_actual_isl, metadata=metadata)
+
+        restripe = self.tt_ccl.cache_restripe
+        if restripe is not None:
+            # A pass of fewer rows than the cache's period: hand the writer the SP rank's slab of the CACHE's
+            # geometry (tt/hy4/restripe.py): the pass's rows gathered over SP, then a row gather by the pass's index.
+            assert self._has_indexer and not return_kv_intermediates, "a short pass (cache_chunk): the sparse path only"
+            if metadata is None:
+                restripe.ensure(kv_actual_isl or 0)
+            kv = ttnn.concat([tt_kv_nope, tt_kv_rope], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(tt_kv_nope)
+            ttnn.deallocate(tt_kv_rope)
+            slab = restripe.rows(kv, "kv")
+            ttnn.deallocate(kv)
+            rows, split = restripe.cache_slab, self.kv_lora_rank
+            tt_kv_nope = ttnn.slice(slab, [0, 0, 0, 0], [1, 1, rows, split], memory_config=latent_mem)
+            tt_kv_rope = ttnn.slice(
+                slab, [0, 0, 0, split], [1, 1, rows, split + self.qk_rope_head_dim], memory_config=kv_mem
+            )
+            ttnn.deallocate(slab)
 
         if return_kv_intermediates:
             # post-RMSNorm latent ([.., 512]) and post-RoPE k_pe ([.., 64]); clone before concat.
@@ -2984,6 +3007,7 @@ class ttMLA:
         # k_chunk_size must be a multiple of 32 that divides TOPK (prod TOPK=2048 → 128).
         k_chunk = next((c for c in (128, 64, 32) if idx.shape[-1] % c == 0), 32)
         # A compact (pushed) buffer is addressed by slot directly, with no block-cyclic remap.
+        restripe = self.tt_ccl.cache_restripe
         block_cyclic = (
             {}
             if compact
@@ -2991,6 +3015,8 @@ class ttMLA:
                 block_cyclic_sp_axis=self.sp_axis,
                 block_cyclic_chunk_local=block_cyclic_chunk_local,
                 block_cyclic_cache_tp_sharded=True,
+                # (a short pass: the remap's layout is the cache's SP slab, not the slab q comes from)
+                **({} if restripe is None else {"block_cyclic_cache_chunk_local": restripe.cache_slab}),
             )
         )
         attention = lambda: ttnn.transformer.sparse_sdpa(
@@ -3069,6 +3095,8 @@ class ttMLA:
         stripes = self.sp_factor * self.tp_factor
         # Block-cyclic storage is meaningful only in whole global slabs; the slab is sp-wide because
         # block_cyclic_chunk_local is the per-SP-ROW width (each chip holds 1/tp of it).
+        if self.tt_ccl.cache_restripe is not None:  # (a short pass: the cache's slab, not this stack's chunk's)
+            block_cyclic_chunk_local = self.tt_ccl.cache_restripe.cache_slab
         slab_global = block_cyclic_chunk_local * self.sp_factor
         # Trace-safe extent: populated_global GROWS per chunk, so a capture would bake this chunk's value
         # into the gather's runtime args and every replay would re-gather only the captured prefix, leaving

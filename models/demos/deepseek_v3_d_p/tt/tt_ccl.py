@@ -186,6 +186,10 @@ class TT_CCL:
         self.sparse_mla_overlap_resources: SparseMlaOverlapResources | None = None
 
         self.sparse_kv_push_planner = None  # SparseKvPushPlanner, created on first use
+        # A stack whose pass holds fewer rows than the caches' block-cyclic period: its cache-facing geometry and
+        # re-striped writes (tt/hy4/restripe.py CacheRestripe; set by the runtime before the model is built). None:
+        # the stack's chunk is the caches' chunk, every model's default.
+        self.cache_restripe = None
 
         # The routed expert / combine_fabric2d overlap's fwd_arrived, final_arrived and expert_go, shared by every
         # MoE layer. Created on first use; see get_combine_overlap_semaphores.
