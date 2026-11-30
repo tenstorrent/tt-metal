@@ -754,7 +754,27 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
                 return false;
             }
             break;
-        default: return false;
+        // The native factory runs no other op on Quasar.
+        case BinaryOpType::DIV_FLOOR:
+        case BinaryOpType::DIV_TRUNC:
+        case BinaryOpType::FMOD:
+        case BinaryOpType::BITWISE_XOR:
+        case BinaryOpType::BITWISE_AND:
+        case BinaryOpType::BITWISE_OR:
+        case BinaryOpType::LEFT_SHIFT:
+        case BinaryOpType::RIGHT_SHIFT:
+        case BinaryOpType::LOGICAL_RIGHT_SHIFT:
+        case BinaryOpType::QUANT:
+        case BinaryOpType::REQUANT:
+        case BinaryOpType::DEQUANT:
+        case BinaryOpType::GCD:
+        case BinaryOpType::LCM:
+        case BinaryOpType::ADDALPHA:
+        case BinaryOpType::SUBALPHA:
+        case BinaryOpType::XLOGY:
+        case BinaryOpType::WHERE_TST:
+        case BinaryOpType::WHERE_TTS:
+        case BinaryOpType::ISCLOSE: return false;
     }
     // In fp32 the reader fills a broadcast a in software, and no op but the six base ops is validated on a filled a.
     const SubtileBroadcastType bcast = attributes.subtile_broadcast_type;
@@ -803,8 +823,8 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
 
     // is_binary_sfpu_op sees only the INPUT dtypes, so add(bf16, bf16, dtype=float32) reaches here with
     // is_sfpu false. data_type(), not dtype(), on TensorSpec.
-    // A narrowing output (fp32 in, bf16 out) runs the fp32 program, and the packer rounds the 32-bit DST to bf16. A
-    // widening output (bf16 in, fp32 out) runs with a 32-bit DST, where no bf16 rounding hides an error of the chain,
+    // A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation rounds it to bf16.
+    // A widening output (bf16 in, fp32 out) runs with a 32-bit DST, where no bf16 rounding hides an error of the chain,
     // so it takes only the ops validated with it, multiply and divide only on the SFPU kernel, and no user activation.
     // A compare writes 0 or 1, which each format holds exactly.
     // The unpacker decodes MX to Float16_b, and the packer encodes MX from a 16-bit or a 32-bit DST. MX in with an

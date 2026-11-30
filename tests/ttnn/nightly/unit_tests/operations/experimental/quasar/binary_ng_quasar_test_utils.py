@@ -183,6 +183,11 @@ def _sfpu_multiply_bf16(a, b):
     return _truncate_to_bf16(a.float() * b.float())
 
 
+def _sfpu_square_bf16(x):
+    """SQUARE on the SFPU in a 16-bit DST: the float32 square with its low 16 bits dropped."""
+    return (x.float() * x.float()).contiguous().view(torch.int32).bitwise_and(-65536).view(torch.float32)
+
+
 # The bf16 sum as Quasar rounds it: twice, as the hardware and ttsim do.
 _FPU_ADD_ROUNDINGS = (_fpu_add_bf16,)
 

@@ -38,13 +38,16 @@ import torch
 
 import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
+    _ULP,
     _add_goldens,
     _fpu_add_bf16,
     _fpu_aligned_sum,
     _matches_none,
     _run,
+    _sfpu_square_bf16,
     bound_kernel_sources,
 )
+from tests.ttnn.utils_for_testing import assert_with_pcc
 from tt_py_test_utils_common.utility_functions import is_quasar
 
 # The benchmark shape: 32x40 tiles = 1280 tiles, ~40/core on the Quasar simulator's 8x4 worker grid.
@@ -810,14 +813,14 @@ def _config_params(configs, cases):
 # borrows from L1, and whether its reader skips pad slots. The child checks it on an entry's first run, as it checks
 # "modes", from the JIT files of the one binary_ng reader and writer. No JIT file records the shard width or the stride.
 
-# Same shape as _ARM_SRC: a fixed child script, parameters as JSON in the environment. ARM_EXPECT names the factory
-# every op in the child must have bound: "qsr" for native, "dfb" for the fallback. The strategy "l1" or "dram" places a
-# tensor interleaved, and then the shard shape and range are None. The strategies "dram_height", "dram_width" and
-# "dram_block" shard it over all DRAM banks, and then the range is None. A shard entry may carry a sixth element, a dict
-# of options: "out" gives the output its own placement (otherwise it takes the inputs'), "b" does the same for b,
-# "output_tensor" supplies a preallocated output with its own placement, "in_place" adds b into a with add_, "grid" (x0,
-# y0, x1, y1) runs the op on that sub-core grid, "op" runs "subtract", "multiply", "divide", "maximum", "minimum" or
-# "multiply_fast" (multiply in fast and approximate mode) instead of add, "dtype": "float32" runs it on fp32 operands
+# Same shape as _ARM_SRC: a fixed child script, parameters as JSON in the environment. ARM_EXPECT is "qsr": every op in
+# the child must have bound the native kernels. The strategy "l1" or "dram" places a tensor interleaved, and then the
+# shard shape and range are None. The strategies "dram_height", "dram_width" and "dram_block" shard it over all DRAM
+# banks, and then the range is None. A shard entry may carry a sixth element, a dict of options: "out" gives the output
+# its own placement (otherwise it takes the inputs'), "b" does the same for b, "output_tensor" supplies a preallocated
+# output with its own placement, "in_place" adds b into a with add_, "grid" (x0, y0, x1, y1) runs the op on that
+# sub-core grid, "op" runs "subtract", "multiply", "divide", "maximum", "minimum" or "multiply_fast" (multiply in fast
+# and approximate mode) instead of add, "dtype": "float32" runs it on fp32 operands
 # and output (with "op" add, subtract, multiply, divide, maximum or minimum, and "act" None, "lhs", "rhs" or "relu"),
 # and "act" chains SQUARE on a ("lhs"), on b ("rhs"), on both ("both") or on the result ("post"), a lone RELU on the
 # result ("relu"), RELU on a ("relu_lhs"), or SQUARE on a and RELU on the result ("relu_chain"). "out" may also be
@@ -1082,8 +1085,6 @@ dfb = [s for s in binary_ng if "kernels_dfb/" in s]
 other = len(binary_ng) - len(qsr) - len(dfb)
 if EXPECT == "qsr" and (dfb or other or not qsr):
     failures.append("expected every op on kernels_qsr, bound qsr={} dfb={} other={}".format(len(qsr), len(dfb), other))
-if EXPECT == "dfb" and (qsr or other or not dfb):
-    failures.append("expected every op on kernels_dfb, bound qsr={} dfb={} other={}".format(len(qsr), len(dfb), other))
 if EXPECT_NEOS or EXPECT_DMS:
     # A Neo ran the compute on a core when one of its TRISCs recorded a kernel zone there, and a DM core
     # ran a reader or writer thread when it recorded one.
@@ -3594,10 +3595,6 @@ def _device_unary(device, op, x, dtype):
     return ttnn.to_torch(op(t)).float()
 
 
-def _sfpu_square_bf16(x):
-    return (x.float() * x.float()).contiguous().view(torch.int32).bitwise_and(-65536).view(torch.float32)
-
-
 def _gelu(t):
     return ttnn.gelu(t, fast_and_approximate_mode=False)
 
@@ -3655,6 +3652,17 @@ _CHAIN_OPS = {
     "pow": ("pow", {}, "pow"),
     "atan2": ("atan2", {}, "signed"),
     **{op: (op, {}, "cmp") for op in _COMPARES},
+}
+# The model takes exp, log, sqrt, gelu and the reciprocal from the device's own unary ops, so it cannot see a wrong one.
+# torch checks these ops' results: by PCC, and by a bound that also sees a constant scale or offset. Measured on ttsim
+# v1.17.0, bf16 needs atol 0.011 at rtol 2^-6, and fp32 no atol at rtol 1e-5.
+_TORCH_CHAIN_TOL = {"bfloat16": (2**-6, 0.03), "float32": (1e-4, 1e-5)}
+_TORCH_CHAINS = {
+    "logaddexp": torch.logaddexp,
+    "logaddexp2": torch.logaddexp2,
+    "hypot": torch.hypot,
+    "bias_gelu": lambda a, b: torch.nn.functional.gelu(a + b),
+    "divide_fast": lambda a, b: a / b,
 }
 _ALL_FORMS = ("tt", "ts", "row", "col", "scalar")
 _NO_SCALAR = ("tt", "row", "col", "scalar")
@@ -3747,6 +3755,13 @@ def test_native_op_chains_match_the_model(device, op, dtype, form):
     else:
         differ = _matches_none(got, [_chain_model(device, op, dtype_tt, a_full, b_full)])
     assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from the model"
+    if op in _TORCH_CHAINS:
+        ref = _TORCH_CHAINS[op](a_full.double(), b_full.double()).float()
+        assert_with_pcc(ref, got.float(), 0.999)
+        rtol, atol = _TORCH_CHAIN_TOL[dtype]
+        assert torch.allclose(
+            got.float(), ref, rtol=rtol, atol=atol
+        ), f"max |got - torch| {(got.float() - ref).abs().max()}"
     assert [s for s in bound if "/kernels_dfb/" in s] == [], f"the op bound the Metal 2.0 kernels: {bound}"
     assert (
         len([s for s in bound if "/kernels_qsr/" in s]) == 3
@@ -3800,17 +3815,21 @@ def test_native_remainder_scalar_matches_torch(device, dtype, act):
 
 # The message of the factory selection when no factory takes an op (a regular expression).
 _NOT_SUPPORTED = r"binary op \w+ is not supported for a DataType::"
-# name -> (the op, the input dtype, the output dtype or None for the input's, b a "tensor" or a Python "scalar")
+# name -> (the op, the input dtype, the output dtype or None for the input's, b a "tensor" or a Python "scalar", a's
+# shape; b's is (64, 64))
 _REFUSED_CASES = {
     # The Metal 2.0 factory computes these wrong: hypot in every element (up to 24,875 ULP), bias_gelu near a zero
     # result, and the widening logaddexp, logaddexp2 and bias_gelu by up to 1.9e9 ULP.
-    "hypot-float32": ("hypot", "float32", None, "tensor"),
-    "bias_gelu-float32": ("bias_gelu", "float32", None, "tensor"),
-    "logaddexp-bfloat16-to-float32": ("logaddexp", "bfloat16", "float32", "tensor"),
-    "logaddexp2-bfloat16-to-float32": ("logaddexp2", "bfloat16", "float32", "tensor"),
-    "bias_gelu-bfloat16-to-float32": ("bias_gelu", "bfloat16", "float32", "tensor"),
+    "hypot-float32": ("hypot", "float32", None, "tensor", (64, 64)),
+    "bias_gelu-float32": ("bias_gelu", "float32", None, "tensor", (64, 64)),
+    "logaddexp-bfloat16-to-float32": ("logaddexp", "bfloat16", "float32", "tensor", (64, 64)),
+    "logaddexp2-bfloat16-to-float32": ("logaddexp2", "bfloat16", "float32", "tensor", (64, 64)),
+    "bias_gelu-bfloat16-to-float32": ("bias_gelu", "bfloat16", "float32", "tensor", (64, 64)),
     # The Metal 2.0 factory cannot build this on Quasar: remainder beside a tensor b.
-    "remainder-bfloat16": ("remainder", "bfloat16", None, "tensor"),
+    "remainder-bfloat16": ("remainder", "bfloat16", None, "tensor", (64, 64)),
+    # In fp32 the reader fills a broadcast a, and only the six base ops are validated on a filled a. The Metal 2.0
+    # factory refuses this class on Quasar too.
+    "rsub-float32-row_a": ("rsub", "float32", None, "tensor", (1, 64)),
 }
 
 
@@ -3818,11 +3837,11 @@ _REFUSED_CASES = {
 @pytest.mark.parametrize("name", list(_REFUSED_CASES))
 def test_native_refused_op_raises(device, expect_error, name):
     """An op that the native gate refuses raises the "not supported" error, and binds no binary_ng kernel."""
-    op, dtype, out_dtype, b_form = _REFUSED_CASES[name]
+    op, dtype, out_dtype, b_form, a_shape = _REFUSED_CASES[name]
     cfg = dict(
         dtype=getattr(ttnn, dtype), layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
-    ta = ttnn.from_torch(torch.rand((64, 64)) + 0.5, **cfg)
+    ta = ttnn.from_torch(torch.rand(a_shape) + 0.5, **cfg)
     tb = ttnn.from_torch(torch.rand((64, 64)) + 0.5, **cfg) if b_form == "tensor" else 1.5
     kwargs = {"dtype": getattr(ttnn, out_dtype)} if out_dtype else {}
     before = len(bound_kernel_sources())
@@ -3834,17 +3853,18 @@ def test_native_refused_op_raises(device, expect_error, name):
 # --- bf16 and fp32 output formats -------------------------------------------------------------------------------------
 #
 # The native factory writes fp32 operands' result as bf16, and bf16 operands' result as fp32, where the chain allows it.
-# A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation on the SFPU, which rounds
-# to nearest even. A widening output (bf16 in, fp32 out) runs the whole program with a 32-bit DST: the FPU then keeps its
-# aligned sum unrounded, and the SFPU keeps its fp32 result. A widening output is admitted only where the chain has no
-# approximate SFPU step, so not for logaddexp, logaddexp2, bias_gelu, hypot or pow; test_native_refused_op_raises checks
-# the refusal. Each case checks that the op bound kernels_qsr and no kernels_dfb, and compares its output with the model
-# of its chain. The operands and the output have different tile sizes (4,096 B and 2,048 B), so add (FPU) and multiply
-# (SFPU) also run at the placements that borrow an operand or move it in its own pages.
+# A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation on the SFPU, which
+# rounds to nearest even. A widening output (bf16 in, fp32 out) runs the whole program with a 32-bit DST: the FPU then
+# keeps its aligned sum unrounded, and the SFPU keeps its fp32 result. A widening output is admitted only where the
+# chain has no approximate SFPU step, so not for logaddexp, logaddexp2, bias_gelu, hypot or pow;
+# test_native_refused_op_raises checks the refusal for logaddexp, logaddexp2 and bias_gelu. Each case checks that the op
+# bound kernels_qsr and no kernels_dfb, and compares its output with the model of its chain. The operands and the output
+# have different tile sizes (4,096 B and 2,048 B), so add (FPU) and multiply (SFPU) also run at the placements that
+# borrow an operand or move it in its own pages.
 
-# divide's bound in each output format: production's 1 ULP in bf16; in fp32 the Quasar SFPU divide is 2 ULP from torch
-# (_ULP), wider than production's bound (a merge blocker, kept visible in the stage ledger).
-_FORMAT_DIVIDE_ULP = {"bfloat16": 1, "float32": 2}
+# divide's bound in each output format, from _ULP: production's 1 ULP in bf16; in fp32 the Quasar SFPU divide is 2 ULP
+# from torch, wider than production's bound.
+_FORMAT_DIVIDE_ULP = {"bfloat16": _ULP[ttnn.bfloat16]["divide"], "float32": _ULP[ttnn.float32]["divide"]}
 
 
 def _format_model(device, op, a, b, out_dtype):
@@ -3941,9 +3961,6 @@ _FORMAT_CASES = (
         for op in ("add", "multiply")
         for i, o in (("float32", "bfloat16"), ("bfloat16", "float32"))
         for placement in _FORMAT_PLACEMENTS
-        # The Metal 2.0 factory crashes the simulator on this case (UndefinedBehavior: dest_row_bank), so no run on the
-        # base can show it red; multiply runs a widening output at this placement.
-        if (op, i, placement) != ("add", "bfloat16", "l1_height_33")
     ]
 )
 _FORMAT_DOMAIN = {

@@ -28,7 +28,7 @@ and the emulator.**
   `5a3f5aece3a` found 140 such cases. Three stages moved them, each in the native gate:
   - the OpConfig chain ops: rsub, bias_gelu and hypot in bf16; the logical ops, ldexp, logaddexp, logaddexp2,
     squared_difference and pow in bf16 and fp32; divide in fast and approximate mode; and remainder with a scalar b;
-  - the other output format: fp32 in with a bf16 out (the packer rounds the 32-bit DST to nearest even), and bf16 in
+  - the other output format: fp32 in with a bf16 out (a TYPECAST post activation rounds to nearest even), and bf16 in
     with an fp32 out (a 32-bit DST) for the ops whose chain is validated with it;
   - the MX classes: an activation on a, b or the result, fp32 at either end, another MX format out, and a bf16 or fp32
     scalar with an MX output.
@@ -37,10 +37,13 @@ and the emulator.**
   selects it, as the reference arm. WH and BH do not change.
 - **What raises now.** The classes that it computed wrong or could not build on Quasar: fmod, isclose, xlogy and
   remainder beside a tensor b (no build); fp32 hypot and bias_gelu, and logaddexp, logaddexp2 and bias_gelu with an
-  fp32 output from bf16 (wrong). `QUASAR_PARITY_GAPS.md` lists them.
+  fp32 output from bf16 (wrong). On Quasar the composite nextafter raises in every format, and floor_div with an
+  fp32 operand raises (wrong results; floor_div's depend on the kernels that ran before it). `QUASAR_PARITY_GAPS.md`
+  lists them.
 - **After the rebase onto main `b8af3ccc3fc` (2026-11-30).** Main added the compares, atan2 and fp32 rsub to the
-  Quasar SFPU, so the Metal 2.0 factory now computes 72 more census cases correctly: the compares in bf16 and fp32,
-  atan2, fp32 rsub, and nextafter and floor_div in bf16, which call the compares. The native gate admits them. Each
+  Quasar SFPU, so the Metal 2.0 factory now passes 72 more census cases: the compares in bf16 and fp32, atan2, fp32
+  rsub, and nextafter and floor_div in bf16, which call the compares. The native gate admits them (nextafter raises in
+  its composite, below). Each
   compare and fp32 rsub is exact; atan2 is within 2 ULP of `torch.atan2` in bf16 and 3 ULP in fp32 (measured on ttsim
   v1.17.0). In fp32 the native factory also runs them beside a ROW, COL or SCALAR b, which the Metal 2.0 factory
   refuses.
@@ -59,8 +62,13 @@ and the emulator.**
 - **Census after the rebase (at `b8af3ccc3fc`, ttsim v1.17.0):** 283 cases pass on the Metal 2.0 factory, and each
   runs native with a verdict no worse than it had there (`PARITY_PROBLEMS=0`). The 72 new ones have the same max ULP
   and error count on both factories. 24 fp32 cases beside a ROW, COL or SCALAR b, which the Metal 2.0 factory refuses,
-  run native exact (atan2 within its bound). fp32 nextafter and floor_div (8 cases) now run with wrong results, the
-  same errors as the Metal 2.0 factory's where it runs them; `QUASAR_PARITY_GAPS.md` lists them.
+  run native exact (atan2 within its bound). nextafter (8 cases) and fp32 floor_div (4 cases) gave wrong results, so
+  their composites now raise on Quasar. The census scored bf16 nextafter as passing: its result is a, which is within
+  the 1-ULP band that any nextafter result is in.
+- **Census of a broadcast of a (at `b8af3ccc3fc`, ttsim v1.17.0).** The first two censuses broadcast only b. 208 more
+  cases (every census op in bf16 and fp32 beside a ROW, COL or SCALAR a, and add and multiply in two MX formats): 76
+  pass on both factories with the same verdict, 27 pass only native (the Metal 2.0 factory refuses them), and none
+  passes only on the Metal 2.0 factory.
 - **Verified on ttsim v1.16.0.** Each of the four stages passes its evidence gate (10 of 10 checks): red, then green,
   a planted defect per check, and the native module, the six suites, the composite and MX suites, 22 model callers,
   the formatters and clang-tidy on the final code of the stage.

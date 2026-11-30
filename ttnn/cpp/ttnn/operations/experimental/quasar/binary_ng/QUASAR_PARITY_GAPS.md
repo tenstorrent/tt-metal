@@ -37,16 +37,26 @@ wrong or could not build on Quasar raise "not supported" now:
 | hypot and bias_gelu in fp32 | wrong results |
 | logaddexp, logaddexp2 and bias_gelu with bf16 inputs and an fp32 output | wrong results |
 
-The composites nextafter and floor_div in fp32 do not raise: they call the compares, which run native, and their
-results are wrong. In the census, nextafter is more than 1 ULP wrong in all 4,096 elements: the composite adds a fixed
-2^-23, not one ULP of each value, so its fix belongs in the composite. floor_div is more than 1 ULP wrong in 9 to 17 of
-4,096 elements. Its cause is not isolated; one candidate is the fp32 divide, 2 ULP from torch, before the floor.
-Without a broadcast, the Metal 2.0 factory gives the same errors; it refuses the broadcasts.
+On Quasar the composites nextafter and floor_div raise in these cases. They call the compares, which run native,
+and their results are wrong:
+- nextafter, in every format: "nextafter is not supported on Quasar". It steps away from b, by a fixed
+  `hal::get_eps()` (2^-23) that is not one ULP of each value, so no element is right. In bf16 the step rounds away and
+  the result is a; the census scored that within 1 ULP, which a nextafter always is, so it counted bf16 nextafter as
+  passing on both factories.
+- floor_div with an fp32 operand: "floor_div: float32 is not supported on Quasar". Its results are wrong, and how many
+  depends on the kernels that ran before it: with the same operands and the same build, 13 to 3,206 of 4,096 elements
+  (ttsim v1.17.0). The census, which clears the program cache before each case, saw 9 to 17. Each step of the chain,
+  run on its own or in the same order by hand, is right: the divide, the floor, the compares with NaN and infinity,
+  logical_or and where. The cause is not isolated, so it can be in state that other op chains share. In one probe ttsim
+  rejected the fp32 where of three tensors (`UnsupportedFunctionality: sfpu_dest_mode`); in the chain it ran. No other
+  fp32 op chain was checked for this.
+
+floor_div in bf16, and floor_div with a scalar b in fp32, run.
 
 At the fence's base `5a3f5aece3a`, the compares (eq, ne, lt, le, gt, ge), atan2 and fp32 rsub did not build on Quasar
 either. Main then added them to the Quasar SFPU. A second census, on the branch rebased onto `b8af3ccc3fc`, found 72
-cases of them that the Metal 2.0 factory computes correctly: the compares in bf16 and fp32, atan2, fp32 rsub, and
-nextafter and floor_div in bf16, which call the compares. They run native now. The native gate admits the compares,
+cases of them that the Metal 2.0 factory passes: the compares in bf16 and fp32, atan2, fp32 rsub, and nextafter and
+floor_div in bf16, which call the compares. They run native now, except nextafter, which raises (above). The native gate admits the compares,
 atan2 and fp32 rsub, and the native SFPU kernel includes `atan2.h`. In fp32 the native factory also runs them beside a
 ROW, COL or SCALAR b, which the Metal 2.0 factory refuses.
 

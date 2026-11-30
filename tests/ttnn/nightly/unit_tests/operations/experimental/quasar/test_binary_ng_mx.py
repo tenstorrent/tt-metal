@@ -45,6 +45,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _fpu_add_bf16,
     _fpu_aligned_sum,
     _sfpu_multiply_bf16,
+    _sfpu_square_bf16,
     bound_kernel_sources,
 )
 from tt_py_test_utils_common.utility_functions import is_quasar
@@ -541,11 +542,6 @@ def test_mx_gate_refuses(device, expect_error, refusal):
     with expect_error(RuntimeError, _NO_FACTORY):
         refused(device)
     mx.assert_not_native(before, refusal)
-
-
-def _sfpu_square_bf16(x):
-    """SQUARE on the SFPU in a 16-bit DST: the float32 square with its low 16 bits dropped."""
-    return (x.float() * x.float()).contiguous().view(torch.int32).bitwise_and(-65536).view(torch.float32)
 
 
 # The kernel's bfloat16 result for each op: the FPU add rounds twice, the SFPU multiply truncates.

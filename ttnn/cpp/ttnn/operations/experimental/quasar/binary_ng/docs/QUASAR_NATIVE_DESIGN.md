@@ -1587,14 +1587,13 @@ What that capability imposes — each of these is easy to lose by accident:
    - **When the Metal 2.0 factory is deleted, these test parts go with it.** Each one checks the route between the
      two factories, and with one factory there is no route to check:
      - `bound_kernel_sources` (`test_binary_ng_quasar_native.py`) and `kernel_sources` (`binary_ng_mx_test_utils.py`),
-       each with its stale-file guard; `assert_native` and `assert_not_native`, with their 12 calls in the MX tests;
+       each with its stale-file guard; `assert_native` and `assert_not_native`, with their calls in the MX tests;
        `_bound_since` and its route assertions in the parity tests (op chains, remainder with a scalar, output
        formats).
      - The route checks of the native module: `test_native_factory_is_engaged` and the route assertions of the
        uneven-tile tests.
      - `test_fallback_factory_is_engaged`, and the `TTNN_QSR_NATIVE` switch, which then has nothing to switch.
-     - The routing check in the `_ARM_SRC` child script, and the `"dfb"` branch of `_SHARD_ARM_SRC`, which no
-       caller uses since the fence.
+     - The routing check in the `_ARM_SRC` child script.
      - In the refusal tests, the route checks only: `assert_not_native` in `test_mx_gate_refuses` and the "no kernel
        bound" assertion in `test_native_refused_op_raises`. The tests stay, because they prove that the gate
        refuses. Since the fence, they check the "not supported" error, not a fallback.

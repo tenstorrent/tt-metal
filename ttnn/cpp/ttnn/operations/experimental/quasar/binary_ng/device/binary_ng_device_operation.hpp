@@ -126,10 +126,9 @@ struct BinaryNgDeviceOperation {
             tensor_return_value_t& c);
     };
 
-    // Quasar-native DFB factory. Starts as a mechanical copy of ProgramFactoryMetalV2 so later commits
-    // read as a diff of what "native" means (>2 of 6 DM cores, >1 of 4 Tensix). The only factory of the default path
-    // on Quasar; TTNN_QSR_NATIVE=0 runs the metal_v2 path instead, as the A/B reference arm, for the programs that
-    // matches_metal_v2_slice admits.
+    // Quasar-native DFB factory: it can spread a program over up to 6 DM cores and 4 Tensix. It is the only factory
+    // of the default path on Quasar. TTNN_QSR_NATIVE=0 runs the metal_v2 path instead, as the A/B reference
+    // arm, for the programs that matches_metal_v2_slice admits.
     // Must stay a stateless literal type -- the framework default-constructs it into static storage.
     struct ProgramFactoryQuasarNative {
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
