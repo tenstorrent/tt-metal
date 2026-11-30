@@ -1,0 +1,25 @@
+{
+ "face_holds": "no",
+ "lines": [
+  "",
+  "What was rendered. Seed 6, the prompt and noise of arm D, 10 s (243 frames), 1344x768, dense (H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0), 4 forwards (num_inference_steps=5), Euler, shift 12/3, on the snapshot of ltx-rt commit 4dd5215c522c: blx04 broker job 547, 22:00-22:06 PST 11-29.",
+  "Exact settings (every item of approximations.md that has a switch): MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_QKV_MM_FIDELITY=hifi4, MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4, MINIMAX_H3_SDPA_MM_FIDELITY=hifi4, H3_VAE_DECODER_MM_FIDELITY=HiFi4, LTX_EXPORT_LOSSLESS=1. Arm D runs these matmuls in all 50 blocks at LoFi with a bf16 accumulator, the VAE decoder at HiFi2, and exports x264 crf 20.",
+  "Proof the switches were on: they are in the job's environment at model load (out/4dd5215c522c-exact/setup.jsonl), the job log says fallback=no, and a forward took 3.44 s against about 2.0 s with the served settings.",
+  "Not switchable, left as in arm D (approximations.md section 7): bf16 activations, the bf16 accumulator inside the ring attention op, the AdaLN tables in bf16, the device text encoder. The sister task's torch run (#1029) is the test of those.",
+  "",
+  "What the crops show (frames 150-155, 2x, and a tighter zoom; an AI's look, not a person's).",
+  "- Arm D: the head has hair and an outline, but dark stripes lie across the eyes and the mouth and move from frame to frame. Not a face.",
+  "- Exact settings, 4 forwards: the stripes are gone, but the face is a smear: eyes and mouth are blotches that change shape each frame. Still not a face by the rule below. The rest of the picture is not cleaner either.",
+  "- So the numeric shortcuts (LoFi matmuls, balanced accumulators, VAE fidelity, lossy export) are not what breaks the face. No halving of the list was run: there is no item among them to find.",
+  "- What does change the face is the step count: with the same exact settings it reads as a face at 12 forwards and nearly at 8 (LADDER.txt has the calls and the clips).",
+  "",
+  "Numbers (PSNR per frame, luma and chroma, files in exact/).",
+  "- Arm D against a re-render with arm D's settings exported lossless (job 549): mean 43.35 dB, lowest frame 41.31 dB. The re-render reproduces arm D (the gap is arm D's crf 20 export), so prompt, noise and code are the same as arm D's.",
+  "- Arm D against the exact render: mean 22.39 dB (lowest frame 19.49, frames 140-160: 23.49). The exact settings change the picture a lot (door, wall box, the woman's pose differ): at 4 forwards from pure noise the result is sensitive to the matmul precision. Which of the two is closer to the fp32 torch run is #1029's answer; both have the broken face.",
+  "- Render seconds, data only: 16.9 s for the 4-forward clip with exact settings in a warm process (16.59 and 16.88 s; the job's first clip took 37.15 s with warm-up), 9.3 s with the served settings.",
+  "",
+  "Face rule (written at 21:34 PST, before any crop was opened): yes only if in all six frames 150-155 the face reads as one face (two eyes, nose, mouth in the usual places), the features keep place and shape frame to frame, and the skin is not broken into dots or patches that change each frame. The face is only about 30 px tall in the 1344x768 frame.",
+  "",
+  "Files in exact/: side_by_side_D_left_exact_right.mp4 (1280 px, the exact clip's sound), D_seed6.mp4 and exact_seed6.mp4 (each alone, with sound), face_f140-160_2x_D_left_exact_right_4fps.mp4 (the face crop, slowed to 4 frames a second), face_f140-160_every4th_2x_{D,exact,served_settings_lossless}.jpg, psnr.json and the per-frame files."
+ ]
+}

@@ -7,6 +7,7 @@
                       sheets), PSNR per frame (D against exact; served settings against exact, both from lossless files)
   sheets [ex4=W:H:X:Y]  ladder/: per case one sheet of the same frames for every cell and one of the face crops 150-155
   page                ladder/index.html, LADDER.txt and EXACT.txt from ladder_verdict.json and exact_verdict.json
+  exacttxt            EXACT.txt alone from exact_verdict.json
 A stage skips what is on disk, so a rerun resumes. Sources are never changed.
 """
 import json, re, shutil, subprocess, sys
@@ -165,6 +166,10 @@ def page():
             "The yes/no is an AI's look at the crops of frames 150-155, not a person's.", "", *v["notes"]]
     (TOP / "LADDER.txt").write_text("\n".join(text) + "\n")
     print("\n".join(text))
+    exact_txt()
+
+
+def exact_txt():
     if (HERE / "exact_verdict.json").exists():
         e = json.loads((HERE / "exact_verdict.json").read_text())
         (TOP / "EXACT.txt").write_text("\n".join([f"face holds: {e['face_holds']}", *e["lines"]]) + "\n")
@@ -172,4 +177,4 @@ def page():
 
 
 if __name__ == "__main__":
-    {"clips": clips, "exact": exact, "sheets": lambda: sheets(sys.argv[2:]), "page": page}[sys.argv[1]]()
+    {"clips": clips, "exact": exact, "sheets": lambda: sheets(sys.argv[2:]), "page": page, "exacttxt": exact_txt}[sys.argv[1]]()

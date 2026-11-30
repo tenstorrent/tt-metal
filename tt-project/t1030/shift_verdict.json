@@ -1,0 +1,36 @@
+{
+ "best": "none",
+ "summary": "No shift makes the seed-6 face hold at 4 forwards. A lower video shift lowers the shimmer number on seed 6 (0.163 at shift 12, 0.146 at 6, 0.132 at 3; the hand-written list 0.141) but the face stays broken in every 4-forward clip, and at shift 3 the picture loses detail (7.65 against 8.24). At 8 forwards shift 6 is the best of the table (shimmer 0.121 against 0.143 at shift 12, dark glasses stable) and its face still does not pass the rule. Full H3 measures 0.062 on this prompt. The old case 4 (hedgehog and rabbit, big faces) is whole and stable in all 8 arms, shimmer 0.005-0.007. Rendered by blx04 broker job 544, 21:53-21:58 PST 11-29: one model load, 16 clips, dense, 10 s, 1344x768, Euler, audio shift 3, the served numeric settings.",
+ "rule": "yes only if in all six frames 150-155 (2x crops) the face reads as one face (two eyes, nose, mouth in the usual places), the features keep place and shape frame to frame, and the skin is not broken into dots or patches that change each frame. Soft but stable is 'yes (soft)'; too small or turned away is 'cannot judge'. Case 4: the same on the animals' faces, the worst one decides. The shimmer number never changes the yes/no. A 'best 4-forward setting' is named only if its face holds on seed 6, case 4 is not worse than at shift 12, and its shimmer on both prompts is below shift 12's; else 'none'.",
+ "faces": {
+  "s6_4f_sh12": "no (dark stripes across eyes and mouth, moving each frame)",
+  "s6_4f_sh8": "no (glasses in 3 of 6 frames, stripes across the mouth, then it breaks up)",
+  "s6_4f_sh6": "no (stripes across eyes and mouth)",
+  "s6_4f_sh4": "no (softer, features still change each frame)",
+  "s6_4f_sh3": "no (soft face with glasses in 3 frames, patches in the other 3)",
+  "s6_4f_list": "no (stripes across eyes and mouth)",
+  "s6_8f_sh6": "no (the least broken: dark glasses stay in all six frames, the lower face is streaked in four)",
+  "s6_8f_sh12": "no (striped glasses, features shift)",
+  "ex4_4f_sh12": "yes",
+  "ex4_4f_sh8": "yes",
+  "ex4_4f_sh6": "yes",
+  "ex4_4f_sh4": "yes",
+  "ex4_4f_sh3": "yes",
+  "ex4_4f_list": "yes",
+  "ex4_8f_sh6": "yes",
+  "ex4_8f_sh12": "yes"
+ },
+ "notes": [
+  "Notes.",
+  "- Shimmer on seed 6, with the worst tenth of the frame and the detail number: shift 12 0.163 / 0.288 / 8.24; shift 8 0.151 / 0.261 / 8.25; shift 6 0.146 / 0.244 / 8.27; shift 4 0.136 / 0.209 / 8.12; shift 3 0.132 / 0.201 / 7.65; list 0.141 / 0.228 / 8.26; 8 forwards shift 6 0.121 / 0.211 / 8.78; 8 forwards shift 12 0.143 / 0.233 / 8.66.",
+  "- So the shift moves shimmer by about a fifth at most (0.163 to 0.132) and 8 forwards with shift 6 by a quarter (0.121); none comes near full H3's 0.062. The shift is not what breaks the face.",
+  "- Case 4 has almost no shimmer at any shift (0.005-0.007): a static close shot of two animals. The damage the user saw is on small faces and fine texture in a wide shot (the seed-6 face is about 30 px tall), not everywhere.",
+  "- The 12/3 shift is what the card and its workflow give for this file; the card names no other shift. Shift 6 comes from a comment in our own pipeline_minimax_h3_turbo.py about other 768p Turbo files.",
+  "- In results.jsonl the field video_shift reads 12.0 for every arm: it is a stale attribute of the pipeline object. The video_sigmas of each clip (printed above) are the proof of the schedule that ran.",
+  "- Record: the 4-forward verdict of this model at 10 s was never finished (tasks 893 and 948 are held on the user's study pause).",
+  "- Not this task's data, for context: the chat agent's 768x768 clips of the same prompt and seed (0.59 megapixel, /home/smarton/chat-run/ref/sq8-*.mp4 and sq4-*.mp4) measure 0.083 at 8 forwards and 0.093 at 4, and that face holds. Resolution moves the number far more than any shift here; the card's two-pass workflow is task 1033's job.",
+  "- Render seconds are data only (no speed comparison was made): about 9.3-9.6 s for a 4-forward clip in a warm process (the job's first clip took 20.3 s with warm-up), about 16.4 s for 8 forwards.",
+  "- Files: <case>_<forwards>f_<arm>.mp4 (s6 = seed 6, ex4 = old case 4, seed 42), index.html (clips and crops side by side), crops/ (2x face crops of frames 150-155), stills/, shimmer.jsonl."
+ ],
+ "card": "Card and workflow, read 21:40 PST 11-29 (copies: /home/smarton/fasth3/data/t1030/card/).\nModel card: https://huggingface.co/TenStrip/10Eros-Max (README.md at repository commit a1da02c5; our file is its 10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors, 40222982712 bytes).\n- Section \"v1.0\": \"Samples LCM/simple, 8-12 steps with 10% VSA sparsity or 13% SLA sparsity on all blocks with start at 0.2. Using an upscale pass like in the workflows is still optimal but single pass is better than the beta7 version. First pass MP resolution around 0.4-0.6 will produce better quality.\"\n- Section on the beta_7 files: \"12/3 shift, 8 step Euler/Simple or Er/SGM to start with on \"8stepTurbo\" versions.\"\n- Older section (beta_5), \"Some working sampling setups\": er_sde/beta 4 steps; er_sde/beta57 4-6; res_multistep/simple 6-8; LCM/simple 6-8; LCM/beta 4-6; Euler/simple 4-8.\nComfyUI workflow the card links under \"WORKFLOW\": https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized (commit c4def578), file \"Previous Hybrid ErosMax/H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json\":\n- node MiniMaxH3SigmaShift: shift_video 12, shift_audio 3;\n- first pass: sampler lcm (KSamplerSelect), scheduler simple, 8 steps, denoise 1 (BasicScheduler \"Scheduler First Pass\");\n- then the learned 2D latent upscaler, and a second pass: scheduler linear_quadratic, 3 steps, denoise 0.3, final target 1 megapixel;\n- block-sparse attention \"vsa\", keep 10 percent, blocks 0 and 1 dense; export CRF 18 with film grain 0.005.\nWhat arm D runs: video shift 12, audio shift 3, Euler, linspace schedule through the shift (\"simple\"), 4 forwards, one pass at 1344x768 (about 1 megapixel), dense attention, no second pass.\nDo we follow it: the shift, yes (12 and 3, as the card and the workflow say). The rest, no: 4 forwards where the card says 8 to 12 and the workflow runs 8; Euler where the v1.0 line and the workflow use LCM (the card allows Euler/simple at 8 steps); one pass at full size where the card recommends a 0.4-0.6 megapixel first pass and an upscale pass. The card gives no shift other than 12/3 for this file; the shift 6 in the lead comes from our own pipeline_minimax_h3_turbo.py comment about other 768p Turbo files, not from this card."
+}
