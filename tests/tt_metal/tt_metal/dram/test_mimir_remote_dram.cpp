@@ -26,6 +26,7 @@
 #include "llrt/hal.hpp"
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/host_api.hpp>
+#include <tt-metalium/tt_align.hpp>
 #include "tt_metal/tt_metal/dram/mimir_access.hpp"
 #include "tt_metal/tt_metal/dram/mimir_hw_state.hpp"
 #include "tt_metal/tt_metal/dram/mimir_patterns.hpp"
@@ -1308,8 +1309,7 @@ const MimirAnchor& view_end_anchor(const RemoteDramRun& run, const std::vector<M
 // two slices.
 RunOutcome check_slice_traffic(
     const RemoteDramRun& run, const MimirAnchor& anchor, uint32_t& case_index, uint32_t& next_guard_tag) {
-    const uint64_t slice_base =
-        (anchor.view_offset + kChannelSliceBytes - 1) / kChannelSliceBytes * kChannelSliceBytes + kGuardBytes;
+    const uint64_t slice_base = tt::align(anchor.view_offset + kGuardBytes, kChannelSliceBytes);
     for (uint32_t size_bytes : kSliceTrafficSizeBytes) {
         for (uint32_t slice = 0; slice < kChannelSliceCount; ++slice) {
             if (check_traffic_case(
@@ -1352,10 +1352,10 @@ TEST_P(MimirRemoteDramTrafficMatrix, TrafficMatrix) {
         const RemoteDramRun run = make_run(mesh(), device, param.source_mimir, param.source_location, view);
         const std::vector<MimirAnchor> anchors = mimir_dram_anchors(run.soc, view, run.unreserved, false);
         const MimirAnchor& anchor = anchor_named(anchors, "unres_g0");
+        const uint64_t page_base = tt::align(anchor.view_offset + kGuardBytes, mimir_contract::kEmuGddrBackingPage);
         for (uint32_t size_bytes : kTrafficSizeBytes) {
             for (uint32_t alignment : kTrafficAlignments) {
-                if (check_traffic_case(
-                        run, anchor.view_offset + kGuardBytes + alignment, size_bytes, case_index++, next_guard_tag) ==
+                if (check_traffic_case(run, page_base + alignment, size_bytes, case_index++, next_guard_tag) ==
                     RunOutcome::Threw) {
                     return;
                 }
