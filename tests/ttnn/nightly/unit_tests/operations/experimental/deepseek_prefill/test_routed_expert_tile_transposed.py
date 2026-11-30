@@ -99,7 +99,9 @@ def test_k_grouped_weights_pack_exactly_tile_transposed():
     assert changed > 0.01, "expected the normal layout to re-round K-grouped values"
 
 
-def _run_op(mesh_device, x, weights, num_tokens, tile_transposed):
+def _run_op(mesh_device, x, weights, num_tokens, tile_transposed, flipped_role=None):
+    """flipped_role: the one weight ("gate_proj", "up_proj" or "down_proj") stored the other way."""
+
     def idx(values):
         return ttnn.from_torch(
             torch.tensor(values, dtype=torch.int32), layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, dtype=ttnn.uint32
@@ -107,18 +109,19 @@ def _run_op(mesh_device, x, weights, num_tokens, tile_transposed):
 
     global_idx, counts, offsets = idx([0]), idx([num_tokens]), idx([0])
 
-    def weight(w_hf):
+    def weight(role):
         """HF (out, in) -> the op's (in, out) bfloat4_b weight, DRAM interleaved, in transposed tiles or not."""
+        transposed = tile_transposed != (role == flipped_role)
         return ttnn.from_torch(
-            w_hf.T.contiguous(),
+            weights[role].T.contiguous(),
             dtype=ttnn.bfloat4_b,
             layout=ttnn.TILE_LAYOUT,
             device=mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            tile=TRANSPOSED_TILE if tile_transposed else None,
+            tile=TRANSPOSED_TILE if transposed else None,
         )
 
-    gate, up, down = weight(weights["gate_proj"]), weight(weights["up_proj"]), weight(weights["down_proj"])
+    gate, up, down = weight("gate_proj"), weight("up_proj"), weight("down_proj")
     inp = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=mesh_device, dtype=ttnn.bfloat8_b)
     out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
         inp,
@@ -159,3 +162,19 @@ def test_routed_expert_tile_transposed_weights(mesh_device, device_params, num_t
     )
     assert pcc_t >= 0.99, f"tile-transposed PCC {pcc_t}"
     assert err_t < err_n, f"tile-transposed ({err_t:.4f}) should beat the re-rounded normal layout ({err_n:.4f})"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+@pytest.mark.parametrize("flipped_role", ["up_proj", "down_proj"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
+)
+def test_routed_expert_mixed_weight_tiles_rejected_on_cache_hit(mesh_device, device_params, flipped_role, expect_error):
+    """The program hash holds only gate_proj[0]'s tile setting, so a weight stored the other way must be rejected even
+    when the call hits the program cache warmed by an all-transposed call (it would otherwise run, transposed wrongly)."""
+    num_tokens = 128
+    weights = _k_grouped_weights()
+    x = torch.randn(num_tokens, EMB_DIM)
+    _run_op(mesh_device, x, weights, num_tokens, tile_transposed=True)  # warms the program cache
+    with expect_error(RuntimeError, "must be transposed like gate_proj"):
+        _run_op(mesh_device, x, weights, num_tokens, tile_transposed=True, flipped_role=flipped_role)
