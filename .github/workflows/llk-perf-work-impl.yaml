@@ -1,0 +1,45 @@
+name: "LLK perf work impl"
+# Entry points: workflow_call only. The merge gate calls it through llk-perf-impl.yaml.
+
+on:
+  workflow_call:
+    inputs:
+      docker-image:
+        required: true
+        type: string
+      base-ref:
+        description: "Commit to count against"
+        required: true
+        type: string
+
+jobs:
+  llk-perf-work:
+    # Must not match the gate's leg filter ("_<arch> group N/M").
+    name: "Count the Wormhole instructions on ttsim"
+    # The gate keeps its verdict for a test without a count.
+    continue-on-error: true
+    runs-on: tt-ubuntu-2204-xlarge-stable
+    timeout-minutes: 45
+    container:
+      image: ${{ inputs.docker-image }}
+      options: "--label runner-mode=sim"
+    steps:
+      - name: Checkout code
+        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        timeout-minutes: 20
+      - name: Install SFPI
+        shell: bash
+        working-directory: tt_metal/tt-llk/tests
+        run: ./setup_testing_env.sh
+      - name: Count the instructions on the head and on the base
+        shell: bash
+        run: |
+          # The container runs as another user than the checkout's owner; the script fetches the base with git.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          tt_metal/tt-llk/tests/run_llk_perf_work.sh "${{ inputs.base-ref }}" "$RUNNER_TEMP/work"
+      - name: Upload the counts
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          # The gate downloads llk-perf-stage2-<arch>-*.
+          name: llk-perf-stage2-wormhole-work
+          path: ${{ runner.temp }}/work/work.*

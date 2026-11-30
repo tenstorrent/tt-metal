@@ -1040,7 +1040,8 @@ class PerfConfig(TestConfig):
                 pytest.skip(TestConfig.SKIP_JUST_FOR_COMPILE_MARKER)
             return
 
-        PerfConfig.TEST_COUNTER += 1
+        work = {"1": "rv", "2": "tensix"}.get(os.environ.get("TTSIM_WALL_CLOCK_MODE"))
+        PerfConfig.TEST_COUNTER += not work
 
         for templates, runtimes, run_type in self.run_configs:
             self.current_run_type = run_type
@@ -1105,12 +1106,27 @@ class PerfConfig(TestConfig):
             )
             for run_index in range(run_count):
                 self.write_runtimes_to_L1()
+                if work and self.variant_stimuli:
+                    self.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
                 self.run_elf_files()
                 self.wait_for_tensix_operations_finished()
 
                 profiler_data = Profiler.get_data(
                     self.test_name, self.variant_id, TestConfig.TENSIX_LOCATION
                 )
+                if work:
+                    zones = profiler_data.zones().raw()
+                    counts = (
+                        zones["timestamp"]
+                        .where(zones["type"] == "ZONE_END", -zones["timestamp"])
+                        .groupby([zones[MARKER], zones["thread"]])
+                        .sum()
+                    )
+                    window_rows += [
+                        (run_type.name, f"{work}/{marker}/{thread}", count)
+                        for (marker, thread), count in counts.items()
+                    ]
+                    break
                 assert_zones_dont_overlap(profiler_data)
 
                 if TestConfig.ENABLE_PERF_COUNTERS:
@@ -1129,6 +1145,8 @@ class PerfConfig(TestConfig):
                     self.wait_for_tensix_operations_finished()
                     self._read_counters_of_launch(variant_counter_results, run_index)
             self.counted_zones = 0
+            if work:
+                continue
 
             get_stats = Profiler.STATS_FUNCTION[run_type]
             stats_df = get_stats(ProfilerData.concat(variant_raw_data))
@@ -1169,16 +1187,17 @@ class PerfConfig(TestConfig):
                         counter_results_list.append(counter_csv_df)
 
         # Assemble the per-test report frame (pure — see build_report_frame).
-        combined = PerfConfig.build_report_frame(
-            results,
-            code_sizes,
-            self.formats_config,
-            self.unpack_to_dest,
-            self.dest_acc,
-            self.passed_templates,
-            self.passed_runtimes,
-        )
-        perf_report.append(combined, label=self.test_name)
+        if not work:
+            combined = PerfConfig.build_report_frame(
+                results,
+                code_sizes,
+                self.formats_config,
+                self.unpack_to_dest,
+                self.dest_acc,
+                self.passed_templates,
+                self.passed_runtimes,
+            )
+            perf_report.append(combined, label=self.test_name)
         if first:
             window_hash.write_rows(
                 TestConfig.perf_run_dir(),

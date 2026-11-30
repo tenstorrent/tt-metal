@@ -1,0 +1,101 @@
+diff --git a/src/riscv_impl.h b/src/riscv_impl.h
+index ae73f92..9fa864e 100644
+--- a/src/riscv_impl.h
++++ b/src/riscv_impl.h
+@@ -1959,6 +1959,9 @@ static DecodeAndExecuteFunc s_rv64c_decode_table[32] = {
+ #if !TTSIM_RV64_SYSTEM
+ void RV_XLEN_PREFIX(step)(RiscvHartState *p_hart) {
+     uint_xlen_t pc = p_hart->pc;
++#if XLEN == 32
++    g_cur_hart = p_hart;
++#endif
+     uint32_t inst;
+ #if XLEN == 32
+     if (pc >= p_hart->sram_size) [[unlikely]]
+@@ -1998,5 +2001,8 @@ void RV_XLEN_PREFIX(step)(RiscvHartState *p_hart) {
+         s_rv64c_decode_table[opcode](p_hart, inst);
+ #endif
+     }
++#if XLEN == 32
++    p_hart->n_retired += p_hart->pc != pc; // a stalled instruction leaves the pc
++#endif
+ }
+ #endif
+diff --git a/src/sim.cpp b/src/sim.cpp
+index 7e5c8fd..abb207f 100644
+--- a/src/sim.cpp
++++ b/src/sim.cpp
+@@ -15,6 +15,19 @@ ChipState g_chips[std::max(NUM_CHIPS, NUM_MMIO_CHIPS)]; // an MMIO chip's PCIe t
+ uint32_t g_current_chip_id;
+ ChipState *g_chip = g_chips;
+ uint64_t g_clock;
++Rv32HartState *g_cur_hart;
++uint64_t g_tensix_issued[4];
++
++// TTSIM_WALL_CLOCK_MODE=1: instructions that the core that reads the clock retired. =2: Tensix instructions issued on its pipe.
++uint64_t wall_clock_value() {
++    static const int mode = getenv("TTSIM_WALL_CLOCK_MODE") ? atoi(getenv("TTSIM_WALL_CLOCK_MODE")) : 0;
++    if (!mode || !g_cur_hart)
++        return g_clock;
++    if (mode == 1)
++        return g_cur_hart->n_retired;
++    uint32_t id = g_cur_hart->riscv_id;
++    return g_tensix_issued[id >= RV32_ID_TRISC0 && id <= RV32_ID_TRISC2 ? id - RV32_ID_TRISC0 : 3];
++}
+
+ uint64_t ttsim_get_clock() {
+     return g_clock;
+diff --git a/src/sim.h b/src/sim.h
+index cce2759..498fd10 100644
+--- a/src/sim.h
++++ b/src/sim.h
+@@ -24,6 +24,7 @@ struct Rv32HartState {
+     uint32_t sram_size;
+     uint32_t local_mem_base;
+     uint32_t local_mem_size;
++    uint64_t n_retired;
+ };
+
+ struct Rv64HartState {
+@@ -591,6 +592,9 @@ extern ChipState g_chips[]; // not hidden: small-model code then reaches it thro
+ extern uint32_t g_current_chip_id;
+ extern ChipState *g_chip; // &g_chips[g_current_chip_id]
+ extern uint64_t g_clock;
++extern Rv32HartState *g_cur_hart;
++extern uint64_t g_tensix_issued[4];
++uint64_t wall_clock_value();
+
+ // XXX transitional
+ #define g_t_tiles g_chip->t_tiles
+diff --git a/src/tensix.cpp b/src/tensix.cpp
+index 5328866..ba6db1a 100644
+--- a/src/tensix.cpp
++++ b/src/tensix.cpp
+@@ -48,6 +48,7 @@ uint32_t tensix_debug_array_rd32(const TensixState *p_tensix, uint32_t cmd) {
+ }
+
+ static void tensix_push_inst_fifo(TensixState *p_tensix, uint32_t pipe, uint32_t inst, InstOrigin origin) {
++    g_tensix_issued[pipe & 3]++;
+     if (IS_TENSIX_NOP(inst)) {
+         return; // eat NOPs here so we don't overflow as quickly on MOP
+     }
+diff --git a/src/tile.cpp b/src/tile.cpp
+index 09f34d1..70b6788 100644
+--- a/src/tile.cpp
++++ b/src/tile.cpp
+@@ -1028,12 +1028,12 @@ static uint32_t riscv_debug_regs_rd32(uint32_t tile_id, uint32_t tensix_id, uint
+             }
+             TTSIM_ERROR(UnsupportedFunctionality, "TENSIX_CREG_RDDATA in eth tile");
+         RISCV_DEBUG_REGS_SOFT_RESET_0_CASES() return p_tile->soft_reset_0;
+-        RISCV_DEBUG_REGS_WALL_CLOCK_0_CASES() return uint32_t(g_clock);
+-        RISCV_DEBUG_REGS_WALL_CLOCK_1_CASES() return uint32_t(g_clock >> 32); // high part, unlatched
++        RISCV_DEBUG_REGS_WALL_CLOCK_0_CASES() return uint32_t(wall_clock_value());
++        RISCV_DEBUG_REGS_WALL_CLOCK_1_CASES() return uint32_t(wall_clock_value() >> 32); // high part, unlatched
+         // On Wormhole and Blackhole the latched high part follows the counter from any access to WALL_CLOCK_0 until
+         // the next access to another register, so its value depends on bus timing. The live high part differs from
+         // what the hardware returns only across a carry out of the low part, so no latch is modeled.
+-        RISCV_DEBUG_REGS_WALL_CLOCK_1_AT_CASES() return uint32_t(g_clock >> 32);
++        RISCV_DEBUG_REGS_WALL_CLOCK_1_AT_CASES() return uint32_t(wall_clock_value() >> 32);
+ #if TT_ARCH_VERSION == 1
+         RISCV_DEBUG_REGS_TRISC_RESET_PC_OVERRIDE_CASES()
+             if constexpr (tile_type == 'T') {

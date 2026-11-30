@@ -534,7 +534,7 @@ jobs:
             --results 'stage2/**/stage2.json' --bases 'stage2/**/stage2.base' --legs "$LEGS" \
             --stage1 perf_gate_report.regressions.csv --gate-base "$GATE_BASE" \
             --arch "$ARCH" --report stage2.md --blocking-csv stage2.regressions.csv \
-            --positions "$CODE_POSITIONS" || STAGE2_EXIT=$?
+            --positions "$CODE_POSITIONS" --work 'stage2/**/work.json' || STAGE2_EXIT=$?
           EXIT_CODE=${{ steps.compare.outputs.gate_exit_code }}
           if [ "$EXIT_CODE" = "1" ] || [ "${CODE_POSITIONS:+$EXIT_CODE}" = "0" ]; then
             echo "Stage 2 re-measured the candidates, so it decides the verdict (stage 2 exit ${STAGE2_EXIT})."

@@ -19,6 +19,7 @@ regression, review and unmeasured.
     placement_check.py decide --candidates R.regressions.csv --baseline DIR --current DIR --report stage2.md
     placement_check.py render --results 'legs/**/stage2.json' --report stage2.md   (exit 1: it blocks)
     placement_check.py gate   --results 'legs/**/stage2.json' --legs 4 --stage1 R.regressions.csv --bases 'legs/**/stage2.base' --report stage2.md
+    placement_check.py work   --baseline 'base/**/*.windowhash' --current 'head/**/*.windowhash' --out work.json
 """
 
 import argparse
@@ -89,6 +90,32 @@ def read_window_map(paths):
             entry = out.setdefault(key, {"nodeid": rec["nodeid"]})
             entry[rec["window_thread"]] = rec["window_hash"]
     return out
+
+
+def work(base_map, head_map, minimum):
+    """One row per test and marker that the simulator counted on both sides: "more" when the head executes more
+    instructions than the base on a thread, by over `minimum`."""
+    rows = []
+    for key in sorted(base_map.keys() & head_map.keys(), key=str):
+        base, head = base_map[key], head_map[key]
+        more = {}
+        for label in base.keys() & head.keys():
+            if label.count("/") == 2:
+                marker = label.split("/")[1]
+                more[marker] = more.get(marker, False) or float(head[label]) > float(
+                    base[label]
+                ) * (1 + minimum)
+        rows += [
+            {
+                "module": key[0],
+                "run_type": key[1],
+                "marker": marker,
+                "config": sorted(key[2]),
+                "more": more[marker],
+            }
+            for marker in sorted(more)
+        ]
+    return rows
 
 
 def read_candidates(path):
@@ -358,6 +385,13 @@ _SECTIONS = (
         True,
     ),
     (
+        "same-work",
+        "Code changed, no more work",
+        "The code of the test changed, but on the simulator no thread executes more instructions than on the "
+        "base. A change of the time is then a code-placement effect.",
+        True,
+    ),
+    (
         "same",
         "Same code as the baseline",
         "A stage-1 regression of a test whose code did not change: a code-placement effect.",
@@ -486,7 +520,7 @@ def _row_key(row):
     )
 
 
-def gate(results_by_leg, legs, stage1, gate_base, leg_bases):
+def gate(results_by_leg, legs, stage1, gate_base, leg_bases, work=()):
     """(results, notes): the stage-2 rows of every leg, plus a not-re-measured row for each stage-1 regression
     no leg reported, and the notes that explain why stage 2 cannot clear the gate.
 
@@ -494,6 +528,13 @@ def gate(results_by_leg, legs, stage1, gate_base, leg_bases):
     compared against the gate's own baseline, and every stage-1 regression judged by some leg.
     """
     results = [row for rows in results_by_leg for row in rows]
+    more = {_row_key(w): w["more"] for w in work}
+    for r in results:
+        if r["outcome"] in ("changed-slower", "changed") and _row_key(r) in more:
+            if not more[_row_key(r)]:
+                r["outcome"] = "same-work"
+            elif r["outcome"] == "changed":
+                r["outcome"] = "changed-ok"
     notes = []
     if not legs or len(results_by_leg) < legs:
         notes.append(f"{len(results_by_leg)} of {legs} leg(s) left a stage-2 result.")
@@ -604,7 +645,24 @@ def main(argv=None):
         default="",
         help="write the stage-1 rows the gate blocks on here",
     )
+    g.add_argument("--work", default="", help="glob of the simulator's work.json")
+    w = sub.add_parser(
+        "work", help="compare the simulator's instruction counts of base and head"
+    )
+    w.add_argument("--baseline", required=True, help="glob of .windowhash files")
+    w.add_argument("--current", required=True, help="glob of .windowhash files")
+    w.add_argument("--min", type=float, default=0.01)
+    w.add_argument("--out", required=True)
     a = ap.parse_args(argv)
+    if a.cmd == "work":
+        rows = work(
+            read_window_map(glob.glob(a.baseline, recursive=True)),
+            read_window_map(glob.glob(a.current, recursive=True)),
+            a.min,
+        )
+        Path(a.out).write_text(json.dumps(rows, default=str))
+        print(f"work: {len(rows)} row(s), {sum(r['more'] for r in rows)} with more")
+        return 0
     if getattr(a, "positions", ""):
         global POSITIONS
         POSITIONS = tuple(f"p{shift}" for shift in a.positions.split())
@@ -618,6 +676,11 @@ def main(argv=None):
             [
                 Path(b).read_text().strip()
                 for b in sorted(glob.glob(a.bases, recursive=True))
+            ],
+            [
+                row
+                for path in glob.glob(a.work, recursive=True)
+                for row in json.loads(Path(path).read_text())
             ],
         )
         if a.blocking_csv and Path(a.stage1).exists():
