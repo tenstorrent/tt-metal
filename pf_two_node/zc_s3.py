@@ -1,0 +1,151 @@
+"""P_ZC S3: the decode-side state D needs when it runs NO tail (pf2X's answers, state/pf2X_answers_to_pfrate_zc.md), captured on P during the request's LAST chunk:
+  taps    : MEAN over the 4 mHC streams at the INPUT of layers 37, 38, 39 for positions [n-128, n) (tt/prefill_taps.py on D), bf16 -> D's stash layout [3, 128 slots, 10, 512];
+  head in : the final layer output at position n-1: x = the 4 streams [4, 5120] and pres = the head pre-mix weights [4] (D: head.forward(x, pres) on dyn_out's row), fp32;
+  prev_cs : [kv | gate] projection of the LAST prompt token at the compressor input, fp32 [1024], ratio-2 owners L2, L8, L14 (D decode: attn.prev_cs).
+P layouts (branch tree e9d1913, code read): OWN_ROWS boundary tensors (DevH.streams [.., S/(SP TP), 4H], DevH.pre [.., S/(SP TP), >=4]) hold row block r*TP + c on chip (r, c)
+(tt/layout.own_rows_to_host); the compressor's p = [kv | gate] [.., S/SP, 1024] is row-split over the mesh rows (positions start + r * S/SP + i) and TP-replicated
+(tt/compressor.TtCompressor.__call__ -> _pool(p)).
+v2 records (proposal to pf2X; same 24-byte sub-header): 9 TAPS (layer 37/38/39, pos n, n_rec 1280 = 128 slots x 10 rows, rec_bytes 1024 bf16), 10 HEADIN (layer 0, pos n-1, n_rec 1,
+rec_bytes 4*5120*4 + 4*4: x fp32 then pres fp32), 11 PREVCS (layer 2/8/14, pos n-1, n_rec 1, rec_bytes 4096 fp32)."""
+import numpy as np
+
+CFG_TAPS, CFG_HEADIN, CFG_PREVCS = 9, 10, 11
+TAP_LAYERS = (37, 38, 39)
+PREVCS_LAYERS = (2, 8, 14)
+HIDDEN = 5120
+HC = 4
+TAP_ROWS = 128
+PIECE = 512
+
+
+# ---- host packers (CPU-tested) -----------------------------------------------------------------------------------------------------------------------------
+def taps_slots(tap_rows_by_layer, n):
+    """{layer: float/bf16 [128, 5120] = positions n-128 .. n-1 in POSITION order (mean over streams already taken)} -> uint16 bf16 bits [3, 128, 10, 512] in SLOT order
+    (slot = position % 128), the layout D scatters into its stash (row li * S10 + 10 * (ud * 128 + slot) + c). Positions < 0 (n < 128) stay zero."""
+    import torch
+
+    out = torch.zeros(len(TAP_LAYERS), TAP_ROWS, HIDDEN // PIECE, PIECE, dtype=torch.bfloat16)
+    for li, L in enumerate(TAP_LAYERS):
+        rows = torch.as_tensor(tap_rows_by_layer[L]).to(torch.bfloat16).reshape(TAP_ROWS, HIDDEN)
+        for i in range(TAP_ROWS):
+            p = n - TAP_ROWS + i
+            if p >= 0:
+                out[li, p % TAP_ROWS] = rows[i].reshape(HIDDEN // PIECE, PIECE)
+    return out.view(torch.int16).numpy().view(np.uint16)
+
+
+def headin_bytes(x_streams, pres):
+    """x [4, 5120] + pres [>=4] -> fp32 bytes (x then the first 4 pres)"""
+    x = np.asarray(x_streams, dtype=np.float32).reshape(HC, HIDDEN)
+    p = np.asarray(pres, dtype=np.float32).reshape(-1)[:HC]
+    return x.tobytes() + p.tobytes()
+
+
+def s3_records(n, taps_u16, headin, prevcs, seq0=0):
+    """-> list of v2 record payloads (zc_emit.rec format) for TAPS / HEADIN / PREVCS"""
+    from .zc_emit import rec
+
+    out, seq = [], seq0
+    for li, L in enumerate(TAP_LAYERS):
+        body = np.ascontiguousarray(taps_u16[li]).tobytes()
+        out.append(rec(CFG_TAPS, L, n, TAP_ROWS * (HIDDEN // PIECE), 2 * PIECE, seq, body))
+        seq += 1
+    if headin is not None:
+        out.append(rec(CFG_HEADIN, 0, n - 1, 1, len(headin), seq, headin))
+        seq += 1
+    for L in PREVCS_LAYERS:
+        if L in prevcs:
+            b = np.asarray(prevcs[L], dtype=np.float32).reshape(-1).tobytes()
+            assert len(b) == 4096, (L, len(b))
+            out.append(rec(CFG_PREVCS, L, n - 1, 1, 4096, seq, b))
+            seq += 1
+    return out
+
+
+# ---- device-side capture (runs on P; verified on the device against model.to_host) ------------------------------------------------------------------------
+def own_rows(t, positions, start, sp, tp, rows_total):
+    """rows at absolute ``positions`` (chunk starting at ``start``, ``rows_total`` rows) of a boundary tensor, by its per-chip row count: OWN_ROWS (rows_total / (SP TP) a chip,
+    row block r*TP + c on chip (r, c)) or row-split + TP-replicated (rows_total / SP a chip, mesh row r, column 0 read) -> torch [k, W] (one read per chip touched)."""
+    import torch
+    import ttnn
+
+    devs = ttnn.get_device_tensors(t)
+    per = int(devs[0].shape[-2])
+    if per * sp * tp == rows_total:
+        chip_of = lambda q: q  # noqa: E731
+    elif per * sp == rows_total:
+        chip_of = lambda q: q * tp  # noqa: E731
+    else:
+        raise ValueError(f"boundary tensor with {per} rows a chip for a {rows_total}-row chunk on {sp}x{tp}")
+    by_chip, out = {}, {}
+    for p in positions:
+        q, i = divmod(p - start, per)
+        by_chip.setdefault(q, []).append((p, i))
+    for q, lst in by_chip.items():
+        a = ttnn.to_torch(devs[chip_of(q)]).float()
+        a = a.reshape(-1, a.shape[-1])
+        for p, i in lst:
+            out[p] = a[i]
+    return torch.stack([out[p] for p in positions])
+
+
+def row_split_row(t, p, start, sp, tp, rows_total):
+    """one row of a row-split, TP-replicated tensor ([.., S/SP, W] on mesh row r = positions start + r*S/SP + i): read mesh column 0 of the owning row."""
+    import ttnn
+
+    per = rows_total // sp
+    r, i = divmod(p - start, per)
+    a = ttnn.to_torch(ttnn.get_device_tensors(t)[r * tp]).float()
+    return a.reshape(-1, a.shape[-1])[i]
+
+
+class S3Capture:
+    """Installed once (P_ZC); ``arm(n, start, rows)`` before the request's last chunk, ``take()`` after it. Wraps model.layer (inputs of 37-39, the final output) and
+    TtCompressor._pool (p of L2/8/14) while armed. The reads inside the forward block on the device once per captured tensor (only in the armed chunk)."""
+
+    def __init__(self, runtime, last_layer=39):
+        from models.demos.deepseek_v41_flash_d_p.tt import compressor as CMP
+
+        self.rt, self.m, self.CMP = runtime, runtime.model, CMP
+        self.sp, self.tp = tuple(self.m.mesh.shape)
+        self.last_layer = last_layer
+        self.armed = None
+        self.cur_layer = None
+        self.res = {}
+        orig_layer = self.m.layer
+        orig_pool = CMP.TtCompressor._pool
+        cap = self
+
+        def layer(i, h, start, st, end=None):
+            if cap.armed is None:
+                return orig_layer(i, h, start, st, end=end)
+            n, s0, rows = cap.armed
+            cap.cur_layer = i
+            if i in TAP_LAYERS and hasattr(h, "streams"):
+                pos = [p for p in range(n - TAP_ROWS, n) if p >= s0]
+                if len(pos) == TAP_ROWS:
+                    x = own_rows(h.streams, pos, s0, cap.sp, cap.tp, rows)  # [128, 4H]
+                    cap.res.setdefault("taps", {})[i] = x.reshape(TAP_ROWS, HC, HIDDEN).mean(dim=1)
+            out = orig_layer(i, h, start, st, end=end)
+            if i == cap.last_layer and hasattr(out, "streams"):
+                x = own_rows(out.streams, [n - 1], s0, cap.sp, cap.tp, rows)[0].reshape(HC, HIDDEN)
+                p = own_rows(out.pre, [n - 1], s0, cap.sp, cap.tp, rows)[0][:HC]
+                cap.res["headin"] = (x, p)
+            cap.cur_layer = None
+            return out
+
+        def pool(self_c, p):
+            if cap.armed is not None and cap.cur_layer in PREVCS_LAYERS:
+                n, s0, rows = cap.armed
+                cap.res.setdefault("prevcs", {})[cap.cur_layer] = own_rows(p, [n - 1], s0, cap.sp, cap.tp, rows)[0][:1024]
+            return orig_pool(self_c, p)
+
+        self.m.layer = layer
+        CMP.TtCompressor._pool = pool
+
+    def arm(self, n, start, rows):
+        self.armed, self.res = (int(n), int(start), int(rows)), {}
+
+    def take(self):
+        r, self.armed = self.res, None
+        return r

@@ -101,6 +101,12 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     t0 = time.time()
     runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
     dram(f"after build (P_SLOTS={NSLOT}, max_seq {MAXSEQ}); engram_on={runtime.model.engram_on()}")
+    s3cap, s3_resident = None, {}
+    if ZC_ENV and os.environ.get("P_ZC_S3", "0") == "1":  # taps / head inputs / prev_cs at n captured in the last chunk (pf_two_node/zc_s3.py)
+        from pf_two_node.zc_s3 import S3Capture
+
+        s3cap = S3Capture(runtime)
+        print("PQ ZC S3 capture installed (taps L37-39, head inputs, prev_cs L2/8/14)", flush=True)
     tracer = None
     if os.environ.get("P_TRACE", "0") == "1":  # chunk trace (pf_two_node/chunk_trace.py): full continued chunks of a (slot, start, end) seen P_TRACE_SETTLE times are captured, then replayed
         from pf_two_node.chunk_trace import ChunkTracer
@@ -527,6 +533,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             done_q.put(hs_)
                         elif it[0] == "zcwin":
                             it[1].window(it[2])
+                        elif it[0] == "zcs3":
+                            it[1].s3(it[2])
                         elif it[0] == "ctl":
                             prof0[0] = dict(tr.prof)  # finalize profile at the start of the request (worker thread: requests are serial)
                             sender.send(it[1])
@@ -699,8 +707,12 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         ttnn.synchronize_device(mesh_device)
                         ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
                     inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
+                    if ZCC[0] and last and s3cap is not None:
+                        s3cap.arm(n, lo, chunk)
                     if tracer is None or not tracer.handle(inp, kv, slot, lo, hi, last, lo, req_ids=ids):
                         runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
+                    if ZCC[0] and last and s3cap is not None:
+                        s3_resident[slot] = (n, s3cap.take())
                     ttnn.deallocate(inp)
                     if ACK == "nosync":
                         after_chunk(ex, lo, hi, last, rid, last)
@@ -717,6 +729,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     rings_ = {l_: st_.window[l_].ring_host(n).to(torch.bfloat16) for l_ in range(40)}
                     tl[rid]["zc_window_s"] = time.perf_counter() - t_w0
                     jobs.put(("zcwin", ex, rings_))
+                    if s3cap is not None and s3_resident.get(slot, (None,))[0] == n:  # computed now, or kept from the request that computed this slot to n ('same')
+                        jobs.put(("zcs3", ex, s3_resident[slot][1]))
                 jobs.put(("end", ex, rid))
                 store.commit(dec, ids, ckpt=ckpt_new, ckpt_pos=ckpt_at, extra=extra_ck or None)
                 served += 1

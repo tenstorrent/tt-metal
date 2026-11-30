@@ -338,6 +338,19 @@ class ZcExporter:
             self.counts["halo"] += 1
             self.counts["ring"] += 1
 
+    def s3(self, res):
+        """S3 state captured on P's last chunk (zc_s3.S3Capture.take(), or the resident copy for a 'same' request): TAPS / HEADIN / PREVCS records (P_ZC_S3=1)."""
+        from . import zc_s3 as S
+
+        if not res:
+            return
+        taps = S.taps_slots(res["taps"], self.n) if len(res.get("taps", {})) == len(S.TAP_LAYERS) else None
+        hb = S.headin_bytes(*res["headin"]) if "headin" in res else None
+        recs = S.s3_records(self.n, taps, hb, res.get("prevcs", {}), self.seq) if taps is not None else []
+        for r in recs:
+            self._frame(r)
+        self.counts["s3"] = len(recs)
+
     def end_payload(self, timing=None):
         return {"request_id": self.rid, "cap": self.n, "ship_from": self.sf, "zc": 1, "zc_counts": dict(self.counts), "total_frames": self.total_frames, "total_bytes": self.total_bytes, "timing": timing or {}}
 
@@ -377,6 +390,11 @@ class ZcCheck:
             if pos != self.n or n != self.rr or L in self.ring:
                 raise ValueError(f"ring {L} at {pos} rows {n}")
             self.ring.add(L)
+        elif cfg in (9, 10, 11):  # S3: TAPS / HEADIN / PREVCS (optional, P_ZC_S3)
+            self.s3 = getattr(self, "s3", set())
+            if (cfg, L) in self.s3:
+                raise ValueError(f"duplicate s3 cfg {cfg} layer {L}")
+            self.s3.add((cfg, L))
         else:
             raise ValueError(f"cfg {cfg}")
 
