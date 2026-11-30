@@ -278,3 +278,23 @@ Next wake (at `deliver4/crops.ready`): read `tf4/fwd3.line`, `tf4/fwd4.line`, `d
 then wait on `tf23.ready`. Final wake: judge `tf2/tf2.json` and `tf3/tf3.json`, write TEXT.json,
 `final1029.py assemble`, copy to /home/smarton/fasth3/private/dense-parity-v1t/, PARITY.txt last, the result
 note, the note to sulphur, `ttp obligation receipt o278`, hand off done.
+
+## State at 04:15 PST 11-30 (run 3787, wake on the 03:50 PST update)
+
+- (a) No second reference process: `/proc/stat` over 3 s at 04:08 PST showed cores 16-31 and 48-63 97% busy
+  (0.8 CPU idle; reference 9 CPUs, four scoring processes and other tasks' Python jobs the rest). The driver
+  keeps its order. A block takes 155-236 s at load 72. Likely / conservative (PST): forward 3 line 05:35 / 05:50;
+  forward 4 line 08:20 / 08:50; step D (`deliver4/crops.ready`) 09:25 / 10:00; tf2 12:15 / 13:00; tf3 and
+  PARITY.txt 15:10 / 16:10.
+- (b) `shimser.py` (chat agent's, read in place) on `tf4/deliver/device-4s-fwd4.mp4` and
+  `reference-fwd4-4s-fwd4.mp4` (same size and encode): `tf4/shimser-fwd4.jsonl` (series) and
+  `tf4/shimser-fwd4.json` (summary; peaks = local maxima at least 1.15 times the mean of their two neighbours,
+  positions taken from the device series). Same peak positions (31 of 33 shared, series correlation 0.972);
+  spike median x1000 device 356, torch 336 (per-spike ratio 1.02); between spikes 252 against 222 (1.15).
+  So forward 4, the VAE and the export do not make the border spikes. Copied to
+  `/home/smarton/fasth3/private/dense-parity-v1t/fwd4-from-device-input/`. Run the same on
+  `deliver4/reference-4s.mp4` against `deliver4/device-sameenc.mp4` at the next wake (interpreter:
+  `python_env/bin/python` through `harness/bin/fasth3-cpu`; about 1 minute).
+- Budget: about 3.3 USD of 50 left after this run; the clip-look wake and the final wake need about 3.
+
+Next wake and final wake: as written under "State at 03:55 PST", plus the shimser series on the free-running clip.
