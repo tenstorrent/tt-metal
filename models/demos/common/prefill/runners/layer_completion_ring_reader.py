@@ -115,6 +115,7 @@ class LayerCompletionRingReader:
         self.processed = 0
         self.side_queued = 0
         self.completed_chunks = 0
+        self.failed_chunks = 0
 
     @property
     def chunks(self):
@@ -141,6 +142,7 @@ class LayerCompletionRingReader:
                 )
             del self._chunks[cov.key]
             self.completed_chunks += 1
+            self.failed_chunks += cov.failed
 
     def _retry_side_queues(self) -> bool:
         """Re-test side-queued messages, oldest chunk first. True if any became actionable."""
@@ -160,9 +162,7 @@ class LayerCompletionRingReader:
         *fields, flags = msg
         c = Completion(*fields)
         if flags == CHUNK_FAILED:
-            # The request failed; its layers still arrive as usual and complete the chunk. The runner sends the record
-            # no later than its own last layer of the chunk; one sent after the chunk completed would mark the key's
-            # next use as failed.
+            # The request failed; its layers still arrive and complete the chunk (timing: kLayerCompletionChunkFailed).
             logger.warning(f"[ring-reader] chunk {chunk_key(c)} failed")
             self._coverage(c).failed = True
             return True
@@ -324,6 +324,7 @@ def wait_for_layer_completions(drain, expected_layers: int, *, timeout_s: float 
         logger.warning(f"[layer-completion] {e}")
     logger.info(
         f"[layer-completion] drain: {reader.total_layers}/{expected_layers} layers, "
-        f"{reader.completed_chunks} chunk(s) complete, {len(reader.chunks)} open, {reader.processed} messages"
+        f"{reader.completed_chunks} chunk(s) complete ({reader.failed_chunks} failed), {len(reader.chunks)} open, "
+        f"{reader.processed} messages"
     )
     return reader.total_layers

@@ -243,6 +243,7 @@ def test_a_failed_chunk_is_recorded_and_its_layers_still_complete_it():
         pass
     assert completed == [((0, 0, 128), True), ((0, 0, 128), False)]  # the key's next use starts clean
     assert d.total_layers == 2 * NUM_LAYERS
+    assert (d.completed_chunks, d.failed_chunks) == (2, 1)
 
 
 def test_a_failed_chunk_record_may_follow_some_of_its_layers():
