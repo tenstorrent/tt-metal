@@ -25,14 +25,14 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
-// A row-broadcast operand reaches DEST without a pack: see the invariant in
-// binary_ng/device/kernels_ng/compute/eltwise_binary_sfpu_row_bcast.cpp.
+// Wormhole MOVB2D needs SrcA on the broadcast operand; with all-bf16 operands these reconfigs are skipped.
 template <bool is_bcast>
 ALWI void load_operand(const uint32_t dfb_id, const uint32_t dst_index) {
     if constexpr (is_bcast) {
-        reconfig_data_format(dfb_id, dfb_id);
+        reconfig_data_format(dfb::in_a, dfb_id, dfb::in_a, dfb_id);
         unary_bcast_init<BroadcastType::ROW>(dfb_id);
         unary_bcast<BroadcastType::ROW>(dfb_id, 0, dst_index);
+        reconfig_data_format(dfb_id, dfb::in_a, dfb_id, dfb::in_a);
     } else {
         copy_init(dfb_id);
         copy_tile(dfb_id, 0, dst_index);

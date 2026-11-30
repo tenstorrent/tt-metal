@@ -21,25 +21,7 @@ using namespace ckernel;
 // local function declarations
 inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format);
 
-/**
- * @brief Whether a COL or SCALAR B2D broadcast moves SrcB with MOVB2D rather than ELWADD against a zeroed SrcA.
- *
- * MOVB2D copies SrcB datums into a 16-bit Dst without arithmetic, so NaN survives. -0.0 survives only while
- * ALU_ACC_CTRL_Zero_Flag_disabled_src is set; otherwise MOVB2D flushes every datum with a zero exponent to +0.0, so
- * the caller owns the zero-flag state (unary_bcast_init sets it). ELWADD computes 0 + x in the FPU, which turns -0.0
- * into +0.0 and does not follow IEEE754 for NaN (ISA doc ELWADD.md, functional-model note).
- *
- * ELWADD stays where MOVB2D cannot do the job: acc_to_dest needs the add, and MOVB2D writes a 16-bit Dst unless
- * SrcAFmt is TF32, so it cannot widen into an FP32 Dst. UInt16 always takes MOVB2D, since ELWADD would treat it as a
- * float.
- *
- * @note MOVB2D takes its exponent width from SrcAFmt, which on Blackhole is the implied format of the SrcB bank
- * the unpacker just wrote (DISABLE_IMPLIED_SRCA_FMT left at 0), so it follows the broadcast operand without caller setup.
- *
- * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
- * @tparam acc_to_dest: B2D broadcast accumulates into dest.
- * @param dst_format: Destination data format (DataFormat enum underlying value).
- */
+// MOVB2D keeps the -0.0 and NaN that ELWADD's 0 + x loses; ELWADD stays for FP32 Dst and acc_to_dest.
 template <bool is_fp32_dest_acc_en, bool acc_to_dest>
 inline bool eltwise_unary_b2d_uses_movb2d(const std::uint32_t dst_format)
 {
@@ -373,18 +355,18 @@ inline void _llk_math_eltwise_unary_datacopy_(
 }
 
 /**
- * @brief Program the address-mod slots for a datacopy: single-row and 8-row (or 4-row for MOVB2D column broadcast) dest/source steps.
+ * @brief Program the address-mod slots for a datacopy: single-row and 8-row (or 4-row for MOVB2D) dest/source steps.
  *
  * The increment pattern depends on the datacopy direction (A2D walks SrcA, B2D walks SrcB) and broadcast type;
- * a B2D column broadcast uses 4-row steps when it moves with MOVB2D (see @ref eltwise_unary_b2d_uses_movb2d).
+ * B2D uses 4-row steps when it moves with MOVB2D.
  *
  * @tparam type: Datacopy direction, values = <A2D/B2D>
  * @tparam bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
- * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register; must match the MOP.
- * @tparam acc_to_dest: B2D broadcast accumulates into dest; must match the MOP.
+ * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
+ * @tparam acc_to_dest: B2D broadcast accumulates into dest.
  * @param dst_format: Destination data format (DataFormat enum underlying value).
  */
-template <DataCopyType type, BroadcastType bcast_type = BroadcastType::NONE, bool is_fp32_dest_acc_en = false, bool acc_to_dest = false>
+template <DataCopyType type, BroadcastType bcast_type, bool is_fp32_dest_acc_en, bool acc_to_dest>
 inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
 {
     addr_mod_t {
@@ -467,8 +449,8 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
  * @brief Program the datacopy MOP, selecting the move instruction (MOVA2D/MOVB2D/ELWADD) per direction, format, and broadcast.
  *
  * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16, which stays on MOVA2D) or the datum is UInt8; B2D uses
- * MOVB2D (or ELWADD for column/scalar broadcast into an FP32 dest, and for every broadcast with acc_to_dest; see
- * @ref eltwise_unary_b2d_uses_movb2d) with loop counts derived from the broadcast type.
+ * MOVB2D (or ELWADD for column/scalar broadcast into an FP32 dest, and for every broadcast with acc_to_dest) with loop counts derived from the
+ * broadcast type.
  *
  * @tparam type: Datacopy direction, values = <A2D/B2D>
  * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
@@ -479,8 +461,7 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
  * @param rows_per_inst: Rows moved per instruction (selects single-row vs. multi-row addr mode and loop count).
  * @param total_rows: Total rows to move across the inner loop.
  * @param tensor_shape: Tile geometry; only the total face count is used today.
- * @param dst_format: Destination data format (DataFormat enum underlying value); selects the UInt16/UInt8 A2D paths and,
- *                    for COL/SCALAR B2D, MOVB2D vs ELWADD (see @ref eltwise_unary_b2d_uses_movb2d).
+ * @param dst_format: Destination data format (DataFormat enum underlying value); selects UInt16 special-casing.
  */
 template <
     DataCopyType type,

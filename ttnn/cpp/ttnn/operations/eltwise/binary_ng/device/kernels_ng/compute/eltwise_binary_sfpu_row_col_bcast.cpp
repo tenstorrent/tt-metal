@@ -46,7 +46,6 @@ ALWI void process_tile(
     using namespace ckernel;
     CircularBuffer exp_cb_out(cb_out);
 
-    // The row-broadcast operand reaches DEST without a pack: see the invariant in eltwise_binary_sfpu_row_bcast.cpp.
 #if BCAST_INPUT  // ROW_A_COL_B
 #if HAS_ACTIVATIONS(LHS)
 #error "LLK row broadcast of LHS does not support LHS activations"
@@ -65,6 +64,7 @@ ALWI void process_tile(
     constexpr uint32_t row_dst_offset = 1;
 #endif
     constexpr uint32_t col_dst_offset = 1 - row_dst_offset;
+    constexpr auto cb_srca_home = BINARY_FPU_SRCA_FORMAT_CB;
 
     CircularBuffer exp_cb_row(cb_row);
     CircularBuffer exp_cb_post_col(CB_POST_COL);
@@ -80,7 +80,7 @@ ALWI void process_tile(
         BINARY_SFPU_INIT
 #endif
         tile_regs_acquire();
-        reconfig_data_format(cb_row, cb_row);
+        reconfig_data_format_srca(cb_srca_home, cb_row);
         unary_bcast_init<BroadcastType::ROW>(cb_row);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
             unary_bcast<BroadcastType::ROW>(cb_row, i, i * 2 + row_dst_offset);
@@ -101,6 +101,7 @@ ALWI void process_tile(
             PROCESS_POST_ACTIVATIONS(i * 2);
         }
         tile_regs_commit();
+        reconfig_data_format_srca(CB_POST_COL, cb_srca_home);
 
         tile_regs_wait();
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
@@ -137,6 +138,8 @@ void kernel_main() {
 
     // One-time hardware startup: must be the first Compute API call and run exactly once.
     compute_kernel_hw_startup(cb_post_lhs, cb_out);
+    // SrcB stays on the row operand; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
+    reconfig_data_format_srcb(cb_post_lhs, BCAST_INPUT ? cb_pre_lhs : cb_pre_rhs);
 
 #ifdef PACK_RELU
     pack_relu_config(ReluConfig::zero());

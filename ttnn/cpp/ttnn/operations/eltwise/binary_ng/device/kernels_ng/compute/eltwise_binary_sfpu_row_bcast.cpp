@@ -46,10 +46,6 @@ void kernel_main() {
     constexpr auto cb_out = tt::CBIndex::c_2;
     CircularBuffer exp_cb_out(cb_out);
 
-    // Invariant of every SFPU LLK-broadcast kernel (binary, where, ternary TTT): the broadcast operand goes from
-    // L1 through unary_bcast into its DEST slot with no pack in between, so NaN and -0.0 reach the SFPU op as
-    // they are; a bf16 pack from a 16-bit DEST would turn them into inf and +0.0. A pre-activation on that
-    // operand would need such a pack, so the host sends those cases to the reader-broadcast kernels.
 #if SRC_BCAST
 #if HAS_ACTIVATIONS(LHS)
 #error "LLK row broadcast of LHS does not support LHS activations"
@@ -74,7 +70,10 @@ void kernel_main() {
     CircularBuffer exp_cb_bcast(cb_bcast);
     CircularBuffer exp_cb_other(cb_other);
 
+    // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
+    constexpr auto cb_srca_home = BINARY_FPU_SRCA_FORMAT_CB;
     compute_kernel_hw_startup(cb_post_lhs, cb_out);
+    reconfig_data_format_srcb(cb_post_lhs, cb_bcast);
     copy_init(cb_post_lhs);
 #ifdef PACK_RELU
     pack_relu_config(ReluConfig::zero());
@@ -95,7 +94,7 @@ void kernel_main() {
         BINARY_SFPU_INIT
 #endif
         tile_regs_acquire();
-        reconfig_data_format(cb_bcast, cb_bcast);
+        reconfig_data_format_srca(cb_srca_home, cb_bcast);
         unary_bcast_init<BroadcastType::ROW>(cb_bcast);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
             unary_bcast<BroadcastType::ROW>(cb_bcast, i, i * 2 + bcast_dst_offset);
@@ -116,6 +115,7 @@ void kernel_main() {
             PROCESS_POST_ACTIVATIONS(i * 2);
         }
         tile_regs_commit();
+        reconfig_data_format_srca(cb_other, cb_srca_home);
 
         tile_regs_wait();
 

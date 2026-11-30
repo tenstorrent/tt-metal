@@ -24,21 +24,25 @@ void kernel_main() {
     constexpr auto cb_out = tt::CBIndex::c_2;
     DataflowBuffer exp_dfb_out(cb_out);
 
-    // The broadcast operand reaches DEST without a pack: see the invariant in eltwise_binary_sfpu_row_bcast.cpp.
-    // DEST slots per tile: [0] = condition, [1] = true value, [2] = false value, stride 3. The second tensor
-    // goes to slot 1 (TTS) or 2 (TST); the scalar fills the remaining slot.
+    // DEST slots per tile (stride 3): [0] condition, [1] true, [2] false; the scalar fills the other.
 #if WHERE_TTS
     constexpr uint32_t tensor_dst_offset = 1;
 #else
     constexpr uint32_t tensor_dst_offset = 2;
 #endif
 #if SRC_BCAST
+#if HAS_ACTIVATIONS(LHS)
+#error "LLK row broadcast of LHS does not support LHS activations"
+#endif
     constexpr auto cb_bcast = cb_in0;
     constexpr auto cb_plain = cb_in1;
     constexpr uint32_t bcast_dst_offset = 0;
     constexpr uint32_t plain_dst_offset = tensor_dst_offset;
 #endif
 #if SRC_BCAST_B
+#if HAS_ACTIVATIONS(RHS)
+#error "LLK row broadcast of RHS does not support RHS activations"
+#endif
     constexpr auto cb_bcast = cb_in1;
     constexpr auto cb_plain = cb_in0;
     constexpr uint32_t bcast_dst_offset = tensor_dst_offset;
@@ -48,7 +52,9 @@ void kernel_main() {
     DataflowBuffer exp_dfb_bcast(cb_bcast);
     DataflowBuffer exp_dfb_plain(cb_plain);
 
+    // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
     compute_kernel_hw_startup(cb_in0, cb_out);
+    reconfig_data_format_srcb(cb_in0, cb_bcast);
     copy_init(cb_in0);
     BINARY_SFPU_INIT
 
@@ -58,7 +64,7 @@ void kernel_main() {
         exp_dfb_out.reserve_back(num_tiles_per_cycle);
 
         tile_regs_acquire();
-        reconfig_data_format(cb_bcast, cb_bcast);
+        reconfig_data_format_srca(cb_in0, cb_bcast);
         unary_bcast_init<BroadcastType::ROW>(cb_bcast);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
             unary_bcast<BroadcastType::ROW>(cb_bcast, i, i * 3 + bcast_dst_offset);
@@ -92,6 +98,7 @@ void kernel_main() {
         }
 
         tile_regs_commit();
+        reconfig_data_format_srca(cb_plain, cb_in0);
 
         tile_regs_wait();
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {

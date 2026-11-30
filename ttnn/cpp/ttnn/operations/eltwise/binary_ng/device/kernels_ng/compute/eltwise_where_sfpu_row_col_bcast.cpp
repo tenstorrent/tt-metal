@@ -25,19 +25,24 @@ ALWI void process_tile(
     using namespace ckernel;
     DataflowBuffer exp_dfb_out(cb_out);
 
-    // DEST slots per tile: [0] = condition, [1] = true value, [2] = false value, stride 3.
+    // DEST slots per tile (stride 3): [0] condition, [1] true, [2] false; the scalar fills the other.
 #if WHERE_TTS
     constexpr uint32_t tensor_dst_offset = 1;
 #else
     constexpr uint32_t tensor_dst_offset = 2;
 #endif
-    // The row-broadcast input reaches DEST without a pack: see the invariant in eltwise_binary_sfpu_row_bcast.cpp.
 #if BCAST_INPUT  // ROW_A_COL_B: condition (A) is row-broadcast, B is held across the column
+#if HAS_ACTIVATIONS(LHS)
+#error "LLK row broadcast of LHS does not support LHS activations"
+#endif
 #define CB_COL cb_in1
 #define CB_ROW cb_in0
     constexpr uint32_t row_dst_offset = 0;
     constexpr uint32_t col_dst_offset = tensor_dst_offset;
 #else  // ROW_B_COL_A: B is row-broadcast, condition (A) is held across the column
+#if HAS_ACTIVATIONS(RHS)
+#error "LLK row broadcast of RHS does not support RHS activations"
+#endif
 #define CB_COL cb_in0
 #define CB_ROW cb_in1
     constexpr uint32_t row_dst_offset = tensor_dst_offset;
@@ -59,7 +64,7 @@ ALWI void process_tile(
         exp_dfb_out.reserve_back(num_tiles_per_cycle);
 
         tile_regs_acquire();
-        reconfig_data_format(CB_ROW, CB_ROW);
+        reconfig_data_format_srca(cb_in0, CB_ROW);
         unary_bcast_init<BroadcastType::ROW>(CB_ROW);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
             unary_bcast<BroadcastType::ROW>(CB_ROW, i, i * 3 + row_dst_offset);
@@ -93,6 +98,7 @@ ALWI void process_tile(
         }
 
         tile_regs_commit();
+        reconfig_data_format_srca(CB_COL, cb_in0);
 
         tile_regs_wait();
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
@@ -125,6 +131,10 @@ void kernel_main() {
 
     // One-time hardware startup: must be the first Compute API call and run exactly once.
     compute_kernel_hw_startup(cb_in0, cb_out);
+    // SrcB stays on the row input; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
+#if !BCAST_INPUT
+    reconfig_data_format_srcb(cb_in0, cb_in1);
+#endif
 
     uint32_t complete_iterations = (num_tiles + tile_start) / tile_freq;
     uint32_t remaining_iterations = (num_tiles + tile_start) % tile_freq;

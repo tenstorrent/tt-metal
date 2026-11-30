@@ -1362,10 +1362,6 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         }
     }
 
-    // The FPU addcmul/addcdiv row-broadcast kernel stages each row-broadcast operand in a DFB of its own:
-    // it broadcasts the operand's first row into that DFB, then reads the tile back from it. A staging DFB
-    // exists only for that kernel and only for a row-broadcast operand (BCAST_A / BCAST_B / BCAST_C, which
-    // the kernel tests before it touches the DFB). The SFPU TTT kernel broadcasts straight into DEST.
     Group<std::pair<DFBSpecName, std::string>> llk_bcast_dfbs;  // {spec name, accessor name}
     std::map<std::string, std::string> kernel_defines;
     if (variant == TernaryVariant::TTT) {

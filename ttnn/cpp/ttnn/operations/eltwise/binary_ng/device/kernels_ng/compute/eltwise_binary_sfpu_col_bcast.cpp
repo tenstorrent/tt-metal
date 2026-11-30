@@ -41,13 +41,20 @@ ALWI void process_tile(
     tt::CBIndex cb_pre_other,
     tt::CBIndex cb_post_other,
     tt::CBIndex cb_out,
-    uint32_t bcast_dst_offset,
     uint32_t freq,
     uint32_t tile_start,
     uint32_t num_tiles_per_cycle ISCLOSE_RT_ARG_PARAMS) {
     using namespace ckernel;
 
-    const uint32_t other_dst_offset = 1 - bcast_dst_offset;
+#if SRC_BCAST
+    constexpr uint32_t bcast_dst_offset = 0;
+    constexpr uint32_t other_dst_offset = 1;
+#endif
+#if SRC_BCAST_B
+    constexpr uint32_t bcast_dst_offset = 1;
+    constexpr uint32_t other_dst_offset = 0;
+#endif
+    constexpr auto cb_srca_home = BINARY_FPU_SRCA_FORMAT_CB;
     DataflowBuffer exp_dfb_bcast(cb_bcast);
     DataflowBuffer exp_dfb_post_other(cb_post_other);
     DataflowBuffer exp_dfb_out(cb_out);
@@ -69,7 +76,7 @@ ALWI void process_tile(
         BINARY_SFPU_INIT
 #endif
         tile_regs_acquire();
-        reconfig_data_format(cb_bcast, cb_bcast);
+        reconfig_data_format_srca(cb_srca_home, cb_bcast);
         unary_bcast_init<BroadcastType::COL>(cb_bcast);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
             unary_bcast<BroadcastType::COL>(cb_bcast, i, i * 2 + bcast_dst_offset);
@@ -90,6 +97,7 @@ ALWI void process_tile(
             PROCESS_POST_ACTIVATIONS(i * 2);
         }
         tile_regs_commit();
+        reconfig_data_format_srca(cb_post_other, cb_srca_home);
 
         tile_regs_wait();
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
@@ -120,7 +128,6 @@ void kernel_main() {
 
     constexpr auto cb_out = tt::CBIndex::c_2;
 
-    // The broadcast operand reaches DEST without a pack: see the invariant in eltwise_binary_sfpu_row_bcast.cpp.
 #if SRC_BCAST
 #if HAS_ACTIVATIONS(LHS)
 #error "LLK column broadcast of LHS does not support LHS activations"
@@ -128,7 +135,6 @@ void kernel_main() {
     constexpr auto cb_bcast = tt::CBIndex::c_0;
     constexpr auto cb_pre_other = tt::CBIndex::c_1;
     constexpr auto cb_post_other = HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : tt::CBIndex::c_1;
-    constexpr uint32_t bcast_dst_offset = 0;
 #endif
 #if SRC_BCAST_B
 #if HAS_ACTIVATIONS(RHS)
@@ -137,11 +143,12 @@ void kernel_main() {
     constexpr auto cb_bcast = tt::CBIndex::c_1;
     constexpr auto cb_pre_other = tt::CBIndex::c_0;
     constexpr auto cb_post_other = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
-    constexpr uint32_t bcast_dst_offset = 1;
 #endif
     constexpr auto cb_post_lhs = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
 
+    // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
     compute_kernel_hw_startup(cb_post_lhs, cb_out);
+    reconfig_data_format_srcb(cb_post_lhs, cb_bcast);
     copy_init(cb_post_lhs);
 #ifdef PACK_RELU
     pack_relu_config(ReluConfig::zero());
@@ -160,7 +167,6 @@ void kernel_main() {
             cb_pre_other,
             cb_post_other,
             cb_out,
-            bcast_dst_offset,
             tile_freq,
             tile_start,
             num_tiles_per_cycle ISCLOSE_RT_ARG_FWD);
@@ -172,7 +178,6 @@ void kernel_main() {
             cb_pre_other,
             cb_post_other,
             cb_out,
-            bcast_dst_offset,
             remaining_iterations,
             tile_start,
             num_tiles_per_cycle ISCLOSE_RT_ARG_FWD);

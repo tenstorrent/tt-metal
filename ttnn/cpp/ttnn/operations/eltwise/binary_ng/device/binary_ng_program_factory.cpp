@@ -349,7 +349,7 @@ constexpr uint32_t kMaxColGroup = 4;
 constexpr uint32_t kColGroupMinTiles = 128;
 constexpr uint32_t kColGroupFewBanksMinTiles = 48;
 
-// The operand the LLK broadcast expands: A (c_0) or B (c_1). ROW_A_COL_B row-broadcasts A.
+// ROW_A_COL_B counts as A: A is the row (LLK-broadcast) operand.
 bool llk_bcast_operand_is_a(const SubtileBroadcastType subtile_broadcast_type) {
     return subtile_broadcast_type == SubtileBroadcastType::ROW_A ||
            subtile_broadcast_type == SubtileBroadcastType::ROW_A_COL_B ||
@@ -1271,11 +1271,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         add_activation_defines(compute_kernel_defines, rhs_activations, "RHS", b_dtype, &runtime_scalars);
 
         // The PACK_RELU fast path applies ZERO_RELU via the packer config set once at the top
-        // of the compute kernel.  The FPU LLK-broadcast kernels stage the broadcast operand with
-        // `pack_tile(0, cb_llk_post)` and `pack_reconfig_data_format(cb_llk_post, cb_out)` per
-        // iteration, which clears the packer's ZERO_RELU state, so RELU would be silently dropped.
-        // The kernel is not chosen yet at this point, so every broadcast case takes the SFPU
-        // activation path (used by every other unary post-activation) instead.
+        // of the compute kernel; broadcast kernels' staging pack clears it, so broadcast cases use the SFPU path.
         const bool is_subtile_broadcast = operation_attributes.subtile_broadcast_type != SubtileBroadcastType::NONE;
 
         if (lhs_activations.empty() and rhs_activations.empty() and post_activations.size() == 1) {
@@ -1396,12 +1392,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         use_llk_bcast = false;
     }
 
-    // On Blackhole, the B2D datacopy path (MOVB2D) has a known issue in FP32 dest
-    // accumulation mode with non-32-bit source formats (BH Issue #449).  SCALAR and
-    // ROW broadcasts use MOVB2D, which produces corrupted results when
-    // fp32_dest_acc_en is true.  COL broadcast is unaffected because it uses ELWADD
-    // instead of MOVB2D.  Fall back to the software-broadcast path for the affected
-    // broadcast types on Blackhole when FP32 dest accumulation is active.
+    // On Blackhole, MOVB2D into an FP32 Dst corrupts non-32-bit sources (BH Issue #449). ROW broadcasts use MOVB2D;
+    // SCALAR (ELWADD under FP32 Dst) falls back too.
     if (use_llk_bcast && fp32_dest_acc_en) {
         if (arch == tt::ARCH::BLACKHOLE) {
             auto sbt = operation_attributes.subtile_broadcast_type;
@@ -1415,9 +1407,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         }
     }
 
-    // The SFPU broadcast kernels expand the LLK-broadcast operand straight into DEST (see the invariant in
-    // eltwise_binary_sfpu_row_bcast.cpp), so they cannot apply a pre-activation to it. Where never carries
-    // activations: where_operation_with_scalar passes none.
+    // SFPU LLK-broadcast kernels unpack straight into DEST; a pre-activation's bf16 pack would lose NaN and -0.0.
     const bool llk_bcast_is_a =
         CMAKE_UNIQUE_NAMESPACE::llk_bcast_operand_is_a(operation_attributes.subtile_broadcast_type);
     if (use_llk_bcast && is_sfpu_op) {
@@ -1428,7 +1418,6 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         }
     }
 
-    // Only the FPU LLK-broadcast kernels stage the broadcast operand through c_5 (A) or c_6 (B).
     const bool llk_bcast_uses_staging_cb = use_llk_bcast && !is_sfpu_op && !is_where_op;
 
     // CB: a (c_0)
