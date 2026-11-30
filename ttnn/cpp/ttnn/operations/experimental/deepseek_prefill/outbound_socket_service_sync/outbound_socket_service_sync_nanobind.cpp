@@ -41,8 +41,8 @@ void bind_outbound_socket_service_sync(nb::module_& mod) {
         Keyword Args:
             input (ttnn.Tensor | list[ttnn.Tensor]): payload(s); each must match its backing
                 per-shard spec. Default: None.
-            metadata (ttnn.Tensor): ``[1, 1, 1, N]`` uint32 blob; size must match the
-                service's ``metadata_size_bytes``. Default: None.
+            metadata (ttnn.Tensor): ``[1, 1, 1, N]`` uint32 blob; the bytes sent (all of it, or
+                ``metadata_size_bytes``) must fit the service's ``metadata_size_bytes``. Default: None.
             metadata_size_bytes (int): D2H only: send just this many leading bytes of
                 ``metadata``. Default: all of it.
 

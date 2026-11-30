@@ -297,7 +297,12 @@ def test_metadata_ack_sends_the_leading_bytes_of_a_wider_tensor(mesh_device, exp
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
     )
     ack = ttnn.experimental.deepseek_prefill.outbound_socket_service_sync
-    for size, error in ((None, "exceeds the service"), (24, "within the metadata tensor"), (10, "multiple of 4")):
+    for size, error in (
+        (None, "exceeds the service"),
+        (24, "within the metadata tensor"),
+        (0, "within the metadata tensor"),
+        (10, "multiple of 4"),
+    ):
         with expect_error(RuntimeError, error):
             ack(service, metadata=wide, metadata_size_bytes=size)
     ack(service, metadata=wide, metadata_size_bytes=_ACK_RECORD_BYTES)
