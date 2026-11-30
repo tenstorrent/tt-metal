@@ -47,8 +47,8 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
         }
     };
     bind_source(SOURCE_X, &args.x);
-    bind_source(SOURCE_W, &args.w);
-    bind_source(SOURCE_Y, &args.y);
+    bind_source(SOURCE_W, args.w ? &*args.w : nullptr);  // (none without a shared expert)
+    bind_source(SOURCE_Y, args.y ? &*args.y : nullptr);
     bind_source(SOURCE_ROWS, &args.rows);
     bind_source(SOURCE_DISPATCH_BUFFER, &args.dispatch_buffer);
     bind_source(SOURCE_ROUTE, &args.route);
@@ -91,7 +91,7 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
         };
         out.merged = true;
         out.x_stride = stride(args.x, "x");
-        out.y_stride = stride(args.y, "y");
+        out.y_stride = args.y ? stride(*args.y, "y") : 0u;
         const auto specs = head_words(*attrs.model);
         for (size_t i = 0; i < specs.size(); ++i) {
             if (specs[i].name == "row_blocks") {
@@ -125,7 +125,7 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         config.l1_free,
         config.cb_floor,
         args.x.tensor_spec(),
-        args.w.tensor_spec(),
+        args.w ? std::optional<tt::tt_metal::TensorSpec>(args.w->tensor_spec()) : std::nullopt,
         args.w_router.tensor_spec(),
         args.actual_start.has_value(),
         args.metadata.has_value(),
@@ -153,12 +153,20 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
         attrs.config.shape.hidden_dim / attrs.config.shape.tp_size,
         x_shape);
     TT_FATAL(args.x.layout() == Layout::TILE && args.x.dtype() == DataType::BFLOAT16, "moe_head: x is bf16 TILE");
+    // (the shared expert's W and y: both, or neither without one)
+    const bool shared_expert = attrs.config.shape.shared_expert_dim > 0;
+    TT_FATAL(
+        args.w.has_value() == shared_expert && args.y.has_value() == shared_expert,
+        "moe_head: the shared expert's weights and output {}",
+        shared_expert ? "are required" : "must be absent (the model has no shared expert)");
+    if (shared_expert) {
+        check_dram(*args.w, "w");
+        check_dram(*args.y, "y");
+    }
     for (const auto* tensor :
-         {&args.w,
-          &args.w_router,
+         {&args.w_router,
           &args.router_bias,
           &args.router_index,
-          &args.y,
           &args.rows,
           &args.dispatch_buffer,
           &args.route,
@@ -209,7 +217,8 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
         }
     }
     TT_FATAL(
-        args.y.logical_shape()[-2] == shapes.y_rows * row_blocks && args.y.logical_shape()[-1] == shapes.y_columns,
+        !args.y || (args.y->logical_shape()[-2] == shapes.y_rows * row_blocks &&
+                    args.y->logical_shape()[-1] == shapes.y_columns),
         "moe_head: y must be [{}, {}]",
         shapes.y_rows * row_blocks,
         shapes.y_columns);
@@ -219,12 +228,12 @@ void MoEHeadDeviceOperation::validate_on_program_cache_hit(const operation_attri
 
 MoEHeadDeviceOperation::spec_return_value_t MoEHeadDeviceOperation::compute_output_specs(
     const operation_attributes_t&, const tensor_args_t& args) {
-    return args.y.tensor_spec();
+    return args.y ? args.y->tensor_spec() : args.rows.tensor_spec();  // (no shared expert: the routing rows)
 }
 
 MoEHeadDeviceOperation::tensor_return_value_t MoEHeadDeviceOperation::create_output_tensors(
     const operation_attributes_t&, const tensor_args_t& args) {
-    return args.y;
+    return args.y ? *args.y : args.rows;
 }
 
 MoEHeadFactory::cached_mesh_workload_t MoEHeadFactory::create_mesh_workload(

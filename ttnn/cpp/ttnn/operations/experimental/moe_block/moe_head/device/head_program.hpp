@@ -166,9 +166,11 @@ struct HeadTensorShapes {
 HeadTensorShapes head_tensor_shapes(const HeadModel& model);
 
 // The shared expert's and the router's weights in the head's layouts: host row-major floats - gate / up [Is, H],
-// down [H, Is], latent_down [Hr, H] (or empty), router_w [E, H], router_b [E].
+// down [H, Is] (all three empty without a shared expert), latent_down [Hr, H] (or empty), router_w [E, H], router_b
+// [E].
 struct HeadDeviceWeights {
-    Tensor w, router_w, router_bias, router_index;
+    std::optional<Tensor> w;  // (none without a shared expert: gate / up / down empty)
+    Tensor router_w, router_bias, router_index;
 };
 HeadDeviceWeights prepare_head_weights(
     const HeadModel& model,

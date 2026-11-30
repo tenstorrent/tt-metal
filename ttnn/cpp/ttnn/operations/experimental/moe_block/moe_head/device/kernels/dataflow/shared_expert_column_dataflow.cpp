@@ -59,6 +59,9 @@ constexpr uint32_t router_x_ready_flag_id = get_named_compile_time_arg_val(names
 constexpr uint32_t router_w_ready_flag_id = get_named_compile_time_arg_val(names::kRouterWReadyFlagId);
 // 1: the router's buffers overlay the arrival zones: this core's "router done" count goes to the ports
 constexpr bool router_done_credit = get_named_compile_time_arg_val(names::kRouterDoneCredit) != 0;
+// the shared expert (1); 0: none - no W stream, no reduce-scatter arrivals, y or final-block credits (their args 0):
+// the router phase, then the dispatch prep's rows
+constexpr bool shared_expert_enabled = get_named_compile_time_arg_val(names::kSharedExpertEnabled) != 0;
 // the W ring (one chunk: my W-own a ring of W block slots; 0: no ring)
 constexpr uint32_t shared_expert_w_ring_slots = get_named_compile_time_arg_val(names::kSharedExpertWRingSlots);
 constexpr bool w_ring = shared_expert_w_ring_slots > 0;
@@ -106,6 +109,9 @@ constexpr uint32_t cb_w = 1;
 constexpr uint32_t w_blocks_per_chunk =
     gate_up_passes * gate_up_k_steps + down_passes * down_k_steps;          // (W blocks a chunk)
 constexpr uint32_t down_k_steps_divisor = down_k_steps ? down_k_steps : 1;  // (never divided by 0)
+// (no shared expert: no gate / up pass, no W block - never divided by 0)
+constexpr uint32_t gate_up_passes_divisor = gate_up_passes ? gate_up_passes : 1;
+constexpr uint32_t w_blocks_per_chunk_divisor = w_blocks_per_chunk ? w_blocks_per_chunk : 1;
 FORCE_INLINE volatile tt_l1_ptr uint32_t* semaphore_word(uint32_t semaphore_id) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(semaphore_id));
 }
@@ -319,8 +325,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     for (uint32_t round = 0; round < w_blocks_per_chunk; ++round) {
         uint32_t w_block = round;
         if (round < gate_up_passes * gate_up_k_steps) {
-            const uint32_t shard_rank = round / (gate_up_passes * steps_per_shard),
-                           shard_round = round % (gate_up_passes * steps_per_shard),
+            const uint32_t shard_rank = round / (gate_up_passes_divisor * steps_per_shard),
+                           shard_round = round % (gate_up_passes_divisor * steps_per_shard),
                            pass = shard_round / steps_per_shard, step = shard_round % steps_per_shard;
             // (shard-major: shard, pass, step)
             w_block = pass * gate_up_k_steps + args.shard_order(shard_rank) * steps_per_shard + step;
@@ -332,7 +338,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         my_w_block_offset[my_index] = offset;
         offset += w_block_tiles(args.row + my_index * engine_rows);
     }
-    auto w_block_of_round = [&](uint32_t round) -> uint32_t { return round_w_block[round % w_blocks_per_chunk]; };
+    auto w_block_of_round = [&](uint32_t round) -> uint32_t {
+        return round_w_block[round % w_blocks_per_chunk_divisor];
+    };
     const auto y_accessor = TensorAccessor(y_args, y_address, moe_block_tiles::kBf16TileBytes);
     // my W blocks from DRAM, once: my W-own is one contiguous region in one bank (per-bank layout, w_own_offset its
     // offset), read W block by W block in large bursts, every read issued now - the k-th W block's under transaction
@@ -522,6 +530,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         while ((live_chunks = *live_chunks_word) == 0) {
             invalidate_l1_cache();
         }
+        if constexpr (!shared_expert_enabled) {
+            // (no shared expert: my BRISC re-arms the word once I read it - nothing else holds it back)
+            *args.phase_word(get_named_compile_time_arg_val(names::kLiveChunksReadFlagId)) = 1;
+        }
     }
     // the weights' DRAM reads go in stream order a window ahead of the sends (w_reads_in_flight_max of my W blocks in
     // flight): spread over gate / up at the rate the stream uses them - a burst of all 35 MB at the start starved the
@@ -600,7 +612,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     // (forward / backward slots credited; final tiles written to y)
     uint32_t forward_slots_done = 0, backward_slots_done = 0, final_tiles_written = 0;
     const uint32_t final_free_credits =
-        reduce_scatter_final_rows ? live_chunks - 1 : (row_chunks > 1 ? live_chunks - 1 : 0);
+        !shared_expert_enabled ? 0
+                               : (reduce_scatter_final_rows ? live_chunks - 1 : (row_chunks > 1 ? live_chunks - 1 : 0));
     // (the thresholds' max; the zone pages my slots take)
     uint32_t forward_threshold_max = 0, backward_threshold_max = 0, forward_zone_pages = 0, backward_zone_pages = 0;
     for (uint32_t slot = 0; slot < forward_arrival_slots; ++slot) {

@@ -89,7 +89,7 @@ def moe_block_dims(model):
     """(MoEModelDims, the routed experts' activation name) of a model (its adapter, or a config class), all from the
     config's fields: NUM_ROUTED_EXPERTS, NUM_EXPERTS_PER_TOKEN, EMB_SIZE, MOE_INTERMEDIATE_SIZE; the router's SCORE_FUNC
     (default sigmoid) and ROUTE_SCALE; the shared expert's SHARED_EXPERT_INTERMEDIATE_SIZE (default
-    MOE_INTERMEDIATE_SIZE x NUM_SHARED_EXPERTS); ROUTED_EXPERT_ACTIVATION / SHARED_EXPERT_ACTIVATION (default silu, with
+    MOE_INTERMEDIATE_SIZE x NUM_SHARED_EXPERTS; 0 - NUM_SHARED_EXPERTS 0 - no shared expert); ROUTED_EXPERT_ACTIVATION / SHARED_EXPERT_ACTIVATION (default silu, with
     their parameters); a latent MoE's ROUTED_EXPERT_HIDDEN_SIZE and LATENT_MOE_USE_NORM."""
     cfg = model_config_of(model)
     groups = getattr(cfg, "NUM_EXPERT_GROUPS", 1)
@@ -100,6 +100,7 @@ def moe_block_dims(model):
     shared_hidden = getattr(cfg, "SHARED_EXPERT_INTERMEDIATE_SIZE", None)
     if shared_hidden is None:
         shared_hidden = cfg.MOE_INTERMEDIATE_SIZE * getattr(cfg, "NUM_SHARED_EXPERTS", 1)
+    shared_hidden = shared_hidden or None  # (no shared expert)
     kw = {}
     latent = getattr(cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None)
     if latent is not None and latent != cfg.EMB_SIZE:
@@ -114,7 +115,9 @@ def moe_block_dims(model):
             score_func=getattr(moe_block_utils.RouterScoreFunc, _SCORE_FUNCS[score]), route_scale=cfg.ROUTE_SCALE
         ),
         shared_expert_hidden_dim=shared_hidden,
-        shared_expert_activation=_expert_activation(cfg, getattr(cfg, "SHARED_EXPERT_ACTIVATION", routed)),
+        shared_expert_activation=(
+            _expert_activation(cfg, getattr(cfg, "SHARED_EXPERT_ACTIVATION", routed)) if shared_hidden else None
+        ),
         **kw,
     )
     return dims, routed

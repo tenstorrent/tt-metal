@@ -96,11 +96,14 @@ class MoEBlockFfnOptions:
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
     sp_axis: the mesh axis SP runs on (1: the 4x4 tray-half stage, SP on the axis-1 ring, TP on the axis-0 line); the
-        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis)."""
+        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis).
+    head_row_blocks: test only - the MoE head's row blocks forced (MoEBlockConfig.force_head_row_blocks); 0: the head
+        planner's."""
 
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
+    head_row_blocks: int = 0
 
 
 @dataclass
@@ -266,6 +269,8 @@ class TtMoEBlockFfn:
                 persist_l1_small=True,  # (the ops' words in L1_SMALL: MoEBlock)
             )
             cfg.sp_axis = opts.sp_axis
+            if opts.head_row_blocks:  # (test only)
+                cfg.force_head_row_blocks = int(opts.head_row_blocks)
             cfg.forward_chunks = int(forward_chunks)
             if opts.combine_snap is not None:  # (else the config's default snap)
                 cfg.combine_snap = opts.combine_snap
@@ -476,14 +481,14 @@ class TtMoEBlockFfn:
     def _host_sd_weights(self):
         """The non-routed weights from the state dict (the model's expert order: no permutation), as host_weights."""
         sd = self.host_sd
-        g, s = sd["gate_weights"], sd["shared_expert_weights"]
+        g = sd["gate_weights"]
         w = {
             "router_weight": g["weight"].float().contiguous(),
             "router_bias": g["e_score_correction_bias"].float().contiguous(),
-            "gate": s["gate_proj"].float(),
-            "up": s["up_proj"].float(),
-            "down": s["down_proj"].float(),
         }
+        if self.dims.shared_expert_hidden_dim is not None:  # (a model without a shared expert: none)
+            s = sd["shared_expert_weights"]
+            w.update(gate=s["gate_proj"].float(), up=s["up_proj"].float(), down=s["down_proj"].float())
         lat = sd.get("latent_weights")
         if self.dims.latent_dim is not None:
             assert lat is not None, "MoE block: a latent model's state dict without latent_weights"
@@ -537,9 +542,9 @@ class TtMoEBlockFfn:
             host = lambda k: ttnn.from_torch(w[k], dtype=ttnn.float32)  # noqa: E731
             if head is None:
                 head = ttnn.experimental.moe_block.prepare_moe_head_weights(
-                    host("gate"),
-                    host("up"),
-                    host("down"),
+                    host("gate") if "gate" in w else None,  # (no shared expert: none of the three)
+                    host("up") if "up" in w else None,
+                    host("down") if "down" in w else None,
                     host("latent_down") if "latent_down" in w else None,
                     host("router_weight"),
                     host("router_bias"),

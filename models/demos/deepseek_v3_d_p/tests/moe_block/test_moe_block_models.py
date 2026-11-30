@@ -75,6 +75,7 @@ class BlockCase:
     # a packed forward through the model adapter: each chunk's (slot, actual_start, actual_end), the forward's metadata
     # words read on device (common/prefill/prefill_chunk.py; each SP row holds every chunk's rows back to back)
     chunks: Optional[tuple] = None
+    row_blocks: int = 0  # (test only: the MoE head's row blocks forced - MoEBlockConfig.force_head_row_blocks; 0: none)
 
     @property
     def sp_axis(self) -> int:
@@ -87,7 +88,8 @@ class BlockCase:
         pad = f"-real{self.pad[1] - self.pad[0]}@{self.pad[0]}" if self.pad else ""
         if self.chunks:
             pad += "-packed-" + "-".join(f"{e - s0}@{s0}" for _, s0, e in self.chunks)
-        return f"{self.model}-{self.mesh}-{self.chunk}{w}{p}{pad}"
+        rb = f"-rb{self.row_blocks}" if self.row_blocks else ""
+        return f"{self.model}-{self.mesh}-{self.chunk}{w}{p}{pad}{rb}"
 
 
 # MiniMax-M3 / M3.1 in production: the 16-stage pipeline (4 Galaxies) / 4-stage intra-Galaxy pipeline, every stage a
@@ -116,6 +118,15 @@ M3_PRODUCTION = [
     BlockCase("minimax_m3", "2x4", 2048, packing="c2048"),
 ]
 
+# MiniMax-M3 without its shared expert (synthetic: the block's no-shared-expert head - x gather, router, routing and
+# prep only; the tail without a shared term): a full chunk, a partial one, the smallest chunk, and the head's row blocks
+M3_NO_SHARED = [
+    BlockCase("minimax_m3_noshared", "2x4", 5120, packing="c5120"),
+    BlockCase("minimax_m3_noshared", "2x4", 5120, packing="c5120", pad=(M3_PREFIX, M3_PREFIX + 1780)),
+    BlockCase("minimax_m3_noshared", "2x4", 2048, packing="c2048"),
+    BlockCase("minimax_m3_noshared", "2x4", 5120, packing="c5120", row_blocks=2),
+]
+
 CASES = [
     BlockCase("glm53", "8x4", 5120),
     BlockCase("glm53", "8x4", 10240),
@@ -131,6 +142,7 @@ CASES = [
     BlockCase("kimi_k3", "8x4", 5120, weights="weka", layer=1),
     BlockCase("dsv41_flash", "8x4", 5120),
     *M3_PRODUCTION,
+    *M3_NO_SHARED,
     # padding / packed forwards through the model adapter (TtMoEBlockFfn: main's metadata, or the forward's words)
     BlockCase("glm53", "8x4", 5120, pad=(1000, 4100)),
     BlockCase("kimi_k3", "8x4", 5120, pad=(5120, 5120 + 2000)),
@@ -275,7 +287,9 @@ def _setup(
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
-    opts = MoEBlockFfnOptions(combine_snap=combine_snap, sp_axis=case.sp_axis, combine_landing=landing)
+    opts = MoEBlockFfnOptions(
+        combine_snap=combine_snap, sp_axis=case.sp_axis, combine_landing=landing, head_row_blocks=case.row_blocks
+    )
 
     m = MODELS[case.model]
     R, C = tuple(mesh_device.shape)
@@ -417,6 +431,11 @@ BLOCK_US = {
     "minimax_m3-2x4-5120-c5120-real640@61440": (870.6, 798.3, 1379.8, 245.8),
     "minimax_m3-2x4-5120-c5120-resume-real1780@63040": (948.5, 322.6, 1425.3, 208.2),
     "minimax_m3-2x4-5120-c5120-resume-real5120@63040": (1298.1, 420.0, 1485.5, 186.6),
+    # (M3 without its shared expert: a LoudBox P150_X8 2x4, 2026-11-30)
+    "minimax_m3_noshared-2x4-2048-c2048": (226.4, 133.4, 1343.2, 75.3),
+    "minimax_m3_noshared-2x4-5120-c5120": (497.3, 289.3, 1509.0, 186.0),
+    "minimax_m3_noshared-2x4-5120-c5120-real1780@61440": (440.3, 188.2, 1467.1, 227.4),
+    "minimax_m3_noshared-2x4-5120-c5120-rb2": (561.2, 289.4, 1511.1, 174.2),
 }
 
 

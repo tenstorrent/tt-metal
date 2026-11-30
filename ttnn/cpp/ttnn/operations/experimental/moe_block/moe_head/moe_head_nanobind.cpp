@@ -70,8 +70,8 @@ void bind_moe_head(nb::module_& mod) {
     nb::class_<MoEHeadWeights>(
         mod, "MoEHeadWeights", "The shared expert's and the router's weights in the head's layouts.")
         .def(
-            nb::init<Tensor, Tensor, Tensor, Tensor>(),
-            nb::arg("w"),
+            nb::init<std::optional<Tensor>, Tensor, Tensor, Tensor>(),
+            nb::arg("w").none(),
             nb::arg("w_router"),
             nb::arg("router_bias"),
             nb::arg("router_index"))
@@ -97,7 +97,8 @@ void bind_moe_head(nb::module_& mod) {
         The shared expert's and the router's weights in the MoE head's layouts (its planned engine), once a layer.
 
         Args:
-            gate, up: the shared expert's [Is, H] (host, float32 or bfloat16).
+            gate, up: the shared expert's [Is, H] (host, float32 or bfloat16); None without a shared expert
+                (MoEModelDims.shared_expert_hidden_dim None) - then down too.
             down: [H, Is].
             latent_down: a latent model's [Hr, H] (None without).
             router_weight: [E, H] (E: the router's candidates, num_experts x fold); router_bias: [E].

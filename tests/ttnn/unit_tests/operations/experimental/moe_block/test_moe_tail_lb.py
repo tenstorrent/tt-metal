@@ -116,6 +116,25 @@ def test_moe_tail_accuracy(mesh_device, device_params, case):
 
 @pytest.mark.timeout(1800)
 @PARAMS
+def test_moe_tail_no_shared_expert(mesh_device, device_params, case):
+    """A non-latent tail without the shared expert's output (a model with no shared expert: shared_expert None) - out is
+    the owners' rows in the residual's layout, bit for bit (tilize + the TP all-to-all, no add)."""
+    _skip_unless_lb(mesh_device)
+    tail = Tail(mesh_device, case)
+    try:
+        if tail.model.latent is not None:
+            pytest.skip("a latent model's tail takes the shared expert's output")
+        out = ttnn.experimental.moe_block.moe_tail(tail.y, None, resources=tail.res, row_blocks=1, w_up=None)
+        got = _from_residual(mesh_device, out, case.chunk)
+        same = torch.equal(got.to(torch.bfloat16), tail.y_host)
+        logger.info(f"MOE_TAIL no shared expert {case.id}: out == y_own {same}")
+        assert same, "out != y_own (no shared expert)"
+    finally:
+        tail.close()
+
+
+@pytest.mark.timeout(1800)
+@PARAMS
 def test_moe_tail_determinism(mesh_device, device_params, case):
     _skip_unless_lb(mesh_device)
     tail = Tail(mesh_device, case)

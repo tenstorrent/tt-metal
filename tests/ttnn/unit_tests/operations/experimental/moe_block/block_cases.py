@@ -56,6 +56,14 @@ class MiniMaxM3BlockConfig(MiniMaxM3Config):
     ROUTED_EXPERT_ACTIVATION = "swigluoai"
 
 
+class MiniMaxM3NoSharedBlockConfig(MiniMaxM3BlockConfig):
+    """MiniMax-M3's MoE without its shared expert (synthetic: the block's no-shared-expert head - MoEModelDims
+    shared_expert_hidden_dim None): the routed experts alone."""
+
+    NUM_SHARED_EXPERTS = 0
+    SHARED_EXPERT_INTERMEDIATE_SIZE = None
+
+
 def _bf16_experts(n, hidden, inter, g):
     """n experts, bf16, 1/sqrt(fan-in) (test_prefill_block's random MoE weights)."""
     hs, ds = hidden**-0.5, inter**-0.5
@@ -197,6 +205,12 @@ def _m3_weights(chips):
     return {"gate_weights": gate, "routed_expert_weights": routed, "shared_expert_weights": shared}
 
 
+def _m3_noshared_weights(chips):
+    """M3's router and routed experts (the same seeded draws as _m3_weights), no shared expert."""
+    sd = _m3_weights(chips)
+    return {"gate_weights": sd["gate_weights"], "routed_expert_weights": sd["routed_expert_weights"]}
+
+
 def _m3_reference(x, sd):
     """MiniMax-M3's MoE in fp32 (minimax_m3/reference/model.py's sparse MoE): scores sigmoid(logits), top-4 of scores +
     bias, the scores renormalized x 2.0; experts down(swiglu_oai(gate, up)), swiglu_oai(g, u) = (clamp(u, +-7) + 1) *
@@ -208,7 +222,7 @@ def _m3_reference(x, sd):
         g = g.clamp(max=L)
         return (u.clamp(-L, L) + 1.0) * g * torch.sigmoid(a * g)
 
-    gate, routed, shared = sd["gate_weights"], sd["routed_expert_weights"], sd["shared_expert_weights"]
+    gate, routed, shared = sd["gate_weights"], sd["routed_expert_weights"], sd.get("shared_expert_weights")
     x = x.float()
     scores = torch.sigmoid(x @ gate["weight"].float().T)
     ids = (scores + gate["e_score_correction_bias"].float()).topk(K.NUM_EXPERTS_PER_TOKEN, dim=-1).indices
@@ -220,6 +234,8 @@ def _m3_reference(x, sd):
         r = routed[e]
         h = glu(x[tok] @ r["gate_proj"].float().T, x[tok] @ r["up_proj"].float().T)
         acc.index_add_(0, tok, (h @ r["down_proj"].float().T) * w[tok, kk].unsqueeze(1))
+    if shared is None:  # (no shared expert: the routed experts alone)
+        return acc
     return acc + glu(x @ shared["gate_proj"].float().T, x @ shared["up_proj"].float().T) @ shared["down_proj"].float().T
 
 
@@ -273,6 +289,10 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
+    # M3 without its shared expert: the block's no-shared-expert path (the head lands x, routes and preps only)
+    "minimax_m3_noshared": BlockModel(
+        "minimax_m3_noshared", MiniMaxM3NoSharedBlockConfig, _m3_noshared_weights, _m3_reference, pcc=0.98, layer=3
+    ),
 }
 
 

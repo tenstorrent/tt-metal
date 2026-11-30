@@ -987,6 +987,10 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     for (uint32_t column = engine_columns - family1_size; column < engine_columns; ++column) {
         family1_columns.push_back(column);
     }
+    if (sizing_args.shared_expert_dim == 0) {
+        size_without_shared_expert(sizing_args);
+        return;
+    }
     const auto pairs = column_split(shared_expert_tiles, engine_columns, 1);
     if (min_of(pairs) < 1) {
         fail(
@@ -1349,6 +1353,120 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
 }
 
 int64_t SharedExpertSizing::at(const std::string& region_name) const { return region_bytes(offsets, region_name); }
+bool SharedExpertSizing::has_region(const std::string& region_name) const {
+    return std::any_of(offsets.begin(), offsets.end(), [&](const auto& region) { return region.first == region_name; });
+}
+
+// No shared expert (a non-latent model): the matmul cores hold every row chunk's x own (the gathered x lands there),
+// the x-landed flags (xrdy: a page a chunk - the BRISC's, once every shard of the chunk landed - for the compute's
+// prep), the dispatch prep's out pages and the router's logits buffers; no W, h, gate / up partials or reduce-scatter.
+void SharedExpertSizing::size_without_shared_expert(const SharedExpertArgs& sizing_args) {
+    shared_expert = false;
+    if (sizing_args.latent) {
+        fail("moe_head: no shared expert with a latent (the latent down runs on the shared expert's matmul cores)");
+    }
+    const int64_t arena_max = sizing_args.arena_max;
+    column_pairs.assign(engine_columns, 0);
+    column_first_pair = prefix_sums(column_pairs);
+    max_column_pairs = 0;
+    gate_up_pass_width = 8 / row_tiles_per_core;
+    gate_up_passes = gate_up_passes_without_latent = 0;
+    gate_up_pass_widths.assign(engine_columns, {});
+    max_down_pass_width = kDestTiles / row_tiles_per_core;
+    down_passes = 0;
+    down_pass_widths.assign(engine_columns, {});
+    down_k_step_tiles = 1;
+    down_k_steps = 0;
+    w_blocks_per_chunk = 0;
+    w_slot_tiles = 0;
+    w_tile_bytes = tt::tile_size(tt::DataFormat::Bfp8_b);
+    w_own_tiles = 0;
+    w_ring_slots = 0;
+    h_slots = 1;
+    accumulator_pages = 0;
+    uint32_t owned_steps_per_chunk = 0;
+    for (uint32_t column = 0; column < engine_columns; ++column) {
+        owned_steps_per_chunk = std::max(owned_steps_per_chunk, owned_slots(column));
+    }
+    x_own_tiles = int64_t(row_chunks) * owned_steps_per_chunk * row_tiles_per_core * k_step_tiles;
+    prep_full_column_tiles = k_step_tiles;
+    for (uint32_t divisor = 1; divisor <= kDestTiles; ++divisor) {
+        if (prep_full_column_tiles % divisor == 0) {
+            prep_block_column_tiles = divisor;
+        }
+    }
+    reduce_scatter_sizes.clear();
+    offsets.clear();
+    int64_t arena_end = 0;
+    for (const auto& [name, bytes] : Regions{
+             {"xown", x_own_tiles * kBf16TileBytes},
+             {"xrdy", x_ready_bytes()},
+             {"po", int64_t(2) * prep_full_column_tiles * kBf16TileBytes}}) {
+        set_region(offsets, name, arena_end);
+        arena_end = align_to_64(arena_end + bytes);
+    }
+    {  // the router logits on the engine: past the regions above (nothing to overlay)
+        const auto [expert_tiles, router_k_tiles] = sizing_args.router;
+        router_expert_tiles_per_column = ceil_div(expert_tiles, engine_columns);
+        if (sizing_args.router_iterations == 0 || row_chunks % sizing_args.router_iterations) {
+            fail(
+                "router iterations " + std::to_string(sizing_args.router_iterations) + " do not divide the row chunks");
+        }
+        const uint32_t router_row_tiles = row_tiles_per_core * row_chunks / sizing_args.router_iterations;
+        router_row_tiles_per_group =
+            router_expert_tiles_per_column * router_row_tiles <= kDestTiles
+                ? router_row_tiles
+                : (router_expert_tiles_per_column * row_tiles_per_core <= kDestTiles ? row_tiles_per_core : 1);
+        if (router_expert_tiles_per_column * router_row_tiles_per_group > kDestTiles) {
+            fail("the router logits on the engine: router_expert_tiles_per_column x its row group in DEST");
+        }
+        // (the largest K chunk - at most half the K tiles - whose buffers fit, else the smallest)
+        Regions router_regions;
+        router_k_chunk_tiles = 0;
+        for (uint32_t k_chunk = router_k_tiles / 2; k_chunk >= 1; --k_chunk) {
+            if (router_k_tiles % k_chunk) {
+                continue;
+            }
+            router_k_chunk_tiles = k_chunk;
+            router_regions = {
+                {"rx", int64_t(2) * k_chunk * router_row_tiles * kBf16TileBytes},
+                {"rw", int64_t(2) * router_expert_tiles_per_column * k_chunk * kBf16TileBytes},
+                {"ro", int64_t(router_expert_tiles_per_column) * router_row_tiles * kFp32TileBytes},
+            };
+            int64_t need = 0;
+            for (const auto& [_, bytes] : router_regions) {
+                need += align_to_64(bytes);
+            }
+            if (arena_end + need <= arena_max) {
+                break;
+            }
+        }
+        if (router_k_chunk_tiles == 0) {
+            fail("moe_head shared expert: no router K chunk");
+        }
+        for (const auto& [name, bytes] : router_regions) {
+            set_region(offsets, name, arena_end);
+            arena_end = align_to_64(arena_end + bytes);
+        }
+    }
+    arena_bytes = arena_end;
+    std::set<int64_t> ends{arena_end};
+    for (const auto& [_, offset] : offsets) {
+        ends.insert(offset);
+    }
+    sizes.clear();
+    for (const auto& [name, offset] : offsets) {
+        sizes.emplace_back(name, offset < arena_end ? *ends.upper_bound(offset) - offset : 0);
+    }
+    router_overlays_zones = router_overlays_latent = router_overlay = false;
+    if (arena_end > arena_max) {
+        throw ArenaTooLarge("moe_head (no shared expert): arena too large", arena_end, arena_max);
+    }
+    groups.push_back({{std::vector<uint32_t>{}, std::vector<uint32_t>{}}, {}});
+    for (uint32_t column = 0; column < engine_columns; ++column) {
+        groups.back().second.push_back(column);
+    }
+}
 bool SharedExpertSizing::in_family0(uint32_t column) const {
     return std::find(family0_columns.begin(), family0_columns.end(), column) != family0_columns.end();
 }
@@ -1407,7 +1525,7 @@ uint32_t SharedExpertSizing::w_block_tiles(uint32_t column, uint32_t block) cons
 
 bool SharedExpertSizing::final_rows() const {
     const ReduceScatterPlan* reduce_scatter = args.reduce_scatter;
-    return reduce_scatter->scatter == -1 && row_chunks > 1 && shards > 1 &&
+    return shared_expert && reduce_scatter->scatter == -1 && row_chunks > 1 && shards > 1 &&
            (chunk_row_tiles / shards) % row_tiles_per_core != 0;
 }
 

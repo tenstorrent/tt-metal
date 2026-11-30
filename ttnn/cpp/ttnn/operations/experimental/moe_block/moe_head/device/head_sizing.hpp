@@ -216,6 +216,10 @@ struct SharedExpertSizing {
     explicit SharedExpertSizing(const SharedExpertArgs& sizing_args);  // throws SizingError / ArenaTooLarge
 
     SharedExpertArgs args;  // (args.reduce_scatter: not owned - valid while the caller's ReduceScatterPlan is)
+    // the shared expert (args.shared_expert_dim > 0); without it (a non-latent model with no shared expert) the matmul
+    // cores only land the gathered x (x own), compute the router's logits and run the dispatch prep: no gate / up,
+    // down, W, h or reduce-scatter (their counts 0, their regions absent - has_region)
+    bool shared_expert = true;
     uint32_t engine_columns, engine_rows, row_tiles_per_core, chunk_row_tiles, rows, hidden_dim, shared_expert_dim,
         shards;
     uint32_t row_chunks, hidden_tiles, shared_expert_tiles, k_step_tiles, num_k_steps, k_steps_per_shard, family0_size,
@@ -242,6 +246,7 @@ struct SharedExpertSizing {
         return int64_t(hidden_tiles * 2 * shared_expert_tiles + shared_expert_tiles * hidden_tiles) * w_tile_bytes;
     }
     int64_t at(const std::string& region_name) const;  // offsets[region_name]
+    bool has_region(const std::string& region_name) const;
     bool in_family0(uint32_t column) const;
     bool in_family1(uint32_t column) const;
     // (x slots column owns a row chunk: its family 0 ones, all of them)
@@ -257,7 +262,12 @@ struct SharedExpertSizing {
     std::pair<uint32_t, uint32_t> latent_rows(uint32_t core_y, uint32_t block) const;
     uint32_t w_block_tiles(uint32_t column, uint32_t block) const;
     int64_t latent_ready_bytes() const { return 16 * int64_t(std::max<uint32_t>(4, row_chunks)); }
+    // (no shared expert) the x-landed flags: a 16 B page a row chunk
+    int64_t x_ready_bytes() const { return 16 * int64_t(std::max<uint32_t>(4, row_chunks)); }
     bool final_rows() const;
+
+private:
+    void size_without_shared_expert(const SharedExpertArgs& sizing_args);  // (shared_expert_dim 0)
 };
 
 // ---- the router cores ----

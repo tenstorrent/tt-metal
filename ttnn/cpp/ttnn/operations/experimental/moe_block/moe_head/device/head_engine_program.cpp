@@ -18,6 +18,9 @@ std::vector<uint32_t> ChipProgram::shard_order_args() const {
 // ---- the matmul cores' (shared expert's) kernels ----
 
 Args ChipProgram::reduce_scatter_row_dataflow_args(uint32_t core_x, uint32_t core_y) const {
+    if (!sizing.shared_expert) {
+        return {0u, 0u};  // (no shared expert: no hand-off)
+    }
     const uint32_t core_index = reduce_scatter.core_index(core_x, core_y);
     const auto handoffs = reduce_scatter.handoffs(position, core_x, core_y);
     Args out = {u32(handoffs.size()), mailbox + model.handoff_bytes * core_index};
@@ -63,6 +66,11 @@ Args ChipProgram::latent_column_dataflow_args(uint32_t core_y) const {
 }
 
 Args ChipProgram::reduce_scatter_column_dataflow_args(uint32_t core_x, uint32_t core_y) const {
+    if (!sizing.shared_expert) {
+        // (no shared expert: no arrival either way, no final sub-block - the list's shape with every count 0: the two
+        // directions' slot counts, the final's 6 words, with row chunks the chunks' first tiles and the 5 words after)
+        return Args(2 + 6 + (sizing.row_chunks > 1 ? sizing.row_chunks + 4 : 0), 0u);
+    }
     const auto arrivals = reduce_scatter.arrivals(position, core_x, core_y);
     const std::vector<std::pair<uint32_t, uint32_t>> zone_slots[] = {
         reduce_scatter.zone_slots(position, core_x, core_y, ReduceScatterDirection::Forward),
@@ -227,15 +235,16 @@ std::vector<uint32_t> ChipProgram::prep_compute(
     const uint32_t num_operations = compute_args[0];
     std::vector<uint32_t> operations(compute_args.begin() + 1, compute_args.begin() + 1 + num_operations),
         rest(compute_args.begin() + 1 + num_operations, compute_args.end());
-    uint32_t last_down_pass = 0;
+    // (the prep after the last down pass; no shared expert: no down pass - the prep alone)
+    size_t prep_at = operations.size();
     for (uint32_t i = 0; i < operations.size(); ++i) {
         if ((operations[i] & 0xFF) == 0) {
-            last_down_pass = i;
+            prep_at = i + 1;
         }
     }
     const uint32_t prep_units_index = u32(num_prefix_args + 1 + num_operations + 1 + rest.size());
     const auto units = prep_units(core_x, core_y);
-    operations.insert(operations.begin() + last_down_pass + 1, 3 | (prep_units_index << 8));
+    operations.insert(operations.begin() + prep_at, 3 | (prep_units_index << 8));
     TT_FATAL(units.size() % sizing.row_chunks == 0, "moe_head: dispatch prep units not whole chunks");
     std::vector<uint32_t> out = {num_operations + 1};
     out.insert(out.end(), operations.begin(), operations.end());
@@ -304,36 +313,50 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             cbs.push_back(
                 arena_cb(buffers[SOURCE_ARENA], cb_index, sizing.at(key), u32(size), data_format, page, all_cores));
         };
-    add_cb(
-        SHARED_EXPERT_CB_X, "xin", 2 * row_tiles_per_core * sizing.k_step_tiles * kBf16TileBytes, bf16, kBf16TileBytes);
-    add_cb(
-        SHARED_EXPERT_CB_W,
-        "win",
-        kWSlots * sizing.w_slot_tiles * sizing.w_tile_bytes,
-        weight_format(model.config.w_dtype),
-        sizing.w_tile_bytes);
-    add_cb(
-        SHARED_EXPERT_CB_H_LOCAL,
-        "hown",
-        row_tiles_per_core * sizing.max_column_pairs * kBf16TileBytes,
-        bf16,
-        kBf16TileBytes);
-    add_cb(
-        SHARED_EXPERT_CB_H_GATHERED,
-        "hall",
-        sizing.h_slots * engine_columns * row_tiles_per_core * sizing.max_column_pairs * kBf16TileBytes,
-        bf16,
-        kBf16TileBytes);
-    auto reduce_scatter_size = [&](const std::string& name) { return region_bytes(sizing.reduce_scatter_sizes, name); };
-    add_cb(kReduceScatterHoldCb, "hold", reduce_scatter_size("hold"), fp32, kFp32TileBytes);
-    add_cb(kReduceScatterFinalBlockCb, "finb", reduce_scatter_size("finb"), bf16, kBf16TileBytes);
-    add_cb(kReduceScatterArrivalForwardCb, "arrf", reduce_scatter_size("arrf"), bf16, kBf16TileBytes);
-    add_cb(kReduceScatterArrivalBackwardCb, "arrb", reduce_scatter_size("arrb"), bf16, kBf16TileBytes);
-    add_cb(kReduceScatterOutputForwardCb, "outf", reduce_scatter_size("outf"), bf16, kBf16TileBytes);
-    add_cb(kReduceScatterFinalCounterCb, "finc", reduce_scatter_size("finc"), bf16, kFlagBytes);
-    add_cb(kReduceScatterPassSyncCb, "psync", reduce_scatter_size("psync"), bf16, kFlagBytes);
-    if (sizing.row_chunks > 1) {
-        add_cb(kReduceScatterFinalFreeCb, "ffree", reduce_scatter_size("ffree"), bf16, kFlagBytes);
+    const bool shared_expert = sizing.shared_expert;
+    if (!shared_expert) {
+        // (no shared expert: CB 0 the x-landed flags - a page a row chunk, the BRISC's once every shard of the chunk
+        // landed in x own; the compute's prep waits for it)
+        add_cb(SHARED_EXPERT_CB_X, "xrdy", sizing.x_ready_bytes(), bf16, kFlagBytes);
+    }
+    if (shared_expert) {
+        add_cb(
+            SHARED_EXPERT_CB_X,
+            "xin",
+            2 * row_tiles_per_core * sizing.k_step_tiles * kBf16TileBytes,
+            bf16,
+            kBf16TileBytes);
+        add_cb(
+            SHARED_EXPERT_CB_W,
+            "win",
+            kWSlots * sizing.w_slot_tiles * sizing.w_tile_bytes,
+            weight_format(model.config.w_dtype),
+            sizing.w_tile_bytes);
+        add_cb(
+            SHARED_EXPERT_CB_H_LOCAL,
+            "hown",
+            row_tiles_per_core * sizing.max_column_pairs * kBf16TileBytes,
+            bf16,
+            kBf16TileBytes);
+        add_cb(
+            SHARED_EXPERT_CB_H_GATHERED,
+            "hall",
+            sizing.h_slots * engine_columns * row_tiles_per_core * sizing.max_column_pairs * kBf16TileBytes,
+            bf16,
+            kBf16TileBytes);
+        auto reduce_scatter_size = [&](const std::string& name) {
+            return region_bytes(sizing.reduce_scatter_sizes, name);
+        };
+        add_cb(kReduceScatterHoldCb, "hold", reduce_scatter_size("hold"), fp32, kFp32TileBytes);
+        add_cb(kReduceScatterFinalBlockCb, "finb", reduce_scatter_size("finb"), bf16, kBf16TileBytes);
+        add_cb(kReduceScatterArrivalForwardCb, "arrf", reduce_scatter_size("arrf"), bf16, kBf16TileBytes);
+        add_cb(kReduceScatterArrivalBackwardCb, "arrb", reduce_scatter_size("arrb"), bf16, kBf16TileBytes);
+        add_cb(kReduceScatterOutputForwardCb, "outf", reduce_scatter_size("outf"), bf16, kBf16TileBytes);
+        add_cb(kReduceScatterFinalCounterCb, "finc", reduce_scatter_size("finc"), bf16, kFlagBytes);
+        add_cb(kReduceScatterPassSyncCb, "psync", reduce_scatter_size("psync"), bf16, kFlagBytes);
+        if (sizing.row_chunks > 1) {
+            add_cb(kReduceScatterFinalFreeCb, "ffree", reduce_scatter_size("ffree"), bf16, kFlagBytes);
+        }
     }
     if (sizing.latent_tiles) {
         add_cb(kLatentCb, "lat", sizing.row_chunks * sizing.latent_pages * kBf16TileBytes, bf16, kBf16TileBytes);
@@ -372,12 +395,19 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         sizing.router_expert_tiles_per_column * router_core_row_tiles * kFp32TileBytes,
         fp32,
         kFp32TileBytes);
-    add_cb(SHARED_EXPERT_CB_PARTIAL_SUMS, "acc", sizing.accumulator_pages * kFp32TileBytes, fp32, kFp32TileBytes);
+    if (shared_expert) {
+        add_cb(SHARED_EXPERT_CB_PARTIAL_SUMS, "acc", sizing.accumulator_pages * kFp32TileBytes, fp32, kFp32TileBytes);
+    }
 
     std::vector<uint32_t> x_accessor_args, w_accessor_args, y_accessor_args;
     append_accessor(x_accessor_args, x_buffer);
-    append_accessor(w_accessor_args, buffers[SOURCE_W]);
-    append_accessor(y_accessor_args, buffers[SOURCE_Y]);
+    // (no shared expert: no W, no y - x's accessor in their places, never read)
+    append_accessor(w_accessor_args, shared_expert ? buffers[SOURCE_W] : x_buffer);
+    append_accessor(y_accessor_args, shared_expert ? buffers[SOURCE_Y] : x_buffer);
+    // (a region of the shared expert's; 0 without one)
+    auto shared_expert_arena_arg = [&](const std::string& region) {
+        return shared_expert ? arena_arg(region) : Arg(0u);
+    };
     const auto shard_order = shard_order_args();
     // the gather's ports (NoC) to tell once my own-shard x is loaded, their counter, my X-loaded semaphore id, the
     // "router done" word
@@ -410,9 +440,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                     model.k_shard_tiles,
                     position * model.k_shard_tiles,
                     arena_arg("xown"),
-                    arena_arg("xin"),
-                    arena_arg("hown"),
-                    arena_arg("hall"),
+                    shared_expert_arena_arg("xin"),
+                    shared_expert_arena_arg("hown"),
+                    shared_expert_arena_arg("hall"),
                     u32(model.engine_virtual_core(0, core_y).x),
                     u32(model.engine_virtual_core(engine_columns - 1, core_y).x)});
             add(brisc_args, arena_arg("rx"));
@@ -461,7 +491,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                     u32(model.engine_virtual_core(core_x, 0).y),
                     u32(model.engine_virtual_core(core_x, engine_rows - 1).y)});
             add(ncrisc_args, source_arg(SOURCE_W));
-            add(ncrisc_args, Args{arena_arg("wown"), arena_arg("win"), arena_arg("words")});
+            add(ncrisc_args,
+                Args{
+                    shared_expert_arena_arg("wown"), shared_expert_arena_arg("win"), shared_expert_arena_arg("words")});
             add(ncrisc_args, source_arg(SOURCE_Y));
             for (uint32_t row = 0; row < engine_rows; ++row) {
                 add(ncrisc_args, u32(model.engine_virtual_core(core_x, row).y));
@@ -518,7 +550,11 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kSharedExpertOwnerRowTiles, owner_form ? sizing.rows / 32 / sizing.shards : 0},
         {names::kSharedExpertChunkRowTiles, owner_form ? 0 : sizing.chunk_row_tiles},
         {names::kSharedExpertWRingSlots, sizing.w_ring_slots},
-        {names::kDispatchPrepLast, sizing.row_chunks > 1},
+        // (no shared expert: a chunk's prep once its x landed - no W re-reads to stay clear of)
+        {names::kDispatchPrepLast, shared_expert && sizing.row_chunks > 1},
+        // (the shared expert: 1; 0 - no gate / up, down, W, h or reduce-scatter, the x-landed flags in CB 0)
+        {names::kSharedExpertEnabled, shared_expert},
+        {names::kLiveChunksReadFlagId, kLiveChunksReadFlag},
         // (the reduce-scatter; pass-major scatter passes, 0: none)
         {names::kReduceScatterEntries, reduce_scatter.tp_size},
         {names::kReduceScatterHoldCb, kReduceScatterHoldCb},
@@ -641,9 +677,14 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
                 Args full;
                 add(full, prefix_args);
+                // (no shared expert: no reduce-scatter op - the prep alone)
                 add(full,
                     prep_compute(
-                        reduce_scatter.compute_args(position, column, core_y), prefix_args.size(), column, core_y));
+                        shared_expert ? reduce_scatter.compute_args(position, column, core_y)
+                                      : std::vector<uint32_t>{0u},
+                        prefix_args.size(),
+                        column,
+                        core_y));
                 core_args.emplace_back(CoreCoord(column, core_y), std::move(full));
             }
         }

@@ -48,8 +48,9 @@ const HeadFit& plan_moe_head(
 
 // The head's outputs (the resources' persistent tensors, rewritten every call).
 struct MoEHeadOutputs {
-    Tensor shared_expert_output;  // the shared expert's reduced output: [rows / TP, H] (the owners' rows) or, with a
-                                  // latent, [rows, H / TP]
+    // the shared expert's reduced output: [rows / TP, H] (the owners' rows) or, with a latent, [rows, H / TP]; none
+    // without a shared expert
+    std::optional<Tensor> shared_expert_output;
     Tensor routing_rows;          // the owners' joint routing rows [RB, 64 K] uint16
     Tensor dispatch_buffer;       // the dispatch buffer [N rows / TP, H or latent] (this chip's owned slots written)
     Tensor route_words;           // the owned tokens' route words
@@ -63,7 +64,7 @@ struct MoEHeadOutputs {
 
 // The shared expert's and the router's weights in the head's layouts (prepare_moe_head_weights).
 struct MoEHeadWeights {
-    Tensor w;             // the engine's per-core W regions, bank-sharded (DRAM)
+    std::optional<Tensor> w;  // the engine's per-core W regions, bank-sharded (DRAM); none without a shared expert
     Tensor w_router;      // W_r^T [E, H / TP] a chip, bf16 TILE
     Tensor router_bias;   // [E, 32] fp32 TILE
     Tensor router_index;  // [E, 32] uint16 TILE
@@ -71,11 +72,12 @@ struct MoEHeadWeights {
 
 // The weights in the head's layouts, from host tensors (float32 or bf16, row-major, any rank with these trailing
 // dims): gate / up [Is, H] (the shared expert's), down [H, Is], latent_down [Hr, H] (a latent model), router_weight
-// [E, H] (E the router's candidates), router_bias [E]. Every chip gets its TP slice (the plan's positions).
+// [E, H] (E the router's candidates), router_bias [E]. Every chip gets its TP slice (the plan's positions). A model
+// without a shared expert (MoEModelDims.shared_expert_hidden_dim none) gives none of gate / up / down.
 MoEHeadWeights prepare_moe_head_weights(
-    const Tensor& gate,
-    const Tensor& up,
-    const Tensor& down,
+    const std::optional<Tensor>& gate,
+    const std::optional<Tensor>& up,
+    const std::optional<Tensor>& down,
     const std::optional<Tensor>& latent_down,
     const Tensor& router_weight,
     const Tensor& router_bias,

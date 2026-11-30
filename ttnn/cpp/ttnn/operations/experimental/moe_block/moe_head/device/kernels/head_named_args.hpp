@@ -131,6 +131,11 @@ inline constexpr const char* kWTileBytes = "w_tile_bytes";
 inline constexpr const char* kWValidSemaphoreId = "w_valid_semaphore_id";
 inline constexpr const char* kWFreeSemaphoreId = "w_free_semaphore_id";
 inline constexpr const char* kKShards = "k_shards";
+// (1: the shared expert - gate / up, down, W, h, the reduce-scatter; 0: none - the matmul cores land the gathered x,
+// compute the router's logits and run the dispatch prep, CB 0 the x-landed flags)
+inline constexpr const char* kSharedExpertEnabled = "shared_expert_enabled";
+// (no shared expert, a padded forward: the ewords flag the NCRISC sets once it read the live chunks)
+inline constexpr const char* kLiveChunksReadFlagId = "live_chunks_read_flag_id";
 inline constexpr const char* kSharedExpertHSlots = "shared_expert_h_slots";
 inline constexpr const char* kSharedExpertAccumulatorPages = "shared_expert_accumulator_pages";
 inline constexpr const char* kSharedExpertDestTiles = "shared_expert_dest_tiles";

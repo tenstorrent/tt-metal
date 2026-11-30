@@ -13,6 +13,12 @@ namespace port_words = moe_head_port_words;  // (the port / router words' fields
 // ---- the x gather (port cores) ----
 
 Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) const {
+    if (!sizing.shared_expert) {
+        // (no shared expert: no reduce-scatter - no unit, no core; the entry order and the 12 words from finb on 0: no
+        // zone credit, no router-done word - reduce_scatter.hpp ReduceScatterArgs)
+        constexpr size_t kReduceScatterWords = 12;
+        return Args(2 + model.tp_size + kReduceScatterWords, 0u);
+    }
     const ReduceScatterDirection scatter_direction = reduce_scatter_direction(direction);
     const auto downstream = reduce_scatter.down(position, scatter_direction);
     const auto units = downstream ? reduce_scatter.port_units(position, scatter_direction)

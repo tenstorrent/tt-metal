@@ -28,7 +28,14 @@ namespace moe_head_plan_detail {
 std::string model_checks(const MoEModelDims& dims, const MoEDtypes& dtypes) {
     using tt::tt_metal::DataType;
     if (!dims.shared_expert_hidden_dim) {
-        return "no shared expert (the MoE head is built around the shared expert's matmul cores)";
+        // (no shared expert: the head's matmul cores only land the gathered x, compute the router's logits and run the
+        // dispatch prep - a latent model's latent down runs in their gate / up passes, so it takes a shared expert)
+        if (dims.latent_dim) {
+            return "no shared expert with a latent (latent_dim " + std::to_string(*dims.latent_dim) +
+                   "): the MoE head runs the latent down on the shared expert's matmul cores - a latent model needs "
+                   "shared_expert_hidden_dim";
+        }
+        return "";
     }
     const auto weights_dtype = dtypes.shared_weights;
     if (weights_dtype != DataType::BFLOAT4_B && weights_dtype != DataType::BFLOAT8_B &&
@@ -115,6 +122,7 @@ std::vector<uint32_t> row_block_counts(MoEBlockResources& resources) {
     const uint32_t rows = config.split_tokens() / topology.R, tp_size = topology.C, hidden = resources.dims().emb_dim;
     const uint32_t banks = resources.mesh_device().allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
     const bool latent = resources.dims().latent_dim.has_value();
+    const bool shared_expert = resources.dims().shared_expert_hidden_dim.has_value();
     constexpr uint32_t tile = tt::constants::TILE_HEIGHT;
     std::vector<uint32_t> out;
     for (uint32_t k = 1; k <= 64; ++k) {
@@ -128,7 +136,8 @@ std::vector<uint32_t> row_block_counts(MoEBlockResources& resources) {
             }
             const uint64_t x_pages = uint64_t(block_rows / tile) * (hidden / tp_size / tile);
             const uint64_t y_pages = latent ? x_pages : uint64_t(block_rows / tp_size / tile) * (hidden / tile);
-            if (x_pages % banks != 0 || y_pages % banks != 0) {
+            // (no shared expert: no y)
+            if (x_pages % banks != 0 || (shared_expert && y_pages % banks != 0)) {
                 continue;
             }
         }
@@ -242,7 +251,11 @@ MoEHeadInputs persistent_inputs(MoEBlockResources& resources, const HeadModel& m
         return tensor(name, dram_spec(rows, columns, DataType::UINT32, Layout::ROW_MAJOR));
     };
     MoEHeadInputs inputs{
-        .y = tensor("y", dram_spec(shapes.y_rows * row_blocks, shapes.y_columns, DataType::BFLOAT16, Layout::TILE)),
+        // (no shared expert: no output y)
+        .y = resources.dims().shared_expert_hidden_dim
+                 ? std::optional<Tensor>(tensor(
+                       "y", dram_spec(shapes.y_rows * row_blocks, shapes.y_columns, DataType::BFLOAT16, Layout::TILE)))
+                 : std::nullopt,
         .rows = tensor(
             "rows",
             dram_spec(shapes.routing_rows_rows, shapes.routing_rows_columns, DataType::UINT16, Layout::ROW_MAJOR)),
@@ -333,9 +346,9 @@ const MoEHeadSetup& setup_moe_head(
 }
 
 MoEHeadWeights prepare_moe_head_weights(
-    const Tensor& gate,
-    const Tensor& up,
-    const Tensor& down,
+    const std::optional<Tensor>& gate,
+    const std::optional<Tensor>& up,
+    const std::optional<Tensor>& down,
     const std::optional<Tensor>& latent_down,
     const Tensor& router_weight,
     const Tensor& router_bias,
@@ -345,11 +358,19 @@ MoEHeadWeights prepare_moe_head_weights(
     std::optional<int64_t> l1_free) {
     using namespace moe_head_entry_detail;
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
+    // (no shared expert: none of gate / up / down - and no W)
+    const bool shared_expert = resources.dims().shared_expert_hidden_dim.has_value();
+    TT_FATAL(
+        (gate.has_value() && up.has_value() && down.has_value()) == shared_expert &&
+            (gate.has_value() || up.has_value() || down.has_value()) == shared_expert,
+        "moe_head: the shared expert's gate / up / down {} (the model {} a shared expert)",
+        shared_expert ? "are required" : "must be None",
+        shared_expert ? "has" : "has no");
     auto device_weights = prepare_head_weights(
         *setup.model,
-        to_floats(gate, "moe_head"),
-        to_floats(up, "moe_head"),
-        to_floats(down, "moe_head"),
+        gate ? to_floats(*gate, "moe_head") : std::vector<float>{},
+        up ? to_floats(*up, "moe_head") : std::vector<float>{},
+        down ? to_floats(*down, "moe_head") : std::vector<float>{},
         latent_down ? to_floats(*latent_down, "moe_head") : std::vector<float>{},
         to_floats(router_weight, "moe_head"),
         to_floats(router_bias, "moe_head"));

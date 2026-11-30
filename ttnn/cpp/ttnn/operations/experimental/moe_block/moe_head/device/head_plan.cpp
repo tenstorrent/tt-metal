@@ -90,11 +90,17 @@ std::string cores_check(
     const uint32_t tp_size = shape.tp_size, links = shape.links, grid_rows = shape.grid[1];
     const bool ring = shape.ring && tp_size > 2;
     namespace counts_words = moe_head_reduce_scatter_words;  // (the counts word: a byte a block, up to 4 blocks)
-    if (reduce_scatter.core_block_tiles >= counts_words::counts_block(0).limit() ||
-        (tp_size > counts_words::kCountsBlocks && reduce_scatter.scatter != -2)) {
+    const bool shared_expert = shape.shared_expert_dim > 0;  // (no shared expert: no reduce-scatter)
+    if (shared_expert && (reduce_scatter.core_block_tiles >= counts_words::counts_block(0).limit() ||
+                          (tp_size > counts_words::kCountsBlocks && reduce_scatter.scatter != -2))) {
         return "reduce-scatter counts word: blocks of < " + to_text(counts_words::counts_block(0).limit()) +
                " tiles (P " + to_text(reduce_scatter.core_block_tiles) + "), past TP " +
                to_text(counts_words::kCountsBlocks) + " the rows scatter only";
+    }
+    // (no shared expert: a padded forward's live-chunk masks - x_gather.hpp: at most 16 row chunks of at most 64 row
+    // tiles; the shared expert's layouts stay within them through its L1 and cost)
+    if (!shared_expert && (layout.row_chunks > 16 || layout.engine_rows * layout.row_tiles_per_core > 64)) {
+        return "row chunks: " + to_text(layout.row_chunks) + " > 16 (a padded forward's live-chunk masks)";
     }
     if (kPortGroup + 1 > kHeaders) {
         return "packet headers";
@@ -109,7 +115,8 @@ std::string cores_check(
     }
     const uint32_t num_router_cores =
         shape.rows / 32 / tp_size / layout.router_iterations;  // (the router cores: one router iteration's row tiles)
-    if (layout.engine_columns * layout.engine_rows / links > moe_head_reduce_scatter_words::kMaxPortCores) {
+    if (shared_expert &&
+        layout.engine_columns * layout.engine_rows / links > moe_head_reduce_scatter_words::kMaxPortCores) {
         return "a port's reduce-scatter cores: " + to_text(layout.engine_columns * layout.engine_rows / links) + " > " +
                to_text(moe_head_reduce_scatter_words::kMaxPortCores) + " (the port reader's rdc / seen tables)";
     }
@@ -348,7 +355,10 @@ std::string degradation(const HeadPlanned& chosen, const std::optional<HeadPlann
 }
 
 uint32_t engine_width(const HeadShape& shape) {
-    int64_t engine_columns = std::min<int64_t>(int64_t(shape.grid[0]) - 1, shape.shared_expert_dim / 32);
+    // (no shared expert, no latent: every column left of the movers' - the x own, the logits and the prep spread wide)
+    int64_t engine_columns = shape.shared_expert_dim == 0 && !shape.latent
+                                 ? int64_t(shape.grid[0]) - 1
+                                 : std::min<int64_t>(int64_t(shape.grid[0]) - 1, shape.shared_expert_dim / 32);
     if (shape.latent) {
         engine_columns = std::min<int64_t>(engine_columns, *shape.latent / 32 / shape.tp_size);
     }
@@ -494,9 +504,50 @@ struct HeadCost {
     double x_multicast_gbs = 43.98;
 };
 
+// No shared expert: the x all-gather (the dispatch prep needs every shard of the owned rows), the router's logits on
+// the matmul cores, the router stage and the prep's untilize of the owned rows - no matmul, W or reduce-scatter. Not
+// calibrated: the shared expert's model with its terms 0 (the prep at the gate / up tile rate).
+std::pair<double, Parts> head_cost_without_shared_expert(
+    const HeadShape& shape, const HeadLayout& layout, const SharedExpertSizing& sizing, const HeadCost& cost) {
+    HEAD_PLAN_NO_FP_CONTRACT
+    const int64_t tp_size = shape.tp_size, row_tiles_per_core = layout.row_tiles_per_core,
+                  row_chunks = layout.row_chunks;
+    const int64_t hidden_tiles = shape.hidden_dim / 32;
+    const bool ring_hops = shape.ring && tp_size > 2;
+    const double rate = double(shape.links) * cost.link_gbs * 1e3;
+    const double hops = ring_hops ? double(tp_size - 1) / 2 : double(tp_size - 1);
+    const double x_us = std::floor(hops * shape.rows * shape.hidden_dim / double(tp_size)) * 2 / rate;
+    const int64_t expert_tiles = shape.router_candidates / 32;
+    const double router_chain_us =
+        cost.chain_us + cost.chain_us_per_expert_tile_k * double(expert_tiles) * double(shape.top_k);
+    const int64_t expert_tiles_per_column = ceil_div(expert_tiles, layout.engine_columns);
+    const double engine_logits_us = kEngineLogitsOverhead * double(row_chunks) * double(row_tiles_per_core) *
+                                    double(expert_tiles_per_column) * double(hidden_tiles / tp_size) *
+                                    cost.router_tile_cycles / cost.clock_mhz;
+    // (a core's owned row tiles' x, untilized: hidden tiles over the engine's columns)
+    const double prep_us = double(ceil_div(shape.rows / 32 / tp_size, layout.engine_rows)) *
+                           double(ceil_div(hidden_tiles, layout.engine_columns)) * cost.tile_cycles / cost.clock_mhz;
+    const double gather_us = x_us + prep_us / double(row_chunks) + cost.chunk_us * (row_chunks > 1 ? 1 : 0);
+    const double router_stage_us = engine_logits_us + double(layout.router_iterations) * router_chain_us +
+                                   double(layout.router_iterations - 1) * cost.router_barrier_us;
+    const double total_us = cost.base_us + std::max(gather_us, router_stage_us);
+    Parts parts = {
+        {"x", round_us(x_us)},
+        {"prep", round_us(prep_us)},
+        {"owners", int64_t(std::min(sizing.family0_size, sizing.family1_size))},
+        {"se", 0},
+        {"chain", round_us(router_stage_us)},
+        {"wring", 0},
+    };
+    return {total_us, parts};
+}
+
 std::pair<double, Parts> head_cost(
     const HeadShape& shape, const HeadLayout& layout, const SharedExpertSizing& sizing, const HeadCost& cost = {}) {
     HEAD_PLAN_NO_FP_CONTRACT
+    if (shape.shared_expert_dim == 0) {
+        return head_cost_without_shared_expert(shape, layout, sizing, cost);
+    }
     const int64_t tp_size = shape.tp_size, row_tiles_per_core = layout.row_tiles_per_core,
                   row_chunks = layout.row_chunks;
     const int64_t hidden_tiles = shape.hidden_dim / 32, shared_expert_tiles = shape.shared_expert_dim / 32;
@@ -599,9 +650,10 @@ std::vector<HeadPlanned> head_plan_layouts(
                 if (row_chunks % iterations) {
                     continue;
                 }
-                const std::vector<bool> compacts = shape.reduce_scatter_dim() == -2 && shape.tp_size <= 4
-                                                       ? std::vector<bool>{false, true}
-                                                       : std::vector<bool>{false};
+                const std::vector<bool> compacts =
+                    shape.reduce_scatter_dim() == -2 && shape.tp_size <= 4 && shape.shared_expert_dim > 0
+                        ? std::vector<bool>{false, true}
+                        : std::vector<bool>{false};
                 HeadLayout layout;
                 HeadSized sized;
                 for (bool compact : compacts) {
@@ -667,7 +719,12 @@ std::string shape_checks(const HeadShape& shape) {
         return "H / 32 / TP = " + to_text(k_shard_tiles) +
                " tiles a shard: no K step <= 16 gives an even count a shard (an even shard)";
     }
-    if (shape.shared_expert_dim < 32 || shape.shared_expert_dim % 32) {
+    if (shape.shared_expert_dim == 0 && shape.latent) {
+        return "no shared expert with a latent: the latent down runs on the shared expert's matmul cores (a latent "
+               "model "
+               "takes a shared expert)";
+    }
+    if (shape.shared_expert_dim != 0 && (shape.shared_expert_dim < 32 || shape.shared_expert_dim % 32)) {
         return "the shared expert's I / TP = " + to_text(shape.shared_expert_dim) +
                ": whole tiles, at least one (I_s a multiple of " + to_text(32 * tp_size) + ")";
     }
