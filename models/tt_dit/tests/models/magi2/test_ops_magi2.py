@@ -189,12 +189,27 @@ def test_mh_moe(mesh_device, tokens):
 # ---------------------------------------------------------------- ring attention with sinks
 
 
-def _sdpa_setup(mesh_device, q_chunk: int, k_chunk: int, reserve: str):
+FIDELITY = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}
+# Attention bars are asserted at HiFi4. HiFi2 (the tt_dit default for SDPA) is measured and recorded: it misses the
+# bf16 bar at long sequences (run 246400: ring SDPA without sink, 58,106 tokens, logit std 2: PCC 0.99905, RMSE/std
+# 4.4 %), so the choice is stage 4's speed / accuracy trade.
+ATTENTION_CASES = pytest.mark.parametrize(
+    ("fidelity", "logit_std"),
+    [
+        pytest.param("hifi4", 1.0, id="hifi4-std1"),
+        pytest.param("hifi4", 2.0, id="hifi4-std2"),
+        pytest.param("hifi2", 1.0, id="hifi2-std1"),
+        pytest.param("hifi2", 2.0, id="hifi2-std2"),
+    ],
+)
+
+
+def _sdpa_setup(mesh_device, q_chunk: int, k_chunk: int, reserve: str, fidelity: str, worker=None):
     grid = mesh_device.compute_with_storage_grid_size()
     if reserve == "row":
-        worker, offset = (grid.x, grid.y - 1), (0, grid.y - 1)
+        worker, offset = worker or (grid.x, grid.y - 1), (0, grid.y - 1)
     else:
-        worker, offset = (grid.x - 1, grid.y), (grid.x - 1, 0)
+        worker, offset = worker or (grid.x - 1, grid.y), (grid.x - 1, 0)
     program_config = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(*worker),
         q_chunk_size=q_chunk,
@@ -202,7 +217,7 @@ def _sdpa_setup(mesh_device, q_chunk: int, k_chunk: int, reserve: str):
         exp_approx_mode=False,
     )
     compute = ttnn.init_device_compute_kernel_config(
-        mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
+        mesh_device.arch(), math_fidelity=FIDELITY[fidelity], math_approx_mode=False, fp32_dest_acc_en=False
     )
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
     return program_config, compute, ccl_manager, offset
@@ -219,17 +234,21 @@ def _reference_lse_attention(q, k, v, scale, chunk=256):
 
 
 @GALAXY
+@ATTENTION_CASES
 @pytest.mark.parametrize("tokens", [pytest.param(8192, id="8k"), pytest.param(PREVIEW_TOKENS, id="preview")])
-def test_ring_attention_sink(mesh_device, tokens):
+def test_ring_attention_sink(mesh_device, tokens, fidelity, logit_std):
     """Preview attention: 24 heads x 128, full non-causal attention over the whole sequence, sequence-parallel 8,
     heads over 4, with one learned sink logit per head. Sinks are set around each head's mean log-sum-exp (-3 ... +3)
-    so the sink takes 5 % to 95 % of the softmax mass: a wrong correction cannot hide."""
+    so the sink takes 5 % to 95 % of the softmax mass: a wrong correction cannot hide. q and k are unit-RMS (as after
+    the model's QK RMSNorm) and q is scaled so the logits have std `logit_std`."""
     heads = 24
     sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
     scale = HEAD_DIM**-0.5
     gen = torch.Generator().manual_seed(4)
     q, k, v = (torch.randn(1, heads, tokens, HEAD_DIM, generator=gen).bfloat16() for _ in range(3))
-    q = (2 * q.float()).bfloat16()  # logits of std 2: peakier than unit
+    q = (logit_std * q.float()).bfloat16()
+    name = f"{tokens},{fidelity},logit std {logit_std}"
+    asserted = fidelity == "hifi4"
     rows = torch.randperm(tokens, generator=gen)[:2048].sort().values
     out_nosink, lse_ref = _reference_lse_attention(q[:, :, rows], k, v, scale)
     sink = lse_ref.mean(dim=(0, 2)) + torch.linspace(-3, 3, heads)
@@ -240,7 +259,7 @@ def test_ring_attention_sink(mesh_device, tokens):
     axes = [None, TP_AXIS, SP_AXIS, None]
     tq, tk, tv = (tensor.from_torch(pad(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
     tsink = ops.sink_tensor(sink, scale, mesh_device, TP_AXIS)
-    program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, 256, 512, "row")
+    program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, 256, 512, "row", fidelity)
     run = lambda s: ops.ring_attention_with_sink(
         tq, tk, tv, s, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, scale=scale,
         program_config=program_config, compute_kernel_config=compute, ccl_core_grid_offset=offset,
@@ -248,23 +267,30 @@ def test_ring_attention_sink(mesh_device, tokens):
 
     raw = tensor.to_torch(run(None), mesh_axes=axes).float()[:, :heads, rows]
     out = tensor.to_torch(run(tsink), mesh_axes=axes).float()[:, :heads, rows]
-    _check(f"ring_sdpa_no_sink[{tokens}]", raw, out_nosink, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
+    _check(f"ring_sdpa_no_sink[{name}]", raw, out_nosink, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
     # The sink as the op sees it (bf16 sink / scale): separates the sink's bf16 rounding from the kernel's error.
     sink_bf16 = (sink / scale).bfloat16().float() * scale
     expected_bf16 = out_nosink * torch.sigmoid(lse_ref - sink_bf16.view(1, -1, 1)).unsqueeze(-1)
-    _check(f"ring_sdpa_with_bf16_sink[{tokens}]", out, expected_bf16, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
-    _check(f"ring_sdpa_with_sink[{tokens}]", out, expected, pcc=BF16_PCC, rmse=BF16_RMSE, heads=heads, sp=sp, tp=tp)
+    _check(f"ring_sdpa_with_bf16_sink[{name}]", out, expected_bf16, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
+    _check(f"ring_sdpa_with_sink[{name}]", out, expected, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=asserted,
+           heads=heads, sp=sp, tp=tp)  # fmt: skip
 
 
 # ---------------------------------------------------------------- refiner block-window attention
 
 
 @GALAXY
+@ATTENTION_CASES
 @pytest.mark.parametrize(
-    ("latent", "n_tail"),
-    [pytest.param((16, 16, 24), 100, id="quick"), pytest.param((63, 68, 120), 512, id="refiner-1088x1920")],
+    ("latent", "n_tail", "blocks_per_shard", "worker"),
+    [
+        pytest.param((16, 16, 24), 100, None, None, id="quick"),
+        # 65,344 rows per device need 1024-token K pieces (<= 64 per shard), so one Q block per core per pass, and
+        # then every core must hold the same count: 4 heads x 1024 blocks over an 8x8 worker grid.
+        pytest.param((63, 68, 120), 512, 1024, (8, 8), id="refiner-1088x1920"),
+    ],
 )
-def test_refiner_window_attention(mesh_device, latent, n_tail):
+def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard, worker, fidelity, logit_std):
     """Refiner attention: 8x4x4 windows, radius 2 windows per axis, plus the text tail (tail queries attend
     everything). GQA 4:1 as the model's 32:8 (4 q heads and 1 kv head per device, replicated over the TP axis),
     sequence-parallel 8. Reference: dense SDPA over each window's key set, on sampled windows (corners,
@@ -272,8 +298,10 @@ def test_refiner_window_attention(mesh_device, latent, n_tail):
     hq, hkv = 4, 1
     sp = tuple(mesh_device.shape)[SP_AXIS]
     scale = HEAD_DIM**-0.5
+    name = f"{latent}+{n_tail},{fidelity},logit std {logit_std}"
+    asserted = fidelity == "hifi4"
     geometry = ref.RefinerWindowGeometry(latent, (8, 4, 4), (2, 2, 2), n_tail)
-    layout = ops.RefinerWindowLayout(geometry, sp)
+    layout = ops.RefinerWindowLayout(geometry, sp, blocks_per_shard)
     density = layout.mask[:, 0].float().mean().item()
     logger.info(
         f"{geometry.n_video} video + {n_tail} tail tokens, {geometry.n_windows} windows {geometry.grid}, "
@@ -281,7 +309,7 @@ def test_refiner_window_attention(mesh_device, latent, n_tail):
     )
 
     gen = torch.Generator().manual_seed(5)
-    q = (2 * torch.randn(hq, geometry.n_tokens, HEAD_DIM, generator=gen)).bfloat16()
+    q = (logit_std * torch.randn(hq, geometry.n_tokens, HEAD_DIM, generator=gen)).bfloat16()
     k = torch.randn(hkv, geometry.n_tokens, HEAD_DIM, generator=gen).bfloat16()
     v = torch.randn(hkv, geometry.n_tokens, HEAD_DIM, generator=gen).bfloat16()
     axes = [SP_AXIS, None, None, None]
@@ -289,7 +317,7 @@ def test_refiner_window_attention(mesh_device, latent, n_tail):
     routing = layout.upload(mesh_device, hq, SP_AXIS)
 
     program_config, compute, ccl_manager, offset = _sdpa_setup(
-        mesh_device, ops.SPARSE_BLOCK, vsa_k_chunk_size(layout.rows_per_shard), "column"
+        mesh_device, ops.SPARSE_BLOCK, vsa_k_chunk_size(layout.rows_per_shard), "column", fidelity, worker
     )
     run = lambda r: layout.from_rows(
         tensor.to_torch(
@@ -312,7 +340,7 @@ def test_refiner_window_attention(mesh_device, latent, n_tail):
     is_tail = rows >= geometry.n_video
     for label, sel in (("video rows", ~is_tail), ("tail rows", is_tail)):
         if sel.any():
-            _check(f"refiner_window_attention[{latent}+{n_tail}] {label}", out[:, rows[sel]], expected[:, sel],
+            _check(f"refiner_window_attention[{name}] {label}", out[:, rows[sel]], expected[:, sel],
                    pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)  # fmt: skip
     row_err = (out[:, rows] - expected).pow(2).mean(dim=(0, 2)).sqrt() / expected.std()
     worst = row_err.topk(min(8, row_err.numel()))
@@ -334,8 +362,8 @@ def test_refiner_window_attention(mesh_device, latent, n_tail):
             q[:, rows].float(), k.repeat_interleave(hq // hkv, 0)[:, kr].float(),
             v.repeat_interleave(hq // hkv, 0)[:, kr].float(), scale=scale,
         )  # fmt: skip
-        _check(f"sparse_ring_sdpa_all_blocks_kept[{latent}+{n_tail}]", out_dense[:, rows], expected_dense,
+        _check(f"sparse_ring_sdpa_all_blocks_kept[{name}]", out_dense[:, rows], expected_dense,
                pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)  # fmt: skip
 
-    _check(f"refiner_window_attention[{latent}+{n_tail}]", out[:, rows], expected, pcc=BF16_PCC, rmse=BF16_RMSE,
-           windows=len(windows), sp=sp)  # fmt: skip
+    _check(f"refiner_window_attention[{name}]", out[:, rows], expected, pcc=BF16_PCC, rmse=BF16_RMSE,
+           asserted=asserted, windows=len(windows), sp=sp)  # fmt: skip

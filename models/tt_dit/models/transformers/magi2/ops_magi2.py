@@ -192,12 +192,13 @@ class MultiHeadMoEDense:
         self.router_compute = _hifi4(device)
         self.expert_compute = _hifi4(device)  # HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %)
 
-        # Router: an fp32 gate as bf16 hi + bf16 lo; x is bf16, so the two matmuls give an fp32-accurate logit.
+        # Router: an fp32 gate as bf16 hi + bf16 lo stacked along K, against [x, x]: x is bf16, so one matmul with
+        # fp32 accumulation gives an fp32-accurate logit. (Adding two matmul outputs instead rounds the sum to tf32:
+        # mean logit error 2.5e-4, which flipped the top-6 for 0.26 % of (token, head).)
         g_t = gate.float().transpose(1, 2).unsqueeze(0)  # [1, H, d, E]
         g_hi = g_t.bfloat16()
         g_lo = (g_t - g_hi.float()).bfloat16()
-        self.gate_hi = _replicated(g_hi, device, ttnn.bfloat16)
-        self.gate_lo = _replicated(g_lo, device, ttnn.bfloat16)
+        self.gate_hilo = _replicated(torch.cat([g_hi, g_lo], dim=2), device, ttnn.bfloat16)
         self.bias = _replicated(expert_bias.float().view(1, h, 1, e), device, ttnn.float32)
         self.iota = _replicated(torch.arange(e, dtype=torch.float32).view(1, 1, 1, e), device, ttnn.float32)
 
@@ -223,8 +224,12 @@ class MultiHeadMoEDense:
     def route(self, x_heads: ttnn.Tensor, debug: dict | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """x_heads [1, H, S, d] bf16 -> (dense routing weights [1, H, S, E] fp32, top-k indices [1, H, S, K]).
         `debug`, if given, receives the logits, scores and selection scores."""
-        mm = lambda w: ttnn.matmul(x_heads, w, dtype=ttnn.float32, compute_kernel_config=self.router_compute)
-        logits = ttnn.add(mm(self.gate_hi), mm(self.gate_lo))
+        logits = ttnn.matmul(
+            ttnn.concat([x_heads, x_heads], dim=-1),
+            self.gate_hilo,
+            dtype=ttnn.float32,
+            compute_kernel_config=self.router_compute,
+        )
         scores = ttnn.sigmoid(logits)
         selection = ttnn.add(scores, self.bias)
         _, indices = ttnn.topk(selection, k=self.top_k, dim=-1, sorted=True)
@@ -280,15 +285,22 @@ class RefinerWindowLayout:
 
     Global blocks: each window's tokens (refiner order, real tokens first) in `blocks_per_window` 64-token blocks,
     then the tail in 64-token blocks. Shard s holds blocks s*bps ... s*bps + bps - 1 (bps = blocks per shard), as
-    rows s*rows_per_shard + b*64 + i."""
+    rows s*rows_per_shard + b*64 + i.
 
-    def __init__(self, geometry: RefinerWindowGeometry, sp: int):
+    `blocks_per_shard` pads every shard to that many blocks (empty ones at its end). sparse_ring_sdpa needs every
+    worker core to hold the same number of Q blocks when only one fits in L1 per pass (the full refiner: 1024-token K
+    pieces), so heads x blocks_per_shard must divide evenly over the worker cores."""
+
+    def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None):
         self.geometry, self.sp = geometry, sp
         g = geometry
         bpw = math.ceil(int(g.block_len.max()) / SPARSE_BLOCK)
         n_tail_blocks = math.ceil(g.n_tail / SPARSE_BLOCK)
         n_blocks = g.n_windows * bpw + n_tail_blocks
         self.bps = math.ceil(n_blocks / sp)
+        if blocks_per_shard is not None:
+            assert blocks_per_shard >= self.bps, f"{blocks_per_shard} blocks per shard < the {self.bps} needed"
+            self.bps = blocks_per_shard
         self.rows_per_shard = self.bps * SPARSE_BLOCK
         self.nb_pad = TILE * math.ceil(self.bps / TILE)
         self.padded_len = sp * self.rows_per_shard
