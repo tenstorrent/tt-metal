@@ -14,7 +14,7 @@ owns an indexer here so pass 1 produces a second top-k set). Per chunk:
   chunk.
 
 ``test_two_bank_device`` runs a schedule of chunks of two user slots interleaved, and checks: pass 2 leaves every
-slot's pass-1 rows byte-identical and the other slot's ring untouched; repeated forwards are bit-identical; and, per
+slot's pass-1 rows byte-identical and the other slot's ring untouched; last-chunk pass 2 is deterministic; and, per
 slot at the end, ``LoopPass2MLAReference`` run single-shot over the slot's whole prompt (on the device's bank A and
 top-k sets) matches the chunked device output (PCC >= 0.99 per chunk and over each SP shard's first W rows, which read
 the previous shard's rows) and the ring's rows (PCC >= 0.998). The reference is chunk-invariant (q171.2.2), so this is
@@ -41,6 +41,8 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_con
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
@@ -443,8 +445,8 @@ def _byte_rows(t: torch.Tensor) -> torch.Tensor:
 @pytest.mark.timeout(0)
 def test_two_bank_device(mesh_device, window_format, schedule):
     """Run the interleaved schedule; per chunk: pass 2 leaves every slot's pass-1 rows and the other slot's ring
-    byte-identical, and a repeated forward is bit-identical; per slot at the end: chunked device output and ring rows
-    vs the single-shot reference on the device's bank A and top-k."""
+    byte-identical; at the last chunk: pass 2 is deterministic (check_determinism); per slot at the end: chunked device
+    output and ring rows vs the single-shot reference on the device's bank A and top-k."""
     stage = _Stage(mesh_device, window_format)
     outputs = {(slot, L): [] for slot in range(NUM_SLOTS) for L in LOOP_LAYERS}
     # Ring rows of each chunk's positions, read right after the chunk (the ring keeps only the latest P positions).
@@ -457,8 +459,6 @@ def test_two_bank_device(mesh_device, window_format, schedule):
         before = stage.cache_natural()
         for L in LOOP_LAYERS:
             out = stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets), start)
-            again = stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets), start)
-            assert torch.equal(out, again), f"slot {slot} layer {L} chunk {start}: repeated pass-2 forward differs"
             outputs[(slot, L)].append(out[:, : end - start])
         ttnn.synchronize_device(mesh_device)
         after = stage.cache_natural()
@@ -473,6 +473,7 @@ def test_two_bank_device(mesh_device, window_format, schedule):
             rings[(slot, L)].append(stage.logical(cache[[ring_id(q, RING_BASE, CHUNK) for q in range(start, end)]]))
         for t in sets:
             ttnn.deallocate(t)
+    _check_last_chunk_determinism(stage, SCHEDULES[schedule][-1])
     final = stage.cache_natural()
     cases = []
     for slot in range(NUM_SLOTS):
@@ -495,6 +496,25 @@ def test_two_bank_device(mesh_device, window_format, schedule):
     config = _config(window_format)
     for c in cases:
         _check_vs_single_shot(config, **c)
+
+
+def _check_last_chunk_determinism(stage, chunk):
+    """Both pass-2 layers of the schedule's last chunk, in order, on the metadata path with persistent inputs so the
+    step can be traced: repeated eager runs, trace replays and replay vs eager bit-identical (check_determinism). Pass 1
+    rewrites the chunk's bank-A rows and the repeats its ring rows with the same values, so the state the single-shot
+    check reads afterwards is unchanged."""
+    slot, start, end = chunk
+    sets = stage.pass1_chunk(slot, start, end)
+    metadata = [_scalar(stage.mesh, v) for v in (slot, start, end)]
+    hidden = {L: stage.to_device(_chunk_rows(slot, L, 2, start, end), start) for L in LOOP_LAYERS}
+
+    def step():
+        return [stage.pass2_forward(L, None, None, None, sets, hidden[L], metadata) for L in LOOP_LAYERS]
+
+    failure = check_determinism(stage.mesh, step, lambda: TracedStep(stage.mesh, step))
+    for t in sets + metadata + list(hidden.values()):
+        ttnn.deallocate(t)
+    assert failure is None, f"slot {slot} chunk {start}: pass 2 is not deterministic: {failure}"
 
 
 def window_pccs(got: torch.Tensor, exp: torch.Tensor, window: int) -> list[float]:

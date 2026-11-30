@@ -54,14 +54,15 @@ from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     glm54_reduced_config,
     glm54_tier1_weights,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 
@@ -470,10 +471,10 @@ CHUNKS_SCHEDULE = [(0, 0, CHUNK), (1, 0, 96), (0, CHUNK, 2 * CHUNK), (1, 96, 96 
 @pytest.mark.timeout(0)
 def test_glm54_loop_chunks_on_device(mesh_device, device_params, num_links):
     """The looped stack with real pass 2 over several chunks of two user slots (CHUNKS_SCHEDULE): every step finite;
-    the schedule run twice eagerly is bit-identical, every step; and one capture on the trace-safe metadata path,
-    replayed chunk by chunk across the boundaries and slots, matches the same metadata forward run eagerly bit for
-    bit on every block output and on the whole KVPE and index caches. Accuracy across chunks (the carried window vs
-    a single-shot reference) is test_glm54_two_bank's."""
+    one capture on the trace-safe metadata path, replayed chunk by chunk across the boundaries and slots, matches the
+    same metadata forward run eagerly bit for bit on every block output and on the whole KVPE and index caches; and
+    the last chunk's forward is deterministic (check_determinism: eager repeats, replays, replay vs eager). Accuracy
+    across chunks (the carried window vs a single-shot reference) is test_glm54_two_bank's."""
     if not is_blackhole():
         pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
     t0 = time.perf_counter()
@@ -526,13 +527,10 @@ def test_glm54_loop_chunks_on_device(mesh_device, device_params, num_links):
         return outs
 
     failures = []
-    first, second = eager_schedule(), eager_schedule()
-    for k, ((slot, start, end), a, b) in enumerate(zip(CHUNKS_SCHEDULE, first, second)):
+    for (slot, start, end), out in zip(CHUNKS_SCHEDULE, eager_schedule()):
         for name in ["embed"] + names:
-            assert torch.isfinite(a[name]).all(), f"slot {slot} chunk {start}: {name} not finite"
-            if not torch.equal(a[name], b[name]):
-                failures.append(f"slot {slot} chunk {start}: eager {name} differs between two runs")
-    _stage("eager schedule x2 done", t0)
+            assert torch.isfinite(out[name]).all(), f"slot {slot} chunk {start}: {name} not finite"
+    _stage("eager schedule done", t0)
 
     metadata = ChunkMetadata(*(_scalar(mesh_device, v) for v in CHUNKS_SCHEDULE[0]))
     p_tokens = tokens(*CHUNKS_SCHEDULE[0])
@@ -592,4 +590,20 @@ def test_glm54_loop_chunks_on_device(mesh_device, device_params, num_links):
                     failures.append(f"traced replay of slot {chunk[0]} chunk {chunk[1]}: {kind}s differ from eager")
             logger.info(f"traced replay slot {chunk[0]} chunk {chunk[1]}-{chunk[2]} checked")
     _stage("traced replays checked", t0)
+    # Determinism of one chunk's forward (the schedule's last, which rewrites its own rows with the same values):
+    # eager repeats, trace replays and replay vs eager, every block output.
+    set_chunk(*CHUNKS_SCHEDULE[-1])
+    determinism = check_determinism(
+        mesh_device,
+        meta_forward,
+        lambda: TracedStep(
+            mesh_device,
+            meta_forward,
+            attach=transformer.set_trace_controller,
+            detach=lambda: transformer.set_trace_controller(None),
+        ),
+    )
+    if determinism:
+        failures.append(f"last chunk {CHUNKS_SCHEDULE[-1]}: {determinism}")
+    _stage("determinism checked", t0)
     assert not failures, failures
