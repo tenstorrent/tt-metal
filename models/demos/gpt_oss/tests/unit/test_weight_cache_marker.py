@@ -19,9 +19,11 @@ DENSE = "GPT_OSS_DENSE_ROUNDED_DECODE"
 PREFILL_GPTQ = "GPT_OSS_PREFILL_GPTQ"
 
 
-def _args(tmp_path, routed=False, n_layers=24):
+def _args(tmp_path, routed=False, n_layers=24, tp_stream_layers=None):
     """A stand-in carrying what the two marker methods use; routed: the routed prefill experts are built (their marker
-    version, "1" for True)."""
+    version, "1" for True). tp_stream_layers: the routed version is the real one (ModelArgs._routed_prefill_weights_
+    version) for base version `routed`, the layout following the build kind: in a fused GPTQ build these layers' routed
+    experts read the decode streams (experts/prefill_routed.py decode_stream_kinds), every layer when "all"."""
     a = types.SimpleNamespace(model_name="gpt-oss-20b", n_layers=n_layers)
     for name in (
         "WEIGHT_CACHE_MARKER",
@@ -40,7 +42,16 @@ def _args(tmp_path, routed=False, n_layers=24):
     a._dense_moe_weights_cached = lambda cache_path: True
     a._dense_moe_decode_version = types.MethodType(ModelArgs._dense_moe_decode_version, a)
     a.weight_cache_path = lambda dtype: tmp_path
-    a._routed_prefill_weights_version = lambda: ("1" if routed is True else routed) or None
+    a._routed_prefill_weights_version = lambda *_: ("1" if routed is True else routed) or None
+    a._routed_prefill_reads_own_files = ModelArgs._routed_prefill_reads_own_files
+    a._legacy_routed_ep_built = types.MethodType(ModelArgs._legacy_routed_ep_built, a)
+    if tp_stream_layers is not None:
+        tp = range(n_layers) if tp_stream_layers == "all" else tp_stream_layers
+        a._routed_prefill_base_version = lambda: ("1" if routed is True else routed) or None
+        a._routed_prefill_layout = lambda fused, dense: ModelArgs._routed_prefill_mode(
+            fused, dense, os.environ.get(PREFILL_GPTQ) == "1", tp, n_layers
+        )
+        a._routed_prefill_weights_version = types.MethodType(ModelArgs._routed_prefill_weights_version, a)
     a._expert_prefill_weights_built = types.MethodType(ModelArgs._expert_prefill_weights_built, a)
     a._legacy_expert_prefill_weights = ModelArgs._legacy_expert_prefill_weights
     a.weight_cache_is_complete = types.MethodType(ModelArgs.weight_cache_is_complete, a)
@@ -224,7 +235,7 @@ def test_release_and_legacy_builds_share_a_cache(tmp_path, monkeypatch):
     """CI (models_e2e_tests.yaml, QuietBox 2) runs the release text demo, then DFlash with GPT_OSS_RELEASE_DEFAULTS=0, on
     one cache: their settings name different files, so once each has been built neither loads the HF weights again."""
     a = _args(tmp_path, routed=True)
-    a._routed_prefill_weights_version = lambda: "1:gptq" if os.environ.get(PREFILL_GPTQ) else "1"
+    a._routed_prefill_weights_version = lambda *_: "1:gptq" if os.environ.get(PREFILL_GPTQ) else "1"
     _release(monkeypatch, True)
     a.mark_weight_cache_complete("bf8", fused_decode=True)
     _release(monkeypatch, False)
@@ -276,3 +287,76 @@ def test_read_only_and_old_markers(tmp_path, monkeypatch):
         assert not a.weight_cache_is_complete("bf8")
     finally:
         marker.chmod(0o644)
+
+
+def test_routed_layouts_are_recorded_separately(tmp_path, monkeypatch):
+    """The routed prefill experts of a fused GPTQ (batch-1) build read the decode streams (TP mode) and write no EP
+    expert files; a batch-2 build with them on needs those files. Batch 1 with routing, then batch 2 without (it loads
+    the HF weights: the fused build wrote no conventional weights), then batch 2 with routing: the last build must load
+    the HF weights once too, else RoutedWeightsUnavailable (no EP files, no HF weights)."""
+    monkeypatch.setenv(PREFILL_GPTQ, "1")
+    monkeypatch.setenv(ROUND_DIR, "hf://o/r@rev1/experts")
+    routed = _args(tmp_path, routed="1:gptq2", tp_stream_layers="all")
+    assert routed._routed_prefill_weights_version(True, False) == "1:gptq2:tp"
+    assert routed._routed_prefill_weights_version(False, False) == "1:gptq2:ep"
+    routed.mark_weight_cache_complete("bf8", fused_decode=True)  # batch 1, routed (TP mode)
+    assert routed.weight_cache_is_complete("bf8", fused_decode=True)
+    plain = _args(tmp_path, routed=None)  # GPT_OSS_ROUTED_PREFILL=0
+    assert not plain.weight_cache_is_complete("bf8")
+    plain.mark_weight_cache_complete("bf8")  # batch 2, no routed experts
+    assert plain.weight_cache_is_complete("bf8")
+    assert not routed.weight_cache_is_complete("bf8")  # batch 2, routed (EP mode): its files were never written
+    routed.mark_weight_cache_complete("bf8")  # that build loaded the HF weights and wrote them
+    assert routed.weight_cache_is_complete("bf8")
+    assert routed.weight_cache_is_complete("bf8", fused_decode=True)  # both layouts stay recorded
+    assert plain.weight_cache_is_complete("bf8")
+
+
+def test_routed_layouts_without_own_files(tmp_path, monkeypatch):
+    """The TP modes (fused decode streams, batched dense MoE weights) read no routed files of their own, so they need
+    no routed record; a dense build's record does not vouch for the EP files either. A fused build with layers whose
+    streams carry no rounded part holds EP weights for those layers only."""
+    monkeypatch.setenv(PREFILL_GPTQ, "1")
+    plain = _args(tmp_path, routed=None)
+    plain.mark_weight_cache_complete("bf8", dense_moe=True)
+    plain.mark_weight_cache_complete("bf8", fused_decode=False)
+    plain.mark_weight_cache_complete("bf8", fused_decode=True)
+    routed = _args(tmp_path, routed="1:gptq2", tp_stream_layers="all")
+    assert routed.weight_cache_is_complete("bf8", dense_moe=True)
+    assert routed.weight_cache_is_complete("bf8", fused_decode=True)
+    routed.mark_weight_cache_complete("bf8", dense_moe=True)
+    assert routed._routed_prefill_weights_version(False, True) == "1:gptq2:dense"
+    assert not routed.weight_cache_is_complete("bf8")
+    mixed = _args(tmp_path, routed="1:gptq2", tp_stream_layers=[0, 1, 3])
+    assert mixed._routed_prefill_weights_version(True, False) == "1:gptq2:tp+ep=2," + ",".join(
+        str(i) for i in range(4, 24)
+    )
+    assert not mixed.weight_cache_is_complete("bf8", fused_decode=True)
+    mixed.mark_weight_cache_complete("bf8", fused_decode=True)
+    assert mixed.weight_cache_is_complete("bf8", fused_decode=True)
+    assert not routed.weight_cache_is_complete("bf8")  # the mixed build wrote EP files for some layers only
+    # Without GPT_OSS_PREFILL_GPTQ every fused layer holds EP weights.
+    monkeypatch.delenv(PREFILL_GPTQ)
+    assert _args(tmp_path, routed="1", tp_stream_layers="all")._routed_prefill_weights_version(True, False) == "1:ep"
+
+
+def test_routed_marker_without_layout(tmp_path, monkeypatch):
+    """A marker whose routed version has no layout (an older build) does not vouch for this build's routed files: it
+    may have been a TP-mode build. The next routed build loads the HF weights once."""
+    monkeypatch.setenv(PREFILL_GPTQ, "1")
+    _args(tmp_path, routed="1:gptq2").mark_weight_cache_complete("bf8")
+    routed = _args(tmp_path, routed="1:gptq2", tp_stream_layers="all")
+    assert not routed.weight_cache_is_complete("bf8")
+    routed.mark_weight_cache_complete("bf8")
+    assert routed.weight_cache_is_complete("bf8")
+
+
+def test_routed_checkpoint_marker_without_layout_is_ep(tmp_path):
+    """Before the layout was recorded only EP builds wrote routed files of the checkpoint values (the TP modes need the
+    GPTQ experts), so such a marker (version "1") still covers an all-EP build: existing caches, read-only CI ones
+    (gpt-oss-120b) included, are not reloaded."""
+    old = _args(tmp_path, routed="1")
+    old.mark_weight_cache_complete("bf8")  # routed_prefill_weights "1", no layout
+    ep = _args(tmp_path, routed="1", tp_stream_layers=[])
+    assert ep._routed_prefill_weights_version() == "1:ep"
+    assert ep.weight_cache_is_complete("bf8")

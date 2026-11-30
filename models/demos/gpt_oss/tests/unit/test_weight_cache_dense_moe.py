@@ -22,7 +22,7 @@ def _args(monkeypatch, cache_path):
     args.n_layers = N_LAYERS
     args.hf_config = types.SimpleNamespace(intermediate_size=2880)  # gpt-oss-20b: 720 per device at TP 4, padded 736
     monkeypatch.setattr(ModelArgs, "weight_cache_path", lambda self, dtype: cache_path)
-    monkeypatch.setattr(ModelArgs, "_routed_prefill_weights_version", lambda self: None)
+    monkeypatch.setattr(ModelArgs, "_routed_prefill_weights_version", lambda self, *_: None)
     monkeypatch.delenv("GPT_OSS_FORCE_MODEL_LOAD", raising=False)
     for name in ModelArgs.DENSE_SETTING_VARS:  # the GPTQ dense weights are a marker setting: none here
         monkeypatch.delenv(name, raising=False)

@@ -146,6 +146,7 @@ class Experts:
                 tokens=dense_decode_tokens,
                 weight_dtype=weight_dtype,
                 tensor_cache_path=tensor_cache_path,
+                layer_idx=layer_idx,
             )
             self.dense_decode_plan = DenseDecodePlan(
                 mesh_device,
