@@ -42,7 +42,7 @@ PATH_FULL_NEEDS_LOGITS = "full_needs_logits"
 PATH_FULL_TIES = "full_ties"
 PATH_DEVICE_FULL_TIES = "device_full_ties"  # a device request whose candidates the device's coverage check rejects
 FULL_LOGITS_PATHS = (PATH_FULL_NEEDS_LOGITS, PATH_FULL_TIES, PATH_DEVICE_FULL_TIES)
-# The largest top_k drawn on device (tt/device_sampling.py): ttnn.sampling takes k in (0, 32].
+# The largest top_k drawn on device (tt/device_sampling.py): its Gumbel-max draws over one tile of sorted candidates.
 DEVICE_SAMPLING_MAX_TOP_K = 32
 assert MAX_CANDIDATE_TOP_K <= DEVICE_SAMPLING_MAX_TOP_K
 SAMPLING_EPS = 1e-5  # vLLM: temperature below this is greedy

@@ -4242,14 +4242,14 @@ class DecodeStepOutputs:
         cols] (bool): the device users whose candidates may miss a kept logit (sampling.candidates_cover on device);
         their ids are the device draw, which sampling.sample_step replaces by a draw from the full logits). One read.
         The ids are copied into the trace's shared token ids (the next step embeds them) and recorded as what they
-        hold, like greedy(). The step's seeds are written first unless they were written ahead, the next step's right
-        after the draw."""
+        hold, like greedy(). The step's draw input (DeviceSampler.write_step_inputs: the Gumbel noise) is written first
+        unless it was written ahead, the next step's right after the draw."""
         model = self.model
         sampler = model.device_sampler
         assert model.device_sampling, "device sampling is off (run_config QWEN38_DEVICE_SAMPLING)"
         sampler.set_requests(requests)
         positions = model.slots.position.clone()  # the tokens before the one drawn (the step moved them on)
-        sampler.write_seeds(positions)
+        sampler.write_step_inputs(positions)
         ids, readback = model.device_sample(*self.candidate_tensors(), self.tensors[4])
         try:
             if self.token_ids is not None:
@@ -4260,7 +4260,7 @@ class DecodeStepOutputs:
             ttnn.deallocate(readback)
         if self.token_ids is not None:
             self.token_ids.record(host, self.stamp)
-        sampler.write_seeds(positions + 1)  # ahead, behind the draw on the queue: the next step of the same users
+        sampler.write_step_inputs(positions + 1)  # ahead, behind the draw on the queue: the next step of the same users
         return host, uncovered.bool()
 
     def close(self):
