@@ -3,7 +3,8 @@
 
 """GLM-5.4 loop layer attention: ttMLA plus loop pass 2's two-bank attention (A2-A6, ``tt.mla.two_bank``).
 
-A loop layer runs pass 1 as a GLM-5.3 layer (``forward``) and pass 2 with the same weights (``forward_pass2``):
+A loop layer runs pass 1 as a GLM-5.3 layer (``forward``) and pass 2 with the same weights
+(``forward(..., attention=pass2_attention)``):
 attention over the pass-1 KVPE in its cache slot at the injected pass-1 top-k plus this pass's own KVPE in a
 ``config.loop_window_size`` window, kept in a ring past each slot's pass-1 rows. The layer is built with ``seq_len``
 = the cache capacity, pass-1 positions plus ``ring_rows(active_seq_len)``, and needs the sparse KV push.
@@ -26,12 +27,6 @@ class TtGlm54LoopMLA(ttMLA):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._two_bank = self._build_two_bank_index()
-
-    def forward_pass2(self, *args, **kwargs):
-        """Loop pass 2 (``ttMLA.forward``'s arguments): attention over the pass-1 KVPE at the injected pass-1 top-k
-        (``indexer_indices``, required) plus the window of this pass's own KVPE, which goes to the slot's window ring,
-        never to its pass-1 rows."""
-        return self.forward(*args, attention=self.pass2_attention, **kwargs)
 
     def _build_two_bank_index(self):
         """Pass 2's index math (two_bank.py), shared with the mesh's other pass-2 layers, and its ring placement."""

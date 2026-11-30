@@ -3,7 +3,7 @@
 
 """GLM-5.4 loop pass-2 two-bank sparse MLA (A2-A6) with its window carried across chunks and user slots, on device.
 
-Module level (``TtGlm54LoopMLA``, ``forward_pass2``), as G2 builds it: two loop layers on one
+Module level (``TtGlm54LoopMLA``, ``forward(attention=pass2_attention)``), as G2 builds it: two loop layers on one
 8x4 torus-xy mesh, tier-1 MLA weights (``glm_random_mla_weights``, the draw ``glm54_tier1_weights`` makes; layer 2
 owns an indexer here so pass 1 produces a second top-k set). Per chunk:
 
@@ -410,7 +410,8 @@ class _Stage:
         return sets
 
     def pass2_forward(self, layer, slot, start, end, sets, hidden=None, metadata=None):
-        return self.pass2[layer].forward_pass2(
+        mla = self.pass2[layer]
+        return mla.forward(
             hidden if hidden is not None else self.to_device(_chunk_rows(slot, layer, 2, start, end), start),
             self.rope,
             self.cache,
@@ -420,6 +421,7 @@ class _Stage:
             actual_end=None if metadata is not None else end,
             indexer_indices=sets[pass1_index_set(self.config, layer)],
             metadata=metadata,
+            attention=mla.pass2_attention,
         )
 
 
@@ -681,7 +683,7 @@ def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
         for slot, start, end in schedule:
             sets = stage.pass1_chunk(slot, start, end)
             for L, next_step in zip(LOOP_LAYERS, (PushStep(layer_offset=1), None)):
-                out = stage.pass2[L].forward_pass2(
+                out = stage.pass2[L].forward(
                     stage.to_device(_chunk_rows(slot, L, 2, start, end), start),
                     stage.rope,
                     stage.cache,
@@ -691,6 +693,7 @@ def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
                     actual_end=end,
                     indexer_indices=sets[0],  # both layers on the first layer's set: the second is its follower
                     next_step=next_step,
+                    attention=stage.pass2[L].pass2_attention,
                 )
                 outs.append(stage.output_to_torch(out, start))
             for t in sets:

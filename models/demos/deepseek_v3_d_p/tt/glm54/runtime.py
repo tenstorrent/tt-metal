@@ -13,7 +13,6 @@ G1 returns fresh handoff buffers per chunk and G2 takes the received segments as
 
 from __future__ import annotations
 
-import inspect
 from dataclasses import dataclass, fields
 from typing import Optional
 
@@ -174,7 +173,9 @@ class TtGlm54Runtime(TtPrefillRuntime):
         segments = segments if isinstance(segments, list) else [segments]
         return [*segments, *(ttnn.zeros_like(b) for b in self._loop_sender.segments())], md
 
-    def prefill_chunk(self, *args, loop_handoff: Optional[list] = None, **kwargs):
+    def prefill_chunk(
+        self, input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, loop_handoff=None, **kwargs
+    ):
         """``TtPrefillRuntime.prefill_chunk``, plus the loop handoff.
 
         loop_handoff: exactly when receives_loop_handoff (G2): the received loop handoff segments, ``[KVPE rows, top-k
@@ -198,15 +199,12 @@ class TtGlm54Runtime(TtPrefillRuntime):
                     for src, dst in zip(loop_handoff, self._loop_handoff_in):
                         ttnn.copy(src, dst)
                         ttnn.deallocate(src)
-            out = super().prefill_chunk(*args, **kwargs)
+            out = super().prefill_chunk(input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, **kwargs)
             if out is None or self._loop_sender is None:
                 return out
             # A sending stage forwards every persistent segment (the shared runtime returns them under MTP only).
             return self.trace_send_segments
 
-        bound = inspect.signature(TtPrefillRuntime.prefill_chunk).bind(self, *args, **kwargs)
-        kv_caches = bound.arguments["kv_caches"]
-        slot_id, actual_start, actual_end = (bound.arguments[k] for k in ("slot_id", "actual_start", "actual_end"))
         loop_md = None
         # Eager G1 builds a fresh handoff per chunk for its caller to send; a last rank has no downstream, so it builds
         # none (the traced path still collects into its persistent sender: production cost).
@@ -219,7 +217,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             for src, dst in zip(loop_handoff[1:], self.model.loop_index_sets):
                 ttnn.copy(src, dst)
 
-        out = super().prefill_chunk(*args, **kwargs)
+        out = super().prefill_chunk(input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, **kwargs)
 
         loop_sender = None
         if eager_sends:
