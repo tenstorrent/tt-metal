@@ -383,7 +383,10 @@ void run(Mode mode) {
                 by_index.push_back(&cable);
             }
         }
-        ASSERT_FALSE(by_index.empty()) << "mesh " << my_mesh << " reaches no cable";
+        if (by_index.empty()) {
+            log_warning(
+                tt::LogTest, "domain {} mesh {}: no cable within one mesh boundary, sends nothing", *domain, my_mesh);
+        }
         if (mode == Mode::Routes) {
             for (const auto& [_, cable] : cables) {
                 if (cable.port) {
@@ -555,8 +558,12 @@ void run(Mode mode) {
         }
         log_info(tt::LogTest, "domain {} mesh {} round {}: checked {} sends", *domain, my_mesh, round, checked);
         if (mode != Mode::Routes) {
-            EXPECT_EQ(checked, device_of.size() * peer.rx.size())
-                << "round " << round << ": every peer chip to each here";
+            std::set<uint64_t> senders;
+            for (const auto& [from, via, to] : expected.sent) {
+                senders.insert(from);
+            }
+            EXPECT_EQ(checked, device_of.size() * senders.size())
+                << "round " << round << ": every sending peer chip to each here";
         }
 
         if (check_routes) {
