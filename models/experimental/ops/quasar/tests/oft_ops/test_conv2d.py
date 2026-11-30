@@ -106,6 +106,7 @@ SMALL_CASES = [
     pytest.param(40, 64, 64, 24, 3, 1, 1, True, True, 32, "bf16", False, "bf16", False, 0, "hifi2", id="proxy-B-24x40"),
     pytest.param(40, 64, 128, 24, 3, 2, 1, True, True, 32, "bf16", False, "fp32", False, 0, "hifi2", id="proxy-D-24x40"),
     pytest.param(40, 128, 128, 12, 3, 1, 1, False, True, 32, "fp32", False, "fp32", False, 0, "hifi2", id="proxy-G-12x40"),
+    pytest.param(40, 128, 256, 12, 1, 1, 0, True, True, 0, "fp32", False, "fp32", False, 0, "hifi2_approx", id="proxy-L-12x40"),
     pytest.param(32, 128, 128, 32, 3, 1, 1, True, True, 32, "bf16", False, "bf16", False, 0, "hifi2", id="proxy-H-32x32"),
     pytest.param(32, 1, 1, 32, 5, 1, 2, False, False, 0, "bf16", True, "bf16", True, 0, "hifi4", id="proxy-K-32x32"),
 ]
@@ -272,10 +273,12 @@ def _run_conv(
         )
     except RuntimeError as exc:
         # Height-sharded conv keeps the whole weight matrix in each core's L1. The largest layers'
-        # bfloat8_b weights fit there, but the 2-byte bfloat16 stand-in can not (e.g. W: 4608 x 512).
-        # Quasar (DFB) and Wormhole / Blackhole (circular buffer) word the out-of-L1 error differently.
+        # bfloat8_b weights fit there, but the 2-byte bfloat16 stand-in can not (e.g. W: 4608 x 512,
+        # 4.7 MB). Only excuse convs whose bfloat16 weights alone are large, so an L1 overflow from
+        # anything else still fails. The two strings are the DFB and circular-buffer L1 checks.
+        bf16_weight_bytes = in_ch * kernel * kernel * out_ch * 2
         out_of_l1 = any(m in str(exc) for m in ("exceeds Tensix unreserved L1 size", "beyond max L1 size"))
-        if w_dtype == ttnn.bfloat16 and w_dt == "bfp8" and out_of_l1:
+        if w_dtype == ttnn.bfloat16 and w_dt == "bfp8" and bf16_weight_bytes > 2**20 and out_of_l1:
             pytest.xfail(
                 "bfloat16 stand-in weights do not fit in L1 for this conv; run it with "
                 "TTNN_GRAPH_OPS_BF8_AS_MXFP8R or TTNN_GRAPH_OPS_BF8_AS_MXFP8P"
