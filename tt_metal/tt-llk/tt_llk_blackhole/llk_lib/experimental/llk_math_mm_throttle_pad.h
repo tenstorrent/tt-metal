@@ -21,10 +21,12 @@
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
 
-// Which variants throttle (bit set = throttle): 1 custom_mm, 2 compressed_custom_mm, 4 sdpa_custom_mm, 8 sdpa_custom_mm_reuse_dest_srcb.
-// For bisecting; all four by default.
+// Which variants throttle (bit set = throttle):
+//   0x01 custom_mm, 0x02 compressed_custom_mm, 0x04 sdpa_custom_mm, 0x08 sdpa_custom_mm_reuse_dest_srcb,
+//   0x10 custom_mm_reuse_dest_srcb, 0x20 face_compressed_mm, 0x40 hadamard, 0x80 sdpa_weighted_reduce.
+// For bisecting; all enabled by default.
 #ifndef LLK_MM_PAD_MASK
-#define LLK_MM_PAD_MASK 0xF
+#define LLK_MM_PAD_MASK 0xFF
 #endif
 
 namespace ckernel
