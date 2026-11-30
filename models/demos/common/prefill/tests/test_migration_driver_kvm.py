@@ -333,7 +333,9 @@ def test_state_window_migration_refuses_what_the_windows_file_does_not_name(wind
     assert not _commands(seen)
 
 
-def test_windows_file_of_this_run_is_the_one_older_than_the_decode_table(window_driver, tmp_path, monkeypatch):
+def test_windows_file_of_this_run_is_the_one_older_than_the_decode_table(
+    window_driver, tmp_path, monkeypatch, expect_error
+):
     """Decode removes its table before its ring opens and publishes it after the windows file: a windows file
     newer than the table (or no table) is a run whose ring is not up yet."""
     import os
@@ -345,18 +347,18 @@ def test_windows_file_of_this_run_is_the_one_older_than_the_decode_table(window_
     )
     server.shutdown()
     windows = tmp_path / "handoff.json.kda_windows.json"
-    with pytest.raises(RuntimeError, match="no KDA state windows file"):
+    with expect_error(RuntimeError, "no KDA state windows file"):
         driver._wait_kda_windows()
     table.write_text("stale")
     os.utime(table, (1000, 1000))
     os.utime(windows, (2000, 2000))
-    with pytest.raises(RuntimeError, match="no KDA state windows file"):
+    with expect_error(RuntimeError, "no KDA state windows file"):
         driver._wait_kda_windows()
     os.utime(table, (3000, 3000))
     assert driver._wait_kda_windows()["run_id"] == "run-a"
     # The ring restarted while the migration ran: nothing is handed off.
     _windows(tmp_path, run_id="run-b")
-    with pytest.raises(RuntimeError, match="now names run 'run-b'"):
+    with expect_error(RuntimeError, "now names run 'run-b'"):
         driver._require_same_run()
 
 
@@ -418,7 +420,7 @@ def test_roundtrip_moves_decode_slot_out_and_back_through_the_named_windows(wind
     assert (tmp_path / "rt_done").read_text() == "3 2\n"
 
 
-def test_roundtrip_refuses_another_runs_exported_sentinel(window_driver, tmp_path):
+def test_roundtrip_refuses_another_runs_exported_sentinel(window_driver, tmp_path, expect_error):
     exported = tmp_path / "rt_exported.json"
     exported.write_text(
         json.dumps({"run_id": "run-old", "src_slot": 1, "dst_slot": 2, "positions": 5152, "resume_token": 777})
@@ -431,7 +433,37 @@ def test_roundtrip_refuses_another_runs_exported_sentinel(window_driver, tmp_pat
         PREFILL_MIGRATION_RT_HANDOFF_PATH=str(tmp_path / "rt_handoff.json"),
         PREFILL_MIGRATION_RT_DONE_FILE=str(tmp_path / "rt_done"),
     )
-    with pytest.raises(RuntimeError, match="belongs to run 'run-old'"):
+    with expect_error(RuntimeError, "belongs to run 'run-old'"):
         driver.run_roundtrip(kv_table=_Table(drafter=False))
     server.shutdown()
     assert not _commands(seen) and not (tmp_path / "rt_done").exists()
+
+
+def test_cache_plan_maps_dflash_latent_to_rows_past_model_layers(monkeypatch):
+    from types import SimpleNamespace
+
+    from models.demos.common.prefill.runners import migration_driver as md
+    from models.demos.common.prefill.runners import prefill_producer as producer
+
+    monkeypatch.setattr(producer, "NUM_LAYERS", NUM_LAYERS)
+    monkeypatch.setattr(producer, "_num_model_configs", lambda table: 4)
+    monkeypatch.setattr(
+        producer,
+        "ADAPTER",
+        SimpleNamespace(
+            cache_layer_rows=lambda cfg_id, n: {l: l for l in MLA_LAYERS} if cfg_id in (0, 1) else None,
+            cache_head_dim=lambda cfg_id: 576 if cfg_id == 0 else (128 if cfg_id == 1 else None),
+            cache_kind=lambda cfg_id: ("kvpe", "index", "kda_s", "kda_conv")[cfg_id],
+            model_config=SimpleNamespace(),
+        ),
+    )
+    plan = md._cache_plan(_Table(drafter=True), migrated_layers=None)
+    assert plan[4]["config_id"] == 4
+    assert plan[4]["rows"] == {9: 9, 10: 10}
+
+
+def test_write_done_file_is_atomic_and_leaves_no_tmp(tmp_path):
+    done = tmp_path / "migration_done.sentinel"
+    assert MigrationDriver._write_done_file(str(done), [(0, 1), (2, 3)], "MIGRATION_DONE_FILE") == [(0, 1), (2, 3)]
+    assert done.read_text() == "0 1\n2 3\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["migration_done.sentinel"]

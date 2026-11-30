@@ -180,25 +180,17 @@ class MigrationDriver:
         its ring opens, writes the file, and publishes the table last, so the file is this run's once the table
         (PREFILL_MIGRATION_PEER_TABLE_PATH) exists and is not older than it."""
         path, peer = self.kda_windows_path, self.peer_table_path
-        deadline, waited = time.monotonic() + self.kda_windows_wait_s, 0
-        while True:
-            try:
-                if not peer or os.path.getmtime(peer) >= os.path.getmtime(path):
-                    with open(path) as f:
-                        windows = json.load(f)
-                    break
-            except (OSError, ValueError):  # absent, or caught mid-rename
-                pass
-            if time.monotonic() > deadline:
-                raise RuntimeError(
-                    f"[migration_driver] no KDA state windows file {path}"
-                    + (f" with a decode table {peer} published after it" if peer else "")
-                    + f" after {self.kda_windows_wait_s:.0f}s: is the decode ring up?"
-                )
-            if waited % 60 == 0:
-                logger.info(f"[migration_driver] waiting for the decode ring's windows file {path} and table {peer}")
-            time.sleep(2)
-            waited += 2
+        windows = _wait_json(
+            path,
+            self.kda_windows_wait_s,
+            ready=lambda: not peer or os.path.getmtime(peer) >= os.path.getmtime(path),
+            wait_msg=f"waiting for the decode ring's windows file {path} and table {peer}",
+            timeout_msg=(
+                f"no KDA state windows file {path}"
+                + (f" with a decode table {peer} published after it" if peer else "")
+                + f" after {self.kda_windows_wait_s:.0f}s: is the decode ring up?"
+            ),
+        )
         for key in ("run_id", "kda_state_slots", "kda_state_window_positions", "migrations"):
             if key not in windows:
                 raise ValueError(f"[migration_driver] KDA state windows file {path} has no {key!r}: {windows}")
@@ -344,18 +336,13 @@ class MigrationDriver:
         if not 0 <= spare < num_slots:
             raise ValueError(f"PREFILL_MIGRATION_RT_PREFILL_SLOT={spare} is outside this table's {num_slots} slot(s)")
 
-        deadline, waited = time.monotonic() + self.rt_wait_s, 0
-        while not os.path.exists(self.rt_exported_file):
-            if time.monotonic() > deadline:
-                raise RuntimeError(
-                    f"[migration_driver] no exported sentinel {self.rt_exported_file} after {self.rt_wait_s:.0f}s"
-                )
-            if waited % 300 == 0:
-                logger.info(f"[migration_driver] round trip: waiting for {self.rt_exported_file}")
-            time.sleep(2)
-            waited += 2
-        with open(self.rt_exported_file) as f:
-            exported = json.load(f)
+        exported = _wait_json(
+            self.rt_exported_file,
+            self.rt_wait_s,
+            wait_msg=f"round trip: waiting for {self.rt_exported_file}",
+            timeout_msg=f"no exported sentinel {self.rt_exported_file} after {self.rt_wait_s:.0f}s",
+            log_every_s=300,
+        )
         if exported.get("run_id") != run_id:
             raise RuntimeError(
                 f"[migration_driver] {self.rt_exported_file} belongs to run {exported.get('run_id')!r}, the windows "
@@ -709,21 +696,7 @@ class MigrationDriver:
 
     @staticmethod
     def _write_done_file(done_file: str, pairs: list, what: str) -> list:
-        base_dir = os.path.abspath(os.path.dirname(done_file) or ".")
-        done_path = os.path.abspath(os.path.join(base_dir, os.path.basename(done_file)))
-        if not done_path.startswith(base_dir + os.sep):
-            raise ValueError(
-                f"{what}={done_file!r} escapes its own directory {base_dir!r} "
-                f"(resolved to {done_path!r}); give a path whose basename stays inside it."
-            )
-        if not os.path.isdir(base_dir):
-            raise ValueError(
-                f"{what}={done_file!r} needs directory {base_dir!r}, which does not exist. "
-                f"Create it before the run."
-            )
-        with open(done_path, "w") as f:
-            for s, d in pairs:
-                f.write(f"{s} {d}\n")
+        done_path = _write_text_whole(done_file, "".join(f"{s} {d}\n" for s, d in pairs), what)
         logger.success(f"[migration_driver] wrote DONE sentinel {done_path} ({len(pairs)} pair(s)): {pairs}")
         return pairs
 
@@ -751,13 +724,32 @@ KVM_MODE_KV_ONLY = "no_checkpoints"
 KVM_MODE_STATE_ONLY = "checkpoints_only"
 
 
-def _write_json_whole(path: str, record: dict, what: str) -> str:
-    """``record`` to ``path`` by rename, so a reader never sees a partial file; returns the resolved path.
-    ``what`` names the setting in the errors."""
+def _wait_json(
+    path: str, timeout_s: float, *, ready=None, wait_msg: str, timeout_msg: str, log_every_s: int = 60
+) -> dict:
+    """Poll until ``path`` parses as JSON (and ``ready()`` holds, if given), ignoring mid-write states."""
+    deadline, waited = time.monotonic() + timeout_s, 0
+    while True:
+        try:
+            if ready is None or ready():
+                with open(path) as f:
+                    return json.load(f)
+        except (OSError, ValueError):  # absent, or caught mid-write / mid-rename
+            pass
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"[migration_driver] {timeout_msg}")
+        if waited % log_every_s == 0:
+            logger.info(f"[migration_driver] {wait_msg}")
+        time.sleep(2)
+        waited += 2
+
+
+def _write_text_whole(path: str, text: str, what: str) -> str:
+    """Write ``text`` to ``path`` via ``.tmp`` + ``os.replace`` so readers never observe a partial file."""
     base_dir = os.path.abspath(os.path.dirname(path) or ".")
     name = os.path.basename(path)
     resolved = os.path.abspath(os.path.join(base_dir, name))
-    tmp = os.path.abspath(os.path.join(base_dir, name + ".tmp"))
+    tmp = os.path.abspath(os.path.join(base_dir, f"{name}.{os.getpid()}.tmp"))
     if not (resolved.startswith(base_dir + os.sep) and tmp.startswith(base_dir + os.sep)):
         raise ValueError(
             f"{what}={path!r} escapes its own directory "
@@ -770,9 +762,16 @@ def _write_json_whole(path: str, record: dict, what: str) -> str:
             f"side, so a missing directory here usually means the shared mount is absent."
         )
     with open(tmp, "w") as f:
-        json.dump(record, f)
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, resolved)
     return resolved
+
+
+def _write_json_whole(path: str, record: dict, what: str) -> str:
+    """``record`` to ``path`` by rename, so a reader never sees a partial file; returns the resolved path."""
+    return _write_text_whole(path, json.dumps(record), what)
 
 
 def _snapshot_layers(table, slot: int) -> tuple:
@@ -855,6 +854,8 @@ def _cache_plan(table, migrated_layers) -> list:
             mapped = rows_hook(cfg_id, num_layers)
             if mapped:
                 rows, why = {int(l): int(r) for l, r in dict(mapped).items()}, "adapter cache_layer_rows()"
+        if rows is None and table.config_name(cfg_id).startswith("dflash_") and n_rows > num_layers:
+            rows, why = {l: l for l in range(num_layers, n_rows)}, "DFlash context cache (rows past model layers)"
         if rows is None and n_rows >= num_layers:
             rows, why = {l: l for l in range(num_layers)}, "all-layers cache (row == global layer)"
         if rows is None and full_layers is not None and len(full_layers) == n_rows:
