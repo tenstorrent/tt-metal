@@ -175,7 +175,8 @@ SOL_DEFAULT_ON_REF = {
     # jobs at 8 steps have no entry: on 20 seeds at 6 s and at 10 s, read blind on stills, Sol-Attn blurs the print on
     # a moving object (a can's label) more often than dense does. Its text jobs at 8 steps stop at 6 s for the same
     # reason: at 10 s that look fails too (the can's print, a door's lettering, an object drawn twice). On a t2va
-    # pipeline (`SOL_DEFAULT_ON_T2VA`) its start-frame jobs at 8 steps stop at 6 s: the can look fails there at 10 s.
+    # pipeline (`SOL_DEFAULT_ON_T2VA`) its start-frame jobs at 8 steps run dense too: the can look fails there at
+    # 6 s and at 10 s.
     EROS_MAX_V1_TURBO_MYSTIC_025: {
         ("reference", 4): get_num_frames(15),
         ("reference", 8): get_num_frames(15),
@@ -189,19 +190,20 @@ SOL_DEFAULT_ON_REF = {
 
 #: Jobs of a t2va pipeline whose default does not stop at its preset's clip length (`SOL_DEFAULT_ON`, or
 #: `SOL_DEFAULT_ON_TEXT`): per weights, the longest clip (frames) of a job kind (`sol_ref_job_kind`) and denoise step
-#: count that runs Sol-Attn with `H3_SOL_ATTN` unset, past the preset's length or short of it. An entry is a quality
-#: verdict as in `SOL_DEFAULT_ON_REF`, of the whole schedule at full resolution: the steps a low-res first stage
-#: leaves do not count as that job.
+#: count that runs Sol-Attn with `H3_SOL_ATTN` unset, past the preset's length or short of it. An entry of 0 runs
+#: the job dense at every length. An entry is a quality verdict as in `SOL_DEFAULT_ON_REF`, of the whole schedule at
+#: full resolution: the steps a low-res first stage leaves do not count as that job.
 #: The 0.25 Mystic fuse's text jobs at 4 steps, 15 s: at 768x1344 and at 1344x768, 3 seeds each, VBench, the
 #: background and the served audio stay level with dense; the clip renders in 15.94 s against 17.02 s, and in
 #: 14.73 s against 15.83 s. Its start-frame jobs at 4 steps, 15 s, on rows of their own, the same way: 16.40 s
-#: against 17.61 s, and 15.27 s against 16.30 s. Its start-frame jobs at 8 steps stop at 6 s: at 10 s, 1344x768, a
-#: hand moving a drink can on 4 seeds, read blind on stills, Sol-Attn smears the can's label on 4 of 4.
+#: against 17.61 s, and 15.27 s against 16.30 s. Its start-frame jobs at 8 steps run dense: at 1344x768, a hand
+#: moving a drink can on 4 seeds, read blind on stills, Sol-Attn smears the can's label on 4 of 4 at 10 s and on 3
+#: of 4 at 6 s.
 SOL_DEFAULT_ON_T2VA = {
     EROS_MAX_V1_TURBO_MYSTIC_025: {
         ("text", 4): get_num_frames(15),
         ("image", 4): get_num_frames(15),
-        ("image", 8): get_num_frames(6),
+        ("image", 8): 0,
     }
 }
 

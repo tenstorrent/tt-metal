@@ -3656,6 +3656,8 @@ class MiniMaxH3Pipeline:
             max_frames = ref_jobs[job]
         elif max_frames is not None and not after_lowres:
             max_frames = self._sol_t2va_jobs().get(job, max_frames)
+            if max_frames == 0:  # an entry of 0: the job runs dense at every length
+                return True
         long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
         one = keyframes and num_latent_frames in map(video_latent_num_frames, schedule.one_dense_step_frames)
         return long or schedule.is_dense_step(step) and not (one and step > 0)

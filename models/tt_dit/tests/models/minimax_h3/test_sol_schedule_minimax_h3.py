@@ -232,8 +232,8 @@ def test_a_ref2va_pipeline_runs_sol_attn_by_default_only_for_its_listed_jobs(
         ("/models/v1/v1tm025.safetensors", {}, "image", 4, 362, True),  # and a start frame at 4 steps, 15 s
         ("/models/v1/v1tm025.safetensors", {}, "image", 4, 379, False),
         ("/models/v1/v1tm025.safetensors", {"H3_SOL_ATTN": "0"}, "image", 4, 362, False),
-        ("/models/v1/v1tm025.safetensors", {}, "image", 8, 158, True),
-        ("/models/v1/v1tm025.safetensors", {}, "image", 8, 243, False),  # 10 s at 8 steps: fails its look
+        ("/models/v1/v1tm025.safetensors", {}, "image", 8, 158, False),  # 8 steps: fails its look at 6 s and 10 s
+        ("/models/v1/v1tm025.safetensors", {}, "image", 8, 243, False),
         ("/models/v1/v1tm025.safetensors", {"H3_SOL_ATTN": "1"}, "image", 8, 243, True),  # the on switch
         ("/models/v1/v1tm025.safetensors", {}, "image", 8, 362, False),
         ("/models/v1/v1tm025.safetensors", {}, "last-frame", 4, 362, False),  # a last frame: not judged at 15 s
