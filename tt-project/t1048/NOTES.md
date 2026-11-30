@@ -29,12 +29,29 @@ no_push: renders, drivers and a table only. Nothing lands from this task.
   projects (users and earlier jobs go first). Detached chain pid 1182086; its rc file:
   tt-project/state/runs/3796/chain1048.rc; job ids per try: chain1048.state. Plan note posted 05:46 PST.
 - Hand-off of run 3796: waiting on the chain (probe: `tt-project/t1048/wait1048.sh`). No clip rendered yet.
+- 06:02 PST 11-30: turbo-served.1 = blx04 job 620 ended exit 0 with 16 clips. The chain measures after each job.
+- Update of message id 1875 (run 3805, about 06:10 PST): applied in `post1048.py` only.
+  - Every arm is already written by the tree's default export = x264 ultrafast crf 20, no filter = serving's /v1
+    path (`run1048.sh` unsets the LTX_EXPORT switches; the tree's `export_video_audio_yuv` default). No arm changed,
+    nothing re-rendered.
+  - SWITCH.txt line 1, each table header and index.html carry `export: /v1 path, x264 ultrafast crf 20, no sharpen`;
+    the export is also read back from each measured file's own x264 settings line (judge.json `export_check`).
+  - RULES.txt left as it is: clips of this task existed when the update arrived (job 620 ended 06:02 PST), and it
+    already names the pipeline's own export (x264 ultrafast crf 20).
+  - Extra rows, scoring only, kept out of the verdict: 'web export against /v1 export' = mysticw against mystic8e
+    (same model, forwards, seeds) and turbow against turbo8e (also 6 against 8 forwards: said in the row). All 16
+    clips are on disk with matching names and seeds; `numbers` copies and measures them like the other references.
+  - Chili's clip seconds now come from its own job records (chat-run/ref/chili-jobs): records exist for seed 43 of
+    cases 4 and 1 only; seed 42 of both has none, and the table's footnote names that.
+  - The first-look note of job 620 was posted by the script as loaded before the change, so it has no export line;
+    every later note and file has it.
 
 ## Next steps (the wake after `wait1048.sh` passes)
 1. `cat tt-project/t1048/chain1048.results tt-project/t1048/chain1048.labels`; a label that did not end 0: quote the
    last 20 lines of its job log (`/home/smarton/fasth3/data/t1048/out/044720054576-<label>/batch/run.last.log`) and its
    first error line before naming a cause; rerun the label with `chain1048.sh 044720054576 "<label>" chain1048b`.
-2. Read SWITCH.txt, judge.json (paths.bad must be empty; noise the same for all arms of a clip), the cross-check rows
+2. Read SWITCH.txt, judge.json (paths.bad must be empty; noise the same for all arms of a clip; `export_check`:
+   ours.not_v1 empty and turbo8e, mystic8e, h3 all v1; the web rows measured on 4 clips each), the cross-check rows
    (a difference over 15% is named) and the reconcile gaps in times.json.
 3. Write `conclusion.txt` in the result folder (which switch closes how much of the worst-tenth and spike-height gap
    for each file, its cost in render seconds, what is left; served defaults per cell; model card settings beside ours;

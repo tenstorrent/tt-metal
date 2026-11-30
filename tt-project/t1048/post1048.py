@@ -34,6 +34,14 @@ BASE, DENSE_BASE = "euler-served-sol", "euler-served-dense"
 SPEC_CELL = {"euler-served-sol": "euler-served", "euler-exact-sol": "euler-exact", "lcm-served-sol": "lcm-served", "lcm-exact-sol": "lcm-exact"}
 REFS = {"chili": "Chili", "turbo8e": "chat agent's Turbo 8 Euler (served, sol off)", "mystic8e": "chat agent's Mystic 8 Euler (served, sol off)", "h3": "full H3"}
 CHAT_8E = {"turbo": "turbo8e", "mystic": "mystic8e"}
+# message id 1875: serving has two exports; arms are compared at one export only, and the table says which
+EXPORT = "export: /v1 path, x264 ultrafast crf 20, no sharpen"
+# the chat agent's web-app renders (veryfast crf 17 with a luma unsharp 1.0) beside its /v1 renders: scoring only,
+# one extra row a pair, never part of the switch verdict
+WEB = {"mysticw": ("mystic8e", "Mystic, 8 forwards", "Mystic, 8 forwards", "same model, forwards and seeds: differs in export and sharpen"),
+       "turbow": ("turbo8e", "Turbo, its default 6 forwards", "Turbo, 8 forwards",
+                  "differs in export and sharpen AND in forwards (6 against 8): this row does not tell the two apart")}
+CHILI_JOBS = TOOLS / "ref" / "chili-jobs"
 MEAS = [("shimmer", "median", 4), ("shimmer_p90", "worst tenth", 4), ("spike_height", "spike height", 4), ("between", "between spikes", 4), ("detail", "detail", 2)]
 RULED = ("shimmer_p90", "spike_height")
 FLAGS = {"dense": [True] * 8, "sol": [True] * 3 + [False] * 5}
@@ -180,7 +188,7 @@ def fmt(x, nd=4):
 
 def clip_list(res):
     mine = [(n, Path(r["path"]), "t1048") for n, r in sorted(res.items())]
-    refs = [(f"{tag}-c{c}-s{s}", TOOLS / "ref" / f"{tag}-slo-ex{c}-t2v-10s_{s}.mp4", "reference") for tag in REFS for c, s in CLIPS]
+    refs = [(f"{tag}-c{c}-s{s}", TOOLS / "ref" / f"{tag}-slo-ex{c}-t2v-10s_{s}.mp4", "reference") for tag in [*REFS, *WEB] for c, s in CLIPS]
     return refs + mine  # the reference clips first: they are the yardstick
 
 
@@ -287,7 +295,8 @@ def compare(arm, base, chili, N, key):
 
 
 def judge(have, tm, bg):
-    j = {"made": now(), "files": {}}
+    j = {"made": now(), "export": EXPORT, "export_check": export_check(have), "web_export": web_rows(have), "files": {}}
+    cj = chili_jobs()
     for file in FILES:
         chili = side(have, [f"chili-c{c}-s{s}" for c, s in CLIPS])
         arms = {arm: side(have, [clip_name(file, arm, c, s) for c, s in CLIPS]) for arm in ARMS}
@@ -350,8 +359,93 @@ def judge(have, tm, bg):
                 row["over_15"] = [key for key in RULED if row[key]["dense_pct"] is not None and abs(row[key]["dense_pct"]) > 15]
                 x.append(row)
         f["cross_check"] = x
+        f["chili_jobs"] = cj
         j["files"][file] = f
     return j
+
+
+def enc_sig(r):
+    """One line of what a clip's own x264 settings line says (the preset's name is not stored; its settings are)."""
+    x = (r.get("encode") or {}).get("x264")
+    if not x:
+        return "no x264 settings line in the stream"
+    return " ".join(f"{k}={x[k]}" for k in ("rc", "crf", "me", "subme", "ref", "cabac", "bframes", "mbtree") if k in x)
+
+
+def is_v1_export(r):
+    """x264 ultrafast at crf 20 as the file records it (ultrafast: me=dia subme=0 cabac=0 bframes=0 mbtree=0)."""
+    x = (r.get("encode") or {}).get("x264") or {}
+    return x.get("crf") == "20.0" and x.get("me") == "dia" and x.get("subme") == "0" and x.get("cabac") == "0"
+
+
+def export_check(have):
+    """The export every measured clip carries, read from the file: ours and the /v1 references must be ultrafast crf 20."""
+    mine = [r for r in have.values() if r.get("group") == "t1048"]
+    out = {"ours": {"clips": len(mine), "settings": sorted({enc_sig(r) for r in mine}), "not_v1": sorted(r["name"] for r in mine if not is_v1_export(r))}}
+    for tag in [*REFS, *WEB]:
+        rs = [have[n] for n in (f"{tag}-c{c}-s{s}" for c, s in CLIPS) if n in have]
+        out[tag] = {"clips": len(rs), "settings": sorted({enc_sig(r) for r in rs}), "v1": bool(rs) and all(is_v1_export(r) for r in rs)}
+    return out
+
+
+def web_rows(have):
+    """Extra rows of message id 1875, scoring only: the chat agent's web-export clip beside its /v1 clip of the same
+    case and seed. Two exports are compared here and nowhere else; no verdict uses these rows."""
+    out = {}
+    for tag, (v1, wl, vl, what) in WEB.items():
+        w = side(have, [f"{tag}-c{c}-s{s}" for c, s in CLIPS])
+        e = side(have, [f"{v1}-c{c}-s{s}" for c, s in CLIPS])
+        common = [k for k in CLIPS if k in w and k in e]
+        row = {"web": tag, "v1": v1, "web_label": wl, "v1_label": vl, "what": what, "n": len(common),
+               "missing": [f"{t}-slo-ex{c}-t2v-10s_{s}.mp4" for t, d in ((tag, w), (v1, e)) for c, s in CLIPS if (c, s) not in d], "clips": []}
+        for key, _, _ in MEAS:
+            ok = [k for k in common if w[k].get(key) is not None and e[k].get(key) is not None]
+            a, b = mean_of(w, key, ok), mean_of(e, key, ok)
+            row[key] = {"web": a, "v1": b, "pct": None if a is None or not b else 100 * (a - b) / b, "n": len(ok),
+                        "lower": sum(w[k][key] < e[k][key] for k in ok)}
+        for k in common:
+            row["clips"].append({"clip": f"c{k[0]}-s{k[1]}", **{key: [w[k].get(key), e[k].get(key)] for key, _, _ in MEAS}})
+        out[tag] = row
+    return out
+
+
+def chili_jobs():
+    """Chili's own job records of its four clips (read only): calls, steps, resolution, pipe_s; a missing record is named."""
+    out = {"records": {}, "missing": []}
+    for c, s in CLIPS:
+        n = f"chili-slo-ex{c}-t2v-10s_{s}"
+        p = CHILI_JOBS / f"{n}.job.json"
+        if not p.exists():
+            out["missing"].append(n)
+            continue
+        d = json.loads(p.read_text())
+        m, cfg = d.get("metrics") or {}, d.get("config") or {}
+        out["records"][n] = {"chili_nfe": m.get("chili_nfe"), "steps": m.get("steps"), "pipe_s": m.get("pipe_s"), "e2e_s": m.get("e2e_s"),
+                             "resolution": cfg.get("resolution"), "duration": cfg.get("duration"), "seed": cfg.get("seed")}
+    out["pipe_s_median"] = med([r["pipe_s"] for r in out["records"].values()])
+    return out
+
+
+def web_text(j):
+    L = ["== Web export against /v1 export (scoring only; NOT part of the switch verdict) ==",
+         "The chat agent's clips of our served models, box f302q, sol off, the same cases and seeds, scored here with the same tools in the same run.",
+         "web = the web app's export (x264 veryfast crf 17 with a luma unsharp 1.0); /v1 = x264 ultrafast crf 20, no sharpen (the export of every arm above).",
+         "This is the only place where two exports stand side by side; no arm row and no line-1 verdict uses it.",
+         f"{'row':58} {'clips':>5} {'median':>7} {'worst10':>8} {'spike':>7} {'between':>8} {'detail':>7}"]
+    for tag, r in j["web_export"].items():
+        if not r["n"]:
+            gone = [m for m in r["missing"] if not (TOOLS / "ref" / m).exists()]
+            L.append(f"- {tag} against {r['v1']}: " + (f"SKIPPED, the clips do not line up (not on disk: {', '.join(gone)})" if gone else "not measured yet (the clips are on disk, names and seeds line up)"))
+            continue
+        for side_, lab in (("web", f"{tag} (web export; {r['web_label']})"), ("v1", f"{r['v1']} (/v1 export; {r['v1_label']})")):
+            L.append(f"{lab[:58]:58} {r['n']:>5} " + " ".join(f"{fmt(r[k][side_], nd):>{w}}" for (k, _, nd), w in zip(MEAS, (7, 8, 7, 8, 7))))
+
+        def d(k):
+            x = r[k]
+            return "-" if x["pct"] is None else f"{x['pct']:+.1f}% ({x['lower']} of {x['n']} clips lower)"
+        L.append(f"  web against /v1: worst tenth {d('shimmer_p90')}, spike height {d('spike_height')}, median {d('shimmer')}, between spikes {d('between')}, detail {d('detail')}")
+        L.append(f"  what differs: {r['what']}" + (f"; clips missing: {', '.join(r['missing'])}" if r["missing"] else ""))
+    return L
 
 
 def paths_check(res):
@@ -387,7 +481,7 @@ def rows_line(j, file):
     f = j["files"][file]
     c = f["chili"]
     first = "" if f["complete"] else "FIRST LOOK (not all clips yet) "
-    s = f"{first}{f['label']}, mean worst tenth / spike height (clips): Chili {fmt(c['shimmer_p90'])}/{fmt(c['spike_height'])} ({c['n']})"
+    s = f"{first}{f['label']} [{EXPORT}; Chili's clips keep Chili's own encode], mean worst tenth / spike height (clips): Chili {fmt(c['shimmer_p90'])}/{fmt(c['spike_height'])} ({c['n']})"
     for arm, a in f["arms"].items():
         if a["n"]:
             v = a.get("vs_base")
@@ -431,13 +525,16 @@ def vs_text(v, key):
 
 def table_text(file, f):
     c = f["chili"]
-    L = [f"== {f['label']} =="]
+    L = [f"== {f['label']} == {EXPORT}"]
+    L.append("(every arm and the chat agent's 8-forward and full H3 rows carry this export; Chili's clips keep Chili's own encode: x264 faster, zerolatency, crf 17)")
     N = f["floor"]
     L.append("noise floor N (|seed 42 - seed 43|, mean over the two cases): base arm worst tenth " + fmt(N["sol"]["shimmer_p90"]) + ", spike height " + fmt(N["sol"]["spike_height"])
              + "; dense base arm worst tenth " + fmt(N["dense"]["shimmer_p90"]) + ", spike height " + fmt(N["dense"]["spike_height"]))
     head = f"{'arm':54} {'clips':>5} {'median':>7} {'worst10':>8} {'spike':>7} {'between':>8} {'detail':>7} {'clip s':>7} {'to 3.7':>7}"
     L.append(head)
-    L.append(f"{'Chili (reference, its own export encode)':54} {c['n']:>5} {fmt(c['shimmer']):>7} {fmt(c['shimmer_p90']):>8} {fmt(c['spike_height']):>7} {fmt(c['between']):>8} {fmt(c['detail'], 2):>7} {'20.4*':>7} {'':>7}")
+    cj = f.get("chili_jobs") or {}
+    pipe = cj.get("pipe_s_median")
+    L.append(f"{'Chili (reference, its own export encode)':54} {c['n']:>5} {fmt(c['shimmer']):>7} {fmt(c['shimmer_p90']):>8} {fmt(c['spike_height']):>7} {fmt(c['between']):>8} {fmt(c['detail'], 2):>7} {(fmt(pipe, 1) if pipe else '20.4') + '*':>7} {'':>7}")
     for tag, r in f["refs"].items():
         L.append(f"{REFS[tag][:54]:54} {r['n']:>5} {fmt(r['shimmer']):>7} {fmt(r['shimmer_p90']):>8} {fmt(r['spike_height']):>7} {fmt(r['between']):>8} {fmt(r['detail'], 2):>7}")
     for arm, a in f["arms"].items():
@@ -445,7 +542,13 @@ def table_text(file, f):
         mark = " [base]" if arm == BASE else " [dense base]" if arm == DENSE_BASE else ""
         L.append(f"{(a['label'] + mark)[:54]:54} {a['n']:>5} {fmt(a['shimmer']):>7} {fmt(a['shimmer_p90']):>8} {fmt(a['spike_height']):>7} {fmt(a['between']):>8} {fmt(a['detail'], 2):>7} "
                  f"{fmt(t.get('clip_s'), 1):>7} {('+' + fmt(t.get('gap_to_target_s'), 1)) if t else '-':>7}")
-    L.append("(* Chili's pipe_s for 10 s 1344x768, from SINGLE.txt; clip s = request to frames plus export, median over the arm's clips)")
+    if cj.get("records"):
+        r0 = next(iter(cj["records"].values()))
+        L.append(f"(* Chili's pipe_s, median of its own job records of these clips ({len(cj['records'])} of 4 on disk in chat-run/ref/chili-jobs"
+                 + (f"; no record for {', '.join(cj['missing'])}" if cj["missing"] else "") + f"): chili_nfe {r0['chili_nfe']}, steps {r0['steps']}, "
+                 f"resolution {r0['resolution']}, one pass; clip s = request to frames plus export, median over the arm's clips)")
+    else:
+        L.append("(* Chili's pipe_s for 10 s 1344x768, from SINGLE.txt; clip s = request to frames plus export, median over the arm's clips)")
     L.append("")
     L.append("Each arm against the base arm (Euler, served math, Sol) and against the dense base arm (Euler, served math, dense):")
     for arm, a in f["arms"].items():
@@ -475,7 +578,7 @@ def table_text(file, f):
         cell = f" [spec cell {file}-{a['spec_cell']}]" if a["spec_cell"] else ""
         L.append(f"- {a['label']}{cell}: " + "; ".join(bits + extra))
     L.append("")
-    L.append(f"Cross-check, the chat agent's {CHAT_8E[file]}-slo clips beside our Euler served clips (worst tenth; spike height), clip by clip:")
+    L.append(f"Cross-check, the chat agent's {CHAT_8E[file]}-slo clips (through /v1: the same export as ours) beside our Euler served clips (worst tenth; spike height), clip by clip:")
     for r in f["cross_check"]:
         p, s = r["shimmer_p90"], r["spike_height"]
 
@@ -497,12 +600,15 @@ def page():
     j["paths"] = paths_check(res)
     (DEST / "judge.json").write_text(json.dumps(j, indent=1) + "\n")
     complete = all(f["complete"] for f in j["files"].values())
-    line1 = "switch that brings 8 forwards closest to Chili on the worst tenth: " + "; ".join(line1_text(k, f) for k, f in j["files"].items())
+    line1 = ("switch that brings 8 forwards closest to Chili on the worst tenth: " + "; ".join(line1_text(k, f) for k, f in j["files"].items())
+             + f" | {EXPORT} (all arms at this one export; Chili's clips keep Chili's own encode)")
     if not complete:
         line1 = "FIRST LOOK, not all clips measured yet. " + line1
     text = [line1, "", f"t1048 slow-camera switch table, made {now()} 2026-11-30 by the rule in RULES.txt (written before any clip; sha256 in NOTES).",
             "10 s text clips with sound, 1344x768, 8 forwards, shift 12/3, cases 4 and 1 on the slow-camera wording s4, seeds 42 and 43 (4 clips an arm),",
-            "blx04, tt-metal origin/ltx-rt 044720054576, the pipeline's own export. Every number is a mean over the row's clips; per clip: shimmer.jsonl.", ""]
+            "blx04, tt-metal origin/ltx-rt 044720054576, the pipeline's own export. Every number is a mean over the row's clips; per clip: shimmer.jsonl.",
+            EXPORT + ": the tree's default export (no LTX_EXPORT switch set in the jobs, no filter), which is what serving's /v1 path writes.",
+            "Serving's web app writes another export (veryfast crf 17 with a luma unsharp 1.0 on Turbo and Mystic): no arm here carries it; see the last section.", ""]
     concl = DEST / "conclusion.txt"
     if concl.exists():
         text += concl.read_text().rstrip().splitlines() + [""]
@@ -515,9 +621,16 @@ def page():
     for k, s in p["setups"].items():
         text.append(f"- load {k}: Sol request {s['requested_sol']} (preset {s['sol_preset']}), low-res default cells {s['lowres_default_requests'] or 'none'} (none at 8 forwards), "
                     f"step cache switch {s['step_cache_env'] or 'unset (off)'}, shift {s['video_shift']}/{s['audio_shift']}, math switches {s['math_switches'] or 'none'}")
+    e = j["export_check"]
+    text.append(f"- export read from each file's own x264 settings line: ours, {e['ours']['clips']} clips measured: {' | '.join(e['ours']['settings']) or '-'}: "
+                + ("none measured yet" if not e["ours"]["clips"] else "all ultrafast crf 20" if not e["ours"]["not_v1"] else "NOT ultrafast crf 20: " + ", ".join(e["ours"]["not_v1"][:6])))
+    for tag in [*REFS, *WEB]:
+        if e[tag]["clips"]:
+            text.append(f"  {tag} ({e[tag]['clips']} clips): {' | '.join(e[tag]['settings'])}" + (" (= ultrafast crf 20)" if e[tag]["v1"] else " (another export than ours)"))
     text.append("")
     for file, f in j["files"].items():
         text += table_text(file, f) + [""]
+    text += web_text(j) + [""]
     (DEST / "SWITCH.txt").write_text("\n".join(text) + "\n")
 
     esc = html.escape
@@ -528,14 +641,17 @@ def page():
          f"<h1>Slow-camera switch table: 8 forwards against Chili</h1><p><b>{esc(line1)}</b></p>",
          f"<p>Made {now()} 2026-11-30. 10 s text clips, 1344x768, 8 forwards, cases 4 and 1 on the slow-camera wording, seeds 42 and 43. "
          "Rule: <a href='RULES.txt'>RULES.txt</a> (written before any clip). Text table: <a href='SWITCH.txt'>SWITCH.txt</a>; per clip: <a href='shimmer.jsonl'>shimmer.jsonl</a>; "
-         "times: <a href='times.json'>times.json</a>. Chili's clips carry another export encode than ours (stated, not corrected).</p>"]
+         f"times: <a href='times.json'>times.json</a>. <b>{esc(EXPORT)}</b> for every arm and for the chat agent's 8-forward and full H3 clips; "
+         "Chili's clips keep Chili's own encode (x264 faster, zerolatency, crf 17; stated, not corrected). The web app's export is compared in the last section only.</p>"]
     if concl.exists():
         h.append("<pre>" + esc(concl.read_text().rstrip()) + "</pre>")
     for file, f in j["files"].items():
-        h.append(f"<h2>{esc(f['label'])}</h2><table><tr><th>arm</th><th>clips</th>" + "".join(f"<th>{t}</th>" for _, t, _ in MEAS)
+        h.append(f"<h2>{esc(f['label'])}</h2><table><caption>{esc(EXPORT)}</caption><tr><th>arm ({esc(EXPORT)})</th><th>clips</th>" + "".join(f"<th>{t}</th>" for _, t, _ in MEAS)
                  + "<th>clip s</th><th>to 3.7 s</th><th>worst tenth against base</th><th>spike height against base</th><th>worst tenth against dense base</th><th>spike height against dense base</th><th>background</th></tr>")
         c = f["chili"]
-        h.append(f"<tr class='ref'><td>Chili (reference)</td><td>{c['n']}</td>" + "".join(f"<td>{fmt(c[k], nd)}</td>" for k, _, nd in MEAS) + "<td>20.4</td>" + "<td></td>" * 6 + "</tr>")
+        pipe = (f.get("chili_jobs") or {}).get("pipe_s_median")
+        h.append(f"<tr class='ref'><td>Chili (reference, its own export encode)</td><td>{c['n']}</td>" + "".join(f"<td>{fmt(c[k], nd)}</td>" for k, _, nd in MEAS)
+                 + f"<td>{fmt(pipe, 1) if pipe else '20.4'}</td>" + "<td></td>" * 6 + "</tr>")
         for tag, r in f["refs"].items():
             h.append(f"<tr class='ref'><td>{esc(REFS[tag])}</td><td>{r['n']}</td>" + "".join(f"<td>{fmt(r[k], nd)}</td>" for k, _, nd in MEAS) + "<td></td>" * 7 + "</tr>")
         for arm, a in f["arms"].items():
@@ -567,6 +683,17 @@ def page():
                 if (DEST / "refs" / nm).exists():
                     h.append(cell(f"refs/{nm}", REFS[tag], f"{tag}-c{case}-s{seed}"))
             h.append("</div>")
+    h.append("<h2>Web export against /v1 export (scoring only; not part of the switch verdict)</h2><pre>" + esc("\n".join(web_text(j)[1:])) + "</pre>")
+    for tag, r in j["web_export"].items():
+        for case, seed in CLIPS:
+            a, b = f"{tag}-slo-ex{case}-t2v-10s_{seed}.mp4", f"{r['v1']}-slo-ex{case}-t2v-10s_{seed}.mp4"
+            if (DEST / "refs" / a).exists() and (DEST / "refs" / b).exists():
+                h.append(f"<h3>{esc(tag)} against {esc(r['v1'])}: case {case}, seed {seed}</h3><div class='grid'>")
+                for nm, lab, key in ((a, f"web export ({r['web_label']})", f"{tag}-c{case}-s{seed}"), (b, f"/v1 export ({r['v1_label']})", f"{r['v1']}-c{case}-s{seed}")):
+                    x = have.get(key)
+                    nums = f"worst tenth {fmt(x['shimmer_p90'])}, spike height {fmt(x['spike_height'])}, median {fmt(x['shimmer'])}" if x else "not measured"
+                    h.append(f"<div><video controls loop muted preload='none' width='100%' src='refs/{nm}'></video><br><b>{esc(lab)}</b><br>{nums}</div>")
+                h.append("</div>")
     (DEST / "index.html").write_text("\n".join(h) + "\n")
     print(line1, flush=True)
     return j
