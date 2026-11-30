@@ -40,6 +40,21 @@ MIN_AGREEMENT = 0.9
 MIN_ACCEPT = {32: 3.5, 64: 3.0, 128: 2.5, 256: 1.7}
 RESULT_ENV = "DFLASH_BATCHED_RESULT"  # a JSON file to write the run's result to (tests/test_dflash_galaxy_dp.py)
 ROWS_ENV = "DFLASH_ROWS_PER_PASS"  # rows per draft / verify pass (BatchedDFlashRunner rows_per_pass; the block follows)
+BARRIER_ENV = "DFLASH_BATCHED_BARRIER"  # "<n>:<dir>": wait for n processes in dir before the timed rounds (galaxy dp)
+BARRIER_TIMEOUT = 1800  # seconds
+
+
+def barrier(spec, timeout=BARRIER_TIMEOUT):
+    """Wait for the n processes of spec "<n>:<dir>" to arrive: each creates its own file in dir, then waits until n
+    files exist (raises TimeoutError after timeout seconds)."""
+    n, d = spec.split(":", 1)
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, f"ready.{os.getpid()}"), "w").close()
+    end = time.monotonic() + timeout
+    while sum(f.startswith("ready.") for f in os.listdir(d)) < int(n):
+        if time.monotonic() > end:
+            raise TimeoutError(f"barrier {spec}: not all {n} processes ready after {timeout} s")
+        time.sleep(0.05)
 
 
 def book_prompts(tokenizer, n, isl):
@@ -131,9 +146,12 @@ def test_dflash_batched(mesh_device, device_params, users):
     runner._set_inputs(lens, firsts)
     runner.capture_traces()
     try:
-        t = time.perf_counter()
+        if os.getenv(BARRIER_ENV):  # (the data-parallel replicas time their rounds together)
+            barrier(os.environ[BARRIER_ENV])
+        t_start, t = time.time(), time.perf_counter()
         toks, accept, times = runner.generate([[0] * ISL] * U, NEW_TOKENS, firsts)
         wall = time.perf_counter() - t
+        t_end = time.time()
     finally:
         runner.release_traces()
     rounds = len(times)
@@ -175,9 +193,14 @@ def test_dflash_batched(mesh_device, device_params, users):
                     "tokens_per_round": mean_accept,
                     "tok_s_user": mean_accept * 1000 / round_ms,
                     "agreement": agree,
+                    "t_start": t_start,  # (wall-clock time.time(): the timed rounds' window)
+                    "t_end": t_end,
                     "tokens_sha256": hashlib.sha256(json.dumps(toks).encode()).hexdigest(),
                 },
                 f,
             )
     assert min(agree) >= MIN_AGREEMENT, f"teacher-forced agreement {agree} < {MIN_AGREEMENT}"
-    assert mean_accept >= MIN_ACCEPT[U], f"mean accepted tokens per round {mean_accept:.2f} < {MIN_ACCEPT[U]}"
+    if rows_per_pass is None:  # (the gates are for the default blocks; another pass size picks another block)
+        assert mean_accept >= MIN_ACCEPT[U], f"mean accepted tokens per round {mean_accept:.2f} < {MIN_ACCEPT[U]}"
+    else:
+        logger.info(f"{ROWS_ENV}={rows_per_pass} ({runner.block}-row blocks): no acceptance gate")

@@ -27,6 +27,8 @@ from models.demos.gpt_oss.demo import galaxy_dp
 
 BATCHED_TEST = Path(__file__).parent / "test_dflash_batched.py"
 RESULT_ENV = "DFLASH_BATCHED_RESULT"  # (test_dflash_batched.RESULT_ENV, not imported: the parent opens no device)
+BARRIER_ENV = "DFLASH_BATCHED_BARRIER"  # (test_dflash_batched.BARRIER_ENV)
+MIN_OVERLAP = 0.9  # the replicas' common timed interval / their longest timed window (else a warning)
 
 
 def galaxy_rings():
@@ -47,22 +49,44 @@ def galaxy_rings():
 
 
 def run_replicas(rings, cpus, users, out_dir):
-    """Run test_dflash_batched (users_<users>) on each ring at once; returns [(returncode, result or None, log)]."""
+    """Run test_dflash_batched (users_<users>) on each ring at once, their timed rounds started together (a barrier);
+    returns [(returncode, result or None, log)]. On any failure the replicas still running are terminated (then
+    killed), so that none keeps its ring's chips."""
     procs = []
-    for i, (ring, share) in enumerate(zip(rings, cpus)):
-        env = galaxy_dp.replica_env(ring, share)
-        env[RESULT_ENV] = str(out_dir / f"replica{i}.json")
-        log = out_dir / f"replica{i}.log"
-        cmd = [sys.executable, "-m", "pytest", str(BATCHED_TEST), "-k", f"users_{users}", "-s", "-p", "no:cacheprovider"]
-        with open(log, "w") as f:
-            procs.append((subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT,
-                                           preexec_fn=galaxy_dp.pin(share)), log))  # fmt: skip
-    out = []
-    for i, (p, log) in enumerate(procs):
-        rc = p.wait()
-        path = out_dir / f"replica{i}.json"
-        out.append((rc, json.loads(path.read_text()) if path.exists() else None, log))
-    return out
+    try:
+        for i, (ring, share) in enumerate(zip(rings, cpus)):
+            env = galaxy_dp.replica_env(ring, share)
+            env[RESULT_ENV] = str(out_dir / f"replica{i}.json")
+            env[BARRIER_ENV] = f"{len(rings)}:{out_dir / 'barrier'}"
+            log = out_dir / f"replica{i}.log"
+            cmd = [sys.executable, "-m", "pytest", str(BATCHED_TEST), "-k", f"users_{users}", "-s",
+                   "-p", "no:cacheprovider"]  # fmt: skip
+            with open(log, "w") as f:
+                procs.append((subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT,
+                                               preexec_fn=galaxy_dp.pin(share)), log))  # fmt: skip
+        out = []
+        for i, (p, log) in enumerate(procs):
+            rc = p.wait()
+            path = out_dir / f"replica{i}.json"
+            out.append((rc, json.loads(path.read_text()) if path.exists() else None, log))
+        return out
+    finally:
+        live = [p for p, _ in procs if p.poll() is None]
+        for p in live:
+            p.terminate()
+        for p in live:
+            try:
+                p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+
+
+def common_interval(windows):
+    """The timed windows [(start, end)]: (their common interval, the longest window, their span: first start to last
+    end), in seconds (the common interval <= 0: they do not all overlap)."""
+    common = min(e for _, e in windows) - max(s for s, _ in windows)
+    return common, max(e - s for s, e in windows), max(e for _, e in windows) - min(s for s, _ in windows)
 
 
 @pytest.mark.timeout(7200)
@@ -92,10 +116,16 @@ def test_dflash_galaxy_dp(users, tmp_path):
         )
     res = [r for _, r, _ in results]
     total_users = sum(r["users"] for r in res)
-    total = sum(r["users"] * r["tok_s_user"] for r in res)
+    # the aggregate rate over the span of the timed windows (each replica's tokens / the first start to the last end):
+    # the summed rate only if the windows coincide
+    common, longest, span = common_interval([(r["t_start"], r["t_end"]) for r in res])
+    total = sum(r["users"] * r["tok_s_user"] * (r["t_end"] - r["t_start"]) for r in res) / span
     logger.info(
         f"data-parallel DFlash: {n} replicas x {users} users = {total_users} users, "
-        f"{total / total_users:.1f} tok/s/user, {total:.0f} tok/s in all ({wall:.0f} s wall)"
+        f"{total / total_users:.1f} tok/s/user, {total:.0f} tok/s in all (timed windows: {common:.1f} s in common, "
+        f"{longest:.1f} s longest, {span:.1f} s span; {wall:.0f} s wall)"
     )
+    if common < MIN_OVERLAP * longest:
+        logger.warning(f"the replicas' timed windows overlap for {common:.1f} s of {longest:.1f} s: not all concurrent")
     hashes = {r["tokens_sha256"] for r in res}
     assert len(hashes) == 1, f"the replicas decoded different tokens: {[r['tokens_sha256'][:12] for r in res]}"
