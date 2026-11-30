@@ -70,16 +70,28 @@ def _read_kernel_source(kernel_desc: "ttnn.KernelDescriptor") -> Tuple[str, Opti
 
     home = _tt_metal_home()
     source = kernel_desc.kernel_source
-    full_path = source if os.path.isabs(source) else os.path.join(home, source)
-    try:
-        resolved = _require_within_tt_metal_home(full_path)
-    except ValueError as exc:
-        raise FileNotFoundError(f"Kernel source '{source}' must stay inside TT_METAL_HOME ({home}).") from exc
-    if os.path.isfile(resolved):
-        with open(resolved, "r") as f:
-            return f.read(), os.path.dirname(resolved)
+    # Absolute paths are used as given. Relative paths are tried under TT_METAL_HOME first, then
+    # against the working directory, which is where a descriptor such as kernels/reader.cpp lives
+    # when the process is already inside a subdirectory of the repo. Either candidate must resolve
+    # inside TT_METAL_HOME before it is opened.
+    if os.path.isabs(source):
+        candidates = [source]
+    else:
+        candidates = [os.path.join(home, source), source]
+    checked = []
+    for full_path in candidates:
+        try:
+            resolved = _require_within_tt_metal_home(full_path)
+        except ValueError:
+            checked.append(full_path)
+            continue
+        checked.append(resolved)
+        if os.path.isfile(resolved):
+            with open(resolved, "r") as f:
+                return f.read(), os.path.dirname(resolved)
     raise FileNotFoundError(
-        f"Kernel source file not found: '{source}'. " f"Looked for {resolved} inside TT_METAL_HOME ({home})."
+        f"Kernel source file not found: '{source}'. "
+        f"Looked for {checked}. Each candidate must stay inside TT_METAL_HOME ({home})."
     )
 
 
