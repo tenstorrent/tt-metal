@@ -101,7 +101,10 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
     const TensorParamName INPUT{"input"};
     const TensorParamName GRID{"grid"};
     const TensorParamName OUTPUT{"output"};
-    const DFBSpecName GRID_DFB{"grid"};
+    // Interleaved grid: the landing area for one grid stick read over the NoC. A scratchpad, not a DFB: only
+    // reader 0 writes and reads it, and a data-movement kernel cannot bind a DFB both ways on Quasar. A
+    // sharded grid has no landing area: the readers read their local shard in place (LocalTensorAccessor).
+    const ScratchpadSpecName GRID_SCRATCH{"grid_stick"};
     const DFBSpecName IN_0{"in_0"};          // reader 0 -> compute: the 4 corner sticks of a grid point
     const DFBSpecName IN_1{"in_1"};          // reader 1 -> compute (sharded split reader only)
     const DFBSpecName SCALAR_0{"scalar_0"};  // reader 0 -> compute: the bilinear weights of a grid point
@@ -126,15 +129,14 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
 
     // Sharded grid rows are stored at the buffer's aligned page size, so stride by the aligned stick size too.
     const uint32_t grid_stick_size = get_aligned_stick_size(grid_shape, grid_tensor);
-    const uint32_t grid_dfb_num_pages = is_sharded ? grid_nsticks_per_core : 1;
+    std::vector<ScratchpadSpec> scratchpads;
+    if (!is_sharded) {
+        scratchpads.push_back(ScratchpadSpec{
+            .unique_id = GRID_SCRATCH,
+            .size_per_node = grid_stick_size,
+        });
+    }
     std::vector<DataflowBufferSpec> dfbs;
-    dfbs.push_back(DataflowBufferSpec{
-        .unique_id = GRID_DFB,
-        .entry_size = grid_stick_size,
-        .num_entries = grid_dfb_num_pages,
-        .data_format_metadata = grid_dfb_data_format,
-        .borrowed_from = is_sharded ? std::optional<TensorParamName>{GRID} : std::nullopt,
-    });
 
     // Resolve compute kernel config early: under fp32_dest_acc_en + half-sync, DEST holds only 4
     // fp32 tiles, so each chunk must shrink to <= 4 tiles. When the user explicitly enables
@@ -258,15 +260,10 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
 
     std::vector<KernelSpec> kernels;
 
-    // Reader 0. The grid DFB is reader 0's alone (a self-loop) unless a second reader also reads the
-    // sharded grid in place, in which case the two readers split it as producer / consumer.
+    // Reader 0. Both readers bind the grid tensor: the interleaved reader reads grid sticks over the NoC
+    // into its grid_stick scratchpad, the sharded readers read their local grid shard in place.
     {
         Group<DFBBinding> reader0_dfb_bindings = {
-            DFBBinding{
-                .dfb_spec_name = GRID_DFB,
-                .accessor_name = "grid",
-                .endpoint_type = DFBEndpointType::PRODUCER,
-            },
             DFBBinding{
                 .dfb_spec_name = IN_0,
                 .accessor_name = "in",
@@ -278,25 +275,21 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
                 .endpoint_type = DFBEndpointType::PRODUCER,
             },
         };
-        if (!has_second_reader) {
-            reader0_dfb_bindings.push_back(DFBBinding{
-                .dfb_spec_name = GRID_DFB,
-                .accessor_name = "grid",
-                .endpoint_type = DFBEndpointType::CONSUMER,
-            });
+        Group<KernelSpec::ScratchpadBinding> reader0_scratchpad_bindings;
+        if (!is_sharded) {
+            reader0_scratchpad_bindings.push_back(
+                {.scratchpad_spec_name = GRID_SCRATCH, .accessor_name = "grid_stick"});
         }
         Group<TensorBinding> reader0_tensor_bindings = {
             TensorBinding{
                 .tensor_parameter_name = INPUT,
                 .accessor_name = "input",
             },
-        };
-        if (!is_sharded) {
-            reader0_tensor_bindings.push_back(TensorBinding{
+            TensorBinding{
                 .tensor_parameter_name = GRID,
                 .accessor_name = "grid",
-            });
-        }
+            },
+        };
         auto reader0_compile_time_args = reader_compile_time_args;
         if (is_sharded) {
             reader0_compile_time_args["reader_id"] = 0U;
@@ -305,6 +298,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
             .unique_id = READER_0,
             .source = reader_kernel_path,
             .dfb_bindings = std::move(reader0_dfb_bindings),
+            .scratchpad_bindings = std::move(reader0_scratchpad_bindings),
             .tensor_bindings = std::move(reader0_tensor_bindings),
             .compile_time_args = std::move(reader0_compile_time_args),
             .runtime_arg_schema =
@@ -334,11 +328,6 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
             .dfb_bindings =
                 {
                     DFBBinding{
-                        .dfb_spec_name = GRID_DFB,
-                        .accessor_name = "grid",
-                        .endpoint_type = DFBEndpointType::CONSUMER,
-                    },
-                    DFBBinding{
                         .dfb_spec_name = IN_1,
                         .accessor_name = "in",
                         .endpoint_type = DFBEndpointType::PRODUCER,
@@ -354,6 +343,10 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
                     TensorBinding{
                         .tensor_parameter_name = INPUT,
                         .accessor_name = "input",
+                    },
+                    TensorBinding{
+                        .tensor_parameter_name = GRID,
+                        .accessor_name = "grid",
                     },
                 },
             .compile_time_args = std::move(reader1_compile_time_args),
@@ -604,6 +597,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
         .name = "grid_sample_bilinear",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dfbs),
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters =
             {
                 TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},

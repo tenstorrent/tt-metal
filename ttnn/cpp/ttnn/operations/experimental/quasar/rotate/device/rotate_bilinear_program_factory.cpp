@@ -151,7 +151,9 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
     // ---- Resource names ----
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
-    const DFBSpecName FILL{"fill"};      // the fill stick copied in for out-of-range corners
+    // The fill stick copied in for out-of-range corners. A scratchpad, not a DFB: only the reader writes and
+    // reads it, and a data-movement kernel cannot bind a DFB both ways on Quasar.
+    const ScratchpadSpecName FILL{"fill"};
     const DFBSpecName IN_DFB{"in"};      // reader -> compute: the 4 corner sticks of an output point
     const DFBSpecName SCALAR{"scalar"};  // reader -> compute: the bilinear weights of an output point
     const DFBSpecName OUT_DFB{"out"};
@@ -168,14 +170,13 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
         last_output_tile_is_partial && input_channels <= tt::constants::FACE_WIDTH;
     const uint32_t output_face_r_dim = 1, output_num_faces = single_partial_output_fits_in_face ? 1U : 2U;
 
-    std::vector<DataflowBufferSpec> dfbs;
-    const uint32_t fill_dfb_page_size = input_stick_nbytes;
-    dfbs.push_back(DataflowBufferSpec{
+    std::vector<ScratchpadSpec> scratchpads;
+    scratchpads.push_back(ScratchpadSpec{
         .unique_id = FILL,
-        .entry_size = fill_dfb_page_size,
-        .num_entries = 1,
-        .data_format_metadata = input_dfb_data_format,
+        .size_per_node = tt::round_up(input_stick_nbytes, static_cast<uint32_t>(sizeof(uint32_t))),
     });
+
+    std::vector<DataflowBufferSpec> dfbs;
 
     const uint32_t in_ntiles_c =
         static_cast<uint32_t>(std::ceil(static_cast<float>(input_channels) / tt::constants::TILE_WIDTH));
@@ -213,8 +214,6 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
         .borrowed_from = any_sharded ? std::optional<TensorParamName>{OUTPUT} : std::nullopt,
     });
 
-    const bool fill_is_zero = (fill_value_bits == 0);
-
     auto* input_buffer = input_tensor.buffer();
     TT_FATAL(input_buffer != nullptr, "Input tensor must be allocated on device for rotate operation");
 
@@ -235,18 +234,8 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
                     .accessor_name = "scalar",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
-                // The reader is the only kernel that uses the fill stick (no FIFO ops): it binds it both ways.
-                DFBBinding{
-                    .dfb_spec_name = FILL,
-                    .accessor_name = "fill",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = FILL,
-                    .accessor_name = "fill",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
             },
+        .scratchpad_bindings = {{.scratchpad_spec_name = FILL, .accessor_name = "fill"}},
         .tensor_bindings =
             {
                 TensorBinding{
@@ -261,7 +250,6 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
                 {"input_height", input_height},
                 {"input_width", input_width},
                 {"input_channels", input_channels},
-                {"fill_is_zero", static_cast<uint32_t>(fill_is_zero)},
                 {"element_size", element_size},
             },
         .runtime_arg_schema =
@@ -487,6 +475,7 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
         .name = "rotate_bilinear",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dfbs),
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters =
             {
                 TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},
