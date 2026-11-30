@@ -906,6 +906,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         geometry.num_workers);
     const uint32_t worker_columns = geometry.worker_columns,
                    has_shared_expert = shared_expert_buffer != nullptr ? 1u : 0u;
+    // (no shared expert: the workers paced by the ports, kNoSharedExpertPaceRowTiles; PACE_SEM, semaphore 1 on the
+    // workers)
+    const uint32_t pace_row_tiles = has_shared_expert != 0 ? 0u : kNoSharedExpertPaceRowTiles;
     // row blocks: every kernel loop over them itself (block b's rows of y_own / the shared expert / the output: b x
     // stride further)
     const uint32_t row_blocks = std::max<uint32_t>(1, attributes.row_blocks);
@@ -1043,7 +1046,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
              {names::kHasSharedExpert, has_shared_expert},
              {names::kRowBlocks, row_blocks},
              {names::kRowsBlockStrideBytes, rows_block_stride_bytes},
-             {names::kSharedExpertBlockStrideBytes, shared_expert_block_stride_bytes}});
+             {names::kSharedExpertBlockStrideBytes, shared_expert_block_stride_bytes},
+             {names::kPaceRowTiles, pace_row_tiles}});
         auto worker_compute = kernel(
             "all_to_all/worker_tilize_add_compute.cpp",
             workers,
@@ -1083,6 +1087,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             data_movement(DataMovementProcessor::RISCV_1, NOC::NOC_0));
         append_accessor(port_reader, staging_buffer);
         set_named_args(port_reader, port_named_args);
+        set_named_args(port_reader, {{names::kPaceRowTiles, pace_row_tiles}});
         auto port_sender = kernel(
             "all_to_all/port_fabric_sender.cpp", port_cores, data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_1));
         append_accessor(port_sender, output_buffer);
@@ -1237,6 +1242,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             if (skip_padding) {
                 padding_args(reader_args, mesh_row, position);
             }
+            if (pace_row_tiles > 0) {
+                reader_args.push_back(static_cast<uint32_t>(carrying_port_xys.size()));
+            }
             worker_reader.emplace_runtime_args(core, reader_args);
             worker_compute.runtime_args.emplace_back(core, std::vector<uint32_t>{geometry.owned_row_tiles});
             KernelDescriptor::RTArgList writer_args;
@@ -1262,6 +1270,10 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         // (the workers' zero gate, ZERO_GATE_SEM)
         program_descriptor.semaphores.push_back(
             tt::tt_metal::SemaphoreDescriptor{.id = 0, .core_ranges = workers, .initial_value = 0});
+        if (pace_row_tiles > 0) {  // (the workers' pace, PACE_SEM)
+            program_descriptor.semaphores.push_back(
+                tt::tt_metal::SemaphoreDescriptor{.id = 1, .core_ranges = workers, .initial_value = 0});
+        }
         workload.programs.push_back(
             {ttnn::MeshCoordinateRange(mesh_coordinate, mesh_coordinate), std::move(program_descriptor)});
     }

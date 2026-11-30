@@ -30,6 +30,10 @@ One device operation (`ttnn::prim::moe_block_tail`), two program factories; one 
 - port cores (one per direction and fabric link, next to the link's Ethernet core): `port_staging_reader` reads the
   staging buffer once the workers wrote a row tile, `port_fabric_sender` sends it over the fabric (2D multi-hop) into
   the destination chip's output, with an arrival count the destination waits for.
+- without a shared expert the workers are paced by the ports: a worker reads a row tile only once every carrying port
+  has started the one `kNoSharedExpertPaceRowTiles` (2) row tiles earlier. Unpaced they ran at twice the with-shared
+  rate, their DRAM traffic bunched into the call's first ~50 us, and the fabric-bound port phase came out ~20 us longer
+  (M3 c5120 on a LoudBox, chips aligned: 157 vs 135 us); with a shared expert its own reads pace them.
 
 **Latent engine** (`TailEngineFactory`, `device/kernels/latent_engine/`):
 - engine cores (every grid column but the last, in pairs - one core per K half of the latent): the latent rows are

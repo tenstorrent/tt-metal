@@ -13,6 +13,8 @@
 //    runs from the staging buffer (DRAM) over NoC 0
 //  - pushes whole groups (pages_per_run x runs_per_group pages, a partial last group padded) into the staging CB for
 //    port_fabric_sender, so a group's pages stay contiguous block after block
+//  - pace_row_tiles > 0 (no shared expert): +1 on every worker's PACE_SEM as it starts a live row tile's reads (the
+//    workers read no further than pace_row_tiles live row tiles ahead of the slowest carrying port)
 // Note: NoC 0 because worker_output_writer writes the staging buffer on NoC 0: reading a DRAM page through the other
 //       NoC endpoint can return stale data after the write's ack (BH DRAM cross-port stale read)
 
@@ -24,6 +26,7 @@ void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
     constexpr auto staging_args = TensorAccessorArgs<0>();
     constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
+    constexpr uint32_t pace_row_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kPaceRowTiles);
     size_t arg_index = 0;
     const uint32_t staging_address = moe_block_args::arg(arg_index++), num_workers = moe_block_args::arg(arg_index++);
     const uint32_t z_ready_address = get_write_ptr(CB_Z_READY), owned_row_tiles = moe_block_args::arg(arg_index++);
@@ -62,6 +65,12 @@ void kernel_main() {
             }
             noc_semaphore_wait_min(
                 z_ready + words_per_row_tile * row_tile, num_workers);  // (every worker wrote this row tile)
+            if constexpr (pace_row_tiles > 0) {  // (the workers may read on: I am at this row tile)
+                for (uint32_t worker = 0; worker < num_workers; ++worker) {
+                    const uint32_t worker_xy = moe_block_args::arg(workers + worker);
+                    noc_semaphore_inc(get_noc_addr(worker_xy & 0xFFFF, worker_xy >> 16, get_semaphore(PACE_SEM)), 1);
+                }
+            }
             for (uint32_t destination_index = 0; destination_index < num_destinations; ++destination_index) {
                 const uint32_t entry = moe_block_args::arg(destinations + destination_index), position = entry & 0xFF,
                                part = (entry >> 8) & 3;

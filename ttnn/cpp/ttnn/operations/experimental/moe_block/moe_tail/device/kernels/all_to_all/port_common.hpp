@@ -28,8 +28,8 @@ constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args
 constexpr uint32_t page_bytes = get_named_compile_time_arg_val(moe_tail_named_args::kPageBytes);
 static_assert(page_bytes == moe_block_tiles::kBf16TileBytes, "the all-to-all moves bfloat16 tiles");
 // (all_to_all_cb::CB_Z_READY: the workers' z-ready words, the same address on workers and ports; the workers' zero-gate
-// semaphore id)
-constexpr uint32_t CB_Z_READY = 5, ZERO_GATE_SEM = 0;
+// and pace semaphore ids)
+constexpr uint32_t CB_Z_READY = 5, ZERO_GATE_SEM = 0, PACE_SEM = 1;
 
 // a port's runs of a destination block's row tile: link `link` of num_links takes the bank offsets
 // bank_offset = link, link + num_links, .. (< min(num_dram_banks, block_tiles)); part 1 / 2 the first / second half of

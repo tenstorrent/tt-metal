@@ -80,6 +80,9 @@ uint32_t ring_pages(uint32_t pages, const std::vector<uint32_t>& pushes);
 // ---- all-to-all ----
 inline constexpr uint32_t kArrivalIncrementEvery = 8;  // a fused arrival increment every 8 runs of a destination
 inline constexpr uint32_t kMaxPortDestinations = 8;    // port_fabric_sender's per-destination run counters
+// Without a shared expert: the workers read at most this many live row tiles ahead of the slowest carrying port
+// (worker_input_reader's pacing; with one, the shared expert's reads pace them)
+inline constexpr uint32_t kNoSharedExpertPaceRowTiles = 2;
 
 // Who sends what to whom. Ports are (position, direction, link).
 class TailSchedule {
