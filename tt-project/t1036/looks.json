@@ -1,0 +1,12 @@
+{
+ "line1": "closest to full H3: (not decided: the sweep is still rendering)",
+ "summary": "",
+ "rules": {
+  "s6": "yes only if in all six frames the face reads as one face (two eyes, a nose and a mouth in the usual places), the features keep their place and shape from frame to frame, and the skin is not broken into dots or patches that change each frame.",
+  "s15": "yes only if in all six frames the pots, the tap, the knives and the plates read as those objects with their parts in the usual places and the tile lines read as lines, they keep their place and shape from frame to frame (moving only as the camera moves), and the steel and tile surfaces are not broken into dots or patches that change each frame. The box is the window with the most fine moving detail in the study's dense 4-forward clip of the seed.",
+  "s7": "yes only if in all six frames the spokes read as separate straight lines and the spring and the chain as regular rows, they keep their place and shape from frame to frame (moving only as the camera or the wheel moves), and the metal and the tyre are not broken into dots or patches that change each frame. The box is the window with the most fine moving detail in the study's dense 4-forward clip of the seed."
+ },
+ "looks": {},
+ "notes": [],
+ "card": ""
+}

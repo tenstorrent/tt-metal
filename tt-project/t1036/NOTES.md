@@ -38,17 +38,31 @@ It matches ComfyUI:
 
 ## Look rules (rule-first)
 In `RULES.txt` of the result folder and `looks.json` here, each written before any crop of a new clip was opened.
-- Seed 6 (written 2026-11-29 23:24 PST): crop 320:280:650:315 (w:h:x:y), frames 150-155 at 2x. Yes only if in all
+- Seed 6 (written 2026-11-29 23:20 PST): crop 320:280:650:315 (w:h:x:y), frames 150-155 at 2x. Yes only if in all
   six frames the face reads as one face (two eyes, nose, mouth in the usual places), the features keep place and
   shape from frame to frame, and the skin is not broken into dots or patches that change each frame.
-- Seeds 15 and 7: region picked from the study's dense 4-forward clip (see below, added when picked).
+- Seeds 15 and 7 (written 2026-11-29 23:23 PST, first job still queued): the 320x280 window with the most fine detail that
+  changes frame to frame in the study dense clip (`region1036.py` on t1020 `dense_s15.mp4`, `dense_s7.mp4`): seed 15
+  320:280:844:368 (back counter: pots, tap, knives, plates, tiles), seed 7 320:280:792:488 (rear wheel: spokes, chain,
+  shock spring). Full wording in RULES.txt; boxes in `boxes.json`.
 
 ## Timing rules used
 - Blocks of one schedule; the first clip of a block (and of a resumed job) writes the adaLN table: `setup_s` in
   times.json, left out of the cell's cost (`steady_render_s`).
 - Reconcile per clip: forwards x steady forward + set-up + step jitter + other denoise + encoder + audio + vae +
   residue = render_s (`reconcile_gap_s` = 0).
-- No scoring beside a job: post1036.py numbers runs between jobs.
+- No scoring beside a job: post1036.py numbers runs between jobs, and makes the 2x crops and look sheets of the
+  job's clips too (crops/sheets/: `wide_*` the rule's box, six frames, at 0.81x; `close<n>_*` closer cuts at 2x or
+  more; `frame152_*` the whole frame at half size with the box drawn).
 
 ## State
-(see the bottom of this file: updated at each hand-off)
+- 2026-11-29 23:22 PST: chain launched (detached, run 3751), blx04 job 557 = served.1 queued behind quad's 555 and
+  FastH3's 556 (t983). Hand-off `waiting` on `grep -q '^served' tt-project/t1036/chain1036.labels` (then on
+  `test -e tt-project/t1036/chain1036.done`).
+- At the wake: read `chain1036.results` (one line a job, with rows), then the sheets in
+  `/home/smarton/fasth3/private/dense-parity-v1t/single-pass/crops/sheets/` by the rules in RULES.txt; write each
+  call into `looks.json` (`looks`: stem -> "yes" or "no: why"); when all 48 are in: line 1, summary, notes, card in
+  looks.json, then `fasth3-cpu python post1036.py page` -> index.html and SINGLE.txt; notes (`ttp note`, `--to
+  sulphur`), `ttp obligation progress o278` and `receipt o278`.
+- Checks left for the result: noise hash of the new seed-6 clips against the two reused ones; program cache misses
+  of the timed clips (times.json); host load of each clip; where full H3's 0.062 was measured (size, encode).

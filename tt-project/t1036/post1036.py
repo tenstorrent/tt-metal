@@ -142,18 +142,25 @@ def numbers(labels):
     tmp.rename(DEST / "times.json")
     have = sum(1 for c in cells(labels) if (DEST / f"{c['stem']}.mp4").exists())
     print(f"ROWS: {'; '.join(new) if new else 'no new clip'} ({have} of {sum(1 for _ in cells(labels))} {'/'.join(labels)} clips so far)", flush=True)
+    try:  # the crops and look sheets of these clips too, between jobs (no CPU work beside a timed clip later)
+        crops(labels)
+    except Exception as e:  # the rows above stand without them
+        print(f"crops failed: {e!r}", flush=True)
 
 
-def crops():
+def crops(labels=("served", "exact")):
     boxes = json.loads((HERE / "boxes.json").read_text())
     (DEST / "crops").mkdir(parents=True, exist_ok=True)
     sheets = DEST / "crops" / "sheets"
     sheets.mkdir(exist_ok=True)
     for case, b in boxes.items():
         a, z = b["frames"]
-        for math in ("served", "exact"):
+        for math in labels:
             group = [c for c in cells((math,)) if c["case"] == case and (DEST / f"{c['stem']}.mp4").exists()]
-            wide, close = [], []
+            sig, mark = json.dumps([[c["stem"] for c in group], b], sort_keys=True), sheets / f".sig_{case}_{math}"
+            if mark.exists() and mark.read_text() == sig:
+                continue  # these sheets are of the same clips and boxes
+            wide, close = [], {}
             for c in group:
                 dst = DEST / f"{c['stem']}.mp4"
                 sel = rf"select=between(n\,{a}\,{z}),crop={b['box']}"
@@ -163,14 +170,14 @@ def crops():
                 label = f"{case} {c['forwards']}f sh{c['shift']} {math} {SMP_TEXT[c['smp']]}"
                 text = f",drawtext=text='{label}':x=10:y=8:fontsize=22:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=6"
                 s1 = sheets / f".wide_{c['stem']}.jpg"
-                ff("-i", str(dst), "-vf", sel + ",tile=6x1" + text, "-frames:v", "1", "-q:v", "2", str(s1))
+                ff("-i", str(dst), "-vf", sel + ",tile=6x1,scale=1560:-2:flags=lanczos" + text, "-frames:v", "1", "-q:v", "2", str(s1))
                 wide.append(s1)
-                zoom = b.get("zoom_at", {}).get(c["stem"], b["zoom"])
-                s2 = sheets / f".close_{c['stem']}.jpg"
-                ff("-i", str(dst), "-vf", rf"select=between(n\,{a}\,{z}),crop={zoom},scale=400:400:flags=lanczos,tile=6x1" + text,
-                   "-frames:v", "1", "-q:v", "2", str(s2))
-                close.append(s2)
-            for kind, strips in (("wide", wide), ("close", close)):
+                for k, zoom in enumerate(b.get("zoom_at", {}).get(c["stem"], b["zoom"])):
+                    s2 = sheets / f".close{k + 1}_{c['stem']}.jpg"
+                    ff("-i", str(dst), "-vf", rf"select=between(n\,{a}\,{z}),crop={zoom},scale=260:260:flags=lanczos,tile=6x1" + text,
+                       "-frames:v", "1", "-q:v", "2", str(s2))
+                    close.setdefault(f"close{k + 1}", []).append(s2)
+            for kind, strips in (("wide", wide), *close.items()):
                 for k in range(0, len(strips), 4):
                     part = strips[k:k + 4]
                     args = [x for s in part for x in ("-i", str(s))]
@@ -179,8 +186,21 @@ def crops():
                     print("sheet", sheet, " | ".join(s.stem.split("_", 1)[1] for s in part), flush=True)
                 for s in strips:
                     s.unlink()
+            # frame 152 of each clip, four a sheet at half size: is the region where the box is?
+            for k in range(0, len(group), 4):
+                part = group[k:k + 4]
+                args = [x for c in part for x in ("-i", str(DEST / "stills" / f"{c['stem']}_frame152.jpg"))]
+                x, y, w, h = (int(v) // 2 for v in (b["box"].split(":")[2], b["box"].split(":")[3], b["box"].split(":")[0], b["box"].split(":")[1]))
+                lay = "|".join(("0_0", "672_0", "0_384", "672_384")[:len(part)])
+                chain = "".join(f"[{i}:v]scale=672:384,drawbox=x={x}:y={y}:w={w}:h={h}:color=yellow:t=2,drawtext=text='{c['forwards']}f sh{c['shift']} {math} {SMP_TEXT[c['smp']]}'"
+                                f":x=8:y=6:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=5[v{i}];" for i, c in enumerate(part))
+                sheet = sheets / f"frame152_{case}_{math}_{k // 4 + 1}.jpg"
+                ff(*args, "-filter_complex", chain + "".join(f"[v{i}]" for i in range(len(part))) + f"xstack=inputs={len(part)}:layout={lay}" if len(part) > 1
+                   else chain.rstrip(";").rsplit("[v0]", 1)[0], "-frames:v", "1", "-q:v", "3", str(sheet))
+                print("sheet", sheet, flush=True)
+            mark.write_text(sig)
         (DEST / "crops" / f"box_{case}.txt").write_text(
-            f"{b['what']}: crop w:h:x:y = {b['box']}, frames {a}-{z}, shown at 2x; the closer cut of the look sheets: {b['zoom']}\n")
+            f"{b['what']}: crop w:h:x:y = {b['box']}, frames {a}-{z}, shown at 2x; the closer cuts of the look sheets: {', '.join(b['zoom'])}\n")
 
 
 def mean(xs):
