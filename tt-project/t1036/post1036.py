@@ -245,6 +245,7 @@ def page():
                         f"<button onclick='all_(this,0)'>pause all</button> Each clip also plays alone with its own controls.</p>"
                         f"<div class='g'>{''.join(tds)}</div>")
     best = v["line1"]
+    ref = {r["case"]: r for r in rows(DEST / "fullh3_reference.jsonl")}
     switch = []
     for i, (name, lo, hi) in enumerate((("forwards 8 to 12", 8, 12), ("video shift 12 to 6", 12, 6), ("served math to exact math", "served", "exact"),
                                         ("Euler to LCM", "eu", "lcm"))):
@@ -266,8 +267,14 @@ def page():
     for (f, sh, math, smp), cs in by.items():
         m, cost = mean([x["shimmer"] for x in cs]), mean([x["cost"] for x in cs])
         if m is not None:
-            means.append(f"{f} forwards, shift {sh}, {math} math, {SMP_TEXT[smp]}: mean shimmer {m:.3f} over {sum(x['shimmer'] is not None for x in cs)} seeds, "
-                         f"render {cost:.1f} s, holds: " + ", ".join(f"seed {x['seed']} {x['look']}" for x in cs))
+            over = [x["shimmer"] / ref[x["case"]]["shimmer"] for x in cs if x["shimmer"] is not None and x["case"] in ref]
+            means.append(f"{f} forwards, shift {sh}, {math} math, {SMP_TEXT[smp]}: mean shimmer {m:.3f} over {sum(x['shimmer'] is not None for x in cs)} seeds"
+                         + (f" ({mean(over):.1f}x full H3's on the same seeds)" if over else "")
+                         + f", render {cost:.1f} s, holds: " + ", ".join(f"seed {x['seed']} {x['look']}" for x in cs))
+    if ref:
+        means.insert(0, "full H3 as served, same prompts and seeds, same size and export preset (the chat agent's clips, measured here with the same "
+                     "shimmer.py): " + ", ".join(f"seed {r['seed']} {r['shimmer']}" for r in ref.values())
+                     + f"; mean {mean([r['shimmer'] for r in ref.values()]):.3f}")
     rules = [f"Seed {SEEDS[k]} rule ({boxes[k]['what']}; crop {boxes[k]['box']}, frames {boxes[k]['frames'][0]}-{boxes[k]['frames'][1]}): {v['rules'][k]}" for k in boxes]
     head = (f"<h1>10Eros-Max v1.0 Turbo, dense, 10 s, 1344x768: the single-pass sweep</h1><p><b>{best}</b></p><p>{v['summary']}</p>"
             + "".join(f"<p>{r}</p>" for r in rules)

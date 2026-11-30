@@ -46,6 +46,15 @@ In `RULES.txt` of the result folder and `looks.json` here, each written before a
   320:280:844:368 (back counter: pots, tap, knives, plates, tiles), seed 7 320:280:792:488 (rear wheel: spokes, chain,
   shock spring). Full wording in RULES.txt; boxes in `boxes.json`.
 
+## Full H3 reference (like for like)
+The order's 0.062 is the chat agent's `/home/smarton/chat-run/ref/h3-cam-ex1-t2v-10s_6.mp4` (full H3 as served, seed
+6's prompt): 1344x768, 243 frames, x264 with the ultrafast options at crf 20 (read from the file's x264 header), the
+same size and export preset as this sweep's clips. The same folder has full H3 on seeds 15 and 7 (frame 152 shows
+the chef at the steel counter and the red motorcycle: the study's prompts). Measured here 2026-11-29 23:30 PST with
+this task's copy of shimmer.py (`data/t1036/look/ref_shimmer.py`): seed 6 0.062 (the chat agent's number again),
+seed 15 0.088, seed 7 0.083; mean 0.078. In the result folder as `fullh3_reference.jsonl`; SINGLE.txt gives each
+setting's shimmer as a multiple of full H3's on the same seeds.
+
 ## Timing rules used
 - Blocks of one schedule; the first clip of a block (and of a resumed job) writes the adaLN table: `setup_s` in
   times.json, left out of the cell's cost (`steady_render_s`).
@@ -57,8 +66,8 @@ In `RULES.txt` of the result folder and `looks.json` here, each written before a
 
 ## State
 - 2026-11-29 23:22 PST: chain launched (detached, run 3751), blx04 job 557 = served.1 queued behind quad's 555 and
-  FastH3's 556 (t983). Hand-off `waiting` on `grep -q '^served' tt-project/t1036/chain1036.labels` (then on
-  `test -e tt-project/t1036/chain1036.done`).
+  FastH3's 556 (t983). Hand-off `waiting` on `bash tt-project/t1036/wait1036.sh served` (then on
+  `bash tt-project/t1036/wait1036.sh all`).
 - At the wake: read `chain1036.results` (one line a job, with rows), then the sheets in
   `/home/smarton/fasth3/private/dense-parity-v1t/single-pass/crops/sheets/` by the rules in RULES.txt; write each
   call into `looks.json` (`looks`: stem -> "yes" or "no: why"); when all 48 are in: line 1, summary, notes, card in
