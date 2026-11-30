@@ -249,10 +249,8 @@ case "${MODEL}" in
     RUNNER_ENV="${MTP_ENV} export PREFILL_D2D_TIMING=${PREFILL_D2D_TIMING:-1};"
     PRODUCER_ENV="${MTP_ENV} export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
     REQUEST_LEN=1044480
-    # Slots: below the measured traced pipeline capacity of 35 (q171.3.5, G1 binding) for margin on this first
-    # multi-rank run; a chunk's time does not depend on the slot count. glm54.json leaves slots to its callers.
-    : "${PREFILL_NUM_USERS:=32}"
-    export PREFILL_NUM_USERS
+    # Slots: glm54.json's 32, below the measured traced pipeline capacity of 35 (G1 binding) for margin on this first
+    # multi-rank run; a chunk's time does not depend on the slot count.
     # No glm54 baseline yet: demand a measurement, so a leg that measured nothing cannot pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     # Four galaxies bring up 106 traced layer passes: all 4 ranks entered the request loop 235 s after launch in run
@@ -386,7 +384,7 @@ if [ "${PP_RANKS}" -eq 0 ]; then
 fi
 
 MAX_SEQ_LEN=${VARIANT_MAX_SEQ_LEN:-$(manifest_env PREFILL_MAX_SEQ_LEN)}
-NUM_USERS=${PREFILL_NUM_USERS:-$(manifest_env PREFILL_NUM_USERS)}
+NUM_USERS=$(manifest_env PREFILL_NUM_USERS)
 # Packed manifests set a forward budget; the runtime packs budget // chunk size chunks per forward, and they retire
 # together, so the summary times the throughput window over whole forwards.
 FORWARD_TOKENS_BUDGET=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["env"].get("PREFILL_FORWARD_TOKENS_BUDGET", ""))' "${MANIFEST}")
