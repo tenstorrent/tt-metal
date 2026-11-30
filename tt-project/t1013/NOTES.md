@@ -6,19 +6,20 @@ Rule (fixed before scoring): per cell, mean VBench imaging delta over the 20 pai
 softening, seams, doubled figures or a swimming background mean the cell does not hold.
 - Text cell (10 s text jobs, camera prompts, 20 pairs = task 932's 5 + 15 new): imaging 0.6191 -> 0.6069, mean delta
   -0.0122 +- 0.003 (SE), -2.1%, lower on 16 of 20, worst -0.0398 (seed 1). Misses on numbers. Keeps full steps.
-- Start-frame cell (10 s image jobs with a start frame, camera prompts, part b): imaging mean delta about -0.005
-  +- 0.002, about -1%, lower on about 3 of 4 pairs; sharpness about -1.5%. Between the two limits, so the look decided:
-  blind same-frame crops at native resolution (`look/` in the sheet folder: crops, key, calls) of the four worst pairs:
-  full steps called sharper in 7 of 16, the cache in 0 (9 no difference); control on three median and three best pairs:
-  3 to 1 (8 no difference). The softening is slight and grows toward the end of the clip, but it is there. No seams,
-  no doubled figures, no swimming background (ratio median 1.01, max 1.23, limit about 1.6). Does not hold. Keeps full steps.
+- Start-frame cell (10 s image jobs with a start frame, camera prompts, part b, 20 pairs): imaging 0.5835 -> 0.5779,
+  mean delta -0.0055 +- 0.0018 (SE), -1.0%, lower on 15 of 20, worst -0.0242 (seed 18); sharpness -1.5%, lower on 17
+  of 20. Between the two limits, so the look decided: blind same-frame crops at native resolution (`look/` in the sheet
+  folder: crops, key, calls) of the four worst pairs (seeds 18, 4, 0, 6): full steps called sharper in 7 of 16, the
+  cache in 0 (9 no difference); control on three median and three best pairs: 3 to 1 (8 no difference). The softening
+  is slight and grows toward the end of the clip, but it is there. No seams, no doubled figures, no swimming background
+  (ratio median 1.01, max 1.23, limit about 1.6). Does not hold. Keeps full steps.
 - First+last-frame group (part a, still prompts, task 932's test, 20 pairs): imaging delta +0.00004 +- 0.0013, lower
   on 10 of 20: no softening there, and task 932's '2 of 5 softer' was noise on this group. For information only: since
   0e37c03133a the image default table covers start-frame requests only, a request with a last frame runs every step.
 - Task 932's text result (5 pairs, mean -0.0216) overstated the size (its seeds 1 and 2 are the two worst of the 20)
   but not the direction.
-- Clip time (steady clips): start frame 91.5 s -> 52.0 s with the cache (21-23 of 49 forwards reused), text 86.5 s ->
-  51.2 s (21-22 reused), first+last frame 95.9 s -> 43.9 s (28 reused). Not a row of the 3.7 s table (50-step model).
+- Clip time (steady clips): start frame 91.5 s -> 52.4 s with the cache (21-23 of 49 forwards reused), text 86.5 s ->
+  51.3 s (21-22 reused), first+last frame 95.9 s -> 43.9 s (28 reused). Not a row of the 3.7 s table (50-step model).
 - Sheet: `/home/smarton/fasth3/private/stepcache-nt-20seeds/index.html` (VERDICT.txt on top, tables.txt, numbers.json,
   side-by-sides of the worst three, median and best pair per cell, `look/index.html`).
 
@@ -35,7 +36,9 @@ softening, seams, doubled figures or a swimming background mean the cell does no
   (`setup1013.sh <sha>`, `chain1013e.sh <sha> 243 hi`), checks and push.
 - Device chain: `run1013.sh b8512e3204a` = parts a, t, b (`chain1013e.sh`, 600 s preemptable blx04 broker jobs; job
   ids in `chain1013-e2e-<part>.results` / `.state`); rc `tt-project/state/runs/3605/chain1013.rc`. First job 296, last
-  job 482 (seed 19 of part b). Scoring loop `score1013.sh`, rc `tt-project/state/runs/3605/score1013.rc`.
+  job 482 (seed 19 of part b); both ended with rc 0 (chain 18:13 PST, scoring 18:20 PST 11-29: 52 pairs scored).
+  Jobs 380-408 of part b were cancelled before they started and made no clips. Scoring loop `score1013.sh`,
+  rc `tt-project/state/runs/3605/score1013.rc`.
   `after1013.sh` (the head run on the stale heads) was stopped in run 3709 before it could start anything.
 - Data: `/home/smarton/fasth3/data/t1013` (ledger #6637; `look/` holds the blind crops and their scripts); sheet
   folder `/home/smarton/fasth3/private/stepcache-nt-20seeds` (ledger #6638).

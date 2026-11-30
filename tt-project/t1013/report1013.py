@@ -200,7 +200,10 @@ def main():
         "<p>Full steps (MINIMAX_H3_STEP_CACHE=0) against the step cache (threshold 0.06276), same prompt and seed. Imaging = VBench "
         "imaging quality. Sharpness = variance of the Laplacian of the luma at 672x384, mean over the clip's frames. Swim ratio = "
         "background-stability measure of the cache clip in its own mask over the full-steps clip (1 = the same). * = task 932's pair.</p>"
-        f"<pre>{html.escape(verdict)}</pre>" + "".join(page))
+        f"<pre>{html.escape(verdict)}</pre>"
+        + ("<p><a href='look/index.html'>The blind look at the start-frame cell</a>: same-frame crops at native resolution, "
+           "which side was which, and the call on each.</p>" if (out / "look" / "index.html").exists() else "")
+        + "".join(page))
     print("\n".join(text))
 
 
