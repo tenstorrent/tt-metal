@@ -253,3 +253,49 @@ No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls an
   launcher env.
 - Tests added: none committed (the repro was a throwaway helper-wrapped trace test, removed); the golden BB-16 cell under
   precompile is the regression check.
+
+## Refinement 5 — g6_reshape, g6_unsqueeze and g6_pad must not copy where stock ttnn returns a view (FLUX.2-dev device time)
+- Date: 2026-11-30
+- What was done: read native `reshape_dispatch` (reshape_view/reshape.cpp) for its view rule. With the output config =
+  the input's own (all g6_reshape ever produces) the native op launches no program when (a) logical and padded shape
+  are unchanged (returns the input), or (b) the last dim is unchanged AND the layout is ROW_MAJOR, or the
+  second-to-last dim is unchanged, or both second-to-last dims are multiples of 32; it then returns `PerformView`
+  (same buffer and tensor topology, padded shape recomputed for a TILE shape whose last two dims are not tile
+  multiples). Native `unsqueeze` is `reshape` of the shape with a 1 inserted; native `pad` returns the input when every
+  (low, high) pair is zero (`pad_with_route`), before looking at value or memory config.
+  - `g6_reshape`: new `stock_reshape_is_view(in_shape, out_shape, layout)` implements that rule; after `validate()` a
+    view call returns `_stock_view` = the input itself (case a) or `ttnn.view(...)` (native's own PerformView entry,
+    so the spec / padded shape / topology are native's by construction). Copy path untouched. `describe_plan` reports
+    `stock_view`.
+  - `g6_pad`: all-zero padding returns the input tensor (after `validate()`), no program. Real padding unchanged.
+  - `g6_unsqueeze`: inside its accepted domain (new last axis, one logical row) the only stock-view call is a
+    single-element input (W == 1); it now returns `ttnn.view` there. The front-axis dims FLUX calls (dim 0 / 1, 1867
+    calls per 1-step run) stay REFUSED: the golden `test_regression.py::test_validation_errors` pins exactly those
+    refusals (1x512 dim 0, 1, -2, -3), and the refinement requires the golden suites green. The G6 shim's fallback
+    runs native unsqueeze on them, which is the same zero-program view, so the pass ties stock. Proposal for a human:
+    if g6_unsqueeze should serve front-axis views itself, move those four cases out of `_REFUSED` in the golden
+    regression test, then route them through the same `ttnn.view`.
+  - Other g6 ops in the FLUX trace: none copies where stock does not (stock launches a program for every concat,
+    slice, typecast, to_layout, clone, embedding, expand, fill, permute call it makes; table below).
+  - A tie with stock is the best a view can do: view calls launch 0 programs on both sides.
+- Accuracy achieved: bit-exact (exact gate); FLUX spec check `r5_spec` 0 output-spec mismatches (shape, padded shape,
+  dtype, layout, memory, topology).
+- Golden test progress: g6_reshape + g6_unsqueeze + g6_pad golden suites 167/167 (chips reset by run_safe_pytest.sh);
+  g6_reshape unit dir 381/381; g6_pad (test_g6_pad, _extra_cases, _row_major) + test_g6_unsqueeze 74/74. No golden
+  case of the three suites is a stock-view call, so their copy-path A/B against stock is unchanged (copy path
+  byte-identical); the cases where stock launches none and we tie are the FLUX view forms listed in
+  `test_flux_forms_stock_view.py` (reshape: 35 of the 36 FLUX forms, all but (1,512)->(1,1,512,1), e.g. (1,1,6144,N)->(6144,N), (1,S,D)<->(1,1,S,D),
+  (1,1,H*W,C)->(1,H,W,C); pad: the 4 zero-padding forms; unsqueeze: the front-axis fallbacks).
+- FLUX.2-dev (2x2 mesh, 2 denoising steps, `flux_devtime_run.sh r5_dev_on on 2`): completes with all 22 ops; whole pass
+  2,372,989.5 us vs stock 2,379,942.5 us (-0.29 %, within noise; was 2,972,067 us in Refinement 4). 22-op calls
+  7,120 us in 306 programs vs stock 14,042 us in 308; reshape 1550 calls / 1 program / 1.6 us (stock 3.3 us); pad 84 /
+  0. The "windows vs logged calls" warning is gone (2755 == 2755): it was profiler capacity overflowed by the 1366
+  copying reshape programs and their per-block zones. Table: `results/r5_devtime_with_without.txt` (here and in
+  `/localdev/pmilojevic/e2e/results/`).
+- Issues encountered: the agent tool's 10-minute command cap killed the first foreground FLUX spec run mid-load; reran
+  detached (nohup) and polled. The ttnn op wrapper re-stamps `tensor_id` on whatever native returns (the input itself
+  included), so the unit test compares buffer address + spec + topology rather than object identity.
+- Tests added: `tests/ttnn/unit_tests/operations/g6_reshape/test_flux_forms_stock_view.py` (56 cases: every FLUX
+  reshape / unsqueeze / pad form of `flux_g6_call_forms.json` + view-rule edges + the refused FLUX unsqueeze forms;
+  asserts zero programs exactly where native launches zero, one otherwise, and native-equal values / shape / padded
+  shape / dtype / layout / memory config / topology / buffer). 45 cases fail on the pre-change ops, 56/56 pass after.
