@@ -20,7 +20,7 @@ using namespace tt::tt_metal;
 namespace ttnn::prim {
 
 ttnn::device_operation::ProgramArtifacts TransposeWHProgramFactory::create_program_artifacts(
-    const TransposeParams& /*operation_attributes*/, const TransposeInputs& tensor_args, Tensor& output_tensor) {
+    const TransposeParams& operation_attributes, const TransposeInputs& tensor_args, Tensor& output_tensor) {
     // Declared function-locally: this op's factories share one translation unit in the unity
     // build, so file-scope names would collide across them.
     const DFBSpecName IN0{"in0"};
@@ -56,10 +56,12 @@ ttnn::device_operation::ProgramArtifacts TransposeWHProgramFactory::create_progr
     // UInt8 needs 32-bit Dest on WH/BH.
     bool fp32_dest_acc_en = ttnn::operations::data_movement::requires_32bit_dest(src0_dfb_data_format);
 
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-
+    // The run args below find each core's group by membership, so any core set and order works.
+    const uint32_t num_units = row_major ? NC : num_tensor_tiles;
     auto [num_cores, all_cores, core_group_1, core_group_2, num_tiles_per_core_group_1, num_tiles_per_core_group_2] =
-        split_work_to_cores(compute_with_storage_grid_size, row_major ? NC : num_tensor_tiles);
+        operation_attributes.sub_core_grids.has_value()
+            ? split_work_to_cores(*operation_attributes.sub_core_grids, num_units)
+            : split_work_to_cores(device->compute_with_storage_grid_size(), num_units);
 
     const auto* dst_buffer = &output_tensor.mesh_buffer();
     TT_ASSERT(dst_buffer != nullptr, "Output buffer should be allocated on device!");
