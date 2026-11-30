@@ -222,6 +222,16 @@ extern "C" void reject_bits16_mark_valid_face()
 // ASSERT: ebreak
 // ASSERT: ret
 
+extern "C" void reject_mark_valid_address_modifier()
+{
+    tr::Dst.mark_valid({.face = 0, .address_modifier = static_cast<hal::AddressModifier>(8)});
+}
+
+// ASSERT-LABEL: <reject_mark_valid_address_modifier>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+// ASSERT: ret
+
 extern "C" void check_runtime_face(const std::uint32_t face)
 {
     tr::Dst.mark_valid({.face = face, .address_modifier = hal::AddressModifier::AddrMod3});

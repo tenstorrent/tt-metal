@@ -72,19 +72,27 @@ extern "C" __attribute__((noinline, used)) void single_register_operations()
 extern "C" __attribute__((noinline, used)) void issue_source_operations()
 {
     tr::SrcA.zero_out();
+    tr::SrcB.zero_out();
+    (tr::SrcA | tr::SrcB).zero_out();
     (tr::SrcA | tr::SrcB).reset_gate_control();
     tr::SrcB.transpose();
     (tr::SrcA | tr::SrcB).reset_gate_control();
+    tr::SrcA.release();
     tr::SrcB.release();
+    (tr::SrcA | tr::SrcB).release();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_issue_source_operations()
 {
     TTI_ZEROSRC(0 /*zero_val*/, 1 /*write_mode*/, 0 /*bank_mask*/, 1 /*src_mask*/);
+    TTI_ZEROSRC(0 /*zero_val*/, 1 /*write_mode*/, 0 /*bank_mask*/, 2 /*src_mask*/);
+    TTI_ZEROSRC(0 /*zero_val*/, 1 /*write_mode*/, 0 /*bank_mask*/, 3 /*src_mask*/);
     TTI_GATESRCRST(1 /*reset_srcb_gate_control*/, 1 /*reset_srca_gate_control*/);
     TTI_TRNSPSRCB;
     TTI_GATESRCRST(1 /*reset_srcb_gate_control*/, 1 /*reset_srca_gate_control*/);
+    TTI_CLEARDVALID(0b01 /*cleardvalid*/, 0 /*reset*/);
     TTI_CLEARDVALID(0b10 /*cleardvalid*/, 0 /*reset*/);
+    TTI_CLEARDVALID(0b11 /*cleardvalid*/, 0 /*reset*/);
 }
 
 // Encoded operations are plain words for MOP and replay programs.
@@ -95,6 +103,9 @@ extern "C" __attribute__((noinline, used)) void store_encoded_operations(std::ui
     words[2] = (tr::SrcA | tr::SrcB).operation().release();
     words[3] = tr::SrcB.operation().release();
     words[4] = (tr::SrcA | tr::SrcB).operation().reset_gate_control();
+    words[5] = tr::SrcB.operation().zero_out();
+    words[6] = (tr::SrcA | tr::SrcB).operation().zero_out();
+    words[7] = tr::SrcA.operation().release();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_store_encoded_operations(std::uint32_t* words)
@@ -104,4 +115,7 @@ extern "C" __attribute__((noinline, used)) void reference_store_encoded_operatio
     words[2] = TT_OP_CLEARDVALID(0b11 /*cleardvalid*/, 0 /*reset*/);
     words[3] = TT_OP_CLEARDVALID(0b10 /*cleardvalid*/, 0 /*reset*/);
     words[4] = TT_OP_GATESRCRST(1 /*reset_srcb_gate_control*/, 1 /*reset_srca_gate_control*/);
+    words[5] = TT_OP_ZEROSRC(0 /*zero_val*/, 1 /*write_mode*/, 0 /*bank_mask*/, 2 /*src_mask*/);
+    words[6] = TT_OP_ZEROSRC(0 /*zero_val*/, 1 /*write_mode*/, 0 /*bank_mask*/, 3 /*src_mask*/);
+    words[7] = TT_OP_CLEARDVALID(0b01 /*cleardvalid*/, 0 /*reset*/);
 }

@@ -150,8 +150,9 @@ extern "C" void accept_runtime_matmul_boundaries()
     fpu::MatrixUnit.matmul(fpu::Matmul {
         .broadcast        = fpu::SrcBRowBroadcast::Row,
         .address_modifier = hal::AddressModifier::AddrMod7,
-        .dest_row_offset  = 1016,
+        .dest_row_offset  = 1017,
         .release          = fpu::SourceRelease::Both});
+    fpu::MatrixUnit.matmul(fpu::Matmul {.dest_row_offset = 1023, .release = fpu::SourceRelease::None});
 }
 
 // ASSERT-LABEL: <accept_runtime_matmul_boundaries>:
