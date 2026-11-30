@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import time
 import types
 from collections import OrderedDict
@@ -14,11 +15,14 @@ from PIL import Image
 
 import ttnn
 
+from ....pipelines.flux3_klein import dp_processes as dp
 from ....pipelines.flux3_klein.dbcache_flux3_klein import flux3_klein_dbcache_config
 from ....pipelines.flux3_klein.pipeline_flux3_klein import SIZES, Flux3KleinPipeline, Flux3KleinRequest, _plan_key
 from ....utils.test import ring_params_8k
 
 PROMPT = "A man in a red jacket walks a golden retriever along a snowy forest path at sunrise, photorealistic"
+# A traced image vs the eager one where they are not bit-identical
+TRACE_MIN_PSNR_DB = 40.0
 
 
 def test_free_other_plans_keeps_the_request_layout():
@@ -66,3 +70,42 @@ def test_pipeline(*, mesh_device: ttnn.MeshDevice, model: str, dbcache: bool) ->
             assert (result.cached_steps > 0) == dbcache
             assert pipeline.generate(request).image.tobytes() == result.image.tobytes()
     pipeline.close()
+
+
+def _psnr(a: Image.Image, b: Image.Image) -> float:
+    mse = float(np.mean((np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)) ** 2))
+    return float("inf") if mse == 0 else 10 * np.log10(255.0**2 / mse)
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    ("pcie_ids", "group_shape"), [(dp.HALF_PCIE_IDS[0], (4, 2)), (dp.QUARTER_PCIE_IDS[0], (2, 2))], ids=["dp4", "dp8"]
+)
+def test_traced_request_matches_eager(pcie_ids: tuple[int, ...], group_shape: tuple[int, int]) -> None:
+    """A text-only distilled 1024 request on the first group of a served process: traced, its image matches the eager
+    one, and its second request replays with no new programs. Runs with the process's dp.group_env set."""
+    env = dp.group_env(pcie_ids, group_shape)
+    if any(os.environ.get(k) != v for k, v in env.items()):
+        pytest.skip(f"needs {env}")
+    mesh, pipelines = dp.open_groups(dp.process_groups(pcie_ids, group_shape), group_shape, sizes=(1024,), trace=True)
+    try:
+        pipeline, request = pipelines[0], Flux3KleinRequest(PROMPT, width=1024, height=1024, seed=0)
+        pipeline._trace = False
+        eager = pipeline.generate(request).image
+        pipeline._trace = True
+        traced = pipeline.generate(request).image
+        before = pipeline._device.num_program_cache_entries()
+        replayed = pipeline.generate(request)
+        programs = pipeline._device.num_program_cache_entries() - before
+        pipeline._trace = False
+        eager_after = pipeline.generate(request).image
+        psnr = _psnr(traced, eager)
+        logger.info(f"{group_shape}: traced vs eager {psnr:.2f} dB, replay +{programs} programs, {replayed.timings}")
+        assert replayed.image.tobytes() == traced.tobytes()
+        assert programs == 0
+        assert psnr >= TRACE_MIN_PSNR_DB
+        assert eager_after.tobytes() == eager.tobytes()
+    finally:
+        for pipeline in pipelines:
+            pipeline.close()
+        ttnn.close_mesh_device(mesh)
