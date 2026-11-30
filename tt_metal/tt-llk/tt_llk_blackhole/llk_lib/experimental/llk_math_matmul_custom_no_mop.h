@@ -545,21 +545,26 @@ inline void _llk_math_matmul_no_mop_(
                             // outer loop for fidelity phases
                             for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
                             {
-                                // inner loop (2 iterations for standard tiles)
-                                for (std::uint32_t inner = 0; inner < 2; inner++)
+                                // two outer halves per full 32x32 tile (outer=0 ends with ADDR_MOD_4,
+                                // outer=1 ends with ADDR_MOD_5 to reset counters and advance fidelity)
+                                for (std::uint32_t outer = 0; outer < 2; outer++)
                                 {
-                                    lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
-                                    if (inner < 1)
+                                    // inner loop (2 iterations per half-tile)
+                                    for (std::uint32_t inner = 0; inner < 2; inner++)
                                     {
-                                        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // inner loop continuation
-                                    }
-                                    else if (phase < num_fidelity_phases - 1)
-                                    {
-                                        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // last inner, not last outer
-                                    }
-                                    else
-                                    {
-                                        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // last inner, last outer
+                                        lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                                        if (inner < 1)
+                                        {
+                                            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // inner loop continuation
+                                        }
+                                        else if (outer < 1)
+                                        {
+                                            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // last inner, first outer half
+                                        }
+                                        else
+                                        {
+                                            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // last inner, last outer: reset + fidelity++
+                                        }
                                     }
                                 }
                             }

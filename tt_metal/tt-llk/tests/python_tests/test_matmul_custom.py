@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-import pytest
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.device import BootMode
@@ -30,14 +29,14 @@ from helpers.utils import passed_test
 # NOPs between MVMULs to cap compute throughput, so the numeric result is IDENTICAL
 # for every level -> the golden is the same MatmulGolden as the non-throttled path.
 #
-# Blackhole implements run_throttled_sequence_no_mop<1..5>, so it sweeps 0-5.
+# Blackhole implements run_throttled_sequence_no_mop<1..6>, so it sweeps 0-6.
 # Wormhole B0's LLK static_asserts THROTTLE_LEVEL == 0 (llk_math_matmul_custom_no_mop.h:
-# "Wormhole custom no-mop matmul only supports THROTTLE_LEVEL == 0") -- levels 1-5 have no
+# "Wormhole custom no-mop matmul only supports THROTTLE_LEVEL == 0") -- levels 1-6 have no
 # throttle sequences and do not compile there. Any non-Blackhole arch is therefore level 0
-# only; throttle 1-5 on WH is unsupported by design, not an untested gap. This gate is
+# only; throttle 1-6 on WH is unsupported by design, not an untested gap. This gate is
 # arch-explicit (not a bare else) so a future arch that gains throttle sequences must opt in.
 if get_chip_architecture() == ChipArchitecture.BLACKHOLE:
-    THROTTLE_LEVELS = [0, 1, 2, 3, 4, 5]
+    THROTTLE_LEVELS = [0, 1, 2, 3, 4, 5, 6]
 else:
     THROTTLE_LEVELS = [0]
 
@@ -213,19 +212,6 @@ def test_matmul_custom_throttle(
     dest_acc,
     boot_mode=BootMode.DEFAULT,
 ):
-    # Known limitation of the current LLK: throttle levels 4 and 5 only advance
-    # the fidelity-phase counter on the final MVMUL of the sequence (they use
-    # ADDR_MOD_4 with fidelity.incr=0 at the phase boundary, unlike levels 1-3
-    # which use the fidelity-incrementing ADDR_MOD_5/6). For a high-fidelity
-    # (multi-phase) matmul this collapses the extra phases and yields ~half the
-    # result, so levels 4/5 are only correct for single-phase (LoFi) fidelity.
-    # Cover levels 4/5 with LoFi and levels 0-3 with both fidelities.
-    if throttle_level >= 4 and math_fidelity != MathFidelity.LoFi:
-        pytest.skip(
-            "throttle levels 4/5 do not increment the fidelity phase per LLK; "
-            "only correct for LoFi (single-phase)"
-        )
-
     input_A_dimensions, input_B_dimensions = THROTTLE_DIMS
     _run_matmul_custom(
         math_fidelity,
