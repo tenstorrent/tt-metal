@@ -170,7 +170,7 @@ ttnn::device_operation::ProgramArtifacts MhcSplitSinkhornProgramFactory::create_
         };
 
         // No writer drains the outputs -- the borrowed output shards are the result -- so compute is
-        // their only toucher and binds each as both PRODUCER and CONSUMER (self-loop).
+        // their only toucher, binds each as both PRODUCER and CONSUMER (self-loop), and on Quasar pops them at the end.
         for (const auto& [name, accessor] : {
                  std::pair{PRE_DFB, "pre"},
                  std::pair{POST_DFB, "post"},
@@ -189,6 +189,7 @@ ttnn::device_operation::ProgramArtifacts MhcSplitSinkhornProgramFactory::create_
             .hw_config =
                 compute_hw_config({MIXES_DFB, CONSTS_DFB, PRE_DFB, POST_DFB, COMB_DFB, MA, MB, RS, RECIP, TMP}),
         };
+        compute.compiler_options.defines.emplace("SHARDED_OUTPUTS", "1");
 
         KernelRunArgs reader_run_args{.kernel = READER};
         KernelRunArgs compute_run_args{.kernel = COMPUTE};

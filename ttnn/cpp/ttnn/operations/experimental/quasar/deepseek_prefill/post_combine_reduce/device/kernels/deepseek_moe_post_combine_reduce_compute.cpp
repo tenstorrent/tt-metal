@@ -131,4 +131,9 @@ void kernel_main() {
 
         compute_kernel_lib::tilize<total_token_tiles, dfb::rowmajor, dfb::output>(1);
     }
+
+#if defined(ARCH_QUASAR) && defined(USE_DISPATCH_TABLE_SKIP)
+    // Quasar's kernel exit waits for every bound DFB to drain.
+    dfb_dispatch_table.pop_front(dispatch_table_num_pages);
+#endif
 }

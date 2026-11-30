@@ -199,4 +199,19 @@ void kernel_main() {
 
         dfb_mixes.pop_front(1);
     }
+
+#ifdef ARCH_QUASAR
+    // Quasar's kernel exit waits for every bound DFB to drain.
+    dfb_consts.pop_front(8);
+#ifdef SHARDED_OUTPUTS
+    // No writer pops the borrowed output shards.
+    DataflowBuffer dfb_pre(dfb::pre), dfb_post(dfb::post), dfb_comb(dfb::comb);
+    dfb_pre.wait_front(num_token_tiles);
+    dfb_pre.pop_front(num_token_tiles);
+    dfb_post.wait_front(num_token_tiles);
+    dfb_post.pop_front(num_token_tiles);
+    dfb_comb.wait_front(num_token_tiles);
+    dfb_comb.pop_front(num_token_tiles);
+#endif
+#endif
 }
