@@ -70,19 +70,17 @@ std::mutex g_instance_mutex;
 namespace {
 
 bool registered_handlers = false;
-// Whether the exit teardown was registered while a silicon cluster was open (see register_handlers_locked).
 bool teardown_registered_after_silicon_open = false;
 
-// Destroys every MetalContext still alive at exit. atexit handlers and static destructors run in reverse order of
-// registration and construction, so this runs before the destructors of statics that already exist now.
+// atexit handlers and static destructors run in reverse order, so this teardown runs before the destructors of
+// statics that exist when it is registered.
 void register_exit_teardown() {
     std::atexit([]() {
         // Don't check device count because the destruction order is complicated and we can't guarantee that the
         // client isn't holding onto devices on process exit.
         MetalContext::destroy_all_instances(false);
     });
-    // Registered after the teardown so it runs before it, and a signal arriving during that teardown bounds it
-    // instead of starting a second exit.
+    // Runs before the teardown, so a signal during the teardown bounds it instead of starting a second exit.
     install_simulator_exit_guard();
 }
 
@@ -472,7 +470,7 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
 
 ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
     std::lock_guard lock(g_instance_mutex);
-    // The env's cluster is already open: MetalEnv opens it on construction.
+    // MetalEnv opened its cluster on construction.
     const bool silicon = !MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled();
     register_handlers_locked(/*silicon_cluster_open=*/silicon);
 
@@ -524,11 +522,9 @@ void MetalContext::register_handlers_locked(bool silicon_cluster_open) {
         register_exit_teardown();
         registered_handlers = true;
     } else if (silicon_cluster_open && !teardown_registered_after_silicon_open) {
-        // A mock context registered the teardown before any silicon cluster was opened. Opening one constructs
-        // statics that ~Cluster still uses, such as UMD's per-arch TLB tables (built by the first PCIDevice), and
-        // those would be destroyed before that teardown runs: ~Cluster then fails in PCIDevice::configure_tlb ("No
-        // TLB window with index 1") and terminates the process. Register the teardown again so it runs first.
-        // destroy_all_instances is idempotent, so the earlier registration then finds nothing left to destroy.
+        // The teardown was registered before any silicon cluster opened, so statics built by the open that ~Cluster
+        // still uses (e.g. UMD's TLB tables) would be destroyed before it. Register it again to run first;
+        // destroy_all_instances is idempotent.
         register_exit_teardown();
     }
     teardown_registered_after_silicon_open = teardown_registered_after_silicon_open || silicon_cluster_open;

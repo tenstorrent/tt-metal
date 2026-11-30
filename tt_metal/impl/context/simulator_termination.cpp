@@ -296,8 +296,7 @@ void install_simulator_exit_guard() {
     if (!simulator_configured()) {
         return;
     }
-    // Registered after each MetalContext teardown handler, so one runs before each of them. Running it
-    // more than once is harmless.
+    // Registered after each MetalContext teardown handler, so it runs before each; note_exit_started is idempotent.
     std::atexit(note_exit_started);
 }
 
