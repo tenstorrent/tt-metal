@@ -170,12 +170,13 @@ def load_expert_weights(
 class DenseDecodeExpertWeights:
     """Per device, every expert's TP shard side by side, each padded to intermediate_padded (whole tiles) columns with
     zero weights and biases (experts/dense_layout.py; experts/decode.py decode_forward_dense):
-    gate / up: [H, E * I_pad] with expert e in columns [e * I_pad, (e + 1) * I_pad), DRAM width-sharded over the
-    banks (dense_layout.dram_shard_tiles columns per bank); their biases expanded to [32, E * I_pad] (one row per
-    token, DRAM interleaved);
-    down: [E * I_pad, H] with expert e in rows [e * I_pad, (e + 1) * I_pad), DRAM width-sharded;
+    gate / up: [H, E * I_pad], the experts' tiles interleaved: expert e's local column tile t is tile
+    dense_layout.expert_tile(e, t) = t * E + e (so every expert spreads over all the DRAM banks), DRAM width-sharded
+    over the banks (dense_layout.dram_shard_tiles columns per bank); their biases expanded to [32, E * I_pad] in the
+    same column order (one row per token, DRAM interleaved);
+    down: [E * I_pad, H], expert e's local row tile t at row tile expert_tile(e, t), DRAM width-sharded;
     down_bias: [E, H] (real on the first TP device only: row-parallel), applied as routing_weights @ down_bias;
-    expand: [E, E * I_pad] with expand[e, e * I_pad + i] = 1 (routing weight of expert e on its columns).
+    expand: [E, E * I_pad], 1 on expert e's columns (tile c belongs to expert c % E; dense_layout.py).
     intermediate_local: the real columns per expert (I / tp); intermediate_padded: I_pad.
     tile_transposed: gate / up / down hold the GPTQ experts (dense_gptq_dir) with every tile stored transposed
     within itself (ttnn.Tile transpose_tile: the tensors' own tile spec, so ttnn.matmul transposes them back), so each
