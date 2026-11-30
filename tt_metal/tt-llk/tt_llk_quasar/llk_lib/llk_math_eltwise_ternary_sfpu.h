@@ -15,9 +15,9 @@
 /**
  * @brief Initializes shared SFPU state for ternary element-wise operations.
  *
- * Programs ADDR_MOD_7 with dest.incr=0 via the common SFPU init. Per-op
- * state (e.g. ADDR_MOD_6 for ops that auto-advance dest) is set up by the
- * op's own @c _init_<op>_ call after this one.
+ * Programs ADDR_MOD_7 with dest.incr=0 via the common SFPU init. For
+ * @c SfpuType::where it also programs ADDR_MOD_6 (dest.incr=2), which the
+ * replayed where body stores through; other ternary ops get no extra state here.
  *
  * @tparam sfpu_op  The ternary SFPU operation type (e.g. @c SfpuType::where).
  */
