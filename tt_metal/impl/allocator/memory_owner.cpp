@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/memory_owner.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/indestructible.hpp>

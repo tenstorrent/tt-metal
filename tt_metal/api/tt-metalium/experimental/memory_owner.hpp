@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 
 namespace tt::tt_metal::distributed {
 class MeshDevice;
