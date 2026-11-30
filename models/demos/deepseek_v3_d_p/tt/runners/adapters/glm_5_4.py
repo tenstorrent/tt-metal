@@ -37,6 +37,8 @@ class GLM54Adapter(GLM53Adapter):
     # GLM-5.3's budget plus the damp gate's two collectives (its norm's stats all_gather and its own all_gather of the
     # normed input), each an all_gather multicast program at two 16 B/bank semaphores; both gates share the programs.
     l1_small_size = GLM53Adapter.l1_small_size + 2 * 2 * 16
+    # GLM-5.4 is validated on TtMoe; moving it to GLM-5.3's MoE block (moe_impl.py) is a separate decision.
+    moe_impl = "ttmoe"
     # The loop runs per chunk: TtPrefillTransformer.forward_packed does not run it.
     supports_packed_forward = False
     supports_packed_forward_trace = False

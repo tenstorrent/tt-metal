@@ -31,11 +31,13 @@ def run_main(monkeypatch):
         "MTP_LEVELS": 0,
         "MTP_DECODE_LEVELS": 0,
         "FORWARD_CHUNKS": 1,
-        "CHUNK_METADATA_SIZE_BYTES": METADATA_BYTES,
+        "H2D_METADATA_SIZE_BYTES": METADATA_BYTES,
+        "MEDIA_MAX_REFS": 0,
+        "MEDIA": [],
         "PASS_SCHEDULE": None,
         "ADAPTER": types.SimpleNamespace(verify_layer_completions=False),
     }.items():
-        monkeypatch.setattr(producer, name, value, raising=False)
+        monkeypatch.setattr(producer, name, value)  # raising: a renamed global fails here
     monkeypatch.setattr(producer, "_load_env_config", lambda: None)
     monkeypatch.setattr(producer, "check_packed_forward_support", lambda *a, **k: None)
     monkeypatch.setattr(producer, "packed_forward_capabilities", lambda adapter: {})
