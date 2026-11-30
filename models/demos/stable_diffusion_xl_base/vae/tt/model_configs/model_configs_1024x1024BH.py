@@ -37,42 +37,33 @@ class VAEModelOptimisationsBH(ModelOptimisations1024x1024BH):
         self.groupnorm_configs["DRAM_GROUPNORM_32"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=8),
-                "num_out_blocks": 32,
                 "inplace": False,
             },
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
-            "negative_mask": False,
         }
 
-        # -1: the op picks the block count, raised when that lets each core keep its whole input in L1.
         self.groupnorm_configs["DRAM_GROUPNORM_AUTO"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=8),
-                "num_out_blocks": -1,
                 "inplace": False,
             },
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
-            "negative_mask": False,
         }
 
         self.groupnorm_configs["DRAM_GROUPNORM_12"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=8),
-                "num_out_blocks": 12,
                 "inplace": False,
             },
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
-            "negative_mask": False,
         }
 
         self.groupnorm_configs["DRAM_GROUPNORM_48"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=8),
-                "num_out_blocks": 48,
                 "inplace": False,
             },
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
-            "negative_mask": False,
         }
 
     def get_matmul_config(self, matmul_path):
