@@ -10,8 +10,8 @@
 
 #include "perf_counters/router_counters_types.h"
 
-// Blackhole: 64-bit head flit counters (one count per packet) on two output ports, none on input or ejection.
-// A capture reads the low word.
+// Blackhole: two output ports, 16 virtual channels each, two words per counter (lower, upper). A capture reads the
+// lower word; the upper word is not read.
 
 namespace llk::perf::router
 {

@@ -38,7 +38,7 @@ change.
   and per program (`per_program`), subtracting the idle drift model; `headers.dram_counter_table(arch)`,
   `headers.dram_layout(arch)` and `headers.dram_capture_constants()` parse `dram_counters_*.h`. Reference: `docs/performance_counters/dram_counters.md`.
 
-NoC router counters: `headers.router_counter_table(arch)`, `router_option(arch, option)` and `router_constants()` parse the
-`router_counters_*.h` tables and the option mask layout; `router_counters.py` decodes the profiler markers 9120 to 9136
-into per-NoC counts per port, or per port and virtual channel; `router_metrics.py` derives the output and input totals.
-Adding a bank needs no Python change. Reference: `docs/performance_counters/router_counters.md`.
+NoC router counters: `router_counters.py` decodes the profiler markers into counts per port, or per port and virtual
+channel, and `router_metrics.py` derives the output and input totals; the tables and marker ids come through
+`headers.router_*`. `tile_launch.py` has the launch grouping and pair unpacking common to the tile-wide counter decoders.
+Reference: `docs/performance_counters/router_counters.md`.

@@ -1,13 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""NoC router counter metrics. Kept apart from metrics.py: that module's keys are the warehouse metric catalog
-(helpers/perf/schema.py METRIC_BASES), and these are per-run profiler metrics.
-
-Input is the counts of one NoC over one launch, by label: a port name (OUT_PORT1, IN_PORT1, ...) or a port name with
-_VC<n> when the channels were kept apart. What one count is depends on the architecture (see count_kind of
-decode_router_launch): a packet on Blackhole, a flit of any type on Quasar. A metric with no input reads None.
-"""
+"""Totals over the counts of one NoC and one launch, by label (a port name, with _VC<n> when channels are kept apart)."""
 
 ROUTER_PREFIX = "router_"
 
