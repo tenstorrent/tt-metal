@@ -36,6 +36,35 @@ Running (all detached; they survive this run)
 - `dectest` (`state/runs/3732/dectest.log`): one VAE chunk (22 frames) on 8 threads to time the torch decode: over
   6.5 min a chunk beside the reference at 21:48 PST. The 10 s clip has 14 chunks, the 4 s clip 6.
 
+## Match thresholds (written 21:59 PST 11-29, before any device-against-reference comparison; never rewritten after)
+
+Per forward, video and audio apart, device against the fp32 torch reference. Measured on the forward's velocity
+(the model output; the device's is (state after - state before) / (sigma step)) and on the clean-latent estimate
+x0 = x - sigma * v. The state after a forward is listed too, but not judged alone: forwards 1-3 move sigma only
+from 1 to 0.8, so the state is mostly the shared noise and its PCC is near 1 whatever the model did.
+- matches: velocity PCC >= 0.99 and velocity relative L2 error <= 0.15 and x0 PCC >= 0.99, and every latent
+  channel's mean within 0.05 (in units of the reference velocity's overall std) and std within 5% of the reference's.
+- departs: velocity PCC < 0.97, or velocity relative error > 0.25, or a channel's mean off by more than 0.15 of
+  that std, or a channel's std off by more than 15%.
+- between the two: drifts. A drifting or departing free-running forward 2-4 gets one reference forward from the
+  device's own input of that forward (teacher-forced) before it is called; that run's numbers decide, same limits.
+  Forward 1 has the same inputs on both sides once the noise is bit-equal, except the prompt embeddings (torch
+  encoder on the reference side); if the device's embeddings are below PCC 0.99 against torch's, forward 1 is
+  judged by a teacher-forced run with the device's embeddings.
+- one forward departing by these limits: PARITY.txt at once (match: no, that forward).
+Other stages
+- starting noise: bit-equal, else max abs gap <= 1e-6.
+- text encoder (reported apart): device embeddings against the fp32 torch encoder, PCC >= 0.99 matches, < 0.97 departs.
+- VAE decode (torch VAE on the device's final latents against the device's own frames before export): mean PSNR
+  >= 35 dB and worst frame >= 30 dB matches; mean < 28 dB departs.
+- export (the mp4 against the frames before export): mean luma PSNR >= 35 dB matches; < 30 dB departs.
+- decoded clip, device against reference: same content (PSNR is listed, not a limit: two samplings that differ by
+  rounding give 20-30 dB and look alike), the same level of fine detail and flicker (the chat's shimmer measure,
+  /home/smarton/chat-run/shimmer.py, on both clips: device within 15% of the reference), and the face holds in
+  both or in neither (my look, AI, on frames and the face crop).
+- yes: every forward matches (free-running or teacher-forced), the VAE and export match, and the clip criterion holds.
+  no: a stage departs, or the device clip shows noise, shimmer or a garbled face the reference does not.
+
 ## Next steps
 1. When `dec10/split1b.ready` exists: read `early.json`, `dec10/frames_*.json`, `dec10/ffprobe.txt`, look at
    `dec10/strip_140_160.png` (my own look, AI). Send `ttp note "result: 1b ..."`: garbled in the torch decode of the
