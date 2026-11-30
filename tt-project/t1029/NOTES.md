@@ -391,3 +391,22 @@ Next wake and final wake: as written under "State at 03:55 PST", plus the shimse
   same encode, with its `export:` line), look at `deliver4/face-strip.png` (an AI look), run the shimser series
   on the torch clip through `harness/bin/fasth3-cpu`, send the `result:` note. Final wake (`tf23.ready`): as
   under "State at 03:55 PST".
+
+## State at 08:16 PST 11-30 (run 3816, wake on the 07:46 PST update)
+
+- Nothing was restarted or changed. `go1029n` is alive (pid 397477): free-running forward 4 ended 07:51:16 PST
+  (50 blocks in 7148 s, 143 s a block on average, 106-308 s), its line went out at 07:51 PST (`tf4/fwd4.line`:
+  video departs, audio drifts; a first look). The torch decode of the reference clip runs since 07:51:41 PST
+  (`ref1029.py decode`, pid 2437838, about 10 CPUs at nice 10); then step D (`deliver4/crops.ready`), then E
+  (tf2, tf3; F is put off by its marker).
+- The 07:46 PST update's exabox offer (forward 3 on one other node): not taken. `submit.sh nodes` at 08:12 PST:
+  a07u08 keep-off and drained, a07u02 drained, a06u08 not in the partition, bh-glx-110-a10u02/u08/u14/u20 each
+  busy with another user's job (ours would queue behind it), a09u08 not cleared, a09u20 20 G free. A new node
+  needs a pre-check batch and a staging batch first, each behind that job: more than the roughly 1.5 h it could
+  save. `xb1029` still asks a07u08 every 5 minutes and gives up at 09:30 PST by itself (before tf2 ends).
+- Times, likely / conservative (PST): torch clip and look 08:25 / 08:50; forward-2 check 10:15 / 11:00;
+  forward-3 check 12:05 / 13:10; PARITY.txt 12:15 / 13:20 (note sent 08:16 PST).
+- o310: its three items were in run 3794's hand-off message (block time 94-108 s, exabox set up but no node,
+  new times), which the coordinator's 06:15 PST update says was posted in chat at about 06:15 PST; receipt
+  recorded in this run.
+- Next wake (`deliver4/crops.ready`) and final wake (`tf23.ready`): as under "State at 07:40 PST" above.
