@@ -12,6 +12,7 @@ namespace ttml::metal::ops::sdpa_bw::device::kv {
 struct SDPABackwardKVParams {
     AttentionMaskType mask_type{AttentionMaskType::Arbitrary};
     float dropout_probability{0.0F};
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids{std::nullopt};
 };
 
 struct SDPABackwardKVInputs {

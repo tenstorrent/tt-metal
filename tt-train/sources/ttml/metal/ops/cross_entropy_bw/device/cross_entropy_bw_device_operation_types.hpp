@@ -10,6 +10,7 @@ namespace ttml::metal::ops::cross_entropy_bw::device {
 
 struct CrossEntropyBackwardParams {
     const float scaler{1.0F};
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
 };
 
 struct CrossEntropyBackwardInputs {

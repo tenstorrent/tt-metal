@@ -7,9 +7,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <map>
+#include <random>
 #include <string>
 #include <thread>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -17,10 +21,12 @@
 
 #include "autograd/auto_context.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "models/llama.hpp"
+#include "ops/losses.hpp"
+#include "optimizers/adamw.hpp"
 #include "ttnn/command_list.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
-#include "ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/trace.hpp"
 
@@ -45,14 +51,6 @@ std::string thrown_message(const std::function<void()>& fn) {
 ttnn::Tensor add_on(const ttnn::Tensor& a, const ttnn::Tensor& b, const std::optional<CoreRangeSet>& cores) {
     constexpr ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> none{};
     return ttnn::add(a, b, std::nullopt, std::nullopt, std::nullopt, none, none, none, std::nullopt, cores);
-}
-
-// core::from_vector, tilized on this thread's sub-device.
-ttnn::Tensor placed_from_vector(
-    const std::vector<float>& values, const ttnn::Shape& shape, ttnn::distributed::MeshDevice* device) {
-    const auto row_major = core::from_vector(values, shape, device, ttnn::Layout::ROW_MAJOR);
-    return ttnn::tilize_with_zero_padding(
-        row_major, std::nullopt, std::nullopt, /* use_multicore */ true, core::sub_core_grids());
 }
 
 // Small whole numbers, exact in bfloat16 through the sums below.
@@ -128,7 +126,7 @@ TEST_F(SubDeviceSplitTest, PlacedOpsRunOnTheirSubDevice) {
     auto* device = &autograd::ctx().get_device();
     const ttnn::Shape shape({1, 1, 256, 256});
     const auto values = counting(shape.volume());
-    const auto a = placed_from_vector(values, shape, device);
+    const auto a = core::from_vector(values, shape, device);
 
     const auto on_compute = add_on(a, a, core::sub_core_grids());
     ttnn::Tensor on_collectives;
@@ -148,7 +146,7 @@ TEST_F(SubDeviceSplitTest, AnOpOnAnotherSubDeviceIsRefused) {
     auto* device = &autograd::ctx().get_device();
     const ttnn::Shape shape({1, 1, 64, 64});
     const auto values = counting(shape.volume());
-    const auto a = placed_from_vector(values, shape, device);
+    const auto a = core::from_vector(values, shape, device);
     {
         core::SubDeviceScope scope(SubDeviceId{1});
         // Without cores, binary ops run on the manager's first sub-device: right shape, wrong place.
@@ -166,7 +164,7 @@ TEST_F(SubDeviceSplitTest, AnOpOnTheWholeGridIsRefused) {
     auto* device = &autograd::ctx().get_device();
     // More tiles than sub-device 0 has cores, so an unplaced typecast spreads over the whole grid.
     const ttnn::Shape shape({1, 1, 1024, 1024});
-    const auto a = placed_from_vector(counting(shape.volume()), shape, device);
+    const auto a = core::from_vector(counting(shape.volume()), shape, device);
     EXPECT_THAT(
         thrown_message([&] { (void)ttnn::typecast(a, ttnn::DataType::FLOAT32); }),
         ::testing::AllOf(::testing::HasSubstr("Typecast"), ::testing::HasSubstr("outside sub-device 0")));
@@ -180,8 +178,8 @@ TEST_F(SubDeviceSplitTest, ChangingScopeOrdersWorkAcrossSubDevices) {
     auto* device = &autograd::ctx().get_device();
     const ttnn::Shape shape({1, 1, 2048, 2048});
     const auto values = counting(shape.volume());
-    const auto x = placed_from_vector(values, shape, device);
-    const auto one = placed_from_vector(std::vector<float>(shape.volume(), 1.0F), shape, device);
+    const auto x = core::from_vector(values, shape, device);
+    const auto one = core::from_vector(std::vector<float>(shape.volume(), 1.0F), shape, device);
     constexpr int kSteps = 6;
     for (int attempt = 0; attempt < 3; ++attempt) {
         ttnn::Tensor y = x;
@@ -204,8 +202,8 @@ TEST_F(SubDeviceSplitTest, ChangingScopeOrdersWorkIntoTheCollectiveSubDevice) {
     auto* device = &autograd::ctx().get_device();
     const ttnn::Shape shape({1, 1, 2048, 2048});
     const auto values = counting(shape.volume());
-    const auto x = placed_from_vector(values, shape, device);
-    const auto one = placed_from_vector(std::vector<float>(shape.volume(), 1.0F), shape, device);
+    const auto x = core::from_vector(values, shape, device);
+    const auto one = core::from_vector(std::vector<float>(shape.volume(), 1.0F), shape, device);
     constexpr int kSteps = 6;
     for (int attempt = 0; attempt < 3; ++attempt) {
         ttnn::Tensor y = x;
@@ -245,7 +243,7 @@ TEST_F(SubDeviceSplitTest, CapturingIntoATraceOrCommandListIsRefused) {
     // Replays don't pass the checker, so nothing would order them against the other sub-device.
     auto* device = &autograd::ctx().get_device();
     const ttnn::Shape shape({1, 1, 64, 64});
-    const auto a = placed_from_vector(counting(shape.volume()), shape, device);
+    const auto a = core::from_vector(counting(shape.volume()), shape, device);
     {
         ttnn::command_list::CommandListBuilder builder(*device);
         const auto recording = builder.record_scope();
@@ -295,10 +293,122 @@ protected:
 TEST_F(SubDeviceSplitTwoQueuesTest, WorkOnAnotherQueueIsRefused) {
     auto* device = &autograd::ctx().get_device();
     const ttnn::Shape shape({1, 1, 64, 64});
-    const auto a = placed_from_vector(counting(shape.volume()), shape, device);
+    const auto a = core::from_vector(counting(shape.volume()), shape, device);
     const auto message = thrown_message([&] {
         auto queue = ttnn::with_command_queue_id(ttnn::QueueId(1));
         (void)add_on(a, a, core::sub_core_grids());
     });
     EXPECT_THAT(message, ::testing::HasSubstr("command queue"));
+}
+
+namespace {
+
+struct StepResult {
+    std::vector<float> losses;
+    std::map<std::string, std::vector<float>> grads;
+    std::map<std::string, std::vector<float>> params;
+};
+
+// Two training steps of a two-block Llama: forward, cross-entropy, backward, AdamW. 4096 tokens make every op use
+// more cores than sub-device 0 holds, so an op that ignored ttml's placement would be refused by the checker. The
+// second block and the second step launch every program again from the program cache.
+StepResult llama_steps(bool split) {
+    auto* device = &autograd::ctx().get_device();
+    if (split) {
+        autograd::ctx().load_sub_devices(core::split_last_columns(*device, kCollectiveColumns));
+    }
+    autograd::ctx().set_seed(42);
+    models::llama::LlamaConfig config;
+    config.num_heads = 8U;
+    config.num_groups = 2U;
+    config.embedding_dim = 512U;
+    config.num_blocks = 2U;
+    config.vocab_size = 1024U;
+    config.max_sequence_length = 512U;
+    config.weight_tying = models::llama::WeightTyingType::Disabled;
+    auto model = models::llama::create(config);
+    optimizers::AdamW optimizer(model->parameters(), optimizers::AdamWConfig{});
+
+    constexpr uint32_t kBatch = 8U;
+    constexpr uint32_t kSequence = 512U;
+    std::vector<uint32_t> tokens(kBatch * kSequence);
+    std::vector<uint32_t> targets(kBatch * kSequence);
+    std::mt19937 rng(7);
+    std::uniform_int_distribution<uint32_t> token(0U, config.vocab_size - 1U);
+    std::generate(tokens.begin(), tokens.end(), [&] { return token(rng); });
+    std::generate(targets.begin(), targets.end(), [&] { return token(rng); });
+    auto x = autograd::create_tensor(core::from_vector<uint32_t, ttnn::DataType::UINT32>(
+        tokens, ttnn::Shape({kBatch, 1, 1, kSequence}), device, ttnn::Layout::ROW_MAJOR));
+    auto y = autograd::create_tensor(core::from_vector<uint32_t, ttnn::DataType::UINT32>(
+        targets, ttnn::Shape({kBatch, kSequence}), device, ttnn::Layout::ROW_MAJOR));
+
+    StepResult result;
+    for (int step = 0; step < 2; ++step) {
+        optimizer.zero_grad();
+        auto loss = ops::cross_entropy_loss((*model)(x, std::nullopt), y);
+        result.losses.push_back(core::to_vector(loss->get_value()).front());
+        loss->backward();
+        if (step == 1) {
+            for (const auto& [name, parameter] : model->parameters()) {
+                result.grads[name] = core::to_vector(parameter->get_grad());
+            }
+        }
+        optimizer.step();
+        autograd::ctx().reset_graph();
+    }
+    for (const auto& [name, parameter] : model->parameters()) {
+        result.params[name] = core::to_vector(parameter->get_value());
+    }
+    if (split) {
+        autograd::ctx().unload_sub_devices();
+    }
+    return result;
+}
+
+}  // namespace
+
+class SubDeviceLlamaTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        autograd::ctx().open_device();
+    }
+
+    void TearDown() override {
+        autograd::ctx().close_device();
+    }
+};
+
+namespace {
+
+// Each tensor of `actual` is within `tolerance` of the largest magnitude in the same tensor of `expected`.
+void expect_close(
+    const std::map<std::string, std::vector<float>>& expected,
+    const std::map<std::string, std::vector<float>>& actual,
+    float tolerance) {
+    ASSERT_EQ(actual.size(), expected.size());
+    for (const auto& [name, values] : expected) {
+        const auto& other = actual.at(name);
+        ASSERT_EQ(other.size(), values.size()) << name;
+        float scale = 0.0F;
+        float diff = 0.0F;
+        for (size_t i = 0; i < values.size(); ++i) {
+            scale = std::max(scale, std::abs(values[i]));
+            diff = std::max(diff, std::abs(values[i] - other[i]));
+        }
+        EXPECT_LE(diff, tolerance * scale + 1e-6F) << name << ": max difference " << diff << " of max " << scale;
+    }
+}
+
+}  // namespace
+
+TEST_F(SubDeviceLlamaTest, TrainingStepsOnTheComputeSubDeviceMatchTheWholeGrid) {
+    const auto whole = llama_steps(/* split */ false);
+    const auto split = llama_steps(/* split */ true);
+    // Fewer cores can change how some reductions split their work, so allow bf16 rounding, not garbage.
+    ASSERT_EQ(split.losses.size(), whole.losses.size());
+    for (size_t step = 0; step < whole.losses.size(); ++step) {
+        EXPECT_NEAR(split.losses[step], whole.losses[step], 1e-2F * std::abs(whole.losses[step])) << "step " << step;
+    }
+    expect_close(whole.grads, split.grads, 0.03F);
+    expect_close(whole.params, split.params, 0.01F);
 }

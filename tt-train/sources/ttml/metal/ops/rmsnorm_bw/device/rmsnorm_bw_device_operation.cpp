@@ -153,11 +153,12 @@ ttml::metal::ops::rmsnorm_bw::device::RMSNormBackwardDeviceOperation::tensor_ret
     uint32_t max_row_slices,
     const std::optional<ttnn::Tensor>& preallocated_da,
     const std::optional<ttnn::Tensor>& preallocated_dgamma_components,
-    const std::optional<ttnn::Tensor>& preallocated_dgate) {
+    const std::optional<ttnn::Tensor>& preallocated_dgate,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using OperationType = ttml::metal::ops::rmsnorm_bw::device::RMSNormBackwardDeviceOperation;
 
-    auto operation_attributes =
-        OperationType::operation_attributes_t{.compute_dgamma = compute_dgamma, .max_row_slices = max_row_slices};
+    auto operation_attributes = OperationType::operation_attributes_t{
+        .compute_dgamma = compute_dgamma, .max_row_slices = max_row_slices, .sub_core_grids = sub_core_grids};
     auto tensor_args = OperationType::tensor_args_t{
         .input = input_tensor,
         .gamma = gamma_tensor,

@@ -4,6 +4,7 @@
 
 #include "sdpa_fw.hpp"
 
+#include "core/sub_devices.hpp"
 #include "device/sdpa_fw_device_operation.hpp"
 
 namespace ttml::metal {
@@ -27,7 +28,8 @@ std::vector<std::optional<ttnn::Tensor>> sdpa_fw(
         return_intermediates,
         /*preallocated_intermediate=*/std::nullopt,
         /*preallocated_output=*/std::nullopt,
-        gate);
+        gate,
+        core::sub_core_grids());
 
     if (result.size() == 1U) {
         return {result[0], std::nullopt};

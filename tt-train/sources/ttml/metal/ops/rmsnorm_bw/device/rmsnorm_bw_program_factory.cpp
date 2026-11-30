@@ -165,7 +165,11 @@ rmsnorm::RowSlicePlan make_plan(const operation_attributes_t& args, const tensor
     const uint32_t bfloat16_single_tile_size_bytes = tt::tile_size(tt::DataFormat::Float16_b);
     const uint32_t float32_single_tile_size_bytes = tt::tile_size(tt::DataFormat::Float32);
     return rmsnorm::make_row_slice_plan(
-        input, gated, args.max_row_slices, [&](const uint32_t slice_tiles, const uint32_t num_slices) {
+        input,
+        compute_grid(*input.device(), args.sub_core_grids),
+        gated,
+        args.max_row_slices,
+        [&](const uint32_t slice_tiles, const uint32_t num_slices) {
             return required_l1_bytes(
                 slice_tiles,
                 num_slices,
@@ -221,12 +225,12 @@ tt::tt_metal::ProgramDescriptor RMSNormBackwardProgramFactory::create_descriptor
     uint32_t mask_w = num_inner % tt::constants::TILE_WIDTH;
 
     // Get number of free cores
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+    const auto grid_size = compute_grid(*device, args.sub_core_grids);
 
     const auto plan = make_plan(args, tensor_args);
     const uint32_t St = plan.slice_tiles;
     const uint32_t num_slices = plan.num_slices;
-    const auto cores = rmsnorm::row_slice_cores(plan, compute_with_storage_grid_size);
+    const auto cores = rmsnorm::row_slice_cores(plan, grid_size);
     const auto& all_cores = cores.all_cores;
     const auto& core_group_1 = cores.core_group_1;
     const auto& core_group_2 = cores.core_group_2;
@@ -408,7 +412,7 @@ tt::tt_metal::ProgramDescriptor RMSNormBackwardProgramFactory::create_descriptor
 
 void RMSNormBackwardProgramFactory::override_runtime_arguments(
     tt::tt_metal::Program& program,
-    const operation_attributes_t& /*operation_attributes*/,
+    const operation_attributes_t& args,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {

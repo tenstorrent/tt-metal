@@ -14,6 +14,7 @@ struct SDPAForwardParams {
     AttentionMaskType mask_type{AttentionMaskType::Causal};
     float dropout_probability{0.0F};
     bool has_gate{false};
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids{std::nullopt};
 };
 
 struct SDPAForwardInputs {

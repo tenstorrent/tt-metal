@@ -8,7 +8,9 @@
 
 namespace ttml::metal::ops::swiglu_packed_bw::device {
 
-struct SwigluPackedBwParams {};
+struct SwigluPackedBwParams {
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
+};
 
 // Backward of swiglu_packed_fw. `packed` [.., R, 2*I] = [gate | up], `dL_dh` [.., R, I];
 // produces dL_dpacked [.., R, 2*I] = [dgate | dup].

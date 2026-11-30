@@ -37,6 +37,7 @@ ttml::metal::ops::cross_entropy_fw::device::CrossEntropyForwardDeviceOperation::
 ttml_cross_entropy_fw(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& target_tensor,
-    const std::optional<ttnn::Tensor>& preallocated_output = std::nullopt);
+    const std::optional<ttnn::Tensor>& preallocated_output = std::nullopt,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::prim

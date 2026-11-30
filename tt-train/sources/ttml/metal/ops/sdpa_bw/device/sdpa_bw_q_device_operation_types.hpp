@@ -13,6 +13,7 @@ struct SDPABackwardQParams {
     AttentionMaskType mask_type{AttentionMaskType::Arbitrary};
     float dropout_probability{0.0F};
     bool has_gate{false};
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids{std::nullopt};
 };
 
 struct SDPABackwardQInputs {

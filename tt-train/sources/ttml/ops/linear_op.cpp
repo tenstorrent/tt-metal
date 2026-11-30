@@ -8,6 +8,7 @@
 #include "autograd/graph_utils.hpp"
 #include "core/compute_kernel_config.hpp"
 #include "core/distributed/distributed.hpp"
+#include "core/sub_devices.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
 #include "ttnn/operations/moreh/moreh_linear_backward/moreh_linear_backward.hpp"
@@ -124,7 +125,7 @@ autograd::TensorPtr linear_op(
     const autograd::TensorPtr& tensor, const autograd::TensorPtr& weight, const autograd::TensorPtr& bias) {
     auto out = autograd::create_tensor();
 
-    const auto grid_size = tensor->get_value().device()->compute_with_storage_grid_size();
+    const auto grid_size = core::compute_grid(*tensor->get_value().device());
     auto core_grid = std::make_optional<ttnn::CoreGrid>(grid_size.x, grid_size.y);
 
     auto value = ttnn::linear(

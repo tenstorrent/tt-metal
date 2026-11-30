@@ -13,6 +13,7 @@
 #include "autograd/tensor.hpp"
 #include "core/compute_kernel_config.hpp"
 #include "core/distributed/distributed.hpp"
+#include "core/sub_devices.hpp"
 #include "metal/operations.hpp"
 #include "ops/binary_ops.hpp"
 #include "ops/dropout_op.hpp"
@@ -117,8 +118,17 @@ autograd::TensorPtr swiglu(
 
     auto saved_linear1 = ttnn_fixed::matmul(tensor->get_value(), w1->get_value(), false, true);
     auto saved_gate = ttnn_fixed::matmul(tensor->get_value(), w3->get_value(), false, true);
-    auto saved_gated =
-        ttnn::multiply(saved_linear1, saved_gate, std::nullopt, std::nullopt, std::nullopt, no_acts, silu_lhs);
+    auto saved_gated = ttnn::multiply(
+        saved_linear1,
+        saved_gate,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        no_acts,
+        silu_lhs,
+        no_acts,
+        std::nullopt,
+        core::sub_core_grids());
     auto swiglu_result = ttnn_fixed::matmul(saved_gated, w2->get_value(), false, true);
     auto saved_linear1_for_bw = std::move(saved_linear1);
     auto saved_gate_for_bw = std::move(saved_gate);
@@ -189,7 +199,7 @@ autograd::TensorPtr swiglu(
         // Input grads: dL @ w (no transpose — w1,w3 are [H, D])
         auto dL_dtensor = ttnn_fixed::matmul(dL_dlinear1, w1->get_value());
         auto dL_dtensor_from_w3 = ttnn_fixed::matmul(dL_dgate, w3->get_value());
-        ttnn::add_(dL_dtensor, dL_dtensor_from_w3);
+        ttnn::add_(dL_dtensor, dL_dtensor_from_w3, {}, {}, {}, std::nullopt, core::sub_core_grids());
         dL_dtensor_from_w3.deallocate();
         tensor->add_grad(dL_dtensor);
         dL_dtensor.deallocate();

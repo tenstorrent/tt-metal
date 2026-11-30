@@ -5,6 +5,7 @@
 #include "matmuls.hpp"
 
 #include "core/compute_kernel_config.hpp"
+#include "core/sub_devices.hpp"
 
 namespace ttml::ttnn_fixed {
 ttnn::Tensor matmul(
@@ -13,7 +14,7 @@ ttnn::Tensor matmul(
     bool transpose_a,
     bool transpose_b,
     std::optional<ttnn::Tensor> output_tensor) {
-    const auto grid_size = a.device()->compute_with_storage_grid_size();
+    const auto grid_size = core::compute_grid(*a.device());
     auto core_grid = std::make_optional<ttnn::CoreGrid>(grid_size.x, grid_size.y);
 
     return ttnn::matmul(

@@ -112,7 +112,7 @@ tt::tt_metal::ProgramDescriptor CrossEntropyForwardProgramFactory::create_descri
     uint32_t uint32_read_page_size = tt::datum_size(tt::DataFormat::UInt32) * kPageElementsNumber;
 
     // get number of free cores
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+    const auto grid_size = compute_grid(*device, operation_attributes.sub_core_grids);
 
     // get the number of inner dimension
     uint32_t num_inner = input.logical_shape()[-1];  // (N, 1, C, H)
@@ -124,8 +124,8 @@ tt::tt_metal::ProgramDescriptor CrossEntropyForwardProgramFactory::create_descri
     uint32_t block_size = get_block_size(Wt, 4U);
 
     auto [num_cores, all_cores, core_group_1, core_group_2, num_rows_per_core_group_1, num_rows_per_core_group_2] =
-        tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, total_rows_to_process);
-    const WorkSplit split = compute_tile_row_work_split(input);
+        tt::tt_metal::split_work_to_cores(grid_size, total_rows_to_process);
+    const WorkSplit split = compute_tile_row_work_split(input, operation_attributes.sub_core_grids);
 
     // -------------------------------------------------------------------------
     // 2) Create and configure circular buffers
@@ -302,7 +302,7 @@ tt::tt_metal::ProgramDescriptor CrossEntropyForwardProgramFactory::create_descri
     // 5) Assign runtime args for each core
     // -------------------------------------------------------------------------
     // Slots as named at the top of the file; override_runtime_arguments() rewrites the addresses on every cache hit.
-    // num_rows/start_row follow from the hashed input shape.
+    // num_rows/start_row follow from the hashed input shape and sub_core_grids.
     auto& reader = program.kernels[kReaderKernelIdx];
     auto& writer = program.kernels[kWriterKernelIdx];
     for_each_core_with_work(split, [&](const CoreWork& work) {
@@ -320,11 +320,11 @@ tt::tt_metal::ProgramDescriptor CrossEntropyForwardProgramFactory::create_descri
 
 void CrossEntropyForwardProgramFactory::override_runtime_arguments(
     tt::tt_metal::Program& program,
-    const operation_attributes_t& /*operation_attributes*/,
+    const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    const WorkSplit split = compute_tile_row_work_split(tensor_args.input);
+    const WorkSplit split = compute_tile_row_work_split(tensor_args.input, operation_attributes.sub_core_grids);
 
     const uint32_t input_addr = tensor_args.input.buffer()->address();
     const uint32_t target_addr = tensor_args.target.buffer()->address();

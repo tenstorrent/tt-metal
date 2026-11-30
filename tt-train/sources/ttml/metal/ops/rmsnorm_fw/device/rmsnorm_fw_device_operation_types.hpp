@@ -14,6 +14,7 @@ struct RMSNormForwardParams {
     float epsilon{1e-6F};
     // Caps the column slices a tile-row is split into; 1 keeps whole rows, e.g. to test the paths that stream a row.
     uint32_t max_row_slices{rmsnorm::kMaxRowSlices};
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
 };
 
 struct RMSNormForwardInputs {

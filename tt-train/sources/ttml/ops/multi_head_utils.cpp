@@ -11,6 +11,7 @@
 #include "autograd/auto_context.hpp"
 #include "autograd/graph.hpp"
 #include "autograd/graph_utils.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
@@ -21,6 +22,12 @@
 namespace ttml::ops {
 
 namespace {
+
+// (B, heads, S, head_dim) -> (B, 1, S, heads * head_dim), on this thread's ttml placement.
+ttnn::Tensor concat_heads(const ttnn::Tensor& heads) {
+    return ttnn::experimental::nlp_concat_heads(
+        heads, /*memory_config=*/std::nullopt, /*runtime_rows=*/false, core::sub_core_grids());
+}
 
 // Checks that `width` splits into `num_heads` heads of a tile-aligned head_dim, and returns head_dim.
 // `op_name` and `heads_name` (what `num_heads` counts) only label the error messages.
@@ -84,7 +91,9 @@ std::tuple<autograd::TensorPtr, autograd::TensorPtr, autograd::TensorPtr> create
         /*transpose_k_heads=*/false,
         /*kv_tied=*/false,
         /*memory_config=*/std::nullopt,
-        /*optional_output_tensors=*/std::nullopt);
+        /*optional_output_tensors=*/std::nullopt,
+        /*runtime_rows=*/false,
+        core::sub_core_grids());
 
     auto out_q = autograd::create_tensor(q);
     auto out_k = autograd::create_tensor(k);
@@ -92,14 +101,26 @@ std::tuple<autograd::TensorPtr, autograd::TensorPtr, autograd::TensorPtr> create
 
     autograd::GradFunction grad_q = [out_q, out_k, out_v, qs, kvs]() {
         // (B, heads, S, head_dim) -> (B, 1, S, heads * head_dim)
-        auto grad_q = ttnn::experimental::nlp_concat_heads(out_q->get_grad());
-        auto grad_k = ttnn::experimental::nlp_concat_heads(out_k->get_grad());
-        auto grad_v = ttnn::experimental::nlp_concat_heads(out_v->get_grad());
+        auto grad_q = concat_heads(out_q->get_grad());
+        auto grad_k = concat_heads(out_k->get_grad());
+        auto grad_v = concat_heads(out_v->get_grad());
         if (kvs) {
             qs->add_grad(grad_q);
-            kvs->add_grad(ttnn::concat(std::vector<ttnn::Tensor>({grad_k, grad_v}), /* dim */ 3));
+            kvs->add_grad(ttnn::concat(
+                std::vector<ttnn::Tensor>({grad_k, grad_v}),
+                /* dim */ 3,
+                std::nullopt,
+                std::nullopt,
+                /* groups */ 1,
+                core::sub_core_grids()));
         } else {
-            qs->add_grad(ttnn::concat(std::vector<ttnn::Tensor>({grad_q, grad_k, grad_v}), /* dim */ 3));
+            qs->add_grad(ttnn::concat(
+                std::vector<ttnn::Tensor>({grad_q, grad_k, grad_v}),
+                /* dim */ 3,
+                std::nullopt,
+                std::nullopt,
+                /* groups */ 1,
+                core::sub_core_grids()));
         }
     };
 
@@ -147,13 +168,15 @@ autograd::TensorPtr split_heads(const autograd::TensorPtr& x, uint32_t num_heads
         /*transpose_k_heads=*/false,
         /*kv_tied=*/false,
         /*memory_config=*/std::nullopt,
-        /*optional_output_tensors=*/std::nullopt);
+        /*optional_output_tensors=*/std::nullopt,
+        /*runtime_rows=*/false,
+        core::sub_core_grids());
 
     auto out = autograd::create_tensor(q);
 
     autograd::GradFunction grad = [out, x]() {
         // (B, num_heads, S, E / num_heads) -> (B, 1, S, E)
-        x->add_grad(ttnn::experimental::nlp_concat_heads(out->get_grad()));
+        x->add_grad(concat_heads(out->get_grad()));
     };
 
     out->set_node(autograd::add_backward_node(std::move(grad), out, x));
@@ -170,17 +193,17 @@ autograd::TensorPtr heads_fusion(const autograd::TensorPtr& x) {
     uint32_t embedding_dim = x_shape[3];
 
     // (B, H, S, E/H) -> (B, 1, S, E)
-    auto fused_heads = ttnn::experimental::nlp_concat_heads(x->get_value());
+    auto fused_heads = concat_heads(x->get_value());
     auto out = autograd::create_tensor(fused_heads);
 
     autograd::GradFunction grad = [out, x, num_heads, batch_size, sequence_length, embedding_dim]() {
         auto grad_output = out->get_grad();
         // (B, 1, S, E) -> (B, 1, E, S)
-        auto grad_result = ttnn::transpose(grad_output, -2, -1);
+        auto grad_result = ttnn::transpose(grad_output, -2, -1, std::nullopt, 0.0F, core::sub_core_grids());
         // (B, 1, E, S) -> (B, H, E/H, S)
         grad_result = ttnn::reshape(grad_result, ttnn::Shape({batch_size, num_heads, embedding_dim, sequence_length}));
         // (B, H, E/H, S) -> (B, H, S, E/H)
-        grad_result = ttnn::transpose(grad_result, -2, -1);
+        grad_result = ttnn::transpose(grad_result, -2, -1, std::nullopt, 0.0F, core::sub_core_grids());
         x->add_grad(grad_result);
     };
 

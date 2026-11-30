@@ -13,6 +13,7 @@
 #include <variant>
 
 #include "autograd/auto_context.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn/operations/ccl/all_reduce/all_reduce.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
@@ -208,17 +209,23 @@ ttnn::Tensor synchronize_tensor(
     // gives the same bits as a multiply and then a typecast. Each reassignment of `result` frees the previous
     // intermediate.
     const bool sum_in_fp32 = reduce_dtype == ttnn::DataType::FLOAT32 && dtype != ttnn::DataType::FLOAT32;
-    ttnn::Tensor result = sum_in_fp32 ? ttnn::typecast(tensor, ttnn::DataType::FLOAT32) : tensor;
+    ttnn::Tensor result = sum_in_fp32 ? core::as_fp32(tensor) : tensor;
+    // The mean on this thread's ttml placement; every other argument at its default.
+    constexpr ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> none{};
+    const auto mean = [&](const ttnn::Tensor& sum) {
+        return ttnn::multiply(
+            sum, inv_scaler, dtype, std::nullopt, std::nullopt, none, none, none, std::nullopt, core::sub_core_grids());
+    };
     const auto scatter_dim = reduce_scatter_route_dim(tensor, cluster_axes, reduce_dtype);
     if (scatter_dim.has_value()) {
         result = ttml::ttnn_fixed::distributed::reduce_scatter(result, *scatter_dim, cluster_axes[0]);
-        result = ttnn::multiply(result, inv_scaler, dtype);
+        result = mean(result);
         return ttml::ttnn_fixed::distributed::all_gather(result, *scatter_dim, cluster_axes[0]);
     }
     for (const auto& cluster_axis : cluster_axes) {
         result = ttml::ttnn_fixed::distributed::all_reduce(result, cluster_axis);
     }
-    return ttnn::multiply(result, inv_scaler, dtype);
+    return mean(result);
 }
 
 namespace {

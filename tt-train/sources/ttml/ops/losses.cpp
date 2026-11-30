@@ -10,6 +10,7 @@
 #include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
 #include "core/compute_kernel_config.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/operations.hpp"
 #include "ops/binary_ops.hpp"
@@ -86,7 +87,7 @@ autograd::TensorPtr cross_entropy_loss(
             /* memory_config */ std::nullopt,
             /* compute_kernel_config */ core::ComputeKernelConfig::precise(),
             /* scalar */ 1.0F,
-            /* sub_core_grids */ std::nullopt,
+            core::sub_core_grids(),
             /* fast_and_approximate_mode */ false,
             /* output_layout */ std::nullopt,
             /* output */ out->get_value());

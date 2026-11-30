@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/sub_devices.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 inline uint32_t get_block_size(uint32_t num_inner, const uint32_t max_block_size = 4U) {
@@ -297,16 +298,24 @@ inline uint32_t num_tile_rows(const ttnn::Tensor& tensor) {
     return static_cast<uint32_t>(spec.physical_shape().height() / spec.tile().get_height());
 }
 
-// compute_work_split with one unit per tile row (num_tile_rows) of a TILE-layout tensor, over its device's compute
-// grid.
-inline WorkSplit compute_tile_row_work_split(const ttnn::Tensor& tensor) {
-    return compute_work_split(tensor.device()->compute_with_storage_grid_size(), num_tile_rows(tensor));
+// The grid a ttml device op splits its work over, with a corner at the origin: the device's compute grid, or the cores
+// the op was given, which must then be such a rectangle.
+inline tt::tt_metal::CoreCoord compute_grid(
+    const tt::tt_metal::IDevice& device, const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    return sub_core_grids.has_value() ? core::origin_grid(*sub_core_grids) : device.compute_with_storage_grid_size();
 }
 
-// compute_work_split with one unit per tile of a TILE-layout tensor's padded shape, over its device's compute grid.
-inline WorkSplit compute_tile_work_split(const ttnn::Tensor& tensor) {
+// compute_work_split with one unit per tile row (num_tile_rows) of a TILE-layout tensor, over compute_grid.
+inline WorkSplit compute_tile_row_work_split(
+    const ttnn::Tensor& tensor, const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt) {
+    return compute_work_split(compute_grid(*tensor.device(), sub_core_grids), num_tile_rows(tensor));
+}
+
+// compute_work_split with one unit per tile of a TILE-layout tensor's padded shape, over compute_grid.
+inline WorkSplit compute_tile_work_split(
+    const ttnn::Tensor& tensor, const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt) {
     return compute_work_split(
-        tensor.device()->compute_with_storage_grid_size(),
+        compute_grid(*tensor.device(), sub_core_grids),
         static_cast<uint32_t>(tensor.physical_volume() / tensor.tensor_spec().tile().get_tile_hw()));
 }
 

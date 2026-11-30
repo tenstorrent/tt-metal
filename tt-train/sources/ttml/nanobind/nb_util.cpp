@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "autograd/auto_context.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "tt-metalium/data_formats/bfloat16.hpp"
 #include "ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp"
@@ -160,7 +161,8 @@ ttnn::Tensor create_tensor_from_span(
     if (target_layout == tt::tt_metal::Layout::ROW_MAJOR) {
         return row_major_tensor;
     }
-    return ttnn::tilize_with_zero_padding(row_major_tensor);
+    return ttnn::tilize_with_zero_padding(
+        row_major_tensor, std::nullopt, std::nullopt, /* use_multicore */ true, ttml::core::sub_core_grids());
 }
 
 [[noreturn]] void throw_exception(

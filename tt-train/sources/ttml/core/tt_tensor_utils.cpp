@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <ttnn/tensor/types.hpp>
 
+#include "core/sub_devices.hpp"
 #include "core/xtensor_utils.hpp"
 
 namespace {
@@ -74,15 +75,19 @@ std::vector<tt::tt_metal::HostBuffer> get_as(const ttnn::Tensor& tensor) {
 namespace ttml::core {
 
 ttnn::Tensor zeros_like(const ttnn::Tensor& tensor) {
-    return ttnn::moreh_full_like(tensor, 0.F, tensor.dtype(), tensor.layout(), tensor.memory_config());
+    return ttnn::moreh_full_like(
+        tensor, 0.F, tensor.dtype(), tensor.layout(), tensor.memory_config(), sub_core_grids());
 }
 
 ttnn::Tensor ones_like(const ttnn::Tensor& tensor) {
-    return ttnn::moreh_full_like(tensor, 1.F, tensor.dtype(), tensor.layout(), tensor.memory_config());
+    return ttnn::moreh_full_like(
+        tensor, 1.F, tensor.dtype(), tensor.layout(), tensor.memory_config(), sub_core_grids());
 }
 
 ttnn::Tensor as_fp32(const ttnn::Tensor& tensor) {
-    return tensor.dtype() == ttnn::DataType::FLOAT32 ? tensor : ttnn::typecast(tensor, ttnn::DataType::FLOAT32);
+    return tensor.dtype() == ttnn::DataType::FLOAT32
+               ? tensor
+               : ttnn::typecast(tensor, ttnn::DataType::FLOAT32, std::nullopt, std::nullopt, sub_core_grids());
 }
 
 ttnn::Tensor empty(
@@ -95,7 +100,7 @@ ttnn::Tensor full(const ttnn::Shape& shape, float value, ttnn::distributed::Mesh
     // the host first (ties to even, as ttnn::full does), so the device stores what a host fill would.
     auto output = ttnn::empty(shape, dtype, ttnn::Layout::TILE, device, ttnn::DRAM_MEMORY_CONFIG);
     const float fill_value = dtype == ttnn::DataType::BFLOAT16 ? static_cast<float>(bfloat16(value)) : value;
-    return ttnn::fill(output, fill_value, ttnn::DRAM_MEMORY_CONFIG, output);
+    return ttnn::fill(output, fill_value, ttnn::DRAM_MEMORY_CONFIG, output, sub_core_grids());
 }
 
 ttnn::Tensor zeros(const ttnn::Shape& shape, ttnn::distributed::MeshDevice* device, ttnn::DataType dtype) {
@@ -152,7 +157,8 @@ ttnn::Tensor from_vector(
         output = ttnn::to_device(output, device, output_mem_config);
 
         if (layout == ttnn::TILE_LAYOUT) {
-            output = ttnn::tilize_with_zero_padding(output, output_mem_config, std::nullopt, /* multicore */ true);
+            output = ttnn::tilize_with_zero_padding(
+                output, output_mem_config, std::nullopt, /* multicore */ true, sub_core_grids());
         }
     }
 
