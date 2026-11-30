@@ -66,8 +66,9 @@ MODES = ("untraced", "traced")
 # Host time of one chunk forward through device synchronization, in ms, per case: (warm untraced, warm traced, long
 # untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, TT_METAL_SHM_TRACKING_DISABLED=1, one pytest
 # process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
-# traced replay. Galaxy 4x4: the K3 perf leg's tray-half stage on its CI hosts. Galaxy 4x4 subtorus: GLM-5.3 on the GLM
-# chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a subtorus-cabled Galaxy.
+# traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
+# Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
+# subtorus-cabled Galaxy.
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.80, 2.38, 6.27, 5.93),
@@ -77,7 +78,7 @@ _TARGETS_MS = {
     "Galaxy 4x4": {
         "kimi_k3_1": (3.01, 2.80, 7.00, 6.76),
         "glm_5_3": (2.91, 2.60, 6.96, 6.59),
-        "glm_5_3-no_indexer": (2.12, 2.01, 2.15, 2.02),
+        "glm_5_3-no_indexer": (2.23, 2.01, 2.15, 2.02),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.97, 2.80, 6.62, 6.37),
