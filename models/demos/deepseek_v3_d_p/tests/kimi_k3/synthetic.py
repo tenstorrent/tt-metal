@@ -169,7 +169,10 @@ def use_synthetic_moe(transformer, layer_states: list) -> None:
 def synthetic_state_dict(first_layer_idx: int, num_layers: int, moe_chips: int | None = None) -> dict:
     """Embedding, final norm, AttnRes queries, and per layer: norms, DSA or KDA, dense FFN. With `moe_chips` (the
     mesh's chip count) the layers past K3.1's dense ones hold `synthetic_moe_weights` in place of the dense FFN,
-    for a stack built with `KimiK31Config`."""
+    for a stack built with `KimiK31Config`.
+
+    The FFN weights (dense here, MoE in `synthetic_moe_weights`) draw from generators of their own, so a layer's
+    AttnRes queries are the same values in both builds."""
     config = hf_config()
     hidden, inter = config.hidden_size, config.intermediate_size
     mla_layers = set(KimiK3Config.mla_layer_ids())
@@ -183,10 +186,11 @@ def synthetic_state_dict(first_layer_idx: int, num_layers: int, moe_chips: int |
         if moe_chips is not None and layer_idx >= KimiK31Config.NUM_DENSE_LAYERS:
             layer.update(synthetic_moe_weights(layer_idx, moe_chips))
         else:
+            ffn_generator = torch.Generator().manual_seed(12156 + layer_idx)
             layer["ffn_weights"] = {
-                "gate_proj": _lin(generator, inter, hidden),
-                "up_proj": _lin(generator, inter, hidden),
-                "down_proj": _lin(generator, hidden, inter),
+                "gate_proj": _lin(ffn_generator, inter, hidden),
+                "up_proj": _lin(ffn_generator, inter, hidden),
+                "down_proj": _lin(ffn_generator, hidden, inter),
             }
         if layer_idx in mla_layers:
             layer["mla_weights"] = random_mla_weights(config, seed=layer_idx)

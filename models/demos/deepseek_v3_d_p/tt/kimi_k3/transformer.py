@@ -323,10 +323,6 @@ class TtKimiK3Transformer(LightweightModule):
         # The MoE layers' implementation (tt/moe_impl.py; one for the whole model): the MoE block takes a packed forward's
         # padding as a MoEBlockPacking, TtMoe as a PackedPadding (forward_packed; TtPrefillRuntime's traced path).
         self.moe_is_block = any(getattr(layer, "moe_block", False) for layer in self.layers)
-        # One set of persistent zero blocks (a traced packed forward's empty tail) for every layer.
-        self._zero_blocks = {}
-        for layer in self.layers:
-            layer.zero_blocks = self._zero_blocks
         self.norm = None
         if is_last_rank and build_tail and not kv_only_last_layer:
             self.norm = TtDistributedRmsNorm(
@@ -368,12 +364,6 @@ class TtKimiK3Transformer(LightweightModule):
         self.mesh_device.clear_loaded_sub_device_manager()
         for layer in self.layers:
             layer.release_sub_device_managers()
-        # TtPrefillRuntime.release_trace lands here too: the traced empty tail's zero blocks go with the captures.
-        # Cleared in place, as every layer holds this dict.
-        zero_blocks = getattr(self, "_zero_blocks", {})
-        for zero in zero_blocks.values():
-            ttnn.deallocate(zero)
-        zero_blocks.clear()
 
     @property
     def inbound_planes(self) -> int:
@@ -622,7 +612,8 @@ class TtKimiK3Transformer(LightweightModule):
             another's top-k, so none cross a pipeline boundary and it must be None.
         metadata / padding_config: the traced form. One ``(slot, actual_start, actual_end)`` device triple per
             chunk position replaces ``chunks`` (then None), and the runtime's persistent PackedPadding replaces the
-            one built from the chunks. Every position runs (an empty one points at a scratch slot); no acks.
+            one built from the chunks. No acks. Without ``active_chunks`` every position runs (an empty one points
+            at a scratch slot).
         active_chunks: traced form only. The first ``active_chunks`` positions hold the forward's real chunks and the
             rest are empty (validate_chunks puts empties at the tail). The empty tail skips its attention, so it
             writes no KV, index key or KDA state, and its rows pass through as in the eager form. None: every

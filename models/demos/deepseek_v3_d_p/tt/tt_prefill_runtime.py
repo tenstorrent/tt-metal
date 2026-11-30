@@ -2308,6 +2308,22 @@ class TtPrefillRuntime:
         """
         return 1
 
+    def release_captures(self) -> None:
+        """Release every trace capture this runtime holds: a packed runtime's captures for forwards with an empty
+        tail (one per real-chunk count), then the full capture. Idempotent; safe to call when use_trace is off.
+
+        The first step of release_trace(), which also drops the model's sub-device managers. Public for a harness
+        that holds several runtimes on ONE mesh: a capture is released under the sub-device managers it was captured
+        with, and the first release_trace() removes managers the models share, so such a harness calls this on every
+        runtime first and release_trace() on each after (in the runner each rank is its own process).
+        """
+        for partial in self._controllers_by_real_count.values():
+            partial.release()
+        self._controllers_by_real_count = {}
+        if self._controller is not None:
+            self._controller.release()
+            self._trace_captured = False
+
     def release_trace(self) -> None:
         """Free the captured trace segments and the sub-device managers that own them, BEFORE the
         driver closes the mesh device. Idempotent; safe to call when use_trace is off.
@@ -2326,12 +2342,7 @@ class TtPrefillRuntime:
         TtPrefillTransformer.release_sub_device_managers() itself; the runner had no equivalent, so a
         traced runner run always segfaulted at shutdown (after a fully successful chunk loop).
         """
-        for partial in self._controllers_by_real_count.values():
-            partial.release()
-        self._controllers_by_real_count = {}
-        if self._controller is not None:
-            self._controller.release()
-            self._trace_captured = False
+        self.release_captures()
         if self._trace_mtp_geometry is not None:
             self._trace_mtp_geometry.deallocate()
             self._trace_mtp_geometry = None

@@ -490,11 +490,7 @@ def _runtime(
 def _release_runtimes(pairs):
     """Every runtime's traces before any sub-device manager (the models share one mesh here), then the slabs."""
     for rt, _ in pairs:
-        for partial in rt._controllers_by_real_count.values():
-            partial.release()
-        rt._controllers_by_real_count = {}
-        if rt._controller is not None:
-            rt._controller.release()
+        rt.release_captures()
     for rt, caches in pairs:
         rt.release_trace()  # also the model's sub-device managers
         if caches.kda_states is not None:

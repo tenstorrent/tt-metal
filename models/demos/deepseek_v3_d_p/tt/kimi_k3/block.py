@@ -383,27 +383,26 @@ class TtKimiK3Block(LightweightModule):
             residual.release(hidden)
             return
 
-        # An empty chunk adds zeros: its rows pass through the residual unchanged. Shaped like a real chunk's
-        # output (same rows, dtype and layout, so the concat is uniform); validate_chunks guarantees one exists.
-        # A traced forward with an empty tail (active_chunks) takes one persistent read-only zero block instead:
-        # zeros_like writes from the host, which a capture refuses, and the warm pass of the same forward builds it.
-        # Looked up only when a position is empty, so a full forward's capture never reaches zeros_like.
-        template = next(out for out in outs if out is not None)
-        traced = ctxs[0].metadata is not None
+        # An empty chunk adds zeros: its rows pass through the residual unchanged. One zero block per layer serves
+        # every empty position, shaped like a real chunk's output (same rows, dtype and layout, so the concat is
+        # uniform); validate_chunks guarantees a real one exists. The eager and the traced form (active_chunks) build
+        # it the same way: zeros_like of a TILE bfloat16 device tensor at its own dtype is an on-device fill
+        # (full_like_impl fills on the device for bfloat8_b, bfloat16 and float32 only; integer dtypes go through the
+        # host), so a capture records it like any other op, and the warm pass of the same forward compiles its program.
+        # Built only when a position is empty, so a full forward never reaches zeros_like.
         zero = None
-        for k in range(n):
-            if outs[k] is None:
-                if not traced:
-                    outs[k] = ttnn.zeros_like(template)
-                    continue
-                if zero is None:
-                    zero = self._zero_block(template)
-                outs[k] = zero
-        attn_out = outs[0] if n == 1 else ttnn.concat(outs, dim=2)
-        if n > 1:
+        if any(out is None for out in outs):
+            zero = ttnn.zeros_like(next(out for out in outs if out is not None))
+            outs = [zero if out is None else out for out in outs]
+        if n == 1:
+            attn_out = outs[0]  # the one chunk is real: nothing to concatenate and no zero block
+        else:
+            attn_out = ttnn.concat(outs, dim=2)
             for out in outs:
                 if out is not zero:
                     ttnn.deallocate(out)
+            if zero is not None:
+                ttnn.deallocate(zero)  # once, however many positions it filled
         residual.write(attn_out)
         residual.release(hidden)
 
@@ -420,20 +419,6 @@ class TtKimiK3Block(LightweightModule):
         ttnn.deallocate(ffn_norm_out)
         residual.write(ffn_out)
         residual.release(pre_ffn)
-
-    # Persistent zero blocks for a traced packed forward's empty tail: (shape, dtype, layout, memory config) ->
-    # tensor. TtKimiK3Transformer hands every layer its one dict, so the layers share them. Built by a warm pass
-    # (outside any capture) and never written.
-    zero_blocks: Optional[dict] = None
-
-    def _zero_block(self, like) -> ttnn.Tensor:
-        if self.zero_blocks is None:
-            self.zero_blocks = {}
-        key = (tuple(like.shape), like.dtype, like.layout, str(like.memory_config()))
-        zero = self.zero_blocks.get(key)
-        if zero is None:
-            zero = self.zero_blocks[key] = ttnn.zeros_like(like)
-        return zero
 
     def _ffn_path(
         self,
