@@ -135,9 +135,10 @@ struct UnifiedRoutedExpertFfnParams {
     bool weights_tile_transposed = false;
 
     // Table-addressed weights: the kernels read every gate / up / down weight tile through the weight_pages table
-    // (one (dram_bank_id, byte_offset) entry per expert column) from gate_up_weight_source / down_weight_source
-    // instead of from per-expert weight tensors. The shapes and the tile format come from the fields below, which
-    // are all 0 / unused when the mode is off. Changes the reader and writer programs (part of the cache key).
+    // (one (dram_bank_id, byte_offset) entry per expert column) from gate_up_weight_source (and up_weight_source, if
+    // given) / down_weight_source instead of from per-expert weight tensors. The shapes and the tile format come from
+    // the fields below, which are all 0 / unused when the mode is off. Changes the reader and writer programs (part
+    // of the cache key).
     bool weights_from_pages = false;
     uint32_t gate_up_k_stride = 0;   // bytes between tile k and k + 1 of one gate / up column
     uint32_t down_k_stride = 0;      // bytes between tile k and k + 1 of one down column
@@ -243,10 +244,15 @@ struct UnifiedRoutedExpertFfnInputs {
     // weight_pages: UINT32 ROW_MAJOR, one page (row) per local expert e of 2 * (2 * n_gu + n_d) words: the gate
     // columns' entries, then up's, then down's, each entry (dram_bank_id, byte_offset) of the column's tile k = 0;
     // tile k is at byte_offset + k * k_stride in the same bank. byte_offset is relative to the source tensor's
-    // buffer address (gate / up: gate_up_weight_source, down: down_weight_source). The op reads only the sources'
-    // buffer addresses; holding them here keeps them alive.
+    // buffer address (gate: gate_up_weight_source; up: up_weight_source when given, else gate_up_weight_source;
+    // down: down_weight_source), and every read must end inside that source's allocation per bank. The op reads
+    // only the sources' buffer addresses; holding them here keeps them alive.
+    // up_weight_source (optional, table mode only): up's tiles in their own allocation (gpt-oss TP prefill: gate and
+    // up are separate tensors). Absent: up entries are relative to gate_up_weight_source, as gate's are. Being an
+    // optional tensor arg, its presence (and spec) is in the default program hash.
     std::optional<Tensor> weight_pages;
     std::optional<Tensor> gate_up_weight_source;
+    std::optional<Tensor> up_weight_source;
     std::optional<Tensor> down_weight_source;
 };
 
