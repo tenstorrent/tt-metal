@@ -100,6 +100,17 @@ def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
     assert adapter.ttnn_cache_default.startswith("/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache")
 
 
+# GLM-5.4 inherits GLM53Adapter, which runs its MoE on the MoE block; GLM-5.4 keeps TtMoe, the path it was validated on.
+def test_glm54_runs_ttmoe_while_glm53_runs_the_moe_block(monkeypatch):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_impl_of
+
+    monkeypatch.delenv("MOE_IMPL", raising=False)
+    assert moe_impl_of(GLM54Config) == "ttmoe"
+    assert moe_impl_of(GLM53Config) == "block"
+
+
 def test_adapter_gates_are_the_synthetic_seed_gates():
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
 
