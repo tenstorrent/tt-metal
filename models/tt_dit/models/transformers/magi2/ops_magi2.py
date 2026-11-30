@@ -15,8 +15,9 @@ fast). CPU references: `reference_magi2.py`.
   a log-sum-exp (it is a [max; sum] scratch buffer twice the sequence long), so correcting afterwards with
   sigmoid(lse - sink) is not possible.
 - `swiglu7`: the GPT-OSS clamped SwiGLU on separate gate / up tensors.
-- `MultiHeadMoEDense`: the preview's multi-head MoE (12 heads x 256 experts, top-6, 256 -> 1280 -> 256). Router in
-  fp32 (bf16 hi + lo weight split, so the top-k matches an fp32 router), dense routing weights, then every expert on
+- `MultiHeadMoEDense`: the preview's multi-head MoE (12 heads x 256 experts, top-6, 256 -> 1280 -> 256). Router
+  logits as an fp32 multiply-accumulate on the vector unit (ttnn.matmul's ~2^-12 rounding changes the top-6 against
+  the model's fp32 router), dense routing weights, then every expert on
   every token in chunks of `experts_per_chunk`: one gate and one up matmul over the chunk's concatenated weights,
   swiglu7, the routing weight broadcast over each expert's 1280 columns, and one down matmul that sums the chunk's
   experts. About 40x the FLOPs of routed dispatch; the routed path (gpt-oss `RoutedPrefillExperts`) is a stage 4
@@ -174,19 +175,6 @@ def swiglu7(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: flo
 
 # ---------------------------------------------------------------- multi-head MoE
 
-ROUTER_PIECES = 5
-
-
-def mantissa_pieces(t: torch.Tensor, pieces: int = ROUTER_PIECES, bits: int = 3) -> list[torch.Tensor]:
-    """t ~= sum of `pieces` tensors, each value rounded to `bits` fractional mantissa bits (<= bits + 1 significant
-    bits, exact in bf16). 5 pieces of 3 bits keep ~20 bits of t."""
-    out, rest = [], t.double()
-    for _ in range(pieces):
-        m, e = torch.frexp(rest)
-        piece = torch.ldexp(torch.round(m * 2**bits) / 2**bits, e)
-        out.append(piece.bfloat16())
-        rest = rest - piece
-    return out
 
 
 class MultiHeadMoEDense:
@@ -206,13 +194,12 @@ class MultiHeadMoEDense:
         self.router_compute = _hifi4(device)
         self.expert_compute = _hifi4(device)  # HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %)
 
-        # Router: the fp32 gate as a sum of ROUTER_PIECES bf16 pieces of at most 4 significant bits each, stacked
-        # along K against x repeated: each bf16 x piece product then has at most 12 significant bits. A bf16 hi + lo
-        # split left the same mean logit error (2.5e-4) as plain bf16 x bf16, whether summed in one matmul or from
-        # one-tile-K matmuls: the matmul keeps ~12 bits of each product. That error flipped the top-6 for 0.26 % of
-        # (token, head).
+        # Router logits as an fp32 multiply-accumulate on the vector unit, one head-dim column at a time. ttnn.matmul
+        # rounds its fp32 result to ~2^-12 relative even for exact bf16 operands (mean logit error 2.5e-4, measured
+        # with a plain bf16 x bf16 product, a bf16 hi + lo split, one-tile-K matmuls and 4-bit mantissa pieces alike),
+        # which flipped the top-6 for 0.26 % of (token, head) against the model's fp32 router.
         g_t = gate.float().transpose(1, 2).unsqueeze(0)  # [1, H, d, E]
-        self.gate_pieces = _replicated(torch.cat(mantissa_pieces(g_t), dim=2), device, ttnn.bfloat16)
+        self.gate_rows = [_replicated(g_t[:, :, j : j + 1], device, ttnn.float32) for j in range(d)]
         self.bias = _replicated(expert_bias.float().view(1, h, 1, e), device, ttnn.float32)
         self.iota = _replicated(torch.arange(e, dtype=torch.float32).view(1, 1, 1, e), device, ttnn.float32)
 
@@ -238,12 +225,12 @@ class MultiHeadMoEDense:
     def route(self, x_heads: ttnn.Tensor, debug: dict | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """x_heads [1, H, S, d] bf16 -> (dense routing weights [1, H, S, E] fp32, top-k indices [1, H, S, K]).
         `debug`, if given, receives the logits, scores and selection scores."""
-        logits = ttnn.matmul(
-            ttnn.concat([x_heads] * ROUTER_PIECES, dim=-1),
-            self.gate_pieces,
-            dtype=ttnn.float32,
-            compute_kernel_config=self.router_compute,
-        )
+        h, s = x_heads.shape[1], x_heads.shape[2]
+        x32 = ttnn.typecast(x_heads, ttnn.float32)
+        logits = None
+        for j, g_row in enumerate(self.gate_rows):
+            term = ttnn.multiply(ttnn.slice(x32, [0, 0, 0, j], [1, h, s, j + 1]), g_row)
+            logits = term if logits is None else ttnn.add(logits, term)
         scores = ttnn.sigmoid(logits)
         selection = ttnn.add(scores, self.bias)
         _, indices = ttnn.topk(selection, k=self.top_k, dim=-1, sorted=True)
