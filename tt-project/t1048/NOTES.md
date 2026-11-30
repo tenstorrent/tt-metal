@@ -25,6 +25,10 @@ no_push: renders, drivers and a table only. Nothing lands from this task.
 ## State
 - 05:45 PST 11-30: scripts written, input checks pass for all six labels, post script dry-run on made-up numbers.
   Chain launched as `ttp detach chain1048` (see chain1048.results for one line a job, chain1048.log for the detail).
+- 05:43 PST 11-30: first job submitted, blx04 broker job 620 (turbo-served.1), behind jobs 616-619 of other tasks and
+  projects (users and earlier jobs go first). Detached chain pid 1182086; its rc file:
+  tt-project/state/runs/3796/chain1048.rc; job ids per try: chain1048.state. Plan note posted 05:46 PST.
+- Hand-off of run 3796: waiting on the chain (probe: `tt-project/t1048/wait1048.sh`). No clip rendered yet.
 
 ## Next steps (the wake after `wait1048.sh` passes)
 1. `cat tt-project/t1048/chain1048.results tt-project/t1048/chain1048.labels`; a label that did not end 0: quote the
