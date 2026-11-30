@@ -8,33 +8,29 @@ import torch
 import ttnn
 from models.demos.vision.generative.stable_diffusion.wormhole.common import SD_L1_SMALL_SIZE
 from models.demos.vision.generative.stable_diffusion.wormhole.sd_helper_funcs import get_reference_vae
-from models.demos.vision.generative.stable_diffusion.wormhole.tt.vae.ttnn_vae_configs import (
-    MIDBLOCK_RESNET_NORM_NUM_BLOCKS,
-    UPBLOCK_RESNET_NORM_NUM_BLOCKS,
-)
 from models.demos.vision.generative.stable_diffusion.wormhole.tt.vae.ttnn_vae_resnet import ResnetBlock
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": SD_L1_SMALL_SIZE}], indirect=True)
 @pytest.mark.parametrize(
-    "input_channels, input_height, input_width, out_channels, norm_num_blocks, block, block_id, resnet_block_id",
+    "input_channels, input_height, input_width, out_channels, block, block_id, resnet_block_id",
     [
         # fmt: off
-        (512, 64, 64, 512, MIDBLOCK_RESNET_NORM_NUM_BLOCKS[0], "mid", None, 0),
-        (512, 64, 64, 512, MIDBLOCK_RESNET_NORM_NUM_BLOCKS[1], "mid", None, 1),
-        (512, 64, 64, 512, UPBLOCK_RESNET_NORM_NUM_BLOCKS[0][0], "up", 0, 0),
-        (512, 64, 64, 512, UPBLOCK_RESNET_NORM_NUM_BLOCKS[0][1], "up", 0, 1),
-        (512, 64, 64, 512, UPBLOCK_RESNET_NORM_NUM_BLOCKS[0][2], "up", 0, 2),
-        (512, 128, 128, 512, UPBLOCK_RESNET_NORM_NUM_BLOCKS[1][0], "up", 1, 0),
-        (512, 128, 128, 512, UPBLOCK_RESNET_NORM_NUM_BLOCKS[1][1], "up", 1, 1),
-        (512, 128, 128, 512, UPBLOCK_RESNET_NORM_NUM_BLOCKS[1][2], "up", 1, 2),
-        (512, 256, 256, 256, UPBLOCK_RESNET_NORM_NUM_BLOCKS[2][0], "up", 2, 0),
-        (256, 256, 256, 256, UPBLOCK_RESNET_NORM_NUM_BLOCKS[2][1], "up", 2, 1),
-        (256, 256, 256, 256, UPBLOCK_RESNET_NORM_NUM_BLOCKS[2][2], "up", 2, 2),
-        (256, 512, 512, 128, UPBLOCK_RESNET_NORM_NUM_BLOCKS[3][0], "up", 3, 0),
-        (128, 512, 512, 128, UPBLOCK_RESNET_NORM_NUM_BLOCKS[3][1], "up", 3, 1),
-        (128, 512, 512, 128, UPBLOCK_RESNET_NORM_NUM_BLOCKS[3][2], "up", 3, 2),
+        (512, 64, 64, 512, "mid", None, 0),
+        (512, 64, 64, 512, "mid", None, 1),
+        (512, 64, 64, 512, "up", 0, 0),
+        (512, 64, 64, 512, "up", 0, 1),
+        (512, 64, 64, 512, "up", 0, 2),
+        (512, 128, 128, 512, "up", 1, 0),
+        (512, 128, 128, 512, "up", 1, 1),
+        (512, 128, 128, 512, "up", 1, 2),
+        (512, 256, 256, 256, "up", 2, 0),
+        (256, 256, 256, 256, "up", 2, 1),
+        (256, 256, 256, 256, "up", 2, 2),
+        (256, 512, 512, 128, "up", 3, 0),
+        (128, 512, 512, 128, "up", 3, 1),
+        (128, 512, 512, 128, "up", 3, 2),
         # fmt: on
     ],
 )
@@ -44,7 +40,6 @@ def test_vae_resnet(
     input_height,
     input_width,
     out_channels,
-    norm_num_blocks,
     block,
     block_id,
     resnet_block_id,
@@ -71,8 +66,6 @@ def test_vae_resnet(
         input_height,
         input_width,
         out_channels,
-        norm_num_blocks[0],
-        norm_num_blocks[1],
     )
 
     # Prepare ttnn input

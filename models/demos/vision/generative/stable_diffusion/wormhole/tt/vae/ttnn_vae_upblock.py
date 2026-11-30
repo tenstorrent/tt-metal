@@ -18,7 +18,6 @@ class UpDecoderBlock:
         out_channels,
         output_height,
         output_width,
-        resnet_norm_blocks=[(1, 1), (1, 1), (1, 1)],
     ):
         self.device = device
         self.resnets = []
@@ -31,8 +30,6 @@ class UpDecoderBlock:
                     input_height,
                     input_width,
                     out_channels,
-                    resnet_norm_blocks[i][0],
-                    resnet_norm_blocks[i][1],
                 )
             )
 

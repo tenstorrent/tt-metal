@@ -45,7 +45,7 @@ class transformer_2d_model:
         norm_num_groups = 32
         (
             self.gn_expected_input_sharded_memory_config,
-            self.group_norm_core_grid,
+            _,
         ) = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
             device=self.device,
             num_channels=in_channels,
@@ -56,38 +56,20 @@ class transformer_2d_model:
         )
 
         if not self.fallback_on_groupnorm:
-            if self.gn_expected_input_sharded_memory_config.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
-                num_cores_across_channel = self.group_norm_core_grid.y
-            elif self.gn_expected_input_sharded_memory_config.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
-                num_cores_across_channel = 1
-            else:
-                num_cores_across_channel = int(self.group_norm_core_grid.x * self.group_norm_core_grid.y)
-
-            parameters.norm.weight = ttnn.create_group_norm_weight_bias_rm(
-                ttnn.to_torch(parameters.norm.weight), in_channels, num_cores_across_channel
-            )
-            parameters.norm.bias = ttnn.create_group_norm_weight_bias_rm(
-                ttnn.to_torch(parameters.norm.bias), in_channels, num_cores_across_channel
-            )
             parameters.norm.weight = ttnn.from_torch(
-                parameters.norm.weight,
+                ttnn.to_torch(parameters.norm.weight).reshape(1, 1, 1, -1),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             parameters.norm.bias = ttnn.from_torch(
-                parameters.norm.bias,
+                ttnn.to_torch(parameters.norm.bias).reshape(1, 1, 1, -1),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-
-            self.norm_input_mask = ttnn.create_group_norm_input_mask(
-                in_channels, norm_num_groups, num_cores_across_channel, ttnn.bfloat8_b
-            )
-            self.norm_input_mask = ttnn.to_device(self.norm_input_mask, device)
 
         parameters.proj_out.weight, parameters.proj_out.bias = permute_conv_parameters(
             parameters.proj_out.weight, parameters.proj_out.bias
@@ -190,11 +172,10 @@ class transformer_2d_model:
             input_tensor=hidden_states,
             num_groups=norm_num_groups,
             epsilon=eps,
-            input_mask=self.norm_input_mask,
             weight=self.parameters.norm.weight,
             bias=self.parameters.norm.bias,
+            inplace=True,
             memory_config=hidden_states.memory_config(),
-            core_grid=self.group_norm_core_grid,
         )
         hidden_states = ttnn.reshape(
             hidden_states, (1, 1, self.batch_size * self.input_height * self.input_width, in_channels)

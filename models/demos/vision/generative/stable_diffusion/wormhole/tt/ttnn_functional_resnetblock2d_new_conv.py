@@ -122,7 +122,7 @@ class resnetBlock2D:
 
         (
             self.first_gn_expected_input_sharded_memory_config,
-            self.first_group_norm_core_grid,
+            _,
         ) = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
             device=self.device,
             num_channels=in_channels,
@@ -133,7 +133,7 @@ class resnetBlock2D:
         )
         (
             self.second_gn_expected_input_sharded_memory_config,
-            self.second_group_norm_core_grid,
+            _,
         ) = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
             device=self.device,
             num_channels=out_channels,
@@ -147,87 +147,23 @@ class resnetBlock2D:
         self.output_width = self.conv2_input_width
         assert self.input_height == self.output_height
         assert self.input_width == self.output_width
-        out_channels = parameters.conv1.bias.shape[-1]
-        in_channels = parameters.conv1.weight.shape[1]
 
         if not self.fallback_on_groupnorm:
-            if (
-                self.first_gn_expected_input_sharded_memory_config.memory_layout
-                == ttnn.TensorMemoryLayout.BLOCK_SHARDED
-            ):
-                num_cores_across_channel = self.first_group_norm_core_grid.y
-            elif (
-                self.first_gn_expected_input_sharded_memory_config.memory_layout
-                == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
-            ):
-                num_cores_across_channel = 1
-            else:
-                num_cores_across_channel = int(self.first_group_norm_core_grid.x * self.first_group_norm_core_grid.y)
-
-            self.parameters.norm1.weight = ttnn.create_group_norm_weight_bias_rm(
-                ttnn.to_torch(self.parameters.norm1.weight), in_channels, num_cores_across_channel
-            )
-            self.parameters.norm1.bias = ttnn.create_group_norm_weight_bias_rm(
-                ttnn.to_torch(self.parameters.norm1.bias), in_channels, num_cores_across_channel
-            )
-
-            self.norm1_input_mask = ttnn.create_group_norm_input_mask(
-                in_channels, self.groups, num_cores_across_channel, ttnn.bfloat8_b
-            )
-            self.norm1_input_mask = ttnn.to_device(self.norm1_input_mask, device)
-
-            self.parameters.norm1.weight = ttnn.from_torch(
-                self.parameters.norm1.weight,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            self.parameters.norm1.bias = ttnn.from_torch(
-                self.parameters.norm1.bias,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            if (
-                self.second_gn_expected_input_sharded_memory_config.memory_layout
-                == ttnn.TensorMemoryLayout.BLOCK_SHARDED
-            ):
-                num_cores_across_channel = self.second_group_norm_core_grid.y
-            elif (
-                self.second_gn_expected_input_sharded_memory_config.memory_layout
-                == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
-            ):
-                num_cores_across_channel = 1
-            else:
-                num_cores_across_channel = int(self.second_group_norm_core_grid.x * self.second_group_norm_core_grid.y)
-
-            self.parameters.norm2.weight = ttnn.create_group_norm_weight_bias_rm(
-                ttnn.to_torch(self.parameters.norm2.weight), out_channels, num_cores_across_channel
-            )
-            self.parameters.norm2.bias = ttnn.create_group_norm_weight_bias_rm(
-                ttnn.to_torch(self.parameters.norm2.bias), out_channels, num_cores_across_channel
-            )
-            self.parameters.norm2.weight = ttnn.from_torch(
-                self.parameters.norm2.weight,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            self.parameters.norm2.bias = ttnn.from_torch(
-                self.parameters.norm2.bias,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-
-            self.norm2_input_mask = ttnn.create_group_norm_input_mask(
-                out_channels, self.groups, num_cores_across_channel, ttnn.bfloat8_b
-            )
-            self.norm2_input_mask = ttnn.to_device(self.norm2_input_mask, device)
+            for norm in (self.parameters.norm1, self.parameters.norm2):
+                norm.weight = ttnn.from_torch(
+                    ttnn.to_torch(norm.weight).reshape(1, 1, 1, -1),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                norm.bias = ttnn.from_torch(
+                    ttnn.to_torch(norm.bias).reshape(1, 1, 1, -1),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
             self.parameters.time_emb_proj.weight = weight_to_bfp8(self.parameters.time_emb_proj.weight)
             self.parameters.time_emb_proj.bias = weight_to_bfp8(self.parameters.time_emb_proj.bias)
 
@@ -272,12 +208,11 @@ class resnetBlock2D:
         hidden_states = ttnn.group_norm(
             hidden_states,
             num_groups=groups,
-            input_mask=self.norm1_input_mask,
             weight=self.parameters.norm1.weight,
             bias=self.parameters.norm1.bias,
             epsilon=eps,
+            inplace=True,
             memory_config=ttnn.get_memory_config(hidden_states),
-            core_grid=self.first_group_norm_core_grid,
         )
         hidden_states = ttnn.reshape(
             hidden_states,
@@ -387,12 +322,11 @@ class resnetBlock2D:
         hidden_states = ttnn.group_norm(
             hidden_states,
             num_groups=groups,
-            input_mask=self.norm2_input_mask,
             weight=self.parameters.norm2.weight,
             bias=self.parameters.norm2.bias,
             epsilon=eps,
+            inplace=True,
             memory_config=self.second_gn_expected_input_sharded_memory_config,
-            core_grid=self.second_group_norm_core_grid,
         )
         hidden_states = ttnn.reshape(
             hidden_states,

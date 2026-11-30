@@ -2,11 +2,6 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-from models.demos.vision.generative.stable_diffusion.wormhole.tt.vae.ttnn_vae_configs import (
-    GROUPNORM_DECODER_NUM_BLOCKS,
-    MIDBLOCK_RESNET_NORM_NUM_BLOCKS,
-    UPBLOCK_RESNET_NORM_NUM_BLOCKS,
-)
 from models.demos.vision.generative.stable_diffusion.wormhole.tt.vae.ttnn_vae_decoder import ConvBlock, VaeDecoder
 
 
@@ -35,11 +30,8 @@ class Vae:
             midblock_in_channels=512,
             output_height=output_height,
             output_width=output_width,
-            midblock_norm_blocks=MIDBLOCK_RESNET_NORM_NUM_BLOCKS,
             upblock_out_channels=[512, 512, 256, 128],
             upblock_out_dimensions=[128, 256, 512, 512],
-            upblock_norm_blocks=UPBLOCK_RESNET_NORM_NUM_BLOCKS,
-            norm_num_blocks=GROUPNORM_DECODER_NUM_BLOCKS,
         )
 
         self.post_quant_conv = ConvBlock(

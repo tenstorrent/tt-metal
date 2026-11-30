@@ -5,18 +5,19 @@
 import ttnn
 
 
-def prepare_group_norm(device, in_channels, core_grid, torch_weights, torch_bias, num_groups=32):
-    num_cores_across_channel = core_grid.y
+def prepare_group_norm(device, torch_weights, torch_bias):
     weights = ttnn.from_torch(
-        ttnn.create_group_norm_weight_bias_rm(torch_weights, in_channels, num_cores_across_channel),
+        torch_weights.reshape(1, 1, 1, -1),
         device=device,
         dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     bias = ttnn.from_torch(
-        ttnn.create_group_norm_weight_bias_rm(torch_bias, in_channels, num_cores_across_channel),
+        torch_bias.reshape(1, 1, 1, -1),
         device=device,
         dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 

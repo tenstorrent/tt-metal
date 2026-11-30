@@ -187,7 +187,7 @@ class UNet2DConditionModel:
         self.norm_num_groups = 32
         (
             self.gn_expected_input_sharded_memory_config,
-            self.group_norm_core_grid,
+            _,
         ) = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
             device=self.device,
             num_channels=self.conv_out_in_channels,
@@ -198,37 +198,20 @@ class UNet2DConditionModel:
         )
 
         if not self.fallback_on_groupnorm:
-            if self.gn_expected_input_sharded_memory_config.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
-                num_cores_across_channel = self.group_norm_core_grid.y
-            elif self.gn_expected_input_sharded_memory_config.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
-                num_cores_across_channel = 1
-            else:
-                num_cores_across_channel = int(self.group_norm_core_grid.x * self.group_norm_core_grid.y)
-
-            self.parameters.conv_norm_out.weight = ttnn.create_group_norm_weight_bias_rm(
-                ttnn.to_torch(self.parameters.conv_norm_out.weight), self.conv_out_in_channels, num_cores_across_channel
-            )
-            self.parameters.conv_norm_out.bias = ttnn.create_group_norm_weight_bias_rm(
-                ttnn.to_torch(self.parameters.conv_norm_out.bias), self.conv_out_in_channels, num_cores_across_channel
-            )
             self.parameters.conv_norm_out.weight = ttnn.from_torch(
-                self.parameters.conv_norm_out.weight,
+                ttnn.to_torch(self.parameters.conv_norm_out.weight).reshape(1, 1, 1, -1),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             self.parameters.conv_norm_out.bias = ttnn.from_torch(
-                self.parameters.conv_norm_out.bias,
+                ttnn.to_torch(self.parameters.conv_norm_out.bias).reshape(1, 1, 1, -1),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            self.norm_input_mask = ttnn.create_group_norm_input_mask(
-                self.conv_out_in_channels, self.norm_num_groups, num_cores_across_channel, ttnn.bfloat8_b
-            )
-            self.norm_input_mask = ttnn.to_device(self.norm_input_mask, device)
 
         # breakpoint()
         # self.gn_expected_input_sharded_memory_config = update_gn_expected_input_sharded_memory_config_and_grid_size(self.gn_expected_input_sharded_memory_config, self.group_norm_grid_size, self.norm_num_groups, in_channels)
@@ -589,11 +572,10 @@ class UNet2DConditionModel:
                 sample,
                 num_groups=norm_num_groups,
                 epsilon=norm_eps,
-                input_mask=self.norm_input_mask,
                 weight=self.parameters.conv_norm_out.weight,
                 bias=self.parameters.conv_norm_out.bias,
+                inplace=True,
                 memory_config=self.gn_expected_input_sharded_memory_config,
-                core_grid=self.group_norm_core_grid,
             )
         sample = ttnn.reshape(
             sample,

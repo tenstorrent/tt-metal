@@ -8,18 +8,15 @@ import torch
 import ttnn
 from models.demos.vision.generative.stable_diffusion.wormhole.common import SD_L1_SMALL_SIZE
 from models.demos.vision.generative.stable_diffusion.wormhole.sd_helper_funcs import get_reference_vae
-from models.demos.vision.generative.stable_diffusion.wormhole.tt.vae.ttnn_vae_configs import (
-    MIDBLOCK_RESNET_NORM_NUM_BLOCKS,
-)
 from models.demos.vision.generative.stable_diffusion.wormhole.tt.vae.ttnn_vae_midblock import MidBlock
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": SD_L1_SMALL_SIZE}], indirect=True)
 @pytest.mark.parametrize(
-    "input_channels, input_height, input_width, norm_num_blocks",
+    "input_channels, input_height, input_width",
     [
-        (512, 64, 64, MIDBLOCK_RESNET_NORM_NUM_BLOCKS),
+        (512, 64, 64),
     ],
 )
 def test_vae_midblock(
@@ -27,7 +24,6 @@ def test_vae_midblock(
     input_channels,
     input_height,
     input_width,
-    norm_num_blocks,
     is_ci_env,
     is_ci_v2_env,
     model_location_generator,
@@ -47,7 +43,6 @@ def test_vae_midblock(
         input_channels,
         input_height,
         input_width,
-        norm_num_blocks,
     )
 
     # Prepare ttnn input

@@ -8,16 +8,13 @@ import torch
 import ttnn
 from models.demos.vision.generative.stable_diffusion.wormhole.common import SD_L1_SMALL_SIZE
 from models.demos.vision.generative.stable_diffusion.wormhole.sd_helper_funcs import get_reference_vae
-from models.demos.vision.generative.stable_diffusion.wormhole.tt.vae.ttnn_vae_configs import (
-    UPBLOCK_RESNET_NORM_NUM_BLOCKS,
-)
 from models.demos.vision.generative.stable_diffusion.wormhole.tt.vae.ttnn_vae_upblock import UpDecoderBlock
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": SD_L1_SMALL_SIZE}], indirect=True)
 @pytest.mark.parametrize(
-    "input_channels, input_height, input_width, out_channels, output_height, output_width, resnet_norm_blocks, block_id",
+    "input_channels, input_height, input_width, out_channels, output_height, output_width, block_id",
     [
         (
             512,
@@ -26,7 +23,6 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
             512,
             128,
             128,
-            UPBLOCK_RESNET_NORM_NUM_BLOCKS[0],
             0,
         ),
         (
@@ -36,7 +32,6 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
             512,
             256,
             256,
-            UPBLOCK_RESNET_NORM_NUM_BLOCKS[1],
             1,
         ),
         (
@@ -46,7 +41,6 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
             256,
             512,
             512,
-            UPBLOCK_RESNET_NORM_NUM_BLOCKS[2],
             2,
         ),
         (
@@ -56,7 +50,6 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
             128,
             512,
             512,
-            UPBLOCK_RESNET_NORM_NUM_BLOCKS[3],
             3,
         ),
     ],
@@ -69,7 +62,6 @@ def test_vae_upblock(
     out_channels,
     output_height,
     output_width,
-    resnet_norm_blocks,
     block_id,
     is_ci_env,
     is_ci_v2_env,
@@ -94,7 +86,6 @@ def test_vae_upblock(
         out_channels,
         output_height,
         output_width,
-        resnet_norm_blocks,
     )
 
     # Prepare ttnn input

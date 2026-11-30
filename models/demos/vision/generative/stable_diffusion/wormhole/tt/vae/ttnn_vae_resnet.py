@@ -20,8 +20,6 @@ class ResnetBlock:
         input_height,
         input_width,
         out_channels,
-        norm1_num_blocks=1,
-        norm2_num_blocks=1,
     ):
         self.device = device
         self.in_channels = in_channels
@@ -29,15 +27,11 @@ class ResnetBlock:
         self.input_width = input_width
 
         # groupnorm 1
-        self.norm1_num_blocks = norm1_num_blocks
-        self.norm1_grid_core = ttnn.CoreGrid(y=4, x=8) if in_channels == 128 else ttnn.CoreGrid(y=8, x=8)
         (
             self.norm1_weights,
             self.norm1_bias,
         ) = prepare_group_norm(
             self.device,
-            in_channels,
-            self.norm1_grid_core,
             torch_resnet.norm1.weight,
             torch_resnet.norm1.bias,
         )
@@ -53,15 +47,11 @@ class ResnetBlock:
         )
 
         # groupnorm 2
-        self.norm2_num_blocks = norm2_num_blocks
-        self.norm2_grid_core = ttnn.CoreGrid(y=4, x=8) if out_channels == 128 else ttnn.CoreGrid(y=8, x=8)
         (
             self.norm2_weights,
             self.norm2_bias,
         ) = prepare_group_norm(
             self.device,
-            out_channels,
-            self.norm2_grid_core,
             torch_resnet.norm2.weight,
             torch_resnet.norm2.bias,
         )
@@ -106,10 +96,7 @@ class ResnetBlock:
             weight=self.norm1_weights,
             bias=self.norm1_bias,
             epsilon=GROUPNORM_EPSILON,
-            core_grid=self.norm1_grid_core,
-            dtype=ttnn.bfloat16,
             inplace=False,
-            num_out_blocks=self.norm1_num_blocks,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
@@ -123,10 +110,7 @@ class ResnetBlock:
             weight=self.norm2_weights,
             bias=self.norm2_bias,
             epsilon=GROUPNORM_EPSILON,
-            core_grid=self.norm2_grid_core,
-            dtype=ttnn.bfloat16,
             inplace=False,
-            num_out_blocks=self.norm2_num_blocks,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 

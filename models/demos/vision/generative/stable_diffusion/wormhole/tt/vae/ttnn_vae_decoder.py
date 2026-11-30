@@ -25,11 +25,8 @@ class VaeDecoder:
         output_height,
         output_width,
         midblock_in_channels,
-        midblock_norm_blocks,
         upblock_out_channels,
         upblock_out_dimensions,
-        upblock_norm_blocks,
-        norm_num_blocks=16,
     ):
         self.device = device
 
@@ -50,7 +47,6 @@ class VaeDecoder:
             midblock_in_channels,
             input_height,
             input_width,
-            midblock_norm_blocks,
         )
         midblock_out_channels = midblock_in_channels
 
@@ -69,20 +65,15 @@ class VaeDecoder:
                     upblock_out_channels[i + 1],
                     upblock_out_dimensions[i + 1],
                     upblock_out_dimensions[i + 1],
-                    upblock_norm_blocks[i],
                 )
             )
 
         # groupnorm
-        self.norm_num_blocks = norm_num_blocks
-        self.norm_grid_core = ttnn.CoreGrid(y=4, x=8)
         (
             self.norm_weights,
             self.norm_bias,
         ) = prepare_group_norm(
             self.device,
-            upblock_out_channels[-1],
-            self.norm_grid_core,
             torch_decoder.conv_norm_out.weight,
             torch_decoder.conv_norm_out.bias,
         )
@@ -115,10 +106,7 @@ class VaeDecoder:
             num_groups=GROUPNORM_GROUPS,
             weight=self.norm_weights,
             bias=self.norm_bias,
-            core_grid=self.norm_grid_core,
-            dtype=ttnn.bfloat16,
             inplace=False,
-            num_out_blocks=self.norm_num_blocks,
             epsilon=GROUPNORM_EPSILON,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )

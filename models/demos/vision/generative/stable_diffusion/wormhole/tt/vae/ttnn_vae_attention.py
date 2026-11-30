@@ -18,15 +18,11 @@ class Attention:
         self.compute_config = get_default_compute_config(device)
 
         # groupnorm
-        self.norm_num_blocks = 1
-        self.norm_grid_core = ttnn.CoreGrid(y=4, x=8) if in_channels == 128 else ttnn.CoreGrid(y=8, x=8)
         (
             self.norm_weights,
             self.norm_bias,
         ) = prepare_group_norm(
             self.device,
-            in_channels,
-            self.norm_grid_core,
             torch_attention.group_norm.weight,
             torch_attention.group_norm.bias,
         )
@@ -112,10 +108,7 @@ class Attention:
             weight=self.norm_weights,
             bias=self.norm_bias,
             epsilon=GROUPNORM_EPSILON,
-            core_grid=self.norm_grid_core,
-            dtype=ttnn.bfloat16,
             inplace=False,
-            num_out_blocks=self.norm_num_blocks,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
