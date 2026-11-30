@@ -419,6 +419,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                  "cfgs": [{"id": c, "name": F.CFG[c][0], "rec_bytes": F.CFG[c][3], "layers": LBC[c]} for c in range(5)], "modes": ["exact"], "fmt": "raw",
                  "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "prefix_cache": PREFIX, "small_delta": SMALL, "ckpt_multi": CKPT_MULTI, "xconv": XCONV, "ckpt_grid_max": CKPT_GRID_MAX, "evict_w": EVICT_W, "epoch": os.urandom(4).hex()}
         _qo_seen, _qo_cache = {}, {}  # P_SDF queue order state (pf_two_node/p_queue_order.py)
+        _zend_saved = [None]
         idle_limit = float(os.environ.get("P_SERVE_IDLE", "3600"))
         max_serve = int(os.environ.get("P_SERVE_MAX", "1000"))
         served = 0
@@ -670,6 +671,10 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 except Exception:  # noqa: BLE001
                     pass
                 n = int(meta["n"])
+                if _zend_saved[0] is not None:  # (end of a per-request tail override: back to the session's mode)
+                    ZEND[0], _zend_saved[0] = _zend_saved[0], None
+                if ZCC[0] and ZEND[0] and meta.get("zc_tail") and not PREFIX:  # pfrate 11-30 (gate record sets): D asks for a TAIL-mode state (at the cap) in a no-tail session; only without the resident store (its entries are per mode)
+                    _zend_saved[0], ZEND[0] = ZEND[0], False
                 align = int(meta.get("cap_align") or 0)
                 ids = np.asarray(ids_, dtype=np.int64)
                 end, cap, chunks = plan(n, align)
