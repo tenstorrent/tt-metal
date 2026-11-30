@@ -2611,6 +2611,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Each step's video and audio endpoint `r` for two-time conditioning; None for single-time."""
         return None
 
+    def _timestep_rows(
+        self, timestep: torch.Tensor, endpoint: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
+
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
         """Per-step model state a subclass swaps in ahead of forward `step`; nothing by default."""
 
@@ -3505,17 +3510,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             }
             return slot_levels(slot_roles, **level_kwargs), slot_levels(slot_roles, **endpoint_kwargs)
 
-        def upload_levels(levels: tuple[torch.Tensor, torch.Tensor | None]) -> None:
-            timestep, endpoint = levels
+        def upload_levels(levels: tuple[torch.Tensor, torch.Tensor | None]) -> bool:
+            timestep, endpoint = self._timestep_rows(*levels)
             self._tt_timestep.update(
-                timestep.reshape(1, 1, -1, 1), traced=traced, dtype=ttnn.float32, device=self.mesh_device
+                timestep.reshape(1, 1, *timestep.shape), traced=traced, dtype=ttnn.float32, device=self.mesh_device
             )
             if endpoint is not None:
                 self._tt_endpoint_timestep.update(
-                    endpoint.reshape(1, 1, -1, 1), traced=traced, dtype=ttnn.float32, device=self.mesh_device
+                    endpoint.reshape(1, 1, *endpoint.shape), traced=traced, dtype=ttnn.float32, device=self.mesh_device
                 )
+            return endpoint is not None
 
-        upload_levels(step_levels(0))
+        has_endpoint = upload_levels(step_levels(0))
         # Every step's adaLN tables in one projection a block (one FSDP gather of its weight a denoise, not a step);
         # each forward then picks its step's rows by an embedding lookup. The stacked rows are padded to
         # ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them). The
@@ -3532,10 +3538,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     f"{ADALN_PREPARED_ROWS // num_slots} steps or precompute_adaln_modulation=False"
                 )
 
+            step_rows = [self._timestep_rows(*lv) for lv in levels]
+
             def stacked(k: int) -> ttnn.Tensor:
-                rows = torch.cat([lv[k].reshape(-1) for lv in levels])
-                rows = torch.nn.functional.pad(rows, (0, ADALN_PREPARED_ROWS - rows.numel()))
-                return from_torch(rows.reshape(1, 1, -1, 1), device=self.mesh_device, dtype=ttnn.float32)
+                rows = torch.cat([sr[k] for sr in step_rows])
+                rows = torch.nn.functional.pad(rows, (0, 0, 0, ADALN_PREPARED_ROWS - rows.shape[0]))
+                return from_torch(rows.reshape(1, 1, *rows.shape), device=self.mesh_device, dtype=ttnn.float32)
 
             def modulation_row_indices(i: int) -> dict:
                 rows = torch.arange(i * num_slots, (i + 1) * num_slots, dtype=torch.int32)
@@ -3557,7 +3565,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     # Inside the scope, so the FSDP gather pair of the projection is freed with the steps' pairs;
                     # inside the try, so a failed prepare releases the tables already built.
                     stacked_ts = stacked(0)
-                    stacked_ep = None if endpoints is None else stacked(1)
+                    stacked_ep = stacked(1) if has_endpoint else None
                     transformer.prepare_modulation(stacked_ts, stacked_ep)
                     ttnn.deallocate(stacked_ts)
                     if stacked_ep is not None:
@@ -3589,7 +3597,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                             pad_to=rung,
                             traced=traced,
                             **tilerow_kwargs,
-                            **({} if endpoints is None else {"endpoint_timestep": self._tt_endpoint_timestep.value}),
+                            **({"endpoint_timestep": self._tt_endpoint_timestep.value} if has_endpoint else {}),
                             **(modulation_row_indices(i) if precompute_adaln_modulation else {}),
                         )
                     except RuntimeError as err:
