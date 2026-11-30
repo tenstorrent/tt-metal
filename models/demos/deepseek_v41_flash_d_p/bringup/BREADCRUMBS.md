@@ -1894,3 +1894,61 @@ chunk_program PAGE_MULTI, the embedding fork) is byte-identical to the batching 
 - Per-chunk values: none touched (kernel-internal changes only; topk's addresses already go in as runtime args).
 - Cores: unchanged for every op (no grid change).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MB.P1A --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`
+
+## MB.P1 test attempt 1 (2026-11-30): stopped, ledger misconfiguration (no code change)
+- The task asks for a NEW tool, `tests/test_cross_branch.py` (+ `tests/cross_branch_common.py`), listed under the task's
+  `paths:`, but it is `role: test`. For that role `orchestrator.py:705` `allowed_paths` returns only `task["tests"]` (none
+  set) + the common paths, so the brief allowed only the bringup docs. Any test file written here fails the step's diff
+  check ("changed files outside the allowed paths"). The previous attempt's gate failed for the same reason: pytest
+  "file or directory not found: tests/test_cross_branch.py".
+- The role-test freeze (pass with BRINGUP_IMPL=reference, fail with BRINGUP_IMPL=stub) also does not fit: it is a sha256
+  record tool for the device model, not a component test.
+- Fix for the overseer/owner (tasks.yaml, not mine to edit): make MB.P1 a role that takes `paths:` (e.g. `role: perf` or
+  `implement`, as MB.P1A), or add `tests: [models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py,
+  models/demos/deepseek_v41_flash_d_p/tests/cross_branch_common.py]`. The other units (determinism, ladder, skip
+  positions, no-rebuild) passed in attempt 0's gate output, with no model change since.
+- No device run, no per-chunk value touched.
+
+## MB.P1 test attempt 3 (2026-11-30): stopped again, same ledger misconfiguration (no code change)
+- OV-59 says MB.P1's role was changed to perf, but tasks.yaml:6570 still has `role: test` and this brief (attempt 3,
+  role test) still allows only the bringup docs + knowledge_use. `tests/test_cross_branch.py` is still not writable;
+  writing it would fail the diff check. Nothing written outside the allowed paths; no device run, no gate run (the
+  cross_branch unit cannot pass without the file; the other four units were already green in attempt 0 on the same code).
+- Needed: apply the role change (perf, as MB.P1A) or a `tests:` entry in tasks.yaml, then re-brief.
+
+## MB.P1 test attempt 4 (2026-11-30): stopped, unchanged ledger misconfiguration (no code change)
+- Same as attempts 1 and 3: tasks.yaml:6570 still `role: test`, brief (attempt 4, role test) allows only the bringup docs
+  + knowledge_use; `tests/test_cross_branch.py` does not exist and cannot be written. No device run, no gate run.
+- The OV-59 role change (-> perf) has evidently not been applied to tasks.yaml (perhaps queued until the run stops). The
+  orchestrator keeps re-briefing role test. Re-briefing will not help until the ledger changes.
+
+## MB.P1 perf attempt 1 (2026-11-30): the cross-branch single-request record (test only, no model change)
+- Expected saving per chunk: none, device 0 ms / host 0 ms (the task is a new record tool + the new baseline; no tt/ or op
+  change). Needs the full model because the gate's unit is a 40-layer record; it shares the accept gate's one load
+  (BATCH_SHARED, BATCH_LAYERS full, as the ladder / determinism).
+- New: `tests/test_cross_branch.py` + `tests/cross_branch_common.py` (host helpers: sha256, record JSON, compare). Uses
+  only the framework's model API (batch.device_model, new_state / load_prefix / load_tokens, harness.begin_chunk,
+  embed / layer / final_norm / to_host, window snapshot_host, compress by_config): copyable to model_bringup_batching.
+- Workload: prefix 40960 (8 x 5120 = 5 x 8192; the only common multiple below the s56320 golden's 56320 tokens), then
+  one chunk [40960, 40960 + BRINGUP_CHUNK), all 40 layers, DECODER_SKIP off, shipped defaults. Golden (rung `last`):
+  compressed KV / index keys / top-k / candidates are the golden's own [0, 40960). Gotcha: the golden snapshots
+  its fixed-size state (window_kv, compress_partial, engram_tail) only at 51200 (metadata state_snapshots), so the
+  window ring is the 51200 snapshot's (same ring phase, 40960 % 128 == 0): a fixed deterministic stand-in, not the
+  true window at 40960. The record is an identity check across branches, not accuracy (no golden layer dump exists
+  for chunk 8 either: only chunk_10 has layer files). Engram tails from load_tokens(golden ids [0, 40960)).
+- Entries: layer_Lxx (to_host of each layer's output, packed streams + pre, fp32 natural order, all chips),
+  final_hidden, Lxx.0_window_kv_snapshot (every chip's served 128-row snapshot), Lxx.<compress config> (the chunk's
+  rows [start/r, end/r)), Lxx.engram_tail. Run twice on fresh states in one process -> cross_branch_repeat_mismatch_<chunk>.
+  Record: /scratch/$USER/bringup/deepseek_v41_flash_d_p/cross_branch/<CROSS_LABEL>.json; CROSS_REF_LABEL compares.
+- 8192: this branch ran 8192 single-request chunks before (MB.1.c8192 fresh walls, BREADCRUMBS MB.1), so no evidence
+  it cannot; not run here (MB.P1x runs it: one load per chunk per gate).
+- Per-chunk values touched: none (test only; the chunk start 40960 goes in through the model's normal begin_chunk / layer
+  calls).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MB.P1 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`
+- Gate `MB.P1 --check` (one run, after the last edit): PASS. cross_branch_compared_5120 = 91 (40 layer outputs, the
+  final hidden, 40 window snapshots, compress_kv / index_k r2 of L2 / L8 / L14 and r1 of L20, engram tails of L1 / L14),
+  cross_branch_repeat_mismatch_5120 = 0, determinism 0, err_final_hidden 0.1339 (limit 0.2422), top5 1.0,
+  builds after warm-up 0, ids uploads 0, steady tok/s 63.9k (p1024000) .. 74.0k (p51200). The unit took 71 s on the
+  shared model (run 0 41 s, run 1 30 s). Record: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/cross_branch/mb_p1_5120.json
+  (dnijemcevic/model_bringup f21556cc610, no code files dirty). `orchestrator measure` not run: ab_mode none, no switch,
+  no model change (it would only cost another load).

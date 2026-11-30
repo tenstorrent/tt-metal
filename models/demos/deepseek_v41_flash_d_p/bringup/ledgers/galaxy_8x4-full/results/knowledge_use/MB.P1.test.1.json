@@ -1,0 +1,29 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [
+  "A task whose role is 'test' gets only task['tests'] + the common paths as writable (orchestrator.py:705); its 'paths:' are ignored. MB.P1 lists the new test_cross_branch.py under 'paths:' with role test and no 'tests:', so the file the task asks for cannot be written without failing the diff check. Needs role perf/implement or a 'tests:' entry."
+ ],
+ "overseer": [
+  {
+   "id": "OV-57",
+   "answer": "n/a",
+   "evidence": "OV-57 covers serving-path program builds and the ids re-upload. This step is test-only and changes no model code. Attempt 0's gate shows program_builds_after_warmup_serving* = 0 and ids_uploads_per_chunk* = 0."
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MB.P1",
+  "role": "test",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-11-30T22:35:33",
+  "head": "a75ecbfc824",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MB.P1.test.1.json"
+  ]
+ }
+}

@@ -1,0 +1,34 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [
+  "OV-59's role change (test -> perf) did not reach the ledger: tasks.yaml:6570 still has 'role: test', and attempt 3's brief is still role test with only the docs writable. The test file the task asks for (tests/test_cross_branch.py, tests/cross_branch_common.py) still cannot be written."
+ ],
+ "overseer": [
+  {
+   "id": "OV-57",
+   "answer": "n/a",
+   "evidence": "This test-only task changes no serving-path code. The no-rebuild unit (program_builds_after_warmup_serving* == 0, ids_uploads_per_chunk* == 0) belongs to this gate and was green on the same code."
+  },
+  {
+   "id": "OV-59",
+   "answer": "disagree",
+   "evidence": "The note says the role is now perf, but tasks.yaml:6570 still reads 'role: test' and this brief is 'role test (attempt 3)', with allowed paths that leave out test_cross_branch.py. Nothing changed for the agent, so I stopped again without writing the file."
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MB.P1",
+  "role": "test",
+  "attempt": 3,
+  "agent": "bringup-engineer",
+  "t": "2026-11-30T22:36:37",
+  "head": "a75ecbfc824",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MB.P1.test.3.json"
+  ]
+ }
+}

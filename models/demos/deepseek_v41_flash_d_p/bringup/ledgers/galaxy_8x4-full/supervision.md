@@ -783,3 +783,5 @@
 - 22:1x switched to this branch; rebuilt. QUEUED MB.P1A (port a4a2644508b's ttnn/ttnn/bringup fixes: kernel API ports +
   DS41-416), MB.P1 (baseline: 5120 accuracy rung last, ladder, cold no-rebuild + tests/test_cross_branch.py, record
   mb_p1_5120), MB.P1x (record mb_p1_8192). validate: valid.
+- 22:22 MB.P1A PASS -> a75ecbfc824, ACCEPTED (same files / changes as batching a4a2644508b; determinism 0.0, states 0.0 at 5120). MB.P1 next.
+- 22:4x MB.P1: my ledger error (role test may write only its tests: key, not paths) -> attempt 1 stopped with evidence, attempt 2 aborted; role -> perf (validate: valid), OV-59 closed; resume --attempts 3.

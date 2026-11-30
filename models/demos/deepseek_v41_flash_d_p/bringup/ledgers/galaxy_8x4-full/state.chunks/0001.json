@@ -3905,6 +3905,103 @@
    "MB.NCL#test_skip_positions": "PASS"
   }
  },
+ "MB.P1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "628f0d7f358fe3d2f590d08789272f6c76673794",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "676b6c8b-abfb-4432-8389-562cab25d0dc"
+  },
+  "attempt": 1,
+  "attempts": 2,
+  "duration_s": 2.8,
+  "history": [
+   {
+    "s": 668.3,
+    "status": "FAIL",
+    "t": "2026-11-30T22:34:48"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-11-30T22:35:59",
+    "why": "ledger error (mine): role test cannot write the task's paths; role changed to perf; nothing for the agent to change"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-11-30T22:37:09"
+   },
+   {
+    "attempt": 4,
+    "from": "STOPPED",
+    "role": "test",
+    "status": "RESUMED",
+    "t": "2026-11-30T22:38:20"
+   },
+   {
+    "reused": [
+     "MB.P1#test_determinism"
+    ],
+    "s": 445.5,
+    "status": "FAIL",
+    "t": "2026-11-30T22:46:56"
+   },
+   {
+    "reused": [
+     "MB.P1#test_determinism",
+     "MB.P1#test_cross_branch",
+     "MB.P1#test_ladder",
+     "MB.P1#test_skip_positions",
+     "MB.P1#test_no_rebuild"
+    ],
+    "s": 2.8,
+    "status": "PASS",
+    "t": "2026-11-30T23:06:12"
+   }
+  ],
+  "last_run": "2026-11-30T23:06:09",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/MB.P1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "MB.P1#test_determinism",
+    "MB.P1#test_cross_branch",
+    "MB.P1#test_ladder",
+    "MB.P1#test_skip_positions",
+    "MB.P1#test_no_rebuild"
+   ],
+   "units": {
+    "MB.P1#test_cross_branch": "f7fb1e97c8061e35",
+    "MB.P1#test_determinism": "2cb6a321232867e5",
+    "MB.P1#test_ladder": "ea7e05f4de4bfcb7",
+    "MB.P1#test_no_rebuild": "5fcabb1f7840344a",
+    "MB.P1#test_skip_positions": "b189097e146a3a75"
+   }
+  },
+  "started": "2026-11-30T23:06:07",
+  "status": "PASS",
+  "units": {
+   "MB.P1#test_cross_branch": "PASS",
+   "MB.P1#test_determinism": "PASS",
+   "MB.P1#test_ladder": "PASS",
+   "MB.P1#test_no_rebuild": "PASS",
+   "MB.P1#test_skip_positions": "PASS"
+  },
+  "waiting": null
+ },
  "MB.P1A": {
   "agent": {
    "defs": {
@@ -7841,310 +7938,5 @@
    "X.5#test_positions": "PASS",
    "X.5#test_skip_positions": "PASS"
   }
- },
- "X.6": {
-  "agent": {
-   "defs": {
-    "models/demos/common/bringup/agents/bringup-engineer.md": {
-     "blob": "592203d1364e20d30b11e752804d818787b5365a",
-     "dirty": false
-    },
-    "models/demos/common/bringup/briefs/brief.md": {
-     "blob": "3a81858569143578c4beac9c613747508e11748f",
-     "dirty": false
-    },
-    "models/demos/common/bringup/briefs/roles.yaml": {
-     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
-     "dirty": false
-    }
-   },
-   "model": "claude-opus-5-5",
-   "session_id": "6ef2dd0e-994e-4d7b-b378-8a630ecbd5fd"
-  },
-  "attempt": 3,
-  "attempts": 2,
-  "duration_s": 2.8,
-  "history": [
-   {
-    "reused": [
-     "X.6#test_determinism",
-     "X.6#test_skip_positions"
-    ],
-    "s": 325.3,
-    "status": "FAIL",
-    "t": "2026-11-18T21:53:57"
-   },
-   {
-    "status": "ABORTED",
-    "t": "2026-11-18T21:54:11",
-    "why": "overseer: X.6's units all passed; the gate failed on metric names the overseer wrote wrong in tasks.yaml (framework/ledger), nothing to fix in code"
-   },
-   {
-    "reused": [
-     "X.6#test_determinism",
-     "X.6#test_profile",
-     "X.6#test_profile.3.0",
-     "X.6#test_profile.4.0",
-     "X.6#test_profile.5.0",
-     "X.6#test_profile.6.0",
-     "X.6#test_skip_positions"
-    ],
-    "s": 2.0,
-    "status": "FAIL",
-    "t": "2026-11-18T21:54:41"
-   },
-   {
-    "reused": [
-     "X.6#test_determinism",
-     "X.6#test_profile",
-     "X.6#test_profile.3.0",
-     "X.6#test_profile.4.0",
-     "X.6#test_profile.5.0",
-     "X.6#test_profile.6.0"
-    ],
-    "s": 335.3,
-    "status": "PASS",
-    "t": "2026-11-18T22:00:44"
-   },
-   {
-    "attempt": 3,
-    "from": "RUNNING",
-    "role": "fix",
-    "status": "RESUMED",
-    "t": "2026-11-18T22:41:01"
-   },
-   {
-    "reused": [
-     "X.6#test_determinism",
-     "X.6#test_profile",
-     "X.6#test_profile.3.0",
-     "X.6#test_profile.4.0",
-     "X.6#test_profile.5.0",
-     "X.6#test_profile.6.0",
-     "X.6#test_skip_positions"
-    ],
-    "s": 2.8,
-    "status": "PASS",
-    "t": "2026-11-18T22:42:21"
-   }
-  ],
-  "last_run": "2026-11-18T22:42:19",
-  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/X.6.log",
-  "rc": 0,
-  "reason": [],
-  "role": "fix",
-  "stamp": {
-   "reused": [
-    "X.6#test_determinism",
-    "X.6#test_profile",
-    "X.6#test_profile.3.0",
-    "X.6#test_profile.4.0",
-    "X.6#test_profile.5.0",
-    "X.6#test_profile.6.0",
-    "X.6#test_skip_positions"
-   ],
-   "units": {
-    "X.6#test_determinism": "3e78fbc18d60f5da",
-    "X.6#test_profile": "bff0e548ad36f867",
-    "X.6#test_profile.3.0": "e6a126a131a68845",
-    "X.6#test_profile.4.0": "e23ab6a0aad38d62",
-    "X.6#test_profile.5.0": "dd58b3be718239b7",
-    "X.6#test_profile.6.0": "46bd694833364013",
-    "X.6#test_skip_positions": "cdac6dc5f572c6a3"
-   }
-  },
-  "started": "2026-11-18T22:42:16",
-  "status": "PASS",
-  "units": {
-   "X.6#test_determinism": "PASS",
-   "X.6#test_profile": "PASS",
-   "X.6#test_profile.3.0": "PASS",
-   "X.6#test_profile.4.0": "PASS",
-   "X.6#test_profile.5.0": "PASS",
-   "X.6#test_profile.6.0": "PASS",
-   "X.6#test_skip_positions": "PASS"
-  },
-  "waiting": null
- },
- "X.7": {
-  "agent": {
-   "defs": {
-    "models/demos/common/bringup/agents/bringup-engineer.md": {
-     "blob": "592203d1364e20d30b11e752804d818787b5365a",
-     "dirty": false
-    },
-    "models/demos/common/bringup/briefs/brief.md": {
-     "blob": "3a81858569143578c4beac9c613747508e11748f",
-     "dirty": false
-    },
-    "models/demos/common/bringup/briefs/roles.yaml": {
-     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
-     "dirty": false
-    }
-   },
-   "model": "claude-opus-5-5",
-   "session_id": "4fd07b49-6100-4f1a-99d8-29d993f09fa2"
-  },
-  "attempt": 2,
-  "attempts": 1,
-  "duration_s": 2.1,
-  "history": [
-   {
-    "s": 437.5,
-    "status": "FAIL",
-    "t": "2026-11-18T23:43:22"
-   },
-   {
-    "reused": [
-     "X.7#test_determinism",
-     "X.7"
-    ],
-    "s": 2.1,
-    "status": "PASS",
-    "t": "2026-11-18T23:45:05"
-   }
-  ],
-  "last_run": "2026-11-18T23:45:03",
-  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/X.7.log",
-  "rc": 0,
-  "reason": [],
-  "role": "fix",
-  "stamp": {
-   "reused": [
-    "X.7#test_determinism",
-    "X.7"
-   ],
-   "units": {
-    "X.7": "ec0d0eef7536ec0b",
-    "X.7#test_determinism": "071106c60a760f03"
-   }
-  },
-  "started": "2026-11-18T23:45:01",
-  "status": "PASS",
-  "units": {
-   "X.7": "PASS",
-   "X.7#test_determinism": "PASS"
-  },
-  "waiting": null
- },
- "X.8": {
-  "ab_pending": null,
-  "agent": {
-   "defs": {
-    "models/demos/common/bringup/agents/bringup-engineer.md": {
-     "blob": "592203d1364e20d30b11e752804d818787b5365a",
-     "dirty": false
-    },
-    "models/demos/common/bringup/briefs/brief.md": {
-     "blob": "3a81858569143578c4beac9c613747508e11748f",
-     "dirty": false
-    },
-    "models/demos/common/bringup/briefs/roles.yaml": {
-     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
-     "dirty": false
-    }
-   },
-   "model": "claude-opus-5-5",
-   "session_id": "9f896d7d-c4ab-4b03-abc4-bb1c667f5e5a"
-  },
-  "attempt": 1,
-  "attempts": 0,
-  "duration_s": 270.9,
-  "history": [
-   {
-    "reused": [
-     "X.8#test_determinism",
-     "X.8#test_profile",
-     "X.8#test_skip_positions",
-     "X.8#test_profile.4.0"
-    ],
-    "s": 270.9,
-    "status": "PASS",
-    "t": "2026-11-19T00:44:09"
-   }
-  ],
-  "last_run": "2026-11-19T00:44:06",
-  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/X.8.log",
-  "rc": 0,
-  "reason": [],
-  "role": "perf",
-  "stamp": {
-   "reused": [
-    "X.8#test_determinism",
-    "X.8#test_profile",
-    "X.8#test_skip_positions",
-    "X.8#test_profile.4.0"
-   ],
-   "units": {
-    "X.8#test_determinism": "f7bbca4bdd16f8a0",
-    "X.8#test_profile": "9cd03c07a580e44c",
-    "X.8#test_profile.4.0": "59dfb4f7210c158b",
-    "X.8#test_skip_positions": "7dac43d9ca25c14b",
-    "X.8#test_skip_positions.5.0": "fa3bddbb96966792"
-   }
-  },
-  "started": "2026-11-19T00:39:35",
-  "status": "PASS",
-  "units": {
-   "X.8#test_determinism": "PASS",
-   "X.8#test_profile": "PASS",
-   "X.8#test_profile.4.0": "PASS",
-   "X.8#test_skip_positions": "PASS",
-   "X.8#test_skip_positions.5.0": "PASS"
-  },
-  "waiting": "apply X.8 or not? A/B table at /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/ab/X.8/table.md; the gate with the change on would PASS (no `ab` switch in tasks.yaml: the change is measured on only); then: python -m models.demos.common.bringup.orchestrator decide --task X.8 --accept|--reject --spec /home/dnijemcevic/repos/tt-metal/models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml, and resume"
- },
- "X.9": {
-  "ab_pending": [
-   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
-   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/X.9.json",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/X.9_census_tagentic.json",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/X.9_census_tcode.json",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/X.9_census_tmath.json",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/X.9_census_tmultilingual.json",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/X.9_census_tprose.json",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/X.9.perf.1.json",
-   "models/demos/deepseek_v41_flash_d_p/tests/perf/census_texts.py"
-  ],
-  "agent": {
-   "defs": {
-    "models/demos/common/bringup/agents/bringup-engineer.md": {
-     "blob": "592203d1364e20d30b11e752804d818787b5365a",
-     "dirty": false
-    },
-    "models/demos/common/bringup/briefs/brief.md": {
-     "blob": "3a81858569143578c4beac9c613747508e11748f",
-     "dirty": false
-    },
-    "models/demos/common/bringup/briefs/roles.yaml": {
-     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
-     "dirty": false
-    }
-   },
-   "model": "claude-opus-5-5",
-   "session_id": "044c2274-b4f0-42e4-a6c3-0999021d8d55"
-  },
-  "attempt": 1,
-  "history": [
-   {
-    "by": "owner, on the 06:47 check",
-    "status": "PASS",
-    "t": "2026-11-19T06:55:00"
-   }
-  ],
-  "last_run": "2026-11-19T06:55:00",
-  "note": "OWNER 2026-11-19: accepted on the gate check of 05:49-06:47 (all 11 units PASS, merged from the unit stamps); no re-run for the stale code key of later framework / test-only commits",
-  "reason": [],
-  "role": "perf",
-  "started": "2026-11-19T06:49:20",
-  "status": "PASS",
-  "waiting": null
- },
- "_run": {
-  "branch": "dnijemcevic/model_bringup",
-  "created": "2026-10-26T10:41:59",
-  "name": "run1",
-  "repo": "/home/dnijemcevic/repos/tt-metal"
  }
 }
