@@ -15,6 +15,11 @@ from .fused_decode.boundary import PendingBoundary
 from .fused_decode.config import DECODE_BOUNDARY_FUSE_CONSUMER
 from .mlp import MLP
 
+# GPT_OSS_PREFILL_RESIDUAL_BF16=1 (gpt-oss-20b release settings): the prefill embedding in bf16 (model.py) and the
+# post-MoE residual add of the replicated prefill (DecoderLayer.__call__) in bf16. The sequence-parallel prefill
+# (_prefill_forward_sp: prompts of model.py PREFILL_SP_MIN_SEQ tokens and more on a single-row Blackhole mesh, QuietBox
+# 2 included) keeps its bf8 in-place post-MoE add, so the layers after the first read a bf8 residual and gather bf8
+# rows there, as when the release settings were evaluated.
 PREFILL_RESIDUAL_BF16 = os.environ.get("GPT_OSS_PREFILL_RESIDUAL_BF16") == "1"
 from .rms_norm import RMSNorm
 
@@ -312,6 +317,7 @@ class DecoderLayer:
         x = self.post_attention_layernorm(residual)
         moe_rows = self.mlp.prefill_sequence_parallel(x, cluster_axis, batch_size)
         x.deallocate(True)
+        # bf8 in place whatever GPT_OSS_PREFILL_RESIDUAL_BF16 (PREFILL_RESIDUAL_BF16 above)
         hidden = ttnn.add(residual, moe_rows, output_tensor=moe_rows)
         residual.deallocate(True)
         return hidden

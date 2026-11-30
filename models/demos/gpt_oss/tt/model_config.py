@@ -324,6 +324,14 @@ class ModelArgs:
             return GptOssLazyStateDict(weights_path, head_dim, convert_to_meta_format=True)
 
         # Eager load: HF reference models (convert_to_meta_format=False) and GPT_OSS_EAGER_HF_LOAD=1.
+        if convert_to_meta_format and os.environ.get("GPT_OSS_DENSE_ROUNDED_DECODE", "").strip():
+            # The GPTQ-rounded dense weights are served only by the lazy state dict (utils/lazy_state_dict.py), while
+            # the TT caches are named by them (weight_source.dense_rounded_tag): an eager build would write checkpoint
+            # values into those caches, which later runs would load as the rounded weights.
+            raise ValueError(
+                "GPT_OSS_EAGER_HF_LOAD=1 does not apply GPT_OSS_DENSE_ROUNDED_DECODE; unset one of them "
+                "(GPT_OSS_DENSE_ROUNDED_DECODE= turns the rounded dense weights off)"
+            )
         # from_pretrained dequantizes the MXFP4 experts to bf16 (torch_dtype=bfloat16 makes every
         # other float tensor bf16 too), so the state dict needs no further dtype pass.
         model = AutoModelForCausalLM.from_pretrained(
