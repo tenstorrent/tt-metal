@@ -3614,7 +3614,7 @@ class MiniMaxH3Pipeline:
         return SOL_DEFAULT_ON_REF.get(safetensors_header_digest(self.transformer_file))
 
     def _sol_t2va_jobs(self) -> Mapping[tuple[str, int], int]:
-        """The `policy.SOL_DEFAULT_ON_T2VA` entry of a t2va pipeline's weights: its jobs with a longer default."""
+        """The `policy.SOL_DEFAULT_ON_T2VA` entry of a t2va pipeline's weights: its jobs with a length of their own."""
         if self.task != "t2va" or self.transformer_file is None:
             return {}
         return SOL_DEFAULT_ON_T2VA.get(safetensors_header_digest(self.transformer_file), {})
@@ -3655,7 +3655,7 @@ class MiniMaxH3Pipeline:
                 return True
             max_frames = ref_jobs[job]
         elif max_frames is not None and not after_lowres:
-            max_frames = max(max_frames, self._sol_t2va_jobs().get(job, 0))
+            max_frames = self._sol_t2va_jobs().get(job, max_frames)
         long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
         one = keyframes and num_latent_frames in map(video_latent_num_frames, schedule.one_dense_step_frames)
         return long or schedule.is_dense_step(step) and not (one and step > 0)
