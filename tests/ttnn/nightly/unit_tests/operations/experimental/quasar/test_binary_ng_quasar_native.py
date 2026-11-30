@@ -3521,18 +3521,19 @@ def test_native_prediction_tables_cover_their_cases():
 #
 # OpConfig lowers each of these ops to the FPU or the SFPU kernel with an activation chain on a, on b or on the result.
 # In bf16 rsub, the logical ops, ldexp, logaddexp, logaddexp2, squared_difference, bias_gelu and hypot run the FPU
-# kernel, and so does divide in fast and approximate mode. In fp32 the logical ops, ldexp, logaddexp, logaddexp2 and
-# squared_difference run the SFPU kernel. pow runs the SFPU kernel with no chain, in both formats. Each case clears the
-# program cache, so that it builds its own program, checks that the program bound kernels_qsr and no kernels_dfb, and
-# compares the output with a model of the chain on the operands as the device holds them.
+# kernel, and so does divide in fast and approximate mode. In fp32 rsub, the logical ops, ldexp, logaddexp, logaddexp2
+# and squared_difference run the SFPU kernel. pow, atan2 and the compares run the SFPU kernel with no chain, in both
+# formats. Each case clears the program cache, so that it builds its own program, checks that the program bound
+# kernels_qsr and no kernels_dfb, and compares the output with a model of the chain on the operands as the device holds
+# them.
 #
 # The model of each step: the FPU adds and subtracts as _fpu_add_bf16 says, and multiplies with rounding to nearest
 # even. In bf16 the SFPU square drops the low 16 bits of its fp32 product. NEG, NEZ and EXP2 of an integer are exact,
 # so the logical ops and ldexp are exact. In fp32 the SFPU adds, subtracts and multiplies with rounding to nearest
 # even. A step that approximates (SQRT, EXP, LOG, EXP2, LOG2, GELU, RECIP) takes the device's own unary op on the
 # model's input to that step: the unary op runs the same SFPU function in its own program, so the model holds the
-# binary op's chain to it bit for bit. pow is one SFPU function with no unary twin: it is held to its measured bound
-# against torch.pow on the device operands.
+# binary op's chain to it bit for bit. A compare writes 1 or 0, so it is exact. pow and atan2 are each one SFPU function
+# with no unary twin: each is held to its measured bound against torch on the device operands.
 
 _CHAIN_SHAPE = (12 * 32, 24 * 32)  # 288 tiles, 9 per cluster: one full FPU batch and a short one, two SFPU batches
 _CHAIN_B_SHAPE = {"tt": _CHAIN_SHAPE, "row": (1, 24 * 32), "col": (12 * 32, 1), "scalar": (1, 1)}
@@ -3553,9 +3554,12 @@ def _chain_memory_config(form):
     )
 
 
-_CHAIN_SCALAR = {"signed": 0.75, "logical": 1.0, "ldexp": 2.0, "div": 1.25}
+_CHAIN_SCALAR = {"signed": 0.75, "logical": 1.0, "ldexp": 2.0, "div": 1.25, "cmp": 0.5}
 # pow's bound: the largest ULP distance from torch.pow on the device operands, on Quasar (ttsim v1.16.0).
 _POW_ULP = {"bfloat16": 1, "float32": 3}
+# atan2's bound: the largest ULP distance from torch.atan2 on the device operands, on Quasar (ttsim v1.17.0).
+_ATAN2_ULP = {"bfloat16": 2, "float32": 3}
+_COMPARES = {"eq": torch.eq, "ne": torch.ne, "lt": torch.lt, "le": torch.le, "gt": torch.gt, "ge": torch.ge}
 
 
 def _chain_operands(domain, a_shape, b_shape):
@@ -3573,6 +3577,14 @@ def _chain_operands(domain, a_shape, b_shape):
         b = torch.where(torch.rand(b_shape, generator=gen) < 0.5, -1.0, 1.0) * uniform(b_shape, 0.5, 4)
     elif domain == "pow":
         a, b = uniform(a_shape, 0.25, 4), uniform(b_shape, 0.25, 2)
+    elif domain == "cmp":
+        # Halves in [-2, 2], each moved by -2^-20, 0 or 2^-20: in fp32 about one pair in 27 is equal, and the pairs that
+        # differ only below bit 16 fail a compare of truncated operands. bf16 rounds most of them back to the halves.
+        # The scalar 0.5 is one of the values.
+        a = torch.randint(-4, 5, a_shape, generator=gen).float() / 2
+        b = torch.randint(-4, 5, b_shape, generator=gen).float() / 2
+        a = a + torch.randint(-1, 2, a_shape, generator=gen).float() * 2**-20
+        b = b + torch.randint(-1, 2, b_shape, generator=gen).float() * 2**-20
     return a, b
 
 
@@ -3601,7 +3613,11 @@ def _chain_model(device, op, dtype, a, b):
         return {"logical_and": x & y, "logical_or": x | y, "logical_xor": x ^ y}[op].to(tdt)
     if op == "ldexp":
         return (a.double() * torch.exp2(b.double())).to(tdt)
+    if op in _COMPARES:
+        return _COMPARES[op](a, b).to(tdt)
     if fp32:
+        if op == "rsub":
+            return b - a
         if op == "squared_difference":
             d = a - b
             return d * d
@@ -3637,13 +3653,17 @@ _CHAIN_OPS = {
     "hypot": ("hypot", {}, "signed"),
     "divide_fast": ("divide", {"fast_and_approximate_mode": True}, "div"),
     "pow": ("pow", {}, "pow"),
+    "atan2": ("atan2", {}, "signed"),
+    **{op: (op, {}, "cmp") for op in _COMPARES},
 }
 _ALL_FORMS = ("tt", "ts", "row", "col", "scalar")
 _NO_SCALAR = ("tt", "row", "col", "scalar")
 # (op, dtype, forms). A form is "tt" (b has a's shape), "ts" (b is a Python scalar), the subtile broadcast of b ("row",
 # "col" or "scalar"), "inplace" (tt through the op's in-place form, which writes the result into a), "l1_height" (tt
 # on borrowed L1 shards) or "ragged" (tt on _RAGGED_SHAPE). The two placement forms run on ops with a chain on a, on b
-# and on the result (logaddexp, hypot, logical_xor) and on squared_difference in fp32.
+# and on the result (logaddexp, hypot, logical_xor) and on squared_difference in fp32. Each compare takes its own
+# predicate, operand order or inversion in the SFPU compare, so each runs tt in both formats. lt also runs every form of
+# b, eq also runs with a Python scalar b, and ge also runs in place in bf16.
 _CHAIN_TABLE = [
     ("rsub", "bfloat16", _ALL_FORMS),
     ("logical_and", "bfloat16", _ALL_FORMS),
@@ -3657,6 +3677,14 @@ _CHAIN_TABLE = [
     ("hypot", "bfloat16", _NO_SCALAR + ("l1_height", "ragged")),
     ("divide_fast", "bfloat16", _ALL_FORMS),
     ("pow", "bfloat16", _NO_SCALAR),
+    ("atan2", "bfloat16", _NO_SCALAR),
+    ("lt", "bfloat16", _ALL_FORMS),
+    ("eq", "bfloat16", ("tt", "ts")),
+    ("ne", "bfloat16", ("tt",)),
+    ("le", "bfloat16", ("tt",)),
+    ("gt", "bfloat16", ("tt",)),
+    ("ge", "bfloat16", ("tt", "inplace")),
+    ("rsub", "float32", _ALL_FORMS),
     ("logical_and", "float32", _ALL_FORMS),
     ("logical_or", "float32", _ALL_FORMS),
     ("logical_xor", "float32", _ALL_FORMS + ("l1_height", "ragged")),
@@ -3665,6 +3693,13 @@ _CHAIN_TABLE = [
     ("logaddexp2", "float32", _ALL_FORMS),
     ("squared_difference", "float32", _ALL_FORMS + ("inplace", "l1_height", "ragged")),
     ("pow", "float32", _NO_SCALAR),
+    ("atan2", "float32", _NO_SCALAR),
+    ("lt", "float32", _ALL_FORMS),
+    ("eq", "float32", ("tt", "ts")),
+    ("ne", "float32", ("tt",)),
+    ("le", "float32", ("tt",)),
+    ("gt", "float32", ("tt",)),
+    ("ge", "float32", ("tt",)),
 ]
 _CHAIN_CASES = [(op, dtype, form) for op, dtype, forms in _CHAIN_TABLE for form in forms]
 
@@ -3677,7 +3712,7 @@ def _bound_since(before):
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize("op, dtype, form", _CHAIN_CASES, ids=["-".join(case) for case in _CHAIN_CASES])
 def test_native_op_chains_match_the_model(device, op, dtype, form):
-    """The op runs native, and its output equals the model of its chain (pow: within its measured bound)."""
+    """The op runs native, and its output equals the model of its chain (pow and atan2: within a measured bound)."""
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
     fn_name, extra, domain = _CHAIN_OPS[op]
@@ -3705,9 +3740,10 @@ def test_native_op_chains_match_the_model(device, op, dtype, form):
     bound = _bound_since(before)
     got = ttnn.to_torch(out)
     a_full, b_full = torch.broadcast_tensors(a_held, b_held)
-    if op == "pow":
-        golden = torch.pow(a_full.double(), b_full.double()).to(got.dtype)
-        differ = _matches_none(got, [golden], _POW_ULP[dtype])
+    if op in ("pow", "atan2"):
+        fn, ulp = (torch.pow, _POW_ULP) if op == "pow" else (torch.atan2, _ATAN2_ULP)
+        golden = fn(a_full.double(), b_full.double()).to(got.dtype)
+        differ = _matches_none(got, [golden], ulp[dtype])
     else:
         differ = _matches_none(got, [_chain_model(device, op, dtype_tt, a_full, b_full)])
     assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from the model"
@@ -3773,11 +3809,8 @@ _REFUSED_CASES = {
     "logaddexp-bfloat16-to-float32": ("logaddexp", "bfloat16", "float32", "tensor"),
     "logaddexp2-bfloat16-to-float32": ("logaddexp2", "bfloat16", "float32", "tensor"),
     "bias_gelu-bfloat16-to-float32": ("bias_gelu", "bfloat16", "float32", "tensor"),
-    # The Metal 2.0 factory cannot build these on Quasar: rsub in fp32 (also with a scalar, which takes the scalar
-    # branch of its gate) and the bf16 compares.
-    "rsub-float32": ("rsub", "float32", None, "tensor"),
-    "rsub-float32-scalar": ("rsub", "float32", None, "scalar"),
-    "ge-bfloat16": ("ge", "bfloat16", None, "tensor"),
+    # The Metal 2.0 factory cannot build this on Quasar: remainder beside a tensor b.
+    "remainder-bfloat16": ("remainder", "bfloat16", None, "tensor"),
 }
 
 
@@ -3835,6 +3868,8 @@ def _format_model(device, op, a, b, out_dtype):
     elif op == "squared_difference":
         d = _fpu_aligned_sum(a, -b) if widening else a - b
         result = d * d
+    elif op in _COMPARES:
+        result = _COMPARES[op](a, b).float()
     elif op in ("logaddexp", "logaddexp2"):
         exp, log = (ttnn.exp2, ttnn.log2) if op == "logaddexp2" else (ttnn.exp, ttnn.log)
         result = _device_unary(
@@ -3889,7 +3924,7 @@ _FORMAT_CASES = (
         (op, "float32", "bfloat16", "tt", "")
         for op in ("logical_or", "logical_xor", "ldexp", "logaddexp", "logaddexp2")
     ]
-    + [("squared_difference", "float32", "bfloat16", "tt", "")]
+    + [(op, "float32", "bfloat16", "tt", "") for op in ("squared_difference", "rsub", "lt", "eq")]
     + [(op, "float32", "bfloat16", "tt", pre) for op in ("add", "multiply") for pre in ("a", "b", "ab")]
     + [("add", "float32", "bfloat16", "tt", "post")]
     + [(op, "float32", "bfloat16", "ts", pre) for op in ("add", "subtract", "multiply") for pre in ("", "a")]
@@ -3897,7 +3932,7 @@ _FORMAT_CASES = (
     + [(op, "float32", "bfloat16", form, "") for op in ("add", "multiply") for form in ("row", "col", "scalar")]
     + [(op, "bfloat16", "float32", "tt", "") for op in ("add", "subtract", "rsub", "multiply", "divide")]
     + [(op, "bfloat16", "float32", "tt", "") for op in ("logical_and", "logical_or", "logical_xor", "ldexp")]
-    + [("squared_difference", "bfloat16", "float32", "tt", "")]
+    + [(op, "bfloat16", "float32", "tt", "") for op in ("squared_difference", "lt", "eq")]
     + [(op, "bfloat16", "float32", form, "") for op in ("add", "multiply") for form in ("ts", "row", "col", "scalar")]
     + [(op, "bfloat16", "float32", "ts", "") for op in ("divide", "remainder")]
     + [("logical_and", "bfloat16", "float32", "row", "")]
@@ -3918,6 +3953,8 @@ _FORMAT_DOMAIN = {
     "ldexp": "ldexp",
     "divide": "div",
     "remainder": "div",
+    "lt": "cmp",
+    "eq": "cmp",
 }
 
 

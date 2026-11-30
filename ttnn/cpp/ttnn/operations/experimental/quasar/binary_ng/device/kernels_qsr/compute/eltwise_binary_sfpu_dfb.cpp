@@ -26,6 +26,7 @@
 #include "api/compute/binary_max_min.h"
 #include "api/compute/binary_comp.h"
 #include "api/compute/binary_remainder.h"
+#include "api/compute/atan2.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"

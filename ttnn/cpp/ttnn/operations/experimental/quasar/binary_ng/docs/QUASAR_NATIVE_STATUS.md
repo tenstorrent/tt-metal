@@ -35,22 +35,32 @@ and the emulator.**
 - **The Metal 2.0 factory is fenced on Quasar.** `matches_metal_v2_slice` returns false there unless
   `TTNN_QSR_NATIVE=0`. So a program that the native gate refuses raises "not supported". `TTNN_QSR_NATIVE=0` still
   selects it, as the reference arm. WH and BH do not change.
-- **What raises now.** The classes that it computed wrong or could not build on Quasar: the comparison ops, atan2,
-  floor_div, fmod, isclose, nextafter, xlogy, remainder beside a tensor b and fp32 rsub (no build); fp32 hypot and
-  bias_gelu, and logaddexp, logaddexp2 and bias_gelu with an fp32 output from bf16 (wrong). `QUASAR_PARITY_GAPS.md`
-  lists them.
-- **One kernel change.** The native SFPU kernel includes `binary_remainder.h`.
-- **The oracles are exact.** Each new case but divide and pow compares at 0 ULP with a model of the kernel's
+- **What raises now.** The classes that it computed wrong or could not build on Quasar: fmod, isclose, xlogy and
+  remainder beside a tensor b (no build); fp32 hypot and bias_gelu, and logaddexp, logaddexp2 and bias_gelu with an
+  fp32 output from bf16 (wrong). `QUASAR_PARITY_GAPS.md` lists them.
+- **After the rebase onto main `b8af3ccc3fc` (2026-11-30).** Main added the compares, atan2 and fp32 rsub to the
+  Quasar SFPU, so the Metal 2.0 factory now computes 72 more census cases correctly: the compares in bf16 and fp32,
+  atan2, fp32 rsub, and nextafter and floor_div in bf16, which call the compares. The native gate admits them. Each
+  compare and fp32 rsub is exact; atan2 is within 2 ULP of `torch.atan2` in bf16 and 3 ULP in fp32 (measured on ttsim
+  v1.17.0). In fp32 the native factory also runs them beside a ROW, COL or SCALAR b, which the Metal 2.0 factory
+  refuses.
+- **Two kernel changes.** The native SFPU kernel includes `binary_remainder.h` and `atan2.h`.
+- **The oracles are exact.** Each new case but divide, pow and atan2 compares at 0 ULP with a model of the kernel's
   rounding, built from the device's operands. An approximate SFPU step (exp, log, sqrt, reciprocal, GELU) takes its
-  value from the device's unary op. Divide keeps production's bound (bf16 1 ULP; fp32 2 ULP, measured), and pow its
-  measured bound (bf16 1 ULP, fp32 3 ULP).
+  value from the device's unary op. Divide keeps production's bound (bf16 1 ULP; fp32 2 ULP, measured), and pow and
+  atan2 their measured bounds (pow: bf16 1 ULP, fp32 3 ULP; atan2: bf16 2 ULP, fp32 3 ULP).
 - **Two defects found, on the Metal 2.0 factory too.** A narrowing output flushes the fp32 subnormal 0x80400000 to
   zero, and the MX packer rounds 16 fp32 values beside a tie in the mxfp8_e4m3 subnormal range down. Each is a strict
   expected failure on its measured set.
-- **Census after:** the 140 scope cases run native with the census verdict that they had on the Metal 2.0 factory,
-  and no case binds it. Of the 123 other cases that bound it before, 110 raise "not supported" now, and 13 run native
-  with the same max ULP, error count and PCC (the census measures them against exact math). `compare_census.py`:
-  `PARITY_PROBLEMS=0`.
+- **Census after (at `5a3f5aece3a`, ttsim v1.16.0):** the 140 scope cases run native with the census verdict that they
+  had on the Metal 2.0 factory, and no case binds it. Of the 123 other cases that bound it before, 110 raise "not
+  supported" now, and 13 run native with the same max ULP, error count and PCC (the census measures them against exact
+  math). `compare_census.py`: `PARITY_PROBLEMS=0`.
+- **Census after the rebase (at `b8af3ccc3fc`, ttsim v1.17.0):** 283 cases pass on the Metal 2.0 factory, and each
+  runs native with a verdict no worse than it had there (`PARITY_PROBLEMS=0`). The 72 new ones have the same max ULP
+  and error count on both factories. 24 fp32 cases beside a ROW, COL or SCALAR b, which the Metal 2.0 factory refuses,
+  run native exact (atan2 within its bound). fp32 nextafter and floor_div (8 cases) now run with wrong results, the
+  same errors as the Metal 2.0 factory's where it runs them; `QUASAR_PARITY_GAPS.md` lists them.
 - **Verified on ttsim v1.16.0.** Each of the four stages passes its evidence gate (10 of 10 checks): red, then green,
   a planted defect per check, and the native module, the six suites, the composite and MX suites, 22 model callers,
   the formatters and clang-tidy on the final code of the stage.

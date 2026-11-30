@@ -31,12 +31,24 @@ With the native factory on, the Metal 2.0 factory runs nothing on Quasar. Before
 found the classes that only it ran. Each class that it ran correctly runs native now. The classes that it computed
 wrong or could not build on Quasar raise "not supported" now:
 
-| Class | On the Metal 2.0 factory at the fence's base |
+| Class | On the Metal 2.0 factory on main `b8af3ccc3fc` (ttsim v1.17.0) |
 |---|---|
-| eq, ne, gt, ge, lt, le, atan2, floor_div, fmod, isclose, nextafter, xlogy (bf16 and fp32) | the kernel does not build on Quasar |
-| remainder beside a tensor b; rsub in fp32 | the kernel does not build on Quasar |
+| fmod, isclose and xlogy (bf16 and fp32); remainder beside a tensor b | the kernel does not build on Quasar |
 | hypot and bias_gelu in fp32 | wrong results |
 | logaddexp, logaddexp2 and bias_gelu with bf16 inputs and an fp32 output | wrong results |
+
+The composites nextafter and floor_div in fp32 do not raise: they call the compares, which run native, and their
+results are wrong. In the census, nextafter is more than 1 ULP wrong in all 4,096 elements: the composite adds a fixed
+2^-23, not one ULP of each value, so its fix belongs in the composite. floor_div is more than 1 ULP wrong in 9 to 17 of
+4,096 elements. Its cause is not isolated; one candidate is the fp32 divide, 2 ULP from torch, before the floor.
+Without a broadcast, the Metal 2.0 factory gives the same errors; it refuses the broadcasts.
+
+At the fence's base `5a3f5aece3a`, the compares (eq, ne, lt, le, gt, ge), atan2 and fp32 rsub did not build on Quasar
+either. Main then added them to the Quasar SFPU. A second census, on the branch rebased onto `b8af3ccc3fc`, found 72
+cases of them that the Metal 2.0 factory computes correctly: the compares in bf16 and fp32, atan2, fp32 rsub, and
+nextafter and floor_div in bf16, which call the compares. They run native now. The native gate admits the compares,
+atan2 and fp32 rsub, and the native SFPU kernel includes `atan2.h`. In fp32 the native factory also runs them beside a
+ROW, COL or SCALAR b, which the Metal 2.0 factory refuses.
 
 `TTNN_QSR_NATIVE=0` still runs them on the Metal 2.0 factory, with the results above. The census also marks 13 cases
 of admitted classes WRONG (bf16 bias_gelu, logaddexp and logaddexp2, fp32 logaddexp and logaddexp2, pow with a dropped
@@ -111,9 +123,9 @@ Quasar"). Per-op LLK status is in the **matrix** (Table 1) — not re-listed her
 | Class of config | Failure on Quasar | Matrix cell |
 |---|---|---|
 | bf8_b / bf4_b (block-float), uint32 / uint16 | host format validator throws — not in Quasar's format set (MX/microscaling) | `format` |
-| Integer / float SFPU ops that are unported (bitwise, shift, sub_int, int-div, remainder beside a tensor b, fmod, gcd/lcm, xlogy, atan2, isclose, quant, float compares) | JIT compile fails — LLK header `#ifndef ARCH_QUASAR` | `kernel` |
+| Integer / float SFPU ops that are unported (bitwise, shift, sub_int, int-div, remainder beside a tensor b, fmod, gcd/lcm, xlogy, isclose, quant) | JIT compile fails — LLK header `#ifndef ARCH_QUASAR` | `kernel` |
 
-int32 add/mul, SFPU compare-to-zero, and max/min **do** compile (matrix `✓!`/`✓`). int32 add/mul are the
+int32 add/mul, SFPU compare-to-zero, the float compares, atan2, and max/min **do** compile (matrix `✓!`/`✓`/`✓*`). int32 add/mul are the
 dangerous ones: run on the DFB compute path they are **silent-wrong** (garbage / all-zero output; suspected
 locus: the factory's `set_unpack_mode`, which emits an SFPU unpack mode only for `Float32`, never `Int32` —
 a compute-path bug, not a gate gap; no no-bcast test exercised int32, so this shipped un-caught). **Both
@@ -220,7 +232,7 @@ Single-operand subtile broadcast (`SCALAR_A/B`, `ROW_A/B`, `COL_A/B`) **and** bo
     operands sharded, one a subtile broadcast" — structurally different for the `_A` vs `_B` families. A
     sharded broadcast operand already works today via the NoC-read path (see layouts, above).
   - Gate hygiene (§2) is unresolved for broadcast too: the gate admits bf16 SFPU ops that are unported on
-    Quasar (float compares, `xlogy`, `atan2`, `isclose`) regardless of broadcast type — they JIT-fail;
+    Quasar (`xlogy`, `isclose`) regardless of broadcast type — they JIT-fail;
     same open item as the no-bcast slice.
   - WH/BH execution of this broadcast path is unverified — validated on the QSR sim only; the v2 kernels
     are ports of the WH/BH `kernels_ng` reference.

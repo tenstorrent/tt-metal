@@ -713,6 +713,8 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         ((dtype == DataType::BFLOAT16 && is_mx(b_dtype)) || (is_mx(dtype) && b_dtype == DataType::BFLOAT16));
     const bool mx_in = is_mx(dtype) || is_mx(b_dtype);
     const bool fp32 = dtype == DataType::FLOAT32;
+    const bool compare = op_type == BinaryOpType::EQ || op_type == BinaryOpType::NE || op_type == BinaryOpType::LT ||
+                         op_type == BinaryOpType::LE || op_type == BinaryOpType::GT || op_type == BinaryOpType::GE;
     bool base_op = false;
     switch (op_type) {
         case BinaryOpType::ADD:
@@ -721,15 +723,16 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         case BinaryOpType::DIV:
         case BinaryOpType::MAXIMUM:
         case BinaryOpType::MINIMUM: base_op = true; break;
-        // In fp32, rsub (rsub_binary_tile) and the chains of bias_gelu and hypot are not validated on Quasar.
-        case BinaryOpType::RSUB:
+        // In fp32, the chains of bias_gelu and hypot are not validated on Quasar.
         case BinaryOpType::BIAS_GELU:
         case BinaryOpType::HYPOT:
             if (fp32) {
                 return false;
             }
             break;
-        // OpConfig chains around an FPU op in bf16 and an SFPU op in fp32, and pow, one SFPU op.
+        // In bf16 OpConfig chains these around an FPU op, and in fp32 around an SFPU op. rsub in fp32, and pow, atan2
+        // and the compares in both formats, are one SFPU op.
+        case BinaryOpType::RSUB:
         case BinaryOpType::LOGICAL_AND:
         case BinaryOpType::LOGICAL_OR:
         case BinaryOpType::LOGICAL_XOR:
@@ -737,7 +740,14 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         case BinaryOpType::LOGADDEXP:
         case BinaryOpType::LOGADDEXP2:
         case BinaryOpType::SQUARED_DIFFERENCE:
-        case BinaryOpType::POWER: break;
+        case BinaryOpType::POWER:
+        case BinaryOpType::ATAN2:
+        case BinaryOpType::EQ:
+        case BinaryOpType::NE:
+        case BinaryOpType::LT:
+        case BinaryOpType::LE:
+        case BinaryOpType::GT:
+        case BinaryOpType::GE: break;
         // Remainder beside a tensor b is not validated on Quasar.
         case BinaryOpType::REMAINDER:
             if (!is_scalar) {
@@ -762,14 +772,15 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         return false;
     }
     // Implied by the format, but checked, so that a routing change is refused instead of running untested: fp32 runs
-    // only the SFPU kernel, and bf16 and MX run only multiply, divide, maximum, minimum, pow and remainder on the SFPU
-    // kernel.
-    if (fp32 && !attributes.is_sfpu) {
+    // only the SFPU kernel, and bf16 and MX run only multiply, divide, maximum, minimum, pow, remainder, atan2 and the
+    // compares on the SFPU kernel. A compare runs only the SFPU kernel: its FPU chain (subtract, then a compare with
+    // zero) is not validated on Quasar.
+    if ((fp32 || compare) && !attributes.is_sfpu) {
         return false;
     }
     if (!fp32 && attributes.is_sfpu && op_type != BinaryOpType::MUL && op_type != BinaryOpType::DIV &&
         op_type != BinaryOpType::MAXIMUM && op_type != BinaryOpType::MINIMUM && op_type != BinaryOpType::POWER &&
-        op_type != BinaryOpType::REMAINDER) {
+        op_type != BinaryOpType::REMAINDER && op_type != BinaryOpType::ATAN2 && !compare) {
         return false;
     }
     // Only the six base ops are validated with MX. Divide in fast and approximate mode on the FPU kernel is a
@@ -795,6 +806,7 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     // A narrowing output (fp32 in, bf16 out) runs the fp32 program, and the packer rounds the 32-bit DST to bf16. A
     // widening output (bf16 in, fp32 out) runs with a 32-bit DST, where no bf16 rounding hides an error of the chain,
     // so it takes only the ops validated with it, multiply and divide only on the SFPU kernel, and no user activation.
+    // A compare writes 0 or 1, which each format holds exactly.
     // The unpacker decodes MX to Float16_b, and the packer encodes MX from a 16-bit or a 32-bit DST. MX in with an
     // fp32 output is a widening output.
     const DataType out_dtype = out_spec.data_type();
@@ -806,7 +818,7 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
                              (op_type == BinaryOpType::DIV && attributes.is_sfpu) ||
                              op_type == BinaryOpType::REMAINDER || op_type == BinaryOpType::LOGICAL_AND ||
                              op_type == BinaryOpType::LOGICAL_OR || op_type == BinaryOpType::LOGICAL_XOR ||
-                             op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::SQUARED_DIFFERENCE;
+                             op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::SQUARED_DIFFERENCE || compare;
     const bool user_activation = !attributes.lhs_activations.empty() || !attributes.rhs_activations.empty() ||
                                  !attributes.post_activations.empty();
     const bool widening =
