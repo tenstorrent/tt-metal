@@ -619,6 +619,27 @@ def test_add_compute_api_kernel_quasar(mathop, formats, dest_acc):
     )
 
 
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Int32], same=True),
+    dest_acc=[DestAccumulation.Yes],
+    sign_magnitude=[False, True],
+)
+def test_add_int_compute_api_kernel_quasar(formats, dest_acc, sign_magnitude):
+    """Int32 ADD through calculate_add_int, the kernel add_int_tile calls."""
+    _run_sfpu_binary_llk_golden(
+        formats,
+        dest_acc,
+        DEFAULT_SFPU_BINARY_TILE_INDICES,
+        MathOperation.SfpuElwadd,
+        prepare_stimuli=lambda f, dims, s0, s1, op: _prepare_int_stimuli(
+            f, dims, s0, s1, op, None
+        ),
+        sign_magnitude=sign_magnitude,
+        compute_api_kernels=True,
+    )
+
+
 # ===========================================================================
 # logsigmoid(x), x in tile src0 and exp(-x) in tile src1.
 # ===========================================================================
