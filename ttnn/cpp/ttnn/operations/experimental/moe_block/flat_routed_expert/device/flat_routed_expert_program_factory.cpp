@@ -153,7 +153,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     // Row passes: when DST cannot hold a whole sub-block's gate/up tiles, the gate/up compute does a sub-block in
     // passes of RP row tiles each (4 DST tiles' worth, at most the sub-block's MT); RP 0: one pass.
     const bool gu_rp = p.gate_up_row_passes && !p.gate_up_full_sync;
-    const uint32_t RP = gu_rp ? std::min(MT, std::max(1u, 4 / p.gate_up_weight_tiles_per_row)) : 0;
+    const uint32_t RP = gu_rp ? std::min(MT, std::max(1u, kDstFp32HalfSyncTiles / p.gate_up_weight_tiles_per_row)) : 0;
     // The x path moves x in blocks of XR row tiles: a row pass's rows with row passes, else a sub-block's. Each pass
     // then waits for and frees its own x blocks, so the next sub-block's x streams in during the whole sub-block, not
     // only once the last pass frees the ring. The ring keeps its bytes: p.x_ring_blocks blocks of MT row tiles are
@@ -196,12 +196,16 @@ FlatProgramHandles add_flat_routed_expert_program(
     const uint32_t l1_align = tt::tt_metal::hal::get_l1_alignment();
     const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % l1_align == 0; };
     // Pieces a block: one a row tile when the x path is split by row pass (XR < MT: fewer, larger pieces than 4 a
-    // block, so the pieces in flight carry more bytes); else 4, or 2 / 1 when 4 pieces would not be 16-byte aligned.
-    const uint32_t x_pieces = XR < MT && aligned(XR) ? XR : (aligned(4) ? 4 : (aligned(2) ? 2 : 1));
+    // block, so the pieces in flight carry more bytes: GLM-5.3 4x4 M 320 1055 vs 1192 us with 4 a 2-row block); else
+    // kXPieces (set with the op), or 2 / 1 when 4 pieces would not be L1-aligned.
+    constexpr uint32_t kXPieces = 4;
+    const uint32_t x_pieces = XR < MT && aligned(XR) ? XR : (aligned(kXPieces) ? kXPieces : (aligned(2) ? 2 : 1));
     // Pieces the forwarder keeps in flight: X_FWD_DEPTH while it forwards a schedule entry (an expert, or a pinned
     // expert's share) of at least X_FWD_DEEP_ROW_TILES row tiles, X_FWD_SHALLOW for shorter entries (whose weight
-    // reads, beside it on the NOC, it would slow). The
-    // forwarder's transaction ids are 1 .. X_FWD_DEPTH; the weight reads' on the same RISC start at 8.
+    // reads, beside it on the NOC, it would slow). Measured against 3 everywhere on a P150: GLM-5.3 4x4 10240 uniform
+    // 1218.3 -> 1157 us (-5.1%), DSV4.1-Flash 8x4 5120 hot -12.1%, K3 8x4 5120 hot -2.8%, no case +0.3% or more;
+    // short experts (GLM-5.3 8x4 5120 uniform) stay at 3. The forwarder's transaction ids are 1 .. X_FWD_DEPTH; the
+    // weight reads' on the same RISC start at 8.
     constexpr uint32_t X_FWD_DEPTH = 6, X_FWD_SHALLOW = 3, X_FWD_DEEP_ROW_TILES = 6;
     // (8: kGateUpReadFirstTrid, kernels/gate_up_weight_read.hpp - a kernel header; the forwarder asserts it too)
     static_assert(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads'");
@@ -248,8 +252,16 @@ FlatProgramHandles add_flat_routed_expert_program(
         }
     }
     const uint32_t ng_bytes = 4 * p.global_experts;
+    // (the schedule args, expert_schedule.hpp: every expert with tokens is served - from 1 token, no upper bound)
+    constexpr uint32_t kServeFromTokens = 1, kServeUpToTokens = 1000000000;
     Args dyn;
-    dyn.a(FlatAddr::Counts).a(FlatAddr::Regions).lit(ng_bytes).lit(1).lit(1000000000).a(FlatAddr::Ids).lit(4 * E);
+    dyn.a(FlatAddr::Counts)
+        .a(FlatAddr::Regions)
+        .lit(ng_bytes)
+        .lit(kServeFromTokens)
+        .lit(kServeUpToTokens)
+        .a(FlatAddr::Ids)
+        .lit(4 * E);
 
     // ---- compile-time options (kernels/flat_options.hpp) ----
     // (the schedule page and one scratch buffer: the plan's sizes, flat_routed_expert_plan.hpp)
@@ -299,9 +311,12 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["gate_up_block_bytes"] = p.weight_block_tiles * w_tile;
     options["gate_up_blocks_per_expert"] = p.gate_up_k_blocks;
     // Gate/up weight reads in flight a core: 1 at 16+ experts a chip with whole-tile gate / up - a bank's cores then
-    // share it evenly (at 2, some cores of a bank got far more of it than others) - else 2 (fewer experts a chip and
-    // the half-width units need the second read in flight).
-    const uint32_t gu_rif = E >= 16 && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
+    // share it evenly (at 2, some cores of a bank got far more of it than others: GLM-5.3 4x4, 80 / 160 / 240 tokens
+    // an expert -3 to -5%) - else 2 (fewer experts a chip and the half-width units need the second read in flight: 1
+    // slowed them up to +7%).
+    constexpr uint32_t kOneReadMinExperts = 16;
+    const uint32_t gu_rif =
+        E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
     options["gate_up_reads_in_flight"] = gu_rif;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
     options["gate_up_mailbox_sem"] = 0;
@@ -311,8 +326,10 @@ FlatProgramHandles add_flat_routed_expert_program(
     // lets its weight reads fill only 8 landing slots of its ring, not the whole ring (two experts' gate/up weights).
     // All 64 cores filling their rings at launch slows the start of the x snake, and the snake's tail paces every core
     // (through the h buffers). Only for loads of 24+ blocks: shorter ones need the full prefetch. 0: no cap. (The
-    // reader lifts it early when its x ring holds fewer than K blocks: gate_up_core_reader.cpp.)
-    options["gate_up_w_start"] = p.gate_up_k_blocks >= 24 ? 8u : 0u;
+    // reader lifts it early when its x ring holds fewer than K blocks: gate_up_core_reader.cpp.) On a P150, against no
+    // cap: GLM-5.3 4x4 10240 -1.4%, 8x4 10240 -1.6%, K2.7 -1.2%; GLM-5.3-Flash's 16-block loads +1.8% at 8.
+    constexpr uint32_t kStartCapMinBlocks = 24, kStartCapSlots = 8;
+    options["gate_up_w_start"] = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
     // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
     options["gate_up_core_count"] = ngu;
     options["gate_up_tile_pairs"] = NP;
@@ -436,10 +453,12 @@ FlatProgramHandles add_flat_routed_expert_program(
     const bool yrm = cfg.y_row_major;
     // the row-major out CB (bf16 row tiles of PCD pages) takes what the down cores' arena holds after the out region's
     // start up to the CBs every arena core shares (meta 6 / counts 7 at meta_off, past the largest role; the plan's
-    // 2 KB margin is kept), at most 2 MT (a virtual expert ahead) and 8 (the writers' transaction ids 8..15)
+    // margin kDownOutMarginBytes is kept), at most 2 MT (a virtual expert ahead: kYRowsAheadSubBlocks) and 8 (the
+    // writers' transaction ids 8..15: kYRowsMax)
+    constexpr uint32_t kYRowsAheadSubBlocks = 2, kYRowsMax = 8;
     auto yrm_rows = [&](uint32_t pw) {
         const uint32_t room = p.schedule_page_offset - p.down_output_offset - kDownOutMarginBytes;
-        return std::min({room / (pw * kBf16TileBytes), 2 * MT, 8u});
+        return std::min({room / (pw * kBf16TileBytes), kYRowsAheadSubBlocks * MT, kYRowsMax});
     };
     // x relays: primaries (feed their snake) + helpers (read / tilize half of x each, into both primaries' rings)
     auto rl_off = [&](uint32_t idx) { return idx < NR ? 0 : (idx - NR) / NR + 1; };

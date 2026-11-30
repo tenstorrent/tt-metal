@@ -42,6 +42,9 @@ inline constexpr uint32_t kArenaUnitBytes = 2048;
 inline constexpr uint32_t kDownOutMarginBytes = kArenaUnitBytes;
 // A down core's bank pattern: an entry of 4 bits a DRAM bank, a 32-bit word of them (at most 8 banks).
 inline constexpr uint32_t kBankPatternEntryBits = 4;
+// fp32 DST tiles in a half-sync DST (the gate/up compute accumulates in fp32): a gate/up sub-block, or a row pass,
+// computes at most this many tiles at once
+inline constexpr uint32_t kDstFp32HalfSyncTiles = 4;
 
 // The spatial pipeline's layout: role cores, the work split and the per-core L1 arena. A pure function of the
 // device grid and the config (the program factory, the host wrapper's scratch tensors and the weight layout all use
