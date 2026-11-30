@@ -11,8 +11,6 @@
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe_dram_sender_internal.hpp"
 #include "impl/allocator/allocator.hpp"
-#include "hostdev/dram_receiver_config_page.hpp"
-#include "impl/buffers/dram_sender_state_block.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/context/metal_context.hpp"
@@ -169,11 +167,8 @@ PrefetcherPipeSpaceImpl::PrefetcherPipeSpaceImpl(
     device_(&device),
     config_(std::move(config)),
     // Quasar reserves lane slots up front; the active count (default 1) is raised per pipe by the
-    // first multi-thread receiver bind. WH/BH stay single-lane, and so do DRAM receivers.
-    credit_lane_capacity_(
-        device.arch() == tt::ARCH::QUASAR && config_.receiver_core_type != ReceiverCoreType::Dram
-            ? PREFETCHER_PIPE_MAX_CREDIT_LANES
-            : 1u) {
+    // first multi-thread receiver bind. WH/BH stay single-lane.
+    credit_lane_capacity_(device.arch() == tt::ARCH::QUASAR ? PREFETCHER_PIPE_MAX_CREDIT_LANES : 1u) {
     TT_FATAL(config_.buffer_type == BufferType::L1, "PrefetcherPipeSpace: buffer_type must be BufferType::L1");
     TT_FATAL(config_.ring_size > 0, "PrefetcherPipeSpace: ring_size must be > 0");
     const uint32_t l1_alignment = l1_alignment_for(device_);
@@ -182,14 +177,13 @@ PrefetcherPipeSpaceImpl::PrefetcherPipeSpaceImpl(
         "PrefetcherPipeSpace: ring_size {} must be a multiple of L1_ALIGNMENT {}",
         config_.ring_size,
         l1_alignment);
-    // Receivers are always drawn from receiver_domain (worker cores, or DRAM cores with
-    // ReceiverCoreType::Dram), so a space with no receiver domain could never carve a pipe, and a pipe never has more
-    // receivers than the domain holds.
+    // Receivers are always worker cores drawn from receiver_domain, so a space with no receiver
+    // domain could never carve a pipe, and a pipe never has more receivers than the domain holds.
     // Bounding the per-pipe maximum by the domain also keeps the config-page layout arithmetic
     // (receivers x lanes x slot bytes) far from 32-bit overflow.
     TT_FATAL(
         config_.receiver_domain.num_cores() > 0,
-        "PrefetcherPipeSpace: receiver_domain is empty; every pipe needs at least one receiver");
+        "PrefetcherPipeSpace: receiver_domain is empty; every pipe needs at least one worker receiver");
     TT_FATAL(config_.max_receivers_per_pipe >= 1, "PrefetcherPipeSpace: max_receivers_per_pipe must be >= 1");
     TT_FATAL(
         config_.max_receivers_per_pipe <= config_.receiver_domain.num_cores(),
@@ -200,57 +194,20 @@ PrefetcherPipeSpaceImpl::PrefetcherPipeSpaceImpl(
     TT_FATAL(
         config_.sender_cores.num_cores() > 0 || config_.num_dram_senders > 0,
         "PrefetcherPipeSpace: provide worker sender_cores, num_dram_senders, or both");
-    if (has_dram_receivers()) {
-        TT_FATAL(
-            config_.l1_source == PrefetcherPipeL1Source::Default,
-            "PrefetcherPipeSpace: a space with DRAM receivers takes no worker L1; leave l1_source Default");
-    } else if (config_.l1_source == PrefetcherPipeL1Source::Default) {
+    if (config_.l1_source == PrefetcherPipeL1Source::Default) {
         config_.l1_source =
             config_.num_dram_senders > 0 ? PrefetcherPipeL1Source::Allocator : PrefetcherPipeL1Source::PersistentArena;
     }
     TT_FATAL(
-        config_.num_dram_senders == 0 || config_.l1_source != PrefetcherPipeL1Source::PersistentArena,
+        config_.num_dram_senders == 0 || config_.l1_source == PrefetcherPipeL1Source::Allocator,
         "PrefetcherPipeSpace: a space with DRAM senders ({} requested) takes its L1 from the allocator; "
         "PrefetcherPipeL1Source::PersistentArena is for worker-only spaces",
         config_.num_dram_senders);
     reservation_cores_ = config_.sender_cores.merge(config_.receiver_domain);
-    if (has_dram_receivers()) {
-        TT_FATAL(
-            config_.sender_cores.num_cores() == 0 && config_.num_dram_senders > 0,
-            "PrefetcherPipeSpace: a space with DRAM receivers has DRAM senders only; set num_dram_senders and leave "
-            "sender_cores empty");
-        TT_FATAL(
-            device.impl().dram_sender_placement() == DramSenderPlacement::DramCore &&
-                device.impl().drisc_l1_arena().receiver_zone_size() > 0,
-            "PrefetcherPipeSpace: ReceiverCoreType::Dram needs DRAM cores with a DRISC L1 receiver zone (Quasar "
-            "CCEs)");
-        TT_FATAL(
-            config_.ring_size % kDramReceiverCreditUnitBytes == 0,
-            "PrefetcherPipeSpace: DRAM-receiver ring_size {} B must be a non-zero multiple of the {} B credit unit",
-            config_.ring_size,
-            kDramReceiverCreditUnitBytes);
-        const uint32_t receiver_zone_size = device.impl().drisc_l1_arena().receiver_zone_size();
-        TT_FATAL(
-            static_cast<uint64_t>(kDramReceiverConfigPageBytes) + config_.ring_size <= receiver_zone_size,
-            "PrefetcherPipeSpace: DRAM-receiver ring_size {} B and its {} B config page exceed the {} B DRISC L1 "
-            "receiver zone",
-            config_.ring_size,
-            kDramReceiverConfigPageBytes,
-            receiver_zone_size);
-        // receiver_domain holds DRAM-logical coords. The receiver page is the fixed
-        // dram_receiver_config_page.hpp layout, whatever max_receivers_per_pipe is; that count sizes the
-        // senders' state instead.
-        layout_ = PrefetcherPipeConfigPageLayout{.page_size = kDramReceiverConfigPageBytes};
-        return;
-    }
-    // Worker receivers: sender_cores / receiver_domain are logical worker coordinates, which the
-    // persistent arena and the L1 allocator validate against the worker grid.
+    // Worker-only public surface: sender_cores / receiver_domain are logical worker coordinates,
+    // which the persistent arena and the L1 allocator validate against the worker grid.
     layout_ =
         compute_prefetcher_pipe_config_page_layout(config_.max_receivers_per_pipe, credit_lane_capacity_, l1_alignment);
-}
-
-uint32_t PrefetcherPipeSpaceImpl::dram_receiver_counters_region_size() const {
-    return tt::align(dram_receiver_sender_counters_bytes(config_.max_receivers_per_pipe), kDramReceiverLineBytes);
 }
 
 void PrefetcherPipeSpaceImpl::attach_l1(std::shared_ptr<PrefetcherPipeSpaceL1> l1) {
@@ -292,20 +249,16 @@ PrefetcherPipeSpaceImpl::~PrefetcherPipeSpaceImpl() {
 
 PrefetcherPipeSpaceL1::PrefetcherPipeSpaceL1(
     distributed::MeshCommandQueue& mesh_cq,
-    ReceiverCoreType receiver_core_type,
     PrefetcherPipeL1Source source,
     const CoreRangeSet& cores,
     uint32_t ring_size,
     uint32_t config_page_size) :
     device_(mesh_cq.device()), cq_id_(static_cast<uint8_t>(mesh_cq.id())) {
-    const bool dram_receivers = receiver_core_type == ReceiverCoreType::Dram;
     TT_FATAL(
-        dram_receivers || source != PrefetcherPipeL1Source::Default,
+        source != PrefetcherPipeL1Source::Default,
         "PrefetcherPipeSpaceL1 requires a resolved L1 source (internal error)");
     try {
-        if (dram_receivers) {
-            allocate_from_receiver_zone(ring_size, config_page_size);
-        } else if (source == PrefetcherPipeL1Source::PersistentArena) {
+        if (source == PrefetcherPipeL1Source::PersistentArena) {
             allocate_from_arena(cores, ring_size, config_page_size);
         } else {
             allocate_from_allocator(cores, ring_size, config_page_size);
@@ -386,16 +339,6 @@ void PrefetcherPipeSpaceL1::allocate_from_allocator(
     // command queue, like the pages carved later, because earlier work may still be using this L1.
     const std::vector<uint32_t> zeros(config_buffer_->size() / sizeof(uint32_t), 0);
     distributed::EnqueueWriteMeshBuffer(command_queue(), config_buffer_, zeros, /*blocking=*/false);
-}
-
-void PrefetcherPipeSpaceL1::allocate_from_receiver_zone(uint32_t ring_size, uint32_t config_page_size) {
-    // One range at one offset on every DRAM core: each receiver's config page, then its ring. Nothing
-    // else uses this L1, so the pages are written from the host as each pipe is carved, with no
-    // template page and no command queue.
-    receiver_zone_allocation_ =
-        device_->impl().drisc_l1_arena().allocate_receiver(config_page_size + ring_size, kDramReceiverLineBytes);
-    config_address_ = checked_l1_address(receiver_zone_allocation_->addr(), "config");
-    data_address_ = checked_l1_address(receiver_zone_allocation_->addr() + config_page_size, "ring");
 }
 
 void PrefetcherPipeSpaceL1::enqueue_config_pages(
@@ -667,19 +610,6 @@ void PrefetcherPipeSpaceImpl::set_dram_sender_cores(std::span<const CoreCoord> d
     TT_FATAL(
         device_->impl().dram_sender_placement().has_value(),
         "set_dram_sender_cores: this device runs no DRAM-sender endpoints");
-    if (has_dram_receivers()) {
-        // Every sender finds its counters and state block at one offset, so one range reserved on
-        // every DRAM core serves them all: the counters first, each on its own line, then the block.
-        if (dram_receiver_sender_state_ == nullptr) {
-            dram_receiver_sender_state_ = device_->impl().drisc_l1_arena().allocate(
-                dram_receiver_counters_region_size() + dram_sender_state_block_size(config_.max_receivers_per_pipe),
-                kDramReceiverLineBytes);
-        }
-        for (const CoreCoord& sender : new_senders) {
-            dram_sender_allocations_.emplace(sender, dram_receiver_sender_state_);
-        }
-        return;
-    }
     const uint32_t alignment = config_page_alignment_for(device_);
 
     // Reserve each sender's state before a pipe on it is carved. A later carve on that sender only
@@ -777,27 +707,7 @@ PrefetcherPipe PrefetcherPipeSpaceImpl::create_dram_sender_pipe(
         dram_sender_allocations_.at(sender),
         recv_index_base,
         tensor_prefetcher_factory_id,
-        tensor_prefetcher_factory_num_pipes,
-        corerange_to_cores(receivers, /*max_cores=*/std::nullopt, /*row_wise=*/true)));
-}
-
-PrefetcherPipe PrefetcherPipeSpaceImpl::create_dram_receiver_pipe(
-    CoreCoord sender,
-    std::vector<CoreCoord> receivers,
-    uint64_t tensor_prefetcher_factory_id,
-    uint32_t tensor_prefetcher_factory_num_pipes) {
-    TT_FATAL(has_dram_receivers(), "create_dram_receiver_pipe: this space's receivers are worker cores");
-    const CoreRangeSet receiver_cores = CoreRangeSet(ttsl::Span<const CoreCoord>(receivers));
-    validate_dram_carve(sender, receiver_cores);
-    return PrefetcherPipe(std::make_unique<PrefetcherPipeImpl>(
-        *this,
-        sender,
-        receiver_cores,
-        dram_sender_allocations_.at(sender),
-        /*recv_index_base=*/0,
-        tensor_prefetcher_factory_id,
-        tensor_prefetcher_factory_num_pipes,
-        std::move(receivers)));
+        tensor_prefetcher_factory_num_pipes));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -836,8 +746,7 @@ PrefetcherPipeImpl::PrefetcherPipeImpl(
     std::shared_ptr<DriscL1Allocation> drisc_config_page,
     uint32_t recv_index_base,
     uint64_t tensor_prefetcher_factory_id,
-    uint32_t tensor_prefetcher_factory_num_pipes,
-    std::vector<CoreCoord> receiver_table) :
+    uint32_t tensor_prefetcher_factory_num_pipes) :
     space_(&space),
     identity_(PrefetcherPipeIdentity{next_prefetcher_pipe_identity.fetch_add(1, std::memory_order_relaxed)}),
     sender_core_(dram_sender),
@@ -848,8 +757,7 @@ PrefetcherPipeImpl::PrefetcherPipeImpl(
     recv_index_base_(recv_index_base),
     tensor_prefetcher_factory_id_(tensor_prefetcher_factory_id),
     tensor_prefetcher_factory_num_pipes_(tensor_prefetcher_factory_num_pipes),
-    drisc_config_page_(std::move(drisc_config_page)),
-    dram_sender_receiver_table_(std::move(receiver_table)) {
+    drisc_config_page_(std::move(drisc_config_page)) {
     TT_FATAL(drisc_config_page_ != nullptr, "DRAM-sender PrefetcherPipe requires reserved DRISC L1");
     space_->validate_dram_carve(sender_core_, receiver_cores_);
     space_->claim(receiver_cores_, *this);
@@ -947,25 +855,18 @@ void PrefetcherPipeImpl::build_config_pages() {
     }
 }
 
-uint32_t PrefetcherPipeImpl::credit_reset_offset() const {
-    TT_FATAL(!space().has_dram_receivers(), "A PrefetcherPipe with DRAM receivers has no credit reset range");
-    return space().layout().sent_offset;
+std::vector<CoreCoord> PrefetcherPipeImpl::dram_sender_receiver_table() const {
+    return corerange_to_cores(receiver_cores_, /*max_cores=*/std::nullopt, /*row_wise=*/true);
 }
-
-uint32_t PrefetcherPipeImpl::credit_reset_size() const { return space().config_page_size() - credit_reset_offset(); }
 
 void PrefetcherPipeImpl::build_dram_sender_config_pages() {
     // A DRAM sender credits one lane per receiver, but its pages keep the space's lane stride, which is
     // what the device addresses credit slots by.
     TT_FATAL(num_credit_lanes_ == 1, "DRAM-sender PrefetcherPipes credit one lane per receiver");
-    if (space_->has_dram_receivers()) {
-        build_dram_receiver_config_pages();
-        return;
-    }
     const uint32_t l1_alignment = l1_alignment_for(space_->get_device());
     const uint32_t credit_lane_capacity = space_->credit_lane_capacity();
     const auto& layout = space_->layout();
-    const std::vector<CoreCoord>& receivers = dram_sender_receiver_table_;
+    const auto receivers = dram_sender_receiver_table();
     const uint32_t num_receivers = static_cast<uint32_t>(receivers.size());
     const PrefetcherPipePageCommon common{
         .layout = layout,
@@ -1018,20 +919,7 @@ void PrefetcherPipeImpl::build_dram_sender_config_pages() {
 SenderCoreType PrefetcherPipeImpl::sender_core_type() const { return sender_core_type_; }
 
 DeviceAddr PrefetcherPipeImpl::sender_state_drisc_l1_base() const {
-    if (drisc_config_page_ == nullptr) {
-        return 0;
-    }
-    // With DRAM receivers the range starts with the credit counters; the state block the sender is
-    // handed follows them.
-    return drisc_config_page_->addr() +
-           (space().has_dram_receivers() ? space().dram_receiver_counters_region_size() : 0);
-}
-
-DeviceAddr PrefetcherPipeImpl::pages_sent_drisc_l1_base() const {
-    TT_FATAL(
-        drisc_config_page_ != nullptr && space().has_dram_receivers(),
-        "Only a PrefetcherPipe with DRAM receivers has a pages_sent counter block");
-    return drisc_config_page_->addr();
+    return drisc_config_page_ == nullptr ? 0 : drisc_config_page_->addr();
 }
 
 const std::vector<uint32_t>& PrefetcherPipeImpl::config_page(const CoreCoord& core) const {
@@ -1159,10 +1047,7 @@ std::vector<PrefetcherPipe> PrefetcherPipeSpace::create_pipes(
     return pimpl_->create_pipes(pipes, num_credit_lanes);
 }
 
-PrefetcherPipeL1Source PrefetcherPipeSpace::l1_source() const {
-    TT_FATAL(!pimpl_->has_dram_receivers(), "A PrefetcherPipeSpace with DRAM receivers takes no worker L1");
-    return pimpl_->l1_source();
-}
+PrefetcherPipeL1Source PrefetcherPipeSpace::l1_source() const { return pimpl_->l1_source(); }
 
 PrefetcherPipeSpace CreatePrefetcherPipeSpace(
     distributed::MeshCommandQueue& mesh_cq, const PrefetcherPipeSpaceConfig& config) {
@@ -1180,19 +1065,13 @@ std::vector<PrefetcherPipeSpace> CreatePrefetcherPipeSpaces(
         impls.push_back(std::make_unique<PrefetcherPipeSpaceImpl>(device, config));
     }
 
-    // The spaces share one address per allocation, so they need one receiver kind, one source and no core in common.
-    const bool dram_receivers = impls.front()->has_dram_receivers();
+    // The spaces share one address per allocation, so they need one source and no core in common.
     const PrefetcherPipeL1Source source = impls.front()->l1_source();
     CoreRangeSet cores;
     uint32_t ring_size = 0;
     uint32_t config_page_size = 0;
     for (size_t i = 0; i < impls.size(); ++i) {
         const PrefetcherPipeSpaceImpl& impl = *impls[i];
-        TT_FATAL(
-            impl.has_dram_receivers() == dram_receivers,
-            "CreatePrefetcherPipeSpaces: config {} has a different receiver_core_type than config 0; spaces that "
-            "share L1 must have one kind of receiver",
-            i);
         TT_FATAL(
             impl.l1_source() == source,
             "CreatePrefetcherPipeSpaces: config {} resolves to a different PrefetcherPipeL1Source than config 0; "
@@ -1209,13 +1088,7 @@ std::vector<PrefetcherPipeSpace> CreatePrefetcherPipeSpaces(
         config_page_size = std::max(config_page_size, impl.config_page_size());
     }
 
-    auto l1 = std::make_shared<PrefetcherPipeSpaceL1>(
-        mesh_cq,
-        dram_receivers ? ReceiverCoreType::Dram : ReceiverCoreType::Worker,
-        source,
-        cores,
-        ring_size,
-        config_page_size);
+    auto l1 = std::make_shared<PrefetcherPipeSpaceL1>(mesh_cq, source, cores, ring_size, config_page_size);
     std::vector<PrefetcherPipeSpace> spaces;
     spaces.reserve(impls.size());
     for (auto& impl : impls) {

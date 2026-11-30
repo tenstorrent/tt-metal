@@ -9,20 +9,25 @@
 // The sender's control block sits at the front of its kernel region, at the same TL1 offset on every
 // sender CCE. Offsets below are from that base:
 //   CQ signal slots: kNumCqSignalSlots slots, one line each; the dispatcher writes, the kernel polls
-//   ring meta:       RingMeta, a host line (bytes_sent) then a kernel line (bytes_acked)
+//   ring meta:       CceRequestRingCounters, a host line (bytes_sent) then a kernel line (bytes_acked)
 //   status:          CceSenderStatus on its own line; the kernel writes, the host reads
 //   request ring:    kCceRequestRingSlots slots of kRequestPageBytes
 // The stage ring follows the control block: stage_ring_bytes (a runtime arg) in three equal slots, each on whole
 // 64 B lines. A PREFETCH copies each chunk from GDDR into one slot and from there into the receivers' FIFOs.
 //
-// A CCE cannot invalidate its L1 cache, so every word one agent writes and another polls sits alone on a
-// 64 B line, and the kernel reads and writes all of them through the uncached alias.
+// Writes from outside the CCE (the host, another CCE) are not guaranteed to reach a hart's caches, so every word
+// one agent writes and another polls sits alone on a 64 B line, and the kernel reads and writes all of them
+// through the uncached alias.
 //
 // The host zeroes the CQ slots, ring meta and status before each launch; the kernel never zeroes them.
 // The host writes a request page into slot (bytes_sent / kRequestPageBytes) % kCceRequestRingSlots, then
 // stores the new running byte count to bytes_sent. The kernel copies the page out, handles it, and stores
 // its own running byte count to bytes_acked. Both counts wrap at 2^32, which a whole number of rings
 // divides.
+//
+// The CCE kernel reads a PREFETCH header's target_config_page_addr, and each DRAIN target word, as the TL1
+// address, in this sender, of the target pipe set's CceSenderStateBlock (hostdev/cce_prefetcher_pipe_layout.hpp),
+// not of a PrefetcherPipe config page.
 //
 // Shared by host and CCE kernels; C++17.
 
@@ -39,15 +44,16 @@ inline constexpr uint32_t kCceSenderLineBytes = 64;
 inline constexpr uint32_t kCceRequestRingSlots = 128;
 inline constexpr uint32_t kCceRequestRingBytes = kCceRequestRingSlots * kRequestPageBytes;
 
-struct RingMeta {
+struct CceRequestRingCounters {
     uint32_t bytes_sent;
     uint32_t host_line_pad[(kCceSenderLineBytes / sizeof(uint32_t)) - 1];
     uint32_t bytes_acked;
     uint32_t kernel_line_pad[(kCceSenderLineBytes / sizeof(uint32_t)) - 1];
 };
 
-static_assert(offsetof(RingMeta, bytes_acked) == kCceSenderLineBytes);
-static_assert(sizeof(RingMeta) == 2 * kCceSenderLineBytes);
+static_assert(offsetof(CceRequestRingCounters, bytes_sent) == 0);
+static_assert(offsetof(CceRequestRingCounters, bytes_acked) == kCceSenderLineBytes);
+static_assert(sizeof(CceRequestRingCounters) == 2 * kCceSenderLineBytes);
 
 // Where the sender is. NotStarted is what the host's zeroing leaves.
 enum class CceSenderState : uint32_t {
@@ -98,7 +104,7 @@ inline constexpr uint32_t kCceCqSignalSlotsOffset = 0;
 inline constexpr uint32_t kCceCqSignalSlotStrideBytes = kCceSenderLineBytes;
 inline constexpr uint32_t kCceRingMetaOffset =
     kCceCqSignalSlotsOffset + kNumCqSignalSlots * kCceCqSignalSlotStrideBytes;
-inline constexpr uint32_t kCceSenderStatusOffset = kCceRingMetaOffset + sizeof(RingMeta);
+inline constexpr uint32_t kCceSenderStatusOffset = kCceRingMetaOffset + sizeof(CceRequestRingCounters);
 inline constexpr uint32_t kCceRequestRingOffset = kCceSenderStatusOffset + kCceSenderLineBytes;
 // The part of the control block the host zeroes before launch: CQ slots, ring meta and status.
 inline constexpr uint32_t kCceSenderZeroedBytes = kCceRequestRingOffset;

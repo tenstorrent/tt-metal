@@ -35,11 +35,16 @@
 #include <tt-metalium/math.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
+#include <tt_stl/span.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/buffers/cce_tl1_access.hpp"
+#include "impl/buffers/dram_receiver_pipe_set.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
+#include "impl/buffers/tensor_prefetcher_layout.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
+#include "impl/buffers/tensor_prefetcher_manager_test_access.hpp"
 #include "impl/buffers/tensor_prefetcher_sender_backend.hpp"
 #include "impl/buffers/tensor_prefetcher_transport.hpp"
 #include "impl/context/metal_context.hpp"
@@ -69,20 +74,33 @@ uint32_t read_bytes_acked(
         mesh_device,
         device,
         sender_logical,
-        control_base + kCceRingMetaOffset + offsetof(RingMeta, bytes_acked),
+        control_base + kCceRingMetaOffset + offsetof(CceRequestRingCounters, bytes_acked),
         std::as_writable_bytes(std::span(&bytes_acked, 1)));
     return bytes_acked;
 }
 
+// The status of the CCE sender on `sender_logical` whose control block is at `control_base`.
+CceSenderStatus read_cce_sender_status(
+    const MeshDevice& mesh_device, IDevice* device, const CoreCoord& sender_logical, uint32_t control_base) {
+    CceSenderStatus status{};
+    read_dram_core_l1(
+        mesh_device,
+        device,
+        sender_logical,
+        control_base + kCceSenderStatusOffset,
+        std::as_writable_bytes(std::span(&status, 1)));
+    return status;
+}
+
 // The GO_MSG signal of the DRAM core `sender_logical` on `device`.
-uint8_t read_go_message_signal(const MetalContext& metal, const IDevice* device, const CoreCoord& sender_logical) {
-    const Hal& hal = metal.hal();
+uint8_t read_go_message_signal(const MetalEnvImpl& env, const IDevice* device, const CoreCoord& sender_logical) {
+    const Hal& hal = env.get_hal();
     dev_msgs::go_msg_t go_message =
         hal.get_dev_msgs_factory(HalProgrammableCoreType::DRAM).create<dev_msgs::go_msg_t>();
     const uint64_t go_message_address =
         hal.get_dev_noc_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::GO_MSG) & ~uint64_t{0x3};
     const CoreCoord sender_virtual = device->virtual_core_from_logical_core(sender_logical, CoreType::DRAM);
-    metal.get_cluster().read_core(
+    env.get_cluster().read_core(
         go_message.data(), go_message.size(), tt_cxy_pair(device->id(), sender_virtual), go_message_address);
     return go_message.view().signal();
 }
@@ -139,7 +157,7 @@ void require_receiver_slabs_in_tensor_and_view(
 
 // The request ring in each CCE sender's TL1 control block at `control_base`. The host writes a page, then
 // the running byte count, and re-reads the kernel's count only when the ring looks full.
-class Tl1RingTransport final : public RequestTransport {
+class Tl1RingTransport final : public RequestRingTransport {
 public:
     // `no_progress_limit` is how long the worker waits on a ring that takes no page before it gives up on that
     // sender. `give_up_on_running_senders` is whether it also gives up then on a sender that still runs; otherwise
@@ -231,8 +249,8 @@ bool Tl1RingTransport::try_write(uint32_t endpoint_index, const std::vector<uint
             }
         }
         // Strict ordering asks that a ring page land before the count that covers it; a DRAM core's writes default
-        // to relaxed. UMD's SimulationChip, which every Mimir chip is, drops the ordering, so there it changes
-        // nothing.
+        // to relaxed. Where a chip ignores the ordering, this relies on host writes to one core landing in the order
+        // they were issued.
         const uint32_t slot = (endpoint.bytes_sent / kRequestPageBytes) % kCceRequestRingSlots;
         write_dram_core_l1(
             mesh_device_,
@@ -247,7 +265,7 @@ bool Tl1RingTransport::try_write(uint32_t endpoint_index, const std::vector<uint
             mesh_device_,
             endpoint.device,
             endpoint.sender_logical,
-            control_base_ + kCceRingMetaOffset + offsetof(RingMeta, bytes_sent),
+            control_base_ + kCceRingMetaOffset + offsetof(CceRequestRingCounters, bytes_sent),
             std::as_bytes(std::span(&bytes_sent, 1)),
             tt::umd::IoOrdering::Strict);
         endpoint.bytes_sent = bytes_sent;
@@ -315,13 +333,21 @@ bool Tl1RingTransport::give_up_on_stalled(
         }
         return false;
     }
-    log_error(
-        tt::LogMetal,
-        "Tensor prefetcher: the request ring of {} took no page for {:.0f} s; dropping its command {} page and every "
-        "later page to it but STOP",
-        sender_name,
-        std::chrono::duration<float>(without_progress).count(),
-        command);
+    if (command == DRAM_PREFETCHER_CMD_STOP) {
+        log_error(
+            tt::LogMetal,
+            "Tensor prefetcher: the request ring of {} took no page for {:.0f} s; dropping its STOP page",
+            sender_name,
+            std::chrono::duration<float>(without_progress).count());
+    } else {
+        log_error(
+            tt::LogMetal,
+            "Tensor prefetcher: the request ring of {} took no page for {:.0f} s; dropping its command {} page and "
+            "every later page to it but STOP",
+            sender_name,
+            std::chrono::duration<float>(without_progress).count(),
+            command);
+    }
     endpoint.given_up = true;
     gave_up_on_any_sender_ = true;
     return true;
@@ -450,9 +476,11 @@ uint32_t sender_control_block_base(const MeshDevice& mesh_device) {
 // ported to it.
 class CceSenderBackend final : public PrefetcherSenderBackend {
 public:
+    explicit CceSenderBackend(const CceSenderConfig& config) : config_(config) {}
+
     TensorPrefetcherPreconditions preconditions(const MeshDevice& mesh_device) const override {
-        const MetalContext& metal = MetalContext::instance(mesh_device.impl().get_context_id());
-        const Cluster& cluster = metal.get_cluster();
+        MetalEnvImpl& env = mesh_device.impl().metal_env();
+        const Cluster& cluster = env.get_cluster();
         const std::vector<Device*> devices = mesh_device.impl().get_devices();
         for (const IDevice* device : devices) {
             const metal_SocDescriptor& soc_desc = cluster.get_soc_desc(device->id());
@@ -481,12 +509,12 @@ public:
             }
         }
 
-        if (metal.rtoptions().get_fast_dispatch()) {
+        if (env.get_rtoptions().get_fast_dispatch()) {
             return {
                 .ok = false, .reason = "the CCE prefetcher requires slow dispatch (set TT_METAL_SLOW_DISPATCH_MODE=1)"};
         }
 
-        const KernelRegionCarve carve = CceSenderBackend().carve(mesh_device);
+        const KernelRegionCarve carve = this->carve(mesh_device);
         if (!carve.failure_reason.empty()) {
             return {.ok = false, .reason = carve.failure_reason};
         }
@@ -499,7 +527,7 @@ public:
             const uint32_t num_views = static_cast<uint32_t>(soc_desc.get_num_dram_views());
             for (uint32_t view = 0; view < num_views; ++view) {
                 for (const CoreCoord& sender_logical : mesh_device.impl().dram_sender_logical_cores(device, view)) {
-                    const uint8_t signal = read_go_message_signal(metal, device, sender_logical);
+                    const uint8_t signal = read_go_message_signal(env, device, sender_logical);
                     if (signal == dev_msgs::RUN_MSG_DONE || signal == dev_msgs::RUN_MSG_GO) {
                         continue;
                     }
@@ -522,12 +550,7 @@ public:
         return {.ok = true, .reason = ""};
     }
 
-    void resolve_config(
-        const MeshDevice& mesh_device,
-        const experimental::TensorPrefetcherConfig& config,
-        const std::optional<QuasarTensorPrefetcherConfig>& quasar_config) override {
-        config_ = resolve_quasar_config(mesh_device, config, quasar_config);
-    }
+    void resolve_config(const experimental::TensorPrefetcherConfig& /*config*/) override {}
 
     std::vector<uint32_t> sender_banks() const override { return config_.dram_sender_banks; }
 
@@ -571,7 +594,7 @@ public:
                 num_cces);
         }
         // Before anything is written: a busy sender CCE must fail Start with its TL1 untouched.
-        require_idle_sender_cces(mesh_device.impl().metal_context(), devices, sender_logical_cores);
+        require_idle_sender_cces(mesh_device.impl().metal_env(), devices, sender_logical_cores);
         const float timeout_seconds =
             mesh_device.impl().metal_env().get_rtoptions().get_timeout_duration_for_operations().count();
         if (config_.wait_budget_cycles != 0 && timeout_seconds == 0.0f) {
@@ -579,8 +602,7 @@ public:
                 tt::LogMetal,
                 "Tensor prefetcher: senders give up a wait after {} rdcycle cycles, but "
                 "TT_METAL_OPERATION_TIMEOUT_SECONDS is unset, so StopTensorPrefetcher waits for them without a limit. "
-                "The budget is CCE cycles, not wall time: on the emulator the chip clock advances only with host "
-                "traffic (about 85,000 cycles/s while the host polls, 90 cycles/s while it is idle).",
+                "The budget is CCE cycles, not wall time.",
                 config_.wait_budget_cycles);
         }
         // How long the worker waits on a request ring that takes no page before it gives up on that sender. It also
@@ -597,15 +619,13 @@ public:
             build_programs(mesh_device, devices, sender_logical_cores, control_base, carve.stage_ring_size);
         // Its CQ fence slots are the control block's first lines, so this zeroes them too.
         zero_control_blocks(mesh_device, devices, sender_logical_cores, control_base);
+        std::unique_ptr<Tl1RingTransport> request_ring = std::make_unique<Tl1RingTransport>(
+            mesh_device, devices, sender_logical_cores, control_base, no_progress_limit, give_up_on_running_senders);
+        Tl1RingTransport* const request_ring_transport = request_ring.get();
         return PreparedSenders{
             .programs = std::move(programs),
-            .transport = std::make_unique<Tl1RingTransport>(
-                mesh_device,
-                devices,
-                sender_logical_cores,
-                control_base,
-                no_progress_limit,
-                give_up_on_running_senders)};
+            .transport = std::move(request_ring),
+            .request_ring = request_ring_transport};
     }
 
     bool benchmark_enabled() const override { return false; }
@@ -709,13 +729,13 @@ private:
 
     // A launch onto a CCE still running a kernel is lost, so every provisioned sender CCE must be idle.
     static void require_idle_sender_cces(
-        const MetalContext& metal,
+        const MetalEnvImpl& env,
         const std::vector<IDevice*>& devices,
         const std::vector<CoreCoord>& sender_logical_cores) {
         for (const IDevice* device : devices) {
-            const metal_SocDescriptor& soc_desc = metal.get_cluster().get_soc_desc(device->id());
+            const metal_SocDescriptor& soc_desc = env.get_cluster().get_soc_desc(device->id());
             for (const CoreCoord& sender_logical : sender_logical_cores) {
-                const uint8_t signal = read_go_message_signal(metal, device, sender_logical);
+                const uint8_t signal = read_go_message_signal(env, device, sender_logical);
                 TT_FATAL(
                     signal == dev_msgs::RUN_MSG_DONE,
                     "Tensor prefetcher: sender CCE {} (device {}, logical {}) holds GO_MSG signal 0x{:02x}, not "
@@ -731,7 +751,8 @@ private:
     }
 
     // Zeroes each sender's CQ signal slots, ring meta and status, which the CCE kernel never does. No barrier
-    // follows: UMD's SimulationChip, which every Mimir chip is, has empty barriers.
+    // follows: this relies on host writes to one core landing in the order they were issued, so the zeroes land
+    // before the launch that follows them.
     static void zero_control_blocks(
         const MeshDevice& mesh_device,
         const std::vector<IDevice*>& devices,
@@ -788,33 +809,77 @@ private:
         return programs;
     }
 
-    QuasarTensorPrefetcherConfig config_;
+    CceSenderConfig config_;
 };
+
+// The target a request to `pipe_set` delivers to: each sender and its receivers in bank order. TT_FATALs unless the
+// set was built on `mesh_device`.
+TensorPrefetcherManager::RequestTarget request_target_for(
+    const MeshDevice& mesh_device, const DramReceiverPipeSet& pipe_set) {
+    // Its DRISC L1 addresses are reserved on the mesh it was built on, so a set from another one would aim the
+    // senders at unrelated state instead of failing here.
+    TT_FATAL(
+        pipe_set.device() == &mesh_device,
+        "QueueTensorPrefetcherRequest requires a DramReceiverPipeSet built on the prefetcher's own mesh device");
+    const std::vector<CoreCoord>& sender_cores = pipe_set.sender_cores();
+    const std::vector<std::vector<CoreCoord>>& receivers_per_sender = pipe_set.receivers_per_sender();
+    const uint32_t sender_state_address = static_cast<uint32_t>(pipe_set.sender_state_drisc_l1_base());
+
+    TensorPrefetcherManager::RequestTarget target;
+    target.mapping.reserve(sender_cores.size());
+    target.config_page_addr_per_sender.reserve(sender_cores.size());
+    target.config_page_alloc_per_sender.reserve(sender_cores.size());
+    target.recv_index_base_per_sender.reserve(sender_cores.size());
+    for (size_t sender_index = 0; sender_index < sender_cores.size(); ++sender_index) {
+        const std::vector<CoreCoord>& receivers = receivers_per_sender[sender_index];
+        target.mapping.emplace_back(sender_cores[sender_index], CoreRangeSet(ttsl::Span<const CoreCoord>(receivers)));
+        target.config_page_addr_per_sender.push_back(sender_state_address);
+        target.config_page_alloc_per_sender.emplace_back(pipe_set.sender_state_drisc_l1_allocation());
+        target.recv_index_base_per_sender.push_back(0);
+        target.total_receivers += static_cast<uint32_t>(receivers.size());
+    }
+    target.receiver_alloc = pipe_set.receiver_zone_allocation();
+    target.has_dram_receivers = true;
+    target.per_recv_capacity_bytes = pipe_set.ring_size();
+    return target;
+}
 
 }  // namespace
 
-std::unique_ptr<PrefetcherSenderBackend> make_cce_sender_backend() { return std::make_unique<CceSenderBackend>(); }
+TensorPrefetcherPreconditions cce_tensor_prefetcher_preconditions(const MeshDevice& mesh_device) {
+    const TensorPrefetcherPreconditions shared_preconditions = shared_tensor_prefetcher_preconditions(mesh_device);
+    if (!shared_preconditions.ok) {
+        return shared_preconditions;
+    }
+    if (!mesh_device.impl().metal_env().get_hal().has_cce_dram_cores()) {
+        return {
+            .ok = false,
+            .reason =
+                fmt::format("CCE prefetcher senders need CCE DRAM cores, which {} does not have", mesh_device.arch())};
+    }
+    return CceSenderBackend(CceSenderConfig{}).preconditions(mesh_device);
+}
+
+void start_cce_tensor_prefetcher(MeshDevice& mesh_device, const CceSenderConfig& cce_config) {
+    const TensorPrefetcherPreconditions preconditions = cce_tensor_prefetcher_preconditions(mesh_device);
+    TT_FATAL(
+        preconditions.ok,
+        "The CCE Tensor prefetcher is not supported on this mesh device: {}. Call "
+        "cce_tensor_prefetcher_preconditions() "
+        "first to skip the prefetcher path.",
+        preconditions.reason);
+    TensorPrefetcherManager& manager = mesh_device.impl().tensor_prefetcher(&mesh_device);
+    manager.start({}, std::make_unique<CceSenderBackend>(cce_config));
+}
 
 uint32_t cce_sender_control_base(const MeshDevice& mesh_device) {
     TT_FATAL(
         mesh_device.impl().metal_env().get_hal().has_cce_dram_cores(),
         "CCE prefetcher senders exist only on devices with CCE DRAM cores, not {}",
         mesh_device.arch());
-    const KernelRegionCarve carve = CceSenderBackend().carve(mesh_device);
+    const KernelRegionCarve carve = CceSenderBackend(CceSenderConfig{}).carve(mesh_device);
     TT_FATAL(carve.failure_reason.empty(), "{}", carve.failure_reason);
     return sender_control_block_base(mesh_device);
-}
-
-CceSenderStatus read_cce_sender_status(
-    const MeshDevice& mesh_device, IDevice* device, const CoreCoord& sender_logical, uint32_t control_base) {
-    CceSenderStatus status{};
-    read_dram_core_l1(
-        mesh_device,
-        device,
-        sender_logical,
-        control_base + kCceSenderStatusOffset,
-        std::as_writable_bytes(std::span(&status, 1)));
-    return status;
 }
 
 std::string format_cce_sender_status(const CceSenderStatus& status) {
@@ -827,6 +892,31 @@ std::string format_cce_sender_status(const CceSenderStatus& status) {
         status.receiver,
         status.sent,
         status.acked);
+}
+
+void queue_cce_tensor_prefetcher_request(
+    MeshDevice& mesh_device,
+    const DramReceiverPipeSet& pipe_set,
+    ttsl::optional_reference<const MeshCoordinateRangeSet> device_subset,
+    const std::vector<experimental::TensorPrefetcherInput>& input_tensors) {
+    TensorPrefetcherManager& manager = mesh_device.impl().tensor_prefetcher(&mesh_device);
+    manager.queue_target(
+        request_target_for(mesh_device, pipe_set), device_subset, input_tensors, /*trace_capture_cq=*/nullptr);
+}
+
+void TensorPrefetcherManagerTestAccess::register_drain_target(
+    TensorPrefetcherManager& manager, const DramReceiverPipeSet& pipe_set) {
+    // Validated as queue_cce_tensor_prefetcher_request validates it, and outside the API lock for the same reason.
+    const TensorPrefetcherManager::RequestTarget target = request_target_for(*manager.mesh_device_, pipe_set);
+    const std::lock_guard<std::mutex> lock = manager.lock_api_function_();
+    TT_FATAL(manager.active_, "register_drain_target called before StartTensorPrefetcher");
+    manager.require_deliverable_receivers(target);
+    const std::vector<uint32_t> target_sender_indices = manager.sender_indices_for_target(target);
+    if (manager.backend_ != nullptr) {
+        manager.backend_->require_receivers_off_senders(
+            *manager.mesh_device_, manager.devices_, manager.sender_logical_cores_, target.mapping);
+    }
+    manager.record_drain_targets(target, target_sender_indices);
 }
 
 }  // namespace tt::tt_metal::distributed

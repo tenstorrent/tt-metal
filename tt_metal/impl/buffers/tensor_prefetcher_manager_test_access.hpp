@@ -5,26 +5,22 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
-#include <vector>
 
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
+
+namespace tt::tt_metal {
+class DramReceiverPipeSet;
+}  // namespace tt::tt_metal
 
 namespace tt::tt_metal::distributed {
 
 // Tensor prefetcher internals that only tests use, kept out of TensorPrefetcherManager's API.
 class TensorPrefetcherManagerTestAccess {
 public:
-    // What StartTensorPrefetcher requires of `mesh_device`. IsTensorPrefetcherSupported is this. It accepts a
-    // sender core that is running a Program, so it holds while receiver Programs and prefetcher sessions run.
-    static TensorPrefetcherPreconditions preconditions(const MeshDevice& mesh_device);
-
-    // Records `prefetcher_pipes` on their senders for Stop's DRAIN, as queueing a request to them would, without
-    // sending a request. For tests that drain live PrefetcherPipes without the PREFETCH path. Same pipe
-    // preconditions as TensorPrefetcherManager::queue.
-    static void register_drain_target(
-        TensorPrefetcherManager& manager,
-        const std::vector<std::reference_wrapper<const experimental::PrefetcherPipe>>& prefetcher_pipes);
+    // Records `pipe_set` on its senders for Stop's DRAIN, as queueing a request to it would, without sending a
+    // request. For tests that drain a live DramReceiverPipeSet without the PREFETCH path. Same preconditions as
+    // queue_cce_tensor_prefetcher_request.
+    static void register_drain_target(TensorPrefetcherManager& manager, const DramReceiverPipeSet& pipe_set);
 
     // A CQ fence wait the dispatcher never satisfies: the local DRISC L1 address of the CQ signal slot, the same on
     // every provisioned sender, and the value the senders wait for there.

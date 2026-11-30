@@ -10,11 +10,17 @@
 #include "cce_test_common.h"
 #include "experimental/cce_hart.h"
 #include "experimental/cce_prefetcher_pipe.h"
+#include "internal/cce_prefetcher_pipe_sender.h"
 
 namespace abi = cce_pipe_receiver_abi;
 namespace hart = experimental::cce_hart;
 namespace prefetcher_pipe = experimental::cce_prefetcher_pipe;
 using cce_pipe_set::pipe_page_bytes_valid;
+
+// Receiver `receiver`'s FIFO at wr_ptr, for the data stores.
+volatile uint32_t* receiver_back_words(const prefetcher_pipe::Sender& sender, uint32_t receiver) {
+    return hart::peer_tl1_word(prefetcher_pipe::receiver_cce_index(sender, receiver), sender.fifo_wr_ptr);
+}
 
 struct SendProgress {
     uint32_t requests_done = 0;
@@ -42,7 +48,7 @@ uint32_t send_schedule(prefetcher_pipe::Sender& sender, uint32_t seed, uint64_t 
                 return abi::kCodeCreditTimeout;
             }
             for (uint32_t receiver = 0; receiver < sender.num_receivers; ++receiver) {
-                volatile uint32_t* destination = prefetcher_pipe::receiver_back_words(sender, receiver);
+                volatile uint32_t* destination = receiver_back_words(sender, receiver);
                 for (uint32_t word = 0; word < page_words; ++word) {
                     destination[word] = abi::pipe_page_word(seed, tensor_id, slab + receiver, page, word);
                 }

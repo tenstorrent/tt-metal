@@ -2,15 +2,16 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// PrefetcherPipe sender and receiver helpers for CCEs, whose receivers are other CCEs.
+// PrefetcherPipe receiver helpers for CCEs, whose sender is another CCE, and the FIFO arithmetic the
+// CCE sender (internal/cce_prefetcher_pipe_sender.h) shares with them.
 //
 // A CCE has no NoC, so these replace prefetcher_pipe.h's NoC paths with loads and stores: the
 // sender writes FIFO data and credits into each receiver's TL1 through cce_sram_address, the receiver
 // stores its acks into the sender's TL1 the same way, and each side reads words another agent wrote
 // through its own uncached alias. Data stores, then `fence w, w`, then an absolute credit store; FIFO
-// reads, then `fence r, w`, then an absolute ack store. Layouts are dram_receiver_config_page.hpp and
-// dram_sender_state_block.hpp; counts are kDramReceiverCreditUnitBytes units, and the FIFO geometry
-// (page-aligned limit, wrap padding, resize padding) is the Blackhole remote CB's.
+// reads, then `fence r, w`, then an absolute ack store. The layout is cce_prefetcher_pipe_layout.hpp;
+// counts are kCceReceiverCreditUnitBytes units, and the FIFO geometry (page-aligned limit, wrap padding,
+// resize padding) is the Blackhole remote CB's.
 //
 // Bounded waits take a budget in rdcycle cycles, where 0 never expires, and return WaitResult. They
 // leave the interface unchanged when they expire.
@@ -26,15 +27,13 @@
 #include "dev_mem_map.h"
 #include "experimental/cce_hart.h"
 #include "internal/circular_buffer_interface.h"
-#include "hostdev/dram_receiver_config_page.hpp"
-#include "tt_metal/impl/buffers/dram_sender_state_block.hpp"
+#include "hostdev/cce_prefetcher_pipe_layout.hpp"
 
 namespace experimental::cce_prefetcher_pipe {
 
-static_assert(REMOTE_CIRCULAR_BUFFER_ALIGNED_PAGE_SIZE == tt::tt_metal::kDramReceiverCreditUnitBytes);
+static_assert(REMOTE_CIRCULAR_BUFFER_ALIGNED_PAGE_SIZE == tt::tt_metal::kCceReceiverCreditUnitBytes);
 
-inline constexpr uint32_t kCreditUnitBytes = tt::tt_metal::kDramReceiverCreditUnitBytes;
-inline constexpr uint32_t kCreditStrideWords = tt::tt_metal::kDramReceiverCreditStrideBytes / sizeof(uint32_t);
+inline constexpr uint32_t kCreditUnitBytes = tt::tt_metal::kCceReceiverCreditUnitBytes;
 
 enum class WaitResult : uint32_t { Ready = 0, Expired = 1, Stopped = 2 };
 
@@ -99,17 +98,17 @@ FORCE_INLINE Receiver receiver_init(uint32_t config_addr) {
     volatile uint32_t* config_page = cce_hart::own_tl1_words(config_addr);
     Receiver receiver;
     receiver.config_addr = config_addr;
-    receiver.fifo_start_addr = config_page[tt::tt_metal::kDramReceiverFifoStartAddrOffset / sizeof(uint32_t)];
-    receiver.fifo_size = config_page[tt::tt_metal::kDramReceiverFifoSizeOffset / sizeof(uint32_t)];
+    receiver.fifo_start_addr = config_page[tt::tt_metal::kCceReceiverFifoStartAddrOffset / sizeof(uint32_t)];
+    receiver.fifo_size = config_page[tt::tt_metal::kCceReceiverFifoSizeOffset / sizeof(uint32_t)];
     receiver.fifo_limit_page_aligned = receiver.fifo_start_addr + receiver.fifo_size;
     receiver.fifo_page_size = kCreditUnitBytes;
-    receiver.fifo_rd_ptr = config_page[tt::tt_metal::kDramReceiverFifoRdPtrOffset / sizeof(uint32_t)];
-    receiver.pages_acked = config_page[tt::tt_metal::kDramReceiverPagesAckedOffset / sizeof(uint32_t)];
-    receiver.pages_sent = cce_hart::own_tl1_words(config_addr + tt::tt_metal::kDramReceiverCreditLineOffset);
-    receiver.local_pages_acked = cce_hart::own_tl1_words(config_addr + tt::tt_metal::kDramReceiverPagesAckedOffset);
+    receiver.fifo_rd_ptr = config_page[tt::tt_metal::kCceReceiverFifoRdPtrOffset / sizeof(uint32_t)];
+    receiver.pages_acked = config_page[tt::tt_metal::kCceReceiverPagesAckedOffset / sizeof(uint32_t)];
+    receiver.pages_sent = cce_hart::own_tl1_words(config_addr + tt::tt_metal::kCceReceiverCreditLineOffset);
+    receiver.local_pages_acked = cce_hart::own_tl1_words(config_addr + tt::tt_metal::kCceReceiverPagesAckedOffset);
     receiver.remote_pages_acked = cce_hart::peer_tl1_word(
-        config_page[tt::tt_metal::kDramReceiverSenderIndexOffset / sizeof(uint32_t)],
-        config_page[tt::tt_metal::kDramReceiverRemotePagesAckedAddrOffset / sizeof(uint32_t)]);
+        config_page[tt::tt_metal::kCceReceiverSenderIndexOffset / sizeof(uint32_t)],
+        config_page[tt::tt_metal::kCceReceiverRemotePagesAckedAddrOffset / sizeof(uint32_t)]);
     return receiver;
 }
 
@@ -177,163 +176,7 @@ resize_receiver_bounded(Receiver& receiver, uint32_t page_size, uint64_t budget_
 
 // Writes rd_ptr back to the config page, so the next kernel on this pipe set resumes there.
 FORCE_INLINE void store_receiver_rd_ptr(const Receiver& receiver) {
-    *cce_hart::own_tl1_words(receiver.config_addr + tt::tt_metal::kDramReceiverFifoRdPtrOffset) = receiver.fifo_rd_ptr;
-}
-
-struct Sender {
-    uint32_t state_addr;
-    uint32_t fifo_start_addr;
-    uint32_t fifo_size;
-    uint32_t fifo_limit_page_aligned;
-    uint32_t fifo_wr_ptr;
-    uint32_t num_receivers;
-    // Offset of the credit line, the same on every receiver.
-    uint32_t remote_pages_sent_addr;
-    // Receiver r's counters are kCreditStrideWords * r words in.
-    volatile uint32_t* pages_sent;
-    volatile uint32_t* pages_acked;
-    // {receiver CCE index, 0} per receiver.
-    volatile uint32_t* receiver_table;
-    // The receiver with the least free space at the last min_free, so a caller can report whose acks it waited on.
-    uint32_t slowest_receiver;
-    // The free credit units at the last min_free.
-    uint32_t last_min_free_units;
-};
-
-// Word `field_offset` of a sender state block. Word accesses, not the packed struct's, which the compiler
-// may split into byte accesses.
-FORCE_INLINE volatile uint32_t* state_block_word(uint32_t state_addr, uint32_t field_offset) {
-    return cce_hart::own_tl1_words(state_addr + field_offset);
-}
-
-// Loads the sender state block the host wrote at `state_addr`. Call resize_sender before the first write.
-FORCE_INLINE Sender sender_init(uint32_t state_addr) {
-    using tt::tt_metal::DramSenderStateBlock;
-    Sender sender;
-    sender.state_addr = state_addr;
-    sender.fifo_start_addr = *state_block_word(state_addr, offsetof(DramSenderStateBlock, fifo_start_addr));
-    sender.fifo_size = *state_block_word(state_addr, offsetof(DramSenderStateBlock, fifo_size_per_receiver));
-    sender.fifo_limit_page_aligned = sender.fifo_start_addr + sender.fifo_size;
-    sender.fifo_wr_ptr = *state_block_word(state_addr, offsetof(DramSenderStateBlock, fifo_wr_ptr));
-    sender.num_receivers = *state_block_word(state_addr, offsetof(DramSenderStateBlock, num_receivers));
-    sender.remote_pages_sent_addr = remote_cb_remote_pages_sent_ptr(
-        *state_block_word(state_addr, offsetof(DramSenderStateBlock, num_receivers_and_remote_pages_sent_ptr)));
-    const uint32_t pages_sent_addr =
-        *state_block_word(state_addr, offsetof(DramSenderStateBlock, aligned_pages_sent_ptr));
-    sender.pages_sent = cce_hart::own_tl1_words(pages_sent_addr);
-    sender.pages_acked = cce_hart::own_tl1_words(
-        pages_sent_addr + tt::tt_metal::dram_receiver_sender_pages_acked_offset(sender.num_receivers));
-    sender.receiver_table =
-        cce_hart::own_tl1_words(*state_block_word(state_addr, offsetof(DramSenderStateBlock, receiver_noc_xy_ptr)));
-    sender.slowest_receiver = 0;
-    sender.last_min_free_units = 0;
-    return sender;
-}
-
-FORCE_INLINE uint32_t receiver_cce_index(const Sender& sender, uint32_t receiver) {
-    return sender.receiver_table[2 * receiver];
-}
-
-// Receiver `receiver`'s FIFO at wr_ptr, for the data stores.
-FORCE_INLINE volatile uint32_t* receiver_back_words(const Sender& sender, uint32_t receiver) {
-    return cce_hart::peer_tl1_word(receiver_cce_index(sender, receiver), sender.fifo_wr_ptr);
-}
-
-FORCE_INLINE uint32_t sender_credit_units(const Sender& sender, uint32_t bytes) {
-    return fifo_credit_units(
-        sender.fifo_wr_ptr, bytes, sender.fifo_start_addr, sender.fifo_size, sender.fifo_limit_page_aligned);
-}
-
-FORCE_INLINE uint32_t receiver_pages_sent(const Sender& sender, uint32_t receiver) {
-    return sender.pages_sent[kCreditStrideWords * receiver];
-}
-
-FORCE_INLINE uint32_t receiver_pages_acked(const Sender& sender, uint32_t receiver) {
-    return sender.pages_acked[kCreditStrideWords * receiver];
-}
-
-// Free credit units at the most backed-up receiver, without waiting, and that receiver in slowest_receiver. The
-// result is also kept in last_min_free_units.
-// Clamped, because resize padding can credit past a free-space check. The fence keeps the next FIFO stores
-// behind the ack reads.
-FORCE_INLINE uint32_t min_free(Sender& sender) {
-    const uint32_t ring_units = sender.fifo_size / kCreditUnitBytes;
-    uint32_t min_free_units = ring_units;
-    sender.slowest_receiver = 0;
-    for (uint32_t receiver = 0; receiver < sender.num_receivers; ++receiver) {
-        const uint32_t outstanding = receiver_pages_sent(sender, receiver) - receiver_pages_acked(sender, receiver);
-        const uint32_t free_units = outstanding >= ring_units ? 0u : ring_units - outstanding;
-        if (free_units < min_free_units) {
-            min_free_units = free_units;
-            sender.slowest_receiver = receiver;
-        }
-    }
-    sender.last_min_free_units = min_free_units;
-    asm volatile("fence r, w" ::: "memory");
-    return min_free_units;
-}
-
-// Waits until every receiver has room for `bytes` at wr_ptr, wrap padding included. On expiry,
-// slowest_receiver names a receiver that was short.
-FORCE_INLINE WaitResult reserve_back_bounded(Sender& sender, uint32_t bytes, uint64_t budget_cycles) {
-    const uint32_t units = sender_credit_units(sender, bytes);
-    if (min_free(sender) >= units) {
-        return WaitResult::Ready;
-    }
-    const cce_hart::WaitDeadline deadline(budget_cycles);
-    while (min_free(sender) < units) {
-        if (deadline.expired()) {
-            return WaitResult::Expired;
-        }
-    }
-    return WaitResult::Ready;
-}
-
-// Credits `units` to every receiver: absolute counts, behind every earlier data store.
-FORCE_INLINE void publish_sent(const Sender& sender, uint32_t units) {
-    asm volatile("fence w, w" ::: "memory");
-    for (uint32_t receiver = 0; receiver < sender.num_receivers; ++receiver) {
-        const uint32_t pages_sent = sender.pages_sent[kCreditStrideWords * receiver] + units;
-        sender.pages_sent[kCreditStrideWords * receiver] = pages_sent;
-        *cce_hart::peer_tl1_word(receiver_cce_index(sender, receiver), sender.remote_pages_sent_addr) = pages_sent;
-    }
-}
-
-// Credits `bytes_per_receiver` the caller wrote at wr_ptr on every receiver, and advances wr_ptr.
-FORCE_INLINE void finalize(Sender& sender, uint32_t bytes_per_receiver) {
-    const uint32_t units = sender_credit_units(sender, bytes_per_receiver);
-    publish_sent(sender, units);
-    sender.fifo_wr_ptr =
-        fifo_advance(sender.fifo_wr_ptr, bytes_per_receiver, sender.fifo_start_addr, sender.fifo_limit_page_aligned);
-}
-
-// Moves wr_ptr to the new page size's next boundary and credits the padding.
-FORCE_INLINE void resize_sender(Sender& sender, uint32_t page_size) {
-    const FifoResize resize = fifo_resize(sender.fifo_wr_ptr, page_size, sender.fifo_start_addr, sender.fifo_size);
-    if (resize.padding_units != 0) {
-        publish_sent(sender, resize.padding_units);
-    }
-    sender.fifo_wr_ptr = resize.fifo_ptr;
-    sender.fifo_limit_page_aligned = resize.fifo_limit_page_aligned;
-}
-
-// Waits until every receiver has acked everything this sender credited.
-FORCE_INLINE WaitResult barrier_bounded(const Sender& sender, uint64_t budget_cycles) {
-    const cce_hart::WaitDeadline deadline(budget_cycles);
-    for (uint32_t receiver = 0; receiver < sender.num_receivers; ++receiver) {
-        while (sender.pages_acked[kCreditStrideWords * receiver] != sender.pages_sent[kCreditStrideWords * receiver]) {
-            if (deadline.expired()) {
-                return WaitResult::Expired;
-            }
-        }
-    }
-    return WaitResult::Ready;
-}
-
-// Writes wr_ptr back to the state block, so the next request to this pipe set resumes there.
-FORCE_INLINE void store_sender_wr_ptr(const Sender& sender) {
-    *state_block_word(sender.state_addr, offsetof(tt::tt_metal::DramSenderStateBlock, fifo_wr_ptr)) =
-        sender.fifo_wr_ptr;
+    *cce_hart::own_tl1_words(receiver.config_addr + tt::tt_metal::kCceReceiverFifoRdPtrOffset) = receiver.fifo_rd_ptr;
 }
 
 }  // namespace experimental::cce_prefetcher_pipe
