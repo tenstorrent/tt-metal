@@ -27,7 +27,7 @@ Checks, two chunks (a full one, then a partial one reading the first from cache)
 
 Traced: each stage rebuilt with use_trace alone on the mesh (one traced runtime per mesh, as on a rank), captured,
 replayed twice for the same two chunks (records as the runner forwards them), fed the previous stage's outputs;
-G0-G2 outputs under ``accuracy.BARS['stage.traced_vs_eager']`` against the eager chain's (the traced MoE is not bit-identical to eager), G0-G2
+G0-G2 outputs equal to the eager chain's on the valid rows, G0-G2
 repeat-identical and G2 finite, G1's traced send of the KVPE rows bit-exact against its cache, acks as above.
 """
 
@@ -49,6 +49,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     glm54_reduced_config,
     glm54_tier1_weights,
 )
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_equal
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -456,14 +457,16 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     for name, step in (("G0", g0_step), ("G1", g1_step), ("G2", g2_step), ("G3", g3_step)):
         run_traced(name, step)
     for c in range(len(CHUNKS)):
-        # Traced vs eager: not bit-identical through the MoE (as for GLM-5.3, test_prefill_chunk_traced_vs_eager).
-        # Over the chunk's valid rows only (a partial chunk's tail is padding).
+        # Traced vs eager: equal on the chunk's valid rows (a partial chunk's tail is padding), finite. Measured
+        # bit-identical through the MoE at this stage layout (2026-11-30), so exact: a tolerance here would hide a
+        # traced/eager divergence that the repeat checks cannot see.
         n_valid = CHUNKS[c][1] - CHUNKS[c][0]
         for name in ("G0", "G1", "G2"):
             got, want = (_token_rows(mesh_device, d)[:n_valid] for d in (traced[f"{name}.{c}.0"], first[f"{name}.{c}"]))
-            metrics, fails = check(f"traced {name} chunk {c} vs eager", want, got, BARS["stage.traced_vs_eager"])
-            logger.info(f"traced vs eager {name} chunk {c}: {metrics} over {n_valid} rows")
-            failures += fails
+            try:
+                assert_equal(want, got, name=f"traced {name} chunk {c} vs eager")
+            except AssertionError as error:
+                failures.append(str(error))
         for name in ("G0", "G1", "G2"):
             if not _same(traced[f"{name}.{c}.0"], traced[f"{name}.{c}.1"]):
                 failures.append(f"traced {name} chunk {c} differs between two replays")

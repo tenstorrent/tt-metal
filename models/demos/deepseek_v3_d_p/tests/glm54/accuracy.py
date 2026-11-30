@@ -11,8 +11,9 @@ while the gain averages the noise away and moves by the scale error itself.
 
 All bars live in ``BARS``, so changing one is one edit here. Each records what it bounds and where its
 value comes from: PCC values are the approved acceptance (epic DESIGN) unless noted; NRMSE and gain values are
-the clean device value measured on Blackhole 8x4 plus headroom, rounded as ``assert_accurate`` asks, and each
-was shown to fail on the fault it exists for (the test's negative controls).
+the clean device value measured on Blackhole 8x4 plus headroom, each shown to fail on the fault it exists for
+(the test's negative controls). Every NRMSE, gain and stack value is TENTATIVE, set by the implementer from these
+measurements and pending the owner's review.
 """
 
 from dataclasses import dataclass
@@ -53,25 +54,36 @@ BARS = {
     "layer.contribution": Bar(pcc=0.95, nrmse=0.2, gain=0.03),
     # --- pass-2 two-bank attention output (test_glm54_two_bank: chunked device vs single-shot reference) ---
     # Measured over 2 x 2 two-slot schedules and 2 x 2 short ones (window scaled_fp8 / bf16): NRMSE 0.030 .. 0.039; gain
-    # 0.9998 .. 1.0038 (scaled_fp8), 1.0007 .. 1.0097 (bf16): the device output is biased up to +1% against the reference,
+    # 0.9991 .. 1.0038 (scaled_fp8), 1.0007 .. 1.0100 (bf16): the device output is biased up to +1% against the reference,
     # growing with position (cause not established). The gain bar sits above that bias, so it catches a scale error of
     # >= ~2.5% in every chunk (controls x1.03125 and x0.96875 fail it); a 0.8% one stays inside the clean spread.
     "two_bank.output": Bar(pcc=0.99, nrmse=0.05, gain=0.015),
-    "two_bank.carry_window": Bar(pcc=0.995, nrmse=0.1),  # a chunk's first W rows: they read the carry
-    "two_bank.shard_window": Bar(pcc=0.99, nrmse=0.15),  # an SP shard's first W rows: they read the halo
+    # A chunk's first W rows read the carry (NRMSE <= 0.046 measured; a zeroed or misplaced carry fails the PCC);
+    # an SP shard's first W rows read the halo (NRMSE <= 0.036 measured).
+    "two_bank.carry_window": Bar(pcc=0.995, nrmse=0.07),
+    "two_bank.shard_window": Bar(pcc=0.99, nrmse=0.06),
     "two_bank.ring": Bar(pcc=0.998, nrmse=0.04),  # the ring's rows vs pass 2's KVPE: NRMSE 0.028 fp8 / 0.016 bf16
     # A pre-sending layer's sparse_sdpa on the narrower attention sub-device vs the full grid: another split-K plan,
     # so another reduction order (observed PCC >= 0.99988, NRMSE <= 0.0154, max|diff| 8.8e-3). Not an approved bar.
     "two_bank.presend_vs_inline": Bar(pcc=0.9995, nrmse=0.03),
     # --- the free-running looped stack vs glm54_stack_reference (test_glm54_stack_free_running_on_device) ---
-    # PROVISIONAL (being measured): floor = the reference's worst drift under component noise (stack_floor.py).
-    **{
-        f"stack.free.{tap}": Bar(pcc=0.0, nrmse=None)
-        for tap in ("layer_0", "layer_2", "gate1", "layer_2.pass2", "gate2", "layer_3")
-    },
-    # --- traced vs eager stage outputs (test_glm54_stage_device): the traced MoE is not bit-identical to eager ---
-    # Measured bit-identical at this head (NRMSE 0); the NRMSE bar allows reduction-order drift of PCC ~0.99995.
-    "stage.traced_vs_eager": Bar(pcc=0.999, nrmse=0.01),
+    # Tier-1 synthetic weights, one slot, 2 x 5120 tokens, all rows. Floor (stack_floor.py --layer-noise 0.24
+    # --gate-noise 0.005 --seeds 5): the reference against itself with Gaussian noise on every layer contribution at
+    # 24% and every gate update at 0.5% relative RMS, calibrated from component errors: layer 0, whose input is exact,
+    # measures stream NRMSE 0.237 on device; teacher-forced gate updates <= 0.0036. Worst seed (PCC / NRMSE) and the
+    # device's value at 2026-11-30: L0 0.9724/0.240 dev 0.9716/0.237; pass-1 out 0.8412/0.570 dev 0.8423/0.569; gate 1
+    # 0.9458/0.335 dev 0.9444/0.332; pass-2 out 0.8297/0.587 dev 0.8219/0.606; gate 2 0.8354/0.577 dev 0.8270/0.598;
+    # coda 0.7996/0.636 dev 0.7908/0.658 (seed spread <= 0.0008). Bar: worst seed - 0.02 PCC, + 0.04 NRMSE.
+    # The low values are synthetic weights' near-tied top-k and expert picks flipping, not a precision limit. Faults
+    # through the same reference: the last chunk on empty caches (cross-chunk state lost) drops every tap to PCC
+    # <= 0.66, NRMSE >= 0.82 (caught); a skipped gate 2 (coda 0.9963) or a zeroed window carry (0.9998) is far inside
+    # the noise, so those stay with the teacher-forced step checks of test_glm54_loop_on_device.
+    "stack.free.layer_0": Bar(pcc=0.952, nrmse=0.28),
+    "stack.free.layer_2": Bar(pcc=0.821, nrmse=0.61),
+    "stack.free.gate1": Bar(pcc=0.925, nrmse=0.375),
+    "stack.free.layer_2.pass2": Bar(pcc=0.809, nrmse=0.627),
+    "stack.free.gate2": Bar(pcc=0.815, nrmse=0.617),
+    "stack.free.layer_3": Bar(pcc=0.779, nrmse=0.676),
 }
 
 
