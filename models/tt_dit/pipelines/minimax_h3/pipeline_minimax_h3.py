@@ -4039,6 +4039,19 @@ class MiniMaxH3Pipeline:
             )
             for i in range(len(timesteps))
         ]
+        attention = None
+        if not (first_stage or after_lowres or _step_cache_threshold(step_cache_default)):
+            attention = "dense" if self._sol_schedule is None or all(sol_dense_steps) else "sol"
+        lcm = sampler(os.environ, self._lowres_weights(), (job_kind, len(timesteps)), attention) == "lcm"
+        # Refused here, before the denoise holds anything on the devices. A PDD head is fused to the mean velocity
+        # over its step's interval, exact for an Euler step only: `sample + sigma * v` is not the clean latent.
+        if lcm and (endpoints is not None or self._pdd is not None):
+            raise ValueError(
+                "the LCM step has no form for a model that takes step endpoints or has PDD heads: "
+                "use the Euler sampler"
+            )
+        if lcm and sampler_noise is None:
+            raise ValueError("the LCM step needs `sampler_noise`: torch's global generator is not the request's")
         lofi = self._ring_matmul_lofi(job_kind, num_latent_frames)
         transformer.set_ring_matmul_lofi(lofi)
         if not state.warm:
@@ -4258,15 +4271,8 @@ class MiniMaxH3Pipeline:
             else nullcontext()
         )
         step_cache, valid_rows = self._step_cache(transformer, rung, layout.sequence_length, step_cache_default)
-        attention = None
-        if not (first_stage or after_lowres or step_cache is not None):
-            attention = "dense" if self._sol_schedule is None or all(sol_dense_steps) else "sol"
         lcm_rows = None
-        if sampler(os.environ, self._lowres_weights(), (job_kind, len(timesteps)), attention) == "lcm":
-            if endpoints is not None:
-                raise ValueError(
-                    "the LCM step has no form for a model that takes step endpoints: use the Euler sampler"
-                )
+        if lcm:
             lcm_rows = (video_rows[num_cond:].float().clone(), audio_rows[num_cond_audio:].float().clone())
             self._log(f"sampler: lcm, {len(timesteps)} steps")
 

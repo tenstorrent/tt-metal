@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Device-free checks that a denoise re-capture leaves the audio decoder's traces and tpad masks alone, and that a
-denoise names its job and its steps to the Sol-Attn schedule."""
+denoise names its job and its steps to the Sol-Attn schedule and refuses the LCM sampler where its step is not valid."""
 
 from types import SimpleNamespace
 
@@ -53,6 +53,9 @@ def _fake_pipeline(*, trace_denoise):
         _request_state=SimpleNamespace(warm=False, warm_lofi=set(), holds=lambda shape_key: False),
         _audio_decoder=_audio_decoder(),
         _transformer=transformer,
+        _pdd=None,
+        _sol_schedule=None,
+        _lowres_weights=lambda: None,
         _log=lambda message: None,
         _padded_length=lambda seq_len: seq_len,
         _step_endpoints=lambda scheduler, audio_scheduler: None,
@@ -70,8 +73,17 @@ def _fake_pipeline(*, trace_denoise):
     return fake
 
 
-def _denoise_until_metadata(fake, monkeypatch, expect_error, *, condition_rows=0, steps=8, **request):
+_REACHED_METADATA = (_ReachedMetadata, "reached _device_metadata")
+
+
+def _denoise_until_metadata(
+    fake, monkeypatch, expect_error, *, condition_rows=0, steps=8, switch=None, stops=_REACHED_METADATA, **request
+):
     monkeypatch.setattr(pm, "build_slot_routing", lambda layout, roles: (None, ()))
+    # The sampler is chosen before `_device_metadata`: a switch left set in the shell must not reach these tests.
+    monkeypatch.delenv("MINIMAX_H3_SAMPLER", raising=False)
+    if switch is not None:
+        monkeypatch.setenv("MINIMAX_H3_SAMPLER", switch)
     layout = SimpleNamespace(
         num_condition_video_rows=condition_rows,
         num_condition_audio_rows=0,
@@ -80,7 +92,7 @@ def _denoise_until_metadata(fake, monkeypatch, expect_error, *, condition_rows=0
         digest=lambda: b"",
     )
     scheduler = SimpleNamespace(timesteps=torch.zeros(steps))
-    with expect_error(_ReachedMetadata, "reached _device_metadata"):
+    with expect_error(*stops):
         pm.MiniMaxH3Pipeline._denoise(
             fake,
             fake._transformer,
@@ -238,3 +250,28 @@ def test_denoise_tells_the_sol_schedule_whether_a_lowres_stage_ran_before_it(mon
     fake._is_sol_dense_step = lambda step, first_stage, **request: told.append(request["after_lowres"])
     _denoise_until_metadata(fake, monkeypatch, expect_error, steps=2, after_lowres=after_lowres)
     assert told == [after_lowres, after_lowres]
+
+
+_STEP_ENDPOINTS = {"_step_endpoints": lambda scheduler, audio_scheduler: (torch.zeros(8), torch.zeros(8))}
+_USE_EULER = (ValueError, "use the Euler sampler")
+
+
+@pytest.mark.parametrize(
+    ("switch", "model", "noise", "stops"),
+    [
+        ("lcm", _STEP_ENDPOINTS, True, _USE_EULER),
+        ("lcm", {"_pdd": {"heads": {}}}, True, _USE_EULER),
+        ("lcm", {}, False, (ValueError, "sampler_noise")),
+        ("LCM", {}, True, (ValueError, "MINIMAX_H3_SAMPLER")),
+        ("lcm", {}, True, _REACHED_METADATA),
+        (None, {**_STEP_ENDPOINTS, "_pdd": {"heads": {}}}, False, _REACHED_METADATA),
+    ],
+    ids=["step endpoints", "PDD heads", "no noise generator", "bad switch value", "lcm runs", "euler runs"],
+)
+def test_the_lcm_sampler_is_refused_where_its_step_is_not_valid(monkeypatch, expect_error, switch, model, noise, stops):
+    """An LCM step takes the forward's output for the velocity to the clean latent, which a model with step endpoints
+    or PDD heads does not give, and draws its noise off the request's generator."""
+    fake = _fake_pipeline(trace_denoise=False)
+    vars(fake).update(model)
+    sampler_noise = torch.Generator() if noise else None
+    _denoise_until_metadata(fake, monkeypatch, expect_error, switch=switch, stops=stops, sampler_noise=sampler_noise)
