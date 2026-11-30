@@ -42,17 +42,15 @@ constexpr uint32_t kHart = 0;
 
 bool drain_sends(uint32_t polls) {
     for (uint32_t p = 0; p < polls; p++) {
-        if (__builtin_riscv_ttrocc_cmdbuf_idma_tr_ack_trid(cce_eth::kCmdBuf, cce_eth::kTrid) == 0) {
+        if (overlay::idma_acked_cmdbuf<cce_eth::kCmdBuf>(cce_eth::kTrid)) {
             return true;
         }
     }
-    return __builtin_riscv_ttrocc_cmdbuf_idma_tr_ack_trid(cce_eth::kCmdBuf, cce_eth::kTrid) == 0;
+    return overlay::idma_acked_cmdbuf<cce_eth::kCmdBuf>(cce_eth::kTrid);
 }
 
 void send_flag(uint32_t base, uint32_t value) {
-    while (cce_eth::txq_busy(0)) {
-    }
-    cce_eth::send_dword(0, base + kEthFlagOffset, value);
+    internal_::eth_write_remote_reg(0, base + kEthFlagOffset, value);
 }
 
 }  // namespace
