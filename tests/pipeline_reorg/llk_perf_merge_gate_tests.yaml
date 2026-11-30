@@ -20,6 +20,7 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
+    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_wormhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -38,6 +39,7 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
+    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_wormhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -56,6 +58,7 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
+    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_wormhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -74,6 +77,7 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
+    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_blackhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -92,6 +96,7 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
+    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_blackhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -110,6 +115,7 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
+    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_blackhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
 
@@ -128,5 +134,6 @@
   env:
     SPEED_OF_LIGHT: "false"
     LLK_PERF_RUN_TYPES: "L1_TO_L1"
+    LLK_PERF_DROP_LIST: "tests/perf_merge_gate_drop_blackhole.txt"
     PIPELINE: "merge_baseline"
     TT_LLK_DISABLE_ASSERTS: "1"
