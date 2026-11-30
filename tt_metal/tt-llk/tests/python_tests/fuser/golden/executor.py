@@ -53,7 +53,7 @@ class GoldenExecutor:
         return dest_tile_capacity(
             self.operation.tile_shape,
             self.operation.dest_sync,
-            self.config.dest_acc.value,
+            self.config,
         )
 
     def _run_node(self, planned: PlannedNode, bank, state: GoldenState) -> None:

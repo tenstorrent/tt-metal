@@ -907,7 +907,8 @@ class OperationSchemaBase(BaseModel):
 
         return first
 
-    def to_l1_operation(self, operands, dest_acc=False):
+    def to_l1_operation(self, operands, config):
+        dest_acc = config.dest_acc.value
         tile_shape = self._resolve_output_tile_shape(operands)
         all_schemas = list(self.math) + list(self.pack)
         for schema in all_schemas:
@@ -918,7 +919,7 @@ class OperationSchemaBase(BaseModel):
         tile_r = tile_shape.total_row_dim()
         tile_c = tile_shape.total_col_dim()
 
-        capacity = dest_tile_capacity(tile_shape, self.dest_sync, dest_acc)
+        capacity = dest_tile_capacity(tile_shape, self.dest_sync, config)
 
         def node_block_dims(schema):
             if isinstance(schema, BlockSchema):
@@ -1081,7 +1082,7 @@ def validate_pipeline(pipeline, config, schemas):
         try:
             blocks = plan_pipeline(
                 operation,
-                config.dest_acc.value,
+                config,
                 unpack_to_dest_sync=config.quasar_unpack_to_dest,
             )
             schema.validate_plan(operation, blocks)
