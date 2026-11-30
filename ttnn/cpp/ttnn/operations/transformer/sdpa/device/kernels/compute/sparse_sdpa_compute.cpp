@@ -17,7 +17,7 @@
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/bcast.h"                            // add_tiles_bcast_rows (mask add)
+#include "api/compute/bcast.h"                            // mul_tiles_bcast_cols (SALAD, normalize)
 #include "api/compute/eltwise_unary/binop_with_scalar.h"  // fused-dequant Q prescale
 #include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 constexpr bool EXP_APPROX_MODE = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::MATH_APPROX_MODE) != 0;
@@ -30,19 +30,28 @@ constexpr bool EXP_APPROX_MODE = get_compile_time_arg_val(sparse_sdpa::compute_c
 #include "api/dataflow/circular_buffer.h"  // CircularBuffer: COMPILE_FOR_TRISC-aware CB lifecycle
 #include "api/tile_constants.h"            // tt::constants::TILE_HEIGHT
 #include "sparse_sdpa_fused_dequant.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "api/compute/experimental/matmul_custom.h"
 #include "api/compute/experimental/indexer_mul_custom.h"
 #include "api/compute/pack_untilize.h"
 
-// In-place scores[tile] += row-broadcast of mask row 0. cb_qk_im is held (hold_wr_ptr), so re-pack at the
-// absolute position. Caller has init'd the bcast-rows op + single-tile pack.
-ALWI void add_bcast_row_mask_tile(uint32_t scores_cb, uint32_t mask_cb, uint32_t score_tile) {
-    tile_regs_acquire();
-    add_tiles_bcast_rows(scores_cb, mask_cb, score_tile, 0, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_tile<true>(0, scores_cb, score_tile);
-    tile_regs_release();
+namespace ckl = compute_kernel_lib;
+
+// In place: score tiles [col, col + cols) of rows [row, row + rows) += row-broadcast of the persistent mask tile.
+// The caller holds scores_cb (hold_wr_ptr) and has every operand's format on BF16 already.
+template <uint32_t scores_cb, uint32_t mask_cb, uint32_t row_tiles>
+ALWI void add_row_mask(uint32_t row, uint32_t rows, uint32_t col, uint32_t cols) {
+    using sparse_sdpa::fused_dequant::held_input, sparse_sdpa::fused_dequant::held_output;
+    constexpr auto off = ckl::DataFormatReconfig::Disabled;
+    constexpr auto mask_in =
+        ckl::input(mask_cb, ckl::BroadcastDim::Row, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None, off);
+    configure_single_tile_pack(scores_cb);
+    DataflowBuffer scores(scores_cb), mask(mask_cb);
+    const ckl::StridedTileRange range{row * row_tiles + col, row_tiles};
+    ckl::eltwise_chain(
+        ckl::IterationShape::grid(rows, cols),
+        ckl::BinaryFpu<ckl::BinaryFpuOp::Add, held_input(scores_cb, off), mask_in>{scores, mask, range},
+        ckl::PackTile<held_output(scores_cb, off)>{scores, range});
 }
 
 // Equal-width batches avoid a packer or matmul reinit for a short final batch.
@@ -390,9 +399,8 @@ void kernel_main() {
 
     // CB wrappers for the fixed (non-ping-pong) buffers' lifecycle verbs.
     CircularBuffer q_in_cb(cb_q_in), k_in_cb(cb_k_in), qk_cb(cb_qk_im), scale_cb(cb_scale), ctrl_cb(cb_ctrl);
-    CircularBuffer neginf_cb(cb_neginf), mask_part_cb(cb_mask_part), corr_cb(cb_corr);
-    CircularBuffer k_rm_cb(cb_k_rm), scale_bcast_cb(cb_k_scale_bcast);
-    CircularBuffer latent_tile_cb(cb_k_latent_tile), rope_tile_cb(cb_k_rope_tile);
+    CircularBuffer mask_part_cb(cb_mask_part), k_rm_cb(cb_k_rm), scale_bcast_cb(cb_k_scale_bcast);
+    CircularBuffer rope_tile_cb(cb_k_rope_tile);
 
     const uint32_t tok_count = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::TOK_COUNT);
     const uint32_t head_c0 = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::HEAD_C0);
@@ -452,6 +460,9 @@ void kernel_main() {
                     "scaled KV scale blocks must span an exact number of tiles");
                 constexpr uint32_t tiles_per_scale_block = sparse_sdpa::SCALE_BLOCK_WIDTH / tt::constants::TILE_WIDTH;
                 constexpr uint32_t scale_blocks = sparse_sdpa::scale_block_count(latent_width);
+                static_assert(
+                    !scaled_kv || scale_blocks * tiles_per_scale_block == vDHt,
+                    "scale blocks must tile the latent exactly");
                 constexpr uint32_t scale_bytes = sparse_sdpa::scaled_kv_scale_bytes(latent_width);
                 static_assert(
                     !scaled_kv || sparse_sdpa::scaled_kv_rope_offset_is_aligned(latent_width),
@@ -490,24 +501,29 @@ void kernel_main() {
                             /*field_offset_16b=*/0,
                             1>();
 
-                        latent_tile_cb.wait_front(vDHt);
-                        scale_bcast_cb.wait_front(scale_blocks);
-                        reconfig_data_format(cb_k_latent_tile, cb_k_scale_bcast);
-                        pack_reconfig_data_format(cb_k_in);
-                        mul_bcast_cols_init(cb_k_latent_tile, cb_k_scale_bcast);
-                        for (uint32_t block = 0; block < scale_blocks; ++block) {
-                            for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
-                                tile_regs_acquire();
-                                mul_tiles_bcast_cols(
-                                    cb_k_latent_tile, cb_k_scale_bcast, block * tiles_per_scale_block + tile, block, 0);
-                                tile_regs_commit();
-                                tile_regs_wait();
-                                pack_tile<true>(0, cb_k_in, row_tile * vDHt + block * tiles_per_scale_block + tile);
-                                tile_regs_release();
-                            }
-                        }
-                        latent_tile_cb.pop_front(vDHt);
-                        scale_bcast_cb.pop_front(scale_blocks);
+                        // latent * bcast_cols(its block's scale) -> this slab's tile row of cb_k_in.
+                        constexpr auto latent_in = ckl::input(
+                            cb_k_latent_tile,
+                            ckl::WaitPolicy::Upfront,
+                            ckl::PopPolicy::AtEnd,
+                            ckl::InputTileMapping::Block);
+                        constexpr auto scale_in = ckl::input(
+                            cb_k_scale_bcast,
+                            ckl::BroadcastDim::Col,
+                            ckl::WaitPolicy::Upfront,
+                            ckl::PopPolicy::AtEnd,
+                            ckl::InputTileMapping::Col);
+                        constexpr auto k_in_out = ckl::output(
+                            cb_k_in,
+                            ckl::ReservePolicy::None,
+                            ckl::PushPolicy::None,
+                            ckl::DataFormatReconfig::Enabled,
+                            ckl::TileAddressing::Offset);
+                        DataflowBuffer latent(cb_k_latent_tile), scales(cb_k_scale_bcast), k_in(cb_k_in);
+                        ckl::eltwise_chain(
+                            ckl::IterationShape::grid(scale_blocks, tiles_per_scale_block),
+                            ckl::BinaryFpu<ckl::BinaryFpuOp::Mul, latent_in, scale_in>{latent, scales},
+                            ckl::PackTile<k_in_out>{k_in, row_tile * vDHt});
                     }
                     tilize_packed_field<
                         cb_k_rm,
@@ -612,25 +628,13 @@ void kernel_main() {
                     reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im, cb_q_in, cb_scale);
                     if (has_mask) {
                         qk_cb.wait_front((qg + 1) * qsb * KT_stride);  // band visible before the in-place mask
-                        // Same mask for every query row: stamp each masked key tile across this group's rows
-                        // (cb_qk_im row row_base+r, key tile t = (row_base+r)*Skt + t).
+                        // Same mask for every query row of this group. cb_mask_part stays until popped after the group
+                        // loop.
                         if (full_start < Skt) {
-                            neginf_cb.wait_front(1);
-                            add_bcast_rows_init(cb_qk_im, cb_neginf);
-                            configure_single_tile_pack(cb_qk_im);
-                            for (uint32_t r = 0; r < qsb; ++r) {
-                                for (uint32_t t = full_start; t < Skt; ++t) {
-                                    add_bcast_row_mask_tile(cb_qk_im, cb_neginf, (row_base + r) * Skt + t);
-                                }
-                            }
+                            add_row_mask<cb_qk_im, cb_neginf, KT_stride>(row_base, qsb, full_start, Skt - full_start);
                         }
                         if (has_part_mask) {
-                            mask_part_cb.wait_front(1);  // persistent until popped after the group loop
-                            add_bcast_rows_init(cb_qk_im, cb_mask_part);
-                            configure_single_tile_pack(cb_qk_im);
-                            for (uint32_t r = 0; r < qsb; ++r) {
-                                add_bcast_row_mask_tile(cb_qk_im, cb_mask_part, (row_base + r) * Skt + part_t);
-                            }
+                            add_row_mask<cb_qk_im, cb_mask_part, KT_stride>(row_base, qsb, part_t, 1);
                         }
                         pack_to_unpack_sync();  // mask PACK writes must be visible to the row-max UNPACK
                     }

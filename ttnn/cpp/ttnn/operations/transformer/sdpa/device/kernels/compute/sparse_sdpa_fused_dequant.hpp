@@ -158,6 +158,23 @@ ALWI void latent_slabs(uint32_t row_tile0, uint32_t num_slabs) {
     UNPACK((llk_unpack_tilize_uninit(cb_packed)));
 }
 
+namespace ckl = compute_kernel_lib;
+
+// Chain specs for tiles read and rewritten in place at strided positions of a CB whose lifecycle the caller owns.
+constexpr ckl::InputSpec held_input(uint32_t cb, ckl::DataFormatReconfig reconfig = ckl::DataFormatReconfig::Enabled) {
+    return ckl::input(
+        cb,
+        ckl::WaitPolicy::None,
+        ckl::PopPolicy::None,
+        ckl::InputTileMapping::Block,
+        reconfig,
+        ckl::TileAddressing::Strided);
+}
+constexpr ckl::OutputSpec held_output(
+    uint32_t cb, ckl::DataFormatReconfig reconfig = ckl::DataFormatReconfig::Enabled) {
+    return ckl::output(cb, ckl::ReservePolicy::None, ckl::PushPolicy::None, reconfig, ckl::TileAddressing::Strided);
+}
+
 // Multiply Q's RoPE columns (the tiles past latent_tiles in each tile row) by 2^FUSED_DEQUANT_EXP_OFFSET in place, so
 // every score Q . K is 2^OFFSET times the true one (the latent part through K's 2^OFFSET, the RoPE part through
 // this); the host folds 2^-OFFSET into the softmax scale. (A RoPE value above ~2^118 would overflow; real activations
@@ -165,33 +182,19 @@ ALWI void latent_slabs(uint32_t row_tile0, uint32_t num_slabs) {
 // pointer is back at the front and pack_tile<true> rewrites the tiles in place.
 template <uint32_t cb_q, uint32_t q_row_tiles, uint32_t row_tiles, uint32_t latent_tiles>
 ALWI void prescale_q_rope() {
-    namespace ckl = compute_kernel_lib;
     constexpr uint32_t rope_tiles = row_tiles - latent_tiles;
     static_assert(rope_tiles > 0, "the fused dequant needs a RoPE field to carry 2^OFFSET");
     constexpr uint32_t offset_fp32 = static_cast<uint32_t>(127 + FUSED_DEQUANT_EXP_OFFSET) << 23;
     // The caller owns cb_q's lifecycle; the RoPE tiles of tile row r are tiles r * row_tiles + latent_tiles + [0,
     // rope).
-    constexpr auto q_rope_in = ckl::input(
-        cb_q,
-        ckl::WaitPolicy::None,
-        ckl::PopPolicy::None,
-        ckl::InputTileMapping::Block,
-        ckl::DataFormatReconfig::Enabled,
-        ckl::TileAddressing::Strided);
-    constexpr auto q_rope_out = ckl::output(
-        cb_q,
-        ckl::ReservePolicy::None,
-        ckl::PushPolicy::None,
-        ckl::DataFormatReconfig::Enabled,
-        ckl::TileAddressing::Strided);
     CircularBuffer(cb_q).wait_front(q_row_tiles * row_tiles);
-    DataflowBufferFor<dfb::AccessPattern::UNKNOWN, dfb::AccessPattern::UNKNOWN> q(cb_q);
+    DataflowBuffer q(cb_q);
     constexpr ckl::StridedTileRange rope_range{latent_tiles, row_tiles};
     ckl::eltwise_chain(
         ckl::IterationShape::grid(q_row_tiles, rope_tiles),
-        ckl::CopyTile<q_rope_in>{q, rope_range},
+        ckl::CopyTile<held_input(cb_q)>{q, rope_range},
         ckl::MulUnary<>{offset_fp32},
-        ckl::PackTile<q_rope_out>{q, rope_range});
+        ckl::PackTile<held_output(cb_q)>{q, rope_range});
 }
 
 }  // namespace sparse_sdpa::fused_dequant
