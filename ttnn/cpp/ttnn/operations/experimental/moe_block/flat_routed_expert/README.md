@@ -35,14 +35,15 @@ hops from the bank's anchor, its optimal worker core (`get_optimal_dram_bank_to_
 `experimental::Device::get_worker_noc_hop_distance`, the reads' response direction), all (slot, core) pairs taken
 nearest first.
 
-M3 (H 6144, I 3072, the only shape measured so far) balances the slots by NOC0 link load instead
-(`balance_gate_up_slots`): a read's response travels east along its bank anchor's row, then south down the core's
-column, and nearest-first put ~18 cores' worth of reads on one row link (a west bank's row also carrying an east bank's reads to
+M3 (H 6144, I 3072) and MiMo-V2.6-Flash (H 4096, I 2048), the shapes measured so far, balance the slots by NOC0 link
+load instead (`balance_gate_up_slots`): a read's response travels east along its bank anchor's row, then south down
+the core's column, and on M3 nearest-first put ~18 cores' worth of reads on one row link (a west bank's row also carrying an east bank's reads to
 the west) while half the cores of three slots, off their bank's row, read at ~4.3 GB/s against 7-8 on it. The plan
 counts the gate/up and down cores' reads on every link and anneals swaps of two cores of different slots (a fixed seed)
 for the least loaded busiest link, then the least sum of squares, then the fewest cores off their bank's row; the cores
 on their bank's row then read one piece at a time (`gate_up_read_depth`), the others two, so the banks serve the
-turning ones more. Flat us at the 2x4 load, c5120 / c2048: 1405 / 1289 nearest-first, 1248 / 1127 balanced.
+turning ones more. Flat us at the 2x4 load: M3 c5120 / c2048 1405 / 1289 nearest-first, 1248 / 1127 balanced; MiMo
+c5120, the real layer's busiest chip / a random-routing chip, 1322 / 1220 -> 1248 / 1149.
 
 ## Roles and kernels (`device/kernels`)
 

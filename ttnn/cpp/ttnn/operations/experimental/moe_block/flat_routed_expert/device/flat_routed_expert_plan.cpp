@@ -651,12 +651,16 @@ FlatRoutedExpertPlan make_plan(
             }
         }
     }
-    // M3 (H 6144, I 3072; measured on a LoudBox's chips, the only shape measured): the slots balanced by NOC0 link
-    // load (balance_gate_up_slots), and the cores on their bank's row reading one piece at a time, the rest
-    // gate_up_reads_in_flight - the banks then serve the cores off their row (their responses turn south) more.
-    // Flat us at the 2x4 load, c5120 / c2048: nearest-first 1405 / 1289, balanced 1294 / 1163, + the row depths
-    // 1248 / 1126. Other shapes keep the nearest-first slots, every core gate_up_reads_in_flight.
-    const bool balanced = cfg.hidden == 6144 && cfg.intermediate == 3072;
+    // M3 (H 6144, I 3072) and MiMo-V2.6-Flash (H 4096, I 2048), the shapes measured (on a LoudBox's chips): the slots
+    // balanced by NOC0 link load (balance_gate_up_slots), and the cores on their bank's row reading one piece at a
+    // time, the rest gate_up_reads_in_flight - the banks then serve the cores off their row (their responses turn
+    // south) more. Flat us at the 2x4 load: M3 c5120 / c2048 nearest-first 1405 / 1289, balanced 1294 / 1163, + the
+    // row depths 1248 / 1126; MiMo c5120 (one-piece blocks), the real layer's busiest chip / a random-routing chip
+    // 1322 / 1220 -> 1257 / 1164 balanced -> 1248 / 1149 with the row depths (no off-row penalty in the cost: 1309 /
+    // 1200; the row depths without the balancing: no gain). Other shapes keep the nearest-first slots, every core
+    // gate_up_reads_in_flight.
+    const bool balanced =
+        (cfg.hidden == 6144 && cfg.intermediate == 3072) || (cfg.hidden == 4096 && cfg.intermediate == 2048);
     // a core's NOC0 position from logical (0, 0)'s column and row (harvesting-aware: the hops along its row / column)
     const auto noc0_pos = [&](const Core& c) { return std::pair{hop0(Core(0, c.y), c), hop0(Core(c.x, 0), c)}; };
     if (balanced) {
