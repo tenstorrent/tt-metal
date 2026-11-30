@@ -19,7 +19,7 @@ from helpers.llk_params import PackerReluType, StochasticRounding
 from ..l1_support import L1Support
 from ..storage import (
     DEST_32_BIT_FORMATS,
-    round_mantissa_even,
+    pack_early_round,
     to_dest_storage,
     truncate_mantissa,
     truncate_to_l1_lattice,
@@ -216,7 +216,7 @@ class Pack:
                 # here too. Rounding early would survive the late stage and move
                 # the bytes on a path with no effect to justify it.
                 if stage_rounds and not self.truncates_to(l1_format, dest_format):
-                    values = round_mantissa_even(values, early_bits)
+                    values = pack_early_round(values, early_bits)
                 else:
                     values = truncate_mantissa(values, early_bits)
         values = apply_pack_effects(

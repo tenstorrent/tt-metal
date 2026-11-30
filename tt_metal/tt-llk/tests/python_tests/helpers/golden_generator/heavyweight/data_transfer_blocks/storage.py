@@ -98,21 +98,39 @@ def round_mantissa_away(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     return torch.where(torch.isfinite(wide), rounded, wide)
 
 
-def round_mantissa_even(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
-    """Round to `keep_bits` mantissa bits, ties to even.
+def pack_early_round(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
+    """Round the way the packer does when it reads a 32-bit Dest.
 
-    What IEEE and torch do, written out at an arbitrary width so a conversion
-    the hardware makes at a width torch has no dtype for still rounds the same
-    way. Adding half an ULP less one, plus the low kept bit, carries exactly
-    when the remainder is over half or the kept bit is already odd.
+    Three things make this different from ordinary rounding, and all three are
+    the hardware's documented behaviour rather than IEEE's:
+
+    * ties go **away from zero**, not to even;
+    * the flush to zero happens *after* rounding, so a denormal that rounds up
+      can land on the smallest normal instead of disappearing;
+    * a NaN comes out as an infinity of the same sign, because the rounded
+      value is compared against the exponent-all-ones pattern and nothing
+      checks whether the mantissa was non-zero first.
+
+    Minus zero comes out as plus zero. A `keep_bits` wide enough to lose
+    nothing is left alone.
     """
-    dropped = FP32_MANTISSA_BITS - keep_bits
     wide = values.to(torch.float32)
-    raw = wide.contiguous().view(torch.int32)
-    bias = (1 << (dropped - 1)) - 1 + ((raw >> dropped) & 1)
-    rounded = ((raw + bias) & ~((1 << dropped) - 1)).view(torch.float32)
-    # Inf and NaN have no mantissa to round, and the add would corrupt them.
-    return torch.where(torch.isfinite(wide), rounded, wide)
+    drop = FP32_MANTISSA_BITS - keep_bits
+    if drop <= 0:
+        return wide
+    # int64 throughout: adding the rounding bit to a large mantissa carries into
+    # the exponent, and in int32 that would overflow instead.
+    raw = wide.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    sign = raw & 0x80000000
+    mag = (raw & 0x7FFFFFFF) + (1 << (drop - 1))
+    mag &= ~((1 << drop) - 1)
+    out = torch.where(
+        mag >= 0x7F800000,
+        sign | 0x7F800000,  # infinity, and that is where NaN lands too
+        torch.where(mag < 0x00800000, torch.zeros_like(mag), sign | mag),
+    )
+    out = torch.where(out >= 0x80000000, out - 0x100000000, out)
+    return out.to(torch.int32).view(torch.float32)
 
 
 def mantissa_ties(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
