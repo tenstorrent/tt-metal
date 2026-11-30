@@ -64,8 +64,6 @@ On Wormhole the base firmware keeps four values: `FW_RETRAIN_COUNT` (`0x1EDC`), 
 
 The capture takes these addresses from the firmware itself (the Blackhole `eth_fw_api.h` layout, the Wormhole values the HAL publishes). The table in the tt-llk header is the decoder's copy. `test_perf_eth_counters.py` checks it against the firmware headers when run from a metal checkout, and a C++ test checks it against what the capture reads.
 
-The LLK perf harness is not a consumer of this family: the ethernet counters are read by the host, and the harness runs no ethernet traffic, so there is nothing for it to capture.
-
 ## 3. Capture
 
 `TT_METAL_PROFILE_ETH_COUNTERS=1` makes the runtime read every queue register and the L1 values of every active ethernet core of a device through host reads and write the differences. `raw` does the same without the idle measurement. The option does not need the device profiler, nothing is compiled into firmware, and with the option unset no code of the feature runs. Active ethernet cores are the ones of `get_active_ethernet_cores`: cores whose link is connected to another chip. Ethernet firmware older than the first one with the L1 values keeps only the queue registers, with a warning. The first versions are the ones `tools/triage/check_eth_status.py` uses (Blackhole `QUEUE_COUNTERS_MIN_ETH_FW_VERSION`, Wormhole `MIN_ETH_FW_VERSION`). One firmware version is assumed for the whole cluster, as device discovery requires.

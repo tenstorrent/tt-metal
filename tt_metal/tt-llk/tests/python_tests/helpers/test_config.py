@@ -93,6 +93,20 @@ from .utils import create_directories, run_shell_command
 
 TEMP_DIR = Path(tempfile.gettempdir())
 
+_PERF_HEADER_TEXT = (
+    Path(__file__).resolve().parents[2] / "helpers" / "include" / "perf.h"
+).read_text()
+
+
+def _perf_define(name: str) -> int:
+    """One `#define <name> <literal>` of the device-side perf.h, so the host layout cannot drift from it."""
+    match = re.search(
+        rf"#define\s+{name}\s+(0[xX][0-9a-fA-F]+|\d+)\b", _PERF_HEADER_TEXT
+    )
+    if match is None:
+        raise RuntimeError(f"{name} not found in perf.h")
+    return int(match.group(1), 0)
+
 
 class ProfilerBuild(Enum):
     Yes = "true"
@@ -265,19 +279,27 @@ class TestConfig:
         0x16D000,  # Pack
     ]
 
-    # Performance counter L1 memory addresses
-    # NOTE: These addresses must match the values in tests/helpers/include/counters.h
-    # Shared config + per-zone data layout (must match counters.h).
+    # Performance counter L1 layout: sizes and base from perf.h, zone count from counters.h.
     # Shared config (512 B) at base, then 8 zones of 700 B (cycles, counts, sync, RISC-V blocks), the launch word and
     # the launch block: 6388 B in all, below the profiler region at 0x16AFF0.
-    PERF_COUNTERS_BASE_ADDR: ClassVar[int] = 0x169000
+    PERF_COUNTERS_BASE_ADDR: ClassVar[int] = _perf_define("PERF_COUNTERS_BASE_ADDR")
     PERF_COUNTERS_MAX_ZONES: ClassVar[int] = 8  # Max zones (must match counters.h)
-    _PERF_COUNTERS_CONFIG_WORDS: ClassVar[int] = 128
-    _PERF_COUNTERS_DATA_WORDS: ClassVar[int] = 128  # per-zone counter-count slots
-    _PERF_COUNTERS_BANK_CYCLES_WORDS: ClassVar[int] = 5  # OUT_L per bank (5 banks)
-    _PERF_COUNTERS_RISCV_THREADS: ClassVar[int] = 4
-    _PERF_COUNTERS_RISCV_THREAD_WORDS: ClassVar[int] = 8
-    _PERF_COUNTERS_TILE_VALUE_WORDS: ClassVar[int] = 32
+    _PERF_COUNTERS_CONFIG_WORDS: ClassVar[int] = _perf_define(
+        "PERF_COUNTERS_CONFIG_WORDS"
+    )
+    _PERF_COUNTERS_DATA_WORDS: ClassVar[int] = _perf_define("PERF_COUNTERS_DATA_WORDS")
+    _PERF_COUNTERS_BANK_CYCLES_WORDS: ClassVar[int] = _perf_define(
+        "PERF_COUNTERS_BANK_CYCLES_WORDS"
+    )
+    _PERF_COUNTERS_RISCV_THREADS: ClassVar[int] = _perf_define(
+        "PERF_COUNTERS_RISCV_THREADS"
+    )
+    _PERF_COUNTERS_RISCV_THREAD_WORDS: ClassVar[int] = _perf_define(
+        "PERF_COUNTERS_RISCV_THREAD_WORDS"
+    )
+    _PERF_COUNTERS_TILE_VALUE_WORDS: ClassVar[int] = _perf_define(
+        "PERF_COUNTERS_TILE_VALUE_WORDS"
+    )
 
     # Shared config region
     PERF_COUNTERS_CONFIG_ADDR: ClassVar[int] = PERF_COUNTERS_BASE_ADDR

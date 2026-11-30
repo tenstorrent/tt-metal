@@ -569,6 +569,10 @@ def pytest_configure(config):
             )
     except ValueError as error:
         raise pytest.UsageError(str(error)) from error
+    for message in counters.family_warnings(
+        TestConfig.PERF_NOC_GROUPS, TestConfig.PERF_ROUTER_OPTION
+    ):
+        logger.warning(message)
     # The families ride on the counter machinery and report through the raw counters CSV.
     TestConfig.DUMP_PERF_COUNTERS = config.getoption(
         "--dump-perf-counters", default=False

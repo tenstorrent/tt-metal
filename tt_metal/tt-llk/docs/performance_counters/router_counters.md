@@ -38,11 +38,7 @@ So the default, every channel added up per port, is the safe choice. Keeping cha
 
 The tables are in tt-llk `tools/include/perf_counters/` (namespace `llk::perf::router`), described in its [README](../../tools/include/perf_counters/README.md). The python reader is `tools/python/tt_llk_perf/`, see its [README](../../tools/python/tt_llk_perf/README.md). The metal consumer is `tt_metal/hw/inc/internal/profiler/router_counters.hpp`, hooked in the BRISC kernel entry (through `tile_counters.hpp`) and the Quasar DM0 firmware.
 
-`router_counters_hw.h` holds the capture step the metal profiler and the LLK perf harness share: `capture<Option>(values, delta)` stores the readings of the selected banks and channels of every NoC in capture order, or with `delta` set turns the stored ones into differences modulo 2^32.
-
-### The LLK perf harness
-
-`--perf-router-counters=OPTION` makes the LLK perf harness capture the same values (Blackhole; Wormhole has no router counters and Quasar is refused because the harness has no BRISC and no TRISC is known to read the tile's NoC registers). It takes the option mask of this page, or `ALL`, optionally `+PER_VC`, and refuses a selection that captures more than 32 values. BRISC reads the values with `capture<Option>` before it releases the TRISCs and after they are done, so the window is the whole launch. The host decodes the block with `tt_llk_perf.router_counters`, checks the echoed option against the requested one, and writes one row per port, or per port and channel, and NoC under `LAUNCH_<zone>` in the counters CSV. The counts are near zero for tests that stay in L1. Details: [performance_counters.md](performance_counters.md#other-counter-families).
+Harness: `--perf-router-counters`, see [performance_counters.md](performance_counters.md#other-counter-families).
 
 ## 4. Using it in tt-metal
 

@@ -322,24 +322,31 @@ def configure_quasar_counters(location: str) -> None:
 # launch). Options: --perf-riscv-pmc, --perf-noc-counters, --perf-router-counters.
 # ---------------------------------------------------------------------------------------------------------------------
 
-# Thread order of the per-zone RISC-V blocks, as llk_barrier::THREAD_ID.
+# Thread order of the per-zone RISC-V blocks: llk_barrier::THREAD_ID of barrier.h numbers the TRISCs 0 to 3 in this order.
 RISCV_THREAD_NAMES = ("UNPACK", "MATH", "PACK", "SFPU")
 RISCV_BANK_PREFIX = "RISCV_"
 NOC_BANK_PREFIX = "NOC"
 ROUTER_BANK_PREFIX = "ROUTER"
-# A launch's tile counters span the whole launch, so they are reported under the zone that launch counted.
-LAUNCH_ZONE_PREFIX = "LAUNCH_"
+# A launch's tile counters span the whole launch (TRISC boot, INIT and TILE_LOOP), so they sit under their own zone.
+LAUNCH_ZONE = "LAUNCH"
 
-# counters.h RISCV_WORD_* and TILE_WORD_*
-_RISCV_WORD = {
-    name: index
-    for index, name in enumerate(
-        ("FLAG", "EVENT3", "EVENT4", "CYCLES", "INSTRET", "PMC3", "PMC4")
-    )
-}
-_TILE_WORD_NOC_FLAG, _TILE_WORD_NOC_SELECT = 0, 1
-_TILE_WORD_ROUTER_FLAG, _TILE_WORD_ROUTER_SELECT = 2, 3
-_TILE_WORD_NOC_VALUES = 4
+
+def _parse_words(text: str, prefix: str) -> dict:
+    """{suffix: index} of the `constexpr std::uint32_t <prefix><suffix> = <literal>;` word offsets of counters.h."""
+    return {
+        name: int(value)
+        for name, value in re.findall(rf"{prefix}([A-Z0-9_]+)\s*=\s*(\d+)\s*;", text)
+    }
+
+
+_RISCV_WORD = _parse_words(_HEADER_TEXT, "RISCV_WORD_")
+_TILE_WORD = _parse_words(_HEADER_TEXT, "TILE_WORD_")
+_TILE_WORD_NOC_FLAG = _TILE_WORD["NOC_FLAG"]
+_TILE_WORD_NOC_SELECT = _TILE_WORD["NOC_SELECT"]
+_TILE_WORD_ROUTER_FLAG = _TILE_WORD["ROUTER_FLAG"]
+_TILE_WORD_ROUTER_SELECT = _TILE_WORD["ROUTER_SELECT"]
+_TILE_WORD_NOC_VALUES = _TILE_WORD["NOC_VALUES"]
+# counters.h: the router values follow the NoC values.
 _TILE_WORD_ROUTER_VALUES = (
     _TILE_WORD_NOC_VALUES + TestConfig._PERF_COUNTERS_TILE_VALUE_WORDS
 )
@@ -500,6 +507,22 @@ def parse_router_option(text: str, arch=None) -> int:
     return option
 
 
+def family_warnings(noc_groups, router_option, arch=None) -> list[str]:
+    """What a reader of the tile counters has to know before trusting the launch rows."""
+    if noc_groups is None and router_option is None:
+        return []
+    warnings = [
+        "The NoC and router counters of the LAUNCH rows include the host's polls of the tile: each poll is a slave read "
+        "and a data word on NoC1 and, on Blackhole, a packet out of router 1."
+    ]
+    if noc_groups is not None and _arch_name(arch).startswith("wormhole"):
+        warnings.append(
+            "On Wormhole --perf-noc-counters shifts some Tensix counter values by a few counts: compare them with the "
+            "option off when they matter."
+        )
+    return warnings
+
+
 def family_row(zone, bank, name, select, cycles, count) -> dict:
     """One row in the layout of read_counters: the family values travel through the same report frame."""
     return {
@@ -608,12 +631,10 @@ def read_riscv_counters(
     return rows
 
 
-def decode_tile_block(
-    words, arch, zone_name: str, noc_groups, router_option, token
-) -> list[dict]:
+def decode_tile_block(words, arch, noc_groups, router_option, token) -> list[dict]:
     """Rows of one launch's NoC and router captures; the echoed masks must equal the requested ones."""
     name = _arch_name(arch)
-    zone = LAUNCH_ZONE_PREFIX + zone_name
+    zone = LAUNCH_ZONE
     rows = []
     if noc_groups is not None:
         _slot_complete(words[_TILE_WORD_NOC_FLAG:], token, f"{zone}: NoC counter block")
@@ -673,14 +694,12 @@ def decode_tile_block(
 def read_tile_counters(
     location: str, zones: int, token: int, noc_groups, router_option, arch=None
 ) -> list[dict]:
-    """Rows of the tile counters of one launch, reported under the one zone the launch counted."""
+    """Rows of the tile counters of a launch. A launch that counts no zone leaves the block of an earlier launch in L1,
+    so it is not read."""
     if noc_groups is None and router_option is None:
         return []
     arch = arch if arch is not None else get_chip_architecture()
-    counted = [
-        zone for zone in range(TestConfig.PERF_COUNTERS_MAX_ZONES) if zones >> zone & 1
-    ]
-    if not counted:
+    if not zones & (1 << TestConfig.PERF_COUNTERS_MAX_ZONES) - 1:
         return []
     words = read_words_from_device(
         location=location,
@@ -688,12 +707,7 @@ def read_tile_counters(
         word_count=_TILE_WORD_ROUTER_VALUES
         + TestConfig._PERF_COUNTERS_TILE_VALUE_WORDS,
     )
-    rows = []
-    for zone in counted:
-        rows += decode_tile_block(
-            words, arch, f"ZONE_{zone}", noc_groups, router_option, token
-        )
-    return rows
+    return decode_tile_block(words, arch, noc_groups, router_option, token)
 
 
 def read_family_counters(
