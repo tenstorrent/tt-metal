@@ -209,3 +209,51 @@ sdpa=hifi2 alone (what full H3 runs; not rendered here, the three jobs are used)
   Mystic jobs follow behind other projects' jobs.
 - Chili reads 0.0328 / 0.0292 (worst tenth / spike height) over its 8 clips with cases 2 and 3 in (0.0235 / 0.0220 on
   cases 4 and 1 alone): the confirm tables compare with the 8-clip mean.
+
+## Run 3848 (13:15 PST 11-30 on): the update of 13:06 PST (message id 1948): low-res row, QKV confirm, row 4
+
+Order of the update: (1) low-resolution row, (2) QKV confirm table, (3) row 4 (forward counts). `no_push`.
+Cells: lowres-896x512, lowres-1024x576, lowres-1056x608, face-seed6, qkv-confirm, turbo-8f, turbo-12f, turbo-16f, turbo-24f.
+
+### 1. Low-resolution row: `/home/smarton/fasth3/private/fine-noise/lowres-upscale/` (ledger #6769)
+- Rule `LOWRES-RULE.txt` (commit ddea7f6fc962, about 13:31 PST; its header says 13:35 PST), written before any clip.
+- Jobs (blx04 broker, 600 s, preemptable, one model load each): 709 (13:39-13:49 PST, exit 0: 30 low-res Turbo clips),
+  703 (the ten 1344x768 dense Turbo controls), 711 (13:50-13:59 PST, exit 0: 20 Mystic clips incl. its controls).
+  Driver `drive_lr1048.py`, cases `cases-lr.json`, chain `chain1048l.sh`. Step cache off in every cell.
+- Scoring `score1048l.py` (stages export, stills, crops, measure, sheets, face, facezoom, bgpairs, notes, page, cells);
+  loop `measure1048l.sh` detached as `meas1048a` (2 scoring places); it sends the `result:` note of a cell once both
+  hedgehog seeds of the cell and of its control are measured. The `notes` stage crashed once (`hmean` on Chili's
+  seed-keyed figures): fixed 14:15 PST, the 12 plain-export notes went 14:16 PST.
+- Device seconds, dense, default math: 896x512 0.58 s a forward (Turbo 8f clip 6.7 s, 6f 5.6 s, Mystic 6.7 s);
+  1024x576 0.89 (9.3 / 7.4 / 9.2 s); 1056x608 0.92 (9.4 / 7.6 / 9.5 s); 1344x768 control 1.78 (16.3 / 12.9 / 16.3 s).
+- Plain exports, hedgehog fur flicker / amount (mean of seeds 42, 43): Chili 2.06 / 3.15. Turbo 8f: control 3.06 / 5.11,
+  896x512 2.08 / 3.72 (partly), 1024x576 2.21 / 4.06 (partly), 1056x608 2.38 / 4.25 (no). Turbo 6f: control 2.75 / 4.79,
+  896x512 2.08 / 3.74 (partly), 1024x576 2.23 / 4.15 (no), 1056x608 2.43 / 4.30 (no). Mystic 8f: control 3.02 / 4.88,
+  896x512 2.03 / 3.37 (partly), 1024x576 2.03 / 3.69 (partly), 1056x608 2.34 / 3.96 (partly). No cell ABSENT.
+  Whole frame: the 1344x768 controls already read as Chili (1.87 / 3.58 against 1.97 / 3.55; tex_ratio 0.427 against 0.440).
+- Face (seed 6, `face.txt`, sheets `face-*-s6.png`, `facezoom-*-s6.png`): Chili holds; Turbo 1344x768 holds at 8f and 6f;
+  every low size is broken or worse (1056x608 8f worse, the rest broken); Mystic control worse, low sizes broken.
+- Background: `bg1048l.sh` detached as `bg1048m`: bgstab pairs for 896x512 and 1056x608 against the control
+  (`bg/rows.jsonl`), and `--one` for the 1024x576 clips (1344x756: bgstab cannot pair two frame sizes; `bg/one.jsonl`,
+  read as own swim over the control's own swim).
+- f32check.py: the chat agent's float32 summed-area tables add about 1% to whole-frame flicker (1.925 against 1.906): no issue.
+- Learned upscaler: not run. The only one on blx04 is task 808's latent x2 upscaler (290 s for a 6 s clip on 8 threads).
+
+### 2. QKV confirm: done 14:10 PST
+`/home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/qkv-confirm/CONFIRM.txt`; reading added to
+`slow-camera-switches/conclusion.txt`; `cells.json` has the three cells (commit e03955520b65). Turbo 8f Sol: worst tenth
+0.0564 -> 0.0468 (lower in 12 of 12, 123% of the seed spread), +0.78 s a clip. Mystic dense: 0.0447 -> 0.0411 (53%: no
+change by the rule), +0.85 s. Turbo 6f Sol add-on: 0.0588 -> 0.0484 (184%), +0.74 s. Chili 0.0328. A proposal, no default.
+Job 653 ended exit 7 = the split job stopped by its own time budget before a label that did not fit; job 662 resumed.
+
+### 3. Row 4: `/home/smarton/fasth3/private/fine-noise/row4-forwards/` (ledger #6770)
+- Rule `ROW4-RULE.txt` (commit 0b1acefa95c8, 14:03 PST; dated addition 6da629c306ba on its header time).
+- Chain `chain1048r` (spec `spec-turbo-r4.txt`, label turbo-r4): job 718 (14:12-14:20 PST, exit 7 = stopped by its
+  own time budget) made 7 of 8 clips; job 722 (round 2, submitted 14:24 PST) makes the 24-forward seed 43 clip.
+- Exact math dense: 3.45 s a forward at 1344x768 (8f clip 30.4 s, 12f 44.3 s, 16f 58.7 s, 24f 86.1 s).
+- Export (`T1048_ROW=r4 score1048l.py export`), windows (`row4-forwards/windows.json`: seed 42 x 330 y 510, seed 43
+  x 300 y 492, the controls' windows, checked on `stills/check-*.png`), measure loop `measure1048r4.sh` detached as
+  `meas1048r4` (one scoring place; reference rows copied from the low-res row's measures.jsonl, same files and windows).
+- Table: `row4_1048.py sheet|table|notes` -> `ROW4.txt`, `index.html`, `sheets/fur-s42.png`, `fur-s43.png`.
+- Left when 722 ends: export again, look at the 24f seed 43 still (`stills`), add its window, rerun `measure1048r4.sh`,
+  then `row4_1048.py sheet`, `table`, `notes`; write `conclusion.txt` there.
