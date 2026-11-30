@@ -33,6 +33,8 @@ void kernel_main() {
     DataflowBuffer dfb0(dfb::in0);
     DataflowBuffer dfb1(dfb::in1);
     CoreLocalMem<std::uint32_t> source_addresses(address_map_l1_addr);
+    // The host writes this map into L1; on Quasar the lock invalidates the cached copy of it before it is read.
+    const auto source_addresses_lock = source_addresses.scoped_lock(num_blocks * src0_num_reads_per_block);
     Noc noc;
 
     uint32_t source_addresses_list_index = 0;

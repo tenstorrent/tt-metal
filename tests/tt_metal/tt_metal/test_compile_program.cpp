@@ -87,7 +87,7 @@ std::unordered_map<std::string, std::string> get_last_binary_path_of_all_kernels
         if (not kernel_dir.is_directory()) {
             continue;
         }
-        std::filesystem::path kernel_path = kernel_dir.path();
+        const std::filesystem::path& kernel_path = kernel_dir.path();
         std::filesystem::file_time_type ftime = std::filesystem::last_write_time(*kernel_path.begin());
         std::string latest_hash;
         for (const auto& dir_entry : std::filesystem::directory_iterator{kernel_path}) {

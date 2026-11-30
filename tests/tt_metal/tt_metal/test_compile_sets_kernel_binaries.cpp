@@ -199,17 +199,14 @@ TEST_F(CompileSetsKernelBinariesFixture, CompileSetsKernelBinaries) {
             }
         }
         jit_build_cache_clear();
-        std::vector<Program> new_programs;
-        for (size_t i = 0; i < num_devices; i++) {
-            new_programs.push_back(construct_program(*devices_[i], core));
-        }
-
         std::vector<std::thread> ths;
         ths.reserve(num_devices);
         for (size_t i = 0; i < num_devices; i++) {
             ths.emplace_back([&, i] {
                 auto* device = devices_[i].get();
-                auto& program = new_programs[i];
+                // Constructed in the worker: Program(mesh_device, spec) compiles its kernels, so building it here keeps
+                // the cold builds of the different devices concurrent.
+                Program program = construct_program(*device, core);
                 auto& build_env_manager = device->impl().metal_context().build_env_manager();
                 const auto& hal = MetalContext::instance().hal();
                 for (int j = 0; j < num_compiles; j++) {
