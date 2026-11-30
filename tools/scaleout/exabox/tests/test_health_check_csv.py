@@ -157,7 +157,10 @@ class TestThermalPrecheck(unittest.TestCase):
 
     def test_all_readings_torn_still_writes_the_check(self):
         c = self.check({b: 0.0 for b in BDFS})
-        self.assertEqual((c.status, c.details, c.data["hottest_temp_c"]), (PASS, "no chip within 20°C of its limit; 32 implausible readings ignored", None))
+        self.assertEqual(
+            (c.status, c.details, c.data["hottest_temp_c"]),
+            (PASS, "no chip within 20°C of its limit; 32 implausible readings ignored", None),
+        )
         snap = Phase(name="snapshot")
         snap.add(c)
         self.assertEqual(_analyze(snap)[1]["max_asic_temp_c"], "")
