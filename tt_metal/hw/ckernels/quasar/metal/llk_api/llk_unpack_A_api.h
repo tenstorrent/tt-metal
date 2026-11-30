@@ -162,9 +162,9 @@ inline void llk_unpack_A(
     // Consecutive tiles of a batch are stride_size_tiles entries apart, as on the pack side (#56194).
     const std::uint32_t l1_tile_idx = local_dfb_interface.tc_slots[local_dfb_interface.tc_idx].rd_entry_idx +
                                       tile_index * local_dfb_interface.stride_size_tiles;
+    [[maybe_unused]] const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
 
     if constexpr (BType == BroadcastType::NONE) {
-        const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
         if constexpr (unpack_to_dest) {
             // The unpacker places the tile itself, so the DEST index is checked here against the section capacity for
             // this sync mode, DEST width and tile shape (4 32x32 tiles for SyncHalf with a 32-bit DEST, 8 16x32 ones):
