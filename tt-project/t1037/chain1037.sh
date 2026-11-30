@@ -13,12 +13,17 @@
 # waits for its submit and then queues behind it. A job is resubmitted only when it ended with exit 7 (out of time,
 # or a user's job took the box). Results: chain1037.results (one line a step, PST); chain1037.done holds the exit
 # code when the chain ends.
+# Rerun of 2026-11-30: the first full job (580, key full.1) ran from upscaled latents made without the node's mean/std
+# step (upscale1037.py's old default): void, moved to <out>/void-asis/. The small job (573) stands and is not run
+# again; the upscale runs in the node's space and its own check must pass; the full job's key is full-node.<try>.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1037; P=/home/smarton/fasth3/tt-metal/tt-project
 SHA=${1:?commit}; N=chain1037
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 WEIGHTS=$R/dl-weights/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors
 WSHA=6e0f35692784ba2376704a48a90fb07f90aef76ef21200d5525d6627a54fe909
+NODE=$R/dl-node/x/Comfyui_Minimax_h3_latent_Upscaler-main/nodes/minimax_h3_latent_upscaler_2d.py  # read as text only
+VAECFG=/home/smarton/models/minimax-h3/vae/config.json
 export FH_URGENT_TASK=t1037
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
@@ -54,23 +59,29 @@ n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
 O=$R/out/${SHA:0:12}
 for LABEL in small full; do
+  KEY=$LABEL
+  if [ $LABEL = small ] && [ -e $O/done-small ] && [ -s $O/s6-small.safetensors ] && [ -s $O/s15-small.safetensors ] \
+    && [ -s $O/s7-small.safetensors ]; then continue; fi  # job 573's latents stand
   if [ $LABEL = full ]; then
+    KEY=full-node
     # the host's learned upscale, the device not held: one seed after another, a seed already upscaled is skipped
     echo "$WSHA  $WEIGHTS" | sha256sum -c --status || { say "upscale: the weights file does not have sha256 $WSHA: nothing run"; FAIL=15; exit 0; }
     for k in s6 s15 s7; do
-      [ -s $O/$k-up.safetensors ] && continue
+      [ -s $O/$k-up.safetensors ] && grep -qs "\"key\": \"$k\".*\"space\": \"node\".*\"sane\": true" $O/upscale.jsonl && continue
       [ -s $O/$k-small.safetensors ] || { say "upscale $k: no small latent at $O/$k-small.safetensors"; FAIL=14; exit 0; }
       t0=$(date +%s)
+      rm -f "${O:?}/${k:?}-up.safetensors"
       $P/harness/bin/fasth3-cpu $PY -I $D/upscale1037.py --model-py $D/h3up_model.py --weights $WEIGHTS \
+        --space node --node-py $NODE --vae-config $VAECFG \
         --in $O/$k-small.safetensors --target 48 84 --out $O/$k-up.safetensors > $O/up-$k.log 2>&1 || true
       line=$(sed -n 's/^UPSCALE1037 //p' $O/up-$k.log 2>/dev/null | tail -1) || true
-      if [ -s $O/$k-up.safetensors ] && echo "$line" | grep -q '"ok": true'; then
+      if [ -s $O/$k-up.safetensors ] && echo "$line" | grep -q '"ok": true' && echo "$line" | grep -q '"space": "node".*"sane": true'; then
         echo "{\"key\": \"$k\", \"wall_s\": $(($(date +%s) - t0)), ${line#\{}" >> $O/upscale.jsonl
-        say "upscale $k: $(echo "$line" | grep -oE '"(in|out|scale|upscale_s|in_std|out_std|rms_vs_trilinear)": [^"]*' | tr -d '"' | tr '\n' ' ')"
+        say "upscale $k: $(echo "$line" | grep -oE '"(in|out|scale|upscale_s|space|corr_vs_trilinear_mean|std_ratio_vs_trilinear|in_std|out_std|rms_vs_trilinear)": ("[a-z-]*"|[^"]*)' | tr -d '"' | tr '\n' ' ')"
         prog "host upscale of $k done ($O/$k-up.safetensors)"
       else
-        rm -f $O/$k-up.safetensors
-        say "upscale $k failed: $(tail -1 $O/up-$k.log | cut -c1-200)"; FAIL=16; exit 0
+        rm -f "${O:?}/${k:?}-up.safetensors"
+        say "upscale $k failed or not a valid latent (space check): $(echo "$line" | grep -oE '"(ok|sane|corr_vs_trilinear_mean|std_ratio_vs_trilinear|out_std)": [^,]*' | tr -d '"' | tr '\n' ' ') $(tail -1 $O/up-$k.log | cut -c1-120)"; FAIL=16; exit 0
       fi
     done
   fi
@@ -80,28 +91,28 @@ for LABEL in small full; do
   ran=0; t=0; CHAIN_JOB_EXIT=; CHAIN_JOB_STATUS=; CHAIN_JOB_ID=
   while [ $ran -lt 4 ] && [ $t -lt 30 ]; do
     t=$((t + 1))
-    bash $D/run1037.sh "$SHA" $LABEL check >> $D/$N.log 2>&1 || { say "$LABEL.$t input check failed (nothing submitted): $(tail -2 $D/$N.log | head -1)"; FAIL=13; exit 0; }
-    if ! grep -q "^$LABEL.$t	" "$CHAIN_STATE" 2>/dev/null; then
+    bash $D/run1037.sh "$SHA" $LABEL check >> $D/$N.log 2>&1 || { say "$KEY.$t input check failed (nothing submitted): $(tail -2 $D/$N.log | head -1)"; FAIL=13; exit 0; }
+    if ! grep -q "^$KEY.$t	" "$CHAIN_STATE" 2>/dev/null; then
       yield_1036
-      prog "submitting blx04 job $LABEL.$t"
+      prog "submitting blx04 job $KEY.$t"
     fi
-    rc=0; chain_job $LABEL.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
+    rc=0; chain_job $KEY.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
     L=; [ -z "$CHAIN_JOB_ID" ] || L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)
     if [ "$CHAIN_JOB_STATUS" = killed ] && [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; then
       hold=$(running_id) || true; n=0
-      say "$LABEL.$t job=$CHAIN_JOB_ID cancelled in the queue (no try); waits for job ${hold:-none} to end"
+      say "$KEY.$t job=$CHAIN_JOB_ID cancelled in the queue (no try); waits for job ${hold:-none} to end"
       while [ -n "$hold" ] && [ "$(running_id)" = "$hold" ] && [ $n -lt 90 ]; do n=$((n + 1)); sleep 60; done
       continue
     fi
-    if [ "$CHAIN_JOB_STATUS" = expired ]; then say "$LABEL.$t job=$CHAIN_JOB_ID expired in the queue with a host reboot (no try)"; continue; fi
-    [ -n "$CHAIN_JOB_ID" ] || { say "$LABEL.$t no job (rc=$rc): every submission was refused or the submit's outcome is unknown"; break; }
+    if [ "$CHAIN_JOB_STATUS" = expired ]; then say "$KEY.$t job=$CHAIN_JOB_ID expired in the queue with a host reboot (no try)"; continue; fi
+    [ -n "$CHAIN_JOB_ID" ] || { say "$KEY.$t no job (rc=$rc): every submission was refused or the submit's outcome is unknown"; break; }
     ran=$((ran + 1))
     if ev=$(device_fault_after "$CHAIN_JOB_ID" $([ "$CHAIN_JOB_EXIT" = 0 ] && echo 20 || echo 120)); then
       printf 'job %s: %s\n' "$CHAIN_JOB_ID" "$ev" > $D/$N.safety_stop
       ttp progress report failure --key t1037-safety "device fault after our job $CHAIN_JOB_ID: stopped, no retry" || true
       FAIL=99; exit 0
     fi
-    say "$LABEL.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc files=$(ls $O/*-small.safetensors $O/*-real.mp4 $O/s6-small.mp4 2>/dev/null | wc -l) box=blx04 $(tail -3 $O/batch-$LABEL/run.log 2>/dev/null | grep -m1 '^\[t1037\] rc=' | cut -c1-160)"
+    say "$KEY.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc files=$(ls $O/*-small.safetensors $O/*-real.mp4 $O/s6-small.mp4 2>/dev/null | wc -l) box=blx04 $(tail -3 $O/batch-$LABEL/run.log 2>/dev/null | grep -m1 '^\[t1037\] rc=' | cut -c1-160)"
     prog "blx04 job $CHAIN_JOB_ID ($LABEL) ended exit=$CHAIN_JOB_EXIT"
     [ "$CHAIN_JOB_EXIT" = 0 ] && break
     [ "$CHAIN_JOB_STATUS" = killed ] || [ "$CHAIN_JOB_STATUS" = preempted ] || [ "$CHAIN_JOB_EXIT" = 7 ] || break

@@ -13,9 +13,15 @@ Order o278. Measurement and look only: nothing lands (`no_push`). Result folder:
 - `upscale1037.py`: 262 tensors, 182,140,312 parameters, all keys matched; latent [1,24,72,32,56] -> [1,24,72,48,84]
   (factor 1.5 a side), sharpness tier 1, 32-frame chunks as the workflow node sets; host fp32 on CPU where the
   workflow runs cuda fp16. 746 s a clip on 4 threads (cores 16-23). Not a serving number.
-- The node normalizes with LATENTS_MEAN / LATENTS_STD (node file lines 104-119, 1110-1115): all 24 values equal the
-  pipeline VAE config's (/home/smarton/models/minimax-h3/vae/config.json), so the pipeline's denoise latents go in as
-  they are.
+- Latent space (corrected 2026-11-30 02:20 PST; the first version of this note was wrong): the node does
+  (s - LATENTS_MEAN) / LATENTS_STD before the network and out * LATENTS_STD + LATENTS_MEAN after it (node file lines
+  104-119, 1110-1115) on the ComfyUI LATENT. ComfyUI's H3 latent format is the identity (comfy/latent_formats.py
+  `MiniMaxH3Video`: scale_factor 1.0, no mean or std; copy in data/t1037/dl-comfy-lf/), so that LATENT is the
+  denoiser's own space = the pipeline's denoise latent. The node's step is therefore applied to the pipeline's
+  latent (`upscale1037.py --space node`, the default; the 24 means and stds are read out of the node file as text
+  and equal the pipeline VAE config's). Measured with `space1037.py` on seed 6, latent frames 30-34, against the
+  plain resize of the same frames: node step: spread 0.975 (resize 0.919), mean channel correlation 0.87; latent
+  straight in (the first run): spread 7.70, correlation 0.06; the inverse step: spread 13.6, correlation 0.10.
 
 ## Step 2: what runs
 - Workflow: huggingface.co/LokkenJP/TenEros_Max_optimized_learned, SampleWorkFlowTwoPassOptimized,
@@ -62,6 +68,15 @@ of the same seed minus device seconds (an estimate). Gap = device seconds minus 
 - 2026-11-29 23:53 PST: chain launched detached with --resumable (run 3756; rc file
   tt-project/state/runs/3756/chain1037.rc). blx04 job 573 = small, queued behind quad's 571 and task 1036's 572.
 - 2026-11-29 23:59 PST: rules, post script and these notes committed; hand-off waiting on the chain.
+- 2026-11-30 01:36 PST: the first chain ended (jobs 573 small, 580 full; rows 0.094 / 0.079 / 0.095). VOID: the
+  upscales were made with the latent straight in (see step 1's latent-space note); `latstats1037.py` shows the
+  upscaled latents (spread 7.67, channel means to -25) and the second pass's latents (channel spread 0.12-0.85) are
+  not valid. Their files are in `out/4dd5215c522c/void-asis/` (README.txt there), their rows out of results.jsonl and
+  real/shimmer.jsonl. Job 573's small passes and the s6-small-pass row (0.172) stand.
+- 2026-11-30 02:35 PST: `upscale1037.py` applies the node's step and refuses to write a latent that fails its
+  space check (mean channel correlation with the resize >= 0.4, spread 0.6-1.8 times the resize's); checked on 4
+  frames of seed 15 (correlation 0.84, spread ratio 1.05). `chain1037.sh` relaunched for the rerun: host upscale of
+  the three seeds, then the full job under the key full-node.<try>, then post1037.py numbers.
 - At the wake: read chain1037.results and chain1037.log (the ROWS line), results.jsonl for errors; if post1037.py
   numbers did not run, run it (fasth3-cpu python post1037.py numbers). Then look at
   real/crops/sheets/wide_*.jpg, close*_*.jpg and frame152_*.jpg by RULES.txt (a moved box goes into boxes.json
