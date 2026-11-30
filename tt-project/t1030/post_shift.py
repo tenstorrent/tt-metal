@@ -76,7 +76,7 @@ def crops(argv):
                str(DEST / "crops" / f"{dst.stem}_face_f150-155_2x.jpg"))
             strip = DEST / "crops" / f".strip_{dst.stem}.jpg"
             label = f"{f}f {arm}"
-            ff("-i", str(dst), "-vf", sel + f",tile=6x1,drawtext=text={label}:x=10:y=8:fontsize=26:fontcolor=white:box=1:"
+            ff("-i", str(dst), "-vf", sel + f",tile=6x1,drawtext=text='{label}':x=10:y=8:fontsize=26:fontcolor=white:box=1:"
                "boxcolor=black@0.65:boxborderw=6", "-frames:v", "1", "-q:v", "2", str(strip))
             strips.append(strip)
         for k in range(0, len(strips), 4):

@@ -44,12 +44,18 @@ The look is an AI's, on 2x crops of frames 150-155 (six frames side by side), no
 
 ## Next steps
 
-1. When `chain1030.labels` has a `shift` line: check `post1030.rc` is 0 (else run `post_shift.py numbers` through
-   `fasth3-cpu`), pick case 4's face box from `shift/stills/ex4_4f_sh12_frame152.jpg`, run
-   `post_shift.py crops ex4=W:H:X:Y`, look at `shift/crops/look_*.jpg`, write `shift_verdict.json`
-   (keys: best, summary, rule, faces {<clip stem>: yes/no...}, notes [..], card), run `post_shift.py page`
-   (writes SHIFT.txt last), then `ttp note "result: shift table ..."`.
-2. Step 2 from `out/4dd5215c522c-exact/`: `exact/` side by side, crops of frames 140-160, PSNR per frame, EXACT.txt.
-3. Step 3 from the exact and served labels: `ladder/`, index, LADDER.txt. Record: the 4-forward verdict of this model
-   at 10 s was never finished (tasks 893 and 948 are held on the user's study pause).
-4. Final hand-off: remove `"1030"` from `harness/bin/fasth3-blx04-ranks.json`, `ttp obligation receipt o278`.
+1. When `post1030.rc` exists (label shift ended, `post_shift.py numbers` ran; if its rc is not 0, read `post1030.log`
+   and rerun the stage through `fasth3-cpu`): pick case 4's face box from `shift/stills/ex4_4f_sh12_frame152.jpg`,
+   run `post_shift.py crops ex4=W:H:X:Y`, look at `shift/crops/look_*.jpg` (4 arms a sheet), write
+   `shift_verdict.json` (keys: best, summary, rule, faces {<clip stem, e.g. s6_4f_sh12>: yes/no...}, notes [..],
+   card = the text of `card.txt`), run `post_shift.py page` (writes SHIFT.txt last), then at once
+   `ttp note "result: shift table ..."`. Card and workflow answer: `card.txt` (done 21:40).
+2. Step 2 once `chain1030.labels` has the `exact` and `served` lines: `post_exact.py clips`, then `exact`
+   (side by side, 2x face crop of frames 140-160, PSNR per frame), look, write `exact_verdict.json`
+   (keys: face_holds, lines [..]); EXACT.txt comes from `post_exact.py page`. If the face holds with exact settings
+   only: halve the list a job at a time (new label in the driver).
+3. Step 3: `post_exact.py sheets ex4=W:H:X:Y`, look, write `ladder_verdict.json` (keys: first_line, summary, rule,
+   faces {<stem, e.g. exact_s6_8f>: yes/no}, notes [..]), `post_exact.py page` (index.html, LADDER.txt). Record: the
+   4-forward verdict of this model at 10 s was never finished (tasks 893 and 948 are held on the user's study pause).
+4. Final hand-off: remove `"1030"` from `harness/bin/fasth3-blx04-ranks.json` (commit in the harness repository),
+   `ttp obligation receipt o278`, ledger entries #6715 and #6716 stay as recorded.
