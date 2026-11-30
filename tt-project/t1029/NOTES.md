@@ -449,3 +449,51 @@ Next wake and final wake: as written under "State at 03:55 PST", plus the shimse
   drifts: note the result (the tf2now script already sends the line), hand off waiting with
   `probe1029.sh tf2`. Final wake at `tf23.ready`: judge tf3, `final1029.py assemble`, deliverables, PARITY.txt
   last, the notes, the o278 receipt, the rank line out of `harness/bin/fasth3-blx04-ranks.json`.
+
+## State at 11:25 PST 11-30 (run 3833): why the forwards were slow, and what changed
+
+Order: coordinator update 11:08 PST ("your forward-2 check gets about 4 of its 16 cores; find why, fix what
+is ours, and re-time in this run").
+
+Cause (measured, read only; scratch samplers in `$D/tmp/`: who2.py, sched.py, cpus.py, stack.py):
+- Not a cap: pid 2479465 sits in `user.slice/.../app.slice/tt-project-FastH3.service`; below `user.slice`
+  only the memory and pids controllers are on, so there is no cpu.weight, cpu.max or throttling for the unit.
+  Memory and IO pressure are about 0, 227 G free.
+- Not too few cores for the threads: each forward has 16 working threads; 2 x 16 = the 32 allowed CPUs
+  (16 cores x 2 hyperthreads: cpu16's sibling is cpu48).
+- The working threads were runnable 95% of the time, on a CPU 20-39%, in a run queue 60-80% (schedstat).
+  Over 26 samples in 8 s the 29.5 runnable working threads sat on 12.2 CPUs on average (10-15), up to 8 on
+  one. One thread got 0 CPU in 6 s. So they waited on each other.
+- Why they stack: every allowed CPU has a CPU-bound process (FastH3's model-bench suite, pid 2970991: three
+  pytest runs, 64 workers, nice 19, 13.3 CPUs), so a woken thread finds no idle CPU and is put beside the
+  thread that woke it. On our cores: 22.7 of 32 CPUs niced work, 4.2 nice-0 work, 5.0 kernel, 0.2 idle.
+  Nice 19 on the bench does not help with that: it changes the share on a CPU, not where a thread lands.
+- Other projects are small here: sulphur about 2.3 CPUs (daemon and a runner at nice 0; its push checks,
+  `pytest_shards.py` under `ttp push --batch`, pid 991190, at nice 19: these are the
+  `/tmp/ttp-3014/fb67ba32/pytest-shards-*` processes), Quad about 0.8 (daemon, busbar-margin-cache, a find).
+  No note went to them: they are not the cause.
+
+What a forward's threads are (needed for the fix):
+- main thread + 15 OpenMP threads that live as long as the process (linear layers and the rest);
+- per attention call, 16 new Python threads (`ThreadPoolExecutor` in ref1029.py, made by the main thread),
+  each with 31 idle helper threads (the 512 extra threads that come and go). About two thirds of a
+  forward's CPU time is in these.
+
+Fix (ours only, no restart): `pin1029.py daemon 2479465:16 4029830:48`, job `pin1029` of run 3833 (pid
+1205544, log `state/runs/3833/pin1029.log`), started 11:21:07 PST: forward 2's threads one per CPU on
+16-31, forward 3's on 48-63; the OpenMP threads once, the attention workers as they appear (1 s scan).
+It ends when both forwards end; SIGTERM undoes; `pin1029.py undo <pid>...` undoes by hand. Ledger: blx04
+change #6763.
+- A first try at 11:17:19 PST pinned the main thread too. New threads inherit the maker's CPU set, so
+  forward 2's attention workers of 11:17:40 all landed on CPU 16. Undone at 11:18:55 PST (96 s; forward 2's
+  block 35 took 313.7 s with it inside). The main thread is never pinned now.
+- First numbers: forward 3 in an attention call went from 4.5-5.2 CPUs to 10.3 CPUs (each worker 0.5-0.8 of
+  its CPU).
+
+Forward 3 runs beside forward 2 since 11:00:26 PST (job `tf3now` of run 3833, reference pid 4029830, marker
+`tf3/exabox.active`; heartbeat job `hb3`, log `state/runs/3833/hb3.log`). The driver go1029n waits on the
+marker and uses `tf3/tf3.json`, so it does not run forward 3 again. Kept: together 18.6 blocks an hour before
+the fix, against 10.5 for forward 2 alone.
+
+Wait: `tt-project/t1029/probe1029.sh none` (wakes at `tf2/tf2.json`, at `tf23.ready`, on a dead job or on
+60 min without a block line); after forward 2 is judged, `probe1029.sh tf2`.
