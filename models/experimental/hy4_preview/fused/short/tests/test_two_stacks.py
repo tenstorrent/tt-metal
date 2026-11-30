@@ -266,7 +266,7 @@ def test_ladder(mesh_device):
     def on_stack_built(model, i):
         between[i] = cache_hash(model.stacks[0]["bridge"])
 
-    PrefillDecodeModel.on_stack_built = on_stack_built
+    PrefillDecodeModel.on_stack_built = staticmethod(on_stack_built)  # (a plain function on the class would bind)
     try:
         model = PrefillDecodeModel(
             mesh,
