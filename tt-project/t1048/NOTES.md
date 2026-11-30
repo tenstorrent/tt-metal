@@ -275,3 +275,18 @@ Job 653 ended exit 7 = the split job stopped by its own time budget before a lab
   whole-frame change by about 8-13% on those clips: a small part of the fur gap, not its cause.
 - Left for the hand-off: the final page, `ttp obligation receipt o278`, the rank line `"1048": 2` out of
   `harness/bin/fasth3-blx04-ranks.json`, `tp-commit --check`, result.json (`no_push`).
+
+### State at 14:58 PST 11-30 (run 3848)
+- Coordinator update of 14:53 PST acted on: tt-buddy told at 14:54 PST (reply 3cd8b286323161f4 to its note
+  342342f96a6008bd) that jobs 703, 709, 711 have their clips and task 1048 has no device job left; the QKV confirm
+  `result:` note re-sent at 14:55 PST (table of 14:10 PST, why job 653 ended exit 7).
+- `ratio1048.py lr|r4`: fur and whole-frame flicker / amount and their ratio per no-grain clip. Finding (in
+  `lowres-upscale/conclusion.txt`, additions of 14:50 and 14:57 PST): the gap to Chili is in the hedgehog fur only and
+  only in the 1-3 px band; owl feathers and the alley clip read at or below Chili; flicker per unit of detail in the fur
+  is no higher than Chili's (0.57-0.63 against 0.65-0.66; full H3 0.34); our fur holds 1.6 times Chili's pixel-size detail.
+- `edge1048.py` (writes `lowres-upscale/edge-measures.jsonl`): bandnoise in the 96x96 shelf-edge window, hedgehog
+  seed 42: ours changes a third to a sixth as much as Chili's there; 896x512 is a fifth to a third worse than 1344x768.
+- bandnoise against shimmer: different sizes of detail (1-3 px against 2.5-16 px as a share); the upscale moves the
+  fur flicker 1.5 times coarser (3-7 px band 1.84 -> 2.03, 1.51 -> 1.71), it does not remove it.
+- Left: `score1048l.py page` after `meas1048a` ends (owl and alley grain rows only), the o278 receipt, the rank line,
+  result.json.
