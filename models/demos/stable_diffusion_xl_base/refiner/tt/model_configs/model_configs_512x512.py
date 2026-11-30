@@ -648,11 +648,9 @@ class RefinerModelOptimisations512x512(RefinerModelOptimisationsBase, ModelOptim
         self.groupnorm_configs["DRAM_GROUPNORM_2X8"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=2, x=8),
-                "num_out_blocks": 1,
                 "inplace": False,
             },
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
-            "negative_mask": False,
         }
         # endregion
 
@@ -900,8 +898,6 @@ class RefinerModelOptimisations512x512(RefinerModelOptimisationsBase, ModelOptim
     def _get_groupnorm_config(self, module_path):
         if "mid_block" in module_path:
             return self.groupnorm_configs["DRAM_GROUPNORM_2X8"]
-        if "up_blocks.3" in module_path and "resnets.0" not in module_path and "norm1" in module_path:
-            return self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE_NEGATIVE"]
         if "resnets" in module_path:
             if "down_blocks.3" in module_path or "mid_block" in module_path or "up_blocks.0" in module_path:
                 return self.groupnorm_configs["DRAM_GROUPNORM_2X8"]
