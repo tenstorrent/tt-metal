@@ -158,7 +158,7 @@ def test_serve_warms_every_group_before_ready_and_closes_the_mesh(monkeypatch, g
 
     mesh = FakeMesh(group_shape) if groups == 2 else "mesh"
     shape = (group_shape[0], group_shape[1] * groups)
-    monkeypatch.setattr(dp, "open_group_mesh", lambda s: mesh if s == shape else None)
+    monkeypatch.setattr(dp, "open_group_mesh", lambda s, *_: mesh if s == shape else None)
     monkeypatch.setattr(
         pl.Flux3KleinPipeline,
         "create",
@@ -212,7 +212,7 @@ def test_open_groups_closes_what_it_built_when_a_group_fails(monkeypatch, groups
         return FakePipeline(m)
 
     mesh = FakeMesh(dp.LINE_GROUP_SHAPE) if groups == 2 else "mesh"
-    monkeypatch.setattr(dp, "open_group_mesh", lambda s: mesh)
+    monkeypatch.setattr(dp, "open_group_mesh", lambda s, *_: mesh)
     monkeypatch.setattr(pl.Flux3KleinPipeline, "create", classmethod(create))
     monkeypatch.setattr(ttnn, "close_mesh_device", lambda m: calls.append(("close_mesh", m)))
     with expect_error(RuntimeError, "out of DRAM"):
@@ -224,7 +224,7 @@ def test_open_groups_passes_the_servers_snapshots_through_create(monkeypatch, tm
     import ttnn
 
     built = []
-    monkeypatch.setattr(dp, "open_group_mesh", lambda s: "mesh")
+    monkeypatch.setattr(dp, "open_group_mesh", lambda s, *_: "mesh")
     monkeypatch.setattr(pl, "resolve_weights_dir", lambda model: pytest.fail("snapshots were given"))
     monkeypatch.setattr(pl.Flux3KleinPipeline, "__init__", lambda self, m, **kw: built.append((m, kw)))
     monkeypatch.setattr(ttnn, "close_mesh_device", lambda m: None)
@@ -247,7 +247,7 @@ def test_open_groups_frees_other_sizes_only_when_serving_more_than_one(monkeypat
     import ttnn
 
     built = []
-    monkeypatch.setattr(dp, "open_group_mesh", lambda s: "mesh")
+    monkeypatch.setattr(dp, "open_group_mesh", lambda s, *_: "mesh")
     monkeypatch.setattr(pl.Flux3KleinPipeline, "create", classmethod(lambda cls, m, **kw: built.append(kw)))
     monkeypatch.setattr(ttnn, "close_mesh_device", lambda m: None)
     dp.open_groups(1, **kwargs)
@@ -276,7 +276,7 @@ def test_a_request_loop_that_dies_closes_its_pipe(monkeypatch, expect_error):
         def close(self):
             pass
 
-    monkeypatch.setattr(dp, "open_group_mesh", lambda shape: "mesh")
+    monkeypatch.setattr(dp, "open_group_mesh", lambda shape, *_: "mesh")
     monkeypatch.setattr(pl.Flux3KleinPipeline, "create", classmethod(lambda cls, m, **kw: FakePipeline()))
     monkeypatch.setattr(ttnn, "close_mesh_device", lambda m: None)
     parent, child = multiprocessing.Pipe()

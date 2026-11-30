@@ -80,9 +80,9 @@ def group_env(pcie_ids: Sequence[int], group_shape: tuple[int, int] = GROUP_SHAP
     }
 
 
-def open_group_mesh(shape: tuple[int, int] = GROUP_SHAPE):
+def open_group_mesh(shape: tuple[int, int] = GROUP_SHAPE, trace_region_size: int = 0):
     """In a process: its mesh with 8 KB packets, as the one-process DP4. A 2-chip axis: FABRIC_1D_RING. (4, 4):
-    FABRIC_2D_TORUS_Y, a ring on the 4-chip axis only."""
+    FABRIC_2D_TORUS_Y, a ring on the 4-chip axis only. `trace_region_size`: bytes per chip for traced requests."""
     import ttnn
 
     router = ttnn.FabricRouterConfig()
@@ -92,7 +92,9 @@ def open_group_mesh(shape: tuple[int, int] = GROUP_SHAPE):
     else:
         fabric = ttnn.FabricConfig.FABRIC_1D_RING if 2 in shape else ttnn.FabricConfig.FABRIC_2D_TORUS_Y
     ttnn.set_fabric_config(fabric, router_config=router)
-    return ttnn.open_mesh_device(ttnn.MeshShape(*shape), l1_small_size=65536)
+    return ttnn.open_mesh_device(
+        ttnn.MeshShape(*shape), l1_small_size=65536, trace_region_size=trace_region_size
+    )
 
 
 def _send_error(conns, e: Exception) -> None:
@@ -135,10 +137,11 @@ def open_groups(
     (free_other_sizes): a DP4 group holds one size's working set, not every size's."""
     import ttnn
 
-    from .pipeline_flux3_klein import SIZES, Flux3KleinPipeline
+    from .pipeline_flux3_klein import SIZES, TRACE_REGION_BYTES, Flux3KleinPipeline
 
     pipeline_kwargs.setdefault("free_other_sizes", len(set(SIZES if sizes is None else sizes)) > 1)
-    mesh = open_group_mesh(process_shape(groups, group_shape))
+    trace_region = TRACE_REGION_BYTES if pipeline_kwargs.get("trace") else 0
+    mesh = open_group_mesh(process_shape(groups, group_shape), trace_region)
     pipelines = []
     sp_axis, tp_axis = GROUP_AXES[group_shape]
     try:

@@ -40,6 +40,7 @@ from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
 from ...utils.dbcache import DBCacheConfig
 from ...utils.dbcache_runner import DBCache
+from ...utils.tracing import Tracer
 from .dbcache_flux3_klein import Flux3KleinCachedSample, content_mask
 from .packing import (
     DOWNSAMPLING_RATIO,
@@ -51,6 +52,7 @@ from .packing import (
     pad_rows,
     reference_ids,
     text_bucket,
+    text_ids,
 )
 from .policy import (
     FLUX3_KLEIN_DEFAULT_SIZE,
@@ -82,6 +84,10 @@ MULTI_REFERENCE_TOKEN_BUCKETS = tuple(
 WARMUP_PROMPT = "warmup"
 # Plans (RoPE tables, modulation / row-gather indices) kept on device: ~200 MB host-built each at 4096.
 PLAN_CACHE_SIZE = 8
+# Traced requests (`trace`): image traces kept per pipeline (each holds its text layout's plan), and the trace region a
+# group mesh opens with for them
+TRACE_CACHE_SIZE = 8
+TRACE_REGION_BYTES = 1 << 30
 # Meshes whose pipelines free other layouts' CCL pairs (_claim_pairs), from this size on: DP4's (4, 2) groups at 4096,
 # DP8's (2, 2) groups from 2048 (its 2048 warm-up ran out of DRAM on them).
 PAIR_FREEING_FROM_SIZE = {(4, 2): 4096, (2, 2): 2048}
@@ -234,6 +240,7 @@ class Flux3KleinPipeline:
         free_other_sizes: bool = False,
         text_batch: int = 1,
         decode_batch: int = 1,
+        trace: bool = False,
     ) -> None:
         """``text_batch`` > 1 lets `serve` encode up to that many queued prompts at once, one per sequence-parallel row.
         ``decode_batch`` > 1 lets `serve` decode up to that many queued images of the smallest size as one VAE batch.
@@ -322,6 +329,15 @@ class Flux3KleinPipeline:
         if not 0 < decode_batch <= DECODE_BATCH_MAX:
             raise ValueError(f"decode_batch {decode_batch} must be 1 to {DECODE_BATCH_MAX}")
         self._decode_batch = decode_batch
+        # `trace`: a text-only distilled request (no reference, no cache) runs as ONE replayed trace (prompt encoder, every
+        # denoise step, VAE decode and uint8), one per text layout, so the host issues a handful of commands per image
+        # instead of ~10k ops. The mesh must have a trace region (TRACE_REGION_BYTES). Batched text encodes and decodes
+        # are eager-only: with `trace` they are off, so nothing allocated between replays outlives a request.
+        self._trace = trace
+        self._traces: OrderedDict[tuple, tuple[Tracer, Flux3KleinPlan]] = OrderedDict()
+        self._trace_scalars: dict[tuple[str, int], list] = {}
+        if trace:
+            self._text_batch = self._decode_batch = 1
 
     @classmethod
     def create(
@@ -459,7 +475,12 @@ class Flux3KleinPipeline:
                     ready = self._encode_rows(ready)
                     continue
                 item = ready.popleft()
-                batched = isinstance(item, _Prepared) and self._decode_batch > 1 and item.request.width == SIZES[0]
+                batched = (
+                    isinstance(item, _Prepared)
+                    and self._decode_batch > 1
+                    and item.request.width == SIZES[0]
+                    and not self._traceable(item)
+                )
                 if pending and not batched:
                     decode_pending()
                 if isinstance(item, Exception):
@@ -535,7 +556,152 @@ class Flux3KleinPipeline:
 
     def _run(self, prepared: _Prepared) -> tuple[_Prepared, torch.Tensor, int]:
         """The device part of a prepared request: its image as `[size, size * 3]` uint8 rows on the host."""
+        if self._traceable(prepared):
+            return self._run_traced(prepared)
+        self._release_traces()  # the eager path may allocate long-lived buffers (plans, CCL pairs) a replay would overwrite
         return self._decode_rows([(prepared, *self._denoised(prepared))])[0]
+
+    def _traceable(self, prepared: _Prepared) -> bool:
+        request = prepared.request
+        return (
+            self._trace
+            and request.model == "distilled"
+            and not prepared.canvases
+            and not request.cache
+            and request.guidance in (None, 1.0)
+            and self._upsampler is None
+        )
+
+    def _release_traces(self) -> None:
+        """Frees every image trace. Called before anything long-lived is allocated (a plan, a mask, scalars, the eager
+        path's buffers): a replay writes its intermediates where they were free at capture, so a buffer allocated after a
+        capture can be overwritten by that trace's replays."""
+        if self._traces:
+            ttnn.synchronize_device(self._device)
+        for tracer, _ in self._traces.values():
+            tracer.release_trace()
+        self._traces.clear()
+
+    def _run_traced(self, prepared: _Prepared) -> tuple[_Prepared, torch.Tensor, int]:
+        request, timings = prepared.request, prepared.timings
+        size, model = request.width, request.model
+        steps = request.steps or STEPS[model]
+        transformer = self._transformers[model]
+        sp, device = transformer.sp_factor, self._device
+        h, w = latent_shape(size, size)
+        input_ids, attention_mask, valid = prepared.tokens
+        length = int(input_ids.shape[-1])
+
+        t0 = time.time()
+        if self._pair_freeing_size or self._free_other_sizes:
+            self._claim_pairs((model, size, 0, prepared.text_rows), free_others=False)
+        lengths = {"image": h * w, "image_cond": 0, "text": length}
+        sample_ids = {"image": image_ids(h, w), "text": text_ids(length)}
+        key = _plan_key(model, 0, sp, lengths, valid, sample_ids)
+        plan = self._plan_cache.get(key)
+        if plan is None:
+            self._release_traces()
+            plan = self._plan_cache[key] = transformer.prepare_plan(
+                Flux3KleinSequenceLayout(sp, lengths, valid, 0), sample_ids, sample=0
+            )
+            if len(self._plan_cache) > PLAN_CACHE_SIZE:
+                self._plan_cache.popitem(last=False)[1].deallocate()
+        else:
+            self._plan_cache.move_to_end(key)
+            transformer.write_logical_n(plan, sample=0)
+        rows, rows_padded = h * w, ttnn.core.roundup(h * w, sp * TILE)
+        mask = self._mask_cache.get((rows, rows_padded))
+        if mask is None:
+            self._release_traces()
+            m = torch.zeros(1, rows_padded, IN_CHANNELS["image"])
+            m[:, :rows] = 1.0
+            mask = self._mask_cache[(rows, rows_padded)] = tensor.from_torch(
+                m, device=device, dtype=ttnn.float32, mesh_axes=[None, self._sp_axis, None]
+            )
+        scalars = self._trace_scalars.get((model, steps))
+        if scalars is None:
+            self._release_traces()
+            scheduler, scalars = Flux3KleinScheduler(steps), []
+            for index in range(len(scheduler)):
+                step = scheduler.step(index)
+                t_embed, t_ref_embed = timestep_inputs(
+                    step.embedding_t, step.embedding_t_next if transformer.flow_map else None
+                )
+                scalars.append(
+                    (
+                        self._scalar(t_embed),
+                        self._scalar(t_ref_embed) if t_ref_embed is not None else None,
+                        self._scalar(torch.full((1, 1), step.dt)),
+                    )
+                )
+            self._trace_scalars[(model, steps)] = scalars
+
+        trace_key = (key, size, steps)
+        entry = self._traces.get(trace_key)
+        if entry is not None and self._plan_cache.get(key) is not entry[1]:
+            entry[0].release_trace()
+            del self._traces[trace_key]
+            entry = None
+        if entry is None:
+            if len(self._traces) >= TRACE_CACHE_SIZE:
+                ttnn.synchronize_device(device)
+                self._traces.popitem(last=False)[1][0].release_trace()
+            encoder, vae = self._prompt_encoder._encoder, self._vae
+
+            def image(ids, text_mask, cos, sin, x):
+                taps = encoder.forward(ids, attention_mask=text_mask, pos_embeds=(cos, sin))
+                tokens = ttnn.concat(taps, dim=-1)
+                for t in taps:
+                    ttnn.deallocate(t)
+                part = self._upload_rows(tokens, sp)
+                ttnn.deallocate(tokens)
+                embedded = transformer.embed_text(part)
+                ttnn.deallocate(part)
+                for index, (t_embed, t_ref_embed, dt) in enumerate(scalars):
+                    image_tokens = ttnn.typecast(x, ttnn.bfloat16)
+                    velocity = transformer(
+                        plan=plan,
+                        text_embedded=embedded,
+                        image_cond_embedded=None,
+                        image_tokens=image_tokens,
+                        t_embed=t_embed,
+                        t_ref_embed=t_ref_embed,
+                    )
+                    ttnn.deallocate(image_tokens)
+                    x_new = euler_update(x, velocity, dt, mask)
+                    ttnn.deallocate(velocity)
+                    if index:
+                        ttnn.deallocate(x)
+                    x = x_new
+                ttnn.deallocate(embedded)
+                decoded = vae.decode(x, size=size)
+                ttnn.deallocate(x)
+                u8 = image_to_uint8(decoded)
+                ttnn.deallocate(decoded)
+                return u8
+
+            entry = self._traces[trace_key] = (Tracer(image, device=device), plan)
+        else:
+            self._traces.move_to_end(trace_key)
+
+        def host(x: torch.Tensor, **kwargs) -> ttnn.Tensor:
+            return tensor.from_torch(x, device=device, mesh_axes=[None] * x.dim(), on_host=True, **kwargs)
+
+        cos, sin = self._prompt_encoder.rope_rows(attention_mask)
+        inputs = (
+            host(input_ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
+            host(attention_mask.bool()),
+            host(cos),
+            host(sin),
+            prepared.latent_job.result()[1],
+        )
+        timings["encode"] += time.time() - t0
+        t0 = time.time()
+        u8 = entry[0](*inputs, traced=True)
+        rows = tensor.to_torch(u8, mesh_axes=[None, self._vae.h_axis, self._vae.w_axis])
+        timings["denoise"], timings["encode_reference"], timings["decode"] = time.time() - t0, 0.0, 0.0
+        timings["to_host"] = 0.0
+        return prepared, rows[0], 0
 
     def _denoised(self, prepared: _Prepared) -> tuple[ttnn.Tensor, int]:
         """A prepared request's denoised latent state and its cached steps."""
@@ -684,6 +850,7 @@ class Flux3KleinPipeline:
     def _free_other_plans(self, image_rows: int, cond_rows: int | None = None) -> None:
         """Frees the cached plans of every other layout (every other size without `cond_rows`): at the largest size, the
         reference encoder and the denoise need their DRAM (a TP2 group holds twice the DiT weights)."""
+        self._release_traces()
         for key in list(self._plan_cache):
             lengths = dict(key[3])
             if lengths["image"] != image_rows or cond_rows is not None and lengths["image_cond"] != cond_rows:
@@ -836,6 +1003,11 @@ class Flux3KleinPipeline:
             ttnn.deallocate(self._null_text[0])
 
     def clear_constant_caches(self) -> None:
+        self._release_traces()
+        for scalars in self._trace_scalars.values():
+            for t in (t for triple in scalars for t in triple if t is not None):
+                ttnn.deallocate(t)
+        self._trace_scalars.clear()
         for plan in self._plan_cache.values():
             plan.deallocate()
         for mask in self._mask_cache.values():
