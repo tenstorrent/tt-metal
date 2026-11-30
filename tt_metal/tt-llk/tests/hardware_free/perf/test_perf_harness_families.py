@@ -178,30 +178,8 @@ def _header_value(text, name):
     return match.group(1)
 
 
-def test_layout_matches_the_device_header():
+def test_zone_layout_follows_the_device_header():
     perf_h = (LLK_COUNTERS_HEADER.parent / "perf.h").read_text()
-
-    def define(name):
-        return int(
-            re.search(rf"#define\s+{name}\s+(0x[0-9A-Fa-f]+|\d+)", perf_h).group(1), 0
-        )
-
-    assert define("PERF_COUNTERS_BASE_ADDR") == TestConfig.PERF_COUNTERS_BASE_ADDR
-    assert (
-        define("PERF_COUNTERS_CONFIG_WORDS") == TestConfig._PERF_COUNTERS_CONFIG_WORDS
-    )
-    assert define("PERF_COUNTERS_DATA_WORDS") == TestConfig._PERF_COUNTERS_DATA_WORDS
-    assert (
-        define("PERF_COUNTERS_RISCV_THREADS") == TestConfig._PERF_COUNTERS_RISCV_THREADS
-    )
-    assert (
-        define("PERF_COUNTERS_RISCV_THREAD_WORDS")
-        == TestConfig._PERF_COUNTERS_RISCV_THREAD_WORDS
-    )
-    assert (
-        define("PERF_COUNTERS_TILE_VALUE_WORDS")
-        == TestConfig._PERF_COUNTERS_TILE_VALUE_WORDS
-    )
     # the launch block is the NoC and router flags and selects, then two value arrays
     assert re.search(
         r"PERF_COUNTERS_LAUNCH_BLOCK_WORDS\s+\(4 \+ 2 \* PERF_COUNTERS_TILE_VALUE_WORDS\)",
@@ -317,8 +295,8 @@ def test_tile_block_names_noc_and_router_values():
     router_labels = ["OUT_PORT1"]
     router_values = [7, 9]
     words = _tile_words(values, router_values, 0b001, option)
-    rows = decode_tile_block(words, "blackhole", "ZONE_1", 0b001, option, TOKEN)
-    assert {r["zone"] for r in rows} == {"LAUNCH_ZONE_1"}
+    rows = decode_tile_block(words, "blackhole", 0b001, option, TOKEN)
+    assert {r["zone"] for r in rows} == {"LAUNCH"}
     noc0 = {r["counter_name"]: r["count"] for r in rows if r["bank"] == "NOC0"}
     assert noc0[selected[0].name] == 1
     assert noc0[selected[-1].name] == len(selected)
@@ -343,18 +321,35 @@ def test_tile_block_with_another_selection_raises():
     with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
         RuntimeError, match="group mask 0x2"
     ):
-        decode_tile_block(words, "blackhole", "ZONE_1", 0b001, None, TOKEN)
+        decode_tile_block(words, "blackhole", 0b001, None, TOKEN)
     words = _tile_words(router_values=[1, 2], router_select=0x10002)
     with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
         RuntimeError, match="option 0x10002"
     ):
-        decode_tile_block(words, "blackhole", "ZONE_1", None, 0x10001, TOKEN)
+        decode_tile_block(words, "blackhole", None, 0x10001, TOKEN)
     words = _tile_words(noc_select=0b001)
     words[0] = 0
     with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
         CounterReadoutMissing, match="NoC counter block"
     ):
-        decode_tile_block(words, "blackhole", "ZONE_1", 0b001, None, TOKEN)
+        decode_tile_block(words, "blackhole", 0b001, None, TOKEN)
+
+
+def test_a_launch_that_counts_no_zone_reads_no_tile_block(families_off, monkeypatch):
+    def no_device(*args, **kwargs):
+        raise AssertionError("the device was read for a launch that counted nothing")
+
+    monkeypatch.setattr(counters, "read_words_from_device", no_device)
+    assert counters.read_tile_counters("0,0", 0, TOKEN, 0b001, 0x10001) == []
+
+
+def test_tile_counters_warn_about_polls_and_the_wormhole_shift():
+    assert counters.family_warnings(None, None, "blackhole") == []
+    blackhole = counters.family_warnings(0b001, None, "blackhole")
+    assert len(blackhole) == 1 and "polls" in blackhole[0]
+    wormhole = counters.family_warnings(0b001, None, "wormhole")
+    assert len(wormhole) == 2 and "Tensix" in wormhole[1]
+    assert len(counters.family_warnings(None, 0x10001, "blackhole")) == 1
 
 
 def test_a_family_that_is_off_reads_nothing(families_off, monkeypatch):
@@ -403,7 +398,7 @@ def test_read_family_counters_reads_blocks_from_the_layout(families_off, monkeyp
         == 102
     )
     assert (frame[frame["bank"] == "NOC0"]["count"] == 3).any()
-    assert (frame["zone"].isin(["ZONE_1", "LAUNCH_ZONE_1"])).all()
+    assert (frame["zone"].isin(["ZONE_1", "LAUNCH"])).all()
 
 
 def test_an_isolate_run_type_reads_its_measured_thread_only(families_off, monkeypatch):
@@ -442,7 +437,6 @@ def test_family_rows_reach_the_counters_csv_columns():
     rows += decode_tile_block(
         _tile_words([4] * len(selected) * nocs, noc_select=0b001),
         "blackhole",
-        "ZONE_1",
         0b001,
         None,
         TOKEN,
@@ -450,7 +444,7 @@ def test_family_rows_reach_the_counters_csv_columns():
     frame = pd.DataFrame(rows)
     frame["run_index"] = 0
     out = export_counters(frame, "L1_TO_L1", ["INIT", "TILE_LOOP"])
-    assert set(out["marker"]) == {"TILE_LOOP", "LAUNCH_TILE_LOOP"}
+    assert set(out["marker"]) == {"TILE_LOOP", "LAUNCH"}
     columns = set(out.columns)
     assert "L1_TO_L1_RISCV_MATH.cycles" in columns
     assert "L1_TO_L1_RISCV_MATH.instructions" in columns

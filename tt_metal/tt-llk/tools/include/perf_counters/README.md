@@ -78,12 +78,7 @@ Two consumers use these headers and nothing else describes the counters:
 - the metal profiler (`tt_metal/hw/inc/internal/profiler/{perf_counters,riscv_pmc,noc_counters,router_counters,tile_counters}.hpp`),
   which adds its record format, group bit contract and emission into the profiler buffer;
 - the LLK perf harness (`tt_metal/tt-llk/tests/helpers/include/counters.h`, with `tests/python_tests/helpers/counters.py`
-  on the host), which adds its L1 ABI, zones and barriers. It captures the Tensix banks and the RISC-V monitor per zone and
-  the NoC interface and router counters per launch, with the same primitives and capture steps as the profiler; DRAM
-  tile and ethernet counters are read by the host and the harness runs no DRAM or ethernet traffic, so it has no part in them.
-
-A capture sequence both consumers need (arm, snapshot, delta with wrap) is a function in the `*_hw.h` header, not code in a
-consumer: `riscv::arm`, `riscv::reference`, `riscv::sample`, `noc::capture` and `router::capture`.
+  on the host), which adds its L1 ABI, zones and barriers.
 
 Adding a counter: append the name to the end of `PerfCounterType` (never reorder or remove, the
 ordinals are decoded by position on the host), add one `{PerfCounterType::NAME, select}` entry to the
