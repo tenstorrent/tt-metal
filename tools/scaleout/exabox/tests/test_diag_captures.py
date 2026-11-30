@@ -1290,7 +1290,10 @@ class TestCli(unittest.TestCase):
         o = f.d / "out"
         cli("stage-start", "busbar", "-", str(o), check=True)
         pid = json.loads((o / "captures" / "state.json").read_text())["poll_pid"]
-        time.sleep(1.5)
+        rows = [o / "captures" / "vin.tsv", o / "captures" / "power.tsv"]
+        deadline = time.time() + 15 * captures.POWER_S  # the poller's first sweep, however loaded the host is
+        while time.time() < deadline and not all(r.exists() and r.read_text().strip() for r in rows):
+            time.sleep(0.1)
         cli("stage-end", "busbar", "-", str(o), check=True)
         self.assertFalse(captures._alive(pid))
         vin = (o / "captures" / "vin.tsv").read_text().splitlines()
