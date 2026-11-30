@@ -36,6 +36,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreBlockProgramFactory::c
     const auto& a = tensor_args.input;
     const Tensor& output = tensor_return_value;
     const auto& fp32_dest_acc_en = operation_attributes.fp32_dest_acc_en;
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
 
     // Spec names are function-local: the op's factories are unity-built, and same-named
     // anonymous-namespace constants across them would redefine.
@@ -71,28 +72,29 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreBlockProgramFactory::c
     const auto& input_shape = a.padded_shape();
     const uint32_t a_tile_height = a.tensor_spec().tile().get_height();
 
-    // RowMajor: this factory's runtime-arg loop walks grid_to_cores(..., row_wise=true), so the
-    // split has to hand cores out in that same order. The block factory is never reached with
-    // sub_core_grids set -- that routes to the sub-core-grid factory instead.
+    // The split has to hand cores out in the order the runtime-arg loop below walks them. Without
+    // sub_core_grids that is RowMajor over the grid, walked by grid_to_cores(..., row_wise=true).
+    // With it, ColumnMajor over sub_core_grids, walked by corerange_to_cores(sub_core_grids).
     //
     // `make_block_plan` reads live L1 occupancy, so it is only valid on a program-cache miss --
     // which is the only time this function runs.
     const BlockPlan plan = make_block_plan(
         BlockDirection::Untilize,
-        BlockCoreOrder::RowMajor,
+        sub_core_grids.has_value() ? BlockCoreOrder::ColumnMajor : BlockCoreOrder::RowMajor,
         a,
         output,
         input_single_tile_size,
         output_single_tile_size,
         a_tile_height,
         a.tensor_spec().tile().get_width(),
-        /*sub_core_grids=*/std::nullopt);
+        sub_core_grids);
     const BlockBufferSet& full_set = plan.full;
     const BlockBufferSet& cliffrow_set = plan.cliffrow;
     const auto& [ncores, all_cores, core_range, cliff_row_core_range, cliff_col_core_range, cliff_col_row_core_range, nblocks_per_core, single_block_size, single_block_size_cliff_row, single_block_size_cliff_col, has_cliff_row, has_cliff_col, full_cores_per_row, full_cores_per_col, single_sub_block_size] =
         plan.split;
 
-    // Same grid `make_block_plan` split over -- the runtime-arg loop below walks it in core order.
+    // Without sub_core_grids, the grid `make_block_plan` split over -- the runtime-arg loop below
+    // walks it in core order.
     auto* device = a.device();
     const CoreCoord grid_size = device->compute_with_storage_grid_size();
 
@@ -350,7 +352,8 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreBlockProgramFactory::c
     KernelRunArgs cliffrow_reader_run{.kernel = READER_CLIFFROW};
     KernelRunArgs cliffrow_writer_run{.kernel = WRITER_CLIFFROW};
 
-    const auto& cores = grid_to_cores(ncores, grid_size.x, grid_size.y, true);
+    const auto& cores = sub_core_grids.has_value() ? corerange_to_cores(*sub_core_grids)
+                                                   : grid_to_cores(ncores, grid_size.x, grid_size.y, true);
     uint32_t start_row_id = 0;
     uint32_t start_column_id = 0;
     uint32_t tile_start_id = 0;

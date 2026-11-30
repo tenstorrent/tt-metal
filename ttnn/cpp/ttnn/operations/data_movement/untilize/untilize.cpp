@@ -23,22 +23,41 @@ using BaseUntilizeType = std::function<ttnn::Tensor(const ttnn::Tensor&)>;
 using MassagedUntilize = MassagedOperation<ttnn::Tensor, const ttnn::Tensor&>;
 using MassagedUntilizeParams = MassagedOperationParams<ttnn::Tensor, const ttnn::Tensor&>;
 
-MassagedUntilize build_ndiml_untilize(BaseUntilizeType base_untilize) {
+MassagedUntilize build_ndiml_untilize(
+    BaseUntilizeType base_untilize, const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt) {
     auto original_shape = std::make_shared<std::pair<ttnn::Shape, ttnn::Shape>>();
     return MassagedUntilize(MassagedUntilizeParams{
         .predicate = [](const ttnn::Tensor& input_tensor) -> bool { return input_tensor.logical_shape().rank() > 4; },
         .pre_transform = [=](const ttnn::Tensor& input_tensor) -> OwnedUntilizeArgs {
+            // This runs before the prim's validate(), and squeezing a sharded input can launch a
+            // reshard on its own cores, so refuse it here.
+            TT_FATAL(
+                !sub_core_grids.has_value() || !input_tensor.is_sharded(),
+                "Input memory layout must be interleaved when sub_core_grid argument provided");
             *original_shape = std::make_pair(input_tensor.logical_shape(), input_tensor.padded_shape());
-            ttnn::Tensor squeezed_tensor = squeeze_from_ND_to_4D(input_tensor);
+            ttnn::Tensor squeezed_tensor = squeeze_from_ND_to_4D(input_tensor, sub_core_grids);
             return std::make_tuple(squeezed_tensor);
         },
         .post_transform = [=](const ttnn::Tensor& output) -> ttnn::Tensor {
             // The unpadding path writes a compact output (padded == logical). Handing it the input's
             // tile-rounded padded shape back would declare more bytes than its buffer holds.
             if (output.padded_shape() == output.logical_shape()) {
-                return ttnn::reshape(output, original_shape->first);
+                return ttnn::reshape(
+                    output,
+                    original_shape->first,
+                    std::nullopt,
+                    std::nullopt,
+                    TileReshapeMapMode::CACHE,
+                    sub_core_grids);
             }
-            auto unsqueezed_tensor = ttnn::reshape(output, original_shape->first, original_shape->second);
+            auto unsqueezed_tensor = ttnn::reshape(
+                output,
+                original_shape->first,
+                original_shape->second,
+                std::nullopt,
+                std::nullopt,
+                TileReshapeMapMode::CACHE,
+                sub_core_grids);
             return unsqueezed_tensor;
         },
         .operation = std::move(base_untilize)});
@@ -55,6 +74,8 @@ ttnn::Tensor untilize_native(
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids,
     bool runtime_rows = false) {
+    // Checked here too, so the padded route below refuses an empty set the same way.
+    TT_FATAL(!sub_core_grids.has_value() || !sub_core_grids->empty(), "sub_core_grids must name at least one core");
     // If the input tensor is not sharded, and logical shape != padded shape, then unpad the input tensor.
     // conv op_slicing logic requires the padding information to be present in the input tensor.
     if (!input_tensor.is_sharded() && input_tensor.logical_shape() != input_tensor.padded_shape()) {
@@ -114,7 +135,7 @@ ttnn::Tensor untilize_native(
             runtime_rows);
     };
 
-    return operations::data_movement::build_ndiml_untilize(base_untilize)(input_tensor);
+    return operations::data_movement::build_ndiml_untilize(base_untilize, sub_core_grids)(input_tensor);
 }
 
 namespace detail {
@@ -235,7 +256,7 @@ ttnn::Tensor untilize(
             normalized_input, memory_config, use_multicore, sub_core_grids);
     };
 
-    return operations::data_movement::build_ndiml_untilize(dispatch)(input_tensor);
+    return operations::data_movement::build_ndiml_untilize(dispatch, sub_core_grids)(input_tensor);
 }
 
 }  // namespace ttnn
