@@ -564,7 +564,7 @@ def router_port_names(include_dir=None) -> List[str]:
 
 
 def router_constants(include_dir=None) -> Dict[str, int]:
-    """Option mask layout and channel count from router_counters_types.h."""
+    """Option mask layout, channel count and marker ids from router_counters_types.h."""
     header = find_include_dir(include_dir) / "router_counters_types.h"
     text = _strip_comments(header.read_text())
     names = (
@@ -573,6 +573,9 @@ def router_constants(include_dir=None) -> Dict[str, int]:
         "BANK_SHIFT",
         "BANKS_ALL",
         "PER_VC",
+        "HEADER_MARKER_ID",
+        "PAIR_MARKER_ID_BASE",
+        "MAX_PAIRS",
         "MAX_VALUES",
     )
     return {n: _noc_constant(text, n, header) for n in names}
@@ -600,11 +603,9 @@ def router_counter_table(arch, include_dir=None) -> RouterTable:
     kind = re.search(r"\bCOUNT_KIND\s*=\s*CountKind::(\w+)", text)
     if kind is None:
         raise ValueError(f"{header}: COUNT_KIND not found")
+    bits = _noc_constant(text, "COUNTER_BITS", header) if banks else 0
     return RouterTable(
-        banks,
-        _noc_constant(text, "ROUTER_NOCS", header),
-        _noc_constant(text, "COUNTER_BITS", header),
-        kind.group(1),
+        banks, _noc_constant(text, "ROUTER_NOCS", header), bits, kind.group(1)
     )
 
 

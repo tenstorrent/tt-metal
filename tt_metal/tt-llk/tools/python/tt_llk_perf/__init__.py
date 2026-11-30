@@ -15,6 +15,7 @@ from . import (
     riscv_pmc,
     router_counters,
     router_metrics,
+    tile_launch,
 )
 from .headers import (
     BANK_KEYS,
@@ -87,6 +88,7 @@ __all__ = [
     "router_metrics",
     "router_option",
     "router_port_names",
+    "tile_launch",
     "quasar_l1_client_label",
     "quasar_l1_client_selection_is_valid",
 ]

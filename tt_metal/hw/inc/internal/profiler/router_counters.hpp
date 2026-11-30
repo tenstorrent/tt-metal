@@ -7,12 +7,6 @@
 
 #pragma once
 
-// Ids above the NoC interface counters (9100 to 9116). One launch's markers share a timestamp and the host keeps one
-// per (timestamp, core, risc, id), so each pair of values has its own id.
-constexpr uint16_t ROUTER_COUNTERS_HEADER_PROFILER_ID = 9120;     // (noc count << 32) | option mask
-constexpr uint16_t ROUTER_COUNTERS_PAIR_PROFILER_ID_BASE = 9121;  // base + k: (value[2k + 1] << 32) | value[2k]
-constexpr uint16_t ROUTER_COUNTERS_MAX_PAIRS = 16;
-
 #if defined(ARCH_BLACKHOLE) && defined(COMPILE_FOR_BRISC) && defined(FW_BUILD)
 #define ROUTER_COUNTERS_OPEN 1
 #elif defined(ARCH_BLACKHOLE) && defined(COMPILE_FOR_BRISC) && !defined(DISPATCH_KERNEL)
@@ -27,7 +21,7 @@ constexpr uint16_t ROUTER_COUNTERS_MAX_PAIRS = 16;
     (defined(ROUTER_COUNTERS_OPEN) || defined(ROUTER_COUNTERS_CLOSE))
 #define ROUTER_COUNTERS_CAPTURE 1
 
-#include "internal/profiler/ts_data_marker.hpp"
+#include "internal/profiler/tile_counter_markers.hpp"
 #include "perf_counters/router_counters_hw.h"
 
 namespace kernel_profiler {
@@ -96,23 +90,17 @@ inline __attribute__((always_inline)) void begin() { scan(false); }
 // Holds back room for the markers so a kernel that fills the buffer does not drop them.
 inline __attribute__((always_inline)) void reserve() { stackSize += kReservedWords; }
 
-// The header and pair markers share one room check and one timestamp.
 __attribute__((noinline)) void end() {
     stackSize -= kReservedWords;
-    // The firmware marks a launch that runs no kernel on this core as invalid, and such a launch publishes nothing.
-    if (get_profiler_zone_invalid() || !bufferHasRoom(kReservedWords - 1)) {
-        return;
-    }
     scan(true);
-    const TsDataStamp stamp = ts_data_stamp();
-    uint32_t w = wIndex;
-    put_ts_data(w, stamp, ROUTER_COUNTERS_HEADER_PROFILER_ID, llk::perf::router::ROUTER_NOCS, kOption);
-    for (uint32_t k = 0; k < kPairs; k++) {
-        const uint32_t lo = router_counters_values[2 * k];
-        const uint32_t hi = 2 * k + 1 < kTotal ? router_counters_values[2 * k + 1] : 0;
-        put_ts_data(w, stamp, ROUTER_COUNTERS_PAIR_PROFILER_ID_BASE + k, hi, lo);
-    }
-    wIndex = w;
+    emit_tile_counter_markers(
+        kReservedWords,
+        llk::perf::router::HEADER_MARKER_ID,
+        llk::perf::router::PAIR_MARKER_ID_BASE,
+        llk::perf::router::ROUTER_NOCS,
+        kOption,
+        kTotal,
+        [](uint32_t i) { return router_counters_values[i]; });
 }
 #endif
 
