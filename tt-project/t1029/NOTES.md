@@ -131,3 +131,22 @@ Other stages
   runs 4dd5215c522c as the spec says.
 - 16 threads for the reference, 8 for the decodes, on the daemon's cores (16-31, 48-63). No exabox batch.
 - The look at frames is mine (AI), not a person's.
+
+## State at 22:25 PST 11-29 (run 3743, hand-off waiting)
+
+- The device's 4 s clip (dev4a) shows the fault the user saw: dark stripes across the eyes and mouth of the seated
+  person that change from frame to frame (my look, an AI's, at frames 10-100: `tmp/asm/striptest2.png`). So the 4 s
+  comparison tests the same fault. Task 1030's EXACT.txt (device with every switchable shortcut off, 4 forwards):
+  stripes gone, face still a smear; its ladder: a face at 12 forwards, nearly at 8.
+- New tools: `final1029.py assemble --text TEXT.json` (copies what exists to the user's folder, writes index.html and
+  parity-forwards.json; TEXT.json = {"answer", "stage", "cause", "paras": [...]}; PARITY.txt stays by hand, last);
+  `deliver1029.py crop` (the 2x pair alone); `crop1029.sh` (detached as crop1029 of run 3743): after `tf4/ready` it
+  writes `tf4/deliver/face-crop-2x-4s-fwd4.mp4`, `tf4/deliver/face-strip-fwd4.png`, `dec4/face-strip-vae.png`, then
+  `tf4/crops.ready`; after `parity4.ready` the same for the free-running reference in `deliver4/`, then
+  `deliver4/crops.ready`. Boxes: person 610,320,320,240; head 700,385,140,105 (3x, frames 10,30,50,70,100).
+- ref1029 (run 3732) is marked idle by design for its pause.
+- Wakes planned: (1) 1b files and `tf4/fwd1.line` (about 23:05 PST): judge 1b (strip `dec10/strip_140_160.png`, the
+  two json files, ffprobe.txt), check the forward-1 note went out (`tf4/notes.sent`); (2) `tf4/crops.ready` (about
+  00:45 PST): judge `tf4/tf4.json`, the strips, `tf4/shimmer.jsonl`; interim page with final1029.py; (3)
+  `deliver4/crops.ready` (about 05:00 PST): the final page, PARITY.txt, the notes; (4) the 8-forward reference
+  (`ref8/ref.rgb.npy`, about 13:30 PST) as its own note.
