@@ -40,7 +40,6 @@ CLEAR_FAULTS = 0x03
 WORD_BITS = {0x40: "OFF", 0x10: "IOUT_OC_FAULT"}
 INPUT_BITS = {0x10: "VIN_UV_FAULT", 0x20: "VIN_UV_WARN"}
 TRIPS = frozenset(WORD_BITS.values())
-LATCHES = frozenset(INPUT_BITS.values())
 VIN_LOW_V = 11.0  # under this, the tray's 12 V is not good, latch or not
 
 # The power bricks U1-U8, two per channel of the mux on the power board's bus.
@@ -316,7 +315,7 @@ def check_tray_power(phase: Phase, bmc: Bmc, before: TrayPower | None, keep: str
         phase.add(
             Check(
                 name=TRAY_POWER,
-                status=FAIL if trip or any(LATCHES.intersection(f) for f in new.values()) else WARN,
+                status=FAIL if cause else WARN,
                 details=f"UBB{t}: {'; '.join(notes + unread + ([why] if cause == 'POWER-DOWNSTREAM' else []))}",
                 data={"before": _as_data(before, t), "after": _as_data(after, t), "trip": trip},
                 ip="board",

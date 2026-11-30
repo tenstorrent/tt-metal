@@ -381,7 +381,7 @@ def _folded(faults: dict, rows: dict) -> dict:
     feed = {
         t: dos[k]
         for k, c in faults.items()
-        if c["status"] == FAIL and _named((TRAY_POWER, BUSBAR_HSC_TRIP), c["name"])
+        if c["status"] == FAIL and _named((TRAY_POWER, BUSBAR_HSC_TRIP), c["name"]) and rows[k][0] != "F02"
         for t in _trays(c)
     }
     cables = [(set(_chips(c)), dos[k]) for k, c in faults.items() if rows[k][0] == "F14"]

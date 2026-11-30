@@ -125,6 +125,7 @@ class TestTrayPower(SensorCase):
         self.fake.set(3, 0x42, 0x79, 0x2000)
         (tp,), rest, causes = self.judge(before)
         self.assertEqual((tp.status, tp.cause), (FAIL, "POWER"))
+        self.assertIs(tp.data["trip"], False)
         self.assertIn("UBB3: HSC 0x42: VIN_UV_WARN set during the run", tp.details)
         self.assertEqual(len(tp.parts), 8)
         self.assertTrue(all("(UBB3/U" in p for p in tp.parts))

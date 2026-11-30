@@ -352,6 +352,20 @@ class TestTrays(unittest.TestCase):
         )
         self.assertEqual(row_of(asdict(lost))[0], "F01")
 
+    def test_a_latch_only_fail_does_not_replace_a_lost_chips_bus_bar_repair(self):
+        tray3 = [f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)]
+        latch = check(
+            "tray_power",
+            FAIL,
+            "UBB3: HSC 0x40: VIN_UV_WARN set during the run",
+            data={"trip": False},
+            cause="POWER",
+            parts=tray3,
+        )
+        lost = check("pcie_enum_count", cause="POWER", parts=[tray3[0]])
+        lines = verdict_lines(report(phase("busbar", latch, lost)))
+        self.assertIn("Fault 2: fix UBB3's 12 V feed: replace its bus bar set, then", lines[-1])
+
     def test_warnings_never_fail_a_tray(self):
         warn = check("asic_thermal_precheck", WARN, "hot", parts=[CHIP])
         self.assertEqual(self.trays(phase("snapshot", warn))[1], "Tray 2: PASS (1 warning(s))")
