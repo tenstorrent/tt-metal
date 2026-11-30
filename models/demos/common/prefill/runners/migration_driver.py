@@ -92,6 +92,28 @@ class MigrationDriver:
         self.kvm_receiver = os.environ.get("PREFILL_MIGRATION_KVM_RECEIVER", "")
         self.kvm_mode = os.environ.get("PREFILL_MIGRATION_KVM_MODE", "full")
         self.kvm_session_id = int(os.environ.get("PREFILL_MIGRATION_KVM_SESSION_ID", str(os.getpid())))
+        # State windows (KV Manager mode). The decode ring keeps several states per user for a Snapshot config
+        # (Kimi-K3's KDA state: one window of positions per state), a prefill one. Decode writes, before it
+        # publishes its table, a file with the run's id and, per migration, the source and destination window;
+        # the KV rows then go in KV-only commands and the state in state-only commands that name those windows.
+        self.kda_windows_path = os.environ.get("PREFILL_MIGRATION_KDA_WINDOWS", "")
+        self.peer_table_path = os.environ.get("PREFILL_MIGRATION_PEER_TABLE_PATH", "")
+        self.kda_windows_wait_s = float(os.environ.get("PREFILL_MIGRATION_KDA_WINDOWS_WAIT_S", "3600"))
+        self.kda_windows = None
+        self._next_command_id = 1
+        # Round trip decode -> a spare slot here -> decode, after decode's "exported" sentinel: the first leg is
+        # POSTed to the decode leader (PREFILL_MIGRATION_RT_KVM_URL), whose receiver is this side's leader.
+        self.rt_exported_file = os.environ.get("PREFILL_MIGRATION_RT_EXPORTED_FILE", "")
+        self.rt_kvm_url = os.environ.get("PREFILL_MIGRATION_RT_KVM_URL", "").rstrip("/")
+        self.rt_kvm_receiver = os.environ.get("PREFILL_MIGRATION_RT_KVM_RECEIVER", "")
+        self.rt_prefill_slot = int(os.environ.get("PREFILL_MIGRATION_RT_PREFILL_SLOT", "1"))
+        self.rt_handoff_path = os.environ.get("PREFILL_MIGRATION_RT_HANDOFF_PATH", "")
+        self.rt_done_file = os.environ.get("PREFILL_MIGRATION_RT_DONE_FILE", "")
+        self.rt_wait_s = float(os.environ.get("PREFILL_MIGRATION_RT_EXPORT_WAIT_S", "14400"))
+
+    @property
+    def state_windows(self) -> bool:
+        return self.via_kvm and bool(self.kda_windows_path)
 
     @property
     def cross_endpoint(self) -> bool:
@@ -105,7 +127,7 @@ class MigrationDriver:
         if self.via_kvm:
             logger.info(
                 f"[migration_driver] KV Manager mode: POST {self.kvm_url}/migrate "
-                f"(receiver={self.kvm_receiver or '-'}, mode={self.kvm_mode}, session={self.kvm_session_id})"
+                f"(receiver={self.kvm_receiver or '-'}, mode={self._kvm_mode_label()}, session={self.kvm_session_id})"
             )
             return
         self.client = self._attach_client()
@@ -142,10 +164,241 @@ class MigrationDriver:
         ):
             raise RuntimeError("DFlash migration requires the published KV table with drafter configs")
         triples = self._resolve_pairs(stats, num_slots=num_slots)
+        if self.state_windows:
+            self._wait_kda_windows()
         self._issue(triples, kv_table=kv_table)
+        self._require_same_run()
         self._write_handoff(triples, slot_traces, pools_by_trace)
         self._write_done_sentinel(triples)
         return triples
+
+    def _kvm_mode_label(self) -> str:
+        return f"{KVM_MODE_KV_ONLY}+{KVM_MODE_STATE_ONLY}" if self.state_windows else self.kvm_mode
+
+    def _wait_kda_windows(self) -> dict:
+        """Block until decode's windows file of THIS run is there: decode removes the file and its table before
+        its ring opens, writes the file, and publishes the table last, so the file is this run's once the table
+        (PREFILL_MIGRATION_PEER_TABLE_PATH) exists and is not older than it."""
+        path, peer = self.kda_windows_path, self.peer_table_path
+        windows = _wait_json(
+            path,
+            self.kda_windows_wait_s,
+            ready=lambda: not peer or os.path.getmtime(peer) >= os.path.getmtime(path),
+            wait_msg=f"waiting for the decode ring's windows file {path} and table {peer}",
+            timeout_msg=(
+                f"no KDA state windows file {path}"
+                + (f" with a decode table {peer} published after it" if peer else "")
+                + f" after {self.kda_windows_wait_s:.0f}s: is the decode ring up?"
+            ),
+        )
+        for key in ("run_id", "kda_state_slots", "kda_state_window_positions", "migrations"):
+            if key not in windows:
+                raise ValueError(f"[migration_driver] KDA state windows file {path} has no {key!r}: {windows}")
+        self.kda_windows = windows
+        logger.info(f"[migration_driver] KDA state windows of run {windows['run_id']!r} ({path}): {windows}")
+        return windows
+
+    def _require_same_run(self) -> None:
+        """Raise when the windows file is no longer the run this driver migrated for (the decode ring was
+        relaunched meanwhile): a handoff would release a slot of a ring nothing was migrated into."""
+        if not self.state_windows:
+            return
+        try:
+            with open(self.kda_windows_path) as f:
+                now = json.load(f).get("run_id")
+        except (OSError, ValueError) as e:
+            now = f"unreadable ({e})"
+        if now != self.kda_windows["run_id"]:
+            raise RuntimeError(
+                f"[migration_driver] {self.kda_windows_path} now names run {now!r}, the migration was issued for "
+                f"{self.kda_windows['run_id']!r}: the decode ring restarted; no handoff or DONE is written"
+            )
+
+    def _window_record(self, leg: str, slot_key: str, slot: int, resume_position: int) -> dict:
+        """The windows file's record of one migration: ``leg`` with decode slot ``slot`` (``slot_key`` is
+        ``dst_slot`` into decode, ``src_slot`` out of it) for a user that resumes at ``resume_position``. Both
+        ranges must be exactly one aligned window, or the KV Manager moves (or refuses) the whole config."""
+        windows = self.kda_windows
+        width = int(windows["kda_state_window_positions"])
+        found = [
+            m
+            for m in windows["migrations"]
+            if m.get("leg") == leg and m.get(slot_key) == slot and int(m.get("resume_position", -1)) == resume_position
+        ]
+        if len(found) != 1:
+            raise ValueError(
+                f"[migration_driver] {self.kda_windows_path} has {len(found)} record(s) for {leg} {slot_key}={slot} "
+                f"resume_position={resume_position} (need one): {windows['migrations']}. Decode and this driver "
+                f"disagree on the slot or on the prefilled length."
+            )
+        record = found[0]
+        for side in ("src", "dst"):
+            begin, end = (int(p) for p in record[f"kda_{side}_range"])
+            if (
+                width <= 0
+                or begin % width
+                or end - begin != width
+                or begin // width != int(record[f"kda_{side}_window"])
+            ):
+                raise ValueError(
+                    f"[migration_driver] {leg}: kda_{side}_range [{begin},{end}) is not window "
+                    f"{record[f'kda_{side}_window']} of {width} positions: {record}"
+                )
+        return record
+
+    def _issue_kvm_windowed(
+        self, *, src_slot, dst_slot, real_len, layers, kv_table, record, url=None, receiver=None, tag=""
+    ) -> int:
+        """One migration as the state-window KV Managers take it: the KV rows of every layer run in KV-only
+        commands, the Snapshot configs' one state in state-only commands whose source and destination ranges are
+        ``record``'s windows. Never a FULL command: it moves a Snapshot config whole, which sides of different
+        extents refuse. Returns the number of commands."""
+        from models.demos.common.prefill.runners import prefill_producer as producer
+
+        # `kv_table` is this side's: the source's, or on the way back from decode the destination's.
+        own_slot = dst_slot if record["leg"].endswith("_to_prefill") else src_slot
+        state_layers, extents = _snapshot_layers(kv_table, own_slot)
+        own_range = record["kda_dst_range"] if record["leg"].endswith("_to_prefill") else record["kda_src_range"]
+        if any(int(own_range[1]) > extent for extent in extents):
+            raise ValueError(
+                f"[migration_driver] {record['leg']}: this side's state range {own_range} is past its Snapshot "
+                f"extent(s) {sorted(extents)}"
+            )
+        commands = _kvm_commands(layers, real_len, producer.ADAPTER.layer_position_range, state_layers, record)
+        for mode, layer_begin, layer_end, src_range, dst_range in commands:
+            logger.info(
+                f"[migration_driver] MIGRATE{tag} slot {src_slot} -> {dst_slot} mode={mode} "
+                f"layers=[{layer_begin},{layer_end}) src=[{src_range[0]},{src_range[1]}) "
+                f"dst=[{dst_range[0]},{dst_range[1]})"
+            )
+            command_id = self._next_command_id
+            self._next_command_id += 1
+            self._post_kvm_migrate(
+                command_id=command_id,
+                migration_id=src_slot * 65536 + dst_slot + 1,
+                src_slot=src_slot,
+                dst_slot=dst_slot,
+                layer_begin=layer_begin,
+                layer_end=layer_end,
+                pos_begin=src_range[0],
+                pos_end=src_range[1],
+                dst_pos_begin=dst_range[0],
+                dst_pos_end=dst_range[1],
+                mode=mode,
+                url=url,
+                receiver=receiver,
+            )
+        n_state = sum(mode == KVM_MODE_STATE_ONLY for mode, *_ in commands)
+        logger.success(
+            f"[migration_driver] MIGRATE{tag} slot {src_slot} -> {dst_slot} complete ({len(commands) - n_state} "
+            f"KV-only + {n_state} state-only command(s); state window {record['kda_src_window']} -> "
+            f"{record['kda_dst_window']})"
+        )
+        return len(commands)
+
+    def _migrated_layers(self, kv_table):
+        """The table layers a migration covers: the model's, and past them the rows of the DFlash context caches,
+        whose extent the published table (shared with decode) is authoritative for."""
+        num_layers = self.num_layers
+        if kv_table is not None:
+            for config_id in range(kv_table.num_configs()):
+                if kv_table.config_name(config_id).startswith("dflash_"):
+                    num_layers = max(num_layers, int(kv_table.config(config_id).num_layers))
+        return [int(l) for l in self.layers] if self.layers else range(num_layers)
+
+    def run_roundtrip(self, *, kv_table) -> tuple:
+        """Decode slot -> spare prefill slot -> decode slot, once decode's "exported" sentinel says the source
+        slot is at rest: ``{run_id, src_slot, dst_slot, positions, resume_token}``. Both legs move the KV rows
+        ``[0, positions)`` and the state through the windows the windows file gives for a resume at
+        ``positions``; then the round trip's own handoff and DONE are written. Returns ``(prefill slot, decode
+        dst slot)``."""
+        if not self.state_windows:
+            raise RuntimeError(
+                "[migration_driver] the round trip needs KV Manager mode and PREFILL_MIGRATION_KDA_WINDOWS"
+            )
+        if kv_table is None:
+            raise RuntimeError("[migration_driver] the round trip needs this side's KV chunk table")
+        need = {
+            "PREFILL_MIGRATION_RT_EXPORTED_FILE": self.rt_exported_file,
+            "PREFILL_MIGRATION_RT_KVM_URL": self.rt_kvm_url,
+            "PREFILL_MIGRATION_RT_KVM_RECEIVER": self.rt_kvm_receiver,
+            "PREFILL_MIGRATION_RT_HANDOFF_PATH": self.rt_handoff_path,
+            "PREFILL_MIGRATION_RT_DONE_FILE": self.rt_done_file,
+        }
+        missing = [name for name, value in need.items() if not value]
+        if missing:
+            raise RuntimeError(f"[migration_driver] the round trip needs {', '.join(missing)}")
+        if self.kda_windows is None:
+            self._wait_kda_windows()
+        run_id = self.kda_windows["run_id"]
+        spare = self.rt_prefill_slot
+        num_slots = int(kv_table.config().num_slots)
+        if not 0 <= spare < num_slots:
+            raise ValueError(f"PREFILL_MIGRATION_RT_PREFILL_SLOT={spare} is outside this table's {num_slots} slot(s)")
+
+        exported = _wait_json(
+            self.rt_exported_file,
+            self.rt_wait_s,
+            wait_msg=f"round trip: waiting for {self.rt_exported_file}",
+            timeout_msg=f"no exported sentinel {self.rt_exported_file} after {self.rt_wait_s:.0f}s",
+            log_every_s=300,
+        )
+        if exported.get("run_id") != run_id:
+            raise RuntimeError(
+                f"[migration_driver] {self.rt_exported_file} belongs to run {exported.get('run_id')!r}, the windows "
+                f"file to {run_id!r}: a stale sentinel, or the decode ring restarted"
+            )
+        positions, token = int(exported["positions"]), int(exported["resume_token"])
+        decode_src, decode_dst = int(exported["src_slot"]), int(exported["dst_slot"])
+        out = self._window_record("decode_to_prefill", "src_slot", decode_src, positions)
+        back = self._window_record("prefill_to_decode", "dst_slot", decode_dst, positions)
+        logger.info(
+            f"[migration_driver] ROUNDTRIP run {run_id!r}: decode slot {decode_src} -> prefill slot {spare} -> "
+            f"decode slot {decode_dst}, positions [0,{positions}), KDA windows {out['kda_src_window']} -> "
+            f"{out['kda_dst_window']} -> {back['kda_dst_window']}"
+        )
+        layers = self._migrated_layers(kv_table)
+        self._wait_kvm_healthy(self.rt_kvm_url)
+        self._issue_kvm_windowed(
+            src_slot=decode_src,
+            dst_slot=spare,
+            real_len=positions,
+            layers=layers,
+            kv_table=kv_table,
+            record=out,
+            url=self.rt_kvm_url,
+            receiver=self.rt_kvm_receiver,
+            tag=" d2p",
+        )
+        self._wait_kvm_healthy()
+        self._issue_kvm_windowed(
+            src_slot=spare,
+            dst_slot=decode_dst,
+            real_len=positions,
+            layers=layers,
+            kv_table=kv_table,
+            record=back,
+            tag=" p2d",
+        )
+        self._require_same_run()
+        slot = {
+            "dst_slot": decode_dst,
+            "prompt_len": positions + 1,
+            "prefill_len": positions,
+            "tail_tokens": [token],
+            "last_prompt_token": token,
+            "kda_src_window": int(out["kda_src_window"]),
+            "kda_dst_window": int(back["kda_dst_window"]),
+        }
+        # Handoff first, DONE last: decode reads the handoff the moment DONE exists.
+        _write_json_whole(
+            self.rt_handoff_path,
+            {"run_id": run_id, "via_prefill_slot": spare, "slots": [slot]},
+            "PREFILL_MIGRATION_RT_HANDOFF_PATH",
+        )
+        logger.success(f"[migration_driver] wrote round-trip handoff {self.rt_handoff_path}: {slot}")
+        self._write_done_file(self.rt_done_file, [(spare, decode_dst)], "PREFILL_MIGRATION_RT_DONE_FILE")
+        return spare, decode_dst
 
     def _resolve_pairs(self, stats, *, num_slots: int = None) -> list:
         def real_len_of(src: int) -> int:
@@ -215,12 +468,9 @@ class MigrationDriver:
         # DFlash context caches occupy semantic rows after the target's layers.
         # The published table, shared with decode, is authoritative for that extent;
         # NUM_LAYERS alone omits every draft cache even when its configs are exported.
-        num_layers = self.num_layers
-        if kv_table is not None:
-            for config_id in range(kv_table.num_configs()):
-                if kv_table.config_name(config_id).startswith("dflash_"):
-                    num_layers = max(num_layers, int(kv_table.config(config_id).num_layers))
-        layers = [int(l) for l in self.layers] if self.layers else range(num_layers)
+        layers = self._migrated_layers(kv_table)
+        if self.state_windows and kv_table is None:
+            raise RuntimeError("[migration_driver] a state-window migration needs this side's KV chunk table")
         if self.layers:
             logger.info(f"[migration_driver] migrating layer subset {self.layers}")
         migrated = 0
@@ -228,6 +478,18 @@ class MigrationDriver:
         if self.via_kvm and triples:
             self._wait_kvm_healthy()
         for src_slot, dst_slot, real_len in triples:
+            if self.state_windows:
+                record = self._window_record("prefill_to_decode", "dst_slot", dst_slot, real_len)
+                self._issue_kvm_windowed(
+                    src_slot=src_slot,
+                    dst_slot=dst_slot,
+                    real_len=real_len,
+                    layers=layers,
+                    kv_table=kv_table,
+                    record=record,
+                )
+                migrated += 1
+                continue
             runs = _layer_runs(layers, real_len, producer.ADAPTER.layer_position_range)
             for layer_start, layer_end, pos_start, pos_end in runs:
                 logger.info(
@@ -266,20 +528,22 @@ class MigrationDriver:
         logger.info(f"[migration_driver] migrations complete: {migrated} pair(s)")
         return migrated
 
-    def _wait_kvm_healthy(self) -> None:
+    def _wait_kvm_healthy(self, url: str = None) -> None:
         """Block until the leader KVM's /health answers 200: the fleet comes up only once both sides' tables
-        exist, which can be after this prefill has finished. PREFILL_MIGRATION_KVM_HEALTH_WAIT_S bounds it."""
+        exist, which can be after this prefill has finished. PREFILL_MIGRATION_KVM_HEALTH_WAIT_S bounds it.
+        ``url`` is another leader's (the round trip's decode leader); default this side's."""
         import urllib.error
         import urllib.request
 
+        kvm_url = url or self.kvm_url
         budget = float(os.environ.get("PREFILL_MIGRATION_KVM_HEALTH_WAIT_S", "3600"))
         deadline = time.monotonic() + budget
         last = None
         while True:
             try:
-                with urllib.request.urlopen(f"{self.kvm_url}/health", timeout=10) as resp:
+                with urllib.request.urlopen(f"{kvm_url}/health", timeout=10) as resp:
                     if resp.status == 200:
-                        logger.info(f"[migration_driver] KVM {self.kvm_url} healthy")
+                        logger.info(f"[migration_driver] KVM {kvm_url} healthy")
                         return
                     last = f"HTTP {resp.status}"
             except urllib.error.HTTPError as e:
@@ -287,8 +551,8 @@ class MigrationDriver:
             except (urllib.error.URLError, OSError) as e:
                 last = str(e)
             if time.monotonic() > deadline:
-                raise RuntimeError(f"[migration_driver] KVM {self.kvm_url}/health not 200 after {budget:.0f}s: {last}")
-            logger.info(f"[migration_driver] waiting for KVM {self.kvm_url}/health ({last})")
+                raise RuntimeError(f"[migration_driver] KVM {kvm_url}/health not 200 after {budget:.0f}s: {last}")
+            logger.info(f"[migration_driver] waiting for KVM {kvm_url}/health ({last})")
             time.sleep(10)
 
     def _post_kvm_migrate(
@@ -302,10 +566,20 @@ class MigrationDriver:
         layer_end: int,
         pos_begin: int,
         pos_end: int,
+        dst_pos_begin: int = None,
+        dst_pos_end: int = None,
+        mode: str = None,
+        url: str = None,
+        receiver: str = None,
     ) -> dict:
         """One synchronous KV Manager /migrate; raises unless it reports SUCCESSFUL.
 
-        A Snapshot config (Kimi-K3's KDA state) moves whole whatever position range the request names."""
+        ``[pos_begin, pos_end)`` is the source range and, unless ``dst_pos_*`` say otherwise, the destination's.
+        ``mode`` (default PREFILL_MIGRATION_KVM_MODE) is the KV Manager's: ``full`` moves every config of the
+        layers and a Snapshot config (Kimi-K3's KDA state) whole whatever the range, which needs both sides to
+        give it one extent; ``no_checkpoints`` moves the KV configs alone; ``checkpoints_only`` the Snapshot
+        configs alone, and just the one state whose window both ranges name. ``url`` / ``receiver`` address
+        another leader than this side's (the round trip's leg out of decode)."""
         import json as _json
         import urllib.error
         import urllib.request
@@ -320,12 +594,14 @@ class MigrationDriver:
             "layer_end": layer_end,
             "src_position_begin": pos_begin,
             "src_position_end": pos_end,
-            "dst_position_begin": pos_begin,
-            "dst_position_end": pos_end,
-            "mode": self.kvm_mode,
+            "dst_position_begin": pos_begin if dst_pos_begin is None else dst_pos_begin,
+            "dst_position_end": pos_end if dst_pos_end is None else dst_pos_end,
+            "mode": mode or self.kvm_mode,
         }
-        if self.kvm_receiver:
-            body["receiver"] = self.kvm_receiver
+        kvm_url = url or self.kvm_url
+        receiver = receiver or self.kvm_receiver
+        if receiver:
+            body["receiver"] = receiver
         # The prefill leader's /health does not cover the receiving group: a /migrate sent while decode's
         # formation is still registering fails with reason receiver_unready, which is retried.
         retry_budget = float(os.environ.get("PREFILL_MIGRATION_KVM_RETRY_S", "900"))
@@ -333,7 +609,7 @@ class MigrationDriver:
         t0 = time.monotonic()
         while True:
             req = urllib.request.Request(
-                f"{self.kvm_url}/migrate",
+                f"{kvm_url}/migrate",
                 data=_json.dumps(body).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -356,7 +632,7 @@ class MigrationDriver:
             raise RuntimeError(f"[migration_driver] KVM /migrate HTTP {code} failed for {body}: {reply}")
         logger.info(
             f"[migration_driver] KVM /migrate ok: layers=[{layer_begin},{layer_end}) pos=[{pos_begin},{pos_end}) "
-            f"{reply.get('duration_ms', '?')} ms (wall {time.monotonic() - t0:.1f} s)"
+            f"mode={body['mode']} {reply.get('duration_ms', '?')} ms (wall {time.monotonic() - t0:.1f} s)"
         )
         return reply
 
@@ -393,28 +669,17 @@ class MigrationDriver:
                         "last_prompt_token": tail[-1],
                     }
                 )
-                continue
-            last_tok = int(pool[real_len - 1]) if 1 <= real_len <= len(pool) else int(pool[-1])
-            slots.append({"dst_slot": int(dst), "prompt_len": int(real_len), "last_prompt_token": last_tok})
-        base_dir = os.path.abspath(os.path.dirname(self.handoff_path) or ".")
-        name = os.path.basename(self.handoff_path)
-        handoff_path = os.path.abspath(os.path.join(base_dir, name))
-        tmp = os.path.abspath(os.path.join(base_dir, name + ".tmp"))
-        if not (handoff_path.startswith(base_dir + os.sep) and tmp.startswith(base_dir + os.sep)):
-            raise ValueError(
-                f"PREFILL_MIGRATION_HANDOFF_PATH={self.handoff_path!r} escapes its own directory "
-                f"{base_dir!r} (resolved to {handoff_path!r}); give a path whose basename stays inside it."
-            )
-        if not os.path.isdir(base_dir):
-            raise ValueError(
-                f"PREFILL_MIGRATION_HANDOFF_PATH={self.handoff_path!r} needs directory {base_dir!r}, which "
-                f"does not exist. Create it before the run — for P->D it must also be visible to the DECODE "
-                f"side, so a missing directory here usually means the shared mount is absent."
-            )
-        with open(tmp, "w") as f:
-            json.dump({"slots": slots}, f)
-        os.replace(tmp, handoff_path)
-        logger.success(f"[migration_driver] wrote handoff {handoff_path} ({len(slots)} slot(s)): {slots}")
+            else:
+                last_tok = int(pool[real_len - 1]) if 1 <= real_len <= len(pool) else int(pool[-1])
+                slots.append({"dst_slot": int(dst), "prompt_len": int(real_len), "last_prompt_token": last_tok})
+            if self.state_windows:
+                # The decode window the state was written to: decode refuses a handoff that does not say.
+                record = self._window_record("prefill_to_decode", "dst_slot", dst, real_len)
+                slots[-1]["kda_dst_window"] = int(record["kda_dst_window"])
+        # A state-window run is one run of the decode ring: its id, from the windows file, marks the handoff.
+        handoff = {"run_id": self.kda_windows["run_id"], "slots": slots} if self.state_windows else {"slots": slots}
+        handoff_path = _write_json_whole(self.handoff_path, handoff, "PREFILL_MIGRATION_HANDOFF_PATH")
+        logger.success(f"[migration_driver] wrote handoff {handoff_path} ({len(slots)} slot(s)): {handoff}")
 
     def _write_done_sentinel(self, triples: list) -> list:
         if not triples:
@@ -427,21 +692,11 @@ class MigrationDriver:
                 "(PREFILL_PRODUCER_ISSUE_MIGRATION=0 / migration.issue: false)."
             )
         pairs = [(src, dst) for (src, dst, _) in triples]
-        base_dir = os.path.abspath(os.path.dirname(self.done_file) or ".")
-        done_path = os.path.abspath(os.path.join(base_dir, os.path.basename(self.done_file)))
-        if not done_path.startswith(base_dir + os.sep):
-            raise ValueError(
-                f"MIGRATION_DONE_FILE={self.done_file!r} escapes its own directory {base_dir!r} "
-                f"(resolved to {done_path!r}); give a path whose basename stays inside it."
-            )
-        if not os.path.isdir(base_dir):
-            raise ValueError(
-                f"MIGRATION_DONE_FILE={self.done_file!r} needs directory {base_dir!r}, which does not exist. "
-                f"Create it before the run."
-            )
-        with open(done_path, "w") as f:
-            for s, d in pairs:
-                f.write(f"{s} {d}\n")
+        return self._write_done_file(self.done_file, pairs, "MIGRATION_DONE_FILE")
+
+    @staticmethod
+    def _write_done_file(done_file: str, pairs: list, what: str) -> list:
+        done_path = _write_text_whole(done_file, "".join(f"{s} {d}\n" for s, d in pairs), what)
         logger.success(f"[migration_driver] wrote DONE sentinel {done_path} ({len(pairs)} pair(s)): {pairs}")
         return pairs
 
@@ -461,6 +716,96 @@ def _trace_continuation(pool, trace, end: int):
     if len(ids) < end or [int(t) for t in ids[: len(pool)]] != [int(t) for t in pool]:
         return pool
     return ids
+
+
+#: The KV Manager's /migrate ``mode`` values (tt-d-gen kv_manager json_wire.hpp): KV configs alone, Snapshot
+#: configs alone. ``full``, the default, moves both and a Snapshot config whole.
+KVM_MODE_KV_ONLY = "no_checkpoints"
+KVM_MODE_STATE_ONLY = "checkpoints_only"
+
+
+def _wait_json(
+    path: str, timeout_s: float, *, ready=None, wait_msg: str, timeout_msg: str, log_every_s: int = 60
+) -> dict:
+    """Poll until ``path`` parses as JSON (and ``ready()`` holds, if given), ignoring mid-write states."""
+    deadline, waited = time.monotonic() + timeout_s, 0
+    while True:
+        try:
+            if ready is None or ready():
+                with open(path) as f:
+                    return json.load(f)
+        except (OSError, ValueError):  # absent, or caught mid-write / mid-rename
+            pass
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"[migration_driver] {timeout_msg}")
+        if waited % log_every_s == 0:
+            logger.info(f"[migration_driver] {wait_msg}")
+        time.sleep(2)
+        waited += 2
+
+
+def _write_text_whole(path: str, text: str, what: str) -> str:
+    """Write ``text`` to ``path`` via ``.tmp`` + ``os.replace`` so readers never observe a partial file."""
+    base_dir = os.path.abspath(os.path.dirname(path) or ".")
+    name = os.path.basename(path)
+    resolved = os.path.abspath(os.path.join(base_dir, name))
+    tmp = os.path.abspath(os.path.join(base_dir, f"{name}.{os.getpid()}.tmp"))
+    if not (resolved.startswith(base_dir + os.sep) and tmp.startswith(base_dir + os.sep)):
+        raise ValueError(
+            f"{what}={path!r} escapes its own directory "
+            f"{base_dir!r} (resolved to {resolved!r}); give a path whose basename stays inside it."
+        )
+    if not os.path.isdir(base_dir):
+        raise ValueError(
+            f"{what}={path!r} needs directory {base_dir!r}, which "
+            f"does not exist. Create it before the run — for P->D it must also be visible to the DECODE "
+            f"side, so a missing directory here usually means the shared mount is absent."
+        )
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, resolved)
+    return resolved
+
+
+def _write_json_whole(path: str, record: dict, what: str) -> str:
+    """``record`` to ``path`` by rename, so a reader never sees a partial file; returns the resolved path."""
+    return _write_text_whole(path, json.dumps(record), what)
+
+
+def _snapshot_layers(table, slot: int) -> tuple:
+    """``(layers, extents)``: the table layers a Snapshot config covers for ``slot`` (the KV Manager moves their
+    state in state-only commands) and those configs' extents in positions (one window on a prefill table)."""
+    snapshot = ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot
+    layers, extents = set(), set()
+    for config_id in range(table.num_configs()):
+        cfg = table.config() if config_id == 0 else table.config(config_id)
+        if cfg.tensor_type != snapshot:
+            continue
+        extents.add(int(cfg.max_sequence_length))
+        for layer in range(int(cfg.num_layers)):
+            try:
+                covered = table.lookup(layer, 0, slot, config_id).size_bytes != 0
+            except Exception:  # a layer the config does not publish
+                covered = False
+            if covered:
+                layers.add(layer)
+    return layers, extents
+
+
+def _kvm_commands(layers, real_len: int, position_range, state_layers, record: dict) -> list:
+    """One migration's /migrate commands as ``(mode, layer_begin, layer_end, (src_begin, src_end), (dst_begin,
+    dst_end))``: a KV-only command per run of layers that hold KV rows (same positions on both sides), then a
+    state-only command per run of consecutive ``state_layers`` between ``record``'s source and destination
+    window. A layer is in exactly one kind."""
+    state_layers = set(state_layers)
+    kv = _layer_runs([l for l in layers if int(l) not in state_layers], real_len, position_range)
+    src, dst = tuple(int(p) for p in record["kda_src_range"]), tuple(int(p) for p in record["kda_dst_range"])
+    state = _layer_runs([l for l in layers if int(l) in state_layers], real_len, lambda layer, real_len: src)
+    commands = [(KVM_MODE_KV_ONLY, a, b, (lo, hi), (lo, hi)) for a, b, lo, hi in kv]
+    commands += [(KVM_MODE_STATE_ONLY, a, b, src, dst) for a, b, _, _ in state]
+    return commands
 
 
 def _layer_runs(layers, real_len: int, position_range) -> list:
@@ -509,6 +854,8 @@ def _cache_plan(table, migrated_layers) -> list:
             mapped = rows_hook(cfg_id, num_layers)
             if mapped:
                 rows, why = {int(l): int(r) for l, r in dict(mapped).items()}, "adapter cache_layer_rows()"
+        if rows is None and table.config_name(cfg_id).startswith("dflash_") and n_rows > num_layers:
+            rows, why = {l: l for l in range(num_layers, n_rows)}, "DFlash context cache (rows past model layers)"
         if rows is None and n_rows >= num_layers:
             rows, why = {l: l for l in range(num_layers)}, "all-layers cache (row == global layer)"
         if rows is None and full_layers is not None and len(full_layers) == n_rows:
@@ -990,6 +1337,13 @@ def main() -> None:
         "the unmigrated dst rows hold nothing, so PCCing them would fail a correct migration. Use "
         "'dst-bytes' for a partial-depth migration.",
     )
+    parser.add_argument(
+        "--roundtrip-only",
+        action="store_true",
+        help="KV Manager state-window mode: no prefill and no prefill -> decode migration; only the round trip "
+        "decode -> spare prefill slot -> decode of PREFILL_MIGRATION_RT_* (the first migration of this decode run "
+        "was issued by an earlier invocation).",
+    )
     args = parser.parse_args()
 
     manifest = producer._apply_manifest_env(args.manifest) if args.manifest else {}
@@ -1023,6 +1377,14 @@ def main() -> None:
 
     service_id = os.environ.get("PREFILL_H2D_SERVICE_ID", "ds_prefill")
     timeout_s = int(os.environ.get("PREFILL_H2D_CONNECT_TIMEOUT", "60"))
+    if args.roundtrip_only:
+        driver.attach()
+        try:
+            driver.run_roundtrip(kv_table=producer._read_kv_chunk_table(timeout_s))
+        except Exception as e:
+            logger.exception(f"[migration_driver] round trip failed: {type(e).__name__}: {e}")
+            sys.exit(1)
+        return
     logger.info(
         f"[migration_driver] service_id={service_id!r} users={cfg.num_users} "
         f"chunks=[{cfg.chunks_min},{cfg.chunks_max}] max_requests={cfg.max_requests} verify={cfg.verify}"
@@ -1111,6 +1473,8 @@ def main() -> None:
             slot_traces=slot_traces,
             pools_by_trace=pools_by_trace,
         )
+        if driver.rt_exported_file:
+            driver.run_roundtrip(kv_table=kv_table)
     except Exception as e:
         logger.exception(f"[migration_driver] migration failed: {type(e).__name__}: {e}")
         migrate_ok = False
