@@ -25,5 +25,8 @@ struct CoreSplitResult {
 
 CoreSplitResult split_work_to_cores_aligned(CoreCoord grid_size, uint32_t units_to_divide, uint32_t alignment);
 
+// The same split over the first cores of the column-major walk of `cores` (corerange_to_cores order).
+CoreSplitResult split_work_to_cores_aligned(const CoreRangeSet& cores, uint32_t units_to_divide, uint32_t alignment);
+
 uint32_t weight_cache_row_bytes(tt::tt_metal::distributed::MeshDevice* device, uint32_t weight_page_size);
 }  // namespace ttnn::prim

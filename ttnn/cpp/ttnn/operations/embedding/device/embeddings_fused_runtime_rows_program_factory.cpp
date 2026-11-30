@@ -59,9 +59,15 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedRuntimeRowsProgramFactor
     uint32_t num_blocks_per_batch = fused_blocks_per_batch(tensor_args);
     uint32_t num_tiles_per_block = weights.padded_shape()[-1] / TILE_WIDTH;
 
-    // The full grid: every core derives its block range on device from the common row count.
-    auto grid = device->compute_with_storage_grid_size();
-    CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    // sub_core_grids when given, else the full grid: every core derives its block range on device from the
+    // common row count and its index in the walk below.
+    CoreRangeSet all_cores;
+    if (operation_attributes.sub_core_grids.has_value()) {
+        all_cores = *operation_attributes.sub_core_grids;
+    } else {
+        auto grid = device->compute_with_storage_grid_size();
+        all_cores = CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    }
     const uint32_t num_cores = all_cores.num_cores();
 
     EmbeddingsIndexType embeddings_index_type;
@@ -348,7 +354,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedRuntimeRowsProgramFactor
         .hw_config = ttnn::create_writer_datamovement_config(),
     });
 
-    // One work unit over the full grid; each kernel derives its block range from the common row count.
+    // One work unit over all the cores; each kernel derives its block range from the common row count.
     spec.work_units.push_back(WorkUnitSpec{
         .name = "all_cores",
         .kernels = {READER, WRITER, COMPUTE},

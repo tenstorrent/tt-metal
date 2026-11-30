@@ -65,10 +65,11 @@ ProgramDescriptor EmbeddingBackwardDeviceOperation::create_descriptor(
     // in the freshly allocated DRAM and the accumulation added on top of garbage.
     uint32_t num_embeddings_tiles = tt::div_up(operation_attributes.num_embeddings, TILE_HEIGHT);
 
-    // We split work based on the number of tiles in the embedding dimension
-    auto grid_size = device->compute_with_storage_grid_size();
+    // We split work based on the number of tiles in the embedding dimension, over sub_core_grids when given
     auto [num_cores, all_cores, core_group_1, core_group_2, num_tiles_per_core_group_1, num_tiles_per_core_group_2] =
-        tt::tt_metal::split_work_to_cores(grid_size, embedding_tiles);
+        operation_attributes.sub_core_grids.has_value()
+            ? tt::tt_metal::split_work_to_cores(*operation_attributes.sub_core_grids, embedding_tiles)
+            : tt::tt_metal::split_work_to_cores(device->compute_with_storage_grid_size(), embedding_tiles);
     uint32_t max_tiles_per_core = std::max(num_tiles_per_core_group_1, num_tiles_per_core_group_2);
 
     log_debug(LogType::LogOp, "Embedding hidden size tiles: {}", embedding_tiles);
