@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <cstdint>
+#include <functional>
+#include <vector>
+
 #include <tt_stl/span.hpp>
 
 #include "tensor_generated.h"
@@ -23,6 +27,29 @@ namespace ttnn {
 Tensor from_flatbuffer(
     const ttnn::flatbuffer::Tensor* fb_tensor,
     ttsl::Span<std::byte> tensor_data,
+    const tt::tt_metal::MemoryPin& memory_pin);
+
+// Where one shard's bytes sit in the file's data section.
+struct FlatbufferShardExtent {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+
+// Returns the host buffer holding the bytes of the shard with the given index and extent.
+using FlatbufferShardLoader = std::function<tt::tt_metal::HostBuffer(size_t, const FlatbufferShardExtent&)>;
+
+// The extent of every shard in `fb_tensor`, checked to lie within a data section of `data_size` bytes.
+std::vector<FlatbufferShardExtent> shard_extents(const ttnn::flatbuffer::Tensor* fb_tensor, uint64_t data_size);
+
+// Like the overload above, but each shard's bytes come from `load_shard` instead of a view into one buffer.
+Tensor from_flatbuffer(
+    const ttnn::flatbuffer::Tensor* fb_tensor, uint64_t data_size, const FlatbufferShardLoader& load_shard);
+
+// Wraps `size_bytes` of `data` in a host buffer typed for `spec`'s data type, kept alive by `memory_pin`.
+tt::tt_metal::HostBuffer create_host_buffer_from_bytes(
+    uint64_t size_bytes,
+    const tt::tt_metal::TensorSpec& spec,
+    ttsl::Span<std::byte> data,
     const tt::tt_metal::MemoryPin& memory_pin);
 
 // Converts Tensor object to FlatBuffer representation, writing the serialized flatbuffer object to `builder` and

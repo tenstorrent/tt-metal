@@ -57,6 +57,8 @@ tt::tt_metal::distributed::MeshShape from_flatbuffer(const flatbuffer::MeshShape
         std::vector<uint32_t>(shape->dimensions()->begin(), shape->dimensions()->end()));
 }
 
+}  // namespace
+
 tt::tt_metal::HostBuffer create_host_buffer_from_bytes(
     uint64_t size_bytes,
     const tt::tt_metal::TensorSpec& spec,
@@ -107,6 +109,8 @@ tt::tt_metal::HostBuffer create_host_buffer_from_bytes(
     }
     TT_THROW("Unreachable");
 }
+
+namespace {
 
 flatbuffers::Offset<ttnn::flatbuffer::TensorTopology> to_flatbuffer(
     const tt::tt_metal::TensorTopology& topology, flatbuffers::FlatBufferBuilder& builder) {
@@ -275,10 +279,44 @@ flatbuffers::Offset<ttnn::flatbuffer::Tensor> to_flatbuffer(
     return tensor_offset;
 }
 
+std::vector<FlatbufferShardExtent> shard_extents(const ttnn::flatbuffer::Tensor* fb_tensor, uint64_t data_size) {
+    std::vector<FlatbufferShardExtent> extents;
+    extents.reserve(fb_tensor->shards()->size());
+    for (size_t i = 0; i < fb_tensor->shards()->size(); ++i) {
+        const auto* inline_storage = fb_tensor->shards()->Get(i)->buffer_as<ttnn::flatbuffer::InlineFileStorage>();
+        TT_FATAL(inline_storage != nullptr, "Only InlineFileStorage is supported in flatbuffer deserialization");
+
+        const uint64_t offset = inline_storage->offset();
+        const uint64_t size = inline_storage->size();
+        // The header is verified, but the data section is not: a file cut short after its header
+        // (a writer killed mid-write) would otherwise yield a buffer that runs past the end of the file and
+        // faults on the first use. Reject it here so callers can regenerate the file.
+        TT_FATAL(
+            offset <= data_size && size <= data_size - offset,
+            "Tensor shard {} spans bytes [{}, {}) of a {}-byte data section: the file is truncated or corrupt",
+            i,
+            offset,
+            offset + size,
+            data_size);
+        extents.push_back(FlatbufferShardExtent{.offset = offset, .size = size});
+    }
+    return extents;
+}
+
 Tensor from_flatbuffer(
     const ttnn::flatbuffer::Tensor* fb_tensor,
     ttsl::Span<std::byte> tensor_data,
     const tt::tt_metal::MemoryPin& memory_pin) {
+    auto spec = ttnn::from_flatbuffer(fb_tensor->tensor_spec());
+    return from_flatbuffer(
+        fb_tensor, tensor_data.size(), [&](size_t, const FlatbufferShardExtent& extent) {
+            return create_host_buffer_from_bytes(
+                extent.size, spec, ttsl::Span<std::byte>(tensor_data.data() + extent.offset, extent.size), memory_pin);
+        });
+}
+
+Tensor from_flatbuffer(
+    const ttnn::flatbuffer::Tensor* fb_tensor, uint64_t data_size, const FlatbufferShardLoader& load_shard) {
     auto spec = ttnn::from_flatbuffer(fb_tensor->tensor_spec());
 
     const auto* mesh_shape = fb_tensor->mesh_shape();
@@ -291,27 +329,10 @@ Tensor from_flatbuffer(
         ttnn_mesh_shape,
         tt::tt_metal::distributed::MeshCoordinate::zero_coordinate(ttnn_mesh_shape.dims()),
         /*context=*/nullptr);
-    for (size_t i = 0; i < fb_tensor->shards()->size(); ++i) {
+    const auto extents = shard_extents(fb_tensor, data_size);
+    for (size_t i = 0; i < extents.size(); ++i) {
         const auto* shard = fb_tensor->shards()->Get(i);
-
-        const auto* inline_storage = shard->buffer_as<ttnn::flatbuffer::InlineFileStorage>();
-        TT_FATAL(inline_storage != nullptr, "Only InlineFileStorage is supported in flatbuffer deserialization");
-
-        const uint64_t offset = inline_storage->offset();
-        const uint64_t size = inline_storage->size();
-        // The header is verified, but the data section is not: a file cut short after its header
-        // (a writer killed mid-write) would otherwise yield a buffer that runs past the mapping and
-        // faults on the first use. Reject it here so callers can regenerate the file.
-        TT_FATAL(
-            offset <= tensor_data.size() && size <= tensor_data.size() - offset,
-            "Tensor shard {} spans bytes [{}, {}) of a {}-byte data section: the file is truncated or corrupt",
-            i,
-            offset,
-            offset + size,
-            tensor_data.size());
-
-        tt::tt_metal::HostBuffer host_buffer = create_host_buffer_from_bytes(
-            size, spec, ttsl::Span<std::byte>(tensor_data.data() + offset, size), memory_pin);
+        tt::tt_metal::HostBuffer host_buffer = load_shard(i, extents[i]);
 
         TT_FATAL(shard->mesh_coordinate() != nullptr, "Mesh coordinate is required for each shard");
         const auto coord = from_flatbuffer(shard->mesh_coordinate());

@@ -74,11 +74,36 @@ def test_large_read_only_file_backed_tensor_upload(tmp_path, device):
     file_name = tmp_path / "large_read_only.tensorbin"
     ttnn.dump_tensor(str(file_name), host_tensor)
 
-    # load_tensor opens the file O_RDONLY and maps it PROT_READ | MAP_SHARED (MAP_PRIVATE where the
-    # filesystem refuses a shared mapping) before uploading.
+    # With a device that can pin host memory, load_tensor reads the shards into reused staging buffers
+    # before uploading; without one it maps the file O_RDONLY, PROT_READ | MAP_SHARED (MAP_PRIVATE where
+    # the filesystem refuses a shared mapping). Either way the result must match.
     device_tensor = ttnn.load_tensor(str(file_name), device=device)
     result = ttnn.to_torch(device_tensor)
     assert torch.equal(result, torch_tensor)
+
+
+def test_consecutive_large_loads_do_not_reuse_stale_staging(tmp_path, device):
+    # Large loads onto a device reuse one set of staging buffers. Loading files of different sizes and data
+    # types back to back, then the first one again, catches a load that returns another file's bytes or a
+    # buffer still typed or sized for a previous file.
+    cases = [
+        ((1, 1, 1024, 9216), torch.float32, ttnn.float32),  # 36 MiB
+        ((1, 1, 2048, 10240), torch.bfloat16, ttnn.bfloat16),  # 40 MiB
+        ((1, 1, 1024, 9216), torch.float32, ttnn.float32),
+    ]
+    files = []
+    for i, (shape, torch_dtype, tt_dtype) in enumerate(cases[:2]):
+        numel = shape[-1] * shape[-2]
+        torch_tensor = (torch.arange(numel, dtype=torch.float32) * (i + 1)).reshape(shape).to(torch_dtype)
+        file_name = tmp_path / f"large_{i}.tensorbin"
+        ttnn.dump_tensor(str(file_name), ttnn.from_torch(torch_tensor, dtype=tt_dtype))
+        files.append((file_name, torch_tensor))
+    files.append(files[0])
+
+    for file_name, expected in files:
+        result = ttnn.to_torch(ttnn.load_tensor(str(file_name), device=device))
+        assert result.dtype == expected.dtype
+        assert torch.equal(result, expected)
 
 
 core_ranges = ttnn.num_cores_to_corerangeset(56, [8, 7], True)
