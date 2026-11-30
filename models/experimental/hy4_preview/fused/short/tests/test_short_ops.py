@@ -373,10 +373,21 @@ def test_restriped_writes(mesh_device, shape):
                 slabs = read_chip_slabs(storage, mesh, stripe)  # [32, 2 slots, rows, row bytes]
                 rows = [stripe.destripe(slabs[:, s], SEQ) for s in (0, 1)]
                 lo, hi = start, min(-(-end // 32) * 32, start + chunk)
-                same = bool(torch.equal(rows[0][lo:hi], rows[1][lo:hi]))
-                nonzero = bool(rows[1][lo:hi].float().abs().sum() > 0)
+
+                def equal(a, b):  # (packed FP8 rows read back as floats hold NaN where the bytes say so)
+                    if a.is_floating_point():
+                        return bool(((a == b) | (a.isnan() & b.isnan())).all())
+                    return bool(torch.equal(a, b))
+
+                same = equal(rows[0][lo:hi], rows[1][lo:hi])
+                nonzero = bool((rows[1][lo:hi] != 0).any())
                 # outside the pass's rows neither call wrote: equal there too (both hold what earlier cases left)
-                outside = bool(torch.equal(rows[0][:lo], rows[1][:lo])) and bool(torch.equal(rows[0][hi:], rows[1][hi:]))
+                outside = equal(rows[0][:lo], rows[1][:lo]) and equal(rows[0][hi:], rows[1][hi:])
+                if width == 576:  # (the packed rows decoded, against the values handed in: the FP8 pack's error)
+                    back = kvpe.unpack_host(rows[0][lo:hi]).float()
+                    want = by_position[lo:hi].float()
+                    pcc = torch.corrcoef(torch.stack([back.flatten().double(), want.flatten().double()]))[0, 1].item()
+                    logger.info(f"HY4_SP re-striped {name} [{shape}] from {start}: rows [{lo}, {hi}) decoded against the values handed in: PCC {pcc:.6f}, read back as {rows[0].dtype}")
                 written_to = max(written_to, hi)
                 logger.info(
                     f"HY4_SP re-striped {name} [{shape}: pass of {chunk} rows from {start}, {real} real tokens]: the "
