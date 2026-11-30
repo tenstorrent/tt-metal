@@ -1242,6 +1242,12 @@ def _run_max_min(
         "dest_acc": dest_acc,
     }
 
+    if is_perf:
+        # Compile-only, like the other binary perf ids: every perf build sets it.
+        test_config_kwargs["templates"].append(
+            compile_only(SFPU_COMPUTE_API_KERNELS(True))
+        )
+
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types,
@@ -1501,6 +1507,11 @@ def _run_quant(
         "unpack_to_dest": True,
         "dest_acc": dest_acc,
     }
+    if is_perf:
+        # Compile-only, like the other binary perf ids: every perf build sets it.
+        test_config_kwargs["templates"].append(
+            compile_only(SFPU_COMPUTE_API_KERNELS(True))
+        )
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types,
