@@ -33,6 +33,7 @@ void bind_rotary_embedding_llama(nb::module_& mod) {
                 * :attr:`is_decode_mode`: Specify mode of operation
                 * :attr:`memory_config`: Memory Config of the output tensor = DEFAULT_OUTPUT_MEMORY_CONFIG
                 * :attr:`compute_kernel_config`: Optional[DeviceComputeKernelConfig] = None
+                * :attr:`sub_core_grids`: Optional[CoreRangeSet] = None. Cores to run on; prefill mode with interleaved cos/sin and trans_mat only
         )doc",
         &ttnn::experimental::rotary_embedding_llama,
         nb::arg("input_tensor"),
@@ -42,7 +43,8 @@ void bind_rotary_embedding_llama(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("is_decode_mode") = false,
         nb::arg("memory_config") = nb::none(),
-        nb::arg("compute_kernel_config") = nb::none());
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("sub_core_grids") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::transformer
