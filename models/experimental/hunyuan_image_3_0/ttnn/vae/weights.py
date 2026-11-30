@@ -33,8 +33,8 @@ def _load_state(module, state_dict) -> None:
 
 def _load_gn(module, state_dict) -> None:
     """Load a GroupNorm3D and stash its raw per-channel affine ([1,1,1,C], replicated
-    across the mesh) so the distributed (spatially-sharded) group_norm can apply the
-    affine without the packed ttnn.group_norm weights. See spatial.py.
+    across the mesh) in TILE layout so the distributed (spatially-sharded) group_norm can
+    apply the affine as a broadcast operand. See spatial.py.
 
     Stored in the norm's own dtype (bf16), not fp32: the affine multiply/add broadcasts
     this tiny tensor against the FULL-size activation (already bf16), so a fp32 operand

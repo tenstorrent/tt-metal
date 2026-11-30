@@ -59,10 +59,6 @@ def decoder_slice_params(sizes, h_factor: int) -> dict[tuple[int, int, int, int]
     return table
 
 
-# Larger encoder GroupNorm blocks (e.g. 95 rows for a 1600x912 reference) collide with the pipeline's resident L1.
-GROUP_NORM_MAX_BLOCK_ROWS = 64
-
-
 class Flux3KleinVae:
     def __init__(
         self,
@@ -123,9 +119,7 @@ class Flux3KleinVae:
         load(self._decoder, decoder_parallel, SUBFOLDER)
 
         encoder_parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=tp_axis, h_axis=None, w_axis=None)
-        self._encoder = Flux2VaeEncoder(
-            parallel_config=encoder_parallel, group_norm_max_block_rows=GROUP_NORM_MAX_BLOCK_ROWS, **common
-        )
+        self._encoder = Flux2VaeEncoder(parallel_config=encoder_parallel, **common)
         # ttnn picks the encoder's conv slicing (a reference can have any 16-px shape), not the shared table
         configure_conv2d(self._encoder, slice_params={mesh_shape: {}}, replace=True)
         load(self._encoder, encoder_parallel, "vae_encoder_main")

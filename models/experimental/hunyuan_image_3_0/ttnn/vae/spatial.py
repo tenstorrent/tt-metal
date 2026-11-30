@@ -146,8 +146,7 @@ def group_norm_distributed(
     (tiny) [1,1,G,1] stat tensors are all-reduced across the h/w mesh axes to global
     stats, then the LOCAL shard is normalized and affine-transformed. Per-core work stays
     at the shard size, so L1 never overflows. Requires ``norm._raw_gamma`` / ``norm._raw_beta``
-    ([1,1,1,C], stored in the norm's own dtype) attached at weight-load time (the packed
-    ttnn.group_norm weights can't be reused here)."""
+    ([1,1,1,C] TILE, stored in the norm's own dtype) attached at weight-load time."""
     G = norm.num_groups
     C = norm.num_channels
     Cg = C // G

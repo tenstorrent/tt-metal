@@ -485,72 +485,6 @@ class DistributedLayerNorm(Module):
         )
 
 
-def dram_group_norm_core_grid(
-    max_grid: ttnn.CoreGrid,
-    *,
-    num_channels: int,
-    num_groups: int,
-    num_virtual_cols: int,
-    nhw: int,
-    num_batches: int = 1,
-) -> ttnn.CoreGrid | None:
-    """Largest valid DRAM ``ttnn.group_norm`` core grid within ``max_grid``, or None if there is none.
-
-    The op splits the channels of each core-grid row over ``num_virtual_cols`` cores, so a row of
-    grid_x cores holds grid_x // num_virtual_cols virtual rows, and it splits Ht = nhw / 32 evenly
-    over all (grid_x // num_virtual_cols) * grid_y virtual rows (``validate_dram_grid`` in
-    groupnorm.cpp). A fixed grid is therefore not valid for every input: with 8 virtual columns an
-    8x8 grid has 8 virtual rows, which does not divide Ht = 507.
-
-    Unlike the op's own ``find_expected_dram_grid``, only grid widths that keep ``num_virtual_cols``
-    are considered, because the weight, bias and mask are laid out for it. Grids with no idle
-    columns (grid_x a multiple of ``num_virtual_cols``) rank first, then grids with more virtual
-    rows (more cores working), then wider grids.
-    """
-    ht = nhw // ttnn.TILE_SIZE
-    best = None
-    best_rank = None
-    for gx in range(1, max_grid.x + 1):
-        width = ttnn.CoreGrid(x=gx, y=1)
-        nvc = ttnn.operations.normalization.dram_group_norm_virtual_columns(width, num_channels, num_groups)
-        if nvc != num_virtual_cols:
-            continue
-        virtual_rows_per_grid_row = gx // num_virtual_cols
-        if virtual_rows_per_grid_row == 0:
-            continue
-        for gy in range(1, max_grid.y + 1):
-            num_virtual_rows = virtual_rows_per_grid_row * gy
-            if num_virtual_rows > ht or ht % num_virtual_rows != 0:
-                continue
-            # Every batch must contribute the same number of rows to each multicast group.
-            if num_virtual_rows >= num_batches and num_virtual_rows % num_batches != 0:
-                continue
-            no_idle_columns = gx % num_virtual_cols == 0
-            rank = (no_idle_columns, num_virtual_rows, gx)
-            if best_rank is None or rank > best_rank:
-                best, best_rank = ttnn.CoreGrid(x=gx, y=gy), rank
-    return best
-
-
-def bounded_group_norm_out_blocks(norm: GroupNorm, batch: int, spatial: int, channels: int, max_block_rows: int) -> int:
-    """num_out_blocks for ``norm`` on a [batch, spatial, channels] input: -1 (the op's auto choice) unless that leaves
-    more than ``max_block_rows`` tile rows per block, else the smallest divisor of the per-core block height that
-    does not."""
-    grid = norm._op_core_grid(batch, spatial)
-    virtual_rows = (grid.x // norm.num_virtual_cols) * grid.y
-    block_h = batch * math.ceil(spatial / ttnn.TILE_SIZE) // virtual_rows
-    target = max(
-        1, spatial * channels // (256 * 256 * (grid.x // norm.num_virtual_cols) * norm.num_virtual_cols * grid.y)
-    )
-    auto = 1
-    while auto < target and auto < 256:
-        auto <<= 1
-    if block_h <= max_block_rows * auto:
-        return -1
-    low = max(auto, ttnn.core.divup(block_h, max_block_rows))
-    return next(d for d in range(low, block_h + 1) if block_h % d == 0)
-
-
 """
 Groupnorm that supports data parallel computation.
 The number of channels and groups will be updated to match the distribution of the data across the mesh.
@@ -559,10 +493,6 @@ Set mesh_axis to None to disable data parallelism.
 
 
 class GroupNorm(Module):
-    default_num_out_blocks = {
-        # (Batch, Height, Width, Channels): num_out_blocks
-    }  # overrides the num_out_blocks computed from the input shape.
-
     def __init__(
         self,
         num_channels: int,
@@ -571,9 +501,7 @@ class GroupNorm(Module):
         eps: float = 1e-5,
         mesh_device: ttnn.MeshDevice,
         mesh_axis: int | None = None,
-        core_grid: ttnn.CoreGrid | None = None,
         activation_fn: str | None = None,
-        max_block_rows: int | None = None,
     ) -> None:
         """
         Args:
@@ -582,72 +510,35 @@ class GroupNorm(Module):
             eps: Epsilon value for numerical stability.
             mesh_device: The device to use.
             mesh_axis: The mesh axis to use for sharding.
-            core_grid: The largest core grid to use. Inputs whose height this grid does not
-                evenly divide run on the largest valid grid inside it.
-            num_out_blocks: The number of output blocks to use.
             activation_fn: Applied after the norm. ``ttnn.group_norm`` cannot fuse one, so it
                 always runs as a separate op here.
-            max_block_rows: When set, the automatic num_out_blocks is raised so that no output block
-                holds more tile rows than this (bounds the op's L1 circular buffers).
         """
         super().__init__()
 
         self.activation_fn = activation_fn
-        self.max_block_rows = max_block_rows
         self.eps = eps
         self.mesh_device = mesh_device
         self.mesh_axis = mesh_axis
         self.num_devices = tuple(mesh_device.shape)[mesh_axis] if mesh_axis is not None else 1
-        self.core_grid = core_grid or ttnn.CoreGrid(x=8, y=8)  # mesh_device.core_grid # Issue on 6U 8x9 grid
 
         assert num_channels % num_groups == 0, "num_channels must be divisible by num_groups"
         assert num_groups % self.num_devices == 0, "num_groups must be divisible by num_devices"
 
-        num_local_channels = num_channels // self.num_devices
-        num_padded_channels = math.ceil(num_local_channels / 32) * 32
-
-        assert num_padded_channels % num_local_channels == 0, "padded channels must be divisible by channels"
-
-        num_padded_groups = num_groups // self.num_devices * num_padded_channels // num_local_channels
-
-        # The op derives num_virtual_cols from the width of the grid it runs on, which is
-        # self.core_grid or a grid inside it, so the weight, bias and mask are laid out for that
-        # width; forward() only picks grids that keep this value. For any grid at least 8 wide this
-        # equals the value derived from the full device grid.
-        self.num_virtual_cols = ttnn.operations.normalization.dram_group_norm_virtual_columns(
-            self.core_grid, num_padded_channels, num_padded_groups
-        )
-        # (max grid x, max grid y, batch size, H*W) -> the grid the op runs on.
-        self._op_core_grids: dict[tuple[int, int, int, int], ttnn.CoreGrid] = {}
-
-        weight_shape = [
-            self.num_devices,
-            1,
-            math.ceil(num_padded_channels // self.num_virtual_cols / 32) * self.num_virtual_cols,
-            32,
-        ]
-        block_wt = ttnn.operations.normalization.find_max_tile_span(
-            num_padded_channels, num_padded_channels // num_padded_groups, 32
-        )
-        mask_shape = [1, num_padded_groups, 32, 32 * block_wt]
+        self.num_local_channels = num_channels // self.num_devices
+        self.num_local_groups = num_groups // self.num_devices
 
         self.weight = Parameter(
-            total_shape=weight_shape,
+            total_shape=[1, 1, 1, num_channels],
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_axes=[mesh_axis, None, None, None],
+            mesh_axes=[None, None, None, mesh_axis],
             device=self.mesh_device,
         )
         self.bias = Parameter(
-            total_shape=weight_shape,
+            total_shape=[1, 1, 1, num_channels],
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_axes=[mesh_axis, None, None, None],
+            mesh_axes=[None, None, None, mesh_axis],
             device=self.mesh_device,
         )
-        self.mask = Parameter(total_shape=mask_shape, device=self.mesh_device)
-
-        self.num_local_channels = num_local_channels
-        self.num_padded_channels = num_padded_channels
-        self.num_padded_groups = num_padded_groups
 
     @classmethod
     def from_torch(
@@ -656,7 +547,6 @@ class GroupNorm(Module):
         *,
         mesh_device: ttnn.MeshDevice,
         mesh_axis: int | None = None,
-        core_grid: ttnn.CoreGrid | None = None,
     ) -> GroupNorm:
         module = cls(
             num_channels=torch_ref.num_channels,
@@ -664,7 +554,6 @@ class GroupNorm(Module):
             eps=torch_ref.eps,
             mesh_device=mesh_device,
             mesh_axis=mesh_axis,
-            core_grid=core_grid,
         )
 
         module.load_torch_state_dict(torch_ref.state_dict())
@@ -672,69 +561,19 @@ class GroupNorm(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
-            state["weight"] = self._prepare_param(state["weight"])
+            state["weight"] = state["weight"].reshape(1, 1, 1, -1)
         if "bias" in state:
-            state["bias"] = self._prepare_param(state["bias"])
+            state["bias"] = state["bias"].reshape(1, 1, 1, -1)
 
-        input_mask = ttnn.create_group_norm_input_mask(
-            self.num_padded_channels, self.num_padded_groups, self.num_virtual_cols
-        )
-        state["mask"] = ttnn.to_torch(input_mask)
-
-    def _prepare_param(self, param: torch.Tensor) -> torch.Tensor:
-        expected_shape = (self.num_local_channels * self.num_devices,)
-        assert param.shape == expected_shape, f"expected shape {expected_shape}, got {param.shape}"
-
-        padding = self.num_padded_channels - self.num_local_channels
-        params = [torch.nn.functional.pad(t, (0, padding)) for t in param.chunk(self.num_devices)]
-
-        torch_sharded_lst = [
-            ttnn.create_group_norm_weight_bias_rm(t, self.num_padded_channels, self.num_virtual_cols) for t in params
-        ]
-        return torch.cat(torch_sharded_lst, dim=0)
-
-    def _op_core_grid(self, batch_size: int, spatial_size: int) -> ttnn.CoreGrid:
-        """The grid the op runs on: the largest valid grid within self.core_grid for this input.
-
-        self.core_grid is an upper bound that callers may narrow between calls, so it is part of
-        the cache key.
-        """
-        key = (self.core_grid.x, self.core_grid.y, batch_size, spatial_size)
-        op_core_grid = self._op_core_grids.get(key)
-        if op_core_grid is None:
-            op_core_grid = dram_group_norm_core_grid(
-                self.core_grid,
-                num_channels=self.num_padded_channels,
-                num_groups=self.num_padded_groups,
-                num_virtual_cols=self.num_virtual_cols,
-                nhw=batch_size * math.ceil(spatial_size / ttnn.TILE_SIZE) * ttnn.TILE_SIZE,
-                num_batches=batch_size,
-            )
-            if op_core_grid is None:
-                raise ValueError(
-                    f"GroupNorm: no core grid within {self.core_grid} with num_virtual_cols={self.num_virtual_cols} "
-                    f"fits batch={batch_size}, H*W={spatial_size}, channels={self.num_padded_channels}"
-                )
-            self._op_core_grids[key] = op_core_grid
-        return op_core_grid
-
-    def forward(self, x: ttnn.Tensor, num_out_blocks=-1, compute_kernel_config=None) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, compute_kernel_config=None) -> ttnn.Tensor:
         batch_size, height, width, channels = x.shape
-        if num_out_blocks == -1 and self.max_block_rows is not None:
-            num_out_blocks = bounded_group_norm_out_blocks(
-                self, batch_size, height * width, channels, self.max_block_rows
-            )
         x = x.reshape([batch_size, 1, width * height, channels])
         kwargs = dict(
             weight=self.weight.data,
             bias=self.bias.data,
-            input_mask=self.mask.data,
-            num_groups=self.num_padded_groups,
+            num_groups=self.num_local_groups,
             epsilon=self.eps,
-            core_grid=self._op_core_grid(batch_size, height * width),
             inplace=False,
-            num_out_blocks=num_out_blocks,
-            output_layout=ttnn.TILE_LAYOUT,
         )
         if compute_kernel_config is not None:
             kwargs["compute_kernel_config"] = compute_kernel_config
@@ -749,11 +588,11 @@ class DistributedGroupNorm(Module):
 
     ``cluster_axis=None``: local ``GroupNorm`` (including channel ``mesh_axis`` TP).
     ``cluster_axis=int``: fused ``dit_fused_distributed_groupnorm``
-    (PRE → fabric AG on that axis → POST). γ/β and the input mask use the same
-    DRAM-packed row-major GroupNorm layout as ``ttnn.group_norm``, with
-    ``num_virtual_cols == 1``. Optional ``mesh_axis`` still shards channels
-    (whole groups per device); orthogonal to ``cluster_axis``. Per-device
-    channel count must be divisible by 32.
+    (PRE → fabric AG on that axis → POST). γ/β and the input mask use the
+    DRAM-packed row-major layout of ``ttnn.create_group_norm_weight_bias_rm`` and
+    ``ttnn.create_group_norm_input_mask``, with ``num_virtual_cols == 1``. Optional
+    ``mesh_axis`` still shards channels (whole groups per device); orthogonal to
+    ``cluster_axis``. Per-device channel count must be divisible by 32.
 
     ``activation_fn`` (e.g. ``"silu"``) is applied after the norm. On the distributed path it
     is folded into the op's output stage, removing the separate activation op's full-tensor
@@ -771,7 +610,6 @@ class DistributedGroupNorm(Module):
         cluster_axis: int | None = None,
         mesh_axis: int | None = None,
         ccl_manager=None,
-        core_grid: ttnn.CoreGrid | None = None,
         activation_fn: str | None = None,
     ) -> None:
         super().__init__()
@@ -794,7 +632,6 @@ class DistributedGroupNorm(Module):
         self.cluster_axis = cluster_axis
         self.mesh_axis = mesh_axis
         self.ccl_manager = ccl_manager
-        self.core_grid = core_grid or ttnn.CoreGrid(x=8, y=8)
 
         self.channel_devices = tuple(mesh_device.shape)[mesh_axis] if mesh_axis is not None else 1
         self.cluster_size = tuple(mesh_device.shape)[cluster_axis] if cluster_axis is not None else 1
@@ -810,27 +647,20 @@ class DistributedGroupNorm(Module):
             assert (
                 self.num_local_channels % 32 == 0
             ), f"fused path requires per-device C % 32 == 0, got {self.num_local_channels}"
-            assert core_grid is None, (
-                "core_grid is not supported on the fused path (cluster_axis is not None): "
-                "dit_fused_distributed_groupnorm always uses the full compute grid"
-            )
 
         if cluster_axis is None:
-            # Existing GroupNorm path (packed γ/β/mask, channel TP).
             self.inner = GroupNorm(
                 num_channels=num_channels,
                 num_groups=num_groups,
                 eps=eps,
                 mesh_device=mesh_device,
                 mesh_axis=mesh_axis,
-                core_grid=self.core_grid,
             )
             self.weight = None
             self.bias = None
         else:
-            # Fused path: reuses the welford GroupNorm kernels, so γ/β/mask are prepped exactly
-            # like ttnn.group_norm (DRAM-packed RM γ/β + input_mask), but with a single worker
-            # core per device (num_virtual_cols == 1).
+            # Fused path: reuses the welford GroupNorm kernels, so γ/β/mask are DRAM-packed
+            # RM γ/β + input_mask, with a single worker core per device (num_virtual_cols == 1).
             self.inner = None
             num_padded_channels = math.ceil(self.num_local_channels / 32) * 32
             assert num_padded_channels % self.num_local_channels == 0, "padded channels must divide channels"
@@ -873,7 +703,6 @@ class DistributedGroupNorm(Module):
         cluster_axis: int | None = None,
         mesh_axis: int | None = None,
         ccl_manager=None,
-        core_grid: ttnn.CoreGrid | None = None,
         activation_fn: str | None = None,
     ) -> DistributedGroupNorm:
         module = cls(
@@ -884,7 +713,6 @@ class DistributedGroupNorm(Module):
             cluster_axis=cluster_axis,
             mesh_axis=mesh_axis,
             ccl_manager=ccl_manager,
-            core_grid=core_grid,
             activation_fn=activation_fn,
         )
         module.load_torch_state_dict(torch_ref.state_dict())
@@ -915,15 +743,10 @@ class DistributedGroupNorm(Module):
         ]
         return torch.cat(torch_sharded_lst, dim=0)
 
-    def forward(self, x: ttnn.Tensor, num_out_blocks=-1, compute_kernel_config=None) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, compute_kernel_config=None) -> ttnn.Tensor:
         if self.inner is not None:
-            out = self.inner.forward(x, num_out_blocks=num_out_blocks, compute_kernel_config=compute_kernel_config)
+            out = self.inner.forward(x, compute_kernel_config=compute_kernel_config)
             return _apply_activation_fn(out, self.activation_fn)
-
-        assert num_out_blocks == -1, (
-            "num_out_blocks is not supported on the fused path (cluster_axis is not None): "
-            "dit_fused_distributed_groupnorm derives its own block split"
-        )
 
         batch_size, height, width, channels = x.shape
         assert (
@@ -946,8 +769,6 @@ class DistributedGroupNorm(Module):
                 ),
             )
 
-        # Mirror GroupNorm.forward kwargs; cluster_axis / mesh / semaphore / topology
-        # are the only distributed additions.
         out = ttnn.experimental.dit_fused_distributed_groupnorm(
             x4,
             num_groups=self.num_padded_groups,
@@ -972,11 +793,9 @@ class GroupNorm3D(Module):
     """``torch.nn.GroupNorm(num_groups, num_channels)`` on a 5D BTHWC tensor, dims=3
     semantics (statistics pool over ``channels-in-group x T x H x W`` per batch).
 
-    Routes through the DRAM-interleaved ``ttnn.group_norm``. The grid is pinned at
-    construction from ``input_nhw``/``num_batches`` via
-    ``determine_expected_group_norm_dram_grid_size`` (uniform multicast groups; avoids
-    the mcast deadlock at small spatial sizes), so gamma/beta are static
-    ``Parameter``s and round-trip through ``Module.save``/``load``.
+    Routes through ``ttnn.group_norm`` with gamma/beta as static per-channel ``Parameter``s,
+    which round-trip through ``Module.save``/``load``. ``input_nhw``/``num_batches`` fix the
+    input shape ``forward`` accepts.
     """
 
     def __init__(
@@ -989,7 +808,6 @@ class GroupNorm3D(Module):
         eps: float = 1e-5,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        use_welford: bool = True,
     ) -> None:
         super().__init__()
         assert num_channels % 32 == 0, "num_channels must be divisible by tile size"
@@ -1000,23 +818,10 @@ class GroupNorm3D(Module):
         self.eps = eps
         self.mesh_device = mesh_device
         self.dtype = dtype
-        # Welford avoids the (E[x^2]-E[x]^2) precision loss when groups have nonzero mean.
-        self.use_welford = use_welford
         self.input_nhw = input_nhw
         self.num_batches = num_batches
 
-        self.core_grid = ttnn.determine_expected_group_norm_dram_grid_size(
-            device=mesh_device,
-            num_channels=num_channels,
-            num_groups=num_groups,
-            input_nhw=input_nhw,
-            num_batches=num_batches,
-        )
-        self.num_virtual_cols = ttnn.operations.normalization.dram_group_norm_virtual_columns(
-            self.core_grid, num_channels, num_groups
-        )
-
-        weight_shape = [1, 1, math.ceil(num_channels // self.num_virtual_cols / 32) * self.num_virtual_cols, 32]
+        weight_shape = [1, 1, 1, num_channels]
 
         self.weight = Parameter(total_shape=weight_shape, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=dtype, device=mesh_device)
         self.bias = Parameter(total_shape=weight_shape, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=dtype, device=mesh_device)
@@ -1045,13 +850,9 @@ class GroupNorm3D(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
-            state["weight"] = ttnn.create_group_norm_weight_bias_rm(
-                state["weight"], self.num_channels, self.num_virtual_cols
-            )
+            state["weight"] = state["weight"].reshape(1, 1, 1, -1)
         if "bias" in state:
-            state["bias"] = ttnn.create_group_norm_weight_bias_rm(
-                state["bias"], self.num_channels, self.num_virtual_cols
-            )
+            state["bias"] = state["bias"].reshape(1, 1, 1, -1)
 
     def forward(self, x_BTHWC: ttnn.Tensor) -> ttnn.Tensor:
         B, T, H, W, C = x_BTHWC.shape
@@ -1069,17 +870,11 @@ class GroupNorm3D(Module):
         out = ttnn.group_norm(
             x,
             num_groups=self.num_groups,
-            # -1 = built-in chunk heuristic. Default 1 (with pinned core_grid) overflows L1
-            # at large gathered spatial.
-            num_out_blocks=-1,
             weight=self.weight.data,
             bias=self.bias.data,
             epsilon=self.eps,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            output_layout=ttnn.TILE_LAYOUT,
-            core_grid=self.core_grid,
             inplace=False,
-            use_welford=self.use_welford,
         )
 
         out = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)

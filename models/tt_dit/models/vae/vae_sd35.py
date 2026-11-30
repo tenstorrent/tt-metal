@@ -38,7 +38,6 @@ class ResnetBlock(Module):
         num_groups: int,
         eps: float,
         mesh_device: ttnn.MeshDevice,
-        norm_core_grid: ttnn.CoreGrid | None = None,
         parallel_config: VAEParallelConfig,
         ccl_manager: CCLManager,
     ) -> None:
@@ -50,7 +49,6 @@ class ResnetBlock(Module):
             eps=eps,
             mesh_device=mesh_device,
             mesh_axis=parallel_config.tensor_parallel.mesh_axis,
-            core_grid=norm_core_grid,
         )
         self.norm2 = GroupNorm(
             num_groups=num_groups,
@@ -58,7 +56,6 @@ class ResnetBlock(Module):
             eps=eps,
             mesh_device=mesh_device,
             mesh_axis=parallel_config.tensor_parallel.mesh_axis,
-            core_grid=norm_core_grid,
         )
         self.conv1 = Conv2d(
             in_channels,
@@ -101,7 +98,6 @@ class ResnetBlock(Module):
         cls,
         torch_ref,
         mesh_device=None,
-        norm_core_grid=None,
         parallel_config=None,
         ccl_manager=None,
     ):
@@ -111,7 +107,6 @@ class ResnetBlock(Module):
             num_groups=torch_ref.num_groups,
             eps=torch_ref.eps,
             mesh_device=mesh_device,
-            norm_core_grid=norm_core_grid,
             parallel_config=parallel_config,
             ccl_manager=ccl_manager,
         )
@@ -183,7 +178,6 @@ class UpDecoderBlock2D(Module):
         resnet_groups: int,
         add_upsample: bool,
         mesh_device: ttnn.MeshDevice,
-        norm_core_grid: ttnn.CoreGrid | None = None,
         parallel_config: VAEParallelConfig,
         ccl_manager: CCLManager,
     ) -> None:
@@ -196,8 +190,7 @@ class UpDecoderBlock2D(Module):
                 num_groups=resnet_groups,
                 eps=1e-6,
                 mesh_device=mesh_device,
-                norm_core_grid=norm_core_grid,
-                parallel_config=parallel_config,
+                    parallel_config=parallel_config,
                 ccl_manager=ccl_manager,
             )
             for i, _ in enumerate(range(num_layers))
@@ -207,7 +200,7 @@ class UpDecoderBlock2D(Module):
         )
 
     @classmethod
-    def from_torch(cls, torch_ref, mesh_device=None, norm_core_grid=None, parallel_config=None, ccl_manager=None):
+    def from_torch(cls, torch_ref, mesh_device=None, parallel_config=None, ccl_manager=None):
         layer = cls(
             in_channels=torch_ref.in_channels,
             out_channels=torch_ref.out_channels,
@@ -215,7 +208,6 @@ class UpDecoderBlock2D(Module):
             resnet_groups=torch_ref.resnet_groups,
             add_upsample=len(torch_ref.upsamplers) > 0,
             mesh_device=mesh_device,
-            norm_core_grid=norm_core_grid,
             parallel_config=parallel_config,
             ccl_manager=ccl_manager,
         )

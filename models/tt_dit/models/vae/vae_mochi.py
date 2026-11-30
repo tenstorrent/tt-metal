@@ -10,11 +10,11 @@ import torch
 from diffusers.models import AutoencoderKLMochi
 
 import ttnn
-from models.common.utility_functions import is_blackhole, is_wormhole_b0
+from models.common.utility_functions import is_wormhole_b0
 
 from ...layers.conv3d import ContextParallelConv3d
 from ...layers.module import Module, ModuleList, Parameter
-from ...layers.normalization import GroupNorm, dram_group_norm_core_grid
+from ...layers.normalization import GroupNorm
 from ...parallel.config import MochiVAEParallelConfig, vae_neighbor_pad, vae_slice_reshard
 from ...parallel.manager import CCLManager
 from ...utils.substate import rename_substate
@@ -145,89 +145,21 @@ class ResBlock(Module):
     ) -> None:
         super().__init__()
 
-        self.core_grid_y_map = {
-            # large latent
-            768: {
-                8: 4,  # 28 padded up to 32, divided by 8
-                4: 7,  # 28/4
-                2: 8,
-                1: 8,
-            },
-            512: {
-                8: 5,
-                4: 7,
-                2: 8,
-                1: 8,
-            },
-            256: {
-                8: 7,
-                4: 8,
-                2: 8,
-                1: 8,
-            },
-        }
-        self.num_out_blocks_map = {
-            # Tuned entries for known H*W gathered spatial sizes.
-            768: {
-                40 * 50: 2,
-                60 * 106: 8,
-            },
-            512: {
-                80 * 100: 4,
-                120 * 212: 10,
-            },
-            256: {
-                160 * 200: 15,
-                240 * 424: 40,
-            },
-            128: {
-                320 * 400: 50,
-                480 * 848: 140,
-            },
-        }
-        # Max spatial elements per GroupNorm block, derived from tuned entries above.
-        # Used as fallback for HW sizes not in the map (e.g. from padding differences
-        # between Galaxy/T3K configs).
-        self._max_hw_per_block = {768: 1000, 512: 2000, 256: 2133, 128: 2560}
         self.parallel_config = parallel_config
         self.ccl_manager = ccl_manager
         self.mesh_device = mesh_device
-
-        grid_size_x = mesh_device.core_grid.x
-        grid_size_y = (
-            self.core_grid_y_map[in_channels][self.parallel_config.time_parallel.factor]
-            if in_channels in (768, 512, 256)
-            else mesh_device.core_grid.y
-        )
-        max_grid_y = 7 if is_blackhole() else mesh_device.core_grid.y
-        grid_size_y = min(grid_size_y, max_grid_y)
-        self.grid_size = ttnn.CoreGrid(y=grid_size_y, x=grid_size_x)
-
-        # When spatial parallelism is used, GroupNorm runs on the full gathered
-        # tensor (all frames replicated).
-        h_factor = parallel_config.h_parallel.factor
-        w_factor = parallel_config.w_parallel.factor
-        if h_factor > 1 or w_factor > 1:
-            equiv_time_factor = h_factor * w_factor
-            target_y = self.core_grid_y_map.get(in_channels, {}).get(equiv_time_factor, grid_size_y)
-            target_y = min(target_y, max_grid_y)
-            self.spatial_norm_grid = ttnn.CoreGrid(y=target_y, x=grid_size_x)
-        else:
-            self.spatial_norm_grid = self.grid_size
 
         self.norm1 = GroupNorm(
             in_channels,
             num_groups=32,
             mesh_device=mesh_device,
             mesh_axis=None,
-            core_grid=self.grid_size,
         )
         self.norm2 = GroupNorm(
             out_channels,
             num_groups=32,
             mesh_device=mesh_device,
             mesh_axis=None,
-            core_grid=self.grid_size,
         )
         self.conv1 = ContextParallelConv3d(
             in_channels,
@@ -371,57 +303,12 @@ class ResBlock(Module):
         x_NTHWC = ttnn.unsqueeze(x_NTHWC, 0)
         return x_NTHWC
 
-    @staticmethod
-    def _min_valid_norm_batch(norm, HW):
-        """The smallest batch_size >= 1 for which GroupNorm has a valid grid within norm.core_grid."""
-        hw_tiles = (HW + 31) // 32
-        for bs in range(1, hw_tiles + 1):
-            grid = dram_group_norm_core_grid(
-                norm.core_grid,
-                num_channels=norm.num_padded_channels,
-                num_groups=norm.num_padded_groups,
-                num_virtual_cols=norm.num_virtual_cols,
-                nhw=bs * hw_tiles * ttnn.TILE_SIZE,
-                num_batches=bs,
-            )
-            if grid is not None:
-                return bs
-        return 1
-
-    @staticmethod
-    def _safe_num_out_blocks(Ht, num_out_blocks):
-        """Ensure num_out_blocks divides Ht evenly.
-
-        The GroupNorm kernel requires Ht % num_out_blocks == 0.  When
-        batch_size varies (e.g. from T-chunking), a tuned num_out_blocks
-        value may no longer divide Ht.  Search upward first (more blocks
-        = smaller CBs per iteration = less L1 pressure), then downward.
-        """
-        if num_out_blocks <= 0:
-            return 1
-        if Ht % num_out_blocks == 0:
-            return num_out_blocks
-        # Prefer more blocks to reduce per-iteration CB size and avoid
-        # L1 overflow.  Ht values with large prime factors (e.g.
-        # 4*199=796) have no divisors between 4 and 199; searching
-        # downward would pick 4 which overflows L1.
-        for candidate in range(num_out_blocks + 1, Ht + 1):
-            if Ht % candidate == 0:
-                return candidate
-        for candidate in range(num_out_blocks - 1, 0, -1):
-            if Ht % candidate == 0:
-                return candidate
-        return 1
-
-    def _run_norm(self, norm, x_tiled, batch_size, HW, num_out_blocks, compute_kernel_config=None):
-        """Run GroupNorm; it picks a valid grid within norm.core_grid for the input itself."""
-        Ht = batch_size * ((HW + 31) // 32)
-        num_out_blocks = self._safe_num_out_blocks(Ht, num_out_blocks)
+    def _run_norm(self, norm, x_tiled, compute_kernel_config=None):
         # GroupNorm kernel requires bf16 input; cast and restore if needed.
         input_dtype = x_tiled.dtype
         if input_dtype != ttnn.bfloat16:
             x_tiled = ttnn.typecast(x_tiled, ttnn.bfloat16)
-        x_tiled = norm(x_tiled, num_out_blocks, compute_kernel_config=compute_kernel_config)
+        x_tiled = norm(x_tiled, compute_kernel_config=compute_kernel_config)
         if input_dtype != ttnn.bfloat16:
             x_tiled = ttnn.typecast(x_tiled, input_dtype)
         return x_tiled
@@ -473,32 +360,14 @@ class ResBlock(Module):
         )
         ttnn.deallocate(x_rm)
 
-        # Use padded HW from the tilized tensor shape for num_out_blocks lookup,
-        # matching the non-spatial path which uses x_tiled.shape[2].  For C=768
-        # logical HW=2000 pads to 2016; the map has an entry for 2000 (→2) but
-        # the non-spatial fallback for 2016 gives 3.
-        HW = x_tiled.shape[2]
-        num_out_blocks = self.num_out_blocks_map.get(C, {}).get(
-            HW, (HW + self._max_hw_per_block.get(C, 1000) - 1) // self._max_hw_per_block.get(C, 1000)
-        )
-        # Override GroupNorm grid to match the non-spatial (time-parallel) path.
-        saved_grid = norm.core_grid
-        norm.core_grid = self.spatial_norm_grid
-
         x_tiled = self._run_norm(
             norm,
             x_tiled,
-            batch_size,
-            HW,
-            num_out_blocks,
             compute_kernel_config=self.norm_compute_config,
         )
         if output_dtype is not None and x_tiled.dtype != output_dtype:
             x_tiled = ttnn.typecast(x_tiled, output_dtype)
         x_tiled = ttnn.silu(x_tiled, output_tensor=x_tiled)
-
-        # Restore original grid
-        norm.core_grid = saved_grid
 
         x_rm = ttnn.to_layout(x_tiled, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(x_tiled)
@@ -546,25 +415,13 @@ class ResBlock(Module):
         # _all_gather_hw casts to bf16 before gathering, so 2 bytes per element.
         max_frames = max(1, (1024 * 1024 * 1024) // (H_full * W_full * C * 2))
 
-        # GroupNorm requires a minimum batch_size for certain HW values
-        # (e.g. HW=2000 → 63 tile rows has no valid grid for batch_size=1).
-        needs_h_unpad = logical_h > 0 and H_full > logical_h
-        needs_w_unpad = logical_w > 0 and W_full > logical_w
-        norm_h = logical_h if needs_h_unpad else H_full
-        norm_w = logical_w if needs_w_unpad else W_full
-        min_norm_batch = self._min_valid_norm_batch(norm, norm_h * norm_w)
-
-        # Find the largest divisor of NT in [min_norm_batch, max_frames].
-        # This guarantees all chunks are equal size and satisfy GroupNorm constraints.
+        # Find the largest divisor of NT in [1, max_frames] so all chunks are equal size.
         chunk_nt = NT  # default: no chunking
         if NT > max_frames:
-            for d in range(min(max_frames, NT), max(min_norm_batch, 1) - 1, -1):
+            for d in range(min(max_frames, NT), 0, -1):
                 if NT % d == 0:
                     chunk_nt = d
                     break
-            else:
-                # No exact divisor found; use max_frames (accept unequal last chunk).
-                chunk_nt = max(max_frames, min_norm_batch)
         num_chunks = (NT + chunk_nt - 1) // chunk_nt
 
         if num_chunks == 1:
@@ -691,16 +548,9 @@ class ResBlock(Module):
             H_full = H
             W_full = W
             gathered_shapes = (N, T, H_full, W_full, C)
-            HW = x_tiled_NTHWC.shape[2]
-            num_out_blocks = self.num_out_blocks_map.get(C, {}).get(
-                HW, (HW + self._max_hw_per_block.get(C, 1000) - 1) // self._max_hw_per_block.get(C, 1000)
-            )
             x_norm_tiled_NTHWC = self._run_norm(
                 self.norm1,
                 x_tiled_NTHWC,
-                N * T,
-                HW,
-                num_out_blocks,
                 compute_kernel_config=self.norm_compute_config,
             )
             x_norm_tiled_NTHWC = ttnn.silu(x_norm_tiled_NTHWC, output_tensor=x_norm_tiled_NTHWC)
@@ -718,16 +568,9 @@ class ResBlock(Module):
         else:
             x_conv1_tiled_NTHWC = self.reshape_tilize(x_conv1_NTHWC, shapes)
             ttnn.deallocate(x_conv1_NTHWC)
-            HW = x_conv1_tiled_NTHWC.shape[2]
-            num_out_blocks = self.num_out_blocks_map.get(C, {}).get(
-                HW, (HW + self._max_hw_per_block.get(C, 1000) - 1) // self._max_hw_per_block.get(C, 1000)
-            )
             x_tiled_NTHWC = self._run_norm(
                 self.norm2,
                 x_conv1_tiled_NTHWC,
-                N * T,
-                HW,
-                num_out_blocks,
                 compute_kernel_config=self.norm_compute_config,
             )
             ttnn.deallocate(x_conv1_tiled_NTHWC)
