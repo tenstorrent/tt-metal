@@ -227,14 +227,49 @@ class PageAssembler:
         return self._take(n) if n > 0 else None
 
 
-def bf16_to_fp8_bytes(bf16_u8):
-    """bf16 rows (raw bytes, little endian) -> fp8_e4m3fn bytes (round to nearest even, torch's conversion). REFERENCE ON THE HOST: the device typecast must be
-    byte-checked against D's write kernel (S2) before this is trusted."""
-    import torch
+def bf16_to_e4m3_np(bits):
+    """COPY of D's own conversion (pfdec, branch ssinghal/dsv4p1-zc-writer tt/two_node_zc_writer.py:bf16_to_e4m3_np = paged_kernels/row_scatter.cpp bf16_to_e4m3; matches D's
+    device kernel on all 65,536 bf16 patterns [M pfdec .46]): uint16 bf16 bit patterns (any shape) -> uint8 e4m3fn bytes: RNE, saturating at 448 (0x7E), inf -> +-0x7E,
+    NaN -> +-0x7F, bf16 subnormals (exponent 0) -> +-0, e4m3 subnormals by shift with RNE. (torch's float8_e4m3fn cast differs: out-of-range -> NaN, not saturation.)"""
+    b = np.asarray(bits, dtype=np.uint32)
+    sign = (b >> 8) & 0x80
+    e = (b >> 7) & 0xFF
+    m = b & 0x7F
+    ef = e.astype(np.int32) - 127 + 7
+    mant = m >> 4
+    rem = m & 0xF
+    v = (ef.astype(np.int64) << 3) | mant
+    up = (rem > 8) | ((rem == 8) & ((mant & 1) == 1))
+    v = v + up
+    v = np.minimum(v, 0x7E)
+    norm = sign | v.astype(np.uint32)
+    sh = 125 - e.astype(np.int32)
+    M = (128 | m).astype(np.int64)
+    shc = np.clip(sh, 1, 31)
+    vs = M >> shc
+    rems = M & ((1 << shc) - 1)
+    half = 1 << (shc - 1)
+    vs = vs + ((rems > half) | ((rems == half) & ((vs & 1) == 1)))
+    sub = np.where(sh > 9, sign, sign | vs.astype(np.uint32))
+    out = np.where(ef >= 1, norm, sub)
+    out = np.where(e == 0, sign, out)
+    out = np.where(e == 0xFF, sign | np.where(m != 0, 0x7F, 0x7E), out)
+    return out.astype(np.uint8)
 
-    a = np.frombuffer(bytes(bf16_u8), dtype=np.int16) if not isinstance(bf16_u8, np.ndarray) else np.asarray(bf16_u8).view(np.int16).reshape(-1)
-    t = torch.from_numpy(a.copy()).view(torch.bfloat16)
-    return t.to(torch.float8_e4m3fn).view(torch.uint8).numpy()
+
+_E4M3_LUT = None
+
+
+def bf16_to_fp8_bytes(bf16_u8):
+    """bf16 rows (raw bytes / uint8 / int16 array, little endian) -> e4m3 bytes with D's conversion (a 65,536-entry table built from bf16_to_e4m3_np)."""
+    global _E4M3_LUT
+    if _E4M3_LUT is None:
+        _E4M3_LUT = bf16_to_e4m3_np(np.arange(65536, dtype=np.uint32))
+    if isinstance(bf16_u8, (bytes, bytearray, memoryview)):
+        a = np.frombuffer(bytes(bf16_u8), dtype=np.uint16)
+    else:
+        a = np.ascontiguousarray(np.asarray(bf16_u8)).view(np.uint16).reshape(-1)
+    return _E4M3_LUT[a]
 
 
 class ZcExporter:

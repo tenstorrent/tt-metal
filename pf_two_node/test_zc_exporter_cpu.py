@@ -24,7 +24,8 @@ spec.loader.exec_module(DZ)
 def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=128):
     g = torch.Generator().manual_seed(seed)
     c32 = -(-n // 32) * 32
-    lat = {L: (torch.randn(c32 // r, 512, generator=g) * 2).to(torch.bfloat16) for L, r in Z.ZcExporter.RATIO.items()}  # P's slab rows up to ceil32(n) (rows past n are junk)
+    lat = {L: (torch.randn(c32 // r, 512, generator=g) * 2).to(torch.bfloat16) for L, r in Z.ZcExporter.RATIO.items()}
+    lat[2][:3] = torch.tensor([1000.0, -1000.0, float("inf")]).to(torch.bfloat16).reshape(3, 1)  # out-of-range rows: D saturates (torch's cast would give NaN)  # P's slab rows up to ceil32(n) (rows past n are junk)
     keys = {L: TS.pack_row192(torch.randn(c32 // r, 128, generator=g) * 3) for L, r in Z.ZcExporter.RATIO.items()}
     rings = {L: (torch.randn(128, 512, generator=g)).to(torch.bfloat16) for L in range(40)}
     frames = []
@@ -48,7 +49,7 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=12
     assert A.missing() == [], A.missing()[:4]
     st = A.state()
     # D's own conversion of the same data
-    pages_ref = {L: lat[L][ship_from // r : n // r].to(torch.float8_e4m3fn).view(torch.uint8).numpy() for L, r in Z.ZcExporter.RATIO.items()}
+    pages_ref = {L: Z.bf16_to_e4m3_np(lat[L][ship_from // r : n // r].view(torch.int16).numpy().view(np.uint16)) for L, r in Z.ZcExporter.RATIO.items()}  # D's conversion (pfdec port)
     k0, blocks = Z.page_blocks(pages_ref, n, ship_from, page_tokens=page_tokens)
     assert st.k0 == k0 and np.array_equal(st.pages, blocks)
     for L, r in Z.ZcExporter.RATIO.items():
@@ -65,7 +66,7 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=12
     for L in range(40):
         assert np.array_equal(st.halo[L], TS.window_to_halo(rings[L], n).view(torch.int16).numpy().view(np.uint16)), L
         ids, data = TS.ring_writes(rings[L], n, n, ring_rows, 0, 0)
-        assert np.array_equal(st.ring[L][ids.numpy()], data.to(torch.float8_e4m3fn).view(torch.uint8).numpy()), L
+        assert np.array_equal(st.ring[L][ids.numpy()], Z.bf16_to_e4m3_np(data.view(torch.int16).numpy().view(np.uint16))), L
     return ex, st
 
 
