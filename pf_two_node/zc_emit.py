@@ -319,4 +319,59 @@ class ZcExporter:
             self.counts["ring"] += 1
 
     def end_payload(self, timing=None):
-        return {"request_id": self.rid, "cap": self.n, "zc": 1, "zc_counts": dict(self.counts), "total_frames": self.total_frames, "total_bytes": self.total_bytes, "timing": timing or {}}
+        return {"request_id": self.rid, "cap": self.n, "ship_from": self.sf, "zc": 1, "zc_counts": dict(self.counts), "total_frames": self.total_frames, "total_bytes": self.total_bytes, "timing": timing or {}}
+
+
+class ZcCheck:
+    """Reference completeness check of one P_ZC request (the fake D / RefReceiver; D's real one is pf2X's ZcAssembler): pages [ship_from/128, ceil(n/128)), key rows of the complete
+    groups per owner layer and column, HALO + RING of every window layer; duplicates rejected."""
+
+    OWNERS = {2: 2, 8: 2, 14: 2, 20: 1}
+
+    def __init__(self, n, ship_from=0, cols=8, ring_rows=128, layers=range(40)):
+        self.n, self.sf, self.cols, self.rr, self.layers = int(n), int(ship_from), int(cols), int(ring_rows), tuple(layers)
+        self.k0, self.k1 = self.sf // PAGE_TOKENS, -(-self.n // PAGE_TOKENS)
+        self.pages, self.keys, self.halo, self.ring = set(), {}, set(), set()
+        self.bytes = 0
+
+    def add(self, payload):
+        r = unrec(payload)
+        cfg, L, pos, n = r["cfg"], r["layer"], r["pos"], r["n"]
+        self.bytes += len(r["body"])
+        if cfg == CFG_PAGE:
+            for k in range(pos, pos + n):
+                if k in self.pages or not self.k0 <= k < self.k1:
+                    raise ValueError(f"page {k}")
+                self.pages.add(k)
+        elif cfg == CFG_KEYCOL:
+            d = self.keys.setdefault((L, r["rsv"]), set())
+            for q in range(pos, pos + n):
+                if q in d:
+                    raise ValueError(f"key row {L}/{r['rsv']}/{q}")
+                d.add(q)
+        elif cfg == CFG_HALO:
+            if pos != self.n or L in self.halo:
+                raise ValueError(f"halo {L} at {pos}")
+            self.halo.add(L)
+        elif cfg == CFG_RING:
+            if pos != self.n or n != self.rr or L in self.ring:
+                raise ValueError(f"ring {L} at {pos} rows {n}")
+            self.ring.add(L)
+        else:
+            raise ValueError(f"cfg {cfg}")
+
+    def missing(self):
+        out = []
+        if self.pages != set(range(self.k0, self.k1)):
+            out.append(f"pages {len(self.pages)} of {self.k1 - self.k0}")
+        for L, r in self.OWNERS.items():
+            for c in range(self.cols):
+                want = set(e // self.cols for e in range(self.sf // r, self.n // r) if e % self.cols == c)
+                if self.keys.get((L, c), set()) != want:
+                    out.append(f"keys L{L} c{c}")
+        for L in self.layers:
+            if L not in self.halo:
+                out.append(f"halo L{L}")
+            if L not in self.ring:
+                out.append(f"ring L{L}")
+        return out

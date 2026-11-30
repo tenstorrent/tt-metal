@@ -47,6 +47,7 @@ class PSender:
         self.s0.sendall(F.pack_json(F.T_HELLO, hello or {"proto": 1, "node": "P", "streams_wanted": ns}))
         t, _, p = F.read_frame(self.s0)
         ack = json.loads(bytes(p))
+        self.ack = ack  # (P_ZC: HELLO_ACK "zc" = D accepts zero-conversion records)
         assert t == F.T_HELLO_ACK and ack.get("accept"), ack
         self.credit = int(ack["credit_bytes"])
         self.session = ack["session"]
@@ -135,13 +136,14 @@ class RefReceiver:
     verifies each request's REQ_END digests once all counted frames arrived, answers REQ_DONE / REQ_NACK, returns credit per consumed REC frame, and
     DISCARDS the records after verification (keep=True keeps them in ``self.kept[rid]``). Per-request timestamps (time.time) in ``self.log``."""
 
-    def __init__(self, port=0, ns=4, credit=1 << 30, host="127.0.0.1", keep=False):
+    def __init__(self, port=0, ns=4, credit=1 << 30, host="127.0.0.1", keep=False, zc=None):
         self.ls = socket.socket()
         self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.ls.bind((host, port))
         self.ls.listen(64)
         self.port = self.ls.getsockname()[1]
         self.ns, self.credit0, self.keep = ns, credit, keep
+        self.zc = zc  # P_ZC test receiver: dict for HELLO_ACK "zc" (ring_rows, key_cols, ...) or None (v1 only)
         self.req = {}  # rid -> dict(rec, nframes, nacks, nbytes, t_first, t_last, end)
         self.kept = {}
         self.log = []
@@ -156,7 +158,10 @@ class RefReceiver:
                 s0, _ = self.ls.accept()
                 t, _, p = F.read_frame(s0)
                 assert t == F.T_HELLO
-                s0.sendall(F.pack_json(F.T_HELLO_ACK, {"proto": 1, "session": 77, "streams": self.ns, "credit_bytes": self.credit0, "accept": True}))
+                ack = {"proto": 1, "session": 77, "streams": self.ns, "credit_bytes": self.credit0, "accept": True}
+                if self.zc:
+                    ack["zc"] = dict(self.zc)
+                s0.sendall(F.pack_json(F.T_HELLO_ACK, ack))
                 self.s0 = s0
                 self.slk = threading.Lock()
                 ths = [threading.Thread(target=self._conn, args=(s0,), daemon=True)]
@@ -181,7 +186,15 @@ class RefReceiver:
                 now = time.time()
                 with self.lk:
                     st = self._state(rid)
-                    if t == F.T_REC:
+                    if t == F.T_REC and p[0] >= 5:  # P_ZC v2 record (cfg 5-8): kept raw, checked at REQ_END
+                        st.setdefault("zc", []).append(bytes(p))
+                        st["nframes"] += 1
+                        st["nbytes"] += len(p) - 24
+                        st["t_first"] = st["t_first"] or now
+                        st["t_last"] = now
+                        with self.slk:
+                            self.s0.sendall(F.pack_frame(F.T_CREDIT, len(p).to_bytes(8, "little")))
+                    elif t == F.T_REC:
                         r = F.unpack_rec(p)
                         d = st["rec"].setdefault((r["cfg"], r["layer"]), {})
                         rb = r["rec_bytes"]
@@ -205,6 +218,8 @@ class RefReceiver:
             pass
 
     def _verify(self, rid, st, now):
+        if st["end"].get("zc"):
+            return self._verify_zc(rid, st, now)
         end, bad = st["end"], []
         for key, want in end["digest"].items():
             cfg, layer = map(int, key.split(":"))
@@ -227,6 +242,36 @@ class RefReceiver:
             else:
                 self.s0.sendall(F.pack_json(F.T_REQ_NACK, {"reason": f"bad {bad} bytes {nb} vs {end['total_bytes']}"}, rid))
         print(f"RECV rid={rid} ok={ok} bytes={nb} frames={st['nframes']} first_rec={st['t_first']:.3f} last_rec={st['t_last']:.3f} verified={time.time():.3f}", flush=True)
+
+
+def _verify_zc(self, rid, st, now):
+    from .zc_emit import ZcCheck
+
+    end = st["end"]
+    zc = self.zc or {}
+    ck = ZcCheck(end["cap"], end.get("ship_from", 0), cols=zc.get("key_cols", 8), ring_rows=zc.get("ring_rows", 128))
+    err = None
+    try:
+        for p in st.get("zc", []):
+            ck.add(p)
+    except ValueError as e:
+        err = str(e)
+    miss = ck.missing()
+    ok = err is None and not miss and ck.bytes == end["total_bytes"]
+    st["done"] = True
+    self.log.append(dict(rid=rid, ok=ok, bytes=ck.bytes, frames=st["nframes"], t_first=st["t_first"], t_last=st["t_last"], t_verified=time.time(), bad=[err] + miss[:4] if not ok else []))
+    if self.keep:
+        self.kept[rid] = st.get("zc", [])
+    st["zc"] = []
+    with self.slk:
+        if ok:
+            self.s0.sendall(F.pack_json(F.T_REQ_DONE, {"ok": True}, rid))
+        else:
+            self.s0.sendall(F.pack_json(F.T_REQ_NACK, {"reason": f"zc: {err} missing {miss[:4]} bytes {ck.bytes} vs {end['total_bytes']}"}, rid))
+    print(f"RECV ZC rid={rid} ok={ok} bytes={ck.bytes} frames={st['nframes']} missing={miss[:3]} err={err}", flush=True)
+
+
+RefReceiver._verify_zc = _verify_zc
 
 
 if __name__ == "__main__":
