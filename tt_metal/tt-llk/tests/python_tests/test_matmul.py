@@ -7,7 +7,12 @@ from typing import List
 import torch
 from conftest import blackhole_only
 from helpers.device import BootMode
-from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
+from helpers.format_config import (
+    DataFormat,
+    FormatConfig,
+    InputOutputFormat,
+    is_dest_acc_needed,
+)
 from helpers.golden_generators import TILE_DIM, MatmulGolden, get_golden_generator
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
@@ -36,6 +41,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_RECONFIG_AFTER_INIT,
     NUM_FACES,
     PERF_RUN_TYPE,
     THROTTLE_LEVEL,
@@ -203,23 +209,27 @@ def test_matmul(
 # Must match sources/matmul_unpack_step_test.cpp
 UNPACK_STEP_RESULT_MAGIC = 0x53544550
 UNPACK_STEP_TMP0_SENTINEL = 0x5EEDC0DE
-UNPACK_STEP_TMP_LO_SENTINEL = 0x0000C0DE
 
 
 @blackhole_only
 @parametrize(
     formats=input_output_formats([DataFormat.Float16_b, DataFormat.Bfp8_b]),
+    # B's (in1, SrcA) format; when it differs from A's (in0, SrcB), so do their tile sizes.
+    in1_format=[DataFormat.Float16_b, DataFormat.Bfp8_b],
     dims=[(4, 1, 3), (1, 4, 3), (2, 2, 2), (2, 3, 2)],
+    reconfig_after_init=[False, True],
 )
-def test_matmul_unpack_step(formats, dims):
+def test_matmul_unpack_step(formats, in1_format, dims, reconfig_after_init):
     """Matmul whose unpack MOP streams operand tiles (reuse_a and !reuse_a, with context switches).
 
     Blackhole steps the streamed operand's L1 base with CFGSHIFTMASK by a scratch-register step the
-    init loads, so the step does not round-trip through an unpack GPR (the RDCFG -> ADDDMAREG read
+    execute loads, so the step does not round-trip through an unpack GPR (the RDCFG -> ADDDMAREG read
     raced). The kernel fills the scratch registers with another op's garbage before the init and
-    seeds the unpack temporaries with sentinels after it; both the product and the untouched
-    sentinels are checked.
+    seeds the unpack temporary TMP0 with a sentinel after it; both the product and the untouched
+    sentinel are checked. With reconfig_after_init, the init runs while the tile-size GPRs still hold
+    another op's tile size and a srca/srcb reconfig between it and the execute sets the real ones.
     """
+    formats = InputOutputFormat(formats.input, formats.output, in1_format)
     ct_dim, rt_dim, kt_dim = dims
     math_fidelity = MathFidelity.LoFi
     torch_format = format_dict[formats.output_format]
@@ -230,7 +240,7 @@ def test_matmul_unpack_step(formats, dims):
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_A_dimensions,
-        stimuli_format_B=formats.input_format,
+        stimuli_format_B=formats.input_format_B,
         input_dimensions_B=input_B_dimensions,
         spec_A=spec,
         spec_B=spec,
@@ -245,21 +255,27 @@ def test_matmul_unpack_step(formats, dims):
         input_B_dimensions=input_B_dimensions,
         tilize=True,
         input_A_format=formats.input_format,
-        input_B_format=formats.input_format,
+        input_B_format=formats.input_format_B,
     )
     if formats.input_format != DataFormat.Bfp8_b:
         src_A = tilize_block(
             src_A, dimensions=input_A_dimensions, stimuli_format=formats.input_format
         )
+    if formats.input_format_B != DataFormat.Bfp8_b:
         src_B = tilize_block(
-            src_B, dimensions=input_B_dimensions, stimuli_format=formats.input_format
+            src_B, dimensions=input_B_dimensions, stimuli_format=formats.input_format_B
         )
 
     tile_count = matmul_dims.output_tile_cnt
     configuration = TestConfig(
         "sources/matmul_unpack_step_test.cpp",
         formats,
-        templates=[MATH_FIDELITY(math_fidelity), DEST_SYNC(), THROTTLE_LEVEL()],
+        templates=[
+            MATH_FIDELITY(math_fidelity),
+            DEST_SYNC(),
+            THROTTLE_LEVEL(),
+            MATMUL_RECONFIG_AFTER_INIT(reconfig_after_init),
+        ],
         runtimes=[
             NUM_FACES(),
             TILE_COUNT(tile_count),
@@ -269,7 +285,7 @@ def test_matmul_unpack_step(formats, dims):
             src_A.flatten(),
             formats.input_format,
             src_B.flatten(),
-            formats.input_format,
+            formats.input_format_B,
             formats.output_format,
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
@@ -284,9 +300,9 @@ def test_matmul_unpack_step(formats, dims):
     raw = read_from_device(
         TestConfig.TENSIX_LOCATION,
         stim.buf_res_addr + tile_count * stim.buf_res_tile_size,
-        num_bytes=12,
+        num_bytes=8,
     )
-    magic, tmp0, tmp_lo = struct.unpack_from("<3I", raw, 0)
+    magic, tmp0 = struct.unpack_from("<2I", raw, 0)
     assert magic == UNPACK_STEP_RESULT_MAGIC, f"no unpack report (magic {magic:#x})"
 
     res_tensor = torch.tensor(res_from_L1, dtype=torch_format)[: len(golden_tensor)]
@@ -294,10 +310,7 @@ def test_matmul_unpack_step(formats, dims):
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
 
-    assert (
-        tmp0 == UNPACK_STEP_TMP0_SENTINEL and tmp_lo == UNPACK_STEP_TMP_LO_SENTINEL
-    ), (
-        f"the matmul unpack MOP used the unpack GPRs to step the L1 address: TMP0 {tmp0:#010x}, "
-        f"TMP_LO {tmp_lo:#010x} (seeded {UNPACK_STEP_TMP0_SENTINEL:#010x}, "
-        f"{UNPACK_STEP_TMP_LO_SENTINEL:#010x})"
+    assert tmp0 == UNPACK_STEP_TMP0_SENTINEL, (
+        f"the matmul unpack MOP used an unpack GPR to step the L1 address: TMP0 {tmp0:#010x} "
+        f"(seeded {UNPACK_STEP_TMP0_SENTINEL:#010x})"
     )

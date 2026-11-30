@@ -5,15 +5,19 @@
 // Blackhole matmul whose unpack MOP streams the non-reused operand (ct_dim > 1 with reuse_a, rt_dim > 1 without).
 //
 // The MOP steps the streamed operand's L1 base by one tile with CFGSHIFTMASK (base += SCRATCH_SEC0/1), so:
-//   - the unpack init has to load the scratch step itself: before it, the scratch registers are filled with the
-//     garbage another op (8-bit tilize, custom_mm) would leave there;
-//   - the step must not round-trip through an unpack GPR (RDCFG -> ADDDMAREG -> WRCFG races on RDCFG): the unpack
-//     temporaries are seeded with sentinels after the init and read back after the last MOP.
+//   - the step is loaded by the unpack execute from the tile sizes in effect then: before the init, the scratch
+//     registers are filled with the garbage another op (8-bit tilize, custom_mm) would leave there, and with
+//     MATMUL_RECONFIG_AFTER_INIT the tile sizes only become right through a srca/srcb reconfig between the init
+//     and the execute;
+//   - the MOP must not round-trip through an unpack GPR (RDCFG -> ADDDMAREG -> WRCFG races on RDCFG): TMP0 is
+//     seeded with a sentinel after the init and read back after the last MOP.
+//
+// in0 (buffer_A) is unpacked to SrcB and in1 (buffer_B) to SrcA, so the SrcA unpacker takes B's format and tile
+// size, and the SrcB unpacker A's.
 //
 // The unpack thread writes, at the first word of result tile CT_DIM * RT_DIM:
 //   0  RESULT_MAGIC
 //   1  p_gpr_unpack::TMP0 after the matmul (expected TMP0_SENTINEL)
-//   2  p_gpr_unpack::TMP_LO after the matmul (expected TMP_LO_SENTINEL)
 
 #include <cstdint>
 
@@ -35,10 +39,12 @@ std::uint32_t math_sync_tile_dst_index = 0;
 // Must match test_matmul.py::test_matmul_unpack_step
 constexpr std::uint32_t RESULT_MAGIC    = 0x53544550;
 constexpr std::uint32_t TMP0_SENTINEL   = 0x5EEDC0DE;
-constexpr std::uint32_t TMP_LO_SENTINEL = 0x0000C0DE;
 // What custom_mm leaves in a CFGSHIFTMASK scratch register (a Bfp4_b tile, in 16-byte words): never one of this
 // test's steps (Float16_b / Bfp8_b tiles are 128 / 68 words).
 constexpr std::uint32_t SCRATCH_GARBAGE = 36;
+// Tile size a previous op left in the tile-size GPRs when MATMUL_RECONFIG_AFTER_INIT is set (a Float32 tile, in 16-byte
+// words): never one of this test's tile sizes.
+constexpr std::uint32_t STALE_TILE_SIZE = 256;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -60,16 +66,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-        formats.unpack_A_src,
         formats.unpack_B_src,
-        formats.unpack_A_dst,
+        formats.unpack_A_src,
         formats.unpack_B_dst,
+        formats.unpack_A_dst,
         FACE_R_DIM,
         FACE_R_DIM,
-        num_faces_A,
         num_faces_B,
-        TILE_SIZE_UNPACK_A,
-        TILE_SIZE_UNPACK_B);
+        num_faces_A,
+        MATMUL_RECONFIG_AFTER_INIT ? STALE_TILE_SIZE : TILE_SIZE_UNPACK_B,
+        MATMUL_RECONFIG_AFTER_INIT ? STALE_TILE_SIZE : TILE_SIZE_UNPACK_A);
 
     // Leave another op's steps in the scratch registers, in stream order with the init that follows.
     TT_SETDMAREG(0, LOWER_HALFWORD(SCRATCH_GARBAGE), 0, LO_16(p_gpr_unpack::TMP0));
@@ -79,11 +85,29 @@ void run_kernel(RUNTIME_PARAMETERS params)
     TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, SCRATCH_SEC1_val_ADDR32);
     TTI_NOP;
 
-    _llk_unpack_AB_matmul_init_<>(0 /* transpose */, CT_DIM, RT_DIM, KT_DIM, FACE_R_DIM, FACE_R_DIM, num_faces_A, num_faces_B, false, false);
+    _llk_unpack_AB_matmul_init_<>(
+        0 /* transpose */,
+        CT_DIM,
+        RT_DIM,
+        KT_DIM,
+        FACE_R_DIM,
+        FACE_R_DIM,
+        num_faces_B,
+        num_faces_A,
+        false /* unpA_partial_face */,
+        false /* unpB_partial_face */);
+
+    if constexpr (MATMUL_RECONFIG_AFTER_INIT)
+    {
+        // Init first, then reconfig to the matmul's operands, as kernels that re-init after another stage do.
+        _llk_unpack_reconfig_data_format_srca_impl_<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(
+            formats.unpack_B_src, formats.unpack_B_dst, TILE_SIZE_UNPACK_B);
+        _llk_unpack_reconfig_data_format_srcb_impl_<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(
+            formats.unpack_A_src, formats.unpack_A_dst, TILE_SIZE_UNPACK_A);
+    }
 
     TT_SETDMAREG(0, LOWER_HALFWORD(TMP0_SENTINEL), 0, LO_16(p_gpr_unpack::TMP0));
     TT_SETDMAREG(0, UPPER_HALFWORD(TMP0_SENTINEL), 0, HI_16(p_gpr_unpack::TMP0));
-    TT_SETDMAREG(0, LOWER_HALFWORD(TMP_LO_SENTINEL), 0, LO_16(p_gpr_unpack::TMP_LO));
 
     for (std::uint32_t j = 0; j < KT_DIM; j++)
     {
@@ -105,7 +129,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     tensix_sync();
     volatile std::uint32_t* report = reinterpret_cast<volatile std::uint32_t*>(buffer_Res[CT_DIM * RT_DIM]);
     report[1]                      = regfile[p_gpr_unpack::TMP0];
-    report[2]                      = regfile[p_gpr_unpack::TMP_LO];
     report[0]                      = RESULT_MAGIC;
 }
 

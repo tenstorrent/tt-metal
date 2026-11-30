@@ -22,7 +22,7 @@ using namespace ckernel::unpacker;
  * @brief Load the per-tile SrcA L1 step of the matmul unpack: SCRATCH_SEC0 = TILE_SIZE_A, stream-ordered.
  *
  * The matmul MOP advances the streamed SrcA base with CFGSHIFTMASK (base += SCRATCH_SEC0), so the step
- * is taken from TILE_SIZE_A as it is when this runs.
+ * is taken from TILE_SIZE_A as it is when this runs. @ref _llk_unpack_AB_matmul_ calls this before its MOPs.
  */
 inline void _llk_unpack_AB_matmul_load_srca_step_()
 {
@@ -34,7 +34,8 @@ inline void _llk_unpack_AB_matmul_load_srca_step_()
  * @brief Load the per-tile SrcB L1 step of the matmul unpack: SCRATCH_SEC1 = TILE_SIZE_B * KT_DIM, stream-ordered.
  *
  * The matmul MOP advances the streamed SrcB base with CFGSHIFTMASK (base += SCRATCH_SEC1), so the step
- * is taken from TILE_SIZE_B and KT_DIM as they are when this runs.
+ * is taken from TILE_SIZE_B and KT_DIM as they are when this runs. @ref _llk_unpack_AB_matmul_ calls this
+ * before its MOPs.
  */
 inline void _llk_unpack_AB_matmul_load_srcb_step_()
 {
@@ -55,7 +56,6 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
     LLK_ASSERT(tile_size > 0 && tile_size <= 0xffff, "Matmul tile size must fit the SrcA address-step register");
     LLK_ASSERT(stride_tiles > 0 && stride_tiles <= 0xffff / tile_size, "Matmul column stride must fit the SrcA address-step register");
     TT_SETDMAREG(0, LOWER_HALFWORD(tile_size * stride_tiles), 0, LO_16(p_gpr_unpack::TILE_SIZE_A));
-    _llk_unpack_AB_matmul_load_srca_step_();
 }
 
 /**
@@ -112,7 +112,13 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 }
                 else
                 {
-                    TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11 /* SCRATCH_SEC0 */, THCON_SEC0_REG3_Base_address_ADDR32); // base += TILE_SIZE_A
+                    TTI_CFGSHIFTMASK(
+                        1 /*disable_mask_on_old_val*/,
+                        0b011 /*operation: add*/,
+                        32 - 1 /*mask_width*/,
+                        0 /*right_cshift_amt*/,
+                        0 /*scratch_sel: SCRATCH_SEC0*/,
+                        THCON_SEC0_REG3_Base_address_ADDR32); // base += TILE_SIZE_A
                 }
                 // Lets the config write land before the next unpack reads the base.
                 TTI_NOP;
@@ -136,7 +142,13 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 }
                 else
                 {
-                    TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11 /* SCRATCH_SEC0 */, THCON_SEC0_REG3_Base_cntx1_address_ADDR32); // base += TILE_SIZE_A
+                    TTI_CFGSHIFTMASK(
+                        1 /*disable_mask_on_old_val*/,
+                        0b011 /*operation: add*/,
+                        32 - 1 /*mask_width*/,
+                        0 /*right_cshift_amt*/,
+                        0 /*scratch_sel: SCRATCH_SEC0*/,
+                        THCON_SEC0_REG3_Base_cntx1_address_ADDR32); // base += TILE_SIZE_A
                 }
                 // Lets the config write land before the next unpack reads the base.
                 TTI_NOP;
@@ -170,7 +182,13 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 }
                 else
                 {
-                    TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 1 /* SCRATCH_SEC1 */, THCON_SEC1_REG3_Base_address_ADDR32); // base += TILE_SIZE_B * kt_dim
+                    TTI_CFGSHIFTMASK(
+                        1 /*disable_mask_on_old_val*/,
+                        0b011 /*operation: add*/,
+                        32 - 1 /*mask_width*/,
+                        0 /*right_cshift_amt*/,
+                        1 /*scratch_sel: SCRATCH_SEC1*/,
+                        THCON_SEC1_REG3_Base_address_ADDR32); // base += TILE_SIZE_B * kt_dim
                 }
                 // Lets the config write land before the next unpack reads the base.
                 TTI_NOP;
@@ -194,7 +212,13 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 }
                 else
                 {
-                    TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 1 /* SCRATCH_SEC1 */, THCON_SEC1_REG3_Base_cntx1_address_ADDR32); // base += TILE_SIZE_B * kt_dim
+                    TTI_CFGSHIFTMASK(
+                        1 /*disable_mask_on_old_val*/,
+                        0b011 /*operation: add*/,
+                        32 - 1 /*mask_width*/,
+                        0 /*right_cshift_amt*/,
+                        1 /*scratch_sel: SCRATCH_SEC1*/,
+                        THCON_SEC1_REG3_Base_cntx1_address_ADDR32); // base += TILE_SIZE_B * kt_dim
                 }
                 // Lets the config write land before the next unpack reads the base.
                 TTI_NOP;
@@ -235,8 +259,6 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  * @param unpA_partial_face: Whether operand A is unpacked face-by-face (partial faces).
  * @param unpB_partial_face: Whether operand B is unpacked face-by-face (partial faces).
  * @note Call @ref _llk_unpack_AB_matmul_uninit_ to restore the modified datum-count state.
- * @note The MOP's per-tile L1 step is loaded from the SrcA/SrcB tile sizes in effect when this init runs, so any
- *       SrcA/SrcB data-format (tile-size) reconfig must come before this init, not between it and the execute.
  * @ref _llk_unpack_AB_matmul_ is the matching execute call.
  * @ref _llk_math_matmul_init_ is the matching init on the math thread (consumes SrcA/SrcB).
  */
@@ -257,14 +279,6 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     LLK_ASSERT(unpB_num_faces == 1 || unpB_num_faces == 2 || unpB_num_faces == 4, "unpB_num_faces must be 1, 2, or 4");
     // 16x16 matmul not supported - no dedicated math path; falls to 32x32 default which is incorrect for < 4 faces
     LLK_ASSERT(!(unpA_num_faces == 1 && unpB_num_faces == 1), "16x16 by 16x16 matmul is not supported");
-
-    // The MOP steps the streamed operand's L1 base with CFGSHIFTMASK by a SCRATCH_SEC value, which other ops (8-bit
-    // tilize, custom_mm) also use, so load it here. The SrcB step needs KT_DIM, so it is loaded once that is stored.
-    // The step comes from the tile sizes in effect now: reconfigure SrcA/SrcB formats before this init, not after.
-    if (ct_dim >= rt_dim)
-    {
-        _llk_unpack_AB_matmul_load_srca_step_();
-    }
 
     // also turn on within_face_16x16_transpose if it was turned off by datacopy at runtime
     // on WH, the unpacker performs both transpose of faces as well as transpose each face.
@@ -301,10 +315,6 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     }
 
     TT_SETDMAREG(0, LOWER_HALFWORD(kt_dim), 0, LO_16(p_gpr_unpack::KT_DIM)); // store kt_dim to gpr for scaling tile size
-    if (ct_dim < rt_dim)
-    {
-        _llk_unpack_AB_matmul_load_srcb_step_();
-    }
 
     _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b>(ct_dim, rt_dim, unpA_partial_face, unpB_partial_face);
 }
@@ -366,6 +376,22 @@ inline void _llk_unpack_AB_matmul_(
 
     const bool reuse_a        = ct_dim >= rt_dim;
     const std::uint32_t t_dim = reuse_a ? rt_dim : ct_dim;
+
+    // The MOP steps the streamed operand's L1 base with CFGSHIFTMASK by a SCRATCH_SEC value. Load it here, from the
+    // tile sizes in effect now, so that a SrcA/SrcB reconfig between the init and this call is honored, and so is
+    // another op (8-bit tilize, custom_mm) that used the scratch register since. Only a MOP that unpacks more than one
+    // tile reads the step: each MOP starts from the base address written below.
+    if (reuse_a)
+    {
+        if (kernel_broadcast_b != 1 && ct_dim > 1)
+        {
+            _llk_unpack_AB_matmul_load_srca_step_();
+        }
+    }
+    else if (kernel_broadcast_a != 1 && rt_dim > 1)
+    {
+        _llk_unpack_AB_matmul_load_srcb_step_();
+    }
 
     for (std::uint32_t t = 0; t < t_dim; t++)
     {

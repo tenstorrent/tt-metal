@@ -120,6 +120,16 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 
 @dataclass
+class MATMUL_RECONFIG_AFTER_INIT(TemplateParameter):
+    """Blackhole matmul: reconfigure the SrcA/SrcB formats and tile sizes between the unpack init and the execute."""
+
+    reconfig_after_init: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool MATMUL_RECONFIG_AFTER_INIT = {str(self.reconfig_after_init).lower()};"
+
+
+@dataclass
 class ADDRMOD_CALLER_SCOPED(TemplateParameter):
     """Scalar-block multiply: the kernel brackets its executes with the addrmod set/restore helpers."""
 
