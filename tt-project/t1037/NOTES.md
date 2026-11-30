@@ -95,7 +95,17 @@ of the same seed minus device seconds (an estimate). Gap = device seconds minus 
   Detached from run 3768 (rc file tt-project/state/runs/3768/chain1037.rc); upscales end about 02:25 PST, the
   full job and the numbers about 02:45 PST if the queue is short. At the wake also check upscale.jsonl (space node,
   sane true) before reading any row.
-- At the wake: read chain1037.results and chain1037.log (the ROWS line), results.jsonl for errors; if post1037.py
+- 2026-11-30 02:51 PST: the rerun chain ended clean (upscales in the node's space: correlation with the resize
+  0.854-0.866, spread ratio 1.03-1.07; blx04 job 589 = the full-size passes, exit 0, 155 s). Rows, all 1344x768 in
+  the pipeline export preset: s6-real 0.138, s15-real 0.146, s7-real 0.123, s6-small-pass 0.172. Device seconds
+  13.33 / 13.47 / 13.65 (host upscale 604 / 639 / 640 s beside them).
+- 2026-11-30 03:05 PST: looked at the crops by RULES.txt (no box moved) and wrote `looks.json`; `post1037.py page`
+  wrote index.html, REAL.txt and the RULES.txt copy in the result folder. Line 1: no. (a) fails on seeds 6 and 15
+  (0.138 against 0.133, 0.146 against 0.136; seed 7 0.123 against 0.133 passes), (b) fails (seed 6's face does not
+  hold; it is already lost in the small pass). Seed 15: no (knives fade in on the rail); seed 7: yes on the spokes
+  only (front wheel in the box; no chain, sprocket or spring to judge). Notes sent: `result:` note, sulphur note
+  67909811d4485745. Receipt for o278 recorded. The task is finished; nothing lands.
+- (done at the 02:51 PST wake) At the wake: read chain1037.results and chain1037.log (the ROWS line), results.jsonl for errors; if post1037.py
   numbers did not run, run it (fasth3-cpu python post1037.py numbers). Then look at
   real/crops/sheets/wide_*.jpg, close*_*.jpg and frame152_*.jpg by RULES.txt (a moved box goes into boxes.json
   box_at / zoom_at by clip stem, then post1037.py crops again); write looks.json (line1, looks by row name
