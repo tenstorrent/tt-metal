@@ -924,7 +924,7 @@ def million(eng, label):
     logger.info(
         f"HY4_BE {label} million: PREFILL {passes} passes in {t_copy - t_pre:.1f} s (a pass: median "
         f"{1e3 * pass_s[len(pass_s) // 2]:.0f} ms, max {1e3 * pass_s[-1]:.0f} ms), copy-out of {frames_l} frames "
-        f"{t_bound - t_copy:.2f} s, the first decode pass {1e3 * secs[0]:.1f} ms: FIRST TOKEN {t_first - t_pre:.1f} s after "
+        f"{1e3 * (t_bound - t_copy):.1f} ms, the first decode pass {1e3 * secs[0]:.1f} ms: FIRST TOKEN {t_first - t_pre:.1f} s after "
         f"the first pass started; decode passes on the host (with the read of the picks between them): median "
         f"{1e3 * sorted(secs)[len(secs) // 2]:.1f} ms"
     )
