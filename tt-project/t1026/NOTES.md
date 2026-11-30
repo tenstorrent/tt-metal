@@ -18,8 +18,8 @@ the snapshot of ltx-rt 4dd5215c522c (t1022's tree, binaries, kernel cache and we
   batch/run.log).
 - User's folder: /home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases/ (<arm>_ex<case>_s<seed>.mp4 and
   render-seconds.json).
-- Chain: `ttp detach chain1026` from run 3725 (rc file tt-project/state/runs/3725/chain1026.rc; run 3721's died
-  with the host reboot of 20:12 PST 11-29); state chain1026oldcases.state, results chain1026oldcases.results,
+- Chain: `ttp detach chain1026` from run 3730 (rc file tt-project/state/runs/3730/chain1026.rc; run 3721's died
+  with the host reboot of 20:12 PST 11-29, run 3725's ended failed with job 529); state chain1026oldcases.state, results chain1026oldcases.results,
   end marker chain1026oldcases.done. After another reboot: relaunch the same command
   (`ttp detach chain1026 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1026/chain1026.sh 4dd5215c522c`);
   it adopts the recorded job.
@@ -33,6 +33,16 @@ the snapshot of ltx-rt 4dd5215c522c (t1022's tree, binaries, kernel cache and we
 - 20:15 PST: chain relaunched from run 3725. chain1026.sh now counts a job with status expired as no try and
   submits the next one (before, it would have ended the chain as failed).
 - 20:17 PST: job 529 queued, first in the queue behind another project's job 528 (25 min limit, started 20:17 PST).
+- 20:42 PST: job 529 failed (exit 3) in 0.3 s, before any device use: run1026.sh's input check found no
+  .../t1022/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json.
+  t1022's cache links end in /home/smarton/fasth3/data/t807/dit_cache, and that folder was deleted at 17:48 PST
+  11-29 (who: not found). The broker reset the mesh after the failed job (32 chips back, 20:45 PST).
+- 20:47 PST: restored the leaf at t807's path as a reflink copy of sulphur's cache entry
+  (/home/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln, read only;
+  531 files, names and sizes equal; ledger #6713). run1026.sh's input checks pass.
+- 20:49 PST: chain relaunched from run 3730. The failed step's rows in chain1026oldcases.state were renamed to
+  `oldcases.2-job529-missing-cache` (chainlib re-reads a recorded end, so the key had to change). Job 540 queued
+  behind 530 (FastH3 t983, running), 535 (quad), 536-539 (sulphur).
 
 ## Next step (when the chain's rc file exists)
 1. `cat chain1026oldcases.results`; `ls /home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases/*.mp4 | wc -l`
