@@ -114,8 +114,9 @@ RANGE_CASES = [
     (DataFormat.MxFp8R, 0x00, 0x3C, 0.0),
     (DataFormat.MxFp4, 0x00, 0x4, 2.0**-126),
     (DataFormat.MxFp4, 0x00, 0x2, 0.0),
-    # Bottom, subnormal elements. Summing the raw fields would read each
-    # flushed case as finite: E4M3 and E5M2 by 5 and 14 binades, E2M1 by one.
+    # Bottom, subnormal elements. These are the cases that go wrong if you add
+    # the stored exponent fields together instead of reading the decoded value:
+    # each one looks finite when it should have flushed to zero.
     (DataFormat.MxFp8P, 10, 0x01, 2.0**-126),
     (DataFormat.MxFp8P, 9, 0x01, 0.0),
     (DataFormat.MxFp8P, 8, 0x07, 1.75 * 2.0**-126),

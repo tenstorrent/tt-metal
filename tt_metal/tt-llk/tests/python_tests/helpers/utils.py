@@ -707,10 +707,13 @@ def mxfp_local_step(
 ) -> torch.Tensor:
     """The MX-float lattice step at each element, including the block's floor.
 
-    Spacing follows the element's own magnitude until the element format goes
-    subnormal, below which it is constant at the scaled element minimum. The
-    normal-value formula alone underestimates the step there, making zero and the
-    smallest subnormal look many steps apart when MX has them adjacent.
+    Representable values are spaced relative to each element's own magnitude,
+    but only down to where the element format runs out of exponent. Below that
+    the spacing stops shrinking and stays flat.
+
+    Without that floor the step comes out far too small down there, which makes
+    zero and the smallest nonzero value look many steps apart when they are
+    actually neighbours.
     """
     n = magnitude.numel()
     if n == 0:
@@ -718,9 +721,9 @@ def mxfp_local_step(
     magnitude = magnitude.reshape(-1)
     safe = magnitude > 0
     ones = torch.ones_like(magnitude)
-    # frexp of a non-positive lane means nothing, so stand 1.0 in its place and
-    # let `safe` discard the result. Cheaper than indexing `magnitude[safe]`,
-    # which allocates and copies on every call.
+    # frexp of zero or a negative number means nothing, so feed it 1.0 there and
+    # throw the answer away. Picking out the positive lanes instead would copy
+    # the array on every call.
     local_ulp = torch.where(
         safe,
         torch.exp2(floor_log2(torch.where(safe, magnitude, ones)) - mantissa_bits),
@@ -728,16 +731,16 @@ def mxfp_local_step(
     )
 
     block_size = 32
-    # One row per block, so the per-block max is a single reduction rather than
-    # a Python loop. The tail is padded with zeros, which cannot raise a max
-    # taken over magnitudes, and the padding is dropped again below.
+    # One row per block, so the per-block max is one call instead of a Python
+    # loop. The last row is padded with zeros, which cannot change a max over
+    # magnitudes, and the padding is trimmed off again below.
     pad = -n % block_size
     padded = torch.cat([magnitude, magnitude.new_zeros(pad)]) if pad else magnitude
     block_max = padded.reshape(-1, block_size).amax(dim=1)
     has_nonzero = block_max > 0
-    # E8M0 = floor(log2(block_max)) - elem_exp_max_unbiased, and the element
-    # format's max unbiased exponent is floor(log2(element_max_normal))
-    # (15 for E5M2's 57344, 8 for E4M3's 448, 2 for E2M1's 6.0).
+    # The block scale is the block max's own power of two, less the biggest
+    # power of two the element format can reach: 15 for E5M2 (57344), 8 for
+    # E4M3 (448), 2 for E2M1 (6.0).
     elem_exp_max_unbiased = int(floor_log2(torch.tensor(element_max_normal)))
     scale_exp = torch.where(
         has_nonzero,
@@ -1196,10 +1199,10 @@ def passed_test(
 
     # After the failure report, so MX failures print their tiles too.
     if output_data_format.is_mx_format():
-        # The per-element lattice check is the correctness criterion for MX, so
-        # its verdict stands without a second PCC gate: at power-of-2 block-max
-        # boundaries the golden and the device can pick block exponents one
-        # spec-legal step apart. Sign flips and multi-step jumps still fail it.
+        # The per-element check already decided this, so do not second-guess it
+        # with PCC. Golden and device can legitimately pick block scales one
+        # step apart at a power-of-two boundary. Sign flips and big jumps still
+        # fail the check.
         return bool(is_within_tolerance)
 
     if max_ulp is not None:

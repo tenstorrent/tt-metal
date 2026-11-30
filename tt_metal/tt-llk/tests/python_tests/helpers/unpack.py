@@ -46,8 +46,8 @@ _FP8_E4M3_VALUES = (
     np.arange(256, dtype=np.uint8).view(ml_dtypes.float8_e4m3fn).astype(np.float32)
 )
 
-#: Both E2M1 nibbles of every byte, low nibble first, as the float64 the MXFP4
-#: scaling works in.
+#: Both E2M1 nibbles of every byte, low nibble first. Kept as float64, which
+#: is what the MXFP4 scaling below works in.
 _FP4_NIBBLE_VALUES = (
     np.arange(16, dtype=np.uint8).view(ml_dtypes.float4_e2m1fn).astype(np.float64)
 )
@@ -302,14 +302,13 @@ def _unpack_mxfp8(
         packed_bytes, tile_count, num_scales, num_elements
     )
 
-    # Convert elements bytes to FP8 blocks and reshape to (blocks, 32)
     fp8_blocks = elements_bytes.view(fp8_dtype).reshape(
         tile_count * num_scales, MX_FORMAT_BLOCK_SIZE
     )
 
-    # Vectorized scale decoding - decode all E8M0 scales at once. float64 keeps
-    # element * 2^block_exp exact across the whole E8M0 range, so the range
-    # clamps below (not a float32 round) decide overflow and underflow.
+    # float64 so that element * 2^scale stays exact over the whole scale range.
+    # In float32 the largest scales would overflow here, before the clamps
+    # below get a chance to decide.
     nan_blocks = scales_array == E8M0_NAN_CODE
     block_exp_unbiased = scales_array.astype(np.int32) - E8M0_BIAS
     scaled_blocks = (
@@ -488,8 +487,8 @@ def unpack_mxfp4(
 
     nan_blocks = scales_u8 == E8M0_NAN_CODE
     block_exp_unbiased = scales_u8.astype(np.int32) - E8M0_BIAS
-    # float64 keeps element * 2^block_exp exact across the whole E8M0 range, so
-    # the range clamp decides Inf rather than a float32 overflow.
+    # float64 so that element * 2^scale stays exact. In float32 the largest
+    # scales would overflow here instead of reaching the clamp below.
     scaled_blocks = (
         fp4_values * np.exp2(block_exp_unbiased.astype(np.float64))[:, np.newaxis]
     )
@@ -499,23 +498,27 @@ def unpack_mxfp4(
     return torch.tensor(scaled_blocks.ravel(), dtype=torch.bfloat16)
 
 
-#: The register's range as magnitudes. float64 scalars, so a float32 array is
-#: compared at float64 and 2^128 does not overflow on the way in.
+#: The register's limits, as plain magnitudes to compare against. float64 so
+#: that 2^128 survives even when the values being compared are float32.
 _REG_SATURATE_MAGNITUDE = np.float64(2.0) ** REG_EXP_SATURATE_AT
 _REG_FLUSH_BELOW_MAGNITUDE = np.float64(2.0) ** (REG_EXP_FLUSH_AT + 1)
 
 
 def _apply_gasket_range(scaled_blocks, nan_blocks):
-    """Clamp decoded MX values to what the gasket's register format can hold.
+    """Clamp decoded MX values to what the register they land in can hold.
 
-    Every MX format decodes into the same 8-bit-exponent register, which has no
-    subnormals: Inf at unbiased exponent ``>= 128``, zero at ``<= -127``. The
-    exponent is read off the decoded value, not summed as ``block_exp +
-    element_exp``, because the hardware normalises a subnormal element first.
-    `nan_blocks` outranks the clamp.
+    Every MX format is decoded into the same register, and it has no subnormals.
+    Anything too big becomes +/-Inf, anything too small becomes +/-0.
+
+    We take each value's exponent from the decoded number rather than adding the
+    block and element exponents together. The hardware normalises a subnormal
+    element first and the stored fields do not show that, so adding them up
+    reads small values as larger than they really are.
+
+    A NaN block wins over the clamp.
     """
-    # floor(log2|x|) >= k is |x| >= 2^k and <= k is |x| < 2^(k+1), so no exponent
-    # is extracted. Inf and zero map to themselves; NaN fails both compares.
+    # Comparing magnitudes asks the same question as comparing exponents, and
+    # is cheaper. Inf and zero come out unchanged, and NaN fails both tests.
     magnitude = np.abs(scaled_blocks)
     saturate = magnitude >= _REG_SATURATE_MAGNITUDE
     if saturate.any():
@@ -526,8 +529,8 @@ def _apply_gasket_range(scaled_blocks, nan_blocks):
     if flush.any():
         scaled_blocks = np.where(flush, np.copysign(0.0, scaled_blocks), scaled_blocks)
     if np.any(nan_blocks):
-        # A copy, unless one of the clamps above already made one: the caller
-        # keeps its array.
+        # Copy first, unless a clamp above already did. Never write into the
+        # array the caller gave us.
         if not (saturate.any() or flush.any()):
             scaled_blocks = scaled_blocks.copy()
         scaled_blocks[nan_blocks] = np.nan
@@ -547,14 +550,14 @@ def _mxint_decode_blocks(scales_e8m0, int_blocks, elem_scale_divisor: float):
     """
     scales_array = np.frombuffer(bytes(scales_e8m0), dtype=np.uint8)
     int_blocks = int_blocks.reshape(-1, MX_FORMAT_BLOCK_SIZE)
-    # Same decode the packers use, NaN at 0xFF included -- multiplying by that
-    # NaN is what carries the rule through, so no separate overlay is needed.
+    # The same decode the packers use. A 0xFF scale decodes to NaN, and
+    # multiplying by it NaNs the whole block for free.
     scale_factors = e8m0_scale_factors(scales_array)
     decoded = int_blocks.astype(np.float32) * (
         scale_factors[:, np.newaxis] / elem_scale_divisor
     )
-    # MxInt takes the same register range rule as the MX floats: the gasket's
-    # `block_exp <= 0` is their `rebiased_to_tf32_exp <= 0`.
+    # MxInt lands in the same register as the MX floats, so it gets the same
+    # limits. The hardware states the rule differently, but it works out the same.
     decoded = _apply_gasket_range(decoded, scales_array == E8M0_NAN_CODE)
     return torch.tensor(decoded.flatten(), dtype=torch.bfloat16)
 
@@ -795,8 +798,8 @@ def _unpack_tiles_batched(
     if not isinstance(raw, (bytes, bytearray)):
         raw = bytes(raw[:span])
     if bytes_per_tile == tile_stride_bytes:
-        # No copy when the buffer is exactly the tiles. The decoders only read
-        # it, and the tensor built from the result owns its own memory.
+        # Skip the copy when the buffer is already exactly the tiles we want.
+        # The decoders only read it, and the tensor we return owns its memory.
         tiles = raw if len(raw) == span else bytes(raw[:span])
     else:
         strided = np.frombuffer(raw, dtype=np.uint8, count=span)
@@ -822,9 +825,9 @@ def _unpack_tiles_batched(
     # Sign-magnitude or two's complement only matters to the signed integers.
     values = decoder(tiles, twos_complement)
     if values.dtype.kind == "f" and _has_nan(values):
-        # The bits a NaN lands with depend on the route into torch, and the
-        # per-tile path goes through a list of Python floats. Take that route
-        # for the rare buffer holding one, so the result is the same tensor.
+        # A NaN can keep different bits depending on how it reaches torch, and
+        # the per-tile path goes via Python floats. For the rare buffer that
+        # holds one, go the same way so both paths give the same answer.
         values = values.tolist()
     return torch.tensor(values, dtype=output_dtype)
 

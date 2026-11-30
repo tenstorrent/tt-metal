@@ -47,9 +47,9 @@ FORMATS = {
     DataFormat.MxFp8R: (pack_mxfp8r, 15, 0xFF),  # E5M2, max normal 57344
 }
 
-# Encoding of a datum with significand just below 2.0 at the block's own binade, i.e.
-# above every format's max representable value, so it saturates: (positive, negative).
-# With a scale one step too high it would instead land near half range.
+# A datum just under twice the block's power of two. That is above anything
+# these formats can represent, so it saturates: (positive, negative). Had the
+# scale come out one step too high it would land near half range instead.
 SATURATED_ELEMENT = {
     DataFormat.MxInt8: (0x7F, 0x81),  # +-127, 2's complement
     DataFormat.MxInt4: (0x7, 0x9),  # +-7
