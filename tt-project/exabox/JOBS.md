@@ -241,3 +241,17 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 244302 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 15:56:32 PST | 11-29 16:00:59 PST | COMPLETED rc=0 | t1007 scoring 6 clips |
 | 244323 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 16:54:32 PST | 11-29 16:58:59 PST | COMPLETED rc=0 | t1007 scoring 6 clips |
 | 244369 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 18:31:14 PST | 11-29 18:35:47 PST | COMPLETED rc=0 | t1007 scoring 6 clips |
+| 244871 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-30 03:08:40 PST | 11-30 03:31:58 PST | FAILED rc=75 | t1039 scoring 16 clips |
+| 244873 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-30 03:31:58 PST | 11-30 04:01:16 PST | FAILED rc=75 | t1039 scoring 24 clips |
+| 244874 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-30 04:01:16 PST | 11-30 04:12:11 PST | COMPLETED rc=0 | t1039 scoring 8 clips |
+| 244917 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-30 04:51:23 PST | 11-30 05:10:17 PST | CANCELLED exit=0:0 (cancelled by us: t1039 vbench lists stopped scores not needed) | t1039 scoring 16 clips |
+| 244937 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: t1039 vbench lists stopped scores not needed) | t1039 scoring 16 clips |
+| 244956 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: t1039 vbench lists stopped scores not needed) | t1039 scoring 16 clips |
+| 244957 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: t1039 vbench lists stopped scores not needed) | t1039 scoring 16 clips |
+| 244972 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 11-30 04:06:40 PST | 11-30 04:29:53 PST | COMPLETED rc=0 | t1039 scoring 6 clips |
+| 244973 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 11-30 04:30:10 PST | 11-30 04:53:33 PST | FAILED rc=75 | t1039 scoring 16 clips |
+| 245026 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 11-30 04:55:40 PST | 11-30 05:10:17 PST | CANCELLED exit=0:0 (cancelled by us: t1039 vbench lists stopped scores not needed) | t1039 scoring 6 clips |
+| 245716 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1057 scoring 16 clips |
+| 245820 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: its clips are scored on blx04 t1046) | t1046 scoring 20 clips |
+| 245846 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1057 scoring 12 clips |
+| 245853 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | 11-30 09:09:39 PST | 11-30 09:13:23 PST | COMPLETED rc=0 | t1048 scoring 8 clips |
