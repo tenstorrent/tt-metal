@@ -267,10 +267,11 @@ EROS_MAX_V1_MYSTIC_FULL_025 = "efef1467a6968d9c4b9ed4e3a8ecb2edf22b3c2d0ec9ac709
 # 10Eros-Max v1.0 Non-Turbo itself, named the same way.
 EROS_MAX_V1_NON_TURBO = "df4ddb87d1a361f31120bfb7533671245380722c9bf2663ebcdcb19af3b4d1d4"
 # MINIMAX_H3_STEP_CACHE values a model's text-only requests run with at the served step count where the variable is
-# unset, by its weights and the clip's latent frames: the lengths whose look and VBench held against the dense
-# denoise. MINIMAX_H3_STEP_CACHE=0 turns the cache off. The base model (weights None) has no entry: at 6 s its
-# tracking shots came out softer with the cache (10 of 10 seeds), so its requests run every step.
+# unset, by its weights (None: the base model) and the clip's latent frames: the lengths whose look and VBench held
+# against the dense denoise. MINIMAX_H3_STEP_CACHE=0 turns the cache off. The base model has no 6 s entry: at 6 s its
+# tracking shots came out softer with the cache (10 of 10 seeds), so those requests run every step.
 MINIMAX_H3_STEP_CACHE_DEFAULTS = {
+    None: {video_latent_num_frames(get_num_frames(10)): "0.06276"},
     EROS_MAX_V1_MYSTIC_FULL: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
     # The 0.25 fuse starts with the 0.75 fuse's entry, ahead of its own row: taken out if it does not hold there.
     EROS_MAX_V1_MYSTIC_FULL_025: {video_latent_num_frames(get_num_frames(6)): "0.06276"},

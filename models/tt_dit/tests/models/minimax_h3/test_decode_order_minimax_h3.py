@@ -16,7 +16,7 @@ import ttnn
 
 from ....pipelines.events import null_callback
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import LOWRES_STEPS_ENV, MiniMaxH3Pipeline
-from ....pipelines.minimax_h3.policy import MINIMAX_H3_STEP_CACHE_DEFAULTS, get_num_frames, video_latent_num_frames
+from ....pipelines.minimax_h3.policy import get_num_frames
 
 
 def _pipeline(coresident: bool, calls: list):
@@ -107,12 +107,10 @@ def test_an_on_audio_error_fails_the_request_before_the_video_decode(expect_erro
         ("2", ["", ""]),  # the low-res first stage, then the rest of the schedule
     ],
 )
-def test_a_listed_6_s_text_request_hands_its_step_cache_default_only_to_a_whole_schedule(
+def test_a_base_10_s_text_request_hands_its_step_cache_default_only_to_a_whole_schedule(
     monkeypatch, lowres_steps, handed
 ):
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
-    # The base checkpoint has no entry of its own: the test lists it.
-    monkeypatch.setitem(MINIMAX_H3_STEP_CACHE_DEFAULTS, None, {video_latent_num_frames(get_num_frames(6)): "0.06276"})
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     if lowres_steps is not None:
         monkeypatch.setenv(LOWRES_STEPS_ENV, lowres_steps)
@@ -126,6 +124,6 @@ def test_a_listed_6_s_text_request_hands_its_step_cache_default_only_to_a_whole_
     pipeline.audio_config["latent_channels"] = 3
     pipeline.encode_prompt = lambda prompt, keyframes: (None, torch.ones(7, dtype=torch.long))
 
-    pipeline("a prompt", num_frames=get_num_frames(6))
+    pipeline("a prompt", num_frames=get_num_frames(10))
 
     assert [kwargs.get("step_cache_default", "") for kwargs in pipeline.denoises] == handed
