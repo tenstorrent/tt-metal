@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """GLM-5.4 four-stage placement on device (q171.2.8): the tier-1 reduced stack (tests/glm54_weights.py) as one
-TtPrefillRuntime per stage on one 8x4 mesh, chained in process the way the runner chains ranks over D2D:
+TtGlm54Runtime per stage on one 8x4 mesh, chained in process the way the runner chains ranks over D2D:
 
     G0 L0 | G1 L1 L2 pass 1 + gate 1 | G2 L1 L2 pass 2 + gate 2 (own weights, bank-A copy) | G3 L3
 
@@ -55,7 +55,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapte
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
+from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 
@@ -130,7 +130,7 @@ class _Rig:
             first_pos, n_pos = (0, len(schedule)) if name == "U" else STAGES[name]
             rs = schedule.rank_slice(first_pos, n_pos)
             loop_passes = None if name == "U" else rs.loop_passes
-            rt_config = TtPrefillRuntimeConfig(
+            rt_config = TtGlm54RuntimeConfig(
                 num_layers=rs.num_layers,
                 max_seq_len=SEQ,
                 mesh_shape=tuple(mesh_device.shape),
@@ -158,7 +158,7 @@ class _Rig:
                 "embed_weight": sd["embed_weight"],
                 "layers": sd["layers"][rs.first_layer : rs.first_layer + rs.num_layers],
             }
-            rt = TtPrefillRuntime(mesh_device, config, state_dict, rt_config)
+            rt = TtGlm54Runtime(mesh_device, config, state_dict, rt_config)
             types = stage_indexer_types(config, loop_passes or ())
             n_index = sum(1 for t in types[rs.first_layer : rs.first_layer + rs.num_layers] if t == "full")
             slots = rt_config.cache_num_users

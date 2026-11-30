@@ -9,7 +9,7 @@
   common/prefill/tests/test_pass_schedule.py's.
 * G2 builds its loop layers 'shared' (no indexer, no index cache) and injects pass-1 layer L's own top-k set (A5).
 * The glm_5_4 adapter reads GLM-5.3's TTNN cache directory and never creates one of its own.
-* TtPrefillTransformer runs exactly its stage's steps, gates and ack ids.
+* TtGlm54Transformer runs exactly its stage's steps, gates and ack ids.
 """
 
 import pytest
@@ -122,7 +122,7 @@ def test_adapter_gates_are_the_synthetic_seed_gates():
         assert all((got[k] == want[k]).all() for k in want)
 
 
-# --- TtPrefillTransformer at each stage (host: the gates are stand-ins, no blocks are built) ---
+# --- TtGlm54Transformer at each stage (host: the gates are stand-ins, no blocks are built) ---
 
 
 class _Gate:
@@ -133,10 +133,10 @@ class _Gate:
 
 
 def _stage(monkeypatch, first, n, loop_passes, **kw):
-    import models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer as tpt
+    import models.demos.deepseek_v3_d_p.tt.glm54.transformer as tpt
 
     monkeypatch.setattr(tpt, "TtDampGate", _Gate)
-    t = tpt.TtPrefillTransformer.__new__(tpt.TtPrefillTransformer)
+    t = tpt.TtGlm54Transformer.__new__(tpt.TtGlm54Transformer)
     t.first_layer_idx, t.num_layers, t.kv_only_last_layer = first, n, kw.get("kv_only_last_layer", False)
     t._loop_passes = loop_passes
     t.mesh_device = None
@@ -160,10 +160,10 @@ def test_transformer_runs_each_stage_and_its_gate(monkeypatch):
 
 
 def test_transformer_handoff_roles():
-    import models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer as tpt
+    import models.demos.deepseek_v3_d_p.tt.glm54.transformer as tpt
 
     def roles(loop_passes, gates):
-        t = tpt.TtPrefillTransformer.__new__(tpt.TtPrefillTransformer)
+        t = tpt.TtGlm54Transformer.__new__(tpt.TtGlm54Transformer)
         t._loop_passes, t.loop_gates, t._loop_count = loop_passes, gates, 2
         return t.sends_loop_handoff, t.receives_loop_handoff
 
@@ -200,7 +200,7 @@ def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring):
 
 def test_glm53_stage_slot_length_is_max_seq_len():
     from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
-    from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import stage_kv_cache_seq_len
+    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len
 
     config = glm_5_3_hf_config()
     assert [stage_kv_cache_seq_len(config, first, n, None, 1064960, 5120) for first, n in [(0, 78), (54, 24)]] == [

@@ -154,17 +154,13 @@ class MLAPrefillAdapter(PrefillModelAdapter):
         ), f"tp_shard_kv requested but model {self.name!r} does not support it (supports_tp_shard_kv=False)"
         return params.tp_shard_kv
 
-    def loop_gate_weights(self, hf_config) -> Optional[list]:
-        """Host weights of a looped model's damp gates, one dict per loop pass; None for a model without a loop."""
-        return None
-
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         """Construct the MLA model and return the runtime. The runtime (TtPrefillRuntime)
         is stateless w.r.t. the KV cache — the engine allocates it (allocate_kv_cache) and
         passes it into each runtime call; the runtime knows the layout to read/write it."""
         from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
         from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-        from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
+        from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
         # Per-axis CCL topology derived from the opened fabric: Ring on a physically-wrapped axis
         # (FABRIC_2D_TORUS_{X,Y,XY}), Linear otherwise. Querying the active fabric keeps topology
@@ -206,9 +202,16 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             tp_shard_kv=True if self._dense_tp_shard_kv(params) else None,
             build_missing_cache=self.builds_missing_weight_cache,
             hf_model_path=self.hf_model_path,
-            loop_passes=params.loop_passes,
-            loop_gates=self.loop_gate_weights(hf_config),
         )
+        return self._new_runtime(
+            mesh_device=mesh_device, hf_config=hf_config, params=params, runtime_config=runtime_config
+        )
+
+    def _new_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams, runtime_config):
+        """The runtime over ``runtime_config`` (cache-only: empty state_dict). A model with its own runtime class
+        (GLM-5.4) overrides this."""
+        from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
         return TtPrefillRuntime(
             mesh_device=mesh_device,
             hf_config=hf_config,

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only: which block order TtPrefillTransformer runs (``_build_schedule``), without building blocks.
+"""Host-only: which block order TtGlm54Transformer runs (``_build_schedule``), without building blocks.
 
 A config without loop fields (GLM-5.3 and every other model) and a GLM-5.4 stage slice that holds no loop layer run
 each block once, in order, as before the loop existed. A slice holding the whole loop runs the reference
@@ -16,11 +16,11 @@ import pytest
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import LoopStep
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
-from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
+from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 
 
 def _schedule(config, first_layer_idx, num_layers, state_dict=None, kv_only_last_layer=False, loop_passes=None):
-    t = TtPrefillTransformer.__new__(TtPrefillTransformer)
+    t = TtGlm54Transformer.__new__(TtGlm54Transformer)
     t.first_layer_idx, t.num_layers, t.kv_only_last_layer = first_layer_idx, num_layers, kv_only_last_layer
     t._loop_passes = loop_passes
     t.mesh_device = None  # gates are never built on these paths

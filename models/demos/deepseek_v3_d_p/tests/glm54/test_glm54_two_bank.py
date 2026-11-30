@@ -3,7 +3,7 @@
 
 """GLM-5.4 loop pass-2 two-bank sparse MLA (A2-A6) with its window carried across chunks and user slots, on device.
 
-Module level (``ttMLA(loop_pass2=True)``, ``forward(loop_pass2=True)``), as G2 builds it: two loop layers on one
+Module level (``TtGlm54LoopMLA``, ``forward_pass2``), as G2 builds it: two loop layers on one
 8x4 torus-xy mesh, tier-1 MLA weights (``glm_random_mla_weights``, the draw ``glm54_tier1_weights`` makes; layer 2
 owns an indexer here so pass 1 produces a second top-k set). Per chunk:
 
@@ -40,6 +40,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_con
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
+from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -313,9 +314,7 @@ class _Stage:
         )
         self.pass1 = {L: ttMLA(self.config, self.weights[L], mesh_device, layer_idx=L, **common) for L in LOOP_LAYERS}
         p2 = _pass2_config(self.config)
-        self.pass2 = {
-            L: ttMLA(p2, self.weights[L], mesh_device, layer_idx=L, loop_pass2=True, **common) for L in LOOP_LAYERS
-        }
+        self.pass2 = {L: TtGlm54LoopMLA(p2, self.weights[L], mesh_device, layer_idx=L, **common) for L in LOOP_LAYERS}
         self.cache = init_mla_kv_cache(
             cache_format=self.kv_format,
             hf_config=self.config,
@@ -411,7 +410,7 @@ class _Stage:
         return sets
 
     def pass2_forward(self, layer, slot, start, end, sets, hidden=None, metadata=None):
-        return self.pass2[layer].forward(
+        return self.pass2[layer].forward_pass2(
             hidden if hidden is not None else self.to_device(_chunk_rows(slot, layer, 2, start, end), start),
             self.rope,
             self.cache,
@@ -421,7 +420,6 @@ class _Stage:
             actual_end=None if metadata is not None else end,
             indexer_indices=sets[pass1_index_set(self.config, layer)],
             metadata=metadata,
-            loop_pass2=True,
         )
 
 
@@ -683,7 +681,7 @@ def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
         for slot, start, end in schedule:
             sets = stage.pass1_chunk(slot, start, end)
             for L, next_step in zip(LOOP_LAYERS, (PushStep(layer_offset=1), None)):
-                out = stage.pass2[L].forward(
+                out = stage.pass2[L].forward_pass2(
                     stage.to_device(_chunk_rows(slot, L, 2, start, end), start),
                     stage.rope,
                     stage.cache,
@@ -692,7 +690,6 @@ def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
                     actual_start=start,
                     actual_end=end,
                     indexer_indices=sets[0],  # both layers on the first layer's set: the second is its follower
-                    loop_pass2=True,
                     next_step=next_step,
                 )
                 outs.append(stage.output_to_torch(out, start))
