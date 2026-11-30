@@ -8,10 +8,16 @@ Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `
 on a LoudBox (2x4) the tests use the first row. Patches are put in window order (each 2x2 merge
 window's four patches consecutive), padded to 67,584 rows and split along the ring, so the merger is a
 reshape on each chip. Attention is ring attention with the padding masked; everything else is
-sequence parallel. Weights are bf16 and replicated. Activations are currently bf16 in DRAM, except the encoder's
-residual stream, which is fp32 (`tt/vision_block.py`). All matmuls accumulate in fp32. The encoder's
+sequence parallel. Weights are bf16 and replicated. Activations are bf16, except the encoder's residual
+stream, which is fp32 (`tt/vision_block.py`). Activations are in DRAM, except in the encoder blocks: the
+norm outputs, the wo and fc1 outputs and the RoPE tables for each layer's RoPE calls are in L1, and none
+is allocated while a ring attention runs. All matmuls accumulate in fp32. The encoder's
 linears (wqkv, wo, fc0, fc1) are HiFi3 with packer L1 accumulation, and ring attention is HiFi3 with
 the approximate exp (`tt/model_config.py`); the norms, patch embed and projector are HiFi4.
+The linears run `ttnn.experimental.minimal_matmul`, except patch embed, which runs `ttnn.linear`
+with a 2D program config (`tt/linear.py`), with per-layer block sizes in `tt/model_config.py`. The
+encoder norms, which cast the fp32 residual stream to bf16, and the final norm run
+`ttnn.experimental.dit_fused_distributed_rmsnorm` without a cluster axis (`tt/rms_norm.py`).
 
 ## Structure
 
@@ -34,7 +40,7 @@ the weights with `reference/checkpoint.py` (`torch` and `safetensors`) and build
 | `tt/model_config.py` | `MoonViTConfig`, the grid check, `VisionParallel`, the compute kernel config |
 | `tt/module.py` | `Module`, `ModuleList`, `Parameter`, state-dict loading, `save`/`load`, `load_cached` |
 | `tt/linear.py`, `tt/rms_norm.py` | The leaf layers |
-| `tt/ccl.py` | `ParallelFactor` and `TT_CCL` (links, topology, ring-attention semaphores and buffers), and the ring's fabric config and link count |
+| `tt/ccl.py` | `ParallelFactor` and `TT_CCL` (links, topology, ring-attention semaphores and buffers), and the ring's fabric config, fabric packet size and link count |
 | `tt/device_input.py` | `DeviceInput`: a per-image input allocated once and rewritten in place, so a trace can replay it. Its host side is a staging buffer in the device's byte layout that a host tensor borrows; a write fills only the new rows, clears the rows the last write left, and copies with no ttnn conversion |
 | `tt/patch_embed.py`, `rope.py`, `vision_attention.py`, `vision_mlp.py`, `vision_block.py` | One TT module per encoder part |
 | `tt/patch_merger.py`, `tt/projector.py` | `TT_Patch_Merger` (no weights) and `TT_Projector` |

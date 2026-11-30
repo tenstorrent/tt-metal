@@ -127,13 +127,18 @@ class KimiK3Media:
 
     @property
     def device_params(self) -> dict:
-        """How the service opens the mesh: the ring's fabric, and DRAM for the one captured trace.
+        """How the service opens the mesh: the ring's fabric and its router config (the packet size, passed to
+        `ttnn.set_fabric_config` as `router_config`), and DRAM for the one captured trace.
 
         Reading it imports ttnn (the fabric config is a ttnn enum); prepare, expansion and stored_nbytes do not."""
-        from models.experimental.kimi_k3_moonvit_v2.tt.ccl import RING_FABRIC_CONFIG
+        from models.experimental.kimi_k3_moonvit_v2.tt.ccl import RING_FABRIC_CONFIG, ring_fabric_router_config
         from models.experimental.kimi_k3_moonvit_v2.tt.trace import TRACE_REGION_SIZE
 
-        return {"fabric_config": RING_FABRIC_CONFIG, "trace_region_size": TRACE_REGION_SIZE}
+        return {
+            "fabric_config": RING_FABRIC_CONFIG,
+            "fabric_router_config": ring_fabric_router_config(),
+            "trace_region_size": TRACE_REGION_SIZE,
+        }
 
     def __init__(self, hf_config: dict):
         # Raises for a vision_config that is not MoonViT-V2.
