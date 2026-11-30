@@ -341,7 +341,11 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     for (auto* device : mesh->get_devices()) {
         same_noc = same_noc && device->worker_core_from_logical_core(c.core) == noc;
     }
-    c.remote = c.on && same_noc && args.ring_size > 1 && !args.all_gather_operation_attributes.full_mesh &&
+    // Wormhole: the cross-device exchange compiled into the gather writer (RING_ATTENTION_BALANCE) puts that NCRISC
+    // kernel past WH's 16 KB instruction RAM, so Wormhole balances within each device only.
+    const bool writer_fits = mesh->arch() != tt::ARCH::WORMHOLE_B0;
+    c.remote = c.on && writer_fits && same_noc && args.ring_size > 1 &&
+               !args.all_gather_operation_attributes.full_mesh &&
                tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh)) &&
                scratch(args.ring_size) <= kMaxScratchBytes && same_dram_banks_on_every_device(mesh);
     c.devices = c.remote ? static_cast<uint32_t>(args.ring_size) : 1u;
