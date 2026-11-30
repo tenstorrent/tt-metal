@@ -457,8 +457,20 @@ protected:
     std::unique_ptr<tt::umd::DeviceEventReader> events_;
 };
 
-// Baseline: a Tensix kernel's message lands like the BRISC halt handler's.
-TEST_F(ArcPmmCoreTypeTest, TensixPhysicalCoordsLand) { expect_physical_coords_land(tensix_sender()); }
+// Baseline: a Tensix kernel's message lands like the BRISC halt handler's. Past a harvested column a Tensix's physical
+// and translated coordinates differ, so ARC must convert them to read the record: sends from the first such core too.
+TEST_F(ArcPmmCoreTypeTest, TensixPhysicalCoordsLand) {
+    expect_physical_coords_land(tensix_sender());
+    const CoreCoord grid = mesh_device_->compute_with_storage_grid_size();
+    for (uint32_t x = 1; x < grid.x; x++) {
+        const Sender s = tensix_sender(CoreCoord{x, 0});
+        if (noc0(s) != translated(s)) {
+            expect_physical_coords_land(s);
+            return;
+        }
+    }
+    log_info(tt::LogTest, "Every Tensix in row 0 has the same physical and translated coordinates");
+}
 
 TEST_F(ArcPmmCoreTypeTest, EthPhysicalCoordsLand) {
     const std::vector<Sender> senders = eth_senders();
