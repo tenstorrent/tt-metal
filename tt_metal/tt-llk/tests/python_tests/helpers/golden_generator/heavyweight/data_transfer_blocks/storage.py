@@ -336,44 +336,6 @@ def round_to_block_lattice(values: torch.Tensor, magnitude_bits: int) -> torch.T
     return quantized.to(torch.float32).reshape(values.shape)
 
 
-def truncate_to_block_lattice(
-    values: torch.Tensor, magnitude_bits: int, l1_format: DataFormat
-) -> torch.Tensor:
-    """Quantize toward zero onto a block-float lattice.
-
-    Each block takes the largest biased exponent among its datums, and every
-    datum then stores a magnitude weighted
-    ``2 ** (shared - FP32_EXPONENT_BIAS - (magnitude_bits - 1))``. Flooring that
-    magnitude is the whole conversion, since the leading bit is stored rather
-    than implied and there is nothing left to normalise.
-    """
-    wide = values.to(torch.float32)
-    if wide.numel() % BFP_BLOCK_SIZE:
-        raise ValueError(
-            f"{l1_format} shares one exponent across {BFP_BLOCK_SIZE} datums, "
-            f"so {wide.numel()} datums is not a whole number of blocks."
-        )
-    blocks = wide.reshape(-1, BFP_BLOCK_SIZE)
-    raw = blocks.contiguous().view(torch.int32)
-    # Every datum arriving here has a real exponent, because Dest flushes
-    # subnormals before the packer reads it. An exponent field of zero would
-    # mean the leading bit below is fabricated rather than stored.
-    shared = ((raw >> FP32_MANTISSA_BITS) & 0xFF).amax(dim=1, keepdim=True)
-    # float64 for the step and the division: a block of small exponents puts
-    # the step below float32's smallest normal, where it would flush to zero
-    # and the division would hand back an infinity.
-    weight = shared - FP32_EXPONENT_BIAS - (magnitude_bits - 1)
-    step = torch.pow(2.0, weight.double())
-    magnitude = torch.clamp(
-        torch.floor(blocks.double().abs() / step), max=(1 << magnitude_bits) - 1
-    )
-    quantized = torch.sign(blocks.double()) * magnitude * step
-    # A magnitude that floors to zero drops its sign. The codecs do the same,
-    # because the unpacker reads a sign bit over a zero magnitude as -inf.
-    quantized = torch.where(magnitude == 0, torch.zeros_like(quantized), quantized)
-    return quantized.to(torch.float32).reshape(values.shape)
-
-
 def truncate_to_l1_lattice(
     values: torch.Tensor, l1_format: DataFormat
 ) -> Optional[torch.Tensor]:
@@ -383,12 +345,10 @@ def truncate_to_l1_lattice(
     format cannot hold lands the value on that format's lattice, so the codec's
     own conversion afterwards has nothing left to round.
 
-    Returns None for a format whose lattice this module does not describe,
-    which today means the MX family and its per-block scale.
+    Returns None for a format whose lattice this module does not describe: the
+    MX family, and the block floats, which go through
+    :func:`round_to_block_lattice` instead.
     """
-    block_bits = L1_BLOCK_MAGNITUDE_BITS.get(l1_format)
-    if block_bits is not None:
-        return truncate_to_block_lattice(values, block_bits, l1_format)
     keep = L1_MANTISSA_BITS.get(l1_format)
     if keep is None:
         return None
