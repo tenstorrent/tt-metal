@@ -235,13 +235,43 @@ def test_view_docstring_blackhole_inputs(dtype, layout, buffer_type, device):
     assert_exact(expected, ttnn.to_torch(ttnn.to_dtype(output.cpu(), ttnn.float32)))
 
 
-def test_view_rejects_over_padded_tile_input(device, expect_error):
-    """A TILE input padded past the next multiple of 32 is outside the ttnn.view docstring. The op raises instead of
-    returning a view that reads the wrong tiles."""
-    input_tensor = ttnn.from_torch(torch.ones(2, 16, 64), dtype=ttnn.bfloat16, device=device)
+@pytest.mark.parametrize(
+    "shape, padded_shape, view_shape",
+    [
+        ((2, 16, 64), (2, 64, 64), (1, 2, 16, 64)),
+        ((2, 32, 64), (2, 64, 64), (2, 1, 32, 64)),
+        ((2, 16, 40), (2, 64, 96), (1, 2, 16, 40)),
+    ],
+    ids=["height", "aligned-height", "both"],
+)
+def test_view_docstring_over_padded_tile_input(shape, padded_shape, view_shape, device):
+    """The ttnn.view docstring allows a TILE input padded past the next multiple of 32, as
+    ttnn.tilize_with_val_padding gives, with a `shape` that keeps its last two dimensions: the view shares its buffer
+    and holds the input's values."""
+    # ttnn.tilize_with_val_padding's docstring leaves NaN and -0.0 out of a BFLOAT16 input.
+    torch_input = full_range_input(shape, ttnn.bfloat16, nan=False, negative_zero=False)
+    row_major = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, device=device)
+    input_tensor = ttnn.tilize_with_val_padding(row_major, list(padded_shape), 0.0)
+    assert tuple(input_tensor.padded_shape) == padded_shape
+    values = ttnn.to_torch(input_tensor)
+
+    output = ttnn.view(input_tensor, view_shape)
+
+    assert tuple(output.shape) == view_shape
+    assert output.buffer_address() == input_tensor.buffer_address()
+    assert_exact(values.reshape(view_shape), ttnn.to_torch(output))
+
+
+def test_view_rejects_over_padded_tile_input_with_a_new_second_to_last_dim(device, expect_error):
+    """A TILE input padded past the next multiple of 32 must keep its second-to-last dimension in the ttnn.view
+    docstring: its slices have padding rows between them, which a view can't skip, so the op raises instead of
+    reading the padding as values."""
+    input_tensor = ttnn.from_torch(torch.ones(2, 32, 64), dtype=ttnn.bfloat16, device=device)
     over_padded = ttnn.tilize_with_val_padding(input_tensor, [2, 64, 64], 0.0)
-    with expect_error(RuntimeError, "padded only up to the next tile multiple"):
-        ttnn.view(over_padded, (1, 2, 16, 64))
+    with expect_error(RuntimeError, "padded past the next tile multiple"):
+        ttnn.view(over_padded, (64, 64))
+    with expect_error(RuntimeError, "padded past the next tile multiple"):
+        ttnn.view(over_padded, [-1, 64])
 
 
 def test_view_rejects_a_16x32_tile_input_it_cannot_view(device, expect_error):
