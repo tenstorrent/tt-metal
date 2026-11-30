@@ -33,7 +33,7 @@ void bind_nlp_create_qkv_heads(nb::module_& mod) {
     ttnn::bind_function<"nlp_create_qkv_heads", "ttnn.experimental.">(
         mod,
         R"doc(
-            Shuffles [B, 1, S, 3 * head_dim * num_heads] fused qkv matrix into 3 Q, K, and V heads with shapes [B, num_heads, S, head_dim], [B, num_kv_heads, head_dim, S], and [B, num_kv_heads, S, head_dim]. If optional ``input_kv`` tensor is provided, K and V will be created from ``input_kv`` and ``input`` should have shape [B, 1, S, head_dim * num_heads] instead. ``num_kv_heads`` defaults to ``num_heads`` if not provided. An additional transpose along the last two dims is performed by default for K heads, but this can be skipped with ``transpose_k_heads=false``. With ``kv_tied=true`` the input carries one K/V section instead of two and V is read from the same columns as K. In fused mode this width must be unambiguous for tied layout and not simultaneously match the untied section count. With ``runtime_rows=True`` an interleaved input's row count is a runtime word of the program, so one program serves every sequence length of a given width and dtype; the flag is ignored for sharded input.
+            Shuffles [B, 1, S, 3 * head_dim * num_heads] fused qkv matrix into 3 Q, K, and V heads with shapes [B, num_heads, S, head_dim], [B, num_kv_heads, head_dim, S], and [B, num_kv_heads, S, head_dim]. If optional ``input_kv`` tensor is provided, K and V will be created from ``input_kv`` and ``input`` should have shape [B, 1, S, head_dim * num_heads] instead. ``num_kv_heads`` defaults to ``num_heads`` if not provided. An additional transpose along the last two dims is performed by default for K heads, but this can be skipped with ``transpose_k_heads=false``. With ``kv_tied=true`` the input carries one K/V section instead of two and V is read from the same columns as K. In fused mode this width must be unambiguous for tied layout and not simultaneously match the untied section count. With ``runtime_rows=True`` an interleaved input's row count is a runtime word of the program, so one program serves every sequence length of a given width and dtype; the flag is ignored for sharded input. ``sub_core_grids`` runs the op on those cores only; it needs an interleaved input and a head_dim that is a multiple of 32.
         )doc",
         &ttnn::experimental::nlp_create_qkv_heads,
         nb::arg("input").noconvert(),
@@ -45,7 +45,8 @@ void bind_nlp_create_qkv_heads(nb::module_& mod) {
         nb::arg("kv_tied").noconvert() = false,
         nb::arg("memory_config").noconvert() = nb::none(),
         nb::arg("output_tensors").noconvert() = nb::none(),
-        nb::arg("runtime_rows").noconvert() = false);
+        nb::arg("runtime_rows").noconvert() = false,
+        nb::arg("sub_core_grids") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::transformer::detail

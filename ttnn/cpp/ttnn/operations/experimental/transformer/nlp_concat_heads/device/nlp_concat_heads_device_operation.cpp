@@ -42,6 +42,9 @@ void NLPConcatHeadsDeviceOperation::validate_on_program_cache_miss(
         input_tensor.layout());
 
     if (input_tensor.is_sharded()) {
+        // The sharded program runs where the shards are.
+        TT_FATAL(
+            !args.sub_core_grids.has_value(), "nlp_concat_heads does not support sub_core_grids with a sharded input");
         TT_FATAL(
             input_tensor.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED,
             "Input tensor memory layout must not be WIDTH_SHARDED but got {}",
@@ -78,6 +81,10 @@ void NLPConcatHeadsDeviceOperation::validate_on_program_cache_miss(
             args.output_mem_config.memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
             "Output memory config layout must be INTERLEAVED but got {}",
             args.output_mem_config.memory_layout());
+        // An empty set would give the runtime_rows program no cores, so it would never run.
+        TT_FATAL(
+            !args.sub_core_grids.has_value() || args.sub_core_grids->num_cores() > 0,
+            "nlp_concat_heads needs a non-empty sub_core_grids");
     }
 }
 
@@ -145,12 +152,16 @@ NLPConcatHeadsDeviceOperation::tensor_return_value_t NLPConcatHeadsDeviceOperati
 namespace ttnn::prim {
 
 Tensor nlp_concat_heads(
-    const Tensor& input_tensor, const std::optional<MemoryConfig>& memory_config, bool runtime_rows) {
+    const Tensor& input_tensor,
+    const std::optional<MemoryConfig>& memory_config,
+    bool runtime_rows,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     using OperationType = ttnn::experimental::prim::NLPConcatHeadsDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
         .output_mem_config = memory_config.value_or(input_tensor.memory_config()),
         .runtime_rows = runtime_rows,
+        .sub_core_grids = sub_core_grids,
     };
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, input_tensor);

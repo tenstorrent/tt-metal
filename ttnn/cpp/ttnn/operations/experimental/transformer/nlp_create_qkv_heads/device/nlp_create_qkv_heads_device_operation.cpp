@@ -103,6 +103,10 @@ void NlpCreateHeadsDeviceOperation::validate_on_program_cache_miss(
         }
     }
     if (input_tensor.is_sharded()) {
+        // The sharded program runs where the shards are.
+        TT_FATAL(
+            !operation_attributes.sub_core_grids.has_value(),
+            "nlp_create_qkv_heads does not support sub_core_grids with a sharded input");
         TT_FATAL(
             input_tensor.shard_spec().value().shape[0] ==
                 input_tensor.physical_volume() / input_tensor.padded_shape()[-1],
@@ -182,6 +186,10 @@ void NlpCreateHeadsDeviceOperation::validate_on_program_cache_miss(
             operation_attributes.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
             "Output memory config layout must be INTERLEAVED but got {}",
             operation_attributes.output_mem_config.memory_layout());
+        // An empty set would give the runtime_rows program no cores, so it would never run.
+        TT_FATAL(
+            !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
+            "nlp_create_qkv_heads needs a non-empty sub_core_grids");
     }
 
     if (tensor_args.input_tensor_kv.has_value()) {
@@ -272,6 +280,7 @@ ttsl::hash::hash_t NlpCreateHeadsDeviceOperation::compute_program_hash(
         operation_attributes.output_mem_config,
         operation_attributes.q_head_split,
         operation_attributes.runtime_rows,
+        operation_attributes.sub_core_grids,
         hash_spec_without_rows(tensor_args.input_tensor_q),
         hash_spec_without_rows(tensor_args.input_tensor_kv),
         tensor_args.optional_output_tensors.size());
@@ -404,7 +413,8 @@ std::tuple<Tensor, Tensor, Tensor> nlp_create_qkv_heads(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<std::vector<std::optional<Tensor>>>& optional_output_tensors,
     std::optional<uint32_t> q_head_split,
-    bool runtime_rows) {
+    bool runtime_rows,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     using OperationType = ttnn::operations::experimental::transformer::NlpCreateHeadsDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -415,7 +425,8 @@ std::tuple<Tensor, Tensor, Tensor> nlp_create_qkv_heads(
         .kv_tied = kv_tied,
         .output_mem_config = memory_config.value_or(input_tensor_q.memory_config()),
         .q_head_split = q_head_split,
-        .runtime_rows = runtime_rows};
+        .runtime_rows = runtime_rows,
+        .sub_core_grids = sub_core_grids};
     auto tensor_args = OperationType::tensor_args_t{
         .input_tensor_q = input_tensor_q,
         .input_tensor_kv = input_tensor_kv,

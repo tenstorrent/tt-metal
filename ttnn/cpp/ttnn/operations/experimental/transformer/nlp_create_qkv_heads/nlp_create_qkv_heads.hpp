@@ -20,7 +20,8 @@ std::tuple<Tensor, Tensor, Tensor> nlp_create_qkv_heads(
     bool kv_tied = false,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<std::vector<std::optional<Tensor>>>& optional_output_tensors = std::nullopt,
-    bool runtime_rows = false);
+    bool runtime_rows = false,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
 // Q-only head creation with two tile-aligned channel outputs, without materializing full heads.
 std::tuple<Tensor, Tensor> nlp_create_q_heads_split(

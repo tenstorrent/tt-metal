@@ -44,17 +44,21 @@ InterleavedWorkSplit build_interleaved_work_split(
     const auto& input_shape = input_tensor.padded_shape();
     const CoreCoord grid = input_tensor.device()->compute_with_storage_grid_size();
     const uint32_t num_cores_y = grid.y;
+    // The work goes to sub_core_grids when given, else to the device grid from (0, 0).
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
+    const uint32_t max_cores = sub_core_grids.has_value() ? sub_core_grids->num_cores() : grid.x * grid.y;
     const uint32_t sequence_blocks = input_shape[0] * input_shape[1] * input_shape[2] / TILE_HEIGHT;
     // Split heads only when the sequence split would leave cores idle. A block is then one (batch, head, row) of
     // one output: Q heads first, then K, then V.
     const bool q_only = operation_attributes.num_kv_heads == 0;
     const uint32_t head_slots = operation_attributes.num_q_heads + 2 * operation_attributes.num_kv_heads;
-    const bool head_parallel =
-        head_slots > 1 && !operation_attributes.transpose_k_heads && sequence_blocks < grid.x * grid.y &&
-        (q_only || (!input_tensor_kv_present && !operation_attributes.q_head_split.has_value()));
+    const bool head_parallel = head_slots > 1 && !operation_attributes.transpose_k_heads &&
+                               sequence_blocks < max_cores &&
+                               (q_only || (!input_tensor_kv_present && !operation_attributes.q_head_split.has_value()));
     const uint32_t num_blocks = sequence_blocks * (head_parallel ? head_slots : 1);
     auto [num_cores, all_cores, core_group_1, core_group_2, blocks_group_1, blocks_group_2] =
-        tt::tt_metal::split_work_to_cores(grid, num_blocks);
+        sub_core_grids.has_value() ? tt::tt_metal::split_work_to_cores(*sub_core_grids, num_blocks)
+                                   : tt::tt_metal::split_work_to_cores(grid, num_blocks);
 
     InterleavedWorkSplit split;
     split.head_parallel = head_parallel;
@@ -63,9 +67,16 @@ InterleavedWorkSplit build_interleaved_work_split(
     split.core_group_2 = std::move(core_group_2);
     split.num_blocks_per_core_group_1 = blocks_group_1;
     split.num_blocks_per_core_group_2 = blocks_group_2;
-    split.cores.reserve(num_cores);
-    for (uint32_t i = 0; i < num_cores; ++i) {
-        split.cores.push_back(CoreCoord{i / num_cores_y, i % num_cores_y});
+    if (sub_core_grids.has_value()) {
+        // Group 1, then group 2, in the order split_work_to_cores walked them.
+        split.cores = corerange_to_cores(split.core_group_1);
+        const auto group_2_cores = corerange_to_cores(split.core_group_2);
+        split.cores.insert(split.cores.end(), group_2_cores.begin(), group_2_cores.end());
+    } else {
+        split.cores.reserve(num_cores);
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            split.cores.push_back(CoreCoord{i / num_cores_y, i % num_cores_y});
+        }
     }
     return split;
 }

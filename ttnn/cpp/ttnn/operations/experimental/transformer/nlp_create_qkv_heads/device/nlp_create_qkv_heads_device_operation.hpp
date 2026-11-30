@@ -30,6 +30,8 @@ struct NlpCreateHeadsDeviceOperation {
         // Interleaved input only: the row count is a runtime arg and one program serves every sequence
         // length of a given width and dtype. Ignored for sharded input. Default: one program per row count.
         bool runtime_rows = false;
+        // Interleaved input only: the program runs on these cores. Default: the device grid.
+        std::optional<CoreRangeSet> sub_core_grids;
     };
 
     struct tensor_args_t {
@@ -71,7 +73,8 @@ struct NlpCreateHeadsDeviceOperation {
             const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
     };
 
-    // Interleaved with runtime_rows: full grid, per-core row split derived on device from one runtime word.
+    // Interleaved with runtime_rows: full grid (or sub_core_grids), per-core row split derived on device from one
+    // runtime word.
     struct InterleavedRuntimeRows {
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
@@ -122,5 +125,6 @@ std::tuple<Tensor, Tensor, Tensor> nlp_create_qkv_heads(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<std::vector<std::optional<Tensor>>>& optional_output_tensors = std::nullopt,
     std::optional<uint32_t> q_head_split = std::nullopt,
-    bool runtime_rows = false);
+    bool runtime_rows = false,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 }  // namespace ttnn::prim
