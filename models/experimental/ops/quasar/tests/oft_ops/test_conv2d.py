@@ -186,7 +186,13 @@ def _run_conv(
     l1acc=False,
     shard="hs",
 ):
-    """``w_dt``: weights dtype; ``l1acc``: packer_l1_acc; ``shard``: ``"hs"`` or ``None`` (conv picks)."""
+    """``w_dt``: weights dtype; ``l1acc``: packer_l1_acc; ``shard``: ``"hs"`` or ``None`` (conv picks).
+
+    bfloat8_b (``"bfp8"``) runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see
+    ``op_utils.bf8_dtype``); on Quasar a bfloat8_b case without one is an expected failure.
+    """
+    U.xfail_bf8_on_quasar(in_dt, out_dt, w_dt)
+    in_dtype, out_dtype, w_dtype = U.bf8_dtype(in_dt), U.bf8_dtype(out_dt), U.bf8_dtype(w_dt)
     w = hw
     torch_dtype = torch.float32 if in_dt == "fp32" else torch.bfloat16
     x_nhwc = torch.randn(1, h, w, in_ch).to(torch_dtype)
@@ -194,10 +200,10 @@ def _run_conv(
     bias_t = torch.randn(1, 1, 1, out_ch).to(torch.bfloat16) if bias else None
 
     if in_rm:
-        tt_input = U.to_tt(x_nhwc, mesh, dtype=U.DTYPES[in_dt], layout=ttnn.ROW_MAJOR_LAYOUT)
+        tt_input = U.to_tt(x_nhwc, mesh, dtype=in_dtype, layout=ttnn.ROW_MAJOR_LAYOUT)
     else:
-        tt_input = U.to_tt(x_nhwc.reshape(1, 1, h * w, in_ch), mesh, dtype=U.DTYPES[in_dt], layout=ttnn.TILE_LAYOUT)
-    # Reference on what the device holds (bfloat8_b-quantized input where applicable).
+        tt_input = U.to_tt(x_nhwc.reshape(1, 1, h * w, in_ch), mesh, dtype=in_dtype, layout=ttnn.TILE_LAYOUT)
+    # Reference on what the device holds (block-float-quantized input where applicable).
     x_seen = U.seen(tt_input, x_nhwc, mesh).permute(0, 3, 1, 2)
     ref = torch.nn.functional.conv2d(
         x_seen.float(),
@@ -212,7 +218,7 @@ def _run_conv(
     ref_nhwc = ref.permute(0, 2, 3, 1).reshape(out_h * out_w, out_ch)
 
     conv_config = ttnn.Conv2dConfig(
-        weights_dtype=U.DTYPES[w_dt],
+        weights_dtype=w_dtype,
         shard_layout=_SHARD[shard],
         activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU) if relu else None,
         output_layout=ttnn.ROW_MAJOR_LAYOUT if out_rm else ttnn.TILE_LAYOUT,
@@ -242,33 +248,45 @@ def _run_conv(
         else ttnn.Conv2dL1FullSliceConfig
     )
 
-    tt_out, [tt_out_h, tt_out_w] = U.op("conv2d")(
-        input_tensor=tt_input,
-        weight_tensor=ttnn.from_torch(weight, dtype=ttnn.bfloat16),
-        bias_tensor=ttnn.from_torch(bias_t, dtype=ttnn.bfloat16) if bias else None,
-        in_channels=in_ch,
-        out_channels=out_ch,
-        device=mesh,
-        kernel_size=(kernel, kernel),
-        stride=(stride, stride),
-        padding=(pad, pad),
-        dilation=(1, 1),
-        groups=1,
-        batch_size=1,
-        input_height=h,
-        input_width=w,
-        conv_config=conv_config,
-        compute_config=compute_config,
-        slice_config=slice_config,
-        dtype=U.DTYPES[out_dt],
-        return_output_dim=True,
-    )
+    try:
+        tt_out, [tt_out_h, tt_out_w] = U.op("conv2d")(
+            input_tensor=tt_input,
+            weight_tensor=ttnn.from_torch(weight, dtype=ttnn.bfloat16),
+            bias_tensor=ttnn.from_torch(bias_t, dtype=ttnn.bfloat16) if bias else None,
+            in_channels=in_ch,
+            out_channels=out_ch,
+            device=mesh,
+            kernel_size=(kernel, kernel),
+            stride=(stride, stride),
+            padding=(pad, pad),
+            dilation=(1, 1),
+            groups=1,
+            batch_size=1,
+            input_height=h,
+            input_width=w,
+            conv_config=conv_config,
+            compute_config=compute_config,
+            slice_config=slice_config,
+            dtype=out_dtype,
+            return_output_dim=True,
+        )
+    except RuntimeError as exc:
+        # Height-sharded conv keeps the whole weight matrix in each core's L1. The largest layers'
+        # bfloat8_b weights fit there, but the 2-byte bfloat16 stand-in can not (e.g. W: 4608 x 512).
+        # Quasar (DFB) and Wormhole / Blackhole (circular buffer) word the out-of-L1 error differently.
+        out_of_l1 = any(m in str(exc) for m in ("exceeds Tensix unreserved L1 size", "beyond max L1 size"))
+        if w_dtype == ttnn.bfloat16 and w_dt == "bfp8" and out_of_l1:
+            pytest.xfail(
+                "bfloat16 stand-in weights do not fit in L1 for this conv; run it with "
+                "TTNN_GRAPH_OPS_BF8_AS_MXFP8R or TTNN_GRAPH_OPS_BF8_AS_MXFP8P"
+            )
+        raise
     assert (tt_out_h, tt_out_w) == (out_h, out_w), f"conv output dims {(tt_out_h, tt_out_w)} != torch {(out_h, out_w)}"
 
     out = U.from_tt(tt_out, mesh)
     out = out.reshape(-1, out.shape[-1])[: out_h * out_w, :out_ch]
 
-    pcc = 0.98 if "bfp8" in (in_dt, out_dt, w_dt) else 0.99
+    pcc = 0.98 if any(dt in U.BLOCK_FLOAT_DTYPES for dt in (in_dtype, out_dtype, w_dtype)) else 0.99
     passing, msg = U.comp_pcc(ref_nhwc, out, pcc)
     assert passing, f"conv2d PCC below {pcc}: {msg}"
 
