@@ -44,6 +44,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_unary/fill.h"
+#include "api/debug/assert.h"
 #include "api/compile_time_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "../combine_names.hpp"
@@ -116,6 +117,11 @@ ALWI void sign_magnitude_count_to_float_tile(uint32_t dst_index) {
 
 // fp32 tiles DEST holds at once (fp32 accumulation, half sync: 4)
 constexpr uint32_t kDestTiles = compute_kernel_lib::DEST_AUTO_LIMIT;
+// the tiles of a row's DEST chunk that starts at tile `first`: kDestTiles, fewer in the row's last chunk
+template <uint32_t tiles_per_row>
+constexpr uint32_t chunk_tiles(uint32_t first) {
+    return tiles_per_row - first < kDestTiles ? tiles_per_row - first : kDestTiles;
+}
 constexpr uint32_t kMetaActive = 0x80000000u;
 constexpr uint32_t kMetaEnd = 0xFFFFFFFFu;
 
@@ -174,57 +180,57 @@ void kernel_main() {
             snap_sfpu_init();
         }
     };
-    // output(token) writes one finished token, with the pipeline already switched by begin_output(): its sum as a bf16
-    // row to cb_out (a zero row if the token got no rows - not the stale L1 of its cb_acc slot), then its id to
-    // cb_finished, which tells the writer where the row goes.
-    auto output = [&](uint32_t token) {
-        cb_reserve_back(cb_out, tiles_per_row);
-        if (rows_seen[token] == 0) {
-            fill_tile_init();
-            for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
-                const uint32_t count = tiles_per_row - first < kDestTiles ? tiles_per_row - first : kDestTiles;
-                tile_regs_acquire();
-                for (uint32_t j = 0; j < count; ++j) {
-                    fill_tile(j, 0.0f);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t j = 0; j < count; ++j) {
-                    pack_tile(j, cb_out);
-                }
-                tile_regs_release();
-            }
-            // (fill_tile_init replaced begin_output()'s copy / SFPU setup: put it back for the next output())
-            copy_init(cb_acc);
-            if constexpr (snap) {
-                snap_sfpu_init();
-            }
-        } else {
-            // (cb_acc is reserved once at the start and pushed only at the call's end: its read pointer stays at token
-            // 0's slot, so a token's sum is token * tiles_per_row tiles from it, before and after the push)
-            for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
-                const uint32_t count = tiles_per_row - first < kDestTiles ? tiles_per_row - first : kDestTiles;
-                tile_regs_acquire();
-                for (uint32_t j = 0; j < count; ++j) {
-                    copy_tile(cb_acc, token * tiles_per_row + first + j, j);
-                }
-                if constexpr (snap) {  // the int32 counts back to fp32: count x q
-                    for (uint32_t j = 0; j < count; ++j) {
-                        sign_magnitude_count_to_float_tile<snap_step_bits>(j);
-                    }
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t j = 0; j < count; ++j) {
-                    pack_tile(j, cb_out);
-                }
-                tile_regs_release();
-            }
-        }
+    // finish(token): the token's output row is in cb_out - its id to cb_finished, which tells the writer where it goes
+    auto finish = [&](uint32_t token) {
         cb_push_back(cb_out, tiles_per_row);
         cb_reserve_back(cb_finished, 1);
         PACK((*reinterpret_cast<volatile uint32_t*>(get_local_cb_interface(cb_finished).fifo_wr_ptr << 4) = token));
         cb_push_back(cb_finished, 1);
+    };
+    // output(token) writes one token's sum, with the pipeline already switched by begin_output(): the sum as a bf16 row
+    // to cb_out, then its id to cb_finished.
+    auto output = [&](uint32_t token) {
+        cb_reserve_back(cb_out, tiles_per_row);
+        // (cb_acc is reserved once at the start and pushed only at the call's end: its read pointer stays at token 0's
+        // slot, so a token's sum is token * tiles_per_row tiles from it, before and after the push)
+        for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
+            const uint32_t count = chunk_tiles<tiles_per_row>(first);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < count; ++j) {
+                copy_tile(cb_acc, token * tiles_per_row + first + j, j);
+            }
+            if constexpr (snap) {  // the int32 counts back to fp32: count x q
+                for (uint32_t j = 0; j < count; ++j) {
+                    sign_magnitude_count_to_float_tile<snap_step_bits>(j);
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < count; ++j) {
+                pack_tile(j, cb_out);
+            }
+            tile_regs_release();
+        }
+        finish(token);
+    };
+    // zero_row(token): a token that got no rows (padding) - a zero row, not the stale L1 of its cb_acc slot. Only at
+    // the call's end, after fill_tile_init().
+    auto zero_row = [&](uint32_t token) {
+        cb_reserve_back(cb_out, tiles_per_row);
+        for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
+            const uint32_t count = chunk_tiles<tiles_per_row>(first);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < count; ++j) {
+                fill_tile(j, 0.0f);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < count; ++j) {
+                pack_tile(j, cb_out);
+            }
+            tile_regs_release();
+        }
+        finish(token);
     };
 
     while (true) {
@@ -234,11 +240,13 @@ void kernel_main() {
         if (token == kMetaEnd) {
             break;
         }
+        // (every real token gets exactly top_k rows: one more would add onto a sum already written out - dropped)
+        ASSERT(rows_seen[token] < top_k);
         cb_wait_front(cb_row, tiles_per_row);
         cb_wait_front(cb_w, 1);
         pack_reconfig_l1_acc(rows_seen[token] ? 1 : 0);
         for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
-            const uint32_t count = tiles_per_row - first < kDestTiles ? tiles_per_row - first : kDestTiles;
+            const uint32_t count = chunk_tiles<tiles_per_row>(first);
             tile_regs_acquire();
             if constexpr (snap) {
                 mul_bcast_scalar_init(cb_row, cb_w);
@@ -278,15 +286,23 @@ void kernel_main() {
         }
     }
     // The end of the call: every row is in. Once all the packs are in L1, switch to writing once and write every token
-    // that did not finish early - the padding tokens, which got no rows (a zero row each) - in token order. When every
-    // token finished early, nothing is written here.
+    // that did not finish early, in token order: the padding tokens, which got no rows, a zero row each. A token with
+    // some rows but fewer than top_k breaks the router's invariant (ASSERT with the watcher); without it, its partial
+    // sum is still written rather than dropped. When every token finished early, nothing is written here.
     pack_reconfig_l1_acc(0);
     cb_push_back(cb_acc, n_tokens * tiles_per_row);
     cb_wait_front(cb_acc, n_tokens * tiles_per_row);
     begin_output();
     for (uint32_t token = 0; token < n_tokens; ++token) {
-        if (rows_seen[token] < top_k) {
+        ASSERT(rows_seen[token] == 0 || rows_seen[token] == top_k);
+        if (rows_seen[token] != 0 && rows_seen[token] < top_k) {
             output(token);
+        }
+    }
+    fill_tile_init();
+    for (uint32_t token = 0; token < n_tokens; ++token) {
+        if (rows_seen[token] == 0) {
+            zero_row(token);
         }
     }
 }
