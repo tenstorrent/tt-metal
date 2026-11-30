@@ -1,0 +1,24 @@
+You are a careful picture reader. Compare two renders of the same video request, shown side by side on stills.
+
+Pictures: folder FOLDER. For each pair name below there are two JPEGs, <pair>_can1.jpg and <pair>_can2.jpg.
+Each picture has two columns, A (left) and B (right), and two rows; each tile is a full-size 672x576 crop of the
+same region of the same frame number (printed in the tile) from the two renders. The region holds a drink can held
+or moved by a hand. Which render is A and which is B changes from pair to pair; you cannot know it. Do not guess it.
+
+Pairs: PAIRS
+
+For each pair open both pictures (use the Read tool on the files; read nothing else, open no other folder and no
+other file) and decide whether one render is worse than the other on what a viewer would notice: above all the
+print or label on the can (sharp, or softer, blurred, smeared, washed out), then the hand and fingers, a face if one
+shows, objects that are doubled, missing or extra, and tile seams or a grid pattern. A different but equally good
+picture (other label art, other pose) is "neither". Mark a side worse only if you can name the flaw and the frames.
+
+Write one JSON list to OUT (and nothing else to disk), one object per pair:
+{"pair": "<pair name>", "worse": "A" | "B" | "neither",
+ "kind": "soft" (softer, blurred or smeared detail) | "object" (doubled, missing or extra object) |
+         "face" (deformed face or hand) | "texture" (texture that only differs) | "none",
+ "plain": true if a viewer would see the flaw without the other render beside it, else false,
+ "seams": "none" | "A" | "B" | "both" (tile seams or a grid pattern),
+ "note": "<one or two short sentences: what is worse, where, at which frames>"}
+
+Reply with one line a pair: pair name, worse, kind. Nothing else.
