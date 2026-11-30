@@ -250,6 +250,37 @@ def run(device, rows, mesh, trace):
                 f"HY4_PF {label} {name} AS A TRACE, ms a replay ({REPLAYS} replays, one wait): chain {a:.3f}, one "
                 f"program {b:.3f} ({b - a:+.3f})"
             )
+    if trace and not ONLY:
+        # for the record: what the part of a site that stays as it is costs as a trace (the projection's matmul, the
+        # sum of squares, their concat; the hidden-axis all-gather needs the stack's TT_CCL and is not here)
+        from models.experimental.hy4_preview.tt.common import compute_config
+
+        ckc = compute_config(ttnn.MathFidelity.HiFi4, fp32_acc=True, packer_l1_acc=False)
+        fn_t = ttnn.from_torch(
+            torch.randn(1, 1, N * C, 2 * N, generator=torch.Generator().manual_seed(3)) * 0.02,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            dtype=ttnn.float32,
+        )
+        parts = (
+            ("matmul [rows, n C] x [n C, 2n]", lambda: ttnn.matmul(x, fn_t, compute_kernel_config=ckc)),
+            ("x * x", lambda: ttnn.multiply(x, x)),
+            ("sum(x * x)", lambda: ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True)),
+            (
+                "matmul, sum of squares, concat",
+                lambda: ttnn.concat(
+                    [
+                        ttnn.matmul(x, fn_t, compute_kernel_config=ckc),
+                        ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True),
+                    ],
+                    dim=-1,
+                ),
+            ),
+        )
+        for name, fn in parts:
+            logger.info(
+                f"HY4_PF {label} THE PROJECTION'S FRONT AS A TRACE, {name}: {traced_ms(device, fn, REPLAYS):.3f} ms a replay"
+            )
     assert ok, f"{label}: a program's values are not the op chain's in every bit"
 
 
