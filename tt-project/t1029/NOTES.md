@@ -223,3 +223,23 @@ sampler's steps): the free-running forwards 2 and 3 then say which. The final wa
 and `tf23.ready`) writes TEXT.json, runs `final1029.py assemble`, writes PARITY.txt last, sends the notes and the
 o278 receipt, and removes the `"1029": 1` rank line. The 8-forward torch reference (7 more forwards, about 10 h)
 does not fit: say so in the hand-off.
+
+## State at 01:58 PST 11-30 (run 3770)
+
+Forward 4 from the device's own input: matches by the written thresholds (`tf4/tf4.json`: video velocity PCC 0.9981,
+rel err 0.063; audio 0.9977, 0.068). Its torch-decoded clip against the device's clip: luma PSNR 33.53 dB mean,
+31.68 worst; shimmer 0.253 (torch) against 0.279 (device, same encode), +10.3%, inside the 15% limit. My look (AI) at
+`tf4/deliver/face-strip-fwd4.png` (frames 10, 30, 50, 70, 100): the face is smeared with the same streaks in both
+rows. So forward 4, the VAE and the export are not where the face breaks. Result note sent 01:55 PST; the files are
+copied to `/home/smarton/fasth3/private/dense-parity-v1t/fwd4-from-device-input/`.
+
+Driver go1029r (run 3758's folder) is on step C since 01:49 PST: free-running forward 2 (about 03:05 PST), 3 (about
+04:30), 4 (about 05:50), then D (about 06:35 PST). Each forward's line goes out as a note by itself (`tf4/fwd<i>.line`).
+
+Final wake (probe: `deliver4/crops.ready` and `tf23.ready`, or a forward line that is not "matches", or the driver's
+rc): read `tf4/fwd2.line`, `fwd3.line`, `fwd4.line`; look at `deliver4/` (face strip, side-by-side) and
+`deliver4/shimmer.jsonl` (reference against `device-sameenc.mp4` only; yes needs the device within 15%); write
+TEXT.json, `final1029.py assemble`, PARITY.txt last, `ttp note "result: parity ..."`, `ttp note --to sulphur ...
+[Authored by AI]`, `ttp obligation receipt o278`, remove the `"1029": 1` rank line (harness repo commit).
+PARITY.txt line 4 rests on this comparison only (update of 22:55 PST): not the 768x768 numbers.
+The 8-forward torch reference (about 10 h on these cores) does not fit: say so in the hand-off.
