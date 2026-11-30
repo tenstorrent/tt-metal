@@ -159,6 +159,11 @@ NOC_MIX_PHASE = 2
 # NoCs - the second kernel group's dispatch costs 26-65 ns and the gain does not cover it there:
 # 1160 836 -> 871, 1153 1039 -> 1084, 191 942 -> 970, 1435 2281 -> 2359 ns (all < 64 cores).
 NOC_MIX_MIN_CORES = 64
+# Perf 3: the swapped core is chosen by POSITION, (x + NOC_MIX_ROW_SKEW * y) % period == phase, not by assignment
+# order k. On an 11-wide grid (k = 11 y + x, 11 = 2 mod 3) the two rules pick the same cores; on the default
+# 12-wide grid k % 3 swaps whole columns (x = 2, 5, 8, 11), which on 1-page-per-core column slices puts every read
+# of some DRAM banks on NoC1 (1547: out_wt 6 -> banks 4 and 7). The skew keeps the 11x10 pattern on every width.
+NOC_MIX_ROW_SKEW = 2
 
 
 def _l1_owner_cores(input_tensor):
@@ -727,6 +732,7 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         if num_cores >= NOC_MIX_MIN_CORES and not (lean and lean != "split_noc")
         else 0,
         "noc_mix_phase": NOC_MIX_PHASE,
+        "noc_mix_row_skew": NOC_MIX_ROW_SKEW,
         "whole_page_last_col": last_col_whole,
         "defines": _kernel_defines(),
         "num_blocks_max": num_blocks_max,
@@ -825,6 +831,7 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         NOC_MIX_PERIOD,
         NOC_MIX_PHASE,
         NOC_MIX_MIN_CORES,
+        NOC_MIX_ROW_SKEW,
         WHOLE_PAGE_ROWS,
         WHOLE_PAGE_LAST_COL,
         WHOLE_PAGE_GUARD,

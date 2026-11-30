@@ -194,9 +194,10 @@ def _cb(index, num_pages, page_bytes, dtype, core_ranges):
 
 
 def _noc_groups(plan):
-    """noc_mix: assignment index k -> NoC group (True = swapped: reads NoC1, writes NoC0). Every period-th core."""
-    period, phase = plan["noc_mix_period"], plan["noc_mix_phase"]
-    return [period != 0 and k % period == phase for k in range(len(plan["assignment"]))]
+    """noc_mix: assignment index k -> NoC group (True = swapped: reads NoC1, writes NoC0). One core in `period`,
+    chosen by position (x + skew * y) so the pattern is the same on 11- and 12-wide grids (Perf 3)."""
+    period, phase, skew = plan["noc_mix_period"], plan["noc_mix_phase"], plan["noc_mix_row_skew"]
+    return [period != 0 and (core.x + skew * core.y) % period == phase for core, _, _, _ in plan["assignment"]]
 
 
 def _group_cores(plan, groups, swapped):
