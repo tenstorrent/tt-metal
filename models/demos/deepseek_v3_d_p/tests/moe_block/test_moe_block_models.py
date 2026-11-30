@@ -127,6 +127,17 @@ M3_NO_SHARED = [
     BlockCase("minimax_m3_noshared", "2x4", 5120, packing="c5120", row_blocks=2),
 ]
 
+# MiMo-V2.6-Flash (no shared expert) on a LoudBox / tray 2x4 (SP 2 x TP 4, Fabric2D; agentic-models' mimo_v2_6_flash_rl
+# prefill with MIMO_MESH=2x4 and mstaletovic/mimo-v2-dp's LoudBox runs): 5120-token chunks (2560 rows an SP row), full
+# and a partial last chunk; random weights, and a real layer (the extracted checkpoint; $MIMO_BLOCK_IO: real-token input
+# and the HF MLP's output - skips without the checkpoint)
+MIMO_PREFIX = 51200
+MIMO = [
+    BlockCase("mimo_v2_flash", "2x4", 5120, packing="c5120"),
+    BlockCase("mimo_v2_flash", "2x4", 5120, packing="c5120", pad=(MIMO_PREFIX, MIMO_PREFIX + 1600)),
+    BlockCase("mimo_v2_flash_ckpt", "2x4", 5120, packing="c5120"),
+]
+
 CASES = [
     BlockCase("glm53", "8x4", 5120),
     BlockCase("glm53", "8x4", 10240),
@@ -143,6 +154,7 @@ CASES = [
     BlockCase("dsv41_flash", "8x4", 5120),
     *M3_PRODUCTION,
     *M3_NO_SHARED,
+    *MIMO,
     # padding / packed forwards through the model adapter (TtMoEBlockFfn: main's metadata, or the forward's words)
     BlockCase("glm53", "8x4", 5120, pad=(1000, 4100)),
     BlockCase("kimi_k3", "8x4", 5120, pad=(5120, 5120 + 2000)),
@@ -314,8 +326,12 @@ def _setup(
         pcc = case.pcc if case.pcc is not None else K3_GOLDEN_PCC
     else:
         sd = sd if sd is not None else m.state_dict(R * C)
-        x = (torch.randn(case.chunk, H, generator=torch.Generator().manual_seed(7)) * m.x_scale).to(torch.bfloat16)
-        want = None  # (computed only by the accuracy test: the host reference costs minutes)
+        given = m.inputs(case.chunk) if m.inputs is not None else None
+        if given is not None:  # (the model's own input and reference output)
+            x, want = given
+        else:
+            x = (torch.randn(case.chunk, H, generator=torch.Generator().manual_seed(7)) * m.x_scale).to(torch.bfloat16)
+            want = None  # (computed only by the accuracy test: the host reference costs minutes)
         ffn = TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
         ffn._test_sd = sd
         pcc = case.pcc if case.pcc is not None else m.pcc
@@ -440,6 +456,9 @@ BLOCK_US = {
 }
 
 
+WALL_REPLAYS = 20  # (the perf test's logged replay wall time: replays back to back, one sync)
+
+
 def _spread(t):
     """{op: [ns]} -> 'op median (min-max) us | ...'"""
     return " | ".join(
@@ -449,11 +468,12 @@ def _spread(t):
     ) + (f" | other {len(t['other'])} programs {sum(t['other']) / 1e3:.0f} us" if t.get("other") else "")
 
 
-def _traced_times(run: _Run, mesh_device, out=None) -> dict:
+def _traced_times(run: _Run, mesh_device, out=None, wall=None) -> dict:
     """{op: [ns]} of PERF_RUNS replays of one captured call, each op's slowest chip. A barrier ahead of the block in
     the trace (op_checks.MeshBarrier): every chip starts the head together - with it the head is 202 (199-204) us, with
     or without a long device lead ahead. MOE_PERF_BARRIER=0 measures without it. out: a list the captured call's output
-    is appended to (read after the replays)."""
+    is appended to (read after the replays); wall: a list the replay wall time (us a call, WALL_REPLAYS back to back,
+    the barrier included) is appended to."""
     barrier = MeshBarrier(mesh_device) if os.environ.get("MOE_PERF_BARRIER", "1") == "1" else None
 
     def sync():
@@ -468,6 +488,15 @@ def _traced_times(run: _Run, mesh_device, out=None) -> dict:
     ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
     ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)  # (a warm replay)
     t = traced_op_device_times(mesh_device, tid, PERF_RUNS)
+    if wall is not None:
+        import time
+
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.perf_counter()
+        for _ in range(WALL_REPLAYS):
+            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        wall.append((time.perf_counter() - t0) / WALL_REPLAYS * 1e6)
     ttnn.release_trace(mesh_device, tid)
     if barrier is not None:
         barrier.close()
@@ -490,9 +519,11 @@ def test_moe_block_perf(case, mesh_device, device_params):
     # (eager, logged only: a chip's program that starts late on host dispatch shows the wait as device time)
     te = op_device_times(mesh_device, eager)
     logger.info(f"PERF {case.id} eager: " + _spread(te))
-    t = _traced_times(run, mesh_device)
+    wall = []
+    t = _traced_times(run, mesh_device, wall=wall)
     measured = {op: median_us(t[op]) for op in BLOCK_OPS}
     logger.info(f"PERF {case.id} traced: " + _spread(t))
+    logger.info(f"PERF {case.id} traced replay wall: {wall[0]:.0f} us a call ({WALL_REPLAYS} back to back)")
     if TEST_LANDING is not None:
         logger.info(f"PERF {case.id} landing {TEST_LANDING}: measured only")
         return

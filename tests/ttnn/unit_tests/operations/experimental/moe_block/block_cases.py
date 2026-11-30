@@ -6,9 +6,12 @@
 the op-level checks that run the block's stages (block_stages.py): a model config (BlockModel, MODELS) is what a model
 brings - its block dims, seeded random weights, the host reference on them; MESHES the stages it runs on."""
 
+import os
 from dataclasses import dataclass
-from typing import Callable
+from pathlib import Path
+from typing import Callable, Optional
 
+import pytest
 import torch
 
 import ttnn
@@ -62,6 +65,106 @@ class MiniMaxM3NoSharedBlockConfig(MiniMaxM3BlockConfig):
 
     NUM_SHARED_EXPERTS = 0
     SHARED_EXPERT_INTERMEDIATE_SIZE = None
+
+
+class MiMoV2FlashBlockConfig:
+    """MiMo-V2.6-Flash's MoE (XiaomiMiMo/MiMo-V2.6-Flash-RL config.json, modeling_mimo_v2.py MiMoV2MoE; layers 1-47):
+    256 experts, top-8 of sigmoid scores + e_score_correction_bias (noaux_tc, n_group = topk_group = 1), the scores
+    renormalized (norm_topk_prob) x 1.0; SiLU SwiGLU experts (I 2048, MXFP4 in the checkpoint); no shared expert."""
+
+    NUM_ROUTED_EXPERTS = 256
+    NUM_EXPERTS_PER_TOKEN = 8
+    EMB_SIZE = 4096
+    MOE_INTERMEDIATE_SIZE = 2048
+    NUM_SHARED_EXPERTS = 0
+    SHARED_EXPERT_INTERMEDIATE_SIZE = None
+    NUM_EXPERT_GROUPS = 1
+    SCORE_FUNC = "sigmoid"
+    ROUTE_SCALE = 1.0
+    ROUTED_EXPERT_ACTIVATION = "silu"
+
+
+# MiMo's real layers: the checkpoint's per-layer raw safetensors as models/demos/mimo_v2_d_p (mstaletovic/mimo-v2-dp)
+# reference/weights.py extracts them (<snapshot>/extracted/layer_<i>.raw.safetensors: experts MXFP4, gate bf16 + fp32
+# bias); $MIMO_V2_EXTRACTED names the directory. $MIMO_BLOCK_IO: a .pt of {"x" [S, H] bf16, "ref" [S, H] fp32, "layer"}
+# (that tree's tests/perf/test_moe_cmp.py writes it: the layer's post-attention-normed real-token embeddings and the HF
+# MLP on them in fp32) - the input and reference of the mimo_v2_flash_ckpt cases, the same as the TtMoE comparison's.
+MIMO_EXTRACTED = os.environ.get(
+    "MIMO_V2_EXTRACTED",
+    "/mnt/models/huggingface/hub/models--XiaomiMiMo--MiMo-V2.6-Flash-RL/snapshots/"
+    "dcd3fd83fb181622fbc606fbb1709901982a62c2/extracted",
+)
+MIMO_LAYER = int(os.environ.get("MIMO_BLOCK_LAYER", "1"))
+_FP4 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+_FP4_BYTE = torch.stack([_FP4[torch.arange(256) & 0x0F], _FP4[torch.arange(256) >> 4]], -1)  # [256, 2] low nibble first
+
+
+def _dequant_mxfp4(w, s, block=32):
+    """uint8 [out, in / 2] (two E2M1 codes, low nibble first) x E8M0 scales [out, in / 32] -> bf16 [out, in] (exact)."""
+    vals = torch.nn.functional.embedding(w.to(torch.int32), _FP4_BYTE.to(torch.bfloat16)).view(w.shape[0], -1, block)
+    return (vals * torch.exp2(s.float() - 127.0).to(torch.bfloat16).unsqueeze(-1)).view(w.shape[0], -1)
+
+
+def _mimo_weights(chips):
+    """256 distinct random experts (bf16 ~13 GB on the host)."""
+    K = MiMoV2FlashBlockConfig
+    g = torch.Generator().manual_seed(17)
+    gate = _bf16_gate(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, g)
+    routed = _bf16_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
+    return {"gate_weights": gate, "routed_expert_weights": routed}
+
+
+_PROJ = ("gate_proj", "up_proj", "down_proj")
+
+
+def _mimo_ckpt_weights(chips):
+    """Layer MIMO_LAYER's real MoE weights (dequantized MXFP4 -> bf16, exact); skips without the extracted layer."""
+    from safetensors.torch import load_file
+
+    path = Path(MIMO_EXTRACTED) / f"layer_{MIMO_LAYER}.raw.safetensors"
+    if not path.exists():
+        pytest.skip(f"no extracted MiMo layer at {path} ($MIMO_V2_EXTRACTED)")
+    raw = load_file(str(path))
+    p = "mlp.experts."
+    routed = [
+        {n: _dequant_mxfp4(raw[f"{p}{e}.{n}.weight"], raw[f"{p}{e}.{n}.weight_scale"]) for n in _PROJ}
+        for e in range(MiMoV2FlashBlockConfig.NUM_ROUTED_EXPERTS)
+    ]
+    gate = {
+        "weight": raw["mlp.gate.weight"].to(torch.bfloat16),
+        "e_score_correction_bias": raw["mlp.gate.e_score_correction_bias"].float(),
+    }
+    return {"gate_weights": gate, "routed_expert_weights": routed}
+
+
+def _mimo_ckpt_inputs(chunk):
+    """($MIMO_BLOCK_IO's x, its reference) when it holds `chunk` rows of layer MIMO_LAYER, else None (random x)."""
+    io = os.environ.get("MIMO_BLOCK_IO")
+    if not io or not Path(io).exists():
+        return None
+    d = torch.load(io)
+    if d["x"].shape[0] != chunk or int(d["layer"]) != MIMO_LAYER:
+        return None
+    return d["x"].to(torch.bfloat16), d["ref"].float()
+
+
+def _mimo_reference(x, sd):
+    """MiMo-V2's MoE in fp32 (modeling_mimo_v2.py MiMoV2MoEGate / MiMoV2MoE): scores sigmoid(fp32 logits), top-8 of
+    scores + bias (one group), the scores renormalized (+1e-20) x 1.0; experts down(silu(gate) * up)."""
+    K = MiMoV2FlashBlockConfig
+    gate, routed = sd["gate_weights"], sd["routed_expert_weights"]
+    x = x.float()
+    scores = torch.sigmoid(x @ gate["weight"].float().T)
+    ids = (scores + gate["e_score_correction_bias"].float()).topk(K.NUM_EXPERTS_PER_TOKEN, dim=-1).indices
+    w = scores.gather(-1, ids)
+    w = w / (w.sum(-1, keepdim=True) + 1e-20) * K.ROUTE_SCALE
+    acc = torch.zeros_like(x)
+    for e in torch.unique(ids).tolist():
+        tok, kk = (ids == e).nonzero(as_tuple=True)
+        r = routed[e]
+        h = torch.nn.functional.silu(x[tok] @ r["gate_proj"].float().T) * (x[tok] @ r["up_proj"].float().T)
+        acc.index_add_(0, tok, (h @ r["down_proj"].float().T) * w[tok, kk].unsqueeze(1))
+    return acc
 
 
 def _bf16_experts(n, hidden, inter, g):
@@ -258,6 +361,9 @@ class BlockModel:
     layer: int = 1  # (the layer index the random-weight block is built as)
     x_scale: float = 1.0  # (the random input's scale)
     weka: bool = False  # real layers + golden activations on Weka
+    # chunk -> (x [S, H] bf16, the reference output [S, H] fp32) to run on instead of the random x; None (or it
+    # returning None): random x and `reference`
+    inputs: Optional[Callable[[int], Optional[tuple]]] = None
 
     def state_dict(self, chips: int) -> dict:
         """weights(chips), reused while the process asks for the same (model, chips) (one entry kept: the host holds one
@@ -292,6 +398,19 @@ MODELS = {
     # M3 without its shared expert: the block's no-shared-expert path (the head lands x, routes and preps only)
     "minimax_m3_noshared": BlockModel(
         "minimax_m3_noshared", MiniMaxM3NoSharedBlockConfig, _m3_noshared_weights, _m3_reference, pcc=0.98, layer=3
+    ),
+    # MiMo-V2.6-Flash (no shared expert): random weights, and a real layer (the checkpoint's extracted layer; with
+    # $MIMO_BLOCK_IO its real-token input and the HF MLP's output)
+    # (random bf16 gaussians rounded to bfloat4_b lose more than the checkpoint's MXFP4 experts: 0.979 on 2x4 c5120)
+    "mimo_v2_flash": BlockModel("mimo_v2_flash", MiMoV2FlashBlockConfig, _mimo_weights, _mimo_reference, pcc=0.975),
+    "mimo_v2_flash_ckpt": BlockModel(
+        "mimo_v2_flash_ckpt",
+        MiMoV2FlashBlockConfig,
+        _mimo_ckpt_weights,
+        _mimo_reference,
+        pcc=0.97,
+        layer=MIMO_LAYER,
+        inputs=_mimo_ckpt_inputs,
     ),
 }
 
