@@ -338,6 +338,7 @@ def load_decode_expert_weights(
     mesh_config: MeshConfig,
     weight_dtype=ttnn.bfloat4_b,
     tensor_cache_path=None,
+    layer_idx=None,
 ) -> DecodeExpertWeights:
     from ..fused_decode.stream import (
         EXPERT_BANK_ROT,
@@ -358,8 +359,12 @@ def load_decode_expert_weights(
 
     from ..fused_decode.config import decode_experts_split, decode_split_dtype
 
-    layer_match = re.search(r"layers\.(\d+)", str(tensor_cache_path))
-    layer = layer_match.group(1) if layer_match else None
+    # The layer index comes from the caller (MLP): the cache path is None without a weight cache, and its root may
+    # contain another "layers.<n>". Parsing the path is only the fallback for callers that do not pass it.
+    layer = layer_idx
+    if layer is None:
+        layer_match = re.search(r"layers\.(\d+)", str(tensor_cache_path))
+        layer = layer_match.group(1) if layer_match else None
     split = decode_experts_split(layer)
     if split:
         split_streams = _load_split_decode_expert_weights(
