@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""t1029: the last step's drafts from tf3/tf3.json, by the decision table of NOTES.md (written 12:25 PST 11-30, before
+"""t1029: the last step's drafts from tf3/tf3.json, by the decision table of NOTES.md (written 12:17 PST 11-30, before
 forward 3's check was known). Writes nothing in the user's folder.
 
   finish1029.py [--data D]   -> D/final/TEXT.json (for final1029.py assemble), D/final/PARITY.txt.draft, D/final/notes.draft

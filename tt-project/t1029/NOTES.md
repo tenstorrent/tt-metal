@@ -511,7 +511,7 @@ drifts: wait on with `probe1029.sh tf2` for `tf23.ready`, then `final1029.py ass
 If the pinning loop ended early (the probe wakes on it): start it again with
 `ttp detach pin1029b --idle-ok "..." -- python3 -I tt-project/t1029/pin1029.py daemon <live pid>:<16 or 48>`.
 
-## State at 12:25 PST 11-30 (run 3841): forward 2 judged, the last step prepared
+## State at 12:17 PST 11-30 (run 3841): forward 2 judged, the last step prepared
 
 Forward 2 from the device's own input (`tf2/tf2.json`, 12:04 PST), by the rule of 21:59 PST 11-29: video
 **matches** (velocity PCC 0.9948, rel err 0.102, x0 PCC 0.9903, channel mean gap 0.029, std ratio

@@ -1,5 +1,5 @@
 {
- "answer": "not final yet (12:25 PST 11-30). So far nothing departs: the text encoder, forwards 1, 2 and 4, the VAE and the export agree with the torch reference, and the reference shows the same broken face. The check of forward 3 from the device's own input is still running (likely done 13:15 PST, conservative 13:45 PST).",
+ "answer": "not final yet (12:15 PST 11-30). So far nothing departs: the text encoder, forwards 1, 2 and 4, the VAE and the export agree with the torch reference, and the reference shows the same broken face. The check of forward 3 from the device's own input is still running (likely done 13:15 PST, conservative 13:45 PST).",
  "stage": "none so far (forward 3 open).",
  "cause": "open until forward 3 is judged.",
  "paras": [
