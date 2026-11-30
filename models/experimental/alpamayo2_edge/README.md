@@ -22,6 +22,11 @@ lists each host step with its call site and the reason it stays on the host.
 
 - Cloned [tt-metal repository](https://github.com/tenstorrent/tt-metal) for source code
 - Installed: [TT-Metalium™ / TT-NN™](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md)
+- Installed: the model's Python requirements, transformers 5.17 for the checkpoint's Cosmos3 Edge VLM:
+
+  ```bash
+  pip install -r models/experimental/alpamayo2_edge/requirements.txt
+  ```
 - Download the weights (OpenMDW-1.1 license, about 5 GB):
 
   ```bash
