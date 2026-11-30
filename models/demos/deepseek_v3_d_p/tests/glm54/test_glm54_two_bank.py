@@ -22,6 +22,7 @@ chunked vs single-shot. ``test_two_bank_traced`` replays one captured pass-2 for
 schedule bit-identically to eager; ``test_two_bank_index_list`` checks the device index list row for row.
 """
 
+import functools
 import random
 
 import pytest
@@ -411,6 +412,7 @@ class _Stage:
 
     def pass2_forward(self, layer, slot, start, end, sets, hidden=None, metadata=None):
         mla = self.pass2[layer]
+        index_set = pass1_index_set(self.config, layer)
         return mla.forward(
             hidden if hidden is not None else self.to_device(_chunk_rows(slot, layer, 2, start, end), start),
             self.rope,
@@ -419,9 +421,9 @@ class _Stage:
             cache_user_id=slot or 0,
             actual_start=None if metadata is not None else start,
             actual_end=None if metadata is not None else end,
-            indexer_indices=sets[pass1_index_set(self.config, layer)],
+            indexer_indices=sets[index_set],
             metadata=metadata,
-            attention=mla.pass2_attention,
+            attention=functools.partial(mla.pass2_attention, index_set=index_set),
         )
 
 
@@ -693,7 +695,7 @@ def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
                     actual_end=end,
                     indexer_indices=sets[0],  # both layers on the first layer's set: the second is its follower
                     next_step=next_step,
-                    attention=stage.pass2[L].pass2_attention,
+                    attention=functools.partial(stage.pass2[L].pass2_attention, index_set=0),
                 )
                 outs.append(stage.output_to_torch(out, start))
             for t in sets:
