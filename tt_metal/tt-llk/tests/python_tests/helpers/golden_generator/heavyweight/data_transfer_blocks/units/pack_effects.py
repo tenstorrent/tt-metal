@@ -257,9 +257,9 @@ STOCH_RND_EFFECTS = {
 def is_deterministic(stoch_rnd: StochasticRounding) -> bool:
     """Whether this golden can reproduce `stoch_rnd` bit-exactly.
 
-    Only ``No``. The others round up or down at random from a device-seeded
-    sequence, so this model can only give the round-to-nearest answer.
-    ``Fpu`` counts too: the randomness just moves to the FPU's Dest write.
+    Only ``No``. The others round up or down from a device-seeded sequence, so
+    this model can only give the round-to-nearest answer -- ``Fpu`` included,
+    where the randomness moves to the FPU's Dest write.
 
     Conservative by design, since an exact Dest write has nothing to randomise, so
     a test that knows its own is exact can still compare exactly under ``Fpu``.

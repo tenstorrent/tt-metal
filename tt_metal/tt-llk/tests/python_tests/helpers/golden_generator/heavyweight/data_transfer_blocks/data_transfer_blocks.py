@@ -308,17 +308,10 @@ class DataTransferBlocks:
         self.arch.fpu.warn_split_unmodelled(op_name)
 
 
-# ----------------------------------------------------------------------
-# Architecture factories, under the names the architecture classes used to
-# have, so callers construct blocks the same way they always did.
-#
-# Not subclasses: a subclass would reintroduce somewhere to override a
-# transfer, which is what this structure exists to remove.
-#
-# ``partial`` rather than a plain function, so one assigned as a *class
-# attribute* does not bind as a method and pass ``self`` as the architecture.
-# A plain function is a descriptor, and ``partial`` is not.
-# ----------------------------------------------------------------------
+# Architecture factories, not subclasses: a subclass would reintroduce somewhere
+# to override a transfer. ``partial`` rather than a plain function, because one
+# assigned as a class attribute would bind as a method and pass ``self`` as the
+# architecture -- a function is a descriptor and ``partial`` is not.
 
 QuasarDataTransferBlocks = partial(DataTransferBlocks, QuasarArch())
 QuasarDataTransferBlocks.__doc__ = (

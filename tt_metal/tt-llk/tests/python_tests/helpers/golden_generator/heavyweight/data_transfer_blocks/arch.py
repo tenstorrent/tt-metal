@@ -99,9 +99,7 @@ class QuasarArch(ArchGolden):
 
     l1 = _QUASAR_L1
 
-    # Integers stay in their own width. Int32 is deliberately absent: it
-    # unpacks to Dest or SrcS only, never SrcA/SrcB.
-    #
+    # Integers stay in their own width. Int32 unpacks to Dest or SrcS only, and
     # MxFp4's 2x register formats are omitted.
     unpack = Unpack(
         _QUASAR_L1,
@@ -165,28 +163,23 @@ class QuasarArch(ArchGolden):
 # Wormhole and Blackhole: block float, no MX.
 # ----------------------------------------------------------------------
 
-# What the packer's early conversion narrows a 32-bit Dest to, by output
-# format: the explicit mantissa bits it keeps, and whether it rounds getting
-# there. ReLU and the edge mask run after it, so they meet these widths.
-# Float16 and Fp8_e4m3 are absent: neither is an early-conversion target from a
-# float Dest, so they convert late and the effects still see Dest.
+# What the packer's early conversion narrows a 32-bit Dest to, and whether it
+# rounds. ReLU and the edge mask run after it, so they meet these widths.
+# Float16 and Fp8_e4m3 convert late instead, where the effects still see Dest.
 _WH_BH_EARLY_CONVERSION = {
     DataFormat.Float32: (FP32_MANTISSA_BITS, True),
     DataFormat.Tf32: (SRC_MANT_BITS, True),
     DataFormat.Float16_b: (BF16_MANT_BITS, True),
-    # Every block float leaves early as E8M6, one datum at a time, and the
-    # shared block exponent is applied later by the late stage. That step is a
-    # bit-slice rather than a conversion, so it drops the low bits whatever
-    # the architecture does elsewhere.
+    # Block floats leave early as E8M6; the late stage applies the shared block
+    # exponent as a bit-slice, so it drops the low bits on every architecture.
     DataFormat.Bfp8_b: (E8M6_MANT_BITS, False),
     DataFormat.Bfp4_b: (E8M6_MANT_BITS, False),
     DataFormat.Bfp2_b: (E8M6_MANT_BITS, False),
 }
 
-# The multiplier's phase split, as (srcA, srcB) mantissa bits per phase, with
-# srcA reaching only 9 of the 10 the register holds. That dropped bit is why no
-# fidelity here is exact, unlike Quasar, where all four phases rebuild the
-# operands. Public in the ISA documentation for the src registers.
+# The multiplier's phase split, as (srcA, srcB) mantissa bits per phase. srcA
+# reaches only 9 of the 10 the register holds, which is why no fidelity here is
+# exact, unlike Quasar where the four phases rebuild the operands.
 _WH_BH_MANTISSA_SPLIT = (4, 6)
 _WH_BH_MULTIPLIER_SRCA_BITS = 9
 
