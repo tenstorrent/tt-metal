@@ -190,8 +190,11 @@ SOL_DEFAULT_ON_REF = {
 #: the whole schedule at full resolution: the steps a low-res first stage leaves do not count as that job.
 #: The 0.25 Mystic fuse's text jobs at 4 steps, 15 s: at 768x1344 and at 1344x768, 3 seeds each, VBench, the
 #: background and the served audio stay level with dense; the clip renders in 15.94 s against 17.02 s, and in
-#: 14.73 s against 15.83 s.
-SOL_DEFAULT_ON_T2VA = {EROS_MAX_V1_TURBO_MYSTIC_025: {("text", 4): get_num_frames(15)}}
+#: 14.73 s against 15.83 s. Its start-frame jobs at 4 steps, 15 s, on rows of their own, the same way: 16.40 s
+#: against 17.61 s, and 15.27 s against 16.30 s.
+SOL_DEFAULT_ON_T2VA = {
+    EROS_MAX_V1_TURBO_MYSTIC_025: {("text", 4): get_num_frames(15), ("image", 4): get_num_frames(15)}
+}
 
 
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
