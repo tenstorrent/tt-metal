@@ -143,6 +143,9 @@ class Store:
         slots == 1               the prefill stack's workbench: one user slot of ``cap`` frames, frame = k
         slots == 8, cap == C     a store of 8 user slots (the decode model's own; the key store Stack.set_indexer
                                  takes): identity is ``frames_of_slot(u)``, and any other assignment works as well
+        slots == K < 8, cap == C a key store read through tables only (``key_slots_for``: the fewest slots of the
+                                 longest conversation that hold the pool): no row has a slot of its own, the rows
+                                 start on ``start_tables``
     """
 
     kind: Kind
@@ -177,6 +180,13 @@ class Store:
         assert len(ids) <= TABLE_FRAMES
         return [self.base(f) for f in ids] + [UNMAPPED] * (TABLE_FRAMES - len(ids))
 
+    def start_tables(self, rows: int) -> list[list[int]]:
+        """The tables a store that is read through tables only starts with: row r on pool frame r alone (what the
+        identity tables of a frame-major pool are), so that a pass before the first binding finds every row mapped
+        where it reads and appends (position 0 and the positions behind it in frame 0)."""
+        assert self.frames >= rows, f"{self.frames} frames: a frame a row ({rows}) at the start"
+        return [self.table([r]) for r in range(rows)]
+
     def tensor_shape(self) -> tuple[int, int, int, int]:
         return (self.slots * self.kind.layers, 1, self.cap * FRAME_ROWS, self.kind.width)
 
@@ -190,6 +200,36 @@ class Store:
         store = Store(kind, slots, cap)
         assert tuple(shape) == store.tensor_shape(), (tuple(shape), store.tensor_shape())
         return store
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A key store of K slots: the fewest slots of the longest conversation that hold the pool
+# ---------------------------------------------------------------------------------------------------------------
+def key_slots_for(pool_frames: int, cap: int, most: int = 8) -> int:
+    """The fewest slots of ``cap`` frames (the longest conversation) whose frames hold a pool of ``pool_frames``
+    frames: pool frame f is frame ``f % cap`` of slot ``f // cap`` (Store.number). At most ``most`` (the 8 slots of
+    the form without the switch)."""
+    assert pool_frames >= 1 and cap >= 1, (pool_frames, cap)
+    slots = -(-int(pool_frames) // int(cap))
+    assert slots <= most, f"{pool_frames} pool frames: more than {most} slots of {cap} frames"
+    return slots
+
+
+def pool_for(room: int, latent: Kind, index: Kind, cap: int, slots: int | None = None, most: int = 8) -> tuple[int, int]:
+    """(pool frames, key slots) of the largest pool whose two stores fit ``room`` bytes a chip: the latent store a
+    frame a slot, the key store K slots of ``cap`` frames (the keys' bytes come out of the same room, so the two are
+    solved together). ``slots``: K as given (8: the rule without the switch: the key store first, the rest in latent
+    frames, at most the key store's frames). None: the K of 1 .. ``most`` under which the pool is largest, the
+    fewest slots among equals (then no slot is without a pool frame)."""
+
+    def frames(k: int) -> int:
+        left = int(room) - k * cap * index.frame_bytes_per_chip
+        return max(min(left // latent.frame_bytes_per_chip, k * cap), 0)
+
+    if slots is not None:
+        return frames(int(slots)), int(slots)
+    best = max(range(1, most + 1), key=lambda k: (frames(k), -k))
+    return frames(best), best
 
 
 # ---------------------------------------------------------------------------------------------------------------

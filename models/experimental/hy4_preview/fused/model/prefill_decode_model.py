@@ -35,7 +35,10 @@ The workbench + pool form (``pool_frames=``; fused/kv_store, fused/serve/RESULTS
 ONE user slot of max_positions positions, the WORKBENCH, in which every prefill pass runs; every conversation lives in
 a POOL of frames of 8,192 positions (two tensors of ours: the latent rows frame-major, the index keys 8 slots of
 max_positions, which is what Stack.set_indexer takes; kv_store/frames.py Store), and the decode model reads and
-appends pool frames through the rows' frame tables (DecodeModel(tables=True)). The interface is then
+appends pool frames through the rows' frame tables (DecodeModel(tables=True)). With ``key_slots=`` (off by default)
+the index keys are K slots of max_positions, K the fewest that hold the pool: the one reservation "for 8 conversations
+of the longest length" is then sized by the pool, and max_positions (the longest ONE conversation) costs the workbench
+and K slots instead of 8. The interface is then
 
     model.copy_in(pairs)                 [(pool frame, workbench frame)]: a conversation's prefix into the workbench
     model.prefill_bench(ids, start, end) ONE pass of the stack in the workbench (then the restore trace)
@@ -147,6 +150,7 @@ class PrefillDecodeModel:
         zero_pool=True,
         prefill_grid=None,
         prefill_overlap=None,
+        key_slots=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -190,6 +194,13 @@ class PrefillDecodeModel:
         manager around dispatch: the captured pass is two more segments a layer, with host switches between them).
         False: built without (tt/prefill_bridge.py PrefillBridge(overlap_dispatch=False)): fewer segments, ONE when no
         layer has whole experts or all are shared.
+        key_slots (the workbench + pool form; off by default; None: HY4_KEY_SLOTS, unset or "" = off): off: the
+        pool's index-key store is 8 slots of max_positions (Stack.set_indexer's shape: 8 x max_positions / 8,192 key
+        frames whatever the pool has). "auto": K slots of max_positions, K the fewest that hold the pool
+        (kv_store/frames.py key_slots_for; with pool_frames="auto" the pool and K are solved together, pool_for: the
+        keys' bytes come out of the pool's room); a number: that many slots (1 .. 8; the pool at most its frames).
+        The decode side's programs are the same (the key tensor's shape and address aside): its rows read and
+        append keys through their frame tables only (DecodeModel: a key store of fewer slots).
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
@@ -211,6 +222,12 @@ class PrefillDecodeModel:
         assert not self.prompt_entries or self.draft_steps is not None, "prompt_entries: the draft form (draft_steps=)"
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
+        if key_slots is None:
+            key_slots = os.environ.get("HY4_KEY_SLOTS", "") or None
+        if key_slots is not None and not self.pooled:
+            key_slots = None  # (in place there is no pool: the stack's own caches, 8 rows)
+        self.key_slots = key_slots if key_slots in (None, "auto") else int(key_slots)
+        assert self.key_slots in (None, "auto") or 1 <= self.key_slots <= ROWS, f"key_slots {key_slots}: auto or 1 .. {ROWS}"
         self._tables_stale = False
         self.copy_s, self.copy_frames, self.table_s, self.table_writes = 0.0, 0, 0.0, 0
         self.capture_free_mb = self.capture_peak_mb = None
@@ -537,7 +554,10 @@ class PrefillDecodeModel:
             f"the workbench is one user slot of {frames} frames: {[tuple(t.shape) for t in bench]}"
         )
         self.bench_frames = frames
-        keys = kv_frames.Store(idx, ROWS, frames)  # (8 slots of max_positions: Stack.set_indexer's shape)
+        if self.key_slots is not None:  # (K slots of max_positions: read through tables only)
+            pool_frames, keys = self._key_slots(lat, idx, frames, pool_frames, need_mb)
+        else:
+            keys = kv_frames.Store(idx, ROWS, frames)  # (8 slots of max_positions: Stack.set_indexer's shape)
         if pool_frames == "auto":
             view = RS.dram_view(mesh)
             margin = POOL_MARGIN_MB.get(self.layers, 128)
@@ -551,7 +571,8 @@ class PrefillDecodeModel:
             )
         pool_frames = int(pool_frames)
         assert 0 < pool_frames <= keys.frames, (
-            f"{pool_frames} pool frames: the key store has 8 x {frames} = {keys.frames} (8 slots of the longest conversation)"
+            f"{pool_frames} pool frames: the key store has {keys.slots} x {frames} = {keys.frames} ({keys.slots} slots "
+            f"of the longest conversation)"
         )
         latent = kv_frames.Store(lat, pool_frames, 1)  # (frame-major: a frame a slot)
         self.pool = [
@@ -571,8 +592,36 @@ class PrefillDecodeModel:
             f"{keys.bytes_per_chip() >> 20} MB a chip"
             + (f"; zeroed by the chips in {self.zero_pool_s:.1f} s" if self.zero_pool else "; NOT zeroed: raw DRAM")
             + f"); DRAM a chip {pb.dram(mesh)}"
+            + (
+                ""
+                if self.key_slots is None
+                else f"; key_slots={self.key_slots}: the key store is {keys.slots} slots of {frames} frames "
+                f"({keys.frames} key frames; 8 slots would be {ROWS * frames * idx.frame_bytes_per_chip >> 20} MB)"
+            )
         )
         return self.pool[0][0], self.pool[1][0]
+
+    def _key_slots(self, lat, idx, frames, pool_frames, need_mb):
+        """key_slots=: (pool frames, the key store) with K slots of ``frames`` frames: K the fewest that hold the
+        pool ("auto") or as given; with pool_frames="auto" the pool that fits the room beside them (the rule of
+        _make_pool: the largest free block less the pass's work area and the margin)."""
+        fixed = None if self.key_slots == "auto" else int(self.key_slots)
+        if pool_frames == "auto":
+            view = RS.dram_view(self.mesh)
+            banks = view["banks"]
+            margin = POOL_MARGIN_MB.get(self.layers, 128)
+            room = view["largest"] * banks - (need_mb + margin << 20)
+            pool_frames, slots = kv_frames.pool_for(room, lat, idx, frames, slots=fixed, most=ROWS)
+            assert pool_frames >= ROWS, (
+                f"{view['free'] * banks >> 20} MB of DRAM a chip free beside the stack and the decode range: no room "
+                f"for a pool beside a pass's {need_mb} MB and a key store of {slots} slots"
+            )
+        else:
+            pool_frames = int(pool_frames)
+            slots = kv_frames.key_slots_for(pool_frames, frames, most=ROWS) if fixed is None else fixed
+        keys = kv_frames.Store(idx, slots, frames)
+        assert keys.frames >= ROWS, f"a key store of {slots} x {frames} frames: a frame a row at the start ({ROWS})"
+        return pool_frames, keys
 
     def _make_draft(self):
         """The draft form's tensors, inside the decode range and before the first step: the block input on the

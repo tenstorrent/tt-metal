@@ -45,6 +45,14 @@ HY4_SHAPE_TIMING=1: the timing build (Stack(timing=True)) and, behind those layo
 HY4_SHAPE_CONTEXTS2 (eight numbers) with HY4_SHAPE_LAYOUTS2 (default 8 x 1): a second sweep of the SAME build with the
     conversations bound at these contexts (e.g. eight equal ones: what the one long row of AgentX's list costs).
 
+HY4_SHAPE_STORES ("": the model's own stores, 8 slots of HY4_SHAPE_MAXPOS positions for the latent rows and for the
+    keys, a conversation on the frames of its slot): one build a value in the SAME job, each
+    "<positions a row>:<key slots>:<pool frames>": the stores handed in as the serving form's POOL (the latent rows
+    a frame-major pool of that many frames, the keys <key slots> slots of the longest conversation: 8 = the form
+    without PrefillDecodeModel's key_slots, "auto" = the fewest that hold the pool), conversation c on consecutive
+    pool frames behind conversation c - 1's. "786432:8:192,1048576:auto:192": the serving form's stores as they are
+    against one conversation of 1,048,576 with the key store sized by the pool, like for like.
+
 Lines start with HY4_SHAPE. The last line is a table: layout, live rows, conversations, ms (min of three), the
 expert union of the last MoE layer.
 """
@@ -121,10 +129,58 @@ def rows_of(layout, spread=False):
     return out
 
 
-def build(mesh_device):
+def pool_stores(mesh_device, positions, key_slots, pool):
+    """The serving form's two stores (PrefillDecodeModel._make_pool), allocated and zeroed here: the latent rows a
+    frame-major pool of ``pool`` frames (with the MTP layer's slot in the draft form), the keys ``key_slots`` slots
+    ("auto": the fewest that hold the pool) of ``positions``."""
+    from models.experimental.hy4_preview.fused.kv_store import device as kv_device
+    from models.experimental.hy4_preview.fused.kv_store import frames as fr
+    from models.experimental.hy4_preview.fused.projections import prepare as PP
+
+    n, cap = TD.LAYERS, -(-positions // fr.FRAME_TOKENS)
+    full = sum(PP.is_full(k) for k in range(n))
+    lat = fr.Kind("latent", n + int(DRAFT), fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)
+    idx = fr.Kind("index", full, fr.INDEX.width, fr.INDEX.shard_bytes, 0)
+    slots = fr.key_slots_for(pool, cap) if key_slots == "auto" else int(key_slots)
+    stores = (fr.Store(lat, pool, 1), fr.Store(idx, slots, cap))
+    assert pool <= stores[1].frames, (pool, slots, cap)
+    tensors = tuple(kv_device.allocate(mesh_device, st.geometry, st.slots) for st in stores)
+    ttnn.synchronize_device(mesh_device)
+    for t in tensors:
+        kv_device.zero_fill(t)
+    ttnn.synchronize_device(mesh_device)
+    return tensors
+
+
+def conv_frames(model, c):
+    """The pool frames of conversation c: the frames of slot c of the model's own stores; with the stores as a pool
+    (HY4_SHAPE_STORES) consecutive frames behind conversation c - 1's, as many as its context (or the feed) needs."""
+    if getattr(model, "shape_pool", None) is None:
+        return model.identity_frames(c)
+    from models.experimental.hy4_preview.fused.kv_store import frames as fr
+
+    fits = lambda v: v + 16 < model.max_positions  # (a second context the build's rows do not hold is not run)
+    need = [
+        fr.frames_for((max(v for v in _CONTEXTS_ALL[k] if fits(v)) if _CONTEXTS_ALL else FEED) + 64) for k in range(ROWS)
+    ]
+    first = sum(need[:c])
+    assert first + need[c] <= model.shape_pool, (need, model.shape_pool)
+    return list(range(first, first + need[c]))
+
+
+def build(mesh_device, store=None):
     kw = dict(
         layers=TD.LAYERS, max_positions=MAXPOS, trace=True, mlp_split=TD.SPLIT, check_every=0, tables=True, feed=True
     )
+    if store is not None:
+        positions, key_slots, pool = store
+        kw.update(max_positions=positions, stores=pool_stores(mesh_device, positions, key_slots, pool))
+    model = _build(mesh_device, kw)
+    model.shape_pool = None if store is None else store[2]
+    return model
+
+
+def _build(mesh_device, kw):
     if not DRAFT:
         from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel
 
@@ -159,7 +215,7 @@ def one_pass(model, feeds, layout, spread, bases, contexts=None):
     """One pass of the layout through decode_blocks (or step, a model without drafts): conversation c's block from
     position bases[c] on. Returns the live rows."""
     blocks_rows = rows_of(layout, spread)
-    frames = [model.identity_frames(r) for r in range(ROWS)]  # (an idle row keeps a slot no block uses)
+    frames = [conv_frames(model, r) for r in range(ROWS)]  # (an idle row keeps a slot no block uses)
     used = set(range(len(layout)))
     free = [s for s in range(ROWS) if s not in used]
     table = [None] * ROWS
@@ -459,7 +515,7 @@ def split_check(model, feeds, label):
     the same tokens and the same drafts (the steps' pages are written again behind a pass that skipped them); the
     second the same tokens and the first's first draft."""
     bases = [c + 2 for c in CONTEXTS] if CONTEXTS else [FEED - 10] * ROWS
-    frames = [model.identity_frames(r) for r in range(ROWS)]
+    frames = [conv_frames(model, r) for r in range(ROWS)]
     model.set_tables([frames[0]] * 4 + [frames[1]] * 2 + [frames[6], frames[7]])
     if CONTEXTS:
         model.set_draft_starts([max(CONTEXTS[c] - 80, 0) for c in (0, 0, 0, 0, 1, 1, 6, 7)])
@@ -569,6 +625,17 @@ assert len(CONTEXTS2) in (0, ROWS) and (not CONTEXTS2 or CONTEXTS), CONTEXTS2
 LAYOUTS2 = [
     tuple(int(w) for w in s.split("+")) for s in os.environ.get("HY4_SHAPE_LAYOUTS2", "1+1+1+1+1+1+1+1").split(",") if s
 ]
+# (per conversation every context it is ever bound at: what its pool frames must hold)
+_CONTEXTS_ALL = [(CONTEXTS[c],) + ((CONTEXTS2[c],) if CONTEXTS2 else ()) for c in range(ROWS)] if CONTEXTS else []
+# HY4_SHAPE_STORES: the builds of one job by their stores ("": the model's own); see the module docstring
+STORES = [v for v in os.environ.get("HY4_SHAPE_STORES", "").split(",") if v] or [""]
+
+
+def store_of(text):
+    if not text:
+        return None
+    positions, key_slots, pool = text.split(":")
+    return int(positions), key_slots if key_slots == "auto" else int(key_slots), int(pool)
 
 
 _KEYS = {}
@@ -600,8 +667,10 @@ def random_keys(model, seed=5):
 @pytest.mark.timeout(0)
 @galaxy
 @pytest.mark.parametrize("live", LIVES)
-def test_shape_cost(mesh_device, monkeypatch, live):
+@pytest.mark.parametrize("stores", STORES)
+def test_shape_cost(mesh_device, monkeypatch, live, stores):
     x4_live, tail_split, link2 = SWITCHES[live]
+    store = store_of(stores)
     if TIMING:
         from models.experimental.hy4_preview.fused.model import decode_model as DM
 
@@ -623,7 +692,16 @@ def test_shape_cost(mesh_device, monkeypatch, live):
         f"{'contexts ' + str(CONTEXTS) if CONTEXTS else str(feed) + ' positions fed'}, ring + {RING} B, "
         f"{FORMS[live]}]"
     )
-    model = build(mesh_device)
+    if store is not None:
+        label = label[:-1] + f", stores as a pool: {store[0]} positions a row, key slots {store[1]}, {store[2]} frames]"
+    model = build(mesh_device, store)
+    if store is not None:
+        logger.info(
+            f"HY4_SHAPE {label}: latent store {model.lat_store.slots} x {model.lat_store.cap} frames, key store "
+            f"{model.key_store.slots} x {model.key_store.cap} ({model.key_store.bytes_per_chip() >> 20} MB a chip); "
+            f"conversations on frames {[(f[0], f[-1]) for f in (conv_frames(model, c) for c in range(ROWS))]}"
+        )
+        model.set_tables([conv_frames(model, c) for c in range(ROWS)])  # (no row on the start's one frame)
     assert bool(getattr(model.st.a, "live", False)) == bool(x4_live)
     assert int(getattr(model.st.a, "link2", 0)) == link2
     assert bool(getattr(model, "tail_split", False)) == (bool(tail_split) and DRAFT and STEPS > 0)
@@ -661,7 +739,10 @@ def test_shape_cost(mesh_device, monkeypatch, live):
     _ANSWER[0] = ANSWERS[0]
     if SPREAD:
         table += sweep(model, feeds, label, spread=True)
-    if CONTEXTS2:
+    if CONTEXTS2 and max(CONTEXTS2) + 16 >= model.max_positions:
+        # (a build of several, HY4_SHAPE_STORES, whose rows do not hold the second contexts: its first sweep only)
+        logger.info(f"HY4_SHAPE {label} CONTEXTS2 {CONTEXTS2}: NOT run: a row holds {model.max_positions} positions")
+    elif CONTEXTS2:
         second = sweep(model, feeds, f"{label} CONTEXTS2 {CONTEXTS2}", contexts=CONTEXTS2, layouts=LAYOUTS2)
         table += [dict(row, contexts=CONTEXTS2) for row in second]
     if is_mock():
@@ -669,5 +750,5 @@ def test_shape_cost(mesh_device, monkeypatch, live):
         return
     logger.info(f"HY4_SHAPE {label} TABLE " + json.dumps(table))
     if OUT:
-        with open(f"{OUT}_live{live}.json", "w") as f:
+        with open(f"{OUT}_live{live}{'_' + stores.replace(':', '_') if stores else ''}.json", "w") as f:
             json.dump(dict(label=label, table=table), f, indent=1)
