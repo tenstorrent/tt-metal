@@ -23,13 +23,15 @@ struct operation_attributes_t {
     // How the output is distributed across the mesh. Full has no tensor inputs, so the device-operation framework
     // cannot infer this from anything; when unset the output is allocated fully replicated (the framework default).
     const std::optional<tt::tt_metal::TensorTopology> tensor_topology;
+    // Cores to run on, instead of the whole compute grid. Only for an interleaved output.
+    const std::optional<CoreRangeSet> sub_core_grids;
 
     // Cache key / reflected attributes. `tensor_topology` is left out: it only labels the output tensor (applied when
     // the output is created, not by the program), and TensorTopology has no ttsl::hash support.
-    static constexpr auto attribute_names =
-        std::forward_as_tuple("mesh_device", "shape", "fill_value", "dtype", "layout", "memory_config");
+    static constexpr auto attribute_names = std::forward_as_tuple(
+        "mesh_device", "shape", "fill_value", "dtype", "layout", "memory_config", "sub_core_grids");
     auto attribute_values() const {
-        return std::forward_as_tuple(mesh_device, shape, fill_value, dtype, layout, memory_config);
+        return std::forward_as_tuple(mesh_device, shape, fill_value, dtype, layout, memory_config, sub_core_grids);
     }
 };
 

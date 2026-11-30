@@ -45,6 +45,11 @@ void FullDeviceOperation::validate_inputs(
             i,
             shape[i]);
     }
+
+    // The sharded factories run on the shard cores.
+    TT_FATAL(
+        !operation_attributes.sub_core_grids.has_value() || !operation_attributes.memory_config.is_sharded(),
+        "Full: sub_core_grids does not support a sharded memory_config");
 }
 
 void FullDeviceOperation::validate_on_program_cache_miss(
@@ -78,7 +83,8 @@ ttnn::operations::full::FullDeviceOperation::tensor_return_value_t full(
     const DataType& dtype,
     const Layout& layout,
     const MemoryConfig& memory_config,
-    std::optional<tt::tt_metal::TensorTopology> tensor_topology) {
+    std::optional<tt::tt_metal::TensorTopology> tensor_topology,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     using OperationType = ttnn::operations::full::FullDeviceOperation;
     auto operation_attributes = OperationType::operation_attributes_t{
         std::move(shape),
@@ -88,6 +94,7 @@ ttnn::operations::full::FullDeviceOperation::tensor_return_value_t full(
         layout,
         memory_config,
         std::move(tensor_topology),
+        sub_core_grids,
     };
     auto tensor_args = OperationType::tensor_args_t{};
 

@@ -13,7 +13,8 @@ Tensor moreh_full_like(
     const std::variant<float, int> fill_value,
     const std::optional<DataType>& dtype,
     const std::optional<Layout>& layout,
-    const std::optional<MemoryConfig>& memory_config) {
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     TT_FATAL(input.storage_type() == StorageType::DEVICE, "Full Like: Input must be on device");
     const auto& shape = input.logical_shape();
 
@@ -35,7 +36,8 @@ Tensor moreh_full_like(
         dtype.value_or(input.dtype()),
         layout.value_or(input.layout()),
         memory_config.value_or(input.memory_config()),
-        std::move(tensor_topology));
+        std::move(tensor_topology),
+        sub_core_grids);
 }
 
 }  // namespace ttnn

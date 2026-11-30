@@ -41,5 +41,6 @@ ttnn::operations::full::FullDeviceOperation::tensor_return_value_t full(
     const DataType& dtype,
     const Layout& layout,
     const MemoryConfig& memory_config,
-    std::optional<tt::tt_metal::TensorTopology> tensor_topology = std::nullopt);
+    std::optional<tt::tt_metal::TensorTopology> tensor_topology = std::nullopt,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 }  // namespace ttnn::prim
