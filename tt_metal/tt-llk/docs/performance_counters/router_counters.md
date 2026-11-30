@@ -77,7 +77,7 @@ Labels are the port name (`OUT_PORT1`) or the port name with the channel (`OUT_P
 
 `metal_example_eltwise_binary` runs on core 0,0 with reads on NoC 0 and non-posted writes on NoC 1, 64 tiles of 2 KiB per buffer, two read buffers and one write buffer. Run with the NoC interface counters on as well (`TT_METAL_PROFILE_NOC_COUNTERS=3`), so the request counts are known:
 
-- NoC 0: `MST_RD_REQ_SENT` is 128, so the router of core 0,0 must show at least 128 output counts on NoC 0. Observed: 128 on port 2 VC 1, and 132 on port 2 with every channel added up, none on port 1.
+- NoC 0: `MST_RD_REQ_SENT` is 128, so the router of core 0,0 must show at least 128 output counts on NoC 0. Observed: 128 on port 2 VC 1, and 130 to 132 on port 2 with every channel added up (the host polls of the run add to it), none on port 1.
 - NoC 1: `MST_NONPOSTED_WR_REQ_SENT` is 64, so at least 64 output counts on NoC 1 on VC 1. Observed: 64 on port 1 VC 1, none on port 2.
 - Anything above those numbers is traffic from other tiles passing through the router, which a single-core run on a quiet device should keep small.
 - The sum over all channels is at least the VC 1 total.
