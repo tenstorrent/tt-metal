@@ -138,6 +138,15 @@ class ShipManualRunsTest(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.assertEqual(ledger.keys(), set())
 
+    def test_unreadable_store_fails_the_cycle(self):
+        self.write_run(report())
+        ledger = shipper.Ledger(self.db)
+        with mock.patch.object(shipper, "STORE", self.tmp / "not-mounted"):
+            self.assertFalse(self.cycle(ledger))
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.cycle(ledger))  # mounted again
+        self.assertEqual(len(self.sent), 1)
+
     def test_failed_upload_is_retried_and_missing_key_queues(self):
         self.write_run(report())
         ledger = shipper.Ledger(self.db)

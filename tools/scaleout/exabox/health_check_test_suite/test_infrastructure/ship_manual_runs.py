@@ -188,6 +188,9 @@ def cycle(ledger: Ledger, now: float, send=upload) -> bool:
     """One pass. False if anything is left to retry."""
     has_key = KEY_FILE.is_file() and bool(SFTP_HOST and SFTP_USER)
     CREDENTIALS.set(int(has_key))
+    if not os.access(STORE, os.R_OK | os.X_OK):  # a missing /data mount must not look like "nothing to ship"
+        log.error("cannot read %s", STORE)
+        return False
     for item in finished_runs(STORE, ledger.keys(), now):
         if len(item) == 2:
             ledger.record(item[1], item[0])
