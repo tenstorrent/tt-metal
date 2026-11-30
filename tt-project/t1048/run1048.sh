@@ -5,6 +5,9 @@
 #   run1048.sh <commit> <label> [budget seconds, default 570 | check]
 #   turbo-served, turbo-exact, turbo-exactsol:    /home/sulphur/models/v1/v1t.safetensors (10Eros-Max v1.0 Turbo)
 #   mystic-served, mystic-exact, mystic-exactsol: /home/sulphur/models/v1/v1tm025.safetensors (Mystic 0.25)
+#   turbo6-served: the Turbo file at 6 forwards, Sol against dense (message id 1905), loaded with sulphur's serving
+#     switches (H3_SOL_ATTN=1, H3_SOL_TAU=1.13, H3_SOL_DENSE_STEPS=3, MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160); the
+#     decoded frames of every clip are also kept raw (<out>/frames/<clip>.yuv, yuv420p) for the pairs and the web export.
 #   check: the input checks only, on the host, no device (run before every submit; exit 0 = ready).
 # served: no math switch set (what origin/ltx-rt runs). exact, exactsol: MINIMAX_H3_AGMM_MODE=accurate, the QKV,
 # FF-up and SDPA matmuls at hifi4 and the VAE decoder matmuls at HiFi4, set here before the load. The sampler
@@ -26,9 +29,9 @@ W=$(ls -d $R/tree-${SHA:0:12}* 2>/dev/null | head -1); [ -n "$W" ] || die "no tr
 SHA=${W##*/tree-}
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 case $LABEL in
-  turbo-served|turbo-exact|turbo-exactsol) FILE=v1t ;;
+  turbo-served|turbo-exact|turbo-exactsol|turbo6-served) FILE=v1t ;;
   mystic-served|mystic-exact|mystic-exactsol) FILE=v1tm025 ;;
-  *) die "label $LABEL: <turbo|mystic>-<served|exact|exactsol>" ;;
+  *) die "label $LABEL: <turbo|mystic>-<served|exact|exactsol> or turbo6-served" ;;
 esac
 # a label switched off after a result made it moot: `touch skip-<label>` beside this script (the chain then ends there)
 [ ! -e "$D/skip-$LABEL" ] || die "label $LABEL is switched off ($D/skip-$LABEL): $(head -1 "$D/skip-$LABEL")"
@@ -56,6 +59,10 @@ for v in $(env | sed -n 's/^\(H3_SOL_[A-Z0-9_]*\)=.*/\1/p'); do unset $v; done
 case $LABEL in *-exact|*-exactsol)
   export MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4
   export MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
+esac
+# turbo6: arm S is the attention as serving runs this job, so sulphur's serving switches are set before the load
+case $LABEL in turbo6-*)
+  export H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160 ;;
 esac
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1
 export TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1

@@ -17,6 +17,10 @@ Labels (T1048_LABEL = <file>-<part>; run1048.sh picks the model file and the mat
   <file>-served    served math: seed by seed, case by case: Euler and LCM on the tree default, then both dense (16 clips)
   <file>-exact     exact math, dense: Euler and LCM (8 clips)
   <file>-exactsol  exact math, tree default attention: Euler and LCM (8 clips)
+  turbo6-served    the Turbo file at 6 forwards (message id 1905), loaded with sulphur's serving switches
+                   (H3_SOL_ATTN=1, H3_SOL_TAU=1.13, H3_SOL_DENSE_STEPS=3; run1048.sh sets them): Euler, Sol (3 dense
+                   steps then 3 sparse ones) and dense (8 clips); the decoded yuv420p frames of every clip are also
+                   written raw to frames/<clip>.yuv, before the export, for the pairs and the web app's encode
 Order: one untimed warm-up clip (8 forwards, the attention of the label's first arm, seed 1, not kept), then the
 clips. Clips are <file>-<euler|lcm>-<served|exact>-<sol|dense>-c<case>-s<seed>.mp4; a clip on disk is skipped, so a
 rerun resumes. Copied into the job's tree copy for one broker job, removed after; never on a code branch.
@@ -31,6 +35,7 @@ import signal
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 from loguru import logger
 
@@ -49,9 +54,15 @@ CASES = json.loads(Path(os.environ["T1048_CASES"]).read_text())
 JOB = os.environ.get("T1048_JOB", "")
 REQUEST = dict(num_frames=243, height=768, width=1344)
 LADDER = (21760, 33536, 48896, 76800, 120320)
-FORWARDS = 8
 FILE, PART = LABEL.split("-")
-WEIGHTS = {"turbo": policy.EROS_MAX_V1_TURBO, "mystic": policy.EROS_MAX_V1_TURBO_MYSTIC_025}[FILE]
+SIX = FILE == "turbo6"  # Turbo at its served 6 forwards, under serving's Sol switches, frames kept raw
+FORWARDS = 6 if SIX else 8
+WEIGHTS = {
+    "turbo": policy.EROS_MAX_V1_TURBO,
+    "turbo6": policy.EROS_MAX_V1_TURBO,
+    "mystic": policy.EROS_MAX_V1_TURBO_MYSTIC_025,
+}[FILE]
+SERVING = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.13", "H3_SOL_DENSE_STEPS": "3"} if SIX else {}
 MATH = "served" if PART == "served" else "exact"
 EXACT = {
     "MINIMAX_H3_AGMM_MODE": "accurate",
@@ -65,6 +76,8 @@ ARMS = {
     "exact": (("euler", "dense"), ("lcm", "dense")),
     "exactsol": (("euler", "sol"), ("lcm", "sol")),
 }[PART]
+if SIX:
+    ARMS = (("euler", "sol"), ("euler", "dense"))
 # (sampler, attention, case, seed): a seed at a time, so a job that is cut short leaves whole clips of every arm
 CLIPS = [(s, a, c, seed) for seed in (42, 43) for c in ("4", "1") for s, a in ARMS]
 FLAGS = {"dense": [True] * FORWARDS, "sol": [True] * 3 + [False] * (FORWARDS - 3)}
@@ -132,7 +145,9 @@ def test_t1048(mesh_device):
     signal.signal(signal.SIGTERM, _term)
     ROOT.mkdir(parents=True, exist_ok=True)
     for k in [k for k in os.environ if k.startswith(("H3_SOL_", "MINIMAX_H3_LOWRES_")) or k == policy.SAMPLER_ENV]:
-        del os.environ[k]
+        if k not in SERVING:
+            del os.environ[k]
+    assert {k: os.environ.get(k) for k in SERVING} == SERVING, {k: os.environ.get(k) for k in SERVING}
     math_env = {k: os.environ.get(k) for k in EXACT}
     assert math_env == (EXACT if MATH == "exact" else dict.fromkeys(EXACT)), math_env
     stopped = []
@@ -291,9 +306,23 @@ def test_t1048(mesh_device):
         if error is not None:
             rec["error"] = f"{type(error).__name__}: {error}"[:800]
         elif keep:
+            video = out.video
+            if SIX:  # the decoded frames, raw, before any encode
+                t = time.perf_counter()
+                video = video.result() if hasattr(video, "result") else video
+                video = np.ascontiguousarray(video)
+                (ROOT / "frames").mkdir(exist_ok=True)
+                video.tofile(ROOT / "frames" / f"{name}.yuv.tmp")
+                os.replace(ROOT / "frames" / f"{name}.yuv.tmp", ROOT / "frames" / f"{name}.yuv")
+                rec.update(
+                    frames_shape=list(video.shape),
+                    frames_dtype=str(video.dtype),
+                    frames_sha256=hashlib.sha256(video.tobytes()).hexdigest()[:16],
+                    frames_s=round(time.perf_counter() - t, 3),
+                )
             t = time.perf_counter()
             export_video_audio_yuv(
-                out.video,
+                video,
                 str(ROOT / f"{name}.tmp.mp4"),
                 fps=out.fps,
                 audio=Audio(waveform=out.audio[0], sampling_rate=out.sampling_rate),

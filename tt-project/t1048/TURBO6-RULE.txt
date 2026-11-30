@@ -1,0 +1,46 @@
+t1048 Turbo 6 forwards, Sol against dense: what counts. Written 08:22 PST 2026-11-30, before the device job of this pair was
+submitted: no clip of it existed, none was opened or scored. Never rewritten after a result; a miss is reported as a miss.
+(The chat agent's turbow web clips, Turbo at 6 forwards from serving, were scored earlier in this task as a web export
+row: 0.0385 worst tenth / 0.0336 spike height. They do not enter this rule.)
+
+Cell: 10Eros-Max v1.0 Turbo (v1t.safetensors), 6 forwards (7 schedule points), 10 s text job with sound, 1344x768,
+243 frames, Euler, served math, tt-metal origin/ltx-rt 044720054576. Wording s4 of
+/home/smarton/chat-run/ref/orbit-slow.json on cases 4 and 1, seeds 42 and 43: 4 pairs, 8 clips.
+Both clips of a pair start from the same noise (same seed; the noise sha256 of each clip is recorded and compared).
+- Arm S (Sol): attention as serving runs this job. The job is loaded with serving's switches H3_SOL_ATTN=1,
+  H3_SOL_TAU=1.13, H3_SOL_DENSE_STEPS=3, MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160: 3 dense forwards, then 3 sparse ones.
+- Arm D (dense): the same load, H3_SOL_DENSE_JOB=1 on the request: all 6 forwards dense.
+  The per-step dense flags of every clip are recorded and asserted in the job.
+
+Measures (CPU, the same tools on every clip in one run): the chat agent's shimmer.py (median, worst tenth, detail)
+and shimser.py (spike height = median of the series over the border pairs i mod 17 in {0, 4, 8, 12, 16}; level
+between spikes = median over the other pairs), as in RULES.txt of this task.
+Export: the deciding rows are the pipeline's /v1 export (x264 ultrafast crf 20, no sharpen). A second pair of rows,
+from the same decoded frames encoded the web app's way (x264 veryfast crf 17 with the luma unsharp 1.0 of serving's
+h3.SHARPEN_VF), is labelled apart, judged on its own by the same lines and never mixed with the first in one row.
+
+An arm's value on a measure = the mean over its 4 clips.
+Seed spread (the noise floor, given by the order): 0.0065 on the worst tenth, 0.0074 on the spike height.
+
+1. "Sol adds shimmer at 6 forwards" = mean(Sol) - mean(dense) > 0.0065 on the worst tenth AND the Sol clip's worst
+   tenth is higher than the dense clip's of the same case and seed in at least 3 of the 4 pairs. The worst tenth decides.
+2. The spike height is judged the same way against 0.0074 and reported beside it. If the spike height passes and the
+   worst tenth does not: "Sol adds spikes, not worst-tenth shimmer", said so; it does not count as line 1.
+3. "Sol lowers shimmer" = the same with the sign turned.
+4. Else "no difference outside the seed spread". A difference in the same direction in all 4 pairs that stays at or
+   under the seed spread is reported as "same direction in 4 of 4, inside the seed spread": not a pass of line 1.
+5. The difference is also given as a multiple of the seed spread (difference / 0.0065 and difference / 0.0074).
+   The pair's own seed spread (mean over the two cases of |seed 42 - seed 43| of the dense arm) is reported beside
+   the order's figures; the order's figures decide.
+6. Softer: an arm whose detail (4-clip mean) is more than 5% under the other arm's is named softer; a lower shimmer of
+   a softer arm is reported as "lower, but softer".
+7. Background (tt-project/t990/bgstab.py, the Sol clip against the dense clip of the same case and seed): outside when
+   ratio_own - 1 is over 0.5 or the Sol clip keeps under 0.7 of the dense clip's static_frac. Reported per pair after
+   the shimmer rows; it does not change lines 1-4.
+8. Device seconds: render seconds a clip from the job's records (request to frames; the export beside it), median over
+   each arm's 4 timed clips (the untimed warm-up clip left out), and the seconds of a dense and of a sparse forward.
+   "Dense costs" = median render of the dense arm - median render of the Sol arm.
+9. No clip is dropped for its look. A clip is replaced only for a recorded fault (noise mismatch, a failed assertion,
+   a truncated file), and the table says so. A row from fewer than 4 clips is marked "first look".
+
+This is a look for a proposal: no default changes, nothing lands, nothing is asked of serving.
