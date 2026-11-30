@@ -8,6 +8,7 @@
 #   base:   the same file on a tree copy without this task's commit: the plain clip only (run only when the turbo
 #           label's plain clip is not identical to task 1048's)
 #   mystic: /home/sulphur/models/v1/v1tm025.safetensors (Mystic 0.25): control, dense reference, 8+3 LCM, 6+3 LCM
+#   mysticd: the same file, every forward of every arm dense (H3_SOL_DENSE_JOB=1): control, 8+3 LCM, 6+3 LCM
 #   check: the input checks only, on the host, no device (run before every submit; exit 0 = ready).
 # No math switch is set (what origin/ltx-rt runs). The sampler (MINIMAX_H3_SAMPLER), the refine pass
 # (MINIMAX_H3_REFINE_STEPS) and dense attention are set by the driver per request (unset here).
@@ -29,8 +30,8 @@ SHA=${W##*/tree-}
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 case $LABEL in
   turbo|base) FILE=v1t ;;
-  mystic) FILE=v1tm025 ;;
-  *) die "label $LABEL: turbo | base | mystic" ;;
+  mystic|mysticd) FILE=v1tm025 ;;
+  *) die "label $LABEL: turbo | base | mystic | mysticd" ;;
 esac
 # a label switched off after a result made it moot: `touch skip-<label>` beside this script (the chain then ends there)
 [ ! -e "$D/skip-$LABEL" ] || die "label $LABEL is switched off ($D/skip-$LABEL): $(head -1 "$D/skip-$LABEL")"

@@ -22,6 +22,8 @@ Labels (T1057_LABEL; run1057.sh picks the model file):
           task 1048's).
   mystic  Mystic 0.25. Block 1: 8-forward Euler at the tree default (the control) and dense (the background and VBench
           reference), cases 4 and 1, seeds 42 and 43. Block 2: 8 LCM + 3 refine. Block 3: 6 LCM + 3 refine.
+  mysticd Mystic 0.25, every forward of every arm dense (H3_SOL_DENSE_JOB=1 on each request, as serving asks for
+          Mystic text jobs over 6 s): 8-forward Euler control, 8 LCM + 3 refine, 6 LCM + 3 refine, one block each.
 Arms run as blocks (the step schedules of all arms need more AdaLN rows than the tables hold); each block starts with
 one untimed warm-up clip of its own arm (case 4, seed 1, not kept). A clip on disk is skipped, so a rerun resumes.
 Copied into the job's tree copy for one broker job, removed after; never on a code branch.
@@ -56,7 +58,7 @@ JOB = os.environ.get("T1057_JOB", "")
 REQUEST = dict(num_frames=243, height=768, width=1344)
 LADDER = (21760, 33536, 48896, 76800, 120320)
 REFINE_ENV = "MINIMAX_H3_REFINE_STEPS"  # by name: the `base` label's tree has no policy.REFINE_STEPS_ENV
-WEIGHTS = policy.EROS_MAX_V1_TURBO_MYSTIC_025 if LABEL == "mystic" else policy.EROS_MAX_V1_TURBO
+WEIGHTS = policy.EROS_MAX_V1_TURBO_MYSTIC_025 if LABEL.startswith("mystic") else policy.EROS_MAX_V1_TURBO
 DENSE_1045 = {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}  # task 1045's dense label, set after the load
 FORWARD_S = 1.95  # a dense forward before this label's jobs have measured one
 SOL8 = [True] * 3 + [False] * 5  # the tree default of an 8-forward 10 s text job on these two files
@@ -87,6 +89,13 @@ if LABEL == "mystic":
         ({}, {"mystic-ctl": PLAIN, "mystic-dense": arm("euler", 8, 0, "dense", flags=[True] * 8)}),
         ({}, {"mystic-8p3-lcm": arm("lcm", 8, 3, "sol", flags=SOL8)}),
         ({}, {"mystic-6p3-lcm": arm("lcm", 6, 3, "sol")}),  # the 6-forward flags are recorded, not asserted
+    ]
+elif LABEL == "mysticd":
+    PAIRS = [("4", 42), ("1", 42), ("4", 43), ("1", 43)]
+    BLOCKS = [
+        ({}, {"mysticd-ctl": arm("euler", 8, 0, "dense", flags=[True] * 8)}),
+        ({}, {"mysticd-8p3-lcm": arm("lcm", 8, 3, "dense", flags=[True] * 8)}),
+        ({}, {"mysticd-6p3-lcm": arm("lcm", 6, 3, "dense", flags=[True] * 6)}),
     ]
 else:
     PAIRS = [("4", 42)]
@@ -288,7 +297,7 @@ def test_t1057(mesh_device):
         flags = req.get("dense_steps", [])
         rec = {
             "name": name,
-            "file": "mystic" if LABEL == "mystic" else "turbo",
+            "file": "mystic" if LABEL.startswith("mystic") else "turbo",
             "sampler": a["sampler"],
             "attention": a["attention"],
             "case": case,
