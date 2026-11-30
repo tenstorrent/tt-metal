@@ -890,6 +890,59 @@ notes:
   t: '2026-11-28T16:25:34'
   text: 'The overseer stopped attempt 2 (perf): the box is dirty again (the resumed gate re-ran the hanging probe from attempt
     1); no device run until the owner approves a reset'
+- id: OV-86
+  tasks:
+  - P1.1*
+  status: open
+  t: '2026-11-30T18:40:57'
+  text: 'After the rebase onto main d8954a394ca, device kernels of the bring-up forks / native ops / model kernels were
+    never compiled (the host build does not JIT them); main changed kernel_lib / LLK / compute APIs (e.g. reduce_block_max_row_init
+    in ttnn/ttnn/bringup/indexer_score/device/kernels/compute_indexer_score.cpp:394). Do NOT iterate with model loads. First
+    find ALL kernel compile errors at once at op level: run each fork''s / native op''s smallest model-case or unit test
+    that builds its programs (one op each, on the held mesh via the resident runner; or a JIT-only compile of every kernel
+    the model''s programs use), collect every error, fix each by adapting to main''s API (keep behaviour; record each in
+    the fork''s CHANGELOG as ''API port after rebase onto d8954a394ca''), then rerun those op tests (bit-identical to the
+    old behaviour where the old test has a golden; repeats exact). Only then let the gate''s model units run. Paths: ttnn/ttnn/bringup,
+    ttnn/cpp/ttnn/operations (native ops), models/demos/deepseek_v41_flash_d_p/tt kernels, tt_metal/hw / kernel_lib only
+    if a carried change of ours broke.'
+- id: OV-87
+  tasks:
+  - P1.1
+  status: open
+  t: '2026-11-30T18:40:57'
+  text: 'The overseer stopped attempt 1 (fix): redirect: sweep every kernel compile error at op level first (see the note),
+    no model loads per error'
+- id: OV-88
+  tasks:
+  - P1.1*
+  status: open
+  t: '2026-11-30T19:41:55'
+  text: 'Determinism broke with the rebase (19:24 check: max abs diff 1.95, 231M elements differ; the old tip d657e12bd61
+    was exact). Localize first, cheaply: the first layer / op whose output differs between two repeats (one layer or a few,
+    via the resident runner, not the 40-layer check). Suspects in order: (1) MoE: the rebase dropped our copies of MoE block
+    [2/6] sparse_dispatch_2d and [6b/6] as ''in main'' and restored main''s experimental/moe_block exactly; check which
+    MoE programs the shipped path (MOE_BLOCK_SRC=block, fork ttnn.bringup.moe_block) now takes from main''s op dir instead
+    of the fork, and main''s moe_head without the packer drain race fix if any; (2) main''s kernel_lib / LLK changes under
+    the ported kernels (indexer_score, sdpa); (3) fabric / CCL changes in main (fabric_reduce_scatter, high_bw_all_gather).
+    Compare with the old tip''s code (git show backup/model_bringup_batching_pre_phase1_d657e12bd61:<path>). Fix the cause;
+    never mask it.'
+- id: OV-89
+  tasks:
+  - P1.1*
+  status: closed
+  t: '2026-11-30T19:49:28'
+  text: 'DS41-415 evidence points to a READBACK RACE, not model math: every served state (all 40 layers'' caches) is exact
+    across repeats and chunk 3 (the LAST chunk, no chunk after it) is always exact; only the final hidden of chunks 0-2
+    differs. Hypothesis: the final hidden (or its host copy) is read non-blocking / after an event that no longer orders
+    it, while the NEXT chunk''s programs already reuse or overwrite that device buffer (or the pinned host buffer). Main
+    moved 800 commits: check what changed in ttnn.to_torch / from_device / EnqueueReadMeshBuffer blocking defaults, events
+    (record/wait), the distributed read path and host-hiding (HOST_HIDE) readback ordering. Test it cheaply: repeat with
+    a ttnn.synchronize_device (or a blocking read) right after the final hidden is read, on a few layers (run_layers) -
+    if exact, fix the ordering in the model/readback (keep host hiding''s overlap; no extra full syncs on the serving path
+    unless the read must block anyway). Compare with the old tip''s code for that readback.'
+  closed: '2026-11-30T21:51:07'
+  why_closed: 'Disagreement accepted: syncs after the readback, after every layer and around every MoE stage left it nondeterministic
+    (probes 20261130-202552/-203104/-204229/-204321); compute, first differing layer a re-index layer (24/28).'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
