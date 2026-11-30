@@ -120,8 +120,54 @@ Whole layer, `test_indexer_layer[8x4-*]` (warm 5,120-token chunk, ms):
 Main's perf gate (`test_sparse_mla_perf.py`) did not measure: it refuses a box below 130 W TDP (this one reports 75 W),
 for both stems alike.
 
+## Native C++ op (QuietBox 2, 2026-11-30)
+
+Branch `malimpic/indexer_fused_native`: the native-migrate flow (`tt_ops_code_gen` `native_migrate/`, run
+`nm-20261130T163238Z`) replaced the Python `generic_op` route with the C++ device operation `ttnn.indexer_fused`
+(`ttnn/cpp/ttnn/operations/indexer_fused/`); `ttnn.operations.indexer_fused.indexer_fused` is now that op, so the MLA
+wiring is unchanged. Golden suite 260 / 260, no case worse than the generic route (device time port / source, median
+1.000, slowest 1.028). Main's `test_sparse_mla.py` on 2x2 with `DS_INDEXER_FUSED=1`: 15 / 15, every indexer on
+`_fused_stem`. Stem device time unchanged (K3.1 1x4 slowest chip 101.3 -> 29.4 µs, GLM-5.3 131.3 -> 51.1 µs).
+
+Host cost of the stem, `tests/sparse_mla/test_indexer_fused_host.py` (untraced, warm program cache, device idle at the
+start of each call, median of 50, µs). dispatch = time inside the ttnn op calls (call to return); host = the stem call;
+e2e = call to the end of `synchronize_device`; burst = 20 calls back to back then one sync, per call:
+
+| mesh | model | stem | ops | dispatch | host | e2e | burst |
+|---|---|---|---|---|---|---|---|
+| 1x4 | K3.1 | chain | 7 | 63.9 | 81.4 | 126.6 | 107.0 |
+| 1x4 | K3.1 | fused, generic_op | 1 | 1706.2 | 1712.3 | 1737.7 | 1716.9 |
+| 1x4 | K3.1 | fused, native | 1 | 20.3 | 22.1 | 73.9 | 48.5 |
+| 1x4 | GLM-5.3 | chain | 11 | 111.2 | 142.5 | 181.3 | 133.8 |
+| 1x4 | GLM-5.3 | fused, generic_op | 1 | 1187.6 | 1193.7 | 1241.0 | 1187.9 |
+| 1x4 | GLM-5.3 | fused, native | 1 | 21.1 | 23.0 | 91.7 | 64.8 |
+| 2x2 | K3.1 | chain | 7 | 81.8 | 101.4 | 182.4 | 164.2 |
+| 2x2 | K3.1 | fused, generic_op | 1 | 1656.2 | 1662.1 | 1706.4 | 1656.0 |
+| 2x2 | K3.1 | fused, native | 1 | 20.7 | 22.7 | 91.0 | 49.3 |
+| 2x2 | GLM-5.3 | chain | 11 | 111.3 | 142.0 | 285.9 | 247.5 |
+| 2x2 | GLM-5.3 | fused, generic_op | 1 | 1222.4 | 1228.8 | 1308.2 | 1239.9 |
+| 2x2 | GLM-5.3 | fused, native | 1 | 23.4 | 25.8 | 128.7 | 99.9 |
+
+Chain dispatch per op, 1x4 K3.1, native build (µs): wk matmul_reduce_scatter_prefill 8.3, high_bw_all_gather 6.1,
+layer_norm 9.8, update_padded_kv_cache 5.6, linear (wq_b) 13.3, nlp_create_qkv_heads 12.0, weights_proj
+matmul_reduce_scatter_prefill 8.7; Python glue 15.6. GLM-5.3 adds rotary_embedding_indexed 9.0 / 8.7 and the Hadamard
+matmul 13.1 / 11.2 (k / q). The chain rows are from the native build's session; the generic build's session measured
+the same chain code 0.8-1.3x of these (session noise, same code).
+
+Whole layer, `test_indexer_layer` (2x2, warm chunk, ms):
+
+| model | chain traced | fused traced | chain untraced | fused untraced, generic_op | fused untraced, native |
+|---|---|---|---|---|---|
+| K3.1 | 4.909 | 4.785 | 5.036 | 6.455 | 4.896 |
+| GLM-5.3 | 3.706 | 3.570 | 3.816 | 4.944 | 3.602 |
+
+- Native: the fused stem dispatches in ~21 µs against the chain's 64-111 µs, and the untraced layer is now faster than
+  the chain (-140 / -214 µs) instead of 1.1-1.4 ms slower.
+- The generic route spent 1.2-1.7 ms per call rebuilding the mesh program descriptor in Python (16-24 ms on Galaxy 8x4);
+  that is gone. Galaxy 8x4 untraced with the native op is not measured yet.
+
 Open items:
 - The op reports an out-of-range `layer_idx` as an `index_kv_cache` shape error (`validate()`).
 - DeepSeek-V3.2 wiring (fold `_rope_perm` into the weights).
-- Host time of the eager path (cache the descriptor per plan, patch runtime args only): 16-24 ms per call on Galaxy 8x4.
+- Galaxy 8x4 with the native op: untraced layer time not measured (the generic route cost 16-24 ms per call there).
 - Galaxy 8x4 (production): accuracy, stem and traced layer pass (2026-11-30, `galaxy_results/`); main's perf gate still to run on a high-power (>= 130 W) Galaxy.
