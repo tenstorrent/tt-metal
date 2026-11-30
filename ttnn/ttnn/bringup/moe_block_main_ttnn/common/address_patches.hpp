@@ -14,9 +14,9 @@
 #include <span>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::operations::bringup::moe_block_main {
 

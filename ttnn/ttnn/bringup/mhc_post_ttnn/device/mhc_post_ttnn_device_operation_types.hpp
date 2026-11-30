@@ -8,7 +8,7 @@
 #include <optional>
 #include <stdexcept>
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 

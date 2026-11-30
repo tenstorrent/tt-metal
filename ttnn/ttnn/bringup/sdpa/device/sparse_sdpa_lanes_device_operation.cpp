@@ -5,7 +5,7 @@
 #include "sparse_sdpa_lanes_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operation.hpp"
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace ttnn::prim::bringup {
 

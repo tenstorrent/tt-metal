@@ -12,8 +12,8 @@
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
 #include "api/tile_constants.h"
 #else
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #endif
 
 namespace moe_block_tiles {

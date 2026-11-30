@@ -38,7 +38,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 #include "../../common/mesh_routing.hpp"
 

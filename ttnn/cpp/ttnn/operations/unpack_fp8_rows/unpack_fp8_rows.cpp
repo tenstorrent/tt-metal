@@ -8,7 +8,7 @@
 
 #include <fmt/format.h>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "device/kernels/unpack_fp8_rows_args.hpp"
 #include "device/unpack_fp8_rows_device_operation.hpp"

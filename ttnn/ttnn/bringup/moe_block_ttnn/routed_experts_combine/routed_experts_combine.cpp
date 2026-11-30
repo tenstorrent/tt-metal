@@ -6,8 +6,8 @@
 #include "../common/core_grid.hpp"  // (bring-up FIX.15: set_max_grid)
 #include <tracy/Tracy.hpp>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "device/routed_experts_combine_device_operation.hpp"

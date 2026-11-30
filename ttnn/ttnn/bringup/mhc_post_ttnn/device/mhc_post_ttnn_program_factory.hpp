@@ -6,9 +6,9 @@
 
 #include <optional>
 
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "mhc_post_ttnn_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"

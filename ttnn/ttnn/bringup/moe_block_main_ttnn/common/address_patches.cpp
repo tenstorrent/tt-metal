@@ -6,9 +6,9 @@
 
 #include <algorithm>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/circular_buffer.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt_stl/assert.hpp>
 
 namespace ttnn::operations::bringup::moe_block_main {

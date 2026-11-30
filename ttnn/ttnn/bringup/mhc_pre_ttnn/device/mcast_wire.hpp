@@ -21,8 +21,8 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 

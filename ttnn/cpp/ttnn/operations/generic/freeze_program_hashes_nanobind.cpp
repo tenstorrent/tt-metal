@@ -7,7 +7,7 @@
 #include <nanobind/nanobind.h>
 
 #include <tt-metalium/experimental/mesh_program_descriptor.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt_stl/reflection.hpp>
 
 namespace ttnn::operations::generic {

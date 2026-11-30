@@ -4,7 +4,7 @@
 
 #include "block_gather_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 namespace ttnn::operations::block_gather {
 

@@ -4,8 +4,8 @@
 
 #include "fused_tail.hpp"
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/distributed/api.hpp"

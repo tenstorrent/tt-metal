@@ -9,7 +9,7 @@
 #include <vector>
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"

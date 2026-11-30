@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <utility>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 namespace ttnn::operations::bringup::moe_block_main {
 

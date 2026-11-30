@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <vector>
 
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operation.hpp"

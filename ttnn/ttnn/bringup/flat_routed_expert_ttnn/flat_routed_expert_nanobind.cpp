@@ -13,7 +13,7 @@
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/string.h>
 
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "flat_routed_expert.hpp"
 #include "device/flat_drisc.hpp"

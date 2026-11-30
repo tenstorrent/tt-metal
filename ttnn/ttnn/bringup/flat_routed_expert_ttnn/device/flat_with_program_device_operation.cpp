@@ -6,8 +6,8 @@
 
 #include <unordered_map>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include "tt_metal/impl/context/metal_context.hpp"
 #include "tt_metal/impl/program/program_impl.hpp"
 #include "tt_metal/llrt/hal.hpp"

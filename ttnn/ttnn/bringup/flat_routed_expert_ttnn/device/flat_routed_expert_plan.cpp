@@ -16,8 +16,8 @@
 #include <set>
 #include <tuple>
 
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt_stl/assert.hpp>
 
 namespace ttnn::operations::bringup::flat_routed_expert {

@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/grouped_matmul/device/grouped_matmul_device_operation_types.hpp"
