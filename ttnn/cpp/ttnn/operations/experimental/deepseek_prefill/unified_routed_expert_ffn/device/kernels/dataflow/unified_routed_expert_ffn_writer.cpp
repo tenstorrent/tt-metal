@@ -289,6 +289,7 @@ void kernel_main() {
 
     // This core's experts in run order: its group's (adaptive_chunk::group_experts, the same on every core), or every
     // local expert in id order.
+    static_assert(experts_per_chip <= adaptive_chunk::kMaxLocalExperts, "local expert ids must fit uint8_t");
     uint8_t expert_order[experts_per_chip];
 #ifdef EXPERT_GROUPS
     const uint32_t n_experts = adaptive_chunk::group_experts<experts_per_chip, EXPERT_GROUPS>(
