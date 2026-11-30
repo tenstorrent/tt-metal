@@ -117,14 +117,14 @@ struct SfpuDestOp<AddIntMath<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITER
 };
 
 /**
- * @brief Math of op::Add on Dest and SrcS: float layouts add floats, I32 adds Int32 in the encoding the tiles
- *        are in. NearestEven rounds a float sum to bf16 on a 16-bit layout.
+ * @brief Math of op::Add on Dest and SrcS: float layouts add floats, I32 adds two's-complement Int32, SM32
+ *        sign-magnitude Int32. NearestEven rounds a float sum to bf16 on a 16-bit layout.
  */
-template <DstRoundingMode ROUNDING, sfpi::DataLayout LAYOUT, IntEncoding INT_ENCODING>
-struct math_for<op::Add<ROUNDING>, LAYOUT, INT_ENCODING> {
+template <DstRoundingMode ROUNDING, sfpi::DataLayout LAYOUT>
+struct math_for<op::Add<ROUNDING>, LAYOUT> {
     using type = std::conditional_t<
-        LAYOUT == sfpi::DataLayout::I32,
-        AddIntMath<INT_ENCODING == IntEncoding::SignMagnitude>,
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        AddIntMath<LAYOUT == sfpi::DataLayout::SM32>,
         AddFloatMath<
             ROUNDING == DstRoundingMode::NearestEven &&
             (LAYOUT == sfpi::DataLayout::F16a || LAYOUT == sfpi::DataLayout::F16b)>>;

@@ -65,16 +65,8 @@ sfpi_inline auto math_apply([[maybe_unused]] const Setup& setup, Values... value
 
 /** @brief SFPI vector type a register @p LAYOUT loads into and stores from. */
 template <sfpi::DataLayout LAYOUT>
-using layout_value_t = std::conditional_t<LAYOUT == sfpi::DataLayout::I32, sfpi::vInt, sfpi::vFloat>;
-
-/**
- * @brief Encoding of I32 tiles. SignMagnitude: SrcS, and Dest tiles an FPU op computed. TwosComplement: native
- *        Int32 tiles copied or unpacked to Dest.
- */
-enum class IntEncoding : std::uint8_t {
-    SignMagnitude,
-    TwosComplement,
-};
+using layout_value_t =
+    std::conditional_t<LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32, sfpi::vInt, sfpi::vFloat>;
 
 /**
  * @brief SFPLOAD/SFPSTORE layout of a register holding tiles of a format; any other format is a compile error.
@@ -111,13 +103,12 @@ constexpr sfpi::DataLayout srcs_layout() {
  *        op, next to its math (ckernel_sfpu_<op>.h), for Dest and SrcS alike.
  *
  * @tparam OP: Op tag (ckernel::op).
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the tiles.
- * @tparam INT_ENCODING: How I32 tiles encode negative values, see @ref IntEncoding; float layouts ignore it.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the tiles. I32 is two's-complement Int32, SM32 sign-magnitude Int32.
  */
-template <typename OP, sfpi::DataLayout LAYOUT, IntEncoding INT_ENCODING = IntEncoding::SignMagnitude>
+template <typename OP, sfpi::DataLayout LAYOUT>
 struct math_for;
-template <typename OP, sfpi::DataLayout LAYOUT, IntEncoding INT_ENCODING = IntEncoding::SignMagnitude>
-using math_for_t = typename math_for<OP, LAYOUT, INT_ENCODING>::type;
+template <typename OP, sfpi::DataLayout LAYOUT>
+using math_for_t = typename math_for<OP, LAYOUT>::type;
 
 /** @brief True when the math of @p OP on @p LAYOUT computes on the vector type LAYOUT loads into. */
 template <typename OP, sfpi::DataLayout LAYOUT>

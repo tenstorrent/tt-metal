@@ -163,16 +163,22 @@ private:
 template <typename MATH>
 inline constexpr bool srcs_has_loadmacro = false;
 
+/** @brief Layout the math of a SrcS op is picked on: Int32 slices hold sign-magnitude values (SM32 math). */
+template <sfpi::DataLayout LAYOUT>
+inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout::I32 ? sfpi::DataLayout::SM32 : LAYOUT;
+
 /**
- * @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude (@ref IntEncoding).
+ * @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout.
  *
  * @tparam OP: Op tag (ckernel::op).
  * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the slices, see @ref sfpu_layout.
  * @tparam IMPL: Sfpi or LoadMacro, see @ref resolve_sfpu_impl.
  */
 template <typename OP, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using srcs_op_t =
-    SfpuSrcsOp<math_for_t<OP, LAYOUT>, LAYOUT, resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, LAYOUT>>>()>;
+using srcs_op_t = SfpuSrcsOp<
+    math_for_t<OP, srcs_math_layout<LAYOUT>>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, srcs_math_layout<LAYOUT>>>>()>;
 
 /**
  * @brief SrcS op type whose first input is a Dest tile: out = MATH(dest, in), in from L1, out to L1.
@@ -208,6 +214,6 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT>
 
 /** @brief The @ref SfpuSrcsDestOp of an op tag. */
 template <typename OP, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT>
-using srcs_dest_op_t = SfpuSrcsDestOp<math_for_t<OP, LAYOUT>, LAYOUT, DEST_LAYOUT>;
+using srcs_dest_op_t = SfpuSrcsDestOp<math_for_t<OP, srcs_math_layout<LAYOUT>>, LAYOUT, DEST_LAYOUT>;
 
 }  // namespace ckernel::sfpu

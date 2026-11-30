@@ -24,8 +24,8 @@ struct SquareMath {
 };
 
 /** @brief Math of op::Square on Dest and SrcS. */
-template <sfpi::DataLayout LAYOUT, IntEncoding INT_ENCODING>
-struct math_for<op::Square, LAYOUT, INT_ENCODING> {
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Square, LAYOUT> {
     using type = SquareMath;
 };
 

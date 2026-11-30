@@ -22,7 +22,7 @@ void kernel_main() {
     DataflowBuffer dfb_out(dfb::out);
     constexpr uint32_t in_id = dfb::in;  // the DFB id is a compile-time constant: it names the tiles' format
     const uint32_t out_id = dfb_out.get_id();
-    using ExpOp = SfpuOp<op::Exp<>, SfpuReg::Dest, in_id>;  // exp on Dest tiles copied from in_id
+    using ExpOp = SfpuOp<op::Exp<>, SfpuReg::Dest, Dest<in_id>>;  // exp on Dest tiles copied from in_id
 
     compute_kernel_hw_startup(in_id, out_id);
     copy_init(in_id);

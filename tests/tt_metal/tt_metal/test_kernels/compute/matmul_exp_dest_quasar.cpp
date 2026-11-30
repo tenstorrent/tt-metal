@@ -29,8 +29,8 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_id, in1_id, out_id);
     matmul_init(in0_id, in1_id);
-    // The Dest tiles are matmul results, so their format follows the FPU sources: SrcA is in1, SrcB is in0.
-    using ExpOp = SfpuOp<op::Exp<>, SfpuReg::Dest, in1_id, in0_id>;
+    // The Dest tiles are matmul results of in0 and in1, so their format follows those two DFBs.
+    using ExpOp = SfpuOp<op::Exp<>, SfpuReg::Dest, Dest<in0_id, in1_id>>;
     ExpOp::init();
 
     for (std::uint32_t t = 0; t < num_out_tiles; ++t) {

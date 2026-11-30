@@ -259,15 +259,18 @@ struct SfpuDestOp : SfpuDestOpBase<SfpuDestOp<MATH, LAYOUT, ITERATIONS, TILE_SHA
  * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the tiles, see @ref dest_layout and @ref fpu_dest_layout.
  * @tparam ITERATIONS: Number of SFPI rows per face.
  * @tparam TILE_SHAPE: Dest tile shape the indices are measured in.
- * @tparam INT_ENCODING: Encoding of I32 tiles, see @ref IntEncoding.
+ * @note SM32 tiles are loaded and stored as I32 (raw); their math converts to and from sign-magnitude.
  */
 template <
     typename OP,
     sfpi::DataLayout LAYOUT,
     int ITERATIONS = SFPU_ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32,
-    IntEncoding INT_ENCODING = IntEncoding::SignMagnitude>
-using dest_op_t = SfpuDestOp<math_for_t<OP, LAYOUT, INT_ENCODING>, LAYOUT, ITERATIONS, TILE_SHAPE>;
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+using dest_op_t = SfpuDestOp<
+    math_for_t<OP, LAYOUT>,
+    LAYOUT == sfpi::DataLayout::SM32 ? sfpi::DataLayout::I32 : LAYOUT,
+    ITERATIONS,
+    TILE_SHAPE>;
 
 }  // namespace sfpu
 }  // namespace ckernel

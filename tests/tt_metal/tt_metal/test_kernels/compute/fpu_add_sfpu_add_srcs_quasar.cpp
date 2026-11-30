@@ -25,8 +25,9 @@ void kernel_main() {
     DataflowBuffer dfb_out(dfb::out);
     constexpr uint32_t in_id = dfb::in;
     constexpr uint32_t in1_id = dfb::in1;
-    // in1_id: the DFB of the L1 input. in_id, in_id: input 0 is the Dest tile the FPU op on them left.
-    using AddOp = SfpuOp<op::Add<>, SfpuReg::SrcS, in1_id, in_id, in_id>;
+    constexpr uint32_t out_id = dfb::out;
+    // Input 0 is the Dest tile the FPU add of in left; input 1 comes from in1; the result goes to out.
+    using AddOp = SfpuOp<op::Add<>, SfpuReg::SrcS, Dest<in_id>, Unpack<in1_id>, Pack<out_id>>;
 
     // Packer 0 packs nothing here; it is set up for the output format only.
     compute_kernel_hw_startup(in_id, in_id, dfb_out.get_id());
