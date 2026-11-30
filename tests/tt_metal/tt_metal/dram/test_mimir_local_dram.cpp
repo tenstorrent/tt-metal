@@ -34,12 +34,6 @@
 #include "tt_metal/tt_metal/dram/mimir_test_common.hpp"
 #include "tt_metal/tt_metal/test_kernels/cce/cce_idma_copy_abi.h"
 
-// These tests cover the local-DRAM intent of upstream dram_unary, api/test_dram, api/test_direct, the DRAM loopback and
-// single-DM L1-write tests, and dram_sharded. Those kernels reach DRAM through the NoC dataflow API (Noc::async_read/
-// async_write with AllocatorBank<DRAM>), which a CCE cannot issue because it has no NoC interface. So these tests move
-// the data with the CCE's iDMA, through cce_idma_copy.cpp's kModeTridBatch; dram_unary also has a SPA-load port in
-// MimirDmDramUnary.
-
 namespace tt::tt_metal::mimir_test::local_dram {
 
 namespace abi = cce_idma_copy_abi;
@@ -891,7 +885,6 @@ uint32_t idma_gddr_write_backend(const GddrTarget& target, uint32_t dram_offset)
     return mimir_test::gddr_backend_for(chiplet_offset);
 }
 
-// The CopiesGddrWithCompileTimeArgs round trip on the local Mimir, moved by iDMA instead of hart loads and stores.
 class IdmaCopiesGddrWithCompileTimeArgs : public ::testing::TestWithParam<CcePartition> {};
 
 TEST_P(IdmaCopiesGddrWithCompileTimeArgs, RoundTrip) {
@@ -998,7 +991,7 @@ uint32_t idma_command_bytes(const IdmaStagingCopy& copy) {
     return std::min(copy.num_bytes, cce_idma_copy_abi::kMaxBytesInPacket);
 }
 
-// The trid is the CCE index: whether CCEs share pending counters is not known.
+// Assign each CCE a distinct trid so concurrent launches across CCEs do not collide on pending counters.
 std::vector<uint32_t> idma_staging_copy_args(const IdmaStagingCopy& copy, uint32_t staging_dev_addr) {
     namespace abi = cce_idma_copy_abi;
     const uint32_t len_bytes = idma_command_bytes(copy);
@@ -1170,7 +1163,6 @@ void idma_round_trip_through_staging(const CcePartition& param, uint32_t pages_p
     }
 }
 
-// CopiesGddrWithRuntimeArgs on the local Mimir through cce_idma_copy, whose operands all arrive as runtime args.
 class IdmaCopiesGddrWithRuntimeArgs : public ::testing::TestWithParam<CcePartition> {};
 
 TEST_P(IdmaCopiesGddrWithRuntimeArgs, RoundTrip) {
@@ -1183,7 +1175,6 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::ValuesIn(cce_partition_params()),
     cce_partition_name);
 
-// CopiesGddrLargerThanAlignment on the local Mimir through cce_idma_copy.
 class IdmaCopiesGddrLargerThanAlignment : public ::testing::TestWithParam<CcePartition> {};
 
 TEST_P(IdmaCopiesGddrLargerThanAlignment, RoundTrip) {
@@ -1273,8 +1264,6 @@ TEST(MimirEmu, AllCcesCopyLocalMimirBlock) {
     EXPECT_TRUE(idma_copies_completed(writes, write_statuses));
 }
 
-// AllHartsWriteGddr on the local Mimir, with each hart's word copied by iDMA instead of a hart store. The value still
-// reaches the hart only as a compile-time arg.
 class AllHartsIdmaWriteGddr : public ::testing::TestWithParam<CcePartition> {};
 
 TEST_P(AllHartsIdmaWriteGddr, WritesMagic) {

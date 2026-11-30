@@ -85,7 +85,7 @@ struct AttEndpointExpected {
     uint64_t value;
 };
 
-// Entry word = x | (y << 6), same on both D2D tiles, as Chippy bring-up programs them.
+// Entry word = x | (y << 6), identical on both D2D tiles as configured at bring-up.
 inline constexpr AttEndpointExpected kAttEndpointsExpected[] = {
     {64, 0x184},
     {65, 0x144},
@@ -271,8 +271,8 @@ void add_ss_bar_window(
     add_range_register("OFFSET", 0x10, offset);
 }
 
-// Chippy bring-up programs BAR0-2 with UMD's DMRISC remap entries 0-2: config space, the
-// Mimir's CCE SRAM, then its GDDR. D2D1 reaches GDDR one D2D lane above D2D0. BAR3 is spare.
+// Bring-up programs BAR0-2 with UMD's DMRISC remap entries 0-2: config space, the Mimir's CCE SRAM, then its GDDR.
+// D2D1 reaches GDDR one D2D lane above D2D0. BAR3 is spare.
 void append_ss_bar_expected(std::vector<MimirRegister>& registers, const D2dTile& tile) {
     const tt::umd::GrendelAddressWindows windows;
     const CceRemapEntries remap_entries = tt::umd::mimir_cce_dmrisc_remap_entries(windows, tile.mimir_index);
@@ -312,7 +312,6 @@ void append_att_expected(std::vector<MimirRegister>& registers, const D2dTile& t
 
 void append_cce_remap_expected(
     std::vector<MimirRegister>& registers, const metal_SocDescriptor& soc, uint32_t mimir_index) {
-    // Chippy programs the remap; compare it with UMD's package windows.
     const CceRemapEntries expected_entries =
         tt::umd::mimir_cce_dmrisc_remap_entries(tt::umd::GrendelAddressWindows{}, mimir_index);
     for (uint32_t location = 0; location < locations_per_channel(soc); ++location) {
@@ -427,7 +426,6 @@ std::vector<MimirRegister> expected_cce_remap_config(const metal_SocDescriptor& 
     return registers;
 }
 
-// Chippy and UMD program the same remap values, so the host and remote checks share one layout.
 std::vector<MimirRegister> read_cce_remap_config(const Cluster& cluster, const metal_SocDescriptor& soc, ChipId chip) {
     return read_layout(cluster, soc, chip, expected_cce_remap_config(soc));
 }
@@ -537,7 +535,6 @@ std::string identity_mismatch_text(const Cluster& cluster, const metal_SocDescri
     return "identity mismatch: " + mismatch;
 }
 
-// Host suites: identity, then every setup and CCE remap register against Chippy.
 std::string identity_result() {
     const Cluster& cluster = MetalContext::instance().get_cluster();
     const metal_SocDescriptor& soc = cluster.get_soc_desc(0);

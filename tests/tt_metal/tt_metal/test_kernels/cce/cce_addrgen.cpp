@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Address generator 0 on a CCE (quasar_addrgen / quasar_im2col port): program one of the upstream example patterns,
-// pop its addresses and store them in own TL1 for the host to compare with the loop model. The kernel issues no
-// transfers, so results and the status line go straight through the uncached alias; the status is written last.
+// Address generator 0 on a CCE: program one of the configured patterns, pop its addresses and store them in own TL1 for
+// the host to compare with the loop model. The kernel issues no transfers, so results and the status line go straight
+// through the uncached alias; the status is written last.
 
 #include "cce_addrgen_abi.h"
 #include "cce_test_common.h"

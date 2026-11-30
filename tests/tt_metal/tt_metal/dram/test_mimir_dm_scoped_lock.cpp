@@ -2,16 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Port of upstream test_scoped_lock_cache.cpp's CLM cases (ScopedLockCacheCLM{InvalidateOnAcquire,FlushOnRelease,
-// LockedRangeOnly}): a producer and a consumer hart on one CCE, one Program, with the scoped-lock cache ops
-// (scoped_lock_cache_ops.h) on a probe region in TL1. The observer of an invalidate is the acquiring consumer's cached
+// Scoped-lock cache op tests on TL1: a producer and a consumer hart on one CCE, one Program, with
+// scoped_lock_cache_ops.h on a probe region in TL1. The observer of an invalidate is the acquiring consumer's cached
 // read after the producer moved TL1 under its cache; the observer of a flush is the consumer's read through the
 // uncached alias, which reads TL1 past every cache. The host seeds the region, waits for both status lines with a
-// wall-clock deadline, and checks the consumer's result lines. Locked lines must read NEW, as upstream. Unlocked lines
-// are negative controls and must read OLD: the consumer's cached reads in both invalidate cases, which stay cached
-// because the acquire invalidates only the locked lines, and the consumer's uncached reads in FlushOnRelease, which see
-// TL1 because the producer discards its unlocked dirty lines instead of writing them back. FlushOnRelease also needs
-// the locked lines in TL1 at the producer's first read after the release, as upstream reads them at once.
+// wall-clock deadline, and checks the consumer's result lines. Locked lines must read NEW. Unlocked lines are negative
+// controls and must read OLD: the consumer's cached reads in both invalidate cases, which stay cached because the
+// acquire invalidates only the locked lines, and the consumer's uncached reads in FlushOnRelease, which see TL1 because
+// the producer discards its unlocked dirty lines instead of writing them back. FlushOnRelease also requires the locked
+// lines to be in TL1 at the producer's first read after the release.
 
 #include <gtest/gtest.h>
 
@@ -66,7 +65,6 @@ struct ClmParams {
     uint32_t lock_num_lines = 0;
 };
 
-// The upstream cases' mode and locked lines (test_scoped_lock_cache.cpp ScopedLockCacheCLM*).
 ClmParams params_for(ClmCase clm_case) {
     switch (clm_case) {
         case ClmCase::InvalidateOnAcquire: return {abi::kModeInvalidateOnAcquire, 0, 4};
@@ -381,11 +379,6 @@ TEST_P(MimirDmScopedLockClm, CacheOps) {
 
 INSTANTIATE_TEST_SUITE_P(DmSuitePort, MimirDmScopedLockClm, ::testing::ValuesIn(all_clm_cases()), clm_case_name);
 
-// Scoped-lock cases beyond the upstream CLM cases: several consumers, a wrapping ring, an unsnooped sibling-CCE
-// producer. Each runs on every CCE of the descriptor.
-
-// Set from MimirCacheWriterProbe.ExternalWriters results (SiblingSpa, SnoopOffInvalidate): whether a sibling CCE's SPA
-// stores reach this CCE's cached copy with no invalidate.
 inline constexpr bool kSiblingSpaWritesSnooped = false;
 // Offsets in the region hart's data area: consumer c's warmed flag line at kMultiWarmedFlagOffset + c * 64.
 inline constexpr uint64_t kMultiWarmedFlagOffset = 0x400;
@@ -653,8 +646,8 @@ TEST_P(MimirCacheScopedLock, RingWrap) {
 
 // A producer hart on the sibling CCE stores NEW to every probe word and the published flag in this CCE's TL1 by SPA,
 // which this CCE's caches do not snoop by default; the consumer on this CCE warms the lines, waits until the stores
-// have landed in TL1, acquires the lock and reads cached. Locked lines must read NEW; unlocked lines stay OLD unless
-// the ExternalWriters probe showed sibling SPA stores are snooped.
+// have landed in TL1, acquires the lock and reads cached. Locked lines must read NEW; unlocked lines stay OLD when
+// kSiblingSpaWritesSnooped is false.
 TEST_P(MimirCacheScopedLock, NonSnoopingProducer) {
     const uint32_t cce_index = GetParam();
     ScopedDevice device_closer;

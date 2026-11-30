@@ -15,7 +15,8 @@ inline constexpr uint32_t kLineBytes = 64;
 inline constexpr uint32_t kWordsPerLine = kLineBytes / sizeof(uint32_t);
 
 // Rdcycle cycles per kernel wait or poll: the host passes it as the kernels' budget arg, and the iDMA kernels with
-// compile-time args use it directly.
+// compile-time args use it directly. cce_idma_gddr_round_trip.cpp and cce_idma_gddr_write_one_uint32.cpp use it as one
+// budget for every wait of a launch.
 inline constexpr uint64_t kPollBudgetCycles = 1ull << 22;
 
 // The host fills a status line with kStatusPoison before launch; the kernel writes its done magic to kStatusMagic last.

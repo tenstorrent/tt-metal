@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Cache operations on a hart's TL1 data area (quasar_cache and quasar_cache_perf port). Cached accesses use the
-// hart-local TL1 address; the hart observes TL1 through the uncached alias, which bypasses L1 D$ and L2. The status
-// line is written once at exit through the uncached alias.
+// Cache operations on a hart's TL1 data area. Cached accesses use the hart-local TL1 address; the hart observes TL1
+// through the uncached alias, which bypasses L1 D$ and L2. The status line is written once at exit through the
+// uncached alias.
 
 #include "cce_cache_ops_abi.h"
 #include "cce_test_common.h"
@@ -397,8 +397,8 @@ static WipeResult clean_and_wipe(
     return {static_cast<uint32_t>(warm_old), static_cast<uint32_t>(stale_before), wiped != 0};
 }
 
-// FLUSH64 has no completion register. By RTL the fence that ends the flush already waits for completion; this read
-// and fence are a second drain, kept on purpose, in chippy's form (chippy spins; this reads once).
+// FLUSH64 has no completion register. The fence that ends the flush waits for completion; this uncached read of the
+// last flushed word followed by a fence acts as an explicit post-flush drain.
 static void drain_flushed_range(uint32_t data_offset, uint32_t num_bytes) {
     (void)*own_tl1_words<uint32_t>(data_offset + num_bytes - sizeof(uint32_t));
     asm volatile("fence" ::: "memory");
@@ -1075,9 +1075,8 @@ static void run_extended_mode(const Args& args, Report& report) {
     }
 }
 
-// The extended modes (kModeDiscardFull and later): reads every arg, runs the mode and writes the status line. Out of
-// line so that kernel_main's frame, and the stack traffic of the store modes between their stores and their cache
-// operation, stay as they were before the extended modes: extra stack lines in the 4 KiB L1 D$ can evict the dirty data
+// The extended modes (kModeDiscardFull and later): reads every arg, runs the mode and writes the status line. Kept out
+// of line so kernel_main's stack frame stays small: extra stack lines in the 4 KiB L1 D$ can evict the dirty data
 // lines that kModeL1InvalidateLine expects the discard to drop.
 static __attribute__((noinline)) void run_extended_kernel() {
     const Args args = read_args();

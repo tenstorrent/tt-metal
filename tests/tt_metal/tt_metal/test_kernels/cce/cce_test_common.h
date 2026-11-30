@@ -33,8 +33,8 @@ FORCE_INLINE bool wait_until(const WaitDeadline& deadline, Ready&& ready) {
 inline constexpr uint32_t kLineBytes = L2_CACHE_LINE_SIZE;
 static_assert(kLineBytes == cce_test_status_abi::kLineBytes);
 
-// The TL1 area tests may use: from the end of the harts' kernel text (the HAL's UNRESERVED base for the DRAM core
-// before its alignment, qa_hal_dram.cpp:67-68) to the end of the hart-cacheable port.
+// The TL1 area tests may use: from the end of the harts' kernel text (the HAL's DRAM UNRESERVED base before alignment)
+// to the end of the hart-cacheable port.
 inline constexpr uint64_t kTestAreaBegin =
     MEM_CCE_KERNEL_BASE + static_cast<uint64_t>(MEM_CCE_KERNEL_SIZE) * MEM_CCE_LOCAL_HARTS;
 inline constexpr uint64_t kTestAreaEnd = MEMORY_PORT_CACHEABLE_MEM_PORT_MEM_SIZE;

@@ -39,7 +39,7 @@ inline constexpr uint32_t kArgMode = 0, kArgStatusOffset = 1, kArgDataOffset = 2
                           kArgSteps = 22, kArgDataWindowCycles = 23, kArgPeerStatusOffset = 24, kArgPeerMagic = 25,
                           kNumArgs = 26;
 
-// Store modes (risc_common.h cache ops; upstream l1_dcache_test / l2_flush_test): cached stores, a cached check
+// Store modes (risc_common.h cache ops): cached stores, a cached check
 // (kStatusCachedBefore), an uncached-alias check (kStatusUncachedBefore), the mode's cache operation, then an
 // uncached-alias check of the result (kStatusMatches counts words holding the new value).
 //   kModeNoFlush: no cache operation. After the check it discards the lines from L1 D$ and L2, so no dirty line
@@ -52,7 +52,7 @@ inline constexpr uint32_t kArgMode = 0, kArgStatusOffset = 1, kArgDataOffset = 2
 //   flush, which would write back any line the invalidate kept.
 //   kModeL1InvalidateFull: flush the whole L1 D$ before the stores, then cdiscard.d.l1 of the whole L1 D$ and the L2
 //   range flush (no write-back expected).
-// kModeInvalidateFreshRead (upstream mode 4): cached read of the old values (kStatusWarmOld), uncached store of the
+// kModeInvalidateFreshRead: cached read of the old values (kStatusWarmOld), uncached store of the
 // new values, cached re-read (kStatusStaleBefore counts words still old), invalidate each line in L1 D$ and L2, then
 // a cached read (kStatusMatches).
 // kModeL2InvalidateFreshRead: as kModeInvalidateFreshRead, with the L2 INVALIDATE64 register per line only.
@@ -61,10 +61,10 @@ inline constexpr uint32_t kArgMode = 0, kArgStatusOffset = 1, kArgDataOffset = 2
 // kFlagReady through the uncached alias (`fence w, w` before it). The consumer waits for kFlagReady (bounded), reads
 // the data cached again (kStatusStaleBefore counts words still old), invalidates each line in L1 D$ and L2 and reads
 // the data cached (kStatusMatches).
-// Write-path modes (upstream quasar_cache_perf, functional only): two passes (pass 0 writes the complement, pass 1 the
+// Write-path modes (functional only): two passes (pass 0 writes the complement, pass 1 the
 // new values), then an uncached-alias check. kModeWriteUncached1B / 8B: byte / 64-bit stores through the uncached
 // alias, fence per pass. kModeWriteCachedRangeFlush: 64-bit cached stores and the L2 range flush per pass.
-// kModeWriteCachedFastFlush (upstream mode 3): 64-bit cached stores, then bare FLUSH64 writes per line, per pass, and
+// kModeWriteCachedFastFlush: 64-bit cached stores, then bare FLUSH64 writes per line, per pass, and
 // one fence at the end.
 // kModeNull: writes only its status line (MimirCacheProbe.EightHartLaunch); the data args are not read.
 // kModeReadConfig: reads the CCE snoop-master config (NOC_SNOOP_TL_MASTER_CFG) into kStatusRegisterA and the L2
@@ -88,8 +88,8 @@ inline constexpr uint32_t kArgMode = 0, kArgStatusOffset = 1, kArgDataOffset = 2
 // alias: kStatusMatches counts passes whose first read after the flag was complete, kStatusRegisterA passes that
 // completed later within kArgDataWindowCycles, kStatusRegisterB passes never complete in the window, kStatusRegisterC
 // the largest cycles from the flag to complete data. The producer flushes the data range after the last pass;
-// kStatusRegisterA is its leg cycles summed over passes. The L1-then-L2 leg drains the range flush with an uncached
-// read of its last line and a fence before the flag, as chippy does after FLUSH64.
+// kStatusRegisterA is its leg cycles summed over passes. Both the L1-then-L2 and the full-hierarchy legs drain the
+// range flush with an uncached read of its last line and a fence before the flag.
 // kModePartialLineEvict (DirtyEvictionPartialLine): per data line, a byte, halfword, word and doubleword store
 // through the cache (kPartial* offsets, values from kArgValue + line), then cached reads of kArgCount lines at
 // kArgAuxOffset + i * kArgStrideBytes (at most kMaxSweepLines) to evict them, then an uncached check per line:

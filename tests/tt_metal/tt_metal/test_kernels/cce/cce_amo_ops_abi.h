@@ -51,7 +51,9 @@ inline constexpr uint32_t kArgMode = 0, kArgStatusOffset = 1, kArgPollBudgetLo =
 // from L2. kModeLineState (CleanDirtyLine, SequentialAmoAccumulateAmo): one participant runs leg kArgLeg (kLeg*) on the
 // line at kArgTargetOffset; the control line is the next line. kStatusReturnedLo is what amoadd.w of kArgValue on word
 // 0 returned, kStatusObservedFirst word 0 read through the uncached alias before the AMO, kStatusObservedSecond the
-// control line's word 0 read through the cache. kModeOrdering (two participants): kArgCount rounds of message passing.
+// control line's word 0 read through the cache (set by the Warm, AfterWrite and InvalidateAfterWrite legs, 0 on the
+// others). The Warm leg runs no AMO and stores its cached word 0 in kStatusObservedFirst. kModeOrdering (two
+// participants): kArgCount rounds of message passing.
 // Participant 0 stores round data through the cache to the line at kArgTargetOffset, releases flag word
 // kArgTargetOffset + kLineBytes with amoswap.w.rl and waits for the ack word one line later with amoadd.w.aq of 0;
 // participant 1 waits for the flag the same way, discards the data line from its L1 D$, reads it through the cache and
@@ -83,7 +85,8 @@ inline constexpr uint32_t kMaxCasTries = 1u << 20;
 // codes from kOpLrScAddW are increments built from LR/SC (lr, add, sc; bounded by kMaxScRetries attempts) and from CAS
 // (plain load, then kOpLrScCas until it stores). A CAS increment has no forward-progress guarantee under contention, so
 // its retries after a failed compare are bounded by the launch's budget (kCodeBudgetExpired) and a hard cap of
-// kMaxCasTries; each CAS's failed sc is still bounded by kMaxScRetries.
+// kMaxCasTries; each CAS's failed sc is still bounded by kMaxScRetries. Running out of CAS tries also reports
+// kCodeScRetriesExhausted.
 inline constexpr uint32_t kOpAmoSwapW = 0, kOpAmoAddW = 1, kOpAmoXorW = 2, kOpAmoAndW = 3, kOpAmoOrW = 4,
                           kOpAmoMinW = 5, kOpAmoMaxW = 6, kOpAmoMinuW = 7, kOpAmoMaxuW = 8, kOpAmoSwapD = 9,
                           kOpAmoAddD = 10, kOpAmoXorD = 11, kOpAmoAndD = 12, kOpAmoOrD = 13, kOpAmoMinD = 14,
@@ -220,6 +223,7 @@ inline constexpr uint32_t kDoneMagic = 0xA70D0DE0u;
 using cce_test_status_abi::kStatusPoison;
 
 // kCodeDone: every wait succeeded and every LR/SC increment stored. Otherwise the code names the first failure.
+// kCodeScRetriesExhausted: sc failed kMaxScRetries times, or a CAS increment ran out of kMaxCasTries.
 // kCodeReadBackTimeout: kModeItnWriter's data word never read back as written. kCodeBudgetExpired: the launch's
 // budget ran out during the operations of kModeOpMatrix, kModeSweep, kModeNeighbourWrite, kModeStorm or kModeSoak
 // (a participant stops at the operation it was on and still stores its results and status).

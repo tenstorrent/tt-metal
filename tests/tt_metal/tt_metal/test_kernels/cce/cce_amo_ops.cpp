@@ -906,7 +906,7 @@ static void run_itn_writer(const Args& args, const WaitDeadline& deadline, Statu
     status.words[abi::kStatusPeersSeen] = 1;
     volatile uint32_t* data = peer_tl1_word(args.peer_cce, args.target_offset);
     *data = args.value;
-    // SPA accesses are outside the cacheable port and may be I/O, which `fence w, w` does not order.
+    // Full fence: orders the SPA store before the SPA read-back, which `fence w, w` does not.
     asm volatile("fence" ::: "memory");
     // The data write has landed before the flag lets the receiver run its AMO.
     bool is_visible = *data == args.value;

@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// dram_gddr_round_trip.cpp through iDMA: for each slot, GDDR -> own TL1 staging -> GDDR, every operand a compile-time
-// arg. Each copy waits for its ack before the next is issued. On a timeout the kernel returns and the host's data
-// checks fail.
+// For each slot, copies GDDR -> own TL1 staging -> GDDR through iDMA, with every operand passed as a compile-time arg.
+// Each copy waits for its ack before the next is issued. On a timeout the kernel returns and the host's data checks
+// fail.
 
 #include "api/compile_time_args.h"
 #include "cce_idma_blocking_copy.h"

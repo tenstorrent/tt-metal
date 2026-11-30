@@ -90,7 +90,7 @@ CceSpaRoutes cce_spa_routes_for_channel(const metal_SocDescriptor& soc, uint32_t
     if (!channels.empty()) {
         TT_FATAL(channel < channels.size(), "CCE channel {} has no mimir_channels entry", channel);
         // Metal, UMD's resolver, the ATT DRAM selectors and the cce_gddr/cce_sram helpers all take the
-        // channel as the SPA instance. UMD's DMRISC remap still reads the descriptor's instance.
+        // channel as the SPA instance. UMD's DMRISC remap reads the descriptor's instance.
         TT_FATAL(
             channels[channel].instance == channel,
             "Mimir channel {} lists SPA instance {}; Metal uses the channel as the instance, so they must match",
