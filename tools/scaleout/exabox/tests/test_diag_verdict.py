@@ -25,7 +25,7 @@ from diag.snapshot_checks import fw_bundles  # noqa: E402
 from diag import triage  # noqa: E402
 from diag.triage import name_root_ports  # noqa: E402
 from diag.external import normalize_external_check  # noqa: E402
-from diag.sensors import TrayCause  # noqa: E402
+from diag.sensors import TrayCause, tray_parts  # noqa: E402
 from diag.resets import RECOUNT  # noqa: E402
 from diag.verdict import NOT_DETECTED, ROWS, attribute_causes, row_of, verdict_lines  # noqa: E402
 
@@ -597,29 +597,25 @@ class TestCauses(unittest.TestCase):
         self.assertEqual(row_of(asdict(warn))[0], "")
         self.assertEqual(row_of(asdict(check("end_fabric", details="fabric open hung: no exit in 370 s")))[0], "F16")
 
-    def test_a_merged_tray_power_fail_keeps_its_tray_and_cause(self):
-        # The tray_power check of a real run (tray 3's VIN_UV_WARN latched, no trip), as another tool merges it.
-        payload = {
-            "name": "tray_power",
-            "status": "FAIL",
-            "details": "UBB3: HSC 0x40: VIN_UV_WARN set during the run (STATUS_WORD/STATUS_INPUT 0x0002/0x00 -> 0x2002/0x20)",
-            "data": {
-                "before": {"hsc": {"0x40": {"word": 2, "inp": 0}}},
-                "after": {"hsc": {"0x40": {"word": 8194, "inp": 32}}},
-                "trip": False,
-            },
-            "ip": "board",
-            "parts": [f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)],
-            "cause": "POWER",
-            "repair": "",
-        }
-        merged = normalize_external_check(payload, prefix="")
-        self.assertEqual((merged.cause, len(merged.parts)), ("POWER", 8))
-        lines = verdict_lines(report(phase("busbar", merged)))
+    def test_a_native_latch_only_tray_power_fail_names_its_tray_and_repair(self):
+        # Built as diag/sensors.py builds it: a FAIL from a latch set during the run, the tray's parts, cause POWER.
+        latch = Check(
+            name="tray_power",
+            status=FAIL,
+            details="UBB3: HSC 0x40: VIN_UV_WARN set during the run (STATUS_WORD/STATUS_INPUT 0x0002/0x00 -> 0x2002/0x20)",
+            data={"trip": False},
+            ip="board",
+            parts=tray_parts(3),
+            cause="POWER",
+        )
+        lines = verdict_lines(report(phase("busbar", latch)))
         self.assertIn("Tray 3: FAIL (1 fault(s))", lines)
         self.assertIn(
             "watch UBB3's 12 V feed; if its under-voltage latch sets again, replace its bus bar set", lines[-1]
         )
+        lost = check("pcie_enum_count", cause="POWER", parts=[tray_parts(3)[0]])
+        lines = verdict_lines(report(phase("busbar", latch, lost)))
+        self.assertIn("Fault 2: fix UBB3's 12 V feed: replace its bus bar set, then", lines[-1])
 
 
 def test_only_parsed_fw_bundles_older_than_19_17_1_are_old():

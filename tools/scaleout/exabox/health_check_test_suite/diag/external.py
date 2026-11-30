@@ -57,10 +57,6 @@ def normalize_external_check(
     never sets it (the triage scripts) is unaffected; a producer that does can
     keep store-only forensics in the JSON without crowding the console, which is
     how the snapshot phase treats its own ``gddr_info_*`` counters.
-
-    ``parts`` and ``cause`` are optional too: a producer that names the chips or
-    the tray a finding sits on (tray_power) keeps that attribution, so the verdict
-    can place the finding on its tray and print the repair for its cause.
     """
     name = str(payload.get("name") or "unnamed")
     if not name.startswith(prefix):
@@ -87,7 +83,5 @@ def normalize_external_check(
         data=data if isinstance(data, dict) else {},
         ip=ip if ip in IP_ORDER else "other",
         console_visible=payload.get("console_visible", True) is not False,
-        parts=[str(p) for p in payload.get("parts") or []],
-        cause=str(payload.get("cause") or ""),
         repair=str(payload.get("repair") or ""),
     )
