@@ -67,9 +67,10 @@ inline void calculate_swiglu_gate_bw() {
             v_endif;
             es = core;
         }
-        // P = 1 / (1 + e) by Newton's method and Ns = e * P * 2^64: s(x) and s(-x) are P and N = Ns * 2^-64 in the
-        // order of x's sign.
+        // P = 1 / (1 + e) by Newton's method, e = exp(-|x|): s(x) and s(-x) are P and N = e * P in the order of x's
+        // sign.
         vFloat P;
+        vFloat N;
         {
             vFloat e = es * 5.421010862427522e-20f;
             vFloat denominator = e + 1.0f;
@@ -81,31 +82,29 @@ inline void calculate_swiglu_gate_bw() {
                 P = 1.0f;
             }
             v_endif;
+            N = e * P;
         }
-        vFloat Ns = es * P;
-        // For x < 0 both products are formed with s(x) at 2^64 times its value (Ns) and scaled back at the end, so
-        // they stay in range when s(x) is near the bottom of fp32.
         vFloat x = dst_reg[d];
         vFloat S = P;
-        vFloat T = Ns * 5.421010862427522e-20f;
+        vFloat T = N;
         v_if(x < 0.0f) {
-            S = Ns;
+            S = N;
             T = P;
+            // For x <= -ln(2) * 100, s(x) < 2^-100: both products are formed with s(x) at 2^64 times its value, so
+            // they stay in range near the bottom of fp32, rounded to BF16 there and scaled back below. s(x) * 2^64 is
+            // below 2^-36, so they cannot overflow.
+            v_if(x <= -69.31472778320312f) {
+                S = es * P;
+            }
+            v_endif;
         }
         v_endif;
         vFloat dup = vFloat(dst_reg[kTile + d]) * (x * S);
         vFloat dgate = vFloat(dst_reg[kTile + d]) * (vFloat(dst_reg[2 * kTile + d]) * (S * (1.0f + (T * x))));
         x = dst_reg[d];
-        v_if(x < 0.0f) {
-            // For x <= -ln(2) * 100, s(x) < 2^-100: both products are rounded to BF16 at 2^64 times their value,
-            // then scaled back. Above that, scaling back first is exact.
-            v_if(x <= -69.31472778320312f) {
-                dgate = convert<vFloat16b>(dgate, RoundMode::Nearest);
-                dup = convert<vFloat16b>(dup, RoundMode::Nearest);
-            }
-            v_endif;
-            dgate = dgate * 5.421010862427522e-20f;
-            dup = dup * 5.421010862427522e-20f;
+        v_if(x <= -69.31472778320312f) {
+            dgate = convert<vFloat16b>(dgate, RoundMode::Nearest) * 5.421010862427522e-20f;
+            dup = convert<vFloat16b>(dup, RoundMode::Nearest) * 5.421010862427522e-20f;
         }
         v_endif;
         dgate = convert<vFloat16b>(dgate, RoundMode::Nearest);
