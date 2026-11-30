@@ -14,7 +14,6 @@ Run on Blackhole (one chip is enough):
     pytest models/demos/gpt_oss/tests/unit/test_dense_moe_transposed_tiles_device.py
 """
 
-import os
 
 import pytest
 import torch
@@ -29,7 +28,6 @@ from models.demos.gpt_oss.tt.fused_decode.config import DENSE_MOE_WORKERS_PER_BA
 H, IL_PAD, E, TOKENS = 2880, 736, 32, 32
 TRANSPOSED = ttnn.Tile((32, 32), transpose_tile=True)
 
-pytestmark = pytest.mark.skipif(os.environ.get("CI") == "true", reason="Blackhole only; run locally.")
 
 
 def k_grouped(w):

@@ -8,17 +8,17 @@ writes), for random top-k picks (k distinct experts per token) and a skewed one,
     pytest models/demos/gpt_oss/tests/unit/test_tp_route_device.py
 """
 
-import os
 
 import pytest
 import torch
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 from models.demos.gpt_oss.tt.experts.tp_route import TpRoute
 
 E, K, TILE = 32, 4, 32
 
-pytestmark = pytest.mark.skipif(os.environ.get("CI") == "true", reason="Blackhole only; run locally.")
+pytestmark = pytest.mark.skipif(not is_blackhole(), reason="the TP routing kernel runs on Blackhole")
 
 
 def reference(ids, spare):

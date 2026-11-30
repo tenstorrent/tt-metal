@@ -11,7 +11,6 @@ Run on a QuietBox 2 (Blackhole 1x4):
     pytest models/demos/gpt_oss/tests/unit/test_stream_prefill_linear_device.py
 """
 
-import os
 
 import pytest
 import torch
@@ -37,7 +36,6 @@ from ..test_factory import parametrize_mesh_with_fabric
 
 TILE = 32
 
-pytestmark = pytest.mark.skipif(os.environ.get("CI") == "true", reason="QuietBox 2 only (Blackhole 1x4); run locally.")
 
 
 def _per_device(t):
