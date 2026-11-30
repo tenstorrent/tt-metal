@@ -43,7 +43,7 @@ class KimiK3KdaBlock:
         self.weights_sha256 = weights_sha256
         self.tp_axis = tensor_parallel_axis
         self.sp_axis = 1 - tensor_parallel_axis
-        self._layer = None
+        self._layer = self._state = self._start_tt = self._end_tt = None
 
     def build(self, mesh: ttnn.MeshDevice, context_len: int, chunk: int) -> None:
         if context_len % chunk:
@@ -91,9 +91,12 @@ class KimiK3KdaBlock:
         return {}
 
     def release(self) -> None:
-        if self._layer is None:
-            return
-        deallocate_state(self._state)
-        ttnn.deallocate(self._start_tt)
-        ttnn.deallocate(self._end_tt)
+        # Each resource on its own: a build that fails partway leaves the later ones unallocated.
+        if self._state is not None:
+            deallocate_state(self._state)
+            self._state = None
+        for name in ("_start_tt", "_end_tt"):
+            if getattr(self, name) is not None:
+                ttnn.deallocate(getattr(self, name))
+                setattr(self, name, None)
         self._layer = None

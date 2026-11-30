@@ -79,7 +79,6 @@ def kda_tiers(
     if state_sums.ndim != 3 or state_sums.shape[-1] != 3 or len(state_sums) != len(state_ends) or not len(state_ends):
         raise ValueError(f"state sums {state_sums.shape} do not match {len(state_ends)} snapshots of [heads, 3]")
     span = {"start": 0, "end": rows, "rows": rows}
-    whole_yy = float(yy.sum())
     window_starts = list(range(0, rows, WINDOW))
     window_nrmse = ratio_nrmse(
         torch.stack([e2[s : s + WINDOW].sum() for s in window_starts]),
@@ -111,7 +110,7 @@ def kda_tiers(
         2: [
             {
                 **span,
-                "output_gain": float(xy.sum()) / whole_yy,
+                "output_gain": float(xy.sum() / yy.sum()),  # tensor division: a silent golden gives nan, not an error
                 "state_gain_final": float(s[-1, :, 2].sum() / s[-1, :, 1].sum()),
                 **head_gain,
                 **per_head_call,
