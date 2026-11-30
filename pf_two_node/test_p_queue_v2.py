@@ -218,6 +218,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         """records of rows [lo, hi) that a RESUMED request does not recompute (they sit in the slot since the earlier request): enqueue their reads first"""
         drain_done()
         hs_ = []
+        if cur.get("zc"):
+            hi = -(-hi // 32) * 32  # P_ZC: whole 32-token records (the exporter keeps the complete groups up to n)
         for layer in (2, 8, 14, 20):
             hs_.append((layer, lo, hi, trs[cur["slot"]].start_layer(layer, lo, hi, LBC, chunk, False, defer_read=EXPORT_CQ is not None)))
         ev = chunk_export_events(ttnn, mesh_device, trs[cur["slot"]], [h_ for _l, _a, _b, h_ in hs_], EXPORT_CQ)
@@ -670,7 +672,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     for l_ in range(20):
                         st_.window[l_].load_ring(dec.load_ckpt[l_], base)
                     st_.load_tokens(torch.tensor(ids[:base], dtype=torch.int64))
-                if dec.kind == "same":  # nothing to compute: the slot already holds rows [0, cap) and the ring at cap; read the snapshots (+ kept rows above) out of it
+                if dec.kind == "same" and not ZCC[0]:  # nothing to compute: the slot already holds rows [0, cap) and the ring at cap; read the snapshots (+ kept rows above) out of it
                     after_chunk(ex, cap, cap, True, rid, True)
                 orig_check = model._check_last_start
                 if dec.kind == "cont":  # continue from the resident cap with the decoder ON (the decoder rings at cap are valid, T2): the floor check is for a masked carry
