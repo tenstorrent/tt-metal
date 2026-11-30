@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Interleaved factory for runtime_rows. The program owns the full grid; the row count is one common
-// runtime arg, and each core derives its own range from it on device. One program serves every
+// Interleaved factory for runtime_rows. The program owns the full grid, or sub_core_grids when given; the row
+// count is one common runtime arg, and each core derives its own range from it on device. One program serves every
 // sequence length of a given width and dtype. The default Interleaved factory is untouched.
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
@@ -143,10 +143,15 @@ NlpCreateHeadsDeviceOperation::InterleavedRuntimeRows::create_program_artifacts(
     const bool head_parallel_ok =
         CMAKE_UNIQUE_NAMESPACE::head_parallel_allowed(operation_attributes, read_from_input_tensor_kv);
 
-    // The program owns the full grid; cores past the end of the row split at a short length run the
-    // DFB protocol with zero blocks.
-    const CoreCoord grid = input_tensor.device()->compute_with_storage_grid_size();
-    const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    // The program owns sub_core_grids, or the full grid without them; cores past the end of the row split at a
+    // short length run the DFB protocol with zero blocks.
+    CoreRangeSet all_cores;
+    if (operation_attributes.sub_core_grids.has_value()) {
+        all_cores = *operation_attributes.sub_core_grids;
+    } else {
+        const CoreCoord grid = input_tensor.device()->compute_with_storage_grid_size();
+        all_cores = CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    }
     const std::vector<CoreCoord> cores = corerange_to_cores(all_cores, std::nullopt, true);
     const uint32_t num_cores = cores.size();
 

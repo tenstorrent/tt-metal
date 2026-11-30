@@ -24,7 +24,7 @@ constexpr const char* kLengthArg = "h_tiles";
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts NLPConcatHeadsRuntimeRowsProgramFactory::create_program_artifacts(
-    const NlpConcatHeadsParams& /*operation_attributes*/, const Tensor& input, Tensor& output) {
+    const NlpConcatHeadsParams& operation_attributes, const Tensor& input, Tensor& output) {
     const auto& a = input;
     const auto& ashape = a.padded_shape();
     TT_FATAL(!a.is_sharded() && !output.is_sharded(), "runtime_rows requires an interleaved input and output");
@@ -36,20 +36,23 @@ ttnn::device_operation::ProgramArtifacts NLPConcatHeadsRuntimeRowsProgramFactory
     tt::DataFormat data_format = tt_metal::datatype_to_dataformat_converter(a.dtype());
     uint32_t single_tile_size = tt::tile_size(data_format);
 
-    CoreCoord compute_with_storage_grid_size = a.device()->compute_with_storage_grid_size();
-
     // Tile counts
     uint32_t per_tensor_tiles = ashape[1] * ashape[3] / TILE_WIDTH;
     uint32_t in0_h_tiles = ashape[2] / TILE_HEIGHT;
     uint32_t in0_w_tiles = ashape[3] / TILE_WIDTH;    // head_dim
     uint32_t in0_c = per_tensor_tiles / in0_w_tiles;  // num_heads
 
-    // The full grid: each core derives its (row, head) block range on device from the common row count
-    // (split by head too when there are fewer tile rows than cores).
-    uint32_t num_cores_x = compute_with_storage_grid_size.x;
-    uint32_t num_cores_y = compute_with_storage_grid_size.y;
-    const uint32_t num_cores = num_cores_x * num_cores_y;
-    const CoreRangeSet all_cores(CoreRange({0, 0}, {num_cores_x - 1, num_cores_y - 1}));
+    // sub_core_grids, or the full grid without them: each core derives its (row, head) block range on device from
+    // the common row count (split by head too when there are fewer tile rows than cores).
+    CoreRangeSet all_cores;
+    if (operation_attributes.sub_core_grids.has_value()) {
+        all_cores = *operation_attributes.sub_core_grids;
+    } else {
+        const CoreCoord grid = a.device()->compute_with_storage_grid_size();
+        all_cores = CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    }
+    const auto cores = corerange_to_cores(all_cores, std::nullopt, /*row_wise=*/true);
+    const uint32_t num_cores = cores.size();
     const bool head_parallel_ok = in0_c > 1;
 
     TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
@@ -121,7 +124,6 @@ ttnn::device_operation::ProgramArtifacts NLPConcatHeadsRuntimeRowsProgramFactory
     KernelRunArgs writer_run_args{.kernel = WRITER};
     reader_run_args.common_runtime_arg_values = {{kLengthArg, in0_h_tiles}};
     writer_run_args.common_runtime_arg_values = {{kLengthArg, in0_h_tiles}};
-    const auto cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, /*row_wise=*/true);
     for (uint32_t i = 0; i < cores.size(); ++i) {
         AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, cores[i], {{"core_idx", i}});
         AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, cores[i], {{"core_idx", i}});

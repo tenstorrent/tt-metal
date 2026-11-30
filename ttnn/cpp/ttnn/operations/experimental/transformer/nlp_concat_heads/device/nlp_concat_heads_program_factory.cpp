@@ -19,7 +19,7 @@ using namespace tt;
 using namespace tt::tt_metal;
 
 ttnn::device_operation::ProgramArtifacts NLPConcatHeadsProgramFactory::create_program_artifacts(
-    const NlpConcatHeadsParams& /*operation_attributes*/, const Tensor& input, Tensor& output) {
+    const NlpConcatHeadsParams& operation_attributes, const Tensor& input, Tensor& output) {
     const auto& a = input;
     const auto& ashape = a.padded_shape();
 
@@ -49,6 +49,9 @@ ttnn::device_operation::ProgramArtifacts NLPConcatHeadsProgramFactory::create_pr
 
     uint32_t num_cores_x = compute_with_storage_grid_size.x;
     uint32_t num_cores_y = compute_with_storage_grid_size.y;
+    // An interleaved input's work goes to sub_core_grids when given, else to the device grid from (0, 0).
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
+    const uint32_t max_cores = sub_core_grids.has_value() ? sub_core_grids->num_cores() : num_cores_x * num_cores_y;
     // Block is a unit of work; ie. num of per_tensor_tiles per core
     uint32_t num_blocks = ashape[0] * ashape[2] / TILE_HEIGHT;
     uint32_t num_cores = 0, num_blocks_per_core_group_1 = 0, num_blocks_per_core_group_2 = 0;
@@ -56,8 +59,7 @@ ttnn::device_operation::ProgramArtifacts NLPConcatHeadsProgramFactory::create_pr
     bool row_major = false;
     // Fewer tile rows than cores: split each row by head too. Blocks are then (row, head) in row-major order, so each
     // block's output tiles are contiguous and the writer is unchanged.
-    const bool head_parallel = !in_sharded && !out_sharded && in0_c > 1 &&
-                               num_blocks < compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
+    const bool head_parallel = !in_sharded && !out_sharded && in0_c > 1 && num_blocks < max_cores;
     // The reader walks (row, head) blocks either way: a whole-row block is in0_c of them.
     const uint32_t heads_per_block = head_parallel ? 1 : in0_c;
     if (in_sharded) {
@@ -68,6 +70,7 @@ ttnn::device_operation::ProgramArtifacts NLPConcatHeadsProgramFactory::create_pr
         per_tensor_tiles = a.shard_spec().value().shape[0] * a.shard_spec().value().shape[1] / TILE_HW;
         row_major = a.shard_spec().value().orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR;
     } else {
+        const uint32_t units = head_parallel ? num_blocks * in0_c : num_blocks;
         std::tie(
             num_cores,
             all_cores,
@@ -75,8 +78,8 @@ ttnn::device_operation::ProgramArtifacts NLPConcatHeadsProgramFactory::create_pr
             core_group_2,
             num_blocks_per_core_group_1,
             num_blocks_per_core_group_2) =
-            tt::tt_metal::split_work_to_cores(
-                compute_with_storage_grid_size, head_parallel ? num_blocks * in0_c : num_blocks);
+            sub_core_grids.has_value() ? tt::tt_metal::split_work_to_cores(*sub_core_grids, units)
+                                       : tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, units);
     }
     const uint32_t block_tiles = head_parallel ? in0_w_tiles : per_tensor_tiles;
     uint32_t g1_numcores = core_group_1.num_cores();
@@ -229,7 +232,16 @@ ttnn::device_operation::ProgramArtifacts NLPConcatHeadsProgramFactory::create_pr
 
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
-    const auto cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, row_major);
+    std::vector<CoreCoord> cores;
+    if (sub_core_grids.has_value()) {
+        // The loop below gives the first g1_numcores cores the group-1 share: group 1, then group 2, in the order
+        // split_work_to_cores walked them.
+        cores = corerange_to_cores(core_group_1);
+        const auto group_2_cores = corerange_to_cores(core_group_2);
+        cores.insert(cores.end(), group_2_cores.begin(), group_2_cores.end());
+    } else {
+        cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, row_major);
+    }
     if (in_sharded) {
         uint32_t nheads_first_risc = div_up(num_blocks_per_core_group_1, 2);
         uint32_t nheads_second_risc = num_blocks_per_core_group_1 - nheads_first_risc;
