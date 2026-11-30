@@ -171,7 +171,8 @@ def test_routed_expert_tile_transposed_weights(mesh_device, device_params, num_t
 )
 def test_routed_expert_mixed_weight_tiles_rejected_on_cache_hit(mesh_device, device_params, flipped_role, expect_error):
     """The program hash holds only gate_proj[0]'s tile setting, so a weight stored the other way must be rejected even
-    when the call hits the program cache warmed by an all-transposed call (it would otherwise run, transposed wrongly)."""
+    when the call hits the program cache warmed by an all-transposed call (it would otherwise run, transposed wrongly).
+    """
     num_tokens = 128
     weights = _k_grouped_weights()
     x = torch.randn(num_tokens, EMB_DIM)
