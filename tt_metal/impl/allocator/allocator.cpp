@@ -38,7 +38,7 @@ AllocatorImpl::AllocatorImpl(const AllocatorConfig& alloc_config) :
     tracking_enabled_(trace_allocation_tracking_enabled()),
     traceback_capture_enabled_(tracking_enabled_ && trace_allocation_diagnostics_enabled()),
     skip_program_cache_(trace_allocation_skip_program_cache_enabled()),
-    overlap_only_(tracking_enabled_ && trace_allocation_overlap_only_enabled()) {
+    overlap_only_(trace_allocation_tracking_mode() == TraceAllocationTrackingMode::Overlap) {
     // Aggregate allocation queries need every tracking-enabled allocator, even
     // when traceback diagnostics are disabled.
     if (tracking_enabled_) {

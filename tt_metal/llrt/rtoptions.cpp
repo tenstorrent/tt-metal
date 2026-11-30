@@ -280,7 +280,6 @@ enum class EnvVarID {
     TT_METAL_TRACE_ALLOC_TRACKING,            // Enable per-trace unsafe allocation accounting
     TT_METAL_TRACE_ALLOC_TRACEBACKS,          // Capture diagnostics for unsafe trace allocations
     TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE,  // Exclude program-cache buffers from trace accounting
-    TT_METAL_TRACE_ALLOC_OVERLAP,             // Account only buffers that overlap a live trace's capture memory
 
     // ========================================
     // SHM TRACKING
@@ -436,9 +435,23 @@ const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocati
     // RunTimeOptions instance. Keep their parsing owned by RunTimeOptions, but cache all related values in one
     // process-wide snapshot so TTNN and Metal cannot observe different settings.
     static const TraceAllocationOptions options = [] {
-        // Overlap mode is a refinement of tracking, so it turns tracking on by itself.
-        const bool overlap_only = is_env_enabled(std::getenv("TT_METAL_TRACE_ALLOC_OVERLAP"));
-        const bool tracking_enabled = overlap_only || is_env_enabled(std::getenv("TT_METAL_TRACE_ALLOC_TRACKING"));
+        // TT_METAL_TRACE_ALLOC_TRACKING is a mode: unset or 0 is off, 1 or "all" counts every buffer allocated after
+        // a capture, "overlap" counts only buffers that overlap memory the capture used.
+        bool tracking_enabled = false;
+        bool overlap_only = false;
+        if (const char* tracking = std::getenv("TT_METAL_TRACE_ALLOC_TRACKING")) {
+            const std::string mode = to_lower_copy(trim_copy(tracking));
+            if (mode == "overlap") {
+                tracking_enabled = overlap_only = true;
+            } else if (mode == "all" || is_env_enabled(tracking)) {
+                tracking_enabled = true;
+            } else {
+                TT_FATAL(
+                    mode.empty() || mode == "0",
+                    "TT_METAL_TRACE_ALLOC_TRACKING={} is not a tracking mode; use 1 (or all), overlap, or 0",
+                    tracking);
+            }
+        }
         return TraceAllocationOptions{
             .tracking_enabled = tracking_enabled,
             .diagnostics_enabled = tracking_enabled && is_env_enabled(std::getenv("TT_METAL_TRACE_ALLOC_TRACEBACKS")),
@@ -460,7 +473,7 @@ bool RunTimeOptions::get_trace_allocation_skip_program_cache_enabled() {
     return get_trace_allocation_options().skip_program_cache;
 }
 
-bool RunTimeOptions::get_trace_allocation_overlap_only_enabled() { return get_trace_allocation_options().overlap_only; }
+bool RunTimeOptions::get_trace_allocation_overlap_only() { return get_trace_allocation_options().overlap_only; }
 
 void RunTimeOptions::set_root_dir(const std::string& root_dir) {
     std::call_once(g_root_once, [&] { g_root_dir = root_dir; });
@@ -2078,8 +2091,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // initialized before this instance exists and is explicitly touched at the start of the constructor.
         case EnvVarID::TT_METAL_TRACE_ALLOC_TRACKING:
         case EnvVarID::TT_METAL_TRACE_ALLOC_TRACEBACKS:
-        case EnvVarID::TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE:
-        case EnvVarID::TT_METAL_TRACE_ALLOC_OVERLAP: break;
+        case EnvVarID::TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE: break;
 
         // TT_METAL_SHM_TRACKING_DISABLED
         // Disable shared memory tracking for tt-smi.

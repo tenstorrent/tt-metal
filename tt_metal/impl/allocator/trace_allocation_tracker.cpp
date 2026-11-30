@@ -58,8 +58,12 @@ bool trace_allocation_skip_program_cache_enabled() {
     return llrt::RunTimeOptions::get_trace_allocation_skip_program_cache_enabled();
 }
 
-bool trace_allocation_overlap_only_enabled() {
-    return llrt::RunTimeOptions::get_trace_allocation_overlap_only_enabled();
+TraceAllocationTrackingMode trace_allocation_tracking_mode() {
+    if (!trace_allocation_tracking_enabled()) {
+        return TraceAllocationTrackingMode::Disabled;
+    }
+    return llrt::RunTimeOptions::get_trace_allocation_overlap_only() ? TraceAllocationTrackingMode::Overlap
+                                                                     : TraceAllocationTrackingMode::All;
 }
 
 void push_allocation_context(std::string_view ctx) { allocation_context_stack.emplace_back(ctx); }
@@ -102,7 +106,6 @@ void AllocatorImpl::clear_trace_allocation_state() {
         erase_pending_traceback_ids(unsafe_allocation_contexts_);
     }
     unsafe_allocation_contexts_.clear();
-    unsafe_allocation_ranges_.clear();
     unsafe_tracked_ids_by_manager_and_trace_.clear();
     active_traces_by_manager_.clear();
     capturing_footprints_.clear();
@@ -117,7 +120,6 @@ void AllocatorImpl::TraceFootprint::add(BufferType type, DeviceAddr begin, Devic
 }
 
 void AllocatorImpl::TraceFootprint::coalesce() {
-    add(BufferType::L1, 0, static_l1_region_end);
     for (auto& [type, type_ranges] : ranges) {
         std::sort(type_ranges.begin(), type_ranges.end());
         std::vector<std::pair<DeviceAddr, DeviceAddr>> merged;
@@ -163,43 +165,6 @@ void AllocatorImpl::record_trace_footprint(const Buffer* buffer, DeviceAddr addr
     for (auto& [trace_id, footprint] : capturing_footprints_) {
         footprint.add(buffer->buffer_type(), address, end);
     }
-}
-
-void AllocatorImpl::record_trace_l1_region(DeviceAddr region_end) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& [trace_id, footprint] : capturing_footprints_) {
-        footprint.static_l1_region_end = std::max(footprint.static_l1_region_end, region_end);
-    }
-}
-
-std::unordered_map<size_t, std::string> AllocatorImpl::get_unsafe_tracked_ranges(
-    SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::unordered_map<size_t, std::string> result;
-    auto manager_it = unsafe_tracked_ids_by_manager_and_trace_.find(manager_id);
-    if (manager_it == unsafe_tracked_ids_by_manager_and_trace_.end()) {
-        return result;
-    }
-    auto trace_it = manager_it->second.find(trace_id);
-    if (trace_it == manager_it->second.end()) {
-        return result;
-    }
-    for (size_t buffer_unique_id : trace_it->second) {
-        auto range_it = unsafe_allocation_ranges_.find(buffer_unique_id);
-        if (range_it == unsafe_allocation_ranges_.end()) {
-            continue;
-        }
-        const auto& range = range_it->second;
-        result.emplace(
-            buffer_unique_id,
-            fmt::format(
-                "{} [{:#x}, {:#x}), {} B per bank",
-                enchantum::to_string(range.type),
-                range.begin,
-                range.end,
-                range.end - range.begin));
-    }
-    return result;
 }
 
 void AllocatorImpl::register_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
@@ -290,7 +255,6 @@ void AllocatorImpl::retire_buffer_if_unreferenced(size_t buffer_unique_id) {
         }
     }
 
-    unsafe_allocation_ranges_.erase(buffer_unique_id);
     const bool was_tracked = unsafe_allocation_contexts_.erase(buffer_unique_id) > 0;
     if (was_tracked && traceback_capture_enabled_) {
         erase_pending_traceback_id(buffer_unique_id);
@@ -331,10 +295,17 @@ void AllocatorImpl::record_allocation_if_unsafe(Buffer* buffer, DeviceAddr addre
     if (!recorded) {
         return;
     }
-    unsafe_allocation_contexts_[buffer->unique_id()] = allocation_context;
-    if (check_overlap) {
-        unsafe_allocation_ranges_[buffer->unique_id()] = {buffer->buffer_type(), address, end};
-    }
+    // Overlap mode adds where the buffer is, e.g. "ttnn.neg; L1 [0x1000, 0x1800), 2048 B per bank".
+    unsafe_allocation_contexts_[buffer->unique_id()] =
+        check_overlap
+            ? fmt::format(
+                  "{}; {} [{:#x}, {:#x}), {} B per bank",
+                  allocation_context.empty() ? std::string_view("none") : std::string_view(allocation_context),
+                  enchantum::to_string(buffer->buffer_type()),
+                  address,
+                  end,
+                  end - address)
+            : allocation_context;
     if (traceback_capture_enabled_) {
         pending_traceback_ids.push_back(buffer->unique_id());
     }
@@ -346,7 +317,6 @@ void AllocatorImpl::record_deallocation(size_t buffer_unique_id) {
             trace_buffers.second.erase(buffer_unique_id);
         }
     }
-    unsafe_allocation_ranges_.erase(buffer_unique_id);
     const bool was_tracked = unsafe_allocation_contexts_.erase(buffer_unique_id) > 0;
     if (was_tracked && traceback_capture_enabled_) {
         erase_pending_traceback_id(buffer_unique_id);
@@ -363,7 +333,6 @@ void AllocatorImpl::record_all_deallocations() {
         erase_pending_traceback_ids(unsafe_allocation_contexts_);
     }
     unsafe_allocation_contexts_.clear();
-    unsafe_allocation_ranges_.clear();
 }
 
 std::unordered_map<size_t, std::string> AllocatorImpl::get_unsafe_tracked_ids(

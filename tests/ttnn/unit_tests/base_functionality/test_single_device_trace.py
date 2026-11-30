@@ -165,7 +165,7 @@ def test_single_device_multi_trace(device, shape, blocking):
 @skip_for_slow_dispatch()
 @pytest.mark.skipif(
     not trace_allocation_tracker.TRACE_ALLOC_TRACKING or trace_allocation_tracker.TRACE_ALLOC_OVERLAP,
-    reason="requires TT_METAL_TRACE_ALLOC_TRACKING=1 (without TT_METAL_TRACE_ALLOC_OVERLAP) at startup",
+    reason="requires TT_METAL_TRACE_ALLOC_TRACKING=1 (or all) at startup",
 )
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 200000}, {"trace_region_size": 0}], indirect=True)
 def test_trace_allocation_tracking_is_per_trace(device, expect_error):
@@ -198,10 +198,15 @@ def test_trace_allocation_tracking_is_per_trace(device, expect_error):
 
         # The allocation happened before trace_b was captured, so trace_b cannot corrupt it through allocator reuse.
         ttnn.execute_trace(device, trace_b, cq_id=0, blocking=True)
+        ttnn._ttnn_execute_trace(device, trace_b, cq_id=0, blocking=True)
 
         # The same allocation happened after trace_a was captured and must still be rejected for trace_a.
         with expect_error(RuntimeError, rf"Buffer {allocation_between_captures_id}\b"):
             ttnn.execute_trace(device, trace_a, cq_id=0, blocking=True)
+        # The replay itself refuses too, for callers that bypass the Python wrapper.
+        with expect_error(RuntimeError, rf"Replaying trace {int(trace_a)} would overwrite \d+ live buffer") as error:
+            ttnn._ttnn_execute_trace(device, trace_a, cq_id=0, blocking=True)
+        assert re.search(rf"buffer {allocation_between_captures_id}\b", str(error.value))
     finally:
         ttnn.release_trace(device, trace_a)
         ttnn.release_trace(device, trace_b)
@@ -214,7 +219,7 @@ def test_trace_allocation_tracking_is_per_trace(device, expect_error):
 @skip_for_slow_dispatch()
 @pytest.mark.skipif(
     not trace_allocation_tracker.TRACE_ALLOC_TRACKING or trace_allocation_tracker.TRACE_ALLOC_OVERLAP,
-    reason="requires TT_METAL_TRACE_ALLOC_TRACKING=1 (without TT_METAL_TRACE_ALLOC_OVERLAP) at startup",
+    reason="requires TT_METAL_TRACE_ALLOC_TRACKING=1 (or all) at startup",
 )
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 200000}], indirect=True)
 def test_trace_allocation_tracking_acknowledgments_and_lifetime(device, expect_error):
@@ -375,7 +380,7 @@ def _allocate_into(allocate, address, max_tries=8):
 
 @skip_for_slow_dispatch()
 @pytest.mark.skipif(
-    not trace_allocation_tracker.TRACE_ALLOC_OVERLAP, reason="requires TT_METAL_TRACE_ALLOC_OVERLAP=1 at startup"
+    not trace_allocation_tracker.TRACE_ALLOC_OVERLAP, reason="requires TT_METAL_TRACE_ALLOC_TRACKING=overlap at startup"
 )
 @pytest.mark.parametrize(
     "memory_config, buffer_type", [(ttnn.DRAM_MEMORY_CONFIG, "DRAM"), (ttnn.L1_MEMORY_CONFIG, "L1")]
@@ -395,8 +400,8 @@ def test_trace_allocation_overlap_reports_only_overlapping_buffers(device, memor
 
         unsafe = ttnn._ttnn.operations.trace.get_unsafe_tracked_ids(device, trace_id)
         assert set(unsafe) == {victim_id}
-        ranges = ttnn._ttnn.operations.trace.get_unsafe_tracked_ranges(device, trace_id)
-        assert ranges[victim_id].startswith(f"{buffer_type} [{intermediate_address:#x}, ")
+        # The context ends with where the buffer is.
+        assert f"; {buffer_type} [{intermediate_address:#x}, " in unsafe[victim_id]
 
         with expect_error(RuntimeError, rf"before replay of trace {int(trace_id)} in memory its capture used") as error:
             ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
@@ -424,55 +429,79 @@ def test_trace_allocation_overlap_reports_only_overlapping_buffers(device, memor
 
 
 @skip_for_slow_dispatch()
-@pytest.mark.skipif(
-    not trace_allocation_tracker.TRACE_ALLOC_OVERLAP, reason="requires TT_METAL_TRACE_ALLOC_OVERLAP=1 at startup"
-)
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 200000}], indirect=True)
-def test_trace_allocation_overlap_reports_l1_in_traced_circular_buffers(device, expect_error):
-    # Every buffer the capture allocates is in DRAM; in L1 the trace only uses its programs' circular buffers.
+def test_trace_replay_checks_l1_in_circular_buffers(device, expect_error):
+    """Replay rewrites the trace's static circular buffers, so it refuses while a later L1 buffer is in that region.
+
+    This check is always on. The L1 buffers here are allocated in a corruptible scope so that the allocation
+    tracker, when it is on, leaves them to this check.
+    """
+    # Every buffer the trace uses is in DRAM; in L1 its program uses only circular buffers.
     shape = ttnn.Shape((1, 1, 32, 32))
     trace_input = ttnn.allocate_tensor_on_device(
         shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
     )
     ttnn.neg(trace_input, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
-    trace_output = ttnn.neg(trace_input, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    ttnn.end_trace_capture(device, trace_id, cq_id=0)
 
-    # Fill L1 so that the lowest buffers reach down into the circular-buffer region.
-    l1_tensors = []
-    try:
-        while len(l1_tensors) < 4096:
-            l1_tensors.append(
-                ttnn.allocate_tensor_on_device(
-                    ttnn.Shape((1, 1, 128, 1024)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.L1_MEMORY_CONFIG
-                )
+    def allocate_l1():
+        with trace_allocation_tracker.corruptible_allocation_scope(device):
+            return ttnn.allocate_tensor_on_device(
+                ttnn.Shape((1, 1, 128, 1024)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.L1_MEMORY_CONFIG
             )
-    except RuntimeError as error:
-        assert "Out of Memory" in str(error)
+
+    def capture():
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        trace_output = ttnn.neg(trace_input, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return trace_id, trace_output
+
+    l1_tensors = []
+    during = None
+    trace_id, trace_output = capture()
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
     try:
-        by_id = {tensor.buffer_unique_id(): tensor for tensor in l1_tensors}
-        unsafe = ttnn._ttnn.operations.trace.get_unsafe_tracked_ids(device, trace_id)
-        assert unsafe and set(unsafe) <= set(by_id)
-        ranges = ttnn._ttnn.operations.trace.get_unsafe_tracked_ranges(device, trace_id)
-        assert all(ranges[buffer_id].startswith("L1 [") for buffer_id in unsafe)
-        # Only the lowest L1 buffers count: each reported buffer sits below every buffer that is not reported.
-        reported = [by_id[buffer_id].buffer_address() for buffer_id in unsafe]
-        others = [tensor.buffer_address() for buffer_id, tensor in by_id.items() if buffer_id not in unsafe]
-        assert others and max(reported) < min(others)
-
-        with expect_error(RuntimeError, rf"before replay of trace {int(trace_id)} in memory its capture used") as error:
+        # Fill L1, so the lowest buffers reach down into the circular-buffer region.
+        try:
+            while len(l1_tensors) < 4096:
+                l1_tensors.append(allocate_l1())
+        except RuntimeError as error:
+            assert "Out of Memory" in str(error)
+        lowest = min(tensor.buffer_address() for tensor in l1_tensors)
+        with expect_error(
+            RuntimeError, rf"Replaying trace {int(trace_id)} would overwrite the L1 buffer at {lowest:#x}"
+        ) as error:
             ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
-        assert "L1 [" in str(error.value)
+        region_end = int(re.search(r"below (0x[0-9a-f]+)", str(error.value)).group(1), 16)
 
-        for buffer_id in unsafe:
-            by_id[buffer_id].deallocate()
+        # Only the buffers in the region count: free them and the trace replays, with the others still allocated.
+        inside = [tensor for tensor in l1_tensors if tensor.buffer_address() < region_end]
+        outside = [tensor for tensor in l1_tensors if tensor.buffer_address() >= region_end]
+        assert len(inside) >= 2 and outside
+        for tensor in inside:
+            tensor.deallocate()
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+    finally:
+        ttnn.release_trace(device, trace_id)
+
+    # Capture again with the region free and everything above it full. An L1 buffer the capture itself leaves in the
+    # region belongs to the trace and does not stop its replay; one allocated after the capture, below it, does.
+    trace_id, trace_output = capture()
+    try:
+        during = allocate_l1()
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+        assert during.buffer_address() < region_end
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+
+        after = allocate_l1()
+        assert after.buffer_address() < during.buffer_address()
+        with expect_error(RuntimeError, rf"would overwrite the L1 buffer at {after.buffer_address():#x}"):
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        after.deallocate()
         ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
         assert trace_output.is_allocated()
     finally:
         ttnn.release_trace(device, trace_id)
-        for tensor in l1_tensors:
-            if tensor.is_allocated():
+        for tensor in l1_tensors + [during]:
+            if tensor is not None and tensor.is_allocated():
                 tensor.deallocate()
 
 
@@ -487,7 +516,6 @@ def test_trace_allocation_overlap_check_is_off_by_default(device):
         victim, _ = _allocate_into(allocate, intermediate_address)
         assert victim.is_allocated()
         assert not ttnn._ttnn.operations.trace.get_unsafe_tracked_ids(device, trace_id)
-        assert not ttnn._ttnn.operations.trace.get_unsafe_tracked_ranges(device, trace_id)
         ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
     finally:
         ttnn.release_trace(device, trace_id)

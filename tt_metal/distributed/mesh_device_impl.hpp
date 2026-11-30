@@ -77,6 +77,7 @@ namespace distributed {
 class MeshCommandQueue;
 class MeshDeviceView;
 struct MeshTraceBuffer;
+class MeshTraceDescriptor;
 class MeshCommandQueueBase;
 class MeshDevice;
 class RealtimeProfilerManager;
@@ -302,10 +303,9 @@ public:
     std::unordered_map<size_t, std::string> get_unsafe_tracked_ids(
         SubDeviceManagerId manager_id, const MeshTraceId& trace_id) const;
     void remove_unsafe_tracked_id(size_t buffer_unique_id);
-    std::unordered_map<size_t, std::string> get_unsafe_tracked_ranges(const MeshTraceId& trace_id) const;
-    void verify_no_trace_overlaps(const MeshTraceId& trace_id) const;
-    // Overlap mode: counts the static L1 region of a program enqueued while a trace is captured.
-    void record_trace_l1_region(DeviceAddr region_end);
+    // Throws if a buffer that replaying the trace would corrupt is alive: always for L1 buffers in the region the
+    // trace's static circular buffers use; with TT_METAL_TRACE_ALLOC_TRACKING, for every unsafe buffer it tracks.
+    void verify_trace_replay(const MeshTraceId& trace_id, const MeshTraceDescriptor& trace_desc) const;
     void push_corruptible_allocation_scope();
     void pop_corruptible_allocation_scope();
 

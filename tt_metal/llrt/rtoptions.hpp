@@ -584,7 +584,8 @@ public:
     static bool get_trace_allocation_tracking_enabled();
     static bool get_trace_allocation_diagnostics_enabled();
     static bool get_trace_allocation_skip_program_cache_enabled();
-    static bool get_trace_allocation_overlap_only_enabled();
+    // TT_METAL_TRACE_ALLOC_TRACKING=overlap
+    static bool get_trace_allocation_overlap_only();
 
     bool get_shm_tracking_disabled() const { return shm_tracking_disabled; }
     bool get_shm_verbose() const { return shm_verbose; }

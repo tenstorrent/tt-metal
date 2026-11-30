@@ -293,15 +293,6 @@ std::vector<AllocatorImpl*> MeshDeviceImpl::trace_allocators() const {
     return this->trace_allocators(sub_device_manager_tracker_->get_active_sub_device_manager_id());
 }
 
-void MeshDeviceImpl::record_trace_l1_region(DeviceAddr region_end) {
-    if (region_end == 0) {
-        return;
-    }
-    for (auto* allocator : this->trace_allocators()) {
-        allocator->record_trace_l1_region(region_end);
-    }
-}
-
 std::vector<AllocatorImpl*> MeshDeviceImpl::trace_allocators(SubDeviceManagerId manager_id) const {
     this->validate_sub_device_manager_tracker();
     const auto* default_manager = sub_device_manager_tracker_->get_default_sub_device_manager();
@@ -350,36 +341,43 @@ std::unordered_map<size_t, std::string> MeshDeviceImpl::get_unsafe_tracked_ids(
     }
     return result;
 }
-std::unordered_map<size_t, std::string> MeshDeviceImpl::get_unsafe_tracked_ranges(const MeshTraceId& trace_id) const {
-    validate_sub_device_manager_tracker();
-    const auto manager_id = sub_device_manager_tracker_->get_active_sub_device_manager_id();
-    std::unordered_map<size_t, std::string> result;
-    for (auto* allocator : this->trace_allocators(manager_id)) {
-        result.merge(allocator->get_unsafe_tracked_ranges(manager_id, trace_id));
+void MeshDeviceImpl::verify_trace_replay(const MeshTraceId& trace_id, const MeshTraceDescriptor& trace_desc) const {
+    // Replay rewrites the captured programs' statically allocated circular buffers without the check enqueue runs
+    // against L1 buffers. This is that check: one lookup per sub-device the trace has such a region on.
+    for (const auto& [sub_device_id, l1_limit] : trace_desc.static_l1_replay_limit) {
+        const auto lowest = sub_device_manager_tracker_->lowest_occupied_compute_l1_address(
+            ttsl::Span<const SubDeviceId>(&sub_device_id, 1));
+        TT_FATAL(
+            !lowest.has_value() || *lowest >= l1_limit,
+            "Replaying trace {} would overwrite the L1 buffer at {:#x} on sub-device {}: it was allocated after the "
+            "capture, below {:#x}, where the trace's statically allocated circular buffers live. Free it before the "
+            "replay, or allocate it before the capture.",
+            *trace_id,
+            lowest.value_or(0),
+            *sub_device_id,
+            l1_limit);
     }
-    return result;
-}
-void MeshDeviceImpl::verify_no_trace_overlaps(const MeshTraceId& trace_id) const {
+
+    if (!trace_allocation_tracking_enabled()) [[likely]] {
+        return;
+    }
     const auto unsafe = this->get_unsafe_tracked_ids(trace_id);
     if (unsafe.empty()) {
         return;
     }
-    const auto ranges = this->get_unsafe_tracked_ranges(trace_id);
+    const bool overlap_only = trace_allocation_tracking_mode() == TraceAllocationTrackingMode::Overlap;
     const std::map<size_t, std::string> sorted_unsafe(unsafe.begin(), unsafe.end());
     std::string lines;
     for (const auto& [buffer_unique_id, context] : sorted_unsafe) {
-        const auto range_it = ranges.find(buffer_unique_id);
-        lines += fmt::format(
-            "\n  buffer {}{}: {}",
-            buffer_unique_id,
-            context.empty() ? std::string{} : fmt::format(" ({})", context),
-            range_it == ranges.end() ? std::string("address range not tracked") : range_it->second);
+        lines += context.empty() ? fmt::format("\n  buffer {}", buffer_unique_id)
+                                 : fmt::format("\n  buffer {} ({})", buffer_unique_id, context);
     }
     TT_THROW(
-        "Replaying trace {} would overwrite {} live buffer(s) allocated after its capture in memory the capture "
-        "used:{}\nFree them before the replay, or allocate them before the first trace capture.",
+        "Replaying trace {} would overwrite {} live buffer(s) allocated after its capture{}:{}\nFree them before the "
+        "replay, or allocate them before the first trace capture.",
         *trace_id,
         sorted_unsafe.size(),
+        overlap_only ? " in memory the capture used" : "",
         lines);
 }
 // NOLINTNEXTLINE(readability-make-member-function-const)
@@ -406,10 +404,6 @@ void unregister_active_trace(MeshDevice* device, const MeshTraceId& trace_id) {
 }
 std::unordered_map<size_t, std::string> get_unsafe_tracked_ids(const MeshDevice* device, const MeshTraceId& trace_id) {
     return device->impl().get_unsafe_tracked_ids(trace_id);
-}
-std::unordered_map<size_t, std::string> get_unsafe_tracked_ranges(
-    const MeshDevice* device, const MeshTraceId& trace_id) {
-    return device->impl().get_unsafe_tracked_ranges(trace_id);
 }
 void remove_unsafe_tracked_id(MeshDevice* device, size_t buffer_unique_id) {
     device->impl().remove_unsafe_tracked_id(buffer_unique_id);
@@ -1806,7 +1800,7 @@ void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id
     }
     this->mesh_command_queues_[cq_id]->record_begin(trace_id, trace_desc);
     // After record_begin: a capture that failed to begin must not leave a footprint recording every allocation.
-    if (trace_allocation_overlap_only_enabled()) [[unlikely]] {
+    if (trace_allocation_tracking_mode() == TraceAllocationTrackingMode::Overlap) [[unlikely]] {
         for (auto* allocator : this->trace_allocators()) {
             allocator->begin_trace_footprint(trace_id);
         }
@@ -1845,6 +1839,17 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) 
         dram_deletion_high_water_mark = this->allocator_impl()->get_dram_deletion_high_water_mark();
     }
 
+    // Every L1 buffer alive now either existed before the capture, so it sits above every captured program's static
+    // circular-buffer region (enqueue checked), or was allocated during the capture and belongs to the trace. Only
+    // a buffer below all of them was allocated after the capture; replay checks for those.
+    for (auto& [sub_device_id, l1_limit] : trace_buffer->desc->static_l1_replay_limit) {
+        const auto lowest = sub_device_manager_tracker_->lowest_occupied_compute_l1_address(
+            ttsl::Span<const SubDeviceId>(&sub_device_id, 1));
+        if (lowest.has_value()) {
+            l1_limit = std::min(l1_limit, *lowest);
+        }
+    }
+
     const DeviceAddr max_live_trace_high_water_mark = sub_device_manager_tracker_->get_max_trace_high_water_mark();
     MeshTrace::populate_mesh_buffer(
         *(mesh_command_queues_[cq_id]),
@@ -1865,9 +1870,7 @@ void MeshDeviceImpl::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_i
         *trace_id,
         this->mesh_id_,
         *(active_sub_device_manager->id()));
-    if (trace_allocation_overlap_only_enabled()) [[unlikely]] {
-        this->verify_no_trace_overlaps(trace_id);
-    }
+    this->verify_trace_replay(trace_id, *trace_buffer->desc);
     // Re-send any Tensor prefetcher requests captured during this trace's capture, before
     // dispatching the trace so the host worker can begin filling the pipes as the consuming
     // program is dispatched. No-op (and no manager created) when the prefetcher is unused.
