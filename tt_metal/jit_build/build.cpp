@@ -566,6 +566,13 @@ void JitBuildEnv::init(
     }
 
     build_key_ = hasher.digest();
+    server_build_key_ = build_key_;
+    if (!path_roots_.empty()) {
+        tt::StableHasher server_hasher;
+        server_hasher.update(build_key_);
+        server_hasher.update(rtoptions.get_compile_hash_string());  // the paths build_key_ holds relative to roots
+        server_build_key_ = server_hasher.digest();
+    }
 
     this->out_firmware_root_ = fmt::format("{}{}/firmware/", this->out_root_, build_key_);
     this->out_kernel_root_ = fmt::format("{}{}/kernels/", this->out_root_, build_key_);

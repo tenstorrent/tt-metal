@@ -942,7 +942,15 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // process uses a marked cache the same way, whatever this variable says.
         // Default: 0 (relocatable only if the cache directory is already marked)
         // Usage: export TT_METAL_JIT_RELOCATABLE_CACHE=1
-        case EnvVarID::TT_METAL_JIT_RELOCATABLE_CACHE: this->jit_relocatable_cache = is_env_enabled(value); break;
+        case EnvVarID::TT_METAL_JIT_RELOCATABLE_CACHE: {
+            // The mark outlives the process, so only an exact 1 asks for it.
+            const std::string_view requested = value;
+            this->jit_relocatable_cache = requested == "1";
+            if (!requested.empty() && requested != "0" && requested != "1") {
+                log_warning(tt::LogMetal, "Ignoring TT_METAL_JIT_RELOCATABLE_CACHE={}: expected 0 or 1.", requested);
+            }
+            break;
+        }
 
         // TT_METAL_JIT_PATH_ROOTS
         // Named roots for a relocatable JIT cache, in addition to the cache directory and the

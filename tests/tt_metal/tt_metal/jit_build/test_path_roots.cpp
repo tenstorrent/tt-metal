@@ -72,27 +72,27 @@ protected:
 };
 
 // The mode belongs to the cache directory: asking for it marks the directory, and a marked
-// directory is relocatable for a process that asks for nothing.
+// directory is relocatable whatever a later process asks for.
 TEST_F(JitRelocatableCacheTest, CacheDirectoryIsRelocatableOnceMarked) {
     const ScopedEnv cache("TT_METAL_CACHE", dir_.string());
-    const auto roots_when = [](bool requested) {
-        tt::llrt::RunTimeOptions rtoptions;
-        rtoptions.set_jit_relocatable_cache(requested);
-        rtoptions.set_jit_path_roots("APP=/work::ROOT=/opt:SFPI=/opt:LIB=/lib");
-        return PathRoots::from_rtoptions(rtoptions);
+    const ScopedEnv user_roots("TT_METAL_JIT_PATH_ROOTS", "APP=/work::ROOT=/opt:SFPI=/opt:LIB=/lib");
+    const auto roots_when = [](const std::string& requested) {
+        const ScopedEnv mode("TT_METAL_JIT_RELOCATABLE_CACHE", requested);
+        return PathRoots::from_rtoptions(tt::llrt::RunTimeOptions());
     };
 
-    EXPECT_TRUE(roots_when(false).empty());
+    EXPECT_TRUE(roots_when("").empty());
+    EXPECT_TRUE(roots_when("10").empty());  // only an exact 1 marks the directory
     EXPECT_FALSE(fs::exists(dir_ / RELOCATABLE_CACHE_MARKER));
 
-    const PathRoots requested = roots_when(true);
+    const PathRoots requested = roots_when("1");
     EXPECT_TRUE(fs::exists(dir_ / RELOCATABLE_CACHE_MARKER));
     EXPECT_EQ(requested.relocatable((dir_ / "1234/kernels/k.elf").string()), "${CACHE}/1234/kernels/k.elf");
     EXPECT_EQ(requested.relocatable("/work/ops/k.cpp"), "${APP}/ops/k.cpp");
     EXPECT_EQ(requested.relocatable("/lib/k.h"), "${LIB}/k.h");
     EXPECT_EQ(requested.relocatable("/opt/k.h"), "/opt/k.h");  // built-in names are not redefined
 
-    EXPECT_FALSE(roots_when(false).empty());
+    EXPECT_FALSE(roots_when("0").empty());
 }
 
 // Exposes the recipe stamp (".build_state") of a build target.

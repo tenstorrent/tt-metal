@@ -79,6 +79,10 @@ public:
         return out_firmware_root_;
     }  // Path to the firmware directory for this device
     uint64_t get_build_key() const { return build_key_; }
+    // The build key a compile server is given. The server reads the recipe's absolute paths on its
+    // own filesystem, so it stays keyed by them when this cache is relocatable: clients at other
+    // paths get their own kernels and firmware there.
+    uint64_t get_server_build_key() const { return server_build_key_; }
     // Empty unless the cache is relocatable.
     const jit_build::PathRoots& path_roots() const { return path_roots_; }
 
@@ -111,6 +115,7 @@ private:
     std::string lflags_;
 
     std::uint64_t build_key_{};
+    std::uint64_t server_build_key_{};
     jit_build::PathRoots path_roots_;
 };
 

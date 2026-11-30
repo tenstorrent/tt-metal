@@ -267,6 +267,10 @@ A consumer gives `TT_METAL_JIT_PATH_ROOTS` the same root names, pointing at its 
 directories, and points `TT_METAL_CACHE` at the restored cache (the default cache location
 has a different directory layout).
 
+A compile server is not relocated with the cache. It reads the absolute paths in the recipe
+on its own filesystem and stays keyed by them, so clients at other paths get their own
+kernels and firmware on it.
+
 ```bash
 # Warming job
 export TT_METAL_CACHE=/scratch/warm-cache
@@ -315,7 +319,8 @@ How this plays out per pattern:
 ### 5b. Application-generated kernel sources must be visible to the server
 
 A direct consequence of 5a. When a kernel is registered by file path, the JIT-generated
-`kernel_includes.hpp` contains literally `#include "<absolute path to the kernel source>"`,
+`kernel_includes.hpp` contains literally `#include "<absolute path to the kernel source>"`
+(for a relocatable cache, §4d, the recipe carries that path in a define instead),
 and the server opens that path on its own filesystem. If your framework **generates** that
 kernel source into a scratch/temp directory at runtime, the server needs to be able to read
 that directory.
