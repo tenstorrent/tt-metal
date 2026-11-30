@@ -83,3 +83,21 @@ Owed either way: `ttp obligation receipt o174 "<evidence>"` once the deliverable
   lane, checks, push. On a fail: delete that branch, push nothing.
 - First pass: LPIPS mean about 0.09 (max 0.305 cam2_s3), sharpness mean -0.97% (softer on 14 of 20),
   swim x0.991 over 17 counting pairs, off about 68 s a clip, cache about 37 s (23-24 of 49 steps reused).
+
+## Result, 10:20 PST 11-30 (run 3826): the cell FAILS, nothing landed
+
+- All 40 clips scored at 09:49 PST (post1046 rc 0, `CHECK 20 of 20 pairs`). `out_kf6_f158/table.txt` is final:
+  clauses (a), (b), (d) yes; (c) NO: cam2_s15 imaging -0.0146 (line -0.010); `NUMBERS: DO NOT HOLD`.
+  Imaging mean -0.0006 (pan +0.0003, tracking -0.0015), gate PASS, sharpness mean -1.0% (softer on 14 of 20,
+  worst -10.6% cam2_s3), background inside off's seed spread with no pair flagged, LPIPS mean 0.091.
+  Time 67.96 s -> 37.14 s a clip (1.83x), 23-24 of 49 steps reused.
+- Clause (e), an AI on full-size stills (`det_*`, 3 frames a pair), no playback: cam2_s15 the brick wall is
+  slightly softer mid-clip with the cache (arms differ in content there); cam2_s3 arms differ in scene content,
+  the woman equally sharp; cam2_s7 nearly identical. No seams, doubled figures or swim.
+- VERDICT.txt: header, VERDICTS line `base-6s-keyframe ... DOES NOT HOLD`, the cell block with the rule lines, OPEN.
+- Sulphur: rows sent on thread aab2592a7dfa3a9a as note cab6a4aaede44c0a (facts only, nothing asked).
+- No code change. The prepared default (branch `...-land`, commit 58d301b2df7) is deleted; its diff is kept as
+  `tt-project/t1046/unlanded-6s-image-default.patch` in the project root (f35fe6dca33), not for landing.
+- Playable pairs: `/home/smarton/fasth3/private/t927-stepcache/6s-keyframe/pair_s<seed>.mp4` (1280x366, the
+  cache-off clip's sound), worst three s15, s3, s7; typical s4, s9; `README-pairs.txt`.
+- Nothing of this task runs: go1046, score1046a/b/c and post1046 ended rc 0; no broker job queued.
