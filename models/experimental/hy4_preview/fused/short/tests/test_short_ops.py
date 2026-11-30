@@ -59,7 +59,9 @@ def test_host_restripe_index():
         chunk = SP * slab
         for start in starts:
             index = RS.index_host(start, SP, slab, PERIOD // SP)
+            assert torch.equal(index, RS.index_host_reference(start, SP, slab, PERIOD // SP)), (slab, start)
             gathered = RS.positions_host(start, SP, slab)  # the position each gathered row carries
+            assert gathered.tolist() == [p for row in rotated_chip_positions(start, SP, slab) for p in row], (slab, start)
             assert sorted(gathered.tolist()) == list(range(start, start + chunk)), (slab, start)
             seen = []
             for r in range(SP):

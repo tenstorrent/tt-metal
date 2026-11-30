@@ -31,13 +31,44 @@ import torch
 from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_chip_position, rotated_row_of_position
 
 
+def rank_positions(start: int, sp: int, chunk_local: int) -> torch.Tensor:
+    """``[sp, chunk_local]`` int64: the position row j of SP rank r carries in a pass of ``sp * chunk_local`` rows from
+    ``start`` (``mla/utils.py rotated_chip_positions``, the cache writer's rotation, as one tensor expression)."""
+    chunk_global = sp * chunk_local
+    split_chunk, split_chip, offset = start // chunk_global, (start // chunk_local) % sp, start % chunk_local
+    rank = torch.arange(sp, dtype=torch.int64).unsqueeze(1)
+    first = torch.where(
+        rank < split_chip,
+        torch.full_like(rank, (split_chunk + 1) * chunk_local),
+        torch.where(rank == split_chip, torch.full_like(rank, split_chunk * chunk_local + offset), torch.full_like(rank, split_chunk * chunk_local)),
+    )
+    lr = first + torch.arange(chunk_local, dtype=torch.int64).unsqueeze(0)
+    return (lr // chunk_local) * chunk_global + rank * chunk_local + lr % chunk_local
+
+
 def index_host(start: int, sp: int, slab: int, cache_slab: int) -> torch.Tensor:
     """``[sp, cache_slab]`` int64: for SP rank r, row j of the slab a pass of ``sp * cache_slab`` rows from ``start``
     would hand the cache writer, the row of the SHORT pass's SP-gathered rows (rank-major, ``sp * slab`` of them)
     that carries the same position; 0 where that position is not one of the short pass's
-    (``>= start + sp * slab``: never written)."""
+    (``>= start + sp * slab``: never written). A tensor expression (a pass computes it once: well under a ms);
+    ``index_host_reference`` is the same by the stack's own scalar helpers."""
     assert start >= 0 and start % 32 == 0, start
     assert slab % 32 == 0 and cache_slab % slab == 0 and cache_slab >= slab, (slab, cache_slab)
+    chunk = sp * slab
+    pos = rank_positions(start, sp, cache_slab)  # the position of every row of the cache geometry's slabs
+    mine = (pos >= start) & (pos < start + chunk)
+    # the short pass's rank that carries a position, and the row inside that rank's rotated slab
+    rank = (pos % chunk) // slab
+    first = rank_positions(start, sp, slab)[:, 0]  # the position of row 0 of every short rank
+    first_lr = (first // chunk) * slab + first % slab
+    lr = (pos // chunk) * slab + pos % slab
+    row = lr - first_lr[rank]
+    assert bool(((row >= 0) & (row < slab))[mine].all()), (start, slab, cache_slab)
+    return torch.where(mine, rank * slab + row, torch.zeros_like(pos))
+
+
+def index_host_reference(start: int, sp: int, slab: int, cache_slab: int) -> torch.Tensor:
+    """``index_host`` row by row with ``mla/utils.py``'s scalar helpers (tests)."""
     end = start + sp * slab
     out = torch.zeros((sp, cache_slab), dtype=torch.int64)
     for r in range(sp):
@@ -52,7 +83,7 @@ def index_host(start: int, sp: int, slab: int, cache_slab: int) -> torch.Tensor:
 
 def positions_host(start: int, sp: int, slab: int) -> torch.Tensor:
     """``[sp * slab]``: the position each row of a pass's SP-gathered rows carries (rank-major)."""
-    return torch.tensor([rotated_chip_position(start, sp, slab, r, j) for r in range(sp) for j in range(slab)])
+    return rank_positions(start, sp, slab).reshape(-1)
 
 
 class CacheRestripe:
