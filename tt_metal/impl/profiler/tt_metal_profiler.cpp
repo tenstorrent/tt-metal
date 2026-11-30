@@ -1080,7 +1080,14 @@ std::vector<CoreCoord> getVirtualCoresForProfiling(
         }
     }
 
-    return virtual_cores;
+    // A dispatch core type of ETH puts the idle ethernet cores in the dispatch pool too.
+    std::vector<CoreCoord> unique_cores;
+    for (const CoreCoord& core : virtual_cores) {
+        if (std::find(unique_cores.begin(), unique_cores.end(), core) == unique_cores.end()) {
+            unique_cores.push_back(core);
+        }
+    }
+    return unique_cores;
 }
 
 void ReadDeviceProfilerResults(
