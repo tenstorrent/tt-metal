@@ -55,20 +55,13 @@ uint32_t pcie_noc_xy(tt::umd::Cluster& cluster, ChipId chip) {
     return abi::noc_xy(pcie.x, pcie.y);
 }
 
-// The kernel trusts every field: a CMD_LOCAL size off the 16 B grid is truncated yet reported done, and an unknown
-// kind runs as a NoC copy.
-void validate_command(const abi::KernelCommand& command, uint64_t bank_size) {
-    const abi::CommandKind kind = abi::command_kind(command);
-    TT_FATAL(
-        kind == abi::CMD_SINGLE || kind == abi::CMD_LOCAL,
-        "drisc_service: command kind {} is neither CMD_SINGLE nor CMD_LOCAL",
-        static_cast<uint32_t>(kind));
-    TT_FATAL(command.size != 0, "drisc_service: command size is 0");
-    TT_FATAL(
-        command.src_noc_xy_addr >> abi::CMD_KIND_SHIFT == 0,
-        "drisc_service: source coords {:#x} do not fit in {} bits",
-        command.src_noc_xy_addr,
-        abi::CMD_KIND_SHIFT);
+static_assert(max_clients_per_seat == abi::MAX_CLIENTS);
+static_assert(queue_capacity == abi::CLIENT_QUEUE_CAPACITY);
+static_assert(max_batch_copies == abi::BATCH_MAX_COMMANDS);
+
+// The kernel trusts every field.
+void validate_command(const abi::KernelCommand& command) {
+    TT_FATAL(command.size != 0, "drisc_service: copy size is 0");
     TT_FATAL(
         command.src_addr % command_alignment == 0 && command.dst_addr % command_alignment == 0,
         "drisc_service: src {:#x} and dst {:#x} must be {} B aligned",
@@ -78,26 +71,12 @@ void validate_command(const abi::KernelCommand& command, uint64_t bank_size) {
     const uint64_t distance =
         command.src_addr < command.dst_addr ? command.dst_addr - command.src_addr : command.src_addr - command.dst_addr;
     TT_FATAL(
-        (kind == abi::CMD_SINGLE && command.src_noc_xy_addr != command.dst_noc_xy_addr) || distance >= command.size,
+        (abi::command_kind(command) == abi::CMD_SINGLE && command.src_noc_xy_addr != command.dst_noc_xy_addr) ||
+            distance >= command.size,
         "drisc_service: src {:#x} and dst {:#x} overlap over {} B",
         command.src_addr,
         command.dst_addr,
         command.size);
-    if (kind == abi::CMD_LOCAL) {
-        TT_FATAL(
-            command.size % abi::LOCAL_SIZE_ALIGN == 0,
-            "drisc_service: CMD_LOCAL size {} is not a multiple of {}",
-            command.size,
-            abi::LOCAL_SIZE_ALIGN);
-        TT_FATAL(
-            command.size <= bank_size && command.src_addr <= bank_size - command.size &&
-                command.dst_addr <= bank_size - command.size,
-            "drisc_service: CMD_LOCAL src {:#x} or dst {:#x} + {} B runs past the {:#x} B bank",
-            command.src_addr,
-            command.dst_addr,
-            command.size,
-            bank_size);
-    }
 }
 
 template <typename Done>
@@ -201,22 +180,6 @@ std::array<uint16_t, abi::BANK_ENDPOINTS> bank_endpoints(const metal_SocDescript
     return endpoints;
 }
 
-// The chip's DRAM cores whose NIU for `noc` is in stream mode, TRANSLATED.
-std::vector<uint16_t> stream_endpoints(const metal_SocDescriptor& soc, uint32_t noc) {
-    std::vector<uint16_t> endpoints;
-    for (uint32_t view = 0; view < soc.get_num_dram_views(); view++) {
-        const int channel = static_cast<int>(soc.get_channel_for_dram_view(static_cast<int>(view)));
-        for (uint32_t sub = 0; sub < abi::BANK_ENDPOINTS; sub++) {
-            const tt::umd::CoreCoord c =
-                soc.get_dram_core_for_channel(channel, static_cast<int>(sub), tt::CoordSystem::TRANSLATED);
-            if (((soc.get_dram_endpoint_noc_mask(CoreCoord(c.x, c.y)) >> noc) & 1u) == 0) {
-                endpoints.push_back(noc_xy_addr(c));
-            }
-        }
-    }
-    return endpoints;
-}
-
 // `bank_fields` placed on the DRISC at `logical`, driving `noc`. Throws when DRISC firmware keeps that NoC's NIU in
 // NOC2AXI mode: only a stream-mode NIU lets the DRISC start NoC transfers.
 Seat place_seat(const metal_SocDescriptor& soc, Seat bank_fields, uint32_t noc, const CoreCoord& logical) {
@@ -240,7 +203,6 @@ Seat place_seat(const metal_SocDescriptor& soc, Seat bank_fields, uint32_t noc, 
     seat.noc2axi_mask = mask;
     const CoreCoord endpoint = soc.get_preferred_worker_core_for_dram_view(static_cast<int>(seat.bank), noc);
     seat.bank_base = {soc.get_address_offset(static_cast<int>(seat.bank)), abi::noc_xy(endpoint.x, endpoint.y)};
-    seat.stream_dram_noc_xy_addr = stream_endpoints(soc, noc);
     return seat;
 }
 
@@ -291,12 +253,6 @@ SeatClientImpl::SeatClientImpl(
     control_page_ = static_cast<abi::ControlPage*>(control_page_memory_.get());
     batch_slots_ = static_cast<abi::KernelCommand*>(batch_memory_.get());
     pcie_noc_xy_addr_ = pcie_noc_xy(cluster, seat.chip);
-    for (const uint16_t noc_xy_addr : seat.bank_noc_xy_addr) {
-        endpoint_flags_[noc_xy_addr] |= own_bank_endpoint;
-    }
-    for (const uint16_t noc_xy_addr : seat.stream_dram_noc_xy_addr) {
-        endpoint_flags_[noc_xy_addr] |= stream_mode_endpoint;
-    }
 
     SeatGate gate(seat.id, gate_timeout);
     lock_ = SeatLock::try_acquire_client(seat.id);
@@ -484,49 +440,24 @@ SeatClientImpl::~SeatClientImpl() {
     }
 }
 
-void SeatClientImpl::validate(const abi::KernelCommand& command, bool src_in_own_bank) const {
-    validate_command(command, seat_.bank_size);
-    if (abi::command_kind(command) != abi::CMD_SINGLE) {
-        return;
-    }
-    // The kernel reads such a source with the GDDR DMA engine, whatever endpoint it names (its dma_readable()).
-    const bool src_by_dma = command.size % abi::LOCAL_SIZE_ALIGN == 0 && src_in_own_bank;
-    const auto expect_noc2axi = [&](const char* side, uint16_t noc_xy_addr) {
-        TT_FATAL(
-            (endpoint_flags(noc_xy_addr) & stream_mode_endpoint) == 0,
-            "drisc_service: {} coords {:#x} are a DRAM core whose NIU for NoC{} is in stream mode, so the access would "
-            "reach that DRISC's L1, not DRAM; name the bank's NoC{} endpoint (get_preferred_worker_core_for_dram_view)",
-            side,
-            noc_xy_addr,
-            seat_.noc,
-            seat_.noc);
-    };
-    if (!src_by_dma) {
-        expect_noc2axi("source", command.src_noc_xy_addr);
-    }
-    expect_noc2axi("destination", command.dst_noc_xy_addr);
+// Every DRAM endpoint resolves to the bank's endpoint for the seat's NoC, so one endpoint names the bank.
+bool SeatClientImpl::in_own_bank(const abi::NocEndpoint& endpoint, uint32_t size) const {
+    return endpoint.noc_xy_addr == seat_.bank_base.noc_xy_addr && size <= seat_.bank_size &&
+           endpoint.local_addr <= seat_.bank_size - size;
 }
 
-uint8_t SeatClientImpl::endpoint_flags(uint16_t noc_xy_addr) const {
-    return noc_xy_addr < endpoint_flags_.size() ? endpoint_flags_[noc_xy_addr] : 0;
+abi::KernelCommand SeatClientImpl::prepare(const Copy& copy) const {
+    const abi::NocEndpoint src = resolve(copy.src);
+    const abi::NocEndpoint dst = resolve(copy.dst);
+    const bool local =
+        copy.size % abi::LOCAL_SIZE_ALIGN == 0 && in_own_bank(src, copy.size) && in_own_bank(dst, copy.size);
+    const abi::KernelCommand command = local ? abi::make_local_command(src.local_addr, dst.local_addr, copy.size)
+                                             : abi::make_single_command(src, dst, copy.size);
+    validate_command(command);
+    return command;
 }
 
-bool SeatClientImpl::in_own_bank(uint16_t noc_xy_addr, uint64_t addr, uint32_t size) const {
-    return (endpoint_flags(noc_xy_addr) & own_bank_endpoint) != 0 && size <= seat_.bank_size &&
-           addr <= seat_.bank_size - size;
-}
-
-abi::KernelCommand SeatClientImpl::prepare(const abi::KernelCommand& command) const {
-    const bool src_in_own_bank = in_own_bank(command.src_noc_xy_addr, command.src_addr, command.size);
-    const bool local = abi::command_kind(command) == abi::CMD_SINGLE && command.size % abi::LOCAL_SIZE_ALIGN == 0 &&
-                       src_in_own_bank && in_own_bank(command.dst_noc_xy_addr, command.dst_addr, command.size);
-    const abi::KernelCommand sent =
-        local ? abi::make_local_command(command.src_addr, command.dst_addr, command.size) : command;
-    validate(sent, src_in_own_bank);
-    return sent;
-}
-
-std::optional<uint64_t> SeatClientImpl::issue(const abi::KernelCommand& command) { return post(prepare(command)); }
+std::optional<uint64_t> SeatClientImpl::issue(const Copy& copy) { return post(prepare(copy)); }
 
 std::optional<uint64_t> SeatClientImpl::post(const abi::KernelCommand& command) {
     if (in_flight() >= abi::CLIENT_QUEUE_CAPACITY) {
@@ -559,22 +490,21 @@ std::optional<uint64_t> SeatClientImpl::post(const abi::KernelCommand& command) 
     return ++issued_;
 }
 
-std::optional<uint64_t> SeatClientImpl::issue_batch(std::span<const abi::KernelCommand> commands) {
+std::optional<uint64_t> SeatClientImpl::issue_batch(std::span<const Copy> copies) {
     TT_FATAL(
-        !commands.empty() && commands.size() <= abi::BATCH_MAX_COMMANDS,
-        "drisc_service: a batch carries 1 to {} commands, got {}",
+        !copies.empty() && copies.size() <= abi::BATCH_MAX_COMMANDS,
+        "drisc_service: a batch carries 1 to {} copies, got {}",
         abi::BATCH_MAX_COMMANDS,
-        commands.size());
+        copies.size());
     if (in_flight() >= abi::CLIENT_QUEUE_CAPACITY) {
         return std::nullopt;
     }
     const uint32_t entry = issued_ % abi::CLIENT_QUEUE_CAPACITY;
-    // The entry is free, and nothing is posted unless every command passes.
-    std::ranges::transform(commands, batch_slots_ + entry * abi::BATCH_MAX_COMMANDS, [this](const auto& command) {
-        return prepare(command);
-    });
+    // The entry is free, and nothing is posted unless every copy passes.
+    std::ranges::transform(
+        copies, batch_slots_ + entry * abi::BATCH_MAX_COMMANDS, [this](const Copy& copy) { return prepare(copy); });
     const abi::NocEndpoint batch_slot{batch_device_addr_ + entry * abi::BATCH_SLOT_SIZE, pcie_noc_xy_addr_};
-    return post(abi::make_batch_command(batch_slot, static_cast<uint32_t>(commands.size())));
+    return post(abi::make_batch_command(batch_slot, static_cast<uint32_t>(copies.size())));
 }
 
 uint32_t SeatClientImpl::in_flight() const { return static_cast<uint32_t>(issued_) - done_count(); }
@@ -605,8 +535,6 @@ uint32_t SeatClientImpl::heartbeat() const {
 
 uint32_t SeatClientImpl::l1_heartbeat() const { return core_.read_l1_u32(abi::L1CommandBlockLayout::heartbeat_addr); }
 
-abi::NocEndpoint SeatClientImpl::host_endpoint(uint64_t device_addr) const { return {device_addr, pcie_noc_xy_addr_}; }
-
 std::string SeatClientImpl::describe_state() const {
     return fmt::format(
         "state {:#x} heartbeat {} free pull TRIDs {} slot {} request {:#x} ack {:#x} exit {:#x} done_count {}",
@@ -623,20 +551,16 @@ std::string SeatClientImpl::describe_state() const {
 SeatClient::SeatClient(std::unique_ptr<SeatClientImpl> impl) : impl_(std::move(impl)) {}
 SeatClient::~SeatClient() = default;
 bool SeatClient::has_window() const { return impl_->has_window(); }
-std::optional<uint64_t> SeatClient::issue(const abi::KernelCommand& command) { return impl_->issue(command); }
-std::optional<uint64_t> SeatClient::issue_batch(std::span<const abi::KernelCommand> commands) {
-    return impl_->issue_batch(commands);
-}
+std::optional<uint64_t> SeatClient::issue(const Copy& copy) { return impl_->issue(copy); }
+std::optional<uint64_t> SeatClient::issue_batch(std::span<const Copy> copies) { return impl_->issue_batch(copies); }
 uint32_t SeatClient::in_flight() const { return impl_->in_flight(); }
 uint32_t SeatClient::done_count() const { return impl_->done_count(); }
 uint64_t SeatClient::completed() const { return impl_->completed(); }
 bool SeatClient::done(uint64_t ticket) const { return impl_->done(ticket); }
 void SeatClient::drain(std::chrono::milliseconds timeout) const { impl_->drain(timeout); }
-uint32_t SeatClient::state() const { return impl_->state(); }
+bool SeatClient::running() const { return impl_->state() == abi::SERVICE_RUNNING; }
 uint32_t SeatClient::heartbeat() const { return impl_->heartbeat(); }
 std::string SeatClient::describe_state() const { return impl_->describe_state(); }
-abi::NocEndpoint SeatClient::host_endpoint(uint64_t device_addr) const { return impl_->host_endpoint(device_addr); }
-abi::NocEndpoint SeatClient::bank_endpoint(uint64_t offset) const { return impl_->bank_endpoint(offset); }
 uint32_t SeatClient::slot() const { return impl_->slot(); }
 uint32_t SeatClient::gen() const { return impl_->gen(); }
 bool SeatClient::launched() const { return impl_->launched(); }
@@ -647,11 +571,22 @@ Client::Client(
     std::vector<uint32_t> banks,
     const std::string& root,
     IssuePath issue_path) :
-    banks_(std::move(banks)) {
+    cluster_(&cluster),
+    chip_(chip),
+    banks_(std::move(banks)),
+    pcie_noc_xy_(static_cast<uint16_t>(pcie_noc_xy(cluster, chip))) {
     TT_FATAL(!banks_.empty(), "drisc_service: a client needs at least one bank");
     std::sort(banks_.begin(), banks_.end());
     banks_.erase(std::unique(banks_.begin(), banks_.end()), banks_.end());
     const metal_SocDescriptor soc = soc_descriptor(cluster, chip);
+    for (int bank = 0; bank < static_cast<int>(soc.get_num_dram_views()); bank++) {
+        std::array<uint16_t, NUM_NOCS> noc_xy{};
+        for (uint32_t noc = 0; noc < NUM_NOCS; noc++) {
+            const CoreCoord endpoint = soc.get_preferred_worker_core_for_dram_view(bank, noc);
+            noc_xy[noc] = static_cast<uint16_t>(abi::noc_xy(endpoint.x, endpoint.y));
+        }
+        bank_bases_.push_back(Endpoint(soc.get_address_offset(bank), noc_xy));
+    }
     const char* disable_precompiled = std::getenv("TT_METAL_DISABLE_PRECOMPILED_FW");
     if (disable_precompiled != nullptr && disable_precompiled[0] == '1') {
         static std::once_flag warned;
@@ -694,6 +629,25 @@ SeatClient& Client::seat(uint32_t bank, uint32_t noc) {
     TT_FATAL(it != banks_.end() && *it == bank, "drisc_service: bank {} is not one of this client's banks", bank);
     TT_FATAL(noc < 2, "drisc_service: NoC {} is not 0 or 1", noc);
     return *seats_[2 * (it - banks_.begin()) + noc];
+}
+
+Endpoint Client::dram(uint32_t bank, uint64_t offset) const {
+    TT_FATAL(
+        bank < bank_bases_.size(),
+        "drisc_service: bank {} is out of range; chip {} has {} DRAM banks",
+        bank,
+        chip_,
+        bank_bases_.size());
+    return bank_bases_[bank].at_offset(offset);
+}
+
+Endpoint Client::host(uint64_t device_addr) const { return Endpoint(device_addr, {pcie_noc_xy_, pcie_noc_xy_}); }
+
+Endpoint Client::l1(const tt::umd::CoreCoord& core, uint64_t addr) const {
+    TT_FATAL(core.core_type == tt::CoreType::TENSIX, "drisc_service: core {} is not a Tensix", core.str());
+    const uint16_t noc_xy =
+        noc_xy_addr(cluster_->get_soc_descriptor(chip_).translate_coord_to(core, tt::CoordSystem::TRANSLATED));
+    return Endpoint(addr, {noc_xy, noc_xy});
 }
 
 }  // namespace tt::tt_metal::internal::drisc_service
