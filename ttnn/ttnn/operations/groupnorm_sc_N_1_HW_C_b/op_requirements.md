@@ -6,12 +6,12 @@
 - **PyTorch Reference**: `eval.golden_tests.groupnorm_sc_N_1_HW_C_b.helpers.pytorch_groupnorm_sc_N_1_HW_C(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5)` — fp32 `torch.nn.functional.group_norm` on the `(N, C, HW)` permute, returned in the input dtype.
 - **Import Path**: `from ttnn.operations.groupnorm_sc_N_1_HW_C_b import groupnorm_sc_N_1_HW_C_b`
 - **Function Signature**:
-  `groupnorm_sc_N_1_HW_C_b(input_tensor: ttnn.Tensor, num_groups: int, *, gamma: ttnn.Tensor = None, beta: ttnn.Tensor = None, eps: float = 1e-5, in_place: bool = False) -> ttnn.Tensor`
+  `groupnorm_sc_N_1_HW_C_b(input_tensor: ttnn.Tensor, num_groups: int, *, gamma: ttnn.Tensor = None, beta: ttnn.Tensor = None, eps: float = 1e-5, in_place: bool = False, memory_config: ttnn.MemoryConfig = None) -> ttnn.Tensor`
   - The input is 4D `(N, 1, HW, C)`; γ/β are `(1, 1, 1, C)` in DRAM.
-  - There is no `memory_config`, `core_grid` or `compute_kernel_config` parameter; this is a prompt contract.
+  - `memory_config` (Refinement 11) only places the output. There is no `core_grid` or `compute_kernel_config` parameter; this is a prompt contract.
   - Output placement:
-    - DRAM-interleaved input gives a DRAM-interleaved TILE output.
-    - BLOCK_SHARDED input gives an output with the same layout and the same shard spec.
+    - Interleaved input (DRAM or L1) gives an interleaved TILE output. It is DRAM for `memory_config=None` or `ttnn.DRAM_MEMORY_CONFIG`, and L1 for `ttnn.L1_MEMORY_CONFIG`.
+    - BLOCK_SHARDED input gives an output with the same layout and the same shard spec. `memory_config` must be `None` or the input's own config. Anything else is a `ValueError`, also in place.
   - The output dtype equals the input dtype.
   - One `ttnn.generic_op` dispatch per call.
 
@@ -348,7 +348,7 @@ The output is fp32 for fp32 input. Statistics and intermediates stay Float32 wit
 - **Accuracy.** PCC ≥ 0.99991, relative RMS 0.0125–0.0130. The op's own error against a quantized-input reference is 0.0086–0.0093.
 - **Speed.** bf8b runs at 0.50–0.70× its bf16 twin's device time: it moves half the bytes, and its `K_max` is about 1.9× larger.
 
-### [ ] Refinement 11 — interleaved output memory_config (L1 or DRAM), L1-interleaved input
+### [x] Refinement 11 — interleaved output memory_config (L1 or DRAM), L1-interleaved input
 
 **Goal**:
 - Add an optional `memory_config: ttnn.MemoryConfig = None` keyword to `groupnorm_sc_N_1_HW_C_b`, and update the Definition's signature and its "no `memory_config` parameter" line to match.
@@ -397,6 +397,29 @@ The target caller is XTTS v1 conditioning, `models/experimental/xtts/tt/xtts_con
 - Sharded and in-place mismatches raise `ValueError` (unit test).
 - The `xtts_l1_*` LOOSE cases pass at `PERF_TOLERANCE` and are no slower than the same case with DRAM output. Device ns is recorded in `changelog.md`.
 - All R1–R7 cells stay green, the DRAM perf cases do not regress, and `verify_supported` is clean.
+
+**Outcome**: Done (2026-11-30).
+- **Support.** `SUPPORTED["out_mem"]` gains `L1_INTERLEAVED`, and the `{INTERLEAVED, in_buffer: L1}` exclusion is gone.
+  The interleaved kernels are unchanged: every accessor's buffer type is a compile-time arg, so DRAM and L1 builds hash
+  apart.
+- **Budget.** The plan takes an L1 output's per-bank bytes off the budget. An output that cannot fit raises the
+  allocator's buffer OOM (harness: infeasible). The descriptor re-checks the CBs against the allocated output. When
+  nothing fits, the chunk target halves.
+- **Golden.** 1 105 targeted cells were run: all 550 L1-input cells and 555 DRAM-in → L1-out cells (every shape × dtype ×
+  layout at γ+β bf16 RM, plus every affine variant of the four largest shapes). 1 061 pass and 44 skip as
+  infeasible: `28×6360×768` bf16 / Float32 L1 outputs need 2.49 MB per bank. The rest of the 3 905 DRAM-in →
+  L1-out cells were not run. Both `xtts_l1_*` cases pass at `PERF_TOLERANCE`.
+- **Device ns (BH, γ+β).**
+
+  | Case | L1 → L1 | L1 → DRAM | DRAM → DRAM | Native |
+  |---|---|---|---|---|
+  | `xtts_l1_505x1024` | 8 968 (median of 3) | 10 158 | 10 534 | 38 196 |
+  | `xtts_l1_1024x1024` | 10 760 | 13 298 | 14 720 | 48 654 |
+  | `1×4096×1024` | 30 649 | 46 279 | 55 711 | — |
+
+  L1 output is never slower than DRAM output. The ~10 µs cases sit on a ±10 % noise band.
+- **Next.** The XTTS shapes are tiny per core (S = 505: 5 tiles on 96 cores), so launch and combine overhead dominate.
+  That is perf-tournament territory, not this refinement's.
 
 ### [ ] Refinement 8 — Speed up the SDXL U-Net / refiner resnet norms (block-sharded RM, in place, 8×8)
 

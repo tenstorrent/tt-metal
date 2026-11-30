@@ -9,10 +9,12 @@ channel, k one sample per group) on a row-split, multi-core grid; per-core parti
 group lanes, gathered to a per-unit root, finalized to [rstd, mean], multicast back, expanded to
 per-channel a = rstd·γ and b' = mean·a − β, and applied as y = x·a − b'. Design: op_design.md.
 
-DRAM interleaved input -> DRAM interleaved TILE output. L1 BLOCK_SHARDED input -> an output with the
-input's layout and memory config (identical shard spec); the shards are consumed and produced in place
-by the kernels (zero-copy circular buffers). in_place=True (BLOCK_SHARDED only) writes the result over the
-input's own shard and returns the input tensor: no second buffer, the output CBs are the input shard's bytes.
+Interleaved input (DRAM or L1) -> interleaved TILE output, DRAM by default or in the buffer type `memory_config`
+asks for (ttnn.L1_MEMORY_CONFIG / ttnn.DRAM_MEMORY_CONFIG; Refinement 11). L1 BLOCK_SHARDED input -> an output with
+the input's layout and memory config (identical shard spec; `memory_config` must be None or the input's own); the
+shards are consumed and produced in place by the kernels (zero-copy circular buffers). in_place=True (BLOCK_SHARDED
+only) writes the result over the input's own shard and returns the input tensor: no second buffer, the output CBs
+are the input shard's bytes.
 """
 
 from __future__ import annotations
@@ -20,7 +22,6 @@ from __future__ import annotations
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
 
 # ---------------------------------------------------------------------------
 # Tuning overrides (module-level, mutated in place; never rebound)
@@ -104,7 +105,8 @@ INPUT_TAGGERS = {
 #    Refinement 4: Float32 input (DRAM interleaved), Float32 gamma / beta, TILE-layout gamma / beta;
 #    Refinement 5: HW % 32 != 0 (DRAM interleaved): the reader k-fills each image's last tile row's pad rows;
 #    Refinement 6: C % 32 != 0 (DRAM interleaved): the last column slice is partial, its pad lanes are masked;
-#    Refinement 7: bfloat8_b input (TILE, DRAM interleaved; output bfloat8_b) and bfloat8_b TILE gamma / beta)
+#    Refinement 7: bfloat8_b input (TILE, DRAM interleaved; output bfloat8_b) and bfloat8_b TILE gamma / beta;
+#    Refinement 11: L1-interleaved input, and an L1-interleaved output (memory_config) on interleaved input)
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
@@ -119,10 +121,13 @@ SUPPORTED = {
     # True only on a BLOCK_SHARDED input (an interleaved input has no L1 shard to write over: ValueError
     # in validate(), INVALID in feature_spec).
     "in_place": [False, True],
-    # Input buffer: DRAM interleaved, or L1 (sharded; L1 interleaved is an EXCLUSION until Refinement 11).
+    # Input buffer: DRAM interleaved, or L1 (sharded, or interleaved: Refinement 11). The reader's TensorAccessor is
+    # bank-agnostic; an L1 input is a live L1 buffer, so l1_cb_budget() already keeps the CBs below it.
     "in_buffer": ["DRAM", "L1"],
-    # Requested output memory config: "default" = no memory_config argument (Refinement 11 adds L1_INTERLEAVED).
-    "out_mem": ["default"],
+    # Requested output memory config (Refinement 11): "default" = None, the input's own config on a sharded input,
+    # or an explicit DRAM interleaved config on an interleaved one; "L1_INTERLEAVED" = an L1 interleaved TILE output
+    # (interleaved input only: a sharded input keeps its shard spec, ValueError otherwise).
+    "out_mem": ["default", "L1_INTERLEAVED"],
 }
 
 
@@ -148,8 +153,9 @@ EXCLUSIONS = [
     # Refinement 6 scope is DRAM interleaved too (feature_spec INPUTS holds no block-sharded C % 32 != 0 entry): the
     # sharded planner's tile-granular TILE shards and the RM shard path are not verified on a partial last tile column.
     {"memory_layout": ttnn.TensorMemoryLayout.BLOCK_SHARDED, "alignment": "c_non_aligned"},
-    # L1-interleaved input (Refinement 11 candidate).
-    {"memory_layout": ttnn.TensorMemoryLayout.INTERLEAVED, "in_buffer": "L1"},
+    # Refinement 11: an L1 interleaved input / output runs the DRAM interleaved kernels unchanged (TensorAccessor
+    # banks), so no exclusion. {out_mem: L1_INTERLEAVED, alignment: c_non_aligned} is scope-parked INVALID in
+    # feature_spec only: the op runs it (unit-tested), nothing refuses it.
 ]
 
 
@@ -186,11 +192,20 @@ def _affine_axes(gamma, beta):
     return affine, ref.dtype, ref.layout
 
 
-def _out_mem_axis(memory_config):
-    if memory_config is None:
+def _out_mem_axis(input_tensor, memory_config):
+    """The out_mem axis of a requested output memory config (Refinement 11).
+
+    None is the default placement. On a sharded input the only other admitted value is the input's own config, also
+    the default (validate() raised ValueError for any other one before this). On an interleaved input an explicit
+    DRAM interleaved config is the default placement and an L1 interleaved one is L1_INTERLEAVED; anything else (a
+    sharded output from an interleaved input) is out of scope, and its repr is in no SUPPORTED list."""
+    if memory_config is None or input_tensor.is_sharded():
         return "default"
-    if memory_config == ttnn.L1_MEMORY_CONFIG:
-        return "L1_INTERLEAVED"
+    if memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
+        if memory_config.buffer_type == ttnn.BufferType.L1:
+            return "L1_INTERLEAVED"
+        if memory_config.buffer_type == ttnn.BufferType.DRAM:
+            return "default"
     return repr(memory_config)
 
 
@@ -212,6 +227,14 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
     placement = _shard_placement(input_tensor)
     if in_place and placement is None:
         raise ValueError("groupnorm_sc_N_1_HW_C_b: in_place=True requires a BLOCK_SHARDED (L1) input")
+    # A sharded input keeps its layout and shard spec on the output (in place: the output is the input): no caller
+    # converts sharded to interleaved inside the norm, so a memory_config other than the input's own is structural.
+    if input_tensor.is_sharded() and memory_config is not None and memory_config != input_tensor.memory_config():
+        raise ValueError(
+            "groupnorm_sc_N_1_HW_C_b: memory_config must be None or the sharded input's own memory config "
+            f"(the output keeps the input's shard spec{'; in_place=True writes the input itself' if in_place else ''}), "
+            f"got {memory_config}"
+        )
 
     # (2) Axes.
     affine, affine_dtype, affine_layout = _affine_axes(gamma, beta)
@@ -230,7 +253,7 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
     axes["memory_layout"] = input_tensor.memory_config().memory_layout
     # So is the input buffer (an interleaved tensor may live in L1), and the requested output memory config.
     axes["in_buffer"] = "L1" if input_tensor.memory_config().buffer_type == ttnn.BufferType.L1 else "DRAM"
-    axes["out_mem"] = _out_mem_axis(memory_config)
+    axes["out_mem"] = _out_mem_axis(input_tensor, memory_config)
     if gamma is not None and beta is not None and (gamma.dtype != beta.dtype or gamma.layout != beta.layout):
         raise UnsupportedAxisValue(
             "groupnorm_sc_N_1_HW_C_b: gamma and beta must share dtype and layout "
@@ -255,6 +278,7 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
         has_beta=beta is not None,
         in_place=bool(in_place),
         fmt=formats_of(input_tensor, gamma, beta),
+        out_l1=axes["out_mem"] == "L1_INTERLEAVED",
     )
 
 
@@ -266,7 +290,8 @@ def validate(input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_pl
 def groupnorm_sc_N_1_HW_C_b(
     input_tensor, num_groups, *, gamma=None, beta=None, eps=1e-5, in_place=False, memory_config=None
 ):
-    # memory_config: only None (the default output placement) is supported until Refinement 11.
+    # memory_config (Refinement 11): interleaved input -> DRAM (None / DRAM) or L1 interleaved TILE output; a sharded
+    # input admits only None or its own config (validate()).
     plan = validate(
         input_tensor, num_groups, gamma=gamma, beta=beta, eps=eps, in_place=in_place, memory_config=memory_config
     )
@@ -278,12 +303,16 @@ def groupnorm_sc_N_1_HW_C_b(
         output_tensor = input_tensor
     else:
         sharded = input_tensor.is_sharded()
+        if sharded:
+            out_mem_config = input_tensor.memory_config()
+        else:
+            out_mem_config = ttnn.L1_MEMORY_CONFIG if plan.out_l1 else ttnn.DRAM_MEMORY_CONFIG
         output_tensor = ttnn.allocate_tensor_on_device(
             ttnn.Shape(list(input_tensor.shape)),
             input_tensor.dtype,
             input_tensor.layout if sharded else ttnn.TILE_LAYOUT,
             input_tensor.device(),
-            input_tensor.memory_config() if sharded else ttnn.DRAM_MEMORY_CONFIG,
+            out_mem_config,
         )
     program_descriptor = create_program_descriptor(plan, input_tensor, output_tensor, gamma=gamma, beta=beta, eps=eps)
     # The output is the last io tensor. In place, the input *is* the output: list it once, as the output.

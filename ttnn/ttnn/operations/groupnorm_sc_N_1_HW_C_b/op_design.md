@@ -32,9 +32,10 @@ The entry point `groupnorm_sc_N_1_HW_C_b(input_tensor, num_groups, *, gamma=None
 | `beta` | `ttnn.Tensor` or None | no | same as gamma | None | presence → CT `HAS_BETA`; address → RT |
 | `eps` | float | no | `> 0` | `1e-5` | RT (fp32 bits, root compute) |
 | `in_place` | bool | no | `True` only with a BLOCK_SHARDED input (`ValueError` on interleaved) | False | host (R2) |
+| `memory_config` | `ttnn.MemoryConfig` or None | no | Interleaved input: None / `DRAM_MEMORY_CONFIG` (DRAM output) or `L1_MEMORY_CONFIG` (L1 output). Sharded input: None or the input's own config; anything else is a `ValueError`, in place too. | None | output buffer type → the output `TensorAccessorArgs` CT args (R11) |
 | `inv_n` (derived) | float | — | `1/(HW·Cg)` | — | RT (fp32 bits, root compute) |
 
-The output dtype always equals the input dtype. There is no `memory_config`, `core_grid`, mask, `num_out_blocks` or `compute_kernel_config` parameter.
+The output dtype always equals the input dtype. `memory_config` places the output only (R11). There is no `core_grid`, mask, `num_out_blocks` or `compute_kernel_config` parameter.
 
 Each structural `ValueError` message contains the keyword below. The acceptance test matches it case-insensitively through the `expect_error` fixture.
 
@@ -46,6 +47,7 @@ Each structural `ValueError` message contains the keyword below. The acceptance 
 | gamma not `(1,1,1,C)` | `gamma` |
 | beta not `(1,1,1,C)` | `beta` |
 | `in_place=True` on a non-sharded input | `in_place` |
+| sharded input with a `memory_config` other than its own | `memory_config` |
 
 ## Tensors
 
@@ -56,7 +58,7 @@ Each structural `ValueError` message contains the keyword below. The acceptance 
 | Shape | `(N, 1, HW, C)`. Phase 0 requires `HW % 32 == 0` and `C % 32 == 0` (`tile_aligned`). R5 adds `HW % 32 ≠ 0` (`hw_non_aligned`) on DRAM interleaved. R6 adds `C % 32 ≠ 0` (`c_non_aligned`) on DRAM interleaved. |
 | Dtype | bfloat16 (Phase 0) |
 | Layout | TILE or ROW_MAJOR |
-| Memory | DRAM interleaved (Phase 0). L1 BLOCK_SHARDED with ROW_MAJOR orientation: even shards out of place (R1) and in place (R2); ragged shards (R3, **built**). |
+| Memory | DRAM interleaved (Phase 0), or L1 interleaved (R11: the same kernels; the `TensorAccessor` is bank-agnostic). L1 BLOCK_SHARDED with ROW_MAJOR orientation: even shards out of place (R1) and in place (R2); ragged shards (R3, **built**). |
 
 ### Output
 
@@ -65,7 +67,7 @@ Each structural `ValueError` message contains the keyword below. The acceptance 
 | Shape | same as input |
 | Dtype | same as input |
 | Layout | Interleaved input gives TILE, whatever the input layout. A sharded input keeps its own layout. |
-| Memory | Interleaved input gives DRAM interleaved. A sharded input gives L1 BLOCK_SHARDED with the input's shard spec. With `in_place`, the output occupies the input's buffer address. |
+| Memory | Interleaved input gives DRAM interleaved, or L1 interleaved with `memory_config=ttnn.L1_MEMORY_CONFIG` (R11). The plan takes its per-bank bytes off the CB budget, and the descriptor re-checks the CBs against the allocated output (`l1_ledger.md`). A sharded input gives L1 BLOCK_SHARDED with the input's shard spec. With `in_place`, the output occupies the input's buffer address. |
 
 ## Blocking Model
 

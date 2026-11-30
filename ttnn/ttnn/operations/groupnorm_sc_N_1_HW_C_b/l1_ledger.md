@@ -284,14 +284,43 @@ Worked examples (BH, `L1_budget` = 1 460 288 B, P = 110; recomputed at Refinemen
 `D_IN·T` (128 KB) and group B `4 KB·T` (128 KB). Those two terms are the residency lever for the streaming rows: one
 resident chunk is `2 KB·T` = 64 KB.
 
+### L1 interleaved input / output (Refinement 11)
+
+No CB is added, resized or removed: the L1 interleaved paths run the DRAM interleaved CB inventory unchanged. Neither
+tensor is static CB space. Both are caller-visible L1 buffers spread round-robin over the 110 L1 banks:
+`ceil(pages / 110) · in_tile` per bank, where `pages = N·Ht·Wt` TILE pages.
+
+- **L1 input.** The input is live when the plan runs, so `l1_cb_budget(device)` already caps the CBs below it.
+- **L1 output.** It is allocated after the plan. `plan_or_raise(out_l1=True)` takes its per-bank bytes
+  (`l1_interleaved_bank_bytes`, 64 B-aligned) off the budget, as `_plan_sharded` does for its output shard.
+- **Output larger than the free region.** If the output's per-bank bytes exceed the free region below the lowest live
+  buffer, the output can only land in a hole above it (the budget is unchanged) or nowhere. In the second case its own
+  allocation raises the buffer OOM, which the harness treats as the caller's geometry: `28×6360×768` bf16 / Float32
+  needs 2.49 MB per bank. So the plan does not subtract it then.
+- **Backstop.** `create_program_descriptor` re-reads `l1_cb_budget` once the output is allocated. If the static CBs
+  (`static_cb_bytes`) exceed it, it raises `NotImplementedError`. The CBs never overlap the L1 output.
+- **Chunk fallback.** The plan halves `chunk_tiles_target` (down to one tile row of `W` tiles) when no slice count fits
+  the budget at the target chunk. This happens only when an L1 output takes most of each bank: bfloat8_b
+  `28×6360×768` uses 1.32 MB of the 1.46 MB bank. Plans that fit at the target are byte-identical to before.
+
+XTTS v1 conditioning plans (BH, `[1,1,S,1024]` G = 32, bf16 TILE, γ+β bf16 RM, nothing else live in L1; raw budget
+1 460 288 B):
+
+| S | input / output per bank | `L1_budget` (L1 in → DRAM out / L1 in → L1 out) | Plan (both outputs) | Footprint | Margin (L1 out) |
+|---|-------------------------|---------------------------------------------------|---------------------|-----------|-----------------|
+| 505 | 10 240 B / 10 240 B (512 tiles = 1 MB each) | 1 450 048 / 1 439 808 B | gx = 32, W = 1, h = 3, T = 3, cpi = 3, 96 cores, `K = B = 2`, out share ×2 | 90 624 B | 1 349 184 B |
+| 4096 | 77 824 B / 77 824 B (4096 tiles = 8 MB each) | 1 382 464 / 1 304 640 B | gx = 4, W = 8, h = 3, T = 24, cpi = 27, 108 cores, `K = B = 2`, out share ×2 | 421 248 B | 883 392 B |
+
+An L1 output changes no block knob on either shape. The per-core block is fully resident either way (`dram_resident`).
+
 ## Data-movement budget
 
 `X` is the input bytes. `ρ = Σ_cores (B−K)·T / Σ_cores B·T` is the non-resident fraction (0 in `dram_resident`). `P_used = U·cpi`, or `P` when `U ≥ P`.
 
 | Tensor | DRAM crossings | Why that many | Cross-core traffic added |
 |--------|----------------|---------------|--------------------------|
-| input | `1 + ρ` (block-sharded: **0** — the shard is consumed in place) | The tail residency keeps `K = min(B, K_max)` chunks per core in L1 across the combine. Only the `B−K` head chunks are re-read in pass 2. With Float32 input (R4) `X` doubles and `K_max` about halves, so `ρ` grows: for `vae_dram_65536x512`, `ρ` goes from 0 to 0.5. TILE γ/β adds `2·W` 64 B row-0 reads per tensor per block, replacing the one RM slice read. R1's pilot adds `2·W·64 B` per core (TILE: rows 0–1 of faces 0/1 of the slice's first tile row; RM: one stick segment) — read in chunk 0's barrier. R5 (`HW % 32 ≠ 0`): RM reads only an image's `HW` sticks, so each image's last tile row is short by `32 − HW % 32`. TILE reads the whole padded tile row, whose pad bytes are part of the tensor's DRAM pages. R6 (`C % 32 ≠ 0`): a row's last column slice reads only `ceil(vc_last/32)` tiles per tile row (TILE), or the stick's `vc_last·in_elem` valid bytes (RM). Both are exactly the input's own pages. The partial slice's γ/β reads are `align_up(vc_last·aff_elem, 64)` B (RM). That read stays inside the γ/β tensor's aligned DRAM page. On TILE they are the faces-0/1 row-0 runs of `ceil(vc_last/32)` tiles. Input crossings stay `1 + ρ`. R7 (bfloat8_b): an input tile is 1 088 B (0.53× bf16), and the larger `K_max` lowers `ρ` (`vae_dram_262144x256`: 0.16 → 0). The pilot and bfloat8_b γ/β add one 64 B exponent-section read per tile, `3·W` 64 B reads instead of `2·W`. | block-sharded: the pilot comes over the NoC from the band's first core row, from the column holding each group's first channel (R3): TILE 16 B per group lane, RM one 16 B-aligned span of stick 0 per source column (`≤ 2P + 16` B; the unit root reads every lane, other cores their own). RM staged rows (R3): core-local NoC copies, `≤ 32k·2P` B per staged row in and its valid sticks back out — no DRAM, no other core. R5 k-fill (DRAM `hw_non_aligned`): core-local NoC writes into the pass-1 copy of an image's last tile row, once per block whose chunk holds it. RM writes `32 − HW%32` sticks of `P·in_elem` B; TILE writes `2·W·(32 − HW%32)` face rows of `16·in_elem` B. No DRAM, no other core. For bfloat8_b input each face row is 16 mantissa bytes; its shared-exponent byte is a reader store (R7). |
-| output | 1 (block-sharded: **0** — packed / untilized straight into the output shard; in place that shard is the input's, so no second L1 buffer either) | Written once, in pass 2 | 0 |
+| input | `1 + ρ` (block-sharded: **0** — the shard is consumed in place; L1 interleaved input, R11: **0** — the same `1 + ρ` reads come over the NoC from the L1 banks) | The tail residency keeps `K = min(B, K_max)` chunks per core in L1 across the combine. Only the `B−K` head chunks are re-read in pass 2. With Float32 input (R4) `X` doubles and `K_max` about halves, so `ρ` grows: for `vae_dram_65536x512`, `ρ` goes from 0 to 0.5. TILE γ/β adds `2·W` 64 B row-0 reads per tensor per block, replacing the one RM slice read. R1's pilot adds `2·W·64 B` per core (TILE: rows 0–1 of faces 0/1 of the slice's first tile row; RM: one stick segment) — read in chunk 0's barrier. R5 (`HW % 32 ≠ 0`): RM reads only an image's `HW` sticks, so each image's last tile row is short by `32 − HW % 32`. TILE reads the whole padded tile row, whose pad bytes are part of the tensor's DRAM pages. R6 (`C % 32 ≠ 0`): a row's last column slice reads only `ceil(vc_last/32)` tiles per tile row (TILE), or the stick's `vc_last·in_elem` valid bytes (RM). Both are exactly the input's own pages. The partial slice's γ/β reads are `align_up(vc_last·aff_elem, 64)` B (RM). That read stays inside the γ/β tensor's aligned DRAM page. On TILE they are the faces-0/1 row-0 runs of `ceil(vc_last/32)` tiles. Input crossings stay `1 + ρ`. R7 (bfloat8_b): an input tile is 1 088 B (0.53× bf16), and the larger `K_max` lowers `ρ` (`vae_dram_262144x256`: 0.16 → 0). The pilot and bfloat8_b γ/β add one 64 B exponent-section read per tile, `3·W` 64 B reads instead of `2·W`. | block-sharded: the pilot comes over the NoC from the band's first core row, from the column holding each group's first channel (R3): TILE 16 B per group lane, RM one 16 B-aligned span of stick 0 per source column (`≤ 2P + 16` B; the unit root reads every lane, other cores their own). RM staged rows (R3): core-local NoC copies, `≤ 32k·2P` B per staged row in and its valid sticks back out — no DRAM, no other core. R5 k-fill (DRAM `hw_non_aligned`): core-local NoC writes into the pass-1 copy of an image's last tile row, once per block whose chunk holds it. RM writes `32 − HW%32` sticks of `P·in_elem` B; TILE writes `2·W·(32 − HW%32)` face rows of `16·in_elem` B. No DRAM, no other core. For bfloat8_b input each face row is 16 mantissa bytes; its shared-exponent byte is a reader store (R7). |
+| output | 1 (block-sharded: **0** — packed / untilized straight into the output shard; in place that shard is the input's, so no second L1 buffer either; L1 interleaved output, R11: **0** — written once over the NoC into the L1 banks) | Written once, in pass 2 | L1 interleaved output (R11): `X` over the NoC to the L1 banks, in place of the DRAM write |
 | gamma | `P_used·W·64 B` total (each core reads its own slice once per block) | Reuse-shared across a unit's `cpi` cores, read per core (`affine_mcast` deferred) | 0 |
 | beta | same as gamma | same | 0 |
 | per-channel / per-group partials | 0 (never leave L1) | Collapsed on-core to 2 × 32 lanes before the combine | gather: `P_used × 256 B` (4 × 64 B rows) + `P_used` semaphore incs; block-sharded R3: one row pair per image segment of each core (`Σ NSEG_core × 256 B`), into the image's slot block of the unit root (whole-width units: a 2-D fan-in from `gx × band rows` cores) |

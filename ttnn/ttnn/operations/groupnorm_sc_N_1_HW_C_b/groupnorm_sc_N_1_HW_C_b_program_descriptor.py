@@ -39,6 +39,12 @@ statistics, partials and channel vectors stay Float32 (fp32 DEST); the group map
 bfloat8_b (Refinement 7, TILE, DRAM interleaved): the input ring, the output shares and the pass-2 re-reads carry
 bfloat8_b pages (1088 B: the packer forms each face row's shared exponent); bfloat8_b gamma / beta are decoded by the
 reader into bf16 affine maps. Statistics and channel vectors stay Float32.
+
+L1 interleaved input / output (Refinement 11): the interleaved kernels are unchanged - the input, gamma / beta and
+output TensorAccessors carry the buffer type (a compile-time arg, so DRAM and L1 builds hash apart). An L1 input is a
+live buffer when the plan measures the budget; an L1 output is allocated after the plan, so plan_or_raise(out_l1=True)
+takes its per-bank bytes off the budget first (as the sharded path does for its output shard), and
+create_program_descriptor re-checks the static CBs against the allocator's actual placement.
 """
 
 from __future__ import annotations
@@ -225,6 +231,17 @@ def l1_cb_budget(device):
     return budget
 
 
+def l1_interleaved_bank_bytes(device, pages, page_bytes):
+    """Per-bank bytes of an L1 interleaved buffer of `pages` pages (round-robin over the L1 banks), 64 B-aligned."""
+    banks = int(ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks)
+    return _align_up(_ceil_div(pages, banks) * page_bytes, 64)
+
+
+def static_cb_bytes(cbs):
+    """Per-core bytes of the program's statically allocated CBs (the buffer-backed shard CBs take no CB space)."""
+    return sum(int(cb.total_size) for cb in cbs if not cb.has_buffer())
+
+
 def _tuning():
     from .groupnorm_sc_N_1_HW_C_b import TUNING_OVERRIDES
 
@@ -377,6 +394,7 @@ class GroupNormPlan:
     footprint: int
     work: list = field(default_factory=list)
     out_writer_chunks: int = 1  # interleaved: chunk depth of the writer's output share (CB_OUTPUT_TILES)
+    out_l1: bool = False  # interleaved (Refinement 11): the output is L1 interleaved (its bytes are off l1_budget)
     sharded: bool = False
     in_place: bool = False  # sharded only: the output is the input shard
     map_period: int = 0  # channels per slice (lane v holds channel v mod map_period)
@@ -515,13 +533,15 @@ def _distribute(plan_fields, grid_x):
     return work
 
 
-def plan_or_raise(input_tensor, num_groups, *, has_gamma, has_beta, in_place=False, fmt=None):
+def plan_or_raise(input_tensor, num_groups, *, has_gamma, has_beta, in_place=False, fmt=None, out_l1=False):
     """Build the blocking plan; NotImplementedError when no feasible column-slice count exists. fmt: the page
-    formats (formats_of(input, gamma, beta)); None = the input's dtype with bf16 ROW_MAJOR gamma / beta."""
+    formats (formats_of(input, gamma, beta)); None = the input's dtype with bf16 ROW_MAJOR gamma / beta. out_l1
+    (interleaved input only): the output will be an L1 interleaved TILE tensor, allocated after this plan."""
     tuning = _tuning()
     if fmt is None:
         fmt = Formats(in_dtype=input_tensor.dtype)
     if input_tensor.is_sharded():
+        assert not out_l1, "a sharded input's output keeps the input's shard spec"
         return _plan_sharded(
             input_tensor, num_groups, has_gamma=has_gamma, has_beta=has_beta, in_place=in_place, tuning=tuning, fmt=fmt
         )
@@ -548,23 +568,41 @@ def plan_or_raise(input_tensor, num_groups, *, has_gamma, has_beta, in_place=Fal
         P = max(1, min(P, int(tuning["max_cores"])))
     chunk_target = CHUNK_TILES_TARGET if tuning.get("chunk_tiles_target") is None else int(tuning["chunk_tiles_target"])
     chunk_target = max(1, chunk_target)
+    # An L1 interleaved output (Refinement 11) is allocated after this plan, top-down below the live L1 buffers the
+    # budget is measured against: its per-bank bytes (N * Ht * Wt TILE pages of the input dtype) come off the CBs'.
+    # An output larger than that free region can only land in a hole above it (the budget is unchanged) or not at all
+    # (its own allocation raises the buffer OOM, the caller's geometry): plan against the whole region then.
+    # create_program_descriptor re-checks the CBs against the output's actual placement.
     l1_budget = l1_cb_budget(device)
+    if out_l1:
+        out_bank_bytes = l1_interleaved_bank_bytes(device, N * Ht * Wt, fmt.in_tile)
+        if out_bank_bytes <= l1_budget:
+            l1_budget -= out_bank_bytes
 
-    best = _choose_gx(
-        N=N,
-        Ht=Ht,
-        Wt=Wt,
-        S=S,
-        span_tiles=span_tiles,
-        gps=gps,
-        P=P,
-        chunk_target=chunk_target,
-        is_rm=is_rm,
-        has_gamma=has_gamma,
-        has_beta=has_beta,
-        fmt=fmt,
-        l1_budget=l1_budget,
-    )
+    def choose(target):
+        return _choose_gx(
+            N=N,
+            Ht=Ht,
+            Wt=Wt,
+            S=S,
+            span_tiles=span_tiles,
+            gps=gps,
+            P=P,
+            chunk_target=target,
+            is_rm=is_rm,
+            has_gamma=has_gamma,
+            has_beta=has_beta,
+            fmt=fmt,
+            l1_budget=l1_budget,
+        )
+
+    best = choose(chunk_target)
+    # The chunk is a block extent: the coarsest that fits. When no slice count fits L1 at the target chunk (an L1
+    # output can take most of each bank, Refinement 11), halve it - down to one tile row of W tiles per chunk. Plans
+    # that fit at the target are unchanged.
+    while best is None and chunk_target > 1:
+        chunk_target //= 2
+        best = choose(chunk_target)
     if best is None:
         raise NotImplementedError(
             f"groupnorm_sc_N_1_HW_C_b: no feasible column-slice count for C={C}, G={G} "
@@ -634,6 +672,7 @@ def plan_or_raise(input_tensor, num_groups, *, has_gamma, has_beta, in_place=Fal
         vc_last=vc_last,
         col_mask=vc_last < W * 32,
         out_writer_chunks=out_writer_chunks,
+        out_l1=out_l1,
         fmt=fmt,
     )
     plan.work = _distribute(fields, grid.x)
@@ -1079,6 +1118,16 @@ def create_program_descriptor(plan, input_tensor, output_tensor, *, gamma=None, 
                 [(CB_RM_STAGE_IN, in_dt, in_tile), (CB_RM_STAGE_OUT, in_dt, in_tile)],
             )
         )
+
+    if plan.out_l1:
+        # The plan took the L1 output's estimated per-bank bytes off its budget; now that the output is allocated,
+        # hold the static CBs to the real lowest live L1 buffer so they can never overlap it.
+        live_budget = l1_cb_budget(device)
+        if static_cb_bytes(cbs) > live_budget:
+            raise NotImplementedError(
+                f"groupnorm_sc_N_1_HW_C_b: the static CBs ({static_cb_bytes(cbs)} B) exceed the L1 left below the "
+                f"L1 interleaved output ({live_budget} B)"
+            )
 
     # ---------------- Kernel args ----------------
     in_page_bytes = input_tensor.buffer_page_size()

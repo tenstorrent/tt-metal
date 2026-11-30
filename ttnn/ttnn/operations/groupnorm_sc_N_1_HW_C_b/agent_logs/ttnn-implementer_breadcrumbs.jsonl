@@ -41,3 +41,5 @@
 {"event":"tool_use","tool":"Skill","skill":"numeric-formats-metal","args":"","ts":"2026-11-26T22:17:53+00:00"}
 {"event":"fix_applied","what":"R7 first cut: Formats bf8b (pilot/affine stage 192 B per tile, amap bf16), reader bf8b decode of pilot / gamma-beta row 0, k-fill with common exponent, SUPPORTED dtype/affine_dtype += bf8b","ts":"2026-11-26T22:24:45+00:00"}
 {"event":"test_run","refinement":7,"result":"pass","golden_bf8b":"1539/1539","prior_sample":"48/48","unit_dir":"445/445","bf8b_file_dev":"104/104","ts":"2026-11-26T22:45:44+00:00"}
+{"event":"tool_use","tool":"Skill","skill":"memory-layouts","args":"","ts":"2026-11-30T10:12:14+00:00"}
+{"event":"test_run","refinement":11,"result":"pass","details":"golden slice 1105 cells: 1061 pass, 44 infeasible-skip (L1 output > bank); unit out_mem 32/32, acceptance+out_mem 76/76 --dev, sharded 26/26; xtts L1->L1 8968/10760 ns vs L1->DRAM 10158/13298","ts":"2026-11-30T10:41:11+00:00"}

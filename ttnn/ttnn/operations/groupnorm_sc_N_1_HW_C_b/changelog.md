@@ -1143,3 +1143,53 @@ Ragged shards (newly supported; the base op refuses them) vs the same tensor thr
     - Large shapes: 64×4096, 16384×512 and Mochi.
   - `_op_bench_bf8b.py`: bfloat8_b vs bf16 device time on five DRAM shapes.
   - Probes: the R7 bring-up (first-cut six-case smoke, accuracy metrics, residency plans).
+
+## Refinement 11 — interleaved output memory_config (L1 or DRAM), L1-interleaved input
+- Date: 2026-11-30
+- What was done:
+  - **API.** `memory_config=None` is a real keyword now. On interleaved input (DRAM or L1), `None` / `DRAM_MEMORY_CONFIG` gives a DRAM interleaved TILE output and `L1_MEMORY_CONFIG` gives an L1 interleaved one.
+  - **Sharded input.** It admits only `None` or its own config. Anything else is a `ValueError` (keyword `memory_config`), raised before the support gate, so HEIGHT_SHARDED and `in_place=True` raise it too.
+  - **Registry.** `SUPPORTED["out_mem"]` gains `L1_INTERLEAVED`. The `{INTERLEAVED, in_buffer: L1}` exclusion is removed.
+  - **Not excluded.** `{out_mem: L1_INTERLEAVED, alignment: c_non_aligned}` stays out of EXCLUSIONS: it is a feature_spec scope-park, the op runs it, and it is unit-tested.
+  - **Kernels unchanged.** Input, γ/β and output reach memory through `TensorAccessor`, whose buffer type is a compile-time arg. L1 and DRAM builds therefore hash apart in `compute_program_descriptor_hash`, so a program-cache hit cannot reuse the other buffer type's program.
+  - **L1 budget.**
+    - An L1 input is live when the plan reads `l1_cb_budget`.
+    - An L1 output is allocated after the plan, so `plan_or_raise(out_l1=True)` takes its per-bank bytes off the budget (`l1_interleaved_bank_bytes`), the same rule `_plan_sharded` uses for its output shard.
+    - If the output cannot fit below the lowest live buffer, the budget is left whole. The allocator then places it in a hole above, or raises its own buffer OOM, which the harness skips as infeasible.
+    - `create_program_descriptor` re-checks the static CBs against the real budget once the output exists and raises `NotImplementedError` on overlap.
+  - **Chunk fallback.** When no column-slice count fits L1 at the target chunk, the plan halves `chunk_tiles_target`, down to one tile row per chunk. This is the "coarsest block that fits" rule. Every plan that fit before is byte-identical. It rescues bfloat8_b `28×6360×768` with an L1 output, which uses 1.32 MB of the 1.46 MB bank.
+  - **Reused / added.** Reused the interleaved reader / compute / writer, the CB inventory and the sharded path's subtract-the-output budget rule. Added the out_mem classification, the sharded-mismatch ValueError, `l1_interleaved_bank_bytes`, `static_cb_bytes` and the chunk fallback.
+- Accuracy achieved:
+  - `xtts_l1_505x1024` and `xtts_l1_1024x1024` (L1 in → L1 out, bf16, γ+β bf16 RM) pass at `PERF_TOLERANCE` (PCC ≥ 0.999, rel-RMS ≤ 0.01).
+  - Every other new cell passes at the dtype default tolerance.
+- Golden test progress:
+  - 1 105 targeted cells were run:
+    - all 550 L1-interleaved-input cells (L1 → DRAM and L1 → L1);
+    - 355 DRAM → L1 cells: every shape × dtype × layout at γ+β bf16 RM;
+    - all 200 remaining affine variants of the four largest L1-output shapes (`28×6360×768`, `4×6360×768`, `16384×1152`, `65536×128`).
+  - Result: 1 061 pass, 44 skip as infeasible (buffer OOM: the `28×6360×768` bf16 / Float32 L1 output needs 2.49 MB per bank), 0 fail. One bf8b cell failed before the chunk fallback and passes after it.
+  - The new set contains 4 455 supported cells: 3 905 DRAM → L1, 275 L1 → DRAM, 275 L1 → L1. No xfail cell remains.
+  - The rest of the 3 905 DRAM → L1 cells (other affine variants of smaller shapes) were not run here; the harness's full run covers them.
+- Perf (Blackhole, DEVICE KERNEL DURATION [ns], `_op_bench_xtts.py`, `[1,1,S,1024]` G = 32 bf16 TILE, γ+β bf16 RM; one fresh-cache run per variant, 3 repeats at S = 505):
+
+  | S | L1 → L1 | L1 → DRAM | DRAM → DRAM | native (`MEASURED_NS_BLACKHOLE`) |
+  |---|---|---|---|---|
+  | 505 | 8 968 (median of 9 665 / 8 873 / 8 968; first run 10 351) | 10 158 (runs 9 605 / 10 158 / 9 564 / 10 953) | 10 534 | 38 196 |
+  | 1024 | 10 760 | 13 298 | 14 720 | 48 654 |
+  | 4096 | 30 649 | 46 279 | 55 711 | — |
+
+  - The L1 output is never slower than the DRAM output.
+  - At S = 505 the per-core block is about 5 tiles on 96 cores, and the ~10 µs runs scatter about ±10 %.
+  - The L1 output leaves the XTTS plans unchanged: `K = B` resident, the same CBs (`l1_ledger.md`).
+  - The DRAM PERF FOCUS cases are untouched: a DRAM output plans byte-identically, and the kernels did not change.
+- Issues encountered:
+  - The first plan subtracted the L1 output unconditionally. That turned an output too large for L1 into a charged `NotImplementedError` instead of the allocator's (uncharged) buffer OOM. Fixed by subtracting only when the output fits below the lowest live buffer.
+  - The program-cache test first counted cache entries. Both programs were already cached by earlier tests on the module device, so it now compares the two descriptors' structural hashes instead.
+- Tests added:
+  - `tests/.../test_groupnorm_sc_N_1_HW_C_b_out_mem.py`, 32 cases, all passing; the acceptance file + this one pass 76/76 under `--dev`:
+    - L1 / DRAM input × default / L1 output on the five golden L1 shapes plus XTTS 505 DRAM, TILE + RM;
+    - Float32, bfloat8_b and c_non_aligned (TILE + RM) on an L1 output;
+    - explicit `DRAM_MEMORY_CONFIG`;
+    - `test_interleaved_out_mem_cache[dram->l1, l1->dram]`: two correct outputs, and the descriptors hash apart;
+    - the sharded / HEIGHT_SHARDED / in-place `memory_config` ValueErrors, and the sharded input's own config.
+  - `_op_bench_xtts.py`: the XTTS device-time bench (L1 → L1, L1 → DRAM, DRAM → DRAM).
