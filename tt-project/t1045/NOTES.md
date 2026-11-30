@@ -40,9 +40,16 @@ All times PST, 2026-11-30.
 - 04:59 run 3792: the measuring step (pid 2756817, nice 19, 4 threads) goes on with c1 and alley, a group in about
   3 min; then the look sheets (numbers.done), pairs, bgstab, judge.json, first page (post.done). The CPU rule update
   of 04:25 is acked; this run starts no CPU job beside it. Hand-off `waiting` on numbers.done.
+- 05:08 all 12 cells measured and sent as `result:` notes: 9 of 12 pass RULES.txt; 8+3 LCM, 6+3 Euler and 6+3 LCM
+  pass in c4, c1 and alley; 8+3 Euler misses in all three. The refine pass adds 5.5-6.8 s of render time.
+- 05:14 run 3795: the 04:55 update is acked (job 608 is the only device job, no further arms, line 1 says a refine
+  pass is not part of Chili's recipe, CPU steps at nice 19 with at most 4 threads). AI look on the 24 sheets done:
+  `looks.json` written (no arm softer; the drop is small on stills, never larger). Ranks entry removed (harness
+  commit 46293d55). Ledger entries #6736 (data folder) and #6737 (deliverable folder) exist.
 
 ## Next steps
 1. Done (04:57): job read, controls check within 15%, no served cross-check job.
+2a. Done (05:14): the AI look and looks.json.
 2. When numbers.done exists (stills/ and stills.json are there; pairs and bgstab may still run): the AI look on the sheets in stills/ (RULES.txt questions), write looks.json (fields:
    looks{cell: text}, look_note, timing_note, encode_note, line1_note, not_done[], alley_reason); when post.done
    exists run `harness/bin/fasth3-cpu python_env/bin/python t1045/post1045.py page`, check REFINE.txt line 1 against RULES.txt.

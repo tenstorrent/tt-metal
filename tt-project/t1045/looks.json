@@ -1,0 +1,30 @@
+{
+  "line1_note": "a refine pass is NOT part of Chili's recipe: Chili is Mystic in one pass of 8 model calls, no upscaler, no refine, so this is an extra that costs about 6 s a clip, not a step toward Chili's settings",
+  "looks": {
+    "c4-8p3-euler": "pairs 135-136 and 140-141: the same to the eye; the difference panels show the moving animals and the hose coils alike in control and arm (hose lines marginally thinner in the arm); arm not softer",
+    "c4-8p3-lcm": "pair 135-136: slightly smaller on the hose reel, fur the same; pair 140-141: the same; the refine changes content (the bunny's eyes are closed in the arm, half open in the control); arm not softer",
+    "c4-6p3-euler": "pair 135-136: slightly smaller (the control's hose coils show brighter difference lines); pair 140-141: the same, the animals' motion dominates; arm not softer, the coils a little better defined",
+    "c4-6p3-lcm": "pair 135-136: slightly smaller on the hose and the reel housing; pair 140-141: the same to slightly smaller; arm not softer",
+    "c1-8p3-euler": "pairs 101-102 and 118-119: the same; control and arm are nearly the same picture, and the difference is the owl's and the car's outlines; arm not softer",
+    "c1-8p3-lcm": "pair 101-102: slightly smaller (less speckle on the store front and the car body); pair 118-119: the same to slightly smaller; small lettering and the window signs change between control and arm; arm not softer",
+    "c1-6p3-euler": "pairs 101-102 and 118-119: the same; the owl's face and wing motion dominate the difference; arm not softer",
+    "c1-6p3-lcm": "pair 101-102: slightly smaller on the store front; pair 118-119: slightly smaller on the store front and the wing; arm not softer",
+    "alley-8p3-euler": "pair 89-90: the same to slightly smaller: every edge has a bright difference outline in control and arm alike (the camera moves), the flat walls slightly cleaner in the arm; pair 221-222: the same (fine vertical speckle on the door planks in both); content changes (the seated woman wears glasses in the control, none in the arm); arm not softer",
+    "alley-8p3-lcm": "pair 89-90: the same to slightly smaller (a little less speckle on the walls); pair 221-222: slightly smaller on the stone door frame; arm not softer",
+    "alley-6p3-euler": "pair 89-90: the same to slightly smaller; pair 221-222: the same; content changes (sunglasses in the control, none in the arm; the marks on the door differ); arm not softer",
+    "alley-6p3-lcm": "pair 89-90: the same; pair 221-222: slightly smaller on the stone door frame, the plant the same; arm not softer"
+  },
+  "look_note": "What the look found: in no sheet is the arm visibly softer, which agrees with the detail value (unchanged or up to 7% higher). The drop in frame-to-frame texture change is small on stills: 'slightly smaller' in about half the sheets, 'the same' in the rest, never larger. The difference panels are dominated by real motion (the animals in c4, the owl in c1, the moving camera in alley), so the stills do not show the 20-33% drop the numbers give for the passing arms: the tool's value for the sheet's pair drops in 22 of the 24 sheets (stills.json; up by 0.4% and 5% in c1 6+3 Euler), while the plain mean absolute difference of the crop barely moves. The refine pass also changes small content (eyes, glasses, lettering, marks on the door), because it re-noises the first-pass result to sigma 0.813. Whether the shimmer is less visible in motion needs a person to play the pairs on this page.",
+  "encode_note": "Like-for-like limit: every clip is 1344x768, 24 fps, 243 frames, but the Chili reference clips were exported with another encode (H.264 High, crf 17, deblock on) than this pipeline's clips (Constrained Baseline, crf 20, no deblock). The comparison against each cell's own control is not touched by this; the comparison against Chili is. Chili's clips were not re-encoded with our settings in this task.",
+  "timing_note": "The refine pass costs 5.5-6.8 s of render time a clip in these cells: 3 full-size dense forwards and the set-up of a second step schedule.",
+  "not_done": [
+    "No second device job: blx04 job 608 is this task's only one (coordinator update 04:55 PST). The cross-check against the served clip was within 15% (c4, 8 forwards, Euler: worst tenth 0.039 against 0.040), so the rerun with serving's switches was not needed.",
+    "No further arms (other re-noise strengths, 2 or 4 refine forwards, other samplers): ruled out by the 04:55 PST update, since a refine pass is not part of Chili's recipe.",
+    "alley has no Chili clip: its cells are judged against their own controls only.",
+    "No person watched the clips: the look is an AI's, on stills. The side-by-side pairs are on this page for a person.",
+    "No VBench: nothing here is proposed as a default.",
+    "An arm's render seconds are a sum of measured parts (the first request, the re-noise, the refine request's denoise section), not one timed request.",
+    "Chili's clips were not re-encoded with our export settings, and ours not with Chili's.",
+    "Nothing lands from this task: no switch, preset or default changes."
+  ]
+}
