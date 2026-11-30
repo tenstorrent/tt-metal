@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "read_padded_kv_cache_device_operation.hpp"
+#include "chip_table_mesh_workload.hpp"
 #include "kv_cache_linearization.hpp"
 #include "kv_cache_metadata.hpp"
 
 #include <cstdint>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -54,11 +54,25 @@ std::optional<std::vector<uint32_t>> whole_mesh_chip_table(
         });
 }
 
-// Checks every call runs, hit or miss: the program bakes in none of the metadata values, and the output may be a
-// different preallocated tensor each call.
-void validate_runtime(const Op::operation_attributes_t& args, const Op::tensor_args_t& tensor_args) {
+// The call's structure: everything the program key hashes and the output spec is computed from. Checked before that
+// arithmetic, i.e. at the top of compute_output_specs -- the launch computes the output before it validates -- and on
+// every program-cache miss.
+void validate_structure(const Op::operation_attributes_t& args, const Op::tensor_args_t& tensor_args) {
     const auto& cache = tensor_args.cache;
-    TT_FATAL(cache.storage_type() == StorageType::DEVICE, "cache must be on device");
+    const auto& shape = cache.padded_shape();
+    TT_FATAL(shape.rank() == 4 && shape[1] == 1, "cache must be [entries, 1, rows, width], got {}", shape);
+    TT_FATAL(cache.layout() == Layout::ROW_MAJOR, "read_padded_kv_cache supports ROW_MAJOR caches only");
+    TT_FATAL(
+        args.num_layers > 0 && shape[0] % args.num_layers == 0,
+        "cache entries ({}) must be a multiple of num_layers ({})",
+        shape[0],
+        args.num_layers);
+    TT_FATAL(
+        args.num_read_layers > 0 && args.first_layer + args.num_read_layers <= args.num_layers,
+        "layers [{}, {}) must be a non-empty range inside num_layers {}",
+        args.first_layer,
+        args.first_layer + args.num_read_layers,
+        args.num_layers);
     TT_FATAL(cache.device()->get_view().is_mesh_2d(), "read_padded_kv_cache requires a 2D mesh");
     TT_FATAL(
         !args.cluster_axis.has_value() || *args.cluster_axis < 2,
@@ -72,17 +86,30 @@ void validate_runtime(const Op::operation_attributes_t& args, const Op::tensor_a
             *args.tp_axis,
             *args.cluster_axis);
     }
-    // Layout drives the page math and is not hashed, so it is checked on hits too.
-    TT_FATAL(cache.layout() == Layout::ROW_MAJOR, "read_padded_kv_cache supports ROW_MAJOR caches only");
+    const uint32_t linear_factor = kv_cache_linear_factor(cache, args.cluster_axis, args.tp_axis);
+    TT_FATAL(
+        args.chunk_size_global > 0 && args.chunk_size_global % (linear_factor * TILE_HEIGHT) == 0,
+        "chunk_size_global ({}) must be positive and give every one of the {} chips a whole number of 32-row tiles",
+        args.chunk_size_global,
+        linear_factor);
+    TT_FATAL(
+        shape[-2] % chunk_rows_per_chip(args, tensor_args) == 0,
+        "cache rows ({}) must be a multiple of the per-chip chunk ({})",
+        shape[-2],
+        chunk_rows_per_chip(args, tensor_args));
+}
+
+// Checks every call runs, hit or miss: the program bakes in none of the metadata values, and the output may be a
+// different preallocated tensor each call. The launch has already refused host tensors.
+void validate_runtime(const Op::operation_attributes_t& args, const Op::tensor_args_t& tensor_args) {
+    const auto& cache = tensor_args.cache;
     const auto& accessor_memory_config = tensor_args.slot_idx.memory_config();
     validate_kv_cache_metadata_tensor(tensor_args.slot_idx, cache, accessor_memory_config, "slot_idx");
     validate_kv_cache_metadata_tensor(tensor_args.kv_actual_global, cache, accessor_memory_config, "kv_actual_global");
     if (tensor_args.output.has_value()) {
         // The output's address is patched into a program for the cache's mesh; one on another mesh (e.g. a same-shape
         // submesh in the same process) would be written through the wrong device's address.
-        TT_FATAL(
-            tensor_args.output->storage_type() == StorageType::DEVICE && tensor_args.output->device() == cache.device(),
-            "output must be allocated on the cache's device");
+        TT_FATAL(tensor_args.output->device() == cache.device(), "output must be allocated on the cache's device");
         const auto expected = Op::compute_output_specs(args, tensor_args);
         TT_FATAL(
             tensor_args.output->tensor_spec() == expected,
@@ -99,33 +126,8 @@ Op::program_factory_t Op::select_program_factory(const operation_attributes_t&, 
 }
 
 void Op::validate_on_program_cache_miss(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& cache = tensor_args.cache;
-    TT_FATAL(cache.storage_type() == StorageType::DEVICE, "cache must be on device");
-    const auto& shape = cache.padded_shape();
-    TT_FATAL(shape.rank() == 4 && shape[1] == 1, "cache must be [entries, 1, rows, width], got {}", shape);
-    TT_FATAL(
-        args.num_layers > 0 && shape[0] % args.num_layers == 0,
-        "cache entries ({}) must be a multiple of num_layers ({})",
-        shape[0],
-        args.num_layers);
-    TT_FATAL(
-        args.num_read_layers > 0 && args.first_layer + args.num_read_layers <= args.num_layers,
-        "layers [{}, {}) must be a non-empty range inside num_layers {}",
-        args.first_layer,
-        args.first_layer + args.num_read_layers,
-        args.num_layers);
+    validate_structure(args, tensor_args);
     validate_runtime(args, tensor_args);
-    const uint32_t linear_factor = kv_cache_linear_factor(cache, args.cluster_axis, args.tp_axis);
-    TT_FATAL(
-        args.chunk_size_global % (linear_factor * TILE_HEIGHT) == 0,
-        "chunk_size_global ({}) must give every one of the {} chips a whole number of 32-row tiles",
-        args.chunk_size_global,
-        linear_factor);
-    TT_FATAL(
-        shape[-2] % chunk_rows_per_chip(args, tensor_args) == 0,
-        "cache rows ({}) must be a multiple of the per-chip chunk ({})",
-        shape[-2],
-        chunk_rows_per_chip(args, tensor_args));
 }
 
 void Op::validate_on_program_cache_hit(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
@@ -133,6 +135,7 @@ void Op::validate_on_program_cache_hit(const operation_attributes_t& args, const
 }
 
 Op::spec_return_value_t Op::compute_output_specs(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    validate_structure(args, tensor_args);
     const auto& cache = tensor_args.cache;
     const uint32_t rows = args.num_read_layers * chunk_rows_per_chip(args, tensor_args);
     // FP8 rows come out as their bytes (UINT8, same width): FP8 has no D2D stream or host-mapper path, and
@@ -261,20 +264,8 @@ Op::MeshWorkloadFactory::cached_mesh_workload_t Op::MeshWorkloadFactory::create_
     if (!whole_mesh_chip_table(args, tensor_args).has_value()) {
         return descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output);
     }
-    // One program per range, built as the adapter builds its per-coordinate ones (same cache-hit path).
-    tt::tt_metal::distributed::MeshWorkload workload;
-    std::unordered_map<ttnn::MeshCoordinateRange, descriptor_adapter_t::shared_variables_t> shared_variables;
-    const tt::tt_metal::WorkloadDescriptor no_workload_descriptor;
-    auto& mesh_device = *ttnn::device_operation::mesh_device_operation_utils::get_mesh_device(args, tensor_args);
-    for (const auto& range : tensor_coords.ranges()) {
-        auto desc = ProgramFactory::create_descriptor(args, tensor_args, output, range.start_coord());
-        tt::tt_metal::Program program{mesh_device, desc};
-        auto collected = descriptor_adapter_t::collect_tensor_buffers(tensor_args, output, no_workload_descriptor);
-        auto bindings = tt::tt_metal::resolve_bindings(program, desc, collected.buffers, collected.num_input_buffers);
-        workload.add_program(range, std::move(program));
-        shared_variables[range] = descriptor_adapter_t::shared_variables_t{.resolved_bindings = std::move(bindings)};
-    }
-    return cached_mesh_workload_t{std::move(workload), std::move(shared_variables)};
+    return create_chip_table_mesh_workload<descriptor_adapter_t, ProgramFactory>(
+        args, tensor_coords, tensor_args, output);
 }
 
 void Op::MeshWorkloadFactory::override_runtime_arguments(
