@@ -141,6 +141,7 @@ CombineL1Plan plan_routed_experts_combine_l1(
     in.depth = combine.depth;
     in.landing = combine.landing;
     in.credit_batch = combine.credit_batch;
+    in.rows_per_token = res.dims().top_k;
     in.arena_bytes = out.arena_bytes;
     if (!combine.landing || landing_on_flat(*combine.landing)) {  // (the flat expert cores' free L1)
         for (auto& f : fp->free_l1(out.arena_bytes)) {

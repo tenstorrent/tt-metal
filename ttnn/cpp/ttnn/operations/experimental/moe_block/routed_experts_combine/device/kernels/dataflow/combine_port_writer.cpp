@@ -120,6 +120,9 @@ constexpr bool landing_on_flat_expert_cores = combine_options::landing_on_flat_e
 constexpr bool accumulators_on_ports = combine_options::accumulators_on_ports;
 constexpr uint32_t cb_out = get_named_compile_time_arg_val(combine_names::kOutputCb);
 constexpr uint32_t NT_ = get_named_compile_time_arg_val(combine_names::kRowTiles);
+// (early readout: the finished rows' token indices, as accumulator_writer.cpp)
+constexpr uint32_t rows_per_token_ = get_named_compile_time_arg_val(combine_names::kRowsPerToken);
+constexpr uint32_t cb_out_tok_ = get_named_compile_time_arg_val(combine_names::kOutputTokenCb);
 constexpr auto o_args =
     TensorAccessorArgs<get_named_compile_time_arg_val(combine_names::kPortWriterOutputAccessorFirstArg)>();
 
@@ -312,7 +315,13 @@ void kernel_main() {
     // the accumulator writer's step (as accumulator_writer): one finished token row to the output
     auto write_out = [&]() {
         if (accumulators_on_ports && wr_i < n_tok && cb_pages_available_at_front(cb_out, NT_)) {
-            noc_async_write(get_read_ptr(cb_out), ob.get_noc_addr(wr_i * A + acc_me), row_bytes);
+            uint32_t token = wr_i;
+            if constexpr (rows_per_token_ != 0) {  // (the reader pushed the index before the compute's readout page)
+                cb_wait_front(cb_out_tok_, 1);
+                token = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_out_tok_))[0];
+                cb_pop_front(cb_out_tok_, 1);
+            }
+            noc_async_write(get_read_ptr(cb_out), ob.get_noc_addr(token * A + acc_me), row_bytes);
             noc_async_writes_flushed();
             cb_pop_front(cb_out, NT_);
             ++wr_i;

@@ -59,6 +59,9 @@ With `combine_snap` 0 the sums are fp32 (FP32 L1 accumulation), order-dependent 
   fabric to their home chips and returns flow-control messages for the rows its own chip consumed.
 * **Accumulators**: A per chip; token t is summed on accumulator t % A. Each has a reader (collects the landed rows),
   a compute kernel (the weighted sum, `kernels/compute/accumulator_compute.cpp`) and a writer (the output rows).
+  A token's sum goes out as soon as it has all its rows (the model's top k, `rows_per_token`), in a gap between the
+  rows still arriving, rather than every token after the last row (M3 at chunk 5120: 46 tokens an accumulator, ~65 us
+  of readout after the last row, now a few tokens' worth); the writer gets the tokens' indices in that order.
 
 The planner (`combine_auto`) picks the arrangement that fits the L1 the experts leave free:
 

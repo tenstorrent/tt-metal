@@ -9,6 +9,8 @@
 //  - reads the device plan (DRAM) and the landed rows over NoC 0: the L1 hand-off ring the flat expert's y writers
 //    fill, the N - 1 per-source landing rings in its L1 (landing on the flat expert cores: in their L1), trailer-polled
 //  - pushes each row + its gate weight + a meta page to the compute (cb_row / cb_w / cb_meta), then an end marker
+//  - with rows_per_token: counts each token's rows; once a token has them all (or after the last row) a readout
+//    page goes to the compute and the token's index to the writer (cb_out_tok), in the order its row comes out
 //  - returns a credit (or shared_landing: a slot grant) per taken row to the home port facing its source (RET / MISC)
 //  - zeroes this core's state per call; accumulator 0 is the chip's zero gate (combine_zero_gate.hpp)
 
@@ -79,6 +81,16 @@ static_assert(
 // before the credit goes back (trailers zeroed each call). landing_reads_in_flight row reads go at once.
 constexpr bool landing_on_flat_expert_cores = combine_options::landing_on_flat_expert_cores;
 constexpr uint32_t landing_reads_in_flight = combine_options::landing_reads_in_flight;
+// Early readout (rows_per_token K != 0): a token's sum is final once K rows have landed (its top k), so it is read
+// out while the other tokens' rows still arrive - not all of them after the last row. A finished token waits until
+// the reader finds no row to take (rows first: their slots and credits keep the sources going), then the compute gets
+// its readout page (kMetaReadout | token) and the writer its index (cb_out_tok, just before), so the indices come in
+// the order the rows come out. Tokens with fewer rows (none: padding) go after the last row.
+constexpr uint32_t rows_per_token = get_named_compile_time_arg_val(combine_names::kRowsPerToken);
+constexpr uint32_t cb_out_tok = get_named_compile_time_arg_val(combine_names::kOutputTokenCb);
+constexpr uint32_t max_tokens = get_named_compile_time_arg_val(combine_names::kMaxTokensPerAccumulator);
+constexpr uint32_t kMetaReadout = 0x40000000u;
+static_assert(rows_per_token < 256, "early readout: a token's row count in a byte");
 
 namespace {
 namespace fmt = combine_formats;
@@ -316,6 +328,31 @@ void kernel_main() {
         regrant();  // (the slots the first grants left: to whoever has rows still to grant)
     }
     auto ring_slot = [&](uint32_t k, uint32_t tk) { return area + RINGS + (rbase[k] + (tk - t0[k]) % rdep[k]) * SLOT; };
+    // early readout: rows counted per token (rows_per_token); the tokens with them all, waiting for their readout
+    uint8_t token_rows[rows_per_token ? max_tokens : 1];
+    uint16_t finished[rows_per_token ? max_tokens : 1];
+    uint32_t n_finished = 0, n_read_out = 0;
+    const uint32_t n_tokens = moe_block_args::arg(wa + 2 * WL);
+    if constexpr (rows_per_token != 0) {
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            token_rows[t] = 0;
+        }
+    }
+    auto read_out = [&](uint32_t token) {  // the token's index to the writer, then the compute's readout page
+        cb_reserve_back(cb_out_tok, 1);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_out_tok))[0] = token;
+        cb_push_back(cb_out_tok, 1);
+        cb_reserve_back(cb_meta, 1);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = kMetaReadout | token;
+        cb_push_back(cb_meta, 1);
+    };
+    auto counted = [&](uint32_t token) {  // (after the token's row page went to the compute)
+        if constexpr (rows_per_token != 0) {
+            if (++token_rows[token] == rows_per_token) {
+                finished[n_finished++] = static_cast<uint16_t>(token);
+            }
+        }
+    };
     auto push_row = [&](uint32_t slot) {  // a row in this core's L1: its gate weight (element 0), the row, its token
         volatile tt_l1_ptr uint32_t* tr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + LASTPB);
         cb_reserve_back(cb_w, 1);
@@ -325,10 +362,12 @@ void kernel_main() {
         cb_reserve_back(cb_row, NT);
         cb_reserve_back(cb_meta, 1);
         noc_async_read(get_noc_addr(slot), get_write_ptr(cb_row), row_bytes);
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = local_token(tr);
+        const uint32_t token = local_token(tr);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = token;
         noc_async_read_barrier();
         cb_push_back(cb_row, NT);
         cb_push_back(cb_meta, 1);
+        counted(token);
     };
     uint32_t done = 0, li = 0;
     // L1 hand-off: local rows land in a ring of QL slots at LB (the y writers, y_row_major.hpp combine_handoff),
@@ -393,9 +432,17 @@ void kernel_main() {
     uint32_t inflight = 0;
     auto flush_rows = [&]() {
         noc_async_read_barrier();
+        uint32_t tokens[rows_per_token ? landing_reads_in_flight : 1];
         for (uint32_t i = 0; i < inflight; ++i) {  // (a row at a time: a push wraps the CB only at its exact end)
+            if constexpr (rows_per_token != 0) {
+                tokens[i] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0];
+            }
             cb_push_back(cb_row, NT);
             cb_push_back(cb_meta, 1);
+        }
+        // (readout pages only after the batch's row pages: those were written ahead in the meta CB)
+        for (uint32_t i = 0; i < inflight; ++i) {
+            counted(tokens[i]);
         }
         inflight = 0;
     };
@@ -475,8 +522,15 @@ void kernel_main() {
         ++done;
         return true;
     };
+    uint32_t done_seen = 0xFFFFFFFF;
     while (done < n_rows) {
         invalidate_l1_cache();
+        if constexpr (rows_per_token != 0) {  // (a finished token out when the last pass took no row)
+            if (done == done_seen && n_read_out < n_finished) {
+                read_out(finished[n_read_out++]);
+            }
+            done_seen = done;
+        }
         while (li < n_local) {
             if (!take_local()) {
                 break;
@@ -573,6 +627,16 @@ void kernel_main() {
                 if (want[k]) {
                     take_ring(k);
                 }
+            }
+        }
+    }
+    if constexpr (rows_per_token != 0) {  // (the finished tokens left, then those short of their rows - padding)
+        while (n_read_out < n_finished) {
+            read_out(finished[n_read_out++]);
+        }
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            if (token_rows[t] < rows_per_token) {
+                read_out(t);
             }
         }
     }

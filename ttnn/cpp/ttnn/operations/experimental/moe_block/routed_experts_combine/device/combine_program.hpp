@@ -53,6 +53,10 @@ namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 
 // Circular buffer indices on the combine's cores (disjoint from the flat expert's cores; all bound to the arena).
 inline constexpr uint8_t kCbInj = 0, kCbRow = 1, kCbMeta = 2, kCbTab = 3, kCbAcc = 4, kCbOut = 5, kCbW = 6;
+// the accumulators' finished tokens (their indices, for the writer) and the compute's packer-to-unpacker hand-off of a
+// token's last sums (rows_per_token)
+inline constexpr uint8_t kCbOutTok = 9, kCbSync = 10;
+inline constexpr uint32_t kOutTokPages = 16;  // (32 B pages; acc_cb_bytes counts them)
 
 // What the combine is planned from (k3 TtK3TokenSplitMoE.__init__: combine_auto on the flat plan's free cores).
 struct CombinePlanInputs {
@@ -65,6 +69,9 @@ struct CombinePlanInputs {
     uint32_t depth = 8;
     std::optional<CombineLanding> landing;  // nullopt: rings
     std::optional<uint32_t> credit_batch;   // nullopt: the planner's (credit_policy)
+    // rows a token's sum takes (the top k): an accumulator reads a token out as soon as it has them all, while the
+    // rest still arrive (0: every token after the last row)
+    uint32_t rows_per_token = 0;
     // CombineLanding::FlatCores: the arena the flat expert leaves free on its cores (FlatRoutedExpertPlan::free_l1):
     // cores with the same free spans ([begin, end) offsets)
     struct FlatFree {
@@ -82,6 +89,7 @@ struct CombinePlan {
     FirstHops hops;             // the fabric's first hop between every pair of chips: the port a row / credit leaves by
     uint32_t fabric_links = 0;  // fabric links between neighbor chips (L)
     uint32_t snap_step_bits = 0;  // fp32 bits of the combine's snap step q (0: off)
+    uint32_t rows_per_token = 0;  // CombinePlanInputs::rows_per_token
     uint32_t home_tokens = 0;     // home tokens a chip (S)
     uint32_t row_elements = 0;    // row width, bf16 elements (W)
     RowSlot row_slot;
@@ -121,6 +129,8 @@ struct CombinePlan {
     // (CB_OUT), weights (CB_W)
     uint32_t row_cb_offset = 0, meta_cb_offset = 0, accumulator_fp32_offset = 0, output_cb_offset = 0,
              weight_cb_offset = 0;
+    // the finished tokens' indices (CB_OUTTOK) and the compute's readout hand-off (CB_SYNC): rows_per_token only
+    uint32_t output_token_cb_offset = 0, readout_sync_cb_offset = 0;
     uint32_t local_ring_offset = 0;  // the accumulators' local ring
 
     PortCores port_core;  // (chip, dir, link) -> logical core

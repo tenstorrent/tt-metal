@@ -26,6 +26,10 @@ constexpr uint32_t cb_out = get_named_compile_time_arg_val(combine_names::kOutpu
 constexpr uint32_t row_bytes = get_named_compile_time_arg_val(combine_names::kRowBytes);
 constexpr uint32_t NT = get_named_compile_time_arg_val(combine_names::kRowTiles);
 constexpr uint32_t A = get_named_compile_time_arg_val(combine_names::kAccumulatorCount);
+// early readout (rows_per_token != 0): the rows come out in the order the reader finished their tokens - their local
+// indices in cb_out_tok, one a row; else in token order
+constexpr uint32_t rows_per_token = get_named_compile_time_arg_val(combine_names::kRowsPerToken);
+constexpr uint32_t cb_out_tok = get_named_compile_time_arg_val(combine_names::kOutputTokenCb);
 constexpr auto o_args =
     TensorAccessorArgs<get_named_compile_time_arg_val(combine_names::kAccumulatorWriterOutputAccessorFirstArg)>();
 
@@ -38,8 +42,14 @@ void kernel_main() {
     const uint32_t o_addr = moe_block_args::arg(0), n_tok = moe_block_args::arg(1), me = moe_block_args::arg(2);
     const auto o = TensorAccessor(o_args, o_addr, row_bytes);
     for (uint32_t i = 0; i < n_tok; ++i) {
+        uint32_t token = i;
+        if constexpr (rows_per_token != 0) {
+            cb_wait_front(cb_out_tok, 1);
+            token = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_out_tok))[0];
+            cb_pop_front(cb_out_tok, 1);
+        }
         cb_wait_front(cb_out, NT);
-        noc_async_write(get_read_ptr(cb_out), o.get_noc_addr(i * A + me), row_bytes);
+        noc_async_write(get_read_ptr(cb_out), o.get_noc_addr(token * A + me), row_bytes);
         noc_async_writes_flushed();
         cb_pop_front(cb_out, NT);
     }

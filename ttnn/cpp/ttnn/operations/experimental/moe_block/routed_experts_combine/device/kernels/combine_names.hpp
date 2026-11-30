@@ -21,6 +21,11 @@
 //                                          |   weights
 //   accumulator_table_cb                   | CB of the accumulator's plan scratch (CB_TAB)
 //   accumulator_cb / output_cb             | CBs of the sums (int32 with the snap, else fp32) and of the bf16 rows
+//   output_token_cb                        | CB of the finished tokens' indices, in the order their rows come out
+//   readout_sync_cb                        | CB the accumulator compute's packer hands a token's last sums to its
+//                                          |   unpacker by (no data)
+//   rows_per_token                         | rows a token's sum takes (the top k): the accumulator reads a token out
+//                                          |   once it has them all (0: every token after the last row)
 //   row_bytes / row_tiles                  | bytes of a bf16 row / its tiles (flat 2 KB)
 //   landing_slot_bytes                     | bytes of a landing slot (a row + its 32 B trailer, 64 B aligned)
 //   injection_slot_bytes                   | the same in the injection ring
@@ -68,6 +73,8 @@ inline constexpr const char* kWeightCb = "weight_cb";
 inline constexpr const char* kAccumulatorTableCb = "accumulator_table_cb";
 inline constexpr const char* kAccumulatorCb = "accumulator_cb";
 inline constexpr const char* kOutputCb = "output_cb";
+inline constexpr const char* kOutputTokenCb = "output_token_cb";
+inline constexpr const char* kReadoutSyncCb = "readout_sync_cb";
 
 // ---- shapes ----
 inline constexpr const char* kRowBytes = "row_bytes";
@@ -105,6 +112,7 @@ inline constexpr const char* kLocalRingOffset = "local_ring_offset";
 inline constexpr const char* kLocalRingLandedWord = "local_ring_landed_word";
 inline constexpr const char* kLocalRingHandoffBaseWord = "local_ring_handoff_base_word";
 inline constexpr const char* kSnapStepBits = "snap_step_bits";
+inline constexpr const char* kRowsPerToken = "rows_per_token";
 inline constexpr const char* kPortRoleFirstRuntimeArg = "port_role_first_runtime_arg";
 
 // ---- TensorAccessorArgs chains: the absolute compile-time arg index of the first arg ----

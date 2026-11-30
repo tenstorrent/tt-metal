@@ -30,7 +30,13 @@
 //   ------------+--------------------------------------------------------------------------------------------
 //   first       | 0x80000000 | this accumulator's tokens, or 0: no accumulator on this core on this chip (return)
 //   one per row | the row's local token index (token / A: tokens are dealt to the accumulators round-robin)
+//   readout     | 0x40000000 | token: the token has all its rows (rows_per_token), its sum goes out now
 //   last        | 0xFFFFFFFF: no more rows (the compute does not know the row count)
+//
+// Early readout (rows_per_token != 0): the reader sends a token's readout page once the token has all its rows (its
+// top k), and every remaining token's after the last row, so most sums go out while other tokens' rows still arrive.
+// The token's last sums are the packer's: it hands them to the unpacker through readout_sync_cb (no data) before the
+// unpacker reads them. Without it every token goes out after the last row.
 
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
@@ -102,6 +108,68 @@ ALWI void sign_magnitude_count_to_float_tile(uint32_t dst_index) {
 constexpr uint32_t kDestTiles = compute_kernel_lib::DEST_AUTO_LIMIT;
 constexpr uint32_t kMetaActive = 0x80000000u;
 constexpr uint32_t kMetaEnd = 0xFFFFFFFFu;
+constexpr uint32_t kMetaReadout = 0x40000000u;
+
+// One token's sum out to cb_out as bf16 (a token without rows: zeros), the unpacker / packer set up for it
+// (read_out_init). The snap: the int32 counts back to fp32, count x q.
+template <uint32_t cb_acc, uint32_t cb_out, uint32_t tiles_per_row, bool snap, uint32_t snap_step_bits>
+ALWI void read_out_token(uint32_t token, bool has_rows) {
+    cb_reserve_back(cb_out, tiles_per_row);
+    if (!has_rows) {  // (a padding token: zeros, not the CB's stale L1)
+        fill_tile_init();
+        for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
+            const uint32_t count = tiles_per_row - first < kDestTiles ? tiles_per_row - first : kDestTiles;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < count; ++j) {
+                fill_tile(j, 0.0f);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < count; ++j) {
+                pack_tile(j, cb_out);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, tiles_per_row);
+        copy_init(cb_acc);
+        if constexpr (snap) {
+            snap_sfpu_init();
+        }
+        return;
+    }
+    for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
+        const uint32_t count = tiles_per_row - first < kDestTiles ? tiles_per_row - first : kDestTiles;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < count; ++j) {
+            copy_tile(cb_acc, token * tiles_per_row + first + j, j);
+        }
+        if constexpr (snap) {  // the int32 counts back to fp32: count x q
+            for (uint32_t j = 0; j < count; ++j) {
+                sign_magnitude_count_to_float_tile<snap_step_bits>(j);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < count; ++j) {
+            pack_tile(j, cb_out);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(cb_out, tiles_per_row);
+}
+
+// The unpacker (the sums straight to DEST) and the packer (bf16 rows, no L1 accumulation) set up for read_out_token
+template <uint32_t cb_acc, uint32_t cb_out, bool snap>
+ALWI void read_out_init() {
+    pack_reconfig_l1_acc(0);
+    reconfig_data_format_srca(cb_acc);
+    pack_reconfig_data_format(cb_out);
+    // (the copy is an unpack straight to DEST - no math datacopy - so the SFPU init alongside it holds for the loop)
+    copy_init(cb_acc);
+    if constexpr (snap) {
+        snap_sfpu_init();
+    }
+}
 
 void kernel_main() {
     // (all compile-time args are named: combine_names.hpp)
@@ -117,6 +185,9 @@ void kernel_main() {
     constexpr bool snap = snap_step_bits != 0;
     // (1 / q, a power of two too: its exponent field is 254 less q's)
     constexpr uint32_t inverse_snap_step_bits = snap ? 0x7F000000u - snap_step_bits : 0u;
+    // early readout (rows_per_token != 0): readout pages; the packer's hand-off of a token's last sums
+    constexpr bool early_readout = get_named_compile_time_arg_val(combine_names::kRowsPerToken) != 0;
+    constexpr uint32_t cb_sync = get_named_compile_time_arg_val(combine_names::kReadoutSyncCb);
     compute_kernel_hw_startup(cb_row, cb_w, cb_acc);
     // (no runtime args: whether this core accumulates differs by chip, and one program for the mesh needs them alike)
     cb_wait_front(cb_meta, 1);
@@ -138,6 +209,24 @@ void kernel_main() {
         cb_pop_front(cb_meta, 1);
         if (token == kMetaEnd) {
             break;
+        }
+        if constexpr (early_readout) {
+            if (token & kMetaReadout) {
+                const uint32_t t = token & ~kMetaReadout;
+                // (the token's last sums are packed: the packer's hand-off, after its packs, before the unpacker
+                // reads them)
+                cb_reserve_back(cb_sync, 1);
+                cb_push_back(cb_sync, 1);
+                cb_wait_front(cb_sync, 1);
+                cb_pop_front(cb_sync, 1);
+                read_out_init<cb_acc, cb_out, snap>();
+                read_out_token<cb_acc, cb_out, tiles_per_row, snap, snap_step_bits>(t, has_rows[t] != 0);
+                // (back to the rows: srcA the row, srcB the weight, the sums' format at the packer)
+                reconfig_data_format(cb_row, cb_w);
+                pack_reconfig_data_format(cb_acc);
+                mul_bcast_scalar_init(cb_row, cb_w);
+                continue;
+            }
         }
         cb_wait_front(cb_row, tiles_per_row);
         cb_wait_front(cb_w, 1);
@@ -168,58 +257,14 @@ void kernel_main() {
         cb_pop_front(cb_row, tiles_per_row);
         cb_pop_front(cb_w, 1);
     }
+    if constexpr (early_readout) {
+        return;  // (every token went out on its readout page)
+    }
     pack_reconfig_l1_acc(0);
     cb_push_back(cb_acc, n_tokens * tiles_per_row);
     cb_wait_front(cb_acc, n_tokens * tiles_per_row);
-    reconfig_data_format_srca(cb_acc);
-    pack_reconfig_data_format(cb_out);
-    // (the copy is an unpack straight to DEST - no math datacopy - so the SFPU init alongside it holds for the loop)
-    copy_init(cb_acc);
-    if constexpr (snap) {
-        snap_sfpu_init();
-    }
+    read_out_init<cb_acc, cb_out, snap>();
     for (uint32_t token = 0; token < n_tokens; ++token) {
-        cb_reserve_back(cb_out, tiles_per_row);
-        if (!has_rows[token]) {  // (a padding token: zeros, not the CB's stale L1)
-            fill_tile_init();
-            for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
-                const uint32_t count = tiles_per_row - first < kDestTiles ? tiles_per_row - first : kDestTiles;
-                tile_regs_acquire();
-                for (uint32_t j = 0; j < count; ++j) {
-                    fill_tile(j, 0.0f);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t j = 0; j < count; ++j) {
-                    pack_tile(j, cb_out);
-                }
-                tile_regs_release();
-            }
-            cb_push_back(cb_out, tiles_per_row);
-            copy_init(cb_acc);
-            if constexpr (snap) {
-                snap_sfpu_init();
-            }
-            continue;
-        }
-        for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
-            const uint32_t count = tiles_per_row - first < kDestTiles ? tiles_per_row - first : kDestTiles;
-            tile_regs_acquire();
-            for (uint32_t j = 0; j < count; ++j) {
-                copy_tile(cb_acc, token * tiles_per_row + first + j, j);
-            }
-            if constexpr (snap) {  // the int32 counts back to fp32: count x q
-                for (uint32_t j = 0; j < count; ++j) {
-                    sign_magnitude_count_to_float_tile<snap_step_bits>(j);
-                }
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < count; ++j) {
-                pack_tile(j, cb_out);
-            }
-            tile_regs_release();
-        }
-        cb_push_back(cb_out, tiles_per_row);
+        read_out_token<cb_acc, cb_out, tiles_per_row, snap, snap_step_bits>(token, has_rows[token] != 0);
     }
 }
