@@ -702,7 +702,7 @@ std::vector<tt_xy_pair> RingReduceScatterTensorSlicer::compute_worker_slice_offs
         worker_slice_offsets.emplace_back(offset_x, offset_y);
 
         TT_FATAL(
-            offset_y < tensor_slice_shape.y,
+            (worker_slice_shape.x == 0 && worker_slice_shape.y == 0) || offset_y < tensor_slice_shape.y,
             "offset_y ({}) should be less than tensor_slice_shape.y ({}) but isn't",
             offset_y,
             tensor_slice_shape.y);
