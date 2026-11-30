@@ -4,6 +4,7 @@
 
 import contextlib
 import json
+import os
 import threading
 import traceback
 from typing import Callable, Union
@@ -638,41 +639,44 @@ def _distributed_rank_and_size():
     return 0, 1
 
 
-def flush_comparison_records_to_db(report_dir):
-    """Write accumulated comparison-mode records into report_dir/db.sqlite.
+def flush_comparison_records_to_db(report_dir, *, rank=None, world_size=None):
+    """Write accumulated comparison-mode records into report_dir/db.sqlite, or on a multi-rank run into this rank's own
+    ``comparison_records_<r>_of_<N>.json`` for rank 0 to merge.
 
     Used when enable_comparison_mode is on without a full graph report import
     (enable_graph_report=false). PCC still runs during the model; this persists
     local/global_tensor_comparison_records for the visualizer.
 
     On a multi-rank run every rank would write comparison_records.json and open the same db.sqlite at once, so each
-    rank writes only its own ``comparison_records_<r>_of_<N>.json`` instead, and rank 0 merges them into db.sqlite with
-    ``graph_report.import_rank_comparison_records``.
+    rank writes only its own file and no database: a caller must then have rank 0 merge the files into db.sqlite with
+    ``graph_report.import_rank_comparison_records`` once every rank has written, as the pytest graph report fixture
+    does. ``rank`` and ``world_size`` default to this process's place in the distributed context.
     """
-    global _comparison_records_data
-
     if not has_comparison_records():
         return
 
-    import sqlite3
-
     from ttnn.graph_report import (
         COMPARISON_RECORDS_FALLBACK_NAME,
-        create_database_schema,
-        import_tensor_comparison_records,
         rank_comparison_records_name,
-        save_database_schema_version,
+        write_comparison_records,
     )
 
     report_dir = pathlib.Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
 
-    rank, world_size = _distributed_rank_and_size()
+    if rank is None or world_size is None:
+        rank, world_size = _distributed_rank_and_size()
     if world_size > 1:
+        path = report_dir / rank_comparison_records_name(rank, world_size)
+        # Moved into place once complete, so a rank killed or out of space mid-write leaves no truncated file for
+        # rank 0 to merge.
+        partial_path = path.with_name(f".{path.name}.partial.{os.getpid()}")
         try:
-            with open(report_dir / rank_comparison_records_name(rank, world_size), "w") as f:
+            with open(partial_path, "w") as f:
                 json.dump(_comparison_records_data, f)
+            os.replace(partial_path, path)
         finally:
+            partial_path.unlink(missing_ok=True)
             reset_comparison_records_data()
         return
 
@@ -680,15 +684,9 @@ def flush_comparison_records_to_db(report_dir):
     with open(sidecar_path, "w") as f:
         json.dump(_comparison_records_data, f)
 
-    conn = sqlite3.connect(report_dir / "db.sqlite")
-    cursor = conn.cursor()
     try:
-        create_database_schema(cursor)
-        save_database_schema_version(cursor)
-        import_tensor_comparison_records(cursor, _comparison_records_data, rank=rank)
-        conn.commit()
+        write_comparison_records(report_dir / "db.sqlite", [(rank, _comparison_records_data)])
     finally:
-        conn.close()
         reset_comparison_records_data()
 
 

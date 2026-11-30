@@ -1460,6 +1460,8 @@ class TestImportReportFreshDatabase:
         later import into the same directory replaces db.sqlite and reads the records back from the JSON, once."""
         report_dir = tmp_path / "report"
         report_dir.mkdir()
+        # A single process, also when the test itself runs in a distributed job.
+        monkeypatch.setattr(ttnn.graph, "_distributed_rank_and_size", lambda: (0, 1))
         monkeypatch.setattr(ttnn.graph, "_comparison_records_data", json.loads(json.dumps(_COMPARISON_RECORDS)))
         ttnn.graph.flush_comparison_records_to_db(report_dir)
         assert _query_db(report_dir / "db.sqlite", "SELECT COUNT(*) FROM local_tensor_comparison_records") == [(1,)]
@@ -1609,6 +1611,7 @@ class TestComparisonOnlyMultiRank:
 
     @staticmethod
     def _records(tensor_id):
+        """One local and one global comparison record of ``tensor_id``, and its golden tensor."""
         record = {
             "tensor_id": tensor_id,
             "golden_tensor_id": tensor_id + 100,
@@ -1616,139 +1619,275 @@ class TestComparisonOnlyMultiRank:
             "desired_pcc": 0.99,
             "actual_pcc": 0.995,
         }
-        return {"local_tensor_comparison_records": [record], "global_tensor_comparison_records": [], "tensors": []}
+        return {
+            "local_tensor_comparison_records": [record],
+            "global_tensor_comparison_records": [dict(record)],
+            "tensors": [{"tensor_id": tensor_id + 100, "shape": "torch.Size([1, 32])", "storage_type": "HOST"}],
+        }
 
-    def test_flush_on_a_multi_rank_run_writes_only_this_ranks_file(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(ttnn.graph, "_distributed_rank_and_size", lambda: (1, 2))
+    @staticmethod
+    def _write_rank_files(directory, tensor_id_by_rank, world_size=2):
+        for rank, tensor_id in tensor_id_by_rank.items():
+            path = directory / graph_report.rank_comparison_records_name(rank, world_size)
+            path.write_text(json.dumps(TestComparisonOnlyMultiRank._records(tensor_id)))
+
+    @staticmethod
+    def _local_rows(db_path):
+        return _query_db(
+            db_path, "SELECT tensor_id, rank FROM local_tensor_comparison_records ORDER BY tensor_id, rank"
+        )
+
+    @pytest.mark.parametrize(
+        "rank, name", [(0, "comparison_records_1_of_2.json"), (1, "comparison_records_2_of_2.json")]
+    )
+    def test_flush_on_a_multi_rank_run_writes_only_this_ranks_file(self, monkeypatch, tmp_path, rank, name):
+        """Named from 1, as every per-rank report file is."""
+        monkeypatch.setattr(ttnn.graph, "_distributed_rank_and_size", lambda: (rank, 2))
         monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(7))
         ttnn.graph.flush_comparison_records_to_db(tmp_path)
-        assert sorted(path.name for path in tmp_path.iterdir()) == ["comparison_records_2_of_2.json"]
-        assert json.loads((tmp_path / "comparison_records_2_of_2.json").read_text()) == self._records(7)
+        assert sorted(path.name for path in tmp_path.iterdir()) == [name]
+        assert json.loads((tmp_path / name).read_text()) == self._records(7)
         assert not ttnn.graph.has_comparison_records()
 
+    def test_flush_takes_the_rank_it_is_given(self, monkeypatch, tmp_path):
+        """The fixture passes the rank and size it decided on, so the two can't disagree."""
+        monkeypatch.setattr(ttnn.graph, "_distributed_rank_and_size", lambda: (0, 1))
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(7))
+        ttnn.graph.flush_comparison_records_to_db(tmp_path, rank=1, world_size=2)
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["comparison_records_2_of_2.json"]
+
+    def test_a_failed_multi_rank_write_raises_and_leaves_no_file(self, monkeypatch, tmp_path, expect_error):
+        """No partial file under the name rank 0 reads, and the records are dropped as on success."""
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(7))
+        (tmp_path / "comparison_records_2_of_2.json").mkdir()  # The move into place fails.
+        with expect_error(OSError, "comparison_records_2_of_2.json"):
+            ttnn.graph.flush_comparison_records_to_db(tmp_path, rank=1, world_size=2)
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["comparison_records_2_of_2.json"]
+        assert (tmp_path / "comparison_records_2_of_2.json").is_dir()
+        assert not ttnn.graph.has_comparison_records()
+
+    def test_distributed_rank_and_size(self, monkeypatch):
+        import ttnn._ttnn.multi_device as multi_device
+
+        monkeypatch.setattr(multi_device, "is_initialized", lambda: False)
+        assert ttnn.graph._distributed_rank_and_size() == (0, 1)
+        monkeypatch.setattr(multi_device, "is_initialized", lambda: True)
+        monkeypatch.setattr(multi_device, "get_rank", lambda: 3)
+        monkeypatch.setattr(multi_device, "get_size", lambda: 4)
+        assert ttnn.graph._distributed_rank_and_size() == (3, 4)
+
     def test_rank_0_merges_every_ranks_records(self, tmp_path):
-        for rank, tensor_id in ((0, 7), (1, 8)):
-            path = tmp_path / graph_report.rank_comparison_records_name(rank, 2)
-            path.write_text(json.dumps(self._records(tensor_id)))
-        db_path = graph_report.import_rank_comparison_records(tmp_path)
-        rows = _query_db(db_path, "SELECT tensor_id, rank FROM local_tensor_comparison_records ORDER BY rank")
-        assert rows == [(7, 0), (8, 1)]
+        """Each table's rows are tagged with their rank, also where two ranks' tensor ids are the same."""
+        self._write_rank_files(tmp_path, {0: 7, 1: 7})
+        db_path = graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        assert self._local_rows(db_path) == [(7, 0), (7, 1)]
+        assert _query_db(db_path, "SELECT tensor_id, rank FROM global_tensor_comparison_records ORDER BY rank") == [
+            (7, 0),
+            (7, 1),
+        ]
+        assert _query_db(db_path, "SELECT tensor_id, rank FROM tensors ORDER BY rank") == [(107, 0), (107, 1)]
         assert _query_db(db_path, "SELECT value FROM report_metadata WHERE key = 'schema_version'") == [
             (graph_report.DATABASE_SCHEMA_VERSION,)
         ]
 
-    def _write_rank_files(self, directory, tensor_id_by_rank, world_size=2):
-        for rank, tensor_id in tensor_id_by_rank.items():
-            path = directory / graph_report.rank_comparison_records_name(rank, world_size)
-            path.write_text(json.dumps(self._records(tensor_id)))
-
     def test_merged_files_are_removed(self, tmp_path):
         self._write_rank_files(tmp_path, {0: 7, 1: 8})
-        graph_report.import_rank_comparison_records(tmp_path, world_size=2)
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
         assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
 
-    def test_a_rank_without_records_is_not_merged_again(self, tmp_path):
+    def test_only_the_ranks_that_wrote_are_read(self, tmp_path):
         """Tests sharing a report_name flush into one directory. A rank with no records in the second writes no file,
-        so its file from the first, if left, was merged again: a UNIQUE constraint error on rank 0, and the second
-        flush's records lost. Seen on a two-rank Blackhole LoudBox run."""
+        so its file from the first, if left and read, was merged again: a UNIQUE constraint error on rank 0, and the
+        second flush's records lost. Seen on a two-rank Blackhole LoudBox run."""
         self._write_rank_files(tmp_path, {0: 7, 1: 8})
-        graph_report.import_rank_comparison_records(tmp_path, world_size=2)
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        self._write_rank_files(tmp_path, {0: 9, 1: 8})  # Rank 1's file stands in for one left behind.
+        db_path = graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0])
+        assert self._local_rows(db_path) == [(7, 0), (8, 1), (9, 0)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["comparison_records_2_of_2.json", "db.sqlite"]
+
+    def test_without_ranks_every_file_of_the_world_size_is_merged(self, tmp_path):
+        """Files of an earlier run of another size into the same directory are left alone."""
+        self._write_rank_files(tmp_path, {1: 8})
+        self._write_rank_files(tmp_path, {3: 9}, world_size=4)
+        db_path = graph_report.import_rank_comparison_records(tmp_path, 2)
+        assert self._local_rows(db_path) == [(8, 1)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["comparison_records_4_of_4.json", "db.sqlite"]
+
+    def test_nothing_to_merge_creates_no_database(self, tmp_path):
+        """Rank 0 merges on every multi-rank teardown, records or not; the single-process flush writes nothing then."""
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[])
+        graph_report.import_rank_comparison_records(tmp_path, 2)
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("bad", ["truncated", "missing"])
+    def test_a_bad_rank_file_loses_only_that_ranks_records(self, tmp_path, expect_error, bad):
+        """The other ranks' records are merged, the bad file is named, and every file read is removed."""
+        self._write_rank_files(tmp_path, {0: 7, 1: 8})
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
         self._write_rank_files(tmp_path, {0: 9})
-        db_path = graph_report.import_rank_comparison_records(tmp_path, world_size=2)
-        rows = _query_db(db_path, "SELECT tensor_id, rank FROM local_tensor_comparison_records ORDER BY tensor_id")
-        assert rows == [(7, 0), (8, 1), (9, 0)]
+        if bad == "truncated":
+            (tmp_path / "comparison_records_2_of_2.json").write_text('{"local_tensor_comparison_rec')
+        with expect_error(ValueError, r"1 rank\(s\) were not merged.*comparison_records_2_of_2\.json"):
+            graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        assert self._local_rows(tmp_path / "db.sqlite") == [(7, 0), (8, 1), (9, 0)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
 
     def test_files_are_removed_when_the_merge_fails(self, tmp_path, expect_error):
         """So the failure isn't repeated by every later flush into the same directory."""
         self._write_rank_files(tmp_path, {0: 7, 1: 8})
-        graph_report.import_rank_comparison_records(tmp_path, world_size=2)
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
         self._write_rank_files(tmp_path, {0: 7})  # Already in the database, as from a rerun of the same test.
         with expect_error(sqlite3.IntegrityError, "UNIQUE constraint failed"):
-            graph_report.import_rank_comparison_records(tmp_path, world_size=2)
+            graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0])
         assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
-
-    def test_files_of_another_world_size_are_not_merged(self, tmp_path):
-        """Left by an earlier run of another size into the same directory; their ranks may not exist in this one."""
-        self._write_rank_files(tmp_path, {0: 7, 1: 8})
-        self._write_rank_files(tmp_path, {3: 9}, world_size=4)
-        db_path = graph_report.import_rank_comparison_records(tmp_path, world_size=2)
-        rows = _query_db(db_path, "SELECT tensor_id, rank FROM local_tensor_comparison_records ORDER BY tensor_id")
-        assert rows == [(7, 0), (8, 1)]
-        assert (tmp_path / graph_report.rank_comparison_records_name(3, 4)).exists()
 
     def test_rank_records_files_are_not_taken_for_captures(self, tmp_path):
         """A later graph report import into the same directory skips them, as it skips comparison_records.json."""
         report_dir = tmp_path / "reports_in"
         _write_reports(report_dir, [("a.json", _make_report(_minimal_single_op_graph()))])
-        (report_dir / graph_report.rank_comparison_records_name(1, 2)).write_text(json.dumps(self._records(7)))
+        self._write_rank_files(report_dir, {1: 7})
         db_path = graph_report.import_report(report_dir, tmp_path / "output")
         assert _query_db(db_path, "SELECT COUNT(*) FROM operations") == [(1,)]
 
     @staticmethod
-    def _run_fixture(monkeypatch, tmp_path, calls, rank, has_records, flush=None, merge=None):
-        """Run the fixture's setup and teardown with comparison mode on and the graph report off, on rank ``rank`` of
-        two, recording flushes, barriers, merges and the config save in ``calls``."""
+    def _run_fixture(
+        monkeypatch,
+        tmp_path,
+        calls,
+        rank,
+        has_records,
+        wrote_by_rank,
+        flush=None,
+        merge=None,
+        enable_graph_report=False,
+    ):
+        """Run the fixture's setup and teardown with comparison mode on, on rank ``rank`` of two, and return the
+        flushes, allgathers, barriers, merges and config saves it made, recorded in ``calls``. The allgather returns
+        ``wrote_by_rank``."""
         config = SimpleNamespace(
-            enable_graph_report=False,
+            enable_graph_report=enable_graph_report,
             enable_comparison_mode=True,
             enable_detailed_buffer_report=False,
             report_path=str(tmp_path),
         )
         monkeypatch.setattr(ttnn, "CONFIG", config)
         monkeypatch.setattr(ttnn.graph, "is_graph_capture_active", lambda: False)
+        monkeypatch.setattr(ttnn.graph, "begin_graph_capture", lambda run_mode: calls.append("begin"))
         monkeypatch.setattr(ttnn.graph, "has_comparison_records", lambda: has_records)
-        monkeypatch.setattr(ttnn.graph, "flush_comparison_records_to_db", flush or (lambda path: calls.append("flush")))
+        monkeypatch.setattr(
+            ttnn.graph, "flush_comparison_records_to_db", flush or (lambda path, **kwargs: calls.append("flush"))
+        )
         monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
         monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: rank)
         monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: 2)
         monkeypatch.setattr(ttnn, "distributed_context_barrier", lambda: calls.append("barrier"))
-        monkeypatch.setattr(ttnn, "save_config_to_json_file", lambda path: calls.append("config"))
+
+        def allgather_int(value):
+            calls.append(("allgather", value))
+            return list(wrote_by_rank)
+
+        monkeypatch.setattr(ttnn, "distributed_context_allgather_int", allgather_int)
+        monkeypatch.setattr(ttnn, "save_config_to_json_file", lambda path: calls.append(("config", Path(path).name)))
         monkeypatch.setattr(
             graph_report,
             "import_rank_comparison_records",
-            merge or (lambda path, **kwargs: calls.append(("merge", kwargs))),
+            merge or (lambda path, world_size, ranks=None: calls.append(("merge", world_size, ranks))),
         )
         fixture = graph_report._run_pytest_graph_report_fixture(
             SimpleNamespace(fixturenames=[], getfixturevalue=lambda name: None)
         )
-        next(fixture)
-        next(fixture, None)
+        try:
+            next(fixture)
+            next(fixture, None)
+        finally:
+            fixture.close()
+        return calls
 
     @pytest.mark.parametrize(
-        "rank, has_records, expected_calls",
+        "rank, has_records, wrote_by_rank, expected_calls",
         [
-            (0, True, ["flush", "barrier", ("merge", {"world_size": 2}), "barrier", "config"]),
-            (1, True, ["flush", "barrier", "barrier", "config"]),
-            (1, False, ["barrier", "barrier", "config"]),
+            (
+                0,
+                True,
+                [1, 1],
+                ["flush", ("allgather", 1), ("merge", 2, [0, 1]), "barrier", ("config", "config_1_of_2.json")],
+            ),
+            # Rank 0 still merges: the other ranks' files are there whether or not it has records of its own.
+            (0, False, [0, 1], [("allgather", 0), ("merge", 2, [1]), "barrier", ("config", "config_1_of_2.json")]),
+            (1, True, [0, 1], ["flush", ("allgather", 1), "barrier", ("config", "config_2_of_2.json")]),
+            (1, False, [1, 0], [("allgather", 0), "barrier", ("config", "config_2_of_2.json")]),
         ],
-        ids=["rank_0_with_records", "rank_1_with_records", "rank_1_without_records"],
+        ids=["rank_0_with_records", "rank_0_without_records", "rank_1_with_records", "rank_1_without_records"],
     )
-    def test_fixture_merges_on_rank_0_between_barriers(self, monkeypatch, tmp_path, rank, has_records, expected_calls):
-        """Every rank reaches both barriers, records or not; only rank 0 merges."""
-        calls = []
-        self._run_fixture(monkeypatch, tmp_path, calls, rank, has_records)
-        assert calls == expected_calls
+    def test_fixture_merges_on_rank_0_between_the_allgather_and_the_barrier(
+        self, monkeypatch, tmp_path, rank, has_records, wrote_by_rank, expected_calls
+    ):
+        """Every rank takes part in the allgather and the barrier, records or not; only rank 0 merges, and only the
+        ranks that wrote a file."""
+        assert self._run_fixture(monkeypatch, tmp_path, [], rank, has_records, wrote_by_rank) == expected_calls
 
-    def test_a_failed_write_still_reaches_both_barriers(self, monkeypatch, tmp_path, expect_error):
-        """Its error is raised after the second barrier, so the other ranks aren't left waiting."""
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_a_failed_write_still_takes_part_and_is_raised_last(self, monkeypatch, tmp_path, expect_error, rank):
+        """The failed rank says it wrote nothing, rank 0 still merges the others, and the error comes after the
+        barrier, so the other ranks aren't left waiting."""
         calls = []
 
-        def failing_flush(path):
+        def failing_flush(path, **kwargs):
             raise OSError("No space left on device")
 
         with expect_error(OSError, "No space left on device"):
-            self._run_fixture(monkeypatch, tmp_path, calls, 1, True, flush=failing_flush)
-        assert calls == ["barrier", "barrier", "config"]
+            self._run_fixture(monkeypatch, tmp_path, calls, rank, True, [0, 0], flush=failing_flush)
+        merge = [("merge", 2, [])] if rank == 0 else []
+        assert calls == [("allgather", 0), *merge, "barrier", ("config", f"config_{rank + 1}_of_2.json")]
 
     def test_rank_0_merge_error_still_releases_the_other_ranks(self, monkeypatch, tmp_path, expect_error):
         calls = []
 
-        def failing_merge(path, **kwargs):
+        def failing_merge(path, world_size, ranks=None):
             raise ValueError("merge failed")
 
         with expect_error(ValueError, "merge failed"):
-            self._run_fixture(monkeypatch, tmp_path, calls, 0, True, merge=failing_merge)
-        assert calls == ["flush", "barrier", "barrier", "config"]
+            self._run_fixture(monkeypatch, tmp_path, calls, 0, True, [1, 1], merge=failing_merge)
+        assert calls == ["flush", ("allgather", 1), "barrier", ("config", "config_1_of_2.json")]
+
+    def test_rank_0_write_and_merge_errors_are_both_kept(self, monkeypatch, tmp_path, expect_error):
+        """The merge error is raised, with the write error as its cause."""
+
+        def failing_flush(path, **kwargs):
+            raise OSError("No space left on device")
+
+        def failing_merge(path, world_size, ranks=None):
+            raise ValueError("merge failed")
+
+        with expect_error(ValueError, "merge failed") as excinfo:
+            self._run_fixture(monkeypatch, tmp_path, [], 0, True, [0, 1], flush=failing_flush, merge=failing_merge)
+        assert isinstance(excinfo.value.__cause__, OSError)
+
+    def test_with_the_graph_report_on_neither_flush_nor_merge_runs(self, monkeypatch, tmp_path):
+        """The records then go into the graph report's own import."""
+        monkeypatch.setattr(graph_report, "import_report", lambda report_path, output_dir: None)
+        monkeypatch.setattr(ttnn.graph, "end_graph_capture_to_file", lambda path: None)
+        calls = self._run_fixture(monkeypatch, tmp_path, [], 0, True, [1, 1], enable_graph_report=True)
+        assert not any(call == "flush" or call[0] in ("merge", "allgather") for call in calls), calls
+
+    def test_two_ranks_through_the_fixture(self, monkeypatch, tmp_path):
+        """The real flush and merge, run as rank 1 and then rank 0 with no-op collectives: the database holds both
+        ranks' records and no rank file is left."""
+        for rank, tensor_id in ((1, 8), (0, 7)):
+            monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(tensor_id))
+            self._run_fixture(
+                monkeypatch,
+                tmp_path,
+                [],
+                rank,
+                True,
+                [1, 1],
+                flush=ttnn.graph.flush_comparison_records_to_db,
+                merge=graph_report.import_rank_comparison_records,
+            )
+        assert self._local_rows(tmp_path / "db.sqlite") == [(7, 0), (8, 1)]
+        assert not list(tmp_path.glob("comparison_records*"))
 
 
 class TestDeallocateTensorLookup:
