@@ -70,17 +70,32 @@ The look is an AI's, on 2x crops of frames 150-155 (six frames side by side), no
   `post_shift.py numbers`, `post_shift.py crops ex4=832:272:264:222`, then after labels exact and served
   `post_exact.py clips`, `exact` again (served PSNR) and `sheets ex4=832:272:264:222`.
 
+### 22:17-22:25 PST
+
+- EXACT.txt written (22:17 PST): `face holds: no`. `exact/psnr.json`: arm D against its lossless re-render 43.35 dB,
+  arm D against the exact render 22.39 dB. Source of the text: `exact_verdict.json` (`post_exact.py exacttxt`, and
+  `page` rewrites it).
+- SHIFT.txt and shift/index.html written (22:21 PST): `best 4-forward setting: none`. Source: `shift_verdict.json`.
+  Result note sent. Seed 6: every arm `no` (8 forwards shift 6 the least broken, shimmer 0.121); case 4: every arm `yes`.
+- Found on the way: the same 4-forward served-settings render measures shimmer 0.163 in the pipeline's own export
+  (x264 ultrafast crf 20: arm D and shift `s6_4f_sh12`) and 0.134 in the ladder copy (lossless source, x264 medium
+  crf 20). Case 4: 0.006 against 0.001. So ladder numbers compare with each other, not with the shift table, and the
+  export preset itself adds to the number. To do after post1030b frees the CPU slot: shimmer of the lossless source
+  (`fasth3-cpu python_env/bin/python tt-project/t1030/shimmer.py <out>/4dd5215c522c-served/served_s6_f4.mp4`).
+- Do not call `fasth3-cpu` while post1030b runs (one process a task: it waits on the flock). The `page` and
+  `exacttxt` stages only write text: run them with `python_env/bin/python` directly.
+- Commits: 57788ccab78 (verdicts, exacttxt stage).
+
 ## Next steps
 
-1. Shift table once `shift/crops/look_*.jpg` exist: look by the face rule, write `shift_verdict.json` (keys: best,
-   summary, rule, faces {<clip stem, e.g. s6_4f_sh12>: yes/no...}, notes [..], card = the text of `card.txt`), run
-   `post_shift.py page` (writes SHIFT.txt last), then at once `ttp note "result: shift table ..."`. Note in it:
-   results.jsonl's `video_shift` field reads 12.0 for every arm (stale attribute); the `video_sigmas` are the proof.
-2. EXACT.txt once `exact/psnr.json` exists: write `exact_verdict.json` (keys: face_holds, lines [..]); the file
-   comes from `post_exact.py page` (which also needs `ladder_verdict.json`).
-3. Ladder once `ladder/look_*.jpg` exist (after `post1030b.rc`): look, write `ladder_verdict.json` (keys: first_line,
-   summary, rule, faces {<stem, e.g. exact_s6_8f>: yes/no}, notes [..]), `post_exact.py page` (index.html,
-   LADDER.txt, EXACT.txt). Record: the 4-forward verdict of this model at 10 s was never finished (tasks 893 and 948
-   are held on the user's study pause).
-4. Final hand-off: remove `"1030"` from `harness/bin/fasth3-blx04-ranks.json` (commit in the harness repository),
-   `ttp obligation receipt o278`, ledger entries #6715 and #6716 stay as recorded.
+1. Ladder once `post1030b.rc` exists (about 22:38 PST): zoom the face strips
+   (`python_env/bin/python /home/smarton/fasth3/data/t1030/look/zoom.py <out.jpg> <label>=<ladder/stills/<stem>_face_f150-155_2x.jpg> ...`),
+   look by the face rule, write `ladder_verdict.json` (keys: first_line, summary, rule, faces {<stem, e.g.
+   exact_s6_8f>: yes/no}, notes [..]), `post_exact.py page` (index.html, LADDER.txt, EXACT.txt), then
+   `ttp note "result: ladder ..."`. LADDER.txt says first that the tree has no LCM sampler (the `_lcm` clips use this
+   task's own host-side step, unverified against ComfyUI's `sample_lcm`). Record: the 4-forward verdict of this model
+   at 10 s was never finished (tasks 893 and 948 are held on the user's study pause).
+2. Shimmer of the lossless sources (see above), one line in LADDER.txt's notes.
+3. Final hand-off: remove `"1030"` from `harness/bin/fasth3-blx04-ranks.json` (commit in the harness repository),
+   `ttp obligation receipt o278`, ledger entries #6715 and #6716 stay as recorded. The card's two-pass build is task
+   1033's (update of 21:50 PST): nothing of it here.
