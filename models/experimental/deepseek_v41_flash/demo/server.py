@@ -234,13 +234,17 @@ from loguru import logger
 
 # The persistent MoE's defaults for this server (each still overridable from the environment), set before the model
 # modules read them at import:
-# - the shared expert in bfloat4_b: half its bytes per row, +11% for five instances decoding (618 against 555 tok/s);
 # - each requester routes its rows and sends the routing with the request, and the server keeps every layer's shared
 #   expert resident in L1 (persistent_moe.RequesterRouter, PersistentMoE(shared_in_l1)): 151 -> 156 tok/s for one
-#   user, 555 -> 641 tok/s for five. It takes effect on a one-row server without a prefill MoE (--no-dspark and
-#   --no-decode-batch, --no-prefill); otherwise the server routes as before.
-os.environ.setdefault("DEEPSEEK_V41_MOE_SHARED_DTYPE", "bf4")
+#   user, 555 -> 641 tok/s for five. It takes effect on a one-row server without a prefill MoE (--no-dspark, no
+#   --decode-batch, --no-prefill); otherwise the server routes as before.
+# - without DSpark, the shared expert in bfloat4_b: half its bytes per row (and what lets every layer's stay in L1), +11%
+#   for five instances decoding one-row steps (618 against 555 tok/s). DSpark keeps bfloat8_b: with bfloat4_b its
+#   rounds accept 3.02 tokens instead of 3.25, 7% fewer tok/s for one user and 5% for five
+#   (tests/decode/test_instances_dspark.py, gsm8k).
 os.environ.setdefault("DEEPSEEK_V41_MOE_ROUTE_ON_REQUESTER", "1")
+if "--no-dspark" in sys.argv or os.environ.get("DEEPSEEK_V41_DSPARK", "1") in ("0", "", "false", "False"):
+    os.environ.setdefault("DEEPSEEK_V41_MOE_SHARED_DTYPE", "bf4")
 
 from models.experimental.deepseek_v41_flash.tests.decode.test_full_model_decode_demo import (
     _PAGE_BLOCK_SIZE,
