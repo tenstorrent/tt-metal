@@ -263,18 +263,6 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
                     name,
                     e,
                     w.memory_config());
-                // Transposed tiles: all or nothing, and the whole tile (the matmul transposes the faces and within
-                // them).
-                const auto& tile = w.tensor_spec().tile();
-                TT_FATAL(
-                    tile.get_transpose_within_face() == op.weights_tile_transposed &&
-                        tile.get_transpose_of_faces() == op.weights_tile_transposed,
-                    "{}[{}] tile ({}) must be transposed like gate_proj[0]'s (transposed: {}): all weights share one "
-                    "program",
-                    name,
-                    e,
-                    tile,
-                    op.weights_tile_transposed);
                 TT_FATAL(
                     w.padded_shape() == ref.padded_shape() && w.dtype() == ref.dtype(),
                     "{}[{}] shape/dtype ({}, {}) must match expert 0 ({}, {}) — all experts share one program",
@@ -334,6 +322,13 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         "experts_per_chip ({}) must be <= idx_table size ({})",
         op.experts_per_chip,
         t.global_expert_idx_table.logical_shape()[-1]);
+    // Past 256 a uint8_t local expert id would wrap (one expert skipped, another run twice). Tensor weights stop at
+    // ~110 experts anyway (3 common runtime args each, 341 max), so this only bounds weight_pages.
+    TT_FATAL(
+        op.experts_per_chip <= MAX_LOCAL_EXPERTS,
+        "experts_per_chip ({}) must be <= {} (local expert ids are 8-bit in the kernels)",
+        op.experts_per_chip,
+        MAX_LOCAL_EXPERTS);
 
     // An inverted band drops every expert down the same count-0 path a genuine skip takes, so the
     // op would run to completion and write nothing rather than fail.
@@ -616,14 +611,43 @@ ttnn::Tensor unified_routed_expert_moe(
         TT_FATAL(x_row_index->storage_type() == ttnn::StorageType::DEVICE, "x_row_index must be on device");
         TT_FATAL(x_row_index->device() == x.device(), "x_row_index must be on the same mesh device as x");
     }
+    // Same for table-addressed weights: the kernels read the page table and both sources by DRAM address.
+    for (const auto& [name, tensor] : std::initializer_list<std::pair<const char*, const std::optional<ttnn::Tensor>&>>{
+             {"weight_pages", weight_pages},
+             {"gate_up_weight_source", gate_up_weight_source},
+             {"down_weight_source", down_weight_source}}) {
+        if (tensor.has_value()) {
+            TT_FATAL(tensor->storage_type() == ttnn::StorageType::DEVICE, "{} must be on device", name);
+            TT_FATAL(tensor->device() == x.device(), "{} must be on the same mesh device as x", name);
+        }
+    }
     // Weights stored in transposed tiles (ttnn.Tile(..., transpose_tile=True)): the matmuls transpose each weight tile
-    // back as they unpack it, as ttnn.matmul does for a transposed in1 tile. Weight tensors carry their tile (checked
-    // against gate_projs[0]'s in validate_on_program_cache_miss); table-addressed weights are byte buffers, so
-    // weights_tile describes them.
+    // back as they unpack it, as ttnn.matmul does for a transposed in1 tile. Table-addressed weights are byte buffers, so
+    // weights_tile describes them. The program hash holds only the setting, so every weight tensor's tile is checked
+    // here, on cache hits too: a cached program would otherwise transpose a weight stored in normal tiles (or the
+    // reverse). All or nothing, and the whole tile (faces and within them).
     const bool weights_tile_transposed =
         weight_pages.has_value()
             ? (weights_tile.has_value() && weights_tile->get_transpose_within_face())
             : (!gate_projs.empty() && gate_projs[0].tensor_spec().tile().get_transpose_within_face());
+    if (!weight_pages.has_value()) {
+        for (const auto& [name, weights] :
+             std::initializer_list<std::pair<const char*, const std::vector<ttnn::Tensor>&>>{
+                 {"gate_proj", gate_projs}, {"up_proj", up_projs}, {"down_proj", down_projs}}) {
+            for (size_t e = 0; e < weights.size(); ++e) {
+                const auto& tile = weights[e].tensor_spec().tile();
+                TT_FATAL(
+                    tile.get_transpose_within_face() == weights_tile_transposed &&
+                        tile.get_transpose_of_faces() == weights_tile_transposed,
+                    "{}[{}] tile ({}) must be transposed like gate_proj[0]'s (transposed: {}): all weights share one "
+                    "program",
+                    name,
+                    e,
+                    tile,
+                    weights_tile_transposed);
+            }
+        }
+    }
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .m_tiles = m_tiles,

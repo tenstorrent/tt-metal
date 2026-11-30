@@ -16,8 +16,11 @@ and reading tile (e, column, k) through a built table returns that tile's bytes.
 Device tests (one Blackhole chip): random weights on the BFP grid, run the op once with per-expert weight tensors and
 once with the same tiles scattered over the 8 DRAM banks of two width-sharded uint8 streams (random bank per column,
 random gaps and garbage between them, gaps between a column's tiles). The two outputs must be bit-identical, and close
-to an fp32 torch reference. Covers bfloat4_b tile-transposed tiles (gpt-oss GPTQ), bfloat8_b, and 32 local experts
-with a 768-wide intermediate (gpt-oss-20b TP=4: every device holds a quarter of every expert).
+to an fp32 torch reference. A second table-addressed call with other weights in newly allocated streams and table of
+the same specs must hit the program cache and match its own reference (the cache hit patches the stream and table
+addresses). Covers bfloat4_b tile-transposed tiles (gpt-oss GPTQ), bfloat8_b, 32 local experts with a 768-wide
+intermediate (gpt-oss-20b TP=4: every device holds a quarter of every expert), and multi-chunk experts at 4096 tokens
+per expert (the tall expert-group grid, next-chunk prefetch within an expert, a one-token final tile-row).
 """
 
 import pytest
@@ -190,6 +193,12 @@ def _expert_streams(stored, bits, gu_stride, d_stride, banks, gen):
     return gu_bytes, d_bytes, table
 
 
+def _pad_banks(bank_bytes, length, gen):
+    """[banks, L] -> [banks, length] (length >= L): random bytes appended, so two scatters share one tensor spec."""
+    banks, L = bank_bytes.shape
+    return torch.cat([bank_bytes, torch.randint(256, (banks, length - L), dtype=torch.uint8, generator=gen)], dim=1)
+
+
 def _random_stored(E, k_gu, n_gu, n_d, bits, gen):
     def w(k, n, s):
         return on_bfp_grid(torch.randn(k * TILE, n * TILE, generator=gen) * s, bits)
@@ -342,6 +351,15 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
     # 2) the same tiles scattered over two width-sharded uint8 byte streams, read through the page table
     gu_stride, d_stride = tb, tb + 128  # gate/up tiles back to back (as the decode streams), down tiles with gaps
     gu_bytes, d_bytes, table = _expert_streams(stored, bits, gu_stride, d_stride, banks, gen)
+    # Other weights for the cache-hit call, scattered differently; both stream pairs are padded to one length so the
+    # second call's tensors have the first's specs (same program) but other addresses and contents.
+    stored2 = _random_stored(E, K_GU, N_GU, N_D, bits, gen)
+    logical2 = [{r: tile_transpose(s) if transposed else s for r, s in st.items()} for st in stored2]
+    gu_bytes2, d_bytes2, table2 = _expert_streams(stored2, bits, gu_stride, d_stride, banks, gen)
+    gu_len = max(gu_bytes.shape[1], gu_bytes2.shape[1])
+    d_len = max(d_bytes.shape[1], d_bytes2.shape[1])
+    gu_bytes, gu_bytes2 = _pad_banks(gu_bytes, gu_len, gen), _pad_banks(gu_bytes2, gu_len, gen)
+    d_bytes, d_bytes2 = _pad_banks(d_bytes, d_len, gen), _pad_banks(d_bytes2, d_len, gen)
 
     def stream(bank_bytes):
         rows = width_sharded_rows(bank_bytes)
@@ -358,31 +376,41 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
             rows, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=mem
         )
 
+    def run_pages(gu_src, d_src, tt_table):
+        out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+            tt_x,
+            offsets,
+            tt_counts,
+            global_idx,
+            [],
+            [],
+            [],
+            max_dispatched_tokens_per_expert=max_tokens,
+            weight_pages=tt_table,
+            gate_up_weight_source=gu_src,
+            down_weight_source=d_src,
+            gate_up_k_stride=gu_stride,
+            down_k_stride=d_stride,
+            weights_n_gate_up=N_GU,
+            weights_n_down=N_D,
+            weights_k_gate_up=K_GU,
+            weights_k_down=N_GU,
+            weights_dtype=wdtype,
+            weights_tile=w_tile,
+            **common,
+        )
+        return ttnn.to_torch(out).float().reshape(-1, EMB)
+
     gu_src, d_src = stream(gu_bytes), stream(d_bytes)
     tt_table = dev(table.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-    out_pages = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
-        tt_x,
-        offsets,
-        tt_counts,
-        global_idx,
-        [],
-        [],
-        [],
-        max_dispatched_tokens_per_expert=max_tokens,
-        weight_pages=tt_table,
-        gate_up_weight_source=gu_src,
-        down_weight_source=d_src,
-        gate_up_k_stride=gu_stride,
-        down_k_stride=d_stride,
-        weights_n_gate_up=N_GU,
-        weights_n_down=N_D,
-        weights_k_gate_up=K_GU,
-        weights_k_down=N_GU,
-        weights_dtype=wdtype,
-        weights_tile=w_tile,
-        **common,
-    )
-    out_pages = ttnn.to_torch(out_pages).float().reshape(-1, EMB)
+    out_pages = run_pages(gu_src, d_src, tt_table)
+
+    # 3) cache hit: new streams and table (the first ones stay allocated, so every address differs) of the same specs
+    gu_src2, d_src2 = stream(gu_bytes2), stream(d_bytes2)
+    tt_table2 = dev(table2.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+    entries = mesh_device.num_program_cache_entries()
+    out_pages2 = run_pages(gu_src2, d_src2, tt_table2)
+    assert mesh_device.num_program_cache_entries() == entries, "the second table-addressed call missed the cache"
 
     # rows outside the expert regions' counts are never written: compare the written rows only
     for e, c in enumerate(counts):
@@ -400,6 +428,12 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
         _, pcc = comp_pcc(ref, out_pages[rows], 0.98)
         logger.info(f"{fmt} transposed={transposed} expert {e} ({c} tokens): PCC {pcc:.6f}")
         assert pcc >= 0.98, f"expert {e}: PCC {pcc}"
+        with torch.no_grad():
+            ref2 = _swigluoai_ffn(x[rows], logical2[e], biases[e])
+        assert torch.isfinite(out_pages2[rows]).all(), f"expert {e}: NaN / Inf on the cache hit"
+        _, pcc2 = comp_pcc(ref2, out_pages2[rows], 0.98)
+        logger.info(f"{fmt} transposed={transposed} expert {e} cache hit: PCC {pcc2:.6f}")
+        assert pcc2 >= 0.98, f"expert {e}: cache-hit PCC {pcc2} (stale stream or table address?)"
 
 
 @pytest.mark.skipif(ttnn is None or not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
@@ -425,3 +459,13 @@ def test_weight_pages_32_local_experts(mesh_device, device_params):
     prefill call's x_row_index input and ROW_MAJOR output."""
     counts = [(37 * e) % 161 for e in range(32)]  # 0 .. 160 tokens, expert 0 empty
     _run_weight_pages(mesh_device, "bf4", True, counts=counts, max_tokens=160, indexed=True)
+
+
+@pytest.mark.skipif(ttnn is None or not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+@pytest.mark.parametrize(
+    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
+)
+def test_weight_pages_multi_chunk(mesh_device, device_params):
+    """4096-token capacity (the tall expert-group grid): experts of several chunks each, so the reader prefetches the
+    same expert's next chunk; 2049 tokens end on a one-token tile-row; plus a short and an empty expert."""
+    _run_weight_pages(mesh_device, "bf4", True, counts=[4096, 2049, 45, 0], max_tokens=4096, indexed=True)

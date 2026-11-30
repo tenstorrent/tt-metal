@@ -291,12 +291,16 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         experts_per_batch,
     };
     tt::tt_metal::TensorAccessorArgs(combine_buffer).append_to(reader_compile_time_args);
-    // Row-indexed combine: flag, skip row, index page size, then the index accessor (combine's as a placeholder).
+    // Row-indexed combine: flag, skip row, index page size, table rows, c_0 pages, then the index accessor
+    // (combine's as a placeholder).
     auto* row_index_buffer = row_indexed ? row_index_opt->buffer() : combine_buffer;
     reader_compile_time_args.push_back(static_cast<uint32_t>(row_indexed ? 1 : 0));
     reader_compile_time_args.push_back(operation_attributes.skip_row);
     reader_compile_time_args.push_back(row_index_aligned_page_size);
     reader_compile_time_args.push_back(row_indexed ? static_cast<uint32_t>(combine_output.padded_shape()[0]) : 0);
+    // c_0's page count, which the reader zeroes up front: with one expert batching keeps two slots although
+    // experts_per_batch is 1, so the depth cannot be inferred from experts_per_batch.
+    reader_compile_time_args.push_back(row_indexed ? combine_cb_size / tile_size : 0);
     tt::tt_metal::TensorAccessorArgs(row_index_buffer).append_to(reader_compile_time_args);
 
     // Compute compile-time args. The skip-mode toggle is appended last so the

@@ -32,7 +32,7 @@ def _rm(t, device, dtype=None):
 
 
 @pytest.mark.parametrize("skip", ["dispatch_table", "zero_weight"])
-@pytest.mark.parametrize("K", [4, 8], ids=["top4", "top8"])
+@pytest.mark.parametrize("K", [1, 4, 8], ids=["top1", "top4", "top8"])  # top1: c_0 two tokens deep, one slot each
 @pytest.mark.parametrize("emb", [2880, 7168], ids=["gptoss", "dsv3"])
 def test_row_indexed_combine_matches_gathered(device, emb, K, skip):
     torch.manual_seed(3)

@@ -228,7 +228,7 @@ def load_dense_decode_expert_weights(
     weight_dtype=ttnn.bfloat4_b,
     tensor_cache_path=None,
 ) -> DenseDecodeExpertWeights:
-    from ..fused_decode.config import DENSE_MOE_WORKERS_PER_BANK
+    from ..fused_decode.config import DENSE_MOE_WORKERS_PER_BANK, dense_moe_weight_tag
     from . import dense_layout as dl
 
     tp = mesh_config.decode.tp
@@ -260,15 +260,10 @@ def load_dense_decode_expert_weights(
         down = dl.down_rows(down_w, tp, il_pad)
         down_bias = dl.down_bias_rows(state_dict["down_proj_bias"].reshape(E, H), tp)
     # Cache names carry the padded width (the unpadded 720-column layout had the same names without it). The GPTQ
-    # weights (transposed tiles) are named per source: a hash of the source as given, which names the pinned Hub
-    # revision (as the routed prefill's GPTQ caches, prefill_routed.py).
-    # "_i": the experts' tiles interleaved (dense_layout.py expert_tile); the expert-contiguous layout was "_p".
-    tag = f"dense_decode_i{il_pad}"
-    wtag = tag
-    if gptq_dir:
-        import hashlib
-
-        wtag += "_gptq_tt_" + hashlib.sha1(gptq_dir.rstrip("/").encode()).hexdigest()[:10]
+    # weights (transposed tiles) are named per source (as the routed prefill's GPTQ caches, prefill_routed.py). The
+    # weight-cache marker check derives the same names (fused_decode/config.py dense_moe_weight_tag).
+    tag = dense_moe_weight_tag(il_pad)
+    wtag = dense_moe_weight_tag(il_pad, gptq_dir)
     tile = ttnn.Tile((ttnn.TILE_SIZE, ttnn.TILE_SIZE), transpose_tile=True) if gptq_dir else None
 
     def weight(t, name, mapper, k, n):
@@ -546,11 +541,18 @@ def _load_split_decode_expert_weights(
         assert layer_idx is not None, "GPT_OSS_DECODE_SPLIT_ROUND_DIR needs the layer index"
         tag += "_g" + hashlib.sha1(round_spec.rstrip("/").encode()).hexdigest()[:10]
     names = {s: f"{s}_stream_{tag}" for s in streams}
-    # as_tensor's cache file names (ttnn/operations/core.py): a cached stream is loaded, so skip the CPU packing
-    cached = cache_path is not None and all(
-        os.path.isfile(f"{get_cache_file_name(cache_path, n)}_dtype_UINT8_layout_ROW_MAJOR.tensorbin")
-        for n in names.values()
-    )
+
+    def stream_cached(name):  # as_tensor's cache file name (ttnn/operations/core.py)
+        return cache_path is not None and os.path.isfile(
+            f"{get_cache_file_name(cache_path, name)}_dtype_UINT8_layout_ROW_MAJOR.tensorbin"
+        )
+
+    def round_only(s):  # GPT_OSS_DECODE_SPLIT_ROUND_ONLY: the stream keeps only its rounded parts ("_ro", below)
+        return DECODE_SPLIT_ROUND_ONLY and with_round and decode_split_dtype(layer_idx, s) == "split_r0"
+
+    # a cached stream is loaded (a round-only one from its "_ro" cache, or cut from the cached full stream), so skip
+    # the CPU packing
+    cached = all(stream_cached(n) or (round_only(s) and stream_cached(n + "_ro")) for s, n in names.items())
     gu_dev = dn_dev = None
     if state_dict and not cached:
         gu, gub = state_dict["gate_up_proj"].float(), state_dict["gate_up_proj_bias"].float()  # [E, H, 2I], [E, 2I]
@@ -586,14 +588,13 @@ def _load_split_decode_expert_weights(
     for s in ("gate_up", "down"):
         if s not in streams:
             continue
-        round_only = DECODE_SPLIT_ROUND_ONLY and with_round and decode_split_dtype(layer_idx, s) == "split_r0"
-        if not round_only:
+        if not round_only(s):
             out[s] = _split_stream_tensor(mesh_device, per_device[s], names[s], cache_path, full_bank[s])
             continue
         ro_name = names[s] + "_ro"
         ro_bank = full_bank[s] // seg[s] * part4[s]
         ro_dev = None
-        if not os.path.isfile(f"{get_cache_file_name(cache_path, ro_name)}_dtype_UINT8_layout_ROW_MAJOR.tensorbin"):
+        if not stream_cached(ro_name):
             full = per_device[s]
             if full is None:  # the full stream from its cache, back to host bytes per device and bank
                 t = _split_stream_tensor(mesh_device, None, names[s], cache_path, full_bank[s])

@@ -1469,6 +1469,17 @@ class Model:
             ttnn.copy_host_to_device_tensor(host, dev)
         self._trace_tile_seq = seq_len
 
+    def prefill_trace_state(self):
+        """Generator hook, right after prepare_prefill_inputs_trace: the tile selection of the trace just prepared (its
+        length, or None: all rows). The generator keeps it with the prepared trace and hands it back
+        (restore_prefill_trace_state) before a deferred capture, which runs after other buckets were prepared and does
+        not prepare the inputs again, so the capture records the path the compile pass compiled."""
+        return self._trace_tile_seq
+
+    def restore_prefill_trace_state(self, state):
+        """Generator hook, before capturing a prepared trace: see prefill_trace_state."""
+        self._trace_tile_seq = state
+
     def prepare_prefill_inputs_trace(
         self, tokens, start_pos=0, page_table=None, chunk_page_table=None, last_token_idx=None, **kwargs
     ):

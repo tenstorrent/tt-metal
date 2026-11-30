@@ -1183,6 +1183,7 @@ void kernel_main() {
 
     // This core's experts in run order (as the reader and writer compute them): UNPACK, which can read the counts,
     // computes the list and mails its length to MATH / PACK, then the count of each expert in turn.
+    static_assert(experts_per_chip <= adaptive_chunk::kMaxLocalExperts, "local expert ids must fit uint8_t");
     uint8_t expert_order[experts_per_chip];
 #ifdef EXPERT_GROUPS
     uint32_t n_experts = 0;
