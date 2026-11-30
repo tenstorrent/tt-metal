@@ -284,7 +284,7 @@ void JitBuildEnv::init(
             this->gpp_ += gxx + " ";
             this->gpp_include_dir_ = sfpi_roots[i] + "/include";
             if (!this->path_roots_.empty()) {  // relocatable cache
-                this->path_roots_.add("SFPI", sfpi_roots[i]);
+                this->path_roots_.add(jit_build::PathRoots::SFPI_ROOT, sfpi_roots[i]);
             }
             log_debug(tt::LogBuildKernels, "Using {} sfpi at {}", i ? "system" : "local", sfpi_roots[i]);
             sfpi_found = true;
@@ -862,10 +862,13 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     if (env_.get_rtoptions().get_streaming_profiler_enabled()) {
         // Firmware has no JitBuildSettings; its source identity is the source path itself plus the target,
         // which is stable across build configs (out_dir is not -- it carries the build key, and keying on it
-        // would mint a fresh tu_id per config for the same source).
-        const std::string source_id = (settings != nullptr)
-                                          ? settings->get_observability_event_src_id() + '\x1f' + this->target_name_
-                                          : "fw\x1f" + this->srcs_[src_index] + '\x1f' + this->target_name_;
+        // would mint a fresh tu_id per config for the same source). The registry is part of the cache, so a
+        // relocatable cache keys it by root-relative paths too.
+        const auto& roots = env_.path_roots();
+        const std::string source_id =
+            (settings != nullptr)
+                ? roots.relocatable(settings->get_observability_event_src_id()) + '\x1f' + this->target_name_
+                : "fw\x1f" + roots.relocatable(this->srcs_[src_index]) + '\x1f' + this->target_name_;
         const uint32_t tu_id =
             get_or_assign_profiler_tu_id(env_.get_out_root_path() + ".observability_event_tu_ids", source_id);
         defines.push_back(fmt::format("-DTT_PROFILER_TU_ID={}", tu_id));

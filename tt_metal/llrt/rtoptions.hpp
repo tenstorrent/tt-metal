@@ -431,8 +431,8 @@ class RunTimeOptions {
 
     // Force JIT compile even if dependencies are up to date
     bool force_jit_compile = false;
-    // TT_METAL_JIT_RELOCATABLE_CACHE when set, TT_METAL_JIT_PATH_ROOTS as given; see jit_build/path_roots.hpp.
-    std::optional<bool> jit_relocatable_cache;
+    // TT_METAL_JIT_RELOCATABLE_CACHE and TT_METAL_JIT_PATH_ROOTS; see jit_build/path_roots.hpp.
+    bool jit_relocatable_cache = false;
     std::string jit_path_roots;
 
     // Store command queues in device DRAM
@@ -715,6 +715,9 @@ public:
             default: return "";
         }
     }
+    // For a relocatable JIT cache, compute_build_key() relocates the path in this string, which it
+    // finds at the first '/' (PathRoots::relocatable_text). Keep the BRISC firmware header the only
+    // text here that can hold one.
     std::string get_compile_hash_string() const {
         std::string compile_hash_str = fmt::format(
             "{}_{}_{}_{}_{}_{}_{}_{}_{}",
@@ -1092,8 +1095,8 @@ public:
     bool get_force_jit_compile() const { return force_jit_compile; }
     void set_force_jit_compile(bool enable) { force_jit_compile = enable; }
 
-    std::optional<bool> get_jit_relocatable_cache() const { return jit_relocatable_cache; }
-    void set_jit_relocatable_cache(std::optional<bool> enable) { jit_relocatable_cache = enable; }
+    bool get_jit_relocatable_cache() const { return jit_relocatable_cache; }
+    void set_jit_relocatable_cache(bool enable) { jit_relocatable_cache = enable; }
     const std::string& get_jit_path_roots() const { return jit_path_roots; }
     void set_jit_path_roots(std::string roots) { jit_path_roots = std::move(roots); }
 

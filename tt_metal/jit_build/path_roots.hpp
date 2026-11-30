@@ -30,14 +30,17 @@ inline constexpr std::string_view RELOCATABLE_CACHE_MARKER = ".tt-metal-jit-relo
 // An instance with no roots leaves every path as it is, which is the default.
 class PathRoots {
 public:
+    // The toolchain root, which JitBuildEnv adds once it has found the toolchain.
+    static constexpr std::string_view SFPI_ROOT = "SFPI";
+
     // The roots of a relocatable cache: CACHE (the cache directory), ROOT (the tt-metal runtime
-    // root) and those named in TT_METAL_JIT_PATH_ROOTS. JitBuildEnv adds SFPI (the toolchain).
+    // root) and those named in TT_METAL_JIT_PATH_ROOTS, which cannot redefine a built-in name.
     // Empty unless the cache directory is relocatable, which TT_METAL_JIT_RELOCATABLE_CACHE=1 makes
-    // it by writing RELOCATABLE_CACHE_MARKER there. A marked cache is relocatable for every later
-    // process unless that process sets TT_METAL_JIT_RELOCATABLE_CACHE=0.
+    // it by writing RELOCATABLE_CACHE_MARKER there. The mode belongs to the directory: every
+    // process that opens a marked cache uses it as relocatable.
     static PathRoots from_rtoptions(const tt::llrt::RunTimeOptions& rtoptions);
 
-    // The first root added with a given name or path wins.
+    // The first root added with a given name or path wins; a later one is ignored with a warning.
     void add(std::string_view name, std::string_view path);
     bool empty() const { return roots_.empty(); }
 

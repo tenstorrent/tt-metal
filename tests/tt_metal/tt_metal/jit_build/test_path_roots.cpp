@@ -9,7 +9,10 @@
 #include <optional>
 #include <string>
 
+#include "jit_build/build.hpp"
+#include "jit_build/jit_device_config.hpp"
 #include "jit_build/path_roots.hpp"
+#include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
 
 namespace tt::jit_build {
@@ -37,45 +40,92 @@ TEST(JitPathRootsTest, FlagStringPathsAreRelocated) {
         "-O2 -I. -I${ROOT}/hw/inc -Wl,--just-symbols=${ROOT}/fw.elf -L/opt/lib ");
 }
 
-TEST(JitPathRootsTest, NoRootsLeavePathsAsTheyAre) {
-    const PathRoots roots;
-    EXPECT_TRUE(roots.empty());
-    EXPECT_EQ(roots.relocatable("/work/k.cpp"), "/work/k.cpp");
-    EXPECT_EQ(roots.relocatable_text("-I/work/inc"), "-I/work/inc");
-}
+namespace fs = std::filesystem;
+
+// Sets an environment variable until the end of the scope.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const std::string& value) : name_(name) {
+        if (const char* previous = std::getenv(name)) {
+            previous_ = previous;
+        }
+        setenv(name, value.c_str(), 1);
+    }
+    ~ScopedEnv() { previous_ ? setenv(name_, previous_->c_str(), 1) : unsetenv(name_); }
+
+private:
+    const char* name_;
+    std::optional<std::string> previous_;
+};
+
+// Gives each test an empty directory to keep caches in.
+class JitRelocatableCacheTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        auto pattern = (fs::temp_directory_path() / "jit_path_roots_XXXXXX").string();
+        ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+        dir_ = pattern;
+    }
+    void TearDown() override { fs::remove_all(dir_); }
+
+    fs::path dir_;
+};
 
 // The mode belongs to the cache directory: asking for it marks the directory, and a marked
 // directory is relocatable for a process that asks for nothing.
-TEST(JitPathRootsTest, CacheDirectoryIsRelocatableOnceMarked) {
-    namespace fs = std::filesystem;
-    auto pattern = (fs::temp_directory_path() / "jit_path_roots_XXXXXX").string();
-    const char* directory = mkdtemp(pattern.data());
-    ASSERT_NE(directory, nullptr);
-    const fs::path cache_dir = directory;
-
-    const char* previous = std::getenv("TT_METAL_CACHE");
-    const std::optional<std::string> previous_cache = previous ? std::optional<std::string>(previous) : std::nullopt;
-    setenv("TT_METAL_CACHE", cache_dir.c_str(), 1);
-    const auto roots_when = [](std::optional<bool> requested) {
+TEST_F(JitRelocatableCacheTest, CacheDirectoryIsRelocatableOnceMarked) {
+    const ScopedEnv cache("TT_METAL_CACHE", dir_.string());
+    const auto roots_when = [](bool requested) {
         tt::llrt::RunTimeOptions rtoptions;
         rtoptions.set_jit_relocatable_cache(requested);
-        rtoptions.set_jit_path_roots("APP=/work");
+        rtoptions.set_jit_path_roots("APP=/work::ROOT=/opt:SFPI=/opt:LIB=/lib");
         return PathRoots::from_rtoptions(rtoptions);
     };
 
-    EXPECT_TRUE(roots_when(std::nullopt).empty());
-    EXPECT_FALSE(fs::exists(cache_dir / RELOCATABLE_CACHE_MARKER));
+    EXPECT_TRUE(roots_when(false).empty());
+    EXPECT_FALSE(fs::exists(dir_ / RELOCATABLE_CACHE_MARKER));
 
     const PathRoots requested = roots_when(true);
-    EXPECT_TRUE(fs::exists(cache_dir / RELOCATABLE_CACHE_MARKER));
-    EXPECT_EQ(requested.relocatable((cache_dir / "1234/kernels/k.elf").string()), "${CACHE}/1234/kernels/k.elf");
+    EXPECT_TRUE(fs::exists(dir_ / RELOCATABLE_CACHE_MARKER));
+    EXPECT_EQ(requested.relocatable((dir_ / "1234/kernels/k.elf").string()), "${CACHE}/1234/kernels/k.elf");
     EXPECT_EQ(requested.relocatable("/work/ops/k.cpp"), "${APP}/ops/k.cpp");
+    EXPECT_EQ(requested.relocatable("/lib/k.h"), "${LIB}/k.h");
+    EXPECT_EQ(requested.relocatable("/opt/k.h"), "/opt/k.h");  // built-in names are not redefined
 
-    EXPECT_FALSE(roots_when(std::nullopt).empty());
-    EXPECT_TRUE(roots_when(false).empty());
+    EXPECT_FALSE(roots_when(false).empty());
+}
 
-    previous_cache ? setenv("TT_METAL_CACHE", previous_cache->c_str(), 1) : unsetenv("TT_METAL_CACHE");
-    fs::remove_all(cache_dir);
+// Exposes the recipe stamp (".build_state") of a build target.
+struct StampProbe : tt::tt_metal::JitBuildState {
+    using JitBuildState::JitBuildState;
+    uint64_t stamp() const { return build_state_hash_; }
+};
+
+// The stamp covers the compiler, the flags and the link inputs, which name the toolchain, tt-metal
+// and the cache. In a relocatable cache it does not depend on where those are.
+TEST_F(JitRelocatableCacheTest, RecipeStampDoesNotDependOnWhereTheRootsAre) {
+    using namespace tt::tt_metal;
+    const std::string tt_metal_root = tt::llrt::RunTimeOptions().get_root_dir();
+    const fs::path moved_root = dir_ / "tt-metal";
+    fs::create_directory_symlink(tt_metal_root, moved_root);
+    const auto stamp = [&](const char* cache, const fs::path& root, bool relocatable) {
+        const ScopedEnv cache_env("TT_METAL_CACHE", (dir_ / cache).string());
+        const ScopedEnv root_env("TT_METAL_RUNTIME_ROOT", root.string());
+        tt::llrt::RunTimeOptions rtoptions;
+        rtoptions.set_jit_relocatable_cache(relocatable);
+        const Hal hal(tt::ARCH::BLACKHOLE, false, false, 0, false);
+        const JitDeviceConfig config{.hal = &hal, .arch = tt::ARCH::BLACKHOLE, .max_dfbs = 32};
+        JitBuildEnv env;
+        env.init(1, config, rtoptions, {}, PathRoots::from_rtoptions(rtoptions));
+        const JitBuiltStateConfig kernel{
+            .core_type = HalProgrammableCoreType::TENSIX,
+            .processor_class = HalProcessorClassType::DM,
+            .processor_id = 0};
+        return StampProbe(env, kernel, hal).stamp();
+    };
+
+    EXPECT_NE(stamp("a", tt_metal_root, false), stamp("b", moved_root, false));
+    EXPECT_EQ(stamp("c", tt_metal_root, true), stamp("d", moved_root, true));
 }
 
 }  // namespace tt::jit_build

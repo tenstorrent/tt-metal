@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
-#include <optional>
 #include <system_error>
 
 #include <fmt/format.h>
@@ -26,17 +25,14 @@ bool is_under(std::string_view path, std::string_view prefix) {
 }
 
 // Whether the cache in `cache_dir` is relocatable, marking it first when the caller asks for that.
+// Only the marker's existence is ever read, so processes that mark the same cache do not interfere.
 bool cache_is_relocatable(const tt::llrt::RunTimeOptions& rtoptions, const std::filesystem::path& cache_dir) {
-    const std::optional<bool> requested = rtoptions.get_jit_relocatable_cache();
-    if (requested == false) {
-        return false;
-    }
     const std::filesystem::path marker = cache_dir / RELOCATABLE_CACHE_MARKER;
     std::error_code ec;
     if (std::filesystem::exists(marker, ec)) {
         return true;
     }
-    if (requested != true) {
+    if (!rtoptions.get_jit_relocatable_cache()) {
         return false;
     }
     std::filesystem::create_directories(cache_dir, ec);
@@ -63,9 +59,11 @@ void PathRoots::add(std::string_view name, std::string_view path) {
         return;
     }
     Root root{.token = fmt::format("${{{}}}", name), .path = std::string(path)};
-    const bool defined = std::ranges::any_of(
+    const auto clash = std::ranges::find_if(
         roots_, [&](const Root& other) { return other.token == root.token || other.path == root.path; });
-    if (defined) {
+    if (clash != roots_.end()) {
+        log_warning(
+            tt::LogBuildKernels, "Ignoring JIT path root '{}={}': {} is {}.", name, path, clash->token, clash->path);
         return;
     }
     const auto longer = [&](const Root& other) { return other.path.size() >= root.path.size(); };
@@ -111,8 +109,8 @@ std::string PathRoots::relocatable_text(std::string_view text) const {
 
 PathRoots PathRoots::from_rtoptions(const tt::llrt::RunTimeOptions& rtoptions) {
     PathRoots roots;
-    // The cache root is a string prefix ("<dir>/tt-metal-cache" + "<build_key>/..."), so the
-    // directory that holds a whole cache is its parent.
+    // The cache root is a string prefix ("<dir>/tt-metal-cache" + "<build_key>/...", or the default
+    // "<home>/.cache/tt-metal-cache/" + "<build_key>/..."), so its parent holds a whole cache.
     const std::filesystem::path cache_dir =
         std::filesystem::absolute(std::filesystem::path(tt::tt_metal::get_cache_root(rtoptions)).parent_path());
     if (!cache_is_relocatable(rtoptions, cache_dir)) {
@@ -125,8 +123,17 @@ PathRoots PathRoots::from_rtoptions(const tt::llrt::RunTimeOptions& rtoptions) {
     while (!user_roots.empty()) {
         const std::string_view entry = user_roots.substr(0, user_roots.find(':'));
         user_roots.remove_prefix(std::min(entry.size() + 1, user_roots.size()));
+        if (entry.empty()) {
+            continue;
+        }
         const size_t eq = std::min(entry.find('='), entry.size());
-        roots.add(entry.substr(0, eq), entry.substr(std::min(eq + 1, entry.size())));
+        const std::string_view name = entry.substr(0, eq);
+        // SFPI is added after these, so first-wins would not protect it.
+        if (name == SFPI_ROOT) {
+            log_warning(tt::LogBuildKernels, "Ignoring JIT path root '{}': the name is built in.", entry);
+            continue;
+        }
+        roots.add(name, entry.substr(std::min(eq + 1, entry.size())));
     }
     return roots;
 }

@@ -938,9 +938,9 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // TT_METAL_JIT_RELOCATABLE_CACHE
         // 1 makes the JIT cache directory relocatable: paths in its keys and dependency records are
         // written relative to named roots, so the cache can be used from another location of the
-        // cache, of tt-metal and of the application's sources. The directory is marked, and later
-        // processes use a marked cache the same way without this variable. 0 forces absolute paths.
-        // Default: unset (relocatable only if the cache directory is already marked)
+        // cache, of tt-metal and of the application's sources. The directory is marked, and every
+        // process uses a marked cache the same way, whatever this variable says.
+        // Default: 0 (relocatable only if the cache directory is already marked)
         // Usage: export TT_METAL_JIT_RELOCATABLE_CACHE=1
         case EnvVarID::TT_METAL_JIT_RELOCATABLE_CACHE: this->jit_relocatable_cache = is_env_enabled(value); break;
 
