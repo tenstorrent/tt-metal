@@ -21,7 +21,7 @@ DZ = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(DZ)
 
 
-def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=128):
+def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=128, s3=True, users_per_row=4):
     g = torch.Generator().manual_seed(seed)
     c32 = -(-n // 32) * 32
     lat = {L: (torch.randn(c32 // r, 512, generator=g) * 2).to(torch.bfloat16) for L, r in Z.ZcExporter.RATIO.items()}
@@ -39,13 +39,14 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=12
                    Z.ZcExporter.KEY_CFG[L]: keys[L][lo // r : ce // r].numpy().tobytes()}
             ex.on_layer_ack(L, lo, ce, pre)
     ex.window(rings)
-    s3 = {"taps": {L: torch.randn(128, 5120, generator=g) for L in (37, 38, 39)}, "headin": (torch.randn(4, 5120, generator=g), torch.rand(4, generator=g)),
+    s3_on, s3 = s3, {"taps": {L: torch.randn(128, 5120, generator=g) for L in (37, 38, 39)}, "headin": (torch.randn(4, 5120, generator=g), torch.rand(4, generator=g)),
           "prevcs": {L: torch.randn(1024, generator=g) for L in (2, 8, 14)}}
-    ex.s3(s3)
+    if s3_on:
+        ex.s3(s3)
     # D side: parse frames -> ZcAssembler with the geometry D would send (default_geometry + the test's values), S3 on
-    geom_d = DZ.default_geometry(users_per_row=4, cols=cols, ring_rows=ring_rows)
+    geom_d = DZ.default_geometry(users_per_row=users_per_row, cols=cols, ring_rows=ring_rows)
     geom_d["page_tokens"] = page_tokens
-    A = DZ.ZcAssembler(n, ship_from, layers=range(40), geom=geom_d, s3=True)
+    A = DZ.ZcAssembler(n, ship_from, layers=range(40), geom=geom_d, s3=s3_on)
     for fr in frames:
         ftype, flags, rid, plen, crc = F.unpack_header(fr[:32])
         assert ftype == F.T_REC and rid == 77
@@ -54,12 +55,13 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=12
     assert A.missing() == [], A.missing()[:4]
     end = ex.end_payload()
     bad = [k for k, want in end["digest"].items() if f"{A.digest(*map(int, k.split(':'))):08x}" != want]  # D's _maybe_finish check
-    assert not bad and len(end["digest"]) == 1 + 4 * cols + 80 + 7, (bad[:4], len(end["digest"]))
+    assert not bad and len(end["digest"]) == 1 + 4 * cols + 80 + (7 if s3_on else 0), (bad[:4], len(end["digest"]))
     assert end["total_bytes"] == A.bytes, (end["total_bytes"], A.bytes)
     st = A.state()
-    assert np.array_equal(np.asarray(st.head_x), s3["headin"][0].numpy()) and np.allclose(np.asarray(st.head_pres), s3["headin"][1].numpy())
-    for L in (2, 8, 14):
-        assert np.array_equal(np.asarray(st.prev_cs[L]), s3["prevcs"][L].numpy()), L
+    if s3_on:
+        assert np.array_equal(np.asarray(st.head_x), s3["headin"][0].numpy()) and np.allclose(np.asarray(st.head_pres), s3["headin"][1].numpy())
+        for L in (2, 8, 14):
+            assert np.array_equal(np.asarray(st.prev_cs[L]), s3["prevcs"][L].numpy()), L
     # D's own conversion of the same data
     pages_ref = {L: Z.bf16_to_e4m3_np(lat[L][ship_from // r : n // r].view(torch.int16).numpy().view(np.uint16)) for L, r in Z.ZcExporter.RATIO.items()}  # D's conversion (pfdec port)
     k0, blocks = Z.page_blocks(pages_ref, n, ship_from, page_tokens=page_tokens)
@@ -93,6 +95,17 @@ def test_b32_geometry():
     for n, sf, edges in ((13001, 0, (5120, 10304)), (40001, 1024, (6144, 11264, 16384, 21504, 26624, 31744, 36864, 37312))):
         ex, st = run(n, sf, edges, cols=4, ring_rows=160, page_tokens=256)
         print(f"B=32-style geometry (key_cols 4, ring_rows 160, page_tokens 256) n={n} ship_from={sf}: {ex.counts} -> D assembler complete, state == D conversion")
+
+
+def test_tail_mode_state_at_cap():
+    """first ZC deploy (pf2X 11-30): DS41_PREFILL_END=cap, D runs the tail: P ships the state at today's cap = ((n-1)//512*512)//64*64 (a 64-multiple, often a
+    half page), S3 off, ship_from 0 (D's DHIT off); B=32 geometry (8 users per row, ring_rows 288). D's assembler (s3=False) must be complete with no S3 records."""
+    for n_prompt, edges, align in ((13001, (5120, 10240), 512), (33000, (5120, 10240, 15360, 20480, 25600, 30720), 512), (13001, (5120, 10240), 0), (12100, (5120, 10240), 0)):
+        end = (n_prompt - 1) // align * align if align else n_prompt - 1  # (D's cap_align 512 today; align 0 gives half pages: cap % 128 = 64)
+        cap = end // 64 * 64
+        ex, st = run(cap, 0, edges, ring_rows=288, s3=False, users_per_row=8)
+        assert not any(k.startswith(("9:", "10:", "11:")) for k in ex.end_payload()["digest"])
+        print(f"tail mode n_prompt={n_prompt} align={align} cap={cap} (cap % 128 = {cap % 128}): {ex.counts} -> D assembler (s3=False) complete, state == D conversion")
 
 
 if __name__ == "__main__":

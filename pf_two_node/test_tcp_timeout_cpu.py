@@ -17,6 +17,7 @@ def test_options_applied_to_session_sockets():
 
 
 def test_env_override_and_off(monkeypatch):
+    monkeypatch.setenv("P_TCP_THIN", "0")
     a, b = socket.socket(), socket.socket()
     monkeypatch.setenv("P_TCP_USER_TIMEOUT_MS", "1500")
     assert tune_socket(a)["user_timeout_ms"] == 1500 and a.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 1500
@@ -48,3 +49,13 @@ def test_stalled_peer_fails_fast():
     assert err is not None, "sender never failed"
     assert dt < 20, dt
     print(f"stalled peer: sender failed after {dt:.1f} s with {err!r}")
+
+
+def test_thin_linear_timeouts_on_by_default():
+    """pf2X 11-30: .45's NIC flaps; the control stream must not wait out exponential RTO backoff (13-53 s late PREFILL_REQs)"""
+    a = socket.socket()
+    try:
+        assert tune_socket(a).get("thin_linear_timeouts") == 1
+        assert a.getsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_THIN_LINEAR_TIMEOUTS", 16)) == 1
+    finally:
+        a.close()

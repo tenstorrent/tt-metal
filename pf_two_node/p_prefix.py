@@ -325,7 +325,7 @@ class ResidentStore:
         n = 0
         for i in range(self.n):
             e = self.slots[i]
-            if e is not None and i not in self.busy and not e.pins:
+            if e is not None and i not in self.busy and not getattr(e, "pins", 0):
                 self.slots[i] = None
                 n += 1
         self.stats["flushed"] = self.stats.get("flushed", 0) + n

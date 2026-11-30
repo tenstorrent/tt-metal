@@ -27,6 +27,14 @@ def tune_socket(s, user_timeout_ms=None, keepidle=None, keepintvl=None, keepcnt=
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, intvl)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, cnt)
         applied.update(keepidle=idle, keepintvl=intvl, keepcnt=cnt)
+    if e("P_TCP_THIN", "1") == "1":
+        # pf2X 11-30: .45's NIC flaps (321 link down/up in 12 h); after a flap the sparse control stream waited out exponential RTO backoff (13-53 s late PREFILL_REQs).
+        # TCP_THIN_LINEAR_TIMEOUTS (Linux option 16): a thin stream (< 4 packets in flight) retransmits on linear timeouts for its first 6 retries.
+        try:
+            s.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_THIN_LINEAR_TIMEOUTS", 16), 1)
+            applied["thin_linear_timeouts"] = 1
+        except OSError:
+            pass
     return applied
 
 
