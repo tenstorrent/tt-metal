@@ -1075,6 +1075,7 @@
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4-traced]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_beta_on_glm53_activations" \
           "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_counts_non_finite_rows[blackhole-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_time_at_the_sc4_request[blackhole-8x4]" \
           -vvv --tb=short
     '
   test_type: glm54_components_suite

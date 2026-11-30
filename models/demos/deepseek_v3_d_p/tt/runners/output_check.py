@@ -16,6 +16,7 @@ and counted. Rows never written are zero (the cache is zero-filled), so a slot's
 """
 
 import os
+import time
 
 import torch
 
@@ -95,13 +96,15 @@ def count_nonfinite_rows(
 
 def check_output_finite(rank: int, kv: MlaKvCache, mesh_device, **kwargs) -> None:
     """Log the verdict line and raise on any non-finite row (``count_nonfinite_rows`` arguments)."""
+    t0 = time.perf_counter()
     bad, total = count_nonfinite_rows(kv, mesh_device, **kwargs)
+    elapsed = time.perf_counter() - t0
     slots = kwargs["slot_extents"]
     ok = bad == 0 and total > 0
     # print, not the logger: the CI gate reads this line from the rank log whatever LOGURU_LEVEL a leg sets.
     print(
         f"[pp rank {rank}] {VERDICT} {'ok' if ok else 'FAIL'} nonfinite_rows={bad} rows={total} "
-        f"cache_layer={kwargs['layer']} slots={dict(sorted(slots.items()))}",
+        f"cache_layer={kwargs['layer']} slots={dict(sorted(slots.items()))} elapsed_s={elapsed:.1f}",
         flush=True,
     )
     if not ok:

@@ -107,3 +107,42 @@ def test_output_check_counts_non_finite_rows(mesh_device, capsys, expect_error):
     with expect_error(RuntimeError, "3 of"):
         check_output_finite(0, kv, mesh_device, layer=NUM_LAYERS - 1, **args)
     assert f"{VERDICT} FAIL nonfinite_rows=3" in capsys.readouterr().out
+
+
+# The GLM-5.4 SC4 leg's request: 204 chunks of 5120 tokens into a slot of PREFILL_MAX_SEQ_LEN rows (glm54.json). The
+# check runs on the last rank after the request, inside run_multirank_pcc.sh's 120 s wait for the runner to shut down;
+# half of it is the budget, the rest is for the runner's own teardown.
+SC4_CHUNK, SC4_EXTENT, SC4_SLOT_ROWS = 5120, 204 * 5120, 1064960
+OUTPUT_CHECK_BUDGET_S = 60
+
+
+@pytest.mark.parametrize(
+    "mesh_device",
+    [pytest.param((8, 4), marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"), id="8x4")],
+    indirect=True,
+)
+@pytest.mark.timeout(600)
+def test_output_check_time_at_the_sc4_request(mesh_device, capsys):
+    """The check over the SC4 request's extent (204 chunks, one layer, one slot of an 8x4 stage's scaled-FP8 cache)
+    reads every stored row once and finishes within OUTPUT_CHECK_BUDGET_S; its verdict line prints the time."""
+    if not is_blackhole():
+        pytest.skip("FP8_E4M3 is Blackhole-only")
+    sp, tp = tuple(mesh_device.shape)
+    kv = init_mla_kv_cache(
+        cache_format=MlaKvCacheFormat.SCALED_FP8,
+        hf_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
+        mesh_device=mesh_device,
+        seq_len=SC4_SLOT_ROWS,
+        mesh_shape=[sp, tp],
+        sp_axis=0,
+        num_kvpe_cache_layers=1,
+        num_users=1,
+        tp_axis=1,
+        bank_aligned=True,
+    )
+    args = dict(slot_extents={0: SC4_EXTENT}, chunk_size=SC4_CHUNK, sp_axis=0, tp_axis=1, num_layers=1, layer=0)
+    check_output_finite(0, kv, mesh_device, **args)  # zero-filled: finite
+    line = next(l for l in capsys.readouterr().out.splitlines() if VERDICT in l)
+    elapsed = float(line.rsplit("elapsed_s=", 1)[1])
+    assert f"rows={SC4_EXTENT}" in line, line
+    assert elapsed <= OUTPUT_CHECK_BUDGET_S, f"the output check took {elapsed:.1f} s over the SC4 request: {line}"

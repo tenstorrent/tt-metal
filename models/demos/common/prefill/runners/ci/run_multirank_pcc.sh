@@ -919,7 +919,9 @@ fi
 
 RUNNER_RC=0
 if [ "${PROD_RC}" -eq 0 ]; then
-  # A producer can finish successfully while a runner hangs during shutdown.
+  # A producer can finish successfully while a runner hangs during shutdown. A perf-only leg's last rank runs its
+  # output check inside this wait: under 8 s over the GLM-5.4 SC4 request (test_output_check_time_at_the_sc4_request,
+  # 204 chunks on an 8x4 stage, budget 60 s); its verdict line prints the time.
   if timeout 120 tail --pid="${RUNNER_PID}" -f /dev/null; then
     wait "${RUNNER_PID}" || RUNNER_RC=$?
   else

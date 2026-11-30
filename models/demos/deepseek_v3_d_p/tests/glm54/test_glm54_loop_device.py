@@ -57,6 +57,9 @@ from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
     free_running_tokens,
     reference_streams,
     run_reference,
+    site_errors,
+    step_names,
+    teacher_forced,
 )
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     GLM54ReducedConfig,
@@ -637,11 +640,16 @@ def test_glm54_loop_chunks_on_device(mesh_device, device_params, num_links):
 def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_links):
     """The model-level bar: the tier-1 looped stack runs free on device (each step fed the device's previous output)
     over one slot's prompt in FREE_CHUNKS, against ``glm54_stack_reference`` on the same weights and tokens, chunked
-    the same way. Every stream tap (STREAM_TAPS: prelude out, pass-1 out, gate 1, pass-2 out, gate 2, coda out) over
-    all rows must clear its ``accuracy.BARS["stack.free.<tap>"]`` bar: PCC above, and NRMSE below, the reference's
-    own drift when every layer contribution and gate update carries the device's component error (stack_floor.py,
-    worst of the seeds, minus a margin). Per-chunk values are reported. The input is checked first: the device's
-    embedding rows equal the reference's input."""
+    the same way, over all rows. Two bars, from one composition (stack_floor.py):
+
+    * Sites (``accuracy.BARS["stack.site.<step>"]``): every step teacher-forced over the whole context (the CPU step
+      fed the device's input of that step and chunk, ``teacher_forced``): a layer's contribution and a gate's update
+      within the error the floor's noise assumes at that site.
+    * Taps (``accuracy.BARS["stack.free.<tap>"]``, STREAM_TAPS: prelude out, pass-1 out, gate 1, pass-2 out, gate 2,
+      coda out): PCC above, NRMSE below, and fitted gain within a band around, the reference's own drift when every
+      site carries its error (worst of the seeds, with a margin).
+
+    Per-chunk PCC is reported. The input is checked first: the device's embedding rows equal the reference's input."""
     if not is_blackhole():
         pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
     t0 = time.perf_counter()
@@ -657,7 +665,8 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
     )
     _stage("transformer built", t0)
 
-    device = {name: [] for name in ["embed", *STREAM_TAPS]}
+    steps = step_names(config)
+    device = {name: [] for name in ["embed", *steps]}
     for start, end in FREE_CHUNKS:
         padded = torch.zeros(CHUNK, dtype=torch.int64)
         padded[: end - start] = tokens[start:end]
@@ -697,7 +706,12 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
 
     reference = reference_streams(run_reference(config, weights, x, chunk))
     _stage("reference stack done", t0)
-    failures = []
+    with teacher_forced(config, device, FREE_CHUNKS) as forced:
+        run_reference(config, weights, x, chunk)
+    _stage("teacher-forced steps done", t0)
+    sites, failures = site_errors(config, device, forced, {name: BARS[f"stack.site.{name}"] for name in steps})
+    for name, metrics in sites.items():
+        logger.info(f"teacher-forced site {name}: {metrics}")
     for name in STREAM_TAPS:
         metrics, fails = check(f"free-running {name}", reference[name], device[name], BARS[f"stack.free.{name}"])
         per_chunk = [pearson(reference[name][s:e], device[name][s:e]) for s, e in FREE_CHUNKS]

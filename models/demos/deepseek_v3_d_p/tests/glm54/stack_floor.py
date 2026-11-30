@@ -1,20 +1,22 @@
-# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
-# SPDX-License-Identifier: Apache-2.0
-
 """The free-running GLM-5.4 stack's accuracy floor: how far ``glm54_stack_reference`` drifts from itself when every
 component output carries the error the device's components carry.
 
 Composition bar (ai-knowledge "Composition bars derive from component bars through reference self-noise"): add
 Gaussian noise to each layer's contribution (output - input) and each damp gate's update (x_k - x_{k-1}), with
-relative RMS equal to that component's error, run the chained stack, and score each stream tap against the clean
+relative RMS equal to that SITE's error, run the chained stack, and score each stream tap against the clean
 reference with the same metrics as the device. The worst of N seeds, minus a margin, is the floor the free-running
-device must clear (``accuracy.BARS["stack.free.*"]``). The noise is calibrated from component-level device
-measurements (teacher-forced layer and gate checks), never from the free-running result it gates.
+device must clear (``accuracy.BARS["stack.free.*"]``).
 
-Also measures the faults the bar exists for, run through the same reference: a skipped gate, swapped gate weights,
-pass 2 without its window carry, the last chunk on empty caches (cross-chunk state lost). Run (CPU only, about 23 GB of RAM for the tier-1 weights):
+Each site's error is its own teacher-forced component error on device over the whole sequence (``teacher_forced``:
+every CPU step fed the device's input of that step, chunk by chunk, caches and top-k built from device inputs), the
+same measurement ``test_glm54_stack_free_running_on_device`` gates per site (``accuracy.BARS["stack.site.*"]``), never
+the free-running taps the floor gates.
 
-    python -m models.demos.deepseek_v3_d_p.tests.glm54.stack_floor --seeds 5 --layer-noise 0.15 --gate-noise 0.03
+Also scores faults through the same reference: gate 2 skipped, pass 2 without its window carry, and the last chunk on
+empty caches (cross-chunk state lost). Run (CPU only, about 23 GB of RAM for the tier-1 weights, ~4 min per stack):
+
+    python -m models.demos.deepseek_v3_d_p.tests.glm54.stack_floor --seeds 5 --faults --out floor.json \
+        --site-noise layer_0=0.24 layer_1=0.3 ...   # one level per step name (step_names), from the site checks
 """
 
 import argparse
@@ -28,6 +30,7 @@ from loguru import logger
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import glm54_stack_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import loop as loop_ref
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import loop_schedule
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import Bar, check
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config, glm54_tier1_weights
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
@@ -65,6 +68,52 @@ def score_streams(expected: dict, actual: dict) -> dict[str, dict]:
     return {name: check(name, expected[name], actual[name], UNGATED)[0] for name in STREAM_TAPS}
 
 
+def step_names(config) -> list[str]:
+    """The stack's steps in execution order, named as the device's intermediates: layer_<L> (prelude, pass 1, coda),
+    layer_<L>.pass2 (pass 2), gate<k>."""
+    names = []
+    for s in loop_schedule(
+        config.num_hidden_layers, config.loop_first_layer, config.loop_last_layer, config.loop_count
+    ):
+        if s.kind == "gate":
+            names.append(f"gate{s.loop_pass}")
+        else:
+            names.append(f"layer_{s.layer}" if s.loop_pass <= 1 else f"layer_{s.layer}.pass{s.loop_pass}")
+    return names
+
+
+def step_inputs(config) -> dict[str, tuple[str, ...]]:
+    """Each step's device inputs by name: a layer reads the previous step (the embedding first); a gate reads its pass
+    input (the step before the pass's first layer) and its pass output (the previous step)."""
+    names, inputs, pass_in = step_names(config), {}, None
+    schedule = loop_schedule(
+        config.num_hidden_layers, config.loop_first_layer, config.loop_last_layer, config.loop_count
+    )
+    for k, (name, s) in enumerate(zip(names, schedule)):
+        prev = names[k - 1] if k else "embed"
+        if s.kind == "gate":
+            inputs[name] = (pass_in, prev)
+            pass_in = None
+        else:
+            if s.loop_pass and pass_in is None:
+                pass_in = prev
+            inputs[name] = (prev,)
+    return inputs
+
+
+class _StepCounter:
+    """Which step and chunk the n-th call of a patched reference step is: the stack calls its steps in schedule order,
+    chunk after chunk."""
+
+    def __init__(self, config):
+        self.names, self.calls = step_names(config), 0
+
+    def next(self) -> tuple[int, str]:
+        chunk, step = divmod(self.calls, len(self.names))
+        self.calls += 1
+        return chunk, self.names[step]
+
+
 def _noisy(t: torch.Tensor, base: torch.Tensor, level: float, g: torch.Generator) -> torch.Tensor:
     """``t`` with Gaussian noise added to its increment over ``base``, of relative RMS ``level`` per row."""
     delta = (t.float() - base.float())[0]  # [S, hidden]
@@ -73,35 +122,54 @@ def _noisy(t: torch.Tensor, base: torch.Tensor, level: float, g: torch.Generator
     return (t.float() + noise.unsqueeze(0)).to(t.dtype)
 
 
-@contextlib.contextmanager
-def component_noise(layer_noise: float, gate_noise: float, seed: int):
-    """Inside: every reference layer's contribution and gate update gets relative noise (per row, Gaussian)."""
-    g = torch.Generator().manual_seed(seed)
+def _patch_steps(config, layer_step, gate_step) -> dict[str, Callable]:
+    """Patches routing every reference step through ``layer_step(name, x, run)`` / ``gate_step(name, x_prev, h,
+    run)``, where ``run(x)`` / ``run(x_prev, h)`` runs the original step and returns its output tensor."""
+    counter = _StepCounter(config)
     layer, pass2, gate = (
         loop_ref.glm_decoder_layer_reference,
         loop_ref.glm54_pass2_layer_reference,
         loop_ref.damp_gate_reference,
     )
 
-    def noisy_layer(config, cache, attn_norm, ffn_norm, x, *args, **kwargs):
-        out, *rest = layer(config, cache, attn_norm, ffn_norm, x, *args, **kwargs)
-        return (_noisy(out, x, layer_noise, g), *rest)
+    def patched_layer(config, cache, attn_norm, ffn_norm, x, *args, **kwargs):
+        chunk, name = counter.next()
+        rest = []
 
-    def noisy_pass2(config, attention, attn_norm, ffn_norm, x, **kwargs):
-        res = pass2(config, attention, attn_norm, ffn_norm, x, **kwargs)
-        return res._replace(output=_noisy(res.output, x, layer_noise, g))
+        def run(x_in):
+            out, *more = layer(config, cache, attn_norm, ffn_norm, x_in, *args, **kwargs)
+            rest[:] = more
+            return out
 
-    def noisy_gate(x_prev, h, **kwargs):
-        out, beta = gate(x_prev, h, **kwargs)
-        return _noisy(out, x_prev, gate_noise, g), beta
+        return (layer_step(chunk, name, x, run), *rest)
 
-    patches = {
-        "glm_decoder_layer_reference": noisy_layer,
-        "glm54_pass2_layer_reference": noisy_pass2,
-        "damp_gate_reference": noisy_gate,
+    def patched_pass2(config, attention, attn_norm, ffn_norm, x, **kwargs):
+        chunk, name = counter.next()
+        result = []
+
+        def run(x_in):
+            result[:] = [pass2(config, attention, attn_norm, ffn_norm, x_in, **kwargs)]
+            return result[0].output
+
+        out = layer_step(chunk, name, x, run)
+        return result[0]._replace(output=out)
+
+    def patched_gate(x_prev, h, **kwargs):
+        chunk, name = counter.next()
+        beta = []
+
+        def run(xp, hk):
+            out, b = gate(xp, hk, **kwargs)
+            beta[:] = [b]
+            return out
+
+        return gate_step(chunk, name, x_prev, h, run), beta[0]
+
+    return {
+        "glm_decoder_layer_reference": patched_layer,
+        "glm54_pass2_layer_reference": patched_pass2,
+        "damp_gate_reference": patched_gate,
     }
-    with _patched(patches):
-        yield
 
 
 @contextlib.contextmanager
@@ -114,6 +182,66 @@ def _patched(patches: dict[str, Callable]):
     finally:
         for k, v in saved.items():
             setattr(loop_ref, k, v)
+
+
+@contextlib.contextmanager
+def component_noise(config, levels: dict[str, float], seed: int):
+    """Inside: each reference step's contribution (layer) or update (gate) gets Gaussian noise of relative RMS
+    ``levels[step name]`` per row."""
+    g = torch.Generator().manual_seed(seed)
+
+    def layer_step(chunk, name, x, run):
+        return _noisy(run(x), x, levels[name], g)
+
+    def gate_step(chunk, name, x_prev, h, run):
+        return _noisy(run(x_prev, h), x_prev, levels[name], g)
+
+    with _patched(_patch_steps(config, layer_step, gate_step)):
+        yield
+
+
+@contextlib.contextmanager
+def teacher_forced(config, device: dict[str, torch.Tensor], chunks: list[tuple[int, int]]):
+    """Inside: every reference step runs on the device's input of that step and chunk (``step_inputs``, rows of
+    ``device[name]`` [S, hidden]); yields {step name: [S, hidden] FP32 output}, filled as the stack runs. Caches,
+    top-k sets and window carries build from device inputs, so each step is the CPU's answer to the device's own
+    input over the whole context."""
+    inputs, outputs = step_inputs(config), {}
+
+    def rows(name, chunk, like):
+        start, end = chunks[chunk]
+        return device[name][start:end].unsqueeze(0).to(like.dtype)
+
+    def keep(name, out):
+        outputs.setdefault(name, []).append(out[0].float())
+        return out
+
+    def layer_step(chunk, name, x, run):
+        return keep(name, run(rows(inputs[name][0], chunk, x)))
+
+    def gate_step(chunk, name, x_prev, h, run):
+        pass_in, pass_out = inputs[name]
+        out = run(rows(pass_in, chunk, x_prev), rows(pass_out, chunk, h))
+        keep(name, out.to(h.dtype))  # the stack carries x_k in its stream dtype, as the device does
+        return out
+
+    joined = {}
+    with _patched(_patch_steps(config, layer_step, gate_step)):
+        yield joined
+    joined.update({name: torch.cat(parts) for name, parts in outputs.items()})
+
+
+def site_errors(config, device: dict, teacher: dict, bars: dict | None = None) -> tuple[dict, list[str]]:
+    """Each site's component error over all rows: a layer's contribution (output - input) and a gate's update
+    (x_k - pass input), device against the CPU step on the device's input. With ``bars`` ({step name: Bar}) also
+    gated. Returns (metrics per step, failures)."""
+    metrics, failures = {}, []
+    for name, ins in step_inputs(config).items():
+        base = device[ins[0]]
+        m, f = check(f"site {name}", teacher[name] - base, device[name] - base, (bars or {}).get(name, UNGATED))
+        metrics[name] = m
+        failures += f
+    return metrics, failures
 
 
 @contextlib.contextmanager
@@ -177,20 +305,28 @@ def run_reference(config, weights, x: torch.Tensor, chunk: int):
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seeds", type=int, default=5)
-    ap.add_argument("--layer-noise", type=float, required=True, help="relative RMS on each layer's contribution")
-    ap.add_argument("--gate-noise", type=float, required=True, help="relative RMS on each gate's update")
-    ap.add_argument("--faults", action="store_true", help="also score the wiring faults")
+    ap.add_argument(
+        "--site-noise",
+        nargs="+",
+        required=True,
+        metavar="STEP=LEVEL",
+        help="relative RMS noise per step (every step_names entry): a layer's contribution, a gate's update",
+    )
+    ap.add_argument("--faults", action="store_true", help="also score the faults")
     ap.add_argument("--out", required=True, help="JSON results path")
     args = ap.parse_args()
 
     t0 = time.time()
     config, weights, x, chunk = free_running_inputs()
+    levels = {k: float(v) for k, v in (item.split("=") for item in args.site_noise)}
+    if set(levels) != set(step_names(config)):
+        ap.error(f"--site-noise needs exactly the steps {step_names(config)}, got {sorted(levels)}")
     logger.info(f"[+{time.time() - t0:.0f}s] weights ready, {x.shape[1]} tokens in chunks {FREE_CHUNKS}")
     clean = reference_streams(run_reference(config, weights, x, chunk))
     logger.info(f"[+{time.time() - t0:.0f}s] clean reference done")
-    results = {"noise": {"layer": args.layer_noise, "gate": args.gate_noise}, "chunks": FREE_CHUNKS, "seeds": {}}
+    results = {"site_noise": levels, "chunks": FREE_CHUNKS, "seeds": {}}
     for seed in range(args.seeds):
-        with component_noise(args.layer_noise, args.gate_noise, seed):
+        with component_noise(config, levels, seed):
             scores = score_streams(clean, reference_streams(run_reference(config, weights, x, chunk)))
         results["seeds"][seed] = scores
         logger.info(f"[+{time.time() - t0:.0f}s] seed {seed}: {scores}")
