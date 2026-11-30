@@ -1,0 +1,34 @@
+{
+ "status": "done",
+ "outcome": "landed",
+ "artifacts": [
+  "ltx-rt 983cab267a14673308665483a2dbda2194e650c6 (commits 84177bc268e, e228d1598d4, 983cab267a1)",
+  "tt-project/state/pushes/t1025-20261130-034645-2886857.json",
+  "/home/smarton/fasth3/private/sol-mystic-ref-sheet/m025/t2va-can/index.html",
+  "/home/smarton/fasth3/private/sol-mystic-ref-sheet/m025/t2va-can/play/",
+  "/home/smarton/fasth3/private/sol-mystic-ref-sheet/m025/t2va-can/clips/",
+  "/home/smarton/fasth3/private/sol-mystic-ref-sheet/m025/t2va-can/crops/",
+  "/home/smarton/fasth3/data/t1025/post/cells.txt",
+  "/home/smarton/fasth3/data/t1025/post/can-tally.txt",
+  "/home/smarton/fasth3/data/t1025/post-old/can-tally.txt",
+  "tt-project/t1025/NOTES.md"
+ ],
+ "metrics": {
+  "clips_rendered": 40,
+  "broker_jobs": "blx04 498, 502, 505",
+  "added_lines": 37,
+  "host_suite": "261 passed, 1 skipped",
+  "landed_pst": "19:49 PST 2026-11-29"
+ },
+ "tried": [
+  {"title": "Start frame, 10 s, 8 steps: Sol against dense on the can", "outcome": "rejected", "result": "both readers 4 of 4 pairs against Sol; now dense (84177bc268e); +2.6 s a clip"},
+  {"title": "Start frame, 6 s, 8 steps: Sol against dense on the can", "outcome": "rejected", "result": "readers 3/0 and 3/1 against Sol, label pairs; now dense (e228d1598d4); +1.1 s a clip"},
+  {"title": "Text, 10 s, 8 steps: Sol against dense on the can", "outcome": "kept", "result": "readers 1/0 and 1/1; VBench within spread; Sol stays, 13.37 s against 16.05 s dense"},
+  {"title": "Start frame, 10 s, 4 steps: Sol against dense on the can", "outcome": "kept", "result": "both readers 2/1, passes by one pair; Sol stays, 8.70 s against 9.15 s dense"},
+  {"title": "Text, 10 s, 4 steps: Sol against dense on the can", "outcome": "rejected", "result": "readers 2/0 and 3/0 against Sol, label pairs; Sol now up to 6 s only (983cab267a1); +0.6 s a clip at 10 s"}
+ ],
+ "context_gaps": [
+  "The spec did not say whether a cell that fails at 10 s, with no look at 6 s, stops at 6 s or goes dense at every length. I stopped text jobs at 4 steps at 6 s (as the ref2va entries do) and name 6 s as not checked.",
+  "No URL form for the private sheet folder was given, so the hand-off gives file paths."
+ ]
+}

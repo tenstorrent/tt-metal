@@ -101,3 +101,24 @@ Sent: sulphur note f9157c63cbe81fe6 (8-step result, 19:47 PST). Scoring streams 
 state/runs/3715/) fill post/vb/; `python_env/bin/python -I tt-project/t1025/first1025.py table` rewrites cells.txt.
 Next: landed note once the push ends; the 4-step note to sulphur once i2v-10s-4's VBench is in (imaging "lower" =
 the cell fails: one more commit lowering `("image", 4)`); result.json.
+
+## Run 3715, later (appended 20:03 PST 11-29; the rule section, lines 5-60, is unchanged)
+
+Correction to the heading above: that section was written at 19:48 PST, not 19:52 PST.
+- Landed: ltx-rt 983cab267a14 at 19:49 PST 11-29 (push 19:46:45-19:49:04 PST, marker
+  tt-project/state/pushes/t1025-20261130-034645-2886857.json; landed note posted). No device job is left.
+- t2va-mystic-i2v-10s-4, VBench on 8 of 8 clips (20:03 PST), dense / default: subject 0.8542 / 0.8535, background
+  0.9142 / 0.9138, imaging 0.7351 / 0.7346 (gap -0.0005, dense's seed sd 0.0195): all within spread. PASS; the
+  `("image", 4)` entry stays at 15 s (only 10 s was looked at).
+- t2va-mystic-t2v-10s-4, VBench on 8 of 8 clips: subject 0.9674 / 0.9674, background 0.9572 / 0.9531, imaging
+  0.7087 / 0.7085: all within spread. VBench does not see the softer print the readers marked; the cell fails by the look.
+- Sulphur: notes f9157c63cbe81fe6 (8-step cells, 19:47 PST), e9262322369d2c5d (4-step cells and the landing) and
+  88e25600e6b9b711 (start frame 4 steps passes, 20:04 PST), all replies to its note 96220e56716d9f7b.
+- For user message 1731 (orders o271 and o272, coordinator update 19:51 PST: "each individual video to be playable on
+  its own"): the sheet has clips/ (the 40 single clips with sound, hard links to the data folder, named
+  <cell>_<dense|sol>_s<seed>.mp4) and index.html (`done1025.py page`). The rank-1 render of the old test cases is
+  another task's: nothing was started for it here.
+- Hand-off: `python_env/bin/python -I tt-project/t1025/done1025.py result <run dir>` (from the project root, after
+  `first1025.py table`) builds result.json from post/cells.json, handoff1025.md (the texts) and handoff1025.json.
+- Left at this line: VBench of t2va-mystic-i2v-10s-8 and t2va-mystic-i2v-6s-8 (both fail by the look; streams
+  vb1025-1..4 are scoring them, expected about 20:20 PST); then the obligation receipts (o225, o93) and result.json.
