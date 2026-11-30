@@ -469,6 +469,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
             tl = {}
             wfail = []
 
+            prof0 = [dict(tr.prof)]
+
             def worker(jobs=jobs, sender=sender, tl=tl, wfail=wfail):
                 while True:
                     it = jobs.get()
@@ -502,6 +504,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 ex_.ack_s = getattr(ex_, "ack_s", 0.0) + time.perf_counter() - _tf1
                             done_q.put(hs_)
                         elif it[0] == "ctl":
+                            prof0[0] = dict(tr.prof)  # finalize profile at the start of the request (worker thread: requests are serial)
                             sender.send(it[1])
                         elif it[0] == "end":
                             _, ex_, rid = it
@@ -522,7 +525,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 "chunk_done_ms": [round((x - v_["t_start"]) * 1e3, 1) for x in v_.get("chunk_done", [])] if CHUNKLOG else [],
                                 "plan": PLAN,
                                 # worker-thread time per request: waiting for the device event, finalize (ttnn.to_torch of the host copies), framing+crc+send (send_s = inside sendall/credit wait)
-                                "export_stats": {"wait_s": round(getattr(ex_, "wait_s", 0.0), 3), "finalize_s": round(getattr(ex_, "fin_s", 0.0), 3), "ack_s": round(getattr(ex_, "ack_s", 0.0), 3), "send_s": round(ex_.send_s, 3)},
+                                "export_stats": {"fin_prof": {k_: round(v_ - prof0[0].get(k_, 0), 3) for k_, v_ in tr.prof.items()}, "wait_s": round(getattr(ex_, "wait_s", 0.0), 3), "finalize_s": round(getattr(ex_, "fin_s", 0.0), 3), "ack_s": round(getattr(ex_, "ack_s", 0.0), 3), "send_s": round(ex_.send_s, 3)},
                                 "resumed_from": v_.get("resumed_from", 0),
                                 "resident_hit": v_.get("resident_hit", False),
                                 "resume_kind": v_.get("resume_kind", "cold"),

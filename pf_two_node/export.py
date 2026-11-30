@@ -93,6 +93,37 @@ class RecordReader:
         return raws[0], sum(r != raws[0] for r in raws[1:]), len(raws)
 
 
+_FIN_POOL = [None, None]
+
+
+def _fin_pool():
+    """P_FINALIZE_THREADS=N (default 0 = serial): thread pool for the finalize of the chunk slabs of one handle (to_torch + torch copies release the GIL)."""
+    n = int(os.environ.get("P_FINALIZE_THREADS", "0"))
+    if n <= 1:
+        return None
+    if _FIN_POOL[0] is None or _FIN_POOL[1] != n:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _FIN_POOL[0], _FIN_POOL[1] = ThreadPoolExecutor(max_workers=n, thread_name_prefix="fin"), n
+    return _FIN_POOL[0]
+
+
+def slab_natural(allc, hs, dedup, tp, r0, r1, view_ok=True):
+    """allc: the mesh composer output [chips, (1,) hs, width] (chip-linear order r * TP + c). -> natural-order rows [r0, r1) as a contiguous 2-D tensor.
+    dedup (TP-striped): chip-linear order IS natural order (a view: no stack, no copy). replicated over TP: one column's copy of every SP row (strided view, one copy by reshape)."""
+    n = allc.shape[0]  # chips (the composer concatenates the per-chip [.., hs, width] tensors on dim 0)
+    w = allc.shape[-1]
+    if view_ok and dedup and tp > 1:
+        nat = allc.reshape(n * hs, w)
+    else:
+        shards = allc.reshape(n, hs, w)
+        if not (dedup and tp > 1):
+            shards = shards[::tp]
+        nat = shards.reshape(shards.shape[0] * hs, w)
+    nat = nat[r0:r1]
+    return nat if nat.is_contiguous() else nat.contiguous()
+
+
 class TtnnReader:
     """Reads one chunk's records of a (config, layer) through ttnn (device slice of the slab's local rows of the chunk, then one DMA read per chip) and
     returns them in natural token order, split into 32-token records. Same bytes as the UMD record reads (checked by the tests), ~DMA speed instead of
@@ -104,6 +135,7 @@ class TtnnReader:
         self.cfg = {cd["name"]: cd for cd in self.c.configs}
         self.t_read = 0.0
         self.nbytes = 0
+        self.prof = {"to_torch_s": 0.0, "convert_s": 0.0, "join_s": 0.0, "bytes": 0, "calls": 0}
 
     def read(self, cfg_id, layer, chunk_idx, n_tokens):
         import torch
@@ -182,26 +214,44 @@ class TtnnReader:
         t0 = time.perf_counter()
         g = self.c.geo
         pre = {}
-        for cfg, c, sl, host in h["hist"]:
+        parts = {}
+        pf = self.prof
+
+        def one(item):
+            cfg, c, sl, host = item
             cd = self.cfg[F.CFG[cfg][0]]
             hs = cd["stripe"] // cd["ratio"]
+            ta = time.perf_counter()
             allc = ttnn.to_torch(host, mesh_composer=ttnn.ConcatMeshToTensor(self.c.mesh, dim=0))
-            shards = list(allc.reshape(allc.shape[0], hs, -1))
+            tb = time.perf_counter()
             if free:
                 dealloc(sl)
-            if not (cd["dedup"] and g.tp > 1):
-                shards = shards[:: g.tp]
-            nat = torch.stack(shards, dim=0).reshape(len(shards) * hs, -1)
             lo, hi = max(h["cs"], c * chunk), min(h["ce"], (c + 1) * chunk)
-            nat = nat[(lo - c * chunk) // cd["ratio"] : (hi - c * chunk) // cd["ratio"]].contiguous()
-            raw = nat.view(torch.uint8).numpy().tobytes()
             rb = F.CFG[cfg][3]
-            assert len(raw) == (hi - lo) // 32 * rb, (cfg, len(raw), lo, hi)
-            if BLOB:  # one bytes object per (cfg, handle): no per-record Python objects (the export worker holds the GIL much less)
-                pre[cfg] = pre[cfg] + raw if cfg in pre else raw
+            nat = slab_natural(allc, hs, cd["dedup"], g.tp, (lo - c * chunk) // cd["ratio"], (hi - c * chunk) // cd["ratio"], view_ok=BLOB)
+            tc = time.perf_counter()
+            arr = nat.view(torch.uint8).numpy()  # no copy: joined once per (cfg, handle) below
+            assert arr.size == (hi - lo) // 32 * rb, (cfg, arr.size, lo, hi)
+            pf["to_torch_s"] += tb - ta
+            pf["convert_s"] += tc - tb
+            pf["bytes"] += arr.size
+            pf["calls"] += 1
+            return cfg, arr, rb
+
+        items = h["hist"]
+        pool = _fin_pool()
+        results = list(pool.map(one, items)) if (pool is not None and len(items) > 1) else [one(it) for it in items]  # P_FINALIZE_THREADS: to_torch (composer gather) and the slab conversion of different chunk slabs in parallel; order kept
+        for cfg, arr, rb in results:
+            if BLOB:
+                parts.setdefault(cfg, []).append(arr)
             else:
+                raw = arr.tobytes()
                 pre.setdefault(cfg, []).extend(raw[i : i + rb] for i in range(0, len(raw), rb))
-            self.nbytes += len(raw)
+            self.nbytes += arr.size
+        td = time.perf_counter()
+        for cfg, lst in parts.items():  # ONE copy per (cfg, handle) (the old `pre[cfg] = pre[cfg] + raw` was quadratic in the number of chunk slabs: 5.4 s for 91 slabs of one cfg)
+            pre[cfg] = lst[0].tobytes() if len(lst) == 1 else b"".join(lst)
+        pf["join_s"] += time.perf_counter() - td
         if h["snap"] is not None:
             sl, host = h["snap"][0], h["snap"][1]
             t = ttnn.to_torch(host).reshape(128, 512).contiguous()

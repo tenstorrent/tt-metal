@@ -1,6 +1,7 @@
 """Wire framing of the two-node P->D state transfer (pf_bringup/TWO_NODE_INTERFACE.md sections 3, 4.3, 4.4). Pure python + stdlib: no ttnn, no torch."""
 import json
 import struct
+import os
 import zlib
 
 MAGIC = b"DSKV"
@@ -63,9 +64,18 @@ def check_payload(flags, crc, payload):
 
 def pack_rec(cfg, layer, pos_start, n_rec, rec_bytes, seq, records, request_id=0, crc=True):
     assert len(records) == n_rec * rec_bytes and 24 + len(records) <= MAX_PAYLOAD
-    return pack_frame(
-        T_REC, REC_SUB.pack(cfg, layer, 0, pos_start, n_rec, rec_bytes, seq, 0) + bytes(records), request_id, crc
-    )
+    if os.environ.get("P_FAST_FRAME", "1") != "1":
+        return pack_frame(
+            T_REC, REC_SUB.pack(cfg, layer, 0, pos_start, n_rec, rec_bytes, seq, 0) + bytes(records), request_id, crc
+        )
+    # one allocation, one copy of the records (the old path copied them 3 times: bytes(records), sub-header + body, header + payload); identical bytes on the wire
+    n = len(records)
+    out = bytearray(HDR.size + 24 + n)
+    REC_SUB.pack_into(out, HDR.size, cfg, layer, 0, pos_start, n_rec, rec_bytes, seq, 0)
+    out[HDR.size + 24 :] = records
+    c = zlib.crc32(memoryview(out)[HDR.size:]) & 0xFFFFFFFF if crc else 0
+    HDR.pack_into(out, 0, MAGIC, VERSION, T_REC, FLAG_CRC if crc else 0, request_id, 24 + n, c)
+    return out
 
 
 def unpack_rec(payload):
