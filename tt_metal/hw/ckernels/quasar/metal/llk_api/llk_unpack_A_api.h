@@ -115,8 +115,7 @@ inline void llk_unpack_A_init(
             static_assert(!unpack_to_dest, "unpack_to_dest is not supported for unary broadcast");
             // The broadcast LLK takes the TensorShape and scales its L1 tile index by the face count itself;
             // it asserts the shapes it does not support (COL and unpack_to_dest need 32x32 tiles).
-            constexpr std::uint32_t unp_sel = unpack_to_dest ? p_unpacr::UNP_A : p_unpacr::UNP_B;
-            _llk_unpack_unary_broadcast_operands_init_<unp_sel, BType, DST_ACCUM_MODE, unpack_to_dest, acc_to_dest>(
+            _llk_unpack_unary_broadcast_operands_init_<BType, DST_ACCUM_MODE, unpack_to_dest, acc_to_dest>(
                 bfd_id, tensor_shape, 1 /*num_tiles*/);
         }
     }
@@ -184,8 +183,7 @@ inline void llk_unpack_A(
         }
     } else {
         static_assert(!unpack_to_dest, "unpack_to_dest is not supported for unary broadcast");
-        constexpr std::uint32_t unp_sel = unpack_to_dest ? p_unpacr::UNP_A : p_unpacr::UNP_B;
-        _llk_unpack_unary_broadcast_operands_<unp_sel, unpack_to_dest>(l1_tile_idx, tensor_shape);
+        _llk_unpack_unary_broadcast_operands_<unpack_to_dest>(l1_tile_idx, tensor_shape);
     }
     WAYPOINT("UPAD");
 }
@@ -264,8 +262,7 @@ inline void llk_unpack_A_block(
             if constexpr (BType == BroadcastType::NONE) {
                 _llk_unpack_unary_operand_<p_unpacr::UNP_A, binary_reuse_dest>(l1_tile_idx, tensor_shape);
             } else {
-                constexpr std::uint32_t unp_sel = unpack_to_dest ? p_unpacr::UNP_A : p_unpacr::UNP_B;
-                _llk_unpack_unary_broadcast_operands_<unp_sel, unpack_to_dest>(l1_tile_idx, tensor_shape);
+                _llk_unpack_unary_broadcast_operands_<unpack_to_dest>(l1_tile_idx, tensor_shape);
             }
             WAYPOINT("UPAD");
         }

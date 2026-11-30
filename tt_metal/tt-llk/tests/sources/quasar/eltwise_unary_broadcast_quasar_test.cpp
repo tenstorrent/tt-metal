@@ -75,8 +75,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
         }
-        _llk_unpack_unary_broadcast_operands_init_<UNPACKER_ENGINE_SEL, BROADCAST_TYPE, is_fp32_dest_acc_en, unpack_to_dest>(
-            bfd_unpack, tensor_shape, num_tiles_per_unpack);
+        _llk_unpack_unary_broadcast_operands_init_<BROADCAST_TYPE, is_fp32_dest_acc_en, unpack_to_dest>(bfd_unpack, tensor_shape, num_tiles_per_unpack);
 
         PROFILER_SYNC();
     }
@@ -117,7 +116,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    _llk_unpack_unary_broadcast_operands_<UNPACKER_ENGINE_SEL, unpack_to_dest>(block * tiles_in_block, tensor_shape);
+                    _llk_unpack_unary_broadcast_operands_<unpack_to_dest>(block * tiles_in_block, tensor_shape);
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_unpack_dest_dvalid_section_done_<dest_sync>();
@@ -138,7 +137,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
                         const std::uint32_t input_tile_idx = (block * tiles_in_block) + tile;
-                        _llk_unpack_unary_broadcast_operands_<UNPACKER_ENGINE_SEL, unpack_to_dest>(input_tile_idx, tensor_shape);
+                        _llk_unpack_unary_broadcast_operands_<unpack_to_dest>(input_tile_idx, tensor_shape);
                     }
                 }
             }

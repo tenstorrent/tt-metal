@@ -20,7 +20,6 @@ using namespace ckernel;
 /**
  * @brief Builds the MOP for unpacking unary broadcast operands.
  *
- * @tparam UNP_SEL: Unpacker select; must be UNP_B unless unpack_to_dest (then UNP_A), values = <p_unpacr::UNP_A/UNP_B>
  * @tparam BROADCAST_TYPE: Broadcast type, values = <COL/ROW/SCALAR>
  * @tparam EN_32BIT_DEST: True if the Dest register is in 32-bit mode, values = <true/false>
  * @tparam unpack_to_dest: When true, unpack targets math dest (UNP_A); otherwise SrcB (UNP_B), values = <true/false>
@@ -30,12 +29,13 @@ using namespace ckernel;
  *        hardware tile per face and take the per-face path. COL and unpack_to_dest require 32x32.
  * @param num_tiles: Outer MOP loop count (tiles to unpack from L1).
  */
-template <std::uint32_t UNP_SEL, BroadcastType BROADCAST_TYPE, bool EN_32BIT_DEST, bool unpack_to_dest = false, bool acc_to_dest = false>
+template <BroadcastType BROADCAST_TYPE, bool EN_32BIT_DEST, bool unpack_to_dest = false, bool acc_to_dest = false>
 inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles)
 {
     static_assert(!(acc_to_dest && unpack_to_dest), "acc_to_dest is not supported when unpacking to dest");
     static_assert((BROADCAST_TYPE != BroadcastType::NONE), "Broadcast type cannot be NONE for this operation");
-
+    // unpack_to_dest unpacks through UNP_A into Dest; otherwise the operand goes to SrcB through UNP_B.
+    constexpr std::uint32_t UNP_SEL = unpack_to_dest ? p_unpacr::UNP_A : p_unpacr::UNP_B;
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     const bool per_face_l1        = num_faces != 1u && num_faces != NUM_FACES;
 
@@ -191,7 +191,6 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
 /**
  * @brief Initializes the unpacker for unary operations with broadcasts.
  *
- * @tparam UNP_SEL: Unpacker resource; must be UNP_B unless unpack_to_dest, values = <p_unpacr::UNP_A/UNP_B>
  * @tparam BROADCAST_TYPE: Broadcast type, values = <COL/ROW/SCALAR>
  * @tparam EN_32BIT_DEST: True if the Dest register is in 32-bit mode, values = <true/false>
  * @tparam unpack_to_dest: Route unpack to dest (UNP_A) vs SrcB (UNP_B), values = <true/false>
@@ -205,7 +204,7 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
  * @note @ref _llk_unpack_unary_broadcast_operands_ is the matching execute call on this thread.
  * @note COL broadcast and unpack_to_dest support only 32x32 tiles; other shapes fail an LLK_ASSERT.
  */
-template <std::uint32_t UNP_SEL, BroadcastType BROADCAST_TYPE, bool EN_32BIT_DEST, bool unpack_to_dest = false, bool acc_to_dest = false>
+template <BroadcastType BROADCAST_TYPE, bool EN_32BIT_DEST, bool unpack_to_dest = false, bool acc_to_dest = false>
 inline void _llk_unpack_unary_broadcast_operands_init_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles)
 {
     const bool full_tile =
@@ -216,27 +215,24 @@ inline void _llk_unpack_unary_broadcast_operands_init_(const std::uint32_t buf_d
 
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
-    _llk_unpack_unary_broadcast_operands_mop_config_<UNP_SEL, BROADCAST_TYPE, EN_32BIT_DEST, unpack_to_dest, acc_to_dest>(buf_desc_id, tensor_shape, num_tiles);
+    _llk_unpack_unary_broadcast_operands_mop_config_<BROADCAST_TYPE, EN_32BIT_DEST, unpack_to_dest, acc_to_dest>(buf_desc_id, tensor_shape, num_tiles);
 }
 
 /**
  * @brief Runs the bank0 unpack MOP for one invocation (sets tile/face indices then executes the replay).
  *
- * @tparam UNP_SEL: Logical unpack select for static checks; counter uses UNP_A when unpack_to_dest, values = <p_unpacr::UNP_A/UNP_B>
  * @tparam unpack_to_dest: Use the UNP_A dest path vs the UNP_B SrcB path, values = <true/false>
  * @param start_l1_tile_idx: Starting tile index in L1, counted in tiles of tensor_shape.
  * @param tensor_shape: Must match the shape passed to init. 32x32 is one hardware tile per tile; two-face shapes are
  *        one hardware tile per face, so the start index is scaled by the face count.
  * @note Call @ref _llk_unpack_unary_broadcast_operands_init_ with matching template args before this function.
  */
-template <std::uint32_t UNP_SEL, bool unpack_to_dest = false>
+template <bool unpack_to_dest = false>
 inline void _llk_unpack_unary_broadcast_operands_(const std::uint32_t start_l1_tile_idx, const TensorShape& tensor_shape)
 {
-    static_assert(
-        unpack_to_dest || (UNP_SEL == p_unpacr::UNP_B),
-        "UNP_SEL must be p_unpacr::UNP_B when unpack_to_dest is false - movA2D broadcast is not working on Quasar");
+    // unpack_to_dest uses UNP_A's counters; the SrcB path uses UNP_B's.
+    constexpr std::uint32_t counter_unp_sel = unpack_to_dest ? p_unpacr::UNP_A : p_unpacr::UNP_B;
 
-    constexpr std::uint32_t counter_unp_sel = unpack_to_dest ? p_unpacr::UNP_A : UNP_SEL;
     const std::uint32_t hw_tiles_per_sw_tile = tensor_shape.total_num_faces() == NUM_FACES ? 1u : tensor_shape.total_num_faces();
     TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, counter_unp_sel, start_l1_tile_idx * hw_tiles_per_sw_tile);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, counter_unp_sel, 0);
