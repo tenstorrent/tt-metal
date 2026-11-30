@@ -76,6 +76,9 @@ class CacheRestripe:
         self.writes = 0
         ready, data_valid = tt_ccl.get_mla_high_bw_gather_semaphores()
         self._semaphores = dict(ready_semaphore=ready, data_valid_semaphore=data_valid)
+        # The per-pass write's copy, compiled HERE (before the model is built and long before any capture): a
+        # program compiled behind a capture can land on what the trace uses (tt_prefill_runtime._prepare_trace).
+        self.write(0)
 
     def _upload(self, start: int):
         import ttnn

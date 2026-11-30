@@ -870,8 +870,7 @@ class PrefillBridge:
                 if own.sparse_kv_push_planner is not None:
                     own.sparse_kv_push_planner.release()
 
-        with self.ccl():
-            steps = (self.runtime.release_trace,) + ((release_own_ccl,) if self.own_ccl else (clear_tt_ccl_cache,))
+        steps = (self.runtime.release_trace,) + ((release_own_ccl,) if self.own_ccl else (clear_tt_ccl_cache,))
         for step in steps:
             try:
                 if self.own_ccl and step is not release_own_ccl:

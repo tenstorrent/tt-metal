@@ -133,23 +133,22 @@ def segments_replay(stack, ids, start, end, say):
     replay, done = c.replay, []
 
     def by_segment(variant=None):
-        k = 0
-        program = c._program if variant is None else getattr(c, "_variants", {}).get(variant, c._program)
-        for kind, payload in program:
-            if kind == c._TRACE:
-                say(f"segment {k} of the second stack's pass [{start}, {end}): replaying")
-                ttnn.execute_trace(bridge.mesh_device, payload, cq_id=c.cq_id, blocking=False)
-                ttnn.synchronize_device(bridge.mesh_device)
-                done.append(k)
-                k += 1
-            elif kind == c._LOAD:
-                bridge.mesh_device.load_sub_device_manager(payload)
-            elif kind == c._CLEAR:
-                bridge.mesh_device.clear_loaded_sub_device_manager()
+        def steps(program):  # (SubDeviceTraceController._replay_steps, with a wait behind every trace segment)
+            for kind, payload in program:
+                if kind == c._TRACE:
+                    say(f"segment {len(done)} of the second stack's pass [{start}, {end}): replaying")
+                    ttnn.execute_trace(bridge.mesh_device, payload, cq_id=c.cq_id, blocking=False)
+                    ttnn.synchronize_device(bridge.mesh_device)
+                    done.append(len(done))
+                elif kind == c._LOAD:
+                    bridge.mesh_device.load_sub_device_manager(payload)
+                elif kind == c._CLEAR:
+                    bridge.mesh_device.clear_loaded_sub_device_manager()
+                elif kind == c._VARIANTS:
+                    steps(payload[variant])
 
-    if hasattr(c, "_variants"):  # (a capture with variants keeps a program a variant: the plain replay is the path)
-        pf(0, start, end, ids)
-        return None
+        steps(c._program)
+
     c.replay = by_segment
     try:
         pf(0, start, end, ids)
@@ -232,7 +231,7 @@ def test_ladder(mesh_device):
         s0 = 0 if own else CTX  # (its own caches: behind nothing; the first's caches: behind the context)
         say(f"NOW the second stack's first replay: [{s0}, {s0 + min(rows2, 1024)}), a wait behind every segment")
         done = segments_replay(second, ids, s0, s0 + min(rows2, 1024), say)
-        say(f"the second stack's first replay returned ({'plain replay: the capture has variants' if done is None else f'{done} segments'})")
+        say(f"the second stack's first replay returned ({done} segments, a wait behind each)")
         # A B A B on one prompt
         total, restart = PROMPT + DELTA, (PROMPT - 1) // 512 * 512
         if own:

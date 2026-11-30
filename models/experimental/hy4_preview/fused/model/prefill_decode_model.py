@@ -306,7 +306,6 @@ class PrefillDecodeModel:
                         **({"mtp_levels": 1} if self.prompt_entries else {}),
                         overlap_dispatch=prefill_overlap,
                         **({} if rows == pb.CHUNK else {"chunk": rows, "cache_chunk": pb.CHUNK}),
-                        **({} if i == 0 or short_caches == "shared" else {"num_users": 1}),
                         **({} if memo is None else {"memo": memo}),
                         **({} if i == 0 else {"own_ccl": True}),
                         **({"caches_from": self.stacks[0]["bridge"]} if i > 0 and short_caches == "shared" else {}),
