@@ -36,6 +36,9 @@ _Static_assert(sizeof(D2HSocketConfig) == 64u, "size");
 
 static volatile D2HSocketConfig* const g_socket_config = (volatile D2HSocketConfig*) kConfigAddr;
 
+// TODO: Move this to a common place so both sending and receiving side agree.
+const uint32_t kPageSizeBytes = 64;
+
 
 static volatile Heartbeat* g_heartbeat = (volatile Heartbeat*)X280_STANDALONE_HEARTBEAT_ADDR;
 const uint64_t g_ticks_per_ms = X280_MTIME_HZ / 1000;
@@ -55,6 +58,31 @@ void heart_beat() {
 // static x280_noc_coord_t g_coords;
 // static uint64_t g_fifo_addr;
 // static uint64_t g_bytes_sent_addr;
+
+
+void wait_for_room(
+    size_t num_pages_to_send
+) {
+    if (num_pages_to_send == 0) {
+        return;
+    }
+
+    size_t num_bytes_required = num_pages_to_send * kPageSizeBytes;
+
+    uint32_t bytes_acked = 0;
+    uint32_t bytes_free = 0;
+    do {
+        heart_beat();
+
+        x280_fence_iorw();
+        bytes_acked = g_socket_config->bytes_acked;
+
+        uint32_t bytes_sent = g_socket_config->bytes_sent;
+        
+        bytes_free = g_socket_config->fifo_size - (bytes_sent - bytes_acked);
+    } while (bytes_free < num_bytes_required;
+
+}
 
 void write_data_to_socket(
     const uint8_t* src_bytes, 
@@ -104,6 +132,7 @@ void write_data_to_socket(
 
     heart_beat();
     *bytes_sent_ptr = total_bytes;
+    g_socket_config->bytes_sent += total_bytes;
     
 cleanup:
     noc_clear_tlb_2m(16);
@@ -162,6 +191,9 @@ int main(uint64_t hartid) {
 
             if (x280_mtime() >= next_work) {
                 next_work += g_ticks_per_2s;
+
+                wait_for_room(1);
+
             }
 
             heart_beat();
