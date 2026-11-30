@@ -44,6 +44,9 @@ inline constexpr uint32_t kGroupTallFromMTiles = 128;
 // past TILE_HW would additionally require widening the device-op validation
 // below and re-checking the per-core L1 budget.
 inline constexpr uint32_t MAX_GLOBAL_EXPERTS = tt::constants::TILE_HW;  // 1024
+// Local experts per chip: the kernels keep local expert ids in uint8_t run-order arrays on the RISC stack
+// (adaptive_chunk::kMaxLocalExperts); wider ids would double those arrays on the small RISC stacks.
+inline constexpr uint32_t MAX_LOCAL_EXPERTS = 256;
 
 // Per-expert FFN activation variant. Selected at the op boundary and baked into
 // the compute kernel via a compile-time define, so each variant caches as a

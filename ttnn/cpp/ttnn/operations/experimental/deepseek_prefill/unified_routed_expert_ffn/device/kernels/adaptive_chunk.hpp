@@ -174,9 +174,13 @@ inline uint32_t count_in_band(uint32_t count_value, uint32_t min_tokens, uint32_
 // Cost: an expert's tile-rows plus kExpertFixedTiles for its fixed work (one ~45 us expert costs as much as ~16
 // tile-rows of 2 x 12x5 groups); an empty expert costs 1.
 inline constexpr uint32_t kExpertFixedTiles = 16;
+// Local expert ids are kept as uint8_t (run-order arrays on the RISC stack); the host caps experts_per_chip to match
+// (MAX_LOCAL_EXPERTS).
+inline constexpr uint32_t kMaxLocalExperts = 256;
 template <uint32_t E, uint32_t NG, typename P>
 inline uint32_t group_experts(
     P counts, P idx, uint32_t min_tokens, uint32_t max_tokens, uint32_t group, uint8_t (&order)[E]) {
+    static_assert(E <= kMaxLocalExperts, "local expert ids must fit uint8_t");
     uint32_t cost[E];
     uint8_t sorted[E];
     for (uint32_t e = 0; e < E; ++e) {

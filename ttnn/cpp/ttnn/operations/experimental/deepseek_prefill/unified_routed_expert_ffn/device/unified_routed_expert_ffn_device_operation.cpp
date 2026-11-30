@@ -334,6 +334,13 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         "experts_per_chip ({}) must be <= idx_table size ({})",
         op.experts_per_chip,
         t.global_expert_idx_table.logical_shape()[-1]);
+    // Past 256 a uint8_t local expert id would wrap (one expert skipped, another run twice). Tensor weights stop at
+    // ~110 experts anyway (3 common runtime args each, 341 max), so this only bounds weight_pages.
+    TT_FATAL(
+        op.experts_per_chip <= MAX_LOCAL_EXPERTS,
+        "experts_per_chip ({}) must be <= {} (local expert ids are 8-bit in the kernels)",
+        op.experts_per_chip,
+        MAX_LOCAL_EXPERTS);
 
     // An inverted band drops every expert down the same count-0 path a genuine skip takes, so the
     // op would run to completion and write nothing rather than fail.
@@ -615,6 +622,16 @@ ttnn::Tensor unified_routed_expert_moe(
     if (x_row_index.has_value()) {
         TT_FATAL(x_row_index->storage_type() == ttnn::StorageType::DEVICE, "x_row_index must be on device");
         TT_FATAL(x_row_index->device() == x.device(), "x_row_index must be on the same mesh device as x");
+    }
+    // Same for table-addressed weights: the kernels read the page table and both sources by DRAM address.
+    for (const auto& [name, tensor] : std::initializer_list<std::pair<const char*, const std::optional<ttnn::Tensor>&>>{
+             {"weight_pages", weight_pages},
+             {"gate_up_weight_source", gate_up_weight_source},
+             {"down_weight_source", down_weight_source}}) {
+        if (tensor.has_value()) {
+            TT_FATAL(tensor->storage_type() == ttnn::StorageType::DEVICE, "{} must be on device", name);
+            TT_FATAL(tensor->device() == x.device(), "{} must be on the same mesh device as x", name);
+        }
     }
     // Weights stored in transposed tiles (ttnn.Tile(..., transpose_tile=True)): the matmuls transpose each weight tile
     // back as they unpack it, as ttnn.matmul does for a transposed in1 tile. Weight tensors carry their tile (checked

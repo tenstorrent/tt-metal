@@ -31,7 +31,9 @@ constexpr uint32_t skip_row = get_compile_time_arg_val(ri_off + 1);
 constexpr uint32_t row_index_aligned_page_size = get_compile_time_arg_val(ri_off + 2);
 // The table's row count: a row index at or past it is not read (a bad index must not read past the table).
 constexpr uint32_t table_rows = get_compile_time_arg_val(ri_off + 3);
-constexpr auto row_index_accessor_args = TensorAccessorArgs<ri_off + 4>();
+// c_0's total page count (every slot of the ring), from the factory: zeroed once below.
+constexpr uint32_t c0_pages = get_compile_time_arg_val(ri_off + 4);
+constexpr auto row_index_accessor_args = TensorAccessorArgs<ri_off + 5>();
 constexpr uint32_t cb_row_index_id = tt::CBIndex::c_5;
 
 constexpr uint32_t TOKENS_PER_CHUNK = 32;
@@ -54,7 +56,6 @@ void kernel_main() {
         CircularBuffer cb_row_index(cb_row_index_id);
         row_index_l1 = cb_row_index.get_write_ptr();
         // Zero all of c_0 once (every slot of the ring) so a skipped slot never hands compute uninitialized bytes.
-        constexpr uint32_t c0_pages = (experts_per_batch == 1 ? 1 : 2 * experts_per_batch) * emb_dim_cb_tiles;
         cb_combine_input.reserve_back(c0_pages);
         noc.async_write_zeros(cb_combine_input, c0_pages * cb_combine_input.get_tile_size());
         noc.write_zeros_l1_barrier();
