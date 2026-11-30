@@ -5,10 +5,11 @@
 // groupnorm_sc_N_1_HW_C_b writer (BRISC; NoC1, NoC0 on the DRAM odd-column cores: program descriptor "NoC pairing").
 //
 // Per block:
-//   gather   : rows 0 (hi) and PARTIAL_LO_ROW (lo) of the 2 local partial tiles (group lanes of S1 / S2) -> rows
-//              2*slot, 2*slot + 1 of the root's cb_gathered_partials tile pair 2*slot/32 (GATHER_ROWS_PER_CORE = 2;
-//              the root's sender-sum matmul adds every row, so hi + lo arrive whole: compute split_hi_lo_vector. 1,
-//              an L1-bound plan: row 0 -> row slot), then a semaphore increment on the root. SHARDED: one pair
+//   gather   : rows 0 (hi) and 1 (lo) of the 2 local partial tiles (group lanes of S1 / S2), one 128 B write per
+//              face -> rows 2*slot, 2*slot + 1 of the root's cb_gathered_partials tile pair 2*slot/32
+//              (GATHER_ROWS_PER_CORE = 2; the root's sender-sum matmul adds every row, so hi + lo arrive whole:
+//              compute split_partial_vector. 1, an L1-bound plan: row 0 -> row slot), then a semaphore increment
+//              on the root. SHARDED: one pair
 //              per image of the unit (R pairs each); a core sends each of its image segments' partials to that
 //              image's pairs and zero rows (from MEM_ZEROS) to the unit images it holds no rows of.
 //   root     : wait for cpi arrivals, publish the gathered tiles to compute; multicast [rstd, mean] per image from
@@ -49,7 +50,6 @@ constexpr uint32_t F32_TILE_BYTES = 4096;
 constexpr uint32_t F32_FACE_BYTES = 1024;
 constexpr uint32_t F32_FACE_ROW_BYTES = 64;  // 16 fp32 lanes
 constexpr uint32_t GATHER_SEMAPHORE_ID = 0;
-constexpr uint32_t PARTIAL_LO_ROW = 4;  // compute's PARTIAL_LO_ROW
 
 // Byte offset of tile row `row`'s first half (lanes 0..15) in a 32x32 fp32 tile; the second half
 // (lanes 16..31) is one face further.
@@ -79,8 +79,8 @@ void kernel_main() {
     constexpr uint32_t VC_LAST = get_compile_time_arg_val(15);
     constexpr uint32_t W_LAST = (VC_LAST + 31) / 32;
     // Refinement 13 debug: gathered rows per sender (CT 16; the plan's gather_rows, which sizes R). 2: each sender's
-    // partial carries every lane as hi (row 0, tf32-exact) + lo (row PARTIAL_LO_ROW) and fills 2 consecutive gathered
-    // rows; 1 (only plans the hi/lo pair would push off L1): row 0 alone, the full fp32 value.
+    // partial carries every lane as hi (row 0, tf32-exact) + lo (row 1) and fills 2 consecutive gathered rows; 1
+    // (only plans the hi/lo pair would push off L1): row 0 alone, the full fp32 value.
     constexpr uint32_t GATHER_ROWS_PER_CORE = get_compile_time_arg_val(16);
     static_assert(GATHER_ROWS_PER_CORE == 1 || GATHER_ROWS_PER_CORE == 2, "gather rows per sender: 1 or 2");
     constexpr auto out_args = TensorAccessorArgs<17>();
@@ -184,7 +184,7 @@ void kernel_main() {
         }
         {
             MaybeDeviceZoneScope("w_gather_send");
-            // Rows 0 (hi) and PARTIAL_LO_ROW (lo) of each partial tile (lanes 0..15 in face 0, 16..31 in face 1) ->
+            // Rows 0 (hi) and 1 (lo) of each partial tile's faces 0 / 1 (lanes 0..15 / 16..31), contiguous ->
             // rows 2*slot, 2*slot + 1 of the image's pair (GATHER_ROWS_PER_CORE 1: row 0 -> row slot); zeros
             // (MEM_ZEROS) for the unit images this core holds no rows of.
             const uint32_t src0 = get_read_ptr(cb_local_partials);
@@ -194,14 +194,10 @@ void kernel_main() {
                 const uint32_t dst = dst_row + i * R * PAIR_BYTES;
                 for (uint32_t k = 0; k < 4; ++k) {
                     const uint32_t off = (k >> 1) * F32_TILE_BYTES + (k & 1) * F32_FACE_BYTES;
-                    const uint32_t lo_off = off + PARTIAL_LO_ROW * F32_FACE_ROW_BYTES;
-                    noc_async_write(own ? src + off : src, get_noc_addr(root_x, root_y, dst + off), F32_FACE_ROW_BYTES);
-                    if constexpr (GATHER_ROWS_PER_CORE == 2) {
-                        noc_async_write(
-                            own ? src + lo_off : src,
-                            get_noc_addr(root_x, root_y, dst + off + F32_FACE_ROW_BYTES),
-                            F32_FACE_ROW_BYTES);
-                    }
+                    noc_async_write(
+                        own ? src + off : src,
+                        get_noc_addr(root_x, root_y, dst + off),
+                        GATHER_ROWS_PER_CORE * F32_FACE_ROW_BYTES);
                 }
             }
             noc_async_write_barrier();  // the rows must land before the root sees the increment

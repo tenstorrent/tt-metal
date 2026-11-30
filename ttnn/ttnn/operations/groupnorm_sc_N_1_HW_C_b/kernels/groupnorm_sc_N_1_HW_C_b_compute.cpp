@@ -11,7 +11,7 @@
 //                         -> S1' = Sigma (x - k), Q2 = Sigma (x - k)^2 in the chan CBs, each lane split into a
 //                         tf32-exact hi (row 0) + lo (row PARTIAL_LO_ROW) so no matmul truncates it
 //   collapse            : matmul(chan row [1 x W], map [W x 1]) -> 2 local partial tiles (row 0 = group lanes' hi,
-//                         row PARTIAL_LO_ROW their lo; the post-compute re-splits row 0)
+//                         row PARTIAL_LO_ROW their lo; the post-compute re-splits row 0 and moves lo to row 1)
 //   combine (root)      : finalize_raw (raw LLK): -k = (-1 tile) x [k row; zeros] into DEST 2 before the gather
 //                         wait, then (-1 tile) x gathered [R x 2] (2 rows per sender: hi, lo; the matmul adds every
 //                         row) -> [-S1', -Q2] in DEST 0/1, finalized in the same
@@ -442,31 +442,45 @@ sfpi_inline void shift_correct_vector() {
 // cleared (tf32-exact, so the FPU reads it whole) on the sums row, lo = v - hi (exact in fp32, |lo| < 2^-10 |v|) on
 // row PARTIAL_LO_ROW. Both matmuls keep rows apart (the collapse) or add every row (the sender sum: the gathered
 // pair holds each sender's hi and lo rows, GATHER_ROWS_PER_CORE), so the sums see v to ~2^-20 whatever the pilot.
-// ACC: lo adds onto the row instead of replacing it (the collapse output already carries the channel lanes' lo sum).
 constexpr uint32_t TF32_HI_MASK = 0xFFFFE000u;  // sign, exponent, the 10 mantissa bits srcA / srcB hold
 constexpr int PARTIAL_LO_ROW = 4;               // row-group 1 of faces 0 / 1: the same lanes as the sums row 0
-template <int I, bool ACC>
+sfpi_inline sfpi::vFloat tf32_hi(const sfpi::vFloat v) {
+    return sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(v) & sfpi::vUInt(TF32_HI_MASK));
+}
+template <int I>
 sfpi_inline void split_hi_lo_vector() {
     const sfpi::vFloat v = sfpi::dst_reg[I];
-    const sfpi::vFloat hi = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(v) & sfpi::vUInt(TF32_HI_MASK));
+    const sfpi::vFloat hi = tf32_hi(v);
     sfpi::dst_reg[I] = hi;
-    constexpr int LO = I + PARTIAL_LO_ROW / 2;  // sfpi index: 2 per row-group of 4 rows
-    if constexpr (ACC) {
-        sfpi::dst_reg[LO] = sfpi::vFloat(sfpi::dst_reg[LO]) + (v - hi);
-    } else {
-        sfpi::dst_reg[LO] = v - hi;
-    }
+    sfpi::dst_reg[I + PARTIAL_LO_ROW / 2] = v - hi;  // sfpi index: 2 per row-group of 4 rows
 }
 // The row-group-0 vectors (faces 0 / 1, both column parities) of the tile at sfpi offset OFF.
-template <int OFF, bool ACC>
+template <int OFF>
 sfpi_inline void split_hi_lo_tile() {
-    split_hi_lo_vector<OFF + 0, ACC>();
-    split_hi_lo_vector<OFF + 1, ACC>();
-    split_hi_lo_vector<OFF + 8, ACC>();
-    split_hi_lo_vector<OFF + 9, ACC>();
+    split_hi_lo_vector<OFF + 0>();
+    split_hi_lo_vector<OFF + 1>();
+    split_hi_lo_vector<OFF + 8>();
+    split_hi_lo_vector<OFF + 9>();
 }
-// The collapse output (one partial tile at DEST 0): re-split its sums row, whose lanes are fp32 sums of hi values.
-sfpi_inline void split_partial_sfpu() { split_hi_lo_tile<0, true>(); }
+// The collapse output (one partial tile at DEST 0; GATHER_ROWS == 2): its sums row holds fp32 sums of hi values, row
+// PARTIAL_LO_ROW the lo sums. Re-split the sums row (its residual joins the lo sum), then move lo to row 1: SFPTRANSP
+// makes subvector (tile row) i of the first register row 0 of register i, so rows 0 / 1 = hi / lo and the writer sends
+// each face's pair as one contiguous 128 B write (rows 2 / 3 = 0, never sent).
+template <int I>
+sfpi_inline void split_partial_vector() {
+    const sfpi::vFloat v = sfpi::dst_reg[I];
+    sfpi::vFloat hi = tf32_hi(v);
+    sfpi::vFloat lo = sfpi::vFloat(sfpi::dst_reg[I + PARTIAL_LO_ROW / 2]) + (v - hi);
+    sfpi::vFloat z2 = 0.0f, z3 = 0.0f, z4 = 0.0f, z5 = 0.0f, z6 = 0.0f, z7 = 0.0f;
+    sfpi::subvec_transp(hi, lo, z2, z3, z4, z5, z6, z7);
+    sfpi::dst_reg[I] = hi;
+}
+sfpi_inline void split_partial_sfpu() {
+    split_partial_vector<0>();
+    split_partial_vector<1>();
+    split_partial_vector<8>();
+    split_partial_vector<9>();
+}
 // GATHER_ROWS == 1: fold the lo row back into the sums row (fp32 add in DEST): the one gathered row carries v whole.
 template <int I>
 sfpi_inline void fold_lo_vector() {
@@ -498,8 +512,8 @@ sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int 
         }
     }
     if (shift) {
-        split_hi_lo_tile<0, false>();   // S at DEST 0
-        split_hi_lo_tile<32, false>();  // Q at DEST 1
+        split_hi_lo_tile<0>();   // S at DEST 0
+        split_hi_lo_tile<32>();  // Q at DEST 1
     }
 }
 #endif
