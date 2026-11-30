@@ -1,4 +1,11 @@
 #!/bin/bash
+# Slurm login node: this machine has no devices; run the probe on the reserved node (see scripts/exabox/README.md).
+# The probe script on stdin goes along (srun forwards stdin).
+_XR="$(dirname "$0")/exabox/xrun"
+if [ -z "${XRUN_BYPASS:-}" ] && [ -x "$_XR" ] && [ "$("$_XR" mode)" = login ]; then
+    exec "$_XR" run "$(printf %q "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")") $(printf '%q ' "$@")"
+fi
+unset _XR
 # tt-probe.sh — Save-and-run inline debug scripts with device safety
 #
 # Drop-in replacement for raw "python3 << 'PYEOF'" heredocs.
@@ -44,8 +51,11 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TRIAGE_SCRIPT="${REPO_DIR}/tools/tt-triage.py"
 TRIAGE_OUT_DIR="${REPO_DIR}/generated/tt-triage"
 TRIAGE_REPORT="${TRIAGE_OUT_DIR}/triage.txt"
-LOCK_FILE="/tmp/tt-device.lock"
-DIRTY_FLAG="/tmp/tt-device.dirty"
+# Device lock, dirty flag and reset targets, per chip set under TT_VISIBLE_DEVICES (see scripts/tt-device-lock.sh).
+. "$(dirname "$(readlink -f "$0")")/tt-device-lock.sh"
+tt_device_lock_setup
+LOCK_FILE="$TT_DEVICE_LOCK_FILE"
+DIRTY_FLAG="$TT_DEVICE_DIRTY_FLAG"
 TRIAGE_LOG="/tmp/tt-probe-triage-$$.log"
 
 # --- Device-lock contention profiling (see run_safe_pytest.sh for details) ---
@@ -211,13 +221,14 @@ fi
 if [[ "$SIM_MODE" == false ]]; then
     exec 9>"$LOCK_FILE"
     echo "TT_PROBE: Waiting for device lock..."
-    flock 9
+    flock "$TT_DEVICE_LOCK_MODE" 9
+    tt_device_lock_chips || { echo "TT_PROBE_ERROR: could not lock chips ${TT_DEVICE_CHIPS[*]}"; exit 3; }
     TT_TIMING_LOCK_ACQUIRED_MS=$(date +%s%3N)
     echo "TT_PROBE: Device lock acquired"
 
     if [[ -f "$DIRTY_FLAG" ]]; then
         echo "TT_PROBE: Device dirty from previous run, resetting..."
-        if ! tt-smi -r; then
+        if ! tt_device_reset; then
             echo "TT_PROBE_ERROR: Device reset failed"
             exit 3
         fi
@@ -286,7 +297,7 @@ fi
 # --- Reset device (hardware only) ---
 if [[ "$SIM_MODE" == false ]]; then
     echo "TT_PROBE: Resetting device..."
-    if tt-smi -r; then
+    if tt_device_reset; then
         sleep 2
         rm -f "$DIRTY_FLAG"
         echo "TT_PROBE: Device reset complete"
