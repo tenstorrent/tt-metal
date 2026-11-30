@@ -73,7 +73,7 @@ ALWI void hadamard_h128_init_short(
         llk_unpack_hadamard_h128_init<h16_descriptor>(h16.l1_address);
     }));
     MATH((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
-    pack_reconfig_data_format<true>(out_cb_id);
+    pack_reconfig_data_format<true, fp32_dest_acc_en>(out_cb_id);
 }
 
 template <bool normalize = true, DataFormat FH, TensorShape SH>
