@@ -9,7 +9,7 @@ FILTER="${1:?usage: run_galaxy_e2e.sh <run_models filename>[,<filename>...]}"
 : "${PIPELINE_DIR:?PIPELINE_DIR must be set to an NFS scratch dir shared with the mpirun rank}"
 export HF_HOME="${HF_HOME:-/mnt/models/huggingface}"
 
-MODEL_CONFIG="${TT_TRAIN_MODEL_CONFIG:-tt-train/scripts/run_models_configs/galaxy.yaml}"
+MODEL_CONFIG="tt-train/scripts/run_models_configs/galaxy.yaml"
 METRICS_DIR="${PIPELINE_DIR}/tt-train-metrics"
 # The rank cannot write $GITHUB_STEP_SUMMARY, so it writes here and we append it after mpirun exits.
 SUMMARY="${PIPELINE_DIR}/tt_train_summary.md"
