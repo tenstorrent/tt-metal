@@ -190,6 +190,7 @@ move.
 **Helps when:** ≤ 256 B per NoC read. 32 B reads (4096 reads/launch): WH B0 147 274 → 79 968 ns = **1.84×** · BH 111 870 → 58 811 ns = **1.90×**; BH 256 B 1.70×.
 **Does not help when:** no flat regime is reachable in this example on either arch — with ≥ 1 KiB reads the gain shrinks to WH B0 **1.38×** (2048 B: 25 041 → 18 182 ns; lowest seen 1.29×) · BH **1.61×** (2048 B: 19 432 → 12 070 ns; 1.60× at 1 KiB). The remaining gain is per-tile barrier latency, which batching reads (`double_buffer`) also removes.
 **Gist:** split disjoint reads across NCRISC and BRISC only when the reader's lifetime scales with read count; otherwise batch reads per barrier first.
+**Same op, every path:** the condition is per RISC-V, not per layout — a padded call, a sharded / ND-sharded `TensorAccessor` source and a multi-page stick are the same situation; keep the split there and let one RISC-V fill pad after its reads. BH p150b, a generated ROW_MAJOR → TILE op on an ND-sharded padded input (192 B reads, 1 440 per Tensix core): split kept 189 µs, split turned off for the padded path 526 µs (**2.8×**).
 **Code:** `examples/split_reader/split_reader.py` — `_create_program_descriptor()` (`make_reader(num_halves)`, `writer_compile_args`); `kernels/gather_writer.cpp` `if constexpr (split_reader)` (host and kernel).
 **See also:** `double_buffer`.
 
