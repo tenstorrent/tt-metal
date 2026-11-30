@@ -1,0 +1,21 @@
+seed 0 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 1675859 bytes
+seed 1 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2227268 bytes
+seed 2 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 1694425 bytes
+seed 3 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2234115 bytes
+seed 4 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 1719017 bytes
+seed 5 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2338114 bytes
+seed 6 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 1563306 bytes
+seed 7 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 3665766 bytes
+seed 8 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 1997605 bytes
+seed 9 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2380065 bytes
+seed 10 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 1515716 bytes
+seed 11 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2322200 bytes
+seed 12 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2439563 bytes
+seed 13 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2563058 bytes
+seed 14 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 1688878 bytes
+seed 15 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2500937 bytes
+seed 16 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 1484437 bytes
+seed 17 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2771692 bytes
+seed 18 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 1684949 bytes
+seed 19 ok: duration 10.157000 s (off 10.157000, on 10.157000), video 1280,366,243 (w,h,frames; off has 243 frames), audio same as off, 2167395 bytes
+PASS 20 of 20
