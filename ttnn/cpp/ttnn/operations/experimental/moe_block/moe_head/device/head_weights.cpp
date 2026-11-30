@@ -85,32 +85,35 @@ HeadDeviceWeights prepare_head_weights(
             std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>>
                 blocks;  // (source, first K row tile, K tiles, first column) + width
             std::vector<uint32_t> widths;
+            // (a block's last latent tiles: the latent's columns from the given one; the rest from the source)
+            std::vector<std::pair<uint32_t, uint32_t>> block_latent;  // (latent tiles, first latent column)
             const uint32_t gate_up_first_column = 2 * sizing.column_first_pair[core_x];
+            uint32_t pair_column = gate_up_first_column, latent_column = sizing.latent_column_first_tile.empty()
+                                                                             ? 0
+                                                                             : sizing.latent_column_first_tile[core_x];
             for (uint32_t gate_up_pass = 0; gate_up_pass < sizing.gate_up_pass_widths[core_x].size(); ++gate_up_pass) {
                 const uint32_t pass_width = sizing.gate_up_pass_widths[core_x][gate_up_pass];
-                uint32_t first_column = gate_up_first_column;
-                for (uint32_t i = 0; i < gate_up_pass; ++i) {
-                    first_column += sizing.gate_up_pass_widths[core_x][i];
-                }
-                uint32_t source = 0;
-                if (gate_up_pass < sizing.gate_up_passes_without_latent &&
-                    first_column + pass_width >
-                        2 * (sizing.column_first_pair[core_x] +
-                             sizing.column_pairs[core_x])) {  // (a dummy pass: the first pair again)
+                const uint32_t latent_width = sizing.gate_up_pass_latent[core_x][gate_up_pass];
+                const uint32_t pair_width = pass_width - latent_width;
+                uint32_t first_column = pair_column;
+                if (pair_width && first_column + pair_width >
+                                      2 * (sizing.column_first_pair[core_x] +
+                                           sizing.column_pairs[core_x])) {  // (a dummy pass: the first pair again)
                     first_column = gate_up_first_column;
-                }
-                if (gate_up_pass >= sizing.gate_up_passes_without_latent) {  // (latent passes: this column's slice of
-                                                                             // the chip's latent columns)
-                    source = 2;
-                    first_column = sizing.latent_column_first_tile[core_x];
-                    for (uint32_t i = sizing.gate_up_passes_without_latent; i < gate_up_pass; ++i) {
-                        first_column += sizing.gate_up_pass_widths[core_x][i];
-                    }
+                } else {
+                    pair_column += pair_width;
                 }
                 for (uint32_t j = 0; j < sizing.num_k_steps; ++j) {
-                    blocks.emplace_back(source, j * sizing.k_step_tiles, sizing.k_step_tiles, first_column);
+                    // (a latent-only pass: this column's slice of the chip's latent columns)
+                    blocks.emplace_back(
+                        pair_width ? 0 : 2,
+                        j * sizing.k_step_tiles,
+                        sizing.k_step_tiles,
+                        pair_width ? first_column : latent_column);
                     widths.push_back(pass_width);
+                    block_latent.emplace_back(pair_width ? latent_width : 0, latent_column);
                 }
+                latent_column += latent_width;
             }
             for (uint32_t down_pass = 0; down_pass < sizing.down_pass_widths[core_x].size(); ++down_pass) {
                 const uint32_t pass_width = sizing.down_pass_widths[core_x][down_pass];
@@ -119,6 +122,7 @@ HeadDeviceWeights prepare_head_weights(
                 for (uint32_t i = 0; i < sizing.down_k_steps; ++i) {
                     blocks.emplace_back(1, i * sizing.down_k_step_tiles, sizing.down_k_step_tiles, first_column);
                     widths.push_back(pass_width);
+                    block_latent.emplace_back(0, 0);
                 }
             }
             for (uint32_t core_y = 0; core_y < sizing.engine_rows; ++core_y) {
@@ -128,16 +132,22 @@ HeadDeviceWeights prepare_head_weights(
                 for (size_t block_index = core_y; block_index < blocks.size(); block_index += sizing.engine_rows) {
                     const auto [block_source, first_k_tile, k_tiles, block_first_column] = blocks[block_index];
                     for (uint32_t k_tile = 0; k_tile < k_tiles; ++k_tile) {
+                        const auto [latent_width, latent_first_column] = block_latent[block_index];
+                        const uint32_t source_width = widths[block_index] - latent_width;
                         for (uint32_t w_tile = 0; w_tile < widths[block_index]; ++w_tile, ++tile) {
+                            const bool latent_tile = w_tile >= source_width;
+                            const uint32_t source = latent_tile ? 2 : block_source;
+                            const uint32_t column_tile =
+                                latent_tile ? latent_first_column + w_tile - source_width : block_first_column + w_tile;
                             for (uint32_t tile_row = 0; tile_row < 32; ++tile_row) {
                                 const size_t row = size_t(slot * sizing.w_own_tiles + tile) * 32 + tile_row;
                                 for (uint32_t tile_column = 0; tile_column < 32; ++tile_column) {
                                     const uint32_t k_row = (first_k_tile + k_tile) * 32 + tile_row,
-                                                   w_column = (block_first_column + w_tile) * 32 + tile_column;
+                                                   w_column = column_tile * 32 + tile_column;
                                     host[row * host_columns + bank * 32 + tile_column] =
-                                        block_source == 0 ? gate_up_value(k_row, w_column)
-                                                          : (block_source == 1 ? down_value(k_row, w_column)
-                                                                               : latent_value(k_row, w_column));
+                                        source == 0 ? gate_up_value(k_row, w_column)
+                                                    : (source == 1 ? down_value(k_row, w_column)
+                                                                   : latent_value(k_row, w_column));
                                 }
                             }
                         }

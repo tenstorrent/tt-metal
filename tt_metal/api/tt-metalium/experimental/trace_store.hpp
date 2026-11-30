@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/mesh_trace_id.hpp>
+#include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 
 namespace tt::tt_metal::distributed {
 class MeshDevice;

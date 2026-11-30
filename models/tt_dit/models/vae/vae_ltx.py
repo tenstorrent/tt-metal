@@ -1851,9 +1851,9 @@ class LTXVideoVAEAdapter:
     Decoder and encoder share ``vae.per_channel_statistics.*`` and the VAE H/W parallel config,
     so a single adapter owns both (mirrors ``WanVAEDecoderAdapter``, which owns just the decoder).
     Either submodule may be ``None`` when the checkpoint lacks the corresponding blocks (or when the
-    encoder has no concrete H/W). ``reload_decoder`` / ``reload_encoder`` are idempotent and driven
-    by the pipeline; ``decoder`` / ``encoder`` expose the underlying ``Module`` for coresident
-    exclusion registration.
+    encoder has no concrete H/W). ``decoder`` / ``encoder`` expose the underlying ``Module``s and
+    ``decoder_spec`` / ``encoder_spec`` their ``cache.load_model`` keywords; ``reload_decoder`` /
+    ``reload_encoder`` (idempotent, driven by the LTX pipeline) load from those specs.
     """
 
     def __init__(
@@ -1950,89 +1950,80 @@ class LTXVideoVAEAdapter:
             self._pcs_cache = read_vae_per_channel_stats(self._checkpoint_path)
         return self._pcs_cache
 
-    def reload_decoder(self) -> None:
-        """Push VAE decoder weights onto the mesh via the disk cache. Blocking-hash subfolder
-        forces re-load when conv3d ``C_in_block`` changes (mirrors Wan). A static load keeps the
-        VAE resident across the audio decode — skip the per-request reload once loaded."""
-        if self._decoder is None or self._decoder.is_loaded():
-            return
-
+    @property
+    def decoder_spec(self) -> dict:
+        """``cache.load_model`` keywords of ``decoder``. The blocking-hash subfolder forces a re-load
+        when conv3d ``C_in_block`` changes (mirrors Wan)."""
+        assert self._decoder is not None
         if isinstance(self._decoder, DiffVAEDecoder):
             # No conv3d blocking to key on, and the remapping (folded statistics, permuted
             # upsample projections) lives on the decoder itself. The parameter layout is keyed
             # because the deterministic block options change which parameters exist (see parameter_layout).
             decoder = self._decoder
-            cache_module.load_model(
-                decoder,
-                model_name=os.path.basename(self._checkpoint_path).removesuffix(".safetensors"),
-                subfolder=f"diffvae/{decoder.parameter_layout()}",
-                parallel_config=self._dit_parallel_config,
-                mesh_shape=tuple(self._mesh_device.shape),
-                mesh_device=self._mesh_device,
-                get_torch_state_dict=lambda: decoder.torch_state_from_checkpoint(self._checkpoint_path),
-            )
-            logger.info("Loaded TTNN DiffVAE decoder")
-            return
+            return {
+                "model_name": os.path.basename(self._checkpoint_path).removesuffix(".safetensors"),
+                "subfolder": f"diffvae/{decoder.parameter_layout()}",
+                "parallel_config": self._dit_parallel_config,
+                "mesh_shape": tuple(self._mesh_device.shape),
+                "mesh_device": self._mesh_device,
+                "get_torch_state_dict": lambda: decoder.torch_state_from_checkpoint(self._checkpoint_path),
+            }
+        blocking_key = conv3d_blocking_hash(self._decoder)
+        return self._spec(subfolder=f"vae_{blocking_key}" if blocking_key else "vae", part="decoder", label="VAE")
 
+    @property
+    def encoder_spec(self) -> dict:
+        """``cache.load_model`` keywords of ``encoder`` (I2V image conditioning). Shares the decoder's
+        ``vae.per_channel_statistics.*``."""
+        assert self._encoder is not None
+        blocking_key = conv3d_blocking_hash(self._encoder)
+        return self._spec(
+            subfolder=f"vae_enc_{blocking_key}" if blocking_key else "vae_enc",
+            part="encoder",
+            label="VAE encoder",
+        )
+
+    def _spec(self, *, subfolder: str, part: str, label: str) -> dict:
         def _state_provider() -> dict[str, torch.Tensor]:
-            logger.info(f"VAE cache miss — loading safetensors: {self._checkpoint_path}")
+            logger.info(f"{label} cache miss — loading safetensors: {self._checkpoint_path}")
             raw = load_file(self._checkpoint_path)
-            vae_state = {}
+            state = {}
             for k, v in raw.items():
-                # Monolith ``vae.decoder.*`` and split-file bare ``decoder.*``.
-                short = _strip_vae_prefix(k, "vae.decoder.", "decoder.")
+                # Monolith ``vae.<part>.*`` and split-file bare ``<part>.*``.
+                short = _strip_vae_prefix(k, f"vae.{part}.", f"{part}.")
                 if short is not None:
-                    vae_state[short] = v
+                    state[short] = v
                     continue
                 pcs = _strip_vae_prefix(k, "vae.per_channel_statistics.", "per_channel_statistics.")
                 if pcs in ("mean-of-means", "std-of-means"):
-                    vae_state[f"per_channel_statistics.{pcs}"] = v
-            return vae_state
+                    state[f"per_channel_statistics.{pcs}"] = v
+            return state
 
-        blocking_key = conv3d_blocking_hash(self._decoder)
-        subfolder = f"vae_{blocking_key}" if blocking_key else "vae"
-        cache_module.load_model(
-            self._decoder,
-            model_name=os.path.basename(self._checkpoint_path).removesuffix(".safetensors"),
-            subfolder=subfolder,
-            parallel_config=self._dit_parallel_config,
-            mesh_shape=tuple(self._mesh_device.shape),
-            mesh_device=self._mesh_device,
-            get_torch_state_dict=_state_provider,
-        )
-        logger.info(f"Loaded TTNN VAE decoder ({len(self.decoder_blocks)} blocks)")
+        return {
+            "model_name": os.path.basename(self._checkpoint_path).removesuffix(".safetensors"),
+            "subfolder": subfolder,
+            "parallel_config": self._dit_parallel_config,
+            "mesh_shape": tuple(self._mesh_device.shape),
+            "mesh_device": self._mesh_device,
+            "get_torch_state_dict": _state_provider,
+        }
+
+    def reload_decoder(self) -> None:
+        """Push VAE decoder weights onto the mesh via the disk cache (``decoder_spec``). A static
+        load keeps the VAE resident across the audio decode — skip the per-request reload once loaded."""
+        if self._decoder is None or self._decoder.is_loaded():
+            return
+        cache_module.load_model(self._decoder, **self.decoder_spec)
+        if isinstance(self._decoder, DiffVAEDecoder):
+            logger.info("Loaded TTNN DiffVAE decoder")
+        else:
+            logger.info(f"Loaded TTNN VAE decoder ({len(self.decoder_blocks)} blocks)")
 
     def reload_encoder(self) -> None:
-        """Push VAE encoder weights onto the mesh (I2V image conditioning). Mirrors
-        ``reload_decoder``; shares the decoder's ``vae.per_channel_statistics.*``."""
+        """Push VAE encoder weights onto the mesh (I2V image conditioning) via ``encoder_spec``."""
         if self._encoder is None or self._encoder.is_loaded():
             return
-
-        def _state_provider() -> dict[str, torch.Tensor]:
-            logger.info(f"VAE encoder cache miss — loading safetensors: {self._checkpoint_path}")
-            raw = load_file(self._checkpoint_path)
-            enc_state = {}
-            for k, v in raw.items():
-                short = _strip_vae_prefix(k, "vae.encoder.", "encoder.")
-                if short is not None:
-                    enc_state[short] = v
-                    continue
-                pcs = _strip_vae_prefix(k, "vae.per_channel_statistics.", "per_channel_statistics.")
-                if pcs in ("mean-of-means", "std-of-means"):
-                    enc_state[f"per_channel_statistics.{pcs}"] = v
-            return enc_state
-
-        blocking_key = conv3d_blocking_hash(self._encoder)
-        subfolder = f"vae_enc_{blocking_key}" if blocking_key else "vae_enc"
-        cache_module.load_model(
-            self._encoder,
-            model_name=os.path.basename(self._checkpoint_path).removesuffix(".safetensors"),
-            subfolder=subfolder,
-            parallel_config=self._dit_parallel_config,
-            mesh_shape=tuple(self._mesh_device.shape),
-            mesh_device=self._mesh_device,
-            get_torch_state_dict=_state_provider,
-        )
+        cache_module.load_model(self._encoder, **self.encoder_spec)
         logger.info(f"Loaded TTNN VAE encoder ({len(self.encoder_blocks)} blocks)")
 
 

@@ -731,7 +731,7 @@ class LTXDistilledPipeline(LTXPipeline):
         warm_encoders = os.environ.get("LTX_WARMUP_ENCODERS", "1") in ("1", "true", "True")
         image_encoder_warmed_early = False
         if self._traced and not self.dynamic_load:
-            self.gemma_encoder_pair.ensure_loaded()
+            self._prepare_gemma()
             self.encode_prompts(["warmup"], use_cache=False)
             # The VAE image encoder too. On a static mesh it is loaded once and never reloaded
             # (load_model returns early once loaded), so where its weights land is where they stay.
@@ -1030,7 +1030,7 @@ class LTXDistilledPipeline(LTXPipeline):
             # use_cache=False forces a real encode so the Gemma/connector kernels compile. traced-static
             # already warmed before capture (above); dynamic_load / untraced warm last.
             if self.dynamic_load or not self._traced:
-                self.gemma_encoder_pair.ensure_loaded()
+                self._prepare_gemma()
                 self.encode_prompts(["warmup"], use_cache=False)
         else:
             logger.info("LTX_WARMUP_ENCODERS=0: skipping image + gemma encoder warmup")
@@ -2443,7 +2443,7 @@ class LTXDistilledPipeline(LTXPipeline):
         _embed_path = self._device_embed_cache_path([prompt]) if self.dynamic_load else None
         cached = _embed_path is not None and os.path.exists(_embed_path)
         if not cached:
-            self.gemma_encoder_pair.ensure_loaded()
+            self._prepare_gemma()
         if self._device_prompt_handoff:
             self._allocate_device_prompt_buffers()
             self.gemma_encoder_pair.encode_to_device_buffers(prompt, self._prompt_v.value, self._prompt_a.value)

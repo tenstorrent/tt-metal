@@ -61,6 +61,7 @@ from ...utils.dram_accounting import dram_by_category
 from ...utils.dram_accounting import format_row as format_dram_row
 from ...utils.tracing import StateTensor, live_tracers, release_traced_functions, set_kernel_prewarm_capturing
 from ...utils.video import Audio
+from ..pipeline_api import PipelineAPIMixin
 
 
 def ref_still_encode() -> bool:
@@ -253,7 +254,7 @@ def _parameter_addresses(module) -> tuple[int, ...]:
     return tuple(addresses)
 
 
-class LTXPipeline:
+class LTXPipeline(PipelineAPIMixin):
     """
     LTX-2 text-to-audio-video generation pipeline.
 
@@ -1578,6 +1579,13 @@ class LTXPipeline:
             torch.save(results, cache_path)
             logger.info(f"Cached device embeddings to {cache_path}")
         return results
+
+    def _prepare_gemma(self) -> None:
+        """Make the Gemma encoder, feature extractor and connectors resident.
+
+        ltx-rt loads through the pair's own ``ensure_loaded`` (coresident exclusions + encode-trace
+        ordering), not main's ``Residency``; this name is kept for main's callers."""
+        self.gemma_encoder_pair.ensure_loaded()
 
     def _prepare_vae(self) -> None:
         """Push VAE decoder weights onto the mesh. Module was constructed in
