@@ -1,23 +1,39 @@
 #!/usr/bin/env python3
 """t1026: link the finished clips of the old-case render into the user's folder, write render-seconds.json there and
 note each arm once its 12 clips are in (`ttp note`, the coordinator posts the path). Run again and again by
-chain1026.sh; every step is idempotent. Reads results.jsonl of the job's output folder; changes nothing there."""
+chain1026.sh; every step is idempotent. Reads results.jsonl of the job's output folder; changes nothing there.
+The chain calls it every 20 s and each call leaves three more passes 5 s apart behind it, so a clip is in the
+user's folder about 5 s after its row. One pass at a time (collect1026.lock); collect1026.alive is touched by
+every pass."""
+import fcntl
 import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
-OUT = Path("/home/smarton/fasth3/data/t1022/out/4dd5215c522c-oldcases")
-DEST = Path("/home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases")
+# T1026_OUT and T1026_DEST: a test's own folders
+OUT = Path(os.environ.get("T1026_OUT", "/home/smarton/fasth3/data/t1022/out/4dd5215c522c-oldcases"))
+DEST = Path(os.environ.get("T1026_DEST", "/home/smarton/fasth3/private/lowres-first2-v1t-10s-old-cases"))
 HERE = Path(__file__).resolve().parent
 ARMS, CLIPS = "DFTS", 12
 
 
 def main():
+    with (HERE / "collect1026.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return  # another pass is at work
+        one_pass()
+        (HERE / "collect1026.alive").touch()
+
+
+def one_pass():
+    DEST.mkdir(parents=True, exist_ok=True)
     if not (OUT / "results.jsonl").exists():
         return
-    DEST.mkdir(parents=True, exist_ok=True)
     rows = {}
     for line in (OUT / "results.jsonl").read_text().splitlines():
         try:
@@ -51,7 +67,7 @@ def main():
         mark = HERE / f"noted-{arm}"
         if mark.exists() or sum(r["arm"] == arm for r in order) < CLIPS:
             continue
-        text = f"arm {arm} done: {DEST}/ ({CLIPS} clips)"
+        text = f"result: arm {arm} done, {CLIPS} clips in {DEST}/"
         done = subprocess.run(["ttp", "note", text], capture_output=True, text=True)
         print(f"note {arm}: rc={done.returncode} {done.stdout.strip()[-200:]} {done.stderr.strip()[-200:]}", flush=True)
         if done.returncode == 0:
@@ -60,3 +76,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+    if os.fork() == 0:
+        for _ in range(3):
+            time.sleep(5)
+            main()
