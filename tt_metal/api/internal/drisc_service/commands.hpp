@@ -46,6 +46,9 @@ static_assert(sizeof(KernelCommand) == 24);
 // CMD_LOCAL copies within the GDDR bank of the kernel's seat, over the seat's DMA engine instead of the NoC. Its
 // addresses are byte offsets within that bank, its coords are unused, and its size must be a multiple of
 // LOCAL_SIZE_ALIGN. A batch may carry CMD_SINGLE and CMD_LOCAL entries.
+//
+// The kernel checks none of this. A command of size 0, or a batch that is empty, holds more than BATCH_MAX_COMMANDS
+// entries or holds a CMD_BATCH, is undefined: an empty batch stalls the client's slot for good.
 enum CommandKind : uint16_t {
     CMD_SINGLE = 0,
     CMD_BATCH = 1,
@@ -67,7 +70,7 @@ constexpr KernelCommand make_single_command(NocEndpoint src, NocEndpoint dst, ui
         .dst_addr = dst.local_addr,
         .size = size,
         .src_noc_xy_addr = static_cast<uint16_t>(src.noc_xy_addr),
-        .dst_noc_xy_addr = static_cast<uint16_t>(dst.noc_xy_addr),
+        .dst_noc_xy_addr = static_cast<uint16_t>(dst.noc_xy_addr & ((1u << CMD_KIND_SHIFT) - 1)),
     };
 }
 

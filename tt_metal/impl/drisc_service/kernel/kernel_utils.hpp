@@ -78,8 +78,8 @@ inline uint32_t noc_try_write_packet_with_trid(
         return 0;
     }
     const uint32_t n = len_bytes > NOC_MAX_BURST_SIZE ? uint32_t(NOC_MAX_BURST_SIZE) : len_bytes;
-    ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, trid);
-    noc_wwrite_with_state<DM_DEDICATED_NOC, write_cmd_buf, CQ_NOC_SNDL>(
+    ncrisc_noc_set_transaction_id<true>(noc_index, write_cmd_buf, trid);
+    noc_wwrite_with_state<DM_DEDICATED_NOC, write_cmd_buf, CQ_NOC_SNDL, CQ_NOC_SEND, CQ_NOC_wait>(
         noc_index, src_l1, dst.noc_xy_addr, dst.local_addr, n);
     return n;
 }

@@ -449,7 +449,9 @@ foreach(ARCH IN LISTS ARCHS)
                     ${GPP_CMD} ${DRISC_SERVICE_FLAGS} -DNOC_INDEX=${NOC} -MD -MT ${DRISC_SERVICE_OBJ} -MF
                     ${DRISC_SERVICE_OBJ}.d -c -o ${DRISC_SERVICE_OBJ} ${DRISC_SERVICE_SRC}
                 DEPENDS
+                    ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
                     ${DRISC_SERVICE_SRC}
+                    ${GPP_CMD}
                 DEPFILE ${DRISC_SERVICE_OBJ}.d
                 COMMENT "Building DRISC service kernel drisc_service_noc${NOC}.o"
                 VERBATIM
@@ -463,6 +465,7 @@ foreach(ARCH IN LISTS ARCHS)
                     -Wl,-z,common-page-size=16 -Wl,-T,${DRISC_SERVICE_LD} ${HW_OBJ_DIR}/tmu-crt0.o ${DRISC_SERVICE_OBJ}
                     ${HW_OBJ_DIR}/substitutes.o -lgcc -o ${DRISC_SERVICE_ELF}
                 DEPENDS
+                    ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
                     ${DRISC_SERVICE_OBJ}
                     ${DRISC_SERVICE_LD}
                     ${HW_OBJ_DIR}/tmu-crt0.o

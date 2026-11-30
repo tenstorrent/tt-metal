@@ -51,7 +51,7 @@ uint16_t bank_noc_xy_addr[abi::BANK_ENDPOINTS];
 // The GDDR DMA engine can read `bytes` at `src`: inside the seat's bank, in 16 B units. SeatClient::validate() mirrors
 // this.
 bool dma_readable(const abi::NocEndpoint& src, uint32_t bytes) {
-    if ((bytes & (abi::LOCAL_SIZE_ALIGN - 1)) != 0 || src.local_addr > bank_size - bytes) {
+    if ((bytes & (abi::LOCAL_SIZE_ALIGN - 1)) != 0 || bytes > bank_size || src.local_addr > bank_size - bytes) {
         return false;
     }
     for (const uint16_t xy : bank_noc_xy_addr) {
@@ -518,7 +518,7 @@ int main() {
 
     // No client is left, so every transaction retired and every carve is idle.
     // The last done_count publish must land before STOPPED tells the host it may reset the core.
-    while (!ncrisc_noc_nonposted_writes_flushed(noc_index));
+    while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, PUBLISH_TRID));
     command_block->header.state = abi::SERVICE_STOPPED;
     return 0;
 }
