@@ -78,3 +78,13 @@ the result; a later remark goes in a dated line under "After the result" at the 
    exact math (task #1048), Chili's export. A strength that passes is a proposal to the user, never a served change.
 
 After the result
+- 06:17 PST 11-30, before any clip of this task was rendered: the header's time is wrong. This file was written at
+  05:56 PST and committed at 05:56 PST (tt-metal commit 6aecbaf079d), not at 06:10 PST.
+- 06:17 PST 11-30, before any clip of this task was rendered: order of chat message id 1875 (06:00 PST) replaces
+  section 5. The chat agent's Turbo and Mystic clips came through /v1 (x264 ultrafast crf 20, no sharpen); the web app
+  is the export with the luma unsharp. So every clip of ours is encoded only the /v1 way (the tree's own export) and
+  compared only beside the chat agent's /v1 clips. No sharp encode is made, no raw frames are kept, and there is no
+  choice of encode by `detail`. Every table says: export: /v1 path, x264 ultrafast crf 20, no sharpen.
+- 06:17 PST 11-30, before any clip of this task was rendered: the second reading of section 4 also reports the sister
+  task #1048's `mystic-euler-served-dense` clips beside s025 when they exist (the same file and settings rendered by
+  another task on blx04); reported only, not part of the rule.
