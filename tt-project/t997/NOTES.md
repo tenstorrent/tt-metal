@@ -741,9 +741,34 @@ Verdicts with both looks (18:05 PST; `tally20.py` -> `x20/m025/post/blind-tally2
   of one request (4 of 20 seeds a cell); it was added after the first look's marks, in the stricter direction, with
   procedure and counting committed before its pictures (042afa0f434, 4fa597e2533).
 - The other 17 cells of the 0.25 re-run keep their 3-seed verdicts. Seven of them are 8-step cells (r2v 10 s and
-  6 s, text 6 s, the four keyframe cells): all three 8-step cells that got 20 seeds fail, so those seven passes are
+  6 s, text 6 s, the four keyframe cells, which are t2va cells): all three 8-step cells that got 20 seeds fail, so those seven passes are
   weak evidence.
 - Code: `("image", 8)` comes out of `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO_MYSTIC_025]` (both image cells fail) and
   `("text", 8)` goes from `get_num_frames(10)` to `get_num_frames(6)` (text 10 s fails; text 6 s keeps its 3-seed
-  verdict), each in its own commit on a `-land` branch off origin/ltx-rt. Sulphur's Mystic workers set
+  verdict), each in its own commit on the task branch, rebased on origin/ltx-rt (b4e392ce433). Sulphur's Mystic workers set
   `H3_SOL_ATTN=1` themselves, so what they serve does not change with it: they are told.
+
+Landing (18:18 PST 11-29): c58ab0a78d0 and 3e6db2f8075 on ltx-rt
+- c58ab0a78d0: `("image", 8)` out of `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO_MYSTIC_025]`. 3e6db2f8075: `("text", 8)`
+  from `get_num_frames(10)` to `get_num_frames(6)`. 11 added lines (policy.py 5, the schedule test 6).
+- Checks: host tests 168 passed on the head; the changed test on the base policy fails on 3 rows
+  (`[v1tm025-env25-text-8-243-False]`, `[v1tm025-env29-image-8-243-False]`, `[v1tm025-env30-image-8-158-False]`),
+  35 pass; `ttp checks --target origin/ltx-rt` 4 passed (tree 83a579225844); `ttp slop` clean.
+- The review lane blocked the first head (f54f2233430, 3a0653c932c: same tree): on a t2va pipeline the 0.25 fuse still
+  runs text and start-frame jobs at 8 steps with Sol by default up to 10 s (the preset default, since c70e2d5810b
+  put the fuse into `_MYSTIC_FUSES`), while the commit messages read as if the cells were removed. Settled by
+  rewording both commits to say the t2va default is unchanged and why; lane pass on 3e6db2f8075
+  (`state/runs/3708/ponytail.json`). Its open note: the policy.py comment above the 0.25 entry does not say that a
+  t2va pipeline still runs these jobs with Sol.
+- Why the t2va default was not changed here: the rule written in Run 3659 names only `SOL_DEFAULT_ON_REF`; no clip of
+  this task shows 8-step text or start-frame jobs of this fuse on a t2va pipeline; `SOL_DEFAULT_ON_T2VA` can only
+  raise a job's limit, so lowering one needs a new mechanism. It is a follow-up.
+- NOT CHECKED: the served path. Sulphur's start-frame jobs run on t2va workers with `H3_SOL_ATTN=1`. The 20-seed look
+  ran on a ref2va pipeline (same weights and schedule, other token layout). The result is a warning for the served
+  path, not a measurement of it.
+- Corrections sent for the wrong "all pass" of 17:56 PST: `ttp note` (18:05 PST), o93 and o225 progress lines,
+  o225 receipt replaced (18:20 PST; `obligation reopen` is refused inside a run), sulphur note 1a9f6e1437c6f541
+  (replaces 782706b92ba08544).
+- Hand-off: done, outcome landed. Follow-ups: the can request on a t2va pipeline as sulphur serves it; the other
+  8-step cells of the 0.25 fuse and the 0.75 fuse's 8-step entries (start with the blind can look on the seed-4243
+  clips already on disk, CPU only).
