@@ -189,3 +189,14 @@ def test_lcm_last_step_is_the_clean_latent_and_draws_no_noise():
 
     scheduler.lcm_step(0, sample, velocity, noise)
     assert not torch.equal(noise.get_state(), state)
+
+
+def test_lcm_noise_generator_is_seed_plus_one_and_wraps():
+    def draw(generator):
+        return torch.randn(4, generator=generator)
+
+    assert torch.equal(draw(MiniMaxH3Scheduler.lcm_noise_generator(41)), draw(torch.Generator().manual_seed(42)))
+    # the largest seed: seed + 1 is past what manual_seed takes
+    assert torch.equal(
+        draw(MiniMaxH3Scheduler.lcm_noise_generator(2**64 - 1)), draw(torch.Generator().manual_seed(0))
+    )

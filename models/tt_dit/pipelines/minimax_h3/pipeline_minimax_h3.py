@@ -2577,7 +2577,7 @@ class MiniMaxH3Pipeline:
             step_cache_default=self._step_cache_default(
                 num_inference_steps, num_latent_frames, keyframe_anchors=keyframe_anchors
             ),
-            sampler_noise=torch.Generator().manual_seed((seed + 1) % 2**64),
+            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
         )
 
     @torch.no_grad()
@@ -2739,7 +2739,7 @@ class MiniMaxH3Pipeline:
             reference_kinds=[reference.kind for reference in prepared],
             on_video_frames=on_video_frames,
             on_audio=on_audio,
-            sampler_noise=torch.Generator().manual_seed((seed + 1) % 2**64),
+            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
         )
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:

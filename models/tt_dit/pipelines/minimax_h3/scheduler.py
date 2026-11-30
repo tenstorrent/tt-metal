@@ -177,6 +177,13 @@ class MiniMaxH3Scheduler:
         noise = torch.randn(clean.shape, generator=generator, dtype=clean.dtype)
         return (1.0 - sigma_next) * clean + sigma_next * noise
 
+    @staticmethod
+    def lcm_noise_generator(seed: int) -> torch.Generator:
+        """The CPU generator an LCM run draws its fresh noise from: seeded with ``seed + 1``, wrapped into
+        the range ``manual_seed`` takes.
+        """
+        return torch.Generator().manual_seed((seed + 1) % 2**64)
+
     def window(self, start: int, stop: int, *, to_clean: bool = False) -> "MiniMaxH3Scheduler":
         """Steps ``[start, stop)`` of this schedule as a schedule of their own. ``to_clean`` makes the last
         of them land on sigma 0, the model's clean estimate, instead of on the next step's sigma.
