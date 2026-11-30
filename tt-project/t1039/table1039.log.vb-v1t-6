@@ -1,0 +1,3 @@
+fasth3-score: exabox job=244917 node=bh-glx-110-a08u14 time=24 min for 16 clip(s)
+fasth3-score: exabox job 244917 waits in Slurm's queue on bh-glx-110-a08u14: blx04's places score its clips until it starts
+fasth3-score: v1t-euler-6f_ex1_s42.quick done in 4245 s (blx04, its exabox job had not started)

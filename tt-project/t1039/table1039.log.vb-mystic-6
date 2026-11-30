@@ -1,0 +1,12 @@
+fasth3-score: exabox job=244973 node=bh-glx-110-a02u14 time=24 min for 16 clip(s)
+fasth3-score: exabox job 244973 waits in Slurm's queue on bh-glx-110-a02u14: blx04's places score its clips until it starts
+fasth3-score: mystic-euler-6f_ex1_s42.slow done in 3165 s (exabox job 244973 on bh-glx-110-a02u14)
+fasth3-score: mystic-euler-6f_ex2_s42.slow done in 3165 s (exabox job 244973 on bh-glx-110-a02u14)
+fasth3-score: mystic-euler-6f_ex3_s42.slow done in 3165 s (exabox job 244973 on bh-glx-110-a02u14)
+fasth3-score: mystic-euler-6f_ex4_s42.slow done in 3165 s (exabox job 244973 on bh-glx-110-a02u14)
+fasth3-score: mystic-lcm-6f_ex1_s42.slow done in 3165 s (exabox job 244973 on bh-glx-110-a02u14)
+fasth3-score: mystic-lcm-6f_ex2_s42.slow done in 3165 s (exabox job 244973 on bh-glx-110-a02u14)
+fasth3-score: mystic-lcm-6f_ex3_s42.slow done in 3165 s (exabox job 244973 on bh-glx-110-a02u14)
+fasth3-score: mystic-lcm-6f_ex4_s42.slow done in 3165 s (exabox job 244973 on bh-glx-110-a02u14)
+fasth3-score: exabox job 244973 ran out of time with 6 clip(s) left: one more job for them
+fasth3-score: exabox job=245026 node=bh-glx-110-a02u14 time=30 min for 6 clip(s)
