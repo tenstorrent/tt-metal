@@ -44,12 +44,10 @@ class TtResnetBlock2D(LightweightModule):
         (
             self.groupnorm_config_1,
             self.groupnorm_memory_config_1,
-            self.input_mask_1,
-            self.input_negative_mask_1,
             self.gamma_t_1,
             self.beta_t_1,
         ) = model_config.get_groupnorm_params(
-            f"{module_path}.norm1", self.norm_weights_1, self.norm_bias_1, self.norm_groups, device
+            f"{module_path}.norm1", self.norm_weights_1, self.norm_bias_1, device
         )
         assert (
             self.groupnorm_memory_config_1 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
@@ -59,12 +57,10 @@ class TtResnetBlock2D(LightweightModule):
         (
             self.groupnorm_config_2,
             self.groupnorm_memory_config_2,
-            self.input_mask_2,
-            self.input_negative_mask_2,
             self.gamma_t_2,
             self.beta_t_2,
         ) = model_config.get_groupnorm_params(
-            f"{module_path}.norm2", self.norm_weights_2, self.norm_bias_2, self.norm_groups, device
+            f"{module_path}.norm2", self.norm_weights_2, self.norm_bias_2, device
         )
         assert (
             self.groupnorm_memory_config_2 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
@@ -119,19 +115,15 @@ class TtResnetBlock2D(LightweightModule):
             )
 
         hidden_states = ttnn.to_memory_config(hidden_states, mem_cfg)
-        # Request two-pass statistics for interleaved DRAM; sharded inputs retain tile reductions.
-        use_welford = self.groupnorm_memory_config_1 == ttnn.DRAM_MEMORY_CONFIG
         hidden_states = ttnn.group_norm(
             hidden_states,
             num_groups=self.norm_groups,
-            input_mask=self.input_mask_1,
-            negative_mask=self.input_negative_mask_1,
             weight=self.gamma_t_1,
             bias=self.beta_t_1,
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
-            use_welford=use_welford,
-            **self.groupnorm_config_1,
+            inplace=self.groupnorm_config_1["inplace"],
+            compute_kernel_config=self.groupnorm_config_1.get("compute_kernel_config"),
         )
 
         if self.conv1_slice_config != ttnn.Conv2dL1FullSliceConfig:
@@ -177,19 +169,15 @@ class TtResnetBlock2D(LightweightModule):
             )
 
         hidden_states = ttnn.to_memory_config(hidden_states, mem_cfg)
-        # Request two-pass statistics for interleaved DRAM; sharded inputs retain tile reductions.
-        use_welford = self.groupnorm_memory_config_2 == ttnn.DRAM_MEMORY_CONFIG
         hidden_states = ttnn.group_norm(
             hidden_states,
             num_groups=self.norm_groups,
-            input_mask=self.input_mask_2,
-            negative_mask=self.input_negative_mask_2,
             weight=self.gamma_t_2,
             bias=self.beta_t_2,
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
-            use_welford=use_welford,
-            **self.groupnorm_config_2,
+            inplace=self.groupnorm_config_2["inplace"],
+            compute_kernel_config=self.groupnorm_config_2.get("compute_kernel_config"),
         )
 
         if self.conv2_slice_config != ttnn.Conv2dL1FullSliceConfig:

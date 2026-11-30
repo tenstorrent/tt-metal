@@ -7,8 +7,6 @@ import re
 import ttnn
 from models.demos.stable_diffusion_xl_base.tt.sdxl_utility import (
     prepare_gn_beta_gamma,
-    prepare_gn_mask,
-    prepare_gn_mask_negative_mask,
 )
 
 
@@ -654,56 +652,30 @@ class ModelOptimisations1024x1024BH:
         self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=8),
-                "num_out_blocks": None,
                 "inplace": True,
             },
             "memory_config": ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG,
-            "negative_mask": False,
-        }
-        self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE_NEGATIVE"] = {
-            "op_config": {
-                "core_grid": ttnn.CoreGrid(y=8, x=8),
-                "num_out_blocks": None,
-                "inplace": True,
-            },
-            "memory_config": ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG,
-            "negative_mask": True,
         }
         self.groupnorm_configs["SHARDED_GROUPNORM_NON_INPLACE"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=8),
-                "num_out_blocks": None,
                 "inplace": False,
             },
             "memory_config": ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG,
-            "negative_mask": False,
         }
         self.groupnorm_configs["SHARDED_GROUPNORM_4X8_NON_INPLACE"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=4),
-                "num_out_blocks": None,
                 "inplace": False,
             },
             "memory_config": ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG,
-            "negative_mask": False,
-        }
-        self.groupnorm_configs["SHARDED_GROUPNORM_NON_INPLACE_NEGATIVE"] = {
-            "op_config": {
-                "core_grid": ttnn.CoreGrid(y=8, x=8),
-                "num_out_blocks": None,
-                "inplace": False,
-            },
-            "memory_config": ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG,
-            "negative_mask": True,
         }
         self.groupnorm_configs["DRAM_GROUPNORM_4X8"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=4),
-                "num_out_blocks": 2,
                 "inplace": False,
             },
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
-            "negative_mask": False,
         }
         # endregion
 
@@ -1027,31 +999,7 @@ class ModelOptimisations1024x1024BH:
     def get_conv_output_dtype(self):
         return self.conv_output_dtype
 
-    def __generate_groupnorm_params(self, config, weights, bias, groups, device):
-        if config["memory_config"] != ttnn.DRAM_MEMORY_CONFIG:
-            gamma, beta = prepare_gn_beta_gamma(device, weights, bias, config["op_config"]["core_grid"].x)
-            mask = prepare_gn_mask(device, weights.shape[0], groups, config["op_config"]["core_grid"].x)
-            negative_mask = (
-                prepare_gn_mask_negative_mask(device, weights.shape[0], groups, config["op_config"]["core_grid"].x)
-                if config["negative_mask"]
-                else None
-            )
-        else:
-            [gamma, beta], mask = ttnn.dram_group_norm_params_from_torch(
-                [weights, bias],
-                weights.shape[0],
-                groups,
-                device,
-                core_grid=config["op_config"]["core_grid"],
-                return_mask=True,
-            )
-            negative_mask = None
-
-        return mask, negative_mask, gamma, beta
-
     def _get_groupnorm_config(self, module_path):
-        if "up_blocks.2" in module_path and "norm1" in module_path:
-            return self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE_NEGATIVE"]
         if "resnets" in module_path:
             return self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE"]
         if "attentions" in module_path:
@@ -1061,11 +1009,11 @@ class ModelOptimisations1024x1024BH:
                 return self.groupnorm_configs["SHARDED_GROUPNORM_NON_INPLACE"]
         return self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE"]
 
-    def get_groupnorm_params(self, module_path, weights, bias, groups, device):
+    def get_groupnorm_params(self, module_path, weights, bias, device):
         config = self._get_groupnorm_config(module_path)
 
-        mask, negative_mask, gamma, beta = self.__generate_groupnorm_params(config, weights, bias, groups, device)
-        return config["op_config"], config["memory_config"], mask, negative_mask, gamma, beta
+        gamma, beta = prepare_gn_beta_gamma(device, weights, bias)
+        return config["op_config"], config["memory_config"], gamma, beta
 
     def get_layernorm_config(self, module_path):
         if "down_blocks.1" in module_path or "up_blocks.1" in module_path:
