@@ -16,7 +16,6 @@ def create_regression_head_parameters(torch_head, device, model_config):
     """Convert PyTorch regression head weights to TTNN format."""
     parameters = {}
 
-    grid_size = ttnn.CoreGrid(y=8, x=8)
     layout = (
         ttnn.TILE_LAYOUT if model_config["WEIGHTS_DTYPE"] in [ttnn.bfloat8_b, ttnn.bfloat4_b] else ttnn.ROW_MAJOR_LAYOUT
     )
@@ -28,12 +27,6 @@ def create_regression_head_parameters(torch_head, device, model_config):
         norm_weight = torch_head.conv[i][1].weight.detach()
         norm_bias = torch_head.conv[i][1].bias.detach()
 
-        formatted_norm_weight = ttnn.create_group_norm_weight_bias_rm(
-            norm_weight, num_channels=256, num_cores_x=grid_size.y
-        )
-        formatted_norm_bias = ttnn.create_group_norm_weight_bias_rm(
-            norm_bias, num_channels=256, num_cores_x=grid_size.y
-        )
         prepared_weight = ttnn.prepare_conv_weights(
             weight_tensor=ttnn.from_torch(conv_weight, dtype=ttnn.bfloat16),
             input_memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -76,14 +69,14 @@ def create_regression_head_parameters(torch_head, device, model_config):
             "weight": prepared_weight,
             "bias": prepared_bias,
             "norm_weight": ttnn.from_torch(
-                formatted_norm_weight,
+                norm_weight.reshape(1, 1, 1, -1),
                 dtype=model_config["WEIGHTS_DTYPE"],
                 layout=layout,
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             ),
             "norm_bias": ttnn.from_torch(
-                formatted_norm_bias,
+                norm_bias.reshape(1, 1, 1, -1),
                 dtype=model_config["WEIGHTS_DTYPE"],
                 layout=layout,
                 device=device,

@@ -118,7 +118,6 @@ class Conv2dNormActivation:
         padding: tuple = (1, 1),
         num_groups: int = 32,
         grid_size: Optional[ttnn.CoreGrid] = None,
-        input_mask: Optional[ttnn.Tensor] = None,
         model_config: dict = None,
         compute_config: Optional[ttnn.DeviceComputeKernelConfig] = None,
         conv_config: Optional[ttnn.Conv2dConfig] = None,
@@ -133,8 +132,7 @@ class Conv2dNormActivation:
             stride: Convolution stride
             padding: Convolution padding
             num_groups: Number of groups for GroupNorm
-            grid_size: CoreGrid for GroupNorm (defaults to 8x8)
-            input_mask: Pre-created input mask for GroupNorm
+            grid_size: CoreGrid whose y sets the GroupNorm HW padding multiple (defaults to 8x8)
         """
         self.device = device
         self.in_channels = in_channels
@@ -153,8 +151,6 @@ class Conv2dNormActivation:
         # GroupNorm fallback flag
         self.fallback_on_groupnorm = os.environ.get("FALLBACK_ON_GROUPNORM", "1") == "1"
         self.grid_size = grid_size if grid_size is not None else ttnn.CoreGrid(y=8, x=8)
-
-        self.input_mask = input_mask
 
         self.slice_config = ttnn.Conv2dSliceConfig(
             slice_type=ttnn.Conv2dDRAMSliceHeight,
@@ -247,11 +243,10 @@ class Conv2dNormActivation:
             x_normalized = ttnn.group_norm(
                 x_padded,
                 num_groups=self.num_groups,
-                input_mask=self.input_mask,
                 weight=self.norm_weight,
                 bias=self.norm_bias,
+                epsilon=1e-12,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                core_grid=self.grid_size,
                 inplace=False,
                 compute_kernel_config=self.compute_config,
             )
