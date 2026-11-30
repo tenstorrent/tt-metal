@@ -10,6 +10,8 @@
 #include <tuple>
 #include <vector>
 
+#include <tt-metalium/data_formats/data_format.hpp>
+
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
@@ -35,8 +37,8 @@ struct FlatLayoutOptions {
     bool h_bf16 = false;
 
     // the tile bytes of x / h in these formats
-    uint32_t x_tile() const { return x_bf16 ? 2048u : 1088u; }
-    uint32_t h_tile() const { return h_bf16 ? 2048u : 1088u; }
+    uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }
+    uint32_t h_tile() const { return tt::tile_size(h_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }
 
     // every field, for the plan cache key and the program hashes
     std::vector<uint32_t> key() const;

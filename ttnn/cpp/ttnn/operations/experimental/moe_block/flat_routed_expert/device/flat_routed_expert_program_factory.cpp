@@ -16,6 +16,7 @@
 #include <map>
 #include <string>
 
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -33,6 +34,7 @@ using tt::tt_metal::CoreCoord;
 // The flat expert's compile-time options by name (kernels/flat_options.hpp): every kernel of the program gets all of
 // them as named compile-time args; a kernel's own values (its CBs, its semaphores) are added on top
 using Options = std::map<std::string, uint32_t>;
+using tt::constants::TILE_HEIGHT;
 
 constexpr uint32_t XRD_BATCH = 2, DW_BATCH = 2;
 // semaphore ids (16 created in order on every role core)
@@ -117,7 +119,7 @@ std::vector<std::pair<std::string, uint32_t>> flat_schedule_options(
     constexpr uint32_t kPinMinRatio = 8;
     return {
         {"max_experts", flat_max_experts(p)},
-        {"rows_per_sub_block", p.row_tiles_per_sub_block * 32},
+        {"rows_per_sub_block", p.row_tiles_per_sub_block * TILE_HEIGHT},
         {"gate_up_ring_regions", p.gate_up_weight_ring_blocks / p.gate_up_k_blocks},
         {"pin_chunk_sub_blocks", cfg.pin},
         {"pin_min_ratio", cfg.pin ? kPinMinRatio : 0u}};
@@ -161,10 +163,10 @@ FlatProgramHandles add_flat_routed_expert_program(
     // (the x path counts an expert's x row groups - XR row tiles over all K blocks - in 16 bits: the x forwarder's
     // list, gate_up_core_reader.cpp)
     TT_FATAL(
-        (uint64_t(p.max_tokens_per_expert) + XR * 32 - 1) / (XR * 32) < (1u << 16),
+        (uint64_t(p.max_tokens_per_expert) + XR * TILE_HEIGHT - 1) / (XR * TILE_HEIGHT) < (1u << 16),
         "flat_routed_expert: {} tokens an expert in x row groups of {} rows: over 65535 row groups",
         p.max_tokens_per_expert,
-        XR * 32);
+        XR * TILE_HEIGHT);
     const uint32_t x_blk = MT * kKBlk, x_ring_bytes = p.x_ring_blocks * x_blk * x_tile;
     const uint32_t x_bytes = XR * kKBlk * x_tile;  // an x block
     const uint32_t PIN = cfg.pin;
@@ -190,7 +192,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     // core has freed the block's ring slot. A block travels as x_pieces pieces, each forwarded as soon as it has
     // arrived (cut-through: the next core need not wait for the whole block). The forwarder runs on the
     // gate/up NCRISC on NOC0 (gate_up_x_forwarder.cpp), the receiver on the BRISC on NOC1 (gate_up_core_reader.cpp).
-    const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % 16 == 0; };
+    // (a piece is one NoC write into L1: its size a multiple of the L1 alignment)
+    const uint32_t l1_align = tt::tt_metal::hal::get_l1_alignment();
+    const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % l1_align == 0; };
     // Pieces a block: one a row tile when the x path is split by row pass (XR < MT: fewer, larger pieces than 4 a
     // block, so the pieces in flight carry more bytes); else 4, or 2 / 1 when 4 pieces would not be 16-byte aligned.
     const uint32_t x_pieces = XR < MT && aligned(XR) ? XR : (aligned(4) ? 4 : (aligned(2) ? 2 : 1));
@@ -434,8 +438,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     // start up to the CBs every arena core shares (meta 6 / counts 7 at meta_off, past the largest role; the plan's
     // 2 KB margin is kept), at most 2 MT (a virtual expert ahead) and 8 (the writers' transaction ids 8..15)
     auto yrm_rows = [&](uint32_t pw) {
-        const uint32_t room = p.schedule_page_offset - p.down_output_offset - 2048;
-        return std::min({room / (pw * 2048), 2 * MT, 8u});
+        const uint32_t room = p.schedule_page_offset - p.down_output_offset - kDownOutMarginBytes;
+        return std::min({room / (pw * kBf16TileBytes), 2 * MT, 8u});
     };
     // x relays: primaries (feed their snake) + helpers (read / tilize half of x each, into both primaries' rings)
     auto rl_off = [&](uint32_t idx) { return idx < NR ? 0 : (idx - NR) / NR + 1; };
@@ -452,7 +456,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         const uint32_t idx_arg = 3 + static_cast<uint32_t>(dyn.v.size());
         // the relay reads x in segments of sbt x 32 bf16 (one super-block row): a segment must not straddle two x
         // pages (they sit in different banks), so the page is a multiple of the segment or divides it
-        const uint32_t x_page_bytes = t.x.logical_shape()[-1] * 2, seg_bytes = p.super_block_tiles * 64;
+        const uint32_t x_page_bytes = t.x.logical_shape()[-1] * kBf16Bytes, seg_bytes = p.row_segment_bytes;
         TT_FATAL(
             x_page_bytes % seg_bytes == 0 || seg_bytes % x_page_bytes == 0,
             "flat_routed_expert: x page of {} B (hidden {} / x_pages_per_row {}) must be a multiple or a divisor of "
@@ -470,7 +474,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         const Options x_reader_options = with_added(
             options,
             {{"x_row_major_cb", X_ROW_MAJOR_CB},
-             {"x_page_bytes", t.x.logical_shape()[-1] * 2},
+             {"x_page_bytes", x_page_bytes},
              {"row_chunks_per_read_barrier", XRD_BATCH},
              {"token_index_arg", idx_arg},
              {"x_pages_per_row", p.hidden / t.x.logical_shape()[-1]}});
@@ -560,10 +564,11 @@ FlatProgramHandles add_flat_routed_expert_program(
         // x_end_sem), one successor, X_FWD_SHALLOW / X_FWD_DEPTH pieces in flight
         const Options gu_reader_options = with_added(options, {{"x_cb", 0}, {"weight_cb", 1}, {"h_local_cb", 3}});
         TT_FATAL(
-            x_bytes % x_pieces == 0 && (x_bytes / x_pieces) % 16 == 0,
-            "flat_routed_expert: x pieces {} of a {} B x block must be 16 B aligned",
+            x_bytes % x_pieces == 0 && (x_bytes / x_pieces) % l1_align == 0,
+            "flat_routed_expert: x pieces {} of a {} B x block must be {} B aligned",
             x_pieces,
-            x_bytes);
+            x_bytes,
+            l1_align);
         const KernelHandle kr = dm(
             "gate_up_core_reader.cpp", p.gate_up_cores, DataMovementProcessor::RISCV_0, NOC::NOC_1, gu_reader_options);
         const KernelHandle k_x_forwarder =
@@ -753,20 +758,32 @@ FlatProgramHandles add_flat_routed_expert_program(
     // bf16 row tiles of PCD pages each (as many whole row tiles as the region holds: MT for MT <= 16)
     auto out_cb = [&](const std::vector<CoreCoord>& cores, uint32_t pw, uint32_t bytes) {
         if (!yrm) {
-            arena_cb(16, p.down_output_offset, bytes, cores, bfp8, kBf8Tile);
+            arena_cb(16, p.down_output_offset, bytes, cores, bfp8, kBfp8TileBytes);
             return;
         }
         TT_FATAL(yrm_rows(pw) >= 1, "flat_routed_expert: row-major y: no room for one row tile");
-        arena_cb(16, p.down_output_offset, yrm_rows(pw) * pw * 2048, cores, tt::DataFormat::Float16_b, 2048);
+        arena_cb(
+            16,
+            p.down_output_offset,
+            yrm_rows(pw) * pw * kBf16TileBytes,
+            cores,
+            tt::DataFormat::Float16_b,
+            kBf16TileBytes);
     };
     // (the read / tilize CBs on the helper relays only: the primaries read nothing - their arena there is free)
     const std::vector<CoreCoord> helper_relays(p.relay_cores.begin() + NR, p.relay_cores.end());
-    arena_cb(0, 0, kRmChunks * 32 * p.row_segment_bytes, helper_relays, tt::DataFormat::Float16_b, p.row_segment_bytes);
+    arena_cb(
+        0,
+        0,
+        kRmChunks * TILE_HEIGHT * p.row_segment_bytes,
+        helper_relays,
+        tt::DataFormat::Float16_b,
+        p.row_segment_bytes);
     arena_cb(1, p.super_block_offset, kSbSlots * MT * p.super_block_tiles * x_tile, helper_relays, xf, x_tile);
     arena_cb(1, 0, p.gate_up_weight_ring_blocks * p.weight_block_tiles * w_tile, p.gate_up_cores, wf, w_tile);
     arena_cb(0, p.x_ring_offset, x_ring_bytes, p.gate_up_cores, xf, x_tile);
     arena_cb(3, p.h_local_offset, p.down_h_buffers * MT * p.h_tiles_per_core * h_tile, p.gate_up_cores, hf, h_tile);
-    arena_cb(16, p.pack_cb_offset, 2048, p.gate_up_cores, tt::DataFormat::Float16_b, 2048);
+    arena_cb(16, p.pack_cb_offset, kBf16TileBytes, p.gate_up_cores, tt::DataFormat::Float16_b, kBf16TileBytes);
     arena_cb(2, p.down_h_offset, p.down_h_buffers * p.down_h_buffer_tiles * h_tile, p.down_cores, hf, h_tile);
     for (const auto& [pw, ds] : dgroups) {
         const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, It);
@@ -777,7 +794,7 @@ FlatProgramHandles add_flat_routed_expert_program(
             cores.push_back(p.down_cores[d]);
         }
         arena_cb(1, 0, ring * kd * pw * w_tile, cores, wf, w_tile);
-        out_cb(cores, pw, 2 * MT * pw * kBf8Tile);
+        out_cb(cores, pw, 2 * MT * pw * kBfp8TileBytes);
     }
     // (meta and the dynamic counts: one offset on every arena core, past every role's own bytes - the plan's sizes)
     TT_FATAL(

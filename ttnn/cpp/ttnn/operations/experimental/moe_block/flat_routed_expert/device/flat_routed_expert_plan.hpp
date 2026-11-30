@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 
@@ -23,10 +25,23 @@ class MeshDevice;
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Layout constants shared by the planner and the program factory.
-inline constexpr uint32_t kKBlk = 8;        // K tiles per gate/up weight / x block
-inline constexpr uint32_t kBf8Tile = 1088;  // bfp8 tile bytes
-inline constexpr uint32_t kRmChunks = 4;    // x relay: row-major chunks (32 rows x SBT tiles) buffered
-inline constexpr uint32_t kSbSlots = 3;     // x relay: tilized super-blocks buffered
+inline constexpr uint32_t kKBlk = 8;      // K tiles per gate/up weight / x block
+inline constexpr uint32_t kRmChunks = 4;  // x relay: row-major chunks (32 rows x SBT tiles) buffered
+inline constexpr uint32_t kSbSlots = 3;   // x relay: tilized super-blocks buffered
+// the tiles' bytes in the formats the op moves (x / h / weights / y)
+inline constexpr uint32_t kBf16TileBytes = tt::tile_size(tt::DataFormat::Float16_b);
+inline constexpr uint32_t kBfp8TileBytes = tt::tile_size(tt::DataFormat::Bfp8_b);
+inline constexpr uint32_t kBfp4TileBytes = tt::tile_size(tt::DataFormat::Bfp4_b);
+// a bf16 element (x is read row major in bf16)
+inline constexpr uint32_t kBf16Bytes = tt::datum_size(tt::DataFormat::Float16_b);
+// The per-core arena's allocation unit (offsets aligned to it, the arena sized in it: arena_tiles): the plan's own
+// granularity, not a tile size.
+inline constexpr uint32_t kArenaUnitBytes = 2048;
+// The down cores' arena keeps one arena unit past the output region (the plan's down bytes; the program factory's
+// row-major out CB stops short of it).
+inline constexpr uint32_t kDownOutMarginBytes = kArenaUnitBytes;
+// A down core's bank pattern: an entry of 4 bits a DRAM bank, a 32-bit word of them (at most 8 banks).
+inline constexpr uint32_t kBankPatternEntryBits = 4;
 
 // The spatial pipeline's layout: role cores, the work split and the per-core L1 arena. A pure function of the
 // device grid and the config (the program factory, the host wrapper's scratch tensors and the weight layout all use
@@ -41,8 +56,8 @@ struct FlatRoutedExpertPlan {
     uint32_t max_tokens_per_expert = 0;                 // m: the capacity
     uint32_t hidden_tiles = 0, intermediate_tiles = 0;  // H / 32, I / 32
     uint32_t weight_tile_bytes = 0;                     // a weight tile (bfp8 1088, bfp4 576)
-    uint32_t x_tile_bytes = kBf8Tile;                   // an x tile after the tilize (bf16 2048 with layout.x_bf16)
-    uint32_t h_tile_bytes = kBf8Tile;                   // an h tile after gate/up (bf16 2048 with layout.h_bf16)
+    uint32_t x_tile_bytes = kBfp8TileBytes;             // an x tile after the tilize (bf16 with layout.x_bf16)
+    uint32_t h_tile_bytes = kBfp8TileBytes;             // an h tile after gate/up (bf16 with layout.h_bf16)
     uint32_t dram_banks = 0;
 
     // ---- the gate/up split and its sub-blocks
@@ -103,7 +118,7 @@ struct FlatRoutedExpertPlan {
     float down_weight_ring_experts = 2.0f;  // the down weight ring: experts it holds (2 pinned, else 1.5)
     std::vector<uint32_t> down_columns_per_core, down_first_columns;  // per down core: its output columns, first one
 
-    // ---- the arena (per core, 2 KB aligned offsets)
+    // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,
     // h buffers, output; the helper relays: row-major chunks at 0, super-blocks, landing rings; every arena core: the
     // schedule page (CB 6) and the dynamic counts (CB 7) at one offset past every role's own bytes (one address on all
@@ -111,7 +126,7 @@ struct FlatRoutedExpertPlan {
     uint32_t x_ring_offset = 0, h_local_offset = 0, pack_cb_offset = 0;
     uint32_t down_h_offset = 0, down_output_offset = 0;
     uint32_t super_block_offset = 0, relay_landing_offset = 0;
-    uint32_t arena_tiles = 0;
+    uint32_t arena_tiles = 0;  // the arena's bytes a core in kArenaUnitBytes units
     uint32_t schedule_page_offset = 0, dynamic_counts_offset = 0;
     // arena bytes each role uses (the arena is max of them: the rest of a role core's arena is free)
     uint32_t gate_up_arena_bytes = 0, down_arena_bytes = 0, relay_arena_bytes = 0;

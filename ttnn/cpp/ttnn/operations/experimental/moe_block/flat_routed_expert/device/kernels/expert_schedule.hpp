@@ -355,15 +355,17 @@ inline void load_schedule(ExpertSchedule& schedule, uint32_t args, uint32_t scra
     const uint32_t row_bytes = moe_block_args::arg(args + 2);
     const uint32_t lowest_tokens = moe_block_args::arg(args + 3), highest_tokens = moe_block_args::arg(args + 4);
     const uint32_t ids_address = moe_block_args::arg(args + 5), ids_bytes = moe_block_args::arg(args + 6);
-    const uint32_t row_read_bytes = (row_bytes + 63) / 64 * 64;
-    // the ids after the counts row (host: schedule_scratch_bytes holds both, each rounded up to 64 B)
+    // (DRAM reads land at the DRAM read alignment: the host's flat_schedule_scratch_bytes rounds both the same way)
+    auto dram_aligned = [](uint32_t bytes) { return (bytes + DRAM_ALIGNMENT - 1) / DRAM_ALIGNMENT * DRAM_ALIGNMENT; };
+    const uint32_t row_read_bytes = dram_aligned(row_bytes);
+    // the ids after the counts row (host: schedule_scratch_bytes holds both, each rounded up)
     const uint32_t ids_l1 = scratch + row_read_bytes;
     const auto counts_reader = TensorAccessor(flat_acc::counts, counts_address, row_bytes);
     const auto regions_reader = TensorAccessor(flat_acc::regions, regions_address, row_bytes);
     const auto ids_reader = TensorAccessor(flat_acc::ids, ids_address, ids_bytes);
     noc_async_read(counts_reader.get_noc_addr(0), scratch, row_read_bytes);
     noc_async_read(regions_reader.get_noc_addr(0), scratch + buffer_bytes, row_read_bytes);
-    noc_async_read(ids_reader.get_noc_addr(0), ids_l1, (ids_bytes + 63) / 64 * 64);
+    noc_async_read(ids_reader.get_noc_addr(0), ids_l1, dram_aligned(ids_bytes));
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     volatile tt_l1_ptr uint32_t* regions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + buffer_bytes);
