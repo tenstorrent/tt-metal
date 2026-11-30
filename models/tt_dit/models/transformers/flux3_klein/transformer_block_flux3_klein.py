@@ -58,7 +58,7 @@ SP4_TP2_QFAST_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
 SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {256: (128, 256)}
 # A TP pair without wrap-around (DP8's (2, 2) groups): proj_out runs as the fused matmul + reduce-scatter + gated
 # residual on a 2-device Ring with one direction per link, instead of a matmul, a standalone reduce-scatter and an
-# addcmul; this blocking (12 x 8 matmul grid, M 5 / K 8 / N 8) beat the table's at the 2x2 shapes
+# addcmul; this blocking (12 x 8 matmul grid, M 5 / K 8 / N 8) was swept at the 2x2 shapes
 PAIR_PROJ_OUT_MMRS_CONFIGS: dict[tuple[int, int], FusedMMRSConfig] = {
     (2, 2): FusedMMRSConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(12, 8),
@@ -87,8 +87,9 @@ LINEAR1_N_CORES = 9
 LINEAR1_MIN_ROWS = 8192
 # Gather once: at these (SP, TP) splits and per-device row counts a block all-gathers x_norm over TP once, then runs QKV
 # (split into q, k, v) and MLP-in (fused SwiGLU) as plain matmuls on the full grid with these (M, K, N, subblock h,
-# subblock w) blocks. The two all-gather matmuls it replaces do not overlap their gathers with compute. Same HiFi2 /
-# fp32 accumulation; the K order differs from the all-gather matmuls (not bit-identical). K blocks keep the CBs in L1.
+# subblock w) blocks. The two all-gather matmuls it replaces do not overlap their gathers with compute: the plain
+# matmul is 44-164 us per call faster than the best all-gather matmul config swept. Same HiFi2 / fp32 accumulation;
+# the K order differs from the all-gather matmuls (not bit-identical). K blocks keep the CBs in L1.
 GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
     (2, 2): {
         2560: ((8, 6, 12, 2, 2), (8, 6, 12, 2, 2)),
