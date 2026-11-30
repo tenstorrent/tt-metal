@@ -150,3 +150,45 @@ Other stages
   00:45 PST): judge `tf4/tf4.json`, the strips, `tf4/shimmer.jsonl`; interim page with final1029.py; (3)
   `deliver4/crops.ready` (about 05:00 PST): the final page, PARITY.txt, the notes; (4) the 8-forward reference
   (`ref8/ref.rgb.npy`, about 13:30 PST) as its own note.
+
+## State at 23:10 PST 11-29 (run 3750)
+
+- CORRECTION. The automatic note of 22:53 PST ("forward 1 departs", velocity PCC -0.9955) was wrong: a sign error in
+  my `cmp1029.py`, not the device. `MiniMaxH3Scheduler.step` takes a data-ward velocity (`x0 = x + sigma * v`,
+  `x_next = x + (sigma - sigma_next) * v`; scheduling_minimax_h3.py in the diffusers tree); the script divided by
+  `(sigma_next - sigma)` and used `x - sigma * v`. Fixed in `cmd_early` and `cmd_tf` (commit 1000d9c8aad). The old
+  output is kept as `tf4/early_f1.wrong-sign.json`. Correction note and a high notify to the coordinator went out at
+  about 22:58 PST (their text says "23:08 PST": my time error; the clock read 23:00:40 PST after them).
+- Forward 1 MATCHES by the thresholds above (`tf4/early_f1.json`, `tf4/fwd1.line`): video velocity PCC 0.9955, rel err
+  0.094, PSNR 40.28 dB, largest abs diff 1.066, x0 PCC 0.9914, state PCC 0.99999, channel mean gap <= 0.036 std, std
+  ratio 0.9855-1.0203; audio velocity PCC 0.9994, rel err 0.039, PSNR 45.35 dB, largest abs diff 0.221, x0 PCC 0.9962,
+  channel mean gap <= 0.033 std, std ratio 1.0127-1.0297. The reference side has torch-encoder embeddings here.
+  `cmp1029.py tf --step 1` against `ref4/fwd1.pt` gives the same numbers (the teacher-forced path is checked).
+- 1b done (note sent 23:08 PST): decode and export MATCH on the 10 s device clip. Torch fp32 VAE on the device's final
+  latents against the device's frames, frames 119-174: luma PSNR mean 48.59 dB, worst 34.21 dB (frame 119, the first
+  frame of the decoded window), frames 140-160 50.29 dB (`dec10/frames_torch_vs_device.json`). mp4 against the frames
+  before export, all 243: mean 42.06 dB, worst 39.86 dB (`dec10/frames_mp4_vs_pre.json`; h264 Constrained Baseline,
+  yuv420p, 13.3 Mb/s, 24 fps; aac 32 kHz stereo: `dec10/ffprobe.txt`). My AI look at `dec10/strip_140_160.png`: the
+  torch decode of the device's latents shows the same broken face as the device's decode. The fault is in the
+  latents, not in the decode or the export.
+- So far: noise equal, text encoder matches, forward 1 matches, decode and export match. Left: forwards 2, 3, 4.
+- Running (detached, all survive a run's end): tf forward 4 from the device's state after forward 3 (python pid
+  402328, block 5/50 at 23:03 PST, about 100 s a block, ends about 00:20 PST), then its automatic note
+  (`tf4/tf4.json`), torch decode (`tf4/ref.rgb.npy`), clips (`tf4/deliver/`, `tf4/ready`, `tf4/crops.ready` about
+  01:15-01:45 PST); then tf1029.sh continues the paused free-running reference (python pid 4089779, state T,
+  `tf4/paused.pid`): forwards 2, 3, 4 about 02:45, 04:00, 05:15 PST, each with an automatic note
+  (`tf4/fwd<i>.line`), its clip about 06:00 PST (`deliver4/crops.ready`). post1029.sh is on the torch decode of the
+  device's 4 s latents (pid 797650, 8 threads, ends about 01:00 PST): left running, because killing it would make the
+  script's 3 h wait for reference forward 2 run out before that forward exists.
+- If `tf4/paused.pid` exists and no tf1029.sh runs: `kill -CONT $(cat $D/tf4/paused.pid)`.
+- 22:55 PST update (chat msg 1795): PARITY.txt line 4 and every note rest on my own torch-against-device comparison;
+  never name "a single pass at 1 MP is outside the card's range" or the 768x768 numbers as a cause (withdrawn by the
+  chat agent: shimmer.py's band is in pixels). Shimmer is compared only between clips of the same pixel size and the
+  same export encode (my 4 s device and torch clips: fine). Facts usable for line 4 (task 1030's LADDER.txt, final
+  22:42 PST): at 1344x768 the seed-6 face holds at none of 4, 8 or 12 forwards with served or exact math, no shift
+  fixes it at 4 forwards, fp32 latents on host leave it.
+- Wakes planned: (1) `tf4/crops.ready` (about 01:30 PST): judge `tf4/tf4.json` (its note goes out by itself), look at
+  `tf4/deliver/` and the face strips, `tf4/shimmer.jsonl`, `dec4/`; interim page with `final1029.py assemble`;
+  (2) `tf4/fwd3.line` (about 04:00 PST): forwards 2 and 3 judged; if any drifts, one teacher-forced forward decides;
+  (3) `deliver4/crops.ready` (about 06:00 PST): final page, psnr.csv, clips, PARITY.txt last, the notes, receipt
+  o278, rank line removed. PARITY.txt is written at once at any wake where a forward departs clearly.
