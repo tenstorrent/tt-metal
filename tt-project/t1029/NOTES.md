@@ -316,3 +316,12 @@ Next wake and final wake: as written under "State at 03:55 PST", plus the shimse
   hand off done with a `continue:` follow-up holding the final wake's steps from "State at 03:55 PST".
 - Ways to shorten it, for the coordinator: fewer of our CPU jobs on the shared cores while this runs; or tf2
   and tf3 on exabox CPUs (results at `$D/tf2/tf2.pt` and `$D/tf3/tf3.pt` before step E make the driver skip them).
+
+## State at 04:38 PST 11-30 (run 3791, wake on the 04:25 PST update)
+
+- Alive: driver 842522, reference 3093600; forward 3 block 27 of 50 at 04:31 PST; blocks 26-27 took 416 and 484 s.
+- The reference runs at nice 19; `renice -n 0` is refused (Permission denied). Other tasks at nice 15 do not help.
+- Who holds the CPUs (ps at 04:36 PST, load 151, top 25 by CPU): the torch reference 7.2 of the 16 it asks for; tt-project/worktrees/t1039/tt-project/t1039/p90.py 1.5; t1045/post1045.py 1.2; three fasth3-score processes on /home/smarton/fasth3/private/lcm-sampler clips (v1t-euler-6f_ex1_s42, mystic-euler-8f_ex1_s42, v1t-lcm-8f_ex2_s44) 2.6 together; project quad: tests/test_numeric_pinpoint_df.py 1.0 on core 52, and 16 fabric_repro.py processes of /home/smarton/quad/tt-project/state/runs/41215/smoke/tray-test-t14471 at nice 0, about 14 CPUs together, 9 s old at the reading, 14 of them on cores 0-15 and 32-47 (sulphur's serving cores) and 2 on ours (54, 62); a git log of /home/smarton/tt-project-dev/skills 0.9 on core 16.
+- No restart, no exabox set-up (0.6 USD left). A restart at normal priority with 16 threads from `ref4/blk_f3.pt` needs a wake with budget.
+- Times, likely / conservative (PST), unchanged from the 04:30 PST note and now on the conservative side: forward 3 line 06:00 / 07:35; forward 4 line 09:20 / 14:10; torch clip look 10:30 / 16:00; forward-2 check 13:55 / 22:35; PARITY.txt 17:20 on 11-30 / 05:10 on 12-01.
+- Next wake: as under 04:30 PST. The task needs about 6 USD more for the clip-look wake and the final write-up.
