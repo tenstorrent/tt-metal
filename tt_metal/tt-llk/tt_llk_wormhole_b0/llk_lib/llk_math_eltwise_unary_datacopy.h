@@ -22,11 +22,21 @@ using namespace ckernel;
 inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format);
 
 // MOVB2D keeps the -0.0 and NaN that ELWADD's 0 + x loses; ELWADD stays for FP32 Dst and acc_to_dest.
-// WH MOVB2D takes its exponent width from SrcA: callers must configure SrcA to the broadcast operand, not TF32.
-template <bool is_fp32_dest_acc_en, bool acc_to_dest>
+// COL takes MOVB2D only with exact_col_bcast: it moves 4 rows per op against ELWADD's 8.
+template <BroadcastType bcast_type, bool is_fp32_dest_acc_en, bool acc_to_dest, bool exact_col_bcast>
 inline bool eltwise_unary_b2d_uses_movb2d(const std::uint32_t dst_format)
 {
-    return (dst_format == to_underlying(DataFormat::UInt16)) || (!is_fp32_dest_acc_en && !acc_to_dest);
+    return (dst_format == to_underlying(DataFormat::UInt16)) ||
+           (!is_fp32_dest_acc_en && !acc_to_dest && (bcast_type == BroadcastType::SCALAR || (bcast_type == BroadcastType::COL && exact_col_bcast)));
+}
+
+// WH MOVB2D takes its exponent width from SrcA, so SrcA must hold the broadcast operand's format, not TF32.
+// 0xff: SrcA format not tracked yet (no hw_configure/reconfig on this thread).
+inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
+{
+    return dst_format == to_underlying(DataFormat::UInt16) || math::src_zero_flag_srca_fmt == 0xff ||
+           (masked_data_format(math::src_zero_flag_srca_fmt) != to_underlying(DataFormat::Tf32) &&
+            IS_A_FORMAT(math::src_zero_flag_srca_fmt) == IS_A_FORMAT(dst_format));
 }
 
 /**
@@ -242,14 +252,11 @@ inline void _llk_math_eltwise_unary_datacopy_(
         }
         else if constexpr (type == DataCopyType::B2D)
         {
-            if constexpr (src_b_bcast_type == BroadcastType::COL || src_b_bcast_type == BroadcastType::SCALAR)
+            if constexpr (src_b_bcast_type == BroadcastType::SCALAR)
             {
-                // 0xff: SrcA format not tracked yet (no hw_configure/reconfig on this thread).
                 LLK_ASSERT(
-                    (dst_format == to_underlying(DataFormat::UInt16) || !eltwise_unary_b2d_uses_movb2d<is_fp32_dest_acc_en, acc_to_dest>(dst_format) ||
-                     math::src_zero_flag_srca_fmt == 0xff ||
-                     (masked_data_format(math::src_zero_flag_srca_fmt) != to_underlying(DataFormat::Tf32) &&
-                      IS_A_FORMAT(math::src_zero_flag_srca_fmt) == IS_A_FORMAT(dst_format))),
+                    (!eltwise_unary_b2d_uses_movb2d<src_b_bcast_type, is_fp32_dest_acc_en, acc_to_dest, false /*exact_col_bcast*/>(dst_format) ||
+                     eltwise_unary_movb2d_srca_format_ok(dst_format)),
                     "MOVB2D broadcast needs SrcA configured with the broadcast operand's exponent width, not TF32");
             }
             if constexpr (src_b_bcast_type == BroadcastType::COL)
@@ -295,9 +302,10 @@ inline void _llk_math_eltwise_unary_datacopy_(
  * @tparam bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
  * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
  * @tparam acc_to_dest: B2D broadcast accumulates into dest.
+ * @tparam exact_col_bcast: COL broadcast moves with MOVB2D (keeps -0.0 and NaN in 16-bit dest) instead of ELWADD.
  * @param dst_format: Destination data format (DataFormat enum underlying value).
  */
-template <DataCopyType type, BroadcastType bcast_type, bool is_fp32_dest_acc_en, bool acc_to_dest>
+template <DataCopyType type, BroadcastType bcast_type, bool is_fp32_dest_acc_en, bool acc_to_dest, bool exact_col_bcast = false>
 inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
 {
     // Use srcA for data movement
@@ -347,7 +355,7 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
                 .set(ADDR_MOD_0);
 
             // Just unpack into B and move to Dest
-            if (eltwise_unary_b2d_uses_movb2d<is_fp32_dest_acc_en, acc_to_dest>(dst_format)) // MOVB2D moves 4 rows per op
+            if (eltwise_unary_b2d_uses_movb2d<bcast_type, is_fp32_dest_acc_en, acc_to_dest, exact_col_bcast>(dst_format)) // MOVB2D moves 4 rows per op
             {
                 addr_mod_t {
                     .srca = {.incr = 0},
@@ -383,20 +391,27 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
  * @brief Program the datacopy MOP, selecting the move instruction (MOVA2D/MOVB2D/ELWADD) per direction, format, and broadcast.
  *
  * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16, which stays on MOVA2D) or the datum is UInt8; B2D uses
- * MOVB2D (or ELWADD for column/scalar broadcast into an FP32 dest, and for every broadcast with acc_to_dest) with loop counts derived from the
- * broadcast type.
+ * MOVB2D (or ELWADD for column broadcast without exact_col_bcast, column/scalar broadcast into an FP32 dest, and every broadcast with
+ * acc_to_dest) with loop counts derived from the broadcast type.
  *
  * @tparam type: Datacopy direction, values = <A2D/B2D>
  * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
  * @tparam bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
  * @tparam is_int_fpu_en: Enable integer FPU datapath (forces the ELWADD move path like FP32 dest).
  * @tparam acc_to_dest: B2D broadcast accumulates into dest (ELWADD with dest accumulate against a zeroed SrcA).
+ * @tparam exact_col_bcast: COL broadcast moves with MOVB2D (keeps -0.0 and NaN in 16-bit dest) instead of ELWADD.
  * @param rows_per_inst: Rows moved per instruction (selects single-row vs. multi-row addr mode and loop count).
  * @param total_rows: Total rows to move across the inner loop.
  * @param tensor_shape: Tile geometry; only the total face count is used today.
  * @param dst_format: Destination data format (DataFormat enum underlying value); selects UInt16 special-casing.
  */
-template <DataCopyType type, bool is_fp32_dest_acc_en, BroadcastType bcast_type = BroadcastType::NONE, bool is_int_fpu_en = false, bool acc_to_dest = false>
+template <
+    DataCopyType type,
+    bool is_fp32_dest_acc_en,
+    BroadcastType bcast_type = BroadcastType::NONE,
+    bool is_int_fpu_en       = false,
+    bool acc_to_dest         = false,
+    bool exact_col_bcast     = false>
 inline void eltwise_unary_configure_mop(
     std::uint32_t rows_per_inst, std::uint32_t total_rows, const ckernel::TensorShape tensor_shape, const std::uint32_t dst_format)
 {
@@ -438,7 +453,7 @@ inline void eltwise_unary_configure_mop(
         std::uint32_t innerloop = (rows_per_inst == p_movb2d::MOV_1_ROW) ? total_rows : (total_rows >> 2);
         std::uint32_t outerloop = 4;
         auto broadcast_type     = p_movb2d::MOV_1_ROW; // No broadcast;
-        const bool use_movb2d   = eltwise_unary_b2d_uses_movb2d<is_fp32_dest_acc_en, acc_to_dest>(dst_format);
+        const bool use_movb2d   = eltwise_unary_b2d_uses_movb2d<bcast_type, is_fp32_dest_acc_en, acc_to_dest, exact_col_bcast>(dst_format);
 
         if constexpr (bcast_type == BroadcastType::COL)
         {
@@ -536,6 +551,7 @@ inline void eltwise_unary_configure_mop(
  * @tparam acc_to_dest: Accumulate a B2D broadcast into dest instead of overwriting it; must match @ref _llk_unpack_A_init_ and
  *         @ref _llk_unpack_A_ (a mismatch drops the accumulation or hangs on SrcA). Needs a set dst_format that is not UInt16,
  *         and FP32 dest for Int8/UInt8/Int32; not supported with unpack-to-dest.
+ * @tparam exact_col_bcast: B2D COL broadcast moves with MOVB2D (keeps -0.0 and NaN in 16-bit dest, slower) instead of ELWADD.
  * @param tensor_shape: Tile geometry (face_r_dim, face grid). Total face count must be 1, 2, or 4.
  * @param dst_format: Destination data format (DataFormat enum underlying value); 255 means unset.
  * @note COL broadcast supports only a full 32x32 tile (16-row faces, 2x2 face grid).
@@ -548,11 +564,14 @@ template <
     bool is_fp32_dest_acc_en,
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     bool is_int_fpu_en             = false,
-    bool acc_to_dest               = false>
+    bool acc_to_dest               = false,
+    bool exact_col_bcast           = false>
 inline void _llk_math_eltwise_unary_datacopy_init_(
     const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, const std::uint32_t dst_format = 255)
 {
     static_assert(!acc_to_dest || (type == DataCopyType::B2D && src_b_bcast_type != BroadcastType::NONE), "acc_to_dest is supported only for B2D broadcasts");
+    static_assert(
+        !exact_col_bcast || (type == DataCopyType::B2D && src_b_bcast_type == BroadcastType::COL), "exact_col_bcast applies only to B2D COL broadcast");
     if constexpr (acc_to_dest)
     {
         // ELWADD accumulates, so UInt16 (MOVB2D only) and an unset format are rejected; INT8 math needs FP32 dest.
@@ -572,6 +591,14 @@ inline void _llk_math_eltwise_unary_datacopy_init_(
                 tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM,
             "Column broadcast datacopy supports only 32x32 tiles");
     }
+    if constexpr (exact_col_bcast)
+    {
+        // Checked here, not in the execute: only the init knows the COL MOP uses MOVB2D.
+        LLK_ASSERT(
+            (!eltwise_unary_b2d_uses_movb2d<src_b_bcast_type, is_fp32_dest_acc_en, acc_to_dest, exact_col_bcast>(dst_format) ||
+             eltwise_unary_movb2d_srca_format_ok(dst_format)),
+            "MOVB2D broadcast needs SrcA configured with the broadcast operand's exponent width, not TF32");
+    }
     if constexpr (type == DataCopyType::B2D && src_b_bcast_type == BroadcastType::ROW)
     {
         // The ROW MOP always runs 4 faces and takes each face's row from SrcB faces 0, 1, 0, 1. On a
@@ -579,7 +606,7 @@ inline void _llk_math_eltwise_unary_datacopy_init_(
         LLK_ASSERT(!is_tensor_shape_2x1_face_grid(tensor_shape), "Row broadcast datacopy does not support 32x16 tiles");
     }
 
-    eltwise_unary_configure_addrmod<type, src_b_bcast_type, is_fp32_dest_acc_en, acc_to_dest>(dst_format);
+    eltwise_unary_configure_addrmod<type, src_b_bcast_type, is_fp32_dest_acc_en, acc_to_dest, exact_col_bcast>(dst_format);
 
     if constexpr (type == DataCopyType::A2D && src_b_bcast_type == BroadcastType::NONE)
     {
@@ -587,7 +614,7 @@ inline void _llk_math_eltwise_unary_datacopy_init_(
     }
     else if constexpr (type == DataCopyType::B2D)
     {
-        eltwise_unary_configure_mop<type, is_fp32_dest_acc_en, src_b_bcast_type, false /*is_int_fpu_en*/, acc_to_dest>(
+        eltwise_unary_configure_mop<type, is_fp32_dest_acc_en, src_b_bcast_type, false /*is_int_fpu_en*/, acc_to_dest, exact_col_bcast>(
             p_movb2d::MOV_4_ROWS, 16, tensor_shape, dst_format);
     }
 
