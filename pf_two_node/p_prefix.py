@@ -154,7 +154,7 @@ class ResidentStore:
     def servable(self, n, align=0):
         """can a request of n tokens run at all (v2 rule: the last chunk must fit max_seq, a chunk <= ``chunk`` rows, end >= block)"""
         end, cap = plan_end_zc(n) if self.zc else plan_end(n, align)
-        if end < self.block:
+        if end < (1 if self.zc else self.block):  # (pfrate 11-30, user: every prefill on P: the no-tail store serves any N >= 1 in one padded chunk; such an entry < block is never a resume point)
             return False, "too_short"
         ls = last_start_exact(end)
         if ls + self.chunk > self.max_seq or end - ls > self.chunk:

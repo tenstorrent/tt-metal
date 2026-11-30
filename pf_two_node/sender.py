@@ -271,6 +271,8 @@ def _verify_zc(self, rid, st, now):
     except ValueError as e:
         err = str(e)
     miss = ck.missing()
+    if end.get("halo_m") and len(getattr(ck, "halom", ())) != len(ck.layers):
+        miss = miss + [f"halo_m {len(getattr(ck, 'halom', ()))} of {len(ck.layers)}"]
     ok = err is None and not miss and ck.bytes == end["total_bytes"]
     st["done"] = True
     self.log.append(dict(rid=rid, ok=ok, bytes=ck.bytes, frames=st["nframes"], t_first=st["t_first"], t_last=st["t_last"], t_verified=time.time(), bad=[err] + miss[:4] if not ok else []))

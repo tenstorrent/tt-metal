@@ -57,7 +57,8 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=12
     assert A.missing() == [], A.missing()[:4]
     end = ex.end_payload()
     bad = [k for k, want in end["digest"].items() if f"{A.digest(*map(int, k.split(':'))):08x}" != want]  # D's _maybe_finish check
-    assert not bad and len(end["digest"]) == 1 + 4 * cols + 80 + (7 if s3_on else 0), (bad[:4], len(end["digest"]))
+    n_kc = sum(1 for L, r in Z.ZcExporter.RATIO.items() for c in range(cols) if len(range(ship_from // r + ((c - ship_from // r) % cols), n // r, cols)))  # (key columns with >= 1 row: all 4 x cols except for tiny n)
+    assert not bad and len(end["digest"]) == 1 + n_kc + 80 + (7 if s3_on else 0), (bad[:4], len(end["digest"]), n_kc)
     assert end["total_bytes"] == A.bytes, (end["total_bytes"], A.bytes)
     st = A.state()
     if s3_on:
@@ -122,6 +123,14 @@ def test_max_seq_shipped_from_0_every_frame_fits():
         print(f"N={n} from 0, users_per_row {upr}, {'one catch-up read' if not edges else 'chunked'}: {ex.counts} frames={ex.total_frames} bytes={ex.total_bytes} largest payload {ex.max_payload_seen} <= {F.MAX_PAYLOAD}")
 
 
+def test_any_prompt_length_no_tail():
+    """pfrate 11-30 (user: EVERY prefill on P, N >= 1): no-tail states of N = 1, 16, 100, 511, 513 (one chunk, partial first page, fewer than 128 window positions, empty key
+    columns, S3 on) are complete in D's assembler, digests equal, state == D's own conversion"""
+    for n in (1, 16, 100, 127, 129, 511, 513):
+        ex, st = run(n, 0, (), ring_rows=288, s3=True)
+        print(f"N={n}: {ex.counts} -> D assembler complete, state == D conversion")
+
+
 if __name__ == "__main__":
     test_cold_and_delta()
     test_b32_geometry()
@@ -135,3 +144,57 @@ def test_keycol_split_into_records_below_max_payload(monkeypatch):
         ex, st = run(n, sf, edges, ring_rows=288, s3=False, users_per_row=4)
         assert ex.counts["keyrows"] > 0
         print(f"n={n} ship_from={sf}: frames={ex.total_frames} (KEYCOL split at 64 KiB) -> D assembler complete, digests equal, state == D conversion")
+
+
+def test_no_tail_halo_at_m_for_the_import():
+    """pfrate 11-30 (P_ZC_HALO_M, no-tail: D imports [0, m) into its APC with the halo at m = floor512(n)): HALOM records at m for every window layer reach D's assembler
+    (pfrate's D branch ssinghal/dsv4p1-halo-m, env ZC_D_ASM_HM), complete + digests equal; its halo_m equals D's own window_to_halo of the window at m"""
+    asm_path = os.environ.get("ZC_D_ASM_HM", "/mnt/tt-data/ssinghal/wt/pfrate_hm/models/demos/blackhole/deepseek_v41_flash/tt/two_node_zc.py")
+    spec_ = importlib.util.spec_from_file_location("two_node_zc_hm", asm_path)
+    DH = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(DH)
+    g = torch.Generator().manual_seed(5)
+    for n in (13001, 40961, 33000):
+        m = n // 512 * 512
+        c32 = -(-n // 32) * 32
+        lat = {L: (torch.randn(c32 // r, 512, generator=g)).to(torch.bfloat16) for L, r in Z.ZcExporter.RATIO.items()}
+        keys = {L: TS.pack_row192(torch.randn(c32 // r, 128, generator=g)) for L, r in Z.ZcExporter.RATIO.items()}
+        rings = {L: torch.randn(128, 512, generator=g).to(torch.bfloat16) for L in range(40)}
+        rings_m = {L: torch.randn(128, 512, generator=g).to(torch.bfloat16) for L in range(40)}
+        frames = []
+        geom = DH.default_geometry(users_per_row=4, cols=8, ring_rows=288)
+        ex = Z.ZcExporter(9, n, 0, frames.append, geom=geom)
+        for lo, hi in ((0, m), (m, n)):  # (the split request: the part to m, then the cont chunk [m, n))
+            ce = min(-(-hi // 32) * 32, c32)
+            for L, r in Z.ZcExporter.RATIO.items():
+                ex.on_layer_ack(L, lo, ce, {Z.ZcExporter.LAT_CFG[L]: lat[L][lo // r : ce // r].contiguous().view(torch.uint8).numpy().tobytes(), Z.ZcExporter.KEY_CFG[L]: keys[L][lo // r : ce // r].numpy().tobytes()})
+            if hi == m:
+                ex.halo_m(rings_m, m)
+        ex.window(rings)
+        end = ex.end_payload()
+        assert end["halo_m"] == m
+        A = DH.ZcAssembler(n, 0, layers=range(40), geom=geom, halo_m=m)
+        for fr in frames:
+            A.add(Z.unrec(bytes(fr[32:])))
+        assert A.missing() == []
+        bad = [k for k, w in end["digest"].items() if f"{A.digest(*map(int, k.split(':'))):08x}" != w]
+        assert not bad and any(k.startswith("12:") for k in end["digest"]), bad[:3]
+        st = A.state()
+        assert st.m == m and len(st.halo_m) == 40
+        for L in range(40):
+            assert np.array_equal(st.halo_m[L], TS.window_to_halo(rings_m[L], m).view(torch.int16).numpy().view(np.uint16)), L
+        # announced but not sent -> incomplete; sent but not announced -> refused
+        B = DH.ZcAssembler(n, 0, layers=range(40), geom=geom, halo_m=m)
+        for fr in frames:
+            r_ = Z.unrec(bytes(fr[32:]))
+            if r_["cfg"] != 12:
+                B.add(r_)
+        assert any(x[0] == 12 for x in B.missing())
+        C_ = DH.ZcAssembler(n, 0, layers=range(40), geom=geom)
+        try:
+            for fr in frames:
+                C_.add(Z.unrec(bytes(fr[32:])))
+            raise AssertionError("HALOM accepted without an announced m")
+        except ValueError:
+            pass
+        print(f"n={n} m={m}: HALOM x{ex.counts['halo_m']} -> D assembler complete, digests equal, halo_m == D's window_to_halo at m")

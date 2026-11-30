@@ -103,7 +103,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     t0 = time.time()
     runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
     dram(f"after build (P_SLOTS={NSLOT}, max_seq {MAXSEQ}); engram_on={runtime.model.engram_on()}")
-    s3cap, s3_resident = None, {}
+    s3cap, s3_resident, s3_tapbuf = None, {}, {}
     if ZC_ENV and os.environ.get("P_ZC_S3", "0") == "1":  # taps / head inputs / prev_cs at n captured in the last chunk (pf_two_node/zc_s3.py)
         from pf_two_node.zc_s3 import S3Capture
 
@@ -154,9 +154,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     def prompt(k, n):
         return np.take(base, k * 100003 + np.arange(n), mode="wrap")
 
-    def plan(n, align=0, base=0):
+    def plan(n, align=0, base=0, end_to=None):
         end = n - 1
-        if ZCC[0] and ZEND[0]:  # P_ZC no-tail: compute the WHOLE prompt (D runs no tail): end = cap = n
+        if end_to is not None:  # (P_ZC_HALO_M: the first part of a split no-tail request ends at m exactly, as a tail-mode request would)
+            end = int(end_to)
+        elif ZCC[0] and ZEND[0]:  # P_ZC no-tail: compute the WHOLE prompt (D runs no tail): end = cap = n
             end = n
         elif align:
             end = end // align * align  # D's tail must start on its 512 grid (pf2D Q-2a): actual_end = (N-1)//512*512
@@ -169,7 +171,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
             ls2 = ls2 // 32 * 32
             if ls2 >= base and end - ls2 <= chunk:
                 ls = ls2
-        return end, (end if ZCC[0] and ZEND[0] else end // 64 * 64), [(lo, min(lo + chunk, ls), False) for lo in range(base, ls, chunk)] + [(ls, end, True)]
+        return end, (end if (ZCC[0] and ZEND[0]) or end_to is not None else end // 64 * 64), [(lo, min(lo + chunk, ls), False) for lo in range(base, ls, chunk)] + [(ls, end, True)]
 
     rx = None
     if PEER:
@@ -550,6 +552,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             it[1].window(it[2])
                         elif it[0] == "zcs3":
                             it[1].s3(it[2])
+                        elif it[0] == "zchalom":
+                            it[1].halo_m(it[2], it[3])
                         elif it[0] == "ctl":
                             prof0[0] = dict(tr.prof)  # finalize profile at the start of the request
                             sender.send(it[1])
@@ -649,6 +653,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     _n_fl = store.flush()
                     for s_ in [s_ for s_ in s3_resident if store.slots[s_] is None]:  # P_ZC: the host S3 copies of the emptied slots
                         del s3_resident[s_]
+                    for s_ in [s_ for s_ in s3_tapbuf if store.slots[s_] is None]:
+                        del s3_tapbuf[s_]
                     print(f"PQ FLUSH token={_fl}: {_n_fl} resident slots emptied, {store.resident()} left, queued requests {sum(1 for e_ in sender.events if e_[0] == F.T_PREFILL_REQ)}", flush=True)
                 try:
                     typ, rid, payload = QO.wait_best(sender, {F.T_PREFILL_REQ, F.T_ABORT}, 5, F.T_ABORT, _qo_seen, _qo_cache, float(os.environ.get("P_SDF_AGE", "2000")), os.environ.get("P_SDF", "0") == "1", log=lambda m_: print(m_, flush=True))
@@ -667,7 +673,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 align = int(meta.get("cap_align") or 0)
                 ids = np.asarray(ids_, dtype=np.int64)
                 end, cap, chunks = plan(n, align)
-                if end < 512 or chunks[-1][0] + chunk > MAXSEQ or chunks[-1][1] - chunks[-1][0] > chunk:
+                if (end < 512 and not (ZCC[0] and ZEND[0])) or end < 1 or chunks[-1][0] + chunk > MAXSEQ or chunks[-1][1] - chunks[-1][0] > chunk:  # (pfrate 11-30, user: every prefill on P: no-tail serves any N >= 1, one padded chunk)
                     # unservable here (too short / beyond max_seq): tell D instead of crashing the mesh process
                     reason = f"N={n} end={end} not servable (max_seq {MAXSEQ}, chunk {chunk})"
                     print(f"PQ SERVE ABORT rid={rid}: {reason}", flush=True)
@@ -687,6 +693,15 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     _e2, _c2, chunks = plan(n, align, base)
                 elif dec.kind == "ckpt":
                     _e2, _c2, chunks = plan(n, align, base)  # from the checkpoint position p: chunks [p, ls) on the grid + the exact tail
+                halo_m = 0  # (pfrate 11-30, P_ZC_HALO_M=1, no-tail only: compute to m = floor512(n) first, read the halo at m for D's APC import of [0, m), then ONE cont chunk [m, n))
+                if ZCC[0] and ZEND[0] and os.environ.get("P_ZC_HALO_M", "1") == "1" and zc_cfg.get("halo_m") and n % 512 and n // 512 * 512 >= 512:
+                    m_ = n // 512 * 512
+                    if dec.kind in ("resume", "cold", "ckpt") and base < m_:
+                        chunks = plan(n, align, base, end_to=m_)[2] + [(m_, n, True)]
+                        halo_m = m_
+                    elif dec.kind == "cont" and base < m_ and m_ - base <= chunk:
+                        chunks = [(base, m_, True), (m_, n, True)]
+                        halo_m = m_
                 mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})" if base else f"COLD slot {slot} ({dec.reason or 'no resident prefix'})"
                 ship_from = min(d_hit, cap)
                 if ZCC[0]:
@@ -716,7 +731,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     last_served = (ex, slot)
                     cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from, zc=False)
                 jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": zn, "prompt_n": n, "mode": "exact", "cap": cap, "chunk": chunk, "n_chunks": len(chunks), "window_valid_layers": VALID,
-                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT, **({"zc": 1, "zc_end": "n" if ZEND[0] else "cap", "zc_s3": int(s3on), "cfgs": [5, 6, 7, 8] + ([9, 10, 11] if s3on else []), "page_k0": ship_from // int(zc_cfg.get("page_tokens", 128)), "pages": -(-zn // int(zc_cfg.get("page_tokens", 128))) - ship_from // int(zc_cfg.get("page_tokens", 128))} if ZCC[0] else {})}, rid)))
+                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT, **({"halo_m": halo_m} if halo_m else {}), **({"zc": 1, "zc_end": "n" if ZEND[0] else "cap", "zc_s3": int(s3on), "cfgs": [5, 6, 7, 8] + ([9, 10, 11] if s3on else []), "page_k0": ship_from // int(zc_cfg.get("page_tokens", 128)), "pages": -(-zn // int(zc_cfg.get("page_tokens", 128))) - ship_from // int(zc_cfg.get("page_tokens", 128))} if ZCC[0] else {})}, rid)))
                 t_prep = time.perf_counter()
                 pre_in = [C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp)) for lo, hi, _l in chunks] if PREUP else None
                 tl[rid]["prep_s"] = time.perf_counter() - t_prep
@@ -749,6 +764,9 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 store.grid_max = grid_cur
                 for k_, (lo, hi, last) in enumerate(chunks):
                     t_c = time.perf_counter()
+                    final = k_ == len(chunks) - 1  # (P_ZC_HALO_M: two 'last' chunks; S3 and the request's end belong to the final one)
+                    if halo_m and lo == halo_m:  # the cont chunk [m, n): continues from the exact state at m with the decoder on (P's 'cont', device-validated)
+                        model._check_last_start = lambda *a_, **k_: None
                     if grid_cur and not last and 0 < lo <= grid_cur and lo % chunk == 0:  # grid checkpoint (shared system prefix)
                         ck_ = store.find_ckpt(ids, lo) if live_int("grid_reuse", int(GRID_REUSE)) else None  # P_GRID_REUSE=1: another resident entry with the same ids[:lo] already holds this ring: no device sync, no reads
                         if ck_ is not None:
@@ -777,15 +795,32 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         ttnn.synchronize_device(mesh_device)
                         ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
                     inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
-                    if s3on and last:
-                        s3cap.arm(n, lo, chunk)
+                    if s3on and last:  # (the split request [.., m) + [m, n): both chunks may hold positions of the tap window [n - 128, n))
+                        s3cap.arm(n, lo, chunk, keep=not (k_ == 0 or not chunks[k_ - 1][2]))
                     if tracer is None or not tracer.handle(inp, kv, slot, lo, hi, last, lo, req_ids=ids):
                         runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
-                    if s3on and last:
-                        s3_resident[slot] = (n, s3cap.take())
+                    if s3on and last and final:
+                        res_ = s3cap.take()
+                        from pf_two_node.zc_s3 import merge_taps
+
+                        prev_ = s3_tapbuf.get(slot) if dec.kind in ("cont", "resume", "ckpt") else None  # (the slot's previous window: same conversation up to base)
+                        taps_ = merge_taps(res_, n, prev_, prev_below=base)
+                        if taps_ is not None:
+                            res_["taps"] = taps_
+                            s3_tapbuf[slot] = (n, taps_)
+                        else:
+                            res_.pop("taps", None)
+                            print(f"PQ ZC S3: tap window [{n - 128}, {n}) not complete for rid={rid} (base {base}): no S3 records", flush=True)
+                        s3_resident[slot] = (n, res_)
                     ttnn.deallocate(inp)
                     if ACK == "nosync":
-                        after_chunk(ex, lo, hi, last, rid, last)
+                        after_chunk(ex, lo, hi, last, rid, last and final)
+                    if halo_m and hi == halo_m:  # the state is exactly at m: its halo for D's import (the ring holds [m - 192, m))
+                        t_h0 = time.perf_counter()
+                        ttnn.synchronize_device(mesh_device)
+                        rings_m = {l_: st_.window[l_].ring_host(halo_m).to(torch.bfloat16) for l_ in range(40)}
+                        jobs.put(("zchalom", ex, rings_m, halo_m))
+                        tl[rid]["halo_m_s"] = round(time.perf_counter() - t_h0, 4)
                     tl[rid]["chunk_disp"].append(time.perf_counter() - t_c)
                 model._check_last_start = orig_check
                 tl[rid]["t_dispatch_end"] = time.perf_counter()

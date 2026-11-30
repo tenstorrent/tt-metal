@@ -134,15 +134,18 @@ class S3Capture:
             n, s0, rows = cap.armed
             cap.cur_layer = i
             if i in TAP_LAYERS and hasattr(h, "streams"):
-                pos = [p for p in range(n - TAP_ROWS, n) if p >= s0]
+                pos = [p for p in range(n - TAP_ROWS, n) if s0 <= p < s0 + rows]  # (pfrate 11-30: the window positions inside THIS chunk; the rest come from an earlier chunk / the slot's previous request, merge_taps)
+                if pos:
+                    x = own_rows(h.streams, pos, s0, cap.sp, cap.tp, rows)  # [len(pos), 4H]
+                    xm = x.reshape(len(pos), HC, HIDDEN).mean(dim=1)
+                    cap.res.setdefault("tap_parts", {}).setdefault(i, []).append((pos, xm))
                 if len(pos) == TAP_ROWS:
-                    x = own_rows(h.streams, pos, s0, cap.sp, cap.tp, rows)  # [128, 4H]
-                    cap.res.setdefault("taps", {})[i] = x.reshape(TAP_ROWS, HC, HIDDEN).mean(dim=1)
+                    cap.res.setdefault("taps", {})[i] = xm
                     if full(h):
                         ref = cap.m.to_host(h).float()[pos[0] - s0 : pos[-1] - s0 + 1, : HC * HIDDEN]
                         cap.check[f"taps_L{i}"] = float((ref - x).abs().max())
             out = orig_layer(i, h, start, st, end=end)
-            if i == cap.last_layer and hasattr(out, "streams"):
+            if i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows:
                 x = own_rows(out.streams, [n - 1], s0, cap.sp, cap.tp, rows)[0].reshape(HC, HIDDEN)
                 p = own_rows(out.pre, [n - 1], s0, cap.sp, cap.tp, rows)[0][:HC]
                 cap.res["headin"] = (x, p)
@@ -156,7 +159,7 @@ class S3Capture:
             return out
 
         def pool(self_c, p):
-            if cap.armed is not None and cap.cur_layer in PREVCS_LAYERS:
+            if cap.armed is not None and cap.cur_layer in PREVCS_LAYERS and cap.armed[1] <= cap.armed[0] - 1 < cap.armed[1] + cap.armed[2]:
                 n, s0, rows = cap.armed
                 cap.res.setdefault("prevcs", {})[cap.cur_layer] = own_rows(p, [n - 1], s0, cap.sp, cap.tp, rows)[0][:1024]
                 if full(p) or (_os_env("P_ZC_S3_VERIFY") == "1" and cap.prev_verified < len(PREVCS_LAYERS)):  # the model's own host path for row-split tensors (tt/layout.row_split_to_host)
@@ -171,9 +174,38 @@ class S3Capture:
         self.m.layer = layer
         CMP.TtCompressor._pool = pool
 
-    def arm(self, n, start, rows):
-        self.armed, self.res = (int(n), int(start), int(rows)), {}
+    def arm(self, n, start, rows, keep=False):
+        """capture for a request ending at n in the chunk [start, start + rows); ``keep``: add to what earlier chunks of the same request captured (a split request)"""
+        self.armed = (int(n), int(start), int(rows))
+        if not keep:
+            self.res = {}
 
     def take(self):
         r, self.armed = self.res, None
         return r
+
+
+def merge_taps(res, n, prev=None, prev_below=0, tap_layers=TAP_LAYERS):
+    """pfrate 11-30: the tap window [n - 128, n) of each tap layer (position order, [128, HIDDEN]) from the parts captured in this request's chunks (``res["tap_parts"]``)
+    and, for positions below ``prev_below`` (the resident prefix this request continued from), the slot's previous window ``prev`` = (n_prev, {L: [128, HIDDEN] for
+    positions [n_prev - 128, n_prev)}). Positions < 0 (n < 128) are zero. -> {L: tensor} or None when a needed position is in neither (no S3 then: D NACKs, never wrong taps)."""
+    import torch
+
+    parts = res.get("tap_parts", {})
+    out = {}
+    for L in tap_layers:
+        w = torch.zeros(TAP_ROWS, HIDDEN, dtype=torch.float32)
+        have = set()
+        for pos, x in parts.get(L, []):
+            for j, p in enumerate(pos):
+                w[p - (n - TAP_ROWS)] = x[j].float()
+                have.add(p)
+        for p in range(max(0, n - TAP_ROWS), n):
+            if p in have:
+                continue
+            if prev is not None and p < prev_below and prev[0] - TAP_ROWS <= p < prev[0] and L in prev[1]:
+                w[p - (n - TAP_ROWS)] = torch.as_tensor(prev[1][L][p - (prev[0] - TAP_ROWS)]).float()
+            else:
+                return None
+        out[L] = w
+    return out

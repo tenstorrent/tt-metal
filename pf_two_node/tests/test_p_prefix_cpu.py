@@ -526,3 +526,15 @@ def test_flush_keeps_in_flight_and_pinned():
     assert st.resident() == 2 and st.find_ckpt(a, 5120) is None
     d2 = st.begin(a, len(a), 512)
     assert d2.kind == "cold"
+
+
+def test_zc_store_serves_any_prompt_length():
+    """pfrate 11-30 (user: every prefill on P): the no-tail store plans N = 1 .. 511 as one chunk [0, N); the classic store keeps its >= block rule"""
+    st = PP.ResidentStore(4, 1 << 20, small="both", multi=True, grid_max=16384, zc=True)
+    for n in (1, 16, 100, 511, 513):
+        ids = ids_of(30 + n, n)
+        d = st.begin(ids, n, 512)
+        assert d is not None and d.kind == "cold" and d.cap == n and d.chunks == [(0, n, True)], (n, d)
+        st.commit(d, ids)
+    st2 = PP.ResidentStore(4, 1 << 20, small="both", multi=True, grid_max=16384)
+    assert st2.begin(ids_of(1, 100), 100, 512) is None

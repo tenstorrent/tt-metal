@@ -31,6 +31,7 @@ HEAD = 512
 KEY_DIM = 128
 WIN = 128
 CFG_PAGE, CFG_KEYCOL, CFG_HALO, CFG_RING = 5, 6, 7, 8
+CFG_HALOM = 12  # (pfrate 11-30, P_ZC_HALO_M: the halo at m = floor512(n) of a no-tail request, for D's APC import of [0, m); same body as HALO)
 MAX_KEYCOL_BYTES = 4 << 20  # (one KEYCOL record's body, well under frames.MAX_PAYLOAD)
 SUB = struct.Struct("<BBHIIIII")
 
@@ -414,8 +415,16 @@ class ZcExporter:
             self._frame(r)
         self.counts["s3"] = len(recs)
 
+    def halo_m(self, rings, m):
+        """no-tail + P_ZC_HALO_M: {layer: ring_host(m)} of every window layer -> HALOM records (halo at m, bf16, position order) for D's import of [0, m)"""
+        for L, ring in sorted(rings.items()):
+            bits = np.asarray(ring.contiguous().view(__import__("torch").int16).numpy() if hasattr(ring, "contiguous") else ring).reshape(WIN, HEAD).astype(np.int16)
+            self._frame(rec(CFG_HALOM, L, int(m), WIN, 2 * HEAD, self.seq, halo_at(bits, int(m)).tobytes()))
+            self.counts["halo_m"] = self.counts.get("halo_m", 0) + 1
+        self.m = int(m)
+
     def end_payload(self, timing=None):
-        return {"request_id": self.rid, "cap": self.n, "ship_from": self.sf, "zc": 1, "digest": {k: f"{v & 0xFFFFFFFF:08x}" for k, v in sorted(self.digests.items())}, "zc_counts": dict(self.counts), "total_frames": self.total_frames, "total_bytes": self.total_bytes, "timing": timing or {}}
+        return {"request_id": self.rid, "cap": self.n, **({"halo_m": self.m} if getattr(self, "m", None) else {}), "ship_from": self.sf, "zc": 1, "digest": {k: f"{v & 0xFFFFFFFF:08x}" for k, v in sorted(self.digests.items())}, "zc_counts": dict(self.counts), "total_frames": self.total_frames, "total_bytes": self.total_bytes, "timing": timing or {}}
 
 
 class ZcCheck:
@@ -457,6 +466,11 @@ class ZcCheck:
             if pos != self.n or n != self.rr or L in self.ring:
                 raise ValueError(f"ring {L} at {pos} rows {n}")
             self.ring.add(L)
+        elif cfg == CFG_HALOM:  # (no-tail halo at m for D's import; optional, announced in REQ_END "halo_m")
+            self.halom = getattr(self, "halom", set())
+            if L in self.halom or pos % 512 or not 0 < pos < self.n:
+                raise ValueError(f"halo_m {L} at {pos}")
+            self.halom.add(L)
         elif cfg in (9, 10, 11):  # S3: TAPS / HEADIN / PREVCS (optional, P_ZC_S3)
             self.s3 = getattr(self, "s3", set())
             if (cfg, L) in self.s3:
