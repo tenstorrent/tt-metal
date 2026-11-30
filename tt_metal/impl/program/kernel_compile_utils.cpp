@@ -9,6 +9,7 @@
 #include <memory>
 
 #include "common/stable_hash.hpp"
+#include "jit_build/build.hpp"
 #include "jit_build/hlk_desc.hpp"
 #include "jit_build/jit_build_options.hpp"
 #include "kernels/kernel.hpp"
