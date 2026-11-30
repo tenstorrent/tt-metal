@@ -45,7 +45,7 @@ inline void matmul_configure_addrmod_no_mop(
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
     const bool partial_face            = false)
 {
-    static_assert(THROTTLE_LEVEL >= 0 && THROTTLE_LEVEL <= 5, "THROTTLE_LEVEL must be in range [0, 5]");
+    static_assert(THROTTLE_LEVEL >= 0 && THROTTLE_LEVEL <= 6, "THROTTLE_LEVEL must be in range [0, 6]");
 
     // For 16x32 tiny tiles (or any non-full-tile geometry) delegate to the tile-shape-aware regular
     // matmul address-modifier programming. That path programs the SrcB cr-reset / reduced increments
@@ -389,17 +389,38 @@ void run_throttled_sequence_no_mop<5>()
     TTI_NOP;
 }
 
+template <>
+void run_throttled_sequence_no_mop<6>()
+{
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+}
+
 /*
  * Programming of the MOP for the case we limit matmul compute throughput
  * Done by inserting NOP instructions between MVMUL instructions of matmul kernel
  *
- * Valid range of THROTTLE_LEVEL is {1,2,3,4,5}
+ * Valid range of THROTTLE_LEVEL is {1,2,3,4,5,6}
  * Each value corresponds to level of throttling as:
  * Level 1: throttle to 73% of max
  * Level 2: throttle to 67% of max
  * Level 3: throttle to 50% of max
  * Level 4: throttle to 40% of max
  * Level 5: throttle to 33% of max
+ * Level 6: throttle to 25% of max
  */
 template <int THROTTLE_LEVEL>
 inline void matmul_configure_mop_throttled_no_mop()
@@ -412,9 +433,9 @@ inline void matmul_configure_mop_throttled_no_mop()
     // Col major layout in dest only impacts destination address increment
     // if col major layout faces are ordered as f0,f2,f1,f3
 
-    static_assert((THROTTLE_LEVEL > 0) && (THROTTLE_LEVEL <= 5), "MM throttling only enabled for THROTTLE_LEVEL={1,2,3,4,5}");
+    static_assert((THROTTLE_LEVEL > 0) && (THROTTLE_LEVEL <= 6), "MM throttling only enabled for THROTTLE_LEVEL={1,2,3,4,5,6}");
 
-    constexpr std::uint32_t replay_buf_len = (THROTTLE_LEVEL > 3) ? (1 + THROTTLE_LEVEL * 2) : ((THROTTLE_LEVEL > 1) ? (3 + THROTTLE_LEVEL * 4) : 10);
+    constexpr std::uint32_t replay_buf_len = get_throttled_replay_buf_len<THROTTLE_LEVEL>();
 
     load_replay_buf(
         ckernel::math::replay_buf_offset,
@@ -476,7 +497,7 @@ inline void _llk_math_matmul_no_mop_(
     std::uint32_t replay_buf_len;
     if constexpr (THROTTLE_LEVEL > 0)
     {
-        replay_buf_len = (THROTTLE_LEVEL > 3) ? (1 + THROTTLE_LEVEL * 2) : ((THROTTLE_LEVEL > 1) ? (3 + THROTTLE_LEVEL * 4) : 10);
+        replay_buf_len = get_throttled_replay_buf_len<THROTTLE_LEVEL>();
     }
     else
     {
@@ -494,7 +515,7 @@ inline void _llk_math_matmul_no_mop_(
                 // Throttled execution
                 if constexpr (THROTTLE_LEVEL > 3)
                 {
-                    // THROTTLE_LEVEL 4 or 5: outer_loops = 2
+                    // THROTTLE_LEVEL 4, 5, or 6: outer_loops = 2
                     if constexpr (high_fidelity)
                     {
                         // outer loop for fidelity phases

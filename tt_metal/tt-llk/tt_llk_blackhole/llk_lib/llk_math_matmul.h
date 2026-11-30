@@ -582,15 +582,53 @@ inline constexpr bool matmul_throttle_drives_phases()
     return (THROTTLE_LEVEL > 3) && is_high_fidelity(math_fidelity);
 }
 
+template <>
+void run_throttled_sequence<6>()
+{
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+}
+
+template <int THROTTLE_LEVEL>
+constexpr std::uint32_t get_throttled_replay_buf_len()
+{
+    static_assert((THROTTLE_LEVEL > 0) && (THROTTLE_LEVEL <= 6), "MM throttling only enabled for THROTTLE_LEVEL={1,2,3,4,5,6}");
+
+    if constexpr (THROTTLE_LEVEL == 6)
+    {
+        // Replay contains 3 MVMULs and 12 NOPs. The MOP adds one MVMUL after each replay,
+        // producing 4 MVMULs in 16 issue slots (25%).
+        return 15;
+    }
+    else
+    {
+        return (THROTTLE_LEVEL > 3) ? (1 + THROTTLE_LEVEL * 2) : ((THROTTLE_LEVEL > 1) ? (3 + THROTTLE_LEVEL * 4) : 10);
+    }
+}
+
 /**
  * @brief Build the throttled matmul MOP, inserting NOPs between MVMULs to cap compute throughput.
  *
  * Records a per-level @ref run_throttled_sequence into the replay buffer and wraps it in a ckernel_template.
- * Each THROTTLE_LEVEL caps throughput at a fixed fraction of max: 1 -> 73%, 2 -> 67%, 3 -> 50%, 4 -> 40%, 5 -> 33%.
+ * Each THROTTLE_LEVEL caps throughput at a fixed fraction of max:
+ * 1 -> 73%, 2 -> 67%, 3 -> 50%, 4 -> 40%, 5 -> 33%, 6 -> 25%.
  * Only supported for full 32x32 tiles (asserts on partial faces or smaller tiles).
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam THROTTLE_LEVEL: Throttle level, values = <1/2/3/4/5>
+ * @tparam THROTTLE_LEVEL: Throttle level, values = <1/2/3/4/5/6>
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
@@ -617,7 +655,7 @@ inline void matmul_configure_mop_throttled(
     // Col major layout in dest only impacts destination address increment
     // if col major layout faces are ordered as f0,f2,f1,f3
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
-    static_assert((THROTTLE_LEVEL > 0) && (THROTTLE_LEVEL <= 5), "MM throttling only enabled for THROTTLE_LEVEL={1,2,3,4,5}");
+    static_assert((THROTTLE_LEVEL > 0) && (THROTTLE_LEVEL <= 6), "MM throttling only enabled for THROTTLE_LEVEL={1,2,3,4,5,6}");
     LLK_ASSERT(
         matmul_throttle_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face),
         "MM throttling only enabled for full 32x32 tile size");
@@ -629,7 +667,7 @@ inline void matmul_configure_mop_throttled(
     const bool is_in0_32x16 = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim <= FACE_C_DIM);
     const bool is_in1_16x32 = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
 
-    constexpr std::uint32_t replay_buff_len_throttle = (THROTTLE_LEVEL > 3) ? (1 + THROTTLE_LEVEL * 2) : ((THROTTLE_LEVEL > 1) ? (3 + THROTTLE_LEVEL * 4) : 10);
+    constexpr std::uint32_t replay_buff_len_throttle = get_throttled_replay_buf_len<THROTTLE_LEVEL>();
     const std::uint32_t replay_buf_len =
         (is_in0_16x32 && is_in1_32x16) ? 4
                                        : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : replay_buff_len_throttle);

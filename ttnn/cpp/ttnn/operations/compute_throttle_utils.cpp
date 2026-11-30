@@ -68,9 +68,20 @@ void throttle_mm_perf(
         return;
     }
 
+    if (uint_throttle_level == 6 && arch != tt::ARCH::BLACKHOLE) {
+        mm_kernel_defines.erase("MM_THROTTLE");
+        log_error(
+            tt::LogOp,
+            "Throttle matmul perf ignored: throttle level 6 is supported only on Blackhole; "
+            "this architecture supports levels {1,2,3,4,5}");
+        return;
+    }
+
     mm_kernel_defines["MM_THROTTLE"] = std::to_string(uint_throttle_level);
 
-    if (uint_throttle_level == 5) {
+    if (uint_throttle_level == 6) {
+        log_debug(tt::LogOp, "Throttle matmul perf to max 25%");
+    } else if (uint_throttle_level == 5) {
         log_debug(tt::LogOp, "Throttle matmul perf to max 33%");
     } else if (uint_throttle_level == 4) {
         log_debug(tt::LogOp, "Throttle matmul perf to max 40%");
@@ -84,7 +95,8 @@ void throttle_mm_perf(
         mm_kernel_defines["MM_THROTTLE"] = std::to_string(0);
         log_error(
             tt::LogOp,
-            "Throttle matmul perf ignored: invalid throttle level {} requested - only {{1,2,3,4,5}} are supported",
+            "Throttle matmul perf ignored: invalid throttle level {} requested - only {{1,2,3,4,5}} are supported "
+            "on Wormhole and {{1,2,3,4,5,6}} on Blackhole",
             uint_throttle_level);
     }
 }
