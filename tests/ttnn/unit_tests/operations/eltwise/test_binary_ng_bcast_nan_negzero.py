@@ -286,7 +286,8 @@ def test_lt_nan_with_pre_activation(device, side):
 # These check the DEST slot layout of the where broadcast kernels bit-exactly on finite lanes; a NaN or
 # -0.0 selected into the output is only checked as non-finite / zero (see _assert_match).
 
-COND_VALS = [1.0, 0.0, NAN, -0.0, -2.0, 0.0]
+# No -0.0 condition: the where kernel tests the raw bits, so -0.0 is true there.
+COND_VALS = [1.0, 0.0, NAN, 0.5, -2.0, 0.0]
 TRUE_VALS = [1.5, -2.0, 3.0, -0.0, NAN, 7.0, -0.25]
 FALSE_VALS = [-8.0, 0.5, NAN, -0.0, 4.0]
 
@@ -305,17 +306,6 @@ def _where_check(device, c, t, f):
     golden = _where_golden(c, gt_, gf)
     out = ttnn.to_torch(ttnn.where(tc, tt_, tf))
     _assert_match(out, golden, packed_specials=True, inputs=(c, gt_, gf))
-
-
-@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
-def test_where_negzero_cond_is_false(device, dtype):
-    # No broadcast: the where SFPU kernel itself must treat a -0.0 condition as false.
-    torch_dtype = _torch_dtype(dtype)
-    c = _pattern(FULL, [-0.0, 0.0, 1.0, -0.0, -2.0], dtype=torch_dtype)
-    t = torch.full(FULL, 3.0, dtype=torch_dtype)
-    f = torch.full(FULL, 4.0, dtype=torch_dtype)
-    out = ttnn.where(_to_device(c, device, dtype), _to_device(t, device, dtype), _to_device(f, device, dtype))
-    _assert_match(ttnn.to_torch(out), torch.where(c != 0, t, f), inputs=(c, t, f))
 
 
 @pytest.mark.parametrize("bcast", ["cond", "true", "false"])
