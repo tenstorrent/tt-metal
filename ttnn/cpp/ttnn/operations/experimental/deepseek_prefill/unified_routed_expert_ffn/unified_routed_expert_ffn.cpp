@@ -34,6 +34,7 @@ ttnn::Tensor unified_routed_expert_moe(
     const std::optional<ttnn::Tensor>& weight_pages,
     const std::optional<ttnn::Tensor>& gate_up_weight_source,
     const std::optional<ttnn::Tensor>& down_weight_source,
+    const std::optional<ttnn::Tensor>& up_weight_source,
     uint32_t gate_up_k_stride,
     uint32_t down_k_stride,
     uint32_t weights_n_gate_up,
@@ -61,6 +62,10 @@ ttnn::Tensor unified_routed_expert_moe(
         "of 3)",
         page_args);
     const bool from_pages = page_args == 3;
+    // up_weight_source is the optional fourth: up's tiles in their own allocation (table mode only).
+    TT_FATAL(
+        from_pages || !up_weight_source.has_value(),
+        "up_weight_source needs weight_pages, gate_up_weight_source and down_weight_source");
     uint32_t experts_per_chip = static_cast<uint32_t>(gate_projs.size());
     if (from_pages) {
         TT_FATAL(
@@ -193,6 +198,7 @@ ttnn::Tensor unified_routed_expert_moe(
         weight_pages,
         gate_up_weight_source,
         down_weight_source,
+        up_weight_source,
         gate_up_k_stride,
         down_k_stride,
         weights_n_gate_up,

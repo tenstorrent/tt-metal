@@ -213,8 +213,10 @@ def dense_page_table(num_experts, inter_pad, hidden, gu_shard_tiles, down_shard_
     load_dense_decode_expert_weights, experts/dense_layout.py: gate / up [H, E * inter_pad] with expert e's column tile
     t at dense_layout.expert_tile(e, t) = t * E + e, down [E * inter_pad, H] with expert e's row tile t there, all DRAM
     width-sharded; GPTQ tiles stored transposed within themselves sit at the same places, so the table is the same).
-    Gate and up are two tensors: the up
-    entries carry up_delta = up buffer address - gate buffer address (mod 2^32) so both read from the gate source.
+    Gate and up are two tensors with the same shard layout: the up entries are the gate entries plus up_delta (mod
+    2^32). The model passes up as the op's up_weight_source, so its up entries are relative to up's own buffer
+    (up_delta = 0, the default) and bounded by up's allocation per bank; a nonzero up_delta addresses up from a
+    shared gate/up source instead (up at gate + up_delta in every bank, as the unit tests lay it out).
     n_gu = inter_pad / 32, n_dn = ceil(hidden / 32); k strides: gu_shard_tiles * tile_bytes (gate / up, K = hidden)
     and dense_down_k_stride (down, K = inter_pad: the expert's row tiles E apart).
 

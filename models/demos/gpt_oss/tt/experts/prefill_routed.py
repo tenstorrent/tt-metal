@@ -826,10 +826,9 @@ class RoutedPrefillExperts:
         assert shard_tiles["gate"] == shard_tiles["up"], shard_tiles
         assert dense.gate.shape[-1] == E * il_pad and dense.down.shape[-2] == E * il_pad and H % tile == 0
         n_gu, n_dn = il_pad // tile, H // tile
-        # gate and up are separate buffers at the same address in every bank: the up entries are offsets from gate's
-        # (unified_routed_expert_moe adds them to the gate source's bank base address in 32-bit arithmetic).
-        up_delta = (dense.up.buffer_address() - dense.gate.buffer_address()) % (1 << 32)
-        table = sp.dense_page_table(E, il_pad, H, shard_tiles["gate"], shard_tiles["down"], tile_bytes, up_delta)
+        # gate and up are separate buffers with the same shard layout: the up entries are the gate entries' offsets
+        # relative to up's own buffer (up_weight_source), so the op bounds them by up's allocation per bank.
+        table = sp.dense_page_table(E, il_pad, H, shard_tiles["gate"], shard_tiles["down"], tile_bytes)
         sp.check_page_table(
             table,
             n_gu,
@@ -842,7 +841,6 @@ class RoutedPrefillExperts:
             tile_bytes,
             (H // tile) * shard_tiles["gate"] * tile_bytes,  # a bank's shard: K tile rows x shard width
             (E * il_pad // tile) * shard_tiles["down"] * tile_bytes,
-            up_delta,
         )
         self.weight_pages = ttnn.from_torch(
             sp.as_uint32_words(table),
@@ -855,11 +853,12 @@ class RoutedPrefillExperts:
         self.weights_tile_transposed = dense.tile_transposed  # (GPTQ experts: every tile stored transposed)
         self.weights_tile = _weights_tile(self.weights_tile_transposed)
         self.routed_expert = types.SimpleNamespace(gate_projs=[], up_projs=[], down_projs=[])
-        # (up is read through the table only; keep the source tensors referenced here)
+        # (the sources are read through the table only; keep them referenced here)
         self._dense_sources = (dense.gate, dense.up, dense.down)
         self._table_kwargs = dict(
             weight_pages=self.weight_pages,
             gate_up_weight_source=dense.gate,
+            up_weight_source=dense.up,  # up is its own allocation: the table's up entries are relative to it
             down_weight_source=dense.down,
             gate_up_k_stride=shard_tiles["gate"] * tile_bytes,
             down_k_stride=sp.dense_down_k_stride(E, shard_tiles["down"], tile_bytes),

@@ -194,21 +194,23 @@ void kernel_main() {
     // up_addr(e) = arg[COMMON_UP + e].
     constexpr uint32_t COMMON_UP = 2;
 #ifdef WEIGHT_PAGES
-    // Table-addressed weights: the common args after output/start are the gate/up source, the down source and the
-    // weight_pages table (instead of the per-expert up / down blocks). CT block after the down accessor: the k
-    // strides, this RISC's table scratch CB and the table accessor.
+    // Table-addressed weights: the common args after output/start are the gate source, the up source
+    // (up_weight_source, or gate_up_weight_source again), the down source and the weight_pages table (instead of the
+    // per-expert up / down blocks); the writer reads up and down only. CT block after the down accessor: the k
+    // strides, this RISC's table scratch CB, the gate / up / down per-bank sizes and the table accessor.
     constexpr uint32_t COMMON_PAGES = COMMON_UP;
     constexpr uint32_t pages_ct_offset = down_args.next_compile_time_args_offset();
     constexpr uint32_t gu_k_stride = get_compile_time_arg_val(pages_ct_offset + 0);
     constexpr uint32_t d_k_stride = get_compile_time_arg_val(pages_ct_offset + 1);
     constexpr uint32_t cb_weight_pages = get_compile_time_arg_val(pages_ct_offset + 2);
-    // Each source's allocation per bank: the watcher-only bound on every table read (WeightTable::bank_bytes).
-    constexpr uint32_t gu_bank_bytes = get_compile_time_arg_val(pages_ct_offset + 3);
-    constexpr uint32_t d_bank_bytes = get_compile_time_arg_val(pages_ct_offset + 4);
-    constexpr auto pages_args = TensorAccessorArgs<pages_ct_offset + 5>();
-    const auto gu_src_acc = TensorAccessor(up_args, get_common_arg_val<uint32_t>(COMMON_PAGES + 0));
-    const auto d_src_acc = TensorAccessor(down_args, get_common_arg_val<uint32_t>(COMMON_PAGES + 1));
-    const auto pages_acc = TensorAccessor(pages_args, get_common_arg_val<uint32_t>(COMMON_PAGES + 2));
+    // Each source's allocation per bank: the watcher-only bound on every table read (WeightTable::bank_bytes). The
+    // gate source's (pages_ct_offset + 3) is the reader's only.
+    constexpr uint32_t up_bank_bytes = get_compile_time_arg_val(pages_ct_offset + 4);
+    constexpr uint32_t d_bank_bytes = get_compile_time_arg_val(pages_ct_offset + 5);
+    constexpr auto pages_args = TensorAccessorArgs<pages_ct_offset + 6>();
+    const auto up_src_acc = TensorAccessor(up_args, get_common_arg_val<uint32_t>(COMMON_PAGES + 1));
+    const auto d_src_acc = TensorAccessor(down_args, get_common_arg_val<uint32_t>(COMMON_PAGES + 2));
+    const auto pages_acc = TensorAccessor(pages_args, get_common_arg_val<uint32_t>(COMMON_PAGES + 3));
     CircularBuffer cb_weight_pages_buf(cb_weight_pages);
     cb_weight_pages_buf.reserve_back(1);
     const uint32_t pages_l1 = cb_weight_pages_buf.get_write_ptr();
@@ -324,7 +326,7 @@ void kernel_main() {
             noc_up.async_read_barrier();
         }
         const auto up_acc = unified_routed_expert_ffn::make_weight_table(
-            gu_src_acc, pages_l1 + N_gate_tiles_full * kEntryBytes, gu_k_stride, gu_bank_bytes);
+            up_src_acc, pages_l1 + N_gate_tiles_full * kEntryBytes, gu_k_stride, up_bank_bytes);
 #else
         const auto up_acc =
             TensorAccessor(up_args, get_common_arg_val<uint32_t>(COMMON_UP + local_expert_id), up_tile_bytes);

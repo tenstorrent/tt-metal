@@ -8,7 +8,9 @@ tile through a host-built page table from byte streams instead of from per-exper
 
 Table layout (uint32, one row per local expert e): the gate columns' entries (weights_n_gate_up), then up's (same
 count), then down's (weights_n_down); each entry is (dram_bank_id, byte_offset) of the column's tile k = 0, relative to
-the source tensor's buffer address in that bank. Tile k of the column is at byte_offset + k * k_stride.
+the source tensor's buffer address in that bank. Tile k of the column is at byte_offset + k * k_stride. Gate and up
+entries are relative to gate_up_weight_source, down's to down_weight_source; with up_weight_source (up's tiles in their
+own allocation, as gpt-oss's TP prefill keeps them), up's are relative to it instead.
 
 Host tests (torch only, no device): the BFP packer below produces the device's tile bytes for values on the BFP grid,
 and reading tile (e, column, k) through a built table returns that tile's bytes.
@@ -20,7 +22,8 @@ to an fp32 torch reference. A second table-addressed call with other weights in 
 the same specs must hit the program cache and match its own reference (the cache hit patches the stream and table
 addresses). Covers bfloat4_b tile-transposed tiles (gpt-oss GPTQ), bfloat8_b, 32 local experts with a 768-wide
 intermediate (gpt-oss-20b TP=4: every device holds a quarter of every expert), and multi-chunk experts at 4096 tokens
-per expert (the tall expert-group grid, next-chunk prefetch within an expert, a one-token final tile-row).
+per expert (the tall expert-group grid, next-chunk prefetch within an expert, a one-token final tile-row), and up tiles
+in a third stream passed as up_weight_source.
 """
 
 import pytest
@@ -179,18 +182,29 @@ def width_sharded_rows(bank_bytes):
     return torch.cat([bank_bytes[b].reshape(L // 64, 64) for b in range(banks)], dim=-1)
 
 
-def _expert_streams(stored, bits, gu_stride, d_stride, banks, gen):
-    """stored: per expert {gate, up, down} [K, N] on the BFP grid -> (gate/up bank bytes, down bank bytes, table)."""
+def _expert_streams(stored, bits, gu_stride, d_stride, banks, gen, separate_up=False):
+    """stored: per expert {gate, up, down} [K, N] on the BFP grid -> (gate/up bank bytes, up bank bytes, down bank
+    bytes, table). separate_up: gate and up columns go to two streams (up's entries relative to the up stream, the
+    op's up_weight_source); otherwise both share the gate/up stream and the up bank bytes are that stream."""
     E = len(stored)
-    gu_cols = torch.cat([column_tile_bytes(stored[e][r], bits) for e in range(E) for r in ("gate", "up")])
-    d_cols = torch.cat([column_tile_bytes(stored[e]["down"], bits) for e in range(E)])
-    gu_bytes, gu_entries = scatter_columns(gu_cols, gu_stride, banks, gen)
-    d_bytes, d_entries = scatter_columns(d_cols, d_stride, banks, gen)
     n_gu = stored[0]["gate"].shape[1] // TILE
     n_d = stored[0]["down"].shape[1] // TILE
-    gu_entries = gu_entries.reshape(E, 2, n_gu, 2)
-    table = page_table(gu_entries[:, 0], gu_entries[:, 1], d_entries.reshape(E, n_d, 2))
-    return gu_bytes, d_bytes, table
+    d_cols = torch.cat([column_tile_bytes(stored[e]["down"], bits) for e in range(E)])
+    if separate_up:
+        g_cols = torch.cat([column_tile_bytes(stored[e]["gate"], bits) for e in range(E)])
+        u_cols = torch.cat([column_tile_bytes(stored[e]["up"], bits) for e in range(E)])
+        gu_bytes, g_entries = scatter_columns(g_cols, gu_stride, banks, gen)
+        up_bytes, u_entries = scatter_columns(u_cols, gu_stride, banks, gen)
+        g_entries, u_entries = g_entries.reshape(E, n_gu, 2), u_entries.reshape(E, n_gu, 2)
+    else:
+        gu_cols = torch.cat([column_tile_bytes(stored[e][r], bits) for e in range(E) for r in ("gate", "up")])
+        gu_bytes, gu_entries = scatter_columns(gu_cols, gu_stride, banks, gen)
+        up_bytes = gu_bytes
+        gu_entries = gu_entries.reshape(E, 2, n_gu, 2)
+        g_entries, u_entries = gu_entries[:, 0], gu_entries[:, 1]
+    d_bytes, d_entries = scatter_columns(d_cols, d_stride, banks, gen)
+    table = page_table(g_entries, u_entries, d_entries.reshape(E, n_d, 2))
+    return gu_bytes, up_bytes, d_bytes, table
 
 
 def _pad_banks(bank_bytes, length, gen):
@@ -226,22 +240,25 @@ def test_tile_transpose_is_involution():
     assert torch.equal(tile_transpose(w)[32:64, 64:96], w[32:64, 64:96].T)
 
 
+@pytest.mark.parametrize("separate_up", [False, True], ids=["gate-up-stream", "separate-up-stream"])
 @pytest.mark.parametrize("fmt, gu_extra, d_extra", [("bf4", 0, 128), ("bf8", 64, 0)])
-def test_page_table_reads_back_every_tile(fmt, gu_extra, d_extra):
+def test_page_table_reads_back_every_tile(fmt, gu_extra, d_extra, separate_up):
     """Host only: through the built table, tile (e, column, k) of every role is exactly that tile's bytes, the columns
-    are spread over several banks, and the width-sharded tensor holds each bank's bytes contiguously."""
+    are spread over several banks, and the width-sharded tensor holds each bank's bytes contiguously. separate_up: up's
+    entries are read from the up stream (up_weight_source), gate's from the gate/up stream."""
     bits = BITS[fmt]
     tb = tile_bytes(bits)
     gen = torch.Generator().manual_seed(3)
     E, k_gu, n_gu, n_d, banks = 3, 4, 3, 5, 8
     stored = _random_stored(E, k_gu, n_gu, n_d, bits, gen)
     gu_stride, d_stride = tb + gu_extra, tb + d_extra
-    gu_bytes, d_bytes, table = _expert_streams(stored, bits, gu_stride, d_stride, banks, gen)
+    gu_bytes, up_bytes, d_bytes, table = _expert_streams(stored, bits, gu_stride, d_stride, banks, gen, separate_up)
+    assert (up_bytes is not gu_bytes) == separate_up
     assert table.shape == (E, 2 * (2 * n_gu + n_d))
     for e in range(E):
         for role, base, n_cols, src, stride, k_tiles in (
             ("gate", 0, n_gu, gu_bytes, gu_stride, k_gu),
-            ("up", n_gu, n_gu, gu_bytes, gu_stride, k_gu),
+            ("up", n_gu, n_gu, up_bytes, gu_stride, k_gu),
             ("down", 2 * n_gu, n_d, d_bytes, d_stride, n_gu),
         ):
             expect = column_tile_bytes(stored[e][role], bits)
@@ -272,9 +289,11 @@ SINGLE_CHIP_MESH_PARAMS = (
 )
 
 
-def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=False):
+def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=False, separate_up=False):
     """indexed: x is a token-ordered ROW_MAJOR input read through x_row_index (buffer row r = x row index[r]) and the
-    output is ROW_MAJOR bf16 (the gpt-oss prefill call); otherwise x is the ROW_MAJOR dispatch buffer itself."""
+    output is ROW_MAJOR bf16 (the gpt-oss prefill call); otherwise x is the ROW_MAJOR dispatch buffer itself.
+    separate_up: the up tiles live in a third stream passed as up_weight_source, and the table's up entries are
+    relative to it (the gpt-oss dense TP layout: gate and up in separate allocations)."""
     bits = BITS[fmt]
     wdtype = ttnn.bfloat4_b if fmt == "bf4" else ttnn.bfloat8_b
     tb = tile_bytes(bits)
@@ -348,18 +367,24 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
         for w in ws:
             ttnn.deallocate(w)
 
-    # 2) the same tiles scattered over two width-sharded uint8 byte streams, read through the page table
+    # 2) the same tiles scattered over two (separate_up: three) width-sharded uint8 byte streams, read through the
+    # page table
     gu_stride, d_stride = tb, tb + 128  # gate/up tiles back to back (as the decode streams), down tiles with gaps
-    gu_bytes, d_bytes, table = _expert_streams(stored, bits, gu_stride, d_stride, banks, gen)
+    gu_bytes, up_bytes, d_bytes, table = _expert_streams(stored, bits, gu_stride, d_stride, banks, gen, separate_up)
     # Other weights for the cache-hit call, scattered differently; both stream pairs are padded to one length so the
     # second call's tensors have the first's specs (same program) but other addresses and contents.
     stored2 = _random_stored(E, K_GU, N_GU, N_D, bits, gen)
     logical2 = [{r: tile_transpose(s) if transposed else s for r, s in st.items()} for st in stored2]
-    gu_bytes2, d_bytes2, table2 = _expert_streams(stored2, bits, gu_stride, d_stride, banks, gen)
+    gu_bytes2, up_bytes2, d_bytes2, table2 = _expert_streams(
+        stored2, bits, gu_stride, d_stride, banks, gen, separate_up
+    )
     gu_len = max(gu_bytes.shape[1], gu_bytes2.shape[1])
     d_len = max(d_bytes.shape[1], d_bytes2.shape[1])
     gu_bytes, gu_bytes2 = _pad_banks(gu_bytes, gu_len, gen), _pad_banks(gu_bytes2, gu_len, gen)
     d_bytes, d_bytes2 = _pad_banks(d_bytes, d_len, gen), _pad_banks(d_bytes2, d_len, gen)
+    if separate_up:
+        up_len = max(up_bytes.shape[1], up_bytes2.shape[1])
+        up_bytes, up_bytes2 = _pad_banks(up_bytes, up_len, gen), _pad_banks(up_bytes2, up_len, gen)
 
     def stream(bank_bytes):
         rows = width_sharded_rows(bank_bytes)
@@ -376,7 +401,7 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
             rows, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=mem
         )
 
-    def run_pages(gu_src, d_src, tt_table):
+    def run_pages(gu_src, up_src, d_src, tt_table):
         out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
             tt_x,
             offsets,
@@ -388,6 +413,7 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
             max_dispatched_tokens_per_expert=max_tokens,
             weight_pages=tt_table,
             gate_up_weight_source=gu_src,
+            up_weight_source=up_src,
             down_weight_source=d_src,
             gate_up_k_stride=gu_stride,
             down_k_stride=d_stride,
@@ -402,14 +428,16 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
         return ttnn.to_torch(out).float().reshape(-1, EMB)
 
     gu_src, d_src = stream(gu_bytes), stream(d_bytes)
+    up_src = stream(up_bytes) if separate_up else None
     tt_table = dev(table.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-    out_pages = run_pages(gu_src, d_src, tt_table)
+    out_pages = run_pages(gu_src, up_src, d_src, tt_table)
 
     # 3) cache hit: new streams and table (the first ones stay allocated, so every address differs) of the same specs
     gu_src2, d_src2 = stream(gu_bytes2), stream(d_bytes2)
+    up_src2 = stream(up_bytes2) if separate_up else None
     tt_table2 = dev(table2.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
     entries = mesh_device.num_program_cache_entries()
-    out_pages2 = run_pages(gu_src2, d_src2, tt_table2)
+    out_pages2 = run_pages(gu_src2, up_src2, d_src2, tt_table2)
     assert mesh_device.num_program_cache_entries() == entries, "the second table-addressed call missed the cache"
 
     # rows outside the expert regions' counts are never written: compare the written rows only
@@ -426,7 +454,7 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
             ref = _swigluoai_ffn(x[rows], logical[e], biases[e])
         assert torch.isfinite(out_pages[rows]).all(), f"expert {e}: NaN / Inf"
         _, pcc = comp_pcc(ref, out_pages[rows], 0.98)
-        logger.info(f"{fmt} transposed={transposed} expert {e} ({c} tokens): PCC {pcc:.6f}")
+        logger.info(f"{fmt} transposed={transposed} separate_up={separate_up} expert {e} ({c} tokens): PCC {pcc:.6f}")
         assert pcc >= 0.98, f"expert {e}: PCC {pcc}"
         with torch.no_grad():
             ref2 = _swigluoai_ffn(x[rows], logical2[e], biases[e])
@@ -469,3 +497,16 @@ def test_weight_pages_multi_chunk(mesh_device, device_params):
     """4096-token capacity (the tall expert-group grid): experts of several chunks each, so the reader prefetches the
     same expert's next chunk; 2049 tokens end on a one-token tile-row; plus a short and an empty expert."""
     _run_weight_pages(mesh_device, "bf4", True, counts=[4096, 2049, 45, 0], max_tokens=4096, indexed=True)
+
+
+@pytest.mark.skipif(ttnn is None or not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+@pytest.mark.parametrize(
+    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
+)
+def test_weight_pages_separate_up_source(mesh_device, device_params):
+    """Up tiles in their own stream (up_weight_source), the table's up entries relative to it: gpt-oss's dense TP
+    prefill layout (gate and up separate allocations). bfloat4_b tile-transposed tiles, the prefill call's x_row_index
+    input and ROW_MAJOR output; the cache-hit call moves all three streams."""
+    _run_weight_pages(
+        mesh_device, "bf4", True, counts=[128, 45, 0, 256], max_tokens=256, indexed=True, separate_up=True
+    )

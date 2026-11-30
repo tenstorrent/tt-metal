@@ -63,7 +63,8 @@ void validate_compute_kernel_config(const std::optional<ttnn::DeviceComputeKerne
     TT_FATAL(!config->math_approx_mode, "unified_routed_expert_ffn needs math_approx_mode=False");
 }
 
-// Table-addressed weights (op.weights_from_pages): the table, the two byte sources and the shape / stride args.
+// Table-addressed weights (op.weights_from_pages): the table, the byte sources (gate/up, optional separate up, down)
+// and the shape / stride args.
 void validate_weight_pages(const UnifiedRoutedExpertFfnParams& op, const UnifiedRoutedExpertFfnInputs& t) {
     TT_FATAL(
         t.gate_projs.empty() && t.up_projs.empty() && t.down_projs.empty(),
@@ -118,6 +119,13 @@ void validate_weight_pages(const UnifiedRoutedExpertFfnParams& op, const Unified
     for (const auto& [name, src, k_stride, k_tiles] :
          std::initializer_list<std::tuple<const char*, const ttnn::Tensor&, uint32_t, uint32_t>>{
              {"gate_up_weight_source", *t.gate_up_weight_source, op.gate_up_k_stride, op.weights_k_gate_up},
+             // up_weight_source: up's tiles in their own allocation; the table's up entries are relative to it and
+             // bounded by its per-bank size, at the gate / up k stride. Absent: gate_up_weight_source again (checked
+             // above), so the check is a repeat.
+             {"up_weight_source",
+              t.up_weight_source.has_value() ? *t.up_weight_source : *t.gate_up_weight_source,
+              op.gate_up_k_stride,
+              op.weights_k_gate_up},
              {"down_weight_source", *t.down_weight_source, op.down_k_stride, op.weights_k_down}}) {
         TT_FATAL(src.storage_type() == ttnn::StorageType::DEVICE, "{} must be on device", name);
         TT_FATAL(src.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM, "{} must be in DRAM", name);
@@ -221,7 +229,8 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         // The kernels loop over experts and index a per-expert address array, so the
         // three lists must be non-empty, equal-length, and match experts_per_chip.
         TT_FATAL(
-            !t.weight_pages.has_value() && !t.gate_up_weight_source.has_value() && !t.down_weight_source.has_value(),
+            !t.weight_pages.has_value() && !t.gate_up_weight_source.has_value() && !t.up_weight_source.has_value() &&
+                !t.down_weight_source.has_value(),
             "weight_pages / weight sources given but op.weights_from_pages is false");
         TT_FATAL(
             !t.gate_projs.empty() && t.gate_projs.size() == t.up_projs.size() &&
@@ -599,6 +608,7 @@ ttnn::Tensor unified_routed_expert_moe(
     const std::optional<ttnn::Tensor>& weight_pages,
     const std::optional<ttnn::Tensor>& gate_up_weight_source,
     const std::optional<ttnn::Tensor>& down_weight_source,
+    const std::optional<ttnn::Tensor>& up_weight_source,
     uint32_t gate_up_k_stride,
     uint32_t down_k_stride,
     uint32_t weights_n_gate_up,
@@ -615,10 +625,11 @@ ttnn::Tensor unified_routed_expert_moe(
         TT_FATAL(x_row_index->storage_type() == ttnn::StorageType::DEVICE, "x_row_index must be on device");
         TT_FATAL(x_row_index->device() == x.device(), "x_row_index must be on the same mesh device as x");
     }
-    // Same for table-addressed weights: the kernels read the page table and both sources by DRAM address.
+    // Same for table-addressed weights: the kernels read the page table and the sources by DRAM address.
     for (const auto& [name, tensor] : std::initializer_list<std::pair<const char*, const std::optional<ttnn::Tensor>&>>{
              {"weight_pages", weight_pages},
              {"gate_up_weight_source", gate_up_weight_source},
+             {"up_weight_source", up_weight_source},
              {"down_weight_source", down_weight_source}}) {
         if (tensor.has_value()) {
             TT_FATAL(tensor->storage_type() == ttnn::StorageType::DEVICE, "{} must be on device", name);
@@ -690,6 +701,7 @@ ttnn::Tensor unified_routed_expert_moe(
             .x_row_index = x_row_index,
             .weight_pages = weight_pages,
             .gate_up_weight_source = gate_up_weight_source,
+            .up_weight_source = up_weight_source,
             .down_weight_source = down_weight_source});
 }
 

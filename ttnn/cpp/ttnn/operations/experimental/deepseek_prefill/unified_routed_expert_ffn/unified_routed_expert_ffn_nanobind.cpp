@@ -82,11 +82,16 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
                 [experts, 2 * (2 * weights_n_gate_up + weights_n_down)], one row (page) per local expert: the gate
                 columns' entries, then the up columns', then the down columns', each entry two words
                 (dram_bank_id, byte_offset) of the column's tile k = 0. Tile k is at byte_offset + k * k_stride in the
-                same bank; byte_offset is relative to the source tensor's buffer address. gate_projs / up_projs /
-                down_projs must then be empty; the number of local experts is the table's row count.
-            gate_up_weight_source (ttnn.Tensor, optional): DRAM tensor whose buffer holds the gate and up tiles (with
-                weight_pages; only its address is used).
+                same bank; byte_offset is relative to the source tensor's buffer address (gate: gate_up_weight_source,
+                up: up_weight_source or else gate_up_weight_source, down: down_weight_source) and must stay inside
+                that source's allocation per DRAM bank. gate_projs / up_projs / down_projs must then be empty; the
+                number of local experts is the table's row count.
+            gate_up_weight_source (ttnn.Tensor, optional): DRAM tensor whose buffer holds the gate tiles and, without
+                up_weight_source, the up tiles (with weight_pages; only its address is used).
             down_weight_source (ttnn.Tensor, optional): DRAM tensor whose buffer holds the down tiles.
+            up_weight_source (ttnn.Tensor, optional): with weight_pages, a DRAM tensor whose buffer holds the up tiles
+                when they are not in gate_up_weight_source's allocation: the table's up entries are then relative to
+                its buffer address (gate's stay relative to gate_up_weight_source). Up still uses gate_up_k_stride.
             gate_up_k_stride (int, optional): bytes between tile k and k + 1 of one gate / up column.
             down_k_stride (int, optional): bytes between tile k and k + 1 of one down column.
             weights_n_gate_up (int, optional): gate (= up) tile columns per expert.
@@ -129,6 +134,7 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
         nb::arg("weight_pages") = nb::none(),
         nb::arg("gate_up_weight_source") = nb::none(),
         nb::arg("down_weight_source") = nb::none(),
+        nb::arg("up_weight_source") = nb::none(),
         nb::arg("gate_up_k_stride") = 0,
         nb::arg("down_k_stride") = 0,
         nb::arg("weights_n_gate_up") = 0,
