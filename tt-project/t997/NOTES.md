@@ -632,7 +632,8 @@ relaunch under a new name, new rc file in `wait997.watchers`, postx20 relaunched
 Event postx20 (probe 17:44 PST): runx20 rc 0, postx20 rc 0 (17:44:22 PST, score lines left 0 0 0), 60 pairs in the
 key, 120 pictures in `<sheet>/m025/x20/blind/`.
 
-How the blind look is run (written at 17:55 PST, before any mark exists and before this run opened the key)
+How the blind look is run (committed 17:46:22 PST as f08e672acc6, before any mark existed (first marks file
+17:47:25 PST) and before this run opened the key; this line first said 17:55 PST, a wrong time, corrected here)
 - Two independent readers per pair (subagents; 10 pairs each; reader 1 on the run's model, reader 2 on opus), given
   only the pictures' folder and the pair names. Marks go to `x20/m025/post/blind-marks-r<1|2>-<cell>-<a|b>.json`.
 - Reader 1's marks decide by the rule written in Run 3659 (d - e and the kind of flaw). Reader 2 is a check: if
@@ -640,3 +641,38 @@ How the blind look is run (written at 17:55 PST, before any mark exists and befo
   looser one.
 - Seams or grid artifacts marked in the default arm by either reader: this run opens that pair's pictures itself
   before the verdict; confirmed = the cell fails.
+
+Event postx20 judged (17:55 PST): all three cells pass by the rule of Run 3659; 20 of 20 Mystic 0.25 cells are judged
+- Blind look, key applied by `tally20.py` (`x20/m025/post/blind-tally.txt`; 12 marks files, 20 pairs a cell and
+  reader; no seams or grid marked by either reader in any of the 60 pairs; every mark is "side-by-side only"):
+  | cell | reader 1 d / e | reader 2 d / e | pairs where the default is worse |
+  |---|---|---|---|
+  | mystic-i2v-10s-8 | 2 / 1 | 1 / 0 | s4255 can label smeared (both readers); s4247 hedgehog spines hazy (r1) |
+  | mystic-i2v-6s-8 | 1 / 0 | 0 / 0 | s4246 owl face slightly softer, a door text line smeared (r1) |
+  | mystic-t2v-10s-8 | 2 / 1 | 0 / 0 | s4245 a second walking stick at frames 194, 235 (r1); s4258 door decal smeared (r1) |
+  Dense worse: i2v-10s s4258 (owl wings, r1), t2v-10s s4243 (shirt print, r1). d - e <= 1 for both readers in each cell.
+- VBench on 20 pairs, default against dense (`vbsum.txt`): imaging 0.7050 -> 0.7021, 0.7008 -> 0.6978, 0.7143 ->
+  0.7138; dense's seed sd 0.072, 0.081, 0.048: within spread. Subject and background gaps -0.0035 to +0.0003: within
+  spread. Per seed, imaging is lower with the default on 17, 12 and 11 of 20 pairs (worst -0.011 s4250, -0.021 s4250,
+  -0.018 s4244; median -0.003, -0.001, -0.001; best +0.003, +0.007, +0.018). On image 10 s the drop is small (0.4%)
+  but on nearly every pair (paired se 0.0007): real, and far inside the seed spread, so the written rule passes it.
+- Background rule (`report.txt`): image jobs 24 counted pairs, mean ratio 1.03 against the line 1.94, +0.008 px a
+  frame, 0 pairs outside; text jobs 3 counted, 1.01 against 2.53, 0 outside. Not failed.
+- First pass: PSNR 26.94, 27.55, 24.12 dB (min 22.47, 22.03, 20.62); fine detail 0.988, 0.990, 1.020 (lowest pair
+  0.961, 0.946, 1.002).
+- This run's own look after the key (not blind, 2 pictures): `blind/mystic-i2v-10s-8_s4255_detail.jpg`: the can's
+  print is smeared in the default at frames 194 and 235, sharp in dense, the fingers sharp in both: a real flaw on
+  that pair. `blind/mystic-t2v-10s-8_s4245_frames.jpg`: at frame 235 the default shows a stick leaning by the
+  backpack and one in her hand; dense shows only the one in her hand. Both are counted in d above; neither changes
+  d - e. The can request (ex2 = seeds 4243, 4249, 4255, 4261): marked blind on 4255 only; the earlier non-blind look
+  had 4243 softer, which neither blind reader marked. The stick: the same clip the first look found (4243-4245 are
+  the re-run's clips), on no other of the 20.
+- Clip times (17 timed clips an arm): 17.14 -> 14.52 s, 10.70 -> 9.77 s, 16.77 -> 13.95 s.
+- No code change: the entries are already on ltx-rt (bc83f80b9d3; tip b4e392ce433). Off switch H3_SOL_ATTN=0.
+  Mark `m025/post/judged.postx20` written. Reported: `ttp note`, o93 progress, o225 receipt (this task's part),
+  one note to sulphur. Every look is by AI on stills and crops; no person has played the clips. The playable pairs:
+  `<sheet>/m025/x20/index.html`.
+
+Nothing is left for this task. If the user wants the can flaw to count against image 10 s at 8 steps: lower
+`("image", 8)` in `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO_MYSTIC_025]` from `get_num_frames(10)` to `get_num_frames(6)`
+in its own commit (costs 2.6 s a clip on those jobs; 6 s image jobs keep Sol).
