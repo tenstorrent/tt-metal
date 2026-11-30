@@ -133,6 +133,7 @@ def run_device_profiler_test(
     enable_noc_tracing=False,
     doDispatchCores=False,
     setOpSupportCount=PROFILER_DEFAULT_OP_SUPPORT_COUNT,
+    skipExitCode=None,
 ):
     name = inspect.stack()[1].function
     testCommand = f"build/{PROG_EXMP_DIR}/{name}"
@@ -151,6 +152,8 @@ def run_device_profiler_test(
     print()
     logger.info(f"Running: {testCommand}")
     profilerRun = os.system(testCommand)
+    if skipExitCode is not None and os.waitstatus_to_exitcode(profilerRun) == skipExitCode:
+        pytest.skip(f"{testCommand} has nothing to run on this card")
     assert profilerRun == 0
 
     if noPostProcess:
@@ -1292,23 +1295,64 @@ def test_active_eth_slow_dispatch():
     assert len(events.get("all_events", [])) == eriscEventCount, "Events recorded outside the active ethernet cores"
 
 
-def test_riscv_pmc_more_cores():
+def test_riscv_pmc_more_cores(monkeypatch, tmp_path):
+    """RISC-V counter capture on the Blackhole idle ethernet cores.
+
+    test_riscv_pmc_more_cores launches a timestamped-events kernel twice on every idle ethernet core. Without
+    TT_METAL_PROFILE_RISCV_PMC the host does not read those cores, so the log has no idle firmware zone and no
+    capture marker. With it, each idle core has one capture per launch, the selects are echoed and
+    0 < minstret <= mcycle. Active ethernet cores are ignored."""
+    from tracy import perf_counter_analysis
+    from tt_llk_perf import riscv_pmc
+
     if os.getenv("ARCH_NAME") != "blackhole":
         pytest.skip("Idle ethernet RISC-V counter capture is Blackhole only")
 
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import check_riscv_pmc_more_cores as checker
+    LAUNCHES = 2
+    SKIP_EXIT_CODE = 77  # test_riscv_pmc_more_cores.cpp: no idle ethernet cores
+    EV3, EV4 = 0x10110111, 0xA0000000
+    idle_count_file = tmp_path / "idle_cores"
 
-    try:
-        rows, _ = checker.run({})
-        checks = checker.check_off(rows)
-        rows, launched = checker.run({"TT_METAL_PROFILE_RISCV_PMC": f"{checker.EV3:#x},{checker.EV4:#x}"})
-    except checker.NoIdleEthernetCores:
-        pytest.skip("No idle ethernet cores on this card")
-    checks += checker.check_on(rows, launched)
+    def run(pmc_selects):
+        monkeypatch.setenv("TT_METAL_DEVICE_PROFILER", "1")
+        monkeypatch.delenv("TT_METAL_PROFILE_RISCV_PMC", raising=False)
+        if pmc_selects:
+            monkeypatch.setenv("TT_METAL_PROFILE_RISCV_PMC", pmc_selects)
+        run_device_profiler_test(
+            testName=f"build/test/tt_metal/tools/profiler/test_riscv_pmc_more_cores {idle_count_file}",
+            noPostProcess=True,
+            slowDispatch=True,
+            skipExitCode=SKIP_EXIT_CODE,
+        )
+        df = pd.read_csv(
+            PROFILER_LOGS_DIR / "profile_log_device.csv", skiprows=1, skipinitialspace=True, na_filter=False
+        )
+        df["RISC processor type"] = df["RISC processor type"].str.strip()
+        idle = df[df["zone name"] == "ERISC-IDLE-FW"]
+        idle_cores = set(zip(idle["core_x"], idle["core_y"]))
+        rows = df.rename(
+            columns={
+                "PCIe slot": "device_id",
+                "RISC processor type": "risc_type",
+                "timer_id": "marker_id",
+                "time[cycles since reset]": "record_time",
+                "run host ID": "run_host_id",
+            }
+        )
+        return idle_cores, perf_counter_analysis.decode_riscv_pmc_markers(rows.to_dict("records"), "blackhole")
 
-    failed = [what for cond, what in checks if not cond]
-    assert not failed, f"Failed checks: {failed}"
+    idle_cores, markers = run(None)
+    assert not idle_cores and markers is None, "idle ethernet cores are read without the option"
+
+    idle_cores, markers = run(f"{EV3:#x},{EV4:#x}")
+    assert markers is not None, "no capture marker"
+    launched = int(idle_count_file.read_text())
+    assert len(idle_cores) == launched, f"{len(idle_cores)} of {launched} idle ethernet cores are read"
+    markers = markers[[(x, y) in idle_cores for x, y in zip(markers["core_x"], markers["core_y"])]]
+    assert len(markers) == launched * LAUNCHES, "one capture per idle core and launch"
+    assert set(markers["event3"]) == {riscv_pmc.event_label("blackhole", "baby", EV3)}
+    assert set(markers["event4"]) == {riscv_pmc.event_label("blackhole", "baby", EV4)}
+    assert ((markers["minstret"] > 0) & (markers["minstret"] <= markers["mcycle"])).all()
 
 
 def test_noc_event_profiler_linked_multicast_hang():
