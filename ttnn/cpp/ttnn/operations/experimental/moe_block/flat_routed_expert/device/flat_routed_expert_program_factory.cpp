@@ -115,13 +115,13 @@ using namespace factory_detail;
 std::vector<std::pair<std::string, uint32_t>> flat_schedule_options(
     const FlatRoutedExpertConfig& cfg, const FlatRoutedExpertPlan& p) {
     // pinning (expert_schedule.hpp): only a dominant expert, at least this many times the others' mean sub-blocks
-    constexpr uint32_t kPinMinRatio = 8;
     return {
         {"max_experts", flat_max_experts(p)},
         {"rows_per_sub_block", p.row_tiles_per_sub_block * 32},
         {"gate_up_ring_regions", p.gate_up_weight_ring_blocks / p.gate_up_k_blocks},
         {"pin_chunk_sub_blocks", cfg.pin},
-        {"pin_min_ratio", cfg.pin ? kPinMinRatio : 0u}};
+        {"pin_min_ratio", cfg.pin ? cfg.layout.pin_min_ratio : 0u},
+        {"pin_cold_sub_blocks", cfg.layout.pin_cold_sub_blocks}};
 }
 
 FlatProgramHandles add_flat_routed_expert_program(

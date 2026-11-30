@@ -1,0 +1,53 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+index cdaa581642d..a4cb758c20c 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+@@ -115,13 +115,20 @@ using namespace factory_detail;
+ std::vector<std::pair<std::string, uint32_t>> flat_schedule_options(
+     const FlatRoutedExpertConfig& cfg, const FlatRoutedExpertPlan& p) {
+     // pinning (expert_schedule.hpp): only a dominant expert, at least this many times the others' mean sub-blocks
+-    constexpr uint32_t kPinMinRatio = 8;
++    uint32_t kPinMinRatio = 8, kPinCold = 2;
++    if (const char* e = std::getenv("FLAT_PIN_RATIO"); e != nullptr && e[0] != 0) {  // EXPERIMENT
++        kPinMinRatio = static_cast<uint32_t>(std::atoi(e));
++    }
++    if (const char* e = std::getenv("FLAT_PIN_COLD"); e != nullptr && e[0] != 0) {  // EXPERIMENT
++        kPinCold = static_cast<uint32_t>(std::atoi(e));
++    }
+     return {
+         {"max_experts", flat_max_experts(p)},
+         {"rows_per_sub_block", p.row_tiles_per_sub_block * 32},
+         {"gate_up_ring_regions", p.gate_up_weight_ring_blocks / p.gate_up_k_blocks},
+         {"pin_chunk_sub_blocks", cfg.pin},
+-        {"pin_min_ratio", cfg.pin ? kPinMinRatio : 0u}};
++        {"pin_min_ratio", cfg.pin ? kPinMinRatio : 0u},
++        {"pin_cold_sub_blocks", kPinCold}};
+ }
+ 
+ FlatProgramHandles add_flat_routed_expert_program(
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/expert_schedule.hpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/expert_schedule.hpp
+index 4f963ec4927..6fc3729f437 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/expert_schedule.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/expert_schedule.hpp
+@@ -197,7 +197,7 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
+     // (1 when off: the code below is compiled either way)
+     constexpr uint32_t chunk_sub_blocks = flat_options::pin_chunk_sub_blocks ? flat_options::pin_chunk_sub_blocks : 1;
+     // an expert of at most this many sub-blocks is weight-bound: worth hiding under a hot chunk
+-    constexpr uint32_t kColdSubBlocks = 2;
++    constexpr uint32_t kColdSubBlocks = flat_options::pin_cold_sub_blocks;
+     if (schedule.entries < 2 || schedule.entries > flat_options::max_experts) {
+         return;
+     }
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/flat_options.hpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/flat_options.hpp
+index 9208a04c157..472b2113e63 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/flat_options.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/flat_options.hpp
+@@ -29,6 +29,8 @@ constexpr uint32_t gate_up_ring_regions = get_named_compile_time_arg_val("gate_u
+ constexpr uint32_t pin_chunk_sub_blocks = get_named_compile_time_arg_val("pin_chunk_sub_blocks");
+ // pin only when the hot expert has at least this many times the other experts' mean sub-blocks; 0: always
+ constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio");
++// an expert of at most this many sub-blocks is weight-bound (worth hiding under a hot chunk)
++constexpr uint32_t pin_cold_sub_blocks = get_named_compile_time_arg_val("pin_cold_sub_blocks");
+ // with pinning, the down weights are read once per gate/up load into that load's ring region (as the gate/up weights)
+ // instead of once per schedule entry
+ constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weights_per_load") != 0;

@@ -15,18 +15,22 @@ std::vector<uint32_t> FlatLayoutOptions::key() const {
         h_bf16 ? 1u : 0u,
         x_ring_fill ? 1u : 0u,
         preload_loads,
-        preload_only ? 1u : 0u};
+        preload_only ? 1u : 0u,
+        pin_min_ratio,
+        pin_cold_sub_blocks};
 }
 
 std::string FlatLayoutOptions::str() const {
     return fmt::format(
-        "arena_bytes {}, x {}, h {}, x ring {}, preload {}{}",
+        "arena_bytes {}, x {}, h {}, x ring {}, preload {}{}, pin ratio {} cold {}",
         arena_bytes,
         x_bf16 ? "bf16" : "bfp8",
         h_bf16 ? "bf16" : "bfp8",
         x_ring_fill ? "growth on" : "growth off",
         preload_loads,
-        preload_only ? " (only)" : "");
+        preload_only ? " (only)" : "",
+        pin_min_ratio,
+        pin_cold_sub_blocks);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::flat_routed_expert

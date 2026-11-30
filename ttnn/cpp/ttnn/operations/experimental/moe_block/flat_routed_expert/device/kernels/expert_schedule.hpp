@@ -197,7 +197,7 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
     // (1 when off: the code below is compiled either way)
     constexpr uint32_t chunk_sub_blocks = flat_options::pin_chunk_sub_blocks ? flat_options::pin_chunk_sub_blocks : 1;
     // an expert of at most this many sub-blocks is weight-bound: worth hiding under a hot chunk
-    constexpr uint32_t kColdSubBlocks = 2;
+    constexpr uint32_t kColdSubBlocks = flat_options::pin_cold_sub_blocks;
     if (schedule.entries < 2 || schedule.entries > flat_options::max_experts) {
         return;
     }

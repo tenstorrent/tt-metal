@@ -46,6 +46,13 @@ struct FlatLayoutOptions {
     // block's dispatch) does not use the arena; nothing here checks that the arena was left alone in between.
     uint32_t preload_loads = 0;
     bool preload_only = false;
+    // PINNING (expert_schedule.hpp), applies when pin != 0: the hot expert is time-sliced between the cold experts only
+    // if its sub-blocks are at least pin_min_ratio x the mean of the others'; an expert of at most pin_cold_sub_blocks
+    // sub-blocks counts as cold (weight-bound: worth hiding under a hot chunk). 8 / 2 were the fixed values; on one
+    // p150 (zipf routings, GLM-5.3 / GLM-5.3-Flash / Kimi K3 / K2.7 stages) 4 / 1 is -3.3% on average, -6% on the GLM
+    // 4x4 stage, never worse than +1.1% on any routing; a ratio of 3 or less hurts glm53 8x4 at 5120 (up to +8%).
+    uint32_t pin_min_ratio = 8;
+    uint32_t pin_cold_sub_blocks = 2;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return x_bf16 ? 2048u : 1088u; }

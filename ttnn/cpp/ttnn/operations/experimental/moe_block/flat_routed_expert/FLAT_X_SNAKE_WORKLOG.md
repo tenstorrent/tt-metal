@@ -345,3 +345,38 @@ expert's down weights per chunk unless `down_weights_per_load`; that is the like
 a rule that weighs the re-reads against the overlap (or per-model values), and REAL routing counts to tune on - zipf 1.2
 is my test's distribution, not the production routing; if real routing is skewed enough to pin, nothing changes.
 Not committed as a change; reverted.
+
+## 2026-11-30 - pinning thresholds tuned for Kimi and GLM (layout options `pin_min_ratio`, `pin_cold_sub_blocks`)
+
+Sweep (`pin_sweep.py`, `x_pin_params_override.patch` for the env hooks it used; copy the script under the tests dir):
+7 stages (glm53 4x4-10240 / 8x4-10240 / 8x4-5120, glm53_flash 4x4-10240, k3 4x4-2560 / 8x4-5120, k27 4x4-5120), weights
+"uninitialized" (timing only), routings = uniform + zipf with exponents 0.8 / 1.0 / 1.2 / 1.5 x seeds 1, 2 (same token
+total as uniform), config 'ratio:chunk:cold' = pin_min_ratio : pin (chunk sub-blocks) : pin_cold_sub_blocks. Default 8:1:2.
+630 + 504 measurements in two rounds; the repeated configs reproduce between rounds.
+
+Mean % change vs the default over the 8 zipf routings of a stage (round 2; round 1's 4:1:1 column agrees within 0.1):
+
+| stage | 8:1:1 | 6:1:1 | 4:1:1 | 3:1:1 | 2:1:1 | 4:2:1 |
+|---|---|---|---|---|---|---|
+| glm53-4x4-10240 | -1.5 | -4.6 | -6.3 | -6.4 | -6.4 | -5.5 |
+| glm53-8x4-10240 | -0.1 | -0.9 | -4.0 | -4.9 | -4.9 | -4.0 |
+| glm53-8x4-5120 | +0.1 | +0.1 | -0.6 | +0.5 | +2.2 | -0.0 |
+| glm53_flash-4x4-10240 | -1.7 | -4.2 | -6.4 | -7.1 | -7.1 | -5.4 |
+| k27-4x4-5120 | -0.9 | -1.5 | -1.7 | -1.7 | -1.7 | -2.3 |
+| k3-4x4-2560 | -1.0 | -1.2 | -1.4 | -1.4 | -1.4 | -1.4 |
+| k3-8x4-5120 | -1.5 | -2.5 | -2.7 | -2.7 | -2.7 | -2.8 |
+| mean | -0.9 | -2.1 | -3.3 | -3.4 | -3.1 | -3.0 |
+
+Worst single routing (incl. uniform): 4:1:1 never worse than +0.6% (round 2; +1.1% in round 1 on one glm53 4x4 routing);
+3:1:1 and 2:1:1 reach +3.6% / +8.3% on glm53-8x4-5120 (small experts: pinning there costs the down re-reads).
+Round 1: cold = 2 (the old value) with a lower ratio is worse than cold = 1 (e.g. 4:1:2 -2.7% / 4:1:1 -6.3% on glm53 4x4;
+k27 / k3 about +0.3% vs -1.4..-2.8%), and dsv41_flash zipf lost 4.3% at cold = 2 (it does not at cold = 1: +0.2%).
+Chunk 2 (4:2:1) is no better than chunk 1.
+
+=> recommended: pin_min_ratio 4, pin_cold_sub_blocks 1, pin 1. Single-case check through the new layout options
+(glm53 zipf 1.2 seed 1): 4x4-10240 1259.1 -> 1102.2 (-12.5%), 8x4-10240 616.6 -> 572.9 (-7.1%), k3-8x4-5120 1288.4 -> 1248.3
+(-3.1%), dsv41_flash-8x4-5120 599.6 -> 600.8. Accuracy + determinism with 4 / 1: 62/62 under the watcher + asserts (the
+suite has the zipf and hot cases). The DEFAULTS in the code are unchanged (8 / 2): pinning also runs in the combine path
+(routed_experts_combine composes the flat expert), which cannot be run on one chip - opt in with
+`layout=dict(pin_min_ratio=4, pin_cold_sub_blocks=1)` on a Galaxy first. The ratio is a trigger on THIS zipf family; real
+per-expert counts would tell if 4 is right (the old 8 may have been tuned on a more skewed routing).

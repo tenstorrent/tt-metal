@@ -108,6 +108,9 @@ void bind_flat_routed_expert(nb::module_& mod) {
             preload_loads (int): preload: the first this-many expert loads' weights are already in the arena's rings
                 (put there by a preload_only launch on the same arena); not read again. 0: none.
             preload_only (bool): only read the first preload_loads loads' weights into the arena's rings.
+            pin_min_ratio (int): the hot expert is time-sliced (pinned) only at this many times the others' mean
+                sub-blocks (default 8; 4 is better on zipf routings, see the layout options' header).
+            pin_cold_sub_blocks (int): an expert of at most this many sub-blocks is cold (default 2; 1 with ratio 4).
     )doc")
         .def(
             "__init__",
@@ -117,14 +120,18 @@ void bind_flat_routed_expert(nb::module_& mod) {
                bool h_bf16,
                bool x_ring_fill,
                uint32_t preload_loads,
-               bool preload_only) {
+               bool preload_only,
+               uint32_t pin_min_ratio,
+               uint32_t pin_cold_sub_blocks) {
                 new (self) FlatLayoutOptions{
                     .arena_bytes = arena_bytes,
                     .x_bf16 = x_bf16,
                     .h_bf16 = h_bf16,
                     .x_ring_fill = x_ring_fill,
                     .preload_loads = preload_loads,
-                    .preload_only = preload_only};
+                    .preload_only = preload_only,
+                    .pin_min_ratio = pin_min_ratio,
+                    .pin_cold_sub_blocks = pin_cold_sub_blocks};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
@@ -132,11 +139,15 @@ void bind_flat_routed_expert(nb::module_& mod) {
             nb::arg("h_bf16") = false,
             nb::arg("x_ring_fill") = true,
             nb::arg("preload_loads") = 0,
-            nb::arg("preload_only") = false)
+            nb::arg("preload_only") = false,
+            nb::arg("pin_min_ratio") = 8,
+            nb::arg("pin_cold_sub_blocks") = 2)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_ring_fill", &FlatLayoutOptions::x_ring_fill)
         .def_rw("preload_loads", &FlatLayoutOptions::preload_loads)
         .def_rw("preload_only", &FlatLayoutOptions::preload_only)
+        .def_rw("pin_min_ratio", &FlatLayoutOptions::pin_min_ratio)
+        .def_rw("pin_cold_sub_blocks", &FlatLayoutOptions::pin_cold_sub_blocks)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
         .def("key", &FlatLayoutOptions::key)
