@@ -134,15 +134,18 @@ def test_input_mask_pad_rows_ignored(device, shape, num_groups):
     x = torch.randn(shape).to(torch.bfloat16)
     gamma, beta = _affine(shape[-1])
 
-    outs = {
-        fill: ttnn.to_torch(_generated(device, _tile_input_with_pad(device, x, fill), num_groups, gamma, beta))
-        for fill in (0.0, 1.0e4, float("nan"))
-    }
-    for fill in (1.0e4, float("nan")):
-        assert torch.equal(outs[0.0], outs[fill]), f"pad rows holding {fill} changed the output"
+    # Paired by position, not keyed by fill: a dict keyed by float("nan") cannot be looked up with another NaN object
+    # (NaN != NaN), which raised KeyError on every arch.
+    fills = (0.0, 1.0e4, float("nan"))
+    outs = [
+        ttnn.to_torch(_generated(device, _tile_input_with_pad(device, x, fill), num_groups, gamma, beta))
+        for fill in fills
+    ]
+    for fill, out in zip(fills[1:], outs[1:]):
+        assert torch.equal(outs[0], out), f"pad rows holding {fill} changed the output"
 
     native = _native(device, x, num_groups, gamma, beta)
-    _, pcc = comp_pcc(native, outs[0.0].float())
+    _, pcc = comp_pcc(native, outs[0].float())
     assert pcc >= 0.9995, f"generated vs native (zero pad + input_mask) PCC {pcc}"
 
 
