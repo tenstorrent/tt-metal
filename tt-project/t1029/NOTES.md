@@ -596,3 +596,8 @@ If forward 3 itself died: `blk_tf3.pt` is its checkpoint; start it again as `tf3
   Clips and tool output: `data/t1029/row3/`.
 - blx04 change #6763 closed (pinning loop and both forwards gone); no `"1029"` line is left in
   `harness/bin/fasth3-blx04-ranks.json`. Nothing of this task runs any more.
+- Open, not started (no task; 'ship, don't study' holds): where the device's 10-15% extra shimmer and the audio
+  channel-mean drift of forwards 2 and 3 (0.057 and 0.078 std) come from: a block-by-block compare of forward 2,
+  device against torch from the same input (`cmp1029.py`, the dumps in `data/t1029/out/4dd5215c522c-dump/` and
+  `data/t1029/tf2/`). A torch reference of the hedgehog shot (the shot the user's fine noise is seen in) was not
+  run: 4 forwards at 4 s cost about 8 h of CPU.
