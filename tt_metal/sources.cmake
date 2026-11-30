@@ -20,6 +20,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/workload/legacy/circular_buffer_config.hpp
     api/tt-metalium/workload/legacy/circular_buffer_constants.h
     api/tt-metalium/discovery/cluster.hpp
+    api/tt-metalium/execution/command_list.hpp
     api/tt-metalium/data_formats/tile_constants.hpp
     api/tt-metalium/vocabulary/core_coord.hpp
     api/tt-metalium/mesh/legacy/device.hpp
@@ -79,7 +80,6 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/lightmetal/lightmetal_replay.hpp
     api/tt-metalium/experimental/mesh_program_descriptor.hpp
     api/tt-metalium/experimental/blaze/named_kernel_args.hpp
-    api/tt-metalium/experimental/command_list.hpp
     api/tt-metalium/experimental/metal2_host_api/advanced_options.hpp
     api/tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp
     api/tt-metalium/workload/utils/arg_value.hpp
