@@ -311,8 +311,13 @@ class SplitStepTrace(StepTrace):
     def run(self, step):
         return self.model._prefill_split_step(step)
 
+    def _layers(self):
+        """The layers a split step runs (the model's _split_layers: the MTP head's too when it runs in the split)."""
+        split_layers = getattr(self.model, "_split_layers", None)
+        return split_layers() if split_layers is not None else self.model.layers
+
     def host_effects(self, step):
-        for layer in self.model.layers:
+        for layer in self._layers():
             layer.split_host_effects(step)
 
     def input_store(self):
@@ -320,7 +325,7 @@ class SplitStepTrace(StepTrace):
 
     def host_state(self):
         out = []
-        for layer in self.model.layers:
+        for layer in self._layers():
             if layer.ple is not None:
                 out.append((layer.ple_state, "token_context"))
             if not layer.is_linear:

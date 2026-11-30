@@ -21,6 +21,8 @@ loop (Qwen38FlashNextGenerator.generate_speculative), on the bounded random-weig
 - test_a_user_at_the_end_of_its_context: a user whose prompt leaves fewer positions than a step's k + 1 inputs takes
   fewer drafts, down to its last token alone, and stops with its context full; the verify passes' fixed-width KV write
   lands its stale rows in the cache's headroom (VERIFY_KV_HEADROOM). Reference = plain greedy, traced = eager.
+- test_sampled_verify (item 6): seeded sampled speculative decoding vs plain sampled decode, a greedy user in a sampled
+  batch, traced sampled variant == eager.
 """
 
 import pytest
@@ -30,6 +32,7 @@ from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.demos.qwen38_flash_next.tests.test_galaxy_slots import MAX_SEQ_LEN, _model, _session_state
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+from models.demos.qwen38_flash_next.tt.sampling import UserParams
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 from models.demos.qwen38_flash_next.tt.spec_verify import OnePassVerifier, ReferenceVerifier
 
@@ -197,6 +200,21 @@ def test_traced_verify_matches_eager(mesh_device):
     gen.release_trace()
 
 
+SAMPLED = UserParams(temperature=0.8, top_k=20, top_p=0.95, seed=1234)  # the checkpoint's generation_config style
+
+
+def _plain_sampled(gen, prompts, n, params):
+    """Plain sampled decode of the prompts (decode_forward(sampling=...), host draw: device_sampling off), the first
+    token drawn from the prefill logits as generate_speculative draws it -> tokens [users, n]."""
+    logits = gen.prefill_forward(prompts)
+    tokens = torch.tensor([gen.sampler.from_logits(s, params, logits[i])[0] for i, s in enumerate(gen.slots)])
+    out = [tokens]
+    for _ in range(n - 1):
+        tokens = gen.decode_forward(tokens, sampling=params)
+        out.append(tokens)
+    return torch.stack(out, dim=1)
+
+
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
 @pytest.mark.timeout(3600)
@@ -274,4 +292,46 @@ def test_a_user_at_the_end_of_its_context(mesh_device):
         f"verify steps: reference {reference.decode_steps}, one-pass {eager.decode_steps}, plain {plain.decode_steps}"
     )
     assert torch.equal(traced.tokens, eager.tokens), "traced speculative tokens differ from eager at the context end"
+    gen.release_trace()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_sampled_verify(mesh_device):
+    """Item 6, sampled verify: (1) a seeded sampled speculative run emits plain sampled decode's tokens for most users
+    (bit for bit while the verify rows' candidates equal the decode step's; a near-tie on the k + 1 row tiles may
+    differ, printed, as in test_speculative_generation_matches_greedy); (2) a greedy user in a sampled batch keeps the
+    greedy speculative tokens; (3) traced (spec_sampled: the sampled variant captured by the warm-up) equals eager bit
+    for bit, sampled steps replay the sampled variant, all-greedy steps the greedy traces, nothing captured after the
+    warm-up."""
+    model, _, cfg = _model(mesh_device)
+    assert not model.device_sampling, "the plain reference draws on the host"
+    gen = Qwen38FlashNextGenerator(model)
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(53))
+    plain = _plain_sampled(gen, prompts, NEW_TOKENS, SAMPLED)
+    eager = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False, sampling=SAMPLED)
+    same = (eager.tokens == plain).all(dim=1)
+    print(f"sampled: plain {NEW_TOKENS - 1} steps, speculative {eager.decode_steps}; same users {same.tolist()}")
+    print(f"sampler paths: {gen.sampler.take_path_counts()}")
+    assert bool(same.float().mean() >= 2 / 3), "sampled speculative tokens differ from plain sampling for most users"
+    greedy = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)
+    mixed = gen.generate_speculative(
+        prompts, NEW_TOKENS, K, stop_at_eos=False, sampling=[SAMPLED, UserParams(), SAMPLED]
+    )
+    assert torch.equal(mixed.tokens[1], greedy.tokens[1]), "a greedy user in a sampled batch changed"
+    gen.trace, gen.spec_tokens, gen.spec_sampled = True, K, True
+    traced = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False, sampling=SAMPLED)
+    verify = gen._verify_traces[K]
+    print(f"traced: replays {verify.replays}, sampled {verify.sampled_replays}, reads {verify.last_sampled_reads}")
+    print(f"split (sampled, last 8 steps): {verify.split_summary(8)}")
+    assert torch.equal(traced.tokens, eager.tokens), "traced sampled speculative tokens differ from eager"
+    assert verify.sampled_replays == traced.decode_steps
+    widths = set(verify.traces)
+    traced_greedy = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)
+    print(f"split (greedy, last 8 steps): {verify.split_summary(8)}")
+    assert torch.equal(traced_greedy.tokens, greedy.tokens), "traced greedy speculative tokens differ from eager"
+    assert verify.sampled_replays == traced.decode_steps, "an all-greedy step replayed the sampled variant"
+    assert set(verify.traces) == widths
     gen.release_trace()

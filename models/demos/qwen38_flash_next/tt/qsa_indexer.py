@@ -70,6 +70,10 @@ class IndexerConfig:
     eps: float
     # The q/k projection on its tuned decode config (QWEN38_DECODE_MATMUL_CONFIGS, tt/matmul_configs.py "qsa_qk").
     decode_matmul_configs: bool = False
+    # The decode / verify index rows' block scores as two width-split matmuls, relu fused, the head sum a matmul with
+    # head_sum_rows (QWEN38_QSA_FAST_SCORES, tt/run_config.py; SlotQSAIndexer._fast_block_scores), instead of one
+    # matmul, relu, reshape and a head sum over a transposed copy (_block_scores).
+    fast_scores: bool = True
     # Prefill tail rows on device, (t0, t1, ratio, width) -> uint32 [1, 1, t1 - t0, width]. They depend on the positions
     # only, so the layers of a model share them (from_args takes one store per ModelArgs): every attention layer
     # prefills the same chunk, and one upload serves all of them.
@@ -106,6 +110,7 @@ class IndexerConfig:
             rope=args.rope_tables,
             eps=text.rms_norm_eps,
             decode_matmul_configs=getattr(args, "decode_matmul_configs", False),
+            fast_scores=getattr(args, "qsa_fast_scores", True),
             tails=args.qsa_tail_rows,
         )
 
@@ -146,6 +151,21 @@ def score_groups(start, first, end, padded, rows):
         b = min(a + rows, padded)
         groups.append((a, b, max(start + a, first), min(start + b, end)))
     return groups
+
+
+def head_sum_rows(n_rows, n_heads, width=ttnn.TILE_SIZE):
+    """The head sum of stacked scores as a matrix: fp32 [n_rows, width], row i is 1 at columns i * n_heads .. (i + 1) *
+    n_heads - 1 (the stacked rows of query i's heads, QUERY-MAJOR: [1, n_heads, n_rows, D] transposed to [1, n_rows,
+    n_heads, D], then reshaped to [1, 1, n_rows * n_heads, D]) and 0 elsewhere, including the zero padding rows. Exact
+    in bf16. Query-major, so each query's heads are contiguous and aligned at a multiple of n_heads, the pattern a
+    single query (a decode step) has at columns 0 .. n_heads - 1: the FPU sums the inner dimension of a tile face in a
+    position-dependent order, and a head-major stack (h * n + i) interleaves the queries, which summed a verify row's
+    heads in another grouping than the decode's (selection differences, Galaxy 2026-11-29)."""
+    assert n_heads * n_rows <= width, f"{n_heads} heads x {n_rows} rows exceed {width} columns"
+    rows = torch.zeros(n_rows, width)
+    for i in range(n_rows):
+        rows[i, i * n_heads : (i + 1) * n_heads] = 1.0
+    return rows
 
 
 def kept_tokens(indices, n_keys):

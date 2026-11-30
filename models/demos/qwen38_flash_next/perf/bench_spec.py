@@ -58,6 +58,25 @@ def parse(argv=None):
         "(SpecPolicy on this run's own step time of each k), 'cost' (SpecPolicy, the StepCost estimates) or a "
         "k-by-live-users table such as '1-8:4,9-16:3,17-32:2'",
     )
+    p.add_argument(
+        "--sampled",
+        action="store_true",
+        help="also capture the sampled verify variant (item 6) and run each k sampled (SAMPLED_PARAMS, seeded): its "
+        "verify step ms, tokens per step and ms per token beside the greedy run's",
+    )
+    p.add_argument(
+        "--sampled-params",
+        choices=tuple(SAMPLED_PARAM_SETS),
+        default="recommended",
+        help="--sampled settings: 'recommended' (Qwen's non-thinking T 0.7 / top-k 20 / top-p 0.8) or "
+        "'generation_config' (the checkpoint's T 1.0 / top-k 20 / top-p 0.95, Milestone 0's); both seeded",
+    )
+    p.add_argument(
+        "--point-mass-drafts",
+        action="store_true",
+        help="--sampled with point-mass drafts (the head's argmax, model.spec_sampled_drafts off) instead of the "
+        "default draft 1 drawn from the head's distribution: the tokens-per-step A/B",
+    )
     p.add_argument("--out", type=Path, help="write the results as JSON")
     a = p.parse_args(argv)
     if a.drafter == "mtp":
@@ -111,6 +130,55 @@ def differs_until_eos(spec_tokens, plain_tokens, eos_ids):
     is_eos = torch.isin(plain_tokens, torch.tensor(list(eos_ids), dtype=torch.long))
     after_eos = (torch.cumsum(is_eos.long(), dim=1) - is_eos.long()) > 0  # positions past the first EOS
     return differs & ~after_eos
+
+
+# The sampled runs (--sampled): Qwen's recommended non-thinking settings, seeded so a rerun draws the same tokens.
+SAMPLED_PARAMS = dict(temperature=0.7, top_k=20, top_p=0.8, seed=2026)
+# --sampled-params: the recommended ones above, or the checkpoint's generation_config (the Milestone-0 settings).
+SAMPLED_PARAM_SETS = {
+    "recommended": SAMPLED_PARAMS,
+    "generation_config": dict(temperature=1.0, top_k=20, top_p=0.95, seed=2026),
+}
+
+
+def run_sampled(gen, a, ids, result):
+    """--sampled: each k with every user sampling (point-mass rejection sampling on the verify rows' candidates)."""
+    from models.demos.qwen38_flash_next.tt.sampling import UserParams
+
+    out_tokens = a.osl - 1
+    params = SAMPLED_PARAM_SETS[a.sampled_params]
+    drafts = "point mass" if a.point_mass_drafts else "draft 1 from the head's distribution"
+    result["spec_sampled"] = {"params": params, "drafts": drafts}
+    for k in a.k:
+        spec = gen.generate_speculative(
+            ids, a.osl, k, stop_at_eos=False, drafter=a.drafter, sampling=UserParams(**params)
+        )
+        if gen.trace:
+            split = gen._verify_traces[k].split_summary(last=spec.decode_steps)
+        else:
+            split = {"steps": spec.decode_steps, "step_ms": 1e3 * spec.decode_s / max(spec.decode_steps, 1)}
+        ms_per_token = 1e3 * spec.decode_s / out_tokens
+        result["spec_sampled"][k] = {
+            "verify_steps": spec.decode_steps,
+            "tokens_per_step": out_tokens / spec.decode_steps,
+            "verify_step_ms": split.get("step_ms"),
+            "greedy_verify_step_ms": result["spec"][k]["verify_step_ms"],
+            "split": split,
+            "ms_per_token": ms_per_token,
+            "speedup": result["plain"]["ms_per_token"] / ms_per_token,
+            "acceptance_mean": gen.last_spec_stats["acceptance_mean"],
+            "acceptance_by_depth": gen.last_spec_stats["acceptance_by_depth"],
+            "tokens_per_step_mean_user": gen.last_spec_stats["tokens_per_step_mean"],
+            "sampled_drafts": gen.last_spec_stats.get("sampled_drafts"),
+            "sampler_paths": dict(gen.sampler.take_path_counts()),
+        }
+        depth = [round(x, 3) for x in gen.last_spec_stats["acceptance_by_depth"]]
+        print(
+            f"sampled k={k} ({drafts}): verify {split.get('step_ms')} ms (greedy "
+            f"{result['spec'][k]['verify_step_ms']}), {out_tokens / spec.decode_steps:.2f} tokens/step (mean user "
+            f"{gen.last_spec_stats['tokens_per_step_mean']:.2f}), DEPTH {depth}, {ms_per_token:.1f} ms/token, "
+            f"paths {result['spec_sampled'][k]['sampler_paths']}, drafts {gen.last_spec_stats.get('sampled_drafts')}"
+        )
 
 
 def run(gen, a):
@@ -169,6 +237,8 @@ def run(gen, a):
             "tokens_differing": {u: spec.tokens[u].tolist() for u in differs.any(dim=1).nonzero().flatten().tolist()},
             **mean_user_rate(gen, spec, result["plain"]["ms_per_token"]),
         }
+    if a.sampled:
+        run_sampled(gen, a, ids, result)
     if a.policy:
         from models.demos.qwen38_flash_next.tt.spec_policy import KByLive, SpecPolicy, StepCost, TableCost
 
@@ -251,6 +321,8 @@ def main(argv=None):
             args = gen.model.args
             gen.model.load_mtp(args.checkpoint(), cache_dir=args.weight_cache_path() / "mtp")
         gen.trace, gen.spec_tokens = not a.eager, (() if a.eager else tuple(a.k))
+        gen.spec_sampled = a.sampled
+        gen.model.spec_sampled_drafts = not a.point_mass_drafts  # before the warm-up: the sampled MTP trace's outputs
         result = run(gen, a)
         report(result)
         if a.out:

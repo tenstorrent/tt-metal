@@ -57,6 +57,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_VERIFY_CHIP_ROWS       | verify inputs: one per-chip row, one write | 1       |
 | QWEN38_VERIFY_GDN_CAST_ONCE   | verify GDN inputs: one fp32 cast per layer | 1       |
 | QWEN38_PLE_TAP_CHAIN          | PLE decode / verify conv as a tap chain    | 0       |
+| QWEN38_QSA_FAST_SCORES        | QSA decode / verify block scores, 2 mms    | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -266,6 +267,18 @@ VERIFY_GDN_CAST_ONCE_ENV = "QWEN38_VERIFY_GDN_CAST_ONCE"
 # 0.523 (different text). Turn it on once both forms' PLE conv output on device is compared with an fp64 reference
 # on real activations and the chain is at least as close as the window form.
 PLE_TAP_CHAIN_ENV = "QWEN38_PLE_TAP_CHAIN"
+# The QSA indexer's decode / verify block scores (TEN-149, tt/slot_attention.py SlotQSAIndexer._fast_block_scores): two
+# matmuls split over every core along the width (the stacked heads against the block cache, relu fused; then a 0 / 1
+# head-sum matrix times those scores), then the same scale, mask, bf16 cast and top-k. Off: one default-program matmul,
+# a relu pass, a reshape of the fp32 scores to [1, n_heads, n, width] (4 tile rows) and ttnn.sum over the heads (a fill,
+# a transpose, a reduce and a transpose back), ~3x the DRAM traffic of the scores (2.38 ms per verify layer at width
+# 131,072, 512K context, Galaxy 2026-11-28). The same arithmetic: each head's score is the same matmul + relu, and
+# the head sum adds the same fp32 values (the FPU reads them as TF32 in both: the stacked path's reduce, the head-sum
+# matmul here), heads in the same order; only the FPU's internal accumulation of those 4 terms could round differently
+# (one fp32 ulp, before the bf16 cast). On by default (new optimizations ship on); the Galaxy test checks the
+# selection against the stacked path on the Galaxy at 128K and 1M (test_galaxy_verify_long_context.py
+# test_fast_scores_same_selection). Off is the stacked path, for comparing the two.
+QSA_FAST_SCORES_ENV = "QWEN38_QSA_FAST_SCORES"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -323,6 +336,7 @@ SWITCH_ENVS = (
     VERIFY_CHIP_ROWS_ENV,
     VERIFY_GDN_CAST_ONCE_ENV,
     PLE_TAP_CHAIN_ENV,
+    QSA_FAST_SCORES_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -709,6 +723,8 @@ class RunConfig:
     verify_gdn_cast_once: bool = True
     # The PLE conv in decode and verify as a tap chain (PLE_TAP_CHAIN_ENV: why it is off).
     ple_tap_chain: bool = False
+    # The QSA decode / verify block scores as two width-split matmuls (QSA_FAST_SCORES_ENV).
+    qsa_fast_scores: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -781,6 +797,7 @@ class RunConfig:
             verify_chip_rows=env_flag(VERIFY_CHIP_ROWS_ENV, default=True, environ=environ),
             verify_gdn_cast_once=env_flag(VERIFY_GDN_CAST_ONCE_ENV, default=True, environ=environ),
             ple_tap_chain=env_flag(PLE_TAP_CHAIN_ENV, environ=environ),
+            qsa_fast_scores=env_flag(QSA_FAST_SCORES_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -792,7 +809,8 @@ class RunConfig:
         the model args.fused_candidates. args.spec_gdn_scan into Qwen38GatedDeltaNet(prefix_scan=...),
         args.kv_write_transposed into Qwen38SlotAttention; args.mtp_fuse_hifi4 into the MTP head (tt/mtp.py
         fuse_compute_config); args.verify_gdn_cast_once into the GDN verify scan; args.ple_tap_chain into the PLE
-        layers (Qwen38PLE.tap_chain)."""
+        layers (Qwen38PLE.tap_chain); args.qsa_fast_scores into the QSA indexer (IndexerConfig.from_args
+        fast_scores)."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -825,6 +843,7 @@ class RunConfig:
         args.mtp_fuse_hifi4 = self.mtp_fuse_hifi4
         args.verify_gdn_cast_once = self.verify_gdn_cast_once
         args.ple_tap_chain = self.ple_tap_chain
+        args.qsa_fast_scores = self.qsa_fast_scores
 
     def as_dict(self):
         return asdict(self)

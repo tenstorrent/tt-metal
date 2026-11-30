@@ -29,6 +29,7 @@ from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_ro
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, active_config, log_active_config, with_extra
 from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler, sample_step
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
+from models.demos.qwen38_flash_next.tt.spec_sampling import SampledDrafts, VerifySampling
 from models.demos.qwen38_flash_next.tt.spec_trace import SlotVerifyTrace, warm_up_all
 from models.demos.qwen38_flash_next.tt.spec_verify import OnePassVerifier, ReferenceVerifier
 from models.demos.qwen38_flash_next.tt.speculative import GivenDrafter, SpeculativeBatch
@@ -97,6 +98,12 @@ class Qwen38FlashNextGenerator:
         # Speculative decoding: drafts per verify step (generate_speculative), an int or several; with trace, set it
         # before the warm-up, which then captures the verify traces of each too (tt/spec_trace.py).
         self.spec_tokens = 0
+        # Whether the verify traces also capture their sampled variant (generate_speculative(sampling=...) with a
+        # sampling request; tt/spec_trace.py). Set before the warm-up. Off by default here because the generator's
+        # callers (benches, demos, Galaxy tests) say whether they sample (bench_spec --sampled sets it), and the
+        # variant adds a verify, an MTP and a commit trace per QSA width to the trace region. Serving
+        # (tt/qwen38_vllm.py warmup_model_decode) always captures it when speculative decoding is on.
+        self.spec_sampled = False
         self._verify_traces = {}  # k -> SlotVerifyTrace
         self.warm_up_report = None  # what warm_up did and how long it took
         # The row split of a single long prompt, as the vLLM wrapper takes it (tt/run_config.py, row_split.py).
@@ -143,7 +150,7 @@ class Qwen38FlashNextGenerator:
             report = {"prefill": self.model.warm_up_prefill()}
             ks = self._spec_ks()
             if ks:  # compiles every k's verify steps, then lets the decode trace capture, then captures them
-                self._verify_traces = {k: SlotVerifyTrace(self.model, k) for k in ks}
+                self._verify_traces = {k: SlotVerifyTrace(self.model, k, sampled=self.spec_sampled) for k in ks}
                 verify = warm_up_all(list(self._verify_traces.values()), self._decode_trace)
                 report["decode"] = verify[ks[0]]["decode"]
                 report["verify"] = {k: v["widths"] for k, v in verify.items()}
@@ -317,6 +324,7 @@ class Qwen38FlashNextGenerator:
         drafter="lookup",
         policy=None,
         joins=None,
+        sampling=None,
     ):
         """Greedy speculative decoding, k drafts per user per verify step: generate()'s tokens in fewer steps when
         drafts are accepted. one_pass: every user's k + 1 inputs in one pass through the layers (tt/spec_verify.py
@@ -326,7 +334,13 @@ class Qwen38FlashNextGenerator:
         warm-up, one-pass: its first draft for the next step comes out of each verify step, drafts 2..k from the head's
         chain, tt/mtp.py MtpChain). policy: a step-width policy (tt/spec_policy.py SpecPolicy / KByLive) that picks each
         step's k among policy.widths (each needs its verify traces: every width in spec_tokens before the warm-up);
-        k then defaults to the widest.
+        k then defaults to the widest. sampling: None (greedy), a tt/sampling.py UserParams every user samples with, or
+        one per user (item 6, sampled verify: the first token is drawn from the prefill logits, each verify step's
+        tokens by point-mass rejection sampling of the drafts on the verify rows' candidates, tt/spec_sampling.py
+        sample_verify_targets: distributed as decode_forward(sampling=...)'s tokens; one-pass only, traced it needs
+        spec_sampled before the warm-up). Greedy users (temperature 0) take the greedy step's tokens bit for bit; a step
+        where every user is greedy replays the greedy traces. Not with joins (a join's sampling is not wired here; the
+        serving path, tt/spec_serving.py, takes per-request params).
 
         joins: requests that join the running generation, [(step, prompt)] in arrival order (continuous batching; the
         upstream "join as a 0-draft row"). Each is prefilled into a free slot (join_slot: no running user there, a
@@ -360,10 +374,25 @@ class Qwen38FlashNextGenerator:
         prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
         pending = [(int(step), torch.as_tensor(p, dtype=torch.long).flatten()) for step, p in (joins or [])]
         assert all(step >= 0 for step, _ in pending), "a join's step is >= 0"
+        params = None
+        if sampling is not None:
+            params = list(sampling) if isinstance(sampling, (list, tuple)) else [sampling] * len(prompts)
+            assert len(params) == len(prompts), f"{len(params)} sampling params for {len(prompts)} users"
+            assert not pending, "sampled speculative decoding with joins is not wired (generate_speculative)"
+            assert one_pass, "sampled verify steps: one-pass (the reference step is greedy only)"
+            if self.trace and any(not p.greedy for p in params):
+                assert self.spec_sampled, "traced sampled verify steps: set spec_sampled before the warm-up"
         t0 = time.perf_counter()
-        first = self.prefill_forward(prompts).argmax(dim=-1)
+        prefill_logits = self.prefill_forward(prompts)
+        first = prefill_logits.argmax(dim=-1)
+        if params is not None:  # the sampled users' first token, as a plain sampled request draws it
+            for i, (s, p) in enumerate(zip(self.slots, params)):
+                if not p.greedy:
+                    first[i] = self.sampler.from_logits(s, p, prefill_logits[i])[0]
         prefill_s = time.perf_counter() - t0
-        assert not mtp or self.last_prefill_path == "slots", "MTP drafts: the row-split prefill has no MTP pass yet"
+        assert (
+            not mtp or self.last_prefill_path == "slots"
+        ), "MTP drafts: the row-split prefill keeps no last prompt residual (no first draft)"
         n = len(prompts)
         out = [[int(t)] for t in first]
         done = [int(t) in eos and stop_at_eos or max_new_tokens == 1 for t in first]
@@ -439,6 +468,11 @@ class Qwen38FlashNextGenerator:
         for v in verifiers.values():  # a step policy picks the next width after the accept: no chain inside verify
             if hasattr(v, "defer_chain"):
                 v.defer_chain = policy is None and mtp
+        # Sampled users' draft 1 drawn from the MTP head's distribution, verified with the general rule (the model's
+        # spec_sampled_drafts; tt/spec_sampling.py SampledDrafts). The first drafts (mtp_first_draft) stay argmaxes.
+        sampled_drafts = None
+        if params is not None and mtp and getattr(model, "spec_sampled_drafts", False):
+            sampled_drafts = SampledDrafts()
         # Decode time from here: the first MTP drafts (the head's pair at the last prompt position, then its chain) are
         # work every request needs before its first verify step, so they count in its TPOT, not between the timers.
         t0 = time.perf_counter()
@@ -503,15 +537,31 @@ class Qwen38FlashNextGenerator:
                 for i, rc in held():
                     grid_tokens[rc] = inputs[i]
                     grid_active[rc] = takes[i]
+                step = {}  # greedy: verify() as before
                 if getattr(verifier, "accept_on_device", False):  # the device accept's chain activity needs the limits
-                    picks = verifier.verify(grid_tokens, grid_active, limits=grid(limits))
-                else:
-                    picks = verifier.verify(grid_tokens, grid_active)
+                    step["limits"] = grid(limits)
+                if params is not None:  # the active users' requests; an all-greedy step keeps the greedy verify
+                    requests = {rc: SlotRequest(user_slot[i], params[i]) for i, rc in held() if active[i]}
+                    step["sampling"] = VerifySampling(requests, self.sampler)
+                    if sampled_drafts is not None:  # the draft 1s drawn from the head last step, with their q
+                        step["sampling"].drafts = sampled_drafts.take(grid_tokens, grid_active, requests)
+                picks = verifier.verify(grid_tokens, grid_active, **step)
                 target = torch.zeros(len(out), width + 1, dtype=torch.long)  # a user that gave up its slot is inactive
                 for i, rc in held():
                     target[i] = picks[rc]
                 result = batch.advance(target, active)
                 kept = grid(result.kept)
+                drawn_firsts = None  # the sampled users' draft 1 drawn from the head (spec_sampled_drafts)
+                held_candidates = None
+                if sampled_drafts is not None and "sampling" in step and step["sampling"].active:
+                    read = getattr(verifier, "draft_candidates", None)
+                    held_candidates = read() if read is not None else None
+                if held_candidates is not None:  # before the commit, as SpecSteps.step
+                    argmax = verifier.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
+                    everyone = torch.ones(model.rows, model.cols, dtype=torch.bool)  # requests: the active users
+                    drawn_firsts = sampled_drafts.draw(
+                        held_candidates.candidates(), argmax, kept, everyone, step["sampling"].requests, self.sampler
+                    )
                 verifier.commit(kept)
                 active_steps += active.long()
                 accepted += torch.where(active, result.accepted, 0)
@@ -535,7 +585,9 @@ class Qwen38FlashNextGenerator:
                 source, width = verifier, next_width() if not all(done) else width
                 verifier = verifiers[width]
                 if mtp:  # each user's next drafts: the head's draft after its last kept input, then its chain
-                    firsts = source.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
+                    firsts = drawn_firsts
+                    if firsts is None:
+                        firsts = source.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
                     set_mtp_drafts(firsts, result.kept, active & ~torch.tensor(done), True, source, width)
                 # Joins after the running users' next drafts exist: a join's prefill and first draft leave their state
                 # alone (and its first-draft pass overwrites the chain residual, which their chains have read by now).
@@ -567,6 +619,8 @@ class Qwen38FlashNextGenerator:
         }
         if policy is not None:
             self.last_spec_stats["policy"] = policy.summary()
+        if sampled_drafts is not None:  # draft 1s drawn from the head, and those verified with their q
+            self.last_spec_stats["sampled_drafts"] = {"drawn": sampled_drafts.drawn, "used": sampled_drafts.used}
         finished = [bool(row) and row[-1] in eos for row in out]
         longest = max(len(row) for row in out)
         tokens = torch.stack(

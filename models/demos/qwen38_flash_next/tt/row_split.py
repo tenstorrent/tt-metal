@@ -243,6 +243,15 @@ class RowSplitStep(StepInputs):
         padded[: self.n] = self.tokens[: self.n]
         return padded[self.start : self.plan.end].reshape(self.rows, self.chunk)
 
+    def mtp_row_ids(self, pad_id=0):
+        """Host token ids [rows, chunk] of the MTP head's pairs at every row's positions: the token after each one
+        (position t pairs the main model's residual h_t with token t + 1, tt/mtp.py). The prompt's last position has no
+        next token yet (the first output token comes from the step's logits): it takes pad_id, as the padding past the
+        prompt (Qwen38MtpHead.prefill_split)."""
+        padded = torch.full((max(self.plan.end, self.n) + 1,), int(pad_id), dtype=torch.long)
+        padded[: self.n - 1] = self.tokens[1 : self.n]
+        return padded[self.start : self.plan.end].reshape(self.rows, self.chunk)
+
     def _context_before(self, p, k, eos):
         ctx = torch.full((k,), int(eos), dtype=torch.long)
         lo = max(0, p - k)

@@ -35,8 +35,11 @@ are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slo
   each slot's last token and the drafts vLLM scheduled for it (its speculative tokens: the drafts this wrapper returned
   the step before) in one verify step (tt/spec_serving.py) -> each slot's emitted tokens (1 .. drafts + 1) and its next
   drafts. vLLM's own speculative-token accounting (num_computed_tokens + 1 + drafts - rejected) then equals the
-  model's position. Greedy only: a step with a sampled request (or one asking for logprobs) is a plain sampled decode
-  step instead (decode_forward), every slot emitting one token and getting no drafts.
+  model's position. Greedy and sampled requests share the verify step (Task 146): a sampled request's drafts are
+  accepted by exact rejection sampling (tt/spec_sampling.py), with its own seeded generator, the one its plain steps
+  draw from. A step with a request the sampled verify does not serve (spec_plain_step_reason: logprobs, penalties,
+  top-k off or beyond the candidates) is a plain sampled decode step instead (decode_forward), every slot emitting one
+  token and getting no drafts.
 
 The model keeps its own per-chip KV caches and GDN / PLE state, so the paged KV cache and page tables vLLM passes in
 are accepted but unused, as in qwen36_vllm. The model owns its RoPE (text only, no M-RoPE deltas), up to the
@@ -69,6 +72,7 @@ from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace, check_trace_region
 from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_router_config
 from models.demos.qwen38_flash_next.tt.spec_policy import KByLive, SpecPolicy, StepCost
+from models.demos.qwen38_flash_next.tt.spec_sampling import VerifySampling
 from models.demos.qwen38_flash_next.tt.spec_serving import SpecSteps
 from models.demos.qwen38_flash_next.tt.spec_trace import SlotVerifyTrace, warm_up_all
 from models.demos.qwen38_flash_next.tt.spec_verify import OnePassVerifier
@@ -162,6 +166,24 @@ def make_spec_policy(policy_spec, wrapper):
     return KByLive(policy_spec)
 
 
+def spec_plain_step_reason(params, sampler):
+    """Why a speculative serving step of requests with these params (UserParams of the live slots) runs as a plain
+    decode step instead of a verify step, or None when the verify step serves every one of them. The sampled verify
+    (tt/spec_sampling.py sample_verify_targets) draws from the verify rows' candidates; it does not serve:
+    - logprobs and penalties (any request, greedy included: a greedy request with penalties takes the penalised
+      argmax): their history would have to include the step's own accepted drafts, not wired (they raise there);
+    - a sampled request whose top-k is off or beyond MAX_CANDIDATE_TOP_K (TokenSampler.needs_logits): every verify
+      row would need the full logits read back (n * cols rows per mesh row, tens of ms per step), which costs more
+      than the drafts save; the plain step reads one row per slot."""
+    if any(p.logprobs for p in params):
+        return "logprobs"
+    if any(p.has_penalties for p in params):
+        return "penalties"
+    if any(sampler.needs_logits(p) for p in params):
+        return "top-k off or beyond the candidates"
+    return None
+
+
 @dataclass(frozen=True)
 class RowSplitDecision:
     """Row split or slot prefill of a request that can take the row split (Qwen38FlashNextForCausalLM.use_row_split):
@@ -241,7 +263,7 @@ class Qwen38FlashNextForCausalLM:
         "exposes_row_split_decision": True,
         # Speculative decoding with drafts the model makes itself (its MTP head): spec_decode_forward takes the drafts
         # vLLM scheduled and returns each slot's emitted tokens and next drafts (Task 145). Used only when the server
-        # passes a --speculative-config; greedy requests only (sampled steps decode plainly).
+        # passes a --speculative-config; greedy and sampled requests (spec_plain_step_reason: what decodes plainly).
         "supports_model_owned_spec_decode": True,
     }
 
@@ -278,10 +300,13 @@ class Qwen38FlashNextForCausalLM:
         self._verify_traces = {}  # width -> SlotVerifyTrace
         self._spec_steps = {}
         self._spec_joined = set()  # chip slots whose MTP head has its pair at the last prompt position (SpecSteps.join)
-        # Chip slots prefilled by a whole row split, which runs no MTP prompt pass and keeps no last prompt residual
-        # (mtp_first_draft would fail or read another request's): no join, their drafts come from the verify steps.
+        # Chip slots prefilled by a whole row split: the split runs the MTP head over the prompt (the head's KV and QSA
+        # state, Qwen38FlashNextModel._split_runs_mtp) but keeps no last prompt residual (mtp_first_draft would fail or
+        # read another request's), so no join: the head's last prompt position keeps the split's pad pair, and the
+        # slot's drafts come from its verify steps (its first step has none, as every new request's).
         self._spec_no_prompt_pass = set()
         self._spec_drafts = {}  # vLLM slot -> next drafts, from the last step (take_spec_drafts)
+        self._spec_plain_reason = None  # why the last speculative step ran plainly (logged when it changes)
 
     @classmethod
     def fabric_router_config(cls, vllm_config=None):
@@ -726,10 +751,12 @@ class Qwen38FlashNextForCausalLM:
         """One speculative step of every slot: tokens [N] (each slot's last token), start_pos [N] (-1: empty slot),
         spec_tokens: per vLLM slot the drafts vLLM scheduled for it (None or [] for none), sampling_params as
         decode_forward's -> (emitted, drafts): per vLLM slot the tokens it emits this step ([] for an empty slot; 1 ..
-        drafts + 1 tokens, the plain greedy decode's) and the drafts of its next step (also kept for
-        take_spec_drafts). A batch with a sampled request or one asking for logprobs takes a plain decode step
-        (decode_forward): one token each, no drafts. Without sampling_params the host samples, so the step is plain
-        too and returns decode_forward's logits in place of the emitted tokens."""
+        drafts + 1 tokens: the plain greedy decode's, or a sampled request's draw by rejection sampling, distributed as
+        plain sampled decode's) and the drafts of its next step (also kept for take_spec_drafts). Greedy and sampled
+        requests share the verify step; a batch with a request it does not serve (spec_plain_step_reason: logprobs,
+        penalties, top-k off or beyond the candidates) takes a plain decode step (decode_forward): one token each, no
+        drafts. Without sampling_params the host samples, so the step is plain too and returns decode_forward's logits
+        in place of the emitted tokens."""
         assert self.spec_tokens, "spec_decode_forward needs speculative serving (initialize_vllm_model spec_tokens)"
         tokens = torch.as_tensor(tokens).reshape(-1)
         start_pos = torch.as_tensor(start_pos).reshape(-1)
@@ -737,10 +764,16 @@ class Qwen38FlashNextForCausalLM:
         n = start_pos.shape[0]
         live = (start_pos >= 0).nonzero().flatten().tolist()
         params = None if sampling_params is None else params_per_slot(sampling_params, n)
-        greedy = params is not None and all(params[s].greedy and not params[s].logprobs for s in live)
         self._spec_drafts = {}
         no_drafts = [[] for _ in range(n)]
-        if not greedy:
+        plain_reason = None if params is None else spec_plain_step_reason([params[s] for s in live], self.sampler)
+        if plain_reason != self._spec_plain_reason:  # logged when it changes, not every step
+            if plain_reason is not None:
+                logger.info(f"Speculative serving: plain decode steps while a request has {plain_reason}")
+            else:
+                logger.info("Speculative serving: verify steps again")
+            self._spec_plain_reason = plain_reason
+        if params is None or plain_reason is not None:  # the host samples / the verify step does not serve them
             out = self.decode_forward(
                 tokens,
                 start_pos,
@@ -757,7 +790,7 @@ class Qwen38FlashNextForCausalLM:
             return [[int(ids[s])] if s in live else [] for s in range(n)], no_drafts
         self._note_decode_mode(enable_trace)
         steps = self._spec_steps_for(enable_trace)
-        inputs, joins = {}, {}
+        inputs, joins, requests = {}, {}, {}
         for slot in live:
             cs = self._chip_slot(slot)
             r, c = divmod(cs, cols)
@@ -766,8 +799,8 @@ class Qwen38FlashNextForCausalLM:
                 raise RuntimeError(f"vLLM slot {slot} at position {int(start_pos[slot])}, the model at {position}")
             drafts = [] if spec_tokens is None or spec_tokens[slot] is None else [int(t) for t in spec_tokens[slot]]
             if cs not in self._spec_joined and cs in self._spec_no_prompt_pass:
-                # A whole row split: no head prompt state to pair with; its first step is a 0-draft row, its later
-                # drafts come from the verify steps (with the head's prompt context missing: fewer accepted).
+                # A whole row split: no last prompt residual to pair with; its first step is a 0-draft row, its later
+                # drafts come from the verify steps (the split filled the head's prompt context).
                 self._spec_joined.add(cs)
                 drafts = []
             elif cs not in self._spec_joined:
@@ -776,10 +809,14 @@ class Qwen38FlashNextForCausalLM:
                 joins[cs] = int(tokens[slot])
                 drafts = []
             inputs[cs] = (int(tokens[slot]), drafts)
+            # Keyed by the vLLM slot, as decode_forward's requests: a seeded request draws from one generator whether
+            # its step is a verify step or a plain one.
+            requests[(r, c)] = SlotRequest(slot, params[slot])
+        sampling = VerifySampling(requests, self.sampler)
         if joins:
             steps.join(joins)  # its draft 1 is dropped: this step has no draft of the slot to check it against
             self._spec_joined.update(joins)
-        result = steps.step(inputs)
+        result = steps.step(inputs, sampling=sampling if sampling.active else None)
         emitted, drafts = [[] for _ in range(n)], [[] for _ in range(n)]
         for slot in live:
             emitted[slot], drafts[slot] = result[self._chip_slot(slot)]
@@ -910,7 +947,8 @@ class Qwen38FlashNextForCausalLM:
                     f"Qwen3.8-Flash-Next warmup: capturing the decode traces and the verify traces of widths "
                     f"{self.spec_widths} (speculative decoding, k={self.spec_tokens}) of every QSA width"
                 )
-                self._verify_traces = {w: SlotVerifyTrace(self.model, w) for w in self.spec_widths}
+                # sampled: each width also captures the sampled verify variant, for steps with a sampled request.
+                self._verify_traces = {w: SlotVerifyTrace(self.model, w, sampled=True) for w in self.spec_widths}
                 warm_up_all(list(self._verify_traces.values()), self._decode_trace)
             else:
                 logger.info("Qwen3.8-Flash-Next warmup: capturing the decode traces of every QSA width")

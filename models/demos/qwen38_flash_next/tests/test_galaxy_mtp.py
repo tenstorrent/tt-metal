@@ -7,6 +7,10 @@
   embedding term on every stream).
 - test_checkpoint_has_mtp_view: the MTP view of a checkpoint holds the 31 head tensors with their head-relative names.
 - test_mtp_generation_runs_and_matches_greedy, test_traced_mtp_matches_eager: the whole MTP path, eager and traced.
+- test_sampled_mtp_draft_1_from_the_heads_distribution: sampled requests whose draft 1 is drawn from the head's
+  candidates (TEN-146 spec_sampled_drafts), eager and traced.
+- test_row_split_fills_the_mtp_heads_prompt_context: a row-split prefill leaves the head's KV / QSA state over the
+  prompt on the user's chip as a slot prefill's MTP pass does (eager and traced split steps), its logits unchanged.
 """
 
 import pytest
@@ -244,3 +248,169 @@ def test_chained_mtp_generation_traced_matches_eager_and_greedy(mesh_device):
     assert torch.equal(traced.tokens, eager.tokens), "traced chained MTP tokens differ from eager"
     assert traced.decode_steps == eager.decode_steps
     gen.release_trace()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_sampled_mtp_draft_1_from_the_heads_distribution(mesh_device):
+    """Sampled requests with chained MTP drafts and spec_sampled_drafts (TEN-146, NOT run yet): the sampled MTP head
+    keeps its candidates per verify row (mtp_verify_device candidates=True) and each sampled user's draft 1 is drawn
+    from them (tt/spec_sampling.py SampledDrafts). Checks: (1) the candidates' best id per row is the head's draft
+    (the argmax) on every row; (2) draft 1s are drawn and verified with their q (last_spec_stats["sampled_drafts"]);
+    (3) a seeded rerun gives the same tokens; (4) the greedy user in the sampled batch keeps its greedy speculative
+    tokens; (5) traced (the sampled variant with the head's candidates) equals eager bit for bit, nothing captured
+    after the warm-up; (6) the point-mass run (switch off) for the acceptance comparison (printed, random weights)."""
+    from models.demos.qwen38_flash_next.tests.test_galaxy_speculative import NEW_TOKENS, _repeating_prompts
+    from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+    from models.demos.qwen38_flash_next.tt.sampling import UserParams, merge_candidates
+
+    k = CHAIN_K
+    model, _, cfg = _model(mesh_device)
+    _, sd = _mtp_state(cfg)
+    model.load_mtp(StateDictCheckpoint(sd))
+    assert model.spec_sampled_drafts, "spec_sampled_drafts is on by default"
+    gen = Qwen38FlashNextGenerator(model)
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(71))
+    n = len(prompts)
+    sampled = UserParams(temperature=1.0, top_k=20, top_p=0.95, seed=4321)  # the generation_config's settings
+    params = [sampled] * (n - 1) + [UserParams()]  # the last user greedy
+
+    seen = []  # (drafts, DraftCandidates) of every eager sampled step
+    unwrapped = model._mtp_verify_drafts
+
+    def spy(h, vpass, picks, candidates=False):
+        out = unwrapped(h, vpass, picks, candidates=candidates)
+        if candidates:
+            seen.append(out)
+        return out
+
+    model._mtp_verify_drafts = spy
+    eager = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    stats = dict(gen.last_spec_stats)
+    model._mtp_verify_drafts = unwrapped
+    assert seen, "no sampled step kept the head's candidates"
+    agree = total = 0
+    for drafts, held in seen:
+        ids, vals = held.candidates()  # [rows, cols, n, chips, K]
+        best = merge_candidates(ids.flatten(-2), vals.flatten(-2))[0][..., 0]
+        agree, total = agree + int((best == drafts).sum()), total + drafts.numel()
+    print(f"sampled MTP k={k}: candidates' best == draft on {agree}/{total} rows; stats {stats}")
+    assert agree == total, "the head's candidates disagree with its argmax drafts"
+    assert stats["sampled_drafts"]["drawn"] > 0 and stats["sampled_drafts"]["used"] > 0
+    again = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    assert torch.equal(again.tokens, eager.tokens), "a seeded rerun differs"
+    greedy = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp")
+    assert torch.equal(eager.tokens[-1], greedy.tokens[-1]), "the greedy user's tokens changed in a sampled batch"
+    model.spec_sampled_drafts = False
+    point_mass = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    print(
+        f"tokens/step mean user: draft 1 from q {stats['tokens_per_step_mean']:.3f} (by depth "
+        f"{stats['acceptance_by_depth']}), point mass {gen.last_spec_stats['tokens_per_step_mean']:.3f} (by depth "
+        f"{gen.last_spec_stats['acceptance_by_depth']}); steps {eager.decode_steps} vs {point_mass.decode_steps}"
+    )
+    model.spec_sampled_drafts = True
+    gen.trace, gen.spec_tokens, gen.spec_sampled = True, k, True
+    traced = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    assert torch.equal(traced.tokens, eager.tokens), "traced sampled MTP tokens differ from eager"
+    assert gen.last_spec_stats["sampled_drafts"] == stats["sampled_drafts"]
+    verify = gen._verify_traces[k]
+    widths = set(verify.traces)
+    gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    assert set(verify.traces) == widths, "a capture after the warm-up"
+    gen.release_trace()
+
+
+SPLIT_HEAD_PCC = 0.99  # the head's caches after a row split vs after a slot prefill (bf16, different chunking)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(4 * 3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_row_split_fills_the_mtp_heads_prompt_context(mesh_device):
+    """Task 146: prefill_slot_split runs the MTP head over the prompt in every split step (Qwen38FlashNextModel.
+    _split_runs_mtp), so the user's chip holds the head's KV rows and indexer blocks of the prompt as after a slot
+    prefill with the head's prompt pass (_mtp_prefill_pass). On the split stack of test_slot_split_prefill (budget 1024,
+    a 2109-token prompt: dense and sparse steps, ending inside a QSA block), one user in slot 6:
+    - reference: the head's state after prefill_slots(P) at positions 0 .. n - 2 (the slot prefill leaves the last
+      prompt position to the first draft);
+    - another prompt Q prefilled into the slot overwrites it; then the split of P (eager, then a trace replay of its
+      steps, after another Q) must give the reference back (PCC >= SPLIT_HEAD_PCC on every KV group and the indexer's
+      complete blocks), with no program compiled after the warm-up;
+    - control, mtp_split_prompt off (split traces released): the split of P after Q leaves the head's state at Q's;
+    - the split's logits are the same with and without the head (it writes only its own caches)."""
+    from models.demos.qwen38_flash_next.tests.test_slot_split_prefill import _model as split_model
+
+    model, _, cfg = split_model(mesh_device)
+    _, sd = _mtp_state(cfg)
+    model.load_mtp(StateDictCheckpoint(sd))
+    rows, cols = mesh_device.shape
+    slot, n = 6, 2109
+    r, c = divmod(slot, cols)
+    g = torch.Generator().manual_seed(61)
+    prompt = torch.randint(0, cfg.vocab_size, (n,), generator=g)
+    other = torch.randint(0, cfg.vocab_size, (n + 64,), generator=g)  # Q: covers every position P's state uses
+    print(f"warm-up: prefill {model.warm_up_prefill()}")  # the head's split programs too (it is loaded)
+    attention = model.mtp.layer.attention
+    ratio = attention.indexer.cfg.compress_ratio
+
+    def head_state():
+        """The head's KV rows 0 .. n - 2 of every KV group and its complete indexer blocks before n - 1, on chip (r,
+        c) -> [tensors]."""
+        chip = r * cols + c
+
+        def chip_host(t):
+            # fp8_e4m3 (the KV rows' default) has no to_torch: widen to bf16 on device first, as test_galaxy_verify_drift
+            wide = ttnn.typecast(t, ttnn.bfloat16) if t.dtype == ttnn.fp8_e4m3 else t
+            try:
+                return ttnn.to_torch(ttnn.get_device_tensors(wide)[chip]).float()
+            finally:
+                if wide is not t:
+                    ttnn.deallocate(wide)
+
+        out = [chip_host(cache.rows)[0, 0, : n - 1] for cache in attention.kv_caches]
+        blocks = chip_host(attention.indexer._block_cache)
+        return out + [blocks[0, 0, : (n - 1) // ratio]]
+
+    def compare(got, want, what):
+        scores = [pcc(a, b) for a, b in zip(got, want)]
+        print(f"{what}: PCC per KV group / indexer blocks {[f'{p:.5f}' for p in scores]}")
+        return scores
+
+    def free():
+        model.slots.free(slot)
+
+    model.prefill_slots({slot: prompt})
+    reference = head_state()
+    free()
+    model.prefill_slots({slot: other})
+    q_state = head_state()
+    free()
+    assert min(compare(q_state, reference, "Q vs reference (must differ)")) < SPLIT_HEAD_PCC
+
+    programs = mesh_device.num_program_cache_entries()
+    logits_on = model.prefill_slot_split(slot, prompt)  # eager steps, then their capture (every key is warm)
+    assert min(compare(head_state(), reference, "row split (eager) vs slot prefill")) >= SPLIT_HEAD_PCC
+    free()
+    model.prefill_slots({slot: other})
+    free()
+    replays = model.split_trace.replays if model.split_trace is not None else 0
+    model.prefill_slot_split(slot, prompt)  # the captured steps replay
+    if model.split_trace is not None:
+        assert model.split_trace.replays > replays, "the second split should replay its captured steps"
+    assert min(compare(head_state(), reference, "row split (traced) vs slot prefill")) >= SPLIT_HEAD_PCC
+    assert mesh_device.num_program_cache_entries() == programs, "a program compiled after the warm-up"
+    free()
+
+    if model.split_trace is not None:  # captured with the head: a split without it needs its own traces
+        model.split_trace.release()
+    model.mtp_split_prompt = False
+    model.prefill_slots({slot: other})
+    free()
+    logits_off = model.prefill_slot_split(slot, prompt)
+    for got, want in zip(head_state(), q_state):
+        assert torch.equal(got, want), "without the head in the split, its caches must keep Q's state"
+    assert torch.equal(logits_on, logits_off), "the head in the split changed the split's logits"
+    free()

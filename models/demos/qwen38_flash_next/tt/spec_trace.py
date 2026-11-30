@@ -19,6 +19,16 @@ With k >= 2 each width also has a chain trace (chained drafts 2..k, tt/mtp.py Mt
 on fixed decode inputs, replayed once per depth (chain_drafts; the depth is in its inputs: positions, tokens, the
 select of its input residual), so one trace per width serves every depth.
 
+Sampled verify steps (upstream spec-decoding item 6; SlotVerifyTrace(sampled=True)): each width also gets a sampled
+variant captured on the same fixed inputs: a verify trace whose head keeps the greedy pair, each chip's candidates per
+verify row and the ROW_MAJOR logits (Qwen38FlashNextModel._verify_sampled), its own MTP trace (the host writes the
+step's targets as the head's tokens) and its own commit trace (on its own snapshots). A step replays it only when one
+of its requests samples (verify(sampling=...)); the host draws the targets from the candidates
+(tt/spec_sampling.py sample_verify_targets: point-mass rejection sampling of the drafts). All-greedy steps replay the
+greedy traces as before. The chain trace is shared (it reads the chain rows both MTP traces write). With the model's
+spec_sampled_drafts the sampled MTP trace also keeps the head's candidates of every verify row (mtp_candidates;
+draft_candidates() reads them), from which the host draws a sampled user's next draft 1 (spec_sampling.SampledDrafts).
+
 No program may compile once a trace exists (Qwen38FlashNextModel.ensure_warm). capture_all therefore compiles the
 verify and commit steps of every width untraced first (compile: every slot inactive, so no state moves; it is still
 saved and restored), then lets the plain decode trace, if any, compile and capture its widths
@@ -35,7 +45,9 @@ from loguru import logger
 
 import ttnn
 from models.demos.qwen38_flash_next.tt.gdn_slots import selection_after_commit
+from models.demos.qwen38_flash_next.tt.model import DraftCandidates, VerifySampledOutputs
 from models.demos.qwen38_flash_next.tt.mtp import chain_activity, chain_depths
+from models.demos.qwen38_flash_next.tt.slot_trace import trace_region_usage
 from models.demos.qwen38_flash_next.tt.slots import (
     DECODE_CQ,
     READ_CQ,
@@ -46,19 +58,30 @@ from models.demos.qwen38_flash_next.tt.slots import (
 )
 from models.demos.qwen38_flash_next.tt.spec_verify import CommitMasks, commit_device, restore_contexts
 
+# The key of a width's sampled variant in its entry (SlotVerifyTrace._capture_sampled), released with the entry.
+SAMPLED = "sampled"
+# The traces of a width, in the order SlotVerifyTrace.trace_bytes and the warm-up's log line list them.
+TRACE_KINDS = ("verify", "mtp", "accept", "commit", "chain", "sampled verify", "sampled mtp", "sampled commit")
+
 
 class SlotVerifyTrace:
     """Verify steps of k drafts on captured traces: verify() then commit(), as spec_verify.OnePassVerifier."""
 
-    def __init__(self, model, k, decode_trace=None):
+    def __init__(self, model, k, decode_trace=None, sampled=False):
         assert model.slots is not None, "a traced verify step needs slot_users=True"
         assert k >= 1, f"k={k}"
         self.model, self.k = model, k
+        # Whether each width also captures the sampled variant (module docstring; fixed when the traces are compiled).
+        self.sampled = sampled
+        self.sampled_replays = 0  # verify steps that replayed the sampled variant
+        self.last_sampled_reads = []  # what the last sampled step read back (VerifySampledOutputs.reads)
         self.decode_trace = decode_trace  # tt/slot_trace.py SlotDecodeTrace, captured by capture_all after compiling
         self.traces = {}  # QSA width -> {"verify", "commit": trace ids, "inputs", "outputs": (idx, val), "vpass"}
         self.masks = None  # CommitMasks, shared by every width's commit trace
         self.replays = {}  # QSA width -> verify steps replayed
         self.commits = 0  # commit traces replayed
+        self.trace_bytes = {}  # QSA width -> {trace kind (TRACE_KINDS): bytes it takes in the trace region, per chip}
+        self._region_mark = 0  # the trace region's bytes in use after the last capture of this object (_note_trace)
         self.step_times = deque(maxlen=4096)  # host view: {"inputs_ms", "verify_ms", "mtp_ms", "commit_ms"}
         self.mtp = model.mtp is not None  # MTP traces too (fixed when the traces are compiled)
         self.drafts = None  # the MTP head's drafts of the last step [rows, cols, k + 1] (draft j follows pick j)
@@ -113,12 +136,19 @@ class SlotVerifyTrace:
         last = (start + self.k).clamp(max=model.args.max_seq_len - 1)
         return model.decode_width(active, torch.where(active, last, start))
 
-    def verify(self, tokens, active, limits=None):
+    def verify(self, tokens, active, limits=None, sampling=None):
         """As spec_verify.OnePassVerifier.verify (active: per slot or per input, model.verify_input_activity), on the
         trace of the step's QSA width -> picks int64 [rows, cols, k + 1]. limits int [rows, cols]: each user's tokens left
-        - 1 before the step (the device accept's chain activity; accept_on_device)."""
+        - 1 before the step (the device accept's chain activity; accept_on_device). sampling: a VerifySampling, whose
+        sampling steps replay the sampled variant and return its targets (spec_sampling.sample_verify_targets). A
+        sampled step accepts on the host (the device accept is greedy): no accept trace, no deferred chain; its commit
+        writes the GDN selection and chain_drafts runs the chain from the host, as a greedy step without defer_chain."""
         model, k = self.model, self.k
         assert self._pending is None, "verify: commit the previous step first"
+        sampled_step = sampling is not None and sampling.active
+        assert not sampled_step or self.sampled, "a sampled verify step needs SlotVerifyTrace(sampled=True)"
+        self._draft_candidates = None  # a sampled step's (_verify_sampled)
+        tokens = torch.as_tensor(tokens, dtype=torch.long)
         inputs_taken = model.verify_input_activity(active, k + 1)
         active = inputs_taken[..., 0]
         assert not (active & ~model.slots.live).any(), "verify of a slot without a user"
@@ -134,9 +164,13 @@ class SlotVerifyTrace:
         )  # set 0's state row carries them (accept)
         contexts = model.verify_inputs(tokens, inputs_taken, entry["inputs"], width=width, **extra)
         t1 = time.perf_counter()
-        ttnn.execute_trace(model.mesh, entry["verify"], cq_id=DECODE_CQ, blocking=False)
-        ahead = False
-        if self.picks_on_device:  # the verify trace wrote its picks into mtp_ids: the head follows without the host
+        used = entry[SAMPLED] if sampled_step else entry  # the traces this step replays (its commit's too)
+        self._accepted = False  # set below only by a greedy step whose accept trace runs
+        ahead = False  # the accept and the chain enqueued before the read (greedy steps with the read queue)
+        if sampled_step:
+            picks, t2, t3 = self._verify_sampled(used, tokens, inputs_taken, sampling)
+        elif self.picks_on_device:  # the verify trace wrote its picks into mtp_ids: the head follows without the host
+            ttnn.execute_trace(model.mesh, entry["verify"], cq_id=DECODE_CQ, blocking=False)
             if self.mtp:
                 ttnn.execute_trace(model.mesh, entry["mtp"], cq_id=DECODE_CQ, blocking=False)
             self._accepted = (
@@ -170,6 +204,7 @@ class SlotVerifyTrace:
             ):  # the accept and the chain follow the read; the host accepts while they run
                 self._start_accept(entry, plan)
         else:
+            ttnn.execute_trace(model.mesh, entry["verify"], cq_id=DECODE_CQ, blocking=False)
             picks, t2, t3 = self._verify_picks_host(entry)
         model.slots.position[active] += k + 1
         self.replays[width] = self.replays.get(width, 0) + 1
@@ -180,10 +215,11 @@ class SlotVerifyTrace:
                 "mtp_ms": 1e3 * (t3 - t2),
                 "commit_ms": 0.0,
                 "accept_ahead": float(ahead),  # the accept and the chain were enqueued before the read
+                "sampled": sampled_step,
                 **getattr(entry["inputs"], "last_times", {}),
             }
         )
-        self._pending = (width, start, active, contexts)
+        self._pending = (used, start, active, contexts)
         return picks
 
     def _start_accept(self, entry, plan):
@@ -210,6 +246,39 @@ class SlotVerifyTrace:
         (a capture behind replays still in flight is not allowed: _enqueue_chain would capture)."""
         return self.chain is None or all(w in self.traces for _, w in plan)
 
+    def _verify_sampled(self, sub, tokens, takes, sampling):
+        """A sampled step on the width's sampled variant (sub): replay, wait, the host draws the targets from the read
+        candidates (VerifySampledOutputs, sample_verify_targets), then the MTP head on them (the host writes them as its
+        ids) -> (targets, time after the targets, time after the drafts). With picks_on_device the variant merges the
+        greedy picks and the MTP drafts on device (_capture_sampled), so a greedy user's picks and the drafts are read
+        as ids (one small read each, from one chip per row) instead of each chip's (index, value) pair merged here."""
+        model = self.model
+        ttnn.execute_trace(model.mesh, sub["verify"], cq_id=DECODE_CQ, blocking=False)
+        ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
+        outputs = VerifySampledOutputs(model, *sub["outputs"])
+        targets = sampling.targets(outputs, tokens, takes)
+        self.sampled_replays += 1
+        self.last_sampled_reads = list(outputs.reads)
+        t2 = time.perf_counter()
+        if self.mtp:  # the head on the same pass, the targets as its tokens (row a: the emitted token)
+            ids = targets.permute(0, 2, 1).reshape(model.rows, -1)  # token-major, as the pass's rows
+            ttnn.copy_host_to_device_tensor(model._token_ids(ids, on_device=False), sub["mtp_ids"], cq_id=DECODE_CQ)
+            ttnn.execute_trace(model.mesh, sub["mtp"], cq_id=DECODE_CQ, blocking=False)
+            ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
+            mtp_outputs = sub["mtp_outputs"]
+            if len(mtp_outputs) > 2:  # merged on device (picks_on_device): one read of the ids, no host merge
+                self.drafts = model.verify_picks_from_ids(mtp_outputs[2])
+            else:
+                self.drafts = model.verify_picks(*mtp_outputs)
+            if sub.get("mtp_candidates") is not None:  # read on demand (draft_candidates), before the next replay
+                self._draft_candidates = DraftCandidates(model, sub["mtp_candidates"])
+        return targets, t2, time.perf_counter()
+
+    def draft_candidates(self):
+        """The MTP head's candidates of the last step's verify rows (tt/model.py DraftCandidates, read on first use)
+        when it was a sampled step on a variant captured with spec_sampled_drafts, else None."""
+        return getattr(self, "_draft_candidates", None)
+
     def _verify_picks_host(self, entry):
         """Without device feedback: wait, read the candidates, merge on the host, write the picks as the MTP head's
         ids, replay it, wait, read and merge its drafts -> (picks, time after the picks, time after the drafts)."""
@@ -231,24 +300,24 @@ class SlotVerifyTrace:
         """As spec_verify.OnePassVerifier.commit: the commit trace of the step's width, when a user drops inputs."""
         model, k = self.model, self.k
         assert self._pending is not None, "commit without a verify step"
-        width, start, active, contexts = self._pending
+        used, start, active, contexts = self._pending  # used: the replayed traces' entry (greedy or sampled)
         self._pending = None
         kept = torch.where(active, torch.as_tensor(kept, dtype=torch.long), k + 1)
         assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1..{k + 1}"
         t0 = time.perf_counter()
         if getattr(self, "_accepted", False):  # the accept trace wrote the selection: the host keeps its record only
-            assert not self.traces[width].get("rollback", True), "accept on device with a commit rollback"
+            assert not used.get("rollback", True), "accept on device with a commit rollback"
             model.gdn_selection.values = selection_after_commit(kept, active)
         else:
             # Every step with the GDN prefix scan: each user's slot (a small write, queued behind the verify replay).
             model.select_gdn_slots(kept, active)
         t1 = time.perf_counter()
         if bool((kept <= k).any()):
-            if self.traces[width].get("rollback", True):
+            if used.get("rollback", True):
                 self.masks.write(kept)
                 # Not waited for: the next step's input writes queue behind it on DECODE_CQ (in order), so the host
                 # builds them while the commit runs; the next verify waits for its own replay.
-                ttnn.execute_trace(model.mesh, self.traces[width]["commit"], cq_id=DECODE_CQ, blocking=False)
+                ttnn.execute_trace(model.mesh, used["commit"], cq_id=DECODE_CQ, blocking=False)
                 self.commits += 1
             restore_contexts(model, contexts, kept, k)
         model.slots.position[active] = start[active] + kept[active]
@@ -391,7 +460,8 @@ class SlotVerifyTrace:
         if not widths:
             return list(self._compiled)
         # Fails before anything runs when a variant is new while traces exist: it would compile among them.
-        keys = model.ensure_warm({("verify", k, w) for w in widths})
+        variants = ("verify", "verify_sampled") if self.sampled else ("verify",)
+        keys = model.ensure_warm({(v, k, w) for v in variants for w in widths})
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         tokens = torch.zeros(model.rows, model.cols, k + 1, dtype=torch.long)
         inputs = {w: VerifyInputs(k + 1) for w in widths}
@@ -410,6 +480,8 @@ class SlotVerifyTrace:
                     model.verify_inputs(tokens, idle, inputs[w], width=w)
                 for w in widths:  # compiles every program of the verify (MTP) and commit steps
                     self._compile_one(inputs[w])
+                    if self.sampled:
+                        self._compile_sampled(inputs[w])
                 if self.mtp:  # the head's eager first draft after a prefill: its programs too
                     model.mtp_first_draft(torch.zeros(model.rows, model.cols, dtype=torch.long), idle)
                 for w, chain_in in chain_inputs.items():  # one chain depth per width (every slot inactive)
@@ -491,6 +563,31 @@ class SlotVerifyTrace:
         for t in (idx, val, *temps):
             ttnn.deallocate(t)
 
+    def _compile_sampled(self, inputs):
+        """One untraced sampled verify (+ MTP) + commit step on these inputs (every slot inactive): the programs of
+        the sampled head (_verify_sampled's candidates) on top of _compile_one's."""
+        model, head = self.model, self.model._verify_sampled
+        users = (self.k + 1) * model.cols
+        temps = []
+        if self.mtp:
+            *outs, vpass, h, owned = model.verify_slots_device(inputs, keep=True, head=head)
+            ids = model._token_ids(torch.zeros(model.rows, h.shape[-2], dtype=torch.long))
+            temps += [h, *owned, ids]
+            outs_mtp = model.mtp_verify_device(h, vpass, ids, **self._sampled_drafts())
+            temps += list(outs_mtp)
+            midx, mval = outs_mtp[:2]
+            if self.picks_on_device:  # the drafts' device merge (_capture_sampled): its programs
+                temps.append(model._resolve_greedy_device(midx, mval, users=users))
+        else:
+            *outs, vpass = model.verify_slots_device(inputs, head=head)
+        if self.picks_on_device:  # the greedy picks' device merge (_capture_sampled): its programs
+            temps.append(model._resolve_greedy_device(outs[0], outs[1], users=users))
+        commit_device(model, vpass.snapshots, self.masks)
+        ttnn.synchronize_device(model.mesh)
+        vpass.free_snapshots()
+        for t in (*outs, *temps):
+            ttnn.deallocate(t)
+
     def capture(self):
         """Capture the traces of the compiled widths (compile). All or nothing for this call. -> the widths."""
         model = self.model
@@ -503,6 +600,7 @@ class SlotVerifyTrace:
         except BaseException:
             for w in captured:
                 self._release_entry(self.traces.pop(w, None))
+                self.trace_bytes.pop(w, None)
             for w in widths:
                 _free_compiled(self._compiled[w])
             self._compiled = {}
@@ -518,6 +616,7 @@ class SlotVerifyTrace:
         """The verify trace of this width on its inputs, then its commit trace on the verify trace's snapshots."""
         model = self.model
         entry = {"inputs": inputs, "verify": None, "commit": None, "mtp": None, "outputs": None, "vpass": None}
+        self._region_mark = trace_region_usage(model.mesh)[0]
         try:
             if self.mtp:  # the MTP trace's fixed id input, allocated before the captures
                 rows = len(inputs) * model.cols
@@ -536,6 +635,7 @@ class SlotVerifyTrace:
                         ttnn.copy(picks_ids, entry["mtp_ids"])
             finally:
                 ttnn.end_trace_capture(model.mesh, entry["verify"], cq_id=DECODE_CQ)
+            self._note_trace(width, "verify")
             if self.mtp:
                 entry["mtp"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
                 try:
@@ -549,6 +649,7 @@ class SlotVerifyTrace:
                         entry["mtp_outputs"] = (*entry["mtp_outputs"], drafts_ids, both)
                 finally:
                     ttnn.end_trace_capture(model.mesh, entry["mtp"], cq_id=DECODE_CQ)
+                self._note_trace(width, "mtp")
             # Whether the commit has a state to roll back: none when every layer keeps its states in prefix slots (GDN
             # scan, PLE rows, attention P4; the step records no snapshot). Then commit() writes no masks and replays
             # nothing (the empty trace and the mask writes cost ~6 ms of host time per step, 2026-11-24 [M]).
@@ -568,11 +669,13 @@ class SlotVerifyTrace:
                     )
                 finally:
                     ttnn.end_trace_capture(model.mesh, entry["accept"], cq_id=DECODE_CQ)
+                self._note_trace(width, "accept")
             entry["commit"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
             try:
                 commit_device(model, entry["vpass"].snapshots, self.masks)
             finally:
                 ttnn.end_trace_capture(model.mesh, entry["commit"], cq_id=DECODE_CQ)
+            self._note_trace(width, "commit")
             if self.chain is not None:
                 entry["chain_inputs"] = inputs.chain_inputs
                 entry["chain"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
@@ -585,15 +688,85 @@ class SlotVerifyTrace:
                     )
                 finally:
                     ttnn.end_trace_capture(model.mesh, entry["chain"], cq_id=DECODE_CQ)
+                self._note_trace(width, "chain")
+            if self.sampled:
+                entry[SAMPLED] = self._capture_sampled(width, inputs)
         except BaseException:
             entry["inputs"] = entry["chain_inputs"] = None  # the caller frees them (_free_compiled)
             self._release_entry(entry)
+            self.trace_bytes.pop(width, None)
             raise
         return entry
+
+    def _note_trace(self, width, kind):
+        """After a capture of this width: the trace region bytes the trace took (the growth since the last capture;
+        _capture_one marks the region before its first), per chip -> trace_bytes[width][kind]."""
+        used = trace_region_usage(self.model.mesh)[0]
+        self.trace_bytes.setdefault(width, {})[kind] = used - self._region_mark
+        self._region_mark = used
+
+    def _capture_sampled(self, width, inputs):
+        """The sampled variant of a width on the greedy traces' inputs (not owned: the width's entry frees them): its
+        verify trace (_verify_sampled head), MTP trace (on its own fixed ids) and commit trace (on its own snapshots).
+        With picks_on_device the verify trace also merges the greedy picks on device (outputs: the head's five, then
+        the picks' ids; VerifySampledOutputs reads a greedy user's picks from them) and the MTP trace its drafts
+        (mtp_outputs: (idx, val, drafts' ids)), as the greedy traces do: _resolve_greedy_device, the same ids as the
+        host merge bit for bit (greedy_merge_device_emulation; ties to the lowest id).
+        """
+        model = self.model
+        users = (self.k + 1) * model.cols
+        sub = {"inputs": None, "verify": None, "commit": None, "mtp": None, "outputs": None, "vpass": None}
+        try:
+            if self.mtp:
+                sub["mtp_ids"] = model._token_ids(torch.zeros(model.rows, len(inputs) * model.cols, dtype=torch.long))
+            sub["verify"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+            try:
+                if self.mtp:
+                    *outs, vpass, sub["h"], sub["owned"] = model.verify_slots_device(
+                        inputs, keep=True, head=model._verify_sampled
+                    )
+                else:
+                    *outs, vpass = model.verify_slots_device(inputs, head=model._verify_sampled)
+                sub["outputs"], sub["vpass"] = tuple(outs), vpass
+                if self.picks_on_device:
+                    sub["outputs"] = (*outs, model._resolve_greedy_device(outs[0], outs[1], users=users))
+            finally:
+                ttnn.end_trace_capture(model.mesh, sub["verify"], cq_id=DECODE_CQ)
+            self._note_trace(width, "sampled verify")
+            if self.mtp:
+                sub["mtp"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+                try:
+                    outs_mtp = model.mtp_verify_device(sub["h"], sub["vpass"], sub["mtp_ids"], **self._sampled_drafts())
+                    sub["mtp_outputs"] = tuple(outs_mtp[:2])
+                    if len(outs_mtp) > 2:  # the head's candidates (spec_sampled_drafts): read by draft_candidates
+                        sub["mtp_candidates"] = tuple(outs_mtp[2:])
+                    if self.picks_on_device:
+                        drafts_ids = model._resolve_greedy_device(*sub["mtp_outputs"], users=users)
+                        sub["mtp_outputs"] = (*sub["mtp_outputs"], drafts_ids)
+                finally:
+                    ttnn.end_trace_capture(model.mesh, sub["mtp"], cq_id=DECODE_CQ)
+                self._note_trace(width, "sampled mtp")
+            sub["rollback"] = any(bool(snap) for snap in sub["vpass"].snapshots)
+            sub["commit"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+            try:
+                commit_device(model, sub["vpass"].snapshots, self.masks)
+            finally:
+                ttnn.end_trace_capture(model.mesh, sub["commit"], cq_id=DECODE_CQ)
+            self._note_trace(width, "sampled commit")
+        except BaseException:
+            self._release_entry(sub)
+            raise
+        return sub
+
+    def _sampled_drafts(self):
+        """The sampled MTP head's extra arguments: candidates=True (it keeps the head's candidates) with the model's
+        spec_sampled_drafts, else none (the call of the point-mass variant)."""
+        return {"candidates": True} if getattr(self.model, "spec_sampled_drafts", False) else {}
 
     def _release_entry(self, entry):
         if entry is None:
             return
+        self._release_entry(entry.pop(SAMPLED, None))
         for name in ("verify", "mtp", "accept", "commit", "chain"):
             if entry.get(name) is not None:
                 try:
@@ -603,6 +776,7 @@ class SlotVerifyTrace:
         outputs = (
             *(entry.get("outputs") or ()),
             *(entry.get("mtp_outputs") or ()),
+            *(entry.get("mtp_candidates") or ()),
             *(entry.get("chain_outputs") or ()),
         )
         for t in (*outputs, *(entry.get("owned") or ()), *(entry.get("accept_temps") or ())):
@@ -652,6 +826,7 @@ class SlotVerifyTrace:
         for entry in self.traces.values():
             self._release_entry(entry)
         self.traces = {}
+        self.trace_bytes = {}
         for step_inputs in self._compiled.values():
             _free_compiled(step_inputs)
         self._compiled = {}
@@ -753,4 +928,39 @@ def warm_up_all(verify_traces, decode_trace=None):
         widths = vt.capture()
         out[vt.k] = {"widths": widths, "seconds": time.perf_counter() - t0, "decode": decode}
         logger.info(f"verify traces (k={vt.k}) of QSA widths {widths} captured")
+    if verify_traces:
+        used, free = trace_region_usage(verify_traces[0].model.mesh)
+        logger.info(verify_trace_region_line(verify_traces, used, free))
+        for vt in verify_traces:
+            for width, kinds in sorted(vt.trace_bytes.items()):
+                logger.debug(f"verify traces (k={vt.k}) of QSA width {width}: {_kinds_mib(kinds)}")
     return out
+
+
+def _mib(n):
+    return f"{n / 2**20:.1f} MiB"
+
+
+def _kinds_mib(kinds):
+    """{trace kind: bytes} -> "verify 1.0 MiB, mtp 0.5 MiB, ..." in TRACE_KINDS order (the kinds captured)."""
+    return ", ".join(f"{kind} {_mib(kinds[kind])}" for kind in TRACE_KINDS if kind in kinds)
+
+
+def verify_trace_region_line(verify_traces, used, free):
+    """The warm-up's log line of the trace region the speculative traces take (per chip): per k the bytes of every QSA
+    width's traces, split by kind (verify, MTP, accept, commit, chain and the sampled variant's), their total, and the
+    trace region used / free after the captures (the decode traces included: their own line is slot_trace's), so the
+    serving spec's trace_region_size can be sized from a measurement."""
+    parts, total = [], 0
+    for vt in verify_traces:
+        kinds = {}
+        for per_width in vt.trace_bytes.values():
+            for kind, n in per_width.items():
+                kinds[kind] = kinds.get(kind, 0) + n
+        k_total = sum(kinds.values())
+        total += k_total
+        parts.append(f"k={vt.k}: {_mib(k_total)} over QSA widths {sorted(vt.trace_bytes)} ({_kinds_mib(kinds)})")
+    return (
+        f"verify traces take {_mib(total)} of the trace region per chip; {'; '.join(parts)}; trace region "
+        f"{_mib(used)} used, {_mib(free)} free after the captures"
+    )

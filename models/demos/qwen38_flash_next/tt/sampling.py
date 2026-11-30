@@ -183,6 +183,14 @@ def top_k_top_p(logits, top_k, top_p):
     return torch.empty_like(logits).scatter_(0, order, sorted_logits)
 
 
+def candidates_cover_rows(chip_vals, kth):
+    """candidates_cover of many rows: chip_vals [R, chips, K], kth [R] -> bool [R]."""
+    kth = torch.as_tensor(kth, dtype=torch.float32)
+    threshold = kth - kth.abs().clamp(min=COVER_MAGNITUDE_FLOOR) * COVER_REL_MARGIN
+    smallest = chip_vals.float().min(dim=-1).values
+    return (smallest < threshold[:, None]).all(dim=-1)
+
+
 def draw(logits, generator):
     """Index drawn from softmax(logits) with exponential noise (vLLM's random_sample)."""
     probs = logits.softmax(dim=-1)

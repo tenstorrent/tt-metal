@@ -153,6 +153,20 @@ class Qwen38MtpHead:
         ttnn.deallocate(out)
         return mixed
 
+    def prefill_split(self, h, tokens, ids, step, chunk_size, rope):
+        """The head's prompt pass inside a row-split prefill step (Qwen38FlashNextModel._prefill_split_step): its
+        decoder layer on the step as the main attention layers run it (split=step: every row's part of the prompt, the
+        K / V and indexer keys of all rows written to every chip's caches), so the user's chip ends with the head's KV
+        and QSA state over the prompt, as after a slot prefill's MTP pass (_mtp_prefill_pass). h: the main layers'
+        output [1, 1, C, 4H] (row r: its chunk; kept); tokens / ids: the next token of each position, host [rows, C]
+        and on device (RowSplitStep.mtp_row_ids); chunk_size / rope: as the main layers' forward (the step's (cos, sin)
+        and full-head tables). Nothing is returned: the head's logits are not needed (the first draft comes from the
+        verify steps)."""
+        x = self.fuse(h, tokens, ids)
+        out = self.layer.forward(x, mode="prefill", chunk_size=chunk_size, split=step, **rope)
+        ttnn.deallocate(x)
+        ttnn.deallocate(out)
+
     def logits(self, h, tokens, slots, ids=None, residual_out=None):
         """forward, then the model's lm_head -> device logits (vocab sharded over each row's columns): row t's are
         the drafts of token t + 2."""

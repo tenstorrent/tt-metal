@@ -55,6 +55,12 @@ def trace_region_bytes(mesh):
     return v.num_banks * v.total_bytes_per_bank
 
 
+def trace_region_usage(mesh):
+    """(bytes allocated, largest free block) of the mesh's trace region, per chip (over its DRAM banks)."""
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+    return v.num_banks * v.total_bytes_allocated_per_bank, v.num_banks * v.largest_contiguous_bytes_free_per_bank
+
+
 def check_trace_region(mesh):
     """The mesh's trace region must be the one the model sizes its traces for (TRACE_REGION_SIZE). The vLLM server opens
     the mesh with the serving spec's override_tt_config trace_region_size, set apart from QWEN38_TRACE_REGION_SIZE: a
@@ -469,8 +475,7 @@ class SlotDecodeTrace:
 
     def _trace_region(self):
         """(bytes allocated, largest free block) of the trace region, per chip (over its DRAM banks)."""
-        v = ttnn.get_memory_view(self.model.mesh, ttnn.BufferType.TRACE)
-        return v.num_banks * v.total_bytes_allocated_per_bank, v.num_banks * v.largest_contiguous_bytes_free_per_bank
+        return trace_region_usage(self.model.mesh)
 
     def _check_room(self, width):
         """Before a capture, an early estimate (the allocation itself is the real check, _capture_one): room in the
