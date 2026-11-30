@@ -71,6 +71,52 @@ def test_as_tensor_with_cache(tmp_path, device, height, width):
     assert torch.allclose(torch_input_tensor, torch_output_tensor)
 
 
+AS_TENSOR_TILES = [
+    pytest.param(ttnn.Tile((32, 32), transpose_tile=True), id="transposed_32x32"),
+    pytest.param(ttnn.Tile((16, 32)), id="16x32"),
+]
+
+
+@pytest.mark.parametrize("tile", AS_TENSOR_TILES)
+def test_as_tensor_with_tile(device, tile):
+    """as_tensor(tile=) passes the tile to from_torch: the tensor keeps the tile and its values."""
+    torch_input_tensor = torch.rand((64, 96), dtype=torch.float32)
+    tensor = ttnn.as_tensor(
+        torch_input_tensor,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        tile=tile,
+    )
+    assert tensor.tile == tile
+    assert torch.equal(ttnn.to_torch(tensor), torch_input_tensor)
+
+
+@pytest.mark.parametrize("tile", AS_TENSOR_TILES)
+def test_as_tensor_with_tile_and_cache(tmp_path, device, tile):
+    """The cache file keeps the tile: a cache hit returns the saved tile and values, not the new input's."""
+    torch_input_tensor = torch.rand((64, 96), dtype=torch.float32)
+    kwargs = dict(
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        cache_file_name=tmp_path / "cache_file",
+        tile=tile,
+    )
+
+    created = ttnn.as_tensor(torch_input_tensor, **kwargs)
+    assert created.tile == tile
+    assert torch.equal(ttnn.to_torch(created), torch_input_tensor)
+    assert len(list(tmp_path.iterdir())) == 1, "the cache miss should write one cache file"
+
+    # A cache hit ignores the input, so the values and the tile must come from the file written above.
+    loaded = ttnn.as_tensor(torch.zeros_like(torch_input_tensor), **kwargs)
+    assert loaded.tile == tile
+    assert torch.equal(ttnn.to_torch(loaded), torch_input_tensor)
+
+
 def test_as_tensor_cache_hit_applies_requested_memory_config(tmp_path, device):
     torch_input_tensor = torch.rand((64, 32), dtype=torch.float32)
     kwargs = dict(
