@@ -194,6 +194,7 @@ class MLP:
                 indexed_decode=self.indexed_decode,
                 dense_decode_tokens=DENSE_MOE_TOKENS if self.dense_decode else None,
                 decode_weight_dtype=routed_decode_weights_dtype(layer_idx),
+                layer_idx=layer_idx,
             )
 
         # Routed top-k prefill experts (experts/prefill_routed.py): only the routed (token, expert) pairs are computed,
