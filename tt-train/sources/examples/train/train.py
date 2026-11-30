@@ -468,6 +468,24 @@ def run_training(
         except Exception:
             resume_path = None
 
+    # Split each chip before anything runs on it, so every op of the run is placed. Features whose ops take no
+    # placement can't run under the split, so refuse them here, before the model is built.
+    collective_sub_device = None
+    if device_cfg.fsdp_collective_columns:
+        optimizer_type = yaml_config.get("training_config", {}).get("optimizer", {}).get("type")
+        unsupported = [
+            (not device_cfg.enable_fsdp, "it needs enable_fsdp"),
+            (device_cfg.enable_tp, "tensor parallelism doesn't place its ops yet"),
+            (model_cfg.dropout_prob > 0.0, "dropout doesn't place its ops yet; set dropout_prob to 0"),
+            (optimizer_type != "AdamW", f"only the AdamW optimizer places its ops, not {optimizer_type}"),
+        ]
+        reasons = [reason for refused, reason in unsupported if refused]
+        if reasons:
+            raise ValueError(f"device_config.fsdp_collective_columns: {'; '.join(reasons)}")
+        ctx = ttml.autograd.AutoContext.get_instance()
+        ctx.load_sub_devices(ttml.core.split_last_columns(ctx.get_device(), device_cfg.fsdp_collective_columns))
+        collective_sub_device = 1
+
     # model_cfg is now final (the checkpoint's on resume), so build the dataset from its
     # seq_len — dataset windowing must match the model and collate_fn(seq_len=...) below.
     seq_len = model_cfg.max_sequence_length
@@ -498,8 +516,8 @@ def run_training(
         print("Sharding model...", flush=True)
         replicate = device_cfg.fsdp_replicate_params
         for block in model.blocks:
-            ttml.fsdp.fully_shard(block, replicate=replicate)
-        ttml.fsdp.fully_shard(model, replicate=replicate)
+            ttml.fsdp.fully_shard(block, replicate=replicate, collective_sub_device=collective_sub_device)
+        ttml.fsdp.fully_shard(model, replicate=replicate, collective_sub_device=collective_sub_device)
         _report_fsdp_replicated(model, replicate)
 
     # Materialize after fully_shard rewrote the mappers, so weights allocate already-sharded.

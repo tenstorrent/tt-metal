@@ -43,6 +43,7 @@ Contract:
 
 from __future__ import annotations
 
+import contextlib
 import re
 import warnings
 from enum import Enum
@@ -138,9 +139,11 @@ class FSDPState:
         mesh_axis: str,
         reshard_after_forward: bool,
         reduce_dtype: Optional[ttnn.DataType],
+        collective_sub_device: Optional[int] = None,
     ) -> None:
         self.module = module
         self.mesh_axis_name = mesh_axis
+        self.collective_sub_device = collective_sub_device
 
         mesh = ttml.mesh()
         self.axis_index = mesh.axis_index(mesh_axis)
@@ -265,13 +268,18 @@ class FSDPState:
             grad_dtype = gathered_grad.dtype
             to_reduce = gathered_grad
             if reduce_dtype == ttnn.DataType.FLOAT32 and grad_dtype != ttnn.DataType.FLOAT32:
-                to_reduce = ttnn.typecast(gathered_grad, ttnn.DataType.FLOAT32)
+                to_reduce = ttnn.typecast(
+                    gathered_grad, ttnn.DataType.FLOAT32, sub_core_grids=ttml.core.sub_core_grids()
+                )
                 ttnn.deallocate(gathered_grad)
-            summed = ttml.core.distributed.reduce_scatter(to_reduce, shard_dim, self.axis_index)
+            with self._collectives():
+                summed = ttml.core.distributed.reduce_scatter(to_reduce, shard_dim, self.axis_index)
             ttnn.deallocate(to_reduce)
             # Mean-reduction: divide by axis_size for the per-shard average, as a
             # DDP all-reduce would. The mean keeps the sum's dtype.
-            reduced = ttnn.multiply(summed, 1.0 / float(self.axis_size), dtype=summed.dtype)
+            reduced = ttnn.multiply(
+                summed, 1.0 / float(self.axis_size), dtype=summed.dtype, sub_core_grids=ttml.core.sub_core_grids()
+            )
             ttnn.deallocate(summed)
             param_tensor.set_grad(reduced)
 
@@ -279,19 +287,40 @@ class FSDPState:
 
     # -- low-level helpers ---------------------------------------------------
 
+    def _collectives(self):
+        """The scope this module's collectives run in: its collective sub-device's, if it has one."""
+        if self.collective_sub_device is None:
+            return contextlib.nullcontext()
+        return ttml.core.sub_device(self.collective_sub_device)
+
     def _gather_all_params(self) -> None:
         """All-gather each managed param's value and swap it into the TensorPtr.
 
         Does NOT touch ``m_grad`` — grad reshaping lives in
         ``_gather_accumulated_grads`` and ``backward_post``.
         """
+        if self.collective_sub_device is None:
+            for parameter, shard_dim in self.managed:
+                param_tensor = parameter.tensor
+                # Cache the shard as stored (NATIVE), so restoring it keeps the parameter's dtype. Gather the bf16
+                # view: forward and backward read it anyway, and it is half the bytes of an fp32 shard.
+                self._cached_shards[id(param_tensor)] = param_tensor.get_value(ttml.autograd.PreferredPrecision.NATIVE)
+                gathered = ttml.core.distributed.all_gather(param_tensor.get_value(), shard_dim, self.axis_index)
+                param_tensor.set_value(gathered)
+            return
+        # On a collective sub-device, make every bf16 view first (casting an fp32 shard is compute), then gather them
+        # in one scope: the device changes sub-device twice per module rather than twice per parameter.
+        to_gather = []
         for parameter, shard_dim in self.managed:
             param_tensor = parameter.tensor
-            # Cache the shard as stored (NATIVE), so restoring it keeps the parameter's dtype. Gather the bf16 view:
-            # forward and backward read it anyway, and it is half the bytes of an fp32 shard.
             self._cached_shards[id(param_tensor)] = param_tensor.get_value(ttml.autograd.PreferredPrecision.NATIVE)
-            gathered = ttml.core.distributed.all_gather(param_tensor.get_value(), shard_dim, self.axis_index)
-            param_tensor.set_value(gathered)
+            to_gather.append((param_tensor, param_tensor.get_value(), shard_dim))
+        with self._collectives():
+            gathered = [
+                ttml.core.distributed.all_gather(value, shard_dim, self.axis_index) for _, value, shard_dim in to_gather
+            ]
+        for (param_tensor, _, _), value in zip(to_gather, gathered):
+            param_tensor.set_value(value)
 
     def _gather_accumulated_grads(self) -> None:
         """All-gather any managed param ``m_grad`` that survived from a prior
@@ -301,16 +330,34 @@ class FSDPState:
         gathered grad against the (now gathered) ``m_value``.
 
         """
-        for parameter, shard_dim in self.managed:
-            param_tensor = parameter.tensor
-            if not param_tensor.is_grad_initialized():
-                continue
+        if self.collective_sub_device is None:
+            for parameter, shard_dim in self.managed:
+                param_tensor = parameter.tensor
+                if not param_tensor.is_grad_initialized():
+                    continue
+                shard_grad = param_tensor.get_grad()
+                gathered_grad = ttml.core.distributed.all_gather(
+                    shard_grad,
+                    shard_dim,
+                    self.axis_index,
+                )
+                param_tensor.set_grad(gathered_grad)
+                ttnn.deallocate(shard_grad)
+            return
+        to_gather = [
+            (parameter.tensor, shard_dim)
+            for parameter, shard_dim in self.managed
+            if parameter.tensor.is_grad_initialized()
+        ]
+        if not to_gather:
+            return
+        with self._collectives():
+            gathered = [
+                ttml.core.distributed.all_gather(param_tensor.get_grad(), shard_dim, self.axis_index)
+                for param_tensor, shard_dim in to_gather
+            ]
+        for (param_tensor, _), gathered_grad in zip(to_gather, gathered):
             shard_grad = param_tensor.get_grad()
-            gathered_grad = ttml.core.distributed.all_gather(
-                shard_grad,
-                shard_dim,
-                self.axis_index,
-            )
             param_tensor.set_grad(gathered_grad)
             ttnn.deallocate(shard_grad)
 
@@ -724,6 +771,7 @@ def fully_shard(
     replicate: Sequence[str] = (),
     *,
     reduce_dtype: Optional[ttnn.DataType] = None,
+    collective_sub_device: Optional[int] = None,
 ) -> AbstractModuleBase:
     """Wrap ``module`` with torch-style FSDP in place.
 
@@ -761,6 +809,9 @@ def fully_shard(
             (``AutoContext.get_gradient_reduce_dtype``), read when the backward hook runs, as ``ttml.sync_gradients``
             does; with no default stored either, it sums in each gradient's own dtype. A value passed here applies to
             the parameters this call shards and wins over the stored one.
+        collective_sub_device: Run this module's all-gathers and reduce-scatters on this sub-device of the loaded
+            split (see ``ttml.core.sub_device``), while its compute stays on sub-device 0. Every shard must then be whole
+            tiles: the collectives' fallback for other shards runs compute ops that can't be placed.
     Returns:
         ``module`` (modified in place).
     """
@@ -783,11 +834,6 @@ def fully_shard(
         )
         return module
 
-    state = FSDPState(
-        module, mesh_axis=mesh_axis, reshard_after_forward=reshard_after_forward, reduce_dtype=reduce_dtype
-    )
-    module._fsdp_state = state
-
     mesh_shape = mesh.shape
 
     # Walk Python ``Parameter`` wrappers (one collector for both eager and
@@ -795,7 +841,10 @@ def fully_shard(
     # the shard dim from shape + existing placements, then dispatch to either
     # ``_shard_lazy_param`` (rewrites the mapper so materialize allocates
     # already-sharded — required for ~70B models) or ``_shard_eager_param``
-    # (host-roundtrips the materialized tensor).
+    # (host-roundtrips the materialized tensor). Every decision is made before
+    # anything changes, so a refusal leaves the module as it was.
+    to_replicate: List[Tuple[str, Parameter, List[str]]] = []
+    to_shard: List[Tuple[Parameter, int]] = []
     for names, parameter in _collect_root_param_wrappers(module):
         rel_name = names[0]
         # Already claimed by another wrapper (e.g. tied weight sharded or
@@ -810,9 +859,7 @@ def fully_shard(
                     f"replicate: parameter {rel_name!r} (matched by {matched}) is already sharded on mesh "
                     f"axis {mesh_axis!r}, so it cannot be kept replicated on it."
                 )
-            state.replicated[rel_name] = matched
-            # Claims the parameter so outer wrappers don't shard it through another alias.
-            parameter._fsdp_replicated = True
+            to_replicate.append((rel_name, parameter, matched))
             continue
 
         shape = _param_shape(parameter)
@@ -846,8 +893,28 @@ def fully_shard(
             )
             continue
         if not _is_tile_aligned_shard(shape, chosen, axis_size):
+            if collective_sub_device is not None:
+                raise RuntimeError(
+                    f"FSDP: parameter {rel_name!r} (shape {shape}) splits into shards that aren't whole tiles on dim "
+                    f"{chosen}, so its collectives can't run on sub-device {collective_sub_device}. Keep it "
+                    f"replicated with replicate=, or shard it on another dim."
+                )
             _warn_misaligned_shard(rel_name, shape, chosen, axis_size)
+        to_shard.append((parameter, chosen))
 
+    state = FSDPState(
+        module,
+        mesh_axis=mesh_axis,
+        reshard_after_forward=reshard_after_forward,
+        reduce_dtype=reduce_dtype,
+        collective_sub_device=collective_sub_device,
+    )
+    module._fsdp_state = state
+    for rel_name, parameter, matched in to_replicate:
+        state.replicated[rel_name] = matched
+        # Claims the parameter so outer wrappers don't shard it through another alias.
+        parameter._fsdp_replicated = True
+    for parameter, chosen in to_shard:
         if isinstance(parameter.peek_tensor(), TensorMetadata):
             _shard_lazy_param(parameter, chosen, axis_index, mesh_shape)
         else:

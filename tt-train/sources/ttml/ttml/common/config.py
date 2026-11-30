@@ -50,6 +50,14 @@ class DeviceConfig:
         replicate = [] if replicate is None else replicate
         _compile_replicate_patterns(replicate, what="device_config.fsdp_replicate_params")
         self.fsdp_replicate_params = list(replicate)
+        # The last this many Tensix columns of each chip become a sub-device for FSDP's all-gathers and
+        # reduce-scatters, the rest one for compute. 0 (default) runs them on the compute cores.
+        columns = device_config.get("fsdp_collective_columns", 0)
+        if isinstance(columns, bool) or not isinstance(columns, int) or columns < 0:
+            raise ValueError(
+                f"device_config.fsdp_collective_columns must be a whole number of columns, not {columns!r}"
+            )
+        self.fsdp_collective_columns = columns
 
     def total_devices(self) -> int:
         """Get total number of devices in mesh.
