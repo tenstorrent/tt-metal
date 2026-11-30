@@ -8,15 +8,30 @@ import torch
 from loguru import logger
 
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    convertible_input,
+    full_range_input,
+)
 
 
 def golden_indexed_fill(input_a, input_b, batch_id, dim):
     # Reference for ttnn.indexed_fill: replace slice `batch_id[k]` of input_a along `dim`
     # with slice k of input_b. Applied sequentially so that on duplicate indices the
     # last-listed value wins, matching the kernel's full-scan (no early break) semantics.
+    # An index outside [0, input_a.shape[dim]) names no slice and is skipped, as in the kernel.
+    if input_a.dtype in (torch.uint32, torch.uint16):  # index_copy_ has no unsigned kernels for these
+        return golden_indexed_fill(input_a.to(torch.int64), input_b.to(torch.int64), batch_id, dim).to(input_a.dtype)
     out = input_a.clone()
     for k, v in enumerate(batch_id.flatten().tolist()):
-        out.index_copy_(dim, torch.tensor([v]), input_b.index_select(dim, torch.tensor([k])))
+        if 0 <= v < input_a.shape[dim]:
+            out.index_copy_(dim, torch.tensor([v]), input_b.index_select(dim, torch.tensor([k])))
     return out
 
 
@@ -900,3 +915,248 @@ def test_indexed_fill_rm_dram_width_sharded_subaligned_rows(device):
     want = x.clone()
     want[..., 3:4] = b_host
     assert_equal(want, ttnn.to_torch(output))
+
+
+def _batch_id(device, ids, dtype=ttnn.uint32, memory_config=ttnn.L1_MEMORY_CONFIG):
+    torch_dtype = torch.int32 if dtype == ttnn.int32 else torch.int64
+    return ttnn.from_torch(
+        torch.tensor(ids, dtype=torch_dtype).reshape(1, 1, 1, -1),
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+
+
+@pytest.mark.parametrize("dim", [0, 1, 2, 3, -1])
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.indexed_fill))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.indexed_fill))
+def test_indexed_fill_docstring_supported_inputs(dtype, layout, buffer_type, dim, device):
+    """Fills every dtype, layout and interleaved buffer type the ttnn.indexed_fill docstring lists, along each dim.
+    Dims 2 and 3 of a TILE input and dim 3 of a ROW_MAJOR input take the permute path. The logical shape is not a
+    multiple of 32, so a TILE input is padded. The output is a new buffer with input_a's shape, padded shape, dtype,
+    layout and memory config, and holds input_a with the indexed slices of input_b, exactly."""
+    check_readable(dtype, layout, buffer_type)
+    memory_config = interleaved_memory_config(buffer_type)
+    shape_a = [4, 3, 40, 72]
+    shape_b = list(shape_a)
+    shape_b[dim] = 2
+    last_dim = dim in (3, -1)
+    if dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b) and last_dim:
+        # On the last dim the permute regroups values into new blocks, so only values that share one exponent and
+        # fit the block's fraction bits survive it, as the docstring states.
+        make_input = lambda shape, seed: convertible_input(shape, dtype, dtype, seed=seed)
+    else:
+        # On the last dim the permute turns BFLOAT16 NaN into infinity, as the docstring states.
+        nan = not (dtype == ttnn.bfloat16 and last_dim)
+        make_input = lambda shape, seed: full_range_input(shape, dtype, seed=seed, nan=nan)
+    input_a = ttnn.from_torch(
+        make_input(shape_a, 1), dtype=dtype, layout=layout, device=device, memory_config=memory_config
+    )
+    input_b = ttnn.from_torch(
+        make_input(shape_b, 2), dtype=dtype, layout=layout, device=device, memory_config=memory_config
+    )
+    ids = [2, 0]
+
+    output = ttnn.indexed_fill(_batch_id(device, ids), input_a, input_b, dim=dim)
+
+    assert list(output.shape) == shape_a
+    assert output.padded_shape == input_a.padded_shape
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == memory_config
+    assert output.buffer_address() != input_a.buffer_address()
+    expected = golden_indexed_fill(ttnn.to_torch(input_a), ttnn.to_torch(input_b), torch.tensor(ids), dim)
+    # On the last dim the permute turns BFLOAT16 -0.0 into 0.0, as the docstring states.
+    assert_exact(expected, ttnn.to_torch(output), signed_zeros=not (dtype == ttnn.bfloat16 and last_dim))
+
+
+@pytest.mark.parametrize(
+    "ids, ids_dtype",
+    [
+        ([1, 7], ttnn.uint32),
+        ([1, -1], ttnn.int32),
+        ([1, 1, 1], ttnn.uint32),
+        ([3, 0], ttnn.int32),
+    ],
+    ids=["out_of_range_skipped", "negative_skipped", "duplicate_last_wins", "int32"],
+)
+def test_indexed_fill_docstring_indices(ids, ids_dtype, device):
+    """An index outside [0, shape[dim]) is skipped, and on a duplicate index the slice listed last wins, as the
+    ttnn.indexed_fill docstring states."""
+    torch_a = full_range_input((4, 1, 32, 32), ttnn.bfloat16, seed=1)
+    torch_b = full_range_input((len(ids), 1, 32, 32), ttnn.bfloat16, seed=2)
+    input_a = ttnn.from_torch(torch_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    input_b = ttnn.from_torch(torch_b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output = ttnn.indexed_fill(_batch_id(device, ids, ids_dtype), input_a, input_b)
+
+    assert_exact(golden_indexed_fill(torch_a, torch_b, torch.tensor(ids), 0), ttnn.to_torch(output))
+
+
+def test_indexed_fill_docstring_batch_id_placement(device):
+    """batch_id can be 1-D, and can sit in DRAM, as the ttnn.indexed_fill docstring states. The output memory
+    config defaults to input_a's, whatever the buffer types of input_b and batch_id."""
+    torch_a = full_range_input((4, 1, 32, 32), ttnn.bfloat16, seed=1)
+    torch_b = full_range_input((2, 1, 32, 32), ttnn.bfloat16, seed=2)
+    input_a = ttnn.from_torch(
+        torch_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    input_b = ttnn.from_torch(
+        torch_b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    expected = golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 0]), 0)
+
+    batch_id_1d = ttnn.from_torch(
+        torch.tensor([3, 0], dtype=torch.int32), dtype=ttnn.uint32, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    output = ttnn.indexed_fill(batch_id_1d, input_a, input_b)
+    assert output.memory_config() == ttnn.L1_MEMORY_CONFIG
+    assert_exact(expected, ttnn.to_torch(output))
+
+    output = ttnn.indexed_fill(_batch_id(device, [3, 0], memory_config=ttnn.DRAM_MEMORY_CONFIG), input_a, input_b)
+    assert_exact(expected, ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "strategy, core_grid",
+    [
+        (ttnn.ShardStrategy.HEIGHT, (1, 4)),
+        (ttnn.ShardStrategy.WIDTH, (1, 4)),
+        (ttnn.ShardStrategy.BLOCK, (1, 4)),
+    ],
+    ids=["HEIGHT", "WIDTH", "BLOCK"],
+)
+def test_indexed_fill_docstring_dram_sharded(strategy, core_grid, device):
+    """A DRAM-sharded TILE input_a and output, which the Memory Support section of the ttnn.indexed_fill docstring
+    lists. A DRAM shard grid is one row of DRAM cores."""
+    B, H, W = 4, 64, 128
+    grid_y, grid_x = core_grid
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    shard_shape, memory_layout = {
+        ttnn.ShardStrategy.HEIGHT: ((B * H // 4, W), ttnn.TensorMemoryLayout.HEIGHT_SHARDED),
+        ttnn.ShardStrategy.WIDTH: ((B * H, W // 4), ttnn.TensorMemoryLayout.WIDTH_SHARDED),
+        ttnn.ShardStrategy.BLOCK: ((B * H, W // 4), ttnn.TensorMemoryLayout.BLOCK_SHARDED),
+    }[strategy]
+    memory_config = ttnn.MemoryConfig(
+        memory_layout, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+    torch_a = full_range_input((B, 1, H, W), ttnn.bfloat16, seed=1)
+    torch_b = full_range_input((2, 1, H, W), ttnn.bfloat16, seed=2)
+    input_a = ttnn.from_torch(
+        torch_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+    input_b = ttnn.from_torch(torch_b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b)
+
+    assert output.memory_config() == memory_config
+    assert_exact(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), 0), ttnn.to_torch(output))
+
+
+def test_indexed_fill_docstring_nd_sharded_dram(device):
+    """An ND-sharded DRAM input_a and output, which the Memory Support section of the ttnn.indexed_fill docstring
+    lists."""
+    B, H, W = 4, 64, 64
+    dram_grid = device.dram_grid_size()
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(dram_grid.x - 1, 0))})
+    memory_config = ttnn.MemoryConfig(ttnn.BufferType.DRAM, ttnn.NdShardSpec(ttnn.Shape([1, 1, 32, 32]), grid))
+    torch_a = full_range_input((B, 1, H, W), ttnn.bfloat16, seed=1)
+    torch_b = full_range_input((2, 1, H, W), ttnn.bfloat16, seed=2)
+    input_a = ttnn.from_torch(
+        torch_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+    input_b = ttnn.from_torch(torch_b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b)
+
+    assert output.memory_config().memory_layout == ttnn.TensorMemoryLayout.ND_SHARDED
+    assert output.memory_config().buffer_type == ttnn.BufferType.DRAM
+    assert_exact(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), 0), ttnn.to_torch(output))
+
+
+def _rank_input(device, shape, layout=ttnn.TILE_LAYOUT):
+    return ttnn.from_torch(torch.ones(shape), dtype=ttnn.bfloat16, layout=layout, device=device)
+
+
+@pytest.mark.parametrize(
+    "shape_a, shape_b, layout_b, dim, message",
+    [
+        ((4, 32, 32), (2, 32, 32), ttnn.TILE_LAYOUT, 0, "only rank-4 tensors are supported"),
+        ((4, 32, 32), (4, 32, 2), ttnn.TILE_LAYOUT, 2, "only rank-4 tensors are supported"),
+        ((4, 1, 1, 32, 32), (2, 1, 1, 32, 32), ttnn.TILE_LAYOUT, 0, "only rank-4 tensors are supported"),
+        ((4, 1, 32, 32), (2, 32, 32), ttnn.TILE_LAYOUT, 0, "must have the same rank"),
+        ((4, 1, 32, 32), (2, 1, 32, 64), ttnn.TILE_LAYOUT, 0, "same size along every dimension except dim"),
+        ((4, 1, 32, 32), (3, 1, 32, 32), ttnn.TILE_LAYOUT, 0, "must equal the number of indices"),
+        ((4, 1, 32, 32), (2, 1, 32, 32), ttnn.ROW_MAJOR_LAYOUT, 0, "Inputs must be same layout"),
+    ],
+    ids=[
+        "rank3",
+        "rank3_permute_path",
+        "rank5",
+        "rank_mismatch",
+        "shape_mismatch",
+        "count_mismatch",
+        "layout_mismatch",
+    ],
+)
+def test_indexed_fill_docstring_rejects_inputs(shape_a, shape_b, layout_b, dim, message, device, expect_error):
+    """Inputs the Args of the ttnn.indexed_fill docstring exclude: a rank other than 4, input_b with another rank,
+    shape or layout than input_a, and a size along dim other than the number of indices."""
+    input_a = _rank_input(device, shape_a)
+    input_b = _rank_input(device, shape_b, layout_b)
+    with expect_error(RuntimeError, message):
+        ttnn.indexed_fill(_batch_id(device, [0, 1]), input_a, input_b, dim=dim)
+
+
+@pytest.mark.parametrize(
+    "ids_dtype, ids_layout, message",
+    [
+        (ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, "batch_id must be UINT32 or INT32"),
+        (ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, "batch_id must be UINT32 or INT32"),
+        # A TILE batch_id pads its last dim to 32, so its index count no longer matches input_b.
+        (ttnn.uint32, ttnn.TILE_LAYOUT, "must equal the number of indices"),
+    ],
+    ids=["bfloat16", "uint16", "tile"],
+)
+def test_indexed_fill_docstring_rejects_batch_id(ids_dtype, ids_layout, message, device, expect_error):
+    """A batch_id that is not a ROW_MAJOR UINT32 or INT32 tensor, as the ttnn.indexed_fill docstring requires."""
+    batch_id = ttnn.from_torch(
+        torch.tensor([[[[0, 1]]]], dtype=torch.int32), dtype=ids_dtype, layout=ids_layout, device=device
+    )
+    input_a = _rank_input(device, (4, 1, 32, 32))
+    input_b = _rank_input(device, (2, 1, 32, 32))
+    with expect_error(RuntimeError, message):
+        ttnn.indexed_fill(batch_id, input_a, input_b)
+
+
+@pytest.mark.parametrize(
+    "dim, output_sharded, message",
+    [
+        (1, True, "only supported for dim=0"),
+        (2, True, "only supported for dim=0"),
+        (0, False, "only supported via the shard-local path"),
+    ],
+    ids=["dim1", "dim2", "interleaved_output"],
+)
+def test_indexed_fill_docstring_rejects_row_major_width_sharded(dim, output_sharded, message, device, expect_error):
+    """A ROW_MAJOR WIDTH_SHARDED input_a is supported only for dim 0 with an output sharded the same way, as the
+    Memory Support section of the ttnn.indexed_fill docstring states."""
+    B, H, W = 4, 64, 128
+    sharded = ttnn.create_sharded_memory_config(
+        shape=(B, 1, H, W), core_grid=ttnn.CoreGrid(y=1, x=4), strategy=ttnn.ShardStrategy.WIDTH
+    )
+    shape_b = [B, 1, H, W]
+    shape_b[dim] = 2
+    input_a = ttnn.from_torch(
+        torch.ones(B, 1, H, W), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded
+    )
+    input_b = _rank_input(device, shape_b, ttnn.ROW_MAJOR_LAYOUT)
+    with expect_error(RuntimeError, message):
+        ttnn.indexed_fill(
+            _batch_id(device, [0, 1]),
+            input_a,
+            input_b,
+            dim=dim,
+            memory_config=sharded if output_sharded else ttnn.L1_MEMORY_CONFIG,
+        )
