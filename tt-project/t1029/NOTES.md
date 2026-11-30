@@ -252,3 +252,29 @@ about 04:25, forward 4 about 05:45, decode and clips (D) about 06:35 PST. No sec
 cores 16-31 and 48-63 are 16 physical cores with their sibling threads, and the reference already runs 16 threads.
 The `"1029": 1` rank line is removed (harness repo 45813afa): this task submits no more device jobs. The final
 wake's steps are the "Final wake" paragraph above, minus the rank line.
+
+## State at 03:55 PST 11-30 (run 3782, wake on the 03:32 PST update)
+
+- Driver `go1029r` (detached by run 3758, pid 842522) is alive; free-running forward 3 was at block 10 of 50
+  at 03:32 PST. `tf4/refchain.pid` and `tf4/paused.pid` are old files from before the 23:48 PST reboot.
+- The box is busier (load 41-48; the reference gets about 9.5 CPUs at nice 19): a block takes about 124-130 s.
+  New likely / conservative times (PST): forward 3 line 04:55 / 05:05; forward 4 line 06:42 / 07:05; step D
+  (reference clip beside the device clip, `deliver4/crops.ready`) 07:45 / 08:15; step E tf2 09:30 / 10:10,
+  tf3 11:20 / 12:10 (`tf23.ready`); PARITY.txt 11:30 / 12:30.
+- Forward 2 free-running reads "drifts" (not "departs"): not called until tf2 (step E) has run.
+- Carry-over check `tf4/carry_f2.json` (inline python on dev4a.pt, ref4/start.pt, fwd1.pt, fwd2.pt): the inputs
+  of forward 2 differ by 0.38% of the state. Forward 2's x0 difference against forward 1's: video correlation
+  0.162, gain 0.33, explained energy 2.6%, residual rel 0.269; audio 0.274, 0.415, 7.4%. So plain carry-over
+  is not shown; either the model reacts strongly to the small input difference, or the device's forward 2
+  has an own error about twice that of forwards 1 and 4. Only tf2 decides.
+- Decision: driver untouched (clip first, then tf2 and tf3). No second reference process on blx04 (shared
+  cores, no gain). Optional speed-up for the coordinator: tf2 and tf3 on exabox CPUs (results placed as
+  `$D/tf2/tf2.pt` and `$D/tf3/tf3.pt` before step E make the driver skip them).
+- Budget: about 5.5 USD of 50 left after this run. Two wakes fit: the clip look, then the final write-up.
+
+Next wake (at `deliver4/crops.ready`): read `tf4/fwd3.line`, `tf4/fwd4.line`, `deliver4.json`,
+`deliver4/shimmer.jsonl` (reference-4s.mp4 against device-sameenc.mp4, 15% limit), look at
+`deliver4/face-strip.png`; send `ttp note "result: ..."` on whether the torch reference smears the face too;
+then wait on `tf23.ready`. Final wake: judge `tf2/tf2.json` and `tf3/tf3.json`, write TEXT.json,
+`final1029.py assemble`, copy to /home/smarton/fasth3/private/dense-parity-v1t/, PARITY.txt last, the result
+note, the note to sulphur, `ttp obligation receipt o278`, hand off done.
