@@ -1062,8 +1062,6 @@ class RefinerModelOptimisations1024x1024BH(RefinerModelOptimisationsBase, ModelO
     def _get_groupnorm_config(self, module_path):
         if "up_blocks.3" in module_path and "resnets.0" in module_path and "norm1" in module_path:
             return self.groupnorm_configs["DRAM_GROUPNORM_4X8"]
-        if "up_blocks.3" in module_path and "resnets.0" not in module_path and "norm1" in module_path:
-            return self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE_NEGATIVE"]
         if "resnets" in module_path:
             return self.groupnorm_configs["SHARDED_GROUPNORM_INPLACE"]
         if "attentions" in module_path:
