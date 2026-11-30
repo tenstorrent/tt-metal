@@ -70,6 +70,7 @@ class PSender:
             self.data.append(s)
         self.s0.settimeout(None)
         self.lock0 = threading.Lock()
+        self.dlocks = [threading.Lock() for _ in self.data]
         self.th = threading.Thread(target=self._rx, daemon=True)
         self.th.start()
 
@@ -106,7 +107,8 @@ class PSender:
                 self.nbytes += n
                 i = self.rr % self.ns
                 self.rr += 1
-            self.data[i].sendall(frame)
+            with self.dlocks[i]:  # (pfrate 11-30: several export lanes may send at once; one frame per socket at a time)
+                self.data[i].sendall(frame)
         else:
             with self.lock0:
                 self.s0.sendall(frame)

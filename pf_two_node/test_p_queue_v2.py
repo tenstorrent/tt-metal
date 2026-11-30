@@ -506,44 +506,52 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
 
             prof0 = [dict(tr.prof)]
 
-            def worker(jobs=jobs, sender=sender, tl=tl, wfail=wfail):
-                while True:
-                    it = jobs.get()
-                    if it is None:
-                        return
-                    if wfail:
-                        continue  # session is dead: drain the queue (events of the device are still finalised so the slices can be freed)
-                    try:
+            LANES = max(1, int(os.environ.get("P_EXPORT_LANES", "1")))  # pfrate 11-30: >1 = per-request host export lanes (a full-state export never delays another request's records)
+
+            def handle_dev(it):
+                """device side of a job (event waits, ttnn finalize of the host copies; one thread, in order) -> the host items it produces"""
+                if it[0] == "chunk":
+                    _, ex_, hs_, ev, rid_, record_end = it
+                    _tw0 = time.perf_counter()
+                    ttnn.event_synchronize(ev[0])
+                    ex_.wait_s = getattr(ex_, "wait_s", 0.0) + time.perf_counter() - _tw0
+                    tl[rid_].setdefault("chunk_done", []).append(time.perf_counter())
+                    if record_end:
+                        tl[rid_]["t_pf_end"] = time.perf_counter()
+                    if ev[1] is not ev[0]:
+                        ttnn.event_synchronize(ev[1])  # P_EXPORT_CQ: the D2H copies on the other queue are done
+                    out_ = []
+                    for layer, ps, pe, h in hs_:
+                        _tf0 = time.perf_counter()
+                        _pre = tr.finalize(h, chunk, free=False)
+                        out_.append(("ackf", ex_, layer, ps, pe, _pre, time.perf_counter() - _tf0))
+                    done_q.put(hs_)
+                    return out_
+                if it[0] == "ackh":
+                    _, ex_, layer, ps, pe, h = it
+                    _tf0 = time.perf_counter()
+                    _pre = tr.finalize(h, chunk, free=False)
+                    return [("ackf", ex_, layer, ps, pe, _pre, time.perf_counter() - _tf0)]
+                return [it]
+
+            def handle_host(it, sender=sender, tl=tl):
+                if True:
+                    if True:
                         if it[0] == "ack":
                             _, ex_, layer, ps, pe, pre = it
                             ex_.on_layer_ack(layer, ps, pe, pre)
-                        elif it[0] == "ackh":
-                            _, ex_, layer, ps, pe, h = it
-                            ex_.on_layer_ack(layer, ps, pe, tr.finalize(h, chunk, free=False))
-                        elif it[0] == "chunk":
-                            _, ex_, hs_, ev, rid_, record_end = it
-                            _tw0 = time.perf_counter()
-                            ttnn.event_synchronize(ev[0])
-                            ex_.wait_s = getattr(ex_, "wait_s", 0.0) + time.perf_counter() - _tw0
-                            tl[rid_].setdefault("chunk_done", []).append(time.perf_counter())
-                            if record_end:
-                                tl[rid_]["t_pf_end"] = time.perf_counter()
-                            if ev[1] is not ev[0]:
-                                ttnn.event_synchronize(ev[1])  # P_EXPORT_CQ: the D2H copies on the other queue are done
-                            for layer, ps, pe, h in hs_:
-                                _tf0 = time.perf_counter()
-                                _pre = tr.finalize(h, chunk, free=False)
-                                _tf1 = time.perf_counter()
-                                ex_.on_layer_ack(layer, ps, pe, _pre)
-                                ex_.fin_s = getattr(ex_, "fin_s", 0.0) + _tf1 - _tf0
-                                ex_.ack_s = getattr(ex_, "ack_s", 0.0) + time.perf_counter() - _tf1
-                            done_q.put(hs_)
+                        elif it[0] == "ackf":
+                            _, ex_, layer, ps, pe, pre, fin_dt = it
+                            _tf1 = time.perf_counter()
+                            ex_.on_layer_ack(layer, ps, pe, pre)
+                            ex_.fin_s = getattr(ex_, "fin_s", 0.0) + fin_dt
+                            ex_.ack_s = getattr(ex_, "ack_s", 0.0) + time.perf_counter() - _tf1
                         elif it[0] == "zcwin":
                             it[1].window(it[2])
                         elif it[0] == "zcs3":
                             it[1].s3(it[2])
                         elif it[0] == "ctl":
-                            prof0[0] = dict(tr.prof)  # finalize profile at the start of the request (worker thread: requests are serial)
+                            prof0[0] = dict(tr.prof)  # finalize profile at the start of the request
                             sender.send(it[1])
                         elif it[0] == "end":
                             _, ex_, rid = it
@@ -576,6 +584,43 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             print("PQ ENDSTATS " + json.dumps({k: body_.get(k) for k in ("request_id", "cap", "resumed_from", "ship_from", "n_chunks", "queue_wait_s", "compute_s", "dispatch_s", "prep_s", "export_s", "chunk_disp_ms", "chunk_done_ms", "export_stats", "total_bytes")}), flush=True)
                             sender.send(F.pack_json(F.T_REQ_END, body_, rid))
                             tl[rid]["t_end_sent"] = time.perf_counter()
+
+            def rid_of(it):
+                if it[0] == "ctl":
+                    return F.HDR.unpack_from(it[1], 0)[4]
+                return getattr(it[1], "rid", None)
+
+            def worker(jobs=jobs, wfail=wfail):
+                router = None
+                if LANES > 1:
+                    from pf_two_node.export_lanes import LaneRouter
+
+                    def _lane_err(e_):
+                        wfail.append(repr(e_))
+                        print(f"PQ SERVE export lane error (session will be re-established): {e_!r}", flush=True)
+
+                    router = LaneRouter(LANES, handle_host, rid_of, on_error=_lane_err)
+                while True:
+                    it = jobs.get()
+                    if it is None:
+                        if router is not None:
+                            router.close()
+                        return
+                    if wfail:
+                        if it[0] == "chunk":  # (session dead: the device events are still waited for so the slices can be freed)
+                            try:
+                                ttnn.event_synchronize(it[3][0])
+                                ttnn.event_synchronize(it[3][1])
+                            except Exception:
+                                pass
+                            done_q.put(it[2])
+                        continue
+                    try:
+                        for x in handle_dev(it):
+                            if router is None:
+                                handle_host(x)
+                            else:
+                                router.put(x, last=x[0] == "end")
                     except Exception as e_:  # connection broke or D closed: remember, finish draining
                         wfail.append(repr(e_))
                         print(f"PQ SERVE worker error (session will be re-established): {e_!r}", flush=True)
