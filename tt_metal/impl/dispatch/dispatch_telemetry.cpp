@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <memory>
+#include <tt-umd/types/noc_id.hpp>
 #include <vector>
 #include <optional>
 #include <limits>
@@ -68,7 +69,7 @@ std::optional<SMCRuntimeTelemetryBuffer> discover_smc_dispatch_telemetry_control
         return std::nullopt;
     }
 
-    return SMCRuntimeTelemetryBuffer{.arc_core = tt_device.get_arc_core(), .addr = addr.value(), .size = size.value()};
+    return SMCRuntimeTelemetryBuffer{.arc_core = tt_device.get_device_firmware()->get_firmware_noc_coord(umd::get_selected_noc_id()), .addr = addr.value(), .size = size.value()};
 }
 
 template <typename T>
