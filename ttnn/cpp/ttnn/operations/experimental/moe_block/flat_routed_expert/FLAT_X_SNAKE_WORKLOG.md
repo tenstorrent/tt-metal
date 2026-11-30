@@ -380,3 +380,43 @@ suite has the zipf and hot cases). The DEFAULTS in the code are unchanged (8 / 2
 (routed_experts_combine composes the flat expert), which cannot be run on one chip - opt in with
 `layout=dict(pin_min_ratio=4, pin_cold_sub_blocks=1)` on a Galaxy first. The ratio is a trigger on THIS zipf family; real
 per-expert counts would tell if 4 is right (the old 8 may have been tuned on a more skewed routing).
+
+## 2026-11-30 - pinning over many distributions; an adaptive cold threshold (`pin_cold_sub_blocks = 0`)
+
+`pin_sweep2.py` (copy under the tests dir): 7 stages x (uniform + 17 distribution points x 3 seeds = 52 routings) = 364
+cases, each at 8 configs 'ratio:chunk:cold'; same token total as uniform; weights uninitialized, x zeros (timing only);
+distribution families: zipf (0.8 / 1.2 / 1.5), lognormal (sigma 0.5 / 1.0 / 1.5), dirichlet (alpha 0.3 / 1.0), hotk (k = 1, 2,
+3 hot experts holding a fraction f = 0.3 / 0.5 of the tokens, the rest uniform), sparse (25% / 50% of the experts empty),
+bimodal (a quarter of the experts 4x). Sub-block = 128 rows on GLM (4 row tiles), 64 on Kimi (2 row tiles): so 'cold 1' is
+128 / 64 rows. Mean % change vs the default 8:1:2 (negative = faster):
+
+| family | 4:1:1 | 6:1:1 | 3:1:1 | 4:2:1 | 8:1:1 | 4:1:2 | 4:1:3 |
+|---|---|---|---|---|---|---|---|
+| zipf | -3.4 | -2.8 | -3.6 | -3.0 | -1.3 | -1.0 | -0.1 |
+| dirichlet | -2.7 | -1.4 | -2.5 | -2.6 | -0.3 | -0.8 | 0.0 |
+| lognormal | -0.9 | -0.4 | -1.3 | -0.8 | 0.0 | -0.3 | 0.0 |
+| hotk | +0.8 | +0.8 | +0.9 | +0.8 | +0.6 | -0.9 | -0.9 |
+| sparse / bimodal / uniform | ~0 | ~0 | ~0 | ~0 | ~0 | ~0 | ~0 |
+| ALL 364 | -0.77 | -0.44 | -0.82 | -0.66 | -0.02 | -0.60 | -0.32 |
+| worst case | +18.5 | +19.2 | +18.6 | +17.2 | +18.9 | +3.4 | +6.4 |
+
+hotk detail (k hot experts, fraction f; mean over stages and seeds), 4:1:1 / 4:1:2: (1, 0.3) +0.1 / -3.2; (1, 0.5) +3.2 /
+-2.0 (worst single case +18.5% for 4:1:1: glm53 4x4, one expert with half the tokens); (2, 0.3) +0.3 / +0.3; (2, 0.5) 0.0 /
+-1.6; (3, 0.3) +0.3 / +0.2; (3, 0.5) +1.1 / +1.2.
+
+So the earlier zipf-only choice (4:1:1) is wrong for the regime the user cares about (1-2 hot experts): with one expert
+at 30-50% of the tokens the other experts are mid-sized (2 sub-blocks) and cold 1 leaves none cold, so the pinning gain is
+lost (and worse). Cold 2 wins there; cold 1 wins on zipf / dirichlet (many small experts; fewer chunks = fewer re-reads of
+the hot expert's down weights - my reading, not measured).
+
+Adaptive rule, from the counts alone: cold = 1 if (active experts of <= 1 sub-block) x 4 >= active experts, else 2
+(`pin_cold_sub_blocks = 0` in `expert_schedule.hpp::pin_hot_expert`; every core computes it from the same counts).
+Predicted from the measured 4:1:1 and 4:1:2 columns: theta 0.10-0.30 all give mean -1.35%, worst +3.1% (oracle choice
+-1.44%), so the threshold sits on a plateau; 0.25 chosen. Measured on device with `4:1:0` over the same 364 cases: mean
+-1.36%, worst +3.2% (k27 hotk(3, 0.5)), 14 cases worse than +1%, 2 worse than +3%, 99 better than -1%; by family: zipf
+-3.4, dirichlet -2.7, lognormal -0.9, hotk -0.9 ((1, 0.3) -3.1, (1, 0.5) -2.0, (2, 0.5) -1.6, (2, 0.3) 0.0, (3, 0.5)
++1.1), sparse / bimodal / uniform ~0; by stage: glm53 4x4-10240 -2.9, glm53_flash -2.5, glm53 8x4-10240 -1.8, k3 8x4 -0.9,
+k27 -0.8, glm53 8x4-5120 -0.6, k3 4x4-2560 -0.1.
+Accuracy + determinism (52 tests) with `pin_min_ratio 4, pin_cold_sub_blocks 0` forced on, watcher + asserts: pass.
+Defaults unchanged (8 / 2); opt in with `layout=dict(pin_min_ratio=4, pin_cold_sub_blocks=0)`; on Galaxy first (pinning also
+runs inside the combine). Real per-expert counts would still tell whether the distributions here are the right family.

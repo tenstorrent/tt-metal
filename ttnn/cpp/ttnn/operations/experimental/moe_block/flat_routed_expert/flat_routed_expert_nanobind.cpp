@@ -110,7 +110,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
             preload_only (bool): only read the first preload_loads loads' weights into the arena's rings.
             pin_min_ratio (int): the hot expert is time-sliced (pinned) only at this many times the others' mean
                 sub-blocks (default 8; 4 is better on zipf routings, see the layout options' header).
-            pin_cold_sub_blocks (int): an expert of at most this many sub-blocks is cold (default 2; 1 with ratio 4).
+            pin_cold_sub_blocks (int): an expert of at most this many sub-blocks is cold (default 2; 0: chosen per call,
+                1 or 2 - best measured with pin_min_ratio 4).
     )doc")
         .def(
             "__init__",

@@ -197,9 +197,20 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
     // (1 when off: the code below is compiled either way)
     constexpr uint32_t chunk_sub_blocks = flat_options::pin_chunk_sub_blocks ? flat_options::pin_chunk_sub_blocks : 1;
     // an expert of at most this many sub-blocks is weight-bound: worth hiding under a hot chunk
-    constexpr uint32_t kColdSubBlocks = flat_options::pin_cold_sub_blocks;
     if (schedule.entries < 2 || schedule.entries > flat_options::max_experts) {
         return;
+    }
+    // (pin_cold_sub_blocks = 0: chosen per call: 1 when at least a quarter of the active experts are of one sub-block -
+    // a skew with many small experts, where the 2-sub-block ones are better left for after the hot chunks - else 2
+    // (a hot expert among mid-sized ones, which are still weight-bound). Measured over zipf / lognormal / dirichlet /
+    // hot-k / sparse / bimodal routings of GLM-5.3, GLM-5.3-Flash and Kimi: FLAT_X_SNAKE_WORKLOG.md.)
+    uint32_t kColdSubBlocks = flat_options::pin_cold_sub_blocks;
+    if constexpr (flat_options::pin_cold_sub_blocks == 0) {
+        uint32_t few = 0;
+        for (uint32_t entry = 0; entry < schedule.entries; ++entry) {
+            few += schedule.sub_blocks[entry] <= 1;
+        }
+        kColdSubBlocks = few * 4 >= schedule.entries ? 1 : 2;
     }
     uint32_t hot = 0;
     for (uint32_t entry = 1; entry < schedule.entries; ++entry) {

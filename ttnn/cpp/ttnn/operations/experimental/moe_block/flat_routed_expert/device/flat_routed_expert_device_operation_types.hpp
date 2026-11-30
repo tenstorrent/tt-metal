@@ -48,9 +48,12 @@ struct FlatLayoutOptions {
     bool preload_only = false;
     // PINNING (expert_schedule.hpp), applies when pin != 0: the hot expert is time-sliced between the cold experts only
     // if its sub-blocks are at least pin_min_ratio x the mean of the others'; an expert of at most pin_cold_sub_blocks
-    // sub-blocks counts as cold (weight-bound: worth hiding under a hot chunk). 8 / 2 were the fixed values; on one
-    // p150 (zipf routings, GLM-5.3 / GLM-5.3-Flash / Kimi K3 / K2.7 stages) 4 / 1 is -3.3% on average, -6% on the GLM
-    // 4x4 stage, never worse than +1.1% on any routing; a ratio of 3 or less hurts glm53 8x4 at 5120 (up to +8%).
+    // sub-blocks counts as cold (weight-bound: worth hiding under a hot chunk); 0: chosen per call (1 when a quarter of
+    // the active experts are of one sub-block, else 2). 8 / 2 were the fixed values and stay the defaults. On one p150,
+    // over 364 stage x routing cases (zipf, lognormal, dirichlet, hot-k, sparse, bimodal, uniform; GLM-5.3,
+    // GLM-5.3-Flash, Kimi K3 / K2.7 stages) ratio 4 / auto cold is -1.4% on average (-3.4% on zipf, -2.7% dirichlet,
+    // -2% with one hot expert), never worse than +3.2%; ratio 4 / cold 1 is -0.8% but up to +18% with one expert
+    // holding half the tokens.
     uint32_t pin_min_ratio = 8;
     uint32_t pin_cold_sub_blocks = 2;
 
