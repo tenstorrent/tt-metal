@@ -25,6 +25,19 @@ ALWI void generic_moe_gate_init(const std::uint32_t icb0, experimental::LLKOpera
     SAN_HOOK(unsupported());
     UNPACK(({
         const auto in0_id = get_operand_id(icb0);
+        LLK_ASSERT(
+            get_operand_num_faces(in0_id) == S1.total_num_faces(),
+            "generic_moe_gate: the bias must have as many faces as the scores");
+        // The CB init's check, with the bias descriptor in place of operand B's CB.
+        LLK_ASSERT_BLOCK(are_unpackers_AB_configured_correctly(
+            unpack_src_format[in0_id],
+            unpack_dst_format[in0_id],
+            static_cast<std::uint32_t>(F1),
+            static_cast<std::uint32_t>(infer_unpack_dst_format(F1, DST_ACCUM_MODE)),
+            get_operand_face_r_dim(in0_id),
+            S1.face_r_dim,
+            get_operand_num_faces(in0_id),
+            S1.total_num_faces()));
         llk_unpack_AB_init_impl<BroadcastType::NONE>(get_operand_tensor_shape(in0_id), S1, ckernel::Transpose::None);
     }));
 
