@@ -204,9 +204,10 @@ CopyDeviceOperation::tensor_return_value_t copy(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const tt::tt_metal::DataType& output_dtype,
     const std::optional<Tensor>& preallocated_output,
-    bool backwards) {
+    bool backwards,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     return ttnn::device_operation::launch<CopyDeviceOperation>(
-        CopyParams{output_mem_config, output_dtype, backwards}, CopyInputs{input, preallocated_output});
+        CopyParams{output_mem_config, output_dtype, backwards, sub_core_grids}, CopyInputs{input, preallocated_output});
 }
 
 }  // namespace ttnn::prim

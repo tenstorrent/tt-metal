@@ -49,7 +49,10 @@ Tensor reduce(
 
 // Honor an output-layout request the device path could not satisfy natively (e.g. a tilized reduce
 // asked for ROW_MAJOR); a no-op when the path already emitted the requested layout.
-static Tensor convert_output_layout(const Tensor& tensor, const std::optional<Layout>& output_layout) {
+static Tensor convert_output_layout(
+    const Tensor& tensor,
+    const std::optional<Layout>& output_layout,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt) {
     if (!output_layout.has_value() || tensor.layout() == *output_layout) {
         return tensor;
     }
@@ -62,7 +65,7 @@ static Tensor convert_output_layout(const Tensor& tensor, const std::optional<La
         "TILE layout (as do the MX formats), so honoring the request would silently widen the dtype to "
         "BFLOAT16. Reduce to TILE and typecast explicitly if a row-major result is needed.",
         tensor.dtype());
-    return ttnn::to_layout(tensor, *output_layout);
+    return ttnn::to_layout(tensor, *output_layout, std::nullopt, std::nullopt, sub_core_grids);
 }
 
 static Tensor write_to_output(
@@ -73,8 +76,6 @@ static Tensor write_to_output(
     if (!output.has_value()) {
         return result;
     }
-    // The copy into output runs on the full grid.
-    TT_FATAL(!sub_core_grids.has_value(), "{} does not support output together with sub_core_grids", op_name);
     TT_FATAL(
         output->logical_shape() == result.logical_shape(),
         "{} output shape {} does not match the reduced shape {}",
@@ -87,7 +88,7 @@ static Tensor write_to_output(
         op_name,
         output->layout(),
         result.layout());
-    return ttnn::assign(result, *output);
+    return ttnn::assign(result, *output, sub_core_grids);
 }
 
 // input_shape has original shape while output_shape has reduction applied and last 2 dims padded.
@@ -943,7 +944,8 @@ Tensor sum(
             sub_core_grids,
             fast_and_approximate_mode,
             output_layout),
-        output_layout);
+        output_layout,
+        sub_core_grids);
     return operations::reduction::write_to_output(result, output, sub_core_grids, "ttnn.sum");
 }
 
@@ -971,7 +973,8 @@ Tensor mean(
             sub_core_grids,
             fast_and_approximate_mode,
             output_layout),
-        output_layout);
+        output_layout,
+        sub_core_grids);
     return operations::reduction::write_to_output(result, output, sub_core_grids, "ttnn.mean");
 }
 

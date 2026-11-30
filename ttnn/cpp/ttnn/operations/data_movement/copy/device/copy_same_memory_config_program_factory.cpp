@@ -80,13 +80,13 @@ ProgramDescriptor CopyDeviceOperation::SameMemoryConfig::create_descriptor(
         tilized ? output.physical_volume() / TILE_HW : output.physical_volume() / output.padded_shape()[-1];
 
     MeshDevice* device = output.device();
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
 
     const CoreCoord compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-    const uint32_t num_cores_x = compute_with_storage_grid_size.x;
-    const uint32_t num_cores_y = compute_with_storage_grid_size.y;
     const auto
         [num_cores, all_cores, core_group_1, core_group_2, num_units_per_core_group_1, num_units_per_core_group_2] =
-            split_work_to_cores(compute_with_storage_grid_size, num_units);
+            sub_core_grids.has_value() ? split_work_to_cores(*sub_core_grids, num_units)
+                                       : split_work_to_cores(compute_with_storage_grid_size, num_units);
 
     const uint32_t src0_cb_index = tt::CBIndex::c_0;
     const uint32_t num_input_units = 2;
@@ -158,7 +158,15 @@ ProgramDescriptor CopyDeviceOperation::SameMemoryConfig::create_descriptor(
     uint32_t start_id = backwards ? num_units - 1 : 0;
 
     const uint32_t g1_numcores = core_group_1.num_cores();
-    const std::vector<CoreCoord> cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, false);
+    // The loop below gives the first g1_numcores cores the group-1 share, so group 1 comes first.
+    std::vector<CoreCoord> cores;
+    if (sub_core_grids.has_value()) {
+        cores = corerange_to_cores(core_group_1);
+        const std::vector<CoreCoord> group_2_cores = corerange_to_cores(core_group_2);
+        cores.insert(cores.end(), group_2_cores.begin(), group_2_cores.end());
+    } else {
+        cores = grid_to_cores(num_cores, compute_with_storage_grid_size.x, compute_with_storage_grid_size.y, false);
+    }
 
     for (uint32_t i = 0; i < cores.size(); ++i) {
         const CoreCoord& core = cores.at(i);
