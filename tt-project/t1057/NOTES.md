@@ -37,3 +37,35 @@ Next step (the wake after `post1057.rc` exists):
 
 Landing: `git switch -c <branch>-land origin/ltx-rt`, cherry-pick 8f79ff9811f4 (only the code commit), `ttp slop --diff
 origin/ltx-rt..HEAD`, `ttp checks --target origin/ltx-rt`, `ttp push --detach`. See the "Landing state" lines appended below.
+
+## Landing state (07:30 PST)
+
+- Review (fresh opus, tt-ponytail-review): pass; `state/runs/3804/ponytail.json` names 8f79ff9811f4. One should-fix kept as a
+  follow-up (budget): a host test of the hook in `_denoise_and_decode` (switch unset: one stage, prompt not kept; N=3: main stage
+  keeps the prompt, a refine stage follows, prompt freed once; warm-up: no refine). Nice-to-have: `_refine_schedulers()` runs twice.
+- `ttp slop --diff 88df83e0c5e4..HEAD`: "models: magic +10 (longest function now 497 lines)".
+- `ttp checks --target origin/ltx-rt` on 8f79ff9811f4: 4 checks passed 07:25 (rc 0, `state/runs/3804/checks.log`); the 5x rerun of
+  the 7 added tests was SKIPPED (ltx-unit-tests.sh collects none of them; h3-host-tests.sh ran them once): say so in the hand-off.
+- Size: 268 added lines against origin/ltx-rt (88df83e0c5e4, unchanged at 07:29). The branch holds only the code commit.
+- Push: `ttp push --detach` started 07:26:22. Result:
+  `ttp push --result /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1057-20261130-152622-1229990.json`.
+  Once landed: `ttp note "landed: <sha> ..."`, write `landed.json` `{"text": "<sha> on ltx-rt at HH:MM PST 2026-11-30"}` in the
+  result folder, rerun `page`.
+- Rank line removed (harness 83329f24), ledger entry 6747 closed. Entries 6748 (data folder) and 6749 (result folder) stay.
+- `gap.txt` is written (timing split below). `looks.json` is not: look at `stills/*.png` first.
+- o278 progress recorded 07:24; next by 09:20. Receipt once REFINE-SWITCH.txt is checked.
+
+Timing, medians of 4 Mystic clips (job 634): control 13.81 s; dense 16.35 s; 8+3 LCM 20.32 s (+6.51: refine forwards 5.54,
+refine set-up 0.25, LCM main pass +0.79, around -0.07); 6+3 LCM 17.55 s (+3.74). Job A: plain 13.60 s, 8+3 LCM dense 22.91 s.
+
+Cell 2 miss, narrowed (not pinned to a line): the 8-forward LCM main pass alone is frame-identical between 1048's landed LCM
+step and 1045's host edit (job-a.json `main_pass_only`), the refine seed (1042) and the LCM step's generator seed (1043) are
+the same in both, and the re-noise formula is the same; so the difference arises inside the refine pass run in one request
+against 1045's second request from rows saved at the decoder. 36.26 dB between two encodes that each lose 41.99 dB means the
+frames before the encode differ by about 39.6 dB: the size of a rounding difference grown over 3 forwards, not another noise.
+Shimmer is the same within 2-3% (spike height 0.0325 against 0.0319).
+
+Message for the chat (result.json `message`) must carry: line 1 of REFINE-SWITCH.txt, the `export:` line, the six cells, render
+seconds, the gap to 3.7 s, the cell-2 miss, that the look was by AI on stills, links to index.html and the pairs, the landed sha,
+the open condition (the user's look and his word on about 6 s a clip), and that 4 dense reference clips were added to job B.
+`cells` in result.json: the list of the six names.
