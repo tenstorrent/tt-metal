@@ -351,9 +351,9 @@ def test_untilize_codegen_routing(device, shape, kwargs, dtype, layout):
 # resource partitioning the caller asked for.
 _SUB_CORE_GRIDS = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(1, 0), ttnn.CoreCoord(3, 6))])
 
-# Each control carries its own shape because this leg has to run native to have a golden: native's
-# sub-core-grid factory only accepts tensors one tile row tall (UntilizeDeviceOperation validate).
-# Both shapes are in scope for the codegen gate, so only the execution control can drive the route.
+# Each control carries its own shape; the sub_core_grids one is a single tile row, so native serves
+# it with its sub-core-grid factory. Both shapes are in scope for the codegen gate, so only the
+# execution control can drive the route.
 _NATIVE_GOLDEN_CONTROLS = [
     ({"use_multicore": False}, [64, 128], "use_multicore_false"),
     ({"sub_core_grids": _SUB_CORE_GRIDS}, [32, 128], "sub_core_grids"),
