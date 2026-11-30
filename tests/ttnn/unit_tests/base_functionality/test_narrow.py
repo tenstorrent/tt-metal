@@ -12,6 +12,13 @@ from tests.ttnn.utils_for_testing import (
     assert_with_pcc,
     tt_dtype_to_torch_dtype,
 )
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
 
 
 def assert_quality(
@@ -369,3 +376,96 @@ def test_narrow_regression(input_shape, dim, start, length, memory_config, layou
     output = ttnn.to_torch(ttnn_output)
     # bf8_atol=0.05: unseeded randn input; worst observed bf8 delta across runs is ~0.047
     assert_quality(torch_result, output, dtype, bf8_atol=0.05)
+
+
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.narrow))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.narrow))
+def test_narrow_docstring_supported_inputs(dtype, layout, buffer_type, device):
+    """Runs every dtype, layout and interleaved buffer type the ttnn.narrow docstring lists, on the first dimension
+    of size greater than 1 and with ``start`` on a page held by the first DRAM bank, as the docstring requires. A
+    window from 0 is a view that starts at the input's buffer, and a window that covers all of ``dim`` returns the
+    input."""
+    check_readable(dtype, layout, buffer_type)
+    num_banks = ttnn.get_memory_view(device, buffer_type).num_banks
+    memory_config = interleaved_memory_config(buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input((2 * num_banks, 30, 40), dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=memory_config,
+    )
+    expected = ttnn.to_torch(input_tensor)
+
+    output = ttnn.narrow(input_tensor, 0, 0, num_banks)
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == memory_config
+    assert output.buffer_address() == input_tensor.buffer_address()
+    assert_exact(expected[:num_banks], ttnn.to_torch(output))
+
+    # Each index of dim 0 holds a whole number of pages, so start = num_banks falls on the first bank. A negative
+    # dim and start count from the end.
+    assert_exact(expected[num_banks:], ttnn.to_torch(ttnn.narrow(input_tensor, 0, num_banks, num_banks)))
+    assert_exact(expected[num_banks:], ttnn.to_torch(ttnn.narrow(input_tensor, -3, -num_banks, num_banks)))
+
+    output = ttnn.narrow(input_tensor, 0, 0, 2 * num_banks)
+    assert output.buffer_address() == input_tensor.buffer_address()
+    assert output.shape == input_tensor.shape
+
+    # With all leading dims 1, the second-to-last dim can be narrowed: TILE in whole tiles, with a row of num_banks
+    # tiles so every tile row starts on the first bank, and ROW_MAJOR from a row that is a multiple of num_banks.
+    height_shape, start, length = (1, 64, 32 * num_banks), 32, 32
+    if layout == ttnn.ROW_MAJOR_LAYOUT:
+        height_shape, start, length = (1, 2 * num_banks, 40), num_banks, num_banks
+    input_tensor = ttnn.from_torch(
+        full_range_input(height_shape, dtype), dtype=dtype, layout=layout, device=device, memory_config=memory_config
+    )
+    expected = ttnn.to_torch(input_tensor)
+    assert_exact(expected[:, start : start + length], ttnn.to_torch(ttnn.narrow(input_tensor, -2, start, length)))
+
+
+@pytest.mark.parametrize(
+    "input_shape, layout, dim, start, length, message",
+    [
+        ((2, 64, 64), ttnn.TILE_LAYOUT, 1, 0, 32, "preceding dimensions to be trivial"),
+        ((1, 64, 64), ttnn.TILE_LAYOUT, -1, 0, 32, "preceding dimensions to be trivial"),
+        ((1, 64, 64), ttnn.TILE_LAYOUT, 1, 16, 32, "multiples of TILE_HEIGHT"),
+        ((1, 64, 64), ttnn.TILE_LAYOUT, 1, 32, 32, "aligned with number of banks"),
+        ((4, 30, 40), ttnn.ROW_MAJOR_LAYOUT, 0, 1, 2, "aligned with number of banks"),
+    ],
+    ids=[
+        "dim_after_nontrivial",
+        "last_dim",
+        "tile_unaligned_height",
+        "start_off_first_bank",
+        "rm_start_off_first_bank",
+    ],
+)
+def test_narrow_docstring_rejects_dram_interleaved(
+    input_shape, layout, dim, start, length, message, device, expect_error
+):
+    """Windows the DRAM interleaved rules of the ttnn.narrow docstring exclude. A (1, 64, 64) TILE input has a row of
+    2 tiles, so tile row 1 starts on page 2, which is not on the first of the DRAM banks."""
+    input_tensor = ttnn.from_torch(
+        torch.ones(input_shape),
+        dtype=ttnn.bfloat16,
+        layout=layout,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, message):
+        ttnn.narrow(input_tensor, dim, start, length)
+
+
+def test_narrow_docstring_rejects_l1_interleaved(device, expect_error):
+    """L1 interleaved inputs are not supported, as the ttnn.narrow docstring states."""
+    input_tensor = ttnn.from_torch(
+        torch.ones(4, 64, 64),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "not yet implemented"):
+        ttnn.narrow(input_tensor, 0, 0, 2)
