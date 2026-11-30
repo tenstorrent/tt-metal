@@ -57,17 +57,11 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
     SEED = Reg.SEED
 
     def build_chain(self, cfg: OpConfig) -> Chain:
-        # The seed reaches Dest through SrcA, not straight from L1. The kernel's
-        # phase 1 unpacks into SrcA with IS_32B_DEST_EN=false and moves it over
-        # with an A2D datacopy, the same two steps DataCopyGolden runs, so
-        # the seed sees src-register storage on the way. l1_to_dest would model
-        # the unpack_to_dest=true path, which this test does not configure.
-        #
-        # It only changes the numbers for an input wider than a src register's
-        # SRC_MANT_BITS mantissa: a Float32 seed is truncated to 10 bits at SrcA
-        # and then rounded into Dest, where l1_to_dest rounds once from the full
-        # 23. Every format the sweep currently runs (Float16, Float16_b, MxFp4)
-        # fits in a src datum exactly, so this is a no-op for them today.
+        # The seed reaches Dest through SrcA, not straight from L1: the kernel
+        # unpacks into SrcA and moves it over with an A2D datacopy, so the seed
+        # sees src-register storage on the way. l1_to_dest would model the
+        # unpack_to_dest path this test does not configure, which only changes
+        # the numbers for an input wider than a src datum.
         chain = Chain(
             [
                 self.l1_to_srcA(cfg, source=self.SEED),

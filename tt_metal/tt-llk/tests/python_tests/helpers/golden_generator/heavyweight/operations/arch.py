@@ -62,19 +62,10 @@ WORMHOLE = ArchProfile(name="Wormhole", blocks=WormholeDataTransferBlocks)
 BLACKHOLE = ArchProfile(name="Blackhole", blocks=BlackholeDataTransferBlocks)
 
 
-# ----------------------------------------------------------------------
-# The factory.
-#
-# One function for every operation, not one per operation and not one per
-# operation and architecture pair. Both of those grow a name per combination
-# for information that is really two independent lists, so the operation and
-# the architecture both travel as arguments and a test that resolves either at
-# run time passes it straight through.
-#
-# What varies per operation lives in the registries below rather than in
-# branches inside ``get_golden``: an if-chain there would grow a case per
-# operation, which is the shape this replaced.
-# ----------------------------------------------------------------------
+# One factory for every operation: the operation and the architecture are two
+# independent lists, so both travel as arguments and a test that resolves either
+# at run time passes it straight through. What varies per operation lives in the
+# registries below rather than in branches inside ``get_golden``.
 
 
 class Op(Enum):
