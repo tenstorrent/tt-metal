@@ -448,6 +448,27 @@ def web_text(j):
     return L
 
 
+def web_line(j):
+    """The web rows as one line (for the note of webnote1048.sh)."""
+    out = []
+    for tag, r in j["web_export"].items():
+        if not r["n"]:
+            out.append(f"{tag} against {r['v1']}: not measured")
+            continue
+
+        def d(k, nd):
+            x = r[k]
+            return f"{fmt(x['web'], nd)} against {fmt(x['v1'], nd)}" + ("" if x["pct"] is None else f" ({x['pct']:+.1f}%, {x['lower']} of {x['n']} clips lower)")
+        out.append(f"{tag} (web export; {r['web_label']}) against {r['v1']} (/v1 export; {r['v1_label']}), {r['n']} clips, same cases and seeds: "
+                   + "; ".join(f"{title} {d(k, nd)}" for k, title, nd in MEAS) + f"; {r['what']}"
+                   + (f"; clips missing: {', '.join(r['missing'])}" if r["missing"] else ""))
+    return " || ".join(out)
+
+
+def web():
+    print("WEB: " + web_line(json.loads((DEST / "judge.json").read_text())), flush=True)
+
+
 def paths_check(res):
     """What the job records say about the path every clip ran (the served defaults are read from them, not assumed)."""
     out = {"clips": len(res), "bad": []}
@@ -700,4 +721,4 @@ def page():
 
 
 if __name__ == "__main__":
-    {"numbers": numbers, "bgpairs": bgpairs, "page": page}[sys.argv[1]]()
+    {"numbers": numbers, "bgpairs": bgpairs, "page": page, "web": web}[sys.argv[1]]()
