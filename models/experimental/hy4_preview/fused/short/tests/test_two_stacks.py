@@ -191,7 +191,10 @@ def test_two_stacks_build_on_the_mock(mesh_device):
         l1_reserve.open()
         d1, after_first = pb.dram(mesh), (memo.hits, memo.misses, memo.routed_hits, memo.routed_misses)
         l1_before, small_before = set(RS.buffers(mesh, "L1")), pb.l1_small(mesh)["allocated"]
-        second = pb.PrefillBridge(mesh, chunk=rows, cache_chunk=pb.CHUNK, own_ccl=True, caches_from=first, **common).build()
+        scratch = os.environ.get("HY4_SHORT_SCRATCH", "own") == "shared"
+        second = pb.PrefillBridge(
+            mesh, chunk=rows, cache_chunk=pb.CHUNK, own_ccl=True, caches_from=first, share_scratch=scratch, **common
+        ).build()
         d2 = pb.dram(mesh)
         now = RS.buffers(mesh, "L1")
         kept = sorted(set(now) - l1_before)
@@ -209,7 +212,8 @@ def test_two_stacks_build_on_the_mock(mesh_device):
         logger.info(
             f"HY4_SP2 two stacks on the mock [{n} layers, shared {SHARED or 'none'}, {4096} and {rows} rows]: the long "
             f"stack + {1e3 * (d1['allocated_gb'] - d0['allocated_gb']):.0f} MB a chip (mock books), the short one + "
-            f"{1e3 * (d2['allocated_gb'] - d1['allocated_gb']):.0f} MB; weight files: the first build loaded "
+            f"{1e3 * (d2['allocated_gb'] - d1['allocated_gb']):.0f} MB (its cache-sized scratch buffers "
+            f"{'the long stack own' if scratch else 'its own'}; {MAX_SEQ} positions); weight files: the first build loaded "
             f"{after_first[1]} (routed-expert layers {after_first[3]}), the second took {memo.hits - after_first[0]} from "
             f"the memo and loaded {memo.misses - after_first[1]} (routed-expert layers taken {memo.routed_hits - after_first[2]}, "
             f"loaded {memo.routed_misses - after_first[3]}); the short stack's TT_CCL is its own: {mine is not None and mine is not theirs}"

@@ -101,6 +101,10 @@ class TT_CCL:
         and write over whatever main L1 is allocated behind them."""
         self.mesh_device = mesh_device
         self.semaphore_buffer_type = semaphore_buffer_type
+        # Another TT_CCL of this mesh whose two cache-sized scratch buffers this one uses instead of allocating its
+        # own (the sparse KV gather's output and the ring indexer's gathered keys: written and consumed inside one
+        # layer of one pass, keyed by the cache's shape, never replaced). None: its own, every model's default.
+        self.scratch_from = None
         full_compute_grid = self.mesh_device.compute_with_storage_grid_size()
         self.sub_device_crs = ttnn.CoreRangeSet(
             {
@@ -530,6 +534,10 @@ class TT_CCL:
         """
         import torch
 
+        if self.scratch_from is not None:
+            return self.scratch_from.get_mla_sparse_kv_gather_buffer(
+                seq_len=seq_len, row_width=row_width, dtype=dtype, layout=layout
+            )
         key = (seq_len, row_width, dtype, layout)
         if key not in self.mla_sparse_kv_gather_buffers:
             self.mla_sparse_kv_gather_buffers[key] = ttnn.from_torch(
@@ -587,6 +595,8 @@ class TT_CCL:
         """
         import torch
 
+        if self.scratch_from is not None:
+            return self.scratch_from.get_indexer_ring_k_buffer(local_k=local_k, sp_axis=sp_axis)
         local_shape = tuple(local_k.shape)
         # sp_axis None means the gather spans the complete mesh, so the ring is every device.
         ring_size = self.mesh_device.get_num_devices() if sp_axis is None else self.mesh_device.shape[sp_axis]

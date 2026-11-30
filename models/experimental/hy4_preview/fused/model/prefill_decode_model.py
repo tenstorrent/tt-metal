@@ -154,6 +154,8 @@ class PrefillDecodeModel:
         prefill_short=None,
         prefill_long=True,
         short_caches="shared",
+        short_scratch="own",
+        short_work_mb=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -210,6 +212,10 @@ class PrefillDecodeModel:
         prefill_short tokens (``prefill_chunk``).
         short_caches="own" (the ladder's rungs R1 / R2 only): the short stack allocates two cache tensors of its own
         and NO pass is routed to it: a test drives ``stacks[1]`` itself.
+        short_scratch="shared" (off by default: "own"; HY4_SHORT_SCRATCH): the short stack's TT_CCL uses the long
+        stack's two cache-sized scratch buffers (PrefillBridge(share_scratch=True)): 840 B a position a chip less.
+        short_work_mb (None: the long stack's ``work_mb``; HY4_SHORT_WORK_MB): the DRAM a chip of the short stack's
+        capture work range; what the short capture needs at a depth is to be measured (its build logs the peak).
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
@@ -231,13 +237,16 @@ class PrefillDecodeModel:
             if prefill_short is not None:
                 prefill_long = os.environ.get("HY4_PREFILL_LONG", "1") != "0"
                 short_caches = os.environ.get("HY4_SHORT_CACHES", short_caches)
+                short_scratch = os.environ.get("HY4_SHORT_SCRATCH", short_scratch)
+                if short_work_mb is None and os.environ.get("HY4_SHORT_WORK_MB"):
+                    short_work_mb = int(os.environ["HY4_SHORT_WORK_MB"])
         self.prefill_short = None if prefill_short is None else int(prefill_short)
         # (4,096 with caches of its own: the ladder's rung R1, a second stack of the long one's geometry)
         assert self.prefill_short in (None, 1024, 2048) or (
             self.prefill_short == pb.CHUNK and prefill_long and short_caches == "own"
         ), f"prefill_short {prefill_short}: 1,024 or 2,048 rows"
         assert prefill_long or self.prefill_short, "prefill_long=False: the short stack alone (prefill_short=)"
-        assert short_caches in ("shared", "own"), short_caches
+        assert short_caches in ("shared", "own") and short_scratch in ("shared", "own"), (short_caches, short_scratch)
         self.short_routed = self.prefill_short is not None and (short_caches == "shared" or not prefill_long)
         stack_rows = ([pb.CHUNK] if prefill_long else []) + ([self.prefill_short] if self.prefill_short else [])
         self.prefill_chunk = max(stack_rows)  # (the class default with the long stack; the short one's alone)
@@ -311,7 +320,7 @@ class PrefillDecodeModel:
                         overlap_dispatch=prefill_overlap,
                         **({} if rows == pb.CHUNK else {"chunk": rows, "cache_chunk": pb.CHUNK}),
                         **({} if memo is None else {"memo": memo}),
-                        **({} if i == 0 else {"own_ccl": True}),
+                        **({} if i == 0 else {"own_ccl": True, "share_scratch": short_scratch == "shared"}),
                         **({"caches_from": self.stacks[0]["bridge"]} if i > 0 and short_caches == "shared" else {}),
                     )
                     self.stacks.append({"rows": rows, "bridge": bridge, "pf": None})
@@ -356,11 +365,12 @@ class PrefillDecodeModel:
                 need = int(work_mb)
             # (a second stack's capture works in a range of its own, as large: the pool leaves room for both)
             later = len(stack_rows) - 1
+            need_later = need if short_work_mb is None else int(short_work_mb)
             if self.pooled:
-                stores = self._make_pool(stores, int(max_positions), pool_frames, need * (1 + later))
+                stores = self._make_pool(stores, int(max_positions), pool_frames, need + later * need_later)
             # A later stack's work area: a ballast holds it NOW, through the first capture (whose temporaries land
             # outside it); for its own capture every other free block is plugged and the ballast freed.
-            self.work_reserves = [RS.DramReserve(mesh_device, (need << 20) // banks) for _ in range(later)]
+            self.work_reserves = [RS.DramReserve(mesh_device, (need_later << 20) // banks) for _ in range(later)]
             # Where the stacks' captures can put their tensors: the DRAM that is free NOW (the ballast and the pool
             # are allocated) and the later stacks' ranges. Every replay writes through those addresses, so nothing
             # allocated after the captures may lie there: checked below, when the decode side and the store's
@@ -1046,6 +1056,8 @@ class PrefillDecodeModel:
             steps.append(self.reserve.release)
         for work in getattr(self, "work_reserves", []):
             steps.append(work.release)
+        if getattr(self, "l1_reserve", None) is not None:
+            steps.append(self.l1_reserve.release)
         # (a later stack first: it holds the first one's weights and caches by reference, and its own TT_CCL)
         for stack in reversed(getattr(self, "stacks", [])):
             steps.append(stack["bridge"].close)

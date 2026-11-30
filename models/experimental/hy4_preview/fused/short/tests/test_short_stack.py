@@ -170,8 +170,11 @@ def test_stack_alone(mesh_device, rows):
                 + ("" if rs is None else f"; re-stripe: an SP rank's {rs.slab} rows -> the cache's {rs.cache_slab}-row slab, block {rs.cache_block}, {rs.writes} index writes")
             )
             return
-        bridge.capture()
-        ttnn.synchronize_device(mesh)
+        from models.experimental.hy4_preview.fused.kv_store.dram_peak import DramPeak
+
+        with DramPeak(mesh) as peak:  # (what the capture takes at its worst, sampled: a lower bound)
+            bridge.capture()
+            ttnn.synchronize_device(mesh)
         d2 = pb.dram(mesh)
         c = bridge.runtime._controller
         kinds = {}
@@ -182,7 +185,8 @@ def test_stack_alone(mesh_device, rows):
             f"HY4_SP {label}: built and captured in {time.perf_counter() - t0:.0f} s; DRAM a chip MB: before "
             f"{1e3 * d0['allocated_gb']:.0f}, the shared experts {1e3 * (d_shared['allocated_gb'] - d0['allocated_gb']):.0f}, the "
             f"stack built + {1e3 * (d1['allocated_gb'] - d_shared['allocated_gb']):.0f} (its two caches included), captured + "
-            f"{1e3 * (d2['allocated_gb'] - d1['allocated_gb']):.0f}; trace region {trace_region(mesh)}, the capture "
+            f"{1e3 * (d2['allocated_gb'] - d1['allocated_gb']):.0f} (the capture's temporaries took at least {peak.mb} MB a "
+            f"chip at their worst, {peak.samples} samples of the allocator); trace region {trace_region(mesh)}, the capture "
             f"{c.trace_bytes()} B a chip in {c.num_segments} segments {kinds}"
             + ("" if rs is None else f"; re-stripe: an SP rank's {rs.slab} rows -> the cache's {rs.cache_slab}-row slab, block {rs.cache_block}")
         )

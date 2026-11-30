@@ -447,6 +447,10 @@ class PrefillBridge:
     buffers, sub-device managers and the sparse row push's planner) instead of the mesh's; ``ccl()`` puts it into the
     stack's per-mesh slot around every use of this stack's runtime (build, capture, a pass, release). For a second
     stack in one process: nothing of the first's is then shared but the weights (``memo``).
+    ``share_scratch`` (with ``own_ccl``; off by default): the stack's own TT_CCL takes the two cache-sized scratch
+    buffers (the sparse KV gather's output, the ring indexer's gathered keys: 704 + 136 B a cache position a chip)
+    from the mesh's TT_CCL instead of allocating a second pair (tt_ccl.py ``scratch_from``). They are written and
+    consumed inside one layer of one pass and passes never overlap; it is sharing all the same.
     """
 
     mesh_device: object
@@ -466,6 +470,7 @@ class PrefillBridge:
     caches_from: object = None
     cache_chunk: int | None = None
     own_ccl: bool = False
+    share_scratch: bool = False
     seconds: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -514,6 +519,9 @@ class PrefillBridge:
                 small = ttnn.get_memory_view(bridge.mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank > 0
                 assert small, "a stack's own TT_CCL keeps its semaphores in L1_SMALL: the mesh has no such region"
                 bridge._ccl = CCL.TT_CCL(bridge.mesh_device, semaphore_buffer_type=ttnn.BufferType.L1_SMALL)
+                if bridge.share_scratch:
+                    assert outer is not None, "share_scratch: the mesh's TT_CCL (the first stack's) exists by now"
+                    bridge._ccl.scratch_from = outer
             CCL._tt_ccl_cache[mesh_id] = bridge._ccl
             try:
                 yield
