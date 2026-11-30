@@ -19,7 +19,9 @@ from helpers.llk_params import PackerReluType, StochasticRounding
 from ..l1_support import L1Support
 from ..storage import (
     DEST_32_BIT_FORMATS,
+    L1_BLOCK_MAGNITUDE_BITS,
     pack_early_round,
+    round_to_block_lattice,
     to_dest_storage,
     truncate_mantissa,
     truncate_to_l1_lattice,
@@ -56,6 +58,7 @@ class Pack:
         gasket_converts_wide_dest: bool = True,
         truncating_outputs: FrozenSet[DataFormat] = frozenset(),
         truncating_from_16_bit_dest: FrozenSet[DataFormat] = frozenset(),
+        block_float_via_bfp8: bool = False,
         early_conversion: Optional[Mapping[DataFormat, Tuple[int, bool]]] = None,
     ) -> None:
         #: Legal ``Dest -> L1`` pairs, the pack-side counterpart of the
@@ -86,6 +89,10 @@ class Pack:
         #: 32-bit one the gasket has already converted, so the packer has
         #: nothing left to truncate and rounds instead.
         self.truncating_from_16_bit_dest = truncating_from_16_bit_dest
+
+        #: Whether Bfp4 and Bfp2 are made by converting to Bfp8 first and then
+        #: dropping bits, rather than converting straight to the output width.
+        self.block_float_via_bfp8 = block_float_via_bfp8
 
         #: What the early conversion keeps, by output format: the explicit
         #: mantissa bits, and whether getting there rounds. The packer converts
@@ -227,7 +234,10 @@ class Pack:
             edge_mask=edge_mask,
             edge_mask_masked_when_set=self.edge_mask_masked_when_set,
         )
-        if self.truncates_to(l1_format, dest_format):
+        block_bits = L1_BLOCK_MAGNITUDE_BITS.get(l1_format)
+        if self.block_float_via_bfp8 and block_bits is not None:
+            values = round_to_block_lattice(values, block_bits)
+        elif self.truncates_to(l1_format, dest_format):
             truncated = truncate_to_l1_lattice(values, l1_format)
             if truncated is None:
                 warnings.warn(

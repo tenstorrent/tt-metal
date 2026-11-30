@@ -223,7 +223,11 @@ class WormholeArch(ArchGolden):
         mantissa_split=_WH_BH_MANTISSA_SPLIT,
         multiplier_srcA_bits=_WH_BH_MULTIPLIER_SRCA_BITS,
     )
-    pack = Pack(_WORMHOLE_L1, early_conversion=_WH_BH_EARLY_CONVERSION)
+    pack = Pack(
+        _WORMHOLE_L1,
+        early_conversion=_WH_BH_EARLY_CONVERSION,
+        block_float_via_bfp8=True,
+    )
 
 
 _BLACKHOLE_L1 = L1Support(
@@ -269,6 +273,7 @@ class BlackholeArch(ArchGolden):
         early_conversion=_WH_BH_EARLY_CONVERSION,
         truncating_outputs=frozenset({DataFormat.Fp8_e4m3}),
         truncating_from_16_bit_dest=frozenset({DataFormat.Float16_b}),
+        block_float_via_bfp8=True,
     )
 
 
