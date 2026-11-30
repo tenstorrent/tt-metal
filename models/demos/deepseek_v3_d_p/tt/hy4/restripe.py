@@ -113,7 +113,7 @@ class CacheRestripe:
         the persistent gather buffer (one a width; layers run in turn)."""
         import ttnn
 
-        assert tuple(t.shape[:3]) == (1, 1, self.slab), f"{name}: {tuple(t.shape)}, an SP rank holds {self.slab} rows"
+        assert tuple(t.shape)[:3] == (1, 1, self.slab), f"{name}: {tuple(t.shape)}, an SP rank holds {self.slab} rows"
         width = t.shape[3]
         rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT) if t.layout != ttnn.ROW_MAJOR_LAYOUT else t
         if rm.memory_config().buffer_type != ttnn.BufferType.DRAM:  # (the gather streams its source from DRAM)
