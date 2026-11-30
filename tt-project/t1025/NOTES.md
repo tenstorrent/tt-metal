@@ -57,3 +57,47 @@ here as can1025.py and tally1025.py with only the cells and folders changed):
 
 Also reported per cell, not part of the look: VBench (fasth3-score only), background ratio, the audio's own quality,
 clip times dense and default, PSNR/PCC/audio cosine against dense.
+
+## Run 3715 state (written 19:52 PST 11-29, after the look; nothing above this line was changed)
+
+Renders (blx04 broker only, each job under 600 s): jobs 498 (start frame 10 s and text 10 s at 8 steps, part), 502 (the
+rest of the 8-step cells, start frame 6 s) and 505 (the 4-step cells); chain `chain1025r` ended 19:29 PST rc 0; 40
+clips, 4 can seeds (4243, 4249, 4255, 4261) x dense and default x 5 cells, 1344x768, at ltx-rt 9cf21b09f31b, schedule
+as sulphur serves it (tau 1.13, 3 dense steps, pooled; `dddsssss` at 8 steps, `ddds` at 4). No further device job.
+- clips: /home/smarton/fasth3/data/t1025/out-land-9cf21b09f31b/<cell>/{dense,default}_s<seed>.mp4 (+ results.jsonl)
+- numbers: /home/smarton/fasth3/data/t1025/post/ (cells.txt, cells.json, can-tally.txt, can-marks-*-r{1,2}.json,
+  can-key.json, vb/, bg/); audio: /home/smarton/fasth3/data/t1007/post/audio/t1025-<cell>/audio.txt
+- sheet: /home/smarton/fasth3/private/sol-mystic-ref-sheet/m025/t2va-can/ (can/ the 40 blind pictures, crops/ the same
+  windows named, dense left, play/ 20 side-by-side clips 1288 px wide, bg/ the background pictures, old/ step 6)
+
+The look by the rule above (two AI readers on stills, 4 can pairs a cell; d = default worse, e = dense worse):
+- t2va-mystic-i2v-10s-8: reader 1 d=4 e=0, reader 2 d=4 e=0: FAIL
+- t2va-mystic-i2v-6s-8: reader 1 d=3 e=0, reader 2 d=3 e=1 (label): FAIL
+- t2va-mystic-t2v-10s-8: reader 1 d=1 e=0, reader 2 d=1 e=1: pass; VBench imaging within spread (+0.0002), background
+  rule cannot fail (0 of 4 pairs count): PASS, no code change
+- t2va-mystic-i2v-10s-4: both readers d=2 e=1: passes the look; background holds (ratio 1.05); VBench was still being
+  scored at this line
+- t2va-mystic-t2v-10s-4: reader 1 d=2 e=0, reader 2 d=3 e=0 (label): FAIL
+No seams or grid artifacts marked in any pair.
+
+Code (task branch ttp/t1025-..., base 9cf21b09f31b, 37 added lines, one cell a commit):
+- 84177bc268e start-frame 8 steps: Sol up to 6 s only (cell i2v-10s-8)
+- e228d1598d4 start-frame 8 steps: dense at every length, entry 0 (cell i2v-6s-8)
+- 983cab267a1 text 4 steps: Sol up to 6 s only, was 15 s (cell t2v-10s-4; 6 s itself was not looked at)
+Checks on 983cab267a1: six-file host suite 261 passed 1 skipped; Sol schedule file 222 passed; `ttp checks --target
+origin/ltx-rt` 4 of 4; each changed test row fails on its parent commit (run folder base-check-{1,2,3}.txt); opus
+review lane pass (ponytail.json). `ttp push --detach` started 19:46 PST (marker
+tt-project/state/pushes/t1025-20261130-034645-2886857.json).
+
+Clip times, timed clips (dense / default): i2v-10s-8 16.39 / 13.80 s; t2v-10s-8 16.05 / 13.37 s; i2v-6s-8 9.83 /
+8.74 s; i2v-10s-4 9.15 / 8.70 s; t2v-10s-4 8.93 / 8.34 s. The per-step reconcile is in cells.txt.
+
+Step 6 (one can pair a cell, seed 4243, clips already on disk, same two readers; post-old/can-tally.txt): the 0.75
+fuse's mystic-i2v-10s-8 is the one cell both readers mark against the default (d=1 e=0 each): it needs the 20-seed
+extension first. One reader against the default: 0.25 r2v-10s-8, 0.25 t2v-6s-8, 0.75 r2v-6s-8. The four t2va keyframe
+cells (last frame, first and last, 6 s and 10 s) have no can clip on disk. Nothing changed on one pair.
+
+Sent: sulphur note f9157c63cbe81fe6 (8-step result, 19:47 PST). Scoring streams vb1025-1..4 (detached, rc files in
+state/runs/3715/) fill post/vb/; `python_env/bin/python -I tt-project/t1025/first1025.py table` rewrites cells.txt.
+Next: landed note once the push ends; the 4-step note to sulphur once i2v-10s-4's VBench is in (imaging "lower" =
+the cell fails: one more commit lowering `("image", 4)`); result.json.
