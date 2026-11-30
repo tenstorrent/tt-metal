@@ -66,6 +66,17 @@ namespace ckernel {
 
 #if defined(ARCH_BLACKHOLE)
 
+namespace detail {
+// The full inits' pack setup: fully re-establish the packer for out_cb_id, with its HW config, its tile shape (pack
+// init) and the dest layout.
+template <bool fp32_dest_acc_en>
+ALWI void hadamard_h128_pack_init(const uint32_t out_cb_id) {
+    PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
+    PACK((llk_pack_init<ckernel::PackMode::Default>(out_cb_id)));
+    PACK((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
+}
+}  // namespace detail
+
 // clang-format off
 /**
  * Full initialization for the H128 Hadamard transform. Call once at the
@@ -100,10 +111,7 @@ ALWI void hadamard_h128_init(const uint32_t in_cb_id, const uint32_t h16_cb_id, 
     MATH((llk_math_hw_configure<fp32_dest_acc_en>(h16_cb_id, h16_cb_id)));
     MATH((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
 
-    // Fully re-establish the packer for out_cb_id: HW config, its tile shape (pack init) and the dest layout.
-    PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
-    PACK((llk_pack_init<ckernel::PackMode::Default>(out_cb_id)));
-    PACK((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
+    detail::hadamard_h128_pack_init<fp32_dest_acc_en>(out_cb_id);
 }
 
 // Reconfigure an already initialized kernel without resetting the math/pack
