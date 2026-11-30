@@ -239,7 +239,10 @@ the run before any stage (`tiers.stage_config`):
   every chunk's bad parts joined per chip, or a CCL or hang error is in the part's own last 40 log lines (before the
   readbacks); a chip that fails a chip-local part is not one, and a part that fails otherwise keeps `busbar_<name>`.
 - `busbar_parts`: `smoke`, `plain` or `full`, instead of `busbar_steps`: the tier's steps become the five parts of
-  `tiers.parts_plan` for that mode (`qb`, `mix`, `step`, `heavy`, `code`).
+  `tiers.parts_plan` for that mode (`qb`, `mix`, `step`, `heavy`, `code`); or an object of that `mode` and
+  `tiers.PART_KNOBS` (lengths, ops, trays, order with `hook:<name>` steps). Each part step writes
+  `busbar_<name>.json` (`ok`, `hung`, `link_fault`, `fails`) before its `after` hook call.
+- `galaxy_dir`: a directory whose programs the part steps run in place of `galaxy/`, for a caller that keeps its own.
 - `pair_s`, `sweep_s`: the links stage's seconds per pair test (default 10) and its sweep's cap (default 300, 0 turns
   the sweep off).
 - `end_delay_s`: seconds to wait after the end stage's `tt-smi -glx_reset`, before the tray power read.

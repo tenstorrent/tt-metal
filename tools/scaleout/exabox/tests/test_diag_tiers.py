@@ -174,6 +174,44 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual((cfg["end_delay_s"], cfg["known_dropped_tray"], cfg["i2c_lock"]), (60, 3, "/run/lock/i2c"))
         self.assertEqual(stage_config("{}"), {})
 
+    def test_busbar_parts_takes_a_mode_or_its_knobs(self):
+        self.assertEqual(stage_config('{"busbar_parts": "plain"}')["busbar_steps"], parts_plan("plain"))
+        cfg = stage_config('{"busbar_parts": {"mode": "full", "heavy_s": 90, "order": "heavy,pv"}}')
+        self.assertEqual(cfg["busbar_steps"], parts_plan("full", heavy_s=90, order="heavy,pv"))
+        for bad in (
+            '{"busbar_parts": {"mode": "plain", "nope": 1}}',
+            '{"busbar_parts": {"heavy_s": 9}}',
+            '{"busbar_parts": "plain", "busbar_steps": [{"name": "a", "quiet_s": 0, "load": "didt", "load_s": 1}]}',
+            '{"busbar_parts": {"mode": "plain", "shape": "h3-replay", "trays": "2"}}',
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+
+    def test_galaxy_dir_names_the_part_programs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):  # its programs are not there
+                stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": "plain"}}')
+            for f in ("ub0_repro.py", "chunk_load.py", "exalens_probe.py", "drop_shapes.py"):
+                (Path(tmp) / f).write_text("")
+            with self.assertRaises(ValueError):  # no readback programs
+                stage_config(f'{{"galaxy_dir": "{tmp}"}}')
+            for f in ("chunk_sched.py", "numeric_report.py"):
+                (Path(tmp) / f).write_text("")
+            parts = '{"mode": "plain", "shape": "h3-replay", "trays": "2"}'
+            cfg = stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": {parts}}}')
+            self.assertEqual(cfg["galaxy_dir"], str(Path(tmp).resolve()))
+            self.assertIn("--shape", cfg["busbar_steps"][0].argv + cfg["busbar_steps"][1].argv)
+            cwd = os.getcwd()
+            try:  # a relative dir is made absolute: the parts run from tt_metal, not from here
+                os.chdir(Path(tmp).parent)
+                rel = stage_config(f'{{"galaxy_dir": "{Path(tmp).name}"}}')["galaxy_dir"]
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(rel, str(Path(tmp).resolve()))
+        for bad in ('{"galaxy_dir": 1}', '{"galaxy_dir": "/no/such/dir"}'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+
     def test_start_clear_faults_is_a_flag_and_hook_captures_is_gone(self):
         self.assertIs(stage_config('{"start_clear_faults": true}')["start_clear_faults"], True)
         for bad in ('{"start_clear_faults": 1}', '{"start_clear_faults": "yes"}', '{"hook_captures": true}'):

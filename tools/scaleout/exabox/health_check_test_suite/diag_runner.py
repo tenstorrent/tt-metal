@@ -590,7 +590,9 @@ def run_diag(
                 busbar_phase,
                 "busbar",
                 FAIL,
-                lambda: run_busbar(tt_metal_path, steps, busbar_phase, bmc, hook, dry_run, logs_dir),
+                lambda: run_busbar(
+                    tt_metal_path, steps, busbar_phase, bmc, hook, dry_run, logs_dir, gdir=cfg.get("galaxy_dir")
+                ),
             )
         _finish(report, busbar_phase, t0, summary=True, all_skip_stays_skip=True)
         _end("busbar", busbar_phase)

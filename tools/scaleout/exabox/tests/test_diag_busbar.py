@@ -147,6 +147,32 @@ class TestPartsPlan(unittest.TestCase):
         with self.assertRaises(ValueError):
             parts_plan("sustained")
 
+    def test_the_callers_knobs_set_the_plan(self):
+        steps = parts_plan("plain", heavy_s=90, chunks="1,2", gap_ms=50, mm_throttle=3, order="mix,pv,heavy")
+        self.assertEqual([s.name for s in steps], ["mix", "pv", "heavy"])
+        mix, pv, heavy = steps
+        self.assertEqual(mix.argv[mix.argv.index("--chunk-min") + 1], "1,2")
+        self.assertEqual((pv.load, pv.argv, pv.load_s), ("hook:pv", (), 0))
+        self.assertEqual(parts_plan("plain", order="pv", hook_s={"pv": 240})[0].load_s, 240)
+        self.assertEqual(heavy.env, {"TT_MM_THROTTLE_PERF": "3"})
+        self.assertGreaterEqual(heavy.load_s, 90)
+        self.assertEqual(parts_plan("plain", mm_throttle=3)[-1].env or {}, {})  # code has no matmul to throttle
+
+    def test_a_bad_knob_or_order_is_refused(self):
+        for bad in (
+            {"heavy_s": -1},
+            {"chunks": 2},
+            {"nope": 1},
+            {"order": "qb,qb"},
+            {"order": "a-b"},
+            {"trays": "5"},
+            {"shape": "h3-replay"},
+            {"order": "pv", "hook_s": {"PV": 240}},  # a typo would make pv a 0 s step
+            {"hook_s": {"pv": 240}},
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                parts_plan("plain", **bad)
+
 
 class PartCase(BusbarCase):
     def setUp(self):
@@ -173,6 +199,46 @@ class TestPartRunner(PartCase):
         _, by = self.run_stage((self.prog("prog.py", "raise SystemExit(3)"),))
         self.assertEqual(by["busbar_p1"].status, FAIL)
 
+    def verdict(self) -> dict:
+        return json.loads((self.dir / "logs" / "busbar_p1.json").read_text())
+
+    def test_each_part_writes_its_verdict_for_the_hook(self):
+        self.run_stage((self.prog("prog.py", "print('done')"),))
+        v = self.verdict()
+        self.assertEqual((v["step"], v["ok"], v["hung"], v["link_fault"], v["fails"]), ("p1", True, False, False, []))
+        self.run_stage((self.prog("prog.py", "print('NUMERIC FAIL 81:00.0 (tray 2) chip 3: 2/9 mismatched')"),))
+        v = self.verdict()
+        self.assertEqual((v["ok"], v["hung"], v["link_fault"]), (False, False, False))
+        self.assertIn("NUMERIC FAIL 81:00.0", v["fails"][0])
+
+    def test_a_ccl_error_is_a_link_fault_in_the_verdict(self):
+        self.run_stage((self.prog("prog.py", "print('TT_THROW: AllGather timed out'); raise SystemExit(1)"),))
+        self.assertEqual(
+            (self.verdict()["ok"], self.verdict()["link_fault"]),
+            (False, busbar.link_fault(["TT_THROW: AllGather timed out"], self.dir / "none")),
+        )
+
+    def test_a_hung_part_writes_its_verdict_before_the_stage_ends(self):
+        step = self.prog("prog.py", "import time; print('Start sync device id: 6', flush=True); time.sleep(60)")
+        with mock.patch.multiple(busbar, BRINGUP_S=0.5, HANG_GRACE_S=0, capture_events=lambda *a: None):
+            _, by = self.run_stage((step,))
+        self.assertIn("busbar_hang", by)
+        v = self.verdict()
+        self.assertEqual((v["ok"], v["hung"]), (False, True))
+
+    def test_the_callers_galaxy_dir_runs_its_own_programs(self):
+        own = self.dir / "own"
+        own.mkdir()
+        (own / "chunk_sched.py").symlink_to(self.galaxy / "chunk_sched.py")
+        (own / "mine.py").write_text("print('mine')")
+        phase = Phase(name="busbar")
+        st = Step("p1", 0, "part", 1, argv=("mine.py",))
+        self.assertFalse(busbar.part_ok(st.argv))
+        self.assertTrue(busbar.part_ok(st.argv, own))
+        busbar.run_busbar(self.dir, (st,), phase, sensors.Bmc(), None, False, self.dir / "logs", self.sys, 0.02, own)
+        self.assertEqual({c.name: c.status for c in phase.checks}["busbar_p1"], PASS)
+        self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().strip(), "mine")
+
     def test_a_fail_line_fails_the_step_even_at_exit_0_and_names_the_line(self):
         step = self.prog("prog.py", "print('NUMERIC FAIL 81:00.0 (tray 2) chip 3: 2/9 mismatched')")
         _, by = self.run_stage((step,))
@@ -183,7 +249,7 @@ class TestPartRunner(PartCase):
     def test_the_readback_lines_join_the_log_and_can_fail_the_step(self):
         step = self.prog("prog.py", "print('ok')")
         lines = ["QUIET FAIL tray 3: chip(s) not at idle clock", "NUMERIC PASS tray 1"]
-        with mock.patch.object(busbar, "readback_lines", lambda argv, out: lines) as rb:
+        with mock.patch.object(busbar, "readback_lines", lambda argv, out, gdir=None: lines) as rb:
             _, by = self.run_stage((step,))
         self.assertEqual(by["busbar_p1"].status, FAIL)
         self.assertIn("QUIET FAIL tray 3", by["busbar_p1"].details)
@@ -295,7 +361,7 @@ class TestLinkFault(PartCase):
     def test_only_the_parts_own_last_lines_count_not_the_readbacks(self):
         step = self.prog("prog.py", "print('ok')")
         lines = ["CHUNK FAIL tray 2: Timed out while waiting for active ethernet core"]
-        with mock.patch.object(busbar, "readback_lines", lambda argv, out: lines):
+        with mock.patch.object(busbar, "readback_lines", lambda argv, out, gdir=None: lines):
             _, by = self.run_stage((step,))
         self.assertEqual(by["busbar_p1"].status, FAIL)
         self.assertNotIn("busbar_link_fault", by)

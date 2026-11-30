@@ -7,6 +7,8 @@ with the trays' HSCs polled throughout (HEALTH_CHECK.md, "Bus-bar stage"). A los
 writes its name and boot_id to LEG_FILE, which a reboot keeps, so the next run can say the host rebooted during it."""
 from __future__ import annotations
 
+import functools
+import importlib.util
 import json
 import os
 import re
@@ -56,6 +58,7 @@ XCHIP_RE = re.compile(r"Device (\d+) output differs from the other chips")
 SYNC_RE = re.compile(r"(Start|End) sync device id: (\d+)")
 SYS = Path("/sys")
 GALAXY_DIR = SUITE_DIR / "galaxy"  # the programs of a "part" step (tiers.parts_plan)
+READBACKS = ("chunk_sched.py", "numeric_report.py")  # the readback programs a galaxy_dir needs too
 READBACK_S = 60  # each readback report's own bound
 TAIL_LINES = 40  # the part's own last lines, where a CCL error shows
 CCL_ERR = re.compile(
@@ -116,21 +119,23 @@ def hook_load(load: str) -> str | None:
 IP_BY_LOAD = {"pcie_bw": "pcie", "allgather": "eth"}
 
 
-def part_ok(argv) -> bool:
-    """A part's argv is empty or a galaxy/ program with string args."""
+def part_ok(argv, gdir: Path | None = None) -> bool:
+    """A part's argv is empty or a program of ``gdir`` (galaxy/ unless the caller names its own) with string args."""
     return not argv or (
-        all(isinstance(a, str) for a in argv) and Path(argv[0]).name == argv[0] and (GALAXY_DIR / argv[0]).is_file()
+        all(isinstance(a, str) for a in argv)
+        and Path(argv[0]).name == argv[0]
+        and (Path(gdir or GALAXY_DIR) / argv[0]).is_file()
     )
 
 
-def part_cmd(tt_metal: Path, argv: tuple[str, ...], out: Path) -> tuple[list[str], dict]:
-    """(command, extra env) of a part step: its galaxy/ program under ttnn's python, {out} its output directory."""
+def part_cmd(tt_metal: Path, argv: tuple[str, ...], out: Path, gdir: Path | None = None) -> tuple[list[str], dict]:
+    """(command, extra env) of a part step: its ``gdir`` program under ttnn's python, {out} its output directory."""
     out.mkdir(parents=True, exist_ok=True)
     args = [a.replace("{out}", str(out)) for a in argv[1:]]
-    return [resolve_triage_python(tt_metal), str(GALAXY_DIR / argv[0]), *args], {}
+    return [resolve_triage_python(tt_metal), str(Path(gdir or GALAXY_DIR) / argv[0]), *args], {}
 
 
-def readback_lines(argv: tuple[str, ...], out: Path) -> list[str]:
+def readback_lines(argv: tuple[str, ...], out: Path, gdir: Path | None = None) -> list[str]:
     """The per-chip lines of a part's readbacks, which its log does not print: chunk_sched's report of its rows (NUMERIC,
     QUIET, CHUNK and L1 FAIL by BDF and tray) and, for a ub0_repro.py part, numeric_report's of its result."""
     cmds = []
@@ -142,7 +147,10 @@ def readback_lines(argv: tuple[str, ...], out: Path) -> list[str]:
     for c in cmds:
         try:
             r = subprocess.run(
-                [sys.executable, str(GALAXY_DIR / c[0]), *c[1:]], capture_output=True, text=True, timeout=READBACK_S
+                [sys.executable, str(Path(gdir or GALAXY_DIR) / c[0]), *c[1:]],
+                capture_output=True,
+                text=True,
+                timeout=READBACK_S,
             )
             lines += r.stdout.splitlines()
         except (
@@ -153,22 +161,26 @@ def readback_lines(argv: tuple[str, ...], out: Path) -> list[str]:
     return lines
 
 
-def _chunk_sched():
-    """galaxy/chunk_sched, the module whose report judges these rows (it imports only the standard library)."""
-    sys.path.insert(0, str(GALAXY_DIR))
-    try:
-        import chunk_sched
-    finally:
-        sys.path.remove(str(GALAXY_DIR))
-    return chunk_sched
+def _chunk_sched(gdir: Path | None = None):
+    """``gdir``'s chunk_sched, the module whose report judges these rows (it imports only the standard library)."""
+    return _load_sched(Path(gdir or GALAXY_DIR) / "chunk_sched.py")
 
 
-def link_fault(tail: list[str], rows: Path) -> bool:
+@functools.cache
+def _load_sched(path: Path):
+    """Loaded once per path: chunk_sched puts its own directory on sys.path each time it loads."""
+    spec = importlib.util.spec_from_file_location(f"chunk_sched_{abs(hash(str(path)))}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def link_fault(tail: list[str], rows: Path, gdir: Path | None = None) -> bool:
     """True when a failed part step is a CCL failure: chunk_sched's per-chip numeric over its rows names CCL parts
     alone on every chip that mismatched, or a CCL or hang error is in the part's own last lines, which count whatever
     the verify says. A chip that fails a chip-local part, or mismatches with no part named, is a numeric fault and
     spreads h3 to the others; a plain error is not a link fault."""
-    sched = _chunk_sched()
+    sched = _chunk_sched(gdir)
     verifies = []
     for ln in rows.read_text(errors="replace").splitlines() if rows.is_file() else ():
         try:
@@ -304,8 +316,10 @@ def run_busbar(
     logs_dir: Path,
     sys_root: Path = SYS,
     period: float = sensors.POLL_S,
+    gdir: Path | None = None,
 ) -> None:
-    """Run the bus-bar steps into ``phase``. The bricks are read once at idle; the poll reads only HSCs."""
+    """Run the bus-bar steps into ``phase``. The bricks are read once at idle; the poll reads only HSCs. A part step
+    runs its program from ``gdir`` (the caller's stage config galaxy_dir, else galaxy/)."""
     if dry_run:
         for st in steps:
             _add(phase, BUSBAR + st.name, SKIP, f"(dry) {st.load} {st.load_s} s")
@@ -328,7 +342,7 @@ def run_busbar(
         tp = sensors.read_power(bmc, bricks=False)  # trips already latched before the stage are not new
         pre = {k: set(h.flags) for k, h in tp.hsc.items() if h} if tp else {}
         poller.start()
-        _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root)
+        _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdir)
     finally:
         poll_stop.set()
         if poller.is_alive():
@@ -341,7 +355,7 @@ def run_busbar(
         os.kill(os.getpid(), signal.SIGTERM)  # the run was asked to end: pass it on, no later stage starts
 
 
-def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> None:
+def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdir=None) -> None:
     bdfs = sysfs_chip_bdfs(sys_root)
     _, missing0 = recount_chips(sys_root)
     links0, boot0 = links(sys_root), boot_id()
@@ -379,7 +393,9 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             status = "ok" if rc == 0 else "fail"
         else:
             cmd, env = (
-                part_cmd(tt_metal, st.argv, logs_dir / st.name) if st.argv else LOADS[st.load](tt_metal, st.load_s)
+                part_cmd(tt_metal, st.argv, logs_dir / st.name, gdir)
+                if st.argv
+                else LOADS[st.load](tt_metal, st.load_s)
             )
             env = {**env, **(st.env or {})}
             log(f"busbar {st.name}: {st.load} {st.load_s} s")
@@ -392,7 +408,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
         if (
             st.argv and status != "stopped"
         ):  # the readbacks join the log, where numeric_faults and the judgment read them
-            extra = readback_lines(st.argv, logs_dir / st.name)
+            extra = readback_lines(st.argv, logs_dir / st.name, gdir)
             if extra and log_path.exists():
                 with open(log_path, "a") as f:
                     f.writelines(ln + "\n" for ln in extra)
@@ -409,13 +425,14 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             kill_process_group(proc, STOP_GRACE_S)
             why = f"{chip or 'a chip'} hung in {st.name}, access stopped -> CHIP/BOARD (log {log_path})"
             _add(phase, BUSBAR_HANG, FAIL, why, data=data, parts=[chip] if chip else [], ip="asic")
+            part_verdict(st, logs_dir, data, why, hung=True)
             call_hook(hook, "after", st.name, "fail", logs_dir, False, tt_metal)
             break
         if status == "stopped":
             _add(phase, BUSBAR + st.name, WARN, f"stopped by SIGTERM at {st.name}")
             call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
-        bad = numeric_faults(text, bdfs)
+        bad, fault = numeric_faults(text, bdfs), False
         if bad:
             # The clock the load ran at and the stored vdd_min say whether a vdd_min raise can still fix it.
             vmin = stored_vdd_min()
@@ -429,7 +446,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             why = f"{st.load} {data['seconds']} s" + ("" if ok else f", failed (log {log_path})")
             if part_fails:
                 data["fails"], why = part_fails[:20], f"{st.name}: {part_fails[0]}"
-            if not ok and st.argv and link_fault(tail, logs_dir / st.name / "rows.jsonl"):
+            fault = not ok and bool(st.argv) and link_fault(tail, logs_dir / st.name / "rows.jsonl", gdir)
+            if fault:
                 _add(
                     phase,
                     BUSBAR_LINK_FAULT,
@@ -440,11 +458,13 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
                 )
             else:
                 _add(phase, BUSBAR + st.name, PASS if ok else FAIL, why, data=data, ip=IP_BY_LOAD.get(st.load, "other"))
+        passed = status == "ok" and not bad and not part_fails
+        part_verdict(st, logs_dir, data, why, link=fault, fails=part_fails, ok=passed)
         call_hook(
             hook,
             "after",
             st.name,
-            "pass" if status == "ok" and not bad and not part_fails else "fail",
+            "pass" if passed else "fail",
             logs_dir,
             False,
             tt_metal,
@@ -452,6 +472,15 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
         lost, sel0 = _after_step(phase, st.name, missing0, links0, sel0, sys_root)
         if lost:
             break
+
+
+def part_verdict(st, logs_dir: Path, data: dict, why: str, hung=False, link=False, fails=(), ok=False) -> None:
+    """A part step's verdict, busbar_<step>.json in the logs directory, written before the hook's after event reads it:
+    step, ok, hung, link_fault, fails (its FAIL lines), seconds, why and log. A step that is not a part writes none."""
+    if st.argv:
+        out = {"step": st.name, "ok": ok, "hung": hung, "link_fault": link, "fails": list(fails)[:20]}
+        out |= {"seconds": data["seconds"], "why": why, "log": str(logs_dir / f"busbar_{st.name}.log")}
+        (logs_dir / f"busbar_{st.name}.json").write_text(json.dumps(out) + "\n")
 
 
 def _after_step(phase, step, missing0, links0, sel0, sys_root) -> tuple[bool, list | None]:
