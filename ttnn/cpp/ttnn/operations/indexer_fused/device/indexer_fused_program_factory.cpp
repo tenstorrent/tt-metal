@@ -908,6 +908,10 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
         c[cm::SCRATCH_ADDR] = scratch.address();
     }
     // Scratch-backed CBs, found by CB index and re-pointed on every hit: a per-call scratch is a new Buffer each call.
+    // No early return on a repeated hit: the descriptor factory contract allows no shared variables to hold a
+    // record, the public CircularBuffer exposes no address or Buffer to compare, and a CB keeps the Buffer* it was
+    // pointed at (CircularBufferConfig::shadow_global_buffer), so skipping the re-point after a same-address
+    // per-call scratch would leave it on a freed Buffer.
     for (const auto& circular_buffer : program.circular_buffers()) {
         if (!circular_buffer->globally_allocated()) {
             continue;

@@ -77,7 +77,7 @@ Tensor indexer_fused_scratch_tensor(
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt);
 
 // The checks of ttnn.indexer_fused (the support contract and the caller errors) without planning, allocating or
-// dispatching: what the Python package's validate() did. Throws what ttnn.indexer_fused throws for those checks.
+// dispatching: what the Python package's validate function did. Throws what ttnn.indexer_fused throws for those checks.
 void indexer_fused_check_call(
     const Tensor& hidden_states,
     const Tensor& qr,

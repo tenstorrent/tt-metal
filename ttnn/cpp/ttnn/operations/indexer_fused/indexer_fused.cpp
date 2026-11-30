@@ -39,7 +39,9 @@ struct Resolved {
 
 [[noreturn]] void value_error(const std::string& message) { throw std::invalid_argument(message); }
 
-void refuse_unless(bool supported, std::string_view axis, const std::string& value, std::string_view allowed) {
+// The value is formatted only when the call is refused: a supported call builds no string.
+template <typename Value>
+void refuse_unless(bool supported, std::string_view axis, const Value& value, std::string_view allowed) {
     if (!supported) {
         throw UnsupportedAxisValue(fmt::format("indexer_fused: {}={} not in SUPPORTED {}", axis, value, allowed));
     }
@@ -147,21 +149,19 @@ Resolved resolve(
     const int64_t links = num_links.has_value() ? *num_links : static_cast<int64_t>(l_disc);
 
     // SUPPORTED, in the Python's axis order.
-    refuse_unless(
-        hidden_states.dtype() == DataType::BFLOAT16, "dtype", fmt::format("{}", hidden_states.dtype()), "[BFLOAT16]");
+    refuse_unless(hidden_states.dtype() == DataType::BFLOAT16, "dtype", hidden_states.dtype(), "[BFLOAT16]");
     refuse_unless(
         wq_b.dtype() == DataType::BFLOAT8_B || wq_b.dtype() == DataType::BFLOAT16,
         "weight_dtype",
-        fmt::format("{}", wq_b.dtype()),
+        wq_b.dtype(),
         "[BFLOAT8_B, BFLOAT16]");
-    refuse_unless(
-        hidden_states.layout() == Layout::TILE, "layout", fmt::format("{}", hidden_states.layout()), "[TILE]");
+    refuse_unless(hidden_states.layout() == Layout::TILE, "layout", hidden_states.layout(), "[TILE]");
     refuse_unless(
         topology == Topology::Linear || topology == Topology::Ring,
         "topology",
-        fmt::format("{}", static_cast<int>(topology)),
+        static_cast<int>(topology),
         "[Linear, Ring]");
-    refuse_unless(links == 1 || links == 2, "num_links", fmt::format("{}", links), "[1, 2]");
+    refuse_unless(links == 1 || links == 2, "num_links", links, "[1, 2]");
 
     if (links > l_disc) {
         value_error(fmt::format("indexer_fused: num_links={} but only {} usable link(s) per hop", links, l_disc));
