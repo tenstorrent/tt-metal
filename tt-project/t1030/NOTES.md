@@ -86,16 +86,33 @@ The look is an AI's, on 2x crops of frames 150-155 (six frames side by side), no
   `exacttxt` stages only write text: run them with `python_env/bin/python` directly.
 - Commits: 57788ccab78 (verdicts, exacttxt stage).
 
+### 22:30-22:40 PST
+
+- Coordinator's update of 22:30 PST: note to sulphur sent (id fdacdd188d10d2ff); LADDER.txt must reconcile the ladder's
+  0.134 with the shift table's 0.163 and say on line 1 at how many forwards the seed-6 face holds (exact and served apart),
+  then the LCM row.
+- `post_enc.sh` (detached `post_enc`, ended rc 0): the same render in three encodes, `ladder/shimmer_by_encode.jsonl`.
+  served 4 forwards: 0.283 lossless, 0.160 x264 ultrafast crf 20 (the pipeline's export preset; the shift table's own
+  export of these settings reads 0.163), 0.134 medium crf 20 (the page's copy). served 12 forwards: 0.197 / 0.128 / 0.100.
+  exact 12 forwards: 0.168 / 0.111 / 0.086. So the encoder hides part of the frame-to-frame noise, medium more than
+  ultrafast; the render itself is the noisiest. The number that compares with the chat agent's 0.163 and full H3's 0.062
+  is the pipeline-preset one.
+- Host-state Euler (approximations.md item a3) against device-state, exact settings, 4 forwards: PSNR 28.68 dB (luma 26.98),
+  `ladder/psnr_exact_4f_device_state_vs_host_state.txt`; shimmer 0.133 against 0.131; the face is broken the same way.
+- `post_enc2.sh` (detached `post_enc2`, log and rc in the run folder): the pipeline-preset number of the other ladder
+  clips, same jsonl. `post_exact.py page` prints both numbers a row.
+- Ladder look (AI, `look/zoom.py` sheets `z_lad_*.jpg`, each tile a 130 px box of the 2x crop at 400 px): seed 6 `no` in
+  all nine clips: horizontal streaks 2-3 px high across the eye and mouth band, changing frame to frame. exact 12 forwards
+  is the nearest (one face in all six frames, blotches and glasses come and go). The 12-forward renders show another
+  figure (dark hood), the LCM-like ones another composition (stone door frame). Case 4 `yes` in all six clips.
+- EXACT.txt lines 8 and 10 corrected in `exact_verdict.json` (the tighter zoom shows fainter streaks in the exact
+  4-forward face, not none; 12 forwards is the nearest to a face but does not pass, 8 does not either).
+
 ## Next steps
 
-1. Ladder once `post1030b.rc` exists (about 22:38 PST): zoom the face strips
-   (`python_env/bin/python /home/smarton/fasth3/data/t1030/look/zoom.py <out.jpg> <label>=<ladder/stills/<stem>_face_f150-155_2x.jpg> ...`),
-   look by the face rule, write `ladder_verdict.json` (keys: first_line, summary, rule, faces {<stem, e.g.
-   exact_s6_8f>: yes/no}, notes [..]), `post_exact.py page` (index.html, LADDER.txt, EXACT.txt), then
-   `ttp note "result: ladder ..."`. LADDER.txt says first that the tree has no LCM sampler (the `_lcm` clips use this
-   task's own host-side step, unverified against ComfyUI's `sample_lcm`). Record: the 4-forward verdict of this model
-   at 10 s was never finished (tasks 893 and 948 are held on the user's study pause).
-2. Shimmer of the lossless sources (see above), one line in LADDER.txt's notes.
-3. Final hand-off: remove `"1030"` from `harness/bin/fasth3-blx04-ranks.json` (commit in the harness repository),
+1. Once `post_enc2.rc` exists: write `ladder_verdict.json` (first_line, summary, rule, faces, notes),
+   `python_env/bin/python tt-project/t1030/post_exact.py page` (index.html, LADDER.txt, EXACT.txt), then
+   `ttp note "result: ladder ..."`.
+2. Final hand-off: remove `"1030"` from `harness/bin/fasth3-blx04-ranks.json` (commit in the harness repository),
    `ttp obligation receipt o278`, ledger entries #6715 and #6716 stay as recorded. The card's two-pass build is task
    1033's (update of 21:50 PST): nothing of it here.

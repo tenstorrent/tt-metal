@@ -141,6 +141,7 @@ def sheets(argv):
 def page():
     v = json.loads((HERE / "ladder_verdict.json").read_text())
     shim = {r["clip"]: r for r in rows(LAD / "shimmer.jsonl")}
+    enc = {r["what"]: r for r in rows(LAD / "shimmer_by_encode.jsonl")}  # post_enc.sh, post_enc2.sh
     res = {}
     for label in ("served", "exact"):
         res.update({r["name"]: r for r in rows(OUT / f"4dd5215c522c-{label}/results.jsonl") if "render_s" in r and "error" not in r})
@@ -150,8 +151,11 @@ def page():
         face = v["faces"].get(dst.stem, "not judged")
         sig = ", ".join(f"{x:g}" for x in r.get("video_sigmas") or [])
         what = f"{CASES[case]}, {f} forwards, {label} settings, {r.get('sampler', 'euler (device)') if arm else 'euler (device)'}"
-        table.append(f"{what}: shimmer {s.get('shimmer')} | face holds: {face} | render seconds {r.get('render_s')} | sigmas {sig}")
-        html.append(f"<tr><td><b>{what}</b><br>sigmas {sig}<br>shimmer {s.get('shimmer')} (worst tenth {s.get('shimmer_p90')})<br>"
+        u = enc.get(f"{src.stem} ultrafast crf 20", {}).get("shimmer", "not measured")
+        table.append(f"{what}: shimmer {u} in the pipeline's export preset, {s.get('shimmer')} in the page's copy | face holds: {face} | "
+                     f"render seconds {r.get('render_s')} | sigmas {sig}")
+        html.append(f"<tr><td><b>{what}</b><br>sigmas {sig}<br>shimmer {u} in the pipeline's export preset (x264 ultrafast crf 20: "
+                    f"compares with the shift table), {s.get('shimmer')} in this page's copy (worst tenth {s.get('shimmer_p90')})<br>"
                     f"face holds: {face}<br>render {r.get('render_s')} s</td><td><video src='{dst.name}' controls preload='none' "
                     f"width='480' poster='stills/{dst.stem}_frame152.jpg'></video></td><td><a href='stills/{dst.stem}_face_f150-155_2x.jpg'>"
                     f"<img src='stills/{dst.stem}_face_f150-155_2x.jpg' width='900' loading='lazy'></a></td></tr>")
@@ -160,8 +164,10 @@ def page():
                                     "td{vertical-align:top;padding:6px;border-top:1px solid #ccc}</style><h1>10Eros-Max v1.0 Turbo, "
                                     f"dense, 10 s: the step ladder</h1><p>{v['summary']}</p><p>Face rule (written before any crop was "
                                     f"opened): {v['rule']}</p><p>The yes/no is an AI's look at the crops of frames 150-155, not a "
-                                    "person's. Clips here are x264 crf 20 copies of lossless renders; shimmer is measured on these "
-                                    "copies.</p><table>" + "".join(html) + "</table>" + looks + "\n")
+                                    "person's. Clips here are x264 medium crf 20 copies of lossless renders. The encoder smooths part of "
+                                    "the frame-to-frame noise away, so each row gives two shimmer numbers: of the same render in the "
+                                    "pipeline's export preset (the one to set beside the shift table and full H3's 0.062) and of this "
+                                    "page's copy.</p><table>" + "".join(html) + "</table>" + looks + "\n")
     text = [v["first_line"], *table, "", "Face rule (written before any crop was opened): " + v["rule"],
             "The yes/no is an AI's look at the crops of frames 150-155, not a person's.", "", *v["notes"]]
     (TOP / "LADDER.txt").write_text("\n".join(text) + "\n")
