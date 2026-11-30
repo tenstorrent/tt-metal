@@ -52,6 +52,8 @@ CHUNK = 32
 # 0.35 ms a layer for one token, 1.13 -> ~0.5 for a verify step. GLM_PP_KDA_FUSED_DECODE=0: the composite ttnn ops
 # (fp32 state)
 KDA_FUSED_DECODE = os.environ.get("GLM_PP_KDA_FUSED_DECODE", "1") not in ("0", "", "false")
+# prefill: carry the state chunk by chunk (0: the log-step Hillis-Steele scan)
+KDA_SEQ_SCAN = os.environ.get("GLM_PP_KDA_SEQ_SCAN", "1") not in ("0", "", "false")
 KDA_FUSED_ONORM = os.environ.get("GLM_PP_KDA_FUSED_ONORM", "1") not in ("0", "", "false")
 
 
@@ -150,6 +152,30 @@ def _mm(ctx, a, b, **kw):
     return ttnn.matmul(a, b, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM, **kw)
 
 
+def _log_scan(ctx, M, cvec, s0, h, n, d):
+    """Entry states by a Hillis-Steele scan over the chunk maps (log2(n) rounds of batched matmuls)."""
+    # inclusive scan over chunks: (M, c)[j] <- (M[j] M[j-s], M[j] c[j-s] + c[j])
+    s = 1
+    while s < n:
+        m_hi = ttnn.slice(M, (0, s, 0, 0), (h, n, d, d))
+        m_lo = ttnn.slice(M, (0, 0, 0, 0), (h, n - s, d, d))
+        c_hi = ttnn.slice(cvec, (0, s, 0, 0), (h, n, d, d))
+        c_lo = ttnn.slice(cvec, (0, 0, 0, 0), (h, n - s, d, d))
+        new_m = _mm(ctx, m_hi, m_lo)
+        new_c = ttnn.add(_mm(ctx, m_hi, c_lo), c_hi)
+        M = ttnn.concat([ttnn.slice(M, (0, 0, 0, 0), (h, s, d, d)), new_m], dim=1)
+        cvec = ttnn.concat([ttnn.slice(cvec, (0, 0, 0, 0), (h, s, d, d)), new_c], dim=1)
+        s *= 2
+
+    # chunk exit states S_j = Mcum_j s0 + ccum_j; entry states shift by one chunk
+    s_exit = _mm(ctx, ttnn.reshape(M, (h, n * d, d)), s0)
+    s_exit = ttnn.add(ttnn.reshape(s_exit, (h, n, d, d)), cvec)
+    s_final = ttnn.reshape(ttnn.slice(s_exit, (0, n - 1, 0, 0), (h, n, d, d)), (h, d, d))
+    s0_4d = ttnn.reshape(s0, (h, 1, d, d))
+    s_in = s0_4d if n == 1 else ttnn.concat([s0_4d, ttnn.slice(s_exit, (0, 0, 0, 0), (h, n - 1, d, d))], dim=1)
+    return s_final, s_in
+
+
 def kda_core(ctx: TPContext, consts: _Consts, q, k, v, g, beta, s0):
     """q, k, v, g: fp32 ``[h, N, 32, d]`` (q, k L2-normalized, q scaled by d^-0.5); beta: fp32 ``[h, N, 32, d]``
     (the per-head input gate broadcast over the head dim); s0: fp32 ``[h, d, d]``.
@@ -193,25 +219,26 @@ def kda_core(ctx: TPContext, consts: _Consts, q, k, v, g, beta, s0):
     M = ttnn.subtract(ttnn.multiply(consts.eye_k(n, d), decay_col), _mm(ctx, k_end, W, transpose_a=True))
     cvec = _mm(ctx, k_end, Uv, transpose_a=True)
 
-    # inclusive scan over chunks: (M, c)[j] <- (M[j] M[j-s], M[j] c[j-s] + c[j])
-    s = 1
-    while s < n:
-        m_hi = ttnn.slice(M, (0, s, 0, 0), (h, n, d, d))
-        m_lo = ttnn.slice(M, (0, 0, 0, 0), (h, n - s, d, d))
-        c_hi = ttnn.slice(cvec, (0, s, 0, 0), (h, n, d, d))
-        c_lo = ttnn.slice(cvec, (0, 0, 0, 0), (h, n - s, d, d))
-        new_m = _mm(ctx, m_hi, m_lo)
-        new_c = ttnn.add(_mm(ctx, m_hi, c_lo), c_hi)
-        M = ttnn.concat([ttnn.slice(M, (0, 0, 0, 0), (h, s, d, d)), new_m], dim=1)
-        cvec = ttnn.concat([ttnn.slice(cvec, (0, 0, 0, 0), (h, s, d, d)), new_c], dim=1)
-        s *= 2
-
-    # chunk exit states S_j = Mcum_j s0 + ccum_j; entry states shift by one chunk
-    s_exit = _mm(ctx, ttnn.reshape(M, (h, n * d, d)), s0)
-    s_exit = ttnn.add(ttnn.reshape(s_exit, (h, n, d, d)), cvec)
-    s_final = ttnn.reshape(ttnn.slice(s_exit, (0, n - 1, 0, 0), (h, n, d, d)), (h, d, d))
-    s0_4d = ttnn.reshape(s0, (h, 1, d, d))
-    s_in = s0_4d if n == 1 else ttnn.concat([s0_4d, ttnn.slice(s_exit, (0, 0, 0, 0), (h, n - 1, d, d))], dim=1)
+    if KDA_SEQ_SCAN:
+        # chunk by chunk, S_j = M_j S_{j-1} + c_j: n small batched matmuls (the log-step scan below copies the whole
+        # [h, n, d, d] maps every round)
+        s_cur = ttnn.reshape(s0, (h, 1, d, d))
+        entries = [s_cur]
+        for j in range(n):
+            mj = ttnn.slice(M, (0, j, 0, 0), (h, j + 1, d, d))
+            cj = ttnn.slice(cvec, (0, j, 0, 0), (h, j + 1, d, d))
+            s_cur = ttnn.add(_mm(ctx, mj, s_cur), cj)
+            ttnn.deallocate(mj)
+            ttnn.deallocate(cj)
+            entries.append(s_cur)
+        ttnn.deallocate(M)
+        ttnn.deallocate(cvec)
+        s_final = ttnn.reshape(entries[-1], (h, d, d))
+        s_in = entries[0] if n == 1 else ttnn.concat(entries[:-1], dim=1)
+        for e in entries[1:-1]:
+            ttnn.deallocate(e)
+    else:
+        s_final, s_in = _log_scan(ctx, M, cvec, s0, h, n, d)
 
     U = ttnn.subtract(Uv, _mm(ctx, W, s_in))
     o = ttnn.add(_mm(ctx, qd, s_in), _mm(ctx, intra, U))
