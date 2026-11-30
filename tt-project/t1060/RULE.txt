@@ -1,0 +1,29 @@
+t1060 rule for 'main differs from ltx-rt', written 2026-11-30 13:32 PST, before the main build has finished and
+before any main clip exists, is opened or is scored. Never rewritten; a later change goes below as a dated addendum.
+
+Compared: per model (HyperFlow 8 forwards, LightX2V at its own step count) and seed (42, 43), the clip from tt-metal
+main (a98a1131f38f, its defaults: all-dense attention, agmm balanced) against the clip of the ltx-rt tree from the same
+prompt, seed, start noise (same sha256), length and size. The ltx-rt reference arm is the all-dense exact-math arm;
+the ltx-rt default arm is a second row. One export only: lossless frames. The /v1 encode is an extra row, never
+mixed into the table.
+
+1. PSNR (first pass, never the verdict on the fine noise): luma PSNR of main against ltx-rt, mean over the frames.
+   35 dB or more: the same picture. 25 to 35 dB: the same scene, different fine detail. Under 25 dB: the two
+   trees drew different pictures from the same noise (stated, with the frame where they part), and the two
+   measures below are then compared as numbers of each clip, not pixel against pixel.
+2. Fine noise, the two measures on each clip:
+   T = finenoise.py tex_ratio (whole frame), F = bandnoise.py band b1 (1-3 px) flicker in the fur window
+   (amount A and the whole-frame pair are reported beside it).
+   'differs' = on both seeds, in the same direction, main's T is more than 4% away from ltx-rt's T
+   (the arms of one model on ltx-rt spread 2%: 0.469 to 0.478), or main's F is more than 15% away from ltx-rt's F.
+   Otherwise: 'same'.
+   'weaker on main' = differs, main lower.  'stronger on main' = differs, main higher.
+   'ABSENT on main' = on seed 42 main's T is at or below Chili's 0.447 and main's F is at or below Chili's 2.13,
+   while the ltx-rt clip of the same model is above on at least one of them. Only one of the two at or below
+   Chili's: 'weaker', the measure named. If ltx-rt's own clip of that model is already at or below Chili's on both,
+   the model does not show the artifact on either tree and the row says so.
+3. The sheets (look.py at the fur and the shelf edge) are an AI look on stills and are reported as such; they can
+   confirm a number, they do not overrule it.
+4. What the verdict means: 'same' on both models: the fine noise is not from ltx-rt's changes (upstream of them:
+   the model port shared by both trees, the weights, or the models themselves). 'weaker' or 'ABSENT' on main:
+   the cause is among ltx-rt's changes since the merge base 504644efadce, and the next bisect is over those.
