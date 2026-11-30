@@ -8,9 +8,9 @@ setup.jsonl records it). One process, one model load, warmup=False, yuv420, the 
 ladder: 896x512 packs onto the 33536 rung, 1024x576 and 1056x608 onto 48896, 1344x768 onto 76800.
 
 Labels (T1048_LABEL; run1048.sh picks the model file and the math):
-  turbo-lr   10Eros-Max v1.0 Turbo, the tree's default math: 896x512 at 8 then 6 forwards, the 1344x768 controls (8
-             forwards, and 6 forwards on the alley clip: the other 6-forward dense controls are turbo6-served's), then
-             1024x576 and 1056x608 at 8 then 6 forwards
+  turbo-lr   10Eros-Max v1.0 Turbo, the tree's default math: 896x512 at 8 then 6 forwards, the 1344x768 controls at 8
+             and 6 forwards (rendered by job 703, see RELABEL-j703.txt in the label's folder), then 1024x576 and
+             1056x608 at 8 then 6 forwards
   mystic-lr  Mystic 0.25, the tree's default math, 8 forwards: 896x512, the 1344x768 controls, 1024x576, 1056x608
   turbo-r4   row 4: Turbo, exact math (the five exactness switches, set by run1048.sh), dense, 1344x768, the hedgehog
              (case 4) at seeds 42 and 43, at 8, 12, 16 and 24 forwards
@@ -78,7 +78,7 @@ def _block(size, forwards, cases=FIVE):
 if PART == "r4":
     CLIPS = [c for f in (8, 12, 16, 24) for c in _block("1344x768", f, (("4", 42), ("4", 43)))]
 elif FILE == "turbo":
-    CLIPS = _block("896x512", 8) + _block("896x512", 6) + _block("1344x768", 8) + _block("1344x768", 6, (("a", 6),))
+    CLIPS = _block("896x512", 8) + _block("896x512", 6) + _block("1344x768", 8) + _block("1344x768", 6)
     CLIPS += [c for size in ("1024x576", "1056x608") for f in (8, 6) for c in _block(size, f)]
 else:
     CLIPS = [c for size in ("896x512", "1344x768", "1024x576", "1056x608") for c in _block(size, 8)]
@@ -173,6 +173,11 @@ def test_t1048(mesh_device):
         bucket_ladder=LADDER,
     )
     assert pipeline._lowres_weights() == WEIGHTS, pipeline._lowres_weights()
+    # The tree snaps an explicit height and width to the 768-short-edge canvas of their aspect ratio
+    # (_resolve_explicit_canvas): job 703 rendered 1344x768 under every size name. The low-resolution row needs the
+    # canvas as asked, so the snap is switched off on this pipeline object only (the pipeline file is not touched),
+    # and every clip's video rows and frame size are checked against the size it is named by.
+    pipeline._resolve_explicit_canvas = lambda height, width: (int(height), int(width))
     assert (pipeline.video_shift, pipeline.audio_shift) == (12.0, 3.0), (pipeline.video_shift, pipeline.audio_shift)
     requested = pipeline._requested_sol_schedule()
     assert requested is not None, "the tree default for this pipeline is dense: the dense proof assumes Sol attention"
@@ -323,14 +328,20 @@ def test_t1048(mesh_device):
             error = AssertionError(f"{name}: {len(steps)} forwards ran, not {forwards}")
         if error is None and req.get("dense_steps", [])[-forwards:] != [True] * forwards:
             error = AssertionError(f"{name}: dense flags {req.get('dense_steps')}")
+        rows = 72576 * width * height // (1344 * 768)  # 18 latent frames of (height / 16) x (width / 16)
+        if error is None and req.get("noise_shape", [None])[0] != rows:
+            error = AssertionError(f"{name}: the pipeline drew {req.get('noise_shape')} video rows, {size} has {rows}")
+        if error is None and keep:
+            video = out.video
+            video = video.result() if hasattr(video, "result") else video
+            if tuple(video.shape[1:]) != (height * 3 // 2, width):
+                error = AssertionError(f"{name}: frames {tuple(video.shape)}, not {size}")
         if error is None and any("low-res first stage" in line for line in lines):
             error = AssertionError(f"{name}: a low-res stage ran: {[x for x in lines if 'low-res' in x][:2]}")
         if error is not None:
             rec["error"] = f"{type(error).__name__}: {error}"[:800]
         elif keep:
             t = time.perf_counter()
-            video = out.video
-            video = video.result() if hasattr(video, "result") else video
             video = np.ascontiguousarray(video)  # the decoded frames, raw, before any encode
             video.tofile(ROOT / "frames" / f"{name}.yuv.tmp")
             os.replace(ROOT / "frames" / f"{name}.yuv.tmp", ROOT / "frames" / f"{name}.yuv")
