@@ -298,3 +298,21 @@ note, the note to sulphur, `ttp obligation receipt o278`, hand off done.
 - Budget: about 3.3 USD of 50 left after this run; the clip-look wake and the final wake need about 3.
 
 Next wake and final wake: as written under "State at 03:55 PST", plus the shimser series on the free-running clip.
+
+## State at 04:30 PST 11-30 (run 3788, woken by the under-use alarm on go1029r)
+
+- Not a dead job: driver pid 842522 and the reference (pid 3093600, state R) are alive; forward 3 logged block
+  25 of 50 at 04:17 PST. The shared cores 16-31 and 48-63 are full (load 116: four scoring processes, task
+  1039's job, test runs of other projects), so the reference got about 4 CPUs of the 16 it asked for and a
+  block went from 155-236 s to 470 s. No new result in this run.
+- Set `ttp detach --idle-ok "<why>" tt-project/state/runs/3758/go1029r.rc` so the alarm stops waking a worker
+  for this (each such wake costs about 1 USD). In its place the wait's probe wakes when go1029r.log gets no new
+  line for 150 min.
+- Likely (240 s a block) / conservative (470 s a block) times, PST: forward 3 line 06:00 / 07:35; forward 4
+  line 09:20 / 14:10; step D (`deliver4/crops.ready`) 10:30 / 16:00; tf2 13:55 / 22:35; tf3 and PARITY.txt
+  17:20 / 05:10 on 12-01. The 13:00 PST due of o278 is missed for PARITY.txt; the step-D look is the first answer.
+- Budget: about 1.8 USD of 50 left after this run. The step-D wake (look, shimser, result note) fits; the
+  final write-up does not (about 4 USD more). At the step-D wake, with under 1 USD left after the look note:
+  hand off done with a `continue:` follow-up holding the final wake's steps from "State at 03:55 PST".
+- Ways to shorten it, for the coordinator: fewer of our CPU jobs on the shared cores while this runs; or tf2
+  and tf3 on exabox CPUs (results at `$D/tf2/tf2.pt` and `$D/tf3/tf3.pt` before step E make the driver skip them).
