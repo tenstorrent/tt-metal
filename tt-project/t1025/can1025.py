@@ -8,7 +8,7 @@ drawn, to check the can is inside it (WIN moves a pair's window, the same for bo
 can1025.py sbs <group>  writes the playable side-by-side clips (dense left, Sol right, labelled, 1288 px wide, no
 audio) to <sheet>/play/, and can1025.py open <group> the same windows with the arms named (dense left) to
 <sheet>/crops/: both only after that group's marks are in.
-Groups: i8, t8 (this task's 8-step cells: start frame; text), i4, t4 (its 4-step cells), old (step 6: the can pair of
+Groups: i8, i68, t8 (this task's 8-step cells: start frame 10 s; 6 s; text), i4, t4 (its 4-step cells), old (step 6: the can pair of
 8-step cells already on disk, in <sheet>/old/ and <post>-old/).
 Run: tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1025/can1025.py [overview|sbs|open] <group>
 """
@@ -30,7 +30,8 @@ SHEET, POST = Path("/home/smarton/fasth3/private/sol-mystic-ref-sheet/m025/t2va-
 CAN = (4243, 4249, 4255, 4261)
 # group -> [(pair prefix, clip folder, (dense stem, default stem), seeds)]
 GROUPS = {
-    "i8": [(c, NEW / c, ("dense", "default"), CAN) for c in ("t2va-mystic-i2v-10s-8", "t2va-mystic-i2v-6s-8")],
+    "i8": [("t2va-mystic-i2v-10s-8", NEW / "t2va-mystic-i2v-10s-8", ("dense", "default"), CAN)],
+    "i68": [("t2va-mystic-i2v-6s-8", NEW / "t2va-mystic-i2v-6s-8", ("dense", "default"), CAN)],
     "t8": [("t2va-mystic-t2v-10s-8", NEW / "t2va-mystic-t2v-10s-8", ("dense", "default"), CAN)],
     "i4": [("t2va-mystic-i2v-10s-4", NEW / "t2va-mystic-i2v-10s-4", ("dense", "default"), CAN)],
     "t4": [("t2va-mystic-t2v-10s-4", NEW / "t2va-mystic-t2v-10s-4", ("dense", "default"), CAN)],
