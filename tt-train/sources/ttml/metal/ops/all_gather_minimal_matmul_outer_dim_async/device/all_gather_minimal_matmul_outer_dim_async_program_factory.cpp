@@ -132,9 +132,9 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
     const ttnn::Tensor& gathered_tensor = tensor_args.gathered_tensor;
     const ttnn::Tensor& pgb = tensor_args.persistent_gather_buffer;
     const ttnn::Tensor& output_tensor = tensor_return_value;
-    // The matmul's first operand is in0 and its second in1: the gathered tensor is in1 (dim=-1) or in0 (dim=-2), and
+    // The matmul's first operand is in0 and its second in1: the gathered tensor is in0 with gather_in0, else in1 and
     // the input is the other one.
-    const bool gather_in0 = operation_attributes.gather_in0();
+    const bool gather_in0 = operation_attributes.gather_in0;
     const ttnn::Tensor& in0_tensor = gather_in0 ? gathered_tensor : input_tensor;
     const ttnn::Tensor& in1_tensor = gather_in0 ? input_tensor : gathered_tensor;
     const auto& config = operation_attributes.config;
@@ -169,7 +169,7 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
     const bool transpose_b = operation_attributes.transpose_b;
     // in0 is stored [M, K] and in1 [N, K] (transpose_b) or [K, N]; the buffer has the whole gathered operand's shape.
     const uint32_t K = in0_tensor.padded_shape()[-1];
-    // dim=-1: all leading dims of the input fold into M.
+    // Without gather_in0 all leading dims of the input fold into M.
     const uint32_t M = gather_in0 ? pgb.padded_shape()[-2] : input_tensor.physical_volume() / K;
     const uint32_t N = (gather_in0 ? input_tensor : pgb).padded_shape()[transpose_b ? -2 : -1];
     const uint32_t M_tiles = M / tt::constants::TILE_HEIGHT;
@@ -744,7 +744,7 @@ void AllGatherMinimalMatmulOuterDimAsyncProgramFactory::override_runtime_argumen
     const AllGatherMinimalMatmulOuterDimAsyncInputs& tensor_args,
     ttnn::Tensor& tensor_return_value) {
     // Only buffer and semaphore addresses change between cache hits.
-    const bool gather_in0 = operation_attributes.gather_in0();
+    const bool gather_in0 = operation_attributes.gather_in0;
     const uint32_t input_addr = tensor_args.input_tensor.buffer()->address();
     const uint32_t gathered_addr = tensor_args.gathered_tensor.buffer()->address();
     const uint32_t in0_addr = gather_in0 ? gathered_addr : input_addr;

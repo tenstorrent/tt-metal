@@ -24,8 +24,8 @@ namespace {
 constexpr std::string_view kOp = "all_gather_minimal_matmul_outer_dim_async";
 
 // Where K and the outer dimension (M of the first operand, N of the second) sit in the input's and the gathered
-// tensor's shapes. The first operand is stored [M, K] and the second [N, K] with transpose_b, else [K, N]; dim=-2
-// makes the gathered tensor the first operand, dim=-1 the second.
+// tensor's shapes. The first operand is stored [M, K] and the second [N, K] with transpose_b, else [K, N]. The
+// gathered tensor is the first operand with gather_in0 and the second one without it.
 struct OperandDims {
     bool gather_in0;
     int input_outer;
@@ -37,7 +37,7 @@ struct OperandDims {
 OperandDims operand_dims(
     const ttml::metal::ops::all_gather_minimal_matmul_outer_dim_async::AllGatherMinimalMatmulOuterDimAsyncParams&
         attrs) {
-    const bool gather_in0 = attrs.gather_in0();
+    const bool gather_in0 = attrs.gather_in0;
     const int in1_outer = attrs.transpose_b ? -2 : -1;
     const int in1_k = attrs.transpose_b ? -1 : -2;
     return {
@@ -70,12 +70,6 @@ void AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::validate_on_program_cac
     check_same_device(g, x, kOp, "gathered", "input");
     check_same_device(pgb, x, kOp, "persistent_gather_buffer", "input");
 
-    TT_FATAL(
-        attrs.dim == -1 || attrs.dim == -2,
-        "{}: dim must be -1 (the gathered tensor is the second operand, sharded along its columns) or -2 (it is the "
-        "first operand, sharded along its rows), got {}.",
-        kOp,
-        attrs.dim);
     const OperandDims dims = operand_dims(attrs);
     const auto& x_shape = x.logical_shape();
     const auto& g_shape = g.logical_shape();
@@ -104,11 +98,11 @@ void AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::validate_on_program_cac
     }
     TT_FATAL(
         x_shape[dims.input_k] == g_shape[dims.gathered_k],
-        "{}: inner dimensions must match: input K={} vs gathered K={} (dim={}, transpose_b={})",
+        "{}: inner dimensions must match: input K={} vs gathered K={} (gather_in0={}, transpose_b={})",
         kOp,
         x_shape[dims.input_k],
         g_shape[dims.gathered_k],
-        attrs.dim,
+        attrs.gather_in0,
         attrs.transpose_b);
     TT_FATAL(
         x_shape[dims.input_outer] > 0 && x_shape[dims.input_k] > 0 && g_shape[dims.gathered_outer] > 0,
@@ -299,7 +293,7 @@ std::vector<TensorTopology> AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::
     TensorTopology input_label = x.tensor_topology();
     // What the second operand gives the output is its N, as the output's last dim. So a label that shards the second
     // operand along N (dim -2 of [N, K], dim -1 of [K, N]) moves to the output's last dim: the input's label with
-    // dim=-2, and with dim=-1 what the gathered tensor's label keeps on the mesh axes the op does not gather over.
+    // gather_in0, and without it what the gathered tensor's label keeps on the mesh axes the op does not gather over.
     // The first operand's batch dims and M sit at the same positions in the output, so its label holds as it is.
     const ttnn::Tensor& in1 = dims.gather_in0 ? x : g;
     TensorTopology& in1_label = dims.gather_in0 ? input_label : gathered_label;
@@ -334,7 +328,7 @@ ttnn::Tensor ttml_all_gather_minimal_matmul_outer_dim_async(
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     uint32_t num_links,
     bool transpose_b,
-    int32_t dim) {
+    bool gather_in0) {
     using OperationType =
         ttml::metal::ops::all_gather_minimal_matmul_outer_dim_async::AllGatherMinimalMatmulOuterDimAsyncDeviceOperation;
     // The ring size below comes from the input's mesh, before validation runs.
@@ -367,7 +361,7 @@ ttnn::Tensor ttml_all_gather_minimal_matmul_outer_dim_async(
             .num_links = num_links,
             .semaphores = multi_device_global_semaphore,
             .transpose_b = transpose_b,
-            .dim = dim},
+            .gather_in0 = gather_in0},
         OperationType::tensor_args_t{
             .input_tensor = input_tensor,
             .gathered_tensor = gathered_tensor,
