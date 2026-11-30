@@ -26,7 +26,7 @@ def main():
             json.dump(p["live"], open(__import__("os").environ["FAKE_D_LIVE"], "w"))
             print(f"FAKE_D live switch {p['live']}", flush=True)
             continue
-        rid = 5000 + i
+        rid = int(_os.environ.get("FAKE_D_RID0", "5000")) + i  # (pfrate 11-30: record sets with requested request ids)
         ids = np.take(base, p.get("ids_from", 0) + np.arange(p["n"]), mode="wrap")
         if p.get("sys"):  # shared system prompt: the first `sys` tokens are the same for every conversation (as AgentX)
             k_ = min(int(p["sys"]), int(p["n"]))
@@ -57,7 +57,7 @@ def main():
         for j in range(i + 1, len(plan)):
             if "live" in plan[i] or "live" in plan[j] or plan[i].get("ids_from") != plan[j].get("ids_from"):
                 continue  # only requests of the same conversation (same ids) can share records
-            a, b = rx.kept.get(5000 + i, {}), rx.kept.get(5000 + j, {})
+            a, b = rx.kept.get(int(_os.environ.get("FAKE_D_RID0", "5000")) + i, {}), rx.kept.get(int(_os.environ.get("FAKE_D_RID0", "5000")) + j, {})
             same = diff = 0
             for k in a:
                 if k[0] == 0 or k not in b:
