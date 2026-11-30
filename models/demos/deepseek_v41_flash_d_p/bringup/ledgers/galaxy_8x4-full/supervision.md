@@ -1730,3 +1730,10 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 20:52 heartbeat: P1.1 attempt 3 localizing: real compute differences (moe_head repeat diffs at L24/28/32/36; first differing layer state L37 window); a 5120 probe is exact; current lead: main's LLK change on ADDR_MOD_7 (ops must restore the slot; kernels relying on another op's init). RAM used 69 GB; / 87G free.
 - 21:19 heartbeat: P1.1 attempt 3 localized to the indexer top-k (topk_large_indices fork: stale LLK copy vs main's LLK rework / ADDR_MOD_7 restore rule); factory aligned to stock except the K'512 extension; rebuilt; determinism probe running. RAM used 64 GB; / 87G free.
 - 21:51 P1.1 attempt 3: OV-89 (readback race) DISAGREED with evidence and closed: syncs everywhere change nothing; real compute nondeterminism; at 5120 too (first differing layer 24/28, re-index layers; later served states differ). DS41-415 corrected by the agent. Work continues on the indexer top-k fork.
+- 21:51 P1.1 PASS -> a4a2644508b, ACCEPTED (diff reviewed). Root cause DS41-416: the topk_large_indices fork's K'512
+  (unfused) body enables SFPU index tracking and never clears it; on the rebased main the next program on those cores
+  (the re-index layers' moe_head) inherits it and routes 1-3 rows differently run to run. Fix: reset the SFPU config at
+  the kernel's end (+ main's #63526 mesh binding); outputs unchanged. Also kept: indexer_score / sdpa kernel API ports.
+  Baseline (8192, 40 layers): determinism 0.0 / states 0.0; err_final_hidden 0.1336 / 0.2422 (last), 0.1405 / 0.2586
+  (from0); top-5 1.0; cold no-rebuild PASS. Perf vs EH.L (results/P1.1_vs_EH.L.md): device ms within +-1.5 at 20 of 21
+  rungs; FLAG 4x1792s p786432 +1.9 ms (history_gather 1.20 -> 3.95; 4x2k same rung -1.5): re-measured by P1.2's ladder.
