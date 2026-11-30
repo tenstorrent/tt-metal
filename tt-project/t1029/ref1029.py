@@ -473,6 +473,9 @@ def cmd_decode(a):
     torch.set_num_threads(a.threads)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    if (out / f"{a.name}.defer").exists():  # run 3812: the driver's step F is put off until the forwards are done
+        log(f"decode {a.name}: put off by {out / (a.name + '.defer')}")
+        sys.exit(3)
     packing, _ = tree_modules(a.tree)
     s = shapes(a.frames)
     rows = torch.load(a.rows)

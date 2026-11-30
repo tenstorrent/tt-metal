@@ -74,11 +74,32 @@ def judge(state_d, state_r, vel_d, vel_r, x0_d, x0_r):
     return {"verdict": verdict(vel, x0, ch), "velocity": vel, "x0": x0, "state": st, "channels": ch}
 
 
+def decided(r):
+    """The measures that put a row at its word (the limits of verdict()); empty for 'matches'."""
+    v, x, c = r["velocity"], r["x0"], r["channels"]
+    lim = {"departs": (0.97, 0.25, None, 0.15, 0.85, 1.15), "drifts": (0.99, 0.15, 0.99, 0.05, 0.95, 1.05)}.get(r["verdict"])
+    if not lim:
+        return ""
+    pcc, rel, x0, gap, lo, hi = lim
+    hits = []
+    if v["pcc"] < pcc:
+        hits.append(f"velocity PCC {v['pcc']:.4f} < {pcc}")
+    if v["rel_err"] > rel:
+        hits.append(f"velocity rel err {v['rel_err']:.3f} > {rel}")
+    if x0 is not None and x["pcc"] < x0:
+        hits.append(f"x0 PCC {x['pcc']:.4f} < {x0}")
+    if c["mean_gap_max"] > gap:
+        hits.append(f"a channel's mean off by {c['mean_gap_max']} std > {gap}")
+    if c["std_ratio_min"] < lo or c["std_ratio_max"] > hi:
+        hits.append(f"a channel's std ratio outside {lo}-{hi}")
+    return " [decided by: " + "; ".join(hits) + "]"
+
+
 def line(tag, row):
     """One note line of a forward's row (video and audio apart)."""
     def part(name, r):
         v, c = r["velocity"], r["channels"]
-        return (f"{name} {r['verdict']}: velocity PCC {v['pcc']:.4f}, rel err {v['rel_err']:.3f}, PSNR {v['psnr_db']} dB, "
+        return (f"{name} {r['verdict']}{decided(r)}: velocity PCC {v['pcc']:.4f}, rel err {v['rel_err']:.3f}, PSNR {v['psnr_db']} dB, "
                 f"max abs diff {v['max_abs']:.3f}; x0 PCC {r['x0']['pcc']:.4f}; state PCC {r['state']['pcc']:.5f}; "
                 f"channel mean gap <= {c['mean_gap_max']} std, std ratio {c['std_ratio_min']}-{c['std_ratio_max']} "
                 f"(std device {c['std_device']}, reference {c['std_reference']})")

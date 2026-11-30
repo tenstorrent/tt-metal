@@ -362,3 +362,32 @@ Next wake and final wake: as written under "State at 03:55 PST", plus the shimse
   07:13 PST, 11:00 if blx04 runs forward 3 too / 12:30.
 - Next wake (`deliver4/crops.ready`): the look, as under "State at 03:55 PST" plus the shimser series. Final wake
   (`tf23.ready`): as there. Each exabox job is in `$D/xb/notes.sent` and `/data/smarton/fasth3/alloc.log`.
+
+## State at 07:40 PST 11-30 (run 3812)
+
+- Nothing was restarted. `go1029n` (driver, run 3794) and `xb1029` (the exabox asker) keep their work.
+- Forward 4 free-running: block 46/50 at 07:36:55 PST (blocks 126-143 s; two of 308 s at 07:17-07:28 PST while
+  other tasks' work shared the cores). The driver writes `tf4/fwd4.line` and sends its note itself.
+- Forward 3 audio: 'departs' stands by the rule. The measure is the channel-mean limit (a channel's mean off by
+  0.1614 std > 0.15); its velocity numbers alone are inside 'matches' (PCC 0.9920, rel err 0.127), x0 PCC 0.9836
+  is 'drifts'. Note sent 07:38 PST (`tf4/notes.sent`). `cmp1029.py` now names the deciding measures in every
+  line (`decided()`, `[decided by: ...]`); `tf4/fwd2.line` and `tf4/fwd3.line` were rewritten with it from the
+  stored numbers (no number changed).
+- Exabox: no Slurm job was ever submitted for forward 3 (`xb1029.state`: only refusals). a07u08 was allocated to
+  another user until about 07:00 PST, then failed the cluster's fabric health check and is drained since 07:36
+  PST (`IDLE+DRAIN`, reason `prolog:hc:245658:smi_snapshot`); a07u02 drained the same way; a08u08 drained;
+  a06u08 and a08u02 allocated. So forward 3 from the device's input runs on blx04 after forward 2. `xb1029` gives
+  up at `tf2/tf2.json` or 09:30 PST and removes `tf3/exabox.active`; the driver's step E waits on that marker
+  only for forward 3, so nothing is lost.
+- Step F of the driver (a torch VAE decode of the device's 4 s latents, 25-52 min) is put off so the checks from
+  the device's input start right after the clips: `ref1029.py decode` exits 3 at once when
+  `<out>/<name>.defer` exists, and `$D/dec4/dev4a_torch.defer` exists. The verdict does not need F: decode and
+  export were judged on the 10 s clip (23:05 PST 11-29). To run it later: remove the marker and run the F lines
+  of `go1029n.sh` by hand.
+- Times, likely / conservative (PST): forward 4 line 07:47 / 08:00; torch clip (`deliver4/crops.ready`) and the
+  look 08:20 / 08:50; forward-2 check 10:05 / 10:45; forward-3 check 11:40 / 12:35; PARITY.txt 11:50 / 12:45.
+  A forward-2 check that departs ends it at once (PARITY.txt then, match: no).
+- Next wake (`deliver4/crops.ready`): read `tf4/fwd4.line`, `deliver4.json`, `deliver4/shimmer.jsonl` (same size,
+  same encode, with its `export:` line), look at `deliver4/face-strip.png` (an AI look), run the shimser series
+  on the torch clip through `harness/bin/fasth3-cpu`, send the `result:` note. Final wake (`tf23.ready`): as
+  under "State at 03:55 PST".
