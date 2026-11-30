@@ -639,7 +639,7 @@ TEST_P(MimirCacheScopedLock, RingWrap) {
         << (consumer[abi::kStatusFirstMismatchWord] & 0xFF) << ": " << lock_status_detail(consumer);
     const uint32_t slot_words = kRingSlotLines * abi::kWordsPerLine;
     const std::vector<uint32_t> region_words =
-        read_cce_tl1(device, cce_index, region_offset, kRingSlots * slot_words * sizeof(uint32_t));
+        read_cce_tl1(device, cce_index, region_offset, abi::kRegionBytes + kGuardBytes);
     for (uint32_t slot = 0; slot < kRingSlots; ++slot) {
         const uint32_t last_round = kRingRounds - kRingSlots + slot;
         for (uint32_t word = 0; word < slot_words; ++word) {
@@ -647,6 +647,8 @@ TEST_P(MimirCacheScopedLock, RingWrap) {
                 << label << ": host view of slot " << slot << " word " << word;
         }
     }
+    EXPECT_TRUE(std::equal(region_guard.begin(), region_guard.end(), region_words.begin() + abi::kRegionBytes / 4))
+        << label << ": guard after the probe region was overwritten";
 }
 
 // A producer hart on the sibling CCE stores NEW to every probe word and the published flag in this CCE's TL1 by SPA,
@@ -719,6 +721,10 @@ TEST_P(MimirCacheScopedLock, NonSnoopingProducer) {
         kSiblingSpaWritesSnooped ? new_values : sentinel_values(abi::kOldBase),
         new_values,
         "consumer");
+    const std::vector<uint32_t> region_words =
+        read_cce_tl1(device, cce_index, layout.region_offset, abi::kRegionBytes + kGuardBytes);
+    EXPECT_TRUE(std::equal(region_guard.begin(), region_guard.end(), region_words.begin() + abi::kRegionBytes / 4))
+        << label << ": guard after the probe region was overwritten";
 }
 
 INSTANTIATE_TEST_SUITE_P(
