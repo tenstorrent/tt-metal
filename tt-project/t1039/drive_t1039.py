@@ -11,6 +11,8 @@ the model file (run1039.sh sets it) and the clips:
   v1t        10Eros-Max v1.0 Turbo, every forward dense at full resolution (H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0):
              8 forwards, seeds 42-44 x cases 1-4 x Euler and LCM; then 6 forwards, seed 42 x cases 1-4 x both.
   mystic     Mystic 0.25, dense: 8 then 6 forwards, seed 42 x cases 1-4 x Euler and LCM.
+             Then Euler alone at 8 forwards, seeds 43-44 x cases 1-4: RULES.txt takes a one-seed cell's S and L
+             from the 8-forward Euler clips of its own model file.
   v1tsol     v1.0 Turbo with the tree's default attention (H3_SOL_ATTN unset: Sol-Attn for these jobs), LCM only:
              8 forwards, seeds 42-44 x cases 1-4; 6 forwards, seed 42 x cases 1-4. Compared with v1t's LCM clips.
   mysticsol  Mystic 0.25 with serving's Sol settings (H3_SOL_ATTN=1, tau 1.13, 3 dense steps), LCM only:
@@ -67,7 +69,7 @@ LABELS = {
     "mystic": (
         policy.EROS_MAX_V1_TURBO_MYSTIC_025,
         DENSE,
-        _pairs(8, (42,), ("eu", "lcm")) + _pairs(6, (42,), ("eu", "lcm")),
+        _pairs(8, (42,), ("eu", "lcm")) + _pairs(6, (42,), ("eu", "lcm")) + _pairs(8, (43, 44), ("eu",)),
     ),
     "v1tsol": (
         policy.EROS_MAX_V1_TURBO,
