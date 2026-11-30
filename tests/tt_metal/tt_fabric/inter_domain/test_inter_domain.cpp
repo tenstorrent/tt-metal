@@ -595,6 +595,7 @@ void run(Mode mode) {
                     x = nx;
                 }
             }
+            step("landed");  // other meshes' traffic may still cross these routers until every process has received
             const auto after = packets_sent(*mesh, node_of);
             std::map<std::pair<FabricNodeId, FabricNodeId>, uint64_t> measured;
             for (const auto& [key, count] : after) {
