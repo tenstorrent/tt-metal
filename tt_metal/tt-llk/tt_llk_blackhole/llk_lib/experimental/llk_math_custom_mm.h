@@ -13,6 +13,7 @@
 #include "ckernel_template.h"
 #include "cmath_common.h"
 #include "experimental/llk_custom_mm_common.h"
+#include "experimental/llk_math_mm_throttle_pad.h"
 #include "llk_assert.h"
 
 using namespace ckernel;
@@ -27,7 +28,7 @@ using namespace ckernel::math;
 //         (custom_mm_tile_rows of the CustomMmDestLayout each)
 // kt_dim: any integer from 1 to 256 (inclusive)
 // fidelity: LoFi only
-// throttle: not supported
+// throttle: MM_THROTTLE 1-6 (LLK_MM_PAD_MASK bit 0x1), see custom_mm_emit_throttled_narrow_core and llk_math_mm_throttle_pad.h
 
 /**
  * @brief Whether ct_dim output tiles from dst_index fit in the DEST sync region.
@@ -133,8 +134,92 @@ inline void custom_mm_configure_narrow_addrmod()
         .set(ADDR_MOD_0); // Move to the next face in inner dimension, F1 of in1 with or without transpose
 }
 
+// Throttle (MM_THROTTLE, LLK_MM_PAD_MASK bit 0x1). A full in1 tile is 4 MVMULs: the replay holds the first three
+// with the level's NOPs between them (llk_mm_throttle_emit_3mvmul_sequence) and the MOP or the execute issues the
+// fourth. A narrow in1 tile is 2 MVMULs: the replay holds the first with NOPs on both sides and the MOP or the execute
+// issues the second, so at level 6 two MVMULs take 8 issue slots (25%). The finalize sequence (moves, ELWADDs) is
+// issued inline after them instead of from the replay.
+constexpr std::uint32_t custom_mm_throttle_narrow_nops_before()
+{
+    constexpr int level = llk_mm_throttle_level();
+    return level >= 6 ? 3 : level >= 5 ? 2 : level >= 3 ? 1 : 0;
+}
+
+constexpr std::uint32_t custom_mm_throttle_narrow_nops_after()
+{
+    // NOPs per narrow tile: level 1, 2 -> 1 (67%), 3 -> 2 (50%), 4 -> 3 (40%), 5 -> 4 (33%), 6 -> 6 (25%)
+    constexpr int level           = llk_mm_throttle_level();
+    constexpr std::uint32_t total = level >= 6 ? 6 : level == 5 ? 4 : level == 4 ? 3 : level == 3 ? 2 : level >= 1 ? 1 : 0;
+    return total - custom_mm_throttle_narrow_nops_before();
+}
+
+constexpr std::uint32_t custom_mm_throttle_narrow_replay_len()
+{
+    return 1 + custom_mm_throttle_narrow_nops_before() + custom_mm_throttle_narrow_nops_after();
+}
+
+inline void custom_mm_emit_throttled_narrow_core()
+{
+    for (std::uint32_t i = 0; i < custom_mm_throttle_narrow_nops_before(); i++)
+    {
+        TTI_NOP;
+    }
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_0, 0 /*dst*/); // F0 @ F0 => 0
+    for (std::uint32_t i = 0; i < custom_mm_throttle_narrow_nops_after(); i++)
+    {
+        TTI_NOP;
+    }
+}
+
+// The finalize of a full in1 tile after its fourth MVMUL, as recorded in custom_mm_configure_mop's replay.
+inline void custom_mm_emit_finalize_tail(const std::uint32_t operandB_face_r_dim, const bool last_tile)
+{
+    TTI_MOVD2B(0, 32, ADDR_MOD_5, p_movd2a::MOV_4_ROWS, 0 + 8);
+    TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8);
+    if (operandB_face_r_dim == 8)
+    {
+        TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
+        TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
+    }
+    TTI_ZEROSRC(0, 1, 0, 1);
+    TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+    if (last_tile)
+    {
+        TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+    }
+    else
+    {
+        TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+    }
+}
+
+// The finalize of a narrow in1 tile after its second MVMUL, as recorded in custom_mm_configure_narrow_mop's replay.
+inline void custom_mm_emit_narrow_finalize_tail(const std::uint32_t operandB_face_r_dim, const bool last_tile)
+{
+    TTI_MOVD2B(0 /*dest_32b_lo*/, 32 /*src*/, ADDR_MOD_5, p_movd2a::MOV_4_ROWS, 0 + 8 /*dst*/);
+    if (operandB_face_r_dim == 8)
+    {
+        TTI_MOVD2B(0 /*dest_32b_lo*/, 0 + 4 /*src*/, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4 /*dst*/);
+    }
+    TTI_ZEROSRC(0 /*zero_val*/, 1 /*write_mode*/, 0 /*bank_mask*/, 1 /*src_mask*/);
+    if (last_tile)
+    {
+        TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+    }
+    else
+    {
+        TTI_ELWADD(1 /*clear_dvalid*/, 1 /*dest_accum_en*/, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0 /*dst*/);
+    }
+}
+
 inline void custom_mm_configure_narrow_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
 {
+    if constexpr (llk_mm_throttle_enabled<1>())
+    {
+        load_replay_buf(ckernel::math::replay_buf_offset, custom_mm_throttle_narrow_replay_len(), [] { custom_mm_emit_throttled_narrow_core(); });
+    }
+    else
+    {
     load_replay_buf(
         ckernel::math::replay_buf_offset,
         custom_mm_replay_buf_len(operandB_face_r_dim, CUSTOM_MM_NARROW_IN1_NUM_FACES),
@@ -160,9 +245,12 @@ inline void custom_mm_configure_narrow_mop(const std::uint32_t operandB_face_r_d
             // Partial in dest + split partial in SrcB (row 32) => final output face in dest (clear only SrcA as B is reused)
             TTI_ELWADD(1 /*clear_dvalid*/, 1 /*dest_accum_en*/, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0 /*dst*/);
         });
+    }
 
-    // The single top MVMUL from the replay buffer, then the end of tile or block MVMULs as in custom_mm_configure_mop
-    const std::uint32_t mvmul_base      = lltt::replay_insn(ckernel::math::replay_buf_offset + 0, 1 /*length*/);
+    // The single top MVMUL from the replay buffer (with its NOPs when throttled), then the end of tile or block MVMULs
+    // as in custom_mm_configure_mop
+    constexpr std::uint32_t narrow_mvmul_replay_len = llk_mm_throttle_enabled<1>() ? custom_mm_throttle_narrow_replay_len() : 1;
+    const std::uint32_t mvmul_base      = lltt::replay_insn(ckernel::math::replay_buf_offset + 0, narrow_mvmul_replay_len);
     const std::uint32_t mvmul_end_tile  = TT_OP_MVMUL(p_setrwc::CLR_A, 0 /*instr_mod19*/, ADDR_MOD_2, 0 /*dst*/);
     const std::uint32_t mvmul_end_block = TT_OP_MVMUL(p_setrwc::CLR_AB, 0 /*instr_mod19*/, ADDR_MOD_3, 0 /*dst*/);
 
@@ -176,6 +264,14 @@ inline void custom_mm_configure_narrow_mop(const std::uint32_t operandB_face_r_d
 template <bool split_acc>
 inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
 {
+    constexpr std::uint32_t mvmul_replay_len = llk_mm_throttle_enabled<1>() ? llk_mm_throttle_3mvmul_replay_len() : 3;
+
+    if constexpr (llk_mm_throttle_enabled<1>())
+    {
+        load_replay_buf(ckernel::math::replay_buf_offset, mvmul_replay_len, [] { llk_mm_throttle_emit_3mvmul_sequence(); });
+    }
+    else
+    {
     load_replay_buf(
         ckernel::math::replay_buf_offset,
         custom_mm_replay_buf_len(operandB_face_r_dim, TILE_NUM_FACES),
@@ -217,9 +313,10 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
             // F1 partial in dest + F1 split partial in SrcB (row 48) => final F1 in dest (clear only SrcA as B is reused)
             TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
         });
+    }
 
-    // Top 3 MVMUL instructions from the replay buffer
-    const std::uint32_t mvmul_base = lltt::replay_insn(ckernel::math::replay_buf_offset + 0, 3);
+    // Top 3 MVMUL instructions (with interleaved NOPs when throttled) from the replay buffer
+    const std::uint32_t mvmul_base = lltt::replay_insn(ckernel::math::replay_buf_offset + 0, mvmul_replay_len);
     // F1 @ F3 => 16 (24 if split_acc) (clear only SrcA as SrcB is reused)
     const std::uint32_t mvmul_end_tile = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
     // F1 @ F3 => 16 (24 if split_acc) (clear both SrcA and SrcB as this is the end if the block)
@@ -319,7 +416,27 @@ inline void _llk_math_custom_mm_(
         TTI_MOP(1, 0, 0);
     }
 
-    if constexpr (finalize)
+    if constexpr (finalize && llk_mm_throttle_enabled<1>())
+    {
+        // Throttled, the replay holds only the MVMUL core: issue the last MVMUL and the finalize sequence inline
+        const bool narrow                   = custom_mm_narrow(in1_num_faces);
+        const std::uint32_t core_replay_len = narrow ? custom_mm_throttle_narrow_replay_len() : llk_mm_throttle_3mvmul_replay_len();
+        for (std::uint32_t i = 0; i < ct_dim; i++)
+        {
+            const bool last_tile = i == ct_dim - 1;
+            lltt::replay(ckernel::math::replay_buf_offset, core_replay_len);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+            if (narrow)
+            {
+                custom_mm_emit_narrow_finalize_tail(operandB_face_r_dim, last_tile);
+            }
+            else
+            {
+                custom_mm_emit_finalize_tail(operandB_face_r_dim, last_tile);
+            }
+        }
+    }
+    else if constexpr (finalize)
     {
         // Run the full replay ct_dim - 1 times as it has the full finalization sequence for cases where SrcB is reused
         for (std::uint32_t i = 0; i < ct_dim - 1; i++)

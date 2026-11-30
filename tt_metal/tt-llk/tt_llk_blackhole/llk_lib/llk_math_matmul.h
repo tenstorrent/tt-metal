@@ -455,10 +455,10 @@ inline void matmul_configure_mop(
 /**
  * @brief Emit one throttled MVMUL sequence for a full 32x32 tile, interleaving NOPs to cap matmul throughput.
  *
- * Each Level specialization (1..5) uses a different NOP-to-MVMUL ratio, yielding progressively lower throughput
- * (Level 1 ~73% of max down to Level 5 ~33%).
+ * Each Level specialization (1..6) uses a different NOP-to-MVMUL ratio, yielding progressively lower throughput
+ * (Level 1 ~73% of max down to Level 6 ~25%).
  *
- * @tparam Level: Throttle level, values = <1/2/3/4/5>
+ * @tparam Level: Throttle level, values = <1/2/3/4/5/6>
  */
 template <int Level>
 void run_throttled_sequence();
@@ -723,6 +723,181 @@ inline void matmul_configure_mop_throttled(
     tmp.program();
 }
 
+template <int THROTTLE_LEVEL>
+constexpr std::uint32_t get_throttled_3mvmul_replay_buf_len()
+{
+    static_assert((THROTTLE_LEVEL > 0) && (THROTTLE_LEVEL <= 6), "MM throttling only enabled for THROTTLE_LEVEL={1,2,3,4,5,6}");
+    return (THROTTLE_LEVEL == 1) ? 4 : (THROTTLE_LEVEL == 2) ? 5 : (THROTTLE_LEVEL == 3) ? 7 : (THROTTLE_LEVEL == 4) ? 9 : (THROTTLE_LEVEL == 5) ? 11 : 15;
+}
+
+template <int THROTTLE_LEVEL, std::uint8_t AM0, std::uint8_t AM1, std::uint8_t AM2>
+inline void run_throttled_3mvmul_sequence()
+{
+    static_assert((THROTTLE_LEVEL > 0) && (THROTTLE_LEVEL <= 6), "MM throttling only enabled for THROTTLE_LEVEL={1,2,3,4,5,6}");
+    if constexpr (THROTTLE_LEVEL == 1)
+    {
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM0, 0);
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM1, 0);
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM2, 0);
+    }
+    else if constexpr (THROTTLE_LEVEL == 2)
+    {
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM0, 0);
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM1, 0);
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM2, 0);
+    }
+    else if constexpr (THROTTLE_LEVEL == 3)
+    {
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM0, 0);
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM1, 0);
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM2, 0);
+        TTI_NOP;
+    }
+    else if constexpr (THROTTLE_LEVEL == 4)
+    {
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM0, 0);
+        TTI_NOP;
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM1, 0);
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM2, 0);
+        TTI_NOP;
+        TTI_NOP;
+    }
+    else if constexpr (THROTTLE_LEVEL == 5)
+    {
+        TTI_NOP;
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM0, 0);
+        TTI_NOP;
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM1, 0);
+        TTI_NOP;
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM2, 0);
+        TTI_NOP;
+        TTI_NOP;
+    }
+    else // THROTTLE_LEVEL == 6
+    {
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM0, 0);
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM1, 0);
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM2, 0);
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+    }
+}
+
+/**
+ * @brief Build a self-contained throttled MOP for supported tiny-tile geometries (e.g. flash_kda's 1x32 @ 32x32
+ *        and 32x32 @ 1x32). Unlike the full 32x32 throttled MOP, the programmed MOP always walks all fidelity
+ *        phases itself, so _llk_math_matmul_ runs ckernel_template::run() once (llk_matmul_throttled_mop_live = false).
+ * @return True if a throttled MOP was programmed; false if the caller should fall back to matmul_configure_mop.
+ */
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL>
+inline bool matmul_configure_mop_throttled_tiny(
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t in0_tile_r_dim,
+    const std::uint32_t in0_tile_c_dim,
+    const std::uint32_t in1_tile_r_dim,
+    const std::uint32_t in1_tile_c_dim,
+    const bool partial_face)
+{
+    constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
+    const bool reuse_a           = ct_dim >= rt_dim;
+    const bool is_in0_16x32      = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
+    const bool is_in1_32x16      = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
+    const bool is_in0_32x16      = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim <= FACE_C_DIM);
+    const bool is_in1_16x32      = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
+
+    // 4-MVMUL tiny tiles: full throttled sequence fits in the 16-entry FPU replay window (up to 16 slots at level 6).
+    if ((is_in1_32x16 && is_in0_16x32) || (!is_in1_32x16 && (is_in0_16x32 || is_in0_32x16) && partial_face))
+    {
+        constexpr std::uint32_t replay_buf_len = get_throttled_3mvmul_replay_buf_len<THROTTLE_LEVEL>() + 1;
+        static_assert(ckernel::math::replay_buf_offset + replay_buf_len <= ckernel::REPLAY_BUF_SIZE, "throttled tiny-tile replay exceeds FPU replay buffer");
+
+        load_replay_buf(
+            ckernel::math::replay_buf_offset,
+            replay_buf_len,
+            [is_in1_32x16, reuse_a]
+            {
+                if (is_in1_32x16)
+                {
+                    run_throttled_3mvmul_sequence<THROTTLE_LEVEL, ADDR_MOD_0, ADDR_MOD_1, ADDR_MOD_0>();
+                }
+                else
+                {
+                    run_throttled_3mvmul_sequence<THROTTLE_LEVEL, ADDR_MOD_2, ADDR_MOD_4, ADDR_MOD_2>();
+                }
+
+                if constexpr (high_fidelity)
+                {
+                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0);
+                }
+                else if (reuse_a)
+                {
+                    TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_5, 0);
+                }
+                else
+                {
+                    TTI_MVMUL(p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
+                }
+            });
+
+        constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
+        ckernel_template tmp(1, inner_loops, lltt::replay_insn(ckernel::math::replay_buf_offset, replay_buf_len));
+        if constexpr (high_fidelity)
+        {
+            tmp.set_end_op(TT_OP_SETRWC(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F));
+        }
+        tmp.program();
+        return true;
+    }
+
+    // 8-MVMUL tiny tiles (32x32 @ 1..16x32): two identical (AM0, AM1, AM0) halves with AM2 on inner 0 and AM5/AM6 on inner 1.
+    if (!is_in1_32x16 && !is_in0_16x32 && !is_in0_32x16 && is_in1_16x32)
+    {
+        constexpr std::uint32_t replay_buf_len = get_throttled_3mvmul_replay_buf_len<THROTTLE_LEVEL>();
+        load_replay_buf(
+            ckernel::math::replay_buf_offset, replay_buf_len, [] { run_throttled_3mvmul_sequence<THROTTLE_LEVEL, ADDR_MOD_0, ADDR_MOD_1, ADDR_MOD_0>(); });
+
+        constexpr std::uint32_t outer_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
+        ckernel_template tmp(
+            outer_loops, 2, lltt::replay_insn(ckernel::math::replay_buf_offset, replay_buf_len), TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0));
+        if constexpr (high_fidelity)
+        {
+            tmp.set_last_inner_loop_instr(TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0));
+            tmp.set_last_outer_loop_instr(TT_OP_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_6, 0));
+        }
+        else
+        {
+            tmp.set_last_outer_loop_instr(TT_OP_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_5, 0));
+        }
+        tmp.program();
+        return true;
+    }
+
+    return false;
+}
+
 /**
  * @brief Configure the math (FPU/matrix engine) thread for a matmul: programs address mods and the MVMUL MOP.
  *
@@ -731,13 +906,10 @@ inline void matmul_configure_mop_throttled(
  * @ref matmul_throttle_supports_tile rejects the geometry and the fallback below applies.
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; 0 disables throttling, valid throttled range is {1,2,3,4,5}.
- *         Throttling is a throughput cap, not a correctness input, so a requested level is silently
- *         dropped where the throttled MOP cannot serve the geometry: levels 1-3 fall back to the
- *         unthrottled MOP on any tile @ref matmul_throttle_supports_tile rejects. Levels 4-5 at high
- *         fidelity do NOT -- @ref matmul_throttle_drives_phases holds there, so the fallback would
- *         execute every fidelity phase math_fidelity times over, and those levels keep the throttled
- *         MOP. Pairing them with a tile the throttled MOP does not support wedges the math thread.
+ * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; 0 disables throttling, valid throttled range is {1,2,3,4,5,6}.
+ *         Throttling is a throughput cap, not a correctness input, so a requested level falls back to
+ *         the unthrottled MOP on any tile @ref matmul_throttle_supports_tile rejects; @ref llk_matmul_throttled_mop_live
+ *         tells @ref _llk_math_matmul_ which MOP is live so levels 4-6 at high fidelity also fall back safely.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
  * @param in0_tile_c_dim: Column dimension of an in0 tile.
  * @param in1_tile_r_dim: Row dimension of an in1 tile.
@@ -777,7 +949,13 @@ inline void _llk_math_matmul_init_(
         // _llk_math_matmul_ which MOP is live, so it drives the fidelity phases itself only for the throttled MOP.
         if (!matmul_throttle_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
         {
-            matmul_configure_mop<math_fidelity>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            // Program a throttled tiny-tile MOP where supported (1x32 @ 32x32, 32x32 @ 1x32, etc.); otherwise
+            // fall back to the unthrottled MOP. Both walk all fidelity phases inside the MOP itself.
+            if (!matmul_configure_mop_throttled_tiny<math_fidelity, THROTTLE_LEVEL>(
+                    ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+            {
+                matmul_configure_mop<math_fidelity>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            }
             llk_matmul_throttled_mop_live = false;
         }
         else

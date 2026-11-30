@@ -14,6 +14,7 @@
 #include "cmath_common.h"
 #include "experimental/llk_custom_mm_common.h"
 #include "experimental/llk_math_custom_mm.h"
+#include "experimental/llk_math_mm_throttle_pad.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
@@ -27,10 +28,11 @@ using namespace ckernel::math;
 //         (custom_mm_tile_rows of the CustomMmDestLayout each); nothing else bounds it
 // kt_dim: even number from 2 to 256 (inclusive)
 // fidelity: LoFi only
-// throttle: not supported
+// throttle: MM_THROTTLE 1-6 (LLK_MM_PAD_MASK bit 0x2): NOPs interleaved between the replayed MVMULs, see llk_math_mm_throttle_pad.h
 
 // The first three MVMULs of a weight tile; the execute issues the fourth itself, as its Src clears differ by position.
-constexpr std::uint32_t COMPRESSED_CUSTOM_MM_REPLAY_LEN = 3;
+// Throttled, the replay holds the same three MVMULs with the level's NOPs between them (up to 15 entries at level 6).
+constexpr std::uint32_t COMPRESSED_CUSTOM_MM_REPLAY_LEN = llk_mm_throttle_enabled<2>() ? llk_mm_throttle_3mvmul_replay_len() : 3;
 
 inline void _llk_math_compressed_custom_mm_mop_config_()
 {
@@ -39,9 +41,16 @@ inline void _llk_math_compressed_custom_mm_mop_config_()
         COMPRESSED_CUSTOM_MM_REPLAY_LEN,
         []
         {
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F0 @ F0 => 0
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // F0 @ F1 (F2 if transpose) => 16
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F1 @ F2 (F1 if transpose) => 0
+            if constexpr (llk_mm_throttle_enabled<2>())
+            {
+                llk_mm_throttle_emit_3mvmul_sequence(); // the same three MVMULs, NOPs between them
+            }
+            else
+            {
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F0 @ F0 => 0
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // F0 @ F1 (F2 if transpose) => 16
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F1 @ F2 (F1 if transpose) => 0
+            }
         });
 }
 

@@ -41,6 +41,7 @@
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_math_common.h"
+#include "llk_math_mm_throttle_pad.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
 
 using namespace ckernel;
@@ -149,11 +150,14 @@ inline void _llk_math_hadamard_h128_(std::uint32_t dst_index)
     if constexpr (high_fidelity)
     {
         TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 16);
+        llk_mm_throttle_emit_mvmul_nops<0x40, 0>();
         TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 16);
+        llk_mm_throttle_emit_mvmul_nops<0x40, 1>();
     }
     else
     {
         TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_7, 16);
+        llk_mm_throttle_emit_mvmul_nops<0x40, 0>();
     }
 
     // Drain MM1's dst writeback before MOVD2B reads dst: MVMUL writes dst
@@ -181,11 +185,14 @@ inline void _llk_math_hadamard_h128_(std::uint32_t dst_index)
     if constexpr (high_fidelity)
     {
         TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+        llk_mm_throttle_emit_mvmul_nops<0x40, 0>();
         TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_2, 0);
+        llk_mm_throttle_emit_mvmul_nops<0x40, 1>();
     }
     else
     {
         TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_7, 0);
+        llk_mm_throttle_emit_mvmul_nops<0x40, 1>();
     }
 
     // Normalize: dst[0..7] *= kH128NormScale (LREG12 = 1/sqrt(128)).
