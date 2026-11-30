@@ -498,6 +498,29 @@ def test_a_batch_too_large_to_read_reads_each_image_alone():
     assert len(got) == len(want) and all(np.array_equal(g, w) for g, w in zip(got, want))
 
 
+def test_a_batch_too_large_fails_only_the_image_too_large_alone():
+    """When an image cannot be read even alone, only its chunk fails; the image that reads alone is spliced."""
+    sp, chunk = 2, 128
+    big, small = bytes([1]) * 32, bytes([2]) * 32
+    embs = {big: torch.randn(30, HIDDEN).to(torch.bfloat16), small: torch.randn(20, HIDDEN).to(torch.bfloat16)}
+    chunks = [PrefillChunk(0, 0, chunk), PrefillChunk(1, 0, chunk)]
+    refs = [MediaRef(0, 10, 40, big), MediaRef(1, 20, 40, small)]
+    store = SizeCappedStore(embs, cap=len(Store.value(embs[small])))
+    runtime = runtime_with(store, sp=sp, chunk_size=chunk, mesh_shape=(sp, 1))
+    failed, got = [], []
+    runtime._chunk_failure_sink = SimpleNamespace(chunk_failed=lambda *chunk_range: failed.append(chunk_range))
+    runtime._media_splice_buffers = SimpleNamespace(
+        refill=lambda plan: got.extend(run.rows.copy() for run in plan.runs)
+    )
+
+    TtPrefillRuntime._media_splice(runtime, chunks, refs)
+
+    assert failed == [(0, 0, chunk)]
+    u16 = lambda r: embs[r.media_key].view(torch.int16).numpy().view(np.uint16)
+    want = [run.rows for run in plan_media_splice(refs[1:], chunks, u16, sp, chunk // sp).runs]
+    assert len(got) == len(want) and all(np.array_equal(g, w) for g, w in zip(got, want))
+
+
 def test_missing_media_refetches_the_rest_in_one_batch():
     """A missing key fails the whole batch, and finding it overwrites the shared buffer: the images that remain are
     fetched again in one batch, so their spliced rows are their own."""

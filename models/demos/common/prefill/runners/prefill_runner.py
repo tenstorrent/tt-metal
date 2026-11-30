@@ -260,6 +260,13 @@ def _meta_from_words(words) -> dict:
     return {"slot_id": head.slot_id, "actual_start": head.actual_start, "actual_end": head.actual_end, "chunks": chunks}
 
 
+def _attach_media_failure_sink(runtime, connect) -> None:
+    """With D2H layer acks, a first rank that takes media refs reports a chunk whose media cannot be served from the
+    host, into the ring beside the device's acks. connect() opens a producer on that ring."""
+    if MEDIA_MAX_REFS and runtime.config.is_first_rank and getattr(runtime, "set_chunk_failure_sink", None) is not None:
+        runtime.set_chunk_failure_sink(LayerCompletionRingWriter(connect(), is_shutdown=lambda: _shutdown))
+
+
 def _decode_metadata(metadata_msg: ttnn.Tensor, with_provided_levels: bool = False, with_media: bool = False) -> dict:
     """The forward's metadata from one D2H read: the word after the chunk metadata is MTP provided_levels on D2D,
     the media refs on H2D. A malformed ref is a protocol error and stops the runner."""
@@ -1476,14 +1483,9 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
             runtime.set_d2h_ack_service(d2h_service)
         else:
             layer_ack_service.start()
-        if (
-            MEDIA_MAX_REFS
-            and runtime.config.is_first_rank
-            and getattr(runtime, "set_chunk_failure_sink", None) is not None
-        ):
-            # A chunk whose media cannot be served is reported from the host, beside the device's layer acks.
-            producer = LayerCompletionQueue.connect(ring_shm_name, connect_timeout_ms=30000)
-            runtime.set_chunk_failure_sink(LayerCompletionRingWriter(producer, is_shutdown=lambda: _shutdown))
+        _attach_media_failure_sink(
+            runtime, lambda: LayerCompletionQueue.connect(ring_shm_name, connect_timeout_ms=30000)
+        )
         source_desc = "D2H device records"
     else:
         # Host-callback transport: the only one MiniMax-M3 and GPT-OSS have.

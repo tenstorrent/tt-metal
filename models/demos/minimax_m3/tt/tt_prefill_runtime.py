@@ -105,14 +105,9 @@ class TtPrefillRuntimeConfig:
 
 
 def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[dict, dict]:
-    """({key: rows}, {key: error}) for the forward's refs: one fetch_batch, and an error for each value that cannot
-    be served (missing, not image rows, a key the store rejects or cannot read). Without isolate, a failed fetch raises.
-
-    A bad key fails the whole batch, so a one-byte fetch per key finds the bad ones and the rest are fetched together
-    again, until a batch succeeds. When no key is found bad, the batch is retried once; if it fails again (a store that
-    is down, or a batch too large for the reader's buffer), each key is read alone and fails on its own. A value on
-    another host is a view into the reader's buffer that the next fetch overwrites, so the values the splice uses come
-    from one last batch, or are copied out of each lone read."""
+    """({key: rows}, {key: error}) for the forward's refs; without isolate, a failed fetch raises. A key is an error
+    when its value is missing or not image rows, or it cannot be fetched on its own. The rows come from one last
+    fetch_batch, or are copied out of single reads: another host's value is a view the next fetch overwrites."""
     keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
     errors, retried = {}, False
     for _ in range(len(keys) + 2):  # one retry, then each round drops at least one key; the last fetches none
