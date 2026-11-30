@@ -28,7 +28,9 @@ TEXT = sys.argv[-1] == "t"
 CELLS = ("mystic-t2v-10s-8",) if TEXT else ("mystic-i2v-10s-8", "mystic-i2v-6s-8")
 SEEDS = tuple(s for s in X.C.SEEDS if X.EX.get(s) == "ex2")
 FRACS, CW, CH = (0.62, 0.75, 0.87, 0.97), 672, 576
-WIN = {}  # pair name -> (x0, y0) where the default window misses the can
+# pair name -> (x0, y0) where the default window misses the can: on these two the can's top is at the default window's
+# upper edge in both arms (can-overview-t.jpg)
+WIN = {"mystic-t2v-10s-8_s4243": (672, 96), "mystic-t2v-10s-8_s4261": (672, 96)}
 
 
 def pairs():
