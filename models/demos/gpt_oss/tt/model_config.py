@@ -453,6 +453,13 @@ class ModelArgs:
             # lm_head_padded_pow2), which every other build loads. A marker without the entry predates that and
             # every build then wrote them.
             return False
+        if self._expert_prefill_weights_built(fused_decode, dense_moe) and not meta.get(
+            "expert_prefill_weights", self._legacy_expert_prefill_weights(meta)
+        ):
+            # The per-expert prefill weights (experts/weights.py load_expert_weights) are not written by a build whose
+            # prefill runs only on the routed GPTQ experts or the dense MoE (mlp.py routed_only_prefill), but this one
+            # loads them: e.g. the fused model with GPT_OSS_ROUTED_PREFILL=0 on a cache only routed GPTQ builds wrote.
+            return False
         decode_bf8 = self._routed_decode_bf8_layers(fused_decode)
         built = str(meta.get("routed_decode_bf8_layers", "")).split(";")
         if decode_bf8 and decode_bf8 not in built and "all" not in built:  # "all" wrote every layer's bf8 streams
@@ -532,6 +539,22 @@ class ModelArgs:
             return f"{version}:gptq{ROUTED_GPTQ_CACHE_VERSION}" if prefill_gptq_enabled() else version
         return None
 
+    def _expert_prefill_weights_built(self, fused_decode, dense_moe):
+        """Whether this build loads (and so writes) the per-expert prefill weights (Experts.weights,
+        experts/weights.py load_expert_weights). Not with the batched dense MoE, whose weights serve prefill, nor in the
+        fused decode model with the GPTQ routed prefill experts, which run every prefill (mlp.py
+        routed_only_prefill)."""
+        if dense_moe:
+            return False
+        routed = self._routed_prefill_weights_version()
+        return not (fused_decode and routed is not None and ":gptq" in routed)
+
+    @staticmethod
+    def _legacy_expert_prefill_weights(meta):
+        """For a marker without the "expert_prefill_weights" entry: whether its builds wrote the per-expert prefill
+        weights. Assumed unless it records GPTQ routed prefill experts, with which a fused build skips them."""
+        return ":gptq" not in str(meta.get("routed_prefill_weights", ""))
+
     def mark_weight_cache_complete(self, dtype, fused_decode=False, dense_moe=False):
         """Record that the ttnn weight cache for this (model, dtype, mesh shape) was fully
         built, so subsequent runs can skip the HF state_dict load (see weight_cache_is_complete).
@@ -548,6 +571,11 @@ class ModelArgs:
             or previous.get("model_name") != self.model_name
         ):
             previous = {}
+        # The weight sets a build may skip (conventional, per-expert prefill) stay recorded from a previous build only
+        # if it covered the same layers with the same dense weight values (the conventional files are named by them).
+        same_files = previous.get("n_layers") == self.n_layers and previous.get("dense_settings", {}) == self._settings(
+            self.DENSE_SETTING_VARS
+        )
         try:
             marker.write_text(
                 json.dumps(
@@ -570,7 +598,17 @@ class ModelArgs:
                         # build does not, see weight_cache_is_complete); a previous marker without the entry predates
                         # the fused builds that skip them
                         "conventional_weights": (
-                            not fused_decode or previous.get("conventional_weights", bool(previous))
+                            not fused_decode or (same_files and previous.get("conventional_weights", True))
+                        ),
+                        # whether a build wrote the per-expert prefill weights (_expert_prefill_weights_built)
+                        "expert_prefill_weights": (
+                            self._expert_prefill_weights_built(fused_decode, dense_moe)
+                            or (
+                                same_files
+                                and previous.get(
+                                    "expert_prefill_weights", self._legacy_expert_prefill_weights(previous)
+                                )
+                            )
                         ),
                         "routed_prefill_weights": (
                             self._routed_prefill_weights_version() or previous.get("routed_prefill_weights", False)
