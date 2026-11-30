@@ -564,7 +564,10 @@ bool run_sfpu_bcast_scalar(const std::shared_ptr<distributed::MeshDevice>& mesh_
 
     // The inputs as DEST sees them (TF32 on the Wormhole SrcA path; the scalar bits included).
     const auto a_rm = use_fp32_unpack_to_dest ? src_a_rm : quantize_to_tf32_float(src_a_rm);
-    const float s_seen = use_fp32_unpack_to_dest ? s : std::bit_cast<float>(sc.scalar_bits & TF32_MASK);
+    // Wormhole copies fp32 to DEST with an FPU ELWADD, which turns exponent 255 into an inf of the same sign.
+    const uint32_t wh_scalar_bits =
+        (sc.scalar_bits & 0x7f800000u) == 0x7f800000u ? (sc.scalar_bits & 0xff800000u) : (sc.scalar_bits & TF32_MASK);
+    const float s_seen = use_fp32_unpack_to_dest ? s : std::bit_cast<float>(wh_scalar_bits);
 
     ::unit_tests::compute::GoldenConfig gc{.num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .datum_bytes = 4};
     auto src_a_tiled = ::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(src_a_rm), gc);
@@ -663,6 +666,7 @@ std::vector<ScalarCase> all_scalar_cases() {
         // The SFPU multiply gives a positive zero where the host product is -0.0, so this case is device against
         // device only: the parked -0.0 scales exactly as the column broadcast of -0.0 does.
         {"negative_zero", 1, 8, 0, 0, 1, 2, kNegZero, ScalarLayout::COLUMN, false, false},
+        // On Wormhole the NaN reaches DEST as +inf, so this case checks the inf product there.
         {"nan", 1, 8, 0, 0, 1, 2, kQuietNaNBits, ScalarLayout::COLUMN, false, false},
         {"inf", 1, 8, 0, 0, 1, 2, kInf, ScalarLayout::COLUMN, false, false},
         {"denormal", 1, 8, 0, 0, 1, 2, kDenormal, ScalarLayout::COLUMN, false, false},
