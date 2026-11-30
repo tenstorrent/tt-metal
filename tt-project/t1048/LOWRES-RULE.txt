@@ -1,0 +1,37 @@
+t1048 low-resolution row: the rules, written 13:35 PST 2026-11-30, before any low-resolution clip is opened or scored.
+Not rewritten after this commit. A change of mind goes below as a dated addition that leaves these lines standing.
+
+export: one export for every compared row: from the lossless frames, Lanczos scale to 1344 wide where the render is
+smaller (1056x608: scale to 1344 wide, then crop to 768 high, centred), x264 veryfast crf 17, no sharpen; a second file
+of each with light grain (ffmpeg noise c0s=4:c0f=t) added after the scale. The 1344x768 control of the same model and
+seed goes through the same export from its own lossless frames. Chili's clips are Chili's own files, as downloaded.
+
+measure: /home/smarton/chat-run/bandnoise.py, band b1 (pixel size, 1-3 px), printed as flicker / amount.
+fur window: 128x128 on the 1344x768 picture. Chili hedgehog seed 42: x 300, y 480; our 1344x768 hedgehog seed 42 clips:
+x 330, y 510. These are the chat agent's windows, recovered from its sheet tn/fur.png; they reproduce its numbers
+(Chili 2.13 / 3.27, Mystic dense control 3.62 / 5.68, served Sol 3.87 / 6.05, Turbo exact dense 3.55 / 5.78).
+Every other clip (seed 43, the owl's feathers, every low-resolution clip: its picture differs) gets its window from one
+still, frame 100 of its no-grain export: on the animal's body fur or feathers, away from the outline, checked on frames
+0 and 242 to stay on the animal. The window is written to windows.json before bandnoise runs on that clip and is not
+moved afterwards. The whole-frame figure, which no placement touches, is given beside it.
+
+reaches Chili (the cell is noted 'result: ABSENT'): a cell is one model, forward count, size and export (with or
+without grain). It reaches Chili when, on both hedgehog clips (seeds 42 and 43), its fur-window flicker is at or below
+Chili's flicker of the same seed and its fur-window amount is at or below 1.05 times Chili's amount of the same seed
+(seed 42: flicker <= 2.13 and amount <= 3.43; seed 43: Chili's own clip measured the same way before any
+low-resolution clip is scored).
+partly: not reaching, but the cell closes at least half of the distance from the 1344x768 control (same model, same
+forward count, same seed, same export) to Chili on both flicker and amount, mean of the two hedgehog seeds.
+no: less than half on either.
+The owl's feather window and the whole-frame figures are reported beside it and named where they disagree; they do not
+change the word. Softness is not part of this rule: each cell's b2 amount (3-7 px, strands) is given beside Chili's and
+the stills are on the page, for the user to judge.
+
+face rule, alley clip seed 6 (the seated old woman's small face; an AI look on stills, not a person's, and not a look
+at motion): stills at frames 130, 170, 210 and 242 of the no-grain export, a 320x280 crop centred on her face (placed
+per clip on frame 242; the 1344x768 clips: x 650, y 315 unless the face lies elsewhere), enlarged 2x.
+holds: in all four stills the face has eyes, nose and mouth in place, none smeared, doubled, streaked or garbled, or
+it is no worse than the 1344x768 control of the same model at the same four frames.
+worse: one still shows a smeared, doubled, streaked or garbled feature the control's same frame does not.
+broken: two or more stills do.
+A cell whose face is 'broken' is not offered as a fix whatever its fur numbers say; it goes to the user as a pair.
