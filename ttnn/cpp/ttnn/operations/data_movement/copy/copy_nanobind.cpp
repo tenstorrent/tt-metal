@@ -24,6 +24,9 @@ void bind_copy(nb::module_& mod) {
                 input_a (ttnn.Tensor): the tensor to copy from, on device.
                 input_b (ttnn.Tensor): the tensor to copy into, on the device of `input_a`, with the same shape and layout. It keeps its dtype and memory configuration.
 
+            Keyword Args:
+                sub_core_grids (ttnn.CoreRangeSet, optional): cores to run on. Defaults to `None`, which uses all cores.
+
             Returns:
                 ttnn.Tensor: `input_b`, holding the values of `input_a`.
 
@@ -59,9 +62,12 @@ void bind_copy(nb::module_& mod) {
     ttnn::bind_function<"copy">(
         mod,
         doc,
-        nb::overload_cast<const ttnn::Tensor&, const ttnn::Tensor&>(&ttnn::copy),
+        nb::overload_cast<const ttnn::Tensor&, const ttnn::Tensor&, const std::optional<ttnn::CoreRangeSet>&>(
+            &ttnn::copy),
         nb::arg("input_a").noconvert(),
-        nb::arg("input_b").noconvert());
+        nb::arg("input_b").noconvert(),
+        nb::kw_only(),
+        nb::arg("sub_core_grids") = nb::none());
 }
 
 void bind_assign(nb::module_& mod) {
@@ -81,6 +87,7 @@ void bind_assign(nb::module_& mod) {
                 memory_config (ttnn.MemoryConfig): Memory configuration of the output.
                 dtype (ttnn.DataType, optional): Data type of the output. Defaults to `None`, which keeps the input's dtype.
                 output_tensor (ttnn.Tensor, optional): Preallocated tensor for the output, on the input's device, with the input's shape and layout, the memory configuration `memory_config` and the output's dtype. Defaults to `None`, which allocates a new tensor.
+                sub_core_grids (ttnn.CoreRangeSet, optional): Cores to run on, in both overloads. Defaults to `None`, which uses all cores.
 
             Returns:
                 ttnn.Tensor: the output tensor, holding the input's values with the input's shape and layout. It is `output_tensor` when one is given.
@@ -122,16 +129,21 @@ void bind_assign(nb::module_& mod) {
                 const ttnn::Tensor&,
                 const ttnn::MemoryConfig&,
                 std::optional<const ttnn::DataType>,
-                const std::optional<ttnn::Tensor>&>(&ttnn::assign),
+                const std::optional<ttnn::Tensor>&,
+                const std::optional<ttnn::CoreRangeSet>&>(&ttnn::assign),
             nb::arg("input_tensor").noconvert(),
             nb::kw_only(),
             nb::arg("memory_config"),
             nb::arg("dtype") = nb::none(),
-            nb::arg("output_tensor") = nb::none()),
+            nb::arg("output_tensor") = nb::none(),
+            nb::arg("sub_core_grids") = nb::none()),
         ttnn::overload_t(
-            nb::overload_cast<const ttnn::Tensor&, const ttnn::Tensor&>(&ttnn::assign),
+            nb::overload_cast<const ttnn::Tensor&, const ttnn::Tensor&, const std::optional<ttnn::CoreRangeSet>&>(
+                &ttnn::assign),
             nb::arg("input_a").noconvert(),
-            nb::arg("input_b").noconvert()));
+            nb::arg("input_b").noconvert(),
+            nb::kw_only(),
+            nb::arg("sub_core_grids") = nb::none()));
 }
 
 }  // namespace ttnn::operations::data_movement::detail
