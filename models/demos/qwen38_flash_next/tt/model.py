@@ -574,6 +574,10 @@ class Qwen38FlashNextModel:
         # to the per-chip position rows. On by default: Galaxy 2026-11-27, test_galaxy_verify_inputs bitwise and 48L
         # e2e identical 32/32, inputs_host_tensor_ms 3.0 -> 0.9. QWEN38_VERIFY_ROW_TOKENS=0: one row per chip.
         self.verify_row_tokens = os.getenv("QWEN38_VERIFY_ROW_TOKENS", "1") == "1"
+        # With row token rows, the n-gram embeddings in their own bf16 row and the token row with the ids only
+        # (run_config.VERIFY_NGRAM_BF16_ENV): Galaxy 2026-11-28, test_galaxy_verify_inputs bitwise and 48L e2e identical
+        # 32/32, inputs_host_tensor_ms 1.04 -> 0.43 per verify step (fp32 bit patterns, 160 KiB per chip -> 80 KiB).
+        self.verify_ngram_bf16 = run_config.verify_ngram_bf16
         self._accept_ops = None
         self._chain_state_zero = None
         self._pack_ops = None
@@ -3544,6 +3548,27 @@ class Qwen38FlashNextModel:
             self._verify_token_pack = token_pack_of(self, with_ids=True)
         return self._verify_token_pack
 
+    def verify_ngram_in_own_row(self):
+        """Whether verify_inputs writes the sets' n-gram embeddings in their own bf16 row (verify_ngram_bf16, with the
+        row token rows) and the token rows hold the ids only (verify_id_pack)."""
+        return getattr(self, "verify_ngram_bf16", False) and getattr(self, "verify_row_tokens", False)
+
+    def verify_id_pack(self):
+        """The token pack of a verify input set whose n-gram embeddings are in their own row: the ids only."""
+        if getattr(self, "_verify_id_pack", None) is None:
+            self._verify_id_pack = DecodePack({"ids": self.cols})
+        return self._verify_id_pack
+
+    def verify_ngram_layout(self):
+        """{PLE layer index: (offset, width)} of one input set's bf16 n-gram row (every PLE layer's embeddings of the
+        mesh row's users, user-major, in layer order) and the set's width -> (layout, width)."""
+        layout, offset = {}, 0
+        for layer in self._ple_layers():
+            width = self.cols * layer.ngram.cfg.embed_dim
+            layout[layer.layer_idx] = (offset, width)
+            offset += width
+        return layout, offset
+
     def token_fields(self, tokens, active, ngram=None, with_ids=None):
         """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts.
         ngram: {PLE layer index: bf16 [rows, users, E]}, the embeddings already looked up (a verify step's,
@@ -3663,9 +3688,14 @@ class Qwen38FlashNextModel:
             t = own_new(pack.field(tiled, name), tiled)
             return t if dtype is None else own_new(ttnn.bitcast(t, dtype), t)
 
-        # A verify step's input sets carry their own ids in the token row (verify_token_pack), feedback or not.
+        # A verify step's input sets carry their own ids in the token row (verify_token_pack), feedback or not; with
+        # their n-gram embeddings in their own bf16 row (VerifyInputs.device_sets: "ngram") the row has the ids only.
         ids_in_pack = getattr(inputs, "ids_in_token_pack", False)
-        tokens = self.verify_token_pack() if ids_in_pack else self.token_pack()
+        own_ngram = getattr(inputs, "tensors", {}).get("ngram")
+        if ids_in_pack:
+            tokens = self.verify_id_pack() if own_ngram is not None else self.verify_token_pack()
+        else:
+            tokens = self.token_pack()
 
         def token_rm(name):  # uint32 ROW_MAJOR [1, 1, 1, width] of token_pack
             return own_new(tokens.field(inputs.token_packed, name), inputs.token_packed)
@@ -3712,6 +3742,14 @@ class Qwen38FlashNextModel:
             t["q_cos"], t["q_sin"] = rope("qsa.q_pos")
             t["store_cos"], t["store_sin"] = rope("qsa.store_pos")
         ngram = {}
+        if own_ngram is not None:  # bf16 values as the PLE takes them: sliced, shaped and tiled, nothing converted
+            layout, _ = self.verify_ngram_layout()
+            for layer in self._ple_layers():
+                at, width = layout[layer.layer_idx]
+                part = own_new(ttnn.slice(own_ngram, (0, 0, 0, at), (1, 1, 1, at + width)), own_ngram)
+                values = reshape(part, (1, 1, users, layer.ngram.cfg.embed_dim))
+                ngram[layer.layer_idx] = own_new(ttnn.to_layout(values, TILE), values)
+            return ids, rows, cos, sin, qsa, keep, ngram
         for layer in self._ple_layers():
             bits = reshape(token_rm(f"ngram.{layer.layer_idx}"), (1, 1, users, layer.ngram.cfg.embed_dim))
             tiled_bits = own_new(ttnn.to_layout(bits, TILE), bits)
@@ -3808,30 +3846,50 @@ class Qwen38FlashNextModel:
         ngram, contexts = self._verify_ngram(tokens, active[..., 0])
         t1 = time.perf_counter()
         position_rows = ahead["rows"] if ahead is not None else self._verify_position_rows(start, active, limits)
-        token_rows = []
+        # With the n-gram embeddings in their own bf16 row (verify_ngram_in_own_row) the token rows hold the ids only
+        # and each set's embeddings go as they are (bf16, user-major per PLE layer, verify_ngram_layout).
+        own_ngram = self.verify_ngram_in_own_row()
+        token_pack = self.verify_id_pack() if own_ngram else self.verify_token_pack()
+        token_rows, ngram_rows = [], []
         for t, view in enumerate(inputs.sets):
             takes = active[..., t]
             self._check_tokens(tokens[..., t], "verify")
             view.tokens, view.positions, view.active = tokens[..., t], torch.where(takes, start + t, start), takes
             view.width = self.decode_width(takes, view.positions) if width is None else width
             input_ngram = {i: values[:, :, t] for i, values in ngram.items()}
-            fields = self.token_fields(tokens[..., t], takes, ngram=input_ngram, with_ids=True)
-            if row_tokens:  # every chip of a row holds the same token row: pack it once per row
-                fields = {name: v[:, :1] for name, v in fields.items()}
-            token_rows.append(self.verify_token_pack().host(fields))
+            if own_ngram:  # the row's ids (token_fields' "ids" of the row's first chip) and its bf16 embeddings
+                fields = {"ids": tokens[..., t][:, None, :]}
+                ngram_rows.append(
+                    torch.cat(
+                        [
+                            input_ngram[layer.layer_idx].to(torch.bfloat16).reshape(self.rows, 1, 1, -1)
+                            for layer in self._ple_layers()
+                        ],
+                        dim=-1,
+                    )
+                )
+            else:
+                fields = self.token_fields(tokens[..., t], takes, ngram=input_ngram, with_ids=True)
+                if row_tokens:  # every chip of a row holds the same token row: pack it once per row
+                    fields = {name: v[:, :1] for name, v in fields.items()}
+            token_rows.append(token_pack.host(fields))
         t2 = time.perf_counter()
-        token_host = None
+        token_host = ngram_host = None
         if row_tokens:
             host = ahead["host"] if ahead is not None else None
             if host is None:
                 host = packed_host_tensor(self.mesh, torch.cat(position_rows, dim=-1))
             token_host = row_host_tensor(self.mesh, torch.cat(token_rows, dim=-1))
+            if own_ngram:
+                ngram_host = row_host_tensor(self.mesh, torch.cat(ngram_rows, dim=-1), dtype=ttnn.bfloat16)
         else:
             host = packed_host_tensor(self.mesh, pack_verify_sets(position_rows, token_rows))
         t3 = time.perf_counter()
         position_width = STATE_WIDTH if self.verify_device_positions else self.decode_pack().width
         split = {} if token_host is None else {"token_host": token_host}
-        inputs.write(self.mesh, host, position_width, self.verify_token_pack().width, **split)
+        if ngram_host is not None:
+            split.update(ngram_host=ngram_host, ngram_width=self.verify_ngram_layout()[1])
+        inputs.write(self.mesh, host, position_width, token_pack.width, **split)
         # Where the host time goes (spec_trace split_summary): the n-gram lookups, the position / token fields and
         # their packs, the mesh host tensor (shard per chip), the write.
         inputs.last_times = {
@@ -4184,14 +4242,14 @@ class DecodeStepOutputs:
         cols] (bool): the device users whose candidates may miss a kept logit (sampling.candidates_cover on device);
         their ids are the device draw, which sampling.sample_step replaces by a draw from the full logits). One read.
         The ids are copied into the trace's shared token ids (the next step embeds them) and recorded as what they
-        hold, like greedy(). The step's seeds are written first unless they were written ahead, the next step's right
-        after the draw."""
+        hold, like greedy(). The step's draw input (DeviceSampler.write_step_inputs: the Gumbel noise) is written first
+        unless it was written ahead, the next step's right after the draw."""
         model = self.model
         sampler = model.device_sampler
         assert model.device_sampling, "device sampling is off (run_config QWEN38_DEVICE_SAMPLING)"
         sampler.set_requests(requests)
         positions = model.slots.position.clone()  # the tokens before the one drawn (the step moved them on)
-        sampler.write_seeds(positions)
+        sampler.write_step_inputs(positions)
         ids, readback = model.device_sample(*self.candidate_tensors(), self.tensors[4])
         try:
             if self.token_ids is not None:
@@ -4202,7 +4260,7 @@ class DecodeStepOutputs:
             ttnn.deallocate(readback)
         if self.token_ids is not None:
             self.token_ids.record(host, self.stamp)
-        sampler.write_seeds(positions + 1)  # ahead, behind the draw on the queue: the next step of the same users
+        sampler.write_step_inputs(positions + 1)  # ahead, behind the draw on the queue: the next step of the same users
         return host, uncovered.bool()
 
     def close(self):
