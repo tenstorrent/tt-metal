@@ -578,3 +578,21 @@ If the driver died instead (the probe says so): run its step E by hand for forwa
 (`cmp1029.py tf --dump $O --tag dev4a --step 3 --tf $D/tf3/tf3.pt --out ...`, see go1029n.sh), then as above.
 If forward 3 itself died: `blk_tf3.pt` is its checkpoint; start it again as `tf3now.sh` did and pin it to
 48-63 with `pin1029.py daemon <pid>:48`.
+
+## State at 13:40 PST 11-30 (run 3852): finished
+
+- Forward 3 from the device's input (`data/t1029/tf3/tf3.json`): video matches (velocity PCC 0.9966, rel err
+  0.083), audio drifts (a channel's mean off by 0.078 std against 0.05). No forward departs.
+- `/home/smarton/fasth3/private/dense-parity-v1t/PARITY.txt` written 13:31 PST 11-30: `match: yes` (4 s, seed 6),
+  first departing stage none, with the three near-misses named (audio channel mean of forwards 2 and 3, shimmer
+  +15.3% against 15%). Page assembled (`final1029.py assemble`), notes sent (project, sulphur), o278 receipt.
+- Row 3 of the bug hunt (user msg 1948), fine noise torch against device, same noise, lossless export:
+  `/home/smarton/fasth3/private/fine-noise/row3-torch-vs-device/` (RULE.txt 13:36 PST written first, ROW3.txt,
+  sheets). tex_ratio torch 0.901, device 0.884; pixel-size flicker / amount whole frame torch 4.38 / 5.20, device
+  4.27 / 5.15; plant window (344:200:96:96) torch 6.04 / 7.17, device 4.47 / 4.98; torch forward 4 from the
+  device's state 4.64 / 5.14. By the line: 'device has less': the port does not add the fine noise.
+  Tool check: Chili 0.447 and full H3 0.138 re-measured exactly. Scripts: `row3_1029.py` (stills, clips, table),
+  `row3-1029.sh` (the runs), `look1029.py` (the chat agent's look.py with a frame range that fits 107 frames).
+  Clips and tool output: `data/t1029/row3/`.
+- blx04 change #6763 closed (pinning loop and both forwards gone); no `"1029"` line is left in
+  `harness/bin/fasth3-blx04-ranks.json`. Nothing of this task runs any more.
