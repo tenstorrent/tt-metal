@@ -1817,10 +1817,8 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
  * @tparam OP The binary op (compile-time `ckernel::BinaryOp` constant).
  * @tparam DST_SYNC Destination synchronization mode used for bounds checking.
  * @tparam is_fp32_dest_acc_en Whether Dest is in FP32 mode.
- * @tparam dst_rounding_mode Controls bf16 narrowing for ADD/SUB/RSUB results. Default truncates;
- *         NearestEven applies software RNE before the store. Must be Default for MUL (which does
- *         not narrow) and DIV (which always rounds RNE regardless); both reject anything else at
- *         compile time. No-op when is_fp32_dest_acc_en is true.
+ * @tparam dst_rounding_mode bf16 narrowing for ADD/SUB/RSUB: Default truncates, NearestEven rounds in
+ *         software. MUL (never narrows) and DIV (always RNE) reject anything else; fp32 Dest ignores it.
  * @tparam ITERATIONS Number of SFPU loop iterations.
  * @tparam SIGN_MAGNITUDE_FORMAT Int32 Dest holds SMAG32 (quant family, ADD/MUL, signed comparisons, GCD and LCM).
  *         Must match the init step.

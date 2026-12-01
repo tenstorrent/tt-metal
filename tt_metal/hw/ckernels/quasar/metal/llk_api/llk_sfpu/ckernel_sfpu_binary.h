@@ -266,10 +266,8 @@ inline void calculate_binary_comp_fp32(
 /**
  * @brief MUL entry point with the BH name and signature, so mul_binary_tile is one call on every arch.
  *
- * @note The name and signature match BH, the arithmetic does not. On a 16-bit Dest BH rounds the
- *       product to bf16 with software RNE and then forces 0 * x = x * 0 = 0 to match its FPU.
- *       Quasar takes neither step: it truncates, which costs up to 1 ulp against BH, and it keeps
- *       the multiplier's own answer for a zero operand, so 0 * inf stays NaN here and is 0 on BH.
+ * @note Signature matches BH, arithmetic does not: on a 16-bit Dest BH rounds to bf16 with software
+ *       RNE and forces 0 * x = 0, Quasar truncates and keeps the product (so 0 * inf is NaN here).
  *
  * @tparam BINOP: must be MUL; kept to match the BH signature
  */
@@ -294,10 +292,8 @@ inline void calculate_sfpu_binary_mul(
 /**
  * @brief DIV entry point with the BH name and signature, so div_binary_tile is one call on every arch.
  *
- * @note Unlike MUL, this tracks BH on a 16-bit Dest: both compute in0 * reciprocal(in1) with two
- *       Newton-Raphson iterations, share the 0/0 -> NaN and x/0 -> ±inf special cases, and round the
- *       quotient to bf16 with software RNE. Quasar additionally forces x / x to ±1.0, which BH does
- *       not, so an inexact reciprocal shows up there as a 1 ulp difference the other way.
+ * @note Unlike MUL this tracks BH on a 16-bit Dest (same two reciprocal iterations, 0/0 and x/0
+ *       cases, bf16 RNE), except that Quasar forces x / x to ±1.0 and BH does not.
  *
  * @tparam BINOP: must be DIV; kept to match the BH signature
  */
