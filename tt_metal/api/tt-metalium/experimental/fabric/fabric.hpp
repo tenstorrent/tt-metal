@@ -518,6 +518,8 @@ private:
         uint32_t link_idx,
         tt::tt_metal::NOC forwarder_noc);
 
+    // The named compile-time args of the mux's forwarder and manager kernels, without the ids of the two mux-core
+    // semaphores that add_fabric_mux_v2_to_program adds.
     std::unordered_map<std::string, uint32_t> get_fabric_mux_v2_named_compile_time_args() const;
     void validate_logical_channel_id(uint8_t logical_channel_id) const;
     // Checks that this config can move to program-local L1 and returns the size of the circular buffer that holds it.
