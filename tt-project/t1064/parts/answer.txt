@@ -1,0 +1,65 @@
+CHILI.txt. Task 1064: what Chili runs between prompt and file, beside ours. Written 2026-11-30, 18:15 PST.
+CPU only: 0 device jobs, nothing rendered, nothing lands, no served default changed.
+Case: the hedgehog slow-camera prompt, seeds 42 and 43, 10 s, 243 frames at 24 a second, 1344x768.
+Ours: 10Eros-Max v1.0 Turbo, 8 model calls, all 8 dense, exact math, Euler (the control frames of task 1062).
+Chili's: its own files of the same prompt and seeds (/home/smarton/chat-run/ref/, read only), attention mode not known.
+export: every row of ours is x264 qp 0 (lossless), no sharpen; Chili's rows are Chili's own files (x264 crf 17).
+        Each table says its export; the spread table of step 1 is not one export and says so.
+F / A: frame-to-frame flicker and amount of the 1-3 px detail band (the chat agent's bandnoise.py). fur: a 128x128
+window on the fur. Rule written before any measure: RULE.txt. Page with every clip playing on its own: index.html.
+Every look at a picture here is an AI look on stills. Nobody has watched the clips play.
+
+THE ANSWER
+
+1. Between model and file Chili runs nothing that we do not. No bug of ours and no missing step was found there.
+   - No frames added. Not a 16-to-24 re-time: Chili's weak frames are frames of their own (residual 0.96 and 0.92;
+     a blend leaves 0). No repeated frames (0). No motion-compensated in-between frames: all three frame phases are
+     equally sharp (0.997), where our own re-timed test clips read 0.90-0.92, so the test does see such frames.
+     243 frames is the model's own count (17n + 5), for Chili and for us.
+   - No resize after the VAE (the decoder's grid lines sit at the same frequencies as in our files), no grain.
+   - One encode, x264 crf 17. Not the cause: our frames through Chili's encoder settings keep their numbers
+     (fur 3.35 / 5.72 and 3.05 / 5.13 against 3.29 / 5.82 and 2.99 / 5.25 lossless).
+   - Chili's job records: one model, 8 calls, 1344x768, 243 frames, prompt rewriting off. As ours.
+
+2. The difference is in the frames Chili's model makes.
+   - The same prompt and seed give another picture: the hedgehog is about 1.3 and 1.15 times larger in the frame
+     (AI look on stills), the picture moves about twice as far per frame (0.87 and 0.74 px against 0.42 and 0.41),
+     and on some prompts in steps of 3 frames (hedgehog, ex2), on others not (owl, ex3). A step after the model
+     would not pick prompts.
+   - Chili's fur holds less fine detail, not steadier detail. Fur F / A: Chili 2.13 / 3.27 and 2.00 / 3.03, ours
+     3.29 / 5.82 and 2.99 / 5.25. Flicker per unit of detail (F/A) is higher in Chili's fur: 0.65 and 0.66 against
+     0.57 and 0.57. Above 0.3 cycles per pixel Chili's fur has 0.20-0.27 of our power, and of that power the share
+     that changes inside 3 frames is 0.57 and 0.52 in Chili's fur, 0.48 and 0.42 in ours.
+   - On the whole frame the 1-3 px flicker is already equal: F 1.90 and 2.04 (Chili) against 2.05 and 2.06 (ours).
+     The shimmer measure's worst tenth is higher in ours: 0.047 and 0.045 against 0.032 and 0.028. The shelf edge
+     was not measured on its own in this task.
+   - Chili does not soften by a fixed amount: on the owl prompt its clips hold more fine detail and more flicker
+     than ours (whole frame F / A 2.56 / 5.00 and 2.03 / 5.03 against 1.79 / 4.35 and 1.70 / 4.28; not one export).
+
+3. Does doing the same remove the fine noise from our clip? There is no step of Chili's to do. The emulations on
+   our control clips (fur F / A; full table under STEP 2):
+     row        seed 42       seed 43       class        what it costs
+     Chili      2.13 / 3.27   2.00 / 3.03   -
+     control    3.29 / 5.82   2.99 / 5.25   same
+     soft       1.79 / 3.39   1.61 / 2.95   absent       less detail: the whole frame ends softer than Chili's
+     blend3     1.20 / 4.61   1.10 / 4.15   absent by F  ghosts moving edges (AI look on stills)
+     rt-blend   1.64 / 5.21   1.42 / 4.34   absent by F  motion 1.5 times slower; ghosts moving edges
+     rt-mi      2.13 / 5.21   1.88 / 4.33   absent by F  motion 1.5 times slower; made-up frames softer
+     zoom115    2.77 / 4.74   2.48 / 4.32   weaker       less detail (the picture enlarged, edges cropped)
+     zoom130    2.44 / 4.15   2.20 / 3.81   weaker       less detail (the picture enlarged, edges cropped)
+     grain      3.95 / 6.22   3.69 / 5.68   same         worse in every number, on every arm
+   Our fur reaches Chili's flicker number only by giving up detail (soft) or by mixing frames (blend3, rt-blend,
+   rt-mi). Chili's files show neither. With the blur that gives our fur Chili's amount of detail, our fur flickers
+   less than Chili's (1.79 against 2.13, 1.61 against 2.00). Enlarged to the size Chili's hedgehog has (zoom130
+   at seed 42, zoom115 at seed 43) our fur reads 2.44 / 4.15 and 2.48 / 4.32: about three quarters and half of
+   the F gap is gone, the detail with it. None of these rows is proposed for serving.
+
+4. Device arms: none. 0 blx04 jobs, 0 box-minutes. No step was found that a render could test (STEP 4).
+
+5. Still open: why our fur holds more flickering fine detail than Chili's. This task clears the steps after the
+   model. Cleared before: the port (task 1029: the fp32 torch reference shows the same fine noise), our recipe
+   against ComfyUI's code (task 1062), ltx-rt's own changes (task 1060: plain main shows the same), our Mystic 0.25
+   build (task 1048: not Chili's fur), the card's lcm sampler and two passes (tasks 1062, 1037: no better).
+   What is left is what Chili's server feeds its VAE: model file, start noise, sampler, sigma list, text encoder,
+   attention mode. All of it is "not readable: hosted service" (Prodia's; sulphur has no access either). That the
+   same seed gives another picture says at least one of them differs from ours, not which. Next arm: the last part.

@@ -1,49 +1,81 @@
 STEP 3 (chili-items). What Chili runs, beside ours and the model card's sample workflow.
+Chili is Prodia's hosted service: sulphur answered at 17:50 PST 11-30 (note 50fea19c3d678d12, a sulphur worker's
+reply to our note f42a6eba3dc1d34b) that it has no access to Chili's serving code or config and only compares its
+output clips. So what the sources below cannot show is marked "not readable: hosted service", with what the
+measures imply beside it.
 Sources: Chili's 46 job records (/home/smarton/chat-run/ref/chili-jobs/*.job.json), the headers of Chili's two
 hedgehog files (ffprobe, x264 settings string), step 1's measures, the card and its sample workflow
 (/home/smarton/fasth3/data/t1030/card/README.md and workflow/.../H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json, read
-as data), task 1062's recipe table (tt-project/t1062/RECIPE-table.txt). "not recorded" = in none of them.
+as data), task 1062's recipe table (tt-project/t1062/RECIPE-table.txt).
 
-item                 Chili                                   ours (these rows)                    card's sample workflow
-model file           not recorded. Job type                  v1t.safetensors (10Eros-Max v1.0     10Eros_Max_8stepTurbo_v1.0_hybrid_
-                     inference.minimax.h3.chili.txt2vid.v0,  8stepTurbo, BF16)                    activation_learned_HQ.safetensors
-                     tier chili, NVIDIA GPU, peak about
-                     117 GiB. The chat agent's finding on
-                     record: Chili is Mystic
-model calls          8 (job metrics: steps 9, chili_nfe 8)   8                                    8, then 3 refine calls
-prompt rewriting     off (prompt_enhancement False)          off                                  -
-frames from model    243 at 24 a second (file: 243 frames,   243 at 24 a second                   24 a second ("Save 24 FPS video"),
-                     24/1, 10.125 s; step 1: none added)                                          length 124 in the sample
-render size, passes  one pass at 1344x768 (grid lines at     one pass at 1344x768                 first pass 0.3 MP, learned latent
-                     the VAE's own pitch; job time 20.3-                                          upscale, second pass of 3 calls
-                     20.9 s at 16:9 and 9.0-9.6 s at                                              (lcm, linear_quadratic, 0.3)
-                     768x768: one full-size pass)
-start noise          not recorded. Same seed gives another   N(0,1) fp32 from torch               ComfyUI RandomNoise
-                     picture than ours, so seeds do not      manual_seed(seed), video then
-                     pair                                    audio
-sampler, sigma list  not recorded (9 points)                 Euler; simple: 1, 0.9882, 0.9730,    lcm / simple, 8 steps (card text:
-                                                             0.9524, 0.9231, 0.8780, 0.8000,      Euler / simple or lcm / simple)
-                                                             0.6316, 0
-attention            not recorded                            dense in all 8 calls, exact math     BlockSparseAttention on (sla, 13,
-                                                                                                  start 0.2)
-frame interpolation  none (step 1)                           none                                 a RIFE option in the post node, off
-                                                                                                  (my reading of its unnamed values)
-upscale after VAE    none (step 1)                           none                                 RTX Video Super Resolution 1.3x
-grain                none seen (step 1's spectrum)           none                                 0.005 (my reading, as above)
-filter before encode not recorded; no high-frequency boost   /v1: none. Web app: luma unsharp     saturation mix 0.25 (my reading)
-                     in the spectrum                         1.0
-encoder              x264 core 165, crf 17, zerolatency,     /v1: x264 ultrafast crf 20. Web      CRF 18, preset slow
-                     no B-frames, 8 slices, 1 I + 242 P;     app: veryfast crf 17
-                     AAC 32 kHz
+item                 Chili                                         ours (these rows)                 card's sample workflow
+model file           not readable: hosted service. Job type        v1t.safetensors (10Eros-Max v1.0  10Eros_Max_8stepTurbo_v1.0_hybri
+                     inference.minimax.h3.chili.txt2vid.v0, tier   8stepTurbo, BF16)                 d_activation_learned_HQ.safetens
+                     chili, NVIDIA GPU, peak about 117 GiB. The                                      ors
+                     chat agent's finding on record: Chili is
+                     Mystic. Measures: the same prompt and seed
+                     give another picture than ours, and our own
+                     Mystic 0.25 build does not draw Chili's fur
+                     (task 1048: 3.02 / 4.88 against Chili's 2.06
+                     / 3.15)
+model calls          8 (job records: steps 9, chili_nfe 8)         8                                 8, then 3 refine calls
+prompt rewriting     off (job records: prompt_enhancement False)   off                               -
+text encoder         not readable: hosted service. Nothing in the  the served H3 text encoder        the workflow's own loader
+                     file shows it
+frames from model    243 at 24 a second (file: 243 frames, 24/1,   243 at 24 a second (the model     24 a second ("Save 24 FPS
+                     10.125 s). Step 1: none added, repeated or    has no frame-rate input for text  video"), length 124 in the
+                     blended                                       to video)                         sample
+render size, passes  not readable: hosted service. Measures:       one pass at 1344x768              first pass 0.3 MP, learned
+                     decoded at 1344x768 and not resized                                             latent upscale, second pass of 3
+                     afterwards (the VAE's grid lines sit at                                         calls (lcm, linear_quadratic,
+                     their own pitch); 8 calls on record; job                                        0.3)
+                     time 20.3-20.9 s at 16:9 and 9.0-9.6 s at
+                     768x768. That fits one full-size pass. A
+                     smaller latent in the first calls, enlarged
+                     before the last ones, cannot be ruled out
+                     from the file: the hedgehog clips hold
+                     0.52-0.62 of our power above 0.3 cycles per
+                     pixel (0.20-0.27 in the fur), but the owl
+                     clips hold 1.36-1.44 of ours, so there is no
+                     fixed softening
+start noise          not readable: hosted service. Measures: the   N(0,1) fp32 from torch            ComfyUI RandomNoise
+                     same seed gives another composition than      manual_seed(seed), video then
+                     ours (Chili's hedgehog about 1.3 and 1.15     audio
+                     times larger in frame), so the generator,
+                     the noise layout or another model input
+                     differs and seeds do not pair
+sampler, sigma list  not readable: hosted service. Job records: 9  Euler; simple: 1, 0.9882,         lcm / simple, 8 steps (card
+                     points, 8 calls                               0.9730, 0.9524, 0.9231, 0.8780,   text: Euler / simple or lcm /
+                                                                   0.8000, 0.6316, 0                 simple)
+attention            not readable: hosted service.                 dense in all 8 calls, exact math  BlockSparseAttention on (sla,
+                                                                                                     13, start 0.2)
+frame interpolation  not readable: hosted service. Measures: none  none                              a RIFE option in the post node,
+                     (16-to-24 blend test residual 0.96 / 0.92                                       off (my reading of its unnamed
+                     where a blend gives 0; 0 repeated frames;                                       values)
+                     every phase as sharp as the others, 0.997)
+upscale after VAE    not readable: hosted service. Measures: none  none                              RTX Video Super Resolution 1.3x
+                     (grid lines at 12/32, 14/32 and 16/32 cycles
+                     per pixel, as in ours)
+grain                not readable: hosted service. Measures: none  none                              0.005 (my reading, as above)
+                     (the spectrum rolls off softly, no flat
+                     floor)
+filter before        not readable: hosted service. Measures: no    /v1: none. Web app: luma unsharp  saturation mix 0.25 (my reading)
+encode               boost of the high frequencies in the          1.0
+                     spectrum; a mild blur cannot be told from a
+                     softer picture
+encoder              x264 core 165, crf 17, zerolatency, no        /v1: x264 ultrafast crf 20. Web   CRF 18, preset slow
+                     B-frames, 8 slices, 1 I + 242 P; AAC 32 kHz   app: veryfast crf 17
+                     (file header). Not the cause: our frames
+                     through these settings keep their numbers
+                     (step 1)
 
 model-card line: the card of the one model rendered for these rows (10Eros-Max v1.0 8stepTurbo) recommends 8 steps,
-shift 12/3, Euler / simple or lcm / simple, no guidance, block-sparse attention at 13% from 0.2, and says "an upscale
-pass like in the workflows is still optimal". Ours: 8 calls, shift 12/3, Euler / simple, no guidance, dense, one
-pass. The differences from the card are already measured and do not lower the fur flicker: lcm (task 1062 item
-14: fur 3.93 / 5.95 against Euler 3.70 / 5.57) and the card's two passes (task 1037). The card says nothing on frame
-rate or interpolation. No card of Chili's model can be named: its file is not recorded.
+shift 12/3, Euler / simple or lcm / simple, block-sparse attention at 13% from 0.2, and says "an upscale pass like in
+the workflows is still optimal". The card's text names no guidance value; its sample workflow runs without guidance
+(BasicGuider). Ours: 8 calls, shift 12/3, Euler / simple, no guidance, dense, one pass. The differences from the
+card are already measured and do not lower the fur flicker: lcm (task 1062 item 14: fur 3.93 / 5.95 against Euler
+3.70 / 5.57) and the card's two passes (task 1037). The card says nothing on frame rate or interpolation. No card
+of Chili's model can be named: its file is not readable (hosted service).
 
-Asked of sulphur at 17:27 PST 11-30 (note f42a6eba3dc1d34b, delivered to its inbox; no answer when this was
-written): where Chili's serving code or config can be read.
-The one open question: which model file (and LoRA strength), start-noise generator, sampler, sigma list, text
-encoder and attention mode Chili's server runs. Only its serving code or config can say; no file we can read does.
+Not readable, and it stays so: which model file (and LoRA strength), start-noise generator, sampler, sigma list, text
+encoder and attention mode Chili's server runs. No file here shows them and nobody outside the project is asked.

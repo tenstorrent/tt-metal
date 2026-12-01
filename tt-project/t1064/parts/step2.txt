@@ -1,0 +1,44 @@
+
+Reading of the step 2 table (CPU emulation on our two lossless control clips; nothing is rendered):
+- soft (each frame blurred by 0.58 px, fitted so our fur holds Chili's amount of detail): absent, by less detail.
+  Fur F / A 1.79 / 3.39 and 1.61 / 2.95: F and A fall together (x0.54, and x0.58 / x0.56). At Chili's amount of
+  fur detail our fur flickers less than Chili's (1.79 against 2.13, 1.61 against 2.00). The price: the whole frame
+  gets softer than Chili's (A 2.61 / 2.71 against 3.47 / 3.63). Background unchanged (swim ratio 0.98 and 1.02
+  against the dense control). PSNR to the control 43.4 / 43.0 dB.
+- blend3 (each frame the mean of itself and its two neighbours): absent by F (1.20 / 4.61 and 1.10 / 4.15; F x0.36,
+  A x0.79). It ghosts moving edges (AI look on stills, sheets/edge-s42.png and edge-s43.png: the moving spine tips
+  are smeared and doubled). F x0.36 is about the 1/3 a 3-frame mean leaves of anything that is new in every frame.
+  Background unchanged (ratio 1.02 and 1.03). PSNR 39.6 / 37.9 dB. Chili does not do this: its frames are frames
+  of their own (step 1) and its fur F/A is 0.65, blend3's is 0.26.
+- rt-blend and rt-mi (our 243 frames read as 16 a second and re-timed 2:3 to 24, by linear blend and by ffmpeg
+  minterpolate): absent by F (rt-blend 1.64 / 5.21 and 1.42 / 4.34; rt-mi 2.13 / 5.21 and 1.88 / 4.33, seed 42
+  exactly on Chili's line). Both play our motion 1.5 times slower and are emulations only; the true arm is a render
+  at 16 frames a second, not run (STEP 4). rt-blend ghosts moving edges on the stills (doubled spine tips, a faint
+  second eyebrow at seed 43); rt-mi shows no doubled contours on the stills seen. Both make a 3-frame rhythm like
+  Chili's (W3 0.66-0.70; Chili 0.58 and 0.75), but both leave the mark step 1 looked for in Chili's files and did
+  not find: their made-up frames are softer (band amount by phase 0.90-0.92; Chili's 0.997, our control 0.998).
+  And they keep our fur's detail (A 5.21 / 4.33) where Chili's fur has 3.27 / 3.03.
+- grain (ffmpeg noise c0s=4:c0f=t on top of an arm): worse in every number. ctl-grain fur 3.95 / 6.22 and
+  3.69 / 5.68 (F x1.20 and x1.23), shimmer worst tenth 0.108 / 0.099 against 0.047 / 0.045. Grain puts soft,
+  blend3, rt-blend and rt-mi back from absent to weaker or same. Chili's files hold no grain (step 1).
+- zoom115 and zoom130 (our picture enlarged 1.15 and 1.3 times with Lanczos, the edges cropped, the middle of the
+  fur window kept in place; by an AI look on stills Chili's same-seed hedgehog is about 1.3 times ours at seed 42
+  and 1.15 at seed 43): weaker. At Chili's size our fur reads 2.44 / 4.15 at seed 42 (zoom130; Chili 2.13 / 3.27)
+  and 2.48 / 4.32 at seed 43 (zoom115; Chili 2.00 / 3.03). The enlargement takes away about three quarters (seed
+  42) and half (seed 43) of the fur F gap, F and A falling together (F/A stays 0.57-0.59; Chili's is 0.65). Less
+  detail by construction: an enlargement holds no new fine detail where a closer render would draw some, so it
+  overstates what the framing does. The shimmer measure's worst tenth rises (0.069 to 0.105 against the control's
+  0.047 / 0.045); not looked into (the enlarged picture also moves 1.15 and 1.3 times more pixels a frame).
+  No PSNR and no background line: another framing does not pair with the control.
+- Together: our fur reaches Chili's flicker number only by giving up fine detail (soft, and in part the
+  enlargement) or by mixing frames (blend3, rt-blend, rt-mi). Chili's files show neither a blur we could copy as a
+  step (on the owl prompt they hold more fine detail than ours) nor mixed frames. So no step here is proposed for
+  serving, and none of these rows is a quality verdict: they are numbers and an AI look on stills, nobody has
+  watched the clips play.
+- Chili's seed-43 fur A reads 3.03 with the chat agent's bandnoise.py (this table) and 3.02 with step 1's own band
+  measure; the same clip and window.
+- AI look on stills, reported apart (sheets/fur-s42.png, fur-s43.png, edge-s42.png, edge-s43.png; rows as named on
+  each sheet): Chili's fur is darker with broader, softer strands, ours has thinner strands. The frame-to-frame
+  change in our fur follows the strands (thin light and dark lines along them) with fine speckle between; soft
+  lowers both, blend3 smooths them, the grain rows add even speckle. Chili's change tiles go strong, weak, strong
+  (its 3-frame rhythm), ours are even.

@@ -90,10 +90,30 @@ def absent():
                       arm, arm, what, *t[0]["fur_b1"], *t[1]["fur_b1"], reading(t[0], c[0]), reading(t[1], c[1])))
 
 
+def armnotes():
+    """One line per arm with both seeds scored that is not absent (those have their ABSENT note): arm|note text."""
+    tools = load()[0]
+    c = [tools.get("ctl-s%d" % s) for s in (42, 43)]
+    for arm, what in ARMS[1:]:
+        t = [tools.get("%s-s%d" % (arm, s)) for s in (42, 43)]
+        if not (all(t) and all(c)):
+            continue
+        k = [klass(t[i]["fur_b1"][0], s) for i, s in enumerate((42, 43))]
+        if k == ["absent", "absent"]:
+            continue
+        worse = max(k, key=["absent", "weaker", "same"].index) + ("" if k[0] == k[1] else ", seeds differ (%s, %s)" % tuple(k))
+        print("%s|result: step 2 arm %s: %s (task 1064, CPU emulation on our lossless control, no render; %s). Fur F / A "
+              "%.2f / %.2f (seed 42) and %.2f / %.2f (seed 43), against Chili 2.13 / 3.27 and 2.00 / 3.03 and our control "
+              "3.29 / 5.82 and 2.99 / 5.25. Against the control: seed 42 %s; seed 43 %s. export: x264 qp 0, no sharpen; "
+              "all dense, exact math." % (arm, arm, worse, what, *t[0]["fur_b1"], *t[1]["fur_b1"], reading(t[0], c[0]), reading(t[1], c[1])))
+
+
 def cells(tag, tools, rh, psnr):
     t = tools[tag]
     w3 = "%.3f" % rh[tag]["whole"]["W3"] if tag in rh else "-"
     ps = "%.1f" % psnr[tag][0] if tag in psnr and psnr[tag][0] < 99 else "same" if tag in psnr else "-"
+    if tag.startswith(("rt-", "zoom")):
+        ps = "-"     # other moments of the clip (re-timed) or another framing (zoom) at each frame number: no pair
     return "%4.2f / %4.2f  %5.3f  %4.2f / %4.2f  %5.3f  %5s  %5.3f  %5s" % (
         t["fur_b1"][0], t["fur_b1"][1], t["fur_b1"][0] / t["fur_b1"][1], t["whole_b1"][0], t["whole_b1"][1],
         t["tex_ratio"], w3, t["shimmer_p90"], ps)
@@ -105,7 +125,8 @@ def emu():
     print("attention: every row of ours is made from the control's frames (10Eros-Max Turbo, 8 forwards, all 8 dense, exact math, Euler); Chili's mode is not recorded.")
     print("columns: fur F / A and F/A (128x128 fur window, bandnoise.py 1-3 px band: F its frame-to-frame flicker, A its amount),")
     print("  whole-frame F / A, T (finenoise.py tex_ratio), W3 (weakest over strongest phase of the band's change by frame number mod 3,")
-    print("  whole frame; 1 = no 3-frame rhythm), shimmer worst tenth (shimmer.py), PSNR to the control's same-numbered frame (luma, dB).")
+    print("  whole frame; 1 = no 3-frame rhythm), shimmer worst tenth (shimmer.py), PSNR to the control's same-numbered frame (luma, dB;")
+    print("  none for the re-timed and the zoom arms: their frames show other moments or another framing).")
     print()
     head = "%-15s %-4s %-11s  %-5s  %-11s  %-5s  %-5s  %-5s  %-5s  %s" % ("arm", "seed", "fur F / A", "F/A", "whole F / A", "T", "W3", "shim", "PSNR", "against the control")
     print(head)
@@ -224,4 +245,4 @@ def chili():
 
 
 if __name__ == "__main__":
-    {"emu": emu, "pop": pop, "page": page, "absent": absent, "chili": chili}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()
+    {"emu": emu, "pop": pop, "page": page, "absent": absent, "armnotes": armnotes, "chili": chili}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()

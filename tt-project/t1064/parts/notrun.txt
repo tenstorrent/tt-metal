@@ -11,4 +11,8 @@ Not run, and why:
   and 43). Our Mystic build does not draw Chili's fur either.
 - The card workflow's other settings: measured before and no better. lcm sampler (task 1062 item 14), the two passes
   (task 1037), more model calls (task 1048 row 4), a smaller render then Lanczos (task 1048: 2.08 / 3.72, less detail).
-- Chili's start noise, sampler and sigma list: cannot be set up, they are not recorded anywhere we can read.
+- Chili's model file, start noise, sampler, sigma list, text encoder and attention mode: not readable: hosted
+  service (Prodia's; sulphur has no access to its code or config either). No arm can copy what is not known.
+- The same model in the torch reference code: already done by task 1029 (4 s clip, seed 6, same start noise): the
+  fp32 torch reference shows the same fine noise or more (pixel-size flicker / amount 4.38 / 5.20 against the
+  device's 4.27 / 5.15), so the port is not its cause.

@@ -1,0 +1,13 @@
+
+THE NEXT ARM, if the cause is still open
+The steps between model and file are cleared by this task, the port by task 1029, our recipe against ComfyUI's code
+by task 1062, ltx-rt's own changes by task 1060. What is left is what Chili's server feeds the VAE: its model file,
+start noise, sampler and sigma list. None is readable (hosted service).
+1. On the CPU, from clips on record, no render: a size-matched fur check. Chili's same-seed hedgehog is 1.15 to 1.3
+   times larger in the frame, so its fur window holds broader strands. Take the ten dense Turbo hedgehog clips of
+   task 1048 (blx04 job 703) and Chili's hedgehog clips on record, measure the strand pitch in each fur window (peak
+   of the fur spectrum), and compare fur F / A only between windows of equal pitch. It says whether the fur gap is
+   the framing or stays at equal size. The zoom rows above are its cheap forerunner.
+2. A render only when a setting of Chili's becomes known (model file, sampler, sigma list or noise layout): then one
+   blx04 job for that difference, dense, lossless, both seeds, with its background line. Only Prodia can say what
+   Chili runs; nobody outside the project was asked.
