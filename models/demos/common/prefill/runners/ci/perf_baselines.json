@@ -39,9 +39,9 @@
       "sc1": {
         "probe": "@1020k",
         "14kw": {
-          "throughput_tok_s": 12435,
-          "ttft_s": 66.33,
-          "chunk_time_ms": 405
+          "throughput_tok_s": 14612,
+          "ttft_s": 61.27,
+          "chunk_time_ms": 345
         }
       },
       "sc4_4x4": {
@@ -832,14 +832,14 @@
             "chunk_time_ms": 115
           },
           "@512k": {
-            "throughput_tok_s": 38120,
-            "ttft_s": 12.41,
-            "chunk_time_ms": 128
+            "throughput_tok_s": 39926,
+            "ttft_s": 12.28,
+            "chunk_time_ms": 124
           },
           "@1M": {
-            "throughput_tok_s": 31617,
-            "ttft_s": 27.59,
-            "chunk_time_ms": 154
+            "throughput_tok_s": 35112,
+            "ttft_s": 26.47,
+            "chunk_time_ms": 139
           }
         }
       },

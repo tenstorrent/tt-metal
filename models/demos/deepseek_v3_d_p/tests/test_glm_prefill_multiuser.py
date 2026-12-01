@@ -76,7 +76,7 @@ from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFf
 from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
@@ -1254,12 +1254,17 @@ _TRACED_INDEXER_TYPES = ["full", "shared", "shared", "shared"]
 )
 @pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
 @pytest.mark.parametrize("schedule", ["packed", "every_real_count"])
+@pytest.mark.parametrize("full_layers", ["default", "dispatch_from_chunk_1"])
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
-def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, device_params, num_links, schedule):
+def test_glm_packed_traced_matches_eager(
+    variant, config_only, mesh_device, device_params, num_links, schedule, full_layers
+):
     """Traced packed forwards (slots 0..num_users-1) must fill the same KVPE and indexer-K as the eager packed
     forward of the same chunks on the same model (the next num_users slots). ``packed``: _packed_schedule on the test's
-    layer kinds; ``every_real_count``: _traced_schedule, two shared layers before a checked one."""
+    layer kinds; ``every_real_count``: _traced_schedule, two shared layers before a checked one. ``full_layers``
+    ``dispatch_from_chunk_1``: full layers dispatch in forwards whose deepest chunk starts at chunk 1 or later, so the
+    schedule's mixed-depth forwards replay both captures (and the eager forwards run both paths)."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
     sp = mesh_device.shape[_sp_axis(mesh_device)]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
@@ -1296,6 +1301,11 @@ def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, devi
     state_dict = glm_random_transformer_state_dict(config, _TestGLM53Config, NUM_LAYERS, share_experts=True)
     runtime = TtPrefillRuntime(mesh_device, config, state_dict, rt_config)
     del state_dict
+    planner = get_tt_ccl(mesh_device).sparse_kv_dispatch_planner
+    if full_layers == "dispatch_from_chunk_1":
+        if planner is None:
+            pytest.skip("the dispatch does not serve this mesh: full layers always gather")
+        planner.full_layers_from = chunk
     cache_slots = rt_config.cache_num_users  # the users plus the traced forward's scratch slot
     mesh_shape = list(mesh_device.shape)
     caches = MlaKvCaches(
@@ -1354,6 +1364,11 @@ def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, devi
                 c if c.is_empty else PrefillChunk(c.slot_id + num_users, c.actual_start, c.actual_end) for c in chunks
             ]
             inp = forward_input(ref, lambda s: s - num_users)
+            if planner is not None:  # (as prefill_forward sets it: from the forward's deepest chunk)
+                deepest = max((c.actual_start for c in ref if not c.is_empty), default=0)
+                planner.full_layers_dispatch = (
+                    planner.full_layers_from is not None and deepest >= planner.full_layers_from
+                )
             runtime.model.forward(inp, caches.kvpe, actual_isl=chunk, chunks=ref, index_kv_cache=caches.index)
             ttnn.deallocate(inp)
         ttnn.synchronize_device(mesh_device)
