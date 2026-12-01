@@ -71,13 +71,23 @@ class TestJudgeOpen(unittest.TestCase):
 
     def test_a_non_zero_exit_quotes_the_mesh_line(self):
         real = "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core virtual core (0,0) to become active again. Try resetting the board\n"
-        self.setUp()  # a sys_root with a class entry for device id 13
         c = judge_open(1, "noise\n" + real, False, 370, self.root)
         self.assertEqual(c.status, FAIL)
         self.assertIn("exit 1: " + real.strip(), c.details)
         self.assertTrue(c.data["core_open_timeout"])
         self.assertEqual(c.parts, [self.chip])
         self.assertIn("no output", judge_open(1, "", False, 370).details)
+
+    def test_a_minor_number_gap_does_not_shift_the_device_id(self):
+        root = self.aux / "gap"
+        for minor, bdf in ((0, "0000:41:00.0"), (2, "0000:42:00.0"), (3, "0000:43:00.0")):
+            cls = root / "class" / "tenstorrent" / f"tenstorrent!{minor}"
+            (root / "pci" / bdf).mkdir(parents=True)
+            cls.mkdir(parents=True)
+            (cls / "device").symlink_to(root / "pci" / bdf)
+        # UMD numbers the chips in minor order, skipping the gap: Device 2 is the third chip
+        out = "Device 2: Timed out while waiting for active ethernet core"
+        self.assertEqual(end_open.open_timeout_chips(out, root), [format_bdf("0000:43:00.0")])
 
 
 class TestOpenCmd(unittest.TestCase):
