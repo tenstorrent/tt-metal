@@ -19,6 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
 import torch
 
 import ttnn
@@ -1544,6 +1545,133 @@ class Model:
                     seen.add(t.buffer_unique_id())
                     ttnn.deallocate(t)
 
+    # ---- fast key hand-off (DSV41_KX_FAST=1, default off; pfkx 12-01): the restore gap's key flush was p50 95 ms per restored user (run #2), almost all of it host dispatch of the
+    # piece-wise rebuild above (~50 mesh ops + ~5 host uploads per key-owner layer: embedding, repeat to every user, masks, where, typecasts, a fill_cache per user, ...).
+    # Single-trace FIFO (DSV41_PF_SINGLE): history entry j sits on column j % cols at local row Cc8 + j // cols - the SAME column and local slot order as the column-sharded decode slab
+    # (entry e on column e % cols, local row e // cols). So the hand-off of the sharded slab is a contiguous, tile-aligned row copy per column: typecast the FIFO slot to bfloat8_b (the
+    # slab's dtype; the bfp8 shared exponent is per 16-element row segment, so the stored entries equal the old export's) and ONE raw tile-page copy (row_copy_raw_v2, 1088-byte pages) into
+    # the user's rows, with destination ids only on the user's mesh row (SKIP elsewhere: no mask / where / per-user rewrite). The replicated head slab needs the cross-column interleave:
+    # slice of the head rows, row-major, all_gather, permute, tilize, typecast, one raw copy. Fixed shapes per prefill context (warm_key_export compiles them before the captures).
+    @staticmethod
+    def kx_fast_on():
+        return os.environ.get("DSV41_KX_FAST", "0") == "1"
+
+    def _kx_fast_ok(self, dec, ix):
+        """the fast hand-off applies: column-sharded bfp8 decode slab + single-trace bf16 prefill FIFO (column-local hand-off)"""
+        sh = ix.sh
+        return bool(
+            dec.cs
+            and sh is not None
+            and sh.get("single")
+            and int(sh["Cc8"]) % 32 == 0
+            and ix.keys.dtype == ttnn.bfloat16
+            and dec.k_cache.dtype == ttnn.bfloat8_b
+            and dec.k_head is not None
+            and dec.k_head.dtype == ttnn.bfloat8_b
+            and int(ix.keys.shape[3]) == 128
+            and int(dec.k_cache.shape[3]) == 128
+        )
+
+    @staticmethod
+    def kx_fast_ids(rows, NT, c0, nt_rows, dst_tr0, rows_sel, tiles_w=4):
+        """destination ids (uint32 [rows, NT], SKIP = leave) of a raw tile copy: source tile rows [c0 / tiles_w, c0 / tiles_w + nt_rows) of a TILE tensor (page = tr * tiles_w + tc) ->
+        destination tile rows dst_tr0 + (tr - c0 / tiles_w) of the destination, on the mesh rows ``rows_sel`` only"""
+        ids = np.full((rows, NT), 0xFFFFFFFF, dtype=np.uint32)
+        if nt_rows > 0 and rows_sel:
+            tr = np.arange(nt_rows)
+            v = ((dst_tr0 + tr)[:, None] * tiles_w + np.arange(tiles_w)[None, :]).reshape(-1).astype(np.uint32)
+            for r in rows_sel:
+                ids[r, c0 : c0 + v.shape[0]] = v
+        return ids
+
+    def _kx_ids_tensor(self, NT, head=False):
+        """persistent ids tensor uint32 [1, NT] per chip (row-sharded host rows, column-replicated) of the fast hand-off, one per (length, sharded / head copy); allocated by
+        warm_key_export (before any capture)"""
+        st = self.__dict__.setdefault("_kx_fast_ids_h" if head else "_kx_fast_ids", {})
+        if NT not in st:
+            st[NT] = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, NT]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
+            )
+        return st[NT]
+
+    def _kx_upload_ids(self, ids_np, t):
+        rows, cols = self.rows, self.cols
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                torch.from_numpy(ids_np.view(np.int32).reshape(1, -1)),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ShardTensor2dMesh(self.md, dims=(1, None), mesh_shape=(rows, cols)),
+            ),
+            t,
+        )
+
+    def _kx_fast(self, dec, ix, i_src, u_dst, rows_sel, n, ids_cache=None):
+        """fast hand-off of FIFO entries [0, n) of prefill slot ``i_src`` -> decode user ``u_dst`` of the mesh rows ``rows_sel`` (sharded slab + head slab). ``rows_sel`` empty = warm-up
+        (every id SKIP: programs compiled, nothing written). ``ids_cache``: {key: True} of ids already uploaded in this flush (layers with the same shapes share them).
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+        BFP8_TILE = 1088
+        sh, cols = ix.sh, self.cols
+        Cc8 = int(sh["Cc8"])
+        Up_, TLp = int(ix.keys.shape[0]), int(ix.keys.shape[2])  # FIFO [Up, 1, Tl + 32, 128] per chip
+        UD, NL = int(dec.k_cache.shape[0]), int(dec.k_cache.shape[2])
+        n = max(0, int(n))
+        ids_cache = {} if ids_cache is None else ids_cache
+        # -- column-sharded slab: local rows [0, nl) <- FIFO local rows [Cc8, Cc8 + nl) of the slot
+        nl = -(-n // cols)
+        hist_t = (TLp - Cc8) // 32  # FIFO history tile rows
+        nt = min(-(-nl // 32), NL // 32, hist_t)
+        if Up_ == 1:
+            src_bf = ix.keys
+        else:
+            src_bf = ttnn.slice(ix.keys, [i_src, 0, 0, 0], [i_src + 1, 1, TLp, 128])
+        src = ttnn.typecast(src_bf, ttnn.bfloat8_b)
+        NT = TLp // 32 * 4
+        c0 = Cc8 // 32 * 4
+        key = ("cs", NT, c0, UD, NL, u_dst, nt, tuple(rows_sel))
+        ids_t = self._kx_ids_tensor(NT)
+        if ids_cache.get(("cs_t", NT)) != key:
+            self._kx_upload_ids(self.kx_fast_ids(self.rows, NT, c0, nt, u_dst * (NL // 32), rows_sel), ids_t)
+            ids_cache[("cs_t", NT)] = key
+        # launch from page 0 (ids SKIP below c0): row_copy_raw_v2 reads its ids from byte offset c0 * 4 of the ids page, and a NoC read from DRAM must start 64-byte aligned
+        # (c0 = Cc8 / 32 * 4 = 4 or 8 pages = 16 / 32 bytes: the ids landed shifted by c0 entries, every copied tile went c0 / 4 tile rows off - kx1 12-01, ratio-2 AND ratio-1 layers).
+        # DSV41_KX_FAST_C0=1 (test probe only) keeps the misaligned launch.
+        c0_launch = c0 if os.environ.get("DSV41_KX_FAST_C0", "0") == "1" else 0
+        row_copy_raw(dec.k_cache, src, ids_t, NT - c0_launch, c0=c0_launch, dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+        ttnn.deallocate(src)
+        if src_bf is not ix.keys:
+            ttnn.deallocate(src_bf)
+        # -- replicated head slab: entries [0, min(n, n_head)) = interleave of the FIFO head rows of the 8 columns
+        if os.environ.get("DSV41_KX_FAST_HEAD_SKIP", "0") == "1" and rows_sel and n > dec.n_head:
+            return  # (a user past the head range never runs in head mode: its batch bucket is > head_pos)
+        NH = int(dec.k_head.shape[2])
+        HL = -(-(-(-NH // cols)) // 32) * 32  # FIFO local rows of the head entries (ceil to a tile row)
+        if Cc8 + HL > TLp:
+            raise RuntimeError(f"fast key hand-off: head rows {Cc8}+{HL} beyond the FIFO ({TLp} rows)")
+        k = ttnn.to_layout(
+            ttnn.slice(ix.keys, [i_src, 0, Cc8, 0], [i_src + 1, 1, Cc8 + HL, 128]), ttnn.ROW_MAJOR_LAYOUT
+        )
+        g = sh["mc"].allgather(k, sh["ccl"], axis=1, dim=1)  # [1, cols, HL, 128]: g[:, c, l] = entry cols * l + c
+        gp = ttnn.permute(g, (0, 2, 1, 3))
+        tab = ttnn.reshape(gp, [1, 1, HL * cols, 128])
+        tt_ = ttnn.to_layout(tab, ttnn.TILE_LAYOUT)
+        hsrc = ttnn.typecast(tt_, ttnn.bfloat8_b)
+        NTh = HL * cols // 32 * 4
+        nth = min(-(-min(n, NH) // 32), NH // 32)
+        keyh = ("head", NTh, UD, NH, u_dst, nth, tuple(rows_sel))
+        ids_h = self._kx_ids_tensor(NTh, head=True)
+        if ids_cache.get(("h_t", NTh)) != keyh:
+            self._kx_upload_ids(self.kx_fast_ids(self.rows, NTh, 0, nth, u_dst * (NH // 32), rows_sel), ids_h)
+            ids_cache[("h_t", NTh)] = keyh
+        row_copy_raw(dec.k_head, hsrc, ids_h, NTh, c0=0, dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+        seen = {ix.keys.buffer_unique_id(), dec.k_head.buffer_unique_id()}
+        for t in (k, g, gp, tab, tt_, hsrc):
+            if t.is_allocated() and t.buffer_unique_id() not in seen:
+                seen.add(t.buffer_unique_id())
+                ttnn.deallocate(t)
+
     def selftest_key_export(self):
         """Device self-test of ``_export_user_keys`` on the idle model: random content in the prefill key FIFO of the first key-owner layer, an export of FIFO[off, off + n) into user ``u`` of
         mesh rows 1 and 3 only, and a check of the decode key slab on the host (exported entries equal up to bfp8 rounding, every other row / user / entry unchanged). Returns the report string.
@@ -1642,6 +1770,10 @@ class Model:
                 continue
             for i_src in range(ix.keys.shape[0]):
                 self._export_dec_keys(dec, ix, i_src, 0, [], 0, 0, warm_limit=limit)
+                if self.kx_fast_on() and self._kx_fast_ok(dec, ix):
+                    self._kx_fast(
+                        dec, ix, i_src, 0, [], 0
+                    )  # (ids tensors allocated, programs compiled; every id SKIP: nothing written)
         ttnn.synchronize_device(self.md)
 
     def _export_keys_users(self, users, ends, s_end, slot_of):
@@ -1655,6 +1787,10 @@ class Model:
         for b in users:
             by_u.setdefault((slot_of(b), b % self.U), []).append(b // self.U)
         mx = max(ends[b] for b in users)
+        fast, ids_cache = self.kx_fast_on(), {}
+        kx_n = self.__dict__.setdefault(
+            "kx_paths", {"fast": 0, "old": 0}
+        )  # (layer hand-offs per path: the test / log shows which one ran)
         for L, dec in self.dec_idx.items():
             if L not in self.index_owner:
                 continue  # layers 24..36 alias layer 20's slab
@@ -1669,9 +1805,18 @@ class Model:
             if ix.sh is not None and ix.sh.get("single"):
                 off = ix.sh["Cc"]  # single trace: entry j sits at slot Cc + j
             n = min(ceil32(mx // r), s_end // r, dec.n_global if dec.cs else dec.k_cache.shape[2])
+            if fast and self._kx_fast_ok(dec, ix) and off == int(ix.sh["Cc"]):
+                for (i_src, u_dst), rws in by_u.items():
+                    self._kx_fast(dec, ix, i_src, u_dst, sorted(rws), n, ids_cache)
+                kx_n["fast"] += 1
+                continue
+            kx_n["old"] += 1
             for (i_src, u_dst), rws in by_u.items():
                 self._export_dec_keys(dec, ix, i_src, u_dst, sorted(rws), off, n)
-        ttnn.synchronize_device(self.md)
+        if (
+            os.environ.get("DSV41_KX_NOSYNC", "0") != "1"
+        ):  # (pf2X 12-01 restore gap: the hand-off is CQ0 work the next decode replay follows in queue order; the host wait only serialises it with the next round's host prep)
+            ttnn.synchronize_device(self.md)
 
     # ---- lazy key hand-off (DSV41_PF_LAZY_EXPORT=1, default): the server does not know which chunk step is the LAST of a prompt (the plugin sends the END of the scheduled chunk, never the prompt length),
     # so a step that ends a user's chunk only RECORDS the export (``_kx_pending[b] = (window end, prompt end of the call, prefill slot in the mesh row)``) and the export of the whole key prefix runs
