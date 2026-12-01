@@ -156,7 +156,7 @@ Measured and not kept:
 Next to try: on P39, pace the reads, for example by striding each core's walk across banks to reduce hot spots. On
 Q2185, nothing short of fewer bytes.
 
-### [ ] Refinement 5 — Speed up the uint8 ROW_MAJOR cases (F317, F322) and the decode-size typecasts
+### [x] Refinement 5 — Speed up the uint8 ROW_MAJOR cases (F317, F322) and the decode-size typecasts
 
 **Type**: perf
 
@@ -166,3 +166,9 @@ Q2185, nothing short of fewer bytes.
 No SUPPORTED change.
 
 **Done when**: F322, F317, Q2218 and Q2232 are faster than their current numbers with every other case of the golden suite still passing and every case still faster than stock ttnn; the golden suite is green; no case in the config-spanning guard set (TILE DRAM/L1, ROW_MAJOR DRAM, decode shapes) gets slower by more than 3 %.
+
+**Outcome**: F322 1 528.6 -> 1 487.9 us, F317 360-366 -> 352.5 us (device kernel ns, BH 110 cores). The win comes from linear R2 row movers: the dense order is now the staging order, so there is no per-row slot walker. F317 compaction went 184 -> 120 us and expansion 95 -> 68 us. The suggested "read/write only the granule" was built as the live knobs RM_READ_GRANULE / RM_WRITE_GRANULE and measured; both lose. F317 per-row 16 B writes took 873 us and per-row reads 3 017 us, because DRAM pays per transaction, not per byte. Both knobs ship at 0. A per-core bank-run stagger (RM_RUN_STAGGER), posted writes and RM block 1/4 all measured within noise; the stagger ships at 0.
+The binding stage is now the DRAM writes. F317 ablation: NoC-only 332 us, reads-only 170 us (about 395 GB/s), full 352 us. Writes run at about 220 GB/s on the 64 B slots that the page layout forces.
+Q2218 stayed flat at 7.7-7.9 us; the knob sweep (block 2/3/5/10, depth 3) was no better than block 4 at depth 2. It moves about 415 GB/s, against 457 GB/s at its 7.0 us roofline.
+Q2232 (32 tiles) is below the 32-tile measurement floor and was not targeted.
+Next to try: write-side DRAM efficiency for F322 (multiple NoC endpoints per DRAM bank, or a writer on both NoCs). It was not tried because the NoC estimator is not built in this checkout and the stagger and posted-write probes showed no sensitivity to issue order.

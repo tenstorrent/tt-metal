@@ -40,7 +40,10 @@ void kernel_main() {
     constexpr uint32_t h_tail = get_compile_time_arg_val(13);
     constexpr uint32_t tile_hdr_bytes = get_compile_time_arg_val(14);
     constexpr uint32_t face_bytes = get_compile_time_arg_val(15);
-    constexpr auto output_args = TensorAccessorArgs<16>();
+    // RM only: bytes written per row (0 = one write per bank run of whole aligned slots; > 0 = one stateful
+    // single-packet write of the row's leading granule per row; the rest of the slot is padding, untouched).
+    constexpr uint32_t wr_granule = get_compile_time_arg_val(16);
+    constexpr auto output_args = TensorAccessorArgs<17>();
 
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t start_tile = get_arg_val<uint32_t>(0);
@@ -56,6 +59,7 @@ void kernel_main() {
         // which also frees slot (b+1) % depth before the next expansion.
         constexpr uint32_t pseudo_tile_values = 1024;
         const uint32_t nb = output_accessor.contiguous_page_stride();
+        const uint32_t run_rot = get_arg_val<uint32_t>(2);  // first bank run this core issues (bank stagger)
         const uint32_t staging0 = (get_write_ptr(cb_output_staging) + staging_align - 1) & ~(staging_align - 1);
         const uint32_t staging_bytes = rows_per_block * out_page_bytes;
         const uint32_t end_row = start_tile + core_tiles;
@@ -64,7 +68,6 @@ void kernel_main() {
             G6_ZONE("WRITE_BLOCK");
             const uint32_t rows = (end_row - blk < rows_per_block) ? (end_row - blk) : rows_per_block;
             const uint32_t block_pages = (rows * values_per_row + pseudo_tile_values - 1) / pseudo_tile_values;
-            const uint32_t runs = rows < nb ? rows : nb;
             const uint32_t staging = staging0 + stage * staging_bytes;
             {
                 G6_ZONE("WRITE_WAIT_DATA");
@@ -73,18 +76,26 @@ void kernel_main() {
             if constexpr (staging_depth == 1) {
                 noc_async_writes_flushed();  // previous block's writes have left the (single) staging zone
             }
-            g6_rm::expand_block<row_bytes>(get_read_ptr(cb_output_tiles), staging, out_page_bytes, nb, rows);
+            g6_rm::expand_block<row_bytes, out_page_bytes>(get_read_ptr(cb_output_tiles), staging, rows);
             cb_pop_front(cb_output_tiles, block_pages);
             if constexpr (staging_depth > 1) {
                 noc_async_writes_flushed();  // block blk-1 left its slot (overlapped with the expansion above)
             }
-            uint32_t slot = 0;
-            for (uint32_t j = 0; j < runs; ++j) {
-                const uint32_t cnt = (rows - j - 1) / nb + 1;
-                noc_async_write(
-                    staging + slot * out_page_bytes, output_accessor.get_noc_addr(blk + j), cnt * out_page_bytes);
-                slot += cnt;
-            }
+            g6_rm::for_each_run(rows, nb, run_rot, [&](uint32_t j, uint32_t slot, uint32_t cnt) {
+                const uint64_t run_addr = output_accessor.get_noc_addr(blk + j);
+                if constexpr (wr_granule == 0) {
+                    noc_async_write(staging + slot * out_page_bytes, run_addr, cnt * out_page_bytes);
+                } else {
+                    noc_async_write_one_packet_set_state(run_addr, wr_granule);
+                    uint32_t src = staging + slot * out_page_bytes;
+                    uint32_t dst = static_cast<uint32_t>(run_addr);
+                    for (uint32_t k = 0; k < cnt; ++k) {
+                        noc_async_write_one_packet_with_state(src, dst);
+                        src += out_page_bytes;
+                        dst += out_page_bytes;
+                    }
+                }
+            });
             stage = (stage + 1 == staging_depth) ? 0 : stage + 1;
         }
         noc_async_write_barrier();

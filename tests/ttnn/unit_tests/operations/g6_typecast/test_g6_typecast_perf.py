@@ -39,3 +39,18 @@ def _run(device, shape, mem=ttnn.DRAM_MEMORY_CONFIG):
 )
 def test_g6_typecast_rm_perf_profile(device, shape):
     _run(device, shape)
+
+
+# Refinement 5: the R2 knobs that ship at their trivial default (per-row granule transfers, bank-run stagger) stay
+# correct when turned on. Small shapes only: the per-row paths are slow by design (see the program descriptor).
+@pytest.mark.parametrize(
+    "rd,wr,rot", [(16, 16, 3), (0, 16, 1), (32, 0, 5)], ids=["both16_rot3", "wr16_rot1", "rd32_rot5"]
+)
+@pytest.mark.parametrize("shape", [(1, 333, 77, 3), (2, 50, 6), (1, 7, 13, 3)], ids=["ragged_core", "w6", "odd_rows"])
+def test_g6_typecast_rm_row_knobs(device, monkeypatch, shape, rd, wr, rot):
+    pd = importlib.import_module("ttnn.operations.g6_typecast.g6_typecast_program_descriptor")
+    monkeypatch.setattr(pd, "RM_READ_GRANULE", rd)
+    monkeypatch.setattr(pd, "RM_WRITE_GRANULE", wr)
+    monkeypatch.setattr(pd, "RM_RUN_STAGGER", rot)
+    plan = _run(device, shape)
+    assert plan["regime"] == "rm_pseudo_tile_stream"

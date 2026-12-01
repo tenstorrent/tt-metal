@@ -44,7 +44,10 @@ void kernel_main() {
     constexpr uint32_t h_tail = get_compile_time_arg_val(14);
     constexpr uint32_t tile_hdr_bytes = get_compile_time_arg_val(15);
     constexpr uint32_t face_bytes = get_compile_time_arg_val(16);
-    constexpr auto input_args = TensorAccessorArgs<17>();
+    // RM only: bytes read per row (0 = one read per bank run of whole aligned slots; > 0 = one stateful
+    // single-packet read of the row's leading granule per row, so DRAM moves only the granule).
+    constexpr uint32_t rd_granule = get_compile_time_arg_val(17);
+    constexpr auto input_args = TensorAccessorArgs<18>();
 
     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t start_tile = get_arg_val<uint32_t>(0);
@@ -60,6 +63,7 @@ void kernel_main() {
         // so the plain read barrier retires exactly block b (no transaction ids needed).
         constexpr uint32_t pseudo_tile_values = 1024;
         const uint32_t nb = input_accessor.contiguous_page_stride();
+        const uint32_t run_rot = get_arg_val<uint32_t>(2);  // first bank run this core issues (bank stagger)
         const uint32_t staging0 = (get_write_ptr(cb_input_staging) + staging_align - 1) & ~(staging_align - 1);
         const uint32_t staging_bytes = rows_per_block * in_page_bytes;
         const uint32_t end_row = start_tile + core_tiles;
@@ -68,15 +72,21 @@ void kernel_main() {
         };
         // One read per bank run: rows blk + j + k*nb, k = 0..cnt-1, contiguous in their bank.
         auto issue_block = [&](uint32_t blk, uint32_t staging) {
-            const uint32_t rows = block_rows(blk);
-            const uint32_t runs = rows < nb ? rows : nb;
-            uint32_t slot = 0;
-            for (uint32_t j = 0; j < runs; ++j) {
-                const uint32_t cnt = (rows - j - 1) / nb + 1;
-                noc_async_read(
-                    input_accessor.get_noc_addr(blk + j), staging + slot * in_page_bytes, cnt * in_page_bytes);
-                slot += cnt;
-            }
+            g6_rm::for_each_run(block_rows(blk), nb, run_rot, [&](uint32_t j, uint32_t slot, uint32_t cnt) {
+                const uint64_t run_addr = input_accessor.get_noc_addr(blk + j);
+                if constexpr (rd_granule == 0) {
+                    noc_async_read(run_addr, staging + slot * in_page_bytes, cnt * in_page_bytes);
+                } else {
+                    noc_async_read_one_packet_set_state(run_addr, rd_granule);
+                    uint32_t src = static_cast<uint32_t>(run_addr);
+                    uint32_t dst = staging + slot * in_page_bytes;
+                    for (uint32_t k = 0; k < cnt; ++k) {
+                        noc_async_read_one_packet_with_state(src, dst);
+                        src += in_page_bytes;
+                        dst += in_page_bytes;
+                    }
+                }
+            });
         };
         uint32_t stage = 0;
         if (start_tile < end_row) {
@@ -99,7 +109,7 @@ void kernel_main() {
                 G6_ZONE("READ_WAIT_SPACE");
                 cb_reserve_back(cb_input_tiles, block_pages);
             }
-            g6_rm::compact_block<row_bytes>(staging, in_page_bytes, nb, rows, get_write_ptr(cb_input_tiles));
+            g6_rm::compact_block<row_bytes, in_page_bytes>(staging, rows, get_write_ptr(cb_input_tiles));
             cb_push_back(cb_input_tiles, block_pages);
             if constexpr (staging_depth == 1) {
                 if (next_blk < end_row) {

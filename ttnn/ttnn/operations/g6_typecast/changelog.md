@@ -282,3 +282,44 @@ Nulls and options measured but not graduated:
 | `Typecast` / `typecast_tile` | capability | The SFPU vector mode is hard-coded to `VectorMode::RC`. There is no way to run the SFPU over only the 1 or 2 faces a tiny-tile CB holds (R / None), so a 16x16 or 32x16 tile pays 4 faces of SFPU work. | 1262 (Q2229 whole tiles, 4 cores) | ~1006 (16 cores, 1 face each, NF-restricted) | `kernels/g6_typecast_sfpu_elements.hpp:149` (`TypecastNF`) |
 | `eltwise_chain` (InitReconfigOwner::Chain) | ergonomics | Not bypassed; worked around. The obvious "let the chain own init on the first block" re-emits `reconfig_data_format_srca` + `pack_reconfig_data_format` right after `compute_kernel_hw_startup` programmed the same CBs. Getting "init once" without that cost means calling each element's init yourself and running Caller-owned from block 0, a contract only the `.inl` reveals. | 903 (Q2198, Chain first block) | 884 (Caller-owned, or raw LLK: equal) | `kernels/g6_typecast_compute.cpp:77` |
 | no helper (DM page/chunk copy) | capability | No kernel_lib data-movement helper copies an untransformed page range or byte chunk src→L1→dst. The raw TensorAccessor loops in the copy kernels and the live-face reader/writer bypass nothing. | n/a | n/a | `kernels/g6_typecast_copy_mover.cpp`, `kernels/g6_typecast_reader.cpp` |
+
+## Refinement 5 — Speed up the uint8 ROW_MAJOR cases (F317, F322) and the decode-size typecasts
+- Date: 2026-12-01
+- What was done:
+  - R2 row movers (`kernels/g6_typecast_rm_rows.hpp`) now walk linearly. The dense pseudo-tile order is the staging (bank-run) order. The conversion is elementwise, and the writer's staging has the same bank-run layout, so the permutation cancels. The old dense-order `SlotWalker`, with its per-row branch and multiply, is deleted, and every slot offset in a group is a compile-time constant.
+  - The bank-run loop is shared by reader and writer as `g6_rm::for_each_run`.
+  - New live knobs, all in the program-cache key:
+    - `RM_READ_GRANULE` / `RM_WRITE_GRANULE`: per-row stateful single-packet transfers of only the row's granule. Default 0 (bank runs).
+    - `RM_RUN_STAGGER`: per-core rotation of the bank-run issue order. Default 0. It adds RT arg 2 on the R2 reader/writer.
+  - Reused: reader/writer rm branches, CBs, plan, compute. Added: 1 CT arg per dataflow kernel (inert 0 on TILE), 3 knobs, 1 header helper.
+- Perf (device kernel ns, BH p150b, 110 cores, one fresh run, median of launches 2..12):
+  - F322 1 528.6 -> 1 487.9 us.
+  - F317 360-366 -> 352.5 us.
+  - Q2218 7.7-7.9 -> 7.8 us (flat). TILE block 2/3/5/10 and depth 3 were measured and none beat block 4 at depth 2.
+  - Guard Q2185 16.7 us (unchanged).
+  - F317 ablations:
+
+    | variant | us |
+    |---|---|
+    | full (before) | 366 |
+    | no reads | 315 |
+    | no writes | 224 |
+    | no NoC at all | 199 |
+    | compaction only, before / after | 184 / 120 |
+    | expansion only, before / after | 95 / 68 |
+    | compute only | 9.5 |
+    | NoC only, after | 332 |
+    | reads only, after | 170 |
+
+  - Measured nulls / losses:
+    - 16 B per-row writes: 873 us.
+    - 16 B per-row reads: 3 017 us.
+    - 32 B per-row reads + writes: 3 504 us.
+    - Bank stagger: 355 vs 360 us.
+    - Posted writes: 354 us.
+    - RM block 1 / 4: 358 / 377 us.
+- Finding: R2 is now bound by DRAM writes of the 64 B row slots (about 220 GB/s). Per-row partial transfers cost more per transaction than they save in bytes. Q2218 runs at about 415 GB/s, near its 7.0 us roofline.
+- Accuracy achieved: bit-exact (gate `exact`) on F322, F317 and all R2 unit shapes, including forced granule and stagger knobs. TILE cases unchanged.
+- Golden test progress: targeted slice (F322, F317, Q2189, F321, Q2218, Q2232, Q2185, P39, every ROW_MAJOR cell) 23/23. Unit dir: 120 passed, 1 expected xfail.
+- Issues encountered: the `noc_estimate` CLI is not built in this checkout, so the DM ceiling comes from device ablations only.
+- Tests added: `test_g6_typecast_rm_row_knobs` in test_g6_typecast_perf.py (granule and stagger knobs forced on: ragged / w6 / odd-row shapes).

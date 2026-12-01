@@ -51,6 +51,16 @@ RM_BLOCK_TILES = 2
 #   Q2185 [16,4096,12] bf16->fp32 DRAM: 36.6/37.5/35.2/35.7/34.6/35.0/34.9(d4)  (DRAM-write-bound)
 # Depth 3 is within noise of depth 2 at block 3-4, so BUFFER_DEPTH stays 2 (keeps R2 unchanged).
 TILE_BLOCK_TILES = 4
+# R2 per-row partial transfers (Refinement 5): granule quantum in bytes (0 = off: one transfer per bank run of whole
+# aligned slots). On, each row moves only roundup(row_bytes, quantum) bytes in one stateful single-packet NoC call,
+# so DRAM never touches the slot padding. Used only where it is smaller than the aligned slot. Measured on F317
+# (bf16 W=3 -> uint8, 1M rows): bank runs 366 us; 16 B per-row writes 873 us; 16 B per-row reads 3017 us -- the
+# DRAM pays per transaction, not per byte, so both stay off (bit-exact either way; live knobs).
+RM_READ_GRANULE = 0
+RM_WRITE_GRANULE = 0
+# R2 bank stagger (Refinement 5): core k issues its bank runs starting at run k * RM_RUN_STAGGER (0 = every core
+# starts at its block's first row). Measured null (F317 360 -> 355 us, F322 1489 -> 1493 us: within noise), so 0.
+RM_RUN_STAGGER = 0
 L1_OP_BUDGET_BYTES = 1347776
 L1_SLACK_BYTES = 65536
 
@@ -426,7 +436,7 @@ def _create_whole_tile_program_descriptor(input_tensor, output_tensor):
     # ---- kernels ----
     # RM-only CT slots (6..11) are inert zeros on the TILE path.
     reader_ct = [CB_INPUT_TILES, block_tiles, in_page_bytes, mask_pad_columns, tensor_tile_cols, w_tail]
-    reader_ct += [0, CB_INPUT_STAGING, 0, 0, 0, STAGING_ALIGN, 1, tensor_tile_rows, h_tail, in_hdr, in_face]
+    reader_ct += [0, CB_INPUT_STAGING, 0, 0, 0, STAGING_ALIGN, 1, tensor_tile_rows, h_tail, in_hdr, in_face, 0]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_typecast_reader.cpp"),
@@ -439,7 +449,7 @@ def _create_whole_tile_program_descriptor(input_tensor, output_tensor):
     )
 
     writer_ct = [CB_OUTPUT_TILES, block_tiles, out_page_bytes, 0, CB_OUTPUT_STAGING, 0, 0, 0, STAGING_ALIGN, 1]
-    writer_ct += [tensor_tile_cols, w_tail, tensor_tile_rows, h_tail, out_hdr, out_face]
+    writer_ct += [tensor_tile_cols, w_tail, tensor_tile_rows, h_tail, out_hdr, out_face, 0]
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_typecast_writer.cpp"),
@@ -476,6 +486,14 @@ def _create_whole_tile_program_descriptor(input_tensor, output_tensor):
         "mask_pad_columns": bool(mask_pad_columns),
     }
     return program_descriptor, plan
+
+
+def _row_granule(quantum, row_bytes, aligned):
+    """Bytes moved per row by the R2 per-row path (0 = bank-run path)."""
+    if quantum == 0:
+        return 0
+    g = _div_up(row_bytes, quantum) * quantum
+    return g if g < aligned else 0
 
 
 def plan_rm_blocks(
@@ -568,12 +586,15 @@ def _create_rm_program_descriptor(input_tensor, output_tensor):
     writer_rt = ttnn.RuntimeArgs()
     compute_rt = ttnn.RuntimeArgs()
     start_row = 0
+    core_idx = 0
     for group, count in ((core_group_1, rows_g1), (core_group_2, rows_g2)):
         if count == 0 or group.num_cores() == 0:
             continue
         for core in ttnn.corerange_to_cores(group, row_wise=True):
-            reader_rt[core.x][core.y] = [start_row, count]
-            writer_rt[core.x][core.y] = [start_row, count]
+            rot = core_idx * RM_RUN_STAGGER
+            reader_rt[core.x][core.y] = [start_row, count, rot]
+            writer_rt[core.x][core.y] = [start_row, count, rot]
+            core_idx += 1
             compute_rt[core.x][core.y] = [_core_tiles(count)]
             start_row += count
     assert start_row == num_rows
@@ -582,6 +603,7 @@ def _create_rm_program_descriptor(input_tensor, output_tensor):
     reader_ct = [CB_INPUT_TILES, block_tiles, in_aligned, 0, 1, 0]  # TILE-only mask / tile cols / w_tail: inert
     reader_ct += [1, CB_INPUT_STAGING, rows_per_block, in_row_bytes, values_per_row, STAGING_ALIGN, staging_depth]
     reader_ct += [1, 0, 1, 0]  # TILE-only tile rows / h_tail / tile header / face bytes: inert here
+    reader_ct += [_row_granule(RM_READ_GRANULE, in_row_bytes, in_aligned)]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_typecast_reader.cpp"),
@@ -595,6 +617,7 @@ def _create_rm_program_descriptor(input_tensor, output_tensor):
     writer_ct = [CB_OUTPUT_TILES, block_tiles, out_aligned, 1, CB_OUTPUT_STAGING, rows_per_block, out_row_bytes]
     writer_ct += [values_per_row, STAGING_ALIGN, staging_depth]
     writer_ct += [1, 0, 1, 0, 0, 0]  # TILE-only tile grid / tails / tile geometry: inert here
+    writer_ct += [_row_granule(RM_WRITE_GRANULE, out_row_bytes, out_aligned)]
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_typecast_writer.cpp"),

@@ -3,12 +3,15 @@
 
 // g6_typecast R2 (`rm_pseudo_tile_stream`) row movers shared by the reader (compact) and the writer (expand).
 //
-// A block of `rows` interleaved RM rows sits in a staging zone in bank-run order: run j (j = 0..nb-1) holds
-// rows j, j+nb, j+2nb, ... at the aligned-page stride `slot_bytes`, so dense row i (j = i % nb, k = i / nb)
-// lives in slot  j*q + min(j, r) + k  (q = rows / nb, r = rows % nb). The dense side packs rows back to back
-// (`row_bytes` each) as 1024-value pseudo-tiles.
+// A block of `rows` interleaved RM rows sits in a staging zone in bank-run order (run j = rows j, j+nb, j+2nb,
+// ... at the aligned-page stride `slot_bytes`). The dense side packs the rows back to back (`row_bytes` each) as
+// 1024-value pseudo-tiles IN STAGING ORDER (Refinement 5): the conversion is elementwise, and the writer's staging
+// zone has the same bank-run layout (same rows per block, same bank count: the output keeps the input's memory
+// config), so the dense order is just a permutation that the writer's expansion undoes for free. Both movers are
+// linear strided walks with compile-time slot offsets (the old dense-order slot walker cost a branch and a
+// multiply per row: F317 compaction 184 us, expansion 95 us).
 //
-// The movers walk the DENSE order so the dense side is a contiguous word stream: groups of G rows
+// The movers keep the dense side a contiguous word stream: groups of G rows
 // (G * row_bytes a multiple of 4) are funnelled through a 64-bit accumulator with compile-time shifts —
 // whole-word loads/stores only, instead of one byte/halfword load+store per byte (Refinement 3: the per-row
 // RISC-V copy was the binding stage of F322). Rows whose size is already a multiple of 4 are plain word
@@ -62,62 +65,52 @@ FORCE_INLINE void copy_row(uint32_t src, uint32_t dst) {
     }
 }
 
-// Staging slot address of successive dense rows (bank-run order, see file header).
-struct SlotWalker {
-    uint32_t run_base;  // staging + prefix(j) * slot_bytes
-    uint32_t k_off;     // k * slot_bytes
-    uint32_t j;
-    uint32_t staging, slot_bytes, nb, q, r;
-
-    FORCE_INLINE SlotWalker(uint32_t staging_, uint32_t slot_bytes_, uint32_t nb_, uint32_t rows) :
-        run_base(staging_), k_off(0), j(0), staging(staging_), slot_bytes(slot_bytes_), nb(nb_) {
-        q = rows / nb_;
-        r = rows - q * nb_;
-    }
-    FORCE_INLINE uint32_t addr() const { return run_base + k_off; }
-    FORCE_INLINE void next() {
-        run_base += (q + (j < r ? 1 : 0)) * slot_bytes;
-        if (++j == nb) {
+// Bank runs of a block of `rows` rows starting at row `blk`: run j = rows blk+j, blk+j+nb, ... (cnt of them),
+// contiguous in one bank, landing at staging slot j*q + min(j, r) (q = rows / nb, r = rows % nb). Runs are issued
+// starting at run `rot % runs` (Refinement 5: a per-core rotation so the cores do not all hit the same DRAM bank at
+// the same moment); the slot layout does not depend on the issue order.
+template <typename Fn>
+FORCE_INLINE void for_each_run(uint32_t rows, uint32_t nb, uint32_t rot, Fn&& fn) {
+    const uint32_t runs = rows < nb ? rows : nb;
+    const uint32_t q = rows / nb;
+    const uint32_t r = rows - q * nb;
+    uint32_t j = rot % runs;
+    for (uint32_t n = 0; n < runs; ++n) {
+        fn(j, j * q + (j < r ? j : r), q + (j < r ? 1 : 0));
+        if (++j == runs) {
             j = 0;
-            run_base = staging;
-            k_off += slot_bytes;
         }
     }
-};
+}
 
-// Reader: staging (bank-run order, aligned slots) -> dense rows at `dense`.
-template <uint32_t row_bytes>
-FORCE_INLINE void compact_block(uint32_t staging, uint32_t slot_bytes, uint32_t nb, uint32_t rows, uint32_t dense) {
+// Reader: staging (`rows` aligned slots of `slot_bytes`, in staging order) -> dense rows at `dense`.
+template <uint32_t row_bytes, uint32_t slot_bytes>
+FORCE_INLINE void compact_block(uint32_t staging, uint32_t rows, uint32_t dense) {
     using G = RowGeom<row_bytes>;
-    SlotWalker w(staging, slot_bytes, nb, rows);
     uint32_t i = 0;
+    uint32_t src_slot = staging;
     if constexpr (G::word_rows) {
         auto* d = reinterpret_cast<tt_l1_ptr uint32_t*>(dense);
         for (; i < rows; ++i) {
-            const auto* s = reinterpret_cast<const tt_l1_ptr uint32_t*>(w.addr());
+            const auto* s = reinterpret_cast<const tt_l1_ptr uint32_t*>(src_slot);
 #pragma GCC unroll 8
             for (uint32_t x = 0; x < G::row_words; ++x) {
                 d[x] = s[x];
             }
             d += G::row_words;
-            w.next();
+            src_slot += slot_bytes;
         }
     } else if constexpr (G::funnel) {
         auto* d = reinterpret_cast<tt_l1_ptr uint32_t*>(dense);
         const uint32_t full = rows - rows % G::group_rows;
         for (; i < full; i += G::group_rows) {
-            uint32_t src[G::group_rows];
-#pragma GCC unroll 16
-            for (uint32_t g = 0; g < G::group_rows; ++g) {
-                src[g] = w.addr();
-                w.next();
-            }
+            // Every slot offset of the group is a compile-time constant from src_slot.
             uint64_t acc = 0;
             uint32_t nbits = 0;
             uint32_t o = 0;
 #pragma GCC unroll 16
             for (uint32_t g = 0; g < G::group_rows; ++g) {
-                const auto* s = reinterpret_cast<const tt_l1_ptr uint32_t*>(src[g]);
+                const auto* s = reinterpret_cast<const tt_l1_ptr uint32_t*>(src_slot + g * slot_bytes);
 #pragma GCC unroll 16
                 for (uint32_t x = 0; x < G::row_words; ++x) {
                     const uint32_t valid = (x + 1 < G::row_words) ? 4 : row_bytes - 4 * x;
@@ -135,30 +128,31 @@ FORCE_INLINE void compact_block(uint32_t staging, uint32_t slot_bytes, uint32_t 
                 }
             }
             d += G::group_dense_words;
+            src_slot += G::group_rows * slot_bytes;
         }
     }
     for (; i < rows; ++i) {
-        copy_row<row_bytes>(w.addr(), dense + i * row_bytes);
-        w.next();
+        copy_row<row_bytes>(src_slot, dense + i * row_bytes);
+        src_slot += slot_bytes;
     }
 }
 
-// Writer: dense rows at `dense` -> staging (bank-run order, aligned slots).
-template <uint32_t row_bytes>
-FORCE_INLINE void expand_block(uint32_t dense, uint32_t staging, uint32_t slot_bytes, uint32_t nb, uint32_t rows) {
+// Writer: dense rows at `dense` -> staging (`rows` aligned slots of `slot_bytes`, in staging order).
+template <uint32_t row_bytes, uint32_t slot_bytes>
+FORCE_INLINE void expand_block(uint32_t dense, uint32_t staging, uint32_t rows) {
     using G = RowGeom<row_bytes>;
-    SlotWalker w(staging, slot_bytes, nb, rows);
     uint32_t i = 0;
+    uint32_t dst_slot = staging;
     if constexpr (G::word_rows) {
         const auto* s = reinterpret_cast<const tt_l1_ptr uint32_t*>(dense);
         for (; i < rows; ++i) {
-            auto* d = reinterpret_cast<tt_l1_ptr uint32_t*>(w.addr());
+            auto* d = reinterpret_cast<tt_l1_ptr uint32_t*>(dst_slot);
 #pragma GCC unroll 8
             for (uint32_t x = 0; x < G::row_words; ++x) {
                 d[x] = s[x];
             }
             s += G::row_words;
-            w.next();
+            dst_slot += slot_bytes;
         }
     } else if constexpr (G::funnel) {
         const auto* s = reinterpret_cast<const tt_l1_ptr uint32_t*>(dense);
@@ -173,7 +167,7 @@ FORCE_INLINE void expand_block(uint32_t dense, uint32_t staging, uint32_t slot_b
             // Bit position p of the group stream = word p/32, bit p%32 (compile-time after unrolling).
 #pragma GCC unroll 16
             for (uint32_t g = 0; g < G::group_rows; ++g) {
-                auto* d = reinterpret_cast<tt_l1_ptr uint32_t*>(w.addr());
+                auto* d = reinterpret_cast<tt_l1_ptr uint32_t*>(dst_slot + g * slot_bytes);
 #pragma GCC unroll 16
                 for (uint32_t x = 0; x < G::row_words; ++x) {
                     const uint32_t p = g * row_bytes * 8 + x * 32;
@@ -181,14 +175,14 @@ FORCE_INLINE void expand_block(uint32_t dense, uint32_t staging, uint32_t slot_b
                     const uint32_t sh = p % 32;
                     d[x] = sh == 0 ? in[wi] : (in[wi] >> sh) | (in[wi + 1] << (32 - sh));
                 }
-                w.next();
             }
             s += G::group_dense_words;
+            dst_slot += G::group_rows * slot_bytes;
         }
     }
     for (; i < rows; ++i) {
-        copy_row<row_bytes>(dense + i * row_bytes, w.addr());
-        w.next();
+        copy_row<row_bytes>(dense + i * row_bytes, dst_slot);
+        dst_slot += slot_bytes;
     }
 }
 
