@@ -95,6 +95,28 @@ def test_rows4(mesh_device):
             status = dict(model.status())
             assert not status, f"layout {name} after the timed replays: not at rest: {status}"
     model.decode_blocks = decode_blocks
+    # A layer's P2 carries the fetch of its MLP site's data to where the layer's MLP program has its site's buffers
+    # (Stack._site_fetch_in_p2, MlpLayer.site_offset): the same place in both forms of the MLP program, or a layer's
+    # P2 would have to be another program in the half-height set. (Built here once more per form, on the root.)
+    st, offsets = model.st, {}
+    for state in st.layers:
+        if not getattr(state.mlp, "site_resident", False):
+            continue
+        st._use(state)
+        pair = []
+        for form in (False, True):
+            was, st.rows4 = st.rows4, form
+            try:
+                st._mlp_chip(state.mlp, st.topo.root, True)
+            finally:
+                st.rows4 = was
+            pair.append(state.mlp.site_offset)
+        offsets[str(state.key)] = tuple(pair)
+    logger.info(
+        f"HY4_ROWS4 {label}: the resident MLP site's place on the root's site cores, 8-row program / half-height "
+        f"program, by layer: {offsets}"
+    )
+    assert all(a == b for a, b in offsets.values()), offsets
     if is_mock():
         logger.info(f"HY4_ROWS4 {label}: built, compiled and stepped {len(LAYOUTS)} layouts on the mock")
         return
