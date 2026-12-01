@@ -3072,3 +3072,13 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
   .gitignore". F315's gate adds `.gate_saved/` to it when the agent runs its own gate.
 - Fix: Orchestrator.allowed_paths always allows <ledger>/.gitignore (the gate stages it anyway, gate.stage_paths).
 - Selftest: selftest/test_orchestrator.py::test_the_ledger_gitignore_the_gate_writes_is_never_the_agents_change.
+
+## F317 (2026-12-01, DeepSeek-V4.1 GE.1): a gate's own commit hooks no longer make its passed units stale
+- Symptom: GE.1's gate passed (24cdf1df5c6) and stopped on F316; on resume all six units were "stale (other code
+  under test)" and began re-running (~1.5 device-hours). The commit's pre-commit hooks (clang-format on the new C++ op,
+  black, autoflake) had rewritten files inside the task's paths, so the committed tree's under-test key (a4efb1ff) was
+  not the one the units passed on (d2bde13e; the 21:08 gate had kept them under it just before the commit).
+- Fix: run_gate records, after its commit, the pre-commit code key and under-test keys (semantic, bytes) as aliases of
+  the committed ones (stamps.add_code_alias, runs/<run>/stamps/code_aliases.json, with the reason); `_kept` accepts a
+  unit whose under-test key aliases to today's. GE.1's alias was written by hand with the same function (the fix
+  postdates its commit). Selftests: selftest/test_gate_report_kill.py (code and under-test alias).

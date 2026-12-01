@@ -460,6 +460,26 @@ def ensure_aliases(run_dir: Path, repo: Path, spec=None, env: dict | None = None
     return data
 
 
+def add_code_alias(run_dir: Path, old: str, new: str, why: str, kind: str = "code") -> None:
+    """F317 (2026-12-01, DeepSeek-V4.1 GE.1): a gate's commit runs the repo's pre-commit hooks (black, autoflake,
+    clang-format), which may rewrite the files it commits; the committed tree then has another code key than the tree
+    its units passed on, and every passed unit looked stale right after its own commit (GE.1's six units would have
+    re-run, ~1.5 device-hours). The pre-commit key is recorded as an alias of the committed one (alias_sids)."""
+    if not old or not new or old == new:
+        return
+    p = Path(run_dir) / "stamps" / ALIASES
+    try:
+        data = json.loads(p.read_text()) if p.exists() else {}
+    except ValueError:
+        data = {}
+    data.setdefault(kind, {})[old] = new  # kind "code" (the stamp's tree key) or "under_test" (F169's key, F317)
+    data.setdefault("commit_aliases", {})[old] = why
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+    tmp.replace(p)
+
+
 def alias_sids(st: dict, aliases: dict) -> list[str]:
     """FIX.31: the stamp ids a record of this unit made before FIX.31 would carry: the same command, frozen block,
     goldens and waivers, with a legacy code / env key that aliases to the stamp's (never another tree or env)."""

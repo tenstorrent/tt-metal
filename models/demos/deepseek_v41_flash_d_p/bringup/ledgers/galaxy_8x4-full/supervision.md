@@ -1443,3 +1443,10 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   (+0.4 / -0.6 / -0.3; ge_wall_worse 0). Exposed gathers (stamps): 1M 5.8 -> 2.6, 786k 2.8 -> 1.3, 4x1792s 3.6 -> 1.3.
   Regions' compute (stamps) on <= off at 786k / 1M. Column 11 (row 0 +6 % alone only). DS41-440: engram worker's host
   upload (layer 14) stalled every sub-device -> stall group = compute during engine regions.
+- 21:2x On resume all six GE.1 units looked stale and began re-running (a 40-layer determinism / cross-branch / fast
+  tier load, then the A/B and ladders: ~1.5 device-hours of waste). Cause: the gate's commit hooks (clang-format etc.)
+  rewrote files in the task's paths, so the committed tree's under-test key differed from the one the units passed on.
+  Stopped the orchestrator (the runner finished its request). Framework F317 (selftests): the gate aliases pre-commit
+  -> committed keys after its commit and the reuse check honours it; recorded GE.1's alias (d2bde13e -> a4efb1ff) with
+  the same function. `gate GE.1 --status`: all six units kept. (Side note: my kill pattern matched my own shell once;
+  no harm.)

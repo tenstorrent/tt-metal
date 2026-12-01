@@ -35,3 +35,44 @@ def test_a_rewritten_report_wins_over_its_stale_copy(tmp_path):
     assert G.restore_saved_reports(led) == []
     assert rep.read_text() == "new, written by the gate's test\n"
     assert not list((led.dir / ".gate_saved").glob("*.md"))
+
+
+def test_a_gate_commit_that_reformats_keeps_its_units_reusable(tmp_path):
+    """F317 (DeepSeek-V4.1 GE.1): the commit's pre-commit hooks rewrote files, so the committed tree's code key
+    differed from the one the units passed on, and all six units looked stale right after the commit. The gate now
+    records the pre-commit key as an alias of the committed one; the unit's old stamp id is found under it."""
+    from models.demos.common.bringup.core import stamps as S
+
+    run = tmp_path / "run"
+    st_old = S.stamp("pytest t.py", None, {}, "pre_key_0000000", "goldens")
+    st_new = dict(st_old, code="post_key_000000")
+    S.add_code_alias(run, "pre_key_0000000", "post_key_000000", "T.1 commit abc: pre-commit hooks")
+    import json
+
+    aliases = json.loads((run / "stamps" / S.ALIASES).read_text())
+    assert S.stamp_id(st_old) in S.alias_sids(st_new, aliases)
+    S.add_code_alias(run, "same", "same", "no-op")  # an unchanged key records nothing
+    assert "same" not in json.loads((run / "stamps" / S.ALIASES).read_text())["code"]
+
+
+def test_a_unit_kept_under_its_pre_commit_under_test_key(tmp_path):
+    """F317: the per-unit reuse check (F169 `_kept`) compares the code-under-test key; the commit hooks' reformatting
+    changed it for GE.1's units. An under_test alias written by the gate's commit makes the unit kept."""
+    import json
+
+    from models.demos.common.bringup.core import gate as G
+    from models.demos.common.bringup.core import stamps as S
+
+    run = tmp_path / "run"
+    cmd, uenv = "pytest t.py", {}
+    d = {
+        "verdict": "PASS",
+        "under_test": "pre_under_00000",
+        "cmd": S.sha16(cmd),
+        "env": S.unit_env_key(cmd, uenv, None),
+        "metrics": {},
+    }
+    assert not G._kept(d, ("post_under_0000", "post_bytes_0000"), cmd, uenv, {}, True, {}, None)
+    S.add_code_alias(run, "pre_under_00000", "post_under_0000", "T.1 commit abc: pre-commit hooks", kind="under_test")
+    aliases = json.loads((run / "stamps" / S.ALIASES).read_text())
+    assert G._kept(d, ("post_under_0000", "post_bytes_0000"), cmd, uenv, {}, True, aliases, None)

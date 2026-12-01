@@ -817,9 +817,12 @@ def _kept(d: dict | None, under: str, cmd: str, uenv: dict, limits: dict, whole:
     envs = {env}
     if env == stamps.env_key(uenv):
         envs |= {stamps.legacy_env_key(uenv)} | {k for k, v in ((aliases or {}).get("env") or {}).items() if v == env}
+    unders = (under,) if isinstance(under, str) else tuple(under)  # F175: (semantic, bytes)
+    # F317: a key the gate's own commit hooks turned into this one (formatting of the files the units ran on)
+    unders += tuple(k for k, v in ((aliases or {}).get("under_test") or {}).items() if v in unders)
     return (
         d.get("verdict") == "PASS"
-        and d.get("under_test") in ((under,) if isinstance(under, str) else tuple(under))  # F175: (semantic, bytes)
+        and d.get("under_test") in unders
         and d.get("cmd") == stamps.sha16(cmd)
         and d.get("env") in envs
         and unit_ok(limits, d.get("metrics") or {}, whole)
@@ -1608,6 +1611,8 @@ def run_gate(
         pinned = pin(spec, ledger)
         res.lines.append(f"  drift files pinned in {len(pinned)} end-to-end gates: {', '.join(pinned) or '-'}")
     if commit and verdict == "PASS":
+        pre_key = stamps.code_key(spec.repo, spec)  # F317: the tree the units passed on
+        pre_under = stamps.under_test_key(spec.repo, spec, under_test_paths(task, tasks), with_bytes=True)
         try:
             with ledger.locked():
                 res.commit = git_commit(
@@ -1618,6 +1623,15 @@ def run_gate(
                 )
         except RuntimeError as e:  # F149: the checks passed; only the commit waits (F110 made it a FAIL and a re-run)
             return _refused(spec, ledger, task, res, e)
+        post_key = stamps.code_key(spec.repo, spec)
+        post_under = stamps.under_test_key(spec.repo, spec, under_test_paths(task, tasks), with_bytes=True)
+        why = f"{tid} commit {res.commit}: pre-commit hooks"
+        run_dir = spec.run_dir(run_name(ledger))
+        if post_key != pre_key:  # F317: the commit's hooks reformatted what the units ran on
+            stamps.add_code_alias(run_dir, pre_key, post_key, why)
+        for a, b in zip(pre_under, post_under):  # (semantic, bytes)
+            if a != b:
+                stamps.add_code_alias(run_dir, a, b, why, kind="under_test")
     return res
 
 
