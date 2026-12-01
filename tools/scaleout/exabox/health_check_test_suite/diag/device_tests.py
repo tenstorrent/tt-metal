@@ -89,10 +89,11 @@ PYTESTS = {
 
 
 # tests/didt/didt_runner.py, keyed like TESTS: every DIDT ND/hang screen of one runner config, each with its
-# fallbacks (throttle, pin_core), and a status.json naming each failing chip by BDF, tray and ASIC. The runner resets
-# the galaxy before each of its attempts. Measured on BH galaxies: the daily config (minimal matmul, 1000
-# iterations) ~7 min when it passes; the weekly config (8 screens) ~25 min when everything passes, 30-70 min when
-# steps fail and fallbacks run. timeout_s bounds a wedged run; the fleet harness's own 30-minute wall still applies.
+# fallbacks (daily: throttle, pin_core; weekly: throttle on a hang, a full-mesh VF sweep of the ND chips), and a
+# status.json naming each failing chip by BDF, tray and ASIC. The runner resets the galaxy before each of its attempts.
+# Measured on BH galaxies: the daily config (minimal matmul, 1000 iterations) ~7 min when it passes; the weekly config
+# (8 screens) ~18-28 min when everything passes, up to 45 min more when chips need a VF sweep (budget_s bounds all
+# sweeping in the run). timeout_s bounds a wedged run; the fleet harness's own 30-minute wall still applies.
 DIDT_RUNNER = "tests/didt/didt_runner.py"
 DIDT_RUNNERS = {
     "didt_runner_daily": {"config": "daily", "timeout_s": 45 * 60},
