@@ -1,0 +1,49 @@
+STEP 3 (chili-items). What Chili runs, beside ours and the model card's sample workflow.
+Sources: Chili's 46 job records (/home/smarton/chat-run/ref/chili-jobs/*.job.json), the headers of Chili's two
+hedgehog files (ffprobe, x264 settings string), step 1's measures, the card and its sample workflow
+(/home/smarton/fasth3/data/t1030/card/README.md and workflow/.../H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json, read
+as data), task 1062's recipe table (tt-project/t1062/RECIPE-table.txt). "not recorded" = in none of them.
+
+item                 Chili                                   ours (these rows)                    card's sample workflow
+model file           not recorded. Job type                  v1t.safetensors (10Eros-Max v1.0     10Eros_Max_8stepTurbo_v1.0_hybrid_
+                     inference.minimax.h3.chili.txt2vid.v0,  8stepTurbo, BF16)                    activation_learned_HQ.safetensors
+                     tier chili, NVIDIA GPU, peak about
+                     117 GiB. The chat agent's finding on
+                     record: Chili is Mystic
+model calls          8 (job metrics: steps 9, chili_nfe 8)   8                                    8, then 3 refine calls
+prompt rewriting     off (prompt_enhancement False)          off                                  -
+frames from model    243 at 24 a second (file: 243 frames,   243 at 24 a second                   24 a second ("Save 24 FPS video"),
+                     24/1, 10.125 s; step 1: none added)                                          length 124 in the sample
+render size, passes  one pass at 1344x768 (grid lines at     one pass at 1344x768                 first pass 0.3 MP, learned latent
+                     the VAE's own pitch; job time 20.3-                                          upscale, second pass of 3 calls
+                     20.9 s at 16:9 and 9.0-9.6 s at                                              (lcm, linear_quadratic, 0.3)
+                     768x768: one full-size pass)
+start noise          not recorded. Same seed gives another   N(0,1) fp32 from torch               ComfyUI RandomNoise
+                     picture than ours, so seeds do not      manual_seed(seed), video then
+                     pair                                    audio
+sampler, sigma list  not recorded (9 points)                 Euler; simple: 1, 0.9882, 0.9730,    lcm / simple, 8 steps (card text:
+                                                             0.9524, 0.9231, 0.8780, 0.8000,      Euler / simple or lcm / simple)
+                                                             0.6316, 0
+attention            not recorded                            dense in all 8 calls, exact math     BlockSparseAttention on (sla, 13,
+                                                                                                  start 0.2)
+frame interpolation  none (step 1)                           none                                 a RIFE option in the post node, off
+                                                                                                  (my reading of its unnamed values)
+upscale after VAE    none (step 1)                           none                                 RTX Video Super Resolution 1.3x
+grain                none seen (step 1's spectrum)           none                                 0.005 (my reading, as above)
+filter before encode not recorded; no high-frequency boost   /v1: none. Web app: luma unsharp     saturation mix 0.25 (my reading)
+                     in the spectrum                         1.0
+encoder              x264 core 165, crf 17, zerolatency,     /v1: x264 ultrafast crf 20. Web      CRF 18, preset slow
+                     no B-frames, 8 slices, 1 I + 242 P;     app: veryfast crf 17
+                     AAC 32 kHz
+
+model-card line: the card of the one model rendered for these rows (10Eros-Max v1.0 8stepTurbo) recommends 8 steps,
+shift 12/3, Euler / simple or lcm / simple, no guidance, block-sparse attention at 13% from 0.2, and says "an upscale
+pass like in the workflows is still optimal". Ours: 8 calls, shift 12/3, Euler / simple, no guidance, dense, one
+pass. The differences from the card are already measured and do not lower the fur flicker: lcm (task 1062 item
+14: fur 3.93 / 5.95 against Euler 3.70 / 5.57) and the card's two passes (task 1037). The card says nothing on frame
+rate or interpolation. No card of Chili's model can be named: its file is not recorded.
+
+Asked of sulphur at 17:27 PST 11-30 (note f42a6eba3dc1d34b, delivered to its inbox; no answer when this was
+written): where Chili's serving code or config can be read.
+The one open question: which model file (and LoRA strength), start-noise generator, sampler, sigma list, text
+encoder and attention mode Chili's server runs. Only its serving code or config can say; no file we can read does.

@@ -1,0 +1,31 @@
+STEP 1 (chili-rhythm). Is anything made after the model in Chili's file? Verdict by RULE.txt: C, neither.
+export: ours x264 qp 0 (lossless), no sharpen; Chili's rows are Chili's own files (x264 crf 17).
+attention: ours all 8 forwards dense, exact math (10Eros-Max Turbo, Euler); Chili's mode is not recorded.
+
+clip                        W3 whole  W3 fur  fur F / A     note
+Chili hedgehog seed 42      0.581     0.645   2.13 / 3.27   the 3-frame rhythm
+Chili hedgehog seed 43      0.751     0.853   2.00 / 3.02   the 3-frame rhythm, weaker
+Chili owl seed 42           0.996     -       -             no rhythm
+Chili alley seed 6          0.982     -       -             no rhythm
+ours hedgehog seed 42       0.856     0.877   3.29 / 5.82
+ours hedgehog seed 43       0.814     0.863   2.99 / 5.25
+ours 42, Chili's encoder    0.853     0.876   3.35 / 5.72   our lossless frames through x264 crf 17, zerolatency,
+ours 43, Chili's encoder    0.810     0.857   3.05 / 5.13   no B-frames, 8 slices: nothing moves
+(W3: weakest over strongest phase, by frame number mod 3, of the frame-to-frame change of the 1-3 px band; 1 = even.)
+
+- No frames are added after the model. A 16-to-24 blend would leave every third frame a mix of its neighbours
+  (residual 0); Chili's weak-phase frames have residual 0.96 (seed 42) and 0.92 (seed 43): frames of their own.
+  No repeated frames (0 pairs). The weak-phase frames are as sharp as the others (band amount by phase 0.997), so
+  no motion-compensated in-between frames either. A post step would also not skip the owl and the alley clip.
+- Not the encoder: our frames through Chili's x264 settings keep their W3 and their fur F / A (rows above).
+- What the rhythm is: stepped motion in the frames Chili's model made. Chili seed 42 moves 1.35, 0.99 and 0.27 px
+  a frame by phase (encoder motion vectors); ours 0.38, 0.36, 0.29. The phase holds through the clip and is not
+  tied to the 17-frame decode chunks.
+- The rhythm does not carry the fur gap: counted on its strongest phase alone Chili's fur F is 2.39 (seed 42) and
+  2.10 (seed 43), still far under ours.
+- No resize after the VAE: the decoder's grid lines sit at the same frequencies (12/32, 14/32 and 16/32 cycles per
+  pixel) in Chili's files and ours, so Chili decodes at 1344x768 and scales nothing afterwards.
+- No grain: Chili's spectrum rolls off softly to the top, with no flat floor. Above 0.3 cycles per pixel Chili's
+  hedgehog clips hold 0.52-0.62 of our power on the whole frame and 0.20-0.27 of it in the fur.
+- AI look on stills, not playback (sheets/ghost-step1.png, a moving spine edge): single edges in every frame of
+  Chili's and of ours, no doubled edges; Chili's difference tiles are weak on every third step, ours even.

@@ -1,0 +1,14 @@
+STEP 4. Device arms: none run (0 blx04 jobs, 0 box-minutes). Steps 1 to 3 show no step between model and file that
+Chili runs and we do not, so there is nothing a render could test.
+Not run, and why:
+- A render at 16 frames a second (the true arm behind rt-blend and rt-mi): Chili's frames are not re-timed (step 1),
+  and our text-to-video model has no frame-rate input (it is built for 24). It would also need another frame count
+  than the served 243, so new traces and caches.
+- Grain in a render: no render needed, the CPU rows show it (every number worse).
+- Mystic 0.25 at 8 calls, all dense, 1344x768 (the chat agent's finding: Chili is Mystic): a model question, not a
+  step between model and file, and already measured by task 1048 (blx04 job 711, 13:50-13:59 PST 11-30): fur
+  3.02 / 4.88 against our Turbo's 3.06 / 5.11 and Chili's 2.06 / 3.15 (task 1048's plain export, mean of seeds 42
+  and 43). Our Mystic build does not draw Chili's fur either.
+- The card workflow's other settings: measured before and no better. lcm sampler (task 1062 item 14), the two passes
+  (task 1037), more model calls (task 1048 row 4), a smaller render then Lanczos (task 1048: 2.08 / 3.72, less detail).
+- Chili's start noise, sampler and sigma list: cannot be set up, they are not recorded anywhere we can read.
