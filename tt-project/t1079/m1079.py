@@ -10,6 +10,7 @@ tools pointed at this task's rows and folder (their files are imported, never ed
   m1079.py check SCR WINS.json     check sheets at full size, 4 clips an image (looks/<WINS name>)
   m1079.py gate LOOK.json          the width gate on a look's readings
   m1079.py scan                    L, P, F / A of every kept window -> marks.jsonl (only windows the check look kept)
+  m1079.py scanall                 indication only: the same marks of the windows the check look dropped -> marks-dropped.jsonl
   m1079.py tex                     finenoise.py tex_ratio of every clip's export, and of Chili's two files -> tex.jsonl
   m1079.py table                   TABLE.txt and verdict.json from what is read so far (a row not read says so)
 Look files (render-sweep/looks): locate.json {id: [x0, y0, x1, y1, bx, by]} (hedgehog box and belly point, frame px),
@@ -37,8 +38,11 @@ LK = RS + "/looks"
 SM = "/home/smarton/fasth3/private/fine-noise/size-matched"
 T73 = os.path.join(HERE, "..", "t1073")
 TOOLS = "/home/smarton/chat-run"
+ROUND = os.environ.get("T1079_ROUND", "turbo")  # "base": the base H3 clips' own round of looks, under base-round/
+LKB = RS + "/base-round/looks"
+LKR = LKB if ROUND == "base" else LK  # where this round's sheets and look files go
 sh.HERE = sc.HERE = HERE
-sh.OUT = RS
+sh.OUT = RS + "/base-round" if ROUND == "base" else RS
 _pack = sh.pack
 sh.pack = lambda tiles, cols, out, name: _pack(tiles, (1, 4) if name == "c" else cols, out, name)  # amendment 2: full size
 
@@ -90,6 +94,14 @@ def rows():
     return json.load(open(f"{HERE}/rows.json"))
 
 
+def in_round(r, rnd=None):
+    """The gate clips are in every round's sheets; a sweep clip is in its own round only (base H3 clips came later)."""
+    return bool(r["gate"]) or (r["klass"] == "main" and (r["arm"] == "base") == ((rnd or ROUND) == "base"))
+
+
+sh.rows = lambda: [r for r in rows() if in_round(r)]
+
+
 def jl(p):
     return json.load(open(p)) if os.path.exists(p) else None
 
@@ -97,11 +109,11 @@ def jl(p):
 def loc_files(locf):
     """locate.json -> the box file the width sheets want and the belly points of the sweep clips only."""
     loc = json.load(open(locf))
-    os.makedirs(LK, exist_ok=True)
+    os.makedirs(LKR, exist_ok=True)
     main = {r["id"] for r in rows() if r["klass"] == "main"}
-    json.dump({k: v[:4] for k, v in loc.items()}, open(f"{LK}/boxes.json", "w"))
-    json.dump({k: v[4:6] for k, v in loc.items() if k in main}, open(f"{LK}/belly-pts.json", "w"))
-    return f"{LK}/boxes.json", f"{LK}/belly-pts.json"
+    json.dump({k: v[:4] for k, v in loc.items()}, open(f"{LKR}/boxes.json", "w"))
+    json.dump({k: v[4:6] for k, v in loc.items() if k in main}, open(f"{LKR}/belly-pts.json", "w"))
+    return f"{LKR}/boxes.json", f"{LKR}/belly-pts.json"
 
 
 def gate(lookf):
@@ -130,25 +142,26 @@ def gate(lookf):
 
 def kept_windows():
     """{id: windows the check look kept}, {id: status}; the second marking counts only where the first left none."""
-    w1, c1, w2, c2 = (jl(f"{LK}/{n}.json") for n in ("wins-mark", "check1", "wins-mark2", "check2"))
     out, status = {}, {}
-    for r in rows():
-        k = r["id"]
-        if r["klass"] != "main":
-            continue
-        if w1 is None or k not in w1 or c1 is None:
-            status[k] = "pending: marking and check"
-            continue
-        kk = tb.kept(w1, c1, k)
-        if not kk:
-            if w2 is None or k not in w2:
-                status[k] = "pending: second marking"
+    for lk, rnd in ((LK, "turbo"), (LKB, "base")):
+        w1, c1, w2, c2 = (jl(f"{lk}/{n}.json") for n in ("wins-mark", "check1", "wins-mark2", "check2"))
+        for r in rows():
+            k = r["id"]
+            if r["klass"] != "main" or not in_round(r, rnd):
                 continue
-            if w2[k] and (c2 is None or k not in c2):
-                status[k] = "pending: check of the second marking"
+            if w1 is None or k not in w1 or c1 is None:
+                status[k] = "pending: marking and check"
                 continue
-            kk = tb.kept(w2, c2 or {}, k)
-        out[k], status[k] = kk, "ok" if kk else "no window"
+            kk = tb.kept(w1, c1, k)
+            if not kk:
+                if w2 is None or k not in w2:
+                    status[k] = "pending: second marking"
+                    continue
+                if w2[k] and (c2 is None or k not in c2):
+                    status[k] = "pending: check of the second marking"
+                    continue
+                kk = tb.kept(w2, c2 or {}, k)
+            out[k], status[k] = kk, "ok" if kk else "no window"
     return out, status
 
 
@@ -157,6 +170,24 @@ def scan():
     json.dump(wins, open(f"{LK}/wins-kept.json", "w"))
     print({s: sum(v == s for v in status.values()) for s in set(status.values())}, flush=True)
     sc.main(f"{LK}/wins-kept.json", f"{RS}/marks.jsonl")
+
+
+def scanall():
+    """Indication only: the windows the marking looks placed and the check look dropped -> marks-dropped.jsonl."""
+    w1, w2 = {}, {}
+    for lk in (LK, LKB):
+        w1.update(jl(f"{lk}/wins-mark.json") or {})
+        w2.update(jl(f"{lk}/wins-mark2.json") or {})
+    kept, _ = kept_windows()
+    wins = {}
+    for r in rows():
+        k = r["id"]
+        if r["klass"] == "main":
+            ws = {tuple(w) for w in w1.get(k, []) + w2.get(k, [])} - {tuple(w) for w in kept.get(k, [])}
+            wins[k] = sorted(ws)
+    json.dump(wins, open(f"{LK}/wins-dropped.json", "w"))
+    print(sum(len(v) for v in wins.values()), "dropped windows on", sum(bool(v) for v in wins.values()), "clips", flush=True)
+    sc.main(f"{LK}/wins-dropped.json", f"{RS}/marks-dropped.jsonl")
 
 
 def tex():
@@ -191,41 +222,50 @@ def table():
     def cl(m, v):
         o, c = refv[m]
         return math.log(v / o) / math.log(c / o)
+    def read(ms):
+        """L, P, N of a clip from its windows' rows, and which of them are near (RULE.txt)."""
+        d = {"n": len(ms), "L": st.median(m["luma"] for m in ms), "near": set()}
+        for a, b in (("P1", "e1"), ("P5", "e5")):
+            v = [m[b] for m in ms if m.get(b)]
+            d[a] = st.median(v) if v else None
+        d["F"], d["A"] = st.median(m["F"] for m in ms), st.median(m["A"] for m in ms)
+        bn = [m for m in ms if "bnF" in m]
+        d["bnF"], d["bnA"] = (st.median(m["bnF"] for m in bn), st.median(m["bnA"] for m in bn)) if bn else (None, None)
+        q = tb.eqb(ms, cwin)
+        d["rF"], d["rA"] = q if q else (None, None)
+        if d["L"] <= near["L"]:
+            d["near"].add("L")
+        if d["P1"] and d["P5"] and d["P1"] >= near["P1"] and d["P5"] >= near["P5"]:
+            d["near"].add("P")
+        if q and q[0] <= near["N"] and q[1] <= near["N"]:
+            d["near"].add("N")
+        return d
     marks = {}
     if os.path.exists(f"{RS}/marks.jsonl"):
         for l in open(f"{RS}/marks.jsonl"):
             d = json.loads(l)
             marks.setdefault(d["id"], {})[(d["x"], d["y"])] = d
     texr = {json.loads(l)["tag"]: json.loads(l)["tex_ratio"] for l in open(f"{RS}/tex.jsonl")} if os.path.exists(f"{RS}/tex.jsonl") else {}
-    looks = [jl(f"{LK}/width-look1.json"), jl(f"{LK}/width-look2.json")]
-    gates = [gate(f"{LK}/width-look{i + 1}.json") if l else None for i, l in enumerate(looks)]
-    valid = next((i for i, g in enumerate(gates) if g and g[0]), None)  # the first look that passes the gate gives W
+
+    def wl(lk):
+        looks = [jl(f"{lk}/width-look1.json"), jl(f"{lk}/width-look2.json")]
+        gates = [gate(f"{lk}/width-look{i + 1}.json") if l else None for i, l in enumerate(looks)]
+        return looks, gates, next((i for i, g in enumerate(gates) if g and g[0]), None)  # the first look that passes gives W
+    wr = {"turbo": wl(LK), "base": wl(LKB)}  # the look that reads a clip's W reads the gate clips too: each round has its own
     wins, status = kept_windows()
     res = {}
     for r in rows():
         if r["klass"] != "main":
             continue
         k = r["id"]
-        d = {"r": r, "status": status[k], "near": set(), "W": [l[k]["r"] - l[k]["l"] if l and l.get(k) and None not in (l[k].get("l"), l[k].get("r")) else None for l in looks]}
+        looks, _, valid = wr["base" if r["arm"] == "base" else "turbo"]
+        d = {"r": r, "status": status[k], "near": set(), "valid": valid, "looked": any(looks),
+             "W": [l[k]["r"] - l[k]["l"] if l and l.get(k) and None not in (l[k].get("l"), l[k].get("r")) else None for l in looks]}
         ms = [marks.get(k, {}).get(tuple(w)) for w in wins.get(k, [])]
         if d["status"] == "ok" and not all(ms):
             d["status"] = "pending: scan"
         if d["status"] == "ok":
-            d["n"], d["L"] = len(ms), st.median(m["luma"] for m in ms)
-            for a, b in (("P1", "e1"), ("P5", "e5")):
-                v = [m[b] for m in ms if m.get(b)]
-                d[a] = st.median(v) if v else None
-            d["F"], d["A"] = st.median(m["F"] for m in ms), st.median(m["A"] for m in ms)
-            bn = [m for m in ms if "bnF" in m]
-            d["bnF"], d["bnA"] = (st.median(m["bnF"] for m in bn), st.median(m["bnA"] for m in bn)) if bn else (None, None)
-            q = tb.eqb(ms, cwin)
-            d["rF"], d["rA"] = q if q else (None, None)
-            if d["L"] <= near["L"]:
-                d["near"].add("L")
-            if d["P1"] and d["P5"] and d["P1"] >= near["P1"] and d["P5"] >= near["P5"]:
-                d["near"].add("P")
-            if q and q[0] <= near["N"] and q[1] <= near["N"]:
-                d["near"].add("N")
+            d.update(read(ms))
         if valid is not None and d["W"][valid] is not None and d["W"][valid] >= near["W"]:
             d["near"].add("W")
         d["tex"] = texr.get(r["tag"])
@@ -235,7 +275,7 @@ def table():
         return "-" if v is None else (f % v) + " (%.2f)" % cl(m, v)
 
     def line(d):
-        r = d["r"]
+        r, valid = d["r"], d["valid"]
         w = "/".join("-" if x is None else str(round(x)) for x in d["W"])
         if valid is not None and d["W"][valid]:
             w += " (%.2f)" % cl("W", d["W"][valid])
@@ -253,7 +293,7 @@ def table():
         ds = [res.get((arm, s)) for s in (42, 43)]
         if not all(ds):
             return "not rendered" if not any(ds) else "one seed only: at most an indication"
-        if any(d["status"].startswith("pending") for d in ds) or (not any(looks)):
+        if any(d["status"].startswith("pending") for d in ds) or not ds[0]["looked"]:
             return "not read"
         both = ds[0]["near"] & ds[1]["near"]
         if both >= set("WLPN"):
@@ -281,18 +321,22 @@ def table():
              + "; this sweep's control pair is the first row below")
     o.append("Numbers in brackets: closure, ln(clip / control) / ln(Chili's / control); 0 = the rule's control, 1 = Chili's median.")
     o.append("")
-    o.append("WIDTH LOOK (blind, random ids, 4 control and 4 Chili gate clips mixed in)")
-    for i, g in enumerate(gates):
-        if g:
-            o.append(f"  look {i + 1}: " + g[1][-1] + "; " + "; ".join(x[5:] for x in g[1][:-1]))
-    if not any(gates):
-        o.append("  not read yet")
-    elif valid is None:
-        o.append("  " + ("both looks failed the gate: W is 'no valid width' for every row (printed, decides nothing); the verdicts rest on L, P and N."
-                         if all(gates) else "the first look failed the gate; the second look is not read yet."))
-    else:
-        o.append(f"  W is look {valid + 1}'s reading.")
-    o.append("")
+    for rnd, title in (("turbo", "the Turbo clips"), ("base", "the base H3 clips (looked at on their own, after they were rendered)")):
+        looks, gates, valid = wr[rnd]
+        if rnd == "base" and not any(a == "base" for a, _ in res):
+            continue
+        o.append(f"WIDTH LOOK, {title} (blind, random ids, 4 control and 4 Chili gate clips mixed in)")
+        for i, g in enumerate(gates):
+            if g:
+                o.append(f"  look {i + 1}: " + g[1][-1] + "; " + "; ".join(x[5:] for x in g[1][:-1]))
+        if not any(gates):
+            o.append("  not read yet")
+        elif valid is None:
+            o.append("  " + ("both looks failed the gate: W is 'no valid width' for these rows (printed, decides nothing); their verdicts rest on L, P and N."
+                             if all(gates) else "the first look failed the gate; the second look is not read yet."))
+        else:
+            o.append(f"  W is look {valid + 1}'s reading.")
+        o.append("")
     verdicts = {}
     for inp in INPUTS:
         o.append(f"INPUT {inp}")
@@ -316,9 +360,51 @@ def table():
             verdicts["input:" + inp] = concl
             o.append(f"  CONCLUSION {inp}: {concl}")
         o.append("")
+    o.append("SOURCES AND WHAT IS STILL NOT VARIED")
+    o.append("  The control's recipe is task 1062's audit: /home/smarton/fasth3/private/fine-noise/recipe-audit/RECIPE.txt (model file item 1, "
+             "positions item 4, text encoder item 8, shift item 11, start noise item 16) and NOISE.txt. The arms' values are this "
+             "task's own picks around that recipe; that any of them is what Chili runs is an assumption (no source says so). The "
+             "Philox draw is an assumption too: no CUDA box checked it against torch's cuda randn. Base H3 at 49 forwards is our "
+             "pipeline's default; its card gives no count (an assumption).")
+    o.append("  Not varied: Chili's model file, sampler and text encoder (its records do not give them). In text handling, not rendered: "
+             "an attention mask, another hidden layer or a layer mix, the final norm on, an fp32 or quantised text encoder.")
+    o.append("")
+    ind = {}
+    if os.path.exists(f"{RS}/marks-dropped.jsonl"):
+        drop = {}
+        for l in open(f"{RS}/marks-dropped.jsonl"):
+            d = json.loads(l)
+            drop.setdefault(d["id"], []).append(d)
+        nk = sum(d["status"] == "no window" for d in res.values())
+        o.append("INDICATION ONLY (not the rule's reading; decides nothing)")
+        o.append(f"  The check look left {nk} of {len(res)} clips without a kept window. Below, L, P and N are read the same way over every "
+                 "window the two marking looks placed, kept or dropped; a dropped window may hold arm, ground or shadow beside fur, "
+                 "so a row here can be off. It is given so that each arm stands beside this sweep's own control pair.")
+        for arm, (inp, what) in ARMS.items():
+            ds = []
+            for s in (42, 43):
+                d = res.get((arm, s))
+                if not d:
+                    continue
+                k = d["r"]["id"]
+                ms = [m for m in marks.get(k, {}).values() if (m["x"], m["y"]) in {tuple(w) for w in wins.get(k, [])}] + drop.get(k, [])
+                if not ms:
+                    o.append(f"  {arm} s{s}  no window placed by either marking")
+                    continue
+                e = read(ms)
+                ds.append(e)
+                ind[f"{arm}-s{s}"] = {x: (sorted(v) if isinstance(v, set) else v) for x, v in e.items()}
+                o.append(f"  {arm} s{s}  L {p('L', e['L'])}  P {p('P1', e['P1'])} / {p('P5', e['P5'])}  N {p('rF', e['rF'], '%.2f')} / "
+                         f"{p('rA', e['rA'], '%.2f')} [raw F / A {e['F']:.2f} / {e['A']:.2f}]  near: {''.join(sorted(e['near'])) or '-'}  "
+                         f"({e['n']} win, {len(wins.get(k, []))} kept)")
+            if len(ds) == 2:
+                both = ds[0]["near"] & ds[1]["near"]
+                o.append(f"  {arm}: near on both seeds: {''.join(sorted(both)) or 'none'}"
+                         + (" (two marks: the rule would say 'comes near' if these were kept windows)" if len(both) >= 2 else ""))
+        o.append("")
     open(f"{RS}/TABLE.txt.tmp", "w").write("\n".join(o) + "\n")
     os.replace(f"{RS}/TABLE.txt.tmp", f"{RS}/TABLE.txt")
-    json.dump({"verdicts": verdicts, "gate_pass_look": None if valid is None else valid + 1,
+    json.dump({"verdicts": verdicts, "indication_only": ind, "gate_pass_look": {k: (None if v[2] is None else v[2] + 1) for k, v in wr.items()},
                "rows": {f"{a}-s{s}": {k: (sorted(v) if isinstance(v, set) else v) for k, v in d.items() if k != "r"} for (a, s), d in res.items()}},
               open(f"{RS}/verdict.json", "w"), indent=1)
     print("\n".join(o))
@@ -337,4 +423,4 @@ if __name__ == "__main__":
     elif a[0] == "gate":
         print("\n".join(gate(a[1])[1]))
     else:
-        {"scan": scan, "tex": tex, "table": table}[a[0]]()
+        {"scan": scan, "scanall": scanall, "tex": tex, "table": table}[a[0]]()

@@ -53,4 +53,5 @@ Images: `RS/looks/<wins file name>/c-*.png`. Output: `RS/looks/check1.json` (of 
    marking (C on belly2) -> `check SCR RS/looks/wins-mark2.json` -> look D -> `check2.json`. Still none: "no fur window".
 4. Gate failed: `width2 SCR locate.json` -> look B by another model -> `width-look2.json`. Failed again: "no valid width".
 5. `m1079.py scan` (TMPDIR = the scratch folder), `tex`, `table`; one `result:` note an input.
-Every run: `harness/bin/fasth3-cpu $PY -I t1079/m1079.py ...` from tt-project, PY = the tree's python_env/bin/python.
+Every run: `harness/bin/fasth3-cpu $PY -I t1079/m1079.py ...` from tt-project, PY = /home/smarton/fasth3/tt-metal/python_env/bin/python
+(the tree copy has none). The base H3 clips' round: the same steps with `T1079_ROUND=base` set, files under `RS/base-round/looks/`.

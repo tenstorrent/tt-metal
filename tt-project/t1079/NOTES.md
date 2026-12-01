@@ -55,3 +55,36 @@ Risks: the base H3 converted cache (sulphur's, read only, dated 10-21) may not l
   2. `SCR=$(mktemp -d /tmp/t1079.XXXXXX)`; follow LOOKS.md's order (subagents for the looks; tight briefs).
   3. `m1079.py table` writes render-sweep/TABLE.txt; one `result:` note an input; side-by-sides only for a near arm.
   4. result.json: `cells`, `no_push`, `message` (the deliverable); remove the scratch folder; `tp-commit --check`.
+
+## State at 00:30 PST 12-01 (run 3918) and the exact next step
+
+Done: the 18 Turbo clips are rendered (blx04 jobs 821, 503.2 s, and 827, 296.3 s: 13.3 box-minutes; job 821's exit 7 is
+`run1079.sh`'s own "time slice over, clips done" exit, not a fault), every arm's input checked in
+`/home/smarton/fasth3/data/t1079/out/ad0eadcc6592-turbo-sw/results.jsonl`, and measured by the rule:
+- Width: both blind looks failed the gate (look 1 ratio 1.25, look 2 ratio 1.27 against 1.41, three and two gate clips out):
+  W = "no valid width" for the Turbo rows, their verdicts rest on L, P, N.
+- Windows: first marking 30 windows on 17 clips, check kept 7; second marking 24 on 12 clips, check kept 2. 8 of 18 clips
+  have a kept window; 10 are "no fur window" (the control pair among them).
+- Rule verdict: "does not" for text-handling, shift, frame-spacing, start-noise (TABLE.txt, verdict.json).
+- Added to `m1079.py`: `scanall` (the same marks of the windows the check look dropped -> marks-dropped.jsonl) and an
+  INDICATION ONLY block in the table (decides nothing): there shift 24 has P near on both seeds and the chat-turn prompt N near
+  on both seeds, one mark each; frame spacing is clearly worse both ways; nothing has two marks near on both seeds.
+- tex_ratio read for all 18 clips (tex.jsonl). Five `result:` notes posted at 00:23 PST (their text says 00:40: corrected).
+- PY is `/home/smarton/fasth3/tt-metal/python_env/bin/python` (the tree copy has no python_env; LOOKS.md's last line is wrong there).
+
+Open: base-h3. Job 835 (base-sw.1) was next in the blx04 queue at 00:25 PST; the chain (pid 714471) exports its clips and
+writes `chain1079.done`. `wait1079.sh` passes when the chain has ended or died.
+
+Next step (the base round; the base clips get looks of their own, because the rule's gate belongs to the look that reads W):
+1. `cat chain1079.results`; `/home/smarton/fasth3/data/t1079/out/ad0eadcc6592-base-sw/results.jsonl` (49 steps, all dense, base
+   weights, no Sol schedule); job ids and seconds from `timeout 40 tt-device-mcp status`. A failed job: the last 20 lines and the
+   first error line of `.../ad0eadcc6592-base-sw/batch/run.log` in the hand-off, base-h3 "not rendered", the reason.
+2. `cd tt-project; SCR=$(mktemp -d /tmp/t1079.XXXXXX)`; `harness/bin/fasth3-cpu $PY -I t1079/m1079.py rows` (28 rows; the 26 old ids
+   keep their places). Then with `T1079_ROUND=base` in the environment (sheets hold only the 2 base clips and the 8 gate clips,
+   everything goes under `render-sweep/base-round/looks/`): `grab $SCR`, `locate $SCR` -> look A -> `locate.json`;
+   `width $SCR .../base-round/looks/locate.json` -> look B -> `width-look1.json`, `gate`; failed: `width2` -> look B by another
+   model -> `width-look2.json`; `belly $SCR locate.json` -> look C -> `wins-mark.json`; `check $SCR wins-mark.json` -> look D ->
+   `check1.json`; a base clip without a kept window: `ids-nowin.json`, second marking, `check2.json`. Briefs: LOOKS.md, word for word.
+3. Without the round variable: `scan`, `scanall`, `tex` (TMPDIR=$SCR), `table`. `table` reads both rounds.
+4. `result:` note for base-h3; a near arm: side-by-side mp4 a seed (control left, arm right), VBench through
+   `harness/bin/fasth3-score`, background row; then the final hand-off (`cells`, `message`, `no_push`), scratch removed.
