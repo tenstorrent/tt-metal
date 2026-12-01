@@ -224,8 +224,20 @@ def _requested_audio_t_factor(audio_t_factor: int | None, default: int = _DEFAUL
 
 _DYNAMIC_LENGTH_ENV = "MINIMAX_H3_DYNAMIC_LENGTH"
 _STEP_CACHE_ENV = "MINIMAX_H3_STEP_CACHE"
+_PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"
+#: Prompt encodes a pipeline keeps on the host for requests that repeat one: about 22 MB each with two keyframes.
+_PROMPT_REUSE_KEPT = 4
 #: A refine pass draws its fresh noise at the request's seed plus this, clear of the first pass's draws.
 _REFINE_SEED_OFFSET = 1000
+
+
+def prompt_reuse_key(flavor: str, prompt: str, keyframes: Sequence[Image.Image]) -> tuple[str, ...]:
+    """What a request's prompt encode depends on: its task, the prompt text and each fitted keyframe's size and pixels."""
+    return (
+        flavor,
+        prompt,
+        *(hashlib.sha256(f"{k.mode}:{k.size}".encode() + k.tobytes()).hexdigest() for k in keyframes),
+    )
 
 
 def _step_cache_threshold(default: str = "") -> float:
@@ -964,6 +976,7 @@ class MiniMaxH3Pipeline:
         self._force_prompt_pad: int | None = None
         self._force_vision_pad: int | None = None
         self._warm_encoder_layers: int | None = None
+        self._prompt_reuse: dict[tuple[str, ...], tuple[torch.Tensor, torch.Tensor]] = {}
         self._tt_video = StateTensor()
         self._tt_audio = StateTensor()
         self._tt_cond_video = StateTensor()
@@ -1846,6 +1859,29 @@ class MiniMaxH3Pipeline:
         )
         return taps[0], tags
 
+    def _encode_request_prompt(
+        self, flavor: str, prompt: str, keyframes: Sequence[Image.Image]
+    ) -> tuple[ttnn.Tensor, torch.Tensor]:
+        """`encode_prompt` for a t2va or fl2va request. A request that repeats one of the last `_PROMPT_REUSE_KEPT`
+        prompts with the same keyframes, as every clip of a stream does, uploads the kept host copy of that encode
+        instead of running the encoder. `MINIMAX_H3_PROMPT_REUSE=0` encodes every request."""
+        if os.environ.get(_PROMPT_REUSE_ENV, "1").strip() == "0":
+            return self.encode_prompt(prompt, keyframes=keyframes)
+        key = prompt_reuse_key(flavor, prompt, keyframes)
+        kept = self._prompt_reuse.pop(key, None)
+        if kept is None:
+            prompt_embeds, tags = self.encode_prompt(prompt, keyframes=keyframes)
+            # The encoder's gather leaves the same rows on every device, so one device's copy stands for all.
+            kept = local_device_to_torch(prompt_embeds), tags
+        else:
+            self._log(f"prompt encode reused: {kept[1].shape[0]} presentation tokens uploaded")
+            prompt_embeds = bf16_tensor(kept[0], device=self.mesh_device)
+        # Most recent last: the oldest goes first.
+        self._prompt_reuse[key] = kept
+        while len(self._prompt_reuse) > _PROMPT_REUSE_KEPT:
+            del self._prompt_reuse[next(iter(self._prompt_reuse))]
+        return prompt_embeds, kept[1]
+
     def _prepare_host_text_encoder(self):
         """The released Qwen3-VL conditioner on the host (CPU), loaded once, for `encode_prompt_host`."""
         if self._host_text_encoder is None:
@@ -2507,7 +2543,7 @@ class MiniMaxH3Pipeline:
 
         # 2. Text (plus the vision block, for fl2va).
         with self._track_cache_misses(on_event, "encoder"):
-            prompt_embeds, text_token_tags = self.encode_prompt(prompt, keyframes=keyframes)
+            prompt_embeds, text_token_tags = self._encode_request_prompt(flavor, prompt, keyframes)
 
         # Both schedules. Built here rather than after the layout because the keyframe step below needs
         # `scale_noise`, which takes its `t` at face value and works before `set_timesteps` -- but they
