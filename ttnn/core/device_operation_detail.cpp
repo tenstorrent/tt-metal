@@ -245,8 +245,18 @@ MeshCoordinateRangeSet launch_ranges_impl(
     // ones are dropped here; a program factory would otherwise ask for a device this process does not have.
     const bool shared_mesh = mesh_device != nullptr && mesh_device->get_devices().size() != mesh_device->num_devices();
     MeshCoordinateRangeSet ranges;
-    if (uniform_storage && !shared_mesh) {
-        ranges.merge(MeshCoordinateRange(mesh_device->shape()));
+    if (uniform_storage) {
+        // Every tensor spans the whole mesh, or the op has none (a creation op such as full, whose output is allocated
+        // on the whole mesh): every chip, or on a shared mesh every chip this process drives.
+        if (!shared_mesh) {
+            ranges.merge(MeshCoordinateRange(mesh_device->shape()));
+            return ranges;
+        }
+        for (const auto& coord : MeshCoordinateRange(mesh_device->shape())) {
+            if (mesh_device->is_local(coord)) {
+                ranges.merge(MeshCoordinateRange(coord, coord));
+            }
+        }
         return ranges;
     }
     for (const auto& coord : extract_tensor_coordinates_impl(tensors, mesh_device)) {
