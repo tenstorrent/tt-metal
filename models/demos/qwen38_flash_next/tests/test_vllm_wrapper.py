@@ -1417,3 +1417,106 @@ def test_failed_decode_capture_invalidates_prefill_cache(prefill_cache_startup, 
         "prefill_capture",
         "decode_capture",
     ]
+
+
+class _RecordingVerify:
+    """Stands in for spec_trace.SlotVerifyTrace: registers on the model (as the real one does) and records its calls."""
+
+    def __init__(self, model, k, sampled=False):
+        self.model, self.k = model, k
+        model.verify_traces.append(self)
+        model.events.append(f"verify_new k={k}")
+
+    def compile(self):
+        self.model.events.append("verify_compile")
+
+    def release(self):
+        self.model.verify_traces.remove(self)
+        self.model.events.append("verify_release")
+
+
+@pytest.fixture
+def spec_startup(monkeypatch):
+    """A speculative server (k = 3) whose model captures row-split traces at start-up: records the start-up order."""
+    model = RecordingModel()
+    model.events, model.verify_traces = [], []
+    model.slot_prefill_cache_enabled = False
+    model.captures_split_at_startup = lambda: True
+    model.split_trace = SimpleNamespace(traces=[], release=lambda: model.events.append("split_release"))
+
+    def capture_split():
+        model.events.append(f"split_capture with {len(model.verify_traces)} verify set(s) to reserve for")
+        model.split_trace.traces = ["split"]
+
+    model.capture_split_traces = capture_split
+    warm_prefill = model.warm_up_prefill
+    monkeypatch.setattr(model, "warm_up_prefill", lambda: (model.events.append("prefill"), warm_prefill())[1])
+    RecordingTrace.instances = []
+    monkeypatch.setattr(qwen38_vllm, "SlotDecodeTrace", RecordingTrace)
+    monkeypatch.setattr(
+        RecordingTrace, "warm_up_programs", lambda self: model.events.append("decode_programs"), raising=False
+    )
+    monkeypatch.setattr(RecordingTrace, "prepare_capture_inputs", lambda self: None, raising=False)
+    monkeypatch.setattr(RecordingTrace, "release", lambda self: model.events.append("decode_release"), raising=False)
+    monkeypatch.setattr(qwen38_vllm, "SlotVerifyTrace", _RecordingVerify)
+    captures = {"fail": 0}
+
+    def warm_up_all(verify_traces, decode_trace):
+        if captures["fail"]:
+            captures["fail"] -= 1
+            model.events.append("decode_verify_capture failed")
+            raise RuntimeError("trace region full")
+        model.events.append(f"decode_verify_capture of {len(verify_traces)} verify set(s)")
+
+    monkeypatch.setattr(qwen38_vllm, "warm_up_all", warm_up_all)
+    wrapper = Qwen38FlashNextForCausalLM(model, per_lane=COLS, spec_tokens=3)
+    return wrapper, model, captures
+
+
+def test_speculative_start_up_captures_the_split_traces_after_compiling_the_verify_steps(spec_startup):
+    """Speculative serving captures the row-split traces at start-up as plain serving does (they used to be captured
+    by the first request of each prompt length, 12-17 s each in its TTFT): every verify step compiles first (no
+    program may compile once a trace exists), and the split capture keeps room for the verify traces."""
+    wrapper, model, _ = spec_startup
+    wrapper.warmup_model_prefill(enable_trace=False)
+    wrapper.warmup_model_decode(enable_trace=True)
+    events = model.events
+    assert events[:5] == [
+        "decode_programs",
+        "prefill",
+        "verify_new k=3",
+        "verify_compile",
+        "split_capture with 1 verify set(s) to reserve for",
+    ]
+    assert events[-1] == "decode_verify_capture of 1 verify set(s)"
+    assert events.count("verify_new k=3") == 1  # the decode warm-up reuses the compiled verify trace
+    assert "split_release" not in events
+    assert not model.slots.live.any()
+
+
+def test_speculative_traces_that_do_not_fit_next_to_the_split_traces_release_them(spec_startup):
+    """As capture_decode_traces without speculative decoding: the split traces are released (their steps run
+    eagerly) and the decode and verify traces captured again, so the server still starts."""
+    wrapper, model, captures = spec_startup
+    captures["fail"] = 1
+    wrapper.warmup_model_prefill(enable_trace=False)
+    wrapper.warmup_model_decode(enable_trace=True)
+    after = model.events[model.events.index("decode_verify_capture failed") :]
+    assert after == [
+        "decode_verify_capture failed",
+        "split_release",
+        "verify_release",
+        "decode_release",
+        "verify_new k=3",
+        "verify_compile",
+        "decode_verify_capture of 1 verify set(s)",
+    ]
+
+
+def test_a_failure_without_split_traces_is_not_retried(spec_startup, expect_error):
+    wrapper, model, captures = spec_startup
+    model.captures_split_at_startup = lambda: False
+    captures["fail"] = 1
+    wrapper.warmup_model_prefill(enable_trace=False)
+    with expect_error(RuntimeError, "trace region full"):
+        wrapper.warmup_model_decode(enable_trace=True)

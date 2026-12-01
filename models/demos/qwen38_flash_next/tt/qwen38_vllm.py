@@ -852,10 +852,10 @@ class Qwen38FlashNextForCausalLM:
         logger.info("Qwen3.8-Flash-Next warmup: every prefill program variant and one decode step")
         try:
             # Prefill traces are captured in the warm-up (slot prefill passes, row-split steps): the decode programs
-            # compile first, so that none compiles once a trace exists.
-            # With speculative decoding the verify steps compile after this warm-up (warmup_model_decode), so the
-            # row-split steps keep their lazy capture.
-            split_at_startup = not self.spec_tokens and model.captures_split_at_startup()
+            # compile first, and with speculative decoding the verify steps too (below), so that none compiles once a
+            # trace exists. (Before, speculative serving skipped the start-up split capture and the first request of
+            # each prompt length captured its split traces, 12-17 s each in its TTFT.)
+            split_at_startup = model.captures_split_at_startup()
             if getattr(model, "slot_prefill_cache_enabled", False) or split_at_startup:
                 if self._decode_trace is None:
                     self._decode_trace = SlotDecodeTrace(model)
@@ -872,6 +872,11 @@ class Qwen38FlashNextForCausalLM:
             model.decode_slots(tokens, active)
             # The row-split step traces serving replays: captured now (every variant ran), before the decode traces.
             if split_at_startup:
+                if self.spec_tokens:
+                    # The verify steps of every width compile now, untraced (their traces are captured with the decode
+                    # traces in warmup_model_decode); their SlotVerifyTrace objects also make the split capture keep
+                    # room for those traces (split_trace.decode_trace_reserve).
+                    self._compile_verify_steps()
                 model.capture_split_traces()
         except BaseException:
             self._release_failed_warmup()
@@ -886,6 +891,42 @@ class Qwen38FlashNextForCausalLM:
             reset_stats()
         self._serving_prefill_stats = None
         self.already_warmed_up_prefill = True
+
+    def _compile_verify_steps(self):
+        """Make the SlotVerifyTrace of every served step width (each width also captures the sampled verify variant:
+        the Gumbel-coupled one with QWEN38_SPEC_GUMBEL, the default, tt/gumbel_coupling.py) and compile its steps,
+        untraced (SlotVerifyTrace.compile; no-op for widths already compiled)."""
+        if not self._verify_traces:
+            self._verify_traces = {w: SlotVerifyTrace(self.model, w, sampled=True) for w in self.spec_widths}
+        for trace in self._verify_traces.values():
+            trace.compile()
+
+    def _capture_spec_traces(self):
+        """The decode and verify traces of speculative serving (spec_trace.warm_up_all: every verify width compiles,
+        then the decode traces capture, then the verify traces), after the start-up split traces. When they do not fit
+        next to the split traces (the reserve, split_trace.decode_trace_reserve, was too small), the split traces are
+        released (their steps run eagerly; the set stays frozen) and the decode and verify traces captured again, so
+        the server still starts (as Qwen38FlashNextModel.capture_decode_traces does without speculative decoding)."""
+        self._compile_verify_steps()
+        try:
+            warm_up_all(list(self._verify_traces.values()), self._decode_trace)
+        except RuntimeError as err:
+            split = getattr(self.model, "split_trace", None)
+            if split is None or not split.traces:
+                raise
+            logger.warning(
+                f"decode / verify trace capture failed with {len(split.traces)} row-split trace(s) live ({err}); "
+                f"releasing them (row-split steps run eagerly) and capturing again. Raise QWEN38_DECODE_TRACE_RESERVE_MB "
+                f"or the trace region."
+            )
+            split.release()
+            for trace in self._verify_traces.values():
+                trace.release()
+            self._verify_traces = {}
+            self._decode_trace.release()
+            self._decode_trace = SlotDecodeTrace(self.model)
+            self._compile_verify_steps()
+            warm_up_all(list(self._verify_traces.values()), self._decode_trace)
 
     def _release_failed_warmup(self):
         """Release startup traces in dependency order before retrying."""
@@ -948,10 +989,7 @@ class Qwen38FlashNextForCausalLM:
                     f"Qwen3.8-Flash-Next warmup: capturing the decode traces and the verify traces of widths "
                     f"{self.spec_widths} (speculative decoding, k={self.spec_tokens}) of every QSA width"
                 )
-                # sampled: each width also captures the sampled verify variant (the Gumbel-coupled one with
-                # QWEN38_SPEC_GUMBEL, the default: tt/gumbel_coupling.py), for steps with a sampled request.
-                self._verify_traces = {w: SlotVerifyTrace(self.model, w, sampled=True) for w in self.spec_widths}
-                warm_up_all(list(self._verify_traces.values()), self._decode_trace)
+                self._capture_spec_traces()
             else:
                 logger.info("Qwen3.8-Flash-Next warmup: capturing the decode traces of every QSA width")
                 self.model.capture_decode_traces(self._decode_trace)  # SlotDecodeTrace.warm_up, after the split traces
