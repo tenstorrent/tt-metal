@@ -818,22 +818,6 @@ void kernel_main() {
                 const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
                 const uint32_t gate_col_end =
                     (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
-#ifdef GU_K_RUNS
-                // HY4_URE_K_RUNS (the program factory sets the define only for a DRAM-interleaved gate with as
-                // many tile columns as DRAM banks and one column a core): tile (k, n) is page (N * k + n) = bank
-                // n at k * tile bytes, so the K-block's tiles of this core's ONE column are consecutive in one
-                // bank, in the order this block wants them: one transaction instead of in0_block_w_gu.
-                static_assert(GU_SHARD_W == 0 && per_core_N_gu == 1, "GU_K_RUNS: one interleaved tile column a core");
-                if (gate_col0 < gate_col_end) {
-                    noc_read.async_read(
-                        gate_acc,
-                        CoreLocalMem<uint32_t>(l1_w_gate),
-                        in0_block_w_gu * gate_tile_bytes,
-                        {.page_id = kb * in0_block_w_gu * N_gate_tiles_full + gate_col0},
-                        {});
-                }
-                l1_w_gate += in0_block_w_gu * per_core_N_gu * gate_tile_bytes;
-#else
                 for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
                     GuRuns::read(
                         noc_read,
@@ -846,7 +830,6 @@ void kernel_main() {
                         gate_tile_bytes);
                     l1_w_gate += per_core_N_gu * gate_tile_bytes;
                 }
-#endif
                 // `up` slot. LEGACY: reader reads it on NoC 0. UP_SPLIT: writer
                 // already read it on NoC 1; reader just takes the L1 start and
                 // waits on up_done (below) before mcasting.

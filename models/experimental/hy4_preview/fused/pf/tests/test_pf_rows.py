@@ -29,7 +29,7 @@ FUSES = [v for v in os.environ.get("HY4_PF_FUSES", "off,ihc").split(",") if v]
 ROWS = [int(v) for v in os.environ.get("HY4_PF_ROWS", "4096,1024").split(",") if v]
 OUT = os.environ.get("HY4_PF_OUT", "/mnt/data/zni/hy4/logs/g50pf_rows")
 REPORT_ONLY = os.environ.get("HY4_PF_ROWS_REPORT", "0") == "1"
-SLICED_TRIMS = ("xg",)  # (names of HY4_PF_FUSES that are trims of tt/hy4/shared_experts.py)
+SLICED_TRIMS = ("xg", "unit")  # (names of HY4_PF_FUSES that are trims of tt/hy4/shared_experts.py)
 
 
 @TS.galaxy

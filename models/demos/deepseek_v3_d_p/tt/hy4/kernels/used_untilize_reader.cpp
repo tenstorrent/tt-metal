@@ -5,15 +5,16 @@
 //
 // The routed-expert op writes each local expert's rows into its region of a [cap, hidden] tile tensor; the regions
 // are packed from row 0 (offset_cumsum), so the rows in use are [0, end of the last region). This kernel reads the
-// chip's counts and region offsets, takes the tile rows in use U, gives this core the tile rows
-// [core * U / cores, (core + 1) * U / cores), tells the compute kernel and the writer how many (one page each, pushed
-// before any tile), and feeds the tiles `batch` at a time (one barrier a batch). With USE_COUNTS 0 the tile rows are
-// all of them (cap_tile_rows): an untilize with batched reads.
+// chip's counts and region offsets, takes the tile rows in use U, splits every tile row into `tiles_per_row / block`
+// column blocks of `block` tiles (a unit: one tile row's column block), gives this core the units
+// [core * units / cores, (core + 1) * units / cores), tells the compute kernel (the unit count) and the writer (the
+// first unit and the count) how many (one page each, pushed before any tile), and feeds the tiles `batch` at a time
+// (one barrier a batch). With USE_COUNTS 0 the tile rows are all of them (cap_tile_rows).
 //
 // A page p of a DRAM-interleaved tensor is in bank p % 8 at (p / 8) * page.
 //
 // compile-time args: [cb_in, cb_param_compute, cb_param_writer, cb_scratch, tiles_per_row, batch, tile_bytes,
-//                     cap_tile_rows, num_cores, local, experts_page, USE_COUNTS]
+//                     cap_tile_rows, num_cores, local, experts_page, USE_COUNTS, block]
 // runtime arg (per core): [core index];  common runtime args: [input, counts, region offsets, expert table] addresses
 
 #include <stdint.h>
@@ -33,8 +34,11 @@ void kernel_main() {
     constexpr uint32_t local = get_compile_time_arg_val(9);
     constexpr uint32_t experts_page = get_compile_time_arg_val(10);
     constexpr bool use_counts = get_compile_time_arg_val(11) != 0;
+    constexpr uint32_t block = get_compile_time_arg_val(12);
+    constexpr uint32_t blocks = tiles_per_row / block;
     constexpr uint32_t BANKS = 8;
-    static_assert(tiles_per_row % batch == 0 && tile_bytes % 64 == 0 && experts_page % 64 == 0);
+    static_assert(block > 0 && tiles_per_row % block == 0 && block % batch == 0);
+    static_assert(tile_bytes % 64 == 0 && experts_page % 64 == 0);
 
     const uint32_t core = get_arg_val<uint32_t>(0);
     const uint32_t in_addr = get_common_arg_val<uint32_t>(0);
@@ -70,25 +74,27 @@ void kernel_main() {
             tile_rows = cap_tile_rows;
         }
     }
-    const uint32_t row0 = core * tile_rows / num_cores;
-    const uint32_t row1 = (core + 1) * tile_rows / num_cores;
+    const uint32_t units = tile_rows * blocks;
+    const uint32_t u0 = core * units / num_cores;
+    const uint32_t u1 = (core + 1) * units / num_cores;
 
     // the parameters, before any tile: the compute kernel and the writer wait for them first
     cb_reserve_back(cb_param_compute, 1);
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_param_compute)) = row1 - row0;
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_param_compute)) = u1 - u0;
     cb_push_back(cb_param_compute, 1);
     cb_reserve_back(cb_param_writer, 1);
     volatile tt_l1_ptr uint32_t* pw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_param_writer));
-    pw[0] = row0;
-    pw[1] = row1 - row0;
+    pw[0] = u0;
+    pw[1] = u1 - u0;
     cb_push_back(cb_param_writer, 1);
 
-    for (uint32_t row = row0; row < row1; ++row) {
-        for (uint32_t first = 0; first < tiles_per_row; first += batch) {
+    for (uint32_t u = u0; u < u1; ++u) {
+        const uint32_t p0 = (u / blocks) * tiles_per_row + (u % blocks) * block;
+        for (uint32_t first = 0; first < block; first += batch) {
             cb_reserve_back(cb_in, batch);
             const uint32_t l1 = get_write_ptr(cb_in);
             for (uint32_t j = 0; j < batch; ++j) {
-                const uint32_t p = row * tiles_per_row + first + j;
+                const uint32_t p = p0 + first + j;
                 noc_async_read(
                     get_noc_addr_from_bank_id<true>(p % BANKS, in_addr + (p / BANKS) * tile_bytes),
                     l1 + j * tile_bytes,

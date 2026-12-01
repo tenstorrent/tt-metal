@@ -49,7 +49,10 @@ def host_offsets(picks, base_id, chunk):
     counts = torch.zeros(E, dtype=torch.long)
     regions = torch.zeros(E, dtype=torch.long)
     per_chunk = torch.zeros(SP, E, dtype=torch.long)
-    hist = torch.stack([torch.bincount(picks[r * chunk : (r + 1) * chunk].flatten(), minlength=E) for r in range(SP)])
+    # (a padded token's pick is the sentinel E: counted in a bin of its own and dropped)
+    hist = torch.stack(
+        [torch.bincount(picks[r * chunk : (r + 1) * chunk].flatten(), minlength=E + 1)[:E] for r in range(SP)]
+    )
     at = 0
     for e in range(base_id, base_id + LOCAL):
         counts[e] = hist[:, e].sum()
@@ -104,7 +107,7 @@ def test_sliced_layer_chip_local(device):
     if TOKENS:
         picks = picks.clone()
         picks[TOKENS:] = E  # the sentinel: outside every group
-    group = int(torch.bincount(picks.flatten() // LOCAL, minlength=4).argmax())
+    group = int(torch.bincount(picks.flatten() // LOCAL, minlength=5)[:4].argmax())  # (not the sentinel's)
     base_id = group * LOCAL
 
     # the object's chip-local methods, on one chip (no mesh, no collectives)
@@ -252,6 +255,7 @@ def test_sliced_layer_chip_local(device):
         op.gate_views, op.up_views, op.down_views = g_views, u_views, d_views
         op.compute_kernel_config, op.activation = COMPUTE_KERNEL_CONFIG_LOFI, ttnn.RoutedExpertActivation.ClampedSiluGlu
         op.trims, by_index, source = frozenset({VARIANT}), {}, buffer
+        op.shared = shared  # (the unit program reads the two tensors itself)
         if VARIANT == "xidx":
             (row_index2, row_tokens), _ = timed(
                 device, "row index with its inverse", lambda: op.row_index(idx_rm, all_offsets, inverse=True),
@@ -307,13 +311,20 @@ def test_sliced_layer_chip_local(device):
         return
 
     if TRIMS:
+        # the rows of the pairs, [region, region + count) of every local expert: the rows that pad a region to a
+        # multiple of 32 are read by nobody (post_combine_reduce reads by the row index), are not reproducible on
+        # the routed op itself (they take what L1 held) and are not written by the untilize of the rows in use
+        pairs = torch.zeros(op.cap, dtype=torch.bool)
+        for e in range(base_id, base_id + LOCAL):
+            pairs[int(regions[e]) : int(regions[e]) + int(counts[e])] = True
         a, b = (
-            ttnn.to_torch(y_rm).float().reshape(op.cap, H)[:used],
-            ttnn.to_torch(y_used).float().reshape(op.cap, H)[:used],
+            ttnn.to_torch(y_rm).float().reshape(op.cap, H)[pairs],
+            ttnn.to_torch(y_used).float().reshape(op.cap, H)[pairs],
         )
         bad = int((a != b).any(dim=1).sum())
         logger.info(
-            f"HY4_G50P local untilize of the rows in use: {bad} of {used} rows differ from the stock untilize's"
+            f"HY4_G50P local untilize of the rows in use: {bad} of {int(pairs.sum())} rows of the pairs differ from "
+            f"the stock untilize's ({used} buffer rows in use with the regions' padding)"
         )
         assert bad == 0
         a, b = ttnn.to_torch(x_stock).float().reshape(S, H), ttnn.to_torch(x_new).float().reshape(S, H)
@@ -388,6 +399,21 @@ def test_sliced_layer_chip_local(device):
             f"rows equal in every value {int((got == v_got).all(dim=1).sum())} of {S}"
         )
         assert v_pcc > 0.99
+        if VARIANT == "unit":
+            # the unit program is the op's arithmetic: its output rows in use and the chip's partial in every bit
+            a = ttnn.to_torch(y_rm).float().reshape(op.cap, H).to(torch.bfloat16).view(torch.int16)
+            b = ttnn.to_torch(v_rm).float().reshape(op.cap, H).to(torch.bfloat16).view(torch.int16)
+            valid = torch.zeros(op.cap, dtype=torch.bool)
+            for e in range(base_id, base_id + LOCAL):
+                valid[int(regions[e]) : int(regions[e]) + int(counts[e])] = True
+            differ = (a != b)[valid]
+            part_differ = got.to(torch.bfloat16).view(torch.int16) != v_got.to(torch.bfloat16).view(torch.int16)
+            logger.info(
+                f"HY4_PF local unit program against the routed op: output rows in use: {int(differ.sum())} of "
+                f"{differ.numel()} values differ in a bit ({int(differ.any(dim=1).sum())} of {int(valid.sum())} rows); the "
+                f"chip's partial: {int(part_differ.sum())} of {part_differ.numel()} values ({int(part_differ.any(dim=1).sum())} rows)"
+            )
+            assert not bool(differ.any()) and not bool(part_differ.any()), "the unit program is not the op in every bit"
     if y_fused is not None:
         f_rm = ttnn.untilize(y_fused, memory_config=dram)
         f_part = ttnn.experimental.deepseek_prefill.post_combine_reduce(
