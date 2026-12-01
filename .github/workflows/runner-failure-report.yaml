@@ -61,12 +61,13 @@ permissions:
   id-token: write
 
 env:
+  # Repo variables (Settings > Secrets and variables > Actions > Variables).
+  # Not secrets, kept out of the public source.
   # Data-team API route for CI job data (datacentral api-access route 5).
-  # The role and URL are not secrets; the role only trusts GitHub OIDC.
-  DATA_API_ROLE: arn:aws:iam::533267429815:role/github-actions-api-gateway-role
-  DATA_API_ROUTE_BASE: https://ftuxhxqka0.execute-api.us-east-2.amazonaws.com
-  # Slack channel ID for #runner-failure-vibe-alerts. Not a secret.
-  RUNNER_FAILURE_SCAN_CHANNEL: C0BHAKAULEN
+  DATA_API_ROLE: ${{ vars.RUNNER_FAILURE_DATA_API_ROLE }}
+  DATA_API_ROUTE_BASE: ${{ vars.RUNNER_FAILURE_DATA_API_ROUTE_BASE }}
+  # Slack channel ID for #runner-failure-vibe-alerts.
+  RUNNER_FAILURE_SCAN_CHANNEL: ${{ vars.RUNNER_FAILURE_SCAN_CHANNEL }}
 
 jobs:
   report:
