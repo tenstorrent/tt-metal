@@ -664,3 +664,56 @@ def test_decode_capture_releases_the_split_traces_when_it_does_not_fit(monkeypat
     tracer.traces = {"k": object()}  # the decode capture fails again, but no split traces are the model's
     with expect_error(RuntimeError, "trace region full"):
         Qwen38FlashNextModel.capture_decode_traces(SimpleNamespace(split_trace=None), Decode())
+
+
+def test_a_split_key_capture_rewinds_the_mtp_heads_indexer_too(monkeypatch):
+    """_capture_split_key runs the plan's first step, then jumps to step i (the steps between are skipped): every
+    attention indexer that step i runs is set to step i's start first. With speculative serving the split also runs
+    the MTP head (_split_runs_mtp), whose indexer must be set too; it was not, so the start-up capture of the first key
+    that skips steps failed on the Galaxy ("step start 18432 does not continue the sequence at 2048")."""
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    def attention_layer():
+        return SimpleNamespace(
+            is_linear=False,
+            attention=SimpleNamespace(indexer=SimpleNamespace(_pos=0)),
+            begin_slot_split=lambda c: None,
+        )
+
+    main, head = attention_layer(), attention_layer()
+    gdn = SimpleNamespace(is_linear=True, begin_slot_split=lambda c: None)
+    steps = [SimpleNamespace(start=0), SimpleNamespace(start=2048), SimpleNamespace(start=18432)]
+    seen = []  # (step start, main indexer pos, head indexer pos) when each step runs
+    m = SimpleNamespace(
+        layers=[gdn, main],
+        mtp=SimpleNamespace(layer=head),
+        mtp_split_prompt=True,
+        slots=object(),
+        _row_split=None,
+        _row_split_plan=lambda n: steps,
+        _row_split_mesh=lambda: None,
+        _split_variant=lambda plan: None,
+        _end_slot_split=lambda begun, c, completed: [],
+    )
+    m._split_runs_mtp = lambda: Qwen38FlashNextModel._split_runs_mtp(m)
+    m._split_layers = lambda: Qwen38FlashNextModel._split_layers(m)
+    m._split_attention = lambda: Qwen38FlashNextModel._split_attention(m)
+
+    class Step:
+        def __init__(self, row_split, plan, n, *, capturing=False, **kw):
+            self.plan, self.key = plan, ("key",)
+
+        def close(self):
+            pass
+
+    def run_step(step):
+        seen.append((step.plan.start, main.attention.indexer._pos, head.attention.indexer._pos))
+        return "h"
+
+    m._prefill_split_step = run_step
+    monkeypatch.setattr(model_module, "RowSplitStep", Step)
+    monkeypatch.setattr(model_module, "_free_prefill_caches", lambda attention: None)
+    monkeypatch.setattr(model_module.ttnn, "deallocate", lambda t: None)
+    tracer = SimpleNamespace(capture=lambda steps, limit=None: True, has=lambda key: True)
+    assert Qwen38FlashNextModel._capture_split_key(m, tracer, ("key",), 20000, 2, None)
+    assert seen == [(0, 0, 0), (18432, 18432, 18432)]

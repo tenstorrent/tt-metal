@@ -3669,7 +3669,9 @@ class Qwen38FlashNextModel:
         steps = self._row_split_plan(n)
         self._row_split_mesh()
         tokens = torch.zeros(n, dtype=torch.long)
-        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+        # the split's attention, the MTP head's too when the split runs it (_split_attention): every indexer the skipped
+        # steps would have advanced is set to the captured step's start, and every prefill cache is freed after
+        attention = self._split_attention()
 
         def make(j, capturing=False):
             for a in attention:  # the indexers continue from the step's start (the steps between are skipped)
