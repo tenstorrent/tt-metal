@@ -976,12 +976,6 @@ class TestJudgeBounds(unittest.TestCase):
         self.assertIn("HSC WARN tray 1 (01:00.0-08:00.0) HSC 0x42: IOUT peak 220.0 A during C9", out)
         self.assertIn("margin to the trip 8.0 A; WARN only, not a tray verdict", out)
         self.assertNotIn("marginal", out)
-        f = self.fake(trip="88 13")  # 5000 A: an implausible fault limit reads as not read
-        f.run("stage-start")
-        f.set(1, 0x40, 0xA6, "c0 0d")  # 220 A, over the 219 A warn limit
-        out = [x for x in f.run("stage-end", "C9") if "IOUT_OC_WARN_LIMIT" in x]
-        self.assertEqual(len(out), 1, out)
-        self.assertIn("IOUT_OC_FAULT_LIMIT (46h) not read", out[0])
 
     def test_vin_rows_keep_6_to_15_v_and_up_to_250_a(self):
         d = Fake(self).d
@@ -1048,7 +1042,7 @@ class TestJudgeBounds(unittest.TestCase):
                 f.set(1, 0x40, 0xA6, "80 3e")  # 1000 A
                 out = [x for x in f.run("stage-end", "C9") if "IOUT_OC_WARN_LIMIT" in x]
                 self.assertEqual(len(out), want, out)
-        f = self.fake(trip="88 13")  # 5000 A
+        f = self.fake(trip="88 13")  # 5000 A: an implausible fault limit reads as not read
         f.run("stage-start")
         f.set(1, 0x40, 0xA6, "c0 0d")  # 220 A, over the 219 A warn limit
         out = [x for x in f.run("stage-end", "C9") if "IOUT_OC_WARN_LIMIT" in x]
