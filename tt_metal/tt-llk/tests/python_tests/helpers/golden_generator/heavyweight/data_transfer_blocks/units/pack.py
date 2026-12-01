@@ -35,14 +35,10 @@ from .pack_effects import (
 from .warn import caller_stacklevel
 
 
+# RuntimeWarning, not UserWarning: pytest.ini ignores UserWarning suite-wide,
+# so one would reach nobody while pytest.warns still passed.
 class UnmodelledHardwareWarning(RuntimeWarning):
-    """A hardware behaviour this golden knowingly does not reproduce.
-
-    A ``RuntimeWarning`` on purpose: ``pytest.ini`` sets ``ignore::UserWarning``
-    for the whole suite, so a plain ``UserWarning`` would reach nobody running
-    the tests, while ``pytest.warns`` bypasses the filter and the unit test
-    would keep passing.
-    """
+    """A hardware behaviour this golden knowingly does not reproduce."""
 
 
 class Pack:
