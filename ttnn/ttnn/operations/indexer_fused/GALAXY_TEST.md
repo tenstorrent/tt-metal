@@ -22,12 +22,11 @@ indexer stem: _fused_stem (layer slot 23, tp 4, key_only False, DS_INDEXER_FUSED
 ```
 
 All runs so far were on a 4-chip QuietBox: the stem on a 1x4 ring and on 2x2, the whole layer on 2x2. Production is
-Galaxy 8x4 (SP=8 on mesh axis 0, TP=4 on axis 1, `FABRIC_2D_TORUS_XY`). Nothing has run on it. Three things in
-particular are untested:
-
-- SP=8. The op places each k row in the cache from the SP count; the QuietBox reached SP=2 in the layer.
-- Eight 4-chip TP rings running at once on the torus.
-- The whole layer at the production shape.
+Galaxy 8x4 (SP=8 on mesh axis 0, TP=4 on axis 1, `FABRIC_2D_TORUS_XY`). The first Galaxy run (2026-11-30, SHA
+f459f67babe, `galaxy_results/README.md`) passed steps 1-3: SP=8, eight TP rings at once and the whole layer at the
+production shape all work. Its host times were taken without holding the CPU clock, and step 4 refused the box (75 W).
+This rerun repeats steps 2-4 with the clock held (see Rules); step 1 measures no time, so rerun it only if the op or
+the layer changed since that SHA.
 
 ## Rules
 
@@ -42,6 +41,14 @@ particular are untested:
   run pass. A failure is a result: record it and push it.
 - You may fix a bug in `tests/sparse_mla/test_indexer_fused_bench.py` that only shows on 8x4 (for example a fixture or
   parametrization error before the op runs). Fix it in a separate commit that says what broke and why.
+- Every time measured on the Galaxy is taken with the host CPU held at full clock: `hold_full_cpu_clock()` from
+  `tt_py_test_utils_common/perf/cpu_clock.py`. Untraced time is mostly host dispatch, and the `schedutil` governor
+  can leave the dispatching core at 1.5-2.3 GHz instead of 3.8 GHz, which reads as 1.5-2x slower host time. The
+  tests below already hold it (`test_indexer_fused_bench.py` in both tests, `test_sparse_mla_perf.py` in its gate)
+  and print one line per case, `<variant> host: governor schedutil; uclamp_min 1024 on N/N threads`. Check those
+  lines: a governor other than `schedutil` makes the clamp a no-op (`performance` is already at full clock), and any
+  `failed:` means some threads ran unclamped. Record the line in the README. Any timing you add yourself holds it
+  too: `clock = hold_full_cpu_clock()` after the mesh opens, `request.addfinalizer(clock.restore)`.
 - If console output stops for more than a few minutes, suspect a hang. The script detects dispatch timeouts and writes
   `generated/tt-triage/triage.txt`.
 
@@ -99,7 +106,8 @@ scripts/run_safe_pytest.sh --run-all --no-precompile \
 - The test runs both stems on the same layer and inputs. It asserts that q, head weights and index cache agree
   (PCC > 0.99) and that the same cache rows are written. Then it times each stem: a trace of [spin, 5 calls], per
   call and chip the window from the first program's start to the last program's end; medians, fastest and slowest chip.
-- Output: `generated/indexer_fused_bench/stem_8x4_kimi_k3_1.json` and `stem_8x4_glm_5_3.json`.
+- Output: `generated/indexer_fused_bench/stem_8x4_kimi_k3_1.json` and `stem_8x4_glm_5_3.json`, each with its
+  `host_clock` status.
 - Expected: each chip does the same work as on the QuietBox 1x4 ring (640 rows per SP chip, a TP ring of 4). There,
   the slowest chip took:
 
@@ -123,12 +131,14 @@ scripts/run_safe_pytest.sh --run-all --no-precompile \
   - untraced (fastest of 10);
   - traced (median of 20 replays);
   - the output PCC between the two stems.
-- Output: `generated/indexer_fused_bench/layer_8x4_kimi_k3_1.json` and `layer_8x4_glm_5_3.json`.
+- Output: `generated/indexer_fused_bench/layer_8x4_kimi_k3_1.json` and `layer_8x4_glm_5_3.json`, each with its
+  `host_clock` status.
 - Expected:
   - Traced, fused is faster than chain by about the step 2 stem saving. QuietBox 2x2: K3.1 4.895 → 4.790 ms, GLM-5.3
     3.702 → 3.566 ms.
-  - Untraced, fused is ~1.3-1.5 ms slower. This is known: the op rebuilds its program descriptor in Python on every
-    call.
+  - Untraced, fused is slower: the op rebuilds its mesh program descriptor in Python on every call, and that grows
+    with the mesh. QuietBox 2x2: +1.3-1.5 ms. Galaxy 8x4, first run, clock not held: chain 3.15 / 3.37 ms, fused
+    26.89 / 19.67 ms (K3.1 / GLM-5.3). Report how far the held clock moves these.
   - The fused-vs-chain output PCC was 0.990-0.992. Zero caches tie the top-k, so the selection is sensitive to bf8
     rounding. Step 1 is the accuracy check, not this number.
 
@@ -143,7 +153,12 @@ DS_INDEXER_FUSED=1 scripts/run_safe_pytest.sh --run-all --no-precompile \
     2>&1 | tee galaxy_logs/perf_fused.log
 ```
 
-- The test needs the box in high-power mode (`require_high_power`). If it refuses, record that and skip the step.
+- The test needs a high-power box (`require_high_power`: smbus `TDP_LIMIT_MAX` >= 130 W, read through `tt-smi -s`).
+  If it refuses, record the reported value and skip the step. The first run's box (bh-glx-110-a07u14) reported 75 W.
+  If you wrap `tt-smi` (e.g. to block resets), let `tt-smi -s` through: blocked, it reads as `TDP_LIMIT_MAX=None`.
+- `-k test_sparse_mla_perf` also matches the file name, so the file's other tests run too:
+  `test_sparse_mla_real_data_perf` (gated the same way) and `test_mla_chunked_perf` (reports only, no power check).
+  Record only `test_sparse_mla_perf`'s results.
 - The test gates two-sided against `_TARGETS_MS["Galaxy"]`: untraced ±5 %, traced ±3 %. Traced K3.1 warm is 2.53 ms.
   A fused run ~0.1 ms faster fails with "faster than the target, re-centre it". That is expected, not a regression;
   record it and do not re-centre the targets.
@@ -199,6 +214,7 @@ Push results even when tests fail: a recorded failure is what this run is for.
 # indexer_fused on Galaxy 8x4
 
 Box: <hostname>, Blackhole Galaxy, 32 chips, FABRIC_2D_TORUS_XY. Tested SHA: <sha>. Date: <date>.
+Host clock: <the `host:` line the tests print, e.g. governor schedutil; uclamp_min 1024 on N/N threads>.
 
 ## Step 1: test_sparse_mla.py
 
