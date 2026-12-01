@@ -6,7 +6,7 @@
 -> TurboVAED video and Oobleck audio at 896x512 (the preview resolution; the refiner is not wired in yet).
 Ball-park correctness: the mean CLIP score over 8 evenly spaced frames clears a floor, as in test_pipeline_wan.py.
 
-The default test is 1 s of video (4 latent frames, ~7.2k tokens) so it fits in 10 minutes with model load; the 10 s
+The default test is 1 s of video (4 latent frames, ~7.2k tokens) so it fits in 15 minutes with model load; the 10 s
 clip is opt-in (MAGI2_FULL=1). The DiT loads from a tensorbin cache (MAGI2_DIT_CACHE), built once by
 test_build_dit_cache (about 14 min from the safetensors checkpoint).
 
@@ -111,10 +111,11 @@ def test_preview_pass_time(mesh_device):
     """One preview transformer pass (cond and uncond) at the test size with the real weights and random text
     features: cached load time, pass time after a warm-up, and each layer kind's time (synchronized per layer)."""
     seconds = float(os.environ.get("MAGI2_SECONDS", TEST_SECONDS))
+    width, height = int(os.environ.get("MAGI2_WIDTH", WIDTH)), int(os.environ.get("MAGI2_HEIGHT", HEIGHT))
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config
-    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, width, height)
     gen = torch.Generator().manual_seed(SEED)
     texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
     tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
@@ -123,16 +124,20 @@ def test_preview_pass_time(mesh_device):
     rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
     logger.info(f"test size {seconds} s: latent {(t_len, h, w)}, tokens {[s.n for s in seqs]}")
 
-    def cfg_pass():
+    def cfg_pass(video=tv):
         t0 = time.time()
         for s, r in zip(seqs, rows):
-            model(s, r, tv, ta, 500.0)
+            model(s, r, video, ta, 500.0)
         ttnn.synchronize_device(mesh_device)
         return time.time() - t0
 
     warm = cfg_pass()
     passes = [cfg_pass() for _ in range(2)]
     stats = [m.stats[-1] for m in _moes(model)]
+    # A CFG pass on new noise: routing changes as much as between two samples (more than between denoising steps).
+    regathers = sum(m.regathers for m in _moes(model))
+    new_noise_pass = cfg_pass(torch.randn(tv.shape, generator=gen))
+    new_noise_regathers = sum(m.regathers for m in _moes(model)) - regathers
 
     # Per layer, synchronized (slower than the free-running pass; for the split only).
     times: dict[str, list[float]] = {}
@@ -171,7 +176,10 @@ def test_preview_pass_time(mesh_device):
 
     summary = {
         "seconds": seconds, "latent_thw": [t_len, h, w], "tokens": [s.n for s in seqs],
+        "width": width, "height": height,
         "load_s": pipe.timings["preview_load_s"], "first_cfg_pass_s": warm, "cfg_pass_s": passes,
+        "new_noise_cfg_pass_s": new_noise_pass, "new_noise_regathers": new_noise_regathers,
+        "regathers_before": regathers,
         "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
         "moe_rows_maxload_rowsrun_pairs": stats,
         "moe_tiers": [m.last_plans for m in _moes(model)],
@@ -186,6 +194,17 @@ def test_preview_pass_time(mesh_device):
     with open(os.path.join(out_dir, "pass_time.json"), "w") as f:
         json.dump(summary, f, indent=1)
     logger.info(f"PASS TIME {json.dumps(summary)}")
+
+
+@MESH
+@pytest.mark.timeout(900)
+def test_text_encoder_time(mesh_device):
+    """Text encoder load (from its weight cache) and encode time for the test prompts: part of the pipeline test's
+    time budget."""
+    t0 = time.time()
+    pipe = Magi2Pipeline(mesh_device, _ckpt(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
+    pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
+    logger.info(f"TEXT ENCODER TIME {json.dumps({**pipe.timings, 'total_s': time.time() - t0})}")
 
 
 @MESH
@@ -212,7 +231,9 @@ def test_pipeline_magi2(mesh_device):
         torch.save({"video_latent": latent, "audio_latent": audio_latent, "steps": steps},
                    os.path.join(out_dir, "latents.pt"))  # fmt: skip
         moe_stats = [m.stats[-1] for m in _moes(pipe.transformer)]
-        logger.info(f"MoE (rows, max expert load, capacity), last call per layer: {moe_stats}")
+        logger.info(f"MoE (rows, max expert load, rows run, pairs), last call per layer: {moe_stats}")
+        regathers = [m.regathers for m in _moes(pipe.transformer)]
+        logger.info(f"MoE expert re-rankings (weight gathers) per layer over {2 * steps} calls: {regathers}")
         pipe.transformer.deallocate_weights()
     pipe.load_vae()
     frames = pipe.decode_video(latent)

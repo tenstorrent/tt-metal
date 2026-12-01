@@ -54,6 +54,7 @@ MHC_STREAMS = 4
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
 _TOPK_TOO_LARGE: set[tuple[int, int]] = set()  # (k, width) pairs ttnn.topk rejected ("not enough cores or cache")
+_ZERO_ROWS: dict[tuple[int, int, int], ttnn.Tensor] = {}  # (mesh id, rows, width) -> zero bf16 rows (MoE row padding)
 
 
 class Sections:
@@ -172,8 +173,11 @@ class CoreMultiHeadMoE(Module):
 
     ROUTER_LANES = 16  # router fp32 accumulator lanes (inputs per multiply-add op)
     CAPACITY_STEP = 128  # capacity rounding: bounds the number of distinct program shapes
-    TIER_STARTS = (1, 2, 4, 8, 16)  # ranks where a tier may start (bounds the number of shapes)
-    TIER_COST_ROWS = 1024  # a tier's fixed cost (op launches) in expert rows, for _plan
+    TIER_STARTS = (1, 2, 3, 4, 6, 8, 12, 16, 24)  # ranks where a tier may start (bounds the number of shapes)
+    MAX_TIERS = 5
+    TIER_COST_ROWS = 4096  # a tier's fixed cost (op launches) in expert rows, for _plan
+    REGATHER_COST_ROWS = 49152  # a new ranking's cost (weight gather, ~8 ms per layer) in expert rows
+    COMBINE_ROWS_STEP = 4096  # expert rows padded to a multiple of this (bounds post_combine_reduce's program shapes)
     SKIP_ROW = 1 << 24  # combine row index of a (token, expert) pair that is not routed: never read (exact in fp32)
 
     def __init__(self, layout: MeshLayout, *, num_heads: int = 12, num_experts: int = 256, d: int = 256,
@@ -214,6 +218,9 @@ class CoreMultiHeadMoE(Module):
         self.sections: Sections | None = None  # set by profiling tests
         self.fused_swiglu = True  # swiglu7_scaled (fused input activations); False: the unfused chain
         self.fused_fma = True  # router multiply-adds as addcmul; False: multiply + add
+        self.scatter_slots = True  # slot table by scatter (_slots_scatter); False: by sort (_slots)
+        self.ranked: dict | None = None  # kept expert ranking, tier bounds and gathered weights (_rank_tensors)
+        self.regathers = 0
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -227,6 +234,16 @@ class CoreMultiHeadMoE(Module):
                 state[key] = state.pop(name).reshape(h, e * d, i)
         if "W_down" in state:  # [H*E, I, d] -> [H, E*d, I] (transposed)
             state["w_down_t"] = state.pop("W_down").view(h, e, i, d).transpose(2, 3).reshape(h, e * d, i)
+
+    def deallocate_weights(self) -> None:
+        self._drop_ranked()
+        super().deallocate_weights()
+
+    def _drop_ranked(self) -> None:
+        for w in (self.ranked or {}).get("weights", {}).values():
+            for t in w:
+                ttnn.deallocate(t)
+        self.ranked = None
 
     def _const(self, key, make):
         if key not in self._consts:
@@ -253,6 +270,28 @@ class CoreMultiHeadMoE(Module):
                 logger.warning(f"fused swiglu7 not supported, using the unfused chain: {e}")
         return to_bf16(ttnn.multiply(swiglu7(g, u), ws))
 
+    def _slots_scatter(self, mask_r: ttnn.Tensor, capacity: int) -> ttnn.Tensor | None:
+        """Each ranked expert's tokens in row order, by scatter: mask_r [1, h, n, ec] (0/1) -> uint32 row-major
+        [1, h, ec, capacity], token t of expert k at its rank among k's tokens; unused slots hold token 0. None (and
+        the sort from then on) if ttnn rejects the scatter."""
+        _, h, n, ec = mask_r.shape
+        try:
+            rank = ttnn.subtract(ttnn.cumsum(mask_r, dim=2), 1.0)
+            dest = ttnn.where(mask_r, rank, float(capacity))  # unrouted pairs -> the spare column `capacity`
+            dest = ttnn.to_layout(ttnn.typecast(ttnn.transpose(dest, -2, -1), ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+            tokens = self._const(("tokens", h, ec, n), lambda: self.layout.replicated(
+                torch.arange(n, dtype=torch.int32).view(1, 1, 1, n).expand(1, h, ec, n).contiguous(),
+                dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
+            base = self._const(("slot_base", h, ec, capacity), lambda: self.layout.replicated(
+                torch.zeros(1, h, ec, capacity + 1, dtype=torch.int32), dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
+            slots = ttnn.scatter(base, -1, dest, tokens)
+            return ttnn.slice(slots, [0, 0, 0, 0], [1, h, ec, capacity])
+        except Exception as e:  # noqa: BLE001 - any rejection falls back to the sort
+            self.scatter_slots = False
+            logger.warning(f"scatter slots not supported, using sort: {e}")
+            return None
+
     def _slots(self, key_t: ttnn.Tensor, capacity: int) -> ttnn.Tensor:
         """Row indices of the `capacity` largest keys per expert row of key_t [1, h, ec, n] -> uint32 [1, h, ec, cap]."""
         idx = None
@@ -269,26 +308,48 @@ class CoreMultiHeadMoE(Module):
 
     @classmethod
     def _capacity(cls, load: int, n: int) -> int:
-        """Load rounded up to CAPACITY_STEP below 1024 rows, to 512 above (bounds the number of shapes), at most the
-        n gathered rows (a multiple of 32)."""
-        step = cls.CAPACITY_STEP if load <= 1024 else 512
+        """Load rounded up to CAPACITY_STEP up to 1024 rows, to 256 up to 4096, to 512 above (bounds the number of
+        shapes), at most the n gathered rows (a multiple of 32)."""
+        step = cls.CAPACITY_STEP if load <= 1024 else 256 if load <= 4096 else 512
         return min(n, max(cls.CAPACITY_STEP, -(-int(load) // step) * step))
 
     @classmethod
     def _plan(cls, caps: list[int], n: int) -> list[tuple[int, int, int]]:
         """Tiers (first rank, end rank, capacity) over the ranks of experts sorted by load, from `caps`, the largest
-        load at each rank over the devices (non-increasing): the cheapest of one, two or three tiers starting at
-        TIER_STARTS, counting each tier's rows plus TIER_COST_ROWS."""
+        load at each rank over the devices (non-increasing): the cheapest split into at most MAX_TIERS tiers starting
+        at TIER_STARTS, counting each tier's rows plus TIER_COST_ROWS (dynamic programming over the starts)."""
         ec = len(caps)
-        starts = [a for a in cls.TIER_STARTS if a < ec]
-        options = [[0]] + [[0, a] for a in starts] + [[0, a, b] for a in starts for b in starts if b > a]
-        best = None
-        for bounds in options:
-            tiers = [(a, b, cls._capacity(caps[a], n)) for a, b in zip(bounds, bounds[1:] + [ec])]
-            cost = sum((b - a) * c + cls.TIER_COST_ROWS for a, b, c in tiers)
-            if best is None or cost < best[0]:
-                best = (cost, tiers)
-        return best[1]
+        bounds = [0] + [a for a in cls.TIER_STARTS if a < ec] + [ec]
+        cost = lambda i, j: (bounds[j] - bounds[i]) * cls._capacity(caps[bounds[i]], n) + cls.TIER_COST_ROWS  # noqa: E731
+        # best[k][j]: cheapest (cost, tier end indices) covering ranks [0, bounds[j]) with k tiers.
+        best = [{0: (0, [])}]
+        for _ in range(cls.MAX_TIERS):
+            prev, cur = best[-1], {}
+            for i, (c0, ends) in prev.items():
+                for j in range(i + 1, len(bounds)):
+                    c = c0 + cost(i, j)
+                    if j not in cur or c < cur[j][0]:
+                        cur[j] = (c, ends + [j])
+            best.append(cur)
+        last = len(bounds) - 1
+        _, ends = min((b[last] for b in best[1:] if last in b), key=lambda t: t[0])
+        starts = [0] + ends[:-1]
+        return [(bounds[i], bounds[j], cls._capacity(caps[bounds[i]], n)) for i, j in zip(starts, ends)]
+
+    def _plans(self, loads: torch.Tensor, order: torch.Tensor, n: int,
+               bounds: list[list[tuple[int, int]]] | None = None) -> tuple[list[list[tuple[int, int, int]]], int]:  # fmt: skip
+        """Per local head the tiers for the experts in `order` [H, sp, ec] (rank -> expert): planned (`_plan`) or, with
+        `bounds`, the given rank ranges with capacities from these loads; and their cost in rows."""
+        hl, ec = self.local_heads, loads.shape[-1]
+        plans = []
+        for hh in range(hl):
+            ranked = torch.gather(loads[hh::hl].long(), -1, order[hh::hl])  # [tp, sp, ec]
+            caps = [int(c) for c in ranked.reshape(-1, ec).max(dim=0).values]
+            if bounds is None:
+                plans.append(self._plan(caps, n))
+            else:
+                plans.append([(a, b, self._capacity(max(caps[a:b]), n)) for a, b in bounds[hh]])
+        return plans, sum((b - a) * c + self.TIER_COST_ROWS for tiers in plans for a, b, c in tiers)
 
     def _rank_tensors(self, loads: torch.Tensor, n: int) -> tuple[list[list[tuple[int, int, int]]], ttnn.Tensor, ttnn.Tensor,
                                                            ttnn.Tensor]:  # fmt: skip
@@ -296,31 +357,49 @@ class CoreMultiHeadMoE(Module):
         device and local head its experts sorted by load (ties in expert order):
         perm [1, hl, ec, ec] bf16 0/1 (column k picks the rank-k expert), offset [1, hl, 1, ec] fp32 (each expert's
         first row in the expert rows of all local heads, concatenated head by head and tier by tier), weight_rows
-        [1, hl, 1, ec * d] uint32 row-major (rows of the ranked experts in the [hl * ec * d, I] weight tables)."""
+        [1, hl, 1, ec * d] uint32 row-major (rows of the ranked experts in the [hl * ec * d, I] weight tables).
+
+        The ranking, its tier bounds and the ranked experts' gathered weights are kept (`self.ranked`) and reused while
+        the kept ranking costs at most REGATHER_COST_ROWS more rows than a fresh one (routing changes slowly between
+        the CFG passes and denoising steps; the gather is the expensive part)."""
         lay, hl, d = self.layout, self.local_heads, self.d
         h_all, sp, ec = loads.shape
         order = torch.sort(loads.long(), dim=-1, descending=True, stable=True).indices  # [H, sp, ec] rank -> expert
-        plans, offset_rank, total = [], torch.zeros(h_all, sp, ec), 0
-        for hh in range(hl):
-            ranked = torch.gather(loads[hh::hl].long(), -1, order[hh::hl])  # [tp, sp, ec]
-            tiers = self._plan([int(c) for c in ranked.reshape(-1, ec).max(dim=0).values], n)
-            plans.append(tiers)
+        plans, cost = self._plans(loads, order, n)
+        kept = self.ranked
+        if kept is not None:
+            kept_plans, kept_cost = self._plans(loads, kept["order"], n, kept["bounds"])
+            if kept_cost <= cost + self.REGATHER_COST_ROWS:
+                order, plans = kept["order"], kept_plans
+            else:
+                kept = None
+        dev, axes = lay.mesh_device, [None, lay.tp_axis, lay.sp_axis, None]
+        if kept is None:
+            self._drop_ranked()
+            # perm and weight_rows built on device from the order (integers below 2^24: exact in fp32).
+            order_t = tensor.from_torch(order.float().view(1, h_all, sp, ec), device=dev, dtype=ttnn.float32,
+                                        mesh_axes=axes)  # [1, hl, 1, ec (rank)] per device  # fmt: skip
+            iota_e, iota_d, head_base = self._const("rank_consts", lambda: (
+                lay.replicated(torch.arange(ec, dtype=torch.float32).view(1, 1, ec, 1)),
+                lay.replicated(torch.arange(d, dtype=torch.float32).view(1, 1, 1, d)),
+                lay.replicated((torch.arange(hl, dtype=torch.float32) * ec).view(1, hl, 1, 1))))  # fmt: skip
+            perm_t = to_bf16(ttnn.eq(order_t, iota_e))  # [1, hl, ec (expert), ec (rank)]
+            base = ttnn.multiply(ttnn.add(ttnn.reshape(order_t, [1, hl, ec, 1]), head_base), float(d))  # [1, hl, ec, 1]
+            rows_t = ttnn.reshape(ttnn.add(base, iota_d), [1, hl, 1, ec * d])
+            rows_t = ttnn.to_layout(ttnn.typecast(rows_t, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+            self.ranked = kept = {"order": order, "bounds": [[(a, b) for a, b, _ in tiers] for tiers in plans],
+                                  "perm": perm_t, "rows": rows_t, "weights": {}}  # fmt: skip
+            self.regathers += 1
+        offset_rank, total = torch.zeros(h_all, sp, ec), 0
+        for hh, tiers in enumerate(plans):
             off = torch.zeros(ec)
             for a, b, c in tiers:
                 off[a:b] = total + c * torch.arange(b - a)
                 total += (b - a) * c
             offset_rank[hh::hl] = off
         offset = torch.zeros(h_all, sp, ec).scatter_(-1, order, offset_rank)
-        perm = torch.nn.functional.one_hot(order, ec).transpose(-1, -2).float()  # [H, sp, ec (expert), ec (rank)]
-        head = (torch.arange(h_all) % hl).view(h_all, 1, 1, 1)
-        rows = (head * ec + order.unsqueeze(-1)) * d + torch.arange(d)  # [H, sp, ec, d]
-        axes = [None, lay.tp_axis, lay.sp_axis, None]
-        dev = lay.mesh_device
-        perm_t = tensor.from_torch(perm.reshape(1, h_all, sp * ec, ec), device=dev, mesh_axes=axes)
         offset_t = tensor.from_torch(offset.view(1, h_all, sp, ec), device=dev, dtype=ttnn.float32, mesh_axes=axes)
-        rows_t = tensor.from_torch(rows.reshape(1, h_all, sp, ec * d).int(), device=dev, dtype=ttnn.uint32,
-                                   layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=axes)  # fmt: skip
-        return plans, perm_t, offset_t, rows_t
+        return plans, kept["perm"], offset_t, kept["rows"]
 
     def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
         """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
@@ -399,43 +478,58 @@ class CoreMultiHeadMoE(Module):
         wl_r_all = mm(to_bf16(wl), perm, ttnn.bfloat16)
         # Each ranked expert's tokens in row order: top-cap of (n - row) over its routed rows.
         cap = max(tiers[0][2] for tiers in plans)
-        slots_all = ttnn.to_layout(self._slots(ttnn.transpose(ttnn.multiply(mask_r, row_key), -2, -1), cap),
-                                   ttnn.ROW_MAJOR_LAYOUT)  # [1, hl, ec, cap]  # fmt: skip
+        slots_all = self._slots_scatter(mask_r, cap) if self.scatter_slots else None
+        if slots_all is None:
+            slots_all = ttnn.to_layout(self._slots(ttnn.transpose(ttnn.multiply(mask_r, row_key), -2, -1), cap),
+                                       ttnn.ROW_MAJOR_LAYOUT)  # [1, hl, ec, cap]  # fmt: skip
         if sec:
             sec.mark("slots")
         ys = []  # expert rows of every local head, head by head and tier by tier (the order of `offset`)
         for hh, tiers in enumerate(plans):
             head = lambda t, w: ttnn.slice(t, [0, hh, 0, 0], [1, hh + 1, t.shape[2], w])  # noqa: E731 [1, 1, n, w]
             slots, wl_r = head(slots_all, cap), head(wl_r_all, ec)
-            idx = [ttnn.reshape(ttnn.slice(slots, [0, 0, a, 0], [1, 1, b, c]), [1, (b - a) * c]) for a, b, c in tiers]
-            idx = ttnn.concat(idx, dim=-1) if len(idx) > 1 else idx[0]
             # Gather table: this head's rows [n, d | ec ranked routing weights], bf16 row-major.
             table = ttnn.to_layout(ttnn.reshape(ttnn.concat([head(x_all, d), wl_r], dim=-1), [n, d + ec]),
                                    ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
-            g_rows = ttnn.embedding(idx, table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [1, rows, d + ec]
-            if sec:
-                sec.mark("row_gather")
-            start = 0
             for a, b, c in tiers:
-                g = ttnn.reshape(ttnn.slice(g_rows, [0, start, 0], [1, start + (b - a) * c, d + ec]), [1, b - a, c, d + ec])
-                start += (b - a) * c
+                # One gather per tier, not one over the tiers' concatenated slots: a row-major concat compiles a
+                # program per combination of tier sizes, which routing changes at every step.
+                idx = ttnn.reshape(ttnn.slice(slots, [0, 0, a, 0], [1, 1, b, c]), [1, (b - a) * c])
+                g = ttnn.reshape(ttnn.embedding(idx, table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16),
+                                 [1, b - a, c, d + ec])  # fmt: skip
+                if sec:
+                    sec.mark("row_gather")
                 xs = ttnn.slice(g, [0, 0, 0, 0], [1, b - a, c, d])
                 ws = ttnn.sum(ttnn.multiply(ttnn.slice(g, [0, 0, 0, d], [1, b - a, c, d + ec]),
                                             ttnn.slice(self.eye, [0, a, 0, 0], [1, b, 1, ec])), dim=-1,
                               keepdim=True)  # [1, n_t, c, 1]: each slot's own expert weight  # fmt: skip
-                wr = ttnn.reshape(ttnn.slice(weight_rows, [0, hh, 0, a * d], [1, hh + 1, 1, b * d]), [1, (b - a) * d])
-                w_g, w_u, w_dt = [ttnn.reshape(ttnn.embedding(wr, t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16),
-                                               [1, b - a, d, inter]) for t in tables]  # fmt: skip
+                kept = self.ranked["weights"]
+                if (hh, a, b) not in kept:
+                    wr = ttnn.reshape(ttnn.slice(weight_rows, [0, hh, 0, a * d], [1, hh + 1, 1, b * d]), [1, (b - a) * d])
+                    w_g, w_u, w_dt = [ttnn.reshape(ttnn.embedding(wr, t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16),
+                                                   [1, b - a, d, inter]) for t in tables]  # fmt: skip
+                    kept[(hh, a, b)] = [w_g, w_u, ttnn.transpose(w_dt, -2, -1)]  # down as [1, b - a, I, d]
+                w_g, w_u, w_d = kept[(hh, a, b)]
                 if sec:
                     sec.mark("experts_weight_gather")
                 hidden = self._swiglu_scaled(mm(xs, w_g), mm(xs, w_u), to_f32(ws))
                 if sec:
                     sec.mark("experts_gate_up")
-                y = ttnn.matmul(hidden, w_dt, transpose_b=True, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
+                y = ttnn.matmul(hidden, w_d, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
                 ys.append(ttnn.reshape(y, [(b - a) * c, d]))
                 if sec:
                     sec.mark("experts_down")
-        y = ttnn.to_layout(ttnn.concat(ys, dim=0) if len(ys) > 1 else ys[0], ttnn.ROW_MAJOR_LAYOUT)
+        # Expert rows padded to a multiple of COMBINE_ROWS_STEP (zero rows, never read): post_combine_reduce compiles
+        # the table's row count into its reader.
+        rows = sum((b - a) * c for tiers in plans for a, b, c in tiers)
+        pad = -rows % self.COMBINE_ROWS_STEP
+        for k in range(pad.bit_length()):  # zero blocks of 2^k rows (shared by all layers), k from the binary of pad
+            if pad >> k & 1:
+                key = (id(lay.mesh_device), 1 << k, d)
+                if key not in _ZERO_ROWS:
+                    _ZERO_ROWS[key] = lay.replicated(torch.zeros(1 << k, d), dtype=ttnn.bfloat16)
+                ys.append(_ZERO_ROWS[key])
+        y =ttnn.to_layout(ttnn.concat(ys, dim=0) if len(ys) > 1 else ys[0], ttnn.ROW_MAJOR_LAYOUT)
         if sec:
             sec.mark("experts_concat")
         # Every local head at once: (head, token) pairs as rows.

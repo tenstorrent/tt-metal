@@ -152,6 +152,9 @@ class Magi2Pipeline:
         ]  # fmt: skip
         os.environ["HF_MODEL"] = self.text_encoder_dir
         row = self.mesh_device.create_submesh(ttnn.MeshShape(1, tuple(self.mesh_device.shape)[1]))
+        # Only one of a mesh and its submesh may hold the command queues: hand them over both ways (as the
+        # flux3_klein upsampler does), else closing the mesh throws.
+        self.mesh_device.quiesce_devices()
         max_len = max(128 * ((i.shape[1] + 127) // 128) for i in ids)
         encoder = Qwen35TextEncoderMagi2(row, skip_layer=self.config.text_skip_layer, max_seq_len=max(max_len, 1024))
         self.timings["text_encoder_load_s"] = time.time() - t0
@@ -161,6 +164,7 @@ class Magi2Pipeline:
         logger.info(f"text encoder: token counts {[i.shape[1] for i in ids]}, {self.timings['text_encode_s']:.1f} s")
         del encoder
         gc.collect()
+        row.quiesce_devices()
         return out
 
     # ------------------------------------------------------------ models
@@ -287,6 +291,8 @@ class Magi2Pipeline:
         cfg = full["model"]["pretransform"]["config"]["decoder"]["config"]
         keys = ("out_channels", "channels", "latent_dim", "c_mults", "strides", "final_tanh")
         chip = self.mesh_device.create_submesh(ttnn.MeshShape(1, 1))
+        self.mesh_device.quiesce_devices()  # the submesh holds the command queues from here (see encode_prompts)
+        self.audio_chip = chip
         self.audio_decoder = OobleckDecoder(mesh_device=chip, **{k: cfg[k] for k in keys if k in cfg})
         prefix = "pretransform.model.decoder."
         state = {k[len(prefix) :]: v.float() for k, v in load_file(os.path.join(d, "model.safetensors")).items()
@@ -301,6 +307,7 @@ class Magi2Pipeline:
         t0 = time.time()
         wave = self.audio_decoder(audio_latent[0].T.unsqueeze(0).float())  # (1, 2, A * 2048)
         audio = wave[0].T.numpy()
+        self.audio_chip.quiesce_devices()
         self.timings["audio_decode_s"] = time.time() - t0
         return resample(audio, int(audio.shape[0] * 441 / 512)).astype(np.float32)
 
