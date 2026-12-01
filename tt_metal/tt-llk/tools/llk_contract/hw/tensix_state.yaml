@@ -1,0 +1,85 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# Tensix state, Blackhole: the configuration and program state that Tensix instructions read.
+#
+# Hardware only. This file names no software layer: no library, no function, no call order. Any program that drives
+# a Blackhole Tensix core (an LLK, a regenerated device layer, hand-written kernels) reads and writes this state, and
+# tensix_rules.yaml states what each instruction needs in it. A layer that builds on this file says so on its own side.
+#
+# A field is named unit.Field by what it does. `regs` gives its cfg_defines.h names (per unpacker where it exists
+# twice, srcA for unpacker 0, srcB for unpacker 1). A field that is not a configuration register (a MOP, the replay
+# buffer, a counter limit, an ADDR_MOD slot) has `kind: program` and no `regs`. `read_by` is the instruction or unit
+# that reads it. `isa` cites tt-isa-documentation: a page, under BlackholeA0/ unless it starts with WormholeB0/, and
+# the section that defines the field's effect.
+
+contract:
+  name: Tensix state
+  arch: blackhole
+  isa: tt-isa-documentation 894a5d6 (29 November 2026)
+
+state:
+  unpack:
+    Input_format:      {regs: {srcA: THCON_SEC0_REG0_TileDescriptor, srcB: THCON_SEC1_REG0_TileDescriptor}, read_by: UNPACR, meaning: "format of the data in L1 (tile descriptor InDataFormat)", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Configuration"'}
+    Face_x_dim:        {regs: {srcA: THCON_SEC0_REG0_TileDescriptor, srcB: THCON_SEC1_REG0_TileDescriptor}, read_by: UNPACR, meaning: "tile descriptor XDim: datums per row of the described block; unpacker 0 reads Tile_x_dim instead", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Configuration"'}
+    Num_faces:         {regs: {srcA: THCON_SEC0_REG0_TileDescriptor, srcB: THCON_SEC1_REG0_TileDescriptor}, read_by: UNPACR, meaning: "tile descriptor ZDim (0 reads as 1); with XDim and YDim it sizes the BFP exponent section", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Tile_x_dim:        {regs: {srcA: THCON_SEC0_REG5_Tile_x_dim_cntx0}, read_by: UNPACR, meaning: "XDim of unpacker 0 in multi-context mode", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Uncompressed:      {regs: {srcA: THCON_SEC0_REG2_Disable_zero_compress_cntx0, srcB: THCON_SEC1_REG2_Disable_zero_compress_cntx0}, read_by: UNPACR, meaning: "the input is not zero-compressed; compressed input is unsupported", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Out_data_format:   {regs: {srcA: THCON_SEC0_REG2_Out_data_format, srcB: THCON_SEC1_REG2_Out_data_format}, read_by: UNPACR, meaning: "format written to the source register; also the unit of the output address and, on Blackhole, the bank's implied format", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Configuring the conversion"'}
+    Fp8_exponent:      {regs: {srcA: THCON_SEC0_REG1_Unp_LF8_4b_exp, srcB: THCON_SEC1_REG1_Unp_LF8_4b_exp}, read_by: UNPACR, meaning: "FP8 input is e4m3 rather than e5m2", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Format Conversion"'}
+    Zstride:           {regs: {srcA: UNP0_ADDR_CTRL_ZW_REG_1_Zstride, srcB: UNP1_ADDR_CTRL_ZW_REG_1_Zstride}, read_by: UNPACR, meaning: "output address step per Z (channel 1), in bytes of the output format", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Ystride:           {regs: {srcA: UNP0_ADDR_CTRL_XY_REG_1_Ystride}, read_by: UNPACR, meaning: "output address step per Y (channel 1), in bytes of the output format", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Dest_counter:      {regs: UNP0_ADD_DEST_ADDR_CNTR_add_dest_addr_cntr, read_by: UNPACR, meaning: "unpacker 0 adds its channel 1 address to Dest_address instead of using Dest_address alone", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Dest_address:      {regs: [THCON_SEC0_REG5_Dest_cntx0_address, THCON_SEC0_REG5_Dest_cntx1_address], read_by: UNPACR, meaning: "unpacker 0 output base per context, in datums; row = address / 16 - 4", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Tileize_mode:      {regs: THCON_SEC0_REG2_Tileize_mode, read_by: UNPACR, meaning: "input rows are discontiguous: every 16 or 32 datums the input address steps by Row_stride", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Row_stride:        {regs: [THCON_SEC0_REG2_Shift_amount_cntx0, THCON_SEC0_REG2_Shift_amount_cntx1, THCON_SEC0_REG2_Shift_amount_cntx2], read_by: UNPACR, meaning: "in tileize mode, the L1 row pitch in 16-byte units; otherwise the column shift of unpacker 0, which must be 0", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Haloize_mode:      {regs: THCON_SEC0_REG2_Haloize_mode, read_by: UNPACR, meaning: "unpacker 0 transposes each 16x16 face into SrcA (ignored on unpacker 1)", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    SrcA_addr_override: {regs: [SRCA_SET_SetOvrdWithAddr, SRCA_SET_Base], read_by: UNPACR, meaning: "SrcA row comes from the output address (SetOvrdWithAddr=1, Base=0); must be 1 when unpacking to a source register and 0 when unpacking to Dst", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Unpack_to_dest:    {regs: [THCON_SEC0_REG2_Unpack_if_sel_cntx0, THCON_SEC0_REG2_Unpack_if_sel_cntx1], read_by: UNPACR, meaning: "unpacker 0 writes Dst instead of SrcA, per context", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Base_address:      {regs: {srcA: [THCON_SEC0_REG3_Base_address, THCON_SEC0_REG3_Base_cntx1_address], srcB: [THCON_SEC1_REG3_Base_address, THCON_SEC1_REG3_Base_cntx1_address]}, read_by: UNPACR, meaning: "L1 address of the input, (bytes / 16) - 1", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    Config_context:    {regs: UNPACK_MISC_CFG_CfgContextOffset_0, read_by: UNPACR, meaning: "added to the instruction's context number; contexts past 1 are unsupported", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+    MOP:               {kind: program, read_by: MOP expander, meaning: "unpack thread macro-op program", isa: 'TensixTile/TensixCoprocessor/MOPExpander.md § "MOP Expander"'}
+    Replay:            {kind: program, read_by: REPLAY, meaning: "unpack thread replay buffer", isa: 'TensixTile/TensixCoprocessor/REPLAY.md § "`REPLAY` (Record or replay sequence of instructions)"'}
+    X_end:             {kind: program, read_by: UNPACR, meaning: "channel 1 X of the unpacker ADCs: the last datum of a run", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+
+  math:
+    Fp32_dest:         {regs: ALU_ACC_CTRL_Fp32_enabled, read_by: Matrix Unit, meaning: "Dst holds 32-bit datums; on Blackhole moves then write 32-bit too", isa: 'WormholeB0/TensixTile/TensixCoprocessor/MOVA2D.md § "Functional model"'}
+    SFPU_Fp32:         {regs: ALU_ACC_CTRL_SFPU_Fp32_enabled, read_by: Vector Unit, meaning: "the SFPU reads and writes Dst as 32-bit", isa: null}
+    Int8_math:         {regs: ALU_ACC_CTRL_INT8_math_enabled, read_by: Matrix Unit, meaning: "integer math; MVMUL then writes 32-bit Dst datums, moves do not", isa: 'WormholeB0/TensixTile/TensixCoprocessor/MVMUL.md § "Functional model"'}
+    Src_unsigned:      {regs: {srcA: ALU_FORMAT_SPEC_REG0_SrcAUnsigned, srcB: ALU_FORMAT_SPEC_REG0_SrcBUnsigned}, read_by: UNPACR, meaning: "INT8 input is unsigned; must not change during an unpack", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Configuring the conversion"'}
+    Stochastic_rounding: {regs: [ALU_ROUNDING_MODE_Fpu_srnd_en, ALU_ROUNDING_MODE_Gasket_srnd_en, ALU_ROUNDING_MODE_Packer_srnd_en], read_by: Matrix Unit and packer, meaning: "stochastic rounding in the FPU, gasket and packer", isa: null}
+    Zero_flag:         {regs: ALU_ACC_CTRL_Zero_Flag_disabled_src, read_by: Matrix Unit, meaning: "1 keeps source datums whose exponent bits are 0; 0 flushes them to +0 (MOVA2D, ELWADD) and is required by MVMUL", isa: 'WormholeB0/TensixTile/TensixCoprocessor/MOVA2D.md § "Functional model"'}
+    Src_format_override: {regs: [ALU_FORMAT_SPEC_REG_SrcA_val, ALU_FORMAT_SPEC_REG_SrcA_override, ALU_FORMAT_SPEC_REG_SrcB_val, ALU_FORMAT_SPEC_REG_SrcB_override], read_by: Matrix Unit, meaning: "explicit source formats; off, the formats are the ones the unpacker attached to the bank", isa: 'WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md § "Implied data format (Blackhole only)"'}
+    SrcA_format:       {regs: ALU_FORMAT_SPEC_REG0_SrcA, read_by: Matrix Unit, meaning: "explicit SrcA format, used only when implied formats are disabled", isa: 'WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md § "Implied data format (Blackhole only)"'}
+    SrcA_keep_valid:   {regs: CLR_DVALID_SrcA_Disable, read_by: Matrix Unit, meaning: "the FPU does not release SrcA after use; one word with CLR_DVALID_SrcB_Disable", isa: null}
+    Zeroacc_mode:      {regs: DEST_ACCESS_CFG_zeroacc_absolute_tile_mode, read_by: ZEROACC, meaning: "ZEROACC addresses tiles absolutely", isa: 'WormholeB0/TensixTile/TensixCoprocessor/ZEROACC.md § "Functional model"'}
+    Dest_remap:        {regs: [DEST_ACCESS_CFG_remap_addrs, DEST_ACCESS_CFG_swizzle_32b], read_by: every Dst client, meaning: "Dst address remapping; every client of the same data must agree", isa: 'TensixTile/TensixCoprocessor/PACR.md § "Strided reads (`DstAccessMode`)"'}
+    Dest_offset:       {regs: DEST_TARGET_REG_CFG_MATH_Offset, read_by: Matrix Unit, meaning: "added to the Dst row of every FPU instruction", isa: 'WormholeB0/TensixTile/TensixCoprocessor/MOVA2D.md § "Functional model"'}
+    MOP:               {kind: program, read_by: MOP expander, meaning: "math thread macro-op program", isa: 'TensixTile/TensixCoprocessor/MOPExpander.md § "MOP Expander"'}
+    Replay:            {kind: program, read_by: REPLAY, meaning: "math thread replay buffer", isa: 'TensixTile/TensixCoprocessor/REPLAY.md § "`REPLAY` (Record or replay sequence of instructions)"'}
+    Addr_mod:          {kind: program, instances: [s0, s1, s2, s3, s4, s5, s6, s7], read_by: Matrix Unit and Vector Unit, meaning: "address modifier slot: how an instruction advances the RWCs", isa: 'WormholeB0/TensixTile/TensixCoprocessor/RWCs.md § "RWCs"'}
+
+  pack:
+    In_data_format:    {regs: THCON_SEC0_REG1_In_data_format, read_by: PACR, meaning: "format of the datums read from Dst; its low two bits give the bytes per datum of the Dst address", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/InputAddressGenerator.md § "Functional model"'}
+    Out_data_format:   {regs: THCON_SEC0_REG1_Out_data_format, read_by: PACR, meaning: "format written to L1", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/FormatConversion.md § "Configuring the conversions"'}
+    Exp_section_size:  {regs: THCON_SEC0_REG1_Exp_section_size, read_by: PACR, meaning: "size of the BFP exponent section", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/OutputAddressGenerator.md § "Exponent section"'}
+    Fp8_exponent:      {regs: THCON_SEC0_REG1_Pac_LF8_4b_exp, read_by: PACR, meaning: "FP8 output is e4m3", isa: null}
+    Exp_threshold:     {regs: THCON_SEC0_REG1_Exp_threshold, read_by: PACR, meaning: "exponent below which datums are flushed, when Exp_threshold_en is set", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/ExponentThresholding.md § "Functional model"'}
+    Exp_threshold_en:  {regs: THCON_SEC0_REG1_Exp_threshold_en, read_by: PACR, meaning: "exponent thresholding on; its use is unsupported", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/ExponentThresholding.md § "Exponent Thresholding"'}
+    Dest_format:       {regs: ALU_FORMAT_SPEC_REG2_Dstacc, read_by: nothing on Blackhole, meaning: "Dst format for the packer on Wormhole; no effect on the Blackhole packer", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/ReLU.md § "Functional model"'}
+    Dest_format_override: {regs: [ALU_FORMAT_SPEC_REG_Dstacc_val, ALU_FORMAT_SPEC_REG_Dstacc_override], read_by: PACR, meaning: "explicit Dst format override; off", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/ReLU.md § "Functional model"'}
+    Dest_read_32b:     {regs: PCK_DEST_RD_CTRL_Read_32b_data, read_by: PACR, meaning: "the packer reads Dst as 32-bit datums; must match how Dst was written", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/FormatConversion.md § "Configuring the conversions"'}
+    Dest_read:         {regs: [PCK_DEST_RD_CTRL_Read_int8, PCK_DEST_RD_CTRL_Read_unsigned, PCK_DEST_RD_CTRL_Round_10b_mant], read_by: PACR, meaning: "the rest of the early conversion: raw, unsigned, rounding to 10 mantissa bits", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/FormatConversion.md § "Configuring the conversions"'}
+    Ystride:           {regs: PCK0_ADDR_CTRL_XY_REG_0_Ystride, read_by: PACR, meaning: "Dst-side address step per row, in bytes of In_data_format", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/InputAddressGenerator.md § "Functional model"'}
+    Zstride:           {regs: PCK0_ADDR_CTRL_ZW_REG_0_Zstride, read_by: PACR, meaning: "Dst-side address step per Z and W", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/InputAddressGenerator.md § "Functional model"'}
+    Out_strides:       {regs: [PCK0_ADDR_CTRL_XY_REG_1_Xstride, PCK0_ADDR_CTRL_ZW_REG_1_Zstride], read_by: PACR, meaning: "L1-side strides", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/OutputAddressGenerator.md § "Functional model"'}
+    Packs_per_face:    {regs: PACK_COUNTERS_SEC0_pack_per_xy_plane, read_by: PACR, meaning: "automatic Last generation", isa: null}
+    Reads_per_face:    {regs: PACK_COUNTERS_SEC0_pack_reads_per_xy_plane, read_by: PACR, meaning: "rows per xy plane for the edge-mask tile position", isa: 'TensixTile/TensixCoprocessor/Packers/EdgeMasking.md § "Functional model"'}
+    Edge_masks:        {regs: [PCK_EDGE_OFFSET_SEC0_mask, TILE_ROW_SET_MAPPING_0_row_set_mapping_0, PCK_EDGE_TILE_FACE_SET_SELECT_select], read_by: PACR, meaning: "edge masks and row/face set mapping", isa: 'TensixTile/TensixCoprocessor/Packers/EdgeMasking.md § "Functional model"'}
+    L1_acc:            {regs: [THCON_SEC0_REG1_Pack_L1_Acc, PACK_GLOBAL_CFG_CTL_pack_disable_fast_tile_end_drain], read_by: PACR, meaning: "the packer adds into L1 instead of overwriting", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/Accumulation.md § "Functional model"'}
+    Relu:              {regs: [STACC_RELU_ApplyRelu, STACC_RELU_ReluThreshold], read_by: PACR, meaning: "ReLU on pack", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/ReLU.md § "Functional model"'}
+    L1_address:        {regs: THCON_SEC0_REG1_L1_Dest_addr, read_by: PACR, meaning: "L1 address of the output, (bytes / 16) - 1", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/OutputAddressGenerator.md § "Functional model"'}
+    MOP:               {kind: program, read_by: MOP expander, meaning: "pack thread macro-op program", isa: 'TensixTile/TensixCoprocessor/MOPExpander.md § "MOP Expander"'}
+    Replay:            {kind: program, read_by: REPLAY, meaning: "pack thread replay buffer", isa: 'TensixTile/TensixCoprocessor/REPLAY.md § "`REPLAY` (Record or replay sequence of instructions)"'}
+    Addr_mod:          {kind: program, instances: [s0, s1, s2, s3, s4, s5, s6, s7], read_by: PACR and Vector Unit, meaning: "address modifier slot of the pack thread", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/InputAddressGenerator.md § "ADCs and `AddrMod`"'}
+    X_end:             {kind: program, read_by: PACR, meaning: "channel 1 X of the packer ADCs: the last datum of a row", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/InputAddressGenerator.md § "Functional model"'}

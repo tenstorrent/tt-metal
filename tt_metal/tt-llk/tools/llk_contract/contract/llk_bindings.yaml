@@ -24,6 +24,17 @@ tilize.execute:
   template:                                   # tilize.h:176-182
     math: {type: DataCopyType::A2D, src_b_bcast_type: BroadcastType::NONE}
     pack: {pack_mode: PackMode::Default}
+  issues:                                     # for prove-hw; the unpack-to-DEST path (32-bit input) is not covered yet
+    - action: unpack_rows_tileize
+      with: {row_pitch: "scale_datum_size(in0.format.l1, op.ct_dim * (16 if op.narrow_tile else 32))"}
+      when: "in0.format.l1 not in (Int32, UInt32) and in0.format.unpacked != Float32"
+      code: llk_unpack_tilize.h:108-110 (unpack_to_dest), 118-125
+    - action: copy_srca_to_dst
+      when: "not kernel.fp32_dest_acc and in0.format.unpacked != UInt8 and in0.format.l1 not in (Int32, UInt32) and in0.format.unpacked != Float32"
+      code: llk_math_eltwise_unary_datacopy.h:475-492 (MOVA2D unless FP32 DEST or UInt8; otherwise ELWADD)
+    - action: pack_tiles
+      with: {relu: kernel.relu}
+      when: "in0.format.l1 not in (Int32, UInt32) and in0.format.unpacked != Float32"
 
 tilize.uninit:
   llk: {unpack: _llk_unpack_tilize_uninit_, pack: _llk_pack_init_}
@@ -44,6 +55,11 @@ matmul.init:
 matmul.execute:
   llk: {unpack: _llk_unpack_AB_matmul_, math: _llk_math_matmul_}
   compute_api: [matmul::matmul_tiles, experimental/2_0/matmul::matmul_tiles]
+  issues:
+    - action: unpack_tiles_srcA
+      with: {transpose: op.transpose}
+    - action: unpack_tiles_srcB
+    - action: matmul_faces
 
 matmul.uninit:                                # no compute API call on Blackhole: mm_uninit is Quasar-only
   llk: {unpack: _llk_unpack_AB_matmul_uninit_, math: _llk_math_matmul_uninit_}

@@ -25,3 +25,14 @@ additionalProperties:
       additionalProperties:
         type: object
         additionalProperties: {type: string}
+    issues:                            # the hardware actions (hw/tensix_rules.yaml) the entry point performs
+      type: array
+      items:
+        type: object
+        required: [action]
+        additionalProperties: false
+        properties:
+          action: {type: string}
+          with: {type: object, additionalProperties: {type: [string, integer, boolean]}}   # the action's params
+          when: {type: string}           # the condition under which the code issues it
+          code: {type: string}           # where the code issues it

@@ -23,6 +23,7 @@ Called by: `tilize::tilize_init`, `tilize::tilize_init_short_with_dt`, `experime
 | Field | Value | Set at | Why |
 | --- | --- | --- | --- |
 | `unpack.Tileize_mode` | `1` | llk_lib/llk_unpack_tilize.h:131 (_llk_unpack_tilize_init_) |  |
+| `unpack.Row_stride` | `scale_datum_size(in0.format.l1, op.ct_dim * (16 if op.narrow_tile else 32)) // 16` | llk_lib/llk_unpack_tilize.h:131 (_llk_unpack_tilize_init_) |  |
 | `unpack.Haloize_mode` | `0` | llk_lib/llk_unpack_tilize.h:83 (_llk_unpack_tilize_init_)<br>llk_lib/llk_unpack_tilize.h:131 (_llk_unpack_tilize_init_) |  |
 | `unpack.Out_data_format[in0]` | `in0.format.unpacked` | llk_lib/llk_unpack_tilize.h:131 (_llk_unpack_tilize_init_) |  |
 | `unpack.Zstride[in0]` | `canonical_z_stride(in0.format.unpacked)` | llk_lib/llk_unpack_tilize.h:87 (_llk_unpack_tilize_init_) | the init must be given the format the input is configured with; otherwise the Z stride is wrong after uninit |
@@ -62,6 +63,7 @@ Called by: `tilize::tilize_block`, `experimental/2_0/tilize::tilize_block`
 | Field | Value | Why |
 | --- | --- | --- |
 | `unpack.Tileize_mode` | `1` | the unpacker rearranges row-major input into faces only in tileize mode |
+| `unpack.Row_stride` | `scale_datum_size(in0.format.l1, op.ct_dim * (16 if op.narrow_tile else 32)) // 16` |  |
 | `unpack.Haloize_mode` | `0` |  |
 | `unpack.Out_data_format[in0]` | `in0.format.unpacked` |  |
 | `unpack.Input_format[in0]` | `in0.format.l1` |  |
@@ -128,6 +130,7 @@ Called by: `tilize::tilize_uninit`, `experimental/2_0/tilize::tilize_uninit`
 | Field | Value | Set at | Why |
 | --- | --- | --- | --- |
 | `unpack.Tileize_mode` | `0` | llk_lib/llk_unpack_tilize.h:392 (_llk_unpack_tilize_uninit_) |  |
+| `unpack.Row_stride` | `0` | llk_lib/llk_unpack_tilize.h:392 (_llk_unpack_tilize_uninit_) |  |
 | `unpack.Haloize_mode` | `0` | llk_lib/llk_unpack_tilize.h:392 (_llk_unpack_tilize_uninit_) |  |
 | `unpack.Out_data_format[in0]` | `in0.format.unpacked` | llk_lib/llk_unpack_tilize.h:392 (_llk_unpack_tilize_uninit_) |  |
 | `unpack.Face_x_dim[in0]` | `0` | llk_lib/llk_unpack_tilize.h:380 (_llk_unpack_tilize_uninit_)<br>llk_lib/llk_unpack_tilize.h:381 (_llk_unpack_tilize_uninit_) |  |

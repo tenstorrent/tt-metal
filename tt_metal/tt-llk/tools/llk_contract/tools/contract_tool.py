@@ -59,17 +59,54 @@ OPERANDS = ("in0", "in1", "out")
 
 
 BINDINGS = "llk_bindings.yaml"
-BOUND = ("llk", "compute_api", "template")
+BOUND = ("llk", "compute_api", "template", "issues")
+
+
+def parse_functions(defs):
+    """{'name(a, b)': {def: ...}} as {name: (params, body, entry)}."""
+    out = {}
+    for sig, f in (defs or {}).items():
+        m = re.match(r"^(\w+)\(([\w, ]*)\)$", sig)
+        params = [p.strip() for p in m.group(2).split(",") if p.strip()]
+        out[m.group(1)] = (params, str(f["def"]), f)
+    return out
+
+
+def hardware_state(c, raw, path):
+    """The state the tools work on: the hardware state of hw/tensix_state.yaml, with the LLK's own fields
+    (llk_state) and its code patterns and writer threads added. Also the hardware rules and every function
+    (hardware and LLK) with its definition."""
+    hw_dir = (path.parent / raw.get("hardware", "../hw")).resolve()
+    state = copy.deepcopy(yaml.safe_load(open(hw_dir / "tensix_state.yaml"))["state"])
+    rules = yaml.safe_load(open(hw_dir / "tensix_rules.yaml"))
+    for unit, fields in (raw.get("llk_state") or {}).items():
+        for name, f in fields.items():
+            state.setdefault(unit, {})[name] = copy.deepcopy(f)
+    for ref, rx in (raw.get("code_patterns") or {}).items():
+        unit, field = ref.split(".")
+        state[unit][field]["detect"] = rx
+    for ref, thread in (raw.get("writer_thread") or {}).items():
+        unit, field = ref.split(".")
+        state[unit][field]["thread"] = thread
+    c["state"] = state
+    c["hw_rules"] = rules
+    c["hw_functions"] = parse_functions(rules.get("functions"))
+    c["llk_functions"] = parse_functions(raw.get("functions"))
+    c["functions"] = {**c["hw_functions"], **c["llk_functions"]}
+    import contract_values
+
+    contract_values.set_functions(c["functions"], rules.get("formats", {}))
 
 
 def load(path):
-    """The contract, with llk_bindings.yaml (next to it) merged into its entry points.
-    The files as written are kept in "__files__" for validate."""
+    """The contract, with llk_bindings.yaml (next to it) merged into its entry points and the hardware
+    state (hw/) as its state. The files as written are kept in "__files__" for validate."""
     path = Path(path).resolve()
     raw = yaml.safe_load(open(path))
     bpath = path.with_name(BINDINGS)
     bindings = yaml.safe_load(open(bpath)) if bpath.exists() else {}
     c = copy.deepcopy(raw)
+    hardware_state(c, raw, path)
     unbound = []
     for key, b in (bindings or {}).items():
         op_name, _, entry = key.partition(".")

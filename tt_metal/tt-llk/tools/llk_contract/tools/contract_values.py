@@ -84,6 +84,28 @@ class Unknown(Exception):
     pass
 
 
+# Functions defined in the hardware contract (hw/tensix_rules.yaml) and in the LLK contract's `functions`,
+# set by contract_tool.load: {name: (params, body, entry)}. A defined function is evaluated from its body;
+# one that is neither defined nor in KNOWN stays a term.
+DEFS = {}
+FMT_CODES = {}
+
+
+def set_functions(defs, formats):
+    DEFS.clear()
+    DEFS.update(defs)
+    FMT_CODES.clear()
+    FMT_CODES.update({k: v["code"] for k, v in formats.items()})
+
+
+def _fmt_code(f):
+    f = _fmt(f)
+    return FMT_CODES.get(f, FORMATS[f] & 0xF)
+
+
+KNOWN["fmt_code"] = _fmt_code
+
+
 UNCHANGED = object()
 
 
@@ -186,6 +208,9 @@ def _eval(n, env):
         args = [_eval(a, env) for a in n.args]
         if name in KNOWN:
             return KNOWN[name](*args)
+        if name in DEFS:
+            params, body, _ = DEFS[name]
+            return _eval(ast.parse(body, mode="eval").body, {**env, **dict(zip(params, args))})
         return Term(
             (
                 name,
@@ -206,6 +231,7 @@ def _eval(n, env):
             ast.Sub: lambda: a - b,
             ast.Mult: lambda: a * b,
             ast.FloorDiv: lambda: a // b,
+            ast.Mod: lambda: a % b,
         }
         if type(n.op) in ops:
             return ops[type(n.op)]()

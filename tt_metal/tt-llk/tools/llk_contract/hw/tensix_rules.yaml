@@ -1,0 +1,252 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# Tensix rules, Blackhole: what an instruction needs in the state of tensix_state.yaml to do a given job.
+#
+# Hardware only, like tensix_state.yaml. A rule says what must hold when the instruction executes, never who sets
+# it, when, or in what order: any program that makes it hold is correct. Each rule cites tt-isa-documentation.
+#
+# Reading it:
+#   formats     the data formats, by the names software uses, with the hardware code they put in a format field
+#   functions   quantities the rules compute (strides, sizes, legal conversions), each defined here, from the ISA
+#   actions     one instruction used for one job. For each:
+#                 operands  the data it works on: srcA, srcB (what each unpacker carries), out (the packer's output).
+#                           An operand has format.l1, format.unpacked (the source-register format), format.dest
+#                           (out only), and tile.face_r_dim, tile.num_faces
+#                 params    values the caller chooses, named here
+#                 legal     conditions on the operands and params; outside them the instruction is undefined or
+#                           unsupported, so the rules below say nothing
+#                 requires  field -> value the field must hold when the instruction executes. "X if C": X when C
+#                           holds, any value otherwise. st('unit.Field') is the value another field holds at that time
+#   provisional hardware behaviour that software relies on but that the ISA documentation does not establish: SHOULD,
+#               with what would settle it
+#
+# Values use the same small expression language as any contract built on this file: names, attributes, numbers,
+# + - * // %, comparisons, and/or/not, "X if C else Y", tuples, `in`, and the functions below.
+
+contract:
+  name: Tensix rules
+  arch: blackhole
+  isa: tt-isa-documentation 894a5d6 (29 November 2026)
+  state: tensix_state.yaml
+
+formats:              # software name: hardware 4-bit code (Format field value) and the ISA's name for it
+  Float32:   {code: 0,  isa: FP32}
+  Float16:   {code: 1,  isa: FP16}
+  Bfp8:      {code: 2,  isa: BFP8a}
+  Bfp4:      {code: 3,  isa: BFP4a}
+  Tf32:      {code: 4,  isa: TF32}
+  Float16_b: {code: 5,  isa: BF16}
+  Bfp8_b:    {code: 6,  isa: BFP8}
+  Bfp4_b:    {code: 7,  isa: BFP4}
+  Int32:     {code: 8,  isa: INT32}
+  UInt16:    {code: 9,  isa: INT16}
+  Lf8:       {code: 10, isa: FP8}
+  Bfp2:      {code: 11, isa: BFP2a}
+  Int8:      {code: 14, isa: INT8}
+  Bfp2_b:    {code: 15, isa: BFP2}
+  UInt32:    {code: 8,  isa: INT32}
+  UInt8:     {code: 14, isa: INT8, note: "unsigned through Src_unsigned"}
+  Fp8_e4m3:  {code: 10, isa: FP8, note: "e4m3 through Fp8_exponent"}
+
+functions:
+  hw(f):
+    def: "fmt_code(f)"
+    meaning: "the 4-bit code a format puts in a Format field (formats, above)"
+  is_bfp(f):
+    def: "f in (Bfp8, Bfp4, Bfp2, Bfp8_b, Bfp4_b, Bfp2_b)"
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'
+  is_fp8_e4m3(f):
+    def: "f == Fp8_e4m3"
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Format Conversion"'
+  is_32bit(f):
+    def: "f in (Float32, Tf32, Int32, UInt32)"
+  is_16bit(f):
+    def: "f in (Float16, Float16_b, UInt16)"
+  addr_unit(f):
+    def: "4 if is_32bit(f) else (2 if is_16bit(f) else 1)"
+    meaning: "bytes per datum of a source-register or Dst address: the unpacker divides its output address by it, the packer its Dst address"
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'
+  src_row_bytes(f):
+    def: "16 * addr_unit(f)"
+    meaning: "one 16-datum row of a source register, in output-address bytes"
+  src_face_bytes(f):
+    def: "256 * addr_unit(f)"
+    meaning: "one 16-row face of a source register, in output-address bytes"
+  l1_datum_bytes(f):
+    def: "4 if f in (Float32, Int32, UInt32) else (2 if is_16bit(f) else 1)"
+    meaning: "bytes per datum in L1, for formats of 8 bits or more"
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'
+  unpack_to_src_ok(i, o):
+    def: "o in (Tf32, Float16_b, Float16) if i == Float32 else (hw(o) == hw(i) and not is_32bit(i))"
+    meaning: "L1 format i can be unpacked to a source register as o: FP32 to TF32, BF16 or FP16; anything else as itself; 32-bit integers never"
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Configuring the conversion"'
+  dst_format_ok(f):
+    def: "f in (Float32, Float16, Float16_b, Int32, UInt32, UInt16, Int8, UInt8)"
+    meaning: "f names a type Dst holds: FP32, BF16, FP16, integer 32, integer 16, integer 8 (TF32 is held as FP32)"
+    isa: 'TensixTile/TensixCoprocessor/Dst.md § "Data types"'
+  fpu_family(f):
+    def: "int8 if hw(f) == 14 else (int16 if f == UInt16 else (fp16 if f in (Float16, Bfp8, Bfp4, Bfp2, Lf8, Fp8_e4m3) else bf16))"
+    meaning: "the operand family the Matrix Unit uses for a source format; TF32 and BF16 are one family; integer 16 has no arithmetic"
+    isa: 'WormholeB0/TensixTile/TensixCoprocessor/MVMUL.md § "Functional model"'
+
+actions:
+
+  unpack_tiles_srcA:
+    instruction: UNPACR
+    description: >-
+      Unpacker 0 reads whole tiles from L1 into SrcA, face f of a tile to SrcA rows 16f onward, the Z counter
+      counting faces.
+    operands: [srcA]
+    params: {transpose: "each 16x16 face is transposed"}
+    legal:
+      - expr: "unpack_to_src_ok(srcA.format.l1, srcA.format.unpacked)"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Configuring the conversion"'
+    requires:
+      unpack.Input_format[srcA]:    {value: srcA.format.l1, isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Configuration"'}
+      unpack.Out_data_format[srcA]: {value: srcA.format.unpacked, isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Configuring the conversion"'}
+      unpack.Uncompressed[srcA]:    {value: 1, isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+      unpack.Fp8_exponent[srcA]:    {value: "is_fp8_e4m3(srcA.format.l1)", isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Format Conversion"'}
+      unpack.Tileize_mode:          {value: 0, why: "tiles are contiguous in L1"}
+      unpack.Row_stride:            {value: 0, why: "outside tileize mode the field is a column shift, which is unsupported"}
+      unpack.Haloize_mode:          {value: transpose}
+      unpack.Unpack_to_dest:        {value: 0}
+      unpack.SrcA_addr_override:    {value: 1, why: "unpacking to SrcA without it is unsupported"}
+      unpack.Config_context:        {value: 0, why: "contexts past 1 are unsupported; the rules here are written for context 0"}
+      unpack.Dest_counter:          {value: 1, why: "the Z counter moves the output only when the channel 1 address is added to Dest_address"}
+      unpack.Dest_address:          {value: 64, why: "SrcA row = address / 16 - 4: the first face lands on row 0"}
+      unpack.Zstride[srcA]:         {value: "src_face_bytes(srcA.format.unpacked) if srcA.tile.num_faces > 1", why: "face f lands 16f rows down"}
+      unpack.Tile_x_dim[srcA]:      {value: "srcA.tile.face_r_dim * 16", why: "unpacker 0 takes XDim from here: one face per Z step"}
+      unpack.Num_faces[srcA]:       {value: "srcA.tile.num_faces if is_bfp(srcA.format.l1)", why: "XDim x YDim x ZDim sizes the exponent section the unpacker skips"}
+
+  unpack_tiles_srcB:
+    instruction: UNPACR
+    description: >-
+      Unpacker 1 reads whole tiles from L1 into SrcB, face f of a tile to SrcB rows 16f onward, the Z counter
+      counting faces.
+    operands: [srcB]
+    legal:
+      - expr: "unpack_to_src_ok(srcB.format.l1, srcB.format.unpacked)"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Configuring the conversion"'
+    requires:
+      unpack.Input_format[srcB]:    {value: srcB.format.l1, isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Configuration"'}
+      unpack.Out_data_format[srcB]: {value: srcB.format.unpacked, isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Configuring the conversion"'}
+      unpack.Uncompressed[srcB]:    {value: 1, isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+      unpack.Fp8_exponent[srcB]:    {value: "is_fp8_e4m3(srcB.format.l1)"}
+      unpack.Zstride[srcB]:         {value: "src_face_bytes(srcB.format.unpacked) if srcB.tile.num_faces > 1", why: "face f lands 16f rows down"}
+      unpack.Face_x_dim[srcB]:      {value: "srcB.tile.face_r_dim * 16", why: "one face per Z step"}
+      unpack.Num_faces[srcB]:       {value: "srcB.tile.num_faces if is_bfp(srcB.format.l1)", why: "XDim x YDim x ZDim sizes the exponent section the unpacker skips"}
+
+  unpack_rows_tileize:
+    instruction: UNPACR
+    description: >-
+      Unpacker 0 reads a row-major block from L1 in tileize mode: every 16 datums (8-bit input) or 32 datums
+      (wider input) it steps the input address by the row pitch, so a tile's rows are gathered from the block.
+      Output to SrcA.
+    operands: [srcA]
+    params: {row_pitch: "bytes from one row of the row-major block to the next in L1"}
+    legal:
+      - expr: "unpack_to_src_ok(srcA.format.l1, srcA.format.unpacked)"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md § "Configuring the conversion"'
+      - expr: "srcA.format.l1 not in (Bfp4, Bfp4_b, Bfp2, Bfp2_b)"
+        why: "tileize with datums under 8 bits is unsupported"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'
+      - expr: "row_pitch % 16 == 0 and row_pitch // 16 < 4096"
+        why: "the pitch is three 4-bit fields of 16-byte units"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'
+    requires:
+      unpack.Input_format[srcA]:    {value: srcA.format.l1}
+      unpack.Out_data_format[srcA]: {value: srcA.format.unpacked}
+      unpack.Uncompressed[srcA]:    {value: 1, why: "tileize with compressed input is undefined"}
+      unpack.Fp8_exponent[srcA]:    {value: "is_fp8_e4m3(srcA.format.l1)"}
+      unpack.Tileize_mode:          {value: 1, isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+      unpack.Row_stride:            {value: "row_pitch // 16", isa: 'WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md § "Functional model"'}
+      unpack.Haloize_mode:          {value: 0}
+      unpack.Unpack_to_dest:        {value: 0}
+      unpack.SrcA_addr_override:    {value: 1}
+      unpack.Config_context:        {value: 0}
+      unpack.Dest_address:          {value: 64, why: "the tile lands on SrcA row 0"}
+
+  copy_srca_to_dst:
+    instruction: MOVA2D
+    description: Copy SrcA rows to Dst unchanged (an exact copy, as tilize or a datacopy needs).
+    operands: [srcA]
+    requires:
+      math.Zero_flag:
+        value: "1 if hw(srcA.format.unpacked) != 14"
+        why: "with the flag at 0 a datum whose exponent bits are 0 becomes +0: denormals and -0.0 are lost, and an INT16 datum with a zero low byte becomes 0 (INT8 keeps its value)"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/MOVA2D.md § "Functional model"'
+      math.Int8_math:
+        value: "0 if not st('math.Fp32_dest')"
+        why: "a move writes 32-bit Dst datums only with Fp32_dest; Int8_math alone makes the Dst valid bits go to the wrong rows (undefined)"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/MOVA2D.md § "Functional model"'
+      math.Src_format_override:
+        value: 0
+        why: "the move then takes the format the unpacker attached to the bank"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md § "Implied data format (Blackhole only)"'
+
+  matmul_faces:
+    instruction: MVMUL
+    description: Dst[8x16] += SrcB[8x16] @ SrcA[16x16]. The left operand of the product is in SrcB.
+    operands: [srcA, srcB]
+    legal:
+      - expr: "fpu_family(srcA.format.unpacked) == fpu_family(srcB.format.unpacked) and fpu_family(srcA.format.unpacked) != int16"
+        why: "the supported combinations are TF32/BF16 with TF32/BF16, FP16 with FP16, integer 8 with integer 8"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/MVMUL.md § "`MVMUL` (`Dst += SrcB @ SrcA` matrix multiply)"'
+    requires:
+      math.Zero_flag:
+        value: 0
+        why: "keeping source datums with zero exponent bits is unsupported for MVMUL"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/MVMUL.md § "Functional model"'
+      math.Int8_math:
+        value: "1 if fpu_family(srcA.format.unpacked) == int8 else 0"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/MVMUL.md § "Functional model"'
+      math.Src_format_override:
+        value: 0
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md § "Implied data format (Blackhole only)"'
+
+  pack_tiles:
+    instruction: PACR
+    description: >-
+      Pack whole 16-datum rows of Dst to L1, overwriting it, in the output format, stepping Dst rows with the Y
+      counter. Dst was written by moves or by floating-point math (MVMUL with Int8_math also writes 32-bit datums;
+      not covered here).
+    operands: [out]
+    params: {relu: "the ReLU setting the caller wants applied"}
+    legal:
+      - expr: "dst_format_ok(out.format.dest)"
+        isa: 'TensixTile/TensixCoprocessor/Dst.md § "Data types"'
+    requires:
+      pack.Out_data_format:
+        value: out.format.l1
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/FormatConversion.md § "Configuring the conversions"'
+      pack.Dest_read_32b:
+        value: "1 if st('math.Fp32_dest') else 0"
+        why: "the packer reads Dst at the width the Matrix Unit wrote it: 32-bit with Fp32_dest"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/FormatConversion.md § "Configuring the conversions"'
+      pack.Ystride:
+        value: "16 * addr_unit(st('pack.In_data_format'))"
+        why: "a Dst row is 16 datums, and the packer divides its Dst address by the datum size of In_data_format"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/InputAddressGenerator.md § "Functional model"'
+      pack.Exp_threshold_en:
+        value: 0
+        why: "exponent thresholding is unsupported"
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/ExponentThresholding.md § "Exponent Thresholding"'
+      pack.L1_acc:
+        value: 0
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/Accumulation.md § "Functional model"'
+      pack.Relu:
+        value: relu
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/ReLU.md § "Functional model"'
+      pack.Dest_format_override:
+        value: 0
+        isa: 'WormholeB0/TensixTile/TensixCoprocessor/Packers/ReLU.md § "Functional model"'
+
+provisional:
+  - id: HW-P1
+    rule: >-
+      A tile that unpacker 0 tilized from 16- or 32-bit input reaches Dst with its rows swizzled; software SHOULD pack
+      it in a mode that undoes the swizzle. 8-bit input is not affected.
+    status: "Not in the ISA documentation. Mainline device code relies on it; no reproducer or failure rate on named silicon is recorded."
+    settle: "A reproducer on Blackhole silicon: tileize a known row-major block, move it to Dst, pack it plainly, compare rows."
+    evidence: "mainline: tt-metal tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_pack.h:551-553"

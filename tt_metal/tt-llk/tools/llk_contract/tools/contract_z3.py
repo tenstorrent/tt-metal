@@ -44,6 +44,7 @@ import z3
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from contract_tool import canon_ref, canon_val, load, rid  # noqa: E402
+import contract_values  # noqa: E402
 from contract_values import DATUM_BYTES, FORMATS, _split_if  # noqa: E402
 
 FORMAT_NAMES = list(FORMATS)
@@ -158,6 +159,8 @@ def to_fmt(x):
         return F[x]
     if isinstance(x, z3.ExprRef) and x.sort() == Fmt:
         return x
+    if isinstance(x, z3.ExprRef) and x.sort() == Val:  # a field's value: its format, if it holds one
+        return Val.f(x)
     raise Untranslatable(f"not a format: {x!r}")
 
 
@@ -192,6 +195,12 @@ def known(name, args):
     if name == "tile_datums":
         t = args[0]
         return t["face_r_dim"] * t["num_faces"] * 16
+    if name == "fmt_code":
+        f = to_fmt(args[0])
+        e = z3.IntVal(0)
+        for k in FORMATS:
+            e = z3.If(f == F[k], contract_values.FMT_CODES.get(k, FORMATS[k] & 0xF), e)
+        return e
     if name == "datum_size":
         f = to_fmt(args[0])
         e = z3.IntVal(1)
@@ -221,10 +230,19 @@ def tr(n, env):
         return tuple(tr(e, env) for e in n.elts)
     if isinstance(n, ast.Call):
         name = ast.unparse(n.func)
+        if name == "st":  # the value a field holds now (hardware rules)
+            ref = n.args[0].value
+            state = env.get("__state__", {})
+            if ref not in state:
+                raise Untranslatable(f"st('{ref}'): nothing sets {ref}")
+            return state[ref]
         args = [tr(a, env) for a in n.args]
         k = known(name, args)
         if k is not None:
             return k
+        if name in contract_values.DEFS:  # defined in the hardware contract or the LLK contract
+            params, body, _ = contract_values.DEFS[name]
+            return tr(ast.parse(body, mode="eval").body, {**env, **dict(zip(params, args))})
         vals = []
         for a in args:
             if isinstance(a, dict):
@@ -241,6 +259,10 @@ def tr(n, env):
             return a - b
         if isinstance(n.op, ast.Mult):
             return a * b
+        if isinstance(n.op, ast.FloorDiv):
+            return a / b  # integer division on Z3 integers
+        if isinstance(n.op, ast.Mod):
+            return a % b
     if isinstance(n, ast.BoolOp):
         vs = [to_bool(tr(v, env)) for v in n.values]
         return z3.And(vs) if isinstance(n.op, ast.And) else z3.Or(vs)

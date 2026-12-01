@@ -5,7 +5,7 @@
 $schema: "https://json-schema.org/draft/2020-12/schema"
 title: LLK contract
 type: object
-required: [contract, state, operations]
+required: [contract, hardware, operations]
 additionalProperties: false
 
 $defs:
@@ -60,13 +60,33 @@ properties:
   contract:
     type: object
     required: [name, version, arch]
-  state:
+  hardware: {type: string}             # the folder of the hardware contract (tensix_state.yaml, tensix_rules.yaml)
+  llk_state:                           # the LLK's own fields, added to the hardware state
     type: object
     propertyNames: {enum: [unpack, math, pack]}
     additionalProperties:
       type: object
       propertyNames: {pattern: "^[A-Za-z][A-Za-z0-9_]*$"}
       additionalProperties: {$ref: "#/$defs/field"}
+  code_patterns:                       # field -> regex finding LLK code that sets it ({n}: the instance's digits)
+    type: object
+    propertyNames: {$ref: "#/$defs/field_ref"}
+    additionalProperties: {type: string}
+  writer_thread:                       # field -> the thread the LLK writes it from, when not its unit
+    type: object
+    propertyNames: {$ref: "#/$defs/field_ref"}
+    additionalProperties: {enum: [unpack, math, pack]}
+  functions:                           # name(params) -> definition as the LLK code computes it
+    type: object
+    propertyNames: {pattern: "^[a-z_0-9]+\\([a-z_0-9, ]*\\)$"}
+    additionalProperties:
+      type: object
+      required: [def]
+      additionalProperties: false
+      properties:
+        def: {type: string}
+        code: {type: string}
+        hw: {type: string}               # the hardware quantity it must equal (prove-hw)
   invariants:
     type: array
     items:

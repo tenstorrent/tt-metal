@@ -36,6 +36,9 @@ Called by: `compute_kernel_hw_startup::compute_kernel_hw_startup`
 | `unpack.Ystride[in0]` | `canonical_y_stride(in0.format.unpacked)` | common/inc/cunpack_common.h:817 (configure_unpack_AB) |  |
 | `unpack.Fp8_exponent[in0]` | `is_fp8_e4m3(in0.format.l1)` | common/inc/cunpack_common.h:850 (configure_unpack_AB) |  |
 | `unpack.Fp8_exponent[in1]` | `is_fp8_e4m3(in1.format.l1)` | common/inc/cunpack_common.h:851 (configure_unpack_AB) |  |
+| `unpack.Uncompressed[in0]` | `1` | common/inc/cunpack_common.h:899 (configure_unpack_AB) |  |
+| `unpack.Uncompressed[in1]` | `1` | common/inc/cunpack_common.h:907 (configure_unpack_AB) |  |
+| `unpack.Row_stride` | `0` | common/inc/cunpack_common.h:899 (configure_unpack_AB) |  |
 | `unpack.Dest_counter` | `1` | common/inc/cunpack_common.h:933 (configure_unpack_AB) |  |
 | `unpack.Tileize_mode` | `0` | common/inc/cunpack_common.h:899 (configure_unpack_AB) |  |
 | `unpack.Haloize_mode` | `0` | common/inc/cunpack_common.h:899 (configure_unpack_AB) |  |
@@ -59,8 +62,10 @@ Called by: `compute_kernel_hw_startup::compute_kernel_hw_startup`
 | `pack.Exp_section_size` | `0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)` | common/inc/cpack_common.h:468 (set_packer_config) |  |
 | `pack.Fp8_exponent` | `is_fp8_e4m3(out.format.l1)` | common/inc/cpack_common.h:635 (configure_pack) |  |
 | `pack.Exp_threshold` | `exp_threshold(out.format.l1, kernel.fp32_dest_acc)` | common/inc/cpack_common.h:412 (reconfigure_exp_threshold) |  |
+| `pack.Exp_threshold_en` | `1 if kernel.fp32_dest_acc and out.format.l1 in (Bfp8, Bfp4, Bfp2) else 0` | common/inc/cpack_common.h:412 (reconfigure_exp_threshold) |  |
 | `pack.Dest_format` | `Float16 if out.format.l1 == Fp8_e4m3 else out.format.dest` | common/inc/cpack_common.h:637 (configure_pack) |  |
 | `pack.Dest_format_override` | `0` | common/inc/cpack_common.h:645 (configure_pack) |  |
+| `pack.Dest_read_32b` | `1 if kernel.fp32_dest_acc or out.format.dest in (Int32, UInt32, Float32) else 0` | common/inc/cpack_common.h:496 (set_packer_config) |  |
 | `pack.Dest_read` | `dest_read(out.format.dest, out.format.l1, kernel.fp32_dest_acc)` | common/inc/cpack_common.h:496 (set_packer_config) |  |
 | `pack.Ystride` | `16 * datum_size(out.format.dest)` | common/inc/cpack_common.h:346 (set_packer_strides) |  |
 | `pack.Zstride` | `packer_z_stride(out.format.dest, default)` | common/inc/cpack_common.h:347 (set_packer_strides) |  |
@@ -98,6 +103,7 @@ Called by: `tilize::tilize_init`, `tilize::tilize_init_short_with_dt`, `experime
 | Field | Value | Set at | Why |
 | --- | --- | --- | --- |
 | `unpack.Tileize_mode` | `1` | llk_lib/llk_unpack_tilize.h:131 (_llk_unpack_tilize_init_) |  |
+| `unpack.Row_stride` | `scale_datum_size(in0.format.l1, op.ct_dim * (16 if op.narrow_tile else 32)) // 16` | llk_lib/llk_unpack_tilize.h:131 (_llk_unpack_tilize_init_) |  |
 | `unpack.Haloize_mode` | `0` | llk_lib/llk_unpack_tilize.h:83 (_llk_unpack_tilize_init_)<br>llk_lib/llk_unpack_tilize.h:131 (_llk_unpack_tilize_init_) |  |
 | `unpack.Out_data_format[in0]` | `in0.format.unpacked` | llk_lib/llk_unpack_tilize.h:131 (_llk_unpack_tilize_init_) |  |
 | `unpack.Zstride[in0]` | `canonical_z_stride(in0.format.unpacked)` | llk_lib/llk_unpack_tilize.h:87 (_llk_unpack_tilize_init_) | the init must be given the format the input is configured with; otherwise the Z stride is wrong after uninit |
@@ -137,6 +143,7 @@ Called by: `tilize::tilize_block`, `experimental/2_0/tilize::tilize_block`
 | Field | Value | Why |
 | --- | --- | --- |
 | `unpack.Tileize_mode` | `1` | the unpacker rearranges row-major input into faces only in tileize mode |
+| `unpack.Row_stride` | `scale_datum_size(in0.format.l1, op.ct_dim * (16 if op.narrow_tile else 32)) // 16` |  |
 | `unpack.Haloize_mode` | `0` |  |
 | `unpack.Out_data_format[in0]` | `in0.format.unpacked` |  |
 | `unpack.Input_format[in0]` | `in0.format.l1` |  |
@@ -203,6 +210,7 @@ Called by: `tilize::tilize_uninit`, `experimental/2_0/tilize::tilize_uninit`
 | Field | Value | Set at | Why |
 | --- | --- | --- | --- |
 | `unpack.Tileize_mode` | `0` | llk_lib/llk_unpack_tilize.h:392 (_llk_unpack_tilize_uninit_) |  |
+| `unpack.Row_stride` | `0` | llk_lib/llk_unpack_tilize.h:392 (_llk_unpack_tilize_uninit_) |  |
 | `unpack.Haloize_mode` | `0` | llk_lib/llk_unpack_tilize.h:392 (_llk_unpack_tilize_uninit_) |  |
 | `unpack.Out_data_format[in0]` | `in0.format.unpacked` | llk_lib/llk_unpack_tilize.h:392 (_llk_unpack_tilize_uninit_) |  |
 | `unpack.Face_x_dim[in0]` | `0` | llk_lib/llk_unpack_tilize.h:380 (_llk_unpack_tilize_uninit_)<br>llk_lib/llk_unpack_tilize.h:381 (_llk_unpack_tilize_uninit_) |  |
@@ -394,6 +402,7 @@ Derived from the entry points' lists: a field (per unpacker or slot) that some e
 | `unpack.Out_data_format[srcA]` | tilize.execute, matmul.execute |
 | `unpack.Out_data_format[srcB]` | matmul.execute |
 | `unpack.Replay` | matmul.execute |
+| `unpack.Row_stride` | tilize.execute |
 | `unpack.SrcA_addr_override` | tilize.execute, matmul.execute |
 | `unpack.Tile_x_dim[srcA]` | tilize.execute, matmul.execute |
 | `unpack.Tileize_mode` | tilize.execute, matmul.execute |
@@ -422,7 +431,9 @@ Changed, or left with any value, but required by no entry point.
 | `pack.Addr_mod[s6]` | configure.hw_configure |
 | `pack.Addr_mod[s7]` | configure.hw_configure |
 | `pack.Dest_format_override` | configure.hw_configure |
+| `pack.Dest_read_32b` | configure.hw_configure |
 | `pack.Exp_threshold` | configure.hw_configure |
+| `pack.Exp_threshold_en` | configure.hw_configure |
 | `pack.Fp8_exponent` | configure.hw_configure |
 | `pack.L1_address` | tilize.execute |
 | `pack.Packs_per_face` | configure.hw_configure |
@@ -434,6 +445,8 @@ Changed, or left with any value, but required by no entry point.
 | `unpack.Dest_counter` | configure.hw_configure |
 | `unpack.Fp8_exponent[srcA]` | configure.hw_configure, reconfig_srca.reconfigure |
 | `unpack.Fp8_exponent[srcB]` | configure.hw_configure |
+| `unpack.Uncompressed[srcA]` | configure.hw_configure |
+| `unpack.Uncompressed[srcB]` | configure.hw_configure |
 | `unpack.Zstride[srcB]` | configure.hw_configure |
 
 In `state` but mentioned by no entry point yet: `math.SrcA_format`

@@ -8,8 +8,10 @@
 # its own; nothing here is a rule on call order. The contract is about correctness, not performance.
 # Where each entry point is in the code (LLK functions, compute API callers) is in llk_bindings.yaml.
 #
-# The state is the hardware (and LLK software) state the entry points share, per functional unit
-# (unpack, math, pack), named by what it does.
+# The state is the hardware state the entry points share, per functional unit (unpack, math, pack),
+# named by what it does. It is defined in ../hw/tensix_state.yaml, the hardware contract, which names
+# no software; this file adds the LLK's own fields (llk_state). What each hardware instruction needs in
+# that state is ../hw/tensix_rules.yaml; tools/prove_hw.py checks these entry points against it.
 #
 # Reading an entry point:
 #   requires     state the call relies on when it starts: field -> value
@@ -40,74 +42,53 @@ contract:
   source: tt-metal main, commit 82049e5 (27 November 2026)
 
 # ---------------------------------------------------------------------------------------------------
-# State, per functional unit, named by function. `regs` names the cfg_defines.h fields (per unpacker
-# where the field exists twice); `detect` finds code that sets a field that is not a register.
+# State. The hardware state is not written here: it is hw/tensix_state.yaml, which names no software,
+# and hw/tensix_rules.yaml says what each instruction needs in it. This contract adds only what is the
+# LLK's own: its software copies of hardware state, its conventions on general-purpose registers, how
+# its code writes the state that is not a register (for check-code), which thread writes a field when
+# it is not the field's own unit, and the definitions of its own functions.
 # ---------------------------------------------------------------------------------------------------
-state:
+hardware: ../hw
+
+llk_state:
   unpack:
-    Out_data_format:   {regs: {srcA: THCON_SEC0_REG2_Out_data_format, srcB: THCON_SEC1_REG2_Out_data_format}, meaning: "format the unpacker writes into its source register"}
-    Input_format:      {regs: {srcA: THCON_SEC0_REG0_TileDescriptor, srcB: THCON_SEC1_REG0_TileDescriptor}, meaning: "format of the data in L1 (tile descriptor)"}
-    Face_x_dim:        {regs: {srcA: THCON_SEC0_REG0_TileDescriptor, srcB: THCON_SEC1_REG0_TileDescriptor}, meaning: "x dim in the tile descriptor; 0 on srcA, where Tile_x_dim is used instead"}
-    Num_faces:         {regs: {srcA: THCON_SEC0_REG0_TileDescriptor, srcB: THCON_SEC1_REG0_TileDescriptor}, meaning: "z dim in the tile descriptor: faces per tile"}
-    Tile_x_dim:        {regs: {srcA: THCON_SEC0_REG5_Tile_x_dim_cntx0}, meaning: "datums the srcA unpacker reads per face"}
-    Zstride:           {regs: {srcA: UNP0_ADDR_CTRL_ZW_REG_1_Zstride, srcB: UNP1_ADDR_CTRL_ZW_REG_1_Zstride}, meaning: "source-register Z stride, from the unpacked format"}
-    Ystride:           {regs: {srcA: UNP0_ADDR_CTRL_XY_REG_1_Ystride}, meaning: "source-register Y stride, from the unpacked format; read by partial-face matmul"}
-    Fp8_exponent:      {regs: {srcA: THCON_SEC0_REG1_Unp_LF8_4b_exp, srcB: THCON_SEC1_REG1_Unp_LF8_4b_exp}, meaning: "input is fp8 e4m3; shares a word with the packer's bit"}
-    Dest_counter:      {regs: UNP0_ADD_DEST_ADDR_CNTR_add_dest_addr_cntr, meaning: "srcA unpacker adds its address counter to the destination address"}
-    Tileize_mode:      {regs: THCON_SEC0_REG2_Tileize_mode, meaning: "row-major input is rearranged into tiles"}
-    Haloize_mode:      {regs: THCON_SEC0_REG2_Haloize_mode, meaning: "transpose on unpack; every unpack init sets it"}
-    SrcA_addr_override: {regs: [SRCA_SET_SetOvrdWithAddr, SRCA_SET_Base], meaning: "srcA rows addressed by the unpacker's output address (one 16-bit word: SetOvrdWithAddr=1, Base=0)"}
-    Unpack_to_dest:    {regs: [THCON_SEC0_REG2_Unpack_if_sel_cntx0, THCON_SEC0_REG2_Unpack_if_sel_cntx1], meaning: "srcA unpacker writes to DEST instead of srcA, per config context"}
-    Dest_address:      {regs: [THCON_SEC0_REG5_Dest_cntx0_address, THCON_SEC0_REG5_Dest_cntx1_address], meaning: "srcA write base, per config context"}
-    Base_address:      {regs: {srcA: [THCON_SEC0_REG3_Base_address, THCON_SEC0_REG3_Base_cntx1_address], srcB: [THCON_SEC1_REG3_Base_address, THCON_SEC1_REG3_Base_cntx1_address]}, meaning: "L1 address of the tile being unpacked; written before use"}
-    Config_context:    {regs: UNPACK_MISC_CFG_CfgContextOffset_0, meaning: "which of the two config contexts the unpackers use"}
     Config_context_sw: {software: true, detect: "\\bswitch_config_context\\b|\\breset_config_context\\b|\\bunp_cfg_context\\s*=(?!=)", meaning: "unp_cfg_context: the LLK's copy of Config_context"}
-    Tilize_increment:  {regs: SCRATCH_SEC0_val, meaning: "base-address increment between top and bottom faces, for 8-bit tilize; set by init, read by execute"}
-    MOP:               {detect: "\\.program\\s*\\(", meaning: "unpacker macro-op program"}
-    Replay:            {detect: "\\bload_replay_buf\\b|\\blltt::record\\b", meaning: "unpacker replay buffer"}
-    X_end:             {detect: "SETADCXX\\s*\\(\\s*p_setadc::UNP", meaning: "unpacker x-end counter limit"}
-
+    Tilize_increment:  {regs: SCRATCH_SEC0_val, meaning: "an LLK convention on a scratch register: base-address increment between top and bottom faces, for 8-bit tilize; set by init, read by execute"}
   math:
-    Fp32_dest:         {regs: ALU_ACC_CTRL_Fp32_enabled, meaning: "DEST holds fp32"}
-    SFPU_Fp32:         {regs: ALU_ACC_CTRL_SFPU_Fp32_enabled, meaning: "SFPU reads and writes DEST as fp32"}
-    Int8_math:         {regs: ALU_ACC_CTRL_INT8_math_enabled, meaning: "integer math"}
-    Src_unsigned:      {thread: unpack, regs: {srcA: ALU_FORMAT_SPEC_REG0_SrcAUnsigned, srcB: ALU_FORMAT_SPEC_REG0_SrcBUnsigned}, meaning: "source operand is unsigned (UInt8); written by the unpack thread"}
-    Stochastic_rounding: {thread: unpack, regs: [ALU_ROUNDING_MODE_Fpu_srnd_en, ALU_ROUNDING_MODE_Gasket_srnd_en, ALU_ROUNDING_MODE_Packer_srnd_en], meaning: "stochastic rounding in FPU, gasket and packer; written by the unpack thread"}
-    Zero_flag:         {regs: ALU_ACC_CTRL_Zero_Flag_disabled_src, meaning: "whether moves and FPU ops keep source datums with a zero low byte"}
     Zero_flag_sw:      {software: true, detect: "\\bsrc_zero_flag_(?:hw|srca_fmt|srcb_fmt)\\s*=(?!=)", meaning: "src_zero_flag_hw and the format caches: the LLK's copy of Zero_flag and the formats it was computed from"}
-    Src_format_override: {regs: [ALU_FORMAT_SPEC_REG_SrcA_val, ALU_FORMAT_SPEC_REG_SrcA_override, ALU_FORMAT_SPEC_REG_SrcB_val, ALU_FORMAT_SPEC_REG_SrcB_override], meaning: "explicit source format override; off, so the format is inferred"}
-    SrcA_format:       {regs: ALU_FORMAT_SPEC_REG0_SrcA, meaning: "explicit srcA ALU format; Blackhole infers it, so only some executes write it, and leave it"}
-    SrcA_keep_valid:   {regs: CLR_DVALID_SrcA_Disable, meaning: "FPU keeps srcA valid after use; one word with CLR_DVALID_SrcB_Disable"}
-    Zeroacc_mode:      {regs: DEST_ACCESS_CFG_zeroacc_absolute_tile_mode, meaning: "ZEROACC addresses tiles absolutely (legacy mode)"}
-    Dest_remap:        {regs: [DEST_ACCESS_CFG_remap_addrs, DEST_ACCESS_CFG_swizzle_32b], meaning: "hardware remaps DEST addresses; read by pack"}
-    Dest_offset:       {regs: DEST_TARGET_REG_CFG_MATH_Offset, meaning: "DEST offset the FPU writes to; every execute sets it first"}
-    MOP:               {detect: "\\.program\\s*\\(", meaning: "FPU macro-op program"}
-    Replay:            {detect: "\\bload_replay_buf\\b|\\blltt::record\\b", meaning: "math replay buffer (slots 16-31 FPU, 0-15 SFPU)"}
-    Addr_mod:          {instances: [s0, s1, s2, s3, s4, s5, s6, s7], detect: "\\.set\\s*\\(\\s*ADDR_MOD_{n}\\b|_reg_addr\\s*\\[\\s*ADDR_MOD_{n}\\s*\\]", meaning: "FPU/SFPU address modifier, per slot"}
 
-  pack:
-    In_data_format:    {regs: THCON_SEC0_REG1_In_data_format, meaning: "format the packer takes in (Float16 for fp8 output)"}
-    Out_data_format:   {regs: THCON_SEC0_REG1_Out_data_format, meaning: "format the packer writes to L1"}
-    Exp_section_size:  {regs: THCON_SEC0_REG1_Exp_section_size, meaning: "exponent section size, from format and faces"}
-    Fp8_exponent:      {regs: THCON_SEC0_REG1_Pac_LF8_4b_exp, meaning: "output is fp8 e4m3; shares a word with the unpacker's bit"}
-    Exp_threshold:     {regs: THCON_SEC0_REG1_Exp_threshold, meaning: "flush exponents too small for the output format"}
-    Dest_format:       {regs: ALU_FORMAT_SPEC_REG2_Dstacc, meaning: "format the packer reads from DEST"}
-    Dest_format_override: {regs: [ALU_FORMAT_SPEC_REG_Dstacc_val, ALU_FORMAT_SPEC_REG_Dstacc_override], meaning: "explicit DEST format override; off"}
-    Dest_read:         {regs: [PCK_DEST_RD_CTRL_Read_32b_data, PCK_DEST_RD_CTRL_Read_int8, PCK_DEST_RD_CTRL_Read_unsigned, PCK_DEST_RD_CTRL_Round_10b_mant], meaning: "how the packer reads DEST: 32-bit, int8, unsigned, rounding to 10-bit mantissa"}
-    Ystride:           {regs: PCK0_ADDR_CTRL_XY_REG_0_Ystride, meaning: "DEST-side Y stride, from the DEST format (the X stride is not used)"}
-    Zstride:           {regs: PCK0_ADDR_CTRL_ZW_REG_0_Zstride, meaning: "DEST-side Z and W stride, from the DEST format and pack mode"}
-    Out_strides:       {regs: [PCK0_ADDR_CTRL_XY_REG_1_Xstride, PCK0_ADDR_CTRL_ZW_REG_1_Zstride], meaning: "L1-side strides; 0 in every pack mode"}
-    Packs_per_face:    {regs: PACK_COUNTERS_SEC0_pack_per_xy_plane, meaning: "auto last-pack generation; off"}
-    Reads_per_face:    {regs: PACK_COUNTERS_SEC0_pack_reads_per_xy_plane, meaning: "reads per face for the edge-mask position counter; reduce mask config overrides it"}
-    Edge_masks:        {regs: [PCK_EDGE_OFFSET_SEC0_mask, TILE_ROW_SET_MAPPING_0_row_set_mapping_0, PCK_EDGE_TILE_FACE_SET_SELECT_select], meaning: "edge masks and row/face set mapping; pass-through unless reduce mask config sets them"}
-    L1_acc:            {regs: [THCON_SEC0_REG1_Pack_L1_Acc, PACK_GLOBAL_CFG_CTL_pack_disable_fast_tile_end_drain], meaning: "packer accumulates into L1"}
-    Relu:              {regs: [STACC_RELU_ApplyRelu, STACC_RELU_ReluThreshold], meaning: "ReLU on pack; shares a word with the math zero flag"}
-    MOP:               {detect: "\\.program\\s*\\(", meaning: "packer macro-op program"}
-    Replay:            {detect: "\\bload_replay_buf\\b|\\blltt::record\\b", meaning: "packer replay buffer (the Tilize-mode MOP replays it)"}
-    L1_address:        {regs: THCON_SEC0_REG1_L1_Dest_addr, meaning: "L1 address the packer writes the tile to; every pack execute sets it first"}
-    Addr_mod:          {instances: [s0, s1, s2, s3, s4, s5, s6, s7], detect: "\\.set\\s*\\(\\s*ADDR_MOD_{n}\\b", meaning: "pack-thread address modifier, per slot; 6 and 7 are also used by SFPU ops run from this thread"}
-    X_end:             {detect: "SETADCXX\\s*\\(\\s*p_setadc::PAC", meaning: "packer x-end counter limit"}
+code_patterns:              # how LLK code writes the hardware fields that are not registers
+  unpack.MOP:      "\\.program\\s*\\("
+  unpack.Replay:   "\\bload_replay_buf\\b|\\blltt::record\\b"
+  unpack.X_end:    "SETADCXX\\s*\\(\\s*p_setadc::UNP"
+  math.MOP:        "\\.program\\s*\\("
+  math.Replay:     "\\bload_replay_buf\\b|\\blltt::record\\b"
+  math.Addr_mod:   "\\.set\\s*\\(\\s*ADDR_MOD_{n}\\b|_reg_addr\\s*\\[\\s*ADDR_MOD_{n}\\s*\\]"
+  pack.MOP:        "\\.program\\s*\\("
+  pack.Replay:     "\\bload_replay_buf\\b|\\blltt::record\\b"
+  pack.Addr_mod:   "\\.set\\s*\\(\\s*ADDR_MOD_{n}\\b"
+  pack.X_end:      "SETADCXX\\s*\\(\\s*p_setadc::PAC"
 
+writer_thread:              # fields the LLK writes from another thread than their unit's
+  math.Src_unsigned: unpack
+  math.Stochastic_rounding: unpack
+
+functions:                  # the LLK's own functions, defined as its code computes them; `hw` names the hardware
+                            # quantity a function must equal (prove-hw proves it for every format)
+  canonical_z_stride(f):
+    def: "256 * (4 if fmt_code(f) % 4 == 0 else (2 if fmt_code(f) % 4 == 1 else 1))"
+    code: cunpack_common.h:217-258 (canonical_unpA_z_stride, from the format's low two bits)
+    hw: "src_face_bytes(f)"
+  canonical_y_stride(f):
+    def: "16 * (4 if fmt_code(f) % 4 == 0 else (2 if fmt_code(f) % 4 == 1 else 1))"
+    code: cunpack_common.h:217-232 (canonical_unpA_y_stride)
+    hw: "src_row_bytes(f)"
+  scale_datum_size(f, n):
+    def: "n * (4 if fmt_code(f) in (0, 8) else (2 if fmt_code(f) in (1, 5, 9) else 1))"
+    code: ckernel_defs.h:252-267 (SCALE_DATUM_SIZE)
+  default_zero_flag(a, b):
+    def: "1 if a == UInt16 or b == UInt16 else 0"
+    code: ckernel_defs.h:40-43 (requires_disabled_src_zero_flag)
 # ---------------------------------------------------------------------------------------------------
 # Invariants: relations that hold at every entry-point boundary. An entry point that changes one
 # field of an invariant changes the others with it (validate checks this).
@@ -166,6 +147,9 @@ operations:
         unpack.Ystride[in0]:         canonical_y_stride(in0.format.unpacked)
         unpack.Fp8_exponent[in0]:    is_fp8_e4m3(in0.format.l1)
         unpack.Fp8_exponent[in1]:    is_fp8_e4m3(in1.format.l1)
+        unpack.Uncompressed[in0]:    1                                  # cunpack_common.h:893
+        unpack.Uncompressed[in1]:    1
+        unpack.Row_stride:           0                                  # shift_amount left 0 (cunpack_common.h:891)
         unpack.Dest_counter:         1
         unpack.Tileize_mode:         0
         unpack.Haloize_mode:         0
@@ -189,8 +173,10 @@ operations:
         pack.Exp_section_size:       "0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)"
         pack.Fp8_exponent:           is_fp8_e4m3(out.format.l1)
         pack.Exp_threshold:          exp_threshold(out.format.l1, kernel.fp32_dest_acc)
+        pack.Exp_threshold_en:       "1 if kernel.fp32_dest_acc and out.format.l1 in (Bfp8, Bfp4, Bfp2) else 0"   # cpack_common.h:380-412
         pack.Dest_format:            "Float16 if out.format.l1 == Fp8_e4m3 else out.format.dest"
         pack.Dest_format_override:   0
+        pack.Dest_read_32b:          "1 if kernel.fp32_dest_acc or out.format.dest in (Int32, UInt32, Float32) else 0"   # cpack_common.h:479-483
         pack.Dest_read:              dest_read(out.format.dest, out.format.l1, kernel.fp32_dest_acc)
         pack.Ystride:                16 * datum_size(out.format.dest)
         pack.Zstride:                packer_z_stride(out.format.dest, default)
@@ -230,6 +216,7 @@ operations:
       ensures:
         # unpack: tileize mode, srcA tile descriptor for a whole row-major tile, the tilize MOP
         unpack.Tileize_mode:         1
+        unpack.Row_stride:           "scale_datum_size(in0.format.l1, op.ct_dim * (16 if op.narrow_tile else 32)) // 16"   # llk_unpack_tilize.h:118-125
         unpack.Haloize_mode:         0
         unpack.Out_data_format[in0]: in0.format.unpacked
         unpack.Zstride[in0]:         canonical_z_stride(in0.format.unpacked)
@@ -265,6 +252,7 @@ operations:
       requires:
         # unpack: what the init set, and configure's input format
         unpack.Tileize_mode:         1
+        unpack.Row_stride:           "scale_datum_size(in0.format.l1, op.ct_dim * (16 if op.narrow_tile else 32)) // 16"
         unpack.Haloize_mode:         0
         unpack.Out_data_format[in0]: in0.format.unpacked
         unpack.Input_format[in0]:    in0.format.l1
@@ -322,6 +310,7 @@ operations:
       ensures:
         # unpack: tileize off, srcA tile descriptor back to configure's
         unpack.Tileize_mode:         0
+        unpack.Row_stride:           0                        # the zeroed config word (llk_unpack_tilize.h:384)
         unpack.Haloize_mode:         0
         unpack.Out_data_format[in0]: in0.format.unpacked
         unpack.Face_x_dim[in0]:      0                        # llk_unpack_tilize.h:381
