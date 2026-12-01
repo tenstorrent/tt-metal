@@ -50,6 +50,7 @@ nothing there (the serial path)."""
 from __future__ import annotations
 
 import importlib as _importlib
+import time
 from collections import defaultdict
 
 import ttnn
@@ -57,9 +58,21 @@ from models.demos.common.bringup.testing import profiler
 
 # DS41-311 (PB.HG): the package attribute fresh after a runner reload
 _importlib.import_module(__package__ + ".history_gather")
-from . import history_gather
+from . import gather_engine, history_gather
 from .cores import nonmm_on_mm_grid, worker_grid
 from .settings import settings
+
+
+def _as_sends(fn):
+    """``fn()`` booked to the profile's history_gather section, then the section before it again (GE.1: the engine's
+    signals and drains, and the serial flushes of the plan before it, never charged to a compute section)."""
+    prev = getattr(profiler, "_P", {}).get("current")
+    profiler.signpost("history_gather")
+    try:
+        return fn()
+    finally:
+        if prev:
+            profiler.signpost(prev)
 
 
 def hide_on() -> bool:
@@ -74,6 +87,9 @@ def _rect(x0: int, y0: int, x1: int, y1: int) -> ttnn.CoreRangeSet:
 STATS = {"regions": 0, "prefetch": 0, "tails": 0, "flushed": 0}  # since load (diagnostic, tests)
 LAST_PLAN: dict = {}  # PB.6L (diagnostic): the last packed chunk's piece plan (regions, unplaced, cover)
 LOG: list = []  # (diagnostic, with history_gather.TRACE on) per region: (lanes of its gathers, [(kind, slot), ...])
+DRAIN_LOG: list = (
+    []
+)  # (diagnostic, GE.1, with history_gather.TRACE on) per deadline drain: (source, slot before, after)
 
 K_STAMP = 7  # P1.8: ttnn.chunk_program's STAMP kind (chunk_program_device_operation_types.hpp)
 _STAMP_KERNEL = r"""
@@ -267,6 +283,8 @@ class Split:
                             log.append(("after", lane, st("compute")))
                     profiler.signpost(section)
                     out = step(out)
+                    if st is not None and own is not None and i == own - 1 and own < n:
+                        log.append(("end_own", None, st("compute")))  # (GE.1: the region's own steps, packs after)
                 for j, (lane, g) in enumerate(at.get(n, ())):  # (PB.6L: after the last step)
                     if st is not None:
                         log.append(("before", lane, st("compute")))
@@ -337,6 +355,14 @@ TOPK_COVER_A = 0.6  # (a) the block pre-selected top-k's region: 0.62-0.64 ms of
 REGION_GATHERS_JOINT = {"attn": 3, "dec": 4, "topk": 2, "tails": 1}
 
 
+# GE.1 (GATHER_ENGINE_SKIP=est): when a region is worth an engine launch. The walk's estimate at the engine's rate
+# (tests/packed/test_gather_engine_op.py: a 1M slot's 81 MB a chip received in 2.75 ms alone, ~29.5 MB/ms); each
+# launched region's cover, below its measured compute (GH.1 stamps: attention phases 0.95-1.5 ms, block-select top-k
+# ~0.64, tails 0.20-0.22; the decodes their estimate): an underestimate only launches a region more (host ~0.25 ms)
+ENGINE_BYTES_MS = 29e6
+ENGINE_COVER_ATTN_MS, ENGINE_COVER_TOPK_MS, ENGINE_COVER_TAILS_MS, ENGINE_COVER_DEC = 1.0, 0.4, 0.15, 0.8
+
+
 def plan_flags() -> str:
     """GATHER_PLAN's letters ("" = the plan before GH.1)."""
     v = str(settings.get("GATHER_PLAN"))
@@ -404,7 +430,21 @@ class Hide:
         # phase hides whole (a ~1M lane); shorter histories keep PB.3H's plan (whole items: no piece, pack or region
         # beyond it; 4 x 2k at 139k A/B: the pieces' plan +1.0 ms wall, PB.3H's 0)
         self.long = long_on() and self._long_items()
-        if self.long:
+        # GE.1 (PACKED_GATHER_ENGINE=on): an owned chunk's sends as ONE engine launch a region over a static table
+        # (``_e_init``); the plans below are not made then. Only when its longest segment history (the largest start,
+        # runtime data) reaches GATHER_ENGINE_MIN_HIST (gather_engine.use); shorter chunks keep GH.1's plan
+        self.eng = None
+        if (
+            self.groups
+            and all(isinstance(it[2], history_gather.OwnedGroup) for it in self.items)
+            and gather_engine.use(max(int(st) for g in self.groups.values() for st in g.starts))
+        ):
+            t_init = time.perf_counter()
+            self._e_init()
+            gather_engine._host("init", t_init)  # (diagnostic: the table's build, its write included)
+        if self.eng is not None:
+            self.long = False
+        elif self.long:
             self._long_plan()
 
     # ------------------------------------------------------------------ buffers
@@ -508,6 +548,10 @@ class Hide:
         """The first engram wait's index-key decodes (``steps``: one a segment; local fork ops) as a region beside
         the prefetch gathers planned there."""
         self.dec_done = True
+        if self.eng is not None:  # GE.1: the engine beside the decodes; the key pieces ready from the next region
+            self._e_region(("dec",), steps, "attention")
+            self._e_keys_ready()
+            return
         self.attention(self.dec_layer, steps, key=("dec",))
         keys = getattr(self.oc, "keys", None)
         if keys is not None:  # PB.KR: the decoded histories' key sends, as pieces over the regions before each reader
@@ -547,6 +591,8 @@ class Hide:
     def attention(self, i: int, steps: list, key=None):
         """Layer i's attention phase (``steps``: fn(previous result) each) as a region beside its share of the
         pending prefetch gathers; returns the last step's result."""
+        if self.eng is not None:
+            return self._e_region(("attn", i) if key is None else key, steps, "attention")
         if self.long:
             return self._long_region(("attn", i) if key is None else key, steps, "attention")
         items = self._take(i) if key is None else self._slot(key, i)
@@ -577,8 +623,11 @@ class Hide:
 
     def flush(self, s: int) -> None:
         """Source s's items not gathered yet (its first reader is here): serially, as off."""
+        if self.eng is not None:  # GE.1: the deadline's drain (what the regions left of it)
+            self.drain_for(s)
+            return
         if self.long:
-            self._long_flush(s)
+            _as_sends(lambda: self._long_flush(s))  # (GE.1: booked to history_gather, as the region gathers)
             return
         rest = [it for it in self.items if it[0] == s]
         if not rest:
@@ -607,6 +656,8 @@ class Hide:
             return out
 
         s, i = block.kv_src, block.layer
+        if self.eng is not None:
+            return self._e_tails(s, i, steps)
         if s != i or s not in self.sources:
             return serial()
         if self.long:  # PB.6L: the source's items packed (their markers set); their pieces may still run at the top-k
@@ -650,6 +701,8 @@ class Hide:
 
     def topk(self, i: int, steps: list):
         """PB.6L: layer i's index top-k (local, its own 110 cores) as a region beside the pieces planned there."""
+        if self.eng is not None:
+            return self._e_region(("topk", i), steps, "indexer")
         if not self.long:
             out = None
             for step in steps:
@@ -950,7 +1003,286 @@ class Hide:
         self.unplaced = keep
         STATS["flushed"] += rest
 
+    # ------------------------------------------------------------------ GE.1: the gather engine
+    def _e_init(self) -> None:
+        """The chunk's piece table, written once (tt/gather_engine.py). Per source s (sources in reader order, one
+        deadline slot pair each: 2 k for its history and key pieces, 2 k + 1 for its tails):
+            H(s)  every segment's history [0, h) of the owned group (its pack's ready bit: packed before the first
+                  region for the first source, as a trailing step of an earlier region for the others),
+            K(s)  every segment's decoded index keys [0, top) (PB.KR's rows the decodes hold, index_keys._span;
+                  ready bit 1: after the decodes' region),
+            T(s)  every segment's tails [h, local rows) (out of band: sent whole by the tails region's launch).
+        In table order; the engine moves to s+1's pieces only once s's are sent (no lookahead past a deadline). The
+        drain at s's first reader (``drain_for``: the key finish, else the table) sends what the regions left."""
+        from . import index_keys, owned_keys
+
+        m = self.oc.model
+        eng = gather_engine.engine(self.mesh)
+        if eng.place != "col11":  # (the regions' compute ops start at (0, 0): only the last column is free)
+            return
+        q_us = float(settings.get("GATHER_ENGINE_QUANTUM_US"))
+        chunk = self.chunk
+        keys = getattr(self.oc, "keys", None)
+        kdem = {}
+        if keys is not None and self.dec_layer is not None:
+            for s in sorted(m.index_sources()):
+                ents = keys._entries(s)
+                if not ents:
+                    continue
+                tops = [int(index_keys._span(ik, r.start)[0]) // 32 * 32 for (ik, _), r in zip(ents, keys.segs)]
+                if max(tops) > 0:
+                    kdem[s] = (ents, tops)
+        srcs = sorted(set(self.groups) | set(kdem))
+        if 2 * len(srcs) > gather_engine.NSLOT:
+            return
+        pieces = []
+        est = 0.0  # (the walk's estimated ms a chip at the engine's rate: when a region is worth a launch)
+        self.e_sim = []  # GATHER_ENGINE_SKIP=est: [est ms left, ready bit] a walked piece, table order
+        self.packs = {}  # (``_pack``'s: item -> its prefetch plan, once a chunk)
+        self.e_slot, self.e_end, self.e_tail, self.e_hbit, self.e_hj = {}, {}, {}, {}, {}
+        self.e_kpred, self.e_tents = {}, {}
+        bit = 2
+        for k, s in enumerate(srcs):
+            self.e_slot[s] = 2 * k
+            g = self.groups.get(s)
+            if g is not None:
+                j = next(t for t, it in enumerate(self.items) if it[0] == s)
+                buf = history_gather._buffer(g.mesh, g.history_key)
+                R, axis, page = int(g.slab.rows), history_gather._owned_axis(g.ckvs[0]), int(buf.tensor.shape[-1])
+                hs = [(int(st) // chunk) * (ckv.stripe // ckv.ratio) for ckv, st in zip(g.ckvs, g.starts)]
+                if max(hs) > 0:
+                    ents = [(loc.tensor, 0, h) for loc, h in zip(self._locs(g, ("item", j)), hs)]
+                    pieces.append(eng.piece(buf.tensor, R, axis, page, ents, g.dest, bit, 2 * k, q_us))
+                    self.e_hbit[s], self.e_hj[s] = bit, j
+                    G = eng.n if axis == 0 else eng.R_mesh
+                    est += (G - 1) * max(hs) * page / ENGINE_BYTES_MS
+                    self.e_sim.append([(G - 1) * max(hs) * page / ENGINE_BYTES_MS, bit])
+                    bit += 1
+            if s in kdem:
+                ents, tops = kdem[s]
+                ik0 = ents[0][0]
+                tb, band = owned_keys._page(int(ik0.width))
+                kents = [(b_.tensor, 0, t // 32 * band) for (_, b_), t in zip(ents, tops)]
+                out = keys._out(ents)
+                pieces.append(eng.piece(out, int(ik0.crows) // 32 * band, 1, tb, kents, keys.dest, 1, 2 * k, q_us))
+                self.e_kpred[s] = tops
+                est += (eng.R_mesh - 1) * (max(tops) // 32 * band) * tb / ENGINE_BYTES_MS
+                self.e_sim.append([(eng.R_mesh - 1) * (max(tops) // 32 * band) * tb / ENGINE_BYTES_MS, 1])
+            if g is not None:
+                tents = []
+                for ckv, st, loc, h in zip(g.ckvs, g.starts, self._locs(g, ("tail",)), hs):
+                    nb = -(-(int(st) + chunk) // chunk)
+                    tents.append((loc.tensor, h, nb * ckv.stripe // ckv.ratio))
+                self.e_tail[s], self.e_tents[s] = len(pieces), [(h, lr) for _, h, lr in tents]
+                pieces.append(eng.piece(buf.tensor, R, axis, page, tents, g.dest, 0, 2 * k + 1, q_us, oob=True))
+            self.e_end[s] = len(pieces)
+        assert bit <= 32, bit
+        eng.write_table(pieces)
+        self.eng = eng
+        self.e_ready = 1  # (bit 0: always; 1: the keys; 2..: the history packs)
+        self.e_packs = [s for s in srcs if s in self.e_hbit]  # (in reader order: the first packed before region 1)
+        self.e_drained, self.e_tsent = set(), set()
+        self.e_backoff = {
+            "none": (),
+            "dec": ("dec",),
+            "topk": ("topk",),
+            "dec+topk": ("dec", "topk"),
+        }[str(settings.get("GATHER_ENGINE_BACKOFF"))]
+        # GATHER_ENGINE_SKIP=est: a region is launched only while the host's simulation of the walk (each piece's
+        # estimate, in table order, up to the first piece not ready: ``_e_sim_left``) has work left; each launch takes
+        # its region's estimated cover off it (a tails region with its tails always); what the estimate misses is
+        # drained at the deadline
+        self.e_skip = str(settings.get("GATHER_ENGINE_SKIP")) == "est"
+        self.e_cover = {"attn": ENGINE_COVER_ATTN_MS, "topk": ENGINE_COVER_TOPK_MS, "tails": ENGINE_COVER_TAILS_MS}
+        us = 0.0
+        if self.dec_layer is not None:  # (the decodes' cover, gather_hide._long_plan's estimate)
+            for r in self.oc.pk.segs:
+                for i in m.index_sources():
+                    c = r.state.compress.get(i)
+                    if c is None or not getattr(c.index_k, "k_served", False):
+                        continue
+                    lo, _ = index_keys._span(c.index_k, r.start)
+                    us += lo / DEC_ROWS_US_WIDE  # (GE.1: the wide rate: 131k 0.6 vs 0.75 measured, 1M 4.6 vs 3.73)
+        self.e_cover["dec"] = ENGINE_COVER_DEC * us / 1e3
+        LAST_PLAN.clear()
+        LAST_PLAN.update(
+            engine=[(str(s), self.e_slot[s], self.e_end[s]) for s in srcs],
+            pieces=len(pieces),
+            quantum_us=q_us,
+            est_ms=round(est, 3),
+            cover_dec=round(self.e_cover["dec"], 3),
+        )
+        STATS["engine_chunks"] = STATS.get("engine_chunks", 0) + 1
+
+    def _e_pack(self, s: int) -> None:
+        """Source s's history items packed (their markers set) and its ready bit on from the next launch."""
+        if s not in self.e_hbit or (self.e_ready >> self.e_hbit[s]) & 1:
+            return
+        self._pack(self.e_hj[s])
+        self.e_ready |= 1 << self.e_hbit[s]
+        if s in self.e_packs:
+            self.e_packs.remove(s)
+
+    def _e_keys_ready(self) -> None:
+        """After the decodes' region: the key pieces' bit on; Keys sends at its finish only the rows past what the
+        table sends (the rows each segment's decodes held, to the table's predicted rows)."""
+        self.e_ready |= 2
+        keys = getattr(self.oc, "keys", None)
+        if keys is None:
+            return
+        keys.plan.clear()
+        for s in sorted(self.oc.model.index_sources()):
+            ents = keys._entries(s)
+            if not ents:
+                continue
+            held = [keys._holds(ik, b_) for ik, b_ in ents]
+            pred = self.e_kpred.get(s, [0] * len(held))
+            keys.held[s] = [min(h, p) for h, p in zip(held, pred)]
+
+    def _e_sim_left(self) -> float:
+        """The simulated walk's ready work left (ms): the pieces from the first unfinished one up to the first whose
+        ready bit is not set."""
+        tot = 0.0
+        for left, bit in self.e_sim:
+            if left <= 0.0:
+                continue
+            if not (self.e_ready >> bit) & 1:
+                break
+            tot += left
+        return tot
+
+    def _e_sim_take(self, cover: float) -> None:
+        """A launched region's estimated cover off the simulated walk (in table order, ready pieces only)."""
+        for p in self.e_sim:
+            if cover <= 0.0:
+                return
+            if p[0] <= 0.0:
+                continue
+            if not (self.e_ready >> p[1]) & 1:
+                return
+            t = min(p[0], cover)
+            p[0] -= t
+            cover -= t
+
+    def _e_live(self) -> bool:
+        return len(self.e_drained) < len(self.e_slot)
+
+    def _e_region(self, key, steps: list, section: str, oob: int | None = None):
+        """One region: the engine launched beside ``steps`` (sub-device 1), the next history pack after them (the
+        engine runs beside it too; its bit from the next launch), then the STOP word; the clear joins both."""
+        if self.e_packs and not (self.e_ready >> self.e_hbit[self.e_packs[0]]) & 1:  # (the first source: before)
+            self._e_pack(self.e_packs[0])
+        packs = [] if key[0] == "tails" else list(self.e_packs[:PACKS_A_REGION])
+        if not self._e_live() or (self.e_skip and oob is None and self._e_sim_left() <= 0.0):
+            out = None
+            for step in steps:
+                out = step(out)
+            for s_ in packs:  # (a skipped region still packs: the drain reads the records)
+                self._e_pack(s_)
+            STATS["engine_skipped"] = STATS.get("engine_skipped", 0) + 1
+            return out
+        self._e_sim_take(self.e_cover.get(key[0], 0.0))
+        mesh, eng = self.mesh, self.eng
+        st = stamps(mesh) if history_gather.TRACE is not None else None
+        log = []
+        t_load = time.perf_counter()
+        mesh.load_sub_device_manager(self.split.mgr)
+        if settings.get("GATHER_ENGINE_STALL") == "compute":
+            # GE.1 (DS41-440): a host write / read / event inside the region (ENGRAM_ASYNC's worker uploads a later
+            # engram layer's rows at any time) waits for the compute sub-device only, not for the engine's walk (by
+            # default it waits for every sub-device: the whole queue then waited 5-8 ms for the walk's ready work)
+            mesh.set_sub_device_stall_group([ttnn.SubDeviceId(0)])
+        gather_engine._host("load", t_load)
+        try:
+            if st is not None:
+                log.append(("key", str(key), None))  # (diagnostic: the region's key, tests)
+                log.append(("start", None, st("compute")))
+            profiler.signpost("history_gather")
+            gen = eng.region(self.e_ready, oob)
+            back = key[0] in self.e_backoff
+            out = None
+            with nonmm_on_mm_grid():
+                if back:
+                    eng.signal(gather_engine.ST_BACKOFF, gen)
+                for step in steps:
+                    profiler.signpost(section)
+                    out = step(out)
+                if st is not None and packs:
+                    log.append(("end_own", None, st("compute")))  # (diagnostic: the region's own steps, packs after)
+                if back:
+                    _as_sends(lambda: eng.signal(gather_engine.ST_RUN, gen))
+                for s_ in packs:
+                    self._e_pack(s_)
+                if st is not None:
+                    log.append(("end_compute", None, st("compute")))
+                _as_sends(lambda: eng.signal(gather_engine.ST_STOP, gen))
+            if st is not None:
+                log.append(("end_gather", -1, st("gather")))
+                LOG.append(log)
+            return out
+        finally:
+            t_clear = time.perf_counter()
+            mesh.clear_loaded_sub_device_manager()  # (joins both sub-devices)
+            gather_engine._host("clear", t_clear)
+            STATS["regions"] += 1
+
+    def _e_tails(self, s: int, i: int, steps: list):
+        """At source s's layer (after its compressor's writes): every segment's tails packed, then sent whole by the
+        region's launch (out of band) beside ``steps``, then the rest of the walk."""
+        g = self.groups.get(s)
+        if g is None or s != i or s in self.e_tsent or s in self.e_drained:
+            return self._e_region(("tails", i), steps, "indexer")
+        self._e_pack(s)  # (its markers: the tails start where the history ends)
+        plan = history_gather.owned_tails_prepare(g, self.chunk, self._locs(g, ("tail",)))
+        got = [(int(h), int(lr)) for ckv, loc, h, lr, st in plan[2]]
+        assert got == self.e_tents[s], ("GE.1: the tails the table holds", got, self.e_tents[s])
+        out = self._e_region(("tails", i), steps, "indexer", oob=self.e_tail[s])
+        self._e_tails_sent(s, plan)
+        return out
+
+    def _e_tails_sent(self, s: int, plan) -> None:
+        group, buf, ents = plan
+        for ckv, loc, h, lr, st in ents:
+            buf.own[id(ckv)] = ("ready", st, ckv.version, lr)
+            history_gather.STATS["tail"] += 1
+        buf.owner = None
+        self.e_tsent.add(s)
+
+    def drain_for(self, s: int) -> None:
+        """Source s's deadline (its first reader): every slot up to s's drained, in order (each: its history pack
+        if no region ran it, its tails if no tails region sent them and they are ready, then one drain launch)."""
+        if self.eng is None or s not in self.e_slot or s in self.e_drained:
+            return
+        st = stamps(self.mesh) if history_gather.TRACE is not None else None
+        for s2 in sorted(self.e_slot):
+            if s2 > s:
+                break
+            if s2 in self.e_drained:
+                continue
+            self._e_pack(s2)
+            oob, mask = None, 1 << self.e_slot[s2]
+            if s2 in self.e_tail:
+                if s2 in self.e_tsent:
+                    mask |= 1 << (self.e_slot[s2] + 1)
+                # (else: no tails region ran; the reader's gather sends the tails itself, _owned_complete)
+            a = st("compute") if st is not None else None
+            _as_sends(lambda: self.eng.drain(self.e_end[s2], mask, oob))
+            if st is not None:
+                DRAIN_LOG.append((s2, a, st("compute")))
+            self.e_drained.add(s2)
+            STATS["flushed"] += 1
+
+    def before_keys(self, s: int) -> None:
+        """Before source s's owned key finish (tt/owned_keys.Keys.finish, its first reader of the keys): GE.1's drain
+        of the deadline (the engine's key pieces of s are in its table); a no-op off the engine (GH.1's plan sends the
+        rest at finish)."""
+        if self.eng is not None:
+            self.drain_for(s)
+
     def close(self) -> None:
+        if self.eng is not None:  # (every slot drained: the arrival counters back at 0 for the next chunk)
+            for s in sorted(self.e_slot):
+                self.drain_for(s)
         self.items = []
         if self.long:
             self.lplan, self.unplaced, self.pack_at = defaultdict(list), [], defaultdict(list)

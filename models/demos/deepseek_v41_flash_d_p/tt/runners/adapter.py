@@ -411,6 +411,19 @@ class DS41PrefillRuntime:
                 with force_block_select(force[n_] if n_ < len(force) else None):
                     self.prefill_packed(inp, kv_cache, desc, acks=False)
                 ttnn.deallocate(inp)
+            from .. import gather_engine
+
+            if gather_engine.on():
+                # GE.1 (GATHER_ENGINE_MIN_HIST): the engine takes a chunk by its longest history (runtime data); the
+                # layouts it took above run again with it off, so GH.1's plan at those histories is built here too
+                for desc in descs:
+                    if not gather_engine.use(max(int(sg.start) for sg in desc.segments)):
+                        continue
+                    ids = [torch.zeros(sg.length, dtype=torch.int64) for sg in desc.segments]
+                    inp = self.make_packed_input(desc, ids)
+                    with gather_engine.force(False):
+                        self.prefill_packed(inp, kv_cache, desc, acks=False)
+                    ttnn.deallocate(inp)
         ttnn.synchronize_device(self.mesh_device)
 
     def prefill_chunk(

@@ -1,0 +1,288 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""PACKED_GATHER_ENGINE=on (GE.1, OWNER 2026-12-01): a packed chunk's history / index-key sends as a device-side
+"download manager" instead of host-planned, host-launched pieces.
+
+The op (ttnn.bringup.gather_engine, native C++: ttnn/ttnn/bringup/gather_engine_ttnn) has two programs:
+
+    engine  a home core and one port core a fabric direction and link (the owned send's cores, tt/owned_gather.py), on
+            the gather sub-device's cores (``PLACES``). One launch a gather-hide region walks the chunk's piece table
+            (a DRAM buffer the host writes once at the chunk's start: ``Engine.write_table``), each core from its own
+            cursor (an L1 word that survives the launches, tagged with the chunk), a quantum (``W_Q`` pages of every
+            entry) at a time. Before every quantum it reads its control word: STOP (this launch's) ends the walk, a
+            BACK-OFF waits; a started quantum always completes. It stops too at the first piece whose ready-event bit
+            is not in the launch's mask (its pack has not run). A drain (at a deadline's first reader, no sub-device
+            split) sends every piece before ``upto`` whatever the word says, then the home core waits until the
+            drained deadline slots' arrivals (a mask; pages, from every other chip of each piece's group) are in, and
+            takes them back.
+    signal  one core of the compute side writes the control word (gen << 2 | state) into every engine core of its chip,
+            in queue order after the compute step before it (``Engine.signal``).
+
+A quantum's send is the owned send's (tt/owned_gather.py: every chip sends its rows of entry seg(d) to every chip d of
+the piece's group whose route starts in a port's direction, the runs of link l the chunks c % L == l, DRAM-bank runs of
+<= K pages a packet, payload <= 6208 B); its last packet a (quantum, destination, link) carries the pages it sent as a
+fused increment of d's slot counter, so a receiver counts pages and a sender may stop between any two quanta. Every
+chip walks the same table in the same order; no cross-chip handshake a launch (the destination buffers' previous
+readers are a chunk behind: every reader of a history / key buffer runs before its layer's MoE, whose all-to-all
+every chip passes before it starts the next chunk's first region).
+
+Every wait is bounded (SPIN polls: a hang guard, not a result; the bit-identity tests see it). Data movement only:
+every destination row holds the bytes the owned send put there.
+
+Per-chunk values (rule 20): the table (host-built at the chunk's start from runtime data: the pieces' buffers, row
+ranges, destination maps, ready events and deadline slots; one host-to-device write a chunk, owner 2026-12-01) and the
+launch values (mode, generation, ready mask, upto, slot, tag, piece count, out-of-band piece) are runtime args of one
+program a geometry; no program key holds a per-chunk value."""
+
+from __future__ import annotations
+
+import time
+
+import ttnn
+
+from .settings import settings
+
+NS = 6  # entry slots a piece (tt/owned_gather.NS)
+NW = 8  # destination-map words (8 chips a word: 64 chips)
+TW = 64  # words a piece (a table page: 256 B)
+NSLOT = 8  # deadline slots (arrival counters on the home core)
+MAXP = 16  # pieces a table (a chunk: <= 3 a deadline source, NSLOT / 2 sources)
+BATCH = 4  # packets a half batch (tt/owned_gather.BATCH)
+SPIN = 1 << 28  # polls of a bounded wait
+MODE_REGION, MODE_DRAIN = 0, 1
+ST_RUN, ST_BACKOFF, ST_STOP = 0, 1, 2
+NONE = 0xF
+NO_PIECE = 0xFFFFFFFF
+# a piece's words (gather_engine_ttnn/device/kernels/engine_common.hpp)
+W_OUT, W_R, W_AXIS, W_PAGE, W_K, W_Q, W_A, W_B, W_READY, W_SLOT, W_FLAGS, W_SRC = range(12)
+W_LO, W_HI = W_SRC + NS, W_SRC + 2 * NS
+W_MAP = W_SRC + 3 * NS
+F_OOB = 1
+# the planning rate a chip sends at (bytes a us), for the quantum's size (tt/gather_hide.OWNED_BYTES_MS)
+SEND_BYTES_US = 24e3
+HOST_S: dict = {}  # (diagnostic) host seconds and calls by kind since load: table / region / signal / drain
+
+
+def _host(kind: str, t0: float) -> None:
+    v = HOST_S.setdefault(kind, [0.0, 0])
+    v[0] += time.perf_counter() - t0
+    v[1] += 1
+
+
+_FORCE: list = [None]  # (warm-up: runners/adapter.compile forces the engine off to build GH.1's programs too)
+
+
+def on() -> bool:
+    """PACKED_GATHER_ENGINE=on (call-time, read per packed chunk)."""
+    return settings.get("PACKED_GATHER_ENGINE") == "on" and _FORCE[0] is not False
+
+
+def use(hist: int) -> bool:
+    """The engine for a packed chunk whose longest segment history is ``hist`` tokens (runtime data, the chunk
+    header's): PACKED_GATHER_ENGINE=on and ``hist`` >= GATHER_ENGINE_MIN_HIST (overseer 2026-12-01: short histories
+    keep GH.1's plan, where the engine's host calls cost more than its hiding gains)."""
+    return on() and int(hist) >= int(settings.get("GATHER_ENGINE_MIN_HIST"))
+
+
+class force:
+    """``with force(False):`` the engine off whatever the settings say (warm-up of GH.1's plan at the histories the
+    engine takes when on: both paths' programs built at startup, rule 20)."""
+
+    def __init__(self, value):
+        self.value, self.prev = value, None
+
+    def __enter__(self):
+        self.prev, _FORCE[0] = _FORCE[0], self.value
+        return self
+
+    def __exit__(self, *exc):
+        _FORCE[0] = self.prev
+        return False
+
+
+def _addr(t) -> int:
+    return int(t if isinstance(t, int) else t.buffer_address())
+
+
+def _dram_interleaved(t) -> bool:
+    if isinstance(t, int):
+        return True
+    mc = t.memory_config()
+    return mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+
+
+def place_cores(mesh, place: str, need: int) -> list:
+    """The engine's cores (logical): ``col11`` the grid's last column from row 0 (tt/gather_hide.Split's gather
+    sub-device on the Galaxy), ``row0`` the grid's first row from column 0 (under the Ethernet row). The home first."""
+    g = mesh.compute_with_storage_grid_size()
+    if place == "row0":
+        assert need <= int(g.x), f"gather engine: {need} cores, row 0 has {g.x}"
+        return [ttnn.CoreCoord(x, 0) for x in range(need)]
+    assert place == "col11", place
+    assert need <= int(g.y), f"gather engine: {need} cores, the column has {g.y}"
+    return [ttnn.CoreCoord(int(g.x) - 1, y) for y in range(need)]
+
+
+class Engine:
+    """The gather engine of one mesh and placement (made once; module docstring)."""
+
+    def __init__(self, mesh, nlinks: int, place: str = "col11", signal_core=None):
+        from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
+
+        from .window_send import _torus
+
+        self.mesh, self.place = mesh, place
+        self.R_mesh, self.C = tuple(mesh.shape)
+        self.n = self.R_mesh * self.C
+        assert 1 < self.n <= 8 * NW, self.n
+        self.L = int(nlinks)
+        self.chips, _, _ = mesh_plan(mesh, self.L, _torus(mesh))
+        self.payload = min(int(ttnn.get_tt_fabric_max_payload_size_bytes()), 6208) // 64 * 64  # (owner: <= 6208 B)
+        nports = max(len(p) for p in self.chips.values()) * self.L
+        self.cores = place_cores(mesh, place, 1 + nports)
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.cores])
+        hc = self.cores[0]
+        hcrs = ttnn.CoreRangeSet([ttnn.CoreRange(hc, hc)])
+        # (load time: the control word and the cursor on every engine core, the slot counters on the home core)
+        self.sems = [ttnn.create_global_semaphore(mesh, crs, 0, ttnn.BufferType.L1_SMALL) for _ in range(2)]
+        self.sems += [ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL) for _ in range(NSLOT)]
+        self.sem_addr = [int(ttnn.get_global_semaphore_address(s)) for s in self.sems]
+        self.table = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, MAXP, TW]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        groups = []
+        for r in range(self.R_mesh):
+            for c in range(self.C):
+                gq = []
+                for d in sorted(self.chips[(r, c)]):
+                    p = self.chips[(r, c)][d]
+                    for li in range(self.L):
+                        gq += [int(p["peer"][0]), int(p["peer"][1]), int(p["links"][li]), li]
+                groups.append(gq)
+        consts = [self.n, self.C, self.L, NS, NW, BATCH, SPIN, TW, self.payload, NSLOT, int(hc.x), int(hc.y)]
+        consts += [len(self.cores) - 1]
+        for pc in self.cores[1:]:
+            consts += [int(pc.x), int(pc.y)]
+        self.plan = ttnn.bringup.gather_engine_plan(0, self.R_mesh, self.C, consts, groups, self.sem_addr)
+        g = mesh.compute_with_storage_grid_size()
+        if signal_core is None:  # (a core of the compute side: (0, 0), or (0, 1) when the engine holds row 0)
+            signal_core = (0, 1) if place == "row0" else (0, 0)
+        self.signal_core = tuple(signal_core)
+        assert self.signal_core not in {(int(c.x), int(c.y)) for c in self.cores}, self.signal_core
+        assert 0 <= self.signal_core[0] < g.x and 0 <= self.signal_core[1] < g.y
+        sc = [self.signal_core[0], self.signal_core[1], len(self.cores)]
+        for c in self.cores:
+            sc += [int(c.x), int(c.y)]
+        self.splan = ttnn.bringup.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[0]])
+        self.gen, self.tag, self.np = 0, 0, 0
+        self.launches = 0  # (diagnostic, tests)
+
+    # ------------------------------------------------------------------ the table
+    def piece(
+        self,
+        out,
+        R: int,
+        axis: int,
+        page: int,
+        entries: list,
+        dest: list,
+        ready: int,
+        slot: int,
+        quantum_us: float,
+        oob: bool = False,
+    ) -> list:
+        """One piece's words: ``entries`` [(record buffer, lo, hi)] (<= NS; pages [lo, hi) of every owner; a None
+        buffer: an entry no chip receives), ``dest`` per chip (chip-linear) its entry index or None, ``ready`` its
+        ready-event bit, ``slot`` its deadline slot. The quantum: the pages a chip sends in ~``quantum_us`` (every
+        destination of a group of G chips: G - 1 copies of a page), at least one packet a link."""
+        assert 0 < len(entries) <= NS and len(dest) == self.n, (len(entries), len(dest))
+        assert page % 64 == 0 and 0 < page <= self.payload, (page, self.payload)
+        assert 0 <= ready < 32 and 0 <= slot < NSLOT, (ready, slot)
+        assert _dram_interleaved(out), "gather engine: every buffer DRAM interleaved"
+        k = max(1, self.payload // page)
+        G = self.n if axis == 0 else self.R_mesh
+        q = max(k * self.L, int(quantum_us * SEND_BYTES_US / (page * max(1, G - 1))))
+        w = [0] * TW
+        w[W_OUT], w[W_R], w[W_AXIS], w[W_PAGE], w[W_K], w[W_Q] = _addr(out), int(R), int(axis), int(page), k, q
+        w[W_READY], w[W_SLOT], w[W_FLAGS] = int(ready), int(slot), F_OOB if oob else 0
+        a, b = None, 0
+        for j, (t, lo, hi) in enumerate(entries):
+            if t is None or int(hi) <= int(lo):
+                continue
+            assert _dram_interleaved(t), "gather engine: every buffer DRAM interleaved"
+            assert 0 <= int(lo) <= int(hi) <= int(R), (lo, hi, R)
+            w[W_SRC + j], w[W_LO + j], w[W_HI + j] = _addr(t), int(lo), int(hi)
+            a = int(lo) if a is None else min(a, int(lo))
+            b = max(b, int(hi))
+        w[W_A], w[W_B] = (a or 0), b
+        assert -(-(w[W_B] - w[W_A]) // q) < (1 << 16), "gather engine: a piece's quanta fit the cursor's 16 bits"
+        for qd, e in enumerate(dest):
+            v = NONE if e is None else int(e)
+            assert v == NONE or 0 <= v < len(entries), (qd, e)
+            w[W_MAP + qd // 8] |= v << (4 * (qd % 8))
+        return w
+
+    def write_table(self, pieces: list) -> None:
+        """A chunk's table (every chip the same) and a new tag (every core's cursor from the start)."""
+        import torch
+
+        t0 = time.perf_counter()
+        assert len(pieces) <= min(MAXP, 255), len(pieces)
+        t = torch.zeros(1, 1, MAXP, TW, dtype=torch.int64)
+        for i, w in enumerate(pieces):
+            t[0, 0, i] = torch.tensor(w, dtype=torch.int64)
+        host = ttnn.from_torch(
+            t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
+        )
+        ttnn.copy_host_to_device_tensor(host, self.table)
+        self.np = len(pieces)
+        self.tag = self.tag % 255 + 1
+        _host("table", t0)
+
+    # ------------------------------------------------------------------ launches
+    def region(self, ready: int, oob: int | None = None) -> int:
+        """Launch the walk beside a region's compute (its cores' sub-device); returns the launch's generation (the
+        control words ``signal`` writes for it)."""
+        t0 = time.perf_counter()
+        self.gen = (self.gen + 1) & 0x3FFFFFFF
+        vals = [MODE_REGION, self.gen, int(ready) & 0xFFFFFFFF, 0, 0, self.tag, self.np]
+        vals.append(NO_PIECE if oob is None else int(oob))
+        ttnn.bringup.gather_engine([self.table], self.plan, vals)
+        self.launches += 1
+        _host("region", t0)
+        return self.gen
+
+    def signal(self, state: int, gen: int | None = None) -> None:
+        """The control word of launch ``gen`` (default: the last): ST_RUN / ST_BACKOFF / ST_STOP, from the signal core
+        (in queue order on its sub-device: after the compute step before it)."""
+        t0 = time.perf_counter()
+        g = self.gen if gen is None else gen
+        ttnn.bringup.gather_engine([self.table], self.splan, [((g << 2) | int(state)) & 0xFFFFFFFF])
+        _host("signal", t0)
+
+    def drain(self, upto: int, slots: int, oob: int | None = None) -> None:
+        """Every piece before ``upto`` sent (the out-of-band piece ``oob`` whole first), then the arrivals of the
+        deadline slots in the bit mask ``slots`` awaited on every chip and taken back."""
+        assert 0 <= int(slots) < (1 << NSLOT), slots
+        t0 = time.perf_counter()
+        vals = [MODE_DRAIN, self.gen, 0, int(upto), int(slots), self.tag, self.np]
+        vals.append(NO_PIECE if oob is None else int(oob))
+        ttnn.bringup.gather_engine([self.table], self.plan, vals)
+        self.launches += 1
+        _host("drain", t0)
+
+
+_ENG: dict = {}
+
+
+def engine(mesh, place: str | None = None) -> Engine:
+    """The mesh's engine for ``place`` (default: the setting GATHER_ENGINE_PLACE), made once."""
+    from .owned_gather import links
+
+    place = place or str(settings.get("GATHER_ENGINE_PLACE"))
+    key = (id(mesh), place)
+    hit = _ENG.get(key)
+    if hit is None or hit[0] is not mesh or hit[1].L != links():
+        hit = _ENG[key] = (mesh, Engine(mesh, links(), place))
+    return hit[1]

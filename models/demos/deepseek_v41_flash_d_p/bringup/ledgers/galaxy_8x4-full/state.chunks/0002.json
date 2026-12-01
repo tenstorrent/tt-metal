@@ -477,6 +477,85 @@
   },
   "waiting": null
  },
+ "GE.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "0574561f291a00a489e272ac5db45f72b735ab2f",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "e0dc42ea-c377-4d6f-be1f-734071b4e300"
+  },
+  "attempt": 2,
+  "attempts": 0,
+  "duration_s": 3.5,
+  "history": [
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-01T19:17:03"
+   },
+   {
+    "reused": [
+     "GE.1#test_determinism",
+     "GE.1#test_gather_engine_ab",
+     "GE.1#test_cross_branch",
+     "GE.1#test_packed_fast_tier",
+     "GE.1#test_packed_walls",
+     "GE.1#test_no_rebuild"
+    ],
+    "s": 3.5,
+    "status": "PASS",
+    "t": "2026-12-01T21:08:28"
+   }
+  ],
+  "last_run": "2026-12-01T21:08:24",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/GE.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "GE.1#test_determinism",
+    "GE.1#test_gather_engine_ab",
+    "GE.1#test_cross_branch",
+    "GE.1#test_packed_fast_tier",
+    "GE.1#test_packed_walls",
+    "GE.1#test_no_rebuild"
+   ],
+   "units": {
+    "GE.1#test_cross_branch": "d869df812d209d4a",
+    "GE.1#test_determinism": "eed53347d3a4b410",
+    "GE.1#test_gather_engine_ab": "a4e232321f32eae2",
+    "GE.1#test_no_rebuild": "ac7aa962fd39baf4",
+    "GE.1#test_packed_fast_tier": "35192d5852e81897",
+    "GE.1#test_packed_walls": "75f10f9966a60d34"
+   }
+  },
+  "started": "2026-12-01T21:08:21",
+  "status": "PASS",
+  "units": {
+   "GE.1#test_cross_branch": "PASS",
+   "GE.1#test_determinism": "PASS",
+   "GE.1#test_gather_engine_ab": "PASS",
+   "GE.1#test_no_rebuild": "PASS",
+   "GE.1#test_packed_fast_tier": "PASS",
+   "GE.1#test_packed_walls": "PASS"
+  },
+  "waiting": null
+ },
  "GH.1": {
   "agent": {
    "defs": {

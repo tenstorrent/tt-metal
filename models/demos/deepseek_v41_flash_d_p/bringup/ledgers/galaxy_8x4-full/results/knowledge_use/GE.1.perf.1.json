@@ -1,0 +1,129 @@
+{
+ "used": [
+  {
+   "id": "DS41-331",
+   "how": "exposure judged by gather_hide device clock stamps (stalls + past + the deadline sends), never the rt history_gather section; and the bench's engine-end stamp waits for the compute (in-order dispatch), so the rate beside is taken from a STOP + timed drain instead",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-382",
+   "how": "every op of an engine region runs inside nonmm_on_mm_grid (the compute sub-device); the engine's own cores are the gather column",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-433",
+   "how": "started from GH.1's per-region exposure (attn 1 / tails 2 / source 2's deficit at 1M) and kept its earliest-deadline order as the engine table's order",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-432",
+   "how": "gathers judged by stamps per region, not by the rt section spikes",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-286",
+   "how": "measured the placement it suggests (row 0 under the Ethernet row vs column 11) for the engine instead of assuming it",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-337",
+   "how": "checked its column-vs-serial premise for the engine: alone the column runs at ~31 GB/s a chip, the drain is not faster than a region",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-311",
+   "how": "the test reloads test_section_jitter through importlib (the resident runner keeps helper modules)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "compute device ms excludes the send sections and is a median of 6 profiled runs (the rt profiler mis-books sub-device programs)",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-286",
+   "evidence": "GE.1 tests/perf/test_gather_engine_ab.py::test_gather_engine_place: for owned-style fabric sends (tt/owned_gather.py, ttnn.bringup.gather_engine) column 11 is not slow: alone 30.9 GB/s a chip vs 32.9 on row 0 (6 %), beside a top-k 30.6 vs 31.5; 'a gather is fast only next to its links' Ethernet cores' holds for high_bw_all_gather (P.73) only",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "load_sub_device_manager / clear cost and semantics (a device-side worker barrier each switch, ~25 us host each); what a region costs on the critical path",
+  "the stock matmul / grouped_matmul / fork max_grid cannot place a grid off (0, 0): any placement of the gather cores other than the last column needs a matmul with an offset start core",
+  "topk_large_indices needs a ROW_MAJOR input"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or duplicated work: the engine sends exactly the owned send's rows (bit-identical outputs, 0 of 21 layers differ off vs on; op test byte-equal to the owned send on every chip)"
+  },
+  {
+   "id": "OV-103",
+   "answer": "done",
+   "evidence": "no MoE file, planner, grid, max_grid or table touched (git diff: tt/gather_hide.py, tt/gather_engine.py, tt/packed_glued.py (one drain call before the owned key finish), tt/settings.py); the engine is launched only in gather-hide regions (attention, top-k, tails, decodes), never beside the MoE; row 0 was not adopted (it would need the attention / projection matmuls on an offset grid, not the MoE)"
+  }
+ ],
+ "cited_only": [
+  "DS41-436",
+  "DS41-437",
+  "DS41-438",
+  "DS41-439"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GE.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T19:09:32",
+  "head": "93853cc1f67",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GE.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GE.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GE.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_gather_engine_op.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_engine_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/bringup_nanobind.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/CMakeLists.txt",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/README.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_device_operation.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_device_operation.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_program_factory.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_program_factory.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/engine_common.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/engine_home.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/engine_port.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/engine_signal.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/gather_engine.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/gather_engine.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/gather_engine_nanobind.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/gather_engine_nanobind.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/sources.cmake",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/tests/__init__.py",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/tests/unit/__init__.py",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/tests/unit/test_gather_engine.py"
+  ]
+ }
+}

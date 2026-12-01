@@ -1801,6 +1801,64 @@ TABLE = {
         "beside the DRAM-bound decodes / top-k planned at the measured beside-DRAM rate (gather_hide.DEC_COVER_A, "
         "TOPK_COVER_A). The same bytes at the same rows either way (data moves; only when and beside what)",
     ),
+    "PACKED_GATHER_ENGINE": Setting(
+        "on",
+        ("on", "off"),
+        "GE.1 (OWNER 2026-12-01), read per packed chunk (tt/gather_hide.Hide; a held model takes another value through "
+        "packed_common.switch / the settings snapshot). With PACKED_GATHER_HIDE=on and PACKED_HIST_OWNED=on (a "
+        "chip-aligned packed chunk): on = the device-side gather engine (tt/gather_engine.py, ttnn.bringup.gather_engine: "
+        "ONE launch a gather-hide region walks a static, deadline-sorted piece table built on the host at the chunk's "
+        "start, paced by a control word the compute side writes; what is left at a deadline is drained there); off = "
+        "GH.1's host-planned, host-launched pieces (GATHER_PLAN). Single requests never use it. The same bytes at the "
+        "same rows either way (data moves; only when and beside what)",
+    ),
+    "GATHER_ENGINE_PLACE": Setting(
+        "col11",
+        ("col11", "row0"),
+        "GE.1: the gather engine's cores. col11 = the grid's last column (tt/gather_hide.Split's gather sub-device: the "
+        "only placement the model's regions can use, their ops' grids start at (0, 0)); row0 = the first row under the "
+        "Ethernet row (op-level bench only: tests/perf/test_gather_engine_ab.py::test_gather_engine_place)",
+    ),
+    "GATHER_ENGINE_QUANTUM_US": Setting(
+        60.0,
+        None,
+        "GE.1: the gather engine's quantum (the work between two reads of its control word: the most a region's "
+        "compute end can be overrun by) in estimated us of a chip's sends (tt/gather_engine.SEND_BYTES_US)",
+    ),
+    "GATHER_ENGINE_BACKOFF": Setting(
+        "none",
+        ("none", "dec", "topk", "dec+topk"),
+        "GE.1: the region types where the gather engine starts no quantum (a back-off region: the engine is launched "
+        "and waits, a started quantum completes). dec = the index-key decodes (DRAM-bound), topk = the index top-k. "
+        "none = every region open (measured: results/GE.1_report.md)",
+    ),
+    "GATHER_ENGINE_MIN_HIST": Setting(
+        655360,
+        None,
+        "GE.1 (overseer 2026-12-01: no rung may get worse), read per packed chunk from runtime data: with "
+        "PACKED_GATHER_ENGINE=on the engine runs a chunk only when its longest segment history (the largest segment "
+        "start, tokens; the chunk header's) is at least this; shorter chunks keep GH.1's plan (GATHER_PLAN). Both "
+        "paths are warmed at startup (runners/adapter.compile: the far glued kinds again with the engine forced off), "
+        "so the choice builds no program. 0 = the engine at every history. Measured (4x2k, engine at every history vs "
+        "off, wall gain): 131k -1.49, 262k -0.83, 524k +0.30 (noise), 786k +0.86, 1M +1.61 ms: 655360 (640k) keeps "
+        "GH.1's plan up to 524k (results/GE.1_report.md)",
+    ),
+    "GATHER_ENGINE_STALL": Setting(
+        "compute",
+        ("compute", "all"),
+        "GE.1: the sub-devices a host write / read / event waits for inside a gather-engine region (the mesh's stall "
+        "group, set after the region's sub-device load; the next load resets it). compute = the compute sub-device only "
+        "(the engram worker's uploads of a later layer's rows, ENGRAM_ASYNC=on, no longer wait for the engine's walk: "
+        "DS41-440); all = TT-Metal's default (every sub-device: the queue waits until the engine runs out of ready work)",
+    ),
+    "GATHER_ENGINE_SKIP": Setting(
+        "est",
+        ("est", "off"),
+        "GE.1: est = a gather-hide region launches the gather engine only while the host's estimate of the walk "
+        "(its pieces at the engine's rate) is not used up by the estimated covers of the regions launched so far "
+        "(tt/gather_hide.ENGINE_*; a tails region with its tails always); what the estimate misses is sent by the "
+        "deadline's drain (the same bytes). off = every region launches it until the last deadline is drained",
+    ),
     "PREFILL_END": Setting(
         "cap",
         ("cap", "end"),

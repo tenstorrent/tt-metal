@@ -1,0 +1,74 @@
+{
+ "used": [
+  {
+   "id": "K-83",
+   "how": "ge_compute_worse now from the device-clock stamps of the regions' compute spans; the rt-profiled sections (two sub-devices mis-booked) kept as a diagnostic only (GE_PROF 4)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-331",
+   "how": "compute and exposure read from gather_hide's device clock stamps (start / end_own / end_compute / end_gather), never the rt history_gather section",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-439",
+   "how": "the engine's per-region host cost (launch + signal + sub-device load / clear, ~0.25 ms a region) is why short histories lose wall; GATHER_ENGINE_MIN_HIST keeps GH.1's plan there",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-311",
+   "how": "the A/B test keeps reloading test_section_jitter / packed_common (the resident runner holds helper modules)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a region's stamped compute span includes the history packs it carries as trailing steps; the two gather plans put the packs in different (and on GH.1's side sometimes unstamped) regions, so a compute comparison must stop at the region's own steps (end_own)",
+  "a host write / read / event waits for EVERY sub-device by default (the mesh's stall group): an async host upload (ENGRAM_ASYNC's worker) inside a sub-device region stalls the whole queue until a long-running program on the other sub-device ends (added as DS41-440)",
+  "the A/B's wall rule (on median > off median + off p90 - median) flags noise on cells where both sides run the same path (4x2k 262k: -1.44 ms with the engine not running): 10 rounds in a fixed off-then-on order are too few; ABBA order and 20 rounds"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or duplicated work: the engine sends the owned send's rows only; ge_output_mismatch 0 (0 of 21 layers differ off vs on at every cell)"
+  },
+  {
+   "id": "OV-103",
+   "answer": "done",
+   "evidence": "no MoE file, planner, grid, max_grid or table touched (attempt 2 changed tt/gather_engine.py, tt/gather_hide.py (a threshold and a diagnostic stamp), tt/runners/adapter.py (warm-up), tt/settings.py, the A/B test, the op README); the engine is launched only in gather-hide regions"
+  }
+ ],
+ "cited_only": [
+  "DS41-440"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GE.1",
+  "role": "perf",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T21:07:31",
+  "head": "0a93987253d",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/.gitignore",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GE.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GE.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GE.1.perf.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_engine_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/README.md"
+  ]
+ }
+}

@@ -1412,7 +1412,7 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   coverage report. Not aborted (aligned infrastructure, ~40 min in); checked at its gate. Single requests: the owner's
   "every matmul" includes them -> GS.1 (engine on the single path, port to model_bringup) queued after GE.1, pending.
 - 18:0x OWNER: selected-rows / query sends need the indexer first, so they are on the critical path: gather all and hide. Agreed; GZ.1 rewritten (pending) around per-consumer deadlines (keys before the indexer score, history only before sparse_sdpa) and the indexer score as a window (not a gather_hide region today: only its top-k is); options (a) queries-to-history and (d) top-k rows dropped. Note OV-106 (GE.1, GZ.1).
-- 19:0x-19:3x GE.1 attempt 1 (native op ttnn.bringup.gather_engine: engine on column 11, persistent cursors, 60 us
+- 19:0x-19:2x GE.1 attempt 1 (native op ttnn.bringup.gather_engine: engine on column 11, persistent cursors, 60 us
   quanta, RUN / BACK-OFF / STOP signal, drains at deadlines). Its agent sat ~40 min in its own wait loop (`pgrep -f
   "gate GE.1"` matched the loop's own shell); I killed only that loop (pid 533393); the attempt then ended. Its gate
   check (18:29, rc 1): exposed gathers off -> on 0.82 -> 0.74 (4x2k 131k), 2.85 -> 1.28 (786k), 5.51 -> 2.40 (1M),
@@ -1430,3 +1430,7 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   (131k lost 0.78 ms to the engine's host calls; if needed the engine is chosen per chunk from the longest segment's
   history, both paths built at warm-up); README section. Wider coverage moved to GZ.1 (OV-105 / OV-106 closed -> OV-107).
   Applied GS.1 and GZ.1 (pending files) before CL.1: GE.1 -> GS.1 -> GZ.1 -> CL.1. validate: valid.
+- 19:2x The orchestrator was running GE.1's full gate on attempt 1's code (sure to FAIL: ge_compute_worse still from the rt profiler; every unit re-runs after attempt 2's changes): stopped the orchestrator (the runner finishes its current request; output unused), resumed: precheck false + RUNNING -> attempt 2 directly (no gate). GE.1 perf attempt 2 started; report intact.
+- 20:4x OWNER approved relaxing GE.1's 'no lookahead past X': priority order with ready-skip (the engine sends the next ready piece when the head piece is not ready; DS41-439: layer 8 / 14 history waited behind layer 2's undecoded keys, drains 0.3-0.5 ms each at 1M). Note OV-108 for GZ.1 (switch, off / on in one load).
+- 20:4x OWNER idea: gather only the indexer-selected tokens for layer 2. Decided (owner silent, cheap): GZ.1 note OV-109, measure-first: the union of selected rows per chip inside layer 2's not-yet-arrived remainder (CPU, reference top-k), then an index-driven send of just those rows replaces the remainder drain only if it wins; full gather-and-hide stays.
+- 20:5x OWNER: the index-then-gather idea is a separate experiment: IX.1 (pending/IX.1.yaml; CPU union study first, then the send rate at op level, then (A) layer 2 selective / (B) remainder-only behind switches; bit-identical outputs). OV-109 closed. Order when GE.1 stops: GE.1 -> GS.1 -> IX.1 -> GZ.1 -> CL.1 (IX.1 changes what GZ.1 must solve for layer 2).

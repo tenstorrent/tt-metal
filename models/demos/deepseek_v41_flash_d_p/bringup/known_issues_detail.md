@@ -1789,3 +1789,22 @@ How it was localized (P1.1 fix attempt 3). Every probe used the resident model (
   - pre-filling the moe arena.
 - Open: which instruction of the head reads SFPU_CONTROL before its first SFPU init. Main's stock op has the same
   unfused bodies (Classic), so it is likely affected too.
+
+## Owned-style sends are link-bound: row 0 is ~6 % faster than column 11, and both slow a DRAM-bound pass ~65 %
+DS41-438, GE.1: the gather engine's placement, column 11 vs row 0.
+Bench: tests/perf/test_gather_engine_ab.py::test_gather_engine_place (mesh only). One 1M slot's history piece (4
+segments of 8 chips, 8192 rows of 320 B an owner, 81.3 MB a chip received). Engine cores: col11 = (11, 0..8), row0 =
+(0..8, 0); compute on the complementary grid (col11: 11 x 10 from (0, 0); row0: rows 1-9, 12 x 9). The compute runs
+~0.6x the engine's alone span; the engine is STOPped at the compute's end and the drain of what is left is timed: the
+bytes it sent beside = all - drain x alone rate.
+
+| region type (stand-in) | col11 compute alone -> beside | col11 engine GB/s | row0 compute alone -> beside | row0 engine GB/s |
+|---|---|---|---|---|
+| alone (drain) | - | 30.9 | - | 32.9 |
+| projections (2D-mcast matmul [2048, 4096] x [4096, 8192] bf8 HiFi2, 11 x 10) | 1.809 -> 1.918 (+6.0 %) | 30.3 | not measurable | - |
+| attention + indexer (topk_large_indices, [32, 262144] bf16) | 1.342 -> 1.538 (+14.6 %) | 30.6 | 1.299 -> 1.435 (+10.5 %) | 31.5 |
+| index-key decode type (DRAM eltwise, 128 MB in / out) | 1.598 -> 2.688 (+68.2 %) | 16.9 | 1.632 -> 2.688 (+64.7 %) | 15.5 |
+
+NoC: the engine's kernels run on RISCV_0 (NOC 0) for its DRAM reads, NoC writes and fabric connection; the stand-ins'
+readers on their defaults (RISCV_0 / NOC 0 for DRAM reads, writers RISCV_1 / NOC 1). In the model the decodes' region
+is not slowed (1M: 3.71 ms off, 3.72 on), so the DRAM pass is a worse case than the real decodes.

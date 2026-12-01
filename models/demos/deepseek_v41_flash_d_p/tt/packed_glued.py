@@ -1552,6 +1552,8 @@ class GluedCall(OneCall):
             dealloc(brm)
         keys = getattr(self, "keys", None)
         if keys is not None:  # PB.KR (PACKED_KEYS_OWNED=on): every segment's keys on its own chips, scored there
+            if self.hide is not None:  # GE.1: the gather engine's drain of this deadline first (a no-op off it)
+                self.hide.before_keys(block.kv_src)
             kg = keys.finish(block.kv_src)
             assert tuple(kg.shape) == tuple(ix._kbuf[t].shape), (tuple(kg.shape), tuple(ix._kbuf[t].shape))
             kargs = dict(

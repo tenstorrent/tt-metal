@@ -1418,3 +1418,108 @@
   tests/perf/c12_report.md, and test_c12_idle_column.py::test_kept_profiles writes the report (as WA.5 does).
   Gate command that works: `scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/perf/test_c12_idle_column.py && test -s <report>` (CPU only).
+
+## GE.1 (perf, attempt 1, 2026-12-01): device-side gather engine for packed chunks (PACKED_GATHER_ENGINE)
+- Expected saving per chunk (written before any code): after GH.1 (b) a 4x2k 1M chunk still exposes ~4.2 ms in the
+  regions (each region's pieces planned to a 1.6 ms cover against 1.3-1.45 ms of compute: 0.14-0.8 ms past, ~20
+  regions) plus ~1.1 ms of serial sends at the tables; 786k ~3.4 + 0; 131k ~0.4. An engine that stops at the compute's
+  end (one quantum, ~0.05-0.1 ms past) and walks one table without a launch or a cross-chip start a piece turns the
+  overruns into rows for the next region; what is left at a deadline runs then. The source-2 deficit at 1M (~10 ms of
+  sends against ~7.4 ms of compute before layer 2, GH.1 section 1) stays. Expected: device critical path -1.5 to
+  -2.5 ms at 786k / 1M, ~0 to -0.3 at 131k. Host: -(pieces - regions) launches of a 32-program op (~0.1-0.2 ms each)
+  + one signal launch a region (~0.03 ms) + one table write a chunk (~0.05-0.1 ms): ~-1 ms at 1M, ~+0.3 at 131k.
+- Needs the full 21-layer load for the A/B (the table spans every region of layers 0-20 at real 131k-1M slot
+  histories); the engine's correctness and its placement bench first at op level on the resident runner's mesh (no
+  model: synthetic history / key buffers of the real geometry, one deadline, short histories first).
+- Built (design as built; results/GE.1_report.md): a new native C++ op `ttnn.bringup.gather_engine`
+  (ttnn/ttnn/bringup/gather_engine_ttnn: engine = home core + one port core a fabric direction and link on column 11,
+  the owned send's cores; signal = one core of the compute side writes the engine's control word). The host writes the
+  chunk's piece table once (tt/gather_hide.Hide._e_init: per deadline source s in reader order H(s) history, K(s)
+  decoded index keys, T(s) tails out of band; deadline slots 2k / 2k+1; ready bits for the packs and the decodes). One
+  engine launch a gather-hide region (attention phases, decodes, top-k, tails), STOP written after the region's
+  compute (+ its trailing packs); each core keeps its cursor in an L1 word across launches; receivers count pages a
+  slot; the drain at s's first reader (before the owned key finish, else the table) sends what is left and waits for
+  the slots' arrivals. PACKED_GATHER_ENGINE=on (default; off = GH.1's plan), GATHER_ENGINE_SKIP=est (a region launches
+  the engine only while a host simulation of the walk has ready work), GATHER_ENGINE_QUANTUM_US=60,
+  GATHER_ENGINE_BACKOFF=none, GATHER_ENGINE_PLACE=col11 (row0: bench only).
+- Why not ONE launch a chunk (owner's design point 1): the MoE between the regions uses the whole grid (column 11
+  too) and the fabric, and must not change (OV-103); a program on column 11 cannot stay resident across it, and a
+  second fabric client beside the MoE's dispatch / combine is not safe. So: one launch a region, the walk resumes
+  from the device cursors; no per-piece host launch.
+- Kept from the owner's design: static deadline-sorted table built at chunk start from runtime data (a runtime-arg /
+  device buffer; no program a layout); pacing on the device (STOP / BACK-OFF words; a started quantum completes); no
+  lookahead past a deadline (strict table order: at 131k K(2) blocks H(8) until the decodes, DS41-439); every chip
+  the same table, no consensus (pages counted at the receiver); bounded waits; payload <= 6208 B; smallest shape first
+  (op test R 64, then 2176, then 8192 before the model).
+- Placement (DS41-438): row 0 ~6 % faster alone, no better beside the top-k / DRAM pass, and the projections cannot
+  run off (0, 0) (no matmul takes an offset grid); column 11 kept, no re-tune (MoE untouched). ge_region_types_measured
+  = 2 (projections x row 0 not measurable): reported for the owner.
+- Gotchas: a new nanobind source must skip the `ttnn` unity build (DS41-436). The resident runner keeps state after an
+  aborted packed chunk (index-key buffer KeyError on the next run): use `submit --fresh`. A stamp program on the
+  gather sub-device after the engine waits for the compute too (in-order dispatch, DS41-331): the bench takes the
+  engine's rate beside from a STOP + timed drain. Quanta below ~60 us collapse the rate (DS41-437).
+- Rule 20 (per-chunk values this change touches): the piece table (buffer addresses, row ranges, destination maps,
+  ready bits, slots, quanta) is built on the host at the chunk's start and written into one load-time DRAM buffer
+  (one host-to-device write a chunk; owner 2026-12-01's design); every launch's values (mode, generation, ready mask,
+  upto, slot mask, tag, piece count, out-of-band piece) and the signal word are runtime args of one program a plan
+  (no program key holds a per-chunk value; ge_program_builds 0 during the timed rounds). Cursors and counters are
+  device L1 words (global semaphores, load time).
+- Core map: engine 9 cores of column 11 ((11, 0) home, (11, 1..8) ports), no matmul; signal 1 core ((0, 0)), no
+  matmul; the regions' compute on the 11 x 10 matmul grid (110 matmul cores at most at once, agent rule 18).
+- Measured (gate A/B, one load, 10 walls / 4 stamped / 6 profiled runs a side; results/GE.1_report.md): exposed
+  gathers off -> on 0.82 -> 0.74 (4x2k 131k), 2.85 -> 1.28 (4x2k 786k), 5.51 -> 2.40 (4x2k 1M), 3.48 -> 1.28 (4x1792s
+  786k) ms; walls -0.78 / +0.86 / +1.61 / +0.17 ms gain; 0 of 21 layer outputs differ; 0 program builds. Versus the
+  expectation (-1.5 to -2.5 ms device critical path at 786k / 1M): exposure -1.6 to -3.1 (better), walls -0.9 to
+  -1.6 (in range); host as expected (~4.5 ms of engine calls at 1M, about what GH.1's ~25 owned-send launches cost).
+- Gate (`gate GE.1 --check`, before the last diagnostic-only edit of the A/B test): every unit's thresholds ok except
+  FAIL ge_compute_worse = 3 (need == 0): rt-profiled compute on - off +3.1 / +3.6 / +3.3 ms at 786k / 1M / 4x1792s;
+  the device clock stamps of the same regions say ~+0.3 ms (attention phases 2-7 +3 %), a second load's 1M cell
+  +0.62 ms (not "worse"); the on side's profiled runs spike (K-83 / DS41-331 booking of two sub-devices). And
+  FAIL ge_region_types_measured = 2 (need >= 3): projections x row 0 cannot be measured (no matmul with an offset
+  grid). Both for the owner (report sections 3, 4). Defaults kept on (brief: never revert on a failed test).
+- Re-run: gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate GE.1 --spec $BRINGUP_SPEC --check`; the A/B
+  alone: report "Re-run" (knobs GE_CELLS / GE_SIDES / GE_N / GE_STAMPED / GE_PROF / GE_SKIP_PLACE / GE_SKIP_MODEL);
+  op level tests/packed/test_gather_engine_op.py (GE_ROWS / GE_PLACES / GE_TIME_ROWS).
+
+## GE.1 (perf, attempt 2, 2026-12-01): the overseer's notes on attempt 1 (its engine and measurements kept)
+- Expected (written before measuring): the engine's per-chunk host calls (~0.25 ms a region launched, ~2-4.5 ms a
+  chunk) cost more than it hides where GH.1 exposes little: 131k measured -0.78 ms wall (attempt 1). A per-chunk choice
+  by the chunk's longest segment history (GATHER_ENGINE_MIN_HIST, runtime data) keeps GH.1's plan below the break-even
+  (expected between 262k and 524k: GH.1's exposed ~0.8 ms at 131k, ~2.9 at 786k): walls at and below it ~0 change
+  (the same path), 786k / 1M as attempt 1 (+0.9 / +1.6 ms wall, -1.6 / -3.1 ms exposed). Device: the stamped compute
+  of the regions +0.3-0.5 ms at 786k-1M (the engine sends beside more of the compute than GH.1's sized pieces).
+- Needs the full 21-layer load (the A/B spans every region of layers 0-20 at real slot histories); one load on the
+  resident runner for the decision run (131k / 262k / 524k, engine at every history vs off) and the gate's A/B.
+- Decision run (one load, engine at EVERY history vs off, GATHER_ENGINE_MIN_HIST=0; 10 walls, 8 stamped a side): wall
+  gain 131k -1.49, 262k -0.83, 524k +0.30 (noise) ms; exposed gain +0.11 / +0.66 / +1.05. With attempt 1's 786k
+  +0.86 / 1M +1.61: GATHER_ENGINE_MIN_HIST = 655360 (the engine only for a chunk whose largest segment start is
+  >= 640k; runtime data, the chunk header's). Both paths' programs at warm-up: runners/adapter.compile runs the glued
+  kinds the engine takes once more under gather_engine.force(False) (GH.1's long plan at those histories).
+- DS41-440 (found here): the first gate A/B lost wall at 786k / 1M (-0.43 / -1.44 ms) with exposure -1.6 / -3.0: in
+  ~1/3 of the engine's runs region attn 6 took 6.5-9.7 ms on every chip (1.5 usual) and the later drains were empty.
+  ENGRAM_ASYNC's worker uploads layer 14's rows at a random time; a host write's default stall group is every
+  sub-device, so the queue waited until the engine had walked all its ready work. Fix: set_sub_device_stall_group(
+  [SubDeviceId(0)]) after the engine region's sub-device load (GATHER_ENGINE_STALL=compute; the next load resets
+  it). Safe: the engine never touches the engram rows (or any buffer a host write targets inside a region). After the
+  fix (one load): 1M wall +0.41, 4x1792s 786k +1.18 ms; stamped compute on - off -1.0 / -0.8 ms, no spike.
+- Overseer (2): ge_compute_worse from the stamps: the regions' compute spans (start to the end of the region's OWN
+  steps: a new diagnostic stamp ``end_own`` before the history packs a region carries; the two plans put the packs in
+  different regions, GH.1's sometimes in unstamped ones), summed over the regions both sides stamped, worst chip a
+  run, median / p90 over 8 stamped runs. rt-profiled device ms kept as a diagnostic (GE_PROF 4).
+- Overseer (3): cells 4x2k 262144 / 524288 added; ge_wall_worse recorded. Overseer (4): README '## How to call'.
+- Rule 20 (attempt 2): the engine-or-GH.1 choice is a host decision from the chunk header's segment starts (no device
+  value, no program key); the stall group is a host-side dispatch setting (no program).
+- Re-run: the gate (`gate GE.1 --check`); the decision run: the A/B test with GE_CELLS=lanes4x2k_p131072,
+  lanes4x2k_p262144,lanes4x2k_p524288 GE_SIDES=off:PACKED_GATHER_ENGINE=off,on:PACKED_GATHER_ENGINE=on+
+  GATHER_ENGINE_MIN_HIST=0 GE_PROF=0 GE_SKIP_PLACE=1.
+- Gate (`gate GE.1 --check`, 3rd run, after the DS41-440 fix and the ABBA / 20-round walls): PASS. A/B (one load):
+  wall gain 786k +0.78, 1M +2.12, 4x1792s 786k +0.66 ms; exposed gain +1.55 / +3.22 / +2.27 ms; stamped compute on - off
+  -0.88 / -0.56 / -0.60 ms; 131k / 262k / 524k run GH.1 on both sides (+0.44 / -0.58 / -0.27 ms, noise).
+  ge_compute_worse 0, ge_wall_worse 0, ge_output_mismatch 0, ladder 4x2k 1M 65,016 / 4x1792s 1M 63,504 tok/s,
+  no_rebuild all PASS. The 2nd gate run (10 rounds, off always first) flagged the same-path 262k cell at -1.44 ms:
+  noise, hence the ABBA order.
+- Core map unchanged from attempt 1 (engine 9 cores of column 11, no matmul; signal (0, 0); compute 11 x 10, <= 110
+  matmul cores at once).
+- Final check `orchestrator measure --task GE.1` (a second load, switch on): wall gain 786k +1.02, 1M +0.78, 4x1792s
+  786k +0.31 ms; exposed gain +1.68 / +3.32 / +2.28; ge_compute_worse 0, ge_wall_worse 0, ge_output_mismatch 0; walls
+  and no_rebuild rc 0.
