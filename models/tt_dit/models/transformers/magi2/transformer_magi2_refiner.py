@@ -189,7 +189,7 @@ class RefinerSequence:
         modality = torch.tensor([0] * self.n_video + [2] * n_text)
         row_modality = torch.full((self.rows.padded_len,), -1)
         row_modality[self.real] = modality[self.row_token]
-        self.masks = modality_masks(row_modality, layout)
+        self.masks = modality_masks(row_modality, layout, extras=False)  # the preview's fused paths not validated here
         self.routing = self.rows.upload(layout.mesh_device, HEADS_PER_CALL, layout.sp_axis)
         from ..minimax_h3.attention_minimax_h3 import vsa_k_chunk_size
 

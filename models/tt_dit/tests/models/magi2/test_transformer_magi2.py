@@ -660,7 +660,7 @@ class RefinerTokens:
         self.real = tor >= 0
         row_modality = torch.full((self.rows.padded_len,), -1)
         row_modality[self.real] = self.modality[tor[self.real]]
-        self.masks = modality_masks(row_modality, layout)
+        self.masks = modality_masks(row_modality, layout, extras=False)  # as RefinerSequence
         self.rope_ref = R.ElementWiseFourierEmbed(tr.HEAD_DIM, in_pixels=False, learnable=False)(self.coords)
         self.rope = PartialRope(self.to_rows(fourier_rope_table(self.coords, tr.HEAD_DIM)), tr.HEAD_DIM, layout)
         self.routing = self.rows.upload(layout.mesh_device, 4, layout.sp_axis)  # RefinerAttention heads_per_call

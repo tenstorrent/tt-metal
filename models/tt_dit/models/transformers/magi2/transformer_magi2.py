@@ -32,19 +32,23 @@ from ....utils import tensor
 from .layers_magi2 import (
     MagiLinear,
     MeshLayout,
+    ModalityMasks,
     MultiModalityRMSNorm,
     PartialRope,
     deinterleave_perm,
     fourier_rope_table,
     head_gate_expand,
+    head_perm_matrix,
     hifi4,
     merge_heads,
     modality_masks,
     padded_len,
+    rope_head_perm,
     sdpa_setup,
     select_rows,
     split_heads,
     swiglu7,
+    swiglu7_halves,
     swiglu7_scaled,
     to_bf16,
     to_f32,
@@ -56,6 +60,12 @@ HIDDEN, HEAD_DIM, HEADS = 3072, 128, 24
 MHC_STREAMS = 4
 FUSED_MHC_MIX = os.environ.get("MAGI2_MHC_FUSED", "1") != "0"
 FOLD_MHC_NORM = os.environ.get("MAGI2_MHC_FOLD", "1") != "0"
+# Fused sublayer ops: pre-norms as one fused RMSNorm, q / k norm + RoPE + head split as one op per tensor (head dims
+# reordered, see rope_head_perm), v head split and head merge by the nlp head ops, sigmoid gate and swiglu7 fused.
+FAST_SUBLAYERS = os.environ.get("MAGI2_FAST_SUBLAYERS", "1") != "0"
+FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless
+QK_BATCHED = os.environ.get("MAGI2_QK_BATCHED", "1") != "0"  # one-modality q / k norm on the head-split [1, H, R, D]
+ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
 _TOPK_TOO_LARGE: set[tuple[int, int]] = set()  # (k, width) pairs ttnn.topk rejected ("not enough cores or cache")
@@ -108,15 +118,53 @@ class PreviewAttention(Module):
             dev, q_chunk=q_chunk, k_chunk=k_chunk, reserve="row"
         )
         self.compute = hifi4(dev)
+        self.head_perm = rope_head_perm(HEAD_DIM, ROPE_DIMS)
+        self._qkv_perm: tuple | None = None  # (weight data, q / k columns in head_perm order)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         sinks = state.pop("sinks", None)
         if sinks is not None:
             self.sink = sink_tensor(sinks.float().view(-1), self.scale, self.layout.mesh_device, self.layout.tp_axis)
 
+    def _qkv_weight(self, kcat: bool) -> ttnn.Tensor:
+        """linear_qkv's weight with each q and k head's columns in `head_perm` order (v unchanged), made on device
+        once (exact: a bf16 matmul with a 0/1 permutation); the cached parameter keeps the checkpoint order. `kcat`:
+        in MagiLinear's K-concatenated layout."""
+        w = self.linear_qkv.weight.data
+        if self._qkv_perm is not None and self._qkv_perm[0] is w and self._qkv_perm[2] == kcat:
+            return self._qkv_perm[1]
+        if self._qkv_perm is not None:
+            ttnn.deallocate(self._qkv_perm[1])
+            self._qkv_perm = None
+        n, local = self.local_heads * HEAD_DIM, self.linear_qkv.local_out
+        p = self.layout.replicated(head_perm_matrix(self.local_heads, HEAD_DIM, self.head_perm), dtype=ttnn.bfloat16)
+        parts = []
+        for mod in range(self.num_modality):
+            for i in range(3):
+                a = mod * local + i * n
+                s = ttnn.slice(w, [0, a], [w.shape[0], a + n])
+                if i < 2:
+                    s2 = ttnn.matmul(s, p, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
+                    ttnn.deallocate(s)
+                    s = s2
+                parts.append(s)
+        out = ttnn.concat(parts, dim=-1)
+        for s in parts:
+            ttnn.deallocate(s)
+        ttnn.deallocate(p)
+        if kcat:
+            stacked = MagiLinear.kcat_blocks(out, self.num_modality)
+            ttnn.deallocate(out)
+            out = stacked
+        self._qkv_perm = (w, out, kcat)
+        return out
+
     def forward(self, x: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int) -> ttnn.Tensor:
         """x [1, 1, R, 3072] bf16 (this device's rows) -> [1, 1, R, 3072] bf16 (summed over the TP axis)."""
         assert self.sink is not None, "load_torch_state_dict first"
+        if FAST_SUBLAYERS:
+            fused_qk = FUSED_QK and getattr(rope, "cos_i", None) is not None and self.q_norm.can_fuse(masks)
+            return self._forward_fused(x, rope, masks, logical_n, fused_qk)
         m = masks if self.num_modality > 1 else None
         hl = self.local_heads
         x = to_bf16(self.pre_norm(x, m))
@@ -128,6 +176,14 @@ class PreviewAttention(Module):
                    for i in range(3))  # fmt: skip
         q = to_bf16(rope(self.q_norm(q, m)))
         k = to_bf16(rope(self.k_norm(k, m)))
+        out = self._attend(q, k, v, logical_n)
+        gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        out = to_bf16(ttnn.multiply(to_f32(merge_heads(out)), ttnn.sigmoid(gate)))
+        return to_bf16(self.layout.all_reduce(self.linear_proj(out, m)))
+
+    def _attend(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, logical_n) -> ttnn.Tensor:
+        """Ring attention of q / k / v [1, H, R, D] bf16 -> [1, H, R, D] bf16."""
+        hl, r = q.shape[1], q.shape[2]
         # logical_n: one sequence's token count, or (first row, end row, token count) per sequence when several
         # sequences (CFG cond and uncond) share the rows; they never attend to each other.
         segments = logical_n if isinstance(logical_n, (list, tuple)) else [(0, r, logical_n)]
@@ -139,9 +195,40 @@ class PreviewAttention(Module):
                 sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=self.program_config,
                 compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=self.ccl_offset,
             ))  # fmt: skip
-        out = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
+        return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
+
+    def _forward_fused(self, x: ttnn.Tensor, rope: PartialRope, masks, logical_n, fused_qk: bool) -> ttnn.Tensor:
+        """`forward` in fewer ops: the norms as `MultiModalityRMSNorm.fused` (exact composite by default), q / k / v
+        head split by one nlp_create_qkv_heads, RoPE rounded to bf16 in its last op, head merge by nlp_concat_heads,
+        sigmoid gate as an input activation of the gate multiply. Same dtypes as `forward`.
+        fused_qk (MAGI2_FUSED_QK=1, not lossless): q / k norm + RoPE (+ head split) one op each on head dims in
+        `head_perm` order (q . k unchanged; v and the output keep the checkpoint order)."""
+        m = masks if self.num_modality > 1 else None
+        hl = self.local_heads
+        x = self.pre_norm.fused(x, m, dtype=ttnn.bfloat16)
+        g = self.linear_g(x, m)
+        qkv = self.linear_qkv(x, m, weight=self._qkv_weight(self.linear_qkv.uses_kcat(m)) if fused_qk else None)
+        perm = self.head_perm
+        q_h, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=hl, num_kv_heads=hl,
+                                                             transpose_k_heads=False)  # fmt: skip
+        if not fused_qk:
+            q = rope.apply(self.q_norm.exact(q_h, m), dtype=ttnn.bfloat16)
+            k = rope.apply(self.k_norm.exact(k_h, m), dtype=ttnn.bfloat16)
+        elif self.num_modality == 1 and QK_BATCHED:
+            # [1, H, R, D]: one norm per row of each head, broadcast weight and RoPE tables
+            q = self.q_norm.fused(q_h, None, dtype=ttnn.bfloat16, rope=rope, perm=perm)
+            k = self.k_norm.fused(k_h, None, dtype=ttnn.bfloat16, rope=rope, perm=perm)
+        else:
+            r, w = qkv.shape[2], hl * HEAD_DIM
+            kw = dict(dtype=ttnn.bfloat16, rope=rope, perm=perm, heads=hl, per_head=True)
+            q = self.q_norm.fused(ttnn.slice(qkv, [0, 0, 0, 0], [1, 1, r, w]), m, **kw)
+            k = self.k_norm.fused(ttnn.slice(qkv, [0, 0, 0, w], [1, 1, r, 2 * w]), m, **kw)
+        ttnn.deallocate(q_h)
+        ttnn.deallocate(k_h)
+        out = ttnn.experimental.nlp_concat_heads(self._attend(q, k, v, logical_n))
         gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
-        out = to_bf16(ttnn.multiply(to_f32(merge_heads(out)), ttnn.sigmoid(gate)))
+        sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
+        out = ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)
         return to_bf16(self.layout.all_reduce(self.linear_proj(out, m)))
 
 
@@ -159,6 +246,9 @@ class PreviewMLP(Module):
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         m = masks if self.num_modality > 1 else None
+        if FAST_SUBLAYERS:
+            h = swiglu7_halves(self.up_gate_proj(self.pre_norm.fused(x, m, dtype=ttnn.bfloat16), m))
+            return to_bf16(self.layout.all_reduce(self.down_proj(h, m)))
         x = to_bf16(self.pre_norm(x, m))
         h = self.up_gate_proj(x, m)
         half = h.shape[-1] // 2
@@ -840,6 +930,8 @@ class MultiHeadMoELayer(Module):
 
     @staticmethod
     def _swiglu(h: ttnn.Tensor) -> ttnn.Tensor:
+        if FAST_SUBLAYERS:
+            return swiglu7_halves(h)
         half = h.shape[-1] // 2
         g = ttnn.slice(h, [0, 0, 0, 0], [1, 1, h.shape[2], half])
         u = ttnn.slice(h, [0, 0, 0, half], [1, 1, h.shape[2], 2 * half])
@@ -849,7 +941,7 @@ class MultiHeadMoELayer(Module):
         sec = self.moe_mlp.sections
         if sec:
             sec.start()
-        norm = to_bf16(self.pre_norm(x, masks))
+        norm = self.pre_norm.fused(x, masks, dtype=ttnn.bfloat16) if FAST_SUBLAYERS else to_bf16(self.pre_norm(x, masks))
         split = self.split_linear(norm)
         if sec:
             sec.mark("norm_split_linear")
@@ -1158,11 +1250,13 @@ class PreviewSequencePair:
         r0, r1 = self.local
         self.segments = [(0, r0, first.n), (r0, r0 + r1, second.n)]
         cat = lambda a, b: ttnn.concat([a, b], dim=2)  # noqa: E731  (per device: its rows of each)
-        self.masks = [cat(a, b) for a, b in zip(first.masks, second.masks)]
+        self.masks = ModalityMasks(cat(a, b) for a, b in zip(first.masks, second.masks))
+        if getattr(first.masks, "onehot", None) is not None and getattr(second.masks, "onehot", None) is not None:
+            self.masks.onehot = cat(first.masks.onehot, second.masks.onehot)
+        if getattr(first.masks, "bf16", None) is not None and getattr(second.masks, "bf16", None) is not None:
+            self.masks.bf16 = [cat(a, b) for a, b in zip(first.masks.bf16, second.masks.bf16)]
         self.noisy_mask = cat(first.noisy_mask, second.noisy_mask)
-        self.rope = PartialRope.__new__(PartialRope)
-        self.rope.cos, self.rope.sin = cat(first.rope.cos, second.rope.cos), cat(first.rope.sin, second.rope.sin)
-        self.rope.rot, self.rope.compute = first.rope.rot, first.rope.compute
+        self.rope = PartialRope.concat_rows(first.rope, second.rope)
         self.n = first.n + second.n
 
     def rows(self, xs: list[torch.Tensor]) -> ttnn.Tensor:
