@@ -15,7 +15,10 @@ import re
 import sys
 from pathlib import Path
 
-LABELS = ("a", "b", "v32", "lofi")
+LABELS = ("a", "b", "c", "v32", "lofi")
+# job a padded its start + last-frame clips to rung 120320 (serving: 77824); label b repeats them on 77824 and owns
+# the plain names, job a's rows keep this suffix
+WRONG_RUNG = "@120320"
 CONTROL = {
     "s8-sol3": "s8-dense",
     "s8-sol2": "s8-dense",
@@ -27,10 +30,12 @@ CONTROL = {
     "fl4-lofi-10s": "fl4-ctl-10s",
     "fl4-lofi-4s": "fl4-ctl-4s",
     "fl8-sol3-lofi": "fl8-sol3",
+    "fl8-sol3" + WRONG_RUNG: "fl8-dense" + WRONG_RUNG,
 }
 ORDER = [
     "s8-dense", "s8-sol3", "s8-sol2", "fl8-dense", "fl8-sol3", "fl8-sol2", "fl4-ctl-10s", "fl4-ctl-4s",
     "fl4-v32-10s", "fl4-v32-4s", "fl8-sol3-v32", "fl4-lofi-10s", "fl4-lofi-4s", "fl8-sol3-lofi",
+    "fl8-dense" + WRONG_RUNG, "fl8-sol3" + WRONG_RUNG,
 ]  # fmt: skip
 KIND = {"s": "start frame", "fl": "start + last frame"}
 QUEUE = ("host_prep", "upload", "device", "dispatch", "compute")
@@ -44,8 +49,9 @@ def mean(xs):
     return sum(xs) / len(xs) if xs else None
 
 
-def stem(name):
-    return re.sub(r"-c[0-9a-z]+-s\d+$", "", re.sub(r"^warm_j[^_]*_", "", name))
+def stem(name, label=None):
+    s = re.sub(r"-c[0-9a-z]+-s\d+$", "", re.sub(r"^warm_j[^_]*_", "", name))
+    return s + WRONG_RUNG if label == "a" and s.startswith("fl") else s
 
 
 def load(prefix):
@@ -108,7 +114,7 @@ def arms(rows):
     out = {}
     for r in rows:
         a = out.setdefault(
-            stem(r["name"]),
+            stem(r["name"], r.get("label")),
             {"clips": [], "warm": [], "failed": [], "rung": set(), "flags": set(), "bad_flags": 0, "lat": {}},
         )
         a.setdefault("label", r.get("label"))
@@ -191,6 +197,8 @@ def line(name, a, table):
             text += f" Over the 3.7 s target for a 10 s clip by {m['clip'] - TARGET_S:.2f} s."
     if a["rung"]:
         text += f" Packed: {'; '.join(sorted(a['rung']))}."
+    if name.endswith(WRONG_RUNG):
+        text += " NOT serving's time: this job's ladder padded the clip to rung 120320; serving pads it to 77824."
     if a["warm"]:
         text += f" Warm-up clip (not counted): {', '.join(f2(w) for w in a['warm'])} s."
     if a["bad_flags"]:

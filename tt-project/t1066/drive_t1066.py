@@ -40,11 +40,20 @@ from models.tt_dit.utils.video import Audio, export_video_audio_yuv
 
 ROOT = Path(os.environ["T1066_ROOT"])
 DEADLINE = float(os.environ["T1066_DEADLINE"])
-LABEL = os.environ["T1066_LABEL"]  # a | b | v32 | lofi
+LABEL = os.environ["T1066_LABEL"]  # a | b | c | v32 | lofi
 CASES = json.loads(Path(os.environ["T1066_CASES"]).read_text())
 FRAMES = Path(os.environ["T1066_FRAMES"])
 JOB = os.environ.get("T1066_JOB", "")
-LADDER = (21760, 33536, 48896, 76800, 120320)
+# Rungs as sulphur's worker serves them (worker.py h3_dense_ladder: the tree's 4x8 ladder plus a rung every 2048
+# rows): below 70000 the same set, so a 4 s clip pads as in serving; a 10 s start + last-frame clip (77531-77719
+# rows) pads to 77824 as in serving. A 10 s start-frame clip (75507-75695 rows) stays on 76800, the rung of job a
+# (serving: 75776, 1.3% fewer rows). Job a ran on (21760, 33536, 48896, 76800, 120320): its start + last-frame
+# clips padded to 120320, which serving never does; label b repeats those two arms on 77824.
+TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896,
+            52736, 56832, 61184, 66048)  # fmt: skip
+LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
+if os.environ["T1066_LABEL"] == "a":
+    LADDER = (21760, 33536, 48896, 76800, 120320)
 SERVED = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.13", "H3_SOL_DENSE_STEPS": "3"}  # sulphur's worker (h3.py SOL_ENV)
 VAE_ENV = ("H3_VAE_TILE_OVERLAP", "H3_VAE_DECODER_MM_FIDELITY", "H3_VAE_ASSEMBLE_BESIDE_DECODE")
 FORWARD_S = 1.95  # a dense forward before this label's jobs have measured one
@@ -84,8 +93,13 @@ if LABEL == "a":
     ]
 elif LABEL == "b":
     BLOCKS = [
+        ({}, {"fl8-dense": arm("fl", 8, 243, "dense", sol(8, 8))}),
+        ({}, {"fl8-sol3": arm("fl", 8, 243, "sol", sol(3, 8))}),
         ({}, {"fl4-ctl-10s": arm("fl", 4, 243, "sol", sol(3, 4))}),
         ({}, {"fl4-ctl-4s": arm("fl", 4, 107, "sol", sol(3, 4))}),
+    ]
+elif LABEL == "c":
+    BLOCKS = [
         (SOL2, {"s8-sol2": arm("s", 8, 243, "sol", sol(2, 8))}),
         (SOL2, {"fl8-sol2": arm("fl", 8, 243, "sol", sol(2, 8))}),
     ]
@@ -96,7 +110,7 @@ elif LABEL in ("v32", "lofi"):
         ({}, {f"fl8-sol3-{LABEL}": arm("fl", 8, 243, "sol", sol(3, 8))}),
     ]
 else:
-    raise SystemExit(f"label {LABEL}: a | b | v32 | lofi")
+    raise SystemExit(f"label {LABEL}: a | b | c | v32 | lofi")
 
 
 def clips_of(arms):

@@ -28,8 +28,8 @@ W=$(ls -d $R/tree-${SHA:0:12}* 2>/dev/null | head -1); [ -n "$W" ] || die "no tr
 SHA=${W##*/tree-}
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 case $LABEL in
-  a|b|v32|lofi) FILE=v1tm025 ;;
-  *) die "label $LABEL: a | b | v32 | lofi" ;;
+  a|b|c|v32|lofi) FILE=v1tm025 ;;
+  *) die "label $LABEL: a | b | c | v32 | lofi" ;;
 esac
 # a label switched off after a result made it moot: `touch skip-<label>` beside this script (the chain then ends there)
 [ ! -e "$D/skip-$LABEL" ] || die "label $LABEL is switched off ($D/skip-$LABEL): $(head -1 "$D/skip-$LABEL")"

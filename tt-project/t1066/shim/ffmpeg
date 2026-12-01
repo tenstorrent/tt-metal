@@ -1,0 +1,3 @@
+#!/bin/sh
+# t1066: one thread a ffmpeg (fasth3-cpu: at most 4 threads a task)
+exec /usr/bin/ffmpeg -threads 1 "$@"
