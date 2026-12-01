@@ -1,0 +1,43 @@
+{
+ "used": [
+  {
+   "id": "DS41-331",
+   "how": "the rt profiler cannot time gather-sub-device programs beside compute: the test reads the gather_hide stamps for the exposed gather time and the report reads the history_gather spikes as booking (0 or the whole span)",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that the rt history_gather section under PACKED_GATHER_HIDE is booking noise (0.001 ms per-layer median, occasional whole span), so a single profiled run per rung cannot compare it between steps (now DS41-432)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement and test only; no kernel, fork, weight or padding touched"
+  }
+ ],
+ "cited_only": [
+  "DS41-432"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HG.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T14:58:18",
+  "head": "01652e83c3c",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HG.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HG.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HG.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_section_jitter.py"
+  ]
+ }
+}

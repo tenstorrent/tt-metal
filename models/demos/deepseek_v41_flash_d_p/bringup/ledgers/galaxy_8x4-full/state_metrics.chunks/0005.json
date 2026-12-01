@@ -1,4 +1,10 @@
 {
+ "HG.1": {
+  "jitter_runs_lanes4x1792s_p786432_tagentic_cc": 40,
+  "jitter_runs_lanes4x2k_p1024000_tagentic_cc": 40,
+  "jitter_runs_lanes4x2k_p131072_tagentic_cc": 40,
+  "jitter_runs_single8192_p524288_tagentic_cc": 40
+ },
  "P1.4": {
   "cross_branch_compared_8192": 91,
   "cross_branch_mismatch_8192": 0,

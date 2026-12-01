@@ -1328,3 +1328,31 @@
 - pre-commit: clean on the changed files except check-models-do-not-import-tests (repo-wide hook; fails on
   tests/test_expert_x_pieces.py and moe_block_main/tests/test_moe_block_models.py, not touched; as at P1.8).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.Z --spec $BRINGUP_SPEC --check`.
+
+## HG.1 (perf, attempt 1, 2026-12-01): section-time jitter (history_gather / indexer_keys spikes), measurement only
+- Expected saving per chunk: 0 ms device, 0 ms host (tests-only step, no model change, no switch).
+- Needs the full 21-layer model because the spikes are per (layer, chip) inside real ladder chunks at 131k-1M
+  histories; the smoke uses the same load (resident runner) with JITTER_N=2 on two cells first.
+- Test tests/perf/test_section_jitter.py (BATCH_SHARED, BATCH_LAYERS executed, BATCH_MAX_SEQ 1032192): cells
+  lanes4x2k p131072 / p1024000 (ChunkDescriptor.packed), lanes4x1792s p786432 (GluedChunk), single8192 p524288
+  (begin_chunk / layer, as test_skip_positions._point). Each of the N = 40 iterations: the real previous chunk, the
+  timed chunk (wall), the previous chunk again, then a profiled chunk with history_gather.TRACE on (as the ladder's
+  profiled run). One profiled run is discarded per cell because it builds the stamp programs. Layers are told apart by
+  device-op ids recorded in run_chunk's on_layer, so the sections are booked per (section, layer, chip) from the raw
+  rt records. Packed cells also read the gather_hide.LOG stamps (exposed gather ms per chip and region layer; the
+  _region_exposed rule).
+- Smoke first (JITTER_N=2-3 on 1-2 cells, the same resident load). It found a shadowed variable in analyse. Two gate
+  runs (A without the stamp read, B final). 313 s device for the 4 cells.
+- Result (DS41-432; results/HG.1_report.md): the rt history_gather spikes are frequent (18-30 % of profiled runs at
+  786k-1M, max 3.8 ms) but they are booking (DS41-331): correlation with the wall is -0.3..+0.3, with the stamp
+  exposure ~0, and the per-layer median is 0.001. One profiled run per rung (the ladder) draws a spike about 1 rung in
+  4. indexer_keys: no spike in 320 runs. The real cost is the exposed gathers (stamps): 7.8 / 5.8 / 1.0 ms per chunk
+  at 4x2k 1M / 4x1792s 786k / 4x2k 131k, mostly in the layer 1 / 5 / 2 / 9 / 3 regions (the layers that carry
+  indexer_keys). Next step candidates are in the report, section 4.
+- The profiled walls show 3-6 outliers of 360-400 ms per cell (host stalls with the profiler and stamps on). The
+  unprofiled walls do not: max 106.5 / 137.3 / 130.5 / 102.9 ms.
+- Rule 20: no per-chunk value touched (tests only). No `orchestrator measure`: ab_mode none, no switch.
+- pre-commit: clean on the changed files except check-models-do-not-import-tests (repo-wide; untouched files, as at
+  P1.Z).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate HG.1 --spec $BRINGUP_SPEC --check`; knobs
+  JITTER_N / JITTER_MIN_N / JITTER_CELLS / JITTER_BUDGET_S / JITTER_RAW (default /tmp/hg1_section_jitter.json).

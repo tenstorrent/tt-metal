@@ -1282,3 +1282,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   native C++ (prepared programs gone); Galaxy core rule = at most 110 cores run matmul at the same time, nothing else
   capped. Cross-branch tool: tests/test_cross_branch.py (records under /scratch/$USER/bringup/deepseek_v41_flash_d_p/
   cross_branch/; latest mb_p9_*, final_bt_*).
+- 14:2x OWNER: let HG.1 finish, reset after.
