@@ -193,3 +193,23 @@ def test_slice_write(ttnn_mesh_device, reset_seeds, out_shape):
     _run_slice_write(
         ttnn_mesh_device, out_shape, 2, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, lambda rows: ttnn.L1_MEMORY_CONFIG
     )
+
+
+@U.with_default_mesh()
+@pytest.mark.parametrize("in_shape", [pytest.param((1, 1, 256, 16), id="proxy-dram-rm-c16-step2")])
+def test_slice_write_strided_last_dim(ttnn_mesh_device, reset_seeds, in_shape):
+    """Interleaved ROW_MAJOR DRAM source written into every other element of the last dim.
+
+    Not an OFT shape: covers the strided-last-dim writer, whose output-row scratchpad must hold a
+    core's per-batch row count (on Quasar's 64-B DRAM alignment that is larger than the
+    program-wide one for this shape).
+    """
+    mesh = ttnn_mesh_device
+    n, h, w, c = in_shape
+    x = U.torch_rand(in_shape)
+    expected = torch.zeros((n, h, w, 2 * c), dtype=torch.bfloat16)
+    tt_out = U.to_tt(expected, mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    expected[..., 0::2] = x
+    tt_x = U.to_tt(x, mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    U.op("slice_write", experimental=True)(tt_x, tt_out, [0, 0, 0, 0], [n, h, w, 2 * c], [1, 1, 1, 2])
+    U.assert_lossless(expected, tt_out, mesh_device=mesh)
