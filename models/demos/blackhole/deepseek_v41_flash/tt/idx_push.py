@@ -12,6 +12,7 @@ import os
 import torch
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt.fabric_compat import routing_plane_connection
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "idx_push_kernels")
 RING, NC = 8, 8
@@ -126,8 +127,8 @@ class Push:
                 for (name, lk), ki in kidx.items():
                     dst = fwd_n if name == "fwd" else bwd_n
                     cx, cy = self.comm[(0 if name == "fwd" else 1, lk)]
-                    fargs = ttnn.setup_routing_plane_connection(
-                        src, [dst], [lk % self.links], prog, ki, ttnn.CoreCoord(cx, cy)
+                    fargs = routing_plane_connection(
+                        self.md, src, [dst], [lk % self.links], prog, ki, ttnn.CoreCoord(cx, cy)
                     )
                     prog.kernels[ki].runtime_args[cx][cy].extend(fargs)
                 prog.custom_program_hash = (0x7C9 << 40) | (

@@ -17,6 +17,7 @@ import os
 import torch
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt.fabric_compat import routing_plane_connection
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fuse_tail_kernels")
 MHC_KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mhc_kernels")
@@ -388,7 +389,7 @@ class FuseTailAR:
                 for (name, lk), ki in comm_kidx.items():
                     dst = fwd_n if name == "fwd" else bwd_n
                     x, y = self.comm[(name, lk)]
-                    fargs = ttnn.setup_routing_plane_connection(src, [dst], [lk], prog, ki, ttnn.CoreCoord(x, y))
+                    fargs = routing_plane_connection(self.md, src, [dst], [lk], prog, ki, ttnn.CoreCoord(x, y))
                     prog.kernels[ki].runtime_args[x][y].extend(fargs)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         return mpd
