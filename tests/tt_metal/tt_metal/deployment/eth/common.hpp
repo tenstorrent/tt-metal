@@ -1111,7 +1111,8 @@ static std::map<std::string, struct chip_core> get_coreuid_to_core(
     return ret;
 }
 
-static std::vector<struct link> get_links_to_test(std::span<std::shared_ptr<distributed::MeshDevice>> devices_) {
+static std::vector<struct link> get_links_to_test(
+    std::span<std::shared_ptr<distributed::MeshDevice>> devices_, bool both_directions = false) {
     /* =================== */
     std::vector<struct link> ret;
 
@@ -1130,14 +1131,18 @@ static std::vector<struct link> get_links_to_test(std::span<std::shared_ptr<dist
         }
 
         ret.emplace_back(coreuid_to_core.at(pair[0]), coreuid_to_core.at(pair[1]));
+        if (both_directions) {
+            ret.emplace_back(coreuid_to_core.at(pair[1]), coreuid_to_core.at(pair[0]));
+        }
     }
 
     return ret;
 }
 
 [[maybe_unused]]
-static std::vector<struct link> get_links(std::span<std::shared_ptr<distributed::MeshDevice>> devices) {
-    std::vector<struct link> links = get_links_to_test(devices);
+static std::vector<struct link> get_links(
+    std::span<std::shared_ptr<distributed::MeshDevice>> devices, bool both_directions = false) {
+    std::vector<struct link> links = get_links_to_test(devices, both_directions);
     if (links.size()) {
         return links;
     }
@@ -1172,9 +1177,16 @@ static std::vector<struct link> get_links(std::span<std::shared_ptr<distributed:
     return links;
 }
 
+/* TODO: Might be better to do this at the higher level */
+[[maybe_unused]]
+static std::vector<struct link> get_links_both_dirs(
+    std::span<std::shared_ptr<distributed::MeshDevice>> devices, bool both_directions = false) {
+    return get_links(devices, true);
+}
+
 [[maybe_unused]]
 static std::vector<struct chip_core> get_dist_cores_to_test(
-    std::span<std::shared_ptr<distributed::MeshDevice>> devices_) {
+    std::span<std::shared_ptr<distributed::MeshDevice>> devices_, bool both_directions = false) {
     /* =================== */
     std::vector<struct chip_core> ret;
 
@@ -1197,6 +1209,10 @@ static std::vector<struct chip_core> get_dist_cores_to_test(
                 auto& core = coreuid_to_core[pair[i]];
                 core.direction = i;
                 ret.push_back(core);
+                if (both_directions) {
+                    core.direction = !i;
+                    ret.push_back(core);
+                }
                 goto next;
             }
         }
@@ -1208,6 +1224,13 @@ static std::vector<struct chip_core> get_dist_cores_to_test(
     }
 
     return ret;
+}
+
+/* TODO: Might be better to do this at the higher level */
+[[maybe_unused]]
+static std::vector<struct chip_core> get_dist_cores_to_test_both_dirs(
+    std::span<std::shared_ptr<distributed::MeshDevice>> devices) {
+    return get_dist_cores_to_test(devices, true);
 }
 
 [[maybe_unused]]
