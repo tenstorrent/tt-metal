@@ -466,6 +466,54 @@ def test_pipeline_magi2(mesh_device):
     assert mean >= CLIP_FLOOR, f"mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
 
 
+@MESH
+@pytest.mark.timeout(2400)
+def test_preview_real_velocity(mesh_device):
+    """The whole preview DiT as the pipeline runs it (tensorbin cache, single passes and the batched CFG pass) on the
+    inputs of test_preview_real_step (MAGI2_REAL_DIR/velocity_<cond|uncond><step>.pt, step MAGI2_REAL_VEL_STEP,
+    default 0), vs that test's CPU reference velocity. Recorded, not asserted; skipped until both passes exist."""
+    d, step = os.environ.get("MAGI2_REAL_DIR"), os.environ.get("MAGI2_REAL_VEL_STEP", "0")
+    paths = [os.path.join(d or "", f"velocity_{k}{step}.pt") for k in ("cond", "uncond")]
+    done = os.path.join(d or "", f"model_velocity_{step}.json")
+    if not d or not all(os.path.exists(p) for p in paths) or os.path.exists(done):
+        pytest.skip("needs test_preview_real_step's cond and uncond velocities (and not done yet)")
+    cond, uncond = (torch.load(p) for p in paths)
+    inp = cond["inputs"]
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model = pipe.transformer
+    seqs = [model.sequence(tuple(inp["thw"]), inp["audio"].shape[0], r["inputs"]["text"].shape[0]) for r in (cond, uncond)]
+    rows = [model.prepare_text(s, r["inputs"]["text"]) for s, r in zip(seqs, (cond, uncond))]
+    out = {}
+    single = [model(s, r, inp["video"], inp["audio"], inp["t"]) for s, r in zip(seqs, rows)]
+    pair = PreviewSequencePair(*seqs)
+    batched = model.forward_cfg(pair, model.pair_text_rows(rows), inp["video"], inp["audio"], inp["t"])
+    for mode, res in (("single", single), ("batched", batched)):
+        for (v, a), ref, k in zip(res, (cond, uncond), ("cond", "uncond")):
+            out[f"{mode}_{k}_video"] = _pcc(v, ref["video_ref"])
+            out[f"{mode}_{k}_audio"] = _pcc(a, ref["audio_ref"])
+            out[f"{mode}_{k}_video_vs_chain"] = _pcc(v, ref["video_chain"])
+        (vc, _), (vu, _) = res
+        out[f"{mode}_cfg_video"] = _pcc(vu + 5.0 * (vc - vu),
+                                        uncond["video_ref"] + 5.0 * (cond["video_ref"] - uncond["video_ref"]))  # fmt: skip
+        out[f"{mode}_std_video_cond"] = float(vc.std())
+    out["ref_std_video_cond"] = float(cond["video_ref"].std())
+    # Repeated batched calls on the same input (as the pipeline's later steps reuse the MoE plans / weights): the same
+    # velocity, and sane MoE loads, every time (the lead saw degenerate loads after the first pipeline steps).
+    for r in range(3):
+        (vc, _), (vu, _) = model.forward_cfg(pair, model.pair_text_rows(rows), inp["video"], inp["audio"], inp["t"])
+        out[f"repeat{r}_cond_vs_first"] = _pcc(vc, batched[0][0])
+        out[f"repeat{r}_finite"] = bool(torch.isfinite(vc).all() and torch.isfinite(vu).all())
+        out[f"repeat{r}_moe_stats_first3"] = [str(m.stats[-1]) for m in _moes(model)[:3]]
+        try:
+            out[f"repeat{r}_max_expert_load"] = max(int(m.stats[-1][1]) for m in _moes(model))
+        except (TypeError, ValueError, IndexError):
+            pass
+    logger.info(f"REAL MODEL VELOCITY step {step}: {json.dumps(out)}")
+    with open(done, "w") as f:
+        json.dump(out, f, indent=1)
+
+
 # ---------------------------------------------------------------- refiner (opt-in 1088x1920 stage)
 
 

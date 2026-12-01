@@ -817,6 +817,275 @@ def test_preview_real_weights(mesh_device):
     logger.info(f"REAL layers below the bar: {[i for i, ok in results if not ok]}")
 
 
+def _fast_mh_moe_fwd(x, gather_ids, probs, expert_offsets, W_gate, W_up, W_down):
+    """`reference_shim_magi2._mh_moe_fwd` (the Triton multi-head MoE in torch) grouped per head: the head's expert
+    weights converted to fp32 once, its tokens gathered once and summed with one index_add in the same expert order.
+    Same math (fp32, hidden rounded to the weight dtype, bf16 out)."""
+    s, hc, d = x.shape
+    ec = W_gate.shape[0] // hc
+    off = expert_offsets.tolist()
+    ids = gather_ids.long()
+    out = torch.zeros(hc, s, d)
+    for h in range(hc):
+        a0, b0 = off[h * ec], off[(h + 1) * ec]
+        if a0 == b0:
+            continue
+        tok = ids[a0:b0]
+        xs = x[:, h].float().index_select(0, tok)
+        y = torch.empty(b0 - a0, d)
+        wg, wu, wd = (w[h * ec : (h + 1) * ec].float() for w in (W_gate, W_up, W_down))
+        for e in range(ec):
+            a, b = off[h * ec + e] - a0, off[h * ec + e + 1] - a0
+            if a == b:
+                continue
+            g, u = xs[a:b] @ wg[e], xs[a:b] @ wu[e]
+            gc = g.clamp(max=7.0)
+            act = gc * torch.sigmoid(1.702 * gc) * (u.clamp(-7.0, 7.0) + 1)
+            y[a:b] = act.to(W_down.dtype).float() @ wd[e]
+        out[h].index_add_(0, tok, y * probs[a0:b0].float().unsqueeze(-1))
+    return out.transpose(0, 1).contiguous().to(x.dtype)
+
+
+def _real_step_inputs(step: int, x0_path: str | None):
+    """The pipeline test's sample() inputs for one denoising step: geometry of 1 s at 896x512, seed-42 noise (video
+    then audio, as sample() draws them), the step's timestep of the 100-step flow UniPC schedule (shift 7). For a step
+    > 0 with `x0_path` (a pipeline latents.pt), the noisy latent (1 - sigma) x0 + sigma noise (structured input)."""
+    from models.tt_dit.pipelines.magi2.pipeline_magi2 import (
+        Magi2Config,
+        Magi2Pipeline,
+        flow_unipc_scheduler,
+        set_flow_timesteps,
+    )
+
+    c = Magi2Config()
+    (t_len, h, w), n_audio = Magi2Pipeline.latent_shape(SimpleNamespace(config=c), 1.0, 896, 512)
+    gen = torch.Generator().manual_seed(42)
+    latent = torch.randn(1, c.z_dim, t_len, h, w, generator=gen)
+    audio = torch.randn(1, n_audio, c.audio_channels, generator=gen)
+    sched = flow_unipc_scheduler(c.shift)
+    set_flow_timesteps(sched, c.num_inference_steps, c.shift)
+    t, sigma = float(sched.timesteps[step]), float(sched.sigmas[step])
+    if step > 0 and x0_path:
+        x0 = torch.load(x0_path)
+        latent = (1 - sigma) * x0["video_latent"].float() + sigma * latent
+        audio = (1 - sigma) * x0["audio_latent"].float().view_as(audio) + sigma * audio
+    tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
+    return (t_len, h, w), n_audio, tv, audio[0], t, sigma
+
+
+def _text_features(path: str) -> torch.Tensor:
+    saved = torch.load(path)
+    if isinstance(saved, dict):
+        saved = saved["dev"]  # test_text_encoder_real_weights: the device encoder's output, as the pipeline feeds it
+    return saved.reshape(-1, saved.shape[-1]).float()
+
+
+@GALAXY
+@pytest.mark.timeout(7200)
+def test_preview_real_step(mesh_device):
+    """One full denoising step of the preview DiT at the real checkpoint, real text features and the pipeline test's
+    real size and noise, all 40 layers + PostAdapter, vs the CPU reference layer by layer. Opt-in:
+      MAGI2_REAL_DIR     state / results folder (resumable: per-pass state after every layer, per-layer jsonl)
+      MAGI2_REAL_PASSES  e.g. "cond0,uncond0,cond95": text (cond = MAGI2_REAL_TEXT_COND, uncond = ..._UNCOND, files
+                         from test_text_encoder_real_weights) and step index of the 100-step schedule
+      MAGI2_REAL_X0      latents.pt for steps > 0 (noisy latent built from it), MAGI2_REAL_BUDGET seconds per run
+                         (stops after the layer that crosses it; the next run resumes).
+    Per layer: local (device fed the reference input) and chain (device on its own outputs from its own embedding)
+    PCC / RMSE/std vs the reference chain, the update's local PCC, mean |x|, MoE top-6 agreement (local, and the
+    chain's routing vs the reference's). Then the velocity (PostAdapter) of both chains, and CFG-combined when both
+    passes of a step are done. Recorded, not asserted."""
+    import json
+    import time
+
+    out_dir, ckpt = os.environ.get("MAGI2_REAL_DIR"), os.environ.get("MAGI2_CKPT")
+    passes = [p for p in os.environ.get("MAGI2_REAL_PASSES", "cond0").split(",") if p]
+    if not out_dir or not ckpt:
+        pytest.skip("set MAGI2_CKPT and MAGI2_REAL_DIR (opt-in real-weight full step)")
+    os.makedirs(out_dir, exist_ok=True)
+    budget = float(os.environ.get("MAGI2_REAL_BUDGET", "1e9"))
+    perturb = os.environ.get("MAGI2_REAL_PERTURB") == "1"  # also a second reference chain (see the layer loop)
+    t_start = time.time()
+    torch.set_num_threads(max(torch.get_num_threads(), os.cpu_count() or 1))
+    logger.info(f"CPU threads {torch.get_num_threads()}")
+
+    P, _ = shim.load()
+    P._mh_moe_fwd = _fast_mh_moe_fwd
+    ckpt = os.path.join(ckpt, "preview")
+    weight_map = tm._safetensors_weight_map(ckpt)
+    layout = _layout(mesh_device)
+    model = tm.Magi2PreviewTransformer(layout, num_layers=0)
+    model.load_group(weight_map, "pre_adapter.", model.pre_adapter)
+    model.load_group(weight_map, "post_adapter.", model.post_adapter)
+    cfg = shim.preview_config()
+    acfg = P.AdapterConfig(hidden_size=tm.HIDDEN, num_attention_heads=tm.HEADS, text_in_channels=5120,
+                           video_in_channels=48, audio_in_channels=64, virtual_width_factor=tm.MHC_STREAMS)  # fmt: skip
+    ref_pre, ref_post = P.PreAdapter(acfg).eval(), P.PostAdapter(acfg).eval()
+    _ref_layer_state(ref_pre, tm.Magi2PreviewTransformer.read_group(weight_map, "pre_adapter."))
+    _ref_layer_state(ref_post, tm.Magi2PreviewTransformer.read_group(weight_map, "post_adapter."))
+
+    def stat(out, ref):
+        """(PCC, RMSE / std(ref)), as checks_magi2.metrics, without its stacked covariance copies."""
+        a, b = ref.detach().flatten().double(), out.detach().flatten().double()
+        rmse = (a - b).pow(2).mean().sqrt()
+        a, b = a - a.mean(), b - b.mean()
+        sa = a.pow(2).sum().sqrt()
+        p = (a * b).sum() / (sa * b.pow(2).sum().sqrt())
+        return round(p.item(), 7), round((rmse / (sa / math.sqrt(a.numel()))).item(), 5)
+
+    for name in passes:
+        kind, step = name.rstrip("0123456789"), int(name[len(name.rstrip("0123456789")) :])
+        vel_path = os.path.join(out_dir, f"velocity_{name}.pt")
+        if os.path.exists(vel_path):
+            logger.info(f"pass {name} done already")
+            continue
+        state_path, jl = os.path.join(out_dir, f"state_{name}.pt"), os.path.join(out_dir, f"layers_{name}.jsonl")
+        text = _text_features(os.environ[f"MAGI2_REAL_TEXT_{kind.upper()}"])
+        thw, n_audio, video, audio, t_step, sigma = _real_step_inputs(step, os.environ.get("MAGI2_REAL_X0"))
+        n_text = text.shape[0]
+        seq = model.sequence(thw, n_audio, n_text)
+        nv, n = seq.n_video, seq.n
+        logger.info(f"pass {name}: {kind} text {n_text} tokens, step {step} t={t_step} sigma={sigma:.4f}, "
+                    f"video {thw} audio {n_audio}: {n} tokens")  # fmt: skip
+        coords = torch.cat([
+            P.get_coords(thw, thw),
+            P.get_coords((n_audio, 1, 1), ((n_audio - 1) // 8 + 1, 1, 1)),
+            P.get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
+        ])  # fmt: skip
+        modality = torch.tensor([0] * nv + [1] * n_audio + [2] * n_text)
+        dispatcher = P.ModalityDispatcher(modality, 3)
+        perm, inv = dispatcher.permute_mapping, dispatcher.inv_permute_mapping
+        varlen = SimpleNamespace(cu_seqlens_q=torch.tensor([0, n]), cu_seqlens_k=torch.tensor([0, n]),
+                                 max_seqlen_q=n, max_seqlen_k=n)  # fmt: skip
+        video_idx, audio_idx = torch.arange(nv), torch.arange(nv, nv + n_audio)
+        text_idx = torch.arange(nv + n_audio, n)
+        x_in = torch.zeros(n, 5120)
+        x_in[video_idx, :48], x_in[audio_idx, :64], x_in[text_idx] = video, audio, text
+        time_seq = P.sinusoidal_embedding_1d(64, torch.cat([torch.full((nv + n_audio,), t_step / 1000.0),
+                                                            torch.zeros(n_text)]))  # fmt: skip
+        with torch.no_grad():
+            h_ref, rope_ref = ref_pre(x_in, coords, video_idx, audio_idx, text_idx, torch.zeros(0, dtype=torch.long))
+            h_ref[:, :64] = time_seq
+        text_rows = model.prepare_text(seq, text)
+        h_dev = seq.to_host(model.embed(seq, seq.rows(model._noisy_rows(seq, video, audio)), text_rows, t_step))
+        check(f"step_embed[{name}]", h_dev, h_ref, pcc=FP32_PCC, rmse=FP32_RMSE, asserted=False)
+
+        def run_ref(layer, s):
+            with torch.no_grad():
+                return layer(s[perm], rope_ref, varlen, dispatcher, torch.tensor([n]))[inv]
+
+        if os.path.exists(state_path):
+            saved = torch.load(state_path)
+            s_ref, s_chain, first = saved["s_ref"], saved["s_chain"], saved["layer"] + 1
+            s_ref2 = saved.get("s_ref2")
+            logger.info(f"pass {name}: resumed after layer {saved['layer']}")
+        else:
+            s_ref, s_chain, first = h_ref.bfloat16(), h_dev.bfloat16(), 0
+            s_ref2 = h_dev.bfloat16() if perturb else None
+            open(jl, "w").close()
+        for i in range(first, 40):
+            if time.time() - t_start > budget:
+                logger.info(f"REAL STEP budget {budget:.0f} s reached before layer {i} of pass {name}: stopping")
+                return
+            t0 = time.time()
+            prefix = f"block.layers.{i}."
+            ref_layer = P.TransformerLayer(cfg, i).eval()
+            _ref_layer_state(ref_layer, tm.Magi2PreviewTransformer.read_group(weight_map, prefix))
+            dev_layer = tm.PreviewLayer(layout, i)
+            model.load_group(weight_map, prefix, dev_layer)
+            t1 = time.time()
+            moe = dev_layer.mlp.moe_mlp if i in tm.MOE_LAYERS else None
+            out_local = seq.to_host(dev_layer(seq.rows(s_ref, dtype=ttnn.bfloat16), seq.rope, seq.masks, n))
+            idx_local = _device_topk(moe, n) if moe is not None else None
+            stats_local = list(moe.stats[-1]) if moe is not None and getattr(moe, "stats", None) else None
+            out_chain = seq.to_host(dev_layer(seq.rows(s_chain, dtype=ttnn.bfloat16), seq.rope, seq.masks, n))
+            idx_chain = _device_topk(moe, n) if moe is not None else None
+            stats_chain = list(moe.stats[-1]) if moe is not None and getattr(moe, "stats", None) else None
+            t2 = time.time()
+            rec = {"pass": name, "layer": i}
+            rec["nonfinite_local"] = int((~torch.isfinite(out_local)).sum())
+            rec["nonfinite_chain"] = int((~torch.isfinite(out_chain)).sum())
+            if moe is not None:
+                # Router sanity (lead: degenerate loads in the pipeline): k distinct experts in range per token, and
+                # the device MoE's (rows, max expert load, rows run, pairs) of each call.
+                for tag, ix in (("local", idx_local), ("chain", idx_chain)):
+                    ok_range = bool(((ix >= 0) & (ix < 256)).all())
+                    distinct = ix.sort(-1).values.diff(dim=-1).ne(0).all(-1).float().mean().item()
+                    rec[f"topk_{tag}"] = {"in_range": ok_range, "distinct": round(distinct, 5),
+                                          "max_load": int(torch.bincount((ix + 256 * torch.arange(ix.shape[0]).view(-1, 1, 1)).flatten().clamp(0, 256 * ix.shape[0] - 1)).max())}  # fmt: skip
+                rec["moe_stats_local"], rec["moe_stats_chain"] = str(stats_local), str(stats_chain)
+                core = ref_layer.mlp.moe_mlp
+                ref_out, ref_idx = _run_with_routing(core, lambda: run_ref(ref_layer, s_ref))
+                given, _ = _run_with_routing(core, lambda: run_ref(ref_layer, s_ref), idx_local[:, perm])
+                ref_idx = ref_idx[:, inv]
+                rec["agree_local"] = round(_agreement(idx_local, ref_idx), 5)
+                rec["agree_chain"] = round(_agreement(idx_chain, ref_idx), 5)
+                rec["local_given_pcc"], rec["local_given_rmse"] = stat(out_local, given.float())
+                if not perturb:
+                    P._magi2_moe_registry.pop(core._moe_key, None)
+            else:
+                ref_out = run_ref(ref_layer, s_ref)
+            ref_f = ref_out.bfloat16().float()
+            rec["local_pcc"], rec["local_rmse"] = stat(out_local, ref_f)
+            rec["update_pcc"], rec["update_rmse"] = stat(out_local - s_ref.float(), ref_f - s_ref.float())
+            rec["chain_pcc"], rec["chain_rmse"] = stat(out_chain, ref_f)
+            for mod, rows in (("video", video_idx), ("text", text_idx)):
+                rec[f"chain_pcc_{mod}"] = stat(out_chain[rows], ref_f[rows])[0]
+            rec["mean_abs_ref"] = round(ref_f.abs().mean().item(), 5)
+            rec["mean_abs_local"] = round(out_local.abs().mean().item(), 5)
+            rec["mean_abs_chain"] = round(out_chain.abs().mean().item(), 5)
+            rec["max_abs_ref"], rec["max_abs_chain"] = ref_f.abs().max().item(), out_chain.abs().max().item()
+            if perturb:
+                # Sensitivity of the model itself: a second CPU reference chain started from the device's embedding
+                # (differs from the reference's at PCC 0.9999985); and the reference fed the device chain's own state
+                # (with the device chain's routing): the device's per-layer error on its own trajectory.
+                if moe is not None:
+                    ref2_out, ref2_idx = _run_with_routing(core, lambda: run_ref(ref_layer, s_ref2))
+                    on_chain, _ = _run_with_routing(core, lambda: run_ref(ref_layer, s_chain), idx_chain[:, perm])
+                    rec["agree_ref2"] = round(_agreement(ref2_idx[:, inv], ref_idx), 5)
+                    P._magi2_moe_registry.pop(core._moe_key, None)
+                else:
+                    ref2_out, on_chain = run_ref(ref_layer, s_ref2), run_ref(ref_layer, s_chain)
+                ref2_f = ref2_out.bfloat16().float()
+                rec["ref2_vs_ref_pcc"], rec["ref2_vs_ref_rmse"] = stat(ref2_f, ref_f)
+                rec["chain_vs_ref2_pcc"] = stat(out_chain, ref2_f)[0]
+                rec["chain_local_given_pcc"], rec["chain_local_given_rmse"] = stat(out_chain, on_chain.float())
+                rec["chain_update_given_pcc"] = stat(out_chain - s_chain.float(), on_chain.float() - s_chain.float())[0]
+                s_ref2 = ref2_out.bfloat16()
+            rec["secs"] = {"load": round(t1 - t0), "device": round(t2 - t1), "ref": round(time.time() - t2)}
+            logger.info(f"REAL STEP {json.dumps(rec)}")
+            with open(jl, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            s_ref, s_chain = ref_out.bfloat16(), out_chain.bfloat16()
+            del ref_layer, dev_layer
+            torch.save({"s_ref": s_ref, "s_chain": s_chain, "s_ref2": s_ref2, "layer": i}, state_path + ".tmp")
+            os.replace(state_path + ".tmp", state_path)
+
+        with torch.no_grad():
+            v_ref = ref_post(s_ref, video_idx, audio_idx)[:, :64].float()
+        v_head = seq.to_host(model.post_adapter(seq.rows(s_ref, dtype=ttnn.bfloat16), seq.masks))[:, :64]
+        v_chain = seq.to_host(model.post_adapter(seq.rows(s_chain, dtype=ttnn.bfloat16), seq.masks))[:, :64]
+        vel = {"video_ref": v_ref[video_idx, :48], "audio_ref": v_ref[audio_idx],
+               "video_chain": v_chain[video_idx, :48], "audio_chain": v_chain[audio_idx],
+               "inputs": {"video": video, "audio": audio, "t": t_step, "text": text, "thw": thw}}  # fmt: skip
+        summary = {"pass": name, "head_local": stat(v_head[: nv + n_audio], v_ref[: nv + n_audio]),
+                   "velocity_video": stat(vel["video_chain"], vel["video_ref"]),
+                   "velocity_audio": stat(vel["audio_chain"], vel["audio_ref"]),
+                   "std_video_ref": vel["video_ref"].std().item(), "std_video_chain": vel["video_chain"].std().item()}  # fmt: skip
+        other = {"cond": "uncond", "uncond": "cond"}[kind]
+        other_path = os.path.join(out_dir, f"velocity_{other}{step}.pt")
+        if os.path.exists(other_path):
+            o = torch.load(other_path)
+            c, u = (vel, o) if kind == "cond" else (o, vel)
+            cfg_ref = u["video_ref"] + 5.0 * (c["video_ref"] - u["video_ref"])
+            cfg_chain = u["video_chain"] + 5.0 * (c["video_chain"] - u["video_chain"])
+            summary["cfg_video"] = stat(cfg_chain, cfg_ref)
+            summary["cfg_diff_video"] = stat(c["video_chain"] - u["video_chain"], c["video_ref"] - u["video_ref"])
+        logger.info(f"REAL STEP VELOCITY {json.dumps(summary)}")
+        with open(jl, "a") as f:
+            f.write(json.dumps(summary) + "\n")
+        torch.save(vel, vel_path)
+
+
 # ---------------------------------------------------------------- refiner
 
 
