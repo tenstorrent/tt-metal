@@ -436,8 +436,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
                 new_padded_shape);
             shard_spec.shape[1] = new_padded_shape[-1];
             shard_spec.shape[0] = shard_volume / shard_spec.shape[1];
-            output_memory_config =
-                MemoryConfig{input_memory_config.memory_layout(), input_memory_config.buffer_type(), shard_spec};
+            output_memory_config = input_memory_config.with_shard_spec(shard_spec);
         } else if (
             input_memory_config.created_with_nd_shard_spec() && input_memory_config.shard_spec().has_value() &&
             input_memory_config.nd_shard_spec().has_value() && new_padded_shape != input_tensor.padded_shape()) {

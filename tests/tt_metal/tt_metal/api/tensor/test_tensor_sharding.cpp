@@ -413,6 +413,28 @@ TEST_F(MemoryConfigEqualityTest, WithNdShardSpecRejectsPerCoreAllocation) {
     EXPECT_ANY_THROW((void)source.with_nd_shard_spec(nd_shard_spec_a_));
 }
 
+TEST_F(MemoryConfigEqualityTest, WithShardSpecKeepsLayoutBufferTypeAndFlags) {
+    MemoryConfig per_core(TensorMemoryLayout::BLOCK_SHARDED, BufferType::L1, shard_spec_a_);
+    experimental::per_core_allocation::set_per_core_allocation(per_core, true);
+    const MemoryConfig rebuilt = per_core.with_shard_spec(shard_spec_b_);
+    EXPECT_EQ(rebuilt.memory_layout(), TensorMemoryLayout::BLOCK_SHARDED);
+    EXPECT_EQ(rebuilt.buffer_type(), BufferType::L1);
+    EXPECT_EQ(rebuilt.shard_spec(), shard_spec_b_);
+    EXPECT_TRUE(experimental::per_core_allocation::is_per_core_allocation(rebuilt));
+
+    MemoryConfig range_lockstep(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, shard_spec_a_);
+    experimental::range_lockstep_allocation::set_range_lockstep_allocation(range_lockstep, true);
+    EXPECT_TRUE(experimental::range_lockstep_allocation::is_range_lockstep_allocation(
+        range_lockstep.with_shard_spec(shard_spec_b_)));
+}
+
+TEST_F(MemoryConfigEqualityTest, WithShardSpecRejectsNon2DShardedLayout) {
+    // A shard spec needs a height, width or block sharded layout to go with it.
+    EXPECT_ANY_THROW(
+        (void)MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1).with_shard_spec(shard_spec_a_));
+    EXPECT_ANY_THROW((void)MemoryConfig(BufferType::L1, nd_shard_spec_a_).with_shard_spec(shard_spec_a_));
+}
+
 TEST_F(MemoryConfigEqualityTest, ShardedTensorSpecKeepsRangeLockstep) {
     MemoryConfig config(BufferType::L1, nd_shard_spec_a_);
     experimental::range_lockstep_allocation::set_range_lockstep_allocation(config, true);

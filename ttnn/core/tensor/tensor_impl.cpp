@@ -29,6 +29,7 @@
 #include "tt-metalium/vocabulary/mesh_coord.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
 #include "tt-metalium/execution/mesh_command_queue.hpp"
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/data_formats/bfloat4.hpp>
 #include <tt-metalium/data_formats/bfloat8.hpp>
 #include <tt-metalium/data_formats/float8.hpp>
@@ -445,8 +446,7 @@ tt::tt_metal::HostTensor view(
                 new_padded_shape);
             shard_spec.shape[1] = new_padded_shape[-1];
             shard_spec.shape[0] = shard_volume / shard_spec.shape[1];
-            output_memory_config =
-                MemoryConfig{input_memory_config.memory_layout(), input_memory_config.buffer_type(), shard_spec};
+            output_memory_config = input_memory_config.with_shard_spec(shard_spec);
         }
     }
 
