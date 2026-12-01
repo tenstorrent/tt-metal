@@ -5,13 +5,14 @@
 """Refinements 3 and 5 ablation of blocks_rm_gather / blocks_rm_bank_coalesced on FLUX_74 (DRAM and
 L1), plus a BLOCK_PAGES sweep.
 
-The ablation arms need temporary guards in the kernels; the shipped kernels do not carry them, so the
-stubbed arms are skipped unless G6_ABLATION_GUARDS=1:
-- `#ifndef G6_ABLATE_READS` around the reader's noc_async_read calls (the barrier stays);
+The ablation arms need guards in the kernels, enabled with G6_ABLATION_GUARDS=1. Since Perf 2 the direct
+path (blocks_rm_bank_coalesced with DIRECT_GATHER, the FLUX DRAM default) carries them permanently:
+`G6_ABLATE_READS` (the reader's coalesced reads), `G6_ABLATE_GATHER` (the grouped gather) and
+`G6_ABLATE_WRITES` (the grouped writes). The compact and ungrouped paths still need the temporary guards:
+- `#ifndef G6_ABLATE_READS` around the page-wise noc_async_read calls (the barrier stays);
 - `#ifndef G6_ABLATE_COMPACT` around the coalesced reader's staging-to-slots copy loop;
-- `#ifndef G6_ABLATE_GATHER` around the writer's gather loop (and the transpose calls of the grouped path);
-- `#ifndef G6_ABLATE_WRITES` around the writer's noc_async_write (and noc_async_write_one_packet_with_trid
-  of the grouped path).
+- `#ifndef G6_ABLATE_GATHER` around the ungrouped writer's gather loop;
+- `#ifndef G6_ABLATE_WRITES` around the ungrouped writer's noc_async_write.
 Stubbed arms keep every CB handshake and barrier, and their output is not checked. Run under
 `scripts/run_safe_pytest.sh --profile --no-py-zones`. DO NOT DELETE.
 """

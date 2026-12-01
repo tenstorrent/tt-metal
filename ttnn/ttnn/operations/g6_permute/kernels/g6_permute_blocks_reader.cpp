@@ -33,6 +33,14 @@
 
 #include <utility>
 
+// Ablation hooks (perf only; never defined in production): G6_ABLATE_READS drops the coalesced reads,
+// keeping every barrier and CB handshake.
+#ifdef G6_ABLATE_READS
+#define G6_ABLATED_READS true
+#else
+#define G6_ABLATED_READS false
+#endif
+
 constexpr uint32_t cb_input_slots = get_compile_time_arg_val(0);
 constexpr uint32_t block_h = get_compile_time_arg_val(1);
 constexpr uint32_t pages_per_unit = get_compile_time_arg_val(2);
@@ -255,10 +263,12 @@ FORCE_INLINE void issue_block_coalesced(
         const uint32_t dst = stage + bank * region_bytes + run.region_slot * slot_bytes;
         const uint32_t alt_count = alt_run_count(run.count, alt_carry);
         const uint32_t own_count = run.count - alt_count;
+#ifndef G6_ABLATE_READS
         if (own_count != 0) {
             noc_async_read(input.get_noc_addr(run.page, 0, noc_index), dst, own_count * slot_bytes, noc_index);
         }
-        if constexpr (alt_num != 0) {
+#endif
+        if constexpr (alt_num != 0 && !G6_ABLATED_READS) {
             if (alt_count != 0) {
                 const uint8_t alt_noc = 1 - noc_index;
                 noc_async_read(

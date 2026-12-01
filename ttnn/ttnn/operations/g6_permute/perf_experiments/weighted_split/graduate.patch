@@ -1,0 +1,113 @@
+--- a/ttnn/ttnn/operations/g6_permute/g6_permute_program_descriptor.py	2026-12-01 23:20:59.232945763 +0100
++++ b/ttnn/ttnn/operations/g6_permute/g6_permute_program_descriptor.py	2026-12-01 23:21:32.932735479 +0100
+@@ -98,6 +98,44 @@
+     return num_cores, all_cores, units_g1, units_g2, assignment
+ 
+ 
++def worker_column_runs(device, grid):
++    """Per logical x: the worker columns in its run of consecutive worker NoC x coordinates. A gap in
++    the worker x coordinates is a non-worker (DRAM, harvested, ...) column; part of the cache key."""
++    xs = [device.worker_core_from_logical_core(ttnn.CoreCoord(x, 0)).x for x in range(grid.x)]
++    runs, start = [], 0
++    for i in range(1, len(xs) + 1):
++        if i == len(xs) or xs[i] != xs[i - 1] + 1:
++            runs += [i - start] * (i - start)
++            start = i
++    return tuple(runs)
++
++
++def split_units_weighted(device, grid, num_units, alpha, row_wise=False):
++    """split_units with unequal contiguous ranges: a core's share is proportional to
++    run ** -alpha (run = worker_column_runs of its column), largest-remainder rounded, cores walked in
++    the same fill order. The read data of a row of workers enters a run of worker columns over the
++    run's boundary links, so the cores of a long run drain DRAM reads slower. alpha 0, or no more units
++    than 4 per core (the weighted share must stay >= 1 unit), is split_units. Returns split_units's tuple with units_g1 / units_g2 = max / min count."""
++    if alpha == 0 or num_units < 4 * grid.x * grid.y:
++        return split_units(grid, num_units, row_wise)
++    num_cores, all_cores, core_group_1, core_group_2, _, _ = ttnn.split_work_to_cores(
++        grid, num_units, row_wise=row_wise
++    )
++    cores = [c for group in (core_group_1, core_group_2) for c in ttnn.corerange_to_cores(group, None, row_wise)]
++    runs = worker_column_runs(device, grid)
++    weights = [runs[c.x] ** -alpha for c in cores]
++    exact = [num_units * w / sum(weights) for w in weights]
++    counts = [int(e) for e in exact]
++    for i in sorted(range(len(cores)), key=lambda i: counts[i] - exact[i])[: num_units - sum(counts)]:
++        counts[i] += 1
++    assert sum(counts) == num_units and min(counts) >= 1
++    assignment, start = [], 0
++    for core, count in zip(cores, counts):
++        assignment.append((core, start, count))
++        start += count
++    return num_cores, all_cores, max(counts), min(counts), assignment
++
++
+ def knob_key():
+     """Host knobs that reach this regime's CT args; part of the program cache key."""
+     return (INPUT_DEPTH, BLOCK_IN_TILES_LIMIT, STAGGER_ROWS)
+--- a/ttnn/ttnn/operations/g6_permute/g6_permute_blocks_rm_gather.py	2026-12-01 23:20:59.240945717 +0100
++++ b/ttnn/ttnn/operations/g6_permute/g6_permute_blocks_rm_gather.py	2026-12-01 23:21:15.132855159 +0100
+@@ -32,7 +32,7 @@
+     WRITER_KERNEL_INDEX,
+     _div_up,
+     out_l1_bytes_per_core,
+-    split_units,
++    split_units_weighted,
+     worker_grid,
+ )
+ 
+@@ -117,6 +117,12 @@
+ # 8-unit groups: 24.8 against 23.2 us), so without this a core whose assignment is one group writes
+ # everything after its last gather.
+ WRITE_BEFORE_LAST_BLOCK = False
++# DRAM input only: unit split weighted by run ** -SPLIT_RUN_ALPHA, run = the worker columns in a core's
++# run of consecutive worker NoC columns (split_units_weighted); 0 splits equally. FLUX_73: 23.5 -> 22.6 us
++# at 0.5 (per-core finish spread 9.5k -> 6k cycles); FLUX_74 flat (79.6-80.5 at 0 to 0.5, 81.7 at 0.75,
++# 84.4 at 1: its reads are DRAM-bound in aggregate, the tail too). L1 input is balanced already
++# (FLUX_74 L1 67.5 -> 77.8 us at 0.5), so it splits equally.
++SPLIT_RUN_ALPHA = 0.5
+ 
+ 
+ @dataclass
+@@ -184,6 +190,7 @@
+         WRITE_GROUP_BUFFERS,
+         WRITE_GROUP_DEPTH,
+         WRITE_BEFORE_LAST_BLOCK,
++        SPLIT_RUN_ALPHA,
+     )
+ 
+ 
+@@ -227,7 +234,13 @@
+     num_banks = ttnn.get_memory_view(input_tensor.device(), buffer_type).num_banks
+     budget = L1_OP_BUDGET_BYTES - out_l1
+ 
+-    num_cores, all_cores, units_g1, units_g2, assignment = split_units(worker_grid(input_tensor.device()), tensor_units)
++    # units_g1 is the largest per-core count: the L1 sizing below (write groups, block_h, depths) takes it.
++    num_cores, all_cores, units_g1, units_g2, assignment = split_units_weighted(
++        input_tensor.device(),
++        worker_grid(input_tensor.device()),
++        tensor_units,
++        SPLIT_RUN_ALPHA if buffer_type == ttnn.BufferType.DRAM else 0,
++    )
+ 
+     # Grouped writes stage the output rows per group instead of per block.
+     write_group_units, write_group_depth, group_slots = _write_groups(
+--- a/ttnn/ttnn/operations/g6_permute/g6_permute.py	2026-12-01 23:20:59.244945695 +0100
++++ b/ttnn/ttnn/operations/g6_permute/g6_permute.py	2026-12-01 23:21:32.932735479 +0100
+@@ -30,6 +30,7 @@
+     TILE_ROWS,
+     WRITER_KERNEL_INDEX,
+     Plan,
++    worker_column_runs,
+     worker_grid,
+ )
+ 
+@@ -215,6 +216,8 @@
+         mem.memory_layout,
+         tuple(input_tensor.tile.tile_shape),
+         (grid.x, grid.y),
++        # The worker columns' NoC x runs (harvesting) steer blocks_rm_gather's DRAM split.
++        worker_column_runs(input_tensor.device(), grid),
+     )
+ 
+ 

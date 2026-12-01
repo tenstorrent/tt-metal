@@ -25,6 +25,9 @@
 #include "g6_permute_common.hpp"
 #include "g6_permute_rm_transpose.hpp"
 
+// Ablation hooks (perf only; never defined in production): G6_ABLATE_GATHER drops the grouped gather and
+// G6_ABLATE_WRITES the grouped writes, keeping every barrier, flush and CB handshake.
+
 constexpr uint32_t cb_input_slots = get_compile_time_arg_val(0);
 constexpr uint32_t cb_output_rows = get_compile_time_arg_val(1);
 constexpr uint32_t block_h = get_compile_time_arg_val(2);
@@ -193,11 +196,13 @@ FORCE_INLINE void write_group(const Accessor& output, const WriteGroup& group) {
         for (uint32_t k = 0; k < banks; ++k) {
             const uint32_t q = b0 + k;
             const uint32_t count = (run_pages - k + num_banks - 1) / num_banks;
+#ifndef G6_ABLATE_WRITES
             noc_async_write_one_packet_with_trid(
                 run + (q % num_banks) * region_bytes + (q / num_banks) * out_slot_bytes,
                 output.get_noc_addr(first + k),
                 count * out_slot_bytes,
                 FIRST_GROUP_TRID + group.buffer);
+#endif
         }
     }
 }
@@ -228,9 +233,11 @@ FORCE_INLINE void gather_block_grouped(
             write_group(output, group);
             start_group(group, cursor, groups_base);
         }
+#ifndef G6_ABLATE_GATHER
         for (uint32_t i = 0; i < tensor_i; ++i) {
             gather_rows<region_bytes>(src, i, group_row(group, i));
         }
+#endif
         ++group.units;
         src += unit_slot_bytes;
         cursor.advance();
@@ -310,7 +317,10 @@ void kernel_main() {
                 gather_write_block_grouped<false>(output, group, cursor, extent, rows_base, remaining == extent);
                 remaining -= extent;
             }
-            write_group(output, group);
+            {
+                DeviceZoneScopedN("PERM-WR-LAST-GROUP");
+                write_group(output, group);
+            }
             // Untag the write command buffer. NOC_PACKET_TAG is sticky per command buffer and a plain
             // write never rewrites it, so a trid left here tags every later "untagged" write of the next
             // programs on this core and NoC; a native kernel that barriers on that trid then also waits
