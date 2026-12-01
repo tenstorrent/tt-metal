@@ -355,6 +355,12 @@ class S3Capture:
 
         if _os.environ.get("P_ZC_S3_HOOK_LAYER", "1") == "1":  # (pfrate 12-01 A/B: install the layer wrapper / the pool patch separately)
             self.m.layer = layer
+        elif _os.environ.get("P_ZC_S3_HOOK_LAYER") == "noop":  # (A/B: a do-nothing pass-through instance wrapper: is ANY wrapper of model.layer the ~30 ms?)
+
+            def noop(i, h, start, st, end=None):
+                return orig_layer(i, h, start, st, end=end)
+
+            self.m.layer = noop
         if _os.environ.get("P_ZC_S3_HOOK_POOL", "1") == "1":
             CMP.TtCompressor._pool = pool
 
