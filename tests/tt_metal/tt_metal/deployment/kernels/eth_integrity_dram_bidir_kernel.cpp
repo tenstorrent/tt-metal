@@ -79,8 +79,6 @@ void kernel_main() {
 
     *iter = 0;
 
-    uint64_t start = timestamp();
-
     uint32_t curr_send_addr = dram_start_addr;
     uint32_t curr_recv_addr = dram_start_addr;
 
@@ -93,6 +91,8 @@ void kernel_main() {
     eth_wait_for_bytes_on_channel(to_recv, channel1);
     eth_receiver_channel_done(channel1);
     eth_wait_for_receiver_channel_done(channel0);
+
+    uint64_t start = timestamp();
 
     while (curr_send_addr < dram_end_addr) {
         *iter = curr_recv_addr;
@@ -120,6 +120,8 @@ void kernel_main() {
         std::swap(recvbuf0, recvbuf1);
     }
 
+    uint64_t delta = timestamp() - start;
+
     to_recv = buf_to_eth(
         channel0, dram_end_addr, curr_recv_addr + transfer_size, transfer_size, sendbuf0, recvbuf1, num_bytes_per_send);
 
@@ -133,8 +135,6 @@ void kernel_main() {
 
     buf_to_dram(write_bank, dram_end_addr, curr_recv_addr, transfer_size, recvbuf1);
     noc_barrier();
-
-    uint64_t delta = timestamp() - start;
 
     *(uint64_t*)send_delta_addr = delta;
     *iter = dram_end_addr;
