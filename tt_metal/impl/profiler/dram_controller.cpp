@@ -240,7 +240,7 @@ void ControllerCapture::recover(MetalContext& ctx, ChipId chip, dc::Arch arch, c
     }
 }
 
-// Not every tile of a channel reaches the controller registers, so each channel uses the first tile that does.
+// Each channel uses the first tile whose controller answers.
 void ControllerCapture::find(MetalContext& ctx, ChipId chip, dc::Arch arch, const std::vector<ChannelTile>& tiles) {
     controllers_.clear();
     const auto layout = controller_layout(arch);
@@ -332,8 +332,8 @@ void ControllerCapture::abandon(MetalContext& ctx, ChipId chip, dc::Arch arch) {
     }
 }
 
-// Writing a zero interval latches the counts of the interval in progress. The completion flag is the firmware's and
-// is never read; a window as long as the shortest interval is flagged as possibly wrapped.
+// Writing a zero interval latches the counts of the interval in progress. A window as long as the shortest interval is
+// flagged as possibly wrapped.
 void ControllerCapture::close(
     MetalContext& ctx,
     ChipId chip,
