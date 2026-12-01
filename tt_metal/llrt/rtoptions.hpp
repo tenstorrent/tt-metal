@@ -760,16 +760,22 @@ public:
         // The selects are compile-time constants, so runs with different selects need separate builds.
         if (profiler_riscv_pmc_enabled) {
             compile_hash_str += fmt::format("_pmc{:x}_{:x}", profiler_riscv_pmc_event3, profiler_riscv_pmc_event4);
-            if (profiler_riscv_pmc_dm_event3 != 0 || profiler_riscv_pmc_dm_event4 != 0) {
-                compile_hash_str +=
-                    fmt::format("_dm{:x}_{:x}", profiler_riscv_pmc_dm_event3, profiler_riscv_pmc_dm_event4);
-            }
-            if (profiler_riscv_pmc_dm_event5 != 0 || profiler_riscv_pmc_dm_event6 != 0) {
-                compile_hash_str +=
-                    fmt::format("_dmu{:x}_{:x}", profiler_riscv_pmc_dm_event5, profiler_riscv_pmc_dm_event6);
-            }
         }
         return compile_hash_str;
+    }
+
+    // The data-movement selects only exist on Quasar, so only its build key takes them.
+    std::string get_riscv_pmc_dm_hash_string() const {
+        std::string hash;
+        if (profiler_riscv_pmc_enabled) {
+            if (profiler_riscv_pmc_dm_event3 != 0 || profiler_riscv_pmc_dm_event4 != 0) {
+                hash += fmt::format("_dm{:x}_{:x}", profiler_riscv_pmc_dm_event3, profiler_riscv_pmc_dm_event4);
+            }
+            if (profiler_riscv_pmc_dm_event5 != 0 || profiler_riscv_pmc_dm_event6 != 0) {
+                hash += fmt::format("_dmu{:x}_{:x}", profiler_riscv_pmc_dm_event5, profiler_riscv_pmc_dm_event6);
+            }
+        }
+        return hash;
     }
 
     // Used for both watcher and dprint servers, this dev option (no corresponding env var) sets

@@ -446,6 +446,10 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     TT_FATAL(
         !(get_feature_enabled(RunTimeDebugFeatureDprint) && get_profiler_enabled()),
         "Cannot enable both debug printing and profiling");
+    if (!get_profiler_riscv_pmc_enabled() && (profiler_riscv_pmc_dm_event3 | profiler_riscv_pmc_dm_event4 |
+                                              profiler_riscv_pmc_dm_event5 | profiler_riscv_pmc_dm_event6) != 0) {
+        log_warning(tt::LogMetal, "TT_METAL_PROFILE_RISCV_PMC_DM is ignored without TT_METAL_PROFILE_RISCV_PMC.");
+    }
     TT_FATAL(
         !(get_profiler_riscv_pmc_enabled() && get_streaming_profiler_enabled()),
         "TT_METAL_PROFILE_RISCV_PMC writes into the device profiler buffers and cannot be combined with "
@@ -1368,11 +1372,12 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             break;
 
         // TT_METAL_PROFILE_RISCV_PMC
-        // RISC-V performance monitor of the Tensix baby cores: BRISC, NCRISC and TRISC0/1/2 on Blackhole,
-        // the TRISCs and data-movement cores on Quasar. Value is the mhpmevent3 and optional mhpmevent4 select, comma
-        // separated, hex or decimal (eight 4-bit pipeline-domain nibbles each). See
-        // tt_metal/tt-llk/docs/performance_counters/riscv_pmc.md. Default: disabled Usage: export
-        // TT_METAL_PROFILE_RISCV_PMC=0x10110111,0xA0000000
+        // RISC-V performance monitor of the cores that carry one: BRISC, NCRISC, TRISC0/1/2 and active ethernet
+        // ERISC0 on Blackhole, the TRISCs and data-movement cores on Quasar. Value is the mhpmevent3 and optional
+        // mhpmevent4 select, comma separated, hex or decimal (eight 4-bit pipeline-domain nibbles each). See
+        // tt_metal/tt-llk/docs/performance_counters/riscv_pmc.md.
+        // Default: disabled
+        // Usage: export TT_METAL_PROFILE_RISCV_PMC=0x10110111,0xA0000000
         case EnvVarID::TT_METAL_PROFILE_RISCV_PMC: {
             const std::vector<uint32_t> ev = parse_u32_list("TT_METAL_PROFILE_RISCV_PMC", value, 2);
             const uint32_t ev3 = ev[0];

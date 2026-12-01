@@ -423,15 +423,17 @@ void JitBuildEnv::init(
             "TT_METAL_PROFILE_RISCV_PMC is only supported on Blackhole and Quasar, not {}",
             tt::arch_to_str(this->arch_));
         this->defines_ += "-DPROFILE_RISCV_PMC=1 ";
-        for (const auto& [name, select] : {
-                 std::pair{"EV3", rtoptions.get_profiler_riscv_pmc_event3()},
-                 std::pair{"EV4", rtoptions.get_profiler_riscv_pmc_event4()},
-                 std::pair{"DM_EV3", rtoptions.get_profiler_riscv_pmc_dm_event3()},
-                 std::pair{"DM_EV4", rtoptions.get_profiler_riscv_pmc_dm_event4()},
-                 std::pair{"DM_EV5", rtoptions.get_profiler_riscv_pmc_dm_event5()},
-                 std::pair{"DM_EV6", rtoptions.get_profiler_riscv_pmc_dm_event6()},
-             }) {
-            this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_{}={}u ", name, select);
+        this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_EV3={}u ", rtoptions.get_profiler_riscv_pmc_event3());
+        this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_EV4={}u ", rtoptions.get_profiler_riscv_pmc_event4());
+        if (this->arch_ == tt::ARCH::QUASAR) {
+            for (const auto& [name, select] : {
+                     std::pair{"DM_EV3", rtoptions.get_profiler_riscv_pmc_dm_event3()},
+                     std::pair{"DM_EV4", rtoptions.get_profiler_riscv_pmc_dm_event4()},
+                     std::pair{"DM_EV5", rtoptions.get_profiler_riscv_pmc_dm_event5()},
+                     std::pair{"DM_EV6", rtoptions.get_profiler_riscv_pmc_dm_event6()},
+                 }) {
+                this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_{}={}u ", name, select);
+            }
         }
     }
 
