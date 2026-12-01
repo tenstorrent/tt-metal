@@ -20,16 +20,15 @@ FLAG_OVERLAPPED = _CAPTURE["FLAG_OVERLAPPED"]
 FLAG_UNSETTLED = _CAPTURE["FLAG_UNSETTLED"]
 FLAG_INTERVAL_WRAPPED = _CAPTURE["FLAG_INTERVAL_WRAPPED"]
 FLAG_NOT_FINISHED = _CAPTURE["FLAG_NOT_FINISHED"]
+FLAG_WORDS_MAY_HAVE_WRAPPED = _CAPTURE["FLAG_WORDS_MAY_HAVE_WRAPPED"]
 FLAG_SERVICE_ACTIVE = _CAPTURE["FLAG_SERVICE_ACTIVE"]
 
 READ_COMMANDS = ("RD_CMD", "RD_AP_CMD")
 WRITE_COMMANDS = ("WR_CMD", "WR_AP_CMD")
 
-READ_WORDS = ("SLV_RD_DATA_WORD_SENT",)
-WRITE_WORDS = (
-    "SLV_NONPOSTED_WR_DATA_WORD_RECEIVED",
-    "SLV_POSTED_WR_DATA_WORD_RECEIVED",
-)
+_CAPTURED = headers.dram_captured_counters()
+READ_WORDS = tuple(name for name, read in _CAPTURED if read)
+WRITE_WORDS = tuple(name for name, read in _CAPTURED if not read)
 
 
 class Row(NamedTuple):
@@ -38,6 +37,7 @@ class Row(NamedTuple):
     seq: int
     flags: int
     elapsed_ns: int
+    channel: int  # DRAM channel of the tile, -1 on the NONE row
     tile: Tuple[int, int]
     noc: int
     counter: str
@@ -62,6 +62,7 @@ def read_traffic(path) -> List[Row]:
                     int(r["launch_seq"]),
                     int(r["flags"]),
                     int(r["elapsed_ns"]),
+                    int(r["channel"]),
                     (int(r["dram_x"]), int(r["dram_y"])),
                     int(r["noc"]),
                     r["counter"],
@@ -110,6 +111,7 @@ class ProgramTraffic(NamedTuple):
     flags: int
     elapsed_ns: int
     tiles: Dict[Tuple[int, int], TileTraffic]
+    channels: Dict[int, TileTraffic]  # the tiles of each DRAM channel added up
     read_bytes: int
     write_bytes: int
 
@@ -120,6 +122,11 @@ class ProgramTraffic(NamedTuple):
     @property
     def unsettled(self) -> bool:
         return bool(self.flags & FLAG_UNSETTLED)
+
+    @property
+    def words_may_have_wrapped(self) -> bool:
+        """The window was long enough for a 32-bit tile counter to wrap twice or more, so the words are a lower bound."""
+        return bool(self.flags & FLAG_WORDS_MAY_HAVE_WRAPPED)
 
     @property
     def read_gbps(self) -> float:
@@ -152,6 +159,7 @@ def per_program(
         sums: Dict[Tuple[int, int], Dict[str, int]] = defaultdict(
             lambda: defaultdict(int)
         )
+        channel_of: Dict[Tuple[int, int], int] = {}
         for row in group:
             if row.counter == "NONE":
                 continue
@@ -163,7 +171,9 @@ def per_program(
                     round(words - expected_idle_words(idle.get(key), first.elapsed_ns)),
                 )
             sums[row.tile][row.counter] += words
+            channel_of[row.tile] = row.channel
         tiles = {}
+        channels: Dict[int, List[int]] = defaultdict(lambda: [0, 0])
         for tile, counters in sums.items():
             rd = sum(counters.get(n, 0) for n in READ_WORDS)
             wr = sum(counters.get(n, 0) for n in WRITE_WORDS)
@@ -173,6 +183,8 @@ def per_program(
                 rd * word_bytes,
                 wr * word_bytes,
             )
+            channels[channel_of[tile]][0] += rd
+            channels[channel_of[tile]][1] += wr
         result.append(
             ProgramTraffic(
                 device,
@@ -181,6 +193,10 @@ def per_program(
                 first.flags,
                 first.elapsed_ns,
                 tiles,
+                {
+                    ch: TileTraffic(rd, wr, rd * word_bytes, wr * word_bytes)
+                    for ch, (rd, wr) in sorted(channels.items())
+                },
                 sum(t.read_bytes for t in tiles.values()),
                 sum(t.write_bytes for t in tiles.values()),
             )

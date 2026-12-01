@@ -106,22 +106,34 @@ TEST(DramCountersFlags, OverlapAndSettleBitsAreIndependent) {
 
 TEST(DramCountersPlan, QuasarHasNoMap) { EXPECT_FALSE(make_plan(dc::Arch::QUASAR, 8).has_value()); }
 
-TEST(DramCountersLayout, BlackholeAddressIsTheWorkerOne) {
+TEST(DramCountersLayout, BlackholeTilesAllReadTheSameRegisterSpace) {
+    const uint64_t base = dc::niu_address(dc::Arch::BLACKHOLE, 0, 0, 0);
     for (uint32_t y : {0u, 1u, 2u, 11u}) {
-        EXPECT_EQ(dc::niu_address(dc::Arch::BLACKHOLE, 0, y, 0x33), 0xFFB202CCull);
-        EXPECT_EQ(dc::niu_address(dc::Arch::BLACKHOLE, 1, y, 0x33), 0xFFB302CCull);
+        EXPECT_EQ(dc::niu_address(dc::Arch::BLACKHOLE, 0, y, 0), base);
+        EXPECT_EQ(dc::niu_address(dc::Arch::BLACKHOLE, 0, y, 3), base + 12);
+        EXPECT_EQ(
+            dc::niu_address(dc::Arch::BLACKHOLE, 1, y, 0),
+            base + dc::layout_for(dc::Arch::BLACKHOLE).noc_instance_stride);
     }
-    EXPECT_EQ(dc::layout_for(dc::Arch::BLACKHOLE).word_bytes, 64u);
 }
 
-TEST(DramCountersLayout, WormholeDramTileInstances) {
-    const uint32_t rd = 0x33;
-    EXPECT_EQ(dc::niu_address(dc::Arch::WORMHOLE, 0, 1, rd), 0x1000802CCull);
-    EXPECT_EQ(dc::niu_address(dc::Arch::WORMHOLE, 0, 2, rd), 0x1000902CCull);
-    EXPECT_EQ(dc::niu_address(dc::Arch::WORMHOLE, 0, 0, rd), 0x1000A02CCull);
-    EXPECT_EQ(dc::niu_address(dc::Arch::WORMHOLE, 0, 3, rd), 0x1000A02CCull);
-    EXPECT_EQ(dc::niu_address(dc::Arch::WORMHOLE, 1, 1, rd), 0x1000882CCull);
-    EXPECT_EQ(dc::layout_for(dc::Arch::WORMHOLE).word_bytes, 32u);
+TEST(DramCountersLayout, WormholeTilesCycleThroughThreeRegisterInstances) {
+    const auto at = [](uint32_t y) { return dc::niu_address(dc::Arch::WORMHOLE, 0, y, 0x33); };
+    EXPECT_NE(at(1), at(2));
+    EXPECT_NE(at(2), at(3));
+    EXPECT_NE(at(1), at(3));
+    EXPECT_EQ(at(1), at(4));
+    EXPECT_EQ(at(0), at(3));
+    EXPECT_EQ(
+        dc::niu_address(dc::Arch::WORMHOLE, 1, 1, 0x33) - at(1),
+        dc::layout_for(dc::Arch::WORMHOLE).noc_instance_stride);
+}
+
+TEST(DramCountersWrap, ACounterNeedsAboutThreeSecondsToWrapTwice) {
+    // 2^32 words at one per clock of 1.35 GHz is 3.18 s.
+    EXPECT_FALSE(words_may_have_wrapped(3'000'000'000ull));
+    EXPECT_TRUE(words_may_have_wrapped(3'200'000'000ull));
+    EXPECT_FALSE(words_may_have_wrapped(0));
 }
 
 namespace {

@@ -12,8 +12,7 @@ words. It runs in slow dispatch, once with the option off and once with it on, t
       --expect-read-bytes 262144 --expect-write-bytes 131072
 
 Wormhole check: same example and expectations, add --arch wormhole (32 B words). The script prints the word size
-implied by the measured words, expected bytes / measured words, which is 32 on Wormhole and 64 on Blackhole; another
-value points at the word size in the arch table, not at the capture.
+implied by the measured words.
 
 Run it on an otherwise idle card, from the tt-metal root. The device is opened only by the example.
 """

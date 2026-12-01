@@ -34,21 +34,8 @@ constexpr int kCalibrationPairs = 3;
 constexpr int kCouplingReads = 64;
 constexpr auto kCalibrationGap = std::chrono::milliseconds(20);
 
-// One read counter and the two write data counters are enough for a traffic number; fewer registers means fewer
-// reads, and every read of a tile is itself counted by it.
-struct Captured {
-    NocCounter counter;
-    const char* name;
-    bool read;
-};
-constexpr Captured kCaptured[] = {
-    {NocCounter::SLV_RD_DATA_WORD_SENT, "SLV_RD_DATA_WORD_SENT", true},
-    {NocCounter::SLV_NONPOSTED_WR_DATA_WORD_RECEIVED, "SLV_NONPOSTED_WR_DATA_WORD_RECEIVED", false},
-    {NocCounter::SLV_POSTED_WR_DATA_WORD_RECEIVED, "SLV_POSTED_WR_DATA_WORD_RECEIVED", false},
-};
-
-const Captured* captured(NocCounter counter) {
-    for (const Captured& c : kCaptured) {
+const dc::CapturedCounter* captured(NocCounter counter) {
+    for (const dc::CapturedCounter& c : dc::captured_counters) {
         if (c.counter == counter) {
             return &c;
         }
@@ -83,6 +70,7 @@ struct DeviceState : host_capture::FamilyState {
     Coupling coupling;
     std::vector<std::pair<uint32_t, uint32_t>> tiles;  // translated x, y
     std::vector<uint32_t> tile_noc0_y;                 // selects the NIU register instance of the tile
+    std::vector<uint32_t> tile_channel;                // the DRAM channel the tile belongs to
     std::vector<uint32_t> tile_reads;                  // register reads issued to each tile so far
     std::vector<double> idle_per_pair;
     std::vector<double> idle_per_second;
@@ -455,12 +443,17 @@ bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
     const auto arch = arch_of(ctx.get_cluster().arch());
     std::vector<std::pair<uint32_t, uint32_t>> tiles;
     std::vector<uint32_t> noc0_y;
+    std::vector<uint32_t> channel;
     if (arch) {
         const auto& soc_desc = ctx.get_cluster().get_soc_desc(chip);
-        for (const auto& core : soc_desc.get_cores(tt::CoreType::DRAM, tt::CoordSystem::NOC0)) {
-            const auto translated = soc_desc.translate_coord_to(core, tt::CoordSystem::TRANSLATED);
-            tiles.emplace_back(translated.x, translated.y);
-            noc0_y.push_back(core.y);
+        const auto channels = soc_desc.get_dram_cores();
+        for (uint32_t ch = 0; ch < channels.size(); ch++) {
+            for (const auto& core : channels[ch]) {
+                const auto translated = soc_desc.translate_coord_to(core, tt::CoordSystem::TRANSLATED);
+                tiles.emplace_back(translated.x, translated.y);
+                noc0_y.push_back(soc_desc.translate_coord_to(core, tt::CoordSystem::NOC0).y);
+                channel.push_back(ch);
+            }
         }
     }
     const auto plan = arch ? make_plan(*arch, static_cast<uint32_t>(tiles.size())) : std::nullopt;
@@ -475,6 +468,7 @@ bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
     st.plan = *plan;
     st.tiles = std::move(tiles);
     st.tile_noc0_y = std::move(noc0_y);
+    st.tile_channel = std::move(channel);
     st.tile_reads.assign(st.tiles.size(), 0);
     if (dc::controller_layout_for(st.plan.arch).register_window != 0) {
         st.controller_state = controller_state_path(ctx, chip);
@@ -531,16 +525,17 @@ void close_launch(
     const Reading& after,
     uint32_t flags) {
     const uint64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(after.time - before.time).count();
+    const uint32_t tile_flags = flags | (words_may_have_wrapped(elapsed_ns) ? FLAG_WORDS_MAY_HAVE_WRAPPED : 0u);
     const std::vector<Delta> deltas = diff(st.plan, st.coupling, before, after);
     host_capture::write_log(TRAFFIC_LOG, dc::TRAFFIC_HEADER, [&](std::ostream& out) {
         for (const Delta& d : deltas) {
-            out << chip << "," << launch.program_id << "," << launch.seq << "," << flags << "," << elapsed_ns << ","
-                << st.tiles[d.tile].first << "," << st.tiles[d.tile].second << "," << d.noc << ","
-                << counter_name(d.counter) << "," << d.words << "," << d.self_words << "\n";
+            out << chip << "," << launch.program_id << "," << launch.seq << "," << tile_flags << "," << elapsed_ns
+                << "," << st.tile_channel[d.tile] << "," << st.tiles[d.tile].first << "," << st.tiles[d.tile].second
+                << "," << d.noc << "," << counter_name(d.counter) << "," << d.words << "," << d.self_words << "\n";
         }
         if (deltas.empty()) {
-            out << chip << "," << launch.program_id << "," << launch.seq << "," << flags << "," << elapsed_ns
-                << ",-1,-1,-1,NONE,0,0\n";
+            out << chip << "," << launch.program_id << "," << launch.seq << "," << tile_flags << "," << elapsed_ns
+                << ",-1,-1,-1,-1,NONE,0,0\n";
         }
     });
     try {
@@ -564,6 +559,10 @@ uint32_t launch_flags(bool overlapped, bool settled, uint32_t extra_flags) {
     return (overlapped ? FLAG_OVERLAPPED : 0u) | (settled ? 0u : FLAG_UNSETTLED) | extra_flags;
 }
 
+bool words_may_have_wrapped(uint64_t elapsed_ns) {
+    return elapsed_ns * dc::MAX_AICLK_MHZ >= (uint64_t{1} << 32) * 1000;
+}
+
 std::optional<Plan> make_plan(dc::Arch arch, uint32_t num_tiles) {
     const dc::Layout layout = dc::layout_for(arch);
     if (layout.niu_base == 0 || layout.word_bytes == 0) {
@@ -573,7 +572,7 @@ std::optional<Plan> make_plan(dc::Arch arch, uint32_t num_tiles) {
     plan.arch = arch;
     plan.num_tiles = num_tiles;
     plan.num_nocs = layout.num_nocs;
-    for (const Captured& wanted : kCaptured) {
+    for (const dc::CapturedCounter& wanted : dc::captured_counters) {
         for (const auto& entry : llk::perf::noc::noc_counters) {
             if (entry.counter == wanted.counter) {
                 plan.counters.push_back(wanted.counter);
@@ -581,24 +580,24 @@ std::optional<Plan> make_plan(dc::Arch arch, uint32_t num_tiles) {
             }
         }
     }
-    if (plan.counters.size() != std::size(kCaptured)) {
+    if (plan.counters.size() != std::size(dc::captured_counters)) {
         return std::nullopt;
     }
     return plan;
 }
 
 bool is_read_counter(NocCounter counter) {
-    const Captured* c = captured(counter);
+    const dc::CapturedCounter* c = captured(counter);
     return c != nullptr && c->read;
 }
 
 bool is_write_counter(NocCounter counter) {
-    const Captured* c = captured(counter);
+    const dc::CapturedCounter* c = captured(counter);
     return c != nullptr && !c->read;
 }
 
 std::string counter_name(NocCounter counter) {
-    const Captured* c = captured(counter);
+    const dc::CapturedCounter* c = captured(counter);
     return c != nullptr ? c->name : "UNDEF";
 }
 

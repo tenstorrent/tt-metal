@@ -27,8 +27,12 @@ using host_capture::FLAG_OVERLAPPED;
 using host_capture::FLAG_SERVICE_ACTIVE;
 using llk::perf::dram::FLAG_INTERVAL_WRAPPED;
 using llk::perf::dram::FLAG_UNSETTLED;
+using llk::perf::dram::FLAG_WORDS_MAY_HAVE_WRAPPED;
 
 uint32_t launch_flags(bool overlapped, bool settled, uint32_t extra_flags);
+
+// A 32-bit tile counter can have wrapped twice or more in a window this long, which the wrapped delta cannot show.
+bool words_may_have_wrapped(uint64_t elapsed_ns);
 
 // The longest controller interval, and the shortest time it can take (at a 2 GHz memory clock).
 inline constexpr uint32_t CONTROLLER_INTERVAL = 0xFFFFFFFFu;
