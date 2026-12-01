@@ -440,13 +440,13 @@ def test_io_trace_and_cache(device):
 
 
 # ---------------------------------------------------------------------------------------------- weights
-@pytest.mark.parametrize("kind", ["dram_i_n256", "dram_ws", "dram_i_n1000", "l1_i", "row_major", "fp32",
+@pytest.mark.parametrize("kind", ["dram_i_n256", "dram_ws", "dram_i_n1100", "l1_i", "row_major", "fp32",
                                   "dram_hs"])
 def test_io_weight_kinds(device, kind):
     """plain ttnn weights: read in place (DRAM interleaved with ceil(N / 32) % 8 == 0, DRAM WIDTH_SHARDED); any other
     weight is refused by matmul with the prepare_weight call that converts it once (through the host)."""
     K = K0
-    N = 1000 if kind == "dram_i_n1000" else 1024
+    N = 1100 if kind == "dram_i_n1100" else 1024  # 1100: 35 tiles, not a multiple of 8 (1000 is 32 tiles: in place)
     torch.manual_seed(0)
     w_t = torch.randn(K, N) / math.sqrt(K)
     mc, layout, dt = ttnn.DRAM_MEMORY_CONFIG, ttnn.TILE_LAYOUT, ttnn.bfloat8_b

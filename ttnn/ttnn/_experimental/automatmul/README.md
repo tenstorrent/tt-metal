@@ -33,7 +33,7 @@ y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc,            
 
 | | native | converted (one op) |
 |---|---|---|
-| activation `a` | `[..., M, K]` bf16 TILE 32x32 (8/16x32 at M <= 32), DRAM / L1 interleaved, L1 width / height / block sharded (any grid, COL_MAJOR width, uneven last shard); leading dims folded into M as a view | bf8 / bf4 / fp32 (typecast), ROW_MAJOR (tilize), other tiles (retile), DRAM sharded / L1 block COL_MAJOR / ND sharded (to interleaved), `transpose_a` |
+| activation `a` | `[..., M, K]` bf16 TILE 32x32 (8/16x32 at M <= 32), DRAM / L1 interleaved, L1 width / height / block sharded (any grid, COL_MAJOR width, uneven last shard); leading dims folded into M as a view | bf8 / bf4 / fp32 (typecast), ROW_MAJOR (tilize), 16x32 tiles above M = 32 (retile), DRAM sharded / L1 block COL_MAJOR / ND sharded (to interleaved), `transpose_a` |
 | weight | `prepare_weight` (torch `[K, N]`, `K % 32 == 0`, any N; bf16 / bf8 / bf4), or a ttnn DRAM WIDTH_SHARDED / DRAM interleaved (`ceil(N/32) % 8 == 0`) weight read in place | anything else through `prepare_weight(device, w)` once (host): `transpose_b=True`, L1, other N, row-major, fp32 |
 | output | bf16 / fp32, tiles of the input's height, DRAM (default) / L1 interleaved, L1 sharded with a spec or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec | bf8 / bf4 (typecast), DRAM sharded, L1 block COL_MAJOR (to_memory_config), a preallocated output of another dtype / placement / layout (copy), `untilize_out` |
 | epilogue | fused activation (`activation=` or `program_config.fused_activation`; see "Fused activation"), SwiGLU on a paired weight | `bias` (`ttnn.add` after the matmul, the activation after it: `act(a W + b)`) |
@@ -50,6 +50,8 @@ y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc,            
   interleaved with `ceil(N/32) % 8 != 0`): `prepare_weight(device, w[, transpose_b=True])` converts it once;
 * `K % 32 != 0` (at `prepare_weight`);
 * `global_cb` (the DRAM prefetcher) and `sub_device_id`: the programs use the whole worker grid;
+* 8x32-tile inputs above M = 32 (or with no 8-row plan for the weight) and tile widths other than 32: ttnn's device
+  untilize returns wrong data for those tiles (measured 2026-12-01), so they are not retiled; pass 16x32 or 32x32;
 * integer input or output dtypes; rank-1 inputs; an `output_tile` other than the input's tile height x 32;
 * L1 height / block-sharded output configs without a shard spec; DRAM block sharding (ttnn has none);
 * a bias with `activation="swiglu"`; a preallocated output whose shape is not `[..., M, N]`.
