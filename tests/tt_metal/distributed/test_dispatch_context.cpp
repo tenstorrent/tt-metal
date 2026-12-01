@@ -410,10 +410,10 @@ TEST_F(DispatchContextFixture, DispatchKernelsRunWhenWindowIsSmall) {
         auto probe = MeshBuffer::create(dram_global, dram, mesh.get());
         std::vector<uint32_t> src(page_size / sizeof(uint32_t));
         std::iota(src.begin(), src.end(), 100 * (session + 1));
-        EnqueueWriteMeshBuffer(mesh->mesh_command_queue(), probe, src);
-        Finish(mesh->mesh_command_queue());
+        EnqueueWriteMeshBuffer(mesh->mesh_command_queue(0), probe, src);
+        Finish(mesh->mesh_command_queue(0));
         std::vector<uint32_t> dst;
-        ReadShard(mesh->mesh_command_queue(), dst, probe, MeshCoordinate(0, 0));
+        ReadShard(mesh->mesh_command_queue(0), dst, probe, MeshCoordinate(0, 0));
         EXPECT_EQ(dst, src) << "fast-dispatch DRAM round trip failed in session " << session;
         probe.reset();
         ASSERT_NO_THROW(experimental::DispatchContext::get().terminate_fast_dispatch(mesh.get()))

@@ -345,7 +345,7 @@ TEST_F(GlobalSemaphoreMetal2Test, StopFlagSeenThroughValue) {
 // follows the binding when Program::update_program_run_args switches semaphores.
 TEST_F(GlobalSemaphoreMetal2Test, AddressMatchesHostAndFollowsTheBinding) {
     auto& mesh_device = *devices_.at(0);
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     auto first = CreateGlobalSemaphore(mesh_device, CoreRangeSet(CoreRange(kHub)), 0);
     auto second = CreateGlobalSemaphore(mesh_device, CoreRangeSet(CoreRange(kHub)), 0);
     ASSERT_NE(first.address(), second.address());

@@ -138,7 +138,7 @@ void time_read_issue(benchmark::State& state, const std::shared_ptr<MeshBuffer>&
             break;
         }
     }
-    auto& cq = mesh_device().mesh_command_queue();
+    auto& cq = mesh_device().mesh_command_queue(0);
     double total_s = 0;
     for ([[maybe_unused]] auto _ : state) {
         const auto start = std::chrono::steady_clock::now();

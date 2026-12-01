@@ -2484,12 +2484,12 @@ TEST_F(MeshSocketTest, PerCoreSocketAllocatesOnlyOnEndpointDevice) {
         const DeviceAddr fifo_addr = experimental::per_core_allocation::get_per_core_address(
             *recv_socket.get_data_buffer(), endpoint_device, receiver_core);
         std::vector<receiver_socket_md> recv_config;
-        ReadShard(mesh_device_->mesh_command_queue(), recv_config, recv_socket.get_config_buffer(), endpoint_device);
+        ReadShard(mesh_device_->mesh_command_queue(0), recv_config, recv_socket.get_config_buffer(), endpoint_device);
         ASSERT_EQ(recv_config.size(), 1u);
         EXPECT_EQ(recv_config[0].fifo_addr, fifo_addr);
 
         std::vector<uint8_t> sender_config;
-        ReadShard(mesh_device_->mesh_command_queue(), sender_config, send_socket.get_config_buffer(), endpoint_device);
+        ReadShard(mesh_device_->mesh_command_queue(0), sender_config, send_socket.get_config_buffer(), endpoint_device);
         ASSERT_GE(sender_config.size(), sizeof(sender_socket_md));
         sender_socket_md sender_md{};
         std::memcpy(&sender_md, sender_config.data(), sizeof(sender_socket_md));

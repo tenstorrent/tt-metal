@@ -1598,7 +1598,7 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryRegion) {
         host_buffer,
         /*map_to_noc=*/true);
     ASSERT_TRUE(pinned_shared);
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     for (const auto& coord : coord_range) {
         auto clear_transfer = distributed::ShardDataTransfer{coord}
                                   .host_data(static_cast<void*>(zeros.data()))

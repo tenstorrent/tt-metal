@@ -292,7 +292,7 @@ TEST_F(L1EccHaltTest, DbeInWordOfLoggedSbeInterrupts) {
     distributed::MeshWorkload workload;
     auto zero = distributed::MeshCoordinate(0, 0);
     workload.add_program(distributed::MeshCoordinateRange(zero, zero), std::move(program));
-    auto& cq = devices_[0]->mesh_command_queue();
+    auto& cq = devices_[0]->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, workload, false);
 
     std::vector<uint32_t> result(2, 0);
