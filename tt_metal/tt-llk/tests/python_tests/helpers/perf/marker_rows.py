@@ -48,3 +48,17 @@ def marker_row(run, risc, marker_id, time, data, core=(1, 2), device=0):
         "record_time": time,
         "data": data,
     }
+
+
+LOG_HEADER = (
+    "PCIe slot, core_x, core_y, RISC processor type, timer_id, time[cycles since reset], data, run host ID, "
+    "trace id, trace id counter, zone name, type, source line, source file, meta data"
+)
+
+
+def write_device_log(path, arch, lines):
+    path.write_text(
+        f"ARCH: {arch}, CHIP_FREQ[MHz]: 1350, Max Compute Cores: 120\n{LOG_HEADER}\n"
+        + "\n".join(lines)
+        + "\n"
+    )
