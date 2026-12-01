@@ -137,6 +137,8 @@ def run_child(case, out_path):
                         "kwargs": kwargs,
                         "run": run,
                         "span_cycles": prof.span,
+                        "busiest_cluster_span_cycles": prof.busiest_cluster_span,
+                        "start_spread_cycles": prof.start_spread,
                         "fw_span_cycles": prof.fw_span,
                         "n_cores": prof.n_cores,
                         "tiles": ntiles,
@@ -174,6 +176,8 @@ def run_child(case, out_path):
                     res.update(
                         {
                             "span_cycles": prof.span,
+                            "busiest_cluster_span_cycles": prof.busiest_cluster_span,
+                            "start_spread_cycles": prof.start_spread,
                             "fw_span_cycles": prof.fw_span,
                             "n_cores": prof.n_cores,
                             "cyc_per_tile_per_cluster": (
@@ -315,6 +319,8 @@ def main():
         "memcfg",
         "run",
         "span_cycles",
+        "busiest_cluster_span_cycles",
+        "start_spread_cycles",
         "fw_span_cycles",
         "n_cores",
         "tiles",
