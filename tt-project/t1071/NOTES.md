@@ -47,3 +47,8 @@ State at 2026-11-30 19:54 PST (run 3882).
   choice (load time, which lengths a box holds, the audio trace guard). The tree already has what it needs
   (the warm prompts, `encode_prompt`, `_warm_prompt_encoder_envelope`). Coarser token padding is rejected: it
   removes no rung compile, slows every encode, and identical output is unproven. No device job ran in this task.
+- Why task #1070's 10 s clips (9.71 s off, 9.42 s on a hit) are slower than task #1065's 9.06 s: its driver kept the
+  tree's own ladder (`packed sequence 77527 -> bucket 82688`, run.log of `aa4c97ba9e6b-reuse10`), task #1065's used
+  serving's 2048-row ladder (`77704 -> bucket 77824`). Forwards 2.19 / 2.09 / 2.09 / 1.44 against 1.98 / 1.86 / 1.86 /
+  1.38 s. The reuse saving is the encoder's (0.36 -> 0.02 s) and does not depend on the rung.
+- Hand-off of run 3888: status done, nothing pushed (`no_push`), obligation o350 receipted.
