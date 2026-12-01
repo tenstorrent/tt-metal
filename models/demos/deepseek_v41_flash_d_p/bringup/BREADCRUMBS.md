@@ -1356,3 +1356,35 @@
   P1.Z).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate HG.1 --spec $BRINGUP_SPEC --check`; knobs
   JITTER_N / JITTER_MIN_N / JITTER_CELLS / JITTER_BUDGET_S / JITTER_RAW (default /tmp/hg1_section_jitter.json).
+
+## GH.1 (perf, attempt 1, 2026-12-01): the exposed history gathers of a packed chunk (plan per region, then fix)
+- Expected saving per chunk (written before measuring): device critical path -3 to -5 ms at 4x2k 1M / 4x1792s 786k
+  (HG.1: 7.8 / 5.8 ms exposed, about half in the layer-1 region and the rest beside the index-key / top-k regions),
+  -0.3 to -0.6 ms at 4x2k 131k (1.0 exposed); serial gathers moved to the table add back ~1/2.4 of the overrun they
+  replace. Host: ~0 (planning only, once a chunk, < 0.1 ms).
+- Needs the full 21-layer load because the plan spans every region of layers 0-20 at real 131k-1M slot histories
+  (pieces, key sends, top-k / decode regions all depend on them); one resident load serves the probe and every A/B
+  side (call-time switches through packed_common.switch, code reloaded in place).
+- Measured first (tests/perf/test_gh1_gather_plan.py, one load): per region, the planned history and index-key send
+  pieces next to the stamps. The exposed regions (attn 1 3.0 ms, attn 5 1.5, tails 2 0.9, attn 3 0.8, attn 9 0.9 at
+  1M; attn 1 0.97 at 131k) are where owned_keys.Keys.make_plan laid the PB.KR key sends on top of a history plan that
+  already filled the region's cover (DS41-433). The owned sends run at the alone rate beside the decodes / top-k too,
+  so the "beside-DRAM 2x" premise of DS41-337 (high_bw_all_gather) does not apply to the PB.HG path.
+- Change: setting GATHER_PLAN (letters; on = gather_hide.GATHER_PLAN_ON = "b"; off = before). b = one
+  earliest-deadline plan for history and key pieces in the same per-region budget (gather_hide._long_plan
+  place_joint; Keys.demand / use_plan); at short histories Keys.make_plan(spread=True). c = remainders serially at
+  the reader instead of overrunning; a = decodes' cover 1.0x, block-select top-k 0.6 ms. The same bytes at the same
+  rows (only when / beside what each piece is sent).
+- A/B (two rounds, one load each, walls median of 12 / 16): b -0.3 / -0.2 (131k), -3.1 / -2.4 (1M), -2.9 / -2.8
+  (786k) ms; bc / abc / ab within 0.5 ms of b; c alone 0 (an owned send serially costs what its overrun did). Default
+  b. Stamped exposure 7.9 -> 4.2 (1M), 5.7 -> 3.4 (786k), 1.0 -> 0.4 (131k). What is left at 1M is source 2: ~10 ms
+  of sends before layer 2 against ~7.4 ms of compute to hide them (next lever: layer 0 / 1 MoE as regions).
+- (d) no: the column's 9 of 10 cores are the owned send's home + 4 x 2 link ports; the rate is the links'.
+- Gotchas: a new setting is not in bringup/hooks.py batch_call_settings (outside this step's paths): a run that sets
+  DS41_GATHER_PLAN in its environment needs its own load. In one load use packed_common.switch, as the probe does. The
+  resident runner may drop a test helper module from sys.modules: import_module, then reload in a try.
+- Rule 20: per-chunk values touched: the pieces' row ranges and their regions. They are host plan values that reach
+  the device as the owned send's common value slots (tt/owned_gather.OwnedSend: one program a geometry), as before;
+  no program-cache key gained a per-chunk value (probe: 0 program builds during every side's rounds).
+- Re-run: report results/GH.1_report.md ("Re-run"); gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate
+  GH.1 --spec $BRINGUP_SPEC --check`.

@@ -1,0 +1,76 @@
+{
+ "used": [
+  {
+   "id": "DS41-432",
+   "how": "judged the gathers by gather_hide stamps per region (not the rt history_gather section) and started from its layer 1 / 3 / 5 / 9 exposure",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-331",
+   "how": "measured exposure with device clock stamps (stalls + past), the probe runs no rt profiler",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-337",
+   "how": "tested its serial-vs-overrun premise as fix (c); it does not hold for the owned (PB.HG) sends",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-382",
+   "how": "(d): the region's compute ops must stay on the 11 x 10 sub-device, so the gather column cannot widen",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-315",
+   "how": "(d): 2 fabric links a direction is the max, the owned send already uses 2",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-337",
+   "evidence": "GH.1 stamps (tests/perf/test_gh1_gather_plan.py, results/GH.1_report.md): for the owned sends (PACKED_HIST_OWNED=on, the default) a send beside the DRAM-bound decodes runs at the alone rate (4.60 ms planned ended 0.20 past 3.73 ms of decodes at 1M) and serial costs the same as its overrun (GATHER_PLAN=c: walls +1.1 / -0.1 ms); the 2x / 2.4x factors are the high_bw_all_gather path's only",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "owned_keys.Keys.make_plan places the PB.KR key sends without gather_hide's per-region cover (now DS41-433)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the change only re-plans when and beside which compute the same pieces are sent (same bytes, same rows)"
+  }
+ ],
+ "cited_only": [
+  "DS41-433"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GH.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T16:28:40",
+  "head": "0f7b5ead720",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GH.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GH.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GH.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gh1_gather_plan.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/owned_keys.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

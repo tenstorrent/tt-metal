@@ -1329,3 +1329,44 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   by the gate). validate: valid. Order GH.1 -> C12.1 -> CL.1; resume --until CL.1 (owner's --until C12.1 + the cleanup).
 - Framework: agents/bringup-engineer.md was missing the 2026-12-01 native C++ rule (the hand-off said it was added; only
   the core rule was): added as rule 21.
+- 15:5x resident runner up (tmux res; ready after 15 s; RAM 45 GiB used). Orchestrator `resume --until CL.1 --attempts 3`
+  in tmux orch (log runs/run1/orchestrator.log): HG.1 reused (same code), GH.1 attempt 1 started. Watch armed; 15-minute
+  guard (session cron) armed; Stop hook present.
+- 16:0x OWNER extended CL.1 (still one task after GH.1, GH.1 not interrupted): kill the unused MoE paths on both branches
+  (MOE_IMPL=flat, MOE_BLOCK_SRC=carried / main; only block + block stays), first moving the default path's dependencies
+  out (mesh_plan from combine_rf; the block's routed-weight cache naming, no rebuild), then reverting the stock edits only
+  they kept (moe_grouped_topk fp32_selection; generic_op one-element io, freeze_program_hashes) unless the default needs one;
+  plus the three prepared-program parts. Overseer greps (batching): mesh_plan also used by snapshot_send / tail_send /
+  window_send (default serving senders; added to the brief); dispatch, combine, offset_cumsum (9 models),
+  prepare_chunk_recurrence (glm53) and flat_routed_expert_ttnn (glm53 experts_ag.py) have other users: KEEP by the owner's
+  own condition; unified_routed_expert_ffn and moe_ag have none: delete. Cache master is on /data (quota, read-only for
+  us): the new name reads the existing .moe_main. files as an alias, no rename. Gate adds: build, layer-level before/after
+  identity (single 8192 + packed 4x2k, first layers covering every kind, repeat) + weight-cache misses 0, cross-branch
+  (+ repeat = determinism), packed fast tier, cold no-rebuild; model_bringup side checked from the worktree and verified by
+  the gate's record check. Patch: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/pending/CL.1_extended.yaml; pause
+  requested (stops before C12.1); apply, validate, commit, resume then.
+- 16:1x OWNER queued GE.1 (device-side gather engine; after C12.1; GH.1 first, not interrupted): one persistent gather
+  kernel a chunk, static deadline-sorted piece table built at chunk start (runtime data, no per-layout builds), semaphore
+  pacing with back-off regions, lockstep across chips, native C++; placement column 11 vs row 0 measured (row 0 = 12x9
+  matmul grid + re-tune). Overseer decisions: row 0 and its re-tune only for PACKED chunks (single requests must stay
+  bit-identical to model_bringup; if it cannot be confined, stop at the measurement for the owner); call-time switch, one
+  load, A/B test records exposed / wall gains at 786k and 1M (> 0), compute not worse, outputs identical; gate adds
+  cross-branch, fast tier, packed ladders, cold no-rebuild. Order at the pause: GH.1 -> C12.1 -> GE.1 -> CL.1 (gather work
+  first, as for GH.1; CL.1 deps GH.1 only). Patch: pending/GE.1.yaml.
+- 16:2x OWNER addendum to GE.1 (placement): measure column 11 vs row 0 beside every region type (2D / 1D mcast matmuls,
+  bmm, grouped_matmul; MoE head / dispatch / experts / combine; sparse_sdpa, ring indexer; mhc_pre / mhc_post, split
+  rms_norm; index-key decode): engine rate, compute slowdown, NoC per side; row 0 moves the 2D in1 sender row to row 1.
+  Added to pending/GE.1.yaml (gate: ge_region_types_measured >= 7: the seven region types listed).
+- 16:1x OWNER: "don't touch MoE; only attention and projections". Read as: GH.1 / GE.1 change only attention and
+  projection ops (and the gather machinery); no MoE block code, planners, grids, max_grid or tables; no gathers scheduled
+  into MoE regions; stop and report if a fix needs MoE. Note OV-103 (GH.1, GE.1). GH.1's diff so far: gather_hide.py,
+  owned_keys.py, settings.py only (no MoE). pending/GE.1.yaml: row-0 grid + re-tune limited to attention / projections
+  (packed chunks only); placement measured beside projections, attention + indexer, index-key decode (MoE, mhc and
+  rms_norm regions dropped); gate ge_region_types_measured >= 3. CL.1 unchanged (deletes only the unused MoE paths, by
+  the owner's earlier order; the shipped block is untouched there except the cache-name alias).
+- 16:2x GH.1 KNOWLEDGE CONTRADICTED DS41-337 ("a gather on column 11 runs ~2.4x slower than serial, ~2x slower again
+  beside a DRAM-bound step"): GH.1's stamps say that for the owned sends (PACKED_HIST_OWNED=on, the default) a send
+  beside the DRAM-bound decodes runs at the alone rate (4.60 ms planned, ended 0.20 ms past 3.73 ms of decodes at 1M),
+  and serial costs the same as the overrun (GATHER_PLAN=c: walls +1.1 / -0.1 ms); the 2x / 2.4x factors hold only for
+  the high_bw_all_gather path. Told the owner. Relevant to GE.1 (its back-off premise and placement); GE.1 reads
+  GH.1_report.md first; entry re-checked at the run end or when GH.1 lands.

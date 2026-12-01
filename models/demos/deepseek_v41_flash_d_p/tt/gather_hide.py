@@ -321,6 +321,28 @@ def long_on() -> bool:
     return settings.get("PACKED_LONG_HIDE") == "on"
 
 
+# GH.1 (GATHER_PLAN, OWNER 2026-12-01): the plan's fixes, letters (settings.py GATHER_PLAN). Measured (results/
+# GH.1_report.md, stamps per region at 4x2k 131k / 1M, 4x1792s 786k): the exposed regions were the ones the index-key
+# send pieces (PB.KR, tt/owned_keys.Keys.make_plan) were laid on top of a history plan that had already filled their
+# cover (attn 1: +3.4 ms of key sends beside a 1.6 ms cover, attn 3 / 5 / 9 +1-2 ms, tails 2 a 1.4 ms piece beside
+# 0.2 ms of compute); the owned sends (PB.HG) run on the gather column at the alone rate beside the decodes and the
+# top-k too (the dec region's 4.6 ms of planned sends ended 0.19 ms past its 3.73 ms of decodes at 1M).
+# what GATHER_PLAN=on means: (b) only. One load, walls median of 12 / 16 runs, off -> b: 4x2k 131k -0.3 / -0.2 ms,
+# 4x2k 1M -3.1 / -2.4, 4x1792s 786k -2.9 / -2.8; bc / abc / ab within 0.5 ms of b (c: an owned send serially costs
+# what its overrun did, the column's alone rate either way; a: 786k stamps -0.7 ms, walls flat)
+GATHER_PLAN_ON = "b"
+DEC_COVER_A = 1.0  # (a) the decodes' region: the owned sends there at the alone rate, cover = the decodes' estimate
+TOPK_COVER_A = 0.6  # (a) the block pre-selected top-k's region: 0.62-0.64 ms of steps at 786k-1M, 0 past beside 0.49
+# (b) at most this many gathers (history + key pieces) a region of the joint plan
+REGION_GATHERS_JOINT = {"attn": 3, "dec": 4, "topk": 2, "tails": 1}
+
+
+def plan_flags() -> str:
+    """GATHER_PLAN's letters ("" = the plan before GH.1)."""
+    v = str(settings.get("GATHER_PLAN"))
+    return GATHER_PLAN_ON if v == "on" else ("" if v == "off" else v)
+
+
 def _balance(items: list, slots: list, chunk: int) -> dict:
     """{region key: items} of one source (``slots``: [(key, weight)]): the largest histories first, each to the region
     with the least gathered rows a unit of weight after taking it (a gather's time grows with its rows); within a
@@ -376,6 +398,8 @@ class Hide:
         engram = getattr(m, "engram", None) or {}
         self.dec_layer = min(engram) if engram else None  # (the index keys are decoded at this layer's engram wait)
         self.dec_done = False
+        self.flags = plan_flags()  # GH.1 (GATHER_PLAN)
+        self.kplan = None  # GH.1 (b): the key send pieces of the joint plan {region key: [(source, a, b)]}
         # PB.6L: the pieces' plan over every cover region (``_long_plan``) when an item is longer than one attention
         # phase hides whole (a ~1M lane); shorter histories keep PB.3H's plan (whole items: no piece, pack or region
         # beyond it; 4 x 2k at 139k A/B: the pieces' plan +1.0 ms wall, PB.3H's 0)
@@ -487,7 +511,33 @@ class Hide:
         self.attention(self.dec_layer, steps, key=("dec",))
         keys = getattr(self.oc, "keys", None)
         if keys is not None:  # PB.KR: the decoded histories' key sends, as pieces over the regions before each reader
-            keys.make_plan(self.order, self.dec_layer, self.oc.model.index_sources())
+            if self.kplan is not None:  # GH.1 (b): the joint plan's pieces (made with the history pieces)
+                keys.use_plan(self.kplan, self.oc.model.index_sources())
+            else:
+                keys.make_plan(self.order, self.dec_layer, self.oc.model.index_sources(), spread="b" in self.flags)
+                if "c" in self.flags and self.long:
+                    self._trim_keys(keys)
+
+    def _trim_keys(self, keys) -> None:
+        """GH.1 (c) without (b): each region's key pieces cut to the cover the history plan left there; the rest sent
+        serially at the source's indexer (Keys.finish), not past the region's compute."""
+        pos = {k: t for t, k in enumerate(self._order)}
+        left = dict(self.cover_left)
+        for key in sorted([k for k in keys.plan if k in pos], key=lambda k: pos[k]):
+            keep = []
+            for s, a, b in keys.plan[key]:
+                per = keys.ms_a_row(s)
+                room = left.get(key, 0.0) - GATHER_FIXED_MS
+                take = b - a if room >= (b - a) * per else max(0, int(room / per) // 32 * 32)
+                if take >= MIN_PIECE_ROWS or take == b - a:
+                    keep.append((s, a, a + take))
+                    left[key] = left.get(key, 0.0) - GATHER_FIXED_MS - take * per
+                else:
+                    take = 0
+                if a + take < b:
+                    keys.plan.setdefault(("serial", s), []).append((s, a + take, b))
+            keys.plan[key] = keep
+        LAST_PLAN["keys"] = {str(k): list(v) for k, v in keys.plan.items()}
 
     def _key_gathers(self, key) -> list:
         """PB.KR (PACKED_KEYS_OWNED=on): region ``key``'s index-key send pieces [(lane, fn(sub), est ms)]."""
@@ -637,7 +687,8 @@ class Hide:
 
                     t = max(ix._kbuf)
                     if use_block_select(ix, ix.kv_len_of(top, t), t, packed=True):
-                        cover[("topk", i)] = min(cover[("topk", i)], BSEL_TOPK_COVER_MS)
+                        bsel = TOPK_COVER_A if "a" in self.flags else BSEL_TOPK_COVER_MS
+                        cover[("topk", i)] = min(cover[("topk", i)], bsel)
             if self.dec_layer == i:
                 order.append(("dec",))
             order.append(("attn", i))
@@ -654,7 +705,7 @@ class Hide:
                     lo, _ = index_keys._span(c.index_k, r.start)
                     wide = lo >= index_keys.DECODE_WIDE_ROWS
                     us += lo / (DEC_ROWS_US_WIDE if wide else DEC_ROWS_US_NARROW)
-            cover[("dec",)] = DEC_COVER * us / 1e3
+            cover[("dec",)] = (DEC_COVER_A if "a" in self.flags else DEC_COVER) * us / 1e3
 
         def allowed(key, s: int) -> bool:
             if key[0] == "attn":
@@ -699,6 +750,66 @@ class Hide:
                     unplaced.append((j, a, h))
             return lplan, unplaced, left
 
+        # GH.1 (b): the index-key sends (PB.KR) in the same budget: {source: (rows an owner, ms a row)}; a source's key
+        # pieces go after the decodes' region, up to its tails region (its indexer scores after it)
+        kdem = {}
+        keys = getattr(self.oc, "keys", None)
+        if "b" in self.flags and keys is not None and self.dec_layer is not None and ("dec",) in order:
+            kdem = keys.demand(m.index_sources())
+        tpos = {k: t for t, k in enumerate(order)}
+        tdec = tpos.get(("dec",), len(order))
+
+        def key_allowed(key, s: int) -> bool:
+            if tpos[key] <= tdec:
+                return False
+            return key[1] < s if key[0] in ("attn", "topk") else (key[0] == "tails" and key[1] <= s)
+
+        def place_joint(cover: dict):
+            """Earliest reader first; in each region a source's key pieces (the earlier deadline: its indexer) then
+            its history items (largest first), each cut where the region's cover ends. What no region takes: history
+            serially at the table (``unplaced``), keys serially at the indexer with (c), else in their last region."""
+            lplan, kplan, unplaced, left = defaultdict(list), defaultdict(list), [], dict(cover)
+            for s in sorted(set(by_src) | set(kdem)):
+                dem = []
+                if s in kdem:
+                    dem.append(["k", s, 0, kdem[s][0], kdem[s][1]])
+                for h, j, owners in sorted(by_src.get(s, ()), reverse=True):
+                    dem.append(["h", j, 0, h, owners * rec / self._bw(j)])
+                for key in order:
+                    for d in dem:
+                        if d[2] >= d[3] or not (key_allowed(key, s) if d[0] == "k" else allowed(key, s)):
+                            continue
+                        while d[2] < d[3] and len(lplan[key]) + len(kplan[key]) < REGION_GATHERS_JOINT[key[0]]:
+                            rem, per = d[3] - d[2], d[4]
+                            room = (left[key] - GATHER_FIXED_MS) / per
+                            take = rem if room >= rem else int(room) // 32 * 32
+                            if rem - take < MIN_PIECE_ROWS:
+                                take = rem if room + MIN_PIECE_ROWS >= rem else take - MIN_PIECE_ROWS
+                            if take < min(MIN_PIECE_ROWS, rem):
+                                break
+                            (kplan if d[0] == "k" else lplan)[key].append((d[1], d[2], d[2] + take))
+                            left[key] -= GATHER_FIXED_MS + take * per
+                            d[2] += take
+                for d in dem:
+                    if d[2] >= d[3]:
+                        continue
+                    if d[0] == "h":
+                        unplaced.append((d[1], d[2], d[3]))
+                    elif "c" in self.flags:
+                        kplan[("serial", s)].append((s, d[2], d[3]))
+                    else:  # (the plan before GH.1's (c): the rest in the last region it may use, past its cover)
+                        last = [k for k in order if key_allowed(k, s)]
+                        if last:
+                            kplan[last[-1]].append((s, d[2], d[3]))
+                            left[last[-1]] -= GATHER_FIXED_MS + (d[3] - d[2]) * d[4]
+                        else:
+                            kplan[("serial", s)].append((s, d[2], d[3]))
+            self.kplan = kplan
+            return lplan, unplaced, left
+
+        if kdem:
+            place = place_joint  # noqa: F811
+
         def firsts(lplan) -> dict:
             """item -> the time index of its first piece's region (its source's attention, the table, if none)"""
             out = {}
@@ -735,14 +846,18 @@ class Hide:
                 self.left[j] = self.left.get(j, 0) + 1
         for j, a, b in self.unplaced:
             self.left[j] = self.left.get(j, 0) + 1
-        self.cover, self.cover_left = cover, left
+        self.cover, self.cover_left, self._order = cover, left, order
         LAST_PLAN.clear()  # (diagnostic: the last chunk's plan)
         LAST_PLAN.update(
             regions={str(k): [(j, a, b) for j, a, b in v] for k, v in self.lplan.items()},
             unplaced=list(self.unplaced),
             cover={str(k): round(v, 3) for k, v in cover.items()},
             packs={str(k): list(v) for k, v in self.pack_at.items() if v},
+            flags=self.flags,
         )
+        if self.kplan is not None:
+            LAST_PLAN["keys"] = {str(k): list(v) for k, v in self.kplan.items() if v}
+            LAST_PLAN["key_rows"] = {s: v[0] for s, v in kdem.items()}
 
     def _long_items(self) -> bool:
         """An item whose history (an owner's rows) is more than one attention phase's cover gathers (its gather on the

@@ -1787,6 +1787,20 @@ TABLE = {
         "items over the attention phases before its reader). The same bytes at the same rows (data moves, row-local "
         "decodes, the top-k on its own 110 cores). Default off (the task's: on = the change; the gate sets it)",
     ),
+    "GATHER_PLAN": Setting(
+        "on",
+        ("on", "off", "a", "b", "c", "ab", "ac", "bc", "abc"),
+        "GH.1 (OWNER 2026-12-01), read per packed chunk (tt/gather_hide.Hide; a held model takes another value through "
+        "packed_common.switch / the settings snapshot). With PACKED_GATHER_HIDE=on (a packed chunk whose history gathers "
+        "are hidden): which fixes of the gather plan are on (letters; on = gather_hide.GATHER_PLAN_ON, the measured "
+        "choice; off = the plan before GH.1). b = the index-key send pieces (PB.KR, PACKED_KEYS_OWNED) planned in the "
+        "SAME per-region budget as the history pieces (one earliest-deadline plan, tt/gather_hide.Hide._long_plan; at "
+        "short histories each source's key piece on the least loaded attention phase before its reader) instead of "
+        "on top of regions the history plan already filled; c = what no region's cover takes is sent serially at its "
+        "reader (history at the table, keys at the indexer) instead of overrunning its last region; a = the regions "
+        "beside the DRAM-bound decodes / top-k planned at the measured beside-DRAM rate (gather_hide.DEC_COVER_A, "
+        "TOPK_COVER_A). The same bytes at the same rows either way (data moves; only when and beside what)",
+    ),
     "PREFILL_END": Setting(
         "cap",
         ("cap", "end"),
