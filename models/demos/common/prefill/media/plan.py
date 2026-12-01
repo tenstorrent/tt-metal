@@ -98,7 +98,8 @@ def plan_media_splice(
         flats.append(sel)
         ref_id.append(torch.full_like(sel, j))
         row_in_ref.append(flat_pos[sel] - ref.start_pos)
-    flats, ref_id, row_in_ref = torch.cat(flats), torch.cat(ref_id), torch.cat(row_in_ref)
+    cat = lambda ts: torch.cat(ts) if ts else torch.zeros(0, dtype=torch.long)
+    flats, ref_id, row_in_ref = cat(flats), cat(ref_id), cat(row_in_ref)
 
     # Slot 0 of every row stays zero. Each SP row's slots are 1..count in order, so consecutive media rows fill
     # consecutive slots and a run is one copy rather than a strided scatter.

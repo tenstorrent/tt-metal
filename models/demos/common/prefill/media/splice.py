@@ -5,6 +5,7 @@
 SP row, and the lookup and where that put them over the token embeddings at a chunk's image positions."""
 
 import itertools
+import math
 
 import numpy as np
 import torch
@@ -21,15 +22,26 @@ class MediaSpliceBuffers:
     every gathered position: lookup is SP-sharded (each SP row has its own slots) and TP-replicated, is_img is
     replicated. By position, both cover the chip's own s_local and are SP-sharded.
 
-    lookup and is_img are allocated once. Each table height's device table and host table are allocated on first
-    use and kept; refill writes the rows into the host table's shards in place, which is safe because
-    copy_host_to_device_tensor is done with them when it returns. is_img is tilized on device, as ttnn.where needs
-    a TILE condition; refilling frees the previous one, which relies on the queue completing in order. Keep the
-    uploads on one queue.
+    lookup and is_img are allocated once and refilled in place. Each table height's device table and host table are
+    allocated on first use and kept; refill writes the rows into the host table's shards in place, which is safe
+    because copy_host_to_device_tensor is done with them when it returns.
+
+    fixed_height: one table, allocated here, tall enough for any forward of s_total positions, so a trace can capture
+    splice_media: refill then only writes into buffers that never move.
     """
 
     def __init__(
-        self, mesh_device, *, sp: int, hidden: int, s_total: int, mesh_shape, sp_axis, tp_axis, by_position: bool
+        self,
+        mesh_device,
+        *,
+        sp: int,
+        hidden: int,
+        s_total: int,
+        mesh_shape,
+        sp_axis,
+        tp_axis,
+        by_position: bool,
+        fixed_height: bool = False,
     ):
         self.sp, self.hidden = sp, hidden
         self._mesh_device = mesh_device
@@ -48,10 +60,14 @@ class MediaSpliceBuffers:
         self.lookup = self._to_device(
             torch.zeros(sp, 1, looked_up, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._sp_only
         )
-        self._is_img_rows = self._to_device(
+        self.is_img = self._to_device(
             torch.zeros(1, 1, s_total, 1, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
         )
-        self.is_img = ttnn.to_layout(self._is_img_rows, ttnn.TILE_LAYOUT)
+        self._fixed_height = None
+        if fixed_height:
+            # Row 0, then at most one slot per position an SP row holds.
+            self._fixed_height = math.ceil((s_total // sp + 1) / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+            self.table = self.table_for(self._fixed_height)[0]
 
     def _to_device(self, t, dtype, layout, dims):
         return ttnn.from_torch(
@@ -101,7 +117,7 @@ class MediaSpliceBuffers:
 
     # TODO(#66176): write each forward's image rows straight to each chip's shard, without the host table.
     def refill(self, plan: SplicePlan) -> None:
-        self.table, host, views = self.table_for(plan.height)
+        self.table, host, views = self.table_for(self._fixed_height or plan.height)
         cols = self.hidden // self.tp
         for sp_row, slot, rows in plan.runs:
             for t in range(self.tp):
@@ -115,10 +131,8 @@ class MediaSpliceBuffers:
             self._host(
                 plan.is_img.reshape(1, 1, -1, 1).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
             ),
-            self._is_img_rows,
+            self.is_img,
         )
-        ttnn.deallocate(self.is_img)
-        self.is_img = ttnn.to_layout(self._is_img_rows, ttnn.TILE_LAYOUT)
 
 
 def splice_media(emb: ttnn.Tensor, media: MediaSpliceBuffers) -> ttnn.Tensor:
@@ -128,4 +142,7 @@ def splice_media(emb: ttnn.Tensor, media: MediaSpliceBuffers) -> ttnn.Tensor:
     gathered = ttnn.embedding(media.lookup, media.table, layout=ttnn.TILE_LAYOUT, dtype=emb.dtype)
     if len(gathered.shape) == 3:
         gathered = ttnn.unsqueeze_to_4D(gathered)
-    return ttnn.where(media.is_img, gathered, emb)
+    is_img = ttnn.to_layout(media.is_img, ttnn.TILE_LAYOUT)  # where needs a TILE condition
+    out = ttnn.where(is_img, gathered, emb)
+    ttnn.deallocate(is_img)
+    return out
