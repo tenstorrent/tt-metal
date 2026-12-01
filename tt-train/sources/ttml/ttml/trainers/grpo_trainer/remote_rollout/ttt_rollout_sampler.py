@@ -67,6 +67,7 @@ class TTTRolloutSampler(RolloutSampler):
         paged_block_size: int = 32,
         min_num_blocks: int = 1024,
         dummy_weights: bool = False,
+        tensor_parallel: int = 1,
     ) -> None:
         self.parent_mesh: Any = mesh_device
         self._dtype: Any = ttnn.bfloat16
@@ -76,8 +77,14 @@ class TTTRolloutSampler(RolloutSampler):
         self._max_completion_length: int = int(max_completion_length)
         self._weight_version: int = -1 if dummy_weights else 0
 
-        # one [1,1] submesh per device of the parent mesh
-        self._data_parallel: int = mesh_device.get_num_devices()
+        # one [1, tensor_parallel] submesh per data-parallel group of the parent mesh
+        num_devices = mesh_device.get_num_devices()
+        if tensor_parallel > 1 and list(mesh_device.shape)[0] != 1:
+            raise ValueError(f"tensor_parallel={tensor_parallel} needs a [1, N] mesh, got {list(mesh_device.shape)}")
+        if num_devices % tensor_parallel != 0:
+            raise ValueError(f"tensor_parallel={tensor_parallel} does not divide the {num_devices} devices of the mesh")
+        self._tensor_parallel: int = int(tensor_parallel)
+        self._data_parallel: int = num_devices // self._tensor_parallel
         self.submeshes: List[Any] = create_submeshes(mesh_device, self._data_parallel)
         if len(self.submeshes) != self._data_parallel:
             raise RuntimeError(f"expected {self._data_parallel} submeshes, got {len(self.submeshes)}")

@@ -165,6 +165,7 @@ def build_rollout_sampler(
             top_k=remote_rollout.top_k,
             top_p=remote_rollout.top_p,
             dummy_weights=True,
+            tensor_parallel=remote_rollout.tensor_parallel,
         )
     raise ValueError(f"unknown rollout sampler {source!r}")
 
@@ -180,6 +181,8 @@ class RemoteRolloutConfig:
     top_p: float = 1.0
     # ttt_remote_async: scored batches buffered on each rank.
     rollout_queue_capacity: int = 2
+    # Devices per tt-transformers model; must equal the training TP size (1 without TP).
+    tensor_parallel: int = 1
 
 
 @dataclass
@@ -1093,6 +1096,12 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
         raise ValueError(
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support FSDP: "
             "the weight push needs replicated parameters."
+        )
+    training_tp = device_config.total_devices() if getattr(device_config, "enable_tp", False) else 1
+    if config.remote_rollout.tensor_parallel != training_tp:
+        raise ValueError(
+            f"GRPOTrainer: remote_rollout_config.tensor_parallel={config.remote_rollout.tensor_parallel} must equal "
+            f"the training TP size {training_tp}: the weight push does not re-split the weights."
         )
     if os.path.exists(model_source):
         raise ValueError(

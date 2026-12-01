@@ -1539,6 +1539,35 @@ def test_validate_remote_inputs_rejects(tmp_path, expect_error, model_type, enab
         )
 
 
+@pytest.mark.parametrize(
+    "enable_tp, mesh_shape, tensor_parallel, message",
+    [
+        (True, [1, 2], 2, None),
+        (False, [1, 2], 1, None),
+        (True, [1, 2], 1, "must equal the training TP size 2"),
+        (False, [1, 2], 2, "must equal the training TP size 1"),
+        (True, [1, 4], 2, "must equal the training TP size 4"),
+    ],
+)
+def test_validate_remote_inputs_checks_the_rollout_tp_size(
+    expect_error, enable_tp, mesh_shape, tensor_parallel, message
+):
+    remote = RemoteRolloutConfig(
+        mesh_shape=mesh_shape, max_batch_size=1, max_seq_len=64, tensor_parallel=tensor_parallel
+    )
+    args = (
+        _remote_grpo_config(remote_rollout=remote),
+        SimpleNamespace(model_type="llama"),
+        DeviceConfig({"device_config": {"enable_tp": enable_tp, "mesh_shape": mesh_shape}}),
+        HF_MODEL_ID,
+    )
+    if message is None:
+        grpo_trainer_module._validate_remote_inputs(*args)
+        return
+    with expect_error(ValueError, message):
+        grpo_trainer_module._validate_remote_inputs(*args)
+
+
 def test_register_hub_config_downloads_only_unregistered_names(monkeypatch, tmp_path):
     from ttml.trainers.grpo_trainer.remote_rollout import ttt_rollout_sampler
 
