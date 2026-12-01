@@ -37,7 +37,8 @@ from models.tt_dit.models.transformers.magi2.transformer_magi2 import (
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
-PROMPT = "A red fox walking through fresh snow in a pine forest, soft morning light, cinematic."
+# MAGI2_PROMPT overrides it (a second prompt for artifact localization; the CLIP score is against the prompt used).
+PROMPT = os.environ.get("MAGI2_PROMPT", "A red fox walking through fresh snow in a pine forest, soft morning light, cinematic.")
 # Floor for the mean CLIP score (x100). The reference's own score on this prompt is not measured yet (that needs
 # MAGI-2 on GPU, stage 3); 30 is the Wan2.2 text-to-video floor (typical 37), low enough to only catch a broken
 # pipeline (noise, blank, static or unrelated frames).

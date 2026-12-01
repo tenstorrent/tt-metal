@@ -26,6 +26,7 @@ Run: MAGI2_CODE=<clone> pytest models/tt_dit/tests/models/magi2/test_transformer
 from __future__ import annotations
 
 import math
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -642,6 +643,178 @@ def test_preview_adapters(mesh_device):
     check("preview_pre_adapter", out_pre, expected_pre, pcc=FP32_PCC, rmse=FP32_RMSE, tokens=tok.n)
     out_post = tok.to_host(post(tok.to_device(s), tok.masks))
     check("preview_post_adapter", out_post, expected_post, pcc=FP32_PCC, rmse=FP32_RMSE, tokens=tok.n)
+
+
+# ---------------------------------------------------------------- real checkpoint weights
+
+
+def _ref_layer_state(ref_module: torch.nn.Module, state: dict[str, torch.Tensor]) -> None:
+    """Loads checkpoint tensors into a reference module as the model's own loader does
+    (`magi2_checkpointing.load_magi2_model_state_dict`): keys the module has, cast to its dtypes, the router's
+    expert_bias := expert_bias_ema; strict."""
+    targets = ref_module.state_dict()
+    state = {k: v for k, v in state.items() if k in targets}
+    for k, v in state.items():
+        if v.dtype != targets[k].dtype and v.is_floating_point() and targets[k].is_floating_point():
+            state[k] = v.to(targets[k].dtype)
+    for k in [k for k in state if k.endswith("moe_mlp.router.expert_bias_ema")]:
+        state[k[: -len("_ema")]] = state[k].clone()
+    ref_module.load_state_dict(state, strict=True)
+
+
+def _real_layers() -> list[int] | None:
+    spec = os.environ.get("MAGI2_REAL_LAYERS")
+    if not spec:
+        return None
+    if "-" in spec:
+        a, b = spec.split("-")
+        return list(range(int(a), int(b) + 1))
+    return [int(i) for i in spec.split(",")]
+
+
+@GALAXY
+@pytest.mark.timeout(3600)
+def test_preview_real_weights(mesh_device):
+    """The preview DiT at the real checkpoint (MAGI2_CKPT/preview), opt-in: MAGI2_REAL_LAYERS="0,2,39" or "0-39".
+
+    Device modules are loaded by `Magi2PreviewTransformer.load_group` (load_checkpoint's per-group step); the
+    reference modules (`magi2_preview`) by the model's own loader rules. Input: one first denoising step (noise video /
+    audio latents, t = MAGI2_REAL_T, default 999) at the test size, with random text features (unit scale; no text
+    encoder here). Compared: the RoPE table, the first layer's input (PreAdapter + time channels), each listed layer
+    fed the reference's input ("local"), the device chain fed its own output ("chain"), and the PostAdapter on the
+    reference's last state. The reference chain runs on CPU, one layer's weights at a time. Recorded, not asserted."""
+    layers = _real_layers()
+    ckpt = os.environ.get("MAGI2_CKPT")
+    if layers is None or not ckpt:
+        pytest.skip("set MAGI2_CKPT and MAGI2_REAL_LAYERS (opt-in real-weight comparison)")
+    import time
+
+    P, _ = shim.load()
+    ckpt = os.path.join(ckpt, "preview")
+    weight_map = tm._safetensors_weight_map(ckpt)
+    layout = _layout(mesh_device)
+    model = tm.Magi2PreviewTransformer(layout, num_layers=0)
+    t_step = float(os.environ.get("MAGI2_REAL_T", "999"))
+    gen = torch.Generator().manual_seed(90)
+
+    # Adapters: device via load_group, reference via its loader rules.
+    model.load_group(weight_map, "pre_adapter.", model.pre_adapter)
+    model.load_group(weight_map, "post_adapter.", model.post_adapter)
+    cfg = shim.preview_config()
+    acfg = P.AdapterConfig(hidden_size=tm.HIDDEN, num_attention_heads=tm.HEADS, text_in_channels=5120,
+                           video_in_channels=48, audio_in_channels=64, virtual_width_factor=tm.MHC_STREAMS)  # fmt: skip
+    ref_pre, ref_post = P.PreAdapter(acfg).eval(), P.PostAdapter(acfg).eval()
+    _ref_layer_state(ref_pre, tm.Magi2PreviewTransformer.read_group(weight_map, "pre_adapter."))
+    _ref_layer_state(ref_post, tm.Magi2PreviewTransformer.read_group(weight_map, "post_adapter."))
+
+    # Geometry as the pipeline (PreviewSequence) and as the data proxy (reference coords / modality / varlen).
+    thw = tuple(int(v) for v in os.environ.get("MAGI2_REAL_VIDEO", "8,16,28").split(","))
+    n_audio, n_text = int(os.environ.get("MAGI2_REAL_AUDIO", "250")), int(os.environ.get("MAGI2_REAL_TEXT", "98"))
+    seq = model.sequence(thw, n_audio, n_text)
+    nv, n = seq.n_video, seq.n
+    coords = torch.cat([
+        P.get_coords(thw, thw),
+        P.get_coords((n_audio, 1, 1), ((n_audio - 1) // 8 + 1, 1, 1)),
+        P.get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
+    ])  # fmt: skip
+    check("real_coords", seq.coords, coords, pcc=FP32_PCC, rmse=FP32_RMSE, asserted=False,
+          max_abs=float((seq.coords - coords).abs().max()))  # fmt: skip
+    modality = torch.tensor([0] * nv + [1] * n_audio + [2] * n_text)
+    dispatcher = P.ModalityDispatcher(modality, 3)
+    perm, inv = dispatcher.permute_mapping, dispatcher.inv_permute_mapping
+    varlen = SimpleNamespace(cu_seqlens_q=torch.tensor([0, n]), cu_seqlens_k=torch.tensor([0, n]), max_seqlen_q=n,
+                             max_seqlen_k=n)  # fmt: skip
+    video_idx, audio_idx = torch.arange(nv), torch.arange(nv, nv + n_audio)
+    text_idx = torch.arange(nv + n_audio, n)
+
+    video = torch.randn(nv, 48, generator=gen)
+    audio = torch.randn(n_audio, 64, generator=gen)
+    text = torch.randn(n_text, 5120, generator=gen)
+    x_in = torch.zeros(n, 5120)
+    x_in[video_idx, :48], x_in[audio_idx, :64], x_in[text_idx] = video, audio, text
+    time_seq = P.sinusoidal_embedding_1d(64, torch.cat([torch.full((nv + n_audio,), t_step / 1000.0),
+                                                        torch.zeros(n_text)]))  # fmt: skip
+    with torch.no_grad():
+        h_ref, rope_ref = ref_pre(x_in, coords, video_idx, audio_idx, text_idx, torch.zeros(0, dtype=torch.long))
+        h_ref[:, :64] = time_seq
+    s_ref = h_ref.bfloat16()
+    rope_host = fourier_rope_table(seq.coords, tm.HEAD_DIM, model.rope_bands)
+    check("real_rope_table", rope_host, rope_ref, pcc=FP32_PCC, rmse=FP32_RMSE, asserted=False,
+          max_abs=float((rope_host - rope_ref).abs().max()))  # fmt: skip
+
+    text_rows = model.prepare_text(seq, text)
+    h_dev = seq.to_host(model.embed(seq, seq.rows(model._noisy_rows(seq, video, audio)), text_rows, t_step))
+    check("real_embed[all]", h_dev, h_ref, pcc=FP32_PCC, rmse=FP32_RMSE, asserted=False)
+    for name, rows in (("video", video_idx), ("audio", audio_idx), ("text", text_idx)):
+        check(f"real_embed[{name}]", h_dev[rows], h_ref[rows], pcc=FP32_PCC, rmse=FP32_RMSE, asserted=False)
+
+    def run_ref(layer, s):
+        with torch.no_grad():
+            return layer(s[perm], rope_ref, varlen, dispatcher, torch.tensor([n]))[inv]
+
+    s_chain = s_ref.clone()  # the device's free-running state (host copy)
+    resume = os.environ.get("MAGI2_REAL_RESUME")
+    if resume:
+        saved = torch.load(resume)
+        s_ref, s_chain = saved["s_ref"], saved["s_chain"]
+        logger.info(f"resumed from {resume} (after layer {saved['layer']})")
+    results = []
+    for i in layers:
+        t0 = time.time()
+        prefix = f"block.layers.{i}."
+        ref_layer = P.TransformerLayer(cfg, i).eval()
+        _ref_layer_state(ref_layer, tm.Magi2PreviewTransformer.read_group(weight_map, prefix))
+        dev_layer = tm.PreviewLayer(layout, i)
+        model.load_group(weight_map, prefix, dev_layer)
+        t1 = time.time()
+        out_local = seq.to_host(dev_layer(seq.rows(s_ref, dtype=ttnn.bfloat16), seq.rope, seq.masks, n))
+        dev_moe = dev_layer.mlp.moe_mlp if i in tm.MOE_LAYERS else None
+        dev_idx = _device_topk(dev_moe, n) if dev_moe is not None else None
+        out_chain = seq.to_host(dev_layer(seq.rows(s_chain, dtype=ttnn.bfloat16), seq.rope, seq.masks, n))
+        t2 = time.time()
+        details = {"layer": i}
+        if dev_moe is not None:
+            core = ref_layer.mlp.moe_mlp
+            ref_out, ref_idx = _run_with_routing(core, lambda: run_ref(ref_layer, s_ref))
+            given, _ = _run_with_routing(core, lambda: run_ref(ref_layer, s_ref), dev_idx[:, perm])
+            details["agreement"] = round(_agreement(dev_idx, ref_idx[:, inv]), 5)
+            check(f"real_layer_local_given_routing[{i}]", out_local, given.float(), pcc=ATTN_PCC, rmse=ATTN_RMSE,
+                  asserted=False, **details)  # fmt: skip
+            P._magi2_moe_registry.pop(core._moe_key, None)
+        else:
+            ref_out = run_ref(ref_layer, s_ref)
+        ref_out = ref_out.bfloat16()
+        d_dev, d_ref = out_local - s_ref.float(), ref_out.float() - s_ref.float()
+        ok = check(f"real_layer_local[{i}]", out_local, ref_out.float(), pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False,
+                   **details)  # fmt: skip
+        check(f"real_layer_update_local[{i}]", d_dev, d_ref, pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False, **details)
+        for name, rows in (("video", video_idx), ("audio", audio_idx), ("text", text_idx)):
+            check(f"real_layer_update_local[{i}][{name}]", d_dev[rows], d_ref[rows], pcc=ATTN_PCC, rmse=ATTN_RMSE,
+                  asserted=False, **details)  # fmt: skip
+        check(f"real_layer_chain[{i}]", out_chain, ref_out.float(), pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False,
+              **details)  # fmt: skip
+        logger.info(f"REAL layer {i}: |s| ref {ref_out.float().abs().mean():.4g} max {ref_out.float().abs().max():.4g},"
+                    f" dev {out_local.abs().mean():.4g} max {out_local.abs().max():.4g}; load {t1 - t0:.0f} s, device "
+                    f"{t2 - t1:.0f} s, ref {time.time() - t2:.0f} s")  # fmt: skip
+        results.append((i, ok))
+        s_ref, s_chain = ref_out, out_chain.bfloat16()
+        del ref_layer, dev_layer
+        out_dir = os.environ.get("MAGI2_OUTPUT")
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+            torch.save({"s_ref": s_ref, "s_chain": s_chain, "layer": i}, os.path.join(out_dir, "real_state.pt"))
+
+    # PostAdapter on the reference's last state, and on the device chain.
+    with torch.no_grad():
+        v_ref = ref_post(s_ref, video_idx, audio_idx)
+    v_dev = seq.to_host(model.post_adapter(seq.rows(s_ref, dtype=ttnn.bfloat16), seq.masks))
+    check("real_post_adapter", v_dev[:, :64], v_ref, pcc=FP32_PCC, rmse=FP32_RMSE, asserted=False)
+    v_chain = seq.to_host(model.post_adapter(seq.rows(s_chain, dtype=ttnn.bfloat16), seq.masks))
+    check("real_output_chain[video]", v_chain[video_idx, :48], v_ref[video_idx, :48], pcc=ATTN_PCC, rmse=ATTN_RMSE,
+          asserted=False)  # fmt: skip
+    check("real_output_chain[audio]", v_chain[audio_idx], v_ref[audio_idx], pcc=ATTN_PCC, rmse=ATTN_RMSE,
+          asserted=False)  # fmt: skip
+    logger.info(f"REAL layers below the bar: {[i for i, ok in results if not ok]}")
 
 
 # ---------------------------------------------------------------- refiner

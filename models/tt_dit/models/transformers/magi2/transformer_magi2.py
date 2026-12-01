@@ -1393,6 +1393,7 @@ class PreviewSequence:
             get_coords((n_audio, 1, 1), (audio_ref_t, 1, 1)),
             get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
         ])  # fmt: skip
+        self.coords = coords
         self.rope = PartialRope(self.pad(fourier_rope_table(coords, HEAD_DIM, rope_bands)), HEAD_DIM, layout)
         modality = torch.tensor([0] * self.n_video + [1] * n_audio + [2] * n_text + [-1] * (self.padded - self.n))
         self.masks = modality_masks(modality, layout)
@@ -1478,29 +1479,43 @@ class Magi2PreviewTransformer(Module):
 
     def load_checkpoint(self, checkpoint_dir: str) -> None:
         """Loads a safetensors checkpoint directory one submodule at a time (the whole preview is 228 GB)."""
-        from safetensors import safe_open
-
         weight_map = _safetensors_weight_map(checkpoint_dir)
         used = set()
         self._extras = {}
         for prefix, module in self._groups():
-            keys = [k for k in weight_map if k.startswith(prefix)]
-            state = {}
-            for path in sorted({weight_map[k] for k in keys}):
-                with safe_open(path, framework="pt") as f:
-                    state.update({k[len(prefix) :]: f.get_tensor(k) for k in keys if weight_map[k] == path})
-            self.remap_router_bias(state)
-            if "rope.bands" in state:
-                self.rope_bands = state["rope.bands"].float().clone()
-                default = 1.0 / (10000.0 ** (torch.arange(HEAD_DIM // 8).float() / (HEAD_DIM // 8)))
-                diff = (self.rope_bands - default).abs().max().item() if self.rope_bands.shape == default.shape else -1
-                logger.info(f"checkpoint rope.bands {tuple(self.rope_bands.shape)}, max |diff| to default {diff:.3g}")
-            self._extras.update({prefix + k: v.clone() for k, v in state.items() if self._is_extra(k)})
-            module.load_torch_state_dict(state)
-            used.update(keys)
+            used.update(self.load_group(weight_map, prefix, module))
         unused = sorted(set(weight_map) - used)
         assert not unused, f"checkpoint keys not loaded: {unused[:10]}"
         self._mark_loaded()
+
+    @staticmethod
+    def read_group(weight_map: dict[str, str], prefix: str) -> dict[str, torch.Tensor]:
+        """The checkpoint tensors under `prefix` (prefix stripped), as stored."""
+        from safetensors import safe_open
+
+        keys = [k for k in weight_map if k.startswith(prefix)]
+        state = {}
+        for path in sorted({weight_map[k] for k in keys}):
+            with safe_open(path, framework="pt") as f:
+                state.update({k[len(prefix) :]: f.get_tensor(k) for k in keys if weight_map[k] == path})
+        return state
+
+    def load_group(self, weight_map: dict[str, str], prefix: str, module: Module) -> list[str]:
+        """Loads one submodule (`pre_adapter.`, `post_adapter.`, `block.layers.N.`) from the checkpoint; returns the
+        keys used. load_checkpoint's per-group step (the real-weight tests call it on single layers)."""
+        state = self.read_group(weight_map, prefix)
+        keys = [prefix + k for k in state]
+        self.remap_router_bias(state)
+        if "rope.bands" in state:
+            self.rope_bands = state["rope.bands"].float().clone()
+            default = 1.0 / (10000.0 ** (torch.arange(HEAD_DIM // 8).float() / (HEAD_DIM // 8)))
+            diff = (self.rope_bands - default).abs().max().item() if self.rope_bands.shape == default.shape else -1
+            logger.info(f"checkpoint rope.bands {tuple(self.rope_bands.shape)}, max |diff| to default {diff:.3g}")
+        if not hasattr(self, "_extras"):
+            self._extras = {}
+        self._extras.update({prefix + k: v.clone() for k, v in state.items() if self._is_extra(k)})
+        module.load_torch_state_dict(state)
+        return keys
 
     def _groups(self) -> list[tuple[str, Module]]:
         groups = [("pre_adapter.", self.pre_adapter), ("post_adapter.", self.post_adapter)]
@@ -1578,9 +1593,9 @@ class Magi2PreviewTransformer(Module):
         nv, na = seq.n_video, seq.n_audio
         return out[:nv, :48], out[nv : nv + na, :64]
 
-    def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n):
-        """PreAdapter + time channels, the 40 layers and the PostAdapter on device rows x; `seq` a PreviewSequence
-        or PreviewSequencePair (its masks, RoPE and to_host)."""
+    def embed(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float) -> ttnn.Tensor:
+        """PreAdapter on the noisy rows x plus the prepared text rows, time channels written over the first 64:
+        the first layer's input, bf16 [1, 1, R, 12288]."""
         pa = self.pre_adapter
         v = pa.video_embedder(x, dtype=ttnn.float32)
         a = pa.audio_embedder(x, dtype=ttnn.float32)
@@ -1591,7 +1606,12 @@ class Magi2PreviewTransformer(Module):
         emb = torch.nn.functional.pad(emb, (0, HIDDEN * MHC_STREAMS - TIME_CHANNELS)).view(2, 1, 1, 1, -1)
         e_t, e_0 = self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
         time_rows = ttnn.add(ttnn.multiply(seq.noisy_mask, e_t), ttnn.multiply(seq.masks[2], e_0))
-        h = to_bf16(ttnn.add(ttnn.multiply(h, self.keep_cols), time_rows))
+        return to_bf16(ttnn.add(ttnn.multiply(h, self.keep_cols), time_rows))
+
+    def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n):
+        """PreAdapter + time channels, the 40 layers and the PostAdapter on device rows x; `seq` a PreviewSequence
+        or PreviewSequencePair (its masks, RoPE and to_host)."""
+        h = self.embed(seq, x, text_rows, t)
         moes = self.moes()
         for m in moes:
             m.speculate = self.speculate

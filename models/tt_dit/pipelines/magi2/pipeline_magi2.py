@@ -114,9 +114,24 @@ def zero_snr_sigmas(num_timesteps: int = 1000, linear_start: float = 0.00085, li
     return s  # get_sigmas flips to t descending, __call__(flip=True) flips back
 
 
+def set_flow_timesteps(sched, num_inference_steps: int, shift: float) -> None:
+    """`FlowUniPCMultistepScheduler.set_timesteps(n, shift=shift)` of the reference: sigmas linspace(sigma_max, 0,
+    n + 1)[:-1] with sigma_max = 0.999 (its shift-1 training sigmas), shifted, then a final 0; timesteps sigma * 1000
+    truncated to int64. diffusers' use_flow_sigmas schedule differs (e.g. last timesteps 182, 130, 72 instead of 177,
+    124, 65 at 100 steps, shift 7)."""
+    sched.set_timesteps(num_inference_steps)  # resets the solver state
+    alphas = np.linspace(1, 1 / 1000, 1000)[::-1].copy()
+    sigma_max = torch.from_numpy(1.0 - alphas).to(torch.float32)[0].item()
+    sigmas = np.linspace(sigma_max, 0.0, num_inference_steps + 1).copy()[:-1]
+    sigmas = shift * sigmas / (1 + (shift - 1) * sigmas)
+    sched.timesteps = torch.from_numpy(sigmas * 1000).to(torch.int64)
+    sched.sigmas = torch.from_numpy(np.concatenate([sigmas, [0.0]]).astype(np.float32))
+    sched.num_inference_steps = num_inference_steps
+
+
 def flow_unipc_scheduler(shift: float):
     """sampler.FlowUniPCMultistepScheduler (Wan's flow UniPC: bh2, order 2, x0-prediction, final sigma 0) as the
-    diffusers scheduler it was derived from."""
+    diffusers scheduler it was derived from. Set its schedule with set_flow_timesteps (not set_timesteps)."""
     from diffusers.schedulers import UniPCMultistepScheduler
 
     return UniPCMultistepScheduler(
@@ -271,8 +286,8 @@ class Magi2Pipeline:
                     f"CFG {'in one pass' if self.batch_cfg else 'as two passes'}")  # fmt: skip
 
         v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
-        v_sched.set_timesteps(num_inference_steps)
-        a_sched.set_timesteps(num_inference_steps)
+        set_flow_timesteps(v_sched, num_inference_steps, c.shift)
+        set_flow_timesteps(a_sched, num_inference_steps, c.shift)
         t0 = time.time()
         for i, t in enumerate(v_sched.timesteps):
             tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
@@ -336,7 +351,7 @@ class Magi2Pipeline:
         logger.info(f"refiner: latent {tuple(x.shape)}, {seqs[0].n} / {seqs[1].n} tokens, "
                     f"{seqs[0].rows.rows_per_shard} rows per device")  # fmt: skip
         sched = flow_unipc_scheduler(rc.shift)
-        sched.set_timesteps(steps)
+        set_flow_timesteps(sched, steps, rc.shift)
         z = self.config.z_dim
         t0 = time.time()
         for i, t in enumerate(sched.timesteps):
