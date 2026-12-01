@@ -1389,3 +1389,11 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   GE.1 -> CL.1). validate: valid.
   Commit skipped only the repo-wide check-models-do-not-import-tests hook (pre-existing: tests/test_expert_x_pieces.py:66,
   moe_block_main/tests/test_moe_block_models.py:43; neither touched here; CL.1 deletes the second). Note OV for CL.1 below.
+- 16:57 C12.1 gate FAIL in 0 s, attempt 2 started. Cause: MY gate definition (`test -s results/C12.1_report.md`; the gate
+  removes results/<task>_*.md before it runs, F292 / F300). Attempt 1's work was complete. Classified framework; paused,
+  aborted attempt 2 (OV-104, no changes from it), gate -> the agent's report test + `test -s`; `gate C12.1 --continue`
+  PASS -> 6413d339c95 (17 s, CPU). Framework F314: validate refuses such a gate (selftest). C12.1 findings: matmul-only
+  time (column 11 idle, 110 cores on matmul) 12.7 ms of a single 8192 chunk, 10.0 of 5120, 12.8 of packed 4x2k (all
+  projections; ~0.57 ms a layer in 3-4 programs of 0.08-0.21 ms); column 11 is idle much longer counting the other ops
+  capped to 11x10 (sparse_sdpa, rope, rms_norm, mhc_post stats, top-k): 37.5-38.8 ms single 8192, 26.5 single 5120,
+  43.8 / 70.9 packed at 139k / 1M (packed gather regions already use 4.3 / 25.6 ms of it). Report results/C12.1_report.md.

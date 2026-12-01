@@ -1086,6 +1086,13 @@ notes:
   text: 'OWNER 2026-12-01: do not touch the MoE. Only attention and projections may change: no edit to the MoE block (head
     / dispatch / experts / combine), its planners, grids, max_grid or its matmul tables; gathers are not planned into MoE
     regions. If a fix or placement would need an MoE change, stop and report it instead.'
+- id: OV-104
+  tasks:
+  - C12.1
+  status: open
+  t: '2026-12-01T16:58:00'
+  text: 'The overseer stopped attempt 2 (perf): C12.1 gate definition bug (overseer''s): the gate tested results/C12.1_report.md,
+    which the gate removes before it runs (F292/F300). Attempt 1''s work stands; the overseer fixes the gate and runs it.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
@@ -1966,3 +1973,7 @@ classified:
     kind: framework
     why: ''
     t: '2026-11-28T05:16:26'
+  C12.1:
+    kind: framework
+    why: ''
+    t: '2026-12-01T16:58:20'

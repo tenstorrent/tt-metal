@@ -86,3 +86,19 @@ def test_duplicate_id_across_archive_and_tasks_is_refused(tmp_path):
     live["tasks"].append(task("T.0"))
     led.tasks_path.write_text(yaml.safe_dump(live, sort_keys=False))
     assert any("duplicate task id T.0" in e for e in led.validate())
+
+
+def test_validate_refuses_a_gate_that_only_checks_its_own_report(tmp_path):
+    """F314 (DeepSeek-V4.1 C12.1): the gate removes results/<task>_*.md before it runs (F292 / F300), so a gate that
+    only does `test -s results/<task>_report.md` can never pass; validate names it."""
+    led = Ledger(tmp_path / "ledger")
+    bad = task("C.1")
+    bad["gate"]["cmd"] = "test -s ledger/results/C.1_report.md"
+    good = task("C.2")
+    good["gate"]["cmd"] = "scripts/run_safe_pytest.sh t.py && test -s ledger/results/C.2_report.md"
+    other = task("C.3")
+    other["gate"]["cmd"] = "test -s ledger/results/C.1_report.md"  # another task's report is not removed by C.3's gate
+    led.write_tasks({"tasks": [bad, good, other]})
+    errs = led.validate()
+    assert any(e.startswith("C.1: the gate checks results/C.1_") for e in errs)
+    assert not any(e.startswith(("C.2:", "C.3:")) for e in errs)

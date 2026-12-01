@@ -3049,3 +3049,11 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
   timing, orchestrator _place_fixes, runs freeze re-hash). Not covered: prior_work's search of OTHER branches' ledgers
   (git show of their tasks.yaml) misses their archives.
 - Selftest: selftest/test_tasks_archive.py (round trip, chunk size, write-back placement, validate, duplicate ids).
+
+## F314 (2026-12-01, DeepSeek-V4.1 C12.1): validate refuses a gate that only checks its own results/<task>_*.md
+- Symptom: C12.1's gate was `test -s results/C12.1_report.md` (the overseer wrote it). F292 / F300 remove the task's
+  results/<task>_*.md before its gate runs (they are gate outputs), so the gate failed in 0 s although attempt 1 had
+  written the report; attempt 2 started for nothing (aborted).
+- Fix: `Ledger.validate` names a not-passed task whose gate cmd mentions results/<own id>_ without running a pytest.
+  The honest form: the test that writes the report, then `test -s` (C12.1 now does that).
+- Selftest: selftest/test_tasks_archive.py::test_validate_refuses_a_gate_that_only_checks_its_own_report.

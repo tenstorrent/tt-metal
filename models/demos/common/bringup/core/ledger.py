@@ -287,6 +287,14 @@ class Ledger:
                     errs.append(f"{tid}: missing '{k}'")
             if "gate" in t and "cmd" not in t["gate"]:
                 errs.append(f"{tid}: gate has no cmd")
+            cmd = str((t.get("gate") or {}).get("cmd") or "")
+            if f"results/{tid}_" in cmd and "pytest" not in cmd and (done.get(tid) or {}).get("status") != "PASS":
+                # F314 (2026-12-01, DeepSeek-V4.1 C12.1): F292 / F300 remove results/<task>_*.md before the gate runs,
+                # so `test -s results/<task>_report.md` alone always fails; the gate must run the test that writes it
+                errs.append(
+                    f"{tid}: the gate checks results/{tid}_*.md without running a test: the gate removes that file "
+                    "before it runs (F292 / F300); run the test that writes it (e.g. `<test> && test -s <report>`)"
+                )
             for d in t.get("deps", []):
                 if d not in tasks:
                     errs.append(f"{tid}: unknown dep {d}")
