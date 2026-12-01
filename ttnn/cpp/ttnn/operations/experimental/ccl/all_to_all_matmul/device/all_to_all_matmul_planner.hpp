@@ -16,14 +16,14 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
-// The host plan of all_to_all_matmul (the snapshot's all_to_all_matmul_program_descriptor.py: _topology_plan,
-// run()'s geometry / send schedule / tail split, _resources). Three memoized layers, each returned by const&:
+// The host plan of all_to_all_matmul: ring topology, geometry, send schedule, tail split and per-mesh resources.
+// Three memoized layers, each returned by const&:
 //   mesh_topology   per (mesh id, mesh shape, cluster_axis, num_links): routes, links, port cores
 //   solve_plan      per (topology, PlanInputs): geometry, send lists, slot work of every core of every chip
 //   mesh_resources  per mesh_topology entry: global semaphores, grow-only
 namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
 
-// ---- Blocking / transport knobs: the only values the source ever selected ----
+// ---- Blocking / transport constants ----
 constexpr uint32_t kWeightBlockBytes = 256 * 1024;      // one weight block (Kt x block_n tiles) -> block_n
 constexpr uint32_t kWeightDepth = 2;                    // weight blocks in cb_weight (capped by blocks per core)
 constexpr uint32_t kWeightPrefetchBlocks = 1;           // weight blocks of a slot read before its landing wait
@@ -39,21 +39,18 @@ constexpr uint32_t kTailSplitMaxHeadsGrouped = 12;      // grouped path
 constexpr uint32_t kTailMsplitHeads = 4;                // grouped path only (else 0)
 constexpr uint32_t kTailMsplitPieces = 3;
 constexpr uint32_t kTailMsplitPrefetch = 2;
-constexpr uint32_t kASlotBudgetBytes = 384 * 1024;  // A_RESIDENT predicate
+constexpr uint32_t kASlotBudgetBytes = 384 * 1024;  // L1 for one compute core's landed head slots
 constexpr uint32_t kMaxHeadsPerCore = 8;            // arrival counters per compute core
 constexpr uint32_t kMaxPacketHeaders = 12;          // packet header pool per data-movement RISC
 constexpr uint32_t kRopeStageTiles = 16;            // q-stem: compute cores' local rope copy, tiles per chunk
 constexpr uint32_t kRopeScatterChunks = 4;  // q-stem: tiles per rope packet (fabric NOC_SCATTER_WRITE_MAX_CHUNKS)
-// Collapsed knobs (one value in the source): send order "near", fence per destination, pack across entries
-// (when packet_tiles <= slot_tiles), landing estimate "share", helper pick "pool", weight pace 0, output write
-// chunk 0, BLOCK_HEADS 1.
-constexpr bool kFencePerDest = true;
-constexpr uint32_t kOutChunkTiles = 0;
+// Each port sends to its destinations nearest first, and a packet packs tiles across entries when
+// packet_tiles <= slot_tiles (Plan::pack).
 
 // Ring directions of a port.
 constexpr uint32_t kFwd = 0;
 constexpr uint32_t kBwd = 1;
-// Port (d, l) index in ChipRoute::ports / ChipPlan::ports: the source's dict order (l outer, d inner).
+// Port (d, l) index in ChipRoute::ports / ChipPlan::ports: l outer, d inner.
 inline uint32_t port_index(uint32_t d, uint32_t l) { return (l * 2) + d; }
 
 struct ChipRoute {
@@ -104,7 +101,6 @@ struct SlotWork {
     uint32_t nb0 = 0, nb1 = 0, m0 = 0, m1 = 0;
     std::optional<tt::tt_metal::CoreCoord> helper;  // tail N-split: the helper core (logical) this slot forwards to
     uint32_t helper_slot = 0;                       // the helper's slot index
-    uint32_t pace = 0;
 };
 
 struct CoreWork {
@@ -175,8 +171,9 @@ struct Plan {
     std::map<tt::tt_metal::distributed::MeshCoordinate, ChipPlan> chips;
 };
 
-// Memoized on (&topology, inputs). TT_FATALs mirror the source's RuntimeErrors (R2 weight block, too many head
-// slots, A_RESIDENT, header pool) and asserts.
+// Memoized on (&topology, inputs). TT_FATALs when one weight column exceeds kWeightBlockBytes, a core gets more than
+// kMaxHeadsPerCore head slots, a core's landed rows exceed kASlotBudgetBytes, or a port needs more packet headers
+// than kMaxPacketHeaders, and on internal inconsistencies.
 const Plan& solve_plan(const MeshTopology& topology, const PlanInputs& inputs);
 
 // The landing scratch a call uses: HEIGHT_SHARDED L1 over topology.compute_cores, ROW_MAJOR, shard
@@ -184,19 +181,21 @@ const Plan& solve_plan(const MeshTopology& topology, const PlanInputs& inputs);
 tt::tt_metal::TensorSpec scratch_spec(const MeshTopology& topology, const Plan& plan, tt::tt_metal::DataType dtype);
 
 // Per-mesh global semaphores (zero-initialised): arrival counters on the compute cores, one per head slot
-// (>= slots_per_core_max), ready counters on the port cores (>= n_ready), and (q-stem mode, first need) one rope
-// arrival counter on the port cores. Created on the mesh's first need,
-// before the call allocates any L1 tensor; synchronizes the mesh when it creates any. Grow-only, kept in a
-// ttsl::Indestructible map.
-struct MeshResources {
-    std::vector<tt::tt_metal::GlobalSemaphore> arrival;
-    std::vector<tt::tt_metal::GlobalSemaphore> ready;
+// (>= slots_per_core_max), ready counters on the port cores (>= n_ready), and (q-stem mode) one rope arrival counter
+// on the port cores. Grow-only, kept for the process per mesh_topology entry.
+//
+// Creating any writes to the device and synchronizes the mesh, which a trace capture does not allow: the entry calls
+// ensure_mesh_resources on every call, before it allocates any L1 tensor (scratch, output), so only the first call
+// that needs a semaphore creates it. Program creation only reads the addresses (mesh_semaphore_addrs).
+void ensure_mesh_resources(
+    tt::tt_metal::distributed::MeshDevice* mesh_device, const MeshTopology& topology, const Plan& plan);
+
+struct MeshSemaphoreAddrs {
     std::vector<uint32_t> arrival_addrs;
     std::vector<uint32_t> ready_addrs;
-    std::vector<tt::tt_metal::GlobalSemaphore> rope;  // 0 or 1
     uint32_t rope_addr = 0;
 };
-const MeshResources& mesh_resources(
-    tt::tt_metal::distributed::MeshDevice* mesh_device, const MeshTopology& topology, const Plan& plan);
+// A copy of the addresses ensure_mesh_resources made for this plan; fails if it was not called for it.
+MeshSemaphoreAddrs mesh_semaphore_addrs(const MeshTopology& topology, const Plan& plan);
 
 }  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul

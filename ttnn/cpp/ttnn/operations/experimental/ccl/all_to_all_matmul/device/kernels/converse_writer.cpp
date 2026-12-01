@@ -15,7 +15,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_zone.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/zones.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_args.hpp"
 
 namespace args = all_to_all_matmul_converse;
@@ -33,7 +33,7 @@ void kernel_main() {
     constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
     constexpr uint32_t tiles_per_source_head = ring_size * Mt * Nt;  // one destination head, all sources
 
-    // Common runtime args only (no per-core args: launch gap, Perf 1):
+    // Common runtime args only (no per-core args, which keeps the launch short):
     //   [out_addr, my_pos, grid_x, table_base, block-counter address per head slot...,
     //    from table_base, per logical core index y * grid_x + x: head_start | num_heads << 8 | noc << 16]
     const uint32_t out_addr = get_common_arg_val<uint32_t>(args::writer_common::OUT_ADDR);
@@ -45,7 +45,7 @@ void kernel_main() {
         get_relative_logical_x());
     const uint32_t head_start = (core_word >> args::table_word::HEAD_START_SHIFT) & args::table_word::FIELD_MASK;
     const uint32_t num_heads = (core_word >> args::table_word::NUM_HEADS_SHIFT) & args::table_word::FIELD_MASK;
-    // One writer kernel over every worker core (Perf 2, launch_gap2): this core's NoC is bit 16 of its table word
+    // One writer kernel over every worker core: this core's NoC is bit 16 of its table word
     // (NoC 1, or NoC 0 on the cores whose reads default to NoC 1); every write, barrier and inc names it.
     const uint8_t noc = (core_word >> args::table_word::NOC_SHIFT) & 1;
     constexpr uint32_t counter_args_base = args::writer_common::COUNTERS;

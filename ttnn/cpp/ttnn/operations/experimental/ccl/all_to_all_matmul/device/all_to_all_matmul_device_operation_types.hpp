@@ -46,20 +46,15 @@ struct AllToAllMatmulInputs {
     // converse: (1, H, T, L) bf16 ROW_MAJOR DRAM interleaved (all heads, this chip's tokens)
     const Tensor& input;
     const Tensor& weight;  // (1, H, K, N), replicated, TILE interleaved
-    // Landing scratch (height-sharded L1 over the compute cores, scratch_spec in the planner header). Always set
-    // when launched from ttnn::experimental::all_to_all_matmul: the caller's scratch_tensor, or one the entry allocated. The
+    // Landing scratch (height-sharded L1 over the compute cores, scratch_spec in the planner header). Always set when
+    // launched from ttnn::experimental::all_to_all_matmul: the caller's scratch_tensor, or one the entry allocated. The
     // converse direction takes none (nullopt).
     const std::optional<Tensor>& scratch;
 };
 
-// An input outside what the op supports (dtype, layout, placement, ring parameters): raised in Python as
-// NotImplementedError.
-struct UnsupportedAxisValue : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-// Converse direction: num_links other than the ring's streams per direction (raised in Python as NotImplementedError).
-struct NumLinksNotImplemented : std::runtime_error {
+// A valid call outside what the op supports today (dtype, layout, placement, topology, ring size, num_links): raised
+// in Python as NotImplementedError. Malformed calls (shape mismatches, bad values) raise std::invalid_argument.
+struct UnsupportedConfiguration : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

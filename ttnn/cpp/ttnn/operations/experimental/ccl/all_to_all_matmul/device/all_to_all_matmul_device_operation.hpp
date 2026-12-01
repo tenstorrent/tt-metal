@@ -38,11 +38,13 @@ struct AllToAllMatmulDeviceOperation {
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
 };
 
-// The forward direction's supported dtypes, layouts, placements and ring parameters: throws UnsupportedAxisValue.
+std::string_view topology_name(tt::tt_fabric::Topology topology);
+
+// The forward direction's supported dtypes, layouts, placements and ring parameters: throws UnsupportedConfiguration.
 void check_support(const AllToAllMatmulParams& attrs, const Tensor& input, const Tensor& weight);
 
 // The converse direction's contract (in_dim=2, out_dim=1): the supported dtypes, layouts and options
-// (UnsupportedAxisValue), the shape contract (std::invalid_argument), then num_links (NumLinksNotImplemented).
+// (UnsupportedConfiguration), the shape contract (std::invalid_argument), then num_links (UnsupportedConfiguration).
 // cluster_axis is signed: a negative value is a shape-contract error.
 void check_converse_support(
     const Tensor& input, const Tensor& weight, int64_t cluster_axis, int64_t num_links, bool fp32_dest_acc_en);

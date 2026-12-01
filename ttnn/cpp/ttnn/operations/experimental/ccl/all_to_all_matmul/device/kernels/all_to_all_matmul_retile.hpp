@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// all_to_all_matmul regime R1' (alignment = m_non_aligned): re-tile one quarter of a head's rows.
+// all_to_all_matmul, when Mq = S/G is not a multiple of 32: re-tile one quarter of a head's rows.
 //
 // Destination chip t's quarter is rows [t*Mq, (t+1)*Mq) of the head's S rows. When Mq % 32 != 0 the quarter starts at
 // row shift = (t*Mq) % 32 of source tile row T0 = (t*Mq) / 32, so destination tile (mt, k) takes source rows

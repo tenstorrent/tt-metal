@@ -1,34 +1,31 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// all_to_all_matmul converse (in_dim=2 -> out_dim=1) worker reader (NCRISC) — per-bank NoC choice (Perf 1, idea
-// reader_issue).
+// all_to_all_matmul converse (in_dim=2 -> out_dim=1) worker reader (NCRISC), with a per-bank NoC choice.
 //
 // Per head h owned by this core:
 //   load_weight_block : W[h] = Kt x Nt bf8_b tiles -> cb_weight (resident across mt); in flight behind the
 //                       first attn tile row, pushed right after it (compute tilizes row 0 before it needs W)
 //   load_attn_block   : one 32-stick tile row at a time -> cb_attn_rm (Kt tile-pages per tile row)
 //
-// Every page (attn stick or W tile) goes out on the NoC picked by a host mask (16 bits, in the core's common
-// arg table word, see below): bit
-// bank + 8 * ((page / num_banks) & 1) set = NoC 1, else NoC 0. The host spreads each core's DRAM responses
-// over both NoCs so that no NoC link (the NoC 1 north links of the two DRAM columns carry the R2 "halves"
-// split) saturates; see the code-gen a2a_wkv_b2 program descriptor NOC1_BANK_MASKS. The reader-alone time is unchanged
-// (~52.4 us, a DRAM ceiling); the win (82.4 -> 78.6 us per call measured in isolation) is the NoC 1 DRAM-
-// column links handed back to the fabric_tx pulls / sends.
+// Every page (attn stick or W tile) goes out on the NoC picked by a host mask (16 bits, in the core's common arg
+// table word, see below): bit bank + 8 * ((page / num_banks) & 1) set = NoC 1, else NoC 0. The host
+// (converse::noc1_bank_mask) spreads each core's DRAM responses over both NoCs so that no NoC link saturates (with a
+// plain left / right split, the NoC 1 north links of the two DRAM columns are the bottleneck). The reader alone stays
+// DRAM-bound either way; the gain is NoC 1 DRAM-column link bandwidth left free for the fabric_tx pulls / sends.
 //
 // Raw NoC calls instead of dataflow_kernel_lib::read_sticks_for_tilize (capability, not ergonomics): the helper
 // issues every stick on the kernel's one NoC and ends each tile row with noc_async_read_barrier(), which only
 // counts this RISC's reads on its own NoC. Here NCRISC also issues on the other NoC through that NoC's read
 // command buffer (buf 1; the worker writer on that NoC never reads, so the buffer is free), and completion is
 // tracked with transaction ids (hardware per-trid counters, valid on both NoCs): trid ROW_TRID per tile row,
-// W_TRID for W. The trid is reset to 0 before exit. Measured: helper vs this kernel on ONE NoC 52.4 vs 52.3 us
-// reader-alone (a tie); the bypass is justified only by the dual-NoC issue (78.6 vs 82.4 us per call).
+// W_TRID for W. The trid is reset to 0 before exit. On one NoC this kernel and the helper perform the same; the
+// bypass exists only for the dual-NoC issue.
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_zone.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/zones.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_args.hpp"
 
 namespace args = all_to_all_matmul_converse;
@@ -72,7 +69,7 @@ void kernel_main() {
     constexpr uint32_t w_block_tiles = Kt * Nt;
     constexpr uint32_t padded_stick_bytes = Kt * get_tile_size(cb_attn_rm) / tile_h;
 
-    // Common runtime args only (no per-core args: launch gap, Perf 1):
+    // Common runtime args only (no per-core args, which keeps the launch short):
     //   [attn_addr, w_addr, grid_x, per logical core index y * grid_x + x:
     //    head_start | num_heads << 8 | noc1_mask << 16]
     const uint32_t attn_addr = get_common_arg_val<uint32_t>(args::reader_common::ATTN_ADDR);
@@ -88,11 +85,10 @@ void kernel_main() {
     const auto w = TensorAccessor(w_args, w_addr, w_tile_bytes);
 
 #ifdef A2A_READ_GATE_OFF
-    // Local-head read gate (Perf 2, read_order; the code-gen a2a_wkv_b2 program descriptor READ_GATE_FRACTION). Common
-    // args at A2A_READ_GATE_OFF - 3: [gate core noc x, noc y, gate_k], then a role per logical core: 1 = remote-head
-    // core (bumps the counter after its last read), 2 = local-head core (waits for gate_k bumps before its first read).
-    // Remote cores never wait, so the fabric-bound heads take the DRAM bandwidth first and only local heads finish
-    // at the end of the read stream (measured 73.8 -> 65.0 us per call together with the "spread" placement).
+    // Local-head read gate (gate_k from converse::read_gate_k). Common args at A2A_READ_GATE_OFF - 3: [gate core
+    // noc x, noc y, gate_k], then a role per logical core: 1 = remote-head core (bumps the counter after its last
+    // read), 2 = local-head core (waits for gate_k bumps before its first read). Remote cores never wait, so the
+    // fabric-bound heads take the DRAM bandwidth first and only local heads finish at the end of the read stream.
     constexpr uint32_t gate_base = A2A_READ_GATE_OFF - args::reader_gate::ROLES;
     const uint32_t gate_role =
         get_common_arg_val<uint32_t>(A2A_READ_GATE_OFF + get_relative_logical_y() * grid_x + get_relative_logical_x());
@@ -129,9 +125,7 @@ void kernel_main() {
             const uint32_t w_tile0 = h * w_block_tiles;
             set_trid_both(W_TRID);
             for (uint32_t t = 0; t < w_block_tiles; ++t) {
-#ifndef A2A_ABL_NO_READ
                 read_page(w, w_tile0 + t, l1, w_tile_bytes, noc1_mask);
-#endif
                 l1 += w_tile_bytes;
             }
         }
@@ -144,9 +138,7 @@ void kernel_main() {
             uint32_t l1 = get_write_ptr(cb_attn_rm);
             set_trid_both(ROW_TRID);
             for (uint32_t i = 0; i < rows; ++i) {
-#ifndef A2A_ABL_NO_READ
                 read_page(attn, h * tokens + tok0 + i, l1, stick_bytes, noc1_mask);
-#endif
                 l1 += padded_stick_bytes;
             }
             barrier_trid_both(ROW_TRID);

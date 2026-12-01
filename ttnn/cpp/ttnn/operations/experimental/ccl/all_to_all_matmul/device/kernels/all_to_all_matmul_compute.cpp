@@ -19,13 +19,6 @@
 #include "api/compute/reg_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
-#if defined(ABLATE_ZONES)
-#include "api/debug/kernel_profiler.hpp"
-#define A2AMM_ZONE(n) DeviceZoneScopedN(n)
-#else
-#define A2AMM_ZONE(n)
-#endif
-
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/all_to_all_matmul_args.hpp"
 
 using namespace all_to_all_matmul;
@@ -92,7 +85,6 @@ void kernel_main() {
     // whole (the reader pushes slot_tiles per slot).
 
     for (uint32_t s = 0; s < n_slots; ++s) {
-        A2AMM_ZONE("cmp_head");
         // this core's n-blocks [nb0, nb1) and rows [m0, m1) of the slot's head, 8 bits each
         const uint32_t nbw = get_arg_val<uint32_t>(compute_rt::NBW_BASE + s);
         const uint32_t m0 = (nbw >> nbw_bits::M0_SHIFT) & nbw_bits::FIELD_MASK;
@@ -101,16 +93,6 @@ void kernel_main() {
         const uint32_t nb1 = (nbw >> nbw_bits::NB1_SHIFT) & nbw_bits::FIELD_MASK;
         const uint32_t n_msub = (m1 - m0) / out_subblock_h;
         for (uint32_t nb = nb0; nb < nb1; ++nb) {
-#ifdef ABLATE_NOCOMPUTE
-            cb_wait_front(cb_a_landed, slot_tiles);
-            cb_wait_front(cb_weight, Kt * block_n);
-            cb_pop_front(cb_weight, Kt * block_n);
-            for (uint32_t rg = 0; rg < n_msub; ++rg) {
-                cb_reserve_back(cb_out, out_subblock_h * block_n);
-                cb_push_back(cb_out, out_subblock_h * block_n);
-            }
-            continue;
-#endif
             matmul_slot_block<out_subblock_h, out_subblock_w, Kt, block_n>(cb_a_landed, cb_weight, cb_out, n_msub);
         }
         cb_pop_front(cb_a_landed, slot_tiles);  // release_slot

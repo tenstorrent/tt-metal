@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// all_to_all_matmul converse (in_dim=2 -> out_dim=1) fabric_tx writer (BRISC) — send_block + handshakes for one stream.
-// Perf 1 (idea tx_send_rate, variant "prehdr"): destination addresses pre-encoded in the address table.
+// all_to_all_matmul converse (in_dim=2 -> out_dim=1) fabric_tx writer (BRISC) — send_block + handshakes for one stream,
+// with the destination addresses pre-encoded in the address table.
 //
 //   announce_ready : fabric atomic inc -> peer fabric_tx sem_ready on the destination
 //   await_ready    : local wait sem_ready >= 1, reset 0 (destination has started this program)
@@ -11,33 +11,30 @@
 //                    consumed in the tx reader's batches (up to tx_batch packets, one whole batch
 //                    region of cb_tx_stage + one cb_tx_meta page naming the batch's packets): issue
 //                    every packet, one flush, one pop per batch. Destination addresses come from
-//                    addr_table, filled once before the first send (Refinement 3), ALREADY ENCODED for
+//                    addr_table, filled once before the first send, ALREADY ENCODED for
 //                    the receiving router's NoC (see "Raw fabric send" below).
 //   announce_done  : fabric atomic inc with flush -> peer sem_done (after the last data packet)
 //   await_done     : local wait sem_done >= 1 (the peer's data has landed here), reset 0
 //
-// Raw fabric send (helper bypass, measured in the code-gen op's Perf 1 "Helper bypasses"): the connection is a direct
-// FabricConnectionManager (forward or backward block from append_fabric_connection_rt_args), headers are armed and
-// packets issued with the tt_fabric linear set_state / adapter calls instead of FabricStream::arm_* /
-// ScatterWriteChannel::write_scatter. write_scatter runs populate_unicast_scatter_write_fields on every
-// packet, which re-encodes each chunk address for the EDM-local NoC (get_noc_address_components +
-// safe_get_noc_addr) and re-stores the chunk sizes: 208 of the ~370 cycles of a packet's send (TXW_DIAG
-// accumulators, tx path alone). Here the table holds the encoded addresses (computed once, off the send
-// loop), and a send copies 2 * tiles_per_packet words + the chunk count + payload size into the header
-// (~120 cycles) — the same header bytes write_scatter produces. The helper has no entry point for
-// pre-encoded addresses. Measured (trace replay, us per call): helper 82.6, raw mirror of the helper 81.0,
-// this 79.8; output bit-identical.
+// Raw fabric send (helper bypass): the connection is a direct FabricConnectionManager (forward or backward block from
+// append_fabric_connection_rt_args), headers are armed and packets issued with the tt_fabric linear set_state / adapter
+// calls instead of FabricStream::arm_* / ScatterWriteChannel::write_scatter. write_scatter runs
+// populate_unicast_scatter_write_fields on every packet, which re-encodes each chunk address for the EDM-local NoC
+// (get_noc_address_components + safe_get_noc_addr) and re-stores the chunk sizes, which is most of a packet's send cost
+// on the tx path. Here the table holds the encoded addresses (computed once, off the send loop), and a send copies
+// 2 * tiles_per_packet words + the chunk count + payload size into the header — the same header bytes write_scatter
+// produces. The helper has no entry point for pre-encoded addresses.
 //
 // Packet headers: a fabric send writes the payload, then the header, from L1 with non-blocking NoC
 // writes, so a header must not be re-programmed until the previous packet that used it has left L1.
 // Packets of a batch therefore rotate over a ring of independently armed scatter headers
 // (hdr_ring, derived from the per-RISC header pool); the ring is only reused after a flush (per batch,
-// or mid-batch when a batch is longer than the ring). Re-arming one header per packet without a flush
-// sent packet i's payload with packet i+1's addresses (Refinement 2 finding).
+// or mid-batch when a batch is longer than the ring). Re-arming one header per packet without a flush would
+// send packet i's payload with packet i+1's addresses.
 //
 // The peer is the destination's stream that targets this chip; it sends exactly one ready and one
-// done per call, so every count is 1. Resets happen right after each wait (see op_design.md
-// "Synchronization contract" for why the next call always sees 0).
+// done per call, so every count is 1. Each semaphore is reset right after its wait, and no further increment
+// reaches it in the same call, so the next call (or a trace replay) always starts from 0.
 
 #include <cstdint>
 
@@ -48,7 +45,7 @@
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_zone.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/zones.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_args.hpp"
 
 namespace args = all_to_all_matmul_converse;
@@ -134,7 +131,7 @@ void kernel_main() {
             snd, inc_hdr, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sem_noc_addr, 0});
     };
 
-    // Packets arrive in the tx reader's order (strict or ready, see the tx reader); each batch's meta
+    // Packets arrive in the tx reader's order (as blocks become ready, see the tx reader); each batch's meta
     // page names its packets as (mt block, head, packet) codes, which index addr_table: entry
     // (mb, s, pp) sits at mb * num_heads * full_block_packets + s * packets_per_block(mb) + pp (only the
     // last mt block can be ragged, so every earlier block has full_block_packets per head).
@@ -270,19 +267,15 @@ void kernel_main() {
                     if (unicast_used) {
                         noc_async_writes_flushed();  // the unicast header is still being read by the previous tail
                     }
-#ifndef A2A_ABL_NO_SEND
                     lf::fabric_unicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::DstAddr>(
                         snd, uni_hdr, l1, tt::tt_fabric::NocUnicastCommandHeader{dst_addrs[0]});
-#endif
                     unicast_used = true;
                 } else {
                     const uint32_t r = i % hdr_ring;
                     if (r == 0 && i != 0) {
                         noc_async_writes_flushed();  // ring wraps inside the batch: its headers must have left L1
                     }
-#ifndef A2A_ABL_NO_SEND
                     send_scatter(scatter_ring[r], dst_addrs, chunks, l1);
-#endif
                 }
             }
             sent += k;

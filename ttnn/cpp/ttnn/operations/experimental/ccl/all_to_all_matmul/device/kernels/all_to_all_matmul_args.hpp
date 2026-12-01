@@ -13,13 +13,13 @@
 // semaphores, slot OFFSETS from the landing base), so a cache hit writes common args only.
 namespace all_to_all_matmul {
 
-// Dense from 0, the generic op's ids.
+// Circular buffer ids, dense from 0.
 namespace cb {
 constexpr uint32_t A_LANDED = 0;      // backed by the landing scratch (height-sharded L1 over the compute cores)
 constexpr uint32_t WEIGHT = 1;        // weight blocks
 constexpr uint32_t OUT = 2;           // output row groups
 constexpr uint32_t PORT_CHUNKS = 3;   // port cores: one page = one fabric packet
-constexpr uint32_t RETILE_STAGE = 4;  // regime R1' only (Mq % TILE_HEIGHT != 0): staging of one image's source rows
+constexpr uint32_t RETILE_STAGE = 4;  // only when Mq % TILE_HEIGHT != 0: staging of one image's source rows
 constexpr uint32_t ROPE_STAGE = 5;    // q-stem mode only: compute cores' local rope copy (DRAM -> L1 -> rope_seq)
 }  // namespace cb
 
@@ -82,7 +82,7 @@ enum : uint32_t { N_SLOTS, SLOTS_BASE };
 // WORD = h | wait << WAIT_SHIFT | prefetch_blocks << PRE_SHIFT. FWD_SLOT_OFFSET is the helper slot's byte offset
 // from the landing base (the kernel adds reader_common::LANDING_ADDR).
 namespace reader_slot {
-enum : uint32_t { WORD, NBW, FWD, FWD_X, FWD_Y, FWD_SLOT_OFFSET, FWD_ARRIVAL_ADDR, PACE, COUNT };
+enum : uint32_t { WORD, NBW, FWD, FWD_X, FWD_Y, FWD_SLOT_OFFSET, FWD_ARRIVAL_ADDR, COUNT };
 constexpr uint32_t HEAD_MASK = 0xFFFF;
 constexpr uint32_t WAIT_SHIFT = 16;
 constexpr uint32_t WAIT_MASK = 0xFF;
@@ -120,7 +120,6 @@ enum : uint32_t {
     NUM_N_BLOCKS,
     OUT_SUBBLOCK_H,
     H,
-    OUT_CHUNK_TILES,
     COUNT  // then TensorAccessorArgs(output)
 };
 }  // namespace writer_ct
@@ -179,7 +178,6 @@ enum : uint32_t {
     SLOT_TILES,
     MAX_HEADERS,
     PACK,
-    FENCE_PER_DEST,
     RT,
     ROPE_PACKET_TILES,
     B,

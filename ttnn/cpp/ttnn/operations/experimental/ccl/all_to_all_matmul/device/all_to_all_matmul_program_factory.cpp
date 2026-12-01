@@ -80,23 +80,19 @@ ProgramDescriptor build_chip_program(
     const MeshTopology& topology = mesh_topology(mesh_device, attrs.cluster_axis, attrs.num_links);
     const PlanInputs inputs = plan_inputs_of(attrs, topology, input, weight);
     const Plan& plan = solve_plan(topology, inputs);
-    const MeshResources& res = mesh_resources(mesh_device, topology, plan);
+    const MeshSemaphoreAddrs res = mesh_semaphore_addrs(topology, plan);
     const ChipPlan& chip = plan.chips.at(coord);
     const bool qstem = plan.Rt > 0;
     TT_FATAL(
         outputs.size() == (qstem ? 2u : 1u), "all_to_all_matmul: {} outputs for q-stem mode {}", outputs.size(), qstem);
     // rope_seq (q-stem mode); otherwise the kernels' rope accessors take a placeholder and never use it
     Buffer* rope_buffer = qstem ? outputs[1].buffer() : nullptr;
-    TT_FATAL(!qstem || res.rope_addr != 0, "all_to_all_matmul: the rope arrival counter is missing");
 
     const uint32_t in_tile = inputs.in_tile_bytes;
     const uint32_t w_tile = inputs.w_tile_bytes;
     const Tile& in_tile_shape = input.tensor_spec().tile();
     const Tile& w_tile_shape = weight.tensor_spec().tile();
     const auto virt = [&](const CoreCoord& c) { return mesh_device->worker_core_from_logical_core(c); };
-    TT_FATAL(
-        res.arrival_addrs.size() >= plan.slots_per_core_max && res.ready_addrs.size() >= plan.n_ready,
-        "all_to_all_matmul: per-mesh semaphores fewer than the plan needs");
 
     ProgramDescriptor desc;
 
@@ -228,7 +224,6 @@ ProgramDescriptor build_chip_program(
         ct[writer_ct::NUM_N_BLOCKS] = plan.num_n_blocks;
         ct[writer_ct::OUT_SUBBLOCK_H] = plan.out_subblock_h;
         ct[writer_ct::H] = inputs.H;
-        ct[writer_ct::OUT_CHUNK_TILES] = kOutChunkTiles;
     }
     TensorAccessorArgs(*output.buffer()).append_to(writer.compile_time_args);
     writer.emplace_common_runtime_args({output.buffer()});
@@ -266,7 +261,6 @@ ProgramDescriptor build_chip_program(
                 rd[r0 + reader_slot::FWD_SLOT_OFFSET] = sw.helper_slot * plan.slot_bytes;
                 rd[r0 + reader_slot::FWD_ARRIVAL_ADDR] = res.arrival_addrs.at(sw.helper_slot);
             }
-            rd[r0 + reader_slot::PACE] = sw.pace;
             cp[compute_rt::NBW_BASE + s] = nbw;
             const uint32_t w0 = writer_rt::SLOTS_BASE + (s * writer_slot::COUNT);
             wr[w0 + writer_slot::HEAD] = sw.h;
@@ -325,7 +319,6 @@ ProgramDescriptor build_chip_program(
         ct[port_sender_ct::SLOT_TILES] = plan.slot_tiles;
         ct[port_sender_ct::MAX_HEADERS] = kMaxPacketHeaders;
         ct[port_sender_ct::PACK] = static_cast<uint32_t>(plan.pack);
-        ct[port_sender_ct::FENCE_PER_DEST] = static_cast<uint32_t>(kFencePerDest);
         ct[port_sender_ct::RT] = plan.Rt;
         ct[port_sender_ct::ROPE_PACKET_TILES] = plan.rope_packet_tiles;
         ct[port_sender_ct::B] = inputs.B;

@@ -192,6 +192,127 @@ def test_forward_caller_errors(mesh_device, device_params, expect_error):
         forward(x_tt, weight_to_mesh(w, mesh_device, ttnn.bfloat16), in_dim=1, out_dim=1)
 
 
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+@pytest.mark.parametrize("shape", [(1, 24, 640, 128, 512), (1, 4, 256, 64, 128)], ids=["kimi_k31", "small"])
+def test_forward_default_compute_config(mesh_device, device_params, shape):
+    """No compute_kernel_config: the op's default (HiFi4, fp32 DEST: 4-tile DEST subblocks, the fp32 pack path)."""
+    B, Hl, S, K, N = shape
+    x, w = forward_inputs(B, Hl, S, K, N, seed=2)
+    out = ttnn.experimental.all_to_all_matmul(
+        forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, ttnn.bfloat16), cluster_axis=CLUSTER_AXIS
+    )
+    check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, f"{shape} default config")
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_forward_l1_input(mesh_device, device_params):
+    B, Hl, S, K, N = 1, 24, 640, 128, 512
+    x, w = forward_inputs(B, Hl, S, K, N, seed=3)
+    out = forward(
+        forward_to_mesh(x, mesh_device, memory_config=ttnn.L1_MEMORY_CONFIG),
+        weight_to_mesh(w, mesh_device, ttnn.bfloat16),
+    )
+    check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, "L1 input")
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param(MESH, ring_device_params(trace_region_size=1 << 20), id="ring4")],
+    indirect=True,
+)
+def test_forward_traced(mesh_device, device_params):
+    """A captured call replays with new input data written into the same tensors (persistent scratch)."""
+    B, Hl, S, K, N = 1, 24, 640, 128, 512
+    x0, w = forward_inputs(B, Hl, S, K, N, seed=4)
+    x_tt = forward_to_mesh(x0, mesh_device)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    kw = dict(memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=compute_config())
+    scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(x_tt, w_tt, cluster_axis=CLUSTER_AXIS, **kw)
+    ttnn.deallocate(forward(x_tt, w_tt, scratch_tensor=scratch, **kw))  # compile + program cache, outside the trace
+    ttnn.synchronize_device(mesh_device)
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    out = forward(x_tt, w_tt, scratch_tensor=scratch, **kw)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for seed in (5, 6):
+            x, _ = forward_inputs(B, Hl, S, K, N, seed=seed)
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(
+                    x,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=(None, 1)),
+                ),
+                x_tt,
+            )
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, f"replay seed {seed}")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_forward_refused(mesh_device, device_params, expect_error):
+    """Valid calls outside the supported configuration raise NotImplementedError; malformed ones ValueError."""
+    B, Hl, S, K, N = 1, 4, 256, 64, 128
+    x, w = forward_inputs(B, Hl, S, K, N, seed=0)
+    x_tt = forward_to_mesh(x, mesh_device)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    with expect_error(NotImplementedError, "topology=Linear not supported"):
+        forward(x_tt, w_tt, topology=ttnn.Topology.Linear)
+    with expect_error(NotImplementedError, "num_links=1 not supported"):
+        forward(x_tt, w_tt, num_links=1)
+    with expect_error(NotImplementedError, "dtype="):
+        ttnn.experimental.all_to_all_matmul(
+            ttnn.typecast(x_tt, ttnn.float32), w_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config()
+        )
+    with expect_error(ValueError, "nothing to exchange"):
+        forward(x_tt, w_tt, cluster_axis=0)  # extent 1 on a 1x4 mesh
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_forward_mismatched_scratch(mesh_device, device_params, expect_error):
+    """A scratch_tensor made for another shape is refused, not silently used."""
+    _, w = forward_inputs(1, 24, 640, 128, 512, seed=0)
+    x_big, _ = forward_inputs(1, 24, 640, 128, 512, seed=0)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(
+        forward_to_mesh(x_big, mesh_device), w_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config()
+    )
+    x_small, _ = forward_inputs(1, 24, 320, 128, 512, seed=0)
+    with expect_error(RuntimeError, "scratch_tensor spec"):
+        forward(forward_to_mesh(x_small, mesh_device), w_tt, scratch_tensor=scratch)
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+def test_forward_semaphores_grow_across_plans(mesh_device, device_params):
+    """One mesh, a plan with one head per core, then one with several: the per-mesh arrival counters grow between
+    calls, and both plans (and the first again) stay correct."""
+    shapes = [(1, 4, 256, 64, 128), (1, 64, 256, 64, 128), (1, 4, 256, 64, 128)]
+    for i, (B, Hl, S, K, N) in enumerate(shapes):
+        x, w = forward_inputs(B, Hl, S, K, N, seed=10 + i)
+        out = forward(forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, ttnn.bfloat16))
+        check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, f"call {i}: Hl={Hl}")
+        ttnn.deallocate(out)
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+@pytest.mark.parametrize("S", [200, 72], ids=["S200", "S72"])
+def test_forward_unaligned_s(mesh_device, device_params, S):
+    """S not a multiple of 32 (S/G = 50 and 18 rows: quarters start mid-tile and the last tile row is partial)."""
+    B, Hl, K, N = 1, 4, 64, 128
+    x, w = forward_inputs(B, Hl, S, K, N, seed=20)
+    out = forward(forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, ttnn.bfloat16))
+    check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, f"S={S}")
+
+
 # --------------------------------------------------------------------------- q-stem mode
 
 

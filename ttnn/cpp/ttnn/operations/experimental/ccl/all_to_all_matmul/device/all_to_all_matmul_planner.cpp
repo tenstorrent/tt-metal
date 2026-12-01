@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -164,8 +165,8 @@ uint32_t planner_block_n(uint32_t Kt, uint32_t Nt, uint32_t w_tile_bytes) {
     const uint64_t col_bytes = static_cast<uint64_t>(Kt) * w_tile_bytes;
     TT_FATAL(
         col_bytes <= kWeightBlockBytes,
-        "all_to_all_matmul: Kt * weight_tile_bytes = {} > WEIGHT_BLOCK_BYTES ({}): regime R2 (K-blocked weight) is not "
-        "built",
+        "all_to_all_matmul: one weight column (Kt * weight tile bytes = {} B) exceeds the {} B weight block; use a "
+        "smaller K",
         col_bytes,
         kWeightBlockBytes);
     TT_FATAL(Nt >= 1, "all_to_all_matmul: N must hold at least one tile");
@@ -267,7 +268,7 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
     const uint32_t ms_heads = grouped ? kTailMsplitHeads : 0;
     const uint32_t run = grouped ? kSendRunEntries : 1;
 
-    // Chips in the source's group order.
+    // Chips in ring-group order: each group's chips by ring position.
     std::vector<MeshCoordinate> chip_order;
     for (const auto& [coord, ch] : topo.chips) {
         if (ch.p == 0) {
@@ -593,8 +594,8 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
     const uint32_t cap_tiles = static_cast<uint32_t>(slots_per_core_max) * slot_tiles;
     TT_FATAL(
         static_cast<uint64_t>(cap_tiles) * in_tile <= kASlotBudgetBytes,
-        "all_to_all_matmul: A_RESIDENT fails ({} B of landed rows per core > {}): regime R3 (DRAM landing) is not "
-        "built",
+        "all_to_all_matmul: the landed rows of one core's heads ({} B) exceed the {} B L1 budget; use a smaller S per "
+        "device",
         static_cast<uint64_t>(cap_tiles) * in_tile,
         kASlotBudgetBytes);
     std::map<SendKey, std::vector<uint32_t>> data_dests;
@@ -679,7 +680,6 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
                     sw.m1 = e.m1;
                     sw.helper = e.helper;
                     sw.helper_slot = e.helper.has_value() ? helper_slot.at({coord, e.h}) : 0;
-                    sw.pace = 0;  // the source's weight pace was always 0
                     cw.slots.push_back(sw);
                 }
             }
@@ -799,6 +799,8 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
     // every mesh coordinate, and this lookup runs on every call.
     using Key = std::tuple<int64_t, std::vector<uint32_t>, uint32_t, uint32_t>;
     static ttsl::Indestructible<std::map<Key, MeshTopology>> cache;
+    static ttsl::Indestructible<std::mutex> mutex;
+    const std::lock_guard lock(mutex.get());  // entries are never erased: the returned reference stays valid
 
     const std::vector<uint32_t> dims = planner_mesh_dims(mesh_device);
     TT_FATAL(dims.size() == 2, "all_to_all_matmul: expected a 2D mesh, got {} dims", dims.size());
@@ -870,9 +872,17 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
             }
             ch.links[d] = std::move(li);
         }
+        // Port cores next to their link's Ethernet core are a perf choice only: if they cannot be placed, fall back
+        // to the first row (correct, slower), and say so.
         try {
             ch.ports = planner_place_ports(mesh_device, coord, ch, num_links, grid);
-        } catch (const std::exception&) {  // placement is a perf choice; fall back to the simple layout
+        } catch (const std::exception& e) {
+            log_warning(
+                tt::LogOp,
+                "all_to_all_matmul: port placement next to the Ethernet cores failed on chip {} ({}); using the first "
+                "row, which is slower",
+                coord,
+                e.what());
             ch.ports.clear();
         }
         if (ch.ports.empty()) {
@@ -895,6 +905,8 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
 
 const Plan& solve_plan(const MeshTopology& topology, const PlanInputs& inputs) {
     static ttsl::Indestructible<std::map<std::pair<const MeshTopology*, PlanInputs>, Plan>> cache;
+    static ttsl::Indestructible<std::mutex> mutex;
+    const std::lock_guard lock(mutex.get());  // entries are never erased: the returned reference stays valid
     auto& map = cache.get();
     const std::pair<const MeshTopology*, PlanInputs> key{&topology, inputs};
     if (const auto it = map.find(key); it != map.end()) {
@@ -920,43 +932,69 @@ tt::tt_metal::TensorSpec scratch_spec(const MeshTopology& topology, const Plan& 
         tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE), mc));
 }
 
-const MeshResources& mesh_resources(MeshDevice* mesh_device, const MeshTopology& topology, const Plan& plan) {
-    // Keyed by the memoized topology (one per mesh id, shape, cluster_axis and num_links; its entries are never
-    // erased), so a call copies no core list to look its semaphores up.
+namespace {
+
+struct MeshResources {
+    std::vector<tt::tt_metal::GlobalSemaphore> arrival;
+    std::vector<tt::tt_metal::GlobalSemaphore> ready;
+    std::vector<tt::tt_metal::GlobalSemaphore> rope;  // 0 or 1
+    MeshSemaphoreAddrs addrs;
+};
+
+std::mutex& resources_mutex() {
+    static ttsl::Indestructible<std::mutex> mutex;
+    return mutex.get();
+}
+
+// Keyed by the memoized topology (one per mesh id, shape, cluster_axis and num_links; never erased).
+std::map<const MeshTopology*, MeshResources>& resources_map() {
     static ttsl::Indestructible<std::map<const MeshTopology*, MeshResources>> cache;
-    MeshResources& res = cache.get()[&topology];
+    return cache.get();
+}
+
+uint32_t forward_semaphore_address(const tt::tt_metal::GlobalSemaphore& sem) {
+    return static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(sem));
+}
+
+}  // namespace
+
+void ensure_mesh_resources(MeshDevice* mesh_device, const MeshTopology& topology, const Plan& plan) {
+    const std::lock_guard lock(resources_mutex());
+    MeshResources& res = resources_map()[&topology];
     bool changed = false;
     while (res.ready.size() < plan.n_ready) {  // one ready counter per destination chip of a port
         res.ready.push_back(
             ttnn::global_semaphore::create_global_semaphore(mesh_device, planner_rects(topology.port_cells), 0));
+        res.addrs.ready_addrs.push_back(forward_semaphore_address(res.ready.back()));
         changed = true;
     }
     if (plan.Rt > 0 && res.rope.empty()) {  // q-stem: the rope arrival counter of each chip (on its ports[0])
         res.rope.push_back(
             ttnn::global_semaphore::create_global_semaphore(mesh_device, planner_rects(topology.port_cells), 0));
+        res.addrs.rope_addr = forward_semaphore_address(res.rope[0]);
         changed = true;
     }
     while (res.arrival.size() < plan.slots_per_core_max) {
         res.arrival.push_back(ttnn::global_semaphore::create_global_semaphore(mesh_device, topology.compute_cores, 0));
+        res.addrs.arrival_addrs.push_back(forward_semaphore_address(res.arrival.back()));
         changed = true;
     }
     if (changed) {
-        res.arrival_addrs.clear();
-        res.ready_addrs.clear();
-        for (const auto& sem : res.arrival) {
-            res.arrival_addrs.push_back(
-                static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(sem)));
-        }
-        for (const auto& sem : res.ready) {
-            res.ready_addrs.push_back(static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(sem)));
-        }
-        if (!res.rope.empty()) {
-            res.rope_addr = static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(res.rope[0]));
-        }
         // every chip's counters are zero before any chip's first increment can arrive
         tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt);
     }
-    return res;
+}
+
+MeshSemaphoreAddrs mesh_semaphore_addrs(const MeshTopology& topology, const Plan& plan) {
+    const std::lock_guard lock(resources_mutex());
+    const auto& map = resources_map();
+    const auto it = map.find(&topology);
+    TT_FATAL(
+        it != map.end() && it->second.addrs.arrival_addrs.size() >= plan.slots_per_core_max &&
+            it->second.addrs.ready_addrs.size() >= plan.n_ready && (plan.Rt == 0 || it->second.addrs.rope_addr != 0),
+        "all_to_all_matmul: the mesh's semaphores were not set up for this plan (ensure_mesh_resources runs in the "
+        "op's entry, before the program is created)");
+    return it->second.addrs;
 }
 
 }  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul

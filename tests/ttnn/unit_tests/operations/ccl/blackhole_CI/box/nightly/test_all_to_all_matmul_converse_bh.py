@@ -204,6 +204,23 @@ def test_converse_shapes(mesh_device, device_params, attn_shape, w_shape):
 
 @_blackhole
 @_mesh
+def test_converse_semaphores_grow_across_shapes(mesh_device, device_params):
+    """One mesh: 8 heads (one per worker core), then 256 (several per core: more block counters), then 8 again. The
+    per-mesh semaphores grow in the entry, before the output is allocated; every call stays correct."""
+    shapes = [
+        ((1, 8, 32, 512), (1, 8, 512, 128)),
+        ((1, 256, 32, 512), (1, 256, 512, 128)),
+        ((1, 8, 32, 512), (1, 8, 512, 128)),
+    ]
+    for i, (attn_shape, w_shape) in enumerate(shapes):
+        case = Case(mesh_device, 30 + i, attn_shape=attn_shape, w_shape=w_shape)
+        out = converse(case.attn_tt, case.w_tt)
+        check_output(out, case, tag=f"call {i}: H={attn_shape[1]}")
+        ttnn.deallocate(out)
+
+
+@_blackhole
+@_mesh
 @pytest.mark.parametrize(
     "scale, kwargs",
     [

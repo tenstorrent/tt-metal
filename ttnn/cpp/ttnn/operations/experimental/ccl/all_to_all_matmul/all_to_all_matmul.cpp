@@ -32,8 +32,8 @@ using tt::tt_metal::distributed::MeshDevice;
 
 std::string coord_str(const MeshCoordinate& c) { return fmt::format("({}, {})", c[0], c[1]); }
 
-// The live-cluster link check of the Python's _check_caller_errors: every hop of every group (both directions) has
-// num_links usable links, and a Ring has its wrap. It reads only the mesh and the fabric, so it runs on the mesh's
+// The live-cluster link check: every hop of every group (both directions) has num_links usable links, and a Ring
+// has its wrap. It reads only the mesh and the fabric, so it runs on the mesh's
 // first call per (mesh id, shape, cluster_axis, topology, num_links) and later calls read the verdict (empty: ok),
 // with the fabric's max payload read on that same first call.
 struct LinkCheck {
@@ -118,8 +118,8 @@ const LinkCheck& link_check(
     return it->second;
 }
 
-// Caller errors of the Python's _check_caller_errors, in its order: ValueError (std::invalid_argument), and the
-// payload check's RuntimeError.
+// Caller errors: argument errors throw std::invalid_argument (ValueError in Python); a fabric payload too small for
+// one tile is a TT_THROW (RuntimeError).
 // qk_rope_head_dim != 0: q-stem mode (input (1, 1, S, Hl * (K + R))).
 void check_caller_errors(
     const Tensor& input,
@@ -179,9 +179,6 @@ void check_caller_errors(
             throw std::invalid_argument(
                 fmt::format("all_to_all_matmul: q-stem mode needs S/G to be a multiple of 32 (S={}, G={})", x[2], G));
         }
-        if (topology != tt::tt_fabric::Topology::Ring) {
-            throw std::invalid_argument("all_to_all_matmul: q-stem mode needs topology Ring");
-        }
         if (rope_memory_config.has_value() && rope_memory_config->memory_layout() != TensorMemoryLayout::INTERLEAVED) {
             throw std::invalid_argument("all_to_all_matmul: rope_memory_config must be interleaved");
         }
@@ -210,30 +207,25 @@ void check_caller_errors(
     if (num_links < 1) {
         throw std::invalid_argument(fmt::format("all_to_all_matmul: num_links must be >= 1, got {}", num_links));
     }
-    const LinkCheck& links = link_check(mesh, static_cast<uint32_t>(cluster_axis), topology, num_links);
-    if (!links.verdict.empty()) {
-        throw std::invalid_argument(links.verdict);
-    }
     if (weight.layout() != Layout::TILE || weight.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) {
         throw std::invalid_argument("all_to_all_matmul: weight must be TILE, interleaved");
     }
-    if (qstem) {
-        if (input.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) {
-            throw std::invalid_argument("all_to_all_matmul: q-stem input must be DRAM or L1 interleaved");
-        }
-    } else if (input.memory_config().buffer_type() != BufferType::DRAM) {
-        throw std::invalid_argument("all_to_all_matmul: input must be DRAM interleaved");
+}
+
+// After the support check (a refused topology or ring size is reported as such, not as missing links): every hop of
+// every ring group has num_links usable links (and the Ring its wrap link), and one tile fits a fabric packet.
+void check_fabric(const Tensor& input, int32_t cluster_axis, tt::tt_fabric::Topology topology, int32_t num_links) {
+    const LinkCheck& links = link_check(input.device(), static_cast<uint32_t>(cluster_axis), topology, num_links);
+    if (!links.verdict.empty()) {
+        throw std::invalid_argument(links.verdict);
     }
-    const uint32_t payload = links.payload_bytes;
-    // The Python takes 2048 B for a non-TILE input (refused right after by the support check).
-    const uint32_t tile_bytes =
-        input.layout() == Layout::TILE ? static_cast<uint32_t>(input.buffer()->page_size()) : 2048u;
-    if (payload / tile_bytes < 1) {
-        TT_THROW("all_to_all_matmul: fabric max payload {} B is smaller than one tile", payload);
+    const auto tile_bytes = static_cast<uint32_t>(input.buffer()->page_size());
+    if (links.payload_bytes < tile_bytes) {
+        TT_THROW("all_to_all_matmul: fabric max payload {} B is smaller than one tile", links.payload_bytes);
     }
 }
 
-// Validates the call and resolves its attributes (the Python's validate() and run()'s defaults).
+// Validates the call and resolves its attributes, filling in the defaults.
 AllToAllMatmulParams resolve_params(
     const Tensor& input,
     const Tensor& weight,
@@ -263,6 +255,7 @@ AllToAllMatmulParams resolve_params(
         params.math_approx_mode = compute_kernel_config->math_approx_mode;
     }
     ttnn::operations::experimental::ccl::all_to_all_matmul::check_support(params, input, weight);
+    check_fabric(input, cluster_axis, topology, num_links);
     return params;
 }
 
@@ -277,7 +270,7 @@ std::vector<Tensor> launch(
     const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(mesh, params.cluster_axis, params.num_links);
     const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
     // Per-mesh global semaphores first, before this call allocates any L1 tensor (scratch, output).
-    a2a::mesh_resources(mesh, mesh_topo, plan);
+    a2a::ensure_mesh_resources(mesh, mesh_topo, plan);
     if (scratch_tensor.has_value()) {
         return ttnn::prim::all_to_all_matmul(input_tensor, weight, scratch_tensor, params);
     }
@@ -303,14 +296,15 @@ Tensor all_to_all_matmul_converse(
         throw std::invalid_argument("all_to_all_matmul (in_dim=2, out_dim=1): takes no scratch_tensor");
     }
     if (topology != tt::tt_fabric::Topology::Ring) {
-        throw a2a::UnsupportedAxisValue(fmt::format(
+        throw a2a::UnsupportedConfiguration(fmt::format(
             "all_to_all_matmul: topology={} not supported; supported: [Ring] (in_dim=2, out_dim=1)",
-            static_cast<int>(topology)));
+            a2a::topology_name(topology)));
     }
     if (memory_config.has_value() && (memory_config->buffer_type() != BufferType::L1 ||
                                       memory_config->memory_layout() != TensorMemoryLayout::INTERLEAVED)) {
-        throw a2a::UnsupportedAxisValue(fmt::format(
-            "all_to_all_matmul: memory_config=({}, {}) not supported; supported: [L1 interleaved] (in_dim=2, out_dim=1)",
+        throw a2a::UnsupportedConfiguration(fmt::format(
+            "all_to_all_matmul: memory_config=({}, {}) not supported; supported: [L1 interleaved] (in_dim=2, "
+            "out_dim=1)",
             memory_config->buffer_type(),
             memory_config->memory_layout()));
     }
@@ -333,14 +327,12 @@ Tensor all_to_all_matmul_converse(
     params.num_links = static_cast<uint32_t>(num_links);
 
     MeshDevice* mesh = input_tensor.device();
-    if (!a2a::has_converse_mesh_semaphores(mesh)) {
-        a2a::converse_mesh_semaphores(
-            mesh,
-            a2a::converse::heads_per_core_upper_bound(
-                mesh->compute_with_storage_grid_size(),
-                input_tensor.logical_shape()[1],
-                mesh->shape()[params.cluster_axis]));
-    }
+    a2a::ensure_converse_mesh_semaphores(
+        mesh,
+        a2a::converse::heads_per_core_upper_bound(
+            mesh->compute_with_storage_grid_size(),
+            input_tensor.logical_shape()[1],
+            mesh->shape()[params.cluster_axis]));
     return ttnn::prim::all_to_all_matmul(input_tensor, weight, std::nullopt, params).at(0);
 }
 
@@ -428,7 +420,7 @@ Tensor all_to_all_matmul_scratch_tensor(
     MeshDevice* mesh = input_tensor.device();
     const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(mesh, params.cluster_axis, params.num_links);
     const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
-    a2a::mesh_resources(mesh, mesh_topo, plan);
+    a2a::ensure_mesh_resources(mesh, mesh_topo, plan);
     return create_device_tensor(a2a::scratch_spec(mesh_topo, plan, input_tensor.dtype()), mesh);
 }
 

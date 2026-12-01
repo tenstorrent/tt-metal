@@ -21,21 +21,13 @@ using namespace tt::tt_metal;
 
 namespace {
 
+constexpr uint32_t kForwardRingSize = 4;
+
 void refuse_unless(bool supported, std::string_view axis, const auto& value, std::string_view allowed) {
     if (!supported) {
-        throw UnsupportedAxisValue(fmt::format("all_to_all_matmul: {}={} not supported; supported: [{}]", axis, value, allowed));
+        throw UnsupportedConfiguration(
+            fmt::format("all_to_all_matmul: {}={} not supported; supported: [{}]", axis, value, allowed));
     }
-}
-
-std::string_view topology_name(tt::tt_fabric::Topology topology) {
-    switch (topology) {
-        case tt::tt_fabric::Topology::NeighborExchange: return "NeighborExchange";
-        case tt::tt_fabric::Topology::Linear: return "Linear";
-        case tt::tt_fabric::Topology::Ring: return "Ring";
-        case tt::tt_fabric::Topology::Mesh: return "Mesh";
-        case tt::tt_fabric::Topology::Torus: return "Torus";
-    }
-    return "Unknown";
 }
 
 // A scratch tensor sharing memory with another tensor of the call: same buffer type, overlapping per-bank ranges.
@@ -140,6 +132,17 @@ void check_converse_shape_contract(const Tensor& input, const Tensor& weight, in
 
 }  // namespace
 
+std::string_view topology_name(tt::tt_fabric::Topology topology) {
+    switch (topology) {
+        case tt::tt_fabric::Topology::NeighborExchange: return "NeighborExchange";
+        case tt::tt_fabric::Topology::Linear: return "Linear";
+        case tt::tt_fabric::Topology::Ring: return "Ring";
+        case tt::tt_fabric::Topology::Mesh: return "Mesh";
+        case tt::tt_fabric::Topology::Torus: return "Torus";
+    }
+    return "Unknown";
+}
+
 void check_converse_support(
     const Tensor& input, const Tensor& weight, int64_t cluster_axis, int64_t num_links, bool fp32_dest_acc_en) {
     refuse_unless(input.dtype() == DataType::BFLOAT16, "dtype", input.dtype(), "BFLOAT16 (in_dim=2, out_dim=1)");
@@ -155,7 +158,7 @@ void check_converse_support(
     // Streams per direction = distinct hop counts in one direction (the antipode split adds one per side).
     const int64_t streams_per_direction = ((n - 1) / 2) + (n % 2 == 0 ? 1 : 0);
     if (num_links != streams_per_direction) {
-        throw NumLinksNotImplemented(fmt::format(
+        throw UnsupportedConfiguration(fmt::format(
             "all_to_all_matmul (in_dim=2, out_dim=1): num_links={} unsupported; a {}-chip ring needs num_links == {}",
             num_links,
             n,
@@ -181,6 +184,9 @@ void check_support(const AllToAllMatmulParams& attrs, const Tensor& input, const
         input.memory_config().memory_layout(),
         "INTERLEAVED");
     refuse_unless(attrs.cluster_axis == 1, "cluster_axis", attrs.cluster_axis, "1");
+    // The planner and kernels are built for a ring of 4 (one 1-hop neighbour each way, one 2-hop antipode).
+    const uint32_t ring_size = input.device()->shape()[attrs.cluster_axis];
+    refuse_unless(ring_size == kForwardRingSize, "ring size along cluster_axis", ring_size, "4");
     refuse_unless(attrs.topology == tt::tt_fabric::Topology::Ring, "topology", topology_name(attrs.topology), "Ring");
     refuse_unless(attrs.num_links == 2, "num_links", attrs.num_links, "2");
     if (attrs.qk_rope_head_dim > 0) {
