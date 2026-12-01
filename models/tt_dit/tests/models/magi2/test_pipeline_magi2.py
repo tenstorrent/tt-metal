@@ -174,6 +174,34 @@ def test_preview_pass_time(mesh_device):
             m.sections = None
         moe_section_ms[key] = {k: round(v / n_moe, 1) for k, v in sections.ms.items()}
 
+    # Per section of a layer (mHC norm / projection, pre-mix, sublayer, post-mix), mean synchronized ms per layer of
+    # each kind; with MAGI2_MHC_AB=1 also with the unfused (eltwise) stream mixes, and a CFG pass with them.
+    layer_section_ms, ab_extra = {}, {}
+    layers = list(model.block.layers)
+    default_fused, default_fold = layers[0].fused_mix, layers[0].fold_norm
+    variants = [default_fused, not default_fused] if os.environ.get("MAGI2_MHC_AB") == "1" else [default_fused]
+    for fused in variants:
+        per_kind = {}
+        for layer in layers:
+            layer.fused_mix = fused
+            layer.fold_norm = default_fold if fused == default_fused else not default_fold
+            layer.sections = Sections(mesh_device, sync=True)
+        model(seqs[0], rows[0], tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        for layer in layers:
+            kind = "moe" if isinstance(layer.mlp, MultiHeadMoELayer) else "dense"
+            for k, v in layer.sections.ms.items():
+                per_kind.setdefault(kind, {}).setdefault(k, []).append(v)
+            layer.sections = None
+        layer_section_ms["fused" if fused else "unfused"] = {
+            kind: {k: round(sum(v) / len(v), 2) for k, v in d.items()} for kind, d in per_kind.items()
+        }
+        if fused != default_fused:
+            cfg_pass()
+            ab_extra["cfg_pass_s_" + ("fused" if fused else "unfused")] = [cfg_pass() for _ in range(2)]
+    for layer in layers:
+        layer.fused_mix, layer.fold_norm = default_fused, default_fold
+
     summary = {
         "seconds": seconds, "latent_thw": [t_len, h, w], "tokens": [s.n for s in seqs],
         "width": width, "height": height,
@@ -187,6 +215,7 @@ def test_preview_pass_time(mesh_device):
         "fused_fma": _moes(model)[0].fused_fma,
         "expert_rows_per_device": [_expert_rows(m.last_loads, m.local_heads) for m in _moes(model)],
         "estimate_100_steps_s": 100 * min(passes),
+        "layer_section_ms": layer_section_ms, **ab_extra,
     }  # fmt: skip
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
@@ -225,31 +254,47 @@ def test_preview_layer_profile(mesh_device):
     ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)
 
-    originals = []
-    for i, layer in enumerate(model.block.layers):
-        fwd = layer.forward
-
-        def profiled(*a, _fwd=fwd, _i=i, **k):
+    # MAGI2_MHC_AB=1: a second profiled forward with the other mHC path (eltwise mixes / unfolded norm), signposts
+    # layer1u / layer2u (after a warm-up forward of that path).
+    layers = list(model.block.layers)
+    fast = (layers[0].fused_mix, layers[0].fold_norm)
+    variants = [("", fast)]
+    if os.environ.get("MAGI2_MHC_AB") == "1":
+        variants.append(("u", (not fast[0], not fast[1])))
+    for suffix, (fused, fold) in variants:
+        for layer in layers:
+            layer.fused_mix, layer.fold_norm = fused, fold
+        if suffix:
+            model(seq, rows, tv, ta, 500.0)
             ttnn.synchronize_device(mesh_device)
             ttnn.ReadDeviceProfiler(mesh_device)
-            if _i:
-                signpost(f"layer{_i}_start")
-            t0 = time.time()
-            out = _fwd(*a, **k)
-            ttnn.synchronize_device(mesh_device)
-            logger.info(f"PROFILED layer {_i}: {1000 * (time.time() - t0):.1f} ms (synchronized)")
-            if _i:
-                signpost(f"layer{_i}_stop")
-            ttnn.ReadDeviceProfiler(mesh_device)
-            return out
+        originals = []
+        for i, layer in enumerate(layers):
+            fwd = layer.forward
 
-        originals.append((layer, fwd))
-        layer.forward = profiled
-    model(seq, rows, tv, ta, 500.0)
-    ttnn.synchronize_device(mesh_device)
-    ttnn.ReadDeviceProfiler(mesh_device)
-    for layer, fwd in originals:
-        layer.forward = fwd
+            def profiled(*a, _fwd=fwd, _i=i, **k):
+                ttnn.synchronize_device(mesh_device)
+                ttnn.ReadDeviceProfiler(mesh_device)
+                if _i:
+                    signpost(f"layer{_i}{suffix}_start")
+                t0 = time.time()
+                out = _fwd(*a, **k)
+                ttnn.synchronize_device(mesh_device)
+                logger.info(f"PROFILED layer {_i}{suffix}: {1000 * (time.time() - t0):.1f} ms (synchronized)")
+                if _i:
+                    signpost(f"layer{_i}{suffix}_stop")
+                ttnn.ReadDeviceProfiler(mesh_device)
+                return out
+
+            originals.append((layer, fwd))
+            layer.forward = profiled
+        model(seq, rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
+        for layer, fwd in originals:
+            layer.forward = fwd
+    for layer in layers:
+        layer.fused_mix, layer.fold_norm = fast
 
 
 @MESH

@@ -91,8 +91,11 @@ def _check(name: str, out, expected, *, pcc: float, rmse: float, asserted: bool 
         pytest.param(2 * PREVIEW_TOKENS, 1.0, id="preview-cfg2"),
     ],
 )
-def test_mhc_sinkhorn(mesh_device, tokens, spread):
-    """20 Sinkhorn iterations on per-token 4x4 matrices; `spread` is the std of the affine logits h."""
+@pytest.mark.parametrize("fused", [False, True], ids=["ttnn", "fused"])
+def test_mhc_sinkhorn(mesh_device, tokens, spread, fused):
+    """20 Sinkhorn iterations on per-token 4x4 matrices; `spread` is the std of the affine logits h. fused: the
+    normalisations as one generic_op; also compared with the ttnn-op sequence (same tile sequence: equal up to the
+    rounding of the fp32 divide)."""
     gen = torch.Generator().manual_seed(1)
     alpha, matmul_scale = 0.8, 12288**-0.5
     x = torch.randn(tokens, 4, 4, generator=gen) * spread / (alpha * matmul_scale)
@@ -101,9 +104,16 @@ def test_mhc_sinkhorn(mesh_device, tokens, spread):
 
     op = ops.MHCSinkhorn(mesh_device, alpha, bias, matmul_scale)
     x_tt = tensor.from_torch(x.reshape(1, 1, tokens, 16), device=mesh_device, dtype=ttnn.float32)
-    out = tensor.to_torch(op(x_tt)).reshape(tokens, 4, 4)
+    out = tensor.to_torch(op(x_tt, fused=fused)).reshape(tokens, 4, 4)
     logger.info(f"max column-sum error {(out.sum(-2) - 1).abs().max():.2e}, row {(out.sum(-1) - 1).abs().max():.2e}")
-    _check(f"mhc_sinkhorn[{tokens}x4x4, h std {spread}]", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
+    name = f"mhc_sinkhorn[{tokens}x4x4, h std {spread}{', fused' if fused else ''}]"
+    if fused:
+        plain = tensor.to_torch(op(x_tt)).reshape(tokens, 4, 4)
+        same = (out == plain).float().mean().item()
+        rel = ((out - plain).abs().max() / plain.abs().max()).item()
+        logger.info(f"{name}: equal to the ttnn sequence on {same:.6f} of entries, max rel diff {rel:.2e}")
+        _check(f"{name} vs ttnn", out, plain, pcc=FP32_PCC, rmse=FP32_RMSE)
+    _check(name, out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
 
 
 # ---------------------------------------------------------------- swiglu7

@@ -87,16 +87,23 @@ class MHCSinkhorn:
         s = ttnn.matmul(m, sums, dtype=ttnn.float32, compute_kernel_config=self.compute)
         return ttnn.divide(m, ttnn.add(s, self.eps))
 
-    def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def __call__(self, x: ttnn.Tensor, fused: bool = False) -> ttnn.Tensor:
+        """fused: the 2 * num_iters normalisations as one generic_op (mhc_mix.mhc_sinkhorn_steps, the same tile
+        sequence) instead of 3 ttnn ops each."""
         nn_ = self.n * self.n
         shape = list(x.shape)
         if shape[-1] != TILE:
             x = ttnn.pad(x, [(0, 0)] * (len(shape) - 1) + [(0, TILE - shape[-1])], 0.0)
         h = ttnn.add(ttnn.multiply(x, self.scale), self.bias)
         m = ttnn.exp(ttnn.subtract(h, ttnn.max(h, dim=-1, keepdim=True)))
-        for _ in range(self.num_iters):
-            m = self._normalize(m, self.col_sum)
-            m = self._normalize(m, self.row_sum)
+        if fused:
+            from .mhc_mix import mhc_sinkhorn_steps
+
+            m = mhc_sinkhorn_steps(m, self.col_sum, self.row_sum, self.num_iters, self.eps)
+        else:
+            for _ in range(self.num_iters):
+                m = self._normalize(m, self.col_sum)
+                m = self._normalize(m, self.row_sum)
         return ttnn.slice(m, [0] * len(shape), shape[:-1] + [nn_])
 
 
