@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import weakref
 from pathlib import Path
 
 import torch
@@ -302,6 +303,7 @@ class Decode:
                     result.note(f"{tag}: close: {str(e)[:300]}")
             # (nothing of this frame may hold the model when it is collected: a model that lives on keeps its L1
             # tensors, and the next build's programs then clash with them)
+            alive = weakref.ref(model) if model is not None else (lambda: None)
             model = decode_blocks = None
             # merges/topk_merge.py keeps every windowed hub merge of the process in WIN_HUBS (counters for a test's
             # statistics): they hold L1 tensors of the released model; a cold job starts with the list empty
@@ -313,6 +315,15 @@ class Decode:
             sec["l1_left"] = int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank)
             if sec["l1_left"]:
                 _holders(tag)
+                still = alive()
+                if still is not None:  # (who holds the model itself: types and a few words of each referrer)
+                    who = [
+                        f"{type(r).__name__}: {repr(r)[:160]}"
+                        for r in gc.get_referrers(still)
+                        if r is not sys._getframe()
+                    ]
+                    print(f"[fast] {tag}: the model object is still alive, held by {who[:8]}", flush=True)
+                    still = who = None
             sec["release"] = time.perf_counter() - t0
         result.note(
             f"{tag}: {moved} path globals on the snapshot; build {sec.get('build', 0):.1f} s, warm passes "
@@ -322,9 +333,10 @@ class Decode:
         )
         late = sec.get("late", 0)
         assert not late, f"{tag}: {late} modules with paths into the tree were imported during the build (ask again)"
-        assert not sec.get(
-            "l1_left"
-        ), f"{tag}: the released model left {sec['l1_left']} B a bank allocated in L1 (the log names holders)"
+        if os.path.realpath(snap) != tree():  # (the cold twin builds once: its process ends with the model)
+            assert not sec.get(
+                "l1_left"
+            ), f"{tag}: the released model left {sec['l1_left']} B a bank allocated in L1 (the log names holders)"
         return out, ms, sec
 
     def run(self, session, candidate, mode, opts, scope, result):
