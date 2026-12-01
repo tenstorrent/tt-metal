@@ -86,6 +86,10 @@ MPI_INIT_PRESET_ENV = {"PMIX_MCA_psec": "native", "IPATH_NO_BACKTRACE": "1", "HF
 # Open MPI aborts a job that sees both a TCP include and exclude list (exit 14); the launch line's wins over the env's.
 _TCP_IF_PAIR = (("btl_tcp_if_include", "btl_tcp_if_exclude"), ("btl_tcp_if_exclude", "btl_tcp_if_include"))
 
+# The names a launcher's PRRTE session directory starts with: mpirun execs prterun, or prte when Open MPI was built
+# against an external PRRTE (a --roce-home install can be).
+PRRTE_LAUNCHERS = ("prterun", "prte")
+
 # Environment variable that carries the Factory System Descriptor (FSD) path. tt-run sets this per-rank from
 # --factory-system-descriptor (managed the same way as TT_METAL_MOCK_CLUSTER_DESC_PATH: set explicitly in
 # get_rank_environment() and blocklisted from parent-env passthrough). It is propagated to both Phase 1
@@ -308,7 +312,8 @@ class LaunchedJob:
         uid = os.getuid()
         found = []
         for host in LaunchedJob._host_names():  # this host's: TMPDIR may be shared storage
-            found += glob.glob(f"{tempfile.gettempdir()}/prterun.{host}.{prterun_pid}.{uid}/pmix.*.tool.{prterun_pid}")
+            for t in PRRTE_LAUNCHERS:
+                found += glob.glob(f"{tempfile.gettempdir()}/{t}.{host}.{prterun_pid}.{uid}/pmix.*.tool.{prterun_pid}")
         for f in found:
             if not (LaunchedJob._owned(os.path.dirname(f)) and LaunchedJob._owned(f)):
                 continue
@@ -438,7 +443,8 @@ class LaunchedJob:
                 except OSError:
                     pass
         # PRRTE session directories whose launcher pid is dead (prterun.<host>.<pid>.<uid>).
-        dirs = [d for h in LaunchedJob._host_names() for d in glob.glob(f"{tempfile.gettempdir()}/prterun.{h}.*.{uid}")]
+        tmp, hosts = tempfile.gettempdir(), LaunchedJob._host_names()
+        dirs = [d for t in PRRTE_LAUNCHERS for h in hosts for d in glob.glob(f"{tmp}/{t}.{h}.*.{uid}")]
         for d in dirs:  # this host's only: TMPDIR may be shared storage, where another host's job is alive
             if not LaunchedJob._owned(d) or not os.path.isdir(d):
                 continue
@@ -4049,9 +4055,7 @@ def _log_new_mode_phase2_rerun_command(
         syntax_name = (
             "rankfile"
             if rankfile_syntax == RankfileSyntax.RANKFILE
-            else "map-by"
-            if rankfile_syntax == RankfileSyntax.MAP_BY_RANKFILE_FILE
-            else "mca"
+            else "map-by" if rankfile_syntax == RankfileSyntax.MAP_BY_RANKFILE_FILE else "mca"
         )
         phase2_parts.extend(["--rankfile-syntax", syntax_name])
     mpi_launcher = get_mpi_launcher()

@@ -2784,6 +2784,19 @@ class TestJobOwnership:
         (real / f"pmix.{h}.tool.{pid}").write_text("tcp4://real:1\n")
         assert LaunchedJob.prterun_tool_uri(pid) == "tcp4://real:1"
 
+    def test_the_address_of_a_prte_launcher_is_found(self, tmp_path, monkeypatch):
+        """An mpirun built against an external PRRTE (a --roce-home install) execs prte, not prterun."""
+        import socket
+        import tempfile
+
+        from ttnn.distributed.ttrun import LaunchedJob
+
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        pid, uid, h = 4243, os.getuid(), socket.gethostname().split(".")[0]
+        (tmp_path / f"prte.{h}.{pid}.{uid}").mkdir()
+        (tmp_path / f"prte.{h}.{pid}.{uid}" / f"pmix.{h}.tool.{pid}").write_text("tcp4://prte:1\n")
+        assert LaunchedJob.prterun_tool_uri(pid) == "tcp4://prte:1"
+
     def test_launch_env_drops_a_tcp_interface_variable_the_line_contradicts(self, monkeypatch):
         from ttnn.distributed.ttrun import LaunchedJob
 

@@ -356,6 +356,8 @@ def launcher_cmd(
     if not os.access(TT_RUN_RANK, os.X_OK):
         pytest.skip("tt-run-rank is not built")
     cmd = [mpirun, *MPI_TRANSPORT[transport].split(), "-np", str(np), "--oversubscribe"]
+    if transport == "tcp" and not any(k.startswith("OMPI_MCA_btl_tcp_if_") for k in os.environ):
+        cmd += ["--mca", "btl_tcp_if_exclude", "docker0,lo"]  # tt-run's default: docker0 never connects
     if prefix:  # mpirun and the ranks run on ROCE_HOME's libraries
         cmd = ["env", f"LD_LIBRARY_PATH={roce_library_path()}", *cmd, "-x", "LD_LIBRARY_PATH"]
     cmd += ["--bind-to", "none", "--allow-run-as-root", "--tag-output", *mpi_extra.split()]
