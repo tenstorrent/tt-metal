@@ -564,8 +564,9 @@ class Qwen38FlashNextModel:
         # Set False for synchronous baseline measurements and debugging.
         self.enable_ngram_overlap = True
         # A prefill's n-gram lookups started one pass (slot prefill) or one step (row split) ahead, on a thread
-        # (_slot_pass_inputs, _ngram_ahead_split). False: every lookup when its layer asks for it, for a comparison.
-        self.ngram_lookup_ahead = getattr(args, "ngram_lookup_ahead", True)
+        # (_slot_pass_inputs, _ngram_ahead_split). False (the default, run_config.NGRAM_LOOKUP_AHEAD_ENV): every lookup
+        # when its layer asks for it.
+        self.ngram_lookup_ahead = getattr(args, "ngram_lookup_ahead", False)
         self.slots = SlotTable(self.rows, self.cols) if slot_users else None
         # Traced decode (tt/slot_trace.py): the program variants run so far (ensure_warm), and the decode traces, while
         # which no variant that has never run may run.

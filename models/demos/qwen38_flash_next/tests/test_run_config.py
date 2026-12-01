@@ -50,7 +50,7 @@ def test_defaults_without_any_variable():
         "fused_projections": True,
         "ngram_preload": True,
         "ngram_preload_wait_s": 300,
-        "ngram_lookup_ahead": True,
+        "ngram_lookup_ahead": False,
         "fused_boundary": False,
         "async_tp_reduce": False,
         "row_split": True,
