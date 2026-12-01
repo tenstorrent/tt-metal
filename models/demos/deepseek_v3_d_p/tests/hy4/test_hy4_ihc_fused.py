@@ -445,12 +445,12 @@ def test_ihc_site_two_sizes(mesh_device):
         )
 
     def zero(outs):
-        """Every chip's copy of the outputs overwritten with zeros by the host (the same host tensor to all chips)."""
+        """Every chip's copy of the outputs overwritten with zeros by the host (one host shard a chip, as
+        fused/model/restore.py writes its image)."""
         for t in outs:
-            host = ttnn.from_torch(
-                torch.zeros([int(d) for d in t.shape], dtype=torch.float32), dtype=t.dtype, layout=ttnn.TILE_LAYOUT
-            )
-            ttnn.copy_host_to_device_tensor(host, t)
+            zeros = torch.zeros([int(d) for d in t.shape], dtype=torch.float32)
+            shards = [ttnn.from_torch(zeros, dtype=t.dtype, layout=ttnn.TILE_LAYOUT) for _ in range(chips)]
+            ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, mesh.shape), t)
 
     if MOCK:
         for s in sets:
