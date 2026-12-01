@@ -57,7 +57,12 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOCK = os.environ.get("HY4_MOCK", "0") == "1"
 _BASE = f"/run/user/{os.getuid()}" if os.path.isdir(f"/run/user/{os.getuid()}") else "/tmp"
-RUN = os.environ.get("HY4_FAST_RUN", f"{_BASE}/hy4-fast-{os.getuid()}" + ("-mock" if MOCK else ""))
+INSTANCE = os.environ.get("HY4_FAST_INSTANCE", "")
+RUN = os.environ.get(
+    "HY4_FAST_RUN", f"{_BASE}/hy4-fast-{os.getuid()}" + ("-mock" if MOCK else "") + (f"-{INSTANCE}" if INSTANCE else "")
+)
+# (the unnamed instance on the default socket is the kernel agent's: it takes no request that needs a window of its own)
+DEFAULT = not INSTANCE and "HY4_FAST_RUN" not in os.environ
 LOGS = os.environ.get("HY4_FAST_LOGS", "/mnt/data/zni/hy4/logs")
 LOCK = os.environ.get("HY4_FAST_LOCK", LOGS + "/galaxy.lock")
 LIFE = os.environ.get("HY4_FAST_LIFE", "/mnt/data/zni/hy4/kernel/goal50/LIFE.txt")
@@ -77,9 +82,10 @@ SOCK, PID = os.path.join(RUN, "fastd.sock"), os.path.join(RUN, "fastd.pid")
 NAME = (
     "g50fast"
     + ("_mock" if MOCK else "")
+    + (f"_{INSTANCE}" if INSTANCE else "")
     + (
         "_" + os.path.basename(RUN).replace("hy4-fast-", "")
-        if os.environ.get("HY4_FAST_RUN") and os.environ.get("HY4_FAST_NAMED")
+        if not INSTANCE and os.environ.get("HY4_FAST_NAMED")
         else ""
     )
 )
@@ -303,6 +309,14 @@ class Fastd:
         refusal = self.refusal()
         if refusal:
             return self.reply(client, refusal)
+        if DEFAULT and not MOCK and msg.get("window"):
+            # one instance has ONE window: a request that needs another window than the kernel agent's would close
+            # and reopen it between the tool's commands (board, 12-01 09:49 and 11:01)
+            text = (
+                "a request that needs a window of its own tree goes to an instance of its own: HY4_FAST_INSTANCE=tree "
+                "(client.py --tree does it; start that instance: HY4_FAST_INSTANCE=tree fast.sh start)"
+            )
+            return self.reply(client, dict(status="error", error=dict(message=text)))
         self.seq += 1
         prio = min(3, max(1, int(msg.get("prio", 2))))
         req = dict(id=self.seq, msg=msg, prio=prio, client=client, t_in=time.monotonic(), gone=False)

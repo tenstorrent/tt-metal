@@ -9,7 +9,9 @@ set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 mock=${HY4_MOCK:-0}
 base=/run/user/$(id -u); [ -d "$base" ] || base=/tmp
-run=${HY4_FAST_RUN:-$base/hy4-fast-$(id -u)$([ "$mock" = 1 ] && echo -mock)}
+# HY4_FAST_INSTANCE=<name>: a named instance (its own socket directory and logs): e.g. "tree", where client.py --tree
+# sends the requests that need a window of their own tree (a model cell); the unnamed one is the kernel agent's.
+run=${HY4_FAST_RUN:-$base/hy4-fast-$(id -u)$([ "$mock" = 1 ] && echo -mock)${HY4_FAST_INSTANCE:+-$HY4_FAST_INSTANCE}}
 logs=${HY4_FAST_LOGS:-/mnt/data/zni/hy4/logs}
 out=$HOME/zni/g50fast_fastd$([ "$mock" = 1 ] && echo _mock).out
 case "${1:-status}" in

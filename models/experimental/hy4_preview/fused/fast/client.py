@@ -40,8 +40,20 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOCK = os.environ.get("HY4_MOCK", "0") == "1"
 _BASE = f"/run/user/{os.getuid()}" if os.path.isdir(f"/run/user/{os.getuid()}") else "/tmp"
-RUN = os.environ.get("HY4_FAST_RUN", f"{_BASE}/hy4-fast-{os.getuid()}" + ("-mock" if MOCK else ""))
-SOCK = os.path.join(RUN, "fastd.sock")
+
+
+def run_dir(instance: str = "") -> str:
+    """The run directory of an instance of fastd: HY4_FAST_RUN when set; else the default one's, with "-<name>" for a
+    named instance (HY4_FAST_INSTANCE, or ``instance``). The kernel agent's instance is the unnamed one; a request
+    that needs a window of its own tree (``--tree``: a model cell) goes to the instance "tree" unless one is named:
+    one instance has ONE window, and such a request in the kernel agent's queue makes its windows close and reopen
+    between the tool's commands (seen twice on 12-01)."""
+    name = os.environ.get("HY4_FAST_INSTANCE", "") or instance
+    default = f"{_BASE}/hy4-fast-{os.getuid()}" + ("-mock" if MOCK else "") + (f"-{name}" if name else "")
+    return os.environ.get("HY4_FAST_RUN", default)
+
+
+SOCK = os.path.join(run_dir(), "fastd.sock")
 UNAVAILABLE = 75
 
 
@@ -104,6 +116,7 @@ def window_of(root: str, form: str) -> dict:
 
 
 def main() -> int:
+    global SOCK
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cell")
     ap.add_argument("--root", default=".")
@@ -143,13 +156,14 @@ def main() -> int:
     )
     if args.tree:
         msg["window"] = window_of(msg["root"], args.form)
+        SOCK = os.path.join(run_dir("tree"), "fastd.sock")
     t0 = time.time()
     reply = ask(msg, args.timeout)
     if reply is None and args.start and not os.environ.get("TT_KAGENT_JOB"):
         subprocess.run([os.path.join(HERE, "fast.sh"), "start"], check=False)
         reply = ask(msg, args.timeout)
     if reply is None:
-        print(f"HY4_FAST UNAVAILABLE no fastd on {SOCK} (start it with {HERE}/fast.sh start)")
+        print(f"HY4_FAST UNAVAILABLE no fastd on {SOCK} (start it: [HY4_FAST_INSTANCE=<name>] {HERE}/fast.sh start)")
         return UNAVAILABLE
     if args.json:
         with open(args.json, "w") as f:
