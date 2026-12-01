@@ -1,11 +1,8 @@
 #!/bin/bash
-# t1081: the wait check of the hand-off (read-only). Exit 0 once the chain has ended or a job of it failed, 1 while it runs.
+# t1081: the wait check of run 3943's hand-off (read-only). Exit 0 once the detached scoring (score1081: the dddd-vs-ddds
+# cells, the CPU measures, VBench, the wait for blx04 job 867) has ended, or at 07:05 PST 12-01 whatever its state (the
+# orders' deadline is 08:00 PST: judge what is final then); 1 while it runs; 4 if it died or failed.
 D=/home/smarton/fasth3/tt-metal/tt-project
-# only the lines since the last relaunch count (the first chain ended at lofi's input check, by our own switch)
-since() { awk '/^relaunch /{b=""; next} {b=b $0 "\n"} END{printf "%s", b}' $D/t1081/chain1081.results 2>/dev/null; }
-if since | grep -qE 'chain stops|not resumed|input check failed|no job started|job cap|still held'; then
-  echo "t1081 chain: a job failed: $(since | grep -E 'chain stops|not resumed|input check failed|no job started|job cap|still held' | tail -1)"; exit 0
-fi
-[ ! -e $D/t1081/chain1081.safety_stop ] || { echo "t1081 chain: safety stop"; exit 0; }
-echo "t1081 waits on chain1081 (blx04 broker jobs, then scoring): $(tail -1 $D/t1081/chain1081.results 2>/dev/null)"
-exec $D/harness/bin/ttp detach --check ${1:-$D/state/runs/3931/chain1081.rc}
+if [ "$(date +%s)" -ge 1796137500 ]; then echo "t1081: 07:05 PST reached (deadline 08:00 PST): judge what is final"; exit 0; fi
+echo "t1081 waits on its detached scoring (score1081): $(tail -1 $D/t1081/chain1081.hook.log 2>/dev/null | cut -c1-150)"
+exec $D/harness/bin/ttp detach --check ${1:-$D/state/runs/3943/score1081.rc}

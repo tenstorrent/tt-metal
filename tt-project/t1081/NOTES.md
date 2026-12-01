@@ -50,8 +50,34 @@ Rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt + /home/smarton/fasth
   compiled inside that counted clip (its job 788), so the lofi-4s whole-clip mean (5.79 s) is not a steady time;
   the background reference has 4 dense forwards, not the rule's 8 (a ddds clip differs in its last forward only).
 
+## State, 02:45 PST 12-01 (message id 2086 taken in; run 3943)
+- Message id 2086 (01:45 PST): export = x264 veryfast crf 17 from the lossless frames, no sharpen, measures on that
+  export, an `export:` line first in TABLE.txt; added cells dddd-vs-ddds-4s-20seeds and -10s-20seeds (CPU only, no
+  new job), each sent as its own `result:` note as soon as its reference job ends, before the overlap/lofi scoring.
+  Amendment 3 (AMENDMENT.txt, written 02:24 PST, before any clip was opened; first clip opened 02:32 PST).
+- score1081.py: every measure reads data/t1081/stream/<clip>.mp4 (crf 17, made once from the lossless copy by
+  `spath`); pairs are made from the lossless copies with the same recipe; stages `stream`, `dddd4`, `dddd10`,
+  `bgd4`, `bgd10`; `score1081.py dddd 4s|10s "<job text>"` writes vae-cuts/dddd-vs-ddds-<len>.txt/.json and prints
+  the note; judge puts the export line and the two dddd cells first. The served clip's stage seconds come from
+  out/<sha>-o4|o10/renders.jsonl (name fl4-<len>-<key>).
+- Jobs: 834 (o10, 431 s), 843 (o4, 286 s), 860 (lofi + 24 all-dense 4 s references, ended 02:21 PST, 40 clips),
+  867 (d10, 24 all-dense 10 s references) submitted 02:32 PST, second in the queue at 02:40 PST.
+- Scoring: `ttp detach score1081` from run 3943 at 02:40 PST runs `hook1081.sh score <sha>` (log
+  tt-project/t1081/chain1081.hook.log; rc tt-project/state/runs/3943/score1081.rc): 4 s dddd cell and its note,
+  VBench list beside the CPU stages, the 10 s dddd cell as soon as job 867's copies are there (checked before every
+  slice), the wait for job 867, the stages again, judge, brief. Markers: data/t1081/dddd-<len>.note, .sent, .tries.
+- The chain's own first `timed-done` hook (pid 1956906, the script text from before message id 2086) still waits on
+  tt-project/t1081/hook.hold. It must never go on (it would score in the old order and post an old note). The hold
+  file stays. The chain (run 3931) goes on with job 867 and its lossless copies, then blocks on that hook: at the
+  last wake, once job 867's copies line is in chain1081.results, stop it with
+  `ttp detach --stop tt-project/state/runs/3931/chain1081.rc --why "its first hook is replaced by score1081"`,
+  then remove hook.hold. (The guard refuses a kill of that pid by hand.)
+- Wait probe: tt-project/t1081/probe1081.sh (score1081.rc, or 07:05 PST: the orders' deadline is 08:00 PST).
+
 ## Next
-1. When the chain ends: tt-project/t1081/chain1081.results (one line a job), chain1081.ran (job ids; box-minutes
+0. Check data/t1081/dddd-4s.sent and dddd-10s.sent (the two result notes went out; else run the `dddd` command by
+   hand and post its output). Stop the blocked chain as said above.
+1. When the scoring ends: tt-project/t1081/chain1081.results (one line a job), chain1081.ran (job ids; box-minutes
    from `tt-device-mcp status` runtimes), chain1081.hook.log, data/t1081/judge.out, vae-cuts/TABLE.txt.
    A failed job: quote the last 20 lines of its broker log and its first error line; fix; relaunch the same chain
    command (chainlib adopts recorded jobs; done labels are skipped).

@@ -3,12 +3,15 @@
 decode of the same latents. From t1066/score1066.py (rule parts, limits and tools unchanged).
   harness/bin/fasth3-cpu $PY -I t1081/score1081.py work [stages]   the CPU stages; resumable; a slice of about 5 minutes,
         exit 3 = more left (fasth3-cpu's one place a task is free between slices: the chain's lossless copies need it)
-        stages: measure,frames,bg4,bg10,pairs,pages (default: all, in this order)
+        stages: measure,frames,bg4,bg10,pairs,pages (default: all, in this order); stream (every clip's stream export);
+        dddd4,bgd4 and dddd10,bgd10 (the added cells of message id 2086: shimmer of the dddd and ddds clips, their background rows)
+  ... dddd 4s|10s [job text]   the added cell's table (dddd-vs-ddds-<len>.txt, .json) and the text of its result note
   ... lists     vbench.list for `fasth3-score --local --list` (control and arm of a pair next to each other)
   ... judge     RULE.txt with AMENDMENT.txt applied: verdict.json, TABLE.txt
   ... brief     one line a cell from verdict.json, for a note
-export: the measures read the crc-checked x264 qp 0 copies of the frames the VAE gave (export1081.py), no sharpen, no
-scaling. The playable pairs are made from the driver's own mp4 (the /v1 export: x264 ultrafast crf 20, no sharpen).
+export (message id 2086; AMENDMENT.txt, amendment 3): every measure reads the clip's stream export, x264 veryfast crf 17, no
+sharpen, no scaling, made here from the crc-checked x264 qp 0 copy of the frames the VAE gave (export1081.py). The playable
+pairs are made from those lossless copies with the same recipe. No ultrafast crf 20 file is read but for its sound.
 Rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt (task 1066, written before any clip existed), with
 /home/smarton/fasth3/private/streaming/vae-cuts/AMENDMENT.txt (method only, written before any clip of this task).
 Writes only under /home/smarton/fasth3/private/streaming/vae-cuts and /home/smarton/fasth3/data/t1081."""
@@ -38,6 +41,7 @@ if (HERE / "shim" / "ffmpeg").exists():  # every ffmpeg the tools start runs wit
 SHA = "ad0eadcc6592"
 DATA = Path(os.environ.get("T1081_DATA") or "/home/smarton/fasth3/data/t1081")  # T1081_DATA: a test's own folder
 EXP = DATA / "exports"
+STR = DATA / "stream"  # amendment 3: each clip as a stream sends it (x264 veryfast crf 17), made from EXP
 DEST = Path(os.environ.get("T1081_DEST") or "/home/smarton/fasth3/private/streaming/vae-cuts")  # T1081_DEST: a test's own folder
 OLD = Path("/home/smarton/fasth3/data/t1066")  # task 1066's clips: read only
 OLDOUT = OLD / "out" / "8f79ff9811f4-b"
@@ -58,8 +62,9 @@ COLS64 = ((176, 256), (352, 432), (528, 608), (704, 784), (896, 960), (1088, 115
 ROWS = ((160, 256), (336, 416), (512, 592))
 SEG, K = 64, 4
 KEPT_TEXT_S = 0.1  # a text stage under this took a kept encode (prompt reuse); the encoder itself takes 0.34 s or more
-EXPORT = ("export: measures on crc-checked x264 qp 0 (lossless) copies of the frames the VAE gave, no sharpen; playable pairs are "
-          "the /v1 export (x264 ultrafast crf 20, no sharpen); one export a comparison")  # fmt: skip
+EXPORT = ("export: every clip and pair is made from the lossless frames the VAE gave (crc-checked x264 qp 0 copies) with x264 veryfast crf 17, "
+          "no sharpen (the served stream recipe); every measure reads that export, both sides of a comparison alike; no ultrafast crf 20 "
+          "file is measured or shown (message id 2086)")  # fmt: skip
 T0, SLICE = time.time(), float(os.environ.get("T1081_SLICE_S", "300"))
 
 
@@ -137,12 +142,25 @@ def sound_of(r):
     return OLDOUT / f"fl4-ctl-{'10s' if long(r) else '4s'}-{r['key']}.mp4"
 
 
+def spath(name):
+    """The clip as a stream sends it (amendment 3): x264 veryfast crf 17, no sharpen, no sound, made once from its lossless
+    copy (whose frames export1081.py checked against the crc of the frames the VAE gave)."""
+    out = STR / f"{name}.mp4"
+    if not out.exists():
+        tick()
+        STR.mkdir(exist_ok=True)
+        part = STR / f"{name}.part.mp4"
+        subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-y", "-threads", "2", "-i", str(EXP / f"{name}.mp4"), "-an", "-c:v", "libx264",
+                        "-preset", "veryfast", "-threads", "4", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(part)],
+                       check=True)  # fmt: skip
+        part.rename(out)
+    return out
+
+
 def load(r):
-    """The clip's frames from its lossless copy, checked against the crc of the frames the VAE gave: frames x (H*3/2*W)."""
-    raw = subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-threads", "2", "-i", str(EXP / f"{r['name']}.mp4"), "-f", "rawvideo",
+    """The clip's frames as its stream export gives them (amendment 3): frames x (H*3/2*W)."""
+    raw = subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-threads", "2", "-i", str(spath(r["name"])), "-f", "rawvideo",
                           "-pix_fmt", "yuv420p", "-"], capture_output=True, check=True).stdout  # fmt: skip
-    if f"{zlib.crc32(raw):08x}" != r["crc32"]:
-        sys.exit(f"{r['name']}: the lossless copy does not give the frames of the record (crc)")
     return np.frombuffer(raw, np.uint8).reshape(-1, W * H * 3 // 2)
 
 
@@ -232,14 +250,15 @@ def put(rec, name, kind, t0, have):
 
 
 def st_measure(recs):
-    """Rule parts 2, 3 and 6 on every clip of every pair (the tools read the lossless copy; the sound its own file)."""
+    """Rule parts 2, 3 and 6 on every clip of every pair (the tools read the stream export; the sound its own file)."""
     have = measured()
     for r, c, _ in pairs_of(recs):
         for x in (c, r):
-            path, w = EXP / f"{x['name']}.mp4", window(x)
+            w = window(x)
             for kind in ("whole", "win", "shimmer", "sound"):
                 if (x["name"], kind) in have or (kind == "win" and not w):
                     continue
+                path = spath(x["name"])
                 tick()
                 t0 = time.time()
                 if kind == "whole":
@@ -281,7 +300,7 @@ def at_bands(q, bands, others=()):
 
 
 def st_frames(recs):
-    """A pair's frame work in one pass over its two lossless copies: first pass (rule 1), frames kept (7), the step of
+    """A pair's frame work in one pass over its two stream exports: first pass (rule 1), frames kept (7), the step of
     arm minus control across the tile borders, and the stills (default above arm): five frames, fur or face crops, the
     place of the largest border step at 1:1 and at 8x contrast, three border places at 1:1."""
     from PIL import Image, ImageDraw
@@ -393,8 +412,19 @@ def st_frames(recs):
         put(seam, name, "seam", t0, have)  # written last: the pair is done
 
 
-def st_bg(recs, want_long):
-    """Rule part 4: t990/bgstab.py on each control and each arm against the all-dense clip, one dense clip a run."""
+def swims(x):
+    """Rule part 4 on one background row: (None, why) when the pair does not count, else (the clip is outside or not, '')."""
+    if not x or not x.get("valid"):
+        return None, "no valid background row"
+    cd, ca = x["dense"].get("cam_px", 0), x["arm"].get("cam_px", 0)
+    if min(cd, ca) < 0.5 or max(cd, ca) > 3 * min(cd, ca):
+        return None, f"camera under 0.5 px a frame or over 3x apart (dense {cd:.2f}, clip {ca:.2f} px)"
+    return bool(x.get("ratio_own", x.get("ratio_mean", 1)) - 1 > 0.5 or x["arm"]["static_frac"] < 0.7 * x["dense"]["static_frac"]), ""
+
+
+def st_bg(recs, want_long, served_only=False):
+    """Rule part 4: t990/bgstab.py on each control and each arm against the all-dense clip, one dense clip a run.
+    served_only: only the served (ddds, default decode) clips of the 20-seed cells: the added cells' rows, made first."""
     (DEST / "bg").mkdir(exist_ok=True)
     out = DEST / "bg" / f"rows-{'10s' if want_long else '4s'}.jsonl"
     done, bad, todo = {x["label"] for x in rows(out)}, (DEST / "bg" / "failed.txt"), {}
@@ -404,12 +434,13 @@ def st_bg(recs, want_long):
         if long(r) != want_long or not d.exists() or str(d) in failed:
             continue
         for x in (c, r):
-            if x["name"] not in done:
+            if x["name"] not in done and not (served_only and (x is r or not c["stem"].startswith("fl4-o64-"))):
                 todo.setdefault(str(d), []).append(x["name"])
     for d, names in sorted(todo.items()):
+        ds, clips = spath(Path(d).stem), [spath(n) for n in names]
         tick()
         t0, pf = time.time(), DATA / "tmp" / f"bg-{os.getpid()}.txt"
-        pf.write_text("".join(f"{n} {d} {EXP / (n + '.mp4')}\n" for n in names))
+        pf.write_text("".join(f"{n} {ds} {q}\n" for n, q in zip(names, clips)))
         p = subprocess.run([sys.executable, "-I", str(HERE.parent / "t990" / "bgstab.py"), "--pairs", str(pf), "--out", str(out)],
                            capture_output=True, text=True)  # fmt: skip
         pf.unlink()
@@ -424,9 +455,68 @@ def label(t):
     return f"drawtext=text='{t}':x=10:y=8:fontsize=18:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=6"
 
 
+def side(out, a, b, ta, tb, view, snd):
+    """One playable pair (amendment 3): the lossless frames of two clips side by side, x264 veryfast crf 17, no sharpen."""
+    fc = f"[0:v]{view},{label(ta)}[l];[1:v]{view},{label(tb)}[r];[l][r]hstack=inputs=2[v]"
+    part, snd = out.with_suffix(".part.mp4"), (["-i", str(snd)] if snd and Path(snd).exists() else [])
+    subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-y", "-threads", "2", "-i", str(EXP / f"{a['name']}.mp4"), "-threads", "2", "-i",
+                    str(EXP / f"{b['name']}.mp4"), *snd, "-filter_complex_threads", "1", "-filter_complex", fc, "-map", "[v]",
+                    *(["-map", "2:a?", "-c:a", "copy"] if snd else []), "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-crf", "17",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(part)], check=True)  # fmt: skip
+    part.rename(out)
+
+
+def dddd_clips(recs, which):
+    """(served ddds clip, all-dense dddd clip) of every seed of the 20-seed cell of that length ('4s' or '10s'; amendment 3)."""
+    out = []
+    for name in sorted(n for n, r in recs.items() if r["stem"] == f"fl4-o64-{which}"):
+        d = recs.get(f"fl4-dense-{which}-{recs[name]['key']}")
+        if d is not None:
+            out.append((recs[name], d))
+    return out
+
+
+def st_dddd(recs, which):
+    """The added cells (message id 2086): shimmer.py on the all-dense clip (dddd) and on the served clip (ddds, default
+    decode) of each seed, then one playable pair a prompt (dddd left, ddds right): the seed where ddds is most above dddd."""
+    have, ps = measured(), dddd_clips(recs, which)
+    for c, d in ps:
+        for x in (d, c):
+            if (x["name"], "shimmer") in have:
+                continue
+            path = spath(x["name"])
+            tick()
+            t0 = time.time()
+            m = run_tool("shimmer.py", path)[0]
+            put({k: m[k] for k in ("frames", "shimmer", "shimmer_p90", "noise_rms", "detail")}, x["name"], "shimmer", t0, have)
+    (DEST / "pairs").mkdir(exist_ok=True)
+    for case in PROMPT:
+        of = [(have[(c["name"], "shimmer")]["shimmer_p90"] / max(have[(d["name"], "shimmer")]["shimmer_p90"], 1e-9), c, d)
+              for c, d in ps if c["case"] == case]  # fmt: skip
+        if not of:
+            continue
+        ratio, c, d = max(of, key=lambda t: t[0])
+        out = DEST / "pairs" / f"dddd-vs-ddds-{which}_{PROMPT[case]}_{c['key']}_dddd-left_ddds-right.mp4"
+        if out.exists():
+            continue
+        tick()
+        t = f"{PROMPT[case]} {c['key']}"
+        side(out, d, c, f"all dense (dddd) {t}", f"served (ddds, 3 dense + 1 Sol) {t}", "scale=640:366", sound_of(c))
+        print("pair", out, f"(ddds worst tenth {ratio:.2f} x dddd: the largest of {len(of)} {PROMPT[case]} seeds; sound of the ddds clip)", flush=True)
+
+
+def st_stream(recs):
+    """The stream export of every clip (the VBench list reads them): the clips of the pairs first, then the dense clips."""
+    for r, c, _ in pairs_of(recs):
+        spath(c["name"]), spath(r["name"])
+    for n, r in sorted(recs.items()):
+        spath(n)
+
+
 def st_pairs(recs):
     """One playable pair a cell and prompt (default left, arm right, same frames): the pair with the lowest PSNR of that
-    prompt; the whole frame at 640 px a side, and the centre 640x768 of each at 1:1. From the /v1 exports, with the clip's sound."""
+    prompt; the whole frame at 640 px a side, and the centre 640x768 of each at 1:1. From the lossless copies, x264 veryfast
+    crf 17 (amendment 3), with the clip's sound."""
     have, picks = measured(), []
     for cell, (_, _, need, _, left, right) in CELLS.items():
         ps = pairs_of(recs, cell)
@@ -443,14 +533,7 @@ def st_pairs(recs):
                 if out.exists():
                     continue
                 tick()
-                fc = (f"[0:v]{view},{label(left + ' ' + PROMPT[case] + ' ' + r['key'])}[l];"
-                      f"[1:v]{view},{label(right + ' ' + PROMPT[case] + ' ' + r['key'])}[r];[l][r]hstack=inputs=2[v]")  # fmt: skip
-                part = out.with_suffix(".part.mp4")
-                subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-y", "-i", str(c["dir"] / f"{c['name']}.mp4"), "-i", str(r["dir"] / f"{r['name']}.mp4"),
-                                "-i", str(sound_of(r)), "-filter_complex_threads", "1", "-filter_complex", fc, "-map", "[v]", "-map", "2:a?",
-                                "-c:v", "libx264", "-preset", "veryfast", "-threads", "2", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "copy",
-                                "-movflags", "+faststart", str(part)], check=True)  # fmt: skip
-                part.rename(out)
+                side(out, c, r, f"{left} {PROMPT[case]} {r['key']}", f"{right} {PROMPT[case]} {r['key']}", view, sound_of(r))
                 print("pair", out, f"(lowest PSNR of {len(of)} {PROMPT[case]} pairs: {db} dB)", flush=True)
     if picks:
         (DEST / "pairs" / "picks.json").write_text(json.dumps(picks, indent=1))
@@ -494,14 +577,19 @@ def st_pages(recs):
 
 
 def lists():
-    recs, vb = records(), []
+    """vbench.list of the pairs' stream exports that are on disk (amendment 3); exit 4 while a clip of a pair has none yet."""
+    recs, vb, late = records(), [], 0
     (DATA / "vb").mkdir(exist_ok=True)
     for r, c, _ in pairs_of(recs):
         for x in (c, r):
-            vb.append(f"{EXP / (x['name'] + '.mp4')} {x['name']} {','.join(DIMS)} {DATA / 'vb' / (x['name'] + '.log')}")
-    (DATA / "vbench.list.part").write_text("\n".join(vb) + "\n")
+            if (STR / f"{x['name']}.mp4").exists():
+                vb.append(f"{STR / (x['name'] + '.mp4')} {x['name']} {','.join(DIMS)} {DATA / 'vb' / (x['name'] + '.log')}")
+            else:
+                late += 1
+    (DATA / "vbench.list.part").write_text("".join(x + "\n" for x in vb))
     (DATA / "vbench.list.part").rename(DATA / "vbench.list")
-    print(f"lists: {len(vb)} clips for VBench", flush=True)
+    print(f"lists: {len(vb)} clips for VBench, {late} more have no stream export yet", flush=True)
+    sys.exit(4 if late else 0)
 
 
 def vbench():
@@ -589,23 +677,21 @@ def judge():
         if not dense_of(r).exists():
             whynot[name] = "no all-dense clip of this prompt, seed and length"
             return None
-        x = bg.get(name)
-        if not x or not x.get("valid"):
-            whynot[name] = "no valid background row"
-            return None
-        cd, ca = x["dense"].get("cam_px", 0), x["arm"].get("cam_px", 0)
-        if min(cd, ca) < 0.5 or max(cd, ca) > 3 * min(cd, ca):
-            whynot[name] = f"camera under 0.5 px a frame or over 3x apart (dense {cd:.2f}, clip {ca:.2f} px)"
-            return None
-        return bool(x.get("ratio_own", x.get("ratio_mean", 1)) - 1 > 0.5 or x["arm"]["static_frac"] < 0.7 * x["dense"]["static_frac"])
+        x, why = swims(bg.get(name))
+        if x is None:
+            whynot[name] = why
+        return x
 
     verdict = {}
-    lines = [f"VAE decode cuts on Mystic stream clips (FastH3 task 1081). Judged {now()} {time.strftime('%Y-%m-%d', time.gmtime(time.time() - 8 * 3600))}.",
+    lines = [EXPORT + ".",
+             f"VAE decode cuts on Mystic stream clips (FastH3 task 1081). Judged {now()} {time.strftime('%Y-%m-%d', time.gmtime(time.time() - 8 * 3600))}.",
              f"Every row: Mystic 0.25 (v1tm025), start + last frame, 1344x768, 4 forwards, attention Sol (3 dense + 1 sparse forward), warm, blx04, ltx-rt {SHA}.",
-             "Each arm against the default decode of the same latents: same seeds, frames, size and export.", EXPORT + ".",
+             "Each arm against the default decode of the same latents: same seeds, frames, size and export. PSNR and the tile-border step are read "
+             "on that export, so they hold the encoder's own loss on both sides; the lossless copies are kept and are not measured.",
              "rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt (written 19:02 PST 11-30 before any clip existed), with the method-only "
              f"amendment {DEST / 'AMENDMENT.txt'} (written 23:39 PST 11-30 before any clip of this task; its amendment 2, written 01:13 PST 12-01 "
-             "before any clip was scored or any reference rendered, after message id 2074). No limit was changed.",
+             "before any clip was scored or any reference rendered, after message id 2074; its amendment 3, written 02:24 PST 12-01 before any clip "
+             "was opened or scored, after message id 2086: the crf 17 export and the two dddd-vs-ddds cells). No limit was changed.",
              "Background reference (rule part 4): the all-dense 4-forward clip of the same prompt, seed, frames and length, not the 8-forward clip the "
              "rule names: no 8-forward clip was rendered in this task (message id 2074). A stream clip (ddds) differs from it in its last forward only.",
              "Whole-clip times: blx04 jobs 834 (10 s) and 843 (4 s) ran with prompt reuse on (the default then), and so did task 1066's clips; each such "
@@ -613,6 +699,8 @@ def judge():
              "Decode seconds are not touched by reuse.",
              "The 20 clips of a length share 4 start and last frames (3 prompts), so they vary by start noise only.",
              "The look (parts 8-9) was by AI on stills, not on playback.", ""]  # fmt: skip
+    for which in ("4s", "10s"):
+        lines += dddd(which, quiet=True) + [""]
     for cell, (astem, cstem, need, switch, left, right) in CELLS.items():
         prs = [(r, c) for r, c, _ in pairs_of(recs, cell)]
         da, dc, clips, src = speed(cell)
@@ -694,7 +782,7 @@ def judge():
                 miss.append(f"3 softer: detail {pct(da_, dc_):+.1f}%")
         oa, oc = [outside(r) for r, _ in prs], [outside(c) for _, c in prs]
         counted = [(x, y) for x, y in zip(oa, oc) if x is not None and y is not None]
-        swims = [r["key"] for (r, _), x, y in zip(prs, oa, oc) if x and y is False]
+        swim_keys = [r["key"] for (r, _), x, y in zip(prs, oa, oc) if x and y is False]
         nobg = [r for (r, c), x, y in zip(prs, oa, oc) if (x is None or y is None)]
         measured_bg = sum(1 for r, c in prs if r["name"] in bg and c["name"] in bg)
         if measured_bg < len(prs) or not prs:
@@ -704,7 +792,7 @@ def judge():
             w = whynot.get(r["name"]) or whynot.get(f"{cstem}-{r['key']}") or "not measured"
             why.setdefault(re.sub(r" \(dense.*", "", w), []).append(r["key"])
         notes.append(f"4 background (each clip against the all-dense 4-forward clip of its prompt, seed, frames and length; amendment 2): {len(counted)} of {len(prs)} pairs count; "
-                     f"arm outside on {sum(bool(x) for x, _ in counted)}, default decode outside on {sum(bool(y) for _, y in counted)}; swims on {len(swims)}"
+                     f"arm outside on {sum(bool(x) for x, _ in counted)}, default decode outside on {sum(bool(y) for _, y in counted)}; swims on {len(swim_keys)}"
                      + ("; background part thin (under 5 of 20 pairs count)" if need == 20 and len(counted) < 5 else "")
                      + "".join(f"; not counted, {w}: {' '.join(ks)}" for w, ks in why.items()))  # fmt: skip
         rat = [(bg[r["name"]], bg[c["name"]]) for r, c in prs if (bg.get(r["name"]) or {}).get("valid") and (bg.get(c["name"]) or {}).get("valid")]
@@ -714,8 +802,8 @@ def judge():
                          f"{span([ro(y) for _, y in rat])}; static share, arm {span([x['arm']['static_frac'] for x, _ in rat])} against "
                          f"{span([y['arm']['static_frac'] for _, y in rat])}; largest arm/default swim ratio on a pair "
                          f"{fm(max(ro(x) / max(ro(y), 1e-6) for x, y in rat), 3)}")  # fmt: skip
-        if swims:
-            miss.append(f"4 swims on {', '.join(swims)}")
+        if swim_keys:
+            miss.append(f"4 swims on {', '.join(swim_keys)}")
         for d in DIMS:
             a, c = [(vb.get(r["name"]) or {}).get(d) for r, _ in prs], [(vb.get(c["name"]) or {}).get(d) for _, c in prs]
             if None in a or None in c or not a:
@@ -797,6 +885,89 @@ def judge():
     print("\n".join(lines + extra))
 
 
+def dddd(which, job="", quiet=False):
+    """The added cell dddd-vs-ddds-<len>-20seeds (message id 2086; amendment 3): the served clip (ddds, default decode)
+    against the all-dense clip (dddd) of the same seed. Writes dddd-vs-ddds-<len>.txt and .json, prints the note's text."""
+    recs, have = records(), measured()
+    bg = {x["label"]: x for x in rows(DEST / "bg" / f"rows-{which}.jsonl")}
+    cell, rws = f"dddd-vs-ddds-{which}-20seeds", []
+    ren = {r["name"]: r for r in rows(DATA / "out" / f"{SHA}-{'o10' if which == '10s' else 'o4'}" / "renders.jsonl")
+           if not r.get("warm_up") and not r.get("error")}  # the served clip's own render record (its stage seconds)
+    for c, d in dddd_clips(recs, which):
+        s, t = have.get((c["name"], "shimmer")), have.get((d["name"], "shimmer"))
+        if not s or not t:
+            continue
+        x = bg.get(c["name"]) or {}
+        o, why = swims(x)
+        sv = ren.get(f"fl4-{which}-{c['key']}") or {}
+        den = lambda r: (r.get("sections_s") or {}).get("denoising")  # noqa: E731
+        rws.append({"key": c["key"], "prompt": PROMPT[c["case"]], "dddd_p90": t["shimmer_p90"], "ddds_p90": s["shimmer_p90"],
+                    "pct": pct(s["shimmer_p90"], t["shimmer_p90"]), "dddd_detail": t["detail"], "ddds_detail": s["detail"],
+                    "bg_counts": o is not None, "bg_outside": o, "bg_why": why, "swim_ratio": x.get("ratio_own", x.get("ratio_mean")),
+                    "cam_dddd": (x.get("dense") or {}).get("cam_px"), "cam_ddds": (x.get("arm") or {}).get("cam_px"),
+                    "static_dddd": (x.get("dense") or {}).get("static_frac"), "static_ddds": (x.get("arm") or {}).get("static_frac"),
+                    "denoise_dddd_s": den(d), "denoise_ddds_s": den(sv), "last_forward_dddd_s": (d.get("step_s") or [None])[-1],
+                    "last_forward_ddds_s": (sv.get("step_s") or [None])[-1]})  # fmt: skip
+    secs = "10 s (243 frames)" if which == "10s" else "4 s (107 frames)"
+    if not rws:
+        lines = [f"cell {cell}: served (ddds) against all dense (dddd), {secs}: not yet measured (its all-dense reference clips or their scores are not there yet)"]
+        if not quiet:
+            print("\n".join(lines))
+        return lines
+    n = len(rws)
+    col = lambda k: [r[k] for r in rws]  # noqa: E731
+    md, ms = mean(col("dddd_p90")), mean(col("ddds_p90"))
+    above, over = [r for r in rws if r["ddds_p90"] > r["dddd_p90"]], [r for r in rws if r["ddds_p90"] > 1.25 * r["dddd_p90"]]
+    below = [r for r in rws if r["ddds_p90"] < r["dddd_p90"]]
+    counted, out_ = [r for r in rws if r["bg_counts"]], [r for r in rws if r["bg_outside"]]
+    norow = [r for r in rws if r["swim_ratio"] is None]
+    lim = pct(ms, md) > 10 or bool(over)
+    dd, ds = mean(col("denoise_dddd_s")), mean(col("denoise_ddds_s"))
+    cost = "-" if dd is None or ds is None else f"{dd - ds:+.2f}"
+    sum_ = {"cell": cell, "n": n, "need": 20, "dddd_p90_mean": round(md, 4), "ddds_p90_mean": round(ms, 4), "ddds_over_dddd_pct": pct(ms, md),
+            "ddds_above": len(above), "ddds_below": len(below), "ddds_over_25pct": [r["key"] for r in over], "over_shimmer_limit": lim,
+            "bg_counted": len(counted), "bg_outside": [r["key"] for r in out_], "bg_no_row": len(norow),
+            "denoise_dddd_s": dd, "denoise_ddds_s": ds, "scored": now(), "job": job, "rows": rws}  # fmt: skip
+    lines = [f"cell {cell}: the served stream clip (ddds: 3 dense + 1 Sol sparse forward, default decode) against the all-dense 4-forward clip "
+             f"(dddd, H3_SOL_DENSE_JOB=1) of the same prompt, seed, frames and length, {secs}; {n} of 20 seeds"
+             + (f"; reference {job}" if job else "") + f"; scored {now()}. Reported numbers, no pass or miss of a cut (amendment 3).",
+             f"  shimmer worst tenth (shimmer_p90 of /home/smarton/chat-run/shimmer.py on the x264 veryfast crf 17 export of each clip): dddd "
+             f"{span(col('dddd_p90'), 3)}, ddds {span(col('ddds_p90'), 3)} (mean, min-max): the mean of ddds is {pct(ms, md):+.1f}% against dddd; ddds above "
+             f"dddd on {len(above)} of {n} seeds, below on {len(below)}, above by more than 25% on {len(over)}"
+             + (f" ({', '.join(r['key'] for r in over)})" if over else "")
+             + f"; read by rule part 3 with dddd as the control (mean +10%, one clip +25%): ddds is {'over' if lim else 'within'} the shimmer limit against dddd",
+             f"  detail: dddd {span(col('dddd_detail'))}, ddds {span(col('ddds_detail'))} ({pct(mean(col('ddds_detail')), mean(col('dddd_detail'))):+.1f}%)",
+             f"  background (rule part 4, ddds against dddd): {len(counted)} of {n} pairs count (camera at least 0.5 px a frame in both and within 3x)"
+             + (f"; ddds outside (swims) on {len(out_)}" + (f" ({', '.join(r['key'] for r in out_)})" if out_ else "")
+                + f"; swim ratio of the counted pairs {span([r['swim_ratio'] for r in counted], 3)} (outside above 1.5)" if counted else "")
+             + f"; swim ratio of all {n - len(norow)} measured pairs {span(col('swim_ratio'), 3)}" + (f"; no background row yet: {len(norow)}" if norow else ""),
+             f"  denoise seconds a clip, from the jobs' records (4 forwards and set-up; text encode, frame encode and decode are the same work in both): "
+             f"dddd {span(col('denoise_dddd_s'))}, ddds {span(col('denoise_ddds_s'))}: all dense costs {cost} s a clip; last forward dense "
+             f"{span(col('last_forward_dddd_s'), 3)} s against Sol sparse {span(col('last_forward_ddds_s'), 3)} s",
+             "  a seed: prompt key | shimmer worst tenth dddd -> ddds (ddds against dddd) | detail dddd -> ddds | camera px a frame dddd, ddds | "
+             "swim ratio of ddds to dddd | static share dddd -> ddds | background"]  # fmt: skip
+    for r in rws:
+        b = "no row" if r["swim_ratio"] is None else ("not counted" if not r["bg_counts"] else "counted" + (", ddds outside" if r["bg_outside"] else ""))
+        lines.append(f"    {r['prompt']} {r['key']} | {fm(r['dddd_p90'], 3)} -> {fm(r['ddds_p90'], 3)} ({r['pct']:+.1f}%) | {fm(r['dddd_detail'])} -> "
+                     f"{fm(r['ddds_detail'])} | {fm(r['cam_dddd'])}, {fm(r['cam_ddds'])} | {fm(r['swim_ratio'], 3)} | {fm(r['static_dddd'], 3)} -> "
+                     f"{fm(r['static_ddds'], 3)} | {b}")  # fmt: skip
+    if quiet:
+        return lines
+    (DEST / f"dddd-vs-ddds-{which}.txt").write_text(EXPORT + ".\n" + "\n".join(lines) + "\n")
+    (DEST / f"dddd-vs-ddds-{which}.json").write_text(json.dumps(sum_, indent=1))
+    per = "; ".join(f"{r['prompt']} {r['key']} {fm(r['dddd_p90'], 3)}>{fm(r['ddds_p90'], 3)} bg {fm(r['swim_ratio'], 2)}"
+                    + ("" if r["bg_counts"] else " nc") + (" OUT" if r["bg_outside"] else "") for r in rws)  # fmt: skip
+    print(f"result: {cell} ({'reference ' + job + ', ' if job else ''}scored {now()}; CPU only, no new job): served ddds (3 dense + 1 Sol sparse forward) against "
+          f"all-dense dddd on the same {n} seeds, {secs.split(' (')[0]}, each clip's x264 veryfast crf 17 export. Shimmer worst tenth (shimmer_p90), mean: dddd "
+          f"{fm(md, 4)}, ddds {fm(ms, 4)} ({pct(ms, md):+.1f}%); ddds above dddd on {len(above)} of {n} seeds, below on {len(below)}, above by more than 25% "
+          f"on {len(over)}; by the rule's shimmer limits with dddd as the control ddds is {'over' if lim else 'within'} the limit. Background measure: "
+          f"{len(counted)} of {n} pairs count, ddds swims on {len(out_)}; swim ratio of ddds to dddd, mean {fm(mean(col('swim_ratio')), 3)} over the "
+          f"{n - len(norow)} measured pairs (outside above 1.5). Denoise a clip: dddd {fm(dd)} s, ddds {fm(ds)} s (all dense {cost} s; dddd rendered with scoring on the host's other cores at 10 s). "
+          f"Per seed (shimmer dddd>ddds, bg swim ratio, nc = pair not counted): {per}. Table: {DEST / f'dddd-vs-ddds-{which}.txt'}; playable pairs "
+          f"(dddd left, ddds right, one a prompt): {DEST / 'pairs'}/dddd-vs-ddds-{which}_*.mp4")  # fmt: skip
+    return lines
+
+
 def brief():
     """One line a cell from verdict.json, for a note."""
     v = json.loads((DEST / "verdict.json").read_text())
@@ -811,7 +982,8 @@ def brief():
 def work(stages):
     recs = records()
     todo = {"measure": st_measure, "frames": st_frames, "bg4": lambda r: st_bg(r, False), "bg10": lambda r: st_bg(r, True),
-            "pairs": st_pairs, "pages": st_pages}  # fmt: skip
+            "pairs": st_pairs, "pages": st_pages, "stream": st_stream, "dddd4": lambda r: st_dddd(r, "4s"), "dddd10": lambda r: st_dddd(r, "10s"),
+            "bgd4": lambda r: st_bg(r, False, True), "bgd10": lambda r: st_bg(r, True, True)}  # fmt: skip
     s = None
     try:
         for s in stages:
@@ -831,5 +1003,7 @@ if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "work":
         work((sys.argv[2] if len(sys.argv) > 2 else "measure,frames,bg4,bg10,pairs,pages").split(","))
+    elif cmd == "dddd":
+        dddd(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
     else:
         {"lists": lists, "judge": judge, "brief": brief}[cmd]()
