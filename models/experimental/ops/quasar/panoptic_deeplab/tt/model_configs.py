@@ -157,7 +157,7 @@ class ModelOptimisations:
             self.optimiser = HundredTenCoreOptimiser(self)
         else:
             self.optimiser = AnyGridOptimiser(self)
-        # Set by AnyGridOptimiser: drop every per-layer sharding / slicing choice (see there).
+        # Set by AnyGridOptimiser: drop every per-layer sharding / spatial slicing choice (see there).
         self.auto_memory_layout = isinstance(self.optimiser, AnyGridOptimiser)
 
     # =========================================================================
