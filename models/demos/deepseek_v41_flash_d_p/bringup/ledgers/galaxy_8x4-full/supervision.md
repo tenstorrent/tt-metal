@@ -1759,3 +1759,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   validate did not catch it (framework gap: the static one-load check sees env differences only, not the model
   config / layer set a test loads; to fix with a selftest at a quiet moment). Paused, agent attempt aborted (OV-93,
   closed), mm160_offon dropped from P1.2b (passed; the cross-branch identity covers MM_TUNED160). Resume.
+- 01:21 P1.2b PASS -> c2cc3c9631c: single 5120 bit-identical to model_bringup; 5120 ladder device vs P1.1b -1.1..0.0 (MM_TUNED160), vs MB.EHL -0.6..+0.1. Step 2 done. P1.3 next.

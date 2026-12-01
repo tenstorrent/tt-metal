@@ -1363,6 +1363,55 @@
   },
   "waiting": null
  },
+ "P1.3": {
+  "attempts": 0,
+  "duration_s": 357.6,
+  "history": [
+   {
+    "reused": [
+     "P1.3#test_determinism",
+     "P1.3#test_packed_fast_tier",
+     "P1.3#test_skip_positions",
+     "P1.3#test_packed_walls",
+     "P1.3#test_no_rebuild"
+    ],
+    "s": 357.6,
+    "status": "PASS",
+    "t": "2026-12-01T01:29:33"
+   }
+  ],
+  "last_run": "2026-12-01T01:29:29",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.3.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "P1.3#test_determinism",
+    "P1.3#test_packed_fast_tier",
+    "P1.3#test_skip_positions",
+    "P1.3#test_packed_walls",
+    "P1.3#test_no_rebuild"
+   ],
+   "units": {
+    "P1.3#test_cross_branch": "9c297620431e947f",
+    "P1.3#test_determinism": "1f23249957fa2a74",
+    "P1.3#test_no_rebuild": "6e7740791cd5e70f",
+    "P1.3#test_packed_fast_tier": "9ed17a7502f336d5",
+    "P1.3#test_packed_walls": "0a1db7d3f4b98785",
+    "P1.3#test_skip_positions": "44142fd32f104d94"
+   }
+  },
+  "started": "2026-12-01T01:23:32",
+  "status": "PASS",
+  "units": {
+   "P1.3#test_cross_branch": "PASS",
+   "P1.3#test_determinism": "PASS",
+   "P1.3#test_no_rebuild": "PASS",
+   "P1.3#test_packed_fast_tier": "PASS",
+   "P1.3#test_packed_walls": "PASS",
+   "P1.3#test_skip_positions": "PASS"
+  }
+ },
  "PB.8R": {
   "ab_pending": null,
   "agent": {
