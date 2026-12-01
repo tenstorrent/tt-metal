@@ -42,32 +42,17 @@ void kernel_main() {
     constexpr uint32_t cb_rope_in = get_compile_time_arg_val(ct::CB_ROPE_IN);
     constexpr uint32_t rope_rows = get_compile_time_arg_val(ct::ROPE_ROWS);
 
-#ifdef IF_ABL_Q
-    return;
-#endif
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qr_block, cb_wqb_block, cb_q_out);
 
     DeviceZoneScopedN("q_mm");
     if constexpr (!rope) {
-#ifdef IF_ABL_QMM
-        for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-            cb_wait_front(cb_qr_block, Rb * kb_q);
-            cb_wait_front(cb_wqb_block, kb_q * C);
-            cb_pop_front(cb_qr_block, Rb * kb_q);
-            cb_pop_front(cb_wqb_block, kb_q * C);
-        }
-        cb_reserve_back(cb_q_out, Rb * C);
-        cb_push_back(cb_q_out, Rb * C);
-        return;
-#endif
-        // Raw LLK, not ckl::matmul_block (Perf 1, measured on one core at Rb 5, C 2, Kt_q 48, kb_q 4, HiFi2, fp32 DEST:
-        // helper 16.46 us -> 13.21 us, 1.11-1.78x over the domain shapes). The helper's Out path waits for and pops
-        // its interm spill at the end of every K-block (the next block's unpack waits for every pack of this one) and
-        // exposes neither matmul_block_k nor the Blackhole row MOP. Here: per K-block and row one matmul_block_k over
-        // the kb_q steps; the fp32 partials of blocks 0 .. nkb-2 L1-accumulate in cb_q_interm; the last K-block
-        // reloads each row's partials into DEST (through SrcA), accumulates on top and packs bf8 straight to cb_q_out,
-        // pushed per output row group, so the q writes start after the first row of the last block (Perf 2: a
-        // separate fp32 -> bf8 pass after the last block put all 696 KB of q writes behind it).
+        // Raw LLK, not ckl::matmul_block: the helper's Out path waits for and pops its interm spill at the end of every
+        // K-block (the next block's unpack waits for every pack of this one) and exposes neither matmul_block_k nor
+        // the Blackhole row MOP; on one Q core this is about 1.25x faster. Here: per K-block and row one
+        // matmul_block_k over the kb_q steps; the fp32 partials of blocks 0 .. nkb-2 L1-accumulate in cb_q_interm;
+        // the last K-block reloads each row's partials into DEST (through SrcA), accumulates on top and packs bf8
+        // straight to cb_q_out, pushed per output row group, so the q writes start after the first row of the last
+        // block instead of after a separate fp32 -> bf8 pass.
         static_assert(sb_w == C, "cb_q_out is row-major within an output row group");
         constexpr uint32_t out_tiles = Rb * C;
         constexpr uint32_t group_tiles = sb_h * C;
@@ -151,7 +136,7 @@ void kernel_main() {
             ckl::NoIn0Source,
             ckl::NoIn1BaseOffset,
             true>(in0, in1, x, x, ckl::MatmulBlockShape::of(Rb / sb_h, C / sb_w, sb_h, sb_w, kb_q, num_k_blocks));
-        // The packer is left L1-accumulating (matmul_block_helpers.inl); every later pack must overwrite.
+        // The packer is left L1-accumulating (indexer_fused_matmul_block.hpp); every later pack must overwrite.
         pack_reconfig_l1_acc(0);
         cb_push_back(cb_q_interm, Rb * C);
         DeviceZoneScopedN("q_rope");

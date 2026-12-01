@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Circular buffers, kernel indices and argument slots of the indexer_fused kernels, shared by the kernels and the
-// program factory. Values are the generic op's, unchanged.
+// program factory.
 #pragma once
 
 #include <cstdint>
@@ -111,8 +111,6 @@ enum : uint32_t {
     CB_ROT,
     CB_TRANS,
     ROPE_ROWS,  // q_out_rows
-    WQB_ON_WRITER,
-    WQB_READ_AHEAD,
     COL_STRIDE,
     COUNT
 };
@@ -149,29 +147,12 @@ enum : uint32_t {
 };
 }
 
-// ---- q_writer.cpp ---- ct then TensorAccessorArgs of q_out, wq_b.
+// ---- q_writer.cpp ---- ct then TensorAccessorArgs of q_out.
 namespace q_writer_ct {
-enum : uint32_t {
-    CB_Q_OUT,
-    RB,
-    C,
-    SB_H,
-    SB_W,
-    Q_TILE_BYTES,
-    OUT_ROWS,
-    WQB_ON_WRITER,
-    CB_WQB_BLOCK,
-    KB_Q,
-    NQ_T,
-    NUM_K_BLOCKS,
-    WQB_TILE_BYTES,
-    WQB_DEPTH,
-    COL_STRIDE,
-    COUNT
-};
+enum : uint32_t { CB_Q_OUT, RB, C, SB_H, SB_W, Q_TILE_BYTES, OUT_ROWS, COL_STRIDE, COUNT };
 }
 namespace q_writer_common {
-enum : uint32_t { Q_ADDR, WQB_ADDR, COUNT };
+enum : uint32_t { Q_ADDR, COUNT };
 }
 
 // ---- wkwp_injector.cpp ---- ct then TensorAccessorArgs of wk, weights_proj, rotation, trans; then "kw" multicast.
@@ -271,7 +252,6 @@ enum : uint32_t {
     CB_ROT_EXT,
     CB_ROPE_IN,
     CB_K_NORM,
-    EARLY_K_RELAY,
     CB_RELAY_ACC,
     COUNT
 };
@@ -303,7 +283,6 @@ enum : uint32_t {
     MAILBOX_SLOT_BYTES,
     META_STRIDE,
     CB_LAND_FIRST,
-    EARLY_K_RELAY,
     COUNT
 };
 }
@@ -353,7 +332,6 @@ enum : uint32_t {
     MAILBOX_SLOT_BYTES,
     META_HEAD_BYTES,
     DEPTH,
-    EARLY_K_RELAY,
     COUNT
 };
 }

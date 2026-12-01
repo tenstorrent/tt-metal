@@ -41,7 +41,7 @@ AXES = {
     "weight_dtype": [ttnn.bfloat8_b, ttnn.bfloat16],
     "layout": [ttnn.TILE_LAYOUT],
     "variant": ["nope", "rope_hadamard"],
-    "fp32_dest_acc_en": [False, True],
+    "fp32_dest_acc_en": [True],
     "sp_axis": [0, 1],
     "topology": [ttnn.Topology.Linear, ttnn.Topology.Ring],
     "num_links": [1, 2],
@@ -49,7 +49,7 @@ AXES = {
 
 _K31 = (1792, 1536, 4096)  # Kimi K3.1: hidden 7168 / TP 4, q_lora 1536, 32 heads x 128
 _GLM = (1536, 2048, 4096)  # GLM-5.3: hidden 6144 / TP 4, q_lora 2048, 32 heads x 128
-_DS = (1792, 1536, 8192)  # DeepSeek-V3.2: hidden 7168 / TP 4, q_lora 1536, 64 heads x 128
+_H64 = (1792, 1536, 8192)  # Kimi K3.1's dims with 64 heads x 128
 
 
 def _inputs(S, model):
@@ -65,7 +65,7 @@ INPUTS = [
     _inputs(1280, _K31),
     _inputs(2560, _K31),
     _inputs(640, _GLM),
-    _inputs(640, _DS),
+    _inputs(640, _H64),
 ]
 
 
@@ -114,7 +114,7 @@ def _ring_mock_cells():
                         "weight_dtype": ttnn.bfloat8_b,
                         "layout": ttnn.TILE_LAYOUT,
                         "variant": variant,
-                        "fp32_dest_acc_en": False,
+                        "fp32_dest_acc_en": True,
                         "sp_axis": 1 - tp_axis,
                         "topology": topology,
                         "num_links": num_links,
@@ -182,7 +182,7 @@ def test_production_payload(mesh_shape, fabric_payload, inputs, axes, mesh_devic
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
 
 
-# ---- exact-encoding regressions: NoPE, bfloat8_b weights, bf16 DEST, Linear along TP, on the system mesh ----
+# ---- exact-encoding regressions: NoPE, bfloat8_b weights, fp32 DEST, Linear along TP, on the system mesh ----
 
 REGRESSION_INPUTS = ((1, 1, 256, 1792), (1536, 4096))  # Kimi K3.1 dims, 256 rows per SP chip (row encodings stay < 256)
 _REGRESSION_AXES = dict(
@@ -190,7 +190,7 @@ _REGRESSION_AXES = dict(
     weight_dtype=ttnn.bfloat8_b,
     layout=ttnn.TILE_LAYOUT,
     variant="nope",
-    fp32_dest_acc_en=False,
+    fp32_dest_acc_en=True,
     topology=ttnn.Topology.Linear,
     num_links=1,
 )
@@ -321,6 +321,72 @@ def test_deterministic(sp_axis, mesh_device):
                 assert torch.equal(a[dev], b[dev]), f"device {dev}: {name} differs between identical calls"
 
 
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_default_num_links(sp_axis, mesh_device):
+    """num_links omitted: the op takes the usable links up to 2 and runs."""
+    case = _regression_case(mesh_device, sp_axis)
+    case.num_links = None
+    before = case.read_cache()
+    case.check(case.call(), 0, before)
+
+
+def _refusals():
+    def fp32_dest_off(case):
+        case.compute_kernel_config.fp32_dest_acc_en = False
+        return {}
+
+    def lofi(case):
+        case.compute_kernel_config.math_fidelity = ttnn.MathFidelity.LoFi
+        return {}
+
+    def qr_fp32(case):
+        case.tt_qr = ttnn.typecast(case.tt_qr, ttnn.float32)
+        return {}
+
+    def bias_fp32(case):
+        case.tt_k_norm_bias = ttnn.typecast(case.tt_k_norm_bias, ttnn.float32)
+        return {}
+
+    def slot_bf16(case):
+        case.tt_slot = ttnn.typecast(ttnn.to_layout(case.tt_slot, ttnn.TILE_LAYOUT), ttnn.bfloat16)
+        return {}
+
+    def valid_in_l1(case):
+        case.tt_valid = ttnn.to_memory_config(case.tt_valid, ttnn.L1_MEMORY_CONFIG)
+        return {}
+
+    def one_output(case):
+        return {"output_tensors": [None]}
+
+    return [
+        pytest.param(fp32_dest_off, NotImplementedError, "fp32_dest_acc_en", id="fp32_dest_off"),
+        pytest.param(lofi, NotImplementedError, "math_fidelity", id="lofi"),
+        pytest.param(qr_fp32, NotImplementedError, "qr dtype", id="qr_fp32"),
+        pytest.param(bias_fp32, NotImplementedError, "k_norm_bias dtype", id="bias_fp32"),
+        pytest.param(slot_bf16, ValueError, "slot_idx must be a uint32", id="slot_bf16"),
+        pytest.param(valid_in_l1, ValueError, "valid_global must be a uint32", id="valid_in_l1"),
+        pytest.param(one_output, ValueError, "output_tensors must hold 2 entries", id="one_output"),
+    ]
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("modify,error,message", _refusals())
+def test_refusal(modify, error, message, sp_axis, mesh_device, expect_error):
+    """Inputs outside the support contract are refused before anything runs."""
+    case = _regression_case(mesh_device, sp_axis)
+    overrides = modify(case)
+    with expect_error(error, message):
+        case.call(**overrides)
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_refusal_nope_wide_heads(sp_axis, mesh_device, expect_error):
+    """NoPE with 96 heads needs 6 q tiles per Q core in one fp32 DEST row: refused, not a kernel compile error."""
+    inputs = ((1, 1, 256, 1792), (1536, 96 * 128))
+    with expect_error(NotImplementedError, "H \\(NoPE\\)"):
+        IndexerCase(inputs, mesh_device=mesh_device, sp_axis=sp_axis, **_REGRESSION_AXES).call()
+
+
 @pytest.mark.trace_region
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
 def test_trace_replay(sp_axis, mesh_device):
@@ -330,9 +396,10 @@ def test_trace_replay(sp_axis, mesh_device):
     read on the host (frozen into the capture) writes every chunk at the first chunk's offset."""
     mesh = mesh_device
     case = _regression_case(mesh, sp_axis)
-    case.call()  # compile outside the capture
+    scratch = case.scratch()
+    output = case.call(scratch_tensor=scratch)  # compile outside the capture; its outputs are reused
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-    output = case.call()
+    case.call(scratch_tensor=scratch, output_tensors=list(output))
     ttnn.end_trace_capture(mesh, tid, cq_id=0)
     try:
         for chunk in range(len(case.schedule)):

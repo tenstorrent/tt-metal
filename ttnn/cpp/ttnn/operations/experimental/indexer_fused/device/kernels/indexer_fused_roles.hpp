@@ -121,16 +121,14 @@ inline uint32_t port_rank(const Geometry& g, uint32_t c, uint32_t num_cells, uin
 }
 
 // Send order of one A core's entries (the order compute packs them into cb_kw_send and the writer posts them):
-// k STARTs, w STARTs, k RELAYs FWD, k RELAYs BWD, w RELAYs FWD, w RELAYs BWD; with early_k_relay the k RELAYs move
-// ahead of the w STARTs (compute relays k before its w partial). Rows ascending within each class. Relays run FWD
+// k STARTs, k RELAYs FWD, k RELAYs BWD, w STARTs, w RELAYs FWD, w RELAYs BWD (compute relays k before its w
+// partial). Rows ascending within each class. Relays run FWD
 // before BWD on every chip so no two chips can wait on each other's opposite direction.
 // f(part, row_local, kind, dir, entry_tiles, offset_tiles) is called once per entry, in that order.
 template <typename F>
-inline uint32_t for_each_send(const Geometry& g, uint32_t r0, uint32_t rows, uint32_t Hw, bool early_k_relay, F&& f) {
+inline uint32_t for_each_send(const Geometry& g, uint32_t r0, uint32_t rows, uint32_t Hw, F&& f) {
     // class = part | kind << 1 | dir << 2
-    constexpr uint32_t late[6] = {0, 1, 2, 6, 3, 7};
-    constexpr uint32_t early[6] = {0, 2, 6, 1, 3, 7};
-    const uint32_t* order = early_k_relay ? early : late;
+    constexpr uint32_t order[6] = {0, 2, 6, 1, 3, 7};
     uint32_t off = 0;
     for (uint32_t c = 0; c < 6; ++c) {
         const uint32_t part = order[c] & 1;
@@ -176,7 +174,7 @@ inline uint32_t rotation_tiles(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s)
     return s == boundary ? (kv % S) / 32 : 0;
 }
 
-// First local row of SP chip s after the KV-pad-aware rotation (update_idxt of helpers.rotated_chip_positions).
+// First local row of SP chip s after the KV-pad-aware rotation.
 // Tile-row m carries local rows update_rows + 32 * m; that is also its row in the chip's block-cyclic RoPE table shard.
 inline uint32_t update_rows(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s) {
     const uint32_t slab = kv / (sp * S);
@@ -187,7 +185,7 @@ inline uint32_t update_rows(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s) {
     return s == boundary ? slab * S + kv % S : slab * S;
 }
 
-// Global position of the first row of tile-row m on SP chip s (helpers.rotated_chip_positions).
+// Global position of the first row of tile-row m on SP chip s.
 inline uint32_t row_position(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s, uint32_t m) {
     const uint32_t lr = update_rows(kv, S, sp, s) + 32 * m;
     return (lr / S) * (sp * S) + s * S + lr % S;

@@ -47,9 +47,6 @@ void kernel_main() {
     const auto wk = TensorAccessor(wk_args, get_common_arg_val<uint32_t>(ca::WK_ADDR), wk_tile_bytes);
     const auto wp = TensorAccessor(wp_args, get_common_arg_val<uint32_t>(ca::WP_ADDR), wp_tile_bytes);
 
-#ifdef IF_ABL_A
-    return;
-#endif
     Noc noc;
     auto pipe = mc.sender(noc);
     // K-block kb of a (Kt_a x cols) row-major weight is the contiguous pages kb * kb_a * cols .. + kb_a * cols.
@@ -71,9 +68,6 @@ void kernel_main() {
         wp_tile_bytes,
         weight_read(wp, kb_a * Hw, wp_tile_bytes));
     if constexpr (!rope) {
-#ifdef IF_ABL_KW
-        return;
-#endif
         wk_blocks.prefetch(mc);
         wp_blocks.prefetch(mc, depth_wk);
         {

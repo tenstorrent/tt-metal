@@ -49,7 +49,6 @@ using ArgVec = std::vector<std::variant<uint32_t, Buffer*>>;
 
 constexpr const char* kIndexerFusedKernelDir = "ttnn/cpp/ttnn/operations/experimental/indexer_fused/device/kernels/";
 using pl::kTileRowTiles;
-constexpr uint32_t kQSubblockDestLimit = 4;  // fp32 DEST (the Q matmul always accumulates in fp32)
 
 std::string indexer_fused_kernel(const char* name) { return std::string(kIndexerFusedKernelDir) + name; }
 
@@ -205,8 +204,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     const uint32_t depth_wp = plan.blocking.depth_wp;
     const uint32_t num_kb_q = plan.Kt_q / kb_q;
     const uint32_t ring_flag = plan.ring ? 1u : 0u;
-    const uint32_t early_flag = pl::kEarlyKRelay ? 1u : 0u;
-    const uint32_t wqb_on_writer = pl::kWqbOnWriter ? 1u : 0u;
     const uint32_t pos_page = static_cast<uint32_t>(kv.buffer()->aligned_page_size());
     const uint32_t bf16_tile = dtype_tile_bytes(DataType::BFLOAT16);
     const uint32_t bf8_tile = dtype_tile_bytes(DataType::BFLOAT8_B);
@@ -238,8 +235,8 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     uint32_t q_sb_h = 1;
     uint32_t q_sb_w = kTileRowTiles;
     if (!rope) {
-        q_sb_w = pl::largest_divisor_le(plan.C, kQSubblockDestLimit);
-        q_sb_h = pl::largest_divisor_le(plan.Rb, std::max(1u, kQSubblockDestLimit / q_sb_w));
+        q_sb_w = pl::largest_divisor_le(plan.C, pl::kQSubblockDestLimit);
+        q_sb_h = pl::largest_divisor_le(plan.Rb, std::max(1u, pl::kQSubblockDestLimit / q_sb_w));
     }
     const uint32_t q_wr_rows = rope ? plan.q_out_rows : q_sb_h;
 
@@ -364,8 +361,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
             c[ct::CB_ROT] = ifa::cb::Q_ROT;
             c[ct::CB_TRANS] = ifa::cb::Q_TRANS;
             c[ct::ROPE_ROWS] = plan.q_out_rows;
-            c[ct::WQB_ON_WRITER] = wqb_on_writer;
-            c[ct::WQB_READ_AHEAD] = pl::kWqbReadAhead;
             c[ct::COL_STRIDE] = plan.col_stride;
             TensorAccessorArgs(*wq_b.buffer()).append_to(c);
             rd.compile_time_args = std::move(c);
@@ -387,20 +382,11 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
             c[ct::SB_W] = q_sb_w;
             c[ct::Q_TILE_BYTES] = bf8_tile;
             c[ct::OUT_ROWS] = q_wr_rows;
-            c[ct::WQB_ON_WRITER] = wqb_on_writer;
-            c[ct::CB_WQB_BLOCK] = ifa::cb::WQB_BLOCK;
-            c[ct::KB_Q] = kb_q;
-            c[ct::NQ_T] = plan.Nq_t;
-            c[ct::NUM_K_BLOCKS] = num_kb_q;
-            c[ct::WQB_TILE_BYTES] = dtype_tile_bytes(wq_b.dtype());
-            c[ct::WQB_DEPTH] = pl::kDepthWqb;
             c[ct::COL_STRIDE] = plan.col_stride;
             TensorAccessorArgs(*q_out.buffer()).append_to(c);
-            TensorAccessorArgs(*wq_b.buffer()).append_to(c);
             wr.compile_time_args = std::move(c);
             ArgVec common(ifa::q_writer_common::COUNT, 0u);
             common[ifa::q_writer_common::Q_ADDR] = q_out.buffer();
-            common[ifa::q_writer_common::WQB_ADDR] = wq_b.buffer();
             wr.emplace_common_runtime_args(as_arg_list(common));
             wr.config = dm_config(DataMovementProcessor::RISCV_0, other_noc(group.noc));
         }
@@ -571,7 +557,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_ROT_EXT] = ifa::cb::A_ROT_EXT;
         c[ct::CB_ROPE_IN] = ifa::cb::A_ROPE_IN;
         c[ct::CB_K_NORM] = ifa::cb::K_NORM;
-        c[ct::EARLY_K_RELAY] = early_flag;
         c[ct::CB_RELAY_ACC] = ifa::cb::RELAY_ACC;
         a_compute.compile_time_args = std::move(c);
         std::vector<uint32_t> common(ifa::a_compute_common::COUNT);
@@ -614,7 +599,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::MAILBOX_SLOT_BYTES] = pl::kMailboxSlotBytes;
         c[ct::META_STRIDE] = pl::kMetaStride;
         c[ct::CB_LAND_FIRST] = ifa::cb::LAND_K_FWD;
-        c[ct::EARLY_K_RELAY] = early_flag;
         TensorAccessorArgs(*cache.buffer()).append_to(c);
         TensorAccessorArgs(*w_out.buffer()).append_to(c);
         TensorAccessorArgs(*kv.buffer()).append_to(c);
@@ -709,7 +693,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::MAILBOX_SLOT_BYTES] = pl::kMailboxSlotBytes;
         c[ct::META_HEAD_BYTES] = pl::kMetaStride;
         c[ct::DEPTH] = pl::kDepthPort;
-        c[ct::EARLY_K_RELAY] = early_flag;
         TensorAccessorArgs(*kv.buffer()).append_to(c);
         port_reader.compile_time_args = std::move(c);
         // SCRATCH_ADDR is the scratch Buffer* (the send entries start at it); LAND_* are the landing zones' byte
@@ -854,8 +837,7 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
         }
         for (uint32_t g = 0; g < n; ++g) {
             add(ifa::kernel_index::q_reader(g), {{ifa::q_reader_common::WQB_ADDR, wqb}});
-            add(ifa::kernel_index::q_writer(n, g),
-                {{ifa::q_writer_common::Q_ADDR, q_addr}, {ifa::q_writer_common::WQB_ADDR, wqb}});
+            add(ifa::kernel_index::q_writer(n, g), {{ifa::q_writer_common::Q_ADDR, q_addr}});
         }
         {
             namespace cm = ifa::kw_inj_common;

@@ -80,7 +80,7 @@ int64_t cb_bytes(const std::vector<CbSpec>& cbs) {
     return bytes;
 }
 
-// Plan.__init__ without the L1 solve (blocking and q_out chunks unset).
+// The call's geometry without the L1 solve (blocking and q_out chunks unset).
 Plan build_geometry(const PlanInputs& in) {
     Plan p{};
     p.in = in;
@@ -107,7 +107,10 @@ Plan build_geometry(const PlanInputs& in) {
             num_q = n;
         }
     }
-    TT_FATAL(num_q > 0, "{} q columns do not split over whole Q rows", p.Nq_t);
+    if (num_q == 0) {
+        throw std::invalid_argument(
+            fmt::format("indexer_fused: H={} gives {} q columns, which do not split over whole Q rows", in.H, p.Nq_t));
+    }
     p.num_q = num_q;
     const uint32_t qy = num_q / qx;
     p.C = p.Nq_t / num_q;
@@ -120,7 +123,7 @@ Plan build_geometry(const PlanInputs& in) {
     TT_FATAL(banks > 0, "indexer_fused: no DRAM banks");
     const uint32_t per_bank = p.Nq_t / banks;
     const bool stride_ok = !in.rope && p.Nq_t % banks == 0 && per_bank % p.C == 0;
-    p.col_stride = stride_ok ? banks : 1;  // Q_COL_MAP == "bank_stride"
+    p.col_stride = stride_ok ? banks : 1;  // bank-strided Q columns where they split evenly
     p.q_n0.resize(num_q);
     for (uint32_t i = 0; i < num_q; ++i) {
         p.q_n0[i] = p.col_stride == 1 ? i * p.C : ((i * p.C % per_bank) * banks) + (i * p.C / per_bank);
@@ -167,12 +170,19 @@ Plan build_geometry(const PlanInputs& in) {
     }
     p.cells_crs = CoreRangeSet(CoreRange(CoreCoord(a_x0, 1), CoreCoord(a_x0 + aw - 1, ah)));
     p.num_cells = static_cast<uint32_t>(p.cells.size());
-    TT_FATAL(p.R <= p.Rb, "a cell's rows must not span more than two TP ranks (chain ordering)");
+    if (p.R > p.Rb) {
+        throw std::invalid_argument(fmt::format(
+            "indexer_fused: S={} over G={} leaves {} tile rows per TP rank, fewer than the {} rows per A cell",
+            in.S,
+            p.G,
+            p.Rb,
+            p.R));
+    }
 
     const int64_t x0 = static_cast<int64_t>(p.gx / 2) - p.L;
     constexpr uint32_t free_row = kQGridYMax + 1;
-    // QR_SENDERS_MAX = KW_SENDERS_MAX = 1: one fixed sender each, qr below the Q rectangle (else the port row's left
-    // corner), [wk | wp] at the port row's right end.
+    // One fixed sender each: qr below the Q rectangle (else the port row's left corner), [wk | wp] at the port row's
+    // right end.
     if (free_row < p.gy) {
         p.qr_senders = {CoreCoord(0, free_row)};
     } else {
@@ -284,11 +294,27 @@ std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp) {
     return cbs;
 }
 
+namespace {
+
+int64_t cb_budget(const Plan& p, uint64_t free_l1) {
+    return static_cast<int64_t>(free_l1) - int64_t{kL1Reserve} -
+           (int64_t{p.scratch_tiles} * dtype_tile_bytes(kExchangeDtype));
+}
+
+}  // namespace
+
+bool blocking_fits(const PlanInputs& inputs, const Blocking& blocking, uint64_t free_l1) {
+    const std::lock_guard<std::mutex> lock(planner_mutex());
+    const Plan& p = geometry_for(inputs);
+    const int64_t budget = cb_budget(p, free_l1);
+    return cb_bytes(q_cbs(p, blocking.kb_q, blocking.rope_rows)) <= budget &&
+           cb_bytes(a_cbs(p, blocking.depth_wp)) <= budget;
+}
+
 Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1) {
     const std::lock_guard<std::mutex> lock(planner_mutex());
     const Plan& p = geometry_for(inputs);
-    const int64_t budget = static_cast<int64_t>(free_l1) - int64_t{kL1Reserve} -
-                           (int64_t{p.scratch_tiles} * dtype_tile_bytes(kExchangeDtype));
+    const int64_t budget = cb_budget(p, free_l1);
     std::vector<uint32_t> rr_opts;
     if (inputs.rope) {
         for (uint32_t d = std::min(p.Rb, kRopeRowsMax); d > 0; --d) {
@@ -313,7 +339,7 @@ Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1) {
         throw std::invalid_argument(fmt::format("indexer_fused: the Q block (Rb={}, C={}) does not fit L1", p.Rb, p.C));
     }
     const uint32_t num_kb_a = p.Kt_a / p.kb_a;
-    // EARLY_K_RELAY: cb_wp_block deepens to up to kDepthWpMax K-blocks as L1 allows.
+    // The k relays run before the w partial, so cb_wp_block deepens to up to kDepthWpMax K-blocks as L1 allows.
     uint32_t depth_wp = kDepthA;
     for (uint32_t d = std::max(kDepthA, std::min(kDepthWpMax, num_kb_a)); d > kDepthA; --d) {
         depth_wp = d;

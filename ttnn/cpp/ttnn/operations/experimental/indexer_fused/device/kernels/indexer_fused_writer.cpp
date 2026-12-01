@@ -43,7 +43,6 @@ void kernel_main() {
     constexpr uint32_t meta_stride = get_compile_time_arg_val(ct::META_STRIDE);
     // k_fwd, k_bwd, w_fwd, w_bwd consecutive
     constexpr uint32_t cb_land_first = get_compile_time_arg_val(ct::CB_LAND_FIRST);
-    constexpr bool early_k_relay = get_compile_time_arg_val(ct::EARLY_K_RELAY) != 0;
     constexpr auto cache_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto weights_args = TensorAccessorArgs<cache_args.next_compile_time_args_offset()>();
     constexpr auto pos_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
@@ -77,9 +76,6 @@ void kernel_main() {
     if (rows == 0) {
         return;
     }
-#ifdef IF_ABL_A
-    return;
-#endif
 
     cb_reserve_back(cb_meta_writer, 1);
     const uint32_t meta = get_write_ptr(cb_meta_writer);
@@ -99,12 +95,11 @@ void kernel_main() {
     // Entries in send order.
     uint32_t e_dir[MAX_ENTRIES], e_end[MAX_ENTRIES];
     uint32_t n_entries = 0;
-    for_each_send(
-        geo, r0, rows, Hw, early_k_relay, [&](uint32_t, uint32_t, uint32_t, uint32_t dir, uint32_t n, uint32_t off) {
-            e_dir[n_entries] = dir;
-            e_end[n_entries] = off + n;
-            ++n_entries;
-        });
+    for_each_send(geo, r0, rows, Hw, [&](uint32_t, uint32_t, uint32_t, uint32_t dir, uint32_t n, uint32_t off) {
+        e_dir[n_entries] = dir;
+        e_end[n_entries] = off + n;
+        ++n_entries;
+    });
     // This cell's port per direction: link and mailbox slot from its rank among the cells sending that way.
     uint32_t link_of[2], mailbox_of[2];
     for (uint32_t dir = 0; dir < 2; ++dir) {

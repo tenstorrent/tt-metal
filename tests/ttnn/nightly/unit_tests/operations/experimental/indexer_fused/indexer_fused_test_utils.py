@@ -802,31 +802,46 @@ class IndexerCase:
             self.wq_b = quantize_like_device(wq_b, self.weight_dtype)
             self.tt_wq_b = create_ttnn_replicated(self.wq_b, self.mesh, dtype=self.weight_dtype, layout=self.layout)
 
-    def call(self, op=None):
+    def _weights(self):
+        return (
+            self.tt_hidden,
+            self.tt_qr,
+            self.tt_wk,
+            self.tt_k_norm_weight,
+            self.tt_k_norm_bias,
+            self.tt_wq_b,
+            self.tt_weights_proj,
+            self.tt_cache,
+        )
+
+    def _kwargs(self):
+        return dict(
+            layer_idx=self.layer,
+            num_layers=NUM_LAYERS,
+            sp_axis=self.sp_axis,
+            tp_axis=self.tp_axis,
+            epsilon=self.epsilon,
+            rope_tensors=self.tt_rope,
+            rotation=self.tt_rotation,
+            topology=self.topology,
+            num_links=self.num_links,
+            compute_kernel_config=self.compute_kernel_config,
+        )
+
+    def call(self, op=None, **overrides):
+        """The op on the case's tensors; `overrides` replaces or adds keyword arguments (output_tensors, ...)."""
         with oom_guard("op"):
             return (op or self.op)(
-                self.tt_hidden,
-                self.tt_qr,
-                self.tt_wk,
-                self.tt_k_norm_weight,
-                self.tt_k_norm_bias,
-                self.tt_wq_b,
-                self.tt_weights_proj,
-                self.tt_cache,
+                *self._weights(),
                 self.tt_slot,
                 self.tt_kv_actual,
                 self.tt_valid,
-                layer_idx=self.layer,
-                num_layers=NUM_LAYERS,
-                sp_axis=self.sp_axis,
-                tp_axis=self.tp_axis,
-                epsilon=self.epsilon,
-                rope_tensors=self.tt_rope,
-                rotation=self.tt_rotation,
-                topology=self.topology,
-                num_links=self.num_links,
-                compute_kernel_config=self.compute_kernel_config,
+                **{**self._kwargs(), **overrides},
             )
+
+    def scratch(self):
+        """A caller-owned exchange scratch for the case's calls (ttnn.experimental.indexer_fused_scratch_tensor)."""
+        return ttnn.experimental.indexer_fused_scratch_tensor(*self._weights(), **self._kwargs())
 
     def reference(self, chunk):
         kv, valid = self.schedule[chunk]

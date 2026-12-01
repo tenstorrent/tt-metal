@@ -132,16 +132,18 @@ void bind_indexer_fused_operation(nb::module_& mod) {
 
         Args:
             hidden_states (ttnn.Tensor): (1, 1, S, Hs) bfloat16 TILE, DRAM interleaved.
-            qr (ttnn.Tensor): (1, 1, S / G, Q), DRAM interleaved.
+            qr (ttnn.Tensor): (1, 1, S / G, Q) bfloat16, DRAM interleaved.
             wk (ttnn.Tensor): (Hs, 128), same dtype as wq_b.
-            k_norm_weight (ttnn.Tensor): (128,) TILE.
-            k_norm_bias (ttnn.Tensor): (128,) TILE.
+            k_norm_weight (ttnn.Tensor): (128,) bfloat16 TILE, DRAM interleaved.
+            k_norm_bias (ttnn.Tensor): (128,) bfloat16 TILE, DRAM interleaved.
             wq_b (ttnn.Tensor): (Q, H * 128), bfloat8_b or bfloat16.
-            weights_proj (ttnn.Tensor): (Hs, H).
+            weights_proj (ttnn.Tensor): (Hs, H) bfloat16.
             index_kv_cache (ttnn.Tensor): (U * L, 1, T_local, 128) bfloat8_b TILE in DRAM, written in place.
-            slot_idx (ttnn.Tensor): slot position (read on device).
-            kv_actual_global (ttnn.Tensor): KV length (read on device).
-            valid_global (ttnn.Tensor): valid length (read on device).
+            slot_idx (ttnn.Tensor): cache slot of the user, element 0 of a uint32 ROW_MAJOR DRAM interleaved tensor
+                (read on device).
+            kv_actual_global (ttnn.Tensor): global position of the chunk's first token, a multiple of 32 (read on
+                device, same format).
+            valid_global (ttnn.Tensor): global end of the chunk's valid tokens (read on device, same format).
 
         Keyword Args:
             layer_idx (int): layer written in the cache, 0 <= layer_idx < num_layers.
@@ -152,11 +154,14 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             rope_tensors (dict, optional): cos_matrix, sin_matrix, trans_matrix (bfloat16 TILE DRAM interleaved).
             rotation (ttnn.Tensor, optional): (128, 128) rotation, given together with rope_tensors.
             topology (ttnn.Topology): Linear or Ring. Defaults to Linear.
-            num_links (int, optional): fabric links per hop; all usable links when None.
-            compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi2, fp32 DEST.
+            num_links (int, optional): fabric links per hop, 1 or 2; the usable links up to 2 when None.
+            compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi2, fp32 DEST. HiFi2 or
+                higher and fp32_dest_acc_en=True are required.
             output_tensors (list of ttnn.Tensor or None, optional): preallocated [q, weights].
-            scratch_tensor (ttnn.Tensor, optional): exchange scratch of the call (ttnn.indexer_fused_scratch_tensor);
-                allocated per call when None.
+            scratch_tensor (ttnn.Tensor, optional): exchange scratch of the call
+                (ttnn.experimental.indexer_fused_scratch_tensor); allocated in L1 per call when None. A traced call
+                must pass one that outlives the trace: a per-call scratch is freed when the call returns, and replays
+                would write into whatever owns that L1 next.
 
         Returns:
             tuple[ttnn.Tensor, ttnn.Tensor]: q (1, H, S / G, 128) bfloat8_b and weights (1, 1, S / G, H) bfloat16.
@@ -221,9 +226,10 @@ void bind_indexer_fused_operation(nb::module_& mod) {
     ttnn::bind_function<"indexer_fused_scratch_tensor", "ttnn.experimental.">(
         mod,
         R"doc(
-        The exchange scratch tensor a call of ttnn.indexer_fused with these arguments uses (L1, height-sharded on the
-        call's A cells). Pass it as scratch_tensor to later calls with the same arguments to skip the per-call
-        allocation. Takes ttnn.indexer_fused's arguments and refuses what it refuses.
+        The exchange scratch tensor a call of ttnn.experimental.indexer_fused with these arguments uses (L1,
+        height-sharded on the call's A cells). Pass it as scratch_tensor to calls with the same arguments: it is
+        required when the call is traced, and saves the per-call allocation otherwise. Takes
+        ttnn.experimental.indexer_fused's arguments without the three position tensors and refuses what it refuses.
         )doc",
         &ttnn::experimental::indexer_fused_scratch_tensor,
         nb::arg("hidden_states"),
@@ -234,9 +240,6 @@ void bind_indexer_fused_operation(nb::module_& mod) {
         nb::arg("wq_b"),
         nb::arg("weights_proj"),
         nb::arg("index_kv_cache"),
-        nb::arg("slot_idx"),
-        nb::arg("kv_actual_global"),
-        nb::arg("valid_global"),
         nb::kw_only(),
         nb::arg("layer_idx"),
         nb::arg("num_layers"),
