@@ -31,7 +31,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
-from tiers import DEPRECATED_TIER_ALIASES, TIERS, Step, parts_plan, select_stages, stage_config  # noqa: E402
+from tiers import DEPRECATED_TIER_ALIASES, STEPS, TIERS, Step, parts_plan, select_stages, select_tests, stage_config  # noqa: E402
 
 ACCEPTED = set(TIERS) | set(DEPRECATED_TIER_ALIASES)
 
@@ -663,6 +663,38 @@ class TestStageOrder(unittest.TestCase):
         self.assertNotIn("retest", report["phases"])
         # A reset phase that only skipped stays SKIP (all_skip_stays_skip), not PASS.
         self.assertEqual([report["phases"][p]["status"] for p in ("reset_loop", "post_test_reset")], ["SKIP", "SKIP"])
+
+
+
+
+class TestSelectTests(unittest.TestCase):
+    def test_picks_a_named_test_and_named_bus_bar_steps(self):
+        full = TIERS["full"]
+        numeric = "numeric_pinpoint" in full.tests
+        cut, picked = select_tests(full, "busbar_burst1,busbar_chunk1m" + (",numeric_pinpoint" if numeric else ""))
+        self.assertEqual(picked, ("burst1", "chunk1m"))
+        self.assertEqual(cut.tests, ("numeric_pinpoint",) if numeric else ())
+        self.assertEqual(cut.load_mode, "full")
+
+    def test_busbar_alone_picks_every_step_and_keeps_load_mode(self):
+        cut, picked = select_tests(TIERS["weekly"], "busbar")
+        self.assertEqual(picked, STEPS)
+        self.assertEqual(cut.load_mode, "plain")
+
+    def test_no_bus_bar_name_turns_the_bus_bar_stage_off(self):
+        cut, picked = select_tests(TIERS["weekly"], "gddr_full")
+        self.assertEqual(picked, ())
+        self.assertEqual(cut.load_mode, "")
+
+    def test_a_tier_with_no_load_mode_refuses_bus_bar_names(self):
+        with self.assertRaises(ValueError) as cm:
+            select_tests(TIERS["flash"], "busbar")
+        self.assertIn("not in this tier", str(cm.exception))
+
+    def test_unknown_name_is_a_value_error_listing_the_tier(self):
+        with self.assertRaises(ValueError) as cm:
+            select_tests(TIERS["full"], "not_a_test")
+        self.assertIn("not in this tier", str(cm.exception))
 
 
 if __name__ == "__main__":

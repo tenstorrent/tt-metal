@@ -391,6 +391,29 @@ DEPRECATED_TIER_ALIASES: dict[str, str] = {
 }
 
 
+
+# every bus-bar step name the tiers can run (the union of BUSBAR_STEPS' Step names)
+STEPS = tuple(dict.fromkeys(s.name for steps in BUSBAR_STEPS.values() for s in steps))
+
+
+def select_tests(tier: Tier, only: str) -> tuple[Tier, tuple[str, ...]]:
+    """*tier* cut down to the tests named in *only* (comma-separated; --tests), and the bus-bar steps to run.
+
+    A name is one of the tier's tests or, when the tier loads the chips (load_mode), one bus-bar step as its check is
+    named (busbar_<step>, e.g. busbar_burst1); "busbar" is every step. A name the tier does not run is a ValueError
+    that lists what it does run. Naming no bus-bar step turns the bus-bar stage off (load_mode "")."""
+    names = [n for n in only.replace(" ", "").split(",") if n]
+    steps = (*("busbar", *(f"busbar_{s}" for s in STEPS)),) if tier.load_mode else ()
+    bad = [n for n in names if n not in tier.tests and n not in steps]
+    if bad or not names:
+        raise ValueError(
+            f"--tests {only!r}: {', '.join(bad) or 'no test named'} not in this tier; "
+            f"it runs: {', '.join((*tier.tests, *steps)) or 'no tests'}"
+        )
+    picked = tuple(s for s in STEPS if "busbar" in names or f"busbar_{s}" in names)
+    return replace(tier, tests=tuple(t for t in tier.tests if t in names), load_mode=tier.load_mode if picked else ""), picked
+
+
 STAGES = ("reset", "busbar", "links", "end", "eth")
 
 

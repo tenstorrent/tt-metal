@@ -82,7 +82,7 @@ from diag.snapshot_checks import validate_snapshot  # noqa: E402
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
 from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
-from tiers import BUSBAR_STEPS, DEPRECATED_TIER_ALIASES, TIERS, select_stages, stage_config  # noqa: E402
+from tiers import BUSBAR_STEPS, DEPRECATED_TIER_ALIASES, STEPS, TIERS, select_stages, select_tests, stage_config  # noqa: E402
 
 
 def build_diag_arg_parser() -> argparse.ArgumentParser:
@@ -182,6 +182,12 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="After a run that loaded the chips, clear the tray HSCs' fault latches once per HSC with PMBus "
         "CLEAR_FAULTS, none when any HSC reads OFF (default: report them and keep them as found).",
+    )
+    ap.add_argument(
+        "--tests",
+        help="Run only the named tests of the tier (comma-separated): a test name, or a bus-bar step as busbar_<step> "
+        f"(e.g. busbar_burst1, busbar_chunk1m; busbar_{STEPS[0]}, busbar_{STEPS[-1]}), or 'busbar' for all of them. "
+        "Like --stage-order, but by test name; the tier's own stage order still runs.",
     )
     ap.add_argument(
         "--stage-order",
@@ -371,6 +377,7 @@ def run_diag(
     bmc_password: str | None = None,
     hsc_clear: bool = False,
     stage_order: str | None = None,
+    tests: str | None = None,
     reset_gate: str | None = None,
     hook: str | None = None,
     stage_config: dict | None = None,
@@ -390,6 +397,13 @@ def run_diag(
     if tier not in TIERS:
         raise ValueError(f"unknown tier {tier!r}; expected one of: {', '.join(TIERS)}")
     plan = TIERS[tier]
+    busbar_steps: tuple | None = None  # --tests: the bus-bar steps to run, None keeps the mode's own
+    if tests is not None:
+        plan, picked = select_tests(plan, tests)
+        if picked:
+            full = BUSBAR_STEPS[plan.load_mode]
+            busbar_steps = tuple(s for s in full if s.name in picked)
+        log(f"--tests: running {', '.join(plan.tests) or 'no tests'}")
     if stage_order is not None:
         plan = select_stages(plan, stage_order)
         log(f"--stage-order: running {stage_order}")
@@ -593,7 +607,7 @@ def run_diag(
             busbar_phase.add(Check(name="busbar", status=SKIP, details="--skip-tests"))
         else:
             _start("busbar")
-            steps = cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
+            steps = busbar_steps or cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
             _guarded(
                 busbar_phase,
                 "busbar",
@@ -876,6 +890,13 @@ def main() -> int:
             select_stages(TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)], args.stage_order)
         except ValueError as e:
             ap.error(str(e))
+    if args.tests is not None:
+        if args.stage_order is not None:
+            ap.error("--tests and --stage-order both pick the tests: give one")
+        try:
+            select_tests(TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)], args.tests)
+        except ValueError as e:
+            ap.error(str(e))
     rc, _report = run_diag(
         tier=args.tier,
         dry_run=args.dry_run,
@@ -899,6 +920,7 @@ def main() -> int:
         bmc_password=args.bmc_password,
         hsc_clear=args.hsc_clear,
         stage_order=args.stage_order,
+        tests=args.tests,
         reset_gate=args.reset_gate,
         hook=args.hook,
         stage_config=cfg,
