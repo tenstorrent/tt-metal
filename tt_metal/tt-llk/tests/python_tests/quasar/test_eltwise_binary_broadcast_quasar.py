@@ -68,7 +68,7 @@ _BINARY_BROADCAST_EXPLICIT_FORMATS = [
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
 ]
 # Mixed 16-bit/32-bit pairs that WH/BH sweeps; the Quasar packer writes a 32-bit
-# output from a 32-bit Dest. Functional runs them on 32x32 tiles only.
+# output from a 32-bit Dest.
 _BINARY_BROADCAST_PERF_MIXED_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
@@ -102,8 +102,6 @@ def binary_broadcast_tile_dimensions(formats, broadcast_type, *, is_perf=False):
         if is_perf
         else SUPPORTED_TILE_SIZES
     )
-    if not is_perf and formats in _BINARY_BROADCAST_PERF_MIXED_FORMATS:
-        tile_sizes = [(32, 32)]
     return [
         list(tile_dims)
         for tile_dims in tile_sizes
