@@ -9,7 +9,8 @@
 #   serve_vllm.sh <log-name> [port] [vllm serve arguments ...]
 #
 #   HY4_VLLM_CLASS=engine HY4_VLLM_MODEL_ARGS='{"layers": 78, ...}' serve_vllm.sh g50v_serve 18770
-#   kill -TERM <pid of this script>     ONE SIGTERM: it is passed to vLLM's front process, whose engine process then
+#   kill -TERM <pid of this script>     ONE SIGTERM, at any time (before the server is ready it is HELD until it is: see
+#                                       stop() below): it is passed to vLLM's front process, whose engine process then
 #                                       ends its requests, releases the model (the class's release_persistent_capture)
 #                                       and closes the mesh; this script waits for the whole process group to be gone
 #                                       and only then releases the lock. Never kill -9 (vLLM itself force-kills its
@@ -180,11 +181,31 @@ setsid "${PRE[@]}" "$BUILD/python_env/bin/vllm" "${ARGS[@]}" >> "$log" 2>&1 < /d
 front=$!
 echo "[vllm] pid=$$ front=$front port=$PORT mock=$MOCK lock=$LOCK log=$log (SIGTERM to $$ ends it cleanly)"
 stopping=0
+ready() { curl -sf -m 2 "http://127.0.0.1:$PORT/health" > /dev/null 2>&1; }
 stop() {  # ONE SIGTERM to vLLM's front process; its engine process closes the device
     [ $stopping = 1 ] && return
     stopping=1
-    echo "==== $(date -u +%FT%TZ) serve_vllm.sh: SIGTERM to the front process $front" >> "$log"
-    kill -TERM "$front" 2>/dev/null
+    if ready; then
+        echo "==== $(date -u +%FT%TZ) serve_vllm.sh: SIGTERM to the front process $front" >> "$log"
+        kill -TERM "$front" 2>/dev/null
+        return
+    fi
+    # NOT READY YET: vLLM 0.33 loses a SIGTERM that arrives while its front waits for the engine to start. The front's
+    # start-up handler raises KeyboardInterrupt (entrypoints/launchers/api_server/entry.py run_server), the wait runs
+    # inside `with zmq_socket_ctx(...)` (v1/engine/utils.py launch_core_engines), and zmq_socket_ctx catches
+    # KeyboardInterrupt (utils/network_utils.py). Before the engine's hello is answered the front then waits for an
+    # engine that waits for the front (5 minutes, then VLLM_ENGINE_READY_TIMEOUT_S) and holds this lock; later in the
+    # build the signal is simply gone and the server comes up and serves (goal50/vllm3/NOTES.md section 5). And a build
+    # that has the device open is not to be interrupted anyway. So the ONE SIGTERM is HELD until /health answers (the
+    # front's serving handler is installed by then) or the front is gone by itself (a failed build).
+    echo "==== $(date -u +%FT%TZ) serve_vllm.sh: SIGTERM received before the server is ready: held until /health answers or the front $front is gone (the build is not interrupted)" >> "$log"
+    (
+        until ready || ! kill -0 "$front" 2>/dev/null; do sleep 2; done
+        if kill -0 "$front" 2>/dev/null; then
+            echo "==== $(date -u +%FT%TZ) serve_vllm.sh: the server is ready: the held SIGTERM goes to the front process $front" >> "$log"
+            kill -TERM "$front" 2>/dev/null
+        fi
+    ) &
 }
 trap stop TERM INT
 while kill -0 "$front" 2>/dev/null; do wait "$front"; status=$?; done
