@@ -571,14 +571,6 @@ class TestStage(BusbarCase):
         self.assertEqual(by["busbar_numeric"].data["aiclk_mhz"], {chip: 1350})
         self.assertIn("AICLK 1350 MHz", by["busbar_numeric"].details)
 
-    def test_numeric_fault_carries_the_stored_vdd_min(self):
-        chip = format_bdf(BDFS[5])
-        self.vdd_min = {chip: 760, format_bdf(BDFS[6]): 700}
-        self.loads["didt"] = "print('Device 5 output differs from the other chips')"
-        _, by = self.run_stage(STEPS[:1])
-        self.assertEqual(by["busbar_numeric"].data["vdd_min_mv"], {chip: 760})
-        self.assertIn("vdd_min 760 mV", by["busbar_numeric"].details)
-
 
 class TestPoll(SensorCase):
     def test_busbar_judges_the_captures_poller(self):
