@@ -33,6 +33,8 @@ struct SparseSDPAParams {
     // Output placement: interleaved, in DRAM (default) or L1.
     tt::tt_metal::MemoryConfig output_mem_config{
         tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
+    // KV staging into the op's free L1 (scaled FP8 kv; see kv_stage in sparse_sdpa_common.hpp).
+    bool stage_kv = true;
 };
 
 struct SparseSDPAInputs {

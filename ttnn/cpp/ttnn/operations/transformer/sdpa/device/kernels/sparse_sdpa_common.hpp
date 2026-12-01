@@ -6,16 +6,19 @@
 
 #include <stdint.h>
 
+#include "sparse_sdpa_tuning.hpp"
+
 // Host/device constants shared by the sparse-SDPA factory and JIT kernels. Keep this header free of host-only and
 // kernel-only dependencies so both compilation paths use the same protocol and packed-cache geometry.
 namespace sparse_sdpa {
 
 // Uniform dispatch values precede tensor-accessor metadata in each kernel's common arguments.
 namespace reader_common_arg {
-enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, END };
-}
+// KV_ROWS: kv's row count (its T), which bounds the KV staging (see kv_stage).
+enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, KV_ROWS, END };
+}  // namespace reader_common_arg
 namespace writer_common_arg {
-enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, Q_ADDRESS, END };
+enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, Q_ADDRESS, KV_ROWS, END };
 }
 
 constexpr uint32_t SCALE_BLOCK_WIDTH = 128;
@@ -108,10 +111,72 @@ constexpr uint32_t HEAD = 1;
 constexpr uint32_t TAIL = 2;
 }  // namespace seg_kind
 // Per-core runtime args (all three kernels). HEAD_C0 = first chunk of the HEAD segment (0 = none); TAIL_C1 = chunk
-// count of the TAIL segment (0 = none); PREV_NOC_X/Y = core i-1 (HEAD destination).
+// count of the TAIL segment (0 = none); PREV_NOC_X/Y = core i-1 (HEAD destination); STAGE_CORE_INDEX = this core's
+// index in the KV staging (see kv_stage below).
 namespace split_rt_arg {
-enum : uint32_t { TOK_START = 0, TOK_COUNT, HEAD_C0, TAIL_C1, PREV_NOC_X, PREV_NOC_Y, END };
+enum : uint32_t { TOK_START = 0, TOK_COUNT, HEAD_C0, TAIL_C1, PREV_NOC_X, PREV_NOC_Y, STAGE_CORE_INDEX, END };
 }
+
+// KV staging (scaled FP8 KV). Most picks of a call repeat: a GLM-5.3 layer reads 160 x 2048 picks per chip from
+// 10K-110K distinct rows. Before attention the op copies the hottest BLOCK-row blocks of the picks' logical rows into
+// the free L1 of its cores and gathers the picks inside them from there; the rest still come from DRAM, so the output
+// does not depend on the staging. Knobs: sparse_sdpa_tuning.hpp.
+//   1. Every SAMPLER_STRIDE-th reader posts the blocks of SAMPLES picks of its first token to core 0 (SAMPLES_SEM).
+//   2. Core 0 picks the blocks (BlockPlan), sends the staged block list to every core, then its length + 1 (PLAN_SEM).
+//      Each RISC maps logical block -> staged block in its own local memory (KvStage::table).
+//   3. Each core's reader and writer copy its runs of the staged blocks (KvStage), then count in on core 0
+//   (STAGED_SEM),
+//      which sets LIVE_SEM on every core; attention starts after it.
+namespace kv_stage {
+// Rows of one DRAM bank copied per read (a run). A run group's num_banks * run logical rows must map to consecutive
+// physical pages, so in a block-cyclic cache they must lie inside one block of chunk_local rows.
+constexpr uint32_t run_rows(bool block_cyclic, uint32_t chunk_local, uint32_t num_banks) {
+    uint32_t r = tuning::MAX_RUN_ROWS;
+    while (block_cyclic && r > 1 && chunk_local % (num_banks * r) != 0) {
+        r /= 2;
+    }
+    return r;
+}
+constexpr uint32_t BLOCK = 1u << tuning::BLOCK_SHIFT;  // logical rows per staged block
+constexpr uint32_t MAX_BLOCKS = 1024;                  // KvStage::table entries (a power of two)
+constexpr uint8_t NOT_STAGED = 0xff;  // table entry of a block in DRAM (NOT_STAGED * BLOCK is past any staging)
+constexpr uint32_t MAX_STAGED_BLOCKS = NOT_STAGED - 1;
+// The staging can run: whole run groups per block, and a block-cyclic chunk holds whole run groups.
+constexpr bool supported(bool block_cyclic, uint32_t chunk_local, uint32_t num_banks) {
+    const uint32_t group = num_banks * run_rows(block_cyclic, chunk_local, num_banks);
+    return group > 0 && BLOCK % group == 0 && (!block_cyclic || chunk_local % group == 0);
+}
+// Front of the staging CB: a sample slot per sampler and a scratch one ([0] count, then 16-bit blocks), then the staged
+// block list; the staged rows follow.
+constexpr uint32_t SLOT_BYTES = (4 + tuning::SAMPLES * 2 + 15) / 16 * 16;
+constexpr uint32_t sampling_cores(uint32_t num_cores) {
+    return (num_cores + tuning::SAMPLER_STRIDE - 1) / tuning::SAMPLER_STRIDE;
+}
+constexpr uint32_t list_offset(uint32_t num_cores) { return (sampling_cores(num_cores) + 1) * SLOT_BYTES; }
+constexpr uint32_t meta_bytes(uint32_t num_cores) {
+    return (list_offset(num_cores) + MAX_STAGED_BLOCKS * 2 + 63) / 64 * 64;
+}
+// Staging rows per core that a CB of `pages` slots holds after the metadata, whole runs only.
+constexpr uint32_t core_rows(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run) {
+    if (pages == 0 || slot_bytes == 0 || run == 0) {
+        return 0;
+    }
+    const uint32_t meta_pages = (meta_bytes(num_cores) + slot_bytes - 1) / slot_bytes;
+    return pages > meta_pages ? (pages - meta_pages) / run * run : 0;
+}
+// Whole blocks of a cache of kv_rows rows (0 when it has too many to stage: the partial last block and the sentinel
+// entry MAX_BLOCKS - 1 must stay in the table).
+constexpr uint32_t blocks_of(uint32_t kv_rows) { return kv_rows / BLOCK + 2 <= MAX_BLOCKS ? kv_rows / BLOCK : 0; }
+constexpr uint32_t cap_blocks(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run) {
+    const uint32_t b = core_rows(pages, slot_bytes, num_cores, run) * num_cores / BLOCK;
+    return b < MAX_STAGED_BLOCKS ? b : MAX_STAGED_BLOCKS;
+}
+constexpr uint32_t SAMPLES_SEMAPHORE_ID = 1;  // core 0: samplers whose samples landed
+constexpr uint32_t STAGED_SEMAPHORE_ID = 2;   // core 0: cores whose copy landed
+constexpr uint32_t WRITER_SEMAPHORE_ID = 3;   // local: the writer's runs landed
+constexpr uint32_t PLAN_SEMAPHORE_ID = 4;     // staged block count + 1 (set by core 0 after the list)
+constexpr uint32_t LIVE_SEMAPHORE_ID = 5;     // 1 once every core's copy landed (set by core 0)
+}  // namespace kv_stage
 // Values the HEAD sender adds to core i-1's semaphore.
 constexpr uint32_t SPLIT_PARTIAL_EMPTY = 1;  // the HEAD had no active chunk (sentinel tail): nothing to merge
 constexpr uint32_t SPLIT_PARTIAL_VALID = 2;
@@ -145,7 +210,13 @@ enum : uint32_t {
     CB_KREQ,
     CB_KACK,
     SPLIT_K,
-    FUSED_DEQUANT,  // scaled KV without sink: compute fuses tilize x scale (FP16 scale tiles)
+    FUSED_DEQUANT,     // scaled KV without sink: compute fuses tilize x scale (FP16 scale tiles)
+    STAGE_PAGES,       // KV staging CB pages per core, metadata included (0: no staging; see kv_stage)
+    STAGE_SLOT_BYTES,  // L1 stride of the staging slots
+    STAGE_NUM_CORES,   // cores holding staged rows (all of the op's cores)
+    CB_STAGE,          // the staging slots
+    STAGE_NUM_BANKS,   // kv's DRAM banks (its pages are dealt round-robin over them)
+    GATHER_SLABS,      // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
     END,
 };
 }  // namespace reader_ct_arg
@@ -187,6 +258,11 @@ enum : uint32_t {
     CB_MERGE_CTRL,
     FUSED_DEQUANT,
     Q_ELEM_BYTES,
+    STAGE_PAGES,
+    STAGE_SLOT_BYTES,
+    STAGE_NUM_CORES,
+    CB_STAGE,
+    STAGE_NUM_BANKS,
     END,
 };
 }  // namespace writer_ct_arg
