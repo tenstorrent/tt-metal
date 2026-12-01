@@ -678,7 +678,8 @@ Result conv2d_L1(
     const auto compute_grid_size = device->compute_with_storage_grid_size();
 
     // The Quasar matmul has no width-sharded in0 path, so a 1x1 conv cannot run on a width-sharded input (e.g. a
-    // 2x1 grid, where max_pool2d picks WIDTH_SHARDED). Move it to DRAM and auto-shard as for an interleaved input.
+    // 2x1 grid, where max_pool2d picks WIDTH_SHARDED). Move it to DRAM interleaved; the conv then runs as an
+    // interleaved matmul, like a 1x1 conv on an interleaved input.
     if (mm_conv && !conv_config.shard_layout.has_value() && input_tensor.is_sharded() &&
         input_tensor.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
         Tensor interleaved_input =
