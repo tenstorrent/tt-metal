@@ -189,14 +189,16 @@ You start with no memory of earlier steps. Everything you need is in the brief a
    check, per step and end to end, compares against the reference's full-precision numerics (`native`); the
    official arithmetic only measures the margin (F128). A check that fails only because the device skips such a
    rounding is not a reason to add it: report the check, its value and its limit.
-18. Galaxy power limit (owner 2026-10-30, narrowed 2026-11-18; main's convention 2026-11-30): on a Galaxy (any box
-   whose chips sit in a Galaxy chassis, e.g. galaxy_8x4) matmuls only stay within 110 Tensix cores of a chip (the
-   chassis' supply trips on a matmul's current step, di/dt): the matmul program configs (cap the grid, e.g. 11 x 10 =
-   110) and `max_grid` only on fused ops that contain matmuls (sparse SDPA, indexer scores, grouped matmuls, the MoE
-   engines). Every other op (data movement, CCLs, eltwise, norms, non-matmul fork kernels, new kernels) runs on the
-   full 120-core grid (`NONMM_MAX_CORES=0`); never fork an op only to cap its grid. A sub-device region is the
-   exception: an op inside one stays on that sub-device's cores. Take the matmul limit from the model's settings
-   (`MAX_WORKER_CORES`), never a literal. When you add or change an op, report how many cores it runs on.
+18. Galaxy power limit (owner 2026-12-01, replaces every earlier wording): on a Galaxy (any box whose chips sit in a
+   Galaxy chassis, e.g. galaxy_8x4) AT MOST 110 TENSIX CORES OF A CHIP MAY RUN MATMUL AT THE SAME TIME (the chassis'
+   supply trips on a matmul's current step, di/dt). Nothing else is capped: 110 cores on matmuls while the other cores
+   run CCL / data movement / eltwise concurrently is fine. A matmul-only program (the matmul program configs, grouped
+   matmul) stays within 110 cores (e.g. 11 x 10); a fused op caps ONLY the cores that run its matmul phases, its other
+   roles (readers, writers, softmax, top-k, CCL / fabric ports, combine) may use the full 120-core grid; never cap a
+   whole fused op because it contains matmuls, never cap non-matmul work, never fork an op only to cap its grid. A
+   sub-device region is the exception: an op inside one stays on that sub-device's cores. Take the matmul limit from
+   the model's settings (`MAX_WORKER_CORES`), never a literal. When you add or change an op, report its core map
+   (role -> cores, how many run matmul).
 19. Galaxy resets (2026-10-31, FIX.15): never run a single-card device job (`--device N|auto`, `tt-probe.sh
    --device`) on a Galaxy whose mesh the run depends on, unless the brief says so: if it hangs, the safe runner resets
    that card alone, its Ethernet re-trains alone, and the 8x4 mesh no longer opens (cluster discovery fails) until the

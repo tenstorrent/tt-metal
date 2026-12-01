@@ -1814,3 +1814,9 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   the P1.6c boundary: reword the rule in SKILL.md / bringup-engineer.md / tt/settings.py / tt/cores.py ("cores running
   matmul compute <= 110; a fused op's non-matmul roles may use the full 12x10"), add results/P1.7_fork_review.md.
 - 09:2x OWNER: keep the MoE fork for now but minimize deltas vs main (take main's mechanism wherever it exists, e.g. the int32 snap form; drains already main's). Note OV-99 (P1.7, MB.P9): final delta table with the upstream change that would retire each.
+- 09:24 P1.6c PASS -> 8e204ab8c6c, ACCEPTED (topk_large_indices on main's LLK, K'512 path + DS41-416 kept; k 2048 now
+  bit-identical to stock; no rung regresses). Step 6 done. Paused before P1.7 and applied: P1.6d (OWNER: eradicate every
+  core cap that is not a matmul cap: at most 110 cores run matmul at the same time) inserted, P1.7 deps -> P1.6d; rule 18
+  of bringup-engineer.md and the skill rewritten to the owner's wording; results/P1.7_fork_review.md;
+  results/ENGRAM_compress_study.md (owner question: LZ4 not worth it; 212 B Huffman slots -46 GB lossless +2-4 ms wall;
+  biggest lever: ENGRAM_DEVICE=on without building the host tables, ~-209 GB). validate: valid. Resume --until P1.8.
