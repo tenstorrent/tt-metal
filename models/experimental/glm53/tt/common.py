@@ -217,7 +217,8 @@ def decode_mm_ds(ctx, x: ttnn.Tensor, w_ds: ttnn.Tensor, n: int, dtype=ttnn.bflo
         )
         k_pc = k // TILE // nc
         pc = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
-            in0_block_w=max(d for d in range(1, 9) if k_pc % d == 0),
+            # weight CB ~ in0_block_w x per_core_N tiles: keep it in L1 for wide outputs (the LM head's 101 tiles / core)
+            in0_block_w=max(d for d in range(1, 9) if k_pc % d == 0 and d * padded // TILE // nc <= 128),
             per_core_M=1,
             per_core_N=padded // TILE // nc,
             fused_activation=None,
@@ -232,6 +233,89 @@ def decode_mm_ds(ctx, x: ttnn.Tensor, w_ds: ttnn.Tensor, n: int, dtype=ttnn.bflo
     out = ttnn.to_memory_config(y, DRAM)
     ttnn.deallocate(y)
     return out
+
+
+# ---- the decode step's residual row (after DeepSeek V4.1's decode layout) ----
+# The residual stream is one ROW_MAJOR [1, 1, 1, D] row, WIDTH_SHARDED in L1 over ROW_CORES cores (shards of D / 16):
+# ``sharded_rmsnorm`` norms it in place (folding in the previous sublayer's output as its fused residual add) and
+# ``width_sharded_all_reduce`` reduces the sublayers' partial rows straight into that layout -- no 32-row tile
+# padding, no DRAM round trip. The grid is the 2 x 8 the DRAM-sharded decode matmuls stream a K = D activation from,
+# so a norm's TILE output in ``row_tile_mem`` feeds them with no reshard.
+ROW_CORES = 16
+
+
+def row_mem(ctx, d: int) -> ttnn.MemoryConfig:
+    """The residual row's memory config: [1, d] WIDTH_SHARDED, shard [1, d / ROW_CORES] on cores (0..7, 0..1)."""
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, ROW_CORES // 8 - 1))})
+    spec = ttnn.ShardSpec(grid, (1, d // ROW_CORES), ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
+
+
+def row_tile_mem(ctx, d: int) -> ttnn.MemoryConfig:
+    """The same cores holding the row as one tile row [32, d / ROW_CORES] each (a norm's TILE output, the
+    DRAM-sharded matmul's activation spec)."""
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, ROW_CORES // 8 - 1))})
+    spec = ttnn.ShardSpec(grid, (TILE, d // ROW_CORES), ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
+
+
+def to_row(ctx, t: ttnn.Tensor) -> ttnn.Tensor:
+    """Row 0 of a [1, 1, 32, D] TILE tensor (any memory) -> the residual row layout."""
+    d = t.shape[-1]
+    if t.memory_config().is_sharded():
+        t = ttnn.to_memory_config(t, DRAM)
+    r = ttnn.to_layout(ttnn.slice(t, (0, 0, 0, 0), (1, 1, 1, d)), RM, memory_config=DRAM)
+    return ttnn.to_memory_config(r, row_mem(ctx, d))
+
+
+def row_all_reduce(ctx, partial: ttnn.Tensor) -> ttnn.Tensor:
+    """A sublayer's partial sum ([1, 1, 32, D] TILE, row 0) -> its all-reduce as a residual row."""
+    r = to_row(ctx, partial)
+    if ctx.tp == 1:
+        return r
+    return ttnn.experimental.deepseek.width_sharded_all_reduce(
+        r, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear
+    )
+
+
+def row_norm(x_row, gamma, eps: float, residual=None, memory_config=None, layout=RM) -> ttnn.Tensor:
+    """``sharded_rmsnorm`` of the residual row (``x_row += residual`` in place first, when given) -> ``layout`` in
+    ``memory_config`` (default DRAM). ``gamma`` is [1, 1, 1, D] bf16 TILE, DRAM interleaved."""
+    return ttnn.experimental.deepseek.sharded_rmsnorm(
+        x_row,
+        gamma,
+        epsilon=eps,
+        memory_config=memory_config or DRAM,
+        output_layout=layout,
+        residual=residual,
+    )
+
+
+class DecodeLinear:
+    """``x @ w`` for one tile row with ``w`` held DRAM WIDTH_SHARDED (``dram_sharded_weight``), made once at build: each
+    DRAM bank streams its slab to its own reader core, ~250 GB/s on Wormhole against ~180 for the interleaved 1D
+    multicast matmul. It computes on at most 16 cores, so it pays only at HiFi2 or below and for moderate N per core
+    (at HiFi4 a 4096 x 6144 runs ~200 us, compute bound; the 38720-wide LM head ~2.3 ms). ``free_src`` frees the interleaved ``w`` once the sharded copy exists (decode-only weights).
+    Falls back to ``decode_mm`` on ``w`` when the shape has no DRAM-sharded split (or GLM_PP_DRAM_SHARDED=0)."""
+
+    MIN_CORES = 8  # the DRAM-sharded matmul computes on (rows x cols) <= 16 cores: below 8 it is compute bound
+
+    def __init__(self, ctx, w: ttnn.Tensor, ckc=None, free_src: bool = False):
+        self.ctx, self.ckc, self.n = ctx, ckc, w.shape[-1]
+        k, n, banks = w.shape[-2], w.shape[-1], _dram_banks(ctx)
+        split = _ds_cores(k // TILE, -(-n // (TILE * banks)) * banks)
+        ok = split is not None and split[0] * split[1] >= self.MIN_CORES
+        self.w_ds = dram_sharded_weight(ctx, w) if ok else None
+        self.w = w
+        if self.w_ds is not None and free_src:
+            ttnn.deallocate(w)
+            self.w = None
+
+    def __call__(self, x: ttnn.Tensor, dtype=ttnn.bfloat16) -> ttnn.Tensor:
+        """x [1, 1, 32, K] TILE -> [1, 1, 32, N] TILE DRAM interleaved."""
+        if self.w_ds is not None:
+            return decode_mm_ds(self.ctx, x, self.w_ds, self.n, dtype=dtype, ckc=self.ckc)
+        return decode_mm(self.ctx, x, self.w, dtype=dtype, ckc=self.ckc)
 
 
 def _largest_divisor(n: int, cap: int) -> int:
@@ -298,10 +382,15 @@ def norm_gamma_rm(gamma: torch.Tensor) -> torch.Tensor:
     return gamma.reshape(1, 1, -1, TILE)
 
 
-def decode_rms_norm(ctx, x: ttnn.Tensor, gamma_rm: ttnn.Tensor, eps: float) -> ttnn.Tensor:
-    """RMSNorm of one tile row ([1, 1, 32, w] TILE) over 16 cores, width-sharded in L1 (ttnn's interleaved norm runs
-    a single tile row on one core; the Blackhole port spread its decode norms the same way)."""
-    w = x.shape[-1]
+def residual_mem(ctx, w: int) -> ttnn.MemoryConfig:
+    """The decode step's residual-stream layout (after DeepSeek V4.1's decode, which keeps activations sharded in L1
+    between ops): one tile row ``[1, 1, 32, w]`` WIDTH_SHARDED over the 16 cores ``decode_rms_norm`` computes on --
+    the same spec ``decode_mm_ds`` streams a K = ``w`` activation from, so norm -> matmul and add -> norm need no
+    reshard and no DRAM round trip."""
+    return _norm_cfg(ctx, w)[0]
+
+
+def _norm_cfg(ctx, w: int):
     key = (w, ctx.device.compute_with_storage_grid_size().x)
     if key not in _NORM_CFG:
         tiles = w // TILE
@@ -323,7 +412,14 @@ def decode_rms_norm(ctx, x: ttnn.Tensor, gamma_rm: ttnn.Tensor, eps: float) -> t
             inplace=False,
         )
         _NORM_CFG[key] = (mem, pc)
-    mem, pc = _NORM_CFG[key]
+    return _NORM_CFG[key]
+
+
+def decode_rms_norm(ctx, x: ttnn.Tensor, gamma_rm: ttnn.Tensor, eps: float, sharded_out: bool = False) -> ttnn.Tensor:
+    """RMSNorm of one tile row ([1, 1, 32, w] TILE) over 16 cores, width-sharded in L1 (ttnn's interleaved norm runs
+    a single tile row on one core: ~190 us at w = 6144, vs ~13 here). ``x`` may already be in ``residual_mem``;
+    ``sharded_out`` leaves the result there too (else DRAM interleaved)."""
+    mem, pc = _norm_cfg(ctx, x.shape[-1])
     y = ttnn.rms_norm(
         ttnn.to_memory_config(x, mem),
         epsilon=eps,
@@ -332,7 +428,11 @@ def decode_rms_norm(ctx, x: ttnn.Tensor, gamma_rm: ttnn.Tensor, eps: float) -> t
         memory_config=mem,
         compute_kernel_config=ctx.hifi4,
     )
-    return ttnn.to_memory_config(y, DRAM)
+    if sharded_out:
+        return y
+    out = ttnn.to_memory_config(y, DRAM)
+    ttnn.deallocate(y)
+    return out
 
 
 def to_tile(x: ttnn.Tensor, dtype=None) -> ttnn.Tensor:

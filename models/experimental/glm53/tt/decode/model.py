@@ -34,9 +34,17 @@ from typing import Callable, Optional
 import torch
 
 import ttnn
-from models.experimental.glm53.tt.common import DRAM, RM, TL, TPContext, WeightLoader
+from models.experimental.glm53.tt.common import (
+    DRAM,
+    RM,
+    TL,
+    TPContext,
+    WeightLoader,
+    row_mem,
+    row_norm,
+)
 from models.experimental.glm53.tt.decode.attention import DecodeStep, IndexerState
-from models.experimental.glm53.tt.decode.decoder_layer import GLM53DecoderLayer
+from models.experimental.glm53.tt.decode.decoder_layer import GLM53DecoderLayer, flush
 
 L1 = ttnn.L1_MEMORY_CONFIG
 TILE = 32
@@ -68,6 +76,56 @@ def _l1_zeros(ctx: TPContext, shape, dtype) -> ttnn.Tensor:
     return ttnn.from_torch(
         torch.zeros(shape), dtype=dtype, layout=RM, device=ctx.device, memory_config=L1, mesh_mapper=ctx.replicate()
     )
+
+
+def argmax_constants(ctx: TPContext, vocab_local: int) -> tuple[ttnn.Tensor, None]:
+    """For :func:`vocab_sharded_argmax`: each chip's first vocab id ``[1, 1, 1, 1]`` (fp32 TILE, per chip)."""
+    tp = ctx.tp
+    offset = ttnn.from_torch(
+        (torch.arange(tp, dtype=torch.float32) * vocab_local).reshape(tp, 1, 1, 1),
+        dtype=ttnn.float32,
+        layout=TL,
+        device=ctx.device,
+        memory_config=DRAM,
+        mesh_mapper=ctx.shard(0),
+    )
+    return offset, None
+
+
+def vocab_sharded_argmax(ctx: TPContext, lg: ttnn.Tensor, offset: ttnn.Tensor, _unused=None) -> ttnn.Tensor:
+    """Argmax of logits vocab-sharded over the stage (``lg`` this chip's ``[1, 1, 1, V / tp]`` TILE) -> the global token
+    ``[1, 1, 1, 1]`` int32 RM, replicated.
+
+    Two levels: each chip takes the max of its shard and its global index, one all-gather swaps the ``tp`` pairs, and
+    the first chip holding the largest max wins -- the global argmax with its first-index tie-break, without gathering
+    the logits (a 154,880-wide row: ~490 us of gather, slice, untilize and argmax)."""
+    v = lg.shape[-1]
+    rm = ttnn.to_layout(lg, RM, memory_config=DRAM)
+    idx = ttnn.argmax(rm, dim=3, keepdim=True)  # [1, 1, 1, 1] uint32
+    if ctx.tp == 1:
+        return ttnn.typecast(idx, ttnn.int32)
+    tp = ctx.tp
+    # the max as [V / 32, 32] tiles: a row-wise max spreads over the cores (a [1, V] row's max runs on one, ~200 us)
+    blk = ttnn.to_layout(ttnn.reshape(rm, (1, 1, v // TILE, TILE)), TL, memory_config=DRAM)
+    val = ttnn.max(ttnn.max(blk, dim=3, keepdim=True), dim=2, keepdim=True)  # [1, 1, 1, 1]
+    val = ttnn.typecast(val, ttnn.float32)
+    gidx = ttnn.add(ttnn.typecast(ttnn.to_layout(idx, TL), ttnn.float32), offset)  # exact below 2^24
+    pair = ttnn.all_gather(
+        ttnn.concat([val, gidx], dim=3),
+        dim=1,
+        cluster_axis=1,
+        topology=ttnn.Topology.Linear,
+        memory_config=DRAM,
+    )  # [1, tp, 1, 2]: (max, global index) per chip
+    lane = lambda i, c: ttnn.slice(pair, (0, i, 0, c), (1, i + 1, 1, c + 1))  # [1, 1, 1, 1]
+    vals = [lane(i, 0) for i in range(tp)]
+    best = vals[0]
+    for v_i in vals[1:]:
+        best = ttnn.maximum(best, v_i)
+    tok = lane(tp - 1, 1)
+    for i in range(tp - 2, -1, -1):  # the first lane holding the max wins
+        tok = ttnn.where(ttnn.eq(vals[i], best), lane(i, 1), tok)
+    return ttnn.to_layout(ttnn.typecast(tok, ttnn.int32), RM)
 
 
 class GLM53DecodeStage:
@@ -127,33 +185,43 @@ class GLM53DecodeStage:
             self.embed = load("embed", model_src.embedding, layout=RM)  # [V, D] bf16 RM, replicated
         if last:
             self.final_norm = load("norm", lambda: model_src.final_norm().float().reshape(1, 1, 1, -1))
-            self.lm_head = load(
-                "lm_head", lambda: model_src.lm_head().t(), dtype=ttnn.bfloat8_b, shard_dim=-1
-            )  # [D, V / tp] per chip
+            # [D, V / tp] per chip, interleaved: the 72-core 1D matmul (~1.3 ms) beats the 12-core DRAM-sharded one
+            # (~2.3 ms, compute bound at 101 output tiles per core)
+            self.lm_head = load("lm_head", lambda: model_src.lm_head().t(), dtype=ttnn.bfloat8_b, shard_dim=-1)
+            self.vocab_local = self.lm_head.shape[-1]
+            self.vocab_offset, _ = argmax_constants(ctx, self.vocab_local)
 
     def embed_token(self, pkt: ttnn.Tensor) -> ttnn.Tensor:
-        """The packet's token -> its embedding, bf16 TILE [1, 1, 32, D] (row 0)."""
+        """The packet's token -> its embedding as the residual row (:func:`~..common.row_mem`)."""
         tok = ttnn.reshape(ttnn.typecast(ttnn.slice(pkt, (0, 0, 0, 0), (1, 1, 1, 1)), ttnn.uint32), (1, 1))
         e = ttnn.reshape(ttnn.embedding(tok, self.embed, layout=RM, dtype=ttnn.bfloat16), (1, 1, 1, self.hidden))
-        return ttnn.to_layout(ttnn.pad(e, [(0, 0), (0, 0), (0, TILE - 1), (0, 0)], 0.0), TL, memory_config=DRAM)
+        return ttnn.to_memory_config(e, row_mem(self.ctx, self.hidden))
 
-    def run_layers(self, x: ttnn.Tensor, step: DecodeStep, idx_in: Optional[ttnn.Tensor] = None) -> ttnn.Tensor:
+    def run_layers(
+        self, x: ttnn.Tensor, step: DecodeStep, idx_in: Optional[ttnn.Tensor] = None
+    ) -> tuple[ttnn.Tensor, Optional[ttnn.Tensor]]:
+        """The stage's layers on the residual row ``x`` (updated in place) -> ``(x, pending)``: the last MLP output
+        is not yet added (the final norm or ``flush`` adds it)."""
         if self.mirror is not None:
             self.mirror.ingest(idx_in, step)
+        pending = None
         for layer in self.layers:
-            x = layer.forward(x, step)
-        return x
+            x, pending = layer.forward_row(x, pending, step)
+        return x, pending
 
-    def next_packet(self, x: ttnn.Tensor, pkt: ttnn.Tensor, zeros: ttnn.Tensor) -> ttnn.Tensor:
-        """Last stage: final norm -> LM head -> all-gathered logits -> argmax; ``[argmax, pos + 1, 0 ...]`` int32 RM
-        in L1."""
+    def next_packet(
+        self, x: ttnn.Tensor, pending: Optional[ttnn.Tensor], pkt: ttnn.Tensor, zeros: ttnn.Tensor
+    ) -> ttnn.Tensor:
+        """Last stage: final norm -> LM head -> argmax; ``[argmax, pos + 1, 0 ...]`` int32 RM in L1.
+
+        The argmax is two-level: each chip takes the max of its vocab shard and its (global) index, one all-gather
+        swaps the ``tp`` pairs, and the first chip holding the largest max wins -- the global argmax with its
+        first-index tie-break, without gathering the logits."""
         ctx = self.ctx
-        h = ttnn.rms_norm(x, epsilon=self.cfg.rms_norm_eps, weight=self.final_norm, compute_kernel_config=ctx.hifi4)
+        h = row_norm(x, self.final_norm, self.cfg.rms_norm_eps, residual=pending, layout=TL)  # [1, 1, 1(32), D]
         lg = ttnn.matmul(h, self.lm_head, compute_kernel_config=ctx.hifi2, memory_config=DRAM)  # [1, 1, 32, V / tp]
-        if ctx.tp > 1:
-            lg = ttnn.all_gather(lg, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear, memory_config=DRAM)
-        lg = ttnn.to_layout(ttnn.slice(lg, (0, 0, 0, 0), (1, 1, 1, lg.shape[-1])), RM, memory_config=DRAM)
-        tok = ttnn.typecast(ttnn.argmax(lg, dim=3, keepdim=True), ttnn.int32)  # [1, 1, 1, 1]
+        lg = ttnn.slice(lg, (0, 0, 0, 0), (1, 1, 1, self.vocab_local))  # row 0
+        tok = vocab_sharded_argmax(ctx, lg, self.vocab_offset)
         pos_f = ttnn.typecast(ttnn.to_layout(ttnn.slice(pkt, (0, 0, 0, 1), (1, 1, 1, 2)), TL), ttnn.float32)
         nxt = ttnn.to_layout(ttnn.typecast(ttnn.add(pos_f, 1.0), ttnn.int32), RM)
         return ttnn.concat([tok, nxt, zeros], dim=3, memory_config=L1)
@@ -177,13 +245,16 @@ class _StageTrace:
             self.d2h.set_page_size(PACKET * 4)
         self.send = self.recv = None  # to / from the next / previous stage
         self.loop_send = self.loop_recv = None  # last -> first (the token loop)
-        self.trace: dict[str, int] = {}
+        self.trace: dict[tuple[bool, bool], int] = {}
 
-    def graph(self, form: str) -> None:
-        """One step: receive, run the layers, send. ``form``: ``host`` or ``loop`` (see the module docstring)."""
+    def graph(self, form: tuple[bool, bool]) -> None:
+        """One step: receive, run the layers, send. ``form = (recv_loop, send_loop)``: whether stage 0 takes its packet
+        from the last stage (else the host wrote it) and whether the last stage sends the next packet back to stage 0
+        (see the module docstring). A single-stage pipeline uses both halves."""
+        recv_loop, send_loop = form
         st = self.stage
         if st.first:
-            if form == "loop":
+            if recv_loop and self.loop_recv is not None:  # single stage: the last step already copied it in
                 ttnn.experimental.recv_direct_async(self.pkt, self.loop_recv)
             x = st.embed_token(self.pkt)
         else:
@@ -191,31 +262,40 @@ class _StageTrace:
             ttnn.experimental.recv_direct_async(self.pkt, self.recv)
             if self.idx_in is not None:
                 ttnn.experimental.recv_direct_async(self.idx_in, self.recv)
-            x = ttnn.to_layout(
-                ttnn.pad(self.row_in, [(0, 0), (0, 0), (0, TILE - 1), (0, 0)], 0.0), TL, memory_config=DRAM
-            )
+            x = ttnn.to_memory_config(self.row_in, row_mem(st.ctx, st.hidden))  # a copy: the layers update it
         step = DecodeStep.from_packet(st.cfg, self.pkt, st.tables)
-        x = st.run_layers(x, step, self.idx_in)
+        x, pending = st.run_layers(x, step, self.idx_in)
         if st.last:
-            nxt = st.next_packet(x, self.pkt, self.zeros)
+            nxt = st.next_packet(x, pending, self.pkt, self.zeros)
             ttnn.experimental.send_async_d2h(ttnn.reshape(nxt, (1, PACKET)), self.d2h)
-            if form == "loop":
-                ttnn.experimental.send_direct_async(nxt, self.loop_send)
+            if send_loop:
+                if self.loop_send is None:  # single stage (no fabric link to itself): the next step's packet in place
+                    ttnn.copy(nxt, self.pkt)
+                else:
+                    ttnn.experimental.send_direct_async(nxt, self.loop_send)
         else:
-            row = ttnn.to_layout(ttnn.slice(x, (0, 0, 0, 0), (1, 1, 1, st.hidden)), RM, memory_config=L1)
+            last_layer = st.layers[-1]
+            flush(x, pending, last_layer.input_norm, last_layer.eps)
+            row = ttnn.to_memory_config(x, L1)  # the residual row, interleaved for the socket
             ttnn.experimental.send_direct_async(row, self.send)
             ttnn.experimental.send_direct_async(self.pkt, self.send)
             if st.export is not None:
                 ttnn.experimental.send_direct_async(st.export.flat, self.send)
 
-    def capture(self, form: str) -> None:
+    def forms(self) -> list[tuple[bool, bool]]:
+        """The forms this stage is ever run in."""
+        recv = [False, True] if self.stage.first else [False]
+        send = [False, True] if self.stage.last else [False]
+        return [(r, s) for r in recv for s in send]
+
+    def capture(self, form: tuple[bool, bool]) -> None:
         device = self.stage.ctx.device
         tid = ttnn.begin_trace_capture(device, cq_id=0)
         self.graph(form)  # recorded, not executed
         ttnn.end_trace_capture(device, tid, cq_id=0)
         self.trace[form] = tid
 
-    def replay(self, form: str) -> None:
+    def replay(self, form: tuple[bool, bool]) -> None:
         ttnn.execute_trace(self.stage.ctx.device, self.trace[form], cq_id=0, blocking=False)
 
     def write_packet(self, p: torch.Tensor) -> None:
@@ -246,7 +326,8 @@ class GLM53TracedDecoder:
         for a, b in zip(self.stages, self.stages[1:]):
             a.send, b.recv = socket_pair(a.stage.ctx.device, b.stage.ctx.device)
         first, last = self.stages[0], self.stages[-1]
-        last.loop_send, first.loop_recv = socket_pair(last.stage.ctx.device, first.stage.ctx.device)
+        if len(self.stages) > 1:
+            last.loop_send, first.loop_recv = socket_pair(last.stage.ctx.device, first.stage.ctx.device)
         self.pos = 0
         # A ``loop`` step on the last stage sends the next packet back to stage 0, and that send only completes once
         # stage 0 receives it: after prefill / generate one such packet is outstanding (generate continues from it).
@@ -264,7 +345,7 @@ class GLM53TracedDecoder:
 
     def _run(self, first_form: str, last_form: str, eager: bool) -> None:
         for i, st in enumerate(self.stages):
-            form = first_form if i == 0 else (last_form if i == len(self.stages) - 1 else "host")
+            form = (i == 0 and first_form == "loop", i == len(self.stages) - 1 and last_form == "loop")
             st.graph(form) if eager else st.replay(form)
 
     def _warm_up_and_capture(self) -> None:
@@ -276,8 +357,7 @@ class GLM53TracedDecoder:
         self._run("loop", "host", eager=True)
         self.last.read_packet()
         for st in self.stages:
-            forms = ["host", "loop"] if (st.stage.first or st.stage.last) else ["host"]
-            for f in forms:
+            for f in st.forms():
                 st.capture(f)
 
     def prefill(self, ids: list[int]) -> int:
@@ -314,7 +394,7 @@ class GLM53TracedDecoder:
 
     def drain(self) -> None:
         """Receives the outstanding looped packet on stage 0 (eagerly), so the last stage's send completes."""
-        if self.loop_pending:
+        if self.loop_pending and self.first.loop_recv is not None:
             ttnn.experimental.recv_direct_async(self.first.pkt, self.first.loop_recv)
             ttnn.synchronize_device(self.first.stage.ctx.device)
             self.loop_pending = False

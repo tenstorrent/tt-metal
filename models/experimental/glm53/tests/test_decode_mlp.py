@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""GLM53MLP's decode step (gate_up through ``ttnn.experimental.matmul_decode``) on one 1 x 4 TP stage, graded
-against torch on random weights. The gate_up weight is kept resident in L1."""
+"""GLM53MLP's decode step (gate_up / down against DRAM WIDTH_SHARDED weights, ``DecodeLinear``) on one 1 x 4 TP
+stage, graded against torch on random weights."""
 
 from __future__ import annotations
 
@@ -34,9 +34,10 @@ def test_decode_mlp_matches_reference(stage, intermediate):
         f"{prefix}.up_proj.weight": w_up,
         f"{prefix}.down_proj.weight": w_down,
     }
-    mlp = GLM53MLP(ctx, src, prefix, WeightLoader(ctx, None, "test"), CFG.swiglu_limit, "mlp", weights_in_l1=True)
-    w_l1 = mlp.gate_up_mm.w_l1
-    assert w_l1 is not None and w_l1.memory_config().buffer_type == ttnn.BufferType.L1
+    mlp = GLM53MLP(ctx, src, prefix, WeightLoader(ctx, None, "test"), CFG.swiglu_limit, "mlp")
+    for mm in (mlp.gate_up_mm, mlp.down_mm):
+        assert mm.w_ds is not None
+        assert mm.w_ds.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
 
     x = torch.randn(1, 1, 32, HIDDEN)
     out = mlp.decode_forward(ctx.upload(x))

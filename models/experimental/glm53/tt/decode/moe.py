@@ -217,13 +217,18 @@ class GLM53MoE:
         assert self.fused is not None, "the decode step runs on the fused experts op"
         return self._decode_fused(x)
 
+    def decode_partial(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """``decode_forward`` without the all-reduce: this chip's partial sum (the caller reduces it)."""
+        assert self.fused is not None, "the decode step runs on the fused experts op"
+        return self._decode_fused(x, reduce=False)
+
     def decode_verify(self, x: ttnn.Tensor, n: int) -> ttnn.Tensor:
         """A speculative verify step's MoE: rows 0 .. n - 1 of x [1, 1, 32, D] the tokens (one ``fused_experts`` call:
         each expert the n tokens chose is read once)."""
         assert self.fused is not None, "the verify step runs on the fused experts op"
         return self._decode_fused(x, n)
 
-    def _decode_fused(self, x: ttnn.Tensor, n: int = 1) -> ttnn.Tensor:
+    def _decode_fused(self, x: ttnn.Tensor, n: int = 1, reduce: bool = True) -> ttnn.Tensor:
         """The routed experts as one ``fused_experts`` op on the token row (row 0): it ranks the biased scores, takes
         the top 8, weights them by the unbiased ones (normalized, x2.5) and sums this chip's expert slices."""
         ctx, E, D = self.ctx, self.E, self.hidden
@@ -262,4 +267,4 @@ class GLM53MoE:
         if n > 1:
             routed = pad_rows32(routed)
         y = ttnn.add(self.shared.decode_partial(x), routed)  # row 0 real (n = 1: the routed row broadcasts)
-        return ctx.all_reduce(y)
+        return ctx.all_reduce(y) if reduce else y
