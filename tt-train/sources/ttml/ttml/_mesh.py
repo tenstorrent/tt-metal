@@ -171,8 +171,9 @@ def open_device_mesh(
     fabric_enabled = False
     if mesh.num_devices() > 1:
         _validate_mgd(mesh)
-        ttml.core.distributed.enable_fabric(mesh.num_devices())
-        fabric_enabled = True
+        if ttnn.get_fabric_config() == ttnn.FabricConfig.DISABLED:
+            ttml.core.distributed.enable_fabric(mesh.num_devices())
+            fabric_enabled = True
 
     try:
         ttml.autograd.AutoContext.get_instance().open_device(list(mesh.shape), list(device_ids), num_command_queues)
