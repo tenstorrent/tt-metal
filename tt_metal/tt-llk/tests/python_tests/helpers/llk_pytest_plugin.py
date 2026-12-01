@@ -367,7 +367,7 @@ def pytest_addoption(parser):
     parser.addoption(
         "--drop-list",
         default=None,
-        help="File of sha1(node id)[:8], one per line; those tests do not run.",
+        help="File of sha1(<file name>::<test id>)[:8], one per line; those tests do not run.",
     )
     parser.addoption(
         "--perf-splits",
@@ -940,10 +940,14 @@ def _select_drop_list(config, items):
     if not path:
         return
     drop = set(Path(path).read_text().split())
+    # Key by file name, not node id: the node id prefix depends on the rootdir pytest picks.
     dropped = [
         item
         for item in items
-        if hashlib.sha1(item.nodeid.encode()).hexdigest()[:8] in drop
+        if hashlib.sha1(
+            f"{item.path.name}::{item.nodeid.partition('::')[2]}".encode()
+        ).hexdigest()[:8]
+        in drop
     ]
     config.hook.pytest_deselected(items=dropped)
     dropped = set(dropped)

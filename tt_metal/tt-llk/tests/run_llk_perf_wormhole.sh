@@ -56,7 +56,7 @@ case "${LLK_PERF_EXITFIRST:-true}" in
     ;;
 esac
 
-# LLK_PERF_DROP_LIST: file of tests this run skips (sha1 of the node id, first 8 hex), relative to the caller's directory.
+# LLK_PERF_DROP_LIST: file of tests this run skips (sha1 of <file name>::<test id>, first 8 hex), relative to the caller's directory.
 DROP_LIST_ARGS=()
 if [[ -n "${LLK_PERF_DROP_LIST:-}" ]]; then
   DROP_LIST_ARGS=(--drop-list "$(realpath "$LLK_PERF_DROP_LIST")")
