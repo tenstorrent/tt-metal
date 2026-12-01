@@ -565,11 +565,11 @@ class TtSlicedRoutedExperts:
         )
         gx, gy = self.grid
         # A core's tasks [slice 0, slice 1, lo, hi]: of each slice the tile rows [min(T, lo), min(T, hi)).
-        # split 0 (default): core e takes slice e with all its rows. split S > 0 (HY4_UNIT_SPLIT): core e takes the
+        # split 0: core e takes slice e with all its rows. split S > 0 (HY4_UNIT_SPLIT, default 4): core e takes the
         # first S tile rows of slice e and a HELPER core the rest (it reads the slice's weights again); the cores
         # behind the first `local` are the helpers, and where there are fewer helpers than slices a helper takes the
         # rest of two slices.
-        split = int(os.environ.get("HY4_UNIT_SPLIT", "0")) if split is None else split
+        split = int(os.environ.get("HY4_UNIT_SPLIT", "4")) if split is None else split
         far = 0xFFFF
         tasks = [[e, UNIT_NONE, 0, split or far] for e in range(self.local)]
         if split:
