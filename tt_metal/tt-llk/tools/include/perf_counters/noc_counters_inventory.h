@@ -23,6 +23,15 @@
 namespace llk::perf::noc
 {
 
+// The constants of the selected architecture, so the firmware and the host tables use one spelling.
+#if defined(ARCH_BLACKHOLE)
+using namespace blackhole;
+#elif defined(ARCH_WORMHOLE) || defined(ARCH_WORMHOLE_B0)
+using namespace wormhole;
+#else
+using namespace quasar;
+#endif
+
 namespace detail
 {
 
