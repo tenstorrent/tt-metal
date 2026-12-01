@@ -1817,9 +1817,8 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
  * @tparam OP The binary op (compile-time `ckernel::BinaryOp` constant).
  * @tparam DST_SYNC Destination synchronization mode used for bounds checking.
  * @tparam is_fp32_dest_acc_en Whether Dest is in FP32 mode.
- * @tparam dst_rounding_mode Controls bf16 narrowing for ADD/SUB results. Default truncates;
- *         NearestEven applies software RNE before the store. Ignored for MUL (no narrowing)
- *         and DIV (always rounds RNE regardless). No-op when is_fp32_dest_acc_en is true.
+ * @tparam dst_rounding_mode bf16 narrowing for ADD/SUB/RSUB: Default truncates, NearestEven rounds in
+ *         software. MUL (never narrows) and DIV (always RNE) reject anything else; fp32 Dest ignores it.
  * @tparam ITERATIONS Number of SFPU loop iterations.
  * @tparam SIGN_MAGNITUDE_FORMAT Int32 Dest holds SMAG32 (quant family, ADD/MUL, signed comparisons, GCD and LCM).
  *         Must match the init step.
@@ -1877,7 +1876,7 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
                 is_fp32_dest_acc_en,
                 TILE_SHAPE,
                 calculate_sfpu_binary,
-                (APPROXIMATION_MODE, BinaryOp::ADD, is_fp32_dest_acc_en, dst_rounding_mode, ITERATIONS),
+                (APPROXIMATION_MODE, BinaryOp::ADD, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
                 src0_tile,
                 src1_tile,
                 dst_tile,
@@ -1902,7 +1901,7 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
             is_fp32_dest_acc_en,
             TILE_SHAPE,
             calculate_sfpu_binary,
-            (APPROXIMATION_MODE, BinaryOp::SUB, is_fp32_dest_acc_en, dst_rounding_mode, ITERATIONS),
+            (APPROXIMATION_MODE, BinaryOp::SUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
             src0_tile,
             src1_tile,
             dst_tile,
@@ -1916,7 +1915,7 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
             is_fp32_dest_acc_en,
             TILE_SHAPE,
             calculate_sfpu_binary,
-            (APPROXIMATION_MODE, BinaryOp::RSUB, is_fp32_dest_acc_en, dst_rounding_mode, ITERATIONS),
+            (APPROXIMATION_MODE, BinaryOp::RSUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
             src0_tile,
             src1_tile,
             dst_tile,
@@ -2006,12 +2005,14 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
         }
         else
         {
+            // Through the same wrapper mul_binary_tile calls, so these tests cover it.
+            static_assert(dst_rounding_mode == ckernel::DstRoundingMode::Default, "MUL does not narrow, so it implements Default rounding only");
             SFPU_BINARY_CALL_TINY_TILE(
                 DST_SYNC,
                 is_fp32_dest_acc_en,
                 TILE_SHAPE,
-                calculate_sfpu_binary,
-                (APPROXIMATION_MODE, BinaryOp::MUL, is_fp32_dest_acc_en, dst_rounding_mode, ITERATIONS),
+                calculate_sfpu_binary_mul,
+                (APPROXIMATION_MODE, BinaryOp::MUL, ITERATIONS, is_fp32_dest_acc_en),
                 src0_tile,
                 src1_tile,
                 dst_tile,
@@ -2020,12 +2021,14 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
     }
     else if constexpr (OP == BinaryOp::DIV)
     {
+        // Through the same wrapper div_binary_tile calls, so these tests cover it.
+        static_assert(dst_rounding_mode == ckernel::DstRoundingMode::Default, "DIV always rounds RNE on a 16-bit Dest, so it implements Default rounding only");
         SFPU_BINARY_CALL_TINY_TILE(
             DST_SYNC,
             is_fp32_dest_acc_en,
             TILE_SHAPE,
-            calculate_sfpu_binary,
-            (APPROXIMATION_MODE, BinaryOp::DIV, is_fp32_dest_acc_en, dst_rounding_mode, ITERATIONS),
+            calculate_sfpu_binary_div,
+            (APPROXIMATION_MODE, BinaryOp::DIV, ITERATIONS, is_fp32_dest_acc_en),
             src0_tile,
             src1_tile,
             dst_tile,
