@@ -49,7 +49,7 @@ The files go to the profiler log directory (`TT_METAL_PROFILER_DIR` or `generate
 |---|---|
 | `device_id`, `program_id` | chip and the program runtime id, the id the device profiler logs as the op identifier |
 | `launch_seq` | launch number, unique in the process |
-| `flags` | bit 0 `overlapped`: another program was in flight; bit 1 `unsettled`: write counters were still moving after 8 reads; bit 2 `interval_wrapped` (controller rows); bit 3 `not_finished`: nobody waited for the program, closed when the device closed; bit 4 `service_active`: a service workload or an internal program (profiler sync, tensor prefetcher) ran on the device during the window; bit 5 `words_may_have_wrapped`: a 32-bit tile counter can have wrapped twice or more (traffic rows) |
+| `flags` | bit 0 `overlapped`: another program was in flight; bit 1 `unsettled`: write counters were still moving after 8 reads; bit 2 `interval_wrapped` (controller rows); bit 6 `controller_preempted` (controller rows); bit 3 `not_finished`: nobody waited for the program, closed when the device closed; bit 4 `service_active`: a service workload or an internal program (profiler sync, tensor prefetcher) ran on the device during the window; bit 5 `words_may_have_wrapped`: a 32-bit tile counter can have wrapped twice or more (traffic rows) |
 | `elapsed_ns` | host time from the start snapshot to the final snapshot |
 | `channel`, `dram_x`, `dram_y`, `noc` | DRAM channel of the tile, its translated coordinates and the NoC |
 | `counter`, `delta_words`, `self_words` | counter name, its wrapped difference with the capture's own reads removed, and the words removed |
@@ -74,24 +74,13 @@ for p in dram_counters.per_program(rows, "blackhole", idle):
 
 ## 6. Memory controller activity monitor (Blackhole)
 
-Every Blackhole DRAM channel has one GDDR6 controller behind its NoC tiles. Its activity monitor counts what the controller does over an interval and holds the counts of the last interval; the runtime reads them through one tile of the channel.
+`TT_METAL_PROFILE_DRAM_CONTROLLER=1` adds, per program, the counts of one activity monitor interval of every GDDR controller: commands, row activations, refreshes, power states and the AXI port handshakes and stalls. The registers and the counters are listed in [gddr_mc_regs.h](../../../hw/inc/internal/tt-1xx/blackhole/gddr_mc_regs.h); the public ISA has no Blackhole DRAM tile page that covers them. A command moves 64 B and a narrower host access is still one command, so `commands * 64` is an upper bound of the bytes.
 
-| Counter | Meaning, per interval |
-|---|---|
-| `RD_CMD`, `RD_AP_CMD`, `WR_CMD`, `WR_AP_CMD` | read and write commands, without and with auto precharge |
-| `ACT_CMD`, `PRECHARGE_CMD`, `PRECHARGE_ALL_CMD` | row activations and precharges |
-| `REFRESH_CMD`, `POWER_DOWN_CYCLES`, `SELF_REFRESH_CYCLES` | refreshes, and memory clocks spent powered down or in self refresh |
-| `RD_TO_WR_SWITCH`, `REORDER_AGE_LIMIT`, `RMW_CYCLE` | read to write turnarounds, queue entries that hit their age limit, read-modify-write cycles |
-| `QUEUE_SUM_LO`, `QUEUE_SUM_HI` | sum of the queue level over the interval's memory clocks |
-| `AXIn_CLOCKS`, `AXIn_AR`, `AXIn_R`, `AXIn_AW`, `AXIn_W` | clocks and channel handshakes of AXI port n (1 to 3) |
-| `AXIn_AR_STALL`, ... `AXIn_W_STALL` | clocks a channel had valid data the controller did not accept |
-
-A command moves 64 B; a narrower host access is still one command, so `commands * 64` is an upper bound of the bytes.
-
-`TT_METAL_PROFILE_DRAM_CONTROLLER=1` works only together with `TT_METAL_PROFILE_DRAM_COUNTERS` and uses its windows. Before the tile snapshot that starts a program the runtime saves each controller's interval and AXI control values, turns off the dynamic clock gating of the AXI ports and starts an interval of the longest length; after the end snapshot it latches and reads the counts and writes the saved values back. The controller writes stay outside the tile window.
+The option works only together with `TT_METAL_PROFILE_DRAM_COUNTERS` and uses its windows. Before the tile snapshot that starts a program the runtime saves each controller's interval and AXI control values, changes them for the window and starts an interval of the longest length; after the end snapshot it latches and reads the counts and writes the saved values back. The controller writes stay outside the tile window.
 
 Limits:
 
-- The capture takes over the monitor's interval and the AXI clock gating for the window. The values it replaced wait in a file in the temp directory until they are written back, so if a process dies with a window open, the next capture on that card puts them back (a card reset does too). DRAM power management that relies on the monitor pauses during a window, and idle power is slightly higher.
-- An interval lasts at least about 2.1 s; a longer window may have wrapped, and its rows carry `interval_wrapped`.
+- The firmware owns these registers and there is no handshake with it. The capture hands back only what it changed, the interval and the clock gating bits of the AXI control word, so a write the firmware made during the window stays. A window in which the firmware set its own interval carries `controller_preempted`.
+- The saved values wait in a file only the user can use (`$XDG_RUNTIME_DIR`, else a per-user directory in the temp directory) until they are written back, so if a process dies in a window the next capture on that card puts them back. When that file cannot be written the controller capture is off.
+- A window long enough for the interval to run out carries `interval_wrapped`. The clock the interval counts is not published, so the bound is conservative: windows from about 1.1 s on are flagged.
 - With the option unset no controller register is touched.
