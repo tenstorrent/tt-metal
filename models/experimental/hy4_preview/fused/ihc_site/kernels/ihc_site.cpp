@@ -976,8 +976,14 @@ void kernel_main() {
             cb_wait_front(cb_xchg, xchg_n);
             tile_regs_acquire();
             copy_from(cb_xchg);
-            for (uint32_t i = 0; i < xchg_n; ++i) {
-                copy_tile(cb_xchg, i, i);
+            if constexpr (block_unpack && !low_unpack && xchg_n <= 4) {
+                // (the exchange pages in one unpacker run: consecutive fp32 pages into slots 0..xchg_n - 1)
+                unpack_pages(xchg_n);
+                copy_block(cb_xchg, 0);
+            } else {
+                for (uint32_t i = 0; i < xchg_n; ++i) {
+                    copy_tile(cb_xchg, i, i);
+                }
             }
             IHC_SFPU(ihc::split_sum<K, 0>);
             IHC_SFPU(ihc::split_sum<K, 1>);
@@ -1188,9 +1194,21 @@ void kernel_main() {
             cb_wait_front(cb_xchg, xchg_pages);
             tile_regs_acquire();
             copy_from(cb_xchg);
+#if defined(HY4_IHC_SPLIT) || defined(HY4_IHC_TERMS) || defined(HY4_IHC_NT)
+            if constexpr (block_unpack && !low_unpack && xchg_pages <= 4) {
+                // (the exchange pages in one unpacker run: consecutive fp32 pages into slots 0..xchg_pages - 1)
+                unpack_pages(xchg_pages);
+                copy_block(cb_xchg, 0);
+            } else {
+                for (uint32_t i = 0; i < xchg_pages; ++i) {
+                    copy_tile(cb_xchg, i, i);
+                }
+            }
+#else
             for (uint32_t i = 0; i < xchg_pages; ++i) {
                 copy_tile(cb_xchg, i, i);
             }
+#endif
             MATH((ckernel::sfpu::sqrt_init<false>()));
             IHC_SFPU(ihc::param_norm<K>);
             MATH((ckernel::sfpu::sfpu_reciprocal_init<false>()));
