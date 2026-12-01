@@ -32,8 +32,9 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 os.environ["PATH"] = f"{HERE / 'shim'}:{os.environ['PATH']}"  # the tools' ffmpeg decodes with one thread
 SHA = "9cf21b09f31b"
-DATA = Path("/home/smarton/fasth3/data/t1065")
-DEST = Path("/home/smarton/fasth3/private/streaming/dense-steps")
+DATA = Path(os.environ.get("T1065_DATA", "/home/smarton/fasth3/data/t1065"))  # the three overrides: a dry run on made-up clips
+DEST = Path(os.environ.get("T1065_DEST", "/home/smarton/fasth3/private/streaming/dense-steps"))
+WORK = Path(os.environ.get("T1065_WORK", HERE))  # windows.json, look.json, place/
 TOOLS = Path("/home/smarton/chat-run")
 LABELS = {"s10": "10s", "s4": "4s"}
 MODE = {"d3": "ddds", "d2": "ddss", "d1": "dsss"}
@@ -51,6 +52,15 @@ TARGET_S = 3.7
 
 def now():
     return subprocess.run(["date", "+%H:%M PST %m-%d"], env={**os.environ, "TZ": "America/Los_Angeles"}, capture_output=True, text=True).stdout.strip()
+
+
+def hold():
+    """While this task's own timing job is on the device (its driver copy is in the tree only then), wait: this load
+    must not be in its decode times. At most 15 min (a job is 10): a copy a killed job left behind does not stop the measures."""
+    import time
+    t0, d = time.time(), DATA / f"tree-{SHA}" / "models/tt_dit/tests/models/minimax_h3"
+    while any(d.glob("drive_t1065_s*.py")) and time.time() - t0 < 900:
+        time.sleep(10)
 
 
 def rows(path):
@@ -74,6 +84,8 @@ def clips():
     """Every clip on disk: {name: {label, arm, clip, tag, yuv, v1, npy, lossless, frames, fps}}."""
     out = {}
     for label in LABELS:
+        if not ((out_dir(label) / "done").exists() or os.environ.get("T1065_PARTIAL")):
+            continue  # a label whose job has not ended is left alone
         recs = records(label)
         for arm in MODE:
             for clip in CLIPS + ["chain2-c4-s42"]:
@@ -104,6 +116,7 @@ def export():
         if c["yuv"].stat().st_size != c["frames"] * FRAME:
             sys.exit(f"{c['yuv']}: {c['yuv'].stat().st_size} bytes, not {c['frames']} frames of {W}x{H} yuv420p")
         if not c["lossless"].exists():
+            hold()
             tmp = c["lossless"].with_suffix(".tmp.mp4")
             subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}", "-r", str(c["fps"]),
                             "-i", str(c["yuv"]), "-c:v", "libx264", "-preset", "veryfast", "-qp", "0", "-pix_fmt", "yuv420p", "-threads", "4",
@@ -132,16 +145,16 @@ def label_im(im, text, xy=(4, 2)):
 
 
 def windows():
-    p = HERE / "windows.json"
+    p = WORK / "windows.json"
     return json.loads(p.read_text()) if p.exists() else {}
 
 
 def stills():
     """Frame 100 of each control clip, half size, with a grid in full-size pixels: the window is placed on these."""
     from PIL import Image, ImageDraw
-    (HERE / "place").mkdir(exist_ok=True)
+    (WORK / "place").mkdir(exist_ok=True)
     for n, c in clips().items():
-        out = HERE / "place" / f"{LABELS[c['label']]}-{c['clip']}.png"
+        out = WORK / "place" / f"{LABELS[c['label']]}-{c['clip']}.png"
         if c["arm"] != "d3" or c["clip"] not in CLIPS or out.exists():
             continue
         im = Image.fromarray(grab(c["lossless"], [100])[0]).resize((W // 2, H // 2), Image.LANCZOS)
@@ -207,6 +220,7 @@ def measure():
         print("measured", rec["key"], rec["kind"], flush=True)
 
     for n, c in cs.items():
+        hold()
         if (n, "whole") not in have:
             put({"key": n, "kind": "whole", "export": LOSSLESS, "band": bands(run_tool("bandnoise.py", c["lossless"])[0]),
                  "shimmer": run_tool("shimmer.py", c["lossless"])[0]})
@@ -226,9 +240,10 @@ def measure():
     for cell, label, arm, clip, ctl, n in pairs_of(cs):
         if (n, "pass1") in have:
             continue
+        hold()
         a, b = yuv(cs[ctl]), yuv(cs[n])
         mse = [float(((a[i].astype(np.float32) - b[i]) ** 2).mean()) for i in range(len(a))]
-        ya, yb = a[::4, : W * H].astype(np.float32).ravel(), b[::4, : W * H].astype(np.float32).ravel()
+        ya, yb = a[::8, : W * H].astype(np.float32).ravel(), b[::8, : W * H].astype(np.float32).ravel()
         rec = {"key": n, "kind": "pass1", "against": ctl, "psnr": psnr(float(np.mean(mse))), "psnr_worst_frame": psnr(max(mse)),
                "pcc": round(float(np.corrcoef(ya, yb)[0, 1]), 5)}
         if cs[ctl]["npy"].exists() and cs[n]["npy"].exists():
@@ -276,6 +291,8 @@ def pairs():
         out = DEST / "pairs" / f"{LABELS[label]}-{MODE[arm]}-vs-ddds-{clip}.mp4"
         if out.exists():
             continue
+        hold()
+
         def text(t):
             return f"drawtext=fontfile={font}:text='{t}':x=8:y=8:fontsize=16:fontcolor=yellow:box=1:boxcolor=black@0.7:boxborderw=4"
         left = f"left control ddds (3 dense)  {LABELS[label]} {WHAT[clip]}".replace(":", " ").replace("(a face)", "")
@@ -430,8 +447,8 @@ def judge(cs, figs, look):
         if None in cc + ca + lc + la:
             checks["6 sound"] = (None, "sound: not measured")
         else:
-            ok = sum(ca) <= sum(cc) and all(abs(x - y) <= 3.0 for x, y in zip(lc, la)) and not any(y < -60 <= x for x, y in zip(lc, la))
-            checks["6 sound"] = (ok, f"clipped samples control {sum(cc)}, arm {sum(ca)}; level (RMS dBFS) control " + ", ".join(f"{x:.1f}" for x in lc)
+            ok = all(y <= x for x, y in zip(cc, ca)) and all(abs(x - y) <= 3.0 for x, y in zip(lc, la)) and not any(y < -60 <= x for x, y in zip(lc, la))
+            checks["6 sound"] = (ok, f"clipped samples a pair: control {cc}, arm {ca}; level (RMS dBFS) control " + ", ".join(f"{x:.1f}" for x in lc)
                                  + "; arm " + ", ".join(f"{x:.1f}" for x in la) + "; nobody listened")
         parts = []
         for k in ("last_psnr", "first_psnr"):
@@ -467,7 +484,7 @@ def fmt(x):
 def page():
     cs = clips()
     figs = figures(cs)
-    look = json.loads((HERE / "look.json").read_text()) if (HERE / "look.json").exists() else {}
+    look = json.loads((WORK / "look.json").read_text()) if (WORK / "look.json").exists() else {}
     cells = judge(cs, figs, look)
     (DEST / "cells.json").write_text(json.dumps({"at": now(), "cells": cells, "clips": figs}, indent=1))
     txt = [f"t1065 dense-forwards arms of the Mystic stream clip, by RULE.txt (written before any clip was rendered). {now()}",
