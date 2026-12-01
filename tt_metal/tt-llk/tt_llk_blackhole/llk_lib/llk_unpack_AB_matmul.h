@@ -18,11 +18,32 @@
 using namespace ckernel;
 using namespace ckernel::unpacker;
 
+// Instruction counts of the step loads below, which _llk_unpack_AB_matmul_mop_config_ records in the replay buffer.
+constexpr std::uint32_t MATMUL_SRCA_STEP_LOAD_LEN = 2;
+constexpr std::uint32_t MATMUL_SRCB_STEP_LOAD_LEN = 3;
+
+/**
+ * @brief Replay-buffer length of the sequence _llk_unpack_AB_matmul_ issues before each MOP: the streamed
+ * operand's step load (none under kernel broadcast of that operand) and the unpack stall on TRISC config writes.
+ */
+template <std::uint32_t kernel_broadcast_a, std::uint32_t kernel_broadcast_b, bool reuse_a>
+constexpr std::uint32_t _llk_unpack_AB_matmul_pre_mop_len_()
+{
+    if constexpr (reuse_a)
+    {
+        return (kernel_broadcast_b == 1 ? 0 : MATMUL_SRCA_STEP_LOAD_LEN) + 1;
+    }
+    else
+    {
+        return (kernel_broadcast_a == 1 ? 0 : MATMUL_SRCB_STEP_LOAD_LEN) + 1;
+    }
+}
+
 /**
  * @brief Load the per-tile SrcA L1 step of the matmul unpack: SCRATCH_SEC0 = TILE_SIZE_A, stream-ordered.
  *
  * The matmul MOP advances the streamed SrcA base with CFGSHIFTMASK (base += SCRATCH_SEC0), so the step
- * is taken from TILE_SIZE_A as it is when this runs. @ref _llk_unpack_AB_matmul_ calls this before its MOPs.
+ * is taken from TILE_SIZE_A as it is when this runs. @ref _llk_unpack_AB_matmul_ replays this before each MOP.
  */
 inline void _llk_unpack_AB_matmul_load_srca_step_()
 {
@@ -34,8 +55,8 @@ inline void _llk_unpack_AB_matmul_load_srca_step_()
  * @brief Load the per-tile SrcB L1 step of the matmul unpack: SCRATCH_SEC1 = TILE_SIZE_B * KT_DIM, stream-ordered.
  *
  * The matmul MOP advances the streamed SrcB base with CFGSHIFTMASK (base += SCRATCH_SEC1), so the step
- * is taken from TILE_SIZE_B and KT_DIM as they are when this runs. @ref _llk_unpack_AB_matmul_ calls this
- * before its MOPs.
+ * is taken from TILE_SIZE_B and KT_DIM as they are when this runs. @ref _llk_unpack_AB_matmul_ replays this
+ * before each MOP.
  */
 inline void _llk_unpack_AB_matmul_load_srcb_step_()
 {
@@ -83,16 +104,26 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     const bool reuse_a                      = ct_dim >= rt_dim;
     const std::uint32_t replay_buf_prog_len = (reuse_a && unpA_partial_face) ? 12 : ((!reuse_a && unpB_partial_face) ? 12 : 6);
     const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
+    // The replay buffer starts with what _llk_unpack_AB_matmul_ replays before each MOP, then holds the MOP body.
+    const std::uint32_t pre_mop_len = reuse_a ? _llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, true>()
+                                              : _llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, false>();
 
     if (reuse_a)
     {
         static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled");
         load_replay_buf(
             0,
-            replay_buf_prog_len,
+            pre_mop_len + replay_buf_prog_len,
             // Lambda function to set up replay buffer
             [unpA_partial_face]
             {
+                if constexpr (kernel_broadcast_b != 1)
+                {
+                    _llk_unpack_AB_matmul_load_srca_step_();
+                }
+                // Stall unpacker until pending CFG writes from Trisc have completed
+                TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+
                 if (unpA_partial_face)
                 {
                     TTI_UNPACR_NOP(SrcA, 0, 0, 0 /*Set Dvalid*/, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
@@ -159,10 +190,17 @@ inline void _llk_unpack_AB_matmul_mop_config_(
         static_assert(kernel_broadcast_a <= 1, "kernel_broadcast>1 on matmul input 0 is not supported with reuse enabled");
         load_replay_buf(
             0,
-            replay_buf_prog_len,
+            pre_mop_len + replay_buf_prog_len,
             // Lambda function to set up replay buffer
             [unpB_partial_face]
             {
+                if constexpr (kernel_broadcast_a != 1)
+                {
+                    _llk_unpack_AB_matmul_load_srcb_step_();
+                }
+                // Stall unpacker until pending CFG writes from Trisc have completed
+                TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+
                 if (unpB_partial_face)
                 {
                     TTI_UNPACR_NOP(SrcB, 0, 0, 0 /*Set Dvalid*/, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
@@ -226,13 +264,13 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     }
 
     ckernel_unpack_template tmp = ckernel_unpack_template(
-        false,                                    // src B
-        false,                                    // halo - just used for 4 unpacks
-        TT_OP_REPLAY(0, replay_buf_run_len, 0, 0), // runs when context is 0
+        false,                                               // src B
+        false,                                               // halo - just used for 4 unpacks
+        TT_OP_REPLAY(pre_mop_len, replay_buf_run_len, 0, 0), // runs when context is 0
         0,
         0,
         0,
-        TT_OP_REPLAY(replay_buf_run_len, replay_buf_run_len, 0, 0), // runs when context is 1
+        TT_OP_REPLAY(pre_mop_len + replay_buf_run_len, replay_buf_run_len, 0, 0), // runs when context is 1
         0,
         0);
 
@@ -377,22 +415,6 @@ inline void _llk_unpack_AB_matmul_(
     const bool reuse_a        = ct_dim >= rt_dim;
     const std::uint32_t t_dim = reuse_a ? rt_dim : ct_dim;
 
-    // The MOP steps the streamed operand's L1 base with CFGSHIFTMASK by a SCRATCH_SEC value. Load it here, from the
-    // tile sizes in effect now, so that a SrcA/SrcB reconfig between the init and this call is honored, and so is
-    // another op (8-bit tilize, custom_mm) that used the scratch register since. Only a MOP that unpacks more than one
-    // tile reads the step: each MOP starts from the base address written below.
-    if (reuse_a)
-    {
-        if (kernel_broadcast_b != 1 && ct_dim > 1)
-        {
-            _llk_unpack_AB_matmul_load_srca_step_();
-        }
-    }
-    else if (kernel_broadcast_a != 1) // !reuse_a means rt_dim > ct_dim >= 1, so this MOP always streams more than one tile
-    {
-        _llk_unpack_AB_matmul_load_srcb_step_();
-    }
-
     for (std::uint32_t t = 0; t < t_dim; t++)
     {
         std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
@@ -417,11 +439,12 @@ inline void _llk_unpack_AB_matmul_(
 
         semaphore_post(semaphore::UNPACK_SYNC); // Trisc::SEMPOST for context acquire
 
-        // Stall unpacker until pending CFG writes from Trisc have completed
-        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
-
+        // Replay the streamed operand's SCRATCH_SEC step load and the unpack stall on the config writes above, both
+        // recorded by the init: the step comes from the tile sizes in effect now, so a SrcA/SrcB reconfig after the init
+        // and another op's use of the scratch register (8-bit tilize, custom_mm) are honored, at one instruction a MOP.
         if (reuse_a)
         {
+            TTI_REPLAY(0, (_llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, true>()), 0, 0);
             if (unpB_partial_face)
             {
                 TTI_UNPACR_NOP(SrcB, 0, 0, 0 /*Set Dvalid*/, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
@@ -439,6 +462,7 @@ inline void _llk_unpack_AB_matmul_(
         }
         else
         {
+            TTI_REPLAY(0, (_llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, false>()), 0, 0);
             if (unpA_partial_face)
             {
                 // Do face by face unpacking
