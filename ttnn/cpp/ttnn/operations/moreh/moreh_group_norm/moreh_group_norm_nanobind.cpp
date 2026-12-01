@@ -5,10 +5,12 @@
 #include "moreh_group_norm_nanobind.hpp"
 
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
 #include "moreh_group_norm.hpp"
@@ -16,6 +18,24 @@
 
 namespace ttnn::operations::moreh::moreh_group_norm {
 namespace {
+// Warning stack level of the first frame outside the ttnn package. A fixed level would point at
+// ttnn's dispatch wrappers, whose depth depends on the runtime mode, instead of the user's call.
+int stacklevel_outside_ttnn() {
+    const nb::module_ os_path = nb::module_::import_("os.path");
+    const std::string ttnn_dir =
+        nb::cast<std::string>(os_path.attr("dirname")(nb::module_::import_("ttnn").attr("__file__"))) + "/";
+    int stacklevel = 1;
+    for (nb::object frame = nb::module_::import_("sys").attr("_getframe")(0); !frame.is_none();
+         frame = frame.attr("f_back")) {
+        const auto filename = nb::cast<std::string>(frame.attr("f_code").attr("co_filename"));
+        if (!filename.starts_with(ttnn_dir)) {
+            break;
+        }
+        ++stacklevel;
+    }
+    return stacklevel;
+}
+
 std::vector<std::optional<Tensor>> moreh_group_norm_with_warning(
     const Tensor& input,
     uint32_t num_groups,
@@ -36,7 +56,7 @@ std::vector<std::optional<Tensor>> moreh_group_norm_with_warning(
                 PyExc_FutureWarning,
                 "ttnn.moreh_group_norm is deprecated and will be removed after 2026-12-30. Use ttnn.group_norm "
                 "instead.",
-                2) < 0) {
+                stacklevel_outside_ttnn()) < 0) {
             throw nb::python_error();
         }
     }
