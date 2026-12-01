@@ -331,6 +331,19 @@ def pairs():
                 ff("-i", ctl_clip(size, kind, cs), "-i", clip, "-filter_complex", vf, "-map", "[v]", "-map", "1:a?", "-c:v", "libx264",
                    "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "copy", "-threads", "4", pair + ".tmp.mp4")
                 os.replace(pair + ".tmp.mp4", pair)
+    for cs in SCENES:  # plain left, learned right, the same first pass and second pass
+        for aid, name, u, fp, t, size in arms(None, "b"):
+            lid = "l" + aid[1:]
+            pair = f"{OUT}/pairs/{name[:-6]}-{SHORT[cs]}.plain-vs-learned.mp4"
+            if os.path.exists(pair) or not (os.path.exists(arm_clip(aid, cs)) and os.path.exists(arm_clip(lid, cs))):
+                continue
+            if out_of_time():
+                return False
+            vf = (f"[0:v]{big(name[:-6] + ' - plain (bicubic) upscale')}[a];[1:v]{big(name[:-6] + ' - learned upscaler')}[b];"
+                  "[a][b]hstack=inputs=2[v]")
+            ff("-i", arm_clip(aid, cs), "-i", arm_clip(lid, cs), "-filter_complex", vf, "-map", "[v]", "-map", "1:a?", "-c:v", "libx264",
+               "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "copy", "-threads", "4", pair + ".tmp.mp4")
+            os.replace(pair + ".tmp.mp4", pair)
     return True
 
 
@@ -354,6 +367,11 @@ def under(n, line):
 
 def atline(n, line):
     return any(abs(round(a, 3) - round(b, 3)) <= 0.00101 for a, b in zip(n, line))
+
+
+def beats(n, line):
+    """Strictly under the line on both numbers, at the three places shimmer.py prints."""
+    return all(round(x, 3) < round(y, 3) for x, y in zip(n, line))
 
 
 def ratio(n, line):
@@ -417,6 +435,8 @@ def verdicts():
                 arm_d, anc_d = ms[f"{aid}|{cs}"]["full"]["detail"], ms[f"ctl-{size}-anchor|{cs}"]["full"]["detail"]
                 dets.append((cs, arm_d, anc_d, round(arm_d / anc_d, 2)))
             v["detail"], v["soft_num"] = dets, any(d[1] < 0.95 * d[2] for d in dets)
+        if h and a and dh and da:  # a report beside the rule's words (09:15 PST update), not part of them
+            v["beats_dddd"] = {"hedgehog": beats(h, dh), "alley": beats(a, da)}
         tt = v["t"]
         if "device" in tt:
             if u == "b":
@@ -530,6 +550,8 @@ def table():
         L.append(f"    keep the fix: {', '.join(keep) or 'none'}")
         L.append(f"    fit: {', '.join(fit) or 'none'}" + (f"; fit but for the upscaler: {', '.join(fitb)}" if fitb else ""))
         L.append(f"    keep the fix and fit: {', '.join(both) or 'none'}")
+        bd = [a[1] for a in mine if "beats_dddd" in vs[a[0]] and all(vs[a[0]]["beats_dddd"].values())]
+        L.append(f"    hedgehog AND alley both under one pass all dense (dddd) on both numbers (a report, not the rule): {', '.join(bd) or 'none'}")
         b, kind = best(vs, size)
         if b and looked:
             v = vs[b]
@@ -555,14 +577,16 @@ def table():
                  f"alley x {WIN[size]['ca-s6'][0]} y {WIN[size]['ca-s6'][1]} {WIN[size]['ca-s6'][2]}x{WIN[size]['ca-s6'][3]}")
         ah, aa = nums(ms.get(f"ctl-{size}-anchor|c4-s42")), nums(ms.get(f"ctl-{size}-anchor|ca-s6"))
         dh, da = nums(ms.get(f"ctl-{size}-dddd|c4-s42")), nums(ms.get(f"ctl-{size}-dddd|ca-s6"))
-        L.append(f"  {'row':<22} {'hedgehog':<14} {'x anchor':<15} {'alley':<14} {'x dddd':<15} {'detail h / a':<14} noise h / a")
+        L.append(f"  {'row':<22} {'hedgehog':<14} {'x anchor':<15} {'alley':<14} {'x dddd':<15} {'detail h / a':<14} {'noise h / a':<12} under dddd on both (h, a)")
 
         def row(label, hm, am):
             h, a = nums(hm), nums(am)
+            bt = ", ".join(("yes" if beats(n, d) else "no") if n and d else "-" for n, d in ((h, dh), (a, da)))
+            bt = "(dddd itself)" if label.startswith("dddd as served") else bt
             det = " / ".join(f"{m['full']['detail']:.2f}" if m else "-" for m in (hm, am))
             noi = " / ".join(f"{m['full']['noise_rms']:.2f}" if m else "-" for m in (hm, am))
             L.append(f"  {label:<22} {pr(h) if h else '-':<14} {ratio(h, ah) if h and ah else '-':<15} {pr(a) if a else '-':<14} "
-                     f"{ratio(a, da) if a and da else '-':<15} {det:<14} {noi}")
+                     f"{ratio(a, da) if a and da else '-':<15} {det:<14} {noi:<12} {bt}")
         for k, _, what in CTL[size]:
             row({"anchor": "dense anchor", "dddd": "dddd as served", "l83": "8+3 learned (1094)", "b83": "8+3 bicubic (1100)",
                  "o64": "dddd (task 1098)"}[k], ms.get(f"ctl-{size}-{k}|c4-s42"), ms.get(f"ctl-{size}-{k}|ca-s6"))
@@ -574,6 +598,10 @@ def table():
         L.append("  The words, arm by arm:")
         for a in arms(size):
             L.append(f"    {a[1]}: {words(vs[a[0]])}")
+        bd = [a[1] for a in arms(size) if "beats_dddd" in vs[a[0]] and all(vs[a[0]]["beats_dddd"].values())]
+        nb = [a[1] for a in arms(size) if "beats_dddd" in vs[a[0]] and not all(vs[a[0]]["beats_dddd"].values())]
+        L.append("  Hedgehog AND alley both under one pass all dense (dddd) on both numbers (last column; a report beside the rule's words,")
+        L.append(f"  asked for at 09:15 PST, not a rule):  yes: {', '.join(bd) or 'none'}.  no: {', '.join(nb) or 'none'}.")
         L.append("  Hedgehog at or under the 8-dense anchor's 0.023 / 0.023 on both numbers" +
                  (" (a cross-size reading here: that anchor is a 1344x768 clip)" if size == "1024x768" else "") + ":")
         yes = [a[1] for a in arms(size) if vs[a[0]].get("under023")]
@@ -670,28 +698,38 @@ def table():
     print(f"{stamp()} table written: {n_meas} clips measured", flush=True)
 
 
-def report2():
-    """The first second-pass numbers as a draft for the user's note (the session checks and sends it)."""
-    if os.path.exists(f"{HERE}/report2.draft.txt") or os.path.exists(f"{HERE}/report2.txt"):
+def report2(u="b"):
+    """The first second-pass numbers of one upscale kind as a note for the user. Plain: a draft (the session checks and sends
+    it). Learned: the same wording, sent by the worker as it exists (09:15 PST update) when it is under 800 characters."""
+    tag = "2" if u == "b" else "2l"
+    if any(os.path.exists(f"{HERE}/report{tag}{x}") for x in (".draft.txt", ".txt", ".posted")):
         return
     vs = verdicts()
-    plain = [a for a in arms(None, "b") if vs[a[0]]["run"]["c4-s42"] or vs[a[0]]["run"]["ca-s6"]]
-    if not plain or any("keeps" not in vs[a[0]] for a in plain):
+    mine = [a for a in arms(None, u) if vs[a[0]]["run"]["c4-s42"] or vs[a[0]]["run"]["ca-s6"]]
+    if not mine or any("keeps" not in vs[a[0]] for a in mine):
         return
     ms = measures()
-    both = [a[1][:-6] for a in plain if vs[a[0]]["keeps"] and vs[a[0]].get("fits")]
-    T = [f"Short two-pass, plain upscale, first numbers ({stamp()[:9]}). Keeps the shimmer fix and fits a stream clip: {', '.join(both) or 'no arm'}."]
+    cut = len(UPS[u]) + 1
+    fit = "fits" if u == "b" else "fits_but"
+    both = [a[1][:-cut] for a in mine if vs[a[0]]["keeps"] and vs[a[0]].get(fit)]
+    head = ("keeps the shimmer fix and fits a stream clip" if u == "b" else
+            "keeps the shimmer fix and its device stages fit a stream clip (the upscaler still runs on the host, minutes a clip)")
+    T = [f"Task 1101, short two-pass with the {UPS[u]} upscale, first numbers ({stamp()[:9]}): {head}: {', '.join(both) or 'no arm'}."]
     for size in SIZES:
         ah, da = nums(ms.get(f"ctl-{size}-anchor|c4-s42")), nums(ms.get(f"ctl-{size}-dddd|ca-s6"))
         T.append(f"{size}, line {LINE[size]:g} s; hedgehog anchor {pr(ah)}, alley dddd {pr(da)}:")
-        for a in plain:
+        for a in mine:
             v = vs[a[0]]
             if v["size"] == size:
-                T.append(f"{a[1][:-6]}: {pr(v['h'])}; {pr(v['a'])}; {v['t'].get('clip', 0):.1f} s; "
-                         f"{'keeps' if v['keeps'] else 'loses'}, {'fits' if v.get('fits') else 'too slow'}")
-    T.append("Whole frame / window, dense, crf 17. Stills not yet looked at; learned-upscale arms follow.")
-    open(f"{HERE}/report2.draft.txt", "w").write("\n".join(T) + "\n")
-    print(f"{stamp()} report 2 drafted: {len(' '.join(T))} characters", flush=True)
+                sec = v["t"].get("clip" if u == "b" else "device")
+                T.append(f"{a[1][:-cut]}: {pr(v['h'])}; {pr(v['a'])}; {f'{sec:.1f} s' if sec else 'no steady time'}; "
+                         f"{'keeps' if v['keeps'] else 'loses'}, {'fits' if v.get(fit) else 'too slow'}")
+    T.append("Hedgehog; alley; " + ("clip time" if u == "b" else "device time without the upscale") + ". Whole frame / window, dense, crf 17. "
+             + ("Stills not yet looked at; learned-upscale arms follow." if u == "b" else "Stills not yet looked at; the final table follows."))
+    text = "\n".join(T) + "\n"
+    name = f"report{tag}.draft.txt" if u == "b" or len(text) >= 800 else f"report{tag}.txt"
+    open(f"{HERE}/{name}", "w").write(text)
+    print(f"{stamp()} report {tag} written as {name}: {len(text)} characters", flush=True)
 
 
 def page():
@@ -729,6 +767,28 @@ def page():
                     shutil.copy2(src, dst + ".tmp")
                     os.replace(dst + ".tmp", dst)
                 html.append(f"<h3>{what}</h3><video controls loop preload=metadata src='for-the-page/{SHORT[cs]}/{name}'></video>")
+            other = ("l" if v["up"] == "b" else "b") + b[1:]
+            base = v["name"][:-len(UPS[v["up"]]) - 1]
+            extra = []
+            if os.path.exists(arm_clip(other, cs)):
+                extra.append((f"{size}-2b-same-recipe-{UPS[other[0]]}-upscale-{base}.mp4", arm_clip(other, cs),
+                              f"the same recipe ({base}) with the {UPS[other[0]]} upscale, to judge 'harder and darker' against clip 2"))
+            pv = f"{OUT}/pairs/{base}-{SHORT[cs]}.plain-vs-learned.mp4"
+            if os.path.exists(pv):
+                extra.append((f"{size}-2c-side-by-side-plain-left-learned-right-{base}.mp4", pv, f"{base}: plain upscale left, learned upscaler right"))
+            if cs == "c4-s42" and size == "1344x768":  # existing clips of tasks 1100 and 1094, copied, no new render
+                extra.append(("1344x768-8plus3-plain-bicubic-task-1100.mp4", f"{PRIV}/fine-noise/two-pass/clips/v1tm025-2p-bic-fl-c4-s42.mp4",
+                              "8 + 3 forwards (task 1100): plain bicubic upscale of the 896x512 first pass"))
+                extra.append(("1344x768-8plus3-learned-task-1094.mp4", f"{PRIV}/fine-noise/two-pass/clips/v1tm025-2p-046-fl-c4-s42.mp4",
+                              "8 + 3 forwards (task 1094): the learned upscaler on the same first pass"))
+            for name, src, what in extra:
+                dst = f"{OUT}/for-the-page/{SHORT[cs]}/{name}"
+                if os.path.exists(src) and not os.path.exists(dst):
+                    shutil.copy2(src, dst + ".tmp")
+                    os.replace(dst + ".tmp", dst)
+                if os.path.exists(dst):
+                    html.append(f"<h3>{what}</h3><video controls loop preload=metadata src='for-the-page/{SHORT[cs]}/{name}'></video>")
+                    readme.append(f"{SHORT[cs]} {size}: {name}: {what}.")
             pl = f"{M}/stills/pl-{size}-{b[2:]}-{cs}.f120.jpg"
             if os.path.exists(pl):
                 name = f"{size}-still-frame-120-plain-left-learned-right-{v['name'][:-len(UPS[v['up']]) - 1]}.jpg"
@@ -759,13 +819,14 @@ if __name__ == "__main__":
         page()
     else:
         n_up = len([f for f in os.listdir(O) if f.startswith("up-l-")])
-        if n_up < 8 and not os.path.exists(f"{HERE}/chain1101.done"):
-            BUDGET = 240
+        early = n_up < 8 and not os.path.exists(f"{HERE}/chain1101.done")
         shimmer()  # the numbers first, with no limit
         step("report 2", report2)
+        step("report 2l", lambda: report2("l"))
         step("table", table)
         T0 = time.time()
-        left = [what for what, fn in (("background", bg), ("stills", stills), ("pairs", pairs)) if step(what, fn) is False]
+        todo = (("stills", stills),) if early else (("stills", stills), ("background", bg), ("pairs", pairs))
+        left = [what for what, fn in todo if step(what, fn) is False] + (["background", "pairs"] if early else [])
         step("table", table)
         if left:
             print(f"{stamp()} left for the next call: {', '.join(left)}", flush=True)

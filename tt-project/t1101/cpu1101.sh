@@ -82,16 +82,16 @@ measures() {
 }
 reports() {
   local r
-  for r in 1 2; do
+  for r in 1 2 2l; do
     [ -s $D/report$r.txt ] && [ ! -e $D/report$r.posted ] || continue
     if ttp notify --severity normal "$(cat $D/report$r.txt)" >> $D/cpu1101.log 2>&1; then now > $D/report$r.posted; say "report $r sent"
     else say "report $r not sent (ttp notify rc $?): left for the next session"; echo failed > $D/report$r.posted.failed; fi
   done
 }
-learned() {  # the next missing learned upscale, hedgehog first; returns 0 when it made one
+learned() {  # the next missing learned upscale, arm by arm, hedgehog then alley; returns 0 when it made one
   [ ! -e $D/learned.skip ] || return 1
   local key arm n wh t0
-  for key in fl-c4-s42 fl-ca-s6; do for arm in p4x896 p4x736 p4x640 p8x640; do
+  for arm in p4x736 p4x640 p4x896 p8x640; do for key in fl-c4-s42 fl-ca-s6; do  # order of the 09:15 PST update
     n=$arm-$key
     [ -e $O/p1-$n.safetensors ] && [ ! -e $O/up-l-$n.safetensors ] || continue
     [ "$(cat $D/learned.failed 2>/dev/null | grep -cx "$n")" -lt 2 ] || continue
