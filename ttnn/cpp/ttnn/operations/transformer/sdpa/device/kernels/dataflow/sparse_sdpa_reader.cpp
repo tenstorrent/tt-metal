@@ -175,7 +175,7 @@ void kernel_main() {
         const uint32_t nblk = nblocks > g ? (nblocks - g + G - 1) / G : 0;  // this owner's blocks
         if (owner) {
             volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctr_l1);
-            const uint32_t words = 1 + (nblk + 7) / 8 * 8;
+            const uint32_t words = 1 + (nblk + 7) / 8 * 4;  // 16-bit counters, whole groups of 8
             for (uint32_t i = 0; i < words; ++i) {
                 ctr[i] = 0;
             }

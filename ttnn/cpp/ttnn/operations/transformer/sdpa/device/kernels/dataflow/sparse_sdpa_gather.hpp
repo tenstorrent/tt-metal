@@ -482,8 +482,8 @@ FORCE_INLINE uint32_t count_samples(
         ++n;
         const uint32_t b = v >> tuning::BLOCK_SHIFT;
         if (b < nblocks) {  // the partial last block is never staged
-            const uint32_t j = b / Owners;
-            noc_semaphore_inc(owner_noc[b - j * Owners] | (ctr_l1 + 4 * (1 + j)), 1);
+            const uint32_t j = b / Owners;  // 16-bit counter j: half j % 2 of word 1 + j / 2
+            noc_semaphore_inc(owner_noc[b - j * Owners] | (ctr_l1 + 4 * (1 + j / 2)), (j & 1) ? 0x10000u : 1u);
         }
     }
     return n;
@@ -519,7 +519,8 @@ FORCE_INLINE void post_samples(
 
 // An owner's plan: stage its hottest blocks, as many as minimize COPY_COST_PER_1K * rows + MISS_COST * max(0, KNEE_PCT -
 // sampled coverage) (sparse_sdpa_tuning.hpp) with its blocks standing for all (rows and coverage times Owners), at
-// most CapG. ctr: [0] all samples, [1 + j] samples of the owner's j-th block (zero up to a multiple of 8). The scan
+// most CapG. ctr: [0] all samples, then a 16-bit count per owner block (half j % 2 of word 1 + j / 2, zero up to a multiple of 8
+// blocks). The scan
 // keeps each count, saturated at LEVELS - 1, in `counts` (the RISC's zeroed block table) and how many blocks have each
 // count; whole levels are taken from the top. Lists the blocks above the cut level, then the cut level's first ones,
 // as global block numbers j * Owners + g; the rest of the CapG entries are NO_BLOCK.
@@ -534,19 +535,20 @@ struct BlockPlan {
         uint32_t ia = 0;
         const uint32_t total = ctr[0];
         if (nblk != 0 && CapG != 0 && total != 0) {
-            const uint32_t* c = ctr + 1;
+            const uint32_t* c = ctr + 1;  // two 16-bit counters per word
             for (uint32_t b = 0; b < nblk; b += 8) {
-                uint32_t v[8];
-#pragma GCC unroll 8
-                for (uint32_t i = 0; i < 8; ++i) {
-                    v[i] = c[b + i];
+                uint32_t w[4];
+#pragma GCC unroll 4
+                for (uint32_t i = 0; i < 4; ++i) {
+                    w[i] = c[b / 2 + i];
                 }
-                if ((v[0] | v[1] | v[2] | v[3] | v[4] | v[5] | v[6] | v[7]) == 0) {
+                if ((w[0] | w[1] | w[2] | w[3]) == 0) {
                     continue;
                 }
 #pragma GCC unroll 8
                 for (uint32_t i = 0; i < 8; ++i) {
-                    const uint32_t x = v[i] < LEVELS - 1 ? v[i] : LEVELS - 1;
+                    const uint32_t v = (i & 1) ? w[i / 2] >> 16 : w[i / 2] & 0xffffu;
+                    const uint32_t x = v < LEVELS - 1 ? v : LEVELS - 1;
                     counts[b + i] = x;
                     level[x]++;
                 }
