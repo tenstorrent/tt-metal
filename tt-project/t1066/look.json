@@ -1,0 +1,30 @@
+{
+ "fl4-v32-10s": {
+  "note": "look, fur and face sheets, difference maps and crops at the arm's own tile borders at contrast x8: no tile seam, artifact or background change that the control lacks. Measured step of arm minus control across the arm's column borders, mean over rows and clips: 0.31-0.36 levels of 255 (elsewhere 0.07); the control's own border at x=896 shows 0.37; largest in one 64-row piece 2.9 at a column border and 5.6 at a row border both decodes share, on high-contrast content where the two look alike.",
+  "miss": null
+ },
+ "fl4-v32-4s": {
+  "note": "look, fur and face sheets, difference maps and crops at the arm's own tile borders at contrast x8: no tile seam, artifact or background change that the control lacks. Measured step of arm minus control across the arm's column borders, mean over rows and clips: 0.34-0.45 levels of 255 (elsewhere 0.09); largest in one 64-row piece 5.6 at a column border and 8.8 at a row border both decodes share, on high-contrast content where the two look alike.",
+  "miss": null
+ },
+ "fl8-sol3-v32": {
+  "note": "look, fur and face sheets, difference maps and crops at the arm's own tile borders at contrast x8: no tile seam, artifact or background change that the control lacks. Measured step of arm minus control across the arm's column borders, mean over rows and clips: 0.28-0.32 levels of 255 (elsewhere 0.07); the control's own border at x=896 shows 0.35; largest in one 64-row piece 2.8 at a column border and 5.1 at a row border both decodes share, on high-contrast content where the two look alike.",
+  "miss": null
+ },
+ "s8-sol3": {
+  "note": "look, fur and face sheets (5 frames x 4 clips, control row above arm row), by AI on stills, not on playback: same scene, framing and motion as the 8-forward dense control; no artifact, tile seam or background change that the control lacks; fur and cartoon faces alike; the small distant human face in the alley clip is soft in the control and in the arm, the arm no worse. The shimmer and band F numbers this arm misses on are changes over time; stills cannot show them.",
+  "miss": null
+ },
+ "s8-sol2": {
+  "note": "look, fur and face sheets (5 frames x 4 clips, control row above arm row), by AI on stills, not on playback: same scene, framing and motion as the 8-forward dense control; no artifact, tile seam or background change that the control lacks; fur and cartoon faces alike; the small distant human face in the alley clip is soft in the control and in the arm, the arm no worse. The shimmer and band F numbers this arm misses on are changes over time; stills cannot show them.",
+  "miss": null
+ },
+ "fl8-sol3": {
+  "note": "look, fur and face sheets (5 frames x 4 clips, control row above arm row), by AI on stills, not on playback: same scene, framing and motion as the 8-forward dense control; no artifact, tile seam or background change that the control lacks; fur and cartoon faces alike; the small distant human face in the alley clip is soft in the control and in the arm, the arm no worse. The shimmer and band F numbers this arm misses on are changes over time; stills cannot show them.",
+  "miss": null
+ },
+ "fl8-sol2": {
+  "note": "look, fur and face sheets (5 frames x 4 clips, control row above arm row), by AI on stills, not on playback: same scene, framing and motion as the 8-forward dense control; no artifact, tile seam or background change that the control lacks; fur and cartoon faces alike; the small distant human face in the alley clip is soft in the control and in the arm, the arm no worse. The shimmer and band F numbers this arm misses on are changes over time; stills cannot show them.",
+  "miss": null
+ }
+}
