@@ -39,7 +39,7 @@ from . import host_alloc
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS
-from .cores import from_torch, max_grid, sub_cores, sub_cores_tiled, to_rm
+from .cores import from_torch, rope_grid, sub_cores, sub_cores_tiled, to_rm
 from .settings import settings
 
 
@@ -100,13 +100,15 @@ def rope_stock(
     pre-sliced per chip, so kv_actual_global is 0 (every chip reads its cos / sin from row 0; any start). The op's
     default compute config (HiFi4, fp32 DEST: the trans-mat's 0 / +-1 product is exact on bf16, DS41-83). Output dtype
     = x's. Does not consume its inputs. ROPE_UNIFORM_PROGRAM=on (P.5): the same op through the fork
-    ttnn.bringup.rotary_embedding_indexed(uniform=True), one program for the mesh instead of one per chip.
+    ttnn.bringup.rotary_embedding_indexed, one program for the mesh instead of one per chip (the fork's former
+    `uniform` option, automatic since P1.4 for kv_actual_global 0); off: the stock op (one program a chip). Grid: rope_grid (P1.6d, rule 18: the compute is a
+    matmul on every core, so max_grid; CORE_CAPS=op: P1.4's dm_grid, the whole grid).
     ``site`` / ``mesh`` (FORK_OUT_BUFFERS=on, P.16): the call writes that site's load-time output (tt/host_alloc.py) when its
     spec has one, and returns that very object."""
     rd = cos.shape[-1]
     if settings.get("ROPE_UNIFORM_PROGRAM") == "on":
-        # P.5: the fork's uniform program (one program for the mesh; valid because kv_actual_global is 0 on
-        # pre-sliced rows, checked by the op on every call)
+        # P.5: the fork's one program for the mesh (automatic since P1.4: kv_actual_global is 0 on pre-sliced rows,
+        # checked by the op on every call)
         out = None
         if site is not None:
             shape = list(x.shape)
@@ -125,9 +127,8 @@ def rope_stock(
                 rotary_dim=rd,
                 rotary_offset=x.shape[-1] - rd,
                 concat_prefix=prefix,
-                uniform=True,
                 output_tensor=out,
-                max_grid=max_grid(),
+                max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
             )
             return out
         return ttnn.bringup.rotary_embedding_indexed(
@@ -141,11 +142,14 @@ def rope_stock(
             rotary_dim=rd,
             rotary_offset=x.shape[-1] - rd,
             concat_prefix=prefix,
-            uniform=True,
-            max_grid=max_grid(),
+            max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
         )
-    # (the fork with uniform off is the stock op's program; the fork for its max_grid: FIX.15, MAX_WORKER_CORES)
-    return ttnn.bringup.rotary_embedding_indexed(
+    # (ROPE_UNIFORM_PROGRAM=off: the stock op's per-coordinate programs; P1.6d CORE_CAPS=matmul: the fork wherever the
+    # matmul cap applies, its compute being a matmul on every core)
+    g = rope_grid()
+    grid = {"max_grid": g} if (g is not None and settings.get("CORE_CAPS") == "matmul") else {}
+    op = ttnn.bringup.rotary_embedding_indexed if grid else ttnn.experimental.deepseek_prefill.rotary_embedding_indexed
+    return op(
         x,
         cos,
         sin,
@@ -156,7 +160,7 @@ def rope_stock(
         rotary_dim=rd,
         rotary_offset=x.shape[-1] - rd,
         concat_prefix=prefix,
-        max_grid=max_grid(),
+        **grid,
     )
 
 
@@ -181,9 +185,8 @@ def rope_chain(x, cos, sin, trans, rotary_offset: int, out=None, **chain) -> ttn
         memory_config=DRAM,
         rotary_dim=cos.shape[-1],
         rotary_offset=rotary_offset,
-        uniform=True,
         output_tensor=out,
-        max_grid=max_grid(),
+        max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
         **chain,
     )
     return out if out is not None else r

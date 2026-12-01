@@ -53,6 +53,11 @@ namespace ttnn::operations::bringup::moe_block::routed_experts_combine {
 
 // Circular buffer indices on the combine's cores (disjoint from the flat expert's cores; all bound to the arena).
 inline constexpr uint8_t kCbInj = 0, kCbRow = 1, kCbMeta = 2, kCbTab = 3, kCbAcc = 4, kCbOut = 5, kCbW = 6;
+// CB_FINISHED: the accumulator-local index of each finished token, compute -> writer, one a page in the order the
+// tokens finish; the writer puts the matching CB_OUT row at output row index * A + accumulator. CB_SYNC: one page the
+// compute pushes from its pack thread and waits on in its unpack thread, so the unpacker reads a finished token's sum
+// only once the packer has stored it. (Index 8 is the ports' kCbTabP.)
+inline constexpr uint8_t kCbFinished = 7, kCbSync = 9;
 
 // What the combine is planned from (k3 TtK3TokenSplitMoE.__init__: combine_auto on the flat plan's free cores).
 struct CombinePlanInputs {
@@ -84,6 +89,7 @@ struct CombinePlan {
     uint32_t snap_step_bits = 0;  // fp32 bits of the combine's snap step q (0: off)
     uint32_t home_tokens = 0;     // home tokens a chip (S)
     uint32_t row_elements = 0;    // row width, bf16 elements (W)
+    uint32_t top_k = 0;           // the router's top-k: the rows every real token gets (written out after the last)
     RowSlot row_slot;
     uint32_t row_pieces = 1;  // fabric packets a row (2: the payload holds half a row + the trailer)
     StateLayout state;
@@ -119,9 +125,9 @@ struct CombinePlan {
     uint32_t accumulator_table_offset = 0, accumulator_table_bytes = 0;  // the per-chip accumulator table's staging
     uint32_t port_table_cb_offset = 0, accumulator_table_cb_offset = 0;  // CB_TAB on the ports / accumulators
     // the accumulators' CBs: rows (CB_ROW), meta (CB_META), the sums (CB_ACC: int32 with the snap, else fp32), output
-    // (CB_OUT), weights (CB_W)
+    // (CB_OUT), weights (CB_W), the finished tokens' indices (CB_FINISHED), the pack -> unpack sync (CB_SYNC)
     uint32_t row_cb_offset = 0, meta_cb_offset = 0, accumulator_fp32_offset = 0, output_cb_offset = 0,
-             weight_cb_offset = 0;
+             weight_cb_offset = 0, finished_cb_offset = 0, sync_cb_offset = 0;
     uint32_t local_ring_offset = 0;  // the accumulators' local ring
 
     PortCores port_core;  // (chip, dir, link) -> logical core
@@ -138,7 +144,7 @@ struct CombinePlan {
 };
 
 std::shared_ptr<const CombinePlan> make_combine_plan(
-    tt::tt_metal::distributed::MeshDevice& mesh_device, MoEBlockResources& resources, const CombinePlanInputs& inputs);
+    tt::tt_metal::distributed::MeshDevice& mesh_device, MoEBlockResources& resources, const CombinePlanInputs& in);
 
 // The flat expert's side of the L1 hand-off (from its plan).
 struct FlatHandoff {
@@ -195,18 +201,18 @@ struct CombineHandles {
     std::vector<CombineArg> l1_args;
 };
 
-// The combine's kernels, CBs and runtime args on chip `chip` of `program`, a program descriptor (the flat expert's go
+// The combine's kernels, CBs and runtime args on chip `ch` of `program`, a program descriptor (the flat expert's go
 // on its own cores). Its CBs are backed by the arena buffer (common/args_table.hpp arena_backed_cbs finds them).
 CombineHandles add_combine_program(
     tt::tt_metal::ProgramDescriptor& program,
     const CombinePlan& plan,
-    ChipCoord chip,
+    ChipCoord ch,
     tt::tt_metal::distributed::MeshDevice& mesh_device,
-    const CombineBuffers& buffers,
+    const CombineBuffers& bufs,
     const FlatHandoff& flat);
 
-// The writers' l1_args with the buffers' current addresses.
-std::vector<uint32_t> resolve_l1_args(const CombineHandles& h, const CombineBuffers& buffers);
+// The writers' l1_args with the buffers' (`bufs`) current addresses.
+std::vector<uint32_t> resolve_l1_args(const CombineHandles& h, const CombineBuffers& bufs);
 
 // The sender's DRAM header cache page bytes (N x NH routed headers + a 64 B key).
 inline uint32_t hcache_page_bytes(uint32_t N) { return N * kNumHeaders * kHeaderStride + 64; }

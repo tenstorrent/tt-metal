@@ -13,9 +13,9 @@
 #include <cstdint>
 #include <vector>
 
-#include <tt_stl/assert.hpp>           // TT_FATAL
-#include <tt-metalium/data_formats/tile_constants.hpp>   // tt::constants::TILE_WIDTH
-#include <tt-metalium/vocabulary/core_coord.hpp>  // CoreCoord
+#include <tt_stl/assert.hpp>                            // TT_FATAL
+#include <tt-metalium/data_formats/tile_constants.hpp>  // tt::constants::TILE_WIDTH
+#include <tt-metalium/vocabulary/core_coord.hpp>        // CoreCoord
 
 #include "ttnn/distributed/types.hpp"                 // ttnn::MeshCoordinate
 #include "ttnn/operations/ccl/ccl_common.hpp"         // get_linearized_index_from_physical_coord
@@ -114,7 +114,12 @@ inline bool rotation_exact_sp_geometry(const operation_attributes_t& args) {
 // (row, col) and rotates over mesh_rows slabs of mesh_cols * chunk_local. 1 everywhere else. The metadata
 // path folds this into the reader's geometry split, so host and device regroup identically.
 inline uint32_t query_geometry_split(const operation_attributes_t& args) {
-    return (args.has_fused_ring() && args.fused_ring->full_mesh) ? args.fused_ring->mesh_cols : 1u;
+    if (!args.has_fused_ring() || !args.fused_ring->full_mesh) {
+        return 1u;
+    }
+    // The TP windows run along the inner mesh axis of the tensor-rank order: columns when row-major,
+    // rows when column-major (SP on mesh axis 1).
+    return args.fused_ring->column_major ? args.fused_ring->mesh_rows : args.fused_ring->mesh_cols;
 }
 
 struct QueryGeometryRanks {
@@ -122,7 +127,8 @@ struct QueryGeometryRanks {
     uint32_t tp_index;
 };
 
-// (SP rank, TP window) that causal geometry sees for a canonical row-major tensor rank.
+// (SP rank, TP window) that causal geometry sees for a canonical tensor rank (row-major, or column-major with
+// full_mesh_outer_axis 1).
 inline QueryGeometryRanks query_geometry_ranks(
     const operation_attributes_t& args, uint32_t device_index, uint32_t tp_index) {
     const uint32_t split = query_geometry_split(args);
@@ -132,6 +138,33 @@ inline QueryGeometryRanks query_geometry_ranks(
     return {device_index / split, device_index % split};
 }
 
+// PB.3A (lane_rows > 0): a device's natural chunk offset (natural_query_blocks: the chunk token its first query is).
+inline uint32_t natural_query_offset(
+    const operation_attributes_t& args, uint32_t device_index, uint32_t tp_index, uint32_t Sq) {
+    TT_FATAL(args.block_cyclic.has_value() && args.natural_query_blocks, "indexer_score lanes: natural query blocks");
+    const uint32_t split = query_geometry_split(args);
+    const uint32_t chunk_local = args.block_cyclic->chunk_local * args.key_compression_ratio * split;
+    const auto ranks = query_geometry_ranks(args, device_index, tp_index);
+    const uint32_t qrows = args.natural_query_rows ? args.natural_query_rows : chunk_local;
+    return ranks.device_index * qrows + ranks.tp_index * Sq;
+}
+
+// PB.3A: the attributes of one lane's devices (a natural_query_lane call of that lane).
+inline operation_attributes_t lane_attributes(const operation_attributes_t& args, uint32_t lane) {
+    TT_FATAL(lane < args.lane_starts.size(), "indexer_score lanes: lane {} of {}", lane, args.lane_starts.size());
+    operation_attributes_t a = args;
+    a.chunk_start_idx = args.lane_starts[lane];
+    a.kv_len = args.lane_kv_lens[lane];
+    a.natural_query_lane_lo = lane * args.lane_rows;
+    a.natural_query_lane_hi = (lane + 1) * args.lane_rows;
+    return a;
+}
+
+inline uint32_t lane_of_device(
+    const operation_attributes_t& args, uint32_t device_index, uint32_t tp_index, uint32_t Sq) {
+    return natural_query_offset(args, device_index, tp_index, Sq) / args.lane_rows;
+}
+
 inline DeviceCausalGeometry device_causal_geometry(
     const operation_attributes_t& args, uint32_t device_index, uint32_t tp_index, uint32_t Sq) {
     const bool has_bc = args.block_cyclic.has_value();
@@ -139,8 +172,9 @@ inline DeviceCausalGeometry device_causal_geometry(
     const uint32_t split = has_bc ? query_geometry_split(args) : 1u;
     TT_FATAL(
         !has_bc || args.block_cyclic->sp % split == 0,
-        "indexer_score: full-mesh block-cyclic sp={} must be a multiple of mesh_cols={}",
+        "indexer_score: full-mesh block-cyclic sp={} must be a multiple of the inner mesh dim ({})={}",
         has_bc ? args.block_cyclic->sp : 0u,
+        (args.has_fused_ring() && args.fused_ring->column_major) ? "mesh_rows" : "mesh_cols",
         split);
     const uint32_t sp = has_bc ? args.block_cyclic->sp / split : 1u;
     // Stored block-cyclic geometry is in compressed K rows; causal ownership remains in query-token units.
@@ -155,7 +189,11 @@ inline DeviceCausalGeometry device_causal_geometry(
         // c*Sq + [0, Sq): a linear diagonal with no straddle, at any tile-aligned start.
         // natural_query_rows (P.31): the queries' own per-SP-rank rows when their chunk is not the key cache's
         const uint32_t qrows = args.natural_query_rows ? args.natural_query_rows : chunk_local;
-        const uint32_t first = args.chunk_start_idx + device_index * qrows + tp_index * Sq;
+        const uint32_t off = device_index * qrows + tp_index * Sq;
+        // PB.3A (packed prefill): a lane's devices take their positions relative to the lane's first token
+        const bool in_lane =
+            args.natural_query_lane_hi > 0 && off >= args.natural_query_lane_lo && off < args.natural_query_lane_hi;
+        const uint32_t first = args.chunk_start_idx + (in_lane ? off - args.natural_query_lane_lo : off);
         return DeviceCausalGeometry{first / kCausalTileWidth, 0u, 0u};
     }
     TT_FATAL(
@@ -178,7 +216,8 @@ inline uint32_t device_index_for(
 }
 
 // The fused full-mesh ring communicates in snake order while K ownership and causal geometry stay in
-// canonical row-major order. Axis mode keeps the historical identity mapping.
+// canonical row-major order (column-major when full_mesh_outer_axis is 1). Axis mode keeps the historical identity
+// mapping.
 inline uint32_t transport_rank_for(
     const operation_attributes_t& args, const ttnn::MeshCoordinate& coord, const Tensor& q) {
     if (!args.has_fused_ring() || !args.fused_ring->full_mesh) {
@@ -193,8 +232,11 @@ inline uint32_t transport_to_tensor_rank(const operation_attributes_t& args, uin
     if (!args.has_fused_ring() || !args.fused_ring->full_mesh) {
         return transport_rank;
     }
-    return ttnn::ccl::snake_ring::row_major_index(
-        transport_rank, args.fused_ring->mesh_rows, args.fused_ring->mesh_cols, args.fused_ring->snake_orientation);
+    const auto& fused = *args.fused_ring;
+    return fused.column_major ? ttnn::ccl::snake_ring::column_major_index(
+                                    transport_rank, fused.mesh_rows, fused.mesh_cols, fused.snake_orientation)
+                              : ttnn::ccl::snake_ring::row_major_index(
+                                    transport_rank, fused.mesh_rows, fused.mesh_cols, fused.snake_orientation);
 }
 
 // The two non-hashed runtime args derived from k's shape + the optionals. Single source for both create()

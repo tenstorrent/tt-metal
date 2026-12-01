@@ -36,3 +36,17 @@ Source: none (new op), deepseek_v41_flash_d_p P.24 (TINY_KERNELS, owner 2026-10-
 - Measured (8x4, 5120 chunk shapes, models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.NC_layer.md):
   native == the Python prepared route bit for bit, repeats 0, no program-cache growth on fresh buffers.
 - Files: as the entries above; tests models/demos/deepseek_v41_flash_d_p/tests/native/, tests/woa/test_gmm_native_layer.py.
+
+### P1.8: the pre-port Python route removed (2026-12-01)
+- What: `generic/` (the pre-port Python prepared route, kept for the NC op tests only) deleted.
+- Why: owner 2026-12-01, deepseek_v41_flash_d_p P1.8: the prepared-program mechanism (ttnn.bringup.prepare_program /
+  run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
+- Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_native_lowbit.py, tests/woa (NC.1 only)).
+- Files: generic/ (deleted), README.md
+
+### Brought to model_bringup (2026-12-01, deepseek_v41_flash_d_p MB.P9)
+- What: the batching branch's Phase 1 step 8 for this fork (afa3196b270), brought to model_bringup in MB.P9's one
+  batch (OWNER 2026-11-30 Phase 1 step 9): generic/ deleted.
+- Why: one fork state on both branches (op maintenance only; the single-request path runs the same op code at 8192).
+- Needed by: deepseek_v41_flash_d_p MB.P9 (model_bringup)
+- Checked: the MB.P9 gate.

@@ -28,7 +28,7 @@ import ttnn
 
 from .ccl import dealloc
 from .common import DRAM
-from .cores import max_grid, sub_cores
+from .cores import nonmm_grid, sub_cores
 from .layout import HC
 from .settings import settings
 
@@ -47,13 +47,13 @@ class TtHcCollapse:
         assert x.shape[-1] == self.n * w and pre.shape[-1] >= self.n and pre.shape[-2] == rows, (x.shape, pre.shape)
         ng = self.n * (self.n + 2)
         if self.fused and pre.shape[-1] == ng:
-            _, y = ttnn.bringup.mhc_pre_xing(pre, x, n=self.n, coefficients_given=True, max_grid=max_grid())
+            _, y = ttnn.bringup.mhc_pre_xing(pre, x, n=self.n, coefficients_given=True, max_grid=nonmm_grid())
             return y
         if x.dtype == ttnn.bfloat16:
             # BF16_ACTIVATIONS=on (P.20) with a bare [R, n] pre (the hybrid harness): the fork's collapse on the pre
             # padded to the mixes' width (only columns 0..n-1 are read); y bf16, one rounding of the fp32 sum
             p = ttnn.pad(pre, [(0, 0), (0, 0), (0, 0), (0, ng - pre.shape[-1])], 0.0) if pre.shape[-1] < ng else pre
-            _, y = ttnn.bringup.mhc_pre_xing(p, x, n=self.n, coefficients_given=True, max_grid=max_grid())
+            _, y = ttnn.bringup.mhc_pre_xing(p, x, n=self.n, coefficients_given=True, max_grid=nonmm_grid())
             if p is not pre:
                 dealloc(p)
             return y

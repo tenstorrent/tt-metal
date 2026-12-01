@@ -76,10 +76,6 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                     Logical and padded leading dimensions must match input. Width must be a multiple
                     of 32 with no extra width padding. Its channels are copied before the rotated
                     input in the output.
-                uniform (bool): bring-up option, scalar form only, default False (one program per mesh
-                    coordinate, as the stock op). True: one program for the whole mesh range; valid
-                    only for per-chip pre-sliced cos/sin read from row 0, so it requires
-                    kv_actual_global == 0 and no seq_subshard_axis (checked on every call).
                 output_tensor (ttnn.Tensor, optional): bring-up option, scalar form only, default None
                     (the op allocates its output). Given: the op writes this tensor, whose spec must be
                     exactly the output spec (shape, dtype, layout, memory config; checked on every call),
@@ -122,7 +118,6 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                 const std::optional<uint32_t>&,
                 uint32_t,
                 const std::optional<Tensor>&,
-                bool,
                 const std::optional<Tensor>&,
                 std::optional<CoreCoord>,
                 uint32_t,
@@ -142,7 +137,6 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
             nb::arg("rotary_dim") = std::nullopt,
             nb::arg("rotary_offset") = 0,
             nb::arg("concat_prefix") = std::nullopt,
-            nb::arg("uniform") = false,
             nb::arg("output_tensor") = std::nullopt,
             nb::arg("max_grid") = std::nullopt,
             nb::arg("input_heads") = 0,

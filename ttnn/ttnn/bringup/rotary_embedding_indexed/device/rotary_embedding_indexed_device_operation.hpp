@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <variant>
+#include <vector>
 
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -35,11 +36,6 @@ struct RotaryEmbeddingIndexedDeviceOperation {
         uint32_t rotary_offset;
         MemoryConfig output_mem_config;
         ttnn::DeviceComputeKernelConfig compute_kernel_config;
-        // Bring-up option (DeepSeek-V4.1 P.5), default false = the stock op's one program per mesh coordinate.
-        // True: ONE program for each mesh coordinate range (built at the range's first coordinate), valid only
-        // when the cos/sin row offset is the same on every chip: scalar path, kv_actual_global == 0 and no
-        // seq_subshard_axis (per-chip pre-sliced cos/sin read from row 0). Hashed; checked on every call.
-        bool uniform = false;
         // Bring-up option max_grid (deepseek_v41_flash_d_p FIX.15, agent rule 18): the op runs on the rectangle
         // (0, 0) .. (max_grid.x - 1, max_grid.y - 1) of the device's compute grid. Default (none) = the whole grid.
         // Hashed when set.
@@ -69,11 +65,13 @@ struct RotaryEmbeddingIndexedDeviceOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    // Per-device sharding means each mesh coordinate gets its own program (my_sp_coord is a per-device
-    // compile-time arg), so the op builds the mesh workload itself rather than stamping one coord-blind
-    // ProgramSpec. No per-coordinate state is needed on cache hits (override re-derives everything from
-    // attributes/tensor_args), but the mesh-workload adapter requires a shared-variables type.
-    struct SharedVariables {};
+    // The op builds the mesh workload itself: one program per range with a whole-mesh chip table (fabric up),
+    // else one per chip.
+    struct SharedVariables {
+        // Tensor addresses and (scalar path) kv_actual_global last applied to every program; kept on the first
+        // program only (see override_runtime_arguments).
+        std::vector<uint64_t> applied_run_args;
+    };
 
     struct MeshWorkloadFactory {
         using shared_variables_t = SharedVariables;
@@ -94,13 +92,14 @@ struct RotaryEmbeddingIndexedDeviceOperation {
     private:
         using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
 
-        // Build this device's named-arg ProgramSpec (my_sp_coord baked from `coord`), compile it via
-        // MakeProgramFromSpec, and set its initial run args.
+        // Build and compile the program, and set its initial run args. `chip_table`: whole-mesh table, or nullopt
+        // for `coord`'s own program.
         static cached_program_t create_at(
             const operation_attributes_t& args,
             const ttnn::MeshCoordinate& coord,
             const tensor_args_t& tensor_args,
-            tensor_return_value_t& output);
+            tensor_return_value_t& output,
+            const std::optional<std::vector<uint32_t>>& chip_table);
     };
 
     using program_factory_t = std::variant<MeshWorkloadFactory>;
@@ -135,7 +134,6 @@ ttnn::Tensor rotary_embedding_indexed(
     uint32_t rotary_offset,
     const std::optional<ttnn::Tensor>& concat_prefix,
     bool row_major_output = false,
-    bool uniform = false,
     const std::optional<ttnn::Tensor>& output_tensor = std::nullopt,
     std::optional<CoreCoord> max_grid = std::nullopt);
 

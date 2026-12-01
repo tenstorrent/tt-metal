@@ -18,7 +18,6 @@ only move tiles and records.
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from pathlib import Path
 
 import ttnn
@@ -33,10 +32,6 @@ BLOCK_EXP2 = 32 * 32 + 32
 BLOCK_DATA = (BLOCK_EXP2 + 32 * 32 + 63) // 64 * 64
 BLOCK_BYTES = BLOCK_DATA + 32 * WIDTH
 CB_IN, CB_ROWS, CB_ROUNDED = 0, 16, 17
-K_WRITER, WR_ROW0 = 1, 3  # (program(): the writer's kernel index and row0's runtime-arg index)
-RW_PAGE0 = 3  # (round_program(): page0's runtime-arg index in the writer, kernel K_WRITER)
-_PREPARED_CAP = 64
-_PREPARED = OrderedDict()  # prepared=True: key -> (mesh device, PreparedProgram | None) (could not prepare), LRU
 _FMT = {}  # dtype -> (record bytes, magnitude bits); filled lazily (ttnn dtypes are hashable enum values)
 
 
@@ -63,13 +58,6 @@ def _grid(device, max_grid=None) -> tuple[int, int]:
         return g.x, g.y
     mx, my = (max_grid.x, max_grid.y) if hasattr(max_grid, "x") else tuple(max_grid)
     return max(1, min(g.x, mx)), max(1, min(g.y, my))
-
-
-def _mg_key(max_grid):
-    """max_grid as a hashable value (the prepared programs' key; None = the whole grid)."""
-    if max_grid is None:
-        return None
-    return (max_grid.x, max_grid.y) if hasattr(max_grid, "x") else tuple(max_grid)
 
 
 def _cores(device, bands: int, max_grid=None):
@@ -202,21 +190,25 @@ def ckv_bfp4(
     prefix: ttnn.Tensor | None = None,
     compact: bool = False,
     max_grid=None,
+    dynamic_row0: bool = False,
 ) -> ttnn.Tensor | None:
     """ckv [1, 1, n, 512] bf16 TILE (n % 32 == 0; on a mesh, the same program on every chip) -> rows [row0, row0 + n)
     of ``rows`` ([1, 1, R, 320] uint8 ROW_MAJOR, written in place). ``rounded``: also return the rounded values as a new
     [1, 1, n, 512] bf16 TILE tensor (else None). ``dtype``: bfloat4_b (default, 320 B records) or bfloat8_b (576 B
     records: [32 exponents | the same 32 | 512 sign-magnitude bytes]). ``blocks`` (bfloat8_b only): ``rows`` is
     [1, 1, R / 32, BLOCK_BYTES], 32 consecutive rows a page (the sparse_sdpa window: two NoC reads a block), row0 % 32
-    == 0. ``prepared`` (default False: a fresh descriptor through generic_op every call): the program is built once per
-    (mesh, n, rounded, dtype, blocks, memory configs) and dispatched as a prepared program (ttnn.bringup.run_prepared,
-    row0 a value slot): the same program and bytes without the per-call descriptor build. ``prefix`` (option, default
+    == 0. ``prepared``: retired (deepseek_v41_flash_d_p P1.8, the prepared-program mechanism removed): accepted and
+    ignored; every call builds its descriptor and runs it through ttnn.generic_op. ``prefix`` (option, default
     None; not with ``rounded``): a second bf16 TILE input [1, 1, m, 512] (m % 32 == 0) whose rows go first - one call
     writes [prefix | ckv] at [row0, row0 + m + n), the same records as two calls (prefix at row0, ckv at row0 + m).
     ``compact`` (option, default False): the program's cores as merged rectangles instead of one range per core (the
     same cores, kernels and runtime args; less host dispatch work a call). ``max_grid`` (option, default None = the
     device's whole compute grid; deepseek_v41_flash_d_p FIX.15): a ttnn.CoreCoord or (x, y); the program's cores are
-    taken from the rectangle (0, 0) .. (max_grid - 1) of the grid (a Galaxy's 110-core cap)."""
+    taken from the rectangle (0, 0) .. (max_grid - 1) of the grid (a Galaxy's 110-core cap). ``dynamic_row0`` (option,
+    default False; with ``compact``): row0 is the writer's common arg (generic_op's program cache keys the structure
+    only, so every row0 hits one program; deepseek_v41_flash_d_p PB.9X). The same bytes."""
+    if dynamic_row0:
+        assert compact, "dynamic_row0: with compact=True"
     if prefix is not None:
         assert not rounded, "prefix: no rounded output"
         assert prefix.dtype == ttnn.bfloat16 and prefix.layout == ttnn.TILE_LAYOUT, (prefix.dtype, prefix.layout)
@@ -244,12 +236,7 @@ def ckv_bfp4(
             memory_config or ttnn.DRAM_MEMORY_CONFIG,
         )
     io = ([prefix] if prefix is not None else []) + [ckv, rows] + ([out] if out is not None else [])
-    pp = _prepared(ckv, rows, out, row0, io, dtype, blocks, prefix, compact, max_grid) if prepared else None
-    if pp is not None:
-        # (looked up on ttnn.bringup at each call: the bring-up capture wraps run_prepared, F201)
-        ttnn.bringup.run_prepared(pp, io, [] if compact else [row0])
-    else:
-        ttnn.generic_op(io, program(ckv, rows, row0, out, dtype, blocks, prefix, compact, max_grid))
+    ttnn.generic_op(io, program(ckv, rows, row0, out, dtype, blocks, prefix, compact, max_grid))
     return out
 
 
@@ -344,10 +331,8 @@ def bfp_round(
     """x bf16 TILE (any rank, its tiles in order) -> its values rounded to nearest even onto the ``dtype`` grid
     (bfloat4_b default, or bfloat8_b; one exponent per 16 values of a tile's face row), as a new TILE tensor of x's
     shape, or written in place into ``out`` (TILE, ``dtype``, x's width) at row ``row0`` (a multiple of 32) of its
-    flattened rows; returns that tensor. On a mesh, the same program on every chip. ``prepared`` (default False: a
-    fresh descriptor through generic_op every call): built once per (mesh, tiles, dtype, memory configs) and dispatched
-    by ttnn.bringup.run_prepared, the table's first page a value slot (as ckv_bfp4's). ``compact``, ``max_grid``: as
-    ckv_bfp4's."""
+    flattened rows; returns that tensor. On a mesh, the same program on every chip. ``prepared``: retired (P1.8), accepted
+    and ignored (as ckv_bfp4's). ``compact``, ``max_grid``: as ckv_bfp4's."""
     dtype = dtype or (out.dtype if out is not None else ttnn.bfloat4_b)
     _fmt(dtype)
     assert x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT, (x.dtype, x.layout)
@@ -363,91 +348,8 @@ def bfp_round(
         rows_x, rows_out = _vol(x) // w, _vol(out) // w
         assert row0 % 32 == 0 and 0 <= row0 and row0 + rows_x <= rows_out, (row0, rows_x, rows_out)
         page0 = row0 // 32 * (w // 32)
-    io = [x, out]
-    pp = _prepared_round(x, out, page0, io, compact, max_grid) if prepared else None
-    if pp is not None:
-        ttnn.bringup.run_prepared(pp, io, [] if compact else [page0])
-    else:
-        ttnn.generic_op(io, round_program(x, out, page0, compact, max_grid))
+    ttnn.generic_op([x, out], round_program(x, out, page0, compact, max_grid))
     return out
-
-
-def _prepared_round(x, out, page0, io, compact=False, max_grid=None):
-    """bfp_round(prepared=True): the round program for this (mesh, tiles, dtype, memory configs), prepared once (page0 a
-    value slot), or None when it cannot be prepared (the patch count says a frozen arg matched an io address)."""
-    mesh = x.device()
-    nt = _vol(x) // 1024
-    # (compact: page0 is frozen in the program, so it is in the key)
-    key = (
-        "round",
-        mesh.id(),
-        nt,
-        str(out.dtype),
-        str(x.memory_config()),
-        str(out.memory_config()),
-        compact,
-        page0 if compact else None,
-        _mg_key(max_grid),
-    )
-    hit = _PREPARED.get(key)
-    if hit is not None:
-        _PREPARED.move_to_end(key)
-        return hit[1]
-    desc = round_program(x, out, page0, compact, max_grid)
-    shape = mesh.shape
-    md = ttnn.MeshProgramDescriptor()
-    md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(shape[0] - 1, shape[1] - 1))] = desc
-    pp = ttnn.bringup.prepare_program(md, io, [] if compact else [(K_WRITER, RW_PAGE0)])
-    gx, gy = _grid(mesh, max_grid)
-    cores = max(1, min(nt, gx * gy))
-    # reader: x; writer: out, page0 - one slot each a core (compact: x and out one common slot each); anything else
-    # matched a frozen value
-    entry = (mesh, pp if pp.patch_count == (2 if compact else cores * 3) else None)
-    if len(_PREPARED) >= _PREPARED_CAP:
-        _PREPARED.popitem(last=False)
-    _PREPARED[key] = entry
-    return entry[1]
-
-
-def _prepared(ckv, rows, out, row0, io, dtype=None, blocks=False, prefix=None, compact=False, max_grid=None):
-    """prepared=True: the program for this (mesh, n, rounded, dtype, blocks, memory configs), built and prepared once (row0 a
-    value slot, every tensor address patched), or None when it cannot be prepared (a frozen runtime arg equal to an io
-    address: the patch count says so) - the caller then takes the plain generic_op path."""
-    mesh = ckv.device()
-    key = (
-        mesh.id(),  # (MeshDevice::id: unique per opened mesh, a reopened mesh never hits an old program)
-        ckv.shape[-2],
-        out is not None,
-        str(dtype or ttnn.bfloat4_b),
-        blocks,
-        str(ckv.memory_config()),
-        str(rows.memory_config()),
-        str(out.memory_config()) if out is not None else None,
-        prefix.shape[-2] if prefix is not None else None,
-        str(prefix.memory_config()) if prefix is not None else None,
-        row0 if compact else None,  # (compact: row0 is frozen in the program)
-        compact,
-        _mg_key(max_grid),
-    )
-    hit = _PREPARED.get(key)
-    if hit is not None:
-        _PREPARED.move_to_end(key)
-        return hit[1]
-    desc = program(ckv, rows, row0, out, dtype, blocks, prefix, compact, max_grid)
-    shape = mesh.shape
-    md = ttnn.MeshProgramDescriptor()
-    md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(shape[0] - 1, shape[1] - 1))] = desc
-    pp = ttnn.bringup.prepare_program(md, io, [] if compact else [(K_WRITER, WR_ROW0)])
-    npre = prefix.shape[-2] if prefix is not None else 0
-    cores = len(_cores(mesh, (npre + ckv.shape[-2]) // 32, max_grid))
-    # reader: ckv [, prefix]; writer: rows [, out], row0 - one slot each a core (compact: the tensors one common slot
-    # each, row0 frozen); anything else matched a frozen value
-    nio = 2 + (out is not None) + (prefix is not None)
-    entry = (mesh, pp if pp.patch_count == (nio if compact else cores * (nio + 1)) else None)
-    if len(_PREPARED) >= _PREPARED_CAP:
-        _PREPARED.popitem(last=False)
-    _PREPARED[key] = entry
-    return entry[1]
 
 
 # ---------------------------------------------------------------------------------------------------------------------

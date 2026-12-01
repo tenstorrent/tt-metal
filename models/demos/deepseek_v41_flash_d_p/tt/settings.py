@@ -51,6 +51,19 @@ TABLE = {
         "OWNER rule 3: not a criterion) (results/MB.9_ladder.md); off = the path before (GALAXY / the rule; wo_a "
         "WO_A_GMM_*). Other chunk sizes make none of these keys: unchanged either way",
     ),
+    "MM_TUNED256": Setting(
+        "on",
+        ("on", "off"),
+        "MB.P9 (OWNER 2026-11-30 Phase 1 step 9: the 8192 matmul tables keyed by chunk, as the batching branch's "
+        "P1.2 / FIX.45, so both branches run the same configs at 8192). on = the dense matmuls of an 8192 chunk on the "
+        "8x4 (256 rows a chip, and the 1024 rows some of them pass) take the batching branch's 8x4 re-sweep "
+        "(PB.MM256: tt/mm_configs.GALAXY256; GMM256 for the grouped wo_a's knobs), looked up before GALAXY160 / "
+        "GALAXY / the rule: each faster, deterministic and within the accuracy limits there; wq_b (minimal) and wo_a "
+        "(block_w 2) change the fp32 summation order over K (DS41-390; OWNER rule 3: not a criterion). off = this "
+        "branch's 8192 path before MB.P9 (GALAXY / the rule; wo_a WO_A_GMM_*). A 5120 chunk (160 rows a chip) makes "
+        "none of these keys: unchanged either way. Read at load on this branch (bringup/hooks.py lists only "
+        "MM_TUNED160 as a call-time switch)",
+    ),
     "WO_A_CONFIG": Setting(
         "tuned",
         ("tuned", "auto"),
@@ -198,7 +211,8 @@ TABLE = {
     "GENERIC_OP_PREPARED": Setting(
         "on",
         ("on", "off"),
-        "P.1 (galaxy 8x4, owner focus: host time per chunk): on = every fabric_reduce_scatter (tt/ccl.py: the attention "
+        "(P1.8: fabric_reduce_scatter is the native C++ op since NC.2; this flag only keeps its refusal checks, no "
+        "prepared program runs.) P.1 (galaxy 8x4, owner focus: host time per chunk): on = every fabric_reduce_scatter (tt/ccl.py: the attention "
         "out sum_cols, the q_a tp_sum, compressor / indexer sums; 92 a chunk on the block MoE path) dispatches its "
         "cached descriptor as a prepared program (fork option prepared=True: ttnn.bringup.prepare_program once per "
         "descriptor, ttnn.bringup.run_prepared each call, no runtime argument re-applied); needs GLUE_FOLD=on "
@@ -650,6 +664,15 @@ TABLE = {
         "and combine send each row as two packets (the ops read the payload the mesh opened with). off = 10880 B, a "
         "row a packet, as MOE_BLOCK_SRC=main / carried",
     ),
+    "MOE_DOWN_BANKS": Setting(
+        "rotate",
+        ("rotate", "nearest"),
+        "P1.7 (overseer OV-96, 2026-12-01): MOE_BLOCK_SRC=block, the routed experts' down weights in DRAM "
+        "(ttnn.bringup.moe_block FlatLayoutOptions.down_banks_nearest). rotate = core d's block k in bank (d + k) % 8, "
+        "the layout before main #67450 (every cached .moe_blk file is laid out so). nearest = main #67450's: each "
+        "down core's blocks on its nearest bank(s) (fewer NOC0 hops a block; values identical) - a new weight layout, "
+        "so every layer's cache is rebuilt (~2.7 min and ~7.6 GB a layer): owner decision",
+    ),
     "MESH_PROGRAMS": Setting(
         "on",
         ("legacy", "on"),
@@ -667,8 +690,8 @@ TABLE = {
         ("legacy", "on"),
         "P.64 (owner 2026-11-14: fewer host calls, attention-side small ops): the window write of every layer "
         "(WINDOW_KV_FORMAT=bf16_tiles with WINDOW_KV_KEEP=snapshot128 / ring / none, more than one chip; "
-        "tt/attention._window_region). legacy = the chip's own untilized rows written by ttnn.bringup.slice_write "
-        "into the region, the ring's 2-4 pieces each by ttnn.slice + ttnn.bringup.slice_write, then the neighbour "
+        "tt/attention._window_region). legacy = the chip's own untilized rows written by ttnn.experimental.slice_write "
+        "into the region, the ring's 2-4 pieces each by ttnn.slice + ttnn.experimental.slice_write, then the neighbour "
         "send (tt/window_send.WindowSend, prepared): 9 launches a layer with the untilize. on = the region rows and "
         "the ring pieces copied by a second kernel (NCRISC of the send core, COPY_CORES=1) in the send's own prepared "
         "program, the ring pieces as per-call values, the send reading the carry from the untilized rows "
@@ -699,8 +722,9 @@ TABLE = {
     "EXPERT_X_PIECES": Setting(
         "min8k",
         ("legacy", "min8k"),
-        "P.59 (owner 2026-11-14): MOE_BLOCK_SRC=main only - the flat routed expert's x snake "
-        "cut-through pieces (ttnn.bringup.moe_block_main FlatLayoutOptions.x_min_piece_bytes, "
+        "P.59 (owner 2026-11-14; re-measured on the rebased block by P1.7: -15 / -11 / -10 % of the flat op at "
+        "256 / 512 / 1024 tokens an expert, bit-identical): the flat routed expert's x snake "
+        "cut-through pieces (ttnn.bringup.moe_block / moe_block_main FlatLayoutOptions.x_min_piece_bytes, "
         "flat_routed_expert_program_factory.cpp). legacy = the source's choice (4 pieces whenever the x block splits "
         "into 4 16-byte-aligned pieces; 64-row sub-blocks: 4 x 4352 B). min8k = Marko Staletovic's 1e2ab798da1 "
         "(x-pieces hunk only): the most of 4 / 2 / 1 pieces of at least 8 KB each (64-row sub-blocks: 2 x 8704 B; "
@@ -708,9 +732,9 @@ TABLE = {
         "benchmark (12 experts x M tokens): M 256 946 -> 744 us, 2048 6034 -> 5026; M 64 unchanged",
     ),
     "TAIL_A2A_PREPARED": Setting(
-        "on",
-        ("on", "off"),
-        "P.2 (galaxy 8x4, owner focus: host time per chunk): MOE_IMPL=block, MOE_TAIL=fused only. on = the fused tail's "
+        "off",
+        ("off",),
+        "RETIRED (P1.8, OWNER 2026-12-01: the prepared-program mechanism is removed; only off remains). P.2 (galaxy 8x4, owner focus: host time per chunk): MOE_IMPL=block, MOE_TAIL=fused only. on = the fused tail's "
         "(TailA2A, models/demos/moe_block/tt/tail_a2a.py) cached descriptors, one per (y, se, out) addresses, are each "
         "prepared once (ttnn.bringup.prepare_program, MoEOptions.tail_prepared) and dispatched with "
         "ttnn.bringup.run_prepared: no per-call hashing of the inline kernel sources, no runtime argument re-applied "
@@ -1231,9 +1255,10 @@ TABLE = {
         "threshold on both sides (131072 = MB.6's value). Call-time",
     ),
     "CKV_BFP4_PREPARED": Setting(
-        "on",
-        ("on", "off"),
-        "P.7 (galaxy 8x4, owner focus: host time per chunk; DS41-135): on = ttnn.bringup.ckv_bfp4 (CKV_FORMAT=bfp4_rows, "
+        "off",
+        ("off",),
+        "RETIRED (P1.8, OWNER 2026-12-01: the prepared-program mechanism is removed; the forks' prepared option is "
+        "ignored; only off remains; ckv_bfp4 / bfp_round run on no shipped path). P.7 (galaxy 8x4, owner focus: host time per chunk; DS41-135): on = ttnn.bringup.ckv_bfp4 (CKV_FORMAT=bfp4_rows, "
         "tt/compressor.AttnTable.append_tiles; WINDOW_KV_FORMAT=bfp8_blocks, tt/attention._put_blocks) and "
         "ttnn.bringup.bfp_round (INDEX_K_FORMAT / INDEX_Q_FORMAT=bfp4, tt/indexer.py) build their program once per "
         "(mesh, n, rounded) and dispatch it as a "
@@ -1310,10 +1335,12 @@ TABLE = {
         ("on", "off"),
         "P.5 (galaxy 8x4, perf_proposals ROPE_UNIFORM_PROGRAM; takes effect with ROPE_IMPL=on): on = every RoPE site "
         "(tt/rope.rope_stock: attention q and inverse o, window kv, compressor ckv / k, indexer q; 136 calls a chunk on "
-        "8x4) through the fork ttnn.bringup.rotary_embedding_indexed(uniform=True): ONE program for the whole mesh "
-        "instead of one per chip (the stock op bakes my_sp_coord per coordinate; with per-chip pre-sliced cos / sin "
-        "and kv_actual_global 0 every chip reads row 0, so the programs are identical). Same kernels, same values. "
-        "off = the stock ttnn.experimental.deepseek_prefill.rotary_embedding_indexed (32 programs a call on 8x4)",
+        "8x4) through the fork ttnn.bringup.rotary_embedding_indexed: ONE program for the whole mesh instead of one "
+        "per chip (the stock op bakes my_sp_coord per coordinate; with per-chip pre-sliced cos / sin and "
+        "kv_actual_global 0 every chip reads row 0, so the programs are identical; the fork's opt-in uniform option "
+        "until P1.4, automatic since; since the P1.5c re-sync both the fork and the stock op take main #64703's chip "
+        "table: one program a mesh either way, the fork keeps output_tensor / max_grid). Same kernels, same values. "
+        "off = the stock ttnn.experimental.deepseek_prefill.rotary_embedding_indexed",
     ),
     "ROPE_CHAINS": Setting(
         "on",
@@ -1329,9 +1356,9 @@ TABLE = {
         "nlp_concat_heads -> typecast, split -> rope -> bfp_round (the path before P.22)",
     ),
     "PREPARED_ALL": Setting(
-        "on",
-        ("on", "off"),
-        "P.14 (galaxy 8x4, owner 2026-10-29 / OV-23: no Python-built op stays non-prepared). Census (warm chunks, 8x4): "
+        "off",
+        ("off",),
+        "RETIRED (P1.8, OWNER 2026-12-01: the prepared-program mechanism and tt/prepared_tail.py are removed; only off remains: MOE_BLOCK_SRC=carried runs TailA2A's own address-keyed path). P.14 (galaxy 8x4, owner 2026-10-29 / OV-23: no Python-built op stays non-prepared). Census (warm chunks, 8x4): "
         "every Python-built program the model dispatches a chunk already goes through ttnn.bringup.run_prepared (fused "
         "head, fused tail, sparse_all_gather_2d, ckv_bfp4, bfp_round; no ttnn.generic_op call), the rest are C++ device "
         "ops (TTNN's program cache). on = the block MoE's fused tail (TailA2A, 40 calls a chunk) keyed on the tensors' "
@@ -1517,7 +1544,7 @@ TABLE = {
         8,
         None,
         "P.32 (WINDOW_KV_KEEP=ring | none): Tensix cores a chip (one row from (0, 0)) of the ring's small copies "
-        "(ttnn.slice / ttnn.bringup.slice_write of <= 192 rows of 1 KiB, the untilize of a chip's own 160 rows): a "
+        "(ttnn.slice / ttnn.experimental.slice_write of <= 192 rows of 1 KiB, the untilize of a chip's own 160 rows): a "
         "dispatch's host cost on 32 chips grows with its per-core runtime args (DS41-145), and these copies move a few "
         "hundred KiB; within every box's grid and the Galaxy cap (MAX_WORKER_CORES)",
     ),
@@ -1568,21 +1595,53 @@ TABLE = {
     "MAX_WORKER_CORES": Setting(
         110,
         None,
-        "FIX.15 (agent rule 18, owner 2026-10-30): on a Galaxy (cluster type GALAXY / TG / BLACKHOLE_GALAXY) no op may "
-        "run on more than this many Tensix cores of a chip: the chassis' power supply trips when a chip's current "
-        "rises too fast (di/dt), and the full 12 x 10 = 120-core grid can do it. Every op that picks a core grid takes "
-        "its grid from tt/cores.py (worker_grid / max_grid / sub_cores: the compute grid cut to its full rows' width: 11 x 10 "
-        "= 110 on the Galaxy's 12 x 10). Other boxes keep the full grid. 0 = no cap anywhere (the grid each op picks "
-        "itself: the path before FIX.15, for comparison only; never on a Galaxy in service)",
+        "Agent rule 18 (OWNER 2026-12-01, replaces every earlier wording; FIX.15, P1.4, P1.6d): on a Galaxy (cluster "
+        "type GALAXY / TG / BLACKHOLE_GALAXY) AT MOST this many Tensix cores of a chip run MATMUL at the same time "
+        "(the chassis' supply trips on a matmul's current step, di/dt); nothing else is capped. tt/cores.py: matmul "
+        "programs (the program configs: worker_grid, 11 x 10 = 110 of the Galaxy's 12 x 10; grouped_matmul) and the "
+        "cores of a fused op that run matmul compute (max_grid / mm_cores: sparse_sdpa, rms_norm, mhc_pre, "
+        "mhc_post with stats, the RoPE fork, ring_indexer_score_dsa's score cores) stay within it (11 x 10); a fused "
+        "op's non-matmul roles may use the whole 12 x 10 grid: the ring score's all-gather workers (CORE_CAPS), and "
+        "the MoE block (P1.7: no cap of its own - main's plans hold its matmul cores, the routed gate/up + down "
+        "48 + 32 and the head's shared-expert engines <= 11 x 10, while its ports, relays, injectors, movers and "
+        "accumulators take the whole grid; tests/test_p17_moe_plan.py checks the count), and every non-matmul op "
+        "(NONMM_MAX_CORES, DM_GRID, CORE_CAPS) take the whole grid. The batching branch's results/P1.6d_report.md: the program-by-program map. Other boxes keep "
+        "the full grid. 0 = no cap anywhere (the path before FIX.15, for comparison only; never on a Galaxy in service)",
     ),
     "NONMM_MAX_CORES": Setting(
         0,
         None,
-        "owner 2026-11-18: the core cap of the stock NON-matmul ops (tt/cores.py sub_cores and its helpers: to_rm, "
-        "to_tile, maximum, typecast) where MAX_WORKER_CORES applies: only matmuls must stay within MAX_WORKER_CORES "
-        "(PSU di/dt). 0 = the full grid (120 on the Galaxy). MAX_WORKER_CORES still caps the matmul program configs "
-        "(worker_grid), the bring-up forks (max_grid, incl. the MoE block) and the forks given a sub_core_grids "
-        "(mm_cores). 110 = the behaviour before",
+        "owner 2026-11-18 / 2026-12-01 (rule 18: only the cores running matmul compute stay within MAX_WORKER_CORES "
+        "= 11 x 10; non-matmul work, and a fused op's non-matmul roles, may use the full 12 x 10 grid): the core count "
+        "of the stock NON-matmul ops (tt/cores.py sub_cores and its helpers: to_rm, to_tile, maximum, typecast) where "
+        "MAX_WORKER_CORES applies. 0 = the full grid (120 on the Galaxy; the rule). 110 = the behaviour before "
+        "2026-11-18, for comparison only",
+    ),
+    "CORE_CAPS": Setting(
+        "matmul",
+        ("matmul", "op"),
+        "P1.6d (OWNER 2026-12-01, agent rule 18: AT MOST 110 cores of a chip run MATMUL at the same time; nothing "
+        "else is capped; a fused op caps only the cores of its matmul phases). matmul = the cap follows the matmul "
+        "kernels (tt/cores.py nonmm_grid / rope_grid, indexer.score_config): the mHC forks without a matmul phase "
+        "(mhc_pre_xing incl. its collapse and pack-stats modes, plain mhc_post) on dm_grid (the whole grid); the RoPE fork (llama's compute: x @ trans_mat, "
+        "matmul_tiles on every core) on max_grid; the fused ring indexer score's all-gather worker column past "
+        "max_grid (fork option ccl_beyond_grid: the score's matmul cores keep the whole 11 x 10, the workers the 12th "
+        "column); the stock fp8 row cast's core limit (compressor.cast_core_limit) the whole "
+        "grid. The index top-k (no matmul) stays on mm_cores either way (DS41-427). op = the grids before P1.6d "
+        "(those mHC forks on max_grid, the RoPE fork on dm_grid, the ring score's workers inside max_grid, the cast "
+        "limit MAX_WORKER_CORES). Data placement only: the same bytes either way",
+    ),
+    "DM_GRID": Setting(
+        "full",
+        ("full", "capped"),
+        "P1.4 (OWNER 2026-11-30 Phase 1 step 4, main's convention: matmuls only stay within MAX_WORKER_CORES): the "
+        "max_grid of the data-movement forks and of the model's own data-movement ops where MAX_WORKER_CORES applies "
+        "(tt/cores.dm_grid): embedding, update_padded_kv_cache, rotary_embedding_indexed (incl. chain mode), ckv_bfp4 / "
+        "ckv_bfp4_rows, bfp_round, pack_fp8_rows / unpack_fp8_rows, pair_pool, block_max_bf16 / block_gather / "
+        "block_keys, the load-time zero fill. full = None (the op's whole grid, 120 cores on the Galaxy). capped = max_grid (11 x 10) everywhere: the grids before "
+        "P1.4. Data movement: the same bytes either way. The three cap-only forks (nlp_concat_heads, slice_write, "
+        "nlp_create_q_heads_split) are retired for the stock ops (whole grid) under either value, and the wo_a "
+        "grouped_matmul writes its output concatenated (concat_out) under either value",
     ),
     "POS_DYNAMIC": Setting(
         "on",

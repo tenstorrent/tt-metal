@@ -64,7 +64,7 @@ from . import ccl, cores, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, cast, dense_dtype, gemm_dtype, gemm_input, tp_sum
-from .cores import from_torch, max_grid, mm_cores, sub_cores, sub_cores_tiled, to_rm
+from .cores import dm_grid, from_torch, max_grid, mm_cores, q_heads_split, sub_cores, sub_cores_tiled, to_rm
 from .rope import RopeTable, deinterleave_perm, indexer_glue, rope_chain, rope_chains, rope_heads, rope_stock
 from .settings import settings
 
@@ -101,7 +101,9 @@ def topk_large_indices(x: ttnn.Tensor, **kw) -> ttnn.Tensor:
         if settings.get("INDEX_TOPK_OP") == "fork"
         else ttnn.experimental.topk_large_indices
     )
-    return op(x, sub_core_grids=mm_cores(x), **kw)  # FIX.15: a fork: the matmul cap (MAX_WORKER_CORES), None elsewhere
+    # FIX.15 / P1.6d: no matmul, but kept on the matmul grid (mm_cores) under either CORE_CAPS (DS41-427): on the
+    # whole grid L20's candidate pool picks other tied blocks (cross_branch: 40 of 91 records differ from L20)
+    return op(x, sub_core_grids=mm_cores(x), **kw)
 
 
 # PB.BM (OWNER 2026-11-21, INDEXER_BLOCK_SELECT): the index top-k by block-max pre-selection, EXACT. Per query: the
@@ -114,6 +116,32 @@ SCORE_BLOCK = 8  # the score writer's block (block_max_out needs block_keys <= 8
 BSEL_BLOCK = 32  # the pre-selection's block (PB.BM probe at 1M: 32 -> 1.03 ms vs 8 -> 1.62 vs plain 3.22)
 _BSEL_FORCE = [None]  # runtime.compile: True = the block path whatever the length (both paths' programs warmed)
 BSEL_CHECK = [None]  # tests: a callable (indexer, scores, block top-k, keys' valid length) after every block top-k
+
+
+_WIDE_CFG = {}  # id(config) -> (config, its ccl_beyond_grid copy)
+
+
+def score_config(cfg):
+    """P1.6d (CORE_CAPS=matmul, agent rule 18 as of owner 2026-12-01: only the matmul cores of a fused op are capped):
+    the ring score's program config with the fork option ccl_beyond_grid, so the fused all-gather's worker column
+    sits past max_grid (the 12th column of the Galaxy's 12 x 10) and the score's matmul cores keep the whole max_grid
+    (11 x 10 = 110 instead of 10 x 10 = 100). ``cfg`` itself where no cap applies (max_grid 0), with CORE_CAPS=op
+    (the workers inside max_grid, as before) or on a build without the option. The same scores: each is one core's dot products and head sum on any grid.
+    """
+    if not cfg.max_grid_x or settings.get("CORE_CAPS") != "matmul" or not hasattr(cfg, "ccl_beyond_grid"):
+        return cfg
+    hit = _WIDE_CFG.get(id(cfg))
+    if hit is None or hit[0] is not cfg:
+        wide = ttnn.bringup.IndexerScoreProgramConfig(
+            q_chunk_size=cfg.q_chunk_size,
+            k_chunk_size=cfg.k_chunk_size,
+            head_group_size=cfg.head_group_size,
+            max_grid_x=cfg.max_grid_x,
+            max_grid_y=cfg.max_grid_y,
+            ccl_beyond_grid=True,
+        )
+        hit = _WIDE_CFG[id(cfg)] = (cfg, wide)
+    return hit[1]
 
 
 def block_select_on() -> bool:
@@ -253,7 +281,7 @@ class TtIndexer:
         # the q work unit divides the chip's query rows (indexer_score: whole q chunks): 64 at the seed's 1280 rows,
         # 32 at 8x4's 160 (5 tiles; DS41-117)
         q_chunk = max(q for q in range(32, min(Q_CHUNK, self.sq) + 1, 32) if self.sq % q == 0)
-        mg = max_grid(mesh)  # FIX.15 (MAX_WORKER_CORES): the score and its all-gather workers on the capped grid
+        mg = max_grid(mesh)  # rule 18: the score's matmul cores on the capped grid (its workers: score_config)
         self.score_cfg = ttnn.bringup.IndexerScoreProgramConfig(
             q_chunk_size=q_chunk,
             k_chunk_size=K_CHUNK,
@@ -351,10 +379,11 @@ class TtIndexer:
         SCORE_BLOCK, or with INDEXER_BMAX_COMPUTE=on the compute kernel's strip-major BSEL_BLOCK maxes). ``n`` / ``n_tensor``: the valid BSEL_BLOCK blocks (kv_len / BSEL_BLOCK; a runtime value or each
         chip's [1] uint32 on the device). ``phase``: a row move applied to the bf16 block maxes (the glued path's roll
         to the alone chip rows, as its scores were rolled). ``keys_vl``: the plain top-k's valid length (an int or the
-        chips' tensor) for BSEL_CHECK only (tests/test_indexer_block_select.py). Every op on the matmul grid
-        (max_grid: 11 x 10 on the Galaxy), the compute sub-device of a gather-hide region (tt/gather_hide.py)."""
+        chips' tensor) for BSEL_CHECK only (tests/test_indexer_block_select.py). The block ops (data movement) on
+        dm_grid (P1.4: the whole grid), the two
+        top-k on the matmul grid (mm_cores: its tie order depends on its core count, DS41-427)."""
         src_max, bm, gath = self.bsel_buffers(t)
-        mg = max_grid()
+        mg = dm_grid()
         kw = dict(n=int(n)) if n_tensor is None else dict(n_tensor=n_tensor)
         profiler.signpost("indexer_bmax")  # (PB.BM's sections: the fold, the top-k's, the gather)
         if bmax_compute_on():  # PB.FBM: the compute kernel's strip-major maxes -> [Sq, NB] (a transpose)
@@ -395,7 +424,7 @@ class TtIndexer:
         dtype = self.k_dtype if what == "keys" else ttnn.bfloat4_b
         if not self.lowbit_host:
             return (
-                ttnn.bringup.bfp_round(x, dtype, memory_config=DRAM, prepared=self.prepared, max_grid=max_grid()),
+                ttnn.bringup.bfp_round(x, dtype, memory_config=DRAM, prepared=self.prepared, max_grid=dm_grid()),
                 False,
             )
         key = (what, tuple(x.shape))
@@ -403,7 +432,7 @@ class TtIndexer:
         if out is None:
             out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)), dtype, ttnn.TILE_LAYOUT, self.mesh, DRAM)
             self._rounded[key] = out
-        return ttnn.bringup.bfp_round(x, out=out, prepared=self.prepared, compact=True, max_grid=max_grid()), True
+        return ttnn.bringup.bfp_round(x, out=out, prepared=self.prepared, compact=True, max_grid=dm_grid()), True
 
     def _keys(self, cache, start: int) -> ttnn.Tensor:
         """The served index-key cache's slab [1, 1, rows / r, hd] bf16 ROW_MAJOR (ND-sharded) -> compressed rows
@@ -538,9 +567,7 @@ class TtIndexer:
         """ROPE_IMPL=on (P.17): wq_b's bf16 output [1, 1, Sq, nh hd] (consumed) -> the index queries [1, nh, Sq, hd]
         bf16: the heads split by nlp_create_q_heads_split, then ONE stock rotary op on the [.., 64] tails with the
         nope prepended (tt/rope.rope_stock, concat_prefix)."""
-        qn, qt = ttnn.bringup.nlp_create_q_heads_split(
-            q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM, max_grid=max_grid()
-        )
+        qn, qt = q_heads_split(q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM)
         dealloc(q)
         cos, sin = self.rope.rows(start, self.chunk, tp_split=True)  # the chip's Sq positions
         out = rope_stock(qt, cos, sin, self.rope.trans, prefix=qn)
@@ -554,9 +581,7 @@ class TtIndexer:
         bf16, the values of the reshape + permute path bit for bit: the heads split by nlp_create_q_heads_split (a
         data move), RoPE on the [.., 64] tails only, its last ops writing bf16, the interleave a PairPerm matmul on the
         bf16 tail."""
-        qn, qt = ttnn.bringup.nlp_create_q_heads_split(
-            q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM, max_grid=max_grid()
-        )
+        qn, qt = q_heads_split(q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM)
         dealloc(q)
         cos, sin = self.rope.rows(start, self.chunk, tp_split=True)  # the chip's Sq positions
         tb = rope_heads(qt, cos, sin, dtype=ttnn.bfloat16)  # [re | ro] bf16
@@ -614,7 +639,7 @@ class TtIndexer:
             num_links=self.num_links,
             chunk_start_idx=start,
             key_compression_ratio=self.ratio,
-            program_config=self.score_cfg,
+            program_config=score_config(self.score_cfg),  # P1.6d: the gather workers past the matmul cap
             compute_kernel_config=self.score_ckc,
             kv_len=kv_len,
             seq_subshard_axis=TP_AXIS if self.tp > 1 else None,

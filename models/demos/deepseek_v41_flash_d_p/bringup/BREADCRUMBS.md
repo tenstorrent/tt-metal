@@ -1952,3 +1952,61 @@ chunk_program PAGE_MULTI, the embedding fork) is byte-identical to the batching 
   shared model (run 0 41 s, run 1 30 s). Record: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/cross_branch/mb_p1_5120.json
   (dnijemcevic/model_bringup f21556cc610, no code files dirty). `orchestrator measure` not run: ab_mode none, no switch,
   no model change (it would only cost another load).
+
+## MB.P9 perf attempt 1 (2026-12-01): the batching branch's Phase 1 steps 3-8 (op maintenance) + the 8192 matmul tables
+- Expected saving per chunk (perf_guide section 2, written before the measurement): 5120 path: device ~0 to -2 ms
+  (batching P1.7: the MoE block on main's plans -0.5..-1.8 ms a chunk; P1.6d: the ring score on 110 instead of 100
+  matmul cores, the non-matmul mHC forks on 120 cores; P1.4: data movement on 120 cores), host ~0 (no per-chunk
+  launch added or removed; the zero fill is load time). 8192 path: GALAXY256 / GMM256 ~-1.5 ms device a chunk (batching
+  PB.MM256 / FIX.45). Bit-identity with MB.P1's 5120 records is NOT expected: P1.7's main snap (#67449, ties away from
+  zero) and the head's shared expert on 11 engine columns change the MoE sums (batching P1.7: 88 of 91 records differ
+  from L00); P1.6d's 110 ring-score cores and the rest are data placement only.
+- Method: every file the 11 batching commits touch (423, ledgers excluded) compared 3 ways: base = batching
+  e09eb61a743^ (P1.3's parent), theirs = afa3196b270 (P1.8), ours = HEAD. 340 files equal to the base here: taken
+  from afa3196b270 as is (or deleted). 83 differ: `git merge-file` per file, conflicts by hand (below). Only
+  INDEX.md was also touched by a commit outside the 11 (P1.5d high_bw_all_gather: its line not taken).
+- By hand:
+  - MoE fork: the 3-way merge removed exactly batching's PB.7 options (shared_scatter_columns, router_canonical_sum);
+    moe_head's files now equal main df3639eede3's apart from fork_op.py's rewrites (checked by diff). Adapter: one
+    block a (mesh, chunk, x pieces, MOE_DOWN_BANKS); FlatLayoutOptions gets down_banks_nearest (MOE_DOWN_BANKS,
+    default rotate = the cached .moe_blk files' layout); no set_max_grid. MOE_HEAD_ORDER / packed_now not brought.
+  - indexer_score and sdpa forks: this branch's copies were the batching ones minus the packed (lanes) options, and
+    the re-syncs cut through exactly those lines (#65125's per-mesh programs, split-K): taken WHOLE from afa3196b270
+    (lanes options come along default off, no caller here). ckv_bfp4.py likewise (dynamic_row0 default off).
+  - tt/cores.py: batching's gather-hide region (nonmm_on_mm_grid / in_region) not brought; dm_grid / nonmm_grid /
+    rope_grid / slice_write / concat_heads / q_heads_split without the region branch; indexer.score_config,
+    rope_stock and compressor.cast_core_limit likewise.
+  - Prepared programs (P1.8, OV-60 (3)): this branch's shipped path had ONE prepared user the batching branch has not:
+    PageCopy with sp_stride when called alone (pages_of_pair's fallback for two tables of different geometry). Now
+    tt/page_copy._glued_pages: the native GLUED_ROWS kind with 1 or 2 tables (the factory accepts npair 1..2).
+    PageCopy / IdsReorder / SnapshotSend lose their `route = "python"` branches (as batching). Zero fill: main's
+    DRAMZeroFill.op on the whole grid (DM_GRID=full), as batching P1.8 (it is main's own Python micro-op, load time
+    only; not a native port). tt/prepared_tail.py, tt/perf_prepared_all.py deleted; PREPARED_ALL,
+    TAIL_A2A_PREPARED, CKV_BFP4_PREPARED retired to "off".
+  - history_gather._tail: ttnn.bringup.slice_write (retired fork) -> tt/cores.slice_write (the stock op).
+- Not brought (packed only): P1.5d high_bw_all_gather, gather_hide.py, lane_rows.py, packed_glued.py, owned_gather.py,
+  glued_derive.py, MOE_HEAD_ORDER, PACKED_* switches, tests/test_moe_head_scatter_columns.py,
+  moe_block_ttnn/tests/test_shared_scatter_columns.py, the batching snapshot_send's PB.9G multi send.
+- MM_TUNED256 (new Setting, default on): tt/mm_configs.GALAXY256 / GMM256 verbatim from afa3196b270 and tuned256()
+  without the packed value; a 5120 chunk makes none of the keys (x rows 256 / 1024 vs 160 / 320 / 640: checked).
+  LOAD-time here: bringup/hooks.py (outside this task's paths) lists only MM_TUNED160 as call-time.
+- Known state left as on the batching branch: tests/native/test_native_chunk_programs.py, test_native_sends.py and
+  tests/test_snapshot_send_geometry.py still drive the removed `route = "python"` / `_pp` (NC-era op tests; not gated).
+- Per-chunk values touched (rule 20): none new. The sp_stride copy's start / count / stride go in as GLUED_ROWS runtime
+  values (as pages_of_pair's always did); ring score, RoPE, MoE: unchanged argument paths.
+- Build: `cmake --build build --target install` rc 0 (configure re-ran: the retired forks' CMakeLists are gone).
+- Op-level checks (resident runner, held mesh, one process, 0 model loads): test_emb_resync, test_rope_resync,
+  test_topk_resync, test_upkv_resync, test_p16d_grids, test_p17_moe_block_fork (PCC 0.99419 / 0.99415, 5/5 repeats),
+  test_p17_x_pieces (-15.2 / -11.1 / -10.2 % at M 256 / 512 / 1024, bit-identical), native/test_native_p18 (zero
+  fill cases only: no Stamps here), woa/test_gmm_concat_out: PASS. test_p17_moe_plan first failed on batching's
+  MoEBlockConfig.shared_scatter_columns (not in this fork): its loop now runs cols False only; re-run PASS (routed 80,
+  head 88 / 110 matmul cores).
+- Gate `MB.P9 --check` (one load, 832 s): PASS. determinism 0.0; err_final_hidden 0.1334 (limit 0.2422); top5 1.0;
+  builds after warm-up 0; ids uploads 0; cross_branch vs mb_p1_5120: 88 of 91 differ from layer_L00 (P1.7's main snap
+  #67449 + the head's 11 engine columns: batching P1.7 saw the same 88 / 91), repeat mismatch 0.
+- phase1_compare MB.P1 -> MB.P9 (device ms, slowest chip), single 5120: -1.0 / -1.7 / -1.4 / -1.6 / -2.5 / -2.0 / -2.9
+  at 51200 .. 1024000; no regression. Steady tok/s 79.5k (51200) .. 65.6k (1M), was 74.0k .. 63.9k.
+  Report: ledgers/galaxy_8x4-full/results/MB.P9_report.md.
+- `orchestrator measure --task MB.P9` not run: ab_mode none and no A/B switch; the gate's ladder already measured this
+  code (a measure run would cost another model load).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MB.P9 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`

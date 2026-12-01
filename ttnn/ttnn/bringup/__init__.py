@@ -48,6 +48,12 @@ PYTHON_OPS = {
 # captured again, and models/demos/common/bringup/testing/fork_cases.py reports such calls as retired instead of
 # stopping on an op no fork binds.
 RETIRED_OPS = {
+    # deepseek_v41_flash_d_p's cap-only forks (the stock op + max_grid, FIX.15): main's convention caps matmuls only
+    # (owner Phase 1 step 4, P1.4; retired 2026-12-01)
+    "nlp_concat_heads": "ttnn.experimental.nlp_concat_heads (cap-only fork; retired 2026-12-01, P1.4)",
+    "slice_write": "ttnn.experimental.slice_write (cap-only fork; retired 2026-12-01, P1.4)",
+    "nlp_create_qkv_heads": "ttnn.experimental.nlp_create_qkv_heads (cap-only fork; retired 2026-12-01, P1.4)",
+    "nlp_create_q_heads_split": "ttnn.experimental.nlp_create_q_heads_split (cap-only fork; retired 2026-12-01, P1.4)",
     # deepseek_v41_flash_d_p's sqrtsoftplus router (fp32_selection + fp32_activation): upstream #60550 made the stock op
     # select in fp32 with its own fp32-accurate sqrt(softplus) (owner decision 2026-11-06)
     "moe_grouped_topk": "ttnn.experimental.deepseek_prefill.moe_grouped_topk (upstream #60550; retired 2026-11-06)",
@@ -80,6 +86,24 @@ def _stable_arg_reprs():
 
 
 _stable_arg_reprs()
+
+
+def prepare_program(*args, **kwargs):
+    """RETIRED (deepseek_v41_flash_d_p P1.8, owner 2026-12-01): the prepared-program mechanism was removed; port the
+    program to a native C++ op (prepared_program/README.md). Kept as a name only, so instruments that wrap it still
+    install (they count 0 calls)."""
+    raise RuntimeError(
+        "ttnn.bringup.prepare_program was removed (P1.8, owner 2026-12-01): port the Python-built program to a native "
+        "C++ op, or run its descriptor through ttnn.generic_op (ttnn/ttnn/bringup/prepared_program/README.md)"
+    )
+
+
+def run_prepared(*args, **kwargs):
+    """RETIRED (deepseek_v41_flash_d_p P1.8, owner 2026-12-01): removed with prepare_program (prepared_program/README.md)."""
+    raise RuntimeError(
+        "ttnn.bringup.run_prepared was removed (P1.8, owner 2026-12-01): port the Python-built program to a native C++ "
+        "op, or run its descriptor through ttnn.generic_op (ttnn/ttnn/bringup/prepared_program/README.md)"
+    )
 
 
 def __getattr__(name):

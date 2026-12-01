@@ -18,7 +18,6 @@ namespace ttnn::prim::bringup {
 using namespace tt;
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace {
 
@@ -53,7 +52,7 @@ ttnn::device_operation::ProgramArtifacts build_fused(
     //                      Application Setup
     ////////////////////////////////////////////////////////////////////////////
 
-    bool output_sharded = is_sharded(output.buffer()->buffer_layout());
+    bool output_sharded = is_sharded(output.mesh_buffer().device_local_config().sharding_args.buffer_layout());
 
     uint32_t input_element_size_bytes = a.element_size();
     uint32_t weights_element_size_bytes = weights.element_size();
@@ -151,11 +150,12 @@ ttnn::device_operation::ProgramArtifacts build_fused(
         const uint64_t other_l1_bytes =
             sp_alignment +  // gap from the end of the DFBs to the first scratchpad
             round_up(TILE_HEIGHT * input_element_size_bytes, sp_alignment) +
-            (use_local_cache ? round_up(cache_entries * tt::round_up(weight_page_size, 32u), sp_alignment) : 0);
+            (use_local_cache ? round_up(cache_entries * weight_cache_row_bytes(device, weight_page_size), sp_alignment)
+                             : 0);
         const uint64_t l1_capacity =
             device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(HalMemType::L1);
         const uint64_t output_bytes =
-            output_sharded ? output.buffer()->aligned_size_per_bank() : round_up(output_row_bytes, l1_alignment);
+            output_sharded ? output.mesh_buffer().aligned_size_per_bank() : round_up(output_row_bytes, l1_alignment);
         const uint64_t full_row_dfb_bytes = round_up(row_bytes, l1_alignment) + output_bytes;
         if (full_row_dfb_bytes + other_l1_bytes <= l1_capacity) {
             // One buffer holds the row, so the short last chunk lands on the end.
@@ -228,7 +228,7 @@ ttnn::device_operation::ProgramArtifacts build_fused(
 
     uint32_t output_dfb_total_size;
     if (output_sharded) {
-        output_dfb_total_size = output.buffer()->aligned_size_per_bank();
+        output_dfb_total_size = output.mesh_buffer().aligned_size_per_bank();
     } else {
         output_dfb_total_size = dfb_num_entries * output_single_tile_size;
     }
@@ -255,7 +255,7 @@ ttnn::device_operation::ProgramArtifacts build_fused(
     spec.dataflow_buffers.push_back(std::move(out_dfb));
 
     if (use_local_cache) {
-        uint32_t cache_page_size = tt::round_up(weight_page_size, 32u);
+        uint32_t cache_page_size = weight_cache_row_bytes(device, weight_page_size);
         scratchpads.push_back(
             ScratchpadSpec{.unique_id = WEIGHT_CACHE_SP, .size_per_node = cache_entries * cache_page_size});
     }

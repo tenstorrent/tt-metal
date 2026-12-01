@@ -102,3 +102,48 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
 - Why: model_bringup has the same rebase onto d8954a394ca and the same breaks (DS41-409 / DS41-411 on this branch).
 - Needed by: deepseek_v41_flash_d_p MB.P1A (model_bringup Phase 1 step 1)
 - Run: the MB.P1A gate (test_determinism, 40 layers, chunk 5120), which builds the fork's kernels.
+
+### Upstream sync to source @ `d8954a394ca` (2026-12-01): full sync; main's LLK replaces the fork's LLK copy
+- Base: fork_op.py's mechanical copy of the source @ `107f838f379` (the last sync; no skipped commits; its source equals
+  main's merge-base `b7856ed3d30`'s), upstream the same copy @ `d8954a394ca` (= this branch's source, `git diff
+  d8954a394ca HEAD -- <source>` empty). Copies made with fork_op.py's rewrite / isolate_namespaces on a `git archive`
+  of each SHA under /tmp (DS41-419). git merge-file per file: device_operation.cpp, device_operation_types.hpp (#63855,
+  #67012 already in by hand: merged identical), program_factory.cpp / .hpp clean, compute.cpp one conflict (below).
+- Taken:
+  - `de69037d3a0` #63538: a split row of at most 32 chunks joins its halves FUSED ([bf16 value | u16 stamp], row-global
+    stamps: `keep_fused` through reduce_fused_row / reduce_segmented_row / reduce_split_segmented_row / sfpu_segment,
+    `merge_landed_fused_survivor`), so tied keys keep the one-core order (behaviour change, see below);
+  - `7871858bbf0` #66654: the row assignment uses the physical width; a new scalar valid_length rewrites only the
+    common args (host);
+  - `a06f7c42416` #63526, `d2ec50872cf` #63855, `eaaac823501` #67012: already in (P1.1 / af502ce8db0), identical.
+- The LLK: `device/kernels/llk/` (4 headers, 6.4k lines, copies of the LLK @ `107f838f379` with one K' 512 change)
+  deleted; compute.cpp includes main's `api/compute/experimental/topk_xl.h` (main's LLK @ `d8954a394ca`: #65764 TopK
+  cleanup, #64252, #63389 / #63390 ADDR_MOD_6 / 7 invariants, #67131, #62675 already in). The one routine main still
+  hard-wires to K 2048 (`llk_math_eltwise_unary_sfpu_topk_large_indices_move_segment_result_at_split`, static_assert
+  K == 2048) is `device/kernels/topk_segment_move.h`: `fork_topk_large_indices_move_segment_result_at_split<K>` calls
+  main's for K 2048 and, for K 512, main's body with result_tiles = 2 * ceil(K / 1024) (tiles 0, 1 -> 2, 3), under the
+  same ADDR_MOD_7 (zero) / ADDR_MOD_0 (+2 rows) state main's K 2048 move relies on in the pack_row epilogue.
+- Conflict: compute.cpp reduce_split_segmented_row's signature (upstream added `keep_fused`, the fork widened the
+  static_assert to K 512): both kept. So the K' 512 split segmented body also takes #63538's fused join when a split
+  row's searched width is <= 32 chunks (a scalar / tensor valid_length on a long physical row); checked below.
+- Kept: the K' 512 segmented body (compute_body_mode / split_whole_rows / acc CB / compute.cpp), DS41-416's SFPU config
+  reset at the kernel's end (main's kernel has none). Grep after the merge: no prim::bringup::, bringup::bringup,
+  experimental::topk_large_indices.
+- Behaviour: the same values position by position everywhere; the ids of TIED keys change order on split rows of at
+  most 32 chunks (#63538: now the one-core order). DeepSeek-V4.1 tests/test_topk_resync.py (8x4 held mesh, the model's
+  call form on 110 cores, 23 cases, rows 160 / 256): all pass torch's selection, chips equal, repeats bit-identical
+  before and after; 13 of 23 bit-identical with the pre-sync fork (every row past 32 chunks: the K' 512 body and its
+  move unchanged), the 10 that differ are exactly the cases with split rows of <= 32 chunks (k 512 valid_length 1536 /
+  9000 / 10240 / 16384, width 16384, k 2048 7040 / 12000); rows of identical tied values now all list row 0's ids
+  (split and whole rows); k 2048 bit-identical with the stock op at every case. Device a call unchanged (0.054 ->
+  0.062 ms on the 3-chunk split case, others within +-0.003 ms).
+- Needed by: deepseek_v41_flash_d_p P1.6c (OWNER 2026-11-30 Phase 1 step 6)
+- Files: device/kernels/compute.cpp, device/kernels/topk_segment_move.h (new), device/kernels/llk/* (deleted),
+  device/topk_large_indices_program_factory.cpp / .hpp, README.md
+
+### Brought to model_bringup (2026-12-01, deepseek_v41_flash_d_p MB.P9)
+- What: the batching branch's Phase 1 step 6c for this fork (8e204ab8c6c), brought to model_bringup in MB.P9's one
+  batch (OWNER 2026-11-30 Phase 1 step 9): the entries above taken as is (main's LLK replaces the fork's copy).
+- Why: one fork state on both branches (op maintenance only; the single-request path runs the same op code at 8192).
+- Needed by: deepseek_v41_flash_d_p MB.P9 (model_bringup)
+- Checked: tests/test_topk_resync.py on the held mesh; the MB.P9 gate.

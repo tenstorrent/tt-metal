@@ -141,3 +141,32 @@ Source: none (new op), deepseek_v41_flash_d_p P.81 (OWNER 2026-11-18: attention 
 - Measured (8x4, models/demos/deepseek_v41_flash_d_p/tests/native/test_native_mb_qb.py, results/MB.QB_layer.md): wq_b at 160 rows device 177.8 -> 152.0 us vs model_bringup's stock call (MM_TUNED160's 1D config), host 92.0 -> 53.4 us; bit-identical to the stock call on these inputs, rel vs fp64 1.680e-3 both; repeat 0; 0 program-cache growth. Cores: 88 (<= 110).
 - Tests: the gate case above; tests/unit/test_grouped_matmul_nsub.py brought (via the model's tests/woa/test_gmm_fork_nsub.py), not re-run here (the C++ is the batching branch's, 5 passed there).
 - Used by: deepseek_v41_flash_d_p tt/attention.py `_wqb_mm` (WQB_BANK=on) and `_out_wo` (WOA_BANK=on).
+
+## 2026-12-01: `concat_out` (deepseek_v41_flash_d_p P1.4)
+- What: option `concat_out` (default False: unchanged). The output spec becomes [1, 1, M, G N] and the writer writes
+  tile (m, g NT + n0 + j) (define GMM_CONCAT_G = G) instead of (g, m, n0 + j); interleaved and bank paths, every
+  other compile-time and runtime arg unchanged. In the attribute struct, so in the program hash.
+- Why: OWNER 2026-11-30 Phase 1 step 4 retires the cap-only fork ttnn.bringup.nlp_concat_heads. The model's wo_a
+  output went through it (ATTN_GLUE: [1, G/TP, S/SP, rank] -> [1, 1, S/SP, G/TP rank]) inside the packed path's
+  gather-hide region, a sub-device of 11 x 10 where the stock op (no grid option, whole grid) cannot run (DS41-382).
+  With the concat in the writer no op is needed: one launch and one DRAM round trip a layer less on every path.
+- Cores: unchanged (88 interleaved / the bank layout's).
+- Tests: tests/unit/test_grouped_matmul_concat_out.py (both paths vs concat of the plain output, bit-identical).
+- Files: ttnn/cpp/ttnn/operations/grouped_matmul/{grouped_matmul.hpp,grouped_matmul.cpp,grouped_matmul_nanobind.cpp,
+  device/grouped_matmul_device_operation_types.hpp,device/grouped_matmul_device_operation.cpp,
+  device/grouped_matmul_program_factory.cpp,device/kernels/gmm_writer.cpp}; README.md; ../INDEX.md.
+- Used by: deepseek_v41_flash_d_p tt/attention.py `_out_wo` (ATTN_GLUE=on with the grouped_matmul wo_a).
+
+### P1.8: the pre-port Python route removed (2026-12-01)
+- What: `generic/` (the pre-port Python prepared route, kept for the NC op tests only) deleted.
+- Why: owner 2026-12-01, deepseek_v41_flash_d_p P1.8: the prepared-program mechanism (ttnn.bringup.prepare_program /
+  run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
+- Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_gmm_native_layer.py (tests/woa), tests/woa (NC.1 only)).
+- Files: generic/ (deleted), README.md
+
+### Brought to model_bringup (2026-12-01, deepseek_v41_flash_d_p MB.P9)
+- What: the batching branch's Phase 1 step 4 / 8 for this fork (424d0b20cd7, afa3196b270), brought to model_bringup in MB.P9's one
+  batch (OWNER 2026-11-30 Phase 1 step 9): concat_out (the wo_a writer writes the concatenated heads: the retired nlp_concat_heads fork is not needed) and the generic/ pre-port route deleted.
+- Why: one fork state on both branches (op maintenance only; the single-request path runs the same op code at 8192).
+- Needed by: deepseek_v41_flash_d_p MB.P9 (model_bringup)
+- Checked: tests/woa/test_gmm_concat_out.py (deepseek_v41_flash_d_p, held mesh); the MB.P9 gate.

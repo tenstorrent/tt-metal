@@ -1087,7 +1087,7 @@ class EngramLookup:
     def _io(self, ids_in, hist, tail):
         return [ids_in, hist, tail] + [self.out[i] for i in self.layers] + [self.emb_ids, self.status]
 
-    def _build(self, io):
+    def _build(self, io, start: int = 0, valid: int = 0):
         from ttnn.bringup.combine_rf.sparse_combine_l1 import route
 
         ids_in, hist, tail, emb, status = io[0], io[1], io[2], io[-2], io[-1]
@@ -1183,8 +1183,8 @@ class EngramLookup:
                 rt = ttnn.RuntimeArgs()
                 rt[hub.x][hub.y] = (
                     [
-                        0,
-                        0,
+                        int(start),
+                        int(valid),
                         int(ids_in.buffer_address()),
                         int(self.ids_all.buffer_address()),
                         int(emb.buffer_address()),
@@ -1245,8 +1245,8 @@ class EngramLookup:
                 for k, cc in enumerate(hash_cores):
                     rt[cc.x][cc.y] = (
                         [
-                            0,
-                            0,
+                            int(start),
+                            int(valid),
                             int(self.ids_all.buffer_address()),
                             int(hist.buffer_address()),
                             int(self.tmap.buffer_address()),
@@ -1291,8 +1291,8 @@ class EngramLookup:
                 rt = ttnn.RuntimeArgs()
                 for k, cc in enumerate(conv_cores):
                     rt[cc.x][cc.y] = [
-                        0,
-                        0,
+                        int(start),
+                        int(valid),
                         int(self.inbox.buffer_address()),
                         hub_xy,
                         int(self.ptab.buffer_address()),
@@ -1383,13 +1383,9 @@ class EngramLookup:
     def __call__(self, ids_in, hist, start: int, valid: int, tail=None):
         L = self.layers
         io = self._io(ids_in, hist, tail if tail is not None else self.no_tail)
-        if self._pp is None:
-            md = self._build(io)
-            self._pp = ttnn.bringup.prepare_program(
-                md, io, value_slots=[(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
-            )
-        s, v = int(start), int(valid)
-        ttnn.bringup.run_prepared(self._pp, io, [s, v, s, v, s, v])
+        # (P1.8: the prepared dispatch is gone; ENGRAM_DEVICE=off by default: the descriptor, start and valid in its
+        # kernels' first two runtime args, through main's ttnn.generic_op, which keys its structure only)
+        ttnn.generic_op(io, self._build(io, int(start), int(valid)))
         return {i: self.out[i] for i in L}, self.emb_ids
 
     def read_status(self) -> list:

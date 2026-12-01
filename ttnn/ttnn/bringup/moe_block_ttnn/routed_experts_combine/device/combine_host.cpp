@@ -23,35 +23,34 @@ RowSlot row_slot(uint32_t W) {
 }
 
 StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source) {
-    const uint32_t accumulators_padded = (A + 3) / 4 * 4;
-    const uint32_t region_bytes = align64(4ull * N * accumulators_padded);
+    const uint32_t AP = (A + 3) / 4 * 4;
+    const uint32_t rw = align64(4ull * N * AP);
     StateLayout s;
     s.grants_per_source = grants_per_source;
     s.credits_received_offset = 0;
-    s.rows_sent_offset = region_bytes;
-    s.credits_to_return_offset = 2 * region_bytes;
-    s.ring_layouts_received_offset = 3 * region_bytes;
-    s.ring_layouts_to_forward_offset = 4 * region_bytes;
-    s.rows_sent_at_call_start_offset = 5 * region_bytes;
-    s.counts_offset = 6 * region_bytes;
+    s.rows_sent_offset = rw;
+    s.credits_to_return_offset = 2 * rw;
+    s.ring_layouts_received_offset = 3 * rw;
+    s.ring_layouts_to_forward_offset = 4 * rw;
+    s.rows_sent_at_call_start_offset = 5 * rw;
+    s.counts_offset = 6 * rw;
     if (grants_per_source) {  // (shared landing: the grant rings, before the counts)
         s.grant_ids_offset = s.counts_offset;
-        s.grant_snapshots_offset = align64(s.grant_ids_offset + 4ull * N * accumulators_padded * grants_per_source);
-        s.counts_offset = align64(s.grant_snapshots_offset + 4ull * N * accumulators_padded * (1 + grants_per_source));
+        s.grant_snapshots_offset = align64(s.grant_ids_offset + 4ull * N * AP * grants_per_source);
+        s.counts_offset = align64(s.grant_snapshots_offset + 4ull * N * AP * (1 + grants_per_source));
     }
     s.misc_words_offset = s.counts_offset + 512;
     s.row_headers_offset = s.misc_words_offset + kMiscBytes;
     s.rings_offset = align64(
-        s.row_headers_offset + N * kNumHeaders * kHeaderStride +
-        kNumHeaders * 4 * accumulators_padded * (1 + grants_per_source));
+        s.row_headers_offset + N * kNumHeaders * kHeaderStride + kNumHeaders * 4 * AP * (1 + grants_per_source));
     return s;
 }
 
-uint32_t acc_cb_bytes(uint32_t S, uint32_t A, uint32_t row_tiles, uint32_t rows, uint32_t tab_cb_bytes) {
+uint32_t acc_cb_bytes(uint32_t S, uint32_t A, uint32_t NT, uint32_t rows, uint32_t tab) {
     const uint32_t max_tokens_per_accumulator = (S + A - 1) / A;
-    return align64(tab_cb_bytes) + align64(rows * row_tiles * kTile) + align64(rows * 32) +
-           align64(max_tokens_per_accumulator * row_tiles * 4096) + align64(2 * row_tiles * kTile) +
-           align64(rows * kTile);
+    return align64(tab) + align64(rows * NT * kTile) + align64(rows * 32) +
+           align64(max_tokens_per_accumulator * NT * 4096) + align64(2 * NT * kTile) + align64(rows * kTile) +
+           align64(kFinishedCbPages * 32) + align64(32);  // (+ CB_FINISHED, CB_SYNC: combine_program.hpp)
 }
 
 CombineLayout combine_l1_layout(
@@ -66,14 +65,14 @@ CombineLayout combine_l1_layout(
     uint32_t local_ring_slots_reserved,
     bool shared_landing,
     uint32_t pool_slots) {
-    const auto slot_sizes = row_slot(W);
-    const int64_t slot_bytes = slot_sizes.slot_bytes;
+    const auto pc = row_slot(W);
+    const int64_t slot_bytes = pc.slot_bytes;
     const int64_t state_bytes = state_layout(N, A, shared_landing ? kGrants : 0).rings_offset;
     const uint32_t max_tokens_per_accumulator = (S + A - 1) / A;
     CombineLayout out;
-    out.slot_bytes = slot_sizes.slot_bytes;
-    out.accumulator_fp32_bytes = max_tokens_per_accumulator * slot_sizes.row_tiles * 4096;
-    out.accumulator_cb_bytes = acc_cb_bytes(S, A, slot_sizes.row_tiles, pool_slots > 0 ? kPoolRows : 2);
+    out.slot_bytes = pc.slot_bytes;
+    out.accumulator_fp32_bytes = max_tokens_per_accumulator * pc.row_tiles * 4096;
+    out.accumulator_cb_bytes = acc_cb_bytes(S, A, pc.row_tiles, pool_slots > 0 ? kPoolRows : 2);
     out.state_bytes = static_cast<uint32_t>(state_bytes);
     const int64_t arena = arena_bytes;
     int64_t accumulator_cb_bytes = out.accumulator_cb_bytes;
@@ -100,11 +99,7 @@ CombineLayout combine_l1_layout(
         std::min<int64_t>({static_cast<int64_t>(depth) * (N - 1), fit, landing_slots_cap});
     if (shared_landing && landing_on_flat_expert_cores) {  // (CB_TAB holds the pool's owners / free list: sized by it)
         out.accumulator_cb_bytes = acc_cb_bytes(
-            S,
-            A,
-            slot_sizes.row_tiles,
-            kPoolRows,
-            acc_tab_bytes(true, static_cast<uint32_t>(landing_slots_per_accumulator)));
+            S, A, pc.row_tiles, kPoolRows, acc_tab_bytes(true, static_cast<uint32_t>(landing_slots_per_accumulator)));
         accumulator_cb_bytes = out.accumulator_cb_bytes;
     }
     out.landing_slots_per_accumulator = static_cast<int32_t>(landing_slots_per_accumulator);
@@ -171,7 +166,7 @@ CombineAuto combine_auto(
     if (!landing_on_flat(landing)) {
         pool_slots = 0;
     }
-    CombineAuto result;
+    CombineAuto res;
     std::vector<std::string> why;
     auto score = [](const CombineAutoChoice& c) {
         return std::make_tuple(
@@ -201,7 +196,7 @@ CombineAuto combine_auto(
         CombineLayout last;
         for (const uint32_t local_reserve : {8u, 2u}) {
             for (const uint32_t injection_slots : {64u, 32u, 16u, 8u}) {
-                auto layout = combine_l1_layout(
+                auto lay = combine_l1_layout(
                     N,
                     S,
                     W,
@@ -213,8 +208,8 @@ CombineAuto combine_auto(
                     local_reserve,
                     shared_landing,
                     pool_slots);
-                if (!layout.fits) {
-                    last = layout;
+                if (!lay.fits) {
+                    last = lay;
                     continue;
                 }
                 CombineAutoChoice cand{
@@ -224,7 +219,7 @@ CombineAuto combine_auto(
                     depth,
                     local_reserve,
                     shared_landing,
-                    layout};
+                    lay};
                 if (!mode_best || score(cand) > score(*mode_best)) {
                     mode_best = cand;
                 }
@@ -234,28 +229,27 @@ CombineAuto combine_auto(
             why.push_back(fmt::format("{} A {}: {} at the shallowest rings", name, A, last.why));
             continue;
         }
-        (accumulators_on_ports ? result.accumulators_on_ports : result.ports_apart) = mode_best;
+        (accumulators_on_ports ? res.accumulators_on_ports : res.ports_apart) = mode_best;
     }
-    for (const auto* m :
-         {&result.ports_apart, &result.accumulators_on_ports}) {  // (the modes ranked as combine_choice_key)
+    for (const auto* m : {&res.ports_apart, &res.accumulators_on_ports}) {  // (the modes ranked as combine_choice_key)
         if (!m->has_value()) {
             continue;
         }
         uint32_t a_ref = (*m)->accumulator_count;
-        for (const auto* o : {&result.ports_apart, &result.accumulators_on_ports}) {
+        for (const auto* o : {&res.ports_apart, &res.accumulators_on_ports}) {
             a_ref = o->has_value() ? std::max(a_ref, (*o)->accumulator_count) : a_ref;
         }
-        if (!result.best || combine_choice_key(**m, a_ref) > combine_choice_key(*result.best, a_ref)) {
-            result.best = *m;
+        if (!res.best || combine_choice_key(**m, a_ref) > combine_choice_key(*res.best, a_ref)) {
+            res.best = *m;
         }
     }
-    result.fits = result.best.has_value();
-    if (!result.fits) {
+    res.fits = res.best.has_value();
+    if (!res.fits) {
         for (size_t i = 0; i < why.size(); ++i) {
-            result.why += (i ? "; " : "") + why[i];
+            res.why += (i ? "; " : "") + why[i];
         }
     }
-    return result;
+    return res;
 }
 
 std::tuple<uint32_t, bool, uint32_t, uint32_t, uint32_t, uint32_t> combine_choice_key(
@@ -271,19 +265,22 @@ std::tuple<uint32_t, bool, uint32_t, uint32_t, uint32_t, uint32_t> combine_choic
 
 CreditPolicy credit_policy(
     uint32_t N, uint32_t landing_slots_per_source, bool shared_landing, std::optional<uint32_t> batch) {
-    // With > 16 chips (a Galaxy) idle snapshots batched, 8 rows or 6 us old: the snapshots' own traffic counts there
-    // (GLM-5.3 at its Galaxy D 2, 31 sources emulated: accumulators on the ports 836 -> 762 us). The rings on 16 chips
-    // (a Galaxy's 4x4 sub-torus) too: 4x4 GLM-5.3 chunk 10240 D 2 combine 2.915 ms at a batch of 1 (D / 2), 2.782 at
-    // 2, 2.774 at 4, 2.735 at 8; chunk 7680 D 3: 2.198 / 2.117 / 2.114 at 1 / 4 / 8. (The shared landing there stays at
-    // 1: 4x4 chunk 7680 D 1 ~4 % slower at 8, chunk 5120 D 3 ~2-3 % faster at 2-8.) With fewer, a batch is never more
-    // than half a source's slots - a source with D slots waited for 8 consumed rows, or the age (2x4 GLM-5.3-Flash 1280
-    // rings experts + combine 723 -> 532 us at D 2, 1307 -> 888 at D 1, 515 at D 8 either way); shared: a grant is on
-    // its source's critical path - every snapshot at once (688 -> 546 us at D 2, 1172 -> 800 at D 1).
+    // A source chip gets its landing-slot credits back (and idle snapshots go out) every b consumed rows:
+    // - > 16 chips (a Galaxy): 8, or 6 us old - with 31 sources the snapshots' own traffic counts;
+    // - 16 chips (a Galaxy's 4x4 sub-torus) with landing rings (each source its own receive slots): 4 - with the ports
+    //   spread over the core columns (port_placement.cpp) the rows drain fast enough that a batch of 8 holds the
+    //   sources back;
+    // - a shared landing (one receive pool for all sources) at <= 16 chips: 1 - a credit is on its source's critical
+    //   path;
+    // - fewer chips with landing rings: at most half a source's slots (D), else a source with D slots waits for 8
+    //   consumed rows (or the age).
+    // A config's credit_batch wins.
     CreditPolicy p;
-    const uint32_t b = batch                                      ? std::max<uint32_t>(1, *batch)
-                       : (N > 16 || (N == 16 && !shared_landing)) ? 8u
-                       : shared_landing                           ? 1u
-                                        : std::clamp<uint32_t>(landing_slots_per_source / 2, 1, 8);
+    const uint32_t b = batch                        ? std::max<uint32_t>(1, *batch)
+                       : N > 16                     ? 8u
+                       : N == 16 && !shared_landing ? 4u
+                       : shared_landing             ? 1u
+                                                    : std::clamp<uint32_t>(landing_slots_per_source / 2, 1, 8);
     p.return_credits_after_rows = b;
     p.idle_snapshot_rows = b;
     return p;

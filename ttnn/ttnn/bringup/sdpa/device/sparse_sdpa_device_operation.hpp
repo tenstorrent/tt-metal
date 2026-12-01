@@ -24,6 +24,13 @@ struct SparseSDPAOperation {
     using tensor_return_value_t = Tensor;
 
     struct SparseSDPAProgramFactory {
+        // The split-K choice depends on the free L1, so compute_program_hash hashes it.
+        struct Plan {
+            bool split_k = false;
+            uint32_t num_used = 0;  // cores that get work
+        };
+        static Plan select_plan(const operation_attributes_t& attrs, const tensor_args_t& t);
+
         static tt::tt_metal::ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& t, tensor_return_value_t& output);
 
@@ -61,11 +68,20 @@ Tensor sparse_sdpa(
     std::optional<uint32_t> cache_batch_idx = std::nullopt,
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt,
     const std::optional<Tensor>& attention_sink = std::nullopt,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     bool high_precision = false,
     bool fp32_output = false,
     bool fp32_scores = false,
     bool bf16_probs = false,
     const std::optional<Tensor>& kv_window = std::nullopt,
     std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt);
+
+// The op's worker cores: sub_core_grids, or every Tensix core of q's device's first sub-device (the source's rule),
+// cut to the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1) when the fork option max_grid is set.
+tt::tt_metal::CoreRangeSet sparse_sdpa_worker_grid(
+    const Tensor& q,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::CoreCoord>& max_grid);
 
 }  // namespace ttnn::prim::bringup

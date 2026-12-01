@@ -116,11 +116,29 @@ ttnn::Tensor sparse_sdpa(
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
     bool block_cyclic_cache_tp_sharded = false,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     bool high_precision = false,
     bool fp32_output = false,
     bool fp32_scores = false,
     bool bf16_probs = false,
     const std::optional<ttnn::Tensor>& kv_window = std::nullopt,
-    std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt);
+    // Bring-up fork option (deepseek_v41_flash_d_p FIX.15): the worker grid (sub_core_grids, or the first sub-device's
+    // cores) cut to the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1).
+    std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt,
+    // Bring-up fork option (deepseek_v41_flash_d_p PB.3A, packed prefill; default none = the source program): each
+    // device reads its own kv, kv_lanes[kv_lane_of_chip[row-major chip index]] (same shape / dtype / memory config
+    // as kv); kv itself is then ignored. One program per device (only the kv address differs).
+    const std::optional<std::vector<ttnn::Tensor>>& kv_lanes = std::nullopt,
+    const std::optional<std::vector<uint32_t>>& kv_lane_of_chip = std::nullopt,
+    // Bring-up fork option (deepseek_v41_flash_d_p PB.7B, glued packed prefill; default none = kv_lanes' per-device
+    // kv): each query ROW (token) reads its own lane's kv. Per device (row-major chip index c) KV_ROWS_WORDS words
+    // at c * KV_ROWS_WORDS: [n, end_0, lane_0, .., end_{n-1}, lane_{n-1}], n <= KV_ROWS_MAX ranges of the device's
+    // query rows [previous end, end_i) reading kv_lanes[lane_i] (rows past the last end: kv_lane_of_chip's lane).
+    // Runtime values (not in the program hash): any map reuses the program. Needs kv_lanes.
+    const std::optional<std::vector<uint32_t>>& kv_lane_rows = std::nullopt,
+    // PB.9G (deepseek_v41_flash_d_p, chip-aligned packed lanes; needs kv_lanes): kv_lane_of_chip is a runtime value
+    // (not in the program's key): any lane map reuses the program. Default false (the map is hashed).
+    bool kv_lane_map_runtime = false);
 
 }  // namespace ttnn::transformer::bringup

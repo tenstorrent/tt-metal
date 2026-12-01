@@ -1,7 +1,7 @@
 # ttnn.bringup.scaled_dot_product_attention, ttnn.bringup.chunked_scaled_dot_product_attention, ttnn.bringup.sparse_sdpa, ttnn.bringup.sparse_sdpa_msa, ttnn.bringup.ring_mla, ttnn.bringup.joint_scaled_dot_product_attention, ttnn.bringup.ring_joint_scaled_dot_product_attention, ttnn.bringup.exp_ring_joint_scaled_dot_product_attention, ttnn.bringup.ring_distributed_scaled_dot_product_attention, ttnn.bringup.flash_mla_prefill, ttnn.bringup.chunked_flash_mla_prefill, ttnn.bringup.SparseKVFormat
 
 ## What it does
-Fork of the `ttnn.transformer` SDPA folder (`ttnn/cpp/ttnn/operations/transformer/sdpa`), synced to source @ `107f838f379`.
+Fork of the `ttnn.transformer` SDPA folder (`ttnn/cpp/ttnn/operations/transformer/sdpa`), synced to source @ `d8954a394ca` (2026-12-01; CHANGELOG "Upstream sync to source @ `d8954a394ca`").
 Every callable above is bound; the program config is the shared `ttnn.SDPAProgramConfig` (not forked). The fork adds:
 - `scaled_dot_product_attention` / `chunked_scaled_dot_product_attention`: a non-MLA V narrower than K (GQA). Pass a
   V whose last dim is smaller than Q/K's (multiple of 32, <= K's); the output has V's width. No new argument.
@@ -32,7 +32,7 @@ Everything else as `ttnn.transformer.<same name>`.
 For any other SDPA call the fork is the source op; prefer `ttnn.transformer.*`.
 
 ## Options
-- `max_grid` (ttnn.CoreCoord, default None) on `ttnn.bringup.sparse_sdpa`: the op's cores inside that rectangle of the grid (FIX.15, a Galaxy's 110-core cap: 11 x 10); default the whole grid.
+- `max_grid` (ttnn.CoreCoord, default None) on `ttnn.bringup.sparse_sdpa`: the op's worker cores (upstream's `sub_core_grids`, else the first sub-device's Tensix cores) cut to that rectangle (FIX.15, a Galaxy's 110-core cap for an op with matmuls: 11 x 10); default the worker grid. Since the sync @ d8954a394ca also upstream's `sub_core_grids` and `memory_config` (L1 output); split-K (upstream, no switch) runs only without an attention sink and without any fork option.
 Fork additions only; every other argument as the stock op (see `sdpa_nanobind.cpp` for the full signatures).
 
 Realistic (use by default):
@@ -97,6 +97,21 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   at 1,044,480 tokens: 2570.5 -> 817.4 MiB (BREADCRUMBS FIX.8).
 - Box: not stated per number in the CHANGELOG except the Xing tests (4x2 LoudBox, 8x p150b); `tests/source.yaml`
   records 4x Blackhole p150b.
+- `kv_lanes` / `kv_lane_of_chip` (sparse_sdpa, fork, opt-in, default None; deepseek_v41_flash_d_p PB.3A): one kv
+  tensor a device, kv_lanes[kv_lane_of_chip[row-major chip]] (same shape / dtype / memory config as kv): one program a
+  device (`device/sparse_sdpa_lanes_device_operation.*`), each the source program with that device's kv address.
+  Measured: bit-identical to v1's per-segment calls on the model's packed oracle (8x4); speed not separated.
+- `kv_lane_rows` (sparse_sdpa with kv_lanes, fork, opt-in, default None; deepseek_v41_flash_d_p PB.7B): each query
+  row (token) reads its own lane's kv: per device up to 8 row ranges [n, (end, lane) x 8] (17 words a device); the
+  reader and writer pick the kv address per token from per-core runtime args (define SPARSE_SDPA_KV_ROWS), set on
+  every call (runtime: any map reuses the program; only "on" is hashed). A chip holding rows of two segments of a
+  glued chunk reads each row's own history in ONE call (no second pass). PB.7C: with `kv_lane_rows` the
+  `kv_lane_of_chip` map is not hashed either (the override re-binds each device's base kv to the call's map; the
+  source key holds no kv rows): no program a glued layout.
+- `kv_lane_map_runtime` (sparse_sdpa with kv_lanes, fork, opt-in, default False; deepseek_v41_flash_d_p PB.9G):
+  `kv_lane_of_chip` is a runtime value without `kv_lane_rows` (not hashed; the override re-binds each device's kv to
+  its lane's tensor every call): chip-aligned packed lanes (one segment a chip) read each chip's segment history in
+  ONE call with no per-core row ranges and no program a layout. Measured: see the model's PB.9G ladder.
 
 ## Limits
 - Narrow V: not with `paged_cache_geometry` or windowed mode; V % 32 == 0 and V <= K.
@@ -137,7 +152,10 @@ Tests: `tests/test_sdpa.py` (model cases, `tests/cases.py`), `tests/unit/test_sd
 - deepseek_v41_flash_d_p: sparse_sdpa `BF16` + `kv_window` (P.38, the default since 2026-11-06: `CKV_FORMAT=bf16`
   with `WINDOW_KV_FORMAT=bf16_tiles`, the compressed layers' bf16 history + per-chip bf16 window region,
   `tt/attention.py` `_sdpa`, max_grid 11x10 on the Galaxy); `ROW_BFP4` + `kv_window` (`CKV_FORMAT=bfp4_rows`); FIX.8
-  (2026-10-28, 2x2 and Galaxy 8x4). Window-only layers: `BF16` / `ROW_BFP8` with max_grid.
+  (2026-10-28, 2x2 and Galaxy 8x4). Window-only layers: `BF16` / `ROW_BFP8` with max_grid. PB.3A
+  (PACKED_ATTN_ONECALL=on): `kv_lanes` in `tt/packed_onecall.py` (one sparse_sdpa over a packed chunk's lanes).
+  PB.7B (PACKED_GLUED_ONECALL=on): `kv_lanes` + `kv_lane_rows` in `tt/packed_glued.py` (one sparse_sdpa over a glued
+  chunk's rows, each its segment's history).
   Earlier: none since FIX.8 (2026-10-21; the model runs stock ttnn.transformer.sparse_sdpa, the
   settings `DS41_WINDOW_SDPA*` are deleted). Before: `tt/attention.py`, `tt/sparse_attention.py`, sparse_sdpa
   `high_precision` + sink + `fp32_scores` + `bf16_probs`; C.swa.attention, S.swa.06, S.swa.11, FIX.2. The options

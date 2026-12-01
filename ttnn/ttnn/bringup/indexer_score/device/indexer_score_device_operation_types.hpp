@@ -31,6 +31,12 @@ struct IndexerScoreProgramConfig {
     // max_grid_y - 1) of the device's compute grid. 0 = the whole grid (default, the program it always was).
     std::size_t max_grid_x = 0;
     std::size_t max_grid_y = 0;
+    // Bring-up option (deepseek_v41_flash_d_p P1.6d, agent rule 18 as of owner 2026-12-01: at most 110 cores of a
+    // chip run MATMUL; non-matmul roles are not capped): the fused ring op's all-gather worker column(s) sit just
+    // right of the max_grid rectangle (outside it) when the device grid has them, so the matmul (score) cores keep
+    // the whole max_grid rectangle. false = the workers inside max_grid (the program it always was). No effect
+    // without max_grid, with keys_gathered (no all-gather) or where the device grid has no column past max_grid.
+    bool ccl_beyond_grid = false;
 };
 
 // The device's compute grid cut to the config's max_grid (FIX.15)
@@ -42,6 +48,18 @@ inline tt::tt_metal::CoreCoord op_grid(tt::tt_metal::CoreCoord g, const IndexerS
         g.y = std::min<std::size_t>(g.y, cfg.max_grid_y);
     }
     return g;
+}
+
+// The fused ring op's compute columns and the all-gather workers' first column (P1.6d ccl_beyond_grid): the
+// workers take reserved_cols columns right of the compute ones, inside max_grid unless ccl_beyond_grid finds them
+// free past it.
+inline uint32_t ring_compute_cols(
+    tt::tt_metal::CoreCoord device_grid, const IndexerScoreProgramConfig& cfg, uint32_t reserved_cols) {
+    const auto g = op_grid(device_grid, cfg);
+    if (cfg.ccl_beyond_grid && reserved_cols > 0 && device_grid.x >= g.x + reserved_cols) {
+        return static_cast<uint32_t>(g.x);
+    }
+    return static_cast<uint32_t>(g.x) - reserved_cols;
 }
 
 // Resolve head_group_size to a concrete head count (0 = all Hi). Single-sourced so validate and the
@@ -69,7 +87,13 @@ struct FusedRingConfig {
     ttnn::ccl::Topology topology{ttnn::ccl::Topology::Linear};
     std::vector<tt::tt_metal::GlobalSemaphore> ag_semaphore;  // the all-gather's own out-ready semaphores
     std::optional<tt::tt_metal::SubDeviceId> ag_sub_device_id{std::nullopt};
+    // Full mesh: invoke sets only full_mesh and the mesh shape. The route (topology, snake_orientation,
+    // route_plan_hash) is proved by the program factory on a program-cache miss and is not part of the key: the
+    // program cache is per mesh device and its fabric cannot change while it is open, so the key already fixes it.
     bool full_mesh{false};
+    // Full mesh only: tensor (K ownership and causal) ranks are column-major instead of row-major, for
+    // SP-major shards with SP on mesh axis 1. Set from full_mesh_outer_axis.
+    bool column_major{false};
     ttnn::ccl::snake_ring::Orientation snake_orientation{ttnn::ccl::snake_ring::Orientation::Row};
     uint32_t mesh_rows{0};
     uint32_t mesh_cols{0};
@@ -161,6 +185,50 @@ struct operation_attributes_t {
     // larger chunk wrote): device (d, c) holds positions chunk_start_idx + d*natural_query_rows + c*Sq + [0, Sq).
     // The keys keep the cache's block-cyclic layout (block_cyclic_chunk_local). HASHED.
     uint32_t natural_query_rows{0};
+    // Bring-up fork option (DeepSeek-V4.1 PB.3A, packed prefill; default hi 0 = off): with natural_query_blocks, the
+    // chunk tokens [natural_query_lane_lo, natural_query_lane_hi) are one lane of a packed chunk whose queries start
+    // at chunk_start_idx: a device whose natural chunk offset off = d*rows + c*Sq lies in the lane holds positions
+    // chunk_start_idx + (off - lo) + [0, Sq); every other device keeps chunk_start_idx + off (its rows are another
+    // lane's and are not read). A runtime value like chunk_start_idx: NOT hashed.
+    uint32_t natural_query_lane_lo{0};
+    uint32_t natural_query_lane_hi{0};
+    // Bring-up fork option (DeepSeek-V4.1 PB.3A, packed prefill: ONE ring call over every lane; default lane_rows 0 =
+    // off; fused ring + natural_query_blocks only): lane l = chunk tokens [l lane_rows, (l + 1) lane_rows). A device
+    // takes its lane l (from its natural chunk offset) and scores its queries as one natural_query_lane call of that
+    // lane would: chunk start lane_starts[l], kv_len lane_kv_lens[l], keys gathered from buffer lane_buffer[l] (0: k /
+    // k_local, i >= 1: tensor_args.k_extra[i - 1] / k_local_extra[i - 1]). The ring gathers EVERY buffer's k_local
+    // (one all-gather of up to 8 inputs, no partial readiness); kv_len (the attribute) is the largest lane's, the
+    // gather's extent. lane_starts / lane_kv_lens are runtime values; lane_buffer is HASHED (a device's program binds
+    // its lane's buffers by position: one program a lane -> buffer map).
+    uint32_t lane_rows{0};
+    std::vector<uint32_t> lane_starts{};
+    std::vector<uint32_t> lane_kv_lens{};
+    std::vector<uint32_t> lane_buffer{};
+    // Bring-up fork option (DeepSeek-V4.1 PB.3M, PACKED_LANE_BALANCE; default false = the PB.3A gather): with
+    // lane_rows > 0, each gathered buffer moves only the extent its own lanes read (the largest kv_len of the lanes
+    // whose lane_buffer is that buffer), not the largest lane's: a mixed packed chunk's short lanes stop carrying the
+    // longest lane's key extent around the ring. Runtime extents (re-patched every call); HASHED (one program a value).
+    bool lane_own_extent{false};
+    // Bring-up fork option (DeepSeek-V4.1 PB.7C, glued packed prefill: ONE ring call when a device holds query rows of
+    // several segments; default empty = off; fused ring + natural_query_blocks only, exclusive with lane_rows): per
+    // device (natural chunk offset / Sq, i.e. chip-linear r TP + c) kRangeStride words [n, (row_lo, row_hi, buffer,
+    // start, kv_len) x kRangesMax]: the device's query rows [row_lo, row_hi) (multiples of 32 and of q_chunk_size)
+    // score at positions start + (row - row_lo) against the keys of buffer `buffer` (0: k / k_local, i: k_extra[i - 1]
+    // / k_local_extra[i - 1]) up to kv_len (compressed rows); rows no range covers score nothing (their output is
+    // left untouched). Every value is a RUNTIME value (re-patched every call; the buffer map too): only the presence
+    // is hashed. The ring gathers every buffer's k_local, each to the largest kv_len of the ranges reading it; the key
+    // multicast down a core column is off (a column's groups may read different buffers).
+    std::vector<uint32_t> lane_ranges{};
+    static constexpr uint32_t kRangesMax = 8;
+    static constexpr uint32_t kRangeWords = 5;
+    static constexpr uint32_t kRangeStride = 1 + kRangesMax * kRangeWords;
+    bool has_lane_ranges() const { return !lane_ranges.empty(); }
+    // Bring-up fork option (DeepSeek-V4.1 PB.KR, PACKED_KEYS_OWNED; default false = the fused ring gathers the keys):
+    // with lane_ranges, k (the gathered buffer) already holds every SP shard of the keys each device reads (the
+    // caller moved them there before the call, e.g. each segment's keys to its own chips only): no all-gather kernels,
+    // no arrival gate, the own shard read from k too (k_local only fixes the shard geometry), and the all-gather's
+    // worker column computes. Same scores. HASHED.
+    bool keys_gathered{false};
     // Bring-up fork block epilogue (opt-in, fused ring only; default 0 / false = no epilogue, the program unchanged):
     // block_keys > 0 when tensor_args.block_bias or block_max_out is given -- blocks of block_keys adjacent logical
     // keys (block b = keys [b block_keys, (b + 1) block_keys)), applied by the writer to the untilized scores.
@@ -211,6 +279,10 @@ struct tensor_args_t {
     std::optional<Tensor> block_bias{std::nullopt};
     std::optional<Tensor> block_max_out{std::nullopt};
     bool has_block_epilogue() const { return block_bias.has_value() || block_max_out.has_value(); }
+    // Bring-up fork (PB.3A, operation_attributes_t::lane_rows; PB.7C lane_ranges): the other lanes' gathered-key
+    // buffers (k's shape) and their local key shards (k_local's), one pair a lane buffer after the first (k / k_local).
+    std::vector<Tensor> k_extra{};
+    std::vector<Tensor> k_local_extra{};
 };
 
 using tensor_return_value_t = Tensor;

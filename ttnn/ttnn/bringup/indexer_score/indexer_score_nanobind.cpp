@@ -18,18 +18,20 @@ namespace ttnn::operations::bringup::indexer_score::detail {
 void bind_indexer_score(nb::module_& mod) {
     nb::class_<IndexerScoreProgramConfig>(mod, "IndexerScoreProgramConfig")
         .def(
-            nb::init<std::size_t, std::size_t, std::size_t, std::size_t, std::size_t>(),
+            nb::init<std::size_t, std::size_t, std::size_t, std::size_t, std::size_t, bool>(),
             nb::kw_only(),
             nb::arg("q_chunk_size") = 32,
             nb::arg("k_chunk_size") = 32,
             nb::arg("head_group_size") = 1,
             nb::arg("max_grid_x") = 0,
-            nb::arg("max_grid_y") = 0)
+            nb::arg("max_grid_y") = 0,
+            nb::arg("ccl_beyond_grid") = false)
         .def_rw("q_chunk_size", &IndexerScoreProgramConfig::q_chunk_size)
         .def_rw("k_chunk_size", &IndexerScoreProgramConfig::k_chunk_size)
         .def_rw("head_group_size", &IndexerScoreProgramConfig::head_group_size)
         .def_rw("max_grid_x", &IndexerScoreProgramConfig::max_grid_x)
         .def_rw("max_grid_y", &IndexerScoreProgramConfig::max_grid_y)
+        .def_rw("ccl_beyond_grid", &IndexerScoreProgramConfig::ccl_beyond_grid)
         // Value repr (bring-up fork change): the fork-call capture records non-tensor arguments by str(), so the
         // default "<... object at 0x...>" made every captured call signature differ from run to run.
         .def("__repr__", [](const IndexerScoreProgramConfig& c) {
@@ -39,7 +41,7 @@ void bind_indexer_score(nb::module_& mod) {
                    (c.max_grid_x || c.max_grid_y ? ", max_grid_x=" + std::to_string(c.max_grid_x) +
                                                        ", max_grid_y=" + std::to_string(c.max_grid_y)
                                                  : std::string{}) +
-                   ")";
+                   (c.ccl_beyond_grid ? std::string(", ccl_beyond_grid=True") : std::string{}) + ")";
         });
 
     ttnn::bind_function<"indexer_score_dsa", "ttnn.bringup.">(
@@ -310,6 +312,9 @@ void bind_indexer_score(nb::module_& mod) {
                 decodes (sp*tp, block_cyclic_chunk_local/tp) while the causal geometry stays on the query
                 pair (sp, block_cyclic_chunk_local). Requires block_cyclic_sp_axis, and a per-stripe chunk
                 that is tile-aligned. k_local must hold whole stripes. See indexer_score_dsa.
+            full_mesh_outer_axis: optional int (default 0). ``cluster_axis=None`` only: the mesh axis that is
+                outermost in the K-ownership and causal rank order, ``0`` row-major, ``1`` column-major. Pass
+                the SP axis when Q, K and the cache are SP-major (e.g. a TP-deduplicated cache, SP on axis 1).
 
             natural_query_blocks: optional bool (default False; bring-up fork option). True: the queries are
                 NATURAL contiguous blocks of the chunk at any tile-aligned start -- the device at SP rank d and
@@ -335,6 +340,34 @@ void bind_indexer_score(nb::module_& mod) {
                 natural_query_blocks): the query tokens per SP rank when the queries' chunk is not the key cache's
                 (a small chunk scoring keys a larger chunk wrote): device (d, c) holds positions chunk_start_idx +
                 d*natural_query_rows + c*Sq + [0, Sq). Tile-aligned, >= Sq.
+            natural_query_lane_lo, natural_query_lane_hi: optional ints (default 0, 0 = off; bring-up fork,
+                deepseek_v41_flash_d_p PB.3A packed prefill; needs natural_query_blocks): the chunk tokens [lo, hi)
+                are one lane whose queries start at chunk_start_idx: a device whose natural chunk offset
+                off = d*rows + c*Sq lies in [lo, hi) holds positions chunk_start_idx + (off - lo) + [0, Sq); the
+                other devices keep chunk_start_idx + off (another lane's rows; the caller ignores them). Runtime
+                values (no new program).
+            lane_rows, lane_starts, lane_kv_lens, lane_buffer, k_extra, k_local_extra: optional (default 0 / empty
+                = off; bring-up fork, deepseek_v41_flash_d_p PB.3A: ONE ring call over every lane of a packed
+                chunk; needs natural_query_blocks): lane l = chunk tokens [l lane_rows, (l + 1) lane_rows); a device
+                of lane l scores at chunk start lane_starts[l] with kv_len lane_kv_lens[l] against the keys of buffer
+                lane_buffer[l] (0: k / k_local, i: k_extra[i - 1] / k_local_extra[i - 1]); the ring gathers every
+                buffer's k_local (up to 8); kv_len must be the largest lane's. The lane values are runtime values.
+            lane_own_extent: optional bool (default False = every lane buffer gathered to kv_len, the largest
+                lane's; bring-up fork, deepseek_v41_flash_d_p PB.3M): each lane buffer gathered only to the largest
+                kv_len of the lanes that read it (a mixed packed chunk's short lanes do not carry the longest lane's
+                extent around the ring). Runtime extents; the scores are unchanged (no lane reads past its kv_len).
+            lane_ranges: optional list of ints (default empty = off; bring-up fork, deepseek_v41_flash_d_p PB.7C:
+                ONE ring call when a device holds query rows of several segments; needs natural_query_blocks, no
+                lane_rows): per device (chip-linear r * TP + c) 41 words [n, (row_lo, row_hi, buffer, start, kv_len)
+                x 8]: rows [row_lo, row_hi) of the device's Sq rows (multiples of 32 and of q_chunk_size) score at
+                positions start + (row - row_lo) against buffer `buffer`'s keys (0: k / k_local, i: k_extra[i - 1])
+                up to kv_len; rows no range covers are not written. Every value (the buffer map too) is a runtime
+                value; kv_len must cover every range's. The key multicast is off in this mode.
+            keys_gathered: optional bool (default False; bring-up fork, deepseek_v41_flash_d_p PB.KR, needs
+                lane_ranges): k already holds every SP shard of the keys each device reads (the caller moved them
+                there, e.g. each segment's keys to its own chips only): no all-gather, no arrival wait, the own shard
+                read from k too (k_local only fixes the shard geometry), and the all-gather's worker column computes.
+                Same scores.
             block_max_compute: optional bool (default False = the writer's block max; bring-up fork,
                 deepseek_v41_flash_d_p PB.FBM): with block_keys 32 and block_max_out a STRIP-MAJOR
                 [1, 1, Sq / 32 * NB / 8, 256] bf16 ROW_MAJOR tensor (512-byte pages of 8 blocks; NB >= the key tiles,
@@ -377,7 +410,19 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("block_max_out") = nb::none(),
         nb::arg("block_max_pin") = false,
         nb::arg("natural_query_rows") = 0,
-        nb::arg("block_max_compute") = false);
+        nb::arg("natural_query_lane_lo") = 0,
+        nb::arg("natural_query_lane_hi") = 0,
+        nb::arg("lane_rows") = 0,
+        nb::arg("lane_starts") = std::vector<uint32_t>{},
+        nb::arg("lane_kv_lens") = std::vector<uint32_t>{},
+        nb::arg("lane_buffer") = std::vector<uint32_t>{},
+        nb::arg("k_extra") = std::vector<ttnn::Tensor>{},
+        nb::arg("k_local_extra") = std::vector<ttnn::Tensor>{},
+        nb::arg("lane_own_extent") = false,
+        nb::arg("lane_ranges") = std::vector<uint32_t>{},
+        nb::arg("keys_gathered") = false,
+        nb::arg("block_max_compute") = false,
+        nb::arg("full_mesh_outer_axis") = 0);
 }
 
 }  // namespace ttnn::operations::bringup::indexer_score::detail

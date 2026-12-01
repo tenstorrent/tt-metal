@@ -6,9 +6,8 @@
 // Runs on: dispatch port cores (one per direction with a neighbour and per link), RISCV_0 (BRISC), NoC 1
 // Responsibilities:
 //  - reads no DRAM: takes rows (CB_ROWS) and entries (CB_META) from sparse_dispatch_2d_port_reader
-//  - fabric-writes each row (1 or 2 a packet; row_pieces packets a row above the payload) into the same slot of the
-//    neighbour's xbuf (the public fabric API, DRAM address resolved for the fabric router's NoC 1, SYS-1419); stages
-//    entries per stream in CB_STAGE
+//  - fabric-writes each row (1 or 2 a packet) into the same slot of the neighbour's xbuf (the public fabric API, DRAM
+//    address resolved for the fabric router's NoC 1, SYS-1419); stages entries per stream in CB_STAGE
 //  - fabric fused write + atomic inc: entry batches into the neighbour ports' manifest rings and ring counters
 //  - start fence: atomic inc on the neighbour's opposite port's READY word, waits for its own READY from it
 //

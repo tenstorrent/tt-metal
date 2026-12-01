@@ -268,9 +268,9 @@ namespace ttnn::prim::bringup {
 
 Tensor moe_block_head(
     const ttnn::operations::bringup::moe_block::moe_head::MoEHeadParams& params,
-    ttnn::operations::bringup::moe_block::moe_head::MoEHeadInputs inputs) {
+    const ttnn::operations::bringup::moe_block::moe_head::MoEHeadInputs& inputs) {
     using OperationType = ttnn::operations::bringup::moe_block::moe_head::MoEHeadDeviceOperation;
-    return ttnn::device_operation::launch<OperationType>(params, std::move(inputs));
+    return ttnn::device_operation::launch<OperationType>(params, inputs);
 }
 
 }  // namespace ttnn::prim::bringup

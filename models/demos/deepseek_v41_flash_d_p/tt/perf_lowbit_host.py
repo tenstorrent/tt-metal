@@ -117,22 +117,7 @@ def test_lowbit_host(mesh_device):
             )
 
         res[f"allocate+deallocate {name}"] = _time(mesh, alloc)
-        pp = ck._prepared_round(x, out, 0, [x, out])
-        assert pp is not None, "bfp_round did not prepare"
-        res[f"run_prepared alone {name}"] = _time(
-            mesh, lambda x=x, out=out, pp=pp: ttnn.bringup.run_prepared(pp, [x, out], [0])
-        )
-        res[f"_prepared_round lookup {name}"] = _time(
-            mesh, lambda x=x, out=out: ck._prepared_round(x, out, 0, [x, out])
-        )
-    pp = ck._prepared(chunk, blocks, None, 128, [chunk, blocks], ttnn.bfloat8_b, True)
-    assert pp is not None
-    res["run_prepared alone ckv_bfp4 chunk"] = _time(
-        mesh, lambda: ttnn.bringup.run_prepared(pp, [chunk, blocks], [128])
-    )
-    res["_prepared lookup ckv_bfp4 chunk"] = _time(
-        mesh, lambda: ck._prepared(chunk, blocks, None, 128, [chunk, blocks], ttnn.bfloat8_b, True)
-    )
+    # (P1.8: the run_prepared / _prepared lookup rows are gone with the prepared-program mechanism)
 
     # bytes: two default calls vs one compact call with the carry as prefix; bfp_round default vs compact
     def host(t):

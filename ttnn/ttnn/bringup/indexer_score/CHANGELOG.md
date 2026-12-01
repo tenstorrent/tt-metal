@@ -234,7 +234,110 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
   on the 8x4 exercises the path (rung last, every layer against the golden). Runs on a 2x2 box / in F.1.
 - Files: tests/cases.py, tests/test_indexer_score.py
 
-### PB.FBM (deepseek_v41_flash_d_p, 2026-11-22; ported to model_bringup by MB.8): block_max_compute, the 32-key block maxes on the compute kernel
+### PB.3A (deepseek_v41_flash_d_p, 2026-11-20): natural_query_lane and the one-call lanes ring (packed prefill)
+- What: two opt-in options of `ring_indexer_score_dsa` (runtime values except the lane -> buffer map):
+  `natural_query_lane_lo / hi` (with natural_query_blocks): the devices whose natural chunk offset lies in [lo, hi) score
+  at chunk_start_idx + (offset - lo) (one lane of a packed chunk; the others keep today's offsets); `lane_rows`,
+  `lane_starts`, `lane_kv_lens`, `lane_buffer`, `k_extra`, `k_local_extra`: ONE fused ring over every lane, each device
+  scoring its lane's queries against its lane's key buffer with its lane's start and kv_len; the co-scheduled
+  ring_attention all-gather takes up to 4 inputs (every lane buffer's k_local -> k / k_extra), partial readiness off
+  (the AG writer's one-input rule), its extent the largest lane's (kv_len); the cache-hit override re-patches every
+  input's extent and each range's lane values (lane_attributes, host_common). lane_buffer (lane -> buffer map) is
+  hashed: each device's program binds its lane's buffers by position, so a cache hit with another map would read
+  the first map's buffers (found on the oracle: packed2's lane 3 read lane 0's keys); one program a map (<= 16).
+  Every lane buffer must have k's / k_local's shape: lanes of different key capacities (the AG's per-input extents
+  clamped, the override re-patching each input's) scored wrong keys on the smaller lanes (the model's
+  tests/packed/test_onecall_sizes.py; cause not isolated); the model takes per-segment rings there.
+- Why: deepseek_v41_flash_d_p PB.3A (owner 2026-11-19, PACKED_DESIGN.md s5 v2): the packed chunk's indexer as one call
+  instead of one per segment over the full geometry.
+- Default: off (hi 0, lane_rows 0): the program and its hash unchanged.
+- Run: the model's packed oracle on the 8x4 (tests/packed/test_packed_oracle.py, PACKED_ATTN_ONECALL=on: lanes vs the
+  segment alone, bit-identical); no fork unit test on the 8x4 (brief: no fork suites on the 8x4).
+- Files: device/indexer_score_device_operation_types.hpp, device/indexer_score_host_common.hpp,
+  device/indexer_score_device_operation.cpp, device/indexer_score_device_operation.hpp,
+  device/ring_indexer_score_dsa_program_factory.cpp, device/ring_indexer_score_dsa_program_factory.hpp,
+  indexer_score_nanobind.cpp, README.md
+
+### PB.3M (deepseek_v41_flash_d_p, 2026-11-20): lane_own_extent, each lane buffer gathered to its own lanes' extent
+- What: opt-in `ring_indexer_score_dsa(lane_own_extent=False)` (with `lane_rows`): the lanes ring's all-gather moves
+  each lane buffer only to the largest kv_len of the lanes that read it (`lane_buffer_valid_height_tiles`, the per-input
+  valid-pages field of the ring_attention all-gather, re-patched every cache-hit call), not every buffer to the call's
+  kv_len (the largest lane's). The consumer is unchanged: a lane reads its own buffer up to its own kv_len only, which
+  its buffer's extent still covers. The first call of a program (cache miss) gathers the call's extent (correct, as
+  before); every later call its own lanes'. Hashed (one program a value).
+- Why: deepseek_v41_flash_d_p PB.3M (PACKED_LANE_BALANCE): a mixed packed chunk (61k / 139k / 308k / 547k) moved 4 x
+  the 547k lane's index keys around the SP ring; the lanes' own extents are ~1.9 x it.
+- Default: off (false): the program, its hash and the gather unchanged.
+- Run: the model's packed oracle / walls on the 8x4 (no fork unit test on the 8x4: brief).
+- Files: device/indexer_score_device_operation_types.hpp, device/indexer_score_device_operation.cpp,
+  device/indexer_score_device_operation.hpp, device/ring_indexer_score_dsa_program_factory.cpp,
+  indexer_score_nanobind.cpp, README.md
+
+### PB.7B (deepseek_v41_flash_d_p, 2026-11-20): the lanes ring takes up to 8 key buffers (was 4)
+- What: `ring_indexer_score_dsa(lane_rows=...)` accepts up to 7 `k_extra` / `k_local_extra` (8 key buffers, one
+  all-gather input each); only the validation limit changed (the ring_attention all-gather and the per-device lane
+  programs already handle any input count: one descriptor block an input).
+- Why: deepseek_v41_flash_d_p PB.7B (glued packing v2, PACKED_GLUED_ONECALL): a glued chunk holds up to 6 segments and
+  its indexer runs with each chip its own lane (lane_rows = rows a chip); with 4 buffers a pass of 5-6 segments took two
+  ring calls.
+- Default: unchanged for every call with <= 4 buffers (same programs, same hash).
+- Run: the model's glued oracle on the 8x4 (tests/packed/test_glued_oracle.py, PACKED_GLUED_ONECALL=on: glued vs the
+  segment alone, bit-identical) and walls; no fork unit test on the 8x4 (PACKED_RULES: no fork suites on the 8x4).
+- Files: device/indexer_score_device_operation.cpp, device/indexer_score_device_operation_types.hpp,
+  device/ring_indexer_score_dsa_program_factory.cpp, indexer_score_nanobind.cpp, README.md
+
+### PB.7C (deepseek_v41_flash_d_p, 2026-11-20): lane_ranges, several query-row ranges a device in ONE ring call
+- What: opt-in `ring_indexer_score_dsa(lane_ranges=[...])` (with k_extra / k_local_extra): per device up to 8
+  (row_lo, row_hi, buffer, start, kv_len) ranges of its query rows. Kernels (define INDEXER_SCORE_RANGES, named arg
+  ranges_base): the reader, compute and writer look up each group's range in their common args
+  (`kernels/indexer_score_ranges.hpp`): the reader its key buffers (every buffer's gathered and local address bound in
+  its common args) and kv_len, compute its kv_len and causal geometry (chunk_start_tiles = start / 32 - row_lo / 32,
+  natural blocks: no straddle), the writer its kv_len and the block epilogue's chunk start. Host: one program a device
+  with the call's tensors; the table is built from the call's ranges at creation and re-patched every call in the
+  override (the last words of each kernel's common args); every buffer gathered to the largest kv_len of the ranges
+  reading it (one slab when none reads it); key multicast off in this mode; partial readiness off (several inputs).
+  Only the presence is hashed: no program a range map (the lanes ring hashes its lane -> buffer map).
+- Why: deepseek_v41_flash_d_p PB.7C (owner 2026-11-20 16:10, PACKED_GLUED_DYNAMIC): a glued chunk's indexer in ONE
+  ring call (PB.7B made a second call for chips holding two segments: 5.6 ms at 139k, 15.8 ms on a 35k-444k mix) and no
+  program a layout (fresh AgentX layouts every chunk in serving).
+- Default: off (empty): the programs and their hashes unchanged (the new define, named arg, common args and the
+  multicast switch are only in the lane_ranges program).
+- Run: the model's op test `models/demos/deepseek_v41_flash_d_p/tests/packed/test_ring_ranges_ops.py` (8x4, random
+  data, the model's indexer settings): 1128 (chip, range) pairs bit-identical to PB.7B's per-chip lanes calls on
+  host-rolled rows (q_chunk 64), scores and the candidate layer's block maxes; two segments meeting inside a chip at
+  every tile-row offset, a fresh segment at position 0 mid-chip, short / long histories, six segments in one ring;
+  every key buffer scrambled before each call and every call repeated (bit-identical). No fork regression suite on
+  the 8x4 (PACKED_RULES).
+- Files: device/kernels/indexer_score_ranges.hpp (new), device/kernels/reader_indexer_score.cpp,
+  device/kernels/compute_indexer_score.cpp, device/kernels/writer_indexer_score.cpp,
+  device/ring_indexer_score_dsa_program_factory.cpp, device/indexer_score_device_operation.cpp,
+  device/indexer_score_device_operation.hpp, device/indexer_score_device_operation_types.hpp,
+  indexer_score_nanobind.cpp, README.md
+
+### PB.KR (deepseek_v41_flash_d_p, 2026-11-22): keys_gathered, the lane_ranges ring without its all-gather
+- What: opt-in `ring_indexer_score_dsa(keys_gathered=False)` (needs `lane_ranges`): `k` already holds every SP shard
+  of the keys each device reads (the caller moved them there before the call). The program has no all-gather kernels
+  (create returns after the reader / writer / compute; the override skips the AG argument plans and extents), the
+  reader (define INDEXER_SCORE_KEYS_GATHERED) never waits on a shard's arrival and reads its own shard from `k` too
+  (k_local only fixes the shard geometry), no partial readiness, and the all-gather's reserved worker column computes
+  (the factory reserves 0 columns: 11 x 10 = 110 cores on the Galaxy's capped grid instead of 10 x 10). Compute,
+  schedule order aside, is the ranges program's: the same scores. Hashed.
+- Why: deepseek_v41_flash_d_p PB.KR (OWNER 2026-11-21, option 1, PACKED_KEYS_OWNED): a chip-aligned packed chunk's
+  ranges ring moved EVERY segment's keys around the SP ring to every chip (4 x ~62 MB received a chip a layer at 1M);
+  the model now sends each segment's decoded keys only to the chips it owns (tt/owned_keys.py, ahead of the layer,
+  beside the attention phases) into one gathered buffer and scores locally.
+- Measured (8x4, op level, the model's indexer objects and configs, random data, a 1M slot, 4 chip-aligned 2048-row
+  segments at 1024000, kv_len 516096; tests/perf/test_kr_probe.py test_kr_score): keys_gathered 9.0-9.8 ms a call vs
+  the ranges ring 10.9-11.2 ms (same run); scores over [0, kv_len) bit-identical on every chip (columns past kv_len are
+  not written by either program).
+- Default: off (false): the programs and their hashes unchanged.
+- Run: models/demos/deepseek_v41_flash_d_p/tests/perf/test_kr_probe.py (KR_PARTS=score) and the model's packed oracle /
+  fast tier / walls; no fork regression suite on the 8x4 (PACKED_RULES).
+- Files: device/indexer_score_device_operation_types.hpp, device/indexer_score_device_operation.cpp,
+  device/indexer_score_device_operation.hpp, device/ring_indexer_score_dsa_program_factory.cpp,
+  device/kernels/reader_indexer_score.cpp, indexer_score_nanobind.cpp, README.md
+
+### PB.FBM (deepseek_v41_flash_d_p, 2026-11-22): block_max_compute, the 32-key block maxes on the compute kernel
 - What: opt-in `ring_indexer_score_dsa(block_max_compute=False)` (needs `block_keys=32` and `block_max_out`, no pin,
   no bias): `block_max_out` is a strip-major `[1, 1, Sq / 32 * NB / 8, 256]` bf16 ROW_MAJOR tensor (512-byte pages of 8
   blocks). Compute (define INDEXER_SCORE_BMAX_COMPUTE), per unit after the causal mask and before the untilize:
@@ -243,8 +346,8 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
   into cb_bmax_out (column 0 = each query row's max of the tile's 32 keys). The writer (the epilogue path) copies the 32
   row maxes of each of its strip's tiles into a 64-byte run and writes it to byte (strip x NB + logical key tile) x 64
   (one write per page run) instead of the fp32 8-key maxes of every row. New CBs only in this mode (scaler 1 tile,
-  out 2 QC KC tiles, tmp QC KC tiles, scratch KC x 64 B). Hashed; on the batching branch it works in the single, lane_ranges and
-  keys_gathered forms; model_bringup has the single form only (the other options are not on this branch).
+  out 2 QC KC tiles, tmp QC KC tiles, scratch KC x 64 B). Hashed; works in the single, lane_ranges and keys_gathered
+  forms (the epilogue's fragments as before).
 - Why: deepseek_v41_flash_d_p PB.FBM (OWNER 2026-11-22): the writer-core block max (one RISC-V compare a score) made
   the block pre-selected top-k a loss on packed chunks (lane_ranges ring +1.3 ms a layer at 139264) and below ~111k
   keys on single chunks; the compute kernel's FPU reduce costs ~1 % of a unit.
@@ -275,9 +378,94 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
 - Tests: tests/unit/test_held_mesh.py (new: test_block_max_compute's checks on the spec's mesh, BATCH_SHARED).
 - Files: device/kernels/compute_indexer_score.cpp, tests/unit/test_held_mesh.py
 
+### Upstream sync to source @ `d8954a394ca` (2026-12-01, deepseek_v41_flash_d_p P1.6a): full sync
+- Method (rebase-bringup skill section 3): base = fork_op.py's mechanical copy of the source @ `107f838f379` (the last
+  sync; not an ancestor of main, but the source there equals main's merge-base `b7856ed3d30`'s: llk_helper_library
+  never touched it); upstream = the same copy @ `d8954a394ca` (the branch carries no change to the source: `git diff
+  d8954a394ca HEAD -- <source>` empty, DS41-421 checked). `git merge-file` per file: 13 files changed upstream, 6 merged
+  clean, 7 with conflicts (below). Full sync: everything upstream did taken.
+- Taken (12 commits): `4cfe207b507` #65125 (one program per mesh: the ring factory's per-chip programs merged into one
+  with per-device runtime args; the causal geometry words per device, `per_device_runtime_args_words`, set on a cache
+  hit with SetRuntimeArgsPerDevice only when a device's value changed; ring ends' shorter AG writer args padded);
+  `d339aabc68f` #66265 (the writer posts its score writes to DRAM, waits for them to be flushed instead of acked, and
+  ends with a fence: one non-posted write per DRAM bank re-writing the last strip's first words); `82049e56533` #67130
+  (ring units dealt to lanes round-robin across waves; `schedule_rotate` and the rotation geometry removed);
+  `30f3c5c82bc` #64629 (the full-mesh route proved on a program-cache miss, not in invoke); `19b7182cbda` #61481
+  (`full_mesh_outer_axis`: column-major tensor ranks on a full mesh, default 0); `89646f94971` #62458
+  (index_cache_num_layers > 0); `d2ec50872cf` #63855 (`mesh_buffer().address()`); `40ceb23eba7` #63829 (the reader's
+  multicast into its CB); `a06f7c42416` #63526 (programs bound to their MeshDevice); `4d702e8184b` #64389
+  (GetFabricConfig(mesh)); `5d5bdbbfac1` #62521 and `eaaac823501` #67012 (already in the fork by hand since the rebase:
+  merged identical, the header conflicts were alignment only).
+- Plan's "main since" re-checked: none of #65125 / #66265 / #67130 was in the fork (its ring factory, writer and
+  schedule equalled the base on those lines).
+- Conflicts and how: include alignment (factory, host_common: upstream's); the nanobind / invoke / declaration
+  argument lists (the fork's options, then upstream's `full_mesh_outer_axis` last); the writer (upstream's posted
+  writes + fence globals, then the fork's block epilogue block); the ring factory: `build_ring_program_descriptor`
+  (fork, lanes) and `resolve_full_mesh_route` (upstream) both kept; shared_variables_t (upstream's per-coordinate
+  `device_indices` / `tp_indices` / `geometry` + the fork's `lane`); create_mesh_workload (upstream's per-coordinate
+  loop + the fork's lane / keys_gathered lines); the override (the fork's range table and lane kv_len + upstream's
+  per-device geometry, computed from the lane's attributes).
+- By hand: (1) programs are merged only without `lane_rows` / `lane_ranges` (PB.3A / PB.7C): those programs bind each
+  device's lane buffers or patch each device's range table on a hit from one device's values a range, so they keep one
+  program per coordinate (create_mesh_workload without MergePerDevicePrograms; a TT_FATAL guards one device a range in
+  the override). Every other call (the model's single-request ring, with or without the block epilogue) is merged
+  when the per-chip descriptors differ only in runtime args (the adapter falls back to per-chip programs otherwise).
+  (2) the block epilogue's block-max writes stay non-posted (the fence covers only the score writes' banks); since the
+  strip's own wait now flushes the posted writes only, the epilogue flushes the non-posted ones
+  (`noc.async_writes_flushed()`) before it rewrites its max scratch (`cb_ep_max`), and the kernel's last
+  `async_write_barrier` acks them, as before.
+- Grep after the merge: no `prim::bringup::`, no `bringup::bringup`, no `ttnn::experimental::bringup::ccl`; the fork's
+  `#ifdef`s (INDEXER_SCORE_BLOCK_EPILOGUE / BMAX_COMPUTE / RANGES / KEYS_GATHERED / FP32_DEST) re-checked on every path
+  upstream touched (DS41-420): upstream added no `#else` branch.
+- Kept: key_compression_ratio 2, natural_query_blocks / natural_query_rows / natural_query_lane_*, the block epilogue
+  (block_keys, block_bias, block_max_out, block_max_pin, block_max_compute), lanes (lane_rows, k_extra, lane_own_extent,
+  lane_ranges, keys_gathered), max_grid, fp32 DEST, bfloat4_b q / k.
+- main's block_max8 (OV-94: tt_metal/hw/inc/api/compute/experimental/block_max8.h, #59924 SFPU / #60813 GMPOOL) not
+  used: it pools groups of 8 consecutive scores of a BF16-DEST tile (128 maxima a tile) and refuses FP32 accumulation
+  ("runtime FP32 accumulation ... unsupported"); this fork's block_max_compute needs 32-key blocks (one tile row: 32
+  maxima a tile, BSEL_BLOCK) from a kernel that scores with fp32 DEST (the model's DSA scoring, fp32_dest_acc_en), and
+  reduces the bf16 copy of each accumulator tile (DS41-389: exact). Using block_max8 would need bf16 DEST for the whole
+  scoring kernel (a precision change) and a second fold of 4 groups (the writer path's w8 + fold, which PB.FBM
+  replaced). The writer path (block_keys 8, fp32 maxes on the RISC-V) is not a compute-kernel path either.
+- Behaviour: values unchanged (scheduling, write mode and program merging; checked bit-identical below). Host: one
+  program for the mesh on the merged calls.
+- Tests (8x4, the model's tests/test_indexer_resync.py on the resident runner's held model, 0 model loads): the fork's
+  own model-case body (test_ring_indexer_score_dsa_ds41) at the model's 8x4 shapes (chunk 8192, ratio 2 and 1, bfp4 q /
+  bfp8 k) vs float64 torch + determinism; check_block_max_compute on the mesh; the model's own calls (single, single +
+  block_max_compute, the ranges ring with keys_gathered, at 0 / 51200 / 139264 / 524288) hashed before and after the
+  sync. No fork regression suite on the 8x4 (Phase 1 rule).
+- Measured (8x4): the fork cases pass vs torch (before and after); 128 block-max cases pass; the model's calls 11 of
+  11 bit-identical before vs after; host a cached single-request call 108-190 -> 50-64 us (one program for the mesh),
+  the ranges calls ~110-125 us both (per-chip programs); device a call flat (139264: 1.318 -> 1.331 ms). The model's
+  gate (P1.6a): layer records 0 of 91 differ vs P1.5d; the indexer section -0.13 ms a single chunk, flat packed.
+- Files: device/indexer_score_device_operation.{cpp,hpp}, device/indexer_score_device_operation_types.hpp,
+  device/indexer_score_host_common.hpp, device/indexer_score_program_factory.cpp,
+  device/ring_indexer_score_dsa_program_factory.{cpp,hpp}, device/ring_indexer_score_schedule.hpp,
+  device/kernels/{compute,reader,writer}_indexer_score.cpp, device/kernels/indexer_ring_schedule.hpp,
+  indexer_score_nanobind.cpp, README.md, ../INDEX.md.
+
+### ccl_beyond_grid: the fused all-gather's workers past max_grid (P1.6d)
+- What: `IndexerScoreProgramConfig.ccl_beyond_grid` (default False = the program it was). With it, max_grid set, the
+  fused all-gather present and the device grid holding the reserved column(s) right of max_grid, the ring factory
+  keeps every max_grid column for the score and lays the workers from column max_grid_x down (COL_MAJOR, as before);
+  `ring_compute_cols` (device_operation_types.hpp) is the one place that decides, shared by the factory and the
+  performance model. The workers' global semaphores already cover the whole grid (the model's tt_ccl).
+- Why: agent rule 18 (owner 2026-12-01): at most 110 cores of a Galaxy chip run MATMUL; a fused op caps only the cores
+  of its matmul phases. Before, max_grid 11 x 10 held the workers too: 10 x 10 = 100 score cores + 1 worker column.
+- Needed by: deepseek_v41_flash_d_p P1.6d
+- Files: device/indexer_score_device_operation_types.hpp, device/ring_indexer_score_dsa_program_factory.cpp,
+  device/indexer_score_device_operation.cpp, indexer_score_nanobind.cpp, README.md
+
 ### Port of the entries above to model_bringup (MB.P1A)
 - What: the batching branch's P1.1 changes to this fork (a4a2644508b), brought over unchanged: the fork files were
   identical on both branches (the code hunks applied cleanly).
 - Why: model_bringup has the same rebase onto d8954a394ca and the same breaks (DS41-409 / DS41-411 on this branch).
 - Needed by: deepseek_v41_flash_d_p MB.P1A (model_bringup Phase 1 step 1)
 - Run: the MB.P1A gate (test_determinism, 40 layers, chunk 5120), which builds the fork's kernels.
+
+### Brought to model_bringup (2026-12-01, deepseek_v41_flash_d_p MB.P9)
+- What: the batching branch's Phase 1 step 6a / 6d for this fork (50c8e9fac69, 9babf6954a1), brought to model_bringup in MB.P9's one
+  batch (OWNER 2026-11-30 Phase 1 step 9): the batching tip's fork taken whole (code, README, this file): this branch's fork was the batching one minus the packed options (natural_query_lane_*, lane_rows / lane_ranges / keys_gathered and their kernels), so a per-file merge would have re-cut the #65125 factory by hand; those options come along, default off (no caller on this branch). ccl_beyond_grid (P1.6d) is used here (tt/indexer.score_config).
+- Why: one fork state on both branches (op maintenance only; the single-request path runs the same op code at 8192).
+- Needed by: deepseek_v41_flash_d_p MB.P9 (model_bringup)
+- Checked: the MB.P9 gate (40 layers, chunk 5120: determinism, ladder, cross_branch vs MB.P1).

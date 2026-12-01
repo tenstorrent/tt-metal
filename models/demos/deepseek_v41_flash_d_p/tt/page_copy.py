@@ -22,9 +22,10 @@ NC.7 (OWNER 2026-11-27, native C++ port series; brought to model_bringup by MB.N
 the native C++ op ttnn.chunk_program (ttnn/cpp/ttnn/operations/chunk_program: the same kernels, moved verbatim to
 device/kernels; the constants of each instance made once into a plan): no prepare_program / run_prepared on the call
 path. The native PAGE_COPY has no per-mesh-row offset: an ``sp_stride`` copy (the RoPE / compressed RoPE rows) runs as
-``pages_of_pair`` (the GLUED_ROWS kind, cos and sin in one program), or on the Python route when called alone. The
-Python prepared route stays reachable for the op test only (``<class>.route = "python"``,
-tests/native/test_native_chunk_programs.py)."""
+the GLUED_ROWS kind (``pages_of_pair``: cos and sin in one program; ``pages_of`` alone: one table). MB.P9 (the
+batching branch's P1.8, OWNER 2026-12-01): the Python prepared route is gone with ttnn.bringup.prepare_program /
+run_prepared; each class's ``_build`` keeps the Python descriptor of its program (the kernels' reference:
+ttnn.generic_op runs it)."""
 
 from __future__ import annotations
 
@@ -122,9 +123,7 @@ def _core_range():
 
 
 class PageCopy:
-    """One (source geometry, destination geometry, sp_stride) triple's prepared program (``page_copy``)."""
-
-    route = "native"  # NC.7: "python" = the prepared route (tests/native/test_native_chunk_programs.py only)
+    """One (source geometry, destination geometry) pair's native program (``page_copy``)."""
 
     def __init__(self, mesh, src: ttnn.Tensor, dst: ttnn.Tensor, sp_stride: int = 0):
         self.mesh = mesh
@@ -132,7 +131,6 @@ class PageCopy:
         assert self.page == _page_bytes(dst), (src.shape, dst.shape, src.dtype, dst.dtype)
         self.batch = max(1, BATCH_BYTES // (-(-self.page // 64) * 64))
         self.sp_stride = int(sp_stride)
-        self._pp = None
         self._nplan = None  # NC.7: the native plan (made at the first call)
 
     def _build(self, src, dst):
@@ -176,18 +174,12 @@ class PageCopy:
         self, src: ttnn.Tensor, dst: ttnn.Tensor, s0: int, d0: int, n: int, nb: int = 1, ss: int = 0, ds: int = 0
     ) -> None:
         io = [src, dst]
-        if self.route == "native" and not self.sp_stride:  # (MB.NC: sp_stride copies: ``pages_of_pair``)
-            plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
-            if plan is None:
-                plan = self._nplan = native_plan(self.mesh, K_PAGE_COPY, [self.page, self.batch, NCORES])
-            ttnn.chunk_program(io, plan, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
-            return
-        if self._pp is None:
-            md, progs = self._build(src, dst)
-            self._pp = ttnn.bringup.prepare_program(md, io, [(0, 3 + i) for i in range(6)])
-            want = progs * NCORES * 8  # (src, dst and the 6 values a core, every mesh-row program)
-            assert self._pp.patch_count == want, f"PageCopy: {self._pp.patch_count} patched slots, {want} expected"
-        ttnn.bringup.run_prepared(self._pp, io, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
+        # (the native PAGE_COPY has no per-mesh-row offset: sp_stride copies run as GLUED_ROWS, ``pages_of``)
+        assert not self.sp_stride, "PageCopy: an sp_stride copy runs through pages_of / pages_of_pair (GLUED_ROWS)"
+        plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
+        if plan is None:
+            plan = self._nplan = native_plan(self.mesh, K_PAGE_COPY, [self.page, self.batch, NCORES])
+        ttnn.chunk_program(io, plan, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
 
 
 def _geo(t: ttnn.Tensor) -> tuple:
@@ -264,7 +256,9 @@ def page_copy_many(segs: list) -> None:
 
 def pages_of(src: ttnn.Tensor, s0: int, n: int, shape: list, sp_stride: int = 0) -> ttnn.Tensor:
     """A new interleaved DRAM tensor of ``shape`` (src's dtype / layout, n pages) holding src's pages [s0, s0 + n)
-    (mesh row r: [s0 + r sp_stride, ..))."""
+    (mesh row r: [s0 + r sp_stride, ..): the GLUED_ROWS kind, one table)."""
+    if sp_stride:
+        return _glued_pages([src], s0, n, shape, sp_stride)[0]
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), src.dtype, src.layout, src.device(), DRAM)
     page_copy(src, out, s0, 0, n, sp_stride=sp_stride)
     return out
@@ -279,24 +273,33 @@ def pages_of_pair(a: ttnn.Tensor, b: ttnn.Tensor, s0: int, n: int, shape: list, 
     """``(pages_of(a, s0, n, shape, sp_stride), pages_of(b, ...))`` (two tables of one geometry: the RoPE cos and sin)
     in ONE native program (MB.NC: ttnn.chunk_program GLUED_ROWS with two pairs, the batching branch's NC.7 cos + sin
     fusion; one piece a mesh row: its pages [s0 + r sp_stride, + n) to page 0). The same bytes as the two page copies
-    (tests/native/test_native_chunk_programs.py); ``PageCopy.route = "python"`` keeps the two prepared copies."""
-    if PageCopy.route != "native" or _geo(a) != _geo(b):
+    (tests/native/test_native_chunk_programs.py). Two tables of different geometries: one program each."""
+    if _geo(a) != _geo(b):
         return pages_of(a, s0, n, shape, sp_stride), pages_of(b, s0, n, shape, sp_stride)
+    return tuple(_glued_pages([a, b], s0, n, shape, sp_stride))
+
+
+def _glued_pages(tables: list, s0: int, n: int, shape: list, sp_stride: int) -> list:
+    """Each table's pages [s0 + r sp_stride, + n) on mesh row r -> a new tensor of ``shape`` (page 0 on), every table
+    in ONE native ttnn.chunk_program GLUED_ROWS (1 or 2 tables of one geometry; one piece a mesh row)."""
+    a = tables[0]
+    npair = len(tables)
+    assert 1 <= npair <= 2 and all(_geo(t) == _geo(a) for t in tables), npair
     mesh = a.device()
     sp = int(mesh.shape[SP_AXIS])
     assert 0 < int(n) < 65536, n
-    key = (id(mesh), _geo(a))
+    key = (id(mesh), _geo(a), npair)
     hit = _PAIR.get(key)
     if hit is None or hit[0] is not mesh:
         page = _page_bytes(a)
         batch = max(1, BATCH_BYTES // (-(-page // 64) * 64))
-        hit = _PAIR[key] = (mesh, native_plan(mesh, K_GLUED_ROWS, [page, 1, batch, NCORES, GWORDS, 2]))
+        hit = _PAIR[key] = (mesh, native_plan(mesh, K_GLUED_ROWS, [page, 1, batch, NCORES, GWORDS, npair]))
     vals = []
     for r in range(sp):
         vals += [1, int(s0) + r * int(sp_stride), int(n)] + [0] * (GWORDS - 3)
-    outs = [ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), t.dtype, t.layout, mesh, DRAM) for t in (a, b)]
-    ttnn.chunk_program([a, outs[0], b, outs[1]], hit[1], vals)
-    return outs[0], outs[1]
+    outs = [ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), t.dtype, t.layout, mesh, DRAM) for t in tables]
+    ttnn.chunk_program([x for t, o in zip(tables, outs) for x in (t, o)], hit[1], vals)
+    return outs
 
 
 # ------------------------------------------------------------------------------------- the engine's ids, reordered
@@ -364,9 +367,7 @@ class ServerIds:
 
 class IdsReorder:
     """POS_DYNAMIC=on: the engine's device input -> each chip's natural-order embedding ids, on the device (module
-    docstring). One gather output allocated at first use (load-time shaped), one prepared program for every start."""
-
-    route = "native"  # NC.7: "python" = the prepared route (tests/native/test_native_chunk_programs.py only)
+    docstring). One gather output allocated at first use (load-time shaped), one native program for every start."""
 
     def __init__(self, mesh, chunk: int, vocab: int):
         self.mesh = mesh
@@ -375,7 +376,6 @@ class IdsReorder:
         assert self.w * self.sp == self.chunk and self.w % 32 == 0, (chunk, self.sp)
         self.vmax = int(vocab) - 1
         self._gat = None
-        self._pp = None
         self._nplan = None  # NC.7: the native plan (made at the first call)
 
     def _gather(self, inp: ttnn.Tensor) -> ttnn.Tensor:
@@ -456,19 +456,10 @@ class IdsReorder:
         s = int(start)
         iu, cs = (s % self.w) // 32, (s // self.w) % self.sp
         vals = [iu, cs, max(0, min(int(valid), self.chunk))]
-        if self.route == "native":
-            plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
-            if plan is None:
-                plan = self._nplan = native_plan(self.mesh, K_IDS, [self.w // 32, self.sp, self.vmax])
-            ttnn.chunk_program(io, plan, vals)
-        else:
-            if self._pp is None:
-                self._pp = ttnn.bringup.prepare_program(self._build(src, out), io, [(0, 2), (0, 3), (0, 4)])
-                want = self.sp * 5  # (src, dst and the 3 values, a core a mesh row)
-                assert (
-                    self._pp.patch_count == want
-                ), f"IdsReorder: {self._pp.patch_count} patched slots, {want} expected"
-            ttnn.bringup.run_prepared(self._pp, io, vals)
+        plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
+        if plan is None:
+            plan = self._nplan = native_plan(self.mesh, K_IDS, [self.w // 32, self.sp, self.vmax])
+        ttnn.chunk_program(io, plan, vals)
         if src is not self._gat and src is not inp:
             ttnn.deallocate(src)
         return out

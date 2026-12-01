@@ -33,7 +33,7 @@ import itertools
 import ttnn
 
 from .common import DRAM
-from .cores import max_grid
+from .cores import dm_grid
 
 _SERIAL = itertools.count(1)
 _EPOCH = [0]
@@ -105,7 +105,7 @@ def _decode(cache, buf: KeyBuffer, lo: int, hi: int) -> None:
 
     # (MB.2, POS_DYNAMIC=on: the whole grid for every range: one program, not one a band count)
     ttnn.bringup.unpack_fp8_rows(
-        s.tensor, buf.tensor, row_lo=lo, row_hi=hi, batch=s.batch, max_grid=max_grid(), whole_grid=pos_dynamic()
+        s.tensor, buf.tensor, row_lo=lo, row_hi=hi, batch=s.batch, max_grid=dm_grid(), whole_grid=pos_dynamic()
     )
 
 

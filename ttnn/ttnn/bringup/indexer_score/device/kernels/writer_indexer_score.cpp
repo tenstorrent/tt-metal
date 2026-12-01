@@ -18,6 +18,7 @@
 
 #include "indexer_score_common.hpp"  // shared CB indices, compile-time dims, work-unit walk
 #include "indexer_score_metadata.hpp"
+#include "indexer_score_ranges.hpp"  // bring-up fork (PB.7C): per-device query-row ranges
 
 constexpr bool fused_ring_enabled = get_compile_time_arg_val(num_common_ct_args) != 0;
 constexpr uint32_t page_bytes = get_compile_time_arg_val(num_common_ct_args + 1);  // row-major page = T*2 bytes
@@ -35,6 +36,24 @@ constexpr bool chunk_start_from_metadata = get_compile_time_arg_val(metadata_arg
 constexpr uint32_t cb_meta_writer = get_compile_time_arg_val(metadata_args_base + 1);
 
 constexpr uint32_t frag_bytes = tt::constants::TILE_WIDTH * sizeof(uint16_t);  // one bf16 tile row
+
+// Non-posted writes can hang the chip under other DRAM traffic, so writes to DRAM are posted, and write barriers are
+// replaced by waiting for the posted writes to be flushed. Posted writes return no acks, so to make sure the output
+// has landed in DRAM at the end of the op, the kernel ends with a fence: one non-posted write per DRAM bank (the last
+// strip's rows rewritten with their own first word), whose acks cover every earlier posted write to that bank.
+constexpr bool posted_out = decltype(writer_out_args_probe)::is_dram;
+constexpr NocOptions out_opts = posted_out ? NocOptions::POSTED : NocOptions::DEFAULT;
+static_assert(!posted_out || NUM_DRAM_BANKS <= tt::constants::TILE_HEIGHT, "fence must reach every DRAM bank");
+uint32_t fence_page0, fence_offset, fence_bytes, fence_words[tt::constants::TILE_HEIGHT];  // no initializers allowed
+
+// Copy the fence words of the strip being written: row rr's first bytes at src + rr * pitch, to page page0 + rr.
+inline void fence_note(uint32_t src, uint32_t pitch, uint32_t page0, uint32_t offset, uint32_t bytes) {
+    invalidate_l1_cache();
+    for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
+        fence_words[rr] = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + rr * pitch);
+    }
+    fence_page0 = page0, fence_offset = offset, fence_bytes = bytes < 4 ? bytes : 4;
+}
 
 #ifdef INDEXER_SCORE_BLOCK_EPILOGUE
 // ---- bring-up fork: block epilogue (opt-in; the define is absent in the default program) ---------------------
@@ -98,8 +117,9 @@ struct EpFragments {
 };
 
 /** Block epilogue of one strip (32 query rows from Sq row q_seq_row0; logical tiles per fragment). Issues the bias
- *  reads before waiting for compute's strip (overlap), applies the bias, then writes the block maxes (async: the
- *  caller's write barrier drains them with the score rows). Leaves the strip waited (front). */
+ *  reads before waiting for compute's strip (overlap), applies the bias, then writes the block maxes (async,
+ *  non-posted: the next strip's epilogue flushes them before reusing the scratch, the kernel's last barrier acks
+ *  them). Leaves the strip waited (front). */
 struct EpCtx {
     decltype(TensorAccessor(ep_bias_args, 0, ep_bias_tile_bytes)) bias_acc;
     decltype(TensorAccessor(ep_max_args, 0, ep_max_page_bytes)) max_acc;
@@ -183,6 +203,9 @@ inline void block_epilogue(Noc noc, CircularBuffer& cb, const EpCtx& ep, const E
         bm.wait_front(k_tiles_per_unit);
         const uint32_t src = bm.get_read_ptr();
         const uint32_t max_base = CircularBuffer(cb_ep_max).get_write_ptr();
+        // The previous strip's (non-posted) max writes have left the scratch before it is rewritten: the strip's own
+        // flush waits on the posted score writes only (#66265).
+        noc.async_writes_flushed();
         for (uint32_t f = 0; f < fr.n; ++f) {
             for (uint32_t t = 0; t < fr.width[f]; ++t) {
                 const uint32_t tile = fr.col[f] + t;
@@ -220,6 +243,7 @@ inline void block_epilogue(Noc noc, CircularBuffer& cb, const EpCtx& ep, const E
     if constexpr (ep_max) {
         const uint32_t max_base = CircularBuffer(cb_ep_max).get_write_ptr();
         constexpr uint32_t max_row = k_tiles_per_unit * ep_max_tile_bytes;
+        noc.async_writes_flushed();  // the previous strip's max writes left the scratch (see the compute-max path)
         for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
             uint32_t pin_block = 0xFFFFFFFFu;
             if constexpr (ep_pin) {
@@ -308,8 +332,9 @@ inline void write_strip(
         uint32_t src = cb.get_read_ptr();
         const uint32_t row_pitch = k_tiles_per_unit * frag_bytes;  // strip row stride (full KC)
         const uint32_t write_bytes = valid_w * frag_bytes;         // only in-bounds columns
+        fence_note(src, row_pitch, page_row_start, k_tile_start * frag_bytes, write_bytes);
         for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
-            noc.async_write(
+            noc.async_write<out_opts>(
                 CoreLocalMem<uint32_t>(src),
                 out_acc,
                 write_bytes,
@@ -317,7 +342,7 @@ inline void write_strip(
                 {.page_id = page_row_start + rr, .offset_bytes = k_tile_start * frag_bytes});
             src += row_pitch;
         }
-        noc.async_write_barrier();
+        noc.async_writes_flushed<out_opts>();
     }
     cb.pop_front(k_tiles_per_unit);
 }
@@ -383,9 +408,17 @@ inline void write_shard_major_strip(
 
         uint32_t src = cb.get_read_ptr();
         const uint32_t row_pitch = k_tiles_per_unit * frag_bytes;
+        if (num_fragments != 0) {
+            fence_note(
+                src + fragment_col[0] * frag_bytes,
+                row_pitch,
+                page_row_start,
+                fragment_logical[0] * frag_bytes,
+                fragment_width[0] * frag_bytes);
+        }
         for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
             for (uint32_t fragment = 0; fragment < num_fragments; ++fragment) {
-                noc.async_write(
+                noc.async_write<out_opts>(
                     CoreLocalMem<uint32_t>(src + fragment_col[fragment] * frag_bytes),
                     out_acc,
                     fragment_width[fragment] * frag_bytes,
@@ -394,7 +427,7 @@ inline void write_shard_major_strip(
             }
             src += row_pitch;
         }
-        noc.async_write_barrier();
+        noc.async_writes_flushed<out_opts>();
     }
 #ifdef INDEXER_SCORE_BLOCK_EPILOGUE
     else {
@@ -482,25 +515,26 @@ inline void write_pooled_strip(
 
     const uint32_t row_bytes = valid_blocks * sizeof(uint16_t);
     const uint32_t col_off_bytes = col_off_blocks * sizeof(uint16_t);
+    fence_note(scratch_addr, POOL_SCRATCH_ROW_BYTES, page_row_start, col_off_bytes, row_bytes);
     for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
-        noc.async_write(
+        noc.async_write<out_opts>(
             CoreLocalMem<uint32_t>(scratch_addr + rr * POOL_SCRATCH_ROW_BYTES),
             out_acc,
             row_bytes,
             {},
             {.page_id = page_row_start + rr, .offset_bytes = col_off_bytes});
     }
-    noc.async_write_barrier();  // drain before scratch / the CB page is reused
+    noc.async_writes_flushed<out_opts>();  // sent before scratch / the CB page is reused
     cb.pop_front(blocks_per_unit);
 }
 
 void kernel_main() {
+    fence_bytes = 0;
     constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
     constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
     constexpr uint32_t schedule_groups = get_named_compile_time_arg_val("schedule_groups");
     constexpr uint32_t schedule_group_rows = get_named_compile_time_arg_val("schedule_group_rows");
     constexpr uint32_t schedule_ring_size = get_named_compile_time_arg_val("schedule_ring_size");
-    constexpr uint32_t schedule_rotate = get_named_compile_time_arg_val("schedule_rotate");
     constexpr uint32_t schedule_units = get_named_compile_time_arg_val("schedule_units");
     const uint32_t out_addr = get_common_arg_val<uint32_t>(indexer_common::writer::Output);
     // Banded schedule (matches reader/compute): group-phase x band rectangle.
@@ -508,9 +542,7 @@ void kernel_main() {
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
     const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id,
-        group_stride,
-        {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate});
+        core_id, group_stride, {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols});
     const uint32_t row_group0 = schedule.row_group;
     const uint32_t band0 = schedule.band_start;
     const uint32_t num_bands = schedule.band_count;
@@ -552,7 +584,7 @@ void kernel_main() {
     const auto out_acc = TensorAccessor(out_args, out_addr, page_bytes);
 #ifdef INDEXER_SCORE_BLOCK_EPILOGUE
     // bring-up fork: the epilogue tensors' addresses follow the shard order in the common args
-    const EpCtx ep{
+    EpCtx ep{
         TensorAccessor(
             ep_bias_args,
             get_common_arg_val<uint32_t>(indexer_common::writer::Count + shard_physical_sp),
@@ -582,9 +614,19 @@ void kernel_main() {
 
     for (uint32_t phase = 0; phase < num_groups; ++phase) {
         auto ring_schedule = indexer_ring_schedule::
-            for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols, schedule_rotate>(
-                band0);
+            for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
         const uint32_t group = row_group0 + phase * group_stride;
+#ifdef INDEXER_SCORE_RANGES
+        {  // PB.7C: this group's range: the columns it wrote (kv_len) and its causal geometry for the epilogue
+            constexpr uint32_t ranges_base = get_named_compile_time_arg_val("ranges_base");
+            const auto range = indexer_ranges::find(
+                [](uint32_t i) { return get_common_arg_val<uint32_t>(i); }, ranges_base, group * q_tiles_per_unit);
+            shard_span.set_valid_k_len_tiles(range.kv_len_tiles);
+#ifdef INDEXER_SCORE_BLOCK_EPILOGUE
+            ep.chunk_start_keys = range.chunk_start_tiles * tt::constants::TILE_WIDTH;
+#endif
+        }
+#endif
         for (uint32_t band_i = 0; band_i < num_bands; ++band_i) {
             uint32_t band = band_i;
             uint32_t k_tile0 = 0;
@@ -638,4 +680,19 @@ void kernel_main() {
             }
         }
     }
+    // The fence (see posted_out). Its words are staged in cb_out_strip, which is free once the last strip is drained.
+    if (posted_out && fence_bytes != 0) {
+        const uint32_t stage = CircularBuffer(cb_out_strip).get_read_ptr();
+        for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
+            const uint32_t word = stage + rr * NOC_L1_WRITE_ALIGNMENT_BYTES;
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(word) = fence_words[rr];
+            noc.async_write(
+                CoreLocalMem<uint32_t>(word),
+                out_acc,
+                fence_bytes,
+                {},
+                {.page_id = fence_page0 + rr, .offset_bytes = fence_offset});
+        }
+    }
+    noc.async_write_barrier();
 }

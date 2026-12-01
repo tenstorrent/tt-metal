@@ -93,7 +93,8 @@ void validate_runtime_values(const operation_attributes_t& attrs, const tensor_a
             // Metadata path: the slot is a device word, so only the recomposition stride is checkable.
             // Skip the slot-range check ONLY -- falling through keeps the kv_len block below covered.
             TT_FATAL(
-                attrs.index_cache_num_layers <= kB && kB % attrs.index_cache_num_layers == 0,
+                attrs.index_cache_num_layers > 0 && attrs.index_cache_num_layers <= kB &&
+                    kB % attrs.index_cache_num_layers == 0,
                 "indexer_score index_cache_num_layers {} must divide the index cache's {} slots (user-major)",
                 attrs.index_cache_num_layers,
                 kB);
@@ -400,6 +401,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
     bool fused_has_sub_device = false;
     uint32_t fused_sub_device = 0;
     bool fused_full_mesh = false;
+    bool fused_column_major = false;
     ttnn::ccl::snake_ring::Orientation fused_snake_orientation = ttnn::ccl::snake_ring::Orientation::Row;
     uint32_t fused_mesh_rows = 0;
     uint32_t fused_mesh_cols = 0;
@@ -411,6 +413,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         fused_has_sub_device = fused.ag_sub_device_id.has_value();
         fused_sub_device = fused_has_sub_device ? static_cast<uint32_t>(**fused.ag_sub_device_id) : 0u;
         fused_full_mesh = fused.full_mesh;
+        fused_column_major = fused.column_major;
         fused_snake_orientation = fused.snake_orientation;
         fused_mesh_rows = fused.mesh_rows;
         fused_mesh_cols = fused.mesh_cols;
@@ -457,6 +460,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         fused_has_sub_device,
         fused_sub_device,
         fused_full_mesh,
+        fused_column_major,
         fused_snake_orientation,
         fused_mesh_rows,
         fused_mesh_cols,
@@ -464,6 +468,12 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         attrs.key_stripe_split,      // bakes the reader's invP divisors: unsplit vs tp-split must not share a program
         attrs.natural_query_blocks,  // bring-up fork: natural query blocks (linear causal geometry)
         attrs.natural_query_rows,    // bring-up fork (P.31): the queries' rows per SP rank (0 = the cache's)
+        attrs.lane_rows > 0,  // bring-up fork (PB.3A): one ring call over every lane (starts / kv_lens not hashed)
+        // the lane -> buffer map: each device's program binds its lane's buffers by position (one program a map)
+        attrs.lane_buffer,
+        attrs.lane_own_extent,    // bring-up fork (PB.3M): each lane buffer gathered to its own lanes' extent
+        attrs.has_lane_ranges(),  // bring-up fork (PB.7C): per-device query-row ranges (their values not hashed)
+        attrs.keys_gathered,      // bring-up fork (PB.KR): no all-gather (the keys already in k)
         // bring-up fork block epilogue: its presence adds a define, CBs and writer arguments
         attrs.block_keys,
         attrs.block_max_pin,
@@ -830,7 +840,8 @@ IndexerScoreDeviceOperation::create_op_performance_model(
             compute_grid_x > reserved_cols,
             "indexer_score fused: grid too small to reserve {} AG columns",
             reserved_cols);
-        compute_grid_x -= reserved_cols;
+        compute_grid_x = ring_compute_cols(
+            q.device()->compute_with_storage_grid_size(), attrs.program_config, reserved_cols);  // (P1.6d)
     }
     const uint64_t num_cores = banded_core_count(group_count, band_count, compute_grid_x, grid.y);
 
@@ -953,6 +964,22 @@ ttnn::Tensor launch_indexer_score(
     bool block_max_pin = false,
     // Bring-up fork (P.31): natural_query_blocks with the queries' own rows per SP rank (operation_attributes_t).
     uint32_t natural_query_rows = 0,
+    // Bring-up fork (PB.3A): one lane of a packed chunk (operation_attributes_t::natural_query_lane_lo / hi).
+    uint32_t natural_query_lane_lo = 0,
+    uint32_t natural_query_lane_hi = 0,
+    // Bring-up fork (PB.3A): one ring call over every lane (operation_attributes_t::lane_rows).
+    uint32_t lane_rows = 0,
+    std::vector<uint32_t> lane_starts = {},
+    std::vector<uint32_t> lane_kv_lens = {},
+    std::vector<uint32_t> lane_buffer = {},
+    std::vector<ttnn::Tensor> k_extra = {},
+    std::vector<ttnn::Tensor> k_local_extra = {},
+    // Bring-up fork (PB.3M): each lane buffer gathered to its own lanes' extent (operation_attributes_t).
+    bool lane_own_extent = false,
+    // Bring-up fork (PB.7C): per-device query-row ranges (operation_attributes_t::lane_ranges).
+    std::vector<uint32_t> lane_ranges = {},
+    // Bring-up fork (PB.KR): every shard of the keys already in k (operation_attributes_t::keys_gathered).
+    bool keys_gathered = false,
     // Bring-up fork (PB.FBM): block maxes on the compute kernel (operation_attributes_t::block_max_compute).
     bool block_max_compute = false) {
     // Decompose the seq-shard axes into the SP/TP roles the validation + causal geometry below reason about.
@@ -1214,6 +1241,14 @@ ttnn::Tensor launch_indexer_score(
     }
     operation_attributes.natural_query_blocks = natural_query_blocks;
     operation_attributes.natural_query_rows = natural_query_rows;
+    TT_FATAL(
+        natural_query_lane_hi == 0 || (natural_query_blocks && natural_query_lane_lo < natural_query_lane_hi &&
+                                       natural_query_lane_lo % tt::constants::TILE_HEIGHT == 0),
+        "indexer_score: natural_query_lane [{}, {}) needs natural_query_blocks and a tile-aligned lo < hi",
+        natural_query_lane_lo,
+        natural_query_lane_hi);
+    operation_attributes.natural_query_lane_lo = natural_query_lane_lo;
+    operation_attributes.natural_query_lane_hi = natural_query_lane_hi;
     // Bring-up fork block epilogue: the writer biases / pools the untilized scores of the fused ring program.
     const bool epilogue = block_bias.has_value() || block_max_out.has_value();
     TT_FATAL(
@@ -1303,6 +1338,122 @@ ttnn::Tensor launch_indexer_score(
     operation_attributes.block_max_compute = block_max_compute;
     tensor_args.block_bias = std::move(block_bias);
     tensor_args.block_max_out = std::move(block_max_out);
+    TT_FATAL(!lane_own_extent || lane_rows > 0, "indexer_score lane_own_extent: needs lane_rows (the lanes ring)");
+    if (lane_rows > 0) {  // PB.3A: one ring call over every lane (operation_attributes_t::lane_rows)
+        const size_t lanes = lane_starts.size();
+        TT_FATAL(
+            operation_attributes.fused_ring.has_value() && natural_query_blocks && natural_query_lane_hi == 0 &&
+                !cache_batch_idx.has_value() && !tensor_args.cache_batch_idx_tensor.has_value(),
+            "indexer_score lanes: the fused ring with natural_query_blocks, no natural_query_lane, no cache slot");
+        TT_FATAL(
+            lanes >= 1 && lane_kv_lens.size() == lanes && lane_buffer.size() == lanes &&
+                k_extra.size() == k_local_extra.size() && k_extra.size() + 1 <= 8 &&
+                lane_rows % tt::constants::TILE_HEIGHT == 0,
+            "indexer_score lanes: {} lanes, {} kv_lens, {} buffers, {} / {} extra tensors (at most 7), lane_rows {}",
+            lanes,
+            lane_kv_lens.size(),
+            lane_buffer.size(),
+            k_extra.size(),
+            k_local_extra.size(),
+            lane_rows);
+        uint32_t widest = 0;
+        for (size_t l = 0; l < lanes; ++l) {
+            TT_FATAL(lane_buffer[l] <= k_extra.size(), "indexer_score lanes: lane {} buffer {}", l, lane_buffer[l]);
+            TT_FATAL(
+                lane_starts[l] % tt::constants::TILE_WIDTH == 0, "indexer_score lanes: lane start not tile-aligned");
+            widest = std::max(widest, lane_kv_lens[l]);
+        }
+        TT_FATAL(
+            kv_len.has_value() && *kv_len == widest,
+            "indexer_score lanes: kv_len must be the largest lane's ({} vs {})",
+            kv_len.value_or(0),
+            widest);
+        for (size_t i = 0; i < k_extra.size(); ++i) {
+            // (one shape: lanes of different key capacities scored wrong keys on the smaller lanes,
+            // deepseek_v41_flash_d_p PB.3A tests/packed/test_onecall_sizes.py; cause not isolated)
+            TT_FATAL(
+                k_extra[i].logical_shape() == k.logical_shape() && k_extra[i].dtype() == k.dtype() &&
+                    k_extra[i].memory_config() == k.memory_config() &&
+                    k_local_extra[i].logical_shape() == tensor_args.k_local->logical_shape() &&
+                    k_local_extra[i].dtype() == tensor_args.k_local->dtype() &&
+                    k_local_extra[i].memory_config() == tensor_args.k_local->memory_config(),
+                "indexer_score lanes: k_extra / k_local_extra must match k / k_local (one key capacity)");
+        }
+        operation_attributes.lane_rows = lane_rows;
+        operation_attributes.lane_starts = std::move(lane_starts);
+        operation_attributes.lane_kv_lens = std::move(lane_kv_lens);
+        operation_attributes.lane_buffer = std::move(lane_buffer);
+        operation_attributes.lane_own_extent = lane_own_extent;
+        tensor_args.k_extra = std::move(k_extra);
+        tensor_args.k_local_extra = std::move(k_local_extra);
+    }
+    TT_FATAL(
+        !keys_gathered || !lane_ranges.empty(),
+        "indexer_score keys_gathered: needs lane_ranges (the keys each device reads already in k)");
+    if (!lane_ranges.empty()) {  // PB.7C: per-device query-row ranges (operation_attributes_t::lane_ranges)
+        using A = ttnn::operations::bringup::indexer_score::operation_attributes_t;
+        const uint32_t range_sq = q.logical_shape()[2];
+        const uint32_t range_qc = program_config.q_chunk_size;
+        TT_FATAL(
+            operation_attributes.fused_ring.has_value() && natural_query_blocks && natural_query_lane_hi == 0 &&
+                lane_rows == 0 && !cache_batch_idx.has_value() && !tensor_args.cache_batch_idx_tensor.has_value() &&
+                !tensor_args.has_chunk_start_metadata() && !tensor_args.has_valid_end_metadata(),
+            "indexer_score lane_ranges: the fused ring with natural_query_blocks; no lane_rows, natural_query_lane, "
+            "cache slot or metadata tensors");
+        TT_FATAL(
+            lane_ranges.size() % A::kRangeStride == 0 && k_extra.size() == k_local_extra.size() &&
+                k_extra.size() + 1 <= 8,
+            "indexer_score lane_ranges: {} words (a multiple of {} a device), {} / {} extra tensors (at most 7)",
+            lane_ranges.size(),
+            A::kRangeStride,
+            k_extra.size(),
+            k_local_extra.size());
+        uint32_t widest = 0;
+        for (size_t d = 0; d < lane_ranges.size(); d += A::kRangeStride) {
+            const uint32_t n = lane_ranges[d];
+            TT_FATAL(
+                n <= A::kRangesMax, "indexer_score lane_ranges: {} ranges on a device (at most {})", n, A::kRangesMax);
+            for (uint32_t e = 0; e < n; ++e) {
+                const uint32_t* r = &lane_ranges[d + 1 + e * A::kRangeWords];
+                TT_FATAL(
+                    r[0] < r[1] && r[1] <= range_sq && r[0] % range_qc == 0 && r[1] % range_qc == 0 &&
+                        r[2] <= k_extra.size() && r[3] % tt::constants::TILE_WIDTH == 0 &&
+                        r[4] % tt::constants::TILE_WIDTH == 0 && r[4] <= k.logical_shape()[2],
+                    "indexer_score lane_ranges: device word {} range {}: rows [{}, {}) (Sq {}, multiples of q_chunk "
+                    "{}), buffer {} (of {}), start {} and kv_len {} (multiples of 32, kv_len <= {})",
+                    d,
+                    e,
+                    r[0],
+                    r[1],
+                    range_sq,
+                    range_qc,
+                    r[2],
+                    k_extra.size() + 1,
+                    r[3],
+                    r[4],
+                    k.logical_shape()[2]);
+                widest = std::max(widest, r[4]);
+            }
+        }
+        TT_FATAL(
+            kv_len.has_value() && *kv_len >= widest,
+            "indexer_score lane_ranges: kv_len must cover every range's ({} vs {})",
+            kv_len.value_or(0),
+            widest);
+        for (size_t i = 0; i < k_extra.size(); ++i) {  // (one key capacity, as the lanes ring: DS41-328)
+            TT_FATAL(
+                k_extra[i].logical_shape() == k.logical_shape() && k_extra[i].dtype() == k.dtype() &&
+                    k_extra[i].memory_config() == k.memory_config() &&
+                    k_local_extra[i].logical_shape() == tensor_args.k_local->logical_shape() &&
+                    k_local_extra[i].dtype() == tensor_args.k_local->dtype() &&
+                    k_local_extra[i].memory_config() == tensor_args.k_local->memory_config(),
+                "indexer_score lane_ranges: k_extra / k_local_extra must match k / k_local (one key capacity)");
+        }
+        operation_attributes.lane_ranges = std::move(lane_ranges);
+        operation_attributes.keys_gathered = keys_gathered;
+        tensor_args.k_extra = std::move(k_extra);
+        tensor_args.k_local_extra = std::move(k_local_extra);
+    }
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
 
@@ -1420,7 +1571,19 @@ ttnn::Tensor ring_indexer_score_dsa(
     const std::optional<ttnn::Tensor>& block_max_out,
     bool block_max_pin,
     uint32_t natural_query_rows,
-    bool block_max_compute) {
+    uint32_t natural_query_lane_lo,
+    uint32_t natural_query_lane_hi,
+    uint32_t lane_rows,
+    const std::vector<uint32_t>& lane_starts,
+    const std::vector<uint32_t>& lane_kv_lens,
+    const std::vector<uint32_t>& lane_buffer,
+    const std::vector<ttnn::Tensor>& k_extra,
+    const std::vector<ttnn::Tensor>& k_local_extra,
+    bool lane_own_extent,
+    const std::vector<uint32_t>& lane_ranges,
+    bool keys_gathered,
+    bool block_max_compute,
+    uint32_t full_mesh_outer_axis) {
     // Fused DSA: same knobs as indexer_score_dsa (relu, one plane, no pool, real weights) + the all-gather it
     // subsumes. The factory auto-reserves the AG worker column(s) off the compute rectangle.
     ttnn::operations::bringup::indexer_score::FusedRingConfig fused_ring;
@@ -1430,6 +1593,12 @@ ttnn::Tensor ring_indexer_score_dsa(
     fused_ring.ag_sub_device_id = ag_sub_device_id;
     const auto mesh_shape = q.device()->get_view().shape();
     const bool full_mesh = !cluster_axis.has_value();
+    TT_FATAL(
+        full_mesh_outer_axis < 2 && (full_mesh || full_mesh_outer_axis == 0),
+        "ring_indexer_score_dsa full_mesh_outer_axis must be 0 or 1, and only applies when cluster_axis is None; "
+        "got {}",
+        full_mesh_outer_axis);
+    fused_ring.column_major = full_mesh_outer_axis == 1;
     std::vector<uint32_t> seq_shard_axes;
     if (full_mesh) {
         const uint32_t mesh_size = mesh_shape.mesh_size();
@@ -1470,30 +1639,25 @@ ttnn::Tensor ring_indexer_score_dsa(
             "extent; got {} and {}",
             q.logical_shape()[2],
             weights.logical_shape()[2]);
-        const auto fabric_config = tt::tt_fabric::GetFabricConfig();
+        const auto fabric_config = tt::tt_fabric::GetFabricConfig(*q.device());
         // A full mesh is gathered as one snake across both axes, which only a 2D fabric can route.
         TT_FATAL(
             tt::tt_fabric::is_2d_fabric_config(fabric_config),
             "ring_indexer_score_dsa cluster_axis=None requires a 2D fabric config (FABRIC_2D or "
             "FABRIC_2D_TORUS_X/Y/XY), got {}",
             fabric_config);
-        const std::array<tt::tt_fabric::Topology, 2> axis_topology{
-            ttnn::ccl::get_axis_topology(q, fabric_config, 0), ttnn::ccl::get_axis_topology(q, fabric_config, 1)};
-        const auto route = ttnn::operations::ccl::common::resolve_mesh_ring_plan(
-            q, std::nullopt, num_links, axis_topology, true, "ring_indexer_score_dsa", /*allow_open_path=*/true);
-        TT_FATAL(route.has_value(), "ring_indexer_score_dsa could not resolve a direct-neighbor full-mesh route");
         TT_FATAL(
-            route->plan.ring_size <= ttnn::operations::bringup::indexer_score::kMaxRingSize,
-            "ring_indexer_score_dsa supports at most {} full-mesh ranks, got {}",
+            mesh_shape.dims() == 2 && mesh_size <= ttnn::operations::bringup::indexer_score::kMaxRingSize,
+            "ring_indexer_score_dsa supports a 2D mesh of at most {} full-mesh ranks, got {}",
             ttnn::operations::bringup::indexer_score::kMaxRingSize,
-            route->plan.ring_size);
+            mesh_shape);
         fused_ring.full_mesh = true;
-        // The proved route decides closure; the caller's topology only asked for a full-mesh gather.
-        fused_ring.topology = route->topology;
-        fused_ring.snake_orientation = route->plan.orientation;
-        fused_ring.mesh_rows = route->plan.mesh_rows;
-        fused_ring.mesh_cols = route->plan.mesh_cols;
-        fused_ring.route_plan_hash = route->plan.route_plan_hash;
+        // The route is proved on a program-cache miss (resolve_full_mesh_route in the program factory), not here,
+        // where it would walk the fabric control plane on every call. It decides closure (Ring or Linear); the
+        // caller's topology only asked for a full-mesh gather, so it is not kept and Ring and Linear share a program.
+        fused_ring.topology = ttnn::ccl::Topology::Ring;
+        fused_ring.mesh_rows = mesh_shape[0];
+        fused_ring.mesh_cols = mesh_shape[1];
     } else {
         TT_FATAL(
             *cluster_axis < mesh_shape.dims(),
@@ -1538,6 +1702,17 @@ ttnn::Tensor ring_indexer_score_dsa(
         block_max_out,
         block_max_pin,
         natural_query_rows,
+        natural_query_lane_lo,
+        natural_query_lane_hi,
+        lane_rows,
+        lane_starts,
+        lane_kv_lens,
+        lane_buffer,
+        k_extra,
+        k_local_extra,
+        lane_own_extent,
+        lane_ranges,
+        keys_gathered,
         block_max_compute);
 }
 

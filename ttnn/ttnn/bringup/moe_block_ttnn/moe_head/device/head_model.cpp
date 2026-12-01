@@ -5,7 +5,6 @@
 // The MoE head's model (head_model.hpp): HeadModel's members, make_head_model, the gather schedule, the persistent
 // words (head_words).
 #include "head_model.hpp"
-#include "../../common/core_grid.hpp"  // (bring-up FIX.15: set_max_grid)
 
 namespace ttnn::operations::bringup::moe_block::moe_head {
 
@@ -107,6 +106,7 @@ HeadModel::shard_order(const Coord& coord) const {
         }
     }
     std::vector<uint32_t> rest;
+    rest.reserve(carry.size());
     for (const auto& [shard, _] : carry) {
         rest.push_back(shard);
     }
@@ -123,13 +123,45 @@ HeadModel::shard_order(const Coord& coord) const {
     return {out, carry};
 }
 
-std::vector<uint32_t> HeadModel::ranks(const Coord& coord) const {
-    const auto shards = shard_order(coord).first;
-    std::vector<uint32_t> shard_ranks(tp_size, 0);
-    for (uint32_t k = 0; k < shards.size(); ++k) {
-        shard_ranks[shards[k]] = k;
+std::vector<uint32_t> HeadModel::segment_order(const Coord& coord) const {
+    const auto [shards, carry] = shard_order(coord);
+    const uint32_t segments = x_segments_per_shard;
+    std::vector<uint32_t> out;
+    out.reserve(shards.size() * segments);
+    for (uint32_t segment = 0; segment < segments; ++segment) {  // (my own shard's, in K order)
+        out.push_back(shards[0] * segments + segment);
     }
-    return shard_ranks;
+    // (the peer shards in arrival order: a wave is the shards whose last carrying upstream entry is the same - they
+    // land at the same time over different links)
+    auto wave = [&](uint32_t shard) {
+        uint32_t last_index = 0;
+        for (const auto& [direction, link, j, count] : carry.at(shard)) {
+            last_index = std::max(last_index, j);
+        }
+        return last_index;
+    };
+    for (size_t first = 1; first < shards.size();) {
+        size_t end = first;
+        while (end < shards.size() && wave(shards[end]) == wave(shards[first])) {
+            ++end;
+        }
+        for (uint32_t segment = 0; segment < segments; ++segment) {
+            for (size_t k = first; k < end; ++k) {
+                out.push_back(shards[k] * segments + segment);
+            }
+        }
+        first = end;
+    }
+    return out;
+}
+
+std::vector<uint32_t> HeadModel::ranks(const Coord& coord) const {
+    const auto order = segment_order(coord);
+    std::vector<uint32_t> segment_ranks(order.size(), 0);
+    for (uint32_t k = 0; k < order.size(); ++k) {
+        segment_ranks[order[k]] = k;
+    }
+    return segment_ranks;
 }
 
 std::vector<uint32_t> HeadModel::tables(const Coord& coord) const {
@@ -185,6 +217,7 @@ std::vector<uint32_t> HeadModel::arrival_order(uint32_t receiver) const {
     std::stable_sort(
         sources.begin(), sources.end(), [&](uint32_t left, uint32_t right) { return key(left) < key(right); });
     std::vector<uint32_t> out;
+    out.reserve(sources.size());
     for (uint32_t source : sources) {
         out.push_back(source < receiver ? source : source - 1);
     }
@@ -294,7 +327,7 @@ std::shared_ptr<const HeadModel> make_head_model(
         shape.tp_size,
         model.mesh_rows,
         model.mesh_columns);
-    model.grid = block_grid(mesh.compute_with_storage_grid_size());
+    model.grid = mesh.compute_with_storage_grid_size();
     // (the plan's grid is the device's: moe_head.cpp plans on it - head_sizing.hpp kMaxGridColumns)
     TT_FATAL(
         shape.grid[0] == model.grid.x && shape.grid[1] == model.grid.y,
@@ -375,6 +408,21 @@ std::shared_ptr<const HeadModel> make_head_model(
     // the gather: the TP rings, simple placement in the mover column
     model.k_shard_tiles = sizing.hidden_tiles / tp_size;
     model.k_steps_per_shard = model.k_shard_tiles / sizing.k_step_tiles;
+    // (the smallest segment of whole x0 / x1 step pairs that divides the shard. With several gate / up passes the x
+    // families' multicast rounds run (segment, pass, step pair) and each round's sender rotates over the family's
+    // owner columns, so a segment's step pairs must be a multiple of both families' columns - as a shard's are - or a
+    // round's sender is not its step's owner; with one pass any pair count keeps them together. No such segment:
+    // the shard is one segment)
+    model.x_segment_steps = model.k_steps_per_shard;
+    for (uint32_t steps = 2; steps < model.k_steps_per_shard; steps += 2) {
+        const uint32_t pairs = steps / 2;
+        if (model.k_steps_per_shard % steps == 0 &&
+            (sizing.gate_up_passes == 1 || (pairs % sizing.family0_size == 0 && pairs % sizing.family1_size == 0))) {
+            model.x_segment_steps = steps;
+            break;
+        }
+    }
+    model.x_segments_per_shard = model.k_steps_per_shard / model.x_segment_steps;
     model.tiles_per_packet =
         std::max<uint32_t>(1, std::min<uint32_t>(sizing.k_step_tiles, model.payload / kBf16TileBytes));
     for (uint32_t row = 0; row < model.mesh_rows; ++row) {
@@ -428,7 +476,7 @@ std::shared_ptr<const HeadModel> make_head_model(
             auto below = [&]() {  // (at NoC column 0: the free cell of the lowest virtual y)
                 std::optional<CoreCoord> best;
                 for (const auto& [x, y] : allowed) {
-                    if (taken.count({x, y})) {
+                    if (taken.contains({x, y})) {
                         continue;
                     }
                     const CoreCoord cell(x, y);
@@ -446,6 +494,7 @@ std::shared_ptr<const HeadModel> make_head_model(
                 }
             }
             std::vector<uint32_t> column_rows;
+            column_rows.reserve(model.grid.y);
             for (uint32_t y = 0; y < model.grid.y; ++y) {
                 column_rows.push_back(y);
             }
@@ -463,7 +512,7 @@ std::shared_ptr<const HeadModel> make_head_model(
             }
             for (uint32_t link = 0; link < model.gather_links; ++link) {
                 for (uint32_t y : walk) {
-                    if (!taken.count({model.mover_column, y})) {
+                    if (!taken.contains({model.mover_column, y})) {
                         gather_chip.copy.emplace_back(model.mover_column, y);
                         taken.insert({model.mover_column, y});
                         break;
@@ -511,7 +560,9 @@ std::shared_ptr<const HeadModel> make_head_model(
     // (the logits words: past both hand-off arrays and the latent's gap, kFlagWords aligned - head_program_common.hpp)
     const uint32_t handoff_words = 2 * engine_columns * engine_rows * model.handoff_bytes / 4 + kLatentHandoffsGap / 4;
     model.logits_words_offset = (handoff_words + kFlagWords - 1) / kFlagWords * kFlagWords;
-    model.port_words = std::max<uint32_t>(16, (tp_size - 1) * u32(ceil_div(router_cores_needed, model.gather_links)));
+    // (a port's logits sub-block words: a destination a direction x the link's router cores - head_gather_program.cpp
+    // checks the bound; every flag is a persistent word on the port cores, so no more than that)
+    model.port_words = std::max<uint32_t>(1, (tp_size - 1) * u32(ceil_div(router_cores_needed, model.gather_links)));
     model.zone_words_offset = model.logits_words_offset + kFlagWords * model.port_words;
     model.mailbox_words = model.zone_words_offset + kZoneWordsBytes / 4;
 
@@ -713,9 +764,9 @@ std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
     // (the matmul cores' phase words: kRouterXReadyFlag .. kLiveChunksFlag, head_program_common.hpp)
     out.push_back({"ewords", model.engine_cores(), kEngineWordsBytes / 4});
     // a padded forward's metadata, read by the kernels that skip its row chunks past the last real one
-    // (the named arg skip_padding_chunks: padded_rows.hpp padded_live_chunks): a 128 B slot from its first 64 B aligned
-    // address (padded_metadata_slot), so 48 words (192 B) a core - the slot and up to 64 B of alignment
-    out.push_back({"valid", head_arena_cores(model), 48});
+    // (the named arg skip_padding_chunks: padded_rows.hpp padded_live_chunks): a 128 B slot at a 64 B aligned address
+    // (padded_metadata_slot rounds the words' address up to 64 B: placed aligned, it is the words' own address)
+    out.push_back({"valid", head_arena_cores(model), 128 / 4, moe_head_alignment::kAlignBytes});
     // router iterations: [0] router core 0's count of the chip's router cores / ports done with an iteration, [16] a
     // port's count of the chip's router cores done
     if (model.router_iterations > 1) {

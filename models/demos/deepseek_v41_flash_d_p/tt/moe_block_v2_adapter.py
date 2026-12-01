@@ -21,7 +21,13 @@ What is this model's, on the new ops (ttnn/ttnn/bringup/moe_block_ttnn/CHANGELOG
 - expert numbering, routed weights in EXPERTS_IMPL's format laid out [N, K] (FlatLayoutOptions.weights_nk) - as the
   main adapter; the main block's weight cache files are read when the new flat plan lays the weights out the same
   (_reuse_main_cache), else the new layout is cached as <prefix>.moe_blk.<plan>.{w_gu,w_d}.tensorbin;
-- FIX.15: the block's programs inside tt/cores.max_grid (set_max_grid);
+- no core cap of its own (P1.7, owner rule 18 of 2026-12-01: at most 110 cores of a chip run matmul at the same time):
+  main's plans keep the matmul cores within it on the 12 x 10 grid (routed experts 48 gate/up + 32 down, the head's
+  shared expert at most 11 engine columns x 10 rows), every other role (dispatch / combine ports, relays, movers) may
+  use the whole grid - so the fork's set_max_grid is gone (tests/test_p17_moe_plan.py checks the count);
+- MOE_DOWN_BANKS (P1.7): the down weights' DRAM layout (rotate: before main #67450, the cached files'; nearest: #67450's);
+  the weight cache is keyed on the plan facts the layout depends on (packing_key), the pre-P1.7 files by their old name
+  (_LEGACY_KEYS);
 - EXPERT_X_PIECES (P.59): FlatLayoutOptions.x_min_piece_bytes;
 - the combine: Marko's int32 snap (mstaletovic/moe-block-int32-snap a7c1a9d78c0) at COMBINE_SNAP - exact, so
   order-free, up to (2^31 - 1) q = 65536 (the routed sums reach ~2^14.4 here: FIX.23); it replaces COMBINE_SPLIT's
@@ -66,6 +72,12 @@ _INPUTS: dict = {}  # (id(mesh), chunk) -> (mesh, x bf16): NORM_INTO_MOE's input
 _FEED: dict = {}  # (id(mesh), chunk) -> (mesh, x bf16): FFN_FEED's head input (P.36)
 _REUSE: dict = {}  # (new plan facts, old plan facts) -> bool
 _FW = None
+# main #67450's down-weight layout facts (MOE_DOWN_BANKS=nearest; with rotate they follow from _ROUTED_PACKING)
+_DOWN_BANK_FACTS = ("down_bank_patterns", "down_weight_region_bases", "down_weight_regions_per_bank")
+# P1.7: the cache files written before the weights were keyed on packing_key (full_plan_key of the pre-P1.7 plan of the
+# same packing): packing key -> the old file key. 8x4 bfp4 (EXPERTS_IMPL=bfp4_mse), chunks 5120 / 8192: d6c46dc980bc
+# (tests/test_p17_moe_plan.py prints both keys).
+_LEGACY_KEYS = {"pe43c82f09b5": "d6c46dc980bc"}
 # the new flat plan's facts the routed weights' layout depends on (flat_routed_expert_weights.flat_weight_regions /
 # bank_sharded; Marko's TtK3MoEBlockFfn._ROUTED_PACKING), and the main block's (moe_block_main) name for each
 _ROUTED_PACKING = {
@@ -147,14 +159,41 @@ def block_dtypes():
     return d
 
 
-def _apply_core_cap(mesh) -> None:
-    """FIX.15 (MAX_WORKER_CORES): the block's programs inside tt/cores.max_grid (once a process, before any plan)."""
-    g = max_grid(mesh)
-    _mb().set_max_grid(*((int(g.x), int(g.y)) if g is not None else (0, 0)))
+def _rotation_layout(lay: dict) -> bool:
+    """The down weights laid out as before main #67450 (MOE_DOWN_BANKS=rotate): core d's block k in bank (d + k) % banks,
+    one region a bank at base d - implied by the _ROUTED_PACKING facts alone."""
+    pats = lay.get("down_bank_patterns")
+    if pats is None:  # (a plan from before #67450)
+        return True
+    banks, nd = int(lay["dram_banks"]), int(lay["down_core_count"])
+    return (
+        [list(p) for p in pats] == [[(d + j) % banks for j in range(banks)] for d in range(nd)]
+        and list(lay["down_weight_region_bases"]) == list(range(nd))
+        and int(lay["down_weight_regions_per_bank"]) == nd
+    )
 
 
 def _packing(lay: dict) -> tuple:
-    return tuple((k, repr(lay.get(k))) for k in _ROUTED_PACKING)
+    facts = tuple((k, repr(lay.get(k))) for k in _ROUTED_PACKING)
+    if not _rotation_layout(lay):
+        facts += tuple((k, repr(lay.get(k))) for k in _DOWN_BANK_FACTS)
+    return facts
+
+
+def full_plan_key(lay: dict, dtype) -> str:
+    """The cache key of the routed weights before P1.7: a hash of every fact of the flat plan (core positions too)."""
+    return hashlib.sha1(repr((sorted(lay.items()), "nk", str(dtype))).encode()).hexdigest()[:12]
+
+
+def packing_key(lay: dict, dtype) -> str:
+    """The cache key of the routed weights (P1.7): a hash of the plan facts their layout depends on (_ROUTED_PACKING),
+    so a plan that only moves cores (main's rebased plan on the whole grid) keeps the files."""
+    return "p" + hashlib.sha1(repr((_packing(lay), "nk", str(dtype))).encode()).hexdigest()[:11]
+
+
+def flat_layout_extra() -> dict:
+    """FlatLayoutOptions fields this model sets beyond weights_nk / x_min_piece_bytes: MOE_DOWN_BANKS (P1.7)."""
+    return {"down_banks_nearest": settings.get("MOE_DOWN_BANKS") == "nearest"}
 
 
 class _ForkMoEBlock:
@@ -188,20 +227,19 @@ class TtMoEBlockV2Layer:
         rows, cols = tuple(mesh.shape)
         self.epc = int(cfg.n_experts) // (rows * cols)
         self.perm = expert_permutation(rows, cols, self.epc)
-        _apply_core_cap(mesh)
         t0 = time.time()
         blk = self.block()
         self.gidx, self.w_gu, self.w_d = self._routed(blk)
         self.head_w = None  # (the head's weights: at the layer's first call)
         logger.info(
             f"MOE_BLOCK_V2 layer={layer} experts={cfg.n_experts} ({self.epc} a chip) chunk={chunk} "
-            f"experts_impl={settings.get('EXPERTS_IMPL')} own_rows={self.own_rows} cap={_mb().max_grid()} "
+            f"experts_impl={settings.get('EXPERTS_IMPL')} own_rows={self.own_rows} down banks {settings.get('MOE_DOWN_BANKS')} "
             f"routed weights {time.time() - t0:.1f} s"
         )
 
     # ------------------------------------------------------------------ the block (one a mesh and chunk)
     def block(self):
-        key = (id(self.mesh), self.chunk, x_min_piece_bytes())
+        key = (id(self.mesh), self.chunk, x_min_piece_bytes(), settings.get("MOE_DOWN_BANKS"))
         hit = _BLOCKS.get(key)
         if hit is None or hit[0] is not self.mesh:
             mb = _mb()
@@ -214,7 +252,9 @@ class TtMoEBlockV2Layer:
                 res,
                 dtypes=self.dtypes,
                 max_tokens_per_expert=max(self.chunk, 256),
-                layout=mb.FlatLayoutOptions(weights_nk=True, x_min_piece_bytes=x_min_piece_bytes()),
+                layout=mb.FlatLayoutOptions(
+                    weights_nk=True, x_min_piece_bytes=x_min_piece_bytes(), **flat_layout_extra()
+                ),
             )
             logger.info(
                 f"MOE_BLOCK_V2 chunk={self.chunk}: built in {time.time() - t0:.1f} s, accumulators "
@@ -256,11 +296,14 @@ class TtMoEBlockV2Layer:
         )
 
     def _cache_paths(self, lay):
+        """The layer's cached routed weights: <prefix>.moe_blk.<packing_key>.{w_gu,w_d}.tensorbin (written), and for a
+        packing written before P1.7 its old name (_LEGACY_KEYS) - a list of candidates, the written one first."""
         prefix = self._prefix()
         if prefix is None:
             return None
-        key = hashlib.sha1(repr((sorted(lay.items()), "nk", str(self.dtypes.routed_weights))).encode()).hexdigest()[:12]
-        return {n: Path(f"{prefix}.moe_blk.{key}.{n}.tensorbin") for n in ("w_gu", "w_d")}
+        key = packing_key(lay, self.dtypes.routed_weights)
+        keys = [key] + ([_LEGACY_KEYS[key]] if key in _LEGACY_KEYS else [])
+        return [{n: Path(f"{prefix}.moe_blk.{k}.{n}.tensorbin") for n in ("w_gu", "w_d")} for k in keys]
 
     def _main_cache_paths(self, blk, lay):
         """The main block's (MOE_BLOCK_SRC=main) cache files of this layer when its flat plan lays the routed weights
@@ -268,7 +311,7 @@ class TtMoEBlockV2Layer:
         for the names and the main plan's slot sub-groups), else None. The main plan is the one
         moe_block_main_adapter._plan makes: the same cap, capacity, weights_nk and x pieces."""
         prefix = self._prefix()
-        if prefix is None:
+        if prefix is None or not _rotation_layout(lay):  # (the main block has only the rotating down layout)
             return None
         main = ttnn.bringup.moe_block_main
         g = max_grid(self.mesh)
@@ -317,9 +360,11 @@ class TtMoEBlockV2Layer:
             memory_config=DRAM,
             mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
         )
-        paths = self._cache_paths(lay)
-        if paths is not None:
-            for label, cand in (("", paths), (" (the main block's files)", self._main_cache_paths(blk, lay))):
+        cands = self._cache_paths(lay)
+        paths = cands[0] if cands else None
+        if cands is not None:
+            labels = [""] + [" (the pre-P1.7 name)"] * (len(cands) - 1)
+            for label, cand in [*zip(labels, cands), (" (the main block's files)", self._main_cache_paths(blk, lay))]:
                 if cand is not None and all(p.exists() for p in cand.values()):
                     t0 = time.time()
                     from models.demos.common.bringup.testing import weights as device_weights

@@ -26,6 +26,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"  // block-max-pool: calculate_and_prepare_reduce_scaler
 
 #include "indexer_score_common.hpp"  // shared CB indices, compile-time dims, work-unit walk
+#include "indexer_score_ranges.hpp"  // bring-up fork (PB.7C): per-device query-row ranges
 
 // Ring-fused indexer: the fused all-gather producer signals per-slab arrival into two direction semaphores;
 // the reader gates each band on ONLY the SP-shards that band's tiles land in (fine-grained overlap, see the
@@ -73,7 +74,8 @@ constexpr uint32_t bc_chunk_local = get_compile_time_arg_val(bc_ct_base + 1);
 constexpr uint32_t bc_sp = get_compile_time_arg_val(bc_ct_base + 2);
 constexpr uint32_t bc_shard_stride_gap = get_compile_time_arg_val(bc_ct_base + 3);
 constexpr uint32_t bc_slab_stride_gap = get_compile_time_arg_val(bc_ct_base + 4);
-constexpr bool full_mesh_rank_mapping = get_compile_time_arg_val(bc_ct_base + 5) != 0;
+// 0 = axis ring, 1 = full mesh with row-major tensor ranks, 2 = full mesh with column-major tensor ranks.
+constexpr uint32_t full_mesh_rank_mapping = get_compile_time_arg_val(bc_ct_base + 5);
 constexpr auto snake_orientation =
     static_cast<ttnn::ccl::snake_ring::Orientation>(get_compile_time_arg_val(bc_ct_base + 6));
 constexpr uint32_t rank_mapping_mesh_rows = get_compile_time_arg_val(bc_ct_base + 7);
@@ -149,20 +151,20 @@ struct McastDir {
     uint32_t ndst;            // number of receivers
 };
 
-/** Sender: data already at `addr` from DRAM; wait all receivers ready, mcast the block,
+/** Sender: data already at `cb`'s write pointer from DRAM; wait all receivers ready, mcast the block,
  *  then relay the valid flag into their recv semaphore. Mirrors chain_link. */
 template <uint32_t send_sem, uint32_t recv_sem, uint32_t valid_sem>
-inline void mcast_send(Noc noc, const McastDir& d, uint32_t addr, uint32_t bytes) {
+inline void mcast_send(Noc noc, const McastDir& d, const CircularBuffer& cb, uint32_t bytes) {
     Semaphore<> s(send_sem);
     s.wait(d.ndst);  // all receivers reserved their slot and signaled ready
     s.set(0);
     noc.async_write_multicast(
-        CoreLocalMem<uint32_t>(addr),
-        MulticastEndpoint{},
+        CoreLocalMem<uint32_t>(cb.get_write_ptr()),
+        cb,
         bytes,
         d.ndst,
         {},
-        {.noc_x_start = d.xs, .noc_y_start = d.ys, .noc_x_end = d.xe, .noc_y_end = d.ye, .addr = addr},
+        {.noc_x_start = d.xs, .noc_y_start = d.ys, .noc_x_end = d.xe, .noc_y_end = d.ye},
         /*linked=*/true);
     // back-to-back after the linked data write (a flush/barrier between would deadlock)
     Semaphore<>(valid_sem).relay_multicast(
@@ -198,7 +200,7 @@ inline void read_block_or_mcast(Noc noc, uint32_t ntiles, uint32_t bytes, const 
     noc.async_read_barrier();
     if constexpr (mcast_on) {
         if (dir.role == iscore::mcast_role_sender) {  // broadcast the block to the rest of the rect
-            mcast_send<send_sem, recv_sem, valid_sem>(noc, dir, addr, bytes);
+            mcast_send<send_sem, recv_sem, valid_sem>(noc, dir, cb, bytes);
         }
     }
     cb.push_back(ntiles);
@@ -305,7 +307,7 @@ inline void read_q_rows(Noc noc, const QAcc& q_acc, uint32_t q_row_start, const 
         noc.async_read_barrier();
         if constexpr (q_mcast_on) {
             if (q_dir.role == iscore::mcast_role_sender) {  // broadcast this row down the grid row
-                mcast_send<q_send_sem, q_recv_sem, q_valid_sem>(noc, q_dir, row_addr, row_tiles * q_tile_bytes);
+                mcast_send<q_send_sem, q_recv_sem, q_valid_sem>(noc, q_dir, cb, row_tiles * q_tile_bytes);
             }
         }
         cb.push_back(row_tiles);
@@ -397,7 +399,7 @@ inline void read_w_group(Noc noc, const WAcc& w_acc, uint32_t q_row_start, const
         }
         noc.async_read_barrier();
         if (q_mcast_on && q_dir.role == iscore::mcast_role_sender) {
-            mcast_send<q_send_sem, q_recv_sem, q_valid_sem>(noc, q_dir, addr, input_tiles * bf16_tile_bytes);
+            mcast_send<q_send_sem, q_recv_sem, q_valid_sem>(noc, q_dir, cb, input_tiles * bf16_tile_bytes);
         }
     }
     if constexpr (stream_heads || fuse_single) {
@@ -459,7 +461,12 @@ inline void read_k_chunk_fused(
             for (uint32_t k_col = 0; k_col < k_tiles_in_unit; ++k_col) {
                 const uint32_t physical_tile = physical_tile_start + k_col;
                 const uint32_t shard = physical_tile / tiles_per_shard;
-                if (shard == ring_index) {
+#ifdef INDEXER_SCORE_KEYS_GATHERED
+                constexpr bool own_from_local = false;  // (PB.KR: the own shard is in the gathered buffer too)
+#else
+                constexpr bool own_from_local = true;
+#endif
+                if (own_from_local && shard == ring_index) {
                     const uint32_t local_base =
                         local_batch_page_offset + (physical_tile - ring_index * tiles_per_shard) * head_dim_tiles;
                     read_ktile_dims(noc, k_local_acc, ptr, local_base);  // OWN shard from the SP-local cache
@@ -544,6 +551,9 @@ struct FusedRingGate {
     }
 
     void gate_shard(uint32_t physical_tile_start, uint32_t k_tiles_in_unit, uint32_t midpoint_tiles) const {
+#ifdef INDEXER_SCORE_KEYS_GATHERED
+        return;  // (PB.KR: every shard was in the gathered buffer before the call: nothing arrives)
+#endif
         const uint32_t shard = physical_tile_start / tiles_per_shard;
         if (shard != ring_index) {
             if constexpr (partial_readiness_enabled) {
@@ -568,13 +578,28 @@ struct FusedRingGate {
         uint32_t midpoint_tiles,
         const McastDir& k_dir,
         uint32_t k_batch_page_offset) const {
+        read_k_from(
+            noc, k_acc, k_local_acc, physical_tile_start, k_tiles_in_unit, midpoint_tiles, k_dir, k_batch_page_offset);
+    }
+
+    // (PB.7C lane_ranges: the group's own local-key buffer instead of the common one)
+    template <typename KAcc, typename KLAcc>
+    void read_k_from(
+        Noc noc,
+        const KAcc& k_acc,
+        const KLAcc& kl_acc,
+        uint32_t physical_tile_start,
+        uint32_t k_tiles_in_unit,
+        uint32_t midpoint_tiles,
+        const McastDir& k_dir,
+        uint32_t k_batch_page_offset) const {
         if (k_mcast_on == 0 || k_dir.role == iscore::mcast_role_sender) {
             gate_shard(physical_tile_start, k_tiles_in_unit, midpoint_tiles);
         }
         read_k_chunk_fused(
             noc,
             k_acc,
-            k_local_acc,
+            kl_acc,
             ring_index,
             tiles_per_shard,
             physical_tile_start,
@@ -631,7 +656,6 @@ void kernel_main() {
     constexpr uint32_t schedule_group_rows = get_named_compile_time_arg_val("schedule_group_rows");
     constexpr uint32_t schedule_max_bands = get_named_compile_time_arg_val("schedule_max_bands");
     constexpr uint32_t schedule_ring_size = get_named_compile_time_arg_val("schedule_ring_size");
-    constexpr uint32_t schedule_rotate = get_named_compile_time_arg_val("schedule_rotate");
     constexpr uint32_t schedule_units = get_named_compile_time_arg_val("schedule_units");
     const uint32_t q_addr = get_common_arg_val<uint32_t>(indexer_common::reader::Q);
     const uint32_t k_addr = get_common_arg_val<uint32_t>(indexer_common::reader::K);
@@ -641,9 +665,7 @@ void kernel_main() {
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
     const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id,
-        group_stride,
-        {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate});
+        core_id, group_stride, {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols});
     const uint32_t row_group0 = schedule.row_group;
     const uint32_t band0 = schedule.band_start;
     const uint32_t num_bands = schedule.band_count;
@@ -730,15 +752,28 @@ void kernel_main() {
         shard_span.set_valid_k_len_tiles(kv_len_tiles);
         const uint32_t band_iters = stream_heads ? max_bands : num_bands;
         for (uint32_t phase = 0; phase < num_groups; ++phase) {
-            auto ring_schedule = indexer_ring_schedule::for_lane<
-                fused_physical_sp,
-                k_len_tiles,
-                k_tiles_per_unit,
-                schedule_blocks,
-                schedule_cols,
-                schedule_rotate>(band0);
+            auto ring_schedule = indexer_ring_schedule::
+                for_lane<fused_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
             const uint32_t group = row_group0 + phase * group_stride;
             const uint32_t q_row_start = group * q_tiles_per_unit;
+#ifdef INDEXER_SCORE_RANGES
+            // PB.7C: this group's range: its key buffers and kv_len (runtime common args; the group's rows are one
+            // range: the host keeps every range a whole number of q chunks)
+            constexpr uint32_t ranges_base = get_named_compile_time_arg_val("ranges_base");
+            const auto range = indexer_ranges::find(
+                [](uint32_t i) { return get_common_arg_val<uint32_t>(i); }, ranges_base, q_row_start);
+            kv_len_tiles = range.kv_len_tiles;
+            shard_span.set_valid_k_len_tiles(kv_len_tiles);
+            const auto k_acc_g = TensorAccessor(
+                k_args,
+                get_common_arg_val<uint32_t>(ranges_base + indexer_ranges::kTableWords + range.buffer),
+                k_tile_bytes);
+            const auto kl_acc_g = TensorAccessor(
+                kl_args,
+                get_common_arg_val<uint32_t>(
+                    ranges_base + indexer_ranges::kTableWords + indexer_ranges::kBuffersMax + range.buffer),
+                k_tile_bytes);
+#endif
             if constexpr (fuse_single) {
                 read_q_rows(noc, q_acc, q_row_start, q_dir);
                 read_w_group(noc, w_acc, q_row_start, q_dir);
@@ -784,8 +819,20 @@ void kernel_main() {
                     // KEEP IN SYNC with the AG writer's row-aligned midpoint_prefix_pages() and the host's
                     // gather_valid_height_tiles(). Units crossing this boundary wait for completion.
                     const uint32_t midpoint_tiles = (gathered_shard_tiles + 1) / 2;
+#ifdef INDEXER_SCORE_RANGES
+                    gate->read_k_from(
+                        noc,
+                        k_acc_g,
+                        kl_acc_g,
+                        physical_start,
+                        k_tiles_in_unit,
+                        midpoint_tiles,
+                        k_dir,
+                        k_batch_page_offset);
+#else
                     gate->read_k(
                         noc, k_acc, physical_start, k_tiles_in_unit, midpoint_tiles, k_dir, k_batch_page_offset);
+#endif
                 } else {
                     const uint32_t band = band_i;
                     const bool real_band = band < num_bands;

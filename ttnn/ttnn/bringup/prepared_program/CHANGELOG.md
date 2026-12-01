@@ -54,3 +54,37 @@ fork_op.py markers (a new op, not a fork), as on Marko's branch.
   prepared program, byte-exact). The option-off regression (tests/test_prepared_program.py) has 2x2 cases only
   (skipped on the 8x4); the option-off users (ckv_bfp4 prepared, page copies, fabric_reduce_scatter, TailA2A) run in
   MB.4's ladder and no-rebuild check.
+
+### common value slots (2026-11-21)
+- What: `prepare_program(desc, io, value_slots=[(kernel, 1 << 31 | i)])`: a runtime-arg index with bit 31 set names
+  COMMON runtime arg i of that kernel as a per-run value (ValueSlot.common; Prepared.cval): written once a program
+  (create_descriptor / override_runtime_arguments: GetCommonRuntimeArgs), never matched to an io address, a marker in
+  the cache key instead of its value. Per-core value slots and a prepare without common slots: unchanged (the same
+  cache key and patches).
+- Why: deepseek_v41_flash_d_p PB.9X: a whole-grid program whose per-run values are the same on every core
+  (ttnn.bringup.unpack_fp8_rows) paid one patch a core a chip (~0.33 ms of host a call on the 8x4).
+- Tests: ../fp8_rows_ttnn/tests/unit/test_unpack_fp8_rows.py::test_unpack_fp8_rows_common_values (a caller's bytes
+  equal to the per-core form); this op has no unit tests of its own (README).
+- Needed by: deepseek_v41_flash_d_p PB.9X (ttnn.bringup.unpack_fp8_rows common_values)
+- Files: prepared_program.hpp, prepared_program.cpp, device/prepared_program_device_operation.cpp,
+  prepared_program_nanobind.cpp, README.md
+
+### RETIRED (2026-12-01, deepseek_v41_flash_d_p P1.8)
+- What: the C++ op (prepared_program.cpp / .hpp, device/, prepared_program_nanobind.cpp, CMakeLists.txt,
+  sources.cmake), its registration in `bringup_nanobind.cpp` and its tests deleted. `ttnn.bringup.prepare_program` /
+  `run_prepared` are tombstones that raise (ttnn/ttnn/bringup/__init__.py); `prepared_program.generic_op` is an alias of
+  main's `ttnn.generic_op`.
+- Why: owner 2026-12-01: Python-built programs migrate to native C++ ops; the prepared mechanism goes. Every program
+  that ran through it on deepseek_v41_flash_d_p's shipped and gated paths is a native C++ op (NC.1-NC.9; P1.8 ported
+  the last one, tt/gather_hide.Stamps, to ttnn.chunk_program kind STAMP) or main's generic_op (load-time zero fill,
+  off-path classes).
+- Needed by: none (the alias: deepseek_v3_d_p's tt_k3_token_split_moe.py and moe_block's tail_a2a.py imports).
+- Files: all of this folder but README.md, CHANGELOG.md, __init__.py; ttnn/ttnn/bringup/bringup_nanobind.cpp;
+  ttnn/ttnn/bringup/__init__.py; INDEX.md.
+
+### Brought to model_bringup (2026-12-01, deepseek_v41_flash_d_p MB.P9)
+- What: the batching branch's Phase 1 step 8 for this fork (afa3196b270), brought to model_bringup in MB.P9's one
+  batch (OWNER 2026-11-30 Phase 1 step 9): the C++ op, its binding and tests deleted; prepare_program / run_prepared are tombstones that raise. On this branch the shipped path's last prepared users were PageCopy with sp_stride (now the native GLUED_ROWS kind, one table: tt/page_copy._glued_pages), the IdsReorder / SnapshotSend / WindowSend test routes (deleted) and the capped zero fill (main's DRAMZeroFill.op on the whole grid, as on the batching branch).
+- Why: one fork state on both branches (op maintenance only; the single-request path runs the same op code at 8192).
+- Needed by: deepseek_v41_flash_d_p MB.P9 (model_bringup)
+- Checked: tests/native/test_native_p18.py (zero-fill cases) on the held mesh; the MB.P9 gate (test_no_rebuild counts prepare calls).

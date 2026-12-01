@@ -10,18 +10,17 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/chip_program.hpp
     ${CMAKE_CURRENT_LIST_DIR}/args_table.hpp
     ${CMAKE_CURRENT_LIST_DIR}/host_floats.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/core_grid.hpp
 )
 list(
     APPEND
     TTNN_OP_BRINGUP_MOE_BLOCK_TTNN_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/moe_block_config.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mesh_chip_exchange.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mesh_routing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/port_placement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe_block_resources.cpp
     ${CMAKE_CURRENT_LIST_DIR}/l1_budget.cpp
     ${CMAKE_CURRENT_LIST_DIR}/chip_program.cpp
     ${CMAKE_CURRENT_LIST_DIR}/args_table.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/core_grid.cpp
 )
 list(APPEND TTNN_OP_BRINGUP_MOE_BLOCK_TTNN_NANOBIND_SRCS ${CMAKE_CURRENT_LIST_DIR}/common_nanobind.cpp)

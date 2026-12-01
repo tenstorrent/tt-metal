@@ -90,7 +90,17 @@ from .common import (
     gemm_input,
     sum_cols,
 )
-from .cores import from_torch, max_grid, sub_cores, sub_cores_tiled, to_rm
+from .cores import (
+    concat_heads,
+    dm_grid,
+    from_torch,
+    max_grid,
+    q_heads_split,
+    slice_write,
+    sub_cores,
+    sub_cores_tiled,
+    to_rm,
+)
 from .rope import RopeTable, deinterleave_perm, deinterleave_tail, glue, rope_chain, rope_chains, rope_heads, rope_stock
 from .served import CacheSlab, DeviceScalars, alloc_served
 from .settings import settings
@@ -504,7 +514,7 @@ class WindowTables:
         assert carry.shape[-2] == WINDOW and kv_rm.shape[-2] == self.geo.chunk, (carry.shape, kv_rm.shape)
         for rows, row0 in ((carry, 0), (kv_rm, WINDOW)):
             n = rows.shape[-2]
-            ttnn.bringup.slice_write(rows, w, [0, 0, row0, 0], [1, 1, row0 + n, 512], [1, 1, 1, 1], max_grid=max_grid())
+            slice_write(rows, w, [0, 0, row0, 0], [1, 1, row0 + n, 512], [1, 1, 1, 1])
         return w
 
     def region_pages(self) -> int:
@@ -724,9 +734,7 @@ class WindowRing:
                     src, [0, 0, r, 0], [1, 1, r + take, self.width], memory_config=DRAM, sub_core_grids=self.cores
                 )
             )
-            ttnn.bringup.slice_write(
-                piece, self.t, [0, 0, slot, 0], [1, 1, slot + take, self.width], [1, 1, 1, 1], max_grid=self.grid
-            )
+            slice_write(piece, self.t, [0, 0, slot, 0], [1, 1, slot + take, self.width], [1, 1, 1, 1])
             if not whole:
                 dealloc(piece)
 
@@ -964,7 +972,7 @@ class TtWindowCache:
             cluster_axis=SP_AXIS,
             valid_global=end,
             tp_axis=self.tp_axis,
-            max_grid=max_grid(),
+            max_grid=dm_grid(),
         )
 
     def keep_rows(self, kv_rm: ttnn.Tensor, start: int, end: int) -> None:
@@ -1026,7 +1034,7 @@ class TtWindowCache:
             layout=ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16,
             memory_config=DRAM,
-            max_grid=max_grid(),
+            max_grid=dm_grid(),
         )
         self.tables.release_srv(idx)
         slab = ttnn.reshape(rows, [1, 1, g.w, self.WIDTH], sub_core_grids=sub_cores(rows))
@@ -1040,7 +1048,7 @@ class TtWindowCache:
             cluster_axis=SP_AXIS,
             valid_global=end,
             tp_axis=self.tp_axis,
-            max_grid=max_grid(),
+            max_grid=dm_grid(),
         )
         dealloc(rows)
 
@@ -1475,9 +1483,7 @@ class TtWindowCache:
                 j = (q // 32) % ring.BLOCKS
                 ring.pos[j], ring.vend[j] = q, q + m
             up = _upload(self.mesh, host.view(1, 1, RING, self.WIDTH), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-            ttnn.bringup.slice_write(
-                up, ring.t, [0, 0, 0, 0], [1, 1, RING, self.WIDTH], [1, 1, 1, 1], max_grid=max_grid()
-            )
+            slice_write(up, ring.t, [0, 0, 0, 0], [1, 1, RING, self.WIDTH], [1, 1, 1, 1])
             dealloc(up)
             self._after_ring_write(p0 + n)
             return
@@ -1497,7 +1503,7 @@ class TtWindowCache:
                 cluster_axis=SP_AXIS,
                 valid_global=p0 + a + m,
                 tp_axis=self.tp_axis,
-                max_grid=max_grid(),
+                max_grid=dm_grid(),
             )
             dealloc(slab)
 
@@ -1922,22 +1928,18 @@ class TtWindowAttention:
             memory_config=DRAM,
             prepared=prepared,
             compact=True,
-            max_grid=max_grid(),
+            max_grid=dm_grid(),
         )
         if masked is not kv:
             dealloc(masked)
         gat = tables.gather_packed("blocks", g.w)  # [1, 1, S / 32, WINDOW_BLOCK_BYTES]
         blocks = tables.window_blocks()
         c, nb = WINDOW // 32, gat.shape[-2]
-        ttnn.bringup.slice_write(
-            gat, blocks, [0, 0, c, 0], [1, 1, c + nb, WINDOW_BLOCK_BYTES], [1, 1, 1, 1], max_grid=max_grid()
-        )
+        slice_write(gat, blocks, [0, 0, c, 0], [1, 1, c + nb, WINDOW_BLOCK_BYTES], [1, 1, 1, 1])
         tail = cache.carry_blocks(start)
         owner = cache.carry_owner(start) if tail is None and tables.carry_local() is not None else None
         if tail is not None:
-            ttnn.bringup.slice_write(
-                tail, blocks, [0, 0, 0, 0], [1, 1, c, WINDOW_BLOCK_BYTES], [1, 1, 1, 1], max_grid=max_grid()
-            )
+            slice_write(tail, blocks, [0, 0, 0, 0], [1, 1, c, WINDOW_BLOCK_BYTES], [1, 1, 1, 1])
         elif owner is not None and ccl.fabric():
             # the carry from the served cache, packed before its gather: every chip packs the same local rows (the
             # owner's are the carry), the 4 blocks gathered over the mesh, the owner's kept (``carry``'s bf16 path)
@@ -1959,7 +1961,7 @@ class TtWindowAttention:
                 memory_config=DRAM,
                 prepared=prepared,
                 compact=True,
-                max_grid=max_grid(),
+                max_grid=dm_grid(),
             )
             dealloc(tl)
             every = tables.gather_carry()
@@ -1970,9 +1972,7 @@ class TtWindowAttention:
             else:  # (HOST_ALLOC=on, P.15: the owner's 4 blocks into a load-time output)
                 ttnn.slice(every, lo, hi, memory_config=DRAM, output_tensor=mo, sub_core_grids=sub_cores(every))
                 mine = mo
-            ttnn.bringup.slice_write(
-                mine, blocks, [0, 0, 0, 0], [1, 1, c, WINDOW_BLOCK_BYTES], [1, 1, 1, 1], max_grid=max_grid()
-            )
+            slice_write(mine, blocks, [0, 0, 0, 0], [1, 1, c, WINDOW_BLOCK_BYTES], [1, 1, 1, 1])
             dealloc(mine)
         else:
             carry = cache.carry(start)
@@ -1988,7 +1988,7 @@ class TtWindowAttention:
                 memory_config=DRAM,
                 prepared=prepared,
                 compact=True,
-                max_grid=max_grid(),
+                max_grid=dm_grid(),
             )
             dealloc(ct)
         cache.keep_blocks(gat, start, end)  # the next chunk's carry: this chunk's last 4 blocks (whole chunks)
@@ -2081,7 +2081,7 @@ class TtWindowAttention:
                 memory_config=DRAM,
                 prepared=prepared,
                 compact=True,
-                max_grid=max_grid(),
+                max_grid=dm_grid(),
             )
         if om is not own:
             dealloc(om)
@@ -2122,7 +2122,7 @@ class TtWindowAttention:
                 memory_config=DRAM,
                 prepared=prepared,
                 compact=True,
-                max_grid=max_grid(),
+                max_grid=dm_grid(),
             )
             dealloc(ct)
         # 4. the neighbour send; the last chip keeps its own last rows: the next chunk's carry when this one is whole
@@ -2139,7 +2139,7 @@ class TtWindowAttention:
         """WINDOW_KV_FORMAT=bf16_tiles (P.26): bf16 ROW_MAJOR rows [1, 1, n, 512] (not consumed) at row0 of ``dst`` (the
         region or the kept tail, bf16 ROW_MAJOR), as they are."""
         n, w = int(rows_rm.shape[-2]), int(rows_rm.shape[-1])
-        ttnn.bringup.slice_write(rows_rm, dst, [0, 0, row0, 0], [1, 1, row0 + n, w], [1, 1, 1, 1], max_grid=max_grid())
+        slice_write(rows_rm, dst, [0, 0, row0, 0], [1, 1, row0 + n, w], [1, 1, 1, 1])
 
     def _put_blocks(self, rows_tile: ttnn.Tensor, row0: int, prefix: ttnn.Tensor | None = None) -> None:
         """WINDOW_KV_FORMAT=bfp8_blocks: bf16 TILE rows (replicated, not consumed) at row0 of the window blocks,
@@ -2157,7 +2157,7 @@ class TtWindowAttention:
             memory_config=DRAM,
             prepared=prepared,
             **extra,
-            max_grid=max_grid(),
+            max_grid=dm_grid(),
         )
 
     def _release_window(self, carry, kv_rm, cache: TtWindowCache, start: int, end: int) -> None:
@@ -2224,9 +2224,7 @@ class TtWindowAttention:
         qf = self._wqb_mm(xq, ttnn.float32, DRAM)
         if xq is not q_resid:
             dealloc(xq)
-        qn, qr = ttnn.bringup.nlp_create_q_heads_split(
-            qf, num_heads=self.h_l, split_head_dim=self.d - self.rd, memory_config=DRAM, max_grid=max_grid()
-        )
+        qn, qr = q_heads_split(qf, num_heads=self.h_l, split_head_dim=self.d - self.rd, memory_config=DRAM)
         dealloc(qf)
         rot = rope_heads(qr, cos, sin)  # [re | ro] fp32
         dealloc(qr)
@@ -2279,9 +2277,7 @@ class TtWindowAttention:
         (interleaved) order: wq_b (``_q_proj``), the heads split by nlp_create_q_heads_split, ONE stock rotary op on
         the [.., 64] tails with the nope prepended (tt/rope.rope_stock)."""
         qb = self._q_proj(q_resid)
-        qn, qr = ttnn.bringup.nlp_create_q_heads_split(
-            qb, num_heads=self.h_l, split_head_dim=self.d - self.rd, memory_config=DRAM, max_grid=max_grid()
-        )
+        qn, qr = q_heads_split(qb, num_heads=self.h_l, split_head_dim=self.d - self.rd, memory_config=DRAM)
         dealloc(qb)
         q = rope_stock(
             qr, cos, sin, self.rope.trans, prefix=qn, site=self.rope_sites[0], mesh=self.mesh
@@ -2490,10 +2486,8 @@ class TtWindowAttention:
         """The bf16 output heads [1, H/TP, S/SP, 512] (consumed) -> grouped wo_a -> bf16 -> wo_b -> the
         sum over TP: attn_out [1, 1, S/SP, H/TP] (fp32; bf16 under ATTN_GLUE=on with CCL_IMPL=fabric_bf16)."""
         # heads of one wo_a group side by side: [G/TP, hpg, S/SP, 512] -> [1, G/TP, S/SP, hpg * 512]
-        og = ttnn.bringup.nlp_concat_heads(
-            ttnn.reshape(oq, [self.g_l, self.hpg, rows, self.d], sub_core_grids=sub_cores(oq)),
-            memory_config=DRAM,
-            max_grid=max_grid(),
+        og = concat_heads(  # (P1.4: the stock op on the whole grid)
+            ttnn.reshape(oq, [self.g_l, self.hpg, rows, self.d], sub_core_grids=sub_cores(oq)), memory_config=DRAM
         )
         dealloc(oq)
         og = ttnn.reshape(og, [1, self.g_l, rows, self.hpg * self.d], sub_core_grids=sub_cores(og))
@@ -2509,12 +2503,18 @@ class TtWindowAttention:
         # BF16_ACTIVATIONS=on (P.20): wo_a writes bf16 (the GPU code's bf16 einsum), no cast after it; GEMM_INPUTS=bfp8
         # (FIX.7): it writes wo_b's input as bfloat8_b (the reference's fp8 act quant of wo_b's input) directly
         ydt = gemm_dtype() if (self.glue and bf16_activations()) else ttnn.float32
-        out = host_alloc.mm_out(self.mesh, "attn.wo_a", oa, self._woa_out_spec, ydt)
         grid = max_grid()
         bw, depth, rt = mm.gmm_knobs(oa.shape, self.wo_a_shape)  # (MB.9: GMM160 under MM_TUNED160=on)
         roof = settings.get("ATTN_ROOFLINE") and gmm_supported(
             tuple(oa.shape), self.wo_a_shape, oa.dtype, self.wo_a_dtype, ydt, self.mesh, grid, bw
         )
+        # P1.4 (ATTN_GLUE=on, grouped_matmul): wo_a writes [1, 1, S/SP, G/TP rank] itself (concat_out: the tiles
+        # nlp_concat_heads would write; the retired fork's grid cap is no longer needed)
+        cat = bool(self.glue and (roof or settings.get("WOA_BANK") == "on"))
+        if cat:
+            out = host_alloc.concat_out(self.mesh, "attn.wo_a", oa, self._woa_out_spec, ydt)
+        else:
+            out = host_alloc.mm_out(self.mesh, "attn.wo_a", oa, self._woa_out_spec, ydt)
         if settings.get("WOA_BANK") == "on":
             # WOA_BANK=on (WA.3): the per-bank copy, every core reading only its own DRAM bank; today's block_w / rt
             # (the same K order: bit-identical), the bank path's depth / w_inflight / x_ahead (mm.WOA_BANK_KNOBS)
@@ -2540,6 +2540,7 @@ class TtWindowAttention:
                 w_inflight=wi,
                 x_ahead=xa,
                 one_group=bool(settings.get("WOA_BANK_ONE_GROUP")),
+                concat_out=cat,
             )
         elif self.wo_a is None:
             raise RuntimeError(
@@ -2558,6 +2559,7 @@ class TtWindowAttention:
                 block_w=bw,
                 depth=depth,
                 rt=rt,
+                concat_out=cat,
             )
         else:
             y = mm.matmul(
@@ -2571,12 +2573,16 @@ class TtWindowAttention:
             )
         dealloc(oa)
         # [1, G/TP, S/SP, rank] -> [1, 1, S/SP, G/TP * rank] (the chip's K range of wo_b, group-major)
-        if self.glue:
+        if cat:  # (P1.4: wo_a wrote the concatenated [1, 1, S/SP, G/TP rank])
+            yq = gemm_input(y)
+            if yq is not y:
+                dealloc(y)
+        elif self.glue:
             # ATTN_GLUE=on: nlp_concat_heads (a data move) in place of G/TP slices + concat, on the bf16 cast
             yb = gemm_input(y)
             if yb is not y:
                 dealloc(y)
-            yq = ttnn.bringup.nlp_concat_heads(yb, memory_config=DRAM, max_grid=max_grid())
+            yq = concat_heads(yb, memory_config=DRAM)  # (P1.4: the stock op on the whole grid)
             dealloc(yb)
         else:
             parts = [

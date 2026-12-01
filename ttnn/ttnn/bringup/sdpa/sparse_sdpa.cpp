@@ -4,6 +4,7 @@
 
 #include "sparse_sdpa.hpp"
 #include "device/sparse_sdpa_device_operation.hpp"
+#include "device/sparse_sdpa_lanes_device_operation.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <cmath>
 
@@ -23,12 +24,23 @@ ttnn::Tensor sparse_sdpa(
     std::optional<uint32_t> block_cyclic_chunk_local,
     bool block_cyclic_cache_tp_sharded,
     const std::optional<ttnn::Tensor>& attention_sink,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     bool high_precision,
     bool fp32_output,
     bool fp32_scores,
     bool bf16_probs,
     const std::optional<ttnn::Tensor>& kv_window,
-    std::optional<tt::tt_metal::CoreCoord> max_grid) {
+    std::optional<tt::tt_metal::CoreCoord> max_grid,
+    const std::optional<std::vector<ttnn::Tensor>>& kv_lanes,
+    const std::optional<std::vector<uint32_t>>& kv_lane_of_chip,
+    const std::optional<std::vector<uint32_t>>& kv_lane_rows,
+    bool kv_lane_map_runtime) {
+    TT_FATAL(
+        kv_lanes.has_value() == kv_lane_of_chip.has_value(),
+        "sparse_sdpa: kv_lanes and kv_lane_of_chip must both be set or both unset");
+    TT_FATAL(!kv_lane_rows.has_value() || kv_lanes.has_value(), "sparse_sdpa: kv_lane_rows needs kv_lanes");
+    TT_FATAL(!kv_lane_map_runtime || kv_lanes.has_value(), "sparse_sdpa: kv_lane_map_runtime needs kv_lanes");
     const uint32_t k_dim = q.logical_shape()[3];  // head dim, from the tensor
     const float resolved_scale = scale.value_or(1.0f / std::sqrt(static_cast<float>(k_dim)));
 
@@ -80,6 +92,7 @@ ttnn::Tensor sparse_sdpa(
 
     // fp8 q/kv must be tilized through a 32-bit dest accumulator, so default fp32_dest_acc_en on for fp8.
     const bool any_fp8 = (kv.dtype() == ttnn::DataType::FP8_E4M3) || (q.dtype() == ttnn::DataType::FP8_E4M3);
+    ttnn::verify_numerical_configuration(q.device()->arch(), compute_kernel_config);
     auto kernel_config = init_device_compute_kernel_config(
         q.device()->arch(),
         compute_kernel_config,
@@ -88,6 +101,35 @@ ttnn::Tensor sparse_sdpa(
         /*default_fp32_acc=*/any_fp8,
         /*default_l1_acc=*/false);
 
+    if (kv_lanes.has_value()) {  // PB.3A: one kv a device (sparse_sdpa_lanes_device_operation.hpp)
+        TT_FATAL(!cache_batch_idx.has_value(), "sparse_sdpa: kv_lanes takes no cache_batch_idx");
+        return ttnn::prim::bringup::sparse_sdpa_lanes(
+            q,
+            *kv_lanes,
+            *kv_lane_of_chip,
+            kv_lane_rows.value_or(std::vector<uint32_t>{}),
+            kv_lane_map_runtime,
+            indices,
+            ttnn::prim::bringup::SparseSDPAParams{
+                .scale = resolved_scale,
+                .v_dim = v_dim,
+                .kv_format = kv_format,
+                .k_chunk_size = k_chunk_size,
+                .compute_kernel_config = kernel_config,
+                .cache_batch_idx = std::nullopt,
+                .block_cyclic = block_cyclic,
+                .high_precision = high_precision,
+                .fp32_output = fp32_output,
+                .fp32_scores = fp32_scores,
+                .bf16_probs = bf16_probs,
+                .max_grid = max_grid,
+                .worker_core_grid = ttnn::prim::bringup::sparse_sdpa_worker_grid(q, sub_core_grids, max_grid),
+                .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
+                    tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
+            },
+            attention_sink,
+            kv_window);
+    }
     return ttnn::prim::bringup::sparse_sdpa(
         q,
         kv,
@@ -100,6 +142,8 @@ ttnn::Tensor sparse_sdpa(
         cache_batch_idx,
         block_cyclic,
         attention_sink,
+        sub_core_grids,
+        memory_config,
         high_precision,
         fp32_output,
         fp32_scores,

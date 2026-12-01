@@ -59,6 +59,11 @@ void check_counts(const ChunkPlan& p, size_t n_io, size_t n_values) {
                 k.at(3),
                 k.at(3));
             break;
+        case ChunkKind::STAMP:
+            TT_FATAL(
+                k.size() == 2 && n_io == 1 && n_values == 1,
+                "chunk_program stamp: consts [x, y], io [slots], values [slot]");
+            break;
     }
 }
 

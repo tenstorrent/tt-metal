@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The byte sizes of one 32 x 32 tile in the data formats the MoE block's ops move, shared by the host and the device
-// kernels so both sides use the same names. Built on tt::constants::TILE_HW: tt-metalium/constants.hpp on the host,
-// its device-side counterpart api/tile_constants.h in kernels (the two may not include each other).
+// kernels so both sides use the same names. Built on tt::constants::TILE_HW:
+// tt-metalium/data_formats/tile_constants.hpp on the host, its device-side counterpart api/tile_constants.h in kernels
+// (the two may not include each other).
 #pragma once
 
 #include <cstdint>

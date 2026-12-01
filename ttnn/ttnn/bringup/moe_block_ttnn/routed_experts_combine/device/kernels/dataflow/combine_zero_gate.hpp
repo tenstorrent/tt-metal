@@ -57,14 +57,14 @@ FORCE_INLINE void count_in(uint32_t gate_x, uint32_t gate_y, uint32_t bar_addr) 
     noc_async_atomic_barrier();
 }
 
-// The gate (accumulator 0's reader): every one of the chip's zero_count_ins count-ins of call `call` arrived -> release
-// each combine core (n_cores (x, y) pairs from runtime arg `a`).
-FORCE_INLINE void release(uint32_t bar_addr, uint32_t call, uint32_t zero_count_ins, uint32_t n_cores, size_t a) {
+// The gate (accumulator 0's reader): every one of the chip's nz count-ins of call `call` arrived -> release each
+// combine core (n_cores (x, y) pairs from runtime arg `a`).
+FORCE_INLINE void release(uint32_t bar_addr, uint32_t call, uint32_t nz, uint32_t n_cores, size_t a) {
     volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bar_addr);
-    const uint32_t target = call * zero_count_ins;
+    const uint32_t tgt = call * nz;
     do {
         invalidate_l1_cache();
-    } while (static_cast<int32_t>(w[BAR_ZEROED] - target) < 0);
+    } while (static_cast<int32_t>(w[BAR_ZEROED] - tgt) < 0);
     for (uint32_t i = 0; i < n_cores; ++i, a += 2) {
         noc_semaphore_inc(
             get_noc_addr(moe_block_args::arg(a), moe_block_args::arg(a + 1), bar_addr + 4 * BAR_RELEASED), 1);

@@ -39,8 +39,9 @@ the legacy path's (tests/test_snapshot_send.py).
 
 NC.3 (OWNER 2026-11-27, native C++ port series): every form (static, dynamic, multi) runs as the native C++ op
 ttnn.layer_send (ttnn/cpp/ttnn/operations/layer_send: the same kernels moved verbatim, the static pattern's plan
-ported to C++; this module's routes made once into a ttnn.layer_send_plan). The Python prepared route stays reachable
-for the op test only (``SnapshotSend.route = "python"``, tests/native/test_native_sends.py)."""
+ported to C++; this module's routes made once into a ttnn.layer_send_plan). MB.P9 (the batching branch's P1.8, OWNER
+2026-12-01): the Python prepared route is gone with ttnn.bringup.prepare_program / run_prepared (``_build`` /
+``_build_dyn`` keep the programs' Python descriptors)."""
 
 from __future__ import annotations
 
@@ -507,8 +508,6 @@ class SnapshotSend:
     tensor [batches, 1, 128, 512] bf16 ROW_MAJOR (ND-sharded or interleaved), page0 = batch x 128 (its (slot, layer)
     first row), blocks = 4 x (kind, ring row): kind 'zero', 'local' or the owner's chip-linear index."""
 
-    route = "native"  # NC.3: "python" = the prepared route (tests/native/test_native_sends.py only)
-
     def __init__(self, mesh):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
@@ -536,7 +535,6 @@ class SnapshotSend:
         for d in range(len(DIRS)):
             w = mesh.worker_core_from_logical_core(ttnn.CoreCoord(HOME[0] + 1 + d, HOME[1]))
             self.port_xy.append((int(w.x), int(w.y)))
-        self._pp = {}  # (block pattern, ring geometry, slab geometry) -> (PreparedProgram, kernels)
         self.trees = {}
         # NC.3: every chip's fabric neighbours in mesh_plan's order (dir, peer row, peer col, link) and the native plans
         self._hops = []
@@ -756,29 +754,10 @@ class SnapshotSend:
 
     def _call_dyn(self, ring: ttnn.Tensor, slab: ttnn.Tensor, page0: int, blocks) -> None:
         io = [ring, slab]
-        if self.route == "native" and getattr(self, "_hops", None) is not None:  # (DS41-353)
-            from .window_send import K_SNAP_DYN
+        from .window_send import K_SNAP_DYN
 
-            rrp, cp = _pack_blocks(self.n, blocks)
-            ttnn.layer_send(io, self._nplan(K_SNAP_DYN), [int(page0), rrp, cp])
-            return
-        key = ("dyn", _geom(ring), _geom(slab))
-        hit = self._pp.get(key)
-        if hit is None:
-            md, n_ports = self._build_dyn(ring, slab)
-            pp = ttnn.bringup.prepare_program(md, io, [(k, i) for k in (0, 1) for i in range(2, 5)])
-            want = 5 * (self.n + n_ports)  # (ring, slab, page0, the packed ring rows and codes a core)
-            assert pp.patch_count == want, f"snapshot send (dynamic): {pp.patch_count} patched slots, {want} expected"
-            hit = self._pp[key] = (pp, 2)
-        pp, _ = hit
-        rrp, cp = 0, 0
-        for b, (k, rr) in enumerate(blocks):
-            c = 0xFF if k == "zero" else 0xFE if k == "local" else int(k)
-            assert 0 <= c <= 0xFF and (c >= 0xFE or c < self.n) and 0 <= int(rr) < 256, (k, rr)
-            rrp |= int(rr) << (8 * b)
-            cp |= c << (8 * b)
-        vals = [int(page0), rrp, cp]
-        ttnn.bringup.run_prepared(pp, io, vals * 2)
+        rrp, cp = _pack_blocks(self.n, blocks)
+        ttnn.layer_send(io, self._nplan(K_SNAP_DYN), [int(page0), rrp, cp])
 
     def __call__(self, ring: ttnn.Tensor, slab: ttnn.Tensor, page0: int, blocks) -> None:
         assert len(blocks) == BLOCKS, blocks
@@ -792,24 +771,8 @@ class SnapshotSend:
         assert int(slab.shape[-1]) == 512 and int(slab.shape[-2]) == BLOCKS * BROWS, slab.shape
         pattern = tuple(k if k in ("zero", "local") else int(k) for k, _ in blocks)
         io = [ring, slab]
-        if self.route == "native" and getattr(self, "_hops", None) is not None:  # (DS41-353)
-            from .window_send import K_SNAP_STATIC
+        from .window_send import K_SNAP_STATIC
 
-            codes = [0xFF if k == "zero" else 0xFE if k == "local" else int(k) for k in pattern]
-            plan = self._nplan(K_SNAP_STATIC, codes)
-            ttnn.layer_send(io, plan, [int(page0)] + [int(rr) for _, rr in blocks])
-            return
-        key = (pattern, _geom(ring), _geom(slab))  # (FIX.32: never a program built for another slab's geometry)
-        hit = self._pp.get(key)
-        if hit is None:
-            md, n_ports = self._build(pattern, ring, slab)
-            kernels = (0, 1) if n_ports else (0,)
-            pp = ttnn.bringup.prepare_program(md, io, [(k, i) for k in kernels for i in range(2, 7)])
-            # every core's ring and slab args (io) and its page0 + 4 ring rows (values): a home core a chip and the
-            # port cores; nothing else matched an io address
-            want = 7 * (self.n + n_ports)
-            assert pp.patch_count == want, f"snapshot send: {pp.patch_count} patched slots, {want} expected"
-            hit = self._pp[key] = (pp, len(kernels))
-        pp, nk = hit
-        vals = [int(page0)] + [int(rr) for _, rr in blocks]
-        ttnn.bringup.run_prepared(pp, io, vals * nk)
+        codes = [0xFF if k == "zero" else 0xFE if k == "local" else int(k) for k in pattern]
+        plan = self._nplan(K_SNAP_STATIC, codes)
+        ttnn.layer_send(io, plan, [int(page0)] + [int(rr) for _, rr in blocks])

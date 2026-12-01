@@ -54,7 +54,6 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<uint32_t>& rotary_dim = std::nullopt,
     uint32_t rotary_offset = 0,
     const std::optional<ttnn::Tensor>& concat_prefix = std::nullopt,
-    bool uniform = false,
     const std::optional<ttnn::Tensor>& output_tensor = std::nullopt,
     std::optional<CoreCoord> max_grid = std::nullopt,
     uint32_t input_heads = 0,

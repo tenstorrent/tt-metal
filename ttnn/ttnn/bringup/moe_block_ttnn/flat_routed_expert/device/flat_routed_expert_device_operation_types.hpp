@@ -14,8 +14,9 @@
 
 namespace ttnn::operations::bringup::moe_block::flat_routed_expert {
 
-// Each relay's words: the gate/up cores' freed words (4 B each), which the relays zero.
-constexpr uint32_t kRelayWordsBytes = 496;
+// Each relay's words: its snake's freed word at offset 0 (x_injector_writer zeroes it every launch, the snake head
+// counts the freed x slots into it - gate_up_x_forwarder), in one 16 B slot.
+constexpr uint32_t kRelayWordsBytes = 16;
 
 // The layout / program choices a caller makes for the flat routed expert: part of the plan cache key and of every
 // program hash. -1: unset (the plan's own choice). The plan itself is fixed: every gate/up core reads its own weight
@@ -41,6 +42,10 @@ struct FlatLayoutOptions {
     // many bytes (8192: Marko Staletovic's 1e2ab798da1). Same math, only the forwarding granularity changes. Default 0
     // (= the source's program).
     uint32_t x_min_piece_bytes = 0;
+    // (bring-up, DeepSeek-V4.1 P1.7) the down weights on each down core's nearest DRAM bank(s) (main #67450's bank
+    // patterns). Default off: core d's block k in bank (d + k) % banks, the layout before #67450 (the model's cached
+    // weight files are laid out so; on changes the layout, so every cache is rebuilt). Values identical either way.
+    bool down_banks_nearest = false;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return x_bf16 ? 2048u : 1088u; }

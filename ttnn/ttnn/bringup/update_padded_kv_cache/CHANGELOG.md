@@ -70,3 +70,55 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
 - What: a 3-way merge per file (base = fork_op.py's mechanical copy of the source @ `6b80daf43e3`, the fork's last sync / fork point, no skipped commits; upstream = the same copy @ `107f838f379` (origin/llk_helper_library); ours = this fork). Merged clean, no conflicts. Taken (1 commit): `19da1202a49` #62567 (`tensor.buffer() != nullptr` -> `tensor.is_allocated()` in validation / asserts).
 - Behaviour: none. The fork's max_grid and ROW_MAJOR row-granular copy merged clean.
 - Files: device/update_padded_kv_cache_device_operation.cpp
+
+### The input row window with tp_axis (deepseek_v41_flash_d_p PB.GAP)
+- What: the tensor form's input row window (`input_row_offset` / `input_rows`, upstream #61236) is accepted with
+  `tp_axis` (validation only; rope / scales / sharded inputs stay refused). No kernel change: the reader's TP source-row
+  mapping already runs on the window's rows (common arg 3 = window_Ht, chunk_local_t = window_Ht / tp) and adds the
+  offset to a row below window_Ht. Calls valid before run the same program (same hash).
+- Why: a packed chunk's served writes (deepseek_v41_flash_d_p tt/compressor.TtServedRows._write_lanes_window) read
+  each segment's rows of one gathered input through the window instead of a ttnn.slice copy a segment (~0.4 ms of host
+  a slice on 32 chips, 31 slices a 4 x 2k chunk); the compressed KV caches are TP-deduped.
+- Measured: window vs slice, bit for bit on every chip of the 8x4 (deepseek_v41_flash_d_p
+  tests/test_cwrite_window_ops.py: bf16 512 tp_axis 1, uint8 192 tp_axis None / 1, starts 69632 / 10608 / 245760, 4
+  segments each: 9 of 9 equal). Fork suite not run (its cases are 2x2 meshes; PACKED_RULES: no fork suites on the 8x4).
+- Needed by: deepseek_v41_flash_d_p PB.GAP
+- Files: device/update_padded_kv_cache_device_operation.cpp
+
+### Upstream sync to source @ `d8954a394ca` (2026-12-01, deepseek_v41_flash_d_p P1.5a): full sync, one program per mesh
+- What: a 3-way merge per file (base = fork_op.py's mechanical copy of the source @ `107f838f379`, the last sync, no
+  skipped commits; upstream = the same copy @ `d8954a394ca` (the rebased main); ours = this fork). Taken (4 commits on
+  the source since the base): `9e451790929` #64703 (one program for the whole mesh: the chip's linearized sp*tp
+  position comes from a compile-time table indexed by the fabric chip id, deepseek_prefill/chip_position, instead of
+  common runtime arg 0; one program per coordinate range, per-chip programs only without fabric routing tables or across
+  fabric meshes; the chip mapping is hashed), `d2ec50872cf` #63855 (`buffer()` -> `mesh_buffer()`), `a06f7c42416`
+  #63526 (programs bound to their MeshDevice: `Program{mesh_device, desc}`), `eaaac823501` #67012 (header moves; the
+  fork had taken these by hand in af502ce8db0, merged clean).
+- Conflicts: none (git merge-file clean on all 5 changed files). By hand: `chip_lookup_table` / `chip_mapping_hash`
+  qualified as `::ttnn::operations::experimental::deepseek_prefill::` (upstream's code called them unqualified from
+  the source namespace; the fork's namespace is `ttnn::operations::bringup`). The kernel include of
+  `chip_position/kernels/chip_position.hpp` stays a path into the source tree (a shared sibling, like the packed fp8
+  layout). Re-introduced spellings: none (`prim::bringup::` is the fork's own isolated prim namespace, as before; no
+  `bringup::bringup`).
+- Kept: the ROW_MAJOR row-granular stripes / cache depth (page_row_unit), the input row window with tp_axis (PB.GAP),
+  max_grid (still passed by deepseek_v41_flash_d_p inside gather-hide regions, tt/cores.dm_grid and the window
+  snapshot's ring grid: a whole-grid program on the 11 x 10 compute sub-device fails, DS41-382; outside regions the
+  model passes None since P1.4). max_grid only narrows the work split's grid; the whole-mesh program is built with it.
+- Behaviour: values unchanged (the same index math; the position is only read from another place). Host: one program
+  for the 32 chips instead of 32 (8x4), so a cached call updates one program's runtime args.
+- Measured (8x4, deepseek_v41_flash_d_p tests/test_upkv_resync.py, held mesh): 10 cases at the model's chunk 8192 /
+  5120 shapes (window KV TP-dedup scalar incl. an in-stripe start, index keys r1 no dedup, ratio-2 compressed KV
+  metadata path incl. the 80-row stripe, a (slot, layer) slab, max_grid 11 x 10) exact vs tests/reference.py on every
+  chip and deterministic; host 20.6 us a cached call (DS41-171 had 114 us a call, per chip programs, in the model).
+  tests/test_cwrite_window_ops.py (window + tp_axis vs slice): pass. Fork regression suite and source-test baselines
+  not re-run (Phase 1 rule: no fork suites on the 8x4; the 2x2 / 2x4 cases need their own meshes); tests/source.yaml
+  keeps its recorded upstream_sha until the baselines are re-recorded on a 2x2 / 2x4 box.
+- Files: device/update_padded_kv_cache_device_operation.cpp (the .hpp merged to no change), device/kernels/dataflow/{cache_dataflow_helpers.hpp,
+  reader_update_padded_kv_cache.cpp, writer_update_padded_kv_cache.cpp}
+
+### Brought to model_bringup (2026-12-01, deepseek_v41_flash_d_p MB.P9)
+- What: the batching branch's Phase 1 step 5a for this fork (16f97f77dbd), brought to model_bringup in MB.P9's one
+  batch (OWNER 2026-11-30 Phase 1 step 9): the entries above taken as is (this fork was byte-identical to the batching branch's before them).
+- Why: one fork state on both branches (op maintenance only; the single-request path runs the same op code at 8192).
+- Needed by: deepseek_v41_flash_d_p MB.P9 (model_bringup)
+- Checked: the MB.P9 gate (every layer's KV writes; cross_branch records vs MB.P1); tests/test_upkv_resync.py on the held mesh.

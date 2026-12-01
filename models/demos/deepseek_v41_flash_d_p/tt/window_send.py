@@ -29,7 +29,7 @@ WINDOW_KV_FORMAT=bf16_tiles (P.26): the same send on a bf16 ROW_MAJOR region (on
 
 ATTN_FUSE=on (P.64, bf16_tiles regions only): ``WindowSend.fused`` adds the window write's local copies to the same
 program, so the chip's own rows reach the region, the ring and the neighbour in one launch (was: ttnn.bringup.
-slice_write into the region, up to 4 x (ttnn.slice + ttnn.bringup.slice_write) into the ring, then the send):
+slice_write into the region, up to 4 x (ttnn.slice + ttnn.experimental.slice_write) into the ring, then the send):
 
     copy kernel      (the second data-movement RISC of the send's core row, cores (0, 0) .. (NC - 1, 0)): rows of the
                      chip's own untilized rows ``rows`` [1, 1, q_rows, 512] -> region rows [128, 128 + q_rows) and
@@ -40,9 +40,8 @@ slice_write into the region, up to 4 x (ttnn.slice + ttnn.bringup.slice_write) i
 
 NC.3 (OWNER 2026-11-27, native C++ port series): both programs run as the native C++ op ttnn.layer_send
 (ttnn/cpp/ttnn/operations/layer_send: the same kernels, moved verbatim to device/kernels; the routes and constants of
-this module, made once into a ttnn.layer_send_plan): no prepare_program / run_prepared on the call path. The Python
-prepared route stays reachable for the op test only (``WindowSend.route = "python"``,
-tests/native/test_native_sends.py).
+this module, made once into a ttnn.layer_send_plan). P1.8 (OWNER 2026-12-01): the Python prepared route is gone with
+ttnn.bringup.prepare_program / run_prepared (``_build`` / ``_build_fused`` keep the programs' Python descriptors).
 """
 
 from __future__ import annotations
@@ -275,7 +274,6 @@ class WindowSend:
     bf16 region [1, 1, rows, 512], one row a page (page_bytes 1024, carry_pages 128): shapes checked in bytes."""
 
     CORE = (0, 0)
-    route = "native"  # NC.3: "python" = the prepared route (tests/native/test_native_sends.py only)
 
     def __init__(self, mesh, pages: int, page_bytes: int, carry_pages: int = PAGES, copy_cores: int = COPY_CORES):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
@@ -442,34 +440,15 @@ class WindowSend:
         for src, dst, n in pieces:
             vals += [int(src), int(dst), int(n)]
         vals += [0] * (3 * RING_PIECES - len(vals))
-        if self.route == "native" and getattr(self, "_hops", None) is not None:  # (DS41-353)
-            if self._nfplan is None:
-                consts = self._consts() + [self.copy_cores, COPY_BATCH, RING_PIECES, WINDOW_ROW0]
-                self._nfplan = native_plan(self.mesh, K_WINDOW_FUSED, self._hops, consts, [self._sem_addr])
-            ttnn.layer_send(io, self._nfplan, vals)
-            return
-        if self._fpp is None:
-            slots = [(1, 7 + j) for j in range(3 * RING_PIECES)]
-            self._fpp = ttnn.bringup.prepare_program(self._build_fused(region, tail, rows, ring), io, slots)
-            # per chip: the send's region / tail / rows, each copy core's rows / region / ring and its value slots
-            want = self.n * (3 + 3 * self.copy_cores + 3 * RING_PIECES * self.copy_cores)
-            assert (
-                self._fpp.patch_count == want
-            ), f"window write: {self._fpp.patch_count} patched slots, {want} expected"
-        ttnn.bringup.run_prepared(self._fpp, io, vals)
+        if self._nfplan is None:
+            consts = self._consts() + [self.copy_cores, COPY_BATCH, RING_PIECES, WINDOW_ROW0]
+            self._nfplan = native_plan(self.mesh, K_WINDOW_FUSED, self._hops, consts, [self._sem_addr])
+        ttnn.layer_send(io, self._nfplan, vals)
 
     def __call__(self, region: ttnn.Tensor, tail: ttnn.Tensor) -> None:
         assert self._geom(region) == [self.pages, self.page_bytes], (region.shape, self.pages)
         assert self._geom(tail) == [self.carry, self.page_bytes], tail.shape
         io = [region, tail]
-        if self.route == "native" and getattr(self, "_hops", None) is not None:  # (DS41-353)
-            if self._nplan is None:
-                self._nplan = native_plan(self.mesh, K_WINDOW, self._hops, self._consts(), [self._sem_addr])
-            ttnn.layer_send(io, self._nplan, [])
-            return
-        if self._pp is None:
-            self._pp = ttnn.bringup.prepare_program(self._build(region, tail), io)
-            # one region slot and one tail slot a chip: anything else matched a frozen value
-            assert self._pp.patch_count == 2 * self.n, f"window send: {self._pp.patch_count} patched slots"
-        # (looked up on ttnn.bringup at each call: the bring-up capture wraps run_prepared, F201)
-        ttnn.bringup.run_prepared(self._pp, io)
+        if self._nplan is None:
+            self._nplan = native_plan(self.mesh, K_WINDOW, self._hops, self._consts(), [self._sem_addr])
+        ttnn.layer_send(io, self._nplan, [])

@@ -146,7 +146,8 @@ nb::object grouped_matmul_returning_output(
     uint32_t w_inflight,
     uint32_t x_ahead,
     bool one_group,
-    const std::vector<std::string>& diag) {
+    const std::vector<std::string>& diag,
+    bool concat_out) {
     std::optional<Tensor> output;
     {
         nb::gil_scoped_acquire gil;
@@ -169,7 +170,8 @@ nb::object grouped_matmul_returning_output(
         w_inflight,
         x_ahead,
         one_group,
-        diag);
+        diag,
+        concat_out);
     nb::gil_scoped_acquire gil;
     return output_tensor.is_none() ? nb::cast(std::move(y)) : nb::borrow(output_tensor);
 }
@@ -203,9 +205,11 @@ void bind_grouped_matmul_operation(nb::module_& mod) {
             x_ahead (int): bank path: x blocks the sender reads ahead (default 1, <= min(3, depth - 1)).
             one_group (bool): bank path: one kernel group for every core width (default False).
             diag (tuple of str): diagnostic stubs "no_w", "no_x", "no_compute" (timing probes only: wrong output).
+            concat_out (bool): the output [1, 1, M, G N], group g at columns g N .. (g + 1) N - 1 (nlp_concat_heads
+                of the [1, G, M, N] output, written directly: the same tiles; default False).
 
         Returns:
-            ttnn.Tensor: [1, G, M, N], TILE.
+            ttnn.Tensor: [1, G, M, N] ([1, 1, M, G N] with concat_out), TILE.
 
         Raises:
             AssertionError: an input outside the op's layout (e.g. "w_layout needs the bank tensor").
@@ -226,7 +230,8 @@ void bind_grouped_matmul_operation(nb::module_& mod) {
         nb::arg("w_inflight") = 1u,
         nb::arg("x_ahead") = 1u,
         nb::arg("one_group") = false,
-        nb::arg("diag") = std::vector<std::string>{});
+        nb::arg("diag") = std::vector<std::string>{},
+        nb::arg("concat_out") = false);
 }
 
 }  // namespace ttnn::operations::grouped_matmul

@@ -141,9 +141,9 @@ namespace ttnn::prim::bringup {
 
 Tensor moe_block_tail(
     const ttnn::operations::bringup::moe_block::moe_tail::MoETailParams& params,
-    ttnn::operations::bringup::moe_block::moe_tail::MoETailInputs inputs) {
+    const ttnn::operations::bringup::moe_block::moe_tail::MoETailInputs& inputs) {
     using OperationType = ttnn::operations::bringup::moe_block::moe_tail::MoETailDeviceOperation;
-    return ttnn::device_operation::launch<OperationType>(params, std::move(inputs));
+    return ttnn::device_operation::launch<OperationType>(params, inputs);
 }
 
 }  // namespace ttnn::prim::bringup

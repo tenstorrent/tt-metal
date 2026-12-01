@@ -1,15 +1,29 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""FIX.15 (agent rule 18, owner 2026-10-30): the Tensix-core cap of one op on a Galaxy (setting MAX_WORKER_CORES).
+"""Agent rule 18 (OWNER 2026-12-01, replaces every earlier wording; FIX.15, P1.4, P1.6d): on a Galaxy AT MOST
+MAX_WORKER_CORES (110, 11 x 10) Tensix cores of a chip run MATMUL compute at the same time. Nothing else is capped: a
+fused op's non-matmul roles may use the full 12 x 10 grid.
 
-The Galaxy chassis' power supply trips when a chip's current rises too fast (di/dt); the full 12 x 10 = 120-core grid
-can do it, so no MATMUL may run on more than MAX_WORKER_CORES (110) cores of a chip there (owner 2026-11-18: the rule
-is the matmuls'). Every op of the model that picks a core grid takes it from here: the matmul program configs
-(tt/mm_configs.py: ``worker_grid``), the bring-up forks (their ``max_grid`` option: ``max_grid``; a fork's
-``sub_core_grids``: ``mm_cores``), all at MAX_WORKER_CORES; the stock non-matmul ops with a ``sub_core_grids`` option
-(``sub_cores``) at NONMM_MAX_CORES (the full grid by default).
-Off a Galaxy (or MAX_WORKER_CORES=0) ``max_grid`` / ``sub_cores`` are None: every call is the one it was.
+The Galaxy chassis' power supply trips on a matmul's current step (di/dt), so on a Galaxy:
+- matmul programs stay within MAX_WORKER_CORES: the matmul program configs (tt/mm_configs.py: ``worker_grid``,
+  11 x 10) and grouped_matmul (``max_grid``);
+- a fused op caps ONLY the cores that run its matmul phases. Where every core of the op runs a matmul phase (sparse_sdpa,
+  rms_norm's combine, mhc_pre's projection, mhc_post with stats, the RoPE fork: llama's x @ trans_mat on every
+  core), the op runs on ``max_grid`` / ``mm_cores``; where the roles sit on different cores (ring_indexer_score_dsa:
+  the score cores vs its all-gather workers) only the matmul cores are held to max_grid (CORE_CAPS=matmul:
+  indexer.score_config's ccl_beyond_grid puts the workers in the 12th column). The MoE block (ttnn.bringup.moe_block)
+  has no cap of its own since P1.7: main's plans keep its matmul cores within 110 (routed experts 48 gate/up + 32 down,
+  the head's shared expert <= 11 x 10 engines) and place its other roles on the whole grid;
+- everything else runs on the full grid: the stock non-matmul ops at NONMM_MAX_CORES (``sub_cores``, the full grid by
+  default), the data-movement forks and the model's own data-movement ops at ``dm_grid`` (None: the op's whole grid;
+  DM_GRID=capped: max_grid, the grids before P1.4), the non-matmul mHC forks at ``nonmm_grid`` (CORE_CAPS=op: max_grid,
+  the grids before P1.6d). The index top-k (no matmul) stays on mm_cores: its tie order depends on its core count at
+  L20's candidate pool (DS41-427).
+The three cap-only forks
+(nlp_concat_heads, slice_write, nlp_create_q_heads_split) are retired: ``slice_write`` / ``concat_heads`` /
+``q_heads_split`` here call the stock ops. Off a Galaxy (or MAX_WORKER_CORES=0) ``max_grid`` / ``sub_cores`` /
+``dm_grid`` are None: every call is the one it was.
 
 ``init_caps(mesh)`` (model / module construction, tt/common.compute_config) records the mesh, so ``sub_cores()`` with no
 argument answers for it; with a tensor or a mesh it answers for that device."""
@@ -37,8 +51,9 @@ def is_galaxy() -> bool:
 
 
 def max_worker_cores(mesh) -> int:
-    """Setting MAX_WORKER_CORES (FIX.15, agent rule 18): the most Tensix cores of a chip one op may run on. The
-    setting on a Galaxy, the full compute grid elsewhere (or with MAX_WORKER_CORES=0)."""
+    """Setting MAX_WORKER_CORES (FIX.15, agent rule 18): the most Tensix cores of a chip that may run matmul compute
+    at the same time (an op's other roles are not capped). The setting on a Galaxy, the full compute grid elsewhere (or
+    with MAX_WORKER_CORES=0)."""
     g = mesh.compute_with_storage_grid_size()
     full = g.x * g.y
     cap = int(settings.get("MAX_WORKER_CORES"))
@@ -116,6 +131,57 @@ def max_grid(dev=None):
     """The ``max_grid`` option of the bring-up forks (FIX.15, MAX_WORKER_CORES) for a mesh or a tensor on it: the
     capped grid, or None where no cap applies (the op's whole grid, the call as before)."""
     return _caps(dev)[0]
+
+
+def dm_grid(dev=None):
+    """The ``max_grid`` of a DATA-MOVEMENT fork or of one of the model's own data-movement ops (P1.4, owner 2026-11-30:
+    main's convention, matmuls only are capped): None (the op's whole grid, 12 x 10 on the Galaxy). DM_GRID=capped:
+    max_grid everywhere (the behaviour before P1.4). None wherever no cap applies. (model_bringup has no gather-hide
+    regions: the batching branch's in-region answer is not here.)"""
+    g = _caps(dev)[0]
+    if g is None or settings.get("DM_GRID") == "capped":
+        return g
+    return None
+
+
+def nonmm_grid(dev=None):
+    """The ``max_grid`` of a bring-up fork with NO matmul phase that was capped as a whole before P1.6d (mhc_pre_xing in
+    every mode, plain mhc_post): CORE_CAPS=matmul (agent rule 18, owner 2026-12-01): ``dm_grid`` (the whole grid);
+    CORE_CAPS=op: max_grid (the grids before P1.6d). These forks
+    split independent units (token rows, y column tiles, elements) over their cores: the same bytes on any grid."""
+    if settings.get("CORE_CAPS") == "op":
+        return max_grid(dev)
+    return dm_grid(dev)
+
+
+def rope_grid(dev=None):
+    """The ``max_grid`` of the RoPE fork (ttnn.bringup.rotary_embedding_indexed, plain and chain modes): its compute is
+    llama's rotary kernel, ``matmul_tiles(x, trans_mat)`` on every core of the op, so the whole op is a matmul program
+    under agent rule 18 (owner 2026-12-01): CORE_CAPS=matmul: max_grid (11 x 10 on a Galaxy); CORE_CAPS=op: dm_grid
+    (P1.4's whole grid, 120 matmul cores on a Galaxy). Rows are independent: the same bytes on any grid."""
+    if settings.get("CORE_CAPS") == "op":
+        return dm_grid(dev)
+    return max_grid(dev)
+
+
+def slice_write(src: ttnn.Tensor, dst: ttnn.Tensor, begins, ends, steps) -> None:
+    """ttnn.experimental.slice_write (P1.4: the cap-only fork ttnn.bringup.slice_write retired; the stock op on the
+    whole grid)."""
+    ttnn.experimental.slice_write(src, dst, begins, ends, steps)
+
+
+def concat_heads(x: ttnn.Tensor, memory_config=None) -> ttnn.Tensor:
+    """ttnn.experimental.nlp_concat_heads(x) [B, H, S, W] -> [B, 1, S, H W] (P1.4: the cap-only fork retired; the stock
+    op on the whole grid)."""
+    return ttnn.experimental.nlp_concat_heads(x, memory_config=memory_config)
+
+
+def q_heads_split(x: ttnn.Tensor, num_heads: int, split_head_dim: int, memory_config=None):
+    """ttnn.experimental.nlp_create_q_heads_split (P1.4: the cap-only fork retired; the stock op on the whole grid),
+    -> (nope, rope). Not on the ROPE_CHAINS=on paths."""
+    return ttnn.experimental.nlp_create_q_heads_split(
+        x, num_heads=num_heads, split_head_dim=split_head_dim, memory_config=memory_config
+    )
 
 
 def mm_cores(dev=None):

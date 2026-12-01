@@ -791,3 +791,4 @@
   bringup-engineer.md rule 18 + native-C++ rule, perf_guide.md; identical otherwise). QUEUED MB.P9 (port P1.3-P1.8 incl.
   P1.6d, the thin MoE fork, the 8192 tables keyed by chunk; gate: record mb_p9_5120 vs mb_p1_5120, accuracy rung last,
   5120 ladder, cold no-rebuild) and MB.P9x (record mb_p9_8192). Note with the batching decisions. validate: valid.
+- 12:4x MB.P9 launched (resume --until MB.P9x) while the owner decides on the reset (MB.P9 starts with agent coding; pause / abort cleanly if the owner resets).

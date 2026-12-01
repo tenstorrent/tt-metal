@@ -7,8 +7,8 @@ on random rows, every chip, byte for byte; and the host us a call of both.
 Per case (ring pieces as tt/attention.WindowRing.plan makes them: none, one whole, two, a wrap, four): every chip its
 own random bf16 rows [1, 1, q_rows, 512] (q_rows = chunk / chips), LAYERS layers each with its own region
 [1, 1, 128 + q_rows, 512], kept tail [1, 1, 128, 512] and ring [1, 1, 192, 512] (random starting bytes).
-legacy = ttnn.bringup.slice_write of the rows into region row 128, per ring piece ttnn.slice (unless the whole rows)
-+ ttnn.bringup.slice_write, then WindowSend (the send of the region's last 128 rows); on = WindowSend.fused. The
+legacy = ttnn.experimental.slice_write of the rows into region row 128, per ring piece ttnn.slice (unless the whole rows)
++ ttnn.experimental.slice_write, then WindowSend (the send of the region's last 128 rows); on = WindowSend.fused. The
 two sides start from the same bytes; every chip's region, tail and ring must be equal after each call, and the region
 / tail must hold what the send defines (chip q + 1's carry = chip q's last 128 rows; chip 0's = the last chip's old
 tail; the last chip's new tail = its own last 128 rows).
@@ -62,10 +62,7 @@ def _host(t):
 
 
 def _legacy(send, rows, region, tail, ring, pieces, q_rows):
-    from models.demos.deepseek_v41_flash_d_p.tt.cores import max_grid
-
-    ttnn.bringup.slice_write(rows, region, [0, 0, W, 0], [1, 1, W + q_rows, 512], [1, 1, 1, 1], max_grid=max_grid())
-    grid = ttnn.CoreCoord(8, 1)
+    ttnn.experimental.slice_write(rows, region, [0, 0, W, 0], [1, 1, W + q_rows, 512], [1, 1, 1, 1])
     cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
     for r, slot, take in pieces:
         whole = r == 0 and take == q_rows
@@ -74,7 +71,7 @@ def _legacy(send, rows, region, tail, ring, pieces, q_rows):
             if whole
             else ttnn.slice(rows, [0, 0, r, 0], [1, 1, r + take, 512], memory_config=DRAM, sub_core_grids=cores)
         )
-        ttnn.bringup.slice_write(piece, ring, [0, 0, slot, 0], [1, 1, slot + take, 512], [1, 1, 1, 1], max_grid=grid)
+        ttnn.experimental.slice_write(piece, ring, [0, 0, slot, 0], [1, 1, slot + take, 512], [1, 1, 1, 1])
         if not whole:
             ttnn.deallocate(piece)
     send(region, tail)

@@ -195,7 +195,27 @@ ttnn::Tensor ring_indexer_score_dsa(
     bool block_max_pin = false,
     // Bring-up fork (P.31): natural_query_blocks with the queries' own rows per SP rank; 0 = block_cyclic_chunk_local.
     uint32_t natural_query_rows = 0,
+    // Bring-up fork (PB.3A, packed prefill): one lane [lo, hi) of the chunk's tokens (operation_attributes_t); hi 0 =
+    // off.
+    uint32_t natural_query_lane_lo = 0,
+    uint32_t natural_query_lane_hi = 0,
+    // Bring-up fork (PB.3A): one ring call over every lane of a packed chunk (operation_attributes_t::lane_rows).
+    uint32_t lane_rows = 0,
+    const std::vector<uint32_t>& lane_starts = {},
+    const std::vector<uint32_t>& lane_kv_lens = {},
+    const std::vector<uint32_t>& lane_buffer = {},
+    const std::vector<ttnn::Tensor>& k_extra = {},
+    const std::vector<ttnn::Tensor>& k_local_extra = {},
+    // Bring-up fork (PB.3M): each lane buffer gathered to its own lanes' extent (operation_attributes_t).
+    bool lane_own_extent = false,
+    // Bring-up fork (PB.7C): per-device query-row ranges (operation_attributes_t::lane_ranges); empty = off.
+    const std::vector<uint32_t>& lane_ranges = {},
+    // Bring-up fork (PB.KR): every shard of the keys already in k (operation_attributes_t::keys_gathered).
+    bool keys_gathered = false,
     // Bring-up fork (PB.FBM): block maxes on the compute kernel (operation_attributes_t::block_max_compute).
-    bool block_max_compute = false);
+    bool block_max_compute = false,
+    // cluster_axis=None only: the mesh axis outermost in the K-ownership / causal rank order. 0 = row-major,
+    // 1 = column-major. Pass the SP axis when Q, K and the cache are SP-major.
+    uint32_t full_mesh_outer_axis = 0);
 
 }  // namespace ttnn::experimental::bringup
