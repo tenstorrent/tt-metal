@@ -22,7 +22,7 @@ Pairs (ddds left, dddd right; same seed and frames; x264 veryfast crf 17, no sha
 
 New numbers:
 - VBench, 3 clips an arm, same seeds: ddds and all dense read alike on subject consistency and imaging quality (within 0.25%). On background consistency all dense is 1.17% under ddds at 1344x768 (0.918 against 0.929), past the 1% line written for "not worse", and 0.23% under at 1024x768, inside it. So VBench does not rate ddds worse than dense, and does not back all dense at 1344x768: a miss, reported as one.
-- Why all dense is still put forward: that VBench dimension does not see this shimmer. It rates task #1066's 8-forward all-dense clips and its ddds clips the same (0.937 against 0.936), while shimmer_p90 reads those frames 0.043 against 0.066 and you told the two pages apart by eye. What the 1.17% is, I did not find; the background measure and the stills show the same steady scene in both arms.
+- Why all dense is still put forward: that VBench dimension does not see this shimmer. It rates task #1066's 8-forward all-dense clips and its ddds clips the same (0.937 against 0.936), while shimmer_p90 reads those frames 0.043 against 0.066, the step you saw between the two pages. What the 1.17% is, I did not find; the background measure and the stills show the same steady scene in both arms.
 - First pass, ddds against dddd: PSNR 35.5-38.5 dB, PCC 0.995-0.998, audio cosine 0.96-0.99. The same clip but for fine detail; the sound is alike.
 - Background stability: no arm swims. Every counted pair is inside (ratios 0.92 to 1.16 on the full frame).
 - An AI look at stills and flicker maps (it decides nothing): on the hedgehog clips the flicker sits on the edges of the pots, leaves and shelf uprights, lighter in dddd than in ddds; dddd, 6 dense and the 8-forward clip look alike. The alley clip reads high in every arm, the 8-forward clip included, because the camera travels past the barred wall: it is a poor judge of shimmer. Judge on the hedgehog pairs.
@@ -50,7 +50,8 @@ SUMMARY = (
     "like-for-like: every comparison at one size, one export (x264 veryfast crf 17, no sharpen; the page split at ultrafast crf 20 on every row), the same seeds (hedgehog 42, 43, alley 6) and 243 frames; "
     "each row names its attention mode (ddds, dddd, dddddd); the 1024x768 arms against the 8-forward clip are a cross-size reading (its centre crop).\n"
     "Said plainly: the stills step and two single-frame grabs ran beside the post job outside fasth3-cpu's per-task lock (nice 19, CPUs 16-23, 2 threads, under a minute). "
-    "Scratch folder removed; tp-commit --check lists none of this task's files."
+    "Scratch folder removed; tp-commit --check lists none of this task's files (commit 77e73efb5c1e and the one after it on fasth3-opt). "
+    "The VBench result note and the receipt of obligation o364 were sent at 04:27 PST; no ttp notify was used; no job of this task runs."
 )
 
 OUT = {
