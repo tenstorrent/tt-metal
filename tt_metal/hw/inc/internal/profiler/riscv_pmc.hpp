@@ -15,13 +15,15 @@ constexpr uint16_t RISCV_PMC_EVENTS_PROFILER_ID = 9094;  // (mhpmevent4 << 32) |
 constexpr uint16_t RISCV_PMC_COUNTS_UPPER_PROFILER_ID = 9095;  // (pmc6 << 32) | pmc5
 constexpr uint16_t RISCV_PMC_EVENTS_UPPER_PROFILER_ID = 9096;  // (mhpmevent6 << 32) | mhpmevent5
 
-// Blackhole Tensix cores run the hook in the kernel entry because their firmware regions are fixed.
-#if defined(ARCH_BLACKHOLE) && !defined(FW_BUILD) && !defined(DISPATCH_KERNEL) && \
-    (defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_TRISC))
+// Tensix and Quasar cores wrap kernel_main() / run_kernel() in their kernel entry; Quasar DM0 runs no kernel, so its
+// firmware wraps the launch from the TRISC release to the dataflow-buffer drain.
+#if (defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)) && !defined(FW_BUILD) && !defined(DISPATCH_KERNEL) && \
+    (defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_TRISC) ||             \
+     defined(COMPILE_FOR_DM))
 #define RISCV_PMC_CORE 1
 #elif defined(ARCH_BLACKHOLE) && defined(FW_BUILD) && defined(COMPILE_FOR_AERISC)
 #define RISCV_PMC_CORE 1
-#elif defined(ARCH_QUASAR) && defined(FW_BUILD) && (defined(COMPILE_FOR_TRISC) || defined(COMPILE_FOR_DM))
+#elif defined(ARCH_QUASAR) && defined(FW_BUILD) && defined(COMPILE_FOR_DM)
 #define RISCV_PMC_CORE 1
 #endif
 

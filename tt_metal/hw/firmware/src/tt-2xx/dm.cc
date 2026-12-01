@@ -623,9 +623,7 @@ extern "C" uint32_t _start1() {
         {
             // Profiler FW zone for subordinate DMs (DM1-DM7).
             DeviceZoneScopedMainN("DM-FW");
-            RiscvPmcBegin();
             auto stack_free = reinterpret_cast<uint32_t (*)()>(kernel_lma)();
-            RiscvPmcEnd();
 
             record_stack_usage(stack_free);
         }
