@@ -15,6 +15,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "impl/metal2_host_api/program_spec/collection/collect_metadata.hpp"
 #include "impl/metal2_host_api/program_spec/construction/kernel_lowering.hpp"
+#include "impl/metal2_host_api/program_spec/construction/resource/resource.hpp"
 #include "impl/metal2_host_api/program_spec/construction/processor_assignment/processor_assignment.hpp"
 #include "impl/metal2_host_api/program_spec/construction/resource/resource.hpp"
 #include "impl/program/program_impl.hpp"
@@ -45,6 +46,9 @@ Program BuildProgram(
 
     // Step 3: Construct Kernels and add them to the Program
     AddKernels(spec, collected, risc_masks, resources, hal, *program_impl);
+
+    // Step 4: Add the kernels of each fabric mux, which the runtime runs on the mux's node
+    AddFabricMuxKernels(spec, resources.fabric_muxes, *program_impl);
 
     return Program(std::move(program_impl));
 }

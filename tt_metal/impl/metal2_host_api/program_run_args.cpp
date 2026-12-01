@@ -1102,11 +1102,12 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
     };
 
     // Patch every per-node RTA section that the framework (not the user) fills: the per-node
-    // TensorBinding section, then the fabric connection section. Shared by the main kernel_run_args loop and the
-    // binding-only second pass.
+    // TensorBinding section, then the fabric connection section, then the fabric mux section. Shared by the main
+    // kernel_run_args loop and the binding-only second pass.
     auto patch_framework_rtas = [&tensor_by_param](Kernel& kernel, std::string_view kernel_name) {
         PatchPerNodeBindingRtas(kernel, tensor_by_param, kernel_name, /*require_all=*/true);
         kernel.write_fabric_connection_runtime_args();
+        kernel.write_fabric_mux_runtime_args();
     };
 
     // Install a kernel's assembled CRTA buffer. set_common_runtime_args allocates storage but fatals
@@ -1362,7 +1363,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         const auto& scratchpad_handles = kernel->scratchpad_binding_handles();
         const auto& global_semaphore_handles = kernel->global_semaphore_binding_handles();
         if (binding_handles.empty() && scratchpad_handles.empty() && global_semaphore_handles.empty() &&
-            kernel->fabric_connection_binding_handles().empty()) {
+            kernel->fabric_connection_binding_handles().empty() && kernel->fabric_mux_binding_handles().empty()) {
             continue;  // No bindings => nothing to supply; no CRTA dispatch buffer needed.
         }
         // Binding-only kernel: its CRTA buffer is exactly the binding sections (it has

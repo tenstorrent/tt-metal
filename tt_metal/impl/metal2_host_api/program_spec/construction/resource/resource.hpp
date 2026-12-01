@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -15,6 +16,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -328,6 +330,61 @@ FabricConnectionBindingsForKernel ResolveFabricConnectionBindingsForKernel(
     const KernelSpec& kernel, const FabricConnectionsBySpec& connections, uint32_t fabric_connection_base_rta_word);
 
 // ----------------------------------------------------------------------------
+// Fabric muxes (fabric_mux.cpp)
+// ----------------------------------------------------------------------------
+
+// A kernel that the runtime runs on the node of a fabric mux.
+struct FabricMuxKernel {
+    std::string source_path;
+    DataMovementConfig config;
+    // The kernel's runtime args on the mux node, with the first device's router connection words.
+    std::vector<uint32_t> runtime_args;
+    // The router connection words within runtime_args, on each device; absent if the kernel has no router connection.
+    std::optional<FabricConnectionBindingHandle> router_connection;
+};
+
+// One FabricMuxSpec resolved for the Program.
+struct ResolvedFabricMux {
+    uint32_t version = 1;  // 1 or 2
+    uint32_t num_buffers_per_channel = 0;  // the FabricMuxSpec's num_buffers_per_channel
+    // The size of the mux's map, which the runtime reserves in program-local L1 on the mux node.
+    uint32_t map_size_bytes = 0;
+    // The kernels of the mux, in the order that the runtime adds them.
+    std::vector<FabricMuxKernel> kernels;
+    // The number of mux client words on every node of a client kernel.
+    uint32_t client_words_per_node = 0;
+    // The mux client words of each node of each client kernel: the args of the node's channel.
+    std::unordered_map<KernelSpecName, std::unordered_map<NodeCoord, std::vector<uint32_t>>> client_words;
+};
+using FabricMuxesBySpec = std::unordered_map<experimental::FabricMuxSpecName, ResolvedFabricMux>;
+
+// Resolve each fabric mux of `spec` on each device of `devices`: its target, its link and its kernels, with one
+// channel for each node of each client kernel.
+// precondition: the spec passed ValidateProgramSpec, and `devices` is in the shape of `mesh_device`.
+// side-effect: adds the mux and client semaphores to `program_impl`, and claims the muxes' links in `link_usage`.
+FabricMuxesBySpec RegisterFabricMuxes(
+    distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinateRange& devices,
+    const ProgramSpec& spec,
+    const CollectedSpecData& collected,
+    FabricLinkUsage& link_usage,
+    detail::ProgramImpl& program_impl);
+
+// Per-kernel resolved fabric mux bindings: one section of per-node RTA words, one block per binding in declaration
+// order, starting at fabric_mux_base_rta_word.
+struct FabricMuxBindingsForKernel {
+    std::vector<FabricMuxBindingHandle> handles;
+    uint32_t section_words = 0;
+};
+
+FabricMuxBindingsForKernel ResolveFabricMuxBindingsForKernel(
+    const KernelSpec& kernel, const FabricMuxesBySpec& muxes, uint32_t fabric_mux_base_rta_word);
+
+// Adds the kernels of each fabric mux of `spec` to `program_impl`, on the mux's node, after the Program's own kernels.
+// side-effect: adds the mux kernels, and the program-local L1 of each mux's map, to `program_impl`.
+void AddFabricMuxKernels(const ProgramSpec& spec, const FabricMuxesBySpec& muxes, detail::ProgramImpl& program_impl);
+
+// ----------------------------------------------------------------------------
 // Drivers (resource.cpp)
 // ----------------------------------------------------------------------------
 
@@ -347,6 +404,7 @@ struct ProgramResources {
     PrefetcherPipeHandlesByKernel prefetcher_pipes;
     SemaphoreHandles semaphores;
     FabricConnectionsBySpec fabric_connections;
+    FabricMuxesBySpec fabric_muxes;
     WatcherNodeRanges watcher_node_ranges;
 };
 

@@ -332,6 +332,21 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
             fabric_connection_entries.push_back({name, rta_word, num_targets});
         });
 
+    // Fabric mux bindings: in user-specified order (matches Kernel::compute_hash), split by the version of the mux.
+    struct FabricMuxEntry {
+        string name;
+        uint32_t rta_word;
+        uint32_t num_buffers_per_channel;
+    };
+    vector<FabricMuxEntry> fabric_mux_v1_entries;
+    vector<FabricMuxEntry> fabric_mux_v2_entries;
+    settings.process_fabric_mux_binding_handles(
+        [&fabric_mux_v1_entries, &fabric_mux_v2_entries](
+            const string& name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_channel) {
+            (version == 1 ? fabric_mux_v1_entries : fabric_mux_v2_entries)
+                .push_back({name, rta_word, num_buffers_per_channel});
+        });
+
     // PrefetcherPipe bindings: sorted by name for a deterministic header (Kernel::compute_hash
     // hashes them in binding order; both orders carry the same set, so the cache key is stable).
     struct PipeEntry {
@@ -411,6 +426,8 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     // Included unconditionally for the `get_token_if_present()` helper of the fabric namespace. The kernel includes the
     // fabric connection headers itself.
     content << "#include \"api/dataflow/fabric_connection_binding_token.h\"\n";
+    // Likewise for the `get_token_if_present()` helpers of the fabric_mux namespaces.
+    content << "#include \"api/dataflow/fabric_mux_binding_token.h\"\n";
 
     if (!tensor_binding_sequence_entries.empty()) {
         content << "#include <tuple>\n";
@@ -565,6 +582,21 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     }
     emit_programmatic_binding_token_getter(content, fabric_connection_entries, "FabricConnectionBindingToken");
     content << "}  // namespace fabric\n";
+
+    content << "namespace fabric_mux {\n";
+    const auto emit_fabric_mux_version =
+        [&content](string_view version, const vector<FabricMuxEntry>& entries, string_view token_type) {
+            content << "namespace " << version << " {\n";
+            for (const auto& entry : entries) {
+                content << "constexpr " << token_type << " " << entry.name << "{" << entry.rta_word << "u, "
+                        << entry.num_buffers_per_channel << "u};\n";
+            }
+            emit_programmatic_binding_token_getter(content, entries, token_type);
+            content << "}  // namespace " << version << "\n";
+        };
+    emit_fabric_mux_version("v1", fabric_mux_v1_entries, "FabricMuxV1BindingToken");
+    emit_fabric_mux_version("v2", fabric_mux_v2_entries, "FabricMuxV2BindingToken");
+    content << "}  // namespace fabric_mux\n";
 
     write_file(path, content.str());
 }

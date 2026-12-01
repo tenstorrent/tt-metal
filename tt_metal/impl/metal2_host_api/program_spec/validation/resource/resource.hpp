@@ -97,6 +97,13 @@ void ValidateFabricConnectionsSpec(const experimental::FabricConnectionsSpec& co
 void ValidateFabricConnectionBindings(const KernelSpec& kernel, tt::ARCH arch);
 void ValidateFabricConnectionsUsed(const ValidationContext& ctx);
 
+// fabric_mux.cpp
+void ValidateFabricMuxSpec(const experimental::FabricMuxSpec& mux);
+void ValidateFabricMuxBindings(const KernelSpec& kernel, tt::ARCH arch);
+void ValidateFabricMuxesUsed(const ValidationContext& ctx);
+// No kernel, semaphore or DataflowBuffer of the Program is on a mux node, and each mux has a node of its own.
+void ValidateFabricMuxNodes(const ValidationContext& ctx);
+
 // tensor.cpp
 void ValidateTensorBindings(const KernelSpec& kernel);
 void ValidateTensorParametersUsed(const ValidationContext& ctx);

@@ -237,7 +237,7 @@ std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_compile_time_main_args(
         static_cast<uint32_t>(num_iters_between_teardown_checks_),
         core_type_index_,
         (uint32_t)wait_for_fabric_endpoint_ready,
-        static_cast<uint32_t>(in_program_local_l1_),
+        l1_placement_compile_time_arg(),
         program_local_l1_cb_index_,
         l1_base_semaphore_id_};
 }
@@ -523,6 +523,21 @@ void FabricMuxConfig::place_in_program_local_l1(
     in_program_local_l1_ = true;
     program_local_l1_cb_index_ = placement.cb_index;
     l1_base_semaphore_id_ = placement.l1_base_semaphore_id;
+}
+
+uint32_t FabricMuxConfig::place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id) {
+    const uint32_t map_size = validate_program_local_l1_placement();
+    in_program_local_l1_ = true;
+    l1_base_in_common_runtime_arg_ = true;
+    l1_base_semaphore_id_ = l1_base_semaphore_id;
+    return map_size;
+}
+
+uint32_t FabricMuxConfig::l1_placement_compile_time_arg() const {
+    if (!in_program_local_l1_) {
+        return 0;
+    }
+    return l1_base_in_common_runtime_arg_ ? 2 : 1;
 }
 
 bool FabricMuxConfig::is_in_program_local_l1() const { return in_program_local_l1_; }
