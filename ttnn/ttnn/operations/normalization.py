@@ -410,9 +410,19 @@ def find_max_tile_span(W, group_size, tile_width):
     return max_tile_span
 
 
-# TODO(group_norm generated op): attach the golden function to ``ttnn.group_norm`` once the generated
-# op is bound (native group_norm and its packed-gamma/beta golden were deleted). Plain (C,) gamma/beta:
-#     torch.nn.functional.group_norm(x.permute(0, 3, 1, 2), num_groups, weight, bias, eps).permute(0, 2, 3, 1)
+def _golden_function_group_norm(input_tensor, num_groups, *, epsilon=1e-12, weight=None, bias=None, **_):
+    import torch
+
+    def flat(parameter):
+        return None if parameter is None else parameter.reshape(-1).float()
+
+    output = torch.nn.functional.group_norm(
+        input_tensor.permute(0, 3, 1, 2).float(), num_groups, flat(weight), flat(bias), eps=epsilon
+    )
+    return output.permute(0, 2, 3, 1)
+
+
+ttnn.attach_golden_function(ttnn.group_norm, golden_function=_golden_function_group_norm)
 
 
 __all__ = []

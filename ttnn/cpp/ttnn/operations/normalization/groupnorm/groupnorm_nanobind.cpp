@@ -4,6 +4,7 @@
 
 #include "groupnorm_nanobind.hpp"
 
+#include <exception>
 #include <optional>
 
 #include <nanobind/nanobind.h>
@@ -14,21 +15,171 @@
 #include <cstdint>
 
 #include "ttnn/device.hpp"
+#include "ttnn-nanobind/bind_function.hpp"
+#include "device/groupnorm_device_operation.hpp"
+#include "device/groupnorm_planner.hpp"
+#include "device/groupnorm_program_factory.hpp"
+#include "groupnorm.hpp"
 #include "groupnorm_grid_utils.hpp"
 #include "groupnorm_input_mask.hpp"
 
 namespace ttnn::operations::normalization::detail {
 
 namespace {
+
+namespace gn = ttnn::operations::normalization::group_norm;
+
+// Every support refusal reaches Python as the builtin NotImplementedError; structural errors stay ValueError
+// (std::invalid_argument). Any other exception falls through to the next translator.
+void translate_group_norm_refusal(const std::exception_ptr& exception, void* /*payload*/) {
+    try {
+        std::rethrow_exception(exception);
+    } catch (const gn::SupportRefusal& refusal) {
+        PyErr_SetString(PyExc_NotImplementedError, refusal.what());
+    } catch (const gn::PlanNotImplemented& refusal) {
+        PyErr_SetString(PyExc_NotImplementedError, refusal.what());
+    } catch (...) {
+        throw;
+    }
+}
+
+// The planner group_norm runs, without a launch: raises the op's refusals, returns the solved plan's scalars. Tests
+// use it to check which residency regime a shape lands in.
+nb::dict plan_group_norm(
+    const Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    bool inplace,
+    const std::optional<MemoryConfig>& memory_config) {
+    gn::GroupNormParams params =
+        gn::check_support(input_tensor, num_groups, weight, bias, epsilon, inplace, memory_config);
+    const std::optional<Tensor> no_output;
+    params.l1_budget = gn::l1_budget_before_output(input_tensor, no_output);
+    const gn::GroupNormInputs tensors{.input = input_tensor, .gamma = weight, .beta = bias, .output = no_output};
+    const gn::planner::Plan& plan = gn::planner::solve_plan(gn::plan_inputs(params, tensors));
+
+    nb::dict out;
+    out["N"] = plan.N;
+    out["HW"] = plan.HW;
+    out["C"] = plan.C;
+    out["G"] = plan.G;
+    out["Ht"] = plan.Ht;
+    out["Wt"] = plan.Wt;
+    out["Cg"] = plan.Cg;
+    out["span_tiles"] = plan.span_tiles;
+    out["gps"] = plan.gps;
+    out["S"] = plan.S;
+    out["gx"] = plan.gx;
+    out["W"] = plan.W;
+    out["G_core"] = plan.G_core;
+    out["U"] = plan.U;
+    out["P"] = plan.P;
+    out["cpi"] = plan.cpi;
+    out["h"] = plan.h;
+    out["T"] = plan.T;
+    out["R"] = plan.R;
+    out["rows_core_max"] = plan.rows_core_max;
+    out["B_max"] = plan.B_max;
+    out["K_max"] = plan.K_max;
+    out["K_alloc"] = plan.K_alloc;
+    out["stream"] = plan.stream;
+    out["is_rm"] = plan.is_rm;
+    out["has_gamma"] = plan.has_gamma;
+    out["has_beta"] = plan.has_beta;
+    out["grid_x"] = plan.grid_x;
+    out["grid_y"] = plan.grid_y;
+    out["l1_budget"] = plan.l1_budget;
+    out["footprint"] = plan.footprint;
+    out["out_writer_chunks"] = plan.out_writer_chunks;
+    out["out_l1"] = plan.out_l1;
+    out["sharded"] = plan.sharded;
+    out["in_place"] = plan.in_place;
+    out["map_period"] = plan.map_period;
+    out["vc_last"] = plan.vc_last;
+    out["NU"] = plan.NU;
+    out["NSEG"] = plan.NSEG;
+    out["ops_path"] = plan.ops_path;
+    out["stage_pages"] = plan.stage_pages;
+    out["col_mask"] = plan.col_mask;
+    out["mcast_row_major"] = plan.mcast_row_major;
+    out["ring_pages"] = plan.ring_pages;
+    out["pilot_cols"] = plan.pilot_cols;
+    out["gather_rows"] = plan.gather_rows;
+    out["exact_moments"] = plan.exact_moments;
+    return out;
+}
+
+void bind_group_norm(nb::module_& mod) {
+    nb::register_exception_translator(&translate_group_norm_refusal);
+
+    ttnn::bind_function<"group_norm">(
+        mod,
+        R"doc(
+        GroupNorm over an (N, 1, HW, C) channels-last activation.
+
+        Two-pass shifted-moment statistics on a row-split multi-core grid; per-core partials are gathered to a
+        per-unit root, finalized to [rstd, mean], multicast back, expanded per channel and applied as
+        y = x * a - b' (a = rstd * weight, b' = mean * a - bias).
+
+        Args:
+            input_tensor (ttnn.Tensor): (N, 1, HW, C); bfloat16 / float32 / bfloat8_b, TILE or ROW_MAJOR;
+                DRAM / L1 interleaved, or L1 BLOCK_SHARDED / HEIGHT_SHARDED.
+            num_groups (int): groups; must divide C.
+
+        Keyword Args:
+            epsilon (float): > 0. Defaults to 1e-12.
+            weight (ttnn.Tensor, optional): (1, 1, 1, C) scale.
+            bias (ttnn.Tensor, optional): (1, 1, 1, C) shift; same dtype and layout as weight.
+            inplace (bool): sharded input only: write the result over the input shard and return the input.
+                Defaults to False.
+            memory_config (ttnn.MemoryConfig, optional): interleaved input: DRAM (default) or L1 interleaved
+                output; sharded input: None or the input's own config.
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): accepted and ignored; the kernels
+                need fp32 Dest accumulation and pick their own math fidelity.
+            output_tensor (ttnn.Tensor, optional): preallocated output matching the spec the op would allocate.
+
+        Returns:
+            ttnn.Tensor: the normalized tensor, the input's dtype; TILE interleaved for an interleaved input,
+            the input's layout and shard spec for a sharded one.
+
+        Raises:
+            ValueError: structural errors (rank, shape[1], num_groups, weight / bias shape, epsilon, inplace,
+                memory_config).
+            NotImplementedError: inputs outside the support contract, or no plan that fits (L1, shard grid).
+        )doc",
+        &ttnn::group_norm,
+        nb::arg("input_tensor"),
+        nb::arg("num_groups"),
+        nb::kw_only(),
+        nb::arg("epsilon") = 1e-12,
+        nb::arg("weight") = nb::none(),
+        nb::arg("bias") = nb::none(),
+        nb::arg("inplace") = false,
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("output_tensor") = nb::none());
+
+    mod.def(
+        "group_norm_plan",
+        &plan_group_norm,
+        "The plan group_norm would run for these inputs, without a launch. Raises the op's refusals; returns the "
+        "plan's scalars as a dict.",
+        nb::arg("input_tensor"),
+        nb::arg("num_groups"),
+        nb::kw_only(),
+        nb::arg("epsilon") = 1e-12,
+        nb::arg("weight") = nb::none(),
+        nb::arg("bias") = nb::none(),
+        nb::arg("inplace") = false,
+        nb::arg("memory_config") = nb::none());
+}
+
 void bind_normalization_group_norm_helpers(nb::module_& mod) {
-    // TODO(group_norm generated op): bind `ttnn.group_norm` here (the generated GroupNorm op that
-    // replaces the deleted native one). New API: group_norm(input, num_groups, epsilon, weight, bias,
-    // inplace, memory_config, compute_kernel_config). Until then `ttnn.group_norm` is not registered.
-    //
-    // Kept bindings below are used by surviving code:
+    // Kept for surviving callers of the native op's helpers:
     //   create_group_norm_input_mask -> ttnn.experimental.dit_fused_distributed_groupnorm callers (tt_dit)
     //   determine_expected_group_norm_sharded_config_and_grid_size -> sharded input layout helper
-    //     (SD1.4 WH, unet_3d, docs example)
     mod.def(
         "create_group_norm_input_mask",
         [](std::int64_t num_channel,
@@ -103,6 +254,9 @@ void bind_normalization_group_norm_helpers(nb::module_& mod) {
 }
 }  // namespace
 
-void bind_normalization_group_norm(nb::module_& mod) { bind_normalization_group_norm_helpers(mod); }
+void bind_normalization_group_norm(nb::module_& mod) {
+    bind_group_norm(mod);
+    bind_normalization_group_norm_helpers(mod);
+}
 
 }  // namespace ttnn::operations::normalization::detail
