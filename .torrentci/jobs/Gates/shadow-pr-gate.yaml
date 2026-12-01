@@ -56,3 +56,10 @@ dashboards:
       - job: train-smoke-p150b-asan
         when:
           changed: [tt-train, image]
+      # llk-smoke-tests with the sku-allowlist's wh_n150_civ2.
+      - job: llk-smoke-n150-g1
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-wormhole, llk-perf, image]
+      - job: llk-smoke-n150-g2
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-wormhole, llk-perf, image]
