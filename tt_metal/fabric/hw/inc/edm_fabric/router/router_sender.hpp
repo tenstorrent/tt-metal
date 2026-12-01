@@ -744,9 +744,23 @@ FORCE_INLINE void visit_channel_with_work(
 // does not take the loop-local VC's registers (measured without that: forwarding rows 6 to 9 cycles per packet slower,
 // single-ERISC rows about 8). A one-ERISC router keeps every state in memory. The accessors are templates on VC so an
 // absent VC's state is named only in template-dependent code.
+using ForwardingChannelStates = Each<SenderChannels::forwarding_channels, SenderChannelState>;
+
+// An inter-domain router's forwarding channels' states, carried across its sessions in place: SenderChannelStates
+// names them through CarriedForwarding (a copy in and out was a memcpy). Constant-initialized: a kernel runs no
+// constructors.
+ForwardingChannelStates carried_forwarding;
+struct CarriedForwarding {
+    template <size_t CH>
+    FORCE_INLINE auto& get() {
+        return carried_forwarding.template get<CH>();
+    }
+};
+
 struct SenderChannelStates {
     Each<SenderChannels::serviced_vcs, SenderVcState> vcs;
-    Each<SenderChannels::forwarding_channels, SenderChannelState> forwarding;
+    [[no_unique_address]] std::conditional_t<is_inter_domain_router, CarriedForwarding, ForwardingChannelStates>
+        forwarding;
     [[no_unique_address]] Each<SenderChannels::other_worker_channels, SenderChannelState> other_workers;
 
     // The VC whose send state run() carries as a loop local: the lowest VC this router sends on (channel trimming can
@@ -1076,17 +1090,21 @@ FORCE_INLINE void start_forwarding_channels(SenderChannelStates& states) {
     }
 }
 
-decltype(SenderChannelStates::forwarding) carried_forwarding;
-
 // The sender loop: rounds of passes over the sender channels, with router commands between runs of rounds. A function
 // of its own: its code depends only on this body, and once-per-round work is out of line (router_round.hpp).
 __attribute__((noinline)) void run() {
     SenderChannelStates states;
-    if constexpr (is_inter_domain_router) {
-        states.forwarding = carried_forwarding;
-    }
     start_forwarding_channels(states);
-    auto loop_copy = states.loop_local_progress();  // carried through the loop (SenderChannelStates)
+    // carried through the loop (SenderChannelStates). An inter-domain router builds it as states built theirs (copying
+    // that, with its peer progress set at connect, called memcpy); states' own is never read
+    auto loop_copy = [&] {
+        constexpr size_t VC = SenderChannelStates::loop_local_vc;
+        if constexpr (is_inter_domain_router && ((SenderChannels::serviced_vcs >> VC) & 1u) != 0) {
+            return SenderVcState<VC>{};
+        } else {
+            return states.loop_local_progress();
+        }
+    }();
     uint32_t channels_in_flight = 0;  // the channels kept in memory with packets not yet completed (or acked)
 
     SenderRound round;
@@ -1102,9 +1120,6 @@ __attribute__((noinline)) void run() {
             }
             after_round<false>(round, loop_copy, states, [] { return false; });
         }
-    }
-    if constexpr (is_inter_domain_router) {
-        carried_forwarding = states.forwarding;
     }
 }
 
