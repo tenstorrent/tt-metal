@@ -307,7 +307,10 @@ def test_automatmul_output_tensor_checked(device):
         y = amm.matmul(a, w, output_tensor=good)
         assert y is good
         assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= PCC["bf8"]
-    for shape, dt in (([1, 1, M, N], ttnn.float32), ([1, 1, M, N + 256], ttnn.bfloat16), ([1, 1, 2 * M, N], ttnn.bfloat16)):
+    # IO (2026-12-01): a float32 output_tensor without dtype= is filled as float32 (dtype defaults to the output's)
+    y = amm.matmul(a, w, output_tensor=_dram_out(device, [1, 1, M, N], ttnn.float32))
+    assert y.dtype == ttnn.float32 and pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= PCC["bf8"]
+    for shape, dt in (([1, 1, M, N + 256], ttnn.bfloat16), ([1, 1, 2 * M, N], ttnn.bfloat16)):
         bad = _dram_out(device, shape, dt)
         with pytest.raises(ValueError, match="output_tensor must be"):
             amm.matmul(a, w, output_tensor=bad)
@@ -318,11 +321,13 @@ def test_automatmul_output_tensor_checked(device):
 
 def test_automatmul_tile_width_checked(device):
     """FIX-5: the call cache keys on the whole input tile shape: after a 32x32-tile call is memoized, an input of the
-    same shape in 32x16 tiles is refused (it used to replay the 32x32 programs over 32x16 tiles)."""
+    same shape in 32x16 tiles must not replay the 32x32 programs over 32x16 tiles. IO (2026-12-01): it is converted to
+    32x32 tiles (to_layout through row-major) and computed correctly, not refused."""
     amm = ttnn.experimental.automatmul
     torch.manual_seed(0)
     M, K, N = 32, 2560, 1024
-    w = amm.prepare_weight(device, torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
     a_t = torch.randn(1, 1, M, K) * 0.5
     a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     for _ in range(2):
@@ -331,5 +336,6 @@ def test_automatmul_tile_width_checked(device):
         a16 = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((32, 16)))
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"no 32x16 bf16 tiles in this tt-metal: {e}")
-    with pytest.raises(ValueError, match="unsupported"):
-        amm.matmul(a16, w)
+    y = amm.matmul(a16, w)
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= PCC["bf8"]
+    assert any("tiles -> 32x32" in s for s in w.last_info["io"])

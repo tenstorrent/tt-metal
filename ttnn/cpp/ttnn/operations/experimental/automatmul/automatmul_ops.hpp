@@ -57,7 +57,9 @@ Tensor automatmul_matmul(
     const std::optional<Tensor>& output_tensor,
     const std::optional<std::string>& plan,
     const std::string& kernel_dir,
-    bool arg_tables);
+    bool arg_tables,
+    const std::optional<Tensor>& bias,
+    bool transpose_a);
 Tensor automatmul_mlp_call(
     const Tensor& a,
     const Tensor& w_gu,

@@ -750,10 +750,13 @@ void bind_automatmul(nb::module_& mod) {
         R"doc(y = act(a @ W), planned by the C++ planner (cost models, the clock contour, CB room from the allocator) and
         run by the C++ program factories; the plan of a call signature is cached on the weight. activation: a name or
         "KEY:op:p0:p1:p2"; dtype: None / bfloat16 / float32; plan: None, "2D", "BANDS", "1D", "ROWS",
-        "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]".)doc",
+        "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]". Inputs and outputs the kernels do not read or
+        write as given are converted (one ttnn op each) or refused: SUPPORT_MATRIX.md. dtype None = the input's dtype;
+        bias is added after the matmul (the activation after it); transpose_a transposes a first.)doc",
         &ops::automatmul_matmul, nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("activation") = nb::none(),
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
-        nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true);
+        nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,
+        nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false);
     ttnn::bind_function<"automatmul_mlp_call", "ttnn.experimental.">(
         mod, R"doc(The decode MLP: the fused program with plan="fused", else the split pair (SwiGLU into L1, then down).)doc",
         &ops::automatmul_mlp_call, nb::arg("a"), nb::arg("w_gu"), nb::arg("layout_gu"), nb::arg("w_dn"),
@@ -829,6 +832,7 @@ void bind_automatmul(nb::module_& mod) {
             if (ci->sub) {
                 d["sub"] = nb::make_tuple(ci->sub->first, ci->sub->second);
             }
+            d["io"] = ci->io;
             return d;
         },
         nb::arg("layout"), R"doc(What the last call on this weight ran (mode and configuration), or None.)doc");

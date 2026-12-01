@@ -1,0 +1,440 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// The public matmul entry's input / output adapter (IO, 2026-12-01; DESIGN.md §2.22, SUPPORT_MATRIX.md). Every input
+// and output configuration a ttnn.matmul / ttnn.linear call can bring is either
+//   native:    passed to matmul() as it is (the kernels read / write it in place), or
+//   converted: one ttnn op turns it into what matmul() reads (before) or what the caller asked for (after), or
+//   refused:   std::invalid_argument (Python ValueError) before anything runs.
+// matmul() itself is unchanged: its call cache, planner and programs see only native configurations. The conversions
+// a call ran are recorded in last_info()["io"].
+
+#include "native_matmul.hpp"
+
+#include <cctype>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "device/amm_hw.hpp"
+#include "device/l1s/l1s_geometry.hpp"
+#include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/core/to_layout/to_layout_op.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
+#include "ttnn/operations/data_movement/copy/copy.hpp"
+#include "ttnn/operations/data_movement/transpose/transpose.hpp"
+#include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/operations/experimental/reshape/view.hpp"
+
+namespace ttnn::experimental::automatmul {
+
+namespace {
+
+namespace prim = ttnn::experimental::prim::automatmul;
+using tt::tt_metal::BufferType;
+using tt::tt_metal::DataType;
+using tt::tt_metal::Layout;
+using tt::tt_metal::MemoryConfig;
+using tt::tt_metal::TensorMemoryLayout;
+
+[[noreturn]] void refuse(const std::string& m) { throw std::invalid_argument("automatmul: " + m); }
+
+bool is_float(DataType d) {
+    return d == DataType::BFLOAT16 || d == DataType::FLOAT32 || d == DataType::BFLOAT8_B || d == DataType::BFLOAT4_B;
+}
+
+const char* dt_name(DataType d) {
+    switch (d) {
+        case DataType::BFLOAT16: return "bfloat16";
+        case DataType::FLOAT32: return "float32";
+        case DataType::BFLOAT8_B: return "bfloat8_b";
+        case DataType::BFLOAT4_B: return "bfloat4_b";
+        default: return "an integer dtype";
+    }
+}
+
+std::string mc_name(const MemoryConfig& mc) {
+    std::string s = mc.buffer_type() == BufferType::L1 ? "L1" : "DRAM";
+    switch (mc.memory_layout()) {
+        case TensorMemoryLayout::INTERLEAVED: return s + " interleaved";
+        case TensorMemoryLayout::WIDTH_SHARDED: return s + " width-sharded";
+        case TensorMemoryLayout::HEIGHT_SHARDED: return s + " height-sharded";
+        case TensorMemoryLayout::BLOCK_SHARDED: return s + " block-sharded";
+        default: return s + " sharded";
+    }
+}
+
+bool sharded(const MemoryConfig& mc) { return mc.memory_layout() != TensorMemoryLayout::INTERLEAVED; }
+
+MemoryConfig interleaved(BufferType bt) { return bt == BufferType::L1 ? ttnn::L1_MEMORY_CONFIG : ttnn::DRAM_MEMORY_CONFIG; }
+
+// the shard geometry the GATHER program reads / writes (l1s::shard_geom); false where it throws
+bool shards_ok(const MemoryConfig& mc, uint32_t rows_t, uint32_t cols_t, uint32_t th) {
+    try {
+        (void)prim::l1s::shard_geom(mc, rows_t, cols_t, th);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// an L1 sharded output config matmul() writes as it is: an explicit spec its writers address, or WIDTH_SHARDED without
+// a spec (tt-metal's DRAM-sharded matmul output layout, l1s::default_out_mc)
+bool out_native(const MemoryConfig& mc, uint32_t Mt, uint32_t out_Nt, uint32_t th) {
+    if (!sharded(mc)) {
+        return true;
+    }
+    if (mc.buffer_type() != BufferType::L1) {
+        return false;
+    }
+    if (!mc.shard_spec().has_value()) {  // (an ND shard spec alone: converted, the writers address 2D shard specs)
+        return mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED && !mc.nd_shard_spec().has_value();
+    }
+    return shards_ok(mc, Mt, out_Nt, th);
+}
+
+// the activation string / key of matmul() -> the unary op ttnn::add applies after a bias (act(x W + b), as ttnn.linear)
+operations::unary::EltwiseUnaryWithParam unary_of(const std::string& act) {
+    using operations::unary::UnaryOpType;
+    using U = operations::unary::EltwiseUnaryWithParam;
+    auto bits = [](int64_t v) {
+        const uint32_t u = static_cast<uint32_t>(v);
+        float f;
+        std::memcpy(&f, &u, sizeof f);
+        return f;
+    };
+    std::string op = act;
+    std::vector<int64_t> p;
+    if (act.rfind("KEY:", 0) == 0) {  // KEY:op:p0:p1:p2 (the Python layer's form of a parameterised activation)
+        std::vector<std::string> parts;
+        size_t at = 4;
+        while (at <= act.size()) {
+            const auto c = act.find(':', at);
+            parts.push_back(act.substr(at, c == std::string::npos ? std::string::npos : c - at));
+            if (c == std::string::npos) {
+                break;
+            }
+            at = c + 1;
+        }
+        op = parts.at(0);
+        for (size_t i = 1; i < parts.size(); ++i) {
+            p.push_back(std::stoll(parts[i]));
+        }
+        for (auto& ch : op) {
+            ch = static_cast<char>(std::tolower(ch));
+        }
+    }
+    auto P = [&](size_t i) { return i < p.size() ? p[i] : int64_t(0); };
+    if (op == "relu") return U(UnaryOpType::RELU);
+    if (op == "silu") return U(UnaryOpType::SILU);
+    if (op == "gelu") return U(UnaryOpType::GELU, static_cast<float>(P(0)));
+    if (op == "gelu_approx") return U(UnaryOpType::GELU, 1.0f);
+    if (op == "gelu_tanh") return U(UnaryOpType::GELU_TANH);
+    if (op == "tanh") return U(UnaryOpType::TANH, static_cast<float>(P(0)));
+    if (op == "sigmoid") return U(UnaryOpType::SIGMOID, static_cast<float>(P(0)), static_cast<float>(P(1)));
+    if (op == "sigmoid_approx") return U(UnaryOpType::SIGMOID, 0.0f, 1.0f);
+    if (op == "relu6") return U(UnaryOpType::RELU6);
+    if (op == "hardsigmoid") return U(UnaryOpType::HARDSIGMOID);
+    if (op == "hardtanh") {
+        return p.empty() ? U(UnaryOpType::HARDTANH, -1.0f, 1.0f) : U(UnaryOpType::HARDTANH, bits(P(0)), bits(P(1)));
+    }
+    refuse("activation " + act + " cannot follow a bias");
+}
+
+// a view with a new logical / padded shape on the same buffer (tile layout: no data moves)
+Tensor view_as(const Tensor& t, const ttnn::Shape& logical, const ttnn::Shape& padded) {
+    return ttnn::experimental::view(t, logical, padded);
+}
+
+Tensor io_impl(
+    const Tensor& a_in,
+    const Tensor& w,
+    const std::shared_ptr<const prim::WeightLayout>& layout,
+    const std::optional<std::string>& activation,
+    const std::optional<DataType>& dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::optional<Tensor>& bias,
+    bool transpose_a,
+    const std::optional<std::string>& force,
+    const std::string& kernel_dir,
+    bool arg_tables,
+    std::vector<std::string> io,  // the conversions this call ran (last_info()["io"])
+    bool allow_tiny) {
+    std::vector<Tensor> temps;    // converted copies, freed after the call
+    auto keep = [&](const Tensor& t) {
+        if (t.buffer() != a_in.buffer()) {  // (an op that returned its input as it was owns nothing new)
+            temps.push_back(t);
+        }
+        return t;
+    };
+    if (!a_in.is_allocated() || a_in.storage_type() != tt::tt_metal::StorageType::DEVICE) {
+        refuse("the input must be a tensor allocated on the device");
+    }
+    if (a_in.logical_shape().rank() < 2) {
+        refuse("input must be [..., M, K] (rank >= 2), got rank " + std::to_string(a_in.logical_shape().rank()));
+    }
+    if (!is_float(a_in.dtype())) {
+        refuse(std::string("input dtype must be bfloat16, bfloat8_b, bfloat4_b or float32, got ") + dt_name(a_in.dtype()));
+    }
+    const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
+    if (bias.has_value() && pair) {
+        refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
+    }
+    // ---- output dtype: as ttnn.matmul, the input's dtype when none is given
+    const DataType out_dt = dtype.value_or(output.has_value() ? output->dtype() : a_in.dtype());
+    if (!is_float(out_dt)) {
+        refuse(std::string("output dtype must be bfloat16, float32, bfloat8_b or bfloat4_b, got ") + dt_name(out_dt));
+    }
+    const bool core_fp32 = out_dt == DataType::FLOAT32;  // bf8 / bf4 outputs: bf16 from the kernels, then converted
+
+    // ---- input: layout, tile, dtype, transpose, placement, leading dims
+    Tensor a = a_in;
+    const DataType a_dt0 = a.dtype();
+    if (a.layout() == Layout::ROW_MAJOR) {
+        if (sharded(a.memory_config())) {
+            a = keep(ttnn::to_memory_config(a, interleaved(a.memory_config().buffer_type())));
+            io.push_back("in0: " + mc_name(a_in.memory_config()) + " row-major -> interleaved (to_memory_config)");
+        }
+        a = keep(ttnn::to_layout(a, Layout::TILE));
+        io.push_back("in0: row-major -> 32x32 tiles (to_layout)");
+    }
+    {
+        const auto t = a.tensor_spec().tile();
+        const uint32_t th = t.get_height(), tw = t.get_width();
+        const uint32_t M = a.logical_shape()[-2];
+        bool lead1 = true;
+        for (size_t i = 0; i + 2 < a.logical_shape().rank(); ++i) {
+            lead1 = lead1 && a.logical_shape()[i] == 1;
+        }
+        // tiny tiles serve M <= 32 of one batch only (the planner's tiny-tile plans); other tiles go through row-major
+        const bool tile_ok = tw == 32 && (th == 32 || ((th == 8 || th == 16) && M <= 32 && lead1 && !transpose_a));
+        if (!tile_ok) {
+            if (a.dtype() != DataType::BFLOAT16 && a.dtype() != DataType::FLOAT32) {
+                a = keep(ttnn::typecast(a, DataType::BFLOAT16));
+                io.push_back(std::string("in0: ") + dt_name(a_dt0) + " -> bfloat16 (typecast)");
+            }
+            a = keep(ttnn::to_layout(ttnn::to_layout(a, Layout::ROW_MAJOR), Layout::TILE));
+            io.push_back("in0: " + std::to_string(th) + "x" + std::to_string(tw) + " tiles -> 32x32 (to_layout x2)");
+        }
+    }
+    if (a.dtype() != DataType::BFLOAT16) {
+        a = keep(ttnn::typecast(a, DataType::BFLOAT16));
+        io.push_back(std::string("in0: ") + dt_name(a_dt0) + " -> bfloat16 (typecast)");
+    }
+    if (transpose_a) {
+        a = keep(ttnn::transpose(a, -2, -1, interleaved(a.memory_config().buffer_type())));
+        io.push_back("in0: transpose_a (transpose)");
+    }
+    if (sharded(a.memory_config()) && a.memory_config().buffer_type() != BufferType::L1) {
+        a = keep(ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG));
+        io.push_back("in0: " + mc_name(a_in.memory_config()) + " -> DRAM interleaved (to_memory_config)");
+    }
+    const ttnn::Shape lshape = a.logical_shape(), pshape = a.padded_shape();
+    const size_t rank = lshape.rank();
+    const uint32_t th = a.tensor_spec().tile().get_height();
+    if (lshape[-1] != layout->K) {
+        refuse("input K = " + std::to_string(lshape[-1]) + " does not match weight K = " + std::to_string(layout->K));
+    }
+    uint32_t B = 1;
+    for (size_t i = 0; i + 2 < rank; ++i) {
+        B *= lshape[i];
+    }
+    const uint32_t M = lshape[-2], Mp = pshape[-2];
+    const bool fold = B > 1;
+    if (fold) {  // [..., M, K] against one weight: the batches' tile rows are one [B Mp, K] matrix (a view)
+        ttnn::Shape f(lshape);
+        for (size_t i = 0; i + 2 < rank; ++i) {
+            f[i] = 1;
+        }
+        f[rank - 2] = B * Mp;
+        f[rank - 1] = pshape[-1];
+        ttnn::Shape fl(f);
+        fl[rank - 1] = lshape[-1];
+        a = view_as(a, fl, f);
+        io.push_back("in0: batch " + std::to_string(B) + " folded into M (" + std::to_string(B) + " x " +
+                     std::to_string(Mp) + " rows, view)");
+    }
+    const uint32_t Mc = fold ? B * Mp : M;  // the M matmul() sees
+    const uint32_t Mt = (Mc + th - 1) / th;
+    if (sharded(a.memory_config()) && !shards_ok(a.memory_config(), Mt, layout->Kt, th)) {
+        try {
+            a = keep(ttnn::to_memory_config(a, ttnn::L1_MEMORY_CONFIG));
+        } catch (const std::exception&) {
+            a = keep(ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG));
+        }
+        io.push_back("in0: " + mc_name(a_in.memory_config()) + " with a shard spec the gather does not read -> " +
+                     mc_name(a.memory_config()) + " (to_memory_config)");
+    }
+
+    // ---- output: what matmul() writes, and what the caller asked for
+    const uint32_t out_N = pair ? layout->n_half : layout->N;
+    const uint32_t out_Nt = pair ? layout->Nt / 2 : layout->Nt;
+    MemoryConfig want_mc = output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
+    if (sharded(want_mc) && !want_mc.shard_spec().has_value() && !want_mc.nd_shard_spec().has_value() &&
+        !(want_mc.buffer_type() == BufferType::L1 && want_mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED)) {
+        refuse("a " + mc_name(want_mc) +
+               " output memory_config needs a shard spec (only L1 WIDTH_SHARDED is derived: tt-metal's DRAM-sharded "
+               "matmul output layout)");
+    }
+    if (want_mc.buffer_type() == BufferType::DRAM && want_mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED) {
+        refuse("a DRAM BLOCK_SHARDED output is not supported by ttnn (use WIDTH / HEIGHT_SHARDED or ND sharding)");
+    }
+    const DataType core_dt = core_fp32 ? DataType::FLOAT32 : DataType::BFLOAT16;
+    const bool dt_native = out_dt == core_dt;
+    // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
+    // made by one to_memory_config after it)
+    const bool mc_native = out_native(want_mc, Mt, out_Nt, th) && !(bias.has_value() && sharded(want_mc));
+    // a preallocated output matmul() writes in place: the default output's shape, dtype, tile and a native placement
+    bool out_inplace = false;
+    if (output.has_value()) {
+        const auto& os = output->logical_shape();
+        bool ok = os.rank() == rank && os[-1] == out_N && os[-2] == M;
+        for (size_t i = 0; ok && i + 2 < rank; ++i) {
+            ok = os[i] == lshape[i];
+        }
+        if (!ok) {
+            std::string want = "[";
+            for (size_t i = 0; i + 1 < rank; ++i) {
+                want += std::to_string(lshape[i]) + ", ";
+            }
+            refuse("output_tensor must be " + want + std::to_string(out_N) + "] (the input's leading dims and M, the "
+                   "weight's N)");
+        }
+        if (output->layout() != Layout::TILE && output->layout() != Layout::ROW_MAJOR) {
+            refuse("output_tensor must be in TILE or ROW_MAJOR layout");
+        }
+        if (!is_float(output->dtype())) {
+            refuse(std::string("output_tensor dtype must be a float type, got ") + dt_name(output->dtype()));
+        }
+        const auto ot = output->tensor_spec().tile();
+        out_inplace = !bias.has_value() && output->layout() == Layout::TILE && output->dtype() == core_dt &&
+                      ot.get_height() == th && ot.get_width() == 32 && mc_native && out_dt == output->dtype();
+    }
+    const bool post = bias.has_value() || !dt_native || !mc_native || (output.has_value() && !out_inplace);
+    // matmul()'s own output: the requested placement where it writes that natively, else interleaved in the requested
+    // buffer type (DRAM for a DRAM-sharded request)
+    const MemoryConfig core_mc = mc_native ? want_mc : interleaved(want_mc.buffer_type());
+    std::optional<Tensor> core_out;
+    if (out_inplace) {
+        core_out = fold ? view_as(*output, [&] {
+            ttnn::Shape s(lshape);
+            for (size_t i = 0; i + 2 < rank; ++i) s[i] = 1;
+            s[rank - 2] = B * Mp;
+            s[rank - 1] = out_N;
+            return s;
+        }(), [&] {
+            ttnn::Shape s(output->padded_shape());
+            for (size_t i = 0; i + 2 < rank; ++i) s[i] = 1;
+            s[rank - 2] = B * Mp;
+            return s;
+        }())
+                        : *output;
+    }
+    const auto core_act = bias.has_value() ? std::nullopt : activation;  // act(x W + b): the activation after the bias
+    std::optional<Tensor> yc;
+    try {
+        yc = matmul(a, w, layout, core_act, core_fp32, core_mc, core_out, force, kernel_dir, arg_tables);
+    } catch (const std::invalid_argument&) {
+        if (th == 32 || !allow_tiny || force.has_value()) {
+            throw;
+        }
+        // 8/16-row tiles the planner has no plan for at this M and weight (shape5: 8-row tiles need Mt x the widest
+        // strip <= 8 tiles, and no K split): the same call on 32x32 tiles (nothing ran yet)
+        Tensor a32 = ttnn::to_layout(ttnn::to_layout(a, Layout::ROW_MAJOR), Layout::TILE);
+        for (auto& t : temps) {
+            t.deallocate(true);
+        }
+        io.push_back("in0: " + std::to_string(th) + "x32 tiles without a tiny-tile plan -> 32x32 (to_layout x2)");
+        Tensor r = io_impl(a32, w, layout, activation, out_dt, memory_config, output, bias, false, force, kernel_dir,
+                           arg_tables, io, false);
+        a32.deallocate(true);
+        return r;
+    }
+    Tensor y = *yc;
+    if (out_inplace) {
+        for (auto& t : temps) {
+            t.deallocate(true);
+        }
+        set_last_io(*layout, io);
+        return *output;
+    }
+    if (fold) {  // back to [..., M, N]: the batches' padded rows are the view's padding
+        ttnn::Shape l(lshape), p(pshape);
+        l[rank - 1] = out_N;
+        p[rank - 1] = y.padded_shape()[-1];
+        y = view_as(y, l, p);
+    }
+    for (auto& t : temps) {
+        t.deallocate(true);
+    }
+    if (!post) {
+        set_last_io(*layout, io);
+        return y;
+    }
+    if (bias.has_value()) {
+        std::vector<operations::unary::EltwiseUnaryWithParam> acts;
+        if (activation.has_value()) {
+            acts.push_back(unary_of(*activation));
+        }
+        Tensor yb = ttnn::add(y, *bias, std::nullopt, y.memory_config(), std::nullopt, acts);
+        y.deallocate(true);
+        y = yb;
+        io.push_back(std::string("bias: added after the matmul (add") + (acts.empty() ? ")" : " with the activation)"));
+    }
+    Tensor out = y;
+    if (output.has_value()) {
+        if (output->layout() == Layout::ROW_MAJOR) {
+            Tensor r = ttnn::to_layout(y, Layout::ROW_MAJOR, output->dtype());
+            ttnn::copy(r, *output);
+            r.deallocate(true);
+        } else {
+            try {
+                ttnn::copy(y, *output);
+            } catch (const std::exception&) {  // a placement the copy op does not write: the memory-config op
+                ttnn::to_memory_config(y, output->memory_config(), output->dtype(), *output);
+            }
+        }
+        y.deallocate(true);
+        io.push_back("out: into the preallocated " + mc_name(output->memory_config()) + " " + dt_name(output->dtype()) +
+                     " output_tensor (copy)");
+        out = *output;
+    } else if (!mc_native) {
+        out = ttnn::to_memory_config(y, want_mc, dt_native ? std::nullopt : std::optional<DataType>(out_dt));
+        if (out.buffer() != y.buffer()) {
+            y.deallocate(true);
+        }
+        io.push_back("out: " + mc_name(core_mc) + " -> " + mc_name(want_mc) +
+                     (dt_native ? "" : std::string(", ") + dt_name(core_dt) + " -> " + dt_name(out_dt)) +
+                     " (to_memory_config)");
+    } else if (!dt_native) {
+        out = ttnn::typecast(y, out_dt);
+        y.deallocate(true);
+        io.push_back(std::string("out: ") + dt_name(core_dt) + " -> " + dt_name(out_dt) + " (typecast)");
+    }
+    set_last_io(*layout, io);
+    return out;
+}
+
+}  // namespace
+
+Tensor matmul_io(
+    const Tensor& a,
+    const Tensor& w,
+    const std::shared_ptr<const prim::WeightLayout>& layout,
+    const std::optional<std::string>& activation,
+    const std::optional<DataType>& dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::optional<Tensor>& bias,
+    bool transpose_a,
+    const std::optional<std::string>& force,
+    const std::string& kernel_dir,
+    bool arg_tables) {
+    return io_impl(a, w, layout, activation, dtype, memory_config, output, bias, transpose_a, force, kernel_dir,
+                   arg_tables, {}, true);
+}
+
+}  // namespace ttnn::experimental::automatmul

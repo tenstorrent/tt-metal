@@ -41,15 +41,6 @@ std::pair<Tensor, AutomatmulLayout> unconst(std::pair<Tensor, amm::LayoutPtr> p)
     return {std::move(p.first), std::const_pointer_cast<prim::WeightLayout>(p.second)};
 }
 
-bool fp32_of(const std::optional<tt::tt_metal::DataType>& dtype) {
-    if (!dtype.has_value() || *dtype == tt::tt_metal::DataType::BFLOAT16) {
-        return false;
-    }
-    if (*dtype == tt::tt_metal::DataType::FLOAT32) {
-        return true;
-    }
-    throw std::invalid_argument("automatmul: output dtype must be bfloat16 or float32");
-}
 }  // namespace
 
 std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight(
@@ -89,9 +80,11 @@ Tensor automatmul_matmul(
     const std::optional<Tensor>& output_tensor,
     const std::optional<std::string>& plan,
     const std::string& kernel_dir,
-    bool arg_tables) {
-    return amm::matmul(a, w, layout, activation, fp32_of(dtype), memory_config, output_tensor, plan, kernel_dir,
-                       arg_tables);
+    bool arg_tables,
+    const std::optional<Tensor>& bias,
+    bool transpose_a) {
+    return amm::matmul_io(a, w, layout, activation, dtype, memory_config, output_tensor, bias, transpose_a, plan,
+                          kernel_dir, arg_tables);
 }
 
 Tensor automatmul_mlp_call(

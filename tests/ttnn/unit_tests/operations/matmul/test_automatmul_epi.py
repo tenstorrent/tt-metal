@@ -259,8 +259,8 @@ def test_epi_unsupported(device):
     a = ttnn.from_torch(torch.randn(1, 1, 32, 2560), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with pytest.raises(ValueError, match="paired weight"):
         amm.matmul(a, w, activation="swiglu")
-    with pytest.raises(ValueError, match="output dtype"):
-        amm.matmul(a, w, dtype=ttnn.bfloat8_b)
+    with pytest.raises(ValueError, match="output dtype"):  # bf8 / bf4 outputs are converted since IO (2026-12-01)
+        amm.matmul(a, w, dtype=ttnn.uint32)
     with pytest.raises(ValueError, match="swiglu=True takes"):
         amm.prepare_weight(device, torch.randn(2560, 64), swiglu=True)
 

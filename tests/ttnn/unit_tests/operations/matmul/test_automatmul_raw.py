@@ -256,8 +256,8 @@ def test_raw_errors(device):
                            memory_config=ttnn.L1_MEMORY_CONFIG)
     with pytest.raises(ValueError, match="DRAM"):
         amm.matmul(a, t_l1)
-    with pytest.raises(ValueError, match="DRAM"):  # prepare_weight's wrap refuses it too (FIX-6)
-        amm.prepare_weight(device, t_l1)
+    w_l1 = amm.prepare_weight(device, t_l1)  # IO (2026-12-01): converted once through the host, not refused
+    assert w_l1.K == K and w_l1.N == 256 and w_l1.layout_kind == "strips"
     w = amm.prepare_weight(device, torch.randn(K, 256), dtype=ttnn.bfloat8_b, math_fidelity="LoFi")
     with pytest.raises(ValueError, match="prepared with"):
         amm.matmul(a, w, math_fidelity="HiFi4")

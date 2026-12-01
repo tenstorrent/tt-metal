@@ -38,6 +38,35 @@ Tensor matmul(
     const std::string& kernel_dir,
     bool arg_tables = true);
 
+// The public matmul entry (ttnn.experimental.automatmul_matmul; IO, 2026-12-01): every input / output configuration
+// is served by matmul() as it is (native), converted by one ttnn op to what matmul() reads or to what the caller asked
+// for (converted), or refused with std::invalid_argument (SUPPORT_MATRIX.md, DESIGN.md §2.22).
+//   a: [..., M, K], any float dtype (bf16 native; bf8 / bf4 / fp32 typecast to bf16), TILE (8/16/32 x 32 tiles) or
+//      ROW_MAJOR (tilized), DRAM / L1 interleaved or L1 sharded (native), DRAM sharded (made interleaved); leading dims
+//      against one weight are folded into M as a view (no copy).
+//   dtype: the output dtype; nullopt = the input's dtype (as ttnn.matmul). bf16 / fp32 native, bf8 / bf4 converted.
+//   memory_config / output: as matmul(); DRAM-sharded or L1 shard specs the writers do not address are converted from
+//      an interleaved result; a preallocated output of another dtype / placement / layout is filled by a copy.
+//   bias: added after the matmul (ttnn::add, the activation applied after it: act(a W + b), as ttnn.linear).
+//   transpose_a: a's last two dims are transposed first (ttnn::transpose).
+Tensor matmul_io(
+    const Tensor& a,
+    const Tensor& w,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const std::optional<std::string>& activation,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::optional<Tensor>& bias,
+    bool transpose_a,
+    const std::optional<std::string>& force,
+    const std::string& kernel_dir,
+    bool arg_tables = true);
+
+// records the conversions matmul_io ran on the weight's last call (last_info().io)
+void set_last_io(
+    const ttnn::experimental::prim::automatmul::WeightLayout& w, const std::vector<std::string>& io);
+
 // The decode MLP y = (silu(a @ W_gate) * (a @ W_up)) @ W_down (port of _mlp.mlp): plan "fused" runs the fused
 // program with mlp_price's configuration (FUSED_AUTO is off in the Python op: the split pair is the default), else two
 // matmuls through the hidden activation in L1.
@@ -63,6 +92,7 @@ struct CallInfo {
     std::optional<bool> spill, half32, corner, swap, compact;
     std::optional<std::string> in0, place, w_read, act_groups;
     std::optional<std::pair<uint32_t, uint32_t>> sub;
+    std::vector<std::string> io;  // the conversions matmul_io ran around the call (empty: all native)
 };
 std::optional<CallInfo> last_info(const ttnn::experimental::prim::automatmul::WeightLayout& w);
 

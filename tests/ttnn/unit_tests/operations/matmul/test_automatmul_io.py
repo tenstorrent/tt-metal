@@ -1,0 +1,662 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+"""automatmul's input / output support matrix (IO, 2026-12-01; SUPPORT_MATRIX.md next to the op).
+
+Every cell of the matrix has a test here or in the other automatmul test files (the matrix names it). Each cell is
+native (the kernels read / write the tensor as given), converted (one ttnn op before or after the call: the call's
+last_info()["io"] lists them) or refused (ValueError before anything runs). With AMM_IO_LOG=<path> every passing case
+appends {"cell", "mode", "io", "pcc"} to that file: the matrix's "serving kernel" and "conversion" columns come from it.
+"""
+import json
+import math
+import os
+import types
+
+import pytest
+import torch
+
+import ttnn
+from models.common.utility_functions import is_blackhole
+
+pytestmark = pytest.mark.skipif(not is_blackhole(), reason="automatmul targets Blackhole")
+
+amm = ttnn.experimental.automatmul
+TM = ttnn.TensorMemoryLayout
+BT = ttnn.BufferType
+RM = ttnn.ShardOrientation.ROW_MAJOR
+CM = ttnn.ShardOrientation.COL_MAJOR
+DT = {"bf16": ttnn.bfloat16, "bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b, "fp32": ttnn.float32}
+# PCC floor against fp32 torch on the device-quantized input and the fp32 weight (bf8 HiFi2 weight), per output dtype
+PCC_OUT = {"bf16": 0.998, "fp32": 0.998, "bf8": 0.997, "bf4": 0.97}
+
+
+def pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm()))
+
+
+def log_cell(cell, w, p, **extra):
+    path = os.environ.get("AMM_IO_LOG")
+    if not path:
+        return
+    li = w.last_info or {}
+    rec = {"cell": cell, "mode": li.get("mode"), "io": li.get("io", []), "pcc": round(p, 6), **extra}
+    for k in ("P", "cs", "ks", "tile_h", "chunks", "pcn", "cores"):
+        if k in li:
+            rec[k] = li[k]
+    with open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def crs(x0, y0, x1, y1):
+    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))})
+
+
+def smc(layout, bt, grid, shape, orient=RM):
+    return ttnn.MemoryConfig(layout, bt, ttnn.ShardSpec(grid, tuple(shape), orient))
+
+
+def weight(device, K, N, wdt=ttnn.bfloat8_b, fid="HiFi2", seed=0):
+    torch.manual_seed(seed)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    return w_t, amm.prepare_weight(device, w_t, dtype=wdt, math_fidelity=fid)
+
+
+def act(device, shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mc=None, tile=None, seed=1):
+    torch.manual_seed(seed)
+    a_t = torch.randn(*shape) * 0.5
+    kw = {} if tile is None else {"tile": ttnn.Tile(tile)}
+    a = ttnn.from_torch(a_t, dtype=dtype, layout=layout, device=device,
+                        memory_config=mc or ttnn.DRAM_MEMORY_CONFIG, **kw)
+    return a, ttnn.to_torch(a).float()  # the reference uses the input as the device holds it
+
+
+def check(cell, w, y, ref, out_dt="bf16", shape=None):
+    got = ttnn.to_torch(y).float()
+    if shape is not None:
+        assert list(y.shape) == list(shape), (list(y.shape), shape)
+    p = pcc(got.reshape(ref.shape), ref)
+    assert p >= PCC_OUT[out_dt], f"{cell}: PCC {p:.5f} ({w.last_info})"
+    log_cell(cell, w, p)
+    return p
+
+
+# ---------------------------------------------------------------------------------------------- placements
+K0, N0 = 1024, 1024
+
+
+def in_mc(kind, M, K, th=32):
+    """activation placements: K0 = 32 tiles, M rows"""
+    Mt = -(-M // th)
+    Mp = Mt * th
+    return {
+        "dram_i": ttnn.DRAM_MEMORY_CONFIG,
+        "l1_i": ttnn.L1_MEMORY_CONFIG,
+        "l1_ws": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 7, 0), (Mp, K // 8)),
+        "l1_ws_odd": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 6, 0), (Mp, 5 * 32)),  # 7 cores, last shard 2 of 5 tiles
+        "l1_ws_cm": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 0, 7), (Mp, K // 8), CM),  # a column of cores, COL_MAJOR
+        "l1_ws_nonrect": smc(TM.WIDTH_SHARDED, BT.L1, ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(4, 0)),
+             ttnn.CoreRange(ttnn.CoreCoord(0, 1), ttnn.CoreCoord(2, 1))}), (Mp, K // 8)),  # 5 + 3 cores
+        "l1_hs": smc(TM.HEIGHT_SHARDED, BT.L1, crs(0, 0, min(Mt, 8) - 1, 0), (-(-Mt // min(Mt, 8)) * th, K)),
+        "l1_bs": smc(TM.BLOCK_SHARDED, BT.L1, crs(1, 1, 4, min(Mt, 2)), (-(-Mt // min(Mt, 2)) * th, K // 4)),
+        "l1_bs_cm": smc(TM.BLOCK_SHARDED, BT.L1, crs(0, 0, min(Mt, 2) - 1, 3), (-(-Mt // min(Mt, 2)) * th, K // 4), CM),
+        "dram_ws": smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (Mp, K // 8)),
+        "dram_hs": smc(TM.HEIGHT_SHARDED, BT.DRAM, crs(0, 0, min(Mt, 8) - 1, 0), (-(-Mt // min(Mt, 8)) * th, K)),
+    }[kind]
+
+
+def out_mc(kind, M, N, th=32):
+    Mt = -(-M // th)
+    Mp = Mt * th
+    return {
+        "dram_i": ttnn.DRAM_MEMORY_CONFIG,
+        "l1_i": ttnn.L1_MEMORY_CONFIG,
+        "l1_ws": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 7, 0), (Mp, N // 8)),
+        "l1_ws_nospec": ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+        "l1_ws_odd": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 4, 0), (Mp, 7 * 32)),  # 5 cores, last shard 4 of 7 tiles
+        "l1_hs": smc(TM.HEIGHT_SHARDED, BT.L1, crs(0, 0, min(Mt, 8) - 1, 0), (-(-Mt // min(Mt, 8)) * th, N)),
+        "l1_bs": smc(TM.BLOCK_SHARDED, BT.L1, crs(0, 0, 3, min(Mt, 2) - 1), (-(-Mt // min(Mt, 2)) * th, N // 4)),
+        "l1_bs_cm": smc(TM.BLOCK_SHARDED, BT.L1, crs(0, 0, min(Mt, 2) - 1, 3), (-(-Mt // min(Mt, 2)) * th, N // 4), CM),
+        "dram_ws": smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (Mp, N // 8)),
+        "dram_hs": smc(TM.HEIGHT_SHARDED, BT.DRAM, crs(0, 0, min(Mt, 8) - 1, 0), (-(-Mt // min(Mt, 8)) * th, N)),
+    }[kind]
+
+
+IN_KINDS = ["dram_i", "l1_i", "l1_ws", "l1_ws_odd", "l1_ws_cm", "l1_ws_nonrect", "l1_hs", "l1_bs", "l1_bs_cm",
+            "dram_ws", "dram_hs"]
+OUT_KINDS = ["dram_i", "l1_i", "l1_ws", "l1_ws_nospec", "l1_ws_odd", "l1_hs", "l1_bs", "l1_bs_cm", "dram_ws",
+             "dram_hs"]
+# converted placements (the rest are native): what matmul_io must record
+IN_CONV = {"l1_bs_cm", "dram_ws", "dram_hs"}
+OUT_CONV = {"l1_bs_cm", "dram_ws", "dram_hs"}
+
+
+@pytest.mark.parametrize("M", [32, 256], ids=["decode", "prefill"])
+@pytest.mark.parametrize("ok", OUT_KINDS)
+@pytest.mark.parametrize("ik", IN_KINDS)
+def test_io_placement(device, ik, ok, M):
+    """in0 placement x output placement: native (kernels read / write in place) or converted by one op."""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, M, K0), mc=in_mc(ik, M, K0))
+    omc = out_mc(ok, M, N0)
+    y = amm.matmul(a, w, memory_config=omc)
+    mc = y.memory_config()
+    assert mc.buffer_type == omc.buffer_type and mc.memory_layout == omc.memory_layout
+    if omc.shard_spec is not None:
+        assert mc.shard_spec == omc.shard_spec
+    io = [s for s in w.last_info["io"] if not s.startswith("route:")]  # (route: the planner's own conversion route)
+    if ik in IN_CONV:
+        assert any(s.startswith("in0:") for s in io), io
+    if ok in OUT_CONV:
+        assert any(s.startswith("out:") for s in io), io
+    if ik not in IN_CONV and ok not in OUT_CONV:
+        assert io == [], io
+    check(f"placement:{ik}->{ok}:M{M}", w, y, a_q @ w_t, shape=[1, 1, M, N0])
+
+
+# ---------------------------------------------------------------------------------------------- dtypes
+@pytest.mark.parametrize("M", [32, 256], ids=["decode", "prefill"])
+@pytest.mark.parametrize("idt", ["bf16", "bf8", "bf4", "fp32"])
+@pytest.mark.parametrize("odt", [None, "bf16", "fp32", "bf8", "bf4"])
+@pytest.mark.parametrize("io", ["dram", "l1ws"])
+def test_io_dtypes(device, idt, odt, M, io):
+    """input dtype x output dtype: bf16 in / bf16 or fp32 out native; other inputs typecast to bf16 first; bf8 / bf4
+    outputs converted from bf16; dtype=None takes the input's dtype (ttnn.matmul's rule)."""
+    w_t, w = weight(device, K0, N0)
+    imc = ttnn.DRAM_MEMORY_CONFIG if io == "dram" else in_mc("l1_ws", M, K0)
+    omc = ttnn.DRAM_MEMORY_CONFIG if io == "dram" else out_mc("l1_ws", M, N0)
+    a, a_q = act(device, (1, 1, M, K0), dtype=DT[idt], mc=imc)
+    y = amm.matmul(a, w, dtype=None if odt is None else DT[odt], memory_config=omc)
+    want = idt if odt is None else odt
+    assert y.dtype == DT[want], (y.dtype, want)
+    io_l = w.last_info["io"]
+    assert any("typecast" in s for s in io_l if s.startswith("in0:")) == (idt != "bf16"), io_l
+    assert any(s.startswith("out:") for s in io_l) == (want in ("bf8", "bf4")), io_l
+    check(f"dtype:{idt}->{odt}:{io}:M{M}", w, y, a_q @ w_t, out_dt=want)
+
+
+# ---------------------------------------------------------------------------------------------- layout and tiles
+@pytest.mark.parametrize("M", [1, 32, 100])
+@pytest.mark.parametrize("mc", ["dram_i", "l1_i"])
+@pytest.mark.parametrize("idt", ["bf16", "fp32"])
+def test_io_row_major_input(device, M, mc, idt):
+    """ROW_MAJOR activations are tilized first (to_layout)."""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, M, K0), dtype=DT[idt], layout=ttnn.ROW_MAJOR_LAYOUT,
+                 mc=ttnn.L1_MEMORY_CONFIG if mc == "l1_i" else None)
+    y = amm.matmul(a, w)
+    assert y.layout == ttnn.TILE_LAYOUT and any("row-major" in s for s in w.last_info["io"])
+    check(f"layout:row_major:{mc}:{idt}:M{M}", w, y, a_q @ w_t, out_dt=idt, shape=[1, 1, M, N0])
+
+
+@pytest.mark.parametrize("tile, M, native", [((32, 32), 32, True), ((16, 32), 16, True), ((8, 32), 8, True),
+                                             ((16, 32), 32, True), ((16, 32), 64, False), ((8, 32), 128, False),
+                                             ((32, 16), 32, False)])
+def test_io_tiles(device, tile, M, native):
+    """8/16-row tiles are native at M <= 32 (BANDS tiny-tile plans); above, and other tile widths, they are converted
+    to 32x32 through row-major (to_layout x 2)."""
+    w_t, w = weight(device, K0, N0)
+    try:
+        a, a_q = act(device, (1, 1, M, K0), tile=tile)
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"this tt-metal cannot make {tile} bf16 tiles: {e}")
+    y = amm.matmul(a, w)
+    io = [s for s in w.last_info["io"] if not s.startswith("route:")]
+    assert (io == []) == native, io
+    assert list(y.tile.tile_shape) == ([tile[0], 32] if native else [32, 32])
+    check(f"tile:{tile[0]}x{tile[1]}:M{M}", w, y, a_q @ w_t, shape=[1, 1, M, N0])
+
+
+# ---------------------------------------------------------------------------------------------- rank and batch
+@pytest.mark.parametrize("shape", [(64, K0), (1, 64, K0), (1, 1, 64, K0), (1, 4, 32, K0), (4, 1, 32, K0),
+                                   (2, 3, 32, K0), (1, 4, 7, K0), (1, 8, 1, K0), (2, 1, 1, 100, K0), (3, 40, K0)],
+                         ids=lambda s: "x".join(map(str, s)))
+@pytest.mark.parametrize("mc", ["dram_i", "l1_i"])
+def test_io_rank_batch(device, shape, mc):
+    """rank 2-5; leading dims against one weight (broadcast weight, ttnn's fuse_batch) are folded into M as a view of
+    the same buffer (the batches' padded tile rows ride along: M = 7 per batch computes 32 rows)."""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, shape, mc=ttnn.L1_MEMORY_CONFIG if mc == "l1_i" else None)
+    y = amm.matmul(a, w)
+    assert list(y.shape) == list(shape[:-1]) + [N0]
+    B = math.prod(shape[:-2])
+    assert any("folded" in s for s in w.last_info["io"]) == (B > 1)
+    check(f"rank:{'x'.join(map(str, shape))}:{mc}", w, y, a_q @ w_t)
+
+
+def test_io_batch_sharded(device):
+    """a height-sharded [1, 4, 32, K] activation (the shard spec covers the folded [128, K] rows) and a batched
+    output into an explicit width-sharded spec."""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 4, 32, K0), mc=smc(TM.HEIGHT_SHARDED, BT.L1, crs(0, 0, 3, 0), (32, K0)))
+    y = amm.matmul(a, w, memory_config=smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 7, 0), (128, N0 // 8)))
+    assert list(y.shape) == [1, 4, 32, N0]
+    check("rank:1x4x32 height-sharded", w, y, a_q @ w_t)
+
+
+# ---------------------------------------------------------------------------------------------- M / K / N
+@pytest.mark.parametrize("M", [1, 7, 33, 100, 1000])
+@pytest.mark.parametrize("N", [1000, 2880])
+def test_io_unaligned_mn(device, M, N):
+    """M and N not multiples of 32 (the weight's N is padded to whole tiles at prepare; M tiles padded)."""
+    w_t, w = weight(device, K0, N)
+    a, a_q = act(device, (1, 1, M, K0))
+    y = amm.matmul(a, w)
+    check(f"mn:M{M}:N{N}", w, y, a_q @ w_t, shape=[1, 1, M, N])
+
+
+def test_io_k_not_multiple_of_32(device):
+    with pytest.raises(ValueError, match="multiple of 32"):
+        amm.prepare_weight(device, torch.randn(1000, 256))
+
+
+# ---------------------------------------------------------------------------------------------- bias
+@pytest.mark.parametrize("bshape", ["1x1x1xN", "1xN", "N", "1x1xMxN"])
+@pytest.mark.parametrize("activation", [None, "silu", "gelu"])
+@pytest.mark.parametrize("M", [32, 256])
+def test_io_bias(device, bshape, activation, M):
+    """bias is added after the matmul (ttnn::add), the activation after the bias: act(a W + b), as ttnn.linear."""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, M, K0))
+    torch.manual_seed(5)
+    shp = {"1x1x1xN": (1, 1, 1, N0), "1xN": (1, N0), "N": (N0,), "1x1xMxN": (1, 1, M, N0)}[bshape]
+    b_t = torch.randn(*shp)
+    b = ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    y = amm.linear(a, w, bias=b, activation=activation)
+    f = {None: lambda x: x, "silu": torch.nn.functional.silu, "gelu": torch.nn.functional.gelu}[activation]
+    ref = f(a_q @ w_t + ttnn.to_torch(b).float().reshape(shp))
+    assert any(s.startswith("bias:") for s in w.last_info["io"])
+    check(f"bias:{bshape}:{activation}:M{M}", w, y, ref, shape=[1, 1, M, N0])
+
+
+@pytest.mark.parametrize("odt, omc", [("bf8", "dram_i"), ("fp32", "dram_i"), ("bf16", "l1_ws"), ("bf8", "l1_ws")])
+def test_io_bias_out(device, odt, omc):
+    """bias with a converted output dtype / a sharded output, and with a batch fold"""
+    M = 32
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 2, M, K0))
+    b_t = torch.randn(1, 1, 1, N0)
+    b = ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    mc = out_mc(omc, 2 * M, N0)
+    y = amm.linear(a, w, bias=b, dtype=DT[odt], memory_config=mc)
+    assert y.dtype == DT[odt]
+    check(f"bias_out:{odt}:{omc}", w, y, a_q @ w_t + ttnn.to_torch(b).float(), out_dt=odt, shape=[1, 2, M, N0])
+
+
+# ---------------------------------------------------------------------------------------------- transposes
+@pytest.mark.parametrize("M", [32, 256])
+def test_io_transpose_a(device, M):
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, K0, M))
+    y = amm.matmul(a, w, transpose_a=True)
+    assert any("transpose_a" in s for s in w.last_info["io"])
+    check(f"transpose_a:M{M}", w, y, a_q.transpose(-1, -2) @ w_t, shape=[1, 1, M, N0])
+
+
+@pytest.mark.parametrize("src", ["torch", "ttnn_dram", "ttnn_l1"])
+def test_io_transpose_b(device, src):
+    """transpose_b (a [N, K] weight, DeepSeek's D-I weights): prepared once (prepare_weight(..., transpose_b=True)),
+    then linear(..., transpose_b=True) as with ttnn.linear. A plain [N, K] ttnn weight is refused with that fix; a
+    transposed-prepared weight without transpose_b=True (and the reverse) is refused."""
+    torch.manual_seed(0)
+    K, N = K0, 768
+    w_nk = torch.randn(N, K) / math.sqrt(K)
+    if src == "torch":
+        w = amm.prepare_weight(device, w_nk, transpose_b=True, math_fidelity="HiFi2")
+    else:
+        t = ttnn.from_torch(w_nk, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device,
+                            memory_config=ttnn.L1_MEMORY_CONFIG if src == "ttnn_l1" else ttnn.DRAM_MEMORY_CONFIG)
+        a0, _ = act(device, (1, 1, 32, K))
+        with pytest.raises(ValueError, match="transpose_b=True"):
+            amm.linear(a0, t, transpose_b=True)
+        w = amm.prepare_weight(device, t, transpose_b=True, math_fidelity="HiFi2")
+    a, a_q = act(device, (1, 1, 32, K))
+    y = amm.linear(a, w, transpose_b=True)
+    with pytest.raises(ValueError, match="transpose_b"):
+        amm.linear(a, w)
+    check(f"transpose_b:{src}", w, y, a_q @ w_nk.T, shape=[1, 1, 32, N])
+
+
+# ---------------------------------------------------------------------------------------------- ttnn.linear arguments
+def ckc(device, fid, fp32=True, l1acc=True, approx=False):
+    return ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=fid, math_approx_mode=approx,
+                                                  fp32_dest_acc_en=fp32, packer_l1_acc=l1acc)
+
+
+@pytest.mark.parametrize("fp32, l1acc, approx", [(True, True, False), (False, True, False), (False, False, True),
+                                                 (True, False, True)])
+def test_io_compute_kernel_config(device, fp32, l1acc, approx):
+    """compute_kernel_config: math_fidelity sets a plain weight's fidelity (and must match a prepared weight's);
+    fp32_dest_acc_en / packer_l1_acc / math_approx_mode are accepted (fp32 accumulation always)."""
+    K, N = K0, 2048  # N tiles % 8 == 0: the plain DRAM-interleaved weight is read in place
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    t = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    a, a_q = act(device, (1, 1, 32, K))
+    y = amm.linear(a, t, compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi4, fp32, l1acc, approx))
+    p = pcc(ttnn.to_torch(y).float(), a_q @ w_t)
+    assert p >= 0.998
+    log_cell(f"ckc:fp32={fp32}:l1acc={l1acc}:approx={approx}", amm._raw_weight(t, "HiFi4"), p)
+    w = amm.prepare_weight(device, w_t, math_fidelity="LoFi")
+    with pytest.raises(ValueError, match="prepared with"):
+        amm.linear(a, w, compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi4))
+    y = amm.linear(a, w, compute_kernel_config=ckc(device, ttnn.MathFidelity.LoFi, fp32, l1acc, approx))
+    assert pcc(ttnn.to_torch(y).float(), a_q @ w_t) >= 0.99
+
+
+def test_io_program_config(device):
+    """program_config: ignored (automatmul plans its own grid and blocking) except fused_activation; core_grid
+    ignored; the tt-metal configs models pass are accepted as they are."""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, 32, K0))
+    silu = ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)
+    pc1d = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(8, 4), in0_block_w=4, out_subblock_h=1, out_subblock_w=1, out_block_h=1,
+        out_block_w=1, per_core_M=1, per_core_N=1, fuse_batch=True, fused_activation=silu, mcast_in0=True)
+    y = amm.linear(a, w, program_config=pc1d, core_grid=ttnn.CoreGrid(y=4, x=8))
+    check("program_config:1d+silu", w, y, torch.nn.functional.silu(a_q @ w_t))
+    pcd = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(in0_block_w=4, per_core_M=1, per_core_N=4,
+                                                                      fused_activation=None)
+    y = amm.linear(a, w, program_config=pcd)
+    check("program_config:dram_sharded", w, y, a_q @ w_t)
+    pc2d = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=(8, 8), in0_block_w=2, out_subblock_h=1, out_subblock_w=4, out_block_h=1,
+        out_block_w=4, per_core_M=1, per_core_N=4, transpose_mcast=False,
+        fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU))
+    y = amm.linear(a, w, program_config=pc2d)
+    check("program_config:2d+relu", w, y, torch.relu(a_q @ w_t))
+    with pytest.raises(ValueError, match="differ"):
+        amm.linear(a, w, program_config=pc2d, activation="silu")
+
+
+# ---------------------------------------------------------------------------------------------- preallocated output
+@pytest.mark.parametrize("kind", ["native", "native_l1ws", "bf8", "fp32_no_dtype", "l1_i", "dram_ws", "row_major",
+                                  "batched"])
+def test_io_output_tensor(device, kind):
+    """a preallocated output: written in place when it is the default output's spec, else filled by a copy."""
+    M = 32
+    w_t, w = weight(device, K0, N0)
+    shape = (1, 2, M, K0) if kind == "batched" else (1, 1, M, K0)
+    a, a_q = act(device, shape)
+    oshape = list(shape[:-1]) + [N0]
+    dt, layout, mc = ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG
+    if kind == "native_l1ws":
+        mc = out_mc("l1_ws", M, N0)
+    elif kind == "bf8":
+        dt = ttnn.bfloat8_b
+    elif kind == "fp32_no_dtype":
+        dt = ttnn.float32
+    elif kind == "l1_i":
+        mc = ttnn.L1_MEMORY_CONFIG
+    elif kind == "dram_ws":
+        mc = out_mc("dram_ws", M, N0)
+    elif kind == "row_major":
+        layout = ttnn.ROW_MAJOR_LAYOUT
+    out = ttnn.from_torch(torch.zeros(*oshape), dtype=dt, layout=layout, device=device, memory_config=mc)
+    y = amm.linear(a, w, optional_output_tensor=out)
+    assert y is out
+    copied = any("preallocated" in s for s in w.last_info["io"])
+    assert copied == (kind in ("bf8", "dram_ws", "row_major")), w.last_info["io"]
+    check(f"output_tensor:{kind}", w, out, a_q @ w_t, out_dt={ttnn.bfloat8_b: "bf8", ttnn.float32: "fp32"}.get(dt, "bf16"))
+
+
+# ---------------------------------------------------------------------------------------------- trace, program cache
+def test_io_trace_and_cache(device):
+    """converted calls (bf8 input, batch fold, bias, bf8 output into L1 width shards) are traceable: two warm-up calls
+    plan once, the trace replays bit-identically to an untraced call."""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 2, 16, K0), dtype=ttnn.bfloat8_b)
+    b = ttnn.from_torch(torch.randn(1, 1, 1, N0), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    mc = out_mc("l1_ws", 64, N0)
+    kw = dict(bias=b, dtype=ttnn.bfloat8_b, memory_config=mc, activation="silu")
+    stats = getattr(amm._N, "automatmul_matmul_stats", None)
+    s0 = stats()["planned"] if stats else 0
+    ref = ttnn.to_torch(amm.linear(a, w, **kw)).float()
+    ttnn.to_torch(amm.linear(a, w, **kw))
+    if s0:
+        assert stats()["planned"] - s0 == 1
+    tid = ttnn.begin_trace_capture(device, cq_id=0)
+    y = amm.linear(a, w, **kw)
+    ttnn.end_trace_capture(device, tid, cq_id=0)
+    for _ in range(3):
+        ttnn.execute_trace(device, tid, cq_id=0, blocking=True)
+        assert torch.equal(ttnn.to_torch(y).float(), ref)
+    ttnn.release_trace(device, tid)
+    exp = torch.nn.functional.silu(a_q @ w_t + ttnn.to_torch(b).float())
+    log_cell("trace:bf8_in+fold+bias+silu+bf8_l1ws_out", w, pcc(ref, exp))
+    assert pcc(ref, exp) >= 0.997
+
+
+# ---------------------------------------------------------------------------------------------- weights
+@pytest.mark.parametrize("kind", ["dram_i_n256", "dram_ws", "dram_i_n1000", "l1_i", "row_major", "fp32",
+                                  "dram_hs"])
+def test_io_weight_kinds(device, kind):
+    """plain ttnn weights: read in place (DRAM interleaved with ceil(N / 32) % 8 == 0, DRAM WIDTH_SHARDED); any other
+    weight is refused by matmul with the prepare_weight call that converts it once (through the host)."""
+    K = K0
+    N = 1000 if kind == "dram_i_n1000" else 1024
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    mc, layout, dt = ttnn.DRAM_MEMORY_CONFIG, ttnn.TILE_LAYOUT, ttnn.bfloat8_b
+    if kind == "dram_ws":
+        mc = smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K, N // 8))
+    elif kind == "dram_hs":
+        mc = smc(TM.HEIGHT_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K // 8, N))
+    elif kind == "l1_i":
+        mc = ttnn.L1_MEMORY_CONFIG
+    elif kind == "row_major":
+        layout, dt = ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16
+    elif kind == "fp32":
+        dt = ttnn.float32
+    t = ttnn.from_torch(w_t, dtype=dt, layout=layout, device=device, memory_config=mc)
+    a, a_q = act(device, (1, 1, 32, K))
+    in_place = kind in ("dram_i_n256", "dram_ws")
+    if in_place:
+        y = amm.linear(a, t)
+        p = pcc(ttnn.to_torch(y).float(), a_q @ w_t)
+        assert p >= 0.998
+        log_cell(f"weight:{kind}", amm._raw_weight(t, None), p)
+    else:
+        with pytest.raises(ValueError, match="prepare_weight"):
+            amm.linear(a, t)
+    w = amm.prepare_weight(device, t, math_fidelity="HiFi2")
+    y = amm.linear(a, w)
+    check(f"weight:{kind}:prepared", w, y, a_q @ w_t, shape=[1, 1, 32, N])
+
+
+def test_io_batched_weight_refused(device):
+    t = ttnn.from_torch(torch.randn(1, 4, K0, 256), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    a, _ = act(device, (1, 4, 32, K0))
+    with pytest.raises(ValueError, match="batched"):
+        amm.linear(a, t)
+    with pytest.raises(ValueError, match="batched"):
+        amm.prepare_weight(device, t)
+
+
+# ---------------------------------------------------------------------------------------------- refusals
+def test_io_refusals(device):
+    """what stays refused, each with a ValueError before anything runs"""
+    w_t, w = weight(device, K0, N0)
+    a, _ = act(device, (1, 1, 32, K0))
+    cases = {
+        "global_cb": (dict(global_cb=object()), "global_cb"),
+        "sub_device_id": (dict(sub_device_id=object()), "sub_device_id"),
+        "int output dtype": (dict(dtype=ttnn.uint32), "output dtype"),
+        "height-sharded output without spec": (dict(memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG), "shard spec"),
+        "block-sharded output without spec": (dict(memory_config=ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG), "shard spec"),
+        "output_tile": (dict(output_tile=ttnn.Tile((16, 32))), "output_tile"),
+        "bias with swiglu": None,
+        "activation": (dict(activation="exp"), "not supported"),
+    }
+    for name, c in cases.items():
+        if c is None:
+            continue
+        kw, match = c
+        with pytest.raises(ValueError, match=match):
+            amm.linear(a, w, **kw)
+    short, _ = act(device, (1, 1, 32, K0 - 32))
+    with pytest.raises(ValueError, match="does not match weight K"):
+        amm.linear(short, w)
+    ai = ttnn.from_torch(torch.randint(0, 9, (1, 1, 32, K0)).int(), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT,
+                         device=device)
+    with pytest.raises(ValueError, match="input dtype"):
+        amm.linear(ai, w)
+    bad = ttnn.from_torch(torch.zeros(1, 1, 64, N0), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with pytest.raises(ValueError, match="output_tensor must be"):
+        amm.linear(a, w, optional_output_tensor=bad)
+    g = torch.randn(K0, 256)
+    wp = amm.prepare_weight(device, (g, g), swiglu=True)
+    b = ttnn.from_torch(torch.randn(1, 1, 1, 256), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with pytest.raises(ValueError, match="swiglu"):
+        amm.linear(a, wp, activation="swiglu", bias=b)
+    log_cell("refusals", w, 1.0, refused=sorted(cases))
+
+
+# ---------------------------------------------------------------------------------------------- the models' calls
+def _dram_ws_weight(device, w_t, dtype=ttnn.bfloat8_b, banks=8):
+    K, N = w_t.shape
+    Np = -(-N // (32 * banks)) * 32 * banks  # tt_transformers' create_dram_sharded_mem_config pads N to the banks
+    wp = torch.zeros(K, Np)
+    wp[:, :N] = w_t
+    mc = smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, banks - 1, 0), (K, Np // banks))
+    return ttnn.from_torch(wp.reshape(1, 1, K, Np), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device,
+                           memory_config=mc), wp
+
+
+MODEL_CASES = {
+    # tt_transformers decode QKV / MLP: L1 width-sharded in, DRAM-sharded weight, L1_WIDTH_SHARDED out (no spec),
+    # DRAM-sharded program config, HiFi2 fp32 acc
+    "ttt_decode_dsh": dict(shape=(1, 1, 32, 2048), N=3072, in_mc="ws16", w="dram_ws", out=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                           pc="dsh", ckc=("HiFi2", True)),
+    # tt_transformers w2 decode: bf8 in0 L1 width-sharded, bf16 out L1 width-sharded
+    "ttt_decode_w2_bf8in": dict(shape=(1, 1, 32, 3584), N=2048, idt=ttnn.bfloat8_b, in_mc="ws16", w="dram_ws",
+                                out=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, odt=ttnn.bfloat16, pc="dsh", ckc=("HiFi2", False)),
+    # tt_transformers prefill: [1, S / 512, 512, K] D-I, the decode DRAM-sharded weight, 2D program config
+    "ttt_prefill_fold": dict(shape=(1, 2, 512, 2048), N=3072, w="dram_ws", out=ttnn.DRAM_MEMORY_CONFIG, pc="2d",
+                             ckc=("LoFi", False)),
+    # Llama Galaxy on BH (no prefetcher): D-I in, D-I weight, D-I bf8 out
+    "llama_glx_bh_decode": dict(shape=(1, 1, 32, 2048), N=3584, w="dram_i", wdt=ttnn.bfloat4_b, odt=ttnn.bfloat8_b,
+                                ckc=("LoFi", False)),
+    # Llama Galaxy prefill w2: bf8 in0 D-I, bf8 out, 2D program config
+    "llama_glx_prefill_w2": dict(shape=(1, 1, 1024, 3584), N=2048, idt=ttnn.bfloat8_b, w="dram_i", odt=ttnn.bfloat8_b,
+                                 pc="2d", ckc=("HiFi2", False)),
+    # DeepSeek decode MLA wq_kv_a: L1-WS in on 7 cores [32, 128], DRAM-sharded weight [896, 2112]
+    "ds_mla_wqkva": dict(shape=(1, 1, 32, 896), N=2112, in_mc="ws7", w="dram_ws", out="ws_out", pc="dsh",
+                         ckc=("LoFi", True)),
+    # DeepSeek lm head / gate: transpose_b D-I [N, K] weight, L1-I in and out
+    "ds_transpose_b": dict(shape=(1, 1, 32, 1024), N=512, in_mc="l1", w="nk", out=ttnn.L1_MEMORY_CONFIG,
+                           ckc=("HiFi2", True)),
+    # gpt-oss router: rank-2 [T, 2880] with bias, L1 out
+    "gptoss_router_rank2_bias": dict(shape=(32, 2880), N=32 * 8, w="dram_i", bias=True, out=ttnn.L1_MEMORY_CONFIG),
+    # gpt-oss prefill QKV: bf8 D-I in, 1-D bias, bf16 out
+    "gptoss_qkv_bf8_bias1d": dict(shape=(1, 1, 128, 2880), N=1280, idt=ttnn.bfloat8_b, w="dram_i", bias="1d",
+                                  odt=ttnn.bfloat16, ckc=("LoFi", False)),
+    # Qwen3.8-27B GDN out_proj: fp32 rank-3 L1-I in [1, B, 1536], D-I out
+    "q36_gdn_out_fp32": dict(shape=(1, 32, 1536), N=1280, idt=ttnn.float32, in_mc="l1", w="dram_i",
+                             odt=ttnn.bfloat16, ckc=("HiFi2", True)),
+    # Mixtral prefill w1: 2D program config with fused SILU
+    "mixtral_w1_silu_pc": dict(shape=(1, 1, 256, 1024), N=1792, w="dram_i", pc="2d_silu", ckc=("HiFi2", True)),
+    # Qwen3.8 QB2 fallback: rank-3 [1, S, K] with activation= and core_grid
+    "q8_rank3_act_coregrid": dict(shape=(1, 128, 1024), N=2048, w="dram_i", act="silu", core_grid=True),
+}
+
+
+@pytest.mark.parametrize("case", list(MODEL_CASES))
+def test_io_model_calls(device, case):
+    """the matmul / linear calls of the surveyed models (tt_transformers, Llama Galaxy, DeepSeek V3, gpt-oss, Qwen),
+    made with ttnn.linear's arguments through amm.linear, no tuning"""
+    c = MODEL_CASES[case]
+    shape, N = c["shape"], c["N"]
+    K, M = shape[-1], shape[-2]
+    Mp = -(-M // 32) * 32 * (math.prod(shape[:-2]) if len(shape) > 2 else 1)
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    imc = {None: ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG,
+           "ws16": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 7, 1), (Mp, K // 16)),
+           "ws7": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 6, 0), (Mp, K // 7))}[c.get("in_mc")]
+    a, a_q = act(device, shape, dtype=c.get("idt", ttnn.bfloat16), mc=imc)
+    wdt = c.get("wdt", ttnn.bfloat8_b)
+    transpose_b = False
+    if c["w"] == "dram_ws":
+        t, wp = _dram_ws_weight(device, w_t, wdt)
+        ref_w = wp
+    elif c["w"] == "nk":
+        t = ttnn.from_torch(w_t.T.contiguous(), dtype=wdt, layout=ttnn.TILE_LAYOUT, device=device)
+        t = amm.prepare_weight(device, t, transpose_b=True, math_fidelity=c.get("ckc", ("HiFi2",))[0])
+        transpose_b, ref_w = True, w_t
+    else:
+        t = ttnn.from_torch(w_t, dtype=wdt, layout=ttnn.TILE_LAYOUT, device=device)
+        ref_w = w_t
+        if (N // 32) % 8:
+            t = amm.prepare_weight(device, t, math_fidelity=c.get("ckc", ("HiFi2",))[0])
+    kw = {}
+    if "ckc" in c:
+        kw["compute_kernel_config"] = ckc(device, getattr(ttnn.MathFidelity, c["ckc"][0]), c["ckc"][1])
+    if "odt" in c:
+        kw["dtype"] = c["odt"]
+    out = c.get("out")
+    if out == "ws_out":
+        Nw = ref_w.shape[1]
+        out = smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 7, 0), (Mp, -(-Nw // (8 * 32)) * 32))
+    if out is not None:
+        kw["memory_config"] = out
+    pc = c.get("pc")
+    if pc == "dsh":
+        kw["program_config"] = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+            in0_block_w=K // 32 // 16 or 1, per_core_M=1, per_core_N=max(1, ref_w.shape[1] // 32 // 16),
+            fused_activation=None)
+    elif pc in ("2d", "2d_silu"):
+        kw["program_config"] = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(8, 8), in0_block_w=2, out_subblock_h=1, out_subblock_w=2,
+            out_block_h=max(1, Mp // 32 // 8), out_block_w=2, per_core_M=max(1, Mp // 32 // 8),
+            per_core_N=max(1, -(-ref_w.shape[1] // 32 // 8)), transpose_mcast=False,
+            fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU) if pc == "2d_silu" else None,
+            fuse_batch=True)
+    if c.get("act"):
+        kw["activation"] = c["act"]
+    if c.get("core_grid"):
+        kw["core_grid"] = ttnn.CoreGrid(y=8, x=8)
+    b_ref = 0
+    if c.get("bias"):
+        bshape = (ref_w.shape[1],) if c["bias"] == "1d" else (1, ref_w.shape[1])
+        b_t = torch.randn(*bshape)
+        kw["bias"] = ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        b_ref = ttnn.to_torch(kw["bias"]).float().reshape(bshape)
+    y = amm.linear(a, t, transpose_b=transpose_b, **kw)
+    f = torch.nn.functional.silu if (pc == "2d_silu" or c.get("act") == "silu") else (lambda x: x)
+    ref = f(a_q @ ref_w + b_ref)
+    if "dtype" in kw:
+        assert y.dtype == kw["dtype"]
+    w = t if isinstance(t, amm.AutoMatmulWeight) else amm._raw_weight(t, c.get("ckc", ("HiFi2",))[0])
+    odt = {ttnn.bfloat8_b: "bf8", ttnn.bfloat4_b: "bf4", ttnn.float32: "fp32"}.get(y.dtype, "bf16")
+    got = ttnn.to_torch(y).float()
+    p = pcc(got.reshape(ref.shape)[..., : ref.shape[-1]], ref)
+    assert p >= (0.99 if wdt == ttnn.bfloat4_b else PCC_OUT[odt]), f"{case}: PCC {p:.5f} ({w.last_info})"
+    log_cell(f"model:{case}", w, p)
+
+
+# ---------------------------------------------------------------------------------------------- mesh
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+def test_io_mesh(mesh_device):
+    """the conversions on a 1x4 mesh: bf8 batched activation, bias, bf8 output (column-parallel weight)"""
+    nd = mesh_device.get_num_devices()
+    K, N = K0, 1024 * nd
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(mesh_device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2", mesh_shard_dim=1)
+    a_t = torch.randn(1, 2, 32, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
+    b_t = torch.randn(1, 1, 1, N)
+    b = ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=-1))
+    y = amm.linear(a, w, bias=b, dtype=ttnn.bfloat8_b)
+    got = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=-1)).float()
+    a_q = ttnn.to_torch(ttnn.get_device_tensors(a)[0]).float()
+    ref = a_q @ w_t + b_t
+    p = pcc(got, ref)
+    assert p >= 0.997
+    log_cell("mesh:1x4 bf8 batched+bias+bf8 out", w, p)

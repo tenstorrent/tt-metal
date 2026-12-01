@@ -49,6 +49,7 @@ struct Last {
     uint32_t M = 0, th = 32;
     cost::CostEpi epi;
     std::string mlp_mode;  // set by mlp() on the gate / up weight
+    std::vector<std::string> io;  // set by matmul_io() after the call
 };
 
 }  // namespace ttnn::experimental::automatmul::native_detail
@@ -205,8 +206,23 @@ Tensor launch(
         Tensor yi = matmul(ai, w, layout, activation, fp32_out,
                            sharded(omc) ? std::optional(ttnn::L1_MEMORY_CONFIG) : std::optional(omc), std::nullopt,
                            force && *force == "2D" ? force : std::nullopt, kernel_dir, arg_tables);
+        const bool ai_l1 = ai.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
         if (sharded(a.memory_config())) {
             ai.deallocate(true);
+        }
+        {  // the conversion route's copies, for last_info()["io"] (the inner call recorded itself as the last call)
+            auto& cache = cache_of(*layout);
+            std::lock_guard<std::mutex> lock(cache.mu);
+            if (cache.last) {
+                if (sharded(a.memory_config())) {
+                    cache.last->io.push_back("route: in0 sharded -> " +
+                                             std::string(ai_l1 ? "L1" : "DRAM") +
+                                             " interleaved (to_memory_config; the planner's conversion route)");
+                }
+                if (sharded(omc)) {
+                    cache.last->io.push_back("route: out L1 interleaved -> sharded (to_memory_config)");
+                }
+            }
         }
         if (sharded(omc)) {
             const uint32_t Mt = (a.logical_shape()[-2] + th - 1) / th;
@@ -472,6 +488,16 @@ Tensor mlp(
     return y;
 }
 
+void set_last_io(const prim::WeightLayout& w, const std::vector<std::string>& io) {
+    auto& cache = cache_of(w);
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (cache.last) {  // the adapter's conversions, then the call's own (the L1S conversion route)
+        std::vector<std::string> all(io);
+        all.insert(all.end(), cache.last->io.begin(), cache.last->io.end());
+        cache.last->io = std::move(all);
+    }
+}
+
 MatmulStats matmul_stats() {
     std::lock_guard<std::mutex> lock(g_mu);
     return g_stats;
@@ -490,6 +516,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         return std::nullopt;
     }
     CallInfo ci;
+    ci.io = L->io;
     if (!L->mlp_mode.empty()) {
         ci.mode = L->mlp_mode;
         return ci;
