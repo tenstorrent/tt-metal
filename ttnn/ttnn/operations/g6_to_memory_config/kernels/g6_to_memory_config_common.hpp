@@ -29,10 +29,20 @@
 //                           k (RT arg 5) writes its first page to DRAM bank k mod NUM_DRAM_BANKS
 //  17 pull_window_trids     WALK_BANK pull: 0 = every read of the stripe in flight at once; T = at most T reads in
 //                           flight per mover, retired by transaction id
-//  18.. source TensorAccessorArgs, then target TensorAccessorArgs
+//  18 bounce_units          bounce walk: 0 = static split (RT args below); U = dynamic, the units [k *
+//  bounce_block_pages,
+//                           (k + 1) * bounce_block_pages) of the page range, k < U, claimed one by one from a shared
+//                           counter, so a mover on fast NoC paths takes more of them than one on slow paths
+//  19 counter_noc_x         dynamic bounce: NoC x of the core holding the claim counter (semaphore 0)
+//  20 counter_noc_y         dynamic bounce: NoC y of that core
+//  21 cb_bounce_ids         dynamic bounce: the claimed unit id of each block, reader -> writer (U = done)
+//  22 run_address_at        WALK_SHARD runs: 0 = the remote address of a run comes from its accessor; A = from RT args
+//                           A + 2 i (remote NoC x << 16 | y) and A + 2 i + 1 (byte offset in the remote shard), run i
+//  23 run_cap_pages         WALK_SHARD runs: a run ends after this many pages at most (0 = at the remote shard edge
+//  only) 24.. source TensorAccessorArgs, then target TensorAccessorArgs
 // Common runtime args: 0 source base address, 1 target base address.
 // Per-core runtime args of each mover kernel: WALK_SHARD: [cols, first_page, r0, c0, count, then the noc mask words
-//   (noc_plan) or the owner index (owner_rotate)]; WALK_BANK: none;
+//   (noc_plan) or the owner index (owner_rotate)]; WALK_BANK: [L1 bank hint, NO_BANK = scan];
 //   WALK_BOUNCE: [first, core_pages, rotation], first = a page id (page order) or a target storage slot (target
 //   order); rotation (page order) is where the walk starts inside [first, first + core_pages).
 
@@ -80,7 +90,14 @@ constexpr uint32_t remote_shard_w_tiles = get_compile_time_arg_val(14);
 constexpr bool noc_plan = get_compile_time_arg_val(15) != 0;
 constexpr bool owner_rotate = get_compile_time_arg_val(16) != 0;
 constexpr uint32_t pull_window_trids = get_compile_time_arg_val(17);
-constexpr auto src_args = TensorAccessorArgs<18>();
+constexpr uint32_t bounce_units = get_compile_time_arg_val(18);
+constexpr uint32_t counter_noc_x = get_compile_time_arg_val(19);
+constexpr uint32_t counter_noc_y = get_compile_time_arg_val(20);
+constexpr uint32_t cb_bounce_ids = get_compile_time_arg_val(21);
+constexpr uint32_t claim_semaphore = 0;
+constexpr uint32_t run_address_at = get_compile_time_arg_val(22);
+constexpr uint32_t run_cap_pages = get_compile_time_arg_val(23);
+constexpr auto src_args = TensorAccessorArgs<24>();
 constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 
 static_assert(walk <= WALK_BOUNCE, "unknown walk");
@@ -91,12 +108,16 @@ static_assert(pull_window_trids <= 15, "transaction ids 1..15");
 // The L1 bank this core holds: the bank whose entry in the firmware's bank -> NoC node table names this core. The
 // interleaved accessor builds a bank's address as l1_bank_to_noc_xy[noc][bank] << NOC_ADDR_COORD_SHIFT | offset and
 // self_address(0) carries exactly this core's node bits, so the match is is_local(get_noc_addr(bank)) without the
-// per-bank offset load and 64-bit address work. The allocator places one bank per compute core and shuffles the ids,
-// and no host binding exposes the map; banks past P own no page, so the scan stops there.
-FORCE_INLINE uint32_t find_own_bank() {
+// per-bank offset load and 64-bit address work. `hint` is the host's bank id for this core (the allocator's map,
+// descriptor knob BANK_HINT); one table load confirms it. Without a hint, or if it does not match, the table is
+// scanned (the allocator places one bank per compute core and shuffles the ids). Banks past P own no page.
+FORCE_INLINE uint32_t find_own_bank(uint32_t hint) {
     constexpr uint32_t scan_end = num_pages < NUM_L1_BANKS ? num_pages : NUM_L1_BANKS;
     const uint32_t key = static_cast<uint32_t>(noc_address_backend::self_address(0, noc_index) >> NOC_ADDR_COORD_SHIFT);
     const auto* table = l1_bank_to_noc_xy[noc_index];
+    if (hint < NUM_L1_BANKS && table[hint] == key) {
+        return hint < scan_end ? hint : NO_BANK;
+    }
 #pragma GCC unroll 4
     for (uint32_t bank = 0; bank < scan_end; ++bank) {
         if (table[bank] == key) {
@@ -104,6 +125,13 @@ FORCE_INLINE uint32_t find_own_bank() {
         }
     }
     return NO_BANK;
+}
+
+// Dynamic bounce: the page range [begin, end) of claim unit `unit`; the last unit may be short.
+FORCE_INLINE uint32_t unit_begin(uint32_t unit) { return unit * bounce_block_pages; }
+FORCE_INLINE uint32_t unit_end(uint32_t unit) {
+    const uint32_t end = (unit + 1) * bounce_block_pages;
+    return end < num_pages ? end : num_pages;
 }
 
 // Ablation stand-in for a stubbed transfer: keeps its address computation alive without touching the NoC.
@@ -117,33 +145,41 @@ FORCE_INLINE uint32_t local_slot(uint64_t noc_addr) {
     return noc_address_backend::extract_local_address(noc_addr);
 }
 
+// Perf ablation (descriptor ABLATE_DEFINES): stub the transfers of one direction, keep their address walk.
+#if defined(G6_ABLATE_READ)
+constexpr bool ablate_read = true;
+#else
+constexpr bool ablate_read = false;
+#endif
+#if defined(G6_ABLATE_WRITE)
+constexpr bool ablate_write = true;
+#else
+constexpr bool ablate_write = false;
+#endif
+
 // One page between this core's L1 and a remote NoC address: pull reads it into `local`, push writes it from there.
 // The page_size template bound selects the one-packet path (no burst loop).
 template <bool PULL>
 FORCE_INLINE void move_page(uint64_t remote, uint32_t local) {
-#if (defined(G6_ABLATE_READ) && PULL) || (defined(G6_ABLATE_WRITE) && !PULL)
-    sink(remote, local);
-#else
-    if constexpr (PULL) {
+    if constexpr (PULL ? ablate_read : ablate_write) {
+        sink(remote, local);
+    } else if constexpr (PULL) {
         noc_async_read<page_size>(remote, local, page_size);
     } else {
         noc_async_write<page_size>(local, remote, page_size);
     }
-#endif
 }
 
 // A run of pages between this core's L1 and a remote NoC address (the run walk of owner_walk).
 template <bool PULL>
 FORCE_INLINE void move_run(uint64_t remote, uint32_t local, uint32_t bytes) {
-#if (defined(G6_ABLATE_READ) && PULL) || (defined(G6_ABLATE_WRITE) && !PULL)
-    sink(remote, local + bytes);
-#else
-    if constexpr (PULL) {
+    if constexpr (PULL ? ablate_read : ablate_write) {
+        sink(remote, local + bytes);
+    } else if constexpr (PULL) {
         noc_async_read(remote, local, bytes);
     } else {
         noc_async_write(local, remote, bytes);
     }
-#endif
 }
 
 // The owner walk of pull_shard (PULL: target owner) and push_shard (!PULL: source owner), without the barrier.
@@ -155,7 +191,11 @@ FORCE_INLINE void move_run(uint64_t remote, uint32_t local, uint32_t bytes) {
 // Not TensorAccessor::shard_pages(): it rebuilds every page's NoC address from its tensor coordinates, measured at
 // ~250 cycles to start and ~31 per page on Blackhole, where the owned slot is base + slot * page_size.
 template <bool PULL, typename Owned, typename Remote>
-FORCE_INLINE void owner_walk([[maybe_unused]] const Owned& owned, const Remote& remote, uint32_t owned_base) {
+FORCE_INLINE void owner_walk(
+    [[maybe_unused]] const Owned& owned,
+    const Remote& remote,
+    uint32_t owned_base,
+    [[maybe_unused]] uint32_t remote_base) {
     const uint32_t cols = get_arg_val<uint32_t>(0);
     const uint32_t first_page = get_arg_val<uint32_t>(1);
     const uint32_t r0 = get_arg_val<uint32_t>(2);
@@ -182,15 +222,27 @@ FORCE_INLINE void owner_walk([[maybe_unused]] const Owned& owned, const Remote& 
         do {
             const uint32_t to_edge = remote_w - (col0 + c) % remote_w;
             uint32_t run = cols - c < to_edge ? cols - c : to_edge;
+            if constexpr (run_cap_pages != 0) {
+                run = run < run_cap_pages ? run : run_cap_pages;
+            }
             run = run < count ? run : count;
             bool mine = true;
             if constexpr (noc_plan) {
                 mine = ((get_arg_val<uint32_t>(5 + (run_index >> 5)) >> (run_index & 31)) & 1) == noc_index;
-                ++run_index;
             }
             if (mine) {
-                move_run<PULL>(remote.get_noc_addr(row_page + c), slot, run * page_size);
+                uint64_t remote_addr;
+                if constexpr (run_address_at != 0) {
+                    const uint32_t xy = get_arg_val<uint32_t>(run_address_at + 2 * run_index);
+                    const uint32_t offset = get_arg_val<uint32_t>(run_address_at + 2 * run_index + 1);
+                    remote_addr = get_noc_addr(xy >> 16, xy & 0xFFFF, remote_base + offset);
+                    ASSERT(remote_addr == remote.get_noc_addr(row_page + c));
+                } else {
+                    remote_addr = remote.get_noc_addr(row_page + c);
+                }
+                move_run<PULL>(remote_addr, slot, run * page_size);
             }
+            ++run_index;
             slot += run * page_size;
             c += run;
             count -= run;
@@ -220,8 +272,17 @@ FORCE_INLINE void owner_walk([[maybe_unused]] const Owned& owned, const Remote& 
             }
         } while (--count != 0);
     } else {
+        // noc_plan: bit i of the mask words is page i of the walk on NoC1; each mover moves the pages of its NoC.
+        [[maybe_unused]] uint32_t page_index = 0;
         do {
-            move_page<PULL>(remote.get_noc_addr(row_page + c), slot);
+            bool mine = true;
+            if constexpr (noc_plan) {
+                mine = ((get_arg_val<uint32_t>(5 + (page_index >> 5)) >> (page_index & 31)) & 1) == noc_index;
+                ++page_index;
+            }
+            if (mine) {
+                move_page<PULL>(remote.get_noc_addr(row_page + c), slot);
+            }
             slot += page_size;
             if (++c == cols) {
                 c = 0;

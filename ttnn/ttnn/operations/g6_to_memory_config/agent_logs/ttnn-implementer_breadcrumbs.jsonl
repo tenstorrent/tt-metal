@@ -39,3 +39,4 @@
 {"event":"hypothesis","detail":"staged depth: coalesced block lands in one burst; writer binds once reads are fast, so finer blocks start it earlier. Staging only pays for 576B pages (bf8b/bf16 lose)","ts":"2026-11-27T15:11:57-05:00"}
 {"event":"fix_applied","detail":"BOUNCE_STAGE_BELOW_PAGE_BYTES=1024 gate, BOUNCE_STAGED_DEPTH=6, BOUNCE_NOC_SWAP knob (none)","ts":"2026-11-27T15:11:57-05:00"}
 {"event":"test_run","what":"R3 final, median of 3","result":"2183 260.2, 2184 203.2, 2179 141.3, 2182 52.1, 2178 22.4, bf16 interleaved 31.0 us; unit 87/87; golden slice 19/19; bit-exact","ts":"2026-11-27T15:11:57-05:00"}
+{"event":"test_run","status":"pass","tests":"unit dir 97/97 + decode_plans 6/6 + zero-program tmc 10/10 + golden slice 182/182","refinement":4,"ts":"2026-12-01T21:45:08+01:00"}

@@ -7,7 +7,8 @@ Run under scripts/run_safe_pytest.sh --profile --no-py-zones <this file>. Env:
   G6_CASES  comma list of SCENARIOS keys (default qwen2183)
   G6_KNOBS  comma list NAME=VALUE of descriptor-module knobs to override
   G6_ABLATE comma list of kernel defines (G6_ABLATE_READ, G6_ABLATE_WRITE); skips the value check
-One op call per case, so CSV rows follow the case order.
+  G6_REPEAT op calls per case (default 1); CSV rows follow the case order, G6_REPEAT rows per case.
+  Small (launch-bound) cases need repeats: take the median of the calls after the first.
 """
 
 import os
@@ -21,13 +22,16 @@ from eval.golden_tests.g6_to_memory_config.feature_spec import CASES
 from eval.golden_tests.g6_to_memory_config.helpers import build_memory_config
 from ttnn.operations.g6_to_memory_config import g6_to_memory_config, plan_of
 
-SCENARIOS = {f"qwen{n}": CASES[("Qwen", n)][0] for n in (2178, 2179, 2180, 2181, 2182, 2183, 2184)}
+SCENARIOS = {f"qwen{n}": CASES[key][0] for key in CASES if key[0] == "Qwen" for n in (key[1],)}
+SCENARIOS.update({f"panoptic{n}": CASES[key][0] for key in CASES if key[0] == "Panoptic" for n in (key[1],)})
 SCENARIOS["bf16_interleaved"] = {
     "shape": [16, 128, 1536],
     "dtype": ttnn.bfloat16,
     "in_memory": {"buffer": "dram", "scheme": "interleaved"},
     "out_memory": {"buffer": "dram", "scheme": "interleaved"},
 }
+# The same 3072 bf16 pages as a 2-D tensor (the 3-D case's profiler capture comes back empty on this board).
+SCENARIOS["bf16_interleaved_2d"] = dict(SCENARIOS["bf16_interleaved"], shape=[2048, 1536])
 
 # 2183's volume, width-sharded over half the DRAM banks: 0-3 (one DRAM column) or 4-7 (the other).
 for name, (first, last) in {"banks0_3": (0, 3), "banks4_7": (4, 7)}.items():
@@ -81,9 +85,11 @@ def test_bench(device, monkeypatch, case):
     out_config = build_memory_config(scenario["out_memory"])
     plan = plan_of(tt_input, out_config)
     print(
-        f"BENCH {case}: regime={plan['regime']} order={plan['bounce_order']} noc_swap={plan['bounce_noc_swap']} block={plan['bounce_block_pages']} depth={plan['bounce_depth']}"
+        f"BENCH {case}: regime={plan['regime']} order={plan['bounce_order']} noc_swap={plan['bounce_noc_swap']} block={plan['bounce_block_pages']} depth={plan['bounce_depth']} units={plan['bounce_units']}"
     )
-    output = g6_to_memory_config(tt_input, out_config)
-    ttnn.synchronize_device(device)
+    for _ in range(int(os.environ.get("G6_REPEAT", "1"))):
+        output = g6_to_memory_config(tt_input, out_config)
+        ttnn.synchronize_device(device)
+        ttnn.ReadDeviceProfiler(device)  # one flush per call, so no launch is dropped from the CSV
     if not ablate:
         assert torch.equal(ttnn.to_torch(output), ttnn.to_torch(tt_input))
