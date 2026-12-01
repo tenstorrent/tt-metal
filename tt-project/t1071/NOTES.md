@@ -19,14 +19,14 @@ State at 2026-11-30 19:54 PST (run 3882).
   `test_prompt_reuse_minimax_h3.py` is not one of the six files `harness/checks/h3-host-tests.sh` runs.
   a798f72908fa has the fix for that test.
 
-## Run 3888, 2026-11-30 20:20-21:00 PST: the scope changed to the compile stalls (the spec's latest Update)
+## Run 3888, state at 2026-11-30 20:30 PST: the scope changed to the compile stalls (the spec's latest Update)
 
 - The reuse is task #1070's alone and is on ltx-rt (9e567e88e474, aa4c97ba9e6b, a851b7656b8b). Its jobs
   (`/home/smarton/fasth3/data/t1070/out/aa4c97ba9e6b-reuse10` and `-reuse4`, `verdict-rejudged.json` pass): every
   off, first, second and hit clip the same bytes; a hit clip 9.42 s against 9.71 s at 10 s (encoder 0.02 against
   0.36 s) and 3.57 s against 3.92 s at 4 s. a798f72908fa stays an unlanded fallback. `wait-reuse.sh` is no longer
   anyone's `retry_when`.
-- Compile stalls, read and sized (result note of 20:50 PST; proposal to sulphur, note 372809d752e13194):
+- Compile stalls, read and sized (result note of 20:27 PST, its text says 20:50 by mistake; proposal to sulphur, note 372809d752e13194):
   - Both are kernel builds for programs tied to a row count, paid when the kernels are not in the on-disk kernel
     cache. Records: `/home/smarton/fasth3/data/t1065/out/9cf21b09f31b-s10/results.jsonl` and `-s4` (task #1065's
     jobs 787 and 790, one shared `TT_METAL_CACHE`).
