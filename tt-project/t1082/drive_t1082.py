@@ -4,18 +4,18 @@ serves them. Rule: /home/smarton/fasth3/private/streaming/stack/RULE.txt.
 
 A job (label) loads the model twice, in two processes of run1082.sh: phase A without a VAE switch, phase B with
 H3_VAE_TILE_OVERLAP=32 in the worker environment (read when the model loads).
-  s10  A: 10 s clips, one block an arm (its warm-up clips, its four clips, then one clip as a repeated request):
+  s10  A: 10 s clips, one block an arm (its warm-up clips, then its four clips):
             ctl   ddds  no request switch (the served stream clip)
             ldds  Ldds  MINIMAX_H3_LOWRES_STEPS=1 MINIMAX_H3_LOWRES_SCALE=2/3 H3_SOL_COUNT_LOWRES=1
             ldss  Ldss  the same and H3_SOL_DENSE_STEPS_JOB=2
+            ddss  ddss  H3_SOL_DENSE_STEPS_JOB=2 alone, at full size (message 2074)
           latents and sound kept; then every latent decoded by default (tile overlap 64): <arm>-10s-o64-<clip>
        B: the same latents decoded with tile overlap 32: <arm>-10s-o32-<clip>
   s4   the same at 4 s with ctl (ddds) and dsss (H3_SOL_DENSE_STEPS_JOB=1); no repeated request
 L = the forward at 896x512, d = dense at full size, s = Sol sparse. Every counted clip is rendered with
-MINIMAX_H3_PROMPT_REUSE=0 (a request whose prompt is new). The repeated request (<arm>-10s-reuse-c4-s42) is case 4,
-seed 42 again with prompt reuse on, as the third or later request of that prompt and frames in the process (the first
-two are warm-up clips); only its times, its latent hash and its frames' crc are kept, beside the same clip without
-reuse. A counted clip with a trace capture or a program-cache miss inside is run once more under the same name.
+MINIMAX_H3_PROMPT_REUSE=0 (a request whose prompt is new), and so is every warm-up. Since message 2074 (00:06 PST
+12-01: a real stream sends a new prompt every clip) no block asks for the repeated request with prompt reuse on
+(<arm>-10s-reuse-c4-s42); its code below stays, switched off by each block's last field. A counted clip with a trace capture or a program-cache miss inside is run once more under the same name.
 Decodes: one block a process over all latents, through the pipeline's own _decode_video: two decodes that are not
 timed, then one timed decode a clip; a clip's frames are written (raw yuv420p, and the pipeline's own export with
 the clip's sound) and let go before the next decode.
@@ -97,13 +97,14 @@ def arm(pattern, env=None):
 
 
 # (arm name, the arm, its warm-up clips as (clip, prompt reuse on), a repeated request after its four clips).
-# Warm-up lists as task 1072's blocks; the control's two case-4 warm-ups run with prompt reuse on, so the repeated
-# request is the third of its prompt and frames.
+# Warm-up lists as task 1072's blocks. Message 2074: no warm-up with prompt reuse on and no repeated request.
 if LABEL == "s10":
     BLOCKS = [
-        ("ctl", arm("ddds"), [(W4, True), (WA, False), (W4, True)], True),
-        ("ldds", arm("Ldds", LR), [(W4, False), (WA, False)], True),
-        ("ldss", arm("Ldss", {**LR, DSJ: "2"}), [(W4, False), (WA, False)], True),
+        # message 2074 (00:06 PST 12-01): no repeated request with prompt reuse on; the arm ddss (full size, 2 dense)
+        ("ctl", arm("ddds"), [(W4, False), (W1, False), (WA, False)], False),
+        ("ldds", arm("Ldds", LR), [(W4, False), (WA, False)], False),
+        ("ldss", arm("Ldss", {**LR, DSJ: "2"}), [(W4, False), (WA, False)], False),
+        ("ddss", arm("ddss", {DSJ: "2"}), [(W4, False), (WA, False)], False),
     ]
 else:
     BLOCKS = [

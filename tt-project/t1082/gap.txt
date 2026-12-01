@@ -1,4 +1,4 @@
 two low-res first forwards (LLdd / LLds): 1.59 / 2.05 s a 10 s clip in task 1072's driver (measured there, 0.69 / 1.15 s beyond one low-res forward); both missed there on band flicker and doubled background edges, so they are not offered
 one dense forward at 10 s (dsss, H3_SOL_DENSE_STEPS_JOB=1): about 0.5 s beyond two dense forwards (estimated: one more sparse forward); it missed on shimmer by 1.2% alone, so it is not offered at 10 s
 kernel cuts of the sparse forward not on ltx-rt (plan cache inside the op at most 0.23 s, member tables 0.04-0.08 s at 4 forwards): estimated ceilings from t879/GAP.md, not measured on this clip
-8-forward Sol for the stream (the order's second form): not part of this measure
+8 forwards on one box: closed for 1344x768 by message 2074 (00:06 PST 12-01: 14.5 s a 10 s clip and a miss on shimmer, the chat agent's figures); no 8-forward clip is in this measure

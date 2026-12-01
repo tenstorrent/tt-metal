@@ -47,11 +47,17 @@ DIMS = ("subject_consistency", "background_consistency", "imaging_quality")
 SERVED, TARGET = {"10s": 9.06, "4s": 3.92}, 3.7  # the clip as served on blx04 (seconds), the 10 s clip's target
 PAIRS = (("4", 42), ("4", 43), ("1", 42), ("a", 6))
 FWD = {"L": "dense at 896x512", "d": "dense", "s": "Sol sparse"}
-CELLS = {  # cell: clip length, the arm's name in the job, its forwards (L low-res dense, d dense, s Sol sparse), prompt reuse timed
-    "stack10-ldds": {"S": "10s", "arm": "ldds", "pattern": "Ldds", "reuse": True},
-    "stack10-ldss": {"S": "10s", "arm": "ldss", "pattern": "Ldss", "reuse": True},
+# cell: clip length, the arm's name in the job, its forwards (L low-res dense, d dense, s Sol sparse). Message 2074 (00:06 PST 12-01): every clip is timed
+# without prompt reuse (no repeated request is rendered, so "reuse" is off in every cell), and the arm ddss alone is a cell of its own.
+CELLS = {
+    "stack10-ldds": {"S": "10s", "arm": "ldds", "pattern": "Ldds", "reuse": False},
+    "stack10-ldss": {"S": "10s", "arm": "ldss", "pattern": "Ldss", "reuse": False},
+    "stack10-ddss": {"S": "10s", "arm": "ddss", "pattern": "ddss", "reuse": False},
     "stack4-dsss": {"S": "4s", "arm": "dsss", "pattern": "dsss", "reuse": False},
 }  # fmt: skip
+# from the chat agent's own stream runs (message 2074; data, not ours): one box is real time at 1344x768 only when a 10 s clip holds the device below
+# about 9.3 s; answers need about 7 s; 0.35-0.6 s pass between clips
+REALTIME, ANSWERS, BETWEEN = 9.3, 7.0, 0.6
 ROWIDS = ("arm@64", "control@32", "arm@32")
 PROMPT = {"4": "hedgehog", "1": "owl", "a": "alley-face"}
 # tile borders of the decode in the frame (task 1066's seamcols.py): columns of overlap 32, of overlap 64, rows of both
@@ -768,11 +774,13 @@ def judge():
         return {"row": rowid, "stem": stem_of(cell, rowid), "n": len(prs), "call": call, "miss": miss, "pending": pend, "notes": notes}, prs
 
     verdict, stack_s = {}, {}
-    lines = [f"Stacked cuts on Mystic stream clips (FastH3 task 1082). Judged {now()} {time.strftime('%Y-%m-%d', time.gmtime(time.time() - 8 * 3600))}.",
+    lines = ["All times in this table are WITHOUT prompt reuse: every counted clip was rendered with MINIMAX_H3_PROMPT_REUSE=0 in its request env (a real stream "
+             "sends a new prompt every clip), and no repeated request with reuse on was rendered.",
+             f"Stacked cuts on Mystic stream clips (FastH3 task 1082). Judged {now()} {time.strftime('%Y-%m-%d', time.gmtime(time.time() - 8 * 3600))}.",
              f"Every row: Mystic 0.25 (v1tm025), start + last frame (fl2v), 1344x768, 4 forwards, warm, blx04, ltx-rt {SHA}; 4 clips a row (3 prompts: hedgehog "
              "c4 seeds 42 and 43, owl c1 seed 42, alley face ca seed 6).",
              "Forwards, in order: L = dense at 896x512 (low-res first forward), d = dense at full size, s = Sol sparse. The control is ddds with the default decode "
-             "(tile overlap 64), rendered in the same job and model load as the rows.",
+             "(tile overlap 64), rendered in the same job and model load as the rows (a cell says so where a clip was not, and leaves it out of its times).",
              "Rows of a cell: arm@64 = the forward cut alone; control@32 = the overlap cut alone (the control's latents, decoded with overlap 32); arm@32 = the stack "
              "(the cell's call). Like for like: same job, seeds, frames, size and export; a @32 row is a second decode of its @64 row's latents.",
              EXPORT + ".",
@@ -789,6 +797,12 @@ def judge():
                               clip_s(cell, "arm@32"), clip_s(cell, "control@32"))  # fmt: skip
         both = [k for k in keys if k in ctl and k in t32]
         notes, sp = [], {}
+        # like for like: a clip whose control was rendered in another job (another model load) is left out of the cell's times
+        apart = sorted(k for k in both if ren[f"ctl-{S}-{k}"].get("job") != ren.get(f"{a}-{S}-{k}", {}).get("job"))
+        if apart:
+            notes.append(f"NOT like for like in time: {len(apart)} of {len(both)} clips ({' '.join(apart)}) were rendered in another job and model load than their control "
+                         f"(a job that ran out of time resumes in the next); they are left out of the times below. Their pictures are judged as the others'.")  # fmt: skip
+            both = [k for k in both if k not in apart]
         ran = sorted({ren[f"{a}-{S}-{k}"].get("pattern_ran") for k in keys if f"{a}-{S}-{k}" in ren})
         ranc = sorted({ren[f"ctl-{S}-{k}"].get("pattern_ran") for k in keys if f"ctl-{S}-{k}" in ren})
         env = next((ren[f"{a}-{S}-{k}"].get("per_request_env") for k in keys if f"{a}-{S}-{k}" in ren), None)
@@ -842,7 +856,7 @@ def judge():
         if main["call"] == "MISS":
             nxt = next((rid for rid in ("arm@64", "control@32") if res[rid][0]["call"] == "PASS"), None)
         verdict[cell] = {"arm": a, "pattern": C["pattern"], "length": S, "call": main["call"], "miss": main["miss"], "pending": main["pending"], "n": main["n"],
-                         "request_env": env, "load_env": {"H3_VAE_TILE_OVERLAP": "32"}, "speed": sp, "next_smaller_pass": nxt,
+                         "request_env": env, "load_env": {"H3_VAE_TILE_OVERLAP": "32"}, "speed": sp, "timed_clips": len(both), "control_in_another_job": apart, "next_smaller_pass": nxt,
                          "unreachable": unreach.read_text().strip() if unreach.exists() else None, "rows": {rid: res[rid][0] for rid in ROWIDS}, "notes": notes}  # fmt: skip
         lines += [f"cell {cell}: {C['pattern']} + VAE tile overlap 32" + (" + prompt reuse" if C["reuse"] else "") + f", {'10 s (243 frames)' if S == '10s' else '4 s (107 frames)'}: "
                   f"{main['call']} on {main['n']} of {len(PAIRS)} clips" + (f" (misses: {'; '.join(main['miss'])})" if main["miss"] else "")
@@ -869,26 +883,41 @@ def judge():
                              f"{(fm(ro(c), 3) + ' -> ') if S == '10s' else ''}{fm(ro(r), 3)}, {cnt} | {two('kept', 'last_db', 2)} | "
                              f"{fm(max(sm_['col_bands']) if sm_ else None)}")  # fmt: skip
         lines.append("")
-    # one box: a stream needs one 10 s chain clip per 10 s played; what is left of the 10 s goes to answers (4 s clips)
-    c4 = stack_s.get("stack4-dsss")
-    if c4:
-        lines.append("One box, a chain clip and answers (device seconds only; no export, queue or hand-over time: an upper bound). answers a chain clip = "
-                     "(10 - chain clip seconds) / answer clip seconds:")  # fmt: skip
-        ans = {"answer as served today (ddds, overlap 64)": (c4["control"], SERVED["4s"]),
-               f"answer with the stack ({verdict['stack4-dsss']['call']})": (c4["stack"], c4["stack_as_served"])}  # fmt: skip
-        chains = {"chain as served today (ddds, overlap 64)": (stack_s.get("stack10-ldds", stack_s.get("stack10-ldss", {})).get("control"), SERVED["10s"])}
-        for cell in ("stack10-ldds", "stack10-ldss"):
-            if cell in stack_s:
-                chains[f"chain {cell} ({verdict[cell]['call']})"] = (stack_s[cell]["stack"], stack_s[cell]["stack_as_served"])
-        fit = {}
-        for cn, (ch, chs) in chains.items():
-            for an, (aw, aws) in ans.items():
-                if ch is None:
-                    continue
-                fit[f"{cn} | {an}"] = {"here": round((10 - ch) / aw, 2), "as_served": round((10 - chs) / aws, 2)}
-                lines.append(f"  {cn} {fm(ch)} s here, {fm(chs)} s as served | {an} {fm(aw)} s here, {fm(aws)} s as served | answers a chain clip: "
-                             f"{(10 - ch) / aw:.2f} here, {(10 - chs) / aws:.2f} as served")  # fmt: skip
-        verdict["one_box"] = fit
+    # one box (message 2074): each 10 s row's margin to the real-time line and to 7 s, and the 4 s answers that fit in its spare time
+    tens = [c for c in CELLS if CELLS[c]["S"] == "10s" and c in stack_s]
+    if tens:
+        a4 = (stack_s.get("stack4-dsss") or {}).get("arm@32")
+        lines += [f"One box: real time and answers. From the chat agent's own stream runs (data, not ours; nothing of this task ran on or read f302 or f102): one box is "
+                  f"real time at 1344x768 only when a 10 s clip holds the device below about {REALTIME} s; answers need about {ANSWERS:.0f} s; inside a stream the "
+                  "clip holds the device 9.2-9.4 s on f302 and 9.8-10.4 s on f102, plus 0.35-0.6 s between clips.",
+                  "Ours, measured: device seconds of the pipeline call on blx04 in this task's driver, without prompt reuse, outside a stream (no export, queue or "
+                  f"hand-over time). Margin = line minus clip seconds: + is room under the line, - is over it. 4 s answers a chain clip = the room under {REALTIME} s "
+                  "/ the measured seconds of the 4 s dsss + overlap 32 row"
+                  + (f" ({fm(a4)} s here, {verdict['stack4-dsss']['call']})" if a4 else " (not measured: job s4 has no clips yet)")
+                  + f"; in brackets with {BETWEEN} s between clips counted on each answer. 'as served' = the served clip ({SERVED['10s']} s) minus the seconds saved here."]  # fmt: skip
+        first = stack_s[tens[0]]
+        rows = [("control ddds, overlap 64 (as served today)", first["control"], first["control"], None),
+                ("control ddds, overlap 32", first.get("control@32"), first["control"], None)]  # fmt: skip
+        for cell in tens:
+            p, sp = CELLS[cell]["pattern"], stack_s[cell]
+            rows += [(f"{p}, overlap 64", sp.get("arm@64"), sp["control"], None), (f"{p}, overlap 32 = cell {cell}", sp["arm@32"], sp["control"], verdict[cell]["call"])]
+        box = {}
+        for nm, t, ctl, call in rows:
+            if t is None:
+                continue
+            srv = SERVED["10s"] - (ctl - t)
+            f = {"here_s": round(t, 3), "as_served_s": round(srv, 3), "call": call}
+            for k, x in (("here", t), ("as_served", srv)):
+                room = max(0.0, REALTIME - x)
+                f[k] = {"to_realtime_s": round(REALTIME - x, 2), "to_answers_s": round(ANSWERS - x, 2),
+                        "answers_a_chain_clip": round(room / a4, 2) if a4 else None, "answers_with_between": round(room / (a4 + BETWEEN), 2) if a4 else None}  # fmt: skip
+            box[nm] = f
+            h, v = f["here"], f["as_served"]
+            ans = lambda d: f"{d['answers_a_chain_clip']:.2f} ({d['answers_with_between']:.2f})" if a4 else "not measured"  # noqa: E731
+            lines.append(f"  {nm}{' (' + call + ')' if call else ''}: {fm(t)} s here, {h['to_realtime_s']:+.2f} s to the {REALTIME} s line, {h['to_answers_s']:+.2f} s to "
+                         f"{ANSWERS:.0f} s, 4 s answers a chain clip {ans(h)} | about {fm(srv)} s as served, {v['to_realtime_s']:+.2f} s to {REALTIME} s, "
+                         f"{v['to_answers_s']:+.2f} s to {ANSWERS:.0f} s, answers {ans(v)}")  # fmt: skip
+        verdict["one_box"] = box
         lines.append("")
     (DEST / "verdict.json").write_text(json.dumps(verdict, indent=1))
     extra = (HERE / "table-end.txt").read_text().rstrip().splitlines() if (HERE / "table-end.txt").exists() else []
@@ -902,13 +931,15 @@ def brief():
     for cell in CELLS:
         x = v[cell]
         sp = x.get("speed") or {}
-        print(f"- {cell} ({x['pattern']} + overlap 32" + (" + prompt reuse" if CELLS[cell]["reuse"] else "") + f"): {x['call']} on {x['n']} of {len(PAIRS)} clips; "
+        print(f"- {cell} ({x['pattern']} + overlap 32" + (" + prompt reuse" if CELLS[cell]["reuse"] else ", no prompt reuse") + f"): {x['call']} on {x['n']} of {len(PAIRS)} clips; "
               f"control {fm(sp.get('control'))} s -> stack {fm(sp.get('stack'))} s here, about {fm(sp.get('stack_as_served'))} s as served (served {SERVED[x['length']]} s)"
               + (f"; misses: {'; '.join(x['miss'])}" if x["miss"] else "") + (f"; not measured: {', '.join(x['pending'])}" if x["pending"] else "")
               + (f"; next smaller stack that passes: {x['next_smaller_pass']}" if x.get("next_smaller_pass") else "")
               + (f"; unreachable: {x['unreachable']}" if x.get("unreachable") else "") + ".")  # fmt: skip
     for k, f in (v.get("one_box") or {}).items():
-        print(f"  one box: {k}: {f['here']} answers a chain clip here, {f['as_served']} as served")
+        h = f["here"]
+        print(f"  one box (no prompt reuse): {k}: {f['here_s']} s here, {h['to_realtime_s']:+.2f} s to the {REALTIME} s line, {h['to_answers_s']:+.2f} s to "
+              f"{ANSWERS:.0f} s, 4 s answers a chain clip {h['answers_a_chain_clip']}; about {f['as_served_s']} s as served")
 
 
 def work(stages):

@@ -3,7 +3,7 @@
 # (/home/sulphur/models/v1/v1tm025.safetensors, read in place), 1344x768, start + last-frame stream clips with
 # sound: the cuts that passed alone, stacked in one request (drive_t1082.py).
 #   s10: 10 s clips: control ddds, Ldds and Ldss (one low-res first forward counted as a Sol step, then 2 or 1
-#        dense forwards), each arm's 4 clips and one repeated request with prompt reuse on
+#        dense forwards) and ddss (2 dense forwards at full size), each arm's 4 clips, all without prompt reuse
 #   s4:  4 s clips: control ddds and dsss (one dense forward)
 # Phase A (no VAE switch) renders, keeps the latents and decodes each with tile overlap 64; phase B
 # (H3_VAE_TILE_OVERLAP=32, read when the model loads, so a second process) decodes the same latents again.
