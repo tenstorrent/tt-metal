@@ -1237,6 +1237,7 @@ class PPPrefill:
             ttnn.end_trace_capture(self.mesh, self.trace_id, cq_id=0)
             ttnn.synchronize_device(self.mesh)
         self._trace_guard = TraceL1Guard(self.mesh, "prefill")  # the L1 its replays assume (model.TraceL1Guard)
+        self._warm_carries()
 
     def reset(self):
         """a new prompt: the GDN states and conv carries zero (a stage's first chunk starts from them) and the chunks in
@@ -1557,13 +1558,19 @@ class PPPrefill:
         for g, (p, j) in enumerate(order):
             rows[p, gdn_js.index(j)] = full[g]
         lap("conv: carries built (host)")
+        self._carries_up(rows, gdn_js)
+        lap("conv: carries up")
+
+    def _carries_up(self, rows, gdn_js):
+        """(다-3) rows [n, GDN layers of a stage, CONV_K - 1, CONV_CH] (bf16, one block per chip) -> each GDN layer j's
+        carry: its 3 rows up row-major, zero-padded to 32 rows and tilized on the device"""
         up = ttnn.from_torch(
             rows,
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=shard,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
         )
         for k, j in enumerate(gdn_js):
             x = ttnn.slice(up, [0, k, 0, 0], [1, k + 1, CONV_K - 1, CONV_CH])
@@ -1574,7 +1581,13 @@ class PPPrefill:
                 ttnn.deallocate(t)
         ttnn.deallocate(up)
         ttnn.synchronize_device(self.mesh)
-        lap("conv: carries up")
+
+    def _warm_carries(self):
+        """(다-3) load_prefix's carry programs (slice, pad, tilize, copy) compiled at capture rather than in a server's
+        first cache hit (~0.65 s once a process): zeros into the carries, as reset leaves them"""
+        gdn_js = [j for j in range(self.Ls) if not self.kinds[j]]
+        if gdn_js:
+            self._carries_up(torch.zeros(self.n, len(gdn_js), CONV_K - 1, CONV_CH, dtype=torch.bfloat16), gdn_js)
 
     def run_from(self, token_ids, h, chunk=None, drain=True, capture_at=None):
         """after load_prefix(model, h, ...): prefill positions h .. T - 1 of token_ids [T] (the whole prompt; its first
