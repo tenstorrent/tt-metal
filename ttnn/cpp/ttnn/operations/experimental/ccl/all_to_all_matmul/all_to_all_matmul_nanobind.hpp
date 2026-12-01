@@ -7,6 +7,7 @@
 
 namespace ttnn::operations::experimental::ccl {
 
+namespace nb = nanobind;
 void bind_all_to_all_matmul(nb::module_& mod);
 
 }  // namespace ttnn::operations::experimental::ccl

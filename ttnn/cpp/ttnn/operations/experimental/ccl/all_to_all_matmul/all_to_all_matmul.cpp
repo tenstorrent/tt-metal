@@ -125,7 +125,6 @@ void check_caller_errors(
     const Tensor& input,
     const Tensor& weight,
     int32_t cluster_axis,
-    tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     int32_t qk_rope_head_dim = 0,
@@ -237,8 +236,7 @@ AllToAllMatmulParams resolve_params(
     int32_t qk_rope_head_dim = 0,
     const std::optional<MemoryConfig>& rope_memory_config = std::nullopt) {
     TT_FATAL(is_device_tensor(input), "all_to_all_matmul: input_tensor must be a device tensor");
-    check_caller_errors(
-        input, weight, cluster_axis, topology, num_links, memory_config, qk_rope_head_dim, rope_memory_config);
+    check_caller_errors(input, weight, cluster_axis, num_links, memory_config, qk_rope_head_dim, rope_memory_config);
     AllToAllMatmulParams params{
         .cluster_axis = static_cast<uint32_t>(cluster_axis),
         .topology = topology,
