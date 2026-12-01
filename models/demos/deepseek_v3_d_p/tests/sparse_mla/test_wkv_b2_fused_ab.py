@@ -57,13 +57,15 @@ HOST_N = int(os.environ.get("EARLY_Q_HOST_N", 50))
 HOST_WARM = 5
 
 _PARAMS = [p for p in gate_params() if not GATE_CASES.get(p.values[3], (None, True))[1]]
+# The whole-layer A/B also runs the GLM-5.3 shared layer (no indexer: it reuses a full layer's top-k).
+_LAYER_PARAMS = list(gate_params())
 
 
 def _set_path(path):
     mla_module.MLA_A2AMM_WKV_B2 = path == "fused"
 
 
-def _build(mesh_device, device_params, variant, config_only, scenario):
+def _build(mesh_device, device_params, variant, config_only, scenario, shared_layer=False):
     chunk = BOX.chunk
     cache = BOX.cache_tokens(SCENARIO_CACHE_TOKENS[scenario])
     case = build_sparse_perf_case(
@@ -74,6 +76,7 @@ def _build(mesh_device, device_params, variant, config_only, scenario):
         chunk=chunk,
         topology=per_axis_topology(device_params["fabric_config"]),
         sp_axis=BOX.sp_axis,
+        shared_layer=shared_layer,
     )
     mla = case.mla
     reason = mla._wkv_b2_fusion_layer_refusal()
@@ -502,13 +505,17 @@ BOTH_TRACED_REPLAYS = int(os.environ.get("EARLY_Q_TRACED_REPLAYS", 10))
 
 @pytest.mark.timeout(0)
 @pytest.mark.parametrize(
-    "mesh_device, device_params, variant, case_name", _PARAMS, indirect=["mesh_device", "device_params", "variant"]
+    "mesh_device, device_params, variant, case_name",
+    _LAYER_PARAMS,
+    indirect=["mesh_device", "device_params", "variant"],
 )
 @pytest.mark.parametrize("scenario", ["warm"])
 def test_layer_both_sites_ab(request, mesh_device, device_params, variant, case_name, config_only, scenario):
     from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
-    case, chunk, cache = _build(mesh_device, device_params, variant, config_only, scenario)
+    case, chunk, cache = _build(
+        mesh_device, device_params, variant, config_only, scenario, shared_layer=GATE_CASES[case_name][1]
+    )
     mla = case.mla
     clamp = os.environ.get("EARLY_Q_CPU_CLOCK", "1") == "1"
     clock = hold_full_cpu_clock() if clamp else None
