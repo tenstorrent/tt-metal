@@ -927,7 +927,7 @@ def sparse_sdpa_golden(
     )
     if attention_sink is not None and attention_sink.shape[-1] == q.shape[1]:
         attention_sink = attention_sink.permute(0, 3, 1, 2)
-    return sparse_mla(q, kvpe, indices.to(torch.int64), scale, v_dim, attention_sink)
+    return sparse_mla(q, kvpe, indices.to(torch.int64), scale, v_dim, attention_sink).to(torch.bfloat16)
 
 
 def sparse_attention_ref_msa(
