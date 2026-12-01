@@ -896,7 +896,8 @@ jobs:
       ${{
         always() &&
         contains(join(needs.*.result, ','), 'success') ||
-        contains(join(needs.*.result, ','), 'failure')
+        contains(join(needs.*.result, ','), 'failure') ||
+        (github.event_name == 'merge_group' && contains(join(needs.*.result, ','), 'cancelled'))
       }}
     needs:
       - asan-build
