@@ -25,6 +25,7 @@ import os
 import struct
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.autoports.zai_org_glm_5_3_flash.tt.mhc_pre import merged_ranges
@@ -70,6 +71,17 @@ def _chunk_addrs(chunks) -> list:
     a = [r_.buffer_address() for r_ in chunks[1:]]
     assert len(a) < MAX_CHUNKS, len(chunks)
     return a + [0] * (MAX_CHUNKS - 1 - len(a))
+
+
+_GATHER_ASYNC_LOGGED: list = []  # GLM53_HEAD_GATHER_ASYNC applied to a logits read (logged once)
+
+
+def head_gather_async(env=None) -> bool:
+    """GLM53_HEAD_GATHER_ASYNC (default 1): MkHead.gather reads every chip's logits shard through one non-blocking
+    copy per split and one event, instead of one blocking to_torch per chip per split (TP32: 32 reads in a row). The
+    host values are the same bytes either way; 0 restores the blocking reads."""
+    env = os.environ if env is None else env
+    return env.get("GLM53_HEAD_GATHER_ASYNC", "1") == "1"
 
 
 class MkHead:
@@ -363,9 +375,23 @@ class MkHead:
         return [(ttnn.to_torch(d).to(torch.int64) & 0xFFFFFFFF) for d in devs]
 
     def gather(self, outs) -> torch.Tensor:
-        """host: the logits [t, Vpad] in vocab order (every chip's shard, DS padding dropped)"""
-        per_rank = [[ttnn.to_torch(d).float().reshape(-1, d.shape[-1])[: self.t, : self.cw]
-                     for d in ttnn.get_device_tensors(o)] for o in outs]  # fmt: skip
+        """host: the logits [t, Vpad] in vocab order (every chip's shard, DS padding dropped). Under
+        GLM53_HEAD_GATHER_ASYNC (head_gather_async) every split's device -> host copy is enqueued non-blocking on all
+        chips, then one event wait; the host conversion and slicing are the blocking path's."""
+        if head_gather_async():
+            hosts = [ttnn.from_device(o, blocking=False) for o in outs]
+            ttnn.event_synchronize(ttnn.record_event(self.device))
+            parts = [ttnn.get_device_tensors(h) if self.tp > 1 else [h] for h in hosts]
+            if not _GATHER_ASYNC_LOGGED:
+                _GATHER_ASYNC_LOGGED.append(True)
+                logger.info(
+                    f"MkHead: GLM53_HEAD_GATHER_ASYNC active ({self.tp} chips x {self.splits} split(s) read "
+                    "behind one event)"
+                )
+        else:
+            parts = [ttnn.get_device_tensors(o) for o in outs]
+        per_rank = [[ttnn.to_torch(d).float().reshape(-1, d.shape[-1])[: self.t, : self.cw] for d in p]
+                    for p in parts]  # fmt: skip
         return torch.cat([torch.cat([per_rank[j][r] for j in range(self.splits)], -1) for r in range(self.tp)], -1)
 
     def topk_host(self) -> torch.Tensor:

@@ -498,6 +498,27 @@ def image_topk_report(gen, mm_in: dict, k: int = 5) -> list:
     return out
 
 
+def _head_gather_equal(backend) -> None:
+    """GLM53_HEAD_GATHER_ASYNC (tt/mk_head.py MkHead.gather): the logits of the head's last launch read with the
+    blocking per-chip reads (0) and behind one event (1, the default) are the same bytes"""
+    import torch
+
+    head = backend.head
+    old = os.environ.get("GLM53_HEAD_GATHER_ASYNC")
+    try:
+        os.environ["GLM53_HEAD_GATHER_ASYNC"] = "0"
+        blocking = head.gather(head.outs)
+        os.environ["GLM53_HEAD_GATHER_ASYNC"] = "1"
+        async_read = head.gather(head.outs)
+    finally:
+        if old is None:
+            os.environ.pop("GLM53_HEAD_GATHER_ASYNC", None)
+        else:
+            os.environ["GLM53_HEAD_GATHER_ASYNC"] = old
+    assert torch.equal(blocking, async_read), "GLM53_HEAD_GATHER_ASYNC 0 / 1 read different logits"
+    logger.info(f"MK_HEAD_GATHER: blocking and async reads equal ({tuple(async_read.shape)})")
+
+
 def _last_logits(gen, ids: list[int]):
     """the plain model's logits of the last position of `ids` ([V] fp32): the generator-owned slot 0 through the
     backend's per-chunk prefill (the TP prefill's head on the last row) -- the top-2 gap at a spec / plain mismatch"""
@@ -1110,6 +1131,8 @@ def test_mk_e2e(mesh_device, monkeypatch):
         _row("plain", spec_why if spec_mode == "plain" else "no MTP step on this build", live, len(ids), ttft_s * 1e3,
              1e3 / step_ms, step_ms, f"ids {_ids_sha(outs)}")  # fmt: skip
     _spec_gate(spec_r, gates, spec_why)
+    if getattr(getattr(backend, "head", None), "outs", None) is not None:
+        _head_gather_equal(backend)
     if PF_BENCH > 0:
         _pf_bench(backend, mesh_device, tok, PF_BENCH)
     if isinstance(source, TileCache) and not source.ready:
