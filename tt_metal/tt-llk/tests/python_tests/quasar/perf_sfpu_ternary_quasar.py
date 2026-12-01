@@ -7,13 +7,13 @@ from helpers.llk_params import (
     PERF_RUN_TYPES_QUASAR,
 )
 from helpers.param_config import parametrize
-from quasar.test_sfpu_where_quasar import (
+from quasar.test_sfpu_ternary_quasar import (
     PERF_SFPU_WHERE_TEST_CASES,
     PERF_SFPU_WHERE_VECTOR_MODES,
     get_valid_formats_dest_acc,
 )
-from quasar.test_sfpu_where_quasar import (
-    test_sfpu_where_quasar as run_sfpu_where_quasar,
+from quasar.test_sfpu_ternary_quasar import (
+    test_sfpu_ternary_quasar as run_sfpu_where_quasar,
 )
 
 
@@ -27,7 +27,7 @@ from quasar.test_sfpu_where_quasar import (
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
-def test_perf_sfpu_where_quasar(
+def test_perf_sfpu_ternary_quasar(
     perf_report,
     format_variant,
     test_case,

@@ -96,7 +96,7 @@ def _build_condition_for_test_case(
     test_case=runtime(["mixed", "all_ones", "all_zeros"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
-def test_sfpu_where_quasar(
+def test_sfpu_ternary_quasar(
     format_variant,
     test_case,
     vector_mode,
@@ -239,7 +239,7 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode):
     Deterministic where test — alternating 0/1 condition pattern with
     known true/false scalars (2 and 11) for easy debugging.
 
-    Runs through the same C++ harness as `test_sfpu_where_quasar`. The test uses
+    Runs through the same C++ harness as `test_sfpu_ternary_quasar`. The test uses
     Dest index 0 because the unary Unpack-to-Dest API always starts at Dest[0].
     """
     assert isinstance(format_variant, QuasarSfpuVariant)
