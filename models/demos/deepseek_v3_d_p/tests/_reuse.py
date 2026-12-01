@@ -147,6 +147,20 @@ def get_device(request, silicon_arch_name, device_params):
     return _REGISTRY.get_device(request, silicon_arch_name, device_params)
 
 
+def module_device_params(marker) -> dict:
+    """The device settings a use_module_device marker carries, read as the root `device` fixture reads them:
+    ``use_module_device({...})``, ``use_module_device(device_params={...})`` or none. Any other keyword is refused,
+    so a misspelt one cannot open the mesh with default settings."""
+    unexpected = set(marker.kwargs) - {"device_params"}
+    if unexpected:
+        raise ValueError(
+            f"@pytest.mark.use_module_device received unexpected keyword argument(s): {sorted(unexpected)}. "
+            "Usage: @pytest.mark.use_module_device({'l1_small_size': 16384}) or "
+            "@pytest.mark.use_module_device(device_params={'l1_small_size': 16384})"
+        )
+    return dict(marker.args[0] if marker.args else marker.kwargs.get("device_params", {}))
+
+
 def get_module_device(request, silicon_arch_name, device_params):
     """The mesh every test of a use_module_device module shares: opened with the marker's ``device_params`` by its
     first test, reopened only for a test that asks for another shape, closed by close_module_device() when the module

@@ -354,12 +354,10 @@ def pytest_collection_modifyitems(config, items):
 
 
 def _module_device_params(request) -> Optional[dict]:
-    """The device settings of a module marked @pytest.mark.use_module_device({...}) (positional or device_params=), as
-    the root `device` fixture reads them; None without the marker."""
+    """The device settings of a module marked @pytest.mark.use_module_device (see _reuse.module_device_params); None
+    without the marker."""
     marker = request.node.get_closest_marker("use_module_device")
-    if marker is None:
-        return None
-    return dict(marker.args[0] if marker.args else marker.kwargs.get("device_params", {}))
+    return None if marker is None else _reuse.module_device_params(marker)
 
 
 @pytest.fixture(scope="module", autouse=True)

@@ -25,9 +25,9 @@ from loguru import logger
 import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
+from models.demos.common.prefill.runners.ci.perf_gate import power_class
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_mla_kv_cache
-from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import get_tdp_limit_max
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
 CHUNK = 5120
@@ -128,7 +128,7 @@ def test_read_padded_kv_cache_handoff_performance(mesh_device, device_params):
     logger.info(
         f"read_padded_kv_cache handoff read, {sp}x{tp} {ttnn.get_fabric_config(mesh_device).name}, "
         f"{rows_per_chip} rows/chip of {int(cache.shape[-1])} B: median {median_ns:.0f} ns over {_ITERATIONS} "
-        f"(min {min(samples_ns):.0f}, max {max(samples_ns):.0f}), host TDP limit {get_tdp_limit_max()} W; "
+        f"(min {min(samples_ns):.0f}, max {max(samples_ns):.0f}), host power class {power_class()}; "
         f"samples {[round(s) for s in samples_ns]}"
     )
     ttnn.deallocate(slot_idx)
