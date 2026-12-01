@@ -61,10 +61,13 @@ def test_sharded_inplace(device, inputs, layout):
     run_groupnorm_sc_N_1_HW_C(inputs, device=device, layout=layout, **{**AXES, "in_place": True})
 
 
-# 8x8 RM shards too large for a resident ring with default tuning: 20480x1280 keeps a partial tail
-# (K = 9 of B = 16 chunks), 30720x1280 streams every chunk (K = 0). The streaming shard only fits
-# L1 in place: out of place, the input and output shards together overflow it.
+# 8x8 RM shards too large for a resident ring with default tuning (Blackhole L1). The resident ring
+# is as large as the shard, so the regime depends on how many shards share L1. In place:
+# 20480x1280 keeps a partial tail (K = 9 of B = 16 chunks), 30720x1280 streams every chunk (K = 0).
+# Out of place the output shard also takes L1: 20480x1280 no longer fits at all, and 12800x1280
+# keeps a partial tail (K = 5 of B = 10).
 RM_PARTIAL = pytest.param(((1, 1, 20480, 1280), 32, (8, 8)), {"partial"}, id="partial")
+RM_PARTIAL_OOP = pytest.param(((1, 1, 12800, 1280), 32, (8, 8)), {"partial"}, id="partial")
 RM_STREAM = pytest.param(((1, 1, 30720, 1280), 32, (8, 8)), {"stream"}, id="stream_only")
 
 
@@ -86,7 +89,7 @@ def _run_rm_partial_residency(device, assert_inputs_regime, inputs, regime, in_p
     run_groupnorm_sc_N_1_HW_C(inputs, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, **axes)
 
 
-@pytest.mark.parametrize("inputs, regime", [RM_PARTIAL])
+@pytest.mark.parametrize("inputs, regime", [RM_PARTIAL_OOP])
 def test_sharded_rm_partial_residency(device, assert_inputs_regime, inputs, regime):
     """RM with K < B: the head chunks are re-tilized from the shard in pass 2 and the output shard is
     written tail-first behind head-skip credits."""
