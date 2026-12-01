@@ -34,10 +34,10 @@ PERF_CASES = {
     "glm_53": (((1, 1, 640, 1536), (2048, 4096)), "rope_hadamard"),
 }
 
-# Expected device time [ns] per case: QuietBox 2, medians of back-to-back traced replays.
+# Expected device time [ns] per case: CI QuietBox 2 (BH ccl nightly tests), medians of back-to-back traced replays.
 EXPECTED_NS = {
-    "kimi_k31": None,
-    "glm_53": None,
+    "kimi_k31": 29_700,
+    "glm_53": 50_900,
 }
 
 
