@@ -5,6 +5,8 @@ set(TT_METAL_PUBLIC_API
     api/internal/disaggregation/layer_completion_queue.hpp
     api/internal/disaggregation/layer_completion_router.hpp
     api/internal/reload_table.hpp
+    api/internal/drisc_service/client.hpp
+    api/internal/drisc_service/commands.hpp
     api/tt-metalium/mesh/allocator.hpp
     api/tt-metalium/workload/specification/compute_modes.hpp
     api/tt-metalium/data_formats/bfloat16.hpp
@@ -44,6 +46,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/device.hpp
     api/tt-metalium/experimental/disaggregation/kv_chunk_address_table.hpp
     api/tt-metalium/experimental/dispatch_context.hpp
+    api/tt-metalium/experimental/dram_core_kernels.hpp
     api/tt-metalium/experimental/fabric/control_plane.hpp
     api/tt-metalium/experimental/fabric/edm_fabric_counters.hpp
     api/tt-metalium/experimental/fabric/fabric.hpp

@@ -56,6 +56,7 @@
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 #include "impl/streaming_profiler/receiver.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
+#include "impl/device/experimental/dram_core_kernels_internal.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
@@ -1241,6 +1242,15 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         }
         tensor_prefetcher_.reset();
     }
+
+    // Close hooks (EXPERIMENTAL: e.g. DRISC service device seats detach while the device and its L1 are still up),
+    // last registered first
+    for (auto it = close_hooks_.rbegin(); it != close_hooks_.rend(); ++it) {
+        (*it)();
+    }
+    close_hooks_.clear();
+    // Resident DRAM-core kernels still running: their owners' stop protocol, then wait for them.
+    ::tt::tt_metal::experimental::detail::StopDramCoreKernelsAtClose(dram_core_kernels_);
 
     // DRISC L1 arena is torn down after the prefetcher manager so any pipe-owned
     // allocation handles have already been released (pipes are user-owned and the

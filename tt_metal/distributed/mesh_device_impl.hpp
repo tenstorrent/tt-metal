@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -68,6 +69,9 @@ class ThreadPool;
 struct TraceDescriptor;
 class DriscL1Arena;
 enum class DramSenderPlacement : uint8_t;
+namespace experimental {
+struct DramCoreKernelsState;
+}
 namespace streaming_profiler {
 class Receiver;
 }
@@ -218,6 +222,11 @@ private:
     // Under DramSenderPlacement::DispatchEngine an endpoint names a role of its bank rather than a DRAM
     // core. TT_FATALs unless `bank_id` is one of `device`'s DRAM banks.
     void check_dram_bank(const IDevice* device, uint32_t bank_id) const;
+
+    // Resident DRAM-core kernels (experimental::LaunchDramCoreKernels), held until close_impl(), which stops the ones
+    // still running (their handles may be gone).
+    std::vector<std::shared_ptr<::tt::tt_metal::experimental::DramCoreKernelsState>> dram_core_kernels_;
+    std::vector<std::function<void()>> close_hooks_;
 
     // Owns the Tensor prefetcher (DRISC) subsystem. Lazily constructed on first call
     // to experimental::StartTensorPrefetcher; torn down in close_impl() before the
@@ -413,6 +422,13 @@ public:
     // WaitForCqOnTensorPrefetcher(cq) if a Tensor prefetcher is running on this mesh, deciding
     // under the API lock. Returns false, having done nothing, if none is. Does not create the manager.
     bool wait_for_cq_on_tensor_prefetcher_if_active(MeshCommandQueue& cq) const;
+    // Resident DRAM-core kernels launched on this mesh (experimental::LaunchDramCoreKernels): close_impl() stops
+    // the ones still running.
+    // EXPERIMENTAL: run at close, before the devices go down (last registered first)
+    void add_close_hook(std::function<void()> hook) { close_hooks_.push_back(std::move(hook)); }
+    std::vector<std::shared_ptr<::tt::tt_metal::experimental::DramCoreKernelsState>>& dram_core_kernels() {
+        return dram_core_kernels_;
+    }
     // Created on first use. One per mesh: the region is provisioned against this device's
     // PCIe endpoint, so two meshes cannot share one. A handle, so a holder that may outlive
     // this mesh (RingAlias) keeps the object valid; see host_region_. After close() it
