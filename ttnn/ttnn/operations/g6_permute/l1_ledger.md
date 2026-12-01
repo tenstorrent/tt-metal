@@ -93,12 +93,12 @@ Core-local: every value moves once by RISC-V loads and stores (the gather). The 
 
 ## CB ledger (`blocks_rm_bank_coalesced`)
 
-Same cell, unit, split and writer as `blocks_rm_gather`; the host selects it for DRAM and L1 input (`READ_MODE = "auto"`, `COALESCED_BUFFERS`). The reader reads each bank's pages of a block in one transaction of whole slots into `cb_bank_staging`, then copies the payloads into `cb_input_slots` in page order. On DRAM output the writer stages a write group's rows bank by bank in `cb_output_rows` and writes each (run `i`, bank) at once.
+Same cell, unit, split and writer as `blocks_rm_gather`; the host selects it for DRAM and L1 input (`READ_MODE = "auto"`, `COALESCED_BUFFERS`). The reader reads each bank's pages of a block in one transaction of whole slots into `cb_bank_staging`, then copies the payloads into `cb_input_slots` in page order. **Direct gather** (Refinement 6, `DIRECT_GATHER`, the default wherever `num_banks | W·I`, `J` is even and the w phases pair up: FLUX_73 and FLUX_74 in DRAM) drops that copy: the bank-ordered whole-slot reads land in `cb_input_slots` itself, one CB block per block, and the writer gathers each bank's pages as strided streams. `cb_bank_staging` is then not allocated. On DRAM output the writer stages a write group's rows bank by bank in `cb_output_rows` and writes each (run `i`, bank) at once.
 
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_bank_staging` | `staging_depth` pages of `num_banks · staging_rounds · slot_bytes`, never pushed or popped (FLUX_74 DRAM: 1 × 8 × 32 × 64 B = 16384 B; L1: 1 × 110 × 20 × 16 B = 35200 B) | one block's whole slots, bank by bank, from the read until the copy | `{bank: spans → num_banks regions; round: spans → staging_rounds slots per region (a block that starts mid round needs one more); j: one page payload in a slot of slot_bytes, so local ≡ remote mod 64}` | Float16_b, dataflow-only | reader (NoC read) | reader (copy) | whole program | The reader's private landing area. Cannot be `cb_input_slots`: a slot is 16× a payload (DRAM), and the writer's gather wants page order at a word stride. Depth 1 is measured, not forced: with 2 stages the reads never pause and the NoC links into the far columns congest (FLUX_74: 116 µs against 89 µs) |
-| `cb_input_slots` | `min(input_depth, max_blocks_per_core) · block_h` pages of `W·I·page_stride`, `page_stride = align_up(J·2, 4)` (FLUX_74 DRAM: 2 × 4 × 256 B) | as `blocks_rm_gather`, at the payload stride instead of the slot stride | as `blocks_rm_gather`, `j: one payload per page_stride` | Float16_b | reader (copy) | writer (gather) | whole program | As `blocks_rm_gather` |
+| `cb_input_slots` | `min(input_depth, max_blocks_per_core) · block_h` pages of `W·I·page_stride`, `page_stride = align_up(J·2, 4)` (FLUX_74 DRAM: 2 × 4 × 256 B); direct gather: `page_stride = slot_bytes`, one block = one stage of `num_banks · staging_rounds · slot_bytes` (FLUX_73/74 DRAM: 2 × 4 × 4096 B = 32 KiB) | as `blocks_rm_gather`, at the payload stride instead of the slot stride; direct gather: the block being read plus the block being gathered | as `blocks_rm_gather`, `j: one payload per page_stride`; direct gather: `{bank: num_banks regions of staging_rounds·slot_bytes; round: page k at slot k div num_banks of region k mod num_banks}` | Float16_b | reader (copy; direct: NoC read) | writer (gather) | whole program | As `blocks_rm_gather`. Direct gather makes it the landing area too, which deletes `cb_bank_staging` and one RISC-V copy of every payload |
 | `cb_output_rows` (grouped writes) | `write_group_depth` pages of `I · num_banks · group_slots · out_slot_bytes`, never pushed or popped (FLUX_74 DRAM: 2 × 2 × 8 × 17 × 64 B = 34816 B) | the group being gathered plus, with depth 2, the group whose writes are draining | `{i: spans → I runs; bank: spans → num_banks regions; slot: group_slots per region, out_slot_bytes apart like the bank's pages; h, j: folded into the run (t = (h − h0)·J + j)}` | Float16_b | writer (gather) | writer (NoC write source) | whole program | The writer's private staging area. Cannot take the per-row layout: a (run, bank) write needs that bank's rows contiguous. Without grouped writes (L1 output, or `J ∤ num_banks`) it keeps the `blocks_rm_gather` layout |
 
 ### Symbol table (`blocks_rm_bank_coalesced`)
@@ -107,10 +107,10 @@ Same cell, unit, split and writer as `blocks_rm_gather`; the host selects it for
 |--------|-------|----------------|
 | `block_h` | `min(units_per_core_g1, block_cap, ceil(COALESCED_BLOCK_PAGES[placement] / (W·I)))`, 256 pages on DRAM, 2048 in L1; FLUX_74: 4 (DRAM), 32 (L1) | host plan, single source |
 | `staging_rounds` | `(first_bank_max + block_h·W·I − 1) // num_banks + 1`, `first_bank_max = 0` when `W·I` is a multiple of `num_banks`, else `num_banks − 1` | every block starts at a unit boundary |
-| `staging_depth` | `min(STAGING_DEPTH = 1, max_blocks_per_core)` | host constant, measured |
+| `staging_depth` | `min(STAGING_DEPTH = 1, max_blocks_per_core)`; 0 with direct gather (no `cb_bank_staging`) | host constant, measured |
 | `write_group_units` | `min(WRITE_GROUP_UNITS = 64, H, units_per_core_g1)` on DRAM output with `J | num_banks`, else 0; lowered until `group_slots · out_slot_bytes ≤ 16384` (one NoC packet per write) | host plan |
 | `group_slots` | `(num_banks − J + write_group_units·J − 1) // num_banks + 1` | a run starts at a multiple of `J`, so at most at bank `num_banks − J` |
-| `write_group_depth` | `WRITE_GROUP_DEPTH = 2` when a core has more units than one group, else 1 | host constant |
+| `write_group_depth` | `WRITE_GROUP_DEPTH = 2` when a core has more units than one group or `WRITE_BEFORE_LAST_BLOCK` (parked at False), else 1 | host constant |
 | `block_cap` | `floor((budget − STAGING_DEPTH·2·num_banks·slot_bytes − write staging) / (input_depth·W·I·page_stride + unit_row_bytes + STAGING_DEPTH·W·I·slot_bytes))`, `unit_row_bytes = 0` with grouped writes; FLUX_74: 284 (DRAM), 739 (L1) | mechanism cap (BB-05) |
 
 ### Total per-core footprint (`blocks_rm_bank_coalesced`)
@@ -120,6 +120,8 @@ Same cell, unit, split and writer as `blocks_rm_gather`; the host selects it for
 | FLUX_74 DRAM | 2048 | 16384 | 34816 | 53248 B |
 | FLUX_74 L1 | 16384 | 35200 | 8192 | 59776 B + the output's own L1 pages |
 | FLUX_73 DRAM | 2048 | 16384 | 6144 | 24576 B |
+| FLUX_74 DRAM, direct gather (shipped, Refinement 6) | 32768 | 0 | 34816 | 67584 B |
+| FLUX_73 DRAM, direct gather (shipped, Refinement 6) | 32768 | 0 | 6144 | 38912 B |
 | FLUX_73 L1 | 4864 | 22880 | 4864 | 32608 B + the output's own L1 pages |
 
 ## Data-movement budget (`blocks_rm_bank_coalesced`)
@@ -134,7 +136,7 @@ Same cell, unit, split and writer as `blocks_rm_gather`; the host selects it for
 | FLUX_74 DRAM | 19 blocks × 8–16 per core | 524288 × 64 B = 32 MiB | 2–3 groups × 2 runs × 8 banks = 32–48 per core, ≤ 1088 B each (was 300 × 64 B) | 2 MiB |
 | FLUX_73 DRAM | 5 blocks × 8–16 per core | 131072 × 64 B = 8 MiB | 1–2 groups × 2 runs × 8 banks per core | 512 KiB |
 
-Core-local: every payload moves twice by RISC-V loads and stores, the copy out of the staged slots and the gather. FLUX_74 DRAM reads alone take 71.2 µs of the 83.3 µs kernel (~508 GB/s, the DRAM peak), so the read bytes, not their count, bound it now.
+Core-local: every payload moves twice by RISC-V loads and stores, the copy out of the staged slots and the gather; once (the gather) with direct gather. FLUX_73 DRAM with direct gather: reads alone 19.1 µs of the ~23 µs kernel (8 MiB, ~440 GB/s); the rest is the last block's gather and the trailing group writes. FLUX_74 DRAM reads alone take 71.2 µs of the 83.3 µs kernel (~508 GB/s, the DRAM peak), so the read bytes, not their count, bound it now.
 
 ## CB ledger (`nhwc_tile_bfp8_transpose`)
 

@@ -30,6 +30,7 @@ regime_module = importlib.import_module("ttnn.operations.g6_permute.g6_permute_b
 
 BLOCKS = (0, 1, 4, 2, 5, 3)
 FLUX_74 = (1, 64, 128, 32, 2, 2)
+FLUX_73 = (1, 32, 64, 32, 2, 2)
 GUARDS = os.environ.get("G6_ABLATION_GUARDS") == "1"
 
 ARMS = {
@@ -53,18 +54,19 @@ def fresh_cache():
     op_module._PROGRAM_CACHE.clear()
 
 
-def _input(device, memory_config):
+def _input(device, memory_config, shape=FLUX_74):
     torch.manual_seed(5)
-    torch_input = torch.randn(FLUX_74, dtype=torch.float32).to(torch.bfloat16)
+    torch_input = torch.randn(shape, dtype=torch.float32).to(torch.bfloat16)
     ttnn_input = ttnn.from_torch(
         torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
     )
     return torch_input, ttnn_input
 
 
+@pytest.mark.parametrize("shape", [FLUX_74, FLUX_73], ids=["flux74", "flux73"])
 @pytest.mark.parametrize("placement", ["dram", "l1"])
 @pytest.mark.parametrize("arm", list(ARMS))
-def test_ablation(arm, placement, device, fresh_cache, monkeypatch):
+def test_ablation(arm, placement, shape, device, fresh_cache, monkeypatch):
     if ARMS[arm] and not GUARDS:
         pytest.skip("needs the temporary ablation guards in the kernels (G6_ABLATION_GUARDS=1)")
     defines = [(name, "1") for name in ARMS[arm]]
@@ -78,7 +80,7 @@ def test_ablation(arm, placement, device, fresh_cache, monkeypatch):
 
     monkeypatch.setattr(regime_module, "create_program_descriptor", create_with_defines)
     memory_config = ttnn.L1_MEMORY_CONFIG if placement == "l1" else ttnn.DRAM_MEMORY_CONFIG
-    torch_input, ttnn_input = _input(device, memory_config)
+    torch_input, ttnn_input = _input(device, memory_config, shape)
     actual = ttnn.to_torch(g6_permute(ttnn_input, BLOCKS))
     if not ARMS[arm]:
         expected = torch.permute(torch_input, BLOCKS).contiguous()

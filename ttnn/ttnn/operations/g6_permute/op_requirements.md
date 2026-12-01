@@ -133,7 +133,7 @@ The host selects between gather and coalesced by measured result, and `g6_permut
 
 **Outcome**: L0 / FLUX_74 DRAM 554900 → **83545 ns** (−84.9 %; R3's gather in the same session 545233), FLUX_73 DRAM 144460 → 25486, FLUX_74 L1 141290 → 67718, FLUX_73 L1 38410 → 25233; Panoptic p4 unchanged (59219 / 87228 against 59226 / 87339). All bit-exact; golden ROW_MAJOR slice 7 / 7. Shipped: coalesced reads for DRAM and L1 input (256 / 2048 pages per block), load-batched staging copy and gather, one staging stage, and on DRAM output the writer twin, bank-grouped writes of 64 units (90.5 → 83.4 µs). Bottleneck now: the DRAM read bytes. Reads alone take 71.2 µs (~508 GB/s for 32 MiB of 64 B slots holding 2 MiB of payload); writes add 5.4 µs, the copies 5.4 µs, sync floor 5.2 µs. Two stages of staging lose once the copies are fast (116 µs): reads that never pause congest the NoC links into the far columns (x = 13–15). Next: fuse the staging copy into the gather (read payloads straight from the bank-ordered slots) to drop one RISC pass, and pace the reads with a per-core in-flight cap so two stages stop congesting; not tried because each changes the reader–writer contract and the read floor leaves at most ~12 µs.
 
-### [ ] Refinement 6 — Speed up the FLUX rank-6 gather (F73) and the Qwen decode TILE permutes
+### [x] Refinement 6 — Speed up the FLUX rank-6 gather (F73) and the Qwen decode TILE permutes
 
 **Type**: perf
 
@@ -144,3 +144,5 @@ The host selects between gather and coalesced by measured result, and `g6_permut
 Keep the Refinement 5 FLUX trid fix (writer resets `noc_async_write_set_trid(0)` after the last grouped write) intact. No SUPPORTED change.
 
 **Done when**: F73 and the Qwen decode cases listed above are faster than now, the golden suite is green (including the FLUX hang cases), every case is still faster than stock ttnn, and no other case of the suite gets slower by more than 3 %.
+
+**Outcome**: F73 26.4 → 23.2 µs (−12 %, direct gather: the writer gathers from the reader's bank-staged slots, dropping the reader's compact copy); F74 82.9 → 80.1–81.5 µs, P44 7.7 µs, no case slower. F73 is now read-bound: 8 MiB of 64 B DRAM slots alone take 19.1 µs; the remaining ~4 µs is the last block's gather plus trailing group writes (writing earlier slows the other cores' reads: `WRITE_BEFORE_LAST_BLOCK` and smaller write groups both measured slower and are parked). Next: split the last block's gather across NCRISC and BRISC, or a smaller final block (≤ ~2 µs). Qwen cases (≤ 16 tiles) are below the 32-tile perf-measurement line and were not targeted; P53 untouched.

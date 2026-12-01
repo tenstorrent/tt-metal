@@ -24,6 +24,8 @@
 // slots land bank by bank in a staging area (cb_bank_staging, private to this kernel), and the reader
 // copies each page's payload into cb_input_slots at page_stride, in page order. The reads of the next
 // block are in flight during that copy when staging_depth is 2.
+// direct (coalesced only): the same bank-ordered whole-slot reads land in cb_input_slots itself, one block
+// per CB block, and the consumer gathers from that layout, so there is no staging area and no copy here.
 // Raw dataflow: no kernel_lib helper reads ROW_MAJOR pages into strided CB slots.
 
 #include "api/dataflow/dataflow_api.h"
@@ -49,7 +51,10 @@ constexpr uint32_t staging_rounds = get_compile_time_arg_val(14);
 constexpr uint32_t staging_depth = get_compile_time_arg_val(15);
 constexpr uint32_t page_stride = get_compile_time_arg_val(16);
 constexpr uint32_t compact_batch_words = get_compile_time_arg_val(17);
-constexpr auto input_args = TensorAccessorArgs<18>();
+// coalesced only: the bank-staged slots are the block handed to the consumer (no compact). Each block
+// of cb_input_slots is one stage: the consumer reads page k of it in region k mod num_banks.
+constexpr bool direct = get_compile_time_arg_val(18) != 0;
+constexpr auto input_args = TensorAccessorArgs<19>();
 
 // One staging region per bank holds staging_rounds slots; region b of a block starting at page p0 holds
 // page g of bank b at slot g / num_banks - p0 / num_banks.
@@ -57,9 +62,11 @@ constexpr uint32_t region_bytes = staging_rounds * slot_bytes;
 constexpr uint32_t stage_bytes = num_banks * region_bytes;
 
 static_assert(slot_bytes >= in_page_bytes);
-static_assert(coalesced || page_stride == slot_bytes, "the page-wise paths land each page in its own slot");
+static_assert(
+    (coalesced && !direct) || page_stride == slot_bytes, "the page-wise paths land each page in its own slot");
 static_assert(!coalesced || (page_stride >= in_page_bytes && page_stride % sizeof(uint32_t) == 0));
-static_assert(!coalesced || (staging_depth == 1 || staging_depth == 2));
+static_assert(!coalesced || direct || (staging_depth == 1 || staging_depth == 2));
+static_assert(!direct || coalesced, "direct hands over the coalesced staging layout");
 static_assert(!bank_major || chunk_pages % num_banks == 0, "a chunk is whole bank rounds");
 static_assert(alt_num < alt_den && (alt_den & (alt_den - 1)) == 0, "alt share is a power-of-two fraction below 1");
 static_assert(units_per_row >= 1 && tail_pages >= 1 && tail_pages <= pages_per_unit);
@@ -179,10 +186,21 @@ FORCE_INLINE void issue_block_bank_major(
 }
 
 template <typename Accessor>
+FORCE_INLINE void issue_block_coalesced(
+    const Accessor& input,
+    uint32_t first_page,
+    uint32_t num_pages,
+    uint32_t stage,
+    uint32_t stagger,
+    uint32_t& alt_carry);
+
+template <typename Accessor>
 FORCE_INLINE void issue_block_reads(
     const Accessor& input, uint32_t& page, uint32_t num_pages, uint32_t stagger, uint32_t& alt_carry) {
     const uint32_t slots = get_write_ptr(cb_input_slots);
-    if constexpr (bank_major) {
+    if constexpr (direct) {
+        issue_block_coalesced(input, page, num_pages, slots, stagger, alt_carry);
+    } else if constexpr (bank_major) {
         issue_block_bank_major(input, page, slots, num_pages, stagger, alt_carry);
     } else {
         const uint32_t first = stagger < num_pages ? stagger : stagger % num_pages;
@@ -389,7 +407,7 @@ void kernel_main() {
 
     const auto input = TensorAccessor(input_args, input_addr, in_page_bytes);
 
-    if constexpr (coalesced) {
+    if constexpr (coalesced && !direct) {
         if (remaining > 0) {
             read_coalesced(input, page, remaining, row_pos, stagger, alt_carry);
         }

@@ -20,6 +20,7 @@ output pages of one bank for consecutive h are consecutive slots, written in one
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from fractions import Fraction
 
 import ttnn
@@ -93,6 +94,12 @@ COALESCED_BANK_STAGGER = False
 # Coalesced mode: payload words the reader loads before storing them when it copies the staged slots
 # into cb_input_slots, in whole pages (1 copies page by page). FLUX_74: 4356 -> 1030 cycles per block.
 COMPACT_BATCH_WORDS = 8
+# Coalesced mode: the writer gathers straight from the bank-staged slots, which the reader hands over
+# through cb_input_slots (INPUT_DEPTH stages) instead of compacting them into page order first. It
+# applies when every unit starts at a whole bank round (num_banks | W * I), J is even, and the w phases of
+# one bank pair up and tile W (L = num_banks / gcd(I, num_banks) even, L | W); otherwise the reader
+# compacts. One L1 copy per page instead of two, and the reads of the next block fly during the gather.
+DIRECT_GATHER = True
 # Page pairs whose loads the writer's gather issues before storing them (1 walks pair by pair).
 # FLUX_74: 3558 -> 2144 cycles per block.
 GATHER_PAIR_BATCH = 8
@@ -105,6 +112,11 @@ WRITE_GROUP_UNITS = 64
 WRITE_GROUP_BUFFERS = (ttnn.BufferType.DRAM,)
 # Write-group buffers: with 2 the gather fills one while the other's writes drain.
 WRITE_GROUP_DEPTH = 2
+# Grouped writes: close the open group when the core's last block arrives (all of the core's reads have
+# landed), so its writes drain during the last gather. Earlier writes slow the reads (FLUX_73 with
+# 8-unit groups: 24.8 against 23.2 us), so without this a core whose assignment is one group writes
+# everything after its last gather.
+WRITE_BEFORE_LAST_BLOCK = False
 
 
 @dataclass
@@ -135,6 +147,8 @@ class BlocksPlan:
     # word when the reader compacts the coalesced slots.
     page_stride: int = 0
     coalesced: bool = False
+    # Coalesced only: the writer gathers from the bank-staged slots in cb_input_slots (no compact).
+    direct_gather: bool = False
     staging_rounds: int = 0
     staging_depth: int = 0
     # Grouped writes: units per group (0 writes each row on its own), buffers, slots per bank region,
@@ -164,10 +178,12 @@ def knob_key():
         COALESCED_ALT_NOC_SHARE,
         COALESCED_BANK_STAGGER,
         COMPACT_BATCH_WORDS,
+        DIRECT_GATHER,
         GATHER_PAIR_BATCH,
         WRITE_GROUP_UNITS,
         WRITE_GROUP_BUFFERS,
         WRITE_GROUP_DEPTH,
+        WRITE_BEFORE_LAST_BLOCK,
     )
 
 
@@ -228,7 +244,13 @@ def build_plan(input_tensor, canonical_dims) -> BlocksPlan:
         INPUT_DEPTH * pages_per_unit * page_stride + unit_row_bytes + STAGING_DEPTH * pages_per_unit * slot_bytes
     )
     coalesced = _coalesced_reads(buffer_type, coalesced_cap)
-    if coalesced:
+    direct_gather = coalesced and _direct_gather(num_banks, W, I, J)
+    if direct_gather:
+        # The stages are cb_input_slots itself: a unit takes W * I whole slots per stage.
+        page_stride = slot_bytes
+        block_cap = budget // (INPUT_DEPTH * pages_per_unit * slot_bytes + unit_row_bytes)
+        block_pages_knob = _per_placement(COALESCED_BLOCK_PAGES, buffer_type)
+    elif coalesced:
         block_cap, block_pages_knob = coalesced_cap, _per_placement(COALESCED_BLOCK_PAGES, buffer_type)
     else:
         page_stride = slot_bytes
@@ -263,7 +285,7 @@ def build_plan(input_tensor, canonical_dims) -> BlocksPlan:
         # Every block starts at a unit boundary: a whole bank round when pages_per_unit is one.
         first_bank_max = 0 if pages_per_unit % num_banks == 0 else num_banks - 1
         staging_rounds = (first_bank_max + block_pages - 1) // num_banks + 1
-        staging_depth = min(STAGING_DEPTH, max_blocks_per_core)
+        staging_depth = 0 if direct_gather else min(STAGING_DEPTH, max_blocks_per_core)
 
     regime = REGIME_COALESCED if coalesced else REGIME
     core_roles = {f"{c.x},{c.y}": f"{regime} reader+writer units (n, c, h) [{s}, {s + n})" for c, s, n in assignment}
@@ -293,6 +315,7 @@ def build_plan(input_tensor, canonical_dims) -> BlocksPlan:
         chunk_pages=chunk_pages,
         page_stride=page_stride,
         coalesced=coalesced,
+        direct_gather=direct_gather,
         staging_rounds=staging_rounds,
         staging_depth=staging_depth,
         write_group_units=write_group_units,
@@ -319,8 +342,17 @@ def _write_groups(buffer_type, num_banks, H, J, out_slot_bytes, units_per_core):
         units -= 1
     if slots(units) * out_slot_bytes > NOC_MAX_BURST_BYTES:
         return 0, 0, 0
-    depth = WRITE_GROUP_DEPTH if units < units_per_core else 1
+    # A core's assignment as one group needs a second buffer only when its last block opens a new one.
+    depth = WRITE_GROUP_DEPTH if units < units_per_core or WRITE_BEFORE_LAST_BLOCK else 1
     return units, depth, slots(units)
+
+
+def _direct_gather(num_banks, W, I, J):
+    """DIRECT_GATHER, when the writer's strided-phase gather can address the bank-staged slots."""
+    if not DIRECT_GATHER:
+        return False
+    phase_w = num_banks // math.gcd(I, num_banks)
+    return (W * I) % num_banks == 0 and J % 2 == 0 and phase_w % 2 == 0 and W % phase_w == 0
 
 
 def _coalesced_reads(buffer_type, coalesced_cap):
@@ -356,9 +388,9 @@ def reader_descriptor(
     staging: None for one read per page, or (staging_rounds, staging_depth, page_stride) for
     bank-coalesced reads through CB_BANK_STAGING."""
     coalesced_args = (
-        [0, CB_BANK_STAGING, 0, 0, plan.slot_bytes, 1]
+        [0, CB_BANK_STAGING, 0, 0, plan.slot_bytes, 1, 0]
         if staging is None
-        else [1, CB_BANK_STAGING, *staging, COMPACT_BATCH_WORDS]
+        else [1, CB_BANK_STAGING, *staging, COMPACT_BATCH_WORDS, int(getattr(plan, "direct_gather", False))]
     )
     ct_args = [
         CB_INPUT_SLOTS,
@@ -410,6 +442,7 @@ def create_program_descriptor(plan: BlocksPlan, input_tensor, output_tensor) -> 
     descriptor is re-dispatched by patching them; everything else is fixed per plan."""
     N, C, H, W, I, J = plan.shape
     assert output_tensor.buffer_page_size() == plan.out_page_bytes
+    # A unit's share of a block of cb_input_slots: its compacted pages, or its whole slots in direct mode.
     unit_slot_bytes = W * I * plan.page_stride
     if plan.write_group_units:
         assert output_tensor.buffer_aligned_page_size() == plan.out_slot_bytes
@@ -440,7 +473,9 @@ def create_program_descriptor(plan: BlocksPlan, input_tensor, output_tensor) -> 
         ),
     ]
     staging = None
-    if plan.coalesced:
+    if plan.direct_gather:
+        staging = (plan.staging_rounds, 0, plan.page_stride)
+    elif plan.coalesced:
         stage_bytes = plan.num_banks * plan.staging_rounds * plan.slot_bytes
         cbs.append(
             ttnn.CBDescriptor(
@@ -472,6 +507,9 @@ def create_program_descriptor(plan: BlocksPlan, input_tensor, output_tensor) -> 
         plan.num_banks,
         plan.out_slot_bytes,
         plan.group_slots,
+        int(plan.direct_gather),
+        plan.staging_rounds * plan.slot_bytes,
+        int(WRITE_BEFORE_LAST_BLOCK),
         *ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args(),
     ]
 

@@ -132,12 +132,26 @@ def test_plan_reports_regime(device):
     assert plan.block_h == min(plan.units_per_core_g1, plan.block_cap, block_target)
     assert plan.read_alt_share == regime_module.COALESCED_ALT_NOC_SHARE
     assert not plan.bank_major
-    assert plan.page_stride == 4  # 4 B payloads packed word by word
-    assert plan.staging_depth == min(regime_module.STAGING_DEPTH, plan.max_blocks_per_core)
+    # The writer gathers from the bank-staged slots: no compact, no separate staging CB.
+    assert plan.direct_gather
+    assert plan.page_stride == plan.slot_bytes
+    assert plan.staging_depth == 0
     # 64 pages per unit: every block starts on a whole bank round.
     assert plan.staging_rounds == plan.block_h * pages_per_unit // plan.num_banks
     assert plan.num_cores == len(plan.assignment)
     assert sum(n for _, _, n in plan.assignment) == plan.tensor_units
+
+
+def test_plan_reports_compact_regime(device, monkeypatch):
+    monkeypatch.setattr(regime_module, "DIRECT_GATHER", False)
+    op_module._PROGRAM_CACHE.clear()
+    torch.manual_seed(42)
+    plan = g6_permute_plan(_to_device(_randn((1, 64, 128, 32, 2, 2)), device), BLOCKS)
+    op_module._PROGRAM_CACHE.clear()
+    assert plan.regime == "blocks_rm_bank_coalesced"
+    assert plan.coalesced and not plan.direct_gather
+    assert plan.page_stride == 4  # 4 B payloads packed word by word
+    assert plan.staging_depth == min(regime_module.STAGING_DEPTH, plan.max_blocks_per_core)
 
 
 def test_plan_reports_gather_regime(device, monkeypatch):
@@ -273,8 +287,34 @@ FORCED_COALESCED = [
     ("i4_j1_two_byte_pages", (1, 3, 7, 24, 4, 1), 4, 2, {"COALESCED_ALT_NOC_SHARE": Fraction(1, 4)}),
     ("j36_long_pages", (1, 1, 2, 64, 2, 36), 1, 2, {"COALESCED_ALT_NOC_SHARE": Fraction(3, 8)}),
     ("w5_fewer_pages_than_banks", (1, 2, 9, 5, 1, 2), 1, 2, {"COALESCED_ALT_NOC_SHARE": Fraction(0)}),
-    ("flux73_page_by_page", (1, 32, 64, 32, 2, 2), 5, 2, {"COMPACT_BATCH_WORDS": 1, "GATHER_PAIR_BATCH": 1}),
-    ("flux73_odd_batches", (1, 32, 64, 32, 2, 2), 3, 1, {"COMPACT_BATCH_WORDS": 3, "GATHER_PAIR_BATCH": 3}),
+    (
+        "flux73_page_by_page",
+        (1, 32, 64, 32, 2, 2),
+        5,
+        2,
+        {"COMPACT_BATCH_WORDS": 1, "GATHER_PAIR_BATCH": 1, "DIRECT_GATHER": False},
+    ),
+    (
+        "flux73_odd_batches",
+        (1, 32, 64, 32, 2, 2),
+        3,
+        1,
+        {"COMPACT_BATCH_WORDS": 3, "GATHER_PAIR_BATCH": 3, "DIRECT_GATHER": False},
+    ),
+    # Direct gather (the writer reads the bank-staged slots): ragged blocks, odd and unit pair batches,
+    # deeper input CB, uneven NoC shares, I = 1 / 3 / 4 (phase widths 8 / 8 / 2), 128 B slots (J = 36).
+    (
+        "direct_flux73_odd_batch_ragged",
+        (1, 32, 64, 32, 2, 2),
+        3,
+        1,
+        {"DIRECT_GATHER": True, "GATHER_PAIR_BATCH": 3, "INPUT_DEPTH": 3},
+    ),
+    ("direct_flux73_pair_by_pair", (1, 32, 64, 32, 2, 2), 5, 1, {"DIRECT_GATHER": True, "GATHER_PAIR_BATCH": 1}),
+    ("direct_i1_w16", (2, 3, 11, 16, 1, 2), 4, 1, {"DIRECT_GATHER": True, "COALESCED_ALT_NOC_SHARE": Fraction(3, 8)}),
+    ("direct_i3_w8_j32", (1, 2, 3, 8, 3, 32), 2, 1, {"DIRECT_GATHER": True}),
+    ("direct_j36_slots128", (1, 1, 2, 64, 2, 36), 1, 1, {"DIRECT_GATHER": True}),
+    ("direct_j8_i4_w40", (1, 2, 3, 40, 4, 8), 1, 1, {"DIRECT_GATHER": True, "GATHER_PAIR_BATCH": 5}),
     ("j8_w40_batches", (1, 2, 3, 40, 4, 8), 1, 2, {"COMPACT_BATCH_WORDS": 8, "GATHER_PAIR_BATCH": 5}),
 ]
 
@@ -291,6 +331,8 @@ def test_forced_coalesced_bit_exact(shape, block_limit, staging_depth, extra, de
     plan = g6_permute_plan(_to_device(torch_input, device), BLOCKS)
     assert plan.coalesced and plan.regime == "blocks_rm_bank_coalesced"
     assert plan.block_h <= block_limit
+    if "DIRECT_GATHER" in extra:
+        assert plan.direct_gather == extra["DIRECT_GATHER"]
     _permute_and_check(torch_input, device)
 
 
@@ -330,6 +372,9 @@ FORCED_WRITE_GROUPS = [
     ("j8_w40", (1, 2, 3, 40, 4, 8), 2, 2, {}),
     ("gather_reads_g5", (2, 8, 37, 8, 3, 2), 5, 2, {"READ_MODE": "gather"}),
     ("page_by_page_g16", (1, 32, 64, 32, 2, 2), 16, 2, {"COMPACT_BATCH_WORDS": 1, "GATHER_PAIR_BATCH": 1}),
+    # The parked knob: close the open group when the core's last block arrives.
+    ("write_before_last_block", (1, 32, 64, 32, 2, 2), 64, 2, {"WRITE_BEFORE_LAST_BLOCK": True}),
+    ("write_before_last_block_g5", (2, 8, 37, 8, 3, 2), 5, 1, {"WRITE_BEFORE_LAST_BLOCK": True}),
 ]
 
 
