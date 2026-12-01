@@ -2575,7 +2575,7 @@ class MiniMaxH3Pipeline:
         # 3. Keyframe VAE encode, then noise-augment to t = 0.999. The reference's `vae_encoder` block,
         # in the reference's position: before `prepare_layout`, and before the DiT exists, so the
         # encoder gets its residency window uncontended.
-        condition_rows = None
+        condition_rows = lowres_condition_rows = None
         if keyframes:
             # Every keyframe tile is exactly `tile_size` square: `split_tiles` returns `[tile_size] * n`
             # lengths unless one tile already covers the axis, and at 1344x768 neither does. So one
@@ -2583,6 +2583,28 @@ class MiniMaxH3Pipeline:
             with self._track_cache_misses(on_event, "vae_encode"):
                 condition_rows = self._encode_keyframes(self._vae, keyframes)
                 condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
+                # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS`
+                # are text cells). Its forwards see the canvas frames shrunk to their own size and encoded
+                # there, under the low frequencies of the same conditioning noise: no further draw.
+                lowres = LOWRES_STEPS_ENV in os.environ and self._lowres_stage(
+                    scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width, quiet=True
+                )
+                if lowres:
+                    size = lowres[1:]
+                    small = [prepare_keyframe_image(k, size[0] * ratio, size[1] * ratio, True) for k in keyframes]
+                    lowres_condition_rows = scheduler.scale_noise(
+                        self._encode_keyframes(self._vae, small),
+                        MINIMAX_H3_KEYFRAME_NOISE_AUG,
+                        lowres_noise_rows(
+                            condition_noise,
+                            len(keyframes),
+                            latent_height,
+                            latent_width,
+                            self.vae_config.latent_channels,
+                            self.patch_size,
+                            *size,
+                        ),
+                    )
 
         # 4. Layout. One conditioning block of `rows_per_frame` rows per anchor, between text and audio.
         layout = build_packed_sequence(
@@ -2620,6 +2642,7 @@ class MiniMaxH3Pipeline:
             on_video_frames=on_video_frames,
             on_audio=on_audio,
             keyframe_anchors=keyframe_anchors,
+            lowres_condition_rows=lowres_condition_rows,
             step_cache_default=self._step_cache_default(
                 num_inference_steps, num_latent_frames, keyframe_anchors=keyframe_anchors
             ),
@@ -2856,12 +2879,14 @@ class MiniMaxH3Pipeline:
         on_audio: Callable[[torch.Tensor, int], None] | None = None,
         step_cache_default: str = "",
         keyframe_anchors: Sequence[str] = (),
+        lowres_condition_rows: torch.Tensor | None = None,
         sampler_noise: torch.Generator | None = None,
         seed: int = 0,
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
-        Only `ref2va` passes `condition_spec` and `reference_kinds`, and only an image job its `keyframe_anchors`.
+        Only `ref2va` passes `condition_spec` and `reference_kinds`, and only an image job its `keyframe_anchors`
+        (and, for a low-res first stage it asked for, its `lowres_condition_rows`: the frames at that size).
         `sampler_noise` is the request's generator for the noise an LCM step draws (ComfyUI seeds its own with
         the seed plus one), apart from the one the starting latents came off. `seed` is the request's, for the
         noise of a refine pass (`MINIMAX_H3_REFINE_STEPS`).
@@ -2897,6 +2922,8 @@ class MiniMaxH3Pipeline:
                 num_audio_latents,
                 on_event,
                 sampler_noise,
+                keyframe_anchors,
+                lowres_condition_rows,
             )
             video_rows, audio_rows = self._denoise(
                 transformer,
@@ -3942,6 +3969,34 @@ class MiniMaxH3Pipeline:
         )
         return video_rows
 
+    def _lowres_stage(
+        self, total: int, num_latent_frames: int, latent_height: int, latent_width: int, quiet: bool = False
+    ) -> tuple[int, int, int] | None:
+        """The low-res first stage this request's size and schedule of `total` forwards ask for, as (forwards,
+        latent height, latent width), or None: `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE`
+        (default 1/2) of the height and width. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS` gives both
+        for this request, or none; 0 turns the stage off. None too for a latent the scale does not put on the patch
+        grid, and with no full-resolution forward left.
+        """
+        log = (lambda message: None) if quiet else self._log
+        steps = os.environ.get(LOWRES_STEPS_ENV)
+        if steps is None:
+            request = (self._lowres_weights(), num_latent_frames, latent_height, latent_width, total)
+            steps, scale = LOWRES_DEFAULTS.get(request, (0, None))
+            if LOWRES_SCALE_ENV in os.environ:
+                log(f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}")
+        else:
+            steps, scale = int(steps), os.environ.get(LOWRES_SCALE_ENV, "1/2")
+        if steps <= 0:
+            return None
+        scale = Fraction(scale)
+        lowres_height, lowres_width = latent_height * scale, latent_width * scale
+        patch_size = self.patch_size
+        if steps >= total or not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
+            log(f"{steps} low-res first steps do not apply to this request: all at full resolution")
+            return None
+        return steps, int(lowres_height), int(lowres_width)
+
     def _denoise_lowres(
         self,
         transformer: MiniMaxH3Transformer3DModel,
@@ -3957,42 +4012,28 @@ class MiniMaxH3Pipeline:
         num_audio_latents: int,
         on_event: PipelineEventCallback,
         sampler_noise: torch.Generator | None = None,
+        keyframe_anchors: Sequence[str] = (),
+        lowres_condition_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
-        """The first `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE` (default 1/2) of the height
-        and width, then the hand-off to full resolution. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS`
-        gives both for this request, or none; 0 turns the stage off. Returns the rows and the schedules for the
-        steps that are left.
+        """The first forwards at the low resolution `_lowres_stage` gives for this request, then the hand-off to
+        full resolution. Returns the rows and the schedules for the steps that are left.
 
         The video's last low-res step lands on its clean estimate, which is upscaled and re-noised to the sigma of
         the next step; the audio rows keep stepping through their own schedule, whatever the video's resolution.
-        A request with condition rows, with a latent the scale does not put on the patch grid, or with no
-        full-resolution forward left is returned as it came.
+        A start or last frame job runs the stage on its `lowres_condition_rows`, the frames encoded at the low
+        size, and gets its full-resolution condition rows back untouched. Any other request with condition rows
+        (`ref2va`, a frame job that did not ask for the stage itself) is returned as it came.
         """
         total = scheduler.num_inference_steps
-        steps = os.environ.get(LOWRES_STEPS_ENV)
-        if steps is None:
-            request = (self._lowres_weights(), num_latent_frames, latent_height, latent_width, total)
-            steps, scale = LOWRES_DEFAULTS.get(request, (0, None))
-            if LOWRES_SCALE_ENV in os.environ:
-                self._log(f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}")
-        else:
-            steps, scale = int(steps), os.environ.get(LOWRES_SCALE_ENV, "1/2")
-        if steps <= 0:
+        stage = self._lowres_stage(total, num_latent_frames, latent_height, latent_width)
+        if stage is None:
             return video_rows, audio_rows, scheduler, audio_scheduler
-        patch_size = self.patch_size
-        scale = Fraction(scale)
-        lowres_height, lowres_width = latent_height * scale, latent_width * scale
-        if (
-            steps >= total
-            or not 0 < scale < 1
-            or lowres_height % patch_size[1]
-            or lowres_width % patch_size[2]
-            or layout.num_condition_video_rows
-            or layout.num_condition_audio_rows
-        ):
+        steps, *lowres_size = stage
+        num_cond = layout.num_condition_video_rows
+        if layout.num_condition_audio_rows or (num_cond and lowres_condition_rows is None):
             self._log(f"{steps} low-res first steps do not apply to this request: all at full resolution")
             return video_rows, audio_rows, scheduler, audio_scheduler
-        lowres_size = (int(lowres_height), int(lowres_width))
+        patch_size = self.patch_size
         self._log(f"low-res first stage: {steps} of {total} forwards at latent {lowres_size[0]}x{lowres_size[1]}")
         video_shape = (
             num_latent_frames,
@@ -4008,7 +4049,15 @@ class MiniMaxH3Pipeline:
             *lowres_size,
             num_audio_latents,
             patch_size,
+            keyframe_anchors,
         )
+        lowres_rows = lowres_noise_rows(video_rows[num_cond:], *video_shape)
+        if num_cond:
+            assert lowres_condition_rows.shape[0] == lowres_layout.num_condition_video_rows, (
+                f"{lowres_condition_rows.shape[0]} low-res conditioning rows but the low-res layout expects "
+                f"{lowres_layout.num_condition_video_rows}"
+            )
+            lowres_rows = torch.cat([lowres_condition_rows, lowres_rows])
         pdd = self._pdd_active
         if pdd is not None:
             # The video head of the last low-res step fuses every fine interval down to clean.
@@ -4019,18 +4068,25 @@ class MiniMaxH3Pipeline:
             transformer,
             lowres_layout,
             prompt_embeds,
-            lowres_noise_rows(video_rows, *video_shape),
+            lowres_rows,
             audio_rows,
             scheduler.window(0, steps, to_clean=True),
             audio_scheduler.window(0, steps),
             on_event=on_event,
             first_stage=True,
             num_latent_frames=num_latent_frames,
+            keyframe_anchors=keyframe_anchors,
             sampler_noise=sampler_noise,
         )
         if pdd is not None:
             self._pdd_active = ({modality: nodes[steps:] for modality, nodes in indices.items()}, weights)
-        video_rows = lowres_handoff_rows(lowres_rows, video_rows, float(scheduler.sigmas[steps]), *video_shape)
+        handoff = lowres_handoff_rows(
+            lowres_rows[lowres_layout.num_condition_video_rows :],
+            video_rows[num_cond:],
+            float(scheduler.sigmas[steps]),
+            *video_shape,
+        )
+        video_rows = torch.cat([video_rows[:num_cond], handoff])
         return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
 
     def _step_cache_serves(self) -> bool:
