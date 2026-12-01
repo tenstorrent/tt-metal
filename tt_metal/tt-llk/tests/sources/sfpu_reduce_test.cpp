@@ -248,8 +248,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             is_fp32_dest_acc_en,
                             static_cast<DataFormat>(formats.pack_dst)>(BLOCK_CT_DIM, BLOCK_RT_DIM);
                     }
-                    // One valid per tile, as the unpack side sets TILE_CNT of them.
-                    TTI_CLEARDVALID(1, 0);
+                    // Wait for and consume one valid per tile; the unpack side sets TILE_CNT of them.
+                    _perf_math_loop_clear_valid<true, false>(1);
                 }
             }
             _llk_math_eltwise_sfpu_done_();
