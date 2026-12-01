@@ -1,0 +1,7 @@
+ID=t1079-base-sw
+TASK=t1079
+CONFIG=t1079-base-sw
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1079
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1079/run1079.sh ad0eadcc6592 base-sw
