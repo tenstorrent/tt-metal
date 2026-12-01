@@ -742,7 +742,8 @@ def _reserve_h2d_l1(mesh_device, core_coord, fifo_size_bytes):
 
 @skip_for_wormhole_b0("This test is for blackhole")
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-@pytest.mark.parametrize("h2d_mode", [ttnn.H2DMode.HOST_PUSH, ttnn.H2DMode.DEVICE_PULL])
+# recv_async_h2d takes HOST_PUSH sockets only; the C++ socket tests cover DEVICE_PULL in caller L1.
+@pytest.mark.parametrize("h2d_mode", [ttnn.H2DMode.HOST_PUSH])
 @pytest.mark.parametrize("page_size_bytes, num_pages, fifo_size_bytes, num_iterations", [(64, 4, 256, 8)])
 def test_recv_async_h2d_external_l1(mesh_device, h2d_mode, page_size_bytes, num_pages, fifo_size_bytes, num_iterations):
     """An H2D socket in L1 the test reserved streams pages like an allocated one."""
@@ -794,7 +795,8 @@ socket.write_tensor(pages)
 
 @skip_for_wormhole_b0("This test is for blackhole")
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-@pytest.mark.parametrize("h2d_mode", [ttnn.H2DMode.HOST_PUSH, ttnn.H2DMode.DEVICE_PULL])
+# recv_async_h2d takes HOST_PUSH sockets only; the C++ socket tests cover DEVICE_PULL in caller L1.
+@pytest.mark.parametrize("h2d_mode", [ttnn.H2DMode.HOST_PUSH])
 def test_recv_async_h2d_external_l1_connector(mesh_device, h2d_mode):
     """A second process attaches to an exported H2D socket in caller-reserved L1 and writes through it.
 
