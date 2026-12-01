@@ -37,12 +37,19 @@ from models.tt_dit.models.transformers.magi2.transformer_magi2 import (
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
-# MAGI2_PROMPT overrides it (a second prompt for artifact localization; the CLIP score is against the prompt used).
-PROMPT = os.environ.get("MAGI2_PROMPT", "A red fox walking through fresh snow in a pine forest, soft morning light, cinematic.")
-# MAGI2_PROMPT_FILE: a prompt from a file, e.g. the reference's PE-enhanced assets/sample_001.txt (the model's own format).
-if os.environ.get("MAGI2_PROMPT_FILE"):
-    with open(os.environ["MAGI2_PROMPT_FILE"]) as _f:
+# The model is trained on long structured captions (the reference's prompt-enhancement format: global caption, reference
+# bank, shot and audio timelines). A short plain prompt is outside that range and gives oversaturated, speckled frames
+# (job 249135); the same model on a structured prompt gives clean frames (job 249419). So the test uses structured
+# prompts (prompts/*_t2v.txt, written in that format). MAGI2_PROMPT_FILE picks another file, MAGI2_PROMPT a plain prompt.
+PROMPT_DIR = os.path.join(os.path.dirname(__file__), "prompts")
+if os.environ.get("MAGI2_PROMPT"):
+    PROMPT = os.environ["MAGI2_PROMPT"]
+else:
+    with open(os.environ.get("MAGI2_PROMPT_FILE", os.path.join(PROMPT_DIR, "fox_t2v.txt"))) as _f:
         PROMPT = _f.read().strip()
+# CLIP reads 77 tokens: score against the structured prompt's core caption.
+_core = [line.split(":", 1)[1] for line in PROMPT.splitlines() if line.startswith("core_caption:")]
+CLIP_TEXT = _core[0].strip() if _core else PROMPT
 # Floor for the mean CLIP score (x100). The reference's own score on this prompt is not measured yet (that needs
 # MAGI-2 on GPU, stage 3); 30 is the Wan2.2 text-to-video floor (typical 37), low enough to only catch a broken
 # pipeline (noise, blank, static or unrelated frames).
@@ -458,7 +465,7 @@ def test_pipeline_magi2(mesh_device):
     for i in indices:
         img = Image.fromarray(frames[i])
         img.save(os.path.join(out_dir, f"frame_{i:03d}.png"))
-        scores.append(clip.get_clip_score(PROMPT, img).item() * 100.0)
+        scores.append(clip.get_clip_score(CLIP_TEXT, img).item() * 100.0)
     mean = sum(scores) / len(scores)
     # Per-frame health (flicker, saturation): mean RGB, fraction of clipped channels per output frame; latent std
     # and mean per latent frame.
@@ -472,7 +479,7 @@ def test_pipeline_magi2(mesh_device):
         "latent_std_per_t": [round(lat[:, t].std().item(), 4) for t in range(lat.shape[1])],
         "latent_mean_per_t": [round(lat[:, t].mean().item(), 4) for t in range(lat.shape[1])],
     }
-    summary = {"prompt": PROMPT, "seconds": seconds, "width": WIDTH, "height": HEIGHT, "steps": steps,
+    summary = {"prompt": PROMPT, "clip_text": CLIP_TEXT, "seconds": seconds, "width": WIDTH, "height": HEIGHT, "steps": steps,
                "frames": list(frames.shape), "frame_indices": indices.tolist(), "clip_scores": scores,
                "clip_mean": mean, "clip_floor": CLIP_FLOOR, "timings": pipe.timings, "frame_stats": frame_stats,
                "pipeline_s_after_device_open": total}  # fmt: skip
@@ -676,7 +683,7 @@ def test_pipeline_magi2_refined(mesh_device):
     for i in indices:
         img = Image.fromarray(frames[i])
         img.save(os.path.join(out_dir, f"frame_{i:03d}.png"))
-        scores.append(clip.get_clip_score(PROMPT, img).item() * 100.0)
+        scores.append(clip.get_clip_score(CLIP_TEXT, img).item() * 100.0)
     mean = sum(scores) / len(scores)
     rc = pipe.refiner_config
     summary = {"prompt": PROMPT, "seconds": seconds, "preview_steps": steps, "preview_latent": list(latent.shape),

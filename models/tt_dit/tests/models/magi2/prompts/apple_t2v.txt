@@ -1,0 +1,59 @@
+# global_caption
+
+core_caption:A red apple on a white table.
+format_and_structure:A short, continuous still-life shot with a very slow push-in and no cuts.
+narrative_and_emotional_design:Simple and calm; a product-style close look at a single apple.
+visual_design:Photorealistic still life. One glossy red apple with a short brown stem sits in the middle of a clean white table. Soft diffused daylight from the left, a gentle shadow to the right, a plain light grey background out of focus. Natural, true-to-life colours, low to moderate contrast.
+audio_design:Quiet room tone only. No music, no dialogue.
+
+continuity_requirements:Keep the apple's shape, colour and position constant. | Keep the lighting constant.
+
+# reference_bank
+
+## reference_bank1
+
+reference_identifier:red_apple
+reference_type:object
+label:Red Apple
+role:The only subject of the shot.
+description:A ripe red apple.
+appearance_or_design:Smooth glossy red skin with faint yellow speckles, a short brown stem, a soft highlight from the window light.
+
+## reference_bank2
+
+reference_identifier:white_table
+reference_type:setting
+label:White Table
+role:The surface the apple rests on.
+description:A plain white tabletop in a bright room.
+appearance_or_design:Matte white surface, clean, with a soft shadow under the apple.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01_apple
+
+time_range_seconds:0.0 | 1.0
+scene_reference_identifier:white_table
+shot_caption:A red apple rests on a white table as the camera slowly pushes in.
+camera_lighting_and_composition:Medium close-up at table height, apple centred; the camera moves slowly forward. Soft daylight from the left.
+motion_and_physical_logic:The apple stays still; only the camera moves, smoothly and slowly.
+
+reference_identifiers:red_apple | white_table
+
+audio_event_identifiers:amb_room
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:amb_room
+event_type:ambience
+
+time_range_seconds:0.0 | 1.0
+source_reference_identifier:white_table
+audio_caption:Quiet indoor room tone.
+synchronization_note:Continuous under the whole shot.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.
