@@ -35,8 +35,8 @@ def test_random_weights_match_checkpoint_layout(model_dir, random_dir, prefix):
 
 def test_random_weights_are_seeded(model_dir, random_dir, tmp_path):
     weights = load_weights(random_dir, "expert.action_out_proj.")
-    # Pinned, so a seed that varies per process (Python's salted hash()) fails here instead of silently missing every
-    # random golden in the cache.
+    # Pinned, so a seed that varies per process (Python's salted hash()) fails here instead of as a mismatch with the
+    # random-weights capture, which drew the same tensors in the capture environment.
     checksums = {name: zlib.crc32(t.view(torch.int16).numpy().tobytes()) for name, t in weights.items()}
     assert checksums == {"bias": 1232939531, "weight": 1842313128}
 

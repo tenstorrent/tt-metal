@@ -8,7 +8,6 @@ The expert attends over the official model's teacher-forced prefix cache, loaded
 plays no part and both sides see the same prefix rows.
 """
 
-from dataclasses import replace
 
 import pytest
 import torch
@@ -20,13 +19,9 @@ from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
 
 
-def _layer0_rows(cache, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
-    return tuple(tensor.to_torch(t)[:, :, :rows] for t in cache.layer_kv(0))
-
-
-def test_expert_depth_mismatch_raises(device, cfg, expect_error):
-    with expect_error(ValueError, "expert has 2 layers.*LM has 3"):
-        TtExpert(replace(cfg.expert, layers=2), device=device, lm_num_layers=3)
+def _prefix_rows(cache, rows: int, layers: int) -> list[torch.Tensor]:
+    """K and V rows [0, rows) of the first `layers` layers, on the host."""
+    return [tensor.to_torch(t)[:, :, :rows] for layer in range(layers) for t in cache.layer_kv(layer)]
 
 
 @pytest.mark.timeout(1500)
@@ -46,7 +41,7 @@ def test_expert_layer(device, cfg, official, expert_weights, expert_setup):
     state = TtExpert.convert_state(expert_weights)
     layer.load_torch_state_dict({k[len("layers.0.") :]: v for k, v in state.items() if k.startswith("layers.0.")})
 
-    k_before, v_before = _layer0_rows(cache, frame.p_pad)
+    k_before, v_before = _prefix_rows(cache, frame.p_pad, layers=1)
     tt_x = tensor.from_torch(x, device=device)
     first = tensor.to_torch(layer.forward(tt_x, layer_kv=cache.layer_kv(0), frame=frame))
     second = tensor.to_torch(layer.forward(tt_x, layer_kv=cache.layer_kv(0), frame=frame))
@@ -79,17 +74,17 @@ def test_expert_stack(device, cfg, official, expert_weights, expert_setup):
 
     x, golden = official["expert"]["x"], official["expert"]["stack"]
 
-    expert = TtExpert(ecfg, device=device, lm_num_layers=cfg.text.layers)
+    expert = TtExpert(ecfg, device=device)
     expert.load_torch_state_dict(TtExpert.convert_state(expert_weights))
-    k_before, v_before = _layer0_rows(cache, frame.p_pad)
+    before = _prefix_rows(cache, frame.p_pad, layers=ecfg.layers)
     tt_x = tensor.from_torch(x, device=device)
     first = tensor.to_torch(expert.forward(tt_x, cache=cache, frame=frame))
     second = tensor.to_torch(expert.forward(tt_x, cache=cache, frame=frame))
-    k_after, v_after = _layer0_rows(cache, frame.p_pad)
+    after = _prefix_rows(cache, frame.p_pad, layers=ecfg.layers)
 
     logger.info(f"expert stack PCC {pcc(golden, first) * 100:.4f} %")
     assert first.shape == golden.shape
     assert torch.equal(first, second)
-    assert torch.equal(k_after, k_before)
-    assert torch.equal(v_after, v_before)
+    # Every layer leaves the prefix and the poisoned rows after it as they were.
+    assert all(torch.equal(a, b) for a, b in zip(after, before))
     assert_quality(golden, first, pcc=PCC, ccc=PCC)

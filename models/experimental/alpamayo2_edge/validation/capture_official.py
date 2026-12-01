@@ -4,7 +4,7 @@
 
 """Captures the official NVlabs Alpamayo 2 Edge outputs that the TT tests replay.
 
-Runs in the reference environment (`requirements-reference.txt`, Python 3.12, CPU), never in tt-metal's:
+Runs in the capture environment (`requirements-capture.txt`, Python 3.12, CPU), never in tt-metal's:
 
     python -m models.experimental.alpamayo2_edge.validation.capture_official --out DIR
 
@@ -16,7 +16,6 @@ file's SHA256, the package versions and the checkpoint revision. The tests pin t
 import argparse
 import copy
 import json
-import re
 import sys
 import tempfile
 import time
@@ -27,92 +26,30 @@ import torch
 import transformers
 from transformers import DynamicCache, LogitsProcessorList
 from transformers.generation.logits_process import LogitsProcessor
-from transformers.initialization import no_init_weights
 
-from alpamayo2_edge.config import Alpamayo2EdgeConfig, normalize_checkpoint_config
-from alpamayo2_edge.helper import prepare_model_inputs
 from alpamayo2_edge.inference import predict
 from alpamayo2_edge.models.alpamayo2_edge import (
     Alpamayo2Edge,
     MaskDiscreteTrajectoryLogitsProcessor,
     MaskTokenIdsLogitsProcessor,
 )
-from alpamayo2_edge.models.utils import fuse_traj_tokens
 from models.experimental.alpamayo2_edge.common.config import load_config, resolve_model_dir
-from models.experimental.alpamayo2_edge.common.inputs import synthetic_sample
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, TEMPERATURE, TOP_P
-from models.experimental.alpamayo2_edge.common.weights import load_weights, make_random_checkpoint
-from models.experimental.alpamayo2_edge.tests.forced_cot import driving_text_cot
+from models.experimental.alpamayo2_edge.common.weights import make_random_checkpoint
 from models.experimental.alpamayo2_edge.validation import cases
+from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.validation.manifest import write_manifest
+from models.experimental.alpamayo2_edge.validation.official import load_official, official_inputs
+from models.experimental.alpamayo2_edge.validation.samples import synthetic_sample
 
-_LAYER_KEY = re.compile(r"\.layers\.(\d+)\.")
+# The flow-sensitivity claim `test_actions_10_steps` skips random weights on: under `cases.FLOW_NOISE` the trained
+# flow keeps its 10-step actions above CHECKPOINT_FLOW_PCC and the random one drops below the tests' PCC floor.
+CHECKPOINT_FLOW_PCC = 0.999
+TEST_PCC_FLOOR = 0.99
 
 
 def log(message: str) -> None:
     print(f"[capture {time.strftime('%H:%M:%S')}] {message}", flush=True)
-
-
-def official_config(model_dir: Path, num_layers: int | None) -> Alpamayo2EdgeConfig:
-    """The checkpoint's config as the official package reads it, in fp32 with SDPA attention, cut to `num_layers`
-    vision, LM and expert layers."""
-    config = Alpamayo2EdgeConfig(**normalize_checkpoint_config(json.loads((model_dir / "config.json").read_text())))
-    config._name_or_path = str(model_dir)
-    config.set_dtype("float32")
-    config._attn_implementation = "sdpa"
-    if num_layers is not None:
-        config.vlm_config.vision_config.num_hidden_layers = num_layers
-        config.vlm_config.text_config.num_hidden_layers = num_layers
-        config.expert_config.llm_config.num_hidden_layers = num_layers
-    return config
-
-
-def load_official(model_dir: Path, num_layers: int | None) -> Alpamayo2Edge:
-    """The official model in fp32 with SDPA attention, eval mode, cut to `num_layers` vision, LM and expert layers.
-
-    Weights come through `load_weights`, so a random checkpoint from `make_random_checkpoint` loads too.
-    """
-    with no_init_weights():
-        model = Alpamayo2Edge(official_config(model_dir, num_layers))
-    state = {
-        name: tensor
-        for name, tensor in load_weights(model_dir, "").items()
-        if num_layers is None or (match := _LAYER_KEY.search(name)) is None or int(match[1]) < num_layers
-    }
-    model.load_state_dict(state, strict=True)
-    return model.float().eval()
-
-
-def official_inputs(model: Alpamayo2Edge, sample: dict) -> tuple[dict, dict]:
-    """The official prepared sample, and the `ModelInputs` fields the TT model takes, from the official path."""
-    prepared = prepare_model_inputs(sample, model.config, model.tokenizer)
-    tokenized = prepared["tokenized_data"]
-    history = {key: prepared[key] for key in ("ego_history_xyz", "ego_history_rot")}
-    input_ids = fuse_traj_tokens(
-        model.history_traj_tokenizer,
-        model.future_traj_tokenizer,
-        tokenized["input_ids"],
-        history,
-        model.config.traj_ids,
-    )
-    position_ids, rope_deltas = model.vlm.model.get_rope_index(
-        input_ids,
-        tokenized["mm_token_type_ids"],
-        image_grid_thw=tokenized["image_grid_thw"],
-        attention_mask=tokenized["attention_mask"],
-    )
-    fields = {
-        "input_ids": input_ids,
-        "attention_mask": tokenized["attention_mask"],
-        "mm_token_type_ids": tokenized["mm_token_type_ids"],
-        "patches": tokenized["pixel_values"],
-        "image_grid_thw": tokenized["image_grid_thw"],
-        "position_ids": position_ids,
-        "rope_deltas": rope_deltas,
-        "ego_history_xyz": history["ego_history_xyz"][:, 0],
-        "ego_history_rot": history["ego_history_rot"][:, 0],
-    }
-    return prepared, fields
 
 
 def official_processors(model: Alpamayo2Edge) -> LogitsProcessorList:
@@ -221,7 +158,6 @@ def official_run(
     *,
     forced: torch.Tensor | None,
     num_samples: int,
-    steps: int,
     step_noise: float = 0.0,
 ) -> dict:
     """The official `inference.predict`, recording what the TT tests compare against.
@@ -297,7 +233,8 @@ def official_run(
         num_traj_sets=1,
         num_traj_samples=num_samples,
         max_generation_length=MAX_NEW_TOKENS,
-        diffusion_kwargs={"inference_step": steps},
+        # The flow's own step count, `FlowMatching.num_inference_steps`.
+        diffusion_kwargs={},
     )
     try:
         xyz, rot, _ = predict(model, prepared, settings, "cpu")
@@ -315,7 +252,8 @@ def official_run(
         raise RuntimeError("the official run did not reproduce the forced CoT")
     return {
         "vision": rec["vision"],
-        # One more LM step than tokens: the anchor's own forward, which caches it.
+        # [T, V], sample 0's raw logits that each CoT token was drawn from. The LM runs once more, on the anchor to
+        # cache it; no token is drawn from that forward, so its logits are dropped.
         "logits": torch.stack(rec["logits"][:cot_len]),
         "tokens": tokens,
         "offsets": torch.full((num_samples,), prompt_len + cot_len),
@@ -377,6 +315,23 @@ def capture_expert(model: Alpamayo2Edge, forced: dict) -> dict:
     }
 
 
+def check_flow_sensitivity(
+    model: Alpamayo2Edge, prepared: dict, forced_cot: torch.Tensor, actions: torch.Tensor, *, name: str, trained: bool
+) -> None:
+    """Reruns the teacher-forced flow with `cases.FLOW_NOISE` velocity noise and checks the claim on sample 0."""
+    log(f"{name}: flow-sensitivity run")
+    perturbed = official_run(
+        model, prepared, forced=forced_cot, num_samples=cases.FORCED_SAMPLES, step_noise=cases.FLOW_NOISE
+    )
+    stacked = torch.stack([actions[:1].flatten().double(), perturbed["actions"][:1].flatten().double()])
+    flow_pcc = torch.corrcoef(stacked)[0, 1].item()
+    log(f"{name}: {cases.FLOW_NOISE:.1%} per-step velocity noise -> 10-step actions PCC {flow_pcc:.6f}")
+    if trained and flow_pcc <= CHECKPOINT_FLOW_PCC:
+        raise RuntimeError(f"{name}: the trained flow no longer absorbs the velocity noise")
+    if not trained and flow_pcc >= TEST_PCC_FLOOR:
+        raise RuntimeError(f"{name}: the random flow is no longer chaotic; test_actions_10_steps can run on it")
+
+
 def capture_variant(model_dir: Path, weights: str, layers: int | None, out_dir: Path, shared: dict) -> None:
     name = cases.variant(weights, layers)
     target = out_dir / name
@@ -388,34 +343,26 @@ def capture_variant(model_dir: Path, weights: str, layers: int | None, out_dir: 
     prepared, fields = {}, {}
     for aspect, sample in samples.items():
         prepared[aspect], fields[aspect] = official_inputs(model, sample)
-    if weights == "checkpoint" and layers is None:
+    trained_full_depth = weights == "checkpoint" and layers is None
+    if trained_full_depth:
         shared["inputs"] = fields
-    if weights == "checkpoint" and layers is None:
         shared["processors"] = capture_processors(model, cfg.text.vocab)
 
     torch.save(capture_vision(model, prepared), target / cases.VISION)
     log(f"{name}: single blocks")
-    torch.save(capture_blocks(model, fields["16x9"]["position_ids"]), target / cases.BLOCKS)
+    torch.save(capture_blocks(model, fields[cases.SAMPLE_ASPECT]["position_ids"]), target / cases.BLOCKS)
 
     forced_cot = driving_text_cot(cfg)
-    steps = cfg.action.steps
     log(f"{name}: teacher-forced run, {cases.FORCED_SAMPLES} samples")
-    forced = official_run(model, prepared["16x9"], forced=forced_cot, num_samples=cases.FORCED_SAMPLES, steps=steps)
+    forced = official_run(model, prepared[cases.SAMPLE_ASPECT], forced=forced_cot, num_samples=cases.FORCED_SAMPLES)
     forced["expert"] = capture_expert(model, forced)
     torch.save(forced, target / cases.FORCED)
-    log(f"{name}: flow-sensitivity run")
-    perturbed = official_run(
-        model,
-        prepared["16x9"],
-        forced=forced_cot,
-        num_samples=cases.FORCED_SAMPLES,
-        steps=steps,
-        step_noise=cases.FLOW_NOISE,
+    check_flow_sensitivity(
+        model, prepared[cases.SAMPLE_ASPECT], forced_cot, forced["actions"], name=name, trained=weights == "checkpoint"
     )
-    torch.save({"actions": perturbed["actions"]}, target / cases.SENSITIVITY)
-    if weights == "checkpoint" and layers is None:
+    if trained_full_depth:
         log(f"{name}: free-running run")
-        sampled = official_run(model, prepared["16x9"], forced=None, num_samples=1, steps=steps)
+        sampled = official_run(model, prepared[cases.SAMPLE_ASPECT], forced=None, num_samples=1)
         torch.save({key: sampled[key] for key in ("tokens", "xyz", "rot")}, target / cases.SAMPLED)
 
 

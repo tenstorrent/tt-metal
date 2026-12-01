@@ -19,14 +19,14 @@ import ttnn
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, TEMPERATURE
 from models.experimental.alpamayo2_edge.tests._util import PCC, full_depth_only, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tests.forced_cot import driving_text_cot
+from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils.check import assert_quality
 
 SEED = cases.SEED
 # Max Euclidean waypoint error against the official model with the same CoT and noise: about twice the worst measured
-# error (6.4 cm, at the last waypoint), rounded. Its fit on real driving data is checked in #66402.
+# error (README), rounded.
 POSITION_BOUND_M = 0.13
 LM_HEAD_DTYPES = {"bf8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}
 
@@ -46,7 +46,6 @@ def golden(official) -> dict:
     """The official outputs for the forced CoT on two samples, and the flow noise both sides start from."""
     return {
         "vision": official["vision"],
-        "prefill_logits": official["logits"][:1],
         "cot_tokens": official["tokens"],
         "offsets": official["offsets"],
         "cot_logits": official["logits"][None],
@@ -88,9 +87,9 @@ def _log_decode_quality(label: str, quality: dict) -> None:
         f"{label}: argmax agreement {quality['agreement'] * 100:.1f} %, "
         f"KL(official, tt) at T={TEMPERATURE} mean {quality['kl_mean']:.3e} max {quality['kl_max']:.3e} nats"
     )
-    for step, ref_margin, tt_margin in quality["disagreements"]:
+    for step, official_margin, tt_margin in quality["disagreements"]:
         logger.info(
-            f"{label}: step {step:3d} disagrees: official top-1 - top-2 margin {ref_margin:.4f}, "
+            f"{label}: step {step:3d} disagrees: official top-1 - top-2 margin {official_margin:.4f}, "
             f"TT argmax - TT logit of the official choice {tt_margin:.4f}"
         )
 
@@ -121,7 +120,6 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
         + ", ".join(f"{k} {v:.1f} s" for k, v in run.timings.items())
     )
     logger.info(f"vision embeds PCC {pcc(golden['vision'], run.vision_embeds) * 100:.4f} %")
-    logger.info(f"prefill last logits PCC {pcc(golden['prefill_logits'], run.cot.logits[:, 0]) * 100:.4f} %")
     logger.info(
         f"decode logits PCC min {step_pccs.min() * 100:.4f} % (step {int(step_pccs.argmin())}), "
         f"mean {step_pccs.mean() * 100:.4f} %"
@@ -134,13 +132,17 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     _log_decode_quality("bf8 lm_head", _decode_quality(golden["cot_logits"], run.cot.logits))
 
     assert_quality(golden["vision"], run.vision_embeds, pcc=PCC)
-    assert_quality(golden["prefill_logits"], run.cot.logits[:, 0], pcc=PCC)
-    # Written so that a NaN PCC fails too.
+    # Step 0 is the prefill's last logits. Written so that a NaN PCC fails too.
     failing = (~(step_pccs >= PCC)).nonzero().flatten().tolist()
     assert not failing, f"decode steps {failing} have logits PCC below {PCC}: {step_pccs[failing].tolist()}"
     assert_quality(golden["actions"][:1], pred.actions, pcc=PCC, ccc=PCC)
     # Forward motion dominates the xyz PCC, so the trajectory gate is the position error.
     assert error.max() < POSITION_BOUND_M, f"max position error {error.max():.4f} m >= {POSITION_BOUND_M} m"
+
+    # A second call allocates a fresh cache and reuses the compiled programs; it must give the same result.
+    again = model.infer(inputs, forced_cot=forced, noise=noise)
+    assert torch.equal(again.actions, pred.actions)
+    assert torch.equal(again.xyz, pred.xyz)
 
 
 @pytest.mark.timeout(1500)
@@ -178,7 +180,6 @@ def test_e2e_free_running_smoke(device, cfg, sample_inputs):
     Running out of tokens without an anchor is the other possible outcome of `infer`; it fails this test.
     """
     inputs = sample_inputs
-    anchor = cfg.tokens.future_start
     official_cot = load(cases.SAMPLED, "checkpoint")["tokens"][0].tolist()
     model = Alpamayo2EdgeTT.from_pretrained(device, cfg)
 
@@ -195,7 +196,6 @@ def test_e2e_free_running_smoke(device, cfg, sample_inputs):
     logger.info(f"xyz waypoints 0, 31, 63: {pred.xyz[0, [0, 31, 63]].tolist()}")
     assert pred.xyz.shape == (1, cfg.action.n_waypoints, 3)
     assert pred.cot_tokens[0].tolist() == official_cot
-    assert int(pred.cot_tokens[0, -1]) == anchor
     _assert_finite(actions=pred.actions, xyz=pred.xyz, rot=pred.rot)
 
 

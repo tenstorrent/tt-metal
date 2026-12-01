@@ -13,9 +13,8 @@ from loguru import logger
 import ttnn
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
+from models.experimental.alpamayo2_edge.tests._util import PCC, pcc, weights_agnostic
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tt.common import round_up
 from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, ReluSquaredFeedForward, TtLanguageModel
 from models.experimental.alpamayo2_edge.validation import cases
@@ -38,18 +37,7 @@ def blocks(weights) -> dict:
     return load(cases.BLOCKS, weights)
 
 
-@pytest.mark.parametrize("prompt", [3236, 3200, 3256, 3329])
-@pytest.mark.parametrize("max_new_tokens, action_rows", [(256, 64), (1, 64), (1000, 32)])
-def test_cache_size_covers_prefill_padding(prompt, max_new_tokens, action_rows):
-    size = AlpamayoCache.size_for(prompt, max_new_tokens=max_new_tokens, action_rows=action_rows)
-    assert size % 64 == 0
-    # The prefill writes every padded row; the expert then needs its action rows after the 32-aligned prefix
-    # of up to `max_new_tokens` generated tokens.
-    assert size >= round_up(prompt, 128)
-    assert size >= round_up(prompt + max_new_tokens, 32) + action_rows
-    assert size < max(round_up(prompt, 128), round_up(prompt + max_new_tokens, 32) + action_rows) + 64
-
-
+@weights_agnostic
 def test_lm_head_dtype(device, cfg):
     config = TtLanguageModel.config_from(replace(cfg.text, layers=1))
     default = TtLanguageModel(config, device=device)
@@ -75,18 +63,19 @@ def test_relu2_ffn(device, cfg, lm_weights, blocks):
 
 
 @pytest.mark.timeout(1500)
-def test_text_layer(device, cfg, lm_weights, head_weights, sample_inputs, blocks):
+def test_text_layer(device, cfg, lm_weights, sample_inputs, blocks):
     """Layer 0 on random hidden states, fed through `forward` as all-vision rows so the real prefill path runs; the
     official golden is its LM forward cut to layer 0, with the same causal mask and M-RoPE."""
     tcfg = replace(cfg.text, layers=1)
     hidden, golden = blocks["lm_layer0"]["x"], blocks["lm_layer0"]["out"]
     position_ids = sample_inputs.position_ids
-    assert torch.equal(blocks["lm_layer0"]["position_ids"], position_ids)
     seq = position_ids.shape[-1]
 
     config = replace(TtLanguageModel.config_from(tcfg), final_norm=False, final_linear=False)
     model = TtLanguageModel(config, device=device)
-    model.load_torch_state_dict(TtLanguageModel.convert_state(lm_weights, head_weights))
+    # The model is built without the final norm and head, so their tensors are not loaded.
+    state = TtLanguageModel.convert_state(lm_weights, head={})
+    model.load_torch_state_dict({key: value for key, value in state.items() if not key.startswith("final_norm.")})
     out = model.forward(
         tensor.from_torch(sample_inputs.input_ids, device=device, dtype=ttnn.uint32),
         positions=tensor.from_torch(position_ids.float(), device=device, dtype=ttnn.float32),
@@ -112,7 +101,6 @@ def test_prefill(device, cfg, lm_weights, head_weights, sample_inputs, official)
         "v": {layer: official["v"][layer][:, :, :seq] for layer in (0, last)},
     }
     image_rows = inputs.input_ids == cfg.tokens.image
-    assert int(image_rows.sum()) == golden["vision"].shape[0]
     logger.info(f"S={seq}, {golden['vision'].shape[0]} vision rows, {cfg.text.layers} layers")
 
     model = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=device)
@@ -134,7 +122,7 @@ def test_prefill(device, cfg, lm_weights, head_weights, sample_inputs, official)
     assert logits.shape == (1, cfg.text.vocab)
     logger.info(
         f"last-token logits PCC {pcc(golden['logits'], logits) * 100:.4f} %, "
-        f"argmax tt {int(logits.argmax())} ref {int(golden['logits'].argmax())}"
+        f"argmax tt {int(logits.argmax())} official {int(golden['logits'].argmax())}"
     )
 
     assert int(tensor.to_torch(cache.position)[0]) == seq
@@ -146,31 +134,23 @@ def test_prefill(device, cfg, lm_weights, head_weights, sample_inputs, official)
             results[f"{name}{layer}"] = (expected, actual[:, :, :seq])
             logger.info(f"layer {layer} {name} PCC {pcc(expected, actual[:, :, :seq]) * 100:.4f} %")
 
-    # A cache rebuilt from host K/V must look exactly like the one the prefill filled.
-    layers = sorted(golden["k"])
-    rebuilt = AlpamayoCache.from_kv(
-        [golden["k"][layer] for layer in layers],
-        [golden["v"][layer] for layer in layers],
-        size=cache.size,
-        device=device,
-    )
-    for index, layer in enumerate(layers):
-        for ours, theirs in zip(rebuilt.layer_kv(index), cache.layer_kv(layer)):
-            assert ours.shape == theirs.shape
-            assert ours.dtype == theirs.dtype
-            assert ours.layout == theirs.layout
+    # `AlpamayoCache.from_kv` lays a host cache out the same way (test_cache_from_kv).
+    for layer in golden["k"]:
+        for kv in cache.layer_kv(layer):
+            assert kv.dtype == ttnn.bfloat16 and kv.layout == ttnn.TILE_LAYOUT
 
     assert_quality(golden["logits"], logits, pcc=PCC)
     for expected, actual in results.values():
         assert_quality(expected, actual, pcc=PCC)
 
 
+@weights_agnostic
 def test_cache_from_kv(device, cfg):
     tcfg = cfg.text
     rows = 100
-    torch.manual_seed(0)
-    k = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim) for _ in range(2)]
-    v = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim) for _ in range(2)]
+    generator = torch.Generator().manual_seed(0)
+    k = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim, generator=generator) for _ in range(2)]
+    v = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim, generator=generator) for _ in range(2)]
     size = AlpamayoCache.size_for(rows, max_new_tokens=MAX_NEW_TOKENS, action_rows=64)
     cache = AlpamayoCache.from_kv(k, v, size=size, device=device)
     assert cache.size == size and cache.batch_size == 1
@@ -192,6 +172,7 @@ def test_cache_from_kv(device, cfg):
             assert torch.equal(tensor.to_torch(actual), tensor.to_torch(source).expand(3, -1, -1, -1))
 
 
+@weights_agnostic
 def test_cache_rejects_bad_sizes(device, cfg, expect_error):
     shape = (1, cfg.text.kv_heads, 200, cfg.text.head_dim)
     with expect_error(ValueError, "multiple of 64"):

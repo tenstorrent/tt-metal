@@ -5,7 +5,7 @@
 """Alpamayo 2 Edge on one Blackhole P100: prepared driving inputs -> reasoning and 64 waypoints.
 
 The official package prepares the inputs (prompt, image patches, history tokens, M-RoPE positions) from camera
-frames, a navigation instruction and the ego history, in the reference environment: `validation/prepare_inputs.py`
+frames, a navigation instruction and the ego history, in the capture environment: `validation/prepare_inputs.py`
 writes the file `--inputs` takes. `--synthetic` runs the tests' input instead, the official capture's preparation of
 22 seeded uniform-noise frames, a straight 10 m/s history and "Continue straight.", as a smoke run that needs no
 images.
@@ -21,7 +21,6 @@ import statistics
 import time
 from pathlib import Path
 
-import torch
 from tokenizers import Tokenizer
 
 import ttnn
@@ -44,10 +43,10 @@ def main(argv: list[str] | None = None) -> None:
 
     cfg = load_config(resolve_model_dir())
     if args.synthetic:
-        path = cases.capture_root() / cases.INPUTS
-        if not path.is_file():
-            parser.error(f"--synthetic reads {path}; set ALPAMAYO_CAPTURE to the official capture")
-        inputs = inputs_from(torch.load(path, weights_only=True)["16x9"])
+        root = cases.capture_root()
+        if not (root / cases.INPUTS).is_file():
+            parser.error(f"--synthetic reads {root / cases.INPUTS}; set ALPAMAYO_CAPTURE to the official capture")
+        inputs = inputs_from(cases.load_pinned(root, cases.INPUTS)[cases.SAMPLE_ASPECT])
     else:
         inputs = load_inputs(args.inputs)
     print(f"{inputs.image_grid_thw.shape[0]} frames, prompt of {inputs.input_ids.shape[1]} tokens", flush=True)

@@ -17,12 +17,7 @@ import torch
 
 import ttnn
 from models.experimental.alpamayo2_edge.common.action import action_to_traj
-from models.experimental.alpamayo2_edge.common.config import (
-    Alpamayo2EdgeConfig,
-    load_config,
-    resolve_model_dir,
-    validate_supported,
-)
+from models.experimental.alpamayo2_edge.common.config import Alpamayo2EdgeConfig, load_config, resolve_model_dir
 from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.common.weights import load_weights
@@ -69,7 +64,6 @@ class Alpamayo2EdgeTT:
         action_in_proj: TtActionInProj,
         action_out_proj: TtActionOutProj,
     ) -> None:
-        validate_supported(cfg)
         self.cfg = cfg
         self.device = lm.device
         self.vision = vision
@@ -110,7 +104,7 @@ class Alpamayo2EdgeTT:
             )
         )
 
-        expert = TtExpert(cfg.expert, device=device, lm_num_layers=cfg.text.layers)
+        expert = TtExpert(cfg.expert, device=device)
         expert.load_torch_state_dict(TtExpert.convert_state(load_weights(md, "expert.expert.")))
         in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
         in_proj.load_torch_state_dict(load_weights(md, "expert.action_in_proj."))

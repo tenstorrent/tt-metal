@@ -2,15 +2,16 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The host code ported from the official package against the official model's capture: CoT sampling and the action
-decoder."""
+"""The host code ported from the official package against the official model's capture: CoT sampling, the Euler
+integrator, the expert's positions and the action decoder."""
 
+import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.common.action import action_to_traj
-from models.experimental.alpamayo2_edge.common.sampling import process_logits
+from models.experimental.alpamayo2_edge.common.action import action_to_traj, euler_sample, expert_position_ids
+from models.experimental.alpamayo2_edge.common.sampling import process_logits, sample
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tt.generate import sample
+from models.experimental.alpamayo2_edge.tt.action import action_features
 from models.experimental.alpamayo2_edge.validation import cases
 
 
@@ -24,6 +25,35 @@ def test_sampling_matches_official(cfg):
     assert torch.equal(draw, captured["draw"])
 
 
+# Not the `weights` fixture's name: overriding it would also reparametrize the fixtures that depend on it.
+@pytest.mark.parametrize("weight_set", cases.WEIGHTS)
+def test_euler_sample_matches_official(cfg, weight_set):
+    """Fed the official velocities, the integrator retraces the official flow: the same x and t at every step, in the
+    official number of steps, and the same actions."""
+    official = load(cases.FORCED, weight_set)
+    assert len(official["flow_t"]) == cfg.action.steps
+    steps = []
+
+    def official_velocity(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        step = len(steps)
+        steps.append((x, t))
+        return official["flow_v"][step]
+
+    actions = euler_sample(official_velocity, official["flow_x"][0], cfg.action.steps)
+    for step, (x, t) in enumerate(steps):
+        assert torch.equal(x, official["flow_x"][step]), step
+        assert torch.equal(t, official["flow_t"][step]), step
+    assert torch.equal(actions, official["actions"])
+
+
+def test_expert_position_ids_match_official(cfg, sample_inputs, official):
+    captured = official["expert_position_ids"]
+    batch = captured.shape[1]
+    rope_deltas = sample_inputs.rope_deltas.repeat_interleave(batch, dim=0)
+    positions = expert_position_ids(official["offsets"], rope_deltas, cfg.action.n_waypoints)
+    assert torch.equal(captured, positions.expand(3, -1, -1))
+
+
 def test_action_to_traj_matches_official(cfg, sample_inputs, official):
     """The course-heading unicycle decoder on the official actions gives the official trajectory."""
     batch = official["actions"].shape[0]
@@ -35,3 +65,11 @@ def test_action_to_traj_matches_official(cfg, sample_inputs, official):
     )
     torch.testing.assert_close(xyz, official["xyz"], rtol=0, atol=1e-5)
     torch.testing.assert_close(rot, official["rot"], rtol=0, atol=1e-6)
+
+
+def test_action_features_rejects_bad_shapes(cfg, expect_error):
+    n = cfg.action.n_waypoints
+    with expect_error(ValueError, "expected 2 action dims"):
+        action_features(torch.zeros(1, n, 3), torch.zeros(1, 1, 1), cfg.action)
+    with expect_error(ValueError, "expected flow time"):
+        action_features(torch.zeros(1, n, 2), torch.zeros(1, 1), cfg.action)

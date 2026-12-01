@@ -2,14 +2,17 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-side CoT generation loop against a scripted language model: stop logic, anchor caching, sampling."""
+"""Host-side CoT generation loop against a scripted language model: stop logic, anchor caching, sampling; and the
+cache sizing."""
 
 import pytest
 import torch
 
 import ttnn
 from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
+from models.experimental.alpamayo2_edge.tt.common import round_up
 from models.experimental.alpamayo2_edge.tt.generate import CotResult, generate_cot
+from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache
 
 PROMPT = 10
 ROPE_DELTA = -3
@@ -177,3 +180,15 @@ def test_inconsistent_rope_deltas_raise(cfg, expect_error):
     with expect_error(ValueError, "do not continue as S - 1 \\+ rope_deltas"):
         generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
     assert not lm.returned, "the check runs before the prefill"
+
+
+@pytest.mark.parametrize("prompt", [3236, 3200, 3256, 3329])
+@pytest.mark.parametrize("max_new_tokens, action_rows", [(256, 64), (1, 64), (1000, 32)])
+def test_cache_size_covers_prefill_padding(prompt, max_new_tokens, action_rows):
+    size = AlpamayoCache.size_for(prompt, max_new_tokens=max_new_tokens, action_rows=action_rows)
+    assert size % 64 == 0
+    # The prefill writes every padded row; the expert then needs its action rows after the 32-aligned prefix
+    # of up to `max_new_tokens` generated tokens.
+    assert size >= round_up(prompt, 128)
+    assert size >= round_up(prompt + max_new_tokens, 32) + action_rows
+    assert size < max(round_up(prompt, 128), round_up(prompt + max_new_tokens, 32) + action_rows) + 64

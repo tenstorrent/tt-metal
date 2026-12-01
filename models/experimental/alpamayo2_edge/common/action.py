@@ -29,7 +29,6 @@ import math
 from typing import Callable
 
 import torch
-import torch.nn as nn
 
 from models.experimental.alpamayo2_edge.common.config import ActionConfig
 
@@ -38,21 +37,14 @@ from models.experimental.alpamayo2_edge.common.config import ActionConfig
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-class FourierEncoder(nn.Module):
-    """`dim // 2` log-spaced frequencies in [1, max_freq]; scalar -> [sin | cos] * sqrt(2)."""
+def fourier_features(x: torch.Tensor, dim: int, max_freq: float) -> torch.Tensor:
+    """x [...] -> [..., dim]: [sin | cos] * sqrt(2) at `dim // 2` log-spaced frequencies in [1, max_freq].
 
-    def __init__(self, dim: int, max_freq: float):
-        super().__init__()
-        if dim % 2 != 0:
-            raise ValueError(f"dim must be even, got {dim}")
-        self.out_dim = dim
-        # The checkpoint does not store the frequencies; they are rebuilt from config.
-        freqs = torch.logspace(0, math.log10(max_freq), steps=dim // 2)
-        self.register_buffer("freqs", freqs[None, :], persistent=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        arg = x[..., None] * self.freqs * 2 * torch.pi
-        return torch.cat([torch.sin(arg), torch.cos(arg)], -1) * math.sqrt(2)
+    The checkpoint does not store the frequencies; they are rebuilt from the config.
+    """
+    freqs = torch.logspace(0, math.log10(max_freq), steps=dim // 2)
+    arg = x[..., None] * freqs * 2 * torch.pi
+    return torch.cat([torch.sin(arg), torch.cos(arg)], -1) * math.sqrt(2)
 
 
 def euler_sample(
@@ -74,9 +66,11 @@ def euler_sample(
 
 
 def expert_position_ids(offsets: torch.Tensor, rope_deltas: torch.Tensor, n: int) -> torch.Tensor:
-    """[3, B, n] M-RoPE positions of the action tokens: they continue each row's text right after its anchor."""
-    position_ids = torch.arange(n, device=offsets.device).expand(3, offsets.shape[0], n).clone()
-    return position_ids + (rope_deltas + offsets[:, None]).to(position_ids.device)
+    """[B, n] positions of the action tokens: they continue each row's text right after its anchor.
+
+    Upstream builds [3, B, n] M-RoPE positions; its three axes are equal, as for any text token.
+    """
+    return torch.arange(n, device=offsets.device) + (rope_deltas + offsets[:, None]).to(offsets.device)
 
 
 def expert_mask(offsets: torch.Tensor, prefix_mask: torch.Tensor, kv_len: int, n: int = 64) -> torch.Tensor:
@@ -163,8 +157,10 @@ def _course_offset(chord_xy: torch.Tensor, yaw: torch.Tensor, chord_dt: float) -
     return offset * fade.clamp(min=0.0, max=1.0)
 
 
-def estimate_t0_states(hist_xyz: torch.Tensor, hist_rot: torch.Tensor, acfg: ActionConfig) -> dict[str, torch.Tensor]:
-    """Speed `v` [m/s] and course `theta` [rad, relative to the t0 rig yaw] at t0 from >= 2 history poses."""
+def estimate_t0_states(
+    hist_xyz: torch.Tensor, hist_rot: torch.Tensor, acfg: ActionConfig
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Speed [m/s] and course [rad, relative to the t0 rig yaw] at t0 from >= 2 history poses."""
     if hist_xyz.shape[-2] < 2:
         raise ValueError(f"the course-heading action space needs at least 2 history poses, got {hist_xyz.shape[-2]}")
     xy = hist_xyz[..., :2]
@@ -172,7 +168,7 @@ def estimate_t0_states(hist_xyz: torch.Tensor, hist_rot: torch.Tensor, acfg: Act
     v = _history_speed(xy[..., 1:, :] - xy[..., :-1, :], theta, acfg.dt, acfg.v_lambda, acfg.v_ridge)
     last_yaw = _unwrap_angle(_so3_to_yaw(hist_rot[..., -2:, :, :]))
     course = _course_offset(xy[..., -1, :] - xy[..., -2, :], last_yaw.mean(dim=-1), acfg.dt)
-    return {"v": v[..., -1], "theta": course}
+    return v[..., -1], course
 
 
 def action_to_traj(
@@ -191,8 +187,7 @@ def action_to_traj(
     accel = actions[..., 0] * accel_std + accel_mean
     kappa = actions[..., 1] * kappa_std + kappa_mean
 
-    t0 = estimate_t0_states(hist_xyz, hist_rot, acfg)
-    v0, theta0 = t0["v"], t0["theta"]
+    v0, theta0 = estimate_t0_states(hist_xyz, hist_rot, acfg)
     dt = acfg.dt
     velocity = torch.cat([v0.unsqueeze(-1), v0.unsqueeze(-1) + torch.cumsum(accel * dt, dim=-1)], dim=-1)
     theta = torch.cat(

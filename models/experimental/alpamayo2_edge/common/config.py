@@ -6,27 +6,26 @@
 
 import json
 import os
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 
 @dataclass(frozen=True)
 class VisionConfig:
-    hidden: int = 1152
-    layers: int = 27
-    heads: int = 16
-    mlp: int = 4304
-    patch: int = 16
-    merge: int = 2
-    pos_grid: int = 16
-    eps: float = 1e-6
-    hidden_act: str = "gelu_pytorch_tanh"
+    hidden: int
+    layers: int
+    heads: int
+    mlp: int
+    patch: int
+    merge: int
+    eps: float
+    hidden_act: str
 
 
 @dataclass(frozen=True)
 class ProjectorConfig:
-    hidden: int = 11520
-    out: int = 2048
+    hidden: int
+    out: int
     # Hard-coded in the upstream patch merger rather than read from the config.
     norm_eps: float = 1e-6
 
@@ -36,13 +35,13 @@ class TextConfig:
     hidden: int
     layers: int
     mlp: int
-    heads: int = 16
-    kv_heads: int = 8
-    head_dim: int = 128
-    eps: float = 1e-5
-    vocab: int = 135168
-    rope_theta: float = 1e8
-    mrope_section: tuple = (24, 20, 20)
+    heads: int
+    kv_heads: int
+    head_dim: int
+    eps: float
+    vocab: int
+    rope_theta: float
+    mrope_section: tuple
 
 
 @dataclass(frozen=True)
@@ -82,21 +81,12 @@ class ActionConfig:
 @dataclass(frozen=True)
 class TokenIds:
     future_start: int
-    future_end: int
-    future_pad: int
     future_id0: int
-    history_start: int
-    history_end: int
-    history_pad: int
     history_id0: int
     history_vocab: int
     future_vocab: int
     image: int
-    video: int
-    vision_start: int
-    vision_end: int
     eos: int
-    pad: int
 
 
 @dataclass(frozen=True)
@@ -107,7 +97,7 @@ class Alpamayo2EdgeConfig:
     expert: TextConfig
     action: ActionConfig
     tokens: TokenIds
-    model_dir: Path = field(default=Path("."))
+    model_dir: Path
 
 
 def num_layers_override():
@@ -223,7 +213,6 @@ def load_config(model_dir: Path) -> Alpamayo2EdgeConfig:
             mlp=vis["intermediate_size"],
             patch=vis["patch_size"],
             merge=vis["spatial_merge_size"],
-            pos_grid=int(vis["num_patches"] ** 0.5),
             eps=vis["layer_norm_eps"],
             hidden_act=vis["hidden_act"],
         ),
@@ -233,21 +222,12 @@ def load_config(model_dir: Path) -> Alpamayo2EdgeConfig:
         action=_action_config(raw),
         tokens=TokenIds(
             future_start=ids["future_start"],
-            future_end=ids["future_end"],
-            future_pad=ids["future_pad"],
             future_id0=ids["future_id0"],
-            history_start=ids["history_start"],
-            history_end=ids["history_end"],
-            history_pad=ids["history_pad"],
             history_id0=ids["history_id0"],
             history_vocab=raw["history_vocab_size"],
             future_vocab=raw["future_vocab_size"],
             image=vlm["image_token_id"],
-            video=vlm["video_token_id"],
-            vision_start=vlm["vision_start_token_id"],
-            vision_end=vlm["vision_end_token_id"],
             eos=llm["eos_token_id"],
-            pad=llm["pad_token_id"],
         ),
         model_dir=model_dir,
     )
