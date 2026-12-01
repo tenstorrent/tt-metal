@@ -244,27 +244,44 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            // One block at dest index 0 is every perf_matmul point. Literal arguments keep the K loop as short as
+            // before the kernels merged; DST_INDEX and NUM_BLOCKS as runtime values cost up to 24% on WH.
+            if (DST_INDEX == 0 && NUM_BLOCKS == 1 && !MATMUL_ROW_MOP)
             {
-                for (int block = 0; block < NUM_BLOCKS; ++block)
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
                     _llk_math_wait_for_dest_available_<dest_sync>();
-                    LLK_ASSERT(
-                        (NUM_TILES_IN_BLOCK <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                        "Matmul block exceeds destination capacity");
-                    if constexpr (MATMUL_ROW_MOP)
+                    for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        // Row MOP: the block's KT_DIM K steps in one call
-                        _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
-                    }
-                    else
-                    {
-                        for (std::uint32_t j = 0; j < KT_DIM; j++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
+                        _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(0 /*dst_index*/, CT_DIM, RT_DIM);
                     }
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                }
+            }
+            else
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    for (int block = 0; block < NUM_BLOCKS; ++block)
+                    {
+                        _llk_math_wait_for_dest_available_<dest_sync>();
+                        LLK_ASSERT(
+                            (NUM_TILES_IN_BLOCK <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                            "Matmul block exceeds destination capacity");
+                        if constexpr (MATMUL_ROW_MOP)
+                        {
+                            // Row MOP: the block's KT_DIM K steps in one call
+                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
+                        }
+                        else
+                        {
+                            for (std::uint32_t j = 0; j < KT_DIM; j++)
+                            {
+                                _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
+                            }
+                        }
+                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }
@@ -349,17 +366,33 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 LLK_ASSERT(
                     is_valid_L1_address(L1_ADDRESS(buffer_Res[NUM_BLOCKS * NUM_TILES_IN_BLOCK - 1])), "pack result real-buffer top address is outside L1");
             }
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            // One block at dest index 0 on the ring is every perf_matmul point: literal tile indices, as before the merge.
+            if (perf_ring && DST_INDEX == 0 && NUM_BLOCKS == 1)
             {
-                for (int block = 0; block < NUM_BLOCKS; ++block)
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
                     _llk_packer_wait_for_math_done_();
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
-                        const std::uint32_t addr = perf_ring ? PERF_ADDRESS(PERF_OUTPUT, tile) : L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK + tile]);
-                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(DST_INDEX + tile, addr);
+                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, PERF_ADDRESS(PERF_OUTPUT, tile));
                     }
                     _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                }
+            }
+            else
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    for (int block = 0; block < NUM_BLOCKS; ++block)
+                    {
+                        _llk_packer_wait_for_math_done_();
+                        for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
+                        {
+                            const std::uint32_t addr = perf_ring ? PERF_ADDRESS(PERF_OUTPUT, tile) : L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK + tile]);
+                            _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(DST_INDEX + tile, addr);
+                        }
+                        _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }
