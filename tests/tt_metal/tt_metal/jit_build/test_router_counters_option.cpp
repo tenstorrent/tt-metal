@@ -92,6 +92,26 @@ TEST_F(RouterCountersOptionTest, WormholeIsRefusedWhenTheHalIsKnownAndBlackholeI
     EXPECT_NO_THROW(blackhole.ParseAllFeatureEnv(bh_hal));
 }
 
+TEST_F(RouterCountersOptionTest, MasksThePortsOrValuesOfTheArchitectureCannotHoldAreRefusedAtParse) {
+    const tt::tt_metal::Hal bh_hal(tt::ARCH::BLACKHOLE, false, false, 0, false);
+    const tt::tt_metal::Hal qsr_hal(tt::ARCH::QUASAR, false, false, 0, false);
+    // A port bit past the two Blackhole entries leaves no port to read.
+    RunTimeOptions beyond_table = with("0x40001");
+    EXPECT_ANY_THROW(beyond_table.ParseAllFeatureEnv(bh_hal));
+    RunTimeOptions quasar_port = with("0x40001");
+    EXPECT_NO_THROW(quasar_port.ParseAllFeatureEnv(qsr_hal));
+    // 2 NoCs x 2 ports x 16 channels apart is 64 values, the record holds 32.
+    RunTimeOptions too_many = with("0x103FFFF");
+    EXPECT_ANY_THROW(too_many.ParseAllFeatureEnv(bh_hal));
+    RunTimeOptions fits = with("0x102FFFF");
+    EXPECT_NO_THROW(fits.ParseAllFeatureEnv(bh_hal));
+    // One NoC x 8 ports x 8 channels apart is 64 values on Quasar, 4 channels are 32.
+    RunTimeOptions quasar_too_many = with("0x1FF00FF");
+    EXPECT_ANY_THROW(quasar_too_many.ParseAllFeatureEnv(qsr_hal));
+    RunTimeOptions quasar_fits = with("0x1FF000F");
+    EXPECT_NO_THROW(quasar_fits.ParseAllFeatureEnv(qsr_hal));
+}
+
 TEST_F(RouterCountersOptionTest, BlackholeBuildAcceptsTheMask) {
     const RunTimeOptions opts = with("0x30002");
     const tt::tt_metal::Hal bh_hal(tt::ARCH::BLACKHOLE, false, false, 0, false);

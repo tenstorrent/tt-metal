@@ -1447,9 +1447,10 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         }
 
         // TT_METAL_PROFILE_ROUTER_COUNTERS
-        // Per-launch NoC router counters of each Tensix tile: "on" or a mask, see
-        // tt_metal/tt-llk/docs/performance_counters/router_counters.md. Default: disabled Usage: export
-        // TT_METAL_PROFILE_ROUTER_COUNTERS=0x30002
+        // Per-launch NoC router counters of each Tensix tile: "on" or a mask.
+        // See tt_metal/tt-llk/docs/performance_counters/router_counters.md.
+        // Default: disabled
+        // Usage: export TT_METAL_PROFILE_ROUTER_COUNTERS=0x30002
         case EnvVarID::TT_METAL_PROFILE_ROUTER_COUNTERS: {
             constexpr unsigned long kVcBits = llk::perf::router::VC_MASK_ALL;
             constexpr unsigned long kBankBits = llk::perf::router::BANKS_ALL;
@@ -2545,7 +2546,28 @@ void RunTimeOptions::ParseAllFeatureEnv(const tt_metal::Hal& hal) {
             hal.get_arch() != tt::ARCH::WORMHOLE_B0,
             "TT_METAL_PROFILE_ROUTER_COUNTERS is only supported on Blackhole and Quasar: Wormhole has no router "
             "counters.");
-        if (hal.get_arch() == tt::ARCH::QUASAR) {
+        // Ports and NoCs per tile, as in the router_counters_<arch>.h tables.
+        const bool quasar = hal.get_arch() == tt::ARCH::QUASAR;
+        const uint32_t ports = quasar ? 8 : 2;
+        const uint32_t nocs = quasar ? 1 : 2;
+        const uint32_t mask = get_profiler_router_counters_mask();
+        const uint32_t selected_ports = std::popcount((mask >> llk::perf::router::BANK_SHIFT) & ((1u << ports) - 1u));
+        TT_FATAL(
+            selected_ports != 0,
+            "TT_METAL_PROFILE_ROUTER_COUNTERS={:#x} selects no port: this architecture has {} (bits 16 to {}).",
+            mask,
+            ports,
+            15 + ports);
+        const uint32_t channels = std::popcount(mask & llk::perf::router::VC_MASK_ALL);
+        const uint32_t values = nocs * selected_ports * ((mask & llk::perf::router::PER_VC) != 0 ? channels : 1u);
+        TT_FATAL(
+            values <= llk::perf::router::MAX_VALUES,
+            "TT_METAL_PROFILE_ROUTER_COUNTERS={:#x} captures {} values per launch, at most {} fit. Select fewer ports "
+            "or channels, or clear bit 24.",
+            mask,
+            values,
+            llk::perf::router::MAX_VALUES);
+        if (quasar) {
             log_warning(
                 tt::LogMetal,
                 "TT_METAL_PROFILE_ROUTER_COUNTERS: the Quasar router counters are not verified on silicon.");
