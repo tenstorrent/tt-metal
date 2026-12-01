@@ -404,6 +404,7 @@ def test_io_output_tensor(device, kind):
 
 
 # ---------------------------------------------------------------------------------------------- trace, program cache
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 8 << 20}], indirect=True)
 def test_io_trace_and_cache(device):
     """converted calls (bf8 input, batch fold, bias, bf8 output into L1 width shards) are traceable: two warm-up calls
     plan once, the trace replays bit-identically to an untraced call."""
