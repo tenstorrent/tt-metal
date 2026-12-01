@@ -24,6 +24,10 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 ROWS = [int(v) for v in os.environ.get("HY4_PF_CCL_ROWS", "128,512").split(",") if v]
 WIDTHS = [int(v) for v in os.environ.get("HY4_PF_CCL_WIDTHS", "64,512").split(",") if v]
 LINKS = int(os.environ.get("HY4_PF_CCL_LINKS", "2"))  # (ttMLA's ccl_num_links on Blackhole)
+# HY4_PF_CCL_DTYPES="bf16,bfp8": the same tensors as bfloat8_b tiles (1,088 B a tile where bf16 has 2,048): what the
+# bytes on the links are worth (goal50/pf's "bfp8 on the wire" question), and a typecast bf16 -> bfp8 beside them
+DTYPES = [v for v in os.environ.get("HY4_PF_CCL_DTYPES", "bf16").split(",") if v]
+TT_DTYPE = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b}
 REPLAYS, ROUNDS, MANY = 20, 3, 16
 SP_AXIS, TP_AXIS = 0, 1
 
@@ -65,17 +69,22 @@ def served_us(mesh, op, x, k):
 def test_ccl_served(mesh_device):
     mesh = mesh_device
     mock = os.environ.get("HY4_MOCK", "0") == "1"
-    for rows in ROWS:
-        for width in WIDTHS:
+    for rows, width, kind in [(r, w, d) for r in ROWS for w in WIDTHS for d in DTYPES]:
+        if True:
             cases = (
                 ("all-to-all over SP", a2a(SP_AXIS), [1, 2, 8 * rows, width]),
                 ("all-to-all over TP", a2a(TP_AXIS), [1, 16, rows, width]),
                 ("multiply (one element-wise program)", lambda x: ttnn.multiply(x, x, memory_config=ttnn.DRAM_MEMORY_CONFIG), [1, 16, rows, width]),
             )  # fmt: skip
+            if kind == "bf16" and "bfp8" in DTYPES:
+                cases += (
+                    ("typecast bf16 -> bfp8", lambda x: ttnn.typecast(x, ttnn.bfloat8_b, memory_config=ttnn.DRAM_MEMORY_CONFIG), [1, 16, rows, width]),
+                )  # fmt: skip
             for name, op, shape in cases:
+                name = f"{name}, {kind}"
                 x = ttnn.from_torch(
                     torch.randn(shape),
-                    dtype=ttnn.bfloat16,
+                    dtype=TT_DTYPE[kind],
                     layout=ttnn.TILE_LAYOUT,
                     device=mesh,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
