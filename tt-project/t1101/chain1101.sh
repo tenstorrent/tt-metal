@@ -108,7 +108,9 @@ for STAGE in p1 b lh l; do
       ttp progress report failure --key t1101-safety "device fault after our job $CHAIN_JOB_ID: stopped, no retry" || true
       FAIL=99; exit 0
     fi
-    marker=$(cd $O 2>/dev/null && for f in done idle stopped; do [ -e $f ] && echo "$f: $(head -1 $f | cut -c1-140)"; done | head -1)
+    # '|| true': the loop's last test fails when the folder has no 'stopped' file, and under set -e with pipefail that
+    # ended the chain right after job 928 (08:49 PST 12-01), before its note and before stage b
+    marker=$(cd $O 2>/dev/null && for f in done idle stopped; do [ ! -e $f ] || echo "$f: $(head -1 $f | cut -c1-140)"; done | head -1) || true
     if [ $new = 1 ]; then
       say "$LABEL.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc box=blx04: $(state)"
       echo "$LABEL $CHAIN_JOB_ID $CHAIN_JOB_EXIT $CHAIN_JOB_STATUS $(now)" >> $D/$N.jobs
