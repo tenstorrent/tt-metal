@@ -13,6 +13,15 @@
 
 namespace hy4moe {
 
+// q30 (moe_dm.hpp) with one fast path: sign 0 and exponent 120..127 (a sigmoid score in [2^-7, 1)) is exactly
+// q30's m << (e - 120); every other bit pattern goes through q30 itself. The same int32 for every input.
+FORCE_INLINE int32_t q30_fast(uint32_t b) {
+    if ((b - 0x3C000000u) < 0x04000000u) {
+        return static_cast<int32_t>(((b & 0x7FFFFFu) | 0x800000u) << (((b >> 23) & 0xFFu) - 120u));
+    }
+    return q30(b);
+}
+
 // value v * 2^-frac -> BF16 bits, round to nearest (hub_router.cpp to_bf16)
 inline uint16_t pick_to_bf16(uint64_t v, int32_t frac) {
     if (v == 0) {
@@ -123,9 +132,11 @@ inline void cut_rows(
         }
         for (uint32_t face = 0; face < 2; ++face) {
             const uint32_t* w = tile + (face * ROWS + r) * 16;
+            const int32_t* bf = bias + face * 16;
+            const uint32_t e0 = column * 32 + face * 16;
             for (uint32_t j = 0; j < 16; ++j) {
-                const int32_t s = q30(w[j]);
-                insert_candidate<K>(best, s + bias[face * 16 + j], s, column * 32 + face * 16 + j);
+                const int32_t s = q30_fast(w[j]);
+                insert_candidate<K>(best, s + bf[j], s, e0 + j);
             }
         }
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + ROW_LIST_BYTES)[0] = 1;  // the tag
@@ -166,9 +177,10 @@ inline bool scan_column(
     for (uint32_t face = 0; face < 2; ++face) {
         const uint32_t* w = tile + (face * ROWS + row) * 16;
         const uint32_t e0 = c * 32 + face * 16;
+        const int32_t* bf = bias + e0;
         for (uint32_t j = 0; j < 16; ++j) {
-            const int32_t sc = q30(w[j]);
-            insert_candidate<K>(best, sc + bias[e0 + j], sc, e0 + j);
+            const int32_t sc = q30_fast(w[j]);
+            insert_candidate<K>(best, sc + bf[j], sc, e0 + j);
         }
     }
     if (tag != nullptr) {
