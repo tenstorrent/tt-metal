@@ -122,11 +122,11 @@ from helpers.utils import passed_test
 #: list programmatically does not hardcode an implementation module path.
 PYTEST_PLUGIN = "tt_llk_harness.plugin"
 
-#: Version of the wheel, ``MAJOR.MINOR.PATCH``, read from the ``VERSION`` file
-#: beside this module. A change of that file on main publishes a release. It
-#: names a release and says nothing about the interface: that is
-#: ``HARNESS_API_VERSION``.
+#: Version of the wheel, ``MAJOR.MINOR.PATCH``: names a release, not the interface.
 __version__ = Path(__file__).with_name("VERSION").read_text().strip()
+
+# The copy in use, for messages: a checkout's tests/python_tests or an installed wheel's site-packages.
+_HARNESS_DIR = Path(__file__).resolve().parent
 
 #: Version of *this interface*, not of tt-llk and not of the wheel.
 #: Bumped when the contract changes: minor for additions, major for a breaking
@@ -154,8 +154,8 @@ def require_version(major: int, minor: int = 0) -> None:
     have_major, have_minor = HARNESS_API_VERSION
     if major != have_major:
         raise RuntimeError(
-            f"This suite needs tt-llk harness API {major}.x, but the harness on "
-            f"LLK_HOME provides {have_major}.{have_minor}. A different major "
+            f"This suite needs tt-llk harness API {major}.x, but the harness at "
+            f"{_HARNESS_DIR} provides {have_major}.{have_minor}. A different major "
             "version means a breaking change to the out-of-tree contract: see "
             "the migration note in docs/tests/getting_started.md §9, then move "
             "the suite to the new spelling."
@@ -163,7 +163,7 @@ def require_version(major: int, minor: int = 0) -> None:
     if minor > have_minor:
         raise RuntimeError(
             f"This suite needs tt-llk harness API {major}.{minor}, but the "
-            f"harness on LLK_HOME provides {have_major}.{have_minor}. Bump the "
+            f"harness at {_HARNESS_DIR} provides {have_major}.{have_minor}. Bump the "
             "tt-llk submodule or the installed wheel, or stop using whatever was added in "
             f"{major}.{minor}."
         )
