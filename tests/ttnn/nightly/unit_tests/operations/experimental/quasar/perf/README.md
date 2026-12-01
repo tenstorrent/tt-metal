@@ -24,7 +24,12 @@ those two ops return wrong data for uint8 with or without the changes measured h
 that included them could never pass.
 
 TSV columns: `span_cycles` is the program span from the first kernel start to the last kernel end anywhere on the
-grid, in simulator cycles; `cyc_per_tile_per_cluster` is span times active clusters over output tiles;
+grid, in simulator cycles; `busiest_cluster_span_cycles` is the longest span of a single cluster, first kernel
+start to last kernel end on that cluster, and `start_spread_cycles` is the time between the first and the last
+cluster's start. The host starts the clusters one by one under slow dispatch, so when the spread is large
+`span_cycles` mostly measures the launch; compare ops by `busiest_cluster_span_cycles`, and read it knowing that
+clusters which started late shared the memory links with fewer neighbours.
+`cyc_per_tile_per_cluster` is span times active clusters over output tiles;
 `lifetime_by_risc` is each RISC's kernel lifetime as a fraction of the span, waits included, which says which
 harts finished early and nothing about how busy one was; `exact` is the bit-exact check. Run 0 carries cold
 caches and compiles; report run 1. `zones_report.py` prints per-zone statistics from a profiler CSV.
