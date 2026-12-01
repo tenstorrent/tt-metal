@@ -1,0 +1,194 @@
+Task 1092: does the whole-frame fine flicker come with the 10Eros-Max Turbo file or with the low forward count?
+TABLE. Written 05:04 PST 2026-12-01. The rule (RULE.txt) was written at 03:10 PST and committed (e66377b85852, 03:11 PST)
+before any of the six new clips was rendered; the stop check (STOP-CHECK.txt) came before the rule. These are diagnostic
+rows: nothing here is proposed for serving.
+
+THE WORD, BY THE RULE: THE FILE (base-8 has no reading)
+ turbo-49  stays high   tex_ratio 0.369 / 0.442 (HIGH is 0.33 or more). Both clips count: tex_fine 9.35 / 8.97,
+                        coarse change 1.90 / 2.53.
+ base-24   stays low    tex_ratio 0.144 / 0.097 (LOW is 0.22 or less). Both clips count: tex_fine 9.51 / 9.96,
+                        coarse change 1.45 / 1.22.
+ base-8    no reading   tex_ratio 0.113 / 0.137 would be LOW, but neither clip counts: its coarse change, 0.58 / 0.89,
+                        is under guard (b)'s 1.0 (at 8 forwards base H3's picture barely moves). tex_fine 7.34 / 8.30
+                        passes guard (a).
+ In one sentence: the whole-frame fine flicker comes with the 10Eros-Max Turbo file, not with the low forward count:
+ 49 forwards do not take it from Turbo (0.369 / 0.442, against 0.372 to 0.425 at 8 to 24 forwards) and base H3 keeps
+ its low level at 24 forwards (0.144 / 0.097, against 0.074 / 0.173 at 49).
+ 'The file' means the weights or our way of loading and running that file (the comfy_pruned layout, the Turbo
+ policy): these rows cannot tell those apart.
+ The word is about one measure. The fur window, the measure nearest to what the user named, does not follow it
+ cleanly (below), and a high whole-frame tex_ratio alone is not what he sees (below).
+
+THE ROWS
+export: x264 veryfast crf 17 yuv420p, no sharpen, no grain, from the raw frames; 1344x768, 243 frames, 24 fps. One export for every row.
+attention: dense on every forward in every row (the column names it); exact math; Euler; video shift 12, audio shift 3;
+hedgehog slow-camera prompt (case 4). Tree ad0eadcc6592 for the six new rows.
+counts = the clip passes the rule's guards (tex_fine 6.0 or more, coarse change 1.0 to 3.2, the control's start noise).
+shim_p90 = shimmer's worst tenth. cam_px, static, swim, ratio_own = background measure against the control of the seed.
+row                      file  fwd seed attention tex_sigma tex_fine tex_ratio flat_sigma   shim shim_p90 coarse cam_px static   swim ratio_own  counts
+base-49f-s42             base   49   42 dense          0.76    10.58     0.074       0.77  0.008    0.011   1.73   1.06   0.44  0.125      0.54  yes
+base-49f-s43             base   49   43 dense          1.33    10.05     0.173       0.64  0.004    0.007   1.59   0.56   0.75  0.248      0.99  yes
+turbo-8f-ctl-s42         turbo   8   42 dense          3.38     8.44     0.402       0.35  0.007    0.016   1.70   0.36   0.71  0.231 (control)  yes
+turbo-8f-ctl-s43         turbo   8   43 dense          3.36     8.74     0.395       0.39  0.007    0.016   1.95   0.36   0.69  0.250 (control)  yes
+base-24f-s42             base   24   42 dense          1.59     9.51     0.144       0.50  0.009    0.012   1.45   0.49   0.74  0.244      1.06  yes
+base-24f-s43             base   24   43 dense          0.81     9.96     0.097       0.44  0.004    0.006   1.22   0.33   0.77  0.154      0.61  yes
+base-8f-s42              base    8   42 dense          0.99     7.34     0.113       0.21  0.003    0.005   0.58   0.11   0.80  0.065      0.28  no: coarse outside 1.0-3.2
+base-8f-s43              base    8   43 dense          1.09     8.30     0.137       0.35  0.003    0.006   0.89   0.14   0.76  0.095      0.38  no: coarse outside 1.0-3.2
+turbo-12f-r4-s42         turbo  12   42 dense          3.46     8.77     0.385       0.37  0.006    0.012   1.68   0.35   0.78  0.163      0.71  yes
+turbo-12f-r4-s43         turbo  12   43 dense          3.54     9.21     0.400       0.41  0.009    0.016   1.97   0.34   0.68  0.241      0.96  yes
+turbo-16f-r4-s42         turbo  16   42 dense          3.49     9.21     0.372       0.37  0.007    0.014   1.77   0.33   0.71  0.219      0.95  yes
+turbo-16f-r4-s43         turbo  16   43 dense          3.73     8.91     0.425       0.44  0.009    0.016   2.05   0.33   0.66  0.272      1.09  yes
+turbo-24f-r4-s42         turbo  24   42 dense          3.68     9.38     0.392       0.38  0.007    0.014   1.86   0.34   0.69  0.239      1.04  yes
+turbo-24f-r4-s43         turbo  24   43 dense          3.74     9.24     0.419       0.39  0.009    0.016   1.90   0.24   0.61  0.275      1.10  yes
+turbo-49f-s42            turbo  49   42 dense          3.56     9.35     0.369       0.35  0.007    0.012   1.90   0.36   0.70  0.242      1.05  yes
+turbo-49f-s43            turbo  49   43 dense          3.76     8.97     0.442       0.54  0.011    0.019   2.53   0.45   0.40  0.129      0.52  yes
+turbo-8f-nzaudio1st-s42  turbo   8   42 dense          2.99     8.72     0.332       0.38  0.008    0.015   1.80   0.30   0.70  0.218      0.94  no: other start noise
+turbo-8f-nzaudio1st-s43  turbo   8   43 dense          3.28     7.87     0.396       0.43  0.009    0.017   1.74   0.40   0.69  0.265      1.06  no: other start noise
+turbo-8f-nzphilox-s42    turbo   8   42 dense          3.09     8.31     0.370       0.51  0.011    0.019   2.11   0.42   0.48  0.233      1.01  no: other start noise
+turbo-8f-nzphilox-s43    turbo   8   43 dense          2.73     8.84     0.297       0.44  0.009    0.016   1.68   0.36   0.73  0.247      0.99  no: other start noise
+turbo-8f-r4-s42          turbo   8   42 dense          3.38     8.44     0.402       0.35  0.007    0.016   1.70   0.36   0.71  0.231      1.00  yes
+turbo-8f-r4-s43          turbo   8   43 dense          3.36     8.75     0.396       0.39  0.007    0.016   1.95   0.36   0.70  0.252      1.01  yes
+
+FUR WINDOW, PSNR, AdaLN PATH, START NOISE, TIME ON THE BOX, CLIP (the same export; a lossless qp 0 copy of each new clip
+is beside it as <name>.lossless.mp4)
+F / A = bandnoise flicker / amount of the finest band (1-3 px), gray levels; F:A = flicker per unit of fine detail.
+fur window = one 128x128 window a clip, placed by an AI look on a still (frame 100), written to windows.json before the
+measure ran, never moved. AdaLN: tables = read from the resident tables, device = computed on the device (the tree's own
+choice by forward count, for both files alike). noise control = the control's start noise, checked by its hash.
+box s = render time of the clip on blx04. Job 876 took 492 s, job 884 429 s: 2 jobs of 2, 15.4 box-minutes of 20.
+row                fur window x,y    fur F / A   F:A  whole F / A  PSNR dB AdaLN    noise     box s job, ended       clip
+base-49f-s42              330,440  2.40 / 7.11  0.34  1.78 / 5.58    13.89 device   control       - task 1079        /home/smarton/fasth3/private/fine-noise/render-sweep/clips/base-exact-49f-1344x768-dense-base-c4-s42.mp4
+base-49f-s43              296,440  2.60 / 7.00  0.37  1.78 / 5.74    13.15 device   control       - task 1079        /home/smarton/fasth3/private/fine-noise/render-sweep/clips/base-exact-49f-1344x768-dense-base-c4-s43.mp4
+turbo-8f-ctl-s42          330,510  3.09 / 5.32  0.58  1.92 / 3.76  control tables   control       - task 1079        /home/smarton/fasth3/private/fine-noise/render-sweep/clips/turbo-exact-8f-1344x768-dense-ctl-c4-s42.mp4
+turbo-8f-ctl-s43          300,492  2.77 / 4.69  0.59  1.94 / 3.92  control tables   control       - task 1079        /home/smarton/fasth3/private/fine-noise/render-sweep/clips/turbo-exact-8f-1344x768-dense-ctl-c4-s43.mp4
+base-24f-s42              320,455  1.72 / 4.98  0.35  1.50 / 4.78    14.25 device   control    85.7 884, 04:44 PST   /home/smarton/fasth3/private/fine-noise/file-or-forwards/clips/base-exact-24f-1344x768-dense-c4-s42.mp4
+base-24f-s43              285,458  2.86 / 7.60  0.38  1.64 / 5.99    13.74 device   control    87.0 884, 04:44 PST   /home/smarton/fasth3/private/fine-noise/file-or-forwards/clips/base-exact-24f-1344x768-dense-c4-s43.mp4
+base-8f-s42               306,452  1.68 / 4.22  0.40  1.13 / 3.72    14.79 tables   control    31.1 884, 04:44 PST   /home/smarton/fasth3/private/fine-noise/file-or-forwards/clips/base-exact-8f-1344x768-dense-c4-s42.mp4
+base-8f-s43               290,462  1.79 / 4.52  0.40  1.57 / 4.83    14.61 tables   control    30.3 884, 04:44 PST   /home/smarton/fasth3/private/fine-noise/file-or-forwards/clips/base-exact-8f-1344x768-dense-c4-s43.mp4
+turbo-49f-s42             312,492  3.25 / 5.36  0.61  1.93 / 4.06    16.22 device   control   172.4 876, 03:59 PST   /home/smarton/fasth3/private/fine-noise/file-or-forwards/clips/turbo-exact-49f-1344x768-dense-c4-s42.mp4
+turbo-49f-s43             306,502  2.97 / 5.53  0.54  2.12 / 4.11    15.03 device   control   173.2 876, 03:59 PST   /home/smarton/fasth3/private/fine-noise/file-or-forwards/clips/turbo-exact-49f-1344x768-dense-c4-s43.mp4
+On record at this export (task 1048, its windows): Turbo at 8 to 24 forwards, fur flicker 2.77 to 3.45, amount 4.69 to 5.66.
+Chili's own files (another export, Chili's): fur 2.13 / 3.27 and 2.00 / 3.03 (F:A 0.65 / 0.66); whole-frame tex_ratio 0.447 / 0.433.
+
+READ BESIDE THE WORD (never deciding it)
+ tex_sigma    Moves with the word. Turbo 49 forwards 3.56 / 3.76; base 24 forwards 1.59 / 0.81; base 8 forwards
+              0.99 / 1.09. Records: Turbo 2.73 to 3.74, base 49 forwards 0.76 / 1.33.
+ fur window   Does NOT move cleanly with the word. By the rule's side line ('lower than Turbo's' = both seeds under 2.45):
+                turbo-49   3.25 / 2.97   as Turbo's
+                base-49    2.40 / 2.60   as Turbo's (one seed under the line, one over)
+                base-24    1.72 / 2.86   as Turbo's (the seeds disagree)
+                base-8     1.68 / 1.79   lower than Turbo's, on a near-still, softer picture (amount 4.22 / 4.52); the
+                                         row has no whole-frame reading
+              At 24 and 49 forwards base H3's fur holds as much fine detail or more (amount 4.98 to 7.60 against Turbo's
+              4.69 to 5.53) and flickers less per unit of detail (F:A 0.34 to 0.38 against Turbo's 0.54 to 0.61), but
+              its fur flicker in gray levels is not reliably under Turbo's.
+ shimmer_p90  Does not separate the files. Turbo 49 forwards 0.012 / 0.019; base 24 forwards 0.012 / 0.006; base 8
+              forwards 0.005 / 0.006. Records: Turbo 0.012 to 0.019, base 49 forwards 0.011 / 0.007.
+ flat_sigma   Flat areas: base H3 is not quieter. Turbo 49 forwards 0.35 / 0.54; base 24 forwards 0.50 / 0.44; base 49
+              forwards 0.77 / 0.64; base 8 forwards 0.21 / 0.35.
+ background   No verdict by the measure's own rule: the control's camera moves 0.36 px a frame, under its 0.5. As read
+              in the table: base 24 forwards swims as the control on seed 42 (ratio 1.06) and less on seed 43 (0.61);
+              Turbo 49 forwards as the control on seed 42 (1.05), seed 43 with a smaller static share (0.40).
+ PSNR         For the record only: every row is another picture than the control of its seed (13.1 to 16.2 dB).
+ looks        AI looks on stills (frame 100 and fur crops, stills/look-<row>.png), not playback. Turbo at 49 forwards
+              draws the control's scene with similar light, thin-strand fur. Base H3 at 24 forwards draws a darker
+              hedgehog in another layout, with fine darker strands. Base H3 at 8 forwards is softer in fur and
+              background. A look never changes the word.
+
+IS WHOLE-FRAME tex_ratio WHAT THE USER SEES? Not by itself.
+ - Chili's own files read 0.447 and 0.433 (Chili's export; a camera about twice as fast, coarse change 3.97 / 3.09):
+   as high as Turbo here, and the user sees no noise there.
+ - On record (task 1048, LOWRES.txt, crf 17): the whole-frame measures do not see the difference between our clip and
+   Chili's; the fur window does (ours 3.06 / 5.11 against Chili's 2.06 / 3.15).
+ - Here the whole-frame ratio splits the two files widely (0.37 to 0.44 against 0.07 to 0.17) while the fur window's
+   flicker does not (above).
+ So this task says where a measured whole-frame difference comes from (the file). It does not show that this difference
+ is the noise the user named. The pairs below are for his own look.
+
+OTHER FEW-STEP FILES OF THIS FAMILY WE CAN LOAD (rule reads 'the file'; from the official cards and repositories, read
+12-01; rows on record from 11-30 and 12-01; no new render). Vendor claims are quoted, not measured by us.
+On record = hedgehog case 4, seeds 42 / 43, 1344x768, dense on every forward, x264 veryfast crf 17 no sharpen (this
+task's export) unless said; tex_ratio seed 42 / seed 43; fur F / A in each task's own window.
+ 1. HyperFlow 8-step v1.0 (https://huggingface.co/VideoRebirthAI/hyperflow)
+    Card: 'This repository holds the LoRA only' (rank 256, on base MiniMax-H3); 8 forwards on the sigma list stored in the
+    file; 'video shift 12, audio shift 3'. Claims against the 49-forward base: 'Better consistency', 'Better materials
+    and detail'. Nothing on noise or flicker. No paper linked for it.
+    On disk: /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
+    On record (task 1059, tree 8f79ff9811f4, exact math, 8 forwards): tex_ratio 0.254 / 0.063; fur 2.75 / 5.49
+    and 2.70 / 5.66. (Lossless: 0.267 / 0.104.)
+ 2. LightX2V fl2v 4-step LoRAs (https://huggingface.co/lightx2v/Minimax-h3-Turbo, https://github.com/ModelTC/Minimax-H3-Turbo)
+    Card: LoRAs on base MiniMax-H3. README for the 4-step v1.0 768p: trained at 1344x768, shifts 6 / 3, 4 forwards,
+    Euler, strength 1.0; 'Do not change an Euler-trained adapter to LCM arbitrarily.' The 4-step v1.2 and v1.3 are not
+    described. Nothing on noise or flicker. The card also lists 8-step fl2v LoRAs (v1.0 to v1.2): not on disk.
+    On disk: /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.0, v1.2, v1.3 (768p, bf16), and the
+    ref2v 4-step and 8-step LoRAs.
+    On record (task 1059, v1.3, tree 8f79ff9811f4, exact math, 4 forwards, shift 6 / 3): tex_ratio 0.221 / 0.163;
+    fur 2.48 / 5.08 and 2.59 / 5.26. (Lossless: 0.235 / 0.174.)
+ 3. Mystic 0.25 on the Turbo file (/home/sulphur/models/v1/v1tm025.safetensors, the file serving uses)
+    Not another distillation: the 10Eros-Max Turbo file with a rank-16 LoRA fused in at 0.25 (task 1049 rebuilt the file
+    byte for byte). The 10Eros-Max card names no Mystic; no official card for it was read.
+    On record (task 1048, served math, 8 forwards): tex_ratio 0.433 / 0.441; fur 3.17 / 5.25 and 2.87 / 4.52. High, as
+    Turbo. (The chat agent's clips mystic8e and mysticw are Sol clips, not dense: not used.)
+ 4. On disk with no fine-noise row on record: /home/sulphur/models/v1/v1n (10Eros-Max v1.0 non-Turbo; its card: for use
+    'with pika or other turbos'), v1nm and v1nm025 (Mystic on the non-Turbo file), v1tm (Mystic 0.75 on Turbo, no longer
+    serving), LightX2V 4-step v1.0 and v1.2, the ref2v LoRAs, and the older
+    /home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors.
+ What the rows on record add: the two few-step files built on base H3 weights read under Turbo on both seeds at 4 and at
+ 8 forwards (0.063 to 0.254 against Turbo's 0.369 to 0.442 at this export), and the fuse on the Turbo file reads as
+ Turbo. That agrees with the word. It is an indication beside the rule, not a rule line: another tree, their own fur
+ windows, and their start noise was not checked against this task's control. Their fur flicker (2.48 to 2.75) sits at
+ Turbo's low edge, not clearly under it.
+ What the 10Eros-Max card itself says of the Turbo line (https://huggingface.co/TenStrip/10Eros-Max; vendor's words):
+   beta_7: the 8-step turbo is 'devoid of most turbo quality reductions aside from some more jagged noise', and 'it is
+   prone to "flickering" in the background and on the latent in workflows with single pass and without refined sampling
+   setups like 2-pass sampling.' 'The 3D spatial upscale pass smooths the latent and removes it.'
+   beta_7 fix: 'the flickering issue is fixed so large MP generations can be done without the degradation and flickering'.
+   v1.0: 'Using an upscale pass like in the workflows is still optimal but single pass is better than the beta7 version.'
+ So the vendor names flicker in a single pass as a trait of this Turbo line. We did not measure that claim here.
+
+MODEL CARDS (recommended settings beside what these rows run; each difference is an arm or has a reason)
+ 10Eros-Max v1.0 Turbo (https://huggingface.co/TenStrip/10Eros-Max)
+   Card: 8 to 12 steps; 'LCM/simple' for v1.0 ('8 step Euler/Simple or Er/SGM to start with' in its general notes);
+   '12/3 shift'; sparse attention on ('10% VSA sparsity or 13% SLA sparsity on all blocks with start at 0.2'); 'First
+   pass MP resolution around 0.4-0.6' with an upscale pass. CFG, grain and CRF are not on the card (its workflow, as
+   task 1062 audited it: first pass at 0.3 MP, a learned latent upscale, a 3-forward second pass, grain 0.005, CRF 18).
+   Ours: 8 forwards (the control), Euler, shift 12 / 3, one pass at 1344x768 (1.03 MP), dense attention, crf 17, no grain.
+   Differences:
+    - Euler, not LCM: no arm; measured before (chat message 1953): LCM does not lower the fur flicker.
+    - One pass at 1.03 MP, not a 0.4-0.6 MP first pass with an upscale pass: no arm here, by order (the card's two-pass
+      recipe is another task's work, by the coordinator's update of 03:19 PST). On record: task 1048 (smaller
+      renders), task 1037 (the card's two-pass).
+    - Dense, not sparse attention: this task's fixed diagnostic setting.
+    - 49 forwards: this task's arm, far over the card's 8 to 12.
+ Base MiniMax-H3 (/home/smarton/models/minimax-h3/README.md)
+   Card: CFG-distilled weights, scheduler shift 12, 24 fps, shorter side 768. It gives no step count: 49 is our
+   pipeline's default (LightX2V's card compares against 'MiniMax-H3 (29 steps)', HyperFlow's against the 49-forward base).
+   Ours: Euler, shift 12 / 3, one forward a step, 1344x768. 24 and 8 forwards are this task's arms, under that default.
+sources: the cards and READMEs named above (fetched 12-01) and the base card on disk. No paper is linked for 10Eros-Max,
+the LightX2V H3 LoRAs or HyperFlow. Vendor claims are quoted as claims.
+
+LIMITS
+ - Two seeds, one prompt, one size, one tree; dense attention and exact math, which is not how serving runs.
+ - 'The file' is the weights or our loading and running of them; not split here.
+ - Base H3 at 8 forwards has no reading. Its low ratio comes with a near-still, softer picture.
+ - Base H3 draws another picture than Turbo (a darker hedgehog, another layout), so the textured blocks and the fur
+   windows are not the same things.
+ - The fur windows are an AI's placing on stills, and the placing moves the figure: base 49 forwards seed 42 reads
+   2.40 / 7.11 in this task's window and 3.12 / 5.91 in task 1079's. Some windows take in a hand or an arm on some
+   frames (turbo-49f-s42: the left arm at frame 0, about 20 px past the outline at frame 242; the control's seed-42
+   window, task 1048's, is half off the animal at frame 242). None was moved.
+ - Nobody watched these clips play. The looks are on stills.
+
+PAIRS (the Turbo control at 8 forwards left, the row right; same seed; the same export)
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-turbo-49f-s42.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-turbo-49f-s43.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-base-24f-s42.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-base-24f-s43.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-base-8f-s42.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-base-8f-s43.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-base-49f-s42.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-base-49f-s43.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-turbo-24f-r4-s42.mp4
+ /home/smarton/fasth3/private/fine-noise/file-or-forwards/pairs/ctl8-vs-turbo-24f-r4-s43.mp4
+Numbers: measures.jsonl, bg.jsonl, fur.jsonl, psnr.jsonl and windows.json beside this file; stills in stills/, mask and swim pictures in bg-viz/.
+Device records: /home/smarton/fasth3/data/t1092/out/ad0eadcc6592-turbo-49/results.jsonl and .../ad0eadcc6592-base-lo/results.jsonl.

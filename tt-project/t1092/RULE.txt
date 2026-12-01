@@ -76,3 +76,19 @@ LIMITS KNOWN NOW
  shown to be a row he would call noisy: the word is about the measure; the fur window and the pairs carry the rest.
 
 ----- dated notes (additions only) -----
+05:08 PST 2026-12-01. The six clips are rendered and read (TABLE.txt beside this file). Nothing above this line was changed.
+ THE WORD: THE FILE. base-8 has no reading, said beside the word.
+  turbo-49  stays high   0.369 / 0.442. Both clips count (tex_fine 9.35 / 8.97, coarse change 1.90 / 2.53).
+  base-24   stays low    0.144 / 0.097. Both clips count (tex_fine 9.51 / 9.96, coarse change 1.45 / 1.22).
+  base-8    no reading   0.113 / 0.137 would be LOW, but neither clip counts: coarse change 0.58 / 0.89 is under guard
+                         (b)'s 1.0. Guard (a) passes (tex_fine 7.34 / 8.30).
+ All six clips are 243 frames at 1344x768 with the control's start noise (hash). blx04 job 876 (turbo-49) ended
+ 03:59 PST, job 884 (base-24, base-8) 04:44 PST: 2 jobs, 15.4 box-minutes.
+ Fur window, by the side line: turbo-49 3.25 / 2.97 'as Turbo's'; base-24 1.72 / 2.86 'as Turbo's' (the seeds
+ disagree); base-8 1.68 / 1.79 'lower than Turbo's'; base H3 at 49 forwards, in windows placed in this task, 2.40 / 2.60
+ 'as Turbo's'. So the fur window does not follow the whole-frame word cleanly; TABLE.txt says so beside the word.
+ Two remarks on the records lines above:
+  - 'base 49 forwards seed 42: 3.12 / 5.91 (task 1079's window)' stands as that task read it; this task's own window on
+    the same clip reads 2.40 / 7.11. The placing of the window moves the figure.
+  - windows.json: the six new windows were placed at 04:52 PST, after the clips were exported and before bandnoise ran
+    on them. Their label first carried a mistyped time (05:05 PST) and was corrected; no coordinate was changed.

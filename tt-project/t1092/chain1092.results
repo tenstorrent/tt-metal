@@ -1,0 +1,6 @@
+turbo-49 job=876 status=completed exit=0 rc=0 clips=2 of 2 box=blx04 03:59 PST
+turbo-49 ended fail=0 jobs_ran=1 clips=2 of 2 03:59 PST
+base-lo job=884 status=completed exit=0 rc=0 clips=4 of 4 box=blx04 04:44 PST
+base-lo ended fail=0 jobs_ran=1 clips=4 of 4 04:45 PST
+measures of the new rows done 04:50 PST
+chain done fail=0 jobs_ran=2 ids= 876 884 clips turbo-49=2 base-lo=4 04:50 PST

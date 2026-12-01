@@ -1,0 +1,12 @@
+{
+ "turbo-8f-ctl-s42": {"fur": [330, 510], "from": "task 1048 row 4 (row4-forwards/windows.json): the same frames, the same window"},
+ "turbo-8f-ctl-s43": {"fur": [300, 492], "from": "task 1048 row 4 (row4-forwards/windows.json): the same frames, the same window"},
+ "base-49f-s42": {"fur": [330, 440], "from": "task 1092, AI look at frame 100 (03:18 PST 12-01): the hedgehog's belly"},
+ "base-49f-s43": {"fur": [296, 440], "from": "task 1092, AI look at frame 100 (03:18 PST 12-01): the hedgehog's belly"},
+ "turbo-49f-s42": {"fur": [312, 492], "from": "task 1092, AI look at frame 100 (04:52 PST 12-01): the hedgehog's belly"},
+ "turbo-49f-s43": {"fur": [306, 502], "from": "task 1092, AI look at frame 100 (04:52 PST 12-01): the hedgehog's belly"},
+ "base-24f-s42": {"fur": [320, 455], "from": "task 1092, AI look at frame 100 (04:52 PST 12-01): the hedgehog's belly"},
+ "base-24f-s43": {"fur": [285, 458], "from": "task 1092, AI look at frame 100 (04:52 PST 12-01): the hedgehog's belly"},
+ "base-8f-s42": {"fur": [306, 452], "from": "task 1092, AI look at frame 100 (04:52 PST 12-01): the hedgehog's belly"},
+ "base-8f-s43": {"fur": [290, 462], "from": "task 1092, AI look at frame 100 (04:52 PST 12-01): the hedgehog's belly"}
+}
