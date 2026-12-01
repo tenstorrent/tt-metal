@@ -767,3 +767,40 @@
       attn_residual (5.25 -> 6.57 / 5.91), a section this change does not touch. It ranges 5.4-6.3 ms over the
       P1.1-P1.4 rungs, and P1.3's 5.12 / 5.25 at 786k / 1M were its low samples.
 - Quick A/B (orchestrator measure --task P1.4, ab_mode none): skip_positions, packed_walls and no_rebuild all rc 0.
+
+## P1.5a (perf.1): re-sync ttnn.bringup.update_padded_kv_cache to main d8954a394ca (#64703, one program per mesh)
+- Expected saving a chunk (written before measuring): host -4 to -10 ms (DS41-171: ~168 calls a chunk at ~114 us host
+  each, built per chip; DS41-147 measured per-chip -> one program 101 -> 52 us on RoPE, so ~50-60 us x 168 a call);
+  device ~0 (same kernels, same work split; the chip's position now comes from a compile-time chip table indexed by
+  the fabric chip id instead of a common runtime arg). Values: bit-identical expected (same index math).
+- Check before any full load: needs the full model only for the gate (cross-branch record, ladder); the op itself is
+  checked at op level on the held mesh (the fork's model cases at this model's 8x4 shapes) first.
+- Plan's 'main since' re-checked on the rebased tree: the source moved by 4 commits since the 107f838f379 sync, not 1:
+  #64703 (one program per mesh), #63855 (mesh_buffer()), #63526 (Program bound to its MeshDevice), #67012 (header
+  moves, already in the fork by hand since af502ce8db0). All taken (full sync).
+- Method (rebase-bringup skill section 3): base = source @ 107f838f379 (CHANGELOG's last sync, no skipped commits),
+  upstream = source @ d8954a394ca; both copies made with fork_op.py's own rewrite() + isolate_namespaces() run on a
+  `git archive` of each SHA under /tmp with ROOT patched (no worktree; fork_op.py's main() refuses an existing fork and
+  edits the live tree). git merge-file per file: clean on all 5 changed files. By hand: chip_lookup_table /
+  chip_mapping_hash qualified (DS41-419). Grep: no new prim::bringup:: / bringup::bringup.
+- Kept: row-granular stripes (DS41-116), window + tp_axis (DS41-387), and max_grid. The plan said "drop max_grid";
+  kept because the model still passes it inside gather-hide regions (tt/cores.dm_grid, the snapshot's ring grid;
+  DS41-382: a whole-grid program on the 11 x 10 compute sub-device fails). Outside regions the model passes None.
+- No switch: ab_mode none and the task names none; the old per-chip programs are not selectable (an upstream sync).
+- Op check (held mesh, 0 model loads): tests/test_upkv_resync.py (new, BATCH_SHARED; runs the fork's model-case body on
+  8x4 cases at chunk 8192 / 5120: window KV TP-dedup scalar incl. an in-stripe start, index keys r1, ratio-2 compressed
+  KV metadata path incl. the 80-row stripe, a (slot, layer) slab, max_grid 11 x 10): 10 cases exact vs the fork's torch
+  reference on every chip, 5 repeats + other input bit-identical. Host 20.6 us a cached call (DS41-171: ~114 us per
+  chip programs). tests/test_cwrite_window_ops.py (window + tp_axis vs slice): 9/9 equal.
+- Gate P1.5a --check: PASS (determinism 0; cross_branch_compared_8192 91; 0 builds after warm-up; no_rebuild 1).
+  Layer records bt_p15a_8192 vs bt_p14_8192: 0 of 91 entries differ (bit-identical, as expected).
+- Ladder vs P1.4 (8192; phase1_compare): most rungs within +-0.6. Flagged in the gate run: single 786k +1.3 / 1M +0.7,
+  4x2k 262k +1.1, 4x1792s 131k +1.6 / 524k +0.5 / 1M +2.7, and 4x2k 1M -2.8. Re-measured once (same env, one process,
+  results in /tmp): single 786k -0.8, 4x1792s 131k +0.4, 262k -1.3, 1M +1.2, 4x2k 131k +1.4 (was +0.4), 262k +1.0. The
+  flags move between runs and what remains is history_gather (0.15-0.23 -> 1.7-2.2 ms, an exposed gather the change
+  does not touch); the op's device work is unchanged. Read as noise.
+- Per-chunk values touched: none new. slot / kv_actual_global / valid stay runtime args (scalar path) or device data
+  (metadata path); the chip table is per mesh (compile-time, hashed via chip_mapping_hash), not per chunk.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.5a --spec $BRINGUP_SPEC --check`; op check:
+  `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_upkv_resync.py"`.

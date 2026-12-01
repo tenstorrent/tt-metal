@@ -1,0 +1,73 @@
+{
+ "used": [
+  {
+   "id": "DS41-116",
+   "how": "kept the fork's ROW_MAJOR row-granular stripe validation through the merge and tested the 80-row ratio-2 stripe at chunk 5120 on 8x4 (tests/test_upkv_resync.py)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-387",
+   "how": "kept the input row window with tp_axis through the merge; re-ran tests/test_cwrite_window_ops.py (window vs slice) after the sync",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-382",
+   "how": "kept the fork's max_grid option (plan said drop it): the model still passes it inside gather-hide regions, where a whole-grid program fails",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-147",
+   "how": "expected-saving estimate: per-chip programs -> one program per mesh, host per call roughly halves or better",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-171",
+   "how": "host baseline for the estimate: update_padded_kv_cache ~168 calls a chunk at ~114 us host",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "fork_op.py cannot produce a mechanical copy of a source at another SHA without a worktree (it rev-parses and writes into the live tree); P1.5a drove its rewrite()/isolate_namespaces() on a git-archive copy under /tmp with ROOT patched",
+  "a synced fork that calls upstream helpers unqualified from the source namespace (chip_position's chip_lookup_table / chip_mapping_hash) needs them qualified after fork_op.py moves the namespace to ttnn::operations::bringup"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: an upstream sync of a data-movement op; shapes and work split unchanged"
+  }
+ ],
+ "cited_only": [
+  "DS41-419"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.5a",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T04:13:03",
+  "head": "ae73459b7a8",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.5a.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.5a.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_upkv_resync.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/update_padded_kv_cache/CHANGELOG.md",
+   "ttnn/ttnn/bringup/update_padded_kv_cache/README.md",
+   "ttnn/ttnn/bringup/update_padded_kv_cache/device/kernels/dataflow/cache_dataflow_helpers.hpp",
+   "ttnn/ttnn/bringup/update_padded_kv_cache/device/kernels/dataflow/reader_update_padded_kv_cache.cpp",
+   "ttnn/ttnn/bringup/update_padded_kv_cache/device/kernels/dataflow/writer_update_padded_kv_cache.cpp",
+   "ttnn/ttnn/bringup/update_padded_kv_cache/device/update_padded_kv_cache_device_operation.cpp"
+  ]
+ }
+}

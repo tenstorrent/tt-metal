@@ -4,7 +4,8 @@
 Fork of `ttnn.experimental.deepseek_prefill.update_padded_kv_cache`. Adds one thing: on the ROW_MAJOR copy path (no
 RoPE / scales inputs) a chip's written stripe (input_seq / tp) and the cache depth need only be whole rows, not whole
 32-row tiles, so a TP-deduped ROW_MAJOR cache can take stripes such as 80 rows (a ratio-2 compressed cache, 640 tokens
-a mesh row over 4 columns). Everything else is the stock op.
+a mesh row over 4 columns). Everything else is the stock op (synced to main d8954a394ca: one program for the whole
+mesh, #64703).
 
 ## Consider it instead of
 `ttnn.experimental.deepseek_prefill.update_padded_kv_cache`, when a TP-deduped ROW_MAJOR cache's per-chip stripe or
@@ -17,7 +18,8 @@ None (the relaxed check applies to ROW_MAJOR copy calls only; calls the stock op
   plain page copy only, as upstream's): window vs slice bit-identical on the 8x4 (CHANGELOG PB.GAP).
 
 ## Measured
-not measured (validation-only change; kernels unchanged). tests/unit/test_row_stripes.py: 8x4 exact vs torch.
+Validation-only changes; kernels as upstream. tests/unit/test_row_stripes.py: 8x4 exact vs torch. After the d8954a394ca
+sync (P1.5a): 8x4 host 20.6 us a cached call (one program for the mesh); deepseek_v41_flash_d_p tests/test_upkv_resync.py.
 
 ## Limits
 - The input seq stays a multiple of 32; the valid_global clamp still rounds to 32 page-rows (as the stock op).

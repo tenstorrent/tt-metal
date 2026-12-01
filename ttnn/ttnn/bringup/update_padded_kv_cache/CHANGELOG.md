@@ -84,3 +84,34 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
   segments each: 9 of 9 equal). Fork suite not run (its cases are 2x2 meshes; PACKED_RULES: no fork suites on the 8x4).
 - Needed by: deepseek_v41_flash_d_p PB.GAP
 - Files: device/update_padded_kv_cache_device_operation.cpp
+
+### Upstream sync to source @ `d8954a394ca` (2026-12-01, deepseek_v41_flash_d_p P1.5a): full sync, one program per mesh
+- What: a 3-way merge per file (base = fork_op.py's mechanical copy of the source @ `107f838f379`, the last sync, no
+  skipped commits; upstream = the same copy @ `d8954a394ca` (the rebased main); ours = this fork). Taken (4 commits on
+  the source since the base): `9e451790929` #64703 (one program for the whole mesh: the chip's linearized sp*tp
+  position comes from a compile-time table indexed by the fabric chip id, deepseek_prefill/chip_position, instead of
+  common runtime arg 0; one program per coordinate range, per-chip programs only without fabric routing tables or across
+  fabric meshes; the chip mapping is hashed), `d2ec50872cf` #63855 (`buffer()` -> `mesh_buffer()`), `a06f7c42416`
+  #63526 (programs bound to their MeshDevice: `Program{mesh_device, desc}`), `eaaac823501` #67012 (header moves; the
+  fork had taken these by hand in af502ce8db0, merged clean).
+- Conflicts: none (git merge-file clean on all 5 changed files). By hand: `chip_lookup_table` / `chip_mapping_hash`
+  qualified as `::ttnn::operations::experimental::deepseek_prefill::` (upstream's code called them unqualified from
+  the source namespace; the fork's namespace is `ttnn::operations::bringup`). The kernel include of
+  `chip_position/kernels/chip_position.hpp` stays a path into the source tree (a shared sibling, like the packed fp8
+  layout). Re-introduced spellings: none (`prim::bringup::` is the fork's own isolated prim namespace, as before; no
+  `bringup::bringup`).
+- Kept: the ROW_MAJOR row-granular stripes / cache depth (page_row_unit), the input row window with tp_axis (PB.GAP),
+  max_grid (still passed by deepseek_v41_flash_d_p inside gather-hide regions, tt/cores.dm_grid and the window
+  snapshot's ring grid: a whole-grid program on the 11 x 10 compute sub-device fails, DS41-382; outside regions the
+  model passes None since P1.4). max_grid only narrows the work split's grid; the whole-mesh program is built with it.
+- Behaviour: values unchanged (the same index math; the position is only read from another place). Host: one program
+  for the 32 chips instead of 32 (8x4), so a cached call updates one program's runtime args.
+- Measured (8x4, deepseek_v41_flash_d_p tests/test_upkv_resync.py, held mesh): 10 cases at the model's chunk 8192 /
+  5120 shapes (window KV TP-dedup scalar incl. an in-stripe start, index keys r1 no dedup, ratio-2 compressed KV
+  metadata path incl. the 80-row stripe, a (slot, layer) slab, max_grid 11 x 10) exact vs tests/reference.py on every
+  chip and deterministic; host 20.6 us a cached call (DS41-171 had 114 us a call, per chip programs, in the model).
+  tests/test_cwrite_window_ops.py (window + tp_axis vs slice): pass. Fork regression suite and source-test baselines
+  not re-run (Phase 1 rule: no fork suites on the 8x4; the 2x2 / 2x4 cases need their own meshes); tests/source.yaml
+  keeps its recorded upstream_sha until the baselines are re-recorded on a 2x2 / 2x4 box.
+- Files: device/update_padded_kv_cache_device_operation.cpp (the .hpp merged to no change), device/kernels/dataflow/{cache_dataflow_helpers.hpp,
+  reader_update_padded_kv_cache.cpp, writer_update_padded_kv_cache.cpp}

@@ -1622,15 +1622,76 @@
   }
  },
  "P1.5a": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "1546f20c993e097b7986d9cc9cba108bce4c5fa0",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "32fb52ec-e103-4faf-bffb-3dd6d28b9e89"
+  },
+  "attempt": 1,
   "attempts": 0,
+  "duration_s": 3.4,
   "history": [
    {
     "status": "RESET",
     "t": "2026-12-01T01:41:11"
+   },
+   {
+    "reused": [
+     "P1.5a#test_determinism",
+     "P1.5a#test_cross_branch",
+     "P1.5a#test_skip_positions",
+     "P1.5a#test_packed_walls",
+     "P1.5a#test_no_rebuild"
+    ],
+    "s": 3.4,
+    "status": "PASS",
+    "t": "2026-12-01T04:14:00"
    }
   ],
-  "started": "2026-12-01T01:38:23",
-  "status": "TODO"
+  "last_run": "2026-12-01T04:13:57",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.5a.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "P1.5a#test_determinism",
+    "P1.5a#test_cross_branch",
+    "P1.5a#test_skip_positions",
+    "P1.5a#test_packed_walls",
+    "P1.5a#test_no_rebuild"
+   ],
+   "units": {
+    "P1.5a#test_cross_branch": "05308c5a040cf98d",
+    "P1.5a#test_determinism": "e7167a50795f2195",
+    "P1.5a#test_no_rebuild": "a3d9487a6ab04d2b",
+    "P1.5a#test_packed_walls": "19b40a58e51fbdfa",
+    "P1.5a#test_skip_positions": "b05f658fdb232909"
+   }
+  },
+  "started": "2026-12-01T04:13:53",
+  "status": "PASS",
+  "units": {
+   "P1.5a#test_cross_branch": "PASS",
+   "P1.5a#test_determinism": "PASS",
+   "P1.5a#test_no_rebuild": "PASS",
+   "P1.5a#test_packed_walls": "PASS",
+   "P1.5a#test_skip_positions": "PASS"
+  },
+  "waiting": null
  },
  "P1.5b": {
   "attempts": 0,
