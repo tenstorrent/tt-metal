@@ -1210,7 +1210,9 @@ class AdaptiveSpec:
             if kv:
                 k, v = kv.split(":")
                 self.times[int(k)] = float(v)
-        self.log(f"spec adapt: round-time table (ms) {dict(sorted(self.times.items()))}")
+        self.log(
+            f"spec adapt: round-time table (ms) {dict(sorted(self.times.items(), key=lambda kv: str(kv[0])))}"
+        )  # (keys: k ints + "probe" once a run has probed: a re-seed after a run sorted int vs str -> TypeError)
         return X0, base
 
     # ---- scheduler ----------------------------------------------------------------------------------------------------------------------
