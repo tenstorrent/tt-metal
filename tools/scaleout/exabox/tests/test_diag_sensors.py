@@ -248,7 +248,8 @@ class TestLostTrayCause(SensorCase):
         i = next(i for i, ln in enumerate(lines) if "pcie_enum_count" in ln)
         self.assertIn("FAIL F04 bad bus bar: pcie_enum_count: UBB2 12 V", lines[i])
         self.assertEqual(lines[i + 1], "  Cause: POWER")
-        self.assertTrue(lines[i + 2].startswith("  Repair: replace UBB2's bus bar set"))
+        repair = next(ln for ln in lines[i:] if ln.startswith("  Repair"))
+        self.assertTrue(repair.startswith("  Repair: replace UBB2's bus bar set"), repair)
 
     def test_lost_tray_with_no_power_reading_stays_unattributed(self):
         report = {"phases": {"snapshot": asdict(self.snapshot("24/32", ["0000:46:00.0 (UBB2/U6)"]))}}

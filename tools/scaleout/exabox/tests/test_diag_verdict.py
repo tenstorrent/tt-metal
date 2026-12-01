@@ -81,6 +81,16 @@ CASES = {
     "F12": (check("busbar_link_fault"), "check the in-box Ethernet links"),
     "F13": (check("eth_status_links_down", details=f"{CHIP} ch4, TRACE port 2 down"), "a trace port stays"),
     "F14": (check("eth_status_links_down", details=f"{CHIP} ch8, QSFP-DD port 5 down"), "QSFP-DD cable on those"),
+    "F15": (
+        Check(
+            name="end_fabric",
+            status=FAIL,
+            details="exit 1: MESH 4x8 open_mesh_device 4x8: RuntimeError: ethernet core timeout",
+            data={"core_open_timeout": True},
+            ip="eth",
+        ),
+        "QSFP-DD cable of the peer",
+    ),
     "F16": (check("end_fabric", details="fabric open hung: no exit in 370 s, killed"), "end_fabric.log"),
     "F18": (check("busbar_numeric", data={"vdd_min_mv": {CHIP: 760}}, parts=[CHIP]), "board"),
     "F19": (check("didt_matmul_galaxy_after_reset", parts=[CHIP]), "vdd_min to 760 mV"),

@@ -227,6 +227,14 @@ ROWS: dict[str, Row] = {
         "reseat, then replace, the QSFP-DD cable on those ports",
         _says("QSFP-DD"),
     ),
+    "F15": Row(
+        "Ethernet core open timeout with the QSFP peer down",
+        (END_FABRIC,),
+        "PCIE/LINK",
+        "check the QSFP-DD cable of the peer the open timed out on, then the two end ports",
+        lambda c: c["status"] == FAIL and c.get("data", {}).get("core_open_timeout"),
+        "the fabric open timed out on an eth core whose QSFP peer link never came up",
+    ),
     "F16": Row(
         "fabric set-up hang or whole-box stall",
         (END_FABRIC,),
@@ -325,6 +333,7 @@ _ROW_WHY = {
     "F12": "an Ethernet link stalled under the load: the link or one of its two end chips",
     "F13": "an on-board trace port is down: inside the tray, no cable to swap",
     "F14": "a faceplate QSFP-DD link is down or corrupt: cable first, then the two end ports",
+    "F15": "the fabric open timed out on an eth core whose QSFP peer link never came up",
     "F16": "the fabric would not open after the reset: one chip or link blocking the whole mesh",
     "F18": "numeric errors at a vdd_min already raised: margin no longer explains it",
     "F19": "the chip computed wrong at stock voltage: its margin, not its neighbour's",
@@ -345,7 +354,6 @@ _ROW_WHY = {
 ROWS = {k: row._replace(why=_ROW_WHY.get(k, "")) for k, row in ROWS.items()}
 
 NOT_DETECTED = {
-    "F15": "Ethernet core open timeout while the QSFP peer is down: not detected yet",
     "F17": "numeric errors at a marginal Vmin: graded as F19",
     "F23": "GDDR address alias: graded as F21",
 }
