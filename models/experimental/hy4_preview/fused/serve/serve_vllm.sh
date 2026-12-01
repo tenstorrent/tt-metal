@@ -45,7 +45,8 @@
 #   MAX_LEN (65536), SEQS (8), BLOCK (8192: a pool frame), MNBT (4096: one pass of the prefill stack a step),
 #   TT_EXTRA            JSON merged into --additional-config's "tt" (decode_interleave_*, sample_on_device_mode, ...)
 #   TRACE_REGION        bytes (default 268435456), GEN_CONFIG (--override-generation-config JSON), REASONING (1)
-#   HY4_LOCK_WAIT=0     do not wait for the lock; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD
+#   HY4_LOCK_PRIO       the lock's tier (tools/galaxy_lock.sh; default 3: a server is a long job)
+#   HY4_LOCK_WAIT=0     do not wait for the lock; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD, HY4_GALAXY_LOCK_SH
 set -u
 [ $# -ge 1 ] || { sed -n '5,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 name=$1; PORT=${2:-18770}
@@ -132,11 +133,20 @@ if [ "$MOCK" = 1 ]; then
 else
     unset TT_METAL_MOCK_CLUSTER_DESC_PATH
     exec 9>"$LOCK"
-    if ! flock -n 9; then
-        if [ "${HY4_LOCK_WAIT:-1}" = 0 ]; then
+    # The lock by PRIORITY (tools/galaxy_lock.sh, the lead, 2026-12-01: the kernel agent first, short jobs, then long
+    # ones): a server is a long job, tier 3 (HY4_LOCK_PRIO: another tier): it takes the lock only after it has seen it
+    # free for that tier's grace time, so it does not jump the queue as a blocked `flock 9` does. Plain flock where
+    # the helper is not readable.
+    GALAXY_LOCK_SH=${HY4_GALAXY_LOCK_SH:-/mnt/data/zni/hy4/tools/galaxy_lock.sh}
+    if [ "${HY4_LOCK_WAIT:-1}" = 0 ]; then
+        if ! flock -n 9; then
             echo "[vllm] another Hy4 device job holds the Galaxy; not waiting (HY4_LOCK_WAIT=0)"
             exit 75
         fi
+    elif [ -r "$GALAXY_LOCK_SH" ]; then
+        source "$GALAXY_LOCK_SH"
+        galaxy_lock_take 9 "$LOCK" "${HY4_LOCK_PRIO:-3}"
+    elif ! flock -n 9; then
         echo "[vllm] another Hy4 device job holds the Galaxy; waiting for the lock"
         flock 9
     fi

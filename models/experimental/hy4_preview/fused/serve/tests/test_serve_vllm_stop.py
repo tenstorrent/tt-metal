@@ -60,12 +60,13 @@ def launch(tmp_path):
         port = s.getsockname()[1]
     started = []
 
-    def start(build_s: float):
+    def start(build_s: float, **more):
         env = dict(
             os.environ, HY4_KBUILD=str(build), HY4_LOGS=str(tmp_path), HY4_VLLM_MOCK="1", HY4_VLLM_CLASS="sched",
             FAKE_LOG=str(tmp_path / "fake.log"), FAKE_BUILD_S=str(build_s), HY4_HF_MODEL=str(tmp_path),
         )  # fmt: skip
         env.pop("HY4_PLUGIN", None)
+        env.update(more)
         proc = subprocess.Popen(
             ["bash", str(SCRIPT), "stoptest", str(port)], env=env, stdout=subprocess.PIPE, text=True
         )
@@ -125,3 +126,37 @@ def test_a_second_sigterm_changes_nothing(launch):
     assert proc.wait(timeout=30) == 0
     assert lines(fake) == ["ready", "TERM when ready: stopping", "exit"]
     assert log.read_text().count("the held SIGTERM goes to the front process") == 1
+
+
+LOCK_HELPER = Path("/mnt/data/zni/hy4/tools/galaxy_lock.sh")
+
+
+@pytest.mark.skipif(not LOCK_HELPER.is_file(), reason="the host's lock helper (tools/galaxy_lock.sh) is not here")
+def test_the_board_path_takes_the_lock_by_priority(launch, tmp_path):
+    """Off the mock the wrapper takes the Galaxy lock through tools/galaxy_lock.sh as a long job (tier 3): only after
+    it has SEEN the lock free for the tier's grace time, never as a blocked flock that jumps the queue. A lock file
+    of the test's own, a quiet check that says yes, the stand-in for vllm: no device."""
+    lock = tmp_path / "test.lock"
+    holder = subprocess.Popen(["flock", str(lock), "sleep", "3"])
+    time.sleep(0.5)
+    t0 = time.time()
+    proc, fake, log = launch(
+        build_s=0.3,
+        HY4_VLLM_MOCK="0",
+        HY4_LOCK=str(lock),
+        HY4_QUIET_CMD="true",
+        HY4_LOCK_GRACE3="2",
+        HY4_LOCK_GRACE2="1",
+    )
+    assert wait_for(lambda: lines(fake) == ["ready"], 30), (
+        proc.stdout.read() if proc.poll() is not None else lines(fake)
+    )
+    waited = time.time() - t0
+    holder.wait()
+    assert (
+        waited >= 2.5 + 2.0 - 0.6
+    ), f"started {waited:.1f} s after the launch: the holder's 3 s and the grace of 2 s first"
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=30) == 0
+    out = proc.stdout.read()
+    assert "the Galaxy is held; waiting (tier 3" in out and "the Galaxy is ours after" in out
