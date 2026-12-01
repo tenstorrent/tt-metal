@@ -92,7 +92,7 @@ clips/, pairs/, stills/, windows.json, measures.jsonl, bg.jsonl, fur.jsonl, psnr
   15.4 box-minutes of 20. No further device job. All six clips: 243 frames at 1344x768, the control's start noise.
 - Fur windows of the six new clips placed at 04:52 PST (AI look on stills) and written to windows.json before
   bandnoise ran on them. Their label first carried a mistyped time (05:05 PST); corrected, no coordinate changed.
-- reading (05:12 PST): THE FILE, base-8 without a reading. turbo-49 0.369 / 0.442 stays high; base-24 0.144 / 0.097
+- reading (05:08 PST): THE FILE, base-8 without a reading. turbo-49 0.369 / 0.442 stays high; base-24 0.144 / 0.097
   stays low; base-8 0.113 / 0.137 does not count (coarse change 0.58 / 0.89, under the rule's 1.0).
   'The file' = the weights or our loading and running of them. Dated note added below RULE.txt's last line.
 - The fur window does not follow the whole-frame word cleanly: turbo-49 3.25 / 2.97, base-49 2.40 / 2.60,
