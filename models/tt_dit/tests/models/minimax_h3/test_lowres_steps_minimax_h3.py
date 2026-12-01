@@ -513,6 +513,16 @@ def test_an_upscale_the_stage_has_no_form_for_is_refused_before_any_device_work(
         pipeline("a prompt")
 
 
+def test_a_learned_upscale_the_mesh_cannot_split_is_refused_before_any_forward(monkeypatch, expect_error):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
+    monkeypatch.setenv(LOWRES_UPSCALE_ENV, "learned")
+    pipeline = _stage_pipeline(calls := [])
+    pipeline.mesh_device = SimpleNamespace(shape=(4, 8))
+    with expect_error(ValueError, "3 frames and the target's 8 rows do not split over a 4x8 mesh"):
+        _run_lowres(pipeline, _scheduler(12.0), _scheduler(3.0))
+    assert not calls
+
+
 @pytest.mark.parametrize("anchors", [(), ("first",)])
 def test_the_refine_pass_renoises_the_target_rows_and_leaves_the_sound_alone(monkeypatch, anchors):
     monkeypatch.setenv(REFINE_STEPS_ENV, "3")

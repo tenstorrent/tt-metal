@@ -98,7 +98,7 @@ from ...models.transformers.minimax_h3.agmm_config import AgmmMode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
-from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler
+from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler, chip_shapes
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
 from ...parallel.manager import CCLManager
@@ -702,7 +702,8 @@ LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
 LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
 #: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
-#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights.
+#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights, for a
+#: latent whose frames split over the mesh's columns and whose full-size rows split over its rows.
 LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
 LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
@@ -4072,6 +4073,8 @@ class MiniMaxH3Pipeline:
         if layout.num_condition_audio_rows or (num_cond and lowres_condition_rows is None):
             self._log(f"{steps} low-res first steps do not apply to this request: all at full resolution")
             return video_rows, audio_rows, scheduler, audio_scheduler
+        if os.environ.get(LOWRES_UPSCALE_ENV) == "learned":  # refused here, not after the low-res forwards
+            chip_shapes(num_latent_frames, *lowres_size, (latent_height, latent_width), tuple(self.mesh_device.shape))
         patch_size = self.patch_size
         self._log(f"low-res first stage: {steps} of {total} forwards at latent {lowres_size[0]}x{lowres_size[1]}")
         video_shape = (
