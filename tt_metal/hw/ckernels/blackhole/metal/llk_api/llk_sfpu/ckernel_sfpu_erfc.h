@@ -39,17 +39,38 @@ namespace ckernel::sfpu {
 // Since c is a multiple of 2^-9, t - c is exact in fp32 for t in [0.25, 1).
 // c = 323/512 was picked so that rounding c0 and c1 to fp32 costs at most 0.007 and 0.11 ULP.
 //
-// This code also uses u = 1/(2 + a) = t/2, which saves the multiply by 1/2. Since 2u = t exactly:
+// This code also uses u = 1/(2 + a) = t/2, which saves the multiply by 1/2.
+//   denom   = 2 + a = d_hi + d_lo           d_hi = float(a + 2);  d_lo = a + (2 - d_hi) is the exact rounding error
+//   u0      = 1/d_hi (to ~14 bits)          hardware estimate (~7 bits) plus one Newton step  u <- u * (2 - d_hi * u)
+//   eps     = u0 * d_hi - 1 + u0 * d_lo     = u0 * denom - 1, the true residual (each multiply-add rounds once)
+//   u       = u0 - u0 * eps                 = u0 * (1 - eps)
+// Since 1/denom = u0/(1 + eps) = u0 * (1 - eps + eps^2 - ...), the remaining error is eps^2 ~ 2^-28, below fp32
+// rounding. This residual step replaces the second Newton iteration.
+// d_hi is in [2, 7], finite and non-zero, so the reciprocal needs no NaN/exceptional guard (the [1, 2) in
+// sfpu_reciprocal_iter's doc is stricter than this path needs).
+//
+// Since 2u = t exactly:
 //     R = t * Q(t - c) = u * Q2(2u - c),     where Q2 = 2*Q (ERFC_Q_COEFFS are the coefficients of Q2)
 //
 // STEPS PER LANE:
 //   1. a = min(|x|, 5)
-//   2. u = 1/(2 + a) using an exact split of the denominator and a residual correction (erfc_recip_two_plus_a)
-//   3. split a^2 = hi + lo for error reduction (hi is exactly representable in FP32 and lo retains the residual),
-//      then compute exp(-(hi+lo)) = 2^j * exp(f) by Cody-Waite range reduction:
-//        j = the integer nearest to -hi * log2(e)   (rounded, not floored), computed from hi alone.
-//        f = -hi - j*ln2 - lo                       (a remainder in natural-log units, |f| <~ ln2/2 + |lo|),
-//                                                   lo is folded into f afterwards (see erfc_exp_neg_a2).
+//   2. u = 1/(2 + a) using an exact split of the denominator and a residual correction
+//   3. split a^2 = hi + lo
+//        a_hi = a with the low 12 mantissa bits cleared -> 12 significant bits (1 implicit + 11 stored)
+//        hi   = a_hi * a_hi -> a 12-bit by 12-bit product needs 24 bits, exact in fp32
+//        lo   = (a - a_hi) * (a + a_hi) ~= a^2 - a_hi^2     (a - a_hi is exact; |lo| < 0.02 for a <= 5)
+//        arg = -(hi+lo) is in [-25, 0] (smallest result exp(-25) = 1.4e-11)
+//      then exp(arg) by Cody-Waite range reduction:
+//        We want arg = j*ln2 + f so that exp(x) = 2^j * exp(f) with integer j and |f| <~ ln2/2 (+ |lo|).
+//        Rearranging,
+//        j ~ round(-hi * log2(e))              integer in [-36, 0]
+//        f ~ -hi - j*ln2_hi - j*ln2_lo - lo,   ln2 = ln2_hi + ln2_lo is closely representable in FP32.
+//        Taylor expand exp(f) and keep the 1 + f term outside so that only a small part is rounded:
+//            exp(f) = 1 + f + f^2 * rho(f)
+//        where rho(f) = (e^f - 1 - f)/f^2 = 1/2 + f/6 + f^2/24 + ... varies slowly, so it is fitted by a polynomial in
+//        f (Horner coefficients P0, P1, C2, C3, C4). Multiplying by 2^j in fp representation is just 1.m * 2^(E + j -
+//        127) which is equivalent to adding j. So  2^j * exp(f) is equivalent to adding j to the biased exponent of
+//        exp(f).
 //   4. Q2 by Horner's rule in s = 2u - c, degree 9
 //   5. r = (e * u) * Q2 = erfc(a)
 //   6. erfc(x) = sg * r + (1 - sg),  sg = copysign(1, x):  r for x >= 0, 2 - r for x < 0
@@ -68,30 +89,10 @@ constexpr std::array<float, 10> ERFC_Q_COEFFS = {
     -1.016845703e-01f,
     6.689453124e-02f};
 
-// Q2 by Horner's rule: c[0] + s*(c[1] + s*(c[2] + ... + s*c[9]))
-sfpi_inline sfpi::vFloat erfc_q2_poly(sfpi::vFloat s) {
-    sfpi::vFloat q = ERFC_Q_COEFFS[ERFC_Q_COEFFS.size() - 1];
-#pragma GCC unroll 16
-    for (int i = static_cast<int>(ERFC_Q_COEFFS.size()) - 2; i >= 2; i--) {
-        q = q * s + ERFC_Q_COEFFS[i];
-    }
-    q = q * s + sfpi::vConstFloatPrgm1;  // c1
-    q = q * s + sfpi::vConstFloatPrgm2;  // c0
-    return q;
-}
-
+// Mask to clear low 12 mantissa bits
 constexpr std::uint32_t ERFC_A_HI_MASK = 0xFFFFF000U;
+// Inputs with |x| >= 5 are clamped to 5 (the tail is tracked in #51137).
 constexpr float ERFC_CLAMP = 5.0f;
-
-// Split a^2 = hi + lo:
-//   a_hi = a with the low 12 mantissa bits cleared -> 12 significant bits (1 implicit + 11 stored)
-//   hi   = a_hi * a_hi -> a 12-bit by 12-bit product needs 24 bits, exact in fp32
-//   lo   = (a - a_hi) * (a + a_hi) ~= a^2 - a_hi^2     (a - a_hi is exact; |lo| < 0.02 for a <= 5)
-sfpi_inline void erfc_square_split(sfpi::vFloat a, sfpi::vFloat& hi, sfpi::vFloat& lo) {
-    sfpi::vFloat ah = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(a) & ERFC_A_HI_MASK);
-    hi = ah * ah;
-    lo = (a - ah) * (a + ah);
-}
 
 // Constants of exp(f), |f| <~ 0.37.  They are the fp16-friendly refit of _sfpu_exp_fp32_accurate_ coefficients.
 constexpr float ERFC_EXP_LOG2E = 1.442382812e+00f;
@@ -103,64 +104,15 @@ constexpr float ERFC_EXP_C2 = 4.166688485e-02f;
 constexpr float ERFC_EXP_C3 = 1.666643702e-01f;
 constexpr float ERFC_EXP_C4 = 0.5f;
 
-// exp(-(hi + lo)):
-// x = -(hi+lo) is in [-25, 0] (smallest result exp(-25) = 1.4e-11)
-// 1. Cody-Waite range reduction to compute the exp of a smaller value:
-//    We want to represent x = j*ln2 + f so that exp(x) = 2^j * exp(f) with integer j and |f| <~ ln2/2 (+ |lo|).
-//    We can rearrange this to get
-//        j ~ round(-hi * log2(e))              integer in [-36, 0]
-//        f ~ -hi - j*ln2_hi - j*ln2_lo - lo,   ln2 = ln2_hi + ln2_lo is closely representable in FP32.
-// 2. Taylor expand exp(f) and keep the 1 + f term outside so that only a small part is rounded:
-//        exp(f) = 1 + f + f^2 * rho(f)
-//    where rho(f) = (e^f - 1 - f)/f^2 = 1/2 + f/6 + f^2/24 + ... varies slowly, so it is fitted by a polynomial in f
-//    (Horner coefficients P0, P1, C2, C3, C4).
-// 3. Multiplying by 2^j in fp representation is just 1.m * 2^(E + j - 127) which is equivalent to adding j.
-//    So  2^j * exp(f) is equivalent to adding j to the biased exponent of exp(f).
-sfpi_inline sfpi::vFloat erfc_exp_neg_a2(sfpi::vFloat hi, sfpi::vFloat lo) {
-    sfpi::vFloat arg = -hi;
-    // Rounding j to nearest integer
-    constexpr float MAGIC = 12582912.0f;  // 1.5 * 2^23
-    sfpi::vFloat tmp = arg * ERFC_EXP_LOG2E + MAGIC;
-    sfpi::vFloat j = tmp - MAGIC;
-    // f = -hi - j*ln2 - lo
-    sfpi::vFloat f = j * ERFC_EXP_NEG_LN2_HI + arg;
-    f = j * ERFC_EXP_NEG_LN2_LO + f;
-    f = f - lo;
-    // rho(f) by Horner
-    sfpi::vFloat r = ERFC_EXP_P0;
-    r = r * f + ERFC_EXP_P1;
-    r = r * f + ERFC_EXP_C2;
-    r = r * f + ERFC_EXP_C3;
-    r = r * f + ERFC_EXP_C4;
-    sfpi::vFloat y = r * f + 1.0f;
-    r = y * f + 1.0f;
-    return sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(r) + (sfpi::as<sfpi::vInt>(tmp) << 23));
-}
-
-// u = t/2 = 1/(2 + a) where t = 1/(1 + a/2):
-//   denom   = 2 + a = d_hi + d_lo           d_hi = float(a + 2);  d_lo = a + (2 - d_hi) is the exact rounding error
-//   u0      = 1/d_hi (to ~14 bits)          hardware estimate (~7 bits) plus one Newton step  u <- u * (2 - d_hi * u)
-//   eps     = u0 * d_hi - 1 + u0 * d_lo     = u0 * denom - 1, the true residual (each multiply-add rounds once)
-//   u       = u0 - u0 * eps                 = u0 * (1 - eps)
-// Since 1/denom = u0/(1 + eps) = u0 * (1 - eps + eps^2 - ...), the remaining error is eps^2 ~ 2^-28, below fp32
-// rounding. This residual step replaces the second Newton iteration.
-sfpi_inline sfpi::vFloat erfc_recip_two_plus_a(sfpi::vFloat a) {
-    sfpi::vFloat d_hi = a + sfpi::vConstFloatPrgm0;
-    sfpi::vFloat d_lo = a + (sfpi::vConstFloatPrgm0 - d_hi);
-    // // d_hi in [2, 7] is finite and non-zero. The [1, 2) in sfpu_reciprocal_iter's doc is stricter than this path
-    // needs.
-    sfpi::vFloat u0 = sfpu_reciprocal_iter</*max_iter=*/1, /*normalized=*/true>(d_hi);
-    sfpi::vFloat res = u0 * d_hi - 1.0f;
-    res = u0 * d_lo + res;
-    return u0 - u0 * res;
-}
-
 inline bool bf16_dest_erfc();
 template <int ITERATIONS>
 inline void calculate_erfc_bf16();
 // Whether BF16 DEST runs the generated erfc kernel as one call over the whole tile.
 inline constexpr bool erfc_bf16_whole_tile = true;
 
+// The ORDER below is deliberate. BH waits in hardware when an instruction needs the result of the one before it.
+// This kernel has long chains of dependent multiply-adds, so independent chains are interleaved to fill those waits.
+// Regrouping the statements keeps the instruction count and the results but adds stall cycles.
 template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_erfc() {
     if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
@@ -171,22 +123,76 @@ inline void calculate_erfc() {
     }
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x0 = sfpi::dst_reg[0];
-        // Clamp x >= 5 returns erfc(5) and x <= -5 returns 2 - erfc(5) = 2
+
+        // Clamp x >= 5 returns erfc(5) and x <= -5 returns 2 - erfc(5) ~= 2
         sfpi::vFloat a = sfpi::min(sfpi::abs(x0), ERFC_CLAMP);
-        // u = 1/(2 + a)
-        sfpi::vFloat u = erfc_recip_two_plus_a(a);
-        sfpi::vFloat hi, lo;
-        // a^2 = hi + lo
-        erfc_square_split(a, hi, lo);
-        // e = exp(-(hi + lo))
-        sfpi::vFloat e = erfc_exp_neg_a2(hi, lo);
-        // s = 2u - c = t - c
-        sfpi::vFloat q = erfc_q2_poly(u * sfpi::vConstFloatPrgm0 - ERFC_Q_CENTER);
-        sfpi::vFloat r = (e * u) * q;
-        // r for x >= 0, 2 - r for x < 0
+
+        // d_hi = fl(2 + a)
+        sfpi::vFloat d_hi = a + sfpi::vConstFloatPrgm0;
+        // a_hi = a with the low 12 mantissa bits cleared
+        sfpi::vFloat a_hi = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(a) & ERFC_A_HI_MASK);
+        sfpi::vFloat hi = a_hi * a_hi;
+        sfpi::vFloat y = sfpi::approx_recip(d_hi);
+        // t = d_hi * y - 2
+        sfpi::vFloat t = d_hi * y - sfpi::vConstFloatPrgm0;
+        // d_lo = a + (2 - d_hi)
+        sfpi::vFloat d_lo = a + (sfpi::vConstFloatPrgm0 - d_hi);
+        sfpi::vFloat u0 = y * -t - 0.0f;
+        // lo = a^2 - a_hi^2
+        sfpi::vFloat lo = (a - a_hi) * (a + a_hi);
+
+        // exp(arg) = 2^j * exp(f)
+        sfpi::vFloat arg = -hi;
+        sfpi::vFloat res = u0 * d_hi - 1.0f;
+        res = u0 * d_lo + res;
+        // Adding 1.5*2^23 rounds arg*log2(e) to an integer; j is that integer and its low bits stay in tmp
+        sfpi::vFloat tmp = arg * ERFC_EXP_LOG2E + 12582912.0f;
+        // u = 1/(2 + a) = t/2
+        sfpi::vFloat u = u0 - u0 * res;
+        sfpi::vFloat j = tmp - 12582912.0f;
+        // f = -hi - j*ln2
+        sfpi::vFloat f = j * ERFC_EXP_NEG_LN2_HI + arg;
+        f = j * ERFC_EXP_NEG_LN2_LO + f;
+
+        sfpi::vFloat c9 = ERFC_Q_COEFFS[9];
+        // rho(f) = (e^f - 1 - f)/f^2 by Horner's rule in f
+        sfpi::vFloat rho = ERFC_EXP_P0;
+        // fold the rest of a^2 (lo) into f
+        f = f - lo;
+        rho = rho * f + ERFC_EXP_P1;
+        rho = rho * f + ERFC_EXP_C2;
+        rho = rho * f + ERFC_EXP_C3;
+        rho = rho * f + ERFC_EXP_C4;
+        // Horner chain for Q2(s), s = 2u - c. Its steps sit between the exp steps on purpose (see ORDER above).
+        sfpi::vFloat s = u * sfpi::vConstFloatPrgm0 - ERFC_Q_CENTER;
+        sfpi::vFloat q = c9 * s + ERFC_Q_COEFFS[8];
+        sfpi::vFloat cc7 = ERFC_Q_COEFFS[7];
+        q = q * s + cc7;
+        // exp(f) = (rho * f + 1) * f + 1
+        sfpi::vFloat h = rho * f + 1.0f;
+        sfpi::vFloat cc6 = ERFC_Q_COEFFS[6];
+        q = q * s + cc6;
+        sfpi::vFloat cc5 = ERFC_Q_COEFFS[5];
+        q = q * s + cc5;
+        sfpi::vFloat cc4 = ERFC_Q_COEFFS[4];
+        sfpi::vFloat ef = h * f + 1.0f;
+        q = q * s + cc4;
+        sfpi::vFloat cc3 = ERFC_Q_COEFFS[3];
+        q = q * s + cc3;
+        sfpi::vFloat cc2 = ERFC_Q_COEFFS[2];
+        q = q * s + cc2;
+        // sg = +1 for x >= 0 and -1 for x < 0
         sfpi::vFloat sg = sfpi::copysgn(sfpi::vFloat(1.0f), x0);
-        r = sg * r + (1.0f - sg);
-        sfpi::dst_reg[0] = r;
+        q = q * s + sfpi::vConstFloatPrgm1;
+        // e = exp(-a^2): add j (low bits of tmp, shifted into the exponent field) to the biased exponent of exp(f)
+        sfpi::vFloat e = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(ef) + (sfpi::as<sfpi::vInt>(tmp) << 23));
+        q = q * s + sfpi::vConstFloatPrgm2;
+
+        // erfc(a) = exp(-a^2) * u * Q2(s)
+        sfpi::vFloat eu = e * u;
+        sfpi::vFloat r = eu * q;
+        // erfc(x) = sg*r + (1 - sg): r for x >= 0, 2 - r for x < 0
+        sfpi::dst_reg[0] = sg * r + (1.0f - sg);
         sfpi::dst_reg++;
     }
 }
