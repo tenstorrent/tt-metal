@@ -393,3 +393,120 @@ def test_ihc_site_whole(mesh_device, device_params, rows):
             f"of two sites, one wait)"
         )
     assert ok, f"{label}: a fused site's values are not the unfused site's in every bit"
+
+
+SIZES = [int(v) for v in os.environ.get("HY4_PF_IHC_SIZES", "512,128").split(",") if v]
+ORDER = [int(v) for v in os.environ.get("HY4_PF_IHC_ORDER", "0,1,0,1,1,0").split(",") if v]
+
+
+@pytest.mark.parametrize(
+    "device_params, mesh_device",
+    [(dict(pb.device_params(), trace_region_size=TRACE_REGION), pb.MESH)],
+    indirect=True,
+    ids=["8x4"],
+)
+def test_ihc_site_two_sizes(mesh_device):
+    """The site's programs at TWO row counts in ONE device session, as a process that holds a long and a short prefill
+    stack runs them (HY4_PF_IHC_SIZES: a chip's rows of a 4,096-row and of a 1,024-row pass). generic_op's program hash
+    leaves out the runtime arguments and the tensors' shapes, and ``mix`` / ``post`` take the whole grid at both sizes
+    with the same compile-time arguments: the two sizes share ONE cached program each, and a core's unit range (and
+    every address) is rewritten at each call. Checked here, every chip's values against the op chains' in every bit:
+    eager, the sizes in turn, twice (the second round's calls are cache hits behind the OTHER size's); then one capture
+    a size, both alive, replayed in the order HY4_PF_IHC_ORDER (indices into the sizes), the capture's outputs zeroed
+    by the host before every replay, so that a replay that did not write them cannot pass."""
+    mesh = mesh_device
+    chips = mesh.get_num_devices()
+    label = f"iHC site programs, two sizes in one session [{chips} chips, rows a chip {SIZES}]"
+    names = ("mix (bf16)", "post (fp32)", "coefficients (fp32)")
+    sets = []
+    for rows in SIZES:
+        hx, hg, hh = host_inputs(rows, chips, seed=5 * rows + chips)
+        wrap = fake_wrap(mesh, chips, seed=rows + 1)
+        sets.append(
+            dict(
+                rows=rows,
+                x=upload(hx, mesh, ttnn.float32, True),
+                g=upload(hg, mesh, ttnn.float32, True),
+                h=upload(hh, mesh, ttnn.bfloat16, True),
+                gathered=upload(host_gathered(rows, chips, seed=9 * rows + chips), mesh, ttnn.float32, True),
+                wrap=wrap,
+                consts=ihc_fused._consts(wrap, N * C),
+            )
+        )
+
+    def fused(s):
+        """(the spread coefficients, mix, post, coefficients): the four programs of a site at this size."""
+        spread = ihc_fused.broadcast(s["g"])
+        return (
+            spread,
+            ihc_fused.mix(s["x"], spread, N),
+            ihc_fused.post(s["x"], s["h"], spread, N),
+            ihc_fused.coefficient_program(s["gathered"], s["consts"], N, TP),
+        )
+
+    def zero(outs):
+        """Every chip's copy of the outputs overwritten with zeros by the host (the same host tensor to all chips)."""
+        for t in outs:
+            host = ttnn.from_torch(
+                torch.zeros([int(d) for d in t.shape], dtype=torch.float32), dtype=t.dtype, layout=ttnn.TILE_LAYOUT
+            )
+            ttnn.copy_host_to_device_tensor(host, t)
+
+    if MOCK:
+        for s in sets:
+            outs = fused(s)
+            zero(outs)
+            free(outs)
+            logger.info(f"HY4_PF {label} {s['rows']} rows: compiled and placed on the mock")
+        return
+
+    for s in sets:  # (the op chains' values at each size: the reference)
+        refs = (
+            chain_mix(s["x"], s["g"]),
+            chain_post(s["x"], s["h"], s["g"]),
+            chain_coef(s["wrap"], s["gathered"], N * C),
+        )
+        ttnn.synchronize_device(mesh)
+        s["want"] = [download(t, mesh, True) for t in refs]
+        free(refs)
+
+    ok = True
+
+    def check(s, outs, when):
+        nonlocal ok
+        for name, want, t in zip(names, s["want"], outs[1:]):
+            same, line = compare(name, want, download(t, mesh, True))
+            ok = ok and same
+            logger.info(f"HY4_PF {label} {s['rows']} rows, {when}: {line}")
+
+    for turn in range(2):
+        for s in sets:
+            outs = fused(s)
+            ttnn.synchronize_device(mesh)
+            check(s, outs, f"eager, turn {turn}")
+            free(outs)
+
+    try:
+        for s in sets:  # (one capture a size; its outputs stay allocated, so the next capture's buffers lie elsewhere)
+            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+            try:
+                s["outs"] = fused(s)
+            finally:
+                ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            s["tid"] = tid
+        for k, i in enumerate(ORDER):
+            s = sets[i % len(sets)]
+            zero(s["outs"])
+            ttnn.synchronize_device(mesh)
+            stale = download(s["outs"][1], mesh, True)
+            assert not bool(stale.float().abs().any()), "the host's zeros did not reach the capture's output"
+            ttnn.execute_trace(mesh, s["tid"], cq_id=0, blocking=True)
+            ttnn.synchronize_device(mesh)
+            check(s, s["outs"], f"replay {k} (capture of this size, both captures alive)")
+    finally:
+        for s in sets:
+            if "tid" in s:
+                ttnn.release_trace(mesh, s["tid"])
+            if "outs" in s:
+                free(s["outs"])
+    assert ok, f"{label}: a program's values are not the op chain's in every bit"
