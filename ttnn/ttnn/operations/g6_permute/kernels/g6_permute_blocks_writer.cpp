@@ -249,6 +249,13 @@ void kernel_main() {
                 remaining -= extent;
             }
             write_group(output, group);
+            // Untag the write command buffer. NOC_PACKET_TAG is sticky per command buffer and a plain
+            // write never rewrites it, so a trid left here tags every later "untagged" write of the next
+            // programs on this core and NoC; a native kernel that barriers on that trid then also waits
+            // on those writes (FLUX.2-dev: RingJointSDPA's writer hung in noc_async_write_barrier_with_trid
+            // after this permute, see g6_reshape/flux_hang_findings.md). The firmware asserts the same
+            // (ncrisc_noc_packet_tags_cleared).
+            noc_async_write_set_trid(0);
         }
     } else {
         gather_write_blocks(output, rows_base, cursor, remaining);

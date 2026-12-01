@@ -350,3 +350,9 @@ Each site carries its justification in the kernel-head comment.
 ### Artifacts
 - `perf_experiments/{ablation,tensix_transpose,riscv_transpose,rm_issue_cost}/` and `tests/ttnn/unit_tests/operations/g6_permute/perf1/`. The ablation test is skipped: it ablates the pre-Perf-1 kernels.
 - Bench scripts in `generated/meta/g6_permute/bench/`: `run_perf1.sh`, `run_shapes.sh`, `arm_medians.py`.
+
+## Fix (g6_reshape Refinement 4, FLUX.2-dev 2x2 hang) — 2026-11-30
+- `kernels/g6_permute_blocks_writer.cpp`, grouped-write path: `noc_async_write_set_trid(0)` after the last group. The writer
+  left `NOC_PACKET_TAG = trid 1` on BRISC's write cmd buf; plain writes of every later program then carried trid 1, and
+  RingJointSDPA's `noc_async_write_barrier_with_trid` hung FLUX.2-dev. Details: `../g6_reshape/flux_hang_findings.md`.
+  Regression test: `tests/ttnn/unit_tests/operations/g6_reshape/test_flux_noc_trid_hygiene.py` (form permute-2709).
