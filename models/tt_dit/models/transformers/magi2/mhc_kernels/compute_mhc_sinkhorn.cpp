@@ -66,7 +66,8 @@ FORCE_INLINE void step(uint32_t in_mm, uint32_t in_cp, uint32_t k_tile, uint32_t
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_IN_MM, CB_K, CB_OUT);
-    const uint32_t count = get_arg_val<uint32_t>(1);
+    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+    const uint32_t count = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
     CircularBuffer cbk(CB_K);
     cbk.wait_front(2);  // tile 0: column sums, tile 1: row sums
     for (uint32_t t = 0; t < count; ++t) {

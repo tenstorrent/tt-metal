@@ -29,7 +29,11 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.tt_dit.models.transformers.magi2.transformer_magi2 import MultiHeadMoELayer, Sections
+from models.tt_dit.models.transformers.magi2.transformer_magi2 import (
+    MultiHeadMoELayer,
+    PreviewSequencePair,
+    Sections,
+)
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
@@ -44,7 +48,8 @@ TEXT_TOKENS = (18, 429)  # PROMPT and NEGATIVE_PROMPT token counts (job 246747)
 
 MESH = pytest.mark.parametrize(
     ("mesh_device", "device_params"),
-    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 32768}, id="4x8")],
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 32768,
+                           "trace_region_size": int(os.environ.get("MAGI2_TRACE_REGION", 640_000_000))}, id="4x8")],  # fmt: skip
     indirect=True,
 )
 
@@ -115,6 +120,7 @@ def test_preview_pass_time(mesh_device):
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config
+    model.speculate = True  # the speculative MoE path first; host-read passes below on the same node
     (t_len, h, w), n_audio = pipe.latent_shape(seconds, width, height)
     gen = torch.Generator().manual_seed(SEED)
     texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
@@ -132,12 +138,72 @@ def test_preview_pass_time(mesh_device):
         return time.time() - t0
 
     warm = cfg_pass()
-    passes = [cfg_pass() for _ in range(2)]
+    model.timing.clear()
+    passes = [cfg_pass() for _ in range(3)]
+    phase_s = {k: round(v / 3, 3) for k, v in model.timing.items()}  # per CFG pass
+    model.speculate = False
+    host_read_passes = [cfg_pass() for _ in range(2)]  # MoE loads read per layer (stage 2's path), same node
+    model.speculate = True
+    cfg_pass()  # plans again for the speculative path
+
+    # CFG cond + uncond in one pass (PreviewSequencePair): time, and the same outputs as two passes.
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+
+    def batched_pass(video=tv):
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, video, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, out
+
+    batched_first, batched, batched_phase_s, batch_diff, batched_host_read = None, None, None, None, None
+    try:
+        model.speculate = False  # the pipeline default: MoE loads read per layer
+        batched_first = batched_pass()[0]
+        batched_pass()
+        batched_host_read = [batched_pass()[0] for _ in range(2)]
+        logger.info(f"CFG in one pass, host-read MoE loads: {batched_host_read} s")
+        model.speculate = True
+        batched_pass()
+        model.timing.clear()
+        batched = [batched_pass()[0] for _ in range(3)]
+        batched_phase_s = {k: round(v / 3, 3) for k, v in model.timing.items()}
+        batched_out = batched_pass()[1]
+        separate_out = [model(s, r, tv, ta, 500.0) for s, r in zip(seqs, rows)]
+        batch_diff = [float((a - b).abs().max()) for bo, so in zip(batched_out, separate_out) for a, b in zip(bo, so)]
+        logger.info(f"CFG in one pass: {batched} s; max |diff| vs two passes (cond v, a, uncond v, a): {batch_diff}")
+    except Exception as e:  # noqa: BLE001 - recorded; the rest of the measurements still run
+        logger.warning(f"CFG in one pass failed: {type(e).__name__}: {e}")
+
+    # The batched pass with the 40 layers as a captured trace: time of replays, and the same outputs as untraced.
+    traced, traced_capture, trace_diff = None, None, None
+    if batch_diff is not None:
+        try:
+            model.trace = True
+            traced_capture = batched_pass()[0]  # captures (preparation run + capture + run)
+            traced = [batched_pass()[0] for _ in range(3)]
+            traced_out = batched_pass()[1]
+            traced_out = [tuple(t.clone() for t in o) for o in traced_out]
+            model.trace = False
+            model.release_trace()
+            untraced_out = batched_pass()[1]
+            trace_diff = [float((a - b).abs().max()) for to, uo in zip(traced_out, untraced_out) for a, b in zip(to, uo)]
+            logger.info(f"traced CFG pass: capture {traced_capture:.1f} s, replays {traced} s, max |diff| {trace_diff}; "
+                        f"captures {model.trace_captures}, traced passes {model.traced_passes}")  # fmt: skip
+        except Exception as e:  # noqa: BLE001
+            model.trace = False
+            logger.warning(f"traced CFG pass failed: {type(e).__name__}: {e}")
     stats = [m.stats[-1] for m in _moes(model)]
     # A CFG pass on new noise: routing changes as much as between two samples (more than between denoising steps).
     regathers = sum(m.regathers for m in _moes(model))
     new_noise_pass = cfg_pass(torch.randn(tv.shape, generator=gen))
     new_noise_regathers = sum(m.regathers for m in _moes(model)) - regathers
+    # Speculative MoE capacities against host-read loads on the same input: the outputs must match.
+    spec_out = model(seqs[0], rows[0], tv, ta, 500.0)
+    model.speculate = False
+    exact_out = model(seqs[0], rows[0], tv, ta, 500.0)
+    model.speculate = True
+    spec_diff = [float((a - b).abs().max()) for a, b in zip(spec_out, exact_out)]
+    logger.info(f"speculative vs host-read loads, max |diff| (video, audio): {spec_diff}")
 
     # Per layer, synchronized (slower than the free-running pass; for the split only).
     times: dict[str, list[float]] = {}
@@ -174,40 +240,20 @@ def test_preview_pass_time(mesh_device):
             m.sections = None
         moe_section_ms[key] = {k: round(v / n_moe, 1) for k, v in sections.ms.items()}
 
-    # Per section of a layer (mHC norm / projection, pre-mix, sublayer, post-mix), mean synchronized ms per layer of
-    # each kind; with MAGI2_MHC_AB=1 also with the unfused (eltwise) stream mixes, and a CFG pass with them.
-    layer_section_ms, ab_extra = {}, {}
-    layers = list(model.block.layers)
-    default_fused, default_fold = layers[0].fused_mix, layers[0].fold_norm
-    variants = [default_fused, not default_fused] if os.environ.get("MAGI2_MHC_AB") == "1" else [default_fused]
-    for fused in variants:
-        per_kind = {}
-        for layer in layers:
-            layer.fused_mix = fused
-            layer.fold_norm = default_fold if fused == default_fused else not default_fold
-            layer.sections = Sections(mesh_device, sync=True)
-        model(seqs[0], rows[0], tv, ta, 500.0)
-        ttnn.synchronize_device(mesh_device)
-        for layer in layers:
-            kind = "moe" if isinstance(layer.mlp, MultiHeadMoELayer) else "dense"
-            for k, v in layer.sections.ms.items():
-                per_kind.setdefault(kind, {}).setdefault(k, []).append(v)
-            layer.sections = None
-        layer_section_ms["fused" if fused else "unfused"] = {
-            kind: {k: round(sum(v) / len(v), 2) for k, v in d.items()} for kind, d in per_kind.items()
-        }
-        if fused != default_fused:
-            cfg_pass()
-            ab_extra["cfg_pass_s_" + ("fused" if fused else "unfused")] = [cfg_pass() for _ in range(2)]
-    for layer in layers:
-        layer.fused_mix, layer.fold_norm = default_fused, default_fold
-
     summary = {
         "seconds": seconds, "latent_thw": [t_len, h, w], "tokens": [s.n for s in seqs],
         "width": width, "height": height,
         "load_s": pipe.timings["preview_load_s"], "first_cfg_pass_s": warm, "cfg_pass_s": passes,
         "new_noise_cfg_pass_s": new_noise_pass, "new_noise_regathers": new_noise_regathers,
-        "regathers_before": regathers,
+        "regathers_before": regathers, "spec_vs_exact_max_diff": spec_diff,
+        "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
+        "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_host_read_cfg_pass_s": batched_host_read, "batched_phase_s": batched_phase_s,
+        "batched_vs_separate_max_diff": batch_diff, "traced_cfg_pass_s": traced, "traced_capture_s": traced_capture,
+        "traced_vs_untraced_max_diff": trace_diff,
+        "finish_timing_s_total": {k: round(v, 3) for k, v in type(_moes(model)[0]).finish_timing.items()},
+        "speculate": model.speculate, "phase_s_per_cfg_pass": phase_s, "host_read_cfg_pass_s": host_read_passes,
+        "replan_reasons": {k: sum(m.replan_reasons.get(k, 0) for m in _moes(model))
+                           for k in ("new", "ranking", "headroom", "smaller")},  # fmt: skip
         "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
         "moe_rows_maxload_rowsrun_pairs": stats,
         "moe_tiers": [m.last_plans for m in _moes(model)],
@@ -215,7 +261,6 @@ def test_preview_pass_time(mesh_device):
         "fused_fma": _moes(model)[0].fused_fma,
         "expert_rows_per_device": [_expert_rows(m.last_loads, m.local_heads) for m in _moes(model)],
         "estimate_100_steps_s": 100 * min(passes),
-        "layer_section_ms": layer_section_ms, **ab_extra,
     }  # fmt: skip
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
@@ -249,52 +294,36 @@ def test_preview_layer_profile(mesh_device):
     ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
     seq = model.sequence((t_len, h, w), n_audio, TEXT_TOKENS[0])
     rows = model.prepare_text(seq, text)
-    for _ in range(2):
-        model(seq, rows, tv, ta, 500.0)
+    model.speculate = False  # host-read MoE loads in both runs: the profiled run compiles nothing new
+    model(seq, rows, tv, ta, 500.0)
     ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)
 
-    # MAGI2_MHC_AB=1: a second profiled forward with the other mHC path (eltwise mixes / unfolded norm), signposts
-    # layer1u / layer2u (after a warm-up forward of that path).
-    layers = list(model.block.layers)
-    fast = (layers[0].fused_mix, layers[0].fold_norm)
-    variants = [("", fast)]
-    if os.environ.get("MAGI2_MHC_AB") == "1":
-        variants.append(("u", (not fast[0], not fast[1])))
-    for suffix, (fused, fold) in variants:
-        for layer in layers:
-            layer.fused_mix, layer.fold_norm = fused, fold
-        if suffix:
-            model(seq, rows, tv, ta, 500.0)
+    originals = []
+    for i, layer in enumerate(model.block.layers):
+        fwd = layer.forward
+
+        def profiled(*a, _fwd=fwd, _i=i, **k):
             ttnn.synchronize_device(mesh_device)
             ttnn.ReadDeviceProfiler(mesh_device)
-        originals = []
-        for i, layer in enumerate(layers):
-            fwd = layer.forward
+            if _i:
+                signpost(f"layer{_i}_start")
+            t0 = time.time()
+            out = _fwd(*a, **k)
+            ttnn.synchronize_device(mesh_device)
+            logger.info(f"PROFILED layer {_i}: {1000 * (time.time() - t0):.1f} ms (synchronized)")
+            if _i:
+                signpost(f"layer{_i}_stop")
+            ttnn.ReadDeviceProfiler(mesh_device)
+            return out
 
-            def profiled(*a, _fwd=fwd, _i=i, **k):
-                ttnn.synchronize_device(mesh_device)
-                ttnn.ReadDeviceProfiler(mesh_device)
-                if _i:
-                    signpost(f"layer{_i}{suffix}_start")
-                t0 = time.time()
-                out = _fwd(*a, **k)
-                ttnn.synchronize_device(mesh_device)
-                logger.info(f"PROFILED layer {_i}{suffix}: {1000 * (time.time() - t0):.1f} ms (synchronized)")
-                if _i:
-                    signpost(f"layer{_i}{suffix}_stop")
-                ttnn.ReadDeviceProfiler(mesh_device)
-                return out
-
-            originals.append((layer, fwd))
-            layer.forward = profiled
-        model(seq, rows, tv, ta, 500.0)
-        ttnn.synchronize_device(mesh_device)
-        ttnn.ReadDeviceProfiler(mesh_device)
-        for layer, fwd in originals:
-            layer.forward = fwd
-    for layer in layers:
-        layer.fused_mix, layer.fold_norm = fast
+        originals.append((layer, fwd))
+        layer.forward = profiled
+    model(seq, rows, tv, ta, 500.0)
+    ttnn.synchronize_device(mesh_device)
+    ttnn.ReadDeviceProfiler(mesh_device)
+    for layer, fwd in originals:
+        layer.forward = fwd
 
 
 @MESH
@@ -335,6 +364,9 @@ def test_pipeline_magi2(mesh_device):
         logger.info(f"MoE (rows, max expert load, rows run, pairs), last call per layer: {moe_stats}")
         regathers = [m.regathers for m in _moes(pipe.transformer)]
         logger.info(f"MoE expert re-rankings (weight gathers) per layer over {2 * steps} calls: {regathers}")
+        moes = _moes(pipe.transformer)
+        logger.info(f"MoE speculative capacities: {moes[0].spec_redos} passes run again after an overflow, "
+                    f"{sum(m.replans for m in moes)} replans over all layers")  # fmt: skip
         pipe.transformer.deallocate_weights()
     pipe.load_vae()
     frames = pipe.decode_video(latent)
@@ -366,6 +398,166 @@ def test_pipeline_magi2(mesh_device):
                "frames": list(frames.shape), "frame_indices": indices.tolist(), "clip_scores": scores,
                "clip_mean": mean, "clip_floor": CLIP_FLOOR, "timings": pipe.timings,
                "pipeline_s_after_device_open": total}  # fmt: skip
+    with open(os.path.join(out_dir, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    logger.info(f"CLIP scores {[round(s, 2) for s in scores]}, mean {mean:.2f} (floor {CLIP_FLOOR}); {total:.0f} s")
+    assert mean >= CLIP_FLOOR, f"mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
+
+
+# ---------------------------------------------------------------- refiner (opt-in 1088x1920 stage)
+
+
+def _refiner_cache() -> str | None:
+    return os.environ.get("MAGI2_REFINER_CACHE")
+
+
+@MESH
+@pytest.mark.timeout(2700)
+def test_build_refiner_cache(mesh_device):
+    """Converts the refiner checkpoint (`refiner/`, 13 GB) once and writes its tensorbin cache (MAGI2_REFINER_CACHE)."""
+    cache = _refiner_cache()
+    if not cache:
+        pytest.skip("set MAGI2_REFINER_CACHE")
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_refiner(cache)
+    assert pipe.refiner.cache_exists(cache)
+
+
+@MESH
+@pytest.mark.timeout(1200)
+def test_refiner_pass_time(mesh_device):
+    """One refiner CFG pass (cond and uncond) at the refined test size (1 s: 7 latent frames at 68x120, 57,120 video
+    tokens) with the real weights and random text features: load time, first pass, warm passes, and each layer kind
+    (multi-modality / single) synchronized."""
+    seconds = float(os.environ.get("MAGI2_SECONDS", TEST_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_refiner(_refiner_cache())
+    model = pipe.refiner
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(thw[0] * thw[1] * thw[2], pipe.config.z_dim, generator=gen)
+    t0 = time.time()
+    seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    setup_s = time.time() - t0
+    logger.info(f"refiner test size {seconds} s: latent {thw}, tokens {[s.n for s in seqs]}, "
+                f"rows per device {seqs[0].rows.rows_per_shard}, k chunk {seqs[0].k_chunk}")  # fmt: skip
+
+    def cfg_pass():
+        t0 = time.time()
+        outs = [model(s, r, tv) for s, r in zip(seqs, rows)]
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, outs
+
+    first, outs = cfg_pass()
+    passes = [cfg_pass()[0] for _ in range(2)]
+    finite = all(bool(torch.isfinite(o).all()) for o in outs)
+
+    times: dict[str, list[float]] = {}
+    originals = []
+    for i, layer in enumerate(model.layers):
+        fwd = layer.forward
+
+        def timed(*a, _fwd=fwd, _kind="mm" if i in (0, 1, 28, 29) else "single", **k):
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            out = _fwd(*a, **k)
+            ttnn.synchronize_device(mesh_device)
+            times.setdefault(_kind, []).append(time.time() - t0)
+            return out
+
+        originals.append((layer, fwd))
+        layer.forward = timed
+    model(seqs[0], rows[0], tv)
+    for layer, fwd in originals:
+        layer.forward = fwd
+
+    summary = {
+        "seconds": seconds, "latent_thw": list(thw), "tokens": [s.n for s in seqs],
+        "rows_per_device": seqs[0].rows.rows_per_shard, "k_chunk": seqs[0].k_chunk,
+        "load_s": pipe.timings["refiner_load_s"], "sequence_setup_s": setup_s, "first_cfg_pass_s": first,
+        "cfg_pass_s": passes, "outputs_finite": finite, "velocity_std": [float(o.std()) for o in outs],
+        "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
+        "estimate_5_steps_s": 5 * min(passes),
+    }  # fmt: skip
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "refiner_pass_time.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    logger.info(f"PASS TIME refiner {json.dumps(summary)}")
+    assert finite
+
+
+@MESH
+@pytest.mark.timeout(3600)
+def test_pipeline_magi2_refined(mesh_device):
+    """Opt-in refined pipeline (MAGI2_REFINE=1): preview latent -> refiner (1920x1088, 5 steps, CFG 2) -> TurboVAED
+    at 25 fps; mean CLIP over 8 frames >= CLIP_FLOOR. 1 s clip (7 refined latent frames, 25 frames). MAGI2_LATENTS
+    (a latents.pt of test_pipeline_magi2, or this test's refiner_inputs.pt which also holds the text features) skips
+    the preview DiT (and the text encoder). The refiner loads from MAGI2_REFINER_CACHE."""
+    if os.environ.get("MAGI2_REFINE") != "1":
+        pytest.skip("set MAGI2_REFINE=1 (opt-in refiner stage)")
+    ckpt = _ckpt()
+    t_start = time.time()
+    seconds = float(os.environ.get("MAGI2_SECONDS", TEST_SECONDS))
+    steps = int(os.environ.get("MAGI2_STEPS", "100"))
+    out_dir = os.path.join(os.environ.get("MAGI2_OUTPUT", "magi2_output"), "refined")
+    os.makedirs(out_dir, exist_ok=True)
+
+    pipe = Magi2Pipeline(mesh_device, ckpt, text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
+    saved = os.environ.get("MAGI2_LATENTS")
+    inputs = torch.load(saved) if saved else {}
+    if "text" in inputs:
+        text, null_text = inputs["text"], inputs["null_text"]
+    else:
+        text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
+    if "video_latent" in inputs:
+        latent = inputs["video_latent"]
+        steps = inputs.get("steps", steps)
+    else:
+        pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+        latent, _ = pipe.sample(text, null_text, seconds=seconds, width=WIDTH, height=HEIGHT,
+                                num_inference_steps=steps, seed=SEED)  # fmt: skip
+        pipe.transformer.deallocate_weights()
+    torch.save({"video_latent": latent, "steps": steps, "text": text, "null_text": null_text},
+               os.path.join(out_dir, "refiner_inputs.pt"))  # fmt: skip
+
+    pipe.load_refiner(_refiner_cache())
+    refined = pipe.refine(latent, text, null_text, seed=SEED)
+    torch.save({"refined_latent": refined}, os.path.join(out_dir, "refined_latent.pt"))
+    logger.info(f"refined latent {tuple(refined.shape)}: mean {refined.mean():.3f} std {refined.std():.3f} "
+                f"(preview latent std {latent.std():.3f})")  # fmt: skip
+    pipe.refiner.deallocate_weights()
+    pipe.load_vae()
+    frames = pipe.decode_video(refined)
+    fps = 2 * pipe.config.fps
+    logger.info(f"video {frames.shape}, timings {pipe.timings}")
+    try:
+        from models.tt_dit.utils.video import export_to_video
+
+        export_to_video(frames, os.path.join(out_dir, "magi2_t2v_refined.mp4"), fps=int(round(fps)))
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"video export failed: {e}")
+    total = time.time() - t_start
+
+    from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
+
+    indices = np.linspace(0, frames.shape[0] - 1, min(8, frames.shape[0]), dtype=int)
+    clip = CLIPEncoder()
+    scores = []
+    for i in indices:
+        img = Image.fromarray(frames[i])
+        img.save(os.path.join(out_dir, f"frame_{i:03d}.png"))
+        scores.append(clip.get_clip_score(PROMPT, img).item() * 100.0)
+    mean = sum(scores) / len(scores)
+    rc = pipe.refiner_config
+    summary = {"prompt": PROMPT, "seconds": seconds, "preview_steps": steps, "preview_latent": list(latent.shape),
+               "refined_latent": list(refined.shape), "width": rc.width, "height": rc.height,
+               "refiner_steps": rc.num_inference_steps, "fps": fps, "frames": list(frames.shape),
+               "frame_indices": indices.tolist(), "clip_scores": scores, "clip_mean": mean, "clip_floor": CLIP_FLOOR,
+               "timings": pipe.timings, "pipeline_s_after_device_open": total}  # fmt: skip
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     logger.info(f"CLIP scores {[round(s, 2) for s in scores]}, mean {mean:.2f} (floor {CLIP_FLOOR}); {total:.0f} s")

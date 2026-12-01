@@ -14,8 +14,10 @@ void kernel_main() {
     const uint32_t m_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t col_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t row_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t start = get_arg_val<uint32_t>(0);
-    const uint32_t count = get_arg_val<uint32_t>(1);
+    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
+    const uint32_t count = BASE + (core_i < REM ? 1 : 0);
+    const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
 
     constexpr uint32_t cb_mm = get_compile_time_arg_val(0);
     constexpr uint32_t cb_cp = get_compile_time_arg_val(1);

@@ -86,8 +86,11 @@ FORCE_INLINE void output_o(uint32_t o) {
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_X, CB_OUT);
-    const uint32_t start_pos = get_arg_val<uint32_t>(0);
-    const uint32_t num_pos = get_arg_val<uint32_t>(1);
+    // this core's positions: the column-major deal of MHC_TOTAL over MHC_NCORES cores (defines; no runtime args)
+    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
+    const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
+    const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
 
     CircularBuffer cbx(CB_X), cby(CB_Y), cbcol(CB_COL), cbb(CB_BCAST), cbo(CB_OUT);
 

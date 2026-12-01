@@ -260,6 +260,138 @@ def test_preview_moe_layer(mesh_device):
 
 @GALAXY
 @pytest.mark.timeout(900)
+def test_moe_router_logits(mesh_device):
+    """Router logits x . g (x bf16, gate fp32) vs fp64 on the host for accumulator lane counts in DRAM and L1, at the
+    pass test's rows per device (960). Asserted: every configuration at fp32 accumulation level (<= 1e-6 of
+    sum |x_j g_j|) with the same top-6 (with the expert bias) as fp64; the top-k mask by scatter gives the same
+    routing weights as by comparisons. Logs each configuration's time."""
+    import time
+
+    layout = _layout(mesh_device)
+    gen = torch.Generator().manual_seed(31)
+    moe = tm.CoreMultiHeadMoE(layout)
+    h, d, e, rows = moe.num_heads, moe.d, moe.num_experts, 960 * layout.sp
+    gate = torch.randn(h, d, e, generator=gen) / 16
+    bias = torch.randn(h, 1, e, generator=gen) * 0.01
+    moe.gate.load_torch_tensor(gate)
+    moe.expert_bias.load_torch_tensor(bias)
+    x = _structured_hidden(rows, h * d, gen).view(rows, h, d).permute(1, 0, 2).bfloat16()  # [h, rows, d]
+    axes = [None, TP_AXIS, SP_AXIS, None]
+    x_dev = tensor.from_torch(x.view(1, h, rows, d), device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=axes)
+
+    ref = torch.einsum("hsd,hde->hse", x.double(), gate.double())
+    scale = torch.einsum("hsd,hde->hse", x.double().abs(), gate.double().abs())
+    ref_idx = torch.topk(torch.sigmoid(ref) + bias.double(), k=6, dim=-1).indices
+
+    results = {}
+    first = {}
+    for lanes, l1 in ((16, False), (16, True), (8, True)):
+        mode = f"lanes{lanes}{'_l1' if l1 else ''}"
+        moe.router_lanes, moe.router_l1 = lanes, l1
+        logits = tensor.to_torch(moe.router_logits(x_dev), mesh_axes=axes)[0].double()
+        if l1 and not moe.router_l1:
+            logger.info(f"router {mode}: L1 fell back to DRAM")
+            continue
+        if lanes in first:
+            logger.info(f"router {mode}: logits identical to {first[lanes][0]}: {torch.equal(logits, first[lanes][1])}")
+        else:
+            first[lanes] = (mode, logits)
+        err = (logits - ref).abs()
+        moe.route(x_dev)
+        idx = _device_topk(moe, rows)
+        agree = _agreement(idx, ref_idx)
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(10):
+            moe.router_logits(x_dev)
+        ttnn.synchronize_device(mesh_device)
+        ms = (time.time() - t0) * 100
+        t0 = time.time()
+        for _ in range(10):
+            moe.route(x_dev)
+        ttnn.synchronize_device(mesh_device)
+        route_ms = (time.time() - t0) * 100
+        results[mode] = dict(max_abs=err.max().item(), max_rel=(err / scale).max().item(),
+                             mean_rel=(err / scale).mean().item(), top6_vs_fp64=agree, logits_ms=ms,
+                             route_ms=route_ms)  # fmt: skip
+        logger.info(f"router {mode}: {results[mode]}")
+    logger.info(f"router modes: {results}")
+    # Top-k mask by scatter vs comparisons: routing weights must be identical.
+    weights = {}
+    moe.router_lanes, moe.router_l1, mode = 16, True, "lanes16_l1"
+    for scatter in (False, True):
+        moe.scatter_mask = scatter
+        weights[scatter] = tensor.to_torch(moe.route(x_dev), mesh_axes=axes)
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(10):
+            moe.route(x_dev)
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"router {mode}, scatter_mask={scatter} (engaged {moe.scatter_mask}): route ms "
+                    f"{(time.time() - t0) * 100:.2f}")  # fmt: skip
+    same = torch.equal(weights[False], weights[True])
+    logger.info(f"router scatter mask: weights identical {same}, "
+                f"max |diff| {(weights[False] - weights[True]).abs().max().item():.3g}")  # fmt: skip
+    moe.scatter_mask = True
+    moe.router_lanes = tm.CoreMultiHeadMoE.ROUTER_LANES
+    assert same
+    for mode, r in results.items():
+        assert r["max_rel"] <= 1e-6 and r["top6_vs_fp64"] >= 0.9999, (mode, r)
+
+
+def _round_mantissa(t: torch.Tensor, bits: int) -> torch.Tensor:
+    """t rounded to `bits` significant bits (implicit bit included)."""
+    m, e = torch.frexp(t.double())
+    return torch.ldexp(torch.round(m * 2.0**bits) / 2.0**bits, e).float()
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_moe_router_matmul_precision(mesh_device):
+    """Where ttnn.matmul (HiFi4, fp32 dest accumulation, fp32 output) loses precision on the router's shape
+    (S x 256 @ 256 x 256): max / mean error vs fp64 relative to sum |a_j b_j|, for inputs with few mantissa bits
+    (products exact in fewer bits), bf16 inputs, and compute-config variants. Logged only."""
+    layout = _layout(mesh_device)
+    gen = torch.Generator().manual_seed(32)
+    s, k, e = 1024, 256, 256
+    a0 = torch.randn(s, k, generator=gen)
+    b0 = torch.randn(k, e, generator=gen) / 16
+    arch = mesh_device.arch()
+    cfg = lambda **kw: ttnn.init_device_compute_kernel_config(arch, **{**dict(  # noqa: E731
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True,
+        packer_l1_acc=True), **kw})  # fmt: skip
+
+    def run(name, a, b, dtype=ttnn.bfloat16, compute=None):
+        try:
+            ad = layout.replicated(a.view(1, 1, *a.shape), dtype=dtype)
+            bd = layout.replicated(b.view(1, 1, *b.shape), dtype=dtype)
+            out = ttnn.matmul(ad, bd, dtype=ttnn.float32, compute_kernel_config=compute or cfg())
+            got = tensor.to_torch(out).double().view(s, -1)
+        except Exception as err:  # noqa: BLE001 - log and go on
+            logger.info(f"router matmul precision {name}: failed {err}")
+            return
+        a64, b64 = (a.bfloat16() if dtype == ttnn.bfloat16 else a).double(), (b.bfloat16() if dtype == ttnn.bfloat16
+                                                                              else b).double()  # fmt: skip
+        ref, scale = a64 @ b64, a64.abs() @ b64.abs()
+        rel = (got - ref).abs() / scale
+        logger.info(f"router matmul precision {name}: max_rel {rel.max().item():.3g}, mean_rel {rel.mean().item():.3g}")
+
+    run("bf16 full (8b x 8b)", a0, b0)
+    run("bf16 full, packer_l1_acc off", a0, b0, compute=cfg(packer_l1_acc=False))
+    try:
+        run("bf16 full, dst_full_sync", a0, b0, compute=cfg(dst_full_sync_en=True))
+    except Exception as err:  # noqa: BLE001
+        logger.info(f"router matmul precision dst_full_sync: no such option ({err})")
+    for ba, bb in ((1, 8), (3, 3), (4, 4), (5, 6), (6, 6), (8, 4), (8, 1)):
+        run(f"{ba}b x {bb}b", _round_mantissa(a0, ba), _round_mantissa(b0, bb))
+    run("fp32 inputs", a0, b0, dtype=ttnn.float32)
+    # Positive-only terms (no cancellation): accumulation error only grows with the sum.
+    run("bf16 full, positive", a0.abs(), b0.abs())
+    run("1b x 1b, positive (exact small sums)", _round_mantissa(a0.abs(), 1), _round_mantissa(b0.abs(), 1))
+
+
+@GALAXY
+@pytest.mark.timeout(900)
 @pytest.mark.parametrize("mode", [0, 1], ids=["sfpu", "fpu_mac"])
 @pytest.mark.parametrize("post", [pytest.param(False, id="pre"), pytest.param(True, id="post")])
 def test_mhc_mix(mesh_device, post, mode):
@@ -301,6 +433,52 @@ def test_mhc_mix(mesh_device, post, mode):
     check(name, got, exp, pcc=0.99999, rmse=0.001, asserted=asserted, mismatch=mismatch, max_ulp=max_ulp)
     if asserted:
         assert mismatch < 1e-3 and (diff <= ulp * 1.01 + 1e-30).all()
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("rows", [960, 1888])
+def test_mhc_determinism(mesh_device, rows):
+    """The fused mixes and the fused Sinkhorn give bitwise the same output on every call and on every device (same
+    replicated input), interleaved with other ops that churn the allocator; at the pass's and the batched-CFG rows."""
+    from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
+
+    gen = torch.Generator().manual_seed(79)
+    t, c, n, repeats = rows, tm.HIDDEN, tm.MHC_STREAMS, 12
+
+    def dev(a, dtype=ttnn.bfloat16):
+        return ttnn.from_torch(a.view(1, 1, *a.shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def host(a):
+        return ttnn.to_torch(a, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+
+    x, y = dev(torch.randn(t, n * c, generator=gen)), dev(torch.randn(t, c, generator=gen))
+    res, post = dev(torch.rand(t, n * n, generator=gen)), dev(torch.rand(t, n, generator=gen))
+    pre = dev(torch.rand(t, n, generator=gen))
+    logits = dev(torch.randn(t, n * n, generator=gen), ttnn.float32)
+    sk = MHCSinkhorn(mesh_device, 0.5, torch.randn(n * n, generator=gen), 1.0)
+    cases = {
+        "mix_post": lambda: mhc_mix(x, res, n, y=y, post=post),
+        "mix_pre": lambda: mhc_mix(x, pre, n),
+        "sinkhorn_fused": lambda: sk(logits, fused=True),
+        "sinkhorn_ttnn": lambda: sk(logits),
+    }
+    first, bad = {}, {}
+    for it in range(repeats):
+        junk = [ttnn.multiply(x, 1.5 + it), ttnn.exp(logits)]  # other programs and allocations in between
+        for name, fn in cases.items():
+            out = host(fn())
+            per_dev = (out != out[:1]).any().item()  # devices disagree
+            if name not in first:
+                first[name] = out
+            diff = (out != first[name]).float().mean().item()
+            if per_dev or diff:
+                bad.setdefault(name, []).append((it, per_dev, diff))
+        del junk
+    logger.info(f"MHC DETERMINISM rows {rows}: {bad or 'all bitwise equal'}")
+    assert not bad, bad
 
 
 @GALAXY
@@ -363,38 +541,6 @@ def test_mhc_time(mesh_device):
         logger.info(f"MHC TIME {name}: host issue {out[name][0]} ms, wall {out[name][1]} ms per call")
     logger.info(f"MHC TIME {out}")
 
-    # Where the generic op's host time goes (mix_post, cached descriptor): each piece timed alone over `calls`.
-    from models.tt_dit.models.transformers.magi2 import mhc_mix as mm
-
-    o = mhc_mix(x, res, n, y=y, post=post, mode=0)
-    kernels, cbs, phash = next(v for k, v in mm._PROGRAMS.items() if k[0] != "sinkhorn" and k[4] == n and k[5])
-    io = [x, y, res, post, o]
-
-    def prog():
-        p = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        p.custom_program_hash = phash
-        return p
-
-    p0 = prog()
-    compiled = ttnn.experimental.compile_generic_op(io, p0)
-    parts = {
-        "alloc": lambda: ttnn.allocate_tensor_on_device(o.spec, mesh_device),
-        "addresses": lambda: [t.buffer_address() for t in io],
-        "set_common_args": lambda: setattr(kernels[0], "common_runtime_args", [1, 2, 3, 4]),
-        "descriptor": prog,
-        "generic_op_prebuilt": lambda: ttnn.generic_op(io, p0),
-        "run_compiled": lambda: ttnn.experimental.run_compiled_program(compiled, io, p0),
-    }
-    for name, fn in parts.items():
-        fn()
-        ttnn.synchronize_device(mesh_device)
-        t0 = time.perf_counter()
-        for _ in range(calls):
-            fn()
-        t1 = time.perf_counter()
-        ttnn.synchronize_device(mesh_device)
-        logger.info(f"MHC TIME part {name}: host {1000 * (t1 - t0) / calls:.3f} ms per call")
-
 
 @GALAXY
 @pytest.mark.timeout(2400)
@@ -435,6 +581,15 @@ def test_preview_layer(mesh_device, layer_idx):
     delta, delta_ref = out - s.float(), expected - s.float()
     check(f"preview_layer_update[{layer_idx}]", delta, delta_ref, pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False,
           **details)  # fmt: skip
+    # Determinism: the same input again, both paths, bitwise.
+    for fast in (True, False):
+        layer.fused_mix = layer.fold_norm = fast
+        a = tok.to_host(layer(tok.to_device(s), tok.rope, tok.masks, tok.n))
+        b = tok.to_host(layer(tok.to_device(s), tok.rope, tok.masks, tok.n))
+        msg = f"{(a != b).float().mean().item():.3e} of outputs differ, max {(a - b).abs().max().item():.3e}"
+        if fast:
+            msg += f"; vs the first fast call: {(a != out).float().mean().item():.3e}"
+        logger.info(f"LAYER DETERMINISM [{layer_idx}] {'fast' if fast else 'eltwise'} mHC: {msg}")
     # The eltwise mHC path (unfused stream mixes, unfolded norm), recorded: the fast path must not move the numbers.
     # (MoE: the eltwise run routes on its own, compared with the reference fed the fast run's expert choice.)
     layer.fused_mix = layer.fold_norm = False
