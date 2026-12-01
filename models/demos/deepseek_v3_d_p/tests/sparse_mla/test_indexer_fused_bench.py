@@ -18,6 +18,9 @@ a few near-zero profiler records per run pull the means down.
 test_indexer_layer: the whole MLA layer forward with DS_INDEXER_FUSED off and on: host ms, untraced (fastest of 10)
 and traced (median of 20 replays), and the output PCC between the two.
 
+Every test holds the host CPU at full clock (hold_full_cpu_clock, after the mesh opens) and records the hold in its
+JSON as "host_clock".
+
 Needs the device profiler for test_indexer_stem (set before the mesh opens):
   TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1
   TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES=1
@@ -46,6 +49,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import WARM_CACHE_
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 # (mesh, fabric profile): the QuietBox as a 1x4 ring and as main's 2x2 sparse-MLA box (SP=2, TP=2); Galaxy as the
 # production 8x4. Chunk and cache scale with SP as in perf_cases._scaled_box, so each chip does Galaxy 8x4's work.
@@ -98,6 +102,14 @@ def _case(mesh_device, device_params, variant, config_only):
         kv_cache_format=MlaKvCacheFormat.SCALED_FP8,
         sp_axis=0,
     )
+
+
+def _hold_clock(request, variant):
+    """Full host CPU clock until the test ends (after the mesh opens, so the runtime's threads get the clamp)."""
+    clock = hold_full_cpu_clock()
+    request.addfinalizer(clock.restore)
+    print(f"\n{variant.name} host: {clock.status}")
+    return clock
 
 
 def _per_device(t):
@@ -215,8 +227,9 @@ def _stats(windows, busy):
 
 @pytest.mark.timeout(0)
 @pytest.mark.parametrize("mesh_device, device_params, variant", _params(("1x4", "2x2", "8x4")), indirect=True)
-def test_indexer_stem(mesh_device, device_params, variant, config_only):
+def test_indexer_stem(request, mesh_device, device_params, variant, config_only):
     case = _case(mesh_device, device_params, variant, config_only)
+    clock = _hold_clock(request, variant)
     mla, idx = case.mla, case.mla._indexer
     qr = mla._q_a_norm_rows(mla._q_a_latent_tp_rows(case.x))
     chunk, cache = _sizes(mesh_device)
@@ -249,7 +262,14 @@ def test_indexer_stem(mesh_device, device_params, variant, config_only):
     assert check["index_cache_same_nonzero_rows"]
 
     mesh = "x".join(map(str, mesh_device.shape))
-    result = {"variant": variant.name, "mesh": mesh, "chunk": chunk, "cache": cache, "check": check}
+    result = {
+        "variant": variant.name,
+        "mesh": mesh,
+        "chunk": chunk,
+        "cache": cache,
+        "host_clock": clock.status,
+        "check": check,
+    }
     for name, stem in (("chain", idx._chain_stem), ("fused", idx._fused_stem)):
 
         def call(stem=stem):
@@ -266,11 +286,12 @@ def test_indexer_stem(mesh_device, device_params, variant, config_only):
 
 @pytest.mark.timeout(0)
 @pytest.mark.parametrize("mesh_device, device_params, variant", _params(("2x2", "8x4")), indirect=True)
-def test_indexer_layer(mesh_device, device_params, variant, config_only):
+def test_indexer_layer(request, mesh_device, device_params, variant, config_only):
     case = _case(mesh_device, device_params, variant, config_only)
+    clock = _hold_clock(request, variant)
     chunk, cache = _sizes(mesh_device)
     mesh = "x".join(map(str, mesh_device.shape))
-    result = {"variant": variant.name, "mesh": mesh, "chunk": chunk, "cache": cache}
+    result = {"variant": variant.name, "mesh": mesh, "chunk": chunk, "cache": cache, "host_clock": clock.status}
     outs = {}
     for mode in ("chain", "fused"):
         os.environ["DS_INDEXER_FUSED"] = "1" if mode == "fused" else "0"

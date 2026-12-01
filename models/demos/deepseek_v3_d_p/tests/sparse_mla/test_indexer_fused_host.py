@@ -24,7 +24,13 @@ import time
 import pytest
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_indexer_fused_bench import OUT, _case, _params, _sizes
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_indexer_fused_bench import (
+    OUT,
+    _case,
+    _hold_clock,
+    _params,
+    _sizes,
+)
 
 WARMUP = 5
 ITERS = 50
@@ -145,8 +151,9 @@ def _measure(mesh, stem, args):
 
 @pytest.mark.timeout(0)
 @pytest.mark.parametrize("mesh_device, device_params, variant", _params(("1x4", "2x2", "8x4")), indirect=True)
-def test_indexer_host(mesh_device, device_params, variant, config_only):
+def test_indexer_host(request, mesh_device, device_params, variant, config_only):
     case = _case(mesh_device, device_params, variant, config_only)
+    clock = _hold_clock(request, variant)
     mla, idx = case.mla, case.mla._indexer
     qr = mla._q_a_norm_rows(mla._q_a_latent_tp_rows(case.x))
     chunk, cache = _sizes(mesh_device)
@@ -171,6 +178,7 @@ def test_indexer_host(mesh_device, device_params, variant, config_only):
         "variant": variant.name,
         "mesh": mesh,
         "build": LABEL,
+        "host_clock": clock.status,
         "chunk": chunk,
         "cache": cache,
         "iters": ITERS,
