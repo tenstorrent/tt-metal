@@ -14,6 +14,7 @@ Galaxy: opens the (4, 8) mesh with FABRIC_1D_RING and runs on a (1, 8) submesh:
 
 import pytest
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
@@ -86,19 +87,38 @@ def test_text_encoder_magi2(mesh_device, tp, tmp_path, monkeypatch, reset_seeds,
     layer0 = encoder.model.layers[0]
     gdn_io = _capture(layer0.attention, "forward_prefill", mesh_device, dim)
     mlp_io = _capture(layer0.feed_forward, "forward", mesh_device, dim)
-    out, layers = encoder.encode(ids, return_layers=True)
+    out, hidden_states = encoder.encode(ids, return_layers=True)
 
     mesh = "x".join(str(d) for d in mesh_device.shape)
-    # Layer 0 sub-steps, each reference run on the device's own input to the step (diagnostic only).
+    # Layer 0 step by step, each reference step run on the device's own input to it (diagnostic only).
+    bars = dict(pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
     ref_layer0 = ref_model.layers[0]
+    emb = hidden_states[0].float()
+    check("text_encoder_embedding", emb, ref[0], **bars)
+    check("text_encoder_layer0_input_norm_alone", gdn_io["in"].float(), ref_layer0.input_layernorm(emb), **bars)
     ref_gdn = ref_layer0.linear_attn(gdn_io["in"].float())
     ref_gdn = ref_gdn[0] if isinstance(ref_gdn, tuple) else ref_gdn
-    check("text_encoder_layer0_gdn_alone", gdn_io["out"].float(), ref_gdn, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
-    ref_mlp = ref_layer0.mlp(mlp_io["in"].float())
-    check("text_encoder_layer0_mlp_alone", mlp_io["out"].float(), ref_mlp, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
-    del ref_model
+    check("text_encoder_layer0_gdn_alone", gdn_io["out"].float(), ref_gdn, **bars)
+    h = emb + gdn_io["out"].float()  # first residual add, in fp32 on host
+    check("text_encoder_layer0_ff_norm_alone", mlp_io["in"].float(), ref_layer0.post_attention_layernorm(h), **bars)
+    check("text_encoder_layer0_mlp_alone", mlp_io["out"].float(), ref_layer0.mlp(mlp_io["in"].float()), **bars)
+    check("text_encoder_layer0_residual_adds", hidden_states[1].float(), h + mlp_io["out"].float(), **bars)
 
-    for i, h in enumerate(layers):
+    # MAGI runs the encoder in bf16 on GPU: how far bf16 HF is from fp32 HF, and the device from bf16 HF.
+    try:
+        ref_bf16 = ref_model.to(torch.bfloat16)(
+            input_ids=ids, attention_mask=torch.ones_like(ids), output_hidden_states=True, return_dict=True
+        ).hidden_states
+    except Exception as e:  # CPU bf16 kernel gaps
+        logger.warning(f"bf16 HF reference skipped: {type(e).__name__}: {e}")
+        ref_bf16 = None
+    del ref_model
+    if ref_bf16 is not None:
+        for i in range(1, len(hidden_states)):
+            check(f"text_encoder_hf_bf16_vs_fp32_layer{i - 1}", ref_bf16[i].float(), ref[i], **bars)
+        check("text_encoder_device_vs_hf_bf16_output", out.float(), ref_bf16[-(SKIP_LAYER + 1)].float(), **bars)
+
+    for i, h in enumerate(hidden_states[1:]):
         check(f"text_encoder_layer{i}", h.float(), ref[i + 1], pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False, mesh=mesh)
     check(
         "text_encoder_hidden_states[-3]",

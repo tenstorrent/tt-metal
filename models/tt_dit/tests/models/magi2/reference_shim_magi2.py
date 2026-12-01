@@ -210,7 +210,6 @@ class WindowMask:
 def _flex_flash_attn_with_cp(q, k, v, q_ranges, k_ranges, attn_type_map, max_seqlen_q, auto_range_merge,
                              sparse_load, cp_split_sizes):  # fmt: skip
     """q [1, S, Hq, D], k / v [1, S, Hkv, D] -> [S, Hq, D] bf16 under the window mask."""
-    WindowMask.last_qkv = (q[0].transpose(0, 1), k[0].transpose(0, 1), v[0].transpose(0, 1))  # for diagnostics
     mask = WindowMask.dense()
     out = attention_bf16_inputs(q[0].transpose(0, 1), k[0].transpose(0, 1), v[0].transpose(0, 1),
                                 q.shape[-1] ** -0.5, mask=mask)  # fmt: skip

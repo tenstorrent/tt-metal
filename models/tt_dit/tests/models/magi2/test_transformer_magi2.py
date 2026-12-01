@@ -45,7 +45,6 @@ from models.tt_dit.models.transformers.magi2.layers_magi2 import (
     padded_len,
 )
 from models.tt_dit.models.transformers.magi2.ops_magi2 import RefinerWindowLayout
-from models.tt_dit.models.transformers.magi2.ops_magi2 import refiner_window_attention as ops_window_attention
 from models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3 import vsa_k_chunk_size
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
@@ -163,8 +162,16 @@ class PreviewTokens:
         self.rope = PartialRope(table, tm.HEAD_DIM, layout)
         self.layout = layout
         self.dispatcher = P.ModalityDispatcher(self.modality, 3)
+        self.perm, self.inv = self.dispatcher.permute_mapping, self.dispatcher.inv_permute_mapping
         self.varlen = SimpleNamespace(cu_seqlens_q=torch.tensor([0, self.n]), cu_seqlens_k=torch.tensor([0, self.n]),
                                       max_seqlen_q=self.n, max_seqlen_k=self.n)  # fmt: skip
+
+    def call_ref(self, fn, x: torch.Tensor) -> torch.Tensor:
+        """Runs `fn` (a reference layer / sublayer taking hidden states) as `Transformer.forward` does: on the
+        dispatcher's permuted order (MAGI's torch.argsort is not stable, so it shuffles tokens within a modality even
+        when the modality ids are sorted); returns token order."""
+        with torch.no_grad():
+            return fn(x[self.perm])[self.inv].float()
 
     def pad(self, x: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.pad(x, (0, 0, 0, self.padded - self.n))
@@ -193,8 +200,7 @@ def test_preview_attention(mesh_device, layer_idx):
     layout = _layout(mesh_device)
     tok = PreviewTokens(layout)
     x = _structured_hidden(tok.n, tm.HIDDEN, gen).bfloat16()
-    with torch.no_grad():
-        expected = torch_attn(x, tok.rope_ref, tok.varlen, tok.dispatcher, torch.tensor([tok.n])).float()
+    expected = tok.call_ref(lambda h: torch_attn(h, tok.rope_ref, tok.varlen, tok.dispatcher, torch.tensor([tok.n])), x)
 
     attn = tm.PreviewAttention(layout, num_modality=nm)
     attn.load_torch_state_dict(torch_attn.state_dict())
@@ -214,8 +220,7 @@ def test_preview_mlp(mesh_device):
     layout = _layout(mesh_device)
     tok = PreviewTokens(layout)
     x = torch.randn(tok.n, tm.HIDDEN, generator=gen).bfloat16()
-    with torch.no_grad():
-        expected = torch_mlp(x, tok.dispatcher).float()
+    expected = tok.call_ref(lambda h: torch_mlp(h, tok.dispatcher), x)
     mlp = tm.PreviewMLP(layout, num_modality=3)
     mlp.load_torch_state_dict(torch_mlp.state_dict())
     out = tok.to_host(mlp(tok.to_device(x), tok.masks))
@@ -242,10 +247,10 @@ def test_preview_moe_layer(mesh_device):
     moe.load_torch_state_dict(torch_moe.state_dict())
     out = tok.to_host(moe(tok.to_device(x), tok.masks))
     dev_idx = _device_topk(moe.moe_mlp, tok.n)
-    run = lambda: torch_moe(x, tok.dispatcher).float()  # noqa: E731
-    independent, ref_idx = _run_with_routing(torch_moe.moe_mlp, run)
-    given, _ = _run_with_routing(torch_moe.moe_mlp, run, dev_idx)
-    agreement = _agreement(dev_idx, ref_idx)
+    run = lambda: tok.call_ref(lambda h: torch_moe(h, tok.dispatcher), x)  # noqa: E731
+    independent, ref_idx = _run_with_routing(torch_moe.moe_mlp, run)  # the reference routes in permuted order
+    given, _ = _run_with_routing(torch_moe.moe_mlp, run, dev_idx[:, tok.perm])
+    agreement = _agreement(dev_idx, ref_idx[:, tok.inv])
     logger.info(f"top-6 sets equal to the reference's for {agreement:.5f} of (head, token)")
     check("preview_moe_layer_independent_routing", out, independent, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False,
           agreement=agreement)  # fmt: skip
@@ -274,14 +279,16 @@ def test_preview_layer(mesh_device, layer_idx):
     layer = tm.PreviewLayer(layout, layer_idx)
     layer.load_torch_state_dict(torch_layer.state_dict())
     out = tok.to_host(layer(tok.to_device(s), tok.rope, tok.masks, tok.n))
-    run = lambda: torch_layer(s, tok.rope_ref, tok.varlen, tok.dispatcher, torch.tensor([tok.n])).float()  # noqa
+    run = lambda: tok.call_ref(  # noqa: E731
+        lambda h: torch_layer(h, tok.rope_ref, tok.varlen, tok.dispatcher, torch.tensor([tok.n])), s
+    )
     details = {"tokens": tok.n, "lowered": True}
     if layer_idx in tm.MOE_LAYERS:
         core = torch_layer.mlp.moe_mlp
         dev_idx = _device_topk(layer.mlp.moe_mlp, tok.n)
-        independent, ref_idx = _run_with_routing(core, run)
-        expected, _ = _run_with_routing(core, run, dev_idx)
-        details["agreement"] = _agreement(dev_idx, ref_idx)
+        independent, ref_idx = _run_with_routing(core, run)  # the reference routes in permuted order
+        expected, _ = _run_with_routing(core, run, dev_idx[:, tok.perm])
+        details["agreement"] = _agreement(dev_idx, ref_idx[:, tok.inv])
         check(f"preview_layer_independent_routing[{layer_idx}]", out, independent, pcc=ATTN_PCC, rmse=ATTN_RMSE,
               asserted=False, **details)  # fmt: skip
     else:
@@ -356,7 +363,6 @@ class RefinerTokens:
         self.rope_ref = R.ElementWiseFourierEmbed(tr.HEAD_DIM, in_pixels=False, learnable=False)(self.coords)
         self.rope = PartialRope(self.to_rows(fourier_rope_table(self.coords, tr.HEAD_DIM)), tr.HEAD_DIM, layout)
         self.routing = self.rows.upload(layout.mesh_device, 4, layout.sp_axis)  # RefinerAttention heads_per_call
-        self.routing_all_heads = self.rows.upload(layout.mesh_device, tr.Q_HEADS // layout.tp, layout.sp_axis)
         self.k_chunk = vsa_k_chunk_size(self.rows.rows_per_shard)
         self.dispatcher = R.ModalityDispatcher(self.modality, 3)
         self.layout = layout
@@ -374,6 +380,18 @@ class RefinerTokens:
         out = torch.zeros(self.n, flat.shape[-1])
         out[self.rows.token_of_row[self.real]] = flat[self.real]
         return out
+
+    def call_ref(self, module, x: torch.Tensor) -> torch.Tensor:
+        """Runs a reference layer / sublayer as `Transformer.forward` does: on hidden states in the dispatcher's
+        permuted order (MAGI's torch.argsort is not stable, so it shuffles tokens within a modality even when the
+        modality ids are sorted), returning token order."""
+        d = self.dispatcher
+        with torch.no_grad():
+            if module.__class__.__name__ == "MLP":
+                y = module(x[d.permute_mapping], d)
+            else:
+                y = module(x[d.permute_mapping], *self.ref_args())
+        return y[d.inv_permute_mapping].float()
 
     def ref_args(self):
         d = self.dispatcher
@@ -396,62 +414,14 @@ def test_refiner_attention(mesh_device, layer_idx):
     layout = _layout(mesh_device)
     tok = RefinerTokens(layout)
     x = _structured_hidden(tok.n, tr.HIDDEN, gen)  # fp32 residual (layers >= 1)
-    with torch.no_grad():
-        expected = torch_attn(x, *tok.ref_args()).float()
+    expected = tok.call_ref(torch_attn, x)
     attn = tr.RefinerAttention(layout, num_modality=nm, k_chunk=tok.k_chunk, worker=tok.worker)
     attn.load_torch_state_dict(torch_attn.state_dict())
     out = tok.to_host(attn(tok.to_device(x, ttnn.float32), tok.rope, tok.masks, tok.routing, tok.rows.padded_len))
-    # Diagnostics (recorded): all 8 local q heads in one sparse_ring_sdpa call, per-head error, video and tail rows
-    # apart, other window radii, and the reference without the window mask.
     nv = tok.geometry.n_video
-    # The stage 1b op alone on the reference's own q / k / v (4 q heads, 1 kv head, replicated over TP, as in 1b).
-    qr, kr, vr = (t.float() for t in shim.WindowMask.last_qkv)  # [H, S, D]
-    q4, k1, v1 = qr[:4], kr[:1], vr[:1]
-    axes = [SP_AXIS, None, None, None]
-    dev = [tensor.from_torch(tok.rows.to_rows(t.bfloat16()), device=mesh_device, mesh_axes=axes) for t in (q4, k1, v1)]
-    op_out = tok.rows.from_rows(tensor.to_torch(ops_window_attention(*dev, tok.routing, ccl_manager=layout.ccl_manager,
-        sp_axis=SP_AXIS, logical_n=tok.rows.padded_len, program_config=attn.program_config,
-        compute_kernel_config=attn.sdpa_compute, ccl_core_grid_offset=attn.ccl_offset), mesh_axes=axes).float())  # fmt: skip
-    op_ref = shim.attention_bf16_inputs(q4, k1, v1, tr.HEAD_DIM**-0.5, mask=shim.WindowMask.dense())
-    for label, rows in (("video rows", slice(0, nv)), ("tail rows", slice(nv, tok.n))):
-        check(f"refiner_attention_diag[{layer_idx}] op alone on reference qkv, {label}", op_out[:, rows],
-              op_ref[:, rows], pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False)  # fmt: skip
-    attn8 =tr.RefinerAttention(layout, num_modality=nm, k_chunk=tok.k_chunk, worker=tok.worker, heads_per_call=8)
-    attn8.load_torch_state_dict(torch_attn.state_dict())
-    out8 = tok.to_host(attn8(tok.to_device(x, ttnn.float32), tok.rope, tok.masks, tok.routing_all_heads,
-                             tok.rows.padded_len))  # fmt: skip
-    check(f"refiner_attention_diag[{layer_idx}] 8 heads per call", out8, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE,
-          asserted=False)  # fmt: skip
     for label, rows in (("video rows", slice(0, nv)), ("tail rows", slice(nv, tok.n))):
         check(f"refiner_attention_diag[{layer_idx}] {label}", out[rows], expected[rows], pcc=ATTN_PCC,
               rmse=ATTN_RMSE, asserted=False)  # fmt: skip
-    g = tok.geometry
-    err = (out[:nv] - expected[:nv]).pow(2).mean(-1)
-    per_window = torch.stack([err[int(g.block_start[w]) : int(g.block_end[w])].mean() for w in range(g.n_windows)])
-    per_window = (per_window / expected[:nv].var()).sqrt()
-    nt, nh, nw = g.grid
-    worst = per_window.topk(8)
-    logger.info("worst windows (t, h, w): rel err " + ", ".join(
-        f"({w // (nh * nw)}, {(w // nw) % nh}, {w % nw}): {e:.3f}" for e, w in zip(worst.values.tolist(),
-                                                                                worst.indices.tolist())))  # fmt: skip
-    logger.info(f"per-window rel err: median {per_window.median():.4f}, min {per_window.min():.4f}")
-    for radius in ((1, 1, 1), (2, 2, 1), (1, 2, 2), (3, 3, 3)):
-        shim.WindowMask.geometry = ref_ops.RefinerWindowGeometry(REFINER_LATENT, (8, 4, 4), radius, REFINER_TAIL)
-        with torch.no_grad():
-            alt = torch_attn(x, *tok.ref_args()).float()
-        check(f"refiner_attention_diag[{layer_idx}] video rows vs radius {radius}", out[:nv], alt[:nv],
-              pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False)  # fmt: skip
-    shim.WindowMask.geometry = g
-    shim.WindowMask.full = True
-    try:
-        with torch.no_grad():
-            unmasked = torch_attn(x, *tok.ref_args()).float()
-    finally:
-        shim.WindowMask.full = False
-    check(f"refiner_attention_diag[{layer_idx}] vs unmasked reference", out, unmasked, pcc=ATTN_PCC, rmse=ATTN_RMSE,
-          asserted=False)  # fmt: skip
-    check(f"refiner_attention_diag[{layer_idx}] masked vs unmasked reference", expected, unmasked, pcc=ATTN_PCC,
-          rmse=ATTN_RMSE, asserted=False)  # fmt: skip
     check(f"refiner_attention[{'mm' if nm > 1 else 'single'}]", out, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE,
           tokens=tok.n, lowered=True)  # fmt: skip
 
@@ -467,8 +437,7 @@ def test_refiner_mlp(mesh_device):
     layout = _layout(mesh_device)
     tok = RefinerTokens(layout)
     x = torch.randn(tok.n, tr.HIDDEN, generator=gen)
-    with torch.no_grad():
-        expected = torch_mlp(x, tok.dispatcher).float()
+    expected = tok.call_ref(torch_mlp, x)
     mlp = tr.RefinerMLP(layout, num_modality=3)
     mlp.load_torch_state_dict(torch_mlp.state_dict())
     out = tok.to_host(mlp(tok.to_device(x, ttnn.float32), tok.masks))
@@ -491,8 +460,7 @@ def test_refiner_layer(mesh_device, layer_idx):
     in_dtype = ttnn.bfloat16 if layer_idx == 0 else ttnn.float32
     if layer_idx == 0:
         x = x.bfloat16()
-    with torch.no_grad():
-        expected = torch_layer(x, *tok.ref_args()).float()
+    expected = tok.call_ref(torch_layer, x)
     layer = tr.RefinerLayer(layout, layer_idx, k_chunk=tok.k_chunk, worker=tok.worker)
     layer.load_torch_state_dict(torch_layer.state_dict())
     out = tok.to_host(layer(tok.to_device(x, in_dtype), tok.rope, tok.masks, tok.routing, tok.rows.padded_len))
