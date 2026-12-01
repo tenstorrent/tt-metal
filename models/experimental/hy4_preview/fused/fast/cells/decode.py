@@ -94,6 +94,7 @@ class Decode:
         self.refs = {}
         self.rebased = []
         self.wrapped = False
+        self.imported = False
 
     def resident_sig(self):
         return len(self.memo)
@@ -102,6 +103,17 @@ class Decode:
         self.helper()
         if opts["memo"] and not self.wrapped:
             self._wrap()
+        if not self.imported:
+            # every module beside a kernels directory is imported NOW: a module first imported inside a build would
+            # name its kernels in the tree, not in the snapshot the build was pointed at
+            import importlib
+
+            self.imported = True
+            base = Path(tree()) / FUSED
+            for kernels in sorted(base.glob("*/kernels")):
+                for py in sorted(kernels.parent.glob("*.py")):
+                    if py.name != "__init__.py":
+                        importlib.import_module(f"{PKG}.{kernels.parent.name}.{py.stem}")
 
     def teardown(self):
         self.memo.clear()
@@ -163,16 +175,24 @@ class Decode:
         """Every module global of the model that is a path inside the tree's fused directory (or the zero-fill op's)
         -> the same path inside ``snap``. Returns how many were moved."""
         self._restore()
-        roots = [f"{tree()}/{FUSED}"]
+        for mod, attr, value in list(self._path_globals(snap)):
+            self.rebased.append((mod, attr, value))
+            setattr(mod, attr, type(value)(snap + str(value)[len(tree()) :]))
+        return len(self.rebased)
+
+    def _path_globals(self, snap):
+        """(module, name, value) of every module global that is a path inside the tree's fused directory and has a
+        twin in ``snap`` (none when ``snap`` is the tree itself: the cold twin)."""
+        root = f"{tree()}/{FUSED}"
+        if os.path.realpath(snap) == tree():
+            return
         for name, mod in list(sys.modules.items()):
             if mod is None or not name.startswith("models."):
                 continue
             for attr, value in list(vars(mod).items()):
                 text = str(value) if isinstance(value, (str, Path)) else None
-                if text and any(text.startswith(r) for r in roots) and os.path.exists(snap + text[len(tree()) :]):
-                    self.rebased.append((mod, attr, value))
-                    setattr(mod, attr, type(value)(snap + text[len(tree()) :]))
-        return len(self.rebased)
+                if text and text.startswith(root) and os.path.exists(snap + text[len(tree()) :]):
+                    yield mod, attr, value
 
     def _restore(self):
         for mod, attr, value in self.rebased:
@@ -273,6 +293,7 @@ class Decode:
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+            sec["late"] = sum(1 for _ in self._path_globals(snap))  # (paths still in the tree: imported in the build)
             self._restore()
             if model is not None:
                 try:
@@ -299,6 +320,8 @@ class Decode:
             f"(L1 still allocated a bank: {sec.get('l1_left')} B)"
             + ("; ms a pass " + ", ".join(f"{k}: {v:.3f}" for k, v in ms.items()) if ms else "")
         )
+        late = sec.get("late", 0)
+        assert not late, f"{tag}: {late} modules with paths into the tree were imported during the build (ask again)"
         assert not sec.get(
             "l1_left"
         ), f"{tag}: the released model left {sec['l1_left']} B a bank allocated in L1 (the log names holders)"
