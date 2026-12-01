@@ -16,6 +16,7 @@ from tt_llk_perf.metrics import quasar_l1_client_label
 from ttexalens.tt_exalens_lib import read_words_from_device, write_words_to_device
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture
+from .device_layout import device_constants
 from .llk_params import PerfRunType
 from .test_config import TestConfig
 
@@ -331,24 +332,23 @@ ROUTER_BANK_PREFIX = "ROUTER"
 LAUNCH_ZONE = "LAUNCH"
 
 
-def _parse_words(text: str, prefix: str) -> dict:
-    """{suffix: index} of the `constexpr std::uint32_t <prefix><suffix> = <literal>;` word offsets of counters.h."""
-    return {
-        name: int(value)
-        for name, value in re.findall(rf"{prefix}([A-Z0-9_]+)\s*=\s*(\d+)\s*;", text)
-    }
-
-
-_RISCV_WORD = _parse_words(_HEADER_TEXT, "RISCV_WORD_")
-_TILE_WORD = _parse_words(_HEADER_TEXT, "TILE_WORD_")
+# The word offsets inside a thread's RISC-V block and inside the launch block, from counters.h.
+_RISCV_WORD = device_constants("RISCV_WORD_")
+_TILE_WORD = device_constants("TILE_WORD_")
 _TILE_WORD_NOC_FLAG = _TILE_WORD["NOC_FLAG"]
 _TILE_WORD_NOC_SELECT = _TILE_WORD["NOC_SELECT"]
 _TILE_WORD_ROUTER_FLAG = _TILE_WORD["ROUTER_FLAG"]
 _TILE_WORD_ROUTER_SELECT = _TILE_WORD["ROUTER_SELECT"]
 _TILE_WORD_NOC_VALUES = _TILE_WORD["NOC_VALUES"]
-# counters.h: the router values follow the NoC values.
-_TILE_WORD_ROUTER_VALUES = (
-    _TILE_WORD_NOC_VALUES + TestConfig._PERF_COUNTERS_TILE_VALUE_WORDS
+_TILE_WORD_ROUTER_VALUES = _TILE_WORD["ROUTER_VALUES"]
+# The NoC byte totals the report keeps next to the raw counters (noc_metrics.NOC_METRIC_LABELS has their labels).
+NOC_BYTE_METRICS = (
+    "noc_bytes_in",
+    "noc_bytes_out",
+    "noc_issued_read_bytes",
+    "noc_issued_write_bytes",
+    "noc_served_read_bytes",
+    "noc_served_write_bytes",
 )
 
 
@@ -507,14 +507,21 @@ def parse_router_option(text: str, arch=None) -> int:
     return option
 
 
-def family_warnings(noc_groups, router_option, arch=None) -> list[str]:
-    """What a reader of the tile counters has to know before trusting the launch rows."""
+def family_warnings(riscv_events, noc_groups, router_option, arch=None) -> list[str]:
+    """What a reader of the family rows has to know before trusting them or the Tensix counters next to them."""
+    warnings = []
+    if riscv_events is not None:
+        warnings.append(
+            "--perf-riscv-pmc: the window's own instruction fetches add a few requests on the TDMA_BUNDLE RISC and TRISC "
+            "ports of each zone, so the L1 bundle utilisation of short zones is biased: compare them with the option off "
+            "when that matters."
+        )
     if noc_groups is None and router_option is None:
-        return []
-    warnings = [
+        return warnings
+    warnings.append(
         "The NoC and router counters of the LAUNCH rows include the host's polls of the tile: each poll is a slave read "
         "and a data word on NoC1 and, on Blackhole, a packet out of router 1."
-    ]
+    )
     if noc_groups is not None and _arch_name(arch).startswith("wormhole"):
         warnings.append(
             "On Wormhole --perf-noc-counters shifts some Tensix counter values by a few counts: compare them with the "
@@ -581,21 +588,23 @@ def decode_riscv_block(words, arch, thread: str, zone_name: str, token) -> list[
     return rows
 
 
-# A single thread run type captures the RISC-V monitor on its measured thread only (counters.h riscv_here).
-_RISCV_MEASURED_THREAD = {
-    PerfRunType.UNPACK_ISOLATE: 0,
-    PerfRunType.MATH_ISOLATE: 1,
-    PerfRunType.PACK_ISOLATE: 2,
-    PerfRunType.SFPU_ISOLATE: 3,
-}
+# Only Quasar has the SFPU TRISC.
+_RISCV_QUASAR_ONLY_THREADS = ("SFPU",)
 
 
 def riscv_threads_of(run_type, arch=None) -> list[int]:
-    """The TRISCs that leave a RISC-V monitor block in a launch of run_type: the measured one, or every TRISC."""
-    if run_type in _RISCV_MEASURED_THREAD:
-        return [_RISCV_MEASURED_THREAD[run_type]]
+    """The TRISCs that leave a RISC-V monitor block in a launch of run_type: a single thread run type (counters.h
+    is_single_thread_runtype) captures its measured thread only, named by the run type, any other every TRISC.
+    """
+    measured = getattr(run_type, "name", "").removesuffix("_ISOLATE")
+    if measured in RISCV_THREAD_NAMES:
+        return [RISCV_THREAD_NAMES.index(measured)]
     arch = arch if arch is not None else get_chip_architecture()
-    return list(range(4 if _arch_name(arch) == "quasar" else 3))
+    return [
+        thread
+        for thread, name in enumerate(RISCV_THREAD_NAMES)
+        if _arch_name(arch) == "quasar" or name not in _RISCV_QUASAR_ONLY_THREADS
+    ]
 
 
 def read_riscv_counters(
@@ -658,11 +667,7 @@ def decode_tile_block(words, arch, noc_groups, router_option, token) -> list[dic
             for counter, value in decoded["counts"][noc].items():
                 rows.append(family_row(zone, bank, counter, -1, float("nan"), value))
             for metric, value in decoded["metrics"][noc].items():
-                if (
-                    value is not None
-                    and "bytes" in metric
-                    and not metric.endswith("_ratio")
-                ):
+                if value is not None and metric in NOC_BYTE_METRICS:
                     rows.append(family_row(zone, bank, metric, -1, float("nan"), value))
     if router_option is not None:
         _slot_complete(
@@ -715,19 +720,22 @@ def read_family_counters(
     zones: int = 0,
     token: int | None = None,
     run_type: PerfRunType | None = None,
+    tile_counters: bool = True,
 ) -> pd.DataFrame:
     """Rows of the optional families the build compiled in (TestConfig.PERF_*), in the layout of read_counters. Empty
-    when none is on."""
+    when none is on. tile_counters False leaves out the launch rows, for a launch that is not the one reported.
+    """
     rows = []
     if TestConfig.PERF_RISCV_EVENTS is not None:
         rows += read_riscv_counters(
             location, zones, token, threads=riscv_threads_of(run_type)
         )
-    rows += read_tile_counters(
-        location,
-        zones,
-        token,
-        TestConfig.PERF_NOC_GROUPS,
-        TestConfig.PERF_ROUTER_OPTION,
-    )
+    if tile_counters:
+        rows += read_tile_counters(
+            location,
+            zones,
+            token,
+            TestConfig.PERF_NOC_GROUPS,
+            TestConfig.PERF_ROUTER_OPTION,
+        )
     return pd.DataFrame(rows)

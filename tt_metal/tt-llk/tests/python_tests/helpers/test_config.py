@@ -56,6 +56,7 @@ from .device import (
     set_tensix_soft_reset,
     soft_reset_bits,
 )
+from .device_layout import device_constant
 from .device_print import aux_size_for
 from .format_config import (
     BLACKHOLE_DATA_FORMAT_ENUM_VALUES,
@@ -92,20 +93,6 @@ from .test_variant_parameters import (
 from .utils import create_directories, run_shell_command
 
 TEMP_DIR = Path(tempfile.gettempdir())
-
-_PERF_HEADER_TEXT = (
-    Path(__file__).resolve().parents[2] / "helpers" / "include" / "perf.h"
-).read_text()
-
-
-def _perf_define(name: str) -> int:
-    """One `#define <name> <literal>` of the device-side perf.h, so the host layout cannot drift from it."""
-    match = re.search(
-        rf"#define\s+{name}\s+(0[xX][0-9a-fA-F]+|\d+)\b", _PERF_HEADER_TEXT
-    )
-    if match is None:
-        raise RuntimeError(f"{name} not found in perf.h")
-    return int(match.group(1), 0)
 
 
 class ProfilerBuild(Enum):
@@ -279,57 +266,41 @@ class TestConfig:
         0x16D000,  # Pack
     ]
 
-    # Performance counter L1 layout: sizes and base from perf.h, zone count from counters.h.
-    # Shared config (512 B) at base, then 8 zones of 700 B (cycles, counts, sync, RISC-V blocks), the launch word and
-    # the launch block: 6388 B in all, below the profiler region at 0x16AFF0.
-    PERF_COUNTERS_BASE_ADDR: ClassVar[int] = _perf_define("PERF_COUNTERS_BASE_ADDR")
-    PERF_COUNTERS_MAX_ZONES: ClassVar[int] = 8  # Max zones (must match counters.h)
-    _PERF_COUNTERS_CONFIG_WORDS: ClassVar[int] = _perf_define(
+    # Performance counter L1 layout, every value read from perf.h and counters.h (device_layout.py).
+    PERF_COUNTERS_BASE_ADDR: ClassVar[int] = device_constant("PERF_COUNTERS_BASE_ADDR")
+    PERF_COUNTERS_MAX_ZONES: ClassVar[int] = device_constant("PERF_COUNTERS_MAX_ZONES")
+    _PERF_COUNTERS_CONFIG_WORDS: ClassVar[int] = device_constant(
         "PERF_COUNTERS_CONFIG_WORDS"
     )
-    _PERF_COUNTERS_DATA_WORDS: ClassVar[int] = _perf_define("PERF_COUNTERS_DATA_WORDS")
-    _PERF_COUNTERS_BANK_CYCLES_WORDS: ClassVar[int] = _perf_define(
+    _PERF_COUNTERS_BANK_CYCLES_WORDS: ClassVar[int] = device_constant(
         "PERF_COUNTERS_BANK_CYCLES_WORDS"
     )
-    _PERF_COUNTERS_RISCV_THREADS: ClassVar[int] = _perf_define(
-        "PERF_COUNTERS_RISCV_THREADS"
-    )
-    _PERF_COUNTERS_RISCV_THREAD_WORDS: ClassVar[int] = _perf_define(
+    _PERF_COUNTERS_RISCV_THREAD_WORDS: ClassVar[int] = device_constant(
         "PERF_COUNTERS_RISCV_THREAD_WORDS"
     )
-    _PERF_COUNTERS_TILE_VALUE_WORDS: ClassVar[int] = _perf_define(
+    _PERF_COUNTERS_TILE_VALUE_WORDS: ClassVar[int] = device_constant(
         "PERF_COUNTERS_TILE_VALUE_WORDS"
     )
 
-    # Shared config region
+    # Shared config region, then the per-zone blocks: bank cycles, counter counts, sync, RISC-V monitor blocks.
     PERF_COUNTERS_CONFIG_ADDR: ClassVar[int] = PERF_COUNTERS_BASE_ADDR
-    PERF_COUNTERS_ZONES_BASE: ClassVar[int] = (
-        PERF_COUNTERS_BASE_ADDR + _PERF_COUNTERS_CONFIG_WORDS * 4
+    PERF_COUNTERS_ZONES_BASE: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_ZONES_BASE"
     )
+    _PERF_COUNTERS_ZONE_DATA_BYTES: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_ZONE_DATA_BYTES"
+    )
+    _PERF_COUNTERS_RISCV_ZONE_OFFSET: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_RISCV_ZONE_OFFSET"
+    )
+    PERF_COUNTERS_ZONE_SIZE: ClassVar[int] = device_constant("PERF_COUNTERS_ZONE_SIZE")
 
-    # Per-zone data layout: [bank_cycles (5)][counter_counts (DATA_WORDS)][sync (1) + pad][RISC-V monitor blocks]
-    _PERF_COUNTERS_ZONE_DATA_BYTES: ClassVar[int] = (
-        _PERF_COUNTERS_BANK_CYCLES_WORDS + _PERF_COUNTERS_DATA_WORDS
-    ) * 4  # 532 B = 20 (cycles) + 512 (counts)
-    _PERF_COUNTERS_RISCV_ZONE_OFFSET: ClassVar[int] = (
-        _PERF_COUNTERS_ZONE_DATA_BYTES + 40
+    # Quasar's launch word follows the zone blocks, and the tile counters' launch block follows the launch word.
+    _PERF_COUNTERS_QUASAR_COUNTED_ZONES: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_LAUNCH_WORD_ADDR"
     )
-    _PERF_COUNTERS_RISCV_BYTES: ClassVar[int] = (
-        _PERF_COUNTERS_RISCV_THREADS * _PERF_COUNTERS_RISCV_THREAD_WORDS * 4
-    )
-
-    # Size of one full zone block (data + sync/pad + RISC-V monitor blocks)
-    PERF_COUNTERS_ZONE_SIZE: ClassVar[int] = (
-        _PERF_COUNTERS_RISCV_ZONE_OFFSET + _PERF_COUNTERS_RISCV_BYTES
-    )
-
-    # counters.h PERF_COUNTERS_LAUNCH_WORD_ADDR, Quasar's launch word: the word after the zone blocks.
-    _PERF_COUNTERS_QUASAR_COUNTED_ZONES: ClassVar[int] = (
-        PERF_COUNTERS_ZONES_BASE + PERF_COUNTERS_MAX_ZONES * PERF_COUNTERS_ZONE_SIZE
-    )
-    # counters.h PERF_COUNTERS_LAUNCH_BLOCK_ADDR: the tile counters BRISC reads around a launch.
-    PERF_COUNTERS_LAUNCH_BLOCK_ADDR: ClassVar[int] = (
-        _PERF_COUNTERS_QUASAR_COUNTED_ZONES + 4
+    PERF_COUNTERS_LAUNCH_BLOCK_ADDR: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_LAUNCH_BLOCK_ADDR"
     )
     # counters.h LAUNCH_TOKEN_SHIFT: the launch word's token sits above the zone bits (the sync word's above its flag).
     _LAUNCH_TOKEN_SHIFT: ClassVar[int] = 8

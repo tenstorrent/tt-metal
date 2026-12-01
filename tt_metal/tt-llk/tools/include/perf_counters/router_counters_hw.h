@@ -15,13 +15,11 @@
 namespace llk::perf::router
 {
 
-#if !defined(ARCH_WORMHOLE) && !defined(ARCH_WORMHOLE_B0)
 // Plain load of the tile's own router register; on Blackhole it returns the low word.
 inline std::uint32_t read(std::uint32_t noc, std::uint32_t bank_offset, std::uint32_t vc)
 {
     return *reinterpret_cast<volatile std::uint32_t*>(ROUTER_REGS_BASE + noc * ROUTER_NOC_STRIDE + bank_offset + vc * ROUTER_VC_STRIDE);
 }
-#endif
 
 // Delta false stores the readings of the selected banks and channels, NoC 0 first, banks in table order, a bank's channels
 // added up unless the option keeps them apart; true turns the stored ones into deltas modulo 2^32. values may be volatile.
