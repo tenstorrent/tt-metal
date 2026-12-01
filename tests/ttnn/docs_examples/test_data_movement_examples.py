@@ -78,6 +78,16 @@ def test_permute(device):
     logger.debug(f"Permuted Tensor Shape: {permuted_tensor.shape}")  # Shape([1, 1, 32, 64])
 
 
+def test_copy(device):
+    # Create a tensor to copy from and a tensor of the same shape and layout to copy into
+    input_a = ttnn.rand((1, 1, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    input_b = ttnn.zeros((1, 1, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    # Copy the values of input_a into input_b
+    output = ttnn.copy(input_a, input_b)
+    logger.debug(f"Copied Tensor Shape: {output.shape}")  # Shape([1, 1, 64, 32])
+
+
 def test_reshape(device):
     # Create a tensor to reshape
     input_tensor = torch.arange(4, dtype=torch.bfloat16)
@@ -296,6 +306,16 @@ def test_gather(device):
     # Gather elements along dimension 1 using the index tensor
     gathered_tensor = ttnn.gather(ttnn_input, 1, index=ttnn_index)
     logger.debug(f"Gathered Tensor Shape: {gathered_tensor.shape}")  # Shape([4, 2])
+
+
+def test_stack(device):
+    # Create two tensors of the same shape
+    tensor1 = ttnn.rand((2, 2), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, seed=1)
+    tensor2 = ttnn.rand((2, 2), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, seed=2)
+
+    # Stack them along a new dimension 1
+    stacked_tensor = ttnn.stack([tensor1, tensor2], dim=1)
+    logger.debug(f"Stacked Tensor Shape: {stacked_tensor.shape}")  # Shape([2, 2, 2])
 
 
 def test_sort(device):
