@@ -82,6 +82,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/blaze/named_kernel_args.hpp
     api/tt-metalium/experimental/metal2_host_api/advanced_options.hpp
     api/tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp
+    api/tt-metalium/experimental/metal2_host_api/fabric_mux_spec.hpp
     api/tt-metalium/workload/utils/arg_value.hpp
     api/tt-metalium/workload/specification/compute_hardware_config.hpp
     api/tt-metalium/workload/specification/data_movement_hardware_config.hpp
