@@ -885,7 +885,10 @@ class IhcSite:
             )
             # (the compute part built for size: kernels/ihc_site.cpp; read when the program is built)
             + ([("HY4_IHC_OPT_SIZE", os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))] if os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")) else [])
-            + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else []),
+            + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else [])
+            # HY4_SITE_ROWS4=1: A MEASUREMENT ONLY (kernels/ihc_site.cpp HY4_IHC_ROWS4): every site program without its
+            # sweeps of token rows 4..7 (rows 4..7 of x, y, the streams and the pages are then NOT results)
+            + ([("HY4_IHC_ROWS4", "1")] if os.environ.get("HY4_SITE_ROWS4") == "1" else []),
         )
         semaphores = [
             ttnn.SemaphoreDescriptor(int(SEM_PART), ttnn.CoreType.WORKER, self.grid, 0),

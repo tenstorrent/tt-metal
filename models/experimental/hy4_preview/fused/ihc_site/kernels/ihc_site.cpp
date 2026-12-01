@@ -740,6 +740,16 @@ void kernel_main() {
 
 // One SFPU sweep addressed from DEST slot 0 (the sweeps address every slot themselves).
 #define IHC_SFPU(...) MATH((_llk_math_eltwise_unary_sfpu_params_(__VA_ARGS__, 0, VectorMode::RC_custom)))
+// HY4_IHC_ROWS4 (op.py: HY4_SITE_ROWS4=1): A MEASUREMENT ONLY. The sweeps of token rows 4..7 (the G = 1 half of every
+// sweep that is one per token-row group; the G = 1 half INSIDE the sweeps that do both, ihc_sfpu.hpp) are left out:
+// what a site for a pass whose rows in use are 0..3 would cost. Token rows 0..3 of everything are the same
+// arithmetic in the same order; token rows 4..7 of x, y, the streams, the coefficient, statistic and chain pages are
+// whatever DEST and the tensors held. Every wait, exchange, multicast, page count and NoC write is unchanged.
+#ifdef HY4_IHC_ROWS4
+#define IHC_SFPU_G1(...)
+#else
+#define IHC_SFPU_G1(...) IHC_SFPU(__VA_ARGS__)
+#endif
 // Hand DEST back to the math thread without clearing it: the coefficient and constant pages and the running sums
 // live there for the whole program.
 #define IHC_RELEASE() PACK((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false>()))
@@ -960,7 +970,7 @@ void kernel_main() {
             unpack_pages(4);
             copy_streams(b);
             IHC_SFPU(ihc::xf_rows<0>);
-            IHC_SFPU(ihc::xf_rows<1>);
+            IHC_SFPU_G1(ihc::xf_rows<1>);
             // the 8 G pages of the batch, 4 at a time: streams pages 4 b + 2 r, 4 b + 2 r + 1, both row groups
             copy_block(cb_w, 8 * b);
             gf_sweeps();
@@ -970,9 +980,9 @@ void kernel_main() {
         }
         // this core's partial: the tail's A and Gram with the products with F added on their lanes
         IHC_SFPU(ihc::lanes_of<ihc::U_PACC2, 8, ihc::U_PART, ihc::U_PART>);
-        IHC_SFPU(ihc::lanes_of<ihc::U_PACC2 + 8, 8, ihc::U_PART + 4, ihc::U_PART + 4>);
+        IHC_SFPU_G1(ihc::lanes_of<ihc::U_PACC2 + 8, 8, ihc::U_PART + 4, ihc::U_PART + 4>);
         IHC_SFPU(ihc::lanes_of<ihc::U_XF, 5, ihc::U_PART + 3, -1>);
-        IHC_SFPU(ihc::lanes_of<ihc::U_XF + 16, 5, ihc::U_PART + 7, -1>);
+        IHC_SFPU_G1(ihc::lanes_of<ihc::U_XF + 16, 5, ihc::U_PART + 7, -1>);
         IHC_SFPU(ihc::save_post);
         tile_regs_commit();
         pack_page(5, cb_part);
@@ -992,16 +1002,16 @@ void kernel_main() {
                 }
             }
             IHC_SFPU(ihc::split_sum<K, 0>);
-            IHC_SFPU(ihc::split_sum<K, 1>);
+            IHC_SFPU_G1(ihc::split_sum<K, 1>);
             MATH((ckernel::sfpu::sqrt_init<false>()));
             IHC_SFPU(ihc::split_norm<0>);
-            IHC_SFPU(ihc::split_norm<1>);
+            IHC_SFPU_G1(ihc::split_norm<1>);
             MATH((ckernel::sfpu::sfpu_reciprocal_init<false>()));
             IHC_SFPU(ihc::param_sigmoid);
             IHC_SFPU(ihc::param_broadcast);
             MATH((ckernel::sfpu::sqrt_init<false>()));
             IHC_SFPU(ihc::split_stat<0>);
-            IHC_SFPU(ihc::split_stat<1>);
+            IHC_SFPU_G1(ihc::split_stat<1>);
             tile_regs_commit();
             pack_page(6, cb_coef_out);
             cb_pop_front(cb_xchg, xchg_n);
@@ -1036,7 +1046,7 @@ void kernel_main() {
                 cb_pop_front(cb_coef2, 1);
             }
             IHC_SFPU(ihc::xn_rows<0>);
-            IHC_SFPU(ihc::xn_rows<1>);
+            IHC_SFPU_G1(ihc::xn_rows<1>);
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_xn);
@@ -1063,7 +1073,7 @@ void kernel_main() {
             unpack_pages(4);
             copy_streams(b);
             IHC_SFPU(ihc::post_saved<0>);
-            IHC_SFPU(ihc::post_saved<1>);
+            IHC_SFPU_G1(ihc::post_saved<1>);
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_xout);
@@ -1096,7 +1106,7 @@ void kernel_main() {
             unpack_pages(4);
             copy_streams(b);
             IHC_SFPU(ihc::post_rows<0, do_pre>);
-            IHC_SFPU(ihc::post_rows<1, do_pre>);
+            IHC_SFPU_G1(ihc::post_rows<1, do_pre>);
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t k = 0; k < 4; ++k) {
@@ -1114,7 +1124,7 @@ void kernel_main() {
             tile_regs_acquire();
             copy_streams(b);
             IHC_SFPU(ihc::ss_rows<0>);
-            IHC_SFPU(ihc::ss_rows<1>);
+            IHC_SFPU_G1(ihc::ss_rows<1>);
             tile_regs_commit();
             tile_regs_wait();
             IHC_RELEASE();
@@ -1150,7 +1160,7 @@ void kernel_main() {
             proj_terms_sweeps();
         }
         IHC_SFPU(ihc::lanes_of<ihc::U_PACC2, 8, ihc::U_PART, -1>);
-        IHC_SFPU(ihc::lanes_of<ihc::U_PACC2 + 8, 8, ihc::U_PART + 2, -1>);
+        IHC_SFPU_G1(ihc::lanes_of<ihc::U_PACC2 + 8, 8, ihc::U_PART + 2, -1>);
         IHC_SFPU(ihc::partial_cells_terms);
 #else
             IHC_SFPU(ihc::proj_page<0>);
@@ -1260,7 +1270,7 @@ void kernel_main() {
                 }
             }
             IHC_SFPU(ihc::mix_rows<0>);
-            IHC_SFPU(ihc::mix_rows<1>);
+            IHC_SFPU_G1(ihc::mix_rows<1>);
             tile_regs_commit();
             tile_regs_wait();
             pack_tile<true>(4, cb_y, b);
@@ -1310,7 +1320,7 @@ void kernel_main() {
                 copy_tile(cb_stat_in, 0, 5);  // stays in DEST for the other pages
             }
             IHC_SFPU(ihc::norm_rows<0>);
-            IHC_SFPU(ihc::norm_rows<1>);
+            IHC_SFPU_G1(ihc::norm_rows<1>);
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_xn);
@@ -1340,10 +1350,10 @@ void kernel_main() {
             IHC_SFPU(ihc::gram_rows<0, 1>);
             IHC_SFPU(ihc::gram_rows<0, 2>);
             IHC_SFPU(ihc::gram_rows<0, 3>);
-            IHC_SFPU(ihc::gram_rows<1, 0>);
-            IHC_SFPU(ihc::gram_rows<1, 1>);
-            IHC_SFPU(ihc::gram_rows<1, 2>);
-            IHC_SFPU(ihc::gram_rows<1, 3>);
+            IHC_SFPU_G1(ihc::gram_rows<1, 0>);
+            IHC_SFPU_G1(ihc::gram_rows<1, 1>);
+            IHC_SFPU_G1(ihc::gram_rows<1, 2>);
+            IHC_SFPU_G1(ihc::gram_rows<1, 3>);
         }
         for (uint32_t t = 0; t < px; ++t) {
             // the streams page into slot 4, the next site's four fn pages of it into slots 0..3; G of the page
@@ -1354,7 +1364,7 @@ void kernel_main() {
             copy_block(cb_tw, 4 * t);
             proj_terms_sweeps();
             IHC_SFPU(ihc::g_page<0>);
-            IHC_SFPU(ihc::g_page<1>);
+            IHC_SFPU_G1(ihc::g_page<1>);
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_tg);
@@ -1365,11 +1375,11 @@ void kernel_main() {
         }
         // the partials page behind G: A on its lanes, the Gram's rows, a zero cell for the products with F
         IHC_SFPU(ihc::lanes_of<ihc::U_PACC2, 8, ihc::U_PART, -1>);
-        IHC_SFPU(ihc::lanes_of<ihc::U_PACC2 + 8, 8, ihc::U_PART + 4, -1>);
+        IHC_SFPU_G1(ihc::lanes_of<ihc::U_PACC2 + 8, 8, ihc::U_PART + 4, -1>);
         IHC_SFPU(ihc::lanes_of<ihc::U_GRAM0, 8, ihc::U_PART + 1, -1>);
         IHC_SFPU(ihc::lanes_of<ihc::U_GRAM0 + 8, 8, ihc::U_PART + 2, -1>);
-        IHC_SFPU(ihc::lanes_of<ihc::U_GRAM1, 8, ihc::U_PART + 5, -1>);
-        IHC_SFPU(ihc::lanes_of<ihc::U_GRAM1 + 8, 8, ihc::U_PART + 6, -1>);
+        IHC_SFPU_G1(ihc::lanes_of<ihc::U_GRAM1, 8, ihc::U_PART + 5, -1>);
+        IHC_SFPU_G1(ihc::lanes_of<ihc::U_GRAM1 + 8, 8, ihc::U_PART + 6, -1>);
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(cb_tg);

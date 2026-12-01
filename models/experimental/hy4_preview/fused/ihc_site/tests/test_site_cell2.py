@@ -73,6 +73,51 @@ SAMPLES = int(os.environ.get("HY4_SITE_CELL2_SAMPLES", "9"))
 GOLDEN = os.environ.get("HY4_SITE_CELL2_GOLDEN", "")
 SAVE = os.environ.get("HY4_SITE_CELL2_SAVE", "0") == "1"
 TENSORS = ("x1", "x2", "xn", "y", "streams", "coef", "stat", "chain")
+# HY4_SITE_ROWS4=1 (op.py; A MEASUREMENT ONLY: the sites without their sweeps of token rows 4..7): the state is compared
+# with the saved run's on TOKEN ROWS 0..3 only (rows0_masks), and what differs elsewhere is counted and said.
+ROWS4 = os.environ.get("HY4_SITE_ROWS4") == "1"
+
+
+def rows0_masks(c, state):
+    """Per tensor of TENSORS a bool mask of its values that belong to token rows 0..3 (the G = 0 cells of
+    kernels/ihc_sfpu.hpp) or to no token row at all (constants, weights): what a site without its sweeps of token
+    rows 4..7 must still leave as the full site does.
+      x1, x2      [8, 32] BF16 row tiles (256 values: 8 rows x 16 columns, twice): the first 4 rows of each half
+      xn, y, streams   page matrices [32, .]: matrix row R is token row R % 8
+      coef        cell 2 o + g and every cell of the slot's second half is lane set g: the even columns
+      stat        1 / RMS of token rows 0..3: unit 0 of each core's page (rows 0..3, the even columns of face 0); the
+                  rest of the page is what DEST held (nobody reads it)
+      chain       per core [constants | py norm-weight pages | 4 px pages]: the last as U's tail leaves it: G pages
+                  2 t + g (g = 0: whole), the partials page 2 px (face 1, units 0..3: matrix rows 0..7, columns
+                  16..31), then the rest of fn^T (whole)."""
+    site = c.site
+    K, px, py = site.K, site.px, site.py
+    masks = {}
+    for name in ("x1", "x2"):
+        t = state[name]
+        v = torch.arange(t.shape[-1])
+        masks[name] = (((v % 128) // 16) < 4).expand(t.shape).clone()
+    for name in ("xn", "y", "streams"):
+        t = state[name]
+        r = torch.arange(t.shape[-2])
+        masks[name] = ((r % 8) < 4)[:, None].expand(t.shape).clone()
+    t = state["coef"]
+    masks["coef"] = (torch.arange(t.shape[-1]) % 2 == 0).expand(t.shape).clone()
+    t = state["stat"]
+    col = torch.arange(t.shape[-1])
+    row = torch.arange(t.shape[-2])
+    masks["stat"] = ((row < 4)[:, None] & ((col % 32 < 16) & (col % 2 == 0))[None, :]).expand(t.shape).clone()
+    t = state["chain"]
+    pages = site.chain_bytes() // 4096
+    assert t.shape[-1] == 32 * K * pages and pages == 1 + py + 4 * px, (tuple(t.shape), K, pages)
+    col = torch.arange(t.shape[-1])
+    row = torch.arange(t.shape[-2])
+    q = (col // 32) % pages - (1 + py)  # the page of the last region (negative: constants, norm weight)
+    in_page = col % 32
+    whole = (q < 0) | ((q < 2 * px) & (q % 2 == 0)) | (q > 2 * px)
+    part = (q == 2 * px) & (in_page >= 16)
+    masks["chain"] = (whole[None, :] | (part[None, :] & (row < 8)[:, None])).expand(t.shape).clone()
+    return masks
 
 
 def inputs():
@@ -238,8 +283,9 @@ def _bits(t):
     return t
 
 
-def against_saved(label, name, state):
-    """True when everything the cycles left is the saved run's in every bit (or was saved now)."""
+def against_saved(label, name, state, c=None):
+    """True when everything the cycles left is the saved run's in every bit (or was saved now). HY4_SITE_ROWS4=1 (with
+    ``c``): true when the values of token rows 0..3 are (rows0_masks)."""
     assert GOLDEN, "HY4_SITE_CELL2_GOLDEN is not set"
     assert (state["status"], state["gather"]) == (0, 0), f"{label}: status {state['status']:#x} gather {state['gather']:#x}"
     got = {k: state[k].detach().clone() for k in TENSORS}
@@ -251,6 +297,26 @@ def against_saved(label, name, state):
         logger.info(f"HY4_SITE_CELL2 {label}: the state saved to {path}")
         return True
     ref = torch.load(path)
+    if ROWS4:
+        assert c is not None and not SAVE
+        masks = rows0_masks(c, got)
+        counts, rest = {}, {}
+        for k in TENSORS:
+            assert ref[k].dtype == got[k].dtype and ref[k].shape == got[k].shape, (k, ref[k].dtype, got[k].dtype)
+            differ = _bits(ref[k]) != _bits(got[k])
+            counts[k] = int((differ & masks[k]).sum())
+            rest[k] = (int((differ & ~masks[k]).sum()), int((~masks[k]).sum()))
+        finite = {k: bool(torch.isfinite(got[k].float()).all()) for k in TENSORS}
+        logger.info(
+            f"HY4_SITE_CELL2 {label} [HY4_SITE_ROWS4: token rows 0..3 against the saved run's]: values of token rows "
+            "0..3 that differ in a bit: "
+            + ", ".join(f"{k} {counts[k]} of {int(masks[k].sum())}" for k in TENSORS)
+            + "; the other values (token rows 4..7, scratch) that differ: "
+            + ", ".join(f"{k} {rest[k][0]} of {rest[k][1]}" for k in TENSORS)
+            + "; not finite: "
+            + (", ".join(k for k in TENSORS if not finite[k]) or "none")
+        )
+        return not any(counts.values())
     counts = {}
     for k in TENSORS:
         assert ref[k].dtype == got[k].dtype and ref[k].shape == got[k].shape, (k, ref[k].dtype, got[k].dtype)
@@ -291,7 +357,7 @@ def test_site_cell2(device):
         return
     ttnn.synchronize_device(device)
     cycles = 1
-    ok = against_saved(f"{cycles} cycle", f"site_cell2_n{cycles}", read_state(c))
+    ok = against_saved(f"{cycles} cycle", f"site_cell2_n{cycles}", read_state(c), c)
     if not SINGLES:
         assert ok, "the cycle's state is not the saved run's in every bit"
         return
@@ -325,7 +391,7 @@ def test_site_cell2(device):
             ttnn.release_trace(device, tid_f)
     finally:
         ttnn.release_trace(device, tid)
-    ok = against_saved(f"{cycles} cycles", f"site_cell2_n{cycles}", read_state(c)) and ok
+    ok = against_saved(f"{cycles} cycles", f"site_cell2_n{cycles}", read_state(c), c) and ok
     logger.info(
         f"HY4_SITE_CELL2 x staged, us after the root writer's start (median of {SAMPLES} samples of {SINGLES} single "
         f"replays): U {med([v[0] for v in staged]):.3f} (singles {min(v[2] for v in staged):.2f} .. "
