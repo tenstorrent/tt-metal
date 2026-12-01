@@ -47,7 +47,7 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         recurrence of gated-DeltaNet decode (T = 1) and speculative verify (T = K + 1), one program per call, the
         state carried on-core across the T tokens. One Tensix core per (batch row, value head) in this build.
 
-        Per token t and value head hv, which reads key head hv // (HV // H), with S the fp32 state [K, V]:
+        Per token t and value head hv, which reads key head hv // (HV // H), with S the fp32 state [K, V]::
 
             q̂ = q / sqrt(sum(q²) + ε), k̂ = k / sqrt(sum(k²) + ε)   use_qk_l2norm_in_kernel; ε = 1e-6 INSIDE the root;
                                                                    otherwise q̂ = q and k̂ = k (the caller normalised)
