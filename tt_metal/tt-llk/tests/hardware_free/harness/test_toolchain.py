@@ -176,6 +176,32 @@ def test_a_session_without_a_toolchain_fails_only_where_it_compiles(
         TestConfig.require_toolchain()
 
 
+@pytest.mark.parametrize("mode", [BuildMode.CONSUME, BuildMode.DEFAULT])
+def test_a_session_that_may_never_compile_starts_with_a_compiler_it_cannot_use(
+    session, monkeypatch, warnings, mode
+):
+    """A consumer and host-only tests never run the compiler; an old one is theirs to hear of, not to stop on."""
+    old = _sfpi(session / "old", OLDER)
+    monkeypatch.setattr(TestConfig, "SFPI_ROOT", old)
+    monkeypatch.setattr(TestConfig, "GXX", str(old / "compiler/bin/riscv-tt-elf-g++"))
+    monkeypatch.setattr(TestConfig, "BUILD_MODE", mode)
+
+    TestConfig.check_toolchain()
+    assert len(warnings) == 1 and "older than" in warnings[0]
+    assert not (session / "artefacts/sfpi.version").exists()
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        RuntimeError, match="older than"
+    ):
+        TestConfig.require_toolchain()
+
+    # A producer compiles for certain: it is stopped before it starts.
+    monkeypatch.setattr(TestConfig, "BUILD_MODE", BuildMode.PRODUCE)
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        RuntimeError, match="older than"
+    ):
+        TestConfig.check_toolchain()
+
+
 def test_a_consumer_reports_elfs_of_another_release(session, monkeypatch, warnings):
     """Consuming never rebuilds, so nothing else would notice ELFs left by an earlier toolchain."""
     built_with = session / "artefacts/sfpi.version"
@@ -208,3 +234,26 @@ def test_installer_does_not_replace_a_directory_that_is_not_sfpi(tmp_path):
 
     assert result.returncode != 0 and "not an SFPI install" in result.stderr
     assert (tmp_path / "work/notes.txt").read_text() == "keep me"
+
+
+def test_installer_runs_from_a_checkout_path_with_a_space(tmp_path):
+    """``sfpi-info.sh`` reads ``sfpi-version`` through an unquoted ``$0``, as the stand-in here does."""
+    tests = tmp_path / "a checkout/tests"
+    tests.mkdir(parents=True)
+    (tests / "install_sfpi.sh").symlink_to(LLK_ROOT / "tests/install_sfpi.sh")
+    (tests / "sfpi-version").write_text(f"sfpi_version={NEWER}\n")
+    info = tests / "sfpi-info.sh"
+    info.write_text(
+        '#!/bin/sh\n. $(dirname $0)/sfpi-version\necho "sfpi_version=$sfpi_version sfpi_hash="\n'
+    )
+    info.chmod(0o755)
+    # Installed already, so the run ends before anything is downloaded.
+    (tests / "sfpi").mkdir()
+    (tests / "sfpi/sfpi.version").write_text(f"{NEWER}\n")
+
+    result = subprocess.run(
+        ["bash", "./install_sfpi.sh"], cwd=tests, capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert f"already at the correct version: {NEWER}" in result.stdout

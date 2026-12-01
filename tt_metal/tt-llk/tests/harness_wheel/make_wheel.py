@@ -86,6 +86,13 @@ RUNTIME_REQUIREMENTS = {
 
 # Zip's earliest timestamp: a fixed one keeps the archive a function of its contents.
 _ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
+# One Unix mode for every file, rw-r--r--, for the same reason; zip keeps it in the high half of external_attr.
+_ZIP_FILE_MODE = 0o644
+_ZIP_UNIX_MODE_SHIFT = 16
+
+_SHA1_HEX_DIGITS = 40
+# How much of the commit a development build's version carries.
+_COMMIT_HEX_DIGITS = 12
 
 
 def _in(directory: Path) -> dict:
@@ -157,10 +164,10 @@ class Version(NamedTuple):
 
     @property
     def local(self) -> str:
-        # Commit time first, so builds of one number order by it; then the first 12 hex digits of the SHA-1.
+        # Commit time first, so builds of one number order by it; then the abbreviated SHA-1.
         stamp = time.strftime("%Y%m%d%H%M", time.gmtime(self.committed))
-        commit = self.commit >> 4 * (40 - 12)
-        return f"{stamp}.g{commit:012x}{'.dirty' if self.dirty else ''}"
+        commit = f"{self.commit:0{_SHA1_HEX_DIGITS}x}"[:_COMMIT_HEX_DIGITS]
+        return f"{stamp}.g{commit}{'.dirty' if self.dirty else ''}"
 
     def __str__(self) -> str:
         return self.public if self.release else f"{self.public}+{self.local}"
@@ -250,7 +257,7 @@ def build_wheel(out_dir: Path, version: Version, llk_root: Path = LLK_ROOT) -> P
     with zipfile.ZipFile(wheel, "w") as archive:
         for name, data in sorted(entries.items()):
             info = zipfile.ZipInfo(str(name), date_time=_ZIP_TIMESTAMP)
-            info.external_attr = 0o644 << 16
+            info.external_attr = _ZIP_FILE_MODE << _ZIP_UNIX_MODE_SHIFT
             archive.writestr(info, data)
     return wheel
 

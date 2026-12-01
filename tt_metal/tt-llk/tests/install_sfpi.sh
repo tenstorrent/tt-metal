@@ -28,7 +28,9 @@ usage() {
 }
 
 main() {
-    local dest="$SCRIPT_DIR/sfpi"
+    local default_dest
+    default_dest="$(realpath -m -- "$SCRIPT_DIR/sfpi")"
+    local dest="$default_dest"
     while [[ "$#" -gt 0 ]]; do
         case $1 in
             --dest)
@@ -44,6 +46,11 @@ main() {
         esac
         shift
     done
+    # Absolute: the harness resolves LLK_SFPI_ROOT against its own working directory, not this one.
+    if ! dest="$(realpath -m -- "$dest")"; then
+        echo "ERROR: Cannot resolve the destination '$dest'" >&2
+        exit 1
+    fi
 
     # The destination is replaced as a whole, so it must be absent, empty, or an SFPI install already.
     if [[ -e "$dest" && ! -f "$dest/sfpi.version" && ! -f "$dest/$COMPILER" ]] &&
@@ -58,8 +65,10 @@ main() {
         exit 1
     fi
 
+    # By its relative name from its own directory: sfpi-info.sh finds sfpi-version through an unquoted $0,
+    # which a checkout path with a space in it would split.
     # shellcheck source=/dev/null
-    eval local $($version_file SHELL txz)
+    eval local $(cd "$SCRIPT_DIR" && ./sfpi-info.sh SHELL txz)
 
     if [[ -f "$dest/sfpi.version" ]] &&
        [[ "$sfpi_version" == "$(cat "$dest/sfpi.version")" ]] ; then
@@ -110,7 +119,7 @@ main() {
     fi
 
     echo "SFPI successfully installed version $sfpi_version to $dest"
-    if [[ "$dest" != "$SCRIPT_DIR/sfpi" ]]; then
+    if [[ "$dest" != "$default_dest" ]]; then
         echo "Set LLK_SFPI_ROOT=$dest for the test harness to use it."
     fi
 }
