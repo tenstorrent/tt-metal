@@ -393,7 +393,8 @@ void kernel_main() {
     // the caller's (block h, or ring block idx[h]: caller contract in the Python binding) or zeros replicated from
     // zero32 when the caller gave none.
     {
-        auto col_trid = [](uint32_t j) { return 1u + (j % 13u); };  // ids repeat past 13 columns: earlier ones are done
+        // ids repeat past 13 columns, so the barrier for column j also waits for column j + 13
+        auto col_trid = [](uint32_t j) { return 1u + (j % 13u); };
         if constexpr (!fill_overlaps) {
             fill_paddings();
         }

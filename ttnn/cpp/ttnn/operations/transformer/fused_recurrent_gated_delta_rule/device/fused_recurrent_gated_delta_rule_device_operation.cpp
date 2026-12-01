@@ -165,7 +165,7 @@ void FusedRecurrentGatedDeltaRuleDeviceOperation::validate_on_program_cache_miss
             os);
     }
     if (in.initial_state.has_value() && !ring) {
-        // The caller's state: [Bs, HV, K, V] with Bs*HV >= BH; head h's tiles are its pages h*kv .. h*kv + kv - 1, so
+        // The caller's state: [Bs, HV, K, V] with Bs >= B; head h's tiles are its pages h*kv .. h*kv + kv - 1, so
         // the reader and the writer address it as [BH, K, V]. With inplace_final_state it is also the state output
         // (the reader reads head h's pages before the writer's only write to them, after the last token).
         const Tensor& s = *in.initial_state;
@@ -173,11 +173,14 @@ void FusedRecurrentGatedDeltaRuleDeviceOperation::validate_on_program_cache_miss
         TT_FATAL(
             s.storage_type() == StorageType::DEVICE && s.is_allocated() && s.device() == device && !s.is_sharded() &&
                 s.layout() == Layout::TILE && s.dtype() == DataType::FLOAT32 && ss.rank() == 4 &&
-                static_cast<uint32_t>(ss[0]) * static_cast<uint32_t>(ss[1]) >= attrs.BH &&
+                static_cast<uint32_t>(ss[0]) >= attrs.B && static_cast<uint32_t>(ss[1]) == attrs.HV &&
                 static_cast<uint32_t>(ss[2]) == K && static_cast<uint32_t>(ss[3]) == V,
-            "fused_recurrent_gated_delta_rule: initial_state must be fp32 TILE interleaved [Bs, HV, K, V] with "
-            "Bs*HV >= {} on q's device, got {} {}",
-            attrs.BH,
+            "fused_recurrent_gated_delta_rule: initial_state must be fp32 TILE interleaved [Bs, {}, {}, {}] with "
+            "Bs >= {} on q's device, got {} {}",
+            attrs.HV,
+            K,
+            V,
+            attrs.B,
             s.dtype(),
             ss);
     } else if (in.initial_state.has_value()) {

@@ -6,19 +6,15 @@
 // as compute-kernel functions over circular buffers whose ids the program factory assigns (every id is a parameter).
 // The caller owns the token loop and the ring of state CBs; decode_token does one token:
 //
-//   e      = exp(g)                        constants pass, the API's exact exp_tile on faces 0 and 2 of gcol32 ->
-//   ecol32 c      = q~ . k^                       constants pass: d = k.q on the FPU (Kt products qk16 x qcol32), with
-//   Norm the
-//                                          squares of the raw rows on the SFPU -> ik = 1/|k|, s_q = scale/|q|, c = d ik
-//                                          s_q; e, beta, c, (ik, -, s_q, -) go to ebc16 (column 0, bands 0..3)
-//   r      = [k; q] . S_old                read pass, FPU: 16x32 qk16 x 32x32 S tiles -> r16 (row 0 = r_k, row 2 =
-//   r_q),
-//                                          then r_k * ik and r_q * s_q (band 3): the norm and the scale, never
-//                                          re-packed
+//   e      = exp(g)                        constants pass: the API's exact exp_tile, faces 0 and 2 of gcol32 -> ecol32
+//   c      = q~ . k^                       constants pass: d = k.q on the FPU (Kt products qk16 x qcol32); with Norm,
+//                                          the squares of the raw rows on the SFPU give ik = 1/|k| and s_q = scale/|q|.
+//                                          c = d ik s_q. e, beta, c, (ik, -, s_q, -) go to ebc16, column 0, bands 0..3
+//   r      = [k; q] . S_old                read pass, FPU: qk16 x S tiles -> r16 (row 0 = r_k, row 2 = r_q); then
+//                                          r_k * ik and r_q * s_q (band 3): the norm and the scale, never re-packed
 //   u      = beta (v - e r_k)              vector pass, SFPU fp32 -> u16 (row 0 = u, rows 1-15 exactly 0)
 //   o      = e r_q + c u                   vector pass, SFPU fp32 -> out16 (row 0 = o, rows 1-15 0)
-//   S_new  = e S_old + k^T u               update pass: exact seed (copy_tile, UnpackToDestFp32), SFPU decay, FPU
-//                                          rank-1
+//   S_new  = e S_old + k^T u               update pass: exact seed (UnpackToDestFp32 copy_tile), SFPU decay, FPU rank-1
 //
 // The recommended form is decode_token<Kt, Vt, /*FuseReadVector=*/true>: the read and vector passes are one acquire
 // per V tile (the Kt products land in DEST slot 0 and the vector chain runs on them there), bit-identical to the
@@ -39,8 +35,7 @@
 // Every pass waits for its inputs and never pops them; decode_token pops the CBs internal to the token (ecol32,
 // ebc16, r16, u16) and, with pop_inputs, the per-token inputs and S_cur (never ones32).
 //
-// The SFPU work is fused_recurrent_gdn_sfpu.hpp (namespace gdn_decode_sfpu): compositions of compute-API ops, plus
-// the norm's private sfpi piece pending a row-sum API.
+// The SFPU work is fused_recurrent_gdn_sfpu.hpp (namespace gdn_decode_sfpu): compositions of compute-API ops.
 
 #pragma once
 
