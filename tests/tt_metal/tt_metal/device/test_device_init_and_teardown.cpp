@@ -5,27 +5,28 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <cstdlib>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <optional>
 #include <string>
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
 #include "llrt/get_platform_architecture.hpp"
 #include "llrt/rtoptions.hpp"
 #include <tt-umd/types/arch.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/distributed_context.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include "common/tt_backend_api_types.hpp"
 #include <llrt/tt_cluster.hpp>
 
@@ -145,7 +146,8 @@ struct ScopedFabricConfig {
 
 }  // namespace
 
-// FabricFirmwareInitializer rejects a single-host open with fewer than two chips.
+// A single-host 1x1 fabric open is rejected: by DeviceManager when other chips in the fabric mesh stay closed, and by
+// FabricFirmwareInitializer on a 1-chip cluster.
 TEST(DeviceInitFabric, RejectsSingleHost1ChipMesh) {
     if (get_physical_architecture() == tt::ARCH::Invalid) {
         GTEST_SKIP() << "No TT hardware detected";
@@ -159,9 +161,11 @@ TEST(DeviceInitFabric, RejectsSingleHost1ChipMesh) {
         GTEST_SKIP() << "Multi-host 1-local-chip meshes are allowed to launch fabric";
     }
     if (cluster.mmio_chip_ids().size() != cluster.all_chip_ids().size()) {
-        GTEST_SKIP() << "Clusters with remote chips fatal earlier when fabric is launched on a subset of devices";
+        GTEST_SKIP() << "Fast dispatch opens every chip if the 1x1 mesh maps to a remote chip";
     }
 
+    const char* expected_error =
+        cluster.number_of_devices() > 1 ? "is not active" : "requires at least 2 participating chips";
     ScopedFabricConfig fabric(tt::tt_fabric::FabricConfig::FABRIC_1D);
     EXPECT_THAT(
         [] {
@@ -169,7 +173,7 @@ TEST(DeviceInitFabric, RejectsSingleHost1ChipMesh) {
                 distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
             mesh_device->close();
         },
-        ThrowsMessage<std::runtime_error>(HasSubstr("requires at least 2 participating chips")));
+        ThrowsMessage<std::runtime_error>(HasSubstr(expected_error)));
 }
 
 constexpr const char* kTdpLimitEnvVar = "TT_METAL_TDP_LIMIT_WATTS";
