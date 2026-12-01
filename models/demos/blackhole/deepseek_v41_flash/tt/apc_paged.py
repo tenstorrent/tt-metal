@@ -43,6 +43,22 @@ class Chain:
         if self.salt:
             self.h.update(b"salt\x00" + self.salt)
         self.digests = []
+        self.states = None  # (pfrate 11-30: optional per-chunk hash states, see ``keep_states`` / ``prefix``)
+
+    def keep_states(self):
+        """keep the hash state after every chunk from now on (an empty chain only): ``prefix(k)`` can then cut the chain at any chunk without re-hashing"""
+        assert not self.digests
+        self.states = []
+        return self
+
+    def prefix(self, k):
+        """-> a NEW chain equal to this one cut after ``k`` chunks (needs ``keep_states``); it extends exactly like a chain hashed to k chunks"""
+        k = int(k)
+        c = Chain(self.chunk, self.salt)
+        if k:
+            c.h = self.states[k - 1].copy()
+            c.digests = self.digests[:k]
+        return c
 
     def extend(self, tokens, top):
         """feed the chunks of ``tokens`` (1-D, int64-convertible) up to ``top`` tokens (a multiple of chunk is used); -> self"""
@@ -56,7 +72,12 @@ class Chain:
         while (len(self.digests) + 1) * c <= top:
             n = len(self.digests)
             self.h.update(np.ascontiguousarray(t[n * c : (n + 1) * c]).tobytes())
-            self.digests.append(self.h.copy().hexdigest())
+            if self.states is not None:
+                st = self.h.copy()
+                self.states.append(st)
+                self.digests.append(st.copy().hexdigest())
+            else:
+                self.digests.append(self.h.copy().hexdigest())
         return self
 
 
@@ -496,6 +517,30 @@ class BlockIndex:
         self._busy.pop(req.user, None) if self._busy.get(req.user) == rid else None
         return req
 
+    def _chain_for(self, req_id, key_tokens, num_tokens, salt, top):
+        """the chain of ``key_tokens`` cut at ``top`` (lock held). pfrate 11-30 (host gaps, B=16 ZC arm): the scheduler re-plans every WAITING request on every step it runs a
+        prefill pass; converting the prompt list to int64 + re-hashing it cost 3.1 ms per 100k tokens per request per step (25-50 ms per decode round with >= 16 waiting). The
+        hashed chain of a request (id, length, salt) is cached with its per-chunk states (bounded LRU, DSV41_APC_CHAIN_CACHE entries); a cut is a copy of one state.
+        """
+        cap_n = int(os.environ.get("DSV41_APC_CHAIN_CACHE", "128"))
+        if req_id is None or cap_n <= 0:
+            return Chain(self.chunk, salt).extend(_as_i64(key_tokens), top)
+        cache = self.__dict__.setdefault("_chain_cache", OrderedDict())
+        key = (req_id, int(num_tokens), bytes(salt or b""))
+        ent = cache.get(key)
+        k = int(top) // self.chunk
+        if ent is None or len(ent.digests) < min(k, int(num_tokens) // self.chunk):
+            ent = Chain(self.chunk, salt).keep_states()
+            ent.extend(_as_i64(key_tokens), max(int(top), int(num_tokens) - self.margin))
+            cache[key] = ent
+            self.counters["chain_hashed"] = self.counters.get("chain_hashed", 0) + 1
+        else:
+            self.counters["chain_cached"] = self.counters.get("chain_cached", 0) + 1
+        cache.move_to_end(key)
+        while len(cache) > cap_n:
+            cache.popitem(last=False)
+        return ent.prefix(min(k, len(ent.digests)))
+
     @_locked
     def peek_home(self, key_tokens, num_tokens, max_hit=None, salt=b"", finished_ids=(), touch=False):
         """READ-ONLY look for the bounded home-row hold of the scheduler: -> (deepest resident hit of any row, that row (-1 = none), free users per row). Nothing is planned, pinned, reserved, dropped or
@@ -566,7 +611,7 @@ class BlockIndex:
         )
         if top <= 0 or not self.rows:
             return HitPlan()
-        chain = Chain(self.chunk, salt).extend(_as_i64(key_tokens), top)
+        chain = self._chain_for(req_id, key_tokens, num_tokens, salt, top)
         digests = chain.digests
         best = (0, -1, None, None)  # hit, row, path, free users
         deep = (0, -1, None)  # the deepest hit of any row, free user or not (cross-row copy source)
@@ -1218,12 +1263,9 @@ class ApcPagedHook:
 
     def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=()):
         """-> (hit_tokens, row). ``tokens``: the prompt token ids; ``mm``: opaque multimodal info for ``key_tokens_fn`` (``[(offset, length, identifier)]`` of the request's images (DSV41_APC_IMG_KEYS) or None)."""
-        if self.key_tokens_fn is not None:
-            kt = self.key_tokens_fn(tokens, mm)
-            if kt is None:
-                return 0, -1
-        else:
-            kt = tokens
+        kt = self._key_tokens_cached(request_id, tokens, num_tokens, mm, salt)
+        if kt is None:
+            return 0, -1
         plan = self.index.plan_hit(
             request_id,
             kt,
@@ -1234,6 +1276,28 @@ class ApcPagedHook:
             finished_ids=finished_ids,
         )
         return plan.hit_tokens, plan.row
+
+    def _key_tokens_cached(self, request_id, tokens, num_tokens, mm, salt):
+        """key tokens of a request (``key_tokens_fn``), cached per (request id, length, images, salt). pfrate 11-30 (host gaps): the scheduler re-plans every waiting request on every
+        prefill pass; ``np.asarray`` of vLLM's token list + the image-id scan cost ~2.5 ms per 100k tokens each time. Bounded LRU (DSV41_APC_KT_CACHE entries, 0 = off).
+        """
+        if self.key_tokens_fn is None:
+            return tokens
+        cap_n = int(os.environ.get("DSV41_APC_KT_CACHE", "64"))
+        if request_id is None or cap_n <= 0:
+            return self.key_tokens_fn(tokens, mm)
+        cache = self.__dict__.setdefault("_kt_cache", OrderedDict())
+        key = (request_id, int(num_tokens), repr(mm), _salt_of(salt))
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        kt = self.key_tokens_fn(tokens, mm)
+        if kt is not None:
+            kt = _as_i64(kt)
+        cache[key] = kt
+        while len(cache) > cap_n:
+            cache.popitem(last=False)
+        return kt
 
     def peek_home(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=(), touch=False):
         """-> (resident hit tokens, home row, free users per row); read-only (the plugin's bounded home-row hold). Images never hold."""
