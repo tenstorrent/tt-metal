@@ -147,3 +147,15 @@ No SUPPORTED change.
   - A probe-only split, weighted by measured row speed, gives 1075 µs: the top rows still finish at ~1066 µs with 40% less work.
   - 308's 402.6 MB of DRAM traffic runs at ≈368 GB/s. c304 (363 GB/s) and c1978 (375 GB/s) reach the same combined read + write rate through different kernels. So the op sits at this board's DRAM ceiling for mixed reads and writes.
 - **Next**: only fewer DRAM bytes would move 308. The 128 MiB of reads is already the face-row minimum, and the 64-B page slot fixes the bytes of a run write. A block queue claimed by NoC atomic fetch-and-add would let fast cores take more blocks, but the weighted-split probe bounds its gain at ≈2–5%, so it was not built.
+
+### [ ] Refinement 5 — Close the gap on the biggest-time to_layout cases (Qwen prefill) and the decode-size cases
+
+**Type**: perf
+
+**Goal**: in the Every-case table to_layout has the largest summed gap to the roofline of the four ops under work (about 77 ms over the passes). Device kernel ns, BH, 110 cores, stock ttnn is the baseline:
+- Q2031 `[1, 4096, 2560]` bfloat16 TILE DRAM -> ROW_MAJOR: 97.0 us against 91.0 us, 5 376 calls (about 32 ms of the gap on its own). Q1978 `[16, 4096, 2560]`: 1 475 us against 1 456 us; Q1981 `[8, 4096, 2560]`: 736 us against 728 us. These are DRAM-bound; look for the last few percent (transaction size, bank order, number of cores, read/write overlap).
+- Decode-size cases: Q2025 2.0 us against 0.1 us (1 920 calls), Q2040 4.2 us against 2.8 us (2 448 calls), Q2022 5.0 us against 1.8 us (960 calls). Remove fixed per-launch cost (core range count, runtime arguments, kernel groups).
+- FLUX large cases F283 `[1, 512, 1024, 64]` 300.4 us against 291.3 us and F305 `[1, 1024, 2048, 64]` 1 186 us against 1 165 us are already within 3 % of the roofline: do not regress them.
+No SUPPORTED change.
+
+**Done when**: Q2031 and the decode-size cases listed above are faster than now, the golden suite is green, every case is still faster than stock ttnn, and no other case gets slower by more than 3 %.
