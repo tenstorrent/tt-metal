@@ -1,0 +1,19 @@
+lists: 0 clips for VBench
+vbench list ended rc=0 01:09 PST: 0 logs
+pages 0
+work measure,frames,bg4,bg10,pairs,pages: nothing left 01:09 PST
+stages rc=0 01:09 PST
+/home/smarton/fasth3/tt-metal/tt-project/t1082/hook1082.sh: line 32: /home/smarton/fasth3/private/streaming/stack/measures.jsonl: No such file or directory
+progress on o359 recorded for task #1082; the daemon files it within 5 min (only if this task owns o359)
+judge rc=1 01:09 PST
+Traceback (most recent call last):
+  File "/home/smarton/fasth3/tt-metal/tt-project/t1082/score1082.py", line 969, in <module>
+    {"lists": lists, "judge": judge, "brief": brief}[cmd]()
+  File "/home/smarton/fasth3/tt-metal/tt-project/t1082/score1082.py", line 930, in brief
+    v = json.loads((DEST / "verdict.json").read_text())
+  File "/home/smarton/.local/share/uv/python/cpython-3.10.19-linux-x86_64-gnu/lib/python3.10/pathlib.py", line 1134, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors) as f:
+  File "/home/smarton/.local/share/uv/python/cpython-3.10.19-linux-x86_64-gnu/lib/python3.10/pathlib.py", line 1119, in open
+    return self._accessor.open(self, mode, buffering, encoding, errors,
+FileNotFoundError: [Errno 2] No such file or directory: '/home/smarton/fasth3/private/streaming/stack/verdict.json'
+progress on o359 recorded for task #1082; the daemon files it within 5 min (only if this task owns o359)

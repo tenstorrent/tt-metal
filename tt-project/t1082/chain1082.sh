@@ -2,7 +2,9 @@
 # t1082 chain (from t1081's chain1081.sh): the blx04 broker jobs of run1082.sh, s10 then s4, at most <max jobs> jobs
 # that ran in all (plan: 2 jobs; the cap of 3 leaves room for one resume). A label that ends with exit 7 (out of
 # time, or a user's job took the box) is resumed from its clips in a second pass, after every label has run.
-#   chain1082.sh <commit> [labels] [name] [max jobs]
+#   chain1082.sh <commit> [labels] [name] [max jobs] [round]
+# A round (r2, ...) starts the labels again after a chain that stopped on a failed job (job 842: the driver's
+# missing import): its step keys are new, so chainlib submits; <name>.ran still counts every job that ran.
 #   launched with: ttp detach <name> --idle-ok "waits on the blx04 broker" -- ...
 # Before every submit: run1082.sh's input checks on the host. After every job: one line in <name>.results, a
 # progress note with the speed lines of note1082.py (speed only; the quality measures run after the chain, not
@@ -13,7 +15,7 @@
 # Results: <name>.results (one line a job, PST); <name>.done holds the exit code when the chain ends.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1082; P=/home/smarton/fasth3/tt-metal/tt-project
-SHA=${1:?commit}; LABELS=${2:-s10 s4}; N=${3:-chain1082}; MAXJOBS=${4:-3}
+SHA=${1:?commit}; LABELS=${2:-s10 s4}; N=${3:-chain1082}; MAXJOBS=${4:-3}; G=${5:-}
 export FH_URGENT_TASK=t1082
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
@@ -48,7 +50,7 @@ for PASS in 1 2; do
     while [ ${TRY[$LABEL]:-0} -lt 30 ]; do  # one job that starts; a cancel or an expiry in the queue is no try
       TRY[$LABEL]=$((${TRY[$LABEL]:-0} + 1)); t=${TRY[$LABEL]}
       bash $D/run1082.sh "$SHA" $LABEL check >> $D/$N.log 2>&1 || { say "$LABEL.$t input check failed (nothing submitted): $(tail -2 $D/$N.log | head -1)"; FAIL=13; exit 0; }
-      rc=0; chain_job $LABEL.$PASS.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
+      rc=0; chain_job $LABEL.${G:+$G.}$PASS.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
       L=; [ -z "$CHAIN_JOB_ID" ] || L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)
       if [ "$CHAIN_JOB_STATUS" = killed ] && [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; then
         hold=$(running_id); n=0

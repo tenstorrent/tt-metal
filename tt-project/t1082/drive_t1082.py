@@ -23,6 +23,7 @@ A clip is kept by its mp4 (a decode), its meta file (latents) or its json (a rep
 results.jsonl: one record a kept video; renders.jsonl: one a rendered clip (stage times, the path proof per
 forward); decodes.jsonl: the decode times; setup.jsonl: one a model load.
 """
+import hashlib
 import json
 import os
 import re
@@ -44,9 +45,6 @@ from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipe
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils.video import Audio, export_video_audio_yuv
-
-ROOT = Path(os.environ["T1082_ROOT"])
-DEADLINE = float(os.environ["T1082_DEADLINE"])
 
 ROOT = Path(os.environ["T1082_ROOT"])
 DEADLINE = float(os.environ["T1082_DEADLINE"])

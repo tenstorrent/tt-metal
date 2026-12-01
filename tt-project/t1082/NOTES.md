@@ -1,7 +1,8 @@
 # t1082: the passing cuts measured together on the Mystic stream clip (notes for the next run)
 
 Serves obligation o359 (user message 2011, chat c3897f6). A measure only: no code change, nothing goes to ltx-rt.
-Cells: stack10-ldds, stack10-ldss (10 s chain clip), stack4-dsss (4 s answer clip). Times below are PST.
+Cells: stack10-ldds, stack10-ldss, stack10-ddss (10 s chain clip), stack4-dsss (4 s answer clip). Times below are PST.
+Also serves part 1 of obligation o361 (message 2074).
 
 ## Where things are
 - Rule, written before any clip (23:52 PST 11-30, read-only, never rewritten):
@@ -15,6 +16,30 @@ Cells: stack10-ldds, stack10-ldss (10 s chain clip), stack4-dsss (4 s answer cli
   `score1082.py` (stages `work measure,frames,bg4,bg10,pairs,pages`; `lists`; `judge`; `brief`), `hook1082.sh`
   (the stages in slices through fasth3-cpu, the VBench list through `fasth3-score --local --list` beside them, then
   `judge` on what is measured).
+
+## State at 01:25 PST 12-01 (third run, run folder 3930)
+- blx04 job 842 (s10, round 1) FAILED at 01:07 PST: 73 s on the box after 45 min in the queue, 0 clips. Its log
+  (`/var/log/tt-device-broker/2026-12-01_082026_842.log`): first error line `E NameError: name 'hashlib' is not
+  defined` at `drive_t1082_job.py:263`, in the first warm-up clip. The driver lacked `import hashlib` (lost when it
+  was adapted); the device was healthy after the job (broker gate: `device healthy; no reset needed`). The chain
+  stopped (`chain1082.results`: `s10 ended 1: chain stops`) and its hook ran on nothing.
+- Fixed: `import hashlib` in `drive_t1082.py` (pyflakes clean; the paths behind the first clip were read again
+  against task 1072's driver, whose job 809 ran the same hooks and low-res checks). The failed job's folder was
+  moved to `/home/smarton/fasth3/data/t1082/failed-job842-s10` (its one warm-up record with the error), so
+  `out/ad0eadcc6592-s10` starts empty.
+- `chain1082.sh` takes a 5th argument, a round: chainlib does not submit a step key that has ended, so the same
+  keys would only replay job 842's failure. Relaunched 01:17 PST as round `r2` with a cap of 4 jobs
+  (`chain1082.ran` still holds 842, so at most 3 more: s10, s4, one s10 resume):
+  `ttp detach chain1082 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1082/chain1082.sh ad0eadcc6592
+  "s10 s4" chain1082 4 r2` (after a reboot: the same command; it adopts the ids in `chain1082.state`).
+  Its rc file: `tt-project/state/runs/3930/chain1082.rc` (not 3916, which is the stopped first chain).
+- blx04 job 852 (s10, key `s10.r2.1.1`) was queued at 01:17 PST behind quad's job 847 and FastH3's 851.
+- Box time used: 1.2 of the 40 minutes. Jobs used: 1 of 4 (842). No slack is left for another failed job: if a
+  job fails again (not exit 0 or 7), stop, report what is measured and name the cells not measured; a fifth job
+  needs the user's word.
+- Time estimate for s10 from task 1072's job 809 (31 clips, 392 s): renders about 240 s, load and start about 75 s,
+  18 overlap-64 decodes about 80 s, then the second load about 50 s and the overlap-32 decodes: the job ends close
+  to its 540 s deadline, so a few overlap-32 decodes may be left for the resume job (exit 7, pass 2).
 
 ## The device jobs
 - Chain `chain1082`, started 00:09 PST 12-01 with `ttp detach chain1082 --idle-ok "waits on the blx04 broker"`.

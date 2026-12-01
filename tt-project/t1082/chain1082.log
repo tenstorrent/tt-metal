@@ -1,0 +1,16 @@
+[t1082] inputs ok for s10 at ad0eadcc659256d492a62aac3f377238979c4ea8 (out: /home/smarton/fasth3/data/t1082/out/ad0eadcc6592-s10)
+[chain] 2026-12-01 08:07:29 s10.1.1: submit refused (try 1): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1082, rank 1, refused 0 s ago; next of those waiting) 
+[chain] 2026-12-01 08:09:06 s10.1.1: submit refused (try 2): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1082, rank 1, refused 96 s ago; next of those waiting) 
+[chain] 2026-12-01 08:10:40 s10.1.1: submit refused (try 3): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1082, rank 1, refused 191 s ago; next of those waiting) 
+[chain] 2026-12-01 08:12:39 s10.1.1: submit refused (try 4): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1082, rank 1, refused 309 s ago; next of those waiting) 
+[chain] 2026-12-01 08:14:21 s10.1.1: submit refused (try 5): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1082, rank 1, refused 411 s ago; next of those waiting) 
+[chain] 2026-12-01 08:15:23 s10.1.1: submit refused (try 6): blx04: broker holds the device:   --          🔧 broker   41s      device HELD (degraded): device is dirty and unverified: chip(s) 6,19 heartbeat f ttp-heal-key: blx04-degraded-hold 
+[chain] 2026-12-01 08:16:32 s10.1.1: submit refused (try 7): blx04: broker holds the device:   --          🔧 broker   1m43s    device HELD (degraded): device unverified: gate/pre-job: eth/fabric fault on a p ttp-heal-key: blx04-degraded-hold 
+[chain] 2026-12-01 08:17:39 s10.1.1: submit refused (try 8): blx04 not ready: broker mid-recovery: fsm.json recovering/eth_frozen, escalated: gate/pre-job: eth/fabric fault on a present mesh (all 32 chips on the bus) — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-12-01 08:18:40 s10.1.1: submit refused (try 9): blx04 not ready: broker mid-recovery: fsm.json recovering/eth_frozen, escalated: gate/pre-job: eth/fabric fault on a present mesh (all 32 chips on the bus) — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-12-01 08:20:27 s10.1.1: submitted job 842
+[chain] 2026-12-01 09:07:13 s10.1.1: job 842 ended: status failed exit 1
+progress on o359 recorded for task #1082; the daemon files it within 5 min (only if this task owns o359)
+export1082: 0 clips, 0 bad, raw left: 0
+[t1082] inputs ok for s10 at ad0eadcc659256d492a62aac3f377238979c4ea8 (out: /home/smarton/fasth3/data/t1082/out/ad0eadcc6592-s10)
+[chain] 2026-12-01 09:17:03 s10.r2.1.1: submitted job 852
