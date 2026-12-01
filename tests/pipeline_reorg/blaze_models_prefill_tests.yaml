@@ -2573,7 +2573,7 @@
 # sp/tp are auto-selected by MeshConfig.detect() on Galaxy (sp=8, tp=4).
 
 # SC4 Kimi-K3.1 on the production prefill shape: 93 layers as 8 [4,4] stages on the SC4 [RING,RING] carve
-# (sc4_4x4_rr_mgd, 12 ranks; the four seam stages span two neighbouring hosts), SP on mesh axis 1; chunk, KV dedup and
+# (sc4_4x4_rr_mgd, 12 ranks; the four seam stages span two neighbouring hosts), SP on mesh axis 0; chunk, KV dedup and
 # slots come from the kimi_k3_1 manifest. Replaces K3's SC4 leg (K3's own SC4 run stays reachable by hand:
 # run_multirank_pcc.sh kimi_k3), and the tray-half 8x[4,4] layout (run_multirank_pcc.sh kimi_k3_1 sc4, by hand).
 # Own test_type, so the scarce 4-galaxy leg is dispatchable without a single-galaxy one.

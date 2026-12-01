@@ -57,13 +57,12 @@ manifest_env() {
 }
 
 # The SC4 [RING,RING] carve (sc4_4x4_rr_mgd): 8 [4,4] stages, the odd (seam) ones on two hosts each, so 12 ranks; the 4x4
-# tray-half cache serves it (same mesh coordinates, only the fabric differs). Stages run SP on mesh axis 1, the placement
-# the [RING,RING] baselines were taken at; a caller's PREFILL_SP_AXIS still overrides it.
+# tray-half cache serves it (same mesh coordinates, only the fabric differs). Stages run SP on the manifest's axis, 0, as
+# the tray-half stages; a caller's PREFILL_SP_AXIS overrides it.
 sc4_rr_layout() {
   PP_RR=1
   PP_4X4_HOSTS=4
   PP_RANKS=12
-  [ -n "${SP_AXIS_KNOB}" ] || SP_AXIS_KNOB=1
   RUNNER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2; export PREFILL_FABRIC_MODE=2d_torus_xy;"
   GATE_STAGE_HOSTS=1,2,1,2,1,2,1,2
   RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-0};"
@@ -253,8 +252,6 @@ case "${MODEL}" in
         elif [ "${CONFIG}" = sc4_rr ]; then
           sc4_rr_layout
         fi
-        # glm53_4x4.json's axis is the tray-half stages'; [RING,RING] stages run SP on mesh axis 1 (sc4_rr_layout).
-        if [ "${PP_RR}" = 1 ] && [ -z "${SP_AXIS_KNOB}" ]; then SP_AXIS_KNOB=1; fi
         # The cache the runner resolves for a [4,4] stage on 16 visible chips (mesh_cache_key: 4x4, plus _sp1 for SP on
         # axis 1). Checked non-empty on every host before launch.
         GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill}"
