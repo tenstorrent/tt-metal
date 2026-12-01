@@ -18,8 +18,8 @@ The plan is read through validate() (the C++ planner the op runs).
   0.0022 / 0.0037, 0.0026 / 0.0042 on the same inputs).
 - test_exact_paths: the exact combine on the Float32 input paths (DRAM / L1 interleaved, TILE / RM, one and many unit
   cores) at the golden tolerances.
-- test_gather_rows_choice: Float32 -> exact, 2 rows; bf16 / bfloat8_b -> plain, 1 row; a Float32 slice too wide for
-  the hi / lo pair -> exact, 1 row.
+- test_gather_rows_choice: Float32 -> exact, 2 rows; bf16 / bfloat8_b -> plain, 1 row.
+- test_gather_rows_fallback: a Float32 slice too wide for the hi / lo pair -> exact, 1 row.
 """
 
 import pytest
@@ -115,13 +115,14 @@ def test_exact_paths(device, shape, G, layout, mem):
     assert pcc >= pcc_min and rms <= rms_max, f"pcc {pcc:.6f} (>= {pcc_min}), rel rms {rms:.6f} (<= {rms_max})"
 
 
-def _plan_for(device, shape, G, dtype, aff_dtype):
-    """The plan's (exact_moments, gather_rows, W) for uninitialized tensors (no host transfer)."""
+def _plan_for(device, shape, G, dtype, aff_dtype, *, n_affine=2):
+    """The plan's (exact_moments, gather_rows, W) for uninitialized tensors (no host transfer). n_affine: 0 (none),
+    1 (gamma) or 2 (gamma and beta)."""
     C = shape[-1]
     x = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, TILE, device, DRAM)
     g = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, C]), aff_dtype, TILE, device, DRAM)
     try:
-        p = validate(x, G, gamma=g, beta=g)
+        p = validate(x, G, gamma=g if n_affine >= 1 else None, beta=g if n_affine == 2 else None)
     finally:
         x.deallocate()
         g.deallocate()
@@ -145,15 +146,20 @@ def test_gather_rows_choice(device, expect_error):
 
 
 def test_gather_rows_fallback(device):
-    """G = 1 puts all C on one column slice; widening it until the planner refuses, the hi / lo pair's extra Float32
-    tiles stop fitting before the slice itself does, so some width plans exact with 1 gathered row."""
-    plans = {}
-    for wt in range(8, 129, 2):
-        try:
-            plans[wt] = _plan_for(device, (2, 1, 4096, 32 * wt), 1, F32, F32)
-        except NotImplementedError:
-            break
-    assert plans, "no Float32 width planned"
-    assert all(exact for exact, _, _ in plans.values()), plans
-    folded = [wt for wt, (_, rows, _) in plans.items() if rows == 1]
-    assert folded, f"no width fell back to 1 gathered row before the refusal: {plans}"
+    """G = 1 puts all C on one column slice. Widening it one tile at a time until the planner refuses, the last width
+    that plans fits the 1-row footprint and may or may not also fit the 2-row one: the hi / lo pair costs 2 * dR
+    Float32 tiles (16 KiB at N = 2, 55 unit cores; 24 KiB at N = 1, 110), less than one channel tile's worth of CBs
+    (28-37 KiB). Whether a width lands in that window depends on the free L1, so the sweep runs over N and the affine
+    count, which shift the per-width footprint; on a Blackhole p150 L1 several of them land."""
+    folded = []
+    for N in (1, 2):
+        for n_affine in (0, 1, 2):
+            for wt in range(16, 129):
+                try:
+                    exact, rows, _ = _plan_for(device, (N, 1, 4096, 32 * wt), 1, F32, F32, n_affine=n_affine)
+                except NotImplementedError:
+                    break
+                assert exact, (N, n_affine, wt)
+                if rows == 1:
+                    folded.append((N, n_affine, wt))
+    assert folded, "no Float32 width fell back to 1 gathered row before the refusal"
