@@ -95,3 +95,26 @@ def test_ccl_served(mesh_device):
                     f"chip): {one:.1f} us a call with 1 a trace, {many:.1f} us a call with {MANY} a trace"
                 )
                 ttnn.deallocate(x)
+
+
+@pytest.mark.parametrize(
+    "device_params, mesh_device",
+    [(dict(pb.device_params(), trace_region_size=64 << 20), pb.MESH)],
+    indirect=True,
+    ids=["8x4"],
+)
+@pytest.mark.timeout(0)
+def test_ccl_links(mesh_device):
+    """What the fabric says of its links (no op runs): the links a collective may ask for on each axis by the stack's
+    table (tt_ccl.get_num_links) and the fewest links any hop of the axis forwards on (tt_ccl._live_links_on_axis)."""
+    from models.demos.deepseek_v3_d_p.tt import tt_ccl
+
+    for axis, name in ((SP_AXIS, "sequence axis (8 chips)"), (TP_AXIS, "hidden axis (4 chips)")):
+        try:
+            live = tt_ccl._live_links_on_axis(mesh_device, axis)
+        except Exception as error:  # (a question to the fabric: never the reason a job fails)
+            live = f"not known ({error})"
+        logger.info(
+            f"HY4_PF ccl links, {name}: the stack's table allows {tt_ccl.get_num_links(mesh_device, axis)}; the fewest "
+            f"live links of a hop on the axis: {live}; the stack's ops ask for {LINKS}"
+        )
