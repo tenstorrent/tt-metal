@@ -17,7 +17,7 @@ import torch
 from transformers import AutoConfig
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
-from models.demos.qwen38_flash_next.tt.rope import rope_parameters_without_vllm
+from models.demos.qwen38_flash_next.tt.rope import hf_rope_config, rope_parameters_without_vllm
 from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint, hub_snapshot, load_qwen4_exp_state_dict
 
 # The served YaRN RoPE (vLLM --hf-overrides text_config.rope_parameters of the customer spec): context 262,144 -> 1M.
@@ -52,6 +52,14 @@ def text_config(**overrides):
 def text_position_ids(B, T, start=0):
     """Text M-RoPE position ids [3, B, T]: start .. start + T - 1 on all three streams."""
     return (start + torch.arange(T))[None, None].expand(3, B, T)
+
+
+def rotary_embedding(cfg):
+    """HF rotary embedding of cfg with the served YaRN correction range. HF computes the range from the override's
+    original_max_position_embeddings, the server of the GPU references from a multiple of it (tt/rope.py
+    hf_rope_config), so every reference builds its rotary embedding here, and a full HF model gets this one in place of
+    the one it builds from cfg."""
+    return hf.Qwen4ExpTextRotaryEmbedding(hf_rope_config(cfg))
 
 
 def _bf16_weights(module):
@@ -98,7 +106,7 @@ def run_attention(m, cfg, x, start=0):
     -> [B, T, H]."""
     B, T, _ = x.shape
     x = x.float()
-    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, text_position_ids(B, T, start))
+    cos, sin = rotary_embedding(cfg)(x, text_position_ids(B, T, start))
     mask = torch.full((T, T), float("-inf")).triu(1)[None, None].expand(B, 1, T, T)
     out, _ = m(x, (cos, sin), mask)
     return out
@@ -134,7 +142,7 @@ def run_qsa_indexer(m, cfg, x, start=0):
     Equals the causal mask while every query sees at most indexer_budget // indexer_compress_ratio blocks."""
     B, T, _ = x.shape
     x = x.float()
-    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, text_position_ids(B, T, start))
+    cos, sin = rotary_embedding(cfg)(x, text_position_ids(B, T, start))
     causal = torch.ones(T, T, dtype=torch.bool).tril()[None, None].expand(B, 1, T, T)
     return m(x, (cos, sin), causal, None)
 
@@ -146,7 +154,7 @@ def _qsa_queries_and_block_keys(m, cfg, x, start=0):
     B, T, _ = x.shape
     x = x.float()
     r, d = m.compress_ratio, m.index_head_dim
-    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, text_position_ids(B, T, start))
+    cos, sin = rotary_embedding(cfg)(x, text_position_ids(B, T, start))
     q, k = torch.split(m.index_qk_proj(x), [m.index_n_heads * d, d], dim=-1)
     q = hf.apply_rotary_pos_emb(m.q_layernorm(q.reshape(B, T, -1, d)), cos=cos, sin=sin, unsqueeze_dim=2)
     n = T // r * r  # tokens in complete blocks; a partial last block is never pooled
@@ -354,7 +362,7 @@ def run_decoder_layer(m, cfg, h, ple_input_ids=None):
     B, T, _ = h.shape
     h = h.float()
     pos = torch.arange(T)[None, None].expand(3, B, T)
-    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(h, pos)
+    cos, sin = rotary_embedding(cfg)(h, pos)
     mask = torch.full((T, T), float("-inf")).triu(1)[None, None].expand(B, 1, T, T)
     out = m(h, (cos, sin), attention_mask=mask, ple_input_ids=ple_input_ids)
     assert tuple(out.shape) == (B, T, width), f"new residual {tuple(out.shape)}, expected {(B, T, width)}"
@@ -370,6 +378,7 @@ def causal_lm(cfg, n_layers, seed=0):
     cfg.layer_types = cfg.layer_types[:n_layers]
     torch.manual_seed(seed)
     m = hf.Qwen4ExpForCausalLM(cfg)
+    m.model.rotary_emb = rotary_embedding(cfg)
     m.model.layers = torch.nn.ModuleList(decoder_layer(cfg, i, seed=seed + 1 + i) for i in range(n_layers))
     with torch.no_grad():
         m.model.hyper_connection_mixer.hc_norm.weight.normal_(0, 0.1)
@@ -404,6 +413,7 @@ def real_causal_lm(model_path, n_layers, repo_id=None):
 
     with mock.patch.object(hf.Qwen4ExpTextNGramEmbedding, "__init__", init_meta_table):
         m = hf.Qwen4ExpForCausalLM(cfg)
+    m.model.rotary_emb = rotary_embedding(cfg)
     names = {"tok_embeddings.weight": "model.embed_tokens.weight", "output.weight": "lm_head.weight"}
     sd = {names.get(k, f"model.{k}"): v for k, v in load_qwen4_exp_state_dict(model_path, n_layers, repo_id).items()}
     missing, unexpected = m.load_state_dict(sd, strict=False)
@@ -439,6 +449,7 @@ def mapped_causal_lm(model_path, n_layers=None, repo_id=None):
         cfg.layer_types = cfg.layer_types[:n_layers]
     with init_empty_weights(include_buffers=False):
         m = hf.Qwen4ExpForCausalLM(cfg)
+    m.model.rotary_emb = rotary_embedding(cfg)
     ckpt = Qwen4ExpCheckpoint(model_path, repo_id=repo_id)
     sd = {_hf_name(k): ckpt.mapped(k) for k in ckpt.model_keys(cfg.num_hidden_layers)}
     missing, unexpected = m.load_state_dict(sd, strict=False, assign=True)

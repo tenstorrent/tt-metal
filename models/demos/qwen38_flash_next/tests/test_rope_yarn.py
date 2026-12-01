@@ -15,12 +15,15 @@ from transformers import AutoConfig
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
 from models.demos.qwen38_flash_next.tests.hf_reference import YARN_ROPE_PARAMETERS as YARN
+from models.demos.qwen38_flash_next.tests.hf_reference import rotary_embedding
 from models.demos.qwen38_flash_next.tests.test_weight_loading import checkpoint  # noqa: F401 (fixture)
 from models.demos.qwen38_flash_next.tt import rope as rope_module
 from models.demos.qwen38_flash_next.tt.qwen4_exp_config import register_qwen4_exp_config
 from models.demos.qwen38_flash_next.tt.rope import HF_OVERRIDES_ENV, RopeConfig, RopeTables, cos_sin
+from models.demos.qwen38_flash_next.tt.run_config import MROPE_POSITIONS_FACTOR_ENV, RunConfig
 
 ONE_M = 1 << 20
+ORIGINAL = 262144  # the checkpoint's trained context, original_max_position_embeddings of the override
 # Both ends of the trained context, the YaRN extension and the last served position.
 POSITIONS = [0, 1, 262143, 262144, 524288, ONE_M - 1]
 YARN_MSCALE = 0.1 * math.log(4.0) + 1.0  # 1.1386294...
@@ -35,8 +38,9 @@ def _text_config(checkpoint, rope_parameters=None):
 
 
 def _hf_cos_sin(cfg, positions, dtype):
-    """HF cos / sin [N, rope_dim] at text positions (the same id on the three M-RoPE streams)."""
-    rotary = hf.Qwen4ExpTextRotaryEmbedding(cfg)
+    """HF cos / sin [N, rope_dim] at text positions (the same id on the three M-RoPE streams), with the served YaRN
+    correction range (hf_reference.rotary_embedding)."""
+    rotary = rotary_embedding(cfg)
     pos = torch.as_tensor(positions)[None, None].expand(3, 1, -1)
     cos, sin = rotary(torch.zeros(1, dtype=dtype), pos)
     return rotary, cos[0], sin[0]
@@ -52,22 +56,47 @@ def _served_tables(rope):
     return RopeTables(rope, ONE_M)
 
 
-def test_yarn_parameters_match_hf(checkpoint):
+@pytest.mark.parametrize("positions_factor, low, high", [(4, 16, 24), (1, 14, 22)], ids=["vllm", "hf"])
+def test_yarn_parameters_match_hf(checkpoint, positions_factor, low, high):
+    """inv_freq and scaling are HF's for the position count the range is computed from: positions_factor x 262,144,
+    written here into the HF config itself (4: vLLM's MRotaryEmbedding, the served one; 1: HF's own)."""
     cfg = _text_config(checkpoint, YARN)
-    rope = RopeConfig.from_text_config(cfg)
-    rotary = hf.Qwen4ExpTextRotaryEmbedding(cfg)
+    rope = RopeConfig.from_text_config(cfg, positions_factor=positions_factor)
+    hf_cfg = _text_config(checkpoint, {**YARN, "original_max_position_embeddings": positions_factor * ORIGINAL})
+    rotary = hf.Qwen4ExpTextRotaryEmbedding(hf_cfg)
     assert rope.rope_type == "yarn" and rope.dim == 64  # 256 x partial_rotary_factor 0.25
     assert torch.equal(rope.inv_freq, rotary.inv_freq)
     assert rope.attention_scaling == rotary.attention_scaling
     assert abs(rope.attention_scaling - YARN_MSCALE) < 1e-12
-    assert rope.correction_range == (14, 22)
+    assert rope.correction_range == (low, high)
+    assert (rope.original_max_position, rope.correction_max_position) == (ORIGINAL, positions_factor * ORIGINAL)
     assert rope.max_position == ONE_M
     plain = _default_inv_freq()
-    # Below the correction range the plain frequency, above it the plain one / factor, blended in between.
-    assert torch.equal(rope.inv_freq[:15], plain[:15])
-    assert torch.allclose(rope.inv_freq[22:], plain[22:] / 4, rtol=1e-6, atol=0)
-    blended = rope.inv_freq[15:22]
-    assert ((blended < plain[15:22]) & (blended > plain[15:22] / 4)).all()
+    # Up to the start of the correction range the plain frequency, from its end the plain one / factor, blended in
+    # between.
+    assert torch.equal(rope.inv_freq[: low + 1], plain[: low + 1])
+    assert torch.allclose(rope.inv_freq[high:], plain[high:] / 4, rtol=1e-6, atol=0)
+    blended = rope.inv_freq[low + 1 : high]
+    assert ((blended < plain[low + 1 : high]) & (blended > plain[low + 1 : high] / 4)).all()
+
+
+def test_the_served_correction_range_is_the_default(checkpoint, monkeypatch, expect_error):
+    """Without an argument the range is the run's: 4 x the original positions unless QWEN38_MROPE_POSITIONS_FACTOR
+    says 1; the HF reference of the tests (hf_reference.rotary_embedding) follows it."""
+    cfg = _text_config(checkpoint, YARN)
+    monkeypatch.delenv(MROPE_POSITIONS_FACTOR_ENV, raising=False)
+    served = RopeConfig.from_text_config(cfg)
+    assert served == RopeConfig.from_text_config(cfg, positions_factor=4) and served.correction_range == (16, 24)
+    assert torch.equal(rotary_embedding(cfg).inv_freq, served.inv_freq)
+    assert cfg.rope_parameters["original_max_position_embeddings"] == ORIGINAL  # the caller's config is not changed
+    monkeypatch.setenv(MROPE_POSITIONS_FACTOR_ENV, "1")
+    hf_range = RopeConfig.from_text_config(cfg)
+    assert hf_range == RopeConfig.from_text_config(cfg, positions_factor=1) and hf_range.correction_range == (14, 22)
+    assert torch.equal(rotary_embedding(cfg).inv_freq, hf_range.inv_freq)
+    assert torch.equal(hf_range.inv_freq, hf.Qwen4ExpTextRotaryEmbedding(cfg).inv_freq)
+    monkeypatch.setenv(MROPE_POSITIONS_FACTOR_ENV, "2")
+    with expect_error(ValueError, "expected 4"):
+        RopeConfig.from_text_config(cfg)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
@@ -126,40 +155,59 @@ def test_unsupported_rope_type_raises(checkpoint, expect_error):
         RopeConfig.from_text_config(cfg)
 
 
-def test_correction_max_position_reproduces_the_vllm_ramp(checkpoint):
-    """Open decision D1: vLLM 0.24 computes the correction range from original x factor. The parameter switches to
-    it; the attention scaling does not change."""
+def test_the_two_correction_ranges_differ_in_nine_frequencies(checkpoint):
+    """vLLM's range against HF's: other frequencies in dims 15-23, the same attention scaling."""
     cfg = _text_config(checkpoint, YARN)
-    hf_rope = RopeConfig.from_text_config(cfg)
-    vllm_rope = RopeConfig.from_text_config(cfg, correction_max_position=ONE_M)
-    assert vllm_rope.correction_range == (16, 24)
+    hf_rope = RopeConfig.from_text_config(cfg, positions_factor=1)
+    vllm_rope = RopeConfig.from_text_config(cfg, positions_factor=4)
+    assert (hf_rope.correction_range, vllm_rope.correction_range) == ((14, 22), (16, 24))
     assert vllm_rope.attention_scaling == hf_rope.attention_scaling
     differ = (vllm_rope.inv_freq != hf_rope.inv_freq).nonzero().flatten().tolist()
     assert differ == list(range(15, 24)), differ
+    assert (vllm_rope.inv_freq[15:24] > hf_rope.inv_freq[15:24]).all()
 
 
-def test_vllm_cross_check_report(checkpoint, monkeypatch):
-    """Report only until the reference stack is known: vLLM's get_rope for the served override vs ours."""
+def test_the_served_range_is_vllms(checkpoint, monkeypatch):
+    """vLLM's own RoPE of the served override (get_rope -> MRotaryEmbedding) has the default inv_freq and scaling.
+    Skipped without vLLM."""
     monkeypatch.setenv("VLLM_PLUGINS", "")
+    monkeypatch.delenv(MROPE_POSITIONS_FACTOR_ENV, raising=False)
     custom_op = pytest.importorskip("vllm.model_executor.custom_op")
     # Skip the platform dispatch (no GPU); the inv_freq / mscale math in __init__ is unchanged.
     monkeypatch.setattr(custom_op.CustomOp, "dispatch_forward", lambda self, **kw: None)
     monkeypatch.setattr(custom_op.CustomOp, "enabled", classmethod(lambda cls: False))
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
-    vllm = get_rope(head_size=256, max_position=262144, rope_parameters=dict(YARN), dtype=torch.bfloat16)
-    vllm_inv_freq = vllm._compute_inv_freq(YARN["factor"]).float()
-    cfg = _text_config(checkpoint, YARN)
-    ours = {
-        "HF": RopeConfig.from_text_config(cfg),
-        "vLLM ramp": RopeConfig.from_text_config(cfg, correction_max_position=ONE_M),
-    }
-    print(f"vLLM {type(vllm).__name__}: max_position_embeddings {vllm.max_position_embeddings}, mscale {vllm.mscale}")
-    for name, rope in ours.items():
-        rel = ((rope.inv_freq - vllm_inv_freq).abs() / vllm_inv_freq).tolist()
-        dims = [f"{d}:{r:.2%}" for d, r in enumerate(rel) if r > 1e-6]
-        print(f"ours ({name}, range {rope.correction_range}) vs vLLM inv_freq, dims differing: {dims or 'none'}")
-    assert ours["HF"].attention_scaling == pytest.approx(vllm.mscale, rel=1e-7)
+    vllm = get_rope(head_size=256, max_position=ORIGINAL, rope_parameters=dict(YARN), dtype=torch.bfloat16)
+    rope = RopeConfig.from_text_config(_text_config(checkpoint, YARN))
+    assert vllm.max_position_embeddings == rope.correction_max_position == ONE_M
+    torch.testing.assert_close(vllm._compute_inv_freq(YARN["factor"]).float(), rope.inv_freq, rtol=1e-6, atol=0)
+    assert rope.attention_scaling == pytest.approx(vllm.mscale, rel=1e-7)
+
+
+def test_yarn_without_mrope_section_takes_the_ordinary_range(checkpoint, monkeypatch):
+    """vLLM enlarges the position count only for parameters with an mrope_section. Without one the range is HF's
+    whatever the switch or the argument says, and it is vLLM's ordinary YaRN embedding's (skipped without vLLM)."""
+    plain = {k: v for k, v in YARN.items() if k not in ("mrope_section", "mrope_interleaved")}
+    cfg = _text_config(checkpoint, plain)
+    monkeypatch.delenv(MROPE_POSITIONS_FACTOR_ENV, raising=False)
+    rope = RopeConfig.from_text_config(cfg)
+    assert (rope.correction_max_position, rope.correction_range) == (ORIGINAL, (14, 22))
+    assert rope == RopeConfig.from_text_config(cfg, positions_factor=4)
+    assert torch.equal(
+        rope.inv_freq, RopeConfig.from_text_config(_text_config(checkpoint, YARN), positions_factor=1).inv_freq
+    )
+    assert rope_module.hf_rope_config(cfg).rope_parameters["original_max_position_embeddings"] == ORIGINAL
+
+    monkeypatch.setenv("VLLM_PLUGINS", "")
+    custom_op = pytest.importorskip("vllm.model_executor.custom_op")
+    monkeypatch.setattr(custom_op.CustomOp, "dispatch_forward", lambda self, **kw: None)
+    monkeypatch.setattr(custom_op.CustomOp, "enabled", classmethod(lambda cls: False))
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+
+    vllm = get_rope(head_size=256, max_position=ORIGINAL, rope_parameters=dict(plain), dtype=torch.bfloat16)
+    assert type(vllm).__name__ == "YaRNScalingRotaryEmbedding"
+    torch.testing.assert_close(vllm._compute_inv_freq(plain["factor"]).float(), rope.inv_freq, rtol=1e-6, atol=0)
 
 
 # ------------------------------------------------------------------------------------- ModelArgs plumbing
@@ -169,6 +217,7 @@ def model_args(checkpoint, monkeypatch):
 
     monkeypatch.setenv("HF_MODEL", str(checkpoint))
     monkeypatch.delenv(HF_OVERRIDES_ENV, raising=False)
+    monkeypatch.delenv(MROPE_POSITIONS_FACTOR_ENV, raising=False)
     # The synthetic checkpoint ships no tokenizer/processor files.
     monkeypatch.setattr(Qwen38FlashNextModelArgs, "create_tokenizer", lambda self: None)
     monkeypatch.setattr(Qwen38FlashNextModelArgs, "create_processor", lambda self: None)
@@ -188,8 +237,19 @@ def test_model_args_default_to_the_served_yarn(model_args):
     """Without vLLM and without QWEN38_HF_OVERRIDES: the model card's YaRN the server runs (tt/run_config.py)."""
     args = model_args(mesh_device=None, max_seq_len=ONE_M)
     assert args.rope_parameters_source == "run_config"
-    assert args.rope.rope_type == "yarn" and args.rope.factor == 4.0 and args.rope.correction_range == (14, 22)
+    assert args.rope.rope_type == "yarn" and args.rope.factor == 4.0 and args.rope.correction_range == (16, 24)
     assert abs(args.rope_attention_scaling - YARN_MSCALE) < 1e-12
+
+
+def test_model_args_take_the_correction_range_from_the_run_config(model_args, checkpoint, monkeypatch):
+    """HF's range with mrope_positions_factor 1, from a RunConfig or QWEN38_MROPE_POSITIONS_FACTOR, with and without
+    vLLM's hf_config."""
+    args = model_args(mesh_device=None, max_seq_len=ONE_M, run_config=RunConfig(mrope_positions_factor=1))
+    assert args.rope.correction_range == (14, 22) and args.rope.max_position == ONE_M
+    monkeypatch.setenv(MROPE_POSITIONS_FACTOR_ENV, "1")
+    for hf_config in (None, _served_hf_config(checkpoint, YARN)):
+        args = model_args(mesh_device=None, max_seq_len=ONE_M, hf_config=hf_config)
+        assert args.rope.correction_range == (14, 22) and args.rope.correction_max_position == ORIGINAL
 
 
 def test_model_args_plain_rope_from_config_json(model_args, monkeypatch):
@@ -210,7 +270,7 @@ def test_model_args_take_rope_from_served_hf_config(model_args, checkpoint, expe
     args = model_args(mesh_device=None, max_seq_len=ONE_M, hf_config=_served_hf_config(checkpoint, YARN))
     assert args.rope_parameters_source == "hf_config"
     assert args.hf_config.get_text_config().rope_parameters["rope_type"] == "yarn"
-    assert args.rope.rope_type == "yarn" and args.rope.factor == 4.0 and args.rope.correction_range == (14, 22)
+    assert args.rope.rope_type == "yarn" and args.rope.factor == 4.0 and args.rope.correction_range == (16, 24)
     assert abs(args.rope_attention_scaling - YARN_MSCALE) < 1e-12
     assert (args.rope_theta, args.rope_head_dim, args.mrope_section) == (10000000, 64, [11, 11, 10])
     with expect_error(ValueError, "max_seq_len 1048704 > 1048576 positions of yarn RoPE"):

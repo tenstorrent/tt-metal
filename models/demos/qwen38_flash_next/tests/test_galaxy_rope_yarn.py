@@ -29,10 +29,10 @@ N_HEADS = 6  # local query heads per chip (24 / TP 4)
 
 @pytest.fixture(scope="module")
 def yarn():
-    """HF YaRN config, its HF rotary embedding, and our tables of every served position."""
+    """HF YaRN config, its HF rotary embedding (served correction range), our tables of every served position."""
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     cfg = ref.text_config(rope_parameters=ref.YARN_ROPE_PARAMETERS)
-    return cfg, ref.hf.Qwen4ExpTextRotaryEmbedding(cfg), RopeTables(RopeConfig.from_text_config(cfg), ONE_M)
+    return cfg, ref.rotary_embedding(cfg), RopeTables(RopeConfig.from_text_config(cfg), ONE_M)
 
 
 def _positions():
