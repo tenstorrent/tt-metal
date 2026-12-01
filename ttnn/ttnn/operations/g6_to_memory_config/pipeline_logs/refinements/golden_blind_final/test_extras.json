@@ -1,0 +1,78 @@
+{
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[5120x16384-dram_interleaved-to-dram_width_sharded_8c_5120x2048-alignment=tile_aligned-dtype=BFLOAT4_B-in_buffer=dram-in_scheme=interleaved-layout=TILE-out_buffer=dram-out_scheme=width_sharded-rank=2_0]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 1234
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[5120x12928-dram_interleaved-to-dram_width_sharded_8c_5120x1664-alignment=tile_aligned-dtype=BFLOAT4_B-in_buffer=dram-in_scheme=interleaved-layout=TILE-out_buffer=dram-out_scheme=width_sharded-rank=2]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 1234
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[5120x3584-dram_interleaved-to-dram_width_sharded_8c_5120x448-alignment=tile_aligned-dtype=BFLOAT4_B-in_buffer=dram-in_scheme=interleaved-layout=TILE-out_buffer=dram-out_scheme=width_sharded-rank=2]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 1234
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[5120x9216-dram_interleaved-to-dram_width_sharded_8c_5120x1152-alignment=tile_aligned-dtype=BFLOAT4_B-in_buffer=dram-in_scheme=interleaved-layout=TILE-out_buffer=dram-out_scheme=width_sharded-rank=2]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 1234
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[1x1x16x12928-l1_width_sharded_8c_32x1664-to-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE-out_buffer=dram-out_scheme=interleaved-rank=4]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 0
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[1x1x1x5120-l1_width_sharded_8c_32x640-to-l1_width_sharded_40c_32x128-alignment=h_non_aligned-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE-out_buffer=l1-out_scheme=width_sharded-rank=4]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 0
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[1x16x1x256-dram_interleaved-to-l1_height_sharded_16c_32x256-alignment=h_non_aligned-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE-out_buffer=l1-out_scheme=height_sharded-rank=4]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 0
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[1x1x16x8704-l1_width_sharded_36c_32x256-to-l1_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE-out_buffer=l1-out_scheme=interleaved-rank=4]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 0
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[1x1x2048x2048-l1_block_sharded_80c_224x256-to-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT8_B-in_buffer=l1-in_scheme=block_sharded-layout=TILE-out_buffer=dram-out_scheme=interleaved-rank=4]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 0
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[16x128x5120-dram_interleaved-to-l1_interleaved-alignment=tile_aligned-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE-out_buffer=l1-out_scheme=interleaved-rank=3]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "randn",
+    "seed": 0
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[5120x16384-dram_interleaved-to-dram_width_sharded_8c_5120x2048-alignment=tile_aligned-dtype=BFLOAT4_B-in_buffer=dram-in_scheme=interleaved-layout=TILE-out_buffer=dram-out_scheme=width_sharded-rank=2_1]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "outliers",
+    "seed": 1234,
+    "outlier_scale": 1000.0,
+    "outlier_rate": 0.001
+  },
+  "eval/golden_tests/g6_to_memory_config/test_golden.py::test_op_loose[1x1x2048x1024-l1_block_sharded_64c_256x128-to-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT8_B-in_buffer=l1-in_scheme=block_sharded-layout=TILE-out_buffer=dram-out_scheme=interleaved-rank=4]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "input_gen": "outliers",
+    "seed": 1234,
+    "outlier_scale": 1000.0,
+    "outlier_rate": 0.001
+  }
+}
