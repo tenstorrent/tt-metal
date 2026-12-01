@@ -2620,8 +2620,10 @@ TEST_F(SlowDispatchMeshBufferTest, DebugZeroCopyByIova) {
     for (int i = 0; i < 40; i++) {
         auto holder =
             std::make_shared<std::vector<uint32_t, ttsl::aligned_allocator<uint32_t, 4096>>>(chunk_words, 0);
-        std::iota(holder->begin(), holder->begin() + bytes / sizeof(uint32_t), 0x1000 + i);
-        HostBuffer part(ttsl::Span<uint32_t>(holder->data(), holder->size()), MemoryPin(holder));
+        // Skip a page at each end so neighbouring blocks never pin the same page.
+        uint32_t* data = holder->data() + 1024;
+        std::iota(data, data + bytes / sizeof(uint32_t), 0x1000 + i);
+        HostBuffer part(ttsl::Span<uint32_t>(data, holder->size() - 2048), MemoryPin(holder));
         std::shared_ptr<tt_metal::experimental::PinnedMemory> pinned;
         try {
             pinned = tt_metal::experimental::PinnedMemory::Create(
@@ -2633,7 +2635,7 @@ TEST_F(SlowDispatchMeshBufferTest, DebugZeroCopyByIova) {
         auto& sysbuf = pinned->get_buffer(chip);
         std::vector<uint32_t> zeros(bytes / sizeof(uint32_t), 0);
         cluster.write_core(zeros.data(), bytes, core0, addr0, tt::umd::IoOrdering::Strict);
-        cluster.write_core(holder->data(), bytes, core0, addr0, tt::umd::IoOrdering::Relaxed, &sysbuf);
+        cluster.write_core(data, bytes, core0, addr0, tt::umd::IoOrdering::Relaxed, &sysbuf);
         cluster.dram_barrier(chip);
         std::vector<uint32_t> got(bytes / sizeof(uint32_t), 0);
         for (uint32_t off = 0; off < bytes; off += 2048) {
@@ -2641,7 +2643,7 @@ TEST_F(SlowDispatchMeshBufferTest, DebugZeroCopyByIova) {
         }
         size_t bad = 0;
         for (size_t k = 0; k < got.size(); k++) {
-            bad += got[k] != (*holder)[k];
+            bad += got[k] != data[k];
         }
         std::cout << "[iova-debug] pin " << i << " iova=0x" << std::hex << sysbuf.get_iova(0) << std::dec
                   << " mismatched_words=" << bad << " first=" << std::hex << got[0] << std::dec << std::endl;
