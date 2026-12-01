@@ -18,10 +18,13 @@
 #include "ttnn/common/queue_id.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/experimental/core_subset_write/copy_to_device_filtered.hpp"
+#include "ttnn/operations/experimental/region_write/write_tensor_regions.hpp"
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
 // NOLINTBEGIN(bugprone-unused-raii)
@@ -383,6 +386,35 @@ void py_module(nb::module_& mod) {
 
         - Empty ``logical_core_filter`` is a no-op (no shards are written).
         - Non-empty ``logical_core_filter`` with an interleaved device buffer raises an error.
+        )doc");
+
+    mod.def(
+        "copy_host_to_device_tensor_regions",
+        [](ttnn::Tensor& device_tensor,
+           const std::vector<std::tuple<
+               tt::tt_metal::distributed::MeshCoordinate,
+               uint64_t,
+               nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>>& writes,
+           bool blocking,
+           const std::optional<QueueId>& cq_id) {
+            std::vector<ttnn::experimental::region_write::TensorRegionWrite> regions;
+            regions.reserve(writes.size());
+            for (const auto& [coord, byte_offset, data] : writes) {
+                regions.push_back({coord, byte_offset, {static_cast<const std::byte*>(data.data()), data.nbytes()}});
+            }
+            ttnn::experimental::region_write::write_tensor_regions(device_tensor, regions, blocking, cq_id);
+        },
+        nb::arg("device_tensor"),
+        nb::arg("writes"),
+        nb::kw_only(),
+        nb::arg("blocking") = false,
+        nb::arg("cq_id") = nb::none(),
+        nb::call_guard<nb::gil_scoped_release>(),
+        R"doc(
+        Copies host buffers into byte regions of an interleaved device tensor's shards, one region per write:
+        ``writes`` is a list of ``(mesh_coordinate, byte_offset, buffer)``, where ``buffer`` is a contiguous CPU
+        array (numpy or torch) whose bytes go to that device's shard at ``byte_offset``. The buffers are copied into
+        the command queue before this returns, so they can be released right after, also when ``blocking`` is false.
         )doc");
 
     mod.def(

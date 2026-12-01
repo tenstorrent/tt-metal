@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+import numpy as np
+import pytest
+import torch
+
+import ttnn
+
+ROWS, WIDTH = 64, 32
+
+
+def _zeros_on_mesh(mesh_device):
+    rows, cols = tuple(mesh_device.shape)
+    return ttnn.from_torch(
+        torch.zeros(rows, cols, ROWS, WIDTH, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(rows, cols), dims=(0, 1)),
+    )
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1), (2, 2)], indirect=True)
+def test_copy_host_to_device_tensor_regions_writes_each_region_to_its_device(mesh_device):
+    rows, cols = tuple(mesh_device.shape)
+    tensor = _zeros_on_mesh(mesh_device)
+    gen = np.random.default_rng(0)
+    want = torch.zeros(rows, cols, ROWS, WIDTH, dtype=torch.int16)
+    writes = []
+    for r in range(rows):
+        for c in range(cols):
+            first, n = 1 + r + 2 * c, 3
+            data = gen.integers(0, 1 << 15, (n, WIDTH), dtype=np.uint16)
+            writes.append((ttnn.MeshCoordinate(r, c), first * WIDTH * 2, data))
+            want[r, c, first : first + n] = torch.from_numpy(data.view(np.int16))
+
+    ttnn.copy_host_to_device_tensor_regions(tensor, writes)
+
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=(rows, cols), dims=(0, 1))
+    got = ttnn.to_torch(tensor, mesh_composer=composer).view(torch.int16)
+    assert torch.equal(got, want)
+
+
+def test_copy_host_to_device_tensor_regions_refuses_a_region_past_the_shard(mesh_device, expect_error):
+    tensor = _zeros_on_mesh(mesh_device)
+    data = np.zeros((2, WIDTH), dtype=np.uint16)
+    with expect_error(RuntimeError, "exceeds the shard size"):
+        ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), (ROWS - 1) * WIDTH * 2, data)])

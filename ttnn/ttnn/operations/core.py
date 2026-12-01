@@ -585,6 +585,9 @@ ttnn.register_python_operation(
     name="ttnn.copy_host_to_device_tensor_partial",
     doc=doc,
 )(ttnn._ttnn.operations.core.copy_host_to_device_tensor_partial)
+ttnn.register_python_operation(
+    name="ttnn.copy_host_to_device_tensor_regions",
+)(ttnn._ttnn.operations.core.copy_host_to_device_tensor_regions)
 # Per-core partial writes have no safe dense-tensor golden without the device shard mapping.
 ttnn.register_python_operation(
     name="ttnn.copy_device_to_host_tensor",
