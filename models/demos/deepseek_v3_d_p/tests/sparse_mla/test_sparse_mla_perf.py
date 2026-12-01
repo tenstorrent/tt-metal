@@ -74,7 +74,8 @@ MODES = ("untraced", "traced")
 # subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus, and K3.1 Galaxy and Galaxy 4x4: mean of CI runs on
 # the SC1 high-power legs. GLM-5.3 Galaxy 4x4, K3.1 Galaxy 4x4 subtorus and LoudBox: estimates scaled from one Galaxy;
 # LoudBox by the Galaxy 8x4 ratios. Galaxy long full layers dispatch from their model's cutoff: those entries scaled by
-# the gather -> dispatch ratio measured on a Galaxy 8x4.
+# the gather -> dispatch ratio measured on a Galaxy 8x4. Galaxy 4x4 and 4x4 subtorus run SP on mesh axis 0, where full
+# layers dispatch from the cutoff: scaled by the measured ratio of SP on axis 0 to SP on axis 1. To re-centre on CI.
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.19, 1.82, 4.45, 4.15),
@@ -82,14 +83,14 @@ _TARGETS_MS = {
         "glm_5_3-no_indexer": (1.52, 1.16, 1.52, 1.16),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (2.27, 2.07, 6.26, 5.96),
-        "glm_5_3": (2.49, 2.16, 6.41, 5.99),
-        "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
+        "kimi_k3_1": (1.99, 1.77, 4.19, 3.93),
+        "glm_5_3": (2.24, 1.89, 4.49, 4.11),
+        "glm_5_3-no_indexer": (1.73, 1.24, 1.46, 1.16),
     },
     "Galaxy 4x4 subtorus": {
-        "kimi_k3_1": (2.42, 2.24, 6.04, 5.86),
-        "glm_5_3": (2.16, 1.83, 6.08, 5.71),
-        "glm_5_3-no_indexer": (1.32, 1.10, 1.35, 1.14),
+        "kimi_k3_1": (2.40, 2.24, 4.50, 4.34),
+        "glm_5_3": (2.12, 1.80, 4.65, 4.31),
+        "glm_5_3-no_indexer": (1.27, 1.10, 1.23, 0.98),
     },
     "LoudBox": {
         # Mean across three runs with a populated, seeded synthetic prefix.
