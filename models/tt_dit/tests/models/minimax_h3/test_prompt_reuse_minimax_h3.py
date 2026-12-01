@@ -22,7 +22,7 @@ def _fake_pipeline(monkeypatch):
 
     def encode_prompt(prompt, *, keyframes=()):
         fake.encoded.append(prompt)
-        return ("device", prompt), torch.zeros(3)
+        return ("device", prompt), torch.full((3,), len(fake.encoded))
 
     fake.encode_prompt = encode_prompt
     monkeypatch.setattr(
@@ -65,6 +65,8 @@ def test_a_request_keeps_its_encode_once_it_repeats_and_uploads_it_from_then_on(
     assert (
         _encode(fake, "a cat", [_keyframe()]) == _encode(fake, "a cat", [_keyframe()]) == ("uploaded", "a cat", "mesh")
     )
+    # A reuse hands back the tags of the encode it kept, the second one.
+    assert pm.MiniMaxH3Pipeline._encode_request_prompt(fake, "fl2va", "a cat", [_keyframe()])[1].tolist() == [2, 2, 2]
     assert _encode(fake, "a cat", [_keyframe(1)]) == ("device", "a cat")
     assert fake.encoded == ["a cat", "a cat", "a cat"] and fake.read_back == ["a cat"]
 
