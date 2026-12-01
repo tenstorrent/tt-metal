@@ -29,7 +29,7 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.tt_dit.models.transformers.magi2.transformer_magi2 import MultiHeadMoELayer
+from models.tt_dit.models.transformers.magi2.transformer_magi2 import MultiHeadMoELayer, Sections
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
@@ -85,6 +85,26 @@ def _moes(model) -> list:
     return [layer.mlp.moe_mlp for layer in model.block.layers if isinstance(layer.mlp, MultiHeadMoELayer)]
 
 
+def _expert_rows(loads: torch.Tensor, hl: int, step: int = 32) -> dict[str, int]:
+    """Expert-matmul rows one device runs in a MoE call, from the loads [H, sp, ec] (every device runs the same shapes):
+    `equal` every expert padded to the largest load (now); `ranked` each device's experts sorted by load, rank k padded
+    to the largest k-th load over the devices; `tiers2` / `tiers3` the same with 2 / 3 capacities over the ranks;
+    `pairs` the most routed (token, expert) pairs of a device (the reference's work)."""
+    pad = lambda t: -(-int(t) // step) * step  # noqa: E731
+    out = dict.fromkeys(("equal", "ranked", "tiers2", "tiers3", "pairs"), 0)
+    for hh in range(hl):
+        dev = loads[hh::hl].reshape(-1, loads.shape[-1]).long()  # [devices, ec] for local head hh
+        caps = [pad(c) for c in dev.sort(dim=-1, descending=True).values.max(dim=0).values]  # non-increasing
+        ec = len(caps)
+        out["equal"] += ec * caps[0]
+        out["ranked"] += sum(caps)
+        out["tiers2"] += min(a * caps[0] + (ec - a) * caps[a] for a in range(1, ec))
+        out["tiers3"] += min(a * caps[0] + (b - a) * caps[a] + (ec - b) * caps[b]
+                             for a in range(1, ec) for b in range(a + 1, ec))  # fmt: skip
+        out["pairs"] += int(dev.sum(-1).max())
+    return out
+
+
 @MESH
 @pytest.mark.timeout(1200)
 def test_preview_pass_time(mesh_device):
@@ -135,15 +155,29 @@ def test_preview_pass_time(mesh_device):
     for layer, fwd in originals:
         layer.forward = fwd
 
+    # Per section of the MoE layers (synchronized at each section), mean ms per MoE layer.
+    sections = Sections(mesh_device)
+    for m in _moes(model):
+        m.sections = sections
+    model(seqs[0], rows[0], tv, ta, 500.0)
+    for m in _moes(model):
+        m.sections = None
+    n_moe = len(_moes(model))
+    moe_section_ms = {k: round(v / n_moe, 1) for k, v in sections.ms.items()}
+
     summary = {
         "seconds": seconds, "latent_thw": [t_len, h, w], "tokens": [s.n for s in seqs],
         "load_s": pipe.timings["preview_load_s"], "first_cfg_pass_s": warm, "cfg_pass_s": passes,
         "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
-        "moe_rows_maxload_capacity": stats,
+        "moe_rows_maxload_rowsrun_pairs": stats,
+        "moe_tiers": [m.last_plans for m in _moes(model)],
+        "moe_section_ms": moe_section_ms,
+        "expert_rows_per_device": [_expert_rows(m.last_loads, m.local_heads) for m in _moes(model)],
         "estimate_100_steps_s": 100 * min(passes),
     }  # fmt: skip
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
+    torch.save({i: m.last_loads for i, m in enumerate(_moes(model))}, os.path.join(out_dir, "moe_loads.pt"))
     with open(os.path.join(out_dir, "pass_time.json"), "w") as f:
         json.dump(summary, f, indent=1)
     logger.info(f"PASS TIME {json.dumps(summary)}")

@@ -8,8 +8,8 @@ and the pre / post adapters. State dicts are the reference modules' own (`load_t
 
 Mesh (see `layers_magi2.py`): rows over the sequence-parallel axis, attention heads (24 -> 6 per device) and the MoE's
 12 heads (-> 3 per device) over the tensor-parallel axis, and each MoE head's 256 experts over the sequence-parallel
-axis (32 per device): every device routes its own rows, gathers its head group's rows from the ring, runs its 32
-experts densely on all of them, and a reduce-scatter sums the expert groups and returns each device its rows.
+axis (32 per device): every device routes its own rows, gathers its head group's rows from the ring, runs each of its 32
+experts on the rows routed to it (`CoreMultiHeadMoE`), and a reduce-scatter sums the expert groups and returns each device its rows.
 
 Precision follows the reference: residual streams bf16; mHC norm, projections, Sinkhorn and the stream mixes in fp32
 rounded to bf16 where the reference rounds; q / k norm and RoPE fp32, attention bf16; linears bf16 in, fp32 accumulate.
@@ -18,6 +18,7 @@ rounded to bf16 where the reference rounds; q / k norm and RoPE fp32, attention 
 from __future__ import annotations
 
 import math
+import time
 
 import torch
 from loguru import logger
@@ -51,6 +52,24 @@ HIDDEN, HEAD_DIM, HEADS = 3072, 128, 24
 MHC_STREAMS = 4
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
+_TOPK_TOO_LARGE: set[tuple[int, int]] = set()  # (k, width) pairs ttnn.topk rejected ("not enough cores or cache")
+
+
+class Sections:
+    """Opt-in device time per named section of a forward (synchronizes the mesh at each mark: profiling only)."""
+
+    def __init__(self, mesh_device: ttnn.MeshDevice):
+        self.mesh_device, self.ms, self.t = mesh_device, {}, 0.0
+
+    def start(self) -> None:
+        ttnn.synchronize_device(self.mesh_device)
+        self.t = time.perf_counter()
+
+    def mark(self, name: str) -> None:
+        ttnn.synchronize_device(self.mesh_device)
+        now = time.perf_counter()
+        self.ms[name] = self.ms.get(name, 0.0) + 1000 * (now - self.t)
+        self.t = now
 
 
 class PreviewAttention(Module):
@@ -134,15 +153,22 @@ class PreviewMLP(Module):
 class CoreMultiHeadMoE(Module):
     """`CoreMultiHeadMoE`: 12 heads x 256 experts (256 -> 1280 -> 256), sigmoid router with expert bias, top-6,
     L1-normalised, x4.9. Heads over the TP axis, each head's experts over the SP axis (see the module docstring).
-    Router logits as an exact fp32 multiply-accumulate (stage 1b: ttnn.matmul's ~2^-12 rounding flips top-6 choices).
+    Router logits as an exact fp32 multiply-accumulate (stage 1b: ttnn.matmul's ~2^-12 rounding flips top-6 choices),
+    `ROUTER_BLOCK` inputs at a time.
 
-    Experts are routed: each local expert runs only on its own tokens. Per head, every expert gets a region of
-    `capacity` rows (the largest expert load of the call, read to the host, rounded up to `CAPACITY_STEP`): a top-k
-    over (routed ? n - row : 0) lists each expert's tokens in row order, `ttnn.embedding` gathers their rows, one
-    batched matmul per projection runs all local experts (HiFi4, fp32 accumulate, as the dense path), and
-    `post_combine_reduce` sums each token's expert rows (row = expert * capacity + rank of the token in its expert)."""
+    Experts are routed: each local expert runs only on its own tokens. Real routing is very uneven (a few experts take
+    most rows of a noisy latent), and every device runs the same shapes, so per head the host reads every device's
+    expert loads, sorts each device's experts by load, and splits the ranks into up to three tiers; a tier's capacity
+    is the largest load at its first rank over all devices (`_plan`). The host sends each device its permutation.
+    Per tier: a top-k over (routed ? n - row : 0) lists each ranked expert's tokens in row order, `ttnn.embedding`
+    gathers their rows and the ranked experts' weights (stored row-major [experts * d, I], down transposed), one
+    batched matmul per projection runs the tier (HiFi4, fp32 accumulate), and `post_combine_reduce` sums each token's
+    expert rows (row = its expert's region offset + the token's rank in that expert)."""
 
+    ROUTER_BLOCK = 32  # router inputs multiplied per op before the fp32 sums
     CAPACITY_STEP = 128  # capacity rounding: bounds the number of distinct program shapes
+    TIER_STARTS = (1, 2, 4, 8, 16)  # ranks where a tier may start (bounds the number of shapes)
+    TIER_COST_ROWS = 1024  # a tier's fixed cost (op launches) in expert rows, for _plan
 
     def __init__(self, layout: MeshLayout, *, num_heads: int = 12, num_experts: int = 256, d: int = 256,
                  inter: int = 1280, top_k: int = 6, route_scale: float = 4.9):  # fmt: skip
@@ -155,17 +181,16 @@ class CoreMultiHeadMoE(Module):
         self.local_heads, self.local_experts = num_heads // tp, num_experts // sp
         dev, ta, sa = layout.mesh_device, layout.tp_axis, layout.sp_axis
         ec = self.local_experts
-        # gate [H, d, E] per head group; expert weights [H, E, d, I] (gate, up) and [H, E, I, d] (down), experts over SP.
+        # gate [H, d, E] per head group; expert weights row-major [H, E * d, I] (gate, up, and down transposed) so
+        # ttnn.embedding can gather any device's ranked experts; experts over SP.
         self.gate = Parameter(total_shape=[num_heads, d, num_experts], mesh_axes=[ta, None, None], device=dev,
                               dtype=ttnn.float32)  # fmt: skip
         self.expert_bias = Parameter(total_shape=[num_heads, 1, num_experts], mesh_axes=[ta, None, None],
                                      device=dev, dtype=ttnn.float32)  # fmt: skip
-        self.w_gate = Parameter(total_shape=[num_heads, num_experts, d, inter], mesh_axes=[ta, sa, None, None],
-                                device=dev)  # fmt: skip
-        self.w_up = Parameter(total_shape=[num_heads, num_experts, d, inter], mesh_axes=[ta, sa, None, None],
-                              device=dev)  # fmt: skip
-        self.w_down = Parameter(total_shape=[num_heads, num_experts, inter, d], mesh_axes=[ta, sa, None, None],
-                                device=dev)  # fmt: skip
+        rm = dict(mesh_axes=[ta, sa, None], device=dev, layout=ttnn.ROW_MAJOR_LAYOUT)
+        self.w_gate = Parameter(total_shape=[num_heads, num_experts * d, inter], **rm)
+        self.w_up = Parameter(total_shape=[num_heads, num_experts * d, inter], **rm)
+        self.w_down_t = Parameter(total_shape=[num_heads, num_experts * d, inter], **rm)
         # Per device: [E, ec] 0/1 that picks this device's ec experts' routing weights.
         sel = torch.zeros(sp, num_experts, ec)
         for s in range(sp):
@@ -179,7 +204,8 @@ class CoreMultiHeadMoE(Module):
         self.iota = layout.replicated(torch.arange(num_experts, dtype=torch.float32).view(1, 1, 1, num_experts))
         self.compute = hifi4(dev)
         self._consts: dict = {}
-        self.stats: list[tuple[int, int, int]] = []  # (rows, max expert load, capacity) per call
+        self.stats: list[tuple[int, int, int, int]] = []  # (rows, max expert load, capacity, most pairs) per call
+        self.sections: Sections | None = None  # set by profiling tests
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -189,10 +215,10 @@ class CoreMultiHeadMoE(Module):
             state["expert_bias"] = state.pop("router.expert_bias").float().view(h, 1, e)
         state.pop("router.expert_bias_ema", None)
         for name, key in (("W_gate", "w_gate"), ("W_up", "w_up")):
-            if name in state:  # [H*E, d, I] -> [H, E, d, I]
-                state[key] = state.pop(name).view(h, e, d, i)
-        if "W_down" in state:  # [H*E, I, d] -> [H, E, I, d]
-            state["w_down"] = state.pop("W_down").view(h, e, i, d)
+            if name in state:  # [H*E, d, I] -> [H, E*d, I]
+                state[key] = state.pop(name).reshape(h, e * d, i)
+        if "W_down" in state:  # [H*E, I, d] -> [H, E*d, I] (transposed)
+            state["w_down_t"] = state.pop("W_down").view(h, e, i, d).transpose(2, 3).reshape(h, e * d, i)
 
     def _const(self, key, make):
         if key not in self._consts:
@@ -201,24 +227,90 @@ class CoreMultiHeadMoE(Module):
 
     def _slots(self, key_t: ttnn.Tensor, capacity: int) -> ttnn.Tensor:
         """Row indices of the `capacity` largest keys per expert row of key_t [1, h, ec, n] -> uint32 [1, h, ec, cap]."""
-        try:
-            _, idx = ttnn.topk(key_t, k=capacity, dim=-1, largest=True, sorted=True)
-        except RuntimeError as err:
-            logger.warning(f"topk k={capacity} over {key_t.shape[-1]} failed ({err}); using sort")
+        idx = None
+        if (capacity, key_t.shape[-1]) not in _TOPK_TOO_LARGE:
+            try:
+                _, idx = ttnn.topk(key_t, k=capacity, dim=-1, largest=True, sorted=True)
+            except RuntimeError:
+                _TOPK_TOO_LARGE.add((capacity, key_t.shape[-1]))
+                logger.info(f"topk k={capacity} over {key_t.shape[-1]} does not fit; using sort")
+        if idx is None:
             _, idx = ttnn.sort(key_t, dim=-1, descending=True)
             idx = ttnn.slice(idx, [0, 0, 0, 0], [1, key_t.shape[1], key_t.shape[2], capacity])
         return ttnn.typecast(idx, ttnn.uint32) if idx.dtype != ttnn.uint32 else idx
 
+    @classmethod
+    def _capacity(cls, load: int, n: int) -> int:
+        """Load rounded up to CAPACITY_STEP below 1024 rows, to 512 above (bounds the number of shapes), at most the
+        n gathered rows (a multiple of 32)."""
+        step = cls.CAPACITY_STEP if load <= 1024 else 512
+        return min(n, max(cls.CAPACITY_STEP, -(-int(load) // step) * step))
+
+    @classmethod
+    def _plan(cls, caps: list[int], n: int) -> list[tuple[int, int, int]]:
+        """Tiers (first rank, end rank, capacity) over the ranks of experts sorted by load, from `caps`, the largest
+        load at each rank over the devices (non-increasing): the cheapest of one, two or three tiers starting at
+        TIER_STARTS, counting each tier's rows plus TIER_COST_ROWS."""
+        ec = len(caps)
+        starts = [a for a in cls.TIER_STARTS if a < ec]
+        options = [[0]] + [[0, a] for a in starts] + [[0, a, b] for a in starts for b in starts if b > a]
+        best = None
+        for bounds in options:
+            tiers = [(a, b, cls._capacity(caps[a], n)) for a, b in zip(bounds, bounds[1:] + [ec])]
+            cost = sum((b - a) * c + cls.TIER_COST_ROWS for a, b, c in tiers)
+            if best is None or cost < best[0]:
+                best = (cost, tiers)
+        return best[1]
+
+    def _rank_tensors(self, loads: torch.Tensor, n: int) -> tuple[list[list[tuple[int, int, int]]], ttnn.Tensor, ttnn.Tensor,
+                                                           ttnn.Tensor]:  # fmt: skip
+        """From every device's expert loads [H, sp, ec] (H = tp * local heads): per local head the tiers, and per
+        device and local head its experts sorted by load (ties in expert order):
+        perm [1, hl, ec, ec] bf16 0/1 (column k picks the rank-k expert), offset [1, hl, 1, ec] fp32 (each expert's
+        first row in the tiers' concatenated rows), weight_rows [1, hl, 1, ec * d] uint32 row-major (rows of the
+        ranked experts in the [hl * ec * d, I] weight tables)."""
+        lay, hl, d = self.layout, self.local_heads, self.d
+        h_all, sp, ec = loads.shape
+        order = torch.sort(loads.long(), dim=-1, descending=True, stable=True).indices  # [H, sp, ec] rank -> expert
+        plans, offset_rank = [], torch.zeros(h_all, sp, ec)
+        for hh in range(hl):
+            ranked = torch.gather(loads[hh::hl].long(), -1, order[hh::hl])  # [tp, sp, ec]
+            tiers = self._plan([int(c) for c in ranked.reshape(-1, ec).max(dim=0).values], n)
+            plans.append(tiers)
+            off, rows = torch.zeros(ec), 0
+            for a, b, c in tiers:
+                off[a:b] = rows + c * torch.arange(b - a)
+                rows += (b - a) * c
+            offset_rank[hh::hl] = off
+        offset = torch.zeros(h_all, sp, ec).scatter_(-1, order, offset_rank)
+        perm = torch.nn.functional.one_hot(order, ec).transpose(-1, -2).float()  # [H, sp, ec (expert), ec (rank)]
+        head = (torch.arange(h_all) % hl).view(h_all, 1, 1, 1)
+        rows = (head * ec + order.unsqueeze(-1)) * d + torch.arange(d)  # [H, sp, ec, d]
+        axes = [None, lay.tp_axis, lay.sp_axis, None]
+        dev = lay.mesh_device
+        perm_t = tensor.from_torch(perm.reshape(1, h_all, sp * ec, ec), device=dev, mesh_axes=axes)
+        offset_t = tensor.from_torch(offset.view(1, h_all, sp, ec), device=dev, dtype=ttnn.float32, mesh_axes=axes)
+        rows_t = tensor.from_torch(rows.reshape(1, h_all, sp, ec * d).int(), device=dev, dtype=ttnn.uint32,
+                                   layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=axes)  # fmt: skip
+        return plans, perm_t, offset_t, rows_t
+
     def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
         """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
-        h, s, d = x_heads.shape[1], x_heads.shape[2], self.d
-        x32 = to_f32(x_heads)
-        gate = self.gate.data  # [h, d, E] on this device
+        h, s, d, e, b = x_heads.shape[1], x_heads.shape[2], self.d, self.num_experts, self.ROUTER_BLOCK
+        # Inputs on dim 0: x_t [d, h, S, 1], gate_t [d, h, 1, E]; each block's products [b, h, S, E] are summed
+        # pairwise over dim 0 (fp32 elementwise adds, exact products: x is bf16).
+        x_t = ttnn.permute(to_f32(x_heads), (3, 1, 2, 0))
+        g_t = self._const("gate_t", lambda: ttnn.permute(ttnn.reshape(self.gate.data, [h, d, 1, e]), (1, 0, 2, 3)))
         logits = None
-        for j in range(d):
-            g_row = ttnn.reshape(ttnn.slice(gate, [0, j, 0], [h, j + 1, self.num_experts]), [1, h, 1, self.num_experts])
-            term = ttnn.multiply(ttnn.slice(x32, [0, 0, 0, j], [1, h, s, j + 1]), g_row)
-            logits = term if logits is None else ttnn.add(logits, term)
+        for j in range(0, d, b):
+            prod = ttnn.multiply(ttnn.slice(x_t, [j, 0, 0, 0], [j + b, h, s, 1]),
+                                 ttnn.slice(g_t, [j, 0, 0, 0], [j + b, h, 1, e]))  # fmt: skip
+            k = b
+            while k > 1:
+                k //= 2
+                prod = ttnn.add(ttnn.slice(prod, [0, 0, 0, 0], [k, h, s, e]), ttnn.slice(prod, [k, 0, 0, 0], [2 * k, h, s, e]))
+            logits = prod if logits is None else ttnn.add(logits, prod)
+        logits = ttnn.reshape(logits, [1, h, s, e])
         scores = ttnn.sigmoid(logits)
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
         _, indices = ttnn.topk(ttnn.add(scores, bias), k=self.top_k, dim=-1, sorted=True)
@@ -236,56 +328,85 @@ class CoreMultiHeadMoE(Module):
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """x [1, 1, R, local_heads * d] bf16 (this device's head group) -> same shape bf16."""
-        lay, hl, d = self.layout, self.local_heads, self.d
-        r = x.shape[2]
+        lay, hl, d, sec = self.layout, self.local_heads, self.d, self.sections
+        if sec:
+            sec.start()
         x_heads = split_heads(x, hl, d)  # [1, hl, R, d]
         weights = self.route(x_heads)  # [1, hl, R, E] fp32
+        if sec:
+            sec.mark("route")
         # Every row of the ring for this head group; then this device's experts on all of them.
         x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
         w_all = lay.ccl_manager.all_gather(to_bf16(weights), dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+        if sec:
+            sec.mark("all_gather")
         n, ec, inter = x_all.shape[2], self.local_experts, self.inter
         mm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.compute)  # noqa: E731
         wl = mm(w_all, self.select)  # [1, hl, n, ec] this device's experts' weights (exact: 0/1 selection)
         mask = ttnn.gtz(wl)
-        # Largest expert load of the call, over every device: sets the per-expert region size (host sync).
-        load = ttnn.max(ttnn.sum(mask, dim=2, keepdim=True), dim=-1, keepdim=True)  # [1, hl, 1, 1]
-        max_load = int(tensor.to_torch(load, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None]).max().item())
-        cap = max(self.CAPACITY_STEP, -(-max_load // self.CAPACITY_STEP) * self.CAPACITY_STEP)
-        self.stats.append((n, max_load, cap))
-        # Each expert's tokens in row order: top-cap of (n - row) over its routed rows.
+        # Every device's expert loads (host sync): the tiers and each device's experts in load order.
+        load = ttnn.sum(mask, dim=2, keepdim=True)  # [1, hl, 1, ec] tokens per local expert
+        self.last_loads = tensor.to_torch(load, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])[0]  # [H, sp, ec]
+        plans, perm, offset, weight_rows = self._rank_tensors(self.last_loads, n)
+        self.last_plans = plans
+        rows_run = sum((b - a) * c for tiers in plans for a, b, c in tiers)
+        pairs = int(self.last_loads.sum(-1).max().item())  # most routed (token, expert) pairs of one device and head
+        self.stats.append((n, int(self.last_loads.max().item()), rows_run, pairs))
+        if sec:
+            sec.mark("select_load")
+        # Combine table: token row -> its expert's first row + its rank among the expert's tokens.
+        rank = ttnn.multiply(ttnn.subtract(ttnn.cumsum(mask, dim=2), 1.0), mask)
+        row_index = ttnn.typecast(ttnn.add(rank, offset), ttnn.uint32)
         row_key = self._const(("row_key", n), lambda: self.layout.replicated(
             (n - torch.arange(n, dtype=torch.float32)).view(1, 1, n, 1)))  # fmt: skip
-        slots = self._slots(ttnn.transpose(ttnn.multiply(mask, row_key), -2, -1), cap)  # [1, hl, ec, cap]
-        # Combine table: token row -> expert * cap + its rank among the expert's tokens (weight 0 where not routed).
-        base = self._const(("base", cap), lambda: self.layout.replicated(
-            (torch.arange(ec, dtype=torch.float32) * cap).view(1, 1, 1, ec)))  # fmt: skip
-        rank = ttnn.multiply(ttnn.subtract(ttnn.cumsum(mask, dim=2), 1.0), mask)
-        row_index = ttnn.typecast(ttnn.add(rank, base), ttnn.uint32)
+        tables = [ttnn.reshape(w.data, [hl * ec * d, inter]) for w in (self.w_gate, self.w_up, self.w_down_t)]
+        if sec:
+            sec.mark("combine_index")
         outs = []
-        for hh in range(hl):
+        for hh, tiers in enumerate(plans):
             head = lambda t, w: ttnn.slice(t, [0, hh, 0, 0], [1, hh + 1, t.shape[2], w])  # noqa: E731 [1, 1, n, w]
-            idx = ttnn.to_layout(ttnn.reshape(ttnn.slice(slots, [0, hh, 0, 0], [1, hh + 1, ec, cap]), [1, ec * cap]),
-                                 ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
-            # Gather table: this head's rows [n, d | ec routing weights], bf16 row-major.
-            table = ttnn.concat([head(x_all, d), to_bf16(head(wl, ec))], dim=-1)
-            table = ttnn.to_layout(ttnn.reshape(table, [n, d + ec]), ttnn.ROW_MAJOR_LAYOUT)
-            g_rows = ttnn.embedding(idx, table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [1, ec*cap, d+ec]
-            g_rows = ttnn.reshape(g_rows, [1, ec, cap, d + ec])
-            xs = ttnn.slice(g_rows, [0, 0, 0, 0], [1, ec, cap, d])
-            ws = ttnn.sum(ttnn.multiply(ttnn.slice(g_rows, [0, 0, 0, d], [1, ec, cap, d + ec]), self.eye), dim=-1,
-                          keepdim=True)  # [1, ec, cap, 1]: each slot's own expert weight  # fmt: skip
-            w_g = ttnn.slice(self.w_gate.data, [hh, 0, 0, 0], [hh + 1, ec, d, inter])
-            w_u = ttnn.slice(self.w_up.data, [hh, 0, 0, 0], [hh + 1, ec, d, inter])
-            w_d = ttnn.slice(self.w_down.data, [hh, 0, 0, 0], [hh + 1, ec, inter, d])
-            hidden = to_bf16(ttnn.multiply(swiglu7(mm(xs, w_g), mm(xs, w_u)), to_f32(ws)))
-            y = mm(hidden, w_d, ttnn.bfloat16)  # [1, ec, cap, d]
-            y = ttnn.to_layout(ttnn.reshape(y, [ec * cap, d]), ttnn.ROW_MAJOR_LAYOUT)
+            p = head(perm, ec)  # [1, 1, ec, ec]
+            # Ranked experts (column k = the rank-k expert): routing mask and weights (0/1 permutation: exact).
+            mask_r = mm(to_bf16(head(mask, ec)), p)
+            wl_r = mm(to_bf16(head(wl, ec)), p, ttnn.bfloat16)
+            # Each ranked expert's tokens in row order: top-cap of (n - row) over its routed rows.
+            slots = self._slots(ttnn.transpose(ttnn.multiply(mask_r, row_key), -2, -1), tiers[0][2])  # [1, 1, ec, cap]
+            slots = ttnn.to_layout(slots, ttnn.ROW_MAJOR_LAYOUT)
+            idx = [ttnn.reshape(ttnn.slice(slots, [0, 0, a, 0], [1, 1, b, c]), [1, (b - a) * c]) for a, b, c in tiers]
+            idx = ttnn.concat(idx, dim=-1) if len(idx) > 1 else idx[0]
+            # Gather table: this head's rows [n, d | ec ranked routing weights], bf16 row-major.
+            table = ttnn.to_layout(ttnn.reshape(ttnn.concat([head(x_all, d), wl_r], dim=-1), [n, d + ec]),
+                                   ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+            g_rows = ttnn.embedding(idx, table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [1, rows, d + ec]
+            if sec:
+                sec.mark("gather")
+            ys, start = [], 0
+            for a, b, c in tiers:
+                g = ttnn.reshape(ttnn.slice(g_rows, [0, start, 0], [1, start + (b - a) * c, d + ec]), [1, b - a, c, d + ec])
+                start += (b - a) * c
+                xs = ttnn.slice(g, [0, 0, 0, 0], [1, b - a, c, d])
+                ws = ttnn.sum(ttnn.multiply(ttnn.slice(g, [0, 0, 0, d], [1, b - a, c, d + ec]),
+                                            ttnn.slice(self.eye, [0, a, 0, 0], [1, b, 1, ec])), dim=-1,
+                              keepdim=True)  # [1, n_t, c, 1]: each slot's own expert weight  # fmt: skip
+                wr = ttnn.reshape(ttnn.slice(weight_rows, [0, hh, 0, a * d], [1, hh + 1, 1, b * d]), [1, (b - a) * d])
+                w_g, w_u, w_dt = [ttnn.reshape(ttnn.embedding(wr, t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16),
+                                               [1, b - a, d, inter]) for t in tables]  # fmt: skip
+                hidden = to_bf16(ttnn.multiply(swiglu7(mm(xs, w_g), mm(xs, w_u)), to_f32(ws)))
+                y = ttnn.matmul(hidden, w_dt, transpose_b=True, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
+                ys.append(ttnn.reshape(y, [(b - a) * c, d]))
+            y = ttnn.to_layout(ttnn.concat(ys, dim=0) if len(ys) > 1 else ys[0], ttnn.ROW_MAJOR_LAYOUT)
+            if sec:
+                sec.mark("experts")
             ri = ttnn.to_layout(ttnn.slice(row_index, [0, hh, 0, 0], [1, hh + 1, n, ec]), ttnn.ROW_MAJOR_LAYOUT)
             wt = ttnn.to_layout(to_bf16(ttnn.slice(mask, [0, hh, 0, 0], [1, hh + 1, n, ec])), ttnn.ROW_MAJOR_LAYOUT)
             combined = ttnn.experimental.deepseek_prefill.post_combine_reduce(
                 y, wt, expert_dim=3, output_memory_config=ttnn.DRAM_MEMORY_CONFIG, combine_row_index=ri
             )  # [1, 1, n, d]: sum of each token's local expert rows
+            if sec:
+                sec.mark("combine")
             outs.append(lay.ccl_manager.reduce_scatter(to_bf16(combined), dim=2, mesh_axis=lay.sp_axis))  # [1, 1, R, d]
+            if sec:
+                sec.mark("reduce_scatter")
         out = ttnn.concat(outs, dim=1) if hl > 1 else outs[0]  # [1, hl, R, d]
         return merge_heads(out)
 
@@ -316,14 +437,25 @@ class MultiHeadMoELayer(Module):
         return to_bf16(swiglu7(to_bf16(g), to_bf16(u)))
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+        sec = self.moe_mlp.sections
+        if sec:
+            sec.start()
         norm = to_bf16(self.pre_norm(x, masks))
-        moe_out = self.moe_mlp(self.split_linear(norm))
+        split = self.split_linear(norm)
+        if sec:
+            sec.mark("norm_split_linear")
+        moe_out = self.moe_mlp(split)
         merged = to_bf16(self.layout.all_reduce(self.merge_linear(moe_out)))
+        if sec:
+            sec.mark("merge_linear")
         x1 = self._swiglu(self.shared_expert_fc1(norm))
         x2 = self._swiglu(self.modality_specific_shared_expert_fc1(norm, masks))
         y1 = to_bf16(self.layout.all_reduce(self.shared_expert_fc2(x1)))
         y2 = to_bf16(self.layout.all_reduce(self.modality_specific_shared_expert_fc2(x2, masks)))
-        return ttnn.add(merged, ttnn.add(y1, y2))
+        out = ttnn.add(merged, ttnn.add(y1, y2))
+        if sec:
+            sec.mark("shared_experts")
+        return out
 
 
 class PreviewLayer(Module):
