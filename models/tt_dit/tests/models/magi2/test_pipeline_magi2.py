@@ -214,7 +214,7 @@ def test_preview_pass_time(mesh_device):
             "router": (_set_router, lambda: _moes(model)[0].router_kernel),
             "sumsq": (lambda on: layers_magi2.SUMSQ.update(on=on), lambda: layers_magi2.SUMSQ["on"]),
         }
-        for name in [n for n in ab_names.split(",") if n in switches]:
+        for name in [n for n in ab_names.replace("+", ",").split(",") if n in switches]:
             setter, engaged = switches[name]
             res = {"engaged_before": engaged()}
             for on in (False, True):
