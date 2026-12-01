@@ -14,10 +14,10 @@
 
 #include <functional>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
@@ -91,7 +91,11 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledMetalV2ProgramFactory::
             operation_attributes.sub_core_grid.has_value()
                 ? split_work_to_cores(operation_attributes.sub_core_grid.value(), num_output_pages)
                 : split_work_to_cores(grid, num_output_pages);
-    TT_ASSERT(num_cores <= num_output_pages);
+    TT_FATAL(
+        num_cores <= num_output_pages,
+        "num_cores ({}) should be at most num_output_pages ({}) but isn't",
+        num_cores,
+        num_output_pages);
 
     // ---- ProgramSpec ----
     ProgramSpec spec;
