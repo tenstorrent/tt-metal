@@ -5,6 +5,7 @@
 #include "sdpa_fw_program_factory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <optional>
@@ -29,9 +30,10 @@ constexpr auto kWriterKernelPath =
 constexpr auto kComputeKernelPath =
     "tt-train/sources/ttml/metal/ops/sdpa_fw/device/kernels/compute/sdpa_fw_compute_kernel.cpp";
 
-// writer runtime args
+// writer runtime args: the buffer addresses, then the work list
 constexpr uint32_t kOutputBufferIdx = 0;
 constexpr uint32_t kIntermediateBufferIdx = 1U;
+constexpr uint32_t kWriterAddressArgs = kIntermediateBufferIdx + 1U;
 
 // Kernel handles in the built Program: the push order of ProgramDescriptor::kernels. One compute kernel serves every
 // core, which reads its item runs from the runtime args; override_runtime_arguments() touches only the reader and the
@@ -102,34 +104,43 @@ void assign_per_core_runtime_args(
     tt::tt_metal::Buffer* intermediates_buffer,
     uint32_t num_cores_y,
     const std::vector<CoreItemRuns>& per_core_runs) {
-    for (uint32_t i = 0; i < per_core_runs.size(); i++) {
-        const tt::tt_metal::CoreCoord core = {i / num_cores_y, i % num_cores_y};
-        const auto& runs = per_core_runs[i];
+    // The address slots are laid out by the same indices override_runtime_arguments() patches. An absent
+    // optional tensor's buffer is null: RTArgList writes 0 for it, with no binding.
+    std::array<tt::tt_metal::Buffer*, kReaderAddressArgs> reader_addresses{};
+    reader_addresses[kReaderArgQuery] = query_buffer;
+    reader_addresses[kReaderArgKey] = key_buffer;
+    reader_addresses[kReaderArgValue] = value_buffer;
+    reader_addresses[kReaderArgMask] = mask_buffer;
+    reader_addresses[kReaderArgGate] = gate_buffer;
+    std::array<tt::tt_metal::Buffer*, kWriterAddressArgs> writer_addresses{};
+    writer_addresses[kOutputBufferIdx] = output_buffer;
+    writer_addresses[kIntermediateBufferIdx] = intermediates_buffer;
 
-        std::vector<uint32_t> work_args{static_cast<uint32_t>(runs.size())};
-        for (const auto& run : runs) {
-            work_args.push_back(run.first_item);
-            work_args.push_back(run.num_items);
-        }
+    for_each_core(
+        static_cast<uint32_t>(per_core_runs.size()), num_cores_y, [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
+            const auto& runs = per_core_runs[i];
+            std::vector<uint32_t> work_args{static_cast<uint32_t>(runs.size())};
+            for (const auto& run : runs) {
+                work_args.push_back(run.first_item);
+                work_args.push_back(run.num_items);
+            }
 
-        // An absent optional tensor's buffer is null: RTArgList writes 0 for it, with no binding.
-        tt::tt_metal::KernelDescriptor::RTArgList reader_args;
-        reader_args.push_back(query_buffer);
-        reader_args.push_back(key_buffer);
-        reader_args.push_back(value_buffer);
-        reader_args.push_back(mask_buffer);
-        reader_args.push_back(gate_buffer);
-        reader_args.append(work_args);
-        desc.kernels[kReaderKernel].emplace_runtime_args(core, reader_args);
+            tt::tt_metal::KernelDescriptor::RTArgList reader_args;
+            for (tt::tt_metal::Buffer* buffer : reader_addresses) {
+                reader_args.push_back(buffer);
+            }
+            reader_args.append(work_args);
+            desc.kernels[kReaderKernel].emplace_runtime_args(core, reader_args);
 
-        tt::tt_metal::KernelDescriptor::RTArgList writer_args;
-        writer_args.push_back(output_buffer);
-        writer_args.push_back(intermediates_buffer);
-        writer_args.append(work_args);
-        desc.kernels[kWriterKernel].emplace_runtime_args(core, writer_args);
+            tt::tt_metal::KernelDescriptor::RTArgList writer_args;
+            for (tt::tt_metal::Buffer* buffer : writer_addresses) {
+                writer_args.push_back(buffer);
+            }
+            writer_args.append(work_args);
+            desc.kernels[kWriterKernel].emplace_runtime_args(core, writer_args);
 
-        desc.kernels[kComputeKernel].runtime_args.emplace_back(core, std::move(work_args));
-    }
+            desc.kernels[kComputeKernel].runtime_args.emplace_back(core, std::move(work_args));
+        });
 }
 
 }  // namespace
