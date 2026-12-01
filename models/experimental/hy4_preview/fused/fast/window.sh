@@ -32,6 +32,12 @@ else
     source /mnt/data/zni/hy4/tools/galaxy_lock.sh || exit 2
     galaxy_lock_take 9 "$LOCK" "$tier"
     echo "[fast] the Galaxy lock is ours $(date -u +%H:%M:%S)"
+    dirty=${HY4_FAST_DIRTY:-$LOGS/galaxy.kagent.dirty}
+    if [ -e "$dirty" ]; then
+        echo "[fast] $dirty exists with the lock free (a kernel-agent job died or hung): not opening."
+        cat "$dirty"; echo
+        exit 76
+    fi
     me=$(id -un)
     busy=$(ps -eo user:32,pid,etime,cmd | grep -E "pytest|vllm|tt-smi|ttnn" | grep -v grep | awk -v me="$me" '$1 != me' | cut -c1-200)
     if [ -n "$busy" ]; then

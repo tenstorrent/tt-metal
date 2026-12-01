@@ -50,6 +50,7 @@ class Candidate:
 
     def __init__(self, root: str, patterns):
         self.root = os.path.realpath(root)
+        self.patterns = tuple(patterns)
         assert os.path.isdir(self.root), f"{root}: not a directory"
         files = set()
         for pattern in patterns:

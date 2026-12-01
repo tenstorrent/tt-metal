@@ -21,7 +21,9 @@ lock is released, when
 The worker is never killed. If it does not answer a request within the request's budget (HY4_FAST_BUDGET s, 300;
 a request may ask for more), or reports a device timeout, or exits without having closed the device, fastd writes the
 BOARD DOWN marker (HY4_FAST_DOWN) with the request that did it, and answers every request "board_down" until someone
-removes the marker (after the capture, the reset and a health pair).
+removes the marker (after the capture, the reset and a health pair). The kernel agent's dirty flag (HY4_FAST_DIRTY)
+is looked at by window.sh once the lock is ours (the tool writes it while a job of its runs): there it means a job
+of the tool died or hung, the window does not open and the queue is answered "board_down".
 
 Why a daemon and not a server started by the first client: the kernel agent SIGKILLs every descendant of a job when
 the job ends (same session or process group, its token in the environment, or re-parented to the tool), and that
@@ -89,7 +91,7 @@ def life():
 
 def down():
     """None when the board is not marked down; else what the marker says."""
-    for path in (DOWN, DIRTY):
+    for path in (DOWN,):
         if os.path.exists(path):
             try:
                 with open(path) as f:
@@ -472,9 +474,15 @@ class Fastd:
                 f"the worker (window {self.windows}, pid {w['proc'].pid}) exited with rc {rc} without closing the "
                 f"device; log {w['log']}: a health pair is needed before the next board job"
             )
+        elif rc == 76:
+            # (the tool writes that file while one of its jobs runs; left behind with the lock free it means a job of
+            # its died or hung: window.sh looks only once the lock is ours)
+            self.flush(
+                dict(status="board_down", message=f"{DIRTY} exists while the Galaxy lock is free; log {w['log']}")
+            )
         elif rc == 75:
             self.flush(dict(status="busy", message=f"the Galaxy is in use by another user; log {w['log']}"))
-        elif rc != 0 and not w["termed"] and w["closing"] != "hang":
+        elif rc not in (0, 76) and not w["termed"] and w["closing"] != "hang":
             self.flush(dict(status="error", error=dict(message=f"the window did not start (rc {rc}); log {w['log']}")))
         if w["closing"] and w["closing"].startswith("yield"):
             self.hold_until = time.monotonic() + HOLD

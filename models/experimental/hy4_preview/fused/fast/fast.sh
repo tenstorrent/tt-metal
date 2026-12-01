@@ -20,8 +20,11 @@ case "${1:-status}" in
         mkdir -p "$run"
         pass=()
         while IFS='=' read -r k v; do case "$k" in HY4_FAST_*|HY4_KBUILD) pass+=("$k=$v") ;; esac; done < <(env)
-        ( cd / && setsid nohup env -i PATH="$PATH" HOME="$HOME" USER="$(id -un)" LANG=C.UTF-8 HY4_MOCK="$mock" \
-            "${pass[@]}" /usr/bin/python3 "$here/fastd.py" >> "$out" 2>&1 < /dev/null & )
+        # a simple command in the background (fork + exec: no shell of this script stays behind as fastd's parent,
+        # holding the caller's pipe and this file under /mnt/data)
+        cd /
+        setsid nohup env -i PATH="$PATH" HOME="$HOME" USER="$(id -un)" LANG=C.UTF-8 HY4_MOCK="$mock" \
+            "${pass[@]}" /usr/bin/python3 "$here/fastd.py" >> "$out" 2>&1 < /dev/null &
         for _ in $(seq 50); do
             [ -S "$run/fastd.sock" ] && /usr/bin/python3 "$here/client.py" --status > /dev/null 2>&1 && break
             sleep 0.1

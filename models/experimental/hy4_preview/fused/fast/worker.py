@@ -159,10 +159,11 @@ class Session:
 
         from . import core
 
-        key = (cell.name, candidate.root)
+        slot = (cell.name, candidate.patterns)  # (a cell whose bundle depends on the request: one entry a bundle)
+        key = slot + (candidate.root,)
         known = self.content.get(key)
         changed = known is not None and known != candidate.sha  # (this root's files were edited in place)
-        other = cell.kind == "cwd" and self.active.get(cell.name) not in (None, (candidate.root, candidate.sha))
+        other = cell.kind == "cwd" and self.active.get(slot) not in (None, (candidate.root, candidate.sha))
         out = dict(program_cache_cleared=False, kernel_cache_cleared=False)
         if changed or other:
             self.device.clear_program_cache()
@@ -175,7 +176,7 @@ class Session:
             out["kernel_cache_cleared"] = True
         self.content[key] = candidate.sha
         if cell.kind == "cwd":
-            self.active[cell.name] = (candidate.root, candidate.sha)
+            self.active[slot] = (candidate.root, candidate.sha)
         return out
 
     # -------------------------------------------------------------------------------------------- a request
