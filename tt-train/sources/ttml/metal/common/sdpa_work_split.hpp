@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <tt_stl/assert.hpp>
 #include <vector>
 
 #include "metal/common/sdpa_item_math.hpp"
@@ -27,6 +28,7 @@ using CoreItemRuns = std::vector<ItemRun>;
 
 // One contiguous block of items per core; the first (total_items % num_cores) cores get one more.
 inline std::vector<CoreItemRuns> split_items_contiguous(uint32_t total_items, uint32_t num_cores) {
+    TT_FATAL(num_cores > 0U, "split_items_contiguous: num_cores must be > 0");
     std::vector<CoreItemRuns> per_core(num_cores);
     const uint32_t items_per_core = total_items / num_cores;
     const uint32_t remainder = total_items % num_cores;
