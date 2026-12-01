@@ -4,7 +4,31 @@ Serves obligation o359 (user message 2011, chat c3897f6). A measure only: no cod
 Cells: stack10-ldds, stack10-ldss, stack10-ddss (10 s chain clip), stack4-dsss (4 s answer clip). Times below are PST.
 Also serves part 1 of obligation o361 (message 2074).
 
-## State at 02:25 PST 12-01 (fourth run, run folder 3942: message 2086 taken in) - read this first
+## State at 04:20 PST 12-01 (fifth run, run folder 3958: FINISHED, hand-off done) - read this first
+
+Nothing is left to do. No device job ran in this run (jobs of the task: 842 failed, 852 = s10, 863 = s4: 3 of 4).
+- s4 checked: `flags_ok` true, cache misses 0, patterns as planned on all 8 kept clips.
+- `dense4.json`: task 1086's lossless all-dense 4-forward (dddd) clips for c4-s42, c4-s43 and ca-s6 at 10 s (no dddd
+  clip for the owl c1-s42, none at 4 s); measured on the crf 17 export like every other clip.
+- The look, by AI on stills (not on playback): `look.json`, no miss on any row looked at (the four arm@32 rows and
+  ddss's arm@64 and control@32).
+- `score1082.py` fixed twice in `judge()`: the shimmer line prints the row's own mean on the clips that have a dddd
+  clip; the one-box rows list no longer gets overwritten (`boxrows`), so each arm's margin line is printed.
+- Judged 04:09 PST: `/home/smarton/fasth3/private/streaming/stack/TABLE.txt` (300 lines), `verdict.json`.
+  - stack10-ldds PASS (4 of 4): control 9.38 s -> 8.19 s here, about 7.87 s as served.
+  - stack10-ldss PASS (4 of 4): 9.38 s -> 7.70 s here, about 7.37 s as served.
+  - stack10-ddss MISS: VBench background_consistency -1.14% (limit -1%); 9.38 s -> 8.60 s. Its smaller rows (ddss
+    alone, overlap 32 alone) are UNCLEAR on VBench: the 24-clip cap was used on the controls and the stacks.
+  - stack4-dsss PASS (4 of 4): control 4.30 s -> 3.97 s here, about 3.59 s as served.
+  A pass is a proposal for the user's own stream worker only; open condition: the user's look at the pairs.
+- Four `result:` notes sent at 04:14 PST, receipts filed for o359 and o361 (part 1 only; the rest is task 1083's).
+- Clean-up: `data/t1082/jit`, `tmp` and `dit_cache` (a link) removed; the data folder is 4.9 G (ledger entry 6802
+  ends 12-14; the result folder's entry 6803 ends 12-30).
+- Message 2109 (02:50 PST, the two-pass upscaler lead) is another task's; skipped here.
+- Not measured: a dddd clip for the owl and any all-dense clip at 4 s; VBench of ddss alone and of overlap 32 alone
+  on these clips; anything inside a stream or on f302 / f102; the look on playback.
+
+## State at 02:25 PST 12-01 (fourth run, run folder 3942: message 2086 taken in)
 
 Done in this run:
 - Message 2086 (export crf 17, shimmer against all dense; user's words: "it's hard to judge quality with all that

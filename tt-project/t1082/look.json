@@ -1,0 +1,26 @@
+{
+  "stack10-ldds/arm@32": {
+    "note": "same scene, subjects and poses as the control on both hedgehog clips and the owl; the alley clip's camera path differs a little (the door is framed slightly further away at frame 182), as a changed first forward does (PSNR 21 dB); no visible artifact; fur crops hold the control's detail (one paw shaped a little differently at frame 60, nothing melts or doubles); the face (case a seed 6) is small and smeared in the control and the stack alike, no worse in the stack; no tile seam at normal contrast nor at x8 contrast; the border crops of overlap 64 and 32 look the same",
+    "miss": null
+  },
+  "stack10-ldss/arm@32": {
+    "note": "same scene, subjects and poses as the control on both hedgehog clips and the owl; the alley clip's camera path differs a little, as with Ldds; no visible artifact; fur crops hold the control's detail; the face is small and smeared in both, no worse in the stack (slightly more readable at frame 60); no tile seam at normal contrast nor at x8 contrast; the border crops of overlap 64 and 32 look the same",
+    "miss": null
+  },
+  "stack10-ddss/arm@32": {
+    "note": "sheets nearly the same picture as the control (PSNR 34 dB); no visible artifact; fur crops the same; the face small and smeared in both, no worse in the stack; no tile seam at normal contrast nor at x8 contrast; the border crops of overlap 64 and 32 look the same. The stills show no background change that would explain the VBench background_consistency drop",
+    "miss": null
+  },
+  "stack10-ddss/arm@64": {
+    "note": "sheets nearly the same picture as the control on all four clips; fur crops the same; the face small and smeared in both, no worse in the arm; no visible artifact",
+    "miss": null
+  },
+  "stack10-ddss/control@32": {
+    "note": "the control's own latents decoded with overlap 32: sheets the same picture as overlap 64 on all four clips; no tile seam at normal contrast nor at x8 contrast",
+    "miss": null
+  },
+  "stack4-dsss/arm@32": {
+    "note": "same scene, subjects and poses as the control on all four clips; no visible artifact; fur crops hold the control's detail (hedgehog seed 43: the paw is in a slightly different pose at frames 26 to 80, nothing melts or doubles); the face is very small and smeared in the control and the stack alike, no worse in the stack; no tile seam at normal contrast nor at x8 contrast; the border crops of overlap 64 and 32 look the same",
+    "miss": null
+  }
+}

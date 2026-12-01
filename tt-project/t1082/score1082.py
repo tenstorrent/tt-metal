@@ -1010,7 +1010,8 @@ def judge():
                             continue
                         p = pct(mean([got[k] for k in ks]), mean([d[k] for k in ks]))
                         ent[nm] = {"pct": p, "ref_mean": round(mean([d[k] for k in ks]), 4), "clips": len(ks)}
-                        txt += f"; {p:+.1f}% from {nm} ({fm(mean([d[k] for k in ks]), 3)} on the same {len(ks)} clip{'s' if len(ks) > 1 else ''})"
+                        own = f"{fm(mean([got[k] for k in ks]), 3)} against " if len(ks) < len(got) else ""  # a subset: the row's own mean on it
+                        txt += f"; {p:+.1f}% from {nm} ({own}{fm(mean([d[k] for k in ks]), 3)} on the same {len(ks)} clip{'s' if len(ks) > 1 else ''})"
                     txt += " | a clip: " + ", ".join(
                         f"{who(k)} {fm(v, 3)}" + "".join(f" ({pct(v, d[k]):+.1f}% from {nm})" for nm, d in rf if d.get(k) is not None) for k, v in got.items())
                     lines.append(txt)
@@ -1033,13 +1034,13 @@ def judge():
                   + (f" ({fm(a4)} s here, {verdict['stack4-dsss']['call']})" if a4 else " (not measured: job s4 has no clips yet)")
                   + f"; in brackets with {BETWEEN} s between clips counted on each answer. 'as served' = the served clip ({SERVED['10s']} s) minus the seconds saved here."]  # fmt: skip
         first = stack_s[tens[0]]
-        box = [("control ddds, overlap 64 (as served today)", first["control"], first["control"], None),
+        boxrows = [("control ddds, overlap 64 (as served today)", first["control"], first["control"], None),
                 ("control ddds, overlap 32", first.get("control@32"), first["control"], None)]  # fmt: skip
         for cell in tens:
             p, sp = CELLS[cell]["pattern"], stack_s[cell]
-            box += [(f"{p}, overlap 64", sp.get("arm@64"), sp["control"], None), (f"{p}, overlap 32 = cell {cell}", sp["arm@32"], sp["control"], verdict[cell]["call"])]
+            boxrows += [(f"{p}, overlap 64", sp.get("arm@64"), sp["control"], None), (f"{p}, overlap 32 = cell {cell}", sp["arm@32"], sp["control"], verdict[cell]["call"])]
         box = {}
-        for nm, t, ctl, call in box:
+        for nm, t, ctl, call in boxrows:
             if t is None:
                 continue
             srv = SERVED["10s"] - (ctl - t)
