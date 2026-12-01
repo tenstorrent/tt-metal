@@ -991,7 +991,7 @@ def policy_nlog_probs(
     if temperature > 0 and temperature != 1.0:
         logits = logits * (1.0 / temperature)
     tgt = ttml.autograd.Tensor.from_numpy(targets, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper)
-    nlog = ttml.ops.loss.cross_entropy_loss(logits, tgt, ttml.ops.ReduceType.NONE)
+    nlog = ttml.parallel.cross_entropy_loss(logits, tgt, ttml.ops.ReduceType.NONE)
     return ttml.ops.reshape.reshape(nlog, [B_local, Tp])
 
 
@@ -1613,7 +1613,7 @@ class GRPOTrainer:
             old_np = place_old_nlog_probs(p, c, batch.logprobs[rows], Tp)
             nlog_new = self._compute_policy_nlog_probs(inputs, targets)
             self._compute_loss_and_backward(nlog_new, mask_np, old_np, advantages_np[rows], global_len)
-            new_np = nlog_new.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer)
+            new_np = self._batch_layout.to_torch(nlog_new.get_value()).float().numpy()
             deallocate_tensors([nlog_new])
             micro_batch_logprobs.append((old_np, new_np, mask_np, advantages_np[rows]))
         self._record_clipping_stats(micro_batch_logprobs)

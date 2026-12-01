@@ -35,6 +35,7 @@ transport accepts it without changes.
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import logging
 import os
@@ -48,10 +49,11 @@ import ttml
 from ttml.checkpointing import load_checkpoint
 from ttml.common.config import DeviceConfig, TransformerConfig
 from ttml.common.utils import apply_precision, build_mesh
-from ttml.models import RunnerType, WeightTyingType
+from ttml.models import EmbeddingPlacement, RunnerType, WeightTyingType
 from ttml.models.llama import Llama, LlamaConfig, compute_swiglu_intermediate_size, load_from_safetensors
 from ttml.models.qwen3 import Qwen3, create_qwen3_config_from_hf
 from ttml.models.qwen3.weights import load_weights_from_hf
+from ttml.parallel import TPStrategy
 
 from .distributed import resolve_batch_layout
 
@@ -145,14 +147,14 @@ def setup_ttml_model(
 def open_device(model_kind: str, device_config: DeviceConfig, num_command_queues: int = 1) -> Any:
     """Open the device and return the ``ttnn.MeshDevice``.
 
-    Llama opens the ``AutoContext`` device directly; Qwen3 opens a named mesh
-    so an ``"fsdp"`` axis exists. Tests may override this to reuse an
-    already-open device.
+    Llama without TP opens the ``AutoContext`` device directly; Qwen3 and TP
+    Llama open a named mesh so an ``"fsdp"`` or ``"tp"`` axis exists. Tests may
+    override this to reuse an already-open device.
 
-    Llama leaves an already-set fabric config alone: in a 2-rank job both ranks
+    Both leave an already-set fabric config alone: in a 2-rank job both ranks
     pin it before opening devices, and setting it again on one rank deadlocks.
     """
-    if model_kind == "llama":
+    if model_kind == "llama" and not device_config.enable_tp:
         if device_config.total_devices() > 1 and ttnn.get_fabric_config() == ttnn.FabricConfig.DISABLED:
             ttml.core.distributed.enable_fabric(device_config.total_devices())
         autograd_ctx = ttml.autograd.AutoContext.get_instance()
@@ -183,12 +185,13 @@ def _build_llama(
     )
     if len(tokenizer) > llama_cfg.vocab_size:
         raise ValueError(f"the tokenizer has {len(tokenizer)} tokens but the checkpoint embeds {llama_cfg.vocab_size}")
+    if device_config.enable_tp:
+        llama_cfg = _tp_llama_config(llama_cfg, device_config)
 
     tt_model = Llama(llama_cfg)
     apply_precision(tt_model, precision)  # before the weights or a trainer checkpoint load
 
     if device_config.enable_ddp:
-        # NOTE: TP is intentionally disabled here. cross_entropy_loss assumes full-vocab logits.
         autograd_ctx.initialize_parallelism_context(ttml.autograd.DistributedConfig(enable_ddp=True, enable_tp=False))
 
     checkpoint_path = os.path.join(model_source, CHECKPOINT_FILE)
@@ -202,10 +205,29 @@ def _build_llama(
     return tt_model, tokenizer
 
 
+def _tp_llama_config(llama_cfg: LlamaConfig, device_config: DeviceConfig) -> LlamaConfig:
+    """``llama_cfg`` split over the ``"tp"`` mesh axis, with a vocab-parallel embedding when tied."""
+    if device_config.enable_ddp:
+        raise ValueError("setup_ttml_model: TP together with DDP is not supported")
+    tp = ttml.mesh().axis_size("tp")
+    if llama_cfg.vocab_size % (ttnn.TILE_SIZE * tp) != 0:
+        raise ValueError(
+            f"setup_ttml_model: TP needs a vocab that is a multiple of {ttnn.TILE_SIZE * tp}, "
+            f"got {llama_cfg.vocab_size}; a padded vocab would change the exported weight shapes"
+        )
+    placement = llama_cfg.embedding_placement
+    if llama_cfg.weight_tying == WeightTyingType.Enabled:
+        placement = EmbeddingPlacement.VocabParallel
+    return dataclasses.replace(llama_cfg, tp_strategy=TPStrategy.TENSOR, embedding_placement=placement)
+
+
 def _build_qwen3(
     tf_config: TransformerConfig, device_config: DeviceConfig, model_source: str, precision: Optional[dict]
 ) -> Tuple[Any, Any]:
     from transformers import AutoConfig, AutoTokenizer
+
+    if device_config.enable_tp:
+        raise ValueError("setup_ttml_model: TP is supported for Llama only")
 
     fsdp_enabled = resolve_batch_layout().fsdp_enabled
 

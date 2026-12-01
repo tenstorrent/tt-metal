@@ -283,7 +283,7 @@ class TTMLRolloutSampler(RolloutSampler):
         pad_token = self._pad_token
         temperature = self._temperature
         seed_axes = self._batch_layout.seed_axes
-        dp_composer = self._batch_layout.composer
+        batch_layout = self._batch_layout
         mesh_device = self._mesh_device
 
         G = self._completions_per_prompt
@@ -320,7 +320,7 @@ class TTMLRolloutSampler(RolloutSampler):
         stop_arr = np.fromiter(stop_ids, dtype=np.int32) if stop_ids else np.empty(0, dtype=np.int32)
 
         # --------------------------------------------------------------
-        # Inner helpers: closed over dp_composer + the local B_local so
+        # Inner helpers: closed over batch_layout + the local B_local so
         # they stay off the class surface. Both are used in prefill AND
         # in the decode loop below.
         # --------------------------------------------------------------
@@ -357,12 +357,12 @@ class TTMLRolloutSampler(RolloutSampler):
         def gather_to_host(t: "ttnn.Tensor", shape: Tuple[int, ...], dtype: "torch.dtype") -> np.ndarray:
             """Read a sharded ttnn tensor to host in host row order.
 
-            ``dp_composer`` stitches every device's local axis-0 shard back into
-            the full ``[B, ...]`` tensor, so ``arr[b, ...]`` on host pairs with
-            host row ``b`` regardless of which device it came from — the
-            invariant we need for per-row host-side indexing by ``pred_pos``.
+            ``batch_layout.to_torch`` returns the full ``[B, ...]`` tensor, so
+            ``arr[b, ...]`` on host pairs with host row ``b`` regardless of which
+            device it came from — the invariant we need for per-row host-side
+            indexing by ``pred_pos``.
             """
-            return ttnn.to_torch(t, mesh_composer=dp_composer).reshape(*shape).to(dtype).numpy()
+            return batch_layout.to_torch(t).reshape(*shape).to(dtype).numpy()
 
         kv = self._get_kv_cache(B_local)
 
@@ -482,7 +482,7 @@ class TTMLRolloutSampler(RolloutSampler):
                         if pending_event is not None:
                             ttnn.event_synchronize(mesh_event=pending_event)
                             chunk_np = np.stack(
-                                [h.to_numpy(mesh_composer=dp_composer).reshape(B) for h in pending_hosts],
+                                [batch_layout.to_torch(h).numpy().reshape(B) for h in pending_hosts],
                                 axis=1,
                             )
                             done |= np.isin(chunk_np, stop_arr).any(axis=1)
@@ -506,7 +506,7 @@ class TTMLRolloutSampler(RolloutSampler):
                 return np.empty((B, 0), dtype=np_dtype)
             arr = np.empty((B, len(cols)), dtype=np_dtype)
             for j, col in enumerate(cols):
-                arr[:, j] = ttnn.to_torch(col, mesh_composer=dp_composer).reshape(B).to(torch_dtype).numpy()
+                arr[:, j] = batch_layout.to_torch(col).reshape(B).to(torch_dtype).numpy()
             return arr
 
         decode_tokens_np = _columns_to_np(generated_columns, torch.int32, np.int32)
