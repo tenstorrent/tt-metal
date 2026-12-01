@@ -168,13 +168,24 @@ def resolve_padded_load_shape(src_shape, target_shape, expected_shape=None, *, n
     )
 
 
-def unpermute_proj_rows(w: np.ndarray, n_heads: int) -> np.ndarray:
+def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
     """Reorder axis 0 from HF's per-head ``[first_half, second_half]`` to the interleaved pairs TTML's
-    RoPE expects: ``[0, half, 1, half + 1, ...]``. Other axes are unchanged."""
+    RoPE expects: ``[0, half, 1, half + 1, ...]``. Other axes are unchanged.
+
+    With ``rotary_dim``, only the first ``rotary_dim`` rows of each head are reordered (``half = rotary_dim // 2``)
+    and the other rows keep their place, for models whose RoPE turns only part of each head."""
     rows = w.shape[0]
     if rows % n_heads != 0:
         raise RuntimeError(f"rows {rows} not divisible by n_heads {n_heads}")
     per_head = rows // n_heads
+    if rotary_dim is not None and rotary_dim != per_head:
+        if rotary_dim % 2 != 0 or not 0 < rotary_dim < per_head:
+            raise RuntimeError(f"rotary_dim {rotary_dim} must be even and in (0, rows per head {per_head}]")
+        tail = w.shape[1:]
+        heads = w.reshape(n_heads, per_head, *tail)
+        rotated = unpermute_proj_rows(heads[:, :rotary_dim].reshape(n_heads * rotary_dim, *tail), n_heads)
+        out = np.concatenate([rotated.reshape(n_heads, rotary_dim, *tail), heads[:, rotary_dim:]], axis=1)
+        return out.reshape(w.shape)
     if per_head % 2 != 0:
         raise RuntimeError(f"rows per head {per_head} must be even")
     return w.reshape(n_heads, 2, per_head // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
