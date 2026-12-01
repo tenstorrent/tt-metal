@@ -556,7 +556,7 @@ class CoreMultiHeadMoE(Module):
                 stacked = moes[0]._upload(torch.stack([st["host"][j] for _, st in deferred]))
                 for i, (_, st) in enumerate(deferred):
                     st[key] = ttnn.slice(stacked, [i, 0, 0, 0], [i + 1, *stacked.shape[1:]])
-                ttnn.deallocate(stacked)
+                    st[f"{key}_stack"] = stacked  # (kept alive with the slices)
             for _, st in deferred:
                 del st["host"]
         return True
