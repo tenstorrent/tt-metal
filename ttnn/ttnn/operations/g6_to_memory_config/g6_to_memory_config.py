@@ -315,6 +315,11 @@ def g6_to_memory_config(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryCon
     """Return input_tensor's values, shape, dtype and TILE layout, placed as memory_config names."""
     key, plan = validate(input_tensor, memory_config)
 
+    # Stock to_memory_config returns the input tensor itself, no program, when the target placement
+    # equals the input's (to_memory_config_op.cpp: memory_config == input's, no output tensor). Refinement 6.
+    if input_tensor.memory_config() == memory_config:
+        return input_tensor
+
     output_tensor = ttnn.allocate_tensor_on_device(
         input_tensor.shape, input_tensor.dtype, ttnn.TILE_LAYOUT, input_tensor.device(), memory_config
     )

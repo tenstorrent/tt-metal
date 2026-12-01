@@ -103,3 +103,15 @@ No SUPPORTED change.
 **Done when**: each of Qwen 2184, 2179 and 2182 measures within 1.35× of its DRAM roofline, and Qwen 2183 improves on its post-Refinement-2 number without losing the ≤ 276.48 µs bound; or a measured `/perf-ceiling-dm` result shows that the remaining gap is at the data-movement ceiling. In both cases the exact gate holds, the golden suite is green, and the Refinement 2 guard set shows no regression.
 
 **Outcome**: staged coalesced reads (one DRAM read per bank run into `cb_bounce_stage`, then an L1 reorder to page order; gated to pages under 1024 B, i.e. bf4b) plus `BOUNCE_STAGED_DEPTH = 6` take Qwen 2183 from 294.8 to 260.2 µs (1.27× the 204.8 µs roofline), 2184 233.0 → 203.2 (≤ 218.2), 2179 157.7 → 141.3 (≤ 155.5), 2182 58.8 → 52.1 (≤ 60.5), 2178 25.2 → 22.4 µs. All are medians of 3, bit-exact; bf16 / bf8b bounce paths are unchanged within noise. Measured and parked: `BOUNCE_NOC_SWAP` (every grid subset is a loss, 278–385 µs) and stage chunks below a block (noise). Not built: trid overlap of the reorder, which is off the critical path (ablating it: 274 vs 269 µs). Bottleneck now: readers finish by 150 µs; writers bind at 259 µs max vs 189 µs median. The cause is NoC arbitration unfairness that grows with each mover's distance along shared paths (writes-only into half the DRAM banks: 15 → 103 µs per core), not DRAM bandwidth (365 of 460.8 GB/s). Next: a rate-balanced or dynamic (shared-counter) bounce assignment. Not done because it changes the work split, beyond this heading's T1/T2 knobs.
+
+### [ ] Refinement 4 — Speed up the bf4b DRAM -> DRAM width-sharded cases and the decode-size conversions
+
+**Type**: perf
+
+**Goal**: reduce the largest remaining gaps in the Every-case table (device kernel ns, BH, 110 cores, stock ttnn is the baseline):
+- Q2179 `[5120, 9216]` bfloat4_b TILE DRAM -> WIDTH_SHARDED DRAM: 142.0 us against a roofline of 115.2 us, 192 calls; Q2181 `[4352, 5120]`: 64.3 us against 54.4 us; Q2180 `[5120, 4608]`: 68.6 us against 57.6 us.
+- Q2177 `[1, 128, 5120]` bfloat16 DRAM -> L1 interleaved: 3.5 us against 2.8 us, 4 416 calls; Q2078 `[16, 128, 5120]`: 42.9 us against 45.5 us (already at the roofline).
+- Decode-size cases Q2163 1.2 us against 0.5 us (3 840 calls) and Q2162 1.5 us against 0.2 us (1 920 calls): remove fixed per-launch cost (core range count, runtime arguments, kernel groups).
+Keep the Refinement 6 early returns (no program where stock returns its input) intact. No SUPPORTED change.
+
+**Done when**: Q2179, Q2181, Q2180, Q2177, Q2163 and Q2162 are faster than now, the golden suite is green, every case is still faster than stock ttnn, the zero-program unit test (g6_slice/test_g6_zero_program_forms.py) still passes, and no other case gets slower by more than 3 %.
