@@ -14,8 +14,15 @@ Covers:
   pushes input pages via H2D, the device runs a matmul against a pre-allocated weight
   tensor, and the result is streamed back to the host via D2H. The host-side result
   is compared against a torch reference.
+- Sockets in L1 the caller reserved (``H2DSocket.ExternalL1Buffers``,
+  ``D2HSocket.ExternalConfigBuffer``), including an H2D socket that a second process
+  attaches to through its exported descriptor.
 
 """
+
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -78,9 +85,6 @@ def _run_recv_async_h2d(
       4. Synchronizes the device and reads ``output_tensor`` back.
       5. Asserts byte-exact equality vs the host-side input.
     """
-    page_size_datums = page_size_bytes // 4
-    tensor_shape = (num_pages, page_size_datums)
-
     device_coord = ttnn.MeshCoordinate(0, 0)
     core_coord = ttnn.CoreCoord(0, 0)
     socket_core = ttnn.MeshCoreCoord(device_coord, core_coord)
@@ -91,6 +95,15 @@ def _run_recv_async_h2d(
     )
 
     h2d_socket = ttnn.H2DSocket(mesh_device, socket_core, ttnn.BufferType.L1, fifo_size_bytes, h2d_mode)
+    _drive_recv_async_h2d(mesh_device, h2d_socket, page_size_bytes, num_pages, num_iterations)
+
+
+def _drive_recv_async_h2d(mesh_device, h2d_socket, page_size_bytes, num_pages, num_iterations):
+    """The iterations of ``_run_recv_async_h2d`` on a socket the caller built."""
+    page_size_datums = page_size_bytes // 4
+    tensor_shape = (num_pages, page_size_datums)
+    h2d_mode = h2d_socket.get_h2d_mode()
+
     # recv_async_h2d's validator cross-checks that the socket's page size matches the
     # output tensor's aligned page size. Configure it once up front; the kernel will
     # also call set_receiver_socket_page_size internally.
@@ -325,9 +338,6 @@ def _run_send_async_d2h(
       4. Synchronizes the device.
       5. Asserts byte-exact equality vs the original device-side input.
     """
-    page_size_datums = page_size_bytes // 4
-    tensor_shape = (num_pages, page_size_datums)
-
     device_coord = ttnn.MeshCoordinate(0, 0)
     core_coord = ttnn.CoreCoord(0, 0)
     socket_core = ttnn.MeshCoreCoord(device_coord, core_coord)
@@ -338,6 +348,14 @@ def _run_send_async_d2h(
     )
 
     d2h_socket = ttnn.D2HSocket(mesh_device, socket_core, fifo_size_bytes)
+    _drive_send_async_d2h(mesh_device, d2h_socket, page_size_bytes, num_pages, num_iterations)
+
+
+def _drive_send_async_d2h(mesh_device, d2h_socket, page_size_bytes, num_pages, num_iterations):
+    """The iterations of ``_run_send_async_d2h`` on a socket the caller built."""
+    page_size_datums = page_size_bytes // 4
+    tensor_shape = (num_pages, page_size_datums)
+
     # send_async_d2h's validator cross-checks that the socket's page size matches the
     # input tensor's aligned page size. Configure it once up front; the kernel will
     # also call set_sender_socket_page_size internally.
@@ -672,3 +690,152 @@ def test_recv_matmul_send_async(
         h2d_mode=h2d_mode,
         num_iterations=num_iterations,
     )
+
+
+# ---------------------------------------------------------------------------
+# Sockets in caller-reserved L1
+# ---------------------------------------------------------------------------
+
+# Blackhole's PCIe (host) alignment: an H2D data FIFO in L1 must start on it.
+_BH_PCIE_ALIGNMENT = 64
+
+
+def _round_up(value, alignment):
+    return (value + alignment - 1) // alignment * alignment
+
+
+def _reserve_l1(mesh_device, core_coord, num_bytes):
+    """Reserves ``num_bytes`` of L1 on ``core_coord`` of every device, as a one-core sharded tensor.
+
+    Returns the tensor, which keeps the region reserved while it lives, and the region's L1 address.
+    """
+    num_words = num_bytes // 4
+    shard_spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet({ttnn.CoreRange(core_coord, core_coord)}), [1, num_words], ttnn.ShardOrientation.ROW_MAJOR
+    )
+    tensor = ttnn.from_torch(
+        torch.zeros((1, num_words), dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec),
+    )
+    return tensor, tensor.buffer_address()
+
+
+def _reserve_h2d_l1(mesh_device, core_coord, fifo_size_bytes):
+    """Reserves an H2D socket's config buffer and PCIe-aligned data FIFO on ``core_coord``.
+
+    Returns the tensors holding the regions and the ``H2DSocket.ExternalL1Buffers`` describing them.
+    """
+    config_size = ttnn.H2DSocket.required_config_buffer_size(ttnn.get_l1_alignment())
+    config, config_address = _reserve_l1(mesh_device, core_coord, config_size)
+    fifo, fifo_base = _reserve_l1(mesh_device, core_coord, fifo_size_bytes + _BH_PCIE_ALIGNMENT)
+    l1 = ttnn.H2DSocket.ExternalL1Buffers(
+        config_buffer_address=config_address,
+        config_buffer_size=config_size,
+        data_fifo_address=_round_up(fifo_base, _BH_PCIE_ALIGNMENT),
+        data_fifo_size=fifo_size_bytes,
+    )
+    return (config, fifo), l1
+
+
+@skip_for_wormhole_b0("This test is for blackhole")
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("h2d_mode", [ttnn.H2DMode.HOST_PUSH, ttnn.H2DMode.DEVICE_PULL])
+@pytest.mark.parametrize("page_size_bytes, num_pages, fifo_size_bytes, num_iterations", [(64, 4, 256, 8)])
+def test_recv_async_h2d_external_l1(mesh_device, h2d_mode, page_size_bytes, num_pages, fifo_size_bytes, num_iterations):
+    """An H2D socket in L1 the test reserved streams pages like an allocated one."""
+    core_coord = ttnn.CoreCoord(0, 0)
+    socket_core = ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), core_coord)
+    regions, l1 = _reserve_h2d_l1(mesh_device, core_coord, fifo_size_bytes)
+
+    h2d_socket = ttnn.H2DSocket(mesh_device, socket_core, fifo_size_bytes, l1, h2d_mode)
+    assert h2d_socket.get_config_buffer_address() == l1.config_buffer_address
+    _drive_recv_async_h2d(mesh_device, h2d_socket, page_size_bytes, num_pages, num_iterations)
+    # The socket goes before the L1 it lives in.
+    del h2d_socket
+
+
+@skip_for_wormhole_b0("This test is for blackhole")
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("page_size_bytes, num_pages, fifo_size_bytes, num_iterations", [(64, 4, 256, 8)])
+def test_send_async_d2h_external_config(mesh_device, page_size_bytes, num_pages, fifo_size_bytes, num_iterations):
+    """A D2H socket whose config buffer sits in L1 the test reserved streams pages like an allocated one."""
+    core_coord = ttnn.CoreCoord(0, 0)
+    socket_core = ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), core_coord)
+    config_size = ttnn.D2HSocket.required_config_buffer_size(ttnn.get_l1_alignment())
+    config, config_address = _reserve_l1(mesh_device, core_coord, config_size)
+
+    d2h_socket = ttnn.D2HSocket(
+        mesh_device, socket_core, fifo_size_bytes, ttnn.D2HSocket.ExternalConfigBuffer(config_address)
+    )
+    assert d2h_socket.get_config_buffer_address() == config_address
+    _drive_send_async_d2h(mesh_device, d2h_socket, page_size_bytes, num_pages, num_iterations)
+    # The socket goes before the L1 it lives in.
+    del d2h_socket
+
+
+# Runs in a second process: attaches to the exported H2D socket and writes pages first .. first + n.
+_H2D_CONNECTOR = """
+import sys
+
+import torch
+import ttnn
+
+socket_id, page_size_bytes, num_pages, first = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+page_size_datums = page_size_bytes // 4
+socket = ttnn.H2DSocket.connect(socket_id, timeout_ms=30000)
+socket.set_page_size(page_size_bytes)
+pages = torch.arange(first, first + num_pages * page_size_datums, dtype=torch.int32).reshape(num_pages, page_size_datums)
+socket.write_tensor(pages)
+"""
+
+
+@skip_for_wormhole_b0("This test is for blackhole")
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("h2d_mode", [ttnn.H2DMode.HOST_PUSH, ttnn.H2DMode.DEVICE_PULL])
+def test_recv_async_h2d_external_l1_connector(mesh_device, h2d_mode):
+    """A second process attaches to an exported H2D socket in caller-reserved L1 and writes through it.
+
+    The connector writes less than one FIFO's worth and exits before the receiver kernel starts, so a failed
+    connector leaves no kernel waiting on pages.
+    """
+    page_size_bytes, num_pages, fifo_size_bytes = 64, 4, 512
+    page_size_datums = page_size_bytes // 4
+    core_coord = ttnn.CoreCoord(0, 0)
+    socket_core = ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), core_coord)
+    regions, l1 = _reserve_h2d_l1(mesh_device, core_coord, fifo_size_bytes)
+
+    h2d_socket = ttnn.H2DSocket(mesh_device, socket_core, fifo_size_bytes, l1, h2d_mode)
+    h2d_socket.set_page_size(page_size_bytes)
+    socket_id = f"external_l1_{os.getpid()}_{h2d_mode.name}"
+    h2d_socket.export_descriptor(socket_id)
+
+    connector = subprocess.run(
+        [sys.executable, "-c", _H2D_CONNECTOR, socket_id, str(page_size_bytes), str(num_pages), "0"],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert connector.returncode == 0, f"connector failed:\n{connector.stderr[-4000:]}"
+
+    output_tensor = ttnn.from_torch(
+        torch.zeros((num_pages, page_size_datums), dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    ttnn.experimental.recv_async_h2d(output_tensor, h2d_socket)
+    ttnn.synchronize_device(mesh_device)
+
+    expected = torch.arange(num_pages * page_size_datums, dtype=torch.int32).reshape(num_pages, page_size_datums)
+    result = ttnn.to_torch(output_tensor).to(torch.int32)
+    assert torch.equal(expected, result), (
+        f"pages from the connector mismatch (h2d_mode={h2d_mode}).\n"
+        f"Expected first row: {expected[0, :8].tolist()}\n"
+        f"Got first row:      {result[0, :8].tolist()}"
+    )
+    # The socket goes before the L1 it lives in.
+    del h2d_socket
