@@ -1,0 +1,305 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""ttnn.experimental.indexer_fused against a torch reference.
+
+- test_indexer_fused: every (shape, weight dtype, variant, fp32 DEST, sp_axis, topology, num_links) cell this cluster
+  can run on its system mesh, each over a three-chunk schedule (chunk starts not chunk-aligned, a partial last chunk):
+  q, head weights and the index-cache rows written, every other cache slot and layer untouched.
+- test_ring_mock: a TP group of all the box's devices (Ring and Linear) on a box without wrap links, opened as 1xN /
+  Nx1 under FABRIC_2D_TORUS_XY (the production TP group of 4 on a QuietBox 2).
+- Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
+  determinism, and a captured trace replayed over the chunk schedule.
+"""
+
+from __future__ import annotations
+
+import itertools
+
+import pytest
+import torch
+import ttnn
+
+from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
+    NUM_LAYERS,
+    NUM_USERS,
+    IndexerCase,
+    cell_feasible,
+    device_torch,
+    ring_mock_meshes,
+    run_indexer_fused,
+    sp_tp_of,
+    system_mesh_shape,
+)
+
+AXES = {
+    "dtype": [ttnn.bfloat16],
+    "weight_dtype": [ttnn.bfloat8_b, ttnn.bfloat16],
+    "layout": [ttnn.TILE_LAYOUT],
+    "variant": ["nope", "rope_hadamard"],
+    "fp32_dest_acc_en": [False, True],
+    "sp_axis": [0, 1],
+    "topology": [ttnn.Topology.Linear, ttnn.Topology.Ring],
+    "num_links": [1, 2],
+}
+
+_K31 = (1792, 1536, 4096)  # Kimi K3.1: hidden 7168 / TP 4, q_lora 1536, 32 heads x 128
+_GLM = (1536, 2048, 4096)  # GLM-5.3: hidden 6144 / TP 4, q_lora 2048, 32 heads x 128
+_DS = (1792, 1536, 8192)  # DeepSeek-V3.2: hidden 7168 / TP 4, q_lora 1536, 64 heads x 128
+
+
+def _inputs(S, model):
+    hs, q, n = model
+    return ((1, 1, S, hs), (q, n))
+
+
+# Per-device (hidden_shape, wq_b_shape): S rows of this SP chip's chunk, this TP rank's hidden slice.
+INPUTS = [
+    _inputs(128, _K31),
+    _inputs(256, _K31),
+    _inputs(640, _K31),
+    _inputs(1280, _K31),
+    _inputs(2560, _K31),
+    _inputs(640, _GLM),
+    _inputs(640, _DS),
+]
+
+
+def _shape_id(inputs):
+    return "_".join("x".join(str(d) for d in s) for s in inputs)
+
+
+def _axes_id(axes):
+    def name(v):
+        return str(v).split(".")[-1] if not isinstance(v, (int, str)) else str(v)
+
+    return "-".join(f"{k}={name(v)}" for k, v in sorted(axes.items()))
+
+
+def _cells():
+    cases = []
+    keys = list(AXES)
+    for inputs in INPUTS:
+        for values in itertools.product(*(AXES[k] for k in keys)):
+            axes = dict(zip(keys, values))
+            if cell_feasible(inputs, axes) is not None:
+                continue
+            cases.append(pytest.param(inputs, axes, id=f"{_shape_id(inputs)}-{_axes_id(axes)}"))
+    return cases
+
+
+@pytest.mark.parametrize("inputs,axes", _cells())
+def test_indexer_fused(inputs, axes, mesh_device):
+    run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
+
+
+_RING_MOCK_CASES = [
+    (_inputs(640, _K31), "nope"),
+    (_inputs(640, _GLM), "rope_hadamard"),
+]
+
+
+def _ring_mock_cells():
+    cases = []
+    for mesh_shape, tp_axis in ring_mock_meshes():
+        for inputs, variant in _RING_MOCK_CASES:
+            for topology in (ttnn.Topology.Ring, ttnn.Topology.Linear):
+                for num_links in (1, 2):
+                    axes = {
+                        "dtype": ttnn.bfloat16,
+                        "weight_dtype": ttnn.bfloat8_b,
+                        "layout": ttnn.TILE_LAYOUT,
+                        "variant": variant,
+                        "fp32_dest_acc_en": False,
+                        "sp_axis": 1 - tp_axis,
+                        "topology": topology,
+                        "num_links": num_links,
+                    }
+                    if cell_feasible(inputs, axes, mesh_shape) is not None:
+                        continue
+                    cases.append(
+                        pytest.param(
+                            mesh_shape,
+                            inputs,
+                            axes,
+                            id=f"{mesh_shape[0]}x{mesh_shape[1]}-{_shape_id(inputs)}-{_axes_id(axes)}",
+                        )
+                    )
+    return cases
+
+
+@pytest.mark.parametrize("mesh_shape,inputs,axes", _ring_mock_cells())
+def test_ring_mock(mesh_shape, inputs, axes, mesh_device):
+    assert tuple(mesh_device.shape) == tuple(mesh_shape)
+    run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
+
+
+# ---- exact-encoding regressions: NoPE, bfloat8_b weights, bf16 DEST, Linear along TP, on the system mesh ----
+
+REGRESSION_INPUTS = ((1, 1, 256, 1792), (1536, 4096))  # Kimi K3.1 dims, 256 rows per SP chip (row encodings stay < 256)
+_REGRESSION_AXES = dict(
+    dtype=ttnn.bfloat16,
+    weight_dtype=ttnn.bfloat8_b,
+    layout=ttnn.TILE_LAYOUT,
+    variant="nope",
+    fp32_dest_acc_en=False,
+    topology=ttnn.Topology.Linear,
+    num_links=1,
+)
+REGRESSION_SP_AXES = [a for a in (0, 1) if cell_feasible(REGRESSION_INPUTS, {**_REGRESSION_AXES, "sp_axis": a}) is None]
+
+
+def _regression_case(mesh_device, sp_axis, **extras):
+    return IndexerCase(REGRESSION_INPUTS, mesh_device=mesh_device, extras=extras, sp_axis=sp_axis, **_REGRESSION_AXES)
+
+
+def _stacked(case, shape, fill):
+    """A stacked (R, C, *shape) tensor with fill(s, t) on device (s, t)."""
+    R, C = case.mesh_shape
+    out = torch.zeros((R, C, *shape))
+    for r in range(R):
+        for c in range(C):
+            out[r, c] = fill(*sp_tp_of(r, c, case.sp_axis))
+    return out
+
+
+def _weights(case, output):
+    return device_torch(output[1], case.mesh_shape)
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+def test_tp_partials_exact(sp_axis, mesh_device):
+    """hidden on device (s, t) is s + 1 in its first 32 columns (zero elsewhere) and weights_proj on TP rank t is
+    t + 1 in its first 32 rows, so every head weight of SP chip s is exactly 32 * (s + 1) * (1 + 2 + .. + G), an
+    exact integer in bfloat16. A dropped, doubled or foreign partial shows up as a wrong integer."""
+    case = _regression_case(mesh_device, sp_axis)
+    S, Hs = case.shapes["hidden_states"][2:]
+    H = case.shapes["weights_proj"][1]
+    hidden = torch.zeros(S, Hs)
+    hidden[:, :32] = 1
+    wproj = torch.zeros(Hs, H)
+    wproj[:32] = 1
+    case.set_data(
+        hidden=_stacked(case, (1, 1, S, Hs), lambda s, t: hidden * (s + 1)),
+        weights_proj=_stacked(case, (Hs, H), lambda s, t: wproj * (t + 1)),
+    )
+    out = case.call()
+    G = case.G
+    for (r, c), actual in _weights(case, out).items():
+        s, _ = sp_tp_of(r, c, sp_axis)
+        expected = 32 * (s + 1) * G * (G + 1) // 2
+        bad = int((actual.float() != expected).sum())
+        assert bad == 0, f"device ({r},{c}): {bad}/{actual.numel()} head weights differ from {expected}"
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+def test_weights_row_ownership(sp_axis, mesh_device):
+    """Only TP rank 0 contributes: its hidden row m is one-hot at column m // 32 and at column 32 + m % 32, and
+    weights_proj row j < 8 holds 32 * j, row 32 + i holds i, so the head weights of row m are exactly m. TP rank t
+    must hold rows t*S/G .. (t+1)*S/G of its SP chip, in order."""
+    case = _regression_case(mesh_device, sp_axis)
+    S, Hs = case.shapes["hidden_states"][2:]
+    H = case.shapes["weights_proj"][1]
+    m = torch.arange(S)
+    hidden = torch.zeros(S, Hs)
+    hidden[m, m // 32] = 1
+    hidden[m, 32 + m % 32] = 1
+    wproj = torch.zeros(Hs, H)
+    wproj[: S // 32] = 32 * torch.arange(S // 32, dtype=torch.float32)[:, None]
+    wproj[32:64] = torch.arange(32, dtype=torch.float32)[:, None]
+    case.set_data(
+        hidden=_stacked(case, (1, 1, S, Hs), lambda s, t: hidden if t == 0 else torch.zeros_like(hidden)),
+        weights_proj=_stacked(case, (Hs, H), lambda s, t: wproj),
+    )
+    out = case.call()
+    rows = S // case.G
+    for (r, c), actual in _weights(case, out).items():
+        _, t = sp_tp_of(r, c, sp_axis)
+        expected = torch.arange(t * rows, (t + 1) * rows, dtype=torch.float32)[:, None].expand(rows, H)
+        bad = int((actual.float()[0, 0] != expected).sum())
+        assert bad == 0, f"device ({r},{c}) (TP rank {t}): {bad}/{actual.numel()} head weights in the wrong place"
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+def test_query_head_split(sp_axis, mesh_device):
+    """qr row i is one-hot at column i % 4 and wq_b column block h (head h's D columns) holds 4h + j in row j < 4, so
+    q[h, i, :] is exactly 4h + i % 4 (<= 127: exact in bfloat8_b, every 16-value block constant). Heads out of order,
+    rows from the wrong TP rank's window or a transposed split mismatch exactly."""
+    case = _regression_case(mesh_device, sp_axis)
+    _, _, r, Q = case.shapes["qr"]
+    H = case.shapes["q"][1]
+    D = case.shapes["q"][3]
+    i = torch.arange(r)
+    qr = torch.zeros(r, Q)
+    qr[i, i % 4] = 1
+    wq_b = torch.zeros(Q, H * D)
+    for h in range(H):
+        wq_b[:4, h * D : (h + 1) * D] = (4 * h + torch.arange(4, dtype=torch.float32))[:, None]
+    case.set_data(qr=_stacked(case, (1, 1, r, Q), lambda s, t: qr), wq_b=wq_b)
+    out = case.call()
+    expected = (4 * torch.arange(H, dtype=torch.float32)[:, None] + (i % 4).float()[None, :])[:, :, None].expand(
+        H, r, D
+    )
+    for (rr, c), actual in device_torch(out[0], case.mesh_shape).items():
+        bad = int((actual.float()[0] != expected).sum())
+        assert bad == 0, f"device ({rr},{c}): {bad}/{actual.numel()} query values differ from the head encoding"
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+@pytest.mark.parametrize("slot,layer", [(s, l) for s in range(NUM_USERS) for l in range(NUM_LAYERS)])
+def test_cache_slot_addressing(slot, layer, sp_axis, mesh_device):
+    """The first chunk written into every (slot, layer) of the cache lands there and nowhere else (check_cache holds
+    every other slot and layer bit-identical)."""
+    case = _regression_case(mesh_device, sp_axis, slot=slot, layer=layer)
+    before = case.read_cache()
+    case.check(case.call(), 0, before)
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+def test_deterministic(sp_axis, mesh_device):
+    """The same call three times is bit-identical on every device: q, head weights and the cache (no race between
+    the projections and the transport, no stale scratch from the previous call)."""
+    case = _regression_case(mesh_device, sp_axis)
+
+    def snapshot():
+        q, w = case.call()
+        return device_torch(q, case.mesh_shape), device_torch(w, case.mesh_shape), case.read_cache()
+
+    first = snapshot()
+    for _ in range(2):
+        again = snapshot()
+        for name, a, b in zip(("q", "weights", "cache"), first, again):
+            for dev in a:
+                assert torch.equal(a[dev], b[dev]), f"device {dev}: {name} differs between identical calls"
+
+
+@pytest.mark.trace_region
+def test_trace_replay(mesh_device):
+    """Production prefill captures the op once and replays it for every chunk, changing only the contents of the
+    hidden / qr buffers and the three position tensors. Capture on the first chunk, then replay the whole schedule:
+    every chunk's q, head weights and cache write must match the reference for that chunk's positions. A position
+    read on the host (frozen into the capture) writes every chunk at the first chunk's offset."""
+    mesh = mesh_device
+    sp_axis = next(
+        (
+            a
+            for a in (0, 1)
+            if cell_feasible(REGRESSION_INPUTS, {**_REGRESSION_AXES, "sp_axis": a}, system_mesh_shape()) is None
+        ),
+        None,
+    )
+    if sp_axis is None:
+        pytest.skip(f"no feasible cell on mesh {system_mesh_shape()}")
+    case = _regression_case(mesh, sp_axis)
+    case.call()  # compile outside the capture
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    output = case.call()
+    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    try:
+        for chunk in range(len(case.schedule)):
+            case.load_chunk(chunk)
+            before = case.read_cache()
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+            case.check(output, chunk, before)
+    finally:
+        ttnn.release_trace(mesh, tid)
