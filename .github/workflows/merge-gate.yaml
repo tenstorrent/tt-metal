@@ -1085,7 +1085,8 @@ jobs:
       ${{
         always() &&
         contains(join(needs.*.result, ','), 'success') ||
-        contains(join(needs.*.result, ','), 'failure')
+        contains(join(needs.*.result, ','), 'failure') ||
+        (github.event_name == 'merge_group' && contains(join(needs.*.result, ','), 'cancelled'))
       }}
 
     # LLK perf merge gate: llk-perf-merge-gate fails only when it did not measure and compare
