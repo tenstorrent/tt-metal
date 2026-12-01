@@ -804,15 +804,19 @@ def judge():
                          f"{fm(max(ro(x) / max(ro(y), 1e-6) for x, y in rat), 3)}")  # fmt: skip
         if swim_keys:
             miss.append(f"4 swims on {', '.join(swim_keys)}")
+        part = 0  # coordinator's plan of 03:40 PST 12-01: with 10 or more of the 20 seeds scored the cell is judged on those, labelled interim
         for d in DIMS:
-            a, c = [(vb.get(r["name"]) or {}).get(d) for r, _ in prs], [(vb.get(c["name"]) or {}).get(d) for _, c in prs]
-            if None in a or None in c or not a:
-                pend.append(f"5 VBench {d} ({sum(1 for x, y in zip(a, c) if x is not None and y is not None)} of {len(prs)} pairs scored)")
+            ok = [(x, y) for x, y in (((vb.get(r["name"]) or {}).get(d), (vb.get(c["name"]) or {}).get(d)) for r, c in prs) if x is not None and y is not None]
+            if not ok or (len(ok) < len(prs) and len(ok) < 10):
+                pend.append(f"5 VBench {d} ({len(ok)} of {len(prs)} pairs scored)")
                 continue
+            a, c = [x for x, _ in ok], [y for _, y in ok]
             p = 100.0 * (mean(a) / mean(c) - 1)
-            notes.append(f"5 VBench {d} {fm(mean(a), 4)} against {fm(mean(c), 4)} ({p:+.2f}%; limit -1%)")
+            some = f" on {len(ok)} of {len(prs)} seeds, the other {len(prs) - len(ok)} follow" if len(ok) < len(prs) else ""
+            part = max(part, len(prs) - len(ok))
+            notes.append(f"5 VBench {d}{some}: {fm(mean(a), 4)} against {fm(mean(c), 4)} ({p:+.2f}%; limit -1%)")
             if p < -1:
-                miss.append(f"5 VBench {d} {p:+.2f}%")
+                miss.append(f"5 VBench {d} {p:+.2f}%{some}")
         sa, sc = [have.get((r["name"], "sound")) for r, _ in prs], [have.get((c["name"], "sound")) for _, c in prs]
         if all(sa) and all(sc) and sa:
             la, lc = mean([x["lufs"] for x in sa]), mean([x["lufs"] for x in sc])
@@ -857,6 +861,16 @@ def judge():
         else:
             pend.append("8-9 look")
         call = "MISS" if miss else ("PASS" if not pend and len(prs) == need else "OPEN")
+        if part and call != "OPEN":
+            call += f" (interim: VBench on {len(prs) - part} of {len(prs)} seeds, the other {part} follow)"
+        if call == "PASS" and cell.startswith("overlap"):
+            notes.append(f"proposal for the user's stream workers ({secs} Mystic stream clips, Sol 3 dense + 1 sparse): set {switch} in the worker environment (read when the "
+                         f"model loads; default 64): video decode {fm(mean([dc[k]['decode_wall_s'] for k in both]))} -> {fm(mean([da[k]['decode_wall_s'] for k in both]))} s, "
+                         f"{fm(saved)} s saved a clip. Off switch: unset the variable and load the worker again. Pairs: {DEST / 'pairs'} (64 left, 32 right). "
+                         "Never a default of ours.")  # fmt: skip
+            notes.append("open condition: the user's look at the pairs")
+        elif call == "PASS":
+            notes.append(f"a first result on {len(prs)} clips: a proposal for a wider check ({switch}; off switch: unset it), never a default")
         verdict[cell] = {"arm": astem, "control": cstem, "switch": switch, "n": len(prs), "need": need, "call": call, "miss": miss, "pending": pend,
                          "decode_saved_s": saved, "decode_s": mean([da[k]["decode_wall_s"] for k in both]), "control_decode_s": mean([dc[k]["decode_wall_s"] for k in both]),
                          "clip_s": cm.get("clip_full"), "clip_timed_s": cm.get("clip"), "clip_reuse_on": bool(cm.get("reuse_on")),
@@ -972,11 +986,13 @@ def brief():
     """One line a cell from verdict.json, for a note."""
     v = json.loads((DEST / "verdict.json").read_text())
     for cell, x in v.items():
+        if len(sys.argv) > 2 and cell != sys.argv[2]:
+            continue
         print(f"- {cell} ({x['switch']}, Sol 3 dense + 1 sparse): {x['call']} on {x['n']} of {x['need']} pairs; decode {fm(x['control_decode_s'])} -> {fm(x['decode_s'])} s, "
               f"saved {fm(x['decode_saved_s'])} s a clip of {fm(x['clip_s'])} s (full text encode a clip"
               + (f"; {fm(x.get('clip_timed_s'))} s as timed with prompt reuse on)" if x.get("clip_reuse_on") else ")")
               + (f"; misses: {'; '.join(x['miss'])}" if x["miss"] else "") + (f"; not yet measured: {', '.join(x['pending'])}" if x["pending"] else "")
-              + "; " + "; ".join(n.strip() for n in x["notes"] if n[:1] in "1234567" and "not counted" not in n[:0]) + ".")  # fmt: skip
+              + "; " + "; ".join(n.strip() for n in x["notes"] if n[:1] in "12345678" or n.startswith(("proposal", "open condition", "a first result"))) + ".")  # fmt: skip
 
 
 def work(stages):
