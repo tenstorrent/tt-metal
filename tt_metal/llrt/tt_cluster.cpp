@@ -981,11 +981,22 @@ void Cluster::write_core(
     if (this->use_dma_write(chip_id, sz_in_bytes, addr, resolved_ordering)) {
         const auto* src = static_cast<const uint8_t*>(mem_ptr);
         const auto* pinned_base = pinned_src != nullptr ? static_cast<const uint8_t*>(pinned_src->get_va()) : nullptr;
-        if (pinned_base != nullptr && src >= pinned_base &&
-            src + sz_in_bytes <= pinned_base + pinned_src->get_size()) {
+        const bool in_pinned = pinned_base != nullptr && src >= pinned_base &&
+                               src + sz_in_bytes <= pinned_base + pinned_src->get_size();
+        const uint64_t src_iova = in_pinned ? pinned_src->get_iova(static_cast<size_t>(src - pinned_base)) : 0;
+        // The KMD maps UMD's host memory channels to the NOC from address 0 up. A zero-copy DMA whose source IOVA is
+        // below the end of those windows reads the channel instead of the caller's pages, so it takes the bounce
+        // buffer.
+        uint64_t host_channel_windows_end = 0;
+        if (in_pinned) {
+            for (uint32_t channel = 0; channel < this->get_num_host_channels(chip_id); channel++) {
+                host_channel_windows_end += this->get_host_channel_size(chip_id, channel);
+            }
+        }
+        if (in_pinned && src_iova >= host_channel_windows_end) {
             // The DMA engine reads the caller's pinned pages directly; the call returns once the transfer is done.
             this->driver_->get_chip(chip_id)->get_tt_device()->dma_write_zero_copy(
-                pinned_src->get_iova(static_cast<size_t>(src - pinned_base)),
+                src_iova,
                 addr,
                 sz_in_bytes,
                 tt_xy_pair{core_coord.x, core_coord.y},
