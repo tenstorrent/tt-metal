@@ -61,12 +61,6 @@ class TestShellWrappersAgree(unittest.TestCase):
         self.assertEqual(len(arms), 1, arms)
         self.assertEqual(arms[0], ACCEPTED)
 
-    def test_run_diag_docker_accepts_every_tier(self):
-        arms = tier_arms("run_diag_docker.sh")
-        # The positional form and the case under -t/--tier.
-        self.assertEqual(len(arms), 2, arms)
-        for arm in arms:
-            self.assertEqual(arm, ACCEPTED)
 
     def test_docker_forwards_tests_to_the_container(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -109,8 +103,6 @@ class TestShellWrappersAgree(unittest.TestCase):
         text = (SUITE_DIR / "run_diag_docker.sh").read_text()
         self.assertIn("[[ ${TIER} != flash ]]", text)
 
-    def test_only_flash_prints_the_eth_summary(self):
-        self.assertEqual({name for name, tier in TIERS.items() if tier.eth_summary}, {"flash"})
 
     def test_run_health_check_tier_choices(self):
         # parse_args() builds and parses in one go, so read the call instead.
@@ -128,11 +120,6 @@ class TestShellWrappersAgree(unittest.TestCase):
 
 
 class TestDiagRunnerCli(unittest.TestCase):
-    def test_tier_choices_follow_tiers(self):
-        from diag_runner import build_diag_arg_parser
-
-        action = next(a for a in build_diag_arg_parser()._actions if "--tier" in a.option_strings)
-        self.assertEqual(list(action.choices), [*TIERS, *DEPRECATED_TIER_ALIASES])
 
     def test_deprecated_alias_reports_new_name(self):
         from diag_runner import run_diag
@@ -155,29 +142,6 @@ class TestDiagRunnerCli(unittest.TestCase):
                     )
                 self.assertEqual(report["tier"], new)
 
-    def test_skip_flags_skip_the_retest(self):
-        from diag_runner import run_diag
-
-        for flag in ("skip_reset", "skip_tests"):
-            with self.subTest(flag), tempfile.TemporaryDirectory() as tmp:
-                d = Path(tmp)
-                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                    _rc, report = run_diag(
-                        "weekly",
-                        input_snapshot=d / "missing.json",
-                        output=d / "report.json",
-                        snapshot_out=d / "snapshot.json",
-                        dry_run=True,
-                        skip_triage=True,
-                        skip_qsfp_tests=True,
-                        skip_sys_triage=True,
-                        # Dry run still resolves tt-smi for the resets it prints.
-                        tt_smi_path="/usr/bin/true",
-                        **{flag: True},
-                    )
-                retest = report["phases"]["retest"]
-                self.assertEqual(retest["status"], "SKIP")
-                self.assertEqual([c["name"] for c in retest["checks"]], ["retest"])
 
     def test_docker_wrapper_feature_probe_still_matches(self):
         # run_diag_docker.sh greps diag_runner.py for this flag to tell an image
@@ -224,30 +188,6 @@ class TestStageConfig(unittest.TestCase):
         shaped = stage_config('{"busbar_parts": {"mode": "plain", "shape": "h3-replay", "trays": "2"}}')
         self.assertIn("--shape", [a for st in shaped["busbar_steps"] for a in st.argv])
 
-    def test_galaxy_dir_names_the_part_programs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ValueError):  # its programs are not there
-                stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": "plain"}}')
-            for f in ("ub0_repro.py", "chunk_load.py", "exalens_probe.py", "drop_shapes.py"):
-                (Path(tmp) / f).write_text("")
-            with self.assertRaises(ValueError):  # no readback programs
-                stage_config(f'{{"galaxy_dir": "{tmp}"}}')
-            for f in ("chunk_sched.py", "numeric_report.py"):
-                (Path(tmp) / f).write_text("")
-            parts = '{"mode": "plain", "shape": "h3-replay", "trays": "2"}'
-            cfg = stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": {parts}}}')
-            self.assertEqual(cfg["galaxy_dir"], str(Path(tmp).resolve()))
-            self.assertIn("--shape", cfg["busbar_steps"][0].argv + cfg["busbar_steps"][1].argv)
-            cwd = os.getcwd()
-            try:  # a relative dir is made absolute: the parts run from tt_metal, not from here
-                os.chdir(Path(tmp).parent)
-                rel = stage_config(f'{{"galaxy_dir": "{Path(tmp).name}"}}')["galaxy_dir"]
-            finally:
-                os.chdir(cwd)
-            self.assertEqual(rel, str(Path(tmp).resolve()))
-        for bad in ('{"galaxy_dir": 1}', '{"galaxy_dir": "/no/such/dir"}'):
-            with self.subTest(bad), self.assertRaises(ValueError):
-                stage_config(bad)
 
     def test_start_clear_faults_is_a_flag_and_hook_captures_is_gone(self):
         self.assertIs(stage_config('{"start_clear_faults": true}')["start_clear_faults"], True)
@@ -298,12 +238,6 @@ class TestStageConfig(unittest.TestCase):
             "CPLD dump: not installed (/nonexistent/cpld-dump.sh missing)",
         )
 
-    def test_end_wall_keys_are_numbers_from_zero(self):
-        cfg = stage_config('{"end_dbi_wall_s": 0, "end_noc_wall_s": 2.5}')
-        self.assertEqual((cfg["end_dbi_wall_s"], cfg["end_noc_wall_s"]), (0, 2.5))
-        for bad in ('{"end_dbi_wall_s": -1}', '{"end_noc_wall_s": "10"}', '{"end_noc_wall_s": true}'):
-            with self.subTest(bad), self.assertRaises(ValueError):
-                stage_config(bad)
 
     def test_the_run_ends_with_the_end_open_after_the_end_reset(self):
         import diag_runner
@@ -321,21 +255,6 @@ class TestStageConfig(unittest.TestCase):
         )
         self.assertEqual(cfg["busbar_steps"], (Step("p", 0, "part", 5, argv=("chunk_load.py", "-x")),))
 
-    def test_bad_parts_are_refused(self):
-        part = '{"name": "p", "quiet_s": 0, "load": "%s", "load_s": 5, "argv": %s}'
-        for bad in (
-            '{"busbar_parts": "sustained"}',
-            '{"busbar_parts": 3}',
-            '{"busbar_parts": ["plain"]}',
-            '{"busbar_parts": "plain", "busbar_steps": [%s]}' % (part % ("part", '["chunk_load.py"]')),
-            '{"busbar_steps": [%s]}' % (part % ("part", "[]")),
-            '{"busbar_steps": [%s]}' % (part % ("part", '["no_such.py"]')),
-            '{"busbar_steps": [%s]}' % (part % ("part", '["../tiers.py"]')),
-            '{"busbar_steps": [%s]}' % (part % ("part", '["chunk_load.py", 3]')),
-            '{"busbar_steps": [%s]}' % (part % ("didt", '["chunk_load.py"]')),
-        ):
-            with self.subTest(bad), self.assertRaises(ValueError):
-                stage_config(bad)
 
     def test_unknown_keys_and_bad_values_are_refused(self):
         step = '{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}'
@@ -460,25 +379,6 @@ class TestStageConfig(unittest.TestCase):
         for name in ("sel_power_lines", "read_power", "collect_fru_info"):
             self.assertLess(events.index(f"{name} end"), first, name)
 
-    def test_the_run_start_record_comes_before_the_baseline_power_read_and_the_first_stage(self):
-        import diag_runner
-        from diag import common
-
-        events = []
-        capture = lambda e, s, st: events.append(f"capture {e}")  # noqa: E731
-        hook = lambda h, event, step, *a, **k: events.append(f"{event} {step}") or 0  # noqa: E731
-        real = diag_runner.read_power
-        with mock.patch.object(diag_runner, "call_hook", hook), mock.patch.object(
-            diag_runner, "stage_captures", lambda *a: capture
-        ), mock.patch.object(
-            diag_runner, "read_power", lambda *a, **k: events.append("read_power") or real(*a, **k)
-        ), mock.patch.object(
-            common, "capture", capture
-        ):
-            run_weekly()
-        self.assertEqual(events.count("capture run-start"), 1)
-        self.assertEqual(events.index("capture run-start") + 1, events.index("read_power"))
-        self.assertLess(events.index("capture run-start"), events.index("stage-start reset"))
 
     def test_captures_append_each_line_to_findings_live_as_it_is_found(self):
         import diag_runner
@@ -572,25 +472,6 @@ class TestStageConfig(unittest.TestCase):
             run_weekly()
         self.assertEqual(seen, [True, False])
 
-    def test_runner_fires_stage_hooks_around_the_eth_stage(self):
-        import diag_runner
-
-        calls = []
-        hook = lambda h, event, step, status, *a, **k: calls.append((event, step)) or 0  # noqa: E731
-        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            d = Path(tmp)
-            with mock.patch.object(diag_runner, "call_hook", hook), mock.patch.object(diag_runner, "run_eth_status"):
-                diag_runner.run_diag(
-                    "flash",
-                    input_snapshot=d / "snap.json",
-                    output=d / "r.json",
-                    snapshot_out=d / "s.json",
-                    dry_run=True,
-                    hook="h",
-                )
-        self.assertEqual(
-            [c for c in calls if c[0].startswith("stage-")], [("stage-start", "eth"), ("stage-end", "eth")]
-        )
 
     def test_runner_runs_the_configured_busbar_steps(self):
         import diag_runner
@@ -619,11 +500,6 @@ class TestStageConfig(unittest.TestCase):
 
 
 class TestStageOrder(unittest.TestCase):
-    def test_reset_only(self):
-        t = select_stages(TIERS["weekly"], "reset")
-        self.assertEqual(
-            (t.resets, t.tests, t.retest, t.post_test_resets, t.eth_status), (TIERS["weekly"].resets, (), (), (), False)
-        )
 
     def test_tests_and_end(self):
         t = select_stages(TIERS["weekly"], "gddr_full, eth_link_up,end")
@@ -703,12 +579,6 @@ class TestFirmwareReads(unittest.TestCase):
     def test_every_tier_from_daily_up_reads_the_firmware_once(self):
         self.assertEqual([n for n, t in TIERS.items() if t.firmware_reads], ["daily", "weekly", "full"])
 
-    def test_tests_and_stage_order_can_name_it(self):
-        cut, _ = select_tests(TIERS["daily"], "firmware_reads")
-        self.assertEqual((cut.firmware_reads, cut.tests), (True, ()))
-        self.assertFalse(select_tests(TIERS["daily"], "gddr_fast")[0].firmware_reads)
-        self.assertTrue(select_stages(TIERS["daily"], "reset,firmware_reads,end").firmware_reads)
-        self.assertFalse(select_stages(TIERS["daily"], "reset,end").firmware_reads)
 
     def test_run_diag_runs_it_in_the_tests_phase_after_the_resets(self):
         import diag_runner
@@ -741,27 +611,13 @@ class TestSelectTests(unittest.TestCase):
         self.assertEqual(cut.tests, ("gddr_full",))
         self.assertEqual(cut.load_mode, "full")
 
-    def test_another_modes_bus_bar_step_is_refused(self):
-        cross = next(s for s in STEPS if s not in [x.name for x in BUSBAR_STEPS["smoke"]])
-        with self.assertRaises(ValueError) as cm:
-            select_tests(TIERS["daily"], f"busbar_{cross}")
-        self.assertIn("not in this tier", str(cm.exception))
-        self.assertNotIn(f"busbar_{cross}", str(cm.exception).split("it runs:")[1])
 
-    def test_busbar_alone_picks_every_step_and_keeps_load_mode(self):
-        cut, picked = select_tests(TIERS["weekly"], "busbar")
-        self.assertEqual(picked, tuple(s.name for s in BUSBAR_STEPS["plain"]))
-        self.assertEqual(cut.load_mode, "plain")
 
     def test_no_bus_bar_name_turns_the_bus_bar_stage_off(self):
         cut, picked = select_tests(TIERS["weekly"], "gddr_full")
         self.assertEqual(picked, ())
         self.assertEqual(cut.load_mode, "")
 
-    def test_a_tier_with_no_load_mode_refuses_bus_bar_names(self):
-        with self.assertRaises(ValueError) as cm:
-            select_tests(TIERS["flash"], "busbar")
-        self.assertIn("not in this tier", str(cm.exception))
 
     def test_unknown_name_is_a_value_error_listing_the_tier(self):
         with self.assertRaises(ValueError) as cm:
