@@ -293,6 +293,8 @@ def run_didt_runner(
     """Run one DIDT_RUNNERS entry. PASS needs exit code 0, the runner's status.json, and at least one step that
     passed with none failed: a run that never wrote its status, or ran nothing, is a FAIL."""
     out_dir = logs_dir.parent / name
+    # cmd is built exclusively from the hardcoded DIDT_RUNNERS table, the DIDT_RUNNER constant, the repo-resolved
+    # python and the run's own logs dir (no user-controlled input), and is executed as an argv list (no shell).
     cmd = [resolve_python(tt_metal), DIDT_RUNNER, "--config", spec["config"], "--out", str(out_dir)]
     test_env = env.copy()
     test_env.setdefault("PYTHONPATH", str(tt_metal))
