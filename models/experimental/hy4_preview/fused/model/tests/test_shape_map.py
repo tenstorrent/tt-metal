@@ -51,6 +51,11 @@ CYCLE_US = 1.0 / 1350
 _default = ",".join(str(k) for k in range(1, TD.LAYERS + 1)) if TD.LAYERS <= 8 else ""
 PREFIXES = [int(v) for v in os.environ.get("HY4_MAP_PREFIXES", _default).split(",") if v]
 BOUNDS = os.environ.get("HY4_MAP_BOUNDS", "1") != "0"
+# HY4_MAP_STAMPS_OUT=<file>: with the bounds, every chip's five stamp words of every core of the attention transport's
+# words, from the trace that ends with a layer's P1 and from the one through its P2: {(live rows, k, "p1" | "p2"):
+# {chip: [y][x][5]}} (a chip's own clock: differences inside a chip only)
+STAMPS_OUT = os.environ.get("HY4_MAP_STAMPS_OUT", "")
+stamps_all = {}
 # HY4_MAP_CONTEXTS ("agentx": test_shape_cost.py's eight contexts; or eight numbers): nothing is fed: the model is
 # built at 786,432 positions a row with frame tables, the key store is filled with random keys and the rows are bound
 # at these contexts (test_shape_cost.py's form): the scan then reads what a conversation of that length holds
@@ -333,6 +338,11 @@ def test_shape_map(monkeypatch):
                         aw, mw = a.t.read_words(), mt.read_words()
                         if upto == "p1":
                             a.reset_words()
+                        if STAMPS_OUT:  # (every chip's stamp words of every core, both traces: where a chip is late)
+                            stamps_all[(live, k, upto)] = {
+                                c: [[five(a.t, aw, c, (x, y)) for x in range(12)] for y in range(10)] for c in st.topo.chips
+                            }
+                            torch.save(stamps_all, STAMPS_OUT)
                         got[upto] = dict(
                             f_prev=[five(mt, mw, root, c)[3] for c in mt.reduce_cores(root)],
                             site=five(a.t, aw, root, (st.site.cores[0].x, st.site.cores[0].y)),
