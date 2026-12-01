@@ -68,3 +68,7 @@ Before it: `../t1097/NOTES.md` (attempt 1 of the run; main's reference lines).
    body,headRefOid,isDraft,reviewRequests </dev/null > readback.json` and compare the body.
 4. `tt-project/harness/bin/tp-commit "tt-project: t1103 ..." tt-project/t1103/<files>`; `tp-commit --check`;
    result.json (`no_push`, cells rerun, result, description).
+   In the final hand-off also: `context_gaps` (the guard allows `run rerun` only with `--failed`; an identical
+   `workflow run` call within 24 h hands back the earlier run's URL with rc 0 and dispatches nothing) and one
+   follow-up titled `upstream: gh-queue hands a repeated 'workflow run' its 24 h old answer as if it had
+   dispatched` (say so on stderr, or give `gh-queue run` a way to ask for a new dispatch).
