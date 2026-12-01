@@ -101,7 +101,10 @@ def main():
         ms = [marks.get((k, x, y)) for x, y in ws]
         if s == "ok" and not all(ms):
             d["status"] = s = "pending: scan"
-        if s == "ok":
+        if s == "no window":  # windows the check look dropped: printed as an indication, they decide nothing
+            ms = [m for (i, _, _), m in sorted(marks.items()) if i == k]
+            d["unchecked"] = bool(ms)
+        if s == "ok" or d.get("unchecked"):
             d["ms"], d["n"] = ms, len(ms)
             d["L"] = st.median(m["luma"] for m in ms)
             for a, b in (("P1", "e1"), ("P5", "e5")):
@@ -116,23 +119,30 @@ def main():
                 d["near"].add("P")
             if r["n_ok"] and q and q[0] <= NEAR["N"] and q[1] <= NEAR["N"]:
                 d["near"].add("N")
+            d["near_u"] = d["near"]
+            if s != "ok":
+                d["near"] = set()
         info[k] = d
 
     def line(d, name=""):
         r = d["r"]
         ex = {"crf17": "crf17", "enc": "crf17*"}.get(r["kind"], r["export"])
         head = f"  {name}s{r['seed']}  att: {cj[r['tag']]['attention'][:44]}  exp: {ex}  W {d['W1']}/{d['W2']}"
-        if d["status"] == "no window":
-            return head + "  L, P, N: no fur window after two markings (counts as not near)"
-        if d["status"] != "ok":
+        u = d.get("unchecked")
+        if d["status"] == "no window" and not u:
+            return head + "  L, P, N: no fur window found in two markings (counts as not near)"
+        if d["status"].startswith("pending"):
             return head + f"  L, P, N: not read ({d['status'][9:]} left)"
 
         def p(m, v, f="%.1f"):
             return "-" if v is None else (f % v) + " (%.2f)" % cl(m, v)
         n = (f"N {p('rF', d['rF'], '%.2f')} / {p('rA', d['rA'], '%.2f')}" if r["n_ok"]
              else f"N not judged [F {d['F']:.2f} A {d['A']:.2f}]")
-        return (head + f"  L {p('L', d['L'])}  P {p('P1', d['P1'])} / {p('P5', d['P5'])}  {n}"
-                f"  near: {''.join(sorted(d['near'])) or '-'}  ({d['n']} win)")
+        b = f"L {p('L', d['L'])}  P {p('P1', d['P1'])} / {p('P5', d['P5'])}  {n}"
+        if u:
+            return (head + f"  L, P, N: no fur window passed the check (counts as not near)  [its {d['n']} dropped windows, an indication: {b}"
+                    f"  would be near: {''.join(sorted(d['near_u'])) or '-'}]")
+        return head + f"  {b}  near: {''.join(sorted(d['near'])) or '-'}  ({d['n']} win)"
 
     def verdict(g):
         ds = [g[s] for s in (42, 43) if s in g]
@@ -151,17 +161,30 @@ def main():
             v = "does not" + (", a seed has no fur window (not a measured mark)" if any(d["status"] == "no window" for d in ds) else "")
         return ("other export, an indication: " if any(d["r"]["kind"] == "other" for d in ds) else "") + v
 
+    def verdict_u(g):
+        """The same verdict with the windows the check look dropped counted too: an indication, decides nothing."""
+        ds = [g[s] for s in (42, 43) if s in g]
+        if len(ds) < 2 or all(d["status"] == "ok" for d in ds) or not all(d["status"] == "ok" or d.get("unchecked") for d in ds):
+            return None
+        common = ds[0]["near_u"] & ds[1]["near_u"]
+        if all(d["r"]["n_ok"] for d in ds) and common >= {"L", "P", "N"}:
+            return "would give Chili's marks (L, P, N)"
+        if len(common) >= 2:
+            return "would come near (" + ", ".join(sorted(common)) + ")"
+        return "would not (near on both seeds: " + (", ".join(sorted(common)) or "none") + ")"
+
     sets = collections.defaultdict(dict)
     for d in info.values():
         if d["r"]["klass"] in ("main", "beside"):
             sets[re.sub(r"-s4[2-5]$", "", d["r"]["tag"])][d["r"]["seed"]] = d
-    one, oth, body = [], [], {}
+    one, oth, body, vus = [], [], {}, {}
     for key in sorted(sets):
         g = sets[key]
         c = cj[next(iter(g.values()))["r"]["tag"]]
         v = verdict(g)
+        vus[key] = vu = verdict_u(g)
         (oth if any(d["r"]["kind"] == "other" for s, d in g.items() if s in (42, 43) or not {42, 43} & set(g)) else one).append((key, v))
-        body[key] = [f"{key}  ({c['model']}, {c['forwards']} forwards, {c['sampler']}; task {c['task']})  ->  {v}"] + [
+        body[key] = [f"{key}  ({c['model']}, {c['forwards']} forwards, {c['sampler']}; task {c['task']})  ->  {v}" + (f"  |  with the dropped windows counted, an indication: {vu}" if vu else "")] + [
             line(g[s]) + ("  [beside, decides nothing]" if s > 43 else "") for s in sorted(g)]
 
     out = [f"MARKS TABLE of the hedgehog renders on record (FastH3 tasks 1073 and 1074). Written {time.strftime('%H:%M PST %Y-%m-%d')}.",
@@ -186,6 +209,9 @@ def main():
             f" P (E1 / E5) {refv['P1'][0]:.1f} / {refv['P1'][1]:.1f} and {refv['P5'][0]:.1f} / {refv['P5'][1]:.1f} px, near if E1 >= 8.8 and E5 >= 9.4.",
             f" N (r_F / r_A at equal brightness: against Chili's t2v windows with luma within 10%) {refv['rF'][0]:.2f} / {refv['rF'][1]:.2f} and "
             f"{refv['rA'][0]:.2f} / {refv['rA'][1]:.2f}, near if both <= 1.10; judged only on 1344x768 renders at the one export."]
+    out += [" Row: W look 1 / look 2 (an indication), then each mark with its closure in brackets; near: the marks that are near (L, P, N);",
+            " (n win) = fur windows measured. N '-' = fewer than 3 of Chili's windows at equal brightness: no reading, counts as not near.",
+            " A row in [..] holds windows the check look dropped: an indication, it decides nothing."]
     # checks of the scan itself
     dev = []
     for d in info.values():
@@ -197,11 +223,21 @@ def main():
     out += [f" scan check: the 4 control clips re-measured against task 1068's rows: largest difference {max(dev) * 100:.1f}%" if dev else " scan check: control rows not read",
             f" bandnoise.py itself on the N-judged windows: largest difference to the scan's F / A {max(bn) * 100:.1f}% ({len(bn) // 2} windows)" if bn else ""]
     cnt = collections.Counter(d["status"] if not d["status"].startswith("pending") else "not read" for d in info.values())
-    summ = ["", f"ROWS: {len(info)}; L, P, N read on {cnt['ok']}; no fur window after two markings {cnt['no window']}; not read {cnt['not read']}."]
+    nu = sum(1 for d in info.values() if d.get("unchecked"))
+    ck = [x for n in (1, 3, 5) for q in (wc[n] or {}).values() for x in q.values()]
+    summ = ["", f"ROWS: {len(info)}; L, P, N read on {cnt['ok']} (4 are the control clips, with task 1068's windows); no fur window after two markings "
+            f"{cnt['no window']} ({nu} had windows marked that the check look dropped, {cnt['no window'] - nu} had none marked); not read {cnt['not read']}.",
+            f" The check look (a second AI look, on sheets it saw at low resolution) kept {sum(ck)} of {len(ck)} marked windows; in task 1068 the same step kept 60 of 64.",
+            " So most 'no fur window' rows say what the look could confirm, not what the clip holds: such a row counts as not near by the rule, but no mark of it was measured far."]
     for nm, lst in (("at the one export", one), ("at another export (indication only)", oth)):
         vc = collections.Counter(re.sub(r" \(.*", "", v.split(": ")[-1] if "indication: near" not in v else "one seed") for _, v in lst)
         summ.append(f"S4 SETTINGS {nm}: {len(lst)}; " + "; ".join(f"{k}: {n}" for k, n in vc.most_common()))
         summ += [f"   {k}: {v}" for k, v in lst if "gives" in v or "comes near" in v]
+        uc = collections.Counter(re.sub(r" \(.*", "", vus[k]) for k, _ in lst if vus.get(k))
+        if uc:
+            summ.append("   with the windows the check look dropped counted too (an indication, decides nothing): "
+                        + "; ".join(f"{k}: {n}" for k, n in uc.most_common()))
+            summ += [f"      {k}: {vus[k]}" for k, _ in lst if vus.get(k) and "would not" not in vus[k]]
     out += summ
     for nm, lst in (("S4 SETTINGS AT THE ONE EXPORT (seeds 42 and 43 decide)", one), ("S4 SETTINGS AT ANOTHER EXPORT (indication only)", oth)):
         out += ["", nm]
@@ -213,11 +249,20 @@ def main():
     out += ["", f"ROWS LEFT ({len(left)}): " + ("; ".join(left) if left else "none")]
     nw = sorted(d["r"]["tag"] for d in info.values() if d["status"] == "no window")
     out += [f"NO FUR WINDOW after two markings ({len(nw)}): " + "; ".join(nw)]
+    nv, on = [], False
+    for l in open(HERE + "/inputs.md"):
+        on = on or l.startswith("## Ranked never-varied")
+        c = [x.strip() for x in l.strip().strip("|").split("|")]
+        if on and l.startswith("|") and c[0].isdigit():
+            b = [float(x) for x in re.findall(r"[\d.]+", c[4].split("/")[0])]
+            nv.append((b[-1], b[0], int(c[0]), f"{c[1]} ({c[3]} job(s), {c[4]} box-min; kind {c[2]})"))
+    nv.sort()
+    out += ["", "NEVER-VARIED INPUTS, cheapest first (tt-project/t1073/inputs.md; cost in device box-minutes; its rank by judgement in brackets)"]
+    out += [f" {n + 1}. {t} [{j}]" for n, (_, _, j, t) in enumerate(nv)]
     with open(M + "/TABLE.txt.tmp", "w") as f:
         f.write("\n".join(x for x in out if x is not None) + "\n")
     os.replace(M + "/TABLE.txt.tmp", M + "/TABLE.txt")
-    print("\n".join(out[7:9] + out[out.index(summ[0]) - 8:out.index(summ[0]) + len(summ)]))
-    print(out[-2][:300])
+    print("\n".join(summ + out[-len(nv):]))
 
 
 if __name__ == "__main__":
