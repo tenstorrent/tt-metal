@@ -494,8 +494,9 @@ def reduce_scatter_tokens(part, cc, piece=None, mode=None, free=True):
     """
     R = part.shape[2]
     mode = (
-        os.environ.get("DSV41_UNI_RS", "tokens") if mode is None else mode
-    )  # (default tokens since 11-30: the hidden-dim reduce_scatter sums the 8 columns in an order that depends on the 256-row block parity -> slot-parity dependent prefill; tokens = slot-independent and 2.6% faster)
+        os.environ.get("DSV41_UNI_RS", "hidden") if mode is None else mode
+    )  # (rel7: default hidden as in rel6. tokens is slot-parity independent and ~2% faster, but on this build reduce_scatter_minimal_async over the token dim corrupted
+    # 8-11 of 512 32-row blocks per N=4096 call on .46 (rel7/RESULT.md); hidden sums the 8 columns in a 256-row-block-parity dependent order -> slot-parity dependent prefill)
     if mode == "hidden":
         # reduce-scatter over the HIDDEN dim (the generic ttnn.reduce_scatter the deepseek_prefill reduce module uses) + all_to_all to own tokens
         rs_links = (
