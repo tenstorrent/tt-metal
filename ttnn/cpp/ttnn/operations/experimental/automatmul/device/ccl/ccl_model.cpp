@@ -19,6 +19,10 @@
 #include "../model/plan_bands.hpp"  // py_round
 #include "../model/clock.hpp"
 
+#ifndef TT_RS_GLX_TABLE
+#define TT_RS_GLX_TABLE {}
+#endif
+
 namespace ttnn::experimental::prim::automatmul::ccl {
 
 namespace {
@@ -855,12 +859,36 @@ RsdPrice price_rsd(
     return out;
 }
 
-SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm) {
+std::optional<double> tt_rs_us_glx(uint32_t S, uint32_t N, uint32_t n, bool ring) {
+    // (bytes per die, us) per (n, ring): filled from gcl/res tt_rs (tt_rs_probe.py, d01u08, FABRIC_1D_RING / 1D)
+    static const std::map<std::pair<uint32_t, bool>, std::vector<std::pair<double, double>>> TAB = TT_RS_GLX_TABLE;
+    const auto it = TAB.find({n, ring});
+    if (it == TAB.end() || it->second.empty()) {
+        return std::nullopt;
+    }
+    const auto& t = it->second;
+    const double b = double(S) * double(N) * 2.0;
+    if (b <= t.front().first) {
+        return t.front().second;
+    }
+    for (size_t i = 0; i + 1 < t.size(); ++i) {
+        if (b <= t[i + 1].first) {
+            return t[i].second + (t[i + 1].second - t[i].second) * (b - t[i].first) / (t[i + 1].first - t[i].first);
+        }
+    }
+    return t.back().second * b / t.back().first;
+}
+
+SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm, const RingGeo* ring) {
     const auto pl = amm(S);
-    const double rs = tt_rs_us(S);
+    std::optional<double> glx;
+    if (ring != nullptr && ring->galaxy) {
+        glx = tt_rs_us_glx(S, w.N, ring->n, ring->ring);
+    }
+    const double rs = glx ? *glx : tt_rs_us(S);
     SplitPrice out;
     if (pl.mode != "2D" || pl.chunks.empty()) {
-        out.split = split_us(pl.t_us, S);
+        out.split = pl.t_us + rs;  // split_us(t, S) = t + tt_rs_us(S) on QB2
         out.amm = pl.t_us;
         return out;
     }
@@ -891,7 +919,7 @@ std::vector<std::pair<std::string, double>> rs_prices(
     const AmmPlan& amm) {
     double t_split = INF;
     try {
-        t_split = split_price(w, S, amm).split;
+        t_split = split_price(w, S, amm, &ring).split;
     } catch (const std::exception&) {
         t_split = INF;
     }

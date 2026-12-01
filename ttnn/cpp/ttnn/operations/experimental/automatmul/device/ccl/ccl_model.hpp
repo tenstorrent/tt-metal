@@ -66,6 +66,7 @@ struct RingGeo {
     uint32_t n = N;
     bool ring = true;
     uint32_t groups = 1;  // the axis' groups (eth keyed by group * n + rank): placement prices take the worst die
+    bool galaxy = false;  // GCL: a Galaxy's groups (the split RS takes tt-metal's RS as measured there)
 };
 
 std::vector<uint32_t> ring_order(uint32_t r);
@@ -217,7 +218,10 @@ struct SplitPrice {
     double split = INF, amm = 0;
     std::optional<double> clk;
 };
-SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm);
+SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm, const RingGeo* ring = nullptr);
+// GCL: tt-metal's reduce_scatter_minimal_async run E on a Galaxy group (n, ring / line), measured behind a filler as
+// X5's QB2 table, interpolated in the bytes per die (S N 2); nullopt where no table covers the group
+std::optional<double> tt_rs_us_glx(uint32_t S, uint32_t N, uint32_t n, bool ring);
 // {"split", "fused", "decoupled"} in that order (choose_rs: the first cheapest)
 std::vector<std::pair<std::string, double>> rs_prices(
     const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo,

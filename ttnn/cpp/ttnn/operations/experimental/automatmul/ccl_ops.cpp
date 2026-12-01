@@ -215,6 +215,7 @@ MeshRing& ring_of(MeshDevice* mesh, uint32_t axis, bool force_line = false) {
         }
     }
     r_->geo.groups = r_->groups;
+    r_->geo.galaxy = galaxy();
     p = std::move(r_);
     return *p;
 }
