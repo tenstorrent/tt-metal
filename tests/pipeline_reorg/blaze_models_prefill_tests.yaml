@@ -321,6 +321,10 @@
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_index_key_basis_follows_the_model_config \
           models/demos/deepseek_v3_d_p/tests/test_chunked_trace_helpers.py::test_single_file_read_past_the_end_raises \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_golden.py \
+          models/demos/common/prefill/long_context_accuracy/tests \
+          models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3/test_golden_producer.py \
+          models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3_1/test_golden_producer.py \
+          models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3_1/test_blocks.py \
           models/demos/deepseek_v3_d_p/tests/test_kv_ack.py \
           models/demos/deepseek_v3_d_p/tests/attn_res/model/test_attn_res_pipeline_split.py
         python3 -m pytest -vvv --tb=short -k "torusxy-mesh-8x4" \
@@ -378,7 +382,7 @@
     # and cached under /tmp (about 25 s). 7 cases, about 40 s with a warm kernel cache on one open mesh. Then
     # determinism at production shapes (warm and long cache, scaled-FP8, 10 eager runs and 10 replays, identical,
     # compared on device): 2 cases, about 22 s warm, on 8x4 and on one 4x4 stage (top tray half, 2.5k chunks).
-    # Last, so a K3.1 failure (a missing K3.1 golden or checkpoint included) masks no K3 section.
+    # After the K3 sections, so a K3.1 failure (a missing K3.1 golden or checkpoint included) masks no K3 section.
     k31_sparse_mla() (
       timeout -k 2m 10m mpirun --bind-to none --pernode --tag-output bash -lc '
         set -eo pipefail
@@ -408,7 +412,7 @@
     echo "===== all 5 sections passed ====="
   test_type: k3_accuracy_suite
   # Per-section tokens retained: `-f test-type=<old token>` still selects this job.
-  test_tags: [kimi_k3, kimi_k3_1, kda, mla, determinism, k3_contracts, k3_kda, k3_mla, k3_mla_trace, sparse_mla, k31_sparse_mla]
+  test_tags: [kimi_k3, kimi_k3_1, kda, mla, determinism, k3_contracts, k3_kda, k3_mla, k3_mla_trace, sparse_mla, k31_sparse_mla, long_context_accuracy]
   test_group: module
   skus:
     bh_sc1:
@@ -417,6 +421,68 @@
       tier: 2
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(Kimi-K3-2.8T, Kimi-K3.1) long-context accuracy 1M vs FP64 golden, KDA layer 0, MoE layers 1-2, DSA layer 3"
+  # Every 1M case of test_long_context_accuracy.py (its short lengths are not in CI): each
+  # Block teacher-fed from its FP64 golden (Weka) over the 1,044,480 rows of the golden prompt, gated by the bars of
+  # that length. Nightly, and on dispatch with k3_accuracy_suite (no dispatch input is free). Its 20 min are charged to
+  # models / demo / bh_sc1 in .github/time_budget.yaml.
+  #
+  # One pytest process per Block, each under its own bound, so a stuck run fails at its bound, not at the job limit;
+  # MoE layers 1 and 2 share one process, so layer 2 reuses the per-process MoE face maps (about 40 s) and the warm
+  # weight cache.
+  # Bound (no hang) = m x the case's CI time with every chunk at the slower lane's 99th percentile: start-up (stage
+  # start to chunk 1: collection, mesh open, cold JIT, weights, the 4x4 binding) + chunks x the chunk interval + the
+  # tail (last chunk to the next stage: carried state, score run, exit), rounded to half a minute. The job's 20 min
+  # leave 13 min for the three after 4 min for one hang (the 120 s operation timeout, then about 95 s of triage,
+  # measured in CI) and 3 x 1 min kill grace, so m = 13 / 9.5 = 1.36. Each case's own timeout is its bound + 4 min.
+  # All inputs from CI run 46018097683; the chunk interval is max(main lane: device + score, golden lane: the golden
+  # read on the prefetch thread), each at p99 over chunks 2..N of the run_case LC_CHUNK lines:
+  #   KDA layer 0, 8x4:  62 s + 204 chunks x max(0.20, golden 0.25) s + 12 s = 125 s -> x 1.36 = 2.8 -> 3 min
+  #   MoE layers 1, 2, 4x4, one process:  97 s + 408 x max(0.10, golden 0.08) s + 22 s (layer 2 start-up)
+  #                      + 408 x max(0.10, golden 0.07) s + 5 s = 203 s -> x 1.36 = 4.6 -> 4.5 min
+  #   DSA layer 3, 4x4:  66 s + 408 x max(0.37, golden 0.21) s + 29 s = 244 s -> x 1.36 = 5.6 -> 5.5 min
+  # Against that run's stage times (KDA 2.0, MoE 3.4, DSA 3.8 min) the bounds are 1.50x, 1.33x and 1.43x. MoE
+  # start-up varies most (58-119 s to chunk 1 across CI runs); at 119 s MoE would still have 1.2x.
+  # Each case skips without its checkpoint or TTNN weight cache, so each run must pass all its cases.
+  fabric_profile: torus_xy
+  cmd: |
+    timeout -k 2m 20m mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=$(nproc)
+      export KIMI_K3_CKPT=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-dequantized
+      T=models/demos/deepseek_v3_d_p/tests
+      TEST=$T/long_context_accuracy/test_long_context_accuracy.py
+      passes() {  # passes <count> <command...>: the command passes exactly <count> tests and skips none
+        local want=$1 && shift
+        "$@" 2>&1 | tee /tmp/lc_accuracy.out || { local status=$?; echo "::error::exit $status (124: over its time bound): $*"; exit $status; }
+        local summary
+        summary=$(sed "s/\x1b\[[0-9;]*m//g" /tmp/lc_accuracy.out | grep -E "^=+ .* in [0-9.]+s" | tail -1)
+        [[ "$summary" =~ " $want passed" && ! "$summary" =~ (skipped|failed|error) ]] || { echo "::error::expected $want passed and none skipped, got: $summary"; exit 1; }
+      }
+      echo "===== [1/3] (Kimi-K3-2.8T) KDA layer 0, 1M, SP8xTP4 ====="
+      passes 1 timeout -k 1m 7m python3 -m pytest $TEST -k "k3-l0-kda-1044480" -s -vvv --tb=short
+      echo "===== [2/3] (Kimi-K3.1) MoE layers 1 and 2, 1M, 4x4 top tray half, one process ====="
+      passes 2 timeout -k 1m 8.5m $T/run_4x4_stage_tests.sh --half top -- $TEST -k "k31-l1-moe-1044480 or k31-l2-moe-1044480" -x -s -vvv --tb=short
+      echo "===== [3/3] (Kimi-K3.1) DSA layer 3, 1M, 4x4 top tray half ====="
+      passes 1 timeout -k 1m 9.5m $T/run_4x4_stage_tests.sh --half top -- $TEST -k "k31-l3-dsa-1044480" -s -vvv --tb=short
+      echo "===== all 4 cases passed ====="
+    '
+  test_type: long_context_accuracy_1m
+  # k3_accuracy_suite: the one dispatch checkbox that selects the K3 accuracy suite also selects this leg.
+  test_tags: [kimi_k3, kimi_k3_1, long_context_accuracy, k3_accuracy_suite]
+  test_group: module
+  skus:
+    bh_sc1:
+      # The job stops at its first failed case (the MoE invocation runs pytest with -x), so one hang allowance
+      # covers it: the cases without theirs (3 + 4.5 + 5.5) + 4 for one hang + 3 x 1 min kill grace.
+      timeout: 20
+      tier: 2
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
   team: models
   budget_type: demo
   sp_config: sc1
@@ -2531,10 +2597,12 @@
     fi
     cd "${TT_METAL_HOME}"
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 ))  # the bh_sc1_high_power timeout below
+    export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     echo "===== [1/2] (GLM-5.3-744B) prefill KV accuracy 1M tail@5k + perf 1M@5k, one chunk per forward ====="
     bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1 || exit $?
     echo "===== [2/2] (GLM-5.3-744B) packed prefill KV accuracy 1M tail@5k + perf 1M@5k, two chunks per forward ====="
     bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1 --variant packed || exit $?
+    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
   test_tags: [glm_5_3, runner, kv_cache, glm53_trace, glm_packed]
@@ -2563,6 +2631,7 @@
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
     fi
     cd "${TT_METAL_HOME}"
+    export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     echo "===== [1/4] (GLM-5.3-744B) MTP KV share prefill KV accuracy 1M tail@5k + perf 1M@5k, runner ====="
     bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1 --variant mtp_kv_share || exit $?
     echo "===== [2/4] (GLM-5.3-744B) MTP1 predictor multi-turn accuracy, 8 turn schedules ====="
@@ -2591,6 +2660,7 @@
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_glm_prefill_multiuser.py -k "torus-xy-8x4 and mtp" -vvv --tb=short
       '
     ) || exit $?
+    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== all 4 sections passed ====="
   test_type: prefill_runner_kv_pcc
   test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace]
@@ -2615,10 +2685,15 @@
 # Uses real-time device program records, so it runs on the plain build without ENABLE_TRACY.
 # sp/tp are auto-selected by MeshConfig.detect() on Galaxy (sp=8, tp=4).
 
-# SC4 Kimi-K3.1: 93 layers as 8 stages of [4,4], two per galaxy; stage shape, chunk, KV dedup and slots come from
-# the kimi_k3_1 manifest. Replaces K3's SC4 leg (K3's own SC4 run stays reachable by hand: run_multirank_pcc.sh
-# kimi_k3). Own test_type, so the scarce 4-galaxy leg is dispatchable without a single-galaxy one.
-- name: "(Kimi-K3.1) disaggregated prefill 8x[4,4] KV accuracy 8k@2.5k + perf 1M@2.5k, SC4"
+# SC4 Kimi-K3.1 on the production prefill shape: 93 layers as 8 [4,4] stages on the SC4 [RING,RING] carve
+# (sc4_4x4_rr_mgd, 12 ranks; the four seam stages span two neighbouring hosts), SP on mesh axis 1; chunk, KV dedup and
+# slots come from the kimi_k3_1 manifest. Replaces K3's SC4 leg (K3's own SC4 run stays reachable by hand:
+# run_multirank_pcc.sh kimi_k3), and the tray-half 8x[4,4] layout (run_multirank_pcc.sh kimi_k3_1 sc4, by hand).
+# Own test_type, so the scarce 4-galaxy leg is dispatchable without a single-galaxy one.
+# [1/2] acks through the completion router; [2/2] runs the same request packed, as the SC1 L24 leg does: four
+# 2,560-token chunks per forward (kimi_k3_1_packed.json), traced with D2H acks from each stage leader's chips, against
+# the same golden. Perf is measured, not yet gated: no kimi_k3_1/sc4_rr{,_packed} baseline.
+- name: "(Kimi-K3.1) disaggregated prefill 8x[4,4] [RING,RING] KV accuracy 8k@2.5k + perf 1M@2.5k, SC4"
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
@@ -2626,13 +2701,23 @@
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
     fi
     cd "${TT_METAL_HOME}"
-    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1
+    # Below the job timeout, as for the SC1 legs; the job deadline caps it further for the second launch.
+    export TABLE_WAIT_SECS=2400 PREFILL_STALL_SECS=600
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 90 * 60 ))  # the bh_sc4 timeout below
+    export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
+    echo "===== [1/2] (Kimi-K3.1) [RING,RING] prefill KV accuracy 8k@2.5k + perf 1M@2.5k, one chunk per forward ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr || exit $?
+    echo "===== [2/2] (Kimi-K3.1) [RING,RING] packed prefill KV accuracy 8k@2.5k + perf 1M@2.5k, four chunks per forward ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant packed || exit $?
+    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
+    echo "===== both runs passed ====="
   test_type: k31_prefill_runner_93l
-  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache]
+  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed]
   test_group: disagg_prefill
   skus:
     bh_sc4:
-      # K3's leg took about 19 min warm; 90 leaves room for a cold Weka cache of the weights.
+      # On tray halves [1/2] took 12 min warm, the packed run about as long; 90 leaves room for a
+      # cold Weka cache of the weights (both runs read the TP-axis-0 cache).
       # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 60 (GLM-5.3) + 25 (DSpark) + 90 of 380.
       timeout: 90
       tier: 1
@@ -2698,10 +2783,12 @@
     # Below the job timeout, as for K3's leg above; the job deadline caps it further for the second launch.
     export TABLE_WAIT_SECS=2400
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 70 * 60 ))  # the bh_sc1_high_power timeout below
+    export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     echo "===== [1/2] (Kimi-K3.1) L24 prefill KV accuracy 8k@2.5k + perf 1M@2.5k, one chunk per forward ====="
     bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc1 || exit $?
     echo "===== [2/2] (Kimi-K3.1) L24 packed prefill KV accuracy 8k@2.5k + perf 1M@2.5k, four chunks per forward ====="
     bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc1 --variant packed || exit $?
+    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: k31_prefill_runner_24l
   test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed]

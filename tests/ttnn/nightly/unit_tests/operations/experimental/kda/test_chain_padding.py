@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepared terms, direct scan and summaries with actual_end match physically trimmed native execution."""
 
-import pytest
 import torch
 
 import ttnn
