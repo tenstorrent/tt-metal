@@ -1,0 +1,144 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "automatmul_ops.hpp"
+
+#include <stdexcept>
+
+#include "native_matmul.hpp"
+#include "weight_prep.hpp"
+
+namespace ttnn::operations::experimental {
+
+namespace amm = ttnn::experimental::automatmul;
+namespace prim = ttnn::experimental::prim::automatmul;
+
+namespace {
+prim::Fidelity fid_of(const std::string& f) {
+    if (f == "LoFi") {
+        return prim::Fidelity::LoFi;
+    }
+    if (f == "HiFi2") {
+        return prim::Fidelity::HiFi2;
+    }
+    if (f == "HiFi4") {
+        return prim::Fidelity::HiFi4;
+    }
+    throw std::invalid_argument("automatmul: math_fidelity must be LoFi, HiFi2 or HiFi4, got " + f);
+}
+
+std::vector<std::vector<float>> hosts(const std::vector<Tensor>& v) {
+    std::vector<std::vector<float>> out;
+    out.reserve(v.size());
+    for (const auto& t : v) {
+        out.push_back(t.to_vector<float>());
+    }
+    return out;
+}
+
+std::pair<Tensor, AutomatmulLayout> unconst(std::pair<Tensor, amm::LayoutPtr> p) {
+    return {std::move(p.first), std::const_pointer_cast<prim::WeightLayout>(p.second)};
+}
+
+bool fp32_of(const std::optional<tt::tt_metal::DataType>& dtype) {
+    if (!dtype.has_value() || *dtype == tt::tt_metal::DataType::BFLOAT16) {
+        return false;
+    }
+    if (*dtype == tt::tt_metal::DataType::FLOAT32) {
+        return true;
+    }
+    throw std::invalid_argument("automatmul: output dtype must be bfloat16 or float32");
+}
+}  // namespace
+
+std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight(
+    tt::tt_metal::distributed::MeshDevice* device, const Tensor& host, tt::tt_metal::DataType dtype,
+    const std::string& fidelity) {
+    const auto& sh = host.logical_shape();
+    return unconst(amm::prepare_weight(device, host.to_vector<float>(), sh[-2], sh[-1], dtype, fid_of(fidelity)));
+}
+
+std::pair<Tensor, AutomatmulLayout> automatmul_prepare_swiglu_weight(
+    tt::tt_metal::distributed::MeshDevice* device, const Tensor& gate, const Tensor& up, tt::tt_metal::DataType dtype,
+    const std::string& fidelity) {
+    const auto& sh = gate.logical_shape();
+    return unconst(amm::prepare_swiglu_weight(device, gate.to_vector<float>(), up.to_vector<float>(), sh[-2], sh[-1],
+                                              dtype, fid_of(fidelity)));
+}
+
+std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight_dies(
+    tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
+    const std::string& fidelity, bool pairs, uint32_t n_half) {
+    const auto& sh = per_die.at(0).logical_shape();
+    return unconst(amm::prepare_weight_dies(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity), pairs,
+                                            n_half));
+}
+
+AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity) {
+    return std::const_pointer_cast<prim::WeightLayout>(amm::wrap_weight(weight, fid_of(fidelity)));
+}
+
+Tensor automatmul_matmul(
+    const Tensor& a,
+    const Tensor& w,
+    const AutomatmulLayout& layout,
+    const std::optional<std::string>& activation,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::optional<std::string>& plan,
+    const std::string& kernel_dir,
+    bool arg_tables) {
+    return amm::matmul(a, w, layout, activation, fp32_of(dtype), memory_config, output_tensor, plan, kernel_dir,
+                       arg_tables);
+}
+
+Tensor automatmul_mlp_call(
+    const Tensor& a,
+    const Tensor& w_gu,
+    const AutomatmulLayout& layout_gu,
+    const Tensor& w_dn,
+    const AutomatmulLayout& layout_dn,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<std::string>& plan,
+    const std::string& kernel_dir,
+    bool arg_tables) {
+    return amm::mlp(a, w_gu, layout_gu, w_dn, layout_dn, memory_config, plan, kernel_dir, arg_tables);
+}
+
+AutomatmulCollectiveWeight automatmul_prepare_ag_weight(
+    tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
+    const std::string& fidelity, uint32_t kbw, uint32_t ilv) {
+    const auto& sh = per_die.at(0).logical_shape();
+    return amm::prepare_ag_weight(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity), kbw, ilv);
+}
+
+AutomatmulCollectiveWeight automatmul_prepare_ag_swiglu_weight(
+    tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& gates, const std::vector<Tensor>& ups,
+    tt::tt_metal::DataType dtype, const std::string& fidelity, uint32_t kbw, uint32_t ilv) {
+    const auto& sh = gates.at(0).logical_shape();
+    return amm::prepare_ag_swiglu_weight(mesh, hosts(gates), hosts(ups), sh[-2], sh[-1], dtype, fid_of(fidelity), kbw,
+                                         ilv);
+}
+
+AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
+    tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
+    const std::string& fidelity) {
+    const auto& sh = per_die.at(0).logical_shape();
+    return amm::prepare_rs_weight(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity));
+}
+
+Tensor automatmul_all_gather_matmul(
+    const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& activation,
+    const std::optional<std::string>& path, const std::string& kernel_dir) {
+    return amm::all_gather_matmul(x, *w, activation, path, kernel_dir);
+}
+
+Tensor automatmul_matmul_reduce_scatter(
+    const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& path,
+    const std::string& kernel_dir) {
+    return amm::matmul_reduce_scatter(x, *w, path, kernel_dir);
+}
+
+}  // namespace ttnn::operations::experimental

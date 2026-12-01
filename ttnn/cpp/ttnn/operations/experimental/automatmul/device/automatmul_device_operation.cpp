@@ -1,0 +1,289 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "automatmul_device_operation.hpp"
+
+#include <functional>
+
+#include <tt_stl/assert.hpp>
+
+#include "ttnn/device_operation.hpp"
+
+namespace ttnn::experimental::prim::automatmul {
+
+namespace {
+
+void combine(uint64_t& h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); }
+
+}  // namespace
+
+LaunchSpec::LaunchSpec(
+    tt::tt_metal::ProgramDescriptor program_, std::vector<CommonSlot> common_slots_, std::vector<CoreSlot> core_slots_) :
+    program(std::move(program_)), common_slots(std::move(common_slots_)), core_slots(std::move(core_slots_)) {
+    TT_FATAL(!program.kernels.empty(), "automatmul: a LaunchSpec needs at least one kernel");
+    for (const auto& s : common_slots) {
+        TT_FATAL(s.kernel < program.kernels.size(), "automatmul: common slot kernel {} out of range", s.kernel);
+        TT_FATAL(
+            s.index < program.kernels[s.kernel].common_runtime_args.size(),
+            "automatmul: common slot index {} out of range",
+            s.index);
+        TT_FATAL(s.io < kNumIo, "automatmul: io index {} out of range", s.io);
+    }
+    for (const auto& s : core_slots) {
+        TT_FATAL(s.kernel < program.kernels.size(), "automatmul: core slot kernel {} out of range", s.kernel);
+        TT_FATAL(s.io < kNumIo, "automatmul: io index {} out of range", s.io);
+    }
+    // Structural hash (ignoring a custom hash the Python launcher may have memoized on the descriptor) ...
+    auto structural = program;
+    structural.custom_program_hash.reset();
+    uint64_t h = std::hash<tt::tt_metal::ProgramDescriptor>{}(structural);
+    // ... plus every runtime-arg value but the io slots (a hit patches only those).
+    std::vector<std::vector<bool>> is_common_slot(program.kernels.size());
+    for (size_t k = 0; k < program.kernels.size(); ++k) {
+        is_common_slot[k].assign(program.kernels[k].common_runtime_args.size(), false);
+    }
+    for (const auto& s : common_slots) {
+        is_common_slot[s.kernel][s.index] = true;
+    }
+    for (size_t k = 0; k < program.kernels.size(); ++k) {
+        const auto& kd = program.kernels[k];
+        combine(h, kd.common_runtime_args.size());
+        for (size_t i = 0; i < kd.common_runtime_args.size(); ++i) {
+            combine(h, is_common_slot[k][i] ? 0xA11CE5ULL : kd.common_runtime_args[i]);
+        }
+        combine(h, kd.runtime_args.size());
+        for (const auto& [core, args] : kd.runtime_args) {
+            combine(h, (uint64_t(core.x) << 32) | core.y);
+            combine(h, args.size());
+            for (size_t i = 0; i < args.size(); ++i) {
+                bool slot = false;
+                for (const auto& s : core_slots) {
+                    if (s.kernel == k && s.core == core && s.index == i) {
+                        slot = true;
+                        break;
+                    }
+                }
+                combine(h, slot ? 0xA11CE5ULL : args[i]);
+            }
+        }
+    }
+    combine(h, common_slots.size());
+    for (const auto& s : common_slots) {
+        combine(h, (uint64_t(s.kernel) << 40) | (uint64_t(s.index) << 8) | s.io);
+        combine(h, s.offset);
+    }
+    combine(h, core_slots.size());
+    for (const auto& s : core_slots) {
+        combine(h, (uint64_t(s.kernel) << 40) | (uint64_t(s.index) << 8) | s.io);
+        combine(h, (uint64_t(s.core.x) << 32) | s.core.y);
+        combine(h, s.offset);
+    }
+    hash = h;
+}
+
+uint64_t WeightLayout::content_hash() const {
+    if (cached_hash_) {
+        return cached_hash_;
+    }
+    uint64_t h = 0x5EED;
+    for (uint64_t v : {uint64_t(K), uint64_t(N), uint64_t(Kt), uint64_t(Nt), uint64_t(wdtype), uint64_t(fidelity),
+                       uint64_t(tb), uint64_t(pairs), uint64_t(n_half), uint64_t(out_perm), uint64_t(kt8), uint64_t(kr),
+                       uint64_t(gx), uint64_t(gy)}) {
+        combine(h, v);
+    }
+    for (const auto& [c, v] : co) {
+        combine(h, (uint64_t(c.first) << 32) | c.second);
+        for (auto x : v) {
+            combine(h, x);
+        }
+    }
+    for (const auto& r : readers) {
+        for (auto x : r) {
+            combine(h, x);
+        }
+    }
+    for (const auto& s : strips) {
+        for (uint64_t x : {s.bank, s.j, s.w, s.c0, s.off_tiles, s.row_stride}) {
+            combine(h, x);
+        }
+    }
+    cached_hash_ = h ? h : 1;
+    return cached_hash_;
+}
+
+AutomatmulDeviceOperation::program_factory_t AutomatmulDeviceOperation::select_program_factory(
+    const operation_attributes_t& attrs, const tensor_args_t&) {
+    if (attrs.native.has_value()) {
+        if (std::holds_alternative<Automatmul2DChunk>(attrs.native->config)) {
+            return Automatmul2DProgramFactory{};
+        }
+        if (std::holds_alternative<AutomatmulRowsProgramConfig>(attrs.native->config)) {
+            return AutomatmulRowsProgramFactory{};
+        }
+        if (std::holds_alternative<AutomatmulGatherProgramConfig>(attrs.native->config)) {
+            return AutomatmulGatherProgramFactory{};
+        }
+        if (std::holds_alternative<Automatmul1DProgramConfig>(attrs.native->config)) {
+            return Automatmul1DProgramFactory{};
+        }
+        if (std::holds_alternative<AutomatmulMlpProgramConfig>(attrs.native->config)) {
+            return AutomatmulMlpProgramFactory{};
+        }
+        return AutomatmulBandsProgramFactory{};
+    }
+    if (attrs.mesh_spec != nullptr) {
+        return AutomatmulMeshSpecFactory{};
+    }
+    return AutomatmulSpecProgramFactory{};
+}
+
+void AutomatmulDeviceOperation::validate_on_program_cache_miss(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    TT_FATAL(
+        attrs.spec != nullptr || attrs.mesh_spec != nullptr || attrs.native.has_value(), "automatmul: nothing to launch");
+    TT_FATAL(t.a.is_allocated() && t.w.is_allocated() && t.output.is_allocated(), "automatmul: unallocated io tensor");
+    TT_FATAL(t.a.device() == t.w.device() && t.a.device() == t.output.device(), "automatmul: io on different devices");
+}
+
+void AutomatmulDeviceOperation::validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&) {}
+
+AutomatmulDeviceOperation::spec_return_value_t AutomatmulDeviceOperation::compute_output_specs(
+    const operation_attributes_t&, const tensor_args_t& t) {
+    return t.output.tensor_spec();
+}
+
+AutomatmulDeviceOperation::tensor_return_value_t AutomatmulDeviceOperation::create_output_tensors(
+    const operation_attributes_t&, const tensor_args_t& t) {
+    return t.output;
+}
+
+ttsl::hash::hash_t AutomatmulDeviceOperation::compute_program_hash(
+    const operation_attributes_t& attrs, const tensor_args_t&) {
+    return attrs.hash;
+}
+
+MeshLaunchSpec::MeshLaunchSpec(
+    std::vector<std::pair<ttnn::MeshCoordinateRange, std::shared_ptr<const LaunchSpec>>> p) :
+    programs(std::move(p)) {
+    TT_FATAL(!programs.empty(), "automatmul: a MeshLaunchSpec needs at least one program");
+    uint64_t h = 0x3E5;
+    for (const auto& [range, spec] : programs) {
+        combine(h, std::hash<ttnn::MeshCoordinateRange>{}(range));
+        combine(h, spec->hash);
+    }
+    hash = h;
+}
+
+uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
+    uint64_t h = L.weight_hash;
+    combine(h, L.config.index());
+    const AutomatmulBandsProgramConfig* c = std::get_if<AutomatmulBandsProgramConfig>(&L.config);
+    if (const auto* mc = std::get_if<AutomatmulMlpProgramConfig>(&L.config)) {
+        combine(h, L.weight2_hash);
+        for (const auto* p : {&mc->phase_a, &mc->phase_b}) {
+            for (uint64_t v : {uint64_t(p->P), uint64_t(p->cs), uint64_t(p->ks), uint64_t(p->tile_h), uint64_t(p->swap),
+                               uint64_t(p->act), uint64_t(p->compact), uint64_t(p->l1b_kb.value_or(0))}) {
+                combine(h, v);
+            }
+        }
+        combine(h, mc->room_a);
+        combine(h, mc->room_b);
+    }
+    if (const auto* gc = std::get_if<AutomatmulGatherProgramConfig>(&L.config)) {
+        c = &gc->bands;
+        combine(h, gc->s_force.value_or(0));
+        combine(h, gc->s_force.has_value());
+    }
+    if (c != nullptr) {
+        for (uint64_t v : {uint64_t(c->P), uint64_t(c->cs), uint64_t(c->ks), uint64_t(c->tile_h), uint64_t(c->swap),
+                           uint64_t(c->act), uint64_t(c->compact), uint64_t(c->l1b_kb.value_or(0))}) {
+            combine(h, v);
+        }
+    } else if (std::holds_alternative<AutomatmulMlpProgramConfig>(L.config)) {
+        // (hashed above)
+    } else if (const auto* c1 = std::get_if<Automatmul1DProgramConfig>(&L.config)) {
+        for (uint64_t v : {uint64_t(c1->Mt), uint64_t(c1->pcn), uint64_t(c1->ibw), uint64_t(c1->sub_h),
+                           uint64_t(c1->sub_w), uint64_t(c1->nslot0), uint64_t(c1->nslot1), uint64_t(c1->in0_amm),
+                           uint64_t(c1->corner), uint64_t(c1->place), uint64_t(int64_t(c1->east_anchor)),
+                           uint64_t(c1->geo_gx), uint64_t(c1->geo_gy), uint64_t(c1->w_interleaved)}) {
+            combine(h, v);
+        }
+        for (int x : c1->phys_x) {
+            combine(h, uint64_t(int64_t(x)));
+        }
+    } else if (const auto* rc = std::get_if<AutomatmulRowsProgramConfig>(&L.config)) {
+        combine(h, rc->act_ra);
+        combine(h, rc->wdist_ra);
+    } else {
+        const auto& k = std::get<Automatmul2DChunk>(L.config);
+        for (uint64_t v : {uint64_t(k.Mt), uint64_t(k.Nt), uint64_t(k.mt0), uint64_t(k.nt0), uint64_t(k.ibw),
+                           uint64_t(k.sub_h), uint64_t(k.sub_w), uint64_t(k.rem), uint64_t(k.pcm), uint64_t(k.pcn),
+                           uint64_t(k.l1acc), uint64_t(k.read_ahead), uint64_t(k.cb_budget), uint64_t(k.in0_amm),
+                           uint64_t(k.tr), uint64_t(k.nob), uint64_t(k.nobw)}) {
+            combine(h, v);
+        }
+    }
+    for (uint64_t v : {uint64_t(L.cb_room.value_or(0)), uint64_t(L.cb_room.has_value()), uint64_t(L.epi.fp32_out),
+                       uint64_t(L.arg_tables)}) {
+        combine(h, v);
+    }
+    if (L.epi.act.has_value()) {
+        combine(h, std::hash<std::string>{}(L.epi.act->op));
+        combine(h, L.epi.act->p0);
+        combine(h, L.epi.act->p1);
+        combine(h, L.epi.act->p2);
+    }
+    combine(h, std::hash<std::string>{}(L.kernel_dir));
+    combine(
+        h,
+        ttsl::hash::hash_objects_with_default_seed(
+            t.a.logical_shape(), t.a.dtype(), t.a.tensor_spec().tile(), t.a.memory_config(), t.output.memory_config(),
+            t.output.dtype(), t.output.tensor_spec().tile()));
+    return h;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul
+
+namespace ttnn::prim {
+
+Tensor automatmul_launch(
+    const Tensor& a,
+    const Tensor& w,
+    const Tensor& output,
+    const ttnn::experimental::prim::automatmul::LaunchSpec& spec) {
+    using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    return ttnn::device_operation::launch<Op>(
+        Op::operation_attributes_t{.spec = &spec, .mesh_spec = nullptr, .native = std::nullopt, .hash = spec.hash},
+        Op::tensor_args_t{a, w, output});
+}
+
+Tensor automatmul_native_launch(
+    const Tensor& a,
+    const Tensor& w,
+    const Tensor& output,
+    const ttnn::experimental::prim::automatmul::NativeLaunch& launch,
+    const std::optional<Tensor>& w2,
+    const std::optional<Tensor>& hidden) {
+    using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    Op::tensor_args_t args{a, w, output, w2, hidden};
+    Op::operation_attributes_t attrs{
+        .spec = nullptr,
+        .mesh_spec = nullptr,
+        .native = launch,
+        .hash = ttnn::experimental::prim::automatmul::native_launch_hash(launch, args)};
+    return ttnn::device_operation::launch<Op>(attrs, args);
+}
+
+Tensor automatmul_mesh_launch(
+    const Tensor& a,
+    const Tensor& w,
+    const Tensor& output,
+    const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec) {
+    using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    return ttnn::device_operation::launch<Op>(
+        Op::operation_attributes_t{.spec = nullptr, .mesh_spec = &spec, .native = std::nullopt, .hash = spec.hash},
+        Op::tensor_args_t{a, w, output});
+}
+
+}  // namespace ttnn::prim

@@ -1,0 +1,405 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Port of _rowsmode.shape / _grid_rects / program. Kernels: astream_out.cpp (a one-member band per core), wdist.cpp
+// (one weight sender per grid rectangle, resident weight), compute.cpp (one binary per row count).
+
+#include "rows_program.hpp"
+
+#include <algorithm>
+#include <map>
+#include <set>
+
+#include <tt_stl/assert.hpp>
+
+#include "../amm_hw.hpp"
+#include "../bands/bands_geometry.hpp"
+
+namespace ttnn::experimental::prim::automatmul::rows {
+
+using namespace tt::tt_metal;
+
+namespace {
+
+constexpr uint32_t ROWS_L1 = 1400 * 1024;
+constexpr uint32_t W_SENDERS = 2;
+constexpr uint32_t SEM_AV0 = 3, SEM_AC = 2, SEM_W0 = 8, S_MAX_AST = 4;
+constexpr uint32_t ROWS_N1 = 2;
+constexpr uint32_t cb_in0 = 0, cb_in1 = 1, cb_out = 16, cb_part = 24, cb_recv = 25, cb_cnt = 30;
+
+}  // namespace
+
+std::vector<GridRect> grid_rects(const WeightLayout& w) {
+    std::vector<uint32_t> cols(w.gx);
+    for (uint32_t x = 0; x < w.gx; ++x) {
+        cols[x] = x;
+    }
+    std::stable_sort(cols.begin(), cols.end(), [&](uint32_t a, uint32_t b) {
+        return w.co.at({a, 0})[0] < w.co.at({b, 0})[0];
+    });
+    std::vector<std::vector<uint32_t>> runs;
+    for (auto x : cols) {
+        if (!runs.empty() && w.co.at({x, 0})[0] == w.co.at({runs.back().back(), 0})[0] + 1) {
+            runs.back().push_back(x);
+        } else {
+            runs.push_back({x});
+        }
+    }
+    std::vector<GridRect> out;
+    for (const auto& run : runs) {
+        GridRect r{UINT32_MAX, UINT32_MAX, 0, 0, {}};
+        for (auto x : run) {
+            for (uint32_t y = 0; y < w.gy; ++y) {
+                r.cores.emplace_back(x, y);
+                const auto& v = w.co.at({x, y});
+                r.x0 = std::min(r.x0, v[0]);
+                r.y0 = std::min(r.y0, v[1]);
+                r.x1 = std::max(r.x1, v[0]);
+                r.y1 = std::max(r.y1, v[1]);
+            }
+        }
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+namespace {
+
+MathFidelity fidelity(Fidelity f) {
+    switch (f) {
+        case Fidelity::LoFi: return MathFidelity::LoFi;
+        case Fidelity::HiFi2: return MathFidelity::HiFi2;
+        case Fidelity::HiFi4: return MathFidelity::HiFi4;
+    }
+    return MathFidelity::LoFi;
+}
+
+tt::DataFormat weight_format(WeightDtype d) {
+    switch (d) {
+        case WeightDtype::BF16: return tt::DataFormat::Float16_b;
+        case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
+        case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+    }
+    return tt::DataFormat::Invalid;
+}
+
+CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::DataFormat fmt, uint32_t page,
+                std::optional<uint32_t> tile_h) {
+    CBDescriptor d;
+    d.total_size = total;
+    d.core_ranges = cores;
+    CBFormatDescriptor f;
+    f.buffer_index = index;
+    f.data_format = fmt;
+    f.page_size = page;
+    if (tile_h.has_value()) {
+        f.tile = TileDescriptor(*tile_h, 32, false);
+    }
+    d.format_descriptors.push_back(f);
+    return d;
+}
+
+}  // namespace
+
+std::optional<RowsShape> shape(const WeightLayout& w, const Epilogue& epi, uint32_t M, std::optional<uint32_t> cb_room) {
+    const uint32_t th = 32;
+    const uint32_t Mt = (M + 31) / 32, Kt = w.Kt, Nt = w.Nt;
+    const uint32_t C = w.gx * w.gy;
+    if (Mt < C) {
+        return std::nullopt;
+    }
+    const uint32_t U = Mt * (32 / th);
+    const uint32_t q = U / C, r = U % C;
+    const uint32_t mr = q + (r ? 1 : 0);
+    const uint32_t act_tb = th * 64;
+    uint32_t kb = 0;
+    for (auto d : hw::divisors(Kt)) {
+        if (d * Nt * w.tb <= 98304 && d * mr * act_tb <= 32768) {
+            kb = std::max(kb, d);
+        }
+    }
+    if (kb == 0) {
+        kb = 1;
+    }
+    const uint32_t NB = Kt / kb;
+    const bool spill = mr * Nt > 8;
+    const uint32_t w_b = Kt * Nt * w.tb;
+    const uint32_t out_b = static_cast<uint32_t>(mr * Nt * act_tb * hw::out_scale(epi.act, epi.fp32_out));
+    const uint32_t part_b = (spill ? mr * Nt : 1) * th * 128;
+    std::vector<uint32_t> depths{NB};
+    for (uint32_t d : {8u, 6u, 4u, 3u}) {
+        if (d < NB) {
+            depths.push_back(d);
+        }
+    }
+    const uint32_t budget = cb_room.has_value() ? std::min(ROWS_L1, *cb_room) : ROWS_L1;
+    for (auto Da : depths) {
+        uint32_t kcb = 1;
+        if (spill) {
+            for (auto c : hw::divisors(NB)) {
+                if (c * kb <= 32 && (Da >= NB || (c + 1 <= Da && Da % c == 0))) {
+                    kcb = std::max(kcb, c);
+                }
+            }
+        }
+        const uint32_t need = w_b + Da * kb * mr * act_tb + out_b + part_b + NB * 16;
+        if (need <= budget) {
+            if (Da < NB) {
+                return std::nullopt;  // resident activation only
+            }
+            return RowsShape{Mt, q, r, mr, C, kb, NB, std::min(Da, NB), kcb, need, std::min(W_SENDERS, NB), spill};
+        }
+    }
+    return std::nullopt;
+}
+
+RowsProgram build_rows_program(
+    const WeightLayout& w, const Epilogue& epi, const CallIo& io, const AutomatmulRowsProgramConfig& cfg) {
+    const uint32_t th = 32;
+    const auto shp = shape(w, epi, io.M, io.cb_room);
+    TT_FATAL(shp.has_value(), "automatmul ROWS: no shape for M={}", io.M);
+    const auto& sh = *shp;
+    const uint32_t Kt = w.Kt, Nt = w.Nt, kb = sh.kb, NB = sh.NB, Da = sh.Da, mr = sh.mr, KCB = sh.KCB;
+    const uint32_t gx = w.gx, gy = w.gy;
+    std::vector<Core> cores;
+    for (uint32_t y = 0; y < gy; ++y) {
+        for (uint32_t x = 0; x < gx; ++x) {
+            cores.emplace_back(x, y);
+        }
+    }
+    const CoreRangeSet everyone = hw::rects_crs(cores);
+    const uint32_t act_tb = th * 64;
+    const bool pair = hw::is_pair(epi.act);
+    const uint32_t out_Nt = pair ? Nt / 2 : Nt;
+    // extra rows to the cores that read the activation fastest (the two east-most NoC columns, then bottom rows)
+    std::set<uint32_t> nxs;
+    for (const auto& c : cores) {
+        nxs.insert(w.co.at(c)[0]);
+    }
+    std::vector<uint32_t> nx(nxs.begin(), nxs.end());
+    const std::set<uint32_t> east(nx.end() - std::min<size_t>(2, nx.size()), nx.end());
+    std::vector<Core> order = cores;
+    std::stable_sort(order.begin(), order.end(), [&](const Core& a, const Core& b) {
+        const auto& va = w.co.at(a);
+        const auto& vb = w.co.at(b);
+        return std::make_tuple(!east.contains(va[0]), -int64_t(va[1]), -int64_t(va[0])) <
+               std::make_tuple(!east.contains(vb[0]), -int64_t(vb[1]), -int64_t(vb[0]));
+    });
+    const std::set<Core> extra(order.begin(), order.begin() + sh.r);
+    std::map<Core, std::pair<uint32_t, uint32_t>> rows;
+    std::vector<std::pair<uint32_t, std::vector<Core>>> groups;  // row count -> cores, first-seen order
+    uint32_t mt0 = 0;
+    for (const auto& c : cores) {
+        const uint32_t n = sh.q + (extra.contains(c) ? 1 : 0);
+        rows[c] = {mt0, n};
+        mt0 += n;
+        auto it = std::find_if(groups.begin(), groups.end(), [&](const auto& g) { return g.first == n; });
+        if (it == groups.end()) {
+            groups.push_back({n, {c}});
+        } else {
+            it->second.push_back(c);
+        }
+    }
+    RowsProgram out;
+    auto& pd = out.program;
+    const uint32_t otb = hw::out_tile_bytes(th, epi.fp32_out);
+    pd.cbs.push_back(cb(NB * kb * mr * act_tb, everyone, cb_in0, tt::DataFormat::Float16_b, act_tb, th));
+    pd.cbs.push_back(cb(mr * out_Nt * otb, everyone, cb_out,
+                        epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, otb, th));
+    pd.cbs.push_back(cb((sh.spill ? mr * Nt : 1) * th * 128, everyone, cb_part, tt::DataFormat::Float32, th * 128, th));
+    pd.cbs.push_back(cb(Kt * Nt * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));
+    auto xy = [&](const Core& c) {
+        const auto& v = w.co.at(c);
+        return (v[0] << 16) | v[1];
+    };
+    std::map<Core, std::vector<uint32_t>> a_rt;
+    for (const auto& c : cores) {
+        const auto [m0, n] = rows[c];
+        const uint32_t G = bands::chunk_blocks(NB, Da, std::max<uint32_t>(n, 1) * kb * act_tb, 32768);
+        std::vector<uint32_t> a{n ? 1u : 0u, io.a_addr, io.out_addr, NB, kb, n, m0, 1, 0, xy(c), 0, 0, 0};
+        a.resize(23, 0);
+        a.insert(a.end(), {0, 0, 0, Nt, 1, G, 0, xy(c), 0, 0, n});
+        a_rt[c] = a;
+    }
+    const uint32_t in_dram = io.in_l1 ? 0 : 1;
+    std::vector<uint32_t> a_ct{cb_in0, cb_out, Kt, out_Nt, Da, SEM_AV0, SEM_AC, 0, 0, in_dram, w.kt8, w.kr};
+    a_ct.insert(a_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+    a_ct.insert(a_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    a_ct.insert(a_ct.end(), {cb_part, cb_recv, SEM_AV0 + S_MAX_AST});
+    std::set<uint32_t> nys;
+    for (const auto& c : cores) {
+        nys.insert(w.co.at(c)[1]);
+    }
+    std::vector<uint32_t> ny(nys.begin(), nys.end());
+    const std::set<uint32_t> top_y(ny.begin(), ny.begin() + std::min<size_t>(ROWS_N1, ny.size()));
+    std::set<Core> top, rest;
+    for (const auto& c : cores) {
+        (top_y.contains(w.co.at(c)[1]) ? top : rest).insert(c);
+    }
+    struct Part {
+        std::set<Core> cores;
+        NOC anoc, wnoc;
+    };
+    std::vector<Part> parts;
+    if (!rest.empty()) {
+        parts.push_back({rest, NOC::NOC_0, NOC::NOC_1});
+    }
+    if (!top.empty()) {
+        parts.push_back({top, NOC::NOC_1, NOC::NOC_0});
+    }
+    // weight distribution
+    const auto rects = grid_rects(w);
+    std::vector<Strip> strips;
+    for (const auto& s : w.live()) {
+        if (s.w > 0) {
+            strips.push_back(s);
+        }
+    }
+    std::map<Core, uint32_t> side_of;
+    for (uint32_t i = 0; i < rects.size(); ++i) {
+        for (const auto& c : rects[i].cores) {
+            side_of[c] = i;
+        }
+    }
+    std::map<uint32_t, Core> senders;
+    for (uint32_t i = 0; i < rects.size(); ++i) {
+        bool have = false;
+        std::tuple<uint32_t, Core> best{};
+        for (const auto& c : rects[i].cores) {
+            if (top.contains(c)) {
+                continue;
+            }
+            const auto& v = w.co.at(c);
+            const std::tuple<uint32_t, Core> key{
+                bands::mc_route_hops({v[0], v[1]}, {rects[i].x0, rects[i].y0, rects[i].x1, rects[i].y1}, true), c};
+            if (!have || key < best) {
+                best = key;
+                have = true;
+            }
+        }
+        TT_FATAL(have, "automatmul ROWS: no weight sender for rectangle {}", i);
+        senders[i] = std::get<1>(best);
+    }
+    const uint32_t waddr = io.w_addr;
+    std::vector<uint32_t> st_args;
+    for (const auto& st : strips) {
+        st_args.insert(st_args.end(), {st.bank, waddr + st.off_tiles * w.tb, st.w, st.c0,
+                                       st.row_stride ? st.row_stride : st.w * w.tb});
+    }
+    std::map<Core, std::vector<uint32_t>> w_rt;
+    for (const auto& c : cores) {
+        const uint32_t i = side_of.at(c);
+        const auto& r = rects[i];
+        const bool snd = senders.at(i) == c;
+        std::vector<uint32_t> a{snd ? 1u : 0u, i};
+        if (snd) {
+            a.insert(a.end(), {r.x1, r.y1, r.x0, r.y0, static_cast<uint32_t>(r.cores.size() - 1)});
+        } else {
+            a.insert(a.end(), 5, 0);
+        }
+        a.insert(a.end(), st_args.begin(), st_args.end());
+        w_rt[c] = a;
+    }
+    pd.cbs.push_back(cb(NB * 16, everyone, cb_cnt, tt::DataFormat::UInt32, 16, std::nullopt));
+    const std::string kdir = io.kernel_dir;
+    auto subset = [](const std::map<Core, std::vector<uint32_t>>& m, const std::set<Core>& cs) {
+        KernelDescriptor::RuntimeArgs r;
+        for (const auto& c : cs) {
+            r.emplace_back(CoreCoord{c.first, c.second}, m.at(c));
+        }
+        return r;
+    };
+    auto sorted_cores = [](const std::set<Core>& cs) { return std::vector<Core>(cs.begin(), cs.end()); };
+    for (const auto& p : parts) {  // wdist, one per part
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/wdist.cpp";
+        k.core_ranges = hw::rects_crs(sorted_cores(p.cores));
+        k.compile_time_args = {cb_in1, w.tb, Nt, kb, NB, SEM_W0, static_cast<uint32_t>(strips.size()), cb_cnt,
+                               cfg.wdist_ra};
+        k.runtime_args = subset(w_rt, p.cores);
+        k.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = p.wnoc};
+        pd.kernels.push_back(std::move(k));
+    }
+    for (const auto& p : parts) {  // astream_out, one per part
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/astream_out.cpp";
+        k.core_ranges = hw::rects_crs(sorted_cores(p.cores));
+        k.compile_time_args = a_ct;
+        k.runtime_args = subset(a_rt, p.cores);
+        if (w.out_perm) {
+            k.defines.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
+        }
+        if (pair) {
+            k.defines.emplace_back("AMM_OUT_PAIR", "1");
+        }
+        k.defines.emplace_back("ACT_RA", std::to_string(cfg.act_ra));
+        k.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = p.anoc};
+        pd.kernels.push_back(std::move(k));
+    }
+    ComputeConfigDescriptor cc;
+    cc.math_fidelity = fidelity(w.fidelity);
+    cc.fp32_dest_acc_en = true;
+    cc.dst_full_sync_en = true;
+    cc.math_approx_mode = false;
+    cc.unpack_to_dest_mode.assign(64, UnpackToDestMode::Default);
+    cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+    if (epi.fp32_out) {
+        cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
+    }
+    for (const auto& [n, cs] : groups) {
+        if (n == 0) {
+            continue;
+        }
+        const bool spill = n * Nt > 8;
+        uint32_t sbw = 1;
+        for (auto d : hw::divisors(Nt)) {
+            if (d <= 8) {
+                sbw = std::max(sbw, d);
+            }
+        }
+        uint32_t sbh = n;
+        if (spill) {
+            sbh = 1;
+            for (auto d : hw::divisors(n)) {
+                if (d * sbw <= 8 && d <= sbw) {
+                    sbh = std::max(sbh, d);
+                }
+            }
+        }
+        const uint32_t sbw_ = spill ? sbw : Nt;
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/compute.cpp";
+        k.core_ranges = hw::rects_crs(cs);
+        k.compile_time_args = {cb_in0, cb_in1, cb_out, cb_part, n, Nt, kb, NB, sbh, sbw_, spill ? 1u : 0u,
+                               spill ? KCB : 1u, Da >= NB ? 1u : 0u, 1, 0, Nt, sbh, sbw_, cb_recv};
+        k.defines = hw::fast_mm_defines(th);
+        const auto ad = hw::act_defines(epi.act, 0);
+        k.defines.insert(k.defines.end(), ad.begin(), ad.end());
+        for (const auto& c : cs) {
+            k.runtime_args.emplace_back(CoreCoord{c.first, c.second}, std::vector<uint32_t>{1, 0, 0, 0});
+        }
+        k.config = cc;
+        pd.kernels.push_back(std::move(k));
+    }
+    for (uint32_t i = 0; i < SEM_W0 + rects.size(); ++i) {
+        SemaphoreDescriptor s;
+        s.id = i;
+        s.core_ranges = everyone;
+        s.initial_value = 0;
+        pd.semaphores.push_back(s);
+    }
+    // io slots: activation / output per core (astream kernels), weight addresses per core (wdist kernels)
+    for (uint32_t pi = 0; pi < parts.size(); ++pi) {
+        for (const auto& c : parts[pi].cores) {
+            out.io_slots.push_back(IoSlot{static_cast<uint32_t>(parts.size() + pi), c, 1, 0, 0});
+            out.io_slots.push_back(IoSlot{static_cast<uint32_t>(parts.size() + pi), c, 2, 2, 0});
+            for (uint32_t s = 0; s < strips.size(); ++s) {
+                out.io_slots.push_back(IoSlot{pi, c, 7 + 5 * s + 1, 1, strips[s].off_tiles * w.tb});
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::rows

@@ -1,0 +1,297 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "call_path.hpp"
+
+#include <cctype>
+
+#pragma STDC FP_CONTRACT OFF
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <stdexcept>
+
+#if __has_include(<tt-metalium/mesh/allocator.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/mesh/allocator.hpp>
+#else
+#include <tt-metalium/allocator.hpp>
+#endif
+#if __has_include(<tt-metalium/memory/buffer/buffer_types.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#else
+#include <tt-metalium/buffer_types.hpp>
+#endif
+#if __has_include(<tt-metalium/vocabulary/hal_types.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#else
+#include <tt-metalium/hal_types.hpp>
+#endif
+#if __has_include(<tt-metalium/mesh/mesh_device.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/mesh/mesh_device.hpp>
+#else
+#include <tt-metalium/mesh_device.hpp>
+#endif
+
+#include "../amm_hw.hpp"
+#include "../bands/bands_geometry.hpp"
+
+namespace ttnn::experimental::prim::automatmul::cost {
+
+namespace {
+constexpr uint32_t L1_BUDGET5 = 1400 * 1024, L1_CB_BUDGET_2D = 1400 * 1024;
+constexpr double CONV_FIXED_US = 1.4, CONV_GBPS = 400.0;
+constexpr double CH_GBPS = 63.4;  // _cost_bands.C.CH_GBPS
+constexpr uint32_t ACT_AHEAD = 2;
+constexpr std::array<double, 6> ROOM_SPLITS{0.2, 0.25, 0.3, 0.35, 0.4, 0.5};
+}  // namespace
+
+uint32_t cb_room_from_allocator(tt::tt_metal::distributed::MeshDevice* device, uint32_t extra_per_bank) {
+    // ttnn.get_memory_view's block addresses are relative to the allocator's L1 base (r14: the absolute lowest
+    // address is 112 KB higher): the room counts from there
+    const auto low = device->lowest_occupied_compute_l1_address();
+    const int64_t l1_base = int64_t(device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1));
+    const int64_t base = low.has_value() ? int64_t(*low) - l1_base
+                                         : int64_t(device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1));
+    const int64_t room = std::max<int64_t>(0, base - extra_per_bank);
+    return uint32_t(room / CB_ROOM_STEP * CB_ROOM_STEP);
+}
+
+std::optional<uint32_t> call_cb_room(uint32_t room) {
+    if (room >= std::max(L1_CB_BUDGET_2D, L1_BUDGET5)) {
+        return std::nullopt;
+    }
+    return room;
+}
+
+CallPlan plan_call(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
+    const Force& force, bool in_l1, bool out_l1) {
+    CostEpi e = epi;
+    e.half32 = false;
+    Planner pl(w, e, cb_room);
+    CallPlan r{pl.plan(M, th, force, in_l1, out_l1).first, false};
+    if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16) {
+        CostEpi e16 = epi;
+        e16.half32 = true;
+        Planner pl16(w, e16, cb_room);
+        auto p16 = pl16.plan(M, 16, std::monostate{}, in_l1, out_l1).first;
+        if (p16.t_us < r.plan.t_us) {
+            r = {p16, true};
+        }
+    }
+    return r;
+}
+
+double conversion_us(double in_bytes, double out_bytes) {
+    double s = 0;
+    for (double b : {in_bytes, out_bytes}) {
+        if (b) {
+            s += CONV_FIXED_US + b / (CONV_GBPS * 1e3);
+        }
+    }
+    return s;
+}
+
+L1sChoice l1s_choice(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
+    bool out_l1, bool in_sharded, bool out_sharded, bool force_2d, const std::optional<std::string>& force,
+    const std::map<std::string, uint32_t>& ov, bool gather_asked) {
+    L1sChoice out;
+    Planner pl(w, epi, cb_room);
+    std::optional<PlanC> p;
+    if (!force_2d) {
+        Force f = std::string("BANDS");  // _l1s.matmul: w.plan(M, force=plan if plan is not None else "BANDS")
+        if (force.has_value()) {
+            f = std::all_of(force->begin(), force->end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
+                        !force->empty()
+                    ? Force(uint32_t(std::stoul(*force)))
+                    : Force(*force);
+        }
+        if (!force.has_value() && !gather_asked && M > BANDS_MAX_M) {
+            p.reset();  // FIX-2: BANDS is priced only up to BANDS_MAX_M unless asked for (as the interleaved planner)
+        } else {
+            try {
+                p = pl.plan(M, th, f, in_l1, out_l1).first;
+            } catch (const std::invalid_argument&) {
+                p.reset();
+            }
+        }
+        if (!force.has_value() && ov.empty() && M > 32) {
+            auto pi = pl.plan(M, th, std::monostate{}, in_l1, out_l1).first;
+            if (pi.mode != "BANDS") {
+                const uint32_t out_N = hw::is_pair(epi.act) ? w.n_half : w.N;
+                const double t_conv = conversion_us(in_sharded ? double(uint64_t(M) * w.K * 2) : 0.0,
+                                                    out_sharded ? double(uint64_t(M) * out_N * (epi.fp32_out ? 4 : 2)) : 0.0);
+                if (!p || pi.t_us + t_conv < p->t_us) {
+                    p = pi;
+                }
+            }
+        }
+    }
+    if (!p || p->mode != "BANDS") {
+        out.gather = false;
+        out.interleaved = p;
+        return out;
+    }
+    out.gather = true;
+    auto ovv = [&](const char* k, uint32_t d) {
+        auto it = ov.find(k);
+        return it == ov.end() ? d : it->second;
+    };
+    out.P = ovv("P", p->P);
+    out.cs = ovv("cs", p->cs);
+    out.ks = ovv("ks", p->ks);
+    if (auto it = ov.find("S"); it != ov.end() && it->second) {
+        out.s_force = it->second;
+    }
+    const uint32_t Mt = (M + th - 1) / th;
+    uint32_t wmax = 0;
+    for (const auto& s : w.live()) {
+        wmax = std::max(wmax, s.w);
+    }
+    if (ov.count("ks") && out.ks > 1) {
+        out.P = 1;
+        out.cs = 1;
+    } else if (ov.empty() && !force.has_value() && out.P == 1 && out.cs == 1 && out.ks == 1 && Mt == 1 &&
+               w.Kt % 2 == 0 && wmax <= 2) {
+        auto e2 = pl.bands().estimate5(M, 1, th, 1, 2, in_l1, out_l1);
+        if (e2 && e2->th == th && e2->t_us < p->t_us) {
+            out.ks = 2;
+        }
+    }
+    auto pv = pl.bands().estimate5(M, out.P, th, out.cs, out.ks, true, out_sharded);
+    out.variant = pv ? pv->v : BandsVariant{false, "onerect", false, std::nullopt};
+    return out;
+}
+
+MlpChoice mlp_price(
+    const WeightLayout& gu, const WeightLayout& dn, uint32_t M, uint32_t th, bool in_l1, bool out_l1,
+    std::optional<uint32_t> room) {
+    CostEpi ea;
+    ea.act = hw::act_variant(hw::act_key(std::string("swiglu")), false);
+    const CostEpi eb;
+    MlpChoice r;
+    Planner pa(gu, ea, room), pb(dn, eb, room);
+    const auto sA = pa.plan(M, th, std::monostate{}, in_l1, true).first;
+    const auto sB = pb.plan(M, th, std::monostate{}, true, out_l1).first;
+    r.split_us = sA.t_us + sB.t_us;
+    const bool fusable = M <= 32 && gu.fidelity == dn.fidelity && !gu.out_perm && !dn.out_perm;
+    if (!fusable) {
+        return r;
+    }
+    const uint32_t total = room ? std::min(L1_BUDGET5, *room) : L1_BUDGET5;
+    auto splits = [](const WeightLayout& w, uint32_t cs) {
+        if (cs == 1) {
+            return true;
+        }
+        const auto ss = bands::strip_set(w, cs);
+        return ss.has_value() && ss->size() > w.live().size();
+    };
+    uint32_t wmax = 0;
+    for (const auto& s : dn.strips) {
+        wmax = std::max(wmax, s.w);
+    }
+    std::optional<double> best;
+    for (double fb : ROOM_SPLITS) {
+        for (uint32_t csA : {1u, 2u, 3u}) {
+            for (uint32_t csB : {1u, 2u, 3u}) {
+                if (!(splits(gu, csA) && splits(dn, csB))) {
+                    continue;
+                }
+                const uint32_t rA = uint32_t(total * (1 - fb)), rB = uint32_t(total * fb);
+                BandsPlanner ba(gu, ea, rA), bb(dn, eb, rB);
+                std::optional<BandsCand> pA, pB;
+                std::optional<bands::Shape5> shB;
+                std::optional<Plan> plB;
+                try {
+                    pA = ba.estimate5(M, 1, th, csA, 1, in_l1, true);
+                    pB = bb.estimate5(M, 1, th, csB, 1, true, out_l1);
+                    Epilogue e;
+                    shB = bands::shape5(dn, e, M, 1, th, csB, 1, std::nullopt, rB);
+                    if (pB) {
+                        BuildArgs a;
+                        a.M = M;
+                        a.P = 1;
+                        a.th = th;
+                        a.cs = csB;
+                        a.ks = 1;
+                        a.in_l1 = true;
+                        a.out_l1 = out_l1;
+                        a.swap = pB->v.swap;
+                        a.act = pB->v.act;
+                        a.compact = pB->v.compact;
+                        a.l1b_kb = pB->v.l1b;
+                        a.cb_room = rB;
+                        plB = build(dn, eb, a);
+                    }
+                } catch (const std::exception&) {
+                    continue;
+                }
+                if (!pA || !pB || !shB || pA->v.swap != pB->v.swap) {
+                    continue;
+                }
+                const double ring_b = double(uint64_t(shB->D) * shB->kb * wmax * dn.tb);
+                const double chunk =
+                    plB ? double(uint64_t(std::min(plB->Ga, plB->NB)) * plB->m_r * plB->kb * plB->act_tb) : 16384.0;
+                const double ahead =
+                    plB ? double(std::max<uint32_t>(1, std::min({ACT_AHEAD, plB->nchunk, plB->Da / plB->Ga}))) : 1.0;
+                uint32_t nw = 32 * csA;  // _writers
+                if (const auto lay = bands::layout(gu, 1, csA, pA->v.compact)) {
+                    nw = 0;
+                    for (const auto& g : lay->groups) {
+                        nw += g.cores.size();
+                    }
+                }
+                const double x_us = xchg_cycles(nw, 10, double(th * 64), chunk, 10, double(pB->det.cores), true, ahead) /
+                                    (1000.0 * pB->clk_r);
+                double early = 0.0;  // _early_us
+                {
+                    const auto layA = bands::layout(gu, 1, csA, pA->v.compact);
+                    const auto layB = bands::layout(dn, 1, csB, pB->v.compact);
+                    if (layA && layB) {
+                        std::set<Core> coresA;
+                        for (const auto& g : layA->groups) {
+                            coresA.insert(g.cores.begin(), g.cores.end());
+                        }
+                        std::map<uint32_t, uint64_t> per_bank;
+                        for (const auto& g : layB->groups) {
+                            if (coresA.contains(g.cores[0])) {
+                                continue;
+                            }
+                            per_bank[g.strip.bank] +=
+                                uint64_t(std::min(shB->D, shB->NB)) * shB->kb * g.strip.w * dn.tb;
+                        }
+                        uint64_t mx = 0;
+                        for (const auto& [b, v] : per_bank) {
+                            mx = std::max(mx, v);
+                        }
+                        early = double(mx) / (CH_GBPS * 1e3);
+                    }
+                }
+                // chain_price
+                const double tail_a = pA->end_r - pA->w_end_r;
+                const double ovh_b = pB->t_us - pB->end_r;
+                const double head_b = std::max(0.0, pB->w_end_r - pB->t_bank_r);
+                const double core_b = double(uint64_t(dn.Kt) * wmax * dn.tb);
+                const double cover = (core_b && pB->t_bank_r > 0) ? ring_b / (core_b / pB->t_bank_r) : 0.0;
+                const double idle = std::max(0.0, tail_a + x_us - cover);
+                const double fused = pA->t_us + early + pB->t_us - tail_a - ovh_b - head_b + idle;
+                if (!best || fused < *best) {
+                    best = fused;
+                    r.fused_us = fused;
+                    r.csA = csA;
+                    r.csB = csB;
+                    r.roomA = rA;
+                    r.roomB = rB;
+                    r.vA = pA->v;
+                    r.vB = pB->v;
+                }
+            }
+        }
+    }
+    return r;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::cost

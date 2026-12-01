@@ -1,0 +1,206 @@
+// SPDX-FileCopyrightText: (c) 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// X1/X2 ring all-gather over the 1D fabric (QB2 1x4 ring, L links per neighbour pair), one worker core per (direction,
+// link). Shared by xag_rd.cpp (NCRISC: DRAM reads into an L1 ring, `depth` packets in flight) and xag_wr.cpp (BRISC:
+// fabric sends, gates).
+//
+// Data layout (die r): X = local slice [Mt, Ktl] tiles (DRAM interleaved), G = gathered [Mt, 4 Ktl] tiles in this die's
+// K order: block 0 = own slice, 1 = slice r-1 (arrives from the backward neighbour's forward worker), 2 = slice r+1
+// (from the forward neighbour's backward worker), 3 = slice r+2 (first half of each chunk's packets forwarded by r-1,
+// second half by r+1). Weights are K-permuted per die to match (xag.permute_k).
+//
+// Tile order of a slice (X2): row chunks c = 0..NCH-1 (rows [R_c, R_c+1): the M chunks of a multi-program matmul, one
+// chunk otherwise), inside a chunk K block by K block (W tiles wide), inside a K block row by row. Packets p of 2
+// consecutive tiles; link l carries p = l (mod L). A worker's sequence is, chunk by chunk: A_c = its own-slice packets
+// of chunk c (fwd: to block 1 of r+1, bwd: to block 2 of r-1), then B_c = its forwarded share of chunk c (fwd: the
+// first half of the chunk's packets it received into block 1, to block 3 of r+1; bwd: the second half of block 2, to
+// block 3 of r-1). Chunk 0 (the first program's rows) is therefore complete in G before any later chunk's packet is
+// sent. Every packet is one (scatter) write; every CH-th, and the last of each segment, carries the atomic increment of
+// the receiving worker's arrival counter (same core, same address, next die) by the packets since the previous one, so
+// a worker's arrival count orders its link's packets in the neighbour's sequence (same structure on every die).
+//
+// Addressing (X2): a division-free cursor over (row, K block, column) advanced by the packet stride 2L per packet
+// (the X1 form computed row / column with integer divisions by Mt W and W per tile, ~6 per tile with W = 12; the BH
+// RISC-V divide is iterative). Slot and transaction-id counters wrap by compare, not modulo.
+#pragma once
+#include <stdint.h>
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_utils.hpp"  // edm_to_local_chip_noc (X7 FAB_NOC)
+
+namespace xag {
+
+constexpr uint32_t Mt = get_compile_time_arg_val(0);
+constexpr uint32_t Ktl = get_compile_time_arg_val(1);
+constexpr uint32_t L = get_compile_time_arg_val(2);
+constexpr uint32_t LINK = get_compile_time_arg_val(3);
+constexpr uint32_t DIR = get_compile_time_arg_val(4);  // 0 forward (rank + 1), 1 backward (rank - 1)
+constexpr uint32_t NSLOT = get_compile_time_arg_val(5);
+constexpr uint32_t DEPTH = get_compile_time_arg_val(6);  // packets of reads in flight (<= 15: one trid each)
+constexpr uint32_t MODE = get_compile_time_arg_val(7);  // bit0 local copy of X into G block 0, bit1 gates, bit2 L1 probe
+constexpr uint32_t TB = get_compile_time_arg_val(8);  // tile bytes
+constexpr uint32_t SEM_FILLED = get_compile_time_arg_val(9);  // program semaphore ids (this core's L1 words)
+constexpr uint32_t SEM_FREED = get_compile_time_arg_val(10);
+constexpr uint32_t NGATE = get_compile_time_arg_val(11);  // consumer cores (gates), mode bit1
+constexpr uint32_t GATE_SEM_A = get_compile_time_arg_val(12);  // consumer semaphore id raised per K block of block 1/2
+constexpr uint32_t GATE_SEM_B = get_compile_time_arg_val(13);  // ... when this worker's share of block 3 (chunk 0) lands
+constexpr uint32_t PROBE_PKTS = get_compile_time_arg_val(14);  // mode bit2: packets per worker (L1 -> L1, no DRAM)
+constexpr uint32_t RING_CB = get_compile_time_arg_val(15);  // the L1 ring (NSLOT x 2 tiles)
+// packets per arrival increment: the router flushes its write pipeline before an increment (flush_write_to_noc_pipeline,
+// ~0.25 us per flush measured, x1/CCL.md s3)
+constexpr uint32_t CH = get_compile_time_arg_val(16);
+// K block width of the tile order; with ILV the K blocks of slices 1 and 2 are interleaved in G
+// ([own, s1 b0, s2 b0, s1 b1, ...], s3), the consumer's K order. Gate A is raised once per K block of chunk 0.
+constexpr uint32_t W = get_compile_time_arg_val(17);
+constexpr uint32_t ILV = get_compile_time_arg_val(18);
+constexpr uint32_t NCH = get_compile_time_arg_val(19);  // row chunks (1..4)
+constexpr uint32_t RE[5] = {0, get_compile_time_arg_val(20), get_compile_time_arg_val(21), get_compile_time_arg_val(22),
+                            get_compile_time_arg_val(23)};  // chunk c = rows [RE[c], RE[c + 1]); RE[NCH] = Mt
+// row strides and column offsets (tiles) of the source X and the destination G (AG: Ktl, 0, 4 Ktl, 0). RS mode (bit
+// 12): X = this die's partial P (rows of XS tiles), the worker's half block at column XC0; G = the neighbour's receive
+// buffer R (rows of GS tiles), the same half at column GC0; one segment (no forwarding), gate A raised once when all of
+// this link's packets have landed (the step's matmul adds R at the end of its K loop: X2, xfused.py FusedRS).
+constexpr uint32_t XS = get_compile_time_arg_val(24);
+constexpr uint32_t XC0 = get_compile_time_arg_val(25);
+constexpr uint32_t GS = get_compile_time_arg_val(26);
+constexpr uint32_t GC0 = get_compile_time_arg_val(27);
+constexpr bool RS = (get_compile_time_arg_val(7) & 4096) != 0;
+constexpr uint32_t NKB = Ktl / W;
+static_assert(Ktl % W == 0, "K blocks tile the slice");
+static_assert(NCH >= 1 && NCH <= 4, "1..4 row chunks");
+
+constexpr bool LOCAL_COPY = (MODE & 1) != 0;
+constexpr bool GATES = (MODE & 2) != 0;
+constexpr bool PROBE = (MODE & 4) != 0;
+constexpr uint32_t T = Mt * Ktl;
+constexpr uint32_t PKT = 2 * TB;
+// Ring slot (X2): [local-copy pages (8 B) | pad | fabric packet header | payload (2 tiles)]: the reader builds each
+// packet's header in its slot, so the sender ships header and payload as one NoC write to the router's buffer slot
+// (header first: the router's layout). POFF: payload offset (64 B aligned for the DRAM reads into it).
+constexpr uint32_t POFF = 64;
+constexpr uint32_t SLOT = POFF + PKT;
+constexpr uint32_t BLK_OUT = DIR == 0 ? 1 : 2;  // own slice lands in this block at the neighbour
+constexpr uint32_t BLK_FWD_SRC = DIR == 0 ? 1 : 2;  // block forwarded from (this die)
+constexpr uint32_t BLK_FWD_DST = 3;
+
+// this link's packets among slice packets p < bound
+constexpr uint32_t link_count(uint32_t bound) { return bound > LINK ? (bound - LINK + L - 1) / L : 0; }
+// Sub-blocks: the unit of the A / B alternation. ILV <= 1: a whole chunk (all its K blocks: A_c, then B_c); ILV = 2
+// (X2 full interleave: slice 3 interleaved too, G = [own | s1 b0, s2 b0, s3 b0, s1 b1, ...]): one K block of a chunk,
+// so each K block's forwarded share follows it at once and slice 3 lands K block by K block, like slices 1 and 2.
+// Sub-block i = chunk i / SEGK, K blocks [(i % SEGK) NKB / SEGK, ...): consecutive in the tile order (chunk tile counts
+// even: Ktl even and, for ILV = 2, chunk rows x W even, asserted by the host).
+// The host may keep one sub-block per chunk under the ILV = 2 layout (CT arg 28 = 1: small S, where a wait for the
+// neighbour's first forwarded packet per K block costs more than the early slice 3 gains); 0 = one per K block.
+constexpr uint32_t SEGK_ARG = get_compile_time_arg_val(28);
+constexpr uint32_t SEGK = ILV == 2 ? (SEGK_ARG ? SEGK_ARG : NKB) : 1;
+static_assert(SEGK == 1 || SEGK == NKB, "one sub-block per chunk or per K block");
+// RS mode, multi-phase program (X2): NPH_RS sub-blocks = phases, each the whole [Mt, Ktl] half block of that phase's
+// partial, PHP pages further on in both the stacked source and the stacked R; before reading phase i the reader waits
+// until the matmul's NWR writer cores have each raised SEM_WRITTEN i + 1 times (that phase's partial is in DRAM)
+constexpr uint32_t NPH_RS = get_compile_time_arg_val(29);
+constexpr uint32_t PHP = get_compile_time_arg_val(30);
+constexpr uint32_t NWR = get_compile_time_arg_val(31);
+constexpr uint32_t SEM_WRITTEN = SEM_FREED + 1;
+// X3: RS mode, M-chunked plan: this program's rows start RS_OFF pages into both the stacked source and the stacked R
+// (chunk c's phase k sits at rows mt0_c + k Mt_c, the writers' own layout: program_2d out rows mt0 + ..., batch stride
+// Mt_c Nt)
+constexpr uint32_t RS_OFF = get_compile_time_arg_val(32);
+constexpr uint32_t NSUB = RS ? NPH_RS : NCH * SEGK;
+constexpr uint32_t s_ch(uint32_t i) { return RS ? 0 : i / SEGK; }
+constexpr uint32_t s_np(uint32_t i) { return RS ? Mt * Ktl / 2 : (RE[s_ch(i) + 1] - RE[s_ch(i)]) * (Ktl / SEGK) / 2; }
+constexpr uint32_t s_p0(uint32_t i) { return RS ? 0 : RE[s_ch(i)] * Ktl / 2 + (i % SEGK) * s_np(i); }
+constexpr uint32_t s_na(uint32_t i) { return link_count(s_p0(i) + s_np(i)) - link_count(s_p0(i)); }
+// received packets of sub-block i (in the A order) in its first half (forwarded by the forward worker)
+constexpr uint32_t s_nlow(uint32_t i) { return link_count(s_p0(i) + (s_np(i) + 1) / 2) - link_count(s_p0(i)); }
+constexpr uint32_t s_nb(uint32_t i) { return (PROBE || RS) ? 0 : (DIR == 0 ? s_nlow(i) : s_na(i) - s_nlow(i)); }
+constexpr uint32_t s_qb0(uint32_t i) { return DIR == 0 ? 0 : s_nlow(i); }  // first forwarded index into A_i
+// first sequence index of sub-block i's segments
+constexpr uint32_t s_seq0(uint32_t i) { return i == 0 ? 0 : s_seq0(i - 1) + s_na(i - 1) + s_nb(i - 1); }
+constexpr uint32_t NSEQ = PROBE ? PROBE_PKTS : s_seq0(NSUB);
+#ifdef XAG_PEXP
+constexpr uint32_t EXPECT = XAG_PEXP;  // X3 Ethernet probe: arrivals differ from sends (asymmetric per-die streams)
+#else
+constexpr uint32_t EXPECT = NSEQ;  // arrivals on this worker (the neighbour runs the same counts)
+#endif
+constexpr uint32_t SEQ1 = PROBE ? PROBE_PKTS : s_seq0(SEGK);  // end of chunk 0's segments (gate B, ILV <= 1)
+constexpr uint32_t SEQ_PHB = PROBE ? PROBE_PKTS : s_na(0);  // first forwarded packet (profiler mark)
+constexpr uint32_t PPB0 = (RE[1] - RE[0]) * W / 2;  // chunk 0 packets per K block (Mt_0 W even)
+
+// DRAM-interleaved page address (8 banks), NoC `noc` coordinates
+FORCE_INLINE uint64_t page_noc(uint32_t base, uint32_t page, uint8_t noc) {
+    return get_noc_addr_from_bank_id<true>(page & 7u, base + (page >> 3) * TB, noc);
+}
+
+// X7: every NoC address carried in a fabric packet header is built for FAB_NOC, the NoC on which the receiving die's
+// router issues that packet's writes and increments (tt-metal's edm_to_local_chip_noc = 1; the router itself
+// static_asserts receiver_channel_local_write_noc_ids[0] == it). A DRAM page then resolves to its bank's NoC1 door
+// (dram_bank_to_noc_xy[1], translated coordinates, the same table on every die), so remote writes enter each bank
+// through the tile the die's own NoC1 traffic uses. With NoC 0 here (X1-X6) they entered on NoC1 through the NoC0
+// door, the tile the die's NoC0 readers use: BH-100 (D2) and BH-76 (D1) (DESIGN.md §1.1, §2.17.X7). L1 targets
+// (translated worker coordinates) give the same address on either NoC. Local traffic keeps noc_index.
+constexpr uint8_t FAB_NOC = tt::tt_fabric::edm_to_local_chip_noc;
+FORCE_INLINE uint64_t fab_page_noc(uint32_t base, uint32_t page) { return page_noc(base, page, FAB_NOC); }
+
+// position in the tile order, kept as (row, K block, column) with row offsets in X and G; advanced without division
+struct Cur {
+    uint32_t c, r, rk, r4, kbw, rlo, rhi;
+    // tile t of chunk ch (divisions: once per segment)
+    FORCE_INLINE void set(uint32_t ch, uint32_t t) {
+        rlo = RE[ch];
+        rhi = RE[ch + 1];
+        const uint32_t mc = rhi - rlo;
+        const uint32_t tt = t - rlo * Ktl;
+        const uint32_t kb = tt / (mc * W), w = tt % (mc * W);
+        r = rlo + w / W;
+        c = w % W;
+        rk = r * XS;
+        r4 = r * GS;
+        kbw = kb * W;
+    }
+    FORCE_INLINE void adv(uint32_t n) {
+        c += n;
+        while (c >= W) {
+            c -= W;
+            ++r;
+            rk += XS;
+            r4 += GS;
+            if (r == rhi) {
+                r = rlo;
+                rk = rlo * XS;
+                r4 = rlo * GS;
+                kbw += W;
+            }
+        }
+    }
+    FORCE_INLINE uint32_t xp() const { return rk + XC0 + kbw + c; }
+    FORCE_INLINE uint32_t gp(uint32_t b) const {
+        if constexpr (RS) {
+            return r4 + GC0 + kbw + c;
+        }
+        if constexpr (ILV == 2) {
+            return b == 0 ? r4 + kbw + c : r4 + Ktl + 3 * kbw + (b - 1) * W + c;
+        }
+        return (ILV && (b == 1 || b == 2)) ? r4 + Ktl + 2 * kbw + (b - 1) * W + c : r4 + b * Ktl + kbw + c;
+    }
+};
+
+// segment s of this worker's sequence: s = 2 i (A_i) or 2 i + 1 (B_i), i = sub-block
+struct Seg {
+    uint32_t n;       // packets
+    uint32_t p0;      // first slice packet
+    uint32_t src;     // 0xff: X, else G block
+    uint32_t dst;     // G block at the receiver
+    uint32_t need0;   // phase B: arrivals needed before its first packet can be read (+1 per packet); 0 phase A
+};
+FORCE_INLINE Seg segment(uint32_t s) {
+    const uint32_t i = s >> 1;
+    // first slice packet of this link in sub-block i
+    const uint32_t p0 = s_p0(i);
+    const uint32_t pa = p0 + ((LINK + L - p0 % L) % L);
+    if ((s & 1) == 0) {
+        return {s_na(i), pa, 0xff, BLK_OUT, 0};
+    }
+    return {s_nb(i), pa + s_qb0(i) * L, BLK_FWD_SRC, BLK_FWD_DST, s_seq0(i) + s_qb0(i) + 1};
+}
+
+}  // namespace xag

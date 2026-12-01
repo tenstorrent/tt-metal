@@ -1,0 +1,158 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+// automatmul 2D path: in0 (activation) sender. Same compile-time and runtime arguments and the same handshake with
+// tt-metal's reader_bmm_tile_layout_in0_receiver.cpp as tt-metal's reader_bmm_tile_layout_in0_sender_padding.cpp,
+// restricted to what automatmul builds (interleaved bf16 input, one batch, one output block per core, no sparsity,
+// no fused op, no K padding). What differs: a K-block's reads are issued in page order (spread over the DRAM
+// channels) without waiting for the previous block's multicast, and with IN0_NSLOT >= 3 the reads of block k + 1 are
+// issued before block k is multicast. tt-metal's sender reads a block, waits, multicasts it, waits, then reads the
+// next: read (~60 GB/s with a block's pages in flight) and multicast (~28 GB/s per row) never overlap.
+// Runtime args: 0 in0 address, 1 first tile id, 2..5 multicast rectangle (x0, y0, x1, y1), 6 valid rows of the last
+// M block. Compile-time args: as tt-metal's (1 Kt, 4 in0_block_w, 5 in0_block_h, 6 block tiles, 12 K-blocks,
+// 15 / 16 sender / receiver semaphore ids, 17 destinations, 18 cores), then IN0_DRAM at 28.
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
+
+void kernel_main() {
+    constexpr uint32_t Kt = get_compile_time_arg_val(1);
+    constexpr uint32_t ibw = get_compile_time_arg_val(4);
+    constexpr uint32_t bh = get_compile_time_arg_val(5);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(6);
+    constexpr uint32_t nblocks = get_compile_time_arg_val(12);
+    constexpr uint32_t sem_s_id = get_compile_time_arg_val(15);
+    constexpr uint32_t sem_r_id = get_compile_time_arg_val(16);
+    constexpr uint32_t ndests = get_compile_time_arg_val(17);
+    constexpr uint32_t ncores = get_compile_time_arg_val(18);
+    constexpr uint32_t IN0_DRAM = get_compile_time_arg_val(28);
+    constexpr uint32_t cb_in0 = 0;
+    constexpr uint32_t NB = IN0_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+
+    const uint32_t in0_addr = get_arg_val<uint32_t>(0);
+    const uint32_t tile0 = get_arg_val<uint32_t>(1);
+    const uint32_t x0 = get_arg_val<uint32_t>(2), y0 = get_arg_val<uint32_t>(3);
+    const uint32_t x1 = get_arg_val<uint32_t>(4), y1 = get_arg_val<uint32_t>(5);
+    const uint32_t rows = get_arg_val<uint32_t>(6);  // rows of this core inside the tensor (<= AMM_NOB x bh)
+#ifndef AMM_NOB
+#define AMM_NOB 1  // PF: output blocks per core, one after the other (M block j / AMM_NOBW: rows from tile0 + (j / AMM_NOBW) bh Kt)
+#endif
+#ifndef AMM_NOBW
+#define AMM_NOBW 1  // PF: of them along N (the same activation rows for each)
+#endif
+
+    const uint32_t tb = get_tile_size(cb_in0);
+    const uint32_t block_bytes = block_tiles * tb;
+    const uint32_t sem_s_addr = get_semaphore(sem_s_id);
+    const uint32_t sem_r_addr = get_semaphore(sem_r_id);
+    volatile tt_l1_ptr uint32_t* sem_s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_s_addr);
+    volatile tt_l1_ptr uint32_t* sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_r_addr);
+    *sem_r = VALID;
+    const uint64_t mc_flag = get_noc_multicast_addr(x0, y0, x1, y1, sem_r_addr);
+
+#ifndef IN0_NSLOT
+#define IN0_NSLOT 2
+#endif
+    // IN0_PFCAP = n > 0 (AMM_IN0_PFCAP): of the prefetched block k + 1, issue only the first n pages before block k's
+    // multicast and the rest right after its flag. The host passes 32 by default (_mm2d.py, AMM_IN0_PFCAP; 0 turns
+    // the split off and is this kernel's value when the define is absent). With a whole block issued first (n = 0),
+    // the issue stalls once the row's responses saturate the path (MEAS_cp s6: 112 pages at 74 cycles each = ~8.3k cycles) and
+    // holds block k's multicast, complete in L1, for that long. No read is issued between the first linked data packet
+    // and the flag that closes the link (CATALOG NOC-28): the rest goes out after the flag has left.
+    // Only blocks of more than IN0_PFMIN DRAM pages are split: below that the issue does not stall (MEAS_dm s10A: one
+    // reader never stalls; the row stalls from ~48 requests per reader), and splitting only delays the rest of the
+    // block by the multicast (W5, p02t05: qsa_kv M=1024 ibw 4 / 8 with 16 / 32 pages +9 / +3 % when split; L1 input +4 %).
+#ifndef IN0_PFCAP
+#define IN0_PFCAP 0
+#endif
+#ifndef IN0_PFMIN
+#define IN0_PFMIN 48
+#endif
+    constexpr uint32_t PFCAP = IN0_DRAM == 1 ? IN0_PFCAP : 0;
+    constexpr uint32_t PFMIN = IN0_PFMIN;
+    // pages of global K block g (output block g / nblocks, K block g % nblocks): rows past the tensor are not read
+    auto npages_of = [&](uint32_t g) -> uint32_t {
+        const uint32_t r0 = (g / nblocks / AMM_NOBW) * bh;
+        return r0 >= rows ? 0 : (rows - r0 < bh ? rows - r0 : bh) * ibw;
+    };
+    // reads of pages [p0, p1) of global K-block g (page p = row p / ibw, column p % ibw) into the slot at l1 + p * tb
+    auto read_pages = [&](uint32_t g, uint32_t l1, uint32_t p0, uint32_t p1) {
+        const uint32_t blk = g % nblocks;
+        noc_async_read_set_trid((g % 15) + 1);
+        const uint32_t h0 = p0 / ibw, h1 = (p1 + ibw - 1) / ibw;
+        // page order (bank and offset by counters, no division per page)
+        uint32_t prow = tile0 + (g / nblocks / AMM_NOBW) * bh * Kt + blk * ibw + h0 * Kt;
+        uint32_t dst = l1 + p0 * tb;
+        for (uint32_t h = h0; h < h1; ++h) {
+            const uint32_t wl = h == h0 ? p0 - h0 * ibw : 0;
+            const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
+            const uint32_t page = prow + wl;
+            uint32_t bank = page % NB, off = in0_addr + (page / NB) * tb;
+            for (uint32_t w = wl; w < wh; ++w) {
+                noc_async_read(get_noc_addr_from_bank_id<IN0_DRAM == 1>(bank, off), dst, tb);
+                dst += tb;
+                if (++bank == NB) {
+                    bank = 0;
+                    off += tb;
+                }
+            }
+            prow += Kt;
+        }
+        // rows past the tensor (last M block) keep whatever the slot held: their outputs are not written
+        noc_async_read_set_trid(0);
+    };
+    const uint32_t cb_base = get_write_ptr(cb_in0);  // the CB's first slot (fresh program: write pointer at base)
+    uint32_t slot = 0;
+    bool prefetched = false;
+    constexpr uint32_t ntot = AMM_NOB * nblocks;
+    for (uint32_t blk = 0; blk < ntot; ++blk) {  // blk: global K block (AMM_NOB output blocks x nblocks)
+        cb_reserve_back(cb_in0, block_tiles);
+        const uint32_t l1 = cb_base + slot * block_bytes;
+        const uint32_t npages = npages_of(blk);
+        if (!prefetched) {
+            read_pages(blk, l1, 0, npages);
+        }
+        prefetched = false;
+        uint32_t rest0 = 0xffffffffu;  // pages of block blk + 1 issued before this block's flag (all: no rest)
+        uint32_t next_l1 = 0;
+        if constexpr (IN0_NSLOT > 2) {
+            // only if the next slot is already free (the sender's own compute has released block blk + 1 - IN0_NSLOT):
+            // waiting for it here would hold block blk's multicast, which the whole row waits for, on this core
+            if (blk + 1 < ntot && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
+                noc_async_writes_flushed();  // that slot's earlier multicast has left
+                next_l1 = cb_base + ((slot + 1) % IN0_NSLOT) * block_bytes;
+                const uint32_t np1 = npages_of(blk + 1);
+                rest0 = (PFCAP > 0 && np1 > PFMIN && PFCAP < np1) ? PFCAP : np1;
+                read_pages(blk + 1, next_l1, 0, rest0);
+                prefetched = true;
+            }
+        }
+        {
+            DeviceZoneScopedN("I0_READ");
+            noc_async_read_barrier_with_trid((blk % 15) + 1);
+        }
+#ifndef SKIP_MCAST
+        // every receiver has reserved its slot
+        {
+            DeviceZoneScopedN("I0_RECV");
+            noc_semaphore_wait(sem_s, ndests);
+        }
+        noc_semaphore_set(sem_s, 0);
+        {
+            DeviceZoneScopedN("I0_MCAST");
+            noc_async_write_multicast(l1, get_noc_multicast_addr(x0, y0, x1, y1, l1), block_bytes, ncores, true);
+            noc_async_writes_flushed();  // BH: the data must leave before the flag is multicast
+        }
+        noc_semaphore_set_multicast(sem_r_addr, mc_flag, ncores);
+#endif
+        if constexpr (PFCAP > 0) {
+            if (prefetched && rest0 < npages_of(blk + 1)) {
+                noc_async_writes_flushed();  // the flag has left: the link is closed before any further read
+                read_pages(blk + 1, next_l1, rest0, npages_of(blk + 1));
+            }
+        }
+        cb_push_back(cb_in0, block_tiles);
+        slot = (slot + 1) % IN0_NSLOT;
+    }
+    noc_async_write_barrier();
+}

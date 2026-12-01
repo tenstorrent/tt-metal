@@ -1,0 +1,784 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Port of _ccl.py's planning and pricing (see ccl_model.hpp). Float expressions keep the Python operation order
+// (parity (a) is bit-exact on Linux: parity/run_ccl_parity.sh).
+
+#include "ccl_model.hpp"
+
+#pragma STDC FP_CONTRACT OFF
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <stdexcept>
+
+#include "../amm_hw.hpp"
+#include "../amm_debug.hpp"
+#include "../model/plan_bands.hpp"  // py_round
+#include "../model/clock.hpp"
+
+namespace ttnn::experimental::prim::automatmul::ccl {
+
+namespace {
+int64_t cdiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
+int64_t floordiv(int64_t a, int64_t b) {  // Python //
+    int64_t q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) {
+        --q;
+    }
+    return q;
+}
+double pmax(double a, double b) { return b > a ? b : a; }  // Python max(a, b): the first unless b is larger
+}  // namespace
+
+std::vector<uint32_t> ring_order(uint32_t r) { return {r, (r + N - 1) % N, (r + 1) % N, (r + 2) % N}; }
+
+uint32_t default_kbw(uint32_t Ktl, uint32_t cap) {
+    uint32_t best = 0;
+    for (uint32_t d = 2; d <= std::min(Ktl, cap); ++d) {
+        if (Ktl % d == 0 && d % 2 == 0) {
+            best = std::max(best, d);
+        }
+    }
+    if (best == 0) {
+        throw std::invalid_argument("automatmul CCL: no even K block divides the slice");
+    }
+    return best;
+}
+
+std::vector<uint32_t> divisors(uint32_t n, uint32_t cap) {
+    std::vector<uint32_t> out;
+    for (uint32_t d = 1; d <= std::min(n, cap); ++d) {
+        if (n % d == 0) {
+            out.push_back(d);
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------------ worker cores
+std::vector<Core> free_cores(std::pair<uint32_t, uint32_t> used, std::pair<uint32_t, uint32_t> full, uint32_t n) {
+    const int64_t gx = used.first, gy = used.second, fx = full.first, fy = full.second;
+    std::vector<Core> out;
+    for (int64_t y = fy - 1; y > gy - 1; --y) {
+        for (int64_t x = 0; x < fx; ++x) {
+            out.emplace_back(x, y);
+        }
+    }
+    for (int64_t x = fx - 1; x > gx - 1; --x) {
+        for (int64_t y = 0; y < gy; ++y) {
+            out.emplace_back(x, y);
+        }
+    }
+    if (out.size() < n) {
+        throw std::invalid_argument("automatmul CCL: the plan's grid leaves too few free cores for the workers");
+    }
+    out.resize(n);
+    return out;
+}
+
+std::optional<std::vector<Core>> distinct_row_cores(
+    std::pair<uint32_t, uint32_t> used, std::pair<uint32_t, uint32_t> full, uint32_t n) {
+    const int64_t gx = used.first, gy = used.second, fx = full.first, fy = full.second;
+    std::map<int64_t, int64_t> by_row;
+    for (int64_t y = fy - 1; y >= 0; --y) {
+        for (int64_t x = fx - 1; x >= 0; --x) {
+            if (x >= gx || y >= gy) {
+                by_row[y] = x;  // the first (eastmost) free cell of the row
+                break;
+            }
+        }
+    }
+    if (by_row.size() < n) {
+        return std::nullopt;
+    }
+    std::vector<Core> out;
+    for (auto it = by_row.rbegin(); it != by_row.rend() && out.size() < n; ++it) {
+        out.emplace_back(it->second, it->first);
+    }
+    return out;
+}
+
+std::set<noc::Link> rx_door_links(const RingGeo& g, uint32_t r) {
+    std::set<noc::Link> out;
+    for (uint32_t d = 0; d < 2; ++d) {
+        for (uint32_t l = 0; l < g.L; ++l) {
+            const auto src = noc::eth_core(g.eth.at({r, d, l}));
+            for (const auto& door : noc::EP_NOC1) {
+                const auto rt = noc::route(1, src, door);
+                for (size_t i = 1; i + 1 < rt.size(); ++i) {
+                    if (rt[i].kind == noc::Link::Hop && rt[i].noc == 1) {
+                        out.insert(rt[i]);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+Placement choose_workers(
+    const RingGeo& g, const cost::Geometry& geo, std::pair<uint32_t, uint32_t> used, uint32_t L, const LoopCosts& lc,
+    const std::vector<std::pair<std::string, int>>& exclude, double loop_us, double f_ghz) {
+    const std::pair<uint32_t, uint32_t> full{g.fx, g.fy};
+    std::vector<std::pair<std::string, std::vector<Core>>> cands{{"row", free_cores(used, full, 2 * L)}};
+    if (auto dr = distinct_row_cores(used, full, 2 * L)) {
+        cands.emplace_back("rows", *dr);
+    }
+    Placement out;
+    for (const auto& [name, cores] : cands) {
+        std::vector<noc::XY> phys;
+        for (const auto& c : cores) {
+            phys.push_back(geo.phys.at(c));
+        }
+        for (int nc = 0; nc < 2; ++nc) {
+            double worst = 0.0;
+            bool shared = false;
+            for (uint32_t r = 0; r < N; ++r) {
+                std::vector<noc::EthStream> streams;
+                for (uint32_t d = 0; d < 2; ++d) {
+                    for (uint32_t l = 0; l < L; ++l) {
+                        streams.push_back({phys[d * L + l], g.eth.at({r, d, l}), nc, loop_us});
+                    }
+                }
+                const auto ts = noc::eth_stream_times(streams, f_ghz);
+                std::set<noc::Link> seen;
+                if (nc == 1) {
+                    seen = rx_door_links(g, r);
+                }
+                for (const auto& s : streams) {
+                    const auto rt = noc::route(nc, s.worker, noc::eth_core(s.ch));
+                    std::set<noc::Link> ls(rt.begin() + 1, rt.end() - 1);
+                    for (const auto& k : ls) {
+                        if (seen.count(k)) {
+                            shared = true;
+                            break;
+                        }
+                    }
+                    seen.insert(ls.begin(), ls.end());
+                }
+                double mt = ts.empty() ? 0.0 : ts[0];
+                for (double t : ts) {
+                    mt = pmax(mt, t);
+                }
+                worst = pmax(worst, mt);
+            }
+            const double t = shared ? pmax(worst, T_PKT_US) : worst;
+            const double rd = lc.rd_us + lc.ret_us[1 - nc];
+            const double t_pair = pmax(pmax(t, lc.snd_us), rd);
+            out.table.push_back(PlaceRow{name, nc, cost::py_round(t, 4), cost::py_round(t_pair, 4),
+                                         cost::py_round(worst, 4), shared, cores});
+        }
+    }
+    // debug hooks XRD_PLACE / XRD_NOC force the placement / sender NoC (then the exclusions do not apply)
+    const auto fp = debug::get("XRD_PLACE"), fn = debug::get("XRD_NOC");
+    std::vector<const PlaceRow*> ok;
+    for (const auto& e : out.table) {
+        if ((!fp || e.place == *fp) && (!fn || e.noc == std::stoi(*fn)) &&
+            (fp || fn || std::find(exclude.begin(), exclude.end(), std::make_pair(e.place, e.noc)) == exclude.end())) {
+            ok.push_back(&e);
+        }
+    }
+    if (ok.empty()) {
+        for (const auto& e : out.table) {
+            ok.push_back(&e);
+        }
+    }
+    const PlaceRow* best = nullptr;
+    auto key = [](const PlaceRow* e) { return std::make_tuple(e->t_pair, e->place != "row", e->noc != 1); };
+    for (const auto* e : ok) {
+        if (best == nullptr || key(e) < key(best)) {
+            best = e;
+        }
+    }
+    out.cores = best->cores;
+    out.noc = best->noc;
+    out.t_pair = best->t_pair;
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------------ plans
+cost::CostEpi ccl_epi(const std::optional<std::string>& act) {
+    cost::CostEpi e;
+    e.act = hw::act_variant(hw::act_key(act), false);
+    e.fp32_out = false;
+    e.half32 = false;
+    return e;
+}
+
+std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a) {
+    const uint32_t Nt = a.Nt.value_or(w.Nt);
+    cost2d::CandKw kw;
+    const double osc = hw::out_scale(epi.act, epi.fp32_out);  // AutoMatmulWeight.epi_kw
+    if (hw::is_pair(epi.act) || osc != 1.0) {
+        kw.pair = hw::is_pair(epi.act);
+        kw.oscale = osc;
+        kw.ocb = uint32_t(2048 * osc);
+    }
+    if (a.ocb) {
+        kw.ocb = *a.ocb;
+    }
+    kw.rem = a.rem;
+    kw.amm_only = true;
+    std::optional<Plan2D> best;
+    const std::string dt = cost::dtype_name(w), fid = cost::fid_name(w.fidelity);
+    for (uint32_t ibw : a.ibws) {
+        if (w.Kt / ibw < a.min_blocks) {
+            continue;
+        }
+        kw.ibw_only = ibw;
+        std::optional<std::pair<double, std::vector<cost2d::Chunk>>> r;
+        try {
+            r = cost2d::plan(w.Kt * 32, Nt * 32, S, dt, fid, cost2d::Io{true, true}, a.grid, L1_CB_BUDGET_2D, w.tb,
+                             std::nullopt, hw::act_cycles(epi.act, 0), a.m_mult, kw);
+        } catch (const std::exception&) {
+            r.reset();
+        }
+        if (!r) {
+            continue;
+        }
+        if (a.min_blocks >= 3) {
+            bool all = true;
+            for (const auto& c : r->second) {
+                all = all && c.cfg.l1acc;
+            }
+            if (!all) {
+                continue;
+            }
+        }
+        if (!best || r->first < best->t) {
+            best = Plan2D{r->first, r->second};
+        }
+    }
+    return best;
+}
+
+RTerms rounded_terms(const cost2d::Chunk& c) {
+    return RTerms{cost::py_round(c.t_us, 2), cost::py_round(c.terms.fill, 2), cost::py_round(c.terms.out_tail, 2)};
+}
+
+// ------------------------------------------------------------------------------------------------ prices
+uint32_t gather_stream_packets(uint32_t Mt, uint32_t Ktl, uint32_t L) {
+    const int64_t P = int64_t(Mt) * Ktl / 2;
+    const int64_t na = cdiv(P, L);
+    return uint32_t(na + cdiv(na, 2));
+}
+
+std::vector<uint32_t> gate_arrivals(
+    uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t rows0, uint32_t L, std::optional<uint32_t> segk_) {
+    const int64_t LL = L;
+    auto lc = [&](int64_t b) -> int64_t { return b > 0 ? floordiv(b + LL - 1, LL) : 0; };
+    const int64_t nkb = Ktl / kbw;
+    const int64_t np_ = int64_t(rows0) * Ktl / 2;
+    std::vector<uint32_t> out;
+    const uint32_t segk =
+        segk_.has_value() ? *segk_ : ((ilv != 2 || int64_t(rows0) * kbw / (2 * LL) >= SEGK_MIN_PKTS) ? 0 : 1);
+    auto push = [&](int64_t v) { out.push_back(uint32_t(v)); };
+    if (ilv == 2 && segk == 1) {
+        const int64_t ppb = int64_t(rows0) * kbw / 2;
+        const int64_t na = lc(np_);
+        const int64_t h = lc(floordiv(np_ + 1, 2));
+        const int64_t nb = std::max(h, na - h);
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            push(lc((kb + 1) * ppb));
+            push(lc((kb + 1) * ppb));
+            push(na + nb);
+        }
+        return out;
+    }
+    if (ilv == 2) {
+        const int64_t nps = int64_t(rows0) * kbw / 2;
+        int64_t seq = 0;
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            const int64_t na = lc((kb + 1) * nps) - lc(kb * nps);
+            int64_t nb = lc(kb * nps + floordiv(nps + 1, 2)) - lc(kb * nps);
+            nb = std::max(nb, na - nb);
+            push(seq + na);
+            push(seq + na);
+            push(seq + na + nb);
+            seq += na + nb;
+        }
+        return out;
+    }
+    const int64_t na = lc(np_);
+    const int64_t h = lc(floordiv(np_ + 1, 2));
+    const int64_t nb = std::max(h, na - h);
+    if (ilv == 1) {
+        const int64_t ppb = int64_t(rows0) * kbw / 2;
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            push(lc((kb + 1) * ppb));
+            push(lc((kb + 1) * ppb));
+        }
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            push(na + nb);
+        }
+        return out;
+    }
+    for (int64_t i = 0; i < 2 * nkb; ++i) {
+        push(na);
+    }
+    for (int64_t i = 0; i < nkb; ++i) {
+        push(na + nb);
+    }
+    return out;
+}
+
+double tt_rs_us(uint32_t S) {
+    static constexpr std::array<std::pair<uint32_t, double>, 6> TT{
+        {{32, 12.24}, {128, 19.07}, {512, 50.13}, {1024, 93.40}, {2048, 179.66}, {4096, 363.2}}};
+    if (S <= TT[0].first) {
+        return TT[0].second;
+    }
+    for (size_t i = 0; i + 1 < TT.size(); ++i) {
+        const auto [s0, t0] = TT[i];
+        const auto [s1, t1] = TT[i + 1];
+        if (S <= s1) {
+            return t0 + (t1 - t0) * double(int64_t(S) - int64_t(s0)) / double(int64_t(s1) - int64_t(s0));
+        }
+    }
+    return TT.back().second * double(S) / double(TT.back().first);
+}
+
+double split_us(double t_amm, uint32_t S) { return t_amm + tt_rs_us(S); }
+
+double dram_bw() { return 8 * 54.5 * 1e3; }  // 8 x _cost2d CH_PG_GBPS, bytes per us
+
+std::pair<std::pair<uint64_t, uint64_t>, std::pair<uint64_t, uint64_t>> rs_phase_rw(
+    const WeightLayout& w, uint32_t Nb, uint32_t Mt, bool stash, uint32_t rs_reads) {
+    const uint64_t Nbt = Nb / 32;
+    const uint64_t wq = uint64_t(w.Kt) * Nbt * w.tb;
+    const uint64_t act = uint64_t(Mt) * w.Kt * 2048;
+    const uint64_t part = uint64_t(Mt) * Nbt * 2048;
+    // of the rs_reads partial-sized RS moves one is a write (the router's R into this die), the rest reads (X9)
+    return {{wq + act, part}, {wq + (stash ? 0 : act) + (rs_reads - 1) * part, part + part}};
+}
+
+std::pair<uint64_t, uint64_t> rs_phase_bytes(const WeightLayout& w, uint32_t Nb, uint32_t Mt, bool stash, uint32_t rs_reads) {
+    const auto [p0, p1] = rs_phase_rw(w, Nb, Mt, stash, rs_reads);
+    return {p0.first + p0.second, p1.first + p1.second};
+}
+
+bool stash_fits(const cost2d::Chunk& c, const WeightLayout& w) {
+    const int64_t nb = std::max<int64_t>(w.Kt / c.cfg.ibw, 1);
+    const int64_t pcm = c.cfg.pcm, pcn = c.cfg.pcn, ibw = c.cfg.ibw;
+    const int64_t stash = cdiv(nb, c.cfg.grid_x) * pcm * ibw * 2048;
+    const int64_t cbs = 3 * pcm * ibw * 2048 + 3 * pcn * ibw * int64_t(w.tb) + pcm * pcn * (4096 + 2048);
+    return cbs + stash <= int64_t(L1_CB_BUDGET_2D);
+}
+
+double dram_us(double rd, double wr, double f) {
+    return pmax((rd + wr) / dram_bw(), wr / 2048 * WR_DOOR_CYC / (8 * f * 1e3));
+}
+
+ChunkAt chunk_at(const WeightLayout& w, const cost::CostEpi& epi, const cost2d::Chunk& c, double f) {
+    cost2d::Cfg cfg = c.cfg;  // as _cfg_out leaves it: Nt_full dropped (-> the chunk's Nt), the chunk's nt0
+    cfg.Nt_full = 0;
+    cfg.nt0 = c.nt0;
+    const auto [T, tm] = cost2d::estimate(c.Mt, w.Kt, c.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), cfg,
+                                          cost2d::Io{true, true}, w.tb, 0.0, hw::act_cycles(epi.act, 0), f);
+    return ChunkAt{T, tm.fill, tm.out_tail, tm.busy};
+}
+
+double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts) {
+    const int64_t part = int64_t(Mt) * Nbt * 2048;
+    const int64_t act = int64_t(Mt) * w.Kt * 2048;
+    return cost2d::dram_cyc_per_b() * double(dram_parts * part - (stash ? 3 * act : 0)) +
+           cost2d::noc_cyc_per_b() * double(noc_parts) * double(part);
+}
+
+namespace {
+// _call_clock: the AICLK fixed point of a call: call(f) -> (span, busy, activity window, detail)
+template <typename D>
+struct CallSt {
+    double busy = 0, window = 0;
+    D det;
+};
+template <typename D, typename Call>
+clk::SolveResult<CallSt<D>> call_clock(const WeightLayout& w, Call call) {
+    const std::string dt = cost::dtype_name(w), fid = cost::fid_name(w.fidelity);
+    auto run = [&](double f) { return call(f); };
+    auto act = [&](double, const CallSt<D>& st, double) { return clk::clock(dt, fid, st.busy / (st.window * 1e3)); };
+    return clk::solve_clock<CallSt<D>>(run, act, clk::F_MAX, 5e-4, 10, 0.0);
+}
+}  // namespace
+
+AgPrice price_ag(
+    const WeightLayout& w, const cost::CostEpi& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
+    const AmmPlan& amm, const RingGeo* ring, const cost::Geometry* geo) {
+    const uint32_t Mt = S / 32;
+    std::vector<uint32_t> ibws;
+    for (uint32_t d : divisors(kbw)) {
+        if (kbw % d == 0) {
+            ibws.push_back(d);
+        }
+    }
+    Plan2DArgs a;
+    a.ibws = ibws;
+    const auto p_red = plan_2d(w, epi, S, a);
+    double t_full = INF;
+    try {
+        t_full = amm(S).t_us;
+    } catch (const std::exception&) {
+        t_full = INF;
+    }
+    const uint32_t npk = gather_stream_packets(Mt, Ktl, 2);
+    double tp = T_PKT_US;  // X9: the FusedAG placement's packet time; offline T_PKT_US
+    if (p_red && ring != nullptr && geo != nullptr) {
+        uint32_t gx = 0, gy = 0;
+        for (const auto& c : p_red->chunks) {
+            gx = std::max(gx, c.cfg.grid_x);
+            gy = std::max(gy, c.cfg.grid_y);
+        }
+        tp = choose_workers(*ring, *geo, {gx, gy}, ring->L, LoopCosts::ag()).t_pair;
+    }
+    const double t_g = T0_US + npk * T_PKT_US;  // the split's standalone gather, as before
+    AgPrice out;
+    out.gather = t_g;
+    out.split = t_g + t_full;
+    if (!p_red) {
+        out.fused = INF;
+        return out;
+    }
+    out.planned = true;
+    const double t_red = p_red->t;
+    const auto& chunks = p_red->chunks;
+    const double t0 = chunks[0].t_us;
+    const double clk0 = cost::py_round(chunks[0].terms.f, 3);  // _cfg_out's terms["clk"]
+    const double sc = F_LOOP_GHZ / (clk0 != 0.0 ? clk0 : F_LOOP_GHZ);
+    const uint32_t rows0 = (chunks.size() > 1 && chunks[0].nt0 == 0 && chunks[0].mt0 == 0) ? chunks[0].Mt : Mt;
+    const auto arr = gate_arrivals(Ktl, kbw, ilv, rows0, 2);
+    const uint32_t nkb = Ktl / kbw;
+    double stall = 0.0;
+    for (size_t j = 0; j < arr.size(); ++j) {
+        const double v = (T0_US + arr[j] * tp) * sc - t0 * double(nkb + j) / double(4 * nkb);
+        stall = pmax(stall, v);
+    }
+    const double g = (T0_US + npk * tp) * sc;
+    out.fused = pmax(t0 + stall, g) + (t_red - t0);
+    out.amm_full = t_full;
+    out.amm_grid = t_red;
+    out.gather = g;
+    out.stall = stall;
+    out.clk = F_LOOP_GHZ / sc;
+    return out;
+}
+
+std::string choose_ag(const AgPrice& p) { return p.fused <= p.split ? "fused" : "split"; }
+
+RsPrice price_rs(
+    const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo* ring, const cost::Geometry& geo,
+    std::optional<double> t_pkt, std::optional<double> f_opt) {
+    const auto epi = ccl_epi(std::nullopt);
+    const uint32_t Nbt = Nb / 32;
+    Plan2DArgs a;
+    a.ibws = divisors(w.Kt);
+    a.ocb = 4096;
+    a.min_blocks = RS1_MIN_BLOCKS;
+    a.rem = false;
+    a.Nt = Nbt;
+    const auto p = plan_2d(w, epi, S, a);
+    RsPrice out;
+    if (!p) {
+        return out;
+    }
+    std::vector<double> tps;
+    for (const auto& c : p->chunks) {
+        double tp = 0;
+        if (t_pkt) {
+            tp = *t_pkt;
+        } else if (ring == nullptr) {
+            tp = T_PKT_US;
+        } else {
+            tp = choose_workers(*ring, geo, {c.cfg.grid_x, c.cfg.grid_y}, ring->L, LoopCosts::rs1()).t_pair;
+        }
+        tps.push_back(tp);
+    }
+    auto call = [&](double f) {
+        const double sc = F_LOOP_GHZ / f;
+        double tot = 0.0, busy = 0.0, mm = 0.0, t_x = 0.0;
+        RsPrice d;
+        for (size_t i = 0; i < p->chunks.size(); ++i) {
+            const auto& c = p->chunks[i];
+            const double tp = tps[i];
+            const auto at = chunk_at(w, epi, c, f);
+            const double fill = at.fill, tail = at.tail;
+            const double t_ph = pmax(at.t_us - fill - tail, 0.0);
+            const int64_t nb = std::max<int64_t>(w.Kt / c.cfg.ibw, 1);
+            const bool stash = stash_fits(c, w);
+            const auto [rw0, rw1] = rs_phase_rw(w, Nb, c.Mt, stash);
+            const double d0 = dram_us(double(rw0.first), double(rw0.second), f);
+            const double d1 = dram_us(double(rw1.first), double(rw1.second), f);
+            const double part = double(uint64_t(c.Mt) * Nbt * 2048);
+            const double r_rd = dram_us(part, 0, f);
+            const int64_t npk = cdiv(int64_t(c.Mt) * (Nbt / 2) / 2, 2);
+            t_x = (T0_US + double(npk) * tp) * sc;
+            double e = fill + pmax(t_ph, d0);
+            const double t_wr = dram_us(0, part, f);
+            for (int k = 1; k <= 3; ++k) {
+                const double w_prev = e + pmax(tail, t_wr);
+                e = pmax(e + pmax(t_ph + r_rd, d1), w_prev + t_x + r_rd + t_ph / double(nb));
+            }
+            tot += e + tail;
+            mm += fill + pmax(t_ph, d0) + 3 * pmax(t_ph + r_rd, d1) + tail;
+            busy += 4 * at.busy + rs_busy(w, c.Mt, Nbt, stash, 9, 3);
+            d.phases.push_back(RsPhase{cost::py_round(t_ph, 2), cost::py_round(d0, 2), cost::py_round(d1, 2),
+                                       cost::py_round(r_rd, 2), stash});
+        }
+        d.xfer = t_x;
+        d.mm = mm;
+        return std::make_pair(tot, CallSt<RsPrice>{busy, CLK_WINDOW_MATMUL ? mm : tot, d});
+    };
+    if (!f_opt) {
+        auto r = call_clock<RsPrice>(w, call);
+        out = r.state.det;
+        out.fused = r.T;
+        out.clk = r.f;
+    } else {
+        auto r = call(*f_opt);
+        out = r.second.det;
+        out.fused = r.first;
+        out.clk = *f_opt;
+    }
+    out.step = p->t;
+    return out;
+}
+
+RsdPrice price_rsd(
+    const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo* ring, const cost::Geometry& geo,
+    std::optional<double> t_pkt, std::optional<double> t_loc_, std::optional<double> f_opt, int noc) {
+    RsdPrice out;
+    const auto epi = ccl_epi(std::nullopt);
+    const uint32_t Nbt = Nb / 32;
+    if (Nbt % 8) {
+        return out;
+    }
+    Plan2DArgs a;
+    a.ibws = divisors(w.Kt);
+    a.Nt = Nbt;
+    a.m_mult = rsd_mult(Nbt);
+    const auto p = plan_2d(w, epi, S, a);
+    if (!p) {
+        return out;
+    }
+    const double t_loc = t_loc_.value_or(T_LOC_US);
+    const uint32_t L = ring != nullptr ? ring->L : 2;
+    for (const auto& c : p->chunks) {
+        if ((uint64_t(c.Mt) * Nbt) % 16 || c.nt0) {
+            return RsdPrice{};
+        }
+    }
+    struct Cand {
+        std::optional<std::string> place;
+        int noc;
+        double tp0;
+    };
+    std::vector<std::vector<Cand>> cands;
+    for (const auto& c : p->chunks) {
+        if (t_pkt || ring == nullptr) {
+            cands.push_back({Cand{std::nullopt, noc, t_pkt.value_or(T_PKT_US)}});
+            continue;
+        }
+        const auto tab = choose_workers(*ring, geo, {c.cfg.grid_x, c.cfg.grid_y}, L, LoopCosts{}, {{"row", 0}}).table;
+        const auto fp = debug::get("XRD_PLACE"), fn = debug::get("XRD_NOC");
+        std::vector<Cand> ok;
+        for (const auto& e : tab) {
+            if ((!fp || e.place == *fp) && (!fn || e.noc == std::stoi(*fn)) &&
+                (fp || fn || !(e.place == "row" && e.noc == 0))) {
+                ok.push_back(Cand{e.place, e.noc, e.t_pair});
+            }
+        }
+        if (ok.empty()) {
+            for (const auto& e : tab) {
+                ok.push_back(Cand{e.place, e.noc, e.t_pair});
+            }
+        }
+        cands.push_back(ok);
+    }
+    const bool fin = debug::get_or("XRD_FIN", "1") == "1";  // finisher cores (debug hook XRD_FIN=0: off)
+    struct Ch {
+        double t = 0, mm = 0, busy = 0;
+        RsdStage st;
+    };
+    auto chunk = [&](const cost2d::Chunk& c, double tp0, bool rd_noc1, double f, const ChunkAt& at) {
+        const double sc = F_LOOP_GHZ / f;
+        const double tp = tp0 * sc, tl = t_loc * sc;
+        const double fill = at.fill, tail = at.tail;
+        const bool stash = stash_fits(c, w);
+        const auto rw1 = rs_phase_rw(w, Nb, c.Mt, stash).second;
+        const double t_ph = pmax(pmax(at.t_us - fill - tail, dram_us(double(rw1.first), double(rw1.second), f)), 0.0);
+        const int64_t npk = int64_t(c.Mt) * Nbt / 16 * (4 / L);
+        const double part = double(uint64_t(c.Mt) * Nbt * 2048);
+        const double t_wr = dram_us(0, part, f);
+        const double t_turn = rd_noc1 ? dram_us(part, 0, f) : 0.0;
+        double end = 0.0, door = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            const double w0 = fill + double(k + 1) * t_ph + pmax(tail - t_wr, 0.0);
+            const double ov = k ? std::min(pmax(end - w0, 0.0), t_wr) : 0.0;
+            const double dk = t_wr != 0.0 ? t_turn * ov / t_wr : 0.0;
+            door = pmax(door, dk);
+            const double e_k = w0 + t_wr + dk;
+            if (k == 3 && fin) {
+                end = pmax(e_k + double(npk) * tl, end + 4 * tp);
+            } else {
+                end = pmax(e_k, end) + double(npk) * (k < 3 ? tp : pmax(tl, tp));
+            }
+        }
+        Ch r;
+        r.t = T0_US * sc + end;
+        r.mm = fill + 4 * t_ph + tail;
+        r.busy = 4 * at.busy + rs_busy(w, c.Mt, Nbt, stash, 11, 3);
+        r.st = RsdStage{cost::py_round(t_ph, 2), cost::py_round(tp, 4), cost::py_round(end, 2), cost::py_round(door, 2),
+                        uint32_t(npk)};
+        return r;
+    };
+    auto call = [&](double f) {
+        double tot = 0.0, mm = 0.0, busy = 0.0;
+        RsdPrice d;
+        for (size_t i = 0; i < p->chunks.size(); ++i) {
+            const auto& c = p->chunks[i];
+            const auto at = chunk_at(w, epi, c, f);
+            std::optional<Ch> best;
+            const Cand* bc = nullptr;
+            auto key = [](const Ch& r, const Cand& k) {
+                return std::make_tuple(cost::py_round(r.t, 6), k.tp0, !(k.place && *k.place == "row"), k.noc != 1);
+            };
+            for (const auto& k : cands[i]) {
+                const Ch r = chunk(c, k.tp0, k.noc == 0, f, at);
+                if (!best || key(r, k) < key(*best, *bc)) {
+                    best = r;
+                    bc = &k;
+                }
+            }
+            tot += best->t;
+            mm += best->mm;
+            busy += best->busy;
+            d.stages.push_back(best->st);
+            d.picks.emplace_back(bc->place, bc->noc);
+        }
+        d.mm = mm;
+        return std::make_pair(tot, CallSt<RsdPrice>{busy, CLK_WINDOW_MATMUL ? mm : tot, d});
+    };
+    if (!f_opt) {
+        auto r = call_clock<RsdPrice>(w, call);
+        out = r.state.det;
+        out.fused = r.T;
+        out.clk = r.f;
+    } else {
+        auto r = call(*f_opt);
+        out = r.second.det;
+        out.fused = r.first;
+        out.clk = *f_opt;
+    }
+    out.planned = true;
+    return out;
+}
+
+SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm) {
+    const auto pl = amm(S);
+    const double rs = tt_rs_us(S);
+    SplitPrice out;
+    if (pl.mode != "2D" || pl.chunks.empty()) {
+        out.split = split_us(pl.t_us, S);
+        out.amm = pl.t_us;
+        return out;
+    }
+    const auto epi = ccl_epi(std::nullopt);
+    struct D {
+        double amm = 0;
+    };
+    auto call = [&](double f) {
+        double t = 0.0, b = 0.0;
+        for (const auto& c : pl.chunks) {
+            const auto at = chunk_at(w, epi, c, f);
+            t += at.t_us;
+            b += at.busy;
+        }
+        return std::make_pair(t + rs, CallSt<D>{b, t, D{t}});  // CLK_WINDOW "matmul"
+    };
+    auto r = call_clock<D>(w, call);
+    out.split = r.T;
+    out.clk = r.f;
+    out.amm = r.state.det.amm;
+    return out;
+}
+
+std::vector<std::pair<std::string, double>> rs_prices(
+    const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo,
+    const AmmPlan& amm) {
+    double t_split = INF;
+    try {
+        t_split = split_price(w, S, amm).split;
+    } catch (const std::exception&) {
+        t_split = INF;
+    }
+    std::vector<std::pair<std::string, double>> out{{"split", t_split}, {"fused", price_rs(w, Nb, S, &ring, geo).fused}};
+    double dec = INF;
+    try {
+        if ((Nb / 32) % 8 == 0 && ring.L == 2) {
+            dec = price_rsd(w, Nb, S, &ring, geo).fused;
+        }
+    } catch (const std::exception&) {
+        dec = INF;
+    }
+    out.emplace_back("decoupled", dec);
+    return out;
+}
+
+std::string choose_rs(const std::vector<std::pair<std::string, double>>& prices) {
+    size_t best = 0;
+    for (size_t i = 1; i < prices.size(); ++i) {
+        if (prices[i].second < prices[best].second) {
+            best = i;
+        }
+    }
+    return prices[best].first;
+}
+
+// ------------------------------------------------------------------------------------------------ RS geometry
+uint32_t rsd_mult(uint32_t Nbt) { return 16 / std::gcd(Nbt, 16u); }
+
+std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k) {
+    switch (k) {
+        case 1: return {(r + N - 1) % N, (r + 1) % N};
+        case 2: return {(r + 2) % N, (r + 2) % N};
+        case 3: return {(r + 1) % N, (r + N - 1) % N};
+        default: return {r, r};
+    }
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> step_runs(
+    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0, std::optional<uint32_t> Nt_) {
+    const auto [a, b] = step_blocks(r, k);
+    const uint32_t h = Nbt / 2;
+    const std::array<std::pair<uint32_t, uint32_t>, 2> full{{{a * Nbt, h}, {b * Nbt + h, h}}};
+    const uint32_t Nt = Nt_.value_or(Nbt - nt0);
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    uint32_t at = 0;
+    for (const auto& [r0, wd] : full) {
+        const uint32_t lo = std::max(nt0, at), hi = std::min(nt0 + Nt, at + wd);
+        if (lo < hi) {
+            out.emplace_back(r0 + lo - at, hi - lo);
+        }
+        at += wd;
+    }
+    return out;
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt) {
+    const auto [a, b] = step_blocks(r, k);
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    for (uint32_t c = 0; c < Nbt; c += 4) {
+        const uint32_t blk = c % 8 < 4 ? a : b;
+        const uint32_t t0 = blk * Nbt + c;
+        if (!out.empty() && out.back().first + out.back().second == t0) {
+            out.back().second += 4;
+        } else {
+            out.emplace_back(t0, 4);
+        }
+    }
+    return out;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::ccl

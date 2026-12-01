@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// ttnn.experimental.automatmul_*: the op's registered entry points (bound with ttnn::bind_function, as the other
+// experimental ops). The Python package ttnn.experimental.automatmul (ttnn/ttnn/_experimental/automatmul) is the
+// user-facing API over these: weight objects, argument checks and the torch-side weight split.
+//
+//   automatmul_prepare_weight / _swiglu_weight / _weight_dies / automatmul_wrap_weight: a weight in automatmul's layout
+//     (device tensor + AutomatmulWeightLayout: strips, die geometry, the per-weight plan cache)
+//   automatmul_matmul: y = act(a @ W), planned per call signature in C++ (cost models, the clock contour, the CB room
+//     the caller's L1 leaves), run by the program factories (BANDS, 2D, 1D, ROWS, L1S GATHER, the converted fallback)
+//   automatmul_mlp_call: the decode MLP (fused program or the split pair)
+//   automatmul_prepare_ag_weight / _ag_swiglu_weight / _rs_weight, automatmul_all_gather_matmul,
+//   automatmul_matmul_reduce_scatter: the fused collectives on the (1, 4) ring
+
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "ccl_ops.hpp"
+#include "device/automatmul_weight_layout.hpp"
+#include "ttnn/tensor/tensor.hpp"
+
+namespace tt::tt_metal::distributed {
+class MeshDevice;
+}
+
+namespace ttnn::operations::experimental {
+
+using AutomatmulLayout = std::shared_ptr<ttnn::experimental::prim::automatmul::WeightLayout>;
+using AutomatmulCollectiveWeight = std::shared_ptr<ttnn::experimental::automatmul::CollectiveWeight>;
+
+std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight(
+    tt::tt_metal::distributed::MeshDevice* device, const Tensor& host, tt::tt_metal::DataType dtype,
+    const std::string& fidelity);
+std::pair<Tensor, AutomatmulLayout> automatmul_prepare_swiglu_weight(
+    tt::tt_metal::distributed::MeshDevice* device, const Tensor& gate, const Tensor& up, tt::tt_metal::DataType dtype,
+    const std::string& fidelity);
+std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight_dies(
+    tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
+    const std::string& fidelity, bool pairs, uint32_t n_half);
+AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity);
+
+Tensor automatmul_matmul(
+    const Tensor& a,
+    const Tensor& w,
+    const AutomatmulLayout& layout,
+    const std::optional<std::string>& activation,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::optional<std::string>& plan,
+    const std::string& kernel_dir,
+    bool arg_tables);
+Tensor automatmul_mlp_call(
+    const Tensor& a,
+    const Tensor& w_gu,
+    const AutomatmulLayout& layout_gu,
+    const Tensor& w_dn,
+    const AutomatmulLayout& layout_dn,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<std::string>& plan,
+    const std::string& kernel_dir,
+    bool arg_tables);
+
+AutomatmulCollectiveWeight automatmul_prepare_ag_weight(
+    tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
+    const std::string& fidelity, uint32_t kbw, uint32_t ilv);
+AutomatmulCollectiveWeight automatmul_prepare_ag_swiglu_weight(
+    tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& gates, const std::vector<Tensor>& ups,
+    tt::tt_metal::DataType dtype, const std::string& fidelity, uint32_t kbw, uint32_t ilv);
+AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
+    tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
+    const std::string& fidelity);
+Tensor automatmul_all_gather_matmul(
+    const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& activation,
+    const std::optional<std::string>& path, const std::string& kernel_dir);
+Tensor automatmul_matmul_reduce_scatter(
+    const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& path,
+    const std::string& kernel_dir);
+
+}  // namespace ttnn::operations::experimental

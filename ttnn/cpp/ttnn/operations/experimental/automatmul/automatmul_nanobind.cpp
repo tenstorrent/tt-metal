@@ -1,0 +1,875 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "automatmul_nanobind.hpp"
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
+#include <nanobind/stl/array.h>
+#include <nanobind/stl/variant.h>
+
+#if __has_include(<tt-metalium/workload/legacy/program_descriptors.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#else
+#include <tt-metalium/program_descriptors.hpp>
+#endif
+
+#include "automatmul.hpp"
+#include "automatmul_ops.hpp"
+#include "device/amm_debug.hpp"
+#include "ttnn-nanobind/bind_function.hpp"
+#include "native_matmul.hpp"
+#include "ccl_ops.hpp"
+#include "die_contour.hpp"
+#include "device/model/planner.hpp"
+#include "weight_prep.hpp"
+#include "device/model/call_path.hpp"
+#include "device/amm_hw.hpp"
+#include "device/arg_tables.hpp"
+#include <nanobind/stl/map.h>
+#include "device/automatmul_program_factory.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
+#include <nanobind/stl/pair.h>
+
+namespace nb = nanobind;
+
+namespace ttnn::operations::experimental::automatmul::detail {
+
+namespace amm = ttnn::experimental::automatmul;
+namespace prim = ttnn::experimental::prim::automatmul;
+
+namespace {
+
+using CommonSlotTuple = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // kernel, index, io, offset
+using CoreSlotTuple = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;  // kernel, x, y, i, io, off
+
+amm::LaunchSpecs to_specs(const std::vector<std::shared_ptr<prim::LaunchSpec>>& v) {
+    return amm::LaunchSpecs(v.begin(), v.end());
+}
+
+std::string act_str(const std::optional<std::string>& a) { return a.value_or(std::string{}); }
+
+// CollectiveWeight._calls: a dict-like view of the planned calls (tests clear it; values() -> (key, call view))
+struct CclCallsView {
+    amm::CollectiveWeight* w = nullptr;
+};
+
+}  // namespace
+
+void bind_automatmul(nb::module_& mod) {
+    nb::class_<amm::CclLaunchInfo>(mod, "AutomatmulCclLaunch")
+        .def_ro("spmd", &amm::CclLaunchInfo::spmd)
+        .def_ro("core_slots", &amm::CclLaunchInfo::core_slots);
+    nb::class_<amm::CclCallInfo>(mod, "AutomatmulCclCall")
+        .def_ro("path", &amm::CclCallInfo::path)
+        .def_ro("program", &amm::CclCallInfo::program)
+        .def_ro("launchers", &amm::CclCallInfo::launchers);
+    nb::class_<CclCallsView>(mod, "AutomatmulCclCalls")
+        .def("clear", [](CclCallsView& v) { amm::ccl_clear_calls(*v.w); })
+        .def("values", [](CclCallsView& v) { return amm::ccl_calls(*v.w); })
+        .def("keys",
+             [](CclCallsView& v) {
+                 std::vector<std::string> k;
+                 for (const auto& [key, ci] : amm::ccl_calls(*v.w)) {
+                     k.push_back(key);
+                 }
+                 return k;
+             })
+        .def("__len__", [](CclCallsView& v) { return v.w->calls.size(); });
+    nb::class_<prim::LaunchSpec>(
+        mod,
+        "AutomatmulLaunchSpec",
+        R"doc(One planned automatmul program: the descriptor the Python builder made and where the io addresses
+        (0 activation, 1 weight, 2 output) go. Built once per call signature.)doc")
+        .def(
+            "__init__",
+            [](prim::LaunchSpec* self,
+               const tt::tt_metal::ProgramDescriptor& program,
+               const std::vector<CommonSlotTuple>& common_slots,
+               const std::vector<CoreSlotTuple>& core_slots) {
+                std::vector<prim::CommonSlot> cs;
+                cs.reserve(common_slots.size());
+                for (const auto& [k, i, io, off] : common_slots) {
+                    cs.push_back(prim::CommonSlot{.kernel = k, .index = i, .io = io, .offset = off});
+                }
+                std::vector<prim::CoreSlot> ps;
+                ps.reserve(core_slots.size());
+                for (const auto& [k, x, y, i, io, off] : core_slots) {
+                    ps.push_back(prim::CoreSlot{
+                        .kernel = k, .core = tt::tt_metal::CoreCoord{x, y}, .index = i, .io = io, .offset = off});
+                }
+                new (self) prim::LaunchSpec(program, std::move(cs), std::move(ps));
+            },
+            nb::arg("program_descriptor"),
+            nb::arg("common_slots"),
+            nb::arg("core_slots"))
+        .def_prop_ro("hash", [](const prim::LaunchSpec& s) { return s.hash; })
+        .def_prop_ro("num_common_slots", [](const prim::LaunchSpec& s) { return s.common_slots.size(); })
+        .def_prop_ro("num_core_slots", [](const prim::LaunchSpec& s) { return s.core_slots.size(); });
+
+    nb::class_<amm::Handle>(
+        mod,
+        "AutomatmulHandle",
+        R"doc(Per-weight cache of planned calls. run() is the whole per-call path of a planned signature.)doc")
+        .def(nb::init<>())
+        .def(
+            "run",
+            [](amm::Handle& h,
+               const Tensor& a,
+               const Tensor& w,
+               const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+               const std::optional<std::string>& activation,
+               const std::optional<tt::tt_metal::DataType>& dtype,
+               const std::optional<Tensor>& output_tensor) {
+                return h.run(a, w, memory_config, act_str(activation), dtype, output_tensor);
+            },
+            nb::arg("a"),
+            nb::arg("w"),
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("activation") = nb::none(),
+            nb::arg("dtype") = nb::none(),
+            nb::arg("output_tensor") = nb::none())
+        .def(
+            "insert",
+            [](amm::Handle& h,
+               const Tensor& a,
+               const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+               bool preallocated,
+               const std::optional<std::string>& activation,
+               const std::optional<tt::tt_metal::DataType>& dtype,
+               const std::vector<std::shared_ptr<prim::LaunchSpec>>& launches,
+               const tt::tt_metal::TensorSpec& out_spec) {
+                h.insert(
+                    amm::make_key(a, memory_config, preallocated, act_str(activation), dtype),
+                    to_specs(launches),
+                    out_spec);
+            },
+            nb::arg("a"),
+            nb::arg("memory_config"),
+            nb::arg("preallocated"),
+            nb::arg("activation"),
+            nb::arg("dtype"),
+            nb::arg("launches"),
+            nb::arg("out_spec"))
+        .def("clear", &amm::Handle::clear)
+        .def("__len__", &amm::Handle::size);
+
+    mod.def(
+        "automatmul_launch",
+        [](const Tensor& a,
+           const Tensor& w,
+           const std::vector<std::shared_ptr<prim::LaunchSpec>>& launches,
+           const tt::tt_metal::TensorSpec& out_spec,
+           const std::optional<Tensor>& output_tensor) {
+            return amm::launch(a, w, to_specs(launches), out_spec, output_tensor);
+        },
+        nb::arg("a"),
+        nb::arg("w"),
+        nb::arg("launches"),
+        nb::arg("out_spec"),
+        nb::arg("output_tensor") = nb::none(),
+        R"doc(Run planned programs (a list of AutomatmulLaunchSpec) into a new (or the given) output.)doc");
+
+    nb::class_<prim::AutomatmulBandsProgramConfig>(
+        mod,
+        "AutomatmulBandsProgramConfig",
+        R"doc(BANDS(P, cs, ks) program config: row bands P, cores per strip cs, K split ks, activation tile height,
+        NoC swap, activation sender groups ("onerect" | "split" | "aside"), compact decode block, optional smaller CB
+        budget (KB).)doc")
+        .def(
+            "__init__",
+            [](prim::AutomatmulBandsProgramConfig* self,
+               uint32_t P,
+               uint32_t cs,
+               uint32_t ks,
+               uint32_t tile_h,
+               bool swap,
+               const std::string& act,
+               bool compact,
+               std::optional<uint32_t> l1b_kb) {
+                new (self) prim::AutomatmulBandsProgramConfig{};
+                self->P = P;
+                self->cs = cs;
+                self->ks = ks;
+                self->tile_h = tile_h;
+                self->swap = swap;
+                self->act = act == "aside" ? prim::BandsActGroups::Aside
+                                           : (act == "split" ? prim::BandsActGroups::Split : prim::BandsActGroups::OneRect);
+                self->compact = compact;
+                self->l1b_kb = l1b_kb;
+            },
+            nb::arg("P") = 1,
+            nb::arg("cs") = 1,
+            nb::arg("ks") = 1,
+            nb::arg("tile_h") = 32,
+            nb::arg("swap") = false,
+            nb::arg("act") = "onerect",
+            nb::arg("compact") = false,
+            nb::arg("l1b_kb") = nb::none())
+        .def_rw("P", &prim::AutomatmulBandsProgramConfig::P)
+        .def_rw("cs", &prim::AutomatmulBandsProgramConfig::cs)
+        .def_rw("ks", &prim::AutomatmulBandsProgramConfig::ks)
+        .def_rw("tile_h", &prim::AutomatmulBandsProgramConfig::tile_h)
+        .def_rw("swap", &prim::AutomatmulBandsProgramConfig::swap)
+        .def_rw("compact", &prim::AutomatmulBandsProgramConfig::compact)
+        .def_rw("l1b_kb", &prim::AutomatmulBandsProgramConfig::l1b_kb);
+
+    nb::class_<prim::Automatmul2DChunk>(
+        mod,
+        "Automatmul2DChunk",
+        R"doc(One program of a 2D multicast call: output block (Mt, Nt) at (mt0, nt0), K block ibw, subblock
+        (sub_h, sub_w) with an optional remainder width, per-core block (pcm, pcn), packer L1 accumulation, the in1
+        read-ahead, the CB budget and the in0 sender ("tt" | "amm").)doc")
+        .def(
+            "__init__",
+            [](prim::Automatmul2DChunk* self, uint32_t Mt, uint32_t Nt, uint32_t mt0, uint32_t nt0, uint32_t ibw,
+               uint32_t sub_h, uint32_t sub_w, uint32_t rem, uint32_t pcm, uint32_t pcn, bool l1acc, bool read_ahead,
+               uint32_t cb_budget, const std::string& in0, bool tr, uint32_t nob, uint32_t nobw) {
+                new (self) prim::Automatmul2DChunk{
+                    Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0 == "amm", tr,
+                    nob, nobw};
+            },
+            nb::arg("Mt"), nb::arg("Nt"), nb::arg("mt0") = 0, nb::arg("nt0") = 0, nb::arg("ibw"), nb::arg("sub_h"),
+            nb::arg("sub_w"), nb::arg("rem") = 0, nb::arg("pcm"), nb::arg("pcn"), nb::arg("l1acc") = true,
+            nb::arg("read_ahead") = false, nb::arg("cb_budget") = 1400 * 1024, nb::arg("in0") = "tt", nb::arg("tr") = false,
+            nb::arg("nob") = 1, nb::arg("nobw") = 1);
+
+    nb::class_<prim::WeightLayout>(
+        mod,
+        "AutomatmulWeightLayout",
+        R"doc(A prepared weight's strip layout and die geometry (what the C++ program factories read).)doc")
+        .def(
+            "__init__",
+            [](prim::WeightLayout* self,
+               uint32_t K,
+               uint32_t N,
+               uint32_t Kt,
+               uint32_t Nt,
+               const std::string& wdtype,
+               const std::string& fidelity,
+               uint32_t tb,
+               bool pairs,
+               uint32_t n_half,
+               uint32_t out_perm,
+               uint32_t kt8,
+               uint32_t kr,
+               uint32_t gx,
+               uint32_t gy,
+               const std::vector<std::array<uint32_t, 6>>& co,
+               const std::vector<std::array<uint32_t, 4>>& readers,
+               const std::vector<std::array<uint32_t, 6>>& strips) {
+                new (self) prim::WeightLayout{};
+                self->K = K;
+                self->N = N;
+                self->Kt = Kt;
+                self->Nt = Nt;
+                self->wdtype = wdtype == "bfloat16" ? prim::WeightDtype::BF16
+                                                    : (wdtype == "bfloat4_b" ? prim::WeightDtype::BF4 : prim::WeightDtype::BF8);
+                self->fidelity = fidelity == "HiFi4" ? prim::Fidelity::HiFi4
+                                                     : (fidelity == "HiFi2" ? prim::Fidelity::HiFi2 : prim::Fidelity::LoFi);
+                self->tb = tb;
+                self->pairs = pairs;
+                self->n_half = n_half;
+                self->out_perm = out_perm;
+                self->kt8 = kt8;
+                self->kr = kr;
+                self->gx = gx;
+                self->gy = gy;
+                for (const auto& c : co) {
+                    self->co[{c[0], c[1]}] = {c[2], c[3], c[4], c[5]};
+                }
+                self->readers = readers;
+                for (const auto& st : strips) {
+                    self->strips.push_back(prim::Strip{st[0], st[1], st[2], st[3], st[4], st[5]});
+                }
+            },
+            nb::arg("K"), nb::arg("N"), nb::arg("Kt"), nb::arg("Nt"), nb::arg("wdtype"), nb::arg("fidelity"),
+            nb::arg("tb"), nb::arg("pairs"), nb::arg("n_half"), nb::arg("out_perm"), nb::arg("kt8"), nb::arg("kr"),
+            nb::arg("gx"), nb::arg("gy"), nb::arg("co"), nb::arg("readers"), nb::arg("strips"))
+        .def_prop_ro("content_hash", &prim::WeightLayout::content_hash)
+        .def_ro("K", &prim::WeightLayout::K)
+        .def_ro("N", &prim::WeightLayout::N)
+        .def_ro("Kt", &prim::WeightLayout::Kt)
+        .def_ro("Nt", &prim::WeightLayout::Nt)
+        .def_ro("tb", &prim::WeightLayout::tb)
+        .def_ro("pairs", &prim::WeightLayout::pairs)
+        .def_ro("n_half", &prim::WeightLayout::n_half)
+        .def_ro("out_perm", &prim::WeightLayout::out_perm)
+        .def_ro("gx", &prim::WeightLayout::gx)
+        .def_ro("gy", &prim::WeightLayout::gy)
+        .def_ro("readers", &prim::WeightLayout::readers)
+        .def_prop_ro(
+            "co",
+            [](const prim::WeightLayout& w) {
+                std::vector<std::array<uint32_t, 6>> v;
+                for (const auto& [c, x] : w.co) {
+                    v.push_back({c.first, c.second, x[0], x[1], x[2], x[3]});
+                }
+                return v;
+            })
+        .def_prop_ro("strips", [](const prim::WeightLayout& w) {
+            std::vector<std::array<uint32_t, 6>> v;
+            for (const auto& s : w.strips) {
+                v.push_back({s.bank, s.j, s.w, s.c0, s.off_tiles, s.row_stride});
+            }
+            return v;
+        });
+
+    mod.def(
+        "automatmul_bands",
+        [](const Tensor& a,
+           const Tensor& w,
+           const std::shared_ptr<prim::WeightLayout>& layout,
+           const prim::AutomatmulBandsProgramConfig& config,
+           const std::optional<std::string>& activation,
+           const std::optional<tt::tt_metal::DataType>& dtype,
+           const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+           std::optional<uint32_t> cb_room,
+           const std::string& kernel_dir,
+           const std::optional<Tensor>& output_tensor,
+           bool arg_tables) {
+            const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
+            return amm::automatmul_bands(
+                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                cb_room, kernel_dir, output_tensor, arg_tables);
+        },
+        nb::arg("a"),
+        nb::arg("w"),
+        nb::arg("layout"),
+        nb::arg("config"),
+        nb::arg("activation") = nb::none(),
+        nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("cb_room") = nb::none(),
+        nb::arg("kernel_dir") = "",
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("arg_tables") = true,
+        R"doc(The BANDS program built by the C++ factory from a program config.)doc");
+
+    nb::class_<prim::MeshLaunchSpec>(
+        mod,
+        "AutomatmulMeshLaunchSpec",
+        R"doc(Per-die planned programs of one call: [(ttnn.MeshCoordinateRange, AutomatmulLaunchSpec), ...].)doc")
+        .def(
+            "__init__",
+            [](prim::MeshLaunchSpec* self,
+               const std::vector<std::pair<ttnn::MeshCoordinateRange, std::shared_ptr<prim::LaunchSpec>>>& programs) {
+                std::vector<std::pair<ttnn::MeshCoordinateRange, std::shared_ptr<const prim::LaunchSpec>>> p(
+                    programs.begin(), programs.end());
+                new (self) prim::MeshLaunchSpec(std::move(p));
+            },
+            nb::arg("programs"))
+        .def_prop_ro("hash", [](const prim::MeshLaunchSpec& s) { return s.hash; });
+
+    mod.def(
+        "automatmul_mesh_launch",
+        [](const Tensor& a, const Tensor& w, const prim::MeshLaunchSpec& spec, const tt::tt_metal::TensorSpec& out_spec,
+           const std::optional<Tensor>& output_tensor) {
+            Tensor out = output_tensor.has_value() ? *output_tensor : ttnn::create_device_tensor(out_spec, a.device());
+            return ttnn::prim::automatmul_mesh_launch(a, w, out, spec);
+        },
+        nb::arg("a"),
+        nb::arg("w"),
+        nb::arg("spec"),
+        nb::arg("out_spec"),
+        nb::arg("output_tensor") = nb::none(),
+        R"doc(Run per-die planned programs (the fused collectives' launch) into a new (or the given) output.)doc");
+
+    mod.def(
+        "automatmul_2d",
+        [](const Tensor& a,
+           const Tensor& w,
+           const std::shared_ptr<prim::WeightLayout>& layout,
+           const std::vector<prim::Automatmul2DChunk>& chunks,
+           const std::optional<std::string>& activation,
+           const std::optional<tt::tt_metal::DataType>& dtype,
+           const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+           std::optional<uint32_t> cb_room,
+           const std::string& kernel_dir,
+           const std::optional<Tensor>& output_tensor,
+           bool arg_tables) {
+            const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
+            return amm::automatmul_2d(
+                a, w, layout, chunks, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                cb_room, kernel_dir, output_tensor, arg_tables);
+        },
+        nb::arg("a"),
+        nb::arg("w"),
+        nb::arg("layout"),
+        nb::arg("chunks"),
+        nb::arg("activation") = nb::none(),
+        nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("cb_room") = nb::none(),
+        nb::arg("kernel_dir") = "",
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("arg_tables") = true,
+        R"doc(A 2D multicast call (its chunks as consecutive programs) built by the C++ factory.)doc");
+
+    nb::class_<prim::AutomatmulRowsProgramConfig>(
+        mod, "AutomatmulRowsProgramConfig", R"doc(ROWS program config (read-ahead depths of the debug hooks).)doc")
+        .def(
+            "__init__",
+            [](prim::AutomatmulRowsProgramConfig* self, uint32_t act_ra, uint32_t wdist_ra) {
+                new (self) prim::AutomatmulRowsProgramConfig{act_ra, wdist_ra};
+            },
+            nb::arg("act_ra") = 1,
+            nb::arg("wdist_ra") = 0)
+        .def_rw("act_ra", &prim::AutomatmulRowsProgramConfig::act_ra)
+        .def_rw("wdist_ra", &prim::AutomatmulRowsProgramConfig::wdist_ra);
+
+    mod.def(
+        "automatmul_rows",
+        [](const Tensor& a,
+           const Tensor& w,
+           const std::shared_ptr<prim::WeightLayout>& layout,
+           const prim::AutomatmulRowsProgramConfig& config,
+           const std::optional<std::string>& activation,
+           const std::optional<tt::tt_metal::DataType>& dtype,
+           const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+           std::optional<uint32_t> cb_room,
+           const std::string& kernel_dir,
+           const std::optional<Tensor>& output_tensor,
+           bool arg_tables) {
+            const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
+            return amm::automatmul_rows(
+                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                cb_room, kernel_dir, output_tensor, arg_tables);
+        },
+        nb::arg("a"),
+        nb::arg("w"),
+        nb::arg("layout"),
+        nb::arg("config"),
+        nb::arg("activation") = nb::none(),
+        nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("cb_room") = nb::none(),
+        nb::arg("kernel_dir") = "",
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("arg_tables") = true,
+        R"doc(A ROWS call built by the C++ factory.)doc");
+
+    nb::class_<prim::AutomatmulGatherProgramConfig>(
+        mod, "AutomatmulGatherProgramConfig",
+        R"doc(L1S GATHER config: a BANDS config whose activation is read from a sharded L1 input.)doc")
+        .def(
+            "__init__",
+            [](prim::AutomatmulGatherProgramConfig* self, const prim::AutomatmulBandsProgramConfig& bands,
+               std::optional<uint32_t> s_force) { new (self) prim::AutomatmulGatherProgramConfig{bands, s_force}; },
+            nb::arg("bands"),
+            nb::arg("s_force") = nb::none());
+
+    mod.def(
+        "automatmul_gather",
+        [](const Tensor& a,
+           const Tensor& w,
+           const std::shared_ptr<prim::WeightLayout>& layout,
+           const prim::AutomatmulGatherProgramConfig& config,
+           const std::optional<std::string>& activation,
+           const std::optional<tt::tt_metal::DataType>& dtype,
+           const tt::tt_metal::MemoryConfig& memory_config,
+           std::optional<uint32_t> cb_room,
+           const std::string& kernel_dir,
+           const std::optional<Tensor>& output_tensor,
+           bool arg_tables) {
+            return amm::automatmul_gather(
+                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32,
+                memory_config, cb_room, kernel_dir, output_tensor, arg_tables);
+        },
+        nb::arg("a"),
+        nb::arg("w"),
+        nb::arg("layout"),
+        nb::arg("config"),
+        nb::arg("activation") = nb::none(),
+        nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config"),
+        nb::arg("cb_room") = nb::none(),
+        nb::arg("kernel_dir") = "",
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("arg_tables") = true,
+        R"doc(An L1S GATHER call (sharded L1 input / output) built by the C++ factory.)doc");
+
+    nb::class_<prim::Automatmul1DProgramConfig>(
+        mod, "Automatmul1DProgramConfig",
+        R"doc(1D activation-multicast config (_mode1d's cfg: per-core width pcn, K block ibw, subblock, CB slots, in0
+        sender, sender corner, slice placement "blind" | "near" | "rows", and the die geometry it was placed on).)doc")
+        .def(
+            "__init__",
+            [](prim::Automatmul1DProgramConfig* self, uint32_t Mt, uint32_t pcn, uint32_t ibw, uint32_t sub_h,
+               uint32_t sub_w, uint32_t nslot0, uint32_t nslot1, const std::string& in0, bool corner,
+               const std::string& place, int east_anchor, uint32_t geo_gx, uint32_t geo_gy,
+               const std::vector<int>& phys_x, bool w_interleaved) {
+                new (self) prim::Automatmul1DProgramConfig{};
+                self->w_interleaved = w_interleaved;
+                self->Mt = Mt;
+                self->pcn = pcn;
+                self->ibw = ibw;
+                self->sub_h = sub_h;
+                self->sub_w = sub_w;
+                self->nslot0 = nslot0;
+                self->nslot1 = nslot1;
+                self->in0_amm = in0 == "amm";
+                self->corner = corner;
+                self->place = place == "rows" ? prim::Placement1D::Rows
+                                              : (place == "near" ? prim::Placement1D::Near : prim::Placement1D::Blind);
+                self->east_anchor = east_anchor;
+                self->geo_gx = geo_gx;
+                self->geo_gy = geo_gy;
+                self->phys_x = phys_x;
+            },
+            nb::arg("Mt"), nb::arg("pcn"), nb::arg("ibw"), nb::arg("sub_h"), nb::arg("sub_w"), nb::arg("nslot0"),
+            nb::arg("nslot1"), nb::arg("in0") = "tt", nb::arg("corner") = true, nb::arg("place") = "blind",
+            nb::arg("east_anchor") = 6, nb::arg("geo_gx") = 11, nb::arg("geo_gy") = 10,
+            nb::arg("phys_x") = std::vector<int>{}, nb::arg("w_interleaved") = false);
+
+    mod.def(
+        "automatmul_1d",
+        [](const Tensor& a,
+           const Tensor& w,
+           const std::shared_ptr<prim::WeightLayout>& layout,
+           const prim::Automatmul1DProgramConfig& config,
+           const std::optional<std::string>& activation,
+           const std::optional<tt::tt_metal::DataType>& dtype,
+           const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+           std::optional<uint32_t> cb_room,
+           const std::string& kernel_dir,
+           const std::optional<Tensor>& output_tensor,
+           bool arg_tables) {
+            const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
+            return amm::automatmul_1d(
+                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                cb_room, kernel_dir, output_tensor, arg_tables);
+        },
+        nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("config"), nb::arg("activation") = nb::none(),
+        nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("cb_room") = nb::none(),
+        nb::arg("kernel_dir") = "", nb::arg("output_tensor") = nb::none(), nb::arg("arg_tables") = true,
+        R"doc(A 1D call built by the C++ factory.)doc");
+
+    nb::class_<prim::AutomatmulMlpProgramConfig>(
+        mod, "AutomatmulMlpProgramConfig",
+        R"doc(The fused decode MLP's config (_mlp's plan: each phase's BANDS P1 config and CB room).)doc")
+        .def(
+            "__init__",
+            [](prim::AutomatmulMlpProgramConfig* self, const prim::AutomatmulBandsProgramConfig& phase_a,
+               const prim::AutomatmulBandsProgramConfig& phase_b, uint32_t room_a, uint32_t room_b) {
+                new (self) prim::AutomatmulMlpProgramConfig{};
+                self->phase_a = phase_a;
+                self->phase_b = phase_b;
+                self->room_a = room_a;
+                self->room_b = room_b;
+            },
+            nb::arg("phase_a"), nb::arg("phase_b"), nb::arg("room_a"), nb::arg("room_b"));
+
+    mod.def(
+        "automatmul_mlp",
+        [](const Tensor& a,
+           const Tensor& w_gu,
+           const Tensor& w_dn,
+           const std::shared_ptr<prim::WeightLayout>& layout_gu,
+           const std::shared_ptr<prim::WeightLayout>& layout_dn,
+           const prim::AutomatmulMlpProgramConfig& config,
+           const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+           const std::string& kernel_dir,
+           const std::optional<Tensor>& output_tensor,
+           bool arg_tables) {
+            const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
+            return amm::automatmul_mlp(
+                a, w_gu, w_dn, layout_gu, layout_dn, config, bt, kernel_dir, output_tensor, arg_tables);
+        },
+        nb::arg("a"), nb::arg("w_gu"), nb::arg("w_dn"), nb::arg("layout_gu"), nb::arg("layout_dn"), nb::arg("config"),
+        nb::arg("memory_config") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("output_tensor") = nb::none(),
+        nb::arg("arg_tables") = true,
+        R"doc(The fused decode MLP built by the C++ factory (io [x, W_gu, W_down, hidden, y]).)doc");
+
+    mod.def(
+        "automatmul_debug_from_vector",
+        [](const Tensor& host, tt::tt_metal::DataType dtype) {
+            using namespace tt::tt_metal;
+            const TensorSpec spec(host.logical_shape(), TensorLayout(dtype, PageConfig(Layout::TILE), MemoryConfig{}));
+            return Tensor::from_vector(host.to_vector<float>(), spec);
+        },
+        nb::arg("host"), nb::arg("dtype"), R"doc(Debug: a host float32 tensor through Tensor::from_vector (C++ prep's path).)doc");
+    mod.def(
+        "automatmul_debug_to_strips",
+        [](const std::shared_ptr<prim::WeightLayout>& lay, const Tensor& host) {
+            using namespace tt::tt_metal;
+            const auto v = amm::to_strips(*lay, host.to_vector<float>());
+            const uint32_t rows = v.size() / 32;
+            const TensorSpec spec(Shape({1, 1, rows, 32}), TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+            return Tensor::from_vector(v, spec);
+        },
+        nb::arg("layout"), nb::arg("host"));
+    mod.def(
+        "automatmul_cb_room",
+        [](tt::tt_metal::distributed::MeshDevice* device, uint32_t extra) {
+            return prim::cost::cb_room_from_allocator(device, extra);
+        },
+        nb::arg("device"), nb::arg("extra_per_bank") = 0);
+    // ---- the fused collectives (all_gather_matmul / matmul_reduce_scatter on the (1, 4) ring)
+    nb::class_<amm::CollectiveWeight>(mod, "AutomatmulCollectiveWeight",
+                                      R"doc(A per-die weight prepared for a fused collective (kind "ag" or "rs").)doc")
+        .def_ro("kind", &amm::CollectiveWeight::kind)
+        .def_ro("W", &amm::CollectiveWeight::W)
+        .def_ro("Ktl", &amm::CollectiveWeight::Ktl)
+        .def_ro("kbw", &amm::CollectiveWeight::kbw)
+        .def_ro("ilv", &amm::CollectiveWeight::ilv)
+        .def_ro("Nb", &amm::CollectiveWeight::Nb)
+        .def_prop_ro("layout", [](const amm::CollectiveWeight& w) {
+            return std::const_pointer_cast<prim::WeightLayout>(w.layout);
+        })
+        .def_prop_ro(
+            "_calls",
+            [](amm::CollectiveWeight& w) { return CclCallsView{&w}; },
+            nb::rv_policy::move,
+            R"doc(The planned calls (key -> (key, path / program / launchers)); clear() drops them.)doc");
+    mod.def(
+        "automatmul_input_tile_height",
+        [](const std::shared_ptr<prim::WeightLayout>& layout, uint32_t M) {
+            prim::cost::Planner pl(*layout, prim::cost::CostEpi{}, std::nullopt);
+            return pl.plan(M, std::nullopt, prim::cost::Force{}, false, false).first.tile_h;
+        },
+        nb::arg("layout"), nb::arg("M"), R"doc(The input tile height (8, 16 or 32) the planner prefers at M.)doc");
+    mod.def(
+        "automatmul_new_device",
+        [](tt::tt_metal::distributed::MeshDevice* device) { return amm::new_device(device); }, nb::arg("device"),
+        R"doc(Per-device setup (the dies' clock contour, the table store): -> (contour key, measured contour in use).)doc");
+    mod.def(
+        "automatmul_ccl_prices",
+        [](amm::CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
+            return amm::ccl_prices(w, S, activation);
+        },
+        nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
+    mod.def("automatmul_ccl_path", &amm::ccl_path, nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
+
+    mod.def(
+        "automatmul_matmul_stats",
+        []() {
+            const auto s = amm::matmul_stats();
+            return std::map<std::string, uint64_t>{{"calls", s.calls}, {"planned", s.planned}, {"replanned", s.replanned}};
+        });
+    mod.def("automatmul_clear_plans", &amm::clear_plans);
+
+    mod.def(
+        "automatmul_argtab_reserve",
+        [](tt::tt_metal::distributed::MeshDevice* device) { prim::argtab::Store::of(device).reserve(); },
+        nb::arg("device"),
+        R"doc(Make the device's arg-table store's first chunk now (call while L1 is empty, e.g. right after opening the
+        device, so it sits at the top of L1; a chunk made later below the caller's L1 tensors is refused (N13) and every
+        kernel then keeps per-core runtime args).)doc");
+    mod.def(
+        "automatmul_argtab_stats",
+        [](tt::tt_metal::distributed::MeshDevice* device) {
+            const auto c = prim::argtab::convert_stats();
+            auto& s = prim::argtab::Store::of(device);
+            return std::map<std::string, uint64_t>{
+                {"converted", c.converted},
+                {"kept_unwrappable", c.kept_unwrappable},
+                {"kept_store", c.kept_store},
+                {"chunks", s.chunks()},
+                {"refused_n13", s.refused_n13()},
+                {"broken", s.broken() ? 1u : 0u},
+                {"bytes_per_core", s.bytes_per_core()},
+                {"used_bytes_per_core", s.used_bytes_per_core()}};
+        },
+        nb::arg("device"),
+        R"doc(Arg-table conversion counters of this process and the device's store (chunks, N13 refusals, bytes).)doc");
+
+    mod.def(
+        "automatmul_native_descriptor",
+        [](const Tensor& a,
+           const Tensor& w,
+           const Tensor& output,
+           const std::shared_ptr<prim::WeightLayout>& layout,
+           const std::variant<
+               prim::AutomatmulBandsProgramConfig,
+               prim::Automatmul2DChunk,
+               prim::AutomatmulRowsProgramConfig,
+               prim::Automatmul1DProgramConfig>& config,
+           const std::optional<std::string>& activation,
+           const std::optional<tt::tt_metal::DataType>& dtype,
+           std::optional<uint32_t> cb_room,
+           const std::string& kernel_dir) {
+            prim::NativeLaunch L;
+            std::visit([&](const auto& c) { L.config = c; }, config);
+            L.weight = layout;
+            L.weight_hash = layout->content_hash();
+            L.epi.fp32_out = dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32;
+            L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), L.epi.fp32_out);
+            L.cb_room = cb_room;
+            L.kernel_dir = kernel_dir;
+            return prim::native_descriptor(L, prim::AutomatmulInputs{a, w, output}, output).program;
+        },
+        nb::arg("a"),
+        nb::arg("w"),
+        nb::arg("output"),
+        nb::arg("layout"),
+        nb::arg("config"),
+        nb::arg("activation") = nb::none(),
+        nb::arg("dtype") = nb::none(),
+        nb::arg("cb_room") = nb::none(),
+        nb::arg("kernel_dir") = "",
+        R"doc(The program a C++ factory builds for these tensors (before the arg-table conversion): on-device parity of
+        compile-time args, defines and CBs against the Python builders.)doc");
+
+    mod.def("automatmul_generation", &amm::generation);
+    mod.def("automatmul_bump_generation", &amm::bump_generation);
+
+    // ---- the registered ops (ttnn.experimental.automatmul_*): the package ttnn.experimental.automatmul calls these
+    namespace ops = ttnn::operations::experimental;
+    ttnn::bind_function<"automatmul_prepare_weight", "ttnn.experimental.">(
+        mod,
+        R"doc(A host float32 [K, N] weight -> (device weight in automatmul's strip layout, AutomatmulWeightLayout).)doc",
+        &ops::automatmul_prepare_weight, nb::arg("device"), nb::arg("host"), nb::arg("dtype"),
+        nb::arg("fidelity") = "LoFi");
+    ttnn::bind_function<"automatmul_prepare_swiglu_weight", "ttnn.experimental.">(
+        mod, R"doc(Host float32 gate / up [K, n] -> (paired device weight, layout) for activation="swiglu".)doc",
+        &ops::automatmul_prepare_swiglu_weight, nb::arg("device"), nb::arg("gate"), nb::arg("up"), nb::arg("dtype"),
+        nb::arg("fidelity") = "LoFi");
+    ttnn::bind_function<"automatmul_prepare_weight_dies", "ttnn.experimental.">(
+        mod,
+        R"doc(One host float32 [K, N] weight per die (a paired SwiGLU weight: pairs, n_half) -> (device weight, layout).)doc",
+        &ops::automatmul_prepare_weight_dies, nb::arg("mesh"), nb::arg("per_die"), nb::arg("dtype"),
+        nb::arg("fidelity") = "LoFi", nb::arg("pairs") = false, nb::arg("n_half") = 0);
+    ttnn::bind_function<"automatmul_wrap_weight", "ttnn.experimental.">(
+        mod,
+        R"doc(The layout of a ttnn weight read in place (DRAM WIDTH_SHARDED, or DRAM interleaved with N a multiple of 256).)doc",
+        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2");
+    ttnn::bind_function<"automatmul_matmul", "ttnn.experimental.">(
+        mod,
+        R"doc(y = act(a @ W), planned by the C++ planner (cost models, the clock contour, CB room from the allocator) and
+        run by the C++ program factories; the plan of a call signature is cached on the weight. activation: a name or
+        "KEY:op:p0:p1:p2"; dtype: None / bfloat16 / float32; plan: None, "2D", "BANDS", "1D", "ROWS",
+        "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]".)doc",
+        &ops::automatmul_matmul, nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("activation") = nb::none(),
+        nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
+        nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true);
+    ttnn::bind_function<"automatmul_mlp_call", "ttnn.experimental.">(
+        mod, R"doc(The decode MLP: the fused program with plan="fused", else the split pair (SwiGLU into L1, then down).)doc",
+        &ops::automatmul_mlp_call, nb::arg("a"), nb::arg("w_gu"), nb::arg("layout_gu"), nb::arg("w_dn"),
+        nb::arg("layout_dn"), nb::arg("memory_config") = nb::none(), nb::arg("plan") = nb::none(),
+        nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true);
+    ttnn::bind_function<"automatmul_prepare_ag_weight", "ttnn.experimental.">(
+        mod, R"doc(all_gather_matmul's weight: per_die[r] host float32 [K, N'] (K = 4 x the slice), natural K order.)doc",
+        &ops::automatmul_prepare_ag_weight, nb::arg("mesh"), nb::arg("per_die"), nb::arg("dtype"),
+        nb::arg("fidelity") = "LoFi", nb::arg("kbw") = 0, nb::arg("ilv") = 2);
+    ttnn::bind_function<"automatmul_prepare_ag_swiglu_weight", "ttnn.experimental.">(
+        mod, R"doc(all_gather_matmul's paired SwiGLU weight: per-die gates and ups, host float32 [K, n'].)doc",
+        &ops::automatmul_prepare_ag_swiglu_weight, nb::arg("mesh"), nb::arg("gates"), nb::arg("ups"), nb::arg("dtype"),
+        nb::arg("fidelity") = "LoFi", nb::arg("kbw") = 0, nb::arg("ilv") = 2);
+    ttnn::bind_function<"automatmul_prepare_rs_weight", "ttnn.experimental.">(
+        mod, R"doc(matmul_reduce_scatter's weight: per_die[r] the row-parallel shard, host float32 [K_r, N].)doc",
+        &ops::automatmul_prepare_rs_weight, nb::arg("mesh"), nb::arg("per_die"), nb::arg("dtype"),
+        nb::arg("fidelity") = "LoFi");
+    ttnn::bind_function<"automatmul_all_gather_matmul", "ttnn.experimental.">(
+        mod, R"doc(y_r = act(gather(x) @ W_r) on the (1, 4) ring; path: None (priced), "fused" or "split".)doc",
+        &ops::automatmul_all_gather_matmul, nb::arg("x"), nb::arg("w"), nb::arg("activation") = nb::none(),
+        nb::arg("path") = nb::none(), nb::arg("kernel_dir") = "");
+    ttnn::bind_function<"automatmul_matmul_reduce_scatter", "ttnn.experimental.">(
+        mod,
+        R"doc(out_r = columns r of sum_q x_q @ W_q on the (1, 4) ring; path: None (priced), "decoupled", "fused" or "split".)doc",
+        &ops::automatmul_matmul_reduce_scatter, nb::arg("x"), nb::arg("w"), nb::arg("path") = nb::none(),
+        nb::arg("kernel_dir") = "");
+
+    // ---- introspection and experiment hooks (the package's weight objects, _debug, _ccl)
+    mod.def(
+        "automatmul_debug_set",
+        [](const std::map<std::string, std::string>& hooks) { prim::debug::set(hooks); }, nb::arg("hooks"),
+        R"doc(Replace the C++ op's debug hook table (automatmul._debug.force); bump the generation after it.)doc");
+    mod.def("automatmul_debug_get", [](const std::string& n) { return prim::debug::get(n); }, nb::arg("name"));
+    mod.def(
+        "automatmul_last_info",
+        [](const std::shared_ptr<prim::WeightLayout>& layout) -> nb::object {
+            const auto ci = amm::last_info(*layout);
+            if (!ci) {
+                return nb::none();
+            }
+            nb::dict d;
+            d["mode"] = ci->mode;
+            if (ci->t_us > 0) {
+                d["t_us"] = ci->t_us;
+            }
+            auto put = [&d](const char* k, const auto& v) {
+                if (v.has_value()) {
+                    d[k] = *v;
+                }
+            };
+            put("P", ci->P);
+            put("cs", ci->cs);
+            put("ks", ci->ks);
+            put("tile_h", ci->tile_h);
+            put("wslot", ci->wslot);
+            put("m_r", ci->m_r);
+            put("kb", ci->kb);
+            put("NB", ci->NB);
+            put("chunks", ci->chunks);
+            put("pcn", ci->pcn);
+            put("ibw", ci->ibw);
+            put("cores", ci->cores);
+            put("S", ci->s_force);
+            put("spill", ci->spill);
+            put("half32", ci->half32);
+            put("corner", ci->corner);
+            put("swap", ci->swap);
+            put("compact", ci->compact);
+            put("in0", ci->in0);
+            put("place", ci->place);
+            put("w_read", ci->w_read);
+            put("act_groups", ci->act_groups);
+            if (ci->sub) {
+                d["sub"] = nb::make_tuple(ci->sub->first, ci->sub->second);
+            }
+            return d;
+        },
+        nb::arg("layout"), R"doc(What the last call on this weight ran (mode and configuration), or None.)doc");
+    mod.def(
+        "automatmul_plan",
+        [](const std::shared_ptr<prim::WeightLayout>& layout, uint32_t M, std::optional<uint32_t> th,
+           const std::optional<std::string>& force, bool in_l1, bool out_l1, const std::optional<std::string>& activation,
+           bool fp32_out, std::optional<uint32_t> cb_room) {
+            const auto [pick, cands] = amm::plan_info(*layout, M, th, force, in_l1, out_l1, activation, fp32_out, cb_room);
+            auto dict = [](const amm::PlanInfo& p) {
+                nb::dict d;
+                d["mode"] = p.mode;
+                d["t_us"] = p.t_us;
+                d["tile_h"] = p.tile_h;
+                d["Mt"] = p.Mt;
+                d["blocks"] = p.blocks;
+                d["P"] = p.P;
+                d["s"] = p.P;
+                d["cs"] = p.cs;
+                d["ks"] = p.ks;
+                return d;
+            };
+            nb::list cs;
+            for (const auto& c : cands) {
+                cs.append(dict(c));
+            }
+            return nb::make_tuple(dict(pick), cs);
+        },
+        nb::arg("layout"), nb::arg("M"), nb::arg("th") = 32, nb::arg("force") = nb::none(), nb::arg("in_l1") = false,
+        nb::arg("out_l1") = false, nb::arg("activation") = nb::none(), nb::arg("fp32_out") = false,
+        nb::arg("cb_room") = nb::none(),
+        R"doc(The planner on one weight: -> (pick, candidates) as dicts (mode, t_us, tile_h, P / cs / ks); ValueError
+        where no config exists.)doc");
+    mod.def(
+        "automatmul_ccl_choose",
+        [](amm::CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
+            return amm::ccl_choose(w, S, activation);
+        },
+        nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
+    mod.def("automatmul_ccl_bufs", &amm::ccl_bufs, R"doc([(mesh, name, shape, tensor)]: the collectives' buffers.)doc");
+    mod.def("automatmul_ccl_drop_buf", &amm::ccl_drop_buf, nb::arg("mesh"), nb::arg("name"), nb::arg("shape"));
+}
+
+}  // namespace ttnn::operations::experimental::automatmul::detail

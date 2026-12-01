@@ -1,0 +1,823 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Port of _noc.py (closed forms, routes, head-of-line, shares, link sharing). Floating-point expressions keep the
+// Python's operation order; parity: cpp-op/parity (noc trace replay).
+
+#include "noc.hpp"
+
+// The cost model must round exactly as the Python reference does: no fused multiply-add contraction (x86-64-v3 has
+// FMA, and clang contracts a * b + c within an expression by default). CMake also passes -ffp-contract=off for the
+// model sources (GCC ignores this pragma).
+#pragma STDC FP_CONTRACT OFF
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <set>
+#include <stdexcept>
+
+namespace ttnn::experimental::prim::automatmul::noc {
+
+namespace {
+
+int pmod(int a, int m) { return ((a % m) + m) % m; }
+
+constexpr double INF = std::numeric_limits<double>::infinity();
+
+// a small insertion-ordered map (Python dict semantics for iteration order)
+template <typename K, typename V>
+struct OMap {
+    std::vector<std::pair<K, V>> items;
+    std::map<K, size_t> index;
+    V& operator[](const K& k) {
+        auto it = index.find(k);
+        if (it != index.end()) {
+            return items[it->second].second;
+        }
+        index[k] = items.size();
+        items.emplace_back(k, V{});
+        return items.back().second;
+    }
+    bool contains(const K& k) const { return index.contains(k); }
+    size_t size() const { return items.size(); }
+};
+
+}  // namespace
+
+double c_iss(const std::string& kernel) {
+    static const std::map<std::string, double> m{{"astream_dram", 34.2}, {"astream_l1", 32.0}, {"in0_amm", 34.0},
+                                                 {"in0_tt", 36.0},       {"in1_row", 35.2},   {"lab", 34.0},
+                                                 {"dm_read", 70.0},      {"wstream", 34.0}};
+    return m.at(kernel);
+}
+
+double ch_bclk(double f_ghz) { return CH_GBPS / f_ghz; }
+
+Die::Die(std::optional<std::vector<int>> px, int east_anchor, int gx_, int gy_) : gy(gy_) {
+    if (px.has_value()) {
+        phys_x = *px;
+    } else {
+        std::set<int> miss;
+        if (east_anchor == 6) {
+            miss = {7, 14, 16};
+        } else if (east_anchor == 7) {
+            miss = {14, 15, 16};
+        }
+        for (int c : PHYS_TENSIX_COLS) {
+            if (!miss.contains(c) && static_cast<int>(phys_x.size()) < gx_) {
+                phys_x.push_back(c);
+            }
+        }
+    }
+    gx = phys_x.size();
+}
+
+int hops(int noc, XY src, XY dst) {
+    if (noc == 0) {
+        return pmod(dst.first - src.first, GX) + pmod(dst.second - src.second, GY);
+    }
+    return pmod(src.first - dst.first, GX) + pmod(src.second - dst.second, GY);
+}
+
+Route route(int noc, XY src, XY dst) {
+    Route out{Link::inj(noc, src)};
+    int x = src.first, y = src.second;
+    if (noc == 0) {
+        while (x != dst.first) {
+            const int nx = pmod(x + 1, GX);
+            out.push_back(Link::hop(0, {x, y}, {nx, y}));
+            x = nx;
+        }
+        while (y != dst.second) {
+            const int ny = pmod(y + 1, GY);
+            out.push_back(Link::hop(0, {x, y}, {x, ny}));
+            y = ny;
+        }
+    } else {
+        while (y != dst.second) {
+            const int ny = pmod(y - 1, GY);
+            out.push_back(Link::hop(1, {x, y}, {x, ny}));
+            y = ny;
+        }
+        while (x != dst.first) {
+            const int nx = pmod(x - 1, GX);
+            out.push_back(Link::hop(1, {x, y}, {nx, y}));
+            x = nx;
+        }
+    }
+    out.push_back(Link::ej(noc, dst));
+    return out;
+}
+
+std::vector<int> req_dateline(int noc, const Route& rt) {
+    std::vector<int> out;
+    int d = 0, dim = -1;
+    for (const auto& l : rt) {
+        if (l.kind == Link::Hop && l.noc == noc) {
+            const int ldim = l.a.second == l.b.second ? 0 : 1;
+            if (ldim != dim) {
+                d = 0;
+                dim = ldim;
+            }
+            const int a = ldim == 0 ? l.a.first : l.a.second;
+            const int b = ldim == 0 ? l.b.first : l.b.second;
+            if ((noc == 0 && b < a) || (noc == 1 && b > a)) {
+                d = 1;
+            }
+        }
+        out.push_back(d);
+    }
+    return out;
+}
+
+namespace {
+
+bool hop_into(const Link& l, int noc, XY d) { return l.kind == Link::Hop && l.noc == noc && l.b == d; }
+
+}  // namespace
+
+std::vector<std::pair<int, XY>> req_crossings(int noc, const std::vector<std::pair<XY, XY>>& flows) {
+    std::vector<Route> rts;
+    std::vector<std::vector<int>> dls;
+    for (const auto& [a, d] : flows) {
+        rts.push_back(route(noc, a, d));
+        dls.push_back(req_dateline(noc, rts.back()));
+    }
+    OMap<XY, std::set<std::pair<Link, int>>> into;
+    for (size_t i = 0; i < flows.size(); ++i) {
+        const auto& rt = rts[i];
+        into[flows[i].second].insert({rt[rt.size() - 2], dls[i][rt.size() - 2]});
+    }
+    std::set<std::pair<int, XY>> out;
+    for (size_t i = 0; i < flows.size(); ++i) {
+        const XY d = flows[i].second;
+        for (const auto& [d2, links] : into.items) {
+            if (d2 == d) {
+                continue;
+            }
+            for (size_t k = 0; k < rts[i].size(); ++k) {
+                const auto& l = rts[i][k];
+                if (hop_into(l, noc, d2)) {
+                    if (links.contains({l, dls[i][k]})) {
+                        out.insert({static_cast<int>(i), d2});
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return {out.begin(), out.end()};
+}
+
+std::map<XY, int> assign_vcs(int noc, const std::vector<std::pair<XY, XY>>& flows, int nvc) {
+    std::set<XY> dset;
+    for (const auto& f : flows) {
+        dset.insert(f.second);
+    }
+    const std::vector<XY> doors(dset.begin(), dset.end());
+    std::map<std::pair<XY, XY>, int> w;
+    for (const auto& [i, d2] : req_crossings(noc, flows)) {
+        const XY d1 = flows[i].second;
+        w[{std::min(d1, d2), std::max(d1, d2)}] += 1;
+    }
+    double best = INF;
+    std::optional<std::map<XY, int>> best_col;
+    std::vector<std::pair<XY, int>> col;  // insertion order
+    std::function<void(size_t, int)> go = [&](size_t k, int cost) {
+        if (cost >= best) {
+            return;
+        }
+        if (k == doors.size()) {
+            best = cost;
+            best_col = std::map<XY, int>(col.begin(), col.end());
+            return;
+        }
+        const XY d = doors[k];
+        for (int v = 0; v < std::min<int>(nvc, k + 1); ++v) {
+            int add = 0;
+            for (const auto& [e, ve] : col) {
+                if (ve == v) {
+                    auto it = w.find({std::min(d, e), std::max(d, e)});
+                    add += it != w.end() ? it->second : 0;
+                }
+            }
+            col.emplace_back(d, v);
+            go(k + 1, cost + add);
+            col.pop_back();
+        }
+    };
+    go(0, 0);
+    if (best_col.has_value() && !best_col->empty()) {
+        return *best_col;
+    }
+    std::map<XY, int> z;
+    for (const auto& d : doors) {
+        z[d] = 0;
+    }
+    return z;
+}
+
+std::map<int, double> hol_waits(
+    int noc,
+    const std::vector<std::pair<XY, XY>>& flows,
+    const std::vector<int>& vcs,
+    const std::vector<double>& outstanding,
+    const std::map<XY, double>& piece_cyc,
+    double acc,
+    bool mutual,
+    bool merge) {
+    std::vector<Route> rts;
+    std::vector<std::vector<int>> dls;
+    for (const auto& [a, d] : flows) {
+        rts.push_back(route(noc, a, d));
+        dls.push_back(req_dateline(noc, rts.back()));
+    }
+    std::map<XY, std::vector<int>> byd;
+    for (size_t i = 0; i < flows.size(); ++i) {
+        byd[flows[i].second].push_back(i);
+    }
+    const auto crossings = req_crossings(noc, flows);
+    std::map<int, std::vector<XY>> cross;
+    std::set<std::pair<XY, XY>> pairs;
+    for (const auto& [i, d2] : crossings) {
+        cross[i].push_back(d2);
+        pairs.insert({flows[i].second, d2});
+    }
+    std::map<int, double> out;
+    for (const auto& [i, ds] : cross) {
+        const XY di = flows[i].second;
+        double t = 0.0;
+        for (const auto& d2 : ds) {
+            if (!mutual && pairs.contains({d2, di})) {
+                continue;
+            }
+            size_t k_in = 0;
+            while (!hop_into(rts[i][k_in], noc, d2)) {
+                ++k_in;
+            }
+            const Link l_in = rts[i][k_in];
+            const int dl_in = dls[i][k_in];
+            const auto& js = byd.at(d2);
+            double sum_out = 0.0;
+            int nq = 0;
+            for (int j : js) {
+                const size_t n = rts[j].size();
+                if (vcs[j] == vcs[i] && n > 1 && rts[j][n - 2] == l_in && dls[j][n - 2] == dl_in) {
+                    sum_out += outstanding[j];
+                    ++nq;
+                }
+            }
+            double back = sum_out - acc * nq / static_cast<double>(js.size());
+            if (merge) {
+                back = std::min(back, outstanding[i]);
+            }
+            if (back > 0) {
+                t += back * piece_cyc.at(d2);
+            }
+        }
+        if (t != 0.0) {
+            out[i] = t;
+        }
+    }
+    return out;
+}
+
+std::vector<double> rr_shares(int noc, const std::vector<XY>& srcs, XY door) {
+    struct Key {
+        bool inj;
+        Link link;
+        int dl;
+        auto operator<=>(const Key&) const = default;
+    };
+    std::vector<std::vector<Key>> paths;
+    for (const auto& s : srcs) {
+        const auto rt = route(noc, s, door);
+        const auto dl = req_dateline(noc, rt);
+        std::vector<Key> p;
+        for (int k = static_cast<int>(rt.size()) - 2; k >= 0; --k) {  // reversed, without the eject link
+            if (rt[k].kind == Link::Inject) {
+                p.push_back(Key{true, Link::inj(0, rt[k].a), 0});
+            } else {
+                p.push_back(Key{false, rt[k], dl[k]});
+            }
+        }
+        paths.push_back(std::move(p));
+    }
+    std::vector<double> share(srcs.size(), 0.0);
+    std::function<void(const std::vector<int>&, size_t, double)> split = [&](const std::vector<int>& members,
+                                                                             size_t depth, double s) {
+        std::vector<std::pair<Key, std::vector<int>>> groups;
+        for (int i : members) {
+            const Key& k = paths[i][depth];
+            auto it = std::find_if(groups.begin(), groups.end(), [&](const auto& g) { return g.first == k; });
+            if (it == groups.end()) {
+                groups.push_back({k, {i}});
+            } else {
+                it->second.push_back(i);
+            }
+        }
+        for (const auto& [key, g] : groups) {
+            if (key.inj) {
+                for (int i : g) {
+                    share[i] += s / groups.size() / g.size();
+                }
+            } else {
+                split(g, depth + 1, s / groups.size());
+            }
+        }
+    };
+    std::vector<int> all(srcs.size());
+    std::iota(all.begin(), all.end(), 0);
+    split(all, 0, 1.0);
+    return share;
+}
+
+std::vector<double> door_share(double rate_bclk, const std::vector<DoorFlow>& flows, double acc) {
+    (void)acc;
+    if (flows.empty()) {
+        return {};
+    }
+    std::vector<double> svc;
+    for (const auto& f : flows) {
+        svc.push_back(REQ_A + f.nbytes / rate_bclk);
+    }
+    OMap<std::string, std::vector<int>> by;
+    for (size_t i = 0; i < flows.size(); ++i) {
+        by[flows[i].input].push_back(i);
+    }
+    auto take = [&](const std::vector<int>& g, double W) {
+        double s = 0;
+        for (int i : g) {
+            const auto& f = flows[i];
+            s += std::min(f.cap.value_or(INF), f.out * f.nbytes / std::max(1.0, W + f.hw + svc[i]));
+        }
+        return s;
+    };
+    double nb = 0, nt = 0;
+    for (size_t i = 0; i < flows.size(); ++i) {
+        nb += flows[i].out * flows[i].nbytes;
+    }
+    for (size_t i = 0; i < flows.size(); ++i) {
+        nt += flows[i].out * svc[i];
+    }
+    const double door = nt != 0 ? nb / nt : rate_bclk;
+    std::map<std::string, double> share;
+    for (const auto& [p, g] : by.items) {
+        share[p] = door / by.size();
+    }
+    if (by.size() == 2) {
+        const auto& p1 = by.items[0].first;
+        const auto& p2 = by.items[1].first;
+        const double m1 = take(by.items[0].second, 0.0), m2 = take(by.items[1].second, 0.0);
+        if (m1 < share[p1]) {
+            share = {{p1, m1}, {p2, door - m1}};
+        } else if (m2 < share[p2]) {
+            share = {{p1, door - m2}, {p2, m2}};
+        }
+    }
+    std::vector<double> out(flows.size(), 0.0);
+    for (const auto& [p, g] : by.items) {
+        double W = 0.0;
+        if (take(g, 0.0) > share[p]) {
+            double lo = 0.0, hi = 1e9;
+            for (int it = 0; it < 60; ++it) {
+                const double mid = 0.5 * (lo + hi);
+                if (take(g, mid) > share[p]) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            W = hi;
+        }
+        for (int i : g) {
+            const auto& f = flows[i];
+            out[i] = std::min(f.cap.value_or(INF), f.out * f.nbytes / std::max(1.0, W + f.hw + svc[i]));
+        }
+    }
+    return out;
+}
+
+std::string in_port(int noc, XY src, XY dst) {
+    if (src == dst) {
+        return "local";
+    }
+    if (noc == 0) {
+        return src.second != dst.second ? "col" : "row";
+    }
+    return src.first != dst.first ? "row" : "col";
+}
+
+int rect_span(const std::array<int, 4>& r) { return (r[2] - r[0]) + (r[3] - r[1]); }
+
+XY mc_start(int noc, const std::array<int, 4>& r) { return noc == 0 ? XY{r[0], r[1]} : XY{r[2], r[3]}; }
+
+int mc_hops(int noc, XY src, const std::array<int, 4>& r) {
+    const XY sc = mc_start(noc, r);
+    int h = hops(noc, src, sc) + rect_span(r);
+    if (src != sc && r[0] <= src.first && src.first <= r[2] && r[1] <= src.second && src.second <= r[3]) {
+        h -= (src.first != sc.first ? 1 : 0) + (src.second != sc.second ? 1 : 0);
+    }
+    return h;
+}
+
+Route mc_tree(int noc, XY src, const std::array<int, 4>& r, const std::vector<XY>& dests) {
+    const int x0 = r[0], y0 = r[1], x1 = r[2], y1 = r[3];
+    Route links = route(noc, src, mc_start(noc, r));
+    links.pop_back();
+    if (noc == 0) {
+        for (int x = x0; x < x1; ++x) {
+            links.push_back(Link::hop(0, {x, y0}, {x + 1, y0}));
+        }
+        for (int x = x0; x <= x1; ++x) {
+            for (int y = y0; y < y1; ++y) {
+                links.push_back(Link::hop(0, {x, y}, {x, y + 1}));
+            }
+        }
+    } else {
+        for (int x = x1; x > x0; --x) {
+            links.push_back(Link::hop(1, {x, y1}, {x - 1, y1}));
+        }
+        for (int x = x0; x <= x1; ++x) {
+            for (int y = y1; y > y0; --y) {
+                links.push_back(Link::hop(1, {x, y}, {x, y - 1}));
+            }
+        }
+    }
+    for (const auto& d : dests) {
+        links.push_back(Link::ej(noc, d));
+    }
+    return links;
+}
+
+int64_t flits(double nbytes) {
+    const int64_t npk = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(nbytes / PKT_MAX)));
+    return npk + static_cast<int64_t>(std::ceil(nbytes / FLIT));
+}
+
+double lat_oneway(double h) { return L_INJ + L_HOP * h + L_EJ; }
+
+double lat_read(int noc, XY reader, XY target, double nbytes, bool dram, double c_iss_) {
+    const int h = hops(noc, reader, target) + hops(noc, target, reader);
+    const int svc = T_SVC_L1 + (dram ? T_SVC_DRAM_X : 0);
+    return c_iss_ + 2 * (L_INJ + L_EJ) + L_HOP * h + svc + flits(nbytes);
+}
+
+double mc_packet(double nbytes, double H, double D, bool reserve, bool posted) {
+    double c = flits(nbytes) + PKT_GAP;
+    if (reserve) {
+        c += PR_FIX + PR_HOP * H;
+    } else if (!posted) {
+        c += ACK * D;
+    }
+    return c;
+}
+
+double mc_linked_run(double nbytes, double H, double D, bool posted) {
+    const int64_t npk = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(nbytes / PKT_MAX)));
+    const double first = std::min<double>(nbytes, PKT_MAX);
+    double c = mc_packet(first, H, D, true, posted) + (posted ? 0 : ACK * D);
+    const double rest = nbytes - first;
+    for (int64_t i = 0; i < npk - 1; ++i) {
+        const double b = std::min<double>(PKT_MAX, rest - i * PKT_MAX);
+        c += mc_packet(b, 0, D, false, posted);
+    }
+    return c;
+}
+
+double mc_unlinked(double nbytes, double H, double D) {
+    const int64_t npk = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(nbytes / PKT_MAX)));
+    double s = 0;
+    for (int64_t i = 0; i < npk; ++i) {
+        s += mc_packet(std::min<double>(PKT_MAX, nbytes - i * PKT_MAX), H, D, true);
+    }
+    return s;
+}
+
+double credit_chain(double nrecv, double h_valid, double react) {
+    return lat_oneway(h_valid) + react + C_ATOM_ISS + lat_oneway(h_valid) + ATOM_TGT * nrecv;
+}
+
+// ------------------------------------------------------------------------------------------------ link sharing
+std::vector<double> maxmin(const Flows& flows, const Caps& cap) {
+    std::vector<double> rate(flows.size(), 0.0);
+    if (flows.empty()) {
+        return rate;
+    }
+    OMap<Link, std::vector<int>> users;
+    for (size_t f = 0; f < flows.size(); ++f) {
+        for (const auto& l : flows[f].first) {
+            users[l].push_back(f);
+        }
+    }
+    const size_t nl = users.size();
+    std::vector<double> rem(nl);
+    std::vector<int> live(nl);
+    for (size_t k = 0; k < nl; ++k) {
+        rem[k] = cap.at(users.items[k].first);
+        live[k] = users.items[k].second.size();
+    }
+    std::vector<bool> active(flows.size(), true);
+    size_t nactive = flows.size();
+    double lvl = 0.0;
+    while (nactive) {
+        double d_link = 1e18;
+        bool any = false;
+        for (size_t k = 0; k < nl; ++k) {
+            if (live[k] > 0) {
+                const double v = rem[k] / live[k];
+                d_link = any ? std::min(d_link, v) : v;
+                any = true;
+            }
+        }
+        double d_cap = INF;
+        for (size_t f = 0; f < flows.size(); ++f) {
+            if (active[f]) {
+                d_cap = std::min(d_cap, flows[f].second - lvl);
+            }
+        }
+        const double d = std::min(d_link, d_cap);
+        lvl += d;
+        for (size_t k = 0; k < nl; ++k) {
+            if (live[k] > 0) {
+                rem[k] -= d * live[k];
+            }
+        }
+        std::set<int> frozen;
+        if (d_cap <= d_link + 1e-12) {
+            for (size_t f = 0; f < flows.size(); ++f) {
+                if (active[f] && flows[f].second - lvl <= 1e-9) {
+                    frozen.insert(f);
+                }
+            }
+        }
+        if (d_link <= d_cap + 1e-12) {
+            for (size_t k = 0; k < nl; ++k) {
+                if (live[k] > 0 && rem[k] <= 1e-9) {
+                    for (int f : users.items[k].second) {
+                        if (active[f]) {
+                            frozen.insert(f);
+                        }
+                    }
+                }
+            }
+        }
+        for (int f : frozen) {
+            rate[f] = lvl;
+            active[f] = false;
+            --nactive;
+            for (const auto& l : flows[f].first) {
+                --live[users.index.at(l)];
+            }
+        }
+    }
+    return rate;
+}
+
+std::vector<double> fill(double cap, const std::vector<double>& demands) {
+    std::vector<size_t> ks(demands.size());
+    std::iota(ks.begin(), ks.end(), 0);
+    std::stable_sort(ks.begin(), ks.end(), [&](size_t a, size_t b) { return demands[a] < demands[b]; });
+    std::vector<double> out(demands.size(), 0.0);
+    double left = cap;
+    const size_t n = ks.size();
+    for (size_t i = 0; i < n; ++i) {
+        const size_t k = ks[i];
+        const double share = left / static_cast<double>(n - i);
+        out[k] = std::min(demands[k], share);
+        left -= out[k];
+    }
+    return out;
+}
+
+namespace {
+
+// link -> input port (previous link; nullopt = the flow's source) -> flows, in first-seen order
+using Ports = std::vector<std::pair<std::optional<Link>, std::vector<int>>>;
+struct LinkPorts {
+    Ports ports;
+    double cap;
+};
+
+std::vector<LinkPorts> build_ports(const std::vector<int>& order, const std::vector<Route>& paths, const Caps& cap) {
+    OMap<Link, Ports> at;
+    for (int f : order) {
+        std::optional<Link> prev;
+        for (const auto& l : paths[f]) {
+            auto& ports = at[l];
+            auto it = std::find_if(ports.begin(), ports.end(), [&](const auto& p) { return p.first == prev; });
+            if (it == ports.end()) {
+                ports.push_back({prev, {f}});
+            } else {
+                it->second.push_back(f);
+            }
+            prev = l;
+        }
+    }
+    std::vector<LinkPorts> lk;
+    for (auto& [l, ports] : at.items) {
+        lk.push_back({std::move(ports), cap.at(l)});
+    }
+    return lk;
+}
+
+}  // namespace
+
+std::vector<double> portfair(const Flows& flows, const Caps& cap, int iters) {
+    if (flows.empty()) {
+        return {};
+    }
+    const size_t n = flows.size();
+    std::vector<Route> paths;
+    std::vector<int> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    for (const auto& f : flows) {
+        paths.push_back(f.first);
+    }
+    const auto lk = build_ports(order, paths, cap);
+    std::vector<double> dem(n), r(n);
+    for (size_t f = 0; f < n; ++f) {
+        dem[f] = flows[f].second;
+        r[f] = std::min(dem[f], LINK_B);
+    }
+    for (int it = 0; it < iters; ++it) {
+        std::vector<double> offer = dem;
+        for (const auto& [ports, c] : lk) {
+            if (ports.size() == 1 && ports[0].second.size() == 1) {
+                const int f = ports[0].second[0];
+                offer[f] = std::min(offer[f], c);
+                continue;
+            }
+            std::vector<double> tot;
+            for (const auto& [q, fl] : ports) {
+                double s = 0;
+                for (int g : fl) {
+                    s += r[g];
+                }
+                tot.push_back(s);
+            }
+            for (size_t p = 0; p < ports.size(); ++p) {
+                const auto& fl = ports[p].second;
+                for (int f : fl) {
+                    std::vector<double> t2 = tot;
+                    t2[p] = tot[p] - r[f] + dem[f];
+                    const double port_share = fill(c, t2)[p];
+                    std::vector<double> inner;
+                    size_t fi = 0;
+                    for (size_t gi = 0; gi < fl.size(); ++gi) {
+                        const int g = fl[gi];
+                        inner.push_back(g == f ? dem[f] : r[g]);
+                        if (g == f) {
+                            fi = gi;
+                        }
+                    }
+                    const double within = fill(port_share, inner)[fi];
+                    offer[f] = std::min(offer[f], within);
+                }
+            }
+        }
+        std::vector<double> nw(n);
+        double mx = 0;
+        for (size_t f = 0; f < n; ++f) {
+            nw[f] = 0.5 * r[f] + 0.5 * offer[f];
+            mx = std::max(mx, std::abs(nw[f] - r[f]));
+        }
+        const bool conv = mx < 1e-3;
+        r = nw;
+        if (conv) {
+            break;
+        }
+    }
+    return r;
+}
+
+double level(double cap, const std::vector<double>& others) {
+    double left = cap;
+    const size_t n = others.size() + 1;
+    for (size_t i = 0; i < others.size(); ++i) {
+        const double share = left / static_cast<double>(n - i);
+        if (others[i] >= share) {
+            return share;
+        }
+        left -= others[i];
+    }
+    return left;
+}
+
+std::pair<double, std::vector<double>> portfair_finish(
+    const std::vector<Route>& paths, const std::vector<double>& sizes, const Caps& cap, int iters, double tol) {
+    const size_t n = sizes.size();
+    std::vector<int> rem_order;
+    std::vector<double> rem(n, 0.0), r(n, LINK_B), land(n, -1.0);
+    for (size_t f = 0; f < n; ++f) {
+        if (sizes[f] > 0) {
+            rem_order.push_back(f);
+            rem[f] = sizes[f];
+        }
+    }
+    double t = 0.0;
+    while (!rem_order.empty()) {
+        const auto lk = build_ports(rem_order, paths, cap);
+        for (int it = 0; it < iters; ++it) {
+            std::vector<double> offer(n, 1e18);
+            for (const auto& [ports, c] : lk) {
+                if (ports.size() == 1 && ports[0].second.size() == 1) {
+                    const int f = ports[0].second[0];
+                    if (c < offer[f]) {
+                        offer[f] = c;
+                    }
+                    continue;
+                }
+                std::vector<double> tot;
+                for (const auto& [q, fl] : ports) {
+                    double s = 0;
+                    for (int g : fl) {
+                        s += r[g];
+                    }
+                    tot.push_back(s);
+                }
+                for (size_t p = 0; p < ports.size(); ++p) {
+                    std::vector<double> others;
+                    for (size_t q = 0; q < tot.size(); ++q) {
+                        if (q != p) {
+                            others.push_back(tot[q]);
+                        }
+                    }
+                    std::sort(others.begin(), others.end());
+                    const double ps = level(c, others);
+                    const auto& fl = ports[p].second;
+                    if (fl.size() == 1) {
+                        if (ps < offer[fl[0]]) {
+                            offer[fl[0]] = ps;
+                        }
+                        continue;
+                    }
+                    for (int f : fl) {
+                        std::vector<double> o2;
+                        for (int g : fl) {
+                            if (g != f) {
+                                o2.push_back(r[g]);
+                            }
+                        }
+                        std::sort(o2.begin(), o2.end());
+                        const double within = level(ps, o2);
+                        if (within < offer[f]) {
+                            offer[f] = within;
+                        }
+                    }
+                }
+            }
+            double mx = 0;
+            std::vector<double> nw(n);
+            for (int f : rem_order) {
+                nw[f] = 0.5 * r[f] + 0.5 * offer[f];
+                mx = std::max(mx, std::abs(nw[f] - r[f]));
+            }
+            for (int f : rem_order) {
+                r[f] = nw[f];
+            }
+            if (mx < tol) {
+                break;
+            }
+        }
+        double dt = INF;
+        for (int f : rem_order) {
+            dt = std::min(dt, rem[f] / std::max(r[f], 1e-9));
+        }
+        t += dt;
+        std::vector<int> keep;
+        for (int f : rem_order) {
+            rem[f] -= r[f] * dt;
+            if (rem[f] <= 1e-6 * sizes[f]) {
+                land[f] = t;
+            } else {
+                keep.push_back(f);
+            }
+        }
+        rem_order = keep;
+    }
+    return {t, land};
+}
+
+XY eth_core(int ch) { return {ETH_X[ch], ETH_Y}; }
+
+std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz, double pkt_bytes) {
+    Flows flows;
+    for (const auto& s : streams) {
+        const double cap =
+            s.loop_us != 0 ? pkt_bytes / (s.loop_us * 1e3 * f_ghz) * ETH_PKT_FLITS * FLIT / pkt_bytes : 1e9;
+        flows.push_back({route(s.noc, s.worker, eth_core(s.ch)), cap});
+    }
+    const auto rates = maxmin(flows);
+    std::vector<double> out;
+    for (size_t i = 0; i < streams.size(); ++i) {
+        out.push_back(ETH_PKT_FLITS * FLIT / std::max(rates[i], 1e-9) / (f_ghz * 1e3));
+    }
+    return out;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::noc

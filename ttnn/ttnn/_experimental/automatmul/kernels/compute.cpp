@@ -1,0 +1,293 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+// automatmul compute: out[MR x W] (this core's M-slice x its strip) = act[MR x K] @ W[K x W], K in NB stream blocks of
+// KB. in0 (activation) blocks: [MR][KB] row-major, block after block (resident: all NB blocks stay; else a ring). in1
+// (weight) blocks: [KB][W] row-major (K-major strip rows), resident or a ring. SPILL == 0 (MR * W <= 8 fp32 Dst tiles):
+// one Dst block accumulates over all of K, packed once. SPILL == 1: SBH x SBW Dst subblocks; every KCB stream blocks
+// each subblock is packed into fp32 partials in L1
+//   with packer L1 accumulation (exact fp32 adds, no reload), then the partials are copied out to bf16 once.
+// The LLK unpacks the B operand (weight) once per tile pair when the subblock is at least as wide as tall, so
+// subblocks are chosen wide (SBW >= SBH) by the host.
+// One binary serves both strip widths (q and q+1): the body is a template on (W, SBH, SBW), instantiated for both
+// compile-time widths, and runtime arg 1 picks one. Separate binaries per width split the program into 28-39 core
+// ranges, whose dispatch (~1.25 us per range) cost more than the whole decode kernel.
+// Fused activation (host defines, as tt-metal's bmm kernels): AMM_PACK_RELU sets the packer's ReLU for the final bf16
+// packs only (never for the fp32 partials); AMM_SFPU_ACT = KernelActivation (+ AMM_ACT_P0..2) runs the activation on
+// the pack thread over the final Dst tiles right before they are packed to cb_out (amm_act.h epi_pack): after
+// all of K in the Dst path, after the partials (and, K split, the other bands' partials) are summed in the spill path;
+// AMM_ACT_FAST (bf16-grade forms), AMM_ACT_HALF / AMM_ACT_ROWS (faces 0-1, top rows only): amm_act.h.
+// SwiGLU (host define AMM_SWIGLU, a paired weight: W even, the strip's columns gate / up tile pairs): the pack thread
+// computes silu(gate) * up into the gate tile of every pair (amm_act.h) and only those tiles are packed, so cb_out gets
+// MR x W / 2 tiles (row-major); K split and spill partials keep all W columns. The output dtype is cb_out's (bf16, or
+// fp32 for matmul(..., dtype=ttnn.float32): the fp32 Dst / partials packed as they are).
+// AMM_WSLOT (host define, VOC 2026-11-26; wstream.cpp): a weight ring of slots of AMM_WSLOT tiles for both strip widths
+// (no common LCM ring); the block (KB x W tiles, row stride W) fills the front of its slot, so waits / pops / window
+// offsets count slots. Not used by a resident strip.
+#include <cstdint>
+#include "api/compute/matmul.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/pack.h"
+#include "api/debug/kernel_profiler.hpp"
+#include "mm_fast.h"
+#ifndef AMM_FAST_MM
+#define AMM_FAST_MM 0  // 1: mm_fast.h inner loop (32-row activation tiles only; the host sets it)
+#endif
+#if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
+#include "amm_act.h"
+#endif
+#if defined(AMM_SWIGLU)
+// the pack thread waits for the math thread's Dst, folds every gate / up pair into its gate tile, packs those
+#define AMM_OUT_STEP 2
+#else
+#define AMM_OUT_STEP 1
+#endif
+#if defined(AMM_SWIGLU) || defined(AMM_SFPU_ACT)
+// the pack thread waits for the math thread's Dst, runs the epilogue on the n tiles and packs them (amm_act.h)
+#define AMM_PACK_OUT(n, cb) amm_act::epi_pack<AMM_OUT_STEP>(n, cb)
+#else
+#define AMM_PACK_OUT(n, cb)                     \
+    do {                                        \
+        tile_regs_wait();                       \
+        for (uint32_t i_ = 0; i_ < (n); ++i_) { \
+            pack_tile(i_, cb);                  \
+        }                                       \
+    } while (0)
+#endif
+#ifdef AMM_PACK_RELU
+#define AMM_RELU_ON() pack_relu_config(ReluConfig::zero())
+#define AMM_RELU_OFF() pack_relu_config(ReluConfig::none())
+#else
+#define AMM_RELU_ON()
+#define AMM_RELU_OFF()
+#endif
+
+template <uint32_t W, uint32_t SBH, uint32_t SBW>
+inline void body() {
+    constexpr uint32_t cb_in0 = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_in1 = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_part = get_compile_time_arg_val(3);
+    constexpr uint32_t MR = get_compile_time_arg_val(4);
+    constexpr uint32_t KB = get_compile_time_arg_val(6);
+    constexpr uint32_t NB = get_compile_time_arg_val(7);
+    constexpr uint32_t SPILL = get_compile_time_arg_val(10);
+    constexpr uint32_t KCB = get_compile_time_arg_val(11);
+    constexpr uint32_t A_RES = get_compile_time_arg_val(12);
+    constexpr uint32_t W_RES = get_compile_time_arg_val(13);
+    constexpr uint32_t SKIP = get_compile_time_arg_val(14);
+
+    DeviceZoneScopedN("C_ALL");
+    constexpr uint32_t ablk = MR * KB;
+    constexpr uint32_t wblk = KB * W;
+#ifdef AMM_WSLOT
+    constexpr uint32_t wslot = W_RES ? wblk : AMM_WSLOT;  // ring slot (tiles) of one weight block
+#else
+    constexpr uint32_t wslot = wblk;
+#endif
+#ifdef AMM_SFPU_ACT
+    amm_act::init();  // before the hw startup, as tt-metal's bmm kernels
+#endif
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_in1, cb_out);
+#ifdef AMM_SWIGLU
+    amm_act::swiglu_init();  // after the hw startup, as minimal_matmul's fused SwiGLU
+#endif
+    constexpr uint32_t OUTN = MR * W / AMM_OUT_STEP;  // output tiles of this core
+
+    if constexpr (SPILL == 0) {
+        matmul_block_init(cb_in0, cb_in1, 0, W, MR, KB);
+        // the row loop reuses the activation tile along a row: only when the block is at least as wide as tall (taller
+        // blocks keep matmul_block, which reuses the weight tile down a column instead)
+        constexpr bool FAST = AMM_FAST_MM && W >= MR;
+        if constexpr (FAST) {
+            MATH((amm::row_mop_init<MATH_FIDELITY, true>(W)));
+        }
+        tile_regs_acquire();
+        for (uint32_t b = 0; b < NB; ++b) {
+            {
+                DeviceZoneScopedN("C_W1");
+                cb_wait_front(cb_in1, W_RES ? (b + 1) * wblk : wslot);
+            }
+            {
+                DeviceZoneScopedN("C_W0");
+                cb_wait_front(cb_in0, A_RES ? (b + 1) * ablk : ablk);
+            }
+            const uint32_t i0 = A_RES ? b * ablk : 0;
+            const uint32_t i1 = W_RES ? b * wblk : 0;
+            if constexpr (!SKIP) {
+                if constexpr (FAST) {
+                    for (uint32_t t = 0; t < MR; ++t) {
+                        UNPACK((amm::unpack_row(cb_in0, cb_in1, i0 + t * KB, i1, W, KB, W)));
+                        MATH((amm::row_k_block(t * W, KB)));
+                    }
+                } else {
+                    for (uint32_t kk = 0; kk < KB; ++kk) {
+                        matmul_block(cb_in0, cb_in1, i0 + kk, i1 + kk * W, 0, false, W, MR, KB);
+                    }
+                }
+            }
+            if constexpr (!W_RES) {
+                cb_pop_front(cb_in1, wslot);
+            }
+            if constexpr (!A_RES) {
+                cb_pop_front(cb_in0, ablk);
+            }
+        }
+        tile_regs_commit();
+        cb_reserve_back(cb_out, OUTN);
+        AMM_RELU_ON();
+        AMM_PACK_OUT(MR * W, cb_out);
+        AMM_RELU_OFF();
+        tile_regs_release();
+        cb_push_back(cb_out, OUTN);
+    } else {
+        constexpr uint32_t NCB = NB / KCB;
+        matmul_block_init(cb_in0, cb_in1, 0, SBW, SBH, KB);
+        constexpr bool FAST = AMM_FAST_MM && SBW >= SBH;
+        if constexpr (FAST) {
+            MATH((amm::row_mop_init<MATH_FIDELITY, true>(SBW)));
+        }
+        pack_reconfig_data_format(cb_out, cb_part);
+        cb_reserve_back(cb_part, MR * W);
+        for (uint32_t cbk = 0; cbk < NCB; ++cbk) {
+            const uint32_t b0 = cbk * KCB;
+            cb_wait_front(cb_in1, W_RES ? (b0 + KCB) * wblk : KCB * wslot);
+            cb_wait_front(cb_in0, A_RES ? (b0 + KCB) * ablk : KCB * ablk);
+            const uint32_t i0 = A_RES ? b0 * ablk : 0;
+            const uint32_t i1 = W_RES ? b0 * wblk : 0;
+            for (uint32_t sr = 0; sr < MR / SBH; ++sr) {
+                for (uint32_t sc = 0; sc < W / SBW; ++sc) {
+                    tile_regs_acquire();
+                    if constexpr (SKIP) {
+                    } else if constexpr (FAST) {
+                        for (uint32_t j = 0; j < KCB; ++j) {
+                            for (uint32_t t = 0; t < SBH; ++t) {
+                                UNPACK((amm::unpack_row(
+                                    cb_in0,
+                                    cb_in1,
+                                    i0 + j * ablk + (sr * SBH + t) * KB,
+                                    i1 + j * wslot + sc * SBW,
+                                    SBW,
+                                    KB,
+                                    W)));
+                                MATH((amm::row_k_block(t * SBW, KB)));
+                            }
+                        }
+                    } else {
+                        for (uint32_t j = 0; j < KCB; ++j) {
+                            for (uint32_t kk = 0; kk < KB; ++kk) {
+                                matmul_block(
+                                    cb_in0,
+                                    cb_in1,
+                                    i0 + j * ablk + sr * SBH * KB + kk,
+                                    i1 + j * wslot + kk * W + sc * SBW,
+                                    0,
+                                    false,
+                                    SBW,
+                                    SBH,
+                                    KB);
+                            }
+                        }
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < SBH * SBW; ++i) {
+                        const uint32_t r = sr * SBH + i / SBW, c = sc * SBW + i % SBW;
+                        pack_tile<true>(i, cb_part, r * W + c);
+                    }
+                    tile_regs_release();
+                }
+            }
+            if (cbk == 0) {
+                pack_reconfig_l1_acc(1);
+            }
+            if constexpr (!W_RES) {
+                cb_pop_front(cb_in1, KCB * wslot);
+            }
+            if constexpr (!A_RES) {
+                cb_pop_front(cb_in0, KCB * ablk);
+            }
+        }
+        // K split, band 0: add the other bands' fp32 partials into cb_part (copy to Dst, pack with L1 accumulation)
+        const uint32_t ks_role = get_arg_val<uint32_t>(2);
+        constexpr uint32_t cb_recv = get_compile_time_arg_val(18);
+        uint32_t srca_cb = cb_in1;
+        if (ks_role == 1) {
+            const uint32_t nparts = get_arg_val<uint32_t>(3);
+            if (NCB == 0) {
+                pack_reconfig_l1_acc(1);
+            }
+            reconfig_data_format_srca(cb_in1, cb_recv);
+            srca_cb = cb_recv;
+            copy_init(cb_recv);
+            for (uint32_t g = 0; g < nparts; ++g) {
+                cb_wait_front(cb_recv, MR * W);
+                for (uint32_t t0 = 0; t0 < MR * W; t0 += 8) {
+                    const uint32_t n = (t0 + 8 <= MR * W) ? 8 : MR * W - t0;
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < n; ++i) {
+                        copy_tile(cb_recv, t0 + i, i);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < n; ++i) {
+                        pack_tile<true>(i, cb_part, t0 + i);
+                    }
+                    tile_regs_release();
+                }
+                cb_pop_front(cb_recv, MR * W);
+            }
+        }
+        pack_reconfig_l1_acc(0);
+        cb_push_back(cb_part, MR * W);
+        if (ks_role == 2) {  // K split, other bands: the writer sends cb_part to band 0
+            if constexpr (W_RES) {
+                cb_pop_front(cb_in1, NB * wblk);
+            }
+            if constexpr (A_RES) {
+                cb_pop_front(cb_in0, NB * ablk);
+            }
+            return;
+        }
+        // fp32 partials -> bf16 output, 8 Dst tiles at a time
+        cb_wait_front(cb_part, MR * W);
+        reconfig_data_format_srca(srca_cb, cb_part);
+        pack_reconfig_data_format(cb_part, cb_out);
+        copy_init(cb_part);
+        cb_reserve_back(cb_out, OUTN);
+        AMM_RELU_ON();
+        // chunks of 8 Dst tiles: with SwiGLU every chunk holds whole pairs (W even, so pairs start at even indices)
+        for (uint32_t t0 = 0; t0 < MR * W; t0 += 8) {
+            const uint32_t n = (t0 + 8 <= MR * W) ? 8 : MR * W - t0;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                copy_tile(cb_part, t0 + i, i);
+            }
+            tile_regs_commit();
+            AMM_PACK_OUT(n, cb_out);
+            tile_regs_release();
+        }
+        AMM_RELU_OFF();
+        cb_push_back(cb_out, OUTN);
+        cb_pop_front(cb_part, MR * W);
+    }
+    if constexpr (W_RES) {
+        cb_pop_front(cb_in1, NB * wblk);
+    }
+    if constexpr (A_RES) {
+        cb_pop_front(cb_in0, NB * ablk);
+    }
+}
+
+void kernel_main() {
+    if (get_arg_val<uint32_t>(0) == 0) {
+        return;
+    }
+    if (get_arg_val<uint32_t>(1) == 0) {
+        body<get_compile_time_arg_val(5), get_compile_time_arg_val(8), get_compile_time_arg_val(9)>();
+    } else {
+        body<get_compile_time_arg_val(15), get_compile_time_arg_val(16), get_compile_time_arg_val(17)>();
+    }
+}

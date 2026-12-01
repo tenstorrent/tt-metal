@@ -1,0 +1,285 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "weight_prep.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+
+#include <tt_stl/assert.hpp>
+#if __has_include(<tt-metalium/mesh/mesh_device.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/mesh/mesh_device.hpp>
+#else
+#include <tt-metalium/mesh_device.hpp>
+#endif
+
+#include "device/amm_hw.hpp"
+#include "device/arg_tables.hpp"
+#include "die_contour.hpp"
+#include "ttnn/distributed/distributed_tensor.hpp"
+#include "ttnn/tensor/py_to_tt_tensor.hpp"
+
+namespace ttnn::experimental::automatmul {
+
+namespace prim = ttnn::experimental::prim::automatmul;
+using namespace tt::tt_metal;
+
+namespace {
+constexpr uint32_t NB = prim::hw::NUM_BANKS, SPB = prim::hw::STRIPS_PER_BANK;
+
+prim::WeightDtype wdt(DataType d) {
+    switch (d) {
+        case DataType::BFLOAT16: return prim::WeightDtype::BF16;
+        case DataType::BFLOAT8_B: return prim::WeightDtype::BF8;
+        case DataType::BFLOAT4_B: return prim::WeightDtype::BF4;
+        default: TT_THROW("automatmul: weight dtype must be bfloat16, bfloat8_b or bfloat4_b");
+    }
+}
+
+// _sharded_strips: bank b holds columns [b Wb, (b + 1) Wb), its 4 strips read row by row (row stride Wb tiles)
+void sharded_strips(prim::WeightLayout& w, uint32_t Wb) {
+    const auto widths = prim::hw::strip_widths(NB * Wb);
+    w.strips.clear();
+    uint32_t c0 = 0;
+    for (uint32_t b = 0; b < NB; ++b) {
+        for (uint32_t j = 0; j < SPB; ++j) {
+            const uint32_t ww = widths[b][j];
+            w.strips.push_back(prim::Strip{b, j, c0 < w.Nt ? ww : 0, c0, c0 - b * Wb, Wb * w.tb});
+            c0 += ww;
+        }
+    }
+    w.kt8 = w.kr = 0;
+}
+// ttnn.from_torch's conversion (convert_python_tensor_to_tt_tensor): a sharded block-float tensor goes through a
+// bfloat16 host buffer (compute_host_dtype), so the C++ prep must too to give the same bytes (r16: Tensor::from_vector
+// from float32 rounded 10 % of the bf8 values differently)
+Tensor upload(const std::vector<float>& host, uint32_t rows, DataType dtype, const MemoryConfig& mc,
+              distributed::MeshDevice* device, uint32_t ndies = 1) {
+    auto get = [&](DataType dt) -> HostBuffer {
+        if (dt == DataType::BFLOAT16) {
+            std::vector<bfloat16> v;
+            v.reserve(host.size());
+            for (float x : host) {
+                v.emplace_back(x);  // tie-to-even, as torch's .to(torch.bfloat16)
+            }
+            return HostBuffer(std::move(v));
+        }
+        TT_FATAL(dt == DataType::FLOAT32, "automatmul: unexpected host dtype {}", dt);
+        return HostBuffer(std::vector<float>(host));
+    };
+    if (ndies > 1) {  // per-die weights stacked on dim 0, sharded over the mesh (ttnn.ShardTensorToMesh(dim=0))
+        const auto mapper = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, 0);
+        return ttnn::convert_python_tensor_to_tt_tensor(
+            Shape({ndies, 1, rows, 32}), dtype, Layout::TILE, std::nullopt, mc, ttnn::PyDType::FLOAT32, get, device,
+            std::nullopt, mapper.get());
+    }
+    return ttnn::convert_python_tensor_to_tt_tensor(
+        Shape({1, 1, rows, 32}), dtype, Layout::TILE, std::nullopt, mc, ttnn::PyDType::FLOAT32, get, device,
+        std::nullopt, nullptr);
+}
+}  // namespace
+
+prim::WeightLayout strip_layout(uint32_t K, uint32_t N, DataType dtype, prim::Fidelity fid, bool pairs, uint32_t n_half) {
+    TT_FATAL(K % 32 == 0, "automatmul: K must be a multiple of 32");
+    prim::WeightLayout w;
+    w.K = K;
+    w.N = N;
+    w.Kt = K / 32;
+    w.Nt = (N + 31) / 32;
+    w.wdtype = wdt(dtype);
+    w.fidelity = fid;
+    w.tb = prim::hw::tile_bytes(w.wdtype);
+    w.pairs = pairs;
+    w.n_half = n_half;
+    TT_FATAL(!pairs || N % 64 == 0, "automatmul: a paired weight needs N = 2 x whole tiles");
+    const auto widths = pairs ? prim::hw::pair_widths(w.Nt) : prim::hw::strip_widths(w.Nt);
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> c0s;
+    uint32_t c0 = 0;
+    for (uint32_t j = 0; j < SPB; ++j) {
+        for (uint32_t b = 0; b < NB; ++b) {
+            c0s[{b, j}] = c0;
+            c0 += widths[b][j];
+        }
+    }
+    TT_FATAL(c0 == w.Nt, "automatmul: strips do not cover N");
+    for (uint32_t b = 0; b < NB; ++b) {
+        uint32_t off = 0;
+        for (uint32_t j = 0; j < SPB; ++j) {
+            const uint32_t ww = widths[b][j];
+            w.strips.push_back(prim::Strip{b, j, ww, c0s[{b, j}], off, 0});
+            off += ww * w.Kt;
+        }
+    }
+    w.kt8 = w.kr = 0;  // k_order: natural
+    return w;
+}
+
+std::vector<float> to_strips(const prim::WeightLayout& w, const std::vector<float>& wt) {
+    TT_FATAL(wt.size() == size_t(w.K) * w.N, "automatmul: weight data is not K x N");
+    std::array<uint32_t, NB> bank_tiles{};
+    for (const auto& s : w.strips) {
+        bank_tiles[s.bank] = std::max(bank_tiles[s.bank], s.off_tiles + s.w * w.Kt);
+    }
+    const uint32_t T = *std::max_element(bank_tiles.begin(), bank_tiles.end());
+    std::vector<float> out(size_t(NB) * T * 32 * 32, 0.0f);
+    // shard tile i of bank b = strip tile (k, c) row-major over the strip's [Kt, w] tiles; out is [NB T 32, 32]
+    for (const auto& s : w.strips) {
+        for (uint32_t k = 0; k < w.Kt; ++k) {
+            for (uint32_t n = 0; n < s.w; ++n) {
+                const size_t tile = size_t(s.bank) * T + s.off_tiles + size_t(k) * s.w + n;
+                const uint32_t col0 = (s.c0 + n) * 32;
+                for (uint32_t r = 0; r < 32; ++r) {
+                    for (uint32_t c = 0; c < 32; ++c) {
+                        const uint32_t col = col0 + c;
+                        out[(tile * 32 + r) * 32 + c] = col < w.N ? wt[size_t(k * 32 + r) * w.N + col] : 0.0f;
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> pair_columns(const std::vector<float>& g, const std::vector<float>& u, uint32_t K, uint32_t n) {
+    const uint32_t n32 = (n + 31) / 32 * 32;
+    std::vector<float> out(size_t(K) * 2 * n32, 0.0f);
+    for (uint32_t k = 0; k < K; ++k) {
+        for (uint32_t t = 0; t < n32 / 32; ++t) {
+            for (uint32_t c = 0; c < 32; ++c) {
+                const uint32_t col = t * 32 + c;
+                out[size_t(k) * 2 * n32 + 2 * t * 32 + c] = col < n ? g[size_t(k) * n + col] : 0.0f;
+                out[size_t(k) * 2 * n32 + (2 * t + 1) * 32 + c] = col < n ? u[size_t(k) * n + col] : 0.0f;
+            }
+        }
+    }
+    return out;
+}
+
+void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
+    const auto g = device->compute_with_storage_grid_size();
+    w.gx = g.x;
+    w.gy = g.y;
+    w.num_devices = device->num_devices();
+    w.co.clear();
+    for (uint32_t y = 0; y < g.y; ++y) {
+        for (uint32_t x = 0; x < g.x; ++x) {
+            const auto v = device->worker_core_from_logical_core(CoreCoord{x, y});  // translated: NoC0 = NoC1
+            w.co[{x, y}] = {uint32_t(v.x), uint32_t(v.y), uint32_t(v.x), uint32_t(v.y)};
+        }
+    }
+    w.readers.clear();
+    const auto anchors = device->get_optimal_dram_bank_to_logical_worker_assignment(NOC::NOC_0);
+    for (uint32_t b = 0; b < anchors.size(); ++b) {
+        const auto& a = anchors[b];
+        TT_FATAL(a.x + SPB <= g.x, "automatmul: bank {} anchor x={} leaves too few columns east", b, a.x);
+        for (uint32_t j = 0; j < SPB; ++j) {
+            w.readers.push_back({uint32_t(a.x + j), uint32_t(a.y), b, j});
+        }
+    }
+}
+
+std::pair<Tensor, LayoutPtr> prepare_weight(
+    distributed::MeshDevice* device, const std::vector<float>& wt, uint32_t K, uint32_t N, DataType dtype,
+    prim::Fidelity fid) {
+    auto w = std::make_shared<prim::WeightLayout>(strip_layout(K, N, dtype, fid));
+    new_device(device);  // the die's contour and the table store while L1 is (normally) empty: top of L1
+    const auto host = to_strips(*w, wt);
+    const uint32_t rows = host.size() / 32, T = rows / (NB * 32);
+    const CoreRangeSet grid(CoreRange(CoreCoord{0, 0}, CoreCoord{NB - 1, 0}));
+    const MemoryConfig mc(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::DRAM,
+                          ShardSpec(grid, {T * 32, 32}, ShardOrientation::ROW_MAJOR));
+    Tensor W = upload(host, rows, dtype, mc, device);
+    probe_geometry(device, *w);
+    return {W, w};
+}
+
+std::pair<Tensor, LayoutPtr> prepare_swiglu_weight(
+    distributed::MeshDevice* device, const std::vector<float>& gate, const std::vector<float>& up, uint32_t K,
+    uint32_t n, DataType dtype, prim::Fidelity fid) {
+    const auto wt = pair_columns(gate, up, K, n);
+    const uint32_t N = 2 * ((n + 31) / 32 * 32);
+    auto w = std::make_shared<prim::WeightLayout>(strip_layout(K, N, dtype, fid, true, n));
+    new_device(device);
+    const auto host = to_strips(*w, wt);
+    const uint32_t rows = host.size() / 32, T = rows / (NB * 32);
+    const CoreRangeSet grid(CoreRange(CoreCoord{0, 0}, CoreCoord{NB - 1, 0}));
+    const MemoryConfig mc(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::DRAM,
+                          ShardSpec(grid, {T * 32, 32}, ShardOrientation::ROW_MAJOR));
+    Tensor W = upload(host, rows, dtype, mc, device);
+    probe_geometry(device, *w);
+    return {W, w};
+}
+
+LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid) {
+    auto w = std::make_shared<prim::WeightLayout>();
+    const auto mc = t.memory_config();
+    auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
+    if (mc.buffer_type() != BufferType::DRAM) {
+        refuse("a device weight must be in DRAM");
+    }
+    const auto tl = t.tensor_spec().tile();
+    if (t.layout() != Layout::TILE || tl.get_height() != 32 || tl.get_width() != 32) {  // FIX-6
+        refuse("weight must be bfloat16 / bfloat8_b / bfloat4_b in TILE layout with 32x32 tiles");
+    }
+    const auto& ls = t.logical_shape();
+    for (size_t i = 0; i + 2 < ls.rank(); ++i) {
+        if (ls[i] != 1) {
+            refuse("weight must be [1, 1, K, N] or [K, N]");
+        }
+    }
+    new_device(t.device());  // (_raw_weight: the die's contour on first sight)
+    const auto& ps = t.padded_shape();
+    const uint32_t K = ps[-2], Np = ps[-1];
+    w->K = K;
+    w->N = t.logical_shape()[-1];
+    w->Kt = K / 32;
+    w->wdtype = wdt(t.dtype());
+    w->fidelity = fid;
+    w->tb = prim::hw::tile_bytes(w->wdtype);
+    if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
+        const uint32_t Nt = Np / 32;
+        if (Nt % NB != 0) {
+            refuse("a DRAM-interleaved weight is read in place only when its N tiles (ceil(N / 32)) are a multiple of "
+                   "8 (N = " + std::to_string(w->N) + "); convert it with prepare_weight");
+        }
+        w->Nt = Nt;
+        sharded_strips(*w, Nt / NB);
+        w->out_perm = Nt / NB;
+    } else {
+        TT_FATAL(mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED && mc.shard_spec().has_value(),
+                 "automatmul: a device weight must be WIDTH_SHARDED in DRAM (tt-metal's DRAM-sharded weight)");
+        const uint32_t shard_w = mc.shard_spec()->shape[1];
+        TT_FATAL(shard_w * NB == Np && shard_w % 32 == 0 && mc.shard_spec()->shape[0] == K,
+                 "automatmul: expected 8 shards of [K, Wb*32]");
+        w->Nt = (w->N + 31) / 32;
+        sharded_strips(*w, shard_w / 32);
+    }
+    probe_geometry(t.device(), *w);
+    return w;
+}
+
+std::pair<Tensor, LayoutPtr> prepare_weight_dies(
+    distributed::MeshDevice* device, const std::vector<std::vector<float>>& per_die, uint32_t K, uint32_t N,
+    DataType dtype, prim::Fidelity fid, bool pairs, uint32_t n_half) {
+    const uint32_t nd = device->num_devices();
+    TT_FATAL(per_die.size() == nd, "automatmul: need {} per-die weights, got {}", nd, per_die.size());
+    auto w = std::make_shared<prim::WeightLayout>(strip_layout(K, N, dtype, fid, pairs, n_half));
+    new_device(device);
+    std::vector<float> host;
+    uint32_t rows = 0;
+    for (const auto& wt : per_die) {
+        const auto h = to_strips(*w, wt);
+        rows = h.size() / 32;
+        host.insert(host.end(), h.begin(), h.end());
+    }
+    const uint32_t T = rows / (NB * 32);
+    const CoreRangeSet grid(CoreRange(CoreCoord{0, 0}, CoreCoord{NB - 1, 0}));
+    const MemoryConfig mc(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::DRAM,
+                          ShardSpec(grid, {T * 32, 32}, ShardOrientation::ROW_MAJOR));
+    Tensor W = nd > 1 ? upload(host, rows, dtype, mc, device, nd) : upload(host, rows, dtype, mc, device);
+    probe_geometry(device, *w);
+    return {W, w};
+}
+
+}  // namespace ttnn::experimental::automatmul

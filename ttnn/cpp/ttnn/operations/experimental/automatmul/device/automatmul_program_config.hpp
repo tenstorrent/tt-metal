@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// automatmul program configs: one struct per execution mode, as ttnn.matmul's MatmulMultiCoreReuse*ProgramConfig.
+// Passed from Python (bindings) or chosen by the planner (auto-select) when none is given. A config fixes the program
+// structure; the factory derives everything else (blocking, rings, placements) from it, the weight and the call, exactly
+// as the Python builders do (parity: cpp-op/parity).
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <tuple>
+#include <variant>
+#include <vector>
+
+namespace ttnn::experimental::prim::automatmul {
+
+// How a band's activation senders multicast (BANDS variant "act"):
+//   OneRect: one group per band multicasting one rectangle across the middle DRAM column;
+//   Split:   one group, the band's two side rectangles in turn (AMM_ONERECT=0);
+//   Aside:   one group per side rectangle, both multicasting at once.
+enum class BandsActGroups : uint8_t { OneRect = 0, Split = 1, Aside = 2 };
+
+// BANDS(P, cs, ks): weight streaming, the decode and mid-M family (_bands.py program5).
+struct AutomatmulBandsProgramConfig {
+    uint32_t P = 1;       // row bands (each computes an M slice)
+    uint32_t cs = 1;      // cores per strip (column split)
+    uint32_t ks = 1;      // K split (P = 1 only): bands over K, band 0 adds the partials
+    uint32_t tile_h = 32; // activation tile height the program runs on (8, 16, 32; 16 on a 32-row input = half view)
+    bool swap = false;    // NoC0 to the activation (else NoC1)
+    BandsActGroups act = BandsActGroups::OneRect;
+    bool compact = false;                 // P = cs = ks = 1: strip cores in one compact block
+    std::optional<uint32_t> l1b_kb;       // a smaller CB budget (KB) than the default (priced variant "l1b")
+
+    static constexpr auto attribute_names =
+        std::forward_as_tuple("P", "cs", "ks", "tile_h", "swap", "act", "compact", "l1b_kb");
+    auto attribute_values() const { return std::forward_as_tuple(P, cs, ks, tile_h, swap, act, compact, l1b_kb); }
+};
+
+// One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
+// reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.
+struct Automatmul2DChunk {
+    uint32_t Mt = 0, Nt = 0;    // this program's output block in tiles
+    uint32_t mt0 = 0, nt0 = 0;  // its first row / column tile
+    uint32_t ibw = 1;           // K block (tiles)
+    uint32_t sub_h = 1, sub_w = 1;  // output subblock
+    uint32_t rem = 0;           // remainder subblock width (pcn = q sw + rem, one-row subblocks)
+    uint32_t pcm = 1, pcn = 1;  // per-core block (tiles)
+    bool l1acc = true;          // packer L1 accumulation (when there are more than 2 K blocks)
+    bool read_ahead = false;    // the strips in1 sender's 3-slot read-ahead
+    uint32_t cb_budget = 1400 * 1024;
+    bool in0_amm = false;       // automatmul's read-ahead in0 sender (else tt-metal's)
+    bool tr = false;            // transposed orientation: M over the grid columns, N over the rows (PF)
+    uint32_t nob = 1;           // output blocks of pcm rows per core along M (PF, AMM_NOB)
+    uint32_t nobw = 1;          // ... of pcn columns along N (PF, AMM_NOBW)
+
+    static constexpr auto attribute_names = std::forward_as_tuple(
+        "Mt", "Nt", "mt0", "nt0", "ibw", "sub_h", "sub_w", "rem", "pcm", "pcn", "l1acc", "read_ahead", "cb_budget",
+        "in0_amm", "tr", "nob", "nobw");
+    auto attribute_values() const {
+        return std::forward_as_tuple(
+            Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0_amm, tr, nob, nobw);
+    }
+};
+
+struct Automatmul2DProgramConfig {
+    std::vector<Automatmul2DChunk> chunks;
+};
+
+// ROWS (_rowsmode.program): every core computes whole output rows, the weight distributed once and resident. The
+// structure follows from the weight and M; the two fields are the debug hooks' read-ahead depths.
+struct AutomatmulRowsProgramConfig {
+    uint32_t act_ra = 1;    // astream_out's own-chunk read-ahead (ROWS_RA)
+    uint32_t wdist_ra = 0;  // wdist read-ahead in blocks (WDIST_RA)
+
+    static constexpr auto attribute_names = std::forward_as_tuple("act_ra", "wdist_ra");
+    auto attribute_values() const { return std::forward_as_tuple(act_ra, wdist_ra); }
+};
+
+// L1S GATHER (_l1s.program_gather): the BANDS structure with the activation read from a sharded L1 input (and / or
+// written to a sharded output); the shard geometries come from the tensors' memory configs.
+struct AutomatmulGatherProgramConfig {
+    AutomatmulBandsProgramConfig bands;
+    std::optional<uint32_t> s_force;  // activation senders per band (experiments: plan="gather:S=n")
+
+    static constexpr auto attribute_names = std::forward_as_tuple("bands", "s_force");
+    auto attribute_values() const { return std::forward_as_tuple(bands, s_force); }
+};
+
+// Fused decode MLP (_mlp._run_fused): phase A = BANDS P1 over the paired gate | up weight with the SwiGLU epilogue into
+// an L1 hidden, phase B = BANDS P1 over the down weight reading that hidden, merged into one program. The planner's
+// choices: each phase's column split and variant, and the CB room split between them.
+struct AutomatmulMlpProgramConfig {
+    AutomatmulBandsProgramConfig phase_a;  // P = ks = 1
+    AutomatmulBandsProgramConfig phase_b;  // P = ks = 1
+    uint32_t room_a = 0, room_b = 0;       // CB bytes per core for each phase
+
+    static constexpr auto attribute_names = std::forward_as_tuple("phase_a", "phase_b", "room_a", "room_b");
+    auto attribute_values() const { return std::forward_as_tuple(phase_a, phase_b, room_a, room_b); }
+};
+
+// 1D activation multicast (_mode1d.program_1d): one in0 sender multicasting the whole activation into the bounding box
+// of n = ceil(Nt / pcn) cores, each reading its own pcn weight columns from the strips and writing its output (DRAM
+// outputs from the in0 RISC on NoC1, CLK G33).
+enum class Placement1D : uint8_t { Blind = 0, Near = 1, Rows = 2 };
+struct Automatmul1DProgramConfig {
+    uint32_t Mt = 0, pcn = 1, ibw = 1, sub_h = 1, sub_w = 1, nslot0 = 2, nslot1 = 2;
+    bool in0_amm = false;
+    bool corner = true;
+    Placement1D place = Placement1D::Blind;
+    // die geometry the placement was priced on (_mode1d._geometry: east anchor, grid, physical columns)
+    int east_anchor = 6;
+    uint32_t geo_gx = 11, geo_gy = 10;
+    std::vector<int> phys_x;  // empty: derived from the anchor
+    // N14: an in-place DRAM-interleaved weight read tile by tile through its tensor accessor (tt-metal's read), output
+    // in natural column order (no strip permutation); else the strip reads
+    bool w_interleaved = false;
+
+    static constexpr auto attribute_names = std::forward_as_tuple(
+        "Mt", "pcn", "ibw", "sub_h", "sub_w", "nslot0", "nslot1", "in0_amm", "corner", "place", "east_anchor",
+        "geo_gx", "geo_gy", "phys_x", "w_interleaved");
+    auto attribute_values() const {
+        return std::forward_as_tuple(
+            Mt, pcn, ibw, sub_h, sub_w, nslot0, nslot1, in0_amm, corner, place, east_anchor, geo_gx, geo_gy, phys_x,
+            w_interleaved);
+    }
+};
+
+// Later phases add the CCL configs (cpp-op/PORT_PLAN.md).
+using AutomatmulProgramConfig = std::variant<
+    AutomatmulBandsProgramConfig,
+    Automatmul2DProgramConfig,
+    AutomatmulRowsProgramConfig,
+    AutomatmulGatherProgramConfig>;
+
+}  // namespace ttnn::experimental::prim::automatmul

@@ -1,0 +1,1285 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Port of _mode1d.py's price (see cost1d.hpp). Floating-point expressions keep the Python's operation order; ints stay
+// int64 until the Python mixes them with floats; dict insertion orders are kept where they decide a sum or a tie.
+// Parity: cpp-op/parity (cost trace replay of estimate / lower_bound / door_kresp / candidates / choose / plan and the
+// planner's plan() with 1D on). The lru_caches of the Python are pure; the memos here only save time.
+
+#include "cost1d.hpp"
+
+#pragma STDC FP_CONTRACT OFF
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <tuple>
+
+#include "../amm_hw.hpp"
+#include "clock.hpp"
+#include "cost2d.hpp"
+#include "cost2d_internal.hpp"
+#include "cost_bands.hpp"
+#include "plan_bands.hpp"  // py_round
+
+namespace ttnn::experimental::prim::automatmul::cost1d {
+
+namespace c2 = cost2d::internal;
+
+namespace {
+
+constexpr double INF = std::numeric_limits<double>::infinity();
+constexpr double NEG = -INF;
+
+// _cost2d.C at its defaults (AMM_2D_NOC on) as _mode1d reads it
+namespace C {
+constexpr double F_MAX = 1.35;
+constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, CH_PG_GBPS = 54.5;
+constexpr double L_RD_IN1 = 0.32, C_REQ_IN1 = 66.0, C_REQ1_ALONE = 52.8, RD1_GBPS = 30.0;
+constexpr double LINK_B_CLK = noc::LINK_B;
+constexpr double H_WRONG = 27;
+constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0;
+constexpr double MC_2S = 160.0;
+constexpr bool IN0_OWNSLOT = true, IN1_CH_SHARE = true;
+constexpr double C_NOCW = 100.0;
+constexpr double RTT_W_DRAM_CYC = 389.0, RTT_W_L1_CYC = 373.0, C_WPG = 48.0;
+constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011;
+double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
+}  // namespace C
+
+constexpr bool NOC1D = true;  // AMM_1D_NOC default 1
+
+const std::vector<std::pair<double, double>>& CH_MED() {
+    static const std::vector<std::pair<double, double>> v{{576, 34.0},   {1024, 36.4},  {1088, 36.75}, {2048, 40.5},
+                                                          {3072, 41.6},  {4096, 42.05}, {8192, 40.6},  {16384, 39.45}};
+    return v;
+}
+const std::vector<std::pair<double, double>>& REQ_EFF() {
+    static const std::vector<std::pair<double, double>> v{{1024, 0.93}, {2048, 0.99}, {4096, 1.0}};
+    return v;
+}
+
+int64_t cdiv(int64_t a, int64_t b) { return (a + b - 1) / b; }  // a >= 0, b > 0
+
+std::vector<int> translated_cols(int gx) {
+    std::vector<int> c;
+    for (int x = 1; x <= 7; ++x) {
+        c.push_back(x);
+    }
+    for (int x = 10; x < 10 + std::max(0, gx - 7); ++x) {
+        c.push_back(x);
+    }
+    c.resize(std::min<size_t>(c.size(), gx));
+    return c;
+}
+
+// _geometry(geo).phys_x: the measured columns when given (and long enough), else the anchor's on the standard map
+std::vector<int> phys_cols(const Geo& g) {
+    if (g.phys_x && int(g.phys_x->size()) >= g.gx) {
+        return std::vector<int>(g.phys_x->begin(), g.phys_x->begin() + g.gx);
+    }
+    std::map<Core, std::array<uint32_t, 4>> co;  // standard_coords(gx, gy)
+    const auto tc = translated_cols(g.gx);
+    for (int x = 0; x < g.gx; ++x) {
+        for (int y = 0; y < g.gy; ++y) {
+            co[{uint32_t(x), uint32_t(y)}] = {uint32_t(tc[x]), uint32_t(2 + y), uint32_t(tc[x]), uint32_t(2 + y)};
+        }
+    }
+    return cost::phys_columns(g.east, g.gx, co);
+}
+
+// a small pure-function memo (the Python's lru_caches), per thread
+template <typename K, typename V>
+class Memo {
+public:
+    template <typename F>
+    std::shared_ptr<const V> get(const K& k, F&& f) {
+        auto it = m_.find(k);
+        if (it != m_.end()) {
+            return it->second;
+        }
+        auto v = std::make_shared<const V>(f());
+        if (m_.size() >= 8192) {
+            m_.clear();
+        }
+        m_.emplace(k, v);
+        return v;
+    }
+
+private:
+    std::map<K, std::shared_ptr<const V>> m_;
+};
+
+using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool>;
+
+std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
+                                  bool corner) {
+    const int64_t gxg = geo.gx, gyg = geo.gy;
+    const int64_t n = cdiv(Nt, pcn);
+    if (n > gxg * gyg) {
+        return std::nullopt;
+    }
+    const auto px = phys_cols(geo);
+    auto phys = [&](const Core& c) { return XY{px[c.first], int(c.second) + 2}; };
+    std::vector<std::vector<std::pair<int, int64_t>>> sl(n);  // (bank, width) per slice
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
+        for (const auto& [c0, w, b] : segs) {
+            if (std::max(n0, c0) < std::min(n1, c0 + w)) {
+                sl[i].emplace_back(int(b), std::min(n1, c0 + w) - std::max(n0, c0));
+            }
+        }
+    }
+    std::vector<int> major(n);
+    for (int64_t i = 0; i < n; ++i) {
+        if (sl[i].empty()) {
+            throw std::invalid_argument("cost1d::layout: a slice without weight columns");
+        }
+        // max(s, key=(width, -bank)): the first maximal entry
+        auto best = sl[i][0];
+        for (size_t j = 1; j < sl[i].size(); ++j) {
+            const auto& t = sl[i][j];
+            if (std::make_pair(t.second, -t.first) > std::make_pair(best.second, -best.first)) {
+                best = t;
+            }
+        }
+        major[i] = best.first;
+    }
+    Layout L;
+    if (place == Place::Rows) {
+        std::vector<std::optional<Core>> holder(n);
+        for (int b = 0; b < 8; ++b) {
+            const auto [ex, ey] = noc::EP_NOC0[b];
+            const int64_t row = std::min<int64_t>(std::max(ey - 2, 0), gyg - 1);
+            std::vector<Core> cores;
+            for (int64_t x = 0; x < gxg; ++x) {
+                const Core c{uint32_t(x), uint32_t(row)};
+                if ((phys(c).first < 9) == (ex == 0)) {
+                    cores.push_back(c);
+                }
+            }
+            std::stable_sort(cores.begin(), cores.end(),
+                             [&](const Core& a, const Core& c) { return -phys(a).first < -phys(c).first; });
+            std::vector<int64_t> mine;
+            for (int64_t i = 0; i < n; ++i) {
+                if (major[i] == b) {
+                    mine.push_back(i);
+                }
+            }
+            if (mine.size() > cores.size()) {
+                return std::nullopt;
+            }
+            for (size_t k = 0; k < mine.size(); ++k) {
+                holder[mine[k]] = cores[k];
+            }
+        }
+        uint32_t mx = 0, my = 0;
+        for (const auto& c : holder) {
+            mx = std::max(mx, c->first);
+            my = std::max(my, c->second);
+            L.holder.push_back(*c);
+        }
+        L.bx = mx + 1;
+        L.by = my + 1;
+        Core snd = L.holder[0];  // max by (y, x): the first maximal
+        for (const auto& c : L.holder) {
+            if (std::make_pair(c.second, c.first) > std::make_pair(snd.second, snd.first)) {
+                snd = c;
+            }
+        }
+        L.snd = snd;
+        L.ok = snd == Core{L.bx - 1, L.by - 1};
+    } else {
+        const auto cl = core_layout(n, {uint32_t(gxg), uint32_t(gyg)}, corner);
+        L.snd = cl.snd;
+        L.bx = cl.gx;
+        L.by = cl.gy;
+        L.ok = corner;
+        if (place == Place::Near) {
+            std::vector<std::tuple<int, int64_t, int64_t>> pairs;
+            for (int64_t i = 0; i < n; ++i) {
+                for (size_t k = 0; k < cl.work.size(); ++k) {
+                    pairs.emplace_back(cost::Geometry::hops0(noc::EP_NOC0[major[i]], phys(cl.work[k])), i, int64_t(k));
+                }
+            }
+            std::sort(pairs.begin(), pairs.end());
+            std::vector<std::optional<Core>> holder(n);
+            std::vector<bool> taken(cl.work.size(), false);
+            for (const auto& [cst, i, k] : pairs) {
+                if (!holder[i] && !taken[k]) {
+                    holder[i] = cl.work[k];
+                    taken[k] = true;
+                }
+            }
+            for (const auto& c : holder) {
+                L.holder.push_back(*c);
+            }
+        } else {
+            L.holder = cl.work;
+        }
+    }
+    using PLink = std::pair<XY, XY>;
+    std::map<PLink, std::set<int>> link_banks;
+    std::map<PLink, int64_t> link_bytes;
+    for (int64_t i = 0; i < n; ++i) {
+        for (const auto& [b, t] : sl[i]) {
+            L.row_bytes[b] += t * w_tb;
+            L.row_reqs[b] += 1;
+            for (const auto& l : cost::Geometry::path0(noc::EP_NOC0[b], phys(L.holder[i]))) {
+                link_banks[l].insert(b);
+                link_bytes[l] += t * w_tb;
+            }
+        }
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        for (const auto& [b, t] : sl[i]) {
+            (void)t;
+            if (L.shared[b]) {
+                continue;
+            }
+            for (const auto& l : cost::Geometry::path0(noc::EP_NOC0[b], phys(L.holder[i]))) {
+                if (link_banks.at(l).size() > 1) {
+                    L.shared[b] = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (link_bytes.empty()) {
+        throw std::invalid_argument("cost1d::layout: no response link");
+    }
+    for (const auto& [l, v] : link_bytes) {
+        L.link_max = std::max(L.link_max, v);
+    }
+    return L;
+}
+
+std::shared_ptr<const std::optional<Layout>> layout_ptr(
+    const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
+    thread_local Memo<LayKey, std::optional<Layout>> memo;
+    return memo.get(LayKey{geo, Nt, pcn, w_tb, segs, place, corner},
+                    [&] { return layout_impl(geo, Nt, pcn, w_tb, segs, place, corner); });
+}
+
+const Layout& need_layout(const std::shared_ptr<const std::optional<Layout>>& p) {
+    if (!p->has_value()) {
+        throw std::invalid_argument("cost1d: the configuration's placement does not fit");
+    }
+    return **p;
+}
+
+bool out_wflush() { return true; }               // OUT_WFLUSH_DEFAULT "1" (debug hook 1D_WFLUSH unset)
+bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: NoC1 for a DRAM output
+
+double power_ratio(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw) {
+    const int64_t t = sh * sw;
+    if (t >= 4) {
+        return 1.0;
+    }
+    // PR_SUB_ON 0 (v3): LoFi 1x1 only (PR_LOFI_1x1)
+    if (fid == "LoFi" && t == 1) {
+        return dtype == "bf8" ? 0.75 : (dtype == "bf4" ? 0.91 : 1.0);
+    }
+    return 1.0;
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------------------------------------------- geometry
+std::string place_name(Place p) { return p == Place::Rows ? "rows" : (p == Place::Near ? "near" : "blind"); }
+
+XY Geo::phys(const Core& c) const {
+    const auto px = phys_cols(*this);
+    return {px[c.first], int(c.second) + 2};
+}
+
+std::optional<Layout> layout(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
+                             bool corner) {
+    return *layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner);
+}
+
+std::pair<uint32_t, uint32_t> bbox(int64_t n, std::pair<uint32_t, uint32_t> grid) {
+    const int64_t gx = std::min<int64_t>(n, grid.first);
+    return {uint32_t(gx), uint32_t(cdiv(n, gx))};
+}
+
+CoreLayout core_layout(int64_t n, std::pair<uint32_t, uint32_t> grid, bool corner) {
+    const auto [gx, gy] = bbox(n, grid);
+    std::vector<Core> box;
+    for (uint32_t y = 0; y < gy; ++y) {
+        for (uint32_t x = 0; x < gx; ++x) {
+            box.emplace_back(x, y);
+        }
+    }
+    CoreLayout r;
+    r.gx = gx;
+    r.gy = gy;
+    if (corner) {
+        r.work.assign(box.end() - n, box.end());
+        r.snd = r.work.back();
+    } else {
+        r.work.assign(box.begin(), box.begin() + n);
+        r.snd = r.work.front();
+    }
+    return r;
+}
+
+int64_t span_hops(int64_t gx, int64_t gy) {
+    const auto cols = translated_cols(int(gx));
+    return cols[gx - 1] - cols[0] + gy - 1;
+}
+
+Segs weight_segments(const WeightLayout& w) {
+    std::vector<Strip> s = w.strips;
+    std::stable_sort(s.begin(), s.end(), [](const Strip& a, const Strip& b) { return a.c0 < b.c0; });
+    Segs out;
+    for (const auto& x : s) {
+        if (x.w) {
+            out.push_back({int64_t(x.c0), int64_t(x.w), int64_t(x.bank)});
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------------------- prices
+double ch_blind(double req_bytes, const std::vector<std::pair<double, double>>& pts) {
+    if (req_bytes <= pts[0].first) {
+        return pts[0].second;
+    }
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const auto [s0, r0] = pts[i];
+        const auto [s1, r1] = pts[i + 1];
+        if (req_bytes <= s1) {
+            const double u = std::log(req_bytes / s0) / std::log(s1 / s0);
+            return r0 + (r1 - r0) * u;
+        }
+    }
+    return pts.back().second;
+}
+
+double req_occ(double nbytes, double chb) {
+    if (nbytes >= REQ_EFF().back().first) {
+        return 0.0;
+    }
+    const double e = ch_blind(nbytes, REQ_EFF());
+    return nbytes / chb * (1.0 / e - 1.0);
+}
+
+double in0_l1_page_cyc(const Cfg& cfg) { return !cfg.in0_amm ? C_PG_L1_TT : C::C_PG_L1; }
+
+double in0_page_cyc(const Cfg& cfg) { return noc::c_iss(!cfg.in0_amm ? "in0_tt" : "in0_amm"); }
+
+In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved) {
+    In1Shape r;
+    if (interleaved) {
+        const int64_t b = ibw * pcn * w_tb;
+        r.link = b;
+        r.nreq_max = ibw * pcn;
+        r.occ = double(b * n) / 8.0;
+        r.rsz = double(w_tb);
+        return r;
+    }
+    std::array<double, 8> occ{};
+    int64_t link = 0, nreq_max = 0;
+    double rb = 0.0, rw = 0.0;
+    for (int64_t x = 0; x < n; ++x) {
+        const int64_t n0 = x * pcn, n1 = std::min(Nt, (x + 1) * pcn);
+        int64_t nreq = 0, b = 0;
+        for (const auto& [c0, w, bank] : segs) {
+            const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
+            if (lo < hi) {
+                const int64_t sz = (hi - lo) * w_tb;
+                occ[bank] += double(ibw * sz);
+                nreq += ibw;
+                b += ibw * sz;
+                rb += double(ibw * sz * sz);
+                rw += double(ibw * sz);
+            }
+        }
+        link = std::max(link, b);
+        nreq_max = std::max(nreq_max, nreq);
+    }
+    r.link = link;
+    r.nreq_max = nreq_max;
+    r.occ = occ[0];
+    for (double v : occ) {
+        if (v > r.occ) {
+            r.occ = v;
+        }
+    }
+    r.rsz = rb / std::max(rw, 1.0);
+    return r;
+}
+
+double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
+                  double act_b, bool lb) {
+    const double fk = f * 1e3;
+    if (cfg.w_interleaved || !cfg.geo) {
+        return (occ + act_b) / (ch_blind(req_bytes, CH_MED()) * fk);
+    }
+    const auto lp = layout_ptr(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner);
+    const Layout& lay = need_layout(lp);
+    const double chb = noc::ch_bclk(f);
+    std::vector<std::pair<int, double>> slow;
+    if (!lb) {
+        slow = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, kresp_clock(f));
+    }
+    bool any = false;
+    double ch = 0.0;
+    for (int b = 0; b < 8; ++b) {
+        const int64_t rb = lay.row_bytes[b], rq = lay.row_reqs[b];
+        if (!rb) {
+            continue;
+        }
+        double s = 1.0;
+        for (const auto& [bk, v] : slow) {
+            if (bk == b) {
+                s = v;
+            }
+        }
+        const double v = s * double(ibw) * (double(rb) / chb + double(rq) * req_occ(double(rb) / double(rq), chb)) +
+                         act_b / chb + act_b / 2048 * req_occ(2048, chb);
+        if (!any || v > ch) {
+            ch = v;
+            any = true;
+        }
+    }
+    ch /= fk;
+    return std::max(ch, double(ibw * lay.link_max) / (C::LINK_B_CLK * fk));
+}
+
+std::tuple<double, double, int64_t> in1_block_us(
+    const Cfg& cfg, int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, double f,
+    double act_b, std::optional<double> req_us, bool lb) {
+    const double fk = f * 1e3;
+    const auto s = in1_shape(pcn, n, Nt, ibw, w_tb, segs, cfg.w_interleaved);
+    const double per = double(s.link) / (C::RD1_GBPS * 1e3);
+    const double req = req_us.has_value() ? *req_us : C::C_REQ_IN1 / fk;
+    const double core = std::max({double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req, per});
+    return {core, ch_time_us(cfg, ibw, w_tb, segs, s.rsz, s.occ, f, act_b, lb), s.nreq_max};
+}
+
+double door_fluid(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
+                  double chb, double ra, double act_row) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, double, double, double>;
+    thread_local Memo<K, double> memo;
+    return *memo.get(K{geo, Nt, pcn, w_tb, segs, place, corner, chb, ra, act_row}, [&] {
+        const Layout& lay = need_layout(layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner));
+        std::vector<noc::Route> paths;
+        std::vector<double> sizes;
+        std::array<double, 8> bank_b{}, bank_q{};
+        for (size_t i = 0; i < lay.holder.size(); ++i) {
+            const int64_t n0 = int64_t(i) * pcn, n1 = std::min(Nt, int64_t(i + 1) * pcn);
+            for (const auto& [c0, wd, b] : segs) {
+                const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + wd);
+                if (lo < hi) {
+                    const int64_t by = (hi - lo) * w_tb;
+                    noc::Route p{noc::Link::ch(int(b))};
+                    const auto rt = noc::route(0, noc::EP_NOC0[b], geo.phys(lay.holder[i]));
+                    p.insert(p.end(), rt.begin(), rt.end());
+                    paths.push_back(std::move(p));
+                    sizes.push_back(double(by));
+                    bank_b[b] += double(by);
+                    bank_q[b] += 1;
+                }
+            }
+        }
+        if (act_row) {
+            for (int b = 0; b < 8; ++b) {
+                paths.push_back(noc::Route{noc::Link::ch(b)});
+                sizes.push_back(act_row);
+                bank_b[b] += act_row;
+                bank_q[b] += act_row / 2048.0;
+            }
+        }
+        noc::Caps caps;
+        for (int b = 0; b < 8; ++b) {
+            caps.special[noc::Link::ch(b)] = bank_b[b] ? bank_b[b] / (bank_b[b] / chb + bank_q[b] * ra) : chb;
+        }
+        return noc::portfair_finish(paths, sizes, caps).first;
+    });
+}
+
+std::pair<int64_t, int64_t> write_link_pages(
+    const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner, int64_t Mt,
+    int noc_) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int64_t, int>;
+    thread_local Memo<K, std::pair<int64_t, int64_t>> memo;
+    return *memo.get(K{geo, Nt, pcn, w_tb, segs, place, corner, Mt, noc_}, [&] {
+        const Layout& lay = need_layout(layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner));
+        const auto& EP = noc_ == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
+        std::map<noc::Link, int64_t> link;
+        std::map<XY, int64_t> door;
+        for (size_t i = 0; i < lay.holder.size(); ++i) {
+            const XY src = geo.phys(lay.holder[i]);
+            const int64_t c_lo = int64_t(i) * pcn, c_hi = std::min(Nt, int64_t(i + 1) * pcn);
+            for (int b = 0; b < 8; ++b) {
+                int64_t cnt = 0;
+                for (int64_t r = 0; r < Mt; ++r) {
+                    for (int64_t col = c_lo; col < c_hi; ++col) {
+                        if ((r * Nt + col) % 8 == b) {
+                            ++cnt;
+                        }
+                    }
+                }
+                if (!cnt) {
+                    continue;
+                }
+                const XY d = EP[b];
+                door[d] += cnt;
+                for (const auto& l : noc::route(noc_, src, d)) {
+                    if (l.kind == noc::Link::Hop && l.noc == noc_) {
+                        link[l] += cnt;
+                    }
+                }
+            }
+        }
+        int64_t lm = 0, dm = 0;
+        for (const auto& [l, v] : link) {
+            lm = std::max(lm, v);
+        }
+        for (const auto& [d, v] : door) {
+            dm = std::max(dm, v);
+        }
+        return std::make_pair(lm, dm);
+    });
+}
+
+int64_t out_door_pages(int64_t Mt, int64_t Nt) {
+    std::array<int64_t, 8> cnt{};
+    for (int64_t r = 0; r < Mt; ++r) {
+        for (int64_t c = 0; c < Nt; ++c) {
+            cnt[(r * Nt + c) % 8] += 1;
+        }
+    }
+    return *std::max_element(cnt.begin(), cnt.end());
+}
+
+std::pair<double, double> out_writer(int64_t Mt, int64_t Nt, double st, double osc, bool dout, int64_t n,
+                                     const Cfg* cfg, const Segs* segs, int64_t w_tb, double f) {
+    const bool paced = dout && cfg != nullptr && cfg->geo.has_value() && segs != nullptr && f != 0.0;
+    if (paced) {
+        const auto [lp, dp] = write_link_pages(*cfg->geo, Nt, cfg->pcn, w_tb, *segs, cfg->place, cfg->corner, Mt,
+                                               out_noc1(dout) ? 1 : 0);
+        const double door = double(std::max(lp, dp)) * osc * WR_DOOR_CYC;
+        if (out_wflush()) {
+            return {st * noc::C_ISS_FLOOR + noc::C_ISS_FLOOR, door};
+        }
+        return {c2::writer_cycles("dram", st, "max", n), door};
+    }
+    return {c2::writer_cycles(dout ? "dram" : "l1", st, "max", n), 0.0};
+}
+
+double readahead_steal(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
+                       bool corner) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool>;
+    thread_local Memo<K, double> memo;
+    return *memo.get(K{geo, Nt, pcn, w_tb, segs, place, corner}, [&] {
+        const auto lp = layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner);
+        if (!lp->has_value()) {
+            return 0.0;
+        }
+        const Layout& lay = **lp;
+        std::vector<int> order;  // banks in first-appearance order (the Python dict)
+        std::map<int, std::vector<std::pair<XY, int64_t>>> by;
+        for (size_t i = 0; i < lay.holder.size(); ++i) {
+            const int64_t n0 = int64_t(i) * pcn, n1 = std::min(Nt, int64_t(i + 1) * pcn);
+            for (const auto& [c0, wd, b] : segs) {
+                const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + wd);
+                if (lo < hi) {
+                    if (!by.contains(int(b))) {
+                        order.push_back(int(b));
+                    }
+                    by[int(b)].emplace_back(geo.phys(lay.holder[i]), (hi - lo) * w_tb);
+                }
+            }
+        }
+        if (by.empty()) {
+            return 0.0;
+        }
+        int64_t big = 0;
+        bool first = true;
+        for (int b : order) {
+            int64_t s = 0;
+            for (const auto& x : by[b]) {
+                s += x.second;
+            }
+            if (first || s > big) {
+                big = s;
+                first = false;
+            }
+        }
+        double worst = 0.0;
+        for (int b : order) {
+            const auto& fl = by[b];
+            if (fl.size() < 2) {
+                continue;
+            }
+            std::vector<XY> srcs;
+            int64_t tot = 0;
+            for (const auto& x : fl) {
+                srcs.push_back(x.first);
+                tot += x.second;
+            }
+            const auto sh = noc::rr_shares(0, srcs, noc::EP_NOC0[b]);
+            size_t j = 0;
+            for (size_t k = 1; k < fl.size(); ++k) {
+                if (std::make_pair(sh[k], -fl[k].second) < std::make_pair(sh[j], -fl[j].second)) {
+                    j = k;
+                }
+            }
+            worst = std::max(worst, std::max(0.0, 1.0 - double(fl.size()) * sh[j]) * double(tot - fl[j].second));
+        }
+        return worst / double(big);
+    });
+}
+
+std::array<int, 8> strip_vcs() {  // _cost_bands.REQ_VC(b) & 3 (debug hook 1D_WVC unset)
+    std::array<int, 8> v{};
+    for (int b = 0; b < 8; ++b) {
+        v[b] = (b & 3) & 3;
+    }
+    return v;
+}
+
+uint32_t strip_vcmap() {
+    const auto vc = strip_vcs();
+    uint32_t m = 0;
+    for (int b = 0; b < 8; ++b) {
+        m += uint32_t(vc[b] & 3) << (2 * b);
+    }
+    return m;
+}
+
+double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
+                     int64_t ibw) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int64_t>;
+    thread_local Memo<K, double> memo;
+    return *memo.get(K{geo, Nt, pcn, w_tb, segs, place, corner, ibw}, [&] {
+        const auto lp = layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner);
+        if (!lp->has_value()) {
+            return 0.0;
+        }
+        const Layout& lay = **lp;
+        const auto vcb = strip_vcs();
+        std::vector<std::pair<XY, XY>> flows;
+        std::vector<int> vcs;
+        std::vector<double> out;
+        std::vector<size_t> core_of;
+        std::map<XY, double> piece;
+        for (size_t i = 0; i < lay.holder.size(); ++i) {
+            const int64_t n0 = int64_t(i) * pcn, n1 = std::min(Nt, int64_t(i + 1) * pcn);
+            for (const auto& [c0, wd, b] : segs) {
+                const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + wd);
+                if (lo < hi) {
+                    const XY d = noc::EP_NOC0[b];
+                    flows.emplace_back(geo.phys(lay.holder[i]), d);
+                    vcs.push_back(vcb[b]);
+                    out.push_back(double(ibw));
+                    core_of.push_back(i);
+                    auto it = piece.find(d);
+                    const double v = double((hi - lo) * w_tb) / CH_SHARED_BCLK;
+                    piece[d] = std::max(it != piece.end() ? it->second : 0.0, v);
+                }
+            }
+        }
+        const auto hw = noc::hol_waits(0, flows, vcs, out, piece, noc::REQ_DOOR_ACC, false, true);
+        std::map<size_t, double> per_core;
+        for (const auto& [k, t] : hw) {
+            auto it = per_core.find(core_of[k]);
+            per_core[core_of[k]] = std::max(it != per_core.end() ? it->second : 0.0, t);
+        }
+        double m = 0.0;
+        bool first = true;
+        for (const auto& [c, t] : per_core) {
+            if (first || t > m) {
+                m = t;
+                first = false;
+            }
+        }
+        return m;
+    });
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> slots(int64_t nb, bool in0_amm, int64_t ns1, int64_t Mt, int64_t pcn,
+                                                   int64_t ibw, int64_t w_tb, int64_t budget, int64_t ocb) {
+    const int64_t dbuf = nb > 1 ? 2 : 1;
+    const int64_t s0 = (in0_amm && nb >= 3) ? 3 : dbuf;
+    const int64_t s1 = std::min(ns1, nb >= 3 ? int64_t(3) : dbuf);
+    if (Mt * ibw * s0 * 2048 + pcn * ibw * s1 * w_tb + Mt * pcn * (ocb + 4096) > budget) {
+        return std::nullopt;
+    }
+    return std::make_pair(uint32_t(s0), uint32_t(s1));
+}
+
+std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64_t w_tb,
+                            std::pair<uint32_t, uint32_t> grid, int64_t budget, const CandKw& kw) {
+    std::vector<Cfg> out;
+    Segs segs;
+    if (kw.segs && !kw.segs->empty()) {
+        segs = *kw.segs;
+    } else {
+        for (const auto& s : c2::strip_segments(Nt)) {
+            segs.push_back(s);
+        }
+    }
+    const bool pair = kw.pair;
+    auto ev = [&](int64_t d) { return !pair || d % 2 == 0; };
+    const int64_t ncores = int64_t(grid.first) * grid.second;
+    std::set<int64_t> pcns;
+    for (int64_t n = 2; n <= ncores; ++n) {
+        pcns.insert(cdiv(Nt, n));
+    }
+    for (const int64_t pcn : pcns) {
+        const int64_t n = cdiv(Nt, pcn);
+        if (n < 2 || n > ncores) {
+            continue;
+        }
+        if (!kw.w_interleaved && pcn * w_tb > noc::PKT_MAX) {
+            continue;  // K17: a strip segment of one K row is one read request of at most one NoC packet
+        }
+        const int64_t last = Nt - (n - 1) * pcn;
+        if (pair && (pcn % 2 || last % 2)) {
+            continue;
+        }
+        int64_t sw0 = 0, swp = 0;
+        for (int64_t d = 1; d < 5; ++d) {
+            if (pcn % d == 0 && last % d == 0 && ev(d)) {
+                sw0 = d;
+            }
+            if (pcn % d == 0 && ev(d)) {
+                swp = d;
+            }
+        }
+        if (!sw0 || !swp) {
+            throw std::invalid_argument("cost1d::candidates: no subblock width");
+        }
+        std::set<std::tuple<int64_t, int64_t, bool>> subs{{1, sw0, false}};
+        if (swp > sw0 && fid != "HiFi4") {
+            subs.insert({1, swp, true});
+        }
+        for (const auto& [h_, sw, pad] : std::vector<std::tuple<int64_t, int64_t, bool>>(subs.begin(), subs.end())) {
+            (void)h_;
+            int64_t sh = 1;
+            for (int64_t d = 1; d < 5; ++d) {
+                if (Mt % d == 0 && d * sw <= 4) {
+                    sh = d;
+                }
+            }
+            if (sh > 1) {
+                subs.insert({sh, sw, pad});
+            }
+        }
+        if (kw.sub_only) {
+            const int64_t a = kw.sub_only->first, b = kw.sub_only->second;
+            subs.clear();
+            if (Mt % a == 0 && pcn % b == 0 && ev(b)) {
+                subs.insert({a, b, false});
+            }
+        }
+        for (int64_t ibw = 1; ibw <= Kt; ++ibw) {
+            if (Kt % ibw || ibw > 40) {
+                continue;
+            }
+            if (kw.ibw_only && int64_t(*kw.ibw_only) != ibw) {
+                continue;
+            }
+            const int64_t nb = Kt / ibw;
+            for (const bool in0 : kw.in0s) {
+                const std::vector<int64_t> ns1s =
+                    (nb >= 3 && !kw.w_interleaved) ? std::vector<int64_t>{2, 3} : std::vector<int64_t>{2};
+                for (const int64_t ns1 : ns1s) {
+                    if (kw.ns1_only && int64_t(*kw.ns1_only) != ns1) {
+                        continue;
+                    }
+                    const auto sl = slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, kw.ocb);
+                    if (!sl || (in0 && sl->first < 3)) {
+                        continue;  // "amm" with 2 slots is the "tt" sender's schedule
+                    }
+                    for (const auto& [sh, sw, pad] : subs) {
+                        for (const bool corner : kw.corners) {
+                            const std::vector<Place> places =
+                                kw.w_interleaved ? std::vector<Place>{Place::Blind} : kw.places;
+                            for (const Place place : places) {
+                                const auto lp = layout_ptr(kw.geo, Nt, pcn, w_tb, segs, place, corner);
+                                if (!lp->has_value() || (place != Place::Blind && !corner)) {
+                                    continue;
+                                }
+                                const Layout& lay = **lp;
+                                Cfg c;
+                                c.pcn = pcn;
+                                c.n = n;
+                                c.bbox = std::make_pair(lay.bx, lay.by);
+                                c.ibw = ibw;
+                                c.sh = sh;
+                                c.sw = sw;
+                                c.pad = pad;
+                                c.in0_amm = in0;
+                                c.corner = lay.ok;
+                                c.nslot0 = sl->first;
+                                c.nslot1 = sl->second;
+                                c.Mt = Mt;
+                                c.Nt = Nt;
+                                c.place = place;
+                                c.w_interleaved = kw.w_interleaved;
+                                c.geo = kw.geo;
+                                if (kw.oscale != 1.0) {
+                                    c.oscale = kw.oscale;
+                                }
+                                if (kw.ocb != 2048) {
+                                    c.ocb = kw.ocb;
+                                }
+                                out.push_back(std::move(c));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+double in0_door_wait(const Cfg& cfg, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, double f) {
+    const double chb = noc::ch_bclk(f);
+    double s = 0.0;
+    if (cfg.w_interleaved || !cfg.geo) {
+        s = double(w_tb);
+    } else {
+        const auto lp = layout_ptr(*cfg.geo, Nt, pcn, w_tb, segs, cfg.place, cfg.corner);
+        const Layout& lay = need_layout(lp);
+        bool any = false;
+        for (int b = 0; b < 8; ++b) {
+            if (lay.row_reqs[b]) {
+                const double v = double(lay.row_bytes[b]) / double(lay.row_reqs[b]);
+                s = !any ? v : (v > s ? v : s);
+                any = true;
+            }
+        }
+    }
+    return 1.5 * std::min(s, AXI_BURST) / chb;
+}
+
+// ------------------------------------------------------------------------------------------------------- simulate
+std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_tb, const std::string& fid,
+                                  const Cfg& cfg, Io io, double f, const std::string& dtype_in, const Segs& segs,
+                                  double act_cyc) {
+    const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
+    const int64_t n = cdiv(Nt, pcn);
+    const auto [gx, gy] = cfg.bbox ? *cfg.bbox : bbox(n);
+    const int64_t nbox = int64_t(gx) * gy;
+    const int64_t nb = Kt / ibw;
+    const int64_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
+    const bool din = io.din, dout = io.dout;
+    const double fk = f * 1e3;
+    const std::string dtype = dtype_in.empty() ? c2::tb_name(w_tb) : dtype_in;
+    const bool has_geo = cfg.geo.has_value() && !cfg.w_interleaved;
+
+    // ---- in0: one sender, Mt x ibw 2 KB pages per block, linked multicast into the bounding box (NoC1)
+    const int64_t n0 = Mt * ibw;
+    const int64_t B0 = n0 * 2048;
+    double r0, L0;
+    if (din) {
+        const double bal = c2::in0_bank_balance(Mt, Kt, ibw, nb);
+        r0 = std::min(2048 * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * bal);  // GB/s
+        L0 = C::L_PAGE_DRAM;
+    } else {
+        r0 = 2048 * f / in0_l1_page_cyc(cfg);
+        L0 = C::L_PAGE_L1;
+    }
+    const double rd0 = double(B0) / (r0 * 1e3);
+    const double H = cfg.corner ? double(span_hops(gx, gy)) : C::H_WRONG;
+    const int64_t B1 = ibw * pcn * w_tb;
+    const double x2s = C::MC_2S * std::min(1.0, double(B1) / double(B0)) * std::min(1.0, double(n) / double(nbox));
+    const double mc0 = c2::mcast_us(double(B0), nbox - 1, H, f, x2s);
+    const double fl0 = c2::flag_us(H, f);
+    const double cred = (noc::credit_chain(double(std::max<int64_t>(0, n - 1)), H) - noc::lat_oneway(H)) / fk;
+    const double q_frac = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, n0)));
+    const double iss0 = (C::C_ISS0_BLK + double(n0) * C::C_ISS0_PG()) / fk;
+    const bool own = C::IN0_OWNSLOT;
+
+    // ---- in1: every core reads its own pcn columns (one request per K row per segment), barrier per block (NoC0)
+    const double act_b = din ? double(Mt * ibw * 2048) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
+    std::optional<double> req1;
+    if (NOC1D && C::IN1_CH_SHARE) {
+        const double tb_ = (double(Mt * pcn * ibw) * c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw) +
+                            c2::c_blk(sh * sw, 0, false)) /
+                           fk;
+        req1 = c2::in1_req_us(f, din ? std::min(r0, double(B0) / (tb_ * 1e3)) : 0.0);
+    }
+    auto [rd1c, rd1ch, nreq1] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, act_b, req1, false);
+    if (has_geo) {  // request head-of-line wait on the slowest reader's path
+        rd1c += strip_hol_cyc(*cfg.geo, Nt, pcn, w_tb, segs, cfg.place, cfg.corner, ibw) / fk;
+    }
+    const double rd1 = std::max(rd1c, rd1ch);
+    const double L1 = C::L_RD_IN1;
+    double steal = 0.0;
+    if (nslot1 > 2 && has_geo) {
+        steal = rd1ch * readahead_steal(*cfg.geo, Nt, pcn, w_tb, segs, cfg.place, cfg.corner);
+    }
+    const double iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
+    const double w_in0 = din ? in0_door_wait(cfg, Nt, pcn, w_tb, segs, f) / fk : 0.0;
+
+    // ---- compute
+    const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
+    const double t_blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
+    const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn) : 0.0;
+    const double reload = rl_cyc / fk;
+    const int64_t nsub = (Mt / sh) * (pcn / sw);
+
+    std::vector<double> C_end(nb, 0.0), Cs_end(nb, 0.0);
+    double risc0 = 0.0, stream0 = 0.0, r1 = 0.0;
+    std::map<int64_t, double> rd_end0;
+    double exp0 = 0.0, exp1 = 0.0, A0 = 0.0, B0_ = 0.0, A_prev = 0.0;
+    const std::vector<double>& Cown = own ? Cs_end : C_end;
+    // N15: the strip reads' channel windows per block (in0 pages wait behind them) and the receivers' credit atomics
+    // at the sender's NIU per block
+    std::vector<std::pair<double, double>> win, crw;
+    const double a_cred = double(std::max<int64_t>(0, n - 1)) * noc::ATOM_TGT / fk;
+    const double r_land = double(n0 * noc::flits(2048)) / fk;
+    auto in0_read = [&](double t, double stream0_) {
+        double done = std::max(t + L0, stream0_) + rd0;
+        if (din && w_in0 != 0.0) {
+            const double t_last = done - L0 / 2;
+            bool open = false;
+            for (size_t i = win.size() > 3 ? win.size() - 3 : 0; i < win.size(); ++i) {
+                open = open || (win[i].first <= t_last && t_last <= win[i].second);
+            }
+            if (open) {
+                done += w_in0;
+            }
+        }
+        const double r0_ = done - rd0;
+        double busy = 0.0;
+        for (size_t i = crw.size() > 2 ? crw.size() - 2 : 0; i < crw.size(); ++i) {
+            const auto [a0, a1] = crw[i];
+            busy += std::min(a_cred, std::max(0.0, a1 - std::max(a0, r0_)));
+        }
+        const double e = r0_ + r_land + busy;
+        return e > done ? e : done;
+    };
+    for (int64_t k = 0; k < nb; ++k) {
+        const double slot_free = k >= nslot0 ? C_end[k - nslot0] : NEG;
+        const double ready = std::max(A_prev, slot_free) + cred;
+        const double own_free = k >= nslot0 ? Cown[k - nslot0] : NEG;
+        double t = std::max(risc0, own_free);
+        crw.emplace_back(ready - a_cred, ready);
+        {
+            const double s1k = k >= nslot1 ? C_end[k - nslot1] : NEG;
+            const double t1k = std::max(r1, s1k);
+            win.emplace_back(t1k, std::max(t1k + L1 + rd1c, t1k + rd1ch));
+        }
+        if (!rd_end0.contains(k)) {
+            const double done = in0_read(t, stream0);
+            stream0 = rd_end0[k] = done;
+            t = std::max(t + iss0, done - q_frac * rd0);
+        }
+        double slow = 1.0;
+        const int64_t nxt = k + 1 - nslot0;
+        if (nslot0 > 2 && k + 1 < nb && ((0 <= nxt && nxt < k) ? Cown[nxt] : (nxt < 0 ? NEG : INF)) <= t) {
+            const double done = in0_read(t, stream0);
+            stream0 = rd_end0[k + 1] = done;
+            t = std::max(t + iss0, done - q_frac * rd0);
+            slow = C::MC_RESP_SLOW;
+        }
+        t = std::max({t, rd_end0.at(k), ready});
+        t += mc0 * slow;
+        const double A_own = t;
+        const double A = t + fl0;
+        A_prev = A;
+        risc0 = t;
+        // in1 of a core: block k's reads when its slot is free, after the previous block's barrier
+        const double slot1 = k >= nslot1 ? C_end[k - nslot1] : NEG;
+        const bool door_bound = r1 >= slot1;
+        const double t1 = std::max(r1, slot1);
+        r1 = std::max({t1 + L1 + rd1c, t1 + rd1ch, t1 + iss1});
+        const double r1s = r1 + ((k > 0 && door_bound) ? steal : 0.0);
+        double b1 = r1s;
+        if (nslot1 > 2 && k + 1 < nb) {
+            const int64_t nx1 = k + 1 - nslot1;
+            b1 = std::max(r1s, nx1 >= 0 ? C_end[nx1] : NEG) + iss1;
+        }
+        const double prev = k > 0 ? C_end[k - 1] : 0.0;
+        const double start = std::max({prev, A, b1});
+        if (k > 0 && start > prev) {
+            if (A >= b1) {
+                exp0 += start - prev;
+            } else {
+                exp1 += start - prev;
+            }
+        }
+        if (k == 0) {
+            A0 = A;
+            B0_ = b1;
+        }
+        const double tail = k == nb - 1 ? reload : 0.0;
+        C_end[k] = start + t_blk + tail;
+        Cs_end[k] = std::max({k > 0 ? Cs_end[k - 1] : 0.0, A_own, b1}) + t_blk + tail;
+    }
+
+    // ---- output
+    const double last_start = C_end.back() - t_blk - reload;
+    const double per_sub = (t_blk + reload) / double(nsub);
+    const double osc = cfg.osc();
+    auto [w, door_cyc] = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
+    w /= fk;
+    const double p_act = double(sh * sw) * act_cyc / fk;
+    double wr = std::max(r1, last_start);
+    double avail = last_start;
+    std::optional<double> first;
+    for (int64_t j = 0; j < nsub; ++j) {
+        avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act;
+        if (!first) {
+            first = avail;
+        }
+        wr = std::max(wr, avail) + w;
+    }
+    if (door_cyc != 0.0) {  // the DRAM doors' write service from the first packed subblock on
+        wr = std::max(wr, *first + door_cyc / fk);
+    }
+    const double rtt = dout ? C::RTT_W_DRAM_CYC : C::RTT_W_L1_CYC;
+    wr = std::max(wr, avail + (rtt + C::C_WPG * double(sh) * double(sw) * osc) / fk);
+    const double span = std::max({wr, C_end.back(), avail});
+
+    // ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
+    double busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (c2::c_blk(sh * sw, 0, false) + C::C_NOCW) +
+                               rl_cyc);
+    busy *= power_ratio(dtype, fid, sh, sw);
+    const int64_t A_b = Mt * Kt * 2048, W_b = Kt * Nt * w_tb;
+    const double O_b = double(Mt * Nt * 2048) * osc;
+    busy += C::DRAM_CYC_PER_B * (double(W_b + (din ? A_b : 0)) + (dout ? O_b : 0.0));
+    busy += C::NOC_CYC_PER_B * (double(A_b + (din ? 0 : A_b)) + (dout ? 0.0 : O_b));
+    Terms tm;
+    tm.f = f;
+    tm.cores = uint32_t(n);
+    tm.nb = uint32_t(nb);
+    tm.fill = std::max(A0, B0_);
+    tm.compute = double(nb) * t_blk;
+    tm.reload = reload;
+    tm.blk_c = t_blk;
+    tm.blk_in0_rd = rd0;
+    tm.blk_in0_mc = mc0 + fl0;
+    tm.blk_in1_rd = rd1 + L1;
+    tm.exp_in0 = exp0;
+    tm.exp_in1 = exp1;
+    tm.out_w = w;
+    tm.out_tail = span - C_end.back();
+    tm.cyc = cyc;
+    tm.busy = busy;
+    return {span, tm};
+}
+
+std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid,
+                                  const Cfg& cfg, Io io, int64_t w_tb, const Segs& segs, double f_lo, double act_cyc) {
+    auto run = [&](double f) {
+        auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc);
+        tm.disp = dispatch_terms(cfg, Nt, w_tb, segs, f);
+        const double per = cost2d::period(span, tm.cores), d = tm.disp ? tm.disp->disp : 0.0;
+        return std::make_pair(d > per ? d : per, tm);
+    };
+    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3)); };
+    const auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
+    return {r.T, r.state};
+}
+
+double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
+                   const std::string& dtype, const Segs& segs) {
+    const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
+    const int64_t n = cdiv(Nt, pcn);
+    const auto [gx, gy] = cfg.bbox ? *cfg.bbox : bbox(n);
+    const int64_t nb = Kt / ibw;
+    const bool din = io.din, dout = io.dout;
+    const double f = C::F_MAX;
+    const double fk = f * 1e3;
+    const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
+    const double blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
+    const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn) / fk : 0.0);
+    const int64_t B0 = Mt * ibw * 2048;
+    double r0, L0;
+    if (din) {
+        r0 = std::min(2048 * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * c2::in0_bank_balance(Mt, Kt, ibw, nb));
+        L0 = C::L_PAGE_DRAM;
+    } else {
+        r0 = 2048 * f / in0_l1_page_cyc(cfg);
+        L0 = C::L_PAGE_L1;
+    }
+    const double rd0 = double(B0) / (r0 * 1e3);
+    const double H = cfg.corner ? double(span_hops(gx, gy)) : C::H_WRONG;
+    const double mc0 = c2::mcast_us(double(B0), int64_t(gx) * gy - 1, H, f, 0.0);
+    double s0 = cfg.nslot0 > 2 ? L0 + double(nb) * rd0 : double(nb) * (L0 + rd0 + mc0);
+    s0 = std::max(s0, double(nb) * mc0);
+    std::optional<double> req;
+    if (NOC1D && C::IN1_CH_SHARE) {
+        req = C::C_REQ1_ALONE / (f * 1e3);
+    }
+    const auto [rd1c, rd1ch, nr] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, 0.0, req, true);
+    (void)nr;
+    const double s1 = double(nb) * std::max(C::L_RD_IN1 + rd1c, rd1ch);
+    const int64_t nsub = (Mt / sh) * (pcn / sw);
+    const double osc = cfg.osc();
+    const auto [w, door_cyc] = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
+    const double span = std::max({comp, s0 + blk, s1 + blk,
+                                  double(nb - 1) * blk + std::max(double(nsub) * w, door_cyc) / fk});
+    const double per = cost2d::period(span, uint32_t(n));
+    const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
+    const double d = dt ? dt->disp : 0.0;
+    return d > per ? d : per;
+}
+
+std::tuple<bool, bool, int64_t, int64_t> pref(const Cfg& c, int64_t w_tb, const Segs* segs) {
+    double door = 0.0;
+    if (w_tb && segs && !segs->empty() && c.geo && !c.w_interleaved) {
+        door = door_fluid(*c.geo, c.Nt, c.pcn, w_tb, *segs, c.place, c.corner, DOOR_REF_BCLK,
+                          cost::py_round(noc::REQ_A, 2), 0);
+    }
+    return {!c.in0_amm, c.nslot1 == 2, -int64_t(std::nearbyint(door)), -int64_t(c.n)};
+}
+
+std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid,
+                             Io io, std::pair<uint32_t, uint32_t> grid, int64_t budget, int64_t w_tb,
+                             std::optional<double> bound, double act_cyc, const CandKw& kw_in) {
+    CandKw kw = kw_in;
+    if (!kw.segs || kw.segs->empty()) {
+        Segs s;
+        for (const auto& x : c2::strip_segments(Nt)) {
+            s.push_back(x);
+        }
+        kw.segs = s;
+    }
+    const Segs& segs = *kw.segs;
+    std::vector<std::pair<double, Cfg>> cands;
+    for (auto& c : candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, kw)) {
+        const double lb = lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, segs);
+        cands.emplace_back(lb, std::move(c));
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::optional<Choice> best;
+    const double lim = bound.value_or(INF);
+    const double tie = 1.0 + TIE;
+    for (const auto& [lb, c] : cands) {
+        if (lb >= (best ? best->t * tie : lim)) {
+            break;
+        }
+        const auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
+        if (!best || t < best->t / tie ||
+            (t <= best->t * tie && pref(c, w_tb, &segs) > pref(best->cfg, w_tb, &segs))) {
+            best = Choice{t, c, tm};
+        }
+    }
+    if (best && best->t >= lim) {
+        return std::nullopt;
+    }
+    return best;
+}
+
+// ------------------------------------------------------------------------------------------- tt-metal's 1D config
+std::optional<TtKey> parse_tt(const std::string& key) {
+    std::istringstream is(key);
+    std::vector<std::string> p;
+    for (std::string s; is >> s;) {
+        p.push_back(s);
+    }
+    if (p.empty() || p[0] != "1d_in0") {
+        return std::nullopt;
+    }
+    TtKey k;
+    const auto g = p.at(1).substr(1);
+    const auto gxp = g.find('x');
+    k.grid = {uint32_t(std::stoul(g.substr(0, gxp))), uint32_t(std::stoul(g.substr(gxp + 1)))};
+    const auto sb = p.at(3).substr(2);
+    const auto sxp = sb.find('x');
+    k.sub = {uint32_t(std::stoul(sb.substr(0, sxp))), uint32_t(std::stoul(sb.substr(sxp + 1)))};
+    k.ibw = uint32_t(std::stoul(p.at(2).substr(3)));
+    k.pcn = uint32_t(std::stoul(p.at(4)));
+    return k;
+}
+
+Cfg tt_cfg(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& key) {
+    const auto k = parse_tt(key);
+    if (!k) {
+        throw std::invalid_argument("cost1d::tt_cfg: not a 1d_in0 key");
+    }
+    const int64_t n = cdiv(Nt, k->pcn);
+    const int64_t nb = Kt / k->ibw;
+    const uint32_t d = nb > 1 ? 2 : 1;
+    Cfg c;
+    c.pcn = k->pcn;
+    c.n = n;
+    c.bbox = bbox(n, k->grid);
+    c.ibw = k->ibw;
+    c.sh = k->sub.first;
+    c.sw = k->sub.second;
+    c.pad = false;
+    c.in0_amm = false;
+    c.corner = false;
+    c.nslot0 = d;
+    c.nslot1 = d;
+    c.Mt = Mt;
+    c.Nt = Nt;
+    c.w_interleaved = true;
+    c.place = Place::Blind;
+    return c;
+}
+
+// ---------------------------------------------------------------------------------------------------------- planner
+bool enabled() {
+    const char* v = std::getenv("AMM_1D");
+    return v == nullptr || std::string(v) == "1";
+}
+
+std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
+                           uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool w_interleaved) {
+    const int64_t Mt = cdiv(M, 32);
+    if (!(MT_MIN <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
+        return std::nullopt;
+    }
+    CandKw kw;  // dict(places=PLANNER_PLACES) + _cand_kw() + geo + w_interleaved + epi_kw
+    // _cand_kw: the experiment switches AMM_1D_IN0=tt|amm, AMM_1D_CORNER=0|1, AMM_1D_IBW, AMM_1D_PLACE, AMM_1D_NS1,
+    // AMM_1D_SUB=HxW (read when a call signature is planned)
+    auto env = [](const char* n) -> std::string {
+        const char* v = std::getenv(n);
+        return v == nullptr ? std::string{} : std::string(v);
+    };
+    if (const auto v = env("AMM_1D_IN0"); v == "tt" || v == "amm") {
+        kw.in0s = {v == "amm"};
+    }
+    if (const auto v = env("AMM_1D_CORNER"); v == "0" || v == "1") {
+        kw.corners = {v == "1"};
+    }
+    if (const auto v = env("AMM_1D_IBW"); !v.empty()) {
+        kw.ibw_only = uint32_t(std::stoul(v));
+    }
+    if (const auto v = env("AMM_1D_PLACE"); v == "blind" || v == "near" || v == "rows") {
+        kw.places = {v == "rows" ? Place::Rows : (v == "near" ? Place::Near : Place::Blind)};
+    }
+    if (const auto v = env("AMM_1D_NS1"); !v.empty()) {
+        kw.ns1_only = uint32_t(std::stoul(v));
+    }
+    if (const auto v = env("AMM_1D_SUB"); !v.empty()) {
+        const auto x = v.find('x');
+        kw.sub_only = std::make_pair(uint32_t(std::stoul(v.substr(0, x))), uint32_t(std::stoul(v.substr(x + 1))));
+    }
+    kw.segs = weight_segments(w);
+    const auto g = cost::geometry(w);
+    kw.geo = Geo{cost::east_anchor_of(w), int(w.gx), int(w.gy), g.phys_x};
+    // an in-place DRAM-interleaved weight on one die is read tile by tile (layout_kind "interleaved")
+    kw.w_interleaved = w_interleaved || (w.out_perm != 0 && w.num_devices == 1);
+    const double osc = hw::out_scale(epi.act, epi.fp32_out);
+    if (hw::is_pair(epi.act) || osc != 1.0) {
+        kw.pair = hw::is_pair(epi.act);
+        kw.oscale = osc;
+        kw.ocb = uint32_t(2048 * osc);
+    }
+    const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
+    return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
+                  {w.gx, w.gy}, budget, w.tb, bound, hw::act_cycles(epi.act, 0), kw);
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::cost1d

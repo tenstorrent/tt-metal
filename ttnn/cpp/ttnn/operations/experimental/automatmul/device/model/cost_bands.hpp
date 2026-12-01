@@ -1,0 +1,173 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// First-principles time model of the weight-streaming mode (port of _cost_bands.py: Geometry, build, channel_rates,
+// port_phases, mc_resources / mc_sets, simulate, lower_bound, estimate_plan, xch_cycles, xchg_cycles, chain_price).
+// The program is rebuilt as program5 builds it and run as a discrete-event model of every member core's engines; the
+// clock is the TDP fixed point (clock.hpp). Constants are _cost_bands.Consts at their defaults: the Python experiment
+// switches (AMM_MC_RISS, AMM_MC_XCRED, AMM_MC_XPAGE, REQ_HOL, RECV_LAND, FWD_LINK_SHARE, ...) are not ported; their
+// default branch is. Python's dict insertion orders are kept wherever they decide a float sum or a tie.
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "../automatmul_weight_layout.hpp"
+#include "../bands/bands_geometry.hpp"
+#include "noc.hpp"
+#include "dispatch.hpp"
+
+namespace ttnn::experimental::prim::automatmul::cost {
+
+using XY = noc::XY;
+
+// A Blackhole die as the model needs it (_cost_bands.Geometry): physical NoC position of each logical core.
+struct Geometry {
+    std::map<Core, std::array<uint32_t, 4>> co;
+    std::vector<int> phys_x;
+    int east_anchor = 6;
+    int gx = 11, gy = 10;
+    std::vector<std::pair<Core, XY>> phys_order;  // insertion order of _cost_bands.Geometry.phys
+    std::map<Core, XY> phys;
+    std::map<XY, Core> inv;  // translated NoC0 (x, y) -> logical core
+
+    Geometry(int east_anchor, int gx, int gy, const std::map<Core, std::array<uint32_t, 4>>& co);
+    XY ph(const Core& c) const { return phys.at(c); }
+    static int hops0(XY s, XY d);
+    static int hops1(XY s, XY d);
+    static std::vector<std::pair<XY, XY>> path0(XY s, XY d);
+    static std::vector<std::pair<XY, XY>> path1(XY s, XY d);
+};
+std::vector<int> phys_columns(int east_anchor, int gx, const std::map<Core, std::array<uint32_t, 4>>& co);
+int east_anchor_of(const WeightLayout& w);
+Geometry geometry(const WeightLayout& w);
+
+// The call's epilogue as the cost model reads it from the weight (w.act, w.odt, w.half32).
+struct CostEpi {
+    std::optional<ActKey> act;  // act_variant applied
+    bool fp32_out = false;
+    bool half32 = false;
+};
+
+struct Reader {
+    Core core;
+    uint32_t bank = 0, w = 0, blk = 0, nb = 0, Gw = 0, D = 0;
+    std::vector<Core> partners;
+    double piece = 0;
+    uint32_t band = 0;
+};
+
+struct AGroup {
+    uint32_t band = 0;
+    std::vector<Core> members;
+    std::vector<bands::Rect> rects;
+    std::vector<Core> senders;
+    uint32_t S = 1;
+    int m_valid = 0;
+};
+
+// (group, rect) -> multicast resource (mc_resources), with the 'split' route crossings (soft) and the crossing-credit
+// groups (xc)
+struct McRes {
+    std::map<std::pair<int, int>, int> res;
+    std::set<std::pair<int, int>> soft, xc;
+};
+
+// One built BANDS variant (_cost_bands.build's dict) plus the state the clock iterations carry (pl["_ub"], _mc_res).
+struct Plan {
+    bands::Shape5 sh;
+    bands::Layout lay;
+    bool swap = false;
+    int noc_a = 1, noc_w = 0;
+    std::map<uint32_t, uint32_t> Dw;
+    uint32_t wslot = 0, KCB = 1;
+    std::vector<Reader> readers;
+    std::vector<Core> member_order;                            // member_of's insertion order
+    std::map<Core, std::pair<size_t, uint32_t>> member_of;     // core -> (layout group index, band)
+    std::vector<Core> member_w_order;                          // member_w's insertion order
+    std::map<Core, uint32_t> member_w;
+    std::vector<AGroup> agroups;
+    uint32_t Ga = 1, nchunk = 1, ks = 1, P = 1, cs = 1, th = 32, m_r = 1, kb = 1, NB = 1, Da = 1, act_tb = 0, M = 0;
+    bool in_l1 = false, out_l1 = false, spill = false, compact = false;
+    std::string act = "onerect";
+    std::vector<Core> bbox;
+    // carried between clock iterations
+    std::optional<std::map<uint32_t, double>> ub;
+    std::optional<McRes> mc_res;
+    // BSM (FWD_OVERLAP): the previous iteration's forward rounds, core -> [(round, (start, end))] in insertion order
+    std::optional<std::map<Core, std::vector<std::pair<uint32_t, std::pair<double, double>>>>> fwd_iv;
+    // BSM2: the DRAM output writes' resources per member (write_links; cached), insertion-ordered
+    using WrLinks = std::vector<std::pair<Core, std::vector<std::pair<noc::Link, double>>>>;
+    std::optional<WrLinks> wr_links;
+};
+
+// the traced period of the same launch with nothing to run (us), the replay share excluded (BSM launch_floor)
+double launch_floor(const Plan& pl, std::optional<uint32_t> ncb = std::nullopt);
+// per-call time outside the simulated timeline at AICLK f (us): the launch gap and the kernel's preamble (fixed_us)
+double fixed_us(double f, std::optional<double> pre = std::nullopt);
+// TRC: a BANDS launch's dispatch terms (every config destination is a kernel-group rectangle of the bbox); not in t_us
+dispatch::Terms dispatch_terms_bands(const Plan& pl, double f, int64_t calls = 10);
+
+struct BuildArgs {
+    uint32_t M = 0, P = 1;
+    std::optional<uint32_t> th;
+    uint32_t cs = 1, ks = 1;
+    bool in_l1 = false, out_l1 = false, swap = false;
+    std::string act = "onerect";
+    bool compact = false;
+    std::optional<uint32_t> l1b_kb, cb_room;
+};
+
+std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const BuildArgs& a);
+
+struct Detail {
+    double t_bank = 0, t_link = 0, act_end = 0, w_end = 0, comp_end = 0, t_w = 0, end = 0, wr_delay = 0, busy_cyc = 0;
+    uint32_t cores = 0;
+    double dram_bytes = 0, noc_bytes = 0, clk = 0;
+    // estimate_plan's det.update: the plan's shape (wr_tie reads them)
+    uint32_t Da = 0, NB = 0, nchunk = 0, Ga = 0;
+    std::vector<uint32_t> S;
+};
+
+// GB/s per DRAM channel and bank bytes incl. activation pages (channel_rates)
+std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
+    const WeightLayout& w, const Geometry& die, const Plan& pl, double f);
+// one pass of the engine model at AICLK f -> (end us, busy cycles, detail); updates pl.ub / pl.mc_res as Python does
+std::tuple<double, double, Detail> simulate(const WeightLayout& w, const CostEpi& epi, Plan& pl, double f);
+double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl);
+
+// GLX (_cost_bands.C.WLAT_START): the BANDS first fill's door wait at busy fraction 1 (every reader of a bank issues its
+// first DEPTH blocks at launch, so the door is saturated then). Off by default (QB2 prices unchanged); the die contour
+// turns it on for Blackhole Galaxy chips (AMM_GLX_WLAT=0: off), as _clockcal.install does. Process-wide.
+bool wlat_start();
+void set_wlat_start(bool on);
+// (t_us, detail): AICLK at the TDP fixed point
+std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& epi, Plan& pl);
+
+// ROWS priced (_cost_bands.rows_estimate): (t_us, detail) or nullopt (ROWS does not apply)
+struct RowsDetail {
+    double busy_cyc = 0, dram_bytes = 0, noc_bytes = 0, act_max = 0, act_med = 0, t_w = 0, t_ch = 0, comp_max = 0;
+    double t_out = 0, clk = 0;
+};
+std::optional<std::pair<double, RowsDetail>> rows_estimate(
+    const WeightLayout& w, const CostEpi& epi, uint32_t M, bool in_l1, bool out_l1, std::optional<uint32_t> cb_room,
+    uint32_t n1_rows = 2);
+
+double xch_cycles(double nbytes, bool loaded = true);
+double xchg_cycles(
+    double nw = 32, double hops = 10, double tile_bytes = 2048, double chunk_bytes = 16384, double H_mc = 10,
+    double dests = 100, bool spread = true, double ahead_chunks = 1);
+
+std::string dtype_name(const WeightLayout& w);
+std::string fid_name(Fidelity f);
+
+}  // namespace ttnn::experimental::prim::automatmul::cost

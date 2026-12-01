@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: (c) 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// X1/X2 ring all-gather, NCRISC: reads this worker's packets (xag_common.h) from DRAM into an L1 ring of NSLOT packet
+// slots, DEPTH packets in flight (one transaction id each), and publishes them in order through the FILLED word.
+// Why DEPTH > 1: tt-metal's all_gather_async worker reads one packet then waits (one DRAM round trip, ~540 cycles, per
+// packet: ~3.8 B/clk per worker, AGMM.md s9.3); a link moves ~36 B/clk, so a worker needs >= rate x round trip
+// (~20 KB, 5+ packets) in flight.
+// X2: the reader also writes each packet's fabric header into its ring slot (xag_common.h SLOT), with the destination
+// pages, so the sender (the gather's bottleneck: zero slack at 0.27 us per packet when it built them) only ships it.
+// Runtime args: 0 X address, 1 G address, 2 arrival counter address (GlobalSemaphore, this core), 3 slack-probe delay,
+// 4 start delay in cycles (X6 debug hook XRS_SKEW: one die's RS sends start late, as if that die launched late).
+#include "api/dataflow/dataflow_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/linear/api.h"
+#include "xag_common.h"
+
+using namespace xag;
+
+void kernel_main() {
+    const uint32_t x_addr = get_arg_val<uint32_t>(0);
+    const uint32_t g_addr = get_arg_val<uint32_t>(1);
+    volatile tt_l1_ptr uint32_t* arr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(2));
+    const uint32_t rd_delay = get_arg_val<uint32_t>(3);
+    const uint32_t ring = get_write_ptr(RING_CB);  // fresh program: the CB's base
+    volatile tt_l1_ptr uint32_t* filled = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_FILLED));
+    volatile tt_l1_ptr uint32_t* freed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_FREED));
+
+    if constexpr (PROBE) {
+        *filled = NSEQ;  // the ring's contents are sent as they are
+        return;
+    }
+    if (const uint32_t skew = get_arg_val<uint32_t>(4)) {
+        riscv_wait(skew);  // X6 XRS_SKEW (debug): this die's sends start late
+    }
+    uint32_t retired = 0, rtrid = 1;  // oldest packet in flight and its trid (1..15)
+    uint32_t j = 0, itrid = 1;        // next packet and its trid
+    uint32_t slot = ring;             // its ring slot
+    const uint32_t ring_end = ring + NSLOT * SLOT;
+    constexpr uint32_t HSZ = sizeof(PACKET_HEADER_TYPE);
+    static_assert(HSZ + 8 <= POFF, "header and local-copy words fit before the payload");
+    const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], get_arg_val<uint32_t>(2), FAB_NOC);
+    uint32_t last_inc = 0;
+    auto retire_one = [&]() {
+        noc_async_read_barrier_with_trid(rtrid);
+        rtrid = rtrid == 15 ? 1 : rtrid + 1;
+        *filled = ++retired;
+    };
+    Cur cur;
+    for (uint32_t s = 0; s < 2 * NSUB; ++s) {
+        const Seg g = segment(s);
+        if (g.n == 0) {
+            continue;
+        }
+        cur.set(s_ch(s >> 1), 2 * g.p0);
+        const uint32_t phoff = RS ? (s >> 1) * PHP + RS_OFF : 0;  // RS multi-phase: this phase's partial / R block
+        if constexpr (RS) {
+            if (NWR) {
+                volatile tt_l1_ptr uint32_t* wr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_WRITTEN));
+                if (*wr < NWR * ((s >> 1) + 1)) {
+                    // publish the previous phase's packets first: the neighbours' next phase waits for their last
+                    // packets (its R gate), and this die's writers wait for that phase through the ring
+                    while (retired < j) {
+                        retire_one();
+                    }
+                    while (*wr < NWR * ((s >> 1) + 1)) {
+                    }
+                }
+            }
+        }
+        const bool fromx = g.src == 0xff;
+        const uint32_t base = fromx ? x_addr : g_addr;
+        const bool lcopy = LOCAL_COPY && DIR == 0 && (s & 1) == 0;
+        uint32_t need = g.need0;
+        const uint32_t seg_end = j + g.n;
+        for (uint32_t i = 0; i < g.n; ++i, ++j) {
+            while (j - *freed >= NSLOT) {
+            }
+            if (need) {
+                if (*arr < need) {
+                    // publish every packet already read before blocking: the arrivals waited for here come from the
+                    // neighbour's same loop, which may itself be waiting on this die's packets
+                    while (retired < j) {
+                        retire_one();
+                    }
+                    while (*arr < need) {
+                    }
+                }
+                ++need;
+            }
+            if (rd_delay) {
+                riscv_wait(rd_delay);  // slack probe (runtime arg 3): RISC cycles added per packet
+            }
+            Cur c1 = cur;
+            c1.adv(1);
+            const uint32_t pg0 = (fromx ? cur.xp() : cur.gp(g.src)) + phoff;
+            const uint32_t pg1 = (fromx ? c1.xp() : c1.gp(g.src)) + phoff;
+            noc_async_read_set_trid(itrid);
+            noc_async_read(page_noc(base, pg0, noc_index), slot + POFF, TB);
+            noc_async_read(page_noc(base, pg1, noc_index), slot + POFF + TB, TB);
+            noc_async_read_set_trid(0);
+            itrid = itrid == 15 ? 1 : itrid + 1;
+            // the packet's fabric header (1 hop; 2-chunk scatter to its G pages at the neighbour; every CH-th and each
+            // segment's last also increments the neighbour worker's arrival counter by the packets since the last)
+            // (the destination NoC addresses are left to the sender, which patches them in from the page indices in
+            // words 2 / 3: that balances the two RISCs, each near the per-die link rate)
+            volatile PACKET_HEADER_TYPE* h = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot + POFF - HSZ);
+            volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+            lc[2] = cur.gp(g.dst) + phoff;
+            lc[3] = c1.gp(g.dst) + phoff;
+            constexpr uint64_t a0 = 0, a1 = 0;
+            h->to_chip_unicast(1);
+            if ((j + 1 - last_inc) >= CH || j + 1 == seg_end) {
+                h->to_noc_fused_unicast_scatter_write_atomic_inc(
+                    tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader(
+                        {a0, a1}, arr_noc, {static_cast<uint16_t>(TB)}, static_cast<uint16_t>(j + 1 - last_inc), true),
+                    PKT);
+                last_inc = j + 1;
+            } else {
+                h->to_noc_unicast_scatter_write(
+                    tt::tt_fabric::NocUnicastScatterCommandHeader({a0, a1}, {static_cast<uint16_t>(TB)}), PKT);
+            }
+            if constexpr (LOCAL_COPY) {  // standalone gather: the forward worker also copies its own tiles to block 0
+                lc[0] = lcopy ? cur.gp(0) : 0xffffffffu;
+                lc[1] = c1.gp(0);
+            }
+            slot += SLOT;
+            if (slot == ring_end) {
+                slot = ring;
+            }
+            cur.adv(2 * L);
+            // retire the oldest when DEPTH packets are in flight
+            if (j + 1 - retired >= DEPTH) {
+                retire_one();
+            }
+        }
+    }
+    while (retired < NSEQ) {
+        retire_one();
+    }
+    if constexpr (RS) {
+        if (NWR) {
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_WRITTEN)) = 0;
+        }
+    }
+}

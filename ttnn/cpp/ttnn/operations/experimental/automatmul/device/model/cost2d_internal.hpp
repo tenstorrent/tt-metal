@@ -1,0 +1,32 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// The _cost2d helpers the 1D price (_mode1d, cost1d.cpp) calls as C2.<name>: defined in cost2d.cpp, unchanged
+// (C2.C at its defaults, AMM_2D_NOC on). Internal to the cost models.
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ttnn::experimental::prim::automatmul::cost2d::internal {
+
+double reload_cycles(int64_t tiles);
+// fixed cycles per K block by subblock size (nb > 2: FASTBLK; power: the TDP activity's cycles)
+double c_blk(int64_t tiles_per_sub, int64_t nb, bool power);
+double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
+                   int64_t kdepth);
+// cycles per subblock of st pages from the writer tables (MEAS_dm s1); col "max" | "n0" | "n1"
+double writer_cycles(const std::string& mem, double st, const std::string& col, int64_t writers);
+double mcast_us(double nbytes, int64_t dests, double hops, double f, double extra);
+double flag_us(double hops, double f);
+double in1_req_us(double f, double in0_gbps);
+double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb);
+// [(c0, width, bank)] in column order
+std::vector<std::array<int64_t, 3>> strip_segments(int64_t Nt_full);
+std::string tb_name(uint32_t w_tb);
+
+}  // namespace ttnn::experimental::prim::automatmul::cost2d::internal

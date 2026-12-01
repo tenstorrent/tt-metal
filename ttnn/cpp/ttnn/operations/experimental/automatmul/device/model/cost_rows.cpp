@@ -1,0 +1,297 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Port of _cost_bands.rows_estimate (the ROWS model; default switches ROWS_NOC, WDIST_RD, ROWS_L1_AGG off since QKV; act_ra() = 1).
+
+#include "cost_bands.hpp"
+#include "cost_bands_internal.hpp"
+
+#pragma STDC FP_CONTRACT OFF
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+
+#include "../amm_hw.hpp"
+#include "../rows/rows_program.hpp"
+#include "clock.hpp"
+
+namespace ttnn::experimental::prim::automatmul::cost {
+
+// (QKV) ROWS weight distribution per grid rectangle, in cycles after the first strip row's response (_cost_bands.wdist_cycles)
+double wdist_cycles(int64_t ns, int64_t kb, int64_t NB, double blk_b, int64_t D, double Hh, bool in_l1) {
+    const int64_t npk = std::max<int64_t>(1, (int64_t(blk_b) + C::PKT - 1) / C::PKT);
+    const double mc = C::MC_RECV_SLOW * blk_b / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
+                      double(npk - 1) * (C::MC_LINK_FIX + C::MC_LINK_DEST * double(D)) + 1 + C::MC_LINK_FIX +
+                      C::MC_LINK_DEST * double(D);
+    if (!in_l1) {  // DRAM input: the pre-QKV form, kept (QKV-3)
+        return double(NB) * (double(ns * kb) * C::C_WDIST_RD + blk_b / 64.0 + C::MC_FIX + C::MC_HOP * Hh);
+    }
+    return double(NB) * (double(ns * kb) * C::C_WDIST_RD_L1 + mc);
+}
+
+namespace {
+constexpr uint32_t ACT_RA = 1;  // _rowsmode.act_ra() (debug hook ROWS_RA unset)
+using RLink = std::tuple<XY, XY, int>;
+}  // namespace
+
+std::optional<std::pair<double, RowsDetail>> rows_estimate(
+    const WeightLayout& w, const CostEpi& epi, uint32_t M, bool in_l1, bool out_l1, std::optional<uint32_t> cb_room,
+    uint32_t n1_rows) {
+    const Geometry die = geometry(w);
+    Epilogue e;
+    e.act = epi.act;
+    e.fp32_out = epi.fp32_out;
+    const auto sh = rows::shape(w, e, M, cb_room);
+    if (!sh) {
+        return std::nullopt;
+    }
+    const auto& co = w.co;
+    std::vector<Core> cores;
+    for (uint32_t y = 0; y < w.gy; ++y) {
+        for (uint32_t x = 0; x < w.gx; ++x) {
+            cores.emplace_back(x, y);
+        }
+    }
+    std::set<uint32_t> nxs, nys;
+    for (const auto& cc : cores) {
+        nxs.insert(co.at(cc)[0]);
+        nys.insert(co.at(cc)[1]);
+    }
+    const std::vector<uint32_t> nx(nxs.begin(), nxs.end()), ny(nys.begin(), nys.end());
+    std::set<uint32_t> east(nx.size() >= 2 ? nx.end() - 2 : nx.begin(), nx.end());
+    std::vector<Core> order = cores;
+    std::stable_sort(order.begin(), order.end(), [&](const Core& a, const Core& b) {
+        const auto ka = std::make_tuple(!east.contains(co.at(a)[0]), -int(co.at(a)[1]), -int(co.at(a)[0]));
+        const auto kb = std::make_tuple(!east.contains(co.at(b)[0]), -int(co.at(b)[1]), -int(co.at(b)[0]));
+        return ka < kb;
+    });
+    std::set<Core> extra(order.begin(), order.begin() + std::min<size_t>(sh->r, order.size()));
+    std::map<Core, int64_t> rows;
+    for (const auto& cc : cores) {
+        rows[cc] = sh->q + (extra.contains(cc) ? 1 : 0);
+    }
+    std::set<uint32_t> topy(ny.begin(), ny.begin() + std::min<size_t>(n1_rows, ny.size()));
+    std::set<Core> top;
+    for (const auto& cc : cores) {
+        if (topy.contains(co.at(cc)[1])) {
+            top.insert(cc);
+        }
+    }
+    const int64_t Kt = w.Kt, Nt = w.Nt, kb = sh->kb, NB = sh->NB;
+    const int64_t page = 2048;
+    std::map<RLink, double> load;
+    std::map<Core, std::set<RLink>> routes;
+    std::vector<XY> srcs;
+    if (in_l1) {
+        for (const auto& s : cores) {
+            srcs.push_back(die.ph(s));
+        }
+    } else {
+        for (const auto& [x, y] : bands::EP_NOC0) {
+            srcs.push_back({x, y});
+        }
+    }
+    for (const auto& cc : cores) {
+        const int64_t nbytes = rows[cc] * Kt * page;
+        const XY dst = die.ph(cc);
+        std::set<RLink> rl;
+        for (const auto& src : srcs) {
+            const bool t1 = top.contains(cc);
+            const auto links = t1 ? Geometry::path1(src, dst) : Geometry::path0(src, dst);
+            for (const auto& [a, b] : links) {
+                const RLink l{a, b, t1 ? 1 : 0};
+                load[l] = load[l] + double(nbytes) / double(srcs.size());
+                rl.insert(l);
+            }
+        }
+        routes[cc] = std::move(rl);
+    }
+    const auto rects = rows::grid_rects(w);
+    const int64_t wb = Kt * Nt * w.tb;
+    double lat_cyc;
+    std::map<Core, double> wlat_cyc;
+    {  // ROWS_NOC
+        const double cpg = in_l1 ? C::C_PG_ISSUE_L1 : C::C_PG_ISSUE_DRAM;
+        std::vector<XY> l1_srcs;
+        for (size_t i = 0; i < cores.size(); i += 7) {
+            l1_srcs.push_back(die.ph(cores[i]));
+        }
+        double accs = 0;
+        for (const auto& cc : cores) {
+            const int noc = top.contains(cc) ? 1 : 0;
+            const XY dst = die.ph(cc);
+            double s = 0;
+            size_t n = 0;
+            if (in_l1) {
+                for (const auto& t : l1_srcs) {
+                    s += noc::lat_read(noc, dst, t, page, false, cpg);
+                    ++n;
+                }
+            } else {
+                for (const auto& t : (noc ? noc::EP_NOC1 : noc::EP_NOC0)) {
+                    s += noc::lat_read(noc, dst, t, page, true, cpg);
+                    ++n;
+                }
+            }
+            accs += s / double(n);
+        }
+        lat_cyc = accs / double(cores.size());
+        int64_t nsr = 0;
+        for (const auto& st : w.live()) {
+            nsr += st.w > 0 ? 1 : 0;
+        }
+        nsr = std::max<int64_t>(1, nsr);
+        const int64_t rq = std::max<int64_t>(64, wb / std::max<int64_t>(1, NB * nsr * kb));
+        for (const auto& r : rects) {
+            const XY sd = die.ph(r.cores.back());
+            double s = 0;
+            for (const auto& d : noc::EP_NOC1) {
+                s += noc::lat_read(1, sd, d, double(rq), true, 36.0);
+            }
+            wlat_cyc[r.cores.back()] = s / 8;
+        }
+    }
+    int64_t tot_act = 0;
+    for (const auto& cc : cores) {
+        tot_act += rows[cc] * Kt * page;
+    }
+    int64_t ns = 0;
+    for (const auto& st : w.live()) {
+        ns += st.w > 0 ? 1 : 0;
+    }
+    const auto run = [&](double f) {
+        const double fk = f * 1e3;
+        auto us = [&](double cyc) { return cyc / fk; };
+        std::map<RLink, double> link_us;
+        for (const auto& [l, v] : load) {
+            link_us[l] = v / (C::EP_B_PER_CLK * fk);
+        }
+        const double agg = std::min(C::ROWS_DRAM_GBPS, 8 * C::EP_B_PER_CLK * f) * 1e3;
+        const double t_ch = double(tot_act + wb * 2) / agg;
+        const double t_ch_l1 = C::ROWS_L1_AGG ? double(tot_act) / agg : 0.0;  // QKV: off
+        const double lat = us(lat_cyc);
+        std::map<Core, double> act_end;
+        std::vector<double> act_vals;
+        for (const auto& cc : cores) {
+            const double t_issue = us(double(rows[cc] * Kt) * (in_l1 ? C::C_PG_ISSUE_L1 : C::C_PG_ISSUE_DRAM) +
+                                      double(rows[cc] * NB) * C::C_ROW_ISSUE);
+            double t_link = 0;
+            bool first = true;
+            for (const auto& l : routes[cc]) {
+                t_link = first ? link_us.at(l) : std::max(t_link, link_us.at(l));
+                first = false;
+            }
+            act_end[cc] = lat + std::max({t_issue, t_link, in_l1 ? t_ch_l1 : t_ch});
+            act_vals.push_back(act_end[cc]);
+        }
+        double t_w = 0.0;
+        for (const auto& r : rects) {
+            const XY a = die.ph(r.cores.back()), b = die.ph(r.cores.front());
+            const double span = std::abs((a.first - b.first) + (a.second - b.second));
+            const int64_t n = std::max<int64_t>(1, (wb + C::PKT - 1) / C::PKT);
+            const double wl = us(wlat_cyc.at(r.cores.back()));
+            t_w = std::max(t_w, wl + us(double(wb) / 64.0 + n * (C::MC_FIX + C::MC_HOP * span) +
+                                        NB * (1 + C::MC_FIX + C::MC_HOP * span)));
+            // WDIST_RD (QKV: wdist_cycles; L1 input: C_WDIST_RD_L1 reads + the linked multicast)
+            t_w = std::max(t_w, wl + us(wdist_cycles(ns, kb, NB, double(wb) / double(NB),
+                                                     int64_t(r.cores.size()) - 1, span, in_l1)));
+        }
+        const double agg_b = agg;
+        std::map<Core, int64_t> burst, tot_b;
+        int64_t sburst = 0;
+        for (const auto& cc : cores) {
+            burst[cc] = std::min<int64_t>(ACT_RA, NB) * rows[cc] * kb * page;
+            tot_b[cc] = rows[cc] * Kt * page;
+            sburst += burst[cc];
+        }
+        const double w_first = std::min(t_w, double(sburst) / agg_b + t_w / double(NB) * double(sh->KCB));
+        double busy = 0.0;
+        std::vector<std::pair<Core, double>> ends;
+        double tot_out = 0;
+        for (const auto& cc : cores) {
+            const int64_t n = rows[cc];
+            if (!n) {
+                continue;
+            }
+            const bool spill = n * Nt > 8;
+            uint32_t sbh, sbw;
+            {  // _rowsmode.subs
+                uint32_t bw = 1;
+                for (auto d : hw::divisors(Nt)) {
+                    if (d <= 8) {
+                        bw = std::max(bw, d);
+                    }
+                }
+                uint32_t bh = 1;
+                for (auto d : hw::divisors(n)) {
+                    if (d * bw <= 8 && d <= bw) {
+                        bh = std::max(bh, d);
+                    }
+                }
+                sbh = spill ? bh : uint32_t(n);
+                sbw = spill ? bw : uint32_t(Nt);
+            }
+            double cyc = double(n * Kt * Nt) * hw::mm_pair_cycles(32, sbh, sbw, w.fidelity, w.tb, kb);
+            if (spill) {
+                cyc += double((NB / sh->KCB) * n * Nt) * C::C_PACK_ACC + double(n * Nt) * C::C_COPY;
+            }
+            busy += cyc;
+            cyc += hw::act_tail_cycles(epi.act, n * Nt, M, 32);
+            double t = std::max(act_end[cc], t_w) + us(cyc) * (double(kb) / double(Kt));
+            if (spill) {
+                double s = 0;
+                for (const auto& j : cores) {
+                    s += double(std::min(tot_b[j], burst[cc]));
+                }
+                const double t_b = lat + s / agg_b;
+                t = std::max(std::max(act_end[cc], t_w) + us(cyc) * (double(sh->KCB * kb) / double(Kt)),
+                             std::max(t_b, w_first) + us(cyc));
+            }
+            ends.emplace_back(cc, std::max(t, us(cyc)));
+            tot_out += double(n * Nt * 2048) * hw::out_scale(epi.act, epi.fp32_out);
+        }
+        double t_first = ends[0].second;
+        for (const auto& [cc, t] : ends) {
+            t_first = std::min(t_first, t);
+        }
+        const double t_out = out_l1 ? 0.0 : tot_out / (8 * C::CH_GBPS * 1e3);
+        double end = 0;
+        bool first = true;
+        for (const auto& [cc, t] : ends) {
+            const double v = std::max(t + us(double(rows[cc] * Nt) * C::C_WPAGE), t_first + t_out);
+            end = first ? v : std::max(end, v);
+            first = false;
+        }
+        end += out_l1 ? C::L_NOC_US : C::L_WR_US;
+        const double T = C::ROWS_FIXED_US + end;
+        RowsDetail d;
+        d.busy_cyc = busy;
+        d.dram_bytes = double(in_l1 ? 0 : tot_act) + double(wb) + (out_l1 ? 0.0 : tot_out);
+        d.noc_bytes = double(wb * int64_t(rects.size()) + (in_l1 ? tot_act : 0));
+        d.act_max = *std::max_element(act_vals.begin(), act_vals.end());
+        std::vector<double> sv = act_vals;
+        std::sort(sv.begin(), sv.end());
+        d.act_med = sv[cores.size() / 2];
+        d.t_w = t_w;
+        d.t_ch = t_ch;
+        double cm = ends[0].second;
+        for (const auto& [cc, t] : ends) {
+            cm = std::max(cm, t);
+        }
+        d.comp_max = cm;
+        d.t_out = t_out;
+        return std::make_pair(T, d);
+    };
+    const std::string wdt = dtype_name(w), fid = fid_name(w.fidelity);
+    auto act = [&](double T, const RowsDetail& d, double) {
+        return clk::clock(wdt, fid,
+                          (d.busy_cyc + C::DRAM_CYC_PER_B * d.dram_bytes + C::NOC_CYC_PER_B * d.noc_bytes) / (T * 1e3));
+    };
+    auto r = clk::solve_clock<RowsDetail>(run, act, C::F_MAX, 1e-3);
+    r.state.clk = r.f;
+    return std::make_pair(r.T, r.state);
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::cost

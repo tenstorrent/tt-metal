@@ -1,0 +1,1352 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Port of _cost2d.py (see cost2d.hpp). Floating-point expressions keep the Python's operation order; parity:
+// cpp-op/parity (cost trace replay of estimate / lower_bound / candidates / plan).
+
+#include "cost2d.hpp"
+
+#pragma STDC FP_CONTRACT OFF
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <set>
+#include <stdexcept>
+
+#include "clock.hpp"
+#include "cost2d_internal.hpp"
+#include "noc.hpp"
+
+namespace ttnn::experimental::prim::automatmul::cost2d {
+
+namespace {
+
+constexpr double INF = std::numeric_limits<double>::infinity();
+constexpr double NEG = -INF;
+
+// _cost2d.C (defaults; AMM_2D_NOC on)
+namespace C {
+constexpr double F_MAX = 1.35, FLOOR_A = 3.23, FLOOR_B = 0.0384, OVH_A = 1.5, OVH_B = 0.0016;
+constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, C1_BCLK = 180.0, C1_BCLK_8 = 164.0;
+constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6, REQ_A_NS = 5.0;
+constexpr double H_WRONG = 27, H_EAST = 17;
+constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_LOOP0 = 200.0, IN0_WARM = 0.05;
+constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A = 265.0, MC_COL_PKT = 270.0;
+constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 60.0, C_BLK_FB_2 = 130.0;
+constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
+constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
+constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
+// AMM_2D_NOC: from _noc's mechanisms
+double MC_PR_CYC() { return noc::mc_packet(16384, 0, 1); }
+constexpr double MC_PR_HOP = noc::PR_HOP;
+double MC_PKT_CYC() { return double(noc::flits(16384)) + noc::PKT_GAP; }
+constexpr double MC_PKT_DEST = noc::ACK;
+constexpr double PKT_CYC = noc::SMALL_PKT;
+constexpr double LINK_B_CLK = noc::LINK_B;
+double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
+double MC_RESP_PG() { return double(noc::flits(2048)); }
+}  // namespace C
+
+constexpr bool JUMP = true;
+constexpr std::array<double, 11> R0_BCLK{51.3, 102.4, 153.6, 183.7, 192.3, 202.0, 209.4, 208.1, 231.2, 231.9, 240.2};
+constexpr double TIE = 5e-4;
+
+}  // namespace
+
+// the helpers _mode1d's price shares (declared in cost2d_internal.hpp)
+namespace internal {
+
+int64_t cdiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
+
+int phases(const std::string& fid) {
+    return fid == "LoFi" ? 1 : (fid == "HiFi2" ? 2 : (fid == "HiFi3" ? 3 : 4));
+}
+
+double reload_cycles(int64_t tiles) {
+    if (tiles >= 32) {
+        return 4725.0 + 148.0 * double(tiles - 32);
+    }
+    static const std::array<std::pair<double, double>, 4> pts{{{0, 0.0}, {8, 758.0}, {16, 1730.0}, {32, 4725.0}}};
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const auto [t0, r0] = pts[i];
+        const auto [t1, r1] = pts[i + 1];
+        if (tiles <= t1) {
+            return r0 + (r1 - r0) * (double(tiles) - t0) / (t1 - t0);
+        }
+    }
+    return 0.0;
+}
+
+double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
+    const int64_t t = std::max<int64_t>(1, std::min<int64_t>(4, tiles_per_sub));
+    if (nb > 2 && !power) {  // FASTBLK (FB_POWER_SAME: the power path keeps the base cycles)
+        return t == 1 ? C::C_BLK_FB_1 : (t == 2 ? C::C_BLK_FB_2 : (t == 3 ? (C::C_BLK_FB_2 + C::C_BLK_FB_4) / 2 : C::C_BLK_FB_4));
+    }
+    return t == 1 ? C::C_BLK_1 : (t == 2 ? C::C_BLK_2 : (t == 3 ? (C::C_BLK_2 + C::C_BLK_4) / 2 : C::C_BLK_4));
+}
+
+double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw, int64_t pcm, int64_t pcn,
+                   int64_t Kt, int64_t nb, double cyc, double rl_cyc, int64_t cores) {
+    const double cyc_blk = c_blk(sh * sw, nb) + C::C_NOCW;
+    const double per_core = double(pcm * pcn * Kt) * cyc + double(nb) * cyc_blk + rl_cyc;
+    const double d = double(16 * phases(fid) * pcm * pcn * Kt) / per_core;
+    return double(cores) * per_core * clk::duty_k(dtype, fid, d);
+}
+
+double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth) {
+    const double mv = double(4 * 4 * phases(fid));
+    const double ua = w_tb >= 2048 ? 17.0 : 16.0;
+    if (sw >= sh) {
+        const double un = ua + (sw == 1 ? 9.0 : 0.0);
+        return std::max(un, mv) + 0.1 + (4.0 / kdepth) * (4.0 / sw);
+    }
+    const double un = 16.0 + 10.0 / sh;
+    return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<int64_t>(sw, 1));
+}
+
+double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
+                   int64_t kdepth) {
+    static const std::map<std::pair<std::string, std::string>, double> m1x1{
+        {{"bf8", "LoFi"}, 10.69}, {{"bf4", "LoFi"}, 6.26},   {{"bf8", "HiFi2"}, 3.46},
+        {{"bf16", "HiFi2"}, 3.32}, {{"bf16", "HiFi4"}, 3.14}, {{"bf8", "HiFi4"}, 3.27}};
+    auto it = m1x1.find({dtype, fid});
+    if (sh * sw == 1 && it != m1x1.end()) {
+        const double base = mm_pair_cycles(1, 4, fid, w_tb, kdepth) + c_blk(4, 0) / double(32 * kdepth);
+        return base + it->second - c_blk(1, 0) / double(32 * kdepth);
+    }
+    return mm_pair_cycles(sh, sw, fid, w_tb, kdepth);
+}
+
+double cfg_pair_cycles(const std::string& dtype, const Cfg& cfg, const std::string& fid, uint32_t w_tb, int64_t kdepth) {
+    const double cyc = pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth);
+    const int64_t r = cfg.rem;
+    if (!r) {
+        return cyc;
+    }
+    const int64_t pcm = cfg.pcm, pcn = cfg.pcn;
+    const double cyc_r = pair_cycles(dtype, cfg.sh, r, fid, w_tb, kdepth);
+    return (double(pcn - r) * cyc + double(r) * cyc_r) / double(pcn) +
+           C::C_REM_SWITCH * double(pcm / cfg.sh) / double(pcm * pcn * kdepth);
+}
+
+int64_t n_subblocks(const Cfg& c) { return int64_t(c.pcm / c.sh) * cdiv(c.pcn, c.sw); }
+
+// ---- output writer tables (MEAS_dm s1, s10)
+constexpr std::array<double, 6> W_CORES{1, 22, 44, 80, 88, 110};
+using WRow = std::array<double, 6>;
+struct WTab {
+    WRow max, n0, n1;
+};
+const std::map<std::pair<std::string, int>, WTab>& w_tab() {
+    static const std::map<std::pair<std::string, int>, WTab> t{
+        {{"dram", 1},
+         {{432, 446.5, 478.8, 873.2, 870.3, 1032.4}, {432, 443.8, 473.8, 634.6, 658.5, 745.9},
+          {432, 444.2, 451.6, 477.9, 493.3, 552.1}}},
+        {{"dram", 2},
+         {{484, 539.8, 883.9, 1580.2, 1614.9, 1923.9}, {484, 529.0, 773.5, 1122.0, 1152.7, 1326.7},
+          {484, 497.2, 535.2, 676.7, 788.6, 908.1}}},
+        {{"dram", 4},
+         {{586, 1025.9, 1753.9, 3172.6, 3198.0, 3819.9}, {586, 909.6, 1381.0, 2164.0, 2187.1, 2526.3},
+          {586, 636.0, 818.8, 1163.7, 1329.6, 1563.0}}},
+        {{"l1", 1},
+         {{414, 422.7, 426.1, 434.2, 436.7, 448.7}, {414, 413.3, 416.0, 421.2, 422.7, 427.2},
+          {414, 409.6, 411.6, 421.7, 424.2, 435.6}}},
+        {{"l1", 2},
+         {{480, 513.7, 524.0, 560.0, 576.8, 656.9}, {480, 502.8, 508.4, 522.0, 531.8, 547.0},
+          {480, 484.5, 493.6, 530.5, 544.4, 599.6}}},
+        {{"l1", 4},
+         {{576, 767.9, 807.6, 1052.8, 1059.3, 1332.8}, {576, 703.8, 752.9, 792.5, 824.3, 875.7},
+          {576, 601.0, 633.4, 859.4, 886.8, 984.8}}}};
+    return t;
+}
+
+double w_interp(const WRow& ys, double x) {
+    if (x >= W_CORES.back()) {
+        return ys.back() > 1.5 * ys[0] ? ys.back() * std::max(1.0, x / W_CORES.back()) : ys.back();
+    }
+    for (size_t i = 0; i + 1 < W_CORES.size(); ++i) {
+        if (x <= W_CORES[i + 1]) {
+            return ys[i] + (ys[i + 1] - ys[i]) * (x - W_CORES[i]) / (W_CORES[i + 1] - W_CORES[i]);
+        }
+    }
+    return ys.back();
+}
+
+// the largest aggregate (B/clk) the writer probe measured on column col (its writers: all cores for "max", half of them
+// for "n0" / "n1"), over the subblock sizes 1 / 2 / 4 (_cost2d._w_cap)
+double w_cap(const std::string& mem, const std::string& col) {
+    const double n = col == "max" ? W_CORES.back() : W_CORES.back() / 2;
+    double best = 0;
+    bool first = true;
+    for (int stv : {1, 2, 4}) {
+        const auto& t = w_tab().at({mem, stv});
+        const WRow& ys = col == "max" ? t.max : (col == "n0" ? t.n0 : t.n1);
+        const double v = n * stv * 2048 / ys.back();
+        if (first || v > best) {
+            best = v;
+            first = false;
+        }
+    }
+    return best;
+}
+
+double writer_cycles(const std::string& mem, double st, const std::string& col, int64_t writers) {
+    auto at = [&](int stv) {
+        const double x = col == "max" ? double(writers) : double(2 * writers);
+        const auto& t = w_tab().at({mem, stv});
+        const WRow& ys = col == "max" ? t.max : (col == "n0" ? t.n0 : t.n1);
+        return w_interp(ys, std::max(1.0, x));
+    };
+    double y = 0;
+    if (st == 1 || st == 2 || st == 4) {
+        y = at(int(st));
+    } else if (st == 3) {
+        y = (at(2) + at(4)) / 2;
+    } else {
+        y = at(4) * st / 4;
+    }
+    const double x = col == "max" ? double(writers) : double(2 * writers);
+    if (x > W_CORES.back()) {
+        // PF2 (MAIN-2): more writers than the probe had share what that column's path delivered at the probe's size,
+        // its largest aggregate over the subblock sizes (_w_cap: DRAM n1 288 B/clk)
+        const double z = double(writers) * st * 2048 / w_cap(mem, col);
+        y = z > y ? z : y;
+    }
+    return y;
+}
+
+double writer_subblock_cycles(const std::string& mem, double st, int64_t cores, int64_t nbx, int64_t nby, bool all1) {
+    if (all1) {
+        return writer_cycles(mem, st, "n1", cores);
+    }
+    const int64_t n0w = std::min(cores, nbx + nby - 1);
+    double w = writer_cycles(mem, st, "n0", n0w);
+    if (cores > n0w) {
+        w = std::max(w, writer_cycles(mem, st, "n1", cores - n0w) * 1.0);
+    }
+    return w;
+}
+
+double mcast_us(double nbytes, int64_t dests, double hops, double f, double extra = 0.0) {
+    if (dests <= 0) {
+        return 0.0;
+    }
+    const int64_t npkt = std::max<int64_t>(1, int64_t(std::ceil(nbytes / 16384)));
+    double cyc = C::MC_PR_CYC() + C::MC_PR_HOP * hops + double(npkt - 1) * (C::MC_PKT_CYC() + C::MC_PKT_DEST * double(dests) + extra);
+    if (nbytes < double(npkt * 16384) && npkt > 1) {
+        cyc -= (double(npkt * 16384) - nbytes) / C::LINK_B_CLK;
+    }
+    return cyc / (f * 1e3);
+}
+
+double flag_us(double hops, double f) { return (C::PKT_CYC + C::MC_PR_HOP * hops) / (f * 1e3); }
+
+double mcast_col_us(double nbytes, int64_t dests, double f) {
+    if (dests <= 0) {
+        return 0.0;
+    }
+    return (C::MC_COL_A + nbytes / 16384 * (C::MC_COL_PKT + C::MC_PKT_DEST * double(dests - 7))) / (f * 1e3);
+}
+
+double c1_bclk(int64_t rows) {
+    if (rows >= 10) {
+        return C::C1_BCLK;
+    }
+    return C::C1_BCLK_8 + (C::C1_BCLK - C::C1_BCLK_8) * std::max(0.0, double(rows - 8)) / 2;
+}
+
+double r0_bclk(int64_t n) {
+    return R0_BCLK[std::min<int64_t>(std::max<int64_t>(n, 1), int64_t(R0_BCLK.size())) - 1];
+}
+
+double in0_cap_bclk(int64_t n, bool tr) { return tr ? r0_bclk(n) : c1_bclk(n); }
+
+uint32_t in1_slots(int64_t nb) { return nb >= 3 ? 3 : uint32_t(std::min<int64_t>(nb, 2)); }
+
+std::vector<std::array<int64_t, 3>> strip_segments(int64_t Nt_full) {
+    const int64_t q = Nt_full / 32, r = Nt_full % 32;
+    std::array<int64_t, 8> extra;
+    for (int b = 0; b < 8; ++b) {
+        extra[b] = r / 8 + (b < r % 8 ? 1 : 0);
+    }
+    std::vector<std::array<int64_t, 3>> segs;
+    int64_t c0 = 0;
+    for (int j = 0; j < 4; ++j) {
+        for (int b = 0; b < 8; ++b) {
+            const int64_t w = q + (j < extra[b] ? 1 : 0);
+            if (w) {
+                segs.push_back({c0, w, b});
+            }
+            c0 += w;
+        }
+    }
+    return segs;
+}
+
+// PF4 (N16-1): what a row-0 in1 sender's own next-block strip responses put on the NoC0 column links its block
+// multicast runs: a response turning south at its bank's endpoint row r shares the links r -> nby - 1 when
+// 1 <= r <= nby - 2. -> (bytes per block, bytes of one request per such bank summed) of the worst column
+std::pair<int64_t, int64_t> resp_overlap(int64_t pcn, int64_t nbx, int64_t nby, int64_t nt0, int64_t Nt, int64_t Nt_full,
+                                         int64_t ibw, int64_t w_tb) {
+    static constexpr std::array<int64_t, 8> EP_ROW{9, 0, 7, 3, 9, 1, 6, 4};
+    const auto segs = strip_segments(Nt_full);
+    std::pair<int64_t, int64_t> worst{0, 0};
+    for (int64_t x = 0; x < nbx; ++x) {
+        const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+        int64_t b = 0, r = 0;
+        for (const auto& [c0, w, bank] : segs) {
+            const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
+            if (lo < hi && 1 <= EP_ROW[bank] && EP_ROW[bank] <= nby - 2) {
+                b += (hi - lo) * ibw * w_tb;
+                r += (hi - lo) * w_tb;
+            }
+        }
+        worst = std::max(worst, std::make_pair(b, r));
+    }
+    return worst;
+}
+
+struct In1Shape {
+    double link;
+    int64_t nreq_max;
+    double tot, occ;
+};
+
+In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb) {
+    std::array<double, 8> occ{};
+    const auto segs = strip_segments(Nt_full);
+    int64_t nreq_max = 0, tot = 0, link = 0;
+    for (int64_t x = 0; x < nbx; ++x) {
+        const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+        int64_t nreq = 0, b = 0;
+        for (const auto& [c0, w, bank] : segs) {
+            const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
+            if (lo < hi) {
+                const int64_t sz = (hi - lo) * w_tb;
+                occ[bank] += double(ibw) * (C::REQ_A_NS + double(sz) / C::CH0_GBPS) * 1e-3;
+                nreq += ibw;
+                b += ibw * sz;
+            }
+        }
+        nreq_max = std::max(nreq_max, nreq);
+        tot += b;
+        link = std::max(link, b);
+    }
+    return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
+}
+
+double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                    double f, double req_us, bool tr) {
+    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb);
+    double agg, per;
+    if (!tr) {  // IN1_R0AGG
+        agg = r0_bclk(nbx) * f;
+        per = 0.0;
+    } else {
+        agg = c1_bclk(nbx) * f;
+        per = s.link / (agg / double(nbx) * 1e3);
+    }
+    return std::max({s.link / (C::LINK_B_CLK * f * 1e3), double(s.nreq_max) * req_us, agg ? s.tot / (agg * 1e3) : 0.0,
+                     s.occ, per});
+}
+
+double in1_req_us(double f, double in0_gbps = 0.0) {  // IN1_CH_SHARE
+    const double u0 = std::min(1.0, in0_gbps / (8 * C::CH_PG_GBPS));
+    return C::C_REQ1_ALONE / (f * 1e3) + u0 * 2048 / (C::CH_PG_GBPS * 1e3) / 2;
+}
+
+double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
+    std::vector<double> bal;
+    for (int64_t blk = 0; blk < std::min<int64_t>(nb, 8); ++blk) {
+        std::array<int64_t, 8> load{};
+        for (int64_t r = 0; r < Mt; ++r) {
+            const int64_t base = r * Kt;
+            for (int64_t k = blk * ibw; k < (blk + 1) * ibw; ++k) {
+                load[(base + k) % 8] += 1;
+            }
+        }
+        const int64_t s = std::accumulate(load.begin(), load.end(), int64_t(0));
+        bal.push_back(double(s) / 8 / double(*std::max_element(load.begin(), load.end())));
+    }
+    double t = 0;
+    for (double v : bal) {
+        t += v;
+    }
+    return t / double(bal.size());
+}
+
+std::string tb_name(uint32_t w_tb) { return w_tb == 2048 ? "bf16" : (w_tb == 576 ? "bf4" : "bf8"); }
+
+double out_l1(uint32_t ocb) { return double(ocb + 4096); }  // OUT_IN_PARTIALS off
+
+}  // namespace internal
+
+using namespace internal;
+
+double period(double span, uint32_t cores) {
+    return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
+}
+
+std::pair<double, Terms> simulate(
+    uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const std::string& fid, const Cfg& cfg, Io io, double f,
+    const std::string& dtype_in, double rho, double act_cyc) {
+    const int64_t Mt = Mt_, Kt = Kt_, Nt = Nt_;
+    const int64_t pcm = cfg.pcm, pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
+    const int64_t nobm = std::max<uint32_t>(1, cfg.nob), nobw = std::max<uint32_t>(1, cfg.nobw);
+    const int64_t nob = nobm * nobw;  // output blocks per core (M x N)
+    const int64_t nbx = cdiv(Nt, pcn * nobw), nby = cdiv(Mt, pcm * nobm);
+    const int64_t cores = nbx * nby;
+    int64_t nb = Kt / ibw;
+    const int64_t dbuf = nb > 1 ? 2 : 1;
+    const bool ra = cfg.read_ahead;
+    const int64_t nslot1 = ra ? in1_slots(nb) : dbuf;
+    int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
+    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
+                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) >
+                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC)
+        nslot0 = dbuf;
+    }
+    const bool din = io.din, dout = io.dout;
+    const std::string dtype = dtype_in.empty() ? tb_name(w_tb) : dtype_in;
+    const double fk = f * 1e3;
+    const bool tr = cfg.tr;
+    const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
+    // ---- in0
+    const int64_t n0 = pcm * ibw;
+    const double B0 = double(n0 * 2048);
+    int64_t n0s = 1;
+    double agg = 0, r0, L0;
+    if (din) {
+        const double bal = in0_bank_balance(Mt, Kt, ibw, nb);
+        agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS) * bal;
+        const double conc = 1.0 + double(n0s * nby - 1) * std::min(1.0, rho);
+        r0 = std::min(C::LINK_B_CLK * f, agg / conc);
+        L0 = C::L_PAGE_DRAM;
+    } else {
+        r0 = 2048 * f / C::C_PG_L1;
+        L0 = C::L_PAGE_L1;
+    }
+    const double tpg0 = 2048 / (r0 * 1e3);
+    double tpg_first = tpg0;
+    const double tpg_ = tpg0;
+    if (din) {  // IN0_FIRST_ALL
+        tpg_first = 2048 / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3);
+    }
+    const double B1 = double(ibw * pcn * w_tb);
+    double x2s = 0.0;  // (MC_2S_OV: replaced by rx_s)
+    const double rx_s = (nby > 1 && nbx > 1) ? C::MC_RX_S : 0.0;
+    const double he = std::max(double(nbx - 1), C::H_EAST);
+    (void)he;
+    std::vector<double> h0{C::H_WRONG};
+    if (tr) {
+        n0s = 1;
+        h0 = {double(std::max<int64_t>(1, nbx - 1))};
+    }
+    std::vector<double> mc0v, fl0v;
+    for (double h : h0) {
+        mc0v.push_back(mcast_us(B0, nbx - 1, h, f, x2s));
+        fl0v.push_back(nbx > 1 ? flag_us(tr ? h0[0] : C::H_WRONG, f) : 0.0);
+    }
+    const double rx_s0 = tr ? 0.0 : rx_s, rx_s1 = tr ? rx_s : 0.0;
+    if (tr && nby > 1 && nbx > 1) {  // MC_COL_X
+        for (auto& m : mc0v) {
+            m = m + B0 / 16384 * C::MC_COL_RX / fk;
+        }
+    }
+    const double mc0 = mc0v[0], fl0 = fl0v[0];
+    (void)mc0;
+    (void)fl0;
+    // ---- in1
+    double in0_gbps = 0.0;
+    if (din) {
+        const double tb_ = (double(pcm * pcn * ibw) * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb)) / fk;
+        in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
+    }
+    const double req1 = in1_req_us(f, in0_gbps);
+    const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr);
+    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb);
+    // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
+    const double rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
+    const int64_t nreq1 = shp.nreq_max;
+    const double q1 = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, nreq1)));
+    const double L1 = C::L_RD_IN1;
+    const double iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
+    double mc1, fl1;
+    if (tr) {
+        mc1 = mcast_us(B1, nby - 1, C::H_WRONG, f);
+        fl1 = nby > 1 ? flag_us(C::H_WRONG, f) : 0.0;
+    } else {  // MC_COL
+        mc1 = mcast_col_us(B1, nby - 1, f);
+        fl1 = 0.0;
+    }
+    const double sem = C::PKT_CYC / fk;
+    const double npk1 = B1 / 16384;
+    double resp1 = 0.0, ovP = 0.0;
+    if (nby > 1 && !tr) {  // MC_COL_X
+        if (nbx > 1) {
+            mc1 += npk1 * C::MC_COL_RX / fk;
+        }
+        if (nslot1 > 2) {  // PF4: the worst column's next-block responses on its multicast links
+            const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb);
+            const double ovL = double(ovb) / C::LINK_B_CLK / fk;
+            ovP = npk1 * double(ovr) / C::LINK_B_CLK / fk;
+            resp1 = ovL;
+        }
+    }
+    // ---- compute
+    const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
+    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
+    const double t_blk = blk_cyc / fk;
+    const int64_t nsub = n_subblocks(cfg);
+    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
+    const double reload = rl_cyc / fk;
+    const int64_t nbt = nob * nb;
+    const double tiles = double(sh * sw);
+    const double osc = cfg.osc();
+    const double w = writer_subblock_cycles(dout ? "dram" : "l1", tiles * osc, cores, nbx, nby, tr) / fk;
+    std::vector<double> wdone;
+    std::vector<double> C_end(nbt, 0.0), Cs_end(nbt, 0.0);
+    const double iss0pg = C::C_ISS0_PG();
+
+    auto seg0 = [&](double t, double n, double stream, std::optional<double> tpg) {
+        const double s0 = t + (din ? C::C_ISS0_BLK / fk : 0.0);
+        const double tp = tpg.has_value() && *tpg != 0.0 ? *tpg : tpg_;
+        const double done = std::max(std::max(s0 + L0, stream) + n * tp, s0 + n * iss0pg / fk + L0);
+        const double t_end = std::max(t + (C::C_ISS0_BLK + n * iss0pg) / fk, done - std::min(n, C::Q_RD) * tp);
+        return std::array<double, 4>{done, t_end, std::max(0.0, done - std::max(s0 + L0, stream)), done};
+    };
+
+    std::vector<std::pair<double, double>> segs;  // (last landing, pages) of the sender's recent read segments
+    double risc1 = 0, stream1 = 0, rd_busy0 = 0;
+    std::vector<std::pair<double, double>> mc1w, mc0w;
+    double risc0v = 0, stream0v = 0;
+    std::map<int64_t, double> rd_end0, rd_end1;
+    double exp0 = 0, exp1 = 0;
+    double A0 = 0, B0_ = 0;
+    std::optional<std::vector<double>> prev_vec, prev_d;
+    std::array<bool, 2> prev_flags{};
+    int64_t k = 0;
+    const double inf = INF;
+    while (k < nbt) {
+        // ---- in1 sender iteration k
+        const double slot_free1 = k >= nslot1 ? C_end[k - nslot1] : NEG;
+        double t = risc1 > slot_free1 ? risc1 : slot_free1;
+        if (!rd_end1.contains(k)) {
+            stream1 = rd_end1[k] = std::max(t + L1, stream1) + rd1;
+            t += iss1;
+        }
+        double slow1 = 1.0;
+        std::optional<std::pair<double, double>> rw;
+        bool early = false;
+        if (nslot1 > 2 && k + 1 < nbt && !rd_end1.contains(k + 1)) {  // IN1_EARLY
+            const int64_t nxt = k + 1 - nslot1;
+            if ((nxt >= 0 ? C_end[nxt] : NEG) <= t) {
+                early = true;
+                stream1 = rd_end1[k + 1] = std::max(stream1 + rd1, t + L1 + rd1_own);  // PF4
+                const double rs1 = stream1 - rd1;
+                rw = std::make_pair(rs1, stream1);
+                t += iss1;
+                t = std::max(t, stream1 - q1 * rd1);  // IN1_PACED
+                slow1 = C::MC_RESP_SLOW;
+            }
+        }
+        t = std::max(t, rd_end1.at(k));
+        if (nslot1 > 2 && k + 1 < nbt && !early) {
+            const int64_t nxt = k + 1 - nslot1;
+            t = std::max(t, nxt >= 0 ? C_end[nxt] : NEG);
+            stream1 = rd_end1[k + 1] = std::max(stream1 + rd1, t + L1 + rd1_own);  // PF4 (as the early issue above)
+            const double rs1 = stream1 - rd1;
+            rw = std::make_pair(rs1, stream1);
+            t += iss1;
+            t = std::max(t, stream1 - q1 * rd1);
+            slow1 = C::MC_RESP_SLOW;
+        }
+        t = std::max(t, slot_free1 + sem);
+        if (resp1 && rw.has_value()) {
+            // PF4: the next-block responses arrive spread over the sender's period T: x = ovL d / (T - ovL), at most
+            // every overlapping byte (ovL) and one response packet per router per multicast packet (ovP)
+            const double d1 = mc1 * slow1;
+            const double T_ = (mc1w.size() >= 2 && mc1w.back().first > mc1w[mc1w.size() - 2].first)
+                                  ? mc1w.back().first - mc1w[mc1w.size() - 2].first
+                                  : iss1 + d1 + C::C_LOOP0 / fk;
+            const double a_ = T_ > 1.25 * resp1 ? resp1 * d1 / (T_ - resp1) : resp1;
+            double m = a_;
+            m = resp1 < m ? resp1 : m;
+            m = ovP < m ? ovP : m;
+            t += m;
+        }
+        double d1x = 0.0;
+        if (rx_s1 && mc0w.size() >= 2 && mc0w.back().first > mc0w[mc0w.size() - 2].first) {
+            d1x = rx_s1 *
+                  std::min(1.0, (mc0w.back().second - mc0w.back().first) / (mc0w.back().first - mc0w[mc0w.size() - 2].first)) *
+                  mc1;
+        }
+        mc1w.emplace_back(t, t + mc1 * slow1 + d1x);
+        t += mc1 * slow1 + d1x;
+        const double B = t + fl1;
+        risc1 = t;
+        if (tr) {  // PF2 (PF-1): the transposed in1 sender's own RISC loop outside its strip reads and its multicast
+            risc1 += C::C_LOOP0 / fk;
+        }
+        // ---- in0 sender iteration k (IN0_CONC, one sender per row, kernel order)
+        const double slot_free = k >= nslot0 ? C_end[k - nslot0] : NEG;
+        const double own_free = k >= nslot0 ? Cs_end[k - nslot0] : NEG;  // IN0_OWNSLOT
+        double risc0 = risc0v, stream0 = stream0v;
+        t = risc0 > own_free ? risc0 : own_free;
+        const double npk = double(n0);
+        if (!rd_end0.contains(k)) {
+            const auto r = seg0(t, npk, stream0, k < n0s ? std::optional<double>(tpg_first) : std::nullopt);
+            stream0 = r[0];
+            t = r[1];
+            rd_busy0 += r[2];
+            rd_end0[k] = stream0;
+            segs.emplace_back(r[3], npk);
+        }
+        const int64_t kn = k + n0s;
+        const int64_t nxt = kn - nslot0;
+        const double own_nxt = (0 <= nxt && nxt < k) ? Cs_end[nxt] : (nxt < 0 ? NEG : inf);
+        const bool prefetch = nslot0 > 2 && kn < nbt && !rd_end0.contains(kn) && own_nxt <= t;
+        const double nkn = prefetch ? double(n0) : 0.0;
+        double npre = 0;
+        if (prefetch) {
+            npre = (din && 0 < C::IN0_PFCAP && C::IN0_PFCAP < nkn && nkn > C::IN0_PFMIN) ? double(C::IN0_PFCAP) : nkn;
+            const auto r = seg0(t, npre, stream0, std::nullopt);
+            stream0 = r[0];
+            t = r[1];
+            rd_busy0 += r[2];
+            rd_end0[kn] = r[3];
+            segs.emplace_back(r[3], npre);
+        }
+        t = std::max({t, rd_end0.at(k), slot_free + sem});
+        double d = mc0v[0];
+        const double res = nbx > 1 ? std::min(d, (C::MC_PR_CYC() + C::MC_PR_HOP * h0[0]) / fk) : 0.0;
+        double pend = 0;
+        for (const auto& [e_, n_] : segs) {
+            if (e_ > t + res) {
+                pend += std::min(n_, (e_ - t - res) / tpg0);
+            }
+        }
+        if (pend > 0) {
+            const double p_ = C::MC_RESP_PG() / fk;
+            double dd = d - res;
+            dd = pend * tpg0 <= dd + p_ * pend ? dd + p_ * pend : dd / (1.0 - std::min(0.9, p_ / tpg0));
+            d = res + dd;
+        }
+        if (segs.size() > 2) {
+            segs.erase(segs.begin(), segs.end() - 2);
+        }
+        if (rx_s0 && mc1w.size() >= 2 && mc1w.back().first > mc1w[mc1w.size() - 2].first) {
+            const double ovf = std::min(
+                1.0, (mc1w.back().second - mc1w.back().first) / (mc1w.back().first - mc1w[mc1w.size() - 2].first));
+            d += rx_s0 * ovf * mc0v[0];
+        }
+        mc0w.emplace_back(t, t + d);
+        t += d;
+        const double A_own = t;
+        const double A = t + fl0v[0];
+        double loop = C::C_LOOP0;
+        if (prefetch && nkn > npre) {
+            const auto r = seg0(t + C::PKT_CYC / fk, nkn - npre, stream0, std::nullopt);
+            stream0 = r[0];
+            t = r[1];
+            rd_busy0 += r[2];
+            auto it = rd_end0.find(kn);
+            rd_end0[kn] = std::max(it != rd_end0.end() ? it->second : r[3], r[3]);
+            segs.emplace_back(r[3], nkn - npre);
+            loop = std::max(0.0, loop - C::PKT_CYC);
+        }
+        t += loop / fk;
+        risc0v = t;
+        stream0v = stream0;
+        // ---- compute
+        const double prev = k > 0 ? C_end[k - 1] : 0.0;
+        double start = std::max({prev, A, B});
+        if (k > 0 && start > prev) {
+            if (A >= B) {
+                exp0 += start - prev;
+            } else {
+                exp1 += start - prev;
+            }
+        }
+        const bool lastk = k % nb == nb - 1;
+        if (lastk && !wdone.empty() && nob > 1) {
+            start = std::max(start, wdone.back() - t_blk);
+        }
+        C_end[k] = start + t_blk + (lastk ? reload : 0.0);
+        Cs_end[k] = std::max({k > 0 ? Cs_end[k - 1] : 0.0, A_own, B}) + t_blk + (lastk ? reload : 0.0);
+        if (lastk && nob > 1 && k + 1 < nbt) {
+            wdone.push_back(C_end[k] - t_blk - reload + (t_blk + reload) / double(nsub) + double(nsub) * w);
+        }
+        if (k == 0) {
+            A0 = A;
+            B0_ = B;
+        }
+        const int64_t ob0 = k - k % nb;
+        if (JUMP && n0s == 1 && std::max<int64_t>(4, 3) <= k - ob0 && k < ob0 + nb - 4) {
+            auto i0 = rd_end0.find(k + 1);
+            auto i1 = rd_end1.find(k + 1);
+            const bool n0none = i0 == rd_end0.end(), n1none = i1 == rd_end1.end();
+            const double n0n = n0none ? 0.0 : i0->second, n1n = n1none ? 0.0 : i1->second;
+            // vec without the two flags: risc0, stream0, risc1, stream1, C_end k..k-2, n0n, n1n, rd_busy0, exp0, exp1,
+            // Cs_end k..k-2
+            const std::vector<double> vec{risc0v, stream0v, risc1, stream1, C_end[k], C_end[k - 1], C_end[k - 2], n0n,
+                                          n1n, rd_busy0, exp0, exp1, Cs_end[k], Cs_end[k - 1], Cs_end[k - 2]};
+            const std::array<bool, 2> flags{n0none, n1none};
+            if (prev_vec.has_value() && flags == prev_flags) {
+                std::vector<double> dv(vec.size());
+                for (size_t i = 0; i < vec.size(); ++i) {
+                    dv[i] = vec[i] - (*prev_vec)[i];
+                }
+                const double dt = dv[4];
+                const double tol = 1e-9 * std::max(1.0, std::abs(C_end[k]));
+                bool same = true;
+                for (size_t i = 0; i < dv.size(); ++i) {
+                    if ((i < 9 || i >= 12) && !(i == 7 && n0none) && !(i == 8 && n1none)) {
+                        same = same && std::abs(dv[i] - dt) <= tol;
+                    }
+                }
+                bool same_d = false;
+                if (same && prev_d.has_value()) {
+                    same_d = true;
+                    for (size_t i = 0; i < dv.size(); ++i) {
+                        same_d = same_d && std::abs(dv[i] - (*prev_d)[i]) <= tol;
+                    }
+                }
+                if (same_d) {
+                    const int64_t m = ob0 + nb - 3 - k;
+                    for (int64_t j = 1; j <= m; ++j) {
+                        C_end[k + j] = C_end[k] + double(j) * dt;
+                        Cs_end[k + j] = Cs_end[k] + double(j) * dt;
+                    }
+                    const double sh_ = double(m) * dt;
+                    risc0v += sh_;
+                    stream0v += sh_;
+                    for (auto& [e_, n_] : segs) {
+                        e_ += sh_;
+                    }
+                    risc1 += sh_;
+                    stream1 += sh_;
+                    rd_busy0 += double(m) * dv[9];
+                    exp0 += double(m) * dv[10];
+                    exp1 += double(m) * dv[11];
+                    if (!n0none) {
+                        rd_end0[k + 1 + m] = n0n + sh_;
+                    }
+                    if (!n1none) {
+                        rd_end1[k + 1 + m] = n1n + sh_;
+                    }
+                    k += m + 1;
+                    prev_vec.reset();
+                    prev_d.reset();
+                    continue;
+                }
+                if (same) {
+                    prev_d = dv;
+                } else {
+                    prev_d.reset();
+                }
+            }
+            prev_vec = vec;
+            prev_flags = flags;
+        }
+        k += 1;
+    }
+    const double t_first = std::max(A0, B0_);
+    const double last_start = C_end.back() - t_blk - reload;
+    const double per_sub = (t_blk + reload) / double(nsub);
+    double wr = std::max(risc1, last_start);
+    const double p_act = tiles * act_cyc / fk;
+    double avail = last_start;
+    for (int64_t j = 0; j < nsub; ++j) {
+        avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act;
+        wr = std::max(wr, avail) + w;
+    }
+    const double span = std::max({wr, C_end.back(), avail});
+    const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
+    double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
+    const double A_bytes = double(nobw * Mt * Kt * 2048), W_bytes = double(nobm * Kt * Nt * w_tb);
+    const double O_bytes = double(Mt * Nt * 2048) * osc;
+    const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0);
+    const double noc_bytes = (nbx > 1 ? A_bytes : 0.0) + (nby > 1 ? W_bytes : 0.0) + (din ? 0.0 : A_bytes) +
+                             (dout ? 0.0 : O_bytes);
+    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    std::vector<double> mid;
+    for (int64_t j = 2; j < nb - 1; ++j) {
+        mid.push_back(C_end[j] - C_end[j - 1]);
+    }
+    std::sort(mid.begin(), mid.end());
+    Terms tm;
+    tm.f = f;
+    tm.cores = cores;
+    tm.nb = nb;
+    tm.nslot0 = nslot0;
+    tm.nslot1 = nslot1;
+    tm.rho = rho_new;
+    tm.fill = t_first;
+    tm.period = mid.empty() ? 0.0 : mid[mid.size() / 2];
+    tm.compute = double(nbt) * t_blk;
+    tm.nob = nob;
+    tm.exp_in0 = exp0;
+    tm.exp_in1 = exp1;
+    tm.out_tail = span - C_end.back();
+    tm.busy = busy;
+    return {span, tm};
+}
+
+std::pair<double, Terms> estimate(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, const Cfg& cfg, Io io,
+    uint32_t w_tb, double f_lo, double act_cyc, std::optional<double> f_at) {
+    const bool din = io.din;
+    const int64_t nby = cdiv(Mt, int64_t(cfg.pcm) * std::max<uint32_t>(1, cfg.nob));
+    double bal = 0;
+    if (din) {
+        bal = in0_bank_balance(Mt, Kt, cfg.ibw, Kt / cfg.ibw);
+    }
+    const int64_t n0s = 1;
+    auto r0 = [&](double f, double rho) {
+        const double agg = std::min(in0_cap_bclk(nby, cfg.tr) * f, 8 * C::CH_PG_GBPS) * bal;
+        return std::min(C::LINK_B_CLK * f, agg / (1.0 + double(n0s * nby - 1) * std::min(1.0, rho)));
+    };
+    double warm = 1.0;
+    auto run = [&](double f) {
+        double rho = 1.0;
+        if (din) {  // IN0_CONC
+            rho = std::min(1.0, warm + C::IN0_WARM);
+            auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, rho, act_cyc);
+            if (tm.rho > rho + 0.01 && rho < 1.0) {
+                rho = 1.0;
+                std::tie(span, tm) = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, rho, act_cyc);
+            }
+            for (int i = 0; i < 8; ++i) {
+                const double r = tm.rho;
+                if (std::abs(r - rho) < 0.01 || r0(f, r) == r0(f, rho)) {
+                    break;
+                }
+                rho = r;
+                std::tie(span, tm) = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, rho, act_cyc);
+            }
+            warm = rho;
+            return std::make_pair(period(span, tm.cores), tm);
+        }
+        auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, rho, act_cyc);
+        return std::make_pair(period(span, tm.cores), tm);
+    };
+    if (f_at) {
+        auto r = run(*f_at);
+        r.second.disp = dispatch_terms_2d(Mt, Nt, cfg, *f_at);  // TRC: reported, not priced
+        return r;
+    }
+    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3)); };
+    auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
+    r.state.disp = dispatch_terms_2d(Mt, Nt, cfg, r.f);  // TRC: reported, not priced
+    return {r.T, r.state};
+}
+
+std::pair<int64_t, int64_t> dispatch_rects_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg) {
+    const int64_t nbx = cdiv(Nt, int64_t(cfg.pcn) * std::max<uint32_t>(1, cfg.nobw));
+    const int64_t nby = cdiv(Mt, int64_t(cfg.pcm) * std::max<uint32_t>(1, cfg.nob));
+    const int64_t n_kg = (nbx > 1 ? 2 : 1) * (nby > 1 ? 2 : 1);
+    return {n_kg + (n_kg > 1 ? 1 : 0), n_kg};
+}
+
+dispatch::Terms dispatch_terms_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg, double f, int64_t calls) {
+    const auto [n_cfg, n_kg] = dispatch_rects_2d(Mt, Nt, cfg);
+    return dispatch::terms(n_cfg, n_kg, f, calls);
+}
+
+double dram_cyc_per_b() { return C::DRAM_CYC_PER_B; }
+double noc_cyc_per_b() { return C::NOC_CYC_PER_B; }
+
+std::pair<double, double> lower_bound(
+    uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
+    const std::string& dtype_in, bool clocked) {
+    const int64_t Mt = Mt_, Kt = Kt_, Nt = Nt_;
+    const int64_t pcm = cfg.pcm, pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
+    const int64_t nobm = std::max<uint32_t>(1, cfg.nob), nobw = std::max<uint32_t>(1, cfg.nobw);
+    const int64_t nob = nobm * nobw;  // output blocks per core (M x N)
+    const int64_t nbx = cdiv(Nt, pcn * nobw), nby = cdiv(Mt, pcm * nobm);
+    const int64_t cores = nbx * nby;
+    const int64_t nb = Kt / ibw;
+    const int64_t nbt = nob * nb;
+    const std::string dtype = dtype_in.empty() ? tb_name(w_tb) : dtype_in;
+    const bool din = io.din, dout = io.dout;
+    const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
+    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
+    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
+    const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc);
+    const double B0 = double(pcm * ibw * 2048);
+    const double bal = din ? in0_bank_balance(Mt, Kt, ibw, nb) : 1.0;
+    const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
+    const int64_t dbuf = nb > 1 ? 2 : 1;
+    const int64_t nslot1 = cfg.read_ahead ? in1_slots(nb) : dbuf;
+    int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
+    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
+                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) >
+                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC)
+        nslot0 = dbuf;
+    }
+    const double B1 = double(ibw * pcn * w_tb);
+    const double L0 = din ? C::L_PAGE_DRAM : C::L_PAGE_L1;
+    const int64_t nsub = n_subblocks(cfg);
+    const double osc = cfg.osc();
+    const bool tr = cfg.tr;
+    const double w_cyc = writer_subblock_cycles(dout ? "dram" : "l1", double(sh * sw) * osc, cores, nbx, nby, tr);
+    const double out_cyc = double(nbt - 1) * blk_cyc + double(nsub) * w_cyc;
+    const double iss0pg = C::C_ISS0_PG();
+    auto span_at = [&](double f) {
+        const double fk = f * 1e3;
+        double r0, agg = 0;
+        if (din) {
+            agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS) * bal;
+            r0 = std::min({C::LINK_B_CLK * f, agg, 2048 * f / iss0pg});
+        } else {
+            r0 = 2048 * f / C::C_PG_L1;
+        }
+        const double rd0 = B0 / (r0 * 1e3);
+        const double mc0 = mcast_us(B0, nbx - 1, tr ? double(std::max<int64_t>(1, nbx - 1)) : C::H_WRONG, f);
+        double s0 = nslot0 > 2 ? L0 + double(nbt) * rd0 : double(nbt) * (L0 + rd0 + mc0);
+        s0 = std::max(s0, double(nbt) * mc0);
+        if (din) {
+            s0 = std::max(s0, L0 + double(nby * nbt) * B0 / (agg * 1e3));
+        }
+        const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f), tr);
+        const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
+        const double L1b = C::L_RD_IN1;
+        double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
+        s1 = std::max(s1, double(nbt) * mc1);
+        double first = 0.0;
+        if (din) {
+            first = L0 + double(nby) * B0 / (agg * 1e3);
+        }
+        return std::max({first + comp_cyc / fk, out_cyc / fk, std::max(s0, s1) + blk_cyc / fk});
+    };
+    const double T0 = period(span_at(C::F_MAX), cores);
+    if (!clocked) {
+        return {T0, 0.0};
+    }
+    double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
+    const double A_b = double(nobw * Mt * Kt * 2048), W_b = double(nobm * Kt * Nt * w_tb),
+                 O_b = double(Mt * Nt * 2048) * osc;
+    busy += C::DRAM_CYC_PER_B * (W_b + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
+    busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b));
+    auto h = [&](double T) { return period(span_at(clk::clock(dtype, fid, busy / (T * 1e3))), cores); };
+    double hi = h(T0);
+    double lo = T0;
+    if (hi > T0) {
+        for (int i = 0; i < 12; ++i) {
+            const double mid = 0.5 * (lo + hi);
+            if (h(mid) > mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+    return {lo, clk::clock(dtype, fid, busy / (lo * 1e3))};
+}
+
+// ---------------------------------------------------------------------------------------------------- chooser
+namespace {
+
+std::vector<int64_t> divs(int64_t x) {
+    std::vector<int64_t> d;
+    for (int64_t i = 1; i <= x; ++i) {
+        if (x % i == 0) {
+            d.push_back(i);
+        }
+    }
+    return d;
+}
+
+std::vector<Cfg> candidates_one(
+    int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64_t w_tb, std::pair<uint32_t, uint32_t> grid,
+    uint32_t budget, const CandKw& kw, bool tr, int64_t nob, int64_t nobw) {
+    std::vector<Cfg> out;
+    const bool pair = kw.pair;
+    auto ev = [&](int64_t d) { return !pair || d % 2 == 0; };
+    std::vector<bool> in0s{false, true};  // ("tt", "amm")
+    if (nob * nobw > 1 || kw.amm_only) {
+        in0s = {true};
+    }
+    for (int64_t gy = 1; gy <= int64_t(grid.second); ++gy) {
+        const int64_t pcm = cdiv(Mt, gy * nob);
+        if (cdiv(Mt, pcm * nob) != gy || (nob > 1 && (gy < 2 || cdiv(Mt, pcm) <= (gy - 1) * nob))) {
+            continue;
+        }
+        for (int64_t gx = 1; gx <= int64_t(grid.first); ++gx) {
+            const int64_t pcn0 = cdiv(Nt, gx * nobw);
+            if (cdiv(Nt, pcn0 * nobw) != gx || gx * gy < 2 || (nobw > 1 && cdiv(Nt, pcn0) <= (gx - 1) * nobw)) {
+                continue;
+            }
+            for (int64_t pcn : {pcn0}) {  // PCN_WIDEN off
+                const int64_t last = Nt - (cdiv(Nt, pcn) - 1) * pcn;  // the last block's columns
+                if (pair && (pcn % 2 || last % 2)) {
+                    continue;
+                }
+                int64_t sh = 1;
+                if (pcn == 1) {
+                    for (auto d : divs(pcm)) {
+                        if (d <= 4) {
+                            sh = std::max(sh, d);
+                        }
+                    }
+                }
+                int64_t sw0 = 0, swp = 0;
+                for (auto d : divs(std::gcd(pcn, last))) {
+                    if (d <= 4 && ev(d)) {
+                        sw0 = std::max(sw0, d);
+                    }
+                }
+                for (auto d : divs(pcn)) {
+                    if (d <= 4 && ev(d)) {
+                        swp = std::max(swp, d);
+                    }
+                }
+                std::set<std::tuple<int64_t, int64_t, bool>> subs{{sh, sw0, false}};
+                if (swp > sw0 && fid != "HiFi4") {
+                    subs.insert({sh, swp, true});
+                }
+                std::set<std::tuple<int64_t, int64_t, int64_t>> rem_subs;
+                if (kw.rem && sh == 1) {  // REM_SUB
+                    int64_t swr = !pair ? 4 : (pcn >= 4 ? 4 : 2);
+                    swr = std::min(swr, pcn);
+                    const int64_t r = pcn % swr;
+                    if (r && swr > std::max(sw0, fid != "HiFi4" ? swp : sw0) && ev(r)) {
+                        rem_subs.insert({1, swr, r});
+                    }
+                }
+                const int64_t cap = (pcn == 1 && pcm <= 2) ? 40 : (pcm >= 2 ? std::max<int64_t>(16, Kt / 16) : 16);
+                std::vector<bool> ras{false};
+                if (pcm <= 2 && pcn > 1 && Mt >= 4 && !tr && nob == 1) {
+                    ras = {false, true};
+                }
+                std::vector<std::tuple<int64_t, int64_t, bool, int64_t>> all;
+                for (const auto& [a, b, c] : subs) {
+                    all.emplace_back(a, b, c, 0);
+                }
+                for (const auto& [a, b, r] : rem_subs) {
+                    all.emplace_back(1, b, false, r);
+                }
+                for (const auto& [sh_, sw_, pad, rw] : all) {
+                    for (bool ra : ras) {
+                        for (bool in0 : in0s) {
+                            for (int64_t ibw : divs(Kt)) {
+                                const int64_t only = kw.ibw_only;
+                                if ((ibw > cap && ibw != only) || (only && ibw != only)) {
+                                    continue;
+                                }
+                                const int64_t nb = Kt / ibw;
+                                if (nob * nobw > 1 && nb < 3) {
+                                    continue;
+                                }
+                                const int64_t s1 = ra ? in1_slots(nb) : std::min<int64_t>(nb, 2);
+                                // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
+                                const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
+                                if (double(pcm * ibw * 2 * 2048 + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
+                                        double(pcm * (pcn_o - pcn) * kw.ocb) >
+                                    double(budget)) {
+                                    continue;
+                                }
+                                Cfg c;
+                                c.grid_x = tr ? gy : gx;
+                                c.grid_y = tr ? gx : gy;
+                                c.pcm = pcm;
+                                c.pcn = pcn;
+                                c.ibw = ibw;
+                                c.sh = sh_;
+                                c.sw = sw_;
+                                c.pad = pad;
+                                c.read_ahead = ra;
+                                c.in0_amm = in0;
+                                c.Mt = Mt;
+                                c.Nt = Nt;
+                                c.budget = budget;
+                                c.cores = gx * gy;
+                                c.l1acc = nb > 2;
+                                if (kw.oscale != 1.0) {
+                                    c.oscale = kw.oscale;
+                                }
+                                if (kw.ocb != 2048) {
+                                    c.ocb = kw.ocb;
+                                }
+                                c.rem = rw;
+                                c.tr = tr;
+                                c.nob = nob;
+                                c.nobw = nobw;
+                                out.push_back(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::tuple<bool, int64_t> pref(const Cfg& c, const std::string& fid) {
+    const bool measured_amm = c.pcm <= 8 && fid != "HiFi4";
+    return {c.in0_amm == measured_amm, -int64_t(c.cores)};
+}
+
+std::vector<std::pair<double, Cfg>> bounded_candidates(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, uint32_t Nt_full, uint32_t nt0,
+    const CandKw& kw) {
+    std::vector<std::pair<double, Cfg>> r;
+    for (auto c : candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, kw)) {
+        c.Nt_full = Nt_full ? Nt_full : Nt;
+        c.nt0 = nt0;
+        r.emplace_back(lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, false).first, c);
+    }
+    std::stable_sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    return r;
+}
+
+}  // namespace
+
+std::vector<Cfg> candidates(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,
+    uint32_t budget, const CandKw& kw) {
+    std::vector<Cfg> out;
+    const std::vector<bool> orients = kw.tr_only ? std::vector<bool>{true} : (kw.tr ? std::vector<bool>{false, true}
+                                                                                   : std::vector<bool>{false});
+    for (bool orient : orients) {
+        for (uint32_t nb_ = 1; nb_ <= std::max<uint32_t>(1, kw.nob); ++nb_) {
+            for (uint32_t nw_ = 1; nw_ <= std::max<uint32_t>(1, kw.nobw); ++nw_) {
+                if (nb_ * nw_ < std::max<uint32_t>(1, kw.nob_min)) {
+                    continue;
+                }
+                const auto g = orient ? std::make_pair(grid.second, grid.first) : grid;
+                auto c = candidates_one(Mt, Kt, Nt, fid, w_tb, g, budget, kw, orient, nb_, nw_);
+                out.insert(out.end(), c.begin(), c.end());
+            }
+        }
+    }
+    return out;
+}
+
+std::optional<Choice> choose(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, uint32_t Nt_full, uint32_t nt0,
+    std::optional<double> bound, double act_cyc, const CandKw& kw) {
+    const auto cands = bounded_candidates(Mt, Kt, Nt, dtype, fid, io, grid, budget, w_tb, Nt_full, nt0, kw);
+    std::optional<Choice> best;
+    const double lim = bound.value_or(INF);
+    const double tie = 1.0 + TIE;
+    for (const auto& [lb, c] : cands) {
+        if (lb >= (best ? best->t * tie : lim)) {
+            break;
+        }
+        const auto [lbc, f_lo] = lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, true);
+        if (lbc >= (best ? best->t * tie : lim)) {
+            continue;
+        }
+        const auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, f_lo, act_cyc);
+        if (!best || t < best->t / tie || (t <= best->t * tie && pref(c, fid) > pref(best->cfg, fid))) {
+            best = Choice{t, c, tm};
+        }
+    }
+    if (best && bound && best->t >= *bound) {
+        return std::nullopt;
+    }
+    return best;
+}
+
+namespace {
+
+std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
+    uint32_t K, uint32_t N, uint32_t M, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, std::optional<double> bound, double act_cyc,
+    uint32_t m_mult, const CandKw& kw) {
+    const int64_t Mt = cdiv(M, 32), Nt = cdiv(N, 32), Kt = K / 32;
+    if (Mt % m_mult) {
+        return std::nullopt;
+    }
+    using Key = std::tuple<int64_t, int64_t, int64_t>;
+    std::map<Key, std::optional<Choice>> memo;
+    std::map<Key, std::optional<double>> memo_b;
+    auto pick = [&](int64_t mt, int64_t nt, int64_t n0, std::optional<double> b) -> std::optional<Choice> {
+        const Key key{mt, nt, n0};
+        auto it = memo.find(key);
+        bool redo = it == memo.end();
+        if (!redo && !it->second.has_value()) {
+            const auto& mb = memo_b[key];
+            redo = mb.has_value() && (!b.has_value() || *b > *mb);
+        }
+        if (redo) {
+            memo[key] = choose(mt, Kt, nt, dtype, fid, io, grid, budget, w_tb, Nt, n0, b, act_cyc, kw);
+            memo_b[key] = b;
+        }
+        return memo[key];
+    };
+    std::map<std::pair<int64_t, int64_t>, bool> feas;
+    auto feasible = [&](int64_t mt, int64_t nt) {
+        auto it = feas.find({mt, nt});
+        if (it != feas.end()) {
+            return it->second;
+        }
+        return feas[{mt, nt}] = !candidates(mt, Kt, nt, fid, w_tb, grid, budget, kw).empty();
+    };
+    std::map<Key, double> lbmin;
+    auto min_lb = [&](int64_t mt, int64_t nt, int64_t n0) {
+        const Key key{mt, nt, n0};
+        auto it = lbmin.find(key);
+        if (it != lbmin.end()) {
+            return it->second;
+        }
+        const auto bc = bounded_candidates(mt, Kt, nt, dtype, fid, io, grid, budget, w_tb, Nt, n0, kw);
+        return lbmin[key] = bc.at(0).first;
+    };
+    std::optional<std::pair<double, std::vector<Chunk>>> best;
+    using Part = std::vector<std::pair<int64_t, int64_t>>;
+    auto try_split = [&](const Part& mch, const Part& nch) {
+        std::vector<std::array<int64_t, 4>> chunks;
+        for (const auto& [m0, mt] : mch) {
+            for (const auto& [n0, nt] : nch) {
+                chunks.push_back({m0, mt, n0, nt});
+            }
+        }
+        std::vector<double> rest;
+        for (const auto& c : chunks) {
+            rest.push_back(min_lb(c[1], c[3], c[2]));
+        }
+        const std::optional<double> cap = best ? std::optional<double>(best->first) : bound;
+        double srest = 0;
+        for (double v : rest) {
+            srest += v;
+        }
+        if (cap && srest >= *cap) {
+            return false;
+        }
+        double tot = 0.0;
+        std::vector<Chunk> cfgs;
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            const auto& [m0, mt, n0, nt] = chunks[i];
+            std::optional<double> lim;
+            if (cap) {
+                double s = 0;
+                for (size_t j = i + 1; j < rest.size(); ++j) {
+                    s += rest[j];
+                }
+                lim = *cap - tot - s;
+            }
+            const auto r = pick(mt, nt, n0, lim);
+            if (!r) {
+                return true;
+            }
+            tot += r->t;
+            Chunk ch;
+            ch.cfg = r->cfg;
+            ch.mt0 = m0;
+            ch.nt0 = n0;
+            ch.Mt = mt;
+            ch.Nt = nt;
+            ch.t_us = r->t;
+            ch.terms = r->terms;
+            cfgs.push_back(ch);
+        }
+        if (!best || tot < best->first) {
+            best = std::make_pair(tot, cfgs);
+        }
+        return true;
+    };
+    std::vector<std::pair<int64_t, std::pair<Part, Part>>> fewest;
+    for (int64_t nn = 1; nn <= 4; ++nn) {
+        const int64_t Ntc = cdiv(Nt, nn);
+        if (nn > 1 && cdiv(Nt, Ntc) != nn) {
+            continue;
+        }
+        if (kw.pair && Ntc % 2) {
+            continue;
+        }
+        for (int64_t nm = 1; nm <= 8; ++nm) {
+            int64_t Mtc = cdiv(Mt, nm);
+            Mtc = cdiv(Mtc, m_mult) * m_mult;
+            if (nm > 1 && cdiv(Mt, Mtc) != nm) {
+                continue;
+            }
+            Part mch, nch;
+            for (int64_t m0 = 0; m0 < Mt; m0 += Mtc) {
+                mch.emplace_back(m0, std::min(Mtc, Mt - m0));
+            }
+            for (int64_t n0 = 0; n0 < Nt; n0 += Ntc) {
+                nch.emplace_back(n0, std::min(Ntc, Nt - n0));
+            }
+            bool ok = true;
+            for (const auto& [a, mt] : mch) {
+                for (const auto& [b, nt] : nch) {
+                    ok = ok && feasible(mt, nt);
+                }
+            }
+            if (!ok) {
+                continue;
+            }
+            fewest.push_back({nn, {mch, nch}});
+            try_split(mch, nch);
+            break;
+        }
+    }
+    // UNEVEN_SPLIT = 1 (AMM_2D_UNEVEN=M): two-way uneven M splits
+    auto parts = [&](int64_t total, int64_t gmax, int64_t mult) {
+        std::set<int64_t> out;
+        for (int64_t g = 6; g <= gmax; ++g) {
+            for (int64_t p = 1; p <= total / g; ++p) {
+                const int64_t a = g * p;
+                if (total / 4 <= a && a <= total - total / 4 && a < total && a % mult == 0 && (total - a) % mult == 0) {
+                    out.insert(a);
+                }
+            }
+        }
+        return std::vector<int64_t>(out.begin(), out.end());
+    };
+    for (const auto& [nn, mn] : fewest) {
+        const auto& [mch0, nch0] = mn;
+        if (mch0.size() <= 2 && nn <= 2) {
+            for (int64_t a : parts(Mt, grid.second, m_mult)) {
+                const Part mch{{0, a}, {a, Mt - a}};
+                bool ok = true;
+                for (const auto& [x, mt] : mch) {
+                    for (const auto& [y, nt] : nch0) {
+                        ok = ok && feasible(mt, nt);
+                    }
+                }
+                if (ok) {
+                    try_split(mch, nch0);
+                }
+            }
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
+std::optional<std::pair<double, std::vector<Chunk>>> plan(
+    uint32_t K, uint32_t N, uint32_t M, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, std::optional<double> bound, double act_cyc,
+    uint32_t m_mult, CandKw kw) {
+    const uint32_t nob = kw.nob, nobw = kw.nobw;
+    kw.nob = 1;
+    kw.nobw = 1;
+    kw.nob_min = 1;
+    auto best = plan_one(K, N, M, dtype, fid, io, grid, budget, w_tb, bound, act_cyc, m_mult, kw);
+    if ((nob > 1 || nobw > 1) && best) {
+        if (best->second.size() > 1) {
+            CandKw k2 = kw;
+            k2.nob = nob;
+            k2.nobw = nobw;
+            k2.nob_min = 2;
+            auto r = plan_one(K, N, M, dtype, fid, io, grid, budget, w_tb, best->first, act_cyc, m_mult, k2);
+            if (r && r->first < best->first) {
+                best = r;
+            }
+        }
+    }
+    return best;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::cost2d

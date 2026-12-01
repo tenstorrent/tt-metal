@@ -1,0 +1,357 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "planner.hpp"
+
+#pragma STDC FP_CONTRACT OFF
+
+#include <cmath>
+#include <limits>
+#include <regex>
+#include <stdexcept>
+
+#include "../amm_hw.hpp"
+#include "../bands/bands_geometry.hpp"
+#include "../rows/rows_program.hpp"
+
+namespace ttnn::experimental::prim::automatmul::cost {
+
+namespace {
+constexpr double INF = std::numeric_limits<double>::infinity();
+constexpr uint32_t L1_CB_BUDGET_2D = 1400 * 1024;
+
+PlanC from_bands(const BandsCand& c) {
+    PlanC p;
+    p.mode = "BANDS";
+    p.t_us = c.t_us;
+    p.tile_h = c.th;
+    p.Mt = c.Mt;
+    p.blocks = 1;
+    p.P = c.P;
+    p.cs = c.cs;
+    p.ks = c.ks;
+    p.variant = c.v;
+    return p;
+}
+
+bool same_plan(const PlanC& a, const PlanC& b) {
+    if (a.mode != b.mode || a.t_us != b.t_us || a.chunks.size() != b.chunks.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.chunks.size(); ++i) {
+        if (a.chunks[i].t_us != b.chunks[i].t_us || a.chunks[i].mt0 != b.chunks[i].mt0 || a.chunks[i].nt0 != b.chunks[i].nt0) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+Planner::Planner(const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room) :
+    w_(w), epi_(epi), cb_room_(cb_room), bp_(w, epi, cb_room) {}
+
+std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
+    const auto key = std::make_tuple(M, in_l1, out_l1);
+    auto it = plans2d_.find(key);
+    if (it == plans2d_.end()) {
+        const uint32_t Mt = (M + 31) / 32;
+        cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
+        kw.tr = true;
+        kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696)
+        kw.nobw = 1;
+        const double osc = hw::out_scale(epi_.act, epi_.fp32_out);  // AutoMatmulWeight.epi_kw
+        if (hw::is_pair(epi_.act) || osc != 1.0) {
+            kw.pair = hw::is_pair(epi_.act);
+            kw.oscale = osc;
+            kw.ocb = uint32_t(2048 * osc);
+        }
+        const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
+        const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
+        const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1},
+                                    {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
+        if (!r && bound) {
+            return std::nullopt;  // nothing under the bound (not cached)
+        }
+        std::optional<PlanC> p;
+        if (r) {
+            PlanC q;
+            q.mode = "2D";
+            q.t_us = r->first;
+            q.tile_h = 32;
+            q.Mt = Mt;
+            q.blocks = r->second.size();
+            q.P = 0;
+            q.chunks = r->second;
+            p = q;
+        }
+        it = plans2d_.emplace(key, p).first;
+    }
+    const auto& p = it->second;
+    if (!p || !bound || p->t_us < *bound) {
+        return p;
+    }
+    return std::nullopt;
+}
+
+std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
+    const uint32_t Mt = (M + 31) / 32;
+    if (!(cost1d::MT_MIN <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1) {
+        return std::nullopt;
+    }
+    const auto key = std::make_tuple(M, in_l1, out_l1);
+    auto it = plans1d_.find(key);
+    if (it == plans1d_.end()) {
+        const auto r = cost1d::plan(w_, epi_, cb_room_, M, in_l1, out_l1, bound);
+        if (!r && bound) {
+            return std::nullopt;  // nothing under the bound (not cached)
+        }
+        std::optional<PlanC> p;
+        if (r) {
+            PlanC q;
+            q.mode = "1D";
+            q.t_us = r->t;
+            q.tile_h = 32;
+            q.Mt = Mt;
+            q.blocks = 1;
+            q.P = 0;
+            q.cfg1d = r->cfg;
+            p = q;
+        }
+        it = plans1d_.emplace(key, p).first;
+    }
+    const auto& p = it->second;
+    if (!p || !bound || p->t_us < *bound) {
+        return p;
+    }
+    return std::nullopt;
+}
+
+std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
+    Epilogue e;
+    e.act = epi_.act;
+    e.fp32_out = epi_.fp32_out;
+    const auto sh = rows::shape(w_, e, M, cb_room_);
+    if (!sh) {
+        return std::nullopt;
+    }
+    const auto r = rows_estimate(w_, epi_, M, in_l1, out_l1, cb_room_, 2);
+    if (!r) {
+        return std::nullopt;
+    }
+    PlanC p;
+    p.mode = "ROWS";
+    p.t_us = r->first;
+    p.tile_h = 32;
+    p.Mt = sh->Mt;
+    p.blocks = sh->NB;
+    p.P = 0;
+    return p;
+}
+
+std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1, double bound) {
+    std::vector<PlanC> out;
+    auto p2 = plan2d(M, in_l1, out_l1, bound < INF ? std::optional<double>(bound) : std::nullopt);
+    if (p2) {
+        out.push_back(*p2);
+    }
+    if ((one_d || cost1d::enabled()) && (!th || *th == 32)) {
+        double b1 = bound;
+        for (const auto& p : out) {
+            b1 = std::min(b1, p.t_us);
+        }
+        const std::optional<double> bb = b1 < INF ? std::optional<double>(b1) : std::nullopt;
+        auto p1 = one_d ? one_d(M, in_l1, out_l1, bb) : plan1d(M, in_l1, out_l1, bb);
+        if (p1) {
+            out.push_back(*p1);
+        }
+    }
+    if (!th || *th == 32) {
+        auto pr = rows(M, in_l1, out_l1);
+        if (pr) {
+            out.push_back(*pr);
+        }
+    }
+    return out;
+}
+
+std::pair<PlanC, std::vector<PlanC>> Planner::plan(
+    uint32_t M, std::optional<uint32_t> th, const Force& force, bool in_l1, bool out_l1) {
+    const std::string* fs = std::get_if<std::string>(&force);
+    const uint32_t* fP = std::get_if<uint32_t>(&force);
+    const bool fnone = std::holds_alternative<std::monostate>(force);
+    if (fs && *fs == "1D") {
+        auto p = plan1d(M, in_l1, out_l1, std::nullopt);
+        if (!p || (th && *th != 32)) {
+            throw std::invalid_argument("no 1D config");
+        }
+        return {*p, {*p}};
+    }
+    if (th && *th != 8 && *th != 16 && *th != 32) {
+        throw std::invalid_argument("unsupported activation tile height");
+    }
+    if (th && (*th == 8 || *th == 16) && M > 32) {
+        throw std::invalid_argument("tiny tiles above M = 32");
+    }
+    if (fs && *fs == "ROWS") {
+        auto p = rows(M, in_l1, out_l1);
+        if (!p || (th && *th != 32)) {
+            throw std::invalid_argument("no ROWS config");
+        }
+        return {*p, {*p}};
+    }
+    if (fs && *fs == "2D") {
+        auto p = plan2d(M, in_l1, out_l1, std::nullopt);
+        if (!p || (th && *th != 32)) {
+            throw std::invalid_argument("no 2D config");
+        }
+        return {*p, {*p}};
+    }
+    static const std::regex exact(R"(P(\d+)c(\d+)k(\d+))");
+    std::smatch m;
+    if (fs && std::regex_match(*fs, m, exact)) {
+        auto p = bp_.estimate5(M, std::stoul(m[1]), th, std::stoul(m[2]), std::stoul(m[3]), in_l1, out_l1);
+        if (!p) {
+            throw std::invalid_argument("no such BANDS plan");
+        }
+        return {from_bands(*p), {from_bands(*p)}};
+    }
+    const uint32_t Mt32 = (M + 31) / 32;
+    const bool others0 = fnone && M > 32;
+    std::vector<PlanC> cands;
+    // the BANDS jobs (as BandsPlanner::plan_bands), with 2D / ROWS priced after the most promising one
+    struct Job {
+        double lb;
+        uint32_t P, cs, ks;
+        BandsVariant v;
+        Plan pl;
+        bands::Shape5 sh;
+    };
+    std::vector<Job> jobs;
+    Epilogue e;
+    e.act = epi_.act;
+    e.fp32_out = epi_.fp32_out;
+    if (!fnone || M <= BANDS_MAX_M) {
+        const auto G = w_.live();
+        for (uint32_t P = 1; P <= w_.gy; ++P) {
+            if (fP && P != *fP) {
+                continue;
+            }
+            if (fs && *fs != "BANDS") {
+                continue;
+            }
+            if (P > 1 && (P - 1) * ((Mt32 + P - 1) / P) >= Mt32) {
+                continue;
+            }
+            for (uint32_t cs : {1u, 2u, 3u}) {
+                if (cs > 1) {
+                    const auto ss = bands::strip_set(w_, cs);
+                    if ((ss ? ss->size() : 0) <= G.size()) {
+                        continue;
+                    }
+                }
+                for (uint32_t ks : (P == 1 ? ks_choices(w_.Kt, w_.gy) : std::vector<uint32_t>{1})) {
+                    if (w_.Kt % ks) {
+                        continue;
+                    }
+                    const auto sh = bands::shape5(w_, e, M, P, th, cs, ks, std::nullopt, cb_room_);
+                    if (!sh || (th && sh->th != *th)) {
+                        continue;
+                    }
+                    for (const auto& v : bp_.variants(P, cs, ks, M, th)) {
+                        BuildArgs a;
+                        a.M = M;
+                        a.P = P;
+                        a.th = th;
+                        a.cs = cs;
+                        a.ks = ks;
+                        a.in_l1 = in_l1;
+                        a.out_l1 = out_l1;
+                        a.swap = v.swap;
+                        a.act = v.act;
+                        a.compact = v.compact;
+                        a.l1b_kb = v.l1b;
+                        a.cb_room = cb_room_;
+                        auto pl = build(w_, epi_, a);
+                        if (pl) {
+                            const double lb = lower_bound(w_, epi_, *pl);
+                            jobs.push_back(Job{lb, P, cs, ks, v, std::move(*pl), *sh});
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::stable_sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.lb < b.lb; });
+    double best = INF;
+    bool others = others0;
+    std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> order;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::tuple<double, Detail, BandsVariant, bands::Shape5>> st;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        auto& j = jobs[i];
+        if (i == 1 && others) {
+            auto o = plan_others(M, th, in_l1, out_l1, best);
+            cands.insert(cands.end(), o.begin(), o.end());
+            for (const auto& p : cands) {
+                best = std::min(best, p.t_us);
+            }
+            others = false;
+        }
+        if (j.lb >= best * (1 + TIE)) {
+            break;
+        }
+        const auto [t, det] = estimate_plan(w_, epi_, j.pl);
+        const auto key = std::make_tuple(j.P, j.cs, j.ks);
+        auto it = st.find(key);
+        const bool sf = bp_.l1b_tie(M, j.P, th, j.cs, j.ks) ||
+                        (it != st.end() && wr_tie(det, j.v, std::get<1>(it->second), std::get<2>(it->second)));
+        if (it == st.end() || t < std::get<0>(it->second) / (1 + TIE) ||
+            (t <= std::get<0>(it->second) * (1 + TIE) && vpref(j.v, sf) > vpref(std::get<2>(it->second), sf))) {
+            if (it == st.end()) {
+                order.push_back(key);
+            }
+            st[key] = std::make_tuple(t, det, j.v, j.sh);
+        }
+        best = std::min(best, t);
+    }
+    for (const auto& key : order) {
+        const auto& [t, det, v, sh] = st.at(key);
+        BandsCand c;
+        c.t_us = t;
+        c.v = v;
+        c.th = sh.th;
+        c.Mt = sh.Mt;
+        std::tie(c.P, c.cs, c.ks) = key;
+        cands.push_back(from_bands(c));
+    }
+    if (others) {
+        auto o = plan_others(M, th, in_l1, out_l1, best);
+        cands.insert(cands.end(), o.begin(), o.end());
+    }
+    if (cands.empty()) {
+        throw std::invalid_argument("no feasible plan");
+    }
+    size_t pk = 0;
+    for (size_t i = 1; i < cands.size(); ++i) {
+        if (cands[i].t_us < cands[pk].t_us) {
+            pk = i;
+        }
+    }
+    PlanC pick = cands[pk];
+    if (fnone && M > 32 && pick.mode == "BANDS" && pick.ks == 1 && Mt32 <= w_.gy && w_.Nt <= w_.gx) {  // kept rule (M bands only, QKV)
+        auto p2 = plan2d(M, in_l1, out_l1, std::nullopt);
+        if (p2 && p2->chunks.size() == 1 && p2->chunks[0].cfg.pcm == 1 && p2->chunks[0].cfg.pcn == 1) {
+            bool in = false;
+            for (const auto& c : cands) {
+                in = in || same_plan(c, *p2);
+            }
+            if (!in) {
+                cands.push_back(*p2);
+            }
+            pick = *p2;
+        }
+    }
+    return {pick, cands};
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::cost

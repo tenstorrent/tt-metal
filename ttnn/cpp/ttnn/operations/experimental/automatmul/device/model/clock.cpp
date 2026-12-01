@@ -1,0 +1,365 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "clock.hpp"
+
+#pragma STDC FP_CONTRACT OFF
+
+#include <algorithm>
+#include <cstdlib>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <mutex>
+#include <regex>
+#include <set>
+#include <sstream>
+
+#include <nlohmann/json.hpp>
+
+namespace ttnn::experimental::prim::automatmul::clk {
+
+Contour contour_from_probe(
+    const std::map<Key, std::vector<std::pair<int, double>>>& tflops, const std::map<Key, double>& cyc) {
+    Contour out;
+    for (const auto& [k, pts] : tflops) {
+        std::vector<Point> g;
+        for (const auto& [n, t] : pts) {
+            const double G = t * 1e3 * cyc.at(k) / 65536;
+            g.emplace_back(G / n, G);
+        }
+        std::stable_sort(g.begin(), g.end(), [](const Point& a, const Point& b) { return a.second < b.second; });
+        out[k] = g;
+    }
+    return out;
+}
+
+const Contour& tdp_p03t08() {
+    static const Contour c = contour_from_probe(
+        {
+            {{"bf8", "LoFi"}, {{32, 109.88}, {55, 166.13}, {88, 221.74}, {110, 247.65}}},
+            {{"bf8", "HiFi2"}, {{32, 66.3}, {55, 102.11}, {88, 137.72}, {110, 154.42}}},
+            {{"bf8", "HiFi4"}, {{32, 37.84}, {55, 59.25}, {88, 79.56}, {110, 88.87}}},
+            {{"bf16", "HiFi2"}, {{32, 65.42}, {55, 97.12}, {88, 128.69}, {110, 142.63}}},
+            {{"bf16", "HiFi4"}, {{32, 37.6}, {55, 56.86}, {88, 75.86}, {110, 84.18}}},
+            {{"bf4", "LoFi"}, {{32, 111.64}, {55, 174.0}, {88, 236.88}, {110, 265.35}}},
+        },
+        {{{"bf8", "LoFi"}, 25.35},
+         {{"bf8", "HiFi2"}, 42.29},
+         {{"bf8", "HiFi4"}, 74.29},
+         {{"bf16", "LoFi"}, 30.63},
+         {{"bf16", "HiFi2"}, 42.7},
+         {{"bf16", "HiFi4"}, 74.79},
+         {{"bf4", "LoFi"}, 24.9},
+         {{"bf4", "HiFi2"}, 41.88}});
+    return c;
+}
+
+namespace {
+std::mutex g_mu;
+Contour& current() {
+    static Contour c = tdp_p03t08();
+    return c;
+}
+}  // namespace
+
+const Contour& tdp() { return current(); }
+
+void use_contour(const Contour& c) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& [k, v] : c) {
+        current()[k] = v;
+    }
+}
+
+void reset_contour() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    current() = tdp_p03t08();
+}
+
+std::vector<Point> censor(std::vector<Point> pts) {
+    const double lim = F_MIN * (1 + F_CENSOR);
+    std::stable_sort(pts.begin(), pts.end(), [](const Point& a, const Point& b) { return a.second < b.second; });
+    std::vector<Point> out;
+    for (const auto& [f, g] : pts) {
+        if (f <= lim) {
+            out.emplace_back(F_MIN, g * F_MIN / f);
+            break;
+        }
+        out.emplace_back(f, g);
+    }
+    return out;
+}
+
+double clock(const std::string& dtype, const std::string& fid, double gcyc) {
+    const auto& T = tdp();
+    auto it = T.find({dtype, fid});
+    if (it == T.end() || it->second.empty()) {
+        it = T.find({"bf8", fid});
+    }
+    if (it == T.end() || it->second.empty()) {
+        it = T.find({"bf8", "HiFi2"});
+    }
+    const auto& pts = it->second;
+    const double f0 = pts[0].first, g0 = pts[0].second;
+    if (gcyc <= g0) {
+        return gcyc <= g0 / 2 ? F_MAX : F_MAX + (f0 - F_MAX) * (gcyc - g0 / 2) / (g0 / 2);
+    }
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const auto [a0, b0] = pts[i];
+        const auto [a1, b1] = pts[i + 1];
+        if (gcyc <= b1) {
+            return std::max(F_MIN, a0 + (a1 - a0) * (gcyc - b0) / (b1 - b0));
+        }
+    }
+    const auto [a0, b0] = pts[pts.size() - 2];
+    const auto [a1, b1] = pts[pts.size() - 1];
+    return std::max(F_MIN, a1 + (a1 - a0) * (gcyc - b1) / (b1 - b0));
+}
+
+
+double duty_k(const std::string& dtype, const std::string& fid, double d) {
+    static const std::map<Key, std::vector<Point>> tab{
+        {{"bf8", "LoFi"}, {{0.515, 0.73}, {0.742, 0.95}, {0.806, 1.0}, {0.895, 1.134}}},
+        {{"bf4", "LoFi"}, {{0.602, 0.86}, {0.760, 0.97}, {0.807, 1.0}, {0.897, 1.108}}},
+        {{"bf8", "HiFi2"}, {{0.802, 0.947}, {0.865, 0.975}, {0.892, 1.0}, {0.96, 1.04}}},
+        {{"bf16", "HiFi4"}, {{0.894, 0.944}, {0.930, 0.965}, {0.944, 1.0}, {0.973, 1.0}}}};
+    static const std::map<std::string, Key> by_fid{
+        {"LoFi", {"bf8", "LoFi"}}, {"HiFi2", {"bf8", "HiFi2"}}, {"HiFi3", {"bf16", "HiFi4"}}, {"HiFi4", {"bf16", "HiFi4"}}};
+    auto it = tab.find({dtype, fid});
+    if (it == tab.end()) {
+        auto f = by_fid.find(fid);
+        it = tab.find(f != by_fid.end() ? f->second : Key{"bf8", "HiFi2"});
+    }
+    const auto& pts = it->second;
+    Point a, b;
+    if (d <= pts[0].first) {
+        a = pts[0];
+        b = pts[1];
+    } else if (d >= pts.back().first) {
+        a = pts[pts.size() - 2];
+        b = pts.back();
+    } else {
+        for (size_t i = 0; i + 1 < pts.size(); ++i) {
+            if (d <= pts[i + 1].first) {
+                a = pts[i];
+                b = pts[i + 1];
+                break;
+            }
+        }
+    }
+    return std::max(0.5, a.second + (b.second - a.second) * (d - a.first) / (b.first - a.first));
+}
+
+namespace {
+int phases(const std::string& fid) {
+    return fid == "LoFi" ? 1 : (fid == "HiFi2" ? 2 : (fid == "HiFi3" ? 3 : 4));
+}
+}  // namespace
+
+Contour contour_from_mb1a(const std::map<Key, std::vector<std::array<double, 3>>>& points) {
+    Contour out;
+    for (const auto& [k, pts] : points) {
+        std::vector<Point> g;
+        for (const auto& [n, f, cyc] : pts) {
+            g.emplace_back(f, n * f * duty_k(k.first, k.second, 16 * phases(k.second) / cyc));
+        }
+        out[k] = censor(g);
+    }
+    return out;
+}
+
+Contour contour_from_record_json(const std::string& text) {
+    const auto rec = nlohmann::json::parse(text);
+    Contour out;
+    if (!rec.is_object()) {
+        return out;
+    }
+    auto split = [](const std::string& k) {
+        const auto p = k.find('|');
+        return Key{k.substr(0, p), k.substr(p + 1)};
+    };
+    if (rec.contains("points")) {
+        std::map<Key, std::vector<std::array<double, 3>>> pts;
+        for (const auto& [k, v] : rec["points"].items()) {
+            if (v.empty()) {
+                continue;
+            }
+            auto& dst = pts[split(k)];
+            for (const auto& p : v) {
+                dst.push_back({p[0].get<double>(), p[1].get<double>(), p[2].get<double>()});
+            }
+        }
+        return contour_from_mb1a(pts);
+    }
+    const auto& src = rec.contains("contour") ? rec["contour"] : rec;
+    for (const auto& [k, v] : src.items()) {
+        if (k.find('|') == std::string::npos || !v.is_array() || v.empty()) {
+            continue;
+        }
+        std::vector<Point> pts;
+        bool ok = true;
+        for (const auto& p : v) {
+            if (!p.is_array() || p.size() != 2) {
+                ok = false;
+                break;
+            }
+            pts.emplace_back(p[0].get<double>(), p[1].get<double>());
+        }
+        std::stable_sort(pts.begin(), pts.end(), [](const Point& a, const Point& b) { return a.second < b.second; });
+        for (const auto& [f, g] : pts) {
+            ok = ok && 0.2 < f && f < 3.0 && g > 0;
+        }
+        if (ok) {
+            out[split(k)] = censor(pts);
+        }
+    }
+    return out;
+}
+
+std::optional<Contour> read_cache(const std::string& path, const std::optional<std::string>& fw,
+                                  std::optional<double> tdp) {
+    std::ifstream f(path);
+    if (!f) {
+        return std::nullopt;
+    }
+    std::stringstream ss;
+    ss << f.rdbuf();
+    try {
+        const auto rec = nlohmann::json::parse(ss.str());
+        if (!rec.is_object()) {
+            return std::nullopt;
+        }
+        if (rec.contains("format") && rec["format"] != 1) {
+            return std::nullopt;
+        }
+        if (fw.has_value() && !fw->empty() && rec.contains("fw") && rec["fw"].is_string() &&
+            !rec["fw"].get<std::string>().empty() && rec["fw"].get<std::string>() != *fw) {
+            return std::nullopt;
+        }
+        if (tdp.has_value() && *tdp != 0.0 && rec.contains("tdp_w") && rec["tdp_w"].is_number() &&
+            rec["tdp_w"].get<double>() != 0.0 && std::abs(rec["tdp_w"].get<double>() - *tdp) > 0.5) {
+            return std::nullopt;
+        }
+        auto c = contour_from_record_json(ss.str());
+        if (c.empty()) {
+            return std::nullopt;
+        }
+        return c;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+std::string cache_dir() {
+    if (const char* d = std::getenv("AMM_CACHE_DIR"); d && *d) {
+        return d;
+    }
+    const char* h = std::getenv("HOME");
+    return std::string(h ? h : "") + "/.cache/automatmul";
+}
+
+std::string cache_path(const std::string& key) {
+    return cache_dir() + "/contour_" + std::regex_replace(key, std::regex("[^0-9A-Za-z_.+-]"), "_") + ".json";
+}
+
+std::string key_of(const std::vector<uint64_t>& chip_ids) {
+    std::string out;
+    for (size_t i = 0; i < chip_ids.size(); ++i) {
+        std::ostringstream o;
+        o << std::hex << std::setw(16) << std::setfill('0') << chip_ids[i];
+        out += (i ? "+" : "") + o.str();
+    }
+    return out;
+}
+
+std::optional<Contour> resolve(const std::optional<std::string>& key, const std::optional<std::string>& fw,
+                               std::optional<double> tdp) {
+    if (const char* ov = std::getenv("AMM_DIE_CONTOUR"); ov && *ov) {
+        auto c = read_cache(ov);
+        if (!c) {
+            throw std::runtime_error(std::string("automatmul: AMM_DIE_CONTOUR=") + ov + " is not a readable contour file");
+        }
+        return c;
+    }
+    if (!key.has_value()) {
+        return std::nullopt;
+    }
+    return read_cache(cache_path(*key), fw, tdp);
+}
+
+namespace {
+double interp(std::vector<Point> pts, double g) {
+    std::stable_sort(pts.begin(), pts.end(), [](const Point& a, const Point& b) { return a.second < b.second; });
+    if (pts.size() == 1) {
+        return pts[0].first;
+    }
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const auto [f0, g0] = pts[i];
+        const auto [f1, g1] = pts[i + 1];
+        if (g <= g1) {
+            return f0 + (f1 - f0) * (g - g0) / (g1 - g0);
+        }
+    }
+    const auto [f0, g0] = pts[pts.size() - 2];
+    const auto [f1, g1] = pts.back();
+    return f1 + (f1 - f0) * (g - g1) / (g1 - g0);
+}
+}  // namespace
+
+Contour merge_min(const std::vector<Contour>& contours_in) {
+    std::vector<Contour> contours;
+    for (const auto& c : contours_in) {
+        if (!c.empty()) {
+            contours.push_back(c);
+        }
+    }
+    if (contours.size() == 1) {
+        return contours[0];
+    }
+    Contour out;
+    std::set<Key> keys;
+    for (const auto& c : contours) {
+        for (const auto& [k, v] : c) {
+            keys.insert(k);
+        }
+    }
+    for (const auto& k : keys) {
+        std::vector<const std::vector<Point>*> have;
+        std::set<double> gs;
+        for (const auto& c : contours) {
+            auto it = c.find(k);
+            if (it != c.end()) {
+                have.push_back(&it->second);
+                for (const auto& [f, g] : it->second) {
+                    gs.insert(g);
+                }
+            }
+        }
+        std::vector<Point> pts;
+        for (double g : gs) {
+            double m = 0;
+            bool first = true;
+            for (const auto* p : have) {
+                const double v = interp(*p, g);
+                m = first ? v : std::min(m, v);
+                first = false;
+            }
+            pts.emplace_back(m, g);
+        }
+        out[k] = pts;
+    }
+    return out;
+}
+
+void apply(const std::vector<Contour>& contours) {
+    Contour tdp = tdp_p03t08();
+    for (const auto& [k, v] : merge_min(contours)) {
+        tdp[k] = v;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    current() = tdp;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::clk

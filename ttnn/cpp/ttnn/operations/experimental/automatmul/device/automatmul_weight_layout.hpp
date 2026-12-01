@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// What the program factories need besides the config: the weight's strip layout and die geometry (built by weight
+// preparation: _bands.AutoMatmulWeight), the call's epilogue and the io placement. Plain data, no device: a factory is a
+// pure function of these (so the parity harness runs it without hardware).
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ttnn::experimental::prim::automatmul {
+
+using Core = std::pair<uint32_t, uint32_t>;  // logical (x, y)
+
+struct Strip {
+    uint32_t bank = 0;
+    uint32_t j = 0;
+    uint32_t w = 0;           // width in tiles (0: not computed)
+    uint32_t c0 = 0;          // first output tile column
+    uint32_t off_tiles = 0;   // offset in the bank shard of the first K row
+    uint32_t row_stride = 0;  // bytes between K rows in DRAM; 0 = contiguous rows (strip layout)
+};
+
+enum class WeightDtype : uint8_t { BF16, BF8, BF4 };
+enum class Fidelity : uint8_t { LoFi, HiFi2, HiFi4 };
+
+struct CallCache;  // native_matmul.cpp
+
+struct WeightLayout {
+    uint32_t K = 0, N = 0, Kt = 0, Nt = 0;
+    WeightDtype wdtype = WeightDtype::BF8;
+    Fidelity fidelity = Fidelity::LoFi;
+    uint32_t tb = 1088;  // bytes per weight tile
+    bool pairs = false;  // SwiGLU gate / up tile pairs
+    uint32_t n_half = 0;  // pairs: the logical gate width (the SwiGLU output width)
+    uint32_t out_perm = 0;
+    uint32_t kt8 = 0, kr = 0;
+    uint32_t gx = 11, gy = 10;
+    uint32_t num_devices = 1;  // devices the weight is on (an in-place interleaved weight on one die reads tile by tile)
+    std::map<Core, std::array<uint32_t, 4>> co;   // logical -> (noc0 x, noc0 y, noc1 x, noc1 y)
+    std::vector<std::array<uint32_t, 4>> readers;  // (x, y, bank, j): tt-metal's per-bank anchor + the next cores east
+    std::vector<Strip> strips;                     // 8 banks x 4, bank-major
+
+    std::vector<Strip> live() const {  // the computed strips (AutoMatmulWeight.G)
+        std::vector<Strip> g;
+        for (const auto& s : strips) {
+            if (s.w) {
+                g.push_back(s);
+            }
+        }
+        return g;
+    }
+    // every field: part of the program-cache key of programs built from it (computed once; set every field first)
+    uint64_t content_hash() const;
+    mutable uint64_t cached_hash_ = 0;
+    // the C++ call path's per-weight state (planned call signatures, the last call): native_matmul.cpp; not content
+    mutable std::shared_ptr<CallCache> call_cache;
+};
+
+// A fused activation, normalised as _hw.act_key + act_variant: (op, p0, p1, p2), p2 carrying the implementation bits.
+struct ActKey {
+    std::string op;  // RELU, SWIGLU, GELU, GELU_TANH, TANH, SILU, RELU6, SIGMOID, HARDSIGMOID, HARDTANH
+    uint32_t p0 = 0, p1 = 0, p2 = 0;
+    bool operator==(const ActKey&) const = default;
+};
+
+struct Epilogue {
+    std::optional<ActKey> act;
+    bool fp32_out = false;
+};
+
+// The io of one call as the factory sees it.
+struct CallIo {
+    uint32_t M = 0;
+    uint32_t in_tile_h = 32;  // the input tensor's tile height
+    bool in_l1 = false, out_l1 = false;
+    uint32_t a_addr = 0, w_addr = 0, out_addr = 0;
+    std::vector<uint32_t> a_accessor_ct, out_accessor_ct;  // TensorAccessorArgs(...).get_compile_time_args()
+    std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
+    std::string kernel_dir;                                // where automatmul's kernels live
+};
+
+}  // namespace ttnn::experimental::prim::automatmul

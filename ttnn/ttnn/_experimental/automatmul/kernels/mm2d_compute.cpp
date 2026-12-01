@@ -1,0 +1,308 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+// automatmul 2D compute: tt-metal's bmm_large_block_zm_fused_bias_activation.cpp reduced to what the 2D path uses
+// (one output block per core, no bias / activation / transpose / untilize, batch 1), same compile-time and named
+// arguments, so it is a drop-in. AMM_FAST_MM = 1 replaces the per-K-step matmul_block calls with the mm_fast.h row
+// loop (one unpack call and one MOP run per subblock row and K-block).
+// Spill (several K-blocks): every block's subblock is packed into fp32 partials; with PACKER_L1_ACC the packer adds
+// it in L1 from the second block on, and the last block reloads the sum into Dst and packs the bf16 output (as
+// tt-metal); without it every block after the first reloads the partials.
+// Fused activation (host defines): AMM_PACK_RELU turns the packer's ReLU on for the last K block's bf16 packs only;
+// AMM_SFPU_ACT runs the activation on the pack thread over each output subblock of the last K block, after the
+// partials are reloaded and the last block is added, right before the pack (amm_act.h epi_pack: tt-metal's
+// apply_activation_from_pack, plus the bf16-grade forms AMM_ACT_FAST).
+// AMM_SWIGLU (a paired weight; the host keeps every subblock width even): the pack thread folds each gate / up pair of
+// the last K block's subblock into its gate tile (amm_act.h) and packs those only, so out_cb gets sh x sw / 2 tiles per
+// subblock (the writers get halved output geometry from the host). Output dtype = out_cb's (bf16 or fp32).
+// AMM_FASTBLK (host: AMM_2D_FASTBLK=1, with PACKER_L1_ACC only): the partials CB is reserved once (whole block) at block
+// 0, every subblock is packed out of order to its fixed tile offset (L1 accumulation as before) and the block is pushed
+// once, after block nb - 2; the unpacker no longer waits for / pops each block's partials. That per-block handshake
+// drained the unpack -> math -> pack pipeline at every K block (~300-390 cycles per block, MEAS_cp s8). The last block's
+// reload reads the same tiles in the same order.
+// AMM_REM_W (= r, host define, AMM_2D_REM=1; F2 2026-11-24): pcn = q x sw + r columns per core. Each subblock row is q
+// full-width subblocks plus one remainder subblock of r columns (in1_num_subblocks = q + 1), instead of a narrower
+// divisor width for all of them (a prime pcn forced 1x1). One-row subblocks and the mm_fast.h row loop only: the row MOP's
+// tile count is re-programmed at each width change (amm::row_mop_set_ct), unpack_row takes the width per call. The
+// partials stay compact (r tiles for the remainder); the output CB keeps one full sw-wide slot per subblock (sh x sw
+// tiles reserved and pushed, the remainder's r tiles first), so the writers read the remainder as the padded last
+// subblock they already handle (host: last subblock width r, skip of sw - r tiles), on every core.
+// AMM_RESID (X2, the fused matmul + reduce-scatter's steps 2-4): out = a @ W + R, R (bf16, cb_resid, the whole output
+// block in subblock order) packed onto the fp32 partials with L1 accumulation at the end of block nb - 2.
+#include <cstdint>
+#include "api/compute/matmul.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/pack.h"
+#include "api/debug/kernel_profiler.hpp"
+#include "mm_fast.h"
+#ifndef AMM_FAST_MM
+#define AMM_FAST_MM 0
+#endif
+#if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
+#include "amm_act.h"
+#endif
+#ifndef AMM_REM_W
+#define AMM_REM_W 0
+#endif
+#if AMM_REM_W && defined(AMM_RESID)
+#error "AMM_REM_W: the AMM_RESID partials walk assumes equal subblocks"
+#endif
+#if defined(AMM_RESID) && !(defined(AMM_FASTBLK) && defined(PACKER_L1_ACC))
+#error "AMM_RESID needs the FASTBLK L1-accumulation path (AMM_2D_FASTBLK=1, l1acc, >= 3 K blocks)"
+#endif
+
+void kernel_main() {
+    constexpr uint32_t in0_block_w = get_compile_time_arg_val(0);
+    constexpr uint32_t in0_num_subblocks = get_compile_time_arg_val(1);
+    constexpr uint32_t in0_block_num_tiles = get_compile_time_arg_val(2);
+    constexpr uint32_t in0_subblock_num_tiles = get_compile_time_arg_val(3);
+    constexpr uint32_t in1_num_subblocks = get_compile_time_arg_val(4);
+    constexpr uint32_t in1_block_num_tiles = get_compile_time_arg_val(5);
+    constexpr uint32_t in1_block_w = get_compile_time_arg_val(6);
+    constexpr uint32_t num_blocks = get_compile_time_arg_val(7);
+    constexpr uint32_t out_subblock_h = get_compile_time_arg_val(10);
+    constexpr uint32_t out_subblock_w = get_compile_time_arg_val(11);
+    constexpr uint32_t out_subblock_num_tiles = get_compile_time_arg_val(12);
+    constexpr uint32_t out_block_num_tiles = get_compile_time_arg_val(14);
+    constexpr uint32_t in0_cb = get_named_compile_time_arg_val("cb_in0");
+    constexpr uint32_t in1_cb = get_named_compile_time_arg_val("cb_in1");
+    constexpr uint32_t out_cb = get_named_compile_time_arg_val("cb_out");
+    constexpr uint32_t part_cb = get_named_compile_time_arg_val("cb_intermed0");
+    constexpr bool spill = num_blocks > 1;
+#if defined(AMM_FASTBLK) && defined(PACKER_L1_ACC)
+    constexpr bool FASTBLK = true;
+#else
+    constexpr bool FASTBLK = false;
+#endif
+
+#ifdef AMM_SFPU_ACT
+    amm_act::init();  // before the hw startup, as tt-metal's bmm
+#endif
+    compute_kernel_hw_startup<SrcOrder::Reverse>(in0_cb, in1_cb, part_cb);
+#ifdef AMM_SWIGLU
+    amm_act::swiglu_init();  // after the hw startup, as minimal_matmul's fused SwiGLU
+    constexpr uint32_t out_sub_tiles = out_subblock_num_tiles / 2;  // one output tile per gate / up pair
+#else
+    constexpr uint32_t out_sub_tiles = out_subblock_num_tiles;
+#endif
+    matmul_block_init(in0_cb, in1_cb, 0, out_subblock_w, out_subblock_h, in0_block_w);
+    // the row loop reuses the activation tile along a subblock row: subblocks at least as wide as tall only (taller ones
+    // keep matmul_block, which reuses the weight tile down a column)
+    constexpr bool FAST = AMM_FAST_MM && out_subblock_w >= out_subblock_h;
+    static_assert(AMM_REM_W == 0 || (FAST && out_subblock_h == 1 && AMM_REM_W < out_subblock_w),
+                  "AMM_REM_W: one-row subblocks on the mm_fast.h row loop, remainder narrower than the subblock");
+    if constexpr (FAST) {
+        MATH((amm::row_mop_init<MATH_FIDELITY, true>(out_subblock_w)));
+    }
+    [[maybe_unused]] uint32_t cur_w = out_subblock_w;  // the row MOP's current tile count (AMM_REM_W)
+#ifdef AMM_NOB
+#define XRS_NPH AMM_NOB  // PF: AMM_NOB output blocks per core along M, one phase each (in0 rows of the next block)
+#endif
+#ifndef XRS_NPH
+#define XRS_NPH 1  // X2 multi-phase reduce-scatter: phases (one output block each, same in0 rows)
+#endif
+#ifndef XRS_PH0
+#define XRS_PH0 0  // first phase that adds a received partial (AMM_RESID)
+#endif
+    for (uint32_t ph = 0; ph < XRS_NPH; ++ph) {
+    if (ph > 0) {
+        pack_reconfig_data_format(part_cb);  // the previous phase's last block packed the output format
+#ifdef AMM_PACK_RELU
+        pack_relu_config(ReluConfig::none());  // the previous phase's last block packed with ReLU
+#endif
+    }
+    bool enable_reload = false;
+    for (uint32_t block = 0; block < num_blocks; block++) {
+        const bool last_out = block == (num_blocks - 1);
+#ifdef AMM_PACK_RELU
+        if (last_out) {
+            pack_relu_config(ReluConfig::zero());  // the final bf16 packs only (the partials before stay unclipped)
+        }
+#endif
+        {
+            DeviceZoneScopedN("C_WAIT0");
+            cb_wait_front(in0_cb, in0_block_num_tiles);
+        }
+        {
+            DeviceZoneScopedN("C_WAIT1");
+            cb_wait_front(in1_cb, in1_block_num_tiles);
+        }
+        uint32_t in0_off = 0;
+        uint32_t part_off = 0;  // FASTBLK: this subblock's tile offset in the block of partials
+        for (uint32_t sbr = 0; sbr < in0_num_subblocks; sbr++) {
+            uint32_t in1_off = 0;
+            for (uint32_t sbc = 0; sbc < in1_num_subblocks; sbc++) {
+                // this subblock's width and tile count (the remainder subblock is the last of the row)
+                const uint32_t sw_ = (AMM_REM_W && sbc == in1_num_subblocks - 1) ? AMM_REM_W : out_subblock_w;
+                const uint32_t nt_ = out_subblock_h * sw_;
+                tile_regs_acquire();
+                if (enable_reload) {
+                    reconfig_data_format_srca(in1_cb, part_cb);
+                    copy_init(part_cb);
+                    cb_wait_front(part_cb, nt_);
+                    copy_block(part_cb, 0, 0, nt_);
+                    cb_pop_front(part_cb, nt_);
+                    reconfig_data_format_srca(part_cb, in1_cb);
+                    matmul_block_init(in0_cb, in1_cb, 0, sw_, out_subblock_h, in0_block_w);
+                    if constexpr (FAST) {
+                        MATH((amm::row_mop_init<MATH_FIDELITY, true>(sw_)));
+                    }
+                    cur_w = sw_;
+                }
+                if constexpr (AMM_REM_W != 0) {
+                    if (sw_ != cur_w) {
+                        MATH((amm::row_mop_set_ct<MATH_FIDELITY, true>(sw_)));
+                        cur_w = sw_;
+                    }
+                }
+#if defined AMM_SKIP_MM  // experiment: data movement and packing only
+#else
+                if constexpr (FAST) {
+                    DeviceZoneScopedN("C_MM");
+                    for (uint32_t t = 0; t < out_subblock_h; ++t) {
+                        UNPACK((amm::unpack_row(
+                            in0_cb,
+                            in1_cb,
+                            in0_off + t * in0_block_w,
+                            in1_off,
+                            sw_,
+                            in0_block_w,
+                            in1_block_w)));
+                        MATH((amm::row_k_block(t * sw_, in0_block_w)));
+                    }
+                } else {
+                    DeviceZoneScopedN("C_MM");
+                    uint32_t in0_index = in0_off, in1_index = in1_off;
+                    for (uint32_t k = 0; k < in0_block_w; ++k) {
+                        matmul_block(
+                            in0_cb, in1_cb, in0_index, in1_index, 0, false, out_subblock_w, out_subblock_h, in0_block_w);
+                        in0_index++;
+                        in1_index += in1_block_w;
+                    }
+                }
+#endif
+                tile_regs_commit();
+                DeviceZoneScopedN("C_PACK");
+                if (last_out) {
+                    cb_reserve_back(out_cb, out_sub_tiles);
+#if defined(AMM_SWIGLU) || defined(AMM_SFPU_ACT)
+#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
+                    pack_reconfig_data_format(out_cb);
+#endif
+#ifdef PACKER_L1_ACC
+                    pack_reconfig_l1_acc(0);
+#endif
+#ifdef AMM_SWIGLU
+                    amm_act::epi_pack<2>(nt_, out_cb);
+#else
+                    amm_act::epi_pack<1>(nt_, out_cb);
+#endif
+#else
+                    tile_regs_wait();
+#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
+                    pack_reconfig_data_format(out_cb);
+#endif
+#ifdef PACKER_L1_ACC
+                    pack_reconfig_l1_acc(0);
+#endif
+                    pack_block(0, out_cb, nt_);
+#endif
+                    tile_regs_release();
+                    cb_push_back(out_cb, out_sub_tiles);
+                } else if constexpr (FASTBLK) {
+                    if (block == 0 && part_off == 0) {
+                        cb_reserve_back(part_cb, out_block_num_tiles);  // once: the whole block, pushed after nb - 2
+                    }
+                    tile_regs_wait();
+                    if (block == 0) {
+                        pack_reconfig_l1_acc(0);
+                    } else if (block == 1) {
+                        pack_reconfig_l1_acc(1);
+                    }
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        pack_tile<true>(i, part_cb, part_off + i);
+                    }
+                    tile_regs_release();
+                    if (block == num_blocks - 2 && part_off + nt_ == out_block_num_tiles) {
+#ifdef AMM_RESID
+                        if (ph >= XRS_PH0)
+                        // X2 reduce-scatter step (AMM_RESID): add the received partial R (bf16, this core's output
+                        // block in subblock order, cb_resid) into the fp32 partials before the last K block. Each R
+                        // subblock is copied into Dst and packed onto the partials with the packer's L1 accumulation
+                        // (on since block 1), so the last block reloads (sum of K blocks 0..nb-2) + R and the output
+                        // is a @ W + R. Needed only here, at the end of the K loop: the transfer of R overlaps it.
+                        {
+                            DeviceZoneScopedN("C_RESID");
+                            constexpr uint32_t resid_cb = get_named_compile_time_arg_val("cb_resid");
+                            cb_wait_front(resid_cb, out_block_num_tiles);
+                            reconfig_data_format_srca(in1_cb, resid_cb);
+                            copy_init(resid_cb);
+                            for (uint32_t s = 0; s < out_block_num_tiles; s += out_subblock_num_tiles) {
+                                tile_regs_acquire();
+                                copy_block(resid_cb, s, 0, out_subblock_num_tiles);
+                                tile_regs_commit();
+                                tile_regs_wait();
+                                for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
+                                    pack_tile<true>(i, part_cb, s + i);
+                                }
+                                tile_regs_release();
+                            }
+                            cb_pop_front(resid_cb, out_block_num_tiles);
+                            reconfig_data_format_srca(resid_cb, in1_cb);
+                            matmul_block_init(in0_cb, in1_cb, 0, out_subblock_w, out_subblock_h, in0_block_w);
+                            if constexpr (FAST) {
+                                MATH((amm::row_mop_init<MATH_FIDELITY, true>(out_subblock_w)));
+                            }
+                        }
+#endif
+                        cb_push_back(part_cb, out_block_num_tiles);
+                    }
+                } else {
+                    cb_reserve_back(part_cb, nt_);
+                    tile_regs_wait();
+#ifdef PACKER_L1_ACC
+                    if (block == 0) {
+                        pack_reconfig_l1_acc(0);
+                    } else if (block == 1) {
+                        pack_reconfig_l1_acc(1);
+                    }
+#endif
+                    pack_block(0, part_cb, nt_);
+                    tile_regs_release();
+                    cb_push_back(part_cb, nt_);
+                }
+                part_off += nt_;
+                in1_off += sw_;
+            }
+            in0_off += in0_subblock_num_tiles;
+        }
+#ifdef PACKER_L1_ACC
+        // the partials stay in place (the packer adds into them); the last block reloads their sum
+        if (!FASTBLK && block < num_blocks - 2) {
+            for (uint32_t s = 0; s < in0_num_subblocks; ++s) {
+                for (uint32_t c = 0; c < in1_num_subblocks; ++c) {
+                    const uint32_t n_ = out_subblock_h * ((AMM_REM_W && c == in1_num_subblocks - 1) ? AMM_REM_W
+                                                                                                   : out_subblock_w);
+                    cb_wait_front(part_cb, n_);
+                    cb_pop_front(part_cb, n_);
+                }
+            }
+        }
+        if (block == num_blocks - 2) {
+            enable_reload = true;
+        }
+#else
+        if constexpr (spill) {
+            enable_reload = true;
+        }
+#endif
+        cb_pop_front(in0_cb, in0_block_num_tiles);
+        cb_pop_front(in1_cb, in1_block_num_tiles);
+    }
+    }  // phases
+#ifdef AMM_PACK_RELU
+    pack_relu_config(ReluConfig::none());
+#endif
+}

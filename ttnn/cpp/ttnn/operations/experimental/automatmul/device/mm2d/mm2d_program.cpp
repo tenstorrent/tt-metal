@@ -1,0 +1,518 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Port of _mm2d.program_2d (strip-layout weight, in1="strips"; out_nt0 / out_Nt_full / w_runs for the fused
+// collectives, Mm2dExtra). Argument layouts are the kernels' (tt-metal's 2D matmul kernels
+// in automatmul's own copies plus automatmul's in0 / in1 senders); cpp-op/parity checks the descriptors.
+
+#include "mm2d_program.hpp"
+
+#include <algorithm>
+#include <map>
+
+#include <tt_stl/assert.hpp>
+
+#include "../amm_hw.hpp"
+
+namespace ttnn::experimental::prim::automatmul::mm2d {
+
+using namespace tt::tt_metal;
+
+namespace {
+
+constexpr uint32_t NUM_CBS = 64;
+constexpr uint32_t SEM_IN0_S = 0, SEM_IN0_R = 1, SEM_IN1_S = 2, SEM_IN1_R = 3;
+
+uint32_t cdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+uint32_t in1_slots(uint32_t num_blocks) { return num_blocks >= 3 ? 3 : std::min<uint32_t>(num_blocks, 2); }
+
+CoreRangeSet crs(std::initializer_list<std::array<int64_t, 4>> rects) {
+    std::vector<CoreRange> rs;
+    for (const auto& r : rects) {
+        if (r[2] >= r[0] && r[3] >= r[1]) {
+            rs.emplace_back(
+                CoreCoord{static_cast<std::size_t>(r[0]), static_cast<std::size_t>(r[1])},
+                CoreCoord{static_cast<std::size_t>(r[2]), static_cast<std::size_t>(r[3])});
+        }
+    }
+    return CoreRangeSet(rs);
+}
+
+tt::DataFormat weight_format(WeightDtype d) {
+    switch (d) {
+        case WeightDtype::BF16: return tt::DataFormat::Float16_b;
+        case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
+        case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+    }
+    return tt::DataFormat::Invalid;
+}
+
+MathFidelity fidelity(Fidelity f) {
+    switch (f) {
+        case Fidelity::LoFi: return MathFidelity::LoFi;
+        case Fidelity::HiFi2: return MathFidelity::HiFi2;
+        case Fidelity::HiFi4: return MathFidelity::HiFi4;
+    }
+    return MathFidelity::LoFi;
+}
+
+CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::DataFormat fmt, uint32_t page) {
+    CBDescriptor d;
+    d.total_size = total;
+    d.core_ranges = cores;
+    CBFormatDescriptor f;
+    f.buffer_index = index;
+    f.data_format = fmt;
+    f.page_size = page;
+    d.format_descriptors.push_back(f);
+    return d;
+}
+
+}  // namespace
+
+Mm2dProgram build_mm2d_program(
+    const WeightLayout& w,
+    const Epilogue& epi,
+    const CallIo& io,
+    const std::vector<uint32_t>& w_accessor_ct,
+    const Automatmul2DChunk& c,
+    const Mm2dExtra& extra) {
+    const uint32_t Mt = c.Mt, Kt = w.Kt, Nt = c.Nt, nt0 = c.nt0, mt0 = c.mt0, NF = w.Nt;
+    const uint32_t ibw = c.ibw, sh = c.sub_h, sw = c.sub_w, pcm = c.pcm, pcn = c.pcn, rem = c.rem;
+    TT_FATAL(
+        Kt % ibw == 0 && pcm % sh == 0 && (rem ? (pcn % sw == rem && sh == 1) : pcn % sw == 0),
+        "automatmul 2D: inconsistent blocking (Kt={}, ibw={}, pcm={}, sh={}, pcn={}, sw={}, rem={})", Kt, ibw, pcm, sh,
+        pcn, sw, rem);
+    const uint32_t nsw = cdiv(pcn, sw);
+    const bool pair = hw::is_pair(epi.act);
+    TT_FATAL(!pair || (pcn % 2 == 0 && sw % 2 == 0 && nt0 % 2 == 0 && Nt % 2 == 0 && NF % 2 == 0), "automatmul 2D: "
+             "SwiGLU needs even blocks");
+    const uint32_t q = pair ? 2 : 1;
+    const bool tr = c.tr;
+    const uint32_t nob = std::max<uint32_t>(1, c.nob);
+    const uint32_t nobw = std::max<uint32_t>(1, c.nobw);
+    const uint32_t nobt = nob * nobw;  // output blocks per core (M x N)
+    const uint32_t nbx = cdiv(Nt, pcn * nobw), nby = cdiv(Mt, pcm * nob);
+    TT_FATAL(tr ? (nby <= w.gx && nbx <= w.gy) : (nbx <= w.gx && nby <= w.gy), "automatmul 2D: grid {}x{} does not fit",
+             nbx, nby);
+    const uint32_t num_blocks = Kt / ibw;
+    const bool l1acc_en = c.l1acc && num_blocks > 2;
+    TT_FATAL(nobt == 1 || (c.in0_amm && num_blocks >= 3 && (nby >= 2 || nob == 1) && l1acc_en),
+             "automatmul 2D: nob {} / nobw {} need the amm in0 sender, >= 3 K blocks, >= 2 grid rows and L1 "
+             "accumulation", nob, nobw);
+    const uint32_t in0_tb = 2048, out_tb = hw::out_tile_bytes(32, epi.fp32_out), int_tb = 4096;
+    const uint32_t in1_tb = w.tb;
+    TT_FATAL(in1_tb % 64 == 0, "automatmul 2D: tile size not DRAM aligned");
+    const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
+    const uint32_t nslot1 = c.read_ahead ? in1_slots(num_blocks) : dbuf;
+    uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
+    if (nslot0 > dbuf && (pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
+                              pcm * (nsw * sw - pcn) * (out_tb / q) >
+                          c.cb_budget)) {  // + the output CB's padded slots (VOC)
+        nslot0 = dbuf;
+    }
+    auto noc0 = [&](uint32_t x, uint32_t y) {
+        const auto& v = w.co.at({x, y});
+        return std::array<uint32_t, 2>{v[0], v[1]};
+    };
+
+    const int64_t xe = nbx - 1, ye = nby - 1;
+    const bool split_half = nbx > 2 && nby > 1;
+    const int64_t half = split_half ? 0 : static_cast<int64_t>(nbx) - 1;
+    const uint32_t sx = 0;
+    // the physical core of block (x, y): transposed, (y, x)
+    auto P = [&](uint32_t x, uint32_t y) { return tr ? Core{y, x} : Core{x, y}; };
+    CoreRangeSet all_cores, in1_sender, in0_sender, in0_recv, in1_recv;
+    std::optional<CoreRangeSet> other;
+    if (tr) {
+        all_cores = crs({{0, 0, ye, xe}});
+        in0_sender = crs({{0, 0, ye, 0}});
+        in1_sender = crs({{0, 0, 0, xe}});
+        in1_recv = crs({{1, 0, ye, xe}});
+        in0_recv = crs({{0, 1, ye, xe}});
+    } else {
+        all_cores = crs({{0, 0, xe, ye}});
+        in1_sender = crs({{0, 0, xe, 0}});
+        in0_sender = crs({{0, 0, 0, ye}});
+        in0_recv = crs({{1, 0, xe, 0}, {1, 1, half, ye}});
+        in1_recv = crs({{0, 1, 0, ye}, {1, 1, half, ye}});
+        if (split_half) {
+            other = crs({{half + 1, 1, xe, ye}});
+        }
+    }
+    auto w0 = [&](int64_t x) { return tr || x <= half; };
+
+    // rows of a last-grid-row core (nob blocks of pcm rows each, the last partial) and its blocks inside the tensor
+    const uint32_t rows_last = Mt - (nby - 1) * nob * pcm;
+    const uint32_t valid_last = cdiv(rows_last, pcm);
+    const uint32_t last_pcm = rows_last - (valid_last - 1) * pcm;
+    // columns of a last-grid-column core (nobw blocks of pcn, the last partial) and its blocks inside the tensor
+    const uint32_t cols_last = Nt - (nbx - 1) * nobw * pcn;
+    const uint32_t validw_last = cdiv(cols_last, pcn);
+    const uint32_t last_pcn = cols_last - (validw_last - 1) * pcn;
+    const uint32_t last_bh = last_pcm, last_bw = last_pcn;
+    const uint32_t last_nz_sb_h = cdiv(last_bh, sh), last_nz_sb_w = cdiv(last_bw, sw);
+    const uint32_t last_sb_h = last_bh % sh ? last_bh % sh : sh;
+    const uint32_t last_sb_w = last_bw % sw ? last_bw % sw : sw;
+    const uint32_t skip_sub_addr = out_tb * (sw - last_sb_w) / q;
+    const uint32_t skip_w = (sw * sh) * (nsw - last_nz_sb_w) / q;
+    const uint32_t skip_h = (pcm / sh - last_nz_sb_h) * (pcn * sh) / q;
+    const uint32_t NFo = extra.out_Nt_full.value_or(NF) / q, swo = sw / q, pcno = pcn / q;
+    const uint32_t pcno_cb = nsw * sw / q;
+    const std::array<uint32_t, 5> rem_wb = rem ? std::array<uint32_t, 5>{nsw, nsw, rem / q, out_tb * (sw - rem) / q, 0}
+                                               : std::array<uint32_t, 5>{pcn / sw, pcn / sw, swo, 0, 0};
+    const uint32_t ont0 = extra.out_nt0.value_or(nt0);
+
+    std::vector<uint32_t> in0_s_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, num_blocks, 1,
+                                   1, SEM_IN0_S, SEM_IN0_R, nbx - 1, nbx - 1, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+    std::vector<uint32_t> in0_s_ct_full = in0_s_ct;
+    in0_s_ct_full.insert(in0_s_ct_full.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+    in0_s_ct_full.insert(in0_s_ct_full.end(), {0, 0, 0});
+    std::vector<uint32_t> in1_s_ct{1,      NF,      ibw * NF, pcn,      pcn, ibw,  pcn * ibw, num_blocks, nobw,  nob,
+                                   SEM_IN1_S, SEM_IN1_R, nby - 1, nby - 1, Kt * NF, 1, 1, 0, 0, 1,
+                                   NFo,    swo,     sh * NFo, pcno,     pcm * NFo, swo, sh, swo * sh, Mt * NFo,
+                                   0,      0,       0,        0};
+    in1_s_ct.insert(in1_s_ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
+    in1_s_ct.insert(in1_s_ct.end(), {0, 0});
+    in1_s_ct.insert(in1_s_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    const std::vector<uint32_t> in0_r_ct{ibw * pcm, num_blocks, nobw, nob, SEM_IN0_S, SEM_IN0_R, 1, 0};
+    std::vector<uint32_t> in1_r_ct{pcn * ibw, num_blocks, nobw,   nob,  SEM_IN1_S, SEM_IN1_R, 1,        1,    NFo, swo,
+                                   sh * NFo,  pcno,       pcm * NFo, swo, sh,  swo * sh,  Mt * NFo, 0,    0};
+    in1_r_ct.insert(in1_r_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    std::vector<uint32_t> comp_ct{ibw, pcm / sh, pcm * ibw, sh * ibw, pcn / sw, pcn * ibw, pcn, num_blocks, 1,
+                                  1,   sh,       sw,        sh * sw,  1,        pcm * pcn, 0,   0,   0};
+    comp_ct[4] = nsw;
+
+    hw::Defines in0_s_def;
+    if (!in0_recv.num_cores()) {
+        in0_s_def.emplace_back("SKIP_MCAST", "1");
+    }
+    hw::Defines in1_s_def;
+    if (!in1_recv.num_cores()) {
+        in1_s_def.emplace_back("SKIP_MCAST", "1");
+    }
+    in1_s_def.emplace_back("IN1_STRIPS", "1");
+    if (w.kt8) {
+        in1_s_def.emplace_back("IN1_KPERM", std::to_string(w.kt8));
+        in1_s_def.emplace_back("IN1_KPERM_R", std::to_string(w.kr));
+    }
+    hw::Defines comp_def{{"FP32_DEST_ACC_EN", "1"}};
+    if (l1acc_en) {
+        comp_def.emplace_back("PACKER_L1_ACC", "1");
+    }
+
+    Mm2dProgram out;
+    const uint32_t waddr = io.w_addr;
+    // weight column segments of each in1 sender column (strips in column order)
+    std::vector<Strip> by_c0 = w.strips;
+    std::stable_sort(by_c0.begin(), by_c0.end(), [](const Strip& a, const Strip& b) { return a.c0 < b.c0; });
+    std::vector<std::pair<uint32_t, uint32_t>> runs = extra.w_runs;
+    if (runs.empty()) {
+        runs.emplace_back(nt0, Nt);
+    }
+    {
+        uint32_t tot = 0;
+        for (const auto& r : runs) {
+            tot += r.second;
+        }
+        TT_FATAL(tot == Nt, "automatmul 2D: weight runs cover {} columns, the program {}", tot, Nt);
+    }
+    auto segments = [&](uint32_t x) {
+        std::vector<uint32_t> seg;
+        if (x * pcn >= Nt) {  // an N block wholly in the padding of the last grid column
+            return std::vector<uint32_t>{0};
+        }
+        const uint32_t c0 = x * pcn, c1 = std::min(Nt, (x + 1) * pcn);
+        // program columns [c0, c1) -> weight column ranges through the runs (default [(nt0, Nt)])
+        std::vector<std::pair<uint32_t, uint32_t>> wc;
+        uint32_t at = 0;
+        for (const auto& [r0, rw] : runs) {
+            const uint32_t lo = std::max(c0, at), hi = std::min(c1, at + rw);
+            if (lo < hi) {
+                wc.emplace_back(r0 + lo - at, r0 + hi - at);
+            }
+            at += rw;
+        }
+        uint32_t total = 0;
+        for (const auto& [n0, n1] : wc) {
+            for (const auto& s : by_c0) {
+                const uint32_t lo = std::max(n0, s.c0), hi = std::min(n1, s.c0 + s.w);
+                if (s.w && lo < hi) {
+                    seg.insert(seg.end(), {s.bank, waddr + (s.off_tiles + lo - s.c0) * in1_tb,
+                                           s.row_stride ? s.row_stride : s.w * in1_tb, hi - lo});
+                    total += hi - lo;
+                }
+            }
+        }
+        TT_FATAL(total == c1 - c0, "automatmul 2D: strip segments do not cover the core's columns");
+        std::vector<uint32_t> r{static_cast<uint32_t>(seg.size() / 4)};
+        r.insert(r.end(), seg.begin(), seg.end());
+        return r;
+    };
+    // one list per (core column, N block): segs[x][bw] = the columns of block x * nobw + bw
+    std::vector<std::vector<std::vector<uint32_t>>> segs(nbx);
+    uint32_t maxseg = 0;
+    for (uint32_t x = 0; x < nbx; ++x) {
+        for (uint32_t bw = 0; bw < nobw; ++bw) {
+            segs[x].push_back(segments(x * nobw + bw));
+            maxseg = std::max(maxseg, segs[x].back()[0]);
+        }
+    }
+    in1_s_def.emplace_back("IN1_MAXSEG", std::to_string(maxseg));
+    in1_s_def.emplace_back("IN1_NSLOT", std::to_string(nslot1));
+    hw::Defines perm_def;
+    if (w.out_perm) {
+        perm_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
+    }
+    in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
+    if (nslot1 > 2) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
+        in1_s_def.emplace_back("AMM_IN1_EARLY", "1");
+    }
+    const std::string kdir = io.kernel_dir;
+    std::string in1_r_src =
+        kdir + (w.out_perm ? "/mm2d_in1_receiver_writer.cpp" : "/tt_mm2d_in1_receiver_writer.cpp");
+    hw::Defines nob_def;
+    if (nobt > 1) {  // interleaved writers (amm_ob_wr.h)
+        const uint32_t nsub = (pcm / sh) * nsw;
+        nob_def = {{"AMM_NOB", std::to_string(nobt)}, {"AMM_NOBW", std::to_string(nobw)},
+                   {"AMM_OB_NSUBH", std::to_string(pcm / sh)},
+                   {"AMM_OB_Q", std::to_string(cdiv(nsub, num_blocks - 1))}};
+        in1_r_src = kdir + "/mm2d_in1_rw_ob.cpp";
+        in1_s_def.insert(in1_s_def.end(), nob_def.begin(), nob_def.end());
+    }
+    const hw::Defines nob_def1(nob_def.begin(), nob_def.begin() + std::min<size_t>(1, nob_def.size()));
+    const hw::Defines nob_def2(nob_def.begin(), nob_def.begin() + std::min<size_t>(2, nob_def.size()));
+
+    using RT = std::map<Core, std::vector<uint32_t>>;
+    RT rt_in0_s, rt_in0_r, rt_in0_ro, rt_in1_s, rt_in1_r, rt_in1_ro;
+    struct Slot {
+        std::string role;
+        Core core;
+        uint32_t index, io, offset;
+    };
+    std::vector<Slot> slots;
+    for (uint32_t y = 0; y < nby; ++y) {
+        for (uint32_t x = 0; x < nbx; ++x) {
+            const Core pc = P(x, y);  // the physical core of block (x, y)
+            if (x == sx) {
+                // tr: down the sender's column on NoC0 (start = the top); else along the row on NoC1 (start = the east
+                // end of the receivers)
+                const auto st = tr ? noc0(y, std::min<int64_t>(1, xe)) : noc0(xe, y);
+                const auto en = tr ? noc0(y, xe) : noc0(std::min<int64_t>(1, xe), y);
+                slots.push_back({"in0_s", pc, 0, 0, 0});
+                rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * Kt, st[0], st[1], en[0], en[1],
+                                y == ye ? rows_last : nob * pcm, 0};
+            } else {
+                const Core sp = P(sx, y);
+                const auto snd = noc0(sp.first, sp.second);
+                ((w0(x) || y == 0) ? rt_in0_r : rt_in0_ro)[pc] = {snd[0], snd[1]};
+            }
+            const uint32_t out_start = (ont0 + x * nobw * pcn) / q + (mt0 + y * nob * pcm) * NFo;
+            const uint32_t validw = x == xe ? validw_last : nobw;
+            if (y == 0) {
+                // tr: along the sender's row on NoC1 (start = the east end); else down the column from NoC0's start corner
+                const auto st = tr ? noc0(ye, x) : noc0(x, std::min<int64_t>(1, ye));
+                const auto en = tr ? noc0(std::min<int64_t>(1, ye), x) : noc0(x, ye);
+                std::vector<uint32_t> args{waddr, nt0 + pcn * nobw * x, st[0], st[1], en[0], en[1], 0, io.out_addr,
+                                           out_start};
+                if (x == xe) {
+                    args.insert(args.end(), {last_bw, pcm / sh, sh, 0, nsw, last_nz_sb_w, last_sb_w / q,
+                                             skip_sub_addr, skip_w});
+                } else {
+                    args.insert(args.end(), {pcn, pcm / sh, sh, 0});
+                    args.insert(args.end(), rem_wb.begin(), rem_wb.end());
+                }
+                args.insert(args.end(), {0, 0, validw});  // bias addr, bias start, N blocks inside the tensor
+                std::vector<uint32_t> seg_bases;
+                for (const auto& sg : segs[x]) {
+                    seg_bases.push_back(args.size());
+                    args.insert(args.end(), sg.begin(), sg.end());
+                    args.resize(args.size() + 4 * maxseg - (sg.size() - 1), 0);
+                }
+                if (nobt > 1) {  // the full N blocks' last subblock column (amm_ob_wr.h)
+                    args.insert(args.end(), rem_wb.begin() + 1, rem_wb.begin() + 4);
+                }
+                rt_in1_s[pc] = args;
+                slots.push_back({"in1_s", pc, 7, 2, 0});
+                // weight-address args (io 1): arg 0 and every segment's address
+                slots.push_back({"in1_s", pc, 0, 1, 0});
+                for (size_t b = 0; b < segs[x].size(); ++b) {
+                    for (uint32_t s = 0; s < segs[x][b][0]; ++s) {
+                        const uint32_t idx = seg_bases[b] + 1 + 4 * s + 1;
+                        slots.push_back({"in1_s", pc, idx, 1, args[idx] - waddr});
+                    }
+                }
+            } else {
+                const Core sp = P(x, 0);
+                const auto snd = noc0(sp.first, sp.second);
+                std::vector<uint32_t> args{snd[0], snd[1], io.out_addr, out_start};
+                if (y == ye) {
+                    args.insert(args.end(), {pcm / sh, last_nz_sb_h, last_sb_h, skip_h});
+                } else {
+                    args.insert(args.end(), {pcm / sh, pcm / sh, sh, 0});
+                }
+                if (x == xe) {
+                    args.insert(args.end(), {nsw, last_nz_sb_w, last_sb_w / q, skip_sub_addr, skip_w});
+                } else {
+                    args.insert(args.end(), rem_wb.begin(), rem_wb.end());
+                }
+                args.insert(args.end(), {y == ye ? valid_last : nob, validw});
+                if (nobt > 1) {  // mm2d_in1_rw_ob.cpp: the full N blocks' last subblock column
+                    args.insert(args.end(), rem_wb.begin() + 1, rem_wb.begin() + 4);
+                }
+                (w0(x) ? rt_in1_r : rt_in1_ro)[pc] = args;
+                slots.push_back({w0(x) ? "in1_r" : "in1_ro", pc, 2, 2, 0});
+            }
+        }
+    }
+
+    const NOC rd = NOC::NOC_0, wr = NOC::NOC_1;
+    // NoC per kernel (in0 sender, in1 sender, in1 receiver-writers, in0 receivers): transposed, every physical position
+    // keeps its NoC, so the operands swap NoCs
+    const NOC n_in0s = tr ? rd : wr, n_in1s = tr ? wr : rd, n_in1r = tr ? wr : rd, n_in0r = tr ? rd : wr;
+    auto dm = [](DataMovementProcessor p, NOC n) { return DataMovementConfigDescriptor{.processor = p, .noc = n}; };
+    const auto R0 = DataMovementProcessor::RISCV_0, R1 = DataMovementProcessor::RISCV_1;
+    auto to_rt = [](const RT& m) {
+        KernelDescriptor::RuntimeArgs r;
+        for (const auto& [c, v] : m) {
+            r.emplace_back(CoreCoord{c.first, c.second}, v);
+        }
+        return r;
+    };
+    const KernelDescriptor::NamedCompileTimeArgs in1_names{{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}};
+    std::vector<std::string> roles{"in0_s", "in1_s"};
+    auto& pd = out.program;
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + (c.in0_amm ? "/mm2d_in0_sender.cpp" : "/tt_mm2d_in0_sender.cpp");
+        k.core_ranges = in0_sender;
+        if (c.in0_amm) {
+            k.compile_time_args = in0_s_ct;
+            k.compile_time_args.push_back(io.in_l1 ? 0 : 1);
+        } else {
+            k.compile_time_args = in0_s_ct_full;
+        }
+        k.runtime_args = to_rt(rt_in0_s);
+        k.defines = in0_s_def;
+        k.defines.emplace_back("IN0_NSLOT", std::to_string(nslot0));
+        if (c.in0_amm) {  // in0_amm_defines(): AMM_IN0_PFCAP / PFMIN defaults
+            k.defines.emplace_back("IN0_PFCAP", "32");
+            k.defines.emplace_back("IN0_PFMIN", "48");
+        }
+        k.defines.insert(k.defines.end(), nob_def2.begin(), nob_def2.end());
+        k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
+        k.config = dm(R1, n_in0s);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_in1_sender_writer.cpp";
+        k.core_ranges = in1_sender;
+        k.compile_time_args = in1_s_ct;
+        k.runtime_args = to_rt(rt_in1_s);
+        k.defines = in1_s_def;
+        k.named_compile_time_args = in1_names;
+        k.named_compile_time_args.emplace_back("cb_sparsity", 7);
+        k.named_compile_time_args.emplace_back("num_active", 0);
+        k.config = dm(R0, n_in1s);
+        pd.kernels.push_back(std::move(k));
+    }
+    if (in1_recv.num_cores()) {
+        KernelDescriptor k;
+        k.kernel_source = in1_r_src;
+        k.core_ranges = in1_recv;
+        k.compile_time_args = in1_r_ct;
+        k.runtime_args = to_rt(rt_in1_r);
+        k.defines = perm_def;
+        k.defines.insert(k.defines.end(), nob_def.begin(), nob_def.end());
+        k.named_compile_time_args = in1_names;
+        k.config = dm(R0, n_in1r);
+        pd.kernels.push_back(std::move(k));
+        roles.push_back("in1_r");
+    }
+    if (in0_recv.num_cores()) {
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/tt_mm2d_in0_receiver.cpp";
+        k.core_ranges = in0_recv;
+        k.compile_time_args = in0_r_ct;
+        k.runtime_args = to_rt(rt_in0_r);
+        k.named_compile_time_args = {{"cb_in0", 0}};
+        k.config = dm(R1, n_in0r);
+        pd.kernels.push_back(std::move(k));
+        roles.push_back("in0_r");
+    }
+    if (other.has_value()) {
+        KernelDescriptor k;
+        k.kernel_source = in1_r_src;
+        k.core_ranges = *other;
+        k.compile_time_args = in1_r_ct;
+        k.runtime_args = to_rt(rt_in1_ro);
+        k.defines = perm_def;
+        k.defines.insert(k.defines.end(), nob_def.begin(), nob_def.end());
+        k.named_compile_time_args = in1_names;
+        k.config = dm(R0, wr);
+        pd.kernels.push_back(std::move(k));
+        roles.push_back("in1_ro");
+        KernelDescriptor k2;
+        k2.kernel_source = kdir + "/tt_mm2d_in0_receiver.cpp";
+        k2.core_ranges = *other;
+        k2.compile_time_args = in0_r_ct;
+        k2.runtime_args = to_rt(rt_in0_ro);
+        k2.named_compile_time_args = {{"cb_in0", 0}};
+        k2.config = dm(R1, rd);
+        pd.kernels.push_back(std::move(k2));
+        roles.push_back("in0_ro");
+    }
+    {
+        ComputeConfigDescriptor cc;
+        cc.math_fidelity = fidelity(w.fidelity);
+        cc.fp32_dest_acc_en = true;
+        cc.dst_full_sync_en = false;
+        cc.math_approx_mode = false;
+        cc.unpack_to_dest_mode.assign(NUM_CBS, UnpackToDestMode::Default);
+        cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_compute.cpp";
+        k.core_ranges = all_cores;
+        k.compile_time_args = comp_ct;
+        k.defines = comp_def;
+        k.defines.emplace_back("AMM_FAST_MM", "1");
+        const auto ad = hw::act_defines(epi.act, 0);
+        k.defines.insert(k.defines.end(), ad.begin(), ad.end());
+        k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
+        if (rem) {
+            k.defines.emplace_back("AMM_REM_W", std::to_string(rem));
+        }
+        k.defines.emplace_back("AMM_FASTBLK", "1");  // AMM_2D_FASTBLK default
+        k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
+                                     {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
+        k.config = cc;
+        pd.kernels.push_back(std::move(k));
+    }
+    const tt::DataFormat out_fmt = epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, tt::DataFormat::Float16_b, in0_tb));
+    pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb));
+    pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb));
+    pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, tt::DataFormat::Float32, int_tb));
+    for (uint32_t i = 0; i < 4; ++i) {
+        SemaphoreDescriptor s;
+        s.id = i;
+        s.core_ranges = all_cores;
+        s.initial_value = 0;
+        pd.semaphores.push_back(s);
+    }
+    for (const auto& c2 : pd.cbs) {
+        out.cb_bytes += c2.total_size;
+    }
+    out.nbx = nbx;
+    out.nby = nby;
+    for (const auto& s : slots) {
+        const auto it = std::find(roles.begin(), roles.end(), s.role);
+        out.io_slots.push_back(IoSlot{static_cast<uint32_t>(it - roles.begin()), s.core, s.index, s.io, s.offset});
+    }
+    return out;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::mm2d

@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Port of _hw.py: Blackhole constants, the strip layout, the activation epilogue keys and core-geometry helpers.
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if __has_include(<tt-metalium/vocabulary/core_coord.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#else
+#include <tt-metalium/core_coord.hpp>
+#endif
+
+#include "automatmul_weight_layout.hpp"
+
+namespace ttnn::experimental::prim::automatmul::hw {
+
+inline constexpr uint32_t NUM_BANKS = 8;
+inline constexpr uint32_t STRIPS_PER_BANK = 4;
+
+uint32_t tile_bytes(WeightDtype d);  // TB
+std::vector<uint32_t> divisors(uint32_t x);
+// 32 strip widths [bank][j], each q or q+1 tiles, bank sums balanced within one column
+std::vector<std::vector<uint32_t>> strip_widths(uint32_t Nt);
+std::vector<std::vector<uint32_t>> pair_widths(uint32_t Nt);
+
+// Activation keys (_hw.act_key for the string forms, then act_variant with the default implementation bits).
+std::optional<ActKey> act_key(const std::optional<std::string>& activation);
+std::optional<ActKey> act_variant(const std::optional<ActKey>& key, bool fp32_out);
+bool is_pair(const std::optional<ActKey>& key);
+uint32_t act_fast(const ActKey& key);
+bool act_fastable(const ActKey& key);
+// act_half: 0, or the rows every output tile's epilogue covers
+uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th);
+using Defines = std::vector<std::pair<std::string, std::string>>;
+Defines act_defines(const std::optional<ActKey>& key, uint32_t half);
+Defines fast_mm_defines(uint32_t th);
+double out_scale(const std::optional<ActKey>& key, bool fp32_out);
+
+// Compute cycles per (activation tile x 32x32 weight tile) step (_hw.mm_pair_cycles); fast: nullopt = fast_mm(th) and
+// sw >= sh.
+double mm_pair_cycles(
+    uint32_t th, uint32_t sh, uint32_t sw, Fidelity fid, uint32_t w_tile_bytes, uint32_t kdepth = 16,
+    std::optional<bool> fast = std::nullopt);
+uint32_t mvmul_phases(Fidelity fid);
+// Pack-thread cycles per output tile of the epilogue (_hw.act_cycles); half: act_half's rows (0: whole tiles)
+double act_cycles(const std::optional<ActKey>& key, uint32_t half);
+// extra cycles on a core that packs `tiles` final output tiles (_hw.act_tail_cycles)
+double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th);
+uint32_t out_tile_bytes(uint32_t th, bool fp32_out);
+
+// all logical cores of the bounding box of `cores`, y-major (bbox_cores)
+std::vector<Core> bbox_cores(const std::vector<Core>& cores);
+// cores -> few rectangles (rects_crs)
+tt::tt_metal::CoreRangeSet rects_crs(const std::vector<Core>& cores);
+
+}  // namespace ttnn::experimental::prim::automatmul::hw

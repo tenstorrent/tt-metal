@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// The fused collectives' programs (port of _ccl.py's builders, X8 state): the ring workers (Spec, die_programs:
+// xag_rd / xag_wr with the die's fabric connections), all-gather + matmul (FusedAG), matmul + reduce-scatter as 4 step
+// programs (FusedRS), as one multi-phase program per M chunk (FusedRS1) or decoupled (FusedRSD: xrd_* workers and
+// finishers), and the standalone gather (AllGather). Each launch is one program per die (CclLaunch), as
+// _dispatch.MeshLauncher receives it; the op converts it to per-die argument tables and launches it.
+//
+// What only the mesh knows comes in through CclEnv (translated core coordinates, the fabric connection setup, the
+// workers' global semaphores, the forwarding link indices), so the parity harness builds the same programs with a
+// fake ring (parity/ccl_ref.py, cpp/ccl_replay.cpp).
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if __has_include(<tt-metalium/workload/legacy/program_descriptors.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#else
+#include <tt-metalium/program_descriptors.hpp>
+#endif
+
+#include "../automatmul_weight_layout.hpp"
+#include "../bands/bands_program.hpp"  // IoSlot
+#include "ccl_model.hpp"
+
+namespace ttnn::experimental::prim::automatmul::ccl {
+
+using bands::IoSlot;
+
+struct CclEnv {
+    RingGeo ring;
+    // forwarding link index of link ordinal `link` from die r to die o (ttnn.get_forwarding_link_indices)
+    std::function<uint32_t(uint32_t r, uint32_t o, uint32_t link)> link_index;
+    // logical -> translated (NoC) coordinates of a worker core (mesh.worker_core_from_logical_core)
+    std::function<std::pair<uint32_t, uint32_t>(const Core&)> xy;
+    // ttnn.setup_fabric_connection(mesh, node r, node o, link index, pd, core): its runtime args; adds its semaphores
+    std::function<std::vector<uint32_t>(
+        uint32_t r, uint32_t o, uint32_t link_index, tt::tt_metal::ProgramDescriptor& pd, const Core& core)>
+        fabric;
+    // (arrival, ready) global semaphore addresses on a worker core set (created once per set: _ccl.sems)
+    std::function<std::pair<uint32_t, uint32_t>(const std::vector<Core>&)> sems;
+    std::string kernel_dir;
+    std::vector<uint32_t> a_accessor_ct{0, 0}, out_accessor_ct{0, 0}, w_accessor_ct{0, 0};
+};
+
+// One _dispatch.MeshLauncher: the per-die descriptors (index = die), the per-core io-address args (the same on every
+// die; io 0 activation, 1 weight, 2 output) and the weight's (io, extent) range for the by-value search.
+struct CclLaunch {
+    std::vector<tt::tt_metal::ProgramDescriptor> dies;
+    std::vector<IoSlot> slots;
+    std::vector<std::pair<uint32_t, uint32_t>> weights;
+};
+
+// The gather / RS workers of one program (_ccl.Spec)
+struct Spec {
+    uint32_t Mt = 0, Ktl = 0, L = 2, depth = 8, nslot = 12, mode = 1, probe_pkts = 0;
+    std::vector<Core> cores;
+    std::vector<std::pair<uint32_t, uint32_t>> gate_cores;  // translated
+    bool per_worker = false;                                 // gate_sems == "per_worker"
+    std::array<uint32_t, 3> gate_sems{0, 0, 0};
+    uint32_t sem_base = 0, ring_cb = 31, tb = 2048, ch = 8, kbw = 0, ilv = 0;
+    std::vector<uint32_t> chunks;
+    uint32_t delay = 0, rd_delay = 0;
+    std::array<uint32_t, N> rd_skew{0, 0, 0, 0};
+    uint32_t nph_rs = 1, php = 0, nwr = 0, rs_off = 0;
+    std::function<std::array<uint32_t, 4>(uint32_t d)> strides;
+    uint32_t segk = 0;
+    bool swap = false;
+
+    Spec(uint32_t Mt, uint32_t Ktl, uint32_t L, uint32_t depth = 8, uint32_t nslot = 12, uint32_t mode = 1,
+         std::vector<Core> cores = {}, std::vector<std::pair<uint32_t, uint32_t>> gate_cores = {},
+         std::optional<std::array<uint32_t, 3>> gate_sems = std::array<uint32_t, 3>{0, 0, 0}, uint32_t sem_base = 0,
+         uint32_t kbw = 0, uint32_t ilv = 0, std::vector<uint32_t> chunks = {}, uint32_t ch = 8);
+    std::vector<uint32_t> ct_args(uint32_t link, uint32_t d) const;
+};
+std::vector<Core> default_cores(uint32_t L, uint32_t y = 9, uint32_t x0 = 0);
+
+// ------------------------------------------------------------------------------------------------ plans (constructors)
+struct AgPlan {  // FusedAG.__init__
+    double t_amm = 0;
+    std::vector<cost2d::Chunk> chunks;
+    std::vector<uint32_t> row_chunks;
+    std::vector<Core> cores;
+    int noc = 1;  // X9: the gather workers' sender NoC (choose_workers with the XAG_* loops)
+    double t_pkt = 0;
+    std::vector<PlaceRow> place_table;
+};
+AgPlan plan_fused_ag(
+    const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
+    const cost::Geometry& geo);
+
+struct RsPlan {  // FusedRS / FusedRS1 / FusedRSD.__init__
+    double t_step = 0;
+    std::vector<cost2d::Chunk> chunks;
+    std::vector<std::vector<Core>> cores;  // per chunk (FusedRS: one set)
+    std::vector<int> noc;                  // per chunk (FusedRS1 / FusedRSD)
+    std::vector<double> t_pkt;
+    std::vector<std::vector<PlaceRow>> place_table;
+    std::vector<std::optional<std::vector<Core>>> fins;  // FusedRSD
+};
+RsPlan plan_fused_rs(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring);
+RsPlan plan_fused_rs1(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo);
+RsPlan plan_fused_rsd(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo);
+
+// ------------------------------------------------------------------------------------------------ builders
+struct AgIo {
+    uint32_t x = 0, w = 0, out = 0, g = 0;  // the activation, weight, output and gathered buffer addresses
+};
+std::vector<CclLaunch> build_fused_ag(
+    const WeightLayout& w, const Epilogue& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
+    const AgPlan& plan, const CclEnv& env, const AgIo& io);
+
+struct RsIo {
+    uint32_t x = 0, w = 0, out = 0;
+    std::vector<uint32_t> P;  // FusedRS: P0, P1; FusedRS1 / FusedRSD: the stacked partials
+    uint32_t R = 0;
+};
+std::vector<CclLaunch> build_fused_rs(
+    const WeightLayout& w, uint32_t Nb, uint32_t S, const RsPlan& plan, const CclEnv& env, const RsIo& io);
+// stash: per chunk, whether the activation stays in L1 (out)
+std::vector<CclLaunch> build_fused_rs1(
+    const WeightLayout& w, uint32_t Nb, uint32_t S, const RsPlan& plan, const CclEnv& env, const RsIo& io,
+    std::vector<bool>* stash = nullptr);
+std::vector<CclLaunch> build_fused_rsd(
+    const WeightLayout& w, uint32_t Nb, uint32_t S, const RsPlan& plan, const CclEnv& env, const RsIo& io,
+    std::vector<bool>* stash = nullptr);
+
+// the standalone gather: io [x, g] as (x -> io 0, g -> io 2)
+CclLaunch build_all_gather(
+    uint32_t S, uint32_t K, uint32_t kbw, uint32_t ilv, uint32_t L, const CclEnv& env, uint32_t x_addr,
+    uint32_t g_addr);
+
+}  // namespace ttnn::experimental::prim::automatmul::ccl

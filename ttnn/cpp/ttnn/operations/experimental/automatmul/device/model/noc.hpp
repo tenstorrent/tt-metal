@@ -1,0 +1,145 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// The shared first-principles data-movement model of a Blackhole die (port of _noc.py, N1): geometry and routes,
+// request head-of-line blocking (N9 / N10), round-robin shares (N11 / N12), closed forms for reads / multicast /
+// credits, max-min and port-fair link sharing, fabric streams (N7). Units: AICLK cycles, bytes, B/clk.
+// Python's dict insertion order is kept wherever it decides an iteration (flows are given in order; results come back
+// in that order). The transaction simulator (_noc.Sim) is not ported: no planner calls it.
+
+#pragma once
+
+#include <array>
+#include <compare>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ttnn::experimental::prim::automatmul::noc {
+
+using XY = std::pair<int, int>;
+
+// constants register (values and sources: _noc.py)
+inline constexpr int GX = 17, GY = 12;
+inline constexpr int FLIT = 64;
+inline constexpr double LINK_B = 64.0;
+inline constexpr int PKT_MAX = 16384;
+inline constexpr int L_INJ = 5, L_HOP = 9, L_EJ = 5;
+inline constexpr int T_SVC_L1 = 40, T_SVC_DRAM_X = 132;
+inline constexpr double CH_GBPS = 63.3;
+inline constexpr double REQ_A = 5.0;
+inline constexpr double C_ISS_FLOOR = 32.0;
+inline constexpr double C_ROW = 34.0;
+inline constexpr double PR_HOP = 16.06, PKT_GAP = 11.0, PR_FIX = 2.0, ACK = 0.9;
+inline constexpr double ATOM_TGT = 10.3, C_ATOM_ISS = 25.0, SMALL_PKT = 104.0;
+inline constexpr int N_VC_RESP = 4, N_VC_REQ = 4, K_RESP = 1, DOOR_KRESP = 1;
+inline constexpr double REQ_DOOR_ACC = 6.5;
+inline constexpr int N_REQ_VC = 4, REQ_VC_BUF = 16;
+inline constexpr int ETH_Y = 1, ETH_PKT_FLITS = 65;
+inline constexpr std::array<XY, 8> EP_NOC0{{{0, 11}, {0, 2}, {0, 9}, {0, 5}, {9, 11}, {9, 3}, {9, 8}, {9, 6}}};
+inline constexpr std::array<XY, 8> EP_NOC1{{{0, 1}, {0, 10}, {0, 4}, {0, 7}, {9, 1}, {9, 10}, {9, 4}, {9, 7}}};
+inline constexpr std::array<int, 14> PHYS_TENSIX_COLS{1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16};
+inline constexpr std::array<int, 14> ETH_X{1, 16, 2, 15, 3, 14, 4, 13, 5, 12, 6, 11, 7, 10};
+double c_iss(const std::string& kernel);  // C_ISS[...]
+
+// A link: router hop (noc, a -> b), injection ('i', noc, a), ejection ('e', noc, a), or a pseudo-link such as a DRAM
+// channel ('ch', bank).
+struct Link {
+    enum Kind : int8_t { Hop = 0, Inject = 1, Eject = 2, Channel = 3 };
+    Kind kind = Hop;
+    int8_t noc = 0;
+    XY a{0, 0}, b{0, 0};
+    int v = 0;  // Channel: the bank
+    auto operator<=>(const Link&) const = default;
+    static Link hop(int noc, XY a, XY b) { return {Hop, int8_t(noc), a, b, 0}; }
+    static Link inj(int noc, XY a) { return {Inject, int8_t(noc), a, {0, 0}, 0}; }
+    static Link ej(int noc, XY a) { return {Eject, int8_t(noc), a, {0, 0}, 0}; }
+    static Link ch(int bank) { return {Channel, 0, {0, 0}, {0, 0}, bank}; }
+};
+using Route = std::vector<Link>;
+
+// link capacities: `dflt` unless listed (_noc._Caps / a float cap)
+struct Caps {
+    double dflt = LINK_B;
+    std::map<Link, double> special;
+    double at(const Link& l) const {
+        auto it = special.find(l);
+        return it != special.end() ? it->second : dflt;
+    }
+};
+
+double ch_bclk(double f_ghz);
+
+// physical positions of the logical worker grid (harvest)
+struct Die {
+    std::vector<int> phys_x;
+    int gx = 11, gy = 10;
+    explicit Die(std::optional<std::vector<int>> phys_x = std::nullopt, int east_anchor = 7, int gx = 11, int gy = 10);
+    XY phys(int x, int y) const { return {phys_x[x], y + 2}; }
+};
+
+int hops(int noc, XY src, XY dst);
+Route route(int noc, XY src, XY dst);
+
+std::vector<int> req_dateline(int noc, const Route& rt);
+// {(i, door)} sorted
+std::vector<std::pair<int, XY>> req_crossings(int noc, const std::vector<std::pair<XY, XY>>& flows);
+// door -> vc, doors sorted
+std::map<XY, int> assign_vcs(int noc, const std::vector<std::pair<XY, XY>>& flows, int nvc = N_REQ_VC);
+// flow index -> cycles (only flows that wait)
+std::map<int, double> hol_waits(
+    int noc,
+    const std::vector<std::pair<XY, XY>>& flows,
+    const std::vector<int>& vcs,
+    const std::vector<double>& outstanding,
+    const std::map<XY, double>& piece_cyc,
+    double acc = REQ_DOOR_ACC,
+    bool mutual = false,
+    bool merge = false);
+std::vector<double> rr_shares(int noc, const std::vector<XY>& srcs, XY door);
+
+struct DoorFlow {
+    std::string input = "row";
+    double out = 0, nbytes = 0, hw = 0;
+    std::optional<double> cap;
+};
+std::vector<double> door_share(double rate_bclk, const std::vector<DoorFlow>& flows, double acc = REQ_DOOR_ACC);
+
+std::string in_port(int noc, XY src, XY dst);
+int rect_span(const std::array<int, 4>& rect);
+XY mc_start(int noc, const std::array<int, 4>& rect);
+int mc_hops(int noc, XY src, const std::array<int, 4>& rect);
+Route mc_tree(int noc, XY src, const std::array<int, 4>& rect, const std::vector<XY>& dests);
+
+int64_t flits(double nbytes);
+double lat_oneway(double h);
+double lat_read(int noc, XY reader, XY target, double nbytes = 2048, bool dram = false, double c_iss = C_ISS_FLOOR);
+double mc_packet(double nbytes = PKT_MAX, double H = 0, double D = 1, bool reserve = true, bool posted = false);
+double mc_linked_run(double nbytes, double H, double D, bool posted = false);
+double mc_unlinked(double nbytes, double H, double D);
+double credit_chain(double nrecv, double h_valid = 0, double react = 49.0);
+
+// flows: (links, rate cap / demand) in the caller's order; results in that order
+using Flows = std::vector<std::pair<Route, double>>;
+std::vector<double> maxmin(const Flows& flows, const Caps& cap = {});
+// water-fill cap over demands (in the caller's order) -> shares in that order
+std::vector<double> fill(double cap, const std::vector<double>& demands);
+std::vector<double> portfair(const Flows& flows, const Caps& cap = {}, int iters = 40);
+double level(double cap, const std::vector<double>& others_sorted);
+// paths / sizes in the caller's order -> (time the last flow lands, landing time per flow; -1 for flows of 0 bytes)
+std::pair<double, std::vector<double>> portfair_finish(
+    const std::vector<Route>& paths, const std::vector<double>& sizes, const Caps& cap, int iters = 40, double tol = 1e-3);
+
+XY eth_core(int ch);
+struct EthStream {
+    XY worker;
+    int ch = 0, noc = 0;
+    double loop_us = 0;
+};
+std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz = 1.35, double pkt_bytes = 4096);
+
+}  // namespace ttnn::experimental::prim::automatmul::noc

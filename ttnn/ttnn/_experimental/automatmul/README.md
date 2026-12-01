@@ -1,0 +1,675 @@
+# automatmul
+
+`ttnn.experimental.automatmul` is a single matmul op for one Blackhole die, `out[M, N] = a[M, K] @ W[K, N]`. It picks
+its own execution for every M from a cost model; there is no per-shape program config to tune. The weight's storage
+dtype and math fidelity are the only choices left to the model.
+
+```python
+import ttnn
+amm = ttnn.experimental.automatmul
+
+w = amm.prepare_weight(device, torch_weight_KxN, dtype=ttnn.bfloat8_b, math_fidelity="LoFi")   # once, at load
+y = amm.matmul(a, w)                                    # a: [1, 1, M, K] bf16 TILE, DRAM or L1, interleaved or sharded
+y = amm.matmul(a, w, memory_config=ttnn.L1_MEMORY_CONFIG)
+y = amm.matmul(a, w, activation="silu")                 # fused activation epilogue ("relu", "silu", "gelu", ...)
+y = amm.matmul(a, w_ttnn)                               # a plain ttnn weight on device: DRAM-sharded or interleaved
+w_gu = amm.prepare_weight(device, (w_gate, w_up), swiglu=True)          # gate / up paired in one weight
+y = amm.matmul(a, w_gu, activation="swiglu")            # silu(a @ W_gate) * (a @ W_up), fused (see "SwiGLU epilogue")
+y = amm.matmul(a, w, dtype=ttnn.float32)                # the fp32 accumulator as the output
+```
+
+## Inputs and outputs
+
+| | Supported |
+|---|---|
+| weight | torch `[K, N]`, `K % 32 == 0`, any N; stored as `bfloat8_b`, `bfloat16` or `bfloat4_b` |
+| math fidelity | `LoFi`, `HiFi2`, `HiFi4`; fp32 accumulation in all cases |
+| activation `a` | `[..., M, K]` with leading dims 1, `bfloat16`, `TILE_LAYOUT`, DRAM or L1 interleaved, or L1 sharded (see below) |
+| activation tiles | standard 32x32; for M <= 32 also 8x32 / 16x32 tiny tiles |
+| output | `bfloat16` (default) or `float32` `[..., M, N]`, tiles of the input's tile height, DRAM (default) or L1 interleaved, or L1 sharded |
+| devices | one Blackhole die, or a mesh of them (same program on every die; weights replicated or split per device) |
+
+| fused activation | relu, silu, gelu (accurate / approx), gelu_tanh, tanh, sigmoid, relu6, hardsigmoid, hardtanh (see "Fused activation") |
+| fused SwiGLU | `silu(a @ W_gate) * (a @ W_up)` from one paired weight (see "SwiGLU epilogue") |
+| weight from ttnn | a plain device weight without `prepare_weight`: DRAM WIDTH_SHARDED, or DRAM interleaved with ⌈N/32⌉ % 8 == 0 (whole N tiles a multiple of 8; see "Plain ttnn weights") |
+
+Not supported (refused with `ValueError`): DRAM-sharded or COL_MAJOR block-sharded activations, DRAM-sharded outputs,
+bias, a second input tensor in the epilogue (residual add, multiply), batched (B > 1) weights, transposed inputs,
+fp32 / bf8 inputs, bf8 output. A preallocated `output_tensor` must have the default output's shape, dtype and tile.
+
+`prepare_weight` returns an `AutoMatmulWeight` that owns the converted device tensor. The layout is not tt-metal's
+interleaved or DRAM-sharded weight layout: each of the 8 DRAM channels holds 4 column strips, each stored as one
+contiguous K-major byte range (`HEIGHT_SHARDED` `[8 * T * 32, 32]` tensor). Columns are dealt to the strips
+channel-interleaved (strip 0 of every channel, then strip 1, ...), so adjacent columns come from different channels. The
+K rows inside a strip are in natural order (the bank-major K order for small weights was removed on 2026-11-25).
+Convert from torch through `prepare_weight` only.
+
+## Using it in a ttnn model
+
+Weights are prepared at load time. Two ways in:
+
+* from the host (torch) weight, in the strip layout (fastest); a strip-layout weight works only with
+  `automatmul.matmul`;
+* from a ttnn DRAM-sharded weight that the model already has on device (`prepare_weight(device, ttnn_weight)`):
+  no copy, and the same tensor still works with `ttnn.linear`. The trade-off is in
+  "Weight layout" below.
+
+```python
+amm = ttnn.experimental.automatmul
+
+# at load, per linear layer: torch weight as y = x @ W, i.e. [in_features, out_features]
+#   (a torch.nn.Linear stores [out, in]: pass state_dict[name].T)
+w_q = amm.prepare_weight(mesh_device, state_dict["q_proj.weight"].T, dtype=ttnn.bfloat8_b,
+                         math_fidelity="HiFi2", mesh_shard_dim=1)       # column-parallel over the mesh
+w_o = amm.prepare_weight(mesh_device, state_dict["o_proj.weight"].T, dtype=ttnn.bfloat8_b,
+                         math_fidelity="HiFi2", mesh_shard_dim=0)       # row-parallel: reduce outputs yourself
+
+# in forward: x is [1, 1, M, K_per_device] bf16 TILE, DRAM or L1 interleaved, on every device of the mesh
+q = amm.matmul(x, w_q)                                         # [1, 1, M, N / devices] per device
+o_partial = amm.matmul(attn, w_o)                              # then all-reduce / reduce-scatter as for ttnn.linear
+```
+
+* **Mesh:** `prepare_weight` on a `MeshDevice` with `mesh_shard_dim=1` gives device d columns
+  `[d·N/D, (d+1)·N/D)`, the same split as `ttnn.ShardTensorToMesh(mesh, dim=-1)` on `[1, 1, K, N]`.
+  `mesh_shard_dim=0` splits K, and `None` replicates; you can also pass a list of per-device `[K', N']` tensors.
+  One program runs on every device (SPMD); all dies must have the same core-to-NoC map, which is checked once.
+* **Memory:** the converted weight takes the same DRAM bytes as the tiled weight (columns padded to whole tiles
+  only). Drop the torch copy after conversion.
+* **Activations:** DRAM or L1 interleaved, or the previous op's L1-sharded tensor as it is (see "Sharded L1
+  activations and outputs" below). 32x32 tiles always work; at M <= 16
+  `amm.input_tile_height(w, M)` gives the tile height that saves activation bytes (8 or 16), if the producer can
+  emit tiny tiles.
+* **Outputs:** bf16, DRAM interleaved by default; `memory_config=ttnn.L1_MEMORY_CONFIG` for L1, or an L1 sharded
+  config. `activation=` fuses an activation (below); no fused bias.
+* **Host cost and tracing:** the first call per (weight, input shape / tile / placement, output placement, activation,
+  output dtype) plans and builds its programs (~0.1-0.4 s; kernels compile once per process and are then in the JIT
+  cache). Every later call costs about what a ttnn op costs: 11-12 us of host time untraced on one die (ttnn.linear 8 us),
+  15-19 us on a 1x4 mesh (ttnn.linear 10.5-11.4 us); traced, the per-call host cost is execute_trace's (0.6 / 1.4 us). A
+  call only allocates the output, patches three addresses into each kernel's common args and launches. 2D at large M
+  launches 2-8 programs per call (DESIGN.md §2.16). Warm each call signature up before a trace capture, as with any op.
+  If the caller's L1 grows into the op's CB region, the next call re-plans by itself.
+* **Environment:** `AMM_CACHE_DIR` (directory of the per-die clock-contour cache, default `~/.cache/automatmul`) and
+  `AMM_DIE_CONTOUR` (a contour file that overrides the cache; "Clock model" below). Nothing else needs setting.
+* **L1 used by the op outside its programs:** per-core arguments live in a persistent L1 table store. It starts at
+  1 KB per core (allocated with the first weight on a device, normally at the top of L1), doubles when full, and is
+  capped at 64 KB per core. Measured: 2-4 KB per core for one weight shape across
+  all M; 16 KB for three large shapes up to M = 4096. Tables are shared by every weight of the same shape. The store
+  is ordinary allocated L1, so the CB-room logic counts it.
+* **Fidelity and dtype** are fixed when the weight is prepared; prepare another copy to change them. A plain ttnn
+  weight takes its dtype from the tensor and the fidelity from `matmul(..., math_fidelity=)` (default HiFi2).
+* **Weight caching:** `prepare_weight` reorders tiles on the host (seconds for a large weight). If load time matters,
+  cache the host tensor it uploads (`AutoMatmulWeight.W` is a normal ttnn tensor, `HEIGHT_SHARDED` in DRAM over the
+  8 banks, shard `[T·32, 32]`) with the usual ttnn tensor cache, keyed by shape, dtype and mesh split.
+
+## Weight layout: strips or tt-metal's DRAM-sharded weight
+
+`prepare_weight(device, torch_weight)` stores each of the 32 strips as one contiguous K-major range.
+`prepare_weight(device, ttnn_weight)` accepts tt-metal's standard DRAM-sharded weight (`WIDTH_SHARDED` over the 8 banks,
+N in 8 equal shards: the same tensor `ttnn.linear` uses with `MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig`)
+already on device and reads it in place, with no copy. The kernels are the same for both layouts; with the
+DRAM-sharded weight each K row of a strip is a separate read. (A torch weight converted into the DRAM-sharded layout,
+`prepare_weight(layout="dram_sharded")`, was removed 2026-11-25: it is never faster than the strips, and a model that
+shares a weight with `ttnn.linear` already holds the ttnn tensor.)
+
+Same kernels, same die, traced (QB2, 2026-11-10), DRAM-sharded relative to strips:
+
+| regime | DRAM-sharded vs strips |
+|---|---|
+| prefill (2D path, M >= 256) | equal (±1 %) |
+| decode, one K row of a strip >= ~4 KB (bf8/bf16, >= 4 tiles per strip) | +0 to +5 % (+0.2–0.8 µs) |
+| decode, ~2.3 KB rows (bf4, 4 tiles per strip: 14336 × 4096) | +25 % |
+| decode, 1 KB rows (1 tile per strip: 256–640 columns at K = 2560) | 1.4–2.4× slower |
+| mid M (BANDS P = 2) | +2 to +30 % |
+
+With the DRAM-sharded weight every K row of a strip is its own DRAM request, so the cost follows the row size
+(strip width × tile bytes): requests below ~4 KB lose a large part of the channel rate. Use it (or wrap the model's
+existing weight) for bf8/bf16 weights with at least ~128 columns per DRAM bank when sharing one copy with
+`ttnn.linear` matters; use strips for bf4, small weights and the mid-M range.
+
+## How it chooses an execution (interleaved activations)
+
+A matmul moves the weight (K x N), moves the activation (M x K) and computes (M x K x N). Which of the three
+dominates depends on M and on the weight's shape, so automatmul has a few modes, each built to make one of them cheap.
+Each mode has a first-principles cost model (a simulation of what its kernels do, with measured Blackhole rates and
+latencies); for every call the planner prices every configuration that fits and runs the cheapest. Nothing is tuned per
+shape, and no estimate is scaled to measured times.
+
+| mode | data movement | strong when | weak when |
+|---|---|---|---|
+| **BANDS(P)**: weight streaming | Each of the 32 weight strips (8 DRAM channels x 4) is read once, by the core next to its channel, and forwarded to its P - 1 partners. The grid is cut into P row bands; band i computes M-slice i; its activation slice is read once and multicast to the band by up to 4 senders. | The weight dominates (decode; small M): every weight byte is read once at channel rate. Few kernels, so it starts fast (~0.5 us). | Only 32 x P cores (x cs). The activation multicast is one band's slice per sender, and each extra band forwards every strip once more. |
+| BANDS, column split (cs = 2, 3) | 2-3 cores share a strip, each reading its column slice row by row. | Compute at small M: up to 96 cores per band (gdn_out M=64 13.4 us vs 16.4 with two bands). | Smaller DRAM requests. |
+| BANDS, K split (ks = 2) | Two bands take half of K each; band 1 sends its fp32 partials to band 0. | Long K at decode: each band streams half the activation. | ~1 us of partial reduction. |
+| **2D** | A gx x gy grid; core (x, y) computes pcm x pcn tiles. One sender per grid row multicasts the activation along the row, one per column multicasts the weight down the column. | Large M and N (prefill): every core works and both operands are read once. | The activation of a whole grid row comes from one core in column 0; ten such readers in one column top out at ~230 GB/s of DRAM reads, so narrow N at large M is bound by it. Nine kernel ranges: ~1.5 us to start. |
+| 2D, read-ahead (1-2 M tiles per core) | The weight sender reads block k + 1 while it multicasts block k; K-blocks of 4-8 tiles. | Mid M where distributing the weight dominates. | Small blocks cost handshakes where compute dominates. |
+| 2D, M / N chunks | Consecutive programs when one config does not fit L1 (M), or when a wide N would leave K-blocks thinner than ~4 tiles (N). | Fitting L1. | Each N chunk re-reads the whole activation. |
+| **ROWS** (narrow N, M >= 110 row tiles) | Every core computes whole output rows (1-2 row tiles over all 110 cores) and reads its own activation rows; the weight is resident in every core, multicast once per grid rectangle. | The activation dominates: its reads are spread over the whole grid (~365 GB/s, vs ~230 from 2D's one reader column). qsa_kv M=4096 98 us vs 108 for 2D. | The weight must fit L1 next to the activation; cores with two rows set the tail. |
+
+**Cost models** (`_cost2d.py`, `_cost_bands.py`; derivation, constants and validation in qwen38-mm-bw/fp_model
+REPORT_2D.md / REPORT_BANDS.md, constants in MEAS_dm.md / MEAS_cp.md). Every constant is a measured hardware rate,
+latency or cycle count with its source next to it; there are no fitted end-to-end factors.
+
+* 2D: program_2d simulated K block by K block: per grid row the activation sender (page reads, linked multicast from
+  the far corner, flag; tt-metal's sender or automatmul's read-ahead one, with the CB slots program_2d allocates), per
+  grid column the weight sender (strip-row requests, busiest DRAM bank, row-0 aggregate, stock or read-ahead), every
+  core's compute (cycles per pair + per-block cost + reload of the partials) and output writer (one subblock in flight,
+  write round trip vs the die's write rate); program period = dispatch floor or span + per-op overhead.
+* BANDS: program5 rebuilt from the op's own layout code and simulated engine by engine on every member core: weight
+  readers sharing their DRAM channel (and the busiest physical NoC link), forwarding to partners, activation senders
+  (page issue, one linked multicast run per rectangle with path reservation by the physical span or the wrong-corner
+  27 hops), compute with spill packs, output writes, the launch gap.
+* ROWS: per-core activation reads against the NoC links on their routes and the DRAM channels, the weight multicast per
+  grid rectangle, compute, output.
+* AICLK: the die's TDP contour of busy core-cycles per second per precision (default: die qb2-120-p03t08), with DRAM
+  and NoC bytes counted as activity; solved as a fixed point per candidate.
+
+Measured / model on the 2026-11-13 sweep (off the throttle step, the plan that ran): BANDS 236 points median 0.996,
+median |err| 2.6 %; 2D 182 points median 1.009, median |err| 4.5 %.
+
+The search is exact but bounded: each candidate has a valid lower bound (compute, operand streams and writer at the
+highest clock the TDP allows for its activity); candidates are priced in order of the bound and the search stops when
+the bound passes the best time found. A plan is computed once per (M, tile height, I/O placement, L1 room) and cached;
+planning time on the 454 sweep points (offline): median ~50 ms, p90 ~100 ms, worst ~175 ms (M = 256, where BANDS
+variants and 2D configs with N chunks are all close).
+
+**Which candidates are listed**, and why:
+
+| rule | why |
+|---|---|
+| M <= 32: BANDS only | Decode reads every weight byte once at channel rate in BANDS P = 1; no other mode reaches that. |
+| BANDS P = 1-10 (each band at least one row tile), column split 1-3 (a split that splits no strip is skipped: same cores, smaller requests), K split at P = 1: every ks dividing Kt up to the grid rows (QKV, 2026-11-26; qsa_kv k8 5.04 us vs k2 6.41) | The plan space program5 builds; the model prices each. The K-split exchange itself is measured (MEAS_dm s9C: 205 + 33 cycles per 2 KB idle); only C_COPY_ACC is NM in the model. |
+| 8/16-row tiles only for M <= 16 and P = 1 | They cut activation bytes at decode; 32-row tiles are what upstream ops produce above that. |
+| ROWS only when every core gets a row and the weight plus the activation fit L1 | Its weight is resident in every core. |
+| BANDS only up to M = 256 (unless forced) | Kept: the BANDS model has no measurement above M = 256 and already runs 5-15 % fast at M = 64-256 (REPORT_BANDS s11); above, it would pick unvalidated BANDS plans for narrow N (2560 x 256 at M = 512-2048, P = 8-10). |
+| 2D whenever its cores hold one output tile each (narrow N at M = 64) | Kept: the BANDS model cannot decide this case. It prices qsa_kv / shared_fused M=64 BANDS P2 at 9.2 / 7.8 us (DRAM / L1 I/O) where 9.3-9.9 / 12.2-13.6 were measured (L1-input swapped P2 at M = 64: +56-73 %, unexplained), against 2D's measured 8.8-9.1 / 8.3-8.9. |
+| 2D: every grid split, subblock (one row of the widest width <= 4 dividing the last column, below HiFi4 also the widest dividing pcn with the last column padded), every K block up to the cap that fits L1, both activation senders, both weight senders where program_2d builds the read-ahead one (pcm <= 2), M chunks (fewest that fit) x N chunks 1-4 | The configuration space program_2d builds; the model prices each (K blocks that are not multiples of the 8 banks are priced by the bank balance of their pages, two-block configs by the reload, padding by the padded compute, each N chunk's activation re-read as a program of its own). |
+
+**Data-movement choices inside a BANDS program**: priced per candidate (`variants()`), the cheapest is built
+(`plan.terms["variant"]`):
+
+| choice | options | how it is decided |
+|---|---|---|
+| which kernel gets NoC0 | the weight (activation on NoC1) or the activation | priced: weight reads on NoC1 at the endpoint-row / path-bound channel rates, the activation multicast from its start corner or the wrong one |
+| activation senders per band | **one crossing rectangle**: one sender group multicasting a single rectangle across the middle DRAM column; or **a sender per side rectangle**, both multicasting at once | priced: MEAS_dm s7 measured 666-740 cycles per 16 KB chunk for the crossing rectangle, 540-608 for two senders at once, 1101-1275 for the two side rectangles in turn from one sender (the old default, now `AMM_ONERECT=0`). On p03t06 (auto plans) the crossing rectangle was never slower than the side rectangles in turn and all PCC unchanged: router M=1 10.66 -> 10.43 us, k512 M=64 / 128 9.01 -> 8.72 / 13.30 -> 12.51, gdn_out M=64 13.41 -> 12.97, gdn_inproj bf8 M=128 37.97 -> 31.81, lm_head M=128 66.44 -> 65.20, sq4k M=128 53.66 -> 52.14, ff1_8b M=128 164.43 -> 158.24 (equal at decode for large weights). Model ties go to the crossing rectangle. |
+| decode layout | strip cores next to their banks, or one compact block (4 NoC columns west of the middle DRAM column) | priced: one small rectangle with no idle cores against the weight responses funnelled down the block's columns (busiest-link bound) |
+| both streams on NoC0 (dynamic NoC mode) | never | the activation multicasts and the weight's DRAM responses then share NoC0's links: 30-60 % slower everywhere measured (k16k M=64 63.5 -> 84.5 us, M=96 75.5 -> 114.5, decode M=1 +25-45 %). (It also needs unlinked multicasts: a linked one stalls the other RISC's reads on the same NoC.) |
+| L1-interleaved activation at decode | BANDS like a DRAM activation (the pull-relay rule was removed 2026-11-18: it never measured faster than the noswap BANDS variants, MEAS_dm s10.12-10.18; 5120x1024 HiFi4 M=8 15.65 vs 14.27 us on one die, 42 vs 15 us on the 27B 1x4 mesh) | priced |
+
+
+**Choices inside a 2D program**: all priced (`_cost2d.choose`), including tt-metal's vs automatmul's activation sender
+and the read-ahead weight sender. Where the model prices two configs within 0.05 % (a tie), the activation sender that
+measured faster wins (automatmul's below HiFi4 with <= 8 M tiles per core, tt-metal's at HiFi4), then fewer cores.
+
+Known model misses (measured, REPORT_2D v2 "Open"): k16k M=512 (11 x 8 padded 1x3 99.7 us beats 8 x 8 113.8, which the
+model ranks first), qsa_kv M=1024 DRAM (8-tile K block 30.7 us beats 4 tiles 35.0), L1-I/O activation-bound 2D (qsa_kv /
+shared_fused M >= 512 run 14-25 % faster than modelled).
+
+Inspect a decision with `w.plan(M, th=32, io="dram" | "l1")` (the chosen plan and the candidates that were priced) and,
+after a call, `w.last_info`. Force a path with `amm.matmul(a, w, plan="2D" | "BANDS" | "ROWS" | P)`. Offline (no
+device): `_cost_bands.offline_weight(K, N, dtype, fidelity, anchor=6).plan(M)`, or `handover/estimate_time.py --offline`.
+
+Tiny tiles: with M <= 16 the planner prefers 8- or 16-row tiles (`amm.input_tile_height(w, M)`). 32-row tiles always
+work; at decode they cost only the extra activation bytes.
+
+Plans are cached per (M, tile height, input / output placement, L1 room), program descriptors per (M, plan, variant,
+buffer types); later calls only patch tensor addresses, so the op can be traced like any other.
+
+## Sharded L1 activations and outputs (decode in a model)
+
+Decode layers keep the activation in L1, width-sharded along K over C cores (what tt-metal's
+`MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig` takes), and want the output width-sharded in L1. Pass those
+tensors as they are.
+
+```python
+x = ...                      # [1, 1, M, K] bf16 TILE, WIDTH_SHARDED in L1 (any grid, ROW_MAJOR; 8/16/32-row tiles)
+y = amm.matmul(x, w, memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG)   # tt-metal's default sharded output
+y = amm.matmul(x, w, memory_config=my_width_sharded_mc)                   # or exactly the spec the next op wants
+y = amm.matmul(x, w, memory_config=ttnn.L1_MEMORY_CONFIG)                 # or interleaved (L1 / DRAM)
+```
+
+| | Supported |
+|---|---|
+| activation | L1 `WIDTH_SHARDED` (any core grid, uneven last shard allowed), `HEIGHT_SHARDED`, `BLOCK_SHARDED` (row-major) |
+| output | L1 `WIDTH` / `HEIGHT` / `BLOCK_SHARDED` with an explicit shard spec, `L1_WIDTH_SHARDED_MEMORY_CONFIG`, or interleaved |
+| default sharded output | tt-metal's: first `ceil(Nt / wN)` cores of the grid row-major, `wN = ceil(Nt / C)`, shard `[Mt th, wN 32]` |
+
+`ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG` (no shard spec) gives the layout tt-metal's DRAM-sharded matmul produces for a
+model that sets `per_core_N = ceil(Nt / C)`, so the next op sees the same tensor. An interleaved input with a sharded
+output works too.
+
+Two ways to run, chosen per call by the same cost models:
+
+| mode | how | strong when | weak when |
+|---|---|---|---|
+| **GATHER** (BANDS on the shards) | BANDS' activation senders read contiguous runs straight out of the input shards (one read per tile row and shard), up to four senders. At decode the K split is also considered for strips of at most 2 tiles. | No conversion: decode and small M (every decode point and 17 of 20 mid-M Qwen points faster than tuned tt-metal). | BANDS' limits: narrow N at M >= 128 has only 8-20 strips. |
+| **convert + interleaved planner** | The input is converted to interleaved L1, the interleaved planner's choice (2D or ROWS) runs, the output is converted back to the requested shards. | Where 2D / ROWS beat BANDS by more than the conversions (shared_fused M=128: 12.8 vs 21.0 us). | Two conversions (`conversion_us`: 1.4 us each plus the bytes at ~400 GB/s). |
+
+The planner estimates GATHER as BANDS and the second as the interleaved plan plus `conversion_us`, and takes the
+cheaper. Above M = 256 (`BANDS_MAX_M`) GATHER is not priced unless forced (`plan="gather"`, `"BANDS"` or a band
+count), as in the interleaved planner: the conversion route runs. The output must be in L1 when sharded; a
+DRAM-sharded `memory_config` or `output_tensor` is refused on both routes (2026-11-27).
+
+**L1 room.** With L1 inputs or outputs, the planners budget their circular buffers to the L1 the caller's tensors
+leave: L1 buffers are allocated top-down at one address in every bank, so the room is the gap from the allocator base
+to the lowest allocated L1 buffer (`ttnn.get_memory_view`), less the output about to be allocated. tt-metal refuses
+to launch a program whose buffers reach past it (lm_head M=256 sharded on 40 cores; k16k M=256 with 1 MB shards on 8
+cores, where an L1 copy for the conversion does not fit either, so that copy goes to DRAM).
+
+Each core writes its output tiles straight into the output's shards (one write per shard row segment).
+`w.last_info["mode"]` is `L1S_GATHER`; `plan="gather:ks=2,S=4"` forces the K split and sender count for experiments.
+
+Same die, same protocol, identical input and output memory configs, against tt-metal's DRAM-sharded matmul tuned over
+workers per bank (1-3), input core count and in0_block_w (QB2, 2026-11-12): decode (23 shapes x M = 1, 8, 32) faster
+on 69 / 69, median 0.88x, worst 0.99x (k16k), best 0.74x; with 8-row input tiles at M <= 16 median 0.87x; mid M (Qwen
+shapes, M = 64, 128) faster on 17 / 20, median 0.70x, losing up to 5 % on narrow N (mtp_fc). Large weights run at
+86-95 % of the busiest DRAM channel's rate.
+
+Kernels: `l1s_astream.cpp` (activation senders and output writer), with the stock `wstream.cpp` and `compute.cpp`.
+Program builder: `_l1s.py`. Tests: `tests/ttnn/unit_tests/operations/matmul/test_automatmul_l1s.py`.
+
+## Fused activation
+
+```python
+y = amm.matmul(x, w, activation="silu")                         # strings as ttnn.linear(activation=...)
+y = amm.matmul(x, w, activation=ttnn.UnaryOpType.RELU)
+y = amm.matmul(x, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0))   # fast gelu
+```
+
+Accepted: `None`, `"relu"`, `"silu"`, `"gelu"` (accurate, erf; what `ttnn.linear(activation="gelu")` means),
+`"gelu_approx"`, `"gelu_tanh"`, `"tanh"`, `"sigmoid"`, `"sigmoid_approx"`, `"relu6"`, `"hardsigmoid"`, `"hardtanh"`, or
+the `ttnn.UnaryOpType` / `ttnn.UnaryWithParam` of those (parameters as tt-metal's `get_activation_params`). Anything else
+raises `ValueError`. Every path supports it: BANDS (all P / column split / K split, tiny tiles), 2D, ROWS, and the L1-sharded
+GATHER and conversion paths, with DRAM or L1 I/O.
+
+**How.** As tt-metal's matmuls: relu is the packer's ReLU (`pack_relu_config`), enabled only for the final bf16 packs
+(never for fp32 partials), so it is free. The others are `bmm_fused_activation.hpp`'s SFPU ops, run by the pack thread over
+the final Dst tiles right before they are packed (`apply_activation_from_pack`), with the kernel parameters passed as
+defines (`AMM_SFPU_ACT`, `AMM_ACT_P0..2`). Where it runs:
+
+| path | when the activation runs |
+|---|---|
+| BANDS, Dst accumulation (`m_r x w <= 8`) | after all of K, on the one Dst block, before its pack |
+| BANDS spill (fp32 partials in L1) | in the copy-out: partials copied to Dst, activated, packed to bf16 |
+| BANDS K split | band 0 only, in the copy-out, after the other band's partials were added (band 1 sends raw partials) |
+| 2D | the last K block, per output subblock, after the partials reload and the last block's matmul |
+| ROWS, L1S | as BANDS (same compute kernel) |
+
+**Implementations (2026-11-18, `kernels/amm_act.h`, `_hw.act_variant`).** The epilogue form rides in P2 of the
+activation key (tt-metal's third kernel parameter, unused by every fused op), so plans, programs and prices are keyed
+on it. A bf16 output runs form 4 (since 2026-11-24: form H's instructions on an SFPLOADMACRO co-issue modulo schedule,
+at the issue-slot floor; see below and DESIGN.md §2.15) with the rows form at decode (the SFPU on the valid rows only);
+an fp32 output runs tt-metal's fp32-accurate code. (Form H in order, form 3, and tt-metal's code on a bf16 output stay
+reachable as the tests' references; the earlier exp_21f forms 1 / 2 were removed 2026-11-25, DESIGN.md §3.)
+
+**FAST=4 (A3, measured on QB2, aa12bcf and 27250736).** SFPU cycles per 32-lane row, in-order form H -> co-issue
+schedule: silu 20.86 -> 13, sigmoid 19.82 -> 12, gelu_tanh 24.17 -> 16, erf gelu 30.19 -> 21, SwiGLU 15 per pair row
+(7.5 per tile; was 11.43). Each is at its floor: the issue slots bind (the MAD unit needs 10-16 cycles per row); with 4
+macro templates and one simple op per macro at most N - 3 instructions can ride macros, and a CP-SAT search over units,
+latencies, the delay window, LRegs and the 32-entry replay buffer proves the next-lower period infeasible
+(`qwen38-mm-bw/fp_model/act/a3/floors.txt`). Results are form H's bit for bit, except SwiGLU ((s u) g order: 1 bf16 ulp on
+<= 3e-5 of outputs). End to end, over the call without activation: 2560x4096 silu M=512 +1.4 us, erf gelu M=512 +4.4 us,
+27B SwiGLU M=128 +0.9 us. Decode rows-form (4-12 rows) keeps form H: the pipeline fill would cost more than it saves.
+`kernels/amm_act.h` carries its own SFPU code (no ckernel_sfpu_* calls), so it builds on both tt-metal trees.
+
+* **Form H** (bf16 output only; `dtype=ttnn.float32` keeps tt-metal's fp32-accurate code). tt-metal's fp32 silu spends
+  ~53 SFPU cycles per 32-lane row (fp32 exp + a twice-refined reciprocal); a bf16 result needs ~12 bits. sigmoid(x) =
+  1 / (1 + 2^t), t = -x / ln2, per row:
+  v = t + 127 clamped to [0, 254] by two SFPSWAPs (against the zero register and a programmable constant, so no
+  constant copy); n = round(v) (SFPSTOCHRND to uint8), nf = float(n), S = n << 23 = 2^(n - 127) (n = 0 gives +0);
+  f = v - nf in [-0.5, 0.5]; d = P(f) S + 1 with P a cubic for 2^f (2^-13.25, c3 bf16-exact); the hardware
+  reciprocal and one Newton step (y + y (1 - d y)). d is in [1, 1.42 2^127] for every finite input because v is
+  clamped before f is formed (no inf / NaN anywhere). 9 MAD-unit ops, 2 swaps, round, cast, shift, recip, 2 loads (x
+  is reloaded for the product), 1 store: 18 SFPU instructions against 24 for the exp_21f form (which also rebuilt 2^t
+  from the bits with exexp / exman / shft / exexp / exman / cast and loaded two constants per row). Every op is a
+  dependent chain, so rows are software pipelined: row r's tail (polynomial .. store) is issued interleaved with row
+  r + 1's head (load .. f), which hides the MAD latency within 5 working LRegs, and the Dst row advance (TTINCRWC, not
+  an SFPU instruction) sits in the cycle after a SFPSWAP, which no SFPU instruction may use. silu, sigmoid, SwiGLU
+  (the Dst base set on the gate tile so the up / out offsets are static and the row sequence replays) and gelu_tanh as
+  x sigmoid(2 sqrt(2/pi)(x + 0.044715 x^3)).
+* **erf gelu (form H).** gelu(x) = x Phi(x) = x sigmoid(g(x)), g = logit Phi, odd: t = -g / ln2 = x Q(x^2) with Q of
+  degree 4 in x^2 (q4 bf16-exact), a weighted minimax fit: 2^-11.6 relative error in Phi wherever |gelu| > 1e-3
+  (|x| <= 3.6), 2.6e-7 absolute error in gelu beyond. No clamp on x^2 is needed: q4 < 0 makes t grow without bound
+  with the right sign, and the form-H clamp takes it from there (any finite x). Pipelined as above; LReg 11 (SFPI's
+  -1.0, never read by this code) holds one constant during the tile call and is restored after it. Replaces tt-llk's
+  piecewise bf16 form (75 cycles per row, less accurate).
+* **Accuracy on device** (bf16 weights at HiFi4 against fp64 torch, every path, inputs N(0, 1) and N(0, 4),
+  `qwen38-mm-bw/fp_model/act/a2/a2_bench.py acc`): correctly rounded share within 0.16 points of tt-metal's fp32 code
+  for silu / sigmoid, 0.4 for SwiGLU, 0.74 for erf gelu (tt-llk's piecewise form: 1.4), gelu_tanh as the earlier form;
+  rms error equal (within 4 %); max ulp equal. Emulated in fp32 (a2/emu_h.py, emu_gelu.py): 99.4 % of the activation's
+  own bf16 outputs correctly rounded (erf gelu 98.2-98.7 %), max 1 ulp. Saturation and tiny inputs (-1e4 .. 1e4
+  through an identity weight; emulated to +-3e38): all finite and within 1 bf16 ulp or 1e-5 absolute.
+* **Rows form.** One SFPU row is 4 tile rows x 8 columns, and a face holds 8 of them (rows 0-3 cols 0-7, rows 0-3 cols
+  8-15, rows 4-7 ...). When every output tile keeps its valid rows in its top R <= 16 (M <= 16 with 32-row tiles, or
+  16-row tiles), the SFPU runs faces 0-1 and the first 2 ceil(R / 4) rows of each: for M <= 4, 4 of the tile's 32 rows
+  (faces 0-1 only: 16). The other rows hold the plain matmul result, which is padding. Bit-identical to the faces 0-1
+  form on every valid row (tested for silu, gelu, SwiGLU, tanh at M = 1-16, 32- and 16-row tiles, every form). 8-row
+  tiles keep faces 0-1.
+* Packing tile by tile so the packer overlaps the SFPU was tried and removed: a tile's pack costs 25 cycles (1-2 % of
+  the SFPU work), no timing changed, and one 1D case was not bit-identical.
+
+**Floor and gaps.** The SFPU is one unit per Tensix core: 32 lanes, one issued instruction per cycle from whichever
+TRISC issues it; spreading the work over the TRISCs adds nothing. Measured cycles per row = the compiled instructions
+per row + 1 per SFPSWAP (its next cycle takes no SFPU instruction) + unfilled MAD-latency stalls + ~0.8 (replay /
+loop): silu 19 + 2 -> 20.9, gelu_tanh 22 + 2 -> 24.2, SwiGLU 21 + 2 per pair row -> 11.4 per computed tile, sigmoid
+17 + 2 -> 19.8, erf gelu 28 + 2 -> 30.2 (38.7 one row at a time: 11 unfilled MAD-latency stalls). So with in-order
+issue every form is at its instruction count (the floor of plain issue). The remaining reducible gap is co-issue: SFPLOADMACRO can run one simple, one MAD, one round and one store op
+per cycle next to the issued instruction, but only from 4 instruction templates whose operand registers are fixed
+except the macro's own. For form H's row (9 MADs, 2 swaps that each also block the MAD unit for a cycle, round, cast,
+shift, recip) the MAD unit bounds it at 11 cycles, but the dependent cast / shift / round / recip and 7 of the MADs
+must still be issued; a modulo-schedule search over the unit, swap and latency rules (`a2/lm/search.py`) finds no
+schedule below 15 cycles per row; 15 needs 6 working LRegs (one more than the constants leave) and 16 fits (13
+issued instructions + 3 slots where only a swap or a scheduled MAD can run). With the pipeline fill of a 32-row tile
+that is ~17 against 20.9 cycles per row, -18 % of the SFPU time (~1.6 us at the 2560 x 4096 silu M = 512 point, 2 %):
+the named, reducible gap, not done here (hand-allocated registers, no SFPI). The other overlap is the
+pack thread's SFPU against the math thread's next subblock. It already holds in 2D / 1D (last K block, subblock by
+subblock). In the full-sync BANDS Dst path nothing remains to overlap: all of K ends at once. That path's remedy is
+fewer tiles per core, i.e. the column split, which the planner prices.
+
+**Cost** (`_hw.ACT_AB`, a + b r cycles per output tile, r = SFPU rows covered; `kernels/act_probe.cpp`, QB2
+p02t05 / p01t01, 2026-11-18; a2_bench.py probe; fit residual <= 9 cycles):
+
+| op | tt-metal fp32 (b / row; 32 / 16 / 4 rows) | exp_21f form 1, removed (b; 32 rows) | form H (b; 32 / 16 / 4 rows) |
+|---|---|---|---|
+| silu | 53.1; 1714 / 863 / 227 | 31.4; 1027 | 20.9; 703 / 359 / 119 |
+| sigmoid | 52.1; 1682 / 847 / 223 | 29.4; 963 | 19.8; 667 / 341 / 113 |
+| gelu (erf) | 87.9; 2831 / 1431 / 371 | 75.1; 2418 (tt-llk piecewise) | 30.2; 1010 / 514 / 166 |
+| gelu_tanh | 60.1; 1938 / 975 / 255 | 35.4; 1155 | 24.2; 811 / 412 / 135 |
+| SwiGLU, per computed tile | 28.1; 905 / 455 / 119 | 16.7; 546 | 11.4; 384 / 195 / 63 |
+| tanh | 46.3; 1514 / 759 / 219 | (no bf16 form) | |
+
+relu stays free (packer). The *_approx LUT variants (~210 cycles per tile) are unchanged.
+
+**End to end** (us over the same call without an activation; traced, DRAM I/O, QB2 qb2-120-p01t01 die 0, 2026-11-18;
+`a2_bench.py time`, jobs 220352 / 220411 / 220456). FAST=1 = the previous default; H = form H (default). unfused =
+automatmul without an activation + ttnn.silu / ttnn.gelu (SwiGLU: two automatmul calls + ttnn.silu + ttnn.mul):
+
+| point | M=1 FAST=1 / H / unfused | M=32 | M=128 | M=512 |
+|---|---|---|---|---|
+| 27B MLP SwiGLU 5120 x 2x4352 bf4 LoFi | -0.6 / -0.6 / +7.1 | +0.4 / 0.0 / +7.2 | +3.4 / +2.0 / +23.5 | +2.1 / -1.2 / +63.9 |
+| 27B MLP gate silu 5120 x 4352 bf4 LoFi | +0.4 / +0.3 / +3.8 | +8.5 / +2.5 / +3.9 | +6.1 / +4.1 / +6.3 | |
+| 2560 x 4096 bf8 HiFi2 silu | +1.3 / +1.3 / +3.8 | +2.4 / +2.0 / +3.8 | | +8.8 / +4.5 / +16.5 |
+| 2560 x 4096 bf8 HiFi2 gelu (erf) | +1.5 / +1.4 / +5.5 | +4.0 / +2.0 / +5.5 | | +28.3 / +9.4 / +31.9 |
+| 2560 x 4096 bf8 HiFi2 gelu_tanh | | +2.6 / +2.2 | | +8.6 / +5.5 |
+
+erf gelu at M = 2048: +95.0 (FAST=1) / +32.4 (H) / +116.8 (unfused). (SwiGLU's "without an activation" is the raw pair product, twice as wide, so the fused call can be faster.) The 27B
+gate silu at M = 32 was the model's outlier with FAST=1 (planner picks column split 3, device +8.5 us against a modelled
++2.4: W3's column-split price); with form H's cheaper SFPU the planner keeps column split 1 and pays +2.5.
+
+**K-split / spill partials** (`_hw.p32_partials`). compute.cpp copied the fp32 partials into Dst
+through SrcA (TF32). That cost accuracy on the K-split sum: 83.4 -> 85.6 % correctly rounded, up to 25-77 ulp on
+near-zero outputs. It also limited an fp32 output to 6.5e-4 / 4.9e-4 relative error, against 3.1e-4 on the Dst path.
+Now cb_recv (the K-split partials) always unpacks straight to Dst (UnpackToDestFp32, as the 2D / 1D kernels do):
+39.20 -> 39.24 us. cb_part (the spill copy-out) does so for an fp32 output only, because for a bf16 output it is
+bit-identical and costs +1.2 %.
+
+Kernels: `amm_act.h` (with `compute.cpp`, `mm2d_compute.cpp`; `act_probe.cpp` measures). Tests: `test_automatmul_act.py`,
+`test_automatmul_act_fast.py`. Bench and analysis: `qwen38-mm-bw/fp_model/act/` (form H: `act/a2/`).
+
+## SwiGLU epilogue and fp32 output (2026-11-18)
+
+```python
+w_gu = amm.prepare_weight(device, (w_gate, w_up), dtype=ttnn.bfloat4_b, math_fidelity="LoFi", swiglu=True)  # [K, n] each
+y = amm.matmul(x, w_gu, activation="swiglu")             # [..., M, n] = silu(x @ W_gate) * (x @ W_up)
+y = amm.matmul(x, w, dtype=ttnn.float32)                 # any weight, any activation: fp32 output
+```
+
+**SwiGLU.** `prepare_weight(..., swiglu=True)` takes the pair `(W_gate, W_up)` (torch `[K, n]` each; on a mesh
+`mesh_shard_dim=1` splits both column-parallel, or pass per-device pairs) and builds one weight of 2 n32 columns (n32: n
+padded to whole tiles) in gate / up tile pairs `[g0 u0 g1 u1 ...]` (tt-metal's `prepare_for_fused_swiglu` order), in the
+strip layout. Every strip, column-split slice and 2D / 1D core block holds whole
+pairs (strips of even widths; the 2D / 1D candidates keep pcn, the subblock width and the N chunks even). The compute
+kernels fold each pair on the pack thread, `silu(gate) * up` into the gate tile (one binary SFPU pass, fp32 Dst: the
+accurate sigmoid of `silu_tile`; moe_compute's / minimal_matmul's pack-thread SwiGLU pattern, `kernels/amm_act.h`
+`AMM_SWIGLU`), and pack only those, so the output CB, the writes and the output tensor are half as wide. Where it runs is
+the fused activation's (BANDS Dst: after all of K; spill and K split: in the copy-out, after the partials; 2D / 1D: per
+subblock of the last K block; ROWS, L1S as BANDS; faces 0-1 only at decode). The writers get halved output geometry: the
+BANDS / ROWS / L1S writers through `AMM_OUT_PAIR` (output column c0 / 2, width w / 2), tt-metal's 2D / 1D writers through
+their arguments only. Without `activation="swiglu"` a paired weight gives the raw `[M, 2 n32]` pair product. Plain ttnn
+weights cannot be paired (their columns are not in pair order): prepare from torch.
+
+**fp32 output.** `dtype=ttnn.float32`: the output CB and tensor are fp32 and the fp32 Dst / partials are packed as they
+are (after the activation or SwiGLU); everything else is unchanged. The bf16 output is this tensor rounded by the packer.
+
+**Pricing** (the activation's hook pattern): `_hw.act_tail_cycles` with `ACT_CYC["SWIGLU"]` per computed tile (estimate
+882 / faces 0-1 445 cycles, one silu + one multiply per pair over two tiles, until `test_automatmul_epi.py::
+test_swiglu_sfpu_cycles` measures it); `_hw.out_scale(act, dtype)` (output bytes per computed tile vs bf16: 0.5 SwiGLU,
+2 fp32) scales every model's output writes, output DRAM / NoC bytes and output CBs (`_cost_bands` BANDS / ROWS, `_cost2d`
+and `_mode1d` through the candidates' `oscale` / `ocb`); `AutoMatmulWeight.epi_kw` passes the pair constraint to the 2D /
+1D candidates. Plans and programs are cached per (activation, output dtype).
+
+Model prices (offline, `qwen38-mm-bw/fp_model/gaps`), us per call, fused vs the two matmuls (gate with fused silu + up,
+the `ttnn.mul` not counted): 27B MLP 5120 x 2 x 4352 bf4 LoFi M = 1 / 32: 55.8 / 57.1 vs 60.6 / 61.7; M = 128 / 160 (1D):
+76.7 / 82.2 vs 98.0 / 114.0; M = 512 (2D): 176.9 vs 199.1. Flash-Next shared 2560 x 2 x 160 bf8 M = 32: 10.6 vs 16.5;
+M = 2048: 58.7 vs 108.5. fp32 output: +0-4 % (Flash-Next GR down 2560 x 384 bf16 HiFi4), up to +17 % where the output
+dominates (27B GDN o_proj 1536 x 5120 M = 128: 29.1 vs 24.9). Not measured on hardware yet.
+
+Tests: `test_automatmul_epi.py` (every mode for SwiGLU, fp32 output and both, sharded and DRAM-sharded layouts, cache
+alternation, pricing, the SFPU cycle probe); timing against the unfused sequences: `qwen38-mm-bw/fp_model/gaps/epi_timing.py`.
+
+## Plain ttnn weights (no `prepare_weight`)
+
+```python
+w = ttnn.from_torch(W.reshape(1, 1, K, N), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)  # interleaved
+y = amm.matmul(x, w)                                     # read in place; fidelity HiFi2 (ttnn.linear's default here)
+y = amm.matmul(x, w, math_fidelity="LoFi", activation="silu")
+y = amm.matmul(x, w_dram_sharded)                        # tt-metal's DRAM-sharded weight, read in place
+```
+
+`matmul` accepts a device weight `[1, 1, K, N]` or `[K, N]`, TILE layout (32x32), bf16 / bf8 / bf4: dtype from the tensor,
+fidelity from `math_fidelity=` (default HiFi2, `ttnn.linear`'s for a bf16 activation without a program config). It is
+wrapped once (no copy) and the wrapper, with its plan and program caches, is cached per (device, buffer address, shape,
+dtype, memory layout, fidelity), LRU of 1024. The cache keeps no reference to the tensor between calls; another tensor
+allocated later at the same address with the same shape and dtype reuses the entry, which is correct because the weight
+is read in place on every call. `prepare_weight(device, ttnn_weight)` does the same wrap explicitly.
+
+**DRAM-sharded** (`WIDTH_SHARDED` in DRAM over the 8 banks, the `ttnn.linear` DRAM-sharded weight): see "Weight
+layout" above.
+
+**DRAM-interleaved.** Tile (k, n) is page p = k Nt + n, in bank p % 8 at bank offset (p // 8) x page bytes (tt-metal
+`Buffer::page_address`; the kernels' TensorAccessor). When Nt % 8 == 0, every tile of column n sits in bank n % 8 and bank
+b's columns n = b + 8 j occupy bank pages k Nt / 8 + j: bank b holds a row-major [Kt, Wb] array, Wb = Nt / 8. That is
+tt-metal's DRAM-sharded layout up to the column permutation "sharded column b Wb + j = tensor column b + 8 j". The
+wrapper uses the DRAM-sharded strips unchanged, so every program computes the columns in that bank-major order, and the
+output writers put computed column c at output column (c % Wb) x 8 + c // Wb (`AMM_OUT_PERM_WB`): `astream_out.cpp`
+(BANDS, ROWS), `l1s_astream.cpp` (interleaved and sharded outputs; one write per tile into the shards),
+`mm2d_in1_sender_writer.cpp` and `mm2d_in1_receiver_writer.cpp` (a copy of tt-metal's 2D receiver-writer, used only for
+this layout). Verified on hardware bit for bit (`test_raw_interleaved_column_map`: one-hot rows select K rows of a bf16
+weight, BANDS / 2D / ROWS).
+
+**⌈N/32⌉ % 8 != 0** (Nt = ⌈N/32⌉ not a multiple of 8; e.g. N = 1000 has Nt = 32 and is read in place): a column's tiles then change bank from one K row to the next, so no strip read
+covers them, and `matmul` raises `ValueError` pointing at `prepare_weight(device, w)`, which converts the tensor once
+(through the host) into the strip layout (same DRAM bytes as the original; the caller can free the original). Chosen over
+a hidden cached conversion because (1) it would silently double the weight's DRAM, which is what a caller passing a
+shared weight wants to avoid; (2) a conversion cached by buffer address goes stale without notice when the tensor is
+updated in place or freed and its address reused by another weight of the same shape (wrong results), whereas the in-place
+reads are always current; (3) the explicit fix is one line, and its memory cost is the caller's decision.
+
+**Cost** (traced, bf8, HiFi2, DRAM I/O, QB2 p04t03, 2026-11-17, us per call; `*` throttle step):
+
+| K x N | M | strips (prepared) | DRAM-sharded in place | interleaved in place |
+|---|---|---|---|---|
+| 2560 x 4096 | 1 / 32 | 25.5 / 25.5 | 26.6 / 26.6 | 26.3 / 26.3 |
+| 2560 x 4096 | 128 / 256 / 512 | 32.4 / 55.1 / 87.4 | 32.3 / 57.7 / 84.8 | 32.4 / 60.5 / 90.1 |
+| 2560 x 9728 | 1 / 128 | 58.5 / 75.0 | 58.4 / 75.0 | 57.6 / 76.4 |
+| 2560 x 9728 | 256 / 512 / 2048 | 128.5 / 199.4 / 664.5* | 134.0 / 198.3 / 664.4* | 139.9 / 199.4 / 815 |
+| 4096 x 14336 | 1 / 128 | 131.6 / 169.6 | 131.2 / 168.9 | 131.5 / 170.3 |
+| 4096 x 14336 | 256 | 266.3 | 281.0 | 288.5 |
+
+Decode and mid M (BANDS): all three within ~4 % (these strips are >= 4 KB per K row; small weights and bf4 favour strips,
+see "Weight layout"). 2D prefill: in-place interleaved is +3-5 % over DRAM-sharded at M = 256 and up to +20 % at M = 2048
+(2560 x 9728; partly the throttle step): the reads are identical, but in the permuted order the tiles of one output
+subblock all go to one DRAM bank (the 2D writers keep several subblocks in flight for this layout, which recovered ~3 %).
+Prepared strips remain the fast path; prepare the weight once where prefill time matters.
+Tests: `test_automatmul_raw.py`.
+
+## 1D activation-multicast mode (M = 33-512; W2, 2026-11-17)
+
+`_mode1d.py`: tt-metal's `MatmulMultiCoreReuseMultiCast1DProgramConfig` (mcast_in0) rebuilt on the automatmul weight.
+n = ceil(Nt / pcn) cores, each with the whole activation (per_core_M = Mt) and pcn output columns; one in0 sender reads
+each K block (DRAM or L1 interleaved) and multicasts it, from NoC1's start corner (SE), into the cores' bounding box;
+every core reads its own weight columns (strip rows, `mm2d_in1_sender_writer.cpp` with `SKIP_MCAST`) and writes its
+output; compute is `mm2d_compute.cpp`. Kernels: tt-metal's in0 sender or `mm2d_in0_sender.cpp` (3-slot read-ahead),
+tt-metal's in0 receiver; no new kernels. Tests: `test_automatmul_1d.py`. The planner prices: core count, K block,
+subblock, in0 sender, 2 / 3 weight slots, and the placement of the N slices: row-major ("blind", tt-metal's order) or each
+slice on the free core nearest its DRAM bank's endpoint ("near"). An in-place DRAM-interleaved ttnn weight is read tile by
+tile as tt-metal reads it (natural column order, no output permutation).
+
+Switches: `AMM_1D` (default 1: in the planner since 2026-11-18, see the last two bullets below; `AMM_1D=0` leaves it
+out; `plan="1D"` forces it); experiments
+`AMM_1D_PLACE=blind|near`, `AMM_1D_IN0=tt|amm`, `AMM_1D_CORNER=0|1`, `AMM_1D_IBW`, `AMM_1D_SUB=HxW`.
+
+Cost model (in `_mode1d.py`, on `_cost2d`'s constants and terms: page reads incl. the 34-cycle L1 page and issue costs,
+request queue, linked multicast + MC_2S, own-core slot chain, per-reader cap, compute, reload, writer table, TDP clock).
+Its own terms: the start-corner reservation over the rectangle span (MEAS_dm s3), and the DRAM delivery of the per-core
+strip reads, measured directly with the 1D read pattern alone (`stream/probes/fp/w2_rd1d.py`, 17 configurations of 9
+shapes, `fp_model/results/w2_1d/rd1d.jsonl`): busiest channel 44.4 GB/s row-major, 42.6 near-bank (medians; range
+37-56 by geometry, not explained by request count or by a NoC-link fluid model). MEAS_dm s2 run A's median channel
+(54-59 GB/s), used for near placement before, was 25-35 % fast for this pattern: ff1_8b M=256 reads its 62 MB in 198 us
+with no compute at all, so the 1D pick ran 245 us against BANDS' 177 (exabox sweep_rc3h). The per-reader cap (30 GB/s)
+never binds here (a 1D core reads 3-12 GB/s on average).
+
+Measured (QB2 p04t03, TTOP; one die; sustained protocol; results in `qwen38-mm-bw/fp_model/results/w2_1d/`):
+- With tt-metal's own config the program ties tt-metal where the weight is light (k512 M=128 11.11 vs 11.19 us) and is
+  4-6 % slower where it binds row-major (one core reads one bank; tt-metal spreads each core over 8 banks); near
+  placement recovers 8-25 % there. Of the 9 points where the release loses to tt-metal's tuned 1D, forced near 1D wins
+  6 (lmh_odd M=256 both I/O, gdn_inproj bf16 / lm_head / ff2_70b M=256 L1, sq4k M=128 L1) and ties 3 (gdn_inproj bf16
+  M=256 DRAM, ple_key M=256 L1, qsa_qg M=128 DRAM, within 0.5 %); the planner's picks win 5, tie 2, and leave sq4k M=128
+  L1 and qsa_qg M=128 DRAM on the release (2-3 % behind tt-metal).
+- Planner (offline on the 80 measured points, this tree's models): picks the measured best of (release modes, 1D row,
+  1D near) within 2 % on 75 of 80; total 4877 -> 4796 us (-1.7 %; best possible 4770). Misses: ple_key M=256 DRAM (1D near
+  picked, +14 %: 1D estimate 57.7 vs 2D 57.9, both near-ties in the model), lm_head M=512 L1 (+3.6 %), and near 1D not
+  picked where it wins: sq4k M=128 L1 / DRAM (-13 / -8 %), qsa_qg M=128 DRAM (-3 %).
+- Open residuals (meas / model): weight-bound bf8 DRAM M <= 128 1.15-1.3 (the channels deliver ~27 B/clk, run A's
+  aggregate says ~33: run A with the 1D reader-to-bank maps would settle it), and many-small-block in0-heavy points
+  (sq4k M=512, qsa_qg M=256-512 L1, ibw 1-2) 1.3-1.4, never picked.
+- 2026-11-18, with the measured read rates (this tree's models, p04t03, planner picks with 1D on vs off in one process,
+  12 shapes x M = 64-512 x DRAM / L1): 8 of 96 picks change, 2 faster (ff1_8b M=512 L1 0.92x, bf16_hifi4 M=256 L1
+  0.97x), 6 slower (lm_head M=256 DRAM 1.16x, ple_key M=256 1.07-1.11x, lm_head M=256 / 512 L1 1.03x, bf16_hifi4 M=256
+  DRAM 1.03x); the exabox rc3h regressions (ff1_8b M=256, bf16_hifi2 M=128) go back to BANDS. The 1D estimate is still
+  6-29 % fast where the weight-read geometry is bad (lm_head pcn 3: slices straddle 8-tile strips, 37 GB/s) and at HiFi4
+  one-tile subblocks (ple_key, bf16_hifi4): hence off by default at that stage.
+- 2026-11-18 (later): weight-read price by physical route (NOC-27 / NOC-20, die S map): a channel whose NoC0 responses
+  share a physical link with another channel's runs at 34.8 B/clk (median of 52 probed row-major / near layouts; NOC-27:
+  ~32), one sharing nothing at 47; the busiest physical link (64 B/clk) bounds as well. New placement "rows" (each
+  channel's slices in its endpoint row, on its side of the DRAM column, <= 44 slices on die S): measured 44-50 B/clk
+  (model 0.94-1.07), 30-45 % above row-major. Row-major / near keep a +-15-25 % geometry error (lm_head pcn 3 28 B/clk,
+  ple_key pcn 1 38.5), so the planner offered only "rows" at that stage (superseded by W8, 2026-11-19: all three placements again, see the
+  last bullet). A/B with AMM_1D=1,
+  18 shapes x M = 64-512 x DRAM / L1 (144 points, p04t03): 5 picks change, sq4k M=128 0.95x (L1) / 0.98x (DRAM),
+  bf16_hifi2 M=128 1.00x, attn_70b_tp4 M=64 DRAM 1.09x and ff2_8b M=64 DRAM 1.03x (rows 1D priced 9-12 % fast against
+  BANDS K-split at long K: the DRAM-input in0 sender's read-ahead, open). Still off by default at that stage.
+- 2026-11-18 (last): the read time per K block is now the max of the core's own path (link, requests, per-reader cap,
+  plus its first response) and the busiest channel's (a channel serving several readers stays busy across one reader's
+  barrier gap: the read probe shows no per-block latency); a DRAM input's activation pages count in the channel bytes.
+  Same-die A/B (AMM_1D=1 vs 0, 144 points): 13 picks change, total -2.5 % on them; 10 faster or equal (ff2_8b M=64
+  0.93-0.94x, ff2_70b M=128 DRAM 0.93x, qkv4k M=128 0.95x, sq4k M=128 0.95-0.98x, ...), 2 slower: attn_70b_tp4 M=64 L1
+  1.09x (rows ibw 32 picked over ibw 16 at a 0.1 us model tie; the profile shows the slowest core's in1 waits growing
+  1.4k -> 15.3k cycles and its matmul 61k -> 77k at ibw 32, a straggler the model does not have) and sq4k M=64 DRAM
+  1.03x (model tie with BANDS). Kept off at that stage until that straggler was priced.
+- 2026-11-18 (final): profiler zones (stream/probes/fp/w2_prof1d.py) at attn_70b_tp4 M=64 L1, rows ibw 32 vs 16: the
+  in0 row multicast costs 383 cycles per further 16 KB packet, not 452: MC_2S applies only to the rectangle's cores
+  that take a weight stream (32 of 109 in rows placement), now scaled so; in1 then binds, and with 3 in1 slots the
+  reader issues block k + 1 before it pushes block k (measured 3 vs 2 slots at ibw 32: 44.7 vs 43.0 us L1, 46.8 vs
+  45.4 DRAM; equal at ibw <= 16), now modelled; the planner picks ibw 16 there (40.9 us vs BANDS 42.6). A/B (144
+  points, AMM_1D=1 vs 0): 13 picks change, -3.4 % on them, 11 faster (0.92-0.98x), qkv4k M=64 DRAM 1.007x, and sq4k M=64
+  DRAM 1.03x, where 1D (priced within 1.4 %) beats the BANDS estimate by 0.4 % but BANDS is priced 3 % slow (W3's
+  model). On this A/B (-3.4 % on the 13 changed picks, 11 faster) 1D was turned **on by default** (`_mode1d.enabled`,
+  `AMM_1D` default 1; `AMM_1D=0` disables); the qkv4k / sq4k M=64 DRAM picks are the open BANDS-side pricing error.
+- 2026-11-19 (W8): the planner offers all three placements again (`_mode1d.PLANNER_PLACES = PLACES`). "rows" alone
+  cannot place more than ~27-37 cores at Mt = 8 (ple_key / lm_head / gdn_inproj M=256 need pcn >= 3 / 7 / 5), so it
+  priced M=256 at 103-143 us against 60-95 us measured for row-major 80-96 cores (the rc4 1D regressions); priced with
+  blind / near, the rc3h M=256 1D points come out at measured / model 0.88-1.02 (fp_model/w8_1d.py).
+
+## Files
+
+* `__init__.py`: public API and argument checks
+* `_bands.py`: weight conversion, planner, BANDS program builder, program cache
+* `_mm2d.py`: 2D multicast program builder and its config choice (priced by `_cost2d.py`)
+* `_rowsmode.py`: ROWS program builder (priced by `_cost_bands.py`)
+* `_cost2d.py`: 2D time model and the shared AICLK (TDP contour) model
+* `_cost_bands.py`: BANDS and ROWS time models, die geometry, offline weights
+* `_l1s.py`: sharded L1 activations and outputs
+* `_hw.py`: measured cycles per tile pair, strip widths, core geometry helpers
+* `kernels/`: `amm_act.h` (fused activation epilogue, half-tile form), `act_probe.cpp` / `act_probe_io.cpp` (SFPU cycle
+  measurement, not used by the op), `mm2d_in1_receiver_writer.cpp` (tt-metal's 2D receiver-writer with permuted output
+  columns, in-place interleaved weights only), `wstream.cpp` (BANDS weight stream + forwarding), `astream_out.cpp` (activation senders + output writer;
+  also ROWS' per-core reader), `l1s_astream.cpp` (the same reading input shards), `compute.cpp` (BANDS / ROWS
+  compute), `mm2d_compute.cpp` (2D compute), `mm_fast.h` (the matmul inner loop: one MOP run per output row, unpack
+  addresses advanced in hardware, within 0.1-1 cycle per tile pair of the FPU), `mm2d_in1_sender_writer.cpp` (2D weight
+  sender reading the strips), `mm2d_in0_sender.cpp` (2D activation sender with read-ahead),
+  `wdist.cpp` (ROWS weight distribution), `coord_probe.cpp` (reads core NoC coordinates once per device)
+
+Tests: `tests/ttnn/unit_tests/operations/matmul/test_automatmul.py`, `test_automatmul_l1s.py`, `test_automatmul_act.py`,
+`test_automatmul_epi.py` (SwiGLU, fp32 output)
+(fused activation), `test_automatmul_raw.py` (plain ttnn weights).
+
+## Multicast sender placement (W1, 2026-11-17)
+
+A path-reserved multicast first travels from its sender to the rectangle's start corner on its NoC (NoC0: NW, NoC1: SE)
+and then fans out. From the start corner a 16 KB packet costs 256 + 14 + 16.06 x span cycles and concurrent senders do
+not interfere; from the far corner the reservation runs around the whole torus (~710 cycles) and two such senders at
+once take 2.05-2.3x each (MEAS_dm s3, s9A). The BANDS activation senders on NoC1 sat at the far (NW) corner.
+
+* `AMM_ACT_CORNER=start` (default `start`, set by the W1 A/B below: -4..-34 % on noswap BANDS, never slower than
+  +0.3 %; `far` restores the old senders): every BANDS activation group (onerect, aside, split, P > 1 bands, the
+  L1-sharded GATHER senders and the L1 pull-relays) takes as senders its members with the shortest NoC route to the
+  start corners of the rectangles they multicast to (`_bands.start_corner_order`; the start corner itself first, a
+  member on every recorded layout). Only the sender choice changes: rectangles, ack counts and semaphores as before.
+  Swapped plans (activation on NoC0) already sent from the NW start corner and do not change.
+* 2D east in0 sender (W1's `AMM_2D_IN0_EAST=1`, removed 2026-11-25): the 2D in0 sender of each row in the east column
+  (the start end of its NoC1 row multicast) instead of column 0; the sender column's interior cores wrote on NoC0.
+
+Measured on p03t06 d0 (same plan, switch off / on in one process, traced; `qwen38-mm-bw/stream/probes/fp/w1_ab.py`,
+raw lines in `qwen38-mm-bw/fp_model/results/w1_ab*.log`): start corner -4..-34 % on noswap BANDS plans (k16k M=64
+64.6 -> 50.8 us, bf16_hifi2 M=256 67.4 -> 51.9, L1 router M=1 pull-relay 14.3 -> 9.3), no point slower than +0.3 %;
+2D east -1..-6 % on narrow N (qsa_kv, shared_fused, mtp_fc M = 128-2048) but slower on wide-N prefill (tiny M=2048
++6.5 %, gdn_out M=2048 +1.6 %), so it needs pricing per config before it is turned on.
+* ROWS start corner (W1's `AMM_ROWS_CORNER=start`, the only placement since 2026-11-25: -0.4..-2.4 %, never slower
+  than the mid-rectangle sender): ROWS' weight sender (`wdist.cpp`, NoC1) of each grid rectangle at its SE
+  start corner instead of mid-rectangle. Measured: qsa_kv M=4096 L1 87.2-87.5 -> 85.2 us (two runs), shared_fused
+  M=4096 DRAM 97.4 -> 95.7, qsa_kv M=4096 / 8192 DRAM unchanged (81.5, 126.0 -> 125.5); never slower.
+* `AMM_2D_N0W=both` (a diagnostic, removed 2026-11-25): interior columns 0 and xe both wrote on NoC0. tiny M=2048 (the east sender's worst
+  loss): west sender 42.0 / west + both 42.2 / east 44.4 / east + both 43.3 us. Moving column 0's writer to NoC1 costs
+  ~1.1 us of the east loss, column xe writing on NoC0 costs nothing; the remaining ~1.2 us is the east sender itself
+  (its NoC1 DRAM reads; not isolated). No variant wins everywhere (east + both: qsa_kv M=1024 +0.3 % vs east).
+
+## W4 switches (2D compute and in0 placement pricing, 2026-11-17)
+* `AMM_2D_FASTBLK=1` (default 1, set by the A/B in this bullet: no loss anywhere; shipped in release 2026-11-18;
+  `0` restores the per-block handshake): `kernels/mm2d_compute.cpp` without the per-K-block partials wait / pop on the
+  L1-accumulation path (nb > 2): the partials are reserved once, packed out of order to fixed offsets, pushed once after
+  block nb - 2. Measured (p03t06, same session, PCC unchanged): compute-bound prefill -0.5..-2.1 % (qkv4k M=2048 -2.1 %,
+  k512 M=512 -1.7 %, ff2_8b M=1024 -1.4 %), sender-bound points +-0.4 %, no loss; one core -3..-20 % per pass
+  (fp_model/MEAS_cp.md s10). `_cost2d` prices it by default (`FASTBLK`, with FB_POWER_SAME = 1: the removed drain
+  becomes a wait at the same power; MEAS_cp s11).
+* `_cost2d` can price an east in0 sender (`cfg["in0_pos"]` = "east", kept for W1's sweeps); the planner offers only
+  west since the east builder path was removed (2026-11-25): the east column's NoC0 writes cost wide-N prefill
+  +1.5..+6.4 % (unmodelled; fp_model/MEAS_dm.md s11). A per-config east sender would come back as a priced candidate.
+
+## BANDS cost-model update (W3, 2026-11-17)
+
+`_cost_bands.py` changes (measurements: qwen38-mm-bw/fp_model/MEAS_dm.md s10; each rule has a `Consts` switch):
+- **Pull-relay removed** (was the L1-interleaved decode rule `_l1s.pr_wins` / `gather:pr=1`): it never measured faster
+  than the BANDS noswap variants and was picked where it loses (mtp_fc / router L1 decode 11.8-14.2 vs 8.6-8.7 us; the 27B
+  drafter q 42 vs 15 us on a 1x4 mesh). L1-interleaved decode now runs program5 like any BANDS plan; `gather:pr=...`
+  raises ValueError.
+- **Conflicting far-corner linked multicasts starve** (`MC_STARVE`, `MC_CONFLICT_K` 1.04): one sender keeps the path for
+  its stream while the other waits (s10.5).
+- **Route-route turn-taking only for single-rectangle senders** (`MC_RR_SINGLE_RECT`); 'split' stacked senders cost
+  1.17x per chunk (`MC_RR_SPLIT_K`).
+- **Sender order follows `_bands.start_corner_order`** (W1's AMM_ACT_CORNER): start-corner senders priced as placed.
+- Kept off: `SND_RISC_SERIAL`, `MC_SAME_RECT_K`, `MC_FAR_CONC` (probe-only effects; see s10.1-s10.2).
+
+## Blackhole Galaxy (2026-11-27)
+
+`matmul` and `prepare_weight` run on Blackhole Galaxy chips as on a p300c die: one chip, or a mesh of them (the
+8 x 4 Galaxy and a 1 x 8 row tested; one SPMD program, every chip has the same translated core map). A Galaxy chip
+has 12 x 10 = 120 workers (p300c 11 x 10); the planner uses the grid the device reports.
+
+* **Clock.** Galaxy sites cap each chip's TDP (75 W on exabox `bh_110a_sc16`; 130-190 W on other racks; firmware
+  default 130 W). At 75 W a chip runs on the 0.800 GHz floor from about 88 busy cores up. automatmul ships a measured
+  75 W contour and uses it for a Galaxy chip with no cached calibration; under any other cap run
+  `amm.calibrate_clock(device)` once per chip (about 2.5 min on a Galaxy chip: 1 s / 2 s probe runs, since the firmware
+  takes up to ~0.6 s to settle). The cache is keyed by chip id, firmware and TDP limit.
+* **Fused collectives** (`all_gather_matmul`, `matmul_reduce_scatter`) are QB2-only (the (1, 4) ring) and raise
+  NotImplementedError on a Galaxy; use ttnn's collectives around `matmul` there.
+* **Versus tt-metal main** (the strongest tt config per point, same chip, DESIGN.md §0.1; 35 shape-precisions x 10 M,
+  exabox 75 W chips: geomean automatmul / tt 0.857 over 643 pairs, 13 tt wins with their mechanisms): see DESIGN.md §2.21.

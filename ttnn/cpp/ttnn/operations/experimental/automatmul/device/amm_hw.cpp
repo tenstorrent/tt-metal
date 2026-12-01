@@ -1,0 +1,363 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "amm_hw.hpp"
+#include "amm_debug.hpp"
+
+// the cycle-model hooks round as the Python reference: no FMA contraction
+#pragma STDC FP_CONTRACT OFF
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <tt_stl/assert.hpp>
+
+namespace ttnn::experimental::prim::automatmul::hw {
+
+uint32_t tile_bytes(WeightDtype d) {
+    switch (d) {
+        case WeightDtype::BF16: return 2048;
+        case WeightDtype::BF8: return 1088;
+        case WeightDtype::BF4: return 576;
+    }
+    return 0;
+}
+
+std::vector<uint32_t> divisors(uint32_t x) {
+    std::vector<uint32_t> d;
+    for (uint32_t i = 1; i <= x; ++i) {
+        if (x % i == 0) {
+            d.push_back(i);
+        }
+    }
+    return d;
+}
+
+std::vector<std::vector<uint32_t>> strip_widths(uint32_t Nt) {
+    const uint32_t S = NUM_BANKS * STRIPS_PER_BANK;
+    const uint32_t q = Nt / S, r = Nt % S;
+    std::vector<std::vector<uint32_t>> out(NUM_BANKS, std::vector<uint32_t>(STRIPS_PER_BANK));
+    for (uint32_t b = 0; b < NUM_BANKS; ++b) {
+        const uint32_t extra = r / NUM_BANKS + (b < r % NUM_BANKS ? 1 : 0);
+        for (uint32_t j = 0; j < STRIPS_PER_BANK; ++j) {
+            out[b][j] = q + (j < extra ? 1 : 0);
+        }
+    }
+    return out;
+}
+
+std::vector<std::vector<uint32_t>> pair_widths(uint32_t Nt) {
+    TT_FATAL(Nt % 2 == 0, "automatmul: a paired weight needs an even tile count, got {}", Nt);
+    auto w = strip_widths(Nt / 2);
+    for (auto& row : w) {
+        for (auto& x : row) {
+            x *= 2;
+        }
+    }
+    return w;
+}
+
+namespace {
+
+const std::map<std::string, uint32_t>& kact() {
+    static const std::map<std::string, uint32_t> m{{"GELU", 1}, {"GELU_TANH", 2}, {"TANH", 3}, {"SILU", 4},
+                                                   {"RELU6", 5}, {"SIGMOID", 6}, {"HARDSIGMOID", 7}, {"HARDTANH", 8}};
+    return m;
+}
+
+uint32_t f32_bits(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    return u;
+}
+
+constexpr uint32_t ACT_FAST_FORM = 4;  // form H with SFPLOADMACRO co-issue (_hw.ACT_FAST_FORM)
+
+}  // namespace
+
+std::optional<ActKey> act_key(const std::optional<std::string>& activation) {
+    if (!activation.has_value()) {
+        return std::nullopt;
+    }
+    if (activation->rfind("KEY:", 0) == 0) {  // a key (op, p0, p1, p2) as the package spells it: KEY:op:p0:p1:p2
+        std::vector<std::string> f;
+        size_t at = 4;
+        for (size_t c = activation->find(':', at); c != std::string::npos; c = activation->find(':', at)) {
+            f.push_back(activation->substr(at, c - at));
+            at = c + 1;
+        }
+        f.push_back(activation->substr(at));
+        if (f.size() != 4) {
+            throw std::invalid_argument("automatmul: activation key " + *activation + " is not KEY:op:p0:p1:p2");
+        }
+        return ActKey{f[0], uint32_t(std::stoul(f[1])), uint32_t(std::stoul(f[2])), uint32_t(std::stoul(f[3]))};
+    }
+    std::string s = *activation;
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+    // _hw.ACT_STRINGS: (op, params)
+    struct E {
+        const char* op;
+        std::vector<float> p;
+    };
+    static const std::map<std::string, E> strings{
+        {"relu", {"RELU", {}}},          {"relu6", {"RELU6", {}}},          {"gelu", {"GELU", {0.0f}}},
+        {"gelu_approx", {"GELU", {1.0f}}}, {"gelu_tanh", {"GELU_TANH", {}}}, {"silu", {"SILU", {}}},
+        {"tanh", {"TANH", {}}},          {"sigmoid", {"SIGMOID", {0.0f, 0.0f}}},
+        {"sigmoid_approx", {"SIGMOID", {0.0f, 1.0f}}}, {"hardsigmoid", {"HARDSIGMOID", {}}},
+        {"hardtanh", {"HARDTANH", {-1.0f, 1.0f}}},     {"swiglu", {"SWIGLU", {}}}};
+    auto it = strings.find(s);
+    if (it == strings.end()) {
+        throw std::invalid_argument("automatmul: activation " + *activation + " not supported");
+    }
+    const std::string op = it->second.op;
+    const auto& p = it->second.p;
+    auto pv = [&](size_t i) -> std::optional<float> { return i < p.size() ? std::optional<float>(p[i]) : std::nullopt; };
+    if (op == "RELU" || op == "SWIGLU") {
+        return ActKey{op, 0, 0, 0};
+    }
+    uint32_t p0 = 0, p1 = 0;
+    if (op == "GELU" || op == "TANH" || op == "HARDSIGMOID") {
+        p0 = static_cast<uint32_t>(static_cast<int>(pv(0).value_or(0.0f)));
+    } else if (op == "GELU_TANH") {
+        p0 = pv(0).value_or(0.0f) != 0.0f ? 1 : 0;
+    } else if (op == "RELU6") {
+        p0 = pv(0) ? f32_bits(*pv(0)) : 0x40C00000u;
+    } else if (op == "SIGMOID") {
+        p0 = static_cast<uint32_t>(static_cast<int>(pv(0).value_or(0.0f)));
+        p1 = static_cast<uint32_t>(static_cast<int>(pv(1).value_or(0.0f)));
+    } else if (op == "HARDTANH") {
+        p0 = pv(0) ? f32_bits(*pv(0)) : 0xBF800000u;
+        p1 = pv(1) ? f32_bits(*pv(1)) : 0x3F800000u;
+    }
+    return ActKey{op, p0, p1, 0};
+}
+
+bool act_fastable(const ActKey& k) {
+    return k.op == "SILU" || k.op == "SWIGLU" || ((k.op == "GELU" || k.op == "GELU_TANH") && k.p0 == 0) ||
+           (k.op == "SIGMOID" && k.p0 == 0 && k.p1 == 0);
+}
+
+std::optional<ActKey> act_variant(const std::optional<ActKey>& key, bool fp32_out) {
+    if (!key.has_value() || key->op == "RELU") {
+        return key;
+    }
+    // debug hooks ACT_FAST (default ACT_FAST_FORM) / ACT_ROWS != "0" (amm_debug)
+    static_assert(ACT_FAST_FORM == 4);
+    const uint32_t fast = (!fp32_out && act_fastable(*key)) ? debug::act_fast_form() : 0;
+    const bool rows = debug::act_rows();
+    ActKey k = *key;
+    k.p2 = (fast & 3) | ((fast & 4) ? 8 : 0) | (rows ? 4 : 0);
+    return k;
+}
+
+bool is_pair(const std::optional<ActKey>& key) { return key.has_value() && key->op == "SWIGLU"; }
+
+uint32_t act_fast(const ActKey& k) { return (k.p2 & 3) | ((k.p2 & 8) ? 4 : 0); }
+
+uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th) {
+    if (!key.has_value() || !(th <= 16 || M <= 16) || !act_fast(*key) || !act_fastable(*key)) {
+        return 0;
+    }
+    if ((key->p2 & 4) && (th == 16 || th == 32)) {
+        return std::max<uint32_t>(1, std::min<uint32_t>(16, M));
+    }
+    return 16;
+}
+
+Defines act_defines(const std::optional<ActKey>& key, uint32_t half) {
+    if (!key.has_value()) {
+        return {};
+    }
+    if (key->op == "RELU") {
+        return {{"AMM_PACK_RELU", "1"}};
+    }
+    Defines impl;
+    if (act_fast(*key)) {
+        impl.emplace_back("AMM_ACT_FAST", std::to_string(act_fast(*key)));
+    }
+    if (half) {
+        impl.emplace_back("AMM_ACT_HALF", "1");
+        impl.emplace_back("AMM_ACT_ROWS", std::to_string(half));
+    }
+    Defines out;
+    if (key->op == "SWIGLU") {
+        out.emplace_back("AMM_SWIGLU", "1");
+    } else {
+        out.emplace_back("AMM_SFPU_ACT", std::to_string(kact().at(key->op)));
+        out.emplace_back("AMM_ACT_P0", std::to_string(key->p0) + "u");
+        out.emplace_back("AMM_ACT_P1", std::to_string(key->p1) + "u");
+        out.emplace_back("AMM_ACT_P2", "0u");
+    }
+    out.insert(out.end(), impl.begin(), impl.end());
+    return out;
+}
+
+Defines fast_mm_defines(uint32_t th) { return th == 32 ? Defines{{"AMM_FAST_MM", "1"}} : Defines{}; }
+
+double out_scale(const std::optional<ActKey>& key, bool fp32_out) {
+    return (is_pair(key) ? 0.5 : 1.0) * (fp32_out ? 4.0 : 2.0) / 2.0;
+}
+
+uint32_t out_tile_bytes(uint32_t th, bool fp32_out) { return th * 32 * (fp32_out ? 4 : 2); }
+
+std::vector<Core> bbox_cores(const std::vector<Core>& cores) {
+    TT_FATAL(!cores.empty(), "automatmul: bbox of no cores");
+    uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
+    for (const auto& [x, y] : cores) {
+        x0 = std::min(x0, x);
+        y0 = std::min(y0, y);
+        x1 = std::max(x1, x);
+        y1 = std::max(y1, y);
+    }
+    std::vector<Core> out;
+    for (uint32_t y = y0; y <= y1; ++y) {
+        for (uint32_t x = x0; x <= x1; ++x) {
+            out.emplace_back(x, y);
+        }
+    }
+    return out;
+}
+
+tt::tt_metal::CoreRangeSet rects_crs(const std::vector<Core>& cores) {
+    std::map<uint32_t, std::set<uint32_t>> rows;
+    for (const auto& [x, y] : cores) {
+        rows[y].insert(x);
+    }
+    struct Run {
+        uint32_t a, b, y;
+    };
+    std::vector<Run> runs;
+    for (const auto& [y, xs] : rows) {
+        auto it = xs.begin();
+        uint32_t a = *it, b = *it;
+        for (++it; it != xs.end(); ++it) {
+            if (*it == b + 1) {
+                b = *it;
+            } else {
+                runs.push_back({a, b, y});
+                a = b = *it;
+            }
+        }
+        runs.push_back({a, b, y});
+    }
+    std::vector<std::array<uint32_t, 4>> boxes;  // x0, x1, y0, y1
+    for (const auto& r : runs) {
+        bool merged = false;
+        for (auto& bx : boxes) {
+            if (bx[0] == r.a && bx[1] == r.b && bx[3] + 1 == r.y) {
+                bx[3] = r.y;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            boxes.push_back({r.a, r.b, r.y, r.y});
+        }
+    }
+    std::vector<tt::tt_metal::CoreRange> ranges;
+    for (const auto& bx : boxes) {
+        ranges.emplace_back(tt::tt_metal::CoreCoord{bx[0], bx[2]}, tt::tt_metal::CoreCoord{bx[1], bx[3]});
+    }
+    return tt::tt_metal::CoreRangeSet(ranges);
+}
+
+
+// ----------------------------------------------------------------------------------- cycle model hooks (_hw)
+uint32_t mvmul_phases(Fidelity fid) {
+    switch (fid) {
+        case Fidelity::LoFi: return 1;
+        case Fidelity::HiFi2: return 2;
+        case Fidelity::HiFi4: return 4;
+    }
+    return 1;
+}
+
+double mm_pair_cycles(
+    uint32_t th, uint32_t sh, uint32_t sw, Fidelity fid, uint32_t w_tile_bytes, uint32_t kdepth, std::optional<bool> fast) {
+    const double mv = double((th / 8) * 4 * mvmul_phases(fid));
+    const double ua = w_tile_bytes >= 2048 ? 17.0 : 16.0;
+    const bool f = fast.has_value() ? *fast : (th == 32 && sw >= sh);
+    if (th < 32) {
+        return std::max(16.5, mv) + 0.6;
+    }
+    if (f) {
+        const double un = ua + (sw == 1 ? 9.0 : 0.0);
+        return std::max(un, mv) + 0.1 + (4.0 / kdepth) * (4.0 / sw);
+    }
+    const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 10.0 / sh;
+    return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<uint32_t>(sw, 1));
+}
+
+namespace {
+std::pair<double, double> ab(double full, double half) { return {2 * half - full, (full - half) / 16}; }
+
+const std::map<std::string, std::pair<double, double>>& act_ab() {
+    static const std::map<std::string, std::pair<double, double>> m{
+        {"RELU", {0.0, 0.0}}, {"SILU", {14.0, 53.12}}, {"GELU", {20.6, 87.87}}, {"GELU_APPROX", ab(210, 111)},
+        {"GELU_TANH", {14.0, 60.12}}, {"GELU_TANH_APPROX", ab(1394, 703)}, {"TANH", {27.9, 46.32}},
+        {"TANH_APPROX", ab(146, 79)}, {"SIGMOID", {13.9, 52.12}}, {"SIGMOID_APPROX", ab(210, 111)},
+        {"RELU6", {0.0, 218.0 / 32}}, {"HARDSIGMOID", {0.0, 274.0 / 32}}, {"HARDTANH", {0.0, 210.0 / 32}},
+        {"SWIGLU", {7.0, 28.06}},
+        {"SILU_BF3", {32.6, 20.86}}, {"SIGMOID_BF3", {30.1, 19.82}}, {"GELU_TANH_BF3", {33.9, 24.17}},
+        {"SWIGLU_BF3", {16.3, 11.43}}, {"GELU_BF3", {40.0, 30.19}}};
+    return m;
+}
+constexpr std::pair<double, double> ACT_AB_DEFAULT{0.0, 2000.0 / 32};
+const std::map<std::string, std::pair<double, double>>& act_lm() {
+    static const std::map<std::string, std::pair<double, double>> m{
+        {"SILU", {13, 81.4}}, {"SIGMOID", {12, 76.7}}, {"GELU_TANH", {16, 85.7}}, {"GELU", {21, 90.3}},
+        {"SWIGLU", {15, 70.1}}};
+    return m;
+}
+constexpr uint32_t ACT_LM_TILES_PER_CALL = 8;
+
+double act_lm_cycles(const std::string& op, uint32_t r) {
+    const auto [P, O] = act_lm().at(op);
+    if (op == "SWIGLU") {
+        return (P * r + O) / 2;
+    }
+    return P * r + (r == 32 ? O / ACT_LM_TILES_PER_CALL : O);
+}
+
+std::string act_name(const ActKey& k) {
+    const auto& op = k.op;
+    if (((op == "GELU" || op == "GELU_TANH" || op == "TANH") && k.p0) || (op == "SIGMOID" && k.p1)) {
+        return op + "_APPROX";
+    }
+    uint32_t f = act_fast(k);
+    if (f == 4 && !act_lm().contains(op)) {
+        f = 3;
+    }
+    return op + ((f && act_fastable(k)) ? "_BF" + std::to_string(f) : std::string());
+}
+}  // namespace
+
+double act_cycles(const std::optional<ActKey>& key, uint32_t half) {
+    if (!key.has_value() || key->op == "RELU") {
+        return 0.0;
+    }
+    const uint32_t r = half == 0 ? 32 : 4 * ((half + 3) / 4);
+    std::string name = act_name(*key);
+    if (name.size() > 4 && name.ends_with("_BF4")) {
+        if (r >= 16) {
+            return act_lm_cycles(name.substr(0, name.size() - 4), r);
+        }
+        name = name.substr(0, name.size() - 1) + "3";
+    }
+    const auto it = act_ab().find(name);
+    const auto [a, b] = it != act_ab().end() ? it->second : ACT_AB_DEFAULT;
+    return a + b * r;
+}
+
+double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th) {
+    return tiles * act_cycles(key, act_half(key, M, th));
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::hw

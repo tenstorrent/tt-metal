@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// The call path's decisions (port of automatmul._matmul / _cb_room, _l1s.matmul's GATHER-or-convert choice and
+// _mlp.mlp_price): device-free given the CB room (cb_room_from_allocator reads it from a device).
+
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+
+#include "planner.hpp"
+
+namespace tt::tt_metal::distributed {
+class MeshDevice;
+}
+
+namespace ttnn::experimental::prim::automatmul::cost {
+
+inline constexpr uint32_t CB_ROOM_STEP = 16 * 1024;
+
+// what the caller's L1 tensors leave for CBs (_hw.l1_cb_room): the lowest allocated L1 address (else the bank size)
+// less extra_per_bank, rounded down to CB_ROOM_STEP
+uint32_t cb_room_from_allocator(tt::tt_metal::distributed::MeshDevice* device, uint32_t extra_per_bank = 0);
+// _cb_room's rule on a measured room: nullopt when it is at least both full budgets
+std::optional<uint32_t> call_cb_room(uint32_t room);
+
+struct CallPlan {
+    PlanC plan;
+    bool half32 = false;  // the 16-row view of a 32-row input (faces 0-1), its rows 16-31 written as zeros
+};
+// automatmul._matmul's planning on an interleaved call: the plan for the input's tile height, and at M <= 16 with
+// 32-row tiles also the 16-row view (half32), the cheaper one
+CallPlan plan_call(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
+    const Force& force, bool in_l1, bool out_l1);
+
+// _l1s.matmul's choice for a sharded input and / or output: GATHER (BANDS reading the shards) with (P, cs, ks) and the
+// variant from the L1-input BANDS estimate, or the interleaved path on converted tensors (fallback)
+struct L1sChoice {
+    bool gather = false;
+    uint32_t P = 1, cs = 1, ks = 1;
+    BandsVariant variant;
+    std::optional<uint32_t> s_force;   // plan="gather:S=n": activation senders per band
+    std::optional<PlanC> interleaved;  // fallback: the interleaved plan
+};
+// force: the call's plan when it is not a "gather" plan (nullopt: priced); ov: a gather plan's overrides
+// ("gather:P=..,cs=..,ks=..,S=.."; empty for a plain "gather" or none); gather_asked: a "gather" plan was given.
+// FIX-2: unforced (no plan, no gather) above BANDS_MAX_M, GATHER is not priced: the converted interleaved route runs
+L1sChoice l1s_choice(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
+    bool out_l1, bool in_sharded, bool out_sharded, bool force_2d, const std::optional<std::string>& force = std::nullopt,
+    const std::map<std::string, uint32_t>& ov = {}, bool gather_asked = false);
+double conversion_us(double in_bytes, double out_bytes);
+
+// _mlp.mlp_price: (fused us or nullopt, split us, the fused plan's choice)
+struct MlpChoice {
+    double split_us = 0;
+    std::optional<double> fused_us;
+    uint32_t csA = 1, csB = 1, roomA = 0, roomB = 0;
+    BandsVariant vA, vB;
+};
+MlpChoice mlp_price(
+    const WeightLayout& gu, const WeightLayout& dn, uint32_t M, uint32_t th, bool in_l1, bool out_l1,
+    std::optional<uint32_t> room);
+
+}  // namespace ttnn::experimental::prim::automatmul::cost

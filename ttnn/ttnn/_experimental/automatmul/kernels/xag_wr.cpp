@@ -1,0 +1,259 @@
+// SPDX-FileCopyrightText: (c) 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// X1/X2 ring all-gather, BRISC: this worker's fabric sender (one open sender channel per link per direction).
+//   1. ready: one atomic increment to the neighbour's opposite-direction worker of this link (it writes into this
+//      die's G), then wait for this core's ready counter (the neighbour has started this call, so its previous
+//      consumer of G is done), reset it.
+//   2. packets j = 0..NSEQ-1 in order as the NCRISC fills them (segments A_0, B_0, A_1, ...: xag_common.h): one scatter
+//      write (2 tiles), the CH-th and each segment's last fused with the arrival increment; with LOCAL_COPY the
+//      phase-A tiles also go to G block 0 here (forward workers only). Between packets: gates (mode bit1).
+//   3. wait for all EXPECT arrivals, raise the remaining gates, reset the counters.
+// Gates: once per K block of chunk 0's block 1 / 2 landed on this link, GATE_SEM_A + 1 on every consumer; when this
+// worker's share of chunk 0's block 3 has landed, GATE_SEM_B + 1 (ILV = 2: once per K block of block 3 too).
+// X2 issue loop: two packet headers in turn; before packet j only packet j - 2's writes must have left L1 (the NIU's
+// sent-request count reaches the count recorded after j - 2), then slots < j - 1 are freed. X1 flushed all writes
+// before and after each packet, which serialized the 4 KB drain (at the per-die Ethernet rate under load) with the
+// loop's instructions: the slack probe (runtime arg 3) showed zero sender slack at 0.27 us per packet.
+// Runtime args: 0 X address, 1 G address, 2 arrival counter address, 3 probe delay, 4 ready counter address,
+//   5/6 the ready target's NoC (x, y) (this link's opposite-direction worker), 7.. NGATE consumer (x, y) pairs,
+//   then the fabric connection.
+#include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+#include "tt_metal/fabric/hw/inc/linear/api.h"
+#include "xag_common.h"
+
+using namespace tt::tt_fabric::linear::experimental;
+using namespace xag;
+
+void kernel_main() {
+    const uint32_t x_addr = get_arg_val<uint32_t>(0);
+    const uint32_t g_addr = get_arg_val<uint32_t>(1);
+    const uint32_t arr_addr = get_arg_val<uint32_t>(2);
+    const uint32_t ring = get_write_ptr(RING_CB);  // fresh program: the CB's base
+    const uint32_t probe_delay = get_arg_val<uint32_t>(3);  // probe: RISC wait cycles per packet (sender slack)
+    const uint32_t rdy_addr = get_arg_val<uint32_t>(4);
+    const uint32_t rdy_x = get_arg_val<uint32_t>(5);
+    const uint32_t rdy_y = get_arg_val<uint32_t>(6);
+    size_t conn_arg = 7 + 2 * NGATE;
+    volatile tt_l1_ptr uint32_t* arr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arr_addr);
+    volatile tt_l1_ptr uint32_t* rdy = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rdy_addr);
+    volatile tt_l1_ptr uint32_t* filled = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_FILLED));
+    volatile tt_l1_ptr uint32_t* freed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_FREED));
+    (void)x_addr;
+
+    auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(conn_arg);
+    conn.open();
+    PacketHeaderPool::reset();
+    volatile PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
+    volatile PACKET_HEADER_TYPE* hdr2 = PacketHeaderPool::allocate_header();
+
+    // 1. ready handshake
+    fabric_unicast_noc_unicast_atomic_inc(
+        &conn, hdr, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(rdy_x, rdy_y, rdy_addr, FAB_NOC), 1, true},
+        1);
+    {
+        DeviceZoneScopedN("XG_RDY");
+        while (*rdy < 1) {
+        }
+    }
+    *rdy = 0;
+
+    const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], arr_addr, FAB_NOC);
+    bool gate_a = !GATES, gate_b = !GATES;
+    auto raise = [&](uint32_t sem_id) {
+        const uint32_t a = get_semaphore(sem_id);
+        for (uint32_t c = 0; c < NGATE; ++c) {
+            const uint32_t x = get_arg_val<uint32_t>(7 + 2 * c), y = get_arg_val<uint32_t>(8 + 2 * c);
+            noc_semaphore_inc(get_noc_addr(x, y, a), 1);
+        }
+    };
+    uint32_t kb_done = 0;  // K blocks of chunk 0's block 1 / 2 whose gate this worker raised
+    // arrivals completing the next gate event (ILV = 2: events 2 kb (A) and 2 kb + 1 (B) of chunk 0's K blocks)
+    uint32_t thr = (ILV == 2 && SEGK == NKB) ? s_na(0) : link_count(PPB0);
+    auto poll_gates = [&]() {
+        if constexpr (RS) {
+            // one gate increment per phase whose packets on this link have all landed. FusedRS1 gives each worker
+            // its own gate id (Spec per_worker, X6): a gate summed over the workers let a fast neighbour's next phase
+            // stand in for the slow neighbour's missing share (DESIGN.md §2.17.X6)
+            while (kb_done < NPH_RS && *arr >= (kb_done + 1) * s_na(0)) {
+                DeviceTimestampedData("XG_GATE_A", kb_done);
+                raise(GATE_SEM_A);
+                ++kb_done;
+            }
+            gate_a = kb_done == NPH_RS;
+            return;
+        }
+        if constexpr (ILV == 2 && SEGK == NKB) {
+            // per K block of chunk 0: gate A when its own-slice share landed, gate B when its forwarded share did
+            const uint32_t a = *arr;
+            while (kb_done < 2 * NKB && a >= thr) {
+                raise((kb_done & 1) ? GATE_SEM_B : GATE_SEM_A);
+                ++kb_done;
+                const uint32_t kb = kb_done >> 1;
+                thr = (kb_done & 1) ? s_seq0(kb) + s_na(kb) + s_nb(kb) : s_seq0(kb) + s_na(kb);
+            }
+            if (kb_done == 2 * NKB && !gate_a) {
+                DeviceTimestampedData("XG_GATE_A", 0);
+                gate_a = gate_b = true;
+            }
+            return;
+        }
+        if (!gate_a) {
+            const uint32_t a = *arr;
+            while (kb_done < NKB && a >= thr) {
+                raise(GATE_SEM_A);
+                ++kb_done;
+                thr = link_count((kb_done + 1) * PPB0);
+            }
+            if (kb_done == NKB) {
+                DeviceTimestampedData("XG_GATE_A", 0);
+                gate_a = true;
+            }
+        }
+        if (!gate_b && *arr >= SEQ1) {
+            DeviceTimestampedData("XG_GATE_B", 0);
+            for (uint32_t n = 0; n < (ILV == 2 ? NKB : 1); ++n) {  // ILV = 2 consumers count slice 3 per K block
+                raise(GATE_SEM_B);
+            }
+            gate_b = true;
+        }
+    };
+
+    DeviceTimestampedData("XG_SEND0", 0);
+    if constexpr (PROBE) {
+        for (uint32_t j = 0; j < NSEQ; ++j) {
+            while (*filled <= j) {
+            }
+            const uint32_t src = ring + (j % NSLOT) * SLOT + POFF;
+            if constexpr (!(MODE & 32)) {
+                noc_async_writes_flushed();
+            }
+            // MODE bit3: plain writes, one fused write + increment (by NA) last; bit4: increments without flush
+            constexpr bool PLAIN = (MODE & 8) != 0;
+            constexpr bool NOFLUSH = (MODE & 16) != 0;
+            const uint64_t dst = safe_get_noc_addr(my_x[0], my_y[0], src, FAB_NOC);
+            constexpr bool STATEFUL = (MODE & 64) != 0;  // header set once, only the address per packet
+            constexpr bool TODRAM = (MODE & 128) != 0;   // scatter the 2 halves to DRAM pages of G (64 pages)
+            constexpr bool L1SCAT = (MODE & 1024) != 0;  // scatter the 2 halves to 2 L1 addresses (receiver: 2 writes)
+            constexpr bool DRAM1 = (MODE & 2048) != 0;   // one 4 KB write to one DRAM bank (pages 8k, 8k + 8)
+            if (probe_delay) {
+                riscv_wait(probe_delay);
+            }
+            if (DRAM1 && PLAIN && j + 1 < NSEQ) {
+                fabric_unicast_noc_unicast_write(
+                    &conn, hdr, src, PKT, tt::tt_fabric::NocUnicastCommandHeader{fab_page_noc(g_addr, (16 * j) & 63)}, 1);
+            } else if (L1SCAT && PLAIN && j + 1 < NSEQ) {
+                fabric_unicast_noc_scatter_write(
+                    &conn, hdr, src, PKT,
+                    tt::tt_fabric::NocUnicastScatterCommandHeader({dst, dst + TB}, {static_cast<uint16_t>(TB)}), 1);
+            } else if (TODRAM && PLAIN && j + 1 < NSEQ) {
+                fabric_unicast_noc_scatter_write(
+                    &conn, hdr, src, PKT,
+                    tt::tt_fabric::NocUnicastScatterCommandHeader(
+                        {fab_page_noc(g_addr, (2 * j) & 63), fab_page_noc(g_addr, (2 * j + 1) & 63)},
+                        {static_cast<uint16_t>(TB)}),
+                    1);
+            } else if (STATEFUL && PLAIN && j + 1 < NSEQ) {
+                if (j == 0) {
+                    fabric_unicast_noc_unicast_write_set_state<UnicastWriteUpdateMask::PayloadSize>(
+                        hdr2, 1, nullptr, PKT);
+                }
+                fabric_unicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::DstAddr>(
+                    &conn, hdr2, src, tt::tt_fabric::NocUnicastCommandHeader{dst});
+            } else if (PLAIN && j + 1 < NSEQ) {
+                fabric_unicast_noc_unicast_write(&conn, hdr, src, PKT, tt::tt_fabric::NocUnicastCommandHeader{dst}, 1);
+            } else {
+                fabric_unicast_noc_fused_unicast_with_atomic_inc(
+                    &conn, hdr, src, PKT,
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, arr_noc, PLAIN ? NSEQ : 1, !NOFLUSH}, 1);
+            }
+            if constexpr (!(MODE & 32)) {
+                noc_async_writes_flushed();
+            }
+            *freed = j + 1;
+        }
+    } else {
+        // X2: the reader built every packet's header in its slot (xag_rd.cpp); per packet the sender waits for the
+        // slot, for packet j - 2's writes to have left L1 (then slots < j - 1 are free), for a router buffer slot, and
+        // ships [header | payload] as one NoC write plus the router's write-pointer update
+        uint32_t slot = ring;
+        const uint32_t ring_end = ring + NSLOT * SLOT;
+        constexpr uint32_t HSZ = sizeof(PACKET_HEADER_TYPE);
+        // NoC write-request count (this RISC's, NIU "non-posted writes sent") that marks packet k's writes as gone
+        uint32_t sent_tgt[4] = {0, 0, 0, 0};
+        auto sent_ge = [](uint32_t tgt) {
+            return static_cast<int32_t>(NOC_STATUS_READ_REG(noc_index, NIU_MST_NONPOSTED_WR_REQ_SENT) - tgt) >= 0;
+        };
+        noc_async_writes_flushed();  // the ready increment has left
+        for (uint32_t j = 0; j < NSEQ; ++j) {
+            if (j == SEQ_PHB) {
+                DeviceTimestampedData("XG_PHB", j);
+            }
+            while (*filled <= j) {
+                if constexpr (GATES) {
+                    poll_gates();
+                }
+            }
+            if (probe_delay) {
+                riscv_wait(probe_delay);  // slack probe (runtime arg 3): RISC cycles added per packet
+            }
+            if (j >= 2) {
+                while (!sent_ge(sent_tgt[(j - 2) & 3])) {
+                }
+                *freed = j - 1;
+            }
+            // the two destination pages (words 2 / 3 of the slot) -> the header's scatter addresses (offset 0 of the
+            // command fields in both the plain and the fused-increment scatter headers)
+            volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+            {
+                const uint64_t a0 = fab_page_noc(g_addr, lc[2]), a1 = fab_page_noc(g_addr, lc[3]);  // X7: NoC1 doors
+                volatile tt_l1_ptr uint32_t* na = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + POFF - HSZ);
+                na[0] = static_cast<uint32_t>(a0);
+                na[1] = static_cast<uint32_t>(a0 >> 32);
+                na[2] = static_cast<uint32_t>(a1);
+                na[3] = static_cast<uint32_t>(a1 >> 32);
+            }
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_non_blocking_from_address(slot + POFF - HSZ, HSZ + PKT);
+            if constexpr (LOCAL_COPY) {
+                if (lc[0] != 0xffffffffu) {
+                    noc_async_write(slot + POFF, page_noc(g_addr, lc[0], noc_index), TB);
+                    noc_async_write(slot + POFF + TB, page_noc(g_addr, lc[1], noc_index), TB);
+                }
+            }
+            sent_tgt[j & 3] = noc_nonposted_writes_num_issued[noc_index];
+            slot += SLOT;
+            if (slot == ring_end) {
+                slot = ring;
+            }
+            if constexpr (GATES) {
+                poll_gates();
+            }
+        }
+        noc_async_writes_flushed();
+        *freed = NSEQ;
+    }
+    // 3. all of this worker's arrivals
+    DeviceTimestampedData("XG_SENT", NSEQ);
+    {
+        DeviceZoneScopedN("XG_TAIL");
+        while (*arr < EXPECT) {
+            if constexpr (GATES) {
+                poll_gates();
+            }
+        }
+    }
+    if constexpr (GATES) {
+        poll_gates();
+    }
+    *arr = 0;
+    conn.close();
+    noc_async_write_barrier();
+    noc_async_atomic_barrier();
+    *filled = 0;
+    *freed = 0;
+}

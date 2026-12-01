@@ -1,0 +1,498 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Port of _mode1d.core_layout / layout (the slice placement) / program_1d (CLK G33 version: DRAM outputs written by
+// the in0 RISC on NoC1 through amm_out_r1.h). Strip weights only (tt-metal's interleaved weight read is not ported).
+
+#include "mode1d_program.hpp"
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <tuple>
+
+#include <tt_stl/assert.hpp>
+
+#include "../amm_hw.hpp"
+#include "../bands/bands_geometry.hpp"
+
+namespace ttnn::experimental::prim::automatmul::mode1d {
+
+using namespace tt::tt_metal;
+
+namespace {
+
+uint32_t cdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+constexpr uint32_t SEM_IN0_S = 0, SEM_IN0_R = 1, SEM_IN1_S = 2, SEM_IN1_R = 3;
+constexpr std::array<int, 14> PHYS_TENSIX_COLS{1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16};
+
+std::vector<int> translated_cols(uint32_t gx) {
+    std::vector<int> c;
+    for (int x = 1; x <= 7; ++x) {
+        c.push_back(x);
+    }
+    for (int x = 10; x < 10 + std::max<int>(0, gx - 7); ++x) {
+        c.push_back(x);
+    }
+    c.resize(std::min<size_t>(c.size(), gx));
+    return c;
+}
+
+MathFidelity fidelity(Fidelity f) {
+    switch (f) {
+        case Fidelity::LoFi: return MathFidelity::LoFi;
+        case Fidelity::HiFi2: return MathFidelity::HiFi2;
+        case Fidelity::HiFi4: return MathFidelity::HiFi4;
+    }
+    return MathFidelity::LoFi;
+}
+
+tt::DataFormat weight_format(WeightDtype d) {
+    switch (d) {
+        case WeightDtype::BF16: return tt::DataFormat::Float16_b;
+        case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
+        case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+    }
+    return tt::DataFormat::Invalid;
+}
+
+CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::DataFormat fmt, uint32_t page) {
+    CBDescriptor d;
+    d.total_size = total;
+    d.core_ranges = cores;
+    CBFormatDescriptor f;
+    f.buffer_index = index;
+    f.data_format = fmt;
+    f.page_size = page;
+    d.format_descriptors.push_back(f);
+    return d;
+}
+
+}  // namespace
+
+std::vector<int> phys_columns(int east_anchor, uint32_t gx) {
+    std::set<int> missing;
+    bool known = false;
+    if (east_anchor == 6) {
+        missing = {7, 14, 16};
+        known = true;
+    } else if (east_anchor == 7) {
+        missing = {14, 15, 16};
+        known = true;
+    }
+    if (known) {
+        std::vector<int> good;
+        for (int c : PHYS_TENSIX_COLS) {
+            if (!missing.contains(c)) {
+                good.push_back(c);
+            }
+        }
+        if (good.size() == gx) {
+            return good;
+        }
+    }
+    if (0 <= east_anchor && east_anchor <= 7) {
+        std::vector<int> west, east;
+        for (int c : PHYS_TENSIX_COLS) {
+            if (c < 9 && static_cast<int>(west.size()) < east_anchor) {
+                west.push_back(c);
+            }
+        }
+        for (int c : PHYS_TENSIX_COLS) {
+            if (c > 9 && east.size() < std::max<size_t>(0, gx - west.size())) {
+                east.push_back(c);
+            }
+        }
+        if (west.size() + east.size() == gx) {
+            west.insert(west.end(), east.begin(), east.end());
+            return west;
+        }
+    }
+    return translated_cols(gx);  // the standard translated map's own columns
+}
+
+std::optional<Placement> place_slices(const WeightLayout& w, const Automatmul1DProgramConfig& cfg) {
+    const uint32_t Nt = w.Nt, pcn = cfg.pcn, gxg = cfg.geo_gx, gyg = cfg.geo_gy;
+    const std::vector<int> px =
+        cfg.phys_x.size() >= gxg ? std::vector<int>(cfg.phys_x.begin(), cfg.phys_x.begin() + gxg)
+                                 : phys_columns(cfg.east_anchor, gxg);
+    auto phys = [&](const Core& c) { return std::pair<int, int>{px[c.first], static_cast<int>(c.second) + 2}; };
+    const uint32_t n = cdiv(Nt, pcn);
+    if (n > gxg * gyg) {
+        return std::nullopt;
+    }
+    // weight segments (c0, width, bank) in column order
+    std::vector<Strip> segs;
+    for (const auto& s : w.strips) {
+        if (s.w) {
+            segs.push_back(s);
+        }
+    }
+    std::stable_sort(segs.begin(), segs.end(), [](const Strip& a, const Strip& b) { return a.c0 < b.c0; });
+    std::vector<uint32_t> major(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
+        bool have = false;
+        std::pair<uint32_t, int> best{};  // (width, -bank)
+        for (const auto& s : segs) {
+            const uint32_t lo = std::max(n0, s.c0), hi = std::min(n1, s.c0 + s.w);
+            if (lo < hi) {
+                const std::pair<uint32_t, int> k{hi - lo, -static_cast<int>(s.bank)};
+                if (!have || k > best) {
+                    best = k;
+                    have = true;
+                }
+            }
+        }
+        major[i] = static_cast<uint32_t>(-best.second);
+    }
+    Placement out;
+    if (cfg.place == Placement1D::Rows) {
+        out.holder.assign(n, Core{UINT32_MAX, UINT32_MAX});
+        for (uint32_t b = 0; b < 8; ++b) {
+            const auto [ex, ey] = bands::EP_NOC0[b];
+            const uint32_t row = std::min<int>(std::max(ey - 2, 0), gyg - 1);
+            std::vector<Core> cores;
+            for (uint32_t x = 0; x < gxg; ++x) {
+                if ((phys({x, row}).first < 9) == (ex == 0)) {
+                    cores.emplace_back(x, row);
+                }
+            }
+            std::stable_sort(cores.begin(), cores.end(),
+                             [&](const Core& a, const Core& c) { return -phys(a).first < -phys(c).first; });
+            std::vector<uint32_t> mine;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (major[i] == b) {
+                    mine.push_back(i);
+                }
+            }
+            if (mine.size() > cores.size()) {
+                return std::nullopt;
+            }
+            for (size_t k = 0; k < mine.size(); ++k) {
+                out.holder[mine[k]] = cores[k];
+            }
+        }
+        uint32_t mx = 0, my = 0;
+        for (const auto& c : out.holder) {
+            mx = std::max(mx, c.first);
+            my = std::max(my, c.second);
+        }
+        out.bx = mx + 1;
+        out.by = my + 1;
+        out.sender = *std::max_element(out.holder.begin(), out.holder.end(), [](const Core& a, const Core& c) {
+            return std::make_pair(a.second, a.first) < std::make_pair(c.second, c.first);
+        });
+        return out;
+    }
+    // core_layout: the bounding box of n cores, row-major
+    const uint32_t gx = std::min(n, gxg), gy = cdiv(n, gx);
+    std::vector<Core> box;
+    for (uint32_t y = 0; y < gy; ++y) {
+        for (uint32_t x = 0; x < gx; ++x) {
+            box.emplace_back(x, y);
+        }
+    }
+    std::vector<Core> work;
+    if (cfg.corner) {
+        work.assign(box.end() - n, box.end());
+        out.sender = work.back();
+    } else {
+        work.assign(box.begin(), box.begin() + n);
+        out.sender = work.front();
+    }
+    out.bx = gx;
+    out.by = gy;
+    if (cfg.place == Placement1D::Near) {
+        auto hops0 = [](std::pair<int, int> s, std::pair<int, int> d) {
+            return ((d.first - s.first) % 17 + 17) % 17 + ((d.second - s.second) % 12 + 12) % 12;
+        };
+        std::vector<std::tuple<int, uint32_t, uint32_t>> pairs;
+        for (uint32_t i = 0; i < n; ++i) {
+            for (uint32_t k = 0; k < work.size(); ++k) {
+                pairs.emplace_back(hops0(bands::EP_NOC0[major[i]], phys(work[k])), i, k);
+            }
+        }
+        std::sort(pairs.begin(), pairs.end());
+        out.holder.assign(n, Core{UINT32_MAX, UINT32_MAX});
+        std::vector<bool> placed(n, false), taken(work.size(), false);
+        for (const auto& [cst, i, k] : pairs) {
+            if (!placed[i] && !taken[k]) {
+                out.holder[i] = work[k];
+                placed[i] = true;
+                taken[k] = true;
+            }
+        }
+    } else {
+        out.holder = work;
+    }
+    return out;
+}
+
+Mode1DProgram build_1d_program(
+    const WeightLayout& w,
+    const Epilogue& epi,
+    const CallIo& io,
+    const std::vector<uint32_t>& w_accessor_ct,
+    const Automatmul1DProgramConfig& cfg) {
+    const uint32_t Mt = cfg.Mt, Kt = w.Kt, Nt = w.Nt, NF = w.Nt;
+    const uint32_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sub_h, sw = cfg.sub_w;
+    const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
+    TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
+    const uint32_t otb = hw::out_tile_bytes(32, epi.fp32_out);
+    const bool pair = hw::is_pair(epi.act);
+    const uint32_t q = pair ? 2 : 1;
+    TT_FATAL(q == 1 || (pcn % 2 == 0 && sw % 2 == 0 && Nt % 2 == 0), "automatmul 1D: SwiGLU needs even blocks");
+    const uint32_t NFo = NF / q, swo = sw / q, pcno = pcn / q;
+    const uint32_t n = cdiv(Nt, pcn);
+    const uint32_t nb = Kt / ibw;
+    const bool l1acc_en = nb > 2;
+    const auto plc = place_slices(w, cfg);
+    TT_FATAL(plc.has_value(), "automatmul 1D: the slices do not fit the placement");
+    const auto& holder = plc->holder;
+    const Core snd = plc->sender;
+    const uint32_t gx = plc->bx, gy = plc->by;
+    std::vector<Core> work = holder;
+    std::stable_sort(work.begin(), work.end(), [](const Core& a, const Core& b) {
+        return std::make_pair(a.second, a.first) < std::make_pair(b.second, b.first);
+    });
+    TT_FATAL(n >= 2 && gx <= w.gx && gy <= w.gy, "automatmul 1D: n={} box {}x{}", n, gx, gy);
+    auto noc0 = [&](const Core& c) {
+        const auto& v = w.co.at(c);
+        return std::array<uint32_t, 2>{v[0], v[1]};
+    };
+    std::vector<Core> box_cores;
+    for (uint32_t y = 0; y < gy; ++y) {
+        for (uint32_t x = 0; x < gx; ++x) {
+            box_cores.emplace_back(x, y);
+        }
+    }
+    const CoreRangeSet box = hw::rects_crs(box_cores);
+    const CoreRangeSet work_crs = hw::rects_crs(work);
+    std::vector<Core> recv;
+    for (const auto& c : work) {
+        if (c != snd) {
+            recv.push_back(c);
+        }
+    }
+    const uint32_t last_bw = Nt - (n - 1) * pcn;
+    const uint32_t last_nz_sb_w = cdiv(last_bw, sw);
+    const uint32_t last_sb_w = last_bw % sw ? last_bw % sw : sw;
+    const uint32_t skip_sub_addr = otb * (sw - last_sb_w) / q;
+    const uint32_t skip_w = (sw * sh) * (pcn / sw - last_nz_sb_w) / q;
+
+    std::vector<uint32_t> in0_s_ct{1, Kt, ibw, Mt * Kt, ibw, Mt, Mt * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
+                                   n - 1, gx * gy - 1, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+    const std::vector<uint32_t> in0_r_ct{ibw * Mt, nb, 1, 1, SEM_IN0_S, SEM_IN0_R, 1, 0};
+    std::vector<uint32_t> in1_ct{1,      NF,      ibw * NF, pcn,      pcn,       ibw, pcn * ibw, nb,       1,  1,
+                                 SEM_IN1_S, SEM_IN1_R, 0,  0,        Kt * NF,   1,   1,         0,        0,  1,
+                                 NFo,    swo,     sh * NFo, pcno,     Mt * NFo,  swo, sh,        swo * sh, Mt * NFo,
+                                 0,      0,       0,        0};
+    in1_ct.insert(in1_ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
+    in1_ct.insert(in1_ct.end(), {0, 0});
+    in1_ct.insert(in1_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    const std::vector<uint32_t> comp_ct{ibw, Mt / sh, Mt * ibw, sh * ibw, pcn / sw, pcn * ibw, pcn, nb, 1,
+                                        1,   sh,      sw,       sh * sw,  1,        Mt * pcn,  0,   0,  0};
+
+    const uint32_t waddr = io.w_addr;
+    std::vector<Strip> by_c0 = w.strips;
+    std::stable_sort(by_c0.begin(), by_c0.end(), [](const Strip& a, const Strip& b) { return a.c0 < b.c0; });
+    std::vector<std::vector<uint32_t>> segs;
+    uint32_t maxseg = 0;
+    const bool il = cfg.w_interleaved;  // tt-metal's interleaved read: the tensor accessor, natural output order
+    TT_FATAL(!il || (w.out_perm && cfg.nslot1 <= 2), "automatmul 1D: interleaved reads need an in-place interleaved "
+             "weight and nslot1 <= 2");
+    for (uint32_t i = 0; i < n && !il; ++i) {
+        const uint32_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
+        std::vector<uint32_t> seg{0};
+        uint32_t tot = 0;
+        for (const auto& s : by_c0) {
+            const uint32_t lo = std::max(n0, s.c0), hi = std::min(n1, s.c0 + s.w);
+            if (s.w && lo < hi) {
+                seg.insert(seg.end(), {s.bank, waddr + (s.off_tiles + lo - s.c0) * w.tb,
+                                       s.row_stride ? s.row_stride : s.w * w.tb, hi - lo});
+                tot += hi - lo;
+            }
+        }
+        TT_FATAL(tot == n1 - n0, "automatmul 1D: strip segments do not cover a slice");
+        seg[0] = (seg.size() - 1) / 4;
+        maxseg = std::max(maxseg, seg[0]);
+        segs.push_back(std::move(seg));
+    }
+    hw::Defines in1_def{{"SKIP_MCAST", "1"}};
+    if (!il) {
+        in1_def.insert(in1_def.end(), {{"IN1_STRIPS", "1"}, {"IN1_MAXSEG", std::to_string(maxseg)},
+                                       {"IN1_NSLOT", std::to_string(nslot1)}});
+        // strip_vcmap: wstream's static request VC per bank (bank & 3), 2 bits per bank
+        uint32_t vcmap = 0;
+        for (uint32_t b = 0; b < 8; ++b) {
+            vcmap += (b & 3) << (2 * b);
+        }
+        in1_def.emplace_back("AMM_IN1_VCMAP", std::to_string(vcmap));
+        if (w.kt8) {
+            in1_def.emplace_back("IN1_KPERM", std::to_string(w.kt8));
+            in1_def.emplace_back("IN1_KPERM_R", std::to_string(w.kr));
+        }
+        if (w.out_perm) {
+            in1_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
+        }
+    }
+    in1_def.emplace_back("AMM_OUT_WFLUSH", "1");  // out_wflush() default
+    const uint32_t o_dram = io.out_l1 ? 0 : 1;
+    const bool wr_r1 = o_dram != 0;  // out_noc1(): DRAM outputs written on NoC1 by the in0 RISC
+    hw::Defines ow_def;
+    if (wr_r1) {
+        in1_def.emplace_back("AMM_OUT_R1", "1");
+        ow_def = {{"AMM_OW_NF", std::to_string(NFo)}, {"AMM_OW_SW", std::to_string(swo)},
+                  {"AMM_OW_SH", std::to_string(sh)},  {"AMM_OW_TB", std::to_string(otb)},
+                  {"AMM_OW_DRAM", std::to_string(o_dram)}};
+        if (w.out_perm && !il) {  // N14: the interleaved read comes out in natural column order
+            ow_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
+        }
+    }
+
+    Mode1DProgram out;
+    std::map<Core, std::vector<uint32_t>> rt_s, rt_r, rt_1;
+    const auto st = noc0({gx - 1, gy - 1}), en = noc0({0, 0});
+    rt_s[snd] = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+    out.io_slots.push_back({0, snd, 0, 0, 0});
+    const auto sn = noc0(snd);
+    for (const auto& c : recv) {
+        rt_r[c] = {sn[0], sn[1]};
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const Core c = holder[i];
+        std::vector<uint32_t> args{waddr, pcn * i, 0, 0, 0, 0, 0, io.out_addr, pcno * i};
+        const std::vector<uint32_t> wpad =
+            i == n - 1 ? std::vector<uint32_t>{last_bw, Mt / sh, sh, 0, pcn / sw, last_nz_sb_w, last_sb_w / q,
+                                               skip_sub_addr, skip_w}
+                       : std::vector<uint32_t>{pcn, Mt / sh, sh, 0, pcn / sw, pcn / sw, swo, 0, 0};
+        args.insert(args.end(), wpad.begin(), wpad.end());
+        args.insert(args.end(), {0, 0, 1});
+        const uint32_t seg_base = args.size();
+        if (!il) {
+            args.insert(args.end(), segs[i].begin(), segs[i].end());
+            args.resize(args.size() + 4 * maxseg - (segs[i].size() - 1), 0);
+        }
+        rt_1[c] = args;
+        out.io_slots.push_back({1, c, 7, 2, 0});
+        out.io_slots.push_back({1, c, 0, 1, 0});
+        for (uint32_t s = 0; !il && s < segs[i][0]; ++s) {
+            const uint32_t idx = seg_base + 1 + 4 * s + 1;
+            out.io_slots.push_back({1, c, idx, 1, args[idx] - waddr});
+        }
+        if (wr_r1) {
+            const std::vector<uint32_t> wa{io.out_addr, pcno * i, wpad[1], wpad[2], wpad[3],
+                                           wpad[5],     wpad[6],  wpad[7], wpad[8]};
+            if (c == snd) {
+                auto& r = rt_s[c];
+                r = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+                r.insert(r.end(), wa.begin(), wa.end());
+                out.io_slots.push_back({0, c, 8, 2, 0});
+            } else {
+                auto& r = rt_r[c];
+                r = {sn[0], sn[1]};
+                r.insert(r.end(), wa.begin(), wa.end());
+                out.io_slots.push_back({2, c, 2, 2, 0});
+            }
+        }
+    }
+    auto to_rt = [](const std::map<Core, std::vector<uint32_t>>& m) {
+        KernelDescriptor::RuntimeArgs r;
+        for (const auto& [c, v] : m) {
+            r.emplace_back(CoreCoord{c.first, c.second}, v);
+        }
+        return r;
+    };
+    auto dm = [](DataMovementProcessor p, NOC nn) { return DataMovementConfigDescriptor{.processor = p, .noc = nn}; };
+    const std::string kdir = io.kernel_dir;
+    auto& pd = out.program;
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + (cfg.in0_amm ? (wr_r1 ? "/in0s_wr.cpp" : "/mm2d_in0_sender.cpp")
+                                              : (wr_r1 ? "/in0s_tt_wr.cpp" : "/tt_mm2d_in0_sender.cpp"));
+        k.core_ranges = hw::rects_crs({snd});
+        k.compile_time_args = in0_s_ct;
+        if (cfg.in0_amm) {
+            k.compile_time_args.push_back(io.in_l1 ? 0 : 1);
+        } else {
+            k.compile_time_args.insert(k.compile_time_args.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+            k.compile_time_args.insert(k.compile_time_args.end(), {0, 0, 0});
+        }
+        k.runtime_args = to_rt(rt_s);
+        k.defines = {{"IN0_NSLOT", std::to_string(nslot0)}};
+        k.defines.insert(k.defines.end(), ow_def.begin(), ow_def.end());
+        k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
+        if (wr_r1) {
+            k.named_compile_time_args.emplace_back("cb_out", 4);
+        }
+        k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_in1_sender_writer.cpp";
+        k.core_ranges = work_crs;
+        k.compile_time_args = in1_ct;
+        k.runtime_args = to_rt(rt_1);
+        k.defines = in1_def;
+        k.named_compile_time_args = {{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}, {"cb_sparsity", 7}, {"num_active", 0}};
+        k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + (wr_r1 ? "/in0r_wr.cpp" : "/tt_mm2d_in0_receiver.cpp");
+        k.core_ranges = hw::rects_crs(recv);
+        k.compile_time_args = in0_r_ct;
+        k.runtime_args = to_rt(rt_r);
+        k.defines = ow_def;
+        k.named_compile_time_args = {{"cb_in0", 0}};
+        if (wr_r1) {
+            k.named_compile_time_args.emplace_back("cb_out", 4);
+        }
+        k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        ComputeConfigDescriptor cc;
+        cc.math_fidelity = fidelity(w.fidelity);
+        cc.fp32_dest_acc_en = true;
+        cc.dst_full_sync_en = false;
+        cc.math_approx_mode = false;
+        cc.unpack_to_dest_mode.assign(64, UnpackToDestMode::Default);
+        cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_compute.cpp";
+        k.core_ranges = work_crs;
+        k.compile_time_args = comp_ct;
+        k.defines = {{"FP32_DEST_ACC_EN", "1"}};
+        if (l1acc_en) {
+            k.defines.emplace_back("PACKER_L1_ACC", "1");
+        }
+        k.defines.emplace_back("AMM_FAST_MM", "1");
+        const auto ad = hw::act_defines(epi.act, 0);
+        k.defines.insert(k.defines.end(), ad.begin(), ad.end());
+        k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
+                                     {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
+        k.config = cc;
+        pd.kernels.push_back(std::move(k));
+    }
+    const tt::DataFormat out_fmt = epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    pd.cbs.push_back(cb(Mt * ibw * nslot0 * 2048, box, 0, tt::DataFormat::Float16_b, 2048));
+    pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb));
+    pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb));
+    pd.cbs.push_back(cb(Mt * pcn * 4096, box, 5, tt::DataFormat::Float32, 4096));
+    for (uint32_t i = 0; i < 4; ++i) {
+        SemaphoreDescriptor s;
+        s.id = i;
+        s.core_ranges = box;
+        s.initial_value = 0;
+        pd.semaphores.push_back(s);
+    }
+    return out;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::mode1d

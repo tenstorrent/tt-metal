@@ -1,0 +1,108 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// First-principles time model of the 2D multicast program (port of _cost2d.py: simulate, estimate, lower_bound,
+// candidates, choose, plan / _plan) and _mm2d.plan_2d's entry. The block-by-block max-plus recursion with the in0 /
+// in1 sender loops (read-ahead, early in1 issue, prefetch split), compute, the output writers, the steady-state jump,
+// the in0 duty fixed point and the AICLK fixed point. Constants are _cost2d.C at their defaults with AMM_2D_NOC on
+// (mechanism-derived multicast / issue terms from _noc); pricing options that program_2d does not build (in0_pos east,
+// in0_n 2, first_split, in1_place, in0_order mc_first, the split writer) are not ported.
+
+#pragma once
+
+#include "dispatch.hpp"
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace ttnn::experimental::prim::automatmul::cost2d {
+
+// one program_2d configuration (the cfg dict of _cost2d.candidates, plus bounded_candidates' Nt_full / nt0)
+struct Cfg {
+    uint32_t grid_x = 1, grid_y = 1;  // cfg["grid"]
+    uint32_t pcm = 1, pcn = 1, ibw = 1, sh = 1, sw = 1;
+    bool pad = false, read_ahead = false, in0_amm = false;
+    uint32_t Mt = 0, Nt = 0, budget = 1400 * 1024, cores = 1;
+    bool l1acc = false;
+    std::optional<double> oscale;   // epilogue keys, present only when not the default
+    std::optional<uint32_t> ocb;
+    uint32_t rem = 0;
+    bool tr = false;
+    uint32_t nob = 1, nobw = 1;  // output blocks per core along M / N
+    uint32_t Nt_full = 0, nt0 = 0;
+    double osc() const { return oscale.value_or(1.0); }
+    uint32_t ocbv() const { return ocb.value_or(2048); }
+};
+
+struct Terms {
+    double f = 0, rho = 0, fill = 0, compute = 0, exp_in0 = 0, exp_in1 = 0, out_tail = 0, busy = 0, period = 0;
+    uint32_t cores = 0, nb = 0, nslot0 = 0, nslot1 = 0, nob = 1;
+    dispatch::Terms disp;  // TRC: reported (estimate fills it at the solved clock), not in the price
+};
+
+struct Io {
+    bool din = true, dout = true;  // input / output in DRAM (_cost2d._io)
+};
+
+// candidate filters and output pricing (_mm2d._cand_kw + AutoMatmulWeight.epi_kw)
+struct CandKw {
+    bool pair = false;
+    double oscale = 1.0;
+    uint32_t ocb = 2048;
+    bool rem = true, tr = false, tr_only = false;
+    uint32_t nob = 1, nob_min = 1, nobw = 1;
+    uint32_t ibw_only = 0;  // candidates' ibw_only (0: None): only this K block (also above the cap)
+    bool amm_only = false;  // candidates' in0s=("amm",) (_ccl.plan_2d: the fused programs extend automatmul's sender)
+};
+
+std::vector<Cfg> candidates(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,
+    uint32_t budget, const CandKw& kw);
+std::pair<double, Terms> simulate(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t w_tb, const std::string& fid, const Cfg& cfg, Io io, double f,
+    const std::string& dtype, double rho, double act_cyc);
+// f_at (X9): price at this AICLK instead of the program's own clock fixed point
+std::pair<double, Terms> estimate(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, const Cfg& cfg, Io io,
+    uint32_t w_tb, double f_lo, double act_cyc, std::optional<double> f_at = std::nullopt);
+// TRC: (config destination rectangles, kernel-group rectangles) of program_2d and its dispatch terms at AICLK f
+std::pair<int64_t, int64_t> dispatch_rects_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg);
+dispatch::Terms dispatch_terms_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg, double f, int64_t calls = 10);
+// busy core-cycle equivalents per DRAM / NoC-only byte (C["DRAM_CYC_PER_B"], C["NOC_CYC_PER_B"])
+double dram_cyc_per_b();
+double noc_cyc_per_b();
+// clocked=false: the bound at F_MAX; with_clock: also the clock at the bound's activity
+std::pair<double, double> lower_bound(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
+    const std::string& dtype, bool clocked = true);
+double period(double span, uint32_t cores);
+
+struct Choice {
+    double t = 0;
+    Cfg cfg;
+    Terms terms;
+};
+std::optional<Choice> choose(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, uint32_t Nt_full, uint32_t nt0,
+    std::optional<double> bound, double act_cyc, const CandKw& kw);
+
+struct Chunk {
+    Cfg cfg;
+    uint32_t mt0 = 0, nt0 = 0, Mt = 0, Nt = 0;
+    double t_us = 0;
+    Terms terms;
+};
+// _cost2d.plan (and _mm2d.plan_2d's call): -> (t_us, chunks) or nullopt
+std::optional<std::pair<double, std::vector<Chunk>>> plan(
+    uint32_t K, uint32_t N, uint32_t M, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, std::optional<double> bound, double act_cyc,
+    uint32_t m_mult, CandKw kw);
+
+}  // namespace ttnn::experimental::prim::automatmul::cost2d

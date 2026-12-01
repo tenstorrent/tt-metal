@@ -1,0 +1,300 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "automatmul.hpp"
+
+#include <atomic>
+
+#include <tt_stl/assert.hpp>
+
+#include "ttnn/tensor/tensor_ops.hpp"
+#include "device/amm_hw.hpp"
+#include "device/l1s/l1s_geometry.hpp"
+
+namespace ttnn::experimental::automatmul {
+
+namespace {
+std::atomic<uint64_t> g_generation{1};
+}  // namespace
+
+uint64_t generation() { return g_generation.load(std::memory_order_relaxed); }
+void bump_generation() { g_generation.fetch_add(1, std::memory_order_relaxed); }
+
+CallKey make_key(
+    const Tensor& a,
+    const std::optional<tt::tt_metal::MemoryConfig>& out_mc,
+    bool preallocated,
+    const std::string& activation,
+    const std::optional<tt::tt_metal::DataType>& out_dtype) {
+    const auto& spec = a.tensor_spec();
+    return CallKey{
+        .shape = a.logical_shape(),
+        .dtype = a.dtype(),
+        .layout = a.layout(),
+        .tile_h = spec.tile().get_height(),
+        .a_mc = a.memory_config(),
+        .out_mc = out_mc,
+        .preallocated = preallocated,
+        .activation = activation,
+        .out_dtype = out_dtype};
+}
+
+Tensor launch(
+    const Tensor& a,
+    const Tensor& w,
+    const LaunchSpecs& launches,
+    const tt::tt_metal::TensorSpec& out_spec,
+    const std::optional<Tensor>& output) {
+    TT_FATAL(!launches.empty(), "automatmul: a planned call has at least one program");
+    Tensor out = output.has_value() ? *output : ttnn::create_device_tensor(out_spec, a.device());
+    for (const auto& spec : launches) {
+        ttnn::prim::automatmul_launch(a, w, out, *spec);
+    }
+    return out;
+}
+
+tt::tt_metal::TensorSpec bands_output_spec(
+    const Tensor& a,
+    const ttnn::experimental::prim::automatmul::WeightLayout& w,
+    const ttnn::experimental::prim::automatmul::Epilogue& epi,
+    uint32_t plan_tile_h,
+    tt::tt_metal::BufferType out_buffer) {
+    namespace hw = ttnn::experimental::prim::automatmul::hw;
+    ttnn::Shape shape = a.logical_shape();
+    shape[shape.rank() - 1] = hw::is_pair(epi.act) ? w.n_half : w.N;
+    const uint32_t th = std::max(plan_tile_h, a.tensor_spec().tile().get_height());
+    using namespace tt::tt_metal;
+    return TensorSpec(
+        shape,
+        TensorLayout(
+            epi.fp32_out ? DataType::FLOAT32 : DataType::BFLOAT16,
+            PageConfig(Layout::TILE, Tile({th, 32})),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, out_buffer)));
+}
+
+Tensor automatmul_bands(
+    const Tensor& a,
+    const Tensor& w,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const ttnn::experimental::prim::automatmul::AutomatmulBandsProgramConfig& config,
+    const std::optional<std::string>& activation,
+    bool fp32_out,
+    tt::tt_metal::BufferType out_buffer,
+    std::optional<uint32_t> cb_room,
+    const std::string& kernel_dir,
+    const std::optional<Tensor>& output,
+    bool arg_tables) {
+    namespace prim = ttnn::experimental::prim::automatmul;
+    prim::NativeLaunch L;
+    L.config = config;
+    L.weight = layout;
+    L.weight_hash = layout->content_hash();
+    L.epi.fp32_out = fp32_out;
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.cb_room = cb_room;
+    L.kernel_dir = kernel_dir;
+    L.arg_tables = arg_tables;
+    Tensor out = output.has_value()
+                     ? *output
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, config.tile_h, out_buffer), a.device());
+    return ttnn::prim::automatmul_native_launch(a, w, out, L);
+}
+
+Tensor automatmul_2d(
+    const Tensor& a,
+    const Tensor& w,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const std::vector<ttnn::experimental::prim::automatmul::Automatmul2DChunk>& chunks,
+    const std::optional<std::string>& activation,
+    bool fp32_out,
+    tt::tt_metal::BufferType out_buffer,
+    std::optional<uint32_t> cb_room,
+    const std::string& kernel_dir,
+    const std::optional<Tensor>& output,
+    bool arg_tables) {
+    namespace prim = ttnn::experimental::prim::automatmul;
+    TT_FATAL(!chunks.empty(), "automatmul 2D: no chunks");
+    prim::NativeLaunch L;
+    L.weight = layout;
+    L.weight_hash = layout->content_hash();
+    L.epi.fp32_out = fp32_out;
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.cb_room = cb_room;
+    L.kernel_dir = kernel_dir;
+    L.arg_tables = arg_tables;
+    Tensor out = output.has_value()
+                     ? *output
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
+    for (const auto& ch : chunks) {  // consecutive programs into one output (as the Python op runs them)
+        L.config = ch;
+        ttnn::prim::automatmul_native_launch(a, w, out, L);
+    }
+    return out;
+}
+
+Tensor automatmul_mlp(
+    const Tensor& a,
+    const Tensor& w_gu,
+    const Tensor& w_dn,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout_gu,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout_dn,
+    const ttnn::experimental::prim::automatmul::AutomatmulMlpProgramConfig& config,
+    tt::tt_metal::BufferType out_buffer,
+    const std::string& kernel_dir,
+    const std::optional<Tensor>& output,
+    bool arg_tables) {
+    namespace prim = ttnn::experimental::prim::automatmul;
+    using namespace tt::tt_metal;
+    prim::NativeLaunch L;
+    L.config = config;
+    L.weight = layout_gu;
+    L.weight_hash = layout_gu->content_hash();
+    L.weight2 = layout_dn;
+    L.weight2_hash = layout_dn->content_hash();
+    L.kernel_dir = kernel_dir;
+    L.arg_tables = arg_tables;
+    const uint32_t th = a.tensor_spec().tile().get_height();
+    ttnn::Shape hshape = a.logical_shape();
+    hshape[hshape.rank() - 1] = layout_gu->n_half;
+    Tensor hidden = ttnn::create_device_tensor(
+        TensorSpec(
+            hshape,
+            TensorLayout(
+                DataType::BFLOAT16,
+                PageConfig(Layout::TILE, Tile({th, 32})),
+                MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1))),
+        a.device());
+    Tensor out = output.has_value()
+                     ? *output
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout_dn, prim::Epilogue{}, 32, out_buffer), a.device());
+    Tensor y = ttnn::prim::automatmul_native_launch(a, w_gu, out, L, w_dn, hidden);
+    hidden.deallocate(true);  // as _mlp._run_fused: the hidden activation lives for the call only
+    return y;
+}
+
+Tensor automatmul_1d(
+    const Tensor& a,
+    const Tensor& w,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const ttnn::experimental::prim::automatmul::Automatmul1DProgramConfig& config,
+    const std::optional<std::string>& activation,
+    bool fp32_out,
+    tt::tt_metal::BufferType out_buffer,
+    std::optional<uint32_t> cb_room,
+    const std::string& kernel_dir,
+    const std::optional<Tensor>& output,
+    bool arg_tables) {
+    namespace prim = ttnn::experimental::prim::automatmul;
+    prim::NativeLaunch L;
+    L.config = config;
+    L.weight = layout;
+    L.weight_hash = layout->content_hash();
+    L.epi.fp32_out = fp32_out;
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.cb_room = cb_room;
+    L.kernel_dir = kernel_dir;
+    L.arg_tables = arg_tables;
+    Tensor out = output.has_value()
+                     ? *output
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
+    return ttnn::prim::automatmul_native_launch(a, w, out, L);
+}
+
+Tensor automatmul_rows(
+    const Tensor& a,
+    const Tensor& w,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const ttnn::experimental::prim::automatmul::AutomatmulRowsProgramConfig& config,
+    const std::optional<std::string>& activation,
+    bool fp32_out,
+    tt::tt_metal::BufferType out_buffer,
+    std::optional<uint32_t> cb_room,
+    const std::string& kernel_dir,
+    const std::optional<Tensor>& output,
+    bool arg_tables) {
+    namespace prim = ttnn::experimental::prim::automatmul;
+    prim::NativeLaunch L;
+    L.config = config;
+    L.weight = layout;
+    L.weight_hash = layout->content_hash();
+    L.epi.fp32_out = fp32_out;
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.cb_room = cb_room;
+    L.kernel_dir = kernel_dir;
+    L.arg_tables = arg_tables;
+    Tensor out = output.has_value()
+                     ? *output
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
+    return ttnn::prim::automatmul_native_launch(a, w, out, L);
+}
+
+Tensor automatmul_gather(
+    const Tensor& a,
+    const Tensor& w,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const ttnn::experimental::prim::automatmul::AutomatmulGatherProgramConfig& config,
+    const std::optional<std::string>& activation,
+    bool fp32_out,
+    const tt::tt_metal::MemoryConfig& out_mc,
+    std::optional<uint32_t> cb_room,
+    const std::string& kernel_dir,
+    const std::optional<Tensor>& output,
+    bool arg_tables) {
+    namespace prim = ttnn::experimental::prim::automatmul;
+    prim::NativeLaunch L;
+    L.config = config;
+    L.weight = layout;
+    L.weight_hash = layout->content_hash();
+    L.epi.fp32_out = fp32_out;
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.cb_room = cb_room;
+    L.kernel_dir = kernel_dir;
+    L.arg_tables = arg_tables;
+    Tensor out = [&]() {
+        if (output.has_value()) {
+            return *output;
+        }
+        const uint32_t th = config.bands.tile_h;
+        const auto& sh = a.logical_shape();
+        const uint32_t Mt = (sh[sh.rank() - 2] + th - 1) / th;
+        const uint32_t out_Nt = prim::hw::is_pair(L.epi.act) ? layout->Nt / 2 : layout->Nt;
+        auto spec = bands_output_spec(a, *layout, L.epi, th, out_mc.buffer_type());
+        if (out_mc.memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
+            const auto mc = prim::l1s::default_out_mc(
+                a.memory_config(), out_mc, layout->Kt, out_Nt, Mt, th, layout->gx, layout->gy);
+            spec = tt::tt_metal::TensorSpec(
+                spec.logical_shape(),
+                tt::tt_metal::TensorLayout(
+                    spec.data_type(), tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE, tt::tt_metal::Tile({th, 32})),
+                    mc));
+        }
+        return ttnn::create_device_tensor(spec, a.device());
+    }();
+    return ttnn::prim::automatmul_native_launch(a, w, out, L);
+}
+
+std::optional<Tensor> Handle::run(
+    const Tensor& a,
+    const Tensor& w,
+    const std::optional<tt::tt_metal::MemoryConfig>& out_mc,
+    const std::string& activation,
+    const std::optional<tt::tt_metal::DataType>& out_dtype,
+    const std::optional<Tensor>& output) {
+    const CallKey key = make_key(a, out_mc, output.has_value(), activation, out_dtype);
+    const uint64_t gen = generation();
+    for (const auto& e : entries_) {
+        if (e.generation == gen && e.key == key) {
+            return launch(a, w, e.launches, e.out_spec, output);
+        }
+    }
+    return std::nullopt;
+}
+
+void Handle::insert(CallKey key, LaunchSpecs launches, tt::tt_metal::TensorSpec out_spec) {
+    const uint64_t gen = generation();
+    std::erase_if(entries_, [&](const Entry& e) { return e.generation != gen || e.key == key; });
+    entries_.push_back(Entry{std::move(key), gen, std::move(launches), std::move(out_spec)});
+}
+
+}  // namespace ttnn::experimental::automatmul

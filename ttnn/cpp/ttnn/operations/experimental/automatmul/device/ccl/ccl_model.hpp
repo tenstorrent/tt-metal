@@ -1,0 +1,205 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// The fused collectives' planning and pricing (port of _ccl.py's device-free part, X8 state): the ring's worker
+// placement (free_cores, distinct_row_cores, rx_door_links, choose_workers), the 2D plans of the fused programs
+// (plan_2d), and the path prices (price_ag, price_rs, price_rsd, rs_prices) with their choices (choose_ag, choose_rs).
+// Inputs that come from the mesh on device (the Ethernet channel of each (die, direction, link), the link count) are
+// a RingGeo, so the parity harness (parity/ccl_ref.py, cpp/ccl_replay.cpp) runs them without one.
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "../automatmul_weight_layout.hpp"
+#include "../model/cost2d.hpp"
+#include "../model/cost_bands.hpp"
+#include "../model/noc.hpp"
+#include "../model/planner.hpp"
+
+namespace ttnn::experimental::prim::automatmul::ccl {
+
+inline constexpr uint32_t N = 4;  // dies on the ring
+inline constexpr uint32_t ILV = 2;
+inline constexpr uint32_t SEGK_MIN_PKTS = 48;
+inline constexpr uint32_t GATE_BASE = 4, RS_GATE = 4, RS_CB = 8, STASH_CB = 12, RS1_MIN_BLOCKS = 4;
+inline constexpr uint32_t WORKER_SEM_BASE = 7;
+inline constexpr double XRD_LOOP_US = 0.126;
+inline constexpr double XRD_RD_ISSUE_US = 0.10, XRD_RD_NOC1_US = 0.11, XRD_RD_NOC0_US = 0.006, XRD_SND_US = 0.17;
+inline constexpr double XRS_SND_US = 0.19, XRS_RD_US = 0.19;
+inline constexpr std::array<double, 2> XRS_RET_US{0.021, 0.026};
+inline constexpr double T_PKT_US = 0.227, T0_US = 4.0, T_LOC_US = 0.08;
+// X9: FusedAG's workers (gather mode) priced with the gather's own loops
+inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
+inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
+// X9: the worker / fabric constants are cycles timed at F_LOOP_GHZ: at AICLK f each takes us x F_LOOP_GHZ / f; the call's
+// clock is the TDP contour's at the activity of its matmul (CLK_WINDOW "matmul")
+inline constexpr double F_LOOP_GHZ = 1.35;
+inline constexpr bool CLK_WINDOW_MATMUL = true;
+inline constexpr double WR_DOOR_CYC = 45.8;  // _mode1d.WR_DOOR_CYC (a DRAM door ingests one 2 KB write per 45.8 AICLK)
+inline constexpr std::array<uint32_t, 3> XRD_CBS{24, 25, 26};
+inline constexpr uint32_t XRD_NSP = 24, XRD_DEPTH = 8, XRD_NSO = 8;
+inline constexpr uint32_t L1_CB_BUDGET_2D = 1400 * 1024;
+inline constexpr double INF = std::numeric_limits<double>::infinity();
+inline constexpr std::pair<uint32_t, uint32_t> GRID{11, 9};  // the fused programs' matmul grid (row 9 left free)
+
+// The ring as the model needs it: links per neighbour pair, the Ethernet channel of each (die, dir, link) (dir 0
+// forward r -> r + 1, 1 backward), the full worker grid.
+struct RingGeo {
+    uint32_t L = 2;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int> eth;
+    uint32_t fx = 11, fy = 10;
+};
+
+std::vector<uint32_t> ring_order(uint32_t r);
+uint32_t default_kbw(uint32_t Ktl, uint32_t cap = 12);
+std::vector<uint32_t> divisors(uint32_t n, uint32_t cap = 40);  // _ccl._divisors
+
+// worker cores
+std::vector<Core> free_cores(std::pair<uint32_t, uint32_t> used, std::pair<uint32_t, uint32_t> full, uint32_t n);
+std::optional<std::vector<Core>> distinct_row_cores(
+    std::pair<uint32_t, uint32_t> used, std::pair<uint32_t, uint32_t> full, uint32_t n);
+std::set<noc::Link> rx_door_links(const RingGeo& g, uint32_t r);
+
+struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the decoupled RS's XRD_*)
+    double snd_us = XRD_SND_US, rd_us = XRD_RD_ISSUE_US;
+    std::array<double, 2> ret_us{XRD_RD_NOC0_US, XRD_RD_NOC1_US};
+    static LoopCosts rs1() { return {XRS_SND_US, XRS_RD_US, XRS_RET_US}; }
+    static LoopCosts ag() { return {XAG_SND_US, XAG_RD_US, XAG_RET_US}; }
+};
+struct PlaceRow {
+    std::string place;  // "row" | "rows"
+    int noc = 0;
+    double t_pkt = 0, t_pair = 0, hook = 0;  // rounded to 4 places, as the Python table
+    bool shared = false;
+    std::vector<Core> cores;
+};
+struct Placement {
+    std::vector<Core> cores;
+    int noc = 1;
+    double t_pair = 0;
+    std::vector<PlaceRow> table;
+};
+// exclude: (place, noc) pairs never chosen (no debug hooks in the C++ op)
+Placement choose_workers(
+    const RingGeo& g, const cost::Geometry& geo, std::pair<uint32_t, uint32_t> used, uint32_t L, const LoopCosts& lc,
+    const std::vector<std::pair<std::string, int>>& exclude = {}, double loop_us = XRD_LOOP_US, double f_ghz = 1.35);
+
+// the 2D plans of the fused programs (_ccl.plan_2d; the weight's epilogue in epi, cb_room None)
+struct Plan2D {
+    double t = 0;
+    std::vector<cost2d::Chunk> chunks;
+};
+struct Plan2DArgs {
+    std::pair<uint32_t, uint32_t> grid = GRID;
+    std::vector<uint32_t> ibws;
+    std::optional<uint32_t> ocb;
+    uint32_t min_blocks = 1;
+    std::optional<uint32_t> Nt;
+    bool rem = true;
+    uint32_t m_mult = 1;
+};
+std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a);
+// _mm2d._cfg_out's rounded terms of a chunk (what the RS prices read)
+struct RTerms {
+    double t_us = 0, fill = 0, out_tail = 0;
+};
+RTerms rounded_terms(const cost2d::Chunk& c);
+
+// prices
+uint32_t gather_stream_packets(uint32_t Mt, uint32_t Ktl, uint32_t L);
+std::vector<uint32_t> gate_arrivals(
+    uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t rows0, uint32_t L, std::optional<uint32_t> segk = std::nullopt);
+double tt_rs_us(uint32_t S);
+double split_us(double t_amm, uint32_t S);
+std::pair<uint64_t, uint64_t> rs_phase_bytes(const WeightLayout& w, uint32_t Nb, uint32_t Mt, bool stash, uint32_t rs_reads = 3);
+// X9: rs_phase_bytes split into ((read, write) of phase 0, (read, write) of the later phases)
+std::pair<std::pair<uint64_t, uint64_t>, std::pair<uint64_t, uint64_t>> rs_phase_rw(
+    const WeightLayout& w, uint32_t Nb, uint32_t Mt, bool stash, uint32_t rs_reads = 3);
+bool stash_fits(const cost2d::Chunk& c, const WeightLayout& w);
+double dram_bw();
+// X9: us of rd read / wr write bytes of page-interleaved DRAM traffic at AICLK f (the writes held to their doors)
+double dram_us(double rd, double wr, double f);
+// X9: a plan_2d chunk re-priced at AICLK f (its cfg as _cfg_out leaves it: Nt_full dropped)
+struct ChunkAt {
+    double t_us = 0, fill = 0, tail = 0, busy = 0;
+};
+ChunkAt chunk_at(const WeightLayout& w, const cost::CostEpi& epi, const cost2d::Chunk& c, double f);
+// X9: busy core-cycle equivalents a 4-phase RS program adds to its 4 quarter-N matmul phases
+double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts);
+
+// the call's automatmul plan (the split paths' matmul: automatmul's own plan on the full grid, DRAM io); throws if none
+using AmmPlan = std::function<cost::PlanC(uint32_t S)>;
+
+struct AgPrice {
+    double fused = INF, split = INF, amm_full = INF, amm_grid = INF, gather = 0, stall = 0, clk = 0;
+    bool planned = false;  // a reduced-grid plan exists (else only fused / split / gather are set)
+};
+// ring nullptr: offline (T_PKT_US); else the FusedAG placement's packet time (choose_workers with the XAG_* loops)
+AgPrice price_ag(
+    const WeightLayout& w, const cost::CostEpi& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
+    const AmmPlan& amm, const RingGeo* ring = nullptr, const cost::Geometry* geo = nullptr);
+std::string choose_ag(const AgPrice& p);
+
+struct RsPhase {
+    double t_ph = 0, dram0 = 0, dram = 0, r_rd = 0;
+    bool stash = false;
+};
+struct RsPrice {
+    double fused = INF, clk = 0, step = 0, xfer = 0, mm = 0;
+    std::vector<RsPhase> phases;
+};
+// ring nullptr: offline (T_PKT_US); else each chunk's FusedRS1 placement (choose_workers with XRS_* loops). X9: at the
+// call's AICLK (f forces one)
+RsPrice price_rs(
+    const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo* ring, const cost::Geometry& geo,
+    std::optional<double> t_pkt = std::nullopt, std::optional<double> f = std::nullopt);
+struct RsdStage {
+    double t_ph = 0, t_pkt = 0, end = 0, door = 0;
+    uint32_t npk = 0;
+};
+struct RsdPrice {
+    double fused = INF, clk = 0, mm = 0;
+    std::vector<RsdStage> stages;
+    std::vector<std::pair<std::optional<std::string>, int>> picks;  // per chunk (place, sender NoC)
+    bool planned = false;
+};
+// X9: every choose_workers candidate priced as a whole call (the NoC1 readers' door term), the cheapest picked
+RsdPrice price_rsd(
+    const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo* ring, const cost::Geometry& geo,
+    std::optional<double> t_pkt = std::nullopt, std::optional<double> t_loc = std::nullopt,
+    std::optional<double> f = std::nullopt, int noc = 0);
+// X9: matmul + tt-metal's RS back to back at the matmul's AICLK (split_price)
+struct SplitPrice {
+    double split = INF, amm = 0;
+    std::optional<double> clk;
+};
+SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm);
+// {"split", "fused", "decoupled"} in that order (choose_rs: the first cheapest)
+std::vector<std::pair<std::string, double>> rs_prices(
+    const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo,
+    const AmmPlan& amm);
+std::string choose_rs(const std::vector<std::pair<std::string, double>>& prices);
+
+// FusedRSD's chunk rows multiple (bank pairs); FusedRS step blocks / weight runs
+uint32_t rsd_mult(uint32_t Nbt);
+std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k);
+std::vector<std::pair<uint32_t, uint32_t>> step_runs(
+    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0 = 0, std::optional<uint32_t> Nt = std::nullopt);
+std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt);
+
+// The epilogue the fused programs run with: act_variant(act_key(act), "bf16"), bf16 output.
+cost::CostEpi ccl_epi(const std::optional<std::string>& act);
+
+}  // namespace ttnn::experimental::prim::automatmul::ccl
