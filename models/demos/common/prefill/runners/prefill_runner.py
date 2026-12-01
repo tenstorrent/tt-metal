@@ -601,9 +601,10 @@ def _send_metadata_record(outbound, meta: dict) -> ttnn.Tensor:
 
 
 def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
-    """Metadata sent back in the D2H ack: on the first rank with media refs, D2H acks and one chunk per forward, the
-    chunk's 12 B record, refilled every forward (the received metadata also carries the refs); otherwise the received
-    metadata."""
+    """Metadata passed as metadata_msg: on the first rank with media refs, D2H acks and one chunk per forward, the
+    chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
+    received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
+    chunk."""
     if not (MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and d2h_service is not None and runtime.config.is_first_rank):
         return sockets.metadata
     words = torch.tensor(forward_metadata_words(meta["chunks"], 1), dtype=torch.int32).reshape(1, 1, 1, -1)
