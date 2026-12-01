@@ -3146,6 +3146,9 @@ class ttMLA:
             memory_config=out_mem,
             **block_cyclic,
         )
+        # With nothing beside it (no pre-send: e.g. the last shared layer before a full one, or a packed forward's last
+        # chunk) no sub-device manager is loaded, so sparse_sdpa takes sub-device 0 = the whole compute grid (12x10 on
+        # Blackhole Galaxy, split-K over 120 cores); beside a pre-send it gets dispatch_grids()' attention grid (80).
         out = attention() if prefetch is None else self._beside_prefetch(prefetch, attention)
         if q_rm is not q:  # the caller owns q
             ttnn.deallocate(q_rm)
