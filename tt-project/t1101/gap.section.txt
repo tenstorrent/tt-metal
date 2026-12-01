@@ -1,0 +1,21 @@
+  Lines the arms are held against (other tasks' numbers, as their tables label them; not measured again here):
+    today's stream clip, as message id 2165 gives it: 9.3 s at 1344x768, about 7 s at 1024x768
+    one pass all dense (dddd) as a stream clip: 9.97 s at 1344x768 and 7.40 s at 1024x768 (task 1086); 10.28 s and 7.26 s (task 1098)
+    Lddd + overlap 32: 8.95 s and 6.49 s (task 1098); a sized Ldds + overlap 32 clip: about 8.0 s (user correction 2074)
+  Cuts already inside every stream-clip number above (labelled estimates, from the second call's own stage times):
+    one prompt encode for both passes: 0.34-0.39 s; one sound decode (pass 1's sound is the clip's): 0.35-0.37 s
+  Cuts measured in this run, arm against arm (hedgehog, steady renders):
+    second pass at 2 forwards in place of 3: 2.0 s at 1344x768 (call 8.26 -> 6.23 s), 1.3 s at 1024x768 (6.26 -> 4.93 s)
+    first pass at 736x416 in place of 896x512: 1.2 s (call 3.82 -> 2.65 s)
+    first pass at 4 forwards in place of 8, 640x480: 1.9 s (call 4.63 -> 2.73 s)
+  Open cuts:
+    the first forward of each pass over its last one: pass 2 0.26-0.30 s, pass 1 0.2-0.3 s (measured difference; how much of
+      it is the stage's set-up and how much the step itself was not separated: an estimate of what one request could save)
+    the learned upscaler on the device: unknown. On the host it takes 368 s (30x40 latents), 454 s (26x46) and 490 s (32x56)
+      a clip; its device port is its own task, queued by the coordinator. Until then no learned arm fits outright.
+    sparse (Sol) forwards in the second pass: not run here (the spec orders every forward dense); no number.
+    one request for both passes (no second model call, no second frame encode at the small size): not run; the 0.02-0.10 s
+      residue of each call and the 0.11 s small-size frame encode are its upper bound here.
+  The gap left: the fastest arm of each size as a stream clip stays 4.8 s (P4-736-S2, 8.52 s) and 3.4 s (P4-640-S2, 7.12 s)
+    over 3.7 s with the plain upscale. Two dense forwards at 1344x768 (4.0 s) and the video decode (1.29 s) alone are 5.3 s:
+    no dense two-pass reaches 3.7 s at that size by the cuts above.

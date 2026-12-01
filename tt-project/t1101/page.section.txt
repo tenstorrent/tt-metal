@@ -1,0 +1,10 @@
+How to read this folder. Each scene folder holds, for each pixel size: 1 = one pass all dense as served today
+(dddd), 2 = the two-pass arm named in the file (servable, servable but for the upscaler's port, or the nearest
+arm when none is servable), 3 = the dense anchor (8 forwards at 1344x768; at 1024x768 the 6-forward clip, the
+nearest dense anchor there is). 2b = the same recipe as clip 2 with the other upscale kind, and 2c = both side
+by side (plain left, learned right), to judge whether the plain upscale gives a harder, darker picture. The
+hedgehog folder also holds the 8 + 3 forward pair of tasks 1100 (plain bicubic) and 1094 (learned), copied, not
+rendered again. Every clip: Mystic 0.25, every forward dense, 10 s, with sound, x264 veryfast crf 17, no
+sharpen. A two-pass clip is its own picture (its first pass ran at a lower size), so compare the steadiness of
+fine texture (shelf plants, fur, the alley's right wall), not frame against frame.
+Nothing changes in serving until you have looked.

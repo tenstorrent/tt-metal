@@ -1,0 +1,9 @@
+message id 2165 (the stream owner's chat agent) for the arms: it asks, and makes no claim that a short
+  recipe keeps the fix. The two-pass recipe is the community ComfyUI workflow's and the 10Eros-Max card's, as task
+  1094 read them today (workflow file, card, the upscaler node's code: fine-noise/two-pass/TABLE.txt, SIGMAS.txt and
+  ENHANCER.txt there, tt-project/t1094/NOTES.md); not read again here. The step lists are computed with ComfyUI's own
+  scheduler functions at commit 3b9177116cf537d4b31b5d09662743767dc60fa6 (SIGMAS.txt; tt-project/t1101/sigmas1101.py).
+  The upscaler's network is read from its file and the node's module (fine-noise/two-pass/UPSCALER-SIZE.txt, task
+  1100). No paper is in scope: the recipe comes from a workflow file and a model card, and neither cites one for it.
+  Vendor claims used: none. The workflow's note that its sparse attention is better bypassed on ErosMax v1 is the
+  only claim of theirs repeated here, as their words, not as a result of ours.

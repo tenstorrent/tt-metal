@@ -1,0 +1,28 @@
+Both upscale kinds are kept (coordinator, 09:06 PST 12-01). Task 1100's verdict by its own rule came at 08:48 PST:
+  with 8 + 3 forwards, plain bicubic and trilinear both read 'the learned upscaler is needed' (the hedgehog keeps
+  the gain, the alley loses it). This task read that at 08:52 PST and still ran its plain second passes first
+  (job 932): they need no host upscale, cost one job, and are the only arms that can read 'fits' today. The
+  learned arms came behind them, their upscales made on the host CPU.
+The plain kind is bicubic on the two spatial axes of the latent; no trilinear arm (coordinator, 09:06 PST).
+What 'learned' means here: the workflow's 2D upscaler file, run by task 1094's re-write of the node
+  (tt-project/t1094/upscale1094.py). Its conv blocks are learned; the file has no learned resize branch, so in
+  its middle the network resizes its features bilinearly to the target size. Its own log line says so at each
+  ratio used here (1.5x from 896x512, 1.83x from 736x416, 1.6x from 640x480).
+Host time of the learned upscale, 4 CPU threads: about 368 s a latent from 640x480, 454 s from 736x416, 490 s
+  from 896x512. It has no device port: the port is its own task, not done here. So no learned arm can read
+  'fits'; its device stages are set against the line instead ('fits but for the upscaler').
+Order of the host upscales: the hedgehog's P4-896, P4-736 and P4-640 first (this task's first order), then from
+  09:22 PST P4-736, P4-640, P4-896, P8-640, hedgehog then alley of each (coordinator, 09:15 PST).
+Jobs on blx04, through its broker, preemptable, 600 s limit, one model load each: job 928 (first passes,
+  08:46-08:49 PST), job 932 (plain second passes, 08:57-09:02 PST) and the learned second passes (LEARNED_JOB).
+  No retry was needed. This task's chain script stopped after job 928 on a fault of its own (a marker read
+  in a pipe under pipefail); it was fixed and restarted at 08:55 PST: no job was lost or run twice.
+Not kept: each size's first render in a job (its warm-up). Job 928 also ran one path check of the 1024x768
+  second pass (P4-640 hedgehog on a trilinear resize made in the driver, 34.5 s with kernel compiles): not
+  exported, not opened, not a row.
+Not steady, so not in a time: the alley's P4-896 and P4-736 first passes (26 and 25 cache misses, 0.5 s slower
+  than the hedgehog's) and the alley's P4-640-S3-plain second pass (15.2 s with 42 cache misses). Their clips
+  are measured like the others; the arm's time is the hedgehog's alone and says so.
+Not run: any other seed, scene, size or recipe; VBench; the recipe as one request (no one-request path exists:
+  every 'one stream clip' time is a sum of two calls); the upscale on the device (plain: one resize op, not
+  timed there; learned: no port).

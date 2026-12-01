@@ -1,0 +1,18 @@
+the card's and the workflow's settings (as task 1094 read them) beside what these arms run.
+    same      lcm sampler; "simple" schedule, shift 12 video / 3 audio, no CFG in the first pass; "linear_quadratic"
+              at denoise 0.3 in the second pass; the 2D latent upscaler file (learned arms); sound from pass 1.
+    arm       first pass 4 forwards in place of the card's 8 (P4-*); P8-640 keeps the 8.
+    arm       second pass 2 forwards in place of 3 (S2); S3 keeps the 3.
+    arm       first-pass size: 640x480 (the workflow's own size, message id 2159), 736x416 (the workflow's
+              0.3 MP choice for a 1344x768 target) and 896x512 (task 1037's size).
+    arm       plain bicubic upscale in place of the upscaler file (plain arms).
+    arm       target 1024x768 beside the card's 1344x768 (the 640x480 first passes).
+    differs   BlockSparseAttention in pass 1: CUDA only, and the workflow's own note says bypassing it is better
+              on ErosMax v1: every forward is dense here. Our Sol is another scheme: not an arm here.
+    differs   file: Mystic 0.25, the file we serve, not the card's Turbo file (task 1037 ran this recipe on
+              the Turbo file on 11-30: no gain).
+    differs   start image: our pipeline's start + last frame job at each pass's size.
+    differs   noise draw order is diffusers': no bit parity with ComfyUI.
+    differs   no RTX Video Super Resolution and no film grain after the decode: they change pixels after the
+              model, and the shimmer measure would read them.
+    differs   the upscaler runs as task 1094's re-write of the node (upscale1094.py) on the host CPU.

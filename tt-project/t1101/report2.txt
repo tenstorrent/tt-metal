@@ -1,0 +1,4 @@
+Short two-pass with the plain (bicubic) upscale, first numbers (09:25 PST): no arm keeps the shimmer fix. All 7 steady the hedgehog (whole frame 0.010-0.016 against the dense anchor's 0.023 at 1344x768; 0.015-0.025 against 0.025 at 1024x768) but all 7 leave the alley over one pass all dense (dddd) on the whole frame, as task 1100 found at 8 + 3.
+Alley, whole frame / window. 1344x768, dddd 0.168 / 0.195: P4-896-S3 0.171 / 0.189, P4-896-S2 0.177 / 0.172, P4-736-S3 0.272 / 0.307, P4-736-S2 0.293 / 0.317. 1024x768, dddd 0.138 / 0.204: P4-640-S3 0.150 / 0.216, P4-640-S2 0.150 / 0.205, P8-640-S3 0.155 / 0.219.
+Time: only P4-736-S2 fits a stream clip (8.5 s against 9.3 s); P4-896-S2 9.5 s; P4-640-S2 7.1 s against 7.
+Learned-upscale arms: numbers about 10:20 PST. Stills not yet looked at.

@@ -1,0 +1,24 @@
+Checked for every control from its task's render records, case file and table, and with ffprobe on the clip:
+start + last frame job; 243 frames, 24 a second, 10 s, with sound; the clean prompt (the case's video text only:
+case 4, 1276 characters, sha256 56e2aa09410d; case a, 429 characters, e337ddf16f0e; the same text in the case
+files of tasks 1066, 1086, 1094, 1098, 1100 and this task); Mystic 0.25; every forward dense; h264, yuv420p,
+the row's pixel size; export x264 veryfast crf 17, no sharpen, from lossless frames. Differences, named:
+  dense anchor at 1344x768 (anchor8-dense-<case>.mp4): task 1066's 8-forward render, exported by task 1086.
+    Tree ltx-rt 8f79ff9811f4, not ad0eadcc6592. Dense through the Sol build's dense job (H3_SOL_DENSE_JOB=1,
+    all 8 step flags dense), not through H3_SOL_ATTN=0. Task 1066 rendered each name twice (jobs 785 and 788,
+    same seed, noise, prompt and flags); which of the two the exported copy is was not traced.
+  dddd at both sizes and the dense anchor at 1024x768 (task 1086, blx04 job 866): tree ad0eadcc6592. Dense
+    through the served Sol worker's settings with a dense job (records: pattern dddd / dddddd as run, every
+    step flag dense, prompt reuse off, 0 cache misses), not through H3_SOL_ATTN=0.
+  The dense anchor at 1024x768 has 6 forwards, not 8: no 8-forward dense clip exists at that size.
+  dddd (task 1098) at 1024x768: decoded again from task 1086's dddd latents; its frames have the same crc32
+    as task 1086's clip (107229c5 hedgehog, 1f351b63 alley). The same picture in a second export: it can turn
+    no word.
+  8+3 learned (task 1094, job 900) and 8+3 bicubic (task 1100, job 917): H3_SOL_ATTN=0, tree ad0eadcc6592,
+    8 first-pass forwards at 896x512 and 3 second-pass forwards. Beside the rule, not in it.
+  Frames: the 1344x768 start and last frames are those of tasks 1066 and 1086; the 1024x768 frames are their
+    centre crop (columns 160-1183, no resize), as task 1086's; this task's 640x480 frames are a LANCZOS resize
+    of the 1024x768 frames; its 896x512 and 736x416 frames are task 1094's.
+  The one-pass controls and the two-pass arms share seed, prompt and frames, but an arm's picture comes from a
+    first pass at another size: each clip has its own motion and camera path.
+  The arms of this task: H3_SOL_ATTN=0, tree ad0eadcc6592 (blx04 jobs 928, 932 and the learned job).

@@ -1,0 +1,10 @@
+{
+  "_how": "look by AI on stills (full-size crops at frames 40, 120, 200 beside the dense anchor and dddd, and the 8-frame sheets), 09:35 PST 12-01, after RULE.txt; 'harsher' is filled in once the learned clip of the same first pass exists",
+  "b-p4x896-s3": {"softer": false, "artifact": true, "note": "not softer; fur harder and darker than the anchor; faint second outline on the alley's meter boxes and cables (frame 200), toes read as stripes; no tile seam, no ghost frame"},
+  "b-p4x896-s2": {"softer": false, "artifact": false, "note": "not softer; fur harder and darker than the anchor; alley clean on the three crops; no tile seam, no ghost frame"},
+  "b-p4x736-s3": {"softer": false, "artifact": true, "note": "not softer; ghost double contours: an arc beside the hedgehog's ear, a doubled nose and reel edge, doubled meter boxes, cables, door frame and a halo round the pot in the alley; no tile seam"},
+  "b-p4x736-s2": {"softer": false, "artifact": true, "note": "not softer; the same ghost double contours as P4-736-S3, a little weaker (reel edge, meter boxes, cables, pot); no tile seam"},
+  "b-p4x640-s3": {"softer": false, "artifact": true, "note": "not softer; a hard-edged ring under the hedgehog's feet and a doubled reel edge; doubled cables and a ghost box in the alley; no tile seam"},
+  "b-p4x640-s2": {"softer": false, "artifact": true, "note": "not softer; a hard-edged ring under the hedgehog's feet; doubled cables in the alley; no tile seam"},
+  "b-p8x640-s3": {"softer": false, "artifact": true, "note": "not softer; a second chin line and a ring under the hedgehog's feet; doubled cables in the alley; no tile seam"}
+}
