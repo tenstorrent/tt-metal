@@ -178,8 +178,9 @@ constexpr uint32_t cap_blocks(uint32_t pages, uint32_t slot_bytes, uint32_t num_
 constexpr uint32_t SAMPLES_SEMAPHORE_ID = 1;  // plan owners: samplers whose samples landed
 constexpr uint32_t STAGED_SEMAPHORE_ID = 2;   // core 0: cores whose copy landed
 constexpr uint32_t WRITER_SEMAPHORE_ID = 3;   // local: the writer's runs landed
-constexpr uint32_t PLAN_SEMAPHORE_ID = 4;     // staged block count + 1 (set by core 0 after the list)
+constexpr uint32_t PLAN_SEMAPHORE_ID = 4;     // PLAN_GO, then PLAN_BASE + staged blocks (set by core 0)
 constexpr uint32_t LIVE_SEMAPHORE_ID = 5;     // 1 once every core's copy landed (set by core 0)
+constexpr uint32_t IDX_SEMAPHORE_ID = 6;      // local: 1 + the tokens whose idx rows the reader read for sampling
 }  // namespace kv_stage
 // Values the HEAD sender adds to core i-1's semaphore.
 constexpr uint32_t SPLIT_PARTIAL_EMPTY = 1;  // the HEAD had no active chunk (sentinel tail): nothing to merge
@@ -267,6 +268,7 @@ enum : uint32_t {
     STAGE_NUM_CORES,
     CB_STAGE,
     STAGE_NUM_BANKS,
+    STAGE_TOPK,  // indices per query row (the writer samples a token's picks for the KV staging)
     END,
 };
 }  // namespace writer_ct_arg

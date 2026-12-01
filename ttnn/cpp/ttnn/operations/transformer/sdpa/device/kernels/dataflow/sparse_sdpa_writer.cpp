@@ -207,6 +207,29 @@ void kernel_main() {
         stage.xy = reinterpret_cast<const uint32_t*>(get_common_arg_addr(stage_xy_arg));
         stage.init_coords();
         const uint32_t plan_l1 = get_semaphore(ks::PLAN_SEMAPHORE_ID);
+        {
+            // Sample the second of the idx rows the reader read (kv_stage, see the reader).
+            constexpr uint32_t G = Layout::OWNERS;
+            constexpr uint32_t topk = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_TOPK);
+            uint64_t owner_noc[G];
+            for (uint32_t o = 0; o < G; ++o) {
+                const uint32_t xy = stage.xy[o * Layout::STRIDE];
+                owner_noc[o] = get_noc_addr(xy & 0xffffu, xy >> 16, 0);
+            }
+            const uint32_t idx_sem = get_semaphore(ks::IDX_SEMAPHORE_ID);
+            sparse_sdpa::wait_sem_at_least(idx_sem, 1);
+            const uint32_t ntok = sparse_sdpa::sem_value(idx_sem) - 1;
+            const uint32_t row_bytes = topk * sizeof(uint32_t);
+            sparse_sdpa::post_samples<G>(
+                stage.slots + ks::SAMPLE_IDX_OFFSET + row_bytes,
+                row_bytes,
+                ntok > 1 ? 1 : 0,
+                topk,
+                owner_noc,
+                stage.slots,
+                ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS)),
+                plan_l1);
+        }
         sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_BASE);
         const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - ks::PLAN_BASE;
         if (staged > 0) {

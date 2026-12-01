@@ -201,27 +201,15 @@ void kernel_main() {
                 noc.async_read_barrier();
             }
             invalidate_l1_cache();
-            {
-                DeviceZoneScopedN("KVGO");
-                sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_GO);
-            }
-            uint32_t n = 0;
-            for (uint32_t t = 0; t < ntok; ++t) {
-                n += sparse_sdpa::count_samples<topk, G>(
-                    reinterpret_cast<const uint32_t*>(rows_l1 + t * idx_row_bytes), owner_noc, ctr_l1, nblocks);
-            }
-            for (uint32_t o = 0; o < G; ++o) {
-                noc_semaphore_inc(owner_noc[o] | ctr_l1, n);
-            }
-            noc_async_atomic_barrier();
-            for (uint32_t o = 0; o < G; ++o) {
-                noc_semaphore_inc(owner_noc[o] | get_semaphore(ks::SAMPLES_SEMAPHORE_ID), 1);
-            }
+            // The writer samples the second token (see its staging).
+            sparse_sdpa::set_local_sem(ks::IDX_SEMAPHORE_ID, 1 + ntok);
+            sparse_sdpa::post_samples<G>(
+                rows_l1, idx_row_bytes, ntok < 1 ? ntok : 1, topk, owner_noc, ctr_l1, nblocks, plan_l1);
         }
         if (owner) {
             {
                 DeviceZoneScopedN("KVWSAMP");
-                sparse_sdpa::wait_sem_at_least(get_semaphore(ks::SAMPLES_SEMAPHORE_ID), stage_num_cores);
+                sparse_sdpa::wait_sem_at_least(get_semaphore(ks::SAMPLES_SEMAPHORE_ID), 2 * stage_num_cores);
             }
             const uint32_t seg_l1 = list_l1 + g * Layout::SEG * 2;
             {

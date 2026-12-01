@@ -466,15 +466,15 @@ struct PlanLayout {
     static FORCE_INLINE bool is_owner(uint32_t core) { return core % STRIDE == 0 && core / STRIDE < OWNERS; }
 };
 
-// Count SAMPLES / 2 evenly spaced valid picks of one token row at their blocks' owners (NoC atomic increments).
-// Returns the valid picks sampled.
-template <uint32_t TopK, uint32_t Owners>
+// Count SAMPLES / 2 evenly spaced valid picks of one token row (topk picks) at their blocks' owners (NoC atomic
+// increments). Returns the valid picks sampled.
+template <uint32_t Owners>
 FORCE_INLINE uint32_t count_samples(
-    const uint32_t* picks, const uint64_t* owner_noc, uint32_t ctr_l1, uint32_t nblocks) {
+    const uint32_t* picks, uint32_t topk, const uint64_t* owner_noc, uint32_t ctr_l1, uint32_t nblocks) {
     constexpr uint32_t PER_TOKEN = tuning::SAMPLES / 2 > 0 ? tuning::SAMPLES / 2 : 1;
-    constexpr uint32_t STEP = TopK / PER_TOKEN > 0 ? TopK / PER_TOKEN : 1;
+    const uint32_t step = topk / PER_TOKEN > 0 ? topk / PER_TOKEN : 1;
     uint32_t n = 0;
-    for (uint32_t k = 0; k < TopK && n < PER_TOKEN; k += STEP) {
+    for (uint32_t k = 0; k < topk && n < PER_TOKEN; k += step) {
         const uint32_t v = picks[k];
         if (v == 0xFFFFFFFFu) {
             break;
@@ -487,6 +487,34 @@ FORCE_INLINE uint32_t count_samples(
         }
     }
     return n;
+}
+
+// One RISC's share of the sampling: count the picks of `ntok` sampled idx rows (rows_l1, row_bytes apart) at the
+// owners once their counters are zeroed (PLAN_GO), then add them to every owner's sample total and count this RISC in
+// on every owner's SAMPLES semaphore (two per core: reader and writer).
+template <uint32_t Owners>
+FORCE_INLINE void post_samples(
+    uint32_t rows_l1,
+    uint32_t row_bytes,
+    uint32_t ntok,
+    uint32_t topk,
+    const uint64_t* owner_noc,
+    uint32_t ctr_l1,
+    uint32_t nblocks,
+    uint32_t plan_l1) {
+    wait_sem_at_least(plan_l1, kv_stage::PLAN_GO);
+    uint32_t n = 0;
+    for (uint32_t t = 0; t < ntok; ++t) {
+        n += count_samples<Owners>(
+            reinterpret_cast<const uint32_t*>(rows_l1 + t * row_bytes), topk, owner_noc, ctr_l1, nblocks);
+    }
+    for (uint32_t o = 0; o < Owners; ++o) {
+        noc_semaphore_inc(owner_noc[o] | ctr_l1, n);
+    }
+    noc_async_atomic_barrier();
+    for (uint32_t o = 0; o < Owners; ++o) {
+        noc_semaphore_inc(owner_noc[o] | get_semaphore(kv_stage::SAMPLES_SEMAPHORE_ID), 1);
+    }
 }
 
 // An owner's plan: stage its hottest blocks, as many as minimize COPY_COST_PER_1K * rows + MISS_COST * max(0, KNEE_PCT -

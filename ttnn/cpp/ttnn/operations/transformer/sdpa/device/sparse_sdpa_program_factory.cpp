@@ -327,8 +327,13 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         const uint64_t reserved = used + STAGE_L1_HEADROOM_BYTES + cb_align;
         const auto pages = static_cast<uint32_t>(free_l1 > reserved ? (free_l1 - reserved) / slot_bytes : 0);
         const uint32_t stage_pages = pages / STAGE_PAGE_STEP * STAGE_PAGE_STEP;
-        if (ks::supported(bc, chunk_local, banks) &&
-            ks::cap_blocks(stage_pages, slot_bytes, num_cores, ks::run_rows(bc, chunk_local, banks)) > 0) {
+        const uint32_t run = ks::run_rows(bc, chunk_local, banks);
+        // Before the copy each core's staging rows hold its sampled idx rows (two tokens), after a plan owner's
+        // counters (kv_stage::SAMPLE_IDX_OFFSET).
+        const uint64_t sample_bytes = ks::SAMPLE_IDX_OFFSET + 2ull * op_dims(attrs, t).topk * t.indices.element_size();
+        if (ks::supported(bc, chunk_local, banks) && ks::cap_blocks(stage_pages, slot_bytes, num_cores, run) > 0 &&
+            static_cast<uint64_t>(ks::core_rows(stage_pages, slot_bytes, num_cores, run)) * slot_bytes >=
+                sample_bytes) {
             plan.stage_pages = stage_pages;
         }
     }
@@ -373,7 +378,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
               ::sparse_sdpa::kv_stage::STAGED_SEMAPHORE_ID,
               ::sparse_sdpa::kv_stage::WRITER_SEMAPHORE_ID,
               ::sparse_sdpa::kv_stage::PLAN_SEMAPHORE_ID,
-              ::sparse_sdpa::kv_stage::LIVE_SEMAPHORE_ID}) {
+              ::sparse_sdpa::kv_stage::LIVE_SEMAPHORE_ID,
+              ::sparse_sdpa::kv_stage::IDX_SEMAPHORE_ID}) {
             desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
                 .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
         }
@@ -453,6 +459,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          fused_dequant,
          q_elem_bytes});
     writer_ct.insert(writer_ct.end(), stage_ct.begin(), stage_ct.end());
+    writer_ct.push_back(topk);  // STAGE_TOPK: the writer samples the second token's picks
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
