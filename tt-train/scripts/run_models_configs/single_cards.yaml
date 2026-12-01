@@ -69,18 +69,6 @@ models:
       hf_tokenizer: "Qwen/Qwen3-1.7B"
       output_file: "data/tokenized_shakespeare_qwen3"
 
-  - name: "Tiny Deepseek (Char) Shakespeare"
-    filename: "tiny_deepseek_char_shakespeare"
-    binary: "${TT_METAL_RUNTIME_ROOT}/tt-train/sources/examples/train/train.py"
-    args:
-      - "-c ${TT_METAL_RUNTIME_ROOT}/tt-train/configs/training_configs/training_shakespeare_tiny_deepseek_char.yaml"
-      - "--max_steps 1000"
-      - "--track_memory"
-    skip-card:
-      - "n150"
-      - "n300"
-      - "p100"
-
   - name: "Tiny Deepseek Sparse EP Shakespeare"
     filename: "tiny_deepseek_single_sparse_ep_shakespeare"
     binary: "${TT_METAL_RUNTIME_ROOT}/tt-train/sources/examples/train/train.py"
