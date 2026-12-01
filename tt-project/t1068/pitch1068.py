@@ -231,32 +231,30 @@ def gate():
 
 
 def scan(wfile, out):
-    rects = json.load(open(wfile))
+    """Pitch, F and A of the listed windows ({"tag": [[x, y], ...]}) over frames 0-80 (RULE.txt, amendment 1)."""
+    wins = json.load(open(wfile))
     done = set()
     if os.path.exists(out):
         done = {json.loads(l)["clip"] for l in open(out)}
     with open(out, "a") as fo:
         for tag, side, mode, att, path in clips():
-            if tag in done or not rects.get(tag):
+            if tag in done or not wins.get(tag):
                 continue
-            g = frames(path)
-            sa, s2, n = fa_maps(g)
-            seen = set()
-            for rect in rects[tag]:
-                x0, y0, x1, y1 = rect
-                for y in range(y0, y1 - WIN + 1, STEP):
-                    for x in range(x0, x1 - WIN + 1, STEP):
-                        if (x, y) in seen:
-                            continue
-                        seen.add((x, y))
-                        tiles = g[:, y:y + WIN, x:x + WIN]
-                        r = pitches(tiles)
-                        f, a = fa(sa, s2, n, x, y)
-                        r.update({"clip": tag, "side": side, "mode": mode, "attention": att, "x": x, "y": y, "frames": n,
-                                  "F": round(f, 3), "A": round(a, 3), "luma": round(float(tiles.mean()), 1)})
-                        fo.write(json.dumps(r) + "\n")
+            g = frames(path)[:SEG]
+            ws = [tuple(w) for w in wins[tag]]
+            # band 1 is local (3 px box): a 16 px margin round the windows gives the full-frame numbers
+            x0, y0 = max(min(x for x, _ in ws) - 16, 0), max(min(y for _, y in ws) - 16, 0)
+            x1, y1 = max(x for x, _ in ws) + WIN + 16, max(y for _, y in ws) + WIN + 16
+            sa, s2, n = fa_maps(g[:, y0:y1, x0:x1])
+            for x, y in ws:
+                tiles = g[:, y:y + WIN, x:x + WIN]
+                r = pitches(tiles)
+                f, a = fa(sa, s2, n, x - x0, y - y0)
+                r.update({"clip": tag, "side": side, "mode": mode, "attention": att, "x": x, "y": y, "frames": len(g),
+                          "F": round(f, 3), "A": round(a, 3), "luma": round(float(tiles.mean()), 1)})
+                fo.write(json.dumps(r) + "\n")
             fo.flush()
-            print(tag, len(seen), "windows", flush=True)
+            print(tag, len(ws), "windows", flush=True)
             del g
 
 
