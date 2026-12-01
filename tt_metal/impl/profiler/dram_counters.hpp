@@ -13,13 +13,8 @@
 
 #include <tt-metalium/vocabulary/device_types.hpp>
 
+#include "impl/profiler/host_capture.hpp"
 #include "perf_counters/dram_counters_inventory.h"
-
-namespace tt::tt_metal {
-class IDevice;
-class Program;
-class MetalContext;
-}  // namespace tt::tt_metal
 
 // Measured DRAM traffic per slow-dispatch program. Reference: tt-llk docs/performance_counters/dram_counters.md.
 namespace tt::tt_metal::dram_counters {
@@ -27,10 +22,10 @@ namespace tt::tt_metal::dram_counters {
 inline constexpr std::string_view TRAFFIC_LOG = llk::perf::dram::TRAFFIC_LOG;
 inline constexpr std::string_view IDLE_LOG = llk::perf::dram::IDLE_LOG;
 inline constexpr std::string_view CONTROLLER_LOG = llk::perf::dram::CONTROLLER_LOG;
+using host_capture::FLAG_NOT_FINISHED;
+using host_capture::FLAG_OVERLAPPED;
+using host_capture::FLAG_SERVICE_ACTIVE;
 using llk::perf::dram::FLAG_INTERVAL_WRAPPED;
-using llk::perf::dram::FLAG_NOT_FINISHED;
-using llk::perf::dram::FLAG_OVERLAPPED;
-using llk::perf::dram::FLAG_SERVICE_ACTIVE;
 using llk::perf::dram::FLAG_UNSETTLED;
 
 uint32_t launch_flags(bool overlapped, bool settled, uint32_t extra_flags);
@@ -93,12 +88,8 @@ struct IdleFit {
 // Line through a back-to-back snapshot pair and a spaced one, clamped to no negative term.
 IdleFit fit_idle(double tight_words, double tight_seconds, double spaced_words, double spaced_seconds);
 
-// Slow dispatch hooks, no-ops unless TT_METAL_PROFILE_DRAM_COUNTERS is set. begin_program snapshots right before the
-// go signal; end_pending closes the program in flight once its cores are idle, only that program when program_id is
-// given.
-void begin_program(MetalContext& ctx, IDevice& device, const Program& program);
-void end_pending(MetalContext& ctx, ChipId chip, std::optional<uint64_t> program_id = std::nullopt);
-// Closes what is still open and drops the state of every chip of the context.
-void release(MetalContext& ctx);
+// The capture as a host_capture family: begin snapshots right before the go signal, end settles the write counters,
+// snapshots again and writes the rows.
+const host_capture::Family& family();
 
 }  // namespace tt::tt_metal::dram_counters

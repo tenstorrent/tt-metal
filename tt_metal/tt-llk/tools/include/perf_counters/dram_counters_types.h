@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "perf_counters/host_capture_types.h"
 #include "perf_counters/noc_counters_types.h"
 
 namespace llk::perf::dram
@@ -71,10 +72,8 @@ inline constexpr const char TRAFFIC_HEADER[]    = "device_id,program_id,launch_s
 inline constexpr const char IDLE_HEADER[]       = "device_id,dram_x,dram_y,noc,counter,words_per_snapshot_pair,words_per_second";
 inline constexpr const char CONTROLLER_HEADER[] = "device_id,program_id,launch_seq,flags,elapsed_ns,channel,dram_x,dram_y,counter,value";
 
-inline constexpr std::uint32_t FLAG_OVERLAPPED       = 1u << 0; // another program was in flight on the device
+// FLAG_OVERLAPPED (bit 0), FLAG_NOT_FINISHED (bit 3) and FLAG_SERVICE_ACTIVE (bit 4) are in host_capture_types.h.
 inline constexpr std::uint32_t FLAG_UNSETTLED        = 1u << 1; // write counters were still moving when the settle loop gave up
 inline constexpr std::uint32_t FLAG_INTERVAL_WRAPPED = 1u << 2; // the window was long enough for the controller interval to run out
-inline constexpr std::uint32_t FLAG_NOT_FINISHED     = 1u << 3; // nobody waited for the program; closed when the device closed
-inline constexpr std::uint32_t FLAG_SERVICE_ACTIVE   = 1u << 4; // a service workload ran on the device during the window
 
 } // namespace llk::perf::dram

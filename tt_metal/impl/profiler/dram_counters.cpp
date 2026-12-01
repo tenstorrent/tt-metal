@@ -5,13 +5,10 @@
 #include "dram_counters.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -19,10 +16,8 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-metalium/workload/program.hpp>
-#include <internal/service/service_core_manager.hpp>
 
 #include "impl/context/metal_context.hpp"
-#include "impl/profiler/profiler_paths.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -70,12 +65,6 @@ std::optional<dc::Arch> arch_of(tt::ARCH arch) {
     }
 }
 
-struct Pending {
-    Reading before;
-    uint64_t program_id = 0;
-    uint32_t flags = 0;
-};
-
 struct Controller {
     uint32_t channel = 0;
     std::pair<uint32_t, uint32_t> tile;  // translated x, y of a tile whose controller registers answer
@@ -84,8 +73,7 @@ struct Controller {
     bool open = false;  // its firmware values are saved and not yet written back
 };
 
-struct DeviceState {
-    std::mutex mutex;
+struct DeviceState : host_capture::FamilyState {
     bool disabled = false;
     bool initialized = false;
     std::vector<Controller> controllers;  // empty unless the controller capture is on and found its registers
@@ -98,31 +86,8 @@ struct DeviceState {
     std::vector<uint32_t> tile_reads;                  // register reads issued to each tile so far
     std::vector<double> idle_per_pair;
     std::vector<double> idle_per_second;
-    std::optional<Pending> pending;
+    std::optional<Reading> before;  // the snapshot that opened the launch in flight
 };
-
-std::mutex g_devices_mutex;
-// Contexts can share chip ids, so the state is per context and chip.
-std::map<std::pair<int, ChipId>, std::unique_ptr<DeviceState>> g_devices;
-// The files and the launch sequence are shared by every device and context of the process.
-std::mutex g_log_mutex;
-bool g_traffic_started = false;
-bool g_idle_started = false;
-bool g_controller_started = false;
-std::atomic<uint64_t> g_launch_seq{0};
-
-DeviceState* state_of(MetalContext& ctx, ChipId chip, bool create) {
-    std::lock_guard<std::mutex> lock(g_devices_mutex);
-    const auto key = std::make_pair(ctx.get_context_id().get(), chip);
-    auto it = g_devices.find(key);
-    if (it == g_devices.end()) {
-        if (!create) {
-            return nullptr;
-        }
-        it = g_devices.emplace(key, std::make_unique<DeviceState>()).first;
-    }
-    return it->second.get();
-}
 
 uint32_t read_one(MetalContext& ctx, ChipId chip, DeviceState& st, size_t tile, uint64_t addr, uint32_t& index) {
     uint32_t value = 0;
@@ -250,23 +215,6 @@ void calibrate_idle(MetalContext& ctx, ChipId chip, DeviceState& st) {
     }
 }
 
-std::filesystem::path log_path(std::string_view name) {
-    const std::filesystem::path dir = get_profiler_logs_dir();
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    return dir / name;
-}
-
-// The first write of a process starts a fresh file. Callers hold g_log_mutex.
-std::ofstream open_log(std::string_view name, std::string_view header, bool& started) {
-    std::ofstream out(log_path(name), started ? std::ios::app : std::ios::trunc);
-    if (!started) {
-        out << header << "\n";
-    }
-    started = true;
-    return out;
-}
-
 struct Coordinates {
     uint32_t tile;
     int noc;
@@ -284,17 +232,17 @@ Coordinates locate(const Plan& plan, size_t index) {
 }
 
 void write_idle_log(ChipId chip, const DeviceState& st) {
-    std::lock_guard<std::mutex> lock(g_log_mutex);
-    std::ofstream out = open_log(IDLE_LOG, dc::IDLE_HEADER, g_idle_started);
-    for (size_t i = 0; i < st.idle_per_pair.size(); i++) {
-        if (st.idle_per_pair[i] == 0.0 && st.idle_per_second[i] == 0.0) {
-            continue;
+    host_capture::write_log(IDLE_LOG, dc::IDLE_HEADER, [&](std::ostream& out) {
+        for (size_t i = 0; i < st.idle_per_pair.size(); i++) {
+            if (st.idle_per_pair[i] == 0.0 && st.idle_per_second[i] == 0.0) {
+                continue;
+            }
+            const Coordinates at = locate(st.plan, i);
+            out << chip << "," << st.tiles[at.tile].first << "," << st.tiles[at.tile].second << "," << at.noc << ","
+                << counter_name(st.plan.counters[at.slot]) << "," << st.idle_per_pair[i] << "," << st.idle_per_second[i]
+                << "\n";
         }
-        const Coordinates at = locate(st.plan, i);
-        out << chip << "," << st.tiles[at.tile].first << "," << st.tiles[at.tile].second << "," << at.noc << ","
-            << counter_name(st.plan.counters[at.slot]) << "," << st.idle_per_pair[i] << "," << st.idle_per_second[i]
-            << "\n";
-    }
+    });
 }
 
 uint32_t controller_read(MetalContext& ctx, ChipId chip, const Controller& c, uint64_t addr) {
@@ -483,17 +431,17 @@ void close_controllers(
     }
     st.controller_open = false;
     forget_controller_state(st);
-    std::lock_guard<std::mutex> lock(g_log_mutex);
-    std::ofstream out = open_log(CONTROLLER_LOG, dc::CONTROLLER_HEADER, g_controller_started);
-    for (const auto& [c, values] : counts) {
-        for (size_t i = 0; i < table.size; i++) {
-            if (values[i] != 0) {
-                out << chip << "," << program_id << "," << seq << "," << row_flags << "," << elapsed_ns << ","
-                    << c->channel << "," << c->tile.first << "," << c->tile.second << "," << table.data[i].name << ","
-                    << values[i] << "\n";
+    host_capture::write_log(CONTROLLER_LOG, dc::CONTROLLER_HEADER, [&](std::ostream& out) {
+        for (const auto& [c, values] : counts) {
+            for (size_t i = 0; i < table.size; i++) {
+                if (values[i] != 0) {
+                    out << chip << "," << program_id << "," << seq << "," << row_flags << "," << elapsed_ns << ","
+                        << c->channel << "," << c->tile.first << "," << c->tile.second << "," << table.data[i].name
+                        << "," << values[i] << "\n";
+                }
             }
         }
-    }
+    });
 }
 
 bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
@@ -573,32 +521,30 @@ bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
     return true;
 }
 
-bool service_active(MetalContext& ctx, ChipId chip) {
-    return !ctx.get_service_core_manager().claimed_cores(chip).empty();
-}
-
 // Writes the traffic rows of one launch and closes its controller interval under the same sequence number.
 void close_launch(
-    MetalContext& ctx, ChipId chip, DeviceState& st, const Pending& pending, const Reading& after, uint32_t flags) {
-    const uint64_t elapsed_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(after.time - pending.before.time).count();
-    const std::vector<Delta> deltas = diff(st.plan, st.coupling, pending.before, after);
-    const uint64_t seq = g_launch_seq++;
-    {
-        std::lock_guard<std::mutex> lock(g_log_mutex);
-        std::ofstream out = open_log(TRAFFIC_LOG, dc::TRAFFIC_HEADER, g_traffic_started);
+    MetalContext& ctx,
+    ChipId chip,
+    DeviceState& st,
+    const Reading& before,
+    const host_capture::Launch& launch,
+    const Reading& after,
+    uint32_t flags) {
+    const uint64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(after.time - before.time).count();
+    const std::vector<Delta> deltas = diff(st.plan, st.coupling, before, after);
+    host_capture::write_log(TRAFFIC_LOG, dc::TRAFFIC_HEADER, [&](std::ostream& out) {
         for (const Delta& d : deltas) {
-            out << chip << "," << pending.program_id << "," << seq << "," << flags << "," << elapsed_ns << ","
+            out << chip << "," << launch.program_id << "," << launch.seq << "," << flags << "," << elapsed_ns << ","
                 << st.tiles[d.tile].first << "," << st.tiles[d.tile].second << "," << d.noc << ","
                 << counter_name(d.counter) << "," << d.words << "," << d.self_words << "\n";
         }
         if (deltas.empty()) {
-            out << chip << "," << pending.program_id << "," << seq << "," << flags << "," << elapsed_ns
+            out << chip << "," << launch.program_id << "," << launch.seq << "," << flags << "," << elapsed_ns
                 << ",-1,-1,-1,NONE,0,0\n";
         }
-    }
+    });
     try {
-        close_controllers(ctx, chip, st, pending.program_id, seq, flags, elapsed_ns);
+        close_controllers(ctx, chip, st, launch.program_id, launch.seq, flags, elapsed_ns);
     } catch (const std::exception& e) {
         abandon_controllers(ctx, chip, st);
         disable_controllers(st, e);
@@ -609,7 +555,7 @@ void disable_after_failure(DeviceState& st, const std::exception& e) {
     log_warning(
         tt::LogMetal, "TT_METAL_PROFILE_DRAM_COUNTERS: reading the DRAM tiles failed ({}), capture is off", e.what());
     st.disabled = true;
-    st.pending.reset();
+    st.before.reset();
 }
 
 }  // namespace
@@ -698,23 +644,17 @@ IdleFit fit_idle(double tight_words, double tight_seconds, double spaced_words, 
     return fit;
 }
 
-void begin_program(MetalContext& ctx, IDevice& device, const Program& program) {
-    if (!ctx.rtoptions().get_profiler_dram_counters_enabled()) {
-        return;
-    }
-    const ChipId chip = device.id();
-    DeviceState& st = *state_of(ctx, chip, true);
-    std::lock_guard<std::mutex> lock(st.mutex);
+namespace {
+
+bool enabled(const tt::llrt::RunTimeOptions& rtoptions) { return rtoptions.get_profiler_dram_counters_enabled(); }
+
+std::unique_ptr<host_capture::FamilyState> make_state() { return std::make_unique<DeviceState>(); }
+
+void begin(MetalContext& ctx, ChipId chip, host_capture::FamilyState& state, const host_capture::Launch&) {
+    DeviceState& st = static_cast<DeviceState&>(state);
     try {
         if (!prepare(ctx, chip, st)) {
             return;
-        }
-        const bool overlapped = st.pending.has_value();
-        if (overlapped) {
-            // The earlier program is still in flight: close it at this instant, its number includes the new program.
-            const Pending earlier = *st.pending;
-            st.pending.reset();
-            close_launch(ctx, chip, st, earlier, read_all(ctx, chip, st), earlier.flags | FLAG_OVERLAPPED);
         }
         // The controller register writes go before the tile snapshot so the tile counters never see them.
         if (!st.controllers.empty()) {
@@ -725,68 +665,52 @@ void begin_program(MetalContext& ctx, IDevice& device, const Program& program) {
                 disable_controllers(st, e);
             }
         }
-        const uint32_t flags = launch_flags(overlapped, true, service_active(ctx, chip) ? FLAG_SERVICE_ACTIVE : 0u);
-        st.pending = Pending{read_all(ctx, chip, st), program.get_runtime_id(), flags};
+        st.before = read_all(ctx, chip, st);
     } catch (const std::exception& e) {
         abandon_controllers(ctx, chip, st);
         disable_after_failure(st, e);
     }
 }
 
-void end_pending(MetalContext& ctx, ChipId chip, std::optional<uint64_t> program_id) {
-    if (!ctx.rtoptions().get_profiler_dram_counters_enabled()) {
+void end(
+    MetalContext& ctx,
+    ChipId chip,
+    host_capture::FamilyState& state,
+    const host_capture::Launch& launch,
+    host_capture::Close how) {
+    DeviceState& st = static_cast<DeviceState&>(state);
+    if (!st.before) {
         return;
     }
-    DeviceState* found = state_of(ctx, chip, false);
-    if (found == nullptr) {
-        return;
-    }
-    DeviceState& st = *found;
-    std::lock_guard<std::mutex> lock(st.mutex);
-    if (!st.pending || (program_id && st.pending->program_id != *program_id)) {
-        return;
-    }
-    const Pending pending = *st.pending;
-    st.pending.reset();
+    const Reading before = std::move(*st.before);
+    st.before.reset();
     try {
         // Posted writes of the kernel can still be in flight when the cores report done: wait until the write
         // counters stop moving. The read counters keep moving with other agents' traffic and are never waited on.
-        std::vector<uint32_t> last = read_writes(ctx, chip, st);
-        bool settled = false;
-        for (int i = 1; i < kSettleMaxReads && !settled; i++) {
-            std::vector<uint32_t> next = read_writes(ctx, chip, st);
-            settled = next == last;
-            last = std::move(next);
+        // A program that ends because the next one starts, or because the device closes, is read as it is.
+        bool settled = true;
+        if (how == host_capture::Close::Waited) {
+            std::vector<uint32_t> last = read_writes(ctx, chip, st);
+            settled = false;
+            for (int i = 1; i < kSettleMaxReads && !settled; i++) {
+                std::vector<uint32_t> next = read_writes(ctx, chip, st);
+                settled = next == last;
+                last = std::move(next);
+            }
         }
-        const uint32_t flags =
-            pending.flags | launch_flags(false, settled, service_active(ctx, chip) ? FLAG_SERVICE_ACTIVE : 0u);
-        close_launch(ctx, chip, st, pending, read_all(ctx, chip, st), flags);
+        close_launch(
+            ctx, chip, st, before, launch, read_all(ctx, chip, st), launch_flags(false, settled, launch.flags));
     } catch (const std::exception& e) {
         abandon_controllers(ctx, chip, st);
         disable_after_failure(st, e);
     }
 }
 
-void release(MetalContext& ctx) {
-    const int context = ctx.get_context_id().get();
-    std::lock_guard<std::mutex> devices_lock(g_devices_mutex);
-    for (auto& [key, state] : g_devices) {
-        if (key.first != context || !state->pending) {
-            continue;
-        }
-        DeviceState& st = *state;
-        std::lock_guard<std::mutex> lock(st.mutex);
-        const Pending pending = *st.pending;
-        st.pending.reset();
-        // A program nobody waited for: close it now, so its rows and the controllers end like any other launch.
-        try {
-            close_launch(
-                ctx, key.second, st, pending, read_all(ctx, key.second, st), pending.flags | FLAG_NOT_FINISHED);
-        } catch (const std::exception&) {
-            abandon_controllers(ctx, key.second, st);
-        }
-    }
-    std::erase_if(g_devices, [context](const auto& entry) { return entry.first.first == context; });
+}  // namespace
+
+const host_capture::Family& family() {
+    static const host_capture::Family dram = {"TT_METAL_PROFILE_DRAM_COUNTERS", enabled, make_state, begin, end};
+    return dram;
 }
 
 }  // namespace tt::tt_metal::dram_counters

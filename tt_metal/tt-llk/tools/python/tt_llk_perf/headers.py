@@ -489,15 +489,17 @@ def dram_counter_table(arch, include_dir=None) -> List[tuple]:
 
 
 def dram_capture_constants(include_dir=None) -> Dict[str, object]:
-    """File names, CSV headers and flag bits of the tt-metal DRAM capture, from dram_counters_types.h."""
-    text = _strip_comments(
-        (find_include_dir(include_dir) / "dram_counters_types.h").read_text()
-    )
+    """File names, CSV headers and flag bits of the tt-metal DRAM capture: dram_counters_types.h, plus the flag bits
+    every host capture family shares in host_capture_types.h."""
+    inc = find_include_dir(include_dir)
+    text = _strip_comments((inc / "dram_counters_types.h").read_text())
     out: Dict[str, object] = {
         name: "".join(re.findall(r'"([^"]*)"', value))
         for name, value in _DRAM_STRING.findall(text)
     }
-    out.update({name: 1 << int(bit) for name, bit in _DRAM_FLAG.findall(text)})
+    shared = _strip_comments((inc / "host_capture_types.h").read_text())
+    for source in (text, shared):
+        out.update({name: 1 << int(bit) for name, bit in _DRAM_FLAG.findall(source)})
     return out
 
 
