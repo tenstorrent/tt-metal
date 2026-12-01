@@ -680,7 +680,7 @@ static void tensix_counter_dram(
             CoreCoord core = CoreCoord(x, y);
 
             uint32_t id = kernel_id++;
-            uint32_t start_addr = dram_start_addr + id * per_core_bytes / sizeof(uint32_t);
+            uint32_t start_addr = dram_start_addr + id * per_core_bytes;
             uint32_t end_addr =
                 start_addr + per_core_bytes > dram_end_addr ? dram_end_addr : start_addr + per_core_bytes;
 
