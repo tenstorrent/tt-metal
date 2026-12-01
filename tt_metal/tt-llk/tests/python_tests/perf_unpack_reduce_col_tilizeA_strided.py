@@ -8,6 +8,7 @@ from helpers.perf.core import ALL_PERF_RUN_TYPES
 from helpers.tile_constants import MAX_FACE_R_DIM
 from test_unpack_reduce_col_tilizeA_strided import (
     UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS,
+    UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES,
     UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS,
 )
 from test_unpack_reduce_col_tilizeA_strided import (
@@ -15,7 +16,6 @@ from test_unpack_reduce_col_tilizeA_strided import (
 )
 from test_unpack_reduce_col_tilizeA_strided import (
     unpack_reduce_col_tilizeA_strided_dest_acc,
-    unpack_reduce_col_tilizeA_strided_pool_types,
     unpack_reduce_col_tilizeA_strided_tile_cnt,
 )
 
@@ -32,7 +32,7 @@ from test_unpack_reduce_col_tilizeA_strided import (
         for dims in UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS
         if dims[0] >= MAX_FACE_R_DIM or dims == [1, 32]
     ],
-    pool_type=unpack_reduce_col_tilizeA_strided_pool_types,
+    pool_type=UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES,
     dest_sync=[DestSync.Half],
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[32],
