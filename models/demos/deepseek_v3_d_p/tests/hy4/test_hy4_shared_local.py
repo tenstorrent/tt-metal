@@ -17,7 +17,6 @@ from __future__ import annotations
 import os
 import time
 
-import pytest
 import torch
 from loguru import logger
 
@@ -117,7 +116,9 @@ def test_sliced_layer_chip_local(device):
     grid = device.compute_with_storage_grid_size()
     op.grid = (grid.x, grid.y)
     dram = ttnn.DRAM_MEMORY_CONFIG
-    rm = lambda t, dtype: ttnn.from_torch(t, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram)
+    rm = lambda t, dtype: ttnn.from_torch(
+        t, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram
+    )
     op.local_ids = rm((base_id + torch.arange(LOCAL)).to(torch.int32), ttnn.uint32)
 
     counts, regions, per_chunk, used = host_offsets(picks, base_id, chunk)
@@ -147,6 +148,13 @@ def test_sliced_layer_chip_local(device):
             lambda: op.gather_rows(x_rm, row_index, processors=2),
         )  # fmt: skip
         op.trims = frozenset()
+        # the trim "xg": x in TILES, untilized and dispatched by one program: the same rows in the buffer
+        x_tiles = ttnn.from_torch(
+            x.reshape(1, 1, S, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram
+        )
+        buffers["untilize and gather in one program (xg)"], _ = timed(
+            device, "untilize and row gather in one program (xg)", lambda: op.untilize_gather_rows(x_tiles, row_index)
+        )
 
     # the chip's slice of the group's experts, shared order
     chip = SLICE * 4 + group
@@ -205,7 +213,10 @@ def test_sliced_layer_chip_local(device):
             f"{[v.buffer_address() for v in g_views[:3]]}; {g2[1].shape} {g2[1].memory_config().memory_layout}"
         )
         if os.environ.get("HY4_SHARE_FUSED_OWN", "0") != "1":
-            assert all(a.buffer_address() == b.buffer_address() for a, b in zip(g2 + u2 + d2, g_views + u_views + d_views))
+            assert all(
+                a.buffer_address() == b.buffer_address() for a, b in zip(g2 + u2 + d2, g_views + u_views + d_views)
+            )
+
         def fused():
             ttnn.experimental.deepseek_prefill.moe_fused_swiglu(
                 buffer,
@@ -253,7 +264,9 @@ def test_sliced_layer_chip_local(device):
                 want_inv[want_index[want_index < op.cap]] = tk[want_index < op.cap]
                 given = want_inv >= 0
                 bad = int((inv[given] != want_inv[given]).sum())
-                logger.info(f"HY4_G50P local row-to-token index: {bad} of {int(given.sum())} given rows differ from the host's")
+                logger.info(
+                    f"HY4_G50P local row-to-token index: {bad} of {int(given.sum())} given rows differ from the host's"
+                )
                 assert bad == 0
                 assert int((ttnn.to_torch(row_index2).reshape(S, K).long() != want_index).sum()) == 0
             by_index, source = dict(x_row_index=row_tokens), x_rm
@@ -266,7 +279,9 @@ def test_sliced_layer_chip_local(device):
     y_used = x_stock = x_new = None
     if TRIMS:
         y_used, _ = timed(
-            device, f"untilize expert output, the {used} rows in use", lambda: op.untilize_used(y, counts_tt, regions_tt)
+            device,
+            f"untilize expert output, the {used} rows in use",
+            lambda: op.untilize_used(y, counts_tt, regions_tt),
         )
         x_tile = ttnn.from_torch(
             x.reshape(1, 1, S, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram
@@ -292,9 +307,14 @@ def test_sliced_layer_chip_local(device):
         return
 
     if TRIMS:
-        a, b = ttnn.to_torch(y_rm).float().reshape(op.cap, H)[:used], ttnn.to_torch(y_used).float().reshape(op.cap, H)[:used]
+        a, b = (
+            ttnn.to_torch(y_rm).float().reshape(op.cap, H)[:used],
+            ttnn.to_torch(y_used).float().reshape(op.cap, H)[:used],
+        )
         bad = int((a != b).any(dim=1).sum())
-        logger.info(f"HY4_G50P local untilize of the rows in use: {bad} of {used} rows differ from the stock untilize's")
+        logger.info(
+            f"HY4_G50P local untilize of the rows in use: {bad} of {used} rows differ from the stock untilize's"
+        )
         assert bad == 0
         a, b = ttnn.to_torch(x_stock).float().reshape(S, H), ttnn.to_torch(x_new).float().reshape(S, H)
         bad = int((a != b).any(dim=1).sum())
@@ -311,6 +331,30 @@ def test_sliced_layer_chip_local(device):
         bad = int((got_buffer[want_index[local]] != x[tok[local]]).any(dim=1).sum())
         logger.info(f"HY4_G50S local row gather, {n} processor(s): {bad} of {int(local.sum())} rows differ from x's")
         assert bad == 0
+
+    # HY4_SHARE_Y_FILE: the routed op's output rows in use and the chip's partial, saved by the first job that names
+    # the file and compared BIT FOR BIT by a later one (another build, or a switch of the op's factory such as
+    # HY4_URE_K_RUNS, which a process cannot change between two calls: the program is cached)
+    y_file = os.environ.get("HY4_SHARE_Y_FILE", "")
+    if y_file:
+        mine = {
+            "y": ttnn.to_torch(y_rm).float().reshape(op.cap, H)[:used].to(torch.bfloat16),
+            "part": ttnn.to_torch(part).float().reshape(S, H).to(torch.bfloat16),
+        }
+        if os.path.exists(y_file):
+            ref = torch.load(y_file)
+            for name in ("y", "part"):
+                differ = ref[name].view(torch.int16) != mine[name].view(torch.int16)
+                logger.info(
+                    f"HY4_PF local routed op against {y_file}, {name}: {int(differ.sum())} of {differ.numel()} values "
+                    f"differ in a bit ({int(differ.any(dim=1).sum())} rows; K runs "
+                    f"{'on' if os.environ.get('HY4_URE_K_RUNS') else 'off'})"
+                )
+                assert not bool(differ.any()), f"{name}: not the saved run's in every bit"
+        else:
+            os.makedirs(os.path.dirname(y_file), exist_ok=True)
+            torch.save(mine, y_file)
+            logger.info(f"HY4_PF local routed op: {used} output rows and the partial saved to {y_file}")
 
     q = lambda w: L.bfp4_round(w.transpose(1, 2)).transpose(1, 2)
     qg, qu, qd = q(gate), q(up), q(dn)
@@ -347,7 +391,13 @@ def test_sliced_layer_chip_local(device):
     if y_fused is not None:
         f_rm = ttnn.untilize(y_fused, memory_config=dram)
         f_part = ttnn.experimental.deepseek_prefill.post_combine_reduce(
-            f_rm, w_rm, idx_rm, mask_tt, expert_dim=3, combine_row_index=row_index, skip_row=op.cap,
+            f_rm,
+            w_rm,
+            idx_rm,
+            mask_tt,
+            expert_dim=3,
+            combine_row_index=row_index,
+            skip_row=op.cap,
             output_memory_config=dram,
         )
         f_got = ttnn.to_torch(f_part).float().reshape(S, H)

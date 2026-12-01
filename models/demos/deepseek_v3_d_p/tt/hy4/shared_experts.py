@@ -58,6 +58,9 @@ def _trims(value: str | None = None) -> frozenset:
       out   the expert output untilized over the rows in use only, reads batched (used_untilize_*.cpp)
       x     the gathered x untilized by the same program (all rows, reads batched)
       skip  the row gather does not read the x row of a token with no local pick (padding included)
+      xg    the gathered x untilized AND dispatched by one program (untilize_gather_rows: the untilize's reader and
+            compute kernel, kernels/shared_scatter_writer.cpp): no row-major copy of x, the same rows in the dispatch
+            buffer (not in "all"; goal50/pf)
     and two that need a build whose ops have them (HY4_KBUILD: the tree with unified_routed_expert_moe's x_row_index
     and moe_fused_swiglu's ClampedSiluGlu; "all" does not include them):
       xidx  the routed op reads x's rows by index (x_row_index): no dispatch buffer, no row gather
@@ -67,8 +70,9 @@ def _trims(value: str | None = None) -> frozenset:
     names = {v for v in value.split(",") if v}
     if "all" in names:
         names = (names - {"all"}) | {"out", "x", "skip"}
-    assert names <= {"out", "x", "skip", "xidx", "fused"}, f"HY4_SHARED_TRIMS: {sorted(names)}"
+    assert names <= {"out", "x", "skip", "xidx", "fused", "xg"}, f"HY4_SHARED_TRIMS: {sorted(names)}"
     assert not {"xidx", "fused"} <= names, "HY4_SHARED_TRIMS: xidx and fused exclude each other"
+    assert not {"xidx", "xg"} <= names, "HY4_SHARED_TRIMS: xidx has no dispatch buffer for xg to fill"
     return frozenset(names)
 
 
@@ -253,7 +257,15 @@ class TtSlicedRoutedExperts:
             kernel_source=str(KERNEL_DIR / "shared_index.cpp"),
             core_ranges=cores,
             compile_time_args=[
-                CB_SCRATCH, self.chunk, self.topk, self.local, self.cap, idx_page, out_page, off_page, int(inverse)
+                CB_SCRATCH,
+                self.chunk,
+                self.topk,
+                self.local,
+                self.cap,
+                idx_page,
+                out_page,
+                off_page,
+                int(inverse),
             ],  # fmt: skip
             runtime_args=rt,
             common_runtime_args=[
@@ -268,7 +280,9 @@ class TtSlicedRoutedExperts:
         cb = ttnn.CBDescriptor(
             total_size=scratch,
             core_ranges=cores,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=scratch)],
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=scratch)
+            ],
         )
         io = [indices_rm, all_offsets, self.local_ids] + ([inv] if inverse else []) + [out]
         self._run(io, ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]))
@@ -355,12 +369,26 @@ class TtSlicedRoutedExperts:
             kernel_source=str(KERNEL_DIR / "used_untilize_reader.cpp"),
             core_ranges=cores,
             compile_time_args=[
-                CB_UT_IN, CB_UT_PARAM_COMPUTE, CB_UT_PARAM_WRITER, CB_UT_SCRATCH, tiles_per_row, batch, in_tile,
-                tile_rows, gx * gy, self.local, experts_page, int(use_counts),
+                CB_UT_IN,
+                CB_UT_PARAM_COMPUTE,
+                CB_UT_PARAM_WRITER,
+                CB_UT_SCRATCH,
+                tiles_per_row,
+                batch,
+                in_tile,
+                tile_rows,
+                gx * gy,
+                self.local,
+                experts_page,
+                int(use_counts),
             ],  # fmt: skip
             runtime_args=rt,
             common_runtime_args=[t.buffer_address()]
-            + ([counts.buffer_address(), regions.buffer_address(), self.local_ids.buffer_address()] if use_counts else []),
+            + (
+                [counts.buffer_address(), regions.buffer_address(), self.local_ids.buffer_address()]
+                if use_counts
+                else []
+            ),
             config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
         )
         compute = ttnn.KernelDescriptor(
@@ -396,6 +424,99 @@ class TtSlicedRoutedExperts:
             cb(CB_UT_SCRATCH, ttnn.uint32, scratch, 1),
         ]
         io = [t, out] + ([counts, regions, self.local_ids] if use_counts else [])
+        self._run(io, ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
+        return out
+
+    def untilize_gather_rows(self, x, row_index, batch: int = 32):
+        """[cap, emb] bf16 row-major: ``gather_rows(untilize(x), row_index)`` as ONE program, from x [.., S, emb] TILE
+        bf16: every core untilizes a contiguous share of x's tile rows (the untilize's reader and compute kernel) and
+        its writer puts each token's row at the rows of the token's local picks. No fabric, no semaphore."""
+        rows, width = int(x.shape[-2]), int(x.shape[-1])
+        assert x.layout == ttnn.TILE_LAYOUT and x.dtype == ttnn.bfloat16, (x.layout, x.dtype)
+        assert rows == self.tokens and width == self.emb_dim and rows % ttnn.TILE_SIZE == 0, (x.shape, self.tokens)
+        tiles_per_row, tile_rows = width // ttnn.TILE_SIZE, rows // ttnn.TILE_SIZE
+        row_bytes, index_page = 2 * width, _page(4 * self.topk)
+        assert tiles_per_row % batch == 0 and row_bytes % DRAM_ALIGNMENT == 0
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([self.cap, self.emb_dim]),
+            ttnn.bfloat16,
+            ttnn.ROW_MAJOR_LAYOUT,
+            self.mesh_device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        gx, gy = self.grid
+        n_cores = gx * gy
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
+        max_tile_rows = -(-tile_rows // n_cores)  # (the reader gives core k the tile rows [k R / N, (k + 1) R / N))
+        experts_page = _page(4 * self.num_routed_experts)
+        rt = ttnn.RuntimeArgs()
+        for y in range(gy):
+            for xx in range(gx):
+                rt[xx][y] = [y * gx + xx]
+        dm = ttnn.DataMovementConfigDescriptor
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "used_untilize_reader.cpp"),
+            core_ranges=cores,
+            compile_time_args=[
+                CB_UT_IN,
+                CB_UT_PARAM_COMPUTE,
+                CB_UT_PARAM_WRITER,
+                CB_UT_SCRATCH,
+                tiles_per_row,
+                batch,
+                BF16_TILE_BYTES,
+                tile_rows,
+                n_cores,
+                self.local,
+                experts_page,
+                0,
+            ],  # fmt: skip
+            runtime_args=rt,
+            common_runtime_args=[x.buffer_address()],
+            config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+        )
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "used_untilize_compute.cpp"),
+            core_ranges=cores,
+            compile_time_args=[CB_UT_IN, CB_UT_OUT, CB_UT_PARAM_COMPUTE, tiles_per_row],
+            runtime_args=[],
+            config=ttnn.ComputeConfigDescriptor(),
+        )
+        writer = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "shared_scatter_writer.cpp"),
+            core_ranges=cores,
+            compile_time_args=[
+                CB_UT_OUT,
+                CB_UT_PARAM_WRITER,
+                CB_UT_SCRATCH,
+                tiles_per_row,
+                row_bytes,
+                self.topk,
+                self.cap,
+                index_page,
+                max_tile_rows,
+            ],  # fmt: skip
+            runtime_args=[],
+            common_runtime_args=[row_index.buffer_address(), out.buffer_address()],
+            config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+        )
+
+        def cb(index, fmt, page, pages):
+            return ttnn.CBDescriptor(
+                total_size=page * pages,
+                core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)],
+            )
+
+        scratch = max_tile_rows * ttnn.TILE_SIZE * index_page + 64  # (the writer's: its tokens' row-index pages)
+        cbs = [
+            cb(CB_UT_IN, ttnn.bfloat16, BF16_TILE_BYTES, tiles_per_row),
+            cb(CB_UT_OUT, ttnn.bfloat16, BF16_TILE_BYTES, tiles_per_row * 2),
+            cb(CB_UT_PARAM_COMPUTE, ttnn.uint32, 64, 1),
+            cb(CB_UT_PARAM_WRITER, ttnn.uint32, 64, 1),
+            cb(CB_UT_SCRATCH, ttnn.uint32, scratch, 1),
+        ]
+        io = [x, row_index, out]
         self._run(io, ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
         return out
 
@@ -517,7 +638,10 @@ class TtSlicedRoutedExperts:
                 f"{tuple(idx_all.shape)} {idx_all.dtype} {idx_all.layout}, weights {tuple(w_all.shape)} {w_all.layout}; "
                 f"dispatch buffer {self.cap} rows"
             )
-        x_rm, idx_rm, w_rm = row_major(x_all, "x" in self.trims), row_major(idx_all), row_major(w_all)
+        # xg: x stays in tiles; one program untilizes it and fills the dispatch buffer (behind the row index)
+        x_tiles = "xg" in self.trims and "xidx" not in self.trims and x_all.layout == ttnn.TILE_LAYOUT
+        x_rm = None if x_tiles else row_major(x_all, "x" in self.trims)
+        idx_rm, w_rm = row_major(idx_all), row_major(w_all)
         assert tuple(idx_rm.shape) == (1, 1, S, K) and tuple(w_rm.shape) == (1, 1, S, K), (idx_rm.shape, w_rm.shape)
         mark("untilize x, picks, weights")
 
@@ -530,8 +654,12 @@ class TtSlicedRoutedExperts:
         else:
             row_index = self.row_index(idx_rm, all_offsets)
             mark("row index")
-            buffer, by_index = self.gather_rows(x_rm, row_index), {}
-            ttnn.deallocate(x_rm)
+            if x_tiles:
+                buffer, by_index = self.untilize_gather_rows(x_all, row_index), {}
+                ttnn.deallocate(x_all)
+            else:
+                buffer, by_index = self.gather_rows(x_rm, row_index), {}
+                ttnn.deallocate(x_rm)
             mark("row gather")
 
         y = self.routed(buffer, region_offsets, counts, by_index)
@@ -573,10 +701,10 @@ class TtSlicedRoutedExperts:
             ttnn.deallocate(summed)
             mark("reduce-scatter over the hidden axis")
         if self.stage_times and len(marks) > 1:
-            self.last_stage_ms = {
-                name: round((t - marks[i][1]) * 1e3, 3) for i, (name, t) in enumerate(marks[1:])
-            }
-            logger.info(f"HY4_G50S sliced routed experts, stages (ms, wall with a synchronize each): {self.last_stage_ms}")
+            self.last_stage_ms = {name: round((t - marks[i][1]) * 1e3, 3) for i, (name, t) in enumerate(marks[1:])}
+            logger.info(
+                f"HY4_G50S sliced routed experts, stages (ms, wall with a synchronize each): {self.last_stage_ms}"
+            )
         if getattr(self, "keep_output", False) and not MOCK:  # (a test's: the result of the last call, per chip)
             self.last_output = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)]
         return out
