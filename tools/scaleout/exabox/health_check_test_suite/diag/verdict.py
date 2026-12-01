@@ -557,7 +557,9 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
                 c["name"] == END_FABRIC
                 and c["status"] == FAIL
                 and (c.get("data") or {}).get("core_open_timeout")
-                and _qsfp_peer_down(report, _chips(c))  # F15: the open's core timeout and a QSFP link down on it
+                # F15: the open's core timeout and a QSFP link down on it. FAIL only: core_open_timeout is also
+                # set on a WARN (a wall stopped early with the timeout text in its output), which is not a hang.
+                and _qsfp_peer_down(report, _chips(c))
             ):
                 c = {**c, "data": {**(c.get("data") or {}), "qsfp_peer_down": True}}
             key = (c["name"], c["status"], tuple(c.get("parts") or ()))

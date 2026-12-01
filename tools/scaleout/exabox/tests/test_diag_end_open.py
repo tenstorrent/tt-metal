@@ -78,6 +78,16 @@ class TestJudgeOpen(unittest.TestCase):
         self.assertEqual(c.parts, [self.chip])
         self.assertIn("no output", judge_open(1, "", False, 370).details)
 
+    def test_a_fail_line_chip_and_the_timed_out_chip_are_both_named(self):
+        other = format_bdf(resets.EXPECTED_BDFS[2])
+        out = (
+            f"{other}, mesh r0 c2: NUMERIC FAIL DRAM: 3 words read wrong\n"
+            "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core\n"
+        )
+        c = judge_open(1, out, False, 370, self.root)
+        self.assertEqual(c.status, FAIL)
+        self.assertEqual(c.parts, sorted([other, self.chip]))
+
     def test_a_minor_number_gap_does_not_shift_the_device_id(self):
         root = self.aux / "gap"
         for minor, bdf in ((0, "0000:41:00.0"), (2, "0000:42:00.0"), (3, "0000:43:00.0")):
