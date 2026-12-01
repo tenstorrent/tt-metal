@@ -95,7 +95,7 @@ PYTEST_TIMEOUT="${PYTEST_TIMEOUT:-900}"
 # Local fork of the upstream test_passthrough_pipeline_block, with the
 # payload=ACTIVATION_W_TOKEN_META fix for the FIFO-mismatch bug introduced
 # by PR #43389. See ../test_passthrough_pipeline.py for details.
-TEST_PATH="$TT_METAL_HOME/tests/ttnn/unit_tests/operations/ccl/blackhole_CI/exabox/deepseek_pipeline_tests/test_passthrough_pipeline.py::test_passthrough_pipeline_block"
+TEST_PATH="$TT_METAL_HOME/tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests/test_passthrough_pipeline.py::test_passthrough_pipeline_block"
 LOG_FILE="/tmp/deepseek_passthrough_$(date +%Y%m%d_%H%M%S).log"
 
 cat <<EOF

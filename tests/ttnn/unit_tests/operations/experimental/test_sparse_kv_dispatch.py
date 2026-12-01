@@ -29,7 +29,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grids
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, moe_fabric_payload_size
-from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tests.ttnn.unit_tests.operations.high_power import require_high_power
 
 # A chip's query rows of a GLM-5.3 5120-token chunk, which is also the cache's block (stripe chunk): 160 on the Galaxy
 # (the 4x4 carve too: its stage runs 2560-token chunks), 640 on a LoudBox, 1280 on a QuietBox.

@@ -44,6 +44,7 @@ from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_powe
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/integration_tests/deepseek_moe"))
 from block_cases import MESH_SP_AXIS, MESHES, MODELS  # noqa: E402
 
 MODES = ("untraced", "traced")

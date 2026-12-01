@@ -384,7 +384,7 @@ def test_bw_workercore_prefetcher(device, op_name, shape, transport):
     one warmup consumer call (drains 1 layer, primes the cached workload), then trace
     captures `trace_repeats` consumer ops (each drains one layer). Sub-device pins the
     consumer to the receivers to avoid dispatch-core collision. Sender/receiver
-    layout from `models/tt_transformers/tt/prefetcher/prefetcher_config.yaml`.
+    layout from `tests/ttnn/unit_tests/operations/transformers/prefetcher_bh_mapping.py`.
 
     `transport` delivers through a GlobalCircularBuffer or through one worker-sender PrefetcherPipe
     per sender, each one layer deep per receiver; both discard receivers wait and pop one page at a
@@ -402,7 +402,10 @@ def test_bw_workercore_prefetcher(device, op_name, shape, transport):
 
     # Production sender/receiver layout (cols 0/7 senders, scattered receivers) from the
     # YAML config. The naive row-major grid collides with dispatch cores on this hardware.
-    from models.tt_transformers.tt.prefetcher import generate_sender_receiver_mapping, ARCH_CONFIG
+    from tests.ttnn.unit_tests.operations.transformers.prefetcher_bh_mapping import (
+        generate_sender_receiver_mapping,
+        ARCH_CONFIG,
+    )
 
     bh_cfg = ARCH_CONFIG["blackhole"]
     raw_mapping = generate_sender_receiver_mapping(num_receivers_per_sender=_NUM_RECV_PER_BANK)

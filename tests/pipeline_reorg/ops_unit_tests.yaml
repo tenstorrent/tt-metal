@@ -488,7 +488,7 @@
   category: ccl
 
 - name: BH Galaxy CCL tests
-  cmd: pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly
+  cmd: pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly tests/ttnn/integration_tests/wan2_2/test_all_gather_minimal_matmul_variable_chunks_bh.py
   skus:
     bh_galaxy:
       timeout: 40
@@ -581,7 +581,7 @@
   category: fused
 
 - name: ttnn reduce group
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/reduce -xv -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/reduce tests/ttnn/integration_tests/sampling/test_tiebreak_input_adjust.py -xv -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 45
