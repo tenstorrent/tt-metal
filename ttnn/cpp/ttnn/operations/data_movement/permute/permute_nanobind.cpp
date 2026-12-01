@@ -54,8 +54,6 @@ void bind_permute(nb::module_& mod) {
             rejected; convert with ``ttnn.to_memory_config`` first); it is done in BFLOAT16 (staged in DRAM) and the
             result is converted back to the input's MX format.
 
-            ``BFLOAT16`` input values must not be NaN when ``dims`` moves the last dimension.
-
         Memory Support:
             - Interleaved: DRAM and L1
             - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED input and output; DRAM-sharded input is also accepted
