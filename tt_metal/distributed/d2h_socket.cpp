@@ -447,7 +447,6 @@ D2HSocket::D2HSocket(
     process_scope_(scope),
     mesh_device_(mesh_device.get()),
     rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), sender_core)) {
-    // Checked on every rank, as in the standard constructor.
     TT_FATAL(fifo_size_ % pcie_alignment_ == 0, "FIFO size must be PCIe-aligned.");
     TT_FATAL(external_config.address != 0, "External config buffer address must be non-zero.");
     const uint32_t l1_alignment = mesh_device->impl().metal_env().get_hal().get_alignment(HalMemType::L1);
@@ -458,8 +457,7 @@ D2HSocket::D2HSocket(
         l1_alignment);
     config_buffer_address_ = external_config.address;
     sender_core_type_ = external_config.sender_core_type;
-    // Unlike the standard constructor, no collective allocation check: the profilers construct these sockets
-    // rank-locally, one per local device. A rank that does not own the sender maps no host memory.
+    // Not collective, unlike the standard constructor: the profilers construct these sockets per local device.
     if (!rank_owns_endpoint_) {
         return;
     }

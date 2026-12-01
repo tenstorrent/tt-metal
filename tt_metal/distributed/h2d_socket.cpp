@@ -365,8 +365,7 @@ void H2DSocketImpl::write_socket_metadata(
     }
 
     if (!config_buffer_ || svc_config_l1_addr_.has_value()) {
-        // External L1 has no MeshBuffer to write through, and WriteShard can't reach service cores, so both write
-        // the config region directly.
+        // WriteShard needs a MeshBuffer, which external L1 lacks, and can't reach service cores.
         auto* device = internal::get_device(*mesh_device, recv_core_.device_coord);
         std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(&md), sizeof(md));
         tt::tt_metal::detail::WriteToDeviceL1(device, recv_core_.core_coord, config_buffer_address_, bytes);

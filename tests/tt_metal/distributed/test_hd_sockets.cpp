@@ -44,8 +44,7 @@
 
 namespace tt::tt_metal::distributed {
 
-// Drains `input_socket`, whose receiver is recv_core, into L1 there with a receiver kernel and checks each
-// iteration's data in that L1.
+// Drains the socket into L1 on its receiver core, recv_core, and checks each iteration's data there.
 void drive_h2d_socket(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
     H2DSocket& input_socket,

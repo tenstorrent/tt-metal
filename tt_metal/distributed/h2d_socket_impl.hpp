@@ -153,8 +153,7 @@ private:
         const PinnedBufferInfo& bytes_acked_info,
         const PinnedBufferInfo& data_info);
     void init_receiver_tlb(const std::shared_ptr<MeshDevice>& mesh_device);
-    // Owning rank of a worker-core receiver, once config_buffer_address_ and aligned_data_buf_start_ are set: pins
-    // the host buffers, writes the socket metadata, maps the receiver and stamps the connector state.
+    // Owner-rank setup of a worker-core receiver; needs config_buffer_address_ and aligned_data_buf_start_ set.
     void init_owner_endpoint(const std::shared_ptr<MeshDevice>& mesh_device);
 
     // Mock owner only: alias bytes_acked_ptr_ to bytes_sent_ so the FIFO reads as drained.

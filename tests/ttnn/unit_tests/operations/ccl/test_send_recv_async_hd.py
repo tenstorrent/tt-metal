@@ -705,10 +705,9 @@ def _round_up(value, alignment):
 
 
 def _reserve_l1(mesh_device, core_coord, num_bytes):
-    """Reserves ``num_bytes`` of L1 on ``core_coord`` of every device, as a one-core sharded tensor.
+    """Reserves ``num_bytes`` of L1 on ``core_coord`` of every device; the returned tensor holds it.
 
-    Returns the tensor, which keeps the region reserved while it lives, and the region's L1 address. The tensor is
-    allocated, not written: a queued write into the region could land after the socket's own writes there.
+    Allocated, not written: a queued write into the region could land after the socket's own writes there.
     """
     num_words = num_bytes // 4
     shard_spec = ttnn.ShardSpec(
@@ -725,10 +724,7 @@ def _reserve_l1(mesh_device, core_coord, num_bytes):
 
 
 def _reserve_h2d_l1(mesh_device, core_coord, fifo_size_bytes):
-    """Reserves an H2D socket's config buffer and PCIe-aligned data FIFO on ``core_coord``.
-
-    Returns the tensors holding the regions and the ``H2DSocket.ExternalL1Buffers`` describing them.
-    """
+    """Reserves an H2D socket's config buffer and PCIe-aligned data FIFO on ``core_coord``."""
     config_size = ttnn.H2DSocket.required_config_buffer_size(ttnn.get_l1_alignment())
     config, config_address = _reserve_l1(mesh_device, core_coord, config_size)
     fifo, fifo_base = _reserve_l1(mesh_device, core_coord, fifo_size_bytes + _BH_PCIE_ALIGNMENT)

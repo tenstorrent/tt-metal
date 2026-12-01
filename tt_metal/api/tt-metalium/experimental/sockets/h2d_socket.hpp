@@ -133,11 +133,10 @@ public:
         H2DMode h2d_mode = H2DMode::HOST_PUSH);
 
     /**
-     * @brief L1 regions on a Tensix receiver core that the caller has already reserved for the socket.
+     * @brief L1 regions on a Tensix receiver core that the caller has reserved for the socket.
      *
-     * For callers that own their receiver core's L1 layout, e.g. one program that holds a stage once per mesh group,
-     * with each group's socket at the same addresses on its own chip. Both regions must lie in the core's allocatable
-     * L1, must not overlap, and must stay reserved for the life of the socket and of any connector attached to it.
+     * Both regions must lie in the core's allocatable L1, must not overlap, and must stay reserved while the socket or
+     * any connector attached to it lives.
      */
     struct ExternalL1Buffers {
         uint32_t config_buffer_address;  ///< L1-aligned start of the socket's config buffer.
@@ -146,24 +145,19 @@ public:
         uint32_t data_fifo_size;  ///< HOST_PUSH: bytes reserved there; at least fifo_size. Unused in DEVICE_PULL.
     };
 
-    /**
-     * @brief Minimum size in bytes of the config region in an ExternalL1Buffers.
-     */
+    /** @brief Minimum size in bytes of the config region in an ExternalL1Buffers. */
     static uint32_t required_config_buffer_size(uint32_t l1_alignment);
 
     /**
      * @brief Constructs an H2DSocket for a Tensix receiver whose L1 the caller has reserved.
      *
      * Behaves as the standard constructor, except that the config buffer and, in HOST_PUSH, the data FIFO are the
-     * caller's regions in `l1`, so nothing is allocated on the device. In DEVICE_PULL the FIFO lives in pinned host
-     * memory as in the standard constructor. The socket exports like a standard one, and a connector attaches to it
-     * through connect() or connect_from_descriptor().
+     * caller's regions in `l1`, so nothing is allocated on the device.
      *
-     * The constructor writes the socket's metadata into the config region directly, not through a command queue, so
-     * every earlier write into either region (e.g. a queued buffer write) must have completed before the socket is
-     * constructed.
+     * The metadata is written into the config region directly, not through a command queue, so earlier writes into
+     * either region must complete before construction.
      *
-     * All ranks sharing the mesh must construct the socket, with the same arguments. Only the rank owning recv_core
+     * All ranks sharing the mesh must construct the socket with the same arguments. Only the rank owning recv_core
      * maps host memory and may write or export the socket.
      *
      * @param mesh_device The mesh device containing the target core.

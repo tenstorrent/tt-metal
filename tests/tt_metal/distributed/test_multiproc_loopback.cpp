@@ -61,7 +61,7 @@ constexpr LoopbackConfig loopback_configs[] = {
 
 const MeshCoreCoord SOCKET_CORE = {MeshCoordinate(0, 0), CoreCoord(0, 0)};
 
-// An L1 region on the socket core of every device, held for as long as a socket in it lives.
+// One-core L1 region on SOCKET_CORE of every device.
 std::shared_ptr<MeshBuffer> reserve_socket_core_l1(const std::shared_ptr<MeshDevice>& mesh_device, uint32_t size) {
     const DeviceLocalBufferConfig local_config{
         .page_size = size,
@@ -75,7 +75,7 @@ std::shared_ptr<MeshBuffer> reserve_socket_core_l1(const std::shared_ptr<MeshDev
 }
 
 // drive_from_launcher, if set, runs on the launcher's own sockets after the kernel is enqueued. external_l1 puts
-// the H2D socket in L1 the launcher reserves itself instead of L1 the socket allocates.
+// the H2D socket in L1 the launcher reserves.
 void run_launcher(
     const std::shared_ptr<MeshDevice>& mesh_device,
     H2DMode h2d_mode,
