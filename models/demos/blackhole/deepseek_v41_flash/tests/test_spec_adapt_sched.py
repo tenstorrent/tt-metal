@@ -35,3 +35,15 @@ def test_fixed_and_masking():
     act = torch.tensor([True, False, False, False])
     conf = torch.tensor([[0.95] * 5] + [[0.0] * 5] * 3)  # inactive users must not influence the choice
     assert a.choose(conf, act) == 3
+
+
+def test_reseed_after_probing_run_logs_round_times():
+    """rel7 (fix of d1947e32375): after a run that probed, ``times`` holds int k keys and "probe"; a re-seed sorted int vs str -> TypeError"""
+    a = _mk({3: 57.0, 5: 60.0})
+    a.times["probe"] = 61.0
+    a.runners, a.runner0, a.probe0 = {}, None, None
+    a.seedr = type("S", (), {"seed": staticmethod(lambda tokens, lens, first: ("X0", "base"))})()
+    logs = []
+    a.log = logs.append
+    assert a.seed(None, None, None) == ("X0", "base")
+    assert "round-time table" in logs[-1] and "probe" in logs[-1]
