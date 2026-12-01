@@ -58,7 +58,7 @@ CKPT_MAX = int(os.environ.get("P_CKPT_MAX", "64"))
 EVICT_W = float(os.environ.get("P_EVICT_W", "0"))  # cost-aware eviction (0 = LRU): victim = oldest after adding EVICT_W seconds per million cached tokens (keeps expensive-to-rebuild giants; the replay used 100 requests per M tokens = about 300 s per M at 0.3 req/s: P_EVICT_W=300; B=32 proxy 93.9 -> 94.2 %)
 XCONV = os.environ.get("P_XCONV", "0") == "1"  # NEW lever (device-untested): first turns restart from another conversation's shared prefix (host copy of rows [0, p) into the new slot)  # deltas below the exact-tail floor: off | cont (continue with the decoder on, needs T2) | ckpt (ring checkpoint at the last chunk start)
 NSMALL = int(os.environ.get("P_SLOTS_SMALL", "0"))  # (pfrate 12-01) two slot classes: P_SLOTS large slots at P_MAXSEQ + P_SLOTS_SMALL small slots at P_SMALL_SEQ (a second KV allocation; slots sized by length class)
-SMALLSEQ = int(os.environ.get("P_SMALL_SEQ", "261120"))  # (a multiple of the 5120 chunk: the engine caches assert max_seq % chunk == 0; 51 chunks)
+SMALLSEQ = int(os.environ.get("P_SMALL_SEQ", "256000"))  # (an EVEN number of 5120 chunks: max_seq % chunk == 0 (engine caches) and the ratio-2 compressed rows whole tiles (sparse_attention P.77 assert: 51 chunks = 4080 rows fails))
 NSLOT = int(os.environ.get("P_SLOTS", "4"))  # resident P slots (prefix cache): DRAM per slot at 100k is ~0.15 GiB [E]
 ACK = os.environ.get("P_ACK", "sink")  # sink: the branch's host-sink ack (device sync per layer); nosync: no sink, reads enqueued behind each chunk
 IDS = os.environ["P_IDS"]
@@ -107,7 +107,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     dram(f"after build (P_SLOTS={NSLOT}, max_seq {MAXSEQ}); engram_on={runtime.model.engram_on()}")
     kv_small = None
     if NSMALL:  # (pfrate 12-01) the small class: its own engine caches (slabs of SMALLSEQ positions per slot); global slot g >= NSLOT -> (kv_small, g - NSLOT)
-        assert SMALLSEQ % chunk == 0 and SMALLSEQ < MAXSEQ, (SMALLSEQ, chunk, MAXSEQ)
+        assert SMALLSEQ % (2 * chunk) == 0 and SMALLSEQ < MAXSEQ, ("P_SMALL_SEQ must be an even number of chunks", SMALLSEQ, chunk, MAXSEQ)
         assert os.environ.get("P_TRACE", "0") != "1" and os.environ.get("P_TABLE", "0") != "1", "P_SLOTS_SMALL: the chunk tracer / the UMD table know one KV allocation only"
         kv_small = build_kv(mesh_device, NSMALL, SMALLSEQ, chunk)
         # (.45 12-01 [M]: runtime.state() builds a slot's DS41DeviceState with the RUNTIME's max_seq (1M): its compressor asserts slab rows == max_seq's rows (4080 vs 16320).
