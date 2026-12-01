@@ -48,6 +48,9 @@ POOL = int(os.environ.get("HY4_SP_POOL", "40"))
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 PROMPT, DELTA = int(os.environ.get("HY4_SP_PROMPT", "5000")), int(os.environ.get("HY4_SP_DELTA", "900"))
 CTX = 94208
+# HY4_SP_HASH=0: the ladder WITHOUT the host's hashes of the later stacks' tensors (check (b): 111 s a round on the
+# board, 16 rounds with three stacks): for a rung whose question is the rows (the shared work area)
+HASH = os.environ.get("HY4_SP_HASH", "1") != "0"
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -351,7 +354,7 @@ def test_ladder(mesh_device):
                 )
             return held
 
-        held = [held_by(stack) for stack in later]
+        held = [held_by(stack) if HASH else {} for stack in later]
         if len(later) > 1:  # (buffers both later stacks reach, the weights: hashed with each, no pass writes them)
             addr = lambda t: int(ttnn.get_device_tensors(t)[0].buffer_address())
             both = set.intersection(*[{addr(t) for t in h.values()} for h in held])
@@ -377,6 +380,8 @@ def test_ladder(mesh_device):
             assert not hit, f"the first stack's passes wrote tensors of stack {i}: {hit[:8]}"
 
         def others_unchanged(i, what, sums):  # (three stacks: a later stack's passes and the OTHER later stack)
+            if not HASH:
+                return
             for j, h in enumerate(held, start=1):
                 if j != i:
                     hit = changed(sums[j - 1], hashed(mesh, h)[0])
@@ -386,7 +391,7 @@ def test_ladder(mesh_device):
         # each later stack's first replay, a wait behind every segment
         s0 = 0 if own else CTX  # (its own caches: behind nothing; the first's caches: behind the context)
         for i, second in enumerate(later, start=1):
-            sums = [hashed(mesh, h)[0] for h in held] if len(later) > 1 else []
+            sums = [hashed(mesh, h)[0] for h in held] if len(later) > 1 and HASH else []
             rows2 = second["rows"]
             say(
                 f"NOW the first replay of stack {i} ({rows2} rows): [{s0}, {s0 + min(rows2, 1024)}), a wait behind every segment"
@@ -420,14 +425,33 @@ def test_ladder(mesh_device):
                 ttnn.synchronize_device(mesh)
                 return cache_rows(first["bridge"], total)
 
+            def rows_sha(rows):  # (sha1 of a turn's cache rows, latent slots then index keys: one line a turn)
+                import hashlib
+
+                h = hashlib.sha1()
+                for part in rows:
+                    for layer in sorted(part):
+                        t = part[layer][: total - 1].contiguous()
+                        h.update(
+                            t.view(torch.uint8).numpy().tobytes() if t.dtype != torch.bool else t.numpy().tobytes()
+                        )
+                return h.hexdigest()
+
             a = turn(first)
+            say(f"TURN ROWS sha1, the long stack's turn: {rows_sha(a)}")
             for i, second in enumerate(later, start=1):
-                sums = [hashed(mesh, h)[0] for h in held] if len(later) > 1 else []
+                sums = [hashed(mesh, h)[0] for h in held] if len(later) > 1 and HASH else []
                 b = turn(second)
                 others_unchanged(i, "a turn", sums)
                 a2 = turn(first)  # A B A: the long stack again over rows the later one wrote
-                again = all(bool(torch.equal(a[0][k], a2[0][k])) for k in a[0])
-                say(f"A B A: the long stack's rows after stack {i}'s turn are its rows of before: {again}")
+                again = all(bool(torch.equal(a[0][k], a2[0][k])) for k in a[0]) and all(
+                    bool(torch.equal(a[1][k], a2[1][k])) for k in a[1]
+                )
+                say(f"TURN ROWS sha1, stack {i}'s turn ({second['rows']} rows a pass): {rows_sha(b)}")
+                say(
+                    f"A B A: the long stack's rows (latent and index keys) after stack {i}'s turn are its rows of "
+                    f"before: {again}; TURN ROWS sha1, the long stack's turn again: {rows_sha(a2)}"
+                )
                 assert again
                 compared.append((i, a, b))
         bad = []
