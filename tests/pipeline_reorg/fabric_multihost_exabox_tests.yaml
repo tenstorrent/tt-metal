@@ -565,7 +565,7 @@
       | tee "${PIPELINE_DIR}/teardown_multihost_context.log"
   skus:
     bh_sc4:
-      timeout: 15  # 10 cross-host cases of two ttnn ranks; ~5 min of work plus SC4 setup/network overhead
+      timeout: 15
   owner_id: U08RRAU5E15 # Ridvan Song
   team: scaleout
   budget_type: e2e

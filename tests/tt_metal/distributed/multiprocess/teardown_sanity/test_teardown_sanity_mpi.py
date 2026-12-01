@@ -717,6 +717,55 @@ def test_32_wrappers_hold_a_tool_connection_each():
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# a remote host that cannot take part: its MPI/PMIx install is missing or its daemon never comes up. Launched with a
+# stand-in for ssh (PRRTE's plm_ssh_agent, tests/.../agents/) so one host plays the remote one.
+# ---------------------------------------------------------------------------------------------------------------
+AGENTS = Path(__file__).resolve().parent / "agents"
+
+
+def remote_cmd(agent: str, ttrun_extra: tuple = ()) -> list:
+    """tt-run with every rank on a "remote" host reached through the agent script (PRRTE calls it as ssh would)."""
+    return ttrun_mpi_cmd(f"--host nowhere:3 --prtemca plm_ssh_agent {AGENTS / agent}", ttrun_extra=ttrun_extra)
+
+
+def test_remote_host_through_agent_runs():
+    """The control: the agent runs the remote daemon here; three ranks on "nowhere" finish normally, exit 0."""
+    r = run_case("remote_agent_ok", {**NP, "PROBE_SCENARIO": "clean"}, DEADLINE_END, cmd=remote_cmd("ssh_local"))
+    ended(r)
+    assert r.exit == 0, str(r)
+    clean(r)
+
+
+def test_remote_host_without_pmix_fails_fast():
+    """The remote host has no PMIx (or no OpenMPI at all): its prted cannot even load. PRRTE reports the daemon lost at
+    once; tt-run ends non-zero within seconds, names the host and prted's own error (the missing library), says no
+    rank ran, and leaves nothing. Never a hang, never a tt-smi hint."""
+    r = run_case("remote_no_pmix", {**NP, "PROBE_SCENARIO": "clean"}, DEADLINE_END, cmd=remote_cmd("ssh_missing_pmix"))
+    ended(r)
+    nonzero(r)
+    assert r.wall_s < 30, str(r)
+    assert "could not start its daemon on nowhere" in r.log and "libpmix.so.2" in r.log, r.log[-3000:]
+    assert "No rank ran" in r.log and "tt-smi" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_remote_daemon_never_starts_ends_at_the_clock():
+    """The remote host answers but its daemon never comes up (a wedged host, a stuck launch agent): PRRTE has no
+    launch timeout, so the job's --job-timeout is the guard. tt-run stops the job at the clock, ends what the launcher
+    left (the agent's process included) and returns 241 with nothing left."""
+    r = run_case(
+        "remote_daemon_hangs",
+        {**NP, "PROBE_SCENARIO": "clean", "TT_RUN_STOP_GRACE_S": "4"},
+        DEADLINE_END,
+        cmd=remote_cmd("ssh_prted_hangs", ttrun_extra=("--job-timeout", "8")),
+    )
+    ended(r)
+    assert "reached its --job-timeout" in r.log, r.log[-3000:]
+    assert r.exit == 241, str(r)
+    assert "Traceback" not in r.log, r.log[-3000:]
+    clean(r)
+
+
 # raw MPI: does the OpenMPI/PRRTE build we ship meet what the rank side relies on? (gates only)
 # ---------------------------------------------------------------------------------------------------------------
 def test_mpi_delivers_proc_failed_ulfm():

@@ -1,0 +1,4 @@
+#!/bin/bash
+# A launch agent standing in for ssh: the remote host answers but its prted never comes up (a wedged host).
+host="$1"; shift
+sleep 3600

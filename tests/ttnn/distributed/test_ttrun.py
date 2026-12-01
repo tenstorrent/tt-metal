@@ -2730,8 +2730,8 @@ class TestJobOwnership:
 
         # pidfds are only for leftovers: a job that leaves nothing behind never opens one.
         opened = []
-        real = m.os.pidfd_open
-        monkeypatch.setattr(m.os, "pidfd_open", lambda pid, flags=0: opened.append(pid) or real(pid, flags))
+        real = m._pidfd_open  # tt-run's seam: os.pidfd_open, or the raw syscall on a Python built without it
+        monkeypatch.setattr(m, "_pidfd_open", lambda pid: opened.append(pid) or real(pid))
         text, rc = self._logged_rc(lambda: m.run_launcher(["bash", "-c", "exit 0"], cwd=tmp_path))
         assert rc == 0 and "outcome=clean exit=0" in text, text
         assert opened == [], f"pidfds opened with nothing left: {opened}"
@@ -2744,12 +2744,12 @@ class TestJobOwnership:
         # pidfd_open can refuse a pid that is no longer a process tt-run can address (EINVAL: a thread reusing the
         # number, another pid namespace). That pid is left alone, never signalled, and the job keeps its own code
         # (the SC4 multicast run at 71e3b64 exited 1 on an unhandled EINVAL here).
-        def refuse(pid, flags=0):
+        def refuse(pid):
             raise OSError(errno.EINVAL, "Invalid argument")
 
         sent = []
-        monkeypatch.setattr(m.os, "pidfd_open", refuse)
-        monkeypatch.setattr(m.signal, "pidfd_send_signal", lambda fd, sig: sent.append(sig))
+        monkeypatch.setattr(m, "_pidfd_open", refuse)
+        monkeypatch.setattr(m, "_pidfd_send_signal", lambda fd, sig: sent.append(sig))
         text, rc = self._logged_rc(lambda: m.run_launcher(["bash", "-c", "(sleep 3 &) ; exit 0"], cwd=tmp_path))
         assert rc == 0 and "outcome=clean exit=0" in text, text
         assert "cannot watch pid" in text and "left alone, never signalled" in text, text

@@ -230,6 +230,45 @@ _MPI_ABORT_BANNER = "MPI_ABORT was invoked"
 # prterun's banner when a host's daemon died: prterun still exits 0, so tt-run fails the job itself.
 _DAEMON_LOST_BANNER = "PRTE has lost communication with a remote daemon"
 
+# prted's own line when it cannot start on a host (a library or the binary missing there): shown instead of the
+# generic daemon-lost text, since no rank ever ran.
+_DAEMON_START_ERRORS = (
+    "error while loading shared libraries",
+    "command not found",
+    "No such file or directory",
+    "Permission denied",
+)
+
+
+def _pidfd_open(pid: int) -> int:
+    """os.pidfd_open, or the raw syscall when this Python was built without the wrapper (the kernel has it)."""
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.syscall(434, ctypes.c_int(pid), ctypes.c_uint(0))  # SYS_pidfd_open, x86-64 and aarch64
+    if fd < 0:
+        errno = ctypes.get_errno()
+        raise (ProcessLookupError if errno == 3 else OSError)(errno, os.strerror(errno))
+    return fd
+
+
+def _pidfd_send_signal(pidfd: int, sig: int) -> None:
+    """signal.pidfd_send_signal, or the raw syscall when this Python has no wrapper for it."""
+    if hasattr(signal, "pidfd_send_signal"):
+        signal.pidfd_send_signal(pidfd, sig)
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if (
+        libc.syscall(424, ctypes.c_int(pidfd), ctypes.c_int(int(sig)), None, ctypes.c_uint(0)) < 0
+    ):  # SYS_pidfd_send_signal
+        errno = ctypes.get_errno()
+        raise (ProcessLookupError if errno == 3 else OSError)(errno, os.strerror(errno))
+
+
 _KILLED_OTHERS = (
     "the launcher then killed the other ranks (SIGTERM, then SIGKILL 250 ms later), so devices may be left unhealthy"
 )
@@ -438,6 +477,20 @@ class LaunchedJob:
         if _DAEMON_LOST_BANNER in t:
             h = re.search(r"Remote daemon: \S+ on node (\S+)", t)
             where = h.group(1) if h else "a remote host"
+            start_error = next(
+                (
+                    line.strip()
+                    for line in launcher_stderr.splitlines()
+                    if any(e in line for e in _DAEMON_START_ERRORS) and "[tt-run]" not in line
+                ),
+                None,
+            )
+            if start_error:
+                return (
+                    f"the launcher could not start its daemon on {where}: {start_error!r}. No rank ran. Check the "
+                    f"MPI and PMIx install and the launch agent (ssh) on {where}. tt-run returns {rc}.",
+                    f"daemon on {where}",
+                )
             return (
                 f"the launcher lost its daemon on {where} and ended the job (the ranks there were stopped by their "
                 f"wrappers); {tail}",
@@ -551,7 +604,7 @@ class LaunchedJob:
         for pid in pids:
             if pid not in self._pidfds and pid not in self._unwatchable:
                 try:
-                    self._pidfds[pid] = os.pidfd_open(pid)
+                    self._pidfds[pid] = _pidfd_open(pid)
                 except ProcessLookupError:
                     # Already exited and reaped: the kernel opens no pidfd (ESRCH), so it is skipped quietly. No
                     # liveness check is made first, since the open is that check, atomically; a zombie never gets here
@@ -910,7 +963,7 @@ class LaunchedJob:
             send = signal.SIGSTOP if signum == signal.SIGTSTP else signum
             for pid in pids:
                 try:
-                    signal.pidfd_send_signal(leftovers[pid], send)
+                    _pidfd_send_signal(leftovers[pid], send)
                 except ProcessLookupError:
                     pass
             if pids:
@@ -1179,7 +1232,7 @@ class LaunchedJob:
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for fd in survivors.values():
                 try:
-                    signal.pidfd_send_signal(fd, sig)  # this process, never another that reuses its pid
+                    _pidfd_send_signal(fd, sig)  # this process, never another that reuses its pid
                 except ProcessLookupError:
                     pass
             self._wait_gone(list(survivors.values()), KILL_GRACE_S)

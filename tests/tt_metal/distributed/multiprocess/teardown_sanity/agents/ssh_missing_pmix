@@ -1,0 +1,6 @@
+#!/bin/bash
+# A launch agent standing in for ssh: the remote host has no PMIx, so its prted cannot start.
+# PRRTE calls it as: <agent> <host> <prted command line...>
+host="$1"; shift
+echo "prted: error while loading shared libraries: libpmix.so.2: cannot open shared object file: No such file or directory" >&2
+exit 127

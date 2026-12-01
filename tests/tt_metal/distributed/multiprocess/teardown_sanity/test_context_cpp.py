@@ -261,6 +261,9 @@ def test_exit0_with_peer_in_own_code_is_forced_at_the_clock():
     clean(r)
 
 
+@pytest.mark.parametrize(
+    "coll, what", [("barrier_skip", "barrier"), ("recv_no_send", "recv"), ("allgather_skip", "all_gather")]
+)
 def test_operation_timeout_fails_the_rank(coll, what):
     """Rank 1 never joins; TT_METAL_OPERATION_TIMEOUT_SECONDS=4: rank 0's wait gives up, the rank fails on its own
     ("did not complete within ... 4 s") and leaves through teardown; the job stops with 1 naming rank 0."""
