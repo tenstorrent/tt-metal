@@ -437,6 +437,52 @@ def test_mhc_mix(mesh_device, post, mode):
 
 @GALAXY
 @pytest.mark.timeout(900)
+@pytest.mark.parametrize("rows", [960, 1888])
+def test_mhc_determinism(mesh_device, rows):
+    """The fused mixes and the fused Sinkhorn give bitwise the same output on every call and on every device (same
+    replicated input), interleaved with other ops that churn the allocator; at the pass's and the batched-CFG rows."""
+    from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
+
+    gen = torch.Generator().manual_seed(79)
+    t, c, n, repeats = rows, tm.HIDDEN, tm.MHC_STREAMS, 12
+
+    def dev(a, dtype=ttnn.bfloat16):
+        return ttnn.from_torch(a.view(1, 1, *a.shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def host(a):
+        return ttnn.to_torch(a, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+
+    x, y = dev(torch.randn(t, n * c, generator=gen)), dev(torch.randn(t, c, generator=gen))
+    res, post = dev(torch.rand(t, n * n, generator=gen)), dev(torch.rand(t, n, generator=gen))
+    pre = dev(torch.rand(t, n, generator=gen))
+    logits = dev(torch.randn(t, n * n, generator=gen), ttnn.float32)
+    sk = MHCSinkhorn(mesh_device, 0.5, torch.randn(n * n, generator=gen), 1.0)
+    cases = {
+        "mix_post": lambda: mhc_mix(x, res, n, y=y, post=post),
+        "mix_pre": lambda: mhc_mix(x, pre, n),
+        "sinkhorn_fused": lambda: sk(logits, fused=True),
+        "sinkhorn_ttnn": lambda: sk(logits),
+    }
+    first, bad = {}, {}
+    for it in range(repeats):
+        junk = [ttnn.multiply(x, 1.5 + it), ttnn.exp(logits)]  # other programs and allocations in between
+        for name, fn in cases.items():
+            out = host(fn())
+            per_dev = (out != out[:1]).any().item()  # devices disagree
+            if name not in first:
+                first[name] = out
+            diff = (out != first[name]).float().mean().item()
+            if per_dev or diff:
+                bad.setdefault(name, []).append((it, per_dev, diff))
+        del junk
+    logger.info(f"MHC DETERMINISM rows {rows}: {bad or 'all bitwise equal'}")
+    assert not bad, bad
+
+
+@GALAXY
+@pytest.mark.timeout(900)
 def test_mhc_time(mesh_device):
     """Timing only (logged): per call, the host's time to issue and the wall time with the device (calls back to back,
     one synchronize at the end) of the fused mixes, the eltwise post-mix, and the Sinkhorn, at the pass's rows."""
@@ -535,6 +581,15 @@ def test_preview_layer(mesh_device, layer_idx):
     delta, delta_ref = out - s.float(), expected - s.float()
     check(f"preview_layer_update[{layer_idx}]", delta, delta_ref, pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False,
           **details)  # fmt: skip
+    # Determinism: the same input again, both paths, bitwise.
+    for fast in (True, False):
+        layer.fused_mix = layer.fold_norm = fast
+        a = tok.to_host(layer(tok.to_device(s), tok.rope, tok.masks, tok.n))
+        b = tok.to_host(layer(tok.to_device(s), tok.rope, tok.masks, tok.n))
+        msg = f"{(a != b).float().mean().item():.3e} of outputs differ, max {(a - b).abs().max().item():.3e}"
+        if fast:
+            msg += f"; vs the first fast call: {(a != out).float().mean().item():.3e}"
+        logger.info(f"LAYER DETERMINISM [{layer_idx}] {'fast' if fast else 'eltwise'} mHC: {msg}")
     # The eltwise mHC path (unfused stream mixes, unfolded norm), recorded: the fast path must not move the numbers.
     # (MoE: the eltwise run routes on its own, compared with the reference fed the fast run's expert choice.)
     layer.fused_mix = layer.fold_norm = False

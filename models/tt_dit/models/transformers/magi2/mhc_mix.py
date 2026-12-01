@@ -56,6 +56,13 @@ def _plan(total: int, grid) -> tuple[list[tuple[ttnn.CoreCoord, int, int]], ttnn
     return _PLANS[key]
 
 
+def _work_defines(total: int, grid) -> list[tuple[str, str]]:
+    """The kernels compute their own share of `_plan`'s deal from their logical core coordinates (no per-core runtime
+    args: on the 4x8 mesh a generic_op's host time grows with cores x kernels x devices of runtime args)."""
+    ncores = min(total, grid.x * grid.y)
+    return [("MHC_TOTAL", str(total)), ("MHC_NCORES", str(ncores)), ("MHC_GRID_Y", str(grid.y))]
+
+
 def _check(name: str, t: ttnn.Tensor) -> None:
     assert t.dtype == ttnn.bfloat16, f"mhc_mix: {name} must be bfloat16 (got {t.dtype})"
     assert t.layout == ttnn.TILE_LAYOUT, f"mhc_mix: {name} must be TILE layout"
@@ -120,7 +127,9 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
     key = ("sinkhorn", id(device), T, iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
-        work, cores = _plan(T // TILE, device.compute_with_storage_grid_size())
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(T // TILE, grid)
+        wd = _work_defines(T // TILE, grid)
 
         def cb(index, tiles):
             return ttnn.CBDescriptor(
@@ -138,9 +147,6 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
         writer_ct = [SK_OUT, 1, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         compute_ct = [SK_IN_MM, SK_IN_CP, SK_K, SK_A_MM, SK_A_CP, SK_OUT, 2 * iters, f32_bits(eps)]
         rts = [ttnn.RuntimeArgs() for _ in range(3)]
-        for core, start, count in work:
-            for rt in rts:
-                rt[core.x][core.y] = [start, count]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for index in (SK_IN_CP, SK_A_CP):
@@ -149,12 +155,12 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_sinkhorn.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=rts[0], common_runtime_args=[0, 0, 0],
-                                  config=ttnn.ReaderConfigDescriptor()),
+                                  config=ttnn.ReaderConfigDescriptor(), defines=wd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=rts[1], common_runtime_args=[0],
-                                  config=ttnn.WriterConfigDescriptor()),
+                                  config=ttnn.WriterConfigDescriptor(), defines=wd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_sinkhorn.cpp"), core_ranges=cores,
-                                  compile_time_args=compute_ct, runtime_args=rts[2], config=compute_cfg),
+                                  compile_time_args=compute_ct, runtime_args=rts[2], config=compute_cfg, defines=wd),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686301 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
@@ -176,7 +182,9 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode):
     T, C = x.padded_shape[-2], x.padded_shape[-1] // n
     Ct = C // TILE
     n_coef = n_out * n + (n_out if has_y else 0)
-    work, cores = _plan((T // TILE) * Ct, device.compute_with_storage_grid_size())
+    grid = device.compute_with_storage_grid_size()
+    _, cores = _plan((T // TILE) * Ct, grid)
+    wd = _work_defines((T // TILE) * Ct, grid)
 
     def cb(index, tiles):
         return ttnn.CBDescriptor(
@@ -195,10 +203,6 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode):
     compute_ct = [CB_X, CB_Y, CB_COL, CB_BCAST, CB_OUT, n, n_out, int(has_y), Ct]
 
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for core, start, count in work:
-        reader_rt[core.x][core.y] = [start, count]
-        writer_rt[core.x][core.y] = [start, count]
-        compute_rt[core.x][core.y] = [start, count]
 
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     kernels = [
@@ -209,6 +213,7 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode):
             runtime_args=reader_rt,
             common_runtime_args=[0, 0, 0, 0],
             config=ttnn.ReaderConfigDescriptor(),
+            defines=wd,
         ),
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"),
@@ -217,6 +222,7 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode):
             runtime_args=writer_rt,
             common_runtime_args=[0],
             config=ttnn.WriterConfigDescriptor(),
+            defines=wd,
         ),
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_mix.cpp"),
@@ -224,7 +230,7 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode):
             compile_time_args=compute_ct,
             runtime_args=compute_rt,
             config=compute_cfg,
-            defines=[("MHC_MODE", str(mode))],
+            defines=[("MHC_MODE", str(mode))] + wd,
         ),
     ]
     # a fixed program hash per configuration (the generic op skips hashing the descriptor); the key's device id
