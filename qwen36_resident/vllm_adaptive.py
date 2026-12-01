@@ -665,7 +665,7 @@ class Qwen36ResidentAdaptiveForCausalLM(ResidentRowsAdapter):
     ):
         import time
 
-        self.engine.flush_stores()  # (다-3: before a promotion reads the taps or a step can reuse the queued KV pages)
+        self.engine.flush_stores(step=True)  # (다-3: what a prompt left for after its first token; promotions: propose)
         t0 = time.perf_counter()
         self._calls[0] += 1
         if TIMING and getattr(self, "_last_dec", None) is not None:
@@ -733,7 +733,11 @@ class Qwen36ResidentAdaptiveForCausalLM(ResidentRowsAdapter):
                     tokens, start_pos = tokens[:, :1], start_pos[:, 0]
                     kwargs = dict(kwargs, reload_inputs=True, reload_page_table=False)
                     kwargs["reload_sampling_params"] = kwargs.get("sampling_params") is not None
-                out = super().decode_forward(tokens, start_pos, page_table, *args, slot_remap=slot_remap, **kwargs)
+                self._step_flushed = True  # (this step's flush_stores ran above)
+                try:
+                    out = super().decode_forward(tokens, start_pos, page_table, *args, slot_remap=slot_remap, **kwargs)
+                finally:
+                    self._step_flushed = False
                 if kwargs.get("reload_inputs", True):
                     self._plain_stale = False
                 self._lap("decode_plain", t1)

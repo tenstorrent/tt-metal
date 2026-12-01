@@ -71,9 +71,10 @@ RESUME_CHUNK = os.environ.get("RESIDENT_RESUME_CHUNK", "1") == "1"
 STORE_CAPTURE = os.environ.get("RESIDENT_STORE_CAPTURE", "1") == "1"
 # (다-3) host copies left until after the prompt's first token: a captured boundary's entry (the pool's KV below H to
 # host, ~55 ms at 12K tokens, ~110 at 32K, + its drafter taps) and the prompt's window taps (on_taps, ~20-35 ms) are
-# queued and built at the next engine call (flush_stores: at the start of the next prefill / decode / propose /
-# preemption / release, and before any PP pass — PPPrefill.on_reset: the tap ring and the request's KV pages are as
-# the prefill left them until then). 0: built at once (A/B)
+# queued and built at a later engine call (flush_stores: at the start of the next prefill / propose / preemption /
+# release, and before any PP pass — PPPrefill.on_reset: the tap ring and the request's KV pages are as the prefill
+# left them until then; a decode step's dispatch runs what was queued before the previous one, as the first token
+# leaves only after the next dispatch returns). 0: built at once (A/B)
 DEFER_HOST = os.environ.get("RESIDENT_DEFER_HOST", "1") == "1"
 # (다-3) a hit's load_prefix takes the conv history row from the host snapshot just restored (its "hist", the compact
 # pages a gather from the slot reads back) instead of gathering it from the device (~8 ms). 0: gathered (A/B)
@@ -736,7 +737,8 @@ class ResidentRowsAdapter:
         **kwargs,
     ):
         assert "reset_batch" not in kwargs, "contract 1 adapters take the explicit reload commands"
-        self.engine.flush_stores()  # (다-3: the host work a prompt left for after its first token)
+        if not getattr(self, "_step_flushed", False):  # (the adaptive class flushed for this step already)
+            self.engine.flush_stores(step=True)  # (다-3: the host work a prompt left for after its first token)
         if reload_inputs and reload_page_table:
             raise RuntimeError("reload_inputs and reload_page_table are exclusive")
         res_of = self.slots.remapped(slot_remap) if slot_remap is not None else dict(self.slots.res_of)
@@ -965,8 +967,9 @@ class RowsEngine:
         self.answer = bool(ANSWER_CACHE and self.prefix_cache is not None and hasattr(model, "entry_from"))
         self.entry_of, self.cross = {}, {}
         self.answer_stats = dict(crossings=0, cross_ms=0.0, entries=0, entry_ms=0.0, skipped=0)
-        # (다-3, DEFER_HOST) host work queued after a prompt's first token: ("taps", args) / ("store", args)
-        self._pending = []
+        # (다-3, DEFER_HOST) host work queued after a prompt's first token: ("taps", args) / ("cross", args) / ("store",
+        # args); the first _aged of them were queued before the last decode step's dispatch (flush_stores step)
+        self._pending, self._aged = [], 0
         if hasattr(pp, "on_reset"):  # (a PP pass overwrites the tap ring: the queue goes first)
             pp.on_reset = self.flush_stores
         self.vocab, self.vocab_chip, self.n_slots = vocab, vocab_chip, n_slots
@@ -1040,9 +1043,19 @@ class RowsEngine:
             logger.warning(f"prefix cache: no entry at {H} tokens ({str(e)[:160]})")
             return None
 
-    def flush_stores(self):
-        """(다-3) the host work DEFER_HOST queued after first tokens, in order: window taps (on_taps), entries (_store)"""
-        while getattr(self, "_pending", None):
+    def flush_stores(self, step=False):
+        """(다-3) the host work DEFER_HOST queued after first tokens, in order: window taps (on_taps), first-token
+        crossings (cross_snapshot), entries (_store). step: at a decode step's dispatch (decode_forward) — under vLLM's
+        async scheduling the previous step's outputs, a prompt's first token among them, leave the engine only after
+        the next step's dispatch returns, so what was queued since the last dispatch waits one more call (a crossing's
+        state is snapshotted on device now, before the step moves its slot on, and read to host then; the tap ring and
+        the KV pages below an entry's boundary stay as they are until a PP pass, a release or a preemption, which all
+        flush first); the items queued before the last dispatch run. Any other call runs them all"""
+        pending = getattr(self, "_pending", None)
+        if not pending:
+            return
+        n = self._aged if step else len(pending)
+        for _ in range(n):
             kind, args = self._pending.pop(0)
             if kind == "taps":
                 self.on_taps(*args)
@@ -1050,6 +1063,21 @@ class RowsEngine:
                 self.cross_snapshot(*args)
             else:
                 self._store(*args[:6], state=args[6])
+        if step:
+            for i, (kind, args) in enumerate(self._pending):
+                if kind == "cross" and len(args) == 2:
+                    self._pending[i] = ("cross", args + (self._snapshot_or_none(*args),))
+            self._pending = [it for it in self._pending if it[0] != "cross" or it[1][2] is not None]
+        self._aged = len(self._pending)
+
+    def _snapshot_or_none(self, r, B):
+        """slot r's recurrent state as device staging now (snapshot_state), None when the allocation fails (no entry
+        through boundary B, as cross_snapshot)"""
+        try:
+            return self.model.snapshot_state(r)
+        except RuntimeError as e:
+            logger.warning(f"answer cache: no state at {B} tokens for resident slot {r} ({str(e)[:160]})")
+            return None
 
     def prefill_whole(self, ids, r, blocks, chunk):
         self.flush_stores()

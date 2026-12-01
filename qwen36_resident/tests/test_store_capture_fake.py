@@ -200,3 +200,63 @@ def test_engine_hooks_the_pp_reset():
     eng._pending.append(("taps", (3, 0, 10, None)))
     pp.on_reset()
     assert done == [(3, 0, 10, None)] and not eng._pending
+
+
+def test_a_decode_step_runs_what_the_last_step_left():
+    """(다-3) under async scheduling a prompt's first token leaves the engine after the next step's dispatch: a decode
+    step's flush (step=True) keeps what was queued since the last dispatch for one more call — a first-token crossing's
+    state snapshotted on device now, before the step moves its slot on — and runs what the previous dispatch left; a
+    crossing whose snapshot cannot be allocated is dropped; any other flush runs everything"""
+    from types import SimpleNamespace
+
+    snaps, fail = [], {7}
+
+    def snapshot_state(r):
+        if r in fail:
+            raise RuntimeError("out of DRAM")
+        snaps.append(r)
+        return ("dev", r)
+
+    eng = VR.RowsEngine(
+        SimpleNamespace(snapshot_state=snapshot_state), SimpleNamespace(on_reset=None), None, V, V, 8, 1024
+    )
+    done = []
+    eng.on_taps = lambda *a: done.append(("taps",) + a)
+    eng.cross_snapshot = lambda r, B, dev=None: done.append(("cross", r, B, dev))
+    eng._store = lambda *a, state=None: done.append(("store", a[1], state))
+    eng._pending += [("taps", (3, 0, 10, None)), ("cross", (3, 1024)), ("store", ("ids", 512, 3, [0], None, 0, "S"))]
+    eng._pending.append(("cross", (7, 2048)))
+    eng.flush_stores(step=True)
+    assert not done and snaps == [3], (done, snaps)
+    assert [k for k, _ in eng._pending] == ["taps", "cross", "store"] and eng._aged == 3, eng._pending
+    eng._pending.append(("taps", (4, 0, 20, None)))  # (another prompt's, queued after that dispatch)
+    eng.flush_stores(step=True)
+    assert done == [("taps", 3, 0, 10, None), ("cross", 3, 1024, ("dev", 3)), ("store", 512, "S")], done
+    assert eng._pending == [("taps", (4, 0, 20, None))] and eng._aged == 1
+    eng._pending.append(("cross", (5, 1024)))
+    eng.flush_stores()
+    assert done[-2:] == [("taps", 4, 0, 20, None), ("cross", 5, 1024, None)] and not eng._pending and not eng._aged
+
+
+def test_first_token_crossing_snapshotted_before_the_step_moves_on(monkeypatch):
+    """(다-3) a prompt of whole blocks crosses a boundary with its first-token launch: its state is snapshotted at the
+    next decode step's dispatch, before that step moves the slot on, and read to host after it; the answer entry the
+    finish leaves is the boundary's (the fake's entry_from checks the state consumed exactly its tokens)"""
+    m, pf = AC.make(monkeypatch)
+    monkeypatch.setattr(A, "PLAIN_HOLD", 10**6)
+    run = AF.Runner(m)
+    prompt = [(7 * i + 3) % V for i in range(2 * BLK)]
+    run.arrive([0], [prompt])
+    m.mode = "PLAIN"
+    eng, r = m.engine, m.slots.res_of[0]
+    assert eng._pending == [("cross", (r, 2 * BLK))], eng._pending
+    took, read = [], []
+    snap0, cross0 = pf.snapshot_state, eng.cross_snapshot
+    monkeypatch.setattr(pf, "snapshot_state", lambda s: took.append(len(pf.hist[s])) or snap0(s))
+    monkeypatch.setattr(eng, "cross_snapshot", lambda r, B, dev=None: read.append(dev is not None) or cross0(r, B, dev))
+    run.step()
+    assert took == [2 * BLK] and read == [True] and eng.cross[r][0] == 2 * BLK, (took, read)
+    for _ in range(3):
+        run.step()
+    run.finish(0)
+    assert eng.answer_stats["entries"] == 1, eng.answer_stats
