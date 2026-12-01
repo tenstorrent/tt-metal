@@ -15,7 +15,7 @@
 namespace ttnn::operations::indexer_fused {
 
 // The fused DSA indexer stem: k (LayerNorm'd, written into index_kv_cache), weights (1, 1, S/G, H) and
-// q (1, H, S/G, 128), one program per chip.
+// q (1, H, S/G, 128), one program per mesh range (per-device runtime args) or per chip where they do not merge.
 //
 // Call order (ttnn/api/ttnn/device_operation.hpp): create_output_tensors, compute_program_hash, then on a hit
 // validate_on_program_cache_hit and the factory's override_runtime_arguments, on a miss
@@ -26,7 +26,7 @@ struct IndexerFusedDeviceOperation {
     using tensor_args_t = IndexerFusedInputs;
     using spec_return_value_t = IndexerFusedSpecs;
     using tensor_return_value_t = IndexerFusedOutputs;
-    using program_factory_t = std::variant<IndexerFusedProgramFactory>;
+    using program_factory_t = std::variant<IndexerFusedMeshWorkloadFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 

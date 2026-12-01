@@ -166,8 +166,45 @@ Whole layer, `test_indexer_layer` (2x2, warm chunk, ms):
 - The generic route spent 1.2-1.7 ms per call rebuilding the mesh program descriptor in Python (16-24 ms on Galaxy 8x4);
   that is gone. Galaxy 8x4 untraced with the native op is not measured yet.
 
+### One program per mesh (QuietBox 2, 2026-12-01)
+
+The op now runs one program on the whole mesh instead of one per chip, as PR #65125 did for
+`matmul_reduce_scatter_prefill` and others. `IndexerFusedMeshWorkloadFactory` builds each chip's descriptor
+(`create_descriptor`, unchanged) and merges them with `ttnn::merge_per_device_program_descriptors`. The words that
+differ per chip become per-device runtime args:
+- the ring coordinates (`P`, `S`);
+- each port's `ACTIVE`;
+- the port senders' peer, ready core and fabric connection. An inactive Linear end port's shorter args are zero-padded.
+
+A cache hit writes only words that are the same on every chip (tensor and scratch addresses, `layer_idx`,
+`num_layers`). Where the merge is refused although the range supports per-device args, the op logs `indexer_fused: the
+programs of the N chips of range ... do not merge` and falls back to one program per chip.
+
+- Golden suite 260 / 260. Every call merged: 4 chips, 9 / 13 / 21 per-device fields.
+- `test_sparse_mla.py` 2x2 with `DS_INDEXER_FUSED=1`: 15 / 15, all `_fused_stem`.
+- Layer output unchanged: fused-vs-chain PCC identical to the per-chip build, traced vs untraced 1.0.
+
+Host cost of the fused stem, per-chip vs merged, from the same session. The two builds ran alternately, twice each
+(round 1 / round 2, median of 50 calls, µs):
+
+| mesh | model | dispatch, per chip | dispatch, merged | e2e, per chip | e2e, merged | burst, per chip | burst, merged |
+|---|---|---|---|---|---|---|---|
+| 1x4 | K3.1 | 25.7 / 20.4 | 17.8 / 17.5 | 79.2 / 73.7 | 68.6 / 68.3 | 48.4 / 48.2 | 46.4 / 46.8 |
+| 1x4 | GLM-5.3 | 21.2 / 21.3 | 18.8 / 18.8 | 91.1 / 91.4 | 86.2 / 85.9 | 64.8 / 65.2 | 62.8 / 63.3 |
+| 2x2 | K3.1 | 19.7 / 20.5 | 17.5 / 17.4 | 89.4 / 91.2 | 85.3 / 85.3 | 48.4 / 49.8 | 48.2 / 48.8 |
+| 2x2 | GLM-5.3 | 24.1 / 21.1 | 18.6 / 21.7 | 130.4 / 126.4 | 122.1 / 126.4 | 100.1 / 100.8 | 98.7 / 99.1 |
+
+- On 4 chips the merge saves ~2.5-3 µs of host dispatch per call (~21 -> ~18 µs) and 3-5 µs end to end.
+- burst (back-to-back calls) is unchanged: the device, not the host, sets the pace there.
+- The layer (2x2, fused stem, ms, per chip -> merged) moves within run-to-run noise. The chain columns of the same runs
+  varied by up to 0.09 ms.
+  - K3.1: untraced 4.798 -> 4.785, traced 4.825 -> 4.773.
+  - GLM-5.3: untraced 3.608 -> 3.523, traced 3.577 -> 3.568.
+- The saving grows with the chip count. #65124's benchmark on Galaxy: 29.1 µs per enqueue for 32 programs vs 12.7 µs
+  for one with 30 per-device fields. Galaxy 8x4 is not measured yet (`GALAXY_TEST.md`, run 2).
+
 Open items:
 - The op reports an out-of-range `layer_idx` as an `index_kv_cache` shape error (`validate()`).
 - DeepSeek-V3.2 wiring (fold `_rope_perm` into the weights).
-- Galaxy 8x4 with the native op: untraced layer time not measured (the generic route cost 16-24 ms per call there).
+- Galaxy 8x4 with the native op (one program per mesh): untraced layer time and stem host cost not measured (the generic route cost 16-24 ms per call there); `GALAXY_TEST.md` run 2.
 - Galaxy 8x4 (production): accuracy, stem and traced layer pass (2026-11-30, `galaxy_results/`); main's perf gate still to run on a high-power (>= 130 W) Galaxy.

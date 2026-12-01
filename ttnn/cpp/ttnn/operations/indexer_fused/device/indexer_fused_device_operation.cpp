@@ -191,7 +191,7 @@ const planner::Plan& plan_of(const IndexerFusedParams& attrs, const IndexerFused
 
 IndexerFusedDeviceOperation::program_factory_t IndexerFusedDeviceOperation::select_program_factory(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {
-    return IndexerFusedProgramFactory{};
+    return IndexerFusedMeshWorkloadFactory{};
 }
 
 void IndexerFusedDeviceOperation::validate_on_program_cache_miss(

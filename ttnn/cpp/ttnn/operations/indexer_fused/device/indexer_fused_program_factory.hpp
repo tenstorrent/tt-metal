@@ -10,6 +10,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
+#include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "indexer_fused_device_operation_types.hpp"
 
@@ -28,7 +29,8 @@ struct MeshResources {
 
 const MeshResources& mesh_resources(tt::tt_metal::distributed::MeshDevice& mesh);
 
-// One program per mesh coordinate (ports, peers, fabric connections and (s, t) differ per chip).
+// The program of one mesh coordinate (ports, peers, fabric connections and (s, t) differ per chip). The mesh
+// workload merges a range's into one program.
 struct IndexerFusedProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const IndexerFusedParams& attrs,
@@ -37,13 +39,31 @@ struct IndexerFusedProgramFactory {
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
 
     // Writes every tensor address (common args), the scratch address, the scratch-backed CBs, layer_idx and
-    // num_layers. The key pins every other slot.
+    // num_layers, all the same on every chip. The key pins every other slot.
     static void override_runtime_arguments(
         tt::tt_metal::Program& program,
         const IndexerFusedParams& attrs,
         const IndexerFusedInputs& tensors,
-        IndexerFusedOutputs& outputs,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+        IndexerFusedOutputs& outputs);
+};
+
+// One program per range: the coordinates' create_descriptor programs merged, with (s, t), the port activity and the
+// fabric connections as per-device runtime args (a program per coordinate where they do not merge).
+struct IndexerFusedMeshWorkloadFactory {
+    struct shared_variables_t {};
+    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
+
+    static cached_mesh_workload_t create_mesh_workload(
+        const IndexerFusedParams& attrs,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords,
+        const IndexerFusedInputs& tensors,
+        IndexerFusedOutputs& outputs);
+
+    static void override_runtime_arguments(
+        cached_mesh_workload_t& cached,
+        const IndexerFusedParams& attrs,
+        const IndexerFusedInputs& tensors,
+        IndexerFusedOutputs& outputs);
 };
 
 }  // namespace ttnn::operations::indexer_fused

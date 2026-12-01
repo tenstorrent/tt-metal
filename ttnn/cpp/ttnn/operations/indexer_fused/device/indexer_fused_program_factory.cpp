@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -32,6 +33,7 @@
 #include "indexer_fused_planner.hpp"
 #include "kernels/indexer_fused_args.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
+#include "ttnn/per_device_program_merge.hpp"
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
@@ -807,8 +809,7 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     Program& program,
     const IndexerFusedParams& attrs,
     const IndexerFusedInputs& tensors,
-    IndexerFusedOutputs& outputs,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    IndexerFusedOutputs& outputs) {
     // The key pins every compile-time arg, the per-core args (work split, ports, fabric connections), (p, s),
     // the mailbox and counter addresses (per-mesh, stable) and the landing offsets. A hit writes every tensor
     // address, the scratch address and its CBs, layer_idx and num_layers.
@@ -920,6 +921,60 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
         }
     }
     port_common[ifa::port_reader_common::SCRATCH_ADDR] = scratch_addr;  // last: records the CBs' address
+}
+
+IndexerFusedMeshWorkloadFactory::cached_mesh_workload_t IndexerFusedMeshWorkloadFactory::create_mesh_workload(
+    const IndexerFusedParams& attrs,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    const IndexerFusedInputs& tensors,
+    IndexerFusedOutputs& outputs) {
+    tt::tt_metal::distributed::MeshWorkload workload;
+    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
+    auto& mesh = *tensors.hidden_states.device();
+    // Every chip runs the same kernels on the same cores; an inactive port's sender args are shorter ({ACTIVE = 0}).
+    ttnn::ProgramMergeOptions options;
+    options.pad_runtime_args = true;
+    for (const auto& range : tensor_coords.ranges()) {
+        std::vector<ProgramDescriptor> descriptors;
+        descriptors.reserve(range.shape().mesh_size());
+        for (const auto& coord : range) {
+            descriptors.push_back(IndexerFusedProgramFactory::create_descriptor(attrs, tensors, outputs, coord));
+        }
+        std::optional<ttnn::MergedProgramDescriptor> merged;
+        if (descriptors.size() > 1 && tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(mesh, range)) {
+            merged = ttnn::merge_per_device_program_descriptors(descriptors, options);
+            if (!merged.has_value()) {
+                log_warning(
+                    tt::LogOp,
+                    "indexer_fused: the programs of the {} chips of range {} do not merge; one program per chip",
+                    descriptors.size(),
+                    range);
+            }
+        }
+        if (merged.has_value()) {
+            workload.add_program(range, Program{mesh, merged->descriptor});
+            ttnn::apply_per_device_runtime_args(workload, range, merged->per_device_runtime_args);
+            shared.emplace(range, shared_variables_t{});
+            continue;
+        }
+        size_t i = 0;
+        for (const auto& coord : range) {
+            const ttnn::MeshCoordinateRange one(coord);
+            workload.add_program(one, Program{mesh, descriptors[i++]});
+            shared.emplace(one, shared_variables_t{});
+        }
+    }
+    return cached_mesh_workload_t{std::move(workload), std::move(shared)};
+}
+
+void IndexerFusedMeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached,
+    const IndexerFusedParams& attrs,
+    const IndexerFusedInputs& tensors,
+    IndexerFusedOutputs& outputs) {
+    for (auto& [range, program] : cached.workload.get_programs()) {
+        IndexerFusedProgramFactory::override_runtime_arguments(program, attrs, tensors, outputs);
+    }
 }
 
 }  // namespace ttnn::operations::indexer_fused
