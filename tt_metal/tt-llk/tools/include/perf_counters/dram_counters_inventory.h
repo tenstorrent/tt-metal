@@ -50,7 +50,7 @@ constexpr std::uint64_t niu_address(Arch arch, std::uint32_t noc, std::uint32_t 
 {
     const Layout l = layout_for(arch);
     const std::uint32_t instance = (tile_noc0_y + l.tile_instance_bias) % l.tile_instance_count;
-    return l.niu_base + std::uint64_t(noc) * l.noc_instance_stride + std::uint64_t(instance) * l.tile_instance_stride + NIU_STATUS_OFFSET + 4 * reg;
+    return l.niu_base + std::uint64_t(noc) * l.noc_instance_stride + std::uint64_t(instance) * l.tile_instance_stride + 4 * reg;
 }
 
 } // namespace llk::perf::dram

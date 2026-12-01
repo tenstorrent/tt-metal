@@ -14,8 +14,7 @@ namespace llk::perf::dram
 {
 
 // The DRAM tile counters are the slave side NIU counters of noc_counters_types.h, read by the host at
-// Layout::niu_base + NIU_STATUS_OFFSET + 4 * reg (plus the NoC and tile instance terms of the Layout).
-inline constexpr std::uint32_t NIU_STATUS_OFFSET = 0x200;
+// Layout::niu_base + 4 * reg (plus the NoC and tile instance terms of the Layout).
 
 enum class Arch : std::uint8_t
 {
@@ -30,13 +29,29 @@ inline constexpr std::size_t NUM_ARCHES = 3;
 // The instance of a tile is (noc0 y + tile_instance_bias) % tile_instance_count.
 struct Layout
 {
-    std::uint64_t niu_base;            // address of the NoC 0 register space of instance 0
+    std::uint64_t niu_base;            // address of NIU status register 0 of NoC 0, instance 0 (NIU_STATUS_BASE of a worker)
     std::uint32_t noc_instance_stride; // address distance between the register spaces of two NoCs
     std::uint32_t tile_instance_stride;
     std::uint32_t tile_instance_count;
     std::uint32_t tile_instance_bias;
     std::uint32_t word_bytes; // bytes behind one NIU data word
     std::uint32_t num_nocs;
+};
+
+// The counters the host capture reads on every tile and NoC, with their name in the CSV and whether they count read
+// data. One read counter and the two write data counters are enough for a traffic number; every register read of a
+// tile is itself counted by it, so fewer reads mean less to correct.
+struct CapturedCounter
+{
+    noc::NocCounter counter;
+    const char* name;
+    bool read;
+};
+
+inline constexpr CapturedCounter captured_counters[] = {
+    {noc::NocCounter::SLV_RD_DATA_WORD_SENT, "SLV_RD_DATA_WORD_SENT", true},
+    {noc::NocCounter::SLV_NONPOSTED_WR_DATA_WORD_RECEIVED, "SLV_NONPOSTED_WR_DATA_WORD_RECEIVED", false},
+    {noc::NocCounter::SLV_POSTED_WR_DATA_WORD_RECEIVED, "SLV_POSTED_WR_DATA_WORD_RECEIVED", false},
 };
 
 // A 32-bit register of the memory controller activity monitor holding the count of the last interval.
@@ -63,17 +78,22 @@ struct ControllerLayout
     std::uint32_t command_bytes;         // bytes a full read or write command moves
 };
 
+// An upper bound of the AI clock. A NIU counter moves at most one word per AI clock, so a 32-bit counter cannot wrap
+// in less than 2^32 / MAX_AICLK_MHZ microseconds.
+inline constexpr std::uint32_t MAX_AICLK_MHZ = 1350;
+
 // The files of the tt-metal capture (TT_METAL_PROFILE_DRAM_COUNTERS) and the bits of their flags column; the host
 // decoder reads them from here.
 inline constexpr const char TRAFFIC_LOG[]       = "dram_traffic.csv";
 inline constexpr const char IDLE_LOG[]          = "dram_idle.csv";
 inline constexpr const char CONTROLLER_LOG[]    = "dram_controller.csv";
-inline constexpr const char TRAFFIC_HEADER[]    = "device_id,program_id,launch_seq,flags,elapsed_ns,dram_x,dram_y,noc,counter,delta_words,self_words";
+inline constexpr const char TRAFFIC_HEADER[]    = "device_id,program_id,launch_seq,flags,elapsed_ns,channel,dram_x,dram_y,noc,counter,delta_words,self_words";
 inline constexpr const char IDLE_HEADER[]       = "device_id,dram_x,dram_y,noc,counter,words_per_snapshot_pair,words_per_second";
 inline constexpr const char CONTROLLER_HEADER[] = "device_id,program_id,launch_seq,flags,elapsed_ns,channel,dram_x,dram_y,counter,value";
 
 // FLAG_OVERLAPPED (bit 0), FLAG_NOT_FINISHED (bit 3) and FLAG_SERVICE_ACTIVE (bit 4) are in host_capture_types.h.
 inline constexpr std::uint32_t FLAG_UNSETTLED        = 1u << 1; // write counters were still moving when the settle loop gave up
 inline constexpr std::uint32_t FLAG_INTERVAL_WRAPPED = 1u << 2; // the window was long enough for the controller interval to run out
+inline constexpr std::uint32_t FLAG_WORDS_MAY_HAVE_WRAPPED = 1u << 5; // the window was long enough for a 32-bit tile counter to wrap more than once
 
 } // namespace llk::perf::dram

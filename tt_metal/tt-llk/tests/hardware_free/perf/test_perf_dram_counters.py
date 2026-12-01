@@ -4,17 +4,10 @@
 
 """Hardware-free checks of the DRAM tile counter tables and the DRAM traffic decoder in tt_llk_perf."""
 
+import re
+
 import pytest
 from tt_llk_perf import dram_counters, headers
-
-
-def test_tile_counters_are_the_noc_slave_counters():
-    noc = {e.name: e.reg for e in headers.noc_counter_table("blackhole").entries}
-    for arch in ("blackhole", "wormhole"):
-        table = dict(headers.dram_counter_table(arch))
-        assert len(table) == 6 and all(noc[n] == r for n, r in table.items())
-        assert all(n.startswith("SLV_") for n in table)
-    assert headers.dram_counter_table("quasar") == []
 
 
 def test_capture_constants_match_the_decoder():
@@ -29,42 +22,45 @@ def test_capture_constants_match_the_decoder():
     ]
 
 
-def test_layouts():
-    assert headers.dram_layout("blackhole") == (0xFFB20000, 0x10000, 0, 1, 0, 64, 2)
-    assert headers.dram_layout("wormhole_b0") == (
-        0x100080000,
-        0x8000,
-        0x10000,
-        3,
-        2,
-        32,
-        2,
-    )
+def test_captured_counters_are_noc_slave_counters_with_a_read_class():
+    slave = {
+        e.name
+        for e in headers.noc_counter_table("blackhole").entries
+        if e.group == "SLAVE"
+    }
+    captured = headers.dram_captured_counters()
+    assert {n for n, _ in captured} <= slave
+    assert dram_counters.READ_WORDS and dram_counters.WRITE_WORDS
+    assert all(n.startswith("SLV_RD") for n in dram_counters.READ_WORDS)
+
+
+def _noc_constant(arch, name):
+    text = (headers.find_include_dir() / f"noc_counters_{arch}.h").read_text()
+    return int(re.search(rf"{name}\s*=\s*(0[xX][0-9a-fA-F]+|\d+)", text).group(1), 0)
+
+
+@pytest.mark.parametrize("arch", ["blackhole", "wormhole"])
+def test_layout_word_size_and_nocs_are_the_noc_family_ones(arch):
+    layout = headers.dram_layout(arch)
+    assert layout.word_bytes == _noc_constant(arch, "NIU_DATA_WORD_BYTES")
+    assert layout.num_nocs == _noc_constant(arch, "NIU_NOCS")
+
+
+def test_blackhole_tile_registers_are_where_a_worker_reads_its_own():
+    layout = headers.dram_layout("blackhole")
+    assert layout.niu_base == _noc_constant("blackhole", "NIU_STATUS_BASE")
+    assert layout.noc_instance_stride == _noc_constant("blackhole", "NIU_NOC_STRIDE")
+
+
+def test_quasar_has_no_layout():
     assert headers.dram_layout("quasar").word_bytes == 0
 
 
-def test_blackhole_address_is_the_worker_one():
-    for y in (0, 1, 2, 11):
-        assert headers.dram_niu_address("blackhole", 0, y, 0x33) == 0xFFB202CC
-        assert headers.dram_niu_address("blackhole", 1, y, 0x33) == 0xFFB302CC
-
-
-def test_wormhole_dram_tile_addresses_follow_the_register_instances():
-    rd = dict(headers.dram_counter_table("wormhole"))["SLV_RD_DATA_WORD_SENT"]
-    # y % 3 == 1 -> instance 0, 2 -> 1, 0 -> 2
-    assert headers.dram_niu_address("wormhole", 0, 1, rd) == 0x1000802CC
-    assert headers.dram_niu_address("wormhole", 0, 2, rd) == 0x1000902CC
-    assert headers.dram_niu_address("wormhole", 0, 0, rd) == 0x1000A02CC
-    assert headers.dram_niu_address("wormhole", 0, 3, rd) == 0x1000A02CC
-    assert headers.dram_niu_address("wormhole", 1, 1, rd) == 0x1000882CC
-    assert headers.dram_niu_address("wormhole", 1, 0, rd) == 0x1000A82CC
-    assert headers.dram_niu_address("wormhole", 0, 4, rd) == 0x1000802CC
-
-
 def _rows(*items, device=0, program=7, seq=0, flags=0, elapsed=1_000_000):
+    # tile (0, y) belongs to channel y - 1; the NONE marker tile (-1, -1) to channel -1
     return [
         dram_counters.Row(
-            device, program, seq, flags, elapsed, tile, noc, counter, w, 0
+            device, program, seq, flags, elapsed, tile[1] - 1, tile, noc, counter, w, 0
         )
         for tile, noc, counter, w in items
     ]
@@ -81,7 +77,26 @@ def test_per_program_sums_words_to_bytes_over_nocs_and_tiles():
     (p,) = dram_counters.per_program(rows, "blackhole")
     assert p.read_bytes == 150 * 64 and p.write_bytes == 10 * 64
     assert p.tiles[(0, 1)].read_words == 120 and p.tiles[(0, 1)].write_words == 10
+    assert p.channels[0].read_bytes == 120 * 64 and p.channels[0].write_bytes == 10 * 64
+    assert p.channels[1].read_bytes == 30 * 64 and p.channels[1].write_bytes == 0
     assert p.read_gbps == pytest.approx(150 * 64 / 1_000_000)
+
+
+def test_channel_adds_the_tiles_that_reach_it():
+    rows = [
+        dram_counters.Row(
+            0, 7, 0, 0, 1000, 2, (20, 5), 0, "SLV_RD_DATA_WORD_SENT", 3, 0
+        ),
+        dram_counters.Row(
+            0, 7, 0, 0, 1000, 2, (20, 6), 1, "SLV_RD_DATA_WORD_SENT", 4, 0
+        ),
+        dram_counters.Row(
+            0, 7, 0, 0, 1000, 5, (30, 5), 0, "SLV_RD_DATA_WORD_SENT", 1, 0
+        ),
+    ]
+    (p,) = dram_counters.per_program(rows, "blackhole")
+    assert set(p.channels) == {2, 5}
+    assert p.channels[2].read_words == 7 and p.channels[5].read_words == 1
 
 
 def test_wormhole_word_is_32_bytes():
@@ -128,7 +143,13 @@ def test_flags_decode():
         flags=dram_counters.FLAG_OVERLAPPED,
     )
     (p,) = dram_counters.per_program(rows, "blackhole")
-    assert p.overlapped and not p.unsettled
+    assert p.overlapped and not p.unsettled and not p.words_may_have_wrapped
+    rows = _rows(
+        ((0, 1), 0, "SLV_RD_DATA_WORD_SENT", 1),
+        flags=dram_counters.FLAG_WORDS_MAY_HAVE_WRAPPED,
+    )
+    (p,) = dram_counters.per_program(rows, "blackhole")
+    assert p.words_may_have_wrapped and not p.overlapped
 
 
 def test_quasar_has_no_word_size():
@@ -140,9 +161,9 @@ def test_quasar_has_no_word_size():
 
 def test_csv_round_trip(tmp_path):
     (tmp_path / "dram_traffic.csv").write_text(
-        "device_id,program_id,launch_seq,flags,elapsed_ns,dram_x,dram_y,noc,counter,delta_words,self_words\n"
-        "0,9,0,0,5000,17,12,0,SLV_RD_DATA_WORD_SENT,64,42\n"
-        "0,9,0,0,5000,-1,-1,-1,NONE,0,0\n"
+        headers.dram_capture_constants()["TRAFFIC_HEADER"] + "\n"
+        "0,9,0,0,5000,3,17,12,0,SLV_RD_DATA_WORD_SENT,64,42\n"
+        "0,9,0,0,5000,-1,-1,-1,-1,NONE,0,0\n"
     )
     (tmp_path / "dram_idle.csv").write_text(
         "device_id,dram_x,dram_y,noc,counter,words_per_snapshot_pair,words_per_second\n"
@@ -185,8 +206,8 @@ def test_controller_commands_add_over_channels(tmp_path):
 
 def test_controller_log_is_printed_when_present(tmp_path, capsys):
     (tmp_path / "dram_traffic.csv").write_text(
-        "device_id,program_id,launch_seq,flags,elapsed_ns,dram_x,dram_y,noc,counter,delta_words,self_words\n"
-        "0,9,0,0,5000,-1,-1,-1,NONE,0,0\n"
+        headers.dram_capture_constants()["TRAFFIC_HEADER"] + "\n"
+        "0,9,0,0,5000,-1,-1,-1,-1,NONE,0,0\n"
     )
     (tmp_path / "dram_controller.csv").write_text(
         CONTROLLER_HEADER + "0,9,0,0,5000,0,17,12,RD_CMD,5\n"

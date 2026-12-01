@@ -463,7 +463,6 @@ _DRAM_STRING = re.compile(
 _DRAM_FLAG = re.compile(
     r"constexpr\s+std::uint32_t\s+(FLAG_\w+)\s*=\s*1u\s*<<\s*(\d+)\s*;"
 )
-DRAM_NIU_STATUS_OFFSET = 0x200
 
 
 def _dram_header_text(arch, include_dir) -> str:
@@ -476,16 +475,18 @@ def _dram_header_text(arch, include_dir) -> str:
     return header.read_text()
 
 
-def dram_counter_table(arch, include_dir=None) -> List[tuple]:
-    """[(counter name, status register index)] of the DRAM tile NIU counters of one arch, empty when the arch has no
-    known layout."""
-    if dram_layout(arch, include_dir).niu_base == 0:
-        return []
-    return [
-        (e.name, e.reg)
-        for e in noc_counter_table(arch, include_dir).entries
-        if e.group == "SLAVE"
-    ]
+_DRAM_CAPTURED = re.compile(
+    r'\{\s*noc::NocCounter::\w+\s*,\s*"(\w+)"\s*,\s*(true|false)\s*\}'
+)
+
+
+def dram_captured_counters(include_dir=None) -> List[tuple]:
+    """[(counter name, counts read data)] the host capture reads on every tile and NoC, in capture order, from
+    dram_counters_types.h."""
+    text = _strip_comments(
+        (find_include_dir(include_dir) / "dram_counters_types.h").read_text()
+    )
+    return [(name, read == "true") for name, read in _DRAM_CAPTURED.findall(text)]
 
 
 def dram_capture_constants(include_dir=None) -> Dict[str, object]:
@@ -530,16 +531,3 @@ def dram_layout(arch, include_dir=None) -> DramLayout:
     if match is None:
         raise ValueError(f"no Layout found for arch {arch!r}")
     return DramLayout(*(int(g.rstrip("uUlL"), 0) for g in match.groups()))
-
-
-def dram_niu_address(arch, noc, tile_noc0_y, reg, include_dir=None) -> int:
-    """Address of NIU status register reg of a DRAM tile with the given noc0 y, in the space the host reads it in."""
-    layout = dram_layout(arch, include_dir)
-    instance = (tile_noc0_y + layout.tile_instance_bias) % layout.tile_instance_count
-    return (
-        layout.niu_base
-        + noc * layout.noc_instance_stride
-        + instance * layout.tile_instance_stride
-        + DRAM_NIU_STATUS_OFFSET
-        + 4 * reg
-    )

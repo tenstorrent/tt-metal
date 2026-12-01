@@ -15,7 +15,7 @@
 namespace llk::perf::dram::blackhole
 {
 
-inline constexpr Layout layout = {0xFFB20000ull, 0x10000u, 0u, 1u, 0u, 64u, 2u};
+inline constexpr Layout layout = {0xFFB20200ull, 0x10000u, 0u, 1u, 0u, 64u, 2u};
 
 // GDDR6 controller behind the tiles of one channel; AXI ports are numbered 1 to 3.
 inline constexpr ControllerLayout controller_layout = {1ull << 40, 0xFC104A30u, 0xFC200004u, 0x7u, 0x7u << 16, 64u};
