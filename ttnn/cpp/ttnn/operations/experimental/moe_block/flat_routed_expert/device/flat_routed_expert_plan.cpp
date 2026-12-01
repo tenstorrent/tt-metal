@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "flat_routed_expert_plan.hpp"
+#include "flat_features.hpp"
 
 #include <algorithm>
 #include <array>
@@ -921,6 +922,20 @@ FlatRoutedExpertPlan make_plan(
             }
         }
         std::sort(pairs.begin(), pairs.end());
+        // svc_down (FLAT_FEATURES: the DRISC service streams each down core's blocks from one bank): every core
+        // single-bank, at most ceil(ND / banks) cores a bank, nearest first - banks may then carry uneven down bytes
+        if (flat_features::on("svc_down")) {
+            const uint32_t per = (ND + banks - 1) / banks;
+            for (const auto& [h, b, d] : pairs) {
+                const uint32_t w = p.down_columns_per_core[d] * banks;
+                if (next[d] == 0 && cores_in[b] < per) {
+                    std::fill(pat[d].begin(), pat[d].end(), b);
+                    next[d] = banks;
+                    load[b] += w;
+                    ++cores_in[b];
+                }
+            }
+        }
         for (const auto& [h, b, d] : pairs) {
             const uint32_t w = p.down_columns_per_core[d] * banks;
             if (next[d] == 0 && cores_in[b] < whole && load[b] + w <= capb[b]) {

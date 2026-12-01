@@ -7,6 +7,151 @@
 #include "flat_routed_expert_program_factory.hpp"
 
 #include "flat_routed_expert_plan.hpp"
+#include "flat_features.hpp"
+#include <internal/drisc_service/client.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+
+namespace {
+// svc_down: the down weights through the DRISC service (internal/drisc_service), every down core its own device seat.
+// Kept attached across programs for a mesh device; detached at its close. Control pages: C x 64 B reserved on every L1
+// bank (an interleaved buffer held here), client c's at base + 64 c, so the service's heartbeat never lands in L1
+// someone else owns.
+namespace ds = tt::tt_metal::internal::drisc_service;
+struct SvcDown {
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> pages;
+    std::vector<std::unique_ptr<ds::Client>> clients;
+    std::vector<tt::tt_metal::CoreCoord> down_cores;  // (the plan's, the key)
+    std::vector<ds::DeviceSeat> seat;                 // per down core
+    std::vector<uint32_t> page_addr;                  // per down core
+};
+std::map<std::pair<const void*, std::string>, std::shared_ptr<SvcDown>>& svc_held() {
+    static std::map<std::pair<const void*, std::string>, std::shared_ptr<SvcDown>> m;
+    return m;
+}
+uint32_t drisc_env(const char* name, uint32_t dflt);
+// (key: which cores - "down" or "gate_up"; each key its own clients and control pages)
+std::shared_ptr<SvcDown> svc_seats_for(
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const std::string& key,
+    const std::vector<tt::tt_metal::CoreCoord>& down_cores,
+    const std::vector<uint32_t>& down_bank,
+    uint32_t banks) {
+    auto& held = svc_held()[{&mesh_device, key}];
+    if (held && held->down_cores == down_cores) {
+        return held;
+    }
+    held.reset();  // (another plan's down cores: detach those seats first)
+    auto h = std::make_shared<SvcDown>();
+    h->down_cores = down_cores;
+    std::vector<std::vector<uint32_t>> in_bank(banks);
+    for (uint32_t d = 0; d < down_cores.size(); ++d) {
+        in_bank[down_bank[d]].push_back(d);
+    }
+    uint32_t most = 0;
+    for (const auto& v : in_bank) {
+        most = std::max<uint32_t>(most, v.size());
+    }
+    const uint32_t C = (most + 1) / 2;  // clients: each holds one slot on both seats of every bank
+    const uint32_t nb = mesh_device.allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
+    h->pages = tt::tt_metal::distributed::MeshBuffer::create(
+        tt::tt_metal::distributed::ReplicatedBufferConfig{.size = 64ull * nb * C},
+        tt::tt_metal::distributed::DeviceLocalBufferConfig{
+            .page_size = 64, .buffer_type = tt::tt_metal::BufferType::L1},
+        &mesh_device);
+    const uint32_t base = static_cast<uint32_t>(h->pages->address());
+    {  // (zero every page on every chip: a stale done_count would read as completions)
+        std::vector<uint32_t> zeros(16ull * nb * C, 0);
+        for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_device.shape())) {
+            tt::tt_metal::distributed::WriteShard(mesh_device.mesh_command_queue(), h->pages, zeros, coord, true);
+        }
+    }
+    // spare cores for seats no down core takes (each seat needs a page of its own)
+    std::set<std::pair<uint32_t, uint32_t>> used;
+    for (const auto& c : down_cores) {
+        used.insert({c.x, c.y});
+    }
+    std::vector<tt::tt_metal::CoreCoord> spare;
+    const auto g = mesh_device.compute_with_storage_grid_size();
+    for (uint32_t y = 0; y < g.y; ++y) {
+        for (uint32_t x = 0; x < g.x; ++x) {
+            if (!used.contains({x, y})) {
+                spare.emplace_back(x, y);
+            }
+        }
+    }
+    uint32_t next_spare = 0;
+    h->seat.resize(down_cores.size());
+    h->page_addr.resize(down_cores.size());
+    auto& cluster = ds::metal_umd_cluster();
+    std::vector<uint32_t> all_banks(banks);
+    for (uint32_t b = 0; b < banks; ++b) {
+        all_banks[b] = b;
+    }
+    for (uint32_t c = 0; c < C; ++c) {
+        std::map<std::pair<uint32_t, uint32_t>, std::pair<tt::tt_metal::CoreCoord, int>> who;  // (bank, noc) -> core, d
+        for (uint32_t b = 0; b < banks; ++b) {
+            for (uint32_t noc = 0; noc < 2; ++noc) {
+                const uint32_t i = 2 * c + noc;
+                if (i < in_bank[b].size()) {
+                    who[{b, noc}] = {down_cores[in_bank[b][i]], int(in_bank[b][i])};
+                } else {
+                    who[{b, noc}] = {spare.at(next_spare++), -1};
+                }
+            }
+        }
+        auto page = [&](uint32_t bank, uint32_t noc) -> std::optional<ds::abi::NocEndpoint> {
+            const auto v = mesh_device.worker_core_from_logical_core(who.at({bank, noc}).first);
+            return ds::abi::NocEndpoint{base + 64ull * c, static_cast<uint32_t>((v.y << 6) | v.x)};
+        };
+        // every chip of the mesh: the same fragment runs on each, so each chip's seats must look the same to it
+        bool first_chip = true;
+        for (auto* dev : mesh_device.get_devices()) {
+            h->clients.push_back(std::make_unique<ds::Client>(
+                cluster, dev->id(), all_banks, ds::runtime_root(), ds::IssuePath::Window, page));
+            for (const auto& [bn, cd] : who) {
+                if (cd.second < 0) {
+                    continue;
+                }
+                const auto st = h->clients.back()->seat(bn.first, bn.second).device_seat();
+                if (first_chip) {
+                    h->seat[cd.second] = st;
+                    h->page_addr[cd.second] = base + 64 * c;
+                } else {
+                    const auto& s0 = h->seat[cd.second];
+                    TT_FATAL(
+                        st.drisc_x == s0.drisc_x && st.drisc_y == s0.drisc_y &&
+                            st.command_queue_addr == s0.command_queue_addr && st.doorbell_addr == s0.doorbell_addr &&
+                            st.bank_noc_xy_addr == s0.bank_noc_xy_addr,
+                        "flat svc_down: chip {}'s seat for bank {} NoC {} differs from the first chip's (slot {} vs "
+                        "{})",
+                        dev->id(),
+                        bn.first,
+                        bn.second,
+                        st.slot,
+                        s0.slot);
+                }
+            }
+            first_chip = false;
+        }
+    }
+    log_info(
+        tt::LogOp,
+        "flat svc ({}): {} DRISC service clients a chip on {} chips, {} cores a chip on device seats",
+        key,
+        C,
+        mesh_device.get_devices().size(),
+        down_cores.size());
+    ds::at_mesh_close(mesh_device, [mesh = &mesh_device, key] { svc_held().erase({mesh, key}); });
+    held = h;
+    return h;
+}
+
+uint32_t drisc_env(const char* name, uint32_t dflt) {
+    const char* e = std::getenv(name);
+    return e && e[0] ? static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) : dflt;
+}
+}  // namespace
 #include "ttnn/operations/experimental/moe_block/common/chip_program.hpp"
 #include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 
@@ -320,6 +465,14 @@ FlatProgramHandles add_flat_routed_expert_program(
         E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
     options["gate_up_reads_in_flight"] = gu_rif;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
+    // svc_down (FLAT_FEATURES): the down weights through the DRISC service, the down NCRISC issuing its own copies
+    // (down_weight_reader svc mode: a command per FLAT_SVC_CHUNK blocks of a load, up to 8 queued; published as each
+    // completes); every down core reads one bank (the plan's bank patterns)
+    const bool svc_down = flat_features::on("svc_down");
+    options["down_svc"] = svc_down ? 1u : 0u;
+    if (svc_down) {
+        log_info(tt::LogOp, "flat_routed_expert: features [svc_down]");
+    }
     options["preload_loads"] = cfg.layout.preload_loads;
     options["preload_only"] = cfg.layout.preload_only ? 1u : 0u;
     // a preload's skipped cores (kernels/flat_preload_here.hpp): up to 16, (x << 8) | y logical, unused 0xFFFFFFFF;
@@ -707,14 +860,22 @@ FlatProgramHandles add_flat_routed_expert_program(
                     {"h_pieces", H_PIECES},
                     {"out_cb", 16},
                     {"out_tiles", out}}));
-        const auto kw = dm(
-            "down_weight_reader.cpp",
-            cores,
-            DataMovementProcessor::RISCV_1,
-            NOC::NOC_0,
-            with_added(
-                writer_options(down_options, w_widx),
-                {{"down_weight_cb", 1}, {"weight_tile_bytes", w_tile}, {"down_weight_reads_per_barrier", DW_BATCH}}));
+        // (svc_down: the svc args' index - after the reader's own (3 + schedule), the row-major y args (2) and, with a
+        // combine overlap, the writer index, report and L1 hand-off args)
+        const uint32_t svc_at = !y_nc         ? 3 + static_cast<uint32_t>(dyn.v.size())
+                                : !cfg.cmb_rt ? w_widx
+                                              : w_widx + 1 + kFlatReportArgs + (cfg.y_l1 ? kFlatYL1Args : 0);
+        const auto kw =
+            dm("down_weight_reader.cpp",
+               cores,
+               DataMovementProcessor::RISCV_1,
+               NOC::NOC_0,
+               with_added(
+                   writer_options(down_options, w_widx),
+                   {{"down_weight_cb", 1},
+                    {"weight_tile_bytes", w_tile},
+                    {"down_weight_reads_per_barrier", DW_BATCH},
+                    {"down_svc_args_at", svc_at}}));
         program.kernels[kr].common_runtime_args = gu_xy;  // (the gate/up cores' xy: the same on every down core)
         const auto kc = cp("down_compute.cpp", cores, down_options, cfg.down_fp32, cfg.down_fp32);
         for (uint32_t d : ds) {
@@ -744,7 +905,37 @@ FlatProgramHandles add_flat_routed_expert_program(
             if (y_nc) {
                 w.a(FlatAddr::Y).lit(p.down_first_columns[d]);
             }
-            add_rt(kw, dc, y_nc ? add_writer_rt(kw, dc, w, w_widx) : w);
+            Args wfull = y_nc ? add_writer_rt(kw, dc, w, w_widx) : w;
+            if (svc_down) {  // (down_weight_reader svc mode: its device seat, its page, its own xy, the chunk - at
+                             //  down_svc_args_at, after the y writer's and the combine hand-off's args)
+                TT_FATAL(wfull.v.size() == svc_at, "flat svc_down: the args end at {}, not {}", wfull.v.size(), svc_at);
+                const uint32_t banks = p.dram_banks;
+                const uint32_t n_down = static_cast<uint32_t>(p.down_cores.size());
+                std::vector<uint32_t> dbank(n_down);
+                for (uint32_t dd = 0; dd < n_down; ++dd) {
+                    const uint32_t pat = p.down_bank_pattern[dd];
+                    for (uint32_t j = 1; j < banks; ++j) {
+                        TT_FATAL(
+                            ((pat >> (4 * j)) & 0xF) == (pat & 0xF),
+                            "flat_routed_expert svc_down: down core {} reads several banks",
+                            dd);
+                    }
+                    dbank[dd] = pat & 0xF;
+                }
+                const auto svc = svc_seats_for(mesh_device, "down", p.down_cores, dbank, banks);
+                const auto& st = svc->seat[d];
+                wfull.lits(
+                    {st.drisc_x,
+                     st.drisc_y,
+                     st.command_queue_addr,
+                     st.doorbell_addr,
+                     svc->page_addr[d],
+                     st.bank_noc_xy_addr,
+                     // (the service's packing: (y << 6) | x, TRANSLATED - not pk's x << 16 | y)
+                     static_cast<uint32_t>((phys(dc).y << 6) | phys(dc).x),
+                     drisc_env("FLAT_SVC_CHUNK", 8u)});
+            }
+            add_rt(kw, dc, wfull);
             set_runtime_args(program.kernels[kc], dc, std::vector<uint32_t>{0});
         }
     }
@@ -905,7 +1096,8 @@ void set_flat_combine_report(
     for (const auto& [k, core] : handles.y_writers) {
         auto& a = args_of(k, core);
         TT_FATAL(
-            a.size() == handles.y_report_arg + kFlatReportArgs + (cfg.y_l1 ? kFlatYL1Args : 0),
+            // (>=: svc_down's args follow the block - down_svc_args_at)
+            a.size() >= handles.y_report_arg + kFlatReportArgs + (cfg.y_l1 ? kFlatYL1Args : 0),
             "flat_routed_expert: writer core {} has {} args, its report block planned at {}",
             core.str(),
             a.size(),

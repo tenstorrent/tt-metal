@@ -124,15 +124,87 @@ void kernel_main() {
         }
     };
 
+    // svc_down (FLAT_FEATURES): the DRISC service copies this core's blocks (a device seat: its control page here, its
+    // queue and doorbell in the seat DRISC's L1, written over NoC 0). A load's blocks are contiguous in the bank and in
+    // the ring region, so each command copies up to CHUNK of them; up to 8 queued; a chunk is pushed once done_count
+    // covers it. The NCRISC is then left with the row-major y hand-off.
+    constexpr bool svc = get_named_compile_time_arg_val("down_svc") != 0;
+    if constexpr (svc) {
+        static_assert(reads_per_load, "svc_down: the ring takes whole loads (pinned regions)");
+        constexpr uint32_t a = get_named_compile_time_arg_val("down_svc_args_at");
+        const uint32_t sx = moe_block_args::arg(a), sy = moe_block_args::arg(a + 1);
+        const uint64_t q_noc = get_noc_addr(sx, sy, moe_block_args::arg(a + 2));
+        const uint64_t bell_noc = get_noc_addr(sx, sy, moe_block_args::arg(a + 3));
+        volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(moe_block_args::arg(a + 4));
+        const uint32_t bank_xy = moe_block_args::arg(a + 5), my_xy = moe_block_args::arg(a + 6);
+        const uint32_t chunk = moe_block_args::arg(a + 7);
+        const uint32_t per_load = (blocks_per_expert + chunk - 1) / chunk;
+        // (preload: commands c0 .. of this launch's loads - a preload_only launch the first pre_loads' commands, a
+        // preloaded launch the rest, its preloaded blocks pushed as landed first)
+        const uint32_t c_pre = pre_loads * per_load;
+        const uint32_t c0 = flat_options::preload_only ? 0 : c_pre;
+        const uint32_t n_cmd = flat_options::preload_only ? c_pre : schedule.loads * per_load;
+        if constexpr (!flat_options::preload_only) {
+            if (pre_blocks) {
+                cb_reserve_back(in1_cb, pre_blocks * block_tiles);
+                cb_push_back(in1_cb, pre_blocks * block_tiles);
+            }
+        }
+        struct Cmd {
+            uint32_t src_lo, src_hi, dst_lo, dst_hi, size;
+            uint16_t src_xy, dst_xy;
+        };
+        const uint32_t mirror = schedule_scratch(ScratchOwner::Ncrisc) + flat_options::schedule_scratch_bytes;
+        volatile tt_l1_ptr Cmd* q = reinterpret_cast<volatile tt_l1_ptr Cmd*>(mirror);
+        invalidate_l1_cache();
+        const uint32_t base = *done;  // (done_count and the doorbell run over the seat's life; each call drains)
+        auto blocks_of = [&](uint32_t c) {
+            const uint32_t k0 = (c % per_load) * chunk;
+            return blocks_per_expert - k0 < chunk ? blocks_per_expert - k0 : chunk;
+        };
+        uint32_t issued = c0, pushed = c0, reserved_blocks = 0;
+        while (pushed < n_cmd) {
+            invalidate_l1_cache();
+            if (issued < n_cmd && issued - pushed < 8) {
+                const uint32_t nb = blocks_of(issued);
+                if (cb_pages_reservable_at_back(in1_cb, (reserved_blocks + nb) * block_tiles)) {
+                    const uint32_t l = issued / per_load, k0 = (issued % per_load) * chunk;
+                    const uint32_t e = (base + issued - c0) & 7;
+                    q[e].src_lo = run_address + (schedule.load_expert[l] * blocks_per_expert + k0) * block_bytes;
+                    q[e].src_hi = 0;
+                    q[e].dst_lo = ring_base + (schedule.load_region[l] * blocks_per_expert + k0) * block_bytes;
+                    q[e].dst_hi = 0;
+                    q[e].size = nb * block_bytes;
+                    q[e].src_xy = static_cast<uint16_t>(bank_xy);
+                    q[e].dst_xy = static_cast<uint16_t>(my_xy & 0xFFF);
+                    noc_async_write(mirror, q_noc, 8 * sizeof(Cmd));
+                    noc_async_write_barrier();  // (the queue entry lands before the doorbell counts it)
+                    noc_inline_dw_write(bell_noc, base + issued - c0 + 1);
+                    reserved_blocks += nb;
+                    ++issued;
+                }
+            }
+            const uint32_t completed = c0 + (*done - base);
+            while (pushed < completed) {
+                const uint32_t nb = blocks_of(pushed);
+                cb_reserve_back(in1_cb, reserved_blocks * block_tiles);  // (already reservable: no wait)
+                cb_push_back(in1_cb, nb * block_tiles);
+                reserved_blocks -= nb;
+                ++pushed;
+            }
+            poll_y();
+        }
+        noc_async_write_barrier();
+    }
     uint32_t first_block = 0;
-    if constexpr (!flat_options::preload_only) {
+    if constexpr (!flat_options::preload_only && !svc) {
         if (pre_blocks) {
             cb_reserve_back(in1_cb, pre_blocks * block_tiles);
             cb_push_back(in1_cb, pre_blocks * block_tiles);
             first_block = pre_blocks;
         }
     }
-    for (uint32_t block = first_block; block < total;) {
+    for (uint32_t block = first_block; block < (svc ? 0u : total);) {
         uint32_t count = total - block < batch ? total - block : batch;
         if constexpr (reads_per_load) {
             // a batch must not straddle a load boundary: its reservation could need slots of the next load, which a
