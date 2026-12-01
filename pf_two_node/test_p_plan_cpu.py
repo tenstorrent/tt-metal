@@ -63,3 +63,16 @@ def test_tail_mode_and_short_prompts():
     end = (436066 - 1) // 512 * 512  # tail mode: end = cap; no split
     chunks, m, _ = PL.plan_request(436066, 433152 - 5120, "resume", C, LS, end=end, halo=True)
     assert m == 0 and chunks[-1][1] == end
+
+
+def test_no_split_near_max_seq():
+    """gate records on .46 (01-12 02:10Z): N = 1,040,100 split at m = 1,039,872 ran the [m, n) chunk padded to 5120 rows past max_seq 1,044,480 -> the adapter's
+    'chunk overruns the slot' (aborted alone, serving went on). Near max_seq there is no split; any chunk that would overrun is refused."""
+    MS = 1044480
+    chunks, m, bypass = PL.plan_request(1040100, 0, "cold", C, LS, end=1040100, halo=True, max_seq=MS)
+    assert m == 0 and all(lo + C <= MS for lo, _h, _l in chunks)
+    chunks, m, _ = PL.plan_request(1040100 - 4000, 0, "cold", C, LS, end=1040100 - 4000, halo=True, max_seq=MS)
+    assert m == (1040100 - 4000) // 512 * 512 and all(lo + C <= MS for lo, _h, _l in chunks)
+    for n in range(1000000, 1044224, 997):
+        chunks, m, _ = PL.plan_request(n, 0, "cold", C, LS, end=n, halo=True, max_seq=MS)
+        assert all(lo + C <= MS for lo, _h, _l in chunks), n

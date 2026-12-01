@@ -697,7 +697,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
 
                     halo_on = bool(ZCC[0] and ZEND[0] and os.environ.get("P_ZC_HALO_M", "1") == "1" and zc_cfg.get("halo_m"))  # (P_ZC_HALO_M, no-tail only: compute to m = floor512(n), its halo for D's import of [0, m), then ONE cont chunk [m, n))
                     if dec.kind in ("resume", "cold", "ckpt", "cont"):  # (pfrate 11-30: one planner for every computing kind; a last chunk never starts after last_start except as a cont from the resident cap)
-                        chunks, halo_m, bypass_lo = PL.plan_request(n, base, dec.kind, chunk, model.last_start, end=end, halo=halo_on, tailfit=(PLAN == "tailfit"))
+                        chunks, halo_m, bypass_lo = PL.plan_request(n, base, dec.kind, chunk, model.last_start, end=end, halo=halo_on, tailfit=(PLAN == "tailfit"), max_seq=MAXSEQ)
                     else:  # (xconv / same: the store's plan, checked the same way)
                         halo_m, bypass_lo = 0, set()
                         for lo_, hi_, last_ in chunks:

@@ -20,7 +20,7 @@ def chunks_to(end, base, chunk, last_start, tailfit=True):
     return [(lo, min(lo + chunk, ls), False) for lo in range(base, ls, chunk)] + [(ls, end, True)]
 
 
-def plan_request(n, base, kind, chunk, last_start, end=None, halo=False, tailfit=True):
+def plan_request(n, base, kind, chunk, last_start, end=None, halo=False, tailfit=True, max_seq=None):
     """-> (chunks, halo_m, bypass) for a request of n tokens computed from ``base`` (store kind ``kind``). ``end``: the compute end (n in no-tail mode; the tail-mode cap otherwise).
     ``halo``: P_ZC_HALO_M active for this request (no-tail, D supports it): compute to m = floor512(n) first, then ONE cont chunk [m, n). ``bypass``: chunk starts whose
     last-start check the model must skip (cont semantics). Raises ValueError for a plan the model would refuse (the serve loop aborts that one request)."""
@@ -34,7 +34,7 @@ def plan_request(n, base, kind, chunk, last_start, end=None, halo=False, tailfit
     else:
         chunks = chunks_to(end, base, chunk, last_start, tailfit)
     m = n // 512 * 512
-    if halo and n % 512 and m >= 512 and base < m and end == n:
+    if halo and n % 512 and m >= 512 and base < m and end == n and (max_seq is None or m + chunk <= max_seq):  # (the [m, n) chunk runs padded to ``chunk`` rows: near max_seq no split)
         if kind == "cont" or (kind == "resume" and base > last_start(m)):
             if m - base <= chunk:  # (continue from the resident cap with the decoder on: [base, m) then [m, n))
                 chunks, halo_m = [(base, m, True), (m, n, True)], m
@@ -48,6 +48,8 @@ def plan_request(n, base, kind, chunk, last_start, end=None, halo=False, tailfit
             raise ValueError(f"plan: last chunk [{lo}, {hi}) starts after last_start {last_start(hi)} (kind {kind}, base {base})")
         if hi - lo > chunk:
             raise ValueError(f"plan: chunk [{lo}, {hi}) longer than {chunk}")
+        if max_seq is not None and lo + chunk > max_seq:
+            raise ValueError(f"plan: chunk [{lo}, {hi}) padded to {chunk} rows overruns max_seq {max_seq}")
     for lo in bypass:
         if lo not in (base, m) or (lo == base and kind not in ("cont", "resume")):
             raise ValueError(f"plan: cont bypass at {lo} needs the resident cap (kind {kind}, base {base})")
