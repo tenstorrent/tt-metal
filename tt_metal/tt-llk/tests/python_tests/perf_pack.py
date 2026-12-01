@@ -7,9 +7,8 @@ from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_pack import PACK_SWEEP
 from test_pack import test_pack as run_pack
 
-# Dest-full tall and wide matrices, the same shapes the Quasar pack perf sweep
-# uses (quasar/test_pack_quasar.py), so both architectures launch comparable
-# input_dimensions. The functional PACK_SWEEP keeps its small shapes.
+# Dest-full tall and wide blocks, as in the Quasar pack perf sweep, so both
+# architectures time the same input_dimensions.
 PERF_PACK_SWEEP = {
     **PACK_SWEEP,
     "input_dimensions": lambda dest_acc, dest_sync: generate_perf_input_dimensions(

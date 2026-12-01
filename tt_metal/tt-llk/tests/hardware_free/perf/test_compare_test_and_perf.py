@@ -512,8 +512,16 @@ def test_strict_overlap_report_names_blockers_and_partial_keys(capsys):
 
 
 def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypatch):
-    left = _sweep(["formats", "input_dimensions"], [("F16b", "[128, 64]")])
-    right = _sweep(["formats", "input_dimensions"], [("F16b", "[64, 64]")])
+    # The F32 and Int32 rows stay unmatched even without the axis, so they must
+    # not be listed as values that dropping input_dimensions would unlock.
+    left = _sweep(
+        ["formats", "input_dimensions"],
+        [("F16b", "[128, 64]"), ("F32", "[128, 64]")],
+    )
+    right = _sweep(
+        ["formats", "input_dimensions"],
+        [("F16b", "[64, 64]"), ("Int32", "[64, 64]")],
+    )
     overlap = cmp.strict_overlap(left, right, frozenset())
 
     assert overlap.unlocked_values("input_dimensions") == (

@@ -7,9 +7,7 @@ from helpers.param_config import flat_axes, parametrize
 from quasar.test_transpose_dest_quasar import (
     PERF_TRANSPOSE_DEST_COMBINATIONS,
     TRANSPOSE_DEST_FLAT_NAMES,
-)
-from quasar.test_transpose_dest_quasar import (
-    test_transpose_dest_quasar as run_transpose_dest,
+    run_transpose_dest,
 )
 
 # The WH/BH perf test has a float and an int function; split the Quasar sweep the

@@ -7,9 +7,7 @@ from helpers.param_config import flat_axes, parametrize
 from quasar.test_unpack_tilize_quasar import (
     PERF_UNPACK_TILIZE_COMBINATIONS,
     UNPACK_TILIZE_FLAT_NAMES,
-)
-from quasar.test_unpack_tilize_quasar import (
-    test_unpack_tilize_quasar as run_unpack_tilize,
+    run_unpack_tilize,
 )
 
 # The WH/BH perf test has a float and an int function; split the Quasar sweep the
