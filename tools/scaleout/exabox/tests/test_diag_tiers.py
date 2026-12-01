@@ -183,10 +183,12 @@ class TestStageConfig(unittest.TestCase):
             '{"busbar_parts": {"heavy_s": 9}}',
             '{"busbar_parts": {"mode": []}}',
             '{"busbar_parts": "plain", "busbar_steps": [{"name": "a", "quiet_s": 0, "load": "didt", "load_s": 1}]}',
-            '{"busbar_parts": {"mode": "plain", "shape": "h3-replay", "trays": "2"}}',
         ):
             with self.subTest(bad), self.assertRaises(ValueError):
                 stage_config(bad)
+        # the shape knob needs galaxy/drop_shapes.py, which ships beside chunk_load.py
+        shaped = stage_config('{"busbar_parts": {"mode": "plain", "shape": "h3-replay", "trays": "2"}}')
+        self.assertIn("--shape", [a for st in shaped["busbar_steps"] for a in st.argv])
 
     def test_galaxy_dir_names_the_part_programs(self):
         with tempfile.TemporaryDirectory() as tmp:
