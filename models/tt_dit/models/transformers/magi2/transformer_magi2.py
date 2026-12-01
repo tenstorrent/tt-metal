@@ -223,6 +223,8 @@ class CoreMultiHeadMoE(Module):
         self.eye = layout.replicated(torch.eye(ec).view(1, ec, 1, ec), dtype=ttnn.bfloat16)
         self.iota = layout.replicated(torch.arange(num_experts, dtype=torch.float32).view(1, 1, 1, num_experts))
         self.compute = hifi4(dev)
+        self.expert_compute = self.compute  # routed expert matmuls (lower fidelity in the low-precision configuration)
+        self.bf8_experts = False  # low-precision configuration: gathered expert weights in bfloat8_b
         self._consts: dict = {}
         self.stats: list[tuple[int, int, int, int]] = []  # (rows, max expert load, capacity, most pairs) per call
         self.sections: Sections | None = None  # set by profiling tests
@@ -690,13 +692,16 @@ class CoreMultiHeadMoE(Module):
                     w_g, w_u, w_dt = [ttnn.reshape(ttnn.embedding(wr, t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16),
                                                    [1, b - a, d, inter]) for t in tables]  # fmt: skip
                     kept[(hh, a, b)] = [w_g, w_u, ttnn.transpose(w_dt, -2, -1)]  # down as [1, b - a, I, d]
+                    if self.bf8_experts:  # low-precision configuration only
+                        kept[(hh, a, b)] = [ttnn.typecast(w, ttnn.bfloat8_b) for w in kept[(hh, a, b)]]
                 w_g, w_u, w_d = kept[(hh, a, b)]
                 if sec:
                     sec.mark("experts_weight_gather")
-                hidden = self._swiglu_scaled(mm(xs, w_g), mm(xs, w_u), to_f32(ws))
+                emm = lambda t, w: ttnn.matmul(t, w, dtype=ttnn.float32, compute_kernel_config=self.expert_compute)  # noqa: E731
+                hidden = self._swiglu_scaled(emm(xs, w_g), emm(xs, w_u), to_f32(ws))
                 if sec:
                     sec.mark("experts_gate_up")
-                y = ttnn.matmul(hidden, w_d, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
+                y = ttnn.matmul(hidden, w_d, dtype=ttnn.bfloat16, compute_kernel_config=self.expert_compute)
                 ys.append(ttnn.reshape(y, [(b - a) * c, d]))
                 if sec:
                     sec.mark("experts_down")
@@ -1040,6 +1045,7 @@ class Magi2PreviewTransformer(Module):
         self.trace = False  # the 40 layers as a captured trace when the MoE plans allow (_block_traced)
         self._tracer, self._tracer_sig = None, None
         self.trace_captures = self.traced_passes = 0
+        self.low_precision = None  # set_low_precision's settings when the lossy configuration is on
 
     def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int) -> PreviewSequence:
         return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands)
@@ -1228,6 +1234,36 @@ class Magi2PreviewTransformer(Module):
             self._tracer.release_trace()
         self._tracer, self._tracer_sig = None, None
         CoreMultiHeadMoE.trace_owned = set()
+
+    def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True) -> None:
+        """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
+        MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
+        weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are."""
+        cfg = ttnn.init_device_compute_kernel_config(self.layout.mesh_device.arch(), math_fidelity=fidelity,
+                                                     math_approx_mode=False, fp32_dest_acc_en=True,
+                                                     packer_l1_acc=True)  # fmt: skip
+
+        def walk(m):
+            yield m
+            for _, c in m.named_children():
+                yield from walk(c)
+
+        for mod in walk(self):
+            if isinstance(mod, MagiLinear) and mod.weight.dtype == ttnn.bfloat16:
+                mod.compute = cfg
+                if bf8_weights:
+                    w = ttnn.typecast(mod.weight.data, ttnn.bfloat8_b)
+                    mod.weight.dtype = ttnn.bfloat8_b
+                    mod.weight.data = w
+            elif isinstance(mod, CoreMultiHeadMoE):
+                mod.expert_compute, mod.bf8_experts = cfg, bf8_weights
+                for ws in (mod.ranked or {}).get("weights", {}).values():  # gathered again (in bf8) at the next call
+                    for t in ws:
+                        ttnn.deallocate(t)
+                if mod.ranked:
+                    mod.ranked["weights"] = {}
+        self.low_precision = {"fidelity": str(fidelity), "bf8_weights": bf8_weights}
+        logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:
         return [layer.mlp.moe_mlp for layer in self.block.layers if isinstance(layer.mlp, MultiHeadMoELayer)]
