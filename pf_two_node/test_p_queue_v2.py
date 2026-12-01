@@ -697,7 +697,9 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     slot, base, chunks = dec.slot, dec.base, dec.chunks
                     from pf_two_node import p_plan as PL
 
-                    halo_on = bool(ZCC[0] and ZEND[0] and os.environ.get("P_ZC_HALO_M", "1") == "1" and zc_cfg.get("halo_m") and not meta.get("no_halo_m"))  # (P_ZC_HALO_M, no-tail only: compute to m = floor512(n), its halo for D's import of [0, m), then ONE cont chunk [m, n))
+                    _hm_mode = os.environ.get("P_ZC_HALO_M", "1")  # 1 = the split (old), pin = the halo at m from P's own window pin during the NORMAL plan (pfrate 12-01, option d), else off
+                    _hm_ok = bool(ZCC[0] and ZEND[0] and zc_cfg.get("halo_m") and not meta.get("no_halo_m"))
+                    halo_on = _hm_ok and _hm_mode == "1"  # (P_ZC_HALO_M, no-tail only: compute to m = floor512(n), its halo for D's import of [0, m), then ONE cont chunk [m, n))
                     if dec.kind in ("resume", "cold", "ckpt", "cont"):  # (pfrate 11-30: one planner for every computing kind; a last chunk never starts after last_start except as a cont from the resident cap)
                         chunks, halo_m, bypass_lo = PL.plan_request(n, base, dec.kind, chunk, model.last_start, end=end, halo=halo_on, tailfit=(PLAN == "tailfit" and not meta.get("plan_classic")), max_seq=MAXSEQ)
                     else:  # (xconv / same: the store's plan, checked the same way)
@@ -705,6 +707,12 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         for lo_, hi_, last_ in chunks:
                             if last_ and lo_ > model.last_start(hi_):
                                 raise ValueError(f"plan ({dec.kind}): last chunk [{lo_}, {hi_}) starts after last_start {model.last_start(hi_)}")
+                    pin_m = 0
+                    if _hm_ok and _hm_mode == "pin" and n % 512 and n // 512 * 512 >= 512 and chunks:
+                        m_ = n // 512 * 512  # (the window rows [m - 128, m) must be written by THIS request's exact last chunk: it starts at or below m - 128)
+                        if base <= m_ - 128 and chunks[-1][2] and chunks[-1][0] <= m_ - 128 and chunks[-1][1] == n:
+                            pin_m = m_
+                            halo_m = m_  # (announced in REQ_BEGIN: D's assembler then requires the HALOM records)
                     mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})" if base else f"COLD slot {slot} ({dec.reason or 'no resident prefix'})"
                     ship_from = min(d_hit, cap)
                     if ZCC[0]:
@@ -746,6 +754,13 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     tl[rid]["chunk_disp"] = []
                     tl[rid]["chunk_done"] = []
                     st_ = runtime.state(kv, slot)
+                    _pin_saved = None
+                    if pin_m:
+                        from pf_two_node import halo_pin as HP
+
+                        _pin_saved = HP.arm([st_.window[l_] for l_ in range(40)], pin_m)
+                        if _pin_saved is None:
+                            raise RuntimeError("P_ZC_HALO_M=pin: a window cache has no pin (WINDOW_KV_KEEP must be snapshot128)")
                     if dec.kind == "xconv":  # another conversation's shared prefix: device-to-device copy of the donor's served rows [0, base) (byte-exact, pf_two_node/slab_copy.py); the donor stays resident
                         from pf_two_node.slab_copy import bump_versions, copy_prefix_d2d
 
@@ -842,6 +857,14 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         rings_ = {l_: st_.window[l_].ring_host(zn).to(torch.bfloat16) for l_ in range(40)}
                         tl[rid]["zc_window_s"] = time.perf_counter() - t_w0
                         jobs.put(("zcwin", ex, rings_))
+                        if pin_m:  # the halo at m from the pins (same computation as the resident state; no grid change)
+                            t_h0 = time.perf_counter()
+                            rings_m = HP.take([st_.window[l_] for l_ in range(40)], pin_m, _pin_saved)
+                            _pin_saved = None
+                            if rings_m is None:
+                                raise RuntimeError(f"P_ZC_HALO_M=pin: the pins do not hold [{pin_m - 128}, {pin_m}) after the request")
+                            jobs.put(("zchalom", ex, rings_m, pin_m))
+                            tl[rid]["halo_m_s"] = round(time.perf_counter() - t_h0, 4)
                         if s3on and s3_resident.get(slot, (None,))[0] == n:  # computed now, or kept from the request that computed this slot to n ('same')
                             jobs.put(("zcs3", ex, s3_resident[slot][1]))
                     tl[rid]["t_end_enq"] = time.perf_counter()  # (pfrate 12-01 cost breakdown: how long the end waits in the export lane)
@@ -851,6 +874,13 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     import traceback as _tb
 
                     model._check_last_start = _orig_check_req
+                    try:  # (a request that failed with its pins armed: give the pins back their default)
+                        if locals().get("_pin_saved"):
+                            for c_, s_ in zip([st_.window[l_] for l_ in range(40)], _pin_saved):
+                                c_.pin_at = s_
+                                c_.pin.reset()
+                    except Exception:  # noqa: BLE001
+                        pass
                     print(f"PQ SERVE REQUEST ERROR rid={rid}: {e_req!r} -> ABORT to D, serving continues\n{_tb.format_exc()}", flush=True)
                     if _dec_ref[0] is not None:
                         store.abort(_dec_ref[0])  # (the slot's contents are undefined now)
