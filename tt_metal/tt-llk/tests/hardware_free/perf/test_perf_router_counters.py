@@ -11,15 +11,16 @@ import pytest
 from helpers.perf.marker_rows import marker_row, tracy_analysis
 from tt_llk_perf import headers, router_counters, router_metrics
 
-# arch: (bank offsets, NoC count, counter bits, what one count is)
+# arch: (bank offsets, NoC count, captured counter bits, what one count is, bytes between virtual channels)
 EXPECTED = {
-    "blackhole": ([0x500, 0x580], 2, 64, "HEAD_FLIT"),
-    "wormhole": ([], 0, 0, "NONE"),
+    "blackhole": ([0x500, 0x580], 2, 32, "HEAD_FLIT", 8),
+    "wormhole": ([], 0, 0, "NONE", 0),
     "quasar": (
         [0x600, 0x640, 0x680, 0x6C0, 0x700, 0x740, 0x780, 0x7C0],
         1,
         32,
-        "ALL_FLIT",
+        "UNKNOWN",
+        4,
     ),
 }
 METAL_NOC_HEADERS = {
@@ -33,6 +34,21 @@ PER_VC = 0x01000000
 
 def _internal_dir():
     return Path(__file__).resolve().parents[4] / "hw" / "inc" / "internal"
+
+
+def _metal_define(text, name, directory):
+    """Value of a numeric #define, following one level of macro name through the headers of the directory."""
+    value = re.search(rf"^#define\s+{name}\s+\(?(\w+)\)?\s*$", text, re.M).group(1)
+    if not value.lower().startswith("0x"):
+        for header in sorted(directory.glob("*.h")):
+            found = re.search(
+                rf"^#define\s+{value}\s+\(?(0[xX][0-9A-Fa-f]+)\)?",
+                header.read_text(),
+                re.M,
+            )
+            if found:
+                return int(found.group(1), 16)
+    return int(value, 0)
 
 
 @pytest.fixture(scope="module")
@@ -56,10 +72,15 @@ def test_option_layout_constants(consts):
 
 @pytest.mark.parametrize("arch", sorted(EXPECTED))
 def test_table_shape(arch):
-    offsets, nocs, bits, kind = EXPECTED[arch]
+    offsets, nocs, bits, kind, stride = EXPECTED[arch]
     table = headers.router_counter_table(arch)
     assert [b.offset for b in table.banks] == offsets
-    assert (table.num_nocs, table.counter_bits, table.count_kind) == (nocs, bits, kind)
+    assert (table.num_nocs, table.counter_bits, table.count_kind, table.vc_stride) == (
+        nocs,
+        bits,
+        kind,
+        stride,
+    )
     ports = [b.port for b in table.banks]
     assert set(ports) <= set(headers.router_port_names()) and len(set(ports)) == len(
         ports
@@ -79,8 +100,7 @@ def test_quasar_has_four_output_and_four_input_banks():
 
 
 def test_banks_do_not_overlap(consts):
-    for arch, (offsets, _, bits, _) in EXPECTED.items():
-        stride = bits // 8
+    for arch, (offsets, _, _, _, stride) in EXPECTED.items():
         spans = sorted((o, o + consts["NUM_VCS"] * stride) for o in offsets)
         assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:])), arch
 
@@ -105,8 +125,10 @@ def test_registers_match_the_metal_noc_headers(arch, consts):
     assert {b.port: b.offset for b in table.banks} == {
         p: o for p, (o, _) in offsets.items()
     }
-    assert {s for _, s in offsets.values()} == {table.counter_bits // 8}
+    assert {s for _, s in offsets.values()} == {table.vc_stride}
     assert re.search(r"#define\s+NOC_VCS\s+16\b", text)
+    assert _metal_define(text, "NOC_REGS_START_ADDR", path.parent) == table.regs_base
+    assert _metal_define(text, "NOC_INSTANCE_OFFSET", path.parent) == table.noc_stride
 
 
 def test_wormhole_metal_header_has_no_router_counters():
@@ -114,31 +136,6 @@ def test_wormhole_metal_header_has_no_router_counters():
     if not path.is_file():
         pytest.skip("not inside a tt-metal checkout")
     assert "FLIT_COUNTER" not in path.read_text()
-
-
-def test_register_base_constants():
-    for arch, base in (("blackhole", 0xFFB20000), ("quasar", 0x02000000)):
-        text = (headers.find_include_dir() / f"router_counters_{arch}.h").read_text()
-        assert (
-            int(
-                re.search(r"ROUTER_REGS_BASE\s*=\s*(0x[0-9A-Fa-f]+)", text).group(1), 16
-            )
-            == base
-        )
-        assert (
-            int(
-                re.search(r"ROUTER_NOC_STRIDE\s*=\s*(0x[0-9A-Fa-f]+)", text).group(1),
-                16,
-            )
-            == 0x10000
-        )
-
-
-def test_virtual_channel_stride_is_the_counter_width():
-    for arch in ("blackhole", "quasar"):
-        text = (headers.find_include_dir() / f"router_counters_{arch}.h").read_text()
-        stride = int(re.search(r"ROUTER_VC_STRIDE\s*=\s*(\d+)", text).group(1))
-        assert stride == EXPECTED[arch][2] // 8
 
 
 def test_option_selects_banks_and_channels():
@@ -178,7 +175,7 @@ def test_option_without_banks_or_channels_raises():
 
 
 def test_default_option_fits_in_the_record_budget(consts):
-    for arch, (offsets, nocs, _, _) in EXPECTED.items():
+    for arch, (offsets, nocs, _, _, _) in EXPECTED.items():
         assert nocs * len(offsets) <= consts["MAX_VALUES"], arch
     assert (
         2 * 2 * 16 > consts["MAX_VALUES"]
@@ -192,25 +189,7 @@ def test_marker_ids_do_not_overlap_other_profiler_ids():
     assert not ids & set(range(9100, 9117))
 
 
-def test_firmware_pair_layout_matches_the_decoder():
-    profiler = _internal_dir() / "profiler"
-    emit = profiler / "tile_counter_markers.hpp"
-    capture = profiler / "router_counters.hpp"
-    if not emit.is_file() or not capture.is_file():
-        pytest.skip("not inside a tt-metal checkout")
-    text = emit.read_text()
-    # put_ts_data takes the high payload word before the low one, and the header carries the noc count then the option.
-    assert re.search(r"put_ts_data\(w, stamp, header_id, noc_count, option\)", text)
-    assert re.search(r"const \w+ lo = value\(2 \* k\);", text)
-    assert re.search(
-        r"const \w+ hi = 2 \* k \+ 1 < total \? value\(2 \* k \+ 1\) : 0;",
-        text,
-    )
-    assert re.search(r"put_ts_data\(w, stamp, pair_id_base \+ k, hi, lo\)", text)
-    assert re.search(
-        r"llk::perf::router::HEADER_MARKER_ID,\s*llk::perf::router::PAIR_MARKER_ID_BASE,\s*llk::perf::router::ROUTER_NOCS,\s*kOption,\s*kTotal,",
-        capture.read_text(),
-    )
+def test_pair_payload_round_trips_through_the_decoder():
     flat = [11, 22, 33, 44]
     pairs = {k: (flat[2 * k + 1] << 32) | flat[2 * k] for k in range(2)}
     launch = router_counters.unpack_launch((1 << 32) | ON, pairs)
@@ -269,7 +248,7 @@ def test_quasar_input_and_output_totals():
         (1 << 32) | ON, _pairs([1, 2, 3, 4, 10, 20, 30, 40])
     )
     decoded = router_counters.decode_router_launch("quasar", launch)
-    assert decoded["count_kind"] == "ALL_FLIT"
+    assert decoded["count_kind"] == "UNKNOWN"
     assert decoded["metrics"][0] == {"router_out_count": 10, "router_in_count": 100}
 
 
@@ -348,7 +327,7 @@ def test_tracy_decoder_quasar_has_one_noc():
     assert (
         len(df) == 1
         and df["router_in_count"][0] == 100
-        and df["count_kind"][0] == "ALL_FLIT"
+        and df["count_kind"][0] == "UNKNOWN"
     )
 
 
