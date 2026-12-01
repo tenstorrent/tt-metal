@@ -771,8 +771,7 @@ TEST_F(HDSocketFixture, H2DSocketExternalL1) {
     }
 }
 
-using H2DSocketExternalL1Fixture = MeshDevice1x1Fixture;
-TEST_F(H2DSocketExternalL1Fixture, H2DSocketExternalL1RejectsInvalidRegions) {
+TEST_F(HDSocketFixture, H2DSocketExternalL1RejectsInvalidRegions) {
     const MeshCoreCoord recv_core(MeshCoordinate(0, 0), CoreCoord(0, 0));
     const auto& hal = MetalContext::instance().hal();
     const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
