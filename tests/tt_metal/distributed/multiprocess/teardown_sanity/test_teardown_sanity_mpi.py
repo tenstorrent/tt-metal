@@ -589,7 +589,7 @@ def test_ulfm_launcher_available():
 # ---------------------------------------------------------------------------------------------------------------
 LAUNCHERS = ["tt-run", "mpirun"]
 # (launcher, transport): tt-run's --transport, and a plain mpirun's own options (sanity_common.MPI_TRANSPORT)
-TRANSPORTS = [("tt-run", "tcp"), ("tt-run", "roce"), ("mpirun", "tcp"), ("mpirun", "ucx-tcp"), ("mpirun", "roce")]
+TRANSPORTS = [("tt-run", "tcp"), ("tt-run", "roce"), ("mpirun", "tcp"), ("mpirun", "ucx"), ("mpirun", "roce")]
 TRANSPORT_IDS = [f"{launcher}-{transport}" for launcher, transport in TRANSPORTS]
 JOB = {"PROBE_NP": "3", "PROBE_SCENARIO": "job", "PROBE_VICTIM": "1"}
 

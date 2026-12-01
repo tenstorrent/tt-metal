@@ -76,7 +76,7 @@ ending, the exit order, the stop grace, the peer-exit modes). Files: `test_teard
 
 The wrapper rows (`test_every_ending`, `test_exit_order`) and `test_data_exchange` (every rank sends 1 B .. 16 MiB to
 the next and checks every byte) run over each transport: tt-run's `--transport tcp|roce`, and a plain mpirun's own line
-for `tcp` (pml ob1), `ucx-tcp` (the UCX PML over TCP, no RDMA needed) and `roce` (the UCX PML over RC verbs). A row
+for `tcp` (pml ob1), `ucx` (the UCX PML over shared memory, no RDMA needed) and `roce` (the UCX PML over RC verbs). A row
 whose transport this host cannot run is skipped with the reason. `tests/ttnn/distributed/test_ttrun_transport.py` does
 the same with tt-metal ranks on the mock dual galaxy, through ttnn's distributed context.
 

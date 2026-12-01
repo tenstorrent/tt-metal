@@ -300,12 +300,12 @@ TT_RUN_RANK = ROOT / "build/tools/scaleout/tt-run-rank"
 ULFM_DETECTOR = "--mca mpi_ft_detector true --mca mpi_ft_detector_period 0.2 --mca mpi_ft_detector_timeout 1"
 
 
-# The transports a row runs over. tcp: the ob1 PML over the TCP BTL. ucx-tcp: the UCX PML over TCP and shared memory
-# (no RDMA needed: the UCX path on any host). roce: the UCX PML over RC verbs (needs an RDMA device). Under tt-run the
-# transport is --transport; a plain mpirun line carries these options itself.
+# The transports a row runs over. tcp: the ob1 PML over the TCP BTL. ucx: the UCX PML over shared memory (the UCX path
+# on any host; UCX over TCP hung in MPI_Init on the CI runner, on an interface it cannot reach). roce: the UCX PML over
+# RC verbs (needs an RDMA device). Under tt-run the transport is --transport; a plain mpirun line carries these itself.
 MPI_TRANSPORT = {
     "tcp": "--mca pml ob1 --mca btl self,tcp --mca mpi_ft_enable 1",
-    "ucx-tcp": "--mca pml ucx --mca pml_ucx_tls any --mca pml_ucx_devices any -x UCX_TLS=tcp,sm,self",
+    "ucx": "--mca pml ucx --mca pml_ucx_tls any --mca pml_ucx_devices any -x UCX_TLS=sm,self",
     "roce": "--mca pml ucx -x UCX_TLS=rc,sm,self",
 }
 ROCE_HOME = os.environ.get("TT_SANITY_ROCE_HOME", "")  # a separate RoCE Open MPI (tt-run --roce-home)
