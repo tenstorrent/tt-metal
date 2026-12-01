@@ -13,6 +13,7 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>  // corerange_to_cores
+#include <tt-logger/tt-logger.hpp>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -242,11 +243,6 @@ uint64_t cb_footprint(const tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs,
     return bytes;
 }
 
-// KV staging: L1 left unused below the lowest L1 tensor, and the step its page count is rounded down to (both keep
-// the program, a cache key, unchanged when that tensor moves a little).
-constexpr uint64_t STAGE_L1_HEADROOM_BYTES = 16 * 1024;
-constexpr uint32_t STAGE_PAGE_STEP = 32;
-
 }  // namespace
 
 SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseSDPAProgramFactory::select_plan(
@@ -324,18 +320,35 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         const uint32_t banks = t.kv.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
         const uint64_t used = cb_footprint(make_cbs(attrs, t, plan.split_k, plan.k_slabs), cb_align);
         const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
-        const uint64_t reserved = used + STAGE_L1_HEADROOM_BYTES + cb_align;
-        const auto pages = static_cast<uint32_t>(free_l1 > reserved ? (free_l1 - reserved) / slot_bytes : 0);
-        const uint32_t stage_pages = pages / STAGE_PAGE_STEP * STAGE_PAGE_STEP;
+        // All the free L1 the other CBs leave, then the fewest pages that hold as many whole blocks: the program (a
+        // cache key) changes only when the block count does, not when an L1 tensor moves a little.
+        const uint64_t reserved = used + cb_align;
         const uint32_t run = ks::run_rows(bc, chunk_local, banks);
+        uint32_t stage_pages = static_cast<uint32_t>(free_l1 > reserved ? (free_l1 - reserved) / slot_bytes : 0);
+        const uint32_t cap = ks::cap_blocks(stage_pages, slot_bytes, num_cores, run);
+        if (cap > 0) {
+            const uint32_t rows = ((cap * ks::BLOCK + num_cores - 1) / num_cores + run - 1) / run * run;
+            stage_pages = (ks::meta_bytes(num_cores) + slot_bytes - 1) / slot_bytes + rows;
+            TT_ASSERT(ks::cap_blocks(stage_pages, slot_bytes, num_cores, run) == cap);
+        }
         // Before the copy each core's staging rows hold its sampled idx rows (two tokens), after a plan owner's
         // counters (kv_stage::SAMPLE_IDX_OFFSET).
         const uint64_t sample_bytes = ks::SAMPLE_IDX_OFFSET + 2ull * op_dims(attrs, t).topk * t.indices.element_size();
-        if (ks::supported(bc, chunk_local, banks) && ks::cap_blocks(stage_pages, slot_bytes, num_cores, run) > 0 &&
+        if (ks::supported(bc, chunk_local, banks) && cap > 0 &&
             static_cast<uint64_t>(ks::core_rows(stage_pages, slot_bytes, num_cores, run)) * slot_bytes >=
                 sample_bytes) {
             plan.stage_pages = stage_pages;
         }
+        log_debug(
+            tt::LogOp,
+            "sparse_sdpa plan: cores {} split_k {} k_slabs {} free_l1 {} cbs {} stage_pages {} cap_blocks {}",
+            num_cores,
+            plan.split_k,
+            plan.k_slabs,
+            free_l1,
+            used,
+            stage_pages,
+            cap);
     }
     return plan;
 }
