@@ -130,12 +130,16 @@ public:
         int scatter,
         uint32_t links,
         uint32_t max_pass_width,
-        bool compact_reduce_scatter_zones);
+        bool compact_reduce_scatter_zones,
+        bool defer_relay_finishes);
 
     uint32_t tp_size, engine_columns, engine_rows, row_tiles_per_core, hidden_tiles, links, max_pass_width,
         chunk_row_tiles, num_cores;
     int scatter;
     bool compact_reduce_scatter_zones;
+    // a chunk's relay finishes after the next chunk's gate / up, so they don't stall it in lockstep; not with a gate /
+    // up that holds DEST, which is long (Kimi-K3: the deferred relays would delay the reduce-scatter)
+    bool defer_relay_finishes;
     ReduceScatterKind kind;
     ReduceScatterTransport transport;
     uint32_t core_block_tiles = 0;
@@ -162,6 +166,7 @@ public:
     std::pair<std::map<uint32_t, uint32_t>, uint32_t> hold_offsets(
         uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<std::pair<Operation, uint32_t>> operations(uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    std::vector<bool> deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<std::pair<uint32_t, ReduceScatterDirection>> handoffs(
         uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::optional<uint32_t> down(uint32_t position, ReduceScatterDirection direction) const;

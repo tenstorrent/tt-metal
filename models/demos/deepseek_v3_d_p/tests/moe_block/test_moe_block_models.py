@@ -382,6 +382,7 @@ def test_moe_block_determinism(case, mesh_device, device_params):
 # Each op's traced device time (us; the slowest chip, median of PERF_RUNS replays) by case id, on a Blackhole Galaxy:
 # (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail) - op_checks.BLOCK_OPS's order.
 BLOCK_US = {
+    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of deferred relay finishes, mean of 2)
     # (carve moe_head of the rows below: scaled by the local b07u02 A/B of half-sync DEST, mean of 2)
     "dsv41_flash-8x4-5120": (221.5, 178.7, 687.2, 43.8),
     "glm53-4x4-sp1-10240": (1068.8, 613.9, 1910.4, 193.2),
@@ -393,9 +394,9 @@ BLOCK_US = {
     "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
     # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs, carve one)
     "glm53-8x4-5120": (189.8, 213.7, 689.3, 68.3),
-    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (699.5, 435.9, 1336.6, 137.2),
+    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (688.8, 435.9, 1336.6, 137.2),
     "glm53-xy4-sp1-2560": (190.6, 133.3, 875.2, 48.6),
-    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (346.7, 234.9, 978.4, 85.8),
+    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (339.4, 234.9, 978.4, 85.8),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),

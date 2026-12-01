@@ -22,7 +22,13 @@ std::vector<uint32_t> ChipProgram::shard_order_args() const {
 Args ChipProgram::reduce_scatter_row_dataflow_args(uint32_t core_x, uint32_t core_y) const {
     const uint32_t core_index = reduce_scatter.core_index(core_x, core_y);
     const auto handoffs = reduce_scatter.handoffs(position, core_x, core_y);
-    Args out = {u32(handoffs.size()), mailbox + model.handoff_bytes * core_index};
+    const auto deferred = reduce_scatter.deferred_relays(position, core_x, core_y);
+    const uint32_t deferred_handoffs = u32(std::count(deferred.begin(), deferred.end(), true));
+    TT_FATAL(handoffs.size() < moe_head_reduce_scatter_words::kHandoffCount.limit(), "moe_head: hand-offs a core");
+    Args out = {
+        moe_head_reduce_scatter_words::kHandoffCount.pack(u32(handoffs.size())) |
+            moe_head_reduce_scatter_words::kHandoffsDeferred.pack(deferred_handoffs),
+        mailbox + model.handoff_bytes * core_index};
     for (const auto& [_, direction] : handoffs) {
         const auto& port_core = port_virtual_cores.at(
             {direction == ReduceScatterDirection::Forward ? XDirection::Forward : XDirection::Backward,
@@ -228,13 +234,16 @@ std::vector<uint32_t> ChipProgram::prep_compute(
         rest(compute_args.begin() + 1 + num_operations, compute_args.end());
     uint32_t last_down_pass = 0;
     for (uint32_t i = 0; i < operations.size(); ++i) {
-        if ((operations[i] & 0xFF) == 0) {
+        if (moe_head_reduce_scatter_words::kOperationKind.get(operations[i]) == 0) {
             last_down_pass = i;
         }
     }
     const uint32_t prep_units_index = u32(num_prefix_args + 1 + num_operations + 1 + rest.size());
     const auto units = prep_units(core_x, core_y);
-    operations.insert(operations.begin() + last_down_pass + 1, 3 | (prep_units_index << 8));
+    operations.insert(
+        operations.begin() + last_down_pass + 1,
+        moe_head_reduce_scatter_words::kOperationKind.pack(3) |
+            moe_head_reduce_scatter_words::kOperationIndex.pack(prep_units_index));  // (DispatchPrep)
     TT_FATAL(units.size() % sizing.row_chunks == 0, "moe_head: dispatch prep units not whole chunks");
     std::vector<uint32_t> out = {num_operations + 1};
     out.insert(out.end(), operations.begin(), operations.end());

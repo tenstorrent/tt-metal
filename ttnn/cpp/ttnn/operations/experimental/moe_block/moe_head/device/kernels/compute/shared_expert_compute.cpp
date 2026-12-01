@@ -358,6 +358,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
     // Output finishes deferred: with several row chunks, a chunk's output entries finish (their held partial + the
     // arrivals, written to y) after the next chunk's gate / up, so the reduce-scatter's last hop runs under it and not
     // ahead of every row's next chunk (GLM-5.3 10k on the 4x4 carve: -27 us). Their syncs and arrival zones pop then.
+    // Deferred relay finishes (ReduceScatterPlan::defer_relay_finishes) go with them.
     constexpr bool defer_output_finishes = row_chunks > 1;
     uint32_t deferred_finishes[reduce_scatter_entries > 0 ? reduce_scatter_entries : 1];
     uint32_t num_deferred_finishes = 0, deferred_passes = 0;
@@ -639,8 +640,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             uint32_t down_scratch_pushed = 0;  // (cb_partial_sums tiles the down passes' fp32 slots took)
             for (uint32_t operation_index = 0; operation_index < args.num_operations; ++operation_index) {
                 const uint32_t operation = args.operation(operation_index);
-                const OperationKind kind = static_cast<OperationKind>(operation & 0xFF);
-                const uint32_t index = operation >> 8;
+                const OperationKind kind =
+                    static_cast<OperationKind>(moe_head_reduce_scatter_words::kOperationKind.get(operation));
+                const uint32_t index = moe_head_reduce_scatter_words::kOperationIndex.get(operation);
                 if (kind == OperationKind::DownPass) {
                     // (fp32 rows of the final block: in a scratch slot, packed bf16 after the last step)
                     const uint32_t down_pass = index;
@@ -788,8 +790,10 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     }
                     UNPACK((get_local_cb_interface(dispatch_prep_unit_cb).fifo_rd_ptr = unit_cb_read_pointer));
                 } else {  // (OperationKind::Finish) entry `index`: its held partial + the arrival(s)
-                    // (an output entry - this chip's final rows - but the last chunk's: after the next gate / up)
-                    if (defer_output_finishes && chunk + 1 < live_chunks && (args.entry(index).mode & 4)) {
+                    // (an output entry or a deferred relay, but the last chunk's: after the next gate / up)
+                    if (defer_output_finishes && chunk + 1 < live_chunks &&
+                        ((args.entry(index).mode & 4) ||
+                         moe_head_reduce_scatter_words::kOperationDeferred.get(operation))) {
                         deferred_finishes[num_deferred_finishes++] = index;
                         continue;
                     }
