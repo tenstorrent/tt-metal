@@ -152,11 +152,10 @@ class SparseKvDispatchPlanner:
         # Pre-sends on/off, for comparing against sending every row in line (tests).
         self.presend = True
         # Full (indexer) layers send their rows with the dispatch, not the KV gather, for chunks starting at or past
-        # this row (models override it: config.sparse_kv_full_layers_from): their top-k beside a gather that copies
-        # nothing, then the dispatch of every needed row, instead of top-k beside the gather, which is faster at
-        # shorter caches (GLM-5.3 SC1, 8x4: crossover ~120-160K). The ops decide per chunk on device. None: full
-        # layers always gather.
-        self.full_layers_from = 160 * 1024
+        # this row (set from config.sparse_kv_full_layers_from): their top-k beside a gather that copies nothing, then
+        # the dispatch of every needed row, instead of top-k beside the gather, which is faster at shorter caches. The
+        # ops decide per chunk on device. None: full layers always gather.
+        self.full_layers_from = None
         # Set per forward by the runtime: whether any chunk of it starts at or past full_layers_from. Off, full layers
         # gather without launching the gated plan and dispatch (a traced runtime keeps a capture of each kind).
         self.full_layers_dispatch = False
