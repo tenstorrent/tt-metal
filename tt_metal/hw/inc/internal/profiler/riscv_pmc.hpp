@@ -81,6 +81,7 @@ constexpr uint32_t marker_count = 5;
 constexpr uint32_t marker_count = 3;
 #endif
 constexpr uint32_t reserved_words = marker_count * TS_DATA_MARKER_WORDS;
+static_assert(reserved_words <= ACCUMULATE_PMC_HEADROOM, "accumulate mode must leave room for the counter markers");
 
 // Holds back room for the markers so a kernel that fills the buffer does not drop them.
 inline __attribute__((always_inline)) void begin() {
