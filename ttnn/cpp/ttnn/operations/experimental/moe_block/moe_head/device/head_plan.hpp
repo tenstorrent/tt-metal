@@ -50,6 +50,8 @@ struct HeadShape {
     std::optional<uint32_t> latent;
     uint32_t fold = 1;
     uint32_t links = 2;
+    // gate / up holds DEST over a shard's K (a SiTU activation, long enough to hide)
+    bool gate_up_holds_dest = false;
     bool ring = false;  // the TP axis wraps
     std::array<uint32_t, 2> grid = kHeadGrid;
     uint32_t sp_rows = 1;     // mesh rows
@@ -95,6 +97,8 @@ struct HeadLayout {
     // row_chunks / router_iterations row chunks on the router cores of one iteration (a barrier across the TP ring
     // between iterations); 1 - all rows at once
     uint32_t router_iterations = 1;
+    // the x family sizes divide half the whole K's steps, not half a shard's
+    bool whole_k_families = false;
     auto operator<=>(const HeadLayout&) const = default;
 };
 

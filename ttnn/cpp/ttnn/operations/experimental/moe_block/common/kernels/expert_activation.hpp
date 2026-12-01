@@ -132,4 +132,17 @@ ALWI void tile_pair(uint32_t gate_tile) {
     }
 }
 
+// The activation of rows x pair_columns (gate, up) DEST tiles (rows row_tiles apart) on the PACK thread's SFPU, in
+// the DEST half the packer holds; the packer waits for it
+template <Kind kind>
+ALWI void tile_pairs_in_packer_half(uint32_t rows, uint32_t row_tiles, uint32_t pair_columns) {
+    PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+    for (uint32_t row = 0; row < rows; ++row) {
+        for (uint32_t column = 0; column < pair_columns; column += 2) {
+            tile_pair<kind>(row * row_tiles + column);
+        }
+    }
+    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+}
+
 }  // namespace expert_activation
