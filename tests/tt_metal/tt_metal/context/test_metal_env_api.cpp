@@ -690,6 +690,21 @@ TEST_F(MetalEnvDramKernelSeats, DeviceOpenLeavesOtherDramCoresAlone) {
         return std::find(reserved.begin(), reserved.end(), core) != reserved.end();
     };
 
+    // Hold the seats metal did not take while their L1 is written, so no other process is running on them.
+    std::vector<internal::drisc_service::SeatLock> unnamed_seat_locks;
+    const std::vector<internal::drisc_service::SeatId> reserved_seats = seats_of(env);
+    for (const internal::drisc_service::SeatId& seat : seats_) {
+        if (contains(reserved_seats, seat)) {
+            continue;
+        }
+        auto lock = internal::drisc_service::SeatLock::try_acquire_exclusive(seat);
+        if (!lock.has_value()) {
+            GTEST_SKIP() << "Another process holds the seat of DRAM core (" << seat.noc0_x << ", " << seat.noc0_y
+                         << ") of ASIC " << seat.asic_id;
+        }
+        unnamed_seat_locks.push_back(std::move(*lock));
+    }
+
     std::vector<ChipId> chips;
     for (const auto& [chip, cores] : programmable) {
         chips.push_back(chip);

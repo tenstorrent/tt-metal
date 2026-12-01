@@ -128,6 +128,13 @@ HostRdmaService::HostRdmaService(
             hal.has_programmable_core_type(hal_core),
             "The host_rdma service on a DRAM core needs DRAM programmable cores");
         virtual_core_ = mesh_device_->virtual_core_from_logical_core(logical_core, CoreType::DRAM);
+        // Metal runs firmware on, and holds the seat of, only the DRAM cores it takes.
+        const auto metal_cores = cluster_.get_soc_desc(chip_).get_metal_dram_cores(tt::CoordSystem::TRANSLATED);
+        TT_FATAL(
+            std::find(metal_cores.begin(), metal_cores.end(), virtual_core_) != metal_cores.end(),
+            "DRAM core {} of chip {} is not one metal takes (see TT_METAL_DRAM_KERNEL_SEATS)",
+            logical_core.str(),
+            chip_);
         // The router credits the service at a plain L1 address on its own NoC, which reaches DRAM-core L1 only
         // through a NIU in stream mode.
         const auto& router_config = fabric_context.get_builder_context().get_fabric_router_config();

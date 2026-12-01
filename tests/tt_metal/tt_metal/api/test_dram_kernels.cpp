@@ -333,7 +333,11 @@ TEST_P(DramKernelPlainAddrFixture, DramKernelTensixPlainAddrToStreamModeDRISCL1)
     // NOC0 is in stream mode on every DRISC-usable endpoint; NOC1 only where the endpoint serves no DRAM view.
     const auto& soc_desc = MetalContext::instance().get_cluster().get_soc_desc(mesh_device_->build_id());
     std::optional<uint32_t> stream_mode_sub;
-    for (const uint32_t sub : usable_dram_endpoints(bank)) {
+    for (const CoreCoord& logical : soc_desc.get_metal_dram_cores(CoordSystem::LOGICAL)) {
+        if (logical.x != bank) {
+            continue;
+        }
+        const uint32_t sub = logical.y;
         const bool serves_dram_view =
             noc == NOC::NOC_1 && (sub == soc_desc
                                              .get_logical_dram_core_from_translated(
