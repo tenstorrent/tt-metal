@@ -16,3 +16,80 @@
     "ran" column).
   - Turning it back: do not set H3_SOL_DENSE_JOB for the request (the server's request_env already removes it after
     each job). The next request runs ddds again.
+
+9. The split in words: what made the stream page read worse than the previous page (hedgehog seed 42, full frame)
+  export: sections 1-4 read x264 veryfast crf 17 with no sharpen on every row; this section names each reading's export.
+  - Both pages' clips that the chat agent measured came out of the same export, x264 ultrafast crf 20 with no sharpen.
+    The encoder settings are written in the files: mysticd-ctl-c4-s42.mp4 (previous page) and fl4-ctl-10s-c4-s42.mp4
+    (stream page) both carry cabac=0 deblock=0:0:0 me=dia subme=0 bframes=0 mbtree=0 crf=20.0. So the export is not
+    what changed between the two pages.
+  - At that export: the previous page's clip (8 forwards, all dense) 0.044; our 8 forwards all dense with start + last
+    frame 0.043; 4 forwards all dense (dddd) 0.050; 4 forwards ddds (the stream page) 0.066.
+    Of the +0.023 from 0.043 to 0.066: 4 forwards for 8 gives +0.007 (30%), the sparse last forward +0.016 (70%).
+  - Section 5 gives the same split at this table's export (veryfast crf 17): 0.023, 0.028, 0.042, so 4 forwards for 8
+    26% and the sparse last forward 74%. The export sets the level of every reading (the same ddds frames: lossless
+    0.093, ultrafast crf 20 0.066, veryfast crf 17 0.042), but it is the same on both pages. Arms are compared at one
+    export only.
+  - Not measured here: the web app's export (veryfast crf 17 with luma unsharp 1.0), and which export the user's own
+    stream writes (nothing of ours reads f302).
+
+10. Reading the numbers
+  - What all dense does: on the hedgehog clips dddd reads a third lower than ddds on the full frame (0.042 to 0.028 and
+    0.042 to 0.027 at 1344x768; 0.042 to 0.028 and 0.048 to 0.035 at 1024x768) and 32-45% lower on the shelf plants.
+    On the alley clip it reads 9% lower at 1344x768 and 16% lower at 1024x768 on the full frame, 4-8% lower on the wall.
+  - Against the 8-forward all-dense anchor, by the rule written first (within 10% on the full frame AND in the window),
+    no cell removes the shimmer on all 3 cases:
+      dddd-1344: hedgehog 1.22x and 1.17x the anchor on the full frame, 1.09x and 0.96x on the plants; alley 1.10x and
+        1.11x. Partly on all three.
+      dddd-1024 (against the anchor's centre crop, a cross-size reading): seed 42 1.04x / 0.74x, removed; seed 43
+        1.21x / 0.96x, partly; alley 1.22x / 1.17x, not removed.
+      dense6-1024 (same anchor): seed 42 0.93x / 0.65x, removed; seed 43 1.10x / 0.89x, partly (1.103, just over);
+        alley 1.11x / 1.14x, not removed.
+    What dddd leaves over the anchor is the part of running 4 forwards for 8. No attention switch takes that away.
+  - The alley clip reads 4 to 7 times higher than the hedgehog clips in every arm, the anchor included (0.153), and
+    its median is high as well (0.07-0.09 against 0.010). Most of its reading is in the scene, not in the attention mode.
+  - Clip time: all dense turns the last forward from 1.38 s to 1.86 s at 1344x768 (+0.48 s; cell mean 9.33 to 9.83 s)
+    and from 0.98 s to 1.23 s at 1024x768 (+0.25 s). dddd-1024's mean of 7.40 s holds one clip whose host stages ran
+    slow (dddd-1024-c4-s42: prompt encode 0.58 s against 0.33-0.35 s, audio decode 0.55 s against 0.38 s); the other
+    two took 7.24 and 7.21 s. dense6-1024-ca-s6 likewise (prompt encode 0.51 s, audio decode 0.68 s): the other two
+    took 9.77 and 9.75 s.
+  - Size rung: our 1344x768 clips pack 77704 rows (hedgehog) and 77531 rows (alley) into the 77824 rung. A real
+    1344x768 stream clip packs 77992 rows into the 79872 rung, about 0.035 s a forward and 0.14 s a clip slower:
+    `as a stream clip` and the margins of section 3 count it. At 1024x768 ours pack 59464 into 61184 (hedgehog) and
+    59291 into 59392 (alley); no real stream clip's rung at that size is on record.
+
+11. The look (an AI look at stills and at frames of the pairs; it decides nothing, the user's look at the pairs does)
+  Sheets: /home/smarton/fasth3/data/t1086/meas/stills/ (one a size and case: the window at frame 120 of each arm and,
+  beside it, where it flickers over frames 96-143: each pixel's spread of a frame minus the mean of its two neighbours).
+  - Hedgehog: ddds and dddd show the same picture and framing (frame 200 of the 1344x768 seed 42 pair); the shelf plants
+    are out of focus in both, and no single frame shows a difference in content or sharpness that can be named. The
+    shimmer is a frame-to-frame effect: on the flicker maps it sits on the edges of the pots, leaves and shelf uprights,
+    lighter in dddd than in ddds, and dddd, 6 dense and the 8-forward clip look alike.
+    Mean flicker in the plant window (luma levels of 255): seed 42 at 1344x768 ddds 0.84, dddd 0.65, 8 forwards 0.59;
+    seed 43 ddds 1.32, dddd 1.09, 8 forwards 1.00; at 1024x768 seed 42 ddds 0.92, dddd 0.70, 6 dense 0.70; seed 43
+    ddds 1.18, dddd 0.97, 6 dense 0.95 (8 forwards, its centre crop: 0.59 and 1.00).
+  - Alley: the window (the right wall with its barred windows) reads 8.1-9.1 in every arm, the 8-forward clip included
+    (8.4), ten times the hedgehog's. The map shows vertical stripes across the whole wall: the camera travels past the
+    wall and its bars, so every edge sweeps over the pixels. That is scene motion, the same in every arm; it is why the
+    alley's shimmer_p90 is high everywhere and hardly moves with the attention mode. The alley clip is a poor judge of
+    shimmer; the hedgehog clips (camera nearly still, 0.46-0.47 px a frame) are the ones to look at.
+
+12. Proposal (a proposal only: no default was changed and nothing was sent to a serving box)
+  All dense on the stream's 4-forward clips: H3_SOL_DENSE_JOB=1 in the worker's env for the request (section 8).
+  - What it buys: the sparse last forward's part of the shimmer, about a third of the reading on the hedgehog clips (70%
+    of what the stream page added over the previous page). It does not reach the 8-forward all-dense level: 17-22% is
+    left on the full frame at 1344x768 (the plant window is within 10%: 1.09x and 0.96x). By the rule it is `partly`.
+  - What it costs: +0.5 s a clip at 1344x768 (9.83 s here; 9.97 s as a real stream clip, 0.67 s over the 9.3 s real-time
+    line; ddds itself is 9.47 s, 0.17 s over). +0.2 to +0.25 s at 1024x768 (7.21-7.24 s steady: 2.1 s inside the 9.3 s
+    line, 0.2 s over the 7 s line).
+  - 6 forwards all dense at 1024x768: 9.75-9.77 s steady (9.92 s mean), over the 9.3 s line, for a reading 9-11% under
+    dddd-1024. Not proposed.
+  - Off switch: leave H3_SOL_DENSE_JOB unset for the request; the next clip runs ddds again.
+  - open condition: the user's look at the pairs (pairs/ beside this file: ddds left, dddd right, same seed and frames).
+  - Open cuts that could pay for the dense forward at 1344x768, each measured alone on ddds, none together with dddd:
+    one low-res first forward (-0.90 s, task 1072), VAE tile overlap 32 (-0.17 s, task 1066; its 20-seed check is task
+    1081's). Sized, not measured: all dense with both about 8.5 s (the sized 8.0 s Ldds + overlap 32 clip plus 0.48 s).
+  like-for-like: every comparison is at one size (1344x768 or 1024x768), one export (x264 veryfast crf 17, no sharpen;
+    section 9's page readings all at ultrafast crf 20), the same seeds (hedgehog 42 and 43, alley 6) and the same 243
+    frames; each row names its attention mode (ddds, dddd, dddddd). The 1024x768 arms against the 8-forward clip are a
+    cross-size reading (its centre crop), said on each row.

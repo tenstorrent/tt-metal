@@ -423,6 +423,27 @@ def vbench():
     return out
 
 
+VB_PAIRS = (("dddd-1344", "ddds-1344"), ("dddd-1024", "ddds-1024"), ("dense6-1024", "ddds-1024"), ("dense6-1024", "dddd-1024"))
+VB_SHORT = {"subject_consistency": "subject", "background_consistency": "background", "imaging_quality": "imaging"}
+
+
+def vb_verdict(recs, vb):
+    """(lines, complete): each arm's VBench means against its reference arm, 3 clips each, same seeds. RULE.txt's
+    dated line of 03:3x PST: `not worse` = no dimension mean more than 1% (relative) under the other arm's."""
+    lines, complete = [], True
+    for a, b in VB_PAIRS:
+        na, nb = ([n for n in counted(recs) if n.startswith(c + "-")] for c in (a, b))
+        if len(na) != 3 or len(nb) != 3 or any(not isinstance(vb.get(n, {}).get(d), (int, float)) for n in na + nb for d in DIMS):
+            complete = False
+            continue
+        rel = {d: (mean([vb[n][d] for n in na]) / mean([vb[n][d] for n in nb]) - 1) * 100 for d in DIMS}
+        low, high = [VB_SHORT[d] for d in DIMS if rel[d] < -1], [VB_SHORT[d] for d in DIMS if rel[d] > 1]
+        word = (f"{a} is lower by more than 1% on {', '.join(low)}" if low else f"{a} is not worse (no dimension more than 1% lower)")
+        word += f"; higher by more than 1% on {', '.join(high)}" if high else ""
+        lines.append(f"{a} against {b}: " + ", ".join(f"{VB_SHORT[d]} {rel[d]:+.2f}%" for d in DIMS) + f": {word}")
+    return lines, complete
+
+
 def cell_stats(recs, m):
     """One dict a cell with its clips on disk: times, shimmer, the rule's words."""
     out = {}
@@ -561,18 +582,20 @@ def table():
         if lo is not None or uf is not None:
             add(f"    {what}: lossless {fm(lo, 3)}, x264 ultrafast crf 20 {fm(uf, 3)}, x264 veryfast crf 17 {fm(vf, 3)}"
                 + (f" (ultrafast crf 20 is {uf / vf:.2f}x veryfast crf 17)" if uf and vf else ""))  # fmt: skip
-    a, d4, s4 = g("clip:anchor8-dense-c4-s42:full"), g("clip:dddd-1344-c4-s42:full"), g("clip:ddds-1344-c4-s42:full")
-    uf = g("share:ddds-1344-c4-s42:ultrafast-crf20")
-    if None not in (a, d4, s4):
-        add(f"  Steps from the anchor to the page's clip, 1344x768, same export until the last step:")
-        add(f"    8 forwards all dense (anchor), veryfast crf 17:  {a:.3f}")
-        add(f"    4 forwards all dense (dddd), veryfast crf 17:    {d4:.3f}   4 forwards for 8: {d4 - a:+.3f} ({d4 / a:.2f}x)")
-        add(f"    4 forwards ddds, veryfast crf 17:                {s4:.3f}   the sparse last forward: {s4 - d4:+.3f} ({s4 / d4:.2f}x)")
-        if uf is not None:
-            add(f"    4 forwards ddds, ultrafast crf 20 (the page):    {uf:.3f}   the export: {uf - s4:+.3f} ({uf / s4:.2f}x)")
-            tot = uf - a
-            if abs(tot) > 1e-9:
-                add(f"    of the whole step {tot:+.3f}: 4 forwards for 8 {100 * (d4 - a) / tot:.0f}%, the sparse last forward {100 * (s4 - d4) / tot:.0f}%, the export {100 * (uf - s4) / tot:.0f}%")
+    # Two ladders, each at one export (arms are never compared across exports): the pages' and this table's.
+    for exp, a, d4, s4 in (("x264 ultrafast crf 20, no sharpen (the export of both pages' clips)", g("repro:fl8-dense-c4-s42:ultrafast-crf20"),
+                            g("share:dddd-1344-c4-s42:ultrafast-crf20"), g("share:ddds-1344-c4-s42:ultrafast-crf20")),
+                           ("x264 veryfast crf 17, no sharpen (this table's export)", g("clip:anchor8-dense-c4-s42:full"),
+                            g("clip:dddd-1344-c4-s42:full"), g("clip:ddds-1344-c4-s42:full"))):  # fmt: skip
+        if None in (a, d4, s4) or abs(s4 - a) < 1e-9:
+            continue
+        tot = s4 - a
+        add(f"  Steps from 8 forwards all dense to the stream page's recipe, 1344x768, every row at {exp}:")
+        add(f"    8 forwards all dense (task 1066):   {a:.3f}")
+        add(f"    4 forwards all dense (dddd):        {d4:.3f}   4 forwards for 8: {d4 - a:+.3f} ({d4 / a:.2f}x)")
+        add(f"    4 forwards ddds (the stream page):  {s4:.3f}   the sparse last forward: {s4 - d4:+.3f} ({s4 / d4:.2f}x)")
+        add(f"    of the whole step {tot:+.3f}: 4 forwards for 8 {100 * (d4 - a) / tot:.0f}%, the sparse last forward {100 * (s4 - d4) / tot:.0f}%")
+    add("  The export is not a step of the split: both pages' clips carry the same one (section 9). It sets the level of every reading.")
     if snd:
         add("")
         add("6. Sound of each clip, its own quality (loudness, true peak, share of samples at full scale; no speech is asked for in these prompts)")
@@ -590,6 +613,8 @@ def table():
             ns = [n for n in counted(recs) if n.startswith(c + "-") and n in vb]
             if ns:
                 add(f"  mean {c:<15} " + "  ".join(f"{d} {mean([vb[n].get(d) for n in ns]):.4f}" for d in DIMS))
+        for line in vb_verdict(recs, vb)[0]:
+            add("  " + line)
     notes = HERE / "table-notes.txt"
     if notes.exists():
         add("")
@@ -609,7 +634,7 @@ def notes(only=None):
         verdict = "removes the shimmer by the rule" if s["removed"] == 3 else f"shimmer removed on {s['removed']} of {s['measured']} cases by the rule (within 10% of the anchor on the full frame and in the window)"
         vs = "; ".join(f"{p['key']} {versus(p, c)}" for p in s["per"])
         ran = ",".join(sorted({str(recs[n].get("pattern_ran", "?")) for n in s["names"]}))
-        t = s["t"] + s["extra"]
+        t = s["t"] + (s["extra"] or 0)
         rg = ", ".join(f"{a}->{b}" for a, b in s["rungs"]) or "rung not in the log"
         ex = f"; a real stream clip packs into the {STREAM_RUNG} rung, about {s['extra']:.2f} s slower: {t:.2f} s" if s["extra"] else ""
         print(f"t1086 {c} ({recs[s['names'][0]].get('size')}, {len(recs[s['names'][0]]['step_s'])} forwards, ran {ran}; Mystic 0.25, 10 s start + last frame, blx04, "
@@ -617,6 +642,12 @@ def notes(only=None):
               f"{t - 9.3:+.2f} s to the 9.3 s real-time line, {t - 7:+.2f} s to 7 s; "
               f"shimmer_p90 full frame {fm(s['full'], 3)} (8-forward all-dense anchor {fm(s['a_full'], 3)}), plant window {fm(s['win'], 3)} (anchor {fm(s['a_win'], 3)}); "
               f"{verdict}. Against the other arm, same seed: {vs}. Export x264 veryfast crf 17. Clips: {PLAY}/{c}-*.mp4; table: {DEST}/TABLE.txt")  # fmt: skip
+
+
+def vbverdict():
+    """One JSON line for the finish script: the VBench lines of the table and whether all 15 clips are in."""
+    lines, complete = vb_verdict(records(), vbench())
+    print(json.dumps({"complete": complete and len(lines) == len(VB_PAIRS), "lines": lines}))
 
 
 def lists():
@@ -650,4 +681,4 @@ if __name__ == "__main__":
     if cmd == "work":
         work((sys.argv[2] if len(sys.argv) > 2 else "repro,share,anchor,clips,sound,bg,pairs,stills").split(","))
     else:
-        {"table": table, "notes": lambda: notes(sys.argv[2] if len(sys.argv) > 2 else None), "lists": lists}[cmd]()
+        {"table": table, "notes": lambda: notes(sys.argv[2] if len(sys.argv) > 2 else None), "lists": lists, "vbverdict": vbverdict}[cmd]()
