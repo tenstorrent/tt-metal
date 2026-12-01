@@ -254,7 +254,8 @@ class MultiHeadMoEDense:
             hit = ttnn.eq(col, self.iota)
             mask = hit if mask is None else ttnn.add(mask, hit)
         probs = ttnn.multiply(scores, mask)
-        weights = ttnn.multiply(ttnn.divide(probs, ttnn.sum(probs, dim=-1, keepdim=True)), self.route_scale)
+        denom = ttnn.clamp(ttnn.sum(probs, dim=-1, keepdim=True), min=1e-12)  # F.normalize(eps=1e-12) as the reference
+        weights = ttnn.multiply(ttnn.divide(probs, denom), self.route_scale)
         return weights, indices
 
     def experts(self, x_h: ttnn.Tensor, w_h: ttnn.Tensor, head: int) -> ttnn.Tensor:

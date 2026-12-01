@@ -942,7 +942,9 @@ class CoreMultiHeadMoE(Module):
                 hit = ttnn.eq(ttnn.slice(idx_f, [0, 0, 0, j], [1, h, s, j + 1]), self.iota)
                 mask = hit if mask is None else ttnn.add(mask, hit)
         probs = ttnn.multiply(scores, mask)
-        return ttnn.multiply(ttnn.divide(probs, ttnn.sum(probs, dim=-1, keepdim=True)), self.route_scale)
+        # F.normalize(p=1, eps=1e-12) as the reference: top-k scores that all underflow to 0 give 0, not 0 / 0 = NaN
+        denom = ttnn.clamp(ttnn.sum(probs, dim=-1, keepdim=True), min=1e-12)
+        return ttnn.multiply(ttnn.divide(probs, denom), self.route_scale)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """x [1, 1, R, local_heads * d] bf16 (this device's head group) -> same shape bf16."""
