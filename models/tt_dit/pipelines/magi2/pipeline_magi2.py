@@ -206,6 +206,7 @@ class Magi2Pipeline:
         self.transformer = Magi2PreviewTransformer(self.layout)
         # Trace the 40 layers when the MoE plans allow (CFG in one pass: one sequence shape per step).
         self.transformer.trace = self.batch_cfg and os.environ.get("MAGI2_TRACE", "0") == "1"
+        self.transformer.speculate = os.environ.get("MAGI2_SPECULATE", "0") == "1"
         cached = cache_dir is not None and Magi2PreviewTransformer.cache_exists(cache_dir)
         if cached:
             self.transformer.load_cache(cache_dir)

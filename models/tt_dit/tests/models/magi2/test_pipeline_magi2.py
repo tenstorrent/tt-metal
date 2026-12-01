@@ -120,6 +120,7 @@ def test_preview_pass_time(mesh_device):
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config
+    model.speculate = True  # the speculative MoE path first; host-read passes below on the same node
     (t_len, h, w), n_audio = pipe.latent_shape(seconds, width, height)
     gen = torch.Generator().manual_seed(SEED)
     texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
@@ -154,9 +155,14 @@ def test_preview_pass_time(mesh_device):
         ttnn.synchronize_device(mesh_device)
         return time.time() - t0, out
 
-    batched_first, batched, batched_phase_s, batch_diff = None, None, None, None
+    batched_first, batched, batched_phase_s, batch_diff, batched_host_read = None, None, None, None, None
     try:
+        model.speculate = False  # the pipeline default: MoE loads read per layer
         batched_first = batched_pass()[0]
+        batched_pass()
+        batched_host_read = [batched_pass()[0] for _ in range(2)]
+        logger.info(f"CFG in one pass, host-read MoE loads: {batched_host_read} s")
+        model.speculate = True
         batched_pass()
         model.timing.clear()
         batched = [batched_pass()[0] for _ in range(3)]
@@ -241,7 +247,7 @@ def test_preview_pass_time(mesh_device):
         "new_noise_cfg_pass_s": new_noise_pass, "new_noise_regathers": new_noise_regathers,
         "regathers_before": regathers, "spec_vs_exact_max_diff": spec_diff,
         "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
-        "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_phase_s": batched_phase_s,
+        "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_host_read_cfg_pass_s": batched_host_read, "batched_phase_s": batched_phase_s,
         "batched_vs_separate_max_diff": batch_diff, "traced_cfg_pass_s": traced, "traced_capture_s": traced_capture,
         "traced_vs_untraced_max_diff": trace_diff,
         "finish_timing_s_total": {k: round(v, 3) for k, v in type(_moes(model)[0]).finish_timing.items()},

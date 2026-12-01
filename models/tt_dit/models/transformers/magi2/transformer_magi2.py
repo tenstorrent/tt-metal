@@ -1046,7 +1046,10 @@ class Magi2PreviewTransformer(Module):
         keep[..., :TIME_CHANNELS] = 0
         self.keep_cols = layout.replicated(keep)
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for PreviewSequence
-        self.speculate = True  # MoE expert capacities from the previous call, checked once per pass (lossless)
+        # MoE expert capacities from the previous call, checked once per pass (lossless). Off by default: in real
+        # denoising some experts' loads jump 45 % between steps and ~90 % of passes overflowed and ran again
+        # (pipeline job 247375); it pays only where small host-device transfers are slow (b04u08).
+        self.speculate = False
         self.timing: dict[str, float] = {}  # host seconds per forward phase, summed over calls
         self.trace = False  # the 40 layers as a captured trace when the MoE plans allow (_block_traced)
         self._tracer, self._tracer_sig = None, None
