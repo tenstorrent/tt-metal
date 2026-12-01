@@ -56,7 +56,7 @@ from helpers.tile_constants import (
 )
 from helpers.utils import passed_test, result_tensor
 
-UNARY_BROADCAST_INPUT_TILES = 16  # same 16-tile column as the original 512x32 sweep
+UNARY_BROADCAST_INPUT_TILES = 16
 
 
 def unary_broadcast_tile_dimensions(formats, dest_acc, broadcast_type):
