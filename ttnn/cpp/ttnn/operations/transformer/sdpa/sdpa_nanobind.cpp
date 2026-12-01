@@ -492,6 +492,9 @@ void bind_sdpa(nb::module_& mod) {
             sub_core_grids (ttnn.CoreRangeSet, optional): restrict work to these cores (default: all cores of the
                 first subdevice). Part of the program-cache key.
             memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
+            stage_kv (bool, optional): SCALED_FP8 with an interleaved kv: copy the most picked 2048-row blocks of the
+                cache into the free L1 of the op's cores before attention and read those picks from there. The output
+                does not change. Uses the free L1 below the lowest L1 tensor. Default True.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
         )doc",
@@ -511,7 +514,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("stage_kv") = true);
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,

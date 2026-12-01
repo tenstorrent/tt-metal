@@ -295,7 +295,8 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         // The plan depends on the free L1 (live L1 tensors), which the fields above do not pin.
         plan.split_k,
         plan.num_used,
-        plan.k_slabs);
+        plan.k_slabs,
+        plan.stage_pages);
 }
 
 Tensor sparse_sdpa(
@@ -311,7 +312,8 @@ Tensor sparse_sdpa(
     std::optional<BlockCyclicLayout> block_cyclic,
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    bool stage_kv) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -329,6 +331,7 @@ Tensor sparse_sdpa(
             .worker_core_grid = worker_core_grid,
             .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
                 tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
+            .stage_kv = stage_kv,
         },
         OperationType::tensor_args_t{
             .q = q,
