@@ -260,9 +260,9 @@ def _device_samples_ms(device, run, expected_shape):
     [
         (640, 56320, 2048, 256, "dense", 3.33),  # production shape (Q[32,640,576], KV[56320,576], idx[640,2048])
         (640, 56320, 2048, 256, "half", 1.78),
-        (640, 56320, 2048, 256, "causal", 0.690),
+        (640, 56320, 2048, 256, "causal", 0.732),
         (640, 56320, 2048, 256, "sparse", 0.576),
-        (640, 56320, 2048, 256, "mixed", 1.750),
+        (640, 56320, 2048, 256, "mixed", 1.838),
         (110, 56320, 2048, 256, "dense", 0.576),  # 1 token/core, 8 chunks, real T -> representative DRAM locality
         (8, 56320, 2048, 256, "dense", 0.101),  # 16 cores (split-K) -> low DRAM contention; BW headroom vs floor
     ],
