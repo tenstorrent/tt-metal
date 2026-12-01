@@ -21,8 +21,8 @@ the read layers. This is how a pipeline stage forwards a chunk's stored KV rows 
 The op's fabric path (one whole-mesh program with a chip table) is not reached here: these meshes open no fabric. Its
 device time at GLM-5.4's handoff read is gated in test_deepseek_prefill_read_padded_kv_cache_perf.py.
 
-All tests share one mesh per shape (use_module_device); each frees the device memory it allocates, which the autouse
-fixture below checks.
+All tests share one mesh per shape (the module-scoped mesh_device below); each frees the device memory it allocates,
+which the autouse fixture below checks.
 """
 
 import gc
@@ -33,10 +33,12 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.attn_res.assertions import assert_bit_identical
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_mla_kv_cache
+from tt_py_test_utils_common.device_params import get_updated_device_params
 
 NUM_USERS = 2
 NUM_LAYERS = 3
@@ -46,9 +48,6 @@ CACHE_FORMATS = {
     "fp8": (MlaKvCacheFormat.SCALED_FP8, ttnn.uint8),
     "bf16": (MlaKvCacheFormat.BF16_RM, ttnn.bfloat16),
 }
-
-# One mesh per shape for the whole module; no fabric, traces allocated dynamically (trace_region_size 0).
-pytestmark = pytest.mark.use_module_device({"trace_region_size": 0})
 
 MESHES = pytest.mark.parametrize(
     "mesh_device",
@@ -64,6 +63,22 @@ MESHES = pytest.mark.parametrize(
     ],
     indirect=True,
 )
+
+
+@pytest.fixture(scope="module")
+def mesh_device(request, silicon_arch_name):
+    """One mesh per shape for the whole module: pytest runs a shape's tests together and closes its mesh before the
+    next shape opens. No fabric; traces are allocated dynamically (trace_region_size 0). Requesting silicon_arch_name
+    parametrizes the tests by --tt-arch, as the root mesh_device does."""
+    _reuse.close_all()  # a mesh DS_PREFILL_REUSE_MODEL kept open: the process holds one open mesh at a time
+    request.node.pci_ids = ttnn.get_pcie_device_ids()  # the root conftest resets these chips after a timeout
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(*request.param), **get_updated_device_params({"trace_region_size": 0})
+    )
+    yield mesh
+    for submesh in mesh.get_submeshes():
+        ttnn.close_mesh_device(submesh)
+    ttnn.close_mesh_device(mesh)
 
 
 def _allocated_bytes_per_bank(mesh_device) -> dict:
