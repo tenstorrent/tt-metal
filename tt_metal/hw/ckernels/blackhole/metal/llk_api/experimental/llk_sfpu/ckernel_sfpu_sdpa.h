@@ -51,7 +51,8 @@ template <
     bool USE_SFPARECIP_INSTR,
     int POLY_DEGREE,
     bool IS_FP32_DEST_ACC_EN,
-    std::uint16_t SCALE_BF16>
+    std::uint16_t SCALE_BF16,
+    std::uint32_t SCALE_FP32 = 0>
 inline void calculate_exponential_polynomial() {
     constexpr float LN2_RECIP = 1.44269504088896340736f;
     constexpr float M_LN2 = -0.69314718055994530942f;
@@ -106,7 +107,12 @@ inline void calculate_exponential_polynomial() {
             IS_FP32_DEST_ACC_EN ? InstrModLoadStore::FP32 : InstrModLoadStore::FP16B;
         TTI_SFPLOAD(p_sfpu::LREG2, input_type, sdpa_addr_mod_x, 0);
 
-        if constexpr (SCALE_EN) {
+        if constexpr (SCALE_EN && SCALE_FP32 != 0) {
+            TTI_SFPLOADI(p_sfpu::LREG0, 0xA, SCALE_FP32 & 0xFFFF);
+            TTI_SFPLOADI(p_sfpu::LREG0, 0x8, SCALE_FP32 >> 16);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+            sdpa_insert_sfpnop();
+        } else if constexpr (SCALE_EN) {
             TTI_SFPLOADI(p_sfpu::LREG0, 0, SCALE_BF16);
             TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
             sdpa_insert_sfpnop();
@@ -183,14 +189,24 @@ inline void calculate_exponential_polynomial() {
     }
 }
 
-template <bool SDPA_EXP_APPROX_MODE, uint16_t scale_bf16, bool is_fp32_dest_acc_en>
+// exp(val * scale): a nonzero scale_fp32 is used in full instead of the bf16-truncated scale_bf16.
+template <bool is_fp32_dest_acc_en, std::uint32_t scale_fp32>
+sfpi_inline sfpi::vFloat sdpa_exp_accurate_scaled(sfpi::vFloat val, std::uint32_t scale_bf16) {
+    if constexpr (scale_fp32 != 0) {
+        constexpr float scale = __builtin_bit_cast(float, scale_fp32);
+        return ckernel::sfpu::_ckernel_sfpu_exp_accurate_<false /*SCALE_EN*/, is_fp32_dest_acc_en>(val * scale, 0);
+    } else {
+        return ckernel::sfpu::_ckernel_sfpu_exp_accurate_<true /*SCALE_EN*/, is_fp32_dest_acc_en>(val, scale_bf16);
+    }
+}
+
+template <bool SDPA_EXP_APPROX_MODE, uint16_t scale_bf16, bool is_fp32_dest_acc_en, std::uint32_t scale_fp32 = 0>
 inline void calculate_exponential_first_column() {
     constexpr int ITERATIONS_HALF_FACE = 4;
     if constexpr (SDPA_EXP_APPROX_MODE) {
         for (int d = 0; d < ITERATIONS_HALF_FACE; d++) {
             sfpi::vFloat val = sfpi::dst_reg[0];
-            sfpi::vFloat result =
-                ckernel::sfpu::_ckernel_sfpu_exp_accurate_<true /*SCALE_EN*/, is_fp32_dest_acc_en>(val, scale_bf16);
+            sfpi::vFloat result = sdpa_exp_accurate_scaled<is_fp32_dest_acc_en, scale_fp32>(val, scale_bf16);
             sfpi::dst_reg[0] = result;
             sfpi::dst_reg += 2;
         }
@@ -202,11 +218,12 @@ inline void calculate_exponential_first_column() {
             false,
             polynomial_degree,
             is_fp32_dest_acc_en,
-            scale_bf16>();
+            scale_bf16,
+            scale_fp32>();
     }
 }
 
-template <bool is_fp32_dest_acc_en, bool reuse_cur_max_tile = false>
+template <bool is_fp32_dest_acc_en, bool reuse_cur_max_tile = false, std::uint32_t scale_fp32 = 0>
 inline void calculate_fused_max_sub_exp_add_tile(int scale_bf16) {
     constexpr int ITERATIONS_HALF_FACE = 4;
     constexpr std::uint32_t prev_max_base_idx = 0;
@@ -231,10 +248,8 @@ inline void calculate_fused_max_sub_exp_add_tile(int scale_bf16) {
         sfpi::vFloat diff_prev = prev_max_vec - cur_max;
         sfpi::vFloat diff_worker = worker_max_vec - cur_max;
 
-        sfpi::vFloat exp_prev =
-            ckernel::sfpu::_ckernel_sfpu_exp_accurate_<true /*SCALE_EN*/, is_fp32_dest_acc_en>(diff_prev, scale_bf16);
-        sfpi::vFloat exp_worker =
-            ckernel::sfpu::_ckernel_sfpu_exp_accurate_<true /*SCALE_EN*/, is_fp32_dest_acc_en>(diff_worker, scale_bf16);
+        sfpi::vFloat exp_prev = sdpa_exp_accurate_scaled<is_fp32_dest_acc_en, scale_fp32>(diff_prev, scale_bf16);
+        sfpi::vFloat exp_worker = sdpa_exp_accurate_scaled<is_fp32_dest_acc_en, scale_fp32>(diff_worker, scale_bf16);
 
         sfpi::dst_reg[prev_max_base_idx] = exp_prev;
         sfpi::dst_reg[worker_max_base_idx] = exp_worker;

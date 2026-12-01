@@ -771,13 +771,17 @@ void mul_block_inplace(uint32_t in0_cb, uint32_t in1_cb, uint32_t num_tiles) {
 
 #if defined(TRISC_MATH) || defined(TRISC_PACK)
 
-template <bool SDPA_EXP_APPROX_MODE, uint16_t scale_bf16, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <
+    bool SDPA_EXP_APPROX_MODE,
+    uint16_t scale_bf16,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    uint32_t scale_fp32 = 0>
 void exp_tile_first_column(uint32_t idst) {
     SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_exponential_first_column,
-        (SDPA_EXP_APPROX_MODE, scale_bf16, is_fp32_dest_acc_en),
+        (SDPA_EXP_APPROX_MODE, scale_bf16, is_fp32_dest_acc_en, scale_fp32),
         idst,
         VectorMode::C);
 }
@@ -808,7 +812,7 @@ void sub_exp_block(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t n
         invalidate_l1_cache();
         tile_regs_acquire();
         sub_tiles(in0_cb, in1_cb, i, i, 0);
-        MATH((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(0)));
+        MATH((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16, DST_ACCUM_MODE, scale_fp32>(0)));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, out_cb);
@@ -818,14 +822,14 @@ void sub_exp_block(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t n
 }
 
 #ifdef TRISC_MATH
-template <VectorMode vector_mode = VectorMode::C, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <VectorMode vector_mode = VectorMode::C, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, uint32_t scale_fp32 = 0>
 void fused_max_sub_exp_add_tile(uint32_t idst, int scale_bf16) {
     constexpr bool reuse_cur_max_tile = is_fp32_dest_acc_en && DST_SYNC_MODE == DstSync::SyncHalf;
     SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_fused_max_sub_exp_add_tile,
-        (is_fp32_dest_acc_en, reuse_cur_max_tile),
+        (is_fp32_dest_acc_en, reuse_cur_max_tile, scale_fp32),
         idst,
         vector_mode,
         scale_bf16);
@@ -884,7 +888,7 @@ void correction_block(
         copy_tile(cb_worker_max, i, dst_reg_1);
         copy_tile(cb_prev_sum, i, dst_reg_3);
         copy_tile(cb_worker_sum, i, worker_sum_dst);
-        MATH((fused_max_sub_exp_add_tile<vector_mode>(0, scale_bf16)));
+        MATH((fused_max_sub_exp_add_tile<vector_mode, DST_ACCUM_MODE, scale_fp32>(0, scale_bf16)));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(dst_reg_0, cb_exp_max_diff);

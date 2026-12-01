@@ -455,7 +455,7 @@ void sub_exp_first_col_blocks(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb,
     {
         tile_regs_wait();
         for (uint32_t dst_index = 0; dst_index < tiles_per_row; dst_index++) {
-            PACK((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(dst_index)));
+            PACK((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16, DST_ACCUM_MODE, scale_fp32>(dst_index)));
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 

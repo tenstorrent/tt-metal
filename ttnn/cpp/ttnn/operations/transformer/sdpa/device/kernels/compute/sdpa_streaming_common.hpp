@@ -480,7 +480,11 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
                 constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
                 constexpr uint16_t negated_scale_bf16 = scale_bf16 ^ 0x8000;
-                MATH((exp_tile_first_column<EXP_APPROX_MODE, negated_scale_bf16>(1)));
+                MATH((exp_tile_first_column<
+                      EXP_APPROX_MODE,
+                      negated_scale_bf16,
+                      DST_ACCUM_MODE,
+                      (scale_fp32 ^ 0x80000000u)>(1)));
                 add_binary_tile_init();
                 add_binary_tile(0, 1, 0);
             }
