@@ -339,7 +339,7 @@ class CoreMultiHeadMoE(Module):
         self.replans = self.spec_redos = 0
         self.replan_reasons: dict[str, int] = {}
         self.prev_loads: dict[int, torch.Tensor] = {}  # n -> the previous exact call's loads
-        self.hot = True  # replicated hot experts (_hot); False: every expert on the tiered path
+        self.hot = os.environ.get("MAGI2_HOT", "1") == "1"  # replicated hot experts (_hot); False: all tiered
         self.hot_min = 0  # at least this many hot experts per head (tests)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
