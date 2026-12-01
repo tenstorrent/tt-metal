@@ -171,13 +171,13 @@ inline void calculate_sfpu_binary(
 
             if constexpr (round_div_to_bf16) {
                 // RNE to match FPU bf16 rounding (Quasar SFPSTORE truncates by default).
-                result = float32_to_bf16_rne(result);
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             }
         }
 
         if constexpr (
             (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB) && round_to_bf16_rne) {
-            result = float32_to_bf16_rne(result);
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;

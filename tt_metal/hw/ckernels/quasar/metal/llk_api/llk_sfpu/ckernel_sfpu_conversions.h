@@ -39,20 +39,6 @@ sfpi_inline sfpi::vInt _float_to_int32_positive_(sfpi::vFloat in) {
     return result;
 }
 
-/**
- * @brief Converts float32 to bfloat16, IEEE 754 round to nearest, ties to even.
- *
- * SFPSTORE truncates fp32 -> bf16, so a 16-bit Dest result is rounded before the store. Quasar's
- * SFPSTOCHRND round-to-nearest breaks ties to even (WH/BH: away from zero), so one instruction
- * does it. A NaN stays a quiet NaN; a denormal becomes a signed zero, as the bf16 store makes it.
- *
- * @param in: float32 value to convert
- * @return bf16 value packed in the upper 16 bits of a float32
- */
-sfpi_inline sfpi::vFloat float32_to_bf16_rne(sfpi::vFloat in) {
-    return sfpi::convert<sfpi::vFloat16b>(in, sfpi::RoundMode::Nearest);
-}
-
 // Rounds an fp32 result to bf16 for a Float16_b Dest; a 32-bit or Float16 Dest is left to the store.
 template <bool is_fp32_dest_acc_en, DataFormat DEST_16BIT_FORMAT>
 sfpi_inline sfpi::vFloat round_to_dest(sfpi::vFloat result) {
@@ -73,7 +59,7 @@ struct DestBf16RneFormat : SfpiFormat<LAYOUT, sfpi::vFloat> {
     sfpi_inline static void store(int index, sfpi::vFloat value) {
         static_assert(REG == SfpuReg::Dest, "bf16 RNE store policy is Dest-only");
         if constexpr (ROUND_TO_BF16) {
-            value = float32_to_bf16_rne(value);
+            value = sfpi::convert<sfpi::vFloat16b>(value, sfpi::RoundMode::Nearest);
         }
         SfpiFormat<LAYOUT, sfpi::vFloat>::template store<REG>(index, value);
     }

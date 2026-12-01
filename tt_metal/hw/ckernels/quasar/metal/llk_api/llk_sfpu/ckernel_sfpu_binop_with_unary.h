@@ -49,7 +49,7 @@ void calculate_binop_with_scalar(std::uint32_t param) {
         } else if constexpr (BINOP_MODE == RSUB) {
             result = parameter - val;
             if constexpr (round_to_bf16_rne) {
-                result = float32_to_bf16_rne(result);
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             }
         }
 

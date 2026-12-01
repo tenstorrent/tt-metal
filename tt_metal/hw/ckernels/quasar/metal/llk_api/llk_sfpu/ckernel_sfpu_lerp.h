@@ -62,8 +62,8 @@ inline void calculate_lerp(
         sfpi::vFloat a_res = a_in0 + a_in2 * a_diff;
         sfpi::vFloat b_res = b_in0 + b_in2 * b_diff;
         if constexpr (round_to_bf16_rne) {
-            a_res = float32_to_bf16_rne(a_res);
-            b_res = float32_to_bf16_rne(b_res);
+            a_res = sfpi::convert<sfpi::vFloat16b>(a_res, sfpi::RoundMode::Nearest);
+            b_res = sfpi::convert<sfpi::vFloat16b>(b_res, sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg[off_out] = a_res;
         sfpi::dst_reg[off_out + 1].mode(ADDR_MOD_6) = b_res;
