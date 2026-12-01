@@ -71,16 +71,13 @@ def _assert_slots(
 
 
 @pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
-@pytest.mark.parametrize("device_params", [{}], indirect=True)
 @pytest.mark.parametrize(
     "groups,dim",
     [(1, 32), (1, 128), (4, 32)],
     ids=["g1-one-value-block", "g1-value-blocks", "g4-one-value-block"],
 )
 @pytest.mark.parametrize("axis", [0, 1])
-def test_chronology_summaries_single_capture(
-    mesh_device: ttnn.MeshDevice, groups: int, dim: int, device_params: dict, axis: int
-) -> None:
+def test_chronology_summaries_single_capture(mesh_device: ttnn.MeshDevice, groups: int, dim: int, axis: int) -> None:
     """One trace replays every 32-aligned actual_start over the mesh span and one chunk past it, moving the split
     through every rank and every in-group offset."""
     device = mesh_device
@@ -156,11 +153,8 @@ _CLIPPED = {
 
 
 @pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
-@pytest.mark.parametrize("device_params", [{}], indirect=True)
 @pytest.mark.parametrize("groups,dim", [(4, 32), (1, 128)], ids=["g4-one-value-block", "g1-value-blocks"])
-def test_chronology_summaries_clipped_intervals_single_capture(
-    mesh_device: ttnn.MeshDevice, device_params: dict, groups: int, dim: int
-):
+def test_chronology_summaries_clipped_intervals_single_capture(mesh_device: ttnn.MeshDevice, groups: int, dim: int):
     """actual_end empties whole groups and ranks; their slots must hold the identity, and init=False must leave every
     defined slot unchanged."""
     device, axis = mesh_device, 1
