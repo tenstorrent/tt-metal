@@ -350,14 +350,20 @@ jobs:
                -w '%{http_code}' -o .cpmcache.tar.zst "${URL}") || rc=$?
           if [ "${rc}" -eq 0 ] && [ "${http_code}" = "200" ]; then
             echo "CPM cache HIT (key=${CACHE_KEY})"
+          elif [ "${rc}" -eq 0 ] && [ "${http_code}" = "404" ]; then
+            echo "CPM cache MISS (key=${CACHE_KEY}, HTTP 404); configure fetches sources"
+            rm -f .cpmcache.tar.zst
           else
-            echo "CPM cache not restored (curl exit=${rc}, HTTP ${http_code:-none}); configure fetches sources"
+            echo "::warning::CPM cache restore failed (curl exit=${rc}, HTTP ${http_code:-none})"
             rm -f .cpmcache.tar.zst
           fi
 
       - name: Unpack CPM cache
         run: |
-          [ -f .cpmcache.tar.zst ] && tar -I 'zstd -T0' -xf .cpmcache.tar.zst || true
+          if [ -f .cpmcache.tar.zst ] && ! tar -I 'zstd -T0' -xf .cpmcache.tar.zst; then
+            rm -rf .cpmcache
+            echo "::warning::CPM cache unpack failed; configure fetches sources."
+          fi
 
       - name: 🔧 CMake configure
         run: cmake --preset iwyu

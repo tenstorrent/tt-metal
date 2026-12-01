@@ -306,7 +306,10 @@ jobs:
 
       - name: Unpack CPM cache
         run: |
-          [ -f .cpmcache.tar.zst ] && tar -I 'zstd -T0' -xf .cpmcache.tar.zst || true
+          if [ -f .cpmcache.tar.zst ] && ! tar -I 'zstd -T0' -xf .cpmcache.tar.zst; then
+            rm -rf .cpmcache
+            echo "::warning::CPM cache unpack failed; configure fetches sources."
+          fi
 
       - name: Pre-create fixes dir
         run: mkdir -p .build/clang-tidy/fixes
