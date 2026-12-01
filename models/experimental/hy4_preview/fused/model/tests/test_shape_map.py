@@ -237,6 +237,31 @@ def test_shape_map(monkeypatch):
                     union = len(set((picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()))
                 x2p = {c: us(v[1], v[3]) for c, v in hubs.items()}
                 slow = max(x2p, key=x2p.get)
+                if STAMPS_OUT:
+                    # (the MLP program of layer k-1, the last program of the prefix: every chip's stamp words of every
+                    # core of the MLP transport's words (the hubs, the reduce cores, the root's site cores), the
+                    # relay's four stamps on the root's reduce cores (the attention transport's words there:
+                    # Stack._mlp_program), the layer's picked experts)
+                    rw = st.a.t.read_words()
+                    stamps_all[(live, k, "mlp")] = {
+                        c: [[five(mt, mw, c, (x, y)) for x in range(12)] for y in range(10)] for c in st.topo.chips
+                    }
+                    stamps_all[(live, k, "relay")] = {
+                        tuple(c): five(st.a.t, rw, root, c) for c in getattr(state.mlp, "root_reduce", mt.reduce_cores(root))
+                    }
+                    stamps_all[(live, k, "info")] = dict(
+                        layer=state.key,
+                        kind=("full" if state.full else "shared") + (" dense" if state.mlp.dense else " MoE"),
+                        hub=hub,
+                        root=tuple(root),
+                        site=[(c.x, c.y) for c in st.site.cores],
+                        reduce=[tuple(c) for c in mt.reduce_cores(root)],
+                        picks=None
+                        if union is None
+                        else sorted({int(v) for v in (picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()} - {0xFFFF}),
+                        prefix_ms=min(times[k]),
+                    )
+                    torch.save(stamps_all, STAMPS_OUT)
                 if CHIPS_LINE and union is not None:
                     # (HY4_MAP_CHIPS=1) every chip's release -> partial and x -> partial by mesh column (= expert group
                     # of tp8g4, chips in mesh-row order) with the group's number of picked experts: which chip binds
@@ -342,6 +367,19 @@ def test_shape_map(monkeypatch):
                             stamps_all[(live, k, upto)] = {
                                 c: [[five(a.t, aw, c, (x, y)) for x in range(12)] for y in range(10)] for c in st.topo.chips
                             }
+                            if upto == "p2":
+                                # (X4's arrivals: attn_relay.cpp's stamps of a timing build, the attention piece's
+                                # words 11 (the column partner of mesh row s has landed, on merge core s) and 19 (the
+                                # row partner of mesh column j, on merge core j), and who sends what through which
+                                # sender core: the column ops' order a source and plane)
+                                pw = a.read_words()
+                                stamps_all[(live, k, "p2arr")] = {
+                                    c: [[int(pw[c][a._core_index(m)][i]) for i in (11, 19)] for m in A.MERGE]
+                                    for c in st.topo.chips
+                                }
+                                stamps_all[(live, k, "p2ops")] = {
+                                    tuple(c): tuple(list(v) for v in g) for c, g in getattr(a, "col_groups", {}).items()
+                                }
                             torch.save(stamps_all, STAMPS_OUT)
                         got[upto] = dict(
                             f_prev=[five(mt, mw, root, c)[3] for c in mt.reduce_cores(root)],
