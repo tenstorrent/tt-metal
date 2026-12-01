@@ -7,7 +7,11 @@
 #     30x40: hedgehog seed 42, alley seed 6), the request without any setting whose bytes task 1102 has, hedgehog at
 #     1024x768 again (a steady time, its AdaLN rows still in the tables), task 1104's request at 1344x768 (latent
 #     32x56, for its upscale time).
-#   land: only the request without any setting.
+#   land (the landing head): the request without any setting, the learned request at 1024x768, then the audio trace
+#     switched on as the serving worker's last warm request does it: the learned request again (it captures the
+#     trace), again (it replays it) and the request without any setting (replay); last the alley request with the
+#     host upscale of the same first pass swapped in for the device net (prep1106h.py; the shimmer table's
+#     like-for-like row). Each upscale and each clip's bytes are checked against this task's job 990.
 #   Last: the net once more at each size (its buffers after the traces).
 # Every forward dense (H3_SOL_ATTN=0). A failed probe or request is a recorded row, never the job's end.
 import hashlib
@@ -39,7 +43,7 @@ from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 ROOT = Path(os.environ["T1106_ROOT"])
 DEADLINE = float(os.environ["T1106_DEADLINE"])
 JOB = os.environ.get("T1106_JOB", "")
-CLIPS = os.environ["T1106_CLIPS"]  # rows: every clip; land: the request without settings only
+CLIPS = os.environ["T1106_CLIPS"]  # rows: ITEMS; land: LAND
 CASES = json.loads(Path(os.environ["T1106_CASES"]).read_text())
 assert not any(w in c["video_prompt"] for c in CASES.values() for w in ("Reference sheet", "Top Row", "Generated video:")), "sheet prompt"
 REF = Path(os.environ["T1106_DATA"]) / "ref"
@@ -64,14 +68,30 @@ L1024 = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "4", "MINIMAX_H
          "MINIMAX_H3_REFINE_STEPS": "2", "MINIMAX_H3_LOWRES_UPSCALE": "learned"}
 L1344 = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "8", "MINIMAX_H3_LOWRES_SCALE": "2/3",
          "MINIMAX_H3_REFINE_STEPS": "3", "MINIMAX_H3_LOWRES_UPSCALE": "learned"}  # task 1104's request
-CRC_1102 = {"d4-fl-c4-s42": "a851c9e3"}  # task 1102's job 933, tree 3c029caa2783; task 1104's jobs 951 and 955 too
-# name, case, seed, (width, height), settings, low-res latent
+# task 1102's job 933, tree 3c029caa2783; task 1104's jobs 951 and 955 too
+CRC_1102 = {"d4-fl-c4-s42": "a851c9e3", "d4t-fl-c4-s42": "a851c9e3"}
+R990 = Path(os.environ["T1106_DATA"]) / "rows"  # this task's job 990, head 1e65a37d3ef8
+CRC_990 = dict.fromkeys(("2pl-1024-fl-c4-s42", "2plt-1024-fl-c4-s42", "2plt2-1024-fl-c4-s42"), "f393db19")
+AS_990 = {**dict.fromkeys(CRC_990, "2pl-1024-fl-c4-s42"), "2ph-1024-fl-ca-s6": "2pl-1024-fl-ca-s6"}  # job 990's request
+HOST_UP = {"2ph-1024-fl-ca-s6": "up-host-2pl-1024-fl-ca-s6.safetensors"}
+UNTRACED = {"2plt-1024-fl-c4-s42": "2pl-1024-fl-c4-s42", "2plt2-1024-fl-c4-s42": "2pl-1024-fl-c4-s42", "d4t-fl-c4-s42": "d4-fl-c4-s42"}
+# name, case, seed, (width, height), settings, low-res latent, mode. Mode "": the audio decode untraced, as the
+# worker's warm requests; "traced": pipeline.trace_audio on, as its last warm request (the capture) and every served
+# one (replays); "host": the host upscale of the same first pass returned in place of the device net's
 ITEMS = [
-    ("2pl-1024-fl-c4-s42", "4", 42, (1024, 768), L1024, "30x40"),
-    ("2pl-1024-fl-ca-s6", "a", 6, (1024, 768), L1024, "30x40"),
-    ("d4-fl-c4-s42", "4", 42, (1344, 768), {}, None),
-    ("2plr-1024-fl-c4-s42", "4", 42, (1024, 768), L1024, "30x40"),
-    ("2pl-fl-c4-s42", "4", 42, (1344, 768), L1344, "32x56"),
+    ("2pl-1024-fl-c4-s42", "4", 42, (1024, 768), L1024, "30x40", ""),
+    ("2pl-1024-fl-ca-s6", "a", 6, (1024, 768), L1024, "30x40", ""),
+    ("d4-fl-c4-s42", "4", 42, (1344, 768), {}, None, ""),
+    ("2plr-1024-fl-c4-s42", "4", 42, (1024, 768), L1024, "30x40", ""),
+    ("2pl-fl-c4-s42", "4", 42, (1344, 768), L1344, "32x56", ""),
+]
+LAND = [
+    ("d4-fl-c4-s42", "4", 42, (1344, 768), {}, None, ""),
+    ("2pl-1024-fl-c4-s42", "4", 42, (1024, 768), L1024, "30x40", ""),
+    ("2plt-1024-fl-c4-s42", "4", 42, (1024, 768), L1024, "30x40", "traced"),
+    ("2plt2-1024-fl-c4-s42", "4", 42, (1024, 768), L1024, "30x40", "traced"),
+    ("d4t-fl-c4-s42", "4", 42, (1344, 768), {}, None, "traced"),
+    ("2ph-1024-fl-ca-s6", "a", 6, (1024, 768), L1024, "30x40", "traced host"),
 ]
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile",
         "device (dispatch)", "blend  ", "attention: ", "anchors=", "keyframe", "prompt encode", "ignored", "sampler",
@@ -111,6 +131,8 @@ def test_t1106_job(mesh_device):
     ROOT.mkdir(parents=True, exist_ok=True)
     for m in ("stopped", "done"):
         (ROOT / m).unlink(missing_ok=True)
+    for f in ROOT.glob("*.ok") if CLIPS == "land" else ():  # a retried landing job runs every request again, in one
+        f.unlink()  # process: each traced request's programs are compiled before the trace is captured
     stopped, short = [], []
     switches = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_"))}
     assert {k: v for k, v in switches.items() if k.startswith("H3_SOL_")} == {"H3_SOL_ATTN": "0"}, switches
@@ -152,7 +174,7 @@ def test_t1106_job(mesh_device):
 
     def upload(x, whole):  # as the net's own: rows over the rows of chips (whole: all of them on each), frames over the columns
         mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=(None if whole else 2, 1), mesh_shape=(rows, cols))
-        return ttnn.from_torch(x.contiguous(), dtype=net.dtype, device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
+        return ttnn.from_torch(x.contiguous(), dtype=ttnn.bfloat16, device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
 
     def gather(x):
         chips = ttnn.get_device_tensors(x)
@@ -202,6 +224,8 @@ def test_t1106_job(mesh_device):
             rec.update(first_call_s=times[0], call_s=times[1:], out_shape=list(out.shape), finite=bool(torch.isfinite(out).all()))
             rec["host_chunked"] = _against(out, _latent(str(chunked).format(case)))
             rec["host_unchunked"] = _against(out, _latent(REF / unchunked.format(case)))
+            if CLIPS == "land":  # the landing head's net against job 990's, bit for bit
+                rec["vs_job_990_max_abs"] = float((out - torch.from_numpy(np.load(R990 / f"dev-up-{name}-{case}.npy"))).abs().max())
             return out
         return run
 
@@ -250,10 +274,11 @@ def test_t1106_job(mesh_device):
             out = probe_row({"probe": "whole net, before any request"}, whole_net(name, "c4-s42", 3))
             if out is not None:
                 first[name] = out
-                np.save(ROOT / f"dev-up-{name}-c4-s42.npy", out.numpy())
+                if CLIPS == "rows":
+                    np.save(ROOT / f"dev-up-{name}-c4-s42.npy", out.numpy())
                 probe_row({"probe": "stage split"}, split(name))
                 out = probe_row({"probe": "whole net, before any request"}, whole_net(name, "ca-s6", 2))
-                if out is not None:
+                if out is not None and CLIPS == "rows":
                     np.save(ROOT / f"dev-up-{name}-ca-s6.npy", out.numpy())
     except KeyboardInterrupt as e:
         stopped.append(f"stopped by a signal in the probes: {e}")
@@ -265,10 +290,10 @@ def test_t1106_job(mesh_device):
         return out
 
     pipeline._learned_upscale = capture
-    items = [i for i in ITEMS if (i[5] in first if i[5] else True) and (CLIPS == "rows" or not i[4])]
+    items = [i for i in (ITEMS if CLIPS == "rows" else LAND) if (i[5] in first if i[5] else True)]
     warm = set()
 
-    def render(name, case, seed, size, settings, lowres):
+    def render(name, case, seed, size, settings, lowres, mode):
         width, height = size
         first_n = int(settings.get("MINIMAX_H3_LOWRES_STEPS", 4))
         refine = int(settings.get("MINIMAX_H3_REFINE_STEPS", 0))
@@ -278,6 +303,19 @@ def test_t1106_job(mesh_device):
             short.append(f"out of time before {name}: {DEADLINE - time.time():.0f} s left, needs about {need:.0f} s")
             return False
         marks, steps, lines = {}, [], []
+        if "traced" in mode:
+            if shape not in warm:
+                raise RuntimeError("its sizes did not run before the audio trace: not run under a live trace")
+            pipeline.trace_audio, pipeline._warming_audio_trace = True, False
+        if "host" in mode:
+            swap = _latent(REF / HOST_UP[name])
+
+            def swapped(latents, target):
+                assert tuple(target) == tuple(swap.shape[-2:]), (target, swap.shape)
+                seen.append((latents.detach().float().cpu().clone(), swap.clone()))
+                return swap.to(latents.dtype)
+
+            pipeline._learned_upscale = swapped
 
         def on_event(event):
             now, k = time.perf_counter(), type(event).__name__
@@ -309,10 +347,12 @@ def test_t1106_job(mesh_device):
             for k in SETTINGS:
                 os.environ.pop(k, None)
             logger.remove(sink)
+            pipeline._learned_upscale = capture
         start = marks.get("denoising", [t])[0]
         rec = {"name": name, "case": case, "seed": seed, "width": width, "height": height, "settings": settings,
                "num_inference_steps": first_n + 1, "first_forwards": first_n, "refine_forwards": refine,
-               "upscaler_resident": True, "resize": "device" if lowres else None, "lowres": lowres,
+               "upscaler_resident": True, "lowres": lowres, "mode": mode, "trace_audio": bool(pipeline.trace_audio),
+               "resize": ("host upscale swapped in" if "host" in mode else "device") if lowres else None,
                "prompt_kind": "clean prompt", "prompt_head": CASES[case]["video_prompt"][:80],
                "prompt_sha256": hashlib.sha256(CASES[case]["video_prompt"].encode()).hexdigest()[:12],
                "attention": "dense ring (H3_SOL_ATTN=0)", "render_s": round(end - t, 3),
@@ -346,16 +386,27 @@ def test_t1106_job(mesh_device):
         else:
             rec.update(sampling_rate=int(out.sampling_rate), fps=float(out.fps))
             frames = out.video.numpy() if hasattr(out.video, "numpy") else np.asarray(out.video)
-            frames.tofile(ROOT / f"{name}.yuv")
+            if CLIPS == "rows" or "host" in mode:
+                frames.tofile(ROOT / f"{name}.yuv")
             rec["raw"] = {"shape": list(frames.shape), "dtype": str(frames.dtype)}
             rec["crc32"] = f"{zlib.crc32(memoryview(np.ascontiguousarray(frames)).cast('B')):08x}"
             if name in CRC_1102:
                 rec["bytes_as_task_1102"] = rec["crc32"] == CRC_1102[name]
-            np.save(ROOT / f"{name}.aud.npy", out.audio[0].detach().cpu().float().numpy())
+            if CLIPS == "land" and name in CRC_990:
+                rec["bytes_as_job_990"] = rec["crc32"] == CRC_990[name]
+            audio = out.audio[0].detach().cpu().float()
+            np.save(ROOT / f"{name}.aud.npy", audio.numpy())
+            if name in UNTRACED and (ROOT / f"{UNTRACED[name]}.aud.npy").exists():
+                rec["audio_vs_untraced"] = _against(audio, torch.from_numpy(np.load(ROOT / f"{UNTRACED[name]}.aud.npy")))
             if seen:  # the request's own first-pass latent and its upscale, beside the two-call files of tasks 1094 and 1101
                 low, high = seen[0]
-                np.save(ROOT / f"{name}.low.npy", low.numpy())
-                np.save(ROOT / f"{name}.up.npy", high.numpy())
+                if CLIPS == "rows":
+                    np.save(ROOT / f"{name}.low.npy", low.numpy())
+                    np.save(ROOT / f"{name}.up.npy", high.numpy())
+                elif name in AS_990:  # the same request in job 990: its first pass, and the device net's upscale of it
+                    rec["first_pass_vs_job_990_max_abs"] = float((low - torch.from_numpy(np.load(R990 / f"{AS_990[name]}.low.npy"))).abs().max())
+                    if "host" not in mode:
+                        rec["upscaled_vs_job_990_max_abs"] = float((high - torch.from_numpy(np.load(R990 / f"{AS_990[name]}.up.npy"))).abs().max())
                 key = f"c{case}-s{seed}"
                 rec["first_pass_vs_two_call"] = _against(low, _latent(str(SIZES[lowres][1]).format(key)))
                 rec["upscaled_vs_two_call_host"] = _against(high, _latent(str(SIZES[lowres][2]).format(key)))

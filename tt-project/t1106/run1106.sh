@@ -4,7 +4,9 @@
 #   30x40, 26x46 and 32x56 against the host upscaler, before and after the requests.
 #   label rows: plus the two-pass request with kind learned at 1024x768 (two scenes), the request without settings
 #     (bytes of task 1102), the 1344x768 request of task 1104 and a 1024x768 repeat.
-#   label land: plus only the request without settings (the landing head's job).
+#   label land (the landing head's job): plus the request without settings and the learned request at 1024x768,
+#     both again with the audio trace on as the serving worker's last warm request and served requests run, and
+#     the alley request with the host upscale swapped in; upscales and bytes checked against job 990.
 # Tree: the copy of <commit> under the task's data folder, on task 889's build. Ends itself before its limit: 600 s,
 # never more (user msg #945).
 set -o pipefail

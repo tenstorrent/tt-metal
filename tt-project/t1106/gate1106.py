@@ -1,6 +1,8 @@
 """t1106: the job's record read by RULE.txt's question 1, each first-pass size by itself (gate1104's check, unloosened).
 Usage: gate1106.py <label> [<head>]. Prints one line a size, `GATE pass|fail` and the `rows-parity:` note's line. Exit 0 only when both new heights pass,
-32x56 still passes and the default request's bytes are task 1102's."""
+32x56 still passes and the default request's bytes are task 1102's. Label land (the landing head) also wants every
+upscale bit-equal to job 990's and to itself after the requests, and the requests under the audio trace (the learned
+one's bytes as job 990's, the default one's as task 1102's); it prints a `LAND` line with them."""
 import json
 import sys
 
@@ -20,6 +22,10 @@ for size in ("30x40", "26x46", "32x56"):
     r = probe.get(("whole net, after the requests", size, "c4-s42"), {})
     if not (r.get("ok") and r.get("vs_before_any_request_max_abs", 1) < 1e-3):
         why.append(f"after the requests: {json.dumps(r)[:300]}")
+    if label == "land":
+        same = [probe.get(("whole net, before any request", size, c), {}).get("vs_job_990_max_abs") for c in ("c4-s42", "ca-s6")]
+        if same != [0.0, 0.0] or r.get("vs_before_any_request_max_abs") != 0.0:
+            why.append(f"not bit-equal: against job 990 {same}, after the requests {r.get('vs_before_any_request_max_abs')}")
     verdict[size] = why
     print(f"SIZE {size} " + ("pass" if not why else "fail: " + " | ".join(why)))
 why = [s for s, w in verdict.items() if w]
@@ -28,10 +34,24 @@ for name in ("2pl-1024-fl-c4-s42", "2pl-1024-fl-ca-s6") if label == "rows" else 
         why.append(f"no clip {name}")
 if not clip.get("d4-fl-c4-s42", {}).get("bytes_as_task_1102"):
     why.append(f"d4-fl-c4-s42: bytes not task 1102's ({clip.get('d4-fl-c4-s42', {}).get('crc32')})")
+LAND = {"2pl-1024-fl-c4-s42": "bytes_as_job_990", "2plt-1024-fl-c4-s42": "bytes_as_job_990",
+        "2plt2-1024-fl-c4-s42": "bytes_as_job_990", "d4t-fl-c4-s42": "bytes_as_task_1102"}
+for name, key in LAND.items() if label == "land" else ():
+    r = clip.get(name, {})
+    if not (r.get("kept") and r.get(key) and r.get("trace_audio") == ("traced" in r.get("mode", "-")) == ("t" in name.split("-")[0][2:])):
+        why.append(f"{name}: kept {r.get('kept')}, {key} {r.get(key)} ({r.get('crc32')}), trace_audio {r.get('trace_audio')}")
+if label == "land":
+    c = lambda n, k: clip.get(n, {}).get(k)
+    print("LAND learned request at 1024x768, bytes as job 990's: audio untraced " + str(c("2pl-1024-fl-c4-s42", "bytes_as_job_990"))
+          + f", traced capture {c('2plt-1024-fl-c4-s42', 'bytes_as_job_990')} ({c('2plt-1024-fl-c4-s42', 'render_s')} s), traced replay "
+          + f"{c('2plt2-1024-fl-c4-s42', 'bytes_as_job_990')} ({c('2plt2-1024-fl-c4-s42', 'render_s')} s, upscale {c('2plt2-1024-fl-c4-s42', 'upscale_s')} s, "
+          + f"audio against untraced {c('2plt2-1024-fl-c4-s42', 'audio_vs_untraced')}); default request bytes as task 1102's: untraced "
+          + f"{c('d4-fl-c4-s42', 'bytes_as_task_1102')}, traced {c('d4t-fl-c4-s42', 'bytes_as_task_1102')}; host-swapped alley clip kept "
+          + f"{c('2ph-1024-fl-ca-s6', 'kept')}, its first pass against job 990's max abs {c('2ph-1024-fl-ca-s6', 'first_pass_vs_job_990_max_abs')}")
 print(f"GATE job {job} " + ("pass" if not why else "fail: " + " | ".join(why)))
 # the one line of the `rows-parity:` note: each size's verdict, PCC and largest error against the host's unchunked
 # upscale (hedgehog/alley), the net's time a clip called alone (steady calls) and inside a request
-REQUESTS = {"30x40": ("2pl-1024-fl-c4-s42", "2pl-1024-fl-ca-s6", "2plr-1024-fl-c4-s42"), "32x56": ("2pl-fl-c4-s42",)}
+REQUESTS = {"30x40": ("2pl-1024-fl-c4-s42", "2pl-1024-fl-ca-s6", "2plr-1024-fl-c4-s42", "2plt-1024-fl-c4-s42", "2plt2-1024-fl-c4-s42"), "32x56": ("2pl-fl-c4-s42",)}
 parts = []
 for size, target in (("30x40", "48x64"), ("26x46", "48x84"), ("32x56", "48x84")):
     a = [probe.get(("whole net, before any request", size, c), {}) for c in ("c4-s42", "ca-s6")]
