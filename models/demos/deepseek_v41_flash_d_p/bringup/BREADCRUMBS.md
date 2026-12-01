@@ -1005,3 +1005,64 @@
   IXR_DUMP=/tmp/ixr_after.json IXR_BASE=/tmp/ixr_before.json scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/test_indexer_resync.py
   models/demos/deepseek_v41_flash_d_p/tests/packed/test_ring_ranges_ops.py"`.
+
+## P1.6b (perf.1): re-sync ttnn.bringup.sparse_sdpa (the sdpa fork) to main d8954a394ca (split-K, q in L1, sparse ring)
+- Expected saving a chunk (written before measuring): device 0 +- 0.1 ms, host ~0. Every DeepSeek-V4.1 sparse_sdpa
+  call passes the attention sink, and #64435's split-K runs only without a sink (and the fork's options keep the
+  whole-token split), so the per-token work and the core split stay; what changes on our path is the Q read and the
+  output drain per 32-head block (smaller cb_q_rm / cb_out_rm, the Q read after the control message) and 6 per-core
+  args instead of 2. q and the output stay in DRAM (#66807 / #67309's L1 placement is opt-in). Values: bit-identical
+  expected (same arithmetic per token).
+- Check before any full load: no full load for the op check (tests/test_sdpa_resync.py on the resident runner's held
+  model, its attention objects only); the full model only for the gate (cross-branch records, walls, no-rebuild).
+- Plan's 'main since' re-checked on the rebased tree: the source moved by 27 commits since the 107f838f379 sync
+  (+11251 / -1658 lines; 107f838f379 is not an ancestor of main, its source equals main's merge-base b7856ed3d30's).
+  Split-K (#64435 with #64643's fused dequant), q in L1 (#66807), L1 output + sub_core_grids (#67309) and the sparse
+  ring op (#63711, #65585, #66705, #66708) were not in the fork; #62521 (P1.1 port) and #67012 (header moves) were
+  in by hand and merged identical. `git diff d8954a394ca HEAD -- <source>` empty (DS41-421: upstream copy = main).
+- Method (rebase-bringup section 3, DS41-419): git archive of the source at 107f838f379 / d8954a394ca into
+  /tmp/p16b_sync/{base,new}, fork_op.py's rewrite / isolate_namespaces / write_cmake / add_unlisted_sources there,
+  git merge-file per file: 48 unchanged upstream, 39 clean, 12 with conflicts, 18 new files (CHANGELOG lists each
+  and how it was resolved). The program factory was rebuilt from upstream's text with the fork's diff re-applied.
+- By-hand decisions: (1) max_grid now cuts upstream's worker grid (sub_core_grids, else the first sub-device's cores)
+  to the rectangle, one helper `sparse_sdpa_worker_grid` for the plain and the lanes path; (2) every fork option keeps
+  the whole-token split (split-K's merge has bf16 state CBs and was never built for the fork's kernels); (3) the
+  fork's gather requests set split-K's new EMPTY word to 0 (DS41-425); (4) kv_lane_rows' per-core words start after
+  the 6-word split_rt_arg block (reader, writer, lanes op); (5) upstream's unconditional cb_k_in wait / pop is the
+  chunk's own K CB (cb_k4 / cb_k8 on the fork's ROW_BFP4 / bfloat8_b chunks); (6) compute_streaming.hpp's moved
+  helpers: the fork's 9 hunks merged into the new sdpa_streaming_common.hpp (DS41-424); (7) unity build: the sparse
+  ring and ring joint factories compile as their own translation units (DS41-425); (8) spellings in the new files
+  (DS41-338). Grep: no prim::bringup::bringup, bringup::bringup, nested sdpa::bringup, transformer::SparseKVFormat.
+- No switch: an upstream sync (the old program is not kept), as P1.5a-d / P1.6a.
+- Op check (tests/test_sdpa_resync.py, new, BATCH_SHARED, the held model's attention sink / compute config / heads,
+  0 extra model loads; the before run on the pre-sync build with the old fork sources put back for it): the model's 5
+  call forms (window-only BF16 region; BF16 + kv_window; ROW_BFP4 + kv_window; kv_lanes + kv_lane_map_runtime;
+  kv_lanes + kv_lane_rows), 64 heads, 160 and 256 query rows a chip, every chip vs float64 torch (rel L2 0.017-0.023
+  before and after, the same), 3 calls bit-identical: 10 of 10 hashes bit-identical before vs after. Device a call
+  (8 calls between syncs), 256 rows: 0.225 -> 0.222, 0.460 -> 0.449, 0.461 -> 0.443, 0.470 -> 0.450, 0.497 -> 0.486
+  ms (Q read / output drained per 32-head block); 160 rows: -0.002 to -0.007, lanes_rows +0.004. Host a cached call
+  +5 to +20 us (the hash now runs select_plan and hashes the worker CoreRangeSet; lanes_map 83 -> 105 us at 256).
+- Gate P1.6b --check: PASS (determinism 0; cross_branch_compared_8192 91; 0 builds after warm-up; no_rebuild 1;
+  walls). Layer records bt_p16b_8192 vs bt_p16a_8192: 0 of 91 entries differ (bit-identical, as expected).
+- Ladder vs P1.6a (8192; phase1_compare, device ms on the slowest chip): single every rung -0.9 to +0.1 (-0.7 to -0.9
+  from 262k on, where sparse_sdpa's top-k part grows). Flagged (> +0.5): 4x2k 139k +0.7 / 1M +0.7, 4x1792s 524k
+  +0.9 (history_gather 0.18 -> 0.71) / 1M +1.2. The attention section over all 70 rung values: mean -0.13 ms; the
+  packed rungs scatter -1.3 .. +1.7 with steady and resumed of one rung often moving opposite ways (4x2k 1M: steady
+  +1.66, resumed -0.62), while the op check shows the lanes calls 2-4 % faster a call. Read as noise; not re-measured.
+- Quick A/B (orchestrator measure --task P1.6b): not run: the orchestrator stopped at the overseer's pause file
+  ("paused before A/B on: one process for test_skip_positions, test_packed_walls, test_no_rebuild"); left for the
+  orchestrator after `resume`. The gate's skip_positions / packed_walls / no_rebuild units passed on this code.
+- Per-chunk values touched: none new. The worker grid (first sub-device's cores cut by max_grid) and the plan
+  (split_k false, num_used = the grid's cores for every DeepSeek-V4.1 call: they all pass a sink) are per mesh /
+  shape constants in the program key; tok_start / tok_count and upstream's head_c0 / tail_c1 / prev_x / prev_y are
+  per-core runtime args fixed by the hashed q shape; addresses, the kv_window address, kv_lane_rows words and lane
+  maps stay runtime args patched on a cache hit as before (0 builds after warm-up in test_no_rebuild).
+- Build gotchas: the fork's unity batches collided after 18 new files (DS41-425: SKIP_UNITY_BUILD_INCLUSION for the
+  sparse ring and ring joint factories); sparse_ring_sdpa.cpp needed prim::bringup::SPARSE_RING_SDPA_OUTPUT_IDX.
+  Commit hooks: clang-format applied; check-models-do-not-import-tests fails on test_expert_x_pieces.py and
+  moe_block_main (files this step did not touch).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.6b --spec $BRINGUP_SPEC --check`; op check:
+  `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "SDPA_ROWS=256
+  SDPA_DUMP=/tmp/sdpa_after.json SDPA_BASE=/tmp/sdpa_before.json scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/test_sdpa_resync.py"` (the before dump comes from the pre-sync build with
+  the old fork sources put back).

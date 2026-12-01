@@ -638,3 +638,97 @@ Build fixes after fork_op.py (no behaviour change):
 - Run: the model's perf/test_attention_roofline_probe.py on the 8x4 held mesh (ROW_BFP4 sparse_sdpa, repeat
   determinism), then the P1.1 gate (accuracy, determinism).
 - Files: device/kernels/compute/compute_streaming.hpp, device/kernels/compute/sparse_sdpa_compute.cpp
+
+### Upstream sync to source @ `d8954a394ca` (2026-12-01): full sync, split-K, q / output in L1, sub_core_grids, sparse ring SDPA
+- What: a 3-way merge per file (base = fork_op.py's mechanical copy of the source @ `107f838f379`, the fork's last sync,
+  no skipped commits; 107f838f379 is not an ancestor of main, but its source equals main's merge-base `b7856ed3d30`'s;
+  upstream = the same copy @ `d8954a394ca`; ours = this fork; `git diff d8954a394ca HEAD -- <source>` is empty, so the
+  upstream copy is main's). The fork is now the source @ `d8954a394ca` plus its own changes. 48 files unchanged
+  upstream, 39 merged clean, 12 with conflicts, 18 new files. Taken (27 commits):
+  - sparse_sdpa features / perf: #64435 split-K work distribution ((token, k-chunk) units dealt over the cores, a
+    token's HEAD / TAIL segments merged pairwise over the NoC; only without an attention sink, H <= 128, more than one
+    k-chunk, and for BF16 / FP8 KV only when 2S <= cores; the plan, `split_k` and `num_used`, is in the program hash),
+    with #64643's one-pass scaled-FP8 dequant (`sparse_sdpa_fused_dequant.hpp`, scaled FP8 without a sink); #66807 q in
+    L1; #67309 the output in L1 (`memory_config`) and `sub_core_grids` (worker cores: the given set, else every Tensix
+    core of the device's first sub-device; the set is hashed); Q read and the output drained one 32-head block at a
+    time (cb_q_rm / cb_out_rm hold one block);
+  - new op: `ttnn.bringup.sparse_ring_sdpa` (#63711 sparse ring attention, #65585 load balancing, #66705 pooled-entry
+    bias, #66708 runtime logical length): new files `sparse_ring_sdpa.{cpp,hpp}`, `device/sparse_ring_sdpa_*`,
+    `device/kernels/{compute/sparse_ring_sdpa.cpp, compute/sparse_ring_streaming.hpp,
+    dataflow/sparse_ring_{reader,writer,balance}.cpp, dataflow/sparse_ring_length.hpp, dataflow/pooled_bias_gen.hpp,
+    sparse_ring_balance_plan.hpp}`; the streaming helpers both kernels share moved from `compute_streaming.hpp` into
+    the new `compute/sdpa_streaming_common.hpp`;
+  - ring joint SDPA: #62183 dynamic_local_n, #63466 tensor addresses as common runtime args, #65758 causal bf16 rows
+    when logical_n ends inside a tile (bug fix), #62997 sparse KV push, #65568 one program set for every prompt length,
+    `device/ring_joint_kv_chains.hpp`;
+  - SDPA: #65746 exact fp32 row max with fp32 DEST (sdpa / chunked only), #65280 `min_blocked_pack_tiles` opt-in,
+    #60258 attention-sink dtype / ring-joint dst_full_sync / decode subblock fixes, #62458 zero-size refusals, #61580
+    a scale float32 cannot hold exactly (nanobind), #65755 HiFi3 + fp32 DEST defaults on Wormhole (not this fork's
+    Blackhole callers), #66767 VSA;
+  - API / cleanup: #63829, #63855, #64389, #61511, #61481, #64629, #67012 (header moves; already in the fork by hand),
+    #62521 (already in by hand, P1.1; merged identical).
+- Conflicts (12 files), each resolved as upstream's text with the fork's change re-applied:
+  - `sparse_sdpa.{hpp,cpp}`, `device/sparse_sdpa_device_operation{.hpp,.cpp,_types.hpp}`, `sdpa_nanobind.cpp`:
+    upstream's `sub_core_grids` / `memory_config` go right after `attention_sink`, the fork's options after them
+    (keyword-only in Python). The fork's `max_grid` now cuts upstream's worker grid: new
+    `sparse_sdpa_worker_grid(q, sub_core_grids, max_grid)` = the worker grid intersected with the rectangle (0, 0) ..
+    (max_grid - 1), used by the plain and the lanes path; the factory takes its cores from `worker_core_grid` (a single
+    rectangle: the same row-major core order as the fork's old `{i % x, i / x}`). `compute_output_specs`: the fork's
+    Float32 dtype (fp32_output) with upstream's output memory config. The hash keeps every fork field after upstream's
+    new ones (worker grid, output memory config, plan).
+  - `device/sparse_sdpa_program_factory.cpp`: rebuilt from upstream's text (OpDims / make_cbs / select_plan /
+    create_descriptor) with the fork's changes re-applied: OpDims carries the fork's window fields (row_bfp4, window,
+    window_bfp8, window_blocks, kv_window_bf16, split_window, kv_elem_bytes; kv_df = the rows cb_k_rm carries), make_cbs
+    the fork's CB formats (fp32 q, Float32 scores / max / state / out_im / recip, the one-page window CBs) and the
+    ROW_BFP4 / bfloat8_b window CBs (enum ids after upstream's split-K CBs), create_descriptor the fork's compile-time
+    args, window accessors, defines, unpack-to-dest and window address (common arg END, patched by the override).
+    `select_plan`: every fork option (high_precision, fp32_output, fp32_scores, bf16_probs, ROW_BFP4, ROW_BFP8,
+    kv_window) keeps the whole-token split (the fork's kernels have no split-K merge; its state CBs may be Float32).
+  - `device/kernels/sparse_sdpa_common.hpp`: gather_request `EMPTY` (upstream) = 5, the fork's `KIND` = 6, WORD_COUNT
+    7; control_message `CHUNK_BASE` 2, `SEG_KIND` 3 (upstream), the fork's `WINDOW_VALID` 4, WORD_COUNT 5.
+  - `device/kernels/dataflow/sparse_sdpa_reader.cpp`: upstream's segment loop with the fork's per-token kv accessor
+    (KV_ROWS); the fork's [window | top-k] valid counts under SPARSE_SDPA_SPLIT_WINDOW, upstream's
+    `count_valid_keys` otherwise; the control message carries both; every fork gather request now sets `EMPTY = 0`
+    (the writer reads it on every request since split-K; L1 holds stale words otherwise).
+  - `device/kernels/dataflow/sparse_sdpa_writer.cpp`: upstream's split-K constants and segment loop, the fork's
+    accessor offsets (ROW_BFP4_CT_COUNT / ROW_BFP4_COMMON_COUNT) and per-token kv; upstream's empty-HEAD check before
+    the fork's KIND dispatch.
+  - KV_ROWS (kv_lane_rows): the per-core row-range words now start at `split_rt_arg::END` (6: tok_start, tok_count,
+    head_c0, tail_c1, prev_x, prev_y) instead of 2, in the reader, the writer and `sparse_sdpa_lanes_device_operation`
+    (create_descriptor appends after the 6 words, the override patches from word 6).
+  - `device/kernels/compute/sparse_sdpa_compute.cpp`: the fork's WINDOW_VALID read beside upstream's CHUNK_BASE /
+    SEG_KIND; has_mask / valid_last on upstream's token-level geometry plus the fork's window chunk; upstream's
+    unconditional `cb_k_in` wait / pop became the chunk's own K CB (`k_cur`: cb_k4 / cb_k8 for the fork's ROW_BFP4 /
+    bfloat8_b window chunks, cb_k_in otherwise, the same CB as upstream's there); PV keeps `k_full_tiles` (P1.1 port)
+    with upstream's `k_in_row_tiles` stride.
+  - `device/kernels/compute/compute_streaming.hpp`: upstream moved `sdpa_mm_init` .. `sdpa_matmul_block_no_mop` and
+    `salad_correct_fused` .. `normalize_row_streaming` into the new `sdpa_streaming_common.hpp`; the fork's changes in
+    them (full_tiles no-mop matmul, the high_precision / fp32_output / fp32_scores normalize and sink steps: 9 hunks)
+    were merged into the new file (3-way: base = the base copy's moved text, ours = upstream's new file, theirs = the
+    fork's moved text); the rest of compute_streaming.hpp merged clean (19 fork #ifdef / full_tiles sites before and
+    after).
+  - New upstream files with spellings fork_op.py does not fix: `ttnn::operations::bringup::SDPAProgramConfig` ->
+    `transformer::SDPAProgramConfig` (sparse_ring device operation), `sdpa::bringup::streaming_qktv_h` ->
+    `sdpa::streaming_qktv_h`, `operations::transformer::sdpa::compute_sdpa_ideal_cycles` ->
+    `operations::bringup::sdpa::` (the fork's perf model). After the merge no `bringup::bringup`, nested
+    `sdpa::bringup` / `sdpa_cb::bringup` / `detail::bringup`, `transformer::SparseKVFormat` or
+    `operations::bringup::{SDPAProgramConfig,PagedCacheGeometryOverride}` remains.
+- Build: `CMakeLists.txt` compiles `device/sparse_ring_sdpa_program_factory.cpp` and
+  `device/ring_joint_sdpa_program_factory.cpp` outside the unity batches (SKIP_UNITY_BUILD_INCLUSION: with the new
+  files the batches put factories with the same anonymous-namespace names, RingWorkMasks / CoreWork / CoreHeadWork,
+  in one translation unit); `sparse_ring_sdpa.cpp`: `prim::bringup::SPARSE_RING_SDPA_OUTPUT_IDX` (the fork's
+  `prim::*_IDX` spelling); clang-format on the merged files.
+- Behaviour: a call with any fork option or an attention sink runs the whole-token split as before (every DeepSeek-V4.1
+  call passes its sink): the same per-token arithmetic; the program differs (Q read / output drained per 32-head block,
+  6 per-core runtime args, the worker grid from the first sub-device cut by max_grid). Calls without a sink and
+  without fork options (glm53_flash_d_p / Kimi-like shapes) get split-K where its rule allows: a different reduction
+  order (values may move by bf16 rounding). sdpa / chunked SDPA get #65746's exact fp32 row max under fp32 DEST.
+- Checks (deepseek_v41_flash_d_p P1.6b, 8x4 Blackhole Galaxy, held mesh; tests/test_sdpa_resync.py there): the
+  model's 5 call forms (BF16 region; BF16 + kv_window; ROW_BFP4 + kv_window; kv_lanes + kv_lane_map_runtime;
+  kv_lanes + kv_lane_rows), 64 heads, 160 / 256 query rows, 11 x 10 max_grid, vs float64 torch (rel L2 0.017-0.023,
+  unchanged) and 3 repeats: 10 of 10 outputs bit-identical before vs after; device a call 2-4 % lower at 256 rows
+  (per-block Q read / output drain). The model's gate: determinism 0, layer records bit-identical (0 of 91 differ),
+  0 builds after warm-up. Fork regression suites not run (Phase 1 rule: none on the 8x4).
+- Needed by: deepseek_v41_flash_d_p P1.6b (OWNER 2026-11-30 Phase 1 step 6)
+- Files: every merged file under `device/`, `sdpa_nanobind.cpp`, `sparse_sdpa.{cpp,hpp}`, the 18 new files above,
+  `sources.cmake` (sparse_ring sources), README.md (sync SHA)

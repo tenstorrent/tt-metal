@@ -5,6 +5,15 @@ add_library(TTNN::Ops::Bringup::Sdpa ALIAS ttnn_op_bringup_sdpa)
 
 tt_reuse_precompile_headers(ttnn_op_bringup_sdpa TTNN::PCHFull)
 TT_ENABLE_UNITY_BUILD(ttnn_op_bringup_sdpa)
+# Since the upstream sync @ d8954a394ca (18 new files) the unity batches put factories together that repeat each
+# other's anonymous-namespace names (RingWorkMasks, CoreWork, CoreHeadWork): those build as their own translation units.
+set_source_files_properties(
+    device/sparse_ring_sdpa_program_factory.cpp
+    device/ring_joint_sdpa_program_factory.cpp
+    PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION
+            TRUE
+)
 target_include_directories(
     ttnn_op_bringup_sdpa
     PRIVATE

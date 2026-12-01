@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "sparse_sdpa_lanes_device_operation.hpp"
+#include "kernels/sparse_sdpa_common.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operation.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -108,7 +109,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPALanesOperation::SparseSDPALanesProgram
             k.defines.emplace_back("SPARSE_SDPA_KV_ROWS", "1");
             for (auto& [core, args] : k.runtime_args) {
                 TT_FATAL(
-                    args.size() == 2, "sparse_sdpa kv_lane_rows: core args {} (tok_start, tok_count)", args.size());
+                    args.size() == ::sparse_sdpa::split_rt_arg::END,
+                    "sparse_sdpa kv_lane_rows: core args {} (the split_rt_arg block)",
+                    args.size());
                 args.insert(args.end(), rows.begin(), rows.end());
             }
         }
@@ -134,11 +137,12 @@ void SparseSDPALanesOperation::SparseSDPALanesProgramFactory::override_runtime_a
             auto& grid = tt::tt_metal::GetRuntimeArgs(program, ki);
             for (auto& col : grid) {
                 for (auto& args : col) {
-                    if (args.size() < 2 + KV_ROWS_WORDS) {
+                    constexpr uint32_t a0 = ::sparse_sdpa::split_rt_arg::END;  // after the split_rt_arg block
+                    if (args.size() < a0 + KV_ROWS_WORDS) {
                         continue;  // (a core without tokens' args)
                     }
                     for (uint32_t i = 0; i < KV_ROWS_WORDS; ++i) {
-                        args[2 + i] = rows[i];
+                        args[a0 + i] = rows[i];
                     }
                 }
             }

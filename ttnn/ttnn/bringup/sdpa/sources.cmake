@@ -2,6 +2,7 @@
 
 set(TTNN_OP_BRINGUP_SDPA_API_HEADERS
     sdpa.hpp
+    sparse_ring_sdpa.hpp
     sparse_sdpa.hpp
     sparse_sdpa_msa.hpp
 )
@@ -20,12 +21,15 @@ set(TTNN_OP_BRINGUP_SDPA_SRCS
     device/sdpa_perf_model.cpp
     device/sdpa_program_factory.cpp
     device/sliding_halo_layout.cpp
+    device/sparse_ring_sdpa_device_operation.cpp
+    device/sparse_ring_sdpa_program_factory.cpp
     device/sparse_sdpa_device_operation.cpp
     device/sparse_sdpa_lanes_device_operation.cpp
     device/sparse_sdpa_msa_device_operation.cpp
     device/sparse_sdpa_msa_program_factory.cpp
     device/sparse_sdpa_program_factory.cpp
     sdpa.cpp
+    sparse_ring_sdpa.cpp
     sparse_sdpa.cpp
     sparse_sdpa_msa.cpp
 )

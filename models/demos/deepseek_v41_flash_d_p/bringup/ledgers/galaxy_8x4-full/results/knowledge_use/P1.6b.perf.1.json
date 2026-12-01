@@ -1,0 +1,137 @@
+{
+ "used": [
+  {
+   "id": "DS41-419",
+   "how": "base / upstream copies made with fork_op.py's rewrite + isolate_namespaces + write_cmake + add_unlisted_sources on git archives of 107f838f379 and d8954a394ca under /tmp/p16b_sync (no worktree)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-421",
+   "how": "checked git diff d8954a394ca HEAD -- the sdpa source first: empty, so the upstream copy was taken at main",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-420",
+   "how": "after the merge, re-applied the fork's #ifdef paths (SPLIT_WINDOW, ROW_BFP4, KV_WINDOW, KV_ROWS) on upstream's new split-K segment loop in reader / writer / compute instead of trusting the clean hunks; counted the fork's #ifdef / full_tiles sites in the streaming helpers (19 before, 19 after)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-338",
+   "how": "grepped the merged fork for spellings fork_op.py does not fix: fixed operations::bringup::SDPAProgramConfig, sdpa::bringup::streaming_qktv_h, operations::transformer::sdpa::compute_sdpa_ideal_cycles and prim::SPARSE_RING_SDPA_*_IDX in upstream's new sparse_ring files",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-414",
+   "how": "fork kernels JIT-build only at first use: the op check (tests/test_sdpa_resync.py) runs every sparse_sdpa variant the model uses (BF16 region, BF16 + kv_window, ROW_BFP4, kv_lanes + map_runtime, kv_lane_rows) before the gate",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-422",
+   "how": "checked whether main's merged-program path applied to the lanes op: sparse_sdpa_lanes keeps per-device programs (its create_descriptor takes the mesh coordinate); its per-core kv_lane_rows words moved after upstream's 6-word split_rt_arg block",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a fork sync where upstream moved functions into a new file (the fork's edits in the moved text must be merged into the new file): added as DS41-424",
+  "a fork sync that adds upstream files changes the fork's unity batches (anonymous-namespace collisions) and new protocol words the fork's own paths must set: added as DS41-425"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the fork's options keep the whole-token split instead of running split-K on kernels without its merge; no tensor is padded to fit the op"
+  }
+ ],
+ "cited_only": [
+  "DS41-424",
+  "DS41-425"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.6b",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T08:39:25",
+  "head": "50c8e9fac69",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.6b.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.6b.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_sdpa_resync.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/sdpa/CHANGELOG.md",
+   "ttnn/ttnn/bringup/sdpa/CMakeLists.txt",
+   "ttnn/ttnn/bringup/sdpa/README.md",
+   "ttnn/ttnn/bringup/sdpa/device/exp_ring_joint_sdpa_device_operation.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/exp_ring_joint_sdpa_program_factory.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/joint_sdpa_device_operation.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/joint_sdpa_program_factory.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/compute_common.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/compute_streaming.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/ring_joint_sdpa.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sdpa_streaming_common.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_ring_sdpa.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_ring_streaming.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_sdpa_compute.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_sdpa_fused_dequant.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/chain_link.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/dataflow_common.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/exp_ring_joint_reader.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/pooled_bias_gen.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/ring_joint_kv_pad_derivation.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/ring_joint_reader.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/ring_joint_writer.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/sparse_ring_balance.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/sparse_ring_length.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/sparse_ring_reader.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/sparse_ring_writer.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/sparse_sdpa_gather.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/sparse_sdpa_reader.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/dataflow/sparse_sdpa_writer.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/ring_joint_derived_slots.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/sparse_ring_balance_plan.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/sparse_sdpa_common.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/ring_distributed_sdpa_device_operation.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/ring_distributed_sdpa_program_factory.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/ring_joint_kv_chains.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/ring_joint_sdpa_device_operation.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/ring_joint_sdpa_device_operation.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/ring_joint_sdpa_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/ring_joint_sdpa_program_factory.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/ring_joint_sdpa_program_factory.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/sdpa_device_operation.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/sdpa_program_factory.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_ring_sdpa_device_operation.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_ring_sdpa_device_operation.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_ring_sdpa_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_ring_sdpa_program_factory.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_ring_sdpa_program_factory.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_sdpa_device_operation.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_sdpa_device_operation.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_sdpa_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_sdpa_lanes_device_operation.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_sdpa_msa_device_operation.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/sparse_sdpa_program_factory.cpp",
+   "ttnn/ttnn/bringup/sdpa/sdpa.cpp",
+   "ttnn/ttnn/bringup/sdpa/sdpa.hpp",
+   "ttnn/ttnn/bringup/sdpa/sdpa_nanobind.cpp",
+   "ttnn/ttnn/bringup/sdpa/sources.cmake",
+   "ttnn/ttnn/bringup/sdpa/sparse_ring_sdpa.cpp",
+   "ttnn/ttnn/bringup/sdpa/sparse_ring_sdpa.hpp",
+   "ttnn/ttnn/bringup/sdpa/sparse_sdpa.cpp",
+   "ttnn/ttnn/bringup/sdpa/sparse_sdpa.hpp",
+   "ttnn/ttnn/bringup/sdpa/sparse_sdpa_msa.cpp"
+  ]
+ }
+}

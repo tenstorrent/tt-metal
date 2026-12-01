@@ -1,7 +1,7 @@
 # ttnn.bringup.scaled_dot_product_attention, ttnn.bringup.chunked_scaled_dot_product_attention, ttnn.bringup.sparse_sdpa, ttnn.bringup.sparse_sdpa_msa, ttnn.bringup.ring_mla, ttnn.bringup.joint_scaled_dot_product_attention, ttnn.bringup.ring_joint_scaled_dot_product_attention, ttnn.bringup.exp_ring_joint_scaled_dot_product_attention, ttnn.bringup.ring_distributed_scaled_dot_product_attention, ttnn.bringup.flash_mla_prefill, ttnn.bringup.chunked_flash_mla_prefill, ttnn.bringup.SparseKVFormat
 
 ## What it does
-Fork of the `ttnn.transformer` SDPA folder (`ttnn/cpp/ttnn/operations/transformer/sdpa`), synced to source @ `107f838f379`.
+Fork of the `ttnn.transformer` SDPA folder (`ttnn/cpp/ttnn/operations/transformer/sdpa`), synced to source @ `d8954a394ca` (2026-12-01; CHANGELOG "Upstream sync to source @ `d8954a394ca`").
 Every callable above is bound; the program config is the shared `ttnn.SDPAProgramConfig` (not forked). The fork adds:
 - `scaled_dot_product_attention` / `chunked_scaled_dot_product_attention`: a non-MLA V narrower than K (GQA). Pass a
   V whose last dim is smaller than Q/K's (multiple of 32, <= K's); the output has V's width. No new argument.
@@ -32,7 +32,7 @@ Everything else as `ttnn.transformer.<same name>`.
 For any other SDPA call the fork is the source op; prefer `ttnn.transformer.*`.
 
 ## Options
-- `max_grid` (ttnn.CoreCoord, default None) on `ttnn.bringup.sparse_sdpa`: the op's cores inside that rectangle of the grid (FIX.15, a Galaxy's 110-core cap: 11 x 10); default the whole grid.
+- `max_grid` (ttnn.CoreCoord, default None) on `ttnn.bringup.sparse_sdpa`: the op's worker cores (upstream's `sub_core_grids`, else the first sub-device's Tensix cores) cut to that rectangle (FIX.15, a Galaxy's 110-core cap for an op with matmuls: 11 x 10); default the worker grid. Since the sync @ d8954a394ca also upstream's `sub_core_grids` and `memory_config` (L1 output); split-K (upstream, no switch) runs only without an attention sink and without any fork option.
 Fork additions only; every other argument as the stock op (see `sdpa_nanobind.cpp` for the full signatures).
 
 Realistic (use by default):

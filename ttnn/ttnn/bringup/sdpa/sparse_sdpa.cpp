@@ -24,6 +24,8 @@ ttnn::Tensor sparse_sdpa(
     std::optional<uint32_t> block_cyclic_chunk_local,
     bool block_cyclic_cache_tp_sharded,
     const std::optional<ttnn::Tensor>& attention_sink,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     bool high_precision,
     bool fp32_output,
     bool fp32_scores,
@@ -90,6 +92,7 @@ ttnn::Tensor sparse_sdpa(
 
     // fp8 q/kv must be tilized through a 32-bit dest accumulator, so default fp32_dest_acc_en on for fp8.
     const bool any_fp8 = (kv.dtype() == ttnn::DataType::FP8_E4M3) || (q.dtype() == ttnn::DataType::FP8_E4M3);
+    ttnn::verify_numerical_configuration(q.device()->arch(), compute_kernel_config);
     auto kernel_config = init_device_compute_kernel_config(
         q.device()->arch(),
         compute_kernel_config,
@@ -120,6 +123,9 @@ ttnn::Tensor sparse_sdpa(
                 .fp32_scores = fp32_scores,
                 .bf16_probs = bf16_probs,
                 .max_grid = max_grid,
+                .worker_core_grid = ttnn::prim::bringup::sparse_sdpa_worker_grid(q, sub_core_grids, max_grid),
+                .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
+                    tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
             },
             attention_sink,
             kv_window);
@@ -136,6 +142,8 @@ ttnn::Tensor sparse_sdpa(
         cache_batch_idx,
         block_cyclic,
         attention_sink,
+        sub_core_grids,
+        memory_config,
         high_precision,
         fp32_output,
         fp32_scores,

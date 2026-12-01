@@ -1787,3 +1787,11 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 06:5x OWNER pointer: a block-max PR by Pavle Josipovic for GLM 5.3? Not found in main / open PRs. Main has experimental block_max8 (#59924 SFPU, #60813 GMPOOL; made for a hierarchical sparse indexer). Notes: OV-94 (P1.6a: use main's block_max8 if equivalent and not slower), OV-95 (P1.6c: take Pavle's #62411 / #66654 / #62488).
 - 06:5x P1.5d PASS -> 259c156aee6, ACCEPTED (high_bw_all_gather re-synced to main). Flag 4x2k p786432 +1.6 = history_gather 0.55 -> 2.44; P1.5d's per-rung history_gather has the same distribution as P1.4-P1.5c (mostly 0.15-1.1, one spike a run): jitter, not the re-sync; -0.3 without it. Step 5 done. P1.6a next (with OV-94).
 - 07:10 RAM: unaccounted 55.2 GiB; runner RSS 218 GB (21 layers + resident engram); avail 68 GB. Next full 40-layer accuracy load (P1.Z, MB) needs ~+20 GB over this: plan a reboot point before the final check if avail with a model falls under ~60.
+- 07:53 P1.6a PASS -> 50c8e9fac69, ACCEPTED (ring_indexer_score_dsa re-synced; indexer -0.13 ms single, packed flat; no rung regresses). OV-94: main's block_max8 not used, with reason (8-score groups, bf16 DEST only; our fork needs 32-key blocks from fp32-DEST scoring, exact; adopting = precision cut or PB.FBM's removed fold). P1.6b next.
+- 08:2x OWNER: do not spend time on "prepared programs" (Marko's mechanism, a hack): migrate everything to C++.
+  Decision: P1.8 becomes "port the remaining Python-built programs on the shipped paths to native C++ (NC pattern):
+  host_alloc load-time zero-fill, gather_hide, owned_gather, packed_glued, glued_derive's rest; then remove
+  run_prepared / prepare_program / prepared_generic_op and the generic_op edits only they need; diff the rest vs main
+  #63251". Off-by-default weighted_combine / engram_device keep plain ttnn.generic_op (main API); not ported unless the
+  owner says. Rule change (skill + bringup-engineer.md): Python-built programs migrate to native C++; no new prepared
+  programs. Pause requested (applies after P1.6b); then P1.8 rewrite, rule edits, MB.P9, P1.Z; resume.

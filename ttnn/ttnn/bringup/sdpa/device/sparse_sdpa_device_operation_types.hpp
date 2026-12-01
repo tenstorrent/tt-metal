@@ -41,9 +41,9 @@ struct SparseSDPAParams {
     // (nearest) in DEST after the row-sum, before P@V (DeepSeek's sparse_attn: fp32 scores / max / sum, bf16 P);
     // fp32_output may then be false (bf16 output). Compile-time (define SPARSE_SDPA_BF16_PROBS); hashed.
     bool bf16_probs = false;
-    // Fork option (deepseek_v41_flash_d_p FIX.15, agent rule 18: at most 110 Tensix cores an op on a Galaxy): the
-    // compute grid is cut to the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1) of the device's grid. Default
-    // (none) = the device's whole compute grid (the source program). Compile-time; hashed.
+    // Fork option (deepseek_v41_flash_d_p FIX.15, agent rule 18: a matmul op stays within 110 Tensix cores on a
+    // Galaxy): worker_core_grid is cut to the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1)
+    // (sparse_sdpa_worker_grid). Default (none) = the source's worker grid. Compile-time; hashed.
     std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt;
     bool has_scaled_kv() const { return kv_format == transformer::bringup::SparseKVFormat::SCALED_FP8; }
     // Fork option: bfloat4_b row records + a bf16 window tensor (define SPARSE_SDPA_ROW_BFP4; hashed via kv_format).
@@ -51,6 +51,11 @@ struct SparseSDPAParams {
     // Fork option: bfloat8_b row records, the window only (the ROW_BFP4 kernels with the bfloat8_b window; kv is the
     // window).
     bool has_row_bfp8() const { return kv_format == transformer::bringup::SparseKVFormat::ROW_BFP8; }
+    // Worker cores: sub_core_grids, or all cores of the first subdevice.
+    tt::tt_metal::CoreRangeSet worker_core_grid;
+    // Output placement: interleaved, in DRAM (default) or L1.
+    tt::tt_metal::MemoryConfig output_mem_config{
+        tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
 };
 
 struct SparseSDPAInputs {

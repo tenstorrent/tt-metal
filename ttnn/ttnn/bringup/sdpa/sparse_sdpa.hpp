@@ -116,11 +116,15 @@ ttnn::Tensor sparse_sdpa(
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
     bool block_cyclic_cache_tp_sharded = false,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     bool high_precision = false,
     bool fp32_output = false,
     bool fp32_scores = false,
     bool bf16_probs = false,
     const std::optional<ttnn::Tensor>& kv_window = std::nullopt,
+    // Bring-up fork option (deepseek_v41_flash_d_p FIX.15): the worker grid (sub_core_grids, or the first sub-device's
+    // cores) cut to the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1).
     std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt,
     // Bring-up fork option (deepseek_v41_flash_d_p PB.3A, packed prefill; default none = the source program): each
     // device reads its own kv, kv_lanes[kv_lane_of_chip[row-major chip index]] (same shape / dtype / memory config
