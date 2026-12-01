@@ -4,7 +4,7 @@
 
 """The capture manifest: what produced a capture and the SHA256 of each of its files.
 
-Shared by the capture, which runs in the reference environment, and the tests, which replay it in tt-metal's; it
+Shared by the capture, which runs in the capture environment, and the tests, which replay it in tt-metal's; it
 needs only the standard library.
 """
 

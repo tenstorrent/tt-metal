@@ -29,7 +29,7 @@ def cfg(model_dir):
 @pytest.fixture(scope="session")
 def sample_inputs():
     """`synthetic_sample(0)` as the official package prepared it: the input of every full-pipeline golden."""
-    return inputs_from(load(cases.INPUTS)["16x9"])
+    return inputs_from(load(cases.INPUTS)[cases.SAMPLE_ASPECT])
 
 
 @pytest.fixture(scope="module")

@@ -10,17 +10,12 @@ skip, or fail when `ALPAMAYO_REQUIRE_DEVICE_TESTS=1`; a capture other than the p
 
 import os
 from functools import lru_cache
-from pathlib import Path
 
 import pytest
-import torch
 
 from models.experimental.alpamayo2_edge.common.config import num_layers_override
 from models.experimental.alpamayo2_edge.validation import cases
-from models.experimental.alpamayo2_edge.validation.manifest import MANIFEST, check_file, read_manifest
-
-# SHA256 of the capture's manifest.json, which holds every file's SHA256; a new capture changes it here on purpose.
-MANIFEST_SHA256 = "72809215d4e6e3f46a1254871e967c12dc2cd1f735b67b1abc21d08c7ff2cfa3"
+from models.experimental.alpamayo2_edge.validation.manifest import MANIFEST
 
 
 def _missing(reason: str) -> None:
@@ -29,14 +24,8 @@ def _missing(reason: str) -> None:
     pytest.skip(reason)
 
 
-@lru_cache(maxsize=1)
-def _manifest(root: Path) -> dict:
-    return read_manifest(root, MANIFEST_SHA256)
-
-
-@lru_cache(maxsize=4)
-def _load(root: Path, name: str):
-    return torch.load(check_file(root, _manifest(root), name), weights_only=True)
+# Two variants of every file a module reads stay loaded, so the parametrized tests do not reload them.
+_load = lru_cache(maxsize=8)(cases.load_pinned)
 
 
 def load(name: str, weights: str | None = None):

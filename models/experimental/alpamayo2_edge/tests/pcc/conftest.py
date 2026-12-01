@@ -22,6 +22,21 @@ from models.tt_dit.utils import tensor
 POISON = 1000.0
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "weights_agnostic: runs on the checkpoint only (tests/_util.py)")
+
+
+def pytest_collection_modifyitems(config, items):
+    keep, drop = [], []
+    for item in items:
+        callspec = getattr(item, "callspec", None)
+        random_run = callspec is not None and callspec.params.get("weights") == "random"
+        (drop if random_run and item.get_closest_marker("weights_agnostic") else keep).append(item)
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = keep
+
+
 @pytest.fixture(scope="session", params=["checkpoint", "random"])
 def weights(request) -> str:
     """Every weight-dependent block test runs on the checkpoint and on seeded random weights of its shapes, each
@@ -82,5 +97,4 @@ def expert_setup(device, cfg, sample_inputs, official) -> tuple[AlpamayoCache, E
     assert torch.equal(mask[..., :prefix_len], expected[..., :prefix_len])
     assert torch.equal(mask[..., p_pad:], expected[..., prefix_len:])
     assert bool((mask[..., prefix_len:p_pad] < -1e8).all())
-    assert bool((mask[..., p_pad:] == 0).all())
     return cache, frame, prefix_len

@@ -9,9 +9,12 @@ import torch
 
 from models.experimental.alpamayo2_edge.common.config import num_layers_override
 
-# Bring-up floor for every PCC gate; measured values are 0.9976 to 0.99999 (README). Per-block floors closer to the
-# measurements are set in #66402.
+# Bring-up floor for every PCC gate; the measured values are in the README.
 PCC = 0.99
+
+# For a tests/pcc/ test whose result does not depend on the weights: tests/pcc/conftest.py deselects its random-weights
+# run, so it runs once, on the checkpoint.
+weights_agnostic = pytest.mark.weights_agnostic
 
 full_depth_only = pytest.mark.skipif(
     num_layers_override() is not None,

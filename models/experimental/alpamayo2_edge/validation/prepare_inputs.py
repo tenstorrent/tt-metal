@@ -5,7 +5,7 @@
 """Prepares one driving sample for the TT demo with the official package: camera frames, a navigation instruction
 and the ego history -> the `ModelInputs` file `demo/demo.py --inputs` takes.
 
-Runs in the reference environment (`requirements-reference.txt`, Python 3.12), never in tt-metal's:
+Runs in the capture environment (`requirements-capture.txt`, Python 3.12), never in tt-metal's:
 
     python -m models.experimental.alpamayo2_edge.validation.prepare_inputs \\
         --frames DIR --nav "Turn left at the intersection." --out inputs.pt
@@ -18,59 +18,17 @@ may use any epoch. The ego history defaults to driving straight at `--speed`; `-
 """
 
 import argparse
-import re
-import sys
-from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
 from transformers.initialization import no_init_weights
 
 from alpamayo2_edge.models.alpamayo2_edge import Alpamayo2Edge
 from models.experimental.alpamayo2_edge.common.config import load_config, resolve_model_dir
-from models.experimental.alpamayo2_edge.common.inputs import (
-    CAMERA_FRAME_COUNTS,
-    HISTORY_STEPS,
-    inputs_from,
-    save_inputs,
-    straight_history,
-)
-from models.experimental.alpamayo2_edge.validation.capture_official import official_config, official_inputs
-
-_FRAME_NAME = re.compile(r"cam(\d+)_(-?\d+)\.png")
-
-
-def read_frames(directory: Path) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """[N, 1, 3, H, W] uint8 frames, camera ids [N] and capture times in microseconds [N] of every
-    `cam{id}_{t_ms}.png` in `directory`.
-
-    Other files are skipped with a warning. The per-camera frame counts are checked before any image is decoded.
-    """
-    paths, cameras, timestamps_us = [], [], []
-    for path in sorted(directory.iterdir()):
-        match = _FRAME_NAME.fullmatch(path.name)
-        if match is None:
-            print(f"warning: skipping {path.name}, not a cam{{id}}_{{t_ms}}.png frame", file=sys.stderr)
-            continue
-        paths.append(path)
-        cameras.append(int(match[1]))
-        timestamps_us.append(int(match[2]) * 1000)
-    counts = dict(sorted(Counter(cameras).items()))
-    if counts != CAMERA_FRAME_COUNTS:
-        raise SystemExit(f"{directory} must hold frames per camera {CAMERA_FRAME_COUNTS}, found {counts}")
-    frames = []
-    for path in paths:
-        with Image.open(path) as image:
-            frames.append(torch.tensor(np.asarray(image.convert("RGB"))).permute(2, 0, 1))
-    if len({frame.shape for frame in frames}) != 1:
-        raise SystemExit(f"the frames in {directory} must all have one size")
-    return (
-        torch.stack(frames)[:, None].contiguous(),
-        torch.tensor(cameras, dtype=torch.int64),
-        torch.tensor(timestamps_us, dtype=torch.int64),
-    )
+from models.experimental.alpamayo2_edge.common.inputs import inputs_from, save_inputs
+from models.experimental.alpamayo2_edge.validation.official import official_config, official_inputs
+from models.experimental.alpamayo2_edge.validation.samples import HISTORY_STEPS, read_frames, straight_history
 
 
 def main(argv: list[str] | None = None) -> None:

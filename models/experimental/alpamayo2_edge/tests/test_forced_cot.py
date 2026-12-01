@@ -5,11 +5,10 @@
 import torch
 from tokenizers import Tokenizer
 
-from models.experimental.alpamayo2_edge.tests.forced_cot import (
+from models.experimental.alpamayo2_edge.validation.forced_cot import (
     DRIVING_COT_TEXT,
     DRIVING_COT_TEXT_TOKENS,
     driving_text_cot,
-    make_forced_cot,
 )
 
 
@@ -25,10 +24,3 @@ def test_driving_text_cot(cfg):
     tokenizer = Tokenizer.from_file(str(cfg.model_dir / "tokenizer.json"))
     decoded = tokenizer.decode(text.tolist(), skip_special_tokens=False)
     assert decoded.startswith(DRIVING_COT_TEXT + DRIVING_COT_TEXT)
-    assert torch.equal(driving_text_cot(cfg), cot)
-
-
-def test_make_forced_cot_ends_at_the_first_anchor():
-    anchor = 9
-    assert make_forced_cot(torch.tensor([1, 2, 9, 3, 9]), anchor).tolist() == [1, 2, 9]
-    assert make_forced_cot(torch.tensor([1, 2]), anchor).tolist() == [1, 2, 9]

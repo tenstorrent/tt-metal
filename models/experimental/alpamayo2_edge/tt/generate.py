@@ -18,13 +18,7 @@ import torch
 import ttnn
 from models.experimental.alpamayo2_edge.common.config import TokenIds
 from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
-from models.experimental.alpamayo2_edge.common.sampling import (
-    MAX_NEW_TOKENS,
-    TEMPERATURE,
-    TOP_P,
-    find_anchor_offsets,
-    process_logits,
-)
+from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, find_anchor_offsets, sample
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, TtLanguageModel
 from models.tt_dit.utils import tensor
 
@@ -38,19 +32,6 @@ class CotResult:
     # The B-sample cache, positioned at `prefix_length`; owned by the caller, who deallocates it. The expert writes
     # its action rows past the prefix, so the LM cannot decode from it after the flow. None once released.
     cache: AlpamayoCache | None
-
-
-def sample(
-    logits: torch.Tensor,
-    *,
-    tokens: TokenIds,
-    temperature: float = TEMPERATURE,
-    top_p: float = TOP_P,
-    generator: torch.Generator,
-) -> torch.Tensor:
-    """One id per row of the [B, V] raw logits, drawn as the official `generate` draws it."""
-    probs = torch.softmax(process_logits(logits, tokens, temperature, top_p), dim=-1)
-    return torch.multinomial(probs, 1, generator=generator).squeeze(1)
 
 
 # The decode's `nlp_create_qkv_heads_decode` takes at most 32 rows.

@@ -181,12 +181,6 @@ class TtLanguageModel(TransformerEncoder):
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         super()._prepare_torch_state(state)
         drop_unbuilt_layers(state, "layers.", len(self.layers))
-        # A config may leave out the final norm or head; their tensors are not loaded.
-        for key in list(state):
-            if (key.startswith("final_norm.") and self.final_norm is None) or (
-                key.startswith("final_linear.") and self.final_linear is None
-            ):
-                del state[key]
 
     def prefill(
         self,

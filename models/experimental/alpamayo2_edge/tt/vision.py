@@ -39,25 +39,22 @@ def vision_cu_seqlens(grid_thw: torch.Tensor) -> list[int]:
 
 
 def vision_position_embeddings(pos_weight: torch.Tensor, grid_thw: torch.Tensor, merge: int) -> torch.Tensor:
-    """Resize the learned square position grid to each image and pack it in block-major 2x2 order."""
+    """Resize the learned square position grid to each image and pack it in block-major 2x2 order, in fp32."""
     side = int(round(pos_weight.shape[0] ** 0.5))
-    source_dtype = pos_weight.dtype
-    # antialiased bilinear is only implemented for fp32 on CPU
+    # Antialiased bilinear is only implemented for fp32 on CPU.
     grid = pos_weight.reshape(side, side, -1).permute(2, 0, 1).unsqueeze(0).float()
 
     chunks = []
     for t, h, w in grid_thw.tolist():
         resized = F.interpolate(grid, size=(h, w), mode="bilinear", align_corners=False, antialias=True)
-        resized = resized.squeeze(0).permute(1, 2, 0).to(source_dtype)
+        resized = resized.squeeze(0).permute(1, 2, 0)
         resized = resized.reshape(h // merge, merge, w // merge, merge, -1)
         resized = resized.transpose(1, 2).reshape(h * w, -1)
         chunks.append(resized.repeat(t, 1))
     return torch.cat(chunks, dim=0)
 
 
-def identity_rope(
-    n: int, *, device: ttnn.Device, head_dim: int = VisionConfig.hidden // VisionConfig.heads
-) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+def identity_rope(n: int, *, device: ttnn.Device, head_dim: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """`(cos, sin)` = (ones, zeros), shaped like `vision_rope_tensors` for `n` rows: `(n, padded_head_dim)`."""
     padded_head_dim = round_up(head_dim, ttnn.TILE_SIZE)
     cos = bf16_tensor(torch.ones(n, padded_head_dim), device=device)
@@ -80,7 +77,7 @@ class PosEmbedCache:
     def get(self, grid_thw: torch.Tensor) -> ttnn.Tensor:
         key = tuple(map(tuple, grid_thw.tolist()))
         if key not in self._cache:
-            pos = vision_position_embeddings(self._pos_weight.float(), grid_thw, self._merge)
+            pos = vision_position_embeddings(self._pos_weight, grid_thw, self._merge)
             self._cache[key] = bf16_tensor(pos, device=self._device)
         return self._cache[key]
 
@@ -147,7 +144,7 @@ class TtVisionTower(Module):
 
     @staticmethod
     def convert_state(visual: dict, projector: dict) -> dict:
-        """Checkpoint `model.visual.*` / `model.projector.*` tensors -> this module's keys.
+        """Checkpoint `vlm.model.visual.*` / `vlm.model.projector.*` tensors, prefixes stripped -> this module's keys.
 
         The position table is not a device parameter; it feeds `PosEmbedCache` on the host and is skipped here.
         """

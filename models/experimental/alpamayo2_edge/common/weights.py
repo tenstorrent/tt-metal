@@ -59,8 +59,7 @@ def make_random_checkpoint(source_dir: Path, target_dir: Path, *, seed: int = 0)
          "tensors": {name: [safetensors_dtype, shape]}}
 
     `load_weights` draws each tensor from a generator seeded by `seed` and the tensor's name, so the same seed gives
-    the same weights in every process, and the index (hence the golden-cache checkpoint key) is the same in every
-    session. The index differs from the source's, so goldens keyed on the checkpoint do not collide.
+    the same weights in every process.
 
     Every tensor of two or more dims (linear and patch-embedding weights, embedding tables, the lm_head) is normal
     with std fan_in**-0.5, fan_in being the product of its trailing dims; 1D norm gains are 1 + N(0, 0.1²) and biases

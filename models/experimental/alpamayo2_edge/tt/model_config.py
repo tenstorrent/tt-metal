@@ -22,17 +22,17 @@ PROJECTOR_WEIGHT_DTYPE = ttnn.bfloat16
 
 # --- Language model ------------------------------------------------------------------------------------------------
 
-# bf8 (tt_dit's encoder default) holds every LM gate: prefill logits PCC 99.97 %, decode min 99.76 % (README).
+# bf8, tt_dit's encoder default, holds every LM gate (README, "Measured accuracy").
 LM_QKV_DTYPE = LINEAR_DTYPE
 LM_FFN_DTYPE = LINEAR_DTYPE
-# bf8. A bf16 head improves the decode logits but not the argmax agreement, for 1.7 % CoT time and 0.26 GB
-# (README, "Decode quality and the lm_head dtype").
+# bf8. A bf16 head improves the decode logits and removes the one wrong pick that is not a near-tie, for 0.26 GB of
+# DRAM (README, "Decode quality and the lm_head dtype").
 LM_HEAD_DTYPE = LINEAR_DTYPE
 
 # --- Action expert and action projections --------------------------------------------------------------------------
 
-# Their error feeds the 10 Euler steps. bf16 weights and RoPE tables give a per-step velocity PCC >= 99.998 % on the
-# checkpoint; the expert SDPA and the action projections also compute at `accurate_compute_config`.
+# Their error feeds the 10 Euler steps, so the weights and RoPE tables are bf16, and the expert SDPA and the action
+# projections compute at `accurate_compute_config`.
 EXPERT_WEIGHT_DTYPE = ttnn.bfloat16
 EXPERT_ROPE_DTYPE = ttnn.bfloat16
 ACTION_WEIGHT_DTYPE = ttnn.bfloat16

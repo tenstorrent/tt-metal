@@ -85,9 +85,8 @@ whole `infer` (vision, prefill, the 6-token CoT, the 10-step flow and the trajec
 over 3 runs (p50 1664 ms, 0.60 FPS).
 
 Not optimized yet. With a long CoT the decode dominates. Full depth, warm, one sample, teacher-forced 128-token
-CoT: vision 0.43 s, CoT 7.66 s, flow
-0.66 s, 8.7 s in total. Decode runs untraced, at about 60 ms per step including the logits readback and host
-sampling.
+CoT, on an idle host: vision 0.43 s, CoT 7.16 s, flow 0.66 s, 8.3 s in total. Decode runs untraced, at about 55 ms
+per step including the logits readback and host sampling.
 
 ## Testing
 
@@ -107,16 +106,16 @@ HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s \
 - `pcc/test_text.py`: the LM's ReLU² FFN, layer 0, prefill logits and K/V, cache sizing and the lm_head dtype.
 - `pcc/test_decode.py`: a 128-step teacher-forced decode.
 - `pcc/test_expert.py`: expert layer 0 and the 28-layer stack over the official prefix cache.
-- `pcc/test_action.py`: the in-proj, the velocity at each of the 10 official steps' inputs, the 10-step flow,
-  and the official flow's sensitivity (host only).
+- `pcc/test_action.py`: the in-proj, the velocity at each of the 10 official steps' inputs, and the 10-step flow.
 - `e2e/test_e2e.py`: the full pipeline: teacher-forced, free-running and two samples; the lm_head dtype
   measurement runs only with `ALPAMAYO_MEASURE=1`.
 - Host only: `test_official_ports.py` (the host code ported from the official package, against the capture: CoT
-  sampling, the expert's positions and mask, the action decoder); `test_config.py`, `test_inputs.py` and
-  `test_forced_cot.py` (config, the prepared inputs and their file, forced CoT); `test_generate_host.py` (CoT loop
-  stop logic and host sampling); `test_random_checkpoint.py` (the random-weight checkpoint).
+  sampling, the Euler integrator, the expert's positions, the action decoder); `test_config.py`, `test_inputs.py`,
+  `test_samples.py` and `test_forced_cot.py` (config, the prepared inputs and their file, the demo's frame reader,
+  forced CoT); `test_generate_host.py` (CoT loop stop logic, cache sizing and host sampling);
+  `test_random_checkpoint.py` (the random-weight checkpoint).
 
-The teacher-forced tests force the same 128-token CoT (`tests/forced_cot.py`: 127 tokens of driving text and
+The teacher-forced tests force the same 128-token CoT (`validation/forced_cot.py`: 127 tokens of driving text and
 the anchor) and the same flow noise through the TT path and the official model. The input is
 `synthetic_sample(0)`: 22 uniform-noise frames and a straight 10 m/s history, with S = 3256 prompt tokens and a
 3384-row prefix for the expert.
@@ -128,12 +127,13 @@ package declares Python 3.12, numpy 2 and torch 2.8, which tt-metal's environmen
 enters it. `validation/capture_official.py` runs the official `inference.predict` with the CoT teacher-forced on
 two samples, and the official modules on seeded inputs for the single-block tests, for the checkpoint and the
 random weights, at full depth and at one layer. It writes `.pt` files and a `manifest.json` with every file's
-SHA256; `tests/capture.py` pins the manifest's SHA256 and checks each file before the tests read it.
+SHA256; `validation/cases.py` pins the manifest's SHA256, and each file is checked before the tests or the demo's
+`--synthetic` run read it. The capture takes about 35 minutes of CPU time.
 
 ```sh
 uv venv --python 3.12 $VENV_DIR/alpamayo-official
 uv pip install --python $VENV_DIR/alpamayo-official/bin/python \
-    -r models/experimental/alpamayo2_edge/requirements-reference.txt
+    -r models/experimental/alpamayo2_edge/requirements-capture.txt
 HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 $VENV_DIR/alpamayo-official/bin/python \
     -m models.experimental.alpamayo2_edge.validation.capture_official --out /path/to/official-capture-20261201
 ```
@@ -141,16 +141,15 @@ HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 $VENV_DIR/alpamayo-official/bin/python
 The capture is a maintainer-provisioned asset, by default at
 `/mnt/MLPerf/tt_dnn-models/nvidia/Alpamayo2-Edge/official-capture-20261201` (`validation/cases.py`);
 `ALPAMAYO_CAPTURE` points elsewhere. Without it the tests that need it skip; with
-`ALPAMAYO_REQUIRE_DEVICE_TESTS=1`, as in CI, they fail. A capture other than the pinned one always fails. It takes
-about 35 minutes of CPU time.
+`ALPAMAYO_REQUIRE_DEVICE_TESTS=1`, as in CI, they fail. A capture other than the pinned one always fails.
 
 Every weight-dependent test under `tests/pcc/` runs twice: on the checkpoint and on seeded random weights of the
 same names and shapes (`common/weights.py` `make_random_checkpoint`); `-k checkpoint` or `-k random` selects
 one. Random weights put the activations in a different distribution than the trained ones, so a numerics problem
 the trained weights happen to hide shows up in one of the two. The random checkpoint holds only an index;
 `load_weights` draws each tensor from a generator seeded by the seed and the tensor name, so nothing large is
-written. The 10-step flow test skips on random weights: their flow is chaotic. `test_flow_sensitivity` shows it
-on the official model alone: 0.4 % of seeded noise on each step's velocity moves the 10-step actions to PCC 0.989 on
+written. The 10-step flow test skips on random weights: their flow is chaotic. The capture checks it on the
+official model alone: 0.4 % of seeded noise on each step's velocity moves the 10-step actions to PCC 0.989 on
 random weights and 0.99997 on the checkpoint. The per-step velocity test covers the flow on random weights
 instead. The end-to-end tests use the checkpoint only: their trajectory gate needs the trained flow, and sampling
 from random weights picks the CoT anchor with a chance of about one in the vocabulary size per step.
@@ -219,8 +218,8 @@ with the same CoT and noise, always occurs at the last waypoint:
 | End to end, B = 2, samples 0 / 1 | 5.77 cm / 1.62 cm |
 | Expert + flow only, over the official prefix | 5.13 cm |
 
-The end-to-end tests assert a max error below **0.13 m**, about twice the worst error measured
-when the bound was set (6.4 cm), rounded.
+The end-to-end tests assert a max error below **0.13 m**: about twice the 6.4 cm worst error of an earlier
+measurement, rounded.
 
 **Decode quality and the lm_head dtype.** These numbers are from the 128-step teacher-forced run, end
 to end. KL is KL(softmax(official / 0.6) ‖ softmax(tt / 0.6)), averaged over the steps. CoT time is warm
@@ -250,20 +249,23 @@ measure.
 
 ```
 models/experimental/alpamayo2_edge/
-├── common/                     # Checkpoint config and weights, the prepared-inputs format; host code ported from
-│                               # the official package: CoT sampling and the action path's host math
+├── common/                     # Checkpoint config and weights, the prepared-inputs file format; host code ported
+│                               # from the official package: CoT sampling and the action path's host math
 ├── demo/                       # demo.py: camera frames or a synthetic smoke input -> CoT and 64 waypoints
 ├── tests/                      # Host tests, and the replay of the official capture
 │   ├── e2e/                    # The full pipeline against the official capture
 │   └── pcc/                    # Per block: vision, LM prefill and decode, expert, action
 ├── tt/                         # TTNN implementation; model_config.py holds the weight dtypes and fidelities
-├── validation/                 # Runs in the capture environment: the official capture and the demo's input preparation
-└── requirements-reference.txt  # The capture's Python 3.12 environment: the official package and its stack
+├── validation/                 # The official capture and the demo's input preparation, which run in the capture
+│                               # environment; the official model's loading and input preparation (official.py),
+│                               # the synthetic sample and frame reader (samples.py), the forced CoT (forced_cot.py),
+│                               # and what the capture holds (cases.py, manifest.py), shared with the tests
+└── requirements-capture.txt    # The capture's Python 3.12 environment: the official package and its stack
 ```
 
 ## Model Structure
 
-The official model (`validation/capture_official.py` `load_official`, full depth), as `print(model)` shows it through
+The official model (`validation/official.py` `load_official`, full depth), as `print(model)` shows it through
 [tt-shield's torch-inspect](https://github.com/tenstorrent/tt-shield/tree/main/torch-inspect), the repeated layers
 folded.
 
@@ -402,7 +404,8 @@ revision:
 - **Decode is untraced.** No performance work has been done yet.
 - **Inputs are synthetic only:** uniform-noise frames and a straight history. Driving quality (minADE)
   is not measured. Which permissively licensed driving dataset to use for it is still open.
-- **Weights:** the vision tower and projector linears are bf16 (the tt_dit `Linear` default). The LM
+- **Weights:** the vision tower linears are bf16 (the tt_dit `Linear` default), the projector's too
+  (`PROJECTOR_WEIGHT_DTYPE`). The LM
   linears are bf8 (the tt_dit encoder default). The expert and the action projections are bf16.
   `tt/model_config.py` holds the choices the port can change.
 

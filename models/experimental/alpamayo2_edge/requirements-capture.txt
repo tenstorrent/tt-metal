@@ -1,0 +1,8 @@
+# Capture environment only: Python 3.12, CPU. Not installed in tt-metal's environment or in CI; it runs
+# validation/capture_official.py, which writes the official outputs the TT tests replay, and
+# validation/prepare_inputs.py, which prepares the demo's inputs.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.8.0
+torchvision==0.23.0
+transformers==5.17.0
+alpamayo2-edge @ git+https://github.com/NVlabs/alpamayo2-edge@02f55a7aeabc1a2b9f7a80445c08e40bddc89f5e

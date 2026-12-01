@@ -80,7 +80,7 @@ def make_expert_frame(
         raise ValueError(msg)
 
     rope_deltas = inp.rope_deltas.repeat_interleave(batch, dim=0)
-    positions = expert_position_ids(cot.offsets, rope_deltas, n_waypoints)[0]
+    positions = expert_position_ids(cot.offsets, rope_deltas, n_waypoints)
     rope = RotaryEmbedding(head_size=ecfg.head_dim, config=RopeConfig(theta=ecfg.rope_theta))
     cos, sin = rope.forward(
         tensor.from_torch(positions.float(), device=device, dtype=ttnn.float32), dtype=EXPERT_ROPE_DTYPE
@@ -134,15 +134,6 @@ class TtExpertAttention(Module):
         batch, seq, _ = x.shape
         k_cache, v_cache = layer_kv
         kv_len = frame.p_pad + seq
-        if (frame.mask.shape[2], frame.mask.shape[3]) != (seq, kv_len):
-            msg = f"the frame mask {tuple(frame.mask.shape)} is not for {seq} action tokens after row {frame.p_pad}"
-            raise ValueError(msg)
-        if k_cache.shape[0] != batch or k_cache.shape[1] != self.num_kv_heads or k_cache.shape[3] != self.head_dim:
-            msg = f"cache {tuple(k_cache.shape)} does not match {batch} sequences of {self.num_kv_heads} KV heads"
-            raise ValueError(msg)
-        if kv_len > k_cache.shape[2]:
-            msg = f"a {k_cache.shape[2]}-row cache cannot hold {seq} rows after row {frame.p_pad}"
-            raise ValueError(msg)
 
         qkv = self.qkv.forward(x)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
@@ -196,14 +187,8 @@ class TtExpertLayer(Module):
 
 
 class TtExpert(Module):
-    def __init__(self, ecfg: TextConfig, *, device: ttnn.Device, lm_num_layers: int) -> None:
+    def __init__(self, ecfg: TextConfig, *, device: ttnn.Device) -> None:
         super().__init__()
-        # Expert layer i attends over LM layer i's cache, so the depths must agree.
-        if ecfg.layers != lm_num_layers:
-            msg = (
-                f"expert has {ecfg.layers} layers but the LM has {lm_num_layers}; each expert layer needs its LM cache"
-            )
-            raise ValueError(msg)
         ctx = single_device_ctx(device)
         self.layers = ModuleList(TtExpertLayer(ecfg, device=device) for _ in range(ecfg.layers))
         self.final_norm = TransformerRmsNorm(ecfg.hidden, eps=ecfg.eps, ctx=ctx)

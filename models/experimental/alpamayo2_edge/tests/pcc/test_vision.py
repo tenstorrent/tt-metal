@@ -54,7 +54,7 @@ def test_vision_block(device, cfg, visual_weights, projector_weights, blocks):
     tower = _tt_tower(replace(cfg.vision, layers=1), cfg.projector, visual_weights, projector_weights, device)
     out = tower.blocks[0].forward(
         tensor.bf16_tensor(golden["x"], device=device),
-        pos_embeds=identity_rope(rows, device=device),
+        pos_embeds=identity_rope(rows, device=device, head_dim=tower.head_dim),
         cu_seqlens=list(cases.BLOCK_CU_SEQLENS),
     )
     assert_quality(golden["out"], tensor.to_torch(out), pcc=PCC)

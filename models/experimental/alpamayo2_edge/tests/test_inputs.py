@@ -4,15 +4,22 @@
 
 """The prepared-inputs file the demo reads and the capture stores."""
 
+from dataclasses import fields
+
 import torch
 
-from models.experimental.alpamayo2_edge.common.inputs import inputs_from, load_inputs, save_inputs
-from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.validation import cases
+from models.experimental.alpamayo2_edge.common.inputs import ModelInputs, inputs_from, load_inputs, save_inputs
+
+
+def _inputs() -> ModelInputs:
+    """Every field filled with seeded values of a distinct shape, so a swapped or dropped field shows."""
+    generator = torch.Generator().manual_seed(0)
+    shapes = {name.name: (2 + index, 3) for index, name in enumerate(fields(ModelInputs))}
+    return ModelInputs(**{name: torch.randn(shape, generator=generator) for name, shape in shapes.items()})
 
 
 def test_inputs_file_round_trip(tmp_path):
-    inputs = inputs_from(load(cases.INPUTS)["16x9"])
+    inputs = _inputs()
     save_inputs(inputs, tmp_path / "inputs.pt")
     loaded = load_inputs(tmp_path / "inputs.pt")
     for name, value in vars(inputs).items():
@@ -20,7 +27,7 @@ def test_inputs_file_round_trip(tmp_path):
 
 
 def test_inputs_from_rejects_missing_fields(expect_error):
-    fields = dict(load(cases.INPUTS)["16x9"])
-    del fields["rope_deltas"]
+    data = vars(_inputs())
+    del data["rope_deltas"]
     with expect_error(ValueError, "exactly the fields"):
-        inputs_from(fields)
+        inputs_from(data)
