@@ -1,0 +1,36 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [
+  "the fork's kernels are read from build_Release/libexec (installed copy): a kernel-only fork edit needs `cmake --build build --target install` before a device run"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: three race drains copied from main (router_compute.cpp, down_core_writer.cpp, y_row_major.hpp)"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.3",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T02:07:16",
+  "head": "8f88ef30b0b",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.3.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.3_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.5a.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.3.fix.1.json",
+   "ttnn/ttnn/bringup/moe_block_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/down_core_writer.cpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/device/kernels/y_row_major.hpp",
+   "ttnn/ttnn/bringup/moe_block_ttnn/moe_head/device/kernels/compute/router_compute.cpp"
+  ]
+ }
+}

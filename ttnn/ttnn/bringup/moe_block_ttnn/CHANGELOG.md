@@ -107,3 +107,19 @@ clash with the stock ops); flat_routed_expert_weights.py binds `ttnn._ttnn.opera
 - Needed by: deepseek_v41_flash_d_p PB.7 (Setting MOE_HEAD_ORDER=free sets both options)
 - Files: common/{moe_block_config.hpp,common_nanobind.cpp}, moe_head/moe_head.cpp, moe_head/device/{head_plan.hpp,
   head_router_program.cpp,kernels/head_named_args.hpp,kernels/compute/router_compute.cpp}
+
+### main's MoE race fixes cherry-picked: router packer drain (#67047) + two NoC write-cmd-buffer drains (2026-12-01, deepseek_v41_flash_d_p P1.3)
+- What: no option (a race fix, always on). router_compute.cpp: after `cb_push_back(cb_best)` PACK drains the packer
+  (`TTI_STALLWAIT(STALL_PACK, PACK)` + `tensix_sync`) before it signals BRISC / NCRISC / MATH and reads cb_best itself
+  (main 7e66f54c54a, #67047). down_core_writer.cpp: the h forward waits `noc_cmd_buf_ready(write_cmd_buf)` before
+  polling a transaction id's flush; y_row_major.hpp `retire()`: the same before the landed-count / page-free check
+  (main's flat kernels at origin/main, `ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert`).
+- Why: the router's row builders read cb_best with plain loads while the push was still queued behind the packer
+  (stale expert id -> wrong score; Kimi-K3 nondeterminism on main); a trid reads "done" while its last write still sits
+  in the command buffer, so the successor / combine could read a partial h or y row.
+- Measured (8x4, resident runner): models/demos/deepseek_v41_flash_d_p/tests/test_moe_head_scatter_columns.py
+  (this model's dims, 2048 / 8192): determinism 0.0, PCC 0.999575 / 0.999560 / 0.999556 as before; moved rows as before.
+  Cores unchanged (no program change).
+- Needed by: deepseek_v41_flash_d_p P1.3 (owner Phase 1: up to date with main)
+- Files: moe_head/device/kernels/compute/router_compute.cpp, flat_routed_expert/device/kernels/{down_core_writer.cpp,
+  y_row_major.hpp}

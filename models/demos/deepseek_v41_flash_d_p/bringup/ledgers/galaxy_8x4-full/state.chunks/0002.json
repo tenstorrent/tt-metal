@@ -1364,8 +1364,27 @@
   "waiting": null
  },
  "P1.3": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "628f0d7f358fe3d2f590d08789272f6c76673794",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "60494a41-4aa5-44df-aba3-71905ba077c7"
+  },
+  "attempt": 1,
   "attempts": 0,
-  "duration_s": 4.2,
+  "duration_s": 3.5,
   "history": [
    {
     "reused": [
@@ -1399,12 +1418,26 @@
    {
     "status": "RESET",
     "t": "2026-12-01T01:41:11"
+   },
+   {
+    "reused": [
+     "P1.3#test_determinism",
+     "P1.3#test_cross_branch",
+     "P1.3#test_packed_fast_tier",
+     "P1.3#test_skip_positions",
+     "P1.3#test_packed_walls",
+     "P1.3#test_no_rebuild"
+    ],
+    "s": 3.5,
+    "status": "PASS",
+    "t": "2026-12-01T02:07:25"
    }
   ],
-  "last_run": "2026-12-01T01:31:38",
+  "last_run": "2026-12-01T02:07:22",
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.3.log",
   "rc": 0,
   "reason": [],
+  "role": "fix",
   "stamp": {
    "reused": [
     "P1.3#test_determinism",
@@ -1415,16 +1448,16 @@
     "P1.3#test_no_rebuild"
    ],
    "units": {
-    "P1.3#test_cross_branch": "9c297620431e947f",
-    "P1.3#test_determinism": "1f23249957fa2a74",
-    "P1.3#test_no_rebuild": "6e7740791cd5e70f",
-    "P1.3#test_packed_fast_tier": "9ed17a7502f336d5",
-    "P1.3#test_packed_walls": "0a1db7d3f4b98785",
-    "P1.3#test_skip_positions": "44142fd32f104d94"
+    "P1.3#test_cross_branch": "eb705097779ba73c",
+    "P1.3#test_determinism": "7d96cbfff7410b50",
+    "P1.3#test_no_rebuild": "ee26fb4d31b8ec5f",
+    "P1.3#test_packed_fast_tier": "42af1198334a7d54",
+    "P1.3#test_packed_walls": "8e253500be839ba3",
+    "P1.3#test_skip_positions": "44b394f42c2d4130"
    }
   },
-  "started": "2026-12-01T01:31:34",
-  "status": "TODO",
+  "started": "2026-12-01T02:07:18",
+  "status": "PASS",
   "units": {
    "P1.3#test_cross_branch": "PASS",
    "P1.3#test_determinism": "PASS",
@@ -1432,7 +1465,8 @@
    "P1.3#test_packed_fast_tier": "PASS",
    "P1.3#test_packed_walls": "PASS",
    "P1.3#test_skip_positions": "PASS"
-  }
+  },
+  "waiting": null
  },
  "P1.4": {
   "attempts": 0,
