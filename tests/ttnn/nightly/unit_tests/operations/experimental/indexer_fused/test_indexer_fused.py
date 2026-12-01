@@ -8,6 +8,8 @@
   q, head weights and the index-cache rows written, every other cache slot and layer untouched.
 - test_ring_mock: a TP group of all the box's devices (Ring and Linear) on a box without wrap links, opened as 1xN /
   Nx1 under FABRIC_2D_TORUS_XY (the production TP group of 4 on a QuietBox 2).
+- test_production_payload: each model's production cell at its production fabric packet payload (Kimi K3.1's splits
+  every k entry into two packets; the other tests run at the arch maximum, one packet per entry).
 - Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
   determinism, and a captured trace replayed over the chunk schedule.
 """
@@ -20,6 +22,7 @@ import pytest
 import torch
 import ttnn
 
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
     NUM_LAYERS,
     NUM_USERS,
@@ -132,6 +135,50 @@ def _ring_mock_cells():
 @pytest.mark.parametrize("mesh_shape,inputs,axes", _ring_mock_cells())
 def test_ring_mock(mesh_shape, inputs, axes, mesh_device):
     assert tuple(mesh_device.shape) == tuple(mesh_shape)
+    run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
+
+
+def _production_payload_cells():
+    """Each model's production cell (bfloat8_b weights, fp32 DEST, 2 links, a TP ring of 4 where the box closes one)
+    at its production fabric payload: Kimi K3.1's 7,168 B splits each 8 KB k entry into two packets."""
+    meshes = [(None, sp_axis) for sp_axis in (0, 1)] + [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()]
+    cases = []
+    for model, (inputs, variant) in zip(("kimi_k3_1", "glm_5_3"), _RING_MOCK_CASES):
+        for topology in (ttnn.Topology.Ring, ttnn.Topology.Linear):
+            found = None
+            for mesh_shape, sp_axis in meshes:
+                axes = {
+                    "dtype": ttnn.bfloat16,
+                    "weight_dtype": ttnn.bfloat8_b,
+                    "layout": ttnn.TILE_LAYOUT,
+                    "variant": variant,
+                    "fp32_dest_acc_en": True,
+                    "sp_axis": sp_axis,
+                    "topology": topology,
+                    "num_links": 2,
+                }
+                if cell_feasible(inputs, axes, mesh_shape) is None:
+                    found = (mesh_shape, axes)
+                    break
+            if found is not None:
+                mesh_shape, axes = found
+                shape_id = "system" if mesh_shape is None else f"{mesh_shape[0]}x{mesh_shape[1]}"
+                cases.append(
+                    pytest.param(
+                        mesh_shape,
+                        model_fabric_payload(model),
+                        inputs,
+                        axes,
+                        id=f"{model}-{shape_id}-{_axes_id(axes)}",
+                    )
+                )
+                break
+    return cases
+
+
+@pytest.mark.parametrize("mesh_shape,fabric_payload,inputs,axes", _production_payload_cells())
+def test_production_payload(mesh_shape, fabric_payload, inputs, axes, mesh_device):
+    assert ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes() == fabric_payload
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
 
 

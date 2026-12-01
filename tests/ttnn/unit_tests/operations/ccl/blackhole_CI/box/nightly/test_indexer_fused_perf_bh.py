@@ -5,7 +5,7 @@
 
 The sparse MLA indexer stem of Kimi K3.1 (NoPE) and GLM-5.3 (interleaved RoPE + Hadamard) at production precision
 (bfloat8_b wk / wq_b, HiFi2, fp32 DEST), 640 rows per device, the whole box as the production TP ring of 4 (1x4 under
-FABRIC_2D_TORUS_XY, 2 links). Each case: an eager call (compile; outputs and cache write checked), one traced call, one
+FABRIC_2D_TORUS_XY, 2 links), the fabric opened at each model's production packet payload. Each case: an eager call (compile; outputs and cache write checked), one traced call, one
 discarded replay, then REPLAYS back-to-back replays in one real-time profiler window; the gate is the median device
 time of the op's program (the slowest device per replay) within +/- MARGIN of the case's expected time. A case faster
 than the band fails too: update its number, so the gate stays tight.
@@ -18,6 +18,7 @@ from loguru import logger
 
 import ttnn
 from models.common.ci_failure import assert_perf_gate
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import IndexerCase
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
@@ -28,22 +29,22 @@ TRACE_REGION_BYTES = 1 << 20
 MESH = (1, 4)
 KERNELS = "experimental/indexer_fused/device/kernels/"
 
-# name: (per-device (hidden_states, wq_b) shapes, variant)
+# name: (per-device (hidden_states, wq_b) shapes, variant, model)
 PERF_CASES = {
-    "kimi_k31": (((1, 1, 640, 1792), (1536, 4096)), "nope"),
-    "glm_53": (((1, 1, 640, 1536), (2048, 4096)), "rope_hadamard"),
+    "kimi_k31": (((1, 1, 640, 1792), (1536, 4096)), "nope", "kimi_k3_1"),
+    "glm_53": (((1, 1, 640, 1536), (2048, 4096)), "rope_hadamard", "glm_5_3"),
 }
 
 # Expected device time [ns] per case: CI QuietBox 2 (BH ccl nightly tests), medians of back-to-back traced replays.
 EXPECTED_NS = {
-    "kimi_k31": 29_700,
-    "glm_53": 50_900,
+    "kimi_k31": None,
+    "glm_53": None,
 }
 
 
-def perf_device_params():
+def perf_device_params(model):
     router = ttnn._ttnn.fabric.FabricRouterConfig()
-    router.max_packet_payload_size_bytes = 14 * 1024 + 64  # the production Blackhole payload
+    router.max_packet_payload_size_bytes = model_fabric_payload(model)
     return {
         "fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
         "fabric_router_config": router,
@@ -91,12 +92,19 @@ def traced_device_ns(mesh_device, run_once):
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("LLK asserts perturb kernel timing; perf checks are not meaningful with them.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
-@pytest.mark.parametrize("device_params", [perf_device_params()], indirect=True)
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
-@pytest.mark.parametrize("case_name", PERF_CASES.keys())
+@pytest.mark.parametrize(
+    "case_name, device_params",
+    [pytest.param(name, perf_device_params(case[2]), id=name) for name, case in PERF_CASES.items()],
+    indirect=["device_params"],
+)
 def test_indexer_fused_perf(mesh_device, case_name):
     require_realtime_profiler("indexer_fused perf checks")
-    inputs, variant = PERF_CASES[case_name]
+    inputs, variant, model = PERF_CASES[case_name]
+    payload = ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes()
+    assert payload == model_fabric_payload(
+        model
+    ), f"fabric opened at {payload} B, {model} runs at {model_fabric_payload(model)} B"
     case = IndexerCase(
         inputs,
         dtype=ttnn.bfloat16,
@@ -129,7 +137,7 @@ def test_indexer_fused_perf(mesh_device, case_name):
     logger.info(
         f"INDEXER-FUSED-PERF {label}: median {median_ns / 1e3:.2f} us over {REPLAYS} replays "
         f"(min {min(durations) / 1e3:.2f}, max {max(durations) / 1e3:.2f}), expected "
-        f"{'none' if expected_ns is None else f'{expected_ns / 1e3:.2f} us'}"
+        f"{'none' if expected_ns is None else f'{expected_ns / 1e3:.2f} us'}, fabric payload {payload} B"
     )
     assert expected_ns is not None, f"{label}: no expected device time yet; measured {median_ns:.0f} ns"
     lower, upper = expected_ns * (1 - MARGIN), expected_ns * (1 + MARGIN)

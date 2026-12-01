@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """mesh_device for the indexer_fused tests: the system mesh (or a test's pinned `mesh_shape`) opened under
-FABRIC_2D_TORUS_XY with the models' fabric router config, kept open across tests of the same shape. The tests are
-reordered by mesh shape so each shape opens once.
+FABRIC_2D_TORUS_XY at the models' largest fabric packet payload (or a test's `fabric_payload`), kept open across tests
+of the same mesh. The tests are reordered by mesh shape and payload so each opens once.
 """
 
 import os
@@ -31,6 +31,14 @@ def _trace_region_of(item_or_request):
     return TRACE_REGION_SIZE if node.get_closest_marker("trace_region") is not None else 0
 
 
+def _payload_of(item_or_request):
+    """The fabric max packet payload a test opens with: its `fabric_payload` parameter, else the arch maximum."""
+    callspec = getattr(getattr(item_or_request, "node", item_or_request), "callspec", None)
+    params = callspec.params if callspec is not None else {}
+    payload = params.get("fabric_payload")
+    return payload if isinstance(payload, int) else max_payload()
+
+
 def _mesh_shape_of(item_or_request):
     """The mesh shape a test opens: the system mesh, unless it pins `mesh_shape` (the ring-mock cases)."""
     callspec = getattr(getattr(item_or_request, "node", item_or_request), "callspec", None)
@@ -47,16 +55,22 @@ def pytest_collection_modifyitems(items):
     # Group this directory's items by mesh shape (stable, so order within a group is kept). Items from
     # other directories keep their positions.
     slots = [i for i, item in enumerate(items) if str(item.path).startswith(_HERE)]
-    mine = sorted((items[i] for i in slots), key=lambda item: (_mesh_shape_of(item), _trace_region_of(item)))
+    mine = sorted(
+        (items[i] for i in slots), key=lambda item: (_mesh_shape_of(item), _payload_of(item), _trace_region_of(item))
+    )
     for i, item in zip(slots, mine):
         items[i] = item
 
 
-def production_router_config():
-    """The fabric router config the models run with: max packet payload 14 KiB (Blackhole) / 7 KiB (Wormhole) + 64 B
-    routing info — models/demos/deepseek_v3_d_p/tt/moe/init_helpers.py get_max_payload_size()."""
+def max_payload():
+    """The arch maximum the models allow: 14 KiB (Blackhole) / 7 KiB (Wormhole) + 64 B routing info —
+    models/demos/deepseek_v3_d_p/tt/moe/init_helpers.py get_max_payload_size()."""
+    return (14 if "blackhole" in ttnn.get_arch_name() else 7) * 1024 + 64
+
+
+def router_config(payload):
     cfg = ttnn._ttnn.fabric.FabricRouterConfig()
-    cfg.max_packet_payload_size_bytes = (14 if "blackhole" in ttnn.get_arch_name() else 7) * 1024 + 64
+    cfg.max_packet_payload_size_bytes = payload
     return cfg
 
 
@@ -64,13 +78,16 @@ class _FabricMeshCache:
     def __init__(self):
         self.mesh_shape = None
         self.trace_region_size = 0
+        self.payload = None
         self.mesh = None
         self.fabric_open = False
 
-    def get(self, mesh_shape=None, trace_region_size=0):
+    def get(self, mesh_shape=None, trace_region_size=0, payload=None):
         """`trace_region_size` > 0 reserves a trace region (the trace-replay test); the other tests open without one."""
         mesh_shape = tuple(mesh_shape or system_mesh_shape())
-        if self.mesh is not None and (self.mesh_shape, self.trace_region_size) == (mesh_shape, trace_region_size):
+        payload = payload or max_payload()
+        key = (mesh_shape, trace_region_size, payload)
+        if self.mesh is not None and (self.mesh_shape, self.trace_region_size, self.payload) == key:
             return self.mesh
         self.close()
         from tt_py_test_utils_common.device_params import get_updated_device_params
@@ -82,7 +99,7 @@ class _FabricMeshCache:
             ttnn.FabricTensixConfig.DISABLED,
             ttnn.FabricUDMMode.DISABLED,
             ttnn.FabricManagerMode.DEFAULT,
-            production_router_config(),
+            router_config(payload),
         )
         self.fabric_open = True
         # get_updated_device_params only reads fabric_config (Blackhole dispatch-axis choice); open_mesh_device
@@ -92,7 +109,7 @@ class _FabricMeshCache:
         if trace_region_size:
             device_params["trace_region_size"] = trace_region_size
         self.mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*mesh_shape), **device_params)
-        self.mesh_shape, self.trace_region_size = mesh_shape, trace_region_size
+        self.mesh_shape, self.trace_region_size, self.payload = key
         return self.mesh
 
     def close(self):
@@ -103,6 +120,7 @@ class _FabricMeshCache:
             self.mesh = None
             self.mesh_shape = None
             self.trace_region_size = 0
+            self.payload = None
         if self.fabric_open:
             ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
             self.fabric_open = False
@@ -113,7 +131,9 @@ _CACHE = _FabricMeshCache()
 
 @pytest.fixture
 def mesh_device(request):
-    return _CACHE.get(_mesh_shape_of(request), trace_region_size=_trace_region_of(request))
+    return _CACHE.get(
+        _mesh_shape_of(request), trace_region_size=_trace_region_of(request), payload=_payload_of(request)
+    )
 
 
 def pytest_runtest_teardown(item, nextitem):
