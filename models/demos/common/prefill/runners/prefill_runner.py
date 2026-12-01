@@ -166,7 +166,13 @@ assert MTP_DECODE_LEVELS == MTP_LEVELS or (
 NUM_MTP_TOKENS = num_mtp_tokens(MTP_LEVELS)
 TOKEN_ID_BYTES = 4
 _MTP_PAD_AS_INT32 = MTP_PAD_TOKEN_ID - (1 << 32)
-CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS)
+# Ids of the prompt before each chunk in its H2D record (tt-d-gen's prefill_token_window; prefill_chunk.py). A model
+# whose layers hash recent token ids (DeepSeek-V4.1's Engram layers: 3) takes them as prefill_chunk(prev_token_ids=).
+TOKEN_WINDOW = int(os.environ.get("PREFILL_TOKEN_WINDOW", 0))
+# [MATCH WORKER] replay_window != 0: every record carries the slot's cached_prefix word (prefill_chunk.py), which the
+# runner hands the model as ``global_write_start``.
+CACHED_PREFIX = int(os.environ.get("PREFILL_CACHED_PREFIX", 0)) != 0
+CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, TOKEN_WINDOW, CACHED_PREFIX)
 
 D2D_METADATA_SIZE_BYTES = CHUNK_METADATA_SIZE_BYTES + (4 if MTP_LEVELS else 0)
 # The D2D FIFO must hold the L1-aligned metadata: 256 B, grown in 256 B steps for a wide packed forward.
@@ -242,9 +248,22 @@ def _handle_sigterm(signum, frame):
 
 def _meta_from_words(words) -> dict:
     """Chunk 0 as slot_id / actual_start / actual_end (sentinels, MTP, logs), plus all FORWARD_CHUNKS chunks."""
-    chunks = decode_forward_metadata(words, FORWARD_CHUNKS)
+    chunks = decode_forward_metadata(words, FORWARD_CHUNKS, TOKEN_WINDOW, CACHED_PREFIX)
     head = chunks[0]
-    return {"slot_id": head.slot_id, "actual_start": head.actual_start, "actual_end": head.actual_end, "chunks": chunks}
+    return {
+        "slot_id": head.slot_id,
+        "actual_start": head.actual_start,
+        "actual_end": head.actual_end,
+        "prev_ids": head.prev_ids,
+        "cached_prefix": head.cached_prefix,
+        "chunks": chunks,
+    }
+
+
+def _replay_kwargs(cached_prefix: int) -> dict:
+    """``PREFILL_CACHED_PREFIX=1``: the record's cached_prefix word is the slot's resident prefix; a chunk starting
+    below it recomputes those positions without rewriting what is cached (the model's ``global_write_start``)."""
+    return {"global_write_start": cached_prefix} if CACHED_PREFIX else {}
 
 
 def _decode_metadata(metadata_msg: ttnn.Tensor, with_provided_levels: bool = False) -> dict:
@@ -504,7 +523,7 @@ def _d2d_recv(inbound, sockets, stage_metadata=None) -> tuple:
 
 
 def _metadata_record_words(meta: dict) -> torch.Tensor:
-    words = forward_metadata_words(meta["chunks"], FORWARD_CHUNKS)
+    words = forward_metadata_words(meta["chunks"], FORWARD_CHUNKS, TOKEN_WINDOW, CACHED_PREFIX)
     if MTP_LEVELS:
         words.append(int(meta["provided_levels"]))
     return torch.tensor(words, dtype=torch.int32).reshape(1, 1, 1, -1)
@@ -588,7 +607,10 @@ def _forward_shutdown(
         mesh_mapper=ttnn.create_mesh_mapper(dev, D2D_MAPPER_CONFIG),
     )
     extras = [ttnn.zeros_like(b) for b in d2d_out.get_backing_tensors()[1:]]
-    sentinel = {**_meta_from_words(sentinel_words(SHUTDOWN_METADATA_WORD, FORWARD_CHUNKS)), "provided_levels": 0}
+    sentinel = {
+        **_meta_from_words(sentinel_words(SHUTDOWN_METADATA_WORD, FORWARD_CHUNKS, TOKEN_WINDOW, CACHED_PREFIX)),
+        "provided_levels": 0,
+    }
     _d2d_send(d2d_out, [dummy, *extras], rank, sentinel)
     d2d_out.release_fabric_links()
     logger.info(f"[pp rank {rank}] forwarded SHUTDOWN sentinel to rank {rank + 1}")
@@ -598,7 +620,9 @@ def _forward_send_warmup(runtime, outbound: D2DBoundary, rank: int, send_indices
     """Compile the traced send before this rank's capture; the next rank drops the record."""
     d2d_out = outbound.activation
     get_inputs = getattr(runtime, "send_warmup_inputs", None)
-    words = tuple(sentinel_words(WARMUP_METADATA_WORD, FORWARD_CHUNKS)) + ((0,) if MTP_LEVELS else ())
+    words = tuple(sentinel_words(WARMUP_METADATA_WORD, FORWARD_CHUNKS, TOKEN_WINDOW, CACHED_PREFIX)) + (
+        (0,) if MTP_LEVELS else ()
+    )
     inputs = get_inputs(words) if get_inputs is not None else None
     if inputs is None:
         return
@@ -764,7 +788,8 @@ class PerChunkBuffers:
 
 
 def _chunk_record(bufs: PerChunkBuffers, k: int, chunk, dev) -> ttnn.Tensor:
-    words = torch.tensor(forward_metadata_words([chunk], 1), dtype=torch.int32).reshape(1, 1, 1, -1)
+    words = torch.tensor(forward_metadata_words([chunk], 1, TOKEN_WINDOW, CACHED_PREFIX), dtype=torch.int32)
+    words = words.reshape(1, 1, 1, -1)
     record = bufs.records.get(k)
     # A runtime may free the record it was handed (Gemma4 does).
     if record is not None and record.is_allocated():
@@ -804,6 +829,8 @@ def _prefill_chunks(
             request_id=request_id + k,
             d2h_service=d2h_service,
             metadata_msg=_chunk_record(bufs, k, chunk, dev),
+            **({"prev_token_ids": chunk.prev_ids} if TOKEN_WINDOW else {}),
+            **_replay_kwargs(chunk.cached_prefix),
         )
         if last:
             assert out is None, f"the last rank's prefill_chunk returned an activation for chunk {k}"
@@ -881,6 +908,8 @@ def _compute_and_send(
                 request_id=c,
                 d2h_service=d2h_service,
                 metadata_msg=sockets.metadata,
+                **({"prev_token_ids": meta["prev_ids"]} if TOKEN_WINDOW else {}),
+                **_replay_kwargs(meta["cached_prefix"]),
                 **mtp_kwargs,
                 **({"indexer_indices": indices} if indices is not None else {}),
             )

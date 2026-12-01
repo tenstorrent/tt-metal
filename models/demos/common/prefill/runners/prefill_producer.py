@@ -8,7 +8,6 @@ import json
 import math
 import os
 import random
-import struct
 import sys
 import threading
 import time
@@ -24,6 +23,7 @@ import ttnn
 from models.demos.common.prefill.adapter import DEFAULT_MODEL, get_adapter
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
 from models.demos.common.prefill.prefill_chunk import (
+    PAD_ID,
     SHUTDOWN_WORD,
     PrefillChunk,
     check_packed_forward_support,
@@ -112,7 +112,7 @@ def _apply_manifest_env(manifest_path: str) -> dict:
 
 def _load_env_config(check_budget: bool = True) -> None:
     global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
-    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, CHUNK_METADATA_SIZE_BYTES
+    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, CHUNK_METADATA_SIZE_BYTES, TOKEN_WINDOW, CACHED_PREFIX
     # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
     # runner's H2D mapper (PREFILL_SP_AXIS) places the rows, so the producer needs only the factor.
     SP_FACTOR = int(os.environ.get("PREFILL_SP", 8))
@@ -123,7 +123,12 @@ def _load_env_config(check_budget: bool = True) -> None:
         forward_tokens_budget >= CHUNK_SIZE and forward_tokens_budget % CHUNK_SIZE == 0
     ), f"PREFILL_FORWARD_TOKENS_BUDGET={forward_tokens_budget} must be a multiple of PREFILL_CHUNK_SIZE={CHUNK_SIZE}"
     FORWARD_CHUNKS = max(forward_tokens_budget // CHUNK_SIZE, 1)
-    CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS)
+    # Ids before each chunk in its record (prefill_chunk.py); must match the runner's PREFILL_TOKEN_WINDOW.
+    TOKEN_WINDOW = int(os.environ.get("PREFILL_TOKEN_WINDOW", 0))
+    # The cached_prefix word in each record (prefill_chunk.py); must match the runner's PREFILL_CACHED_PREFIX. The
+    # producer's requests start cold, so it sends 0.
+    CACHED_PREFIX = int(os.environ.get("PREFILL_CACHED_PREFIX", 0)) != 0
+    CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, TOKEN_WINDOW, CACHED_PREFIX)
     MTP_LEVELS = int(os.environ.get("PREFILL_MTP_LEVELS", 0))
     # Decode's level count: the levels past MTP_LEVELS are table aliases of level 0's rows, acked with it.
     MTP_DECODE_LEVELS = int(os.environ.get("PREFILL_MTP_DECODE_LEVELS", MTP_LEVELS))
@@ -140,8 +145,16 @@ def _load_env_config(check_budget: bool = True) -> None:
 _load_env_config(check_budget=False)
 
 
-def _pack_metadata(slot_id: int, actual_start: int, actual_end: int) -> bytes:
-    return struct.pack("<3I", slot_id, actual_start, actual_end)
+def _prev_ids(pool, actual_start: int) -> tuple:
+    """The pool's ids at the TOKEN_WINDOW positions before ``actual_start``, PAD_ID below position 0."""
+    ids = [int(i) for i in pool[max(0, actual_start - TOKEN_WINDOW) : actual_start]]
+    return tuple([PAD_ID] * (TOKEN_WINDOW - len(ids)) + ids)
+
+
+def _pack_metadata(slot_id: int, actual_start: int, actual_end: int, prev_ids=()) -> bytes:
+    return pack_forward_metadata(
+        [PrefillChunk(slot_id, actual_start, actual_end, tuple(prev_ids))], 1, TOKEN_WINDOW, CACHED_PREFIX
+    )
 
 
 def _push(service, expect_bytes: int, tokens, mtp_tokens, metadata: bytes) -> None:
@@ -203,19 +216,25 @@ def _forward_payload(pushes: list, pool_of) -> tuple:
         return (
             _h2d_rows(_chunk_slice(pool, p.actual_start, p.actual_isl), p.actual_start),
             _mtp_rows(pool, p.actual_start, p.actual_isl, actual_end=p.actual_end),
-            _pack_metadata(p.slot_id, p.actual_start, p.actual_end),
+            _pack_metadata(p.slot_id, p.actual_start, p.actual_end, _prev_ids(pool, p.actual_start)),
         )
-    chunks = pad_chunks([PrefillChunk(p.slot_id, p.actual_start, p.actual_end) for p in pushes], FORWARD_CHUNKS)
+    chunks = pad_chunks(
+        [
+            PrefillChunk(p.slot_id, p.actual_start, p.actual_end, _prev_ids(pool_of(p.slot_id), p.actual_start))
+            for p in pushes
+        ],
+        FORWARD_CHUNKS,
+    )
     tokens = [_chunk_slice(pool_of(p.slot_id), p.actual_start, p.actual_isl) for p in pushes]
     tokens += [[1] * CHUNK_SIZE] * (FORWARD_CHUNKS - len(pushes))
     rows = _h2d_forward_rows(tokens, [c.actual_start for c in chunks])
-    return rows, None, pack_forward_metadata(chunks, FORWARD_CHUNKS)
+    return rows, None, pack_forward_metadata(chunks, FORWARD_CHUNKS, TOKEN_WINDOW, CACHED_PREFIX)
 
 
 def _shutdown_payload() -> tuple:
     """(token rows, MTP rows, metadata) of the SHUTDOWN sentinel: every metadata word is SHUTDOWN_WORD."""
     rows = _h2d_forward_rows([[1] * CHUNK_SIZE] * FORWARD_CHUNKS, [0] * FORWARD_CHUNKS)
-    return rows, _mtp_rows([], 0), sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS)
+    return rows, _mtp_rows([], 0), sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS, TOKEN_WINDOW, CACHED_PREFIX)
 
 
 def _mtp_rows(pool, actual_start: int, actual_isl=None, actual_end=None):

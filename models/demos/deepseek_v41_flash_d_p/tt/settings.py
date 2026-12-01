@@ -339,6 +339,19 @@ TABLE = {
         "where the host starts to lead the device. Sweep at 142k (median of 14): 1 / 3 / 5 / 7 -> 94.4 / 93.5 / 94.2 "
         "/ 94.9 ms (within noise)",
     ),
+    "COMPRESS_KV_SERVED": Setting(
+        "bf16",
+        ("bf16", "bfp4_rows"),
+        "The served compress_kv caches 1_compress_kv_r2 / 3_compress_kv_r1 (the rows decode reads, tt/runners/"
+        "kv_contract.py). bf16 = bf16 rows (the path before: under HISTORY_FORMAT=bfp4 every chunk packs them into "
+        "records for its gather, so the served rows are a second, 16-bit copy of what attention reads). bfp4_rows = "
+        "the 320 B bfloat4_b row records themselves (ttnn.bringup.ckv_bfp4 at the write, the layout of the attention "
+        "table / history records: [32 exponents | the same 32 | 256 nibble bytes]), uint8 [.., rows / r, 320] "
+        "ROW_MAJOR, the record a decoder's split BFP4 cache stores byte for byte (tt-blaze DSV41_BFP4_KV=1; the KV "
+        "chunk table then moves 16 x 320 / 32 x 320 B records); the history gather moves the served records as they "
+        "are (no pack a chunk), a host load encodes the rows once, a host read decodes them. Needs HISTORY_FORMAT=bfp4 "
+        "(STATIC_TABLES=off) or CKV_FORMAT=bfp4_rows (STATIC_TABLES=on): attention reads records either way",
+    ),
     "HISTORY_FORMAT": Setting(
         "bfp4",
         ("bf16", "bfp4"),

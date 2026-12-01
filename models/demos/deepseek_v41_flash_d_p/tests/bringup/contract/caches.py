@@ -61,6 +61,7 @@ from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_ru
 
 ROPE = 64
 FP8_VALUES, FP8_ROW_BYTES = 128, 192  # INDEX_K_SERVED=fp8_row192: Blaze decode's indexer key cache row
+BFP4_ROW_BYTES, BFP4_ROW_VALUES, BFP4_GROUP = 320, 512, 16  # COMPRESS_KV_SERVED=bfp4_rows: a bfloat4_b row record
 CONFIG_ORDER = ("0_window_kv", "1_compress_kv_r2", "2_index_k_r2", "3_compress_kv_r1", "4_index_k_r1")
 PREFILL_CHUNK_KWARGS = ("slot_id", "actual_start", "actual_end", "request_id", "d2h_service", "metadata_msg")
 
@@ -91,6 +92,26 @@ def index_k_fp8() -> bool:
     from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
     return settings.get("INDEX_K_SERVED") == "fp8_row192"
+
+
+def compress_kv_bfp4() -> bool:
+    """COMPRESS_KV_SERVED=bfp4_rows: the compressed-KV configs hold 320-byte bfloat4_b row records (the model's
+    setting; tt/compressor.compress_kv_served_bfp4)."""
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    return settings.get("COMPRESS_KV_SERVED") == "bfp4_rows"
+
+
+def bfp4_decode(raw: np.ndarray) -> np.ndarray:
+    """320-byte records uint8 [n, 320] -> the values they hold, float32 [n, 512] (copy A's exponent per 16-value
+    group, sign-magnitude nibbles m: (-1)^s (m / 4) 2^(E - 127); tt/compressor.bfp4_rows_decode)."""
+    r = np.asarray(raw, dtype=np.int64).reshape(-1, BFP4_ROW_BYTES)
+    exp = np.repeat(r[:, : BFP4_ROW_VALUES // BFP4_GROUP], BFP4_GROUP, axis=1)
+    packed = r[:, 2 * (BFP4_ROW_VALUES // BFP4_GROUP) :]
+    code = np.stack([packed & 0xF, packed >> 4], axis=-1).reshape(-1, BFP4_ROW_VALUES)
+    mag = (code & 0x7).astype(np.float32)
+    sign = np.where((code & 0x8) != 0, -1.0, 1.0).astype(np.float32)
+    return sign * (mag / 4.0) * np.exp2((exp - 127).astype(np.float32))
 
 
 def key_source(layer: int) -> int | None:
@@ -166,9 +187,12 @@ def served_configs(layers: list[int]) -> list[dict]:
                 if of and reindex_alias():  # P.42: their entries are the source's records
                     c.update(alias=True)
             out.append(c)
+    bfp4 = compress_kv_bfp4()  # COMPRESS_KV_SERVED=bfp4_rows: the compressed-KV configs as 320 B records
     for c in out:
         c["split"] = c["width"] - ROPE
-        c["row_bytes"] = FP8_ROW_BYTES if c.get("fp8") else c["width"] * 2
+        if bfp4 and c["kind"] == "compress":
+            c["bfp4"] = True
+        c["row_bytes"] = FP8_ROW_BYTES if c.get("fp8") else BFP4_ROW_BYTES if c.get("bfp4") else c["width"] * 2
         c["record_bytes"] = c["rows"] * c["row_bytes"]
     return out
 
@@ -461,12 +485,21 @@ def decode(raw: bytes, cfg: dict, raw_rows: bool = False) -> np.ndarray:
     with dtype bf16, storage row-major; an fp8 index config: its 192-byte rows decoded, ``raw_rows``: the rows'
     bytes, uint8 [rows, 192])."""
     if len(raw) != cfg["record_bytes"]:
-        what = f"{cfg['rows']} rows x 192 B fp8" if cfg.get("fp8") else f"{cfg['rows']} rows x {cfg['width']} bf16"
+        what = (
+            f"{cfg['rows']} rows x 192 B fp8"
+            if cfg.get("fp8")
+            else f"{cfg['rows']} rows x 320 B bfp4"
+            if cfg.get("bfp4")
+            else f"{cfg['rows']} rows x {cfg['width']} bf16"
+        )
         raise ValueError(f"{cfg['name']}: record of {len(raw)} B, expected {cfg['record_bytes']} B ({what}, row-major)")
     if cfg.get("fp8"):
         rows = np.frombuffer(raw, dtype=np.uint8).reshape(cfg["rows"], FP8_ROW_BYTES)
         return rows.copy() if raw_rows else fp8_decode(rows)
-    assert not raw_rows, "raw rows: fp8 configs only"
+    if cfg.get("bfp4"):
+        rows = np.frombuffer(raw, dtype=np.uint8).reshape(cfg["rows"], BFP4_ROW_BYTES)
+        return rows.copy() if raw_rows else bfp4_decode(rows)
+    assert not raw_rows, "raw rows: fp8 / bfp4 configs only"
     return (np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16).view(np.float32).reshape(cfg["rows"], cfg["width"])
 
 
@@ -1046,7 +1079,13 @@ def layout_failures(tensor, cfg: dict, num_banks: int) -> tuple[list[str], tuple
     name = cfg["name"]
     fails = []
     mc = tensor.memory_config()
-    dtype, width = (ttnn.uint8, FP8_ROW_BYTES) if cfg.get("fp8") else (ttnn.bfloat16, cfg["width"])
+    dtype, width = (
+        (ttnn.uint8, FP8_ROW_BYTES)
+        if cfg.get("fp8")
+        else (ttnn.uint8, BFP4_ROW_BYTES)
+        if cfg.get("bfp4")
+        else (ttnn.bfloat16, cfg["width"])
+    )
     if mc.buffer_type != ttnn.BufferType.DRAM:
         fails.append(f"{name}: buffer type {mc.buffer_type}, not DRAM")
     if tensor.dtype != dtype:

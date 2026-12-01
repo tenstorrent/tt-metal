@@ -199,7 +199,11 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     owners, axis = owners_and_axis(mesh, ckv_cache.tp_axis is not None)
     assert owners == ckv_cache.owners, (owners, ckv_cache.owners)
     R = slab.rows
-    assert slab.width == WIDTH and slab.tensor.dtype == ttnn.bfloat16, (slab.width, slab.tensor.dtype)
+    served_records = getattr(ckv_cache, "bfp4_served", False)  # COMPRESS_KV_SERVED=bfp4_rows: the slab is records
+    if served_records:
+        assert slab.width == REC and slab.tensor.dtype == ttnn.uint8, (slab.width, slab.tensor.dtype)
+    else:
+        assert slab.width == WIDTH and slab.tensor.dtype == ttnn.bfloat16, (slab.width, slab.tensor.dtype)
     assert R % 32 == 0, ("the slab's rows pack in whole tiles (P.77) and gather as before", R)
     assert 0 < local_rows <= R, (local_rows, R)
     buf = _buffer(mesh, _key(ckv_cache))
@@ -228,7 +232,9 @@ def _full(ckv_cache, buf: HistoryBuffer, local_rows: int, owners: int, axis) -> 
     chip's local record buffer first, the records gathered)."""
     slab = ckv_cache.slab
     s0, s1 = ccl._sems(buf.mesh, axis)
-    if buf.bfp4:
+    served_records = getattr(ckv_cache, "bfp4_served", False)
+    assert buf.bfp4 or not served_records, "COMPRESS_KV_SERVED=bfp4_rows gathers into a HISTORY_FORMAT=bfp4 buffer"
+    if buf.bfp4 and not served_records:
         loc = _pack(ckv_cache, 0, local_rows)
         ttnn.experimental.high_bw_all_gather(
             loc,
@@ -312,7 +318,9 @@ def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, a
     m = local_rows - h
     small = _buffer(buf.mesh, ("tail", owners * m) + (("bfp4",) if buf.bfp4 else ()))
     assert small is not None and buf.view is not None, ("P.75: no tail buffer", owners, m)
-    if buf.bfp4:  # P.77: the chunk's own rows packed on their chip first, their records gathered
+    served_records = getattr(ckv_cache, "bfp4_served", False)
+    assert buf.bfp4 or not served_records, "COMPRESS_KV_SERVED=bfp4_rows gathers into a HISTORY_FORMAT=bfp4 buffer"
+    if buf.bfp4 and not served_records:  # P.77: the chunk's own rows packed on their chip first, their records gathered
         loc = _pack(ckv_cache, h, local_rows)
         if dyn:  # MB.2: a page copy (the slice is keyed on h)
             part = pages_of(loc, h, m, [1, 1, m, REC])
@@ -320,8 +328,8 @@ def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, a
             part = ttnn.slice(
                 loc, [0, 0, h, 0], [1, 1, local_rows, REC], memory_config=DRAM, sub_core_grids=sub_cores(loc)
             )
-    else:
-        part = ckv_cache.slab.slice_rows(h, local_rows)  # [1, 1, m, 512] ROW_MAJOR DRAM interleaved
+    else:  # bf16 rows, or the served records themselves
+        part = ckv_cache.slab.slice_rows(h, local_rows)  # [1, 1, m, 512 | 320] ROW_MAJOR DRAM interleaved
     # (host metadata only: the slice's own topology is not the slab's dim-2 sharding the full-mesh gather checks)
     part.update_tensor_topology(ckv_cache.slab.tensor.tensor_topology())
     s0, s1 = ccl._sems(buf.mesh, axis)

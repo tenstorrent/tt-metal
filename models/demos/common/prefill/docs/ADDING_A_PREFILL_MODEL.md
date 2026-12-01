@@ -206,7 +206,11 @@ class PrefillRuntime:  # structural contract — not a base class you must inher
 With `PREFILL_FORWARD_TOKENS_BUDGET` (default `chunk_size`, a multiple of it) one forward carries
 F = `forward_tokens_budget // chunk_size` chunks (`PrefillRunParams.forward_chunks`): `forward_tokens_budget`
 rows. F = 1 is the `prefill_chunk` path above, unchanged. At F > 1 the runner calls `prefill_chunk` once per
-non-empty chunk, each with its own slot, range, `request_id` and 12 B metadata tensor, and joins the outputs back
+non-empty chunk, each with its own slot, range, `request_id` and metadata tensor (12 B, plus 4 B per id of
+`PREFILL_TOKEN_WINDOW`: the prompt's ids before the chunk, which the runner hands a `prefill_chunk` that takes
+`prev_token_ids=`; plus 4 B under `PREFILL_CACHED_PREFIX=1`: the slot's cached prefix, handed to a `prefill_chunk`
+that takes `global_write_start=` so a chunk starting below it recomputes without rewriting what is cached;
+`prefill_chunk.py`), and joins the outputs back
 into the forward's layout; each call returns its chunk's activation on a non-last rank and None on the last. A
 runtime that sets `supports_packed_forward = True` on the adapter gets the whole forward through `prefill_forward`
 instead. At F > 1 the runner refuses a runtime whose `prefill_forward` does not match the flag:
