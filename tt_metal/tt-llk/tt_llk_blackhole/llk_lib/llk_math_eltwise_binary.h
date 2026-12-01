@@ -358,6 +358,7 @@ inline void eltwise_binary_reuse_dest_as_src()
  * Rows are spelled out instead of looped because TTI_ZEROACC's operand must constant-fold; a loop
  * would only assemble when the unroll hint is honoured, making legality depend on the optimiser.
  * Same reason move_d2a_row_broadcast_fixed_face writes out its row moves.
+ * See tenstorrent/tt-metal#67150.
  */
 inline void zeroacc_face_by_row()
 {
