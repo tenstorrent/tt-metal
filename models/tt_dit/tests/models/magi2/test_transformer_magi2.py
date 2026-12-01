@@ -257,8 +257,15 @@ def test_preview_moe_layer(mesh_device):
           agreement=agreement)  # fmt: skip
     check("preview_moe_layer", out, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
     assert agreement >= 0.99, agreement
-    # Random routing has no hot experts: force 4 per head (replicated, on each device's own rows) and check again.
+    # Routed experts as one fused op (unified_routed_expert_moe, precise mode): same routing, same bars.
     core = moe.moe_mlp
+    core.fused_experts = True
+    out_fused = tok.to_host(moe(tok.to_device(x), tok.masks))
+    assert torch.equal(_device_topk(core, tok.n), dev_idx)
+    logger.info(f"fused experts: max |fused - tiered| {float((out_fused - out).abs().max())}")
+    check("preview_moe_layer_fused", out_fused, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    core.fused_experts = False
+    # Random routing has no hot experts: force 4 per head (replicated, on each device's own rows) and check again.
     core.hot_min = 4
     core._drop_ranked()
     out_hot = tok.to_host(moe(tok.to_device(x), tok.masks))
