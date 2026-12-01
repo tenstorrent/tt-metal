@@ -22,6 +22,10 @@ namespace fused_msda_tile_layout {
 // within-face row stride is 32 B.
 constexpr uint32_t FACE_NBYTES = 512;
 constexpr uint32_t WITHIN_FACE_ROW_STRIDE = 32;
+// One face row: half a tile row. Face rows are unpadded, so its size is the stride.
+constexpr uint32_t FACE_ROW_COLS = 16;
+constexpr uint32_t FACE_ROW_NBYTES = FACE_ROW_COLS * sizeof(uint16_t);
+static_assert(FACE_ROW_NBYTES == WITHIN_FACE_ROW_STRIDE);
 constexpr uint32_t TILE_NBYTES = 2048;
 constexpr uint32_t TILE_MAX_ROWS = 32;
 
@@ -52,7 +56,7 @@ inline uint32_t tile_col0_offset(uint32_t r) {
 
 // Byte offset for col 16 of tile row r: col 0 of the face to the right, which
 // the SFPU sees in the same lane as col 0.
-inline uint32_t tile_col16_offset(uint32_t r) { return tile_col0_offset(r) + FACE_NBYTES; }
+inline uint32_t tile_col16_offset(uint32_t r) { return tile_row_offsets(r).hi; }
 
 // float32 32x32 tile, same four-face order. Each element is 4 bytes, so a face
 // is 1024 B and a face-row is 64 B. geom_x/geom_y use this when the reference

@@ -52,11 +52,14 @@ On the dense variants (31B / 12B, no MoE block) the same flags fuse the layer ta
 """
 
 
+import contextlib
+
 import torch
 
 import ttnn
 from models.demos.gemma4.custom_ops.fused_norm_decode import FusedNormDecode
 from models.demos.gemma4.tt.attention import Gemma4Attention, Gemma4AttentionConfig
+from models.demos.gemma4.tt.ccl import ccl_allgather, ccl_reduce_scatter_rows, deferred_tp_reduce
 from models.demos.gemma4.tt.decode_matmul import flag, is_decode_rows
 from models.demos.gemma4.tt.dram_sharded import DramShardedLinear
 from models.demos.gemma4.tt.gemma4_attention_config import get_attention_program_config
@@ -87,6 +90,7 @@ class Gemma4DecoderLayer:
         router_dtype=None,
         bounded_sliding_kv_cache: bool = False,
         transformation_mats=None,  # Legacy — ignored (HF-style RoPE needs no transformation mats)
+        sdpa_pair_split: bool = True,  # False: the attention builds no GEMMA4_SDPA_PAIR_SPLIT weights (MTP drafter)
     ):
         # Per-module dtype overrides default to the model-wide ``dtype`` so
         # callers that don't care about precision config see no change.
@@ -155,6 +159,7 @@ class Gemma4DecoderLayer:
             tensor_cache_path=f"{tensor_cache_path}/layer_{layer_idx}/self_attn" if tensor_cache_path else None,
             weight_dtype=attention_dtype,
             bounded_sliding_kv_cache=bounded_sliding_kv_cache,
+            sdpa_pair_split=sdpa_pair_split,
         )
 
         # Shared/dense MLP (HF key: "mlp")
@@ -361,6 +366,9 @@ class Gemma4DecoderLayer:
         chunk_page_table=None,
         mm_attn_mask=None,
         traced_short_bucket=False,
+        continuation=None,
+        seq_shard=False,
+        kv_write_table=None,
     ):
         """
         Decoder layer forward pass.
@@ -375,6 +383,11 @@ class Gemma4DecoderLayer:
             shared_kv: optional (tt_k, tt_v) from source layer for KV sharing (prefill only)
             keep_kv: if True, keep K/V alive for sharing with later layers (prefill only)
             is_kv_shared: if True, this layer shares KV from source (skip K/V proj + cache update)
+            seq_shard: GEMMA4_PREFILL_SEQ_PARALLEL (model._prefill_seq_parallel_applies): ``hidden_states`` and the
+                result are this chip's ``S / tp`` rows; the normed inputs are all-gathered over rows for attention
+                and the MLP, whose partial sums come back reduce-scattered over rows (ccl.py)
+            kv_write_table: GEMMA4_KV_PAIR_SHARD -- the per-chip write table a pair-sharded global layer's cache
+                writes go through (model.kv_write_table_for), None elsewhere
 
         Returns:
             hidden_states: [1, 1, seq_len, hidden_size] on device
@@ -387,36 +400,42 @@ class Gemma4DecoderLayer:
         normed = (
             self.input_layernorm.forward(hidden_states, out_memory_config=wqkv_act)
             if wqkv_act is not None
-            else self.input_layernorm.forward(hidden_states)
+            else self.input_layernorm.forward(hidden_states, prefill=not is_decode)
         )
+        seq_shard = bool(seq_shard) and not is_decode
+        if seq_shard:
+            normed = ccl_allgather(normed, self.shared_mlp.mesh_config, self.shared_mlp.ccl_manager, dim=2)
         if not is_decode and batch_size > 1:
             attn_in = ttnn.reshape(normed, [batch_size, 1, normed.shape[-2] // batch_size, -1])
         else:
             attn_in = normed
-        attn_output = self.self_attn(
-            attn_in,
-            rope_mats=rope_mats,
-            position_idx=position_idx,
-            page_table=page_table,
-            kv_cache=kv_cache,
-            is_decode=is_decode,
-            token_index=token_index,
-            shared_kv=shared_kv,
-            keep_kv=keep_kv,
-            is_kv_shared=is_kv_shared,
-            position_idx_cache=position_idx_cache,
-            batch_size=batch_size,
-            user_id=user_id,
-            valid_seq_len=valid_seq_len,
-            sequential_kv_write=sequential_kv_write,
-            rope_presliced=rope_presliced,
-            rope_prepared=rope_prepared,
-            packed=packed,
-            chunk_start_idx=chunk_start_idx,
-            chunk_page_table=chunk_page_table,
-            mm_attn_mask=mm_attn_mask,
-            traced_short_bucket=traced_short_bucket,
-        )
+        with deferred_tp_reduce() if seq_shard else contextlib.nullcontext():
+            attn_output = self.self_attn(
+                attn_in,
+                rope_mats=rope_mats,
+                position_idx=position_idx,
+                page_table=page_table,
+                kv_cache=kv_cache,
+                is_decode=is_decode,
+                token_index=token_index,
+                shared_kv=shared_kv,
+                keep_kv=keep_kv,
+                is_kv_shared=is_kv_shared,
+                position_idx_cache=position_idx_cache,
+                batch_size=batch_size,
+                user_id=user_id,
+                valid_seq_len=valid_seq_len,
+                sequential_kv_write=sequential_kv_write,
+                rope_presliced=rope_presliced,
+                rope_prepared=rope_prepared,
+                packed=packed,
+                chunk_start_idx=chunk_start_idx,
+                chunk_page_table=chunk_page_table,
+                mm_attn_mask=mm_attn_mask,
+                traced_short_bucket=traced_short_bucket,
+                continuation=continuation,
+                kv_write_table=kv_write_table,
+            )
 
         if (
             not isinstance(attn_output, torch.Tensor)
@@ -438,7 +457,11 @@ class Gemma4DecoderLayer:
         if isinstance(attn_output, torch.Tensor):
             hidden_states = residual
         else:
-            attn_output = self.post_attention_layernorm.forward(attn_output)
+            if seq_shard:
+                attn_output = ccl_reduce_scatter_rows(
+                    attn_output, self.shared_mlp.mesh_config, self.shared_mlp.ccl_manager
+                )
+            attn_output = self.post_attention_layernorm.forward(attn_output, prefill=not is_decode)
             if not is_decode and batch_size > 1:
                 residual = ttnn.reshape(
                     residual, [1, 1, residual.shape[-2] * residual.shape[-3] * residual.shape[0], -1]
@@ -455,10 +478,17 @@ class Gemma4DecoderLayer:
         normed = (
             self.pre_feedforward_layernorm.forward(hidden_states, out_memory_config=gate_up_act)
             if gate_up_act is not None
-            else self.pre_feedforward_layernorm.forward(hidden_states)
+            else self.pre_feedforward_layernorm.forward(hidden_states, prefill=not is_decode)
         )
-        mlp_output = self.shared_mlp(normed)
-        normed.deallocate(True)
+        if seq_shard:
+            normed = ccl_allgather(normed, self.shared_mlp.mesh_config, self.shared_mlp.ccl_manager, dim=2)
+            with deferred_tp_reduce():
+                mlp_output = self.shared_mlp(normed, prefill=True)
+            normed.deallocate(True)
+            mlp_output = ccl_reduce_scatter_rows(mlp_output, self.shared_mlp.mesh_config, self.shared_mlp.ccl_manager)
+        else:
+            mlp_output = self.shared_mlp(normed, prefill=not is_decode)
+            normed.deallocate(True)
 
         if self.enable_moe_block:
             # post_feedforward_layernorm_1 on MLP output
@@ -486,7 +516,7 @@ class Gemma4DecoderLayer:
             hidden_states = mlp_output
 
         # post_feedforward_layernorm -> residual add
-        hidden_states = self.post_feedforward_layernorm.forward(hidden_states)
+        hidden_states = self.post_feedforward_layernorm.forward(hidden_states, prefill=not is_decode)
         combined = ttnn.add(residual, hidden_states)
         residual.deallocate(True)
         hidden_states.deallocate(True)

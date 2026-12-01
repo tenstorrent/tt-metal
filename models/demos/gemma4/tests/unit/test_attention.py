@@ -22,6 +22,7 @@ from loguru import logger
 import ttnn
 from models.demos.gemma4.config import MeshConfig, ModeConfig
 from models.demos.gemma4.tt.attention import Gemma4Attention, Gemma4AttentionConfig
+from models.demos.gemma4.tt.attention.continuation import CONTINUATION_CHUNKED_SDPA_ENV
 from models.demos.gemma4.tt.ccl import CCLManager
 
 from ...tests.test_factory import (
@@ -101,7 +102,7 @@ def _from_device(tensor, mesh_device):
 @parametrize_mesh_with_fabric()
 @pytest.mark.parametrize("layer_type", ["sliding_attention", "full_attention"], ids=["sliding", "global"])
 @pytest.mark.parametrize("seq_len", PREFILL_BUCKETS, ids=[f"seq{b}" for b in PREFILL_BUCKETS])
-def test_attention_prefill(layer_type, seq_len, mesh_device, reset_seeds, request):
+def test_attention_prefill(layer_type, seq_len, mesh_device, device_params, reset_seeds, request):
     """Test prefill attention against HF reference; threshold per
     pcc_thresholds.json (defaults to 0.99 when unmeasured).
 
@@ -148,7 +149,7 @@ def test_attention_prefill(layer_type, seq_len, mesh_device, reset_seeds, reques
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1)])
 @pytest.mark.parametrize("layer_idx", [0, 5], ids=["sliding", "global"])
 @pytest.mark.parametrize("position", [0, 32, 512, 1023, 1024, 1500, 2047], ids=lambda p: f"pos{p}")
-def test_rope_pcc(layer_idx, position, mesh_device, reset_seeds, request):
+def test_rope_pcc(layer_idx, position, mesh_device, device_params, reset_seeds, request):
     """Test RoPE cos/sin values and apply_rope PCC at various decode positions up to 2k.
 
     Compares TT rotary embedding output against HF reference at each position.
@@ -233,7 +234,7 @@ def _build_sliding_window_mask(cache_len, sliding_window):
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1)])
 @pytest.mark.parametrize("layer_idx", [0, 5], ids=["sliding", "global"])
 @pytest.mark.parametrize("cache_len", [32, 512, 1023, 1500], ids=lambda c: f"cache{c}")
-def test_attention_decode_paged(layer_idx, cache_len, mesh_device, reset_seeds, request):
+def test_attention_decode_paged(layer_idx, cache_len, mesh_device, device_params, reset_seeds, request):
     """Test decode attention with paged KV cache against HF reference.
 
     Tests at various cache lengths including positions beyond the sliding window (1024).
@@ -391,7 +392,9 @@ def _kv_fill_to_tt(k_torch, mesh_device, *, num_kv_heads, num_attention_heads, t
 @pytest.mark.parametrize("batch", [1, 16, 32], ids=lambda b: f"batch{b}")
 @pytest.mark.parametrize("cache_len", [512, 1500], ids=lambda c: f"cache{c}")
 @pytest.mark.parametrize("qkv_path", ["composite", "fused_presliced"])
-def test_attention_decode_paged_batched(layer_idx, batch, cache_len, qkv_path, mesh_device, reset_seeds, request):
+def test_attention_decode_paged_batched(
+    layer_idx, batch, cache_len, qkv_path, mesh_device, device_params, reset_seeds, request
+):
     """True batched decode (batch > 1 single forward) with paged KV cache.
 
     ``qkv_path``: ``composite`` = the per-head norms + RoPE composite with the 2D cache gathered inside attention
@@ -598,7 +601,10 @@ def test_attention_decode_paged_batched(layer_idx, batch, cache_len, qkv_path, m
 
 
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1)])
-def test_sliding_tail_survives_cross_call_chunking(mesh_device, reset_seeds, request):
+@pytest.mark.parametrize("continuation_mode", ["continuation", "stash"])
+def test_sliding_tail_survives_cross_call_chunking(
+    continuation_mode, mesh_device, device_params, reset_seeds, request, monkeypatch
+):
     """Regression test for the sliding-window prefill-tail-lifetime bug.
 
     vLLM-driven token-chunked prefill makes separate ``__call__`` invocations
@@ -610,7 +616,14 @@ def test_sliding_tail_survives_cross_call_chunking(mesh_device, reset_seeds, req
 
     This test simulates two separate prefill calls with ``chunk_start_idx``
     and verifies the second call consumes the persisted tail without error.
+
+    ``stash`` pins ``GEMMA4_CONTINUATION_CHUNKED_SDPA=0`` (the cross-call stash: vision chunks, the bounded
+    ring and the traced multi-chunk keep it) and asserts the stash lifetime. ``continuation`` is the default:
+    an eager unbounded chunk reads its window from the paged cache, so the first call must NOT stash a tail and
+    the second call rebuilds the prior window from the paged K/V (``_read_sliding_tail_from_paged_cache``).
     """
+    monkeypatch.setenv(CONTINUATION_CHUNKED_SDPA_ENV, "0" if continuation_mode == "stash" else "1")
+    stash = continuation_mode == "stash"
     from models.demos.gemma4.tt.attention.kv_cache import init_kv_cache
     from models.tt_transformers.tt.common import PagedAttentionConfig
 
@@ -670,10 +683,17 @@ def test_sliding_tail_survives_cross_call_chunking(mesh_device, reset_seeds, req
     # between scheduling steps (mimics real vLLM inter-step behavior).
     out1.deallocate(True)
 
-    # The tail must be alive after the first call.
+    # The tail must be alive after the first call (stash path); the continuation path keeps no stash.
     tail = (getattr(tt_attn, "_sliding_tails_by_key", None) or {}).get(None)
-    assert tail is not None, "Sliding tail was not persisted after chunk 1"
-    assert all(t.is_allocated() for t in tail), "Sliding tail tensor(s) are not allocated — the clone fix is missing"
+    if stash:
+        assert tail is not None, "Sliding tail was not persisted after chunk 1"
+        assert all(
+            t.is_allocated() for t in tail
+        ), "Sliding tail tensor(s) are not allocated — the clone fix is missing"
+    else:
+        assert (
+            tail is None
+        ), "the continuation path must not stash a cross-chunk sliding tail (it reads the paged cache)"
     # endregion
 
     # region Chunk 2 (chunk_start_idx=chunk_size, consumes persisted tail)
@@ -702,7 +722,8 @@ def test_sliding_tail_survives_cross_call_chunking(mesh_device, reset_seeds, req
     # between APC continuation prefills. Decode must NOT wipe the sliding
     # tail; a new prefill at chunk_start_idx==0 releases it instead.
     tail_before_decode = (getattr(tt_attn, "_sliding_tails_by_key", None) or {}).get(None)
-    assert tail_before_decode is not None, "Tail should still be present after chunk 2 (not yet in decode)"
+    if stash:
+        assert tail_before_decode is not None, "Tail should still be present after chunk 2 (not yet in decode)"
 
     x_dec = torch.randn(1, 1, 1, config.hidden_size, dtype=torch.bfloat16)
     x_dec_tt = _to_device(x_dec, mesh_device)
@@ -723,8 +744,9 @@ def test_sliding_tail_survives_cross_call_chunking(mesh_device, reset_seeds, req
     )
 
     tail_after_decode = (getattr(tt_attn, "_sliding_tails_by_key", None) or {}).get(None)
-    assert tail_after_decode is not None, "Tail must survive decode so async APC continuations keep sliding_tail_in"
-    assert all(t.is_allocated() for t in tail_after_decode), "Tail deallocated during decode"
+    if stash:
+        assert tail_after_decode is not None, "Tail must survive decode so async APC continuations keep sliding_tail_in"
+        assert all(t.is_allocated() for t in tail_after_decode), "Tail deallocated during decode"
 
     # A fresh prefill at chunk_start==0 must release the prior request's tail.
     x_new = torch.randn(1, 1, chunk_size, config.hidden_size, dtype=torch.bfloat16)
@@ -742,19 +764,30 @@ def test_sliding_tail_survives_cross_call_chunking(mesh_device, reset_seeds, req
     )
     out_new.deallocate(True)
     tail_after_reset = (getattr(tt_attn, "_sliding_tails_by_key", None) or {}).get(None)
-    assert tail_after_reset is not None, "New prefill at start=0 should stash a fresh tail"
-    assert all(t.is_allocated() for t in tail_after_reset)
+    if stash:
+        assert tail_after_reset is not None, "New prefill at start=0 should stash a fresh tail"
+        assert all(t.is_allocated() for t in tail_after_reset)
+    else:
+        assert tail_after_reset is None, "the continuation path must not stash a tail on a fresh prefill either"
     # endregion
 
 
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1)])
-def test_short_first_chunk_stashes_padded_sliding_tail(mesh_device, reset_seeds, request):
+@pytest.mark.parametrize("continuation_mode", ["continuation", "stash"])
+def test_short_first_chunk_stashes_padded_sliding_tail(
+    continuation_mode, mesh_device, device_params, reset_seeds, request, monkeypatch
+):
     """APC remnant: first grant < sliding_window must still stash a hist-wide tail.
 
     Reproduces the shield failure mode where chunk_start=384 arrives on the
     continuation without sliding_tail_in because the prior short chunk skipped
     the post-SDPA stash (kseq < hist).
+
+    ``stash`` pins ``GEMMA4_CONTINUATION_CHUNKED_SDPA=0`` and asserts the padded stash; ``continuation`` (the
+    default) must not stash and rebuilds the short prior window (384 < hist) from the paged cache instead.
     """
+    monkeypatch.setenv(CONTINUATION_CHUNKED_SDPA_ENV, "0" if continuation_mode == "stash" else "1")
+    stash = continuation_mode == "stash"
     from models.demos.gemma4.tt.attention.kv_cache import init_kv_cache
     from models.tt_transformers.tt.common import PagedAttentionConfig
 
@@ -812,9 +845,12 @@ def test_short_first_chunk_stashes_padded_sliding_tail(mesh_device, reset_seeds,
     )
     out1.deallocate(True)
     tail = (getattr(tt_attn, "_sliding_tails_by_key", None) or {}).get(None)
-    assert tail is not None, "Short first chunk must stash a padded sliding tail"
-    assert all(t.is_allocated() for t in tail)
-    assert int(tail[0].shape[-2]) == hist, f"Expected padded hist={hist}, got {tail[0].shape[-2]}"
+    if stash:
+        assert tail is not None, "Short first chunk must stash a padded sliding tail"
+        assert all(t.is_allocated() for t in tail)
+        assert int(tail[0].shape[-2]) == hist, f"Expected padded hist={hist}, got {tail[0].shape[-2]}"
+    else:
+        assert tail is None, "the continuation path must not stash a sliding tail after a short first grant"
 
     # Continuation at chunk_start=384 with chunk_page_table — needs the tail.
     x2 = torch.randn(1, 1, cont_len, config.hidden_size, dtype=torch.bfloat16)
@@ -864,12 +900,21 @@ def test_short_first_chunk_stashes_padded_sliding_tail(mesh_device, reset_seeds,
         ),
     ],
 )
-def test_chunked_prefill_matches_one_shot(layer_type, mesh_device, reset_seeds, request):
+def test_chunked_prefill_matches_one_shot(layer_type, mesh_device, device_params, reset_seeds, request, monkeypatch):
     """Two 1024-token chunks through the vLLM-style chunked prefill (``chunk_start_idx`` + ``chunk_page_table``,
     the served 8K / 32K path) match the one-shot 2048-token prefill of the same layer: the global layer's second
     chunk attends the paged prefix through ``chunked_prefill_sdpa`` and the sliding layer's through its stashed
-    tail, both on the prefill SDPA program config (step 3b units-fill rule) that the one-shot path uses."""
+    tail, both on the prefill SDPA program config (step 3b units-fill rule) that the one-shot path uses.
+
+    Then, where the layer takes the decode group split (``GEMMA4_SDPA_GROUP_SPLIT``: a global layer whose KV head sits
+    on G >= 2 chips of a line mesh, the 12B on (1, 4): G = 4), one decode step over the prefilled cache at position
+    2048, the first slot of a new block (2049 keys = 33 K chunks, uneven over the G parts), with the knob on (each
+    chip attends its part through ``sdpa_decode_lse``, merged by LSE) and off (the 4-head path): PCC >= 0.999
+    (``_check_group_split_decode``). The pair-sharded KV (``GEMMA4_KV_PAIR_SHARD``) is not covered here: it needs the
+    pair view and the half-block write tables of a model build (the 31B on the (1, 8) line), i.e. a (1, 8) leg."""
+    from models.common.utility_functions import is_blackhole
     from models.demos.gemma4.tt.attention.kv_cache import init_kv_cache
+    from models.demos.gemma4.tt.sdpa_pair_split import group_split_parts
     from models.tt_transformers.tt.common import PagedAttentionConfig
 
     hf_text_config = TestFactory.create_hf_text_config()
@@ -884,7 +929,22 @@ def test_chunked_prefill_matches_one_shot(layer_type, mesh_device, reset_seeds, 
     max_num_blocks = total_seq // block_size + 2
     max_seq_len = max_num_blocks * block_size
     paged_attention_config = PagedAttentionConfig(block_size=block_size, max_num_blocks=max_num_blocks)
-    _, _, config, tt_attn, mesh_config = _setup_attention(mesh_device, layer_idx, max_seq_len=max_seq_len)
+    # where the layer qualifies for the decode group split (a Blackhole path: sdpa_decode_lse), the decode check below
+    # builds its own copy of the layer
+    probe = Gemma4AttentionConfig(TestFactory.create_hf_config(), layer_idx)
+    tp, tp_axis = mesh_tp_and_axis(mesh_device)
+    shape = tuple(int(d) for d in mesh_device.shape) if hasattr(mesh_device, "shape") else (1, 1)
+    group_parts, _ = group_split_parts(
+        is_sliding=bool(probe.is_sliding),
+        num_q_heads=probe.num_attention_heads,
+        num_kv_heads=probe.num_key_value_heads,
+        tp=tp,
+        mesh_shape=shape,
+        tp_axis=tp_axis,
+        kv_replicated=probe.num_key_value_heads < tp,
+    )
+    group_parts = group_parts if is_blackhole() else 0
+    _, hf_attn, config, tt_attn, mesh_config = _setup_attention(mesh_device, layer_idx, max_seq_len=max_seq_len)
     _skip_if_l1_overflow(config, mesh_device)
     cos_tt, sin_tt = TestFactory.create_tt_rope_cache(mesh_device, hf_text_config, max_seq_len, layer_idx)
 
@@ -935,6 +995,114 @@ def test_chunked_prefill_matches_one_shot(layer_type, mesh_device, reset_seeds, 
         )
         logger.info(f"chunked prefill vs one-shot, {layer_type} layer {layer_idx}, {name}: {pcc_msg}")
         assert passing, f"{layer_type} layer {layer_idx} {name} vs one-shot prefill: {pcc_msg}"
+    if group_parts:
+        _check_group_split_decode(
+            tt_attn,
+            hf_attn,
+            mesh_config,
+            hf_text_config,
+            layer_idx,
+            x,
+            page_table,
+            max_seq_len,
+            group_parts,
+            monkeypatch,
+        )
+
+
+def _check_group_split_decode(
+    tt_attn, hf_attn, mesh_config, hf_text_config, layer_idx, prompt, page_table, max_seq_len, parts, mp
+):
+    """One decode step at the prompt's length over ``tt_attn``'s prefilled paged cache, on a copy of the layer built
+    with GEMMA4_SDPA_GROUP_SPLIT=1 (the group copies), with the knob on and off: the two outputs at PCC >= 0.999, the
+    group split no further from HF (the prompt and the token through ``hf_attn``) than the 4-head path (1e-3), and the
+    on step must have run the group-split ``sdpa_decode_lse`` (a refused call falls back to the stock op silently).
+
+    The copy's q_norm weight is head_dim ** -0.5 (q.k ~ N(0, 1), a trained layer's softmax temperature; K and V, and
+    so the prefilled cache, do not depend on it): the random layer's unit weight puts q.k at N(0, head_dim), a near
+    one-hot softmax over 2049 keys where the bf16-dest score rounding alone parts each path from HF to PCC 0.992..0.994
+    and the two paths from each other to 0.990 (12B (1, 4), 2026-11-18; with the copy's weight: 0.99944 / 0.99954 vs
+    HF and 0.99964 between them)."""
+    from models.demos.gemma4.custom_ops.sdpa_decode_lse import SdpaDecodeLse
+    from models.demos.gemma4.tt.sdpa_pair_split import GROUP_SPLIT_ENV
+
+    mesh_device, config = tt_attn.mesh_device, tt_attn.config
+    pos = int(prompt.shape[-2])
+    with torch.no_grad():
+        hf_attn.q_norm.weight.mul_(float(config.head_dim) ** -0.5)
+    state_dict = {k: v.clone() for k, v in hf_attn.state_dict().items() if not k.startswith("v_norm")}
+    mp.setenv(GROUP_SPLIT_ENV, "1")  # the group copies are built with the layer when the knob is on
+    tt_dec = Gemma4Attention(
+        mesh_device=mesh_device,
+        config=config,
+        state_dict=state_dict,
+        ccl_manager=tt_attn.ccl_manager,
+        mesh_config=mesh_config,
+        program_config=None,
+        layer_idx=layer_idx,
+        max_batch_size=1,
+        max_seq_len=max_seq_len,
+    )
+    tt_dec.kv_cache = tt_attn.kv_cache
+    assert tt_dec.weights.group is not None, "GEMMA4_SDPA_GROUP_SPLIT=1 at build: the layer has no group copies"
+    rep = ttnn.ReplicateTensorToMesh(mesh_device)
+    x = torch.randn(1, 1, 1, config.hidden_size, dtype=torch.bfloat16)
+    with torch.no_grad():
+        ref, _ = hf_attn(
+            torch.cat([prompt.reshape(1, pos, -1), x.reshape(1, 1, -1)], dim=1).float(),
+            position_embeddings=TestFactory.create_hf_rope(hf_text_config, pos + 1, layer_idx),
+            attention_mask=build_hf_prefill_mask(pos + 1),
+            shared_kv_states=None,
+        )
+    ref = ref[:, -1:].reshape(1, 1, 1, -1).float()
+    cos_tt, sin_tt = TestFactory.create_tt_rope_cache_2d(mesh_device, hf_text_config, pos + 64, layer_idx)
+    pos_row = torch.zeros(1, 32, dtype=torch.int32)
+    pos_row[0, 0] = pos
+    page_table_tt = ttnn.from_torch(
+        page_table, device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.int32, mesh_mapper=rep
+    )
+    split_calls = []
+    op = SdpaDecodeLse.op
+
+    def counted(*args, **kwargs):
+        split_calls.append(int(kwargs.get("split_parts", 2)))
+        return op(*args, **kwargs)
+
+    mp.setattr(SdpaDecodeLse, "op", staticmethod(counted))
+    outs = {}
+    for knob in ("1", "0"):
+        mp.setenv(GROUP_SPLIT_ENV, knob)
+        x_tt = ttnn.from_torch(x, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=rep)
+        position_idx_tt = ttnn.from_torch(
+            pos_row, device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32, mesh_mapper=rep
+        )
+        position_idx_cache_tt = ttnn.from_torch(
+            torch.tensor([pos], dtype=torch.int32),
+            device=mesh_device,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.int32,
+            mesh_mapper=rep,
+        )
+        calls_before = len(split_calls)
+        out = tt_dec(
+            x_tt,
+            rope_mats=(cos_tt, sin_tt),
+            position_idx=position_idx_tt,
+            is_decode=True,
+            page_table=page_table_tt,
+            position_idx_cache=position_idx_cache_tt,
+        )
+        outs[knob] = _from_device(out, mesh_device)[:, :, :1].float()
+        out.deallocate(True)
+        assert split_calls[calls_before:] == ([parts] if knob == "1" else []), (knob, split_calls)
+    passing, pcc = compare_tensors(outs["1"], outs["0"], pcc_threshold=0.999)
+    pcc_on, pcc_off = (float(compare_tensors(outs[k], ref, pcc_threshold=0.0)[1]) for k in ("1", "0"))
+    logger.info(
+        f"decode at {pos} after the chunked prefill, group split G={parts}: on vs off {pcc}, vs HF on {pcc_on:.6f} "
+        f"off {pcc_off:.6f}"
+    )
+    assert passing, f"GEMMA4_SDPA_GROUP_SPLIT decode at {pos}: on vs off {pcc}"
+    assert pcc_on >= pcc_off - 1e-3, f"GEMMA4_SDPA_GROUP_SPLIT decode at {pos}: vs HF on {pcc_on} off {pcc_off}"
 
 
 # ===== merged from tests/unit/test_attention_fracture.py: Attention under the galaxy one-instance fracture gate vs HF: heads shard over the tp axis and are
@@ -973,7 +1141,7 @@ def _setup_fractured_attention(mesh_device, layer_idx, max_seq_len=128):
 @parametrize_mesh_with_fabric(mesh_shapes=[(8, 4)])
 @pytest.mark.parametrize("layer_type", ["sliding_attention", "full_attention"], ids=["sliding", "global"])
 @pytest.mark.parametrize("seq_len", [128, 1024], ids=["seq128", "seq1024"])
-def test_attention_fracture_prefill(layer_type, seq_len, mesh_device, reset_seeds, request):
+def test_attention_fracture_prefill(layer_type, seq_len, mesh_device, device_params, reset_seeds, request):
     """Prefill PCC vs HF: heads over the tp axis, replicated across the lane axis."""
     hf_text_config = TestFactory.create_hf_text_config()
     try:
@@ -1024,7 +1192,7 @@ FILLER = "The sky is blue and the grass is green. "
 
 
 @parametrize_mesh_with_fabric(mesh_shapes=[(8, 4)])
-def test_cp_prefill(mesh_device, reset_seeds, request):
+def test_cp_prefill(mesh_device, device_params, reset_seeds, request):
     os.environ["GEMMA4_GALAXY_FRACTURE"] = "1"
     os.environ["GEMMA4_CP_PREFILL"] = "1"
     os.environ.pop("GEMMA4_GALAXY_LANES", None)  # CP and lanes are exclusive

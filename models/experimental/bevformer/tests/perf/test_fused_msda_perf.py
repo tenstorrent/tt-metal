@@ -13,17 +13,18 @@ time is in:
 
 ``test_fused_msda_module_perf``
     The whole ``TTMSDeformableAttention`` forward: value/attn/offset Linears,
-    softmax, the fused op, ``output_proj`` and the residual. This is what the
+    softmax, untilize_and_split_heads, the fused op, ``output_proj`` and the residual. This is what the
     encoder actually pays. Run once per forced ``value_memory`` placement so
     the L1 and DRAM measurements remain directly comparable.
 
 ``test_fused_msda_kernel_perf``
     Only ``ttnn.experimental.fused_msda_from_offsets``. The projections and the
     softmax run once, before the signpost, so the measured region is the op and
-    nothing else. Four variants:
+    nothing else. Six variants:
 
     * ``packed_multi_dram`` -- packed value/offsets/attn, one call covering all
-      levels, with ``value`` and output in DRAM.
+      levels, with ``value`` and output in DRAM. The offsets are the module's:
+      heads-packed when each head's fill whole alignment units of the buffer.
     * ``packed_multi_l1`` -- the same, with ``value`` moved to L1 interleaved
       before the measured region (the op's output follows it into L1). This is
       the placement ``auto`` picks when L1 fits.
@@ -31,6 +32,10 @@ time is in:
       op also accepts, with ``value`` and output in DRAM. The delta against
       ``packed_multi_dram`` is the cost of one page per sample instead of a byte
       offset into a packed stick.
+    * ``head_major_dram`` / ``head_major_l1`` -- value as (B, H, ceil(S/32), 32*D),
+      32 keys of one head per page, so a horizontal corner pair is one read,
+      built by ``untilize_and_split_heads`` outside the measured region.
+      ``head_major_l1`` is the production path.
     * ``packed_per_level_dram`` -- L single-level DRAM calls accumulated in
       DRAM on device.
       Operands are pre-sliced on the host outside the measured region, so this
@@ -70,7 +75,14 @@ WORKLOADS = [
     ("nuscenes_base", 1, 2500),
 ]
 
-KERNEL_VARIANTS = ["packed_multi_dram", "packed_multi_l1", "canonical_multi_dram", "packed_per_level_dram"]
+KERNEL_VARIANTS = [
+    "packed_multi_dram",
+    "packed_multi_l1",
+    "canonical_multi_dram",
+    "head_major_dram",
+    "head_major_l1",
+    "packed_per_level_dram",
+]
 
 
 def _head_sha():
@@ -138,27 +150,16 @@ def _tt_model(device, config, tt_parameters, spatial_shapes):
 def _packed_operands(model, tt_query, tt_value, tt_reference_points):
     """The op's four inputs, in the packed ROW_MAJOR forms the module produces.
 
-    This is the projection/softmax prefix of ``TTMSDeformableAttention.forward``
-    lifted out so it runs before the signpost. Keeping it identical to the
-    module matters: the packed shapes are what make the reader's byte-offset
-    addressing legal, so a different prefix would measure a different op.
+    This is the projection/softmax prefix of ``TTMSDeformableAttention.forward``,
+    run before the signpost through the module's own ``sampling_operands``: the
+    packed shapes are what make the reader's byte-offset addressing legal, so a
+    different prefix would measure a different op.
     """
-    bs, num_queries, _ = tt_query.shape
 
     value = ttnn.to_layout(tt_value, ttnn.TILE_LAYOUT)
     value = ttnn.linear(value, model.params.value_proj.weight, bias=model.params.value_proj.bias)
 
-    query = ttnn.to_layout(tt_query, ttnn.TILE_LAYOUT)
-
-    attn = ttnn.linear(query, model.params.attention_weights.weight, bias=model.params.attention_weights.bias)
-    attn = ttnn.reshape(attn, (bs, num_queries, model.num_heads, model.num_levels * model.num_points))
-    attn = ttnn.softmax(attn, dim=-1)
-
-    offsets = ttnn.linear(
-        query, model.params.sampling_offsets.weight, bias=getattr(model.params.sampling_offsets, "bias", None)
-    )
-    offsets = ttnn.to_layout(offsets, ttnn.ROW_MAJOR_LAYOUT)
-    offsets = ttnn.reshape(offsets, (bs, num_queries, model.num_heads, model.num_levels * model.num_points * 2))
+    offsets, attn = model.sampling_operands(ttnn.to_layout(tt_query, ttnn.TILE_LAYOUT))
 
     value = ttnn.to_layout(value, ttnn.ROW_MAJOR_LAYOUT)
     attn = ttnn.to_layout(attn, ttnn.ROW_MAJOR_LAYOUT)
@@ -192,7 +193,7 @@ def _per_level_operands(device, value, offsets, attn, model, spatial_shapes):
     sum computes the same thing as one multi-level call.
     """
     value_t = ttnn.to_torch(value)
-    offsets_t = ttnn.to_torch(offsets)
+    offsets_t = ttnn.to_torch(offsets).reshape(*list(offsets.shape)[:2], model.num_heads, -1)
     attn_t = ttnn.to_torch(attn)
 
     p = model.num_points
@@ -230,7 +231,7 @@ def _per_level_operands(device, value, offsets, attn, model, spatial_shapes):
     return per_level
 
 
-def _call_one(value, refs, offsets, attn, spatial_shapes):
+def _call_one(value, refs, offsets, attn, spatial_shapes, value_layout="auto"):
     return ttnn.experimental.fused_msda_from_offsets(
         value,
         refs,
@@ -238,6 +239,7 @@ def _call_one(value, refs, offsets, attn, spatial_shapes):
         attn,
         _spatial_shapes_list(spatial_shapes),
         reference_mode="pillar",
+        value_layout=value_layout,
     )
 
 
@@ -366,6 +368,12 @@ def test_fused_msda_kernel_perf(
         value_c, offsets_c, attn_c = _canonical_operands(value_p, offsets_p, attn_p, model)
         assert value_c.memory_config() == ttnn.DRAM_MEMORY_CONFIG
         op_fn = partial(_call_one, value_c, refs, offsets_c, attn_c, spatial_shapes)
+    elif variant in ("head_major_dram", "head_major_l1"):
+        memory_config = ttnn.L1_MEMORY_CONFIG if variant == "head_major_l1" else ttnn.DRAM_MEMORY_CONFIG
+        value_hm = ttnn.experimental.untilize_and_split_heads(
+            ttnn.to_layout(value_p, ttnn.TILE_LAYOUT), model.num_heads, memory_config=memory_config
+        )
+        op_fn = partial(_call_one, value_hm, refs, offsets_p, attn_p, spatial_shapes, value_layout="head_major")
     elif variant == "packed_per_level_dram":
         per_level = _per_level_operands(device, value_p, offsets_p, attn_p, model, spatial_shapes)
         op_fn = partial(_call_per_level, refs, per_level)
