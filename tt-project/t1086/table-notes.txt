@@ -93,3 +93,36 @@
     section 9's page readings all at ultrafast crf 20), the same seeds (hedgehog 42 and 43, alley 6) and the same 243
     frames; each row names its attention mode (ddds, dddd, dddddd). The 1024x768 arms against the 8-forward clip are a
     cross-size reading (its centre crop), said on each row.
+  gap: clip time against the 3.7 s target for the 10 s clip, 1344x768 as a real stream clip: ddds 9.47 s (+5.77 s), dddd
+    9.97 s (+6.27 s). Open cuts, seconds a clip, each measured alone on ddds: low-res first forward -0.90 (task 1072), VAE
+    tile overlap 32 -0.17 (task 1066), prompt reuse -0.29 on a repeated prompt only. With the first two, all dense is
+    sized at about 8.5 s (not measured): the gap left to 3.7 s is about 4.8 s, and it would sit 0.8 s inside the 9.3 s line.
+
+13. First pass: each arm against the dense arm of its size, same seed and frames (lossless frames; PCC on the luma of every
+    6th frame; audio cosine on the decoded waveforms). Order: hedgehog 42, hedgehog 43, alley 6.
+  ddds-1344 against dddd-1344:   PSNR 38.3, 38.5, 36.7 dB; PCC 0.9975, 0.9974, 0.9965; audio cosine 0.968, 0.975, 0.984
+  ddds-1024 against dddd-1024:   PSNR 38.3, 38.1, 35.5 dB; PCC 0.9971, 0.9972, 0.9954; audio cosine 0.956, 0.973, 0.986
+  dense6-1024 against dddd-1024: PSNR 31.9, 28.8, 26.4 dB; PCC 0.988, 0.976, 0.963; audio cosine 0.49, 0.50, 0.89
+  - ddds and dddd are the same clip but for the last forward: same content, framing and sound, a small difference in
+    fine detail. The pairs show one scene on both sides.
+  - 6 forwards is another step schedule, so another sample of the same scene, picture and sound: these numbers say how
+    far apart the two samples are, not that one is worse. Its quality reading is VBench (section 7) and the look.
+  - Sound, its own quality (section 6): dense and ddds alike, nothing at full scale.
+
+14. Beside task 1087's export figures (the same ddds hedgehog seed 42 frames, both exports with no sharpen)
+  Task 1087: x264 veryfast crf 17 against ultrafast crf 20 is 43.7-43.8 dB against 43.0-43.1 dB to the lossless frames,
+  and the encode's error changes 16% less from frame to frame (1.25 against 1.48 luma levels). Section 5 here:
+  shimmer_p90 0.042 against 0.066, 36% lower (dddd frames: 0.028 against 0.050, 44% lower). Both hold; they count
+  different things.
+  - Task 1087's figure is the size of what the encode changes (clip minus lossless frames), over every pixel and every
+    scale. It counts flicker an encode adds and flicker an encode takes away alike, as change.
+  - shimmer_p90 reads the picture as shown: after lining each 64x64 block up with the next frame, the share of the fine
+    detail (2.5-16 px) that still changes, on the worst tenth of the frame pairs.
+  - The lossless frames themselves read 0.093, above both exports: the shimmer is in the frames, as task 1087 said, and
+    both encoders damp it. They differ in how. ultrafast crf 20 (no deblocking, no B-frames) adds fine frame-to-frame
+    change of its own on an ordinary frame pair: leftover fine detail 1.48 levels against the lossless frames' 1.19,
+    median shimmer 0.022 against 0.019. veryfast crf 17 takes fine change away: 0.95 levels, median 0.010. So two
+    encodes whose errors are of similar size (1.25 and 1.48) land on opposite sides of the lossless frames in this
+    measure; that is how 16% in the one is 36-44% in the other.
+  - What follows for the pages: a clip shown at ultrafast crf 20 reads about 1.6-1.8 times a veryfast crf 17 export of
+    the same frames; the split of section 5 (sparse forward 70%, 4 forwards for 8 30%) is the same at either.

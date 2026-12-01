@@ -48,6 +48,9 @@ def main():
         stop(f"VBench is not complete: {v}")
     if "7. VBench" not in TABLE.read_text():
         stop("TABLE.txt has no VBench section")
+    low = [x for x in v["lines"] if x.startswith("dddd-") and "is lower by more than 1%" in x]
+    if low:
+        stop(f"VBench puts the proposed dense arm under ddds, so the proposal needs a look before it is sent: {low}")
     out = fill(json.loads((HERE / "handoff-template.json").read_text()), "; ".join(v["lines"]))
     if "{VBENCH}" in json.dumps(out) or out.get("status") != "done" or not out.get("message"):
         stop("the template did not fill to a done hand-off with a message")

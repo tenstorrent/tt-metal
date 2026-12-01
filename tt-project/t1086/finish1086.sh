@@ -14,8 +14,8 @@ esac
 mv "$TTP_RESULT.part" "$TTP_RESULT"
 if [ ! -e "$D/finish1086.noted" ]; then
   V=$("$P/python_env/bin/python" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["metrics"]["vbench"])' "$TTP_RESULT" 2> /dev/null)
-  ttp note "result: t1086 VBench on the 15 counted clips (means of 3 clips a cell, same seeds; in at $(TZ=America/Los_Angeles date '+%H:%M PST')): ${V:0:900}. Table: /home/smarton/fasth3/private/streaming/shimmer-dense/TABLE.txt section 7" > /dev/null 2>&1 || true
-  ttp obligation receipt o364 "t1086: /home/smarton/fasth3/private/streaming/shimmer-dense/TABLE.txt (15 clips timed and measured, the split, the per-request env, the proposal, VBench), pairs/ (ddds left, dddd right) and clips/ beside it; the answer is the task's hand-off message" > /dev/null 2>&1 || true
+  ttp note "result: task #1086 VBench on the 15 counted clips (means of 3 clips a cell, same seeds; in at $(TZ=America/Los_Angeles date '+%H:%M PST')): ${V:0:900}. Table: /home/smarton/fasth3/private/streaming/shimmer-dense/TABLE.txt section 7" > /dev/null 2>&1 || true
+  ttp obligation receipt o364 "task #1086: /home/smarton/fasth3/private/streaming/shimmer-dense/TABLE.txt (15 clips timed and measured, the split, the per-request env, the proposal, VBench), pairs/ (ddds left, dddd right) and clips/ beside it; the answer is the task's hand-off message" > /dev/null 2>&1 || true
   date > "$D/finish1086.noted"
 fi
 echo "finish1086: done hand-off written to $TTP_RESULT"

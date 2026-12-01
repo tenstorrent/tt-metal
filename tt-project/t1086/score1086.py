@@ -506,6 +506,24 @@ def table():
         add("Jobs: " + "; ".join(f"blx04 job {j['job']} {j['runtime_s']:.0f} s ({j['status']})" for j in jobs)
             + f". {len(jobs)} job(s), {sum(j['runtime_s'] for j in jobs) / 60:.1f} box-minutes of the 30 allowed.")  # fmt: skip
     add("")
+    add("In short: one line a cell (verdict by the rule, against the 8-forward all-dense anchor on the 3 cases; clip time as a real")
+    add("stream clip where its size rung is on record, section 3; export x264 veryfast crf 17, no sharpen, on every row)")
+    said = {"ddds-1344": "4 forwards ddds, 1344x768 (served today)", "dddd-1344": "4 forwards dddd, 1344x768", "ddds-1024": "4 forwards ddds, 1024x768",
+            "dddd-1024": "4 forwards dddd, 1024x768", "dense6-1024": "6 forwards dddddd, 1024x768"}  # fmt: skip
+    for c in CELLS:
+        s = cs.get(c)
+        if not s:
+            add(f"  {c:<12} no counted clip")
+            continue
+        ts = s["t"] + (s["extra"] or 0)
+        to = lambda line: f"{abs(ts - line):.2f} s {'over' if ts > line else 'inside'} the {line:g} s line"  # noqa: E731
+        n = {w: sum(p["word"] == w for p in s["per"]) for w in ("removed", "partly", "not removed")}
+        verdict = "removes the shimmer" if n["removed"] == 3 else "does not remove it (" + ", ".join(f"{w} on {k}" for w, k in n.items() if k) + " of 3)"
+        add(f"  {c:<12} {said[c]:<41} {ts:5.2f} s: {to(9.3)}, {to(7)} | {verdict}")
+    add("  proposal: every forward dense on the stream's 4-forward clips, H3_SOL_DENSE_JOB=1 in the worker's env for the request (sections 8")
+    add("  and 12); it takes away the sparse forward's part, not the 4-forward part. open condition: the user's look at the pairs.")
+    add("  No default of ours was changed and nothing was sent to a serving box.")
+    add("")
     add("1. One row a clip")
     add("clip                 case     seed size     forwards ran  flags rows->rung   clip_s | prompt frames setup  forwards (s each)                    audio decode rest "
         "| decode dev/join load1 | p90 full  window | anchor full window | x anchor full window | rule         | median noise")  # fmt: skip
