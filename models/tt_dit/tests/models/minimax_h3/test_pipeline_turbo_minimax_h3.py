@@ -59,7 +59,7 @@ VIDEO_SHIFT = WORKING_POINTS[WORKING_POINT].get("video_shift")
 AUDIO_SHIFT = WORKING_POINTS[WORKING_POINT].get("audio_shift")
 
 DURATIONS_S = (5, 10, 15)
-SEED = 0
+SEED = int(os.environ.get("MINIMAX_H3_TURBO_SEED", 0))
 PROMPT = CALIBRATED_FOX_PROMPT
 
 # `num_inference_steps` counts grid points (NFE + terminal sigma). Only 4 and 8 were distilled.
@@ -218,7 +218,8 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
 
     if is_host():
         artifacts = artifact_dir("h3_turbo_artifacts")
-        mp4 = artifacts / f"{TASK}_turbo_{WIDTH}x{HEIGHT}_{duration_s}s_{NUM_FORWARDS}fwd.mp4"
+        seed_tag = f"_seed{SEED}" if SEED else ""
+        mp4 = artifacts / f"{TASK}_turbo_{WIDTH}x{HEIGHT}_{duration_s}s_{NUM_FORWARDS}fwd{seed_tag}.mp4"
         export_video_audio_yuv(
             output.video,
             str(mp4),
