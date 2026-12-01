@@ -278,11 +278,19 @@ conv_test_cases = [
 @pytest.mark.parametrize(
     "mesh_device",
     [
-        pytest.param(1, id="1chips"),
-        pytest.param(2, id="2chips"),
-        pytest.param(8, id="8chips"),
+        # Blackhole runs only the 32-chip galaxy case (the didt runner's weekly SDXL conv steps); smaller meshes stay
+        # untested there (#25544). They, and "all" on a smaller machine, skip at collection, opening no device.
+        pytest.param(1, id="1chips", marks=skip_for_blackhole("Blackhole: only the 32-chip galaxy case runs, #25544")),
+        pytest.param(2, id="2chips", marks=skip_for_blackhole("Blackhole: only the 32-chip galaxy case runs, #25544")),
+        pytest.param(8, id="8chips", marks=skip_for_blackhole("Blackhole: only the 32-chip galaxy case runs, #25544")),
         pytest.param((8, 4), id="galaxy"),
-        pytest.param((MESH_X, MESH_Y), id="all"),  # run on all available devices
+        pytest.param(  # run on all available devices
+            (MESH_X, MESH_Y),
+            id="all",
+            marks=pytest.mark.skipif(
+                is_blackhole() and NUM_DEVICES != 32, reason="Blackhole: only the 32-chip galaxy case runs, #25544"
+            ),
+        ),
     ],
     indirect=["mesh_device"],
 )
