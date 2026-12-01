@@ -165,12 +165,22 @@ class Magi2Pipeline:
 
     # ------------------------------------------------------------ models
 
-    def load_transformer(self) -> None:
+    def load_transformer(self, cache_dir: str | None = None) -> None:
+        """From `cache_dir` (tensorbin files, Magi2PreviewTransformer.save_cache) when it holds a complete cache, else
+        from the safetensors checkpoint (about 14 min), writing the cache when `cache_dir` is given."""
         t0 = time.time()
         self.transformer = Magi2PreviewTransformer(self.layout)
-        self.transformer.load_checkpoint(os.path.join(self.checkpoint_dir, "preview"))
+        cached = cache_dir is not None and Magi2PreviewTransformer.cache_exists(cache_dir)
+        if cached:
+            self.transformer.load_cache(cache_dir)
+        else:
+            self.transformer.load_checkpoint(os.path.join(self.checkpoint_dir, "preview"))
         self.timings["preview_load_s"] = time.time() - t0
-        logger.info(f"preview DiT loaded in {self.timings['preview_load_s']:.0f} s")
+        logger.info(f"preview DiT loaded in {self.timings['preview_load_s']:.0f} s ({'cache' if cached else 'checkpoint'})")
+        if cache_dir is not None and not cached:
+            t0 = time.time()
+            self.transformer.save_cache(cache_dir)
+            logger.info(f"preview DiT cache written to {cache_dir} in {time.time() - t0:.0f} s")
 
     def load_vae(self) -> None:
         """TurboVAED on the whole mesh: frame height over axis 0, width over axis 1."""

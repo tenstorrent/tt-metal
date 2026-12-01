@@ -2,11 +2,15 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 end to end on a 4x8 Blackhole Galaxy: prompt -> Qwen3.5 text encoder -> preview DiT (UniPC, CFG) ->
-TurboVAED video and Oobleck audio, 10 s at 896x512 (the preview resolution; the refiner is not wired in yet).
+"""MAGI-2 end to end on a 4x8 Blackhole Galaxy: prompt -> Qwen3.5 text encoder -> preview DiT (UniPC, 100 steps, CFG)
+-> TurboVAED video and Oobleck audio at 896x512 (the preview resolution; the refiner is not wired in yet).
 Ball-park correctness: the mean CLIP score over 8 evenly spaced frames clears a floor, as in test_pipeline_wan.py.
 
-Run: MAGI2_CKPT=<sand-ai/MAGI-2-preview dir> [MAGI2_STEPS=100] [MAGI2_OUTPUT=<dir>] [MAGI2_LATENTS=<latents.pt>]
+The default test is 1 s of video (4 latent frames, ~7.2k tokens) so it fits in 10 minutes with model load; the 10 s
+clip is opt-in (MAGI2_FULL=1). The DiT loads from a tensorbin cache (MAGI2_DIT_CACHE), built once by
+test_build_dit_cache (about 14 min from the safetensors checkpoint).
+
+Run: MAGI2_CKPT=<sand-ai/MAGI-2-preview dir> MAGI2_DIT_CACHE=<dir> [MAGI2_OUTPUT=<dir>] [MAGI2_LATENTS=<latents.pt>]
      pytest models/tt_dit/tests/models/magi2/test_pipeline_magi2.py -s
 MAGI2_LATENTS skips the text encoder and the DiT and decodes saved latents (from an earlier run's latents.pt).
 """
@@ -16,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -23,6 +28,8 @@ import torch
 from loguru import logger
 from PIL import Image
 
+import ttnn
+from models.tt_dit.models.transformers.magi2.transformer_magi2 import MultiHeadMoELayer
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
@@ -31,7 +38,22 @@ PROMPT = "A red fox walking through fresh snow in a pine forest, soft morning li
 # MAGI-2 on GPU, stage 3); 30 is the Wan2.2 text-to-video floor (typical 37), low enough to only catch a broken
 # pipeline (noise, blank, static or unrelated frames).
 CLIP_FLOOR = 30.0
-SECONDS, WIDTH, HEIGHT, SEED = 10.0, 896, 512, 42
+WIDTH, HEIGHT, SEED = 896, 512, 42
+TEST_SECONDS, FULL_SECONDS = 1.0, 10.0
+TEXT_TOKENS = (18, 429)  # PROMPT and NEGATIVE_PROMPT token counts (job 246747)
+
+MESH = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 32768}, id="4x8")],
+    indirect=True,
+)
+
+
+def _ckpt() -> str:
+    ckpt = os.environ.get("MAGI2_CKPT")
+    if not ckpt:
+        pytest.skip("set MAGI2_CKPT to the sand-ai/MAGI-2-preview checkpoint directory")
+    return ckpt
 
 
 def _save_audio(out_dir: str, audio: np.ndarray, sample_rate: int) -> None:
@@ -47,16 +69,93 @@ def _save_audio(out_dir: str, audio: np.ndarray, sample_rate: int) -> None:
         subprocess.run(cmd, check=True)
 
 
-@pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
-    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 32768}, id="4x8")],
-    indirect=True,
-)
-@pytest.mark.timeout(5 * 3600)
+@MESH
+@pytest.mark.timeout(3600)
+def test_build_dit_cache(mesh_device):
+    """Converts the preview checkpoint once and writes the tensorbin cache (a job step of its own, ~14 min)."""
+    cache = os.environ.get("MAGI2_DIT_CACHE")
+    if not cache:
+        pytest.skip("set MAGI2_DIT_CACHE")
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(cache)
+    assert pipe.transformer.cache_exists(cache)
+
+
+def _moes(model) -> list:
+    return [layer.mlp.moe_mlp for layer in model.block.layers if isinstance(layer.mlp, MultiHeadMoELayer)]
+
+
+@MESH
+@pytest.mark.timeout(1200)
+def test_preview_pass_time(mesh_device):
+    """One preview transformer pass (cond and uncond) at the test size with the real weights and random text
+    features: cached load time, pass time after a warm-up, and each layer kind's time (synchronized per layer)."""
+    seconds = float(os.environ.get("MAGI2_SECONDS", TEST_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = [model.sequence((t_len, h, w), n_audio, n) for n in TEXT_TOKENS]
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    logger.info(f"test size {seconds} s: latent {(t_len, h, w)}, tokens {[s.n for s in seqs]}")
+
+    def cfg_pass():
+        t0 = time.time()
+        for s, r in zip(seqs, rows):
+            model(s, r, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0
+
+    warm = cfg_pass()
+    passes = [cfg_pass() for _ in range(2)]
+    stats = [m.stats[-1] for m in _moes(model)]
+
+    # Per layer, synchronized (slower than the free-running pass; for the split only).
+    times: dict[str, list[float]] = {}
+    originals = []
+    for layer in model.block.layers:
+        kind = "moe" if isinstance(layer.mlp, MultiHeadMoELayer) else "dense"
+        fwd = layer.forward
+
+        def timed(*a, _fwd=fwd, _kind=kind, **k):
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            out = _fwd(*a, **k)
+            ttnn.synchronize_device(mesh_device)
+            times.setdefault(_kind, []).append(time.time() - t0)
+            return out
+
+        originals.append((layer, fwd))
+        layer.forward = timed
+    model(seqs[0], rows[0], tv, ta, 500.0)
+    for layer, fwd in originals:
+        layer.forward = fwd
+
+    summary = {
+        "seconds": seconds, "latent_thw": [t_len, h, w], "tokens": [s.n for s in seqs],
+        "load_s": pipe.timings["preview_load_s"], "first_cfg_pass_s": warm, "cfg_pass_s": passes,
+        "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
+        "moe_rows_maxload_capacity": stats,
+        "estimate_100_steps_s": 100 * min(passes),
+    }  # fmt: skip
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "pass_time.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    logger.info(f"PASS TIME {json.dumps(summary)}")
+
+
+@MESH
+@pytest.mark.timeout(3600)
 def test_pipeline_magi2(mesh_device):
-    ckpt = os.environ.get("MAGI2_CKPT")
-    if not ckpt:
-        pytest.skip("set MAGI2_CKPT to the sand-ai/MAGI-2-preview checkpoint directory")
+    ckpt = _ckpt()
+    t_start = time.time()
+    full = os.environ.get("MAGI2_FULL") == "1"
+    seconds = FULL_SECONDS if full else float(os.environ.get("MAGI2_SECONDS", TEST_SECONDS))
     steps = int(os.environ.get("MAGI2_STEPS", "100"))
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
@@ -68,11 +167,13 @@ def test_pipeline_magi2(mesh_device):
         latent, audio_latent, steps = latents["video_latent"], latents["audio_latent"], latents.get("steps", steps)
     else:
         text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
-        pipe.load_transformer()
-        latent, audio_latent = pipe.sample(text, null_text, seconds=SECONDS, width=WIDTH, height=HEIGHT,
+        pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+        latent, audio_latent = pipe.sample(text, null_text, seconds=seconds, width=WIDTH, height=HEIGHT,
                                            num_inference_steps=steps, seed=SEED)  # fmt: skip
         torch.save({"video_latent": latent, "audio_latent": audio_latent, "steps": steps},
                    os.path.join(out_dir, "latents.pt"))  # fmt: skip
+        moe_stats = [m.stats[-1] for m in _moes(pipe.transformer)]
+        logger.info(f"MoE (rows, max expert load, capacity), last call per layer: {moe_stats}")
         pipe.transformer.deallocate_weights()
     pipe.load_vae()
     frames = pipe.decode_video(latent)
@@ -88,6 +189,7 @@ def test_pipeline_magi2(mesh_device):
         _save_audio(out_dir, pipe.decode_audio(audio_latent), pipe.audio_sample_rate)
     except Exception as e:  # noqa: BLE001 - audio is not part of the CLIP check; recorded, not asserted
         logger.warning(f"audio decode failed: {type(e).__name__}: {e}")
+    total = time.time() - t_start
 
     from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
 
@@ -99,9 +201,11 @@ def test_pipeline_magi2(mesh_device):
         img.save(os.path.join(out_dir, f"frame_{i:03d}.png"))
         scores.append(clip.get_clip_score(PROMPT, img).item() * 100.0)
     mean = sum(scores) / len(scores)
-    summary = {"prompt": PROMPT, "steps": steps, "frames": list(frames.shape), "frame_indices": indices.tolist(),
-               "clip_scores": scores, "clip_mean": mean, "clip_floor": CLIP_FLOOR, "timings": pipe.timings}  # fmt: skip
+    summary = {"prompt": PROMPT, "seconds": seconds, "width": WIDTH, "height": HEIGHT, "steps": steps,
+               "frames": list(frames.shape), "frame_indices": indices.tolist(), "clip_scores": scores,
+               "clip_mean": mean, "clip_floor": CLIP_FLOOR, "timings": pipe.timings,
+               "pipeline_s_after_device_open": total}  # fmt: skip
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
-    logger.info(f"CLIP scores {[round(s, 2) for s in scores]}, mean {mean:.2f} (floor {CLIP_FLOOR})")
+    logger.info(f"CLIP scores {[round(s, 2) for s in scores]}, mean {mean:.2f} (floor {CLIP_FLOOR}); {total:.0f} s")
     assert mean >= CLIP_FLOOR, f"mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
