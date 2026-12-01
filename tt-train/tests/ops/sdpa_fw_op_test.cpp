@@ -2394,6 +2394,110 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference) {
     }
 }
 
+TEST_F(SDPAForwardTest, SDPAForwardTest_HoistedExpInit_MultiTilePasses) {
+    // apply_exp_inplace_and_find_exp_sum and update_exp_max_diffs set the scaled exp's state once per call
+    // (Blackhole: ADDR_MOD_6, and the scale in LREG12/13) and reuse it for every exp of a DST pass, across
+    // the subtracts and packs that run between the tiles. A pass holds several exps once the item has several
+    // rows (alpha: one per row, up to four per pass) or the score block has more than one tile (P: four per
+    // pass, spanning rows). If that state did not survive, every exp after the first of a pass would be
+    // wrong: P, alpha and the LSE silently off. Each row below runs multi-exp passes in both helpers and is
+    // held against an fp64 reference and against the q = k = 32 run, where every pass holds one exp.
+    // The scores rise along the keys, so every row's max moves on every K step and alpha = exp(scale *
+    // (prev - cur)) is well below one; with a static max alpha = exp(0) = 1 whatever the scale.
+    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
+    using namespace ttml;
+    constexpr std::size_t S = 256U, D = 64U, kQHeads = 2U;
+    // Q in [0.5, 1] and K rising from 0 to 2 along the sequence: score(i, j) ~ 12 * j / S after the 1/8
+    // scale, so the max of a row climbs about 1.5 per K tile and P spans a few dozen keys.
+    const xt::xarray<float> q = round_to_bf16(
+        test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, kQHeads, S, D}, 0.5F, 1.0F, 31U));
+    xt::xarray<float> k =
+        test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, S, D}, -0.1F, 0.1F, 32U);
+    for (std::size_t j = 0; j < S; ++j) {
+        xt::view(k, 0, 0, j, xt::all()) += 2.0F * static_cast<float>(j) / static_cast<float>(S);
+    }
+    k = round_to_bf16(k);
+    const xt::xarray<float> v = round_to_bf16(
+        test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, S, D}, 0.0F, 1.0F, 33U));
+
+    // Both query heads read the one K/V head (GQA 2:1), so the reference is single-head attention per head.
+    std::vector<std::pair<xt::xarray<float>, std::vector<double>>> ref;
+    for (std::size_t h = 0; h < kQHeads; ++h) {
+        const xt::xarray<float> q_head = xt::view(q, xt::range(0, 1), xt::range(h, h + 1), xt::all(), xt::all());
+        ref.push_back(sdpa_single_head_fp64(q_head, k, v));
+    }
+
+    auto* device = &autograd::ctx().get_device();
+    const ttnn::Tensor query = core::from_xtensor(q, device);
+    const ttnn::Tensor key = core::from_xtensor(k, device);
+    const ttnn::Tensor value = core::from_xtensor(v, device);
+    auto run = [&](const metal::SDPAForwardProgramConfig& cfg) {
+        auto result = metal::sdpa_fw(
+            query,
+            key,
+            value,
+            metal::AttentionMaskType::None,
+            std::nullopt,
+            0.0F,
+            /*return_intermediates=*/true,
+            std::nullopt,
+            cfg);
+        return std::pair{core::to_xtensor(result[0].value()), core::to_xtensor(result[1].value())};
+    };
+
+    struct Row {
+        const char* name;
+        metal::SDPAForwardProgramConfig cfg;
+    };
+    // rows = q_chunk_size / 32 * heads_per_item tile-rows per item, Sk_chunk_t = k_chunk_size / 32; P runs
+    // passes of four of the rows x Sk_chunk_t score tiles, alpha passes of min(rows, 4) rows.
+    const std::array<Row, 3> rows{
+        Row{"two rows x two K tiles: one P pass across both rows, alpha 2 per pass",
+            {.q_chunk_size = 64U, .k_chunk_size = 64U, .heads_per_item = 1U}},
+        Row{"four rows x two K tiles: P passes span two rows, alpha 4 per pass",
+            {.q_chunk_size = 128U, .k_chunk_size = 64U, .heads_per_item = 1U}},
+        Row{"two stacked heads x four K tiles: P passes of one row each, alpha 2 per pass",
+            {.q_chunk_size = 32U, .k_chunk_size = 128U, .heads_per_item = 2U}},
+    };
+    const auto [single_out, single_lse] = run({.q_chunk_size = 32U, .k_chunk_size = 32U, .heads_per_item = 1U});
+
+    // Bounds about three times the error measured on Blackhole (bf16-rounded inputs, so the reference sees
+    // what the kernel sees): O / O_ref within 6.1e-4 on average and the LSE within 5.7e-3 on every row, and
+    // 1.6e-4 mean |O gap| and 8.1e-4 max |LSE gap| to the one-exp-per-pass run. Re-running the unscaled exp
+    // init after every exp (the state lost mid-pass) moves O / O_ref by 0.6-1.4%, the O gap to 7-10e-2 and
+    // the LSE by 2.1, and leaves the one-exp-per-pass run unchanged.
+    constexpr double kMeanRatioTol = 2e-3;
+    constexpr double kLseAbsTol = 2e-2;
+    constexpr double kVsSingleExpMeanAbsTol = kCrossChunkingMeanAbsTol;
+    constexpr double kVsSingleExpLseAbsTol = 3e-3;
+    auto check = [&](const std::string& what, const xt::xarray<float>& out, const xt::xarray<float>& lse) {
+        double ratio_sum = 0.0, lse_diff_max = 0.0;
+        for (std::size_t h = 0; h < kQHeads; ++h) {
+            const auto& [out_ref, lse_ref] = ref[h];
+            for (std::size_t i = 0; i < S; ++i) {
+                lse_diff_max = std::max(lse_diff_max, std::abs(static_cast<double>(lse(0, h, i, 0)) - lse_ref[i]));
+                for (std::size_t t = 0; t < D; ++t) {
+                    ratio_sum += static_cast<double>(out(0, h, i, t)) / out_ref(0, 0, i, t);
+                }
+            }
+        }
+        const double mean_ratio = ratio_sum / static_cast<double>(kQHeads * S * D);
+        EXPECT_NEAR(mean_ratio, 1.0, kMeanRatioTol) << "mean O / O_ref, " << what;
+        EXPECT_LT(lse_diff_max, kLseAbsTol) << "max |LSE - LSE_ref|, " << what;
+    };
+    check("one exp per pass", single_out, single_lse);
+    for (const Row& row : rows) {
+        const auto [out, lse] = run(row.cfg);
+        check(row.name, out, lse);
+        const double mean_abs_gap = xt::mean(xt::abs(out - single_out))();
+        const double lse_gap = xt::amax(xt::abs(
+            xt::view(lse, xt::all(), xt::all(), xt::all(), 0) -
+            xt::view(single_lse, xt::all(), xt::all(), xt::all(), 0)))();
+        EXPECT_LT(mean_abs_gap, kVsSingleExpMeanAbsTol) << "mean |O - O_one_exp_per_pass|, " << row.name;
+        EXPECT_LT(lse_gap, kVsSingleExpLseAbsTol) << "max |LSE - LSE_one_exp_per_pass|, " << row.name;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Program-cache hits on fresh tensors. A launch on new tensors of the same shapes reuses the program, so its outputs
 // must match a cache miss on the same tensors bit for bit, and the earlier launch's outputs must stay as they were. One
