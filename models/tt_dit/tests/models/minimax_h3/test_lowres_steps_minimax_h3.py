@@ -20,6 +20,7 @@ import ttnn
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
 from ....pipelines.events import null_callback
+from ....pipelines.minimax_h3 import pipeline_minimax_h3
 from ....pipelines.minimax_h3.packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
@@ -34,6 +35,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     LOWRES_DEFAULTS,
     LOWRES_SCALE_ENV,
     LOWRES_STEPS_ENV,
+    LOWRES_UPSCALE_ENV,
     MiniMaxH3Pipeline,
     draw_request_latents,
     lowres_handoff_rows,
@@ -101,6 +103,17 @@ def test_handoff_upscales_in_space_only():
     expected = patchify_video_latents(frames.expand(1, CHANNELS, FRAMES, HEIGHT, WIDTH), PATCH)
 
     assert torch.equal(lowres_handoff_rows(lowres, torch.zeros_like(expected), 0.0, *SHAPE), expected)
+
+
+def test_a_bicubic_handoff_is_each_frames_own_bicubic_upscale():
+    lowres = torch.randn((1, CHANNELS, FRAMES, HEIGHT // 2, WIDTH // 2), generator=torch.Generator().manual_seed(4))
+    noise = torch.zeros((FRAMES * (HEIGHT // 2) * (WIDTH // 2), CHANNELS * 4))
+    rows = lowres_handoff_rows(patchify_video_latents(lowres, PATCH), noise, 0.0, *SHAPE, "bicubic")
+
+    upscaled = unpatchify_video_tokens(rows, FRAMES, HEIGHT, WIDTH, CHANNELS, PATCH)
+    for frame in range(FRAMES):
+        expected = torch.nn.functional.interpolate(lowres[:, :, frame], size=(HEIGHT, WIDTH), mode="bicubic")
+        assert torch.equal(upscaled[:, :, frame], expected)
 
 
 def _stage_pipeline(calls, pdd=None):
@@ -212,6 +225,54 @@ def test_lowres_stage_hands_off_video_and_carries_audio(monkeypatch, steps):
     assert torch.equal(torch.cat([audio_first.sigmas, audio_rest.sigmas[1:]]), audio_scheduler.sigmas)
 
 
+@pytest.mark.parametrize(
+    "steps, upscale, mode",
+    [("8", None, "bicubic"), ("8", "trilinear", "trilinear"), ("2", None, "trilinear"), ("2", "bicubic", "bicubic")],
+)
+def test_ahead_of_a_refine_pass_the_stage_may_run_every_forward_and_upscales_as_asked(
+    monkeypatch, steps, upscale, mode
+):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, steps)
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    monkeypatch.delenv(LOWRES_UPSCALE_ENV, raising=False)
+    if upscale:
+        monkeypatch.setenv(LOWRES_UPSCALE_ENV, upscale)
+    modes, handoff = [], pipeline_minimax_h3.lowres_handoff_rows
+    monkeypatch.setattr(
+        pipeline_minimax_h3, "lowres_handoff_rows", lambda *args: modes.append(args[-1]) or handoff(*args)
+    )
+    calls = []
+    pipeline = _stage_pipeline(calls)
+    pipeline._warming = False
+    _layout_, _noise, audio, result = _run_lowres(pipeline, _scheduler(12.0), _scheduler(3.0))
+    video_rows, _audio, rest, audio_rest = result
+
+    forwards = int(steps)
+    assert modes == [mode] and len(calls) == 1 and calls[0][3].num_inference_steps == forwards
+    assert rest.num_inference_steps == audio_rest.num_inference_steps == 8 - forwards
+    if forwards == 8:
+        # No forward is left at full resolution: the clean estimate's upscale with no noise on it, the sound done.
+        assert torch.allclose(video_rows, torch.full_like(video_rows, 2.0))
+        assert torch.equal(audio, torch.full_like(audio, 8.0))
+
+
+def test_warm_up_which_runs_no_refine_pass_keeps_a_full_resolution_forward(monkeypatch):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "8")
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    calls = []
+    pipeline = _stage_pipeline(calls)
+    pipeline._warming = True
+    _layout_, noise, _audio, result = _run_lowres(pipeline, _scheduler(12.0), _scheduler(3.0))
+    assert result[0] is noise and not calls
+
+
+def test_a_stage_with_no_forward_left_returns_its_rows_untouched():
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)  # no model: a forward would raise
+    done = _scheduler().window(8, 8)
+    rows = pipeline._denoise(None, None, None, "video", "audio", done, done, num_latent_frames=FRAMES)
+    assert rows == ("video", "audio")
+
+
 @pytest.mark.parametrize("anchors", [("first",), ("last",), ("first", "last")])
 def test_a_frame_job_runs_the_stage_on_its_lowres_condition_rows(monkeypatch, anchors):
     monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
@@ -271,7 +332,7 @@ def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None):
         return torch.full((rows, CHANNELS * 4), float(len(encoded)))
 
     def denoise(transformer, layout, prompt, video, audio, *schedules, **kwargs):
-        stages.append((layout, video.clone(), kwargs))
+        stages.append((layout, video.clone(), kwargs | {"forwards": schedules[0].num_inference_steps}))
         return video, audio
 
     pipeline._encode_keyframes, pipeline._denoise = encode, denoise
@@ -347,6 +408,22 @@ def test_a_frame_request_that_asks_for_the_stage_encodes_its_frames_at_the_low_s
     # The full-resolution stage: the condition rows of a request without the stage, bit for bit.
     num_cond = frames * 24 * 42
     assert full[0].num_condition_video_rows == num_cond and torch.equal(full[1][:num_cond], plain[:num_cond])
+
+
+@pytest.mark.parametrize("last_frame", [False, True])
+def test_a_frame_request_runs_the_two_pass_recipe_as_one_request(monkeypatch, last_frame):
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    asked = {LOWRES_STEPS_ENV: "4", LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: "3"}
+    encoded, (lowres, full, refine), _draws = _frame_request(monkeypatch, asked, last_frame)
+    frames = 1 + last_frame
+
+    assert encoded == [[(1344, 768)] * frames, [(896, 512)] * frames]  # the frames at each pass's size
+    # The first pass: every forward of the request at the low size, none left at full size.
+    assert lowres[2]["first_stage"] is True and lowres[0].num_condition_video_rows == frames * 16 * 28
+    assert [stage[2]["forwards"] for stage in (lowres, full, refine)] == [4, 0, 3]
+    # The second pass: the full-size layout and frames, on the upscaled latent.
+    assert refine[2]["first_stage"] is True and refine[0].num_condition_video_rows == frames * 24 * 42
+    assert refine[1].shape[0] == (frames + 72) * 24 * 42
 
 
 def test_lowres_stage_pdd_heads(monkeypatch):
@@ -426,6 +503,14 @@ def test_a_refine_pass_under_a_forced_step_cache_is_refused_before_any_device_wo
         pipeline("a prompt")
     monkeypatch.setenv("MINIMAX_H3_STEP_CACHE", "0")
     assert pipeline._refine_schedulers() is not None
+
+
+def test_an_upscale_the_stage_has_no_form_for_is_refused_before_any_device_work(monkeypatch, expect_error):
+    monkeypatch.setenv(LOWRES_UPSCALE_ENV, "lanczos")
+    pipeline = _refine_pipeline()
+    pipeline.vae_output_type, pipeline._force_bucket, pipeline._force_pad_to = "pt", None, None
+    with expect_error(ValueError, "MINIMAX_H3_LOWRES_UPSCALE is 'bicubic' or 'trilinear'"):
+        pipeline("a prompt")
 
 
 @pytest.mark.parametrize("anchors", [(), ("first",)])

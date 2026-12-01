@@ -168,6 +168,7 @@ from .policy import (
     align_num_frames,
     decodable_canvases,
     get_num_frames,
+    refine_denoise,
     refine_steps,
     sampler,
     served_canvases,
@@ -698,6 +699,9 @@ def draw_request_latents(
 
 LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
 LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
+#: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
+#: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
+LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
 # Weights are named by a sha256, never by a file name: of a transformer file's safetensors header (its tensor
 # table and merge recipe), or of the whole adapter file merged into the plain weights.
 EROS_MAX_BETA7_FIX1 = "d17bd72c3ed451da8bbb04b904d70121315efd4c4918e91c4858b1d7ee67c146"
@@ -766,13 +770,20 @@ def lowres_handoff_rows(
     patch_size,
     lowres_height: int,
     lowres_width: int,
+    mode: str = "trilinear",
 ) -> torch.Tensor:
-    """Full-resolution rows at `sigma` from the clean low-resolution estimate: a trilinear upscale in space,
-    re-noised with the request's own noise (the noise the low-res stage started from, at full resolution)."""
+    """Full-resolution rows at `sigma` from the clean low-resolution estimate: a `mode` upscale in space, re-noised
+    with the request's own noise (the noise the low-res stage started from, at full resolution)."""
     latents = unpatchify_video_tokens(lowres_rows, num_latent_frames, lowres_height, lowres_width, channels, patch_size)
-    upscaled = torch.nn.functional.interpolate(
-        latents, size=(num_latent_frames, latent_height, latent_width), mode="trilinear"
-    )
+    # The only place the latent is upscaled: a learned upscaler would be one more mode here.
+    if mode == "bicubic":
+        frames = latents[0].transpose(0, 1)  # each frame on its own, so no frame bleeds into the next
+        frames = torch.nn.functional.interpolate(frames, size=(latent_height, latent_width), mode="bicubic")
+        upscaled = frames.transpose(0, 1)[None]
+    else:
+        upscaled = torch.nn.functional.interpolate(
+            latents, size=(num_latent_frames, latent_height, latent_width), mode="trilinear"
+        )
     return (1.0 - sigma) * patchify_video_latents(upscaled, patch_size) + sigma * noise_rows
 
 
@@ -2491,6 +2502,10 @@ class MiniMaxH3Pipeline:
             num_frames=num_frames if self._force_bucket is None and self._force_pad_to is None else None,
         )
         self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
+        if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in ("bicubic", "trilinear"):
+            raise ValueError(
+                f"{LOWRES_UPSCALE_ENV} is 'bicubic' or 'trilinear', got {os.environ[LOWRES_UPSCALE_ENV]!r}"
+            )
 
         if references is not None:
             return self._call_ref2va(
@@ -2847,7 +2862,7 @@ class MiniMaxH3Pipeline:
             return None
         scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
         audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
-        sigmas = refine_sigmas(steps)
+        sigmas = refine_sigmas(steps, refine_denoise(os.environ))
         scheduler.set_timesteps(sigmas=sigmas)
         audio_scheduler.set_timesteps(sigmas=shift_sigmas(sigmas, self.audio_shift / self.video_shift))
         if self._pdd is not None or self._step_endpoints(scheduler, audio_scheduler) is not None:
@@ -3976,7 +3991,8 @@ class MiniMaxH3Pipeline:
         latent height, latent width), or None: `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE`
         (default 1/2) of the height and width. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS` gives both
         for this request, or none; 0 turns the stage off. None too for a latent the scale does not put on the patch
-        grid, and with no full-resolution forward left.
+        grid, and with no full-resolution forward left: the stage runs all `total` only when a refine pass
+        (`MINIMAX_H3_REFINE_STEPS`) follows, the card's two-pass recipe, which warm-up, running no refine, never does.
         """
         log = (lambda message: None) if quiet else self._log
         steps = os.environ.get(LOWRES_STEPS_ENV)
@@ -3992,7 +4008,8 @@ class MiniMaxH3Pipeline:
         scale = Fraction(scale)
         lowres_height, lowres_width = latent_height * scale, latent_width * scale
         patch_size = self.patch_size
-        if steps >= total or not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
+        last = total if refine_steps(os.environ) and not self._warming else total - 1
+        if steps > last or not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
             log(f"{steps} low-res first steps do not apply to this request: all at full resolution")
             return None
         return steps, int(lowres_height), int(lowres_width)
@@ -4085,6 +4102,7 @@ class MiniMaxH3Pipeline:
             video_rows[num_cond:],
             float(scheduler.sigmas[steps]),
             *video_shape,
+            os.environ.get(LOWRES_UPSCALE_ENV, "bicubic" if steps == total else "trilinear"),
         )
         video_rows = torch.cat([video_rows[:num_cond], handoff])
         return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
@@ -4184,6 +4202,8 @@ class MiniMaxH3Pipeline:
         in fp32 on the host, read each forward's output back and upload the noised rows, drawing off `sampler_noise`
         the video rows' noise, then the audio rows', at each step.
         """
+        if not len(scheduler.timesteps):
+            return video_rows, audio_rows  # a low-res stage ran every forward, ahead of a refine pass
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
         if (condition_spec is None) != (reference_kinds is None):

@@ -342,6 +342,22 @@ def refine_steps(env: Mapping[str, str]) -> int:
     return int(raw)
 
 
+#: `MINIMAX_H3_REFINE_DENOISE=d` is the denoise of the refine pass, the card's 0.3 when unset.
+REFINE_DENOISE_ENV = "MINIMAX_H3_REFINE_DENOISE"
+
+
+def refine_denoise(env: Mapping[str, str]) -> float:
+    """The denoise of the refine pass. Above 0.5 its sigmas would leave the quadratic half `refine_sigmas` computes."""
+    raw = env.get(REFINE_DENOISE_ENV, "0.3")
+    try:
+        denoise = float(raw)
+    except ValueError:
+        denoise = 0.0
+    if not 0.0 < denoise <= 0.5:
+        raise ValueError(f"{REFINE_DENOISE_ENV} is a denoise above 0 and at most 0.5, got {raw!r}")
+    return denoise
+
+
 # fl2va keyframe rows in the prompt arena, fixed by the checkpoint. Per keyframe: "<Picture i>: "
 # label (6 tokens), <|vision_start|>, one <|image_pad|> per merged 32x32 patch, <|vision_end|>.
 # The largest canvas resolve_canvas_size can produce is 576x1856 (a 1:4 keyframe snaps above the

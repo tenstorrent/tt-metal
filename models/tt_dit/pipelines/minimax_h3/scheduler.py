@@ -34,13 +34,13 @@ def shift_sigmas(sigmas: torch.Tensor, shift: float) -> torch.Tensor:
     return shift * sigmas / (1 + (shift - 1) * sigmas)
 
 
-def refine_sigmas(steps: int) -> torch.Tensor:
+def refine_sigmas(steps: int, denoise: float) -> torch.Tensor:
     """The video sigmas of a refine pass of ``steps`` forwards, terminal 0 included: ComfyUI's
-    ``BasicScheduler("linear_quadratic", steps, denoise=0.3)``, the grid of the 10Eros-Max card's second pass.
-    That is the last ``steps`` sigmas of the schedule over ``int(steps / 0.3)`` steps, all on its quadratic half;
-    3 steps give 0.813, 0.618, 0.347.
+    ``BasicScheduler("linear_quadratic", steps, denoise)``, at 0.3 the grid of the 10Eros-Max card's second pass.
+    That is the last ``steps`` sigmas of the schedule over ``int(steps / denoise)`` steps, all on its quadratic
+    half for a denoise up to 0.5; 3 steps at 0.3 give 0.813, 0.618, 0.347.
     """
-    denoise, threshold_noise = 0.3, 0.025
+    threshold_noise = 0.025
     total = int(steps / denoise)
     linear = total // 2
     quadratic = total - linear

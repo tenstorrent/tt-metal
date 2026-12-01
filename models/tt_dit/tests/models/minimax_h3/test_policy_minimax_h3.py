@@ -634,3 +634,11 @@ def test_refine_steps_is_zero_unless_the_switch_names_a_count(expect_error):
     for raw in ("", "-1", "3.0", "on"):
         with expect_error(ValueError, "MINIMAX_H3_REFINE_STEPS"):
             policy.refine_steps({policy.REFINE_STEPS_ENV: raw})
+
+
+def test_refine_denoise_is_the_cards_unless_the_switch_names_one_on_the_quadratic_half(expect_error):
+    assert policy.refine_denoise({}) == 0.3
+    assert policy.refine_denoise({policy.REFINE_DENOISE_ENV: "0.5"}) == 0.5
+    for raw in ("", "0", "0.51", "-0.3", "low", "nan"):
+        with expect_error(ValueError, "MINIMAX_H3_REFINE_DENOISE"):
+            policy.refine_denoise({policy.REFINE_DENOISE_ENV: raw})
