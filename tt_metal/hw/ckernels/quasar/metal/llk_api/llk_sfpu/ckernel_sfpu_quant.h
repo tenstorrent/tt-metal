@@ -50,9 +50,8 @@ constexpr std::uint32_t ZP_SPLIT_FP32 = 0x4c400000u;   // 50331648.0f = 1.5 * 2^
 constexpr int QUANT_CLAMP_LO = -128;
 constexpr int QUANT_CLAMP_HI = 127;
 constexpr int QUANT_CLAMP_HI_UINT8 = 255;
-// Int8 output is the two's-complement byte b = (n + 128) ^ 0x80, in [0, 255] for the UInt8 packer; int8
-// input is the UInt8-unpacked byte, unbiased to e = byte ^ 0x80 = x + 128 (the host folds the -128 into
-// the zero point). Both XOR with this mask, kept in LREG7.
+// Kept in LREG7. Int8 output XORs it into n + 128 to form the two's-complement byte; int8 input XORs it
+// into the UInt8-unpacked byte to get x + 128 (the host folds the -128 into the zero point).
 constexpr std::uint32_t QUANT_INT8_SIGN_MASK = 0x80u;
 constexpr std::uint32_t QUANT_SFPSWAP_IMM12_FP32 = 0x1;  // imm12[0] = 1 selects the fp32 compare
 // Register-file index of the programmable constant holding the upper bound.

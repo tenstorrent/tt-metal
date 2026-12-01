@@ -1562,15 +1562,8 @@ def test_eltwise_binary_sfpu_quant_quasar(
 
 
 # ===========================================================================
-# Family 4b — the 8-bit quantization.h entry points on the quant_family kernel: UInt8
-# output (saturate to [0, 255]), Int8 output (the two's complement byte in [0, 255], packed
-# as UInt8) and int8 input (the UInt8-unpacked byte), with Blackhole semantics. The Int32
-# entry points (BinaryOp QUANT / REQUANT / DEQUANT) are family 4 above; they appear here
-# only in the special-value test, which drives the round / clamp body the 8-bit ones share.
-#
-# Staged like family 4: raw 32-bit words in buffer_A, unpack-to-dest, one result tile per
-# (operand A, scale) tile pair. Stimuli and goldens follow the Blackhole tests
-# test_eltwise_binary_sfpu_quant_byte / _quant_byte_special.
+# Family 4b — the 8-bit quantization.h entry points (UInt8 / Int8 output, int8 input), staged like
+# family 4. Stimuli and goldens follow Blackhole's test_eltwise_binary_sfpu_quant_byte / _special.
 # ===========================================================================
 _QAPI_INT8_MIN = -128
 _QAPI_INT8_MAX = 127

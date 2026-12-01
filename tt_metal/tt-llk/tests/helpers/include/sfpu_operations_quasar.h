@@ -1860,9 +1860,8 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // One op-templated quant kernel; DEQUANT's caller passes bits of -zero_point.
         quant_family_init<quant_variant_of<OP>(), SIGN_MAGNITUDE_FORMAT>(zero_point);
     }
-    // The 8-bit quantization.h entry points, through the init macro each *_tile_init wrapper uses.
-    // requant_init goes through a function reference, which drops default arguments, so the output
-    // zero point is passed explicitly.
+    // The 8-bit quantization.h entry points, through the *_tile_init wrappers' init macro. The function
+    // reference drops requant_init's default arguments, so out_zero_point is passed explicitly.
     else if constexpr (OP == BinaryOp::QUANT_UINT8)
     {
         SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::UInt8), zero_point);
