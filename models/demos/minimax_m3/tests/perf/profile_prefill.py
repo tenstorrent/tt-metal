@@ -356,7 +356,7 @@ def main():
         tokens = load_tokens(total)
 
         def media_refs_for(c):
-            from models.demos.common.prefill.media_stub import stub_media_key
+            from models.demos.common.prefill.media.stub_keys import stub_media_key
             from models.demos.common.prefill.prefill_chunk import MediaRef
 
             a = c * chunk

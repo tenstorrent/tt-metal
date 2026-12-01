@@ -48,7 +48,7 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.demos.common.prefill.media_splice import splice_media
+from models.demos.common.prefill.media.splice import splice_media
 from models.demos.minimax_m3.tt.residual import use_sharded_residual
 from models.demos.minimax_m3.tt.weight_cache import CACHE_DUMP_MODE
 from models.demos.minimax_m3.utils.profiler_utils import COARSE, zone

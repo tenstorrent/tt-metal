@@ -18,7 +18,7 @@ import torch.nn.functional as F
 import ttnn
 from models.common.multimedia_store.reader import FetchRequest, Missing
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
-from models.demos.common.prefill.media_embedding import plan_media_splice, table_height
+from models.demos.common.prefill.media.plan import plan_media_splice, table_height
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.minimax_m3.config import MeshConfig
 from models.demos.minimax_m3.multimodal import format as media_format

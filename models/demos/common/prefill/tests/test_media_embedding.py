@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
-from models.demos.common.prefill.media_embedding import _positions, plan_media_splice, table_height, warm_media_refs
+from models.demos.common.prefill.media.plan import _positions, plan_media_splice, table_height, warm_media_refs
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, MediaRef, PrefillChunk
 
 SP, LOCAL, HIDDEN = 4, 32, 8

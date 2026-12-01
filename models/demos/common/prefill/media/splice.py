@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Stage-0 image-embedding splice on the device: the image rows plan_media_splice (media_embedding.py) lays out per
+"""Stage-0 image-embedding splice on the device: the image rows plan_media_splice (media/plan.py) lays out per
 SP row, and the lookup and where that put them over the token embeddings at a chunk's image positions."""
 
 import itertools
@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 import ttnn
-from models.demos.common.prefill.media_embedding import SplicePlan
+from models.demos.common.prefill.media.plan import SplicePlan
 
 
 class MediaSpliceBuffers:
