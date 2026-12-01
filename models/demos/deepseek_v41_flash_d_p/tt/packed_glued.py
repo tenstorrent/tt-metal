@@ -1219,15 +1219,14 @@ class GluedCall(OneCall):
 
     def _glued_write(self, i: int, rms: list, plain: list, geo) -> bool:
         """OneCall._lanes_write with each segment's offset index row (one row gather a cache kind)."""
-        from . import cores
-        from .compressor import TtServedRows
+        from .compressor import TtServedRows, cast_core_limit
 
         caches = [r.state.compress[i] for r, _ in plain]
         kinds = [[c.ckv for c in caches], [c.index_k for c in caches]]
         groups = []
         for cs in kinds:
             blocks = -(-(geo.w // cs[0].ratio) // 32)
-            groups.append(cores.max_worker_cores(self.model.mesh) // blocks)
+            groups.append(cast_core_limit(self.model.mesh) // blocks)  # (P1.6d: a non-matmul op's limit)
             if not all(c.table is None and cs[0].lanes_ok(c) for c in cs):
                 return False
             if cs[0].fp8 and groups[-1] < 1:
@@ -1276,7 +1275,7 @@ class GluedCall(OneCall):
         return calls
 
     def _index(self, block, x: ttnn.Tensor, qr: ttnn.Tensor, pre=None) -> None:
-        from .indexer import Kept, TtCandidateIndexer, TtReindexer, topk_large_indices
+        from .indexer import Kept, TtCandidateIndexer, TtReindexer, score_config, topk_large_indices
 
         if dynamic_on() and RANGES[0] and dyn("ranges"):
             return self._index_dynamic(block, x, qr, pre)
@@ -1355,7 +1354,7 @@ class GluedCall(OneCall):
                 num_links=ix.num_links,
                 chunk_start_idx=int(first.start),
                 key_compression_ratio=ix.ratio,
-                program_config=ix.score_cfg,
+                program_config=score_config(ix.score_cfg),  # (P1.6d)
                 compute_kernel_config=ix.score_ckc,
                 kv_len=max(clens),
                 seq_subshard_axis=TP_AXIS if ix.tp > 1 else None,
@@ -1515,7 +1514,15 @@ class GluedCall(OneCall):
         then per pass p (each chip's p-th segment) its top-k at its alone chip rows (DS41-342) with each chip's own
         valid length, copied back to the segment's rows."""
         from . import cores
-        from .indexer import BSEL_BLOCK, Kept, TtCandidateIndexer, TtReindexer, topk_large_indices, use_block_select
+        from .indexer import (
+            BSEL_BLOCK,
+            Kept,
+            TtCandidateIndexer,
+            TtReindexer,
+            score_config,
+            topk_large_indices,
+            use_block_select,
+        )
 
         ix, i, cfg = block.indexer, block.layer, block.cfg
         assert ix.glue, "PACKED_ATTN_ONECALL=on: INDEXER_GLUE=on"
@@ -1597,7 +1604,7 @@ class GluedCall(OneCall):
             num_links=ix.num_links,
             chunk_start_idx=0,
             key_compression_ratio=ix.ratio,
-            program_config=self._cfg32(ix),
+            program_config=score_config(self._cfg32(ix)),  # (P1.6d)
             compute_kernel_config=ix.score_ckc,
             kv_len=max(lens),
             seq_subshard_axis=TP_AXIS if ix.tp > 1 else None,

@@ -1,21 +1,27 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""FIX.15 (agent rule 18, owner 2026-10-30, narrowed 2026-11-18; P1.4 owner 2026-11-30: main's convention): the
-Tensix-core cap on a Galaxy (setting MAX_WORKER_CORES) applies to MATMULS only.
+"""Agent rule 18 (OWNER 2026-12-01, replaces every earlier wording; FIX.15, P1.4, P1.6d): on a Galaxy AT MOST
+MAX_WORKER_CORES (110) Tensix cores of a chip run MATMUL at the same time. Nothing else is capped.
 
-The Galaxy chassis' power supply trips when a chip's current rises too fast (di/dt) under matmuls on the full 12 x 10
-grid, so matmuls stay within MAX_WORKER_CORES (110) cores of a chip there, the way main's deepseek_v3_d_p MLA / KDA do
-it: the matmul program configs (tt/mm_configs.py: ``worker_grid``, 11 x 10) and ``max_grid`` / ``mm_cores`` only on the
-fused ops that contain matmuls (sparse_sdpa, ring_indexer_score_dsa, grouped_matmul, the MoE engines; and the
-index top-k, whose results depend on its core count: DS41-286). Data movement and the other non-matmul ops run on the
-full grid: the stock ops with a ``sub_core_grids`` option at NONMM_MAX_CORES (``sub_cores``, the full grid by
-default), the data-movement forks and the model's own data-movement ops at ``dm_grid`` (None: the op's whole grid;
-setting DM_GRID=capped: max_grid, the behaviour before P1.4). Inside a gather-hide region (tt/gather_hide.py,
-``nonmm_on_mm_grid``) every one of them answers the region's compute sub-device (the matmul grid) instead: an op that
-spans both sub-devices fails there (DS41-382). The three cap-only forks (nlp_concat_heads, slice_write,
-nlp_create_q_heads_split) are retired: ``slice_write`` / ``concat_heads`` / ``q_heads_split`` here call the stock ops.
-Off a Galaxy (or MAX_WORKER_CORES=0) ``max_grid`` / ``sub_cores`` / ``dm_grid`` are None: every call is the one it was.
+The Galaxy chassis' power supply trips on a matmul's current step (di/dt), so on a Galaxy:
+- matmul programs stay within MAX_WORKER_CORES: the matmul program configs (tt/mm_configs.py: ``worker_grid``,
+  11 x 10) and grouped_matmul (``max_grid``);
+- a fused op caps ONLY the cores that run its matmul phases. Where every core of the op runs a matmul phase (sparse_sdpa,
+  rms_norm's combine, mhc_pre's projection, mhc_post with stats, the RoPE fork: llama's x @ trans_mat on every
+  core), the op runs on ``max_grid`` / ``mm_cores``; where the roles sit on different cores (ring_indexer_score_dsa:
+  the score cores vs its all-gather workers) only the matmul cores are held to max_grid (CORE_CAPS=matmul:
+  indexer.score_config's ccl_beyond_grid puts the workers in the 12th column);
+- everything else runs on the full grid: the stock non-matmul ops at NONMM_MAX_CORES (``sub_cores``, the full grid by
+  default), the data-movement forks and the model's own data-movement ops at ``dm_grid`` (None: the op's whole grid;
+  DM_GRID=capped: max_grid, the grids before P1.4), the non-matmul mHC forks at ``nonmm_grid`` (CORE_CAPS=op: max_grid,
+  the grids before P1.6d). The index top-k (no matmul) stays on mm_cores: its tie order depends on its core count at
+  L20's candidate pool, and one grid inside and outside gather-hide regions keeps it one program (DS41-427).
+Inside a gather-hide region (tt/gather_hide.py, ``nonmm_on_mm_grid``) every op answers the region's compute sub-device
+(the matmul grid) instead: an op that spans both sub-devices fails there (DS41-382). The three cap-only forks
+(nlp_concat_heads, slice_write, nlp_create_q_heads_split) are retired: ``slice_write`` / ``concat_heads`` /
+``q_heads_split`` here call the stock ops. Off a Galaxy (or MAX_WORKER_CORES=0) ``max_grid`` / ``sub_cores`` /
+``dm_grid`` are None: every call is the one it was.
 
 ``init_caps(mesh)`` (model / module construction, tt/common.compute_config) records the mesh, so ``sub_cores()`` with no
 argument answers for it; with a tensor or a mesh it answers for that device."""
@@ -162,6 +168,26 @@ def dm_grid(dev=None):
     if g is None or _REGION[0] > 0 or settings.get("DM_GRID") == "capped":
         return g
     return None
+
+
+def nonmm_grid(dev=None):
+    """The ``max_grid`` of a bring-up fork with NO matmul phase that was capped as a whole before P1.6d (mhc_pre_xing in
+    every mode, plain mhc_post): CORE_CAPS=matmul (agent rule 18, owner 2026-12-01): ``dm_grid`` (the whole grid; a
+    gather-hide region's compute sub-device inside one); CORE_CAPS=op: max_grid (the grids before P1.6d). These forks
+    split independent units (token rows, y column tiles, elements) over their cores: the same bytes on any grid."""
+    if settings.get("CORE_CAPS") == "op":
+        return max_grid(dev)
+    return dm_grid(dev)
+
+
+def rope_grid(dev=None):
+    """The ``max_grid`` of the RoPE fork (ttnn.bringup.rotary_embedding_indexed, plain and chain modes): its compute is
+    llama's rotary kernel, ``matmul_tiles(x, trans_mat)`` on every core of the op, so the whole op is a matmul program
+    under agent rule 18 (owner 2026-12-01): CORE_CAPS=matmul: max_grid (11 x 10 on a Galaxy); CORE_CAPS=op: dm_grid
+    (P1.4's whole grid, 120 matmul cores on a Galaxy). Rows are independent: the same bytes on any grid."""
+    if settings.get("CORE_CAPS") == "op":
+        return dm_grid(dev)
+    return max_grid(dev)
 
 
 def slice_write(src: ttnn.Tensor, dst: ttnn.Tensor, begins, ends, steps) -> None:

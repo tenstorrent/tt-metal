@@ -39,7 +39,7 @@ from . import host_alloc
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS
-from .cores import dm_grid, from_torch, in_region, sub_cores, sub_cores_tiled, to_rm
+from .cores import from_torch, in_region, rope_grid, sub_cores, sub_cores_tiled, to_rm
 from .settings import settings
 
 
@@ -102,8 +102,8 @@ def rope_stock(
     = x's. Does not consume its inputs. ROPE_UNIFORM_PROGRAM=on (P.5): the same op through the fork
     ttnn.bringup.rotary_embedding_indexed, one program for the mesh instead of one per chip (the fork's former
     `uniform` option, automatic since P1.4 for kv_actual_global 0); off: the stock op (one program a chip; the fork
-    inside a gather-hide region, where the stock op takes no grid). Grid: dm_grid (P1.4: the whole grid; a gather-hide
-    region's compute sub-device).
+    inside a gather-hide region, where the stock op takes no grid). Grid: rope_grid (P1.6d, rule 18: the compute is a
+    matmul on every core, so max_grid; CORE_CAPS=op: P1.4's dm_grid, the whole grid).
     ``site`` / ``mesh`` (FORK_OUT_BUFFERS=on, P.16): the call writes that site's load-time output (tt/host_alloc.py) when its
     spec has one, and returns that very object."""
     rd = cos.shape[-1]
@@ -129,7 +129,7 @@ def rope_stock(
                 rotary_offset=x.shape[-1] - rd,
                 concat_prefix=prefix,
                 output_tensor=out,
-                max_grid=dm_grid(),
+                max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
             )
             return out
         return ttnn.bringup.rotary_embedding_indexed(
@@ -143,11 +143,13 @@ def rope_stock(
             rotary_dim=rd,
             rotary_offset=x.shape[-1] - rd,
             concat_prefix=prefix,
-            max_grid=dm_grid(),
+            max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
         )
     # (ROPE_UNIFORM_PROGRAM=off: the stock op's per-coordinate programs; inside a gather-hide region the fork, the
-    # only one that takes a grid, DS41-382)
-    grid = {"max_grid": dm_grid()} if in_region() else {}
+    # only one that takes a grid, DS41-382; P1.6d CORE_CAPS=matmul: the fork wherever the matmul cap applies, its
+    # compute being a matmul on every core)
+    g = rope_grid()
+    grid = {"max_grid": g} if (in_region() or (g is not None and settings.get("CORE_CAPS") == "matmul")) else {}
     op = ttnn.bringup.rotary_embedding_indexed if grid else ttnn.experimental.deepseek_prefill.rotary_embedding_indexed
     return op(
         x,
@@ -186,7 +188,7 @@ def rope_chain(x, cos, sin, trans, rotary_offset: int, out=None, **chain) -> ttn
         rotary_dim=cos.shape[-1],
         rotary_offset=rotary_offset,
         output_tensor=out,
-        max_grid=dm_grid(),
+        max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
         **chain,
     )
     return out if out is not None else r

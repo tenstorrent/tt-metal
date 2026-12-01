@@ -1117,3 +1117,41 @@
   `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "TOPK_DUMP=/tmp/topk_after.json
   TOPK_BASE=/tmp/topk_before.json scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/test_topk_resync.py"`.
+
+## P1.6d (perf, attempt 1): core caps follow the matmul kernels (OWNER 2026-12-01, rule 18)
+
+- Expected saving a chunk (written before measuring): device: the unpacked single-request path's ring indexer score
+  gets 110 instead of 100 score cores (its all-gather worker column moves to column 11): up to -9 % of that op's
+  compute time, ~-0.1 to -0.4 ms a chunk at 8192 (the score is ~1-2 ms a source layer); the RoPE fork goes 120 -> 110
+  cores (a COMPLIANCE fix, its compute is a matmul): up to +0.05 ms a chunk; the mHC forks without a matmul get the
+  whole grid: ~0 (their units are token rows, mostly <= 110 at these shapes). Packed path: ~0 (its score has no
+  all-gather (keys_gathered) and its attention runs inside gather-hide regions, whose compute sub-device IS 11 x 10).
+  Host: 0. Net: roughly flat; this is a rule-conformance step, not a speed pick.
+- Needs no full load for the op checks: tests/test_p16d_grids.py (mesh only) compares 11 x 10 vs 12 x 10 outputs bit
+  for bit; the full load only for the gate (cross_branch = layer records vs P1.6c's, bit-identical expected).
+- Audit (results/P1.6d_report.md, one row a program): "matmul" = the kernel issues FPU matmul_tiles / matmul_block
+  on that core (grep of every fork's / native op's kernels). Findings beyond the brief: the RoPE fork's compute is
+  llama's `matmul_tiles(x, trans_mat)` on every core, so P1.4's whole-grid RoPE was 120 matmul cores: re-capped
+  (tt/cores.rope_grid). rms_norm's combine, mhc_pre's projection and mhc_post's stats also matmul on every core: kept
+  capped. mhc_pre_xing (every mode, incl. pack-stats) and plain mhc_post have no matmul: tt/cores.nonmm_grid (dm_grid
+  semantics: the whole grid; a gather-hide region's compute sub-device inside one).
+- Fork change: ttnn.bringup indexer_score `IndexerScoreProgramConfig.ccl_beyond_grid` (default False): the fused
+  ring score's all-gather worker column goes right of max_grid (column 11), the score keeps 11 x 10 = 110 matmul cores
+  (was 10 x 10). tt/indexer.score_config picks it outside regions with CORE_CAPS=matmul (unpacked path; packed calls
+  are keys_gathered or in regions: no effect). The workers' global semaphores already cover the full grid (tt_ccl).
+- Tried and reverted: topk_large_indices on sub_cores (no matmul). Op test bit-identical on 110 / 120 (random tied
+  rows), but the model's L20 candidate pool picked other tied blocks (cross_branch 40 of 91 records differ from
+  layer_L20), and the site run in and out of a region built a second program (no_rebuild lanes4x1600s 1 build). Kept on
+  mm_cores: DS41-427. The engram pack is not moved either: its column-block plan follows the core count.
+- Switch: CORE_CAPS (matmul default / op = the grids before P1.6d). compressor.cast_core_limit: the stock fp8 cast's
+  limit is the whole grid (op: 110); packed_glued's encode groups use it.
+- Known issues: DS41-176 / 180 / 283 / 285 / 286 / 382 reworded to rule 18 of 2026-12-01; DS41-427 new.
+- Checks: tests/test_p16d_grids.py (mesh only, 0 loads): 16 / 16 bit-identical, ms a call in the report.
+  Gate P1.6d --check: PASS (cross_branch 0 of 91 differ vs P1.6c; determinism 0; no_rebuild all 1, 0 builds; walls).
+  phase1_compare P1.6c -> P1.6d: flat within noise; flagged 4x2k p139264 +0.6 (experts) and p786432 +0.8 (attention,
+  history_gather): neither section's programs changed on the packed path; single 524k / 786k / 1M -1.9 / -2.0 / -1.0.
+- Per-chunk values touched: none. Every choice here is per-site and fixed at load or per region context (in_region),
+  never per chunk; no program-cache key gained a per-chunk value (no_rebuild 0 builds after warm-up).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.6d --spec $BRINGUP_SPEC --check`; op check:
+  `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_p16d_grids.py"`.

@@ -48,7 +48,7 @@ from .ccl import dealloc
 from .common import DRAM, TP_AXIS, compute_config, tp_sum
 from .cores import from_torch, max_grid
 from .cores import maximum as cores_maximum
-from .cores import sub_cores, sub_cores_tiled
+from .cores import nonmm_grid, sub_cores, sub_cores_tiled
 from .layout import HC, row_split_to_device, streams_cols_to_chip_major
 from .settings import settings
 
@@ -293,7 +293,12 @@ class TtEngramAdd:
                 )
             else:
                 out = ttnn.bringup.mhc_post(
-                    value, h, gate, self.eye(rows), post_col=self.gate_col, max_grid=max_grid()
+                    value,
+                    h,
+                    gate,
+                    self.eye(rows),
+                    post_col=self.gate_col,
+                    max_grid=nonmm_grid(),  # P1.6d: no matmul (no stats)
                 )  # X'_n = gate_n value + h_n
             dealloc(value)
             dealloc(gate)

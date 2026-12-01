@@ -53,7 +53,7 @@ import ttnn
 from . import ccl, host_alloc
 from .ccl import dealloc
 from .common import DRAM, TP_AXIS, act_dtype, cast, fp32_acc, tp_sum
-from .cores import from_torch, max_grid, sub_cores
+from .cores import from_torch, max_grid, nonmm_grid, sub_cores
 from .settings import settings
 
 PACK_N = 1  # mhc_pre_xing_pack with one "stream": the sum of squares lands in column n (n + 2) = 3
@@ -112,7 +112,9 @@ class TtDistributedRmsNorm:
         """[1, 1, R, H/TP] fp32 -> rsqrt(mean over the full row of x^2 + eps) [1, 1, R, 1] fp32, replicated over TP."""
         rows = x.shape[-2]
         mix = ttnn.slice(x, [0, 0, 0, 0], [1, 1, rows, 32], memory_config=DRAM, sub_core_grids=sub_cores(x))
-        packed = ttnn.bringup.mhc_pre_xing_pack(mix, x, n=PACK_N, max_grid=max_grid())
+        packed = ttnn.bringup.mhc_pre_xing_pack(
+            mix, x, n=PACK_N, max_grid=nonmm_grid()
+        )  # P1.6d: no matmul, one token row a unit
         dealloc(mix)
         part = ttnn.slice(
             packed, [0, 0, 0, SS_COL], [1, 1, rows, SS_COL + 1], memory_config=DRAM, sub_core_grids=sub_cores(packed)

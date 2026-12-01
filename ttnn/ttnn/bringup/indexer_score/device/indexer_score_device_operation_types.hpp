@@ -31,6 +31,12 @@ struct IndexerScoreProgramConfig {
     // max_grid_y - 1) of the device's compute grid. 0 = the whole grid (default, the program it always was).
     std::size_t max_grid_x = 0;
     std::size_t max_grid_y = 0;
+    // Bring-up option (deepseek_v41_flash_d_p P1.6d, agent rule 18 as of owner 2026-12-01: at most 110 cores of a
+    // chip run MATMUL; non-matmul roles are not capped): the fused ring op's all-gather worker column(s) sit just
+    // right of the max_grid rectangle (outside it) when the device grid has them, so the matmul (score) cores keep
+    // the whole max_grid rectangle. false = the workers inside max_grid (the program it always was). No effect
+    // without max_grid, with keys_gathered (no all-gather) or where the device grid has no column past max_grid.
+    bool ccl_beyond_grid = false;
 };
 
 // The device's compute grid cut to the config's max_grid (FIX.15)
@@ -42,6 +48,18 @@ inline tt::tt_metal::CoreCoord op_grid(tt::tt_metal::CoreCoord g, const IndexerS
         g.y = std::min<std::size_t>(g.y, cfg.max_grid_y);
     }
     return g;
+}
+
+// The fused ring op's compute columns and the all-gather workers' first column (P1.6d ccl_beyond_grid): the
+// workers take reserved_cols columns right of the compute ones, inside max_grid unless ccl_beyond_grid finds them
+// free past it.
+inline uint32_t ring_compute_cols(
+    tt::tt_metal::CoreCoord device_grid, const IndexerScoreProgramConfig& cfg, uint32_t reserved_cols) {
+    const auto g = op_grid(device_grid, cfg);
+    if (cfg.ccl_beyond_grid && reserved_cols > 0 && device_grid.x >= g.x + reserved_cols) {
+        return static_cast<uint32_t>(g.x);
+    }
+    return static_cast<uint32_t>(g.x) - reserved_cols;
 }
 
 // Resolve head_group_size to a concrete head count (0 = all Hi). Single-sourced so validate and the

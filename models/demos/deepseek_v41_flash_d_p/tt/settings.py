@@ -1855,23 +1855,39 @@ TABLE = {
     "MAX_WORKER_CORES": Setting(
         110,
         None,
-        "FIX.15 (agent rule 18, owner 2026-10-30, narrowed 2026-11-18; P1.4 owner 2026-11-30, main's convention): on a "
-        "Galaxy (cluster type GALAXY / TG / BLACKHOLE_GALAXY) MATMULS only stay within this many Tensix cores of a "
-        "chip: the chassis' power supply trips when a chip's current rises too fast (di/dt) under matmuls on the full "
-        "12 x 10 = 120-core grid. tt/cores.py: the matmul program configs (worker_grid: the compute grid cut to its full "
-        "rows' width, 11 x 10 = 110 on the Galaxy's 12 x 10) and max_grid / mm_cores only on the fused ops that contain "
-        "matmuls (sparse_sdpa, ring_indexer_score_dsa, grouped_matmul, the MoE engines) and the index top-k (its "
-        "results depend on its core count, DS41-286). Data movement and the other non-matmul ops run on the full grid "
-        "(NONMM_MAX_CORES, DM_GRID); inside a gather-hide region on its compute sub-device (the matmul grid). Other "
-        "boxes keep the full grid. 0 = no cap anywhere (the grid each op picks itself: the path before FIX.15, for "
-        "comparison only; never on a Galaxy in service)",
+        "Agent rule 18 (OWNER 2026-12-01, replaces every earlier wording; FIX.15, P1.4, P1.6d): on a Galaxy (cluster "
+        "type GALAXY / TG / BLACKHOLE_GALAXY) AT MOST this many Tensix cores of a chip run MATMUL at the same time "
+        "(the chassis' supply trips on a matmul's current step, di/dt); nothing else is capped. tt/cores.py: matmul "
+        "programs (the program configs: worker_grid, 11 x 10 = 110 of the Galaxy's 12 x 10; grouped_matmul) and the "
+        "cores of a fused op that run its matmul phases (max_grid / mm_cores: sparse_sdpa, rms_norm, mhc_pre, "
+        "mhc_post with stats, the RoPE fork, ring_indexer_score_dsa's score cores, the MoE engines) stay within it; "
+        "the other roles of a fused op (the ring score's all-gather workers, CORE_CAPS) and every non-matmul op "
+        "(NONMM_MAX_CORES, DM_GRID, CORE_CAPS) take the whole grid; inside a gather-hide region every op stays on its "
+        "compute sub-device (the matmul grid). Results/P1.6d_report.md: the program-by-program map. Other boxes keep "
+        "the full grid. 0 = no cap anywhere (the path before FIX.15, for comparison only; never on a Galaxy in service)",
     ),
     "NONMM_MAX_CORES": Setting(
         0,
         None,
-        "owner 2026-11-18: the core cap of the stock NON-matmul ops (tt/cores.py sub_cores and its helpers: to_rm, "
-        "to_tile, maximum, typecast) where MAX_WORKER_CORES applies: only matmuls must stay within MAX_WORKER_CORES "
-        "(PSU di/dt). 0 = the full grid (120 on the Galaxy). 110 = the behaviour before 2026-11-18",
+        "owner 2026-11-18 / 2026-12-01 (rule 18: only matmuls stay within MAX_WORKER_CORES): the core count of the "
+        "stock NON-matmul ops (tt/cores.py sub_cores and its helpers: to_rm, to_tile, maximum, typecast) where "
+        "MAX_WORKER_CORES applies. 0 = the full grid (120 on the Galaxy; the rule). 110 = the behaviour before "
+        "2026-11-18, for comparison only",
+    ),
+    "CORE_CAPS": Setting(
+        "matmul",
+        ("matmul", "op"),
+        "P1.6d (OWNER 2026-12-01, agent rule 18: AT MOST 110 cores of a chip run MATMUL at the same time; nothing "
+        "else is capped; a fused op caps only the cores of its matmul phases). matmul = the cap follows the matmul "
+        "kernels (tt/cores.py nonmm_grid / rope_grid, indexer.score_config): the mHC forks without a matmul phase "
+        "(mhc_pre_xing incl. its collapse and pack-stats modes, plain mhc_post) on dm_grid (the whole grid; a "
+        "gather-hide region's compute sub-device inside one); the RoPE fork (llama's compute: x @ trans_mat, "
+        "matmul_tiles on every core) on max_grid; the fused ring indexer score's all-gather worker column past "
+        "max_grid (fork option ccl_beyond_grid: the score's matmul cores keep the whole 11 x 10, the workers the 12th "
+        "column; outside gather-hide regions); the stock fp8 row cast's core limit (compressor.cast_core_limit) the whole "
+        "grid. The index top-k (no matmul) stays on mm_cores either way (DS41-427). op = the grids before P1.6d "
+        "(those mHC forks on max_grid, the RoPE fork on dm_grid, the ring score's workers inside max_grid, the cast "
+        "limit MAX_WORKER_CORES). Data placement only: the same bytes either way",
     ),
     "DM_GRID": Setting(
         "full",

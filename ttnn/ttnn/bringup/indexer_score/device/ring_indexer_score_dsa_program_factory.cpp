@@ -241,7 +241,10 @@ ProgramDescriptor build_ring_program_descriptor_impl(
     TT_FATAL(phys_grid.x > reserved_cols, "indexer_score fused: grid too small to reserve {} AG cols", reserved_cols);
     // Compute columns after reserving the AG worker column(s); NOTE this differs from the classic factory's
     // grid_x (which is the FULL grid width) -- here the rightmost reserved_cols columns belong to the AG.
-    const uint32_t compute_cols_x = phys_grid.x - reserved_cols;
+    // (P1.6d ccl_beyond_grid: the reserved columns right of max_grid where the device grid has them; the compute
+    // keeps every max_grid column)
+    const uint32_t compute_cols_x =
+        ring_compute_cols(q.device()->compute_with_storage_grid_size(), args.program_config, reserved_cols);
     const CoreCoord ccl_core_grid_offset{compute_cols_x, 0};  // AG workers start in the first reserved column
 
     const uint32_t ring_size = ring_size_for(args, q);  // shared with validate/signaler (same ring extent)

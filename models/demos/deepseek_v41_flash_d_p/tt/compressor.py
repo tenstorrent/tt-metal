@@ -277,11 +277,20 @@ def index_k_source() -> str:
     return "private"
 
 
+def cast_core_limit(mesh) -> int:
+    """The most cores the stock per_token_cast_to_fp8 (one core a 32-row block, picked by the op) may run on. P1.6d
+    (agent rule 18, owner 2026-12-01: only matmuls are capped): a non-matmul op, so the whole grid; CORE_CAPS=op:
+    MAX_WORKER_CORES (the limit before P1.6d)."""
+    if settings.get("CORE_CAPS") == "op" or cores.in_region():  # (a gather-hide region: its compute sub-device)
+        return cores.max_worker_cores(mesh)
+    g = mesh.compute_with_storage_grid_size()
+    return g.x * g.y
+
+
 def _check_cast_cores(mesh, n: int) -> None:
     blocks = -(-n // 32)
-    assert blocks <= cores.max_worker_cores(
-        mesh
-    ), f"per_token_cast_to_fp8 would run {blocks} cores (> MAX_WORKER_CORES {cores.max_worker_cores(mesh)})"
+    limit = cast_core_limit(mesh)
+    assert blocks <= limit, f"per_token_cast_to_fp8 would run {blocks} cores (> {limit})"
 
 
 def fp8_rows(mesh, rows_rm: ttnn.Tensor) -> ttnn.Tensor:

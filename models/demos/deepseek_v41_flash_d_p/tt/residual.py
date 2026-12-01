@@ -26,7 +26,7 @@ import ttnn
 from . import host_alloc, lean
 from .ccl import dealloc
 from .common import DRAM, cast
-from .cores import max_grid, sub_cores, sub_cores_tiled
+from .cores import max_grid, nonmm_grid, sub_cores, sub_cores_tiled
 from .layout import HC
 from .settings import settings
 
@@ -177,13 +177,15 @@ class TtHcResidual:
     def _fused(self, x, mix, y, rows):
         n = self.n
         if self.fold:  # GLUE_FOLD=on (P.19): post / comb read from the packed mixes
-            return ttnn.bringup.mhc_post(y, x, mix, mix, post_col=n, comb_col=2 * n, max_grid=max_grid())
+            return ttnn.bringup.mhc_post(
+                y, x, mix, mix, post_col=n, comb_col=2 * n, max_grid=nonmm_grid()
+            )  # P1.6d: no matmul (no stats)
         post = ttnn.slice(mix, [0, 0, 0, n], [1, 1, rows, 2 * n], memory_config=DRAM, sub_core_grids=sub_cores(mix))
         comb = ttnn.slice(
             mix, [0, 0, 0, 2 * n], [1, 1, rows, 2 * n + n * n], memory_config=DRAM, sub_core_grids=sub_cores(mix)
         )
         out = ttnn.bringup.mhc_post(
-            y, x, post, comb, max_grid=max_grid()
+            y, x, post, comb, max_grid=nonmm_grid()  # P1.6d: no matmul (no stats)
         )  # comb_transposed=True (default): output k reads comb[j n + k]
         dealloc(post)
         dealloc(comb)

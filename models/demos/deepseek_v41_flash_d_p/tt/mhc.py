@@ -38,7 +38,7 @@ from . import ccl, host_alloc
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, TP_AXIS, compute_config, fpu_weight, tp_sum
-from .cores import from_torch, max_grid, sub_cores
+from .cores import from_torch, nonmm_grid, sub_cores
 from .layout import HC, streams_cols_to_chip_major
 from .settings import settings
 
@@ -133,7 +133,7 @@ class TtHcMixes:
             x, self.fn_t, site="hc.fn", dtype=ttnn.float32, compute_kernel_config=self.ckc, memory_config=DRAM
         )
         packed = ttnn.bringup.mhc_pre_xing_pack(
-            mix, x, n=HC, max_grid=max_grid()
+            mix, x, n=HC, max_grid=nonmm_grid()
         )  # column 24 = this chip's sum of x^2 (exact)
         dealloc(mix)
         return packed
@@ -230,7 +230,7 @@ class TtHcMixes:
             hc_output=hco,
             y_output=yo,
             **partials,
-            max_grid=max_grid(),
+            max_grid=nonmm_grid(),
         )
         dealloc(red)
         # (the kept objects: the op returns new wrappers of their buffers, DS41-149)
@@ -242,7 +242,7 @@ class TtHcMixes:
             x, self.fn_t, site="hc.fn", dtype=ttnn.float32, compute_kernel_config=self.ckc, memory_config=DRAM
         )
         packed = ttnn.bringup.mhc_pre_xing_pack(
-            mix, x, n=HC, max_grid=max_grid()
+            mix, x, n=HC, max_grid=nonmm_grid()
         )  # column 24 = this chip's sum of x^2 (exact)
         dealloc(mix)
         if self.rows:  # OWN_ROWS=on (P.23): whole rows
@@ -262,7 +262,7 @@ class TtHcMixes:
                 hc_eps=self.hc_eps,
                 sinkhorn_iters=self.iters,
                 deepseek=True,
-                max_grid=max_grid(),
+                max_grid=nonmm_grid(),
             )
             dealloc(red)
             return hc

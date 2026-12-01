@@ -1,0 +1,86 @@
+{
+ "used": [
+  {
+   "id": "DS41-286",
+   "how": "kept topk_large_indices on mm_cores after a 120-core attempt changed L20's records (cross_branch 40/91) - its core-count tie dependence holds after P1.6c (now DS41-427)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-382",
+   "how": "every moved op takes dm_grid / nonmm_grid (the region's compute sub-device inside a gather-hide region); indexer.score_config keeps the workers inside max_grid in a region",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-340",
+   "how": "did not touch the MoE block's process-wide set_max_grid (P1.7's, OV-97)",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-283",
+   "evidence": "cause read as 'rule 18: 120-core programs'; rule 18 of 2026-12-01 caps matmuls only, so those non-matmul programs are allowed: entry rewritten (known_issues.md)",
+   "cited": false
+  },
+  {
+   "id": "DS41-285",
+   "evidence": "called non-matmul binary ops on 120 cores a rule-18 violation; under the 2026-12-01 wording they are allowed (sub_cores = full grid, NONMM_MAX_CORES 0): entry rewritten",
+   "cited": false
+  }
+ ],
+ "missing": [
+  "which bring-up fork kernels contain matmul_tiles / matmul_block (rms_norm's combine, mhc_post stats, mhc_pre projection, the RoPE fork's trans-mat matmul): the P1.4 audit treated the RoPE fork as data movement",
+  "a top-k whose grid differs inside and outside gather-hide regions builds a second program after warm-up (rule 20)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the ring score's workers moved to the free 12th column (fork option ccl_beyond_grid), no shape changed"
+  }
+ ],
+ "cited_only": [
+  "DS41-176",
+  "DS41-307",
+  "DS41-427"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "P1.6d",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T10:29:01",
+  "head": "bf369abd5a2",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.6d.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.6d_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/P1.6d.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_p16d_grids.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/collapse.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/cores.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram_add.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/mhc.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/norm.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/residual.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/rope.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/indexer_score/README.md",
+   "ttnn/ttnn/bringup/indexer_score/device/indexer_score_device_operation.cpp",
+   "ttnn/ttnn/bringup/indexer_score/device/indexer_score_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp",
+   "ttnn/ttnn/bringup/indexer_score/indexer_score_nanobind.cpp"
+  ]
+ }
+}

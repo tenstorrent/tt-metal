@@ -33,6 +33,7 @@ prefer the source op then.
 
 ## Options
 - `max_grid_x` / `max_grid_y` (int, default 0 = no limit) in `ttnn.bringup.IndexerScoreProgramConfig` (indexer_score_dsa, ring_indexer_score_dsa): the op's cores inside that rectangle of the grid (FIX.15, a Galaxy's 110-core cap: 11 x 10); default the whole grid.
+- `ccl_beyond_grid` (bool, default False) in `ttnn.bringup.IndexerScoreProgramConfig` (ring_indexer_score_dsa with its fused all-gather): the all-gather worker column(s) right of the `max_grid` rectangle when the device grid has them, so the score (matmul) cores keep the whole `max_grid` rectangle (Galaxy: 11 x 10 = 110 score cores + the workers in column 11, instead of 10 x 10 + the workers in column 10). Agent rule 18 as of 2026-12-01: only matmul cores are capped. No effect without max_grid, with keys_gathered, or with no free column. Used by deepseek_v41_flash_d_p (P1.6d, setting CORE_CAPS=matmul; tt/indexer.score_config).
 Fork additions marked; the rest as the source (`indexer_score_nanobind.cpp`).
 
 Realistic (use by default):

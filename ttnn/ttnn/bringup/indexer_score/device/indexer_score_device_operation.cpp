@@ -840,7 +840,8 @@ IndexerScoreDeviceOperation::create_op_performance_model(
             compute_grid_x > reserved_cols,
             "indexer_score fused: grid too small to reserve {} AG columns",
             reserved_cols);
-        compute_grid_x -= reserved_cols;
+        compute_grid_x = ring_compute_cols(
+            q.device()->compute_with_storage_grid_size(), attrs.program_config, reserved_cols);  // (P1.6d)
     }
     const uint64_t num_cores = banded_core_count(group_count, band_count, compute_grid_x, grid.y);
 

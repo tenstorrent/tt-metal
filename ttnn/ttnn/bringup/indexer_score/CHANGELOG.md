@@ -443,3 +443,15 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
   device/ring_indexer_score_dsa_program_factory.{cpp,hpp}, device/ring_indexer_score_schedule.hpp,
   device/kernels/{compute,reader,writer}_indexer_score.cpp, device/kernels/indexer_ring_schedule.hpp,
   indexer_score_nanobind.cpp, README.md, ../INDEX.md.
+
+### ccl_beyond_grid: the fused all-gather's workers past max_grid (P1.6d)
+- What: `IndexerScoreProgramConfig.ccl_beyond_grid` (default False = the program it was). With it, max_grid set, the
+  fused all-gather present and the device grid holding the reserved column(s) right of max_grid, the ring factory
+  keeps every max_grid column for the score and lays the workers from column max_grid_x down (COL_MAJOR, as before);
+  `ring_compute_cols` (device_operation_types.hpp) is the one place that decides, shared by the factory and the
+  performance model. The workers' global semaphores already cover the whole grid (the model's tt_ccl).
+- Why: agent rule 18 (owner 2026-12-01): at most 110 cores of a Galaxy chip run MATMUL; a fused op caps only the cores
+  of its matmul phases. Before, max_grid 11 x 10 held the workers too: 10 x 10 = 100 score cores + 1 worker column.
+- Needed by: deepseek_v41_flash_d_p P1.6d
+- Files: device/indexer_score_device_operation_types.hpp, device/ring_indexer_score_dsa_program_factory.cpp,
+  device/indexer_score_device_operation.cpp, indexer_score_nanobind.cpp, README.md
