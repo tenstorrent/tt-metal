@@ -105,6 +105,18 @@ def row_split_row(t, p, start, sp, tp, rows_total):
     return a.reshape(-1, a.shape[-1])[i]
 
 
+def _defer():
+    import os as _os
+
+    return _os.environ.get("P_ZC_S3_DEFER", "1") == "1"
+
+
+def _ttnn():
+    import ttnn
+
+    return ttnn
+
+
 class S3Capture:
     """Installed once (P_ZC); ``arm(n, start, rows)`` before the request's last chunk, ``take()`` after it. Wraps model.layer (inputs of 37-39, the final output) and
     TtCompressor._pool (p of L2/8/14) while armed. The reads inside the forward block on the device once per captured tensor (only in the armed chunk)."""
@@ -119,6 +131,7 @@ class S3Capture:
         self.cur_layer = None
         self.res = {}
         self.check, self.verified, self.prev_verified = {}, 0, 0
+        self.pending = []  # pfrate 12-01 (P_ZC_S3_DEFER): device copies taken inside the forward, read in take() after the chunk (no host sync mid-forward)
         orig_layer = self.m.layer
         orig_pool = CMP.TtCompressor._pool
         cap = self
@@ -135,17 +148,22 @@ class S3Capture:
             cap.cur_layer = i
             if i in TAP_LAYERS and hasattr(h, "streams"):
                 pos = [p for p in range(n - TAP_ROWS, n) if s0 <= p < s0 + rows]  # (pfrate 11-30: the window positions inside THIS chunk; the rest come from an earlier chunk / the slot's previous request, merge_taps)
-                if pos:
+                if pos and _defer() and not full(h):  # (a device copy now, the host read after the chunk: the forward never waits for the host)
+                    cap.pending.append(("tap", i, _ttnn().clone(h.streams, memory_config=_ttnn().DRAM_MEMORY_CONFIG), pos, s0, rows))
+                elif pos:
                     x = own_rows(h.streams, pos, s0, cap.sp, cap.tp, rows)  # [len(pos), 4H]
                     xm = x.reshape(len(pos), HC, HIDDEN).mean(dim=1)
                     cap.res.setdefault("tap_parts", {}).setdefault(i, []).append((pos, xm))
-                if len(pos) == TAP_ROWS:
+                if len(pos) == TAP_ROWS and not (_defer() and not full(h)):
                     cap.res.setdefault("taps", {})[i] = xm
                     if full(h):
                         ref = cap.m.to_host(h).float()[pos[0] - s0 : pos[-1] - s0 + 1, : HC * HIDDEN]
                         cap.check[f"taps_L{i}"] = float((ref - x).abs().max())
             out = orig_layer(i, h, start, st, end=end)
-            if i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows:
+            if i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows and _defer() and not full(out):
+                tt_ = _ttnn()
+                cap.pending.append(("head", tt_.clone(out.streams, memory_config=tt_.DRAM_MEMORY_CONFIG), tt_.clone(out.pre, memory_config=tt_.DRAM_MEMORY_CONFIG), n, s0, rows))
+            elif i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows:
                 x = own_rows(out.streams, [n - 1], s0, cap.sp, cap.tp, rows)[0].reshape(HC, HIDDEN)
                 p = own_rows(out.pre, [n - 1], s0, cap.sp, cap.tp, rows)[0][:HC]
                 cap.res["headin"] = (x, p)
@@ -161,6 +179,10 @@ class S3Capture:
         def pool(self_c, p):
             if cap.armed is not None and cap.cur_layer in PREVCS_LAYERS and cap.armed[1] <= cap.armed[0] - 1 < cap.armed[1] + cap.armed[2]:
                 n, s0, rows = cap.armed
+                if _defer() and not full(p) and not (_os_env("P_ZC_S3_VERIFY") == "1" and cap.prev_verified < len(PREVCS_LAYERS)):
+                    tt_ = _ttnn()
+                    cap.pending.append(("prev", cap.cur_layer, tt_.clone(p, memory_config=tt_.DRAM_MEMORY_CONFIG), n, s0, rows))
+                    return orig_pool(self_c, p)
                 cap.res.setdefault("prevcs", {})[cap.cur_layer] = own_rows(p, [n - 1], s0, cap.sp, cap.tp, rows)[0][:1024]
                 if full(p) or (_os_env("P_ZC_S3_VERIFY") == "1" and cap.prev_verified < len(PREVCS_LAYERS)):  # the model's own host path for row-split tensors (tt/layout.row_split_to_host)
                     from models.demos.deepseek_v41_flash_d_p.tt.layout import row_split_to_host
@@ -179,8 +201,38 @@ class S3Capture:
         self.armed = (int(n), int(start), int(rows))
         if not keep:
             self.res = {}
+            if self.pending:  # (copies of a request that never reached take(), e.g. a failed one)
+                for e in self.pending:
+                    for x in e[1:]:
+                        if hasattr(x, "shape") and not isinstance(x, (list, tuple)):
+                            try:
+                                _ttnn().deallocate(x)
+                            except Exception:  # noqa: BLE001
+                                pass
+                self.pending = []
 
     def take(self):
+        """the captured S3 rows; deferred copies are read here (after the chunk: the device runs the copies in order, one wait at the end)"""
+        if self.pending:
+            tt_ = _ttnn()
+            for e in self.pending:
+                if e[0] == "tap":
+                    _, i, c, pos, s0, rows = e
+                    xm = own_rows(c, pos, s0, self.sp, self.tp, rows).reshape(len(pos), HC, HIDDEN).mean(dim=1)
+                    self.res.setdefault("tap_parts", {}).setdefault(i, []).append((pos, xm))
+                    if len(pos) == TAP_ROWS:
+                        self.res.setdefault("taps", {})[i] = xm
+                    tt_.deallocate(c)
+                elif e[0] == "head":
+                    _, cs, cp, n, s0, rows = e
+                    self.res["headin"] = (own_rows(cs, [n - 1], s0, self.sp, self.tp, rows)[0].reshape(HC, HIDDEN), own_rows(cp, [n - 1], s0, self.sp, self.tp, rows)[0][:HC])
+                    tt_.deallocate(cs)
+                    tt_.deallocate(cp)
+                elif e[0] == "prev":
+                    _, L, c, n, s0, rows = e
+                    self.res.setdefault("prevcs", {})[L] = own_rows(c, [n - 1], s0, self.sp, self.tp, rows)[0][:1024]
+                    tt_.deallocate(c)
+            self.pending = []
         r, self.armed = self.res, None
         return r
 
