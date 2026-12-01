@@ -142,7 +142,6 @@ class TestTrayPower(SensorCase):
         self.assertEqual((tp.status, tp.cause), (WARN, ""))
         self.assertEqual(causes, {}, "a latch older than the run explains no lost chip")
 
-
     def test_an_hsc_that_did_not_answer_gets_no_clear(self):
         before = self.power()
         self.fake.set(1, 0x42, 0x7C, 0x20)
@@ -185,7 +184,6 @@ class TestTrayPower(SensorCase):
         self.assertIn("VR power-good 0xf7", causes[1][1])
 
 
-
 class TestLostTrayCause(SensorCase):
     @staticmethod
     def snapshot(details, parts):
@@ -224,7 +222,6 @@ class TestLostTrayCause(SensorCase):
         self.assertTrue(repair.startswith("  Repair: replace UBB2's bus bar set"), repair)
 
 
-
 class TestAerDiff(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -252,7 +249,6 @@ class TestAerDiff(unittest.TestCase):
         self.assertEqual(c.status, WARN)
         self.assertEqual(c.details, "0000:46:00.0 (UBB2/U6): root port correctable RxErr +12")
         self.assertEqual(c.parts, ["0000:46:00.0 (UBB2/U6)"])
-
 
     def test_a_named_window_names_the_check_and_its_text(self):
         self.counts(CHIP1, "correctable", RxErr=2)

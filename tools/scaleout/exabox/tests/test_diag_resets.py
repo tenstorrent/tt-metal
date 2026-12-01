@@ -117,7 +117,6 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(rescans, {"1"})
         self.assertEqual([c.status for c in self._loop(("-glx_reset",), rc=1).checks], [FAIL])  # a failed reset
 
-
     def test_a_tray_lost_in_the_reset_is_named_and_stops_the_loop(self):
         phase = self._loop(("-glx_reset", "-glx_reset"), on_reset=lambda: drop_tray(self.root, "c"))
         check = phase.checks[0]
@@ -143,7 +142,6 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(check.status, PASS)
         self.assertIn("(root-port rescan needs root (32 port(s) skipped))", check.details)
         self.assertNotIn("Permission denied", check.details)
-
 
     def test_a_known_dropped_tray_is_not_counted_missing(self):
         drop_tray(self.root, "c")
@@ -207,9 +205,6 @@ class TestResetLoop(unittest.TestCase):
         args = (logs / "reset_1_glx_reset.args").read_text().split()
         self.assertEqual(args, ["after", "reset_1_glx_reset", FAIL, str(logs / "reset_1_glx_reset")])
         self.assertEqual(len(self.calls), 2)  # the loop stops: no second reset of the plan
-
-
-
 
 
 class TestPostTestResetOk(unittest.TestCase):

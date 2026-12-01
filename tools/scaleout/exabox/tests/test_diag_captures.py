@@ -74,7 +74,6 @@ class TestCaptureEvents(unittest.TestCase):
         self.assertEqual(kernel.parts, ["0000:46:00.0 (UBB2/U6)"])
         self.assertEqual(self.logs, ["kernel_events.log", "sel.log"])
 
-
     def test_a_read_that_cannot_run_skips(self):
         def raising(cmd, dry_run=False, **kw):
             raise FileNotFoundError(cmd[0])
@@ -119,8 +118,6 @@ class TestPsuAc(unittest.TestCase):
         self.assertIn("AC feed and cord of the PSU", "\n".join(lines))
 
 
-
-
 class TestSelThermal(unittest.TestCase):
     SINCE = datetime(2026, 11, 28, 9, 0)
     HOT = "   3 | 11/28/2026 | 10:30:00 | Temperature PWRBRK_Temp | Upper Critical going high | Asserted"
@@ -142,8 +139,6 @@ class TestSelThermal(unittest.TestCase):
         lines = verdict_lines({"phases": {"psu_ac": asdict(phase)}})
         self.assertIn("SEL thermal trip", lines[0])
         self.assertIn("fans and airflow", lines[-1])
-
-
 
     def test_an_unreadable_sel_skips(self):
         c = self.thermal(None).checks[0]
@@ -308,8 +303,6 @@ class TestHscJudge(unittest.TestCase):
             ],
         )
 
-
-
     def test_bus_bar_peak_near_the_trip_is_the_marginal_12_v_feed(self):
         self.f.run("stage-start")
         self.f.set(1, 0x40, 0xA6, "84 0e")  # 3716 x 1/16 = 232.25 A, over the 228 A trip
@@ -368,7 +361,6 @@ class TestHscJudge(unittest.TestCase):
             ],
         )
 
-
     def test_unread_status_input_is_incomplete_not_all_clear(self):  # CML, then STATUS_INPUT not read
         f = Fake(self)
         for t in captures.HSC_BUS:
@@ -392,9 +384,6 @@ class TestHscJudge(unittest.TestCase):
         self.assertTrue(
             [x for x in said if "UV not judged there: 1:0x40 STATUS_INPUT" in x or "1:0x40 STATUS_INPUT" in x]
         )
-
-
-
 
 
 class TestBricks(unittest.TestCase):
@@ -452,7 +441,6 @@ class TestBricks(unittest.TestCase):
         f.ipmi.write_text("#!/bin/sh\nexit 1\n")
         self.assertEqual((bmc.raw(0x06, 0x52, 0x09, 0xEC, 0x01), bmc.failed), (None, "ipmitool rc 1"))
 
-
     def test_poller_load_pass_and_a_stop_that_returns_at_once(self):
         f = Fake(self)
         f.regs.update({"0x09 0xec 0x01": "05"})
@@ -494,7 +482,6 @@ class TestBricks(unittest.TestCase):
         mux = [c.split()[-1] for c in f.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x00")]
         self.assertEqual(mux[-1], "0x05")  # restored, also when the stop came mid-pass
 
-
     def test_no_mux_write_without_the_flag_and_a_site_row(self):
         f = Fake(self)
         f.run("stage-start")  # the run-start pass reads the bricks on every box; the stage passes need flag and row
@@ -509,7 +496,6 @@ class TestBricks(unittest.TestCase):
         site.write_text("brick_mux * every box\n")
         f.run("stage-start", brick_mux=True, site_data=str(site))
         self.assertTrue([c for c in f.calls if " 0x09 0xec " in c])
-
 
 
 class TestEvidence(unittest.TestCase):
@@ -611,16 +597,11 @@ class TestCpldDumpAndWrites(unittest.TestCase):
         self.assertEqual(self.dump({}, pin="0" * 64), f"CPLD dump: not installed ({self.tool} missing)")
         self.assertEqual((self.ran, self.f.calls), ([], []))
 
-
-
-
     def test_no_dump_without_root_or_a_bmc_route(self):
         self.assertTrue(self.dump({}, root=lambda c: (None, "")).startswith("CPLD dump not run: no root"))
         self.bmc = captures.Bmc("/nonexistent/ipmitool", str(self.f.d / "lock"))
         self.assertTrue(self.dump({}).startswith("CPLD dump not run: "))
         self.assertEqual((self.ran, self.f.calls), ([], []))
-
-
 
     def test_hang_guard_removes_only_with_its_flag(self):
         self.f.chip("0000:c1:00.0")
@@ -694,8 +675,6 @@ User u may run the following commands on h:
             self.assertFalse(ok("journalctl"), "(operator) is not root; (ALL : ALL) ALL asks for a password")
 
 
-
-
 class TestVcore(unittest.TestCase):
     def test_sampler_reads_each_chip_until_its_stop(self):
         f = Fake(self)
@@ -739,7 +718,6 @@ class TestVcore(unittest.TestCase):
         )
 
 
-
 class TestAerRate(unittest.TestCase):
     def test_kernel_events_native_and_firmware_first(self):
         lines = [
@@ -756,8 +734,6 @@ class TestAerRate(unittest.TestCase):
         before = {"0000:81:00.0": {"chip nonfatal TOTAL_ERR_NONFATAL": 5, "chip correctable TOTAL_ERR_COR": 10}}
         after = {"0000:81:00.0": {"chip nonfatal TOTAL_ERR_NONFATAL": 2, "chip correctable TOTAL_ERR_COR": 3}}
         self.assertEqual(aer.aer_lines(before, after, 0.0, "x"), ["AER FAIL 81:00.0 (tray 4): corr +3, nonfatal +2 x"])
-
-
 
     def test_a_root_port_over_the_rate_warns(self):
         d = Fake(self).d
@@ -784,7 +760,6 @@ class TestJudgeBounds(unittest.TestCase):
                 f.set(t, a, 0x46, trip)
         return f
 
-
     def test_a_vr_pg_fall_near_a_reset_is_the_resets(self):
         rows = lambda now: "".join(f"{now + s:.0f} 400 400 400 400 50 ff 7f ff ff\n" for s in (1, 3))  # noqa: E731
         for reset in (False, True):
@@ -797,9 +772,6 @@ class TestJudgeBounds(unittest.TestCase):
                 with mock.patch.object(captures, "log"):
                     out = [x for x in f.run("stage-end") if x.startswith("12V FAIL")]
                 self.assertEqual(len(out), 0 if reset else 1, out)
-
-
-
 
     def test_a_tray_exactly_at_collapse_w_collapsed(self):
         d = Fake(self).d
@@ -823,7 +795,6 @@ class TestJudgeBounds(unittest.TestCase):
                 f.set(1, 0x40, 0xA6, peak)
                 out = [x for x in f.run("stage-end", "C9") if "above the median" in x]
                 self.assertEqual(len(out), want, out)
-
 
     def test_vin_rows_keep_6_to_15_v_and_up_to_250_a(self):
         d = Fake(self).d
@@ -853,7 +824,6 @@ class TestOnceAndFlags(unittest.TestCase):
                 captures._guard(st, f.d, "mix", _args(hang_guard=True))
         self.assertEqual((ok.exists(), bad.read_text()), (False, "1"))
 
-
     def test_the_poller_removes_only_a_hung_chip_and_reads_no_brick_without_the_flag(self):
         f = Fake(self)
         ok, bad = self.hung_pair(f)
@@ -873,7 +843,6 @@ class TestOnceAndFlags(unittest.TestCase):
             captures.poll(d, os.getpgrp(), a, "mix")
         self.assertEqual((ok.exists(), bad.read_text()), (False, "1"))
         self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])
-
 
     def test_stage_and_sample_brick_passes_need_the_flag_and_a_site_row(self):
         f = Fake(self)

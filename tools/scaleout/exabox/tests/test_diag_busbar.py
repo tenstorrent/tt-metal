@@ -127,7 +127,6 @@ class TestPartsPlan(unittest.TestCase):
             ["ub0_repro.py", "chunk_load.py", "ub0_repro.py", "chunk_load.py", "exalens_probe.py"],
         )
 
-
     def test_a_part_writes_only_into_its_own_out_directory(self):
         for st in parts_plan("full"):
             outs = [a for a in st.argv if "{out}" in a]
@@ -136,8 +135,6 @@ class TestPartsPlan(unittest.TestCase):
     def test_unknown_mode_is_refused(self):
         with self.assertRaises(ValueError):
             parts_plan("sustained")
-
-
 
 
 class PartCase(BusbarCase):
@@ -168,8 +165,6 @@ class TestPartRunner(PartCase):
     def verdict(self) -> dict:
         return json.loads((self.dir / "logs" / "busbar_p1.json").read_text())
 
-
-
     def test_a_ccl_error_is_a_link_fault_in_the_verdict(self):
         self.run_stage((self.prog("prog.py", "print('TT_THROW: AllGather timed out'); raise SystemExit(1)"),))
         self.assertEqual(
@@ -184,7 +179,6 @@ class TestPartRunner(PartCase):
         self.assertIn("busbar_hang", by)
         v = self.verdict()
         self.assertEqual((v["ok"], v["hung"]), (False, True))
-
 
     def test_a_fail_line_fails_the_step_even_at_exit_0_and_names_the_line(self):
         step = self.prog("prog.py", "print('NUMERIC FAIL 81:00.0 (tray 2) chip 3: 2/9 mismatched')")
@@ -202,7 +196,6 @@ class TestPartRunner(PartCase):
         self.assertIn("QUIET FAIL tray 3", by["busbar_p1"].details)
         self.assertEqual(by["busbar_p1"].data["fails"], [lines[0]])
         self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().splitlines()[-2:], lines)
-
 
     def test_an_unreadable_report_is_a_line_and_not_a_finding(self):
         out = self.dir / "o"
@@ -253,12 +246,9 @@ class TestLinkFault(PartCase):
         self.assertEqual(by["busbar_p1"].status, FAIL)
         self.assertNotIn("busbar_link_fault", by)
 
-
-
     def test_a_ccl_error_in_the_last_lines_counts_beside_a_chip_local_part(self):
         by = self.run_part([VERIFY(a=["mm"])], say="Timed out while waiting for active ethernet core")
         self.assertIn("busbar_link_fault", by)
-
 
     def test_a_logged_line_or_a_plain_error_is_not(self):
         for say in ("2026 | info | Timed out while waiting for active ethernet core", "ValueError: bad shape"):
@@ -267,14 +257,12 @@ class TestLinkFault(PartCase):
                 self.assertEqual(by["busbar_p1"].status, FAIL)
                 self.assertNotIn("busbar_link_fault", by)
 
-
     def test_an_old_ccl_error_before_the_last_40_lines_does_not_count(self):
         old = "Timed out while waiting for active ethernet core"
         by = self.run_part(say="\n".join([old] + [f"line {i}" for i in range(40)]))
         self.assertNotIn("busbar_link_fault", by)
         by = self.run_part(say="\n".join([old] + [f"line {i}" for i in range(39)]))
         self.assertIn("busbar_link_fault", by)
-
 
 
 class TestParse(unittest.TestCase):
@@ -286,7 +274,6 @@ class TestParse(unittest.TestCase):
             sorted(busbar.numeric_faults(text, self.bdfs)), sorted([format_bdf(BDFS[9]), format_bdf(BDFS[4])])
         )
 
-
     def test_xchip_plugin_fails_and_names_the_odd_chip(self):
         torch = types.SimpleNamespace(equal=lambda a, b: a == b)
         warned = []
@@ -295,7 +282,6 @@ class TestParse(unittest.TestCase):
         self.assertEqual(list(pool.map(torch.equal, [1, 1, 1, 1], [1, 1, 2, 1])), [True, True, False, True])
         self.assertEqual(warned, ["Device 12 output differs from the other chips"])
         self.assertEqual(list(pool.map(str, [1])), ["1"])
-
 
 
 class TestStage(BusbarCase):
@@ -313,16 +299,11 @@ class TestStage(BusbarCase):
         self.run_stage(STEPS[:1])
         self.assertEqual((self.dir / "logs" / "busbar_burst1.log").read_text().strip(), str(self.dir))
 
-
     def test_numeric_fault_fails_naming_the_chip(self):
         self.loads["didt"] = "print('Device 5 output differs from the other chips')"
         _, by = self.run_stage(STEPS)
         self.assertEqual(by["busbar_numeric"].status, FAIL)
         self.assertEqual(by["busbar_numeric"].parts, [format_bdf(BDFS[5])])
-
-
-
-
 
     def test_numeric_fault_carries_the_stored_vdd_min(self):
         chip = format_bdf(BDFS[5])
@@ -331,7 +312,6 @@ class TestStage(BusbarCase):
         _, by = self.run_stage(STEPS[:1])
         self.assertEqual(by["busbar_numeric"].data["vdd_min_mv"], {chip: 760})
         self.assertIn("vdd_min 760 mV", by["busbar_numeric"].details)
-
 
     def test_hsc_trip_fails_on_its_tray(self):
         self.fake.set(2, sensors.HSC_ADDRS[0], 0x79, 0x0040)
@@ -389,8 +369,6 @@ class TestStage(BusbarCase):
                 c = self.run_stage(STEPS)[1]["busbar_reboot"]
                 self.assertEqual((c.status, c.details), want)
 
-
-
     def test_quiet_clock_cap_names_the_chips(self):
         (self.sys / "class" / "tenstorrent" / "tenstorrent!2" / "tt_aiclk").write_text("1350\n")
         _, by = self.run_stage(STEPS[:1])
@@ -420,8 +398,6 @@ class TestStage(BusbarCase):
         self.assertEqual(args, ["load", "power_virus", "5", str(self.dir / "logs"), str(self.dir), "power_virus"])
         _, by = self.run_stage((Step("power_virus", 0, "power_virus", 5, env={"RC": "3"}),), hook=str(hook))
         self.assertEqual(by["busbar_power_virus"].status, FAIL)
-
-
 
     def test_hook_runs_before_and_after_each_step_and_before_rc_1_skips_it(self):
         hook = self.dir / "hook.sh"
@@ -454,7 +430,6 @@ class TestStage(BusbarCase):
             busbar.call_hook("true", "stage-done", "x", "-", self.dir, False)
         self.assertEqual(busbar.call_hook("true", "stage-end", "x", PASS, self.dir, False), 0)
 
-
     def test_sigterm_stops_the_load_cleanly(self):
         self.loads["didt"] = "import time; time.sleep(60)"
         got = []
@@ -471,7 +446,6 @@ class TestStage(BusbarCase):
         self.assertEqual(by["busbar_burst1"].details, "stopped by SIGTERM at burst1")
         self.assertIs(signal.getsignal(signal.SIGTERM), outer)
         self.assertEqual(got, [1])  # passed on once the load is stopped
-
 
 
 class TestPoll(SensorCase):

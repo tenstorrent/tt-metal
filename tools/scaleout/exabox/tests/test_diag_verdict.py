@@ -226,18 +226,12 @@ class TestVerdict(unittest.TestCase):
             ["Final verdict: FAIL: 1 fault(s) (PCIE/LINK 1)", f"Repair recommendation: Fault 1: {lines[3][10:]}"],
         )
 
-
-
     def test_errored_phase_is_incomplete_not_a_fault(self):
         lines = verdict_lines(report(phase("eth_status", check("eth_status_read", WARN, "Boom()"), error="Boom()")))
         self.assertEqual(
             lines[-2:],
             ["Final verdict: INCOMPLETE (not a fault): eth_status did not finish", "Repair recommendation: none"],
         )
-
-
-
-
 
     def test_warn_only(self):
         lines = verdict_lines(report(phase("snapshot", check("asic_thermal_precheck", WARN, "hot", ip="thermal"))))
@@ -247,8 +241,6 @@ class TestVerdict(unittest.TestCase):
             "Repair: re-run",
             next(l for l in verdict_lines(report(phase("snapshot", dram))) if l.startswith("  Repair")),
         )
-
-
 
     def test_chips_on_several_trays_keep_that_tray(self):
         two = check("pcie_gen", WARN, "Gen4", ip="pcie", parts=[CHIP, "0000:c3:00.0 (UBB3/U3)"])
@@ -292,9 +284,6 @@ class TestTrays(unittest.TestCase):
             ["Tray 1: PASS", "Tray 2: FAIL (1 fault(s))", "Tray 3: PASS", "Tray 4: PASS"],
         )
 
-
-
-
     def test_an_hsc_that_was_not_read_is_never_a_pass(self):
         for c in (check("tray_power", SKIP, "no BMC"), check("tray_power", WARN, "HSC 0x40 did not answer")):
             with self.subTest(c.details):
@@ -312,9 +301,6 @@ class TestTrays(unittest.TestCase):
             "Final verdict: FAIL: 1 fault(s) (CHIP/BOARD 1)",
         )
 
-
-
-
     def test_each_fault_names_its_stage_and_its_chips(self):
         raw = check("pcie_enum_count", parts=["0000:46:00.0"])
         line = verdict_lines(report(phase("snapshot", raw), phase("snapshot_after_r1", raw)))[0]
@@ -326,7 +312,6 @@ class TestTrays(unittest.TestCase):
             self.trays(phase("tests", link)),
             ["Tray 1: PASS", "Tray 2: FAIL (1 fault(s))", "Tray 3: FAIL (1 fault(s))", "Tray 4: PASS"],
         )
-
 
     def test_more_than_ten_faults_on_a_tray_are_counted_not_listed(self):
         chips = [f"0000:4{u}:00.0 (UBB2/U{u})" for u in range(1, 9)]
@@ -361,11 +346,6 @@ class TestCauses(unittest.TestCase):
         attribute_causes(rep, trip or {})
         return verdict_lines(rep)
 
-
-
-
-
-
     def test_a_power_cause_wins_and_leads_the_details(self):
         cause = TrayCause("POWER", "UBB2 12 V: HSC 0x40 OFF", True, {})
         lines = self.causes(check("pcie_enum_count", parts=TRAY2), trip={2: cause})
@@ -379,8 +359,6 @@ class TestCauses(unittest.TestCase):
         self.assertEqual(sum(x.startswith("  Repair:") for x in lines), 2)
         self.assertEqual(lines[-1].count("Fault 1, 2:"), 1, lines[-1])
         self.assertNotIn("glx_reset", lines[-1])
-
-
 
     def test_only_a_failed_power_check_lends_its_repair_to_a_chip_loss(self):
         warn = check("tray_power", WARN, "HSC 0x40 input low", parts=TRAY2)
@@ -405,8 +383,6 @@ class TestCauses(unittest.TestCase):
         self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1, 2, 3: reseat, then replace"), lines[-1])
         self.assertNotIn("slow link", lines[-1])
         self.assertIn("; Fault 4: a trace port stays inside the tray", lines[-1])
-
-
 
     def test_the_final_line_counts_the_cause_classes(self):
         checks = [

@@ -61,7 +61,6 @@ class TestShellWrappersAgree(unittest.TestCase):
         self.assertEqual(len(arms), 1, arms)
         self.assertEqual(arms[0], ACCEPTED)
 
-
     def test_docker_forwards_tests_to_the_container(self):
         with tempfile.TemporaryDirectory() as tmp:
             docker = Path(tmp) / "docker"
@@ -103,7 +102,6 @@ class TestShellWrappersAgree(unittest.TestCase):
         text = (SUITE_DIR / "run_diag_docker.sh").read_text()
         self.assertIn("[[ ${TIER} != flash ]]", text)
 
-
     def test_run_health_check_tier_choices(self):
         # parse_args() builds and parses in one go, so read the call instead.
         tree = ast.parse((SUITE_DIR / "test_infrastructure" / "run_health_check.py").read_text())
@@ -120,7 +118,6 @@ class TestShellWrappersAgree(unittest.TestCase):
 
 
 class TestDiagRunnerCli(unittest.TestCase):
-
     def test_deprecated_alias_reports_new_name(self):
         from diag_runner import run_diag
 
@@ -141,7 +138,6 @@ class TestDiagRunnerCli(unittest.TestCase):
                         skip_sys_triage=True,
                     )
                 self.assertEqual(report["tier"], new)
-
 
     def test_docker_wrapper_feature_probe_still_matches(self):
         # run_diag_docker.sh greps diag_runner.py for this flag to tell an image
@@ -187,7 +183,6 @@ class TestStageConfig(unittest.TestCase):
         # the shape knob needs galaxy/drop_shapes.py, which ships beside chunk_load.py
         shaped = stage_config('{"busbar_parts": {"mode": "plain", "shape": "h3-replay", "trays": "2"}}')
         self.assertIn("--shape", [a for st in shaped["busbar_steps"] for a in st.argv])
-
 
     def test_start_clear_faults_is_a_flag_and_hook_captures_is_gone(self):
         self.assertIs(stage_config('{"start_clear_faults": true}')["start_clear_faults"], True)
@@ -238,7 +233,6 @@ class TestStageConfig(unittest.TestCase):
             "CPLD dump: not installed (/nonexistent/cpld-dump.sh missing)",
         )
 
-
     def test_the_run_ends_with_the_end_open_after_the_end_reset(self):
         import diag_runner
 
@@ -254,7 +248,6 @@ class TestStageConfig(unittest.TestCase):
             '{"busbar_steps": [{"name": "p", "quiet_s": 0, "load": "part", "load_s": 5, "argv": ["chunk_load.py", "-x"]}]}'
         )
         self.assertEqual(cfg["busbar_steps"], (Step("p", 0, "part", 5, argv=("chunk_load.py", "-x")),))
-
 
     def test_unknown_keys_and_bad_values_are_refused(self):
         step = '{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}'
@@ -379,7 +372,6 @@ class TestStageConfig(unittest.TestCase):
         for name in ("sel_power_lines", "read_power", "collect_fru_info"):
             self.assertLess(events.index(f"{name} end"), first, name)
 
-
     def test_captures_append_each_line_to_findings_live_as_it_is_found(self):
         import diag_runner
 
@@ -449,8 +441,6 @@ class TestStageConfig(unittest.TestCase):
                     common.call_hook(hook, event, "busbar", "-", Path(tempfile.mkdtemp()), False)
                 self.assertEqual(seen, [e for e in common.HOOK_EVENTS if e in EVENTS])
 
-
-
     def test_runner_runs_the_configured_busbar_steps(self):
         import diag_runner
 
@@ -478,7 +468,6 @@ class TestStageConfig(unittest.TestCase):
 
 
 class TestStageOrder(unittest.TestCase):
-
     def test_tests_and_end(self):
         t = select_stages(TIERS["weekly"], "gddr_full, eth_link_up,end")
         self.assertEqual((t.resets, t.tests, t.post_test_resets), ((), ("gddr_full", "eth_link_up"), ("-glx_reset",)))
@@ -557,7 +546,6 @@ class TestFirmwareReads(unittest.TestCase):
     def test_every_tier_from_daily_up_reads_the_firmware_once(self):
         self.assertEqual([n for n, t in TIERS.items() if t.firmware_reads], ["daily", "weekly", "full"])
 
-
     def test_run_diag_runs_it_in_the_tests_phase_after_the_resets(self):
         import diag_runner
         from diag.model import Check
@@ -589,13 +577,10 @@ class TestSelectTests(unittest.TestCase):
         self.assertEqual(cut.tests, ("gddr_full",))
         self.assertEqual(cut.load_mode, "full")
 
-
-
     def test_no_bus_bar_name_turns_the_bus_bar_stage_off(self):
         cut, picked = select_tests(TIERS["weekly"], "gddr_full")
         self.assertEqual(picked, ())
         self.assertEqual(cut.load_mode, "")
-
 
     def test_unknown_name_is_a_value_error_listing_the_tier(self):
         with self.assertRaises(ValueError) as cm:

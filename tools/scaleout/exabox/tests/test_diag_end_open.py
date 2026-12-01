@@ -43,7 +43,6 @@ class TestJudgeOpen(unittest.TestCase):
         fake_sysfs(self.root)
         self.chip = format_bdf(resets.EXPECTED_BDFS[13])  # device id 13 is the 14th chip: 0000:46:00.0
 
-
     def test_a_hang_fails_and_says_so(self):
         c = judge_open(124, "", True, 370)
         self.assertEqual(c.status, FAIL)
@@ -55,8 +54,6 @@ class TestJudgeOpen(unittest.TestCase):
         self.assertEqual(c.status, FAIL)
         self.assertEqual(c.parts, [CHIP])
         self.assertIn("1 chip read(s) wrong", c.details)
-
-
 
     def test_a_non_zero_exit_quotes_the_mesh_line(self):
         real = "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core virtual core (0,0) to become active again. Try resetting the board\n"
@@ -172,7 +169,6 @@ class TestRunEndOpen(unittest.TestCase):
         self.assertIn("chip lost on reset", lines)
         self.assertIn(lost.parts[0], lines)
 
-
     def test_no_open_when_the_end_reset_did_not_pass_or_a_chip_is_missing_or_dry(self):
         for label, phase, kw in (
             ("reset failed", self._phase(FAIL), {}),
@@ -214,7 +210,6 @@ class TestFabricOpenPatterns(unittest.TestCase):
         import fabric_open
 
         self.torch, self.fo = torch, fabric_open
-
 
     def test_wrong_chips_counts_differing_words_per_chip(self):
         want = self.fo.pattern_words(self.torch, 0)[1]
