@@ -811,13 +811,15 @@ Tensor matmul_reduce_scatter(
             ls = per_group(mesh, ring, kernel_dir, xd, P0, w.W,
                            [&](const ccl::CclEnv& env) { return ccl::build_fused_rs(L, Nb, S, *ent->rs, env, io); });
         } else if (ent->program == "FusedRS1") {
-            const Tensor P = buf(mesh, "PS3", {1, 1, 3 * S, Nb}), R = buf(mesh, "RS3", {1, 1, 3 * S, Nb});
+            const uint32_t n = ring.n;  // GCL: n - 1 stacked partials / received partials
+            const Tensor P = buf(mesh, "PS3", {1, 1, (n - 1) * S, Nb}), R = buf(mesh, "RS3", {1, 1, (n - 1) * S, Nb});
             io.P = {addr_of(P)};
             io.R = addr_of(R);
             ls = per_group(mesh, ring, kernel_dir, xd, P, w.W,
                            [&](const ccl::CclEnv& env) { return ccl::build_fused_rs1(L, Nb, S, *ent->rs, env, io); });
         } else {
-            const Tensor P = buf(mesh, "PD4", {1, 1, 4 * S, Nb}), R = buf(mesh, "RD3", {1, 1, 3 * S, Nb});
+            const uint32_t n = ring.n;
+            const Tensor P = buf(mesh, "PD4", {1, 1, n * S, Nb}), R = buf(mesh, "RD3", {1, 1, (n - 1) * S, Nb});
             io.P = {addr_of(P)};
             io.R = addr_of(R);
             ls = per_group(mesh, ring, kernel_dir, xd, P, w.W,

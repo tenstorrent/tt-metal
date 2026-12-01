@@ -168,7 +168,8 @@ struct ChunkAt {
 };
 ChunkAt chunk_at(const WeightLayout& w, const cost::CostEpi& epi, const cost2d::Chunk& c, double f);
 // X9: busy core-cycle equivalents a 4-phase RS program adds to its 4 quarter-N matmul phases
-double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts);
+double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts,
+               int64_t restash = 3);
 
 // the call's automatmul plan (the split paths' matmul: automatmul's own plan on the full grid, DRAM io); throws if none
 using AmmPlan = std::function<cost::PlanC(uint32_t S)>;
@@ -227,10 +228,12 @@ bool rs_gen_ok(const RingGeo& g);
 
 // FusedRSD's chunk rows multiple (bank pairs); FusedRS step blocks / weight runs
 uint32_t rsd_mult(uint32_t Nbt);
-std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k);
+// step k = 1..n of rank r on a ring of n: the first half of block r - k (forward chain) and the second half of block
+// r + k (backward chain); step n is the die's own block (GCL: n = 4 is X2's table)
+std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k, uint32_t n = N);
 std::vector<std::pair<uint32_t, uint32_t>> step_runs(
-    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0 = 0, std::optional<uint32_t> Nt = std::nullopt);
-std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt);
+    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0 = 0, std::optional<uint32_t> Nt = std::nullopt, uint32_t n = N);
+std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt, uint32_t n = N);
 
 // The epilogue the fused programs run with: act_variant(act_key(act), "bf16"), bf16 output.
 cost::CostEpi ccl_epi(const std::optional<std::string>& act);

@@ -538,10 +538,11 @@ ChunkAt chunk_at(const WeightLayout& w, const cost::CostEpi& epi, const cost2d::
     return ChunkAt{T, tm.fill, tm.out_tail, tm.busy};
 }
 
-double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts) {
+double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts,
+               int64_t restash) {
     const int64_t part = int64_t(Mt) * Nbt * 2048;
     const int64_t act = int64_t(Mt) * w.Kt * 2048;
-    return cost2d::dram_cyc_per_b() * double(dram_parts * part - (stash ? 3 * act : 0)) +
+    return cost2d::dram_cyc_per_b() * double(dram_parts * part - (stash ? restash * act : 0)) +
            cost2d::noc_cyc_per_b() * double(noc_parts) * double(part);
 }
 
@@ -647,7 +648,9 @@ RsPrice price_rs(
     std::optional<double> t_pkt, std::optional<double> f_opt) {
     const auto epi = ccl_epi(std::nullopt);
     const uint32_t Nbt = Nb / 32;
+    const int64_t nph = ring != nullptr ? ring->n : N;  // GCL: phases = the ring's dies (QB2: 4)
     Plan2DArgs a;
+    a.grid = mm_grid(ring);
     a.ibws = divisors(w.Kt);
     a.ocb = 4096;
     a.min_blocks = RS1_MIN_BLOCKS;
@@ -691,13 +694,13 @@ RsPrice price_rs(
             t_x = (T0_US + double(npk) * tp) * sc;
             double e = fill + pmax(t_ph, d0);
             const double t_wr = dram_us(0, part, f);
-            for (int k = 1; k <= 3; ++k) {
+            for (int k = 1; k < nph; ++k) {
                 const double w_prev = e + pmax(tail, t_wr);
                 e = pmax(e + pmax(t_ph + r_rd, d1), w_prev + t_x + r_rd + t_ph / double(nb));
             }
             tot += e + tail;
-            mm += fill + pmax(t_ph, d0) + 3 * pmax(t_ph + r_rd, d1) + tail;
-            busy += 4 * at.busy + rs_busy(w, c.Mt, Nbt, stash, 9, 3);
+            mm += fill + pmax(t_ph, d0) + double(nph - 1) * pmax(t_ph + r_rd, d1) + tail;
+            busy += double(nph) * at.busy + rs_busy(w, c.Mt, Nbt, stash, 3 * (nph - 1), nph - 1, nph - 1);
             d.phases.push_back(RsPhase{cost::py_round(t_ph, 2), cost::py_round(d0, 2), cost::py_round(d1, 2),
                                        cost::py_round(r_rd, 2), stash});
         }
@@ -729,7 +732,9 @@ RsdPrice price_rsd(
     if (Nbt % 8) {
         return out;
     }
+    const int64_t nst = ring != nullptr ? ring->n : N;  // GCL: stages = the ring's dies (QB2: 4)
     Plan2DArgs a;
+    a.grid = mm_grid(ring);
     a.ibws = divisors(w.Kt);
     a.Nt = Nbt;
     a.m_mult = rsd_mult(Nbt);
@@ -788,22 +793,22 @@ RsdPrice price_rsd(
         const double t_wr = dram_us(0, part, f);
         const double t_turn = rd_noc1 ? dram_us(part, 0, f) : 0.0;
         double end = 0.0, door = 0.0;
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < nst; ++k) {
             const double w0 = fill + double(k + 1) * t_ph + pmax(tail - t_wr, 0.0);
             const double ov = k ? std::min(pmax(end - w0, 0.0), t_wr) : 0.0;
             const double dk = t_wr != 0.0 ? t_turn * ov / t_wr : 0.0;
             door = pmax(door, dk);
             const double e_k = w0 + t_wr + dk;
-            if (k == 3 && fin) {
+            if (k == nst - 1 && fin) {
                 end = pmax(e_k + double(npk) * tl, end + 4 * tp);
             } else {
-                end = pmax(e_k, end) + double(npk) * (k < 3 ? tp : pmax(tl, tp));
+                end = pmax(e_k, end) + double(npk) * (k < nst - 1 ? tp : pmax(tl, tp));
             }
         }
         Ch r;
         r.t = T0_US * sc + end;
-        r.mm = fill + 4 * t_ph + tail;
-        r.busy = 4 * at.busy + rs_busy(w, c.Mt, Nbt, stash, 11, 3);
+        r.mm = fill + double(nst) * t_ph + tail;
+        r.busy = double(nst) * at.busy + rs_busy(w, c.Mt, Nbt, stash, 3 * nst - 1, nst - 1, nst - 1);
         r.st = RsdStage{cost::py_round(t_ph, 2), cost::py_round(tp, 4), cost::py_round(end, 2), cost::py_round(door, 2),
                         uint32_t(npk)};
         return r;
@@ -879,7 +884,7 @@ SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm) {
     return out;
 }
 
-bool rs_gen_ok(const RingGeo& g) { return false && g.ring; }  // GCL: set when the n-phase RS lands
+bool rs_gen_ok(const RingGeo& g) { return g.ring; }  // GCL: the n-phase FusedRS1 / FusedRSD run on any ring
 
 std::vector<std::pair<std::string, double>> rs_prices(
     const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo,
@@ -919,7 +924,10 @@ std::string choose_rs(const std::vector<std::pair<std::string, double>>& prices)
 // ------------------------------------------------------------------------------------------------ RS geometry
 uint32_t rsd_mult(uint32_t Nbt) { return 16 / std::gcd(Nbt, 16u); }
 
-std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k) {
+std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k, uint32_t n) {
+    if (n != N) {  // GCL: the general ring (n = 4 keeps X2's table below; the same blocks)
+        return {(r + n - k % n) % n, (r + k) % n};
+    }
     switch (k) {
         case 1: return {(r + N - 1) % N, (r + 1) % N};
         case 2: return {(r + 2) % N, (r + 2) % N};
@@ -929,8 +937,8 @@ std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k) {
 }
 
 std::vector<std::pair<uint32_t, uint32_t>> step_runs(
-    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0, std::optional<uint32_t> Nt_) {
-    const auto [a, b] = step_blocks(r, k);
+    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0, std::optional<uint32_t> Nt_, uint32_t n) {
+    const auto [a, b] = step_blocks(r, k, n);
     const uint32_t h = Nbt / 2;
     const std::array<std::pair<uint32_t, uint32_t>, 2> full{{{a * Nbt, h}, {b * Nbt + h, h}}};
     const uint32_t Nt = Nt_.value_or(Nbt - nt0);
@@ -946,8 +954,8 @@ std::vector<std::pair<uint32_t, uint32_t>> step_runs(
     return out;
 }
 
-std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt) {
-    const auto [a, b] = step_blocks(r, k);
+std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt, uint32_t n) {
+    const auto [a, b] = step_blocks(r, k, n);
     std::vector<std::pair<uint32_t, uint32_t>> out;
     for (uint32_t c = 0; c < Nbt; c += 4) {
         const uint32_t blk = c % 8 < 4 ? a : b;
