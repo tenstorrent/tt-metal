@@ -5,6 +5,9 @@
 #   2. the pr-watch schedule is on and has swept without error after SINCE (its sweep writes the
 #      owned-PR record the guard reads).
 # Exit 1 until then. Read-only, local, no gh call. Run from anywhere.
+# Not a retry_when since run 3956 (03:40 PST 2026-12-01): condition 1 is met, but the coordinator keeps
+# pr-watch off (a sweep reads every open PR of ours and would queue fix rounds on the stopped LTX
+# drafts), so condition 2 does not pass until the harness can record one PR (see NOTES.md, run 3956).
 set -u
 ROOT=/home/smarton/fasth3/tt-metal
 TTP=$ROOT/tt-project/harness/bin/ttp
