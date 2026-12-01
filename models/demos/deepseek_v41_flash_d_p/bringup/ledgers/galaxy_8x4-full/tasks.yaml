@@ -8220,6 +8220,7 @@ tasks:
     bit-identity vs model_bringup (8192), packed fast tier, 8192 ladders, cold no-rebuild'
   step: perf
   role: fix
+  precheck: false
   device: true
   ab_mode: none
   deps:
@@ -8323,3 +8324,20 @@ tasks:
       cross_branch_mismatch_*: == 0
       cross_branch_compared_*: '> 0'
       steady_tok_s_p*: '> 0'
+- id: HG.1
+  title: 'OWNER 2026-12-01 (after Phase 1): history_gather / indexer_keys jitter: the distribution of the 2-5 ms spikes
+    (one rung a run) on one packed rung, profiled many times in one load'
+  step: perf
+  device: true
+  ab_mode: none
+  deps:
+  - P1.Zb
+  brief:
+    prior_work: 'supervision.md 2026-12-01 (history_gather per task: NC.10 max 4.69 / 5.08 pre-rebase; P1.4 5.28, P1.5a 3.01,
+      P1.5d 2.44; indexer_keys P1.1 1.25, P1.7 2.94 at 131k); results/P1.6d_report.md.'
+    details: 'Measurement only, queued by the owner for AFTER Phase 1 (held: run only with --until HG.1). The overseer writes
+      the measurement command when Phase 1 is done (one packed rung, e.g. 4x2k p1024000 and p131072, 30-50 profiled runs
+      in one load: spike frequency, size, layer, chip).'
+  gate:
+    cmd: 'echo HG.1 not written yet; exit 1'
+    metrics: {}

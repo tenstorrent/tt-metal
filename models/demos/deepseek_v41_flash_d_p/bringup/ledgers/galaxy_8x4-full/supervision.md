@@ -1240,3 +1240,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   ttnn/ttnn/bringup/prepared_program stub (no README sections / INDEX entry): delete in a small fix job.
   BATCHING STEPS 1-8 DONE. RAM: unaccounted 79.0 GiB, ~58 GB avail with 40 layers loaded. Recommended to the owner: reset
   now (natural boundary: branch switch + rebuild).
+- 13:2x batching rebuilt; P1.Z precheck false (stub deletion, note), HG.1 (owner: jitter after Phase 1) added held after P1.Zb; validate: valid. Launch --until P1.Zb.

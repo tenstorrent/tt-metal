@@ -1061,6 +1061,22 @@ notes:
   t: '2026-12-01T09:07:21'
   text: 'Also port P1.6d (core caps: at most 110 cores run matmul at the same time; nothing else capped; whole-op caps on
     fused ops reduced to their matmul cores) to this branch''s ops.'
+- id: OV-101
+  tasks:
+  - P1.Z
+  status: open
+  t: '2026-12-01T13:14:13'
+  text: 'Before the gate: delete the empty stub ttnn/ttnn/bringup/prepared_program (P1.8 left it; the lint flags it: no
+    README sections / INDEX entry) and every import / reference to it (the mechanism is gone: Python-built programs are
+    native C++ now). Nothing else to change unless a gate unit fails: P1.Z is the final full-model check; on a failure localize
+    cheaply (first differing layer / op) and fix the branch that departs from the plan, never loosen.'
+- id: OV-102
+  tasks:
+  - P1.Zb
+  status: open
+  t: '2026-12-01T13:14:14'
+  text: This gate's 5120 ladder is the batching half of the owner's single-request host parity check vs model_bringup's
+    MB.P9 ladder (same final code on both branches). Nothing to change unless a unit fails.
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
