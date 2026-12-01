@@ -75,7 +75,7 @@ models:
     args:
       - "-c ${TT_METAL_RUNTIME_ROOT}/tt-train/configs/training_configs/tiny_deepseek_single_sparse_ep.yaml"
       - "--epochs 0"
-      - "--max_steps 1000"
+      - "--max_steps 360"
       - "--track_memory"
     tokenize:
       text_file: "data/shakespeare.txt"
