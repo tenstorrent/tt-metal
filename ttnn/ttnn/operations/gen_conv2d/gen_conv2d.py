@@ -120,7 +120,24 @@ SUPPORTED = {
     "fp32_dest_acc_en": [True, False],
     "bias_mode": ["with_bias", "no_bias"],
     "padding_mode": ["zeros", "reflect", "replicate", "circular"],
-    "activation": ["none", "relu"],
+    "activation": [
+        "none",
+        "relu",
+        "silu",
+        "gelu",
+        "sigmoid",
+        "tanh",
+        "sqrt",
+        "relu6",
+        "hardsigmoid",
+        "exp",
+        "log",
+        "abs",
+        "sign",
+        "recip",
+        "rsqrt",
+        "gelu_tanh",
+    ],
     "channel_alignment": ["tile_aligned", "c_in_unaligned", "c_out_unaligned", "both_unaligned"],
     "kernel_mode": ["pointwise", "patchify", "windowed"],
     "stride_mode": ["unit", "strided", "asymmetric"],
@@ -734,8 +751,8 @@ def _dispatch(
     out_mem = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
     out_shape = [1, 1, g.N * g.H_out * g.W_out, g.C_out] if flat_output else [g.N, g.H_out, g.W_out, g.C_out]
     output_tensor = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), out_dtype, out_layout, device, out_mem)
-    fuse_relu = activation is not None and str(activation).lower() == "relu"
-    desc = create_program_descriptor(g, input_tensor, weight_tensor, bias, output_tensor, cfg, fuse_relu, padding_mode)
+    act = None if activation is None or str(activation).lower() == "none" else str(activation).lower()
+    desc = create_program_descriptor(g, input_tensor, weight_tensor, bias, output_tensor, cfg, act, padding_mode)
     io = [input_tensor, weight_tensor] + ([bias] if bias is not None else []) + [output_tensor]
     return ttnn.generic_op(io, desc)
 
@@ -830,12 +847,31 @@ def _native_arg_checks(in_channels, out_channels, batch_size, kernel_size, strid
             raise RuntimeError("Config Error: act_block_w_div must be greater than 0.")
 
 
+_NATIVE_ACTIVATIONS = {
+    ttnn.UnaryOpType.RELU: "relu",
+    ttnn.UnaryOpType.SILU: "silu",
+    ttnn.UnaryOpType.GELU: "gelu",
+    ttnn.UnaryOpType.SIGMOID: "sigmoid",
+    ttnn.UnaryOpType.TANH: "tanh",
+    ttnn.UnaryOpType.SQRT: "sqrt",
+    ttnn.UnaryOpType.RELU6: "relu6",
+    ttnn.UnaryOpType.HARDSIGMOID: "hardsigmoid",
+    ttnn.UnaryOpType.EXP: "exp",
+    ttnn.UnaryOpType.LOG: "log",
+    ttnn.UnaryOpType.ABS: "abs",
+    ttnn.UnaryOpType.SIGN: "sign",
+    ttnn.UnaryOpType.RECIP: "recip",
+    ttnn.UnaryOpType.RSQRT: "rsqrt",
+    ttnn.UnaryOpType.GELU_TANH: "gelu_tanh",
+}
+
+
 def _native_activation(act):
     if act is None:
         return None
-    if act.op_type == ttnn.UnaryOpType.RELU:
-        return "relu"
-    raise UnsupportedAxisValue(f"gen_conv2d: activation={act.op_type} not in SUPPORTED ['none', 'relu']")
+    if act.op_type not in _NATIVE_ACTIVATIONS:
+        raise UnsupportedAxisValue(f"gen_conv2d: activation={act.op_type} not in SUPPORTED {SUPPORTED['activation']}")
+    return _NATIVE_ACTIVATIONS[act.op_type]
 
 
 def _native_compute_config(compute_config, device):

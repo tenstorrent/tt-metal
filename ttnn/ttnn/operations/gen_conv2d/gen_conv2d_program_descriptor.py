@@ -74,6 +74,25 @@ FILL_TILES_RING_MAX_BYTES = 256 * 1024
 # non-matmul pack (the helper leaves it armed after a spill, which corrupted the next K-block's
 # tilize when this was first tried). 0 = software spill/reload (UnpackToDestFp32 reload).
 PACKER_L1_ACC = 1
+# Fused activation -> kernel code (kernels/gen_conv2d_activation.hpp SfpuAct); relu is the packer ReLU (0 here).
+SFPU_ACTIVATIONS = {
+    None: 0,
+    "relu": 0,
+    "silu": 1,
+    "gelu": 2,
+    "sigmoid": 3,
+    "tanh": 4,
+    "sqrt": 5,
+    "relu6": 6,
+    "hardsigmoid": 7,
+    "exp": 8,
+    "log": 9,
+    "abs": 10,
+    "sign": 11,
+    "recip": 12,
+    "rsqrt": 13,
+    "gelu_tanh": 14,
+}
 # Design regime R4: one injector core reads each weight K-block from DRAM and multicasts it to the
 # whole grid whenever every unit streams the same weight sequence (see _weight_mcast_applies).
 # 0 = every core re-reads its weights from DRAM per unit (the R4 stepping stone).
@@ -1149,7 +1168,7 @@ def _block2d_plan(g, input_tensor, fm, budget):
     return Block2dPlan(start=bb.start, nx=nx, ny=ny, sm=sm, sk=sk, n_parts=n_parts, l1_bytes=l1)
 
 
-def _block2d_program(g, bp, input_tensor, weight_tensor, output_tensor, compute_cfg, fuse_relu):
+def _block2d_program(g, bp, input_tensor, weight_tensor, output_tensor, compute_cfg, activation):
     device = input_tensor.device()
     nx, ny, sm, sk, st = bp.nx, bp.ny, bp.sm, bp.sk, bp.start
     kt, n_tiles = g.K_band_tiles, g.N_band_tiles
@@ -1193,7 +1212,8 @@ def _block2d_program(g, bp, input_tensor, weight_tensor, output_tensor, compute_
         ("w_n_tiles", n_tiles),
         ("out_ct", _cdiv(g.C_out, 32)),
         ("sem_w", B2D_SEM_W),
-        ("fuse_relu", int(bool(fuse_relu))),
+        ("fuse_relu", int(activation == "relu")),
+        ("sfpu_act", SFPU_ACTIVATIONS[activation]),
     ]
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     in_addr, w_addr, o_addr = (
@@ -1304,7 +1324,7 @@ L1_REPLAN_MIN_STEP = 1 / 16
 
 
 def create_program_descriptor(
-    g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg, fuse_relu=False, padding_mode="zeros"
+    g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg, activation=None, padding_mode="zeros"
 ):
     """The program for the L1 the device leaves free (Refinement 9). The budget is the fixed share of the
     worker L1 every plan was tuned on, capped by `free_cb_l1_bytes`; the descriptor's whole CB set
@@ -1333,7 +1353,7 @@ def create_program_descriptor(
                     bias_tensor,
                     output_tensor,
                     compute_cfg,
-                    fuse_relu,
+                    activation,
                     padding_mode,
                     budget,
                     free,
@@ -1362,13 +1382,15 @@ def _program_descriptor(
     bias_tensor,
     output_tensor,
     compute_cfg,
-    fuse_relu,
+    activation,
     padding_mode,
     budget,
     free,
     shallow_fill=False,
 ):
     device = input_tensor.device()
+    fuse_relu = activation == "relu"
+    sfpu_act = SFPU_ACTIVATIONS[activation]
     has_bias = 1 if bias_tensor is not None else 0
     fp32_dest = bool(compute_cfg.fp32_dest_acc_en)
     in_dtype, w_dtype, out_dtype = input_tensor.dtype, weight_tensor.dtype, output_tensor.dtype
@@ -1401,7 +1423,7 @@ def _program_descriptor(
     if _tile_direct_applies(g, has_bias, fm):
         bp = _block2d_plan(g, input_tensor, fm, budget)
         if bp is not None:
-            return _block2d_program(g, bp, input_tensor, weight_tensor, output_tensor, compute_cfg, fuse_relu)
+            return _block2d_program(g, bp, input_tensor, weight_tensor, output_tensor, compute_cfg, activation)
     dram_grid = device.dram_grid_size()
     num_banks = dram_grid.x * dram_grid.y  # interleaved DRAM banks (checked against NUM_DRAM_BANKS on device)
     plan = select_plan(
@@ -1647,7 +1669,9 @@ def _program_descriptor(
         weight_depth=plan.weight_depth,
         weight_prefetch=WEIGHT_MCAST_PREFETCH,
         out_tile_bytes=t_out,
-        packer_l1_acc=PACKER_L1_ACC,
+        # RM out with an SFPU activation: L1 acc would leave only the last K-block in DEST (the activation
+        # must see the whole K): spill / reload instead.
+        packer_l1_acc=0 if (sfpu_act and not out_tiled) else PACKER_L1_ACC,
         out_subblock_h=sb_h,
         out_subblock_w=sb_w,
         # R2 layout / dtype / activation surface
@@ -1672,6 +1696,7 @@ def _program_descriptor(
         out_wt=_cdiv(g.W_out, 32),
         out_ct=_cdiv(g.C_out, 32),
         fuse_relu=1 if fuse_relu else 0,
+        sfpu_act=sfpu_act,
         pad_mode=PAD_MODE_CODE[padding_mode],
         bank_run=1 if bank_run else 0,
         bank_run_coalesced=1 if bank_run_coalesced else 0,

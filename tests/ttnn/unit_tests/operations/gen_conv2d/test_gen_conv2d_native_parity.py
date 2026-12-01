@@ -34,25 +34,55 @@ def _to_nhwc(t, N, Ho, Wo, Co):
     return ttnn.to_torch(t).float().reshape(N, Ho, Wo, -1)[..., :Co]
 
 
+_SHARDED = ("height", "width", "block", "block_col", "height_col")
+
+# Fused activations (Refinement 10): conv_config.activation -> the torch reference.
+_ACTS = {
+    "relu": (ttnn.UnaryOpType.RELU, torch.relu),
+    "silu": (ttnn.UnaryOpType.SILU, torch.nn.functional.silu),
+    "gelu": (ttnn.UnaryOpType.GELU, torch.nn.functional.gelu),
+    "sigmoid": (ttnn.UnaryOpType.SIGMOID, torch.sigmoid),
+    "tanh": (ttnn.UnaryOpType.TANH, torch.tanh),
+    "sqrt": (ttnn.UnaryOpType.SQRT, torch.sqrt),
+    "relu6": (ttnn.UnaryOpType.RELU6, lambda y: torch.clamp(y, 0, 6)),
+    "hardsigmoid": (ttnn.UnaryOpType.HARDSIGMOID, torch.nn.functional.hardsigmoid),
+    "exp": (ttnn.UnaryOpType.EXP, torch.exp),
+    "abs": (ttnn.UnaryOpType.ABS, torch.abs),
+    "gelu_tanh": (ttnn.UnaryOpType.GELU_TANH, lambda y: torch.nn.functional.gelu(y, approximate="tanh")),
+}
+
+
 def _shard_cfg(placement, N, H, W, C):
+    col = placement.endswith("_col")  # COL_MAJOR shard orientation (Refinement 10)
+    placement = placement.removesuffix("_col")
     strategy = {
         "height": ttnn.ShardStrategy.HEIGHT,
         "width": ttnn.ShardStrategy.WIDTH,
         "block": ttnn.ShardStrategy.BLOCK,
     }[placement]
     grid = {"height": ttnn.CoreGrid(y=1, x=4), "width": ttnn.CoreGrid(y=1, x=2), "block": ttnn.CoreGrid(y=2, x=2)}
+    if col and placement == "height":
+        grid["height"] = ttnn.CoreGrid(y=2, x=2)
+    if col and placement == "block":
+        grid["block"] = ttnn.CoreGrid(y=4, x=2)  # COL_MAJOR: pixel-row shards along x, channel slices along y
     return ttnn.create_sharded_memory_config(
-        (1, 1, N * H * W, C), core_grid=grid[placement], strategy=strategy, use_height_and_width_as_shard_shape=False
+        (1, 1, N * H * W, C),
+        core_grid=grid[placement],
+        strategy=strategy,
+        orientation=ttnn.ShardOrientation.COL_MAJOR if col else ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=False,
     )
 
 
 def _make_input(device, x, placement, layout, dtype, flat):
     N, H, W, C = x.shape
-    src = x.reshape(1, 1, N * H * W, C) if (flat or placement in ("height", "width", "block")) else x
+    src = x.reshape(1, 1, N * H * W, C) if (flat or placement in _SHARDED) else x
     if placement == "host":
         return ttnn.from_torch(src, dtype, layout=layout)
+    if placement == "l1":  # L1 interleaved (Refinement 10)
+        return ttnn.from_torch(src, dtype, layout=layout, device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
     t = ttnn.from_torch(src, dtype, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    if placement in ("height", "width", "block"):
+    if placement in _SHARDED:
         t = ttnn.to_memory_config(t, _shard_cfg(placement, N, H, W, C))
     return t
 
@@ -79,6 +109,7 @@ def _run(
     bias=True,
     config_none=False,
     relu=False,
+    act=None,
     out_layout=ttnn.TILE_LAYOUT,
     out_dtype=None,
     compute="native",
@@ -93,8 +124,9 @@ def _run(
     ref = torch.nn.functional.conv2d(
         x.float().permute(0, 3, 1, 2), w, b.reshape(-1) if bias else None, stride=s, padding=p, groups=groups
     ).permute(0, 2, 3, 1)
-    if relu:
-        ref = torch.relu(ref)
+    act = "relu" if relu else act
+    if act is not None:
+        ref = _ACTS[act][1](ref)
     Ho, Wo = ref.shape[1], ref.shape[2]
 
     tw = ttnn.from_torch(w, raw_dtype)
@@ -104,14 +136,19 @@ def _run(
         conv_config = ttnn.Conv2dConfig(
             weights_dtype=weights_dtype,
             output_layout=out_layout,
-            activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU) if relu else None,
+            activation=ttnn.UnaryWithParam(_ACTS[act][0]) if act is not None else None,
         )
     compute_config = (
         ttnn.init_device_compute_kernel_config(
             device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
         if compute == "native"
-        else None
+        else (
+            # float32 with a 16-bit DEST config (the native default's fp32_dest_acc_en; Refinement 10)
+            ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4)
+            if compute == "dest16"
+            else None
+        )
     )
     kwargs = dict(
         device=device,
@@ -205,6 +242,10 @@ def _run(
     got = _to_nhwc(o_out, N, Ho, Wo, Co)
     nat = _to_nhwc(n_out, N, Ho, Wo, Co)
     bar = 0.98 if ttnn.bfloat8_b in (in_dtype, weights_dtype, out_dtype) else 0.99
+    if act == "sqrt":  # negative conv outputs: torch NaN, device inf (native too); compare clear of zero
+        keep = (ref > 0.1) & torch.isfinite(got) & torch.isfinite(nat)
+        assert keep.float().mean() > 0.3
+        got, nat, ref = got[keep], nat[keep], ref[keep]
     assert _pcc(got, ref) >= bar, _pcc(got, ref)
     assert _pcc(got, nat) >= bar, _pcc(got, nat)
     if per_pixel:  # every output pixel (a lost / misplaced row of a shared boundary tile shows here)
@@ -361,7 +402,7 @@ def test_return_forms(device, rod, rwb):
 def test_refuses_other_activation(device, expect_error):
     x = ttnn.from_torch(torch.randn(1, 8, 8, 32), ttnn.bfloat16)
     w = ttnn.from_torch(torch.randn(32, 32, 3, 3), ttnn.bfloat16)
-    cc = ttnn.Conv2dConfig(activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU))
+    cc = ttnn.Conv2dConfig(activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.HARDSWISH))
     with expect_error(UnsupportedAxisValue, "activation"):
         gen_conv2d(
             input_tensor=x,
@@ -432,5 +473,61 @@ def test_deallocate_activation(device):
         padding=(1, 1),
         conv_config=ttnn.Conv2dConfig(deallocate_activation=True),
     )
-    assert not x.is_allocated()
+    assert x.is_allocated()  # a DRAM input stays allocated (native: "no effect if input tensor is in DRAM")
     assert list(out.shape) == [1, 1, 256, 32]
+
+
+# Refinement 10: the native parity gaps tt-metal's own conv2d tests found.
+@pytest.mark.parametrize("act", ["silu", "gelu", "sigmoid", "tanh", "sqrt"])
+@pytest.mark.parametrize(
+    "out_layout, placement, Ci, H",
+    [
+        (ttnn.TILE_LAYOUT, "dram", 32, 16),
+        (ttnn.ROW_MAJOR_LAYOUT, "dram", 32, 16),
+        (ttnn.ROW_MAJOR_LAYOUT, "height", 32, 16),
+        (ttnn.TILE_LAYOUT, "block", 64, 16),
+    ],
+    ids=["tile_dram", "rm_dram", "rm_height", "tile_block"],
+)
+def test_activations(device, act, out_layout, placement, Ci, H):
+    _run(device, act=act, out_layout=out_layout, placement=placement, Ci=Ci, H=H, W=H)
+
+
+# The other activations the native op takes (probed): same SFPU mechanism. exp on small values (scaled input).
+@pytest.mark.parametrize("act", ["relu6", "hardsigmoid", "exp", "abs", "gelu_tanh"])
+@pytest.mark.parametrize("out_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["out_rm", "out_tile"])
+def test_activations_more(device, act, out_layout):
+    _run(device, act=act, out_layout=out_layout, Ci=32, H=16, W=16, k=1, p=0, bias=False)
+
+
+@pytest.mark.parametrize("out_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["out_rm", "out_tile"])
+def test_fp32_dest16(device, out_layout):
+    """float32 activations with a 16-bit DEST config: run as given (the native op does)."""
+    _run(device, in_dtype=ttnn.float32, raw_dtype=ttnn.float32, compute="dest16", out_layout=out_layout)
+
+
+@pytest.mark.parametrize("placement, Ci", [("block_col", 64), ("l1", 32)])  # native refuses HEIGHT COL_MAJOR
+def test_col_major_and_l1_inputs(device, placement, Ci):
+    _run(device, N=1, H=16, W=16, placement=placement, Ci=Ci)
+
+
+@pytest.mark.parametrize("placement", ["dram", "height"])
+def test_deallocate_activation_l1_only(device, placement):
+    """deallocate_activation frees an L1 (sharded) input; a DRAM input stays allocated (native op)."""
+    t = torch.randn(1, 8, 32, 32)
+    x = _make_input(device, t, placement, ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16, False)
+    w = ttnn.from_torch(torch.randn(32, 32, 3, 3), ttnn.bfloat16)
+    gen_conv2d(
+        input_tensor=x,
+        weight_tensor=w,
+        device=device,
+        in_channels=32,
+        out_channels=32,
+        batch_size=1,
+        input_height=8,
+        input_width=32,
+        kernel_size=(3, 3),
+        padding=(1, 1),
+        conv_config=ttnn.Conv2dConfig(deallocate_activation=True),
+    )
+    assert x.is_allocated() == (placement == "dram")

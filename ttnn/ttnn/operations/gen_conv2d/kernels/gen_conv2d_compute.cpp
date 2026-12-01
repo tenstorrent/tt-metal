@@ -37,6 +37,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/reblock_untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_common.hpp"
+#include "ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_activation.hpp"
 
 namespace {
 
@@ -62,6 +63,7 @@ constexpr bool packer_l1_acc = get_named_compile_time_arg_val("packer_l1_acc") !
 constexpr bool in_tiled = get_named_compile_time_arg_val("in_tiled") != 0;
 constexpr bool out_tiled = get_named_compile_time_arg_val("out_tiled") != 0;
 constexpr bool fuse_relu = get_named_compile_time_arg_val("fuse_relu") != 0;
+constexpr uint32_t sfpu_act = get_named_compile_time_arg_val("sfpu_act");  // gen_conv2d_activation.hpp
 constexpr uint32_t cb_input_tiles = get_named_compile_time_arg_val("cb_input_tiles");
 constexpr uint32_t cb_input_rows = get_named_compile_time_arg_val("cb_input_rows");
 constexpr uint32_t in_ct_block = get_named_compile_time_arg_val("in_ct_block");
@@ -308,7 +310,8 @@ struct TilizeIm2colBlock {
 // packer at the output format — the helper's last-block swap from the interm format to out_buf's
 // is gated on fp32 DEST / L1 acc, and here out (e.g. bfloat8_b) may differ from the bf16 partials.
 struct TileOutputPackPrep {
-    ALWI void operator()(uint32_t /*out_subblock_num_tiles*/) const {
+    ALWI void operator()(uint32_t out_subblock_num_tiles) const {
+        gen_conv2d::apply_sfpu_activation<sfpu_act>(out_subblock_num_tiles);
         if constexpr (!compute_kernel_lib::get_fp32_dest_acc_enabled()) {
             pack_reconfig_data_format(cb_output_rows);
         }
@@ -317,6 +320,15 @@ struct TileOutputPackPrep {
         }
     }
 };
+
+// RM output: the last K-block's DEST (whole K + bias; no packer L1 acc with an SFPU activation, host) is
+// final, so the activation runs on it before the partials pack that reblock_and_untilize reads unchanged.
+struct RmOutputPostCompute {
+    ALWI void operator()(uint32_t out_subblock_num_tiles) const {
+        gen_conv2d::apply_sfpu_activation<sfpu_act>(out_subblock_num_tiles);
+    }
+};
+static_assert(!(packer_l1_acc && !out_tiled && sfpu_act != gen_conv2d::ACT_NONE), "RM out: L1 acc keeps K in L1");
 
 // Real FMA steps of K-block `block`: ragged last tap group / last chunk; 1 for the bias block.
 struct ConvKBlockInnerDim {
@@ -487,6 +499,7 @@ ALWI void rs_matmul_row(uint32_t r, uint32_t wl, uint32_t nwl) {
                 1,
                 block_k_tiles);
         }
+        gen_conv2d::apply_sfpu_activation<sfpu_act>(rs_sbw);
         tile_regs_commit();
         if constexpr (!out_tiled) {
             cb_reserve_back(cb_matmul_partials, rs_sbw);
@@ -728,7 +741,7 @@ void kernel_main() {
                 matmul_config::InitMode::ShortAfterPreKBlock,
                 InputPolicy::WaitAndPopPerKBlock,
                 InputPolicy::WaitAndPopPerKBlock,
-                NoPostCompute,
+                RmOutputPostCompute,
                 TilizeIm2colBlock,
                 NoPostKBlock,
                 0,
@@ -738,7 +751,7 @@ void kernel_main() {
                 partials_buf,
                 partials_buf,
                 shape,
-                NoPostCompute{},
+                RmOutputPostCompute{},
                 pre_k_block,
                 block_n_tiles,
                 0,

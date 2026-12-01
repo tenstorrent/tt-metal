@@ -18,6 +18,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_zones.hpp"
+#include "ttnn/ttnn/operations/gen_conv2d/kernels/gen_conv2d_activation.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_a = get_named_compile_time_arg_val("cb_a");
@@ -27,6 +28,7 @@ void kernel_main() {
     constexpr uint32_t sk = get_named_compile_time_arg_val("sk");
     constexpr uint32_t nx = get_named_compile_time_arg_val("nx");
     constexpr uint32_t fuse_relu = get_named_compile_time_arg_val("fuse_relu");
+    constexpr uint32_t sfpu_act = get_named_compile_time_arg_val("sfpu_act");
 
     const uint32_t mr = get_arg_val<uint32_t>(0);
     const uint32_t nbc = get_arg_val<uint32_t>(1);
@@ -60,6 +62,7 @@ void kernel_main() {
                 ckernel::matmul_block(cb_a, cb_w, a_idx, w_idx, 0, false, sb_w, 1, kt);
                 w_idx += nbc;
             }
+            gen_conv2d::apply_sfpu_activation<sfpu_act>(sb_w);
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t d = 0; d < sb_w; ++d) {
