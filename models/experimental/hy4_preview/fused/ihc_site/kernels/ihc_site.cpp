@@ -175,8 +175,14 @@ constexpr bool empty_program = get_named_compile_time_arg_val("empty_program") =
 constexpr bool debug = get_named_compile_time_arg_val("debug") == 1;
 
 // the unsplit form's non-root cores take the coefficient page the root multicast into the mix's first DEST section
-// (after batch 0's streams are in) instead of a section of its own
+// (after batch 0's streams are in) instead of a section of its own; only in the builds of the split site's line
+// (the resident sites' and the heads': HY4_IHC_SPLIT / TERMS / NT): the default build's text stays as it was (its
+// compute threads are the largest kernel group of the decode programs)
+#if defined(HY4_IHC_SPLIT) || defined(HY4_IHC_TERMS) || defined(HY4_IHC_NT)
 constexpr bool defer_coef = root_exchange && !low_unpack && (stop_after == 0 || stop_after >= 4);
+#else
+constexpr bool defer_coef = false;
+#endif
 constexpr uint32_t xchg_pages = (K + 7) / 8;  // 8 cores' partials per exchange page
 constexpr uint32_t PART_BYTES = 512;          // face 1, rows 0..7 of the scratch page
 constexpr uint32_t PART_OFFSET = 1024;
