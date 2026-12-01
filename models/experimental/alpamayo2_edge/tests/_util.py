@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from models.experimental.alpamayo2_edge.common.config import num_layers_override
-from models.experimental.alpamayo2_edge.validation.cases import PCC  # noqa: F401  (the measured values are in README)
 
 # For a tests/pcc/ test that runs on the checkpoint only: tests/pcc/conftest.py does not collect its random-weights
 # run. Each use says why.

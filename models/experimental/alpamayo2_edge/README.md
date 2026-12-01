@@ -99,13 +99,14 @@ HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s models/experimental/alpamayo
 HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s \
     "models/experimental/alpamayo2_edge/tests/e2e/test_e2e.py::test_e2e_teacher_forced"
 ```
-- Every device test compares against a capture of the official NVlabs model (fp32, SDPA, on the host) with a PCC
+- Every block and end-to-end test compares against a capture of the official NVlabs model (fp32, SDPA, on the host) with a PCC
   floor of 0.99; the action-path gates also require a concordance correlation (CCC) of 0.99, and the trajectory
   gate is a position error (see [Measured accuracy](#measured-accuracy)).
 - `pcc/test_vision.py`: vision block 0, the projector, and the tower at 16:9 and 4:3.
-- `pcc/test_text.py`: the LM's ReLU² FFN, layer 0, prefill logits and K/V, cache sizing and the lm_head dtype.
+- `pcc/test_text.py`: the LM's ReLU² FFN, layer 0, prefill logits and K/V, and the cache's host load, repeat and
+  size checks.
 - `pcc/test_decode.py`: a 128-step teacher-forced decode.
-- `pcc/test_expert.py`: expert layer 0 and the 28-layer stack over the official prefix cache.
+- `pcc/test_expert.py`: the attention mask, expert layer 0 and the 28-layer stack over the official prefix cache.
 - `pcc/test_action.py`: the in-proj, the velocity at each of the 10 official steps' inputs, and the 10-step flow.
 - `e2e/test_e2e.py`: the full pipeline: teacher-forced, free-running and two samples.
 - Host only: `test_official_ports.py` (the host code ported from the official package, against the capture: CoT
@@ -223,30 +224,18 @@ with the same CoT and noise, always occurs at the last waypoint:
 The end-to-end tests assert a max error below **0.12 m**: about twice the 5.77 cm worst error in the table, rounded
 up.
 
-**Decode quality and the lm_head dtype.** These numbers were measured on the 128-step teacher-forced run, end
-to end, with the head built in each dtype. KL is KL(softmax(official / 0.6) ‖ softmax(tt / 0.6)), averaged over the steps. CoT time is warm
-and untraced: prefill plus 128 decode steps, measured on an idle host (the decode loop is host-bound).
+**Decode quality.** On the 128-step teacher-forced run, end to end (`test_e2e_teacher_forced` logs these). KL is
+KL(softmax(official / 0.6) ‖ softmax(tt / 0.6)), averaged over the steps. CoT time is warm and untraced: prefill plus
+128 decode steps, measured on an idle host (the decode loop is host-bound).
 
-| lm_head weights | argmax agreement | decode logits PCC min / mean | KL mean / max (nats) | CoT time |
-|---|---|---|---|---|
-| bf8 (default) | 95.3 % (6 of 128 steps differ) | 99.7599 % / 99.9485 % | 3.07e-3 / 3.26e-2 | 7.16 s |
-| bf16 | 94.5 % (7 of 128 steps differ) | 99.9827 % / 99.9931 % | 2.30e-3 / 2.45e-2 | 7.17 s, +0.26 GB DRAM |
+| argmax agreement | decode logits PCC min / mean | KL mean / max (nats) | CoT time |
+|---|---|---|---|
+| 95.3 % (6 of 128 steps differ) | 99.7599 % / 99.9485 % | 3.07e-3 / 3.26e-2 | 7.16 s |
 
-The logits come back from the device in bf16, and at these logit magnitudes a bf16 step is 0.03 to 0.06.
-
-- With the bf16 head, every step that differs is a near-tie in the official model: its top-1 and top-2
-  logits are 0.001 to 0.05 apart. Five of the seven are exact ties in the bf16 logits, which the argmax
-  tie-break settles against the official choice; at the other two the TT logit of the official token is
-  0.06 below the TT argmax.
-- With the bf8 head, two differences are exact ties and four are real wrong picks, the TT logit of the
-  official token 0.03 to 0.13 below the TT argmax. One of them, step 115, is not a near-tie: the official
-  top-1 and top-2 are 0.27 apart.
-
-The bf16 head removes the one wrong pick that is not a near-tie at no measurable CoT time, for 0.26 GB of DRAM, but
-its argmax agreement is no higher, so bf8 stays the default.
-Free-running CoTs can drift from the official ones at near-tie steps, and sampling at temperature 0.6 makes the
-CoT stochastic anyway. Reading the logits back in fp32, or taking the argmax on the device, is the next lever to
-measure.
+The logits come back from the device in bf16, and at these logit magnitudes a bf16 step is 0.03 to 0.06. Two of the
+differences are exact ties and four are real wrong picks, the TT logit of the official token 0.03 to 0.13 below the
+TT argmax. One of them, step 115, is not a near-tie: the official top-1 and top-2 are 0.27 apart. Free-running CoTs
+can drift from the official ones at near-tie steps, and sampling at temperature 0.6 makes the CoT stochastic anyway.
 
 ## Project Structure
 
@@ -418,10 +407,14 @@ revision:
 
 ### tt_dit internals this package relies on
 
-The package reuses tt_dit by import and subclassing. These private members are the coupling points
-to re-check when tt_dit changes:
+The package reuses tt_dit by import and subclassing. These private members and replaced submodules are the coupling
+points to re-check when tt_dit changes:
 
 - `Cache._k_cache`, `_v_cache`, `_device` and `_position` (`tt/text.py` `AlpamayoCache`: per-layer
   access, `repeat_to`, `from_kv`, `deallocate`).
 - `TransformerEncoder._get_pos_embeds`, `_decode_step`, `_last_token_logits` and `_device`
   (`tt/text.py` `TtLanguageModel.prefill` and `decode_step`).
+- `TransformerEncoder.layers[i].ff`, which `TtLanguageModel` replaces with the ReLU² feed-forward, and
+  `Qwen3VlVisionPatchMerger.merged_size`, `linear_fc1` and `linear_fc2`, which `TtProjector` reads and replaces to
+  widen fc1; both rely on the parent's `forward` calling those attributes and on parameters being allocated when
+  loaded.

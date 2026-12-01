@@ -14,11 +14,13 @@ from loguru import logger
 import ttnn
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tests._util import PCC, pcc, checkpoint_only
-from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE
+from models.experimental.alpamayo2_edge.tests._util import checkpoint_only, pcc
+from models.experimental.alpamayo2_edge.validation.cases import PCC
+from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, ReluSquaredFeedForward, TtLanguageModel
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
+from models.tt_dit.utils.substate import substate
 
 
 @pytest.fixture(scope="module")
@@ -27,23 +29,11 @@ def layer0_state(model_dir) -> dict:
     return TtLanguageModel.convert_state(load_weights(model_dir, "vlm.model.language_model.", num_layers=1), head={})
 
 
-# Weight-independent.
-@checkpoint_only
-def test_lm_head_dtype(device, cfg):
-    config = TtLanguageModel.config_from(replace(cfg.text, layers=1))
-    default = TtLanguageModel(config, device=device)
-    bf16 = TtLanguageModel(config, device=device, lm_head_dtype=ttnn.bfloat16)
-    assert default.final_linear.weight.dtype == LM_HEAD_DTYPE
-    assert bf16.final_linear.weight.dtype == ttnn.bfloat16
-    assert bf16.final_linear.weight.total_shape == default.final_linear.weight.total_shape
-
-
 def test_relu2_ffn(device, cfg, layer0_state, blocks):
     x, golden = blocks["lm_ffn"]["x"], blocks["lm_ffn"]["out"]
 
     ffn = ReluSquaredFeedForward(cfg.text.hidden, cfg.text.mlp, device=device, dtype=LM_FFN_DTYPE)
-    prefix = "layers.0.ff."
-    ffn.load_torch_state_dict({k.removeprefix(prefix): v for k, v in layer0_state.items() if k.startswith(prefix)})
+    ffn.load_torch_state_dict(substate(layer0_state, "layers.0.ff"))
     out = tensor.to_torch(ffn.forward(tensor.from_torch(x, device=device)))
     assert out.shape == golden.shape
     assert_quality(golden, out, pcc=PCC)

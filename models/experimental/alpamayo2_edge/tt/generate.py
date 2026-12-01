@@ -104,8 +104,8 @@ def generate_cot(
         vision_embeds: `[V, hidden]` embeddings of the prompt's image tokens, in order.
         tokens: The checkpoint's special token ids.
         cache: An empty single-sequence cache. With `num_samples` > 1 the samples continue in a repeated copy and
-            `cache` is deallocated after the prefill; `CotResult.cache` is the one to use and free. Any error after
-            `check_generation_args` deallocates the cache in use before it propagates.
+            `cache` is deallocated after the prefill; `CotResult.cache` is the one to use and free. Any error
+            deallocates the cache in use before it propagates.
         forced: `[num_samples, T]` ids taken in place of sampling.
         seed: Seeds the sampling generator.
         max_new_tokens: Most tokens generated per row; an anchor drawn on the last one is still cached.
@@ -115,19 +115,20 @@ def generate_cot(
         ValueError: Anything `check_generation_args` rejects, a `cache` too small for the padded prompt and
             `max_new_tokens`, or a row with no anchor after `max_new_tokens` tokens or at the end of `forced`.
     """
-    check_generation_args(
-        inp,
-        tokens=tokens,
-        image_rows=vision_embeds.shape[0],
-        num_samples=num_samples,
-        max_new_tokens=max_new_tokens,
-        forced=forced,
-    )
     try:
+        check_generation_args(
+            inp,
+            tokens=tokens,
+            image_rows=vision_embeds.shape[0],
+            num_samples=num_samples,
+            max_new_tokens=max_new_tokens,
+            forced=forced,
+        )
         prompt_len = inp.input_ids.shape[1]
         rope_deltas = inp.rope_deltas[:, 0].repeat_interleave(num_samples)
-        # The prefill writes the prompt padded to a chunk, and the decode appends up to `max_new_tokens` rows. The
-        # decode's rope index, position + rope_deltas, stays below its row: image tokens make rope_deltas <= 0.
+        # The LM's part of `AlpamayoCache.size_for`: the prefill writes the prompt padded to a chunk, and the decode
+        # appends up to `max_new_tokens` rows. The decode's rope index, position + rope_deltas, stays below its row:
+        # image tokens make rope_deltas <= 0.
         needed = max(round_up(prompt_len, MAX_CHUNK_SIZE), prompt_len + max_new_tokens)
         if needed > cache.size:
             msg = f"a {cache.size}-row cache cannot hold {prompt_len} prompt and {max_new_tokens} new tokens"

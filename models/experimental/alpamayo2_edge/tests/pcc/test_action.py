@@ -4,9 +4,9 @@
 
 """TT action projections and flow loop against the official model's capture on one Blackhole P100.
 
-The expert attends over the official model's teacher-forced prefix cache, as in `test_expert`, so the velocity and
-the actions differ from the official ones only by the device action path. Every test reads sample 0 of the official
-run.
+The in-proj runs on its seeded single-block golden. In the velocity and 10-step tests, the expert attends over the
+official model's teacher-forced prefix cache, as in `test_expert`, so the velocity and the actions differ from the
+official ones only by the device action path; they read sample 0 of the official run.
 """
 
 import pytest
@@ -15,7 +15,8 @@ from loguru import logger
 
 from models.experimental.alpamayo2_edge.common.action import action_to_traj
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tests._util import PCC, checkpoint_only, pcc
+from models.experimental.alpamayo2_edge.tests._util import checkpoint_only, pcc
+from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.experimental.alpamayo2_edge.tt.action import TtActionInProj
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality

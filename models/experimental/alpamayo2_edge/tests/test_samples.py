@@ -2,12 +2,17 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""`validation/samples.py` `read_frames`: the camera frames `prepare_inputs.py` reads for the demo."""
+"""`validation/samples.py`: the camera frames `prepare_inputs.py` reads for the demo, and the straight ego history of
+the synthetic sample and of `prepare_inputs.py`'s default."""
 
 import numpy as np
 from PIL import Image
 
-from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS, read_frames
+import torch
+
+from models.experimental.alpamayo2_edge.tests.capture import load
+from models.experimental.alpamayo2_edge.validation import cases
+from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS, read_frames, straight_history
 
 
 def _write_frames(directory, counts: dict[int, int], size=(4, 6)) -> None:
@@ -44,3 +49,11 @@ def test_read_frames_rejects_mixed_sizes(tmp_path, expect_error):
     Image.fromarray(np.zeros((4, 8, 3), dtype=np.uint8)).save(tmp_path / "cam0_0.png")
     with expect_error(SystemExit, "one size"):
         read_frames(tmp_path)
+
+
+def test_straight_history_matches_capture():
+    """The 10 m/s history `synthetic_sample` uses is the one the official preparation of the capture received."""
+    prepared = load(cases.INPUTS)[cases.SAMPLE_ASPECT]
+    xyz, rot = straight_history(10.0, 0.1)
+    torch.testing.assert_close(xyz[None], prepared["ego_history_xyz"], rtol=0, atol=0)
+    torch.testing.assert_close(rot[None], prepared["ego_history_rot"], rtol=0, atol=0)

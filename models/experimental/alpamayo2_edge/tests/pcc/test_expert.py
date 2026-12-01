@@ -14,10 +14,12 @@ import torch
 from loguru import logger
 
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tests._util import PCC, checkpoint_only, pcc
+from models.experimental.alpamayo2_edge.tests._util import checkpoint_only, pcc
+from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.experimental.alpamayo2_edge.tt.expert import MASKED, TtExpert, TtExpertLayer, make_expert_frame
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
+from models.tt_dit.utils.substate import substate
 
 
 def _prefix_rows(cache, rows: int, layers: int) -> list[torch.Tensor]:
@@ -58,7 +60,7 @@ def test_expert_layer(device, cfg, model_dir, official, expert_setup):
 
     layer = TtExpertLayer(ecfg, device=device)
     state = TtExpert.convert_state(load_weights(model_dir, "expert.expert.", num_layers=1))
-    layer.load_torch_state_dict({k.removeprefix("layers.0."): v for k, v in state.items() if k.startswith("layers.0.")})
+    layer.load_torch_state_dict(substate(state, "layers.0"))
 
     k_before, v_before = _prefix_rows(cache, frame.p_pad, layers=1)
     tt_x = tensor.from_torch(x, device=device)

@@ -79,11 +79,12 @@ def make_expert_frame(
     return ExpertFrame(p_pad=p_pad, mask=tensor.from_torch(mask, device=device), cos=cos, sin=sin)
 
 
-def _sdpa_program_config(device: ttnn.Device, q_len: int, kv_len: int) -> ttnn.SDPAProgramConfig:
+def _sdpa_program_config(device: ttnn.Device, kv_len: int) -> ttnn.SDPAProgramConfig:
     k_chunk = next(c for c in (MAX_CHUNK_SIZE, 64, ttnn.TILE_SIZE) if kv_len % c == 0)
     return ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
-        q_chunk_size=ttnn.TILE_SIZE if q_len % ttnn.TILE_SIZE == 0 else q_len,
+        # The action tokens are whole tiles (`validate_supported`).
+        q_chunk_size=ttnn.TILE_SIZE,
         k_chunk_size=k_chunk,
         exp_approx_mode=False,
     )
@@ -141,7 +142,7 @@ class TtExpertAttention(Module):
             is_causal=False,
             attn_mask=frame.mask,
             scale=self.head_dim**-0.5,
-            program_config=_sdpa_program_config(self._device, seq, kv_len),
+            program_config=_sdpa_program_config(self._device, kv_len),
             compute_kernel_config=self._compute_kernel_config,
         )
         out = ttnn.experimental.nlp_concat_heads(out, memory_config=ttnn.DRAM_MEMORY_CONFIG)

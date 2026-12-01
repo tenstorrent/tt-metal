@@ -9,7 +9,8 @@ import torch
 from loguru import logger
 
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
-from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
+from models.experimental.alpamayo2_edge.tests._util import pcc
+from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.generate import generate_cot
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, TtLanguageModel

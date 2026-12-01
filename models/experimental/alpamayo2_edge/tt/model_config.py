@@ -8,8 +8,8 @@ The architecture is the checkpoint's (`common/config.py`); this module holds onl
 the block PCC tests (`tests/pcc/`) after changing any of these.
 
 Not set here, because tt_dit hard-codes them: the vision blocks' and patch embedding's linears are bf16 (tt_dit
-`Linear`'s default; its Qwen3-VL vision modules take no dtype), and the LM attention output projection is bf8
-(`LINEAR_DTYPE`). Linears built without a compute config, the LM's and the expert's included, run at tt_dit's
+`Linear`'s default; its Qwen3-VL vision modules take no dtype), and the LM attention output projection and the
+vocabulary head are bf8 (`LINEAR_DTYPE`). Linears built without a compute config, the LM's and the expert's included, run at tt_dit's
 linear default: HiFi2 (for bf16 and bf8 weights), fp32 dest accumulation, packer L1 accumulation.
 """
 
@@ -25,9 +25,6 @@ PROJECTOR_WEIGHT_DTYPE = ttnn.bfloat16
 # bf8, tt_dit's encoder default, holds every LM gate (README, "Measured accuracy").
 LM_QKV_DTYPE = LINEAR_DTYPE
 LM_FFN_DTYPE = LINEAR_DTYPE
-# bf8: a bf16 head tracks the official logits more closely but does not raise the argmax agreement, and costs DRAM
-# (README, "Decode quality and the lm_head dtype").
-LM_HEAD_DTYPE = LINEAR_DTYPE
 
 # --- Action expert and action projections --------------------------------------------------------------------------
 
