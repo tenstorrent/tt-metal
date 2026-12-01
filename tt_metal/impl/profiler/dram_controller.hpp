@@ -44,8 +44,9 @@ std::optional<ControllerLayout> controller_layout(llk::perf::dram::Arch arch);
 std::vector<ControllerEntry> controller_table(llk::perf::dram::Arch arch);
 
 // The longest controller interval, and the shortest time it can take at the fastest memory clock the bound allows.
+// The clock the interval counts is not published: the bound is a conservative guess, not a specification.
 inline constexpr uint32_t CONTROLLER_INTERVAL = 0xFFFFFFFFu;
-inline constexpr uint64_t CONTROLLER_MAX_CLOCK_GHZ = 2;
+inline constexpr uint64_t CONTROLLER_MAX_CLOCK_GHZ = 4;
 inline constexpr uint64_t CONTROLLER_INTERVAL_MIN_NS = CONTROLLER_INTERVAL / CONTROLLER_MAX_CLOCK_GHZ;
 
 // Index of the first tile whose controller registers answer, judged by the AXI control word read through each tile.
