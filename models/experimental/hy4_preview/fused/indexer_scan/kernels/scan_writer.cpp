@@ -88,6 +88,22 @@ void kernel_main() {
         cb_wait_front(cb_out, survivor_tiles);
         HY4_SEL_STAMP(5);
         const uint32_t out_ptr = get_read_ptr(cb_out);
+#ifdef HY4_SEL_ONE
+        // (fused/model Stack(sel_one): the scan, the cross-chip merge and the cut as ONE program) The user's root
+        // core hands the survivor straight to the merge's user core of this user: the two tiles into that core's
+        // persistent landing (the same L1 address on every core), then, behind the write's barrier, one count in
+        // its state tile (topk_user.cpp waits for it, bounded, and takes it off). The write to DRAM below stays
+        // (the host's readers of the survivor), behind the hand-over.
+        {
+            const uint32_t user_xy = get_arg_val<uint32_t>(6 + 2 * max_levels);
+            const uint32_t landing = get_arg_val<uint32_t>(7 + 2 * max_levels);
+            const uint32_t counter = get_arg_val<uint32_t>(8 + 2 * max_levels);
+            noc_async_write(out_ptr, get_noc_addr(user_xy & 0xFFFF, user_xy >> 16, landing), survivor_bytes);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(user_xy & 0xFFFF, user_xy >> 16, counter), 1);
+            noc_async_atomic_barrier();
+        }
+#endif
         for (uint32_t tile = 0; tile < survivor_tiles; ++tile) {
             noc_async_write(
                 out_ptr + tile * word_tile_bytes,
