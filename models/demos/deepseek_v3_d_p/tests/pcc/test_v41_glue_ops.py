@@ -83,6 +83,7 @@ def test_v41_glue_rope_bit_identical(mesh_device, device_params):
         xh[0, 0, 1, -8:] = torch.tensor([0.0, -0.0, 1.0, -1.0, 0.0, -0.0, 3.0, -3.0])
         ch, sh = _cos_sin(sp, rows, seed=i)
         x, cos, sin = _sp_sharded(mesh_device, xh), _sp_sharded(mesh_device, ch), _sp_sharded(mesh_device, sh)
+        x0 = _host(mesh_device, x)  # the device copy as uploaded (the upload may canonicalize signed zeros)
         for tag, s in (("rope", sin), ("un-rope", ttnn.neg(sin))):
             ref = _host(mesh_device, _chain(x, cos, s, trans))
             got = _host(mesh_device, _rope_tail(x, cos, s, trans, ROPE, 0))
@@ -94,7 +95,7 @@ def test_v41_glue_rope_bit_identical(mesh_device, device_params):
             assert same, f"{(heads, rows, width)} {tag}: {n_diff} elements differ from the slice / rope / concat chain"
         # _rope_tail returns a new tensor: x (the compressor's pre-RoPE latent, for one) is left as it was
         tp = int(mesh_device.shape[1])
-        assert _bits_equal(_host(mesh_device, x), xh.repeat_interleave(tp, dim=0)), "the input was modified"
+        assert _bits_equal(_host(mesh_device, x), x0), "the input was modified"
 
     # replay from a trace (the islands capture the attention), new x written into the captured input between replays
     heads, rows, width = SHAPES[0]
