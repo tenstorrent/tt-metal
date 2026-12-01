@@ -221,7 +221,7 @@ class Magi2Pipeline:
         if os.environ.get("MAGI2_LOW_PRECISION", "0") == "1":  # the lossy configuration (lossless is the default)
             fidelity = getattr(ttnn.MathFidelity, os.environ.get("MAGI2_LP_FIDELITY", "HiFi2"))
             self.transformer.set_low_precision(fidelity=fidelity, bf8_weights=os.environ.get("MAGI2_LP_BF8", "1") == "1",
-                                               router_matmul=os.environ.get("MAGI2_LP_ROUTER", "0") == "1")  # fmt: skip
+                                               router_matmul=os.environ.get("MAGI2_LP_ROUTER", "1") == "1")  # fmt: skip
 
     def load_vae(self) -> None:
         """TurboVAED on the whole mesh: frame height over axis 0, width over axis 1."""
