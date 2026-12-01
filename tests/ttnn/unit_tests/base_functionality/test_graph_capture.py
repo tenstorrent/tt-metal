@@ -151,7 +151,7 @@ def test_graph_capture_without_memory_config(device):
 
     assert matmul_op is not None, "MatmulDeviceOperation should be in the captured graph"
 
-    # MatmulDeviceOperation arguments — now contain real serialized content
+    # MatmulDeviceOperation arguments
     node_matmul = matmul_op["arguments"]
     assert "DataType::BFLOAT16" in node_matmul[0]
     assert "MemoryConfig(" in node_matmul[0]
