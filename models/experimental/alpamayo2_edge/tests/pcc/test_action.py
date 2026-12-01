@@ -17,7 +17,6 @@ from models.experimental.alpamayo2_edge.common.action import action_to_traj
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tests.conftest import P100_MESH
 from models.experimental.alpamayo2_edge.tt.action import (
     TtActionInProj,
     TtActionOutProj,
@@ -48,12 +47,12 @@ def _timestep(cfg, step: int, batch: int) -> torch.Tensor:
     return torch.linspace(0.0, 1.0, cfg.action.steps + 1)[step].view(1, 1, 1).expand(batch, 1, 1)
 
 
-def _tt_action(mesh_device, cfg, expert_weights, in_proj_weights, out_proj_weights):
-    expert = TtExpert(cfg.expert, mesh_device=mesh_device, lm_num_layers=cfg.text.layers)
+def _tt_action(device, cfg, expert_weights, in_proj_weights, out_proj_weights):
+    expert = TtExpert(cfg.expert, device=device, lm_num_layers=cfg.text.layers)
     expert.load_torch_state_dict(TtExpert.convert_state(expert_weights))
-    in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, mesh_device=mesh_device)
+    in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
     in_proj.load_torch_state_dict(in_proj_weights)
-    out_proj = TtActionOutProj(cfg.expert.hidden, cfg.action.action_dim, mesh_device=mesh_device)
+    out_proj = TtActionOutProj(cfg.expert.hidden, cfg.action.action_dim, device=device)
     out_proj.load_torch_state_dict(out_proj_weights)
     return expert, in_proj, out_proj
 
@@ -66,8 +65,7 @@ def test_action_features_rejects_bad_shapes(cfg, expect_error):
         action_features(torch.zeros(1, n, 2), torch.zeros(1, 1), cfg.action)
 
 
-@P100_MESH
-def test_in_proj(mesh_device, cfg, weights, in_proj_weights):
+def test_in_proj(device, cfg, weights, in_proj_weights):
     captured = load(cases.BLOCKS, weights)["in_proj"]
     x, t, golden = captured["x"], captured["t"], captured["out"]
     assert torch.equal(t, _timestep(cfg, cases.IN_PROJ_STEP, x.shape[0]))
@@ -75,9 +73,9 @@ def test_in_proj(mesh_device, cfg, weights, in_proj_weights):
     # The host features are what the official projection feeds its trunk.
     torch.testing.assert_close(features, captured["features"], rtol=0, atol=1e-5)
 
-    in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, mesh_device=mesh_device)
+    in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
     in_proj.load_torch_state_dict(in_proj_weights)
-    tt_features = tensor.from_torch(features, device=mesh_device)
+    tt_features = tensor.from_torch(features, device=device)
     out = tensor.to_torch(in_proj.forward(tt_features))
 
     logger.info(
@@ -113,14 +111,11 @@ def test_flow_sensitivity(weights, cfg, official):
         assert flow_pcc < PCC, "the random-weight flow is no longer chaotic; drop the skip in test_actions_10_steps"
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
-def test_velocity_every_step(
-    mesh_device, cfg, expert_setup, expert_weights, in_proj_weights, out_proj_weights, official
-):
+def test_velocity_every_step(device, cfg, expert_setup, expert_weights, in_proj_weights, out_proj_weights, official):
     """The TT velocity at each official Euler step's input, so a step's error cannot carry into the next."""
     cache, frame, prefix_len = expert_setup
-    expert, in_proj, out_proj = _tt_action(mesh_device, cfg, expert_weights, in_proj_weights, out_proj_weights)
+    expert, in_proj, out_proj = _tt_action(device, cfg, expert_weights, in_proj_weights, out_proj_weights)
     velocities = []
     for step, (x, t) in enumerate(zip(official["flow_x"], official["flow_t"])):
         golden = official["flow_v"][step][:1]
@@ -135,11 +130,10 @@ def test_velocity_every_step(
         assert_quality(golden[:1], v, pcc=PCC, ccc=PCC)
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
 def test_actions_10_steps(
     checkpoint_only,
-    mesh_device,
+    device,
     cfg,
     sample_inputs,
     expert_setup,
@@ -154,7 +148,7 @@ def test_actions_10_steps(
     noise = official["flow_x"][0][:1]
     golden = official["actions"][:1]
 
-    expert, in_proj, out_proj = _tt_action(mesh_device, cfg, expert_weights, in_proj_weights, out_proj_weights)
+    expert, in_proj, out_proj = _tt_action(device, cfg, expert_weights, in_proj_weights, out_proj_weights)
     actions = sample_actions_tt(expert, in_proj, out_proj, cache=cache, frame=frame, noise=noise, acfg=acfg)
 
     delta = (actions - golden).abs().amax(dim=(0, 1))

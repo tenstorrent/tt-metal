@@ -14,7 +14,6 @@ import ttnn
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
-from models.experimental.alpamayo2_edge.tests.conftest import P100_MESH
 from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.tt.common import round_up
 from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE
@@ -51,35 +50,32 @@ def test_cache_size_covers_prefill_padding(prompt, max_new_tokens, action_rows):
     assert size < max(round_up(prompt, 128), round_up(prompt + max_new_tokens, 32) + action_rows) + 64
 
 
-@P100_MESH
-def test_lm_head_dtype(mesh_device, cfg):
+def test_lm_head_dtype(device, cfg):
     config = TtLanguageModel.config_from(replace(cfg.text, layers=1))
-    default = TtLanguageModel(config, device=mesh_device)
-    bf16 = TtLanguageModel(config, device=mesh_device, lm_head_dtype=ttnn.bfloat16)
+    default = TtLanguageModel(config, device=device)
+    bf16 = TtLanguageModel(config, device=device, lm_head_dtype=ttnn.bfloat16)
     assert default.final_linear.weight.dtype == LM_HEAD_DTYPE
     assert bf16.final_linear.weight.dtype == ttnn.bfloat16
     assert bf16.final_linear.weight.total_shape == default.final_linear.weight.total_shape
 
 
-@P100_MESH
-def test_relu2_ffn(mesh_device, cfg, lm_weights, blocks):
+def test_relu2_ffn(device, cfg, lm_weights, blocks):
     x, golden = blocks["lm_ffn"]["x"], blocks["lm_ffn"]["out"]
 
-    ffn = ReluSquaredFeedForward(cfg.text.hidden, cfg.text.mlp, mesh_device=mesh_device, dtype=LM_FFN_DTYPE)
+    ffn = ReluSquaredFeedForward(cfg.text.hidden, cfg.text.mlp, device=device, dtype=LM_FFN_DTYPE)
     ffn.load_torch_state_dict(
         {
             "linear_in.weight": lm_weights["layers.0.mlp.fc1.weight"],
             "linear_out.weight": lm_weights["layers.0.mlp.fc2.weight"],
         }
     )
-    out = tensor.to_torch(ffn.forward(tensor.from_torch(x, device=mesh_device)))
+    out = tensor.to_torch(ffn.forward(tensor.from_torch(x, device=device)))
     assert out.shape == golden.shape
     assert_quality(golden, out, pcc=PCC)
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
-def test_text_layer(mesh_device, cfg, lm_weights, head_weights, sample_inputs, blocks):
+def test_text_layer(device, cfg, lm_weights, head_weights, sample_inputs, blocks):
     """Layer 0 on random hidden states, fed through `forward` as all-vision rows so the real prefill path runs; the
     official golden is its LM forward cut to layer 0, with the same causal mask and M-RoPE."""
     tcfg = replace(cfg.text, layers=1)
@@ -89,13 +85,13 @@ def test_text_layer(mesh_device, cfg, lm_weights, head_weights, sample_inputs, b
     seq = position_ids.shape[-1]
 
     config = replace(TtLanguageModel.config_from(tcfg), final_norm=False, final_linear=False)
-    model = TtLanguageModel(config, device=mesh_device)
+    model = TtLanguageModel(config, device=device)
     model.load_torch_state_dict(TtLanguageModel.convert_state(lm_weights, head_weights))
     out = model.forward(
-        tensor.from_torch(sample_inputs.input_ids, device=mesh_device, dtype=ttnn.uint32),
-        positions=tensor.from_torch(position_ids.float(), device=mesh_device, dtype=ttnn.float32),
-        vision_embeds=tensor.from_torch(hidden[0], device=mesh_device),
-        vision_mask=tensor.from_torch(torch.ones(1, seq), device=mesh_device),
+        tensor.from_torch(sample_inputs.input_ids, device=device, dtype=ttnn.uint32),
+        positions=tensor.from_torch(position_ids.float(), device=device, dtype=ttnn.float32),
+        vision_embeds=tensor.from_torch(hidden[0], device=device),
+        vision_mask=tensor.from_torch(torch.ones(1, seq), device=device),
         skip_final_linear=True,
     )
     out = tensor.to_torch(out)
@@ -104,9 +100,8 @@ def test_text_layer(mesh_device, cfg, lm_weights, head_weights, sample_inputs, b
     assert_quality(golden, out, pcc=PCC)
 
 
-@P100_MESH
 @pytest.mark.timeout(1500)
-def test_prefill(mesh_device, cfg, lm_weights, head_weights, sample_inputs, official):
+def test_prefill(device, cfg, lm_weights, head_weights, sample_inputs, official):
     inputs = sample_inputs
     seq = inputs.input_ids.shape[1]
     last = cfg.text.layers - 1
@@ -120,19 +115,19 @@ def test_prefill(mesh_device, cfg, lm_weights, head_weights, sample_inputs, offi
     assert int(image_rows.sum()) == golden["vision"].shape[0]
     logger.info(f"S={seq}, {golden['vision'].shape[0]} vision rows, {cfg.text.layers} layers")
 
-    model = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=mesh_device)
+    model = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=device)
     model.load_torch_state_dict(TtLanguageModel.convert_state(lm_weights, head_weights))
     cache = AlpamayoCache(
-        device=mesh_device,
+        device=device,
         size=AlpamayoCache.size_for(seq, max_new_tokens=MAX_NEW_TOKENS, action_rows=64),
         batch_size=1,
     )
 
     logits = model.prefill(
-        tensor.from_torch(inputs.input_ids, device=mesh_device, dtype=ttnn.uint32),
-        positions=tensor.from_torch(inputs.position_ids.float(), device=mesh_device, dtype=ttnn.float32),
-        vision_embeds=tensor.from_torch(golden["vision"], device=mesh_device),
-        vision_mask=tensor.from_torch(image_rows, device=mesh_device),
+        tensor.from_torch(inputs.input_ids, device=device, dtype=ttnn.uint32),
+        positions=tensor.from_torch(inputs.position_ids.float(), device=device, dtype=ttnn.float32),
+        vision_embeds=tensor.from_torch(golden["vision"], device=device),
+        vision_mask=tensor.from_torch(image_rows, device=device),
         cache=cache,
     )
     logits = tensor.to_torch(logits).float()
@@ -157,7 +152,7 @@ def test_prefill(mesh_device, cfg, lm_weights, head_weights, sample_inputs, offi
         [golden["k"][layer] for layer in layers],
         [golden["v"][layer] for layer in layers],
         size=cache.size,
-        mesh_device=mesh_device,
+        device=device,
     )
     for index, layer in enumerate(layers):
         for ours, theirs in zip(rebuilt.layer_kv(index), cache.layer_kv(layer)):
@@ -170,15 +165,14 @@ def test_prefill(mesh_device, cfg, lm_weights, head_weights, sample_inputs, offi
         assert_quality(expected, actual, pcc=PCC)
 
 
-@P100_MESH
-def test_cache_from_kv(mesh_device, cfg):
+def test_cache_from_kv(device, cfg):
     tcfg = cfg.text
     rows = 100
     torch.manual_seed(0)
     k = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim) for _ in range(2)]
     v = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim) for _ in range(2)]
     size = AlpamayoCache.size_for(rows, max_new_tokens=MAX_NEW_TOKENS, action_rows=64)
-    cache = AlpamayoCache.from_kv(k, v, size=size, mesh_device=mesh_device)
+    cache = AlpamayoCache.from_kv(k, v, size=size, device=device)
     assert cache.size == size and cache.batch_size == 1
     assert int(tensor.to_torch(cache.position)[0]) == rows
 
@@ -198,10 +192,9 @@ def test_cache_from_kv(mesh_device, cfg):
             assert torch.equal(tensor.to_torch(actual), tensor.to_torch(source).expand(3, -1, -1, -1))
 
 
-@P100_MESH
-def test_cache_rejects_bad_sizes(mesh_device, cfg, expect_error):
+def test_cache_rejects_bad_sizes(device, cfg, expect_error):
     shape = (1, cfg.text.kv_heads, 200, cfg.text.head_dim)
     with expect_error(ValueError, "multiple of 64"):
-        AlpamayoCache(device=mesh_device, size=100, batch_size=1)
+        AlpamayoCache(device=device, size=100, batch_size=1)
     with expect_error(ValueError, "cannot hold"):
-        AlpamayoCache.from_kv([torch.zeros(shape)], [torch.zeros(shape)], size=192, mesh_device=mesh_device)
+        AlpamayoCache.from_kv([torch.zeros(shape)], [torch.zeros(shape)], size=192, device=device)

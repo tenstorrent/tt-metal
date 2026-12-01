@@ -38,10 +38,10 @@ EXPERT_ROPE_DTYPE = ttnn.bfloat16
 ACTION_WEIGHT_DTYPE = ttnn.bfloat16
 
 
-def accurate_compute_config(mesh_device: ttnn.MeshDevice) -> ttnn.DeviceComputeKernelConfig:
+def accurate_compute_config(device: ttnn.Device) -> ttnn.DeviceComputeKernelConfig:
     """HiFi4 with fp32 accumulation: the expert SDPA and the action in/out projections."""
     return ttnn.init_device_compute_kernel_config(
-        mesh_device.arch(),
+        device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi4,
         math_approx_mode=False,
         fp32_dest_acc_en=True,

@@ -52,18 +52,18 @@ def main(argv: list[str] | None = None) -> None:
         inputs = load_inputs(args.inputs)
     print(f"{inputs.image_grid_thw.shape[0]} frames, prompt of {inputs.input_ids.shape[1]} tokens", flush=True)
 
-    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    device = ttnn.open_device(device_id=0)
     try:
-        model = Alpamayo2EdgeTT.from_pretrained(mesh_device, cfg)
+        model = Alpamayo2EdgeTT.from_pretrained(device, cfg)
         # The warmup run compiles the programs and fills the program cache, outside the measurement. Every run
         # takes the same input and seed; the last one's prediction is shown.
         model.infer(inputs, seed=args.seed)
-        ttnn.synchronize_device(mesh_device)
+        ttnn.synchronize_device(device)
         latencies = []
         for _ in range(args.runs):
             start = time.perf_counter()
             prediction = model.infer(inputs, seed=args.seed)
-            ttnn.synchronize_device(mesh_device)
+            ttnn.synchronize_device(device)
             latencies.append(time.perf_counter() - start)
         mean = statistics.mean(latencies)
         print(
@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> None:
             flush=True,
         )
     finally:
-        ttnn.close_mesh_device(mesh_device)
+        ttnn.close_device(device)
 
     tokenizer = Tokenizer.from_file(str(cfg.model_dir / "tokenizer.json"))
     print("Chain of causation:")

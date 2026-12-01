@@ -56,12 +56,12 @@ def vision_position_embeddings(pos_weight: torch.Tensor, grid_thw: torch.Tensor,
 
 
 def identity_rope(
-    n: int, *, mesh_device: ttnn.MeshDevice, head_dim: int = VisionConfig.hidden // VisionConfig.heads
+    n: int, *, device: ttnn.Device, head_dim: int = VisionConfig.hidden // VisionConfig.heads
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """`(cos, sin)` = (ones, zeros), shaped like `vision_rope_tensors` for `n` rows: `(n, padded_head_dim)`."""
     padded_head_dim = round_up(head_dim, ttnn.TILE_SIZE)
-    cos = bf16_tensor(torch.ones(n, padded_head_dim), device=mesh_device)
-    sin = bf16_tensor(torch.zeros(n, padded_head_dim), device=mesh_device)
+    cos = bf16_tensor(torch.ones(n, padded_head_dim), device=device)
+    sin = bf16_tensor(torch.zeros(n, padded_head_dim), device=device)
     return cos, sin
 
 
@@ -71,17 +71,17 @@ class PosEmbedCache:
     The camera resolutions are fixed, so each layout is interpolated on the host and uploaded once.
     """
 
-    def __init__(self, pos_weight: torch.Tensor, *, merge: int, mesh_device: ttnn.MeshDevice) -> None:
+    def __init__(self, pos_weight: torch.Tensor, *, merge: int, device: ttnn.Device) -> None:
         self._pos_weight = pos_weight
         self._merge = merge
-        self._mesh_device = mesh_device
+        self._device = device
         self._cache: dict[tuple, ttnn.Tensor] = {}
 
     def get(self, grid_thw: torch.Tensor) -> ttnn.Tensor:
         key = tuple(map(tuple, grid_thw.tolist()))
         if key not in self._cache:
             pos = vision_position_embeddings(self._pos_weight.float(), grid_thw, self._merge)
-            self._cache[key] = bf16_tensor(pos, device=self._mesh_device)
+            self._cache[key] = bf16_tensor(pos, device=self._device)
         return self._cache[key]
 
 
@@ -92,22 +92,20 @@ class TtProjector(Qwen3VlVisionPatchMerger):
     merger, fc1 widens the merged row to `pcfg.hidden` instead of keeping its width.
     """
 
-    def __init__(self, vcfg: VisionConfig, pcfg: ProjectorConfig, *, mesh_device: ttnn.MeshDevice) -> None:
+    def __init__(self, vcfg: VisionConfig, pcfg: ProjectorConfig, *, device: ttnn.Device) -> None:
         super().__init__(
             hidden_size=vcfg.hidden,
             out_hidden_size=pcfg.out,
             spatial_merge_size=vcfg.merge,
             norm_eps=pcfg.norm_eps,
             use_postshuffle_norm=False,
-            mesh_device=mesh_device,
+            mesh_device=device,
         )
         # Parameters are allocated when loaded, so the replaced linears cost nothing.
         self.linear_fc1 = Linear(
-            self.merged_size, pcfg.hidden, bias=True, dtype=PROJECTOR_WEIGHT_DTYPE, mesh_device=mesh_device
+            self.merged_size, pcfg.hidden, bias=True, dtype=PROJECTOR_WEIGHT_DTYPE, mesh_device=device
         )
-        self.linear_fc2 = Linear(
-            pcfg.hidden, pcfg.out, bias=True, dtype=PROJECTOR_WEIGHT_DTYPE, mesh_device=mesh_device
-        )
+        self.linear_fc2 = Linear(pcfg.hidden, pcfg.out, bias=True, dtype=PROJECTOR_WEIGHT_DTYPE, mesh_device=device)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """`[N, hidden]` -> `[N // merge**2, out]`."""
@@ -120,9 +118,9 @@ class TtProjector(Qwen3VlVisionPatchMerger):
 class TtVisionTower(Module):
     """Patch embedding + position embedding, `vcfg.layers` SigLIP2 blocks, `post_layernorm` and the projector."""
 
-    def __init__(self, vcfg: VisionConfig, pcfg: ProjectorConfig, *, mesh_device: ttnn.MeshDevice) -> None:
+    def __init__(self, vcfg: VisionConfig, pcfg: ProjectorConfig, *, device: ttnn.Device) -> None:
         super().__init__()
-        self.mesh_device = mesh_device
+        self.device = device
         self.head_dim = vcfg.hidden // vcfg.heads
         self.patch_embed = VisionPatchEmbed(
             in_channels=3,
@@ -130,7 +128,7 @@ class TtVisionTower(Module):
             patch_size=vcfg.patch,
             temporal_patch_size=1,
             bias=True,
-            mesh_device=mesh_device,
+            mesh_device=device,
         )
         self.blocks = ModuleList(
             Qwen3VlVisionBlock(
@@ -139,12 +137,12 @@ class TtVisionTower(Module):
                 intermediate_size=vcfg.mlp,
                 hidden_act=vcfg.hidden_act,
                 norm_eps=vcfg.eps,
-                mesh_device=mesh_device,
+                mesh_device=device,
             )
             for _ in range(vcfg.layers)
         )
-        self.post_layernorm = LayerNorm(vcfg.hidden, norm_eps=vcfg.eps, mesh_device=mesh_device)
-        self.projector = TtProjector(vcfg, pcfg, mesh_device=mesh_device)
+        self.post_layernorm = LayerNorm(vcfg.hidden, norm_eps=vcfg.eps, mesh_device=device)
+        self.projector = TtProjector(vcfg, pcfg, device=device)
         self._identity_rope: dict[int, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
 
     @staticmethod
@@ -196,7 +194,7 @@ class TtVisionTower(Module):
 
     def identity_rope(self, n: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         if n not in self._identity_rope:
-            self._identity_rope[n] = identity_rope(n, mesh_device=self.mesh_device, head_dim=self.head_dim)
+            self._identity_rope[n] = identity_rope(n, device=self.device, head_dim=self.head_dim)
         return self._identity_rope[n]
 
     def embed(self, patches: ttnn.Tensor, pos_embeds: ttnn.Tensor) -> ttnn.Tensor:

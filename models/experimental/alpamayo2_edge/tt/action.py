@@ -53,20 +53,20 @@ class TtActionInProj(Module):
     Trunk: Linear + SiLU, then `in_proj_layers` blocks of RMSNorm + Linear, each followed by SiLU but the last.
     """
 
-    def __init__(self, acfg: ActionConfig, out_dim: int, *, mesh_device: ttnn.MeshDevice) -> None:
+    def __init__(self, acfg: ActionConfig, out_dim: int, *, device: ttnn.Device) -> None:
         super().__init__()
-        ctx = single_device_ctx(mesh_device)
+        ctx = single_device_ctx(device)
         hidden = acfg.in_proj_hidden
         layers = acfg.in_proj_layers
-        compute = accurate_compute_config(mesh_device)
-        self.mesh_device = mesh_device
+        compute = accurate_compute_config(device)
+        self.device = device
         self.in_features = acfg.fourier_feats * (acfg.action_dim + 1)
         self.trunk_in = Linear(
             self.in_features,
             hidden,
             activation_fn="silu",
             dtype=ACTION_WEIGHT_DTYPE,
-            mesh_device=mesh_device,
+            mesh_device=device,
             compute_kernel_config=compute,
         )
         self.norms = ModuleList(TransformerRmsNorm(hidden, eps=acfg.in_proj_norm_eps, ctx=ctx) for _ in range(layers))
@@ -76,12 +76,12 @@ class TtActionInProj(Module):
                 out_dim if i == layers - 1 else hidden,
                 activation_fn=None if i == layers - 1 else "silu",
                 dtype=ACTION_WEIGHT_DTYPE,
-                mesh_device=mesh_device,
+                mesh_device=device,
                 compute_kernel_config=compute,
             )
             for i in range(layers)
         )
-        self.norm = LayerNorm(out_dim, mesh_device=mesh_device)
+        self.norm = LayerNorm(out_dim, mesh_device=device)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         super()._prepare_torch_state(state)
@@ -110,13 +110,13 @@ class TtActionInProj(Module):
 class TtActionOutProj(Linear):
     """Expert output [B, N, hidden] -> flow velocity [B, N, action_dim]; checkpoint `expert.action_out_proj.*`."""
 
-    def __init__(self, hidden: int, action_dim: int, *, mesh_device: ttnn.MeshDevice) -> None:
+    def __init__(self, hidden: int, action_dim: int, *, device: ttnn.Device) -> None:
         super().__init__(
             hidden,
             action_dim,
             dtype=ACTION_WEIGHT_DTYPE,
-            mesh_device=mesh_device,
-            compute_kernel_config=accurate_compute_config(mesh_device),
+            mesh_device=device,
+            compute_kernel_config=accurate_compute_config(device),
         )
 
 
@@ -141,7 +141,7 @@ def action_velocity_tt(
         raise ValueError(
             f"the frame is for {frame.mask.shape[0]} x {frame.mask.shape[2]} tokens, x is {tuple(x.shape)}"
         )
-    features = tensor.from_torch(action_features(x, t, acfg), device=in_proj.mesh_device)
+    features = tensor.from_torch(action_features(x, t, acfg), device=in_proj.device)
     hidden = expert.forward(in_proj.forward(features), cache=cache, frame=frame)
     return tensor.to_torch(out_proj.forward(hidden)).float()
 

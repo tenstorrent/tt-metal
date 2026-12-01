@@ -28,7 +28,7 @@ from models.tt_dit.encoders.transformer import (
     TransformerEncoder,
     TransformerEncoderConfig,
 )
-from models.tt_dit.layers.linear import ColParallelLinear, RowParallelLinear
+from models.tt_dit.layers.linear import Linear
 from models.tt_dit.layers.module import Module
 from models.tt_dit.utils import tensor
 
@@ -46,18 +46,12 @@ STATE_CONVERSION = StateConversion(
 
 
 class ReluSquaredFeedForward(Module):
-    """`linear_out(relu(linear_in(x)) ** 2)`, unsharded, without biases."""
+    """`linear_out(relu(linear_in(x)) ** 2)`, without biases."""
 
-    def __init__(
-        self, embed_size: int, hidden_size: int, *, mesh_device: ttnn.MeshDevice, dtype: ttnn.DataType
-    ) -> None:
+    def __init__(self, embed_size: int, hidden_size: int, *, device: ttnn.Device, dtype: ttnn.DataType) -> None:
         super().__init__()
-        self.linear_in = ColParallelLinear(
-            embed_size, hidden_size, bias=False, mesh_device=mesh_device, mesh_axis=None, dtype=dtype
-        )
-        self.linear_out = RowParallelLinear(
-            hidden_size, embed_size, bias=False, mesh_device=mesh_device, mesh_axis=None, dtype=dtype
-        )
+        self.linear_in = Linear(embed_size, hidden_size, bias=False, mesh_device=device, dtype=dtype)
+        self.linear_out = Linear(hidden_size, embed_size, bias=False, mesh_device=device, dtype=dtype)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         x = ttnn.square(ttnn.relu(self.linear_in.forward(x)))
@@ -70,7 +64,7 @@ class AlpamayoCache(Cache):
     K (rotated) and V of layer i are `[B, kv_heads, size, head_dim]` bf16 tile tensors in DRAM.
     """
 
-    def __init__(self, *, device: ttnn.MeshDevice, size: int, batch_size: int) -> None:
+    def __init__(self, *, device: ttnn.Device, size: int, batch_size: int) -> None:
         # The decode kernel needs the cache length to be a multiple of its smallest correct k-chunk.
         if size % WORKAROUND_MIN_DECODE_CHUNK_SIZE != 0:
             msg = f"cache size must be a multiple of {WORKAROUND_MIN_DECODE_CHUNK_SIZE}, got {size}"
@@ -118,7 +112,7 @@ class AlpamayoCache(Cache):
 
     @classmethod
     def from_kv(
-        cls, k: Sequence[torch.Tensor], v: Sequence[torch.Tensor], *, size: int, mesh_device: ttnn.MeshDevice
+        cls, k: Sequence[torch.Tensor], v: Sequence[torch.Tensor], *, size: int, device: ttnn.Device
     ) -> AlpamayoCache:
         """Host K (rotated) and V `[B, kv_heads, rows, head_dim]` of every layer in a `size`-row cache laid out as
         the TT prefill leaves it, positioned after those rows."""
@@ -126,11 +120,11 @@ class AlpamayoCache(Cache):
         if rows > size:
             msg = f"a {size}-row cache cannot hold {rows} rows"
             raise ValueError(msg)
-        cache = cls(device=mesh_device, size=size, batch_size=k[0].shape[0])
+        cache = cls(device=device, size=size, batch_size=k[0].shape[0])
         pad = (0, 0, 0, size - rows)
         for layer, (k_layer, v_layer) in enumerate(zip(k, v, strict=True)):
-            cache._k_cache[layer] = tensor.from_torch(torch.nn.functional.pad(k_layer, pad), device=mesh_device)
-            cache._v_cache[layer] = tensor.from_torch(torch.nn.functional.pad(v_layer, pad), device=mesh_device)
+            cache._k_cache[layer] = tensor.from_torch(torch.nn.functional.pad(k_layer, pad), device=device)
+            cache._v_cache[layer] = tensor.from_torch(torch.nn.functional.pad(v_layer, pad), device=device)
         cache.advance(rows)
         return cache
 
@@ -142,7 +136,7 @@ class TtLanguageModel(TransformerEncoder):
         self,
         config: TransformerEncoderConfig,
         *,
-        device: ttnn.MeshDevice,
+        device: ttnn.Device,
         lm_head_dtype: ttnn.DataType = LM_HEAD_DTYPE,
     ) -> None:
         """
@@ -152,16 +146,11 @@ class TtLanguageModel(TransformerEncoder):
         super().__init__(config, device=device)
         # Parameters are allocated when loaded, so the replaced modules cost nothing.
         for layer in self.layers:
-            layer.ff = ReluSquaredFeedForward(config.embed_size, config.ff_size, mesh_device=device, dtype=LM_FFN_DTYPE)
+            layer.ff = ReluSquaredFeedForward(config.embed_size, config.ff_size, device=device, dtype=LM_FFN_DTYPE)
         # The encoder builds its head at LINEAR_DTYPE; another dtype needs a head of its own.
         if self.final_linear is not None and lm_head_dtype != LINEAR_DTYPE:
-            self.final_linear = ColParallelLinear(
-                config.embed_size,
-                config.vocab_size,
-                bias=False,
-                mesh_device=device,
-                mesh_axis=None,
-                dtype=lm_head_dtype,
+            self.final_linear = Linear(
+                config.embed_size, config.vocab_size, bias=False, mesh_device=device, dtype=lm_head_dtype
             )
 
     @staticmethod
@@ -237,7 +226,7 @@ class TtLanguageModel(TransformerEncoder):
         return self._last_token_logits(hidden, index=seq_len - 1)
 
     @property
-    def device(self) -> ttnn.MeshDevice:
+    def device(self) -> ttnn.Device:
         return self._device
 
     def decode_step(self, tokens: ttnn.Tensor, *, cache: AlpamayoCache, rope_offset: ttnn.Tensor) -> ttnn.Tensor:
