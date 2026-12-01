@@ -47,7 +47,7 @@ Tensor sparse_kv_dispatch(
     uint32_t replay = 0,
     const std::optional<Tensor>& replay_buffer = std::nullopt,
     uint32_t replay_generation = 0,
-    bool single_program = false,
+    bool pack_ports = false,
     const std::optional<Tensor>& workspace = std::nullopt);
 
 // Whether sparse_kv_dispatch (and the plan it reads) can serve a cache of `max_rows` rows in blocks of `stripe_chunk`

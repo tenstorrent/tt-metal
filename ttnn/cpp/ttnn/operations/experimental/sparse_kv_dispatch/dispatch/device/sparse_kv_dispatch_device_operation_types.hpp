@@ -55,11 +55,8 @@ struct SparseKvDispatchParams {
     // The plan build's generation (replay != 0; not hashed, a common runtime arg): the record holds it and a replay
     // of another generation routes instead (the caller's skip_exchange / replay flags belong to one plan build).
     uint32_t replay_generation = 0;
-    // One program for the mesh (every chip the same cores) instead of a program per chip, each with its own
-    // placement next to its Ethernet cores: one enqueue on a large mesh (less host time a call), slower
-    // ports on chips whose Ethernet cores are elsewhere. Falls back to a program per chip when the chips' cores do not
-    // fit one placement. Hashed.
-    bool single_program = false;
+    // Pack the TX cores into an edge row for short transfers. Otherwise minimize NoC hops for bandwidth.
+    bool pack_ports = false;
 };
 
 // Reserve space for the largest set of recorder streams the factory can place.

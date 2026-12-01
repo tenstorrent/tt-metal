@@ -1038,8 +1038,8 @@ class ttMLA:
                 distinct_rows=query_rows * topk, max_rows=self.max_seq_len, stripe_chunk=self._dispatch_stripe_chunk
             )
             # (its persistent words, made here: never inside a trace capture)
-            for single_program in (False, True):
-                self._dispatch.dispatch_semaphores(grid_key=(single_program, query_rows))
+            for pack_ports in (False, True):
+                self._dispatch.dispatch_semaphores(grid_key=(pack_ports, query_rows))
             # The dense buffer is idle in shared layers and holds a compact buffer (_sparse_kv_gather_rows), so it
             # serves as one parity. The compact buffer is created on the first dispatch (the warm pass, before any
             # trace capture).
@@ -3314,8 +3314,7 @@ class ttMLA:
         )
 
     def _kv_send(self, storage, output, plan, part, slot):
-        """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid: REST (after
-        a pre-send) as one program for the mesh, the pre-send and ALL a program per chip."""
+        """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid."""
         return self._dispatch.dispatch(
             storage,
             output,
@@ -3323,7 +3322,6 @@ class ttMLA:
             part,
             query_rows=self.indexer_indices_shape()[2],
             sp_axis=self.sp_axis,
-            single_program=part == SparseKvDispatchPart.REST,
             **slot,
         )
 
@@ -3380,7 +3378,7 @@ class ttMLA:
             self._close_beside_manager()
             return out
         with self._sub_device_manager(self._dispatch_prefetch_manager):
-            # The dispatch after attention: its pre-send's enqueue (per-chip programs) would delay attention, and it
+            # The dispatch after attention: its pre-send's enqueue would delay attention, and it
             # contends less with SDPA's start.
             out = attention()
             prefetch()

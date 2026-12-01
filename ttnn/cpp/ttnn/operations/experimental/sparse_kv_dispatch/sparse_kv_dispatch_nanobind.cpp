@@ -131,9 +131,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     plan build sharing a record buffer its own number, after its slices are exchanged.
                 workspace: optional batch-zero suffix. The input row capacity defines the slab-aligned split.
                     Plan over both capacities and set chunk_start to the split for PREFIX/REST.
-                single_program: one program for the mesh (the same cores on every chip) rather than a program per
-                    chip: less host time on a large mesh, slower ports on some chips; a program per chip when the
-                    chips' cores do not fit one placement.
+                pack_ports: group TX cores on an edge row when possible to reduce launch overhead for short
+                    sends. The default minimizes NoC hops. Use separate semaphores for each placement.
                 core_grid: At least 2 cores a port (8 ports on a 2-link torus); 4 a port (32) for the default 3
                     workers a port.
         )doc",
@@ -162,7 +161,7 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("replay") = 0,
         nb::arg("replay_buffer") = nb::none(),
         nb::arg("replay_generation") = 0,
-        nb::arg("single_program") = false,
+        nb::arg("pack_ports") = false,
         nb::arg("workspace") = nb::none());
 
     ttnn::bind_function<"is_sparse_kv_dispatch_supported", "ttnn.experimental.">(
