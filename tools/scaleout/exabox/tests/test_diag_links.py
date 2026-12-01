@@ -114,9 +114,7 @@ class TestPairs(unittest.TestCase):
         self.assertEqual(pairs(links_map), [[(0, 1, [3, 5])]])
 
 
-
 class TestUmdIndex(unittest.TestCase):
-
     def test_a_chip_without_a_node_has_no_index(self):
         root = fake_sys(["0000:01:00.0"])
         self.assertIsNone(umd_index(["0000:01:00.0", "0000:02:00.0"], root))
@@ -151,7 +149,6 @@ class TestPairTest(unittest.TestCase):
         self.assertEqual([f["why"] for f in c.data["failed"]], ["data mismatch"])
         self.assertEqual(len(c.data["failed"][0]["ends"]), 1)
 
-
     def test_a_hung_pair_fails_as_hung_and_is_killed(self):
         c, failed, run = self.run_pairs({"01:00.0-03:00.0": None})
         self.assertTrue(failed)
@@ -167,7 +164,6 @@ class TestPairTest(unittest.TestCase):
         self.assertEqual(c.status, FAIL)
         self.assertIn("no tt-kmd node on 04:00.0", c.details)
         self.assertEqual(len(run.started), 3)  # the three pairs not touching chip 3
-
 
 
 class TestSweepCap(unittest.TestCase):
@@ -199,8 +195,6 @@ class TestSweepCap(unittest.TestCase):
         self.assertIn("2 of 6 pairs not reached in the 15 s cap", c.details)
 
 
-
-
 class TestRunLinks(unittest.TestCase):
     def setUp(self):
         self.out = Path(tempfile.mkdtemp())
@@ -229,13 +223,11 @@ class TestRunLinks(unittest.TestCase):
         self.assertEqual((checks[LINKS_PAIR].status, len(resets), checks[LINKS_SWEEP].status), (FAIL, 1, FAIL))
         self.assertEqual(len(run.started), 12)  # the pair test, then the sweep's pairs again
 
-
     def test_no_reset_route_runs_the_sweep_without_a_reset(self):
         checks, resets, run = self.run_stage({"01:00.0-02:00.0": 4}, reset=lambda: None)
         self.assertEqual(len(resets), 1)  # tried: no route
         self.assertEqual(checks[LINKS_SWEEP].status, FAIL)
         self.assertEqual(len(run.started), 12)
-
 
     def test_a_refused_reset_gate_skips_the_sweep(self):
         def refused():
@@ -244,7 +236,6 @@ class TestRunLinks(unittest.TestCase):
         checks, resets, run = self.run_stage({"01:00.0-02:00.0": 4}, reset=refused)
         self.assertEqual((checks[LINKS_SWEEP].status, len(run.started)), (SKIP, 6))
         self.assertIn("a job holds the device", checks[LINKS_SWEEP].details)
-
 
     def test_a_zero_sweep_cap_turns_the_sweep_off(self):
         checks, resets, _ = self.run_stage({"01:00.0-02:00.0": 4}, sweep_s=0)
