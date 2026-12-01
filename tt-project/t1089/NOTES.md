@@ -80,16 +80,31 @@ without a full sweep. Answer: no. Paths below are under `tt-project/harness/runt
 - `tt-project/t1089/dispatch.sh` holds that exact call. It only re-reads the kept answer and refuses
   to run after 04:07 PST 12-02. There is no reason left to run it.
 
-## Next step
+## Run 3969 (05:13-05:35 PST 2026-12-01): the run ended, all green; the description is updated
 
-1. Wait: `bash /home/smarton/fasth3/tt-metal/tt-project/t934/ci-probe.sh` (exit 0 once run
-   46643011490 completed; each call returns the read the call before queued, so it lags one
-   interval). The Memory Test took 52 min on main's fix branch.
-2. Read the jobs (`ttp gh-queue run -- api "repos/tenstorrent/tt-metal/actions/runs/46643011490/jobs?per_page=100"`;
-   exit 75 = queued, the same call again returns the answer once: keep that output), report run id,
-   URL, each job's result, what fails and whose failure it is (ours or main's).
-3. Update the PR description's CI section (current text: `tt-project/t842/pr-body-new.md`), keeping
-   its closing lines. The PR stays a draft.
+- Run 46643011490 (https://github.com/tenstorrent/tt-metal/actions/runs/46643011490), dispatched
+  04:07 PST on aee545deaf5a: completed/success, 04:07-05:12 PST. 17 jobs: 9 passed, 8 skipped
+  (the image and wheel builds a run with a ready artifact skips), none failed.
+  - `TT-DiT MiniMax-H3 component unit tests [bh_sc1]`: success, 04:20-04:36 PST (job 142634104963)
+  - `Minimax H3 Memory Test [wh_llmbox]`: success, 04:20-05:12 PST (job 142634105378)
+  - also passed: resolve-skus, Check Harbor, Artifact metadata, parse-platform, Build Release
+    ubuntu 22.04, bake-env-dev-full, load-test-matrix.
+  Nothing fails any more. The Memory Test's earlier failure was main's: main's #66945
+  (16a8e1a27451, in the merge) sets `"create_cache": False` on the vision tower load in
+  `pipeline_minimax_h3.py`, so the warm-up no longer writes to the read-only cache.
+- Other runs on aee545deaf5a (the pull_request event of 00:59 PST): static checks 46612112221
+  success; PR Gate 46612112874, Merge Gate 46612113017 and LLK perf gate 46612112549 skipped (the
+  PR is a draft). PR Gate was not started by hand on this head: the third and last CI run was the
+  Tier 1 one. Its last hand-started run is 46093259820 on 1b93111a0417 (success).
+- PR description: `tt-project/t1089/pr-body-new.md` is the text sent with
+  `gh pr edit 66703 -R tenstorrent/tt-metal --body-file ...` (the box-side guard accepted it). The
+  guard now caps a PR body at 300 words of prose (`delivery.pr_body_max_words`; the old text had
+  678), so the whole description is shorter, not only the CI section: same content, the CI results
+  of this head, main merged at 32bf00314244, the closing lines kept. Dropped for room: the
+  paragraph on main's VSA helper caps (#66767) and the error text of the old Memory Test failure.
+- The PR is still a draft (read 05:17 PST: isDraft true, head aee545deaf5a). Nothing pushed, no
+  reviewer asked, 3 of 3 CI runs used: never dispatch again.
+- Raw reads (not in git): `tt-project/t1089/out/` (jobs.json, runs-head.tsv, pr.json).
 
 ## Run 3939 (the earlier run of this task)
 
