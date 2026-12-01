@@ -161,13 +161,14 @@ def test_host_three_stacks():
     assert (M.trace_region_bytes(2, True) >> 20, M.trace_region_bytes(3, True) >> 20) == (144, 208)
     with pytest.raises(AssertionError):  # allow-pytest.raises: host-only, no device error text
         M.trace_region_bytes(3, False)
-    # before a later capture: what the first stack's trace took, an eighth more, a capture still to come, and 16 MB
+    # before a later capture: the first stack's trace once for each capture still to come, and the decode side's 8 MB
     room = M.PrefillDecodeModel._trace_room
-    room((51, 208), (51, 208), 2, 1)  # (the measured form: 51 MB a stack; 2 x 58 + 16 = 132 <= 157)
+    room((51, 208), (51, 208), 2, 1)  # (the measured form: 51 MB a stack; 2 x 52 + 8 = 112 <= 157)
     room((51, 208), (97, 208), 1, 2)
     room((51, 144), (51, 144), 1, 1)
+    room((146, 320), (146, 320), 1, 1)  # (the two-stack form of record with the default programs: 155 <= 174)
     room(None, None, 2, 1)  # (a device that does not say: no check)
-    for first, now, captures in (((51, 144), (51, 144), 2), ((146, 320), (146, 320), 2), ((51, 208), (140, 208), 1)):
+    for first, now, captures in (((51, 144), (51, 144), 2), ((146, 320), (146, 320), 2), ((51, 208), (150, 208), 1)):
         with pytest.raises(AssertionError):  # allow-pytest.raises: host-only, no device error text
             room(first, now, captures, 1)
 

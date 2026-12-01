@@ -81,6 +81,7 @@ TRACE_REGION_TWO = 320 << 20
 # known before it; a LATER stack's is held against the first one's at the build (``_trace_room``).
 TRACE_STACK_FUSED = 64 << 20
 TRACE_REST = 16 << 20
+TRACE_DECODE_MB = 8  # what the build's check keeps for the decode side's captures (4 MB measured)
 LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack)
 # DRAM a chip the decode side takes at a depth, measured (the range is asked for with some room): 6 layers 2,420 MB,
 # 78 layers 15,710 MB
@@ -993,18 +994,19 @@ class PrefillDecodeModel:
     @staticmethod
     def _trace_room(first, now, captures: int, i: int) -> None:
         """Refuse (AssertionError) the capture of prefill stack ``i`` when the trace region cannot hold it and the
-        ``captures`` - 1 stack captures after it: every stack's trace is the same programs, so each is held to
-        take what the first one's took (``first`` = (used, size) after it, ``now`` = (used, size) now, MB a chip)
-        and an eighth more, with TRACE_REST for the decode side's captures. None (the device does not say): no check.
-        """
+        ``captures`` - 1 stack captures after it: every stack's trace is the same programs, so each is taken as
+        the first one's (``first`` = (used, size) after it, ``now`` = (used, size) now, MB a chip; the later ones
+        measured smaller: 133.8 against 141.0 MB, fused 46.1 against 51.0), with TRACE_DECODE_MB for the decode
+        side's captures. The two-stack form of record (320 MB, the default programs: 141 + 134 + 4) passes it.
+        None (the device does not say): no check."""
         if first is None or now is None:
             return
-        a_stack = first[0] + first[0] // 8 + 1
-        need = captures * a_stack + (TRACE_REST >> 20)
+        a_stack = first[0] + 1
+        need = captures * a_stack + TRACE_DECODE_MB
         assert now[1] - now[0] >= need, (
             f"prefill stack {i}: the trace region has {now[1] - now[0]} MB a chip free ({now[0]} of {now[1]} used) and "
             f"{captures} stack capture(s) of about {a_stack} MB (the first stack's took {first[0]}) and the decode "
-            f"side's {TRACE_REST >> 20} MB are still to come: {need} MB are asked for; open the mesh with a larger "
+            f"side's {TRACE_DECODE_MB} MB are still to come: {need} MB are asked for; open the mesh with a larger "
             f"trace region (trace_region_bytes())"
         )
 
