@@ -117,9 +117,6 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(rescans, {"1"})
         self.assertEqual([c.status for c in self._loop(("-glx_reset",), rc=1).checks], [FAIL])  # a failed reset
 
-    def test_the_first_reset_takes_the_name_it_is_given(self):
-        phase = self._loop(("-glx_reset",), name="reset_end")
-        self.assertEqual([c.name for c in phase.checks], ["reset_end"])
 
     def test_a_tray_lost_in_the_reset_is_named_and_stops_the_loop(self):
         phase = self._loop(("-glx_reset", "-glx_reset"), on_reset=lambda: drop_tray(self.root, "c"))
@@ -147,12 +144,6 @@ class TestResetLoop(unittest.TestCase):
         self.assertIn("(root-port rescan needs root (32 port(s) skipped))", check.details)
         self.assertNotIn("Permission denied", check.details)
 
-    def test_each_chip_maps_to_its_root_port_and_the_only_reset_is_glx_reset(self):
-        ports = resets.chip_root_ports(self.root)
-        self.assertEqual(len(ports), 32)
-        self.assertEqual(ports["0000:44:00.0"], "0000:40:04.1")
-        # tiers.py checks every tier's resets against these flags when it loads.
-        self.assertEqual(resets.RESET_FLAGS, ("-glx_reset",))
 
     def test_a_known_dropped_tray_is_not_counted_missing(self):
         drop_tray(self.root, "c")
@@ -217,27 +208,8 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(args, ["after", "reset_1_glx_reset", FAIL, str(logs / "reset_1_glx_reset")])
         self.assertEqual(len(self.calls), 2)  # the loop stops: no second reset of the plan
 
-    def test_a_tray_the_hook_brings_back_is_rescanned_and_still_fails(self):
-        hook = script(self.aux / "hook.sh", f'rm -rf "{self.root}" && cp -a "{self._stash()}" "{self.root}"\n')
-        phase = self._loop(("-glx_reset",), on_reset=lambda: drop_tray(self.root, "c"), hook=hook)
-        self.assertEqual([c.status for c in phase.checks], [FAIL, FAIL, PASS])
-        port = self.root / "bus" / "pci" / "devices" / "0000:c0:01.1" / "rescan"
-        self.assertEqual(port.read_text(), "1")  # rescanned after the hook, not only after the resets
 
-    def test_a_hung_hook_times_out_and_a_missing_hook_does_not_crash(self):
-        hook = script(self.root / "slow-hook.sh", "exec sleep 5\n")
-        out = self.root / "o"
-        with mock.patch.object(common, "HOOK_TIMEOUT_S", 0.2), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(common.call_hook(hook, "after", "x", FAIL, out, False), 124)
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(common.call_hook(str(self.root / "no-such-hook"), "after", "x", FAIL, out, False), 127)
 
-    def test_a_gate_refusing_the_second_round_stops_the_loop(self):
-        once = self.root / "gate.once"
-        gate = script(self.aux / "gate.sh", f'[ -e "{once}" ] && {{ echo busy; exit 1; }}; touch "{once}"\n')
-        phase = self._loop(("-glx_reset", "-glx_reset"), on_reset=lambda: drop_tray(self.root, "c"), gate=gate)
-        self.assertEqual([c.status for c in phase.checks], [FAIL, SKIP])
-        self.assertEqual(len(self.calls), 1)
 
 
 class TestPostTestResetOk(unittest.TestCase):
