@@ -1126,7 +1126,9 @@ class CoreMultiHeadMoE(Module):
         w_all = lay.ccl_manager.all_gather(weights, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
         wl = ttnn.mesh_partition(w_all, 3, cluster_axis=lay.sp_axis)  # [1, hl, n, ec]: this device's experts
         n = x_all.shape[2]
-        self.stats.append((n, 0, hl * ec * n, 0))
+        load = ttnn.sum(ttnn.gtz(wl), dim=2, keepdim=True)  # [1, hl, 1, ec] routed tokens per local expert
+        loads = tensor.to_torch(load, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])[0]  # [H, sp, ec]
+        self.stats.append((n, int(loads.max().item()), hl * ec * n, int(loads.sum(-1).max().item())))
         tables = [ttnn.reshape(w.data, [hl * ec * d, inter]) for w in (self.w_gate, self.w_up, self.w_down_t)]
         outs = []
         for hh in range(hl):
