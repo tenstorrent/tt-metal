@@ -285,19 +285,29 @@ autograd::TensorPtr rope(
 
 namespace {
 
+uint32_t resolve_rotary_dim(uint32_t head_dim, std::optional<uint32_t> rotary_dim) {
+    const uint32_t num_rotated = rotary_dim.value_or(head_dim);
+    if (num_rotated == 0U || num_rotated % 2U != 0U || num_rotated > head_dim) {
+        throw std::invalid_argument(fmt::format(
+            "RoPE rotary_dim must be even, non-zero and at most head_dim ({}), but is {}", head_dim, num_rotated));
+    }
+    return num_rotated;
+}
+
 std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs_at(
     uint32_t head_dim,
     const xt::xarray<uint32_t>& positions,
     float theta,
     const RopeScalingParams& p,
-    const ttnn::distributed::TensorToMesh* mesh_mapper) {
+    const ttnn::distributed::TensorToMesh* mesh_mapper,
+    uint32_t rotary_dim) {
     const auto sequence_length = static_cast<uint32_t>(positions.size());
     // pair indices: 0,0,1,1,2,2,... size=head_dim
     xt::xarray<uint32_t> pair_idx_u = xt::arange<uint32_t>(head_dim) / 2u;  // integer divide
     xt::xarray<float> pair_idx = xt::cast<float>(pair_idx_u);
 
-    // exponent = 2 * floor(i/2) / head_dim
-    pair_idx *= 2.0F / static_cast<float>(head_dim);
+    // exponent = 2 * floor(i/2) / rotary_dim
+    pair_idx *= 2.0F / static_cast<float>(rotary_dim);
 
     // inv_freq[i] = 1 / (theta ** exponent[i])
     xt::xarray<float> inv_freq = 1.0f / xt::pow(theta, pair_idx);  // [D]
@@ -305,6 +315,11 @@ std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs_at(
     // Apply NTK scaling to base frequencies (recommended)
     if (p.scaling_factor != 1.0f) {
         inv_freq = apply_rope_scaling(inv_freq, p);  // [D]
+    }
+
+    // Channels from rotary_dim on don't rotate: their angle is 0 at every position, so cos is 1 and sin is 0.
+    for (uint32_t i = rotary_dim; i < head_dim; ++i) {
+        inv_freq(i) = 0.0F;
     }
 
     // positions column vector [L,1]
@@ -339,7 +354,7 @@ std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs(
     float theta,
     const RopeScalingParams& p,
     const ttnn::distributed::TensorToMesh* mesh_mapper) {
-    return gen_freqs_at(head_dim, xt::arange<uint32_t>(sequence_length), theta, p, mesh_mapper);
+    return gen_freqs_at(head_dim, xt::arange<uint32_t>(sequence_length), theta, p, mesh_mapper, head_dim);
 }
 
 ttnn::Tensor gen_trans_mat() {
@@ -356,7 +371,11 @@ ttnn::Tensor gen_trans_mat() {
 }
 
 RotaryEmbeddingParams build_rope_params(
-    uint32_t sequence_length, uint32_t head_dim, float theta, RopeScalingParams scaling_params) {
+    uint32_t sequence_length,
+    uint32_t head_dim,
+    float theta,
+    RopeScalingParams scaling_params,
+    std::optional<uint32_t> rotary_dim) {
     if (head_dim % 32U != 0U) {
         throw std::invalid_argument(fmt::format("RoPE head_dim must be divisible by 32, but is {}", head_dim));
     }
@@ -367,6 +386,7 @@ RotaryEmbeddingParams build_rope_params(
     if (head_dim == 0U) {
         throw std::invalid_argument("RoPE head_dim must be non-zero.");
     }
+    const uint32_t num_rotated = resolve_rotary_dim(head_dim, rotary_dim);
 
     // If ParallelismContext is initialized and CP is enabled, shard freqs across the CP axis.
     std::shared_ptr<ttnn::distributed::TensorToMesh> mapper;
@@ -392,7 +412,7 @@ RotaryEmbeddingParams build_rope_params(
         }
     }
 
-    auto [sin_freqs, cos_freqs] = gen_freqs_at(head_dim, positions, theta, scaling_params, mapper.get());
+    auto [sin_freqs, cos_freqs] = gen_freqs_at(head_dim, positions, theta, scaling_params, mapper.get(), num_rotated);
     auto trans_mat = gen_trans_mat();
     auto to_table = [local_seq_len, head_dim](const ttnn::Tensor& freqs) {
         return ttnn::to_layout(ttnn::reshape(freqs, ttnn::Shape{local_seq_len, head_dim}), ttnn::Layout::ROW_MAJOR);
@@ -409,6 +429,7 @@ RotaryEmbeddingParams build_rope_params(
 
         .sequence_length = local_seq_len,
         .head_dim = head_dim,
+        .rotary_dim = num_rotated,
         .theta = theta,
 
         .rope_scaling_params = scaling_params,
