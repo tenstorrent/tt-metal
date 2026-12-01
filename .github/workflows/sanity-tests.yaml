@@ -220,6 +220,16 @@ on:
   push:
     # Every push to main runs the simulator legs only (see generate-sku-matrix), so a
     # sim-visible break goes red on the commit that caused it. Silicon stays on the cron.
+    #
+    # Deliberately no `concurrency:` group, an exception to the push-to-main rule in
+    # .github/instructions/ci-cd.instructions.md. A push run takes about an hour and main
+    # takes up to ~9 pushes an hour, so:
+    #   - cancel-in-progress: true would cancel nearly every run, and sanity-tests-slack-notify's
+    #     finality gate treats a cancelled push run as a final red state, so each one would
+    #     go down the break-notification path;
+    #   - cancel-in-progress: false keeps only the newest pending run and drops the rest,
+    #     so those commits are never tested and a break no longer names one push.
+    # The point of this trigger is one run per push, so each run stays independent.
     branches: ["main"]
   schedule:
     # Scheduled (cron) runs fire the Wormhole and Blackhole suites; the simulators run on push.
