@@ -207,6 +207,9 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
         f"HISTORY_GATHER=rows: no history buffer {_key(ckv_cache)} (acquired by tt/compressor.TtServedRows; "
         f"held: {list((_BUF.get(id(mesh)) or (None, {}))[1])})"
     )
+    from . import single_gather
+
+    single_gather.before_read(ckv_cache)  # GS.1: the gather engine's deadline of this source (its rows [0, h) in)
     pre, buf.pre = buf.pre, None
     if (
         pre is not None
@@ -254,16 +257,19 @@ def _full(ckv_cache, buf: HistoryBuffer, local_rows: int, owners: int, axis) -> 
     )
 
 
-def _pack(ckv_cache, lo: int, hi: int) -> ttnn.Tensor:
+def _pack(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None = None) -> ttnn.Tensor:
     """P.77 (HISTORY_FORMAT=bfp4): the chip's own served bf16 rows [lo, hi) of ``ckv_cache``'s slab -> 320 B
     bfloat4_b records at the same rows of the local record buffer (returned; persistent, never freed by the caller).
     Packs whole tiles: [lo // 32 x 32, ...) up to hi rounded to 32 rows, or, for a whole history (lo 0), to
     PACK_BUCKET rows (the prepared program is one per row count: a growing history would build one a chunk). The
-    extra rows past hi are later slab rows (no index reads their records; a later pack overwrites them)."""
+    extra rows past hi are later slab rows (no index reads their records; a later pack overwrites them). ``loc``
+    (GS.1): a record buffer of the caller's (tt/single_gather.py: a source's own, read by the gather engine later),
+    default the shared one."""
     slab = ckv_cache.slab
     R = slab.rows
-    loc = _buffer(ckv_cache.mesh, ("loc", R))
-    assert loc is not None and loc.bfp4, ("P.77: no local record buffer", R)
+    if loc is None:
+        loc = _buffer(ckv_cache.mesh, ("loc", R))
+    assert loc is not None and loc.bfp4 and loc.rows == R, ("P.77: no local record buffer", R)
     a = lo // 32 * 32
     b = min(-(-hi // (PACK_BUCKET if a == 0 else 32)) * (PACK_BUCKET if a == 0 else 32), R)
     assert 0 <= a < b <= R and (b - a) % 32 == 0, (lo, hi, a, b, R)

@@ -2670,13 +2670,22 @@ class TtWindowAttention:
             table = self.tables.window_blocks()
         else:
             table = self._table(kv, start, end, cache)
-        q_rm = self._q(q_resid, cos, sin)
-        o = self._sdpa(q_rm, table, index)
-        dealloc(q_rm)
-        if not self.win8 and table is not self.region:
-            dealloc(table)
-        out = self._out(o, cos, sin)
-        dealloc(o)
+        from . import single_gather
+
+        def sdpa(q_rm):
+            o = self._sdpa(q_rm, table, index)
+            dealloc(q_rm)
+            if not self.win8 and table is not self.region:
+                dealloc(table)
+            return o
+
+        def out_(o):
+            out = self._out(o, cos, sin)
+            dealloc(o)
+            return out
+
+        # SINGLE_GATHER_ENGINE (GS.1): the phase beside the gather engine's walk when a single chunk's engine runs
+        out = single_gather.phase([lambda _: self._q(q_resid, cos, sin), sdpa, out_])
         self.rope.free(cos, sin)  # INDEXER_GLUE=on: the chunk's memoized rows stay
         return out
 

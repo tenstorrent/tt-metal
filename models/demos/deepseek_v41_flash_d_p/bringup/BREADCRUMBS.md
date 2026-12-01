@@ -2010,3 +2010,32 @@ chunk_program PAGE_MULTI, the embedding fork) is byte-identical to the batching 
 - `orchestrator measure --task MB.P9` not run: ab_mode none and no A/B switch; the gate's ladder already measured this
   code (a measure run would cost another model load).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MB.P9 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`
+
+## GS.1 (OWNER 2026-12-01, ported from model_bringup_batching): GE.1's gather engine on single requests
+- What: the batching branch's GS.1 change applied here.
+  - The native op ttnn.bringup.gather_engine (gather_engine_ttnn: GE.1's engine + GS.1's F_MCAST multicast branches),
+    registered in bringup_nanobind.cpp.
+  - tt/gather_engine.py (the Engine wrapper; links from GATHER_ENGINE_LINKS).
+  - tt/single_gather.py: a single chunk's KV-source history sends (sources 2 / 8 / 14 under DECODER_SKIP=decode) as
+    one engine table. The engine walks beside the first engram wait and every attention phase (sub-device regions:
+    compute 11 x 10, the engine on column 11) and is drained at each source's first reader. It holds its own Split; the
+    batching branch's gather_hide is not here.
+  - tt/cores.py: the region parts of the batching branch (nonmm_on_mm_grid, in_region, dm_grid, concat_heads /
+    slice_write / q_heads_split in a region).
+  - Hooks in tt/model.py, tt/attention.py, tt/sparse_attention.py, tt/history_gather.py (`before_read`; `_pack` takes a
+    record buffer), tt/runners/adapter.compile (both paths warmed). Settings SINGLE_GATHER_* and GATHER_ENGINE_*.
+- Default as on the batching branch, from its measurements (its results/GS.1_report.md): the engine only for chunks of
+  >= 8192 tokens at histories >= 917504 (SINGLE_GATHER_MIN_CHUNK, SINGLE_GATHER_ENGINE_MIN_HIST). At 5120 its host
+  work exceeds what it hides: wall -0.57 to -2.69 ms, device +0.5 to +0.7 ms at 524k-1M. So this branch's 5120 chunks
+  run the serial prefetch as before.
+- Checked here (worktree build of this branch, its own safe-runner processes):
+  - cross_branch 5120 (CROSS_LABEL=mb_gs1_5120 vs mb_p9_5120): 0 of 91 entries differ.
+  - The same with the engine forced on (DS41_SINGLE_GATHER_ENGINE_MIN_HIST=0 DS41_SINGLE_GATHER_MIN_CHUNK=0,
+    mb_gs1_5120_engine; four KV sources, DECODER_SKIP=off, 40 layers): 0 of 91 differ.
+  - The 5120 ladder at 51200 .. 1024000: see the batching branch's GS.1 report, section 4.
+- Rule 20: the table (buffer addresses, h, slots, the multicast flag) is built on the host at the chunk's begin from
+  runtime data and written once into a load-time buffer. Every launch value is a runtime arg of one program a plan. The
+  engine-or-serial choice is a host decision on runtime data, with both paths warmed at startup.
+- Re-run: `BRINGUP_CHUNK=5120 CROSS_LABEL=<label> CROSS_REF_LABEL=mb_p9_5120 scripts/run_safe_pytest.sh --run-all
+  --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py`; op test
+  `tests/test_single_gather_op.py`.

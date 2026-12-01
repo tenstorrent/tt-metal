@@ -19,8 +19,9 @@ The Galaxy chassis' power supply trips on a matmul's current step (di/dt), so on
   default), the data-movement forks and the model's own data-movement ops at ``dm_grid`` (None: the op's whole grid;
   DM_GRID=capped: max_grid, the grids before P1.4), the non-matmul mHC forks at ``nonmm_grid`` (CORE_CAPS=op: max_grid,
   the grids before P1.6d). The index top-k (no matmul) stays on mm_cores: its tie order depends on its core count at
-  L20's candidate pool (DS41-427).
-The three cap-only forks
+  L20's candidate pool, and one grid inside and outside gather-hide regions keeps it one program (DS41-427).
+Inside a gather-engine region (tt/single_gather.py, GS.1; ``nonmm_on_mm_grid``) every op answers the region's compute
+sub-device (the matmul grid) instead: an op that spans both sub-devices fails there (DS41-382). The three cap-only forks
 (nlp_concat_heads, slice_write, nlp_create_q_heads_split) are retired: ``slice_write`` / ``concat_heads`` /
 ``q_heads_split`` here call the stock ops. Off a Galaxy (or MAX_WORKER_CORES=0) ``max_grid`` / ``sub_cores`` /
 ``dm_grid`` are None: every call is the one it was.
@@ -122,6 +123,35 @@ def _caps(dev) -> tuple:
     return hit
 
 
+_REGION = [0]  # depth of nonmm_on_mm_grid blocks (a gather-hide region's compute block)
+
+
+class nonmm_on_mm_grid:
+    """GS.1 (SINGLE_GATHER_ENGINE=on, tt/single_gather.py; the batching branch's PB.3H): ``with nonmm_on_mm_grid():``
+    every ``sub_cores()`` answers the matmul grid (MAX_WORKER_CORES: 11 x 10 from (0, 0) on the Galaxy) instead of
+    NONMM_MAX_CORES' full grid, and every ``dm_grid()`` answers max_grid instead of the whole grid, so the non-matmul
+    ops of a region stay inside its compute sub-device. A no-op where no cap applies."""
+
+    def __enter__(self):
+        self.hit = _CAPS.get(None)
+        if self.hit is not None and self.hit[0] is not None:
+            _CAPS[None] = (self.hit[0], self.hit[1], self.hit[1])
+        _REGION[0] += 1
+        return self
+
+    def __exit__(self, *exc):
+        _REGION[0] -= 1
+        if self.hit is not None:
+            _CAPS[None] = self.hit
+        return False
+
+
+def in_region() -> bool:
+    """Inside a gather-hide region's compute block (nonmm_on_mm_grid) on a capped mesh: only the compute sub-device's
+    cores (the matmul grid) may run a program."""
+    return _REGION[0] > 0 and _CAPS.get(None, _NONE)[0] is not None
+
+
 def init_caps(mesh) -> None:
     """Record the mesh the model runs on (sub_cores() / max_grid() with no argument)."""
     _CAPS[None] = _caps(mesh)
@@ -135,19 +165,19 @@ def max_grid(dev=None):
 
 def dm_grid(dev=None):
     """The ``max_grid`` of a DATA-MOVEMENT fork or of one of the model's own data-movement ops (P1.4, owner 2026-11-30:
-    main's convention, matmuls only are capped): None (the op's whole grid, 12 x 10 on the Galaxy). DM_GRID=capped:
-    max_grid everywhere (the behaviour before P1.4). None wherever no cap applies. (model_bringup has no gather-hide
-    regions: the batching branch's in-region answer is not here.)"""
+    main's convention, matmuls only are capped): None (the op's whole grid, 12 x 10 on the Galaxy), except inside a
+    gather-hide region (``in_region``: the compute sub-device, max_grid). DM_GRID=capped: max_grid everywhere (the
+    behaviour before P1.4). None wherever no cap applies."""
     g = _caps(dev)[0]
-    if g is None or settings.get("DM_GRID") == "capped":
+    if g is None or _REGION[0] > 0 or settings.get("DM_GRID") == "capped":
         return g
     return None
 
 
 def nonmm_grid(dev=None):
     """The ``max_grid`` of a bring-up fork with NO matmul phase that was capped as a whole before P1.6d (mhc_pre_xing in
-    every mode, plain mhc_post): CORE_CAPS=matmul (agent rule 18, owner 2026-12-01): ``dm_grid`` (the whole grid);
-    CORE_CAPS=op: max_grid (the grids before P1.6d). These forks
+    every mode, plain mhc_post): CORE_CAPS=matmul (agent rule 18, owner 2026-12-01): ``dm_grid`` (the whole grid; a
+    gather-hide region's compute sub-device inside one); CORE_CAPS=op: max_grid (the grids before P1.6d). These forks
     split independent units (token rows, y column tiles, elements) over their cores: the same bytes on any grid."""
     if settings.get("CORE_CAPS") == "op":
         return max_grid(dev)
@@ -166,19 +196,39 @@ def rope_grid(dev=None):
 
 def slice_write(src: ttnn.Tensor, dst: ttnn.Tensor, begins, ends, steps) -> None:
     """ttnn.experimental.slice_write (P1.4: the cap-only fork ttnn.bringup.slice_write retired; the stock op on the
-    whole grid)."""
+    whole grid). Inside a gather-hide region (no stock grid option): RuntimeError (no caller writes there)."""
+    if in_region():
+        raise RuntimeError("slice_write inside a gather-hide region: the stock op spans both sub-devices (DS41-382)")
     ttnn.experimental.slice_write(src, dst, begins, ends, steps)
 
 
 def concat_heads(x: ttnn.Tensor, memory_config=None) -> ttnn.Tensor:
     """ttnn.experimental.nlp_concat_heads(x) [B, H, S, W] -> [B, 1, S, H W] (P1.4: the cap-only fork retired; the stock
-    op on the whole grid)."""
-    return ttnn.experimental.nlp_concat_heads(x, memory_config=memory_config)
+    op on the whole grid). Inside a gather-hide region (the stock op takes no grid, DS41-382): the H slices
+    concatenated on the region's grid (ttnn.slice / ttnn.concat with sub_core_grids): the same bytes."""
+    if not in_region():
+        return ttnn.experimental.nlp_concat_heads(x, memory_config=memory_config)
+    b, h, s, w = (int(d) for d in x.shape)
+    sc = sub_cores(x)
+    parts = [
+        ttnn.slice(x, [0, k, 0, 0], [b, k + 1, s, w], memory_config=memory_config, sub_core_grids=sc) for k in range(h)
+    ]
+    out = ttnn.concat(parts, dim=-1, memory_config=memory_config, sub_core_grids=sc) if h > 1 else parts[0]
+    if h > 1:
+        for t in parts:
+            ttnn.deallocate(t)
+    return out
 
 
 def q_heads_split(x: ttnn.Tensor, num_heads: int, split_head_dim: int, memory_config=None):
     """ttnn.experimental.nlp_create_q_heads_split (P1.4: the cap-only fork retired; the stock op on the whole grid),
-    -> (nope, rope). Not on the ROPE_CHAINS=on paths."""
+    -> (nope, rope). Not on the ROPE_CHAINS=on paths. Inside a gather-hide region: RuntimeError (the stock op takes no
+    grid, DS41-382; ROPE_CHAINS=on reads the heads in the rope chain instead)."""
+    if in_region():
+        raise RuntimeError(
+            "nlp_create_q_heads_split inside a gather-hide region (ROPE_CHAINS=off with SINGLE_GATHER_ENGINE=on): the "
+            "stock op spans both sub-devices (DS41-382); use ROPE_CHAINS=on"
+        )
     return ttnn.experimental.nlp_create_q_heads_split(
         x, num_heads=num_heads, split_head_dim=split_head_dim, memory_config=memory_config
     )

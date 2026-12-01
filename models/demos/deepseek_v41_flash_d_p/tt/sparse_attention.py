@@ -457,17 +457,26 @@ class TtSparseAttention(TtWindowAttention):
                 index = self._index(topk, ckv_cache, stride, start, cls)
             if shared:
                 memo.put(("index", sources[1]), ckey + (cls, region, rec), index)
-        q_rm = self._q(q_resid, cos, sin)
-        o = self._sdpa(q_rm, table, index, window=window if (region or rec) else None)
-        dealloc(q_rm)
-        if rec and not region:
-            dealloc(window)
-        if not (region and shared) and not held:
-            dealloc(table)
-        if not shared:
-            dealloc(index)
-        out = self._out(o, cos, sin)
-        dealloc(o)
+        from . import single_gather
+
+        def sdpa(q_rm):
+            o = self._sdpa(q_rm, table, index, window=window if (region or rec) else None)
+            dealloc(q_rm)
+            if rec and not region:
+                dealloc(window)
+            if not (region and shared) and not held:
+                dealloc(table)
+            if not shared:
+                dealloc(index)
+            return o
+
+        def out_(o):
+            out = self._out(o, cos, sin)
+            dealloc(o)
+            return out
+
+        # SINGLE_GATHER_ENGINE (GS.1): the phase beside the gather engine's walk when a single chunk's engine runs
+        out = single_gather.phase([lambda _: self._q(q_resid, cos, sin), sdpa, out_])
         self.rope.free(cos, sin)  # INDEXER_GLUE=on: the chunk's memoized rows stay
         return out
 

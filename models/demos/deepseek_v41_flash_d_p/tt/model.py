@@ -59,7 +59,7 @@ import torch
 import ttnn
 from models.demos.common.bringup.reference.interface import Ctx, run_block
 
-from . import ccl, ffn_feed, history_gather, host_alloc, index_keys, lean
+from . import ccl, ffn_feed, history_gather, host_alloc, index_keys, lean, single_gather
 from .attention import TtWindowAttention, TtWindowCache, WindowTables, attention_weights, snapshot_cap, window_keep
 from .ccl import dealloc
 from .collapse import TtHcCollapse
@@ -1234,6 +1234,7 @@ class TtDS41Model:
             and settings.get("HISTORY_GATHER") == "rows"
         )
         self._pf_start = None
+        self._sg_start = None  # GS.1 (SINGLE_GATHER_ENGINE): the single chunk's start until the engine begins
         self._kpf_start = None  # P.76 (INDEX_K_SOURCE=served): the chunk's start until prefetch_index_keys ran
         # embedding: [V, H/TP] bf16 ROW_MAJOR per chip (the chip's hidden columns), replicated over SP
         if tail_of is not None:  # (P.31: the decoder tail takes its input from the main model's layers)
@@ -1534,6 +1535,10 @@ class TtDS41Model:
             st.memo.clear()
         # HISTORY_GATHER_HIDE=on (P.75): the sources' history gathers wait for the first engram layer's host rows
         self._pf_start = int(start) if self._hide else None
+        # SINGLE_GATHER_ENGINE (GS.1): the previous chunk's engine slots drained first; this chunk's engine (if it
+        # takes the sources' history sends) begins at its first executed layer (_layer) or its first engram wait
+        single_gather.finish()
+        self._sg_start = int(start) if self._hide else None
         history_gather.new_chunk()  # FIX.39: no prefetch marker of an earlier chunk survives (outside writes)
         # INDEX_K_SOURCE=served (P.76): nothing decoded before this chunk is trusted; the index sources' served history
         # is decoded at the first engram wait (prefetch_index_keys)
@@ -1869,11 +1874,15 @@ class TtDS41Model:
                 index_keys.prefetch(c.index_k, start)
 
     def take_engram_rows(self, layer: int) -> ttnn.Tensor:
+        sg, self._sg_start = self._sg_start, None
+        if sg is not None and self._pf_start is not None and single_gather.begin(self, sg):
+            self._pf_start = None  # GS.1 (SINGLE_GATHER_AT=engram): the engine has the history sends from here
         if self._pf_start is not None:  # P.75: before the wait (the first engram layer of the chunk)
             self.prefetch_history()
         if self._kpf_start is not None:  # P.76: likewise the served index keys' history
             self.prefetch_index_keys()
-        self._wait_job(layer)  # ENGRAM_ASYNC=on: layer 1 waits for its own job only, layer 14 for its own
+        # GS.1: a single chunk's engine walks beside the wait (the device idles for the host's rows, P.73)
+        single_gather.idle(lambda: self._wait_job(layer))  # ENGRAM_ASYNC=on: layer 1 waits for its own job only
         t = self._engram_dev.pop(layer, None)
         assert t is not None, f"layer {layer}: no engram rows for this chunk (begin_chunk(tokens, start) first)"
         if isinstance(t, list):  # MB.EH (ENGRAM_SINGLE_PIECES=on): the share uploaded in row blocks (upload_pieces)
@@ -1981,6 +1990,11 @@ class TtDS41Model:
         return out
 
     def _layer(self, i: int, h: DevH, start: int, state: DS41DeviceState, end: int | None = None) -> DevH:
+        if self._sg_start is not None and single_gather.at() == "layer0":  # GS.1 (SINGLE_GATHER_ENGINE=on): the
+            # history sends on the gather engine from the chunk's first executed layer
+            sg, self._sg_start = self._sg_start, None
+            if self._pf_start is not None and single_gather.begin(self, sg):
+                self._pf_start = None  # (the engine has them: no serial prefetch at the engram wait)
         if i in self._decoder_set:  # DECODER_SKIP=exact (P.30) / replay128 (P.31)
             if self._skip:  # not the request's last chunk: layer 20's KV projection only, the rest skipped
                 state.window[i].skip(start, start + self.chunk)

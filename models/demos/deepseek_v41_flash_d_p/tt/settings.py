@@ -1515,6 +1515,105 @@ TABLE = {
         "actual_end // kv_block_size x kv_block_size (tt/attention.snapshot_cap); a one-token prompt (actual_end 1) "
         "gives 0 both ways. Set it to the deployed worker's value",
     ),
+    "SINGLE_GATHER_ENGINE": Setting(
+        "on",
+        ("on", "off"),
+        "GS.1 (OWNER 2026-12-01), read per single chunk (tt/single_gather.py). With HISTORY_GATHER_HIDE=on and HISTORY_FORMAT=bfp4 on a mesh "
+        "with a free gather column (the Galaxy): on = a single request's KV-source history sends on GE.1's gather engine "
+        "(ttnn.bringup.gather_engine: one table a chunk, one piece a source; the engine walks it beside every executed "
+        "layer's attention phase on column 11 while the phase runs on the 11 x 10 compute grid, stops across every "
+        "other step, and is drained at each source's first reader, L2 / L8 / L14); off = P.75's serial prefetch at the "
+        "first engram wait. The same records at the same rows either way (data moves; only when and beside what)",
+    ),
+    "SINGLE_GATHER_MCAST": Setting(
+        "on",
+        ("on", "off"),
+        "GS.1, read per single chunk: with SINGLE_GATHER_ENGINE=on on a 2D torus, on = each history piece (the whole "
+        "mesh, every chip the same records) is sent by the gather engine's ports as 2D multicast branches (N / S half "
+        "rings with E / W teeth, E / W half rows: each byte crosses each tree link once, the ring all-gather's link "
+        "load); off = one unicast a destination (GE.1's port kernel: ~3.1 link crossings a byte on the 8x4 torus, "
+        "~29 GB/s a chip received). The same bytes at the same rows either way",
+    ),
+    "SINGLE_GATHER_AT": Setting(
+        "engram",
+        ("layer0", "engram"),
+        "GS.1, read per single chunk: where the engine's table is written and its walk begins. layer0 = before the "
+        "chunk's first executed layer (its attention phase the first region); engram = at the first engram layer's "
+        "wait for its host rows (the host builds the table while the engram worker runs; the first region is the wait). "
+        "Measured (8192, 1M, one load, 8 walls a side): layer0 -3.15 ms wall (its table and pack on the host before "
+        "layer 0, the device idle), engram +0.95 ms",
+    ),
+    "SINGLE_GATHER_IDLE": Setting(
+        "on",
+        ("on", "off"),
+        "GS.1, read per single chunk: on = the first engram layer's wait for its host rows is a gather-engine region "
+        "too (the pending packs, then the host's wait while the engine walks: the device idles there, P.73); off = the "
+        "wait as it is",
+    ),
+    "SINGLE_GATHER_COVER_MS": Setting(
+        1.0,
+        None,
+        "GS.1: the planning estimate of the history sends an attention phase hides at an 8192 chunk (ms at the "
+        "engine's rate; scaled by chunk / 8192): with GATHER_ENGINE_SKIP=est a phase launches the engine only while "
+        "the estimated walk is not used up by the phases launched before it (fewer regions: less host time). Measured "
+        "(8192, 1M): 1.0 +0.95 ms wall (7 regions), 1.6 -0.36 ms (5 regions: source 14 drained 0.55 ms at L14)",
+    ),
+    "SINGLE_GATHER_ENGINE_MIN_HIST": Setting(
+        917504,
+        None,
+        "GS.1 (owner: nothing may get worse at short context), read per single chunk from runtime data: with "
+        "SINGLE_GATHER_ENGINE=on the engine takes a chunk only when its start (its history, tokens) is at least this; "
+        "shorter histories keep the serial prefetch. Both paths are warmed at startup (runners/adapter.compile), so the "
+        "choice builds no program. 0 = every chunk with a history. Measured (8192, engine at every rung vs off, one "
+        "load, median of 12 walls / 5 profiled runs; results/GS.1_report.md): wall 139k -0.65, 524k -1.35, 786k -3.08, "
+        "1M +2.00 ms; device +0.10 / +0.85 / +0.93 / +1.32 ms: the engine's ~3 ms of host work a chunk shows below 1M. "
+        "917504 (896k, between the 786k and 1M rungs) keeps the serial path up to 786k",
+    ),
+    "SINGLE_GATHER_MIN_CHUNK": Setting(
+        8192,
+        None,
+        "GS.1 (owner: keep it on only where walls and device time drop), read per single chunk: with "
+        "SINGLE_GATHER_ENGINE=on the engine takes a chunk only when the load's chunk is at least this many tokens. "
+        "Measured at 5120 (engine at every rung vs off, one load, median of 12 walls / 5 profiled runs): wall 139k "
+        "-1.15, 524k -2.69, 786k -0.87, 1M -0.57 ms, device -0.08 / +0.53 / +0.46 / +0.71 ms: the shorter attention "
+        "phases need more regions (11 at 1M vs 7 at 8192) and their host work exceeds what the engine hides; 8192 at 1M "
+        "+2.00 ms wall, +1.32 ms device. 0 = every chunk size",
+    ),
+    "GATHER_ENGINE_PLACE": Setting(
+        "col11",
+        ("col11", "row0"),
+        "GE.1 / GS.1: the gather engine's cores. col11 = the grid's last column (tt/single_gather.Split's gather "
+        "sub-device: the only placement the regions can use, their ops' grids start at (0, 0)); row0 = the first row "
+        "under the Ethernet row (the batching branch's op-level bench only)",
+    ),
+    "GATHER_ENGINE_QUANTUM_US": Setting(
+        60.0,
+        None,
+        "GE.1: the gather engine's quantum (the work between two reads of its control word: the most a region's "
+        "compute end can be overrun by) in estimated us of a chip's sends (tt/gather_engine.SEND_BYTES_US)",
+    ),
+    "GATHER_ENGINE_STALL": Setting(
+        "compute",
+        ("compute", "all"),
+        "GE.1: the sub-devices a host write / read / event waits for inside a gather-engine region (the mesh's stall "
+        "group, set after the region's sub-device load; the next load resets it). compute = the compute sub-device only "
+        "(the engram worker's uploads of a later layer's rows, ENGRAM_ASYNC=on, no longer wait for the engine's walk: "
+        "DS41-440); all = TT-Metal's default (every sub-device: the queue waits until the engine runs out of ready work)",
+    ),
+    "GATHER_ENGINE_SKIP": Setting(
+        "est",
+        ("est", "off"),
+        "GE.1: est = a gather-hide region launches the gather engine only while the host's estimate of the walk "
+        "(its pieces at the engine's rate) is not used up by the estimated covers of the regions launched so far "
+        "(tt/single_gather.py); what the estimate misses is sent by the "
+        "deadline's drain (the same bytes). off = every region launches it until the last deadline is drained",
+    ),
+    "GATHER_ENGINE_LINKS": Setting(
+        "2",
+        ("2", "1"),
+        "GS.1 (the batching branch's HIST_OWNED_LINKS): fabric links (port cores) a direction of the gather engine (1 + 4 "
+        "x links cores in the gather column; 2: 9 of the Galaxy's 10). Load-time (the engine's plans)",
+    ),
     "PREFILL_END": Setting(
         "cap",
         ("cap", "end"),
