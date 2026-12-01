@@ -9,7 +9,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
-#include "ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp"
+#include "ttnn/operations/eltwise/ternary/device/kernels/dataflow/ternary_fill_tile_utils.hpp"
 
 void kernel_main() {
     // Standard first arguments (matching column broadcast pattern)

@@ -215,6 +215,20 @@ Tensor invoke_impl(
         condition, t_true, t_false, output_dtype, memory_config, output, sub_core_grids);
 }
 
+// binary_ng, which handles where with one scalar on Wormhole and Blackhole, still builds old-style
+// kernels that Quasar rejects. The ternary op has its own where with one scalar and is Metal 2.0,
+// so Quasar uses that instead, but only when the condition, the tensor and any output buffer share
+// a dtype: the ternary op picks its scalar fill from the condition's dtype and packs the scalar in
+// the output dtype, so a mix could change the scalar silently. Anything else stays on binary_ng,
+// which reports the problem (or rejects the kernels on Quasar) as before.
+bool use_ternary_where_on_quasar(const Tensor& condition, const Tensor& tensor, const std::optional<Tensor>& output) {
+    const auto* device = condition.device();
+    if (device == nullptr || device->arch() != tt::ARCH::QUASAR) {
+        return false;
+    }
+    return condition.dtype() == tensor.dtype() && (!output.has_value() || output->dtype() == tensor.dtype());
+}
+
 // TTS: tensor, tensor, scalar
 Tensor invoke_impl(
     const Tensor& predicate,
@@ -231,13 +245,21 @@ Tensor invoke_impl(
         condition = ttnn::typecast(predicate, t_true.dtype(), std::nullopt, std::nullopt, sub_core_grids);
     }
 
+    const auto out_memory_config =
+        ternary_utils::determine_memory_config_for_broadcast(memory_config, t_true, condition.logical_shape());
+    if (use_ternary_where_on_quasar(condition, t_true, output)) {
+        log_debug(tt::LogOp, "Where LLK - TTS");
+        return ternary_utils::invoke_ternary_llk<TernaryOpType::WHERE>(
+            condition,
+            t_true,
+            scalar_false,
+            ternary_utils::determine_output_dtype(output, t_true.dtype()),
+            out_memory_config,
+            output,
+            sub_core_grids);
+    }
     return operations::binary::where_operation_with_scalar<operations::binary::BinaryOpType::WHERE_TTS>(
-        condition,
-        t_true,
-        scalar_false,
-        ternary_utils::determine_memory_config_for_broadcast(memory_config, t_true, condition.logical_shape()),
-        output,
-        sub_core_grids);
+        condition, t_true, scalar_false, out_memory_config, output, sub_core_grids);
 }
 
 // TST: tensor, scalar, tensor
@@ -256,13 +278,21 @@ Tensor invoke_impl(
         condition = ttnn::typecast(predicate, t_false.dtype(), std::nullopt, std::nullopt, sub_core_grids);
     }
 
+    const auto out_memory_config =
+        ternary_utils::determine_memory_config_for_broadcast(memory_config, t_false, condition.logical_shape());
+    if (use_ternary_where_on_quasar(condition, t_false, output)) {
+        log_debug(tt::LogOp, "Where LLK - TST");
+        return ternary_utils::invoke_ternary_llk<TernaryOpType::WHERE>(
+            condition,
+            scalar_true,
+            t_false,
+            ternary_utils::determine_output_dtype(output, t_false.dtype()),
+            out_memory_config,
+            output,
+            sub_core_grids);
+    }
     return operations::binary::where_operation_with_scalar<operations::binary::BinaryOpType::WHERE_TST>(
-        condition,
-        t_false,
-        scalar_true,
-        ternary_utils::determine_memory_config_for_broadcast(memory_config, t_false, condition.logical_shape()),
-        output,
-        sub_core_grids);
+        condition, t_false, scalar_true, out_memory_config, output, sub_core_grids);
 }
 
 // TSS: tensor, scalar, scalar

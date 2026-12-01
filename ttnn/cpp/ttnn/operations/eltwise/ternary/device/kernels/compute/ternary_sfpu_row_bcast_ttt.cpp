@@ -21,9 +21,19 @@
 #include "api/compute/eltwise_unary/mac.h"
 #include "api/compute/eltwise_unary/snake_beta.h"
 #include "api/compute/bcast.h"
+#include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+
+// Quasar picks the pack destination at pack_init; pack_reconfig_data_format only changes the format
+// there. This kernel packs into each staging DFB and then into out, so it names the destination
+// before each pack. WH/BH need no re-init.
+#ifdef ARCH_QUASAR
+#define QSR_PACK_INIT(dfb_id) pack_init(dfb_id)
+#else
+#define QSR_PACK_INIT(dfb_id)
+#endif
 
 void kernel_main() {
     // eff_a / eff_b / eff_c name the same DFB as dfb_eff_a / dfb_eff_b / dfb_eff_c, for the LLK calls.
@@ -83,6 +93,7 @@ void kernel_main() {
             dfb_bcast_a.reserve_back(num_tiles_per_cycle);
             reconfig_data_format(dfb::in_a, dfb::in_a);
             pack_reconfig_data_format(dfb::bcast_a);
+            QSR_PACK_INIT(dfb::bcast_a);
             unary_bcast_init<BroadcastType::ROW>(dfb::in_a);
 
             tile_regs_acquire();
@@ -104,6 +115,7 @@ void kernel_main() {
             dfb_bcast_b.reserve_back(num_tiles_per_cycle);
             reconfig_data_format(dfb::in_b, dfb::in_b);
             pack_reconfig_data_format(dfb::bcast_b);
+            QSR_PACK_INIT(dfb::bcast_b);
             unary_bcast_init<BroadcastType::ROW>(dfb::in_b);
 
             tile_regs_acquire();
@@ -125,6 +137,7 @@ void kernel_main() {
             dfb_bcast_c.reserve_back(num_tiles_per_cycle);
             reconfig_data_format(dfb::in_c, dfb::in_c);
             pack_reconfig_data_format(dfb::bcast_c);
+            QSR_PACK_INIT(dfb::bcast_c);
             unary_bcast_init<BroadcastType::ROW>(dfb::in_c);
 
             tile_regs_acquire();
@@ -169,6 +182,7 @@ void kernel_main() {
         tile_regs_wait();
 
         // Write out result
+        QSR_PACK_INIT(dfb::out);
         pack_tile(0, dfb::out);
         tile_regs_release();
 
