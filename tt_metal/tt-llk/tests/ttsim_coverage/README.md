@@ -1,10 +1,11 @@
 # Merge-gate test selection from ttsim coverage
 
-The LLK perf merge gate skips the tests in `../perf_merge_gate_drop_<arch>.txt`
-(`LLK_PERF_DROP_LIST`, pytest `--drop-list`). A test that is not in the file runs, so new
-and renamed tests always run.
+The LLK perf merge gate skips the parameter values that
+`../python_tests/helpers/perf_merge_gate_skip.py` lists per architecture and test function
+(`LLK_PERF_MERGE_GATE_SUBSET=true`, pytest `--merge-gate-subset`). Values and test functions
+that are not listed run, so new tests and new parameter values always run.
 
-## How the drop list is made
+## How the skip rule is made
 
 1. Run the merge-gate suite (`-m "perf and not accuracy and not nightly"`, non-SoL,
    `LLK_PERF_RUN_TYPES=L1_TO_L1`) on ttsim built with coverage recording
@@ -17,9 +18,12 @@ and renamed tests always run.
 2. `analyze.py` turns these into items per test: edges as `function@file:line` (from the
    test's own ELFs), instructions decoded with ttsim's ISA table (value fields masked), config
    and SETC16 fields by name (address fields dropped).
-3. `select_cover.py --sizes total --kinds EISCOZ` picks the smallest set that keeps every item,
-   plus, per code path (module and set of executed functions), the tests with the smallest and
-   the largest problem size.
-4. `drop_list.py` writes every other test that has coverage.
+3. `skip_rule.py --arch <arch> items.jsonl.gz full_nodes.txt` writes the rule for one
+   architecture. Per test function it drops parameter values, the one that removes the most
+   tests first, while the remaining tests keep every item of the function, plus, per code path
+   (module and set of executed functions), the tests with the smallest and the largest problem
+   size (`select_cover.py --sizes total`). `GROUPS` in the module makes some axes act as one
+   axis of tuples (`test_perf_math_matmul`: shape, data format). Format the module with black.
+4. `select_cover.py --eval kept.txt` shows the share of the items a node list keeps.
 5. `replay.py` maps the regressed points of past merge-gate reports to today's tests and shows
    which runs the full suite and the kept set flag.

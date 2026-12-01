@@ -33,7 +33,6 @@ import collections
 import contextlib
 import datetime
 import gc
-import hashlib
 import json
 import logging
 import os
@@ -365,9 +364,9 @@ def pytest_addoption(parser):
         help="File of test node ids, one per line; only those tests run.",
     )
     parser.addoption(
-        "--drop-list",
-        default=None,
-        help="File of sha1(<file name>::<test id>)[:8], one per line; those tests do not run.",
+        "--merge-gate-subset",
+        action="store_true",
+        help="Skip the parameter values helpers/perf_merge_gate_skip.py lists for this architecture.",
     )
     parser.addoption(
         "--perf-splits",
@@ -935,20 +934,21 @@ def _select_node_list(config, items):
     items[:] = selected
 
 
-def _select_drop_list(config, items):
-    path = config.getoption("--drop-list")
-    if not path:
+def _select_merge_gate_subset(config, items):
+    if not config.getoption("--merge-gate-subset"):
         return
-    drop = set(Path(path).read_text().split())
-    # Key by file name, not node id: the node id prefix depends on the rootdir pytest picks.
-    dropped = [
-        item
-        for item in items
-        if hashlib.sha1(
-            f"{item.path.name}::{item.nodeid.partition('::')[2]}".encode()
-        ).hexdigest()[:8]
-        in drop
-    ]
+    from helpers.perf_merge_gate_skip import SKIP, test_id_params
+
+    rules = SKIP.get(TestConfig.CHIP_ARCH.value, {})
+    dropped = []
+    for item in items:
+        function, _, test_id = item.nodeid.partition("::")[2].partition("[")
+        # Key by file name, not node id: the node id prefix depends on the rootdir pytest picks.
+        skip = rules.get(f"{item.path.name}::{function}")
+        if skip:
+            params = test_id_params(function, test_id[:-1])
+            if any(params.get(axis) in values for axis, values in skip.items()):
+                dropped.append(item)
     config.hook.pytest_deselected(items=dropped)
     dropped = set(dropped)
     items[:] = [item for item in items if item not in dropped]
@@ -1115,7 +1115,7 @@ def pytest_collection_modifyitems(config, items):
     result = yield
     _select_tests_by_op(config, items)
     _select_node_list(config, items)
-    _select_drop_list(config, items)
+    _select_merge_gate_subset(config, items)
     _split_by_cost(config, items)
     _restore_test_order(config, items)
 

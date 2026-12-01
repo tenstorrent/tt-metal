@@ -56,10 +56,10 @@ case "${LLK_PERF_EXITFIRST:-true}" in
     ;;
 esac
 
-# LLK_PERF_DROP_LIST: file of tests this run skips (sha1 of <file name>::<test id>, first 8 hex), relative to the caller's directory.
-DROP_LIST_ARGS=()
-if [[ -n "${LLK_PERF_DROP_LIST:-}" ]]; then
-  DROP_LIST_ARGS=(--drop-list "$(realpath "$LLK_PERF_DROP_LIST")")
+# LLK_PERF_MERGE_GATE_SUBSET=true: skip the parameter values helpers/perf_merge_gate_skip.py lists.
+SUBSET_ARGS=()
+if [[ "${LLK_PERF_MERGE_GATE_SUBSET:-false}" == true ]]; then
+  SUBSET_ARGS=(--merge-gate-subset)
 fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/python_tests"
@@ -77,13 +77,13 @@ COMPILE_XML="${REPORT}-compile.xml"
 RUN_XML="${REPORT}-run.xml"
 
 if [[ "$PHASE" != run ]]; then
-  pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" "${DROP_LIST_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "$PYTEST_MARK_EXPR" --timeout=60 \
+  pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" "${SUBSET_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "$PYTEST_MARK_EXPR" --timeout=60 \
     --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
     --junitxml="$COMPILE_XML" -o "python_files=perf_*.py" .
 fi
 [[ "$PHASE" == compile ]] && exit 0
 
-pytest $PYTEST_RUN_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" "${DROP_LIST_ARGS[@]}" --compile-consumer --dist loadgroup -n 15 "${EXITFIRST_ARGS[@]}" -m "$PYTEST_MARK_EXPR" --timeout=60 \
+pytest $PYTEST_RUN_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" "${SUBSET_ARGS[@]}" --compile-consumer --dist loadgroup -n 15 "${EXITFIRST_ARGS[@]}" -m "$PYTEST_MARK_EXPR" --timeout=60 \
   --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
   --junitxml="$RUN_XML" -o "python_files=perf_*.py" .
 if [[ -f "$COMPILE_XML" ]]; then
