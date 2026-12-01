@@ -1077,9 +1077,8 @@ jobs:
   validation-fail:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-slim
-    timeout-minutes: 5
     steps:
-      - run: sleep 900
+      - run: sleep 420 && exit 1
 
   fail-fast-validation-fail:
     needs: validation-fail
