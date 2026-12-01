@@ -89,6 +89,18 @@ class TestJudgeOpen(unittest.TestCase):
         out = "Device 2: Timed out while waiting for active ethernet core"
         self.assertEqual(end_open.open_timeout_chips(out, root), [format_bdf("0000:43:00.0")])
 
+    def test_fabric_open_chip_label_maps_through_the_same_gap_numbering(self):
+        import fabric_open
+
+        root = self.aux / "gap"
+        for minor, bdf in ((0, "0000:41:00.0"), (2, "0000:42:00.0"), (3, "0000:43:00.0")):
+            cls = root / "class" / "tenstorrent" / f"tenstorrent!{minor}"
+            (root / "pci" / bdf).mkdir(parents=True)
+            cls.mkdir(parents=True)
+            (cls / "device").symlink_to(root / "pci" / bdf)
+        with mock.patch.object(fabric_open, "SYS", root):
+            self.assertEqual(fabric_open.chip_label(2, 0, 1), f"{format_bdf('0000:43:00.0')}, mesh r0 c1")
+
 
 class TestOpenCmd(unittest.TestCase):
     def test_walls_come_from_the_stage_config_and_bound_the_run(self):
