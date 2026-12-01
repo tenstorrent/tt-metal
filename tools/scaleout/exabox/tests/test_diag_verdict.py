@@ -149,7 +149,9 @@ class TestRows(unittest.TestCase):
                 lines = lines[:1] + list(itertools.takewhile(lambda x: not x.startswith("Fault "), lines[1:]))
                 self.assertRegex(lines[0], rf"^Fault \d+: {c.status} {rid} {ROWS[rid].fault}: ")
                 cause = c.cause or ROWS[rid].cause
-                expected = ([f"  Cause: {cause}"] if cause else []) + ([f"  What: {ROWS[rid].why}"] if ROWS[rid].why else [])
+                expected = ([f"  Cause: {cause}"] if cause else []) + (
+                    [f"  What: {ROWS[rid].why}"] if ROWS[rid].why else []
+                )
                 stop = next(i for i, l in enumerate(lines) if l.startswith("  Repair"))
                 self.assertEqual(lines[1:stop], expected)
                 self.assertEqual(len([l for l in lines if l.startswith("  Repair")]), 1)
@@ -294,7 +296,10 @@ class TestVerdict(unittest.TestCase):
         lines = verdict_lines(report(phase("snapshot", check("asic_thermal_precheck", WARN, "hot", ip="thermal"))))
         self.assertEqual(lines[-2], "Final verdict: WARN: 1 warning(s)")
         dram = check("dram_status", WARN, "ch3", ip="gddr", parts=[CHIP])
-        self.assertIn("Repair: re-run", next(l for l in verdict_lines(report(phase("snapshot", dram))) if l.startswith("  Repair")))
+        self.assertIn(
+            "Repair: re-run",
+            next(l for l in verdict_lines(report(phase("snapshot", dram))) if l.startswith("  Repair")),
+        )
 
     def test_a_test_that_did_not_run_names_no_fault_or_part(self):
         for status in (FAIL, WARN):
@@ -312,7 +317,10 @@ class TestVerdict(unittest.TestCase):
 
     def test_chips_on_several_trays_keep_that_tray(self):
         two = check("pcie_gen", WARN, "Gen4", ip="pcie", parts=[CHIP, "0000:c3:00.0 (UBB3/U3)"])
-        self.assertIn("reseat that tray's host PCIe cable", next(l for l in verdict_lines(report(phase("snapshot", two))) if l.startswith("  Repair")))
+        self.assertIn(
+            "reseat that tray's host PCIe cable",
+            next(l for l in verdict_lines(report(phase("snapshot", two))) if l.startswith("  Repair")),
+        )
 
     def test_recommendation_puts_faults_before_warnings_and_merges_repeats(self):
         lines = verdict_lines(
@@ -645,15 +653,21 @@ class TestEndOpen(unittest.TestCase):
         return [x.split()[3] for x in verdict_lines(report(*phases)) if x.startswith("Fault ")]
 
     def test_f15_needs_the_core_timeout_and_a_qsfp_peer_down(self):
-        end = lambda: Check(name="end_fabric", status=FAIL, details=self.OPEN, data={"core_open_timeout": True}, ip="eth", parts=[CHIP])
+        end = lambda: Check(
+            name="end_fabric", status=FAIL, details=self.OPEN, data={"core_open_timeout": True}, ip="eth", parts=[CHIP]
+        )
         down = lambda chip: check("eth_status_links_down", FAIL, f"{chip} ch4, QSFP-DD port 5 down", parts=[chip])
         self.assertIn("F15", self._fault_ids(phase("p", end(), down(CHIP))))
         self.assertNotIn("F15", self._fault_ids(phase("p", end())))
         self.assertNotIn("F15", self._fault_ids(phase("p", end(), down(CHIP2))))
-        self.assertNotIn("F15", self._fault_ids(phase("p", end(), check("eth_status_links_down", FAIL, "TRACE port 2 down"))))
+        self.assertNotIn(
+            "F15", self._fault_ids(phase("p", end(), check("eth_status_links_down", FAIL, "TRACE port 2 down")))
+        )
 
     def test_a_bus_bar_fault_tag_carries_the_chunk(self):
-        c = check("busbar_numeric", data={"chunk": 3, "chunks": 5, "aiclk_mhz": {CHIP: 1350}, "vdd_min_mv": {CHIP: 700}})
+        c = check(
+            "busbar_numeric", data={"chunk": 3, "chunks": 5, "aiclk_mhz": {CHIP: 1350}, "vdd_min_mv": {CHIP: 700}}
+        )
         lines = verdict_lines(report(phase("busbar", c)))
         self.assertTrue(any("busbar(chunk3/5, numeric)" in x for x in lines), lines)
 

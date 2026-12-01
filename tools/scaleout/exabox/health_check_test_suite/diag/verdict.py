@@ -265,7 +265,9 @@ ROWS: dict[str, Row] = {
         (END_FABRIC,),
         "",
         "check the QSFP-DD cable of the peer the open timed out on, then the two end ports",
-        lambda c: c["status"] == FAIL and c.get("data", {}).get("core_open_timeout") and c["data"].get("qsfp_peer_down"),
+        lambda c: c["status"] == FAIL
+        and c.get("data", {}).get("core_open_timeout")
+        and c["data"].get("qsfp_peer_down"),
         "the open waited on a link whose far end never came up: the cable or the peer's port, not this chip",
     ),
     "F16": Row(

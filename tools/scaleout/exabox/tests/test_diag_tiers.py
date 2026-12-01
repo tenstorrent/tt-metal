@@ -32,7 +32,17 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
-from tiers import BUSBAR_STEPS, DEPRECATED_TIER_ALIASES, STEPS, TIERS, Step, parts_plan, select_stages, select_tests, stage_config  # noqa: E402
+from tiers import (
+    BUSBAR_STEPS,
+    DEPRECATED_TIER_ALIASES,
+    STEPS,
+    TIERS,
+    Step,
+    parts_plan,
+    select_stages,
+    select_tests,
+    stage_config,
+)  # noqa: E402
 
 ACCEPTED = set(TIERS) | set(DEPRECATED_TIER_ALIASES)
 
@@ -665,7 +675,6 @@ class TestStageOrder(unittest.TestCase):
         self.assertEqual([report["phases"][p]["status"] for p in ("reset_loop", "post_test_reset")], ["SKIP", "SKIP"])
 
 
-
 class TestFirmwareReads(unittest.TestCase):
     def test_every_tier_from_daily_up_reads_the_firmware_once(self):
         self.assertEqual([n for n, t in TIERS.items() if t.firmware_reads], ["daily", "weekly", "full"])
@@ -687,12 +696,16 @@ class TestFirmwareReads(unittest.TestCase):
             diag_runner, "sel_power_lines", lambda *_: []
         ), mock.patch.object(diag_runner, "collect_fru_info", lambda *_: None), mock.patch.object(
             diag_runner, "read_power", lambda *_a, **_k: {}
-        ), mock.patch.object(diag_runner.common, "capture", lambda *_: None), mock.patch.object(
+        ), mock.patch.object(
+            diag_runner.common, "capture", lambda *_: None
+        ), mock.patch.object(
             diag_runner.common.subprocess,
             "run",
             lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
         ):
-            _rc, report = run_weekly(stage_order="firmware_reads", skip_triage=True, skip_sys_triage=True, dry_run=False)
+            _rc, report = run_weekly(
+                stage_order="firmware_reads", skip_triage=True, skip_sys_triage=True, dry_run=False
+            )
         self.assertEqual(len(seen), 1)
         self.assertEqual([c["name"] for c in report["phases"]["tests"]["checks"]], ["firmware_reads"])
 

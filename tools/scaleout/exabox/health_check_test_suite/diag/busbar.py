@@ -211,11 +211,16 @@ def numeric_pinpoint(tt_metal: Path, bad: dict[str, str], out: Path, gdir: Path 
     try:
         subprocess.run(
             [py, str(g / "numeric_pinpoint.py"), "--numeric", str(numeric), "--result", str(result)],
-            capture_output=True, text=True, timeout=PINPOINT_S + READBACK_S, cwd=g,
+            capture_output=True,
+            text=True,
+            timeout=PINPOINT_S + READBACK_S,
+            cwd=g,
         )
         r = subprocess.run(
             [sys.executable, str(g / "pinpoint_verdict.py"), "report", str(numeric), "-", str(result)],
-            capture_output=True, text=True, timeout=READBACK_S,
+            capture_output=True,
+            text=True,
+            timeout=READBACK_S,
         )
     except (OSError, subprocess.SubprocessError):
         return []

@@ -27,9 +27,15 @@ from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import DO_BY_IP, verdict_lines  # noqa: E402
 import fw_reads  # noqa: E402
 
+
 # two chips, one with a real boot-fs layout: table descriptor + one image; the other reads nothing
 def _fd(tag: bytes, size: int) -> bytes:
-    d = (16).to_bytes(4, "little") + (0).to_bytes(4, "little") + size.to_bytes(4, "little") + (0x99887766).to_bytes(4, "little")
+    d = (
+        (16).to_bytes(4, "little")
+        + (0).to_bytes(4, "little")
+        + size.to_bytes(4, "little")
+        + (0x99887766).to_bytes(4, "little")
+    )
     d += (0).to_bytes(4, "little") + tag + b"\0" * (8 - len(tag))
     return d + fw_reads.cksum(d).to_bytes(4, "little")
 
@@ -60,8 +66,9 @@ class FirmwareTest(unittest.TestCase):
     def test_judge_majority_version_split(self):
         hb = lambda v: (0xABCD << 16) | v
         mk = lambda bdf, v: {"bdf": bdf, "eth": [[9, 8, (0xABCD << 16) | v, hb(1), hb(2), 1]]}
-        out, es, tl = fw_reads.judge_eth([mk("46:00.0", 10), mk("47:00.0", 11), mk("48:00.0", 10)],
-                                        lambda b: f"{b} tray 1")
+        out, es, tl = fw_reads.judge_eth(
+            [mk("46:00.0", 10), mk("47:00.0", 11), mk("48:00.0", 10)], lambda b: f"{b} tray 1"
+        )
         self.assertTrue(any("ETH firmware" in ln and "47:00.0" in ln for ln in out))
 
     def test_judge_eth_info_lines_on_a_single_chip(self):
@@ -89,9 +96,9 @@ class FirmwareTest(unittest.TestCase):
             gdir = Path(td) / "galaxy"
             gdir.mkdir()
             (gdir / "fw_reads.py").write_text((SUITE_DIR / "galaxy" / "fw_reads.py").read_text())
-            with mock.patch.object(firmware, "SYS", sysfs), mock.patch.object(firmware, "GALAXY_DIR", gdir), mock.patch.object(
-                firmware, "_step", fake_step
-            ):
+            with mock.patch.object(firmware, "SYS", sysfs), mock.patch.object(
+                firmware, "GALAXY_DIR", gdir
+            ), mock.patch.object(firmware, "_step", fake_step):
                 c = firmware.firmware_check(Path(td) / "out")
         self.assertEqual((c.name, c.ip, c.status), ("firmware_reads", "fw", FAIL))
         self.assertIn("SPI FAIL", c.details)

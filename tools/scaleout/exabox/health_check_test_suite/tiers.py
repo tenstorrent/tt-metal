@@ -417,7 +417,12 @@ def select_tests(tier: Tier, only: str) -> tuple[Tier, tuple[str, ...]]:
         )
     picked = tuple(s for s in own if "busbar" in names or f"busbar_{s}" in names)
     tests = tuple(t for t in tier.tests if t in names)
-    return replace(tier, tests=tests, load_mode=tier.load_mode if picked else "", firmware_reads="firmware_reads" in names), picked
+    return (
+        replace(
+            tier, tests=tests, load_mode=tier.load_mode if picked else "", firmware_reads="firmware_reads" in names
+        ),
+        picked,
+    )
 
 
 STAGES = ("reset", "busbar", "links", "end", "eth")

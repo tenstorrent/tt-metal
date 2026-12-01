@@ -83,7 +83,15 @@ from diag.snapshot_checks import validate_snapshot  # noqa: E402
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
 from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
-from tiers import BUSBAR_STEPS, DEPRECATED_TIER_ALIASES, STEPS, TIERS, select_stages, select_tests, stage_config  # noqa: E402
+from tiers import (
+    BUSBAR_STEPS,
+    DEPRECATED_TIER_ALIASES,
+    STEPS,
+    TIERS,
+    select_stages,
+    select_tests,
+    stage_config,
+)  # noqa: E402
 
 
 def build_diag_arg_parser() -> argparse.ArgumentParser:
@@ -610,7 +618,9 @@ def run_diag(
             busbar_phase.add(Check(name="busbar", status=SKIP, details="--skip-tests"))
         else:
             _start("busbar")
-            steps = busbar_steps if busbar_steps is not None else cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
+            steps = (
+                busbar_steps if busbar_steps is not None else cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
+            )
             _guarded(
                 busbar_phase,
                 "busbar",
