@@ -345,9 +345,8 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
         compute.compile_time_args = {{"per_core_tile_cnt", num_input_tiles}};
     } else {
         compute.source = "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp";
-        compute.compile_time_args = {
-            {"per_core_block_cnt", (uint32_t)nblocks_per_core},
-            {"per_core_block_tile_cnt", (uint32_t)ntiles_per_block}};
+        compute.compile_time_args = {{"per_core_block_tile_cnt", (uint32_t)ntiles_per_block}};
+        compute.runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}};
     }
 
     // Runtime args: legacy code uses SetRuntimeArgs(program, kernel, all_cores, args) which broadcasts
@@ -359,6 +358,14 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
     for (const auto& core : all_core_coords) {
         AddRuntimeArgsForNode(
             reader_run_args.runtime_arg_values, core, {{"num_tiles_per_core", ntiles_per_block * nblocks_per_core}});
+    }
+
+    KernelRunArgs compute_run_args{.kernel = SH_COMPUTE};
+    if (!unpad_tensor_w_16) {
+        for (const auto& core : all_core_coords) {
+            AddRuntimeArgsForNode(
+                compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", (uint32_t)nblocks_per_core}});
+        }
     }
 
     KernelRunArgs writer_run_args{.kernel = SH_WRITER};
@@ -523,7 +530,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
         }},
     };
 
-    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
 
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),
