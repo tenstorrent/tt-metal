@@ -58,7 +58,7 @@ CKPT_MAX = int(os.environ.get("P_CKPT_MAX", "64"))
 EVICT_W = float(os.environ.get("P_EVICT_W", "0"))  # cost-aware eviction (0 = LRU): victim = oldest after adding EVICT_W seconds per million cached tokens (keeps expensive-to-rebuild giants; the replay used 100 requests per M tokens = about 300 s per M at 0.3 req/s: P_EVICT_W=300; B=32 proxy 93.9 -> 94.2 %)
 XCONV = os.environ.get("P_XCONV", "0") == "1"  # NEW lever (device-untested): first turns restart from another conversation's shared prefix (host copy of rows [0, p) into the new slot)  # deltas below the exact-tail floor: off | cont (continue with the decoder on, needs T2) | ckpt (ring checkpoint at the last chunk start)
 NSMALL = int(os.environ.get("P_SLOTS_SMALL", "0"))  # (pfrate 12-01) two slot classes: P_SLOTS large slots at P_MAXSEQ + P_SLOTS_SMALL small slots at P_SMALL_SEQ (a second KV allocation; slots sized by length class)
-SMALLSEQ = int(os.environ.get("P_SMALL_SEQ", "262144"))
+SMALLSEQ = int(os.environ.get("P_SMALL_SEQ", "261120"))  # (a multiple of the 5120 chunk: the engine caches assert max_seq % chunk == 0; 51 chunks)
 NSLOT = int(os.environ.get("P_SLOTS", "4"))  # resident P slots (prefix cache): DRAM per slot at 100k is ~0.15 GiB [E]
 ACK = os.environ.get("P_ACK", "sink")  # sink: the branch's host-sink ack (device sync per layer); nosync: no sink, reads enqueued behind each chunk
 IDS = os.environ["P_IDS"]
@@ -110,6 +110,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         assert SMALLSEQ % chunk == 0 and SMALLSEQ < MAXSEQ, (SMALLSEQ, chunk, MAXSEQ)
         assert os.environ.get("P_TRACE", "0") != "1" and os.environ.get("P_TABLE", "0") != "1", "P_SLOTS_SMALL: the chunk tracer / the UMD table know one KV allocation only"
         kv_small = build_kv(mesh_device, NSMALL, SMALLSEQ, chunk)
+        # (.45 12-01 [M]: runtime.state() builds a slot's DS41DeviceState with the RUNTIME's max_seq (1M): its compressor asserts slab rows == max_seq's rows (4080 vs 16320).
+        # The small slots' states are built here with SMALLSEQ and cached where runtime.state() looks them up: key (id(kv), slot))
+        assert hasattr(runtime, "_states") and hasattr(runtime.model, "new_state"), "P_SLOTS_SMALL needs the adapter's state cache (runners/adapter.py state())"
+        for j_ in range(NSMALL):
+            runtime._states[(id(kv_small), j_)] = runtime.model.new_state(SMALLSEQ, slabs=kv_small.contract.slabs(j_), keep_history=False)
         dram(f"after the small-slot KV (P_SLOTS_SMALL={NSMALL}, P_SMALL_SEQ {SMALLSEQ})")
 
     def KV(g):
