@@ -3,7 +3,9 @@ import re
 import subprocess
 import sys
 
-OD = "/home/jameslee/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-objdump"
+import os
+
+OD = os.path.join(os.environ.get("TT_METAL_HOME", os.getcwd()), "runtime/sfpi/compiler/bin/riscv-tt-elf-objdump")
 
 
 def analyze(elf):

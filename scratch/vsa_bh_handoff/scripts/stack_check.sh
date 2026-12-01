@@ -15,13 +15,14 @@ export TT_METAL_MOCK_CLUSTER_DESC_PATH=${MOCK_DESC:-$TT_METAL_HOME/tt_metal/thir
 export TT_METAL_CACHE=$OUT/cache PYTHONPATH=$TT_METAL_HOME
 export TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_SUM=1
 # UC6 15 s per-device shape on the WH 4x8: 30080 rows, 512-key pieces, ~1 % kept, block counts on, no pooled route.
+export GRID_COLS=${GRID_COLS:-7} GRID_ROWS=${GRID_ROWS:-9}
 export MODE=sparse ROWS=${ROWS:-30080} KCHUNK=${KCHUNK:-512} DENSITY=0.01 NUM_LINKS=${NUM_LINKS:-4} POOLED=0 COUNTS=1
 timeout 1500 python3 "$HERE/mock_compile.py" "$HERE/repro_sparse_ring.py" > "$OUT/mock_run.log" 2>&1 || true
 grep -E "RESULT|error:|overflows" "$OUT/mock_run.log" | sort -u | head -5
 RE=$TT_METAL_HOME/runtime/sfpi/compiler/bin/riscv-tt-elf-readelf
 for e in $(find "$OUT/cache" -path "*sparse_ring*" -name "*.elf" ! -name "*.xip.elf" | sort); do
   k=$(echo "$e" | sed 's|.*/kernels/||; s|/[0-9]*/|/|; s|/[a-z0-9]*\.elf||')
-  case $e in *trisc*) top=$((0xffb00800));; *) top=$((0xffb01000));; esac
+  case $e in *trisc*) top=${TRISC_TOP:-$((0xffb00800))};; *) top=${RISC_TOP:-$((0xffb01000))};; esac
   end=$($RE -S -W "$e" | sed 's/\[ */[/' | awk '$2 ~ /^\.(data|bss)$/ {e=strtonum("0x"$4)+strtonum("0x"$6); if(e>m)m=e} END{print m}')
   d=$(python3 "$HERE/stack_depth.py" "$e" | awk '{print $1}')
   echo "$k chain=$d usable=$((top-end)) spare=$((top-end-d))"

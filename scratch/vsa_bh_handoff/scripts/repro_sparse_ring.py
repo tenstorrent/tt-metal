@@ -34,7 +34,7 @@ exp_approx, mode = E("EXP_APPROX", "0") == "1", E("MODE", "sparse")
 heads_per_dev, sems, fp32acc = int(E("HEADS_PER_DEV", "14")), int(E("SEMS", "3")), E("FP32ACC", "0") == "1"
 dtype = {"bf16": ttnn.bfloat16, "bf8": ttnn.bfloat8_b}[E("DTYPE", "bf16")]
 
-cfg = MeshConfig(is_galaxy=(tp * sp == 32), num_devices=tp * sp, sp_size=sp, tp_size=tp, grid_cols=8, grid_rows=9)
+cfg = MeshConfig(is_galaxy=(tp * sp == 32), num_devices=tp * sp, sp_size=sp, tp_size=tp, grid_cols=int(E("FULL_GRID_COLS", "8")), grid_rows=int(E("FULL_GRID_ROWS", "9")))
 tsr.MESH_CONFIG = cfg
 tsr.HEADS_PER_DEVICE = heads_per_dev
 geo = tsr.Geometry(rows, rows * sp, kchunk)

@@ -36,7 +36,7 @@ from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8, select_bucket
 from ....pipelines.minimax_h3.vsa_geometry import build_vsa_geometry, chop_prefix_segments, vsa_min_padded_len
 from ....utils.tensor import bf16_tensor_2dshard
-from .common import _WH_ONLY, ROPE_FREQ_DIM, ROPE_THETA, _ring_4k, grid_position_ids, upload_rope
+from .common import _BH_ONLY, _WH_ONLY, ROPE_FREQ_DIM, ROPE_THETA, _ring_4k, _ring_8k, grid_position_ids, upload_rope
 from .test_transformer_minimax_h3 import logical_length_tensor
 from .test_vsa_attention_minimax_h3 import (
     HEAD_DIM,
@@ -64,6 +64,18 @@ WH_RING_TRACE = pytest.mark.parametrize(
             True,
             id="wh4x8_fsdp1",
             marks=_WH_ONLY,
+        ),
+        # One BH Galaxy, same mesh and TP4/SP8 axes as WH: 2 links, 8 KB router payload (GALAXY_RING's BH 4x8 row).
+        pytest.param(
+            (4, 8),
+            1,
+            0,
+            2,
+            {**_ring_8k, "trace_region_size": 200_000_000},
+            ttnn.Topology.Ring,
+            True,
+            id="bh4x8_fsdp1",
+            marks=_BH_ONLY,
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -152,6 +164,7 @@ def test_scratch_vsa_ref_policy(
         is_fsdp=is_fsdp,
         vsa_config=MiniMaxH3VSAConfig(sparsity=SPARSITY) if vsa else None,
     )
+    logger.info(f"use_exp_ring_sdpa={getattr(model, 'use_exp_ring_sdpa', None)} grid={model.sdpa_worker_grid}")
     torch.manual_seed(0)
     torch_model = TorchAttention(hidden_size=HIDDEN_SIZE, heads=NUM_HEADS, dim_head=HEAD_DIM, qk_norm_eps=QK_NORM_EPS)
     state = dict(torch_model.state_dict())
