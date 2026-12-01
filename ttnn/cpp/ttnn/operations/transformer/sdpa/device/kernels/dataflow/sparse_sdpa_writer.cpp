@@ -58,7 +58,8 @@ void kernel_main() {
     constexpr uint32_t cb_recv_max = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_RECV_MAX);
     constexpr uint32_t cb_recv_sum = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_RECV_SUM);
     constexpr uint32_t cb_merge_ctrl = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_MERGE_CTRL);
-    constexpr bool staging = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_PAGES) > 0;
+    constexpr uint32_t stage_pages = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_PAGES);
+    constexpr bool staging = stage_pages > 0;
     constexpr uint32_t stage_slot_bytes = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_SLOT_BYTES);
     constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_CORES);
     constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_STAGE);
@@ -196,18 +197,21 @@ void kernel_main() {
     Stage stage;
     if constexpr (staging) {
         namespace ks = sparse_sdpa::kv_stage;
+        using Layout = sparse_sdpa::
+            PlanLayout<stage_num_cores, ks::cap_blocks(stage_pages, stage_slot_bytes, stage_num_cores, stage_run)>;
         const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
         const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
         const auto* list =
-            reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(meta + ks::list_offset(stage_num_cores));
+            reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(meta);
         stage.slots = meta + ks::meta_bytes(stage_num_cores);
         stage.xy = reinterpret_cast<const uint32_t*>(get_common_arg_addr(stage_xy_arg));
         stage.init_coords();
         const uint32_t plan_l1 = get_semaphore(ks::PLAN_SEMAPHORE_ID);
-        sparse_sdpa::wait_sem_at_least(plan_l1, 1);
-        const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - 1;
+        sparse_sdpa::wait_sem_at_least(plan_l1, ks::PLAN_BASE);
+        const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - ks::PLAN_BASE;
         if (staged > 0) {
-            Stage::build_table(
+            invalidate_l1_cache();
+            Stage::template build_table<Layout>(
                 list, staged, ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS)));
             sparse_sdpa::stage_copy_runs<
                 block_cyclic,
@@ -215,7 +219,8 @@ void kernel_main() {
                 bc_sp,
                 bc_shard_stride_gap,
                 bc_slab_stride_gap,
-                stage_num_cores>(stage, kv, kv_batch_page_offset, list, staged, core, 1);
+                stage_num_cores,
+                Layout>(stage, kv, kv_batch_page_offset, list, staged, core, 1);
             sparse_sdpa::set_local_sem(ks::WRITER_SEMAPHORE_ID, 1);
         }
         stage.rows = staged * ks::BLOCK;

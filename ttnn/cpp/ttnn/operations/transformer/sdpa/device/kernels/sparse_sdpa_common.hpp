@@ -146,16 +146,19 @@ constexpr bool supported(bool block_cyclic, uint32_t chunk_local, uint32_t num_b
     const uint32_t group = num_banks * run_rows(block_cyclic, chunk_local, num_banks);
     return group > 0 && BLOCK % group == 0 && (!block_cyclic || chunk_local % group == 0);
 }
-// Front of the staging CB: a sample slot per sampler and a scratch one ([0] count, then 16-bit blocks), then the staged
-// block list; the staged rows follow.
-constexpr uint32_t SLOT_BYTES = (4 + tuning::SAMPLES * 2 + 15) / 16 * 16;
-constexpr uint32_t sampling_cores(uint32_t num_cores) {
-    return (num_cores + tuning::SAMPLER_STRIDE - 1) / tuning::SAMPLER_STRIDE;
-}
-constexpr uint32_t list_offset(uint32_t num_cores) { return (sampling_cores(num_cores) + 1) * SLOT_BYTES; }
-constexpr uint32_t meta_bytes(uint32_t num_cores) {
-    return (list_offset(num_cores) + MAX_STAGED_BLOCKS * 2 + 63) / 64 * 64;
-}
+// Front of the staging CB: the staged block list (PlanLayout's segments); the staged rows follow. Before the plan,
+// each plan owner's rows hold its sample counters (COUNTERS_BYTES) and every sampler's rows its idx rows (at
+// SAMPLE_IDX_OFFSET).
+constexpr uint32_t LIST_BYTES = 512;
+constexpr uint16_t NO_BLOCK = 0xffff;  // list entry of a hole
+constexpr uint32_t meta_bytes(uint32_t /*num_cores*/) { return LIST_BYTES; }
+constexpr uint32_t COUNTERS_BYTES = (MAX_BLOCKS + 16) * 4;
+constexpr uint32_t SAMPLE_IDX_OFFSET = (COUNTERS_BYTES + 63) / 64 * 64;
+// PLAN semaphore (every core): PLAN_GO once the owners' counters are zeroed, PLAN_BASE + staged blocks once the list
+// landed. STAGED semaphore (core 0) counts, in turn, the owners that zeroed their counters, the owners whose list
+// segment landed, and the cores whose copy landed.
+constexpr uint32_t PLAN_GO = 1;
+constexpr uint32_t PLAN_BASE = 2;
 // Staging rows per core that a CB of `pages` slots holds after the metadata, whole runs only.
 constexpr uint32_t core_rows(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run) {
     if (pages == 0 || slot_bytes == 0 || run == 0) {
@@ -171,7 +174,7 @@ constexpr uint32_t cap_blocks(uint32_t pages, uint32_t slot_bytes, uint32_t num_
     const uint32_t b = core_rows(pages, slot_bytes, num_cores, run) * num_cores / BLOCK;
     return b < MAX_STAGED_BLOCKS ? b : MAX_STAGED_BLOCKS;
 }
-constexpr uint32_t SAMPLES_SEMAPHORE_ID = 1;  // core 0: samplers whose samples landed
+constexpr uint32_t SAMPLES_SEMAPHORE_ID = 1;  // plan owners: samplers whose samples landed
 constexpr uint32_t STAGED_SEMAPHORE_ID = 2;   // core 0: cores whose copy landed
 constexpr uint32_t WRITER_SEMAPHORE_ID = 3;   // local: the writer's runs landed
 constexpr uint32_t PLAN_SEMAPHORE_ID = 4;     // staged block count + 1 (set by core 0 after the list)
