@@ -500,8 +500,24 @@ def test_zc_store_exact_caps():
     st.commit(same, a)  # (the serve loop commits a 'same' request; it keeps the entry's checkpoints)
     longer = np.concatenate([a, ids_of(12, 7000)])
     d2 = st.begin(longer, len(longer))
-    assert d2.kind == "ckpt" and d2.base == d.last_start and d2.base % 32 == 0  # cannot continue from 13001 (not on the 32 grid): restart at the tail checkpoint
+    assert d2.kind == "resume" and d2.base == 12992  # (pfrate 12-01, P_ZC_FLOOR32 default on) 13001 is not on the 32 grid: resume at floor32 = 12,992, not a checkpoint restart
     st.abort(d2)
+    os.environ["P_ZC_FLOOR32"] = "0"
+    try:
+        st = PP.ResidentStore(4, 307200, small="ckpt", multi=True, zc=True)  # (a fresh store: the abort above dropped the entry)
+        d = st.begin(a, len(a))
+        st.commit(d, a, ckpt={0: 1}, ckpt_pos=d.last_start)
+        d2 = st.begin(longer, len(longer))
+        assert d2.kind == "ckpt" and d2.base == d.last_start and d2.base % 32 == 0  # the old rule: restart at the tail checkpoint
+        st.abort(d2)
+    finally:
+        os.environ.pop("P_ZC_FLOOR32")
+    small_ = np.concatenate([a, ids_of(15, 900)])  # a small delta: ONE cont chunk from floor32
+    st2 = PP.ResidentStore(4, 307200, small="both", multi=True, zc=True)
+    d4 = st2.begin(a, len(a))
+    st2.commit(d4, a, ckpt={0: 1}, ckpt_pos=d4.last_start)
+    d5 = st2.begin(small_, len(small_))
+    assert d5.kind == "cont" and d5.base == 12992 and d5.chunks == [(12992, len(small_), True)], (d5.kind, d5.base, d5.chunks)
     # an n on the 32 grid keeps the normal resume path
     b = ids_of(13, 20480)
     db = st.begin(b, len(b))

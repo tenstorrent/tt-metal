@@ -8,6 +8,7 @@ Key: chain hash over blocks of ``block`` (= D's cap_align, 512) tokens: ``h_j = 
 """
 
 import hashlib
+import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -81,8 +82,13 @@ def resume_option(cap_e, ckpt_pos, end, ls, small, chunk, max_seq, cap=None, zc=
     the previous last chunk wrote them); ckpt (fallback): restart at the checkpoint position p <= ls, recompute layers 0-19 over [p, ls) and the exact tail."""
     if cap is not None and cap_e == cap:
         return cap_e, "same"  # the prompt ends where the resident prefix ends: nothing to compute, the slot (rows + ring at cap) is the answer
-    if zc and cap_e % 32:  # P_ZC: the slot's state ends at an arbitrary n; a chunk can only start on the 32 grid: resume / cont from it are impossible, restart at a checkpoint
-        return (ckpt_pos, "ckpt") if small in ("ckpt", "both") and 0 <= ckpt_pos <= ls else None
+    if zc and cap_e % 32:  # P_ZC: the slot's state ends at an arbitrary n; a chunk can only start on the 32 grid
+        if os.environ.get("P_ZC_FLOOR32", "1") == "1" and cap_e >= 32:
+            # pfrate 12-01 (P fixed cost: 220 of 234 2k-8k requests restarted at a ring checkpoint = recomputed the previous exact tail): continue / resume at floor32(cap_e).
+            # Rows below it are final (causal); rows [floor32, cap_e) are recomputed with the same ids; the window rings hold [cap_e - 192, cap_e), which covers [floor32 - 128, floor32).
+            cap_e = cap_e // 32 * 32
+        else:
+            return (ckpt_pos, "ckpt") if small in ("ckpt", "both") and 0 <= ckpt_pos <= ls else None
     if cap_e <= ls:
         return cap_e, "resume"
     if small in ("cont", "both") and end - cap_e <= chunk and cap_e + chunk <= max_seq:

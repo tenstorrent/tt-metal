@@ -566,6 +566,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 "dispatch_s": round(v_.get("t_dispatch_end", now_) - v_["t_start"], 4),
                                 "prep_s": round(v_.get("prep_s", 0.0), 4),
                                 "export_s": round(now_ - v_.get("t_pf_end", v_.get("t_dispatch_end", now_)), 4),
+                                "end_lane_wait_s": round(now_ - v_["t_end_enq"], 4) if v_.get("t_end_enq") else None,
+                                "s3_s": v_.get("s3_s"), "zc_window_s": v_.get("zc_window_s"), "halo_m_s": v_.get("halo_m_s"),
                                 "chunk_disp_ms": [round(x * 1e3, 1) for x in v_.get("chunk_disp", [])] if CHUNKLOG else [],
                                 "chunk_done_ms": [round((x - v_["t_start"]) * 1e3, 1) for x in v_.get("chunk_done", [])] if CHUNKLOG else [],
                                 "plan": PLAN,
@@ -804,6 +806,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         if tracer is None or not tracer.handle(inp, kv, slot, lo, hi, last, lo, req_ids=ids):
                             runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
                         if s3on and last and final:
+                            _t_s3 = time.perf_counter()
                             res_ = s3cap.take()
                             from pf_two_node.zc_s3 import merge_taps
 
@@ -816,6 +819,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 res_.pop("taps", None)
                                 print(f"PQ ZC S3: tap window [{n - 128}, {n}) not complete for rid={rid} (base {base}): no S3 records", flush=True)
                             s3_resident[slot] = (n, res_)
+                            tl[rid]["s3_s"] = round(time.perf_counter() - _t_s3, 4)
                         ttnn.deallocate(inp)
                         if ACK == "nosync":
                             after_chunk(ex, lo, hi, last, rid, last and final)
@@ -840,6 +844,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         jobs.put(("zcwin", ex, rings_))
                         if s3on and s3_resident.get(slot, (None,))[0] == n:  # computed now, or kept from the request that computed this slot to n ('same')
                             jobs.put(("zcs3", ex, s3_resident[slot][1]))
+                    tl[rid]["t_end_enq"] = time.perf_counter()  # (pfrate 12-01 cost breakdown: how long the end waits in the export lane)
                     jobs.put(("end", ex, rid))
                     store.commit(dec, ids, ckpt=ckpt_new, ckpt_pos=ckpt_at, extra=extra_ck or None)
                 except Exception as e_req:  # noqa: BLE001
