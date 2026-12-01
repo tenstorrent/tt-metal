@@ -12,6 +12,7 @@
 #include "cmath_common.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
+#include "llk_math_mm_throttle_pad.h"
 
 using namespace ckernel;
 
@@ -71,16 +72,18 @@ inline void custom_mm_reuse_dest_srcb_configure_addrmod()
 
 // FPU half of the math replay buffer: [replay_buf_offset, replay_buf_offset + 16).
 constexpr std::uint32_t CUSTOM_MM_REUSE_FPU_REPLAY_LEN = 16;
-constexpr std::uint32_t CUSTOM_MM_REUSE_REPLAY_LEN     = 4;
+constexpr std::uint32_t CUSTOM_MM_REUSE_REPLAY_LEN     = llk_mm_throttle_enabled<0x10>() ? (llk_mm_throttle_3mvmul_replay_len() + 1) : 4;
 // Top-anchored so custom_mm's program, which sits at the window base, cannot overwrite
-// it.  That is what lets this one load before the first matmul instead of between them.
-constexpr std::uint32_t CUSTOM_MM_REUSE_REPLAY_OFFSET = ckernel::math::replay_buf_offset + CUSTOM_MM_REUSE_FPU_REPLAY_LEN - CUSTOM_MM_REUSE_REPLAY_LEN;
+// it when the two fit disjointly in the 16-entry FPU window. At higher throttle levels
+// (levels 4-6), the interleaved replays exceed 16 combined entries, so _replay_init_
+// defers loading to _init_ (which runs after custom_mm finishes).
+constexpr std::uint32_t CUSTOM_MM_REUSE_CUSTOM_MM_MAX_LEN = llk_mm_throttle_enabled<1>() ? llk_mm_throttle_3mvmul_replay_len() : 11;
+constexpr bool CUSTOM_MM_REUSE_OVERLAPS_CUSTOM_MM         = (CUSTOM_MM_REUSE_CUSTOM_MM_MAX_LEN + CUSTOM_MM_REUSE_REPLAY_LEN) > CUSTOM_MM_REUSE_FPU_REPLAY_LEN;
+constexpr std::uint32_t CUSTOM_MM_REUSE_REPLAY_OFFSET     = ckernel::math::replay_buf_offset + CUSTOM_MM_REUSE_FPU_REPLAY_LEN - CUSTOM_MM_REUSE_REPLAY_LEN;
 static_assert(
-    CUSTOM_MM_REUSE_REPLAY_OFFSET >= ckernel::math::replay_buf_offset + 11,
-    "replay program overlaps custom_mm's, which uses up to 11 entries at the window base");
-// The 11 above mirrors custom_mm's function-local replay_buf_len (operandB_face_r_dim == 8
-// ? 11 : 9), which is not exported; deriving both from one named constant is a follow-up
-// that touches the already-merged custom_mm.h.
+    CUSTOM_MM_REUSE_OVERLAPS_CUSTOM_MM || CUSTOM_MM_REUSE_REPLAY_OFFSET >= ckernel::math::replay_buf_offset + CUSTOM_MM_REUSE_CUSTOM_MM_MAX_LEN,
+    "replay program overlaps custom_mm's without deferred reload");
+static_assert(CUSTOM_MM_REUSE_REPLAY_OFFSET >= ckernel::math::replay_buf_offset, "replay program underflows the FPU half of the math replay window");
 static_assert(
     CUSTOM_MM_REUSE_REPLAY_OFFSET + CUSTOM_MM_REUSE_REPLAY_LEN <= ckernel::math::replay_buf_offset + CUSTOM_MM_REUSE_FPU_REPLAY_LEN,
     "replay program runs past the FPU half of the math replay window");
@@ -94,18 +97,28 @@ inline void custom_mm_reuse_dest_srcb_configure_mop()
         CUSTOM_MM_REUSE_REPLAY_LEN,
         []
         {
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // K 0..15  x N 0..15
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // K 0..15  x N 16..31
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // K 16..31 x N 0..15
-            TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_3, 0);    // K 16..31 x N 16..31
+            if constexpr (llk_mm_throttle_enabled<0x10>())
+            {
+                llk_mm_throttle_emit_3mvmul_sequence();
+            }
+            else
+            {
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // K 0..15  x N 0..15
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // K 0..15  x N 16..31
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // K 16..31 x N 0..15
+            }
+            TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_3, 0); // K 16..31 x N 16..31
         });
 }
 
-// Loads the replay program.  May run before the first matmul: custom_mm reloads only
-// the base of the window, which this program sits clear of.
+// Loads the replay program.  May run before the first matmul when the two replays sit
+// disjointly in the FPU window; when throttled into overlap, _init_ loads it after custom_mm.
 inline void _llk_math_custom_mm_reuse_dest_srcb_replay_init_()
 {
-    custom_mm_reuse_dest_srcb_configure_mop();
+    if constexpr (!CUSTOM_MM_REUSE_OVERLAPS_CUSTOM_MM)
+    {
+        custom_mm_reuse_dest_srcb_configure_mop();
+    }
 }
 
 // custom_mm rewrites all eight ADDR_MODs each invocation, so this must follow its last
@@ -114,7 +127,7 @@ template <bool load_replay = true>
 inline void _llk_math_custom_mm_reuse_dest_srcb_init_()
 {
     custom_mm_reuse_dest_srcb_configure_addrmod();
-    if constexpr (load_replay)
+    if constexpr (load_replay || CUSTOM_MM_REUSE_OVERLAPS_CUSTOM_MM)
     {
         custom_mm_reuse_dest_srcb_configure_mop();
     }

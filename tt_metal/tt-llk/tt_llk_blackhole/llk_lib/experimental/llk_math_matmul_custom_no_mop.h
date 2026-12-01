@@ -36,6 +36,17 @@ inline void matmul_validate_no_mop_contract(
         "Blackhole custom no-mop matmul currently supports only full 32x32 tiles with partial_face disabled");
 }
 
+inline constexpr bool matmul_no_mop_full_tile(
+    const std::uint32_t in0_tile_r_dim,
+    const std::uint32_t in0_tile_c_dim,
+    const std::uint32_t in1_tile_r_dim,
+    const std::uint32_t in1_tile_c_dim,
+    const bool partial_face)
+{
+    return (in0_tile_r_dim == TILE_R_DIM) && (in0_tile_c_dim == TILE_C_DIM) && (in1_tile_r_dim == TILE_R_DIM) && (in1_tile_c_dim == TILE_C_DIM) &&
+           !partial_face;
+}
+
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL>
 inline void matmul_configure_addrmod_no_mop(
     const bool transpose,
@@ -45,7 +56,7 @@ inline void matmul_configure_addrmod_no_mop(
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
     const bool partial_face            = false)
 {
-    static_assert(THROTTLE_LEVEL >= 0 && THROTTLE_LEVEL <= 5, "THROTTLE_LEVEL must be in range [0, 5]");
+    static_assert(THROTTLE_LEVEL >= 0 && THROTTLE_LEVEL <= 6, "THROTTLE_LEVEL must be in range [0, 6]");
 
     // For 16x32 tiny tiles (or any non-full-tile geometry) delegate to the tile-shape-aware regular
     // matmul address-modifier programming. That path programs the SrcB cr-reset / reduced increments
@@ -389,17 +400,38 @@ void run_throttled_sequence_no_mop<5>()
     TTI_NOP;
 }
 
+template <>
+void run_throttled_sequence_no_mop<6>()
+{
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+}
+
 /*
  * Programming of the MOP for the case we limit matmul compute throughput
  * Done by inserting NOP instructions between MVMUL instructions of matmul kernel
  *
- * Valid range of THROTTLE_LEVEL is {1,2,3,4,5}
+ * Valid range of THROTTLE_LEVEL is {1,2,3,4,5,6}
  * Each value corresponds to level of throttling as:
  * Level 1: throttle to 73% of max
  * Level 2: throttle to 67% of max
  * Level 3: throttle to 50% of max
  * Level 4: throttle to 40% of max
  * Level 5: throttle to 33% of max
+ * Level 6: throttle to 25% of max
  */
 template <int THROTTLE_LEVEL>
 inline void matmul_configure_mop_throttled_no_mop()
@@ -412,9 +444,9 @@ inline void matmul_configure_mop_throttled_no_mop()
     // Col major layout in dest only impacts destination address increment
     // if col major layout faces are ordered as f0,f2,f1,f3
 
-    static_assert((THROTTLE_LEVEL > 0) && (THROTTLE_LEVEL <= 5), "MM throttling only enabled for THROTTLE_LEVEL={1,2,3,4,5}");
+    static_assert((THROTTLE_LEVEL > 0) && (THROTTLE_LEVEL <= 6), "MM throttling only enabled for THROTTLE_LEVEL={1,2,3,4,5,6}");
 
-    constexpr std::uint32_t replay_buf_len = (THROTTLE_LEVEL > 3) ? (1 + THROTTLE_LEVEL * 2) : ((THROTTLE_LEVEL > 1) ? (3 + THROTTLE_LEVEL * 4) : 10);
+    constexpr std::uint32_t replay_buf_len = get_throttled_replay_buf_len<THROTTLE_LEVEL>();
 
     load_replay_buf(
         ckernel::math::replay_buf_offset,
@@ -438,9 +470,18 @@ inline void _llk_math_matmul_init_no_mop_(
 {
     matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(
         transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    // The throttled sequence is the full 32x32 tile's; any other geometry runs unthrottled (throttling is only a
+    // throughput cap). _llk_math_matmul_no_mop_ makes the same choice from the same tile dims.
     if constexpr (THROTTLE_LEVEL > 0)
     {
-        matmul_configure_mop_throttled_no_mop<THROTTLE_LEVEL>();
+        if (matmul_no_mop_full_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+        {
+            matmul_configure_mop_throttled_no_mop<THROTTLE_LEVEL>();
+        }
+        else
+        {
+            matmul_configure_mop_custom<math_fidelity>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        }
     }
     else
     {
@@ -473,10 +514,12 @@ inline void _llk_math_matmul_no_mop_(
 
     // Compute replay buffer length based on tile dimensions (same logic as in matmul_configure_mop_custom).
     // For 16x32 tiny tiles this is the shorter face-row-confined length (must match what was recorded at init).
+    const bool throttled_live = (THROTTLE_LEVEL > 0) && matmul_no_mop_full_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
     std::uint32_t replay_buf_len;
     if constexpr (THROTTLE_LEVEL > 0)
     {
-        replay_buf_len = (THROTTLE_LEVEL > 3) ? (1 + THROTTLE_LEVEL * 2) : ((THROTTLE_LEVEL > 1) ? (3 + THROTTLE_LEVEL * 4) : 10);
+        replay_buf_len = throttled_live ? get_throttled_replay_buf_len<THROTTLE_LEVEL>()
+                                        : matmul_no_mop_replay_len(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
     }
     else
     {
@@ -489,113 +532,121 @@ inline void _llk_math_matmul_no_mop_(
         {
             math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t + rut : t + rut * ct_dim));
 
-            if constexpr (THROTTLE_LEVEL > 0)
+            if (throttled_live)
             {
-                // Throttled execution
-                if constexpr (THROTTLE_LEVEL > 3)
+                if constexpr (THROTTLE_LEVEL > 0)
                 {
-                    // THROTTLE_LEVEL 4 or 5: outer_loops = 2
-                    if constexpr (high_fidelity)
+                    // Throttled execution
+                    if constexpr (THROTTLE_LEVEL > 3)
                     {
-                        // outer loop for fidelity phases
-                        for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
+                        // THROTTLE_LEVEL 4, 5, or 6: outer_loops = 2
+                        if constexpr (high_fidelity)
                         {
-                            // inner loop (2 iterations for standard tiles)
-                            for (std::uint32_t inner = 0; inner < 2; inner++)
+                            // outer loop for fidelity phases
+                            for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
                             {
-                                lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
-                                if (inner < 1)
+                                // two outer halves per full 32x32 tile (outer=0 ends with ADDR_MOD_4,
+                                // outer=1 ends with ADDR_MOD_5 to reset counters and advance fidelity)
+                                for (std::uint32_t outer = 0; outer < 2; outer++)
                                 {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // inner loop continuation
-                                }
-                                else if (phase < num_fidelity_phases - 1)
-                                {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // last inner, not last outer
-                                }
-                                else
-                                {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // last inner, last outer
+                                    // inner loop (2 iterations per half-tile)
+                                    for (std::uint32_t inner = 0; inner < 2; inner++)
+                                    {
+                                        lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                                        if (inner < 1)
+                                        {
+                                            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // inner loop continuation
+                                        }
+                                        else if (outer < 1)
+                                        {
+                                            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // last inner, first outer half
+                                        }
+                                        else
+                                        {
+                                            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // last inner, last outer: reset + fidelity++
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        // Final clear
-                        if (reuse_a)
-                        {
-                            TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                            // Final clear
+                            if (reuse_a)
+                            {
+                                TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                            }
+                            else
+                            {
+                                TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+                            }
                         }
                         else
                         {
-                            TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
-                        }
-                    }
-                    else
-                    {
-                        // Not high fidelity, outer_loops = 2
-                        for (std::uint32_t inner = 0; inner < 2; inner++)
-                        {
-                            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
-                            if (inner < 1)
-                            {
-                                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
-                            }
-                            else
-                            {
-                                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
-                            }
-                        }
-                        for (std::uint32_t inner = 0; inner < 2; inner++)
-                        {
-                            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
-                            if (inner < 1)
-                            {
-                                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
-                            }
-                            else
-                            {
-                                TTI_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    // THROTTLE_LEVEL 1, 2, or 3
-                    if constexpr (high_fidelity)
-                    {
-                        // outer loop is num_fidelity_phases
-                        for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
-                        {
+                            // Not high fidelity, outer_loops = 2
                             for (std::uint32_t inner = 0; inner < 2; inner++)
                             {
                                 lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
                                 if (inner < 1)
                                 {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // inner loop continuation
-                                }
-                                else if (phase < num_fidelity_phases - 1)
-                                {
-                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // last inner, not last outer
+                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
                                 }
                                 else
                                 {
-                                    TTI_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_6, 0); // last inner, last outer
+                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+                                }
+                            }
+                            for (std::uint32_t inner = 0; inner < 2; inner++)
+                            {
+                                lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                                if (inner < 1)
+                                {
+                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
+                                }
+                                else
+                                {
+                                    TTI_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
                                 }
                             }
                         }
                     }
                     else
                     {
-                        // Not high fidelity, outer_loops = 1
-                        for (std::uint32_t inner = 0; inner < 2; inner++)
+                        // THROTTLE_LEVEL 1, 2, or 3
+                        if constexpr (high_fidelity)
                         {
-                            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
-                            if (inner < 1)
+                            // outer loop is num_fidelity_phases
+                            for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
                             {
-                                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+                                for (std::uint32_t inner = 0; inner < 2; inner++)
+                                {
+                                    lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                                    if (inner < 1)
+                                    {
+                                        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // inner loop continuation
+                                    }
+                                    else if (phase < num_fidelity_phases - 1)
+                                    {
+                                        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // last inner, not last outer
+                                    }
+                                    else
+                                    {
+                                        TTI_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_6, 0); // last inner, last outer
+                                    }
+                                }
                             }
-                            else
+                        }
+                        else
+                        {
+                            // Not high fidelity, outer_loops = 1
+                            for (std::uint32_t inner = 0; inner < 2; inner++)
                             {
-                                TTI_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
+                                lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                                if (inner < 1)
+                                {
+                                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+                                }
+                                else
+                                {
+                                    TTI_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
+                                }
                             }
                         }
                     }

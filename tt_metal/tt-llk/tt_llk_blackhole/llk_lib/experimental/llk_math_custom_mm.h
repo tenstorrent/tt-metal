@@ -14,6 +14,7 @@
 #include "cmath_common.h"
 #include "experimental/llk_custom_mm_common.h"
 #include "llk_assert.h"
+#include "llk_math_mm_throttle_pad.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
@@ -118,55 +119,96 @@ inline void custom_mm_configure_addrmod()
                           // for fusing matmul and activation
 }
 
-template <bool split_acc>
-inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
+inline void custom_mm_emit_finalize_tail(const std::uint32_t operandB_face_r_dim, const bool last_tile)
 {
-    const std::uint32_t replay_buf_len = operandB_face_r_dim == 8 ? 11 : 9;
+    // Move the 4 rows of the F0 split partial to rows 32+ of SrcB for finalization
+    TTI_MOVD2B(0, 32, ADDR_MOD_5, p_movd2a::MOV_4_ROWS, 0 + 8);
+    // Move the 4 rows of the F1 split partial to rows 48+ of SrcB for finalization
+    TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8);
 
-    load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        replay_buf_len,
-        [operandB_face_r_dim]
-        {
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F0 @ F0 => 0
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // F0 @ F1 (F2 if transpose) => 16
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F1 @ F2 (F1 if transpose) => 0 (8 if split_acc)
+    // Move lower 4 rows if they exist
+    if (operandB_face_r_dim == 8)
+    {
+        TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
+        TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
+    }
 
-            // Finalization phase
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // F1 @ F3 => 16 (24 if split_acc) (clear none,
-                                                             // as both SrcA and SrcB banks are required for finalization)
+    // Zero SrcA as it is not reused and we need to add zero to split partials in SrcB
+    TTI_ZEROSRC(0, 1, 0, 1);
 
-            // We will exploit AddDst for finalization to calculate:
-            // Dst = partial (in dest) + (split partial (moved to SrcB) + 0 (zeroed SrcA))
-            // This way we avoid additional set of moves and move only one set of partials to SrcB
-            // We have to move them to SrcB as we have to zero out the other Src register
-            // and that can only be SrcA as it is not reused
-            // Since we are going to keep reusing SrcB,
-            // we have to move partials in lower half of SrcB as upper half contains inputs that are being reused
+    // F0 partial in dest + F0 split partial in SrcB (row 32) => final F0 in dest
+    TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+    // F1 partial in dest + F1 split partial in SrcB (row 48) => final F1 in dest
+    if (last_tile)
+    {
+        TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+    }
+    else
+    {
+        TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+    }
+}
 
-            // Move the 4 rows of the F0 split partial to rows 32+ of SrcB for finalization
-            TTI_MOVD2B(0, 32, ADDR_MOD_5, p_movd2a::MOV_4_ROWS, 0 + 8);
-            // Move the 4 rows of the F1 split partial to rows 48+ of SrcB for finalization
-            TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8);
+template <bool split_acc>
+inline void custom_mm_configure_mop([[maybe_unused]] const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
+{
+    constexpr std::uint32_t mvmul_replay_len = llk_mm_throttle_enabled<1>() ? llk_mm_throttle_3mvmul_replay_len() : 3;
 
-            // Move lower 4 rows if they exist
-            if (operandB_face_r_dim == 8)
+    if constexpr (llk_mm_throttle_enabled<1>())
+    {
+        // When throttled, record only the interleaved 3-MVMUL sequence into the FPU replay buffer (up to 15 slots at
+        // level 6); the once-per-ct_dim finalize tail is emitted inline in _llk_math_custom_mm_.
+        load_replay_buf(ckernel::math::replay_buf_offset, mvmul_replay_len, [] { llk_mm_throttle_emit_3mvmul_sequence(); });
+    }
+    else
+    {
+        const std::uint32_t replay_buf_len = operandB_face_r_dim == 8 ? 11 : 9;
+
+        load_replay_buf(
+            ckernel::math::replay_buf_offset,
+            replay_buf_len,
+            [operandB_face_r_dim]
             {
-                TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
-                TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
-            }
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F0 @ F0 => 0
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // F0 @ F1 (F2 if transpose) => 16
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F1 @ F2 (F1 if transpose) => 0 (8 if split_acc)
 
-            // Zero SrcA as it is not reused and we need to add zero to split partials in SrcB
-            TTI_ZEROSRC(0, 1, 0, 1);
+                // Finalization phase
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // F1 @ F3 => 16 (24 if split_acc) (clear none,
+                                                                 // as both SrcA and SrcB banks are required for finalization)
 
-            // F0 partial in dest + F0 split partial in SrcB (row 32) => final F0 in dest
-            TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
-            // F1 partial in dest + F1 split partial in SrcB (row 48) => final F1 in dest (clear only SrcA as B is reused)
-            TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
-        });
+                // We will exploit AddDst for finalization to calculate:
+                // Dst = partial (in dest) + (split partial (moved to SrcB) + 0 (zeroed SrcA))
+                // This way we avoid additional set of moves and move only one set of partials to SrcB
+                // We have to move them to SrcB as we have to zero out the other Src register
+                // and that can only be SrcA as it is not reused
+                // Since we are going to keep reusing SrcB,
+                // we have to move partials in lower half of SrcB as upper half contains inputs that are being reused
 
-    // Top 3 MVMUL instructions from the replay buffer
-    const std::uint32_t mvmul_base = lltt::replay_insn(ckernel::math::replay_buf_offset + 0, 3);
+                // Move the 4 rows of the F0 split partial to rows 32+ of SrcB for finalization
+                TTI_MOVD2B(0, 32, ADDR_MOD_5, p_movd2a::MOV_4_ROWS, 0 + 8);
+                // Move the 4 rows of the F1 split partial to rows 48+ of SrcB for finalization
+                TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8);
+
+                // Move lower 4 rows if they exist
+                if (operandB_face_r_dim == 8)
+                {
+                    TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
+                    TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
+                }
+
+                // Zero SrcA as it is not reused and we need to add zero to split partials in SrcB
+                TTI_ZEROSRC(0, 1, 0, 1);
+
+                // F0 partial in dest + F0 split partial in SrcB (row 32) => final F0 in dest
+                TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+                // F1 partial in dest + F1 split partial in SrcB (row 48) => final F1 in dest (clear only SrcA as B is reused)
+                TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+            });
+    }
+
+    // Top 3 MVMUL instructions (with interleaved NOPs when throttled) from the replay buffer
+    const std::uint32_t mvmul_base = lltt::replay_insn(ckernel::math::replay_buf_offset + 0, mvmul_replay_len);
     // F1 @ F3 => 16 (24 if split_acc) (clear only SrcA as SrcB is reused)
     const std::uint32_t mvmul_end_tile = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
     // F1 @ F3 => 16 (24 if split_acc) (clear both SrcA and SrcB as this is the end if the block)
@@ -236,7 +278,6 @@ inline void _llk_math_custom_mm_(
         "this call left it at keep, so denormal Src operands would not be flushed");
     LLK_ASSERT(kt_dim >= 1 && kt_dim <= CUSTOM_MM_MAX_KT_DIM, "custom_mm: kt_dim must be 1 to 256");
 
-    const std::uint32_t replay_buf_len = operandB_face_r_dim == 8 ? 11 : 9;
     static_assert(!finalize || custom_mm_split_acc(layout), "custom_mm: finalize merges split partials, so it needs a SplitAcc layout");
     constexpr std::uint32_t tile_rows     = custom_mm_tile_rows(layout);
     constexpr DstTileShape dst_tile_shape = tile_rows == 16 ? DstTileShape::Tile16x16 : (tile_rows == 32 ? DstTileShape::Tile32x16 : DstTileShape::Tile32x32);
@@ -250,14 +291,31 @@ inline void _llk_math_custom_mm_(
 
     if constexpr (finalize)
     {
-        // Run the full replay ct_dim - 1 times as it has the full finalization sequence for cases where SrcB is reused
-        for (std::uint32_t i = 0; i < ct_dim - 1; i++)
+        if constexpr (llk_mm_throttle_enabled<1>())
         {
-            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+            constexpr std::uint32_t mvmul_replay_len = llk_mm_throttle_3mvmul_replay_len();
+            for (std::uint32_t i = 0; i < ct_dim - 1; i++)
+            {
+                lltt::replay(ckernel::math::replay_buf_offset, mvmul_replay_len);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+                custom_mm_emit_finalize_tail(operandB_face_r_dim, false);
+            }
+            lltt::replay(ckernel::math::replay_buf_offset, mvmul_replay_len);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+            custom_mm_emit_finalize_tail(operandB_face_r_dim, true);
         }
-        // Run the full replay - the last ELWADD as it differs on the last ct_dim iteration and is issued directly after
-        lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len - 1);
-        TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+        else
+        {
+            const std::uint32_t replay_buf_len = operandB_face_r_dim == 8 ? 11 : 9;
+            // Run the full replay ct_dim - 1 times as it has the full finalization sequence for cases where SrcB is reused
+            for (std::uint32_t i = 0; i < ct_dim - 1; i++)
+            {
+                lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+            }
+            // Run the full replay - the last ELWADD as it differs on the last ct_dim iteration and is issued directly after
+            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len - 1);
+            TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+        }
     }
     else
     {

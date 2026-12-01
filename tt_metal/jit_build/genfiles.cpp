@@ -7,6 +7,7 @@
 #include "data_format.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <tt_backend_api_types.hpp>
 #include <cstddef>
 #include <cstring>
@@ -879,7 +880,13 @@ void jit_build_genfiles_triscs_src(
     }
     // trisck.cc includes this ahead of the firmware headers, and chlkc_*.cpp include it again.
     gen_defines_file << "#pragma once\n";
-    settings.process_defines([&gen_defines_file](const string& define, const string& value) {
+    const char* mm_throttle_global = std::getenv("TT_MM_THROTTLE_PERF_GLOBAL");
+    const bool mm_throttle_global_active = mm_throttle_global != nullptr && mm_throttle_global[0] != '\0' &&
+                                           std::strtol(mm_throttle_global, nullptr, 10) > 0;
+    settings.process_defines([&gen_defines_file, mm_throttle_global_active](const string& define, const string& value) {
+        if (mm_throttle_global_active && define == "MM_THROTTLE") {
+            return;
+        }
         gen_defines_file << "#define " << define << " " << value << endl;
     });
     if (!gen_defines_file) {

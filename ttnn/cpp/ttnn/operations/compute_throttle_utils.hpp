@@ -17,7 +17,8 @@ enum class ThrottleLevel : uint32_t {
     LEVEL_2 = 2,
     LEVEL_3 = 3,
     LEVEL_4 = 4,
-    LEVEL_5 = 5
+    LEVEL_5 = 5,
+    LEVEL_6 = 6
 };
 
 inline std::ostream& operator<<(std::ostream& os, ThrottleLevel level) {
@@ -28,6 +29,7 @@ inline std::ostream& operator<<(std::ostream& os, ThrottleLevel level) {
         case ThrottleLevel::LEVEL_3: return os << "ThrottleLevel::LEVEL_3";
         case ThrottleLevel::LEVEL_4: return os << "ThrottleLevel::LEVEL_4";
         case ThrottleLevel::LEVEL_5: return os << "ThrottleLevel::LEVEL_5";
+        case ThrottleLevel::LEVEL_6: return os << "ThrottleLevel::LEVEL_6";
         default: return os << "ThrottleLevel(" << static_cast<uint32_t>(level) << ")";
     }
 }
@@ -40,7 +42,8 @@ bool should_sync_after_in1_dram(tt::ARCH arch);
  * Optionally limit matmul compute throughput by inserting NOP instructions between MVMUL instructions of matmul kernel
  * This will slow down the OP if UNPACK/PACK threads are capable of feeding data sufficiently fast (MATH compute bound)
  *
- * Enabled by setting env var TT_MM_THROTTLE_PERF to value in range {1,2,3,4,5}
+ * Enabled by setting env var TT_MM_THROTTLE_PERF to value in range {1,2,3,4,5} on Wormhole or
+ * {1,2,3,4,5,6} on Blackhole.
  * If a global env var is not set, the throttle_level parameter is used.
  * Each value corresponds to level of throttling as:
  * Level 1: throttle to 73% of max
@@ -48,6 +51,7 @@ bool should_sync_after_in1_dram(tt::ARCH arch);
  * Level 3: throttle to 50% of max
  * Level 4: throttle to 40% of max
  * Level 5: throttle to 33% of max
+ * Level 6: throttle to 25% of max (Blackhole only)
  */
 void throttle_mm_perf(
     tt::ARCH arch,
