@@ -31,6 +31,6 @@ Next step at the wake (standard: it reads and judges):
 4. Add to `table-notes.txt` (appended to the table by `score1086.py table`): the look, the split in words, the
    proposal with `open condition: the user's look at the pairs`; rerun
    `python_env/bin/python -I score1086.py table`.
-5. `ttp obligation receipt o364 "<TABLE.txt, pairs/>"`; remove the scratch folder named in
-   data/t1086/tmp/SCRATCH and data/t1086/jit; tp-commit the live files; result.json with `message` for the chat.
+5. `ttp obligation receipt o364 "<TABLE.txt, pairs/>"`; the test scratch folder is already removed (03:07 PST); remove
+   data/t1086/jit and data/t1086/tmp; tp-commit the live files; result.json with `message` for the chat.
    VBench not in yet: say so and wait light on `post1086.done`, or report it as following.
