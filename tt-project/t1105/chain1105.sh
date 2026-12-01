@@ -1,12 +1,12 @@
 #!/bin/bash
 # t1105 chain: ONE blx04 broker job of run1105.sh <commit> <label> (600 s, preemptable), then the CPU step (export,
 # measures: cpu1105.sh). A second job only as the one retry of a job a user's job or a kill ended. A job cancelled or
-# expired in the queue never started and is no try. Over every launch of this task: 5 jobs at most (4 and one retry).
+# expired in the queue never started and is no try. Over every launch of this task: 7 jobs at most (6 and one retry; coordinator update 11:55 PST).
 # Launch: ttp detach chain1105-<label>-<tag> --idle-ok "waits on the blx04 broker" -- bash chain1105.sh <commit> <label> <tag>
 # Made from tt-project/t1104/chain1104.sh.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1105; P=/home/smarton/fasth3/tt-metal/tt-project
-SHA=${1:?commit}; LABEL=${2:?label}; TAG=${3:-a}; N=chain1105-$LABEL-$TAG; MAXJOBS=5
+SHA=${1:?commit}; LABEL=${2:?label}; TAG=${3:-a}; N=chain1105-$LABEL-$TAG; MAXJOBS=7
 export FH_URGENT_TASK=t1105
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
@@ -73,7 +73,7 @@ while :; do
   fi
   if [ $new = 1 ]; then
     say "$LABEL.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc box=blx04: $(state)"
-    ttp note "task #1105 two-pass seeds: blx04 job $CHAIN_JOB_ID ($LABEL; job $(ran_all) of this task, 5 at most) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state)" >> $D/$N.log 2>&1 || true
+    ttp note "task #1105 two-pass seeds: blx04 job $CHAIN_JOB_ID ($LABEL; job $(ran_all) of this task, 7 at most) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state)" >> $D/$N.log 2>&1 || true
     k=failure; { [ "$CHAIN_JOB_EXIT" = 0 ] || [ "$CHAIN_JOB_EXIT" = 7 ]; } && k=result
     ttp progress report $k --key t1105-$LABEL$TAG-$t "blx04 job $CHAIN_JOB_ID: exit=$CHAIN_JOB_EXIT status=$CHAIN_JOB_STATUS $(state)" >> $D/$N.log 2>&1 || true
   fi
