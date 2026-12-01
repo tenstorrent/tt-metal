@@ -256,6 +256,15 @@ def test_preview_moe_layer(mesh_device):
           agreement=agreement)  # fmt: skip
     check("preview_moe_layer", out, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
     assert agreement >= 0.99, agreement
+    # Random routing has no hot experts: force 4 per head (replicated, on each device's own rows) and check again.
+    core = moe.moe_mlp
+    core.hot_min = 4
+    core._drop_ranked()
+    out_hot = tok.to_host(moe(tok.to_device(x), tok.masks))
+    assert torch.equal(_device_topk(core, tok.n), dev_idx)
+    logger.info(f"hot experts per local head {core.ranked['k']}: max |hot - tiered| {float((out_hot - out).abs().max())}")
+    assert sum(core.ranked["k"]) > 0
+    check("preview_moe_layer_hot", out_hot, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
 
 
 @GALAXY

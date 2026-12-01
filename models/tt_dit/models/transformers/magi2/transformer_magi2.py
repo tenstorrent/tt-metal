@@ -339,6 +339,8 @@ class CoreMultiHeadMoE(Module):
         self.replans = self.spec_redos = 0
         self.replan_reasons: dict[str, int] = {}
         self.prev_loads: dict[int, torch.Tensor] = {}  # n -> the previous exact call's loads
+        self.hot = True  # replicated hot experts (_hot); False: every expert on the tiered path
+        self.hot_min = 0  # at least this many hot experts per head (tests)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -440,23 +442,165 @@ class CoreMultiHeadMoE(Module):
         """Tiers (first rank, end rank, capacity) over the ranks of experts sorted by load, from `caps`, the largest
         load at each rank over the devices (non-increasing): the cheapest split into at most MAX_TIERS tiers starting
         at TIER_STARTS, counting each tier's rows plus TIER_COST_ROWS (dynamic programming over the starts)."""
+        return cls._plan_cost(caps, n)[1]
+
+    @classmethod
+    def _plan_cost(cls, caps: list[int], n: int) -> tuple[int, list[tuple[int, int, int]]]:
+        """(cost in rows, tiers) of `_plan`."""
         ec = len(caps)
         bounds = [0] + [a for a in cls.TIER_STARTS if a < ec] + [ec]
-        cost = lambda i, j: (bounds[j] - bounds[i]) * cls._capacity(caps[bounds[i]], n) + cls.TIER_COST_ROWS  # noqa: E731
+        capb = [cls._capacity(caps[b], n) for b in bounds[:-1]]
+        nb, tc = len(bounds), cls.TIER_COST_ROWS
         # best[k][j]: cheapest (cost, tier end indices) covering ranks [0, bounds[j]) with k tiers.
         best = [{0: (0, [])}]
         for _ in range(cls.MAX_TIERS):
             prev, cur = best[-1], {}
             for i, (c0, ends) in prev.items():
-                for j in range(i + 1, len(bounds)):
-                    c = c0 + cost(i, j)
+                for j in range(i + 1, nb):
+                    c = c0 + (bounds[j] - bounds[i]) * capb[i] + tc
                     if j not in cur or c < cur[j][0]:
                         cur[j] = (c, ends + [j])
             best.append(cur)
-        last = len(bounds) - 1
-        _, ends = min((b[last] for b in best[1:] if last in b), key=lambda t: t[0])
+        last = nb - 1
+        cost, ends = min((b[last] for b in best[1:] if last in b), key=lambda t: t[0])
         starts = [0] + ends[:-1]
-        return [(bounds[i], bounds[j], cls._capacity(caps[bounds[i]], n)) for i, j in zip(starts, ends)]
+        return cost, [(bounds[i], bounds[j], capb[i]) for i, j in zip(starts, ends)]
+
+    # ---- replicated ("hot") experts
+    # Real routing is very uneven: per head one or a few experts take thousands of the n gathered rows, and since
+    # every device runs the same shapes, their capacity is paid by all 8 devices. A hot expert is instead replicated
+    # over the SP axis (its weights gathered once per ranking to every device) and runs on each device's own R = n / sp
+    # rows only, scaled by its routing weight (zero off its tokens: the same sum as routing), added after the
+    # reduce-scatter. The cold experts keep the tiered path with the hot ones masked out. Per local head the number
+    # of hot experts (the same on every TP device) is the cheapest of a few candidates: k * R rows plus the cold tiers'.
+    HOT_MAX = 16  # most hot experts per head
+
+    def _hot(self, loads: torch.Tensor, n: int) -> dict:
+        """From every device's expert loads [H, sp, ec]: per local head the hot experts (cost-minimal count, highest
+        loads), as {"k": [k per local head], "experts": [[tp, k] flat expert ids (device * ec + local) per local
+        head], "cold": [H, sp, ec] 0/1 (0 = hot), "cost": hot rows + cold tier rows (fresh ranking)}."""
+        hl = self.local_heads
+        h_all, sp, ec = loads.shape
+        tp, r = h_all // hl, n // sp
+        cold = torch.ones(h_all, sp, ec)
+        ks, experts, total = [], [], 0
+        for hh in range(hl):
+            lh = loads[hh::hl].reshape(tp, sp * ec).float()
+            top = torch.sort(lh, dim=-1, descending=True, stable=True).indices
+            best = None
+            # candidate counts: the experts above R / 2, R, 2 R rows on the busiest TP device, and R's neighbours
+            cnt = [int((lh > t).sum(-1).max()) for t in (r / 2, r, 2 * r)]
+            cands = {0, *cnt, cnt[1] + 1, max(cnt[1] - 1, 0)} if self.hot else {0}
+            lo = min(self.hot_min, sp * ec) if self.hot else 0
+            for k in sorted({min(max(k, lo), self.HOT_MAX, sp * ec) for k in cands}):
+                if best is not None and k * r >= best[0]:
+                    break
+                c = torch.ones(tp, sp * ec)
+                c.scatter_(1, top[:, :k], 0.0)
+                caps = (lh * c).view(tp, sp, ec).sort(dim=-1, descending=True).values.reshape(-1, ec).max(dim=0).values
+                cost = self._plan_cost([int(v) for v in caps], n)[0] + k * r + (self.TIER_COST_ROWS if k else 0)
+                if best is None or cost < best[0]:
+                    best = (cost, k, c)
+            cost, k, c = best
+            ks.append(k)
+            experts.append(top[:, :k].clone())
+            cold[hh::hl] = c.view(tp, sp, ec)
+            total += cost
+        return {"k": ks, "experts": experts, "cold": cold, "cost": total}
+
+    def _hot_rows(self, ks: list[int], n: int) -> int:
+        """Rows (with tier costs) one device runs for the hot experts `ks` (per local head) on its n / sp rows."""
+        return sum(k * (n // self.layout.sp) + self.TIER_COST_ROWS for k in ks if k)
+
+    def _hot_tensors(self, hot: dict) -> dict:
+        """Device tables of the hot experts: cold [1, hl, 1, ec] fp32 per device (1 = cold); sel [1, hl, E, kmax]
+        bf16 per TP device (column j of local head hh picks its j-th hot expert's routing weight); hot_rows
+        [1, K * d] uint32 per device (K = sum of k: each slot's d weight rows on its owner device, row 0 elsewhere)
+        and own [1, K, 1, 1] bf16 (1 on the owner)."""
+        lay, hl, d, e = self.layout, self.local_heads, self.d, self.num_experts
+        ks, sp, ec = hot["k"], lay.sp, self.local_experts
+        tp, kt, kmax = lay.tp, sum(ks), max(ks)
+        out = {"k": ks, "experts": hot["experts"], "cold": hot["cold"], "cold_t": None}
+        if kt == 0:
+            return out
+        dev = lay.mesh_device
+        out["cold_t"] = self._upload(hot["cold"])
+        sel = torch.zeros(1, tp * hl, e, kmax)
+        rows = torch.zeros(1, tp, sp, kt * d, dtype=torch.int32)
+        own = torch.zeros(tp, kt, sp, 1)
+        q = 0
+        for hh, k in enumerate(ks):
+            for j in range(k):
+                for t in range(tp):
+                    f = int(hot["experts"][hh][t, j])
+                    s, loc = divmod(f, ec)
+                    sel[0, t * hl + hh, f, j] = 1.0
+                    rows[0, t, s, q * d : (q + 1) * d] = (hh * ec + loc) * d + torch.arange(d, dtype=torch.int32)
+                    own[t, q, s, 0] = 1.0
+                q += 1
+        out["sel"] = tensor.from_torch(sel, device=dev, dtype=ttnn.bfloat16, mesh_axes=[None, lay.tp_axis, None, None])
+        out["hot_rows"] = tensor.from_torch(rows, device=dev, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                            mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])  # fmt: skip
+        out["own"] = tensor.from_torch(own, device=dev, dtype=ttnn.bfloat16, mesh_axes=[lay.tp_axis, None, lay.sp_axis, None])
+        return out
+
+    def _hot_weights(self, hot: dict, tables: list[ttnn.Tensor]) -> list[ttnn.Tensor]:
+        """The hot experts' gate / up [1, K, d, I] and down [1, K, I, d] weights on every device: each device gathers
+        its own slots' rows (zero elsewhere), an all-gather over the SP axis, and the sum of the 8 blocks (exact:
+        one non-zero term per slot)."""
+        lay, d, inter, kt = self.layout, self.d, self.inter, sum(hot["k"])
+        sp = lay.sp
+        idx = ttnn.reshape(hot["hot_rows"], [1, kt * d])
+        out = []
+        for t in tables:
+            w = ttnn.reshape(ttnn.embedding(idx, t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16), [1, kt, d, inter])
+            w = ttnn.multiply(w, hot["own"])
+            g = lay.ccl_manager.all_gather(w, dim=1, mesh_axis=lay.sp_axis, use_hyperparams=False)  # [1, sp * K, d, I]
+            acc = ttnn.slice(g, [0, 0, 0, 0], [1, kt, d, inter])
+            for s in range(1, sp):
+                acc = ttnn.add(acc, ttnn.slice(g, [0, s * kt, 0, 0], [1, (s + 1) * kt, d, inter]))
+            out.append(acc)
+        out[2] = ttnn.transpose(out[2], -2, -1)
+        if self.bf8_experts:  # low-precision configuration only
+            out = [ttnn.typecast(w, ttnn.bfloat8_b) for w in out]
+        return out
+
+    def _hot_forward(self, x_heads: ttnn.Tensor, w_bf16: ttnn.Tensor, tables: list[ttnn.Tensor]) -> ttnn.Tensor | None:
+        """Hot experts on this device's own rows: x_heads [1, hl, R, d] bf16, w_bf16 [1, hl, R, E] routing weights
+        -> [1, hl, R, d] fp32 (per head the sum of its hot experts' bf16 outputs), or None without hot experts."""
+        hot = self.ranked
+        ks = hot["k"]
+        if not sum(ks):
+            return None
+        d, r = self.d, x_heads.shape[2]
+        if "hot" not in hot["weights"]:
+            hot["weights"]["hot"] = self._hot_weights(hot, tables)
+        w_g, w_u, w_d = hot["weights"]["hot"]
+        # each hot slot's routing weight (exact: 0/1 selection)
+        ws_all = ttnn.matmul(w_bf16, hot["sel"], dtype=ttnn.float32, compute_kernel_config=self.compute)  # [1, hl, R, kmax]
+        xs, ws = [], []
+        for hh, k in enumerate(ks):
+            if k:
+                x_h = ttnn.slice(x_heads, [0, hh, 0, 0], [1, hh + 1, r, d])
+                xs.extend([x_h] * k)
+                ws.append(ttnn.permute(ttnn.slice(ws_all, [0, hh, 0, 0], [1, hh + 1, r, k]), (0, 3, 2, 1)))
+        xs = ttnn.concat(xs, dim=1) if len(xs) > 1 else xs[0]  # [1, K, R, d]
+        ws = ttnn.concat(ws, dim=1) if len(ws) > 1 else ws[0]  # [1, K, R, 1]
+        emm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.expert_compute)  # noqa: E731
+        hidden = self._swiglu_scaled(emm(xs, w_g), emm(xs, w_u), ws)
+        y = emm(hidden, w_d, ttnn.bfloat16)  # [1, K, R, d]
+        heads, q = [], 0
+        for k in ks:
+            if not k:
+                heads.append(self._const(("hot_zero", r, d), lambda: self.layout.replicated(torch.zeros(1, 1, r, d))))
+                continue
+            acc = None
+            for j in range(q, q + k):
+                yj = to_f32(ttnn.slice(y, [0, j, 0, 0], [1, j + 1, r, d]))
+                acc = yj if acc is None else ttnn.add(acc, yj)
+            heads.append(acc)
+            q += k
+        return ttnn.concat(heads, dim=1) if len(heads) > 1 else heads[0]
 
     def _plans(self, loads: torch.Tensor, order: torch.Tensor, n: int,
                bounds: list[list[tuple[int, int]]] | None = None) -> tuple[list[list[tuple[int, int, int]]], int]:  # fmt: skip
@@ -486,17 +630,25 @@ class CoreMultiHeadMoE(Module):
         the CFG passes and denoising steps; the gather is the expensive part)."""
         lay, hl, d = self.layout, self.local_heads, self.d
         h_all, sp, ec = loads.shape
-        order = torch.sort(loads.long(), dim=-1, descending=True, stable=True).indices  # [H, sp, ec] rank -> expert
-        plans, cost = self._plans(loads, order, n)
-        kept = self.ranked
+        kept, hot = self.ranked, None
         if kept is not None:
-            kept_plans, kept_cost = self._plans(loads, kept["order"], n, kept["bounds"])
-            if kept_cost <= cost + self.REGATHER_COST_ROWS:
+            # Hot experts as kept: their loads 0 (masked out of the tiered path, last in the ranking).
+            kept_plans, kept_cost = self._plans(loads * kept["cold"], kept["order"], n, kept["bounds"])
+            kept_cost += self._hot_rows(kept["k"], n)
+            base = kept["base"].get(n)  # the last fresh cost for n (planning is ~10 ms of host time: not every call)
+            if base is None or kept_cost > base + self.REGATHER_COST_ROWS // 2:
+                hot = self._hot(loads, n)
+                kept["base"][n] = hot["cost"]
+                if kept_cost > hot["cost"] + self.REGATHER_COST_ROWS:
+                    kept = None
+            if kept is not None:
                 order, plans = kept["order"], kept_plans
-            else:
-                kept = None
         dev, axes = lay.mesh_device, [None, lay.tp_axis, lay.sp_axis, None]
         if kept is None:
+            hot = hot or self._hot(loads, n)
+            cold = loads * hot["cold"]  # hot experts' loads 0: last in the ranking, masked out of the tiered path
+            order = torch.sort(cold.long(), dim=-1, descending=True, stable=True).indices  # [H, sp, ec] rank -> expert
+            plans, _ = self._plans(cold, order, n)
             self._drop_spec()  # speculative plans hold the old ranking
             self._drop_ranked()
             # perm and weight_rows built on device from the order (integers below 2^24: exact in fp32).
@@ -511,7 +663,8 @@ class CoreMultiHeadMoE(Module):
             rows_t = ttnn.reshape(ttnn.add(base, iota_d), [1, hl, 1, ec * d])
             rows_t = ttnn.to_layout(ttnn.typecast(rows_t, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
             self.ranked = kept = {"order": order, "bounds": [[(a, b) for a, b, _ in tiers] for tiers in plans],
-                                  "perm": perm_t, "rows": rows_t, "weights": {}}  # fmt: skip
+                                  "perm": perm_t, "rows": rows_t, "weights": {}, "base": {n: hot["cost"]}}  # fmt: skip
+            kept.update(self._hot_tensors(hot))
             self.regathers += 1
         # The offset table depends only on the ranking and the tiers, which repeat across calls: upload it once per
         # (ranking, plan) (small host-to-device writes cost ~50 ms on some nodes).
@@ -567,10 +720,11 @@ class CoreMultiHeadMoE(Module):
     REPLAN_SAVING = 1.25  # replan a kept speculative plan when it runs this many times the rows of a fresh one
 
     def _spec_state(self, loads: torch.Tensor, n: int, bounds=None, defer: bool = False) -> dict:
-        order = self.ranked["order"]
-        margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil().clamp(max=n)
+        order, cold = self.ranked["order"], self.ranked["cold"]
+        margin = self._margin(loads, cold, n)
         plans, rows = self._plans(margin, order, n, bounds if bounds is not None else self.ranked["bounds"])
-        state = {"plans": plans, "rows": rows, "order": order, "serial": next(_SERIAL)}
+        rows += self._hot_rows(self.ranked["k"], n)
+        state = {"plans": plans, "rows": rows, "order": order, "cold": cold, "serial": next(_SERIAL)}
         if defer:  # host tables only; finish_speculative uploads every deferred plan in one transfer
             state["host"] = self._plan_host(plans, order)
             state["offset"] = state["cap"] = None
@@ -578,17 +732,24 @@ class CoreMultiHeadMoE(Module):
             state["offset"], state["cap"] = self._plan_tensors(plans, order)
         return state
 
+    def _margin(self, loads: torch.Tensor, cold: torch.Tensor, n: int) -> torch.Tensor:
+        """Planned cold loads: load * SPEC_MARGIN + SPEC_SLACK, hot experts 0 (an expert never gets more than the
+        n rows: capacities stop at n)."""
+        return (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil().clamp(max=n) * cold
+
     def traceable(self, n: int) -> bool:
         """The next call with n rows runs the speculative path with every weight already gathered (no host
         transfer, no new persistent tensor): it can run inside a captured trace."""
         st = self.spec.get(n)
         return (self.speculate and st is not None and self.ranked is not None and st["order"] is self.ranked["order"]
                 and all((hh, a, b) in self.ranked["weights"] for hh, tiers in enumerate(st["plans"])
-                        for a, b, _ in tiers))  # fmt: skip
+                        for a, b, _ in tiers)
+                and (not sum(self.ranked["k"]) or "hot" in self.ranked["weights"]))  # fmt: skip
 
     def _fits(self, loads: torch.Tensor, state: dict, log: bool = False) -> bool:
-        """Every device's load at every rank within its tier's capacity in `state`."""
+        """Every device's cold load at every rank within its tier's capacity in `state` (hot experts have none)."""
         hl = self.local_heads
+        loads = loads * state["cold"]
         for hh, tiers in enumerate(state["plans"]):
             ranked = torch.gather(loads[hh::hl].long(), -1, state["order"][hh::hl])  # [tp, sp, ec]
             for a, b, c in tiers:
@@ -614,17 +775,17 @@ class CoreMultiHeadMoE(Module):
         state = self.spec.get(n)
         reason = "new" if state is None else "ranking"
         if state is not None and state["order"] is self.ranked["order"]:
-            # (an expert never gets more than the n rows: capacities stop at n)
-            margin = (loads.float() * self.SPEC_MARGIN + self.SPEC_SLACK).ceil().clamp(max=n)
+            margin = self._margin(loads, state["cold"], n)
             _, fresh = self._plans(margin, state["order"], n, self.ranked["bounds"])
+            fresh += self._hot_rows(self.ranked["k"], n)
             fits = self._fits(margin, state)
             if fits and state["rows"] <= self.REPLAN_SAVING * fresh + self.TIER_COST_ROWS:
                 return None
             reason = "headroom" if not fits else "smaller"
         self.replan_reasons[reason] = self.replan_reasons.get(reason, 0) + 1
-        order = torch.sort(loads.long(), dim=-1, descending=True, stable=True).indices
-        _, free = self._plans(loads, order, n)
-        _, kept = self._plans(loads, self.ranked["order"], n, self.ranked["bounds"])
+        free = self._hot(loads, n)["cost"] if allow_rerank else 0
+        _, kept = self._plans(loads * self.ranked["cold"], self.ranked["order"], n, self.ranked["bounds"])
+        kept += self._hot_rows(self.ranked["k"], n)
         if allow_rerank and kept > free + self.REGATHER_COST_ROWS:
             self._drop_spec()
             self._rank_tensors(loads, n)  # new ranking (and its gathered weights at the next call)
@@ -793,7 +954,8 @@ class CoreMultiHeadMoE(Module):
             sec.mark("route_topk_weights")
         # Every row of the ring for this head group; then this device's experts on all of them.
         x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
-        w_all = lay.ccl_manager.all_gather(to_bf16(weights), dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+        w_bf16 = to_bf16(weights)
+        w_all = lay.ccl_manager.all_gather(w_bf16, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
         if sec:
             sec.mark("all_gather")
         n, ec, inter = x_all.shape[2], self.local_experts, self.inter
@@ -814,11 +976,13 @@ class CoreMultiHeadMoE(Module):
                 sec.mark("load_read")
             plans, perm, offset, weight_rows = self._rank_tensors(self.last_loads, n)
             self.last_plans = plans
-            rows_run = sum((b - a) * c for tiers in plans for a, b, c in tiers)
+            rows_run = sum((b - a) * c for tiers in plans for a, b, c in tiers) + sum(self.ranked["k"]) * (n // lay.sp)
             pairs = int(self.last_loads.sum(-1).max().item())  # most routed (token, expert) pairs of a device and head
             self.stats.append((n, int(self.last_loads.max().item()), rows_run, pairs))
             if self.speculate:  # (_rank_tensors just chose the ranking: no re-ranking here)
                 self._update_spec(self.last_loads, n, allow_rerank=False)
+        if self.ranked["cold_t"] is not None:  # hot experts run on every device's own rows (_hot_forward)
+            mask = ttnn.multiply(mask, self.ranked["cold_t"])
         if sec:
             sec.mark("select_load")
         # Combine table: token row -> its expert's first row + its rank among the expert's tokens; SKIP_ROW (not read)
@@ -907,6 +1071,11 @@ class CoreMultiHeadMoE(Module):
         out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
         if sec:
             sec.mark("reduce_scatter")
+        hot = self._hot_forward(x_heads, w_bf16, tables)
+        if hot is not None:
+            out = to_bf16(ttnn.add(to_f32(out), hot))
+            if sec:
+                sec.mark("hot_experts")
         return merge_heads(out)
 
 
