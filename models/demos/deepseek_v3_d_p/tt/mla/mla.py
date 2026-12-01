@@ -45,9 +45,6 @@ from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_du
 MLA_EARLY_Q_FUSED_A2AMM = os.environ.get("MLA_EARLY_Q_FUSED_A2AMM", "") not in ("", "0", "false")
 # Which fused op: "native" (C++ ttnn.all_to_all_matmul) or "generic" (the Python generic_op version).
 MLA_A2AMM_IMPL = os.environ.get("MLA_A2AMM_IMPL", "native")
-# Native op only: keep its L1 scratch across calls (one per mesh and shape, shared by all layers) instead of the
-# op allocating it per call. MLA_A2AMM_PERSISTENT_SCRATCH=0 restores the per-call allocation.
-MLA_A2AMM_PERSISTENT_SCRATCH = os.environ.get("MLA_A2AMM_PERSISTENT_SCRATCH", "1") != "0"
 # Native impl only: the whole early-Q stem before RoPE (head split + all-to-all + wkv_b1 on nope, all-to-all on rope) as
 # ONE all_to_all_matmul call in q-stem mode (qk_rope_head_dim set) on the unsplit q_b_proj output. 0 = the previous
 # three ops (nlp_create_q_heads_split, all_to_all_matmul, all_to_all_async_generic).
@@ -57,7 +54,29 @@ MLA_A2AMM_QSTEM = os.environ.get("MLA_A2AMM_QSTEM", "1") != "0"
 # It needs wkv_b2 for ALL heads on every chip (ttMLA.wkv_b2_full_weight, gathered from the TP head shards once). Read
 # at call time; layers or shapes the op does not take fall back to the chain (ttMLA._wkv_b2_fusion_refusal).
 MLA_A2AMM_WKV_B2 = os.environ.get("MLA_A2AMM_WKV_B2", "0") not in ("", "0", "false")
-_A2AMM_SCRATCH = {}
+# ttnn.experimental.all_to_all_matmul_resources per (mesh, call site, shapes, arguments): made on a site's first call
+# (outside any trace capture) and shared by every layer, whose calls run one after another on each chip.
+_A2AMM_RESOURCES = {}
+
+
+def _a2amm_resources(mesh_device, site, x, w, **kwargs):
+    key = (
+        mesh_device.id(),
+        site,
+        tuple(x.shape),
+        x.dtype,
+        str(x.memory_config()),
+        tuple(w.shape),
+        w.dtype,
+        tuple(sorted((k, str(v)) for k, v in kwargs.items() if k != "compute_kernel_config")),
+        str(getattr(kwargs.get("compute_kernel_config"), "math_fidelity", None)),
+        getattr(kwargs.get("compute_kernel_config"), "fp32_dest_acc_en", None),
+    )
+    resources = _A2AMM_RESOURCES.get(key)
+    if resources is None:
+        resources = ttnn.experimental.all_to_all_matmul_resources(x, w, **kwargs)
+        _A2AMM_RESOURCES[key] = resources
+    return resources
 
 # Axis 0 is N/S (mesh rows), axis 1 is E/W (mesh cols) -- the same convention high_bw_all_gather uses.
 
@@ -1754,23 +1773,10 @@ class ttMLA:
         )
         ttnn.deallocate(tt_q)
         a2amm_kwargs = self._a2amm_kwargs(seq_len_local)
-        if MLA_A2AMM_IMPL != "generic" and MLA_A2AMM_PERSISTENT_SCRATCH:
-            # The op's L1 landing scratch, allocated once per (mesh, shape) and shared by every layer: without it the
-            # op allocates (and frees) it on every call, ~70 us of host time per call (LoudBox 1x4, measured).
-            # Calls run one after another on each chip, so sharing it across layers is safe.
-            key = (
-                self.mesh_device.id(),
-                tuple(nope.shape),
-                nope.dtype,
-                tuple(self.wkv_b1_weight.shape),
-                self.tp_axis,
-                self.ccl_num_links,
+        if MLA_A2AMM_IMPL != "generic":
+            a2amm_kwargs["resources"] = _a2amm_resources(
+                self.mesh_device, "wkv_b1", nope, self.wkv_b1_weight, **a2amm_kwargs
             )
-            scratch = _A2AMM_SCRATCH.get(key)
-            if scratch is None:
-                scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(nope, self.wkv_b1_weight, **a2amm_kwargs)
-                _A2AMM_SCRATCH[key] = scratch
-            a2amm_kwargs["scratch_tensor"] = scratch
         prefix = all_to_all_matmul(nope, self.wkv_b1_weight, **a2amm_kwargs)
         ttnn.deallocate(nope)
         rope_seq = ttnn.experimental.all_to_all_async_generic(
@@ -1805,21 +1811,9 @@ class ttMLA:
         columns through the exchange + wkv_b1 and the rope columns through the same exchange."""
         a2amm_kwargs = self._a2amm_kwargs(seq_len_local)
         a2amm_kwargs["qk_rope_head_dim"] = self.qk_rope_head_dim
-        if MLA_A2AMM_PERSISTENT_SCRATCH:
-            key = (
-                "qstem",
-                self.mesh_device.id(),
-                tuple(tt_q.shape),
-                tt_q.dtype,
-                tuple(self.wkv_b1_weight.shape),
-                self.tp_axis,
-                self.ccl_num_links,
-            )
-            scratch = _A2AMM_SCRATCH.get(key)
-            if scratch is None:
-                scratch = ttnn.experimental.all_to_all_matmul_scratch_tensor(tt_q, self.wkv_b1_weight, **a2amm_kwargs)
-                _A2AMM_SCRATCH[key] = scratch
-            a2amm_kwargs["scratch_tensor"] = scratch
+        a2amm_kwargs["resources"] = _a2amm_resources(
+            self.mesh_device, "qstem", tt_q, self.wkv_b1_weight, **a2amm_kwargs
+        )
         prefix, rope_seq = ttnn.experimental.all_to_all_matmul(
             tt_q, self.wkv_b1_weight, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, **a2amm_kwargs
         )
@@ -2135,9 +2129,7 @@ class ttMLA:
         compute_config.math_fidelity = ttnn.MathFidelity.HiFi2
         compute_config.fp32_dest_acc_en = False
         compute_config.math_approx_mode = False
-        return ttnn.experimental.all_to_all_matmul(
-            attn,
-            self.wkv_b2_full_weight(),
+        kwargs = dict(
             cluster_axis=self.tp_axis,
             topology=ttnn.Topology.Ring,
             num_links=self.ccl_num_links,
@@ -2146,6 +2138,9 @@ class ttMLA:
             in_dim=2,
             out_dim=1,
         )
+        w = self.wkv_b2_full_weight()
+        resources = _a2amm_resources(self.mesh_device, "wkv_b2", attn, w, **kwargs)
+        return ttnn.experimental.all_to_all_matmul(attn, w, resources=resources, **kwargs)
 
     def _apply_wkv_b2(self, t: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
         return ttnn.linear(
