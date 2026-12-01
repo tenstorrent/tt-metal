@@ -317,12 +317,31 @@ _NOOP_OP = OpDescriptor(
 )
 
 
+def _checkout_root_from_here() -> str:
+    """Directory that contains this file and both ttnn/ and tt_metal/, or raise."""
+    directory = os.path.dirname(os.path.abspath(__file__))
+    while True:
+        if os.path.isdir(os.path.join(directory, "ttnn")) and os.path.isdir(os.path.join(directory, "tt_metal")):
+            return os.path.realpath(directory)
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            raise RuntimeError(
+                "Could not find the tt-metal checkout (a directory containing ttnn/ and tt_metal/) "
+                f"above {__file__}; set TT_METAL_HOME"
+            )
+        directory = parent
+
+
 def _tt_metal_home() -> str:
-    """Real path of TT_METAL_HOME. Kernel sources are required to live under it."""
+    """Real path kernel sources must stay inside.
+
+    TT_METAL_HOME when it is set. Otherwise the checkout that contains this module,
+    so a process that never exported the variable still has a root.
+    """
     home = os.environ.get("TT_METAL_HOME")
-    if not home:
-        raise RuntimeError("TT_METAL_HOME must be set; kernel sources must stay inside it")
-    return os.path.realpath(home)
+    if home:
+        return os.path.realpath(home)
+    return _checkout_root_from_here()
 
 
 def _path_within(root: str, path: str) -> bool:
@@ -340,7 +359,7 @@ def _require_within_tt_metal_home(path: str) -> str:
     home = _tt_metal_home()
     resolved = os.path.realpath(path)
     if not _path_within(home, resolved):
-        raise ValueError(f"kernel path {path!r} resolves to {resolved}, outside TT_METAL_HOME ({home})")
+        raise ValueError(f"kernel path {path!r} resolves to {resolved}, outside the tt-metal checkout ({home})")
     return resolved
 
 
