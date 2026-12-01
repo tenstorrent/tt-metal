@@ -31,9 +31,11 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grid
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, moe_fabric_payload_size
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
-TOPK, STRIPE = 2048, 160
+# A chip's query rows of a GLM-5.3 5120-token chunk, which is also the cache's block (stripe chunk): 160 on the Galaxy
+# (the 4x4 carve too: its stage runs 2560-token chunks), 640 on a LoudBox, 1280 on a QuietBox.
+TOPK, STRIPE = 2048, {8: 640, 4: 1280}.get(detect_num_devices(), 160)
 _WORD_SPLIT_BLOCK = 4  # plan table slot header: the block holding the chunk start (sparse_kv_plan_constants.hpp)
-GLM_QUERY_ROWS = 160  # a chip's query rows of a GLM-5.3 chunk (5120 on 8x4)
+GLM_QUERY_ROWS = STRIPE
 
 # the GLM-5.3 mesh's fabric (its production packet payload)
 _TORUS_XY = {
@@ -176,7 +178,7 @@ class Dispatch:
 
 
 def _top_rows(mesh_device):
-    """The model's dispatch grid (sparse_kv_dispatch.dispatch_grids for GLM-5.3's 160 query rows a chip)."""
+    """The model's dispatch grid (sparse_kv_dispatch.dispatch_grids for GLM-5.3's query rows a chip)."""
     return dispatch_grids(mesh_device.compute_with_storage_grid_size(), GLM_QUERY_ROWS)[1]
 
 

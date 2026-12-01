@@ -123,7 +123,7 @@ struct PlanWorker {
     const uint32_t partials_l1 = get_write_ptr(kPlanPartials);
     uint32_t* partials = reinterpret_cast<uint32_t*>(partials_l1);  // [range][owner]: owner's needed rows in the range
     const uint32_t word_ranks_l1 = get_write_ptr(kPlanWordRanks);
-    // [word]: this owner's needed rows before the word, within its range (fits 16 bits: see range_blocks).
+    // [word]: this owner's needed rows before the word, within its range (16 bits: plan_word_ranks_fit).
     uint16_t* word_ranks = reinterpret_cast<uint16_t*>(word_ranks_l1);
     uint32_t* misc = reinterpret_cast<uint32_t*>(misc_l1);  // words shared between the workers (kPlanMisc*)
     uint32_t* buckets = reinterpret_cast<uint32_t*>(get_write_ptr(kPlanBuckets));

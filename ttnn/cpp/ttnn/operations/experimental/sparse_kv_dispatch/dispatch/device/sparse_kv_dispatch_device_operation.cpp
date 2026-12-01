@@ -148,9 +148,9 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
     validate_stripe_chunk(p.stripe_chunk, p.max_rows);
     TT_FATAL(n <= 32, "sparse_kv_dispatch masks hold at most 32 chips, the mesh has {}", n);
     TT_FATAL(
-        p.max_rows % (n * p.stripe_chunk) == 0,
+        p.max_rows % (uint64_t{n} * p.stripe_chunk) == 0,
         "sparse_kv_dispatch max_rows must be whole slabs ({})",
-        n * p.stripe_chunk);
+        uint64_t{n} * p.stripe_chunk);
     TT_FATAL(p.max_rows <= kMaxRows, "sparse_kv_dispatch supports at most {} rows", kMaxRows);
     TT_FATAL(p.num_links >= 1 && p.num_links <= 2, "sparse_kv_dispatch supports 1 or 2 links");
     TT_FATAL(p.sp_axis <= 1, "sparse_kv_dispatch sp_axis must be 0 or 1, got {}", p.sp_axis);

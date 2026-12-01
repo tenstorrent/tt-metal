@@ -68,6 +68,11 @@ void SparseKvPlanDeviceOperation::validate_on_program_cache_miss(
         num_devices);
     validate_stripe_chunk(attrs.stripe_chunk, attrs.max_rows);
     TT_FATAL(
+        plan_word_ranks_fit(num_devices, attrs.stripe_chunk, attrs.max_rows),
+        "sparse_kv_plan: stripe_chunk {} on {} chips overflows its 16-bit word ranks",
+        attrs.stripe_chunk,
+        num_devices);
+    TT_FATAL(
         attrs.max_rows % kPlanChunkRows == 0,
         "sparse_kv_plan max_rows {} must be a multiple of {} (its reduce chunk)",
         attrs.max_rows,

@@ -82,6 +82,14 @@ struct PlanTableLayout {
 // Shared by the plan and the dispatch, which must be built with the same stripe_chunk and max_rows: a positive
 // multiple of 32, max_rows a positive multiple of it. validate_stripe_chunk raises otherwise.
 bool stripe_chunk_ok(uint32_t stripe_chunk, uint32_t max_rows);
+
+// The plan's rank ranges: a whole number of owner rounds (block b belongs to b % num_devices), so each range holds the
+// same number of blocks of every owner; at least 4 rounds, and a multiple of 16 blocks so every range's word ranks and
+// bitmap words are whole 16 B L1 transfers.
+uint32_t plan_range_blocks(uint32_t num_devices);
+
+// Whether the plan's word ranks (an owner's needed rows before a word, within its range) fit their 16 bits.
+bool plan_word_ranks_fit(uint32_t num_devices, uint32_t stripe_chunk, uint32_t max_rows);
 void validate_stripe_chunk(uint32_t stripe_chunk, uint32_t max_rows);
 
 // The plan splits the indices over its cores in multiples of this, so each core's slice starts 64 B aligned.

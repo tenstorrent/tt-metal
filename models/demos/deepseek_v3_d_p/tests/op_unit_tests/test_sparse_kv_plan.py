@@ -10,6 +10,7 @@ import pytest
 import torch
 
 import ttnn
+from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
     device_mismatch_marker,
     device_mismatch_marker_is_set,
@@ -127,6 +128,7 @@ def _per_chip(t):
     return np.stack([(ttnn.to_torch(c).to(torch.int64).numpy() & 0xFFFFFFFF) for c in ttnn.get_device_tensors(t)])
 
 
+@run_for_blackhole()
 @_FABRIC
 @_BOX
 @pytest.mark.parametrize(
@@ -219,6 +221,7 @@ def _mask(mesh_device, written):
     )
 
 
+@run_for_blackhole()
 @_FABRIC
 @_BOX
 def test_sparse_kv_plan_determinism(mesh_device):

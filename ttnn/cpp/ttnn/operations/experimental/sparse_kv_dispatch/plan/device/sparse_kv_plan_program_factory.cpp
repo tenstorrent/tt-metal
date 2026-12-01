@@ -79,15 +79,7 @@ tt::tt_metal::ProgramDescriptor SparseKvPlanProgramFactory::create_descriptor(
     const uint32_t slot_bytes = inbox_slot_bytes(attrs.max_rows, attrs.stripe_chunk, num_devices);
     // A bucket holds one worker's share of a core's indices (+1 for rounding), padded to whole 64 B.
     const uint32_t bucket_cap = plan_pad_words(tt::div_up(per_core, kPlanWorkers) + 1);
-    // Rank ranges: a whole number of owner rounds (block b belongs to b % num_devices), so each range holds the same
-    // number of blocks of every owner; at least 4 rounds, and a multiple of 16 blocks so every range's word ranks and
-    // bitmap words are whole 16 B L1 transfers.
-    constexpr uint32_t kMinOwnerRounds = 4;
-    constexpr uint32_t kRangeBlockAlign = 16;
-    uint32_t range_blocks = kMinOwnerRounds * num_devices;
-    while (range_blocks % kRangeBlockAlign != 0) {
-        range_blocks += num_devices;
-    }
+    const uint32_t range_blocks = plan_range_blocks(num_devices);
     const uint32_t max_ranges = tt::div_up(layout.num_blocks, range_blocks);
 
     tt::tt_metal::ProgramDescriptor desc;

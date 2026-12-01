@@ -73,7 +73,7 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                 indices: The requester's top-k cache rows, per device uint32 ROW_MAJOR DRAM [1, 1, rows, topk]
                     with ``topk`` a multiple of 16; 0xFFFFFFFF = masked. Rows are global cache rows below
                     ``max_rows``.
-                stripe_chunk: Rows per block-cyclic block of the cache, a positive multiple of 32 up to 512. The
+                stripe_chunk: Rows per block-cyclic block of the cache, a positive multiple of 32. The
                     dispatch must use the same value.
                 max_rows: Cache rows covered, a multiple of ``stripe_chunk`` and of 512. The dispatch must use the
                     same value.

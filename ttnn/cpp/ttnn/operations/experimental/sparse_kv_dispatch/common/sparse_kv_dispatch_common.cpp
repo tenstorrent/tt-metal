@@ -27,6 +27,22 @@ bool stripe_chunk_ok(uint32_t stripe_chunk, uint32_t max_rows) {
     return stripe_chunk > 0 && stripe_chunk % 32 == 0 && max_rows > 0 && max_rows % stripe_chunk == 0;
 }
 
+uint32_t plan_range_blocks(uint32_t num_devices) {
+    constexpr uint32_t kMinOwnerRounds = 4;
+    constexpr uint32_t kRangeBlockAlign = 16;
+    uint32_t range_blocks = kMinOwnerRounds * num_devices;
+    while (range_blocks % kRangeBlockAlign != 0) {
+        range_blocks += num_devices;
+    }
+    return range_blocks;
+}
+
+bool plan_word_ranks_fit(uint32_t num_devices, uint32_t stripe_chunk, uint32_t max_rows) {
+    // an owner's blocks in a range (the last range may be cut short by the cache's end)
+    const uint32_t blocks = std::min(plan_range_blocks(num_devices), max_rows / stripe_chunk);
+    return uint64_t{(blocks + num_devices - 1) / num_devices} * stripe_chunk <= 65536;
+}
+
 void validate_stripe_chunk(uint32_t stripe_chunk, uint32_t max_rows) {
     TT_FATAL(
         stripe_chunk > 0 && stripe_chunk % 32 == 0,
@@ -58,14 +74,32 @@ bool fabric_supported(tt::tt_metal::distributed::MeshDevice* mesh_device) {
 using tt::tt_metal::distributed::MeshCoordinate;
 using AxisTopologies = std::array<std::optional<tt::tt_fabric::Topology>, 2>;
 
-// Each axis' topology, the same for every chip on it: Ring when the fabric wraps the axis and the closing link is wired
-// (never for 2 chips), else Linear; none for an axis of one chip.
+// Each axis' topology, the same for every chip on it: Ring when every line's ends are wired to each other and the
+// fabric routes the axis' first chip to its last over that closing link (its first hop there differs from its first hop
+// to the second chip), else Linear (always for 2 chips); none for an axis of one chip. Read from the fabric's routes,
+// not its torus flags: a view axis need not be the fabric axis of the same index (the LoudBox's 4x2 view is folded: its
+// axis 0 is the fabric's X). The wiring check keeps a submesh of a torus linear: there the shortest route to the far
+// end can wrap through chips outside it.
 AxisTopologies axis_topologies(tt::tt_metal::distributed::MeshDevice* mesh_device) {
     AxisTopologies topologies;
-    const auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh_device);
+    const auto& shape = mesh_device->shape();
     for (uint32_t axis = 0; axis < topologies.size(); ++axis) {
-        if (mesh_device->shape()[axis] >= 2) {
-            topologies[axis] = ttnn::ccl::get_axis_topology(*mesh_device, fabric_config, axis);
+        const uint32_t n = shape[axis];
+        if (n < 2) {
+            continue;
+        }
+        topologies[axis] = tt::tt_fabric::Topology::Linear;
+        if (n == 2) {
+            continue;
+        }
+        auto along = [&](uint32_t i) {
+            return mesh_device->get_fabric_node_id(axis == 0 ? MeshCoordinate(i, 0) : MeshCoordinate(0, i));
+        };
+        const auto to_second = tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, along(0), along(1));
+        const auto to_last = tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, along(0), along(n - 1));
+        if (to_second.has_value() && to_last.has_value() && *to_second != *to_last &&
+            ttnn::ccl::is_axis_wrap_wired(*mesh_device, axis)) {
+            topologies[axis] = tt::tt_fabric::Topology::Ring;
         }
     }
     return topologies;
@@ -96,6 +130,10 @@ std::string chip_directions(
                 continue;
             }
             const auto neighbor_node = mesh_device->get_fabric_node_id(*neighbor);
+            // a view edge must be one fabric link: the kernels count a step to a neighbour as one hop
+            if (!tt::tt_fabric::are_intra_mesh_neighbors(*mesh_device, my_node, neighbor_node)) {
+                return fmt::format("chip {} is not wired to its neighbour {}", coord, *neighbor);
+            }
             // The fabric's forwarding direction to the neighbour, the one get_forwarding_link_indices takes the links
             // from, so a channel's label and its links name the same direction even where two chips are wired in
             // more than one.

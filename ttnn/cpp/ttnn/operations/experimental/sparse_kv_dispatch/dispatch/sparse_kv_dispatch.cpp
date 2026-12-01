@@ -73,14 +73,15 @@ bool is_sparse_kv_dispatch_supported(
         }
     }
     if (num_links < 1 || num_links > 2 || shape.mesh_size() > kPlanTableMaxDevices ||
-        !stripe_chunk_ok(stripe_chunk, max_rows) || !plan_fits(mesh_device, max_rows)) {
+        !stripe_chunk_ok(stripe_chunk, max_rows) || !plan_word_ranks_fit(shape.mesh_size(), stripe_chunk, max_rows) ||
+        !plan_fits(mesh_device, max_rows)) {
         return false;
     }
     if (shape.dims() != 2 || shape[0] < 2 || shape[1] < 2 || shape[0] > 8 || shape[1] > 8) {
         return false;
     }
     const uint32_t n = shape.mesh_size();
-    if (max_rows % (n * stripe_chunk) != 0 || max_rows > kMaxRows) {
+    if (max_rows % (uint64_t{n} * stripe_chunk) != 0 || max_rows > kMaxRows) {
         return false;
     }
     // the kernels' class, worker and producer limits for the K the whole grid gets: the worst case (a smaller grid's K
