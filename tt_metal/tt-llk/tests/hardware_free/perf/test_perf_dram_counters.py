@@ -199,6 +199,7 @@ def test_controller_commands_add_over_channels(tmp_path):
     )
     assert first.channels[3] == {"WR_AP_CMD": 170, "ACT_CMD": 10}
     assert first.wrapped and not second.wrapped
+    assert not first.preempted and not second.preempted
     assert first.command_bytes == (1166 + 878) * first.bytes_per_command
     assert first.row_hit_rate == pytest.approx(1 - 793 / 2044)
     assert second.read_commands == 8 and second.row_hit_rate == 1.0
@@ -214,3 +215,13 @@ def test_controller_log_is_printed_when_present(tmp_path, capsys):
     )
     assert dram_counters.main([str(tmp_path), "--no-idle"]) == 0
     assert "rd_cmds" in capsys.readouterr().out
+
+
+def test_a_preempted_controller_window_is_flagged(tmp_path):
+    (tmp_path / "dram_controller.csv").write_text(
+        CONTROLLER_HEADER + "0,9,0,64,5000,0,17,12,RD_CMD,5\n"
+    )
+    (p,) = dram_counters.per_program_controller(
+        dram_counters.read_controller(tmp_path / "dram_controller.csv")
+    )
+    assert p.preempted and not p.wrapped

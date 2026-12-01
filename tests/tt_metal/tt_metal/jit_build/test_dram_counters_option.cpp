@@ -291,6 +291,20 @@ TEST_F(PrivateFileTest, AFileOthersCanWriteOrThatIsTooLongIsNotTrusted) {
     EXPECT_FALSE(read_private_file(dir_ / "a", 16).has_value());
 }
 
+TEST(DramCountersController, OnlyTheGatingBitsAreHandedBack) {
+    const auto l = *controller_layout(dc::Arch::BLACKHOLE);
+    const uint32_t saved = l.axi_reset_bits | l.axi_dynamic_gate_bits;
+    const uint32_t firmware_bit = 1u << 8;
+    EXPECT_EQ(axi_control_to_restore(saved, l.axi_reset_bits | firmware_bit, l), saved | firmware_bit);
+    EXPECT_EQ(axi_control_to_restore(saved, l.axi_reset_bits, l), saved);
+}
+
+TEST(DramCountersController, AnyIntervalButTheCapturesBelongsToTheFirmware) {
+    EXPECT_TRUE(capture_owns_interval(CONTROLLER_INTERVAL));
+    EXPECT_TRUE(capture_owns_interval(0));
+    EXPECT_FALSE(capture_owns_interval(12345u));
+}
+
 TEST(DramCountersIdleFit, ConstantRateRecoversBothTerms) {
     // 5 words per snapshot pair plus 1000 words per second, sampled over 1 ms and 21 ms windows.
     const IdleFit fit = fit_idle(5.0 + 1.0, 0.001, 5.0 + 21.0, 0.021);
