@@ -36,8 +36,11 @@ from .encoder_minimax_h3 import MiniMaxH3DistributedFrameGroupNorm
 
 CHANNELS = 640
 NORM_EPS = 1e-5  # the file's GroupNorm(32, C) default; the H3 VAE's own norms use 1e-6
+DTYPE = ttnn.bfloat16
 BLOCKING = (64, 128, 1, 8, 4)  # C_in, C_out, T, H, W blocks of a 640 -> 640 conv
-FAST_BLOCKING = (128, 128, 1, 4, 8)  # 2.7 times the conv speed at the target size; not tried at the input size
+FAST_BLOCKING = (128, 128, 1, 4, 8)  # the same conv at the target size
+IN_BLOCKING, OUT_BLOCKING = (32, 128, 1, 8, 4), (640, 32, 1, 8, 8)  # conv_in, conv_out
+OCTAVES = 16  # of the scale embedding
 BLOCKS = 12  # residual blocks a size
 LATENT_CHANNELS, PADDED_CHANNELS = 24, 32  # conv3d takes channels in 32s: the latent travels with 8 zero channels
 # Every residual block's prefix: (the file's, ours).
@@ -102,7 +105,7 @@ def scale_norms(file_state: dict[str, torch.Tensor], scale_h: float, scale_w: fl
     def linear(x, name):
         return F.linear(x, sd[name + ".weight"], sd[name + ".bias"])
 
-    octaves = 2.0 ** torch.arange(16)
+    octaves = 2.0 ** torch.arange(OCTAVES)
     emb = torch.cat([fn(s * octaves) for s in (scale_h, scale_w, 0.0) for fn in (torch.sin, torch.cos)])
     emb = F.silu(linear(F.silu(linear(emb, "resizer.embed.linear.0")), "resizer.embed.linear.2"))
     out = {}
@@ -128,29 +131,28 @@ class ZeroPadConv(Module):
     the rows while ``whole_rows`` is set.
     """
 
-    def __init__(self, c_in, c_out, kernel, *, mesh_device, ccl_manager, dtype, blocking=BLOCKING):
+    def __init__(self, c_in, c_out, kernel, *, mesh_device, ccl_manager, blocking=BLOCKING):
         super().__init__()
-        self.kernel, self.c_out, self.dtype, self.whole_rows = tuple(kernel), c_out, dtype, False
+        self.kernel, self.c_out, self.whole_rows = tuple(kernel), c_out, False
         self.mesh_device, self.ccl_manager = mesh_device, ccl_manager
         blocks = dict(zip(("C_in_block", "C_out_block", "T_out_block", "H_out_block", "W_out_block"), blocking))
         grid = mesh_device.compute_with_storage_grid_size()
         self.config = ttnn.Conv3dConfig(
-            weights_dtype=dtype, output_layout=ttnn.ROW_MAJOR_LAYOUT, compute_with_storage_grid_size=grid, **blocks
+            weights_dtype=DTYPE, output_layout=ttnn.ROW_MAJOR_LAYOUT, compute_with_storage_grid_size=grid, **blocks
         )
-        fidelity = ttnn.MathFidelity.HiFi4 if dtype == ttnn.float32 else ttnn.MathFidelity.HiFi2
         self.compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=fidelity,
+            math_fidelity=ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
         rows = math.prod(self.kernel) * c_in
-        self.weight = Parameter(total_shape=[rows, c_out], device=mesh_device, pad_value=0, dtype=dtype)
-        self.bias = Parameter(total_shape=[1, c_out], device=mesh_device, pad_value=0, dtype=dtype)
+        self.weight = Parameter(total_shape=[rows, c_out], device=mesh_device, pad_value=0, dtype=DTYPE)
+        self.bias = Parameter(total_shape=[1, c_out], device=mesh_device, pad_value=0, dtype=DTYPE)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
-        weight = ttnn.from_torch(state["weight"], dtype=self.dtype, pad_value=0)
+        weight = ttnn.from_torch(state["weight"], dtype=DTYPE, pad_value=0)
         prepared = ttnn.experimental.prepare_conv3d_weights(
             weight_tensor=weight, C_in_block=self.config.C_in_block, device=self.mesh_device
         )
@@ -170,7 +172,7 @@ class ZeroPadConv(Module):
             stride=(1, 1, 1),
             padding=(0, own_rows, self.kernel[2] // 2),
             padding_mode="zeros",
-            dtype=self.dtype,
+            dtype=DTYPE,
             compute_kernel_config=self.compute,
         )
 
@@ -179,10 +181,10 @@ class FrameNorm(MiniMaxH3DistributedFrameGroupNorm):
     """GroupNorm(32, 640) per frame over the rows of all four chips of a mesh column. Its buffers fit any size:
     ``bind`` sets a chip's (T, H, W) for the calls that follow, and over how many chips a frame's rows are spread."""
 
-    def __init__(self, *, mesh_device, ccl_manager, dtype, **_):
+    def __init__(self, *, mesh_device, ccl_manager, **_):
         rows = tuple(mesh_device.shape)[0]
         kw = {"mesh_device": mesh_device, "spatial_factor": rows, "cluster_axis": 0, "ccl_manager": ccl_manager}
-        super().__init__(CHANNELS, num_frames=1, height=1, width=1, dtype=dtype, **kw)
+        super().__init__(CHANNELS, num_frames=1, height=1, width=1, dtype=DTYPE, **kw)
         self.eps = NORM_EPS
 
     def bind(self, shape, chips) -> None:
@@ -219,18 +221,18 @@ class LatentUpscaler(Module):
     """The whole net. ``forward`` takes the normalised latent ``(1, 24, T, h, w)`` on the host and the target
     ``(H, W)`` and returns ``(1, 24, T, H, W)``; T must split over the mesh columns and H over its rows."""
 
-    def __init__(self, path, *, mesh_device, dtype=ttnn.bfloat16):
+    def __init__(self, path, *, mesh_device):
         super().__init__()
-        self.mesh_device, self.dtype, self._scale = mesh_device, dtype, None
+        self.mesh_device, self._scale = mesh_device, None
         self.ccl_manager = CCLManager(mesh_device=mesh_device, topology=ttnn.Topology.Linear)
-        kw = {"mesh_device": mesh_device, "ccl_manager": self.ccl_manager, "dtype": dtype}
-        self.conv_in = ZeroPadConv(PADDED_CHANNELS, CHANNELS, (1, 3, 3), blocking=(32, 128, 1, 8, 4), **kw)
+        kw = {"mesh_device": mesh_device, "ccl_manager": self.ccl_manager}
+        self.conv_in = ZeroPadConv(PADDED_CHANNELS, CHANNELS, (1, 3, 3), blocking=IN_BLOCKING, **kw)
         self.in_blocks = ModuleList(Block(**kw) for _ in range(BLOCKS))
         self.in_temporal = Temporal(**kw)
         self.out_blocks = ModuleList(Block(blocking=FAST_BLOCKING, **kw) for _ in range(BLOCKS))
         self.out_temporal = Temporal(**kw)
         self.norm_out = FrameNorm(**kw)
-        self.conv_out = ZeroPadConv(CHANNELS, PADDED_CHANNELS, (1, 3, 3), blocking=(640, 32, 1, 8, 8), **kw)
+        self.conv_out = ZeroPadConv(CHANNELS, PADDED_CHANNELS, (1, 3, 3), blocking=OUT_BLOCKING, **kw)
         self.matmul = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
         )
@@ -272,7 +274,7 @@ class LatentUpscaler(Module):
             chips = tuple(mesh.shape)[0]
             to_rows = bilinear(rows * chips, h).reshape(chips, 1, rows, h).expand(-1, t, -1, -1).contiguous()
             mapper = ttnn.ShardTensor2dMesh(mesh, dims=(0, None), mesh_shape=tuple(mesh.shape))  # a matrix a mesh row
-            kw = {"dtype": self.dtype, "layout": ttnn.TILE_LAYOUT, "device": mesh, "mesh_mapper": mapper}
+            kw = {"dtype": DTYPE, "layout": ttnn.TILE_LAYOUT, "device": mesh, "mesh_mapper": mapper}
             to_rows = ttnn.from_torch(to_rows, **kw)
         else:
             x = _halo(self.ccl_manager, x, 2, 0, 1, "replicate")
@@ -280,7 +282,7 @@ class LatentUpscaler(Module):
         passes = ((to_rows, (1, t, x.shape[2], w * CHANNELS)), (bilinear(columns, w), (1, t * rows, w, CHANNELS)))
         for matrix, shape in passes:
             if isinstance(matrix, torch.Tensor):
-                matrix = self._replicated(matrix.expand(1, shape[1], *matrix.shape), self.dtype)
+                matrix = self._replicated(matrix.expand(1, shape[1], *matrix.shape), DTYPE)
             x = ttnn.to_layout(ttnn.reshape(x, shape), ttnn.TILE_LAYOUT)
             x = ttnn.to_layout(ttnn.matmul(matrix, x, compute_kernel_config=self.matmul), ttnn.ROW_MAJOR_LAYOUT)
         return ttnn.reshape(x, (1, t, rows, columns, CHANNELS))
@@ -299,9 +301,9 @@ class LatentUpscaler(Module):
         x = F.pad(latent[0].permute(1, 2, 3, 0).float(), (0, PADDED_CHANNELS - LATENT_CHANNELS))[None].contiguous()
         # rows over the rows of chips (whole: all of them on each), frames over the columns
         mapper = ttnn.ShardTensor2dMesh(mesh, dims=(None if whole else 2, 1), mesh_shape=(rows, cols))
-        x = ttnn.from_torch(x, dtype=self.dtype, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
+        x = ttnn.from_torch(x, dtype=DTYPE, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
         x = self._stage(self.conv_in(x), self.in_blocks, self.in_temporal)
         x = self._stage(self.resize(x, low, high, whole), self.out_blocks, self.out_temporal)
-        chips = ttnn.get_device_tensors(self.conv_out(self.norm_out(x, fuse_silu=True)))
-        strips = [torch.cat([ttnn.to_torch(chips[i * cols + j]) for j in range(cols)], dim=1) for i in range(rows)]
-        return torch.cat(strips, dim=2)[0, ..., :LATENT_CHANNELS].permute(3, 0, 1, 2)[None].float()
+        out = self.conv_out(self.norm_out(x, fuse_silu=True))
+        composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(rows, cols), dims=(2, 1))
+        return ttnn.to_torch(out, mesh_composer=composer)[0, ..., :LATENT_CHANNELS].permute(3, 0, 1, 2)[None].float()
