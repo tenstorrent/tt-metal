@@ -18,6 +18,7 @@ Tensor group_norm(
     const std::optional<DeviceComputeKernelConfig>& /*compute_kernel_config*/,
     const std::optional<Tensor>& output_tensor) {
     namespace gn = operations::normalization::group_norm;
+    TT_FATAL(num_groups > 0, "num_groups must be greater than 0");
     // The support contract is checked before the output is allocated; the plan is solved in the program key.
     auto params = gn::check_support(input_tensor, num_groups, weight, bias, epsilon, inplace, memory_config);
     TT_FATAL(
