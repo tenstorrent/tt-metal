@@ -14,6 +14,10 @@ when the mesh shape or ``device_params`` change, before a test that opens a sing
 ``device`` fixture, and after any failed test, so a test that leaves the device in an unknown state is
 followed by a fresh open and a fresh build. Host weights from ``cached_host`` hold no device state and
 stay for the whole session.
+
+The variable is supported only for pytest runs limited to opted-in folders. The hooks act only on items
+under an opted-in conftest, so in a broader run a test outside those folders can open a device while the
+reused mesh is still held, and that open crashes.
 """
 
 import json
