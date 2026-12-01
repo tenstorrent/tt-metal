@@ -1,0 +1,6 @@
+RUN {"chunks": 6, "consumer": "copy", "thp": "host", "decodes": 5, "wave_ms": 80.0, "write_ms": 300.0, "gap_s": 2.0, "frames": 107, "out_mb": 158.0}
+DECODE {"decode": 0, "blend_s": 0.0677, "consumer_s": 0.7455, "decode_s": 1.6439, "minflt": 40455, "majflt": 0, "system_s": 2.431, "thp_mb": 292, "load1": 48.3, "out_sha": "1e3f84978dd3cf7c", "seen_sha": "1e3f84978dd3cf7c"}
+DECODE {"decode": 1, "blend_s": 0.0001, "consumer_s": 0.028, "decode_s": 0.5212, "minflt": 2047, "majflt": 0, "system_s": 0.014, "thp_mb": 316, "load1": 47.1, "out_sha": "f5172fc51e8cb1aa", "seen_sha": "f5172fc51e8cb1aa"}
+DECODE {"decode": 2, "blend_s": 0.1368, "consumer_s": 0.4078, "decode_s": 0.6592, "minflt": 1721, "majflt": 0, "system_s": 0.38, "thp_mb": 316, "load1": 47.1, "out_sha": "8385c808a777a276", "seen_sha": "8385c808a777a276"}
+DECODE {"decode": 3, "blend_s": 0.0001, "consumer_s": 0.0241, "decode_s": 0.5105, "minflt": 1721, "majflt": 0, "system_s": 0.007, "thp_mb": 316, "load1": 48.0, "out_sha": "1e3f84978dd3cf7c", "seen_sha": "1e3f84978dd3cf7c"}
+DECODE {"decode": 4, "blend_s": 0.0001, "consumer_s": 0.0289, "decode_s": 0.5436, "minflt": 1721, "majflt": 0, "system_s": 0.014, "thp_mb": 316, "load1": 47.2, "out_sha": "f5172fc51e8cb1aa", "seen_sha": "f5172fc51e8cb1aa"}
