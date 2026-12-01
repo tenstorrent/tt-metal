@@ -1,0 +1,61 @@
+{
+ "used": [
+  {
+   "id": "DS41-438",
+   "how": "the engine's contiguous send is link-bound at ~31 GB/s: used as the K = max reference and the 'compacted' fetch rate estimate",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-441",
+   "how": "unicast vs multicast link load: per-chip fetch chosen over a per-segment multicast (segment unions 4-9x the rows)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-437",
+   "how": "small quanta collapse the rate (per-destination bubbles): the rate probe drains a whole piece (no regions) so K alone changes",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the fabric's packet-rate limit for small payloads (now DS41-443): ~8 k packets/ms a chip, which decides any index-driven / scattered-row send"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no kernel, fork or weight touched; the K = 1 probe edits a table word of the existing op at test time only (tests/perf/test_ix1_send_rate.py)"
+  },
+  {
+   "id": "OV-110",
+   "answer": "done",
+   "evidence": "the prediction counts the host launches an index-driven fetch adds (1-2 a chunk, ~0.25-0.35 ms each per OV-110) next to the device gain; nothing built, so host time a chunk is unchanged (results/IX.1_report.md section 3)"
+  }
+ ],
+ "cited_only": [
+  "DS41-443"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IX.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-01T23:46:03",
+  "head": "f71d28d1a14",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IX.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/ix1_union_study.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix1_send_rate.py"
+  ]
+ }
+}

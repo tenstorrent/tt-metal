@@ -1602,3 +1602,32 @@
   orchestrator's). Not forced: the gate ran the same units on this code.
 - pre-commit: clean on the changed files except check-models-do-not-import-tests (repo-wide; untouched files, as at
   P1.Z).
+
+## IX.1 (perf, attempt 1, 2026-12-01): index first, then gather only what is needed (layer 2), steps 1-2 only
+- Expected saving per chunk (written before any device work, from GE.1's report): at most the source-2 drains at
+  layer 2's deadline, ~2.0 ms device at 4x2k 1M and <= 1.3 at 786k, ~0 below 655k (GE.1 off, GH.1's exposure there is
+  key pieces). Minus a serial fetch after layer 2's top-k (union rows / send rate) and a request exchange (~0.1-0.2 ms),
+  plus host: 1-2 more launches a chunk (~0.3-0.6 ms, OV-110). Decide from steps 1-2 before building anything.
+- Step 1 (CPU, no device, no model: the golden's top-k answers it): tests/perf/ix1_union_study.py on the s56320
+  golden's topk_idx (layers 2 / 8 / 14, 28k-row histories), power-law fit U = c H^a per 256-query block, scaled to
+  131k-512k rows. Layer 2, per chip at 1M: 6.0-7.5 % of the history (bounds 1.6-29.5 %); per 8-chip segment 31 %; the
+  newest 27 % of the history (where GE.1's un-arrived remainder is: owners send local rows in global order) 15 %.
+  Layer 8: 12-13.5 % (segment 54 %); layer 14: 5.5-6 % (31 %). Strong clustering (a = 0.45-0.61).
+- Step 2 (mesh only, resident runner, 0 opens; no full load needed: the rate is a property of the fabric send, not of
+  the model): tests/perf/test_ix1_send_rate.py, the gather engine with K (pages a packet) forced to 1 = an index-driven
+  send's per-row cost. K = 1: 8.4 k rows/ms a chip (2.7 GB/s); K = max: 99.7 k (31.9 GB/s); K = 2 / 4: 16.2 k / 28.4 k
+  rows/ms (a 4-chunk scatter-write ceiling). Packet-rate bound (DS41-443). Beside top-k / matmul stand-ins: same rate,
+  compute +2.1-2.6 %.
+- Decision: (A) / (B) NOT built. The specified send (selected rows one a packet to their table rows) needs 3.7-4.6 ms
+  at 1M for (A) and 2.5-3.4 ms for (B), against ~2.0 ms removable: a loss at every rung. A 4-chunk scatter write would
+  at best be +0.5-1.1 ms at 1M (inside the ~1 ms wall noise), ~0 at 786k. Only compaction (rows packed into full
+  payloads into a compact staging table + an on-device id remap for sparse_sdpa of layers 2-7; three new native ops)
+  predicts +1.3-1.6 ms device at 1M / +0.6-0.8 at 786k: sized in results/IX.1_report.md section 3 for the owner.
+- No model code, setting or switch changed; no orchestrator A/B (ab_mode none; nothing to switch). Rule 20: no
+  per-chunk value touched (tests only).
+- Gotchas: the s56320 golden's topk_idx_cache_layer_{2,8,14} hold every position's selection ([56320, 512], ratio-2
+  compressed rows, -1 = none): enough for union studies without running anything. The engine's piece words can be
+  edited after Engine.piece (w[W_K]) for rate probes; outputs stay byte-equal for every K.
+- Re-run: report section 4; gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IX.1 --spec $BRINGUP_SPEC
+  --check`.
+- Gate (`gate IX.1 --check`, after the hooks): PASS (cross_branch_mismatch_8192 0, no_rebuild all 1 / 0 builds, determinism 0). `orchestrator measure --task IX.1` not run: ab_mode none and no switch (nothing built).
