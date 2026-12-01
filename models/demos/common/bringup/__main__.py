@@ -146,6 +146,15 @@ def cmd_validate(a):
     return 1 if errs else 0
 
 
+@command("archive-tasks", "move passed tasks from tasks.yaml into tasks.archive/ chunks (F313: the 500 KB limit)")
+def cmd_archive_tasks(a):
+    spec, led = load(a)
+    moved = led.archive_tasks()
+    size = led.tasks_path.stat().st_size // 1024 if led.tasks_path.exists() else 0
+    print(f"archived {len(moved)} passed tasks into {led.archive_dir}; tasks.yaml now {size} KB")
+    return 0
+
+
 def one_load_queued(spec, led) -> list[str]:
     """F283 (owner 2026-11-19): a task not yet passed whose gate would load the model more than once (core/gate)."""
     from models.demos.common.bringup.core.gate import one_load_errors

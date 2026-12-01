@@ -210,8 +210,6 @@ def table(res: dict, top: int = 15) -> str:
 
 
 def main(argv=None) -> int:
-    import yaml
-
     from models.demos.common.bringup.core.gate import run_name
     from models.demos.common.bringup.core.ledger import Ledger
     from models.demos.common.bringup.core.spec import Spec
@@ -223,7 +221,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     spec = Spec.load(a.spec)
     run_dir = spec.run_dir(a.run or run_name(Ledger(spec.ledger_dir)))
-    tasks = {t["id"]: t for t in (yaml.safe_load((spec.ledger_dir / "tasks.yaml").read_text()) or {}).get("tasks", [])}
+    tasks = Ledger(spec.ledger_dir).tasks()  # F313: tasks.yaml + tasks.archive/
     res = breakdown(spec.ledger_dir, run_dir, tasks)
     out = run_dir / "timing.json"
     out.write_text(json.dumps({k: v for k, v in res.items() if k != "agents"}, indent=1) + "\n")

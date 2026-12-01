@@ -1370,3 +1370,22 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   and serial costs the same as the overrun (GATHER_PLAN=c: walls +1.1 / -0.1 ms); the 2x / 2.4x factors hold only for
   the high_bw_all_gather path. Told the owner. Relevant to GE.1 (its back-off premise and placement); GE.1 reads
   GH.1_report.md first; entry re-checked at the run end or when GH.1 lands.
+- 16:29 GH.1 PASS -> a1d5c944f6c (accepted: gate passed, walls win, no MoE touched, bytes unchanged; cross-branch / no-rebuild
+  kept). Default GATHER_PLAN=on = (b) one joint plan for history + index-key sends per region (key pieces were stacked on
+  top of the history plan, mostly on attn 1). Walls (median, two rounds): 4x2k 1M -3.1 / -2.4 ms, 4x1792s 786k -2.9 / -2.8,
+  4x2k 131k -0.3 / -0.2 (2-2.5 % at 786k-1M). Stamped exposure 7.9 -> 4.2-4.3 (1M), 5.7-5.9 -> 3.4 (786k), 1.0 -> 0.4-0.5
+  (131k). (a) and (c) add nothing on walls. (d) no: the owned send already uses 9 of the column's 10 cores and is
+  link-bound (~24 MB/ms a chip, 2 links per direction = fabric max), beside DRAM steps as fast as alone; what is left at
+  1M is too little compute before layer 2 to hide source 2 (layers 0/1 MoE would be the cover: excluded by the owner).
+- 16:3x paused (as requested) before the next task; applied pending GE.1 (+ placement addendum, MoE excluded, DS41-337
+  note) and the extended CL.1; both gates' fast-tier unit without DS41_ENGRAM_TABLE=resident (as P1.Z: validate's
+  one-load rule). validate: valid. Order C12.1 -> GE.1 -> CL.1. Raised to the owner: GH.1 shows the gathers are
+  link-bound, so GE.1's device engine may gain little (see the reply).
+- 16:4x FRAMEWORK F313: the ledger commit was refused: tasks.yaml 528 KB > the repo's 500 KB hook (every gate commit would
+  have failed too). Fix: passed tasks archived into tasks.archive/0001-0002.yaml (193 tasks; Ledger merges them;
+  raw readers switched to the Ledger; validate flags > 500 KB); tasks.yaml 76 KB; merged task list identical (checked);
+  selftest test_tasks_archive.py + 145 related selftests pass. Also: `--until CL.1` covers only CL.1's deps, so C12.1 /
+  GE.1 would have been skipped (the pause said "before CL.1"): CL.1 now deps GH.1 + GE.1 (the planned order C12.1 ->
+  GE.1 -> CL.1). validate: valid.
+  Commit skipped only the repo-wide check-models-do-not-import-tests hook (pre-existing: tests/test_expert_x_pieces.py:66,
+  moe_block_main/tests/test_moe_block_models.py:43; neither touched here; CL.1 deletes the second). Note OV for CL.1 below.

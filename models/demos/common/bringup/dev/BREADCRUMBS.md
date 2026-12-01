@@ -3037,3 +3037,15 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
   task's last PASS, skips the precheck; the agent starts with the hang. Selftest:
   test_cpu_perf_task.py::test_a_hung_gate_is_not_rerun_before_an_agent. (The overseer should also set an aborted
   attempt's work aside before a resume; done by hand for WB.1: branch wip/wb1-xmcast.)
+
+## F313 (2026-12-01, DeepSeek-V4.1 GE.1 / CL.1): tasks.yaml is archived below the 500 KB limit too
+- Symptom: tasks.yaml reached 528 KB (galaxy_8x4-full, 196 tasks); the repo's large-file hook refused the ledger
+  commit, and every gate commit would have failed the same way (gate.stage_paths stages tasks.yaml).
+- Fix: passed tasks move unchanged into `tasks.archive/NNNN.yaml` chunks (each below chunked.CHUNK_BYTES):
+  `python -m models.demos.common.bringup archive-tasks --spec S`. `Ledger.load_spec()` returns archived + live tasks as
+  one list; `write_tasks()` writes each task back to the file that holds it (an archive file only when one of its tasks
+  changed; new tasks go to tasks.yaml); `record_paths()` includes the archive files, so gate commits stage them;
+  `validate` names any tasks file over 500 KB. The raw tasks.yaml readers now go through the Ledger (overseer fix,
+  timing, orchestrator _place_fixes, runs freeze re-hash). Not covered: prior_work's search of OTHER branches' ledgers
+  (git show of their tasks.yaml) misses their archives.
+- Selftest: selftest/test_tasks_archive.py (round trip, chunk size, write-back placement, validate, duplicate ids).

@@ -2925,7 +2925,7 @@ def _place_fixes(orch: Orchestrator) -> bool:
     jobs = OV.take_fixes(orch.spec.ledger_dir)
     if not jobs:
         return False
-    spec = yaml.safe_load(orch.led.tasks_path.read_text())
+    spec = orch.led.load_spec()  # F313: tasks.yaml + tasks.archive/
     tasks = {t["id"]: t for t in spec["tasks"]}
     for job in jobs:
         first = _first_open(orch)

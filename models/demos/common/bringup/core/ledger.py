@@ -162,8 +162,36 @@ class Ledger:
         self.side_store = ChunkedJson(self.dir / "history_state.json", indent=None, merge_fields=("agent_runs",))
 
     # ---- tasks
+    # F313 (2026-12-01, DeepSeek-V4.1 GE.1 / CL.1): tasks.yaml grows with every task too and passed the repo's 500 KB
+    # hook (528 KB), so no commit of the ledger went through. Passed tasks move, unchanged, into chunk files
+    # tasks.archive/NNNN.yaml (each below core/chunked.CHUNK_BYTES; `archive-tasks`); load_spec() returns the archived
+    # tasks first, then tasks.yaml's, in one list, and write_tasks() puts every task back into the file that holds it
+    # (an archive file is rewritten only when one of its tasks changed). Read and write tasks only through Ledger.
+    @property
+    def archive_dir(self) -> Path:
+        return self.dir / "tasks.archive"
+
+    def archive_files(self) -> list[Path]:
+        return sorted(self.archive_dir.glob("*.yaml")) if self.archive_dir.is_dir() else []
+
+    def _archived(self) -> list[tuple[Path, list[dict]]]:
+        out = []
+        for f in self.archive_files():
+            data = yaml.safe_load(f.read_text()) or {}
+            out.append((f, list(data.get("tasks", []) if isinstance(data, dict) else data)))
+        return out
+
+    def load_live_spec(self) -> dict:
+        """tasks.yaml alone (without the archive)."""
+        return (yaml.safe_load(self.tasks_path.read_text()) or {}) if self.tasks_path.exists() else {"tasks": []}
+
     def load_spec(self) -> dict:
-        return yaml.safe_load(self.tasks_path.read_text()) or {} if self.tasks_path.exists() else {"tasks": []}
+        spec = self.load_live_spec()
+        archived = [t for _, ts in self._archived() for t in ts]
+        if archived:
+            spec = dict(spec)
+            spec["tasks"] = archived + list(spec.get("tasks") or [])
+        return spec
 
     def tasks(self) -> dict[str, dict]:
         out = {}
@@ -179,12 +207,53 @@ class Ledger:
             raise LedgerError(f"unknown task {tid}")
         return tasks[tid]
 
+    @staticmethod
+    def _write_yaml(path: Path, data) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(yaml.safe_dump(data, sort_keys=False, width=120))
+        tmp.replace(path)
+
     def write_tasks(self, spec: dict) -> None:
+        """F313: every task goes back to the file that holds it (archive chunk or tasks.yaml); new tasks to tasks.yaml."""
         with self.locked():
-            self.tasks_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.tasks_path.with_suffix(".tmp")
-            tmp.write_text(yaml.safe_dump(spec, sort_keys=False, width=120))
-            tmp.replace(self.tasks_path)
+            archived = self._archived()
+            where = {t["id"]: i for i, (_, ts) in enumerate(archived) for t in ts}
+            by_id = {t["id"]: t for t in spec.get("tasks") or []}
+            for i, (f, ts) in enumerate(archived):
+                new = [by_id[t["id"]] for t in ts if t["id"] in by_id]
+                if new != ts:
+                    self._write_yaml(f, {"tasks": new})
+            live = dict(spec)
+            live["tasks"] = [t for t in spec.get("tasks") or [] if t["id"] not in where]
+            self._write_yaml(self.tasks_path, live)
+
+    def archive_tasks(self, statuses=("PASS",)) -> list[str]:
+        """F313: move every task whose status is in `statuses` from tasks.yaml into new archive chunks (each below
+        CHUNK_BYTES), keeping their order. Returns the moved ids. Nothing else changes: load_spec() is the same list
+        (archived tasks first; a passed task's place in the list does not matter to the runner)."""
+        from models.demos.common.bringup.core.chunked import CHUNK_BYTES
+
+        with self.locked():
+            state = self.state() if self.state_store.exists() else {}
+            live = self.load_live_spec()
+            move = [t for t in live.get("tasks") or [] if (state.get(t["id"]) or {}).get("status") in statuses]
+            if not move:
+                return []
+            n = len(self.archive_files())
+            chunks, cur = [], []
+            for t in move:
+                if cur and len(yaml.safe_dump({"tasks": cur + [t]}, sort_keys=False, width=120)) > CHUNK_BYTES:
+                    chunks.append(cur)
+                    cur = []
+                cur.append(t)
+            chunks.append(cur)
+            for k, ch in enumerate(chunks):
+                self._write_yaml(self.archive_dir / f"{n + k + 1:04d}.yaml", {"tasks": ch})
+            ids = {t["id"] for t in move}
+            live["tasks"] = [t for t in live.get("tasks") or [] if t["id"] not in ids]
+            self._write_yaml(self.tasks_path, live)
+            return [t["id"] for t in move]
 
     def update_task_def(self, tid: str, **fields) -> None:
         """Change fields of one task in tasks.yaml (used by freeze)."""
@@ -199,6 +268,14 @@ class Ledger:
 
     def validate(self) -> list[str]:
         errs = []
+        from models.demos.common.bringup.core.chunked import REPO_LIMIT_BYTES
+
+        for f in [self.tasks_path, *self.archive_files()]:  # F313: the repo's hook refuses the commit otherwise
+            if f.exists() and f.stat().st_size > REPO_LIMIT_BYTES:
+                errs.append(
+                    f"{f.name} is {f.stat().st_size // 1024} KB, over the repo's 500 KB limit: "
+                    "`python -m models.demos.common.bringup archive-tasks --spec <spec>` moves the passed tasks out"
+                )
         try:
             tasks = self.tasks()
         except LedgerError as e:
@@ -308,7 +385,7 @@ class Ledger:
         """F265: what a commit of the ledger's state stages: every store's chunk directory and its old single file
         (the old file's deletion is committed once). history_state is the clone's own record (F180) unless asked."""
         stores = (self.state_store, self.metrics_store) if committed_only else self.stores
-        return [p for st in stores for p in st.paths()]
+        return [p for st in stores for p in st.paths()] + self.archive_files()  # F313: the archived tasks
 
     def migrate(self) -> dict[str, list[Path]]:
         """F265: turn every old single-file store into chunks once, losslessly (ChunkedJson.migrate checks it)."""

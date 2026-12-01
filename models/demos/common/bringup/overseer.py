@@ -481,7 +481,9 @@ def main(argv=None) -> int:
             held = f" (held: {x['hold']})" if x.get("status") == "held" else ""
             print(f"{x['id']} {x.get('status'):6} gate {x.get('gate')}{held} {x['text'][:100]}")
     elif a.cmd == "fix":
-        led_tasks = {t["id"]: t for t in (yaml.safe_load((bdir / "tasks.yaml").read_text()) or {}).get("tasks", [])}
+        from models.demos.common.bringup.core.ledger import Ledger
+
+        led_tasks = Ledger(bdir).tasks()  # F313: tasks.yaml + tasks.archive/
         # F127: a fix changes the model's code even when its gate tasks own no paths (a scripted gate such as X.3)
         # F267: the model's tt/ from the spec (a seeded run's ledger dir is bringup/ledgers/<box>-<mode>, so the ledger
         # dir's parent is not the model dir: FIX.36 got bringup/ledgers/tt)

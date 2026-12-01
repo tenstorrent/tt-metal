@@ -1077,6 +1077,15 @@ notes:
   t: '2026-12-01T13:14:14'
   text: This gate's 5120 ladder is the batching half of the owner's single-request host parity check vs model_bringup's
     MB.P9 ladder (same final code on both branches). Nothing to change unless a unit fails.
+- id: OV-103
+  tasks:
+  - GH.1
+  - GE.1
+  status: open
+  t: '2026-12-01T16:03:56'
+  text: 'OWNER 2026-12-01: do not touch the MoE. Only attention and projections may change: no edit to the MoE block (head
+    / dispatch / experts / combine), its planners, grids, max_grid or its matmul tables; gathers are not planned into MoE
+    regions. If a fix or placement would need an MoE change, stop and report it instead.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

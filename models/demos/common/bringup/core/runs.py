@@ -216,13 +216,12 @@ def rehash_goldens(spec: Spec, ledger: Ledger) -> dict[str, list[str]]:
     """F144: after a G task regenerated a golden (e.g. F128's full-precision target), re-hash only the golden files in
     every task's frozen block, and only when the golden verifies against its own content_hash. Test files keep their
     hashes, so an edited test still fails its gate. Returns {task: [re-hashed paths]}."""
-    import yaml
 
     from models.demos.common.bringup.core.freeze import sha256_file
     from models.demos.common.bringup.reference.golden import Golden
 
     root = Path(spec.golden_root).resolve()
-    data = yaml.safe_load(ledger.tasks_path.read_text())
+    data = ledger.load_spec()  # F313: tasks.yaml + tasks.archive/
     done, checked = {}, {}
     for t in data["tasks"]:
         block = t.get("frozen") or {}
