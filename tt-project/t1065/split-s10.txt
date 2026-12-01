@@ -20,7 +20,7 @@ Control: 3 dense forwards then 1 sparse (ddds, what serving runs), mean of 3 cli
 | rest (between the sections, and the wait for the frames) | 0.05 | 0.04-0.06 |
 | pipeline call, start to frames in hand (the device is busy) | 9.06 | 8.98-9.20 |
 reconcile: the stages sum to 9.06 s; the clip is 9.06 s; the residue is the row `rest`.
-Left out of every mean here, a one-off: ddds c1-s42 took 13.89 s, with 21 programs compiled inside it (prompt encode 5.23 s against 0.42 s steady: +4.81 s). It was the first prompt of its token length in the process; the same prompt in the later arms compiled nothing.
+Left out of every mean here, a one-off: ddds c1-s42 took 13.89 s, with 21 programs compiled inside it (prompt encode 5.23 s against 0.42 s steady): it was the first prompt of its token length in the process; the same clip in the later arms compiled nothing.
 Inside the prompt encode: building the prompt on the host 0.02 s, the vision model's forwards 0.10 s. Inside the frame encode: the encode call 0.14 s.
 After the call, on the host, not in the total: the /v1 export (x264 ultrafast crf 20, no sharpen) 0.27-0.37 s.
 Steady dense forward 1.861 s (forwards 2 and 3); set-up inside forward 1 about 0.12 s.

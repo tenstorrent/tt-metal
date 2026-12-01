@@ -86,6 +86,8 @@ def clips():
     for label in LABELS:
         if not ((out_dir(label) / "done").exists() or os.environ.get("T1065_PARTIAL")):
             continue  # a label whose job has not ended is left alone
+        if label not in os.environ.get("T1065_LABELS", "s10 s4").split():
+            continue  # step4.sh names the labels whose windows are placed
         recs = records(label)
         for arm in MODE:
             for clip in CLIPS + ["chain2-c4-s42"]:

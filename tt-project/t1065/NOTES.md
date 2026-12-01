@@ -1,29 +1,34 @@
-# t1065 notes (stream clip split, dense-steps arms)
+# t1065 notes (state of 19:55 PST 2026-11-30)
 
-- Step 1 (code reading) is posted as a `result:` note (18:5x PST 11-30). The coordinator's update of 19:01 PST: a
-  parallel task builds the per-request switch (`H3_SOL_DENSE_STEPS_JOB`); this task only measures and gives both forms.
-- Job files here: `drive_t1065.py` (driver), `run1065.sh <commit> <s10|s4> [check]`, `blx04-submit.sh`, `spec-s10.txt`,
-  `spec-s4.txt`, `chain1065.sh` (launched as `ttp detach chain1065 --idle-ok ... -- chain1065.sh 9cf21b09f31b chain1065 2 s10 s4`),
-  `wait1065.sh` (probe: exit 0 once `chain1065.done` exists), `cases.json` (the 4 clips and their start/last frames).
-- Data: `/home/smarton/fasth3/data/t1065/out/9cf21b09f31b-<s10|s4>/` (results.jsonl = clips, events.jsonl = load and
-  audio trace, `<arm>-<clip>.mp4` /v1 export, `frames/<tag>.yuv`, `audio/<tag>.npy`, `batch/run.log`).
-- Arms d3 (ddds, control), d2 (ddss), d1 (dsss) as blocks in one process; clips c4-s42, c4-s43, c1-s42, ca-s6; in s10 one
-  chain clip a block (`<arm>-chain2-c4-s42`: starts on the last decoded frame of `<arm>-c4-s42`, ends on the source's
-  first frame, seed 142).
-- State 19:35 PST 11-30: chain `chain1065` runs detached; its first job is blx04 broker job 787 (s10), queued behind
-  FastH3 job 785 (t1066) and sulphur's job 786. The s4 job follows in the same chain. `chain1065.results` gets one
-  line a job (PST); `chain1065.done` at the end. The chain posts each label's split note itself (`post1065.py`,
-  marker `split-<label>.posted`, text `split-<label>.txt`). A job that failed: `chain1065.off-<label>`; read
-  `out/<..>/batch/run.last.log` (last 20 lines, first error line), fix, relaunch the same detach command.
-- The pass rule is written: `/home/smarton/fasth3/private/streaming/dense-steps/RULE.txt` (19:26 PST 11-30, before any
-  clip was rendered; copy `RULE.txt` here). Never rewrite it.
-- Next (step 4), from tt-project, `PY=/home/smarton/fasth3/tt-metal/python_env/bin/python`, each stage resumes:
-  1. `harness/bin/fasth3-cpu $PY -I t1065/measure1065.py export` (lossless clips, /v1 copies to the page folder)
-  2. `... stills`, look at `t1065/place/<len>-<clip>.png`, write `t1065/windows.json` (`{"10s-c4-s42": [x, y], ...}`, 96x96,
-     fur / feathers / the face, placed on the control still BEFORE any measure), commit it
-  3. `... measure` (about 2 min a 10 s clip), `... bgpairs` then
-     `harness/bin/fasth3-cpu $PY -I t990/bgstab.py --pairs <DEST>/bg-pairs.txt --out <DEST>/bg-rows.jsonl`
-  4. `... vblist` then `ttp detach vb1065 --idle-ok "waits on exabox Slurm jobs" -- tt-project/harness/bin/fasth3-score --list <DEST>/vb-list.txt`
-  5. `... pairs`, `... sheets`; look at the sheets; write `t1065/look.json` (`{"dense2-10s": {"holds": true, "text": "..."}}`)
-  6. `... page` (RESULT.txt, cells.json, index.html with the verdicts by RULE.txt); copy `split-*.txt` beside them.
-  Then the final `result:` note, result.json (`message` = the chat answer, both setting forms), `ttp obligation receipt o350`.
+Task: FastH3 task #1065, the Mystic stream clip's time split (10 s, 4 s) and fewer dense forwards. Nothing lands.
+
+## Done
+- Step 1 (code reading) posted. The per-request switch is FastH3 task #1070's (`H3_SOL_DENSE_STEPS_JOB`): not built here.
+- Step 2, device: blx04 job 787 (s10, 15 clips) and job 790 (s4, 12 clips), both clean. No further device job (2 allowed, 2 used).
+  Output: /home/smarton/fasth3/data/t1065/out/9cf21b09f31b-<s10|s4>/ (results.jsonl, events.jsonl, clips, frames/, audio/).
+- Step 3, split notes posted (s10 19:37 PST, corrected 19:42 PST; s4 19:47 PST). Tables: split-s10.txt, split-s4.txt
+  (regenerated 19:50 PST with the right cause of the 4 s one-offs; the posted s4 note's cause for ddds ca-s6 was wrong).
+  - 10 s: ddds 9.06 s steady (3 clips), ddss saves 0.52 s, dsss 0.95 s. One-off: ddds c1-s42 13.89 s (21 programs in the prompt encode).
+  - 4 s: ddds 3.92 s steady (2 clips), ddss saves 0.03 s (0.10 s in the forwards), dsss 0.22 s. One-offs: ddds c1-s42 4.39 s
+    (21 programs, prompt encode) and ddds ca-s6 9.89 s (20 programs in forwards 1 and 4: its 36757 packed rows run in the
+    36864-row rung, the other clips in the 38912-row rung; it was the first clip of that rung in the process).
+- RULE.txt written 19:26 PST before any clip was rendered. Never rewrite it.
+- Windows placed on the control's frame-100 stills before any measure: windows.json (10 s and 4 s), stills in place/.
+- Lossless exports of all 27 clips: /home/smarton/fasth3/data/t1065/lossless/. /v1 exports: private folder clips/.
+
+## Running (detached, launched 19:51 PST)
+- step4-1065: step4.sh "s10 s4" = measure1065.py export, measure, bgpairs, t990/bgstab.py, pairs, sheets, page. About 45 min.
+  Log state/runs/3875/step4-1065.log; ends with STEP4_OK or STEP4_FAIL <stage>.
+- vb1065: fasth3-score --list /home/smarton/fasth3/private/streaming/dense-steps/vb-list.txt (24 clips, 3 dimensions).
+  Log state/runs/3875/vb1065.log; per-clip logs in the private folder's vb/.
+
+## Next (on the wake)
+1. Check both logs ended clean (STEP4_OK; every vb/*.log has its `VB {json}` line).
+2. Look at the sheets in /home/smarton/fasth3/private/streaming/dense-steps/sheets/ (AI look on stills: say so), write
+   t1065/look.json ({"dense2-10s": {"holds": true, "text": "..."}, ...} for the 4 cells).
+3. `harness/bin/fasth3-cpu $PY -I t1065/measure1065.py page` again: RESULT.txt, cells.json, index.html. Verdict strictly by RULE.txt.
+4. Final `result:` note (one line, PST, links): per arm and length the seconds saved, the quality numbers, pass or miss with
+   the pair count, both setting forms (worker env `H3_SOL_DENSE_STEPS=<n>` today; job switch `H3_SOL_DENSE_STEPS_JOB=<n>`
+   once FastH3 task #1070 has it on ltx-rt). Say the 4 s finding: two rungs at 4 s by prompt length, each needs its warm clip.
+5. result.json (message = the full chat answer; cells split-10s, split-4s, dense2-10s, dense2-4s, dense1-10s, dense1-4s;
+   no_push), tp-commit --check clean, `ttp obligation receipt o350`.

@@ -71,6 +71,26 @@ def stages(r):
     return out
 
 
+def excess(r, ref_recs):
+    """Where a one-off clip's extra time went: its stages more than 0.2 s over the steady mean of the same stage."""
+    short = lambda k: k.split(" (")[0]
+    ref = {}
+    for q in ref_recs:
+        for k, v in stages(q).items():
+            ref.setdefault(short(k), []).append(v)
+    mine = {short(k): v for k, v in stages(r).items()}
+    over = sorted(((v - mean(ref.get(k, [0.0])), k) for k, v in mine.items() if v - mean(ref.get(k, [0.0])) > 0.2), reverse=True)
+    return ", ".join("%s %.2f s against %.2f s steady" % (k, mine[k], mean(ref.get(k, [0.0]))) for _, k in over) or "no stage more than 0.2 s over its steady mean"
+
+
+def why(r, r0):
+    """Why a one-off clip compiled programs: a rung no earlier clip of the process ran in, or a new prompt length."""
+    if r.get("rung") != r0.get("rung"):
+        return "its %s packed rows run in the %s-row rung, the other clips in the %s-row rung: it was the first clip of that rung in the process" % (
+            r.get("packed_rows"), r.get("rung"), r0.get("rung"))
+    return "it was the first prompt of its token length in the process"
+
+
 def rng(values, fmt="%.2f"):
     values = list(values)
     if not values:
@@ -136,8 +156,8 @@ def main():
     out.append("reconcile: the stages sum to %.2f s; the clip is %.2f s; the residue is the row `rest`." % (sum(ctrl.values()), ctrl_total))
     enc = SECTION["encoder"]
     for r in oneoff:
-        out.append("Left out of every mean here, a one-off: %s %s took %.2f s, with %d programs compiled inside it (prompt encode %.2f s against %.2f s steady: +%.2f s). It was the first prompt of its token length in the process; the same prompt in the later arms compiled nothing." % (
-            MODE[r["arm"]], r["clip"], total(r), r["programs_after"] - r["programs_before"], stages(r).get(enc, 0.0), ctrl.get(enc, 0.0), stages(r).get(enc, 0.0) - ctrl.get(enc, 0.0)))
+        out.append("Left out of every mean here, a one-off: %s %s took %.2f s, with %d programs compiled inside it (%s): %s; the same clip in the later arms compiled nothing." % (
+            MODE[r["arm"]], r["clip"], total(r), r["programs_after"] - r["programs_before"], excess(r, base.values()), why(r, r0)))
     parts = [r.get("encode_parts_s", {}) for r in base.values()]
     out.append("Inside the prompt encode: building the prompt on the host %.2f s, the vision model's forwards %.2f s. Inside the frame encode: the encode call %.2f s." % (
         mean(p.get("presentation_s", 0.0) for p in parts), mean(p.get("vision_forward_s", 0.0) for p in parts), mean(p.get("keyframe_encode_s", 0.0) for p in parts)))
@@ -247,8 +267,8 @@ def main():
     if chain:
         note += "Chained second clip (starts on the first clip's last frame): %s. " % ", ".join("%s %.2f s" % (MODE[r["arm"]], total(r)) for r in chain)
     for r in oneoff:
-        note += "Not in these means, a one-off: %s %s took %.2f s because its prompt encode compiled %d programs (%.2f s): the first prompt of its token length in the process. " % (
-            MODE[r["arm"]], r["clip"], total(r), r["programs_after"] - r["programs_before"], stages(r).get(enc, 0.0))
+        note += "Not in these means, a one-off: %s %s took %.2f s with %d programs compiled inside it (%s): %s. " % (
+            MODE[r["arm"]], r["clip"], total(r), r["programs_after"] - r["programs_before"], excess(r, base.values()), why(r, r0))
     note += "Beside: run 3723's record 8.70 s (10 s, start frame only, 0.52 s a dense forward made sparse); the chat agent's 9.2-9.4 s (10 s) and 4.1-4.3 s (4 s) on f302. "
     note += gap + " Full table: %s" % (SPLIT / ("split-%s.txt" % label))
     print(note)
