@@ -4,6 +4,7 @@
   report1064.py emu     step 2: each arm beside the control and Chili, with its class by RULE.txt
   report1064.py pop     step 1 spread: Chili and our clips of the four slow-camera prompts (not one export)
   report1064.py page    writes index.html in the deliverable folder
+  report1064.py chili   writes CHILI.txt there from parts/*.txt and the two tables
   report1064.py absent  one line per arm that is "absent" by RULE.txt (fin1064.sh notes each once)
 """
 import html
@@ -143,7 +144,7 @@ def pop():
     names = {"chili-slo": "Chili (own file, crf 17)", "turbo8e-slo": "our Turbo 8 forwards, Sol off (/v1 crf 20)",
              "mystic8e-slo": "our Mystic 8 forwards, Sol (/v1 crf 20)", "h3-slo": "our plain H3 (/v1 crf 20)"}
     print("export: NOT one export. Chili's rows are Chili's own files (x264 crf 17); ours are the chat agent's reference clips at the /v1 export (x264 ultrafast crf 20, no sharpen).")
-    print("attention: our Turbo rows Sol off (dense); our Mystic rows Sol (sparse), not dense; plain H3 dense; Chili's not recorded.")
+    print("attention: our Turbo rows Sol off (dense); our Mystic rows Sol (sparse), not dense; plain H3 and Chili: not recorded.")
     print("columns: W3, P3 (the same for the plain frame difference), MV3 (for the encoder's motion vectors), mean motion px a frame,")
     print("  whole-frame F / A (rhythm1064.py's own band measure), power above 0.31 cycles per pixel, and Chili's power there over this clip's.")
     print("%-8s %-42s %5s %5s %5s %5s  %-11s %7s %s" % ("prompt", "clip", "W3", "P3", "MV3", "px", "F / A", "hi pow", "Chili / this"))
@@ -194,5 +195,33 @@ def page():
     print("wrote", OUT + "index.html", "videos:", sum("<video" in x for x in p))
 
 
+def chili():
+    """CHILI.txt: the hand-written parts (parts/*.txt beside this script) around the two printed tables."""
+    import contextlib
+    import io
+    here = os.path.dirname(os.path.abspath(__file__)) + "/parts/"
+    part = lambda n: open(here + n).read().rstrip() + "\n"
+
+    def printed(fn):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fn()
+        return buf.getvalue()
+
+    bar = "\n" + "=" * 100 + "\n"
+    text = bar.join([
+        part("answer.txt"),
+        part("step1.txt"),
+        "STEP 1, the spread: Chili's and our clips of the four slow-camera prompts, seeds 42 and 43.\n" + printed(pop) + part("pop.txt"),
+        "STEP 2 (emulate). Post-steps applied on the CPU to our two control clips; nothing rendered.\n" + printed(emu) + "\n" + part("step2.txt"),
+        part("step3.txt"),
+        part("notrun.txt") + "\n" + part("next.txt"),
+    ])
+    tmp = OUT + "CHILI.txt.tmp"
+    open(tmp, "w").write(text)
+    os.rename(tmp, OUT + "CHILI.txt")
+    print("wrote", OUT + "CHILI.txt", len(text.splitlines()), "lines")
+
+
 if __name__ == "__main__":
-    {"emu": emu, "pop": pop, "page": page, "absent": absent}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()
+    {"emu": emu, "pop": pop, "page": page, "absent": absent, "chili": chili}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()

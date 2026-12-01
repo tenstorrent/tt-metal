@@ -1,0 +1,11 @@
+
+Reading of the spread:
+- Chili's 3-frame rhythm is strong on ex2 and the hedgehog (W3 0.58-0.75) and absent on the owl seed 42 and on ex3.
+  None of our clips has it, Turbo or Mystic (W3 0.947-0.997; hedgehog seed 43 Turbo 0.883). A step after the model
+  would not pick prompts.
+- Chili's picture moves more: 0.63-0.96 px a frame against 0.41-0.69 for our Turbo and Mystic clips, on every
+  prompt and seed.
+- Fine detail (power above 0.31 cycles per pixel): Chili holds less than our Turbo and Mystic on ex2, ex3 and the
+  hedgehog (0.51-0.93 of ours) and more on the owl (1.36-1.44 of ours); less than plain H3 on all eight.
+- Whole-frame flicker F is about the same for Chili and our Turbo on every prompt but the owl, where Chili's is
+  higher (2.56 and 2.03 against 1.79 and 1.70). Mind the export line: this table is not one export.
