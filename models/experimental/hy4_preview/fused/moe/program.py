@@ -458,6 +458,13 @@ class RoutedExperts:
         # the two row blocks apart (the layer program's two sites).
         assert not out_split or rows == ROWS16, "out_split: 16 rows"
         self.out_split = bool(out_split)
+        # out_rows (set by the caller around ``descriptor``; None: the rows of the pass): the token rows of the
+        # OUTPUT the down cores leave in the hub's output buffer. 4 (the half-height program set, fused/layer_mlp
+        # MlpLayer.rows4: a pass whose rows in use are token rows 0..3): the down cores' output buffer holds [4, 32]
+        # row tiles, so their packer takes rows 0..3 of the tiles the 8-row arithmetic left in DEST and the output
+        # buffer is 192 tiles of 256 B (kernels/down_writer.cpp HY4_OUT_ROWS). Nothing else of the program differs:
+        # x, the router, the activation and every sum are the 8-row program's, rows 0..3 of the output its bits.
+        self.out_rows = None
         # One program for many layers (fused/model). stream_rt: every stream reader takes its stream's address as a
         # common runtime argument of the launch (the gate|up, down and router streams given to descriptor() / held
         # in w_router) instead of from its sync words. bias_rt: the hub takes the router's bias as runtime arguments
@@ -778,10 +785,10 @@ class RoutedExperts:
             vcs.append(vc)
         return vcs
 
-    def _cb(self, index, cores, dtype, page, pages, row_tile=False):
+    def _cb(self, index, cores, dtype, page, pages, row_tile=False, rows=None):
         kwargs = dict(buffer_index=index, data_format=dtype, page_size=page)
         if row_tile:
-            kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([self.n_rows, TILE]))
+            kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([self.n_rows if rows is None else rows, TILE]))
         return ttnn.CBDescriptor(
             total_size=page * pages, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(**kwargs)]
         )
@@ -805,6 +812,8 @@ class RoutedExperts:
         d_block_tiles = self.cols * P
 
         ROW_TILE, ROW_TILE_F32, META_PAGE = self.row_tile, self.row_tile_f32, meta_page(self.n_rows)
+        out_rows = self.out_rows
+        assert out_rows is None or (out_rows < self.n_rows and not self.out_split), (out_rows, self.n_rows)
         if self.role_buffers:
             # the two small whole-grid buffers, then the three large ones on disjoint core sets that cover the grid:
             # the same address for all three (__init__, role_buffers). Order: the activation buffer first, x last (a
@@ -831,7 +840,11 @@ class RoutedExperts:
             self._cb(CB_W, g_crs, ttnn.bfloat4_b, BFP4_TILE_BYTES, gr * g_block_tiles),
             self._cb(CB_OUT, g_crs, ttnn.float32, ROW_TILE_F32, 4, row_tile=True),
             self._cb(CB_W, d_crs, ttnn.bfloat4_b, BFP4_TILE_BYTES, dr * d_block_tiles),
-            self._cb(CB_OUT, d_crs, ttnn.bfloat16, ROW_TILE, self.cols, row_tile=True),
+            (
+                self._cb(CB_OUT, d_crs, ttnn.bfloat16, ROW_TILE, self.cols, row_tile=True)
+                if out_rows is None
+                else self._cb(CB_OUT, d_crs, ttnn.bfloat16, 2 * TILE * out_rows, self.cols, row_tile=True, rows=out_rows)
+            ),
             self._cb(CB_SC, f_crs, ttnn.float32, ROW_TILE_F32, 2, row_tile=True),
             self._cb(CB_OUT, f_crs, ttnn.bfloat16, ROW_TILE, ring_slots * P, row_tile=True),
         ]
@@ -953,7 +966,8 @@ class RoutedExperts:
             kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg, early, stream=w_down),
             kernel(
                 "down_writer.cpp", d_crs, writer_ct, [], writer_cfg,
-                self._probe_defines() + ([("HY4_OUT_SPLIT", "1")] if self.out_split else []) + early,
+                self._probe_defines() + ([("HY4_OUT_SPLIT", "1")] if self.out_split else []) + early
+                + ([] if out_rows is None else [("HY4_OUT_ROWS", str(out_rows))]),
             ),  # fmt: skip
             kernel(down_compute, d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg, fid_defines + early),
         ]

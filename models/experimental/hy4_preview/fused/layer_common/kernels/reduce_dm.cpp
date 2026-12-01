@@ -75,8 +75,40 @@ void kernel_main() {
         cb_reserve_back(cb_s2, n2 * tiles);
         cb_push_back(cb_s2, n2 * tiles);
 
-        cb_wait_front(cb_f, tiles);
+#ifdef HY4L_F_EXPAND
+        // (transport.py add_reduce(f_rows4="sfpu")) The payload is [4, 32] BF16 row tiles; the compute kernel packed
+        // every tile of the part as two tiles of [8, 32] row tiles (reduce_pairs.hpp sum_pairs_expand): twice the
+        // pages, and the pieces below are whole 8-row pieces.
+        constexpr uint32_t f_tiles = 2 * tiles;
+#else
+        constexpr uint32_t f_tiles = tiles;
+#endif
+        cb_wait_front(cb_f, f_tiles);
         const uint32_t source = get_read_ptr(cb_f);
+#ifdef HY4L_F_ROWS4
+        // (transport.py add_reduce(f_rows4="noc")) The payload is [4, 32] BF16 row tiles (256 B: two half faces of
+        // 4 rows x 16 columns) and a target holds F as [8, 32] row tiles (512 B): every half face goes to the head
+        // of its half of the target's tile by a write of its own; rows 4..7 of the target's tiles are not written.
+        // Runtime args as below; ``bytes`` are the payload's bytes of a target.
+        {
+            constexpr uint32_t HALF = 128;
+            const uint32_t targets = get_arg_val<uint32_t>(0);
+            const uint32_t bytes = get_arg_val<uint32_t>(1);
+            const uint32_t address = get_arg_val<uint32_t>(2);
+            for (uint32_t t = 0; t < targets; ++t) {
+                const uint32_t core = get_arg_val<uint32_t>(3 + t);
+                const uint32_t from = source + t * bytes;
+                for (uint32_t h = 0; h < bytes / HALF; ++h) {
+                    noc_async_write(
+                        from + h * HALF, get_noc_addr(core & 0xFFFF, core >> 16, address + h * 2 * HALF), HALF);
+                }
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_f, tiles);
+            hy4l::stamp(3);
+            return;
+        }
+#endif
 #ifdef HY4L_F_SPLIT
         // (transport.py add_reduce(f_split=)) The payload is [16, 32] BF16 row tiles (1024 B: two faces of 16 rows) and
         // F goes out as TWO 8-row payloads of [8, 32] row tiles, one per row block, each to its own cores (the layer's
@@ -114,7 +146,7 @@ void kernel_main() {
             noc_async_write(source + t * bytes, get_noc_addr(core & 0xFFFF, core >> 16, address), bytes);
         }
         noc_async_write_barrier();
-        cb_pop_front(cb_f, tiles);
+        cb_pop_front(cb_f, f_tiles);
         hy4l::stamp(3);
     }
 }

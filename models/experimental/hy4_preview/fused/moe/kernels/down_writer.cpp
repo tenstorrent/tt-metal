@@ -25,6 +25,15 @@
 #include "ckernel_defs.h"
 #include "moe_dm.hpp"
 
+// HY4_OUT_ROWS (program.py out_rows; the half-height program set): the output buffer of this core and of the hub hold
+// [HY4_OUT_ROWS, 32] row tiles: the compute kernel's packer took the first HY4_OUT_ROWS rows of the tiles it summed.
+#ifdef HY4_OUT_ROWS
+constexpr uint32_t OUT_TILE_BYTES = 64 * HY4_OUT_ROWS;
+static_assert(HY4_OUT_ROWS <= ROWS, "the output rows are the first rows of the pass's");
+#else
+constexpr uint32_t OUT_TILE_BYTES = hy4moe::ROW_TILE_BYTES;
+#endif
+
 void kernel_main() {
 #ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
     return;
@@ -172,7 +181,7 @@ void kernel_main() {
         }
         return;
     }
-    const uint64_t out_noc = get_noc_addr(hub_x, hub_y, out_addr + col0 * hy4moe::ROW_TILE_BYTES);
+    const uint64_t out_noc = get_noc_addr(hub_x, hub_y, out_addr + col0 * OUT_TILE_BYTES);
     uint32_t src = get_write_ptr(cb_out);
     HY4_MARK(0, 0xE003);  // waiting for the output tiles
     if (U > 0) {
@@ -180,7 +189,7 @@ void kernel_main() {
         src = get_read_ptr(cb_out);
     } else {
         volatile tt_l1_ptr uint32_t* zw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
-        for (uint32_t i = 0; i < cols * hy4moe::ROW_TILE_BYTES / 4; ++i) {
+        for (uint32_t i = 0; i < cols * OUT_TILE_BYTES / 4; ++i) {
             zw[i] = 0;
         }
     }
@@ -192,6 +201,9 @@ void kernel_main() {
     // face's two halves go to their payload by a write of their own (4 writes of 4 ROWS bytes a tile in place of one
     // of the core's tiles).
     static_assert(ROWS == 16, "out_split: 16 token rows");
+#ifdef HY4_OUT_ROWS
+#error "HY4_OUT_ROWS: not with HY4_OUT_SPLIT"
+#endif
     constexpr uint32_t half = hy4moe::ROW_TILE_BYTES / 4;  // 8 rows x 16 columns of BF16
     constexpr uint32_t block_bytes = 192 * 2 * half;       // an 8-row payload: 192 tiles of [8, 32]
 #ifdef HY4_DOWN_SHARED
@@ -224,10 +236,7 @@ void kernel_main() {
     for (uint32_t c = 0; c < cols && !send_failed; ++c) {  // tile c is output column col0 + 8 c
         send_failed = !hy4moe::write_buf_free();
         if (!send_failed) {
-            noc_async_write(
-                src + c * hy4moe::ROW_TILE_BYTES,
-                out_noc + c * col_step * hy4moe::ROW_TILE_BYTES,
-                hy4moe::ROW_TILE_BYTES);
+            noc_async_write(src + c * OUT_TILE_BYTES, out_noc + c * col_step * OUT_TILE_BYTES, OUT_TILE_BYTES);
         }
     }
     if (!send_failed) {
@@ -236,7 +245,7 @@ void kernel_main() {
 #else
     bool send_failed = !hy4moe::write_buf_free();
     if (!send_failed) {
-        noc_async_write(src, out_noc, cols * hy4moe::ROW_TILE_BYTES);
+        noc_async_write(src, out_noc, cols * OUT_TILE_BYTES);
         send_failed = !hy4moe::writes_flushed() || !hy4moe::atomic_buf_free();
     }
 #endif

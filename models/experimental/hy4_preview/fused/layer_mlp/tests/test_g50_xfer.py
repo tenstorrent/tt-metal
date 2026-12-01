@@ -38,6 +38,9 @@ SPLIT = os.environ.get("HY4_XFER_SPLIT", "0") == "1"
 # "galaxy"; "col": the 8 chips of the root's mesh column, every one a head: the broadcast to 7 chips and a one-stage
 # reduce; "row": the 4 chips of the root's mesh row). HY4_XFER_PAYLOAD: the bytes of x and of a partial (default the
 # rows' 98,304; a multiple of 2,048 B a reduce core, e.g. 24,576 with r4: a quarter of the rows' bytes).
+# HY4_XFER_F_ROWS4=noc / sfpu (the half-height program set): x the rows' payload, a partial HALF of it ([4, 32] row
+# tiles), F delivered into the site cores' [8, 32] row tiles (Transport.reduce_view, add_reduce(f_rows4=)).
+F_ROWS4 = os.environ.get("HY4_XFER_F_ROWS4") or None
 LAT_RUNG = os.environ.get("HY4_XFER_LAT_RUNG", "galaxy")
 PAYLOAD_BYTES = int(os.environ.get("HY4_XFER_PAYLOAD", "0"))
 
@@ -50,7 +53,7 @@ def setup(mesh_device, cores, rung, timing=False):
         assert cores == 8
         tt.REDUCE = list(REDUCE16)
     payload = PAYLOAD_BYTES or tt.PAYLOAD * ROWS // 8
-    return tt.Setup(mesh_device, rung, timing=timing, payload=payload, pair_sum=PAIR_SUM, split=SPLIT)
+    return tt.Setup(mesh_device, rung, timing=timing, payload=payload, pair_sum=PAIR_SUM, split=SPLIT, f_rows4=F_ROWS4)
 
 
 @galaxy
@@ -98,7 +101,7 @@ def test_latency(mesh_device, cores):
             x_sent = tt.us(hub[1] - hub[0])
             stage = lambda i: [round(tt.us(r[i] - r[0]), 1) for r in reds]
             logger.info(
-                f"HY4_G50 xfer {cores} reduce cores, {ROWS} rows, pair_sum {PAIR_SUM}, {'8x4' if rung == 'galaxy' else 'rung ' + rung}, payload {s.payload} B: {out[(False, 8)]:.1f} us per call with 8 calls per trace, "
+                f"HY4_G50 xfer {cores} reduce cores, {ROWS} rows, pair_sum {PAIR_SUM}, f_rows4 {F_ROWS4}, {'8x4' if rung == 'galaxy' else 'rung ' + rung}, payload {s.payload} B: {out[(False, 8)]:.1f} us per call with 8 calls per trace, "
                 f"{out[(False, 1)]:.1f} as a trace of its own (stamped build {out[(True, 8)]:.1f} / {out[(True, 1)]:.1f}); "
                 f"X1' sent and the root's own copy counted {x_sent:.1f}; per root reduce core, us from its start: stage 1 "
                 f"landed {stage(1)}, stage 2 landed {stage(2)}, F written {stage(3)}; X6 from the root's x to F "
@@ -106,4 +109,4 @@ def test_latency(mesh_device, cores):
             )
         for t in (s.source, s.partial, s.f, s.t.x):
             ttnn.deallocate(t)
-        s.t.release()
+        s.t0.release()

@@ -36,7 +36,11 @@ void kernel_main() {
     cb_pop_front(cb_s1, n1 * tiles);
     if constexpr (is_root) {
         cb_wait_front(cb_s2, n2 * tiles);
+#ifdef HY4L_F_EXPAND  // (transport.py add_reduce(f_rows4="sfpu"): F packed as [8, 32] row tiles from [4, 32] ones)
+        hy4l::sum_pairs_expand(cb_s2, n2, tiles, cb_f);
+#else
         HY4L_SUM(cb_s2, n2, tiles, cb_f);
+#endif
         cb_pop_front(cb_s2, n2 * tiles);
     }
 }

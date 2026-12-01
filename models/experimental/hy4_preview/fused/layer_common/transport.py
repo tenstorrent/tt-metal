@@ -214,6 +214,7 @@ class Transport:
         self.parts = len(reduce_cores)
         assert len(self._reduce[True]) == self.parts
         self.payload_bytes = int(payload_bytes)
+        self.reduce_bytes = self.payload_bytes  # (a partial's bytes: reduce_view makes them fewer)
         self.part_bytes = self.payload_bytes // self.parts
         assert self.part_bytes * self.parts == self.payload_bytes and self.part_bytes % TILE_BYTES == 0
         self.tiles = self.part_bytes // TILE_BYTES
@@ -286,6 +287,26 @@ class Transport:
         if x_sender2_core is not None:
             # (the tensor form: the second half is staged where it lies in the first sender's staging)
             self.set_x_plane2(x_sender2_core, self.staging_address + self.x_half)
+
+    # ------------------------------------------------------------------------------------------ the half-height reduce
+    def reduce_view(self, reduce_bytes):
+        """This transport with a REDUCE of ``reduce_bytes`` a partial instead of ``payload_bytes`` (the half-height
+        program set: a pass whose rows in use are token rows 0..3 moves F as [4, 32] BF16 row tiles, 49,152 B; the
+        broadcast is the transport's own). A view, not a second transport: the same words, staging, landings and
+        cores (a part's range is the head of the 8-row part's range in every staging and landing, so no L1 is
+        added); only ``part_bytes`` and ``tiles`` differ. The programs built from the view and from the transport
+        never run in one pass's program at the same time (a program is built from one of them). Never released."""
+        import copy
+
+        reduce_bytes = int(reduce_bytes)
+        view = copy.copy(self)
+        view.reduce_bytes = reduce_bytes
+        view.part_bytes = reduce_bytes // self.parts
+        assert view.part_bytes * self.parts == reduce_bytes and view.part_bytes % TILE_BYTES == 0
+        assert view.part_bytes <= self.part_bytes, "a view's parts lie inside the transport's"
+        view.tiles = view.part_bytes // TILE_BYTES
+        view.release = None
+        return view
 
     # ------------------------------------------------------------------------------------------ the second plane
     def set_plane2(self, sender2_core, staging2_address=None):
@@ -535,7 +556,7 @@ class Transport:
             )
             assert op == k - first
 
-    def add_reduce(self, desc, coord, f_targets=None, f_address=0, f_split=None, planes=1):
+    def add_reduce(self, desc, coord, f_targets=None, f_address=0, f_split=None, planes=1, f_rows4=None):
         """Append the reduce cores' kernels and buffers of a head (planes=2: a head that is not the root hands the
         row sums of parts [split, parts) to its second sender; the kernels are the same). The root's write F to ``f_targets``: per reduce
         core the logical cores that take its part in equal pieces, at ``f_address`` on each (one address, or a list
@@ -544,11 +565,23 @@ class Transport:
         address)): the root writes F as TWO 8-row payloads of [8, 32] row tiles, rows 0..7 to the first core list
         and rows 8..15 to the second (each list in payload order, equal shares: the layer's two sites, 6,144 B a
         core with 16 cores), every tile's four half faces by a write of their own (kernels/reduce_dm.cpp
-        HY4L_F_SPLIT). In place of f_targets / f_address."""
+        HY4L_F_SPLIT). In place of f_targets / f_address.
+        f_rows4 (a payload of [4, 32] row tiles: the half-height reduce of reduce_view, token rows 0..3; with
+        f_targets / f_address): the targets hold F as [8, 32] row tiles (the iHC site's rows pages, 512 B a tile), so
+        the root puts every tile's two half faces (128 B: 4 rows x 16 columns) at the head of the two halves of its
+        8-row tile. "noc": the reduce cores' data-movement kernel, a write a half face (kernels/reduce_dm.cpp
+        HY4L_F_ROWS4: 2 x 12,288 / 256 = 96 writes a core for one; rows 4..7 of the targets' tiles are not
+        written). "sfpu" (with pair_sum): the last sum spreads its tiles' half faces in DEST before the pack
+        (kernels/reduce_pairs.hpp sum_pairs_expand: a tile of the part becomes two packed tiles, rows 4..7 zero)
+        and the data-movement kernel writes whole 8-row pieces as it always did."""
         coord = tuple(coord)
         topo = self.topo
         assert topo.is_head(coord)
         root = coord == topo.root
+        assert f_rows4 in (None, "noc", "sfpu"), f_rows4
+        assert f_rows4 is None or f_split is None
+        assert f_rows4 != "sfpu" or self.pair_sum, "f_rows4='sfpu': the pair sums' kernel text"
+        rows4 = f_rows4 if root else None
         cores = self.reduce_cores(coord)
         crs = core_set(cores)
         chip = topo.chip(coord)
@@ -564,9 +597,9 @@ class Transport:
             ]
             return d
 
-        def scratch(cb):
+        def scratch(cb, pages=1):
             return ttnn.CBDescriptor(
-                total_size=self.part_bytes,
+                total_size=pages * self.part_bytes,
                 core_ranges=crs,
                 format_descriptors=[
                     ttnn.CBFormatDescriptor(buffer_index=cb, data_format=ttnn.bfloat16, page_size=TILE_BYTES)
@@ -579,7 +612,7 @@ class Transport:
             cbs += [
                 over(CB_SUM, landing2, o2 + topo.idx2(coord) * self.part_bytes, self.part_bytes),
                 over(CB_S2, landing2, o2, n2 * self.part_bytes),
-                scratch(CB_F),
+                scratch(CB_F, 2 if rows4 == "sfpu" else 1),
             ]
         else:
             cbs.append(scratch(CB_SUM))
@@ -605,6 +638,10 @@ class Transport:
                 piece = self.part_bytes // len(targets) if targets else 0
                 assert not targets or piece * len(targets) == self.part_bytes
                 address = f_address[k] if isinstance(f_address, (list, tuple)) else f_address
+                if rows4 is not None:
+                    assert targets and piece % 256 == 0, (piece, len(targets))
+                if rows4 == "sfpu":  # (the packed part is twice the bytes: whole [8, 32] tiles)
+                    piece = 2 * piece
                 rt[x][y] = [len(targets), piece, address] + [self.noc_word(t) for t in targets]
             elif self._planes(planes, coord) == 2 and k >= self.split:
                 rt[x][y] = [
@@ -628,7 +665,10 @@ class Transport:
                 core_ranges=crs,
                 compile_time_args=ct,
                 runtime_args=rt,
-                defines=self.defines + ([("HY4L_F_SPLIT", "1")] if split else []),
+                defines=self.defines
+                + ([("HY4L_F_SPLIT", "1")] if split else [])
+                + ([("HY4L_F_ROWS4", "1")] if rows4 == "noc" else [])
+                + ([("HY4L_F_EXPAND", "1")] if rows4 == "sfpu" else []),
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
                 ),
@@ -638,7 +678,9 @@ class Transport:
                 kernel_source=str(KERNEL_DIR / "reduce_sum.cpp"),
                 core_ranges=crs,
                 compile_time_args=ct,
-                defines=self.defines + ([("HY4L_SUM_PAIRS", "1")] if self.pair_sum else []),
+                defines=self.defines
+                + ([("HY4L_SUM_PAIRS", "1")] if self.pair_sum else [])
+                + ([("HY4L_F_EXPAND", "1")] if rows4 == "sfpu" else []),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
                 ),
@@ -649,7 +691,9 @@ class Transport:
         desc.kernels = list(desc.kernels) + kernels
 
     # ------------------------------------------------------------------------------------------ the transport alone
-    def xfer_program(self, source, partial, f_targets=None, f_address=0, f_split=None, planes=1, x_planes=1):
+    def xfer_program(
+        self, source, partial, f_targets=None, f_address=0, f_split=None, planes=1, x_planes=1, f_rows4=None
+    ):
         """The MeshProgramDescriptor of the two steps with no compute between them (kernels/xfer_hub.cpp):
         ``source`` (on the root's hub core) is broadcast into every chip's x buffer, and every chip's ``partial`` (on
         its hub core, filled by the host) is summed to the root. Returns (io tensors, descriptor). planes=2: the
@@ -681,7 +725,7 @@ class Transport:
                 )
             ]
             if topo.is_head(coord):
-                self.add_reduce(desc, coord, f_targets, f_address, f_split=f_split, planes=planes)
+                self.add_reduce(desc, coord, f_targets, f_address, f_split=f_split, planes=planes, f_rows4=f_rows4)
             self.add_sender(desc, coord, planes, x_planes)
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
         return self.io() + [source, partial], mesh_desc

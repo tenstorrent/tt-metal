@@ -94,10 +94,20 @@ def read_chip(tensor, chip):
 
 class Setup:
     def __init__(
-        self, mesh_device, rung, timing=False, wait_limit=30_000_000, payload=None, pair_sum=False, split=False
+        self,
+        mesh_device,
+        rung,
+        timing=False,
+        wait_limit=30_000_000,
+        payload=None,
+        pair_sum=False,
+        split=False,
+        f_rows4=None,
     ):
         """payload: bytes of x and of a partial (default PAYLOAD: 8 rows; 16 rows: twice that). pair_sum:
-        Transport(pair_sum=True)."""
+        Transport(pair_sum=True). f_rows4 ("noc" / "sfpu"): the half-height reduce (Transport.reduce_view,
+        add_reduce(f_rows4=)): x is the 8-row payload, a partial is half of it ([4, 32] row tiles: token rows 0..3)
+        and F lands in the site cores' [8, 32] row tiles (rows 4..7 of them: not written / zero)."""
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), (0, 0), RUNGS[rung])
         self.payload, parts = SMALL.get(rung, (PAYLOAD if payload is None else payload, len(REDUCE)))
@@ -115,8 +125,13 @@ class Setup:
             sender2_core=SENDER2 if PLANES == 2 else None,
             x_sender2_core=X_SENDER2 if X_PLANES == 2 else None,
         )
+        self.f_rows4 = f_rows4
+        self.partial_bytes = self.payload // 2 if f_rows4 else self.payload
+        self.t0 = self.t  # (the transport itself: what is released)
+        if f_rows4:
+            self.t = self.t.reduce_view(self.partial_bytes)
         self.source = tp.core_buffer(mesh_device, [HUB], self.payload)
-        self.partial = tp.core_buffer(mesh_device, [HUB], self.payload)
+        self.partial = tp.core_buffer(mesh_device, [HUB], self.partial_bytes)
         sites = site_cores()
         per = len(sites) // parts
         self.f = tp.core_buffer(
@@ -143,16 +158,26 @@ class Setup:
             self.chips = mesh_device.get_num_devices()
             return
         self.io, self.desc = self.t.xfer_program(
-            self.source, self.partial, self.targets, tp.address(self.f), planes=PLANES, x_planes=X_PLANES
+            self.source,
+            self.partial,
+            self.targets,
+            tp.address(self.f),
+            planes=PLANES,
+            x_planes=X_PLANES,
+            **({"f_rows4": f_rows4} if f_rows4 else {}),
         )
         self.chips = mesh_device.get_num_devices()
 
     def set(self, seed):
         g = torch.Generator().manual_seed(seed)
         x = (torch.randn(self.payload // 512, 256, generator=g) * 3).to(torch.bfloat16).float()
-        partial = torch.randint(-3, 4, (self.chips, self.payload // 512, 256), generator=g).float()
+        partial = torch.randint(-3, 4, (self.chips, self.partial_bytes // 512, 256), generator=g).float()
         write_per_chip(self.mesh, self.source, x[None].repeat(self.chips, 1, 1))
         write_per_chip(self.mesh, self.partial, partial)
+        if self.f_rows4:
+            # F's tiles hold 77 everywhere before a run: rows 4..7 must come out as the form says (untouched / zero)
+            sites = len(site_cores())
+            write_per_chip(self.mesh, self.f, torch.full((self.chips, sites, self.payload // sites // 2), 77.0))
         ttnn.synchronize_device(self.mesh)
         return x, partial
 
@@ -179,6 +204,15 @@ class Setup:
             p = want.reshape(-1, 2, 2, 128)  # [tile, face, block, 128 values]
             want = torch.cat((p[:, :, 0].reshape(-1, 256), p[:, :, 1].reshape(-1, 256)))
             got = torch.cat((got, read_chip(self.f2, self.topo.chip(self.topo.root)).reshape(-1, 256)))
+        if self.f_rows4:
+            # the sum is [4, 32] tiles (128 values: the half face of columns 0..15, then of columns 16..31); F holds
+            # [8, 32] tiles (256 values: the same halves with 8 rows): rows 0..3 of each half are the sum's, rows
+            # 4..7 what they were before the run ("noc") or zero ("sfpu")
+            g = got.reshape(-1, 2, 2, 64)  # [tile, half, row group, 64 values]
+            rest = 77.0 if self.f_rows4 == "noc" else 0.0
+            other = int((g[:, :, 1] != rest).sum())
+            assert other == 0, f"{label}: rows 4..7 of F's tiles: {other} values are not {rest}"
+            got, want = g[:, :, 0].reshape(-1, 128), want.reshape(-1, 128)
         diff = int((got != want).sum())
         logger.info(
             f"HY4_MK8 xfer {label}{PLANE_TAG}: {len(self.topo.chips)} chips, x bit-equal on {len(self.topo.chips) - len(wrong_x)} of "
