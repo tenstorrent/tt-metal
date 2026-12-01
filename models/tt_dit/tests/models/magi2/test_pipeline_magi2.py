@@ -498,6 +498,17 @@ def test_preview_real_velocity(mesh_device):
                                         uncond["video_ref"] + 5.0 * (cond["video_ref"] - uncond["video_ref"]))  # fmt: skip
         out[f"{mode}_std_video_cond"] = float(vc.std())
     out["ref_std_video_cond"] = float(cond["video_ref"].std())
+    # Repeated batched calls on the same input (as the pipeline's later steps reuse the MoE plans / weights): the same
+    # velocity, and sane MoE loads, every time (the lead saw degenerate loads after the first pipeline steps).
+    for r in range(3):
+        (vc, _), (vu, _) = model.forward_cfg(pair, model.pair_text_rows(rows), inp["video"], inp["audio"], inp["t"])
+        out[f"repeat{r}_cond_vs_first"] = _pcc(vc, batched[0][0])
+        out[f"repeat{r}_finite"] = bool(torch.isfinite(vc).all() and torch.isfinite(vu).all())
+        out[f"repeat{r}_moe_stats_first3"] = [str(m.stats[-1]) for m in _moes(model)[:3]]
+        try:
+            out[f"repeat{r}_max_expert_load"] = max(int(m.stats[-1][1]) for m in _moes(model))
+        except (TypeError, ValueError, IndexError):
+            pass
     logger.info(f"REAL MODEL VELOCITY step {step}: {json.dumps(out)}")
     with open(done, "w") as f:
         json.dump(out, f, indent=1)
