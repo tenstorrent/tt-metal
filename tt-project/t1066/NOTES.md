@@ -1,4 +1,35 @@
-# t1066 notes (streaming cuts: 8 forwards with Sol, VAE switch, low-res cells not runnable)
+# t1066 notes
+
+## State at 20:15 PST 11-30 (read this first)
+- All 4 device jobs done and posted (785, 788, 792, 795). No device job is left to run.
+- Scoring pass `after1066` (detached, run 3876) runs: measure started 20:02 PST (about 70 min), then bg, pairs, sheets, then it
+  WAITS for the VBench list, judges and posts a `result:` note with the brief.
+- VBench: the exabox tunnel is down (fasth3-exabox-conn diagnose: 'tunnel down ... the user's Mac keeps the tunnel'), so the
+  list of 44 clips runs one clip at a time on blx04, about 3 h (to about 23:20 PST) unless the route returns (the list then
+  hands its clips over by itself). Order: fl4-ctl-10s, fl4-ctl-4s, fl4-v32-10s, fl4-v32-4s, fl8-*, s8-*: the VAE arms' pairs first.
+- `looks1066b` (detached, tt-project/t1066/looks1066.sh) waits for the sheets stage, then runs `looks` and `judge` on what is
+  measured. Wake on: ttp detach --check tt-project/state/runs/3876/looks1066b.rc
+- Scorer fixed and committed (5f6d88776e6b): gate notes carry rule numbers, VAE arms show the decode saving beside the clip
+  means, each uncounted background pair says why. Rule 4 counts a pair only when both cameras move 0.5 px a frame or more
+  (RULE.txt): the hedgehog clip moves 0.47 px, so expect few counted pairs; the bgstab rows are printed anyway.
+- Test on one pair (not a verdict): fl8-sol3 against fl8-dense, hedgehog seed 42: band F window +14.8%, shimmer worst tenth
+  +29.7% (over the one-clip limit of 25%: a rule 3 miss if the full pass repeats it).
+
+## Next steps on the wake
+1. Check tt-project/state/runs/3876/looks1066b.log and after1066.log: every stage rc=0 (rerun a failed one:
+   tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1066/score1066.py <stage>).
+2. The look (rule parts 8 and 9) by AI on /home/smarton/fasth3/private/streaming/cuts/sheets/arm_<stem>_look.png,
+   arm_<stem>_fur.png, arm_<stem>_diffmap.png (v32 arms: tile borders) and <stem>-ca-s6_face.png, for s8-sol3, s8-sol2,
+   fl8-sol3, fl8-sol2, fl4-v32-10s, fl4-v32-4s, fl8-sol3-v32. Write tt-project/t1066/look.json
+   {stem: {"note": "...", "miss": "..." or null}}, rerun judge and brief, commit with tp-commit.
+3. Post one `result:` note per arm from cuts/TABLE.txt (seconds saved, numbers, PASS/MISS/OPEN with the VBench count, setting).
+   `ttp obligation progress o350 "<evidence>"`.
+4. If VBench is not complete: hand off `waiting` on ttp detach --check tt-project/state/runs/3876/after1066.rc (wake_tier
+   standard); then rerun judge, fill FINAL-DRAFT.md's quality part into result.json `message`, `ttp obligation receipt o350`,
+   tp-commit --check, hand off done.
+- Draft of the final message and the result.json fields: tt-project/t1066/FINAL-DRAFT.md (timing part final).
+
+## Earlier notes
 
 Times PST, 2026-11-30. Run folder of the first run: tt-project/state/runs/3876.
 
