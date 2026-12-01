@@ -190,12 +190,26 @@ def test_preview_pass_time(mesh_device):
         return time.time() - t0, out
 
     batched_first, batched, batched_phase_s, batch_diff, batched_host_read = None, None, None, None, None
+    hot_off_host_read = None
     try:
         model.speculate = False  # the pipeline default: MoE loads read per layer
         batched_first = batched_pass()[0]
         batched_pass()
         batched_host_read = [batched_pass()[0] for _ in range(2)]
         logger.info(f"CFG in one pass, host-read MoE loads: {batched_host_read} s")
+        if os.environ.get("MAGI2_HOT_AB") == "1":  # same-job A/B: every expert on the tiered path
+            for m in _moes(model):
+                m.hot = False
+                m._drop_ranked()
+            batched_pass()
+            batched_pass()
+            hot_off_host_read = [batched_pass()[0] for _ in range(2)]
+            logger.info(f"CFG in one pass, hot experts off: {hot_off_host_read} s")
+            for m in _moes(model):
+                m.hot = True
+                m._drop_ranked()
+            batched_pass()
+            batched_pass()
         model.speculate = True
         batched_pass()
         model.timing.clear()
@@ -292,7 +306,7 @@ def test_preview_pass_time(mesh_device):
         "new_noise_cfg_pass_s": new_noise_pass, "new_noise_regathers": new_noise_regathers,
         "regathers_before": regathers, "spec_vs_exact_max_diff": spec_diff,
         "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
-        "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_host_read_cfg_pass_s": batched_host_read, "batched_phase_s": batched_phase_s,
+        "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_host_read_cfg_pass_s": batched_host_read, "hot_off_host_read_cfg_pass_s": hot_off_host_read, "batched_phase_s": batched_phase_s,
         "batched_vs_separate_max_diff": batch_diff, "traced_cfg_pass_s": traced, "traced_capture_s": traced_capture,
         "traced_vs_untraced_max_diff": trace_diff, "default_repeat_max_diff": repeat_diff,
         **_low_precision_compare(model, batched_pass),
