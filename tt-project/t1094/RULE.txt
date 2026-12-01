@@ -1,0 +1,69 @@
+RULE for task 1094: the 10Eros-Max card's two-pass recipe against our one-pass clip and Chili's clips
+Written 03:36 PST 2026-12-01, before any clip of this task was rendered, decoded, opened, exported or
+measured, and before any of Chili's clips or our earlier clips was opened or measured by this task.
+Never rewritten after; later remarks are appended below as dated lines.
+
+Question: does the card's two-pass recipe (low-res first pass with 8 lcm forwards, the learned 2D latent
+upscaler, then 3 lcm forwards at denoise 0.3) bring our background shimmer and fur noise to Chili's level.
+
+Cases (prompts from /home/smarton/chat-run/ref/orbit-slow.json, wording s4, slow camera):
+  hedgehog (case 4), seeds 42 and 43; owl (case 1), seed 42. 10 s (243 frames), 1344x768.
+  Job kinds: text, and start-frame. A row is one case, seed, job kind and arm.
+
+Arms:
+  control   one pass, 8 forwards, every forward dense, 1344x768, same file, seed, case and job kind,
+            rendered in the same device job as the arm's first pass. This is what we serve today, dense.
+  2p-046    two-pass, first pass 896x512, every forward dense.
+  2p-030    two-pass, first pass at the size the workflow's own selector gives for 0.3 MP at this shape.
+  further arms (a sparse first pass, the 3D-conv upscaler file, the Turbo file) are named in TABLE.txt
+  with their attention mode; each is judged against a control of the same file.
+  ref rows  the same recipe in fp32 PyTorch on the CPU, where a clip exists; judged like a device row,
+            against the device control when no fp32 control exists (named so).
+
+export: x264 veryfast crf 17, no sharpen (the served stream recipe), from lossless frames; measures on
+that export. Every arm and control is measured at 1344x768 on this one export. Chili's clips are measured
+as Chili delivered them (their own encode and size, stated in the table); they are never re-encoded.
+
+Measures, each on the whole 10 s clip:
+  shimmer_p90  /home/smarton/chat-run/shimmer.py, the worst tenth, full frame. For the hedgehog also in
+               the background window fixed by task 1086's rule (x0 160, y0 0, 512 x 256), as a second
+               number; the full-frame number is the rule's number.
+  fur band     /home/smarton/chat-run/bandnoise.py band b1 (1-3 px), flicker / amount, in one 128x128
+               window a clip placed by task 1048's window rule: from one still (frame 100 of the clip's
+               export), on the body fur away from the outline, checked on frames 0 and 242 to stay on the
+               animal, written to windows.json before bandnoise runs on that clip, never moved. The
+               placing is an AI look on stills. The whole-frame b1 number is given beside it.
+  background   tt-project/t990/bgstab.py on the pair (control, arm): ratio_own and static_frac. A pair
+               counts only when both cameras move at least 0.5 px a frame and within 3x of each other;
+               else the row says "background not judged" with the reason.
+
+Chili's level, per case and job kind: the reading of Chili's own 10 s clip of that case and job kind
+(seed 42) in /home/smarton/chili-clips, by the same tools and the same window rule. Where Chili has no
+clip of a case and job kind the row says so and the Chili line of that row is not judged.
+
+What counts as "shimmer removed" by an arm on a row:
+  S1  the arm's shimmer_p90 is at or under 1.10 x Chili's, and
+  S2  the arm's shimmer_p90 is at or under 0.85 x the control's (a real drop at one export and size).
+  If the control is itself at or under 1.10 x Chili's, the row reads "no shimmer gap on this row" and
+  the arm passes S only if it is not above the control by more than 10 %.
+What counts as "fur noise at Chili's level" on a row:
+  F1  the arm's fur band (window) is at or under 1.10 x Chili's, and
+  F2  the arm's fur band is at or under 0.90 x the control's.
+  If the control is itself at or under 1.10 x Chili's: "no fur gap on this row", same 10 % condition.
+Background: the arm must not make the background swim (msg 1532): the pair is outside when ratio_own - 1
+  is over 0.5, or static_frac is under 0.7 of the control's. An arm that is outside on a row fails
+  that row whatever S and F say.
+
+Verdict for an arm and job kind:
+  PASS     S and F hold and the background is not outside on hedgehog seed 42 and seed 43 both.
+  PARTLY   exactly one of S and F holds on both hedgehog seeds, background not outside. Named with which.
+  MISS     anything else. A drop against the control that does not reach Chili's level is a MISS and
+           is reported with its size.
+  The owl row is a cross-check: reported beside the verdict, it turns a PASS into "PASS on the hedgehog,
+  not on the owl" when it disagrees; it never turns a MISS into a PASS.
+  A row whose clip does not exist is "not run" and counts as not passed.
+
+Looks: every look in this task is by AI on stills (frames 0, 100, 242) unless a line says otherwise.
+The numbers above decide the verdict line; the AI look is reported beside it and decides nothing alone.
+Open condition: the user's look at the playable pairs (control left, arm right, labelled). A passing arm
+is a proposal with its exact recipe. No default of ours changes in this task.
