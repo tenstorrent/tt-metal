@@ -67,9 +67,7 @@ inline void llk_unpack_hw_configure(const std::uint32_t unpA_operand, const std:
         static_cast<DataFormat>(unpack_dst_format[unpA_operand_id]),
         static_cast<DataFormat>(unpack_dst_format[unpB_operand_id]));
 
-    if constexpr (UnpackToDestEn) {
-        _llk_unpack_dest_init_();
-    }
+    _llk_unpack_dest_init_();
 }
 
 /**

@@ -181,4 +181,37 @@ ALWI void copy_block(
           UnpackToDestEn>(start_dst_tile_index, ntiles, in_cb_id)));
 }
 
+#ifdef ARCH_QUASAR
+/**
+ * Quasar only. Init for copy_tile_to_dest / copy_block_to_dest, which unpack the operand straight into Dest.
+ * Like copy_init, call it after compute_kernel_hw_startup. The operand width must match the Dest width (LLK_ASSERT).
+ */
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void copy_init_to_dest(std::uint32_t cbid) {
+    LLK_SAN_FUNCTION();
+    UNPACK((llk_unpack_A_to_dest_init(cbid)));
+    MATH((llk_math_eltwise_unary_datacopy_to_dest_init<is_fp32_dest_acc_en>(cbid)));
+}
+
+/**
+ * Quasar only. Like copy_tile, but the unpacker writes the tile straight into Dest. Call
+ * tile_regs_borrow<FROM, DstClient::UNPACK>() before copying and tile_regs_return<FROM, DstClient::UNPACK>() afterward.
+ */
+ALWI void copy_tile_to_dest(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
+    UNPACK((llk_unpack_A_to_dest(in_cb_id, in_tile_index, dst_tile_index)));
+    MATH((llk_math_eltwise_unary_datacopy_to_dest(dst_tile_index, in_cb_id)));
+}
+
+/** Quasar only. Like copy_block, but the unpacker writes the tiles straight into Dest; borrow as for copy_tile_to_dest.
+ */
+ALWI void copy_block_to_dest(
+    std::uint32_t in_cb_id,
+    std::uint32_t start_in_tile_index,
+    std::uint32_t start_dst_tile_index,
+    std::uint32_t ntiles) {
+    UNPACK((llk_unpack_A_to_dest_block(in_cb_id, start_in_tile_index, ntiles, start_dst_tile_index)));
+    MATH((llk_math_eltwise_unary_datacopy_to_dest_block(start_dst_tile_index, ntiles, in_cb_id)));
+}
+#endif  // ARCH_QUASAR
+
 }  // namespace ckernel
