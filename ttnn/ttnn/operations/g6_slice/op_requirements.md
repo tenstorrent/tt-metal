@@ -57,6 +57,8 @@ Bullet 3 FAIL: golden responsible cells 0/1071 below majority threshold.
 ```
 
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+**Outcome**: the 0/1329 was not an op defect: the earlier attempt's commit fbc36d70313 removed the up_front_collect trace-capture guard, so the precompile collect pass ran the golden suite's helper-issued trace captures (Qwen703_trace, FLUX189_trace_begin) under NO_DISPATCH, execute_trace(blocking) hung the device and the whole session died before pass 2 (reproduced: collect hang at 4 min, 0 tests run). Guard restored (revert of fbc36d70313). Full suites on this machine afterwards: g6_slice golden 1348 passed + 1 xfail (skipped-capture 2 in collect, both trace cells pass in pass 2), g6_to_memory_config golden 205/205, g6_slice + g6_to_memory_config unit dirs 456/456 (incl. test_g6_zero_program_forms.py). No kernel or op-file change.
 **Outcome**: not an op defect. The Refinement 1 golden run aborted in the runner's precompile collect pass (NO_DISPATCH): loose case `Qwen703_trace` began a trace capture there, the board wedged (segfault, then `Read 0xffffffff over PCIe`), and all 1349 tests ERRORed. Fixed in the harness by commit 07a02a69698 (`up_front_collect` refuses trace/graph capture inside the collect window). Re-verified with `--precompile`, `EVAL_CAPTURE_L1=0`: trace/repeat/nan_inf + ROW_MAJOR cells 10/10 pass; all loose cases + regression tests 32 passed / 7 xfailed (Refinement 2 axes), no hang. No op code change.
 
 ### [x] Refinement 2 — L1 placements and device-resident begins
@@ -136,3 +138,16 @@ Bullet 3 FAIL: golden responsible cells 0/1071 below majority threshold.
 - FLUX.2-dev (`flux_spec_run.sh` then `flux_devtime_run.sh <name> on 2`) still completes with all 22 ops and its whole-pass device time does not rise above the Refinement 5 figure of 2,372,989.5 us; Panoptic-DeepLab (`pdl_devtime.py --g6`) does not get slower than 5,456.8 us for the pass.
 
 **Outcome**: native rules ported — slice returns its input when every step is 1, every RAW begin 0 and every RAW end equals the extent (slice.cpp no-op check, then to_memory_config/to_layout to the input's own placement/layout are no-ops); to_memory_config returns its input when the target MemoryConfig equals the input's (to_memory_config_op.cpp). g6_slice / g6_to_memory_config now return the input in exactly those cases (after validate(), before allocation). zp_probe re-run: slice 148/148 and to_memory_config 47/47 identity forms launch 0 programs (before: 1 each); test_g6_zero_program_forms.py fails 23/28 before, 28/28 after; unit suites 76/76; golden slice incl. slice Qwen 703 and to_memory_config 5120x16384 bfloat4_b 11/11 (no golden cell is an identity case, so the copy path, its kernels and descriptors are untouched and its device time cannot move). Embedding and copy: stock launches >=1 program for every Qwen form (qwen_baseline.json), so their +1 program in the prefill window is not this defect; to_layout's 40 zero-program forms and reshape's refused forms already run natively. NOT run in this session: the Qwen3.8-27B (2x30 min, 45-67 GB dumps), FLUX.2-dev and Panoptic-DeepLab device-time runs — the program-count removal is proven on the probe; the window tables still need a run with the shim on.
+
+
+### [x] Refinement 6b — g6_slice and g6_to_memory_config must not launch a program where stock ttnn returns its input (Qwen3.8-27B device time) (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 6 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 3 FAIL: golden responsible cells 0/1329 below majority threshold.
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.

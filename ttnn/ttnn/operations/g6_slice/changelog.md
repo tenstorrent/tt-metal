@@ -557,3 +557,11 @@ The two-kernel noc_mix group is host-only (kernel NoC config) and uses no new ra
 - Probe (zp_run.sh): slice 148/148 and to_memory_config 47/47 identity forms now 0 programs (before 1 each; before-file
   saved as /localdev/pmilojevic/e2e/results/zp_probe_before_r6.json).
 - Tests added: tests/ttnn/unit_tests/operations/g6_slice/test_g6_zero_program_forms.py (fails 23/28 before, 28/28 after).
+
+## Refinement 6 — g6_slice and g6_to_memory_config must not launch a program where stock ttnn returns its input (Qwen3.8-27B device time) — gate retry (6b)
+- Date: 2026-12-01
+- What was done: diagnosed the gate's "golden responsible cells 0/1329": the full golden run hung in the up-front collect (precompile) pass before any test ran. Cause: the previous attempt's commit fbc36d70313 removed the trace-capture guard from tests/plugins/up_front_collect.py, so the golden helper's begin_trace_capture/execute_trace(blocking=True) ran under NO_DISPATCH and hung the device. Restored the guard (revert of fbc36d70313). With it, the two trace cells skip capture in collect and pass in the real pass (the "Cannot load new binaries during trace capture" the earlier attempt saw did not reproduce). The identity-return change of Refinement 6 is unchanged.
+- Accuracy achieved: unchanged (golden gates exact / helpers.TOLERANCES; all pass)
+- Golden test progress: g6_slice 1348/1348 passed + 1 xfail (strided, not in SUPPORTED); g6_to_memory_config 205/205 — full suites, no hang
+- Issues encountered: device-time model runs (Qwen, FLUX, PDL) still not run in this session (see Refinement 6 Outcome).
+- Tests added: none (unit dirs g6_slice + g6_to_memory_config: 456/456)
