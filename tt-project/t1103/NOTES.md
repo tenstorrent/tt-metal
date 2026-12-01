@@ -92,3 +92,6 @@ Before it: `../t1097/NOTES.md` (attempt 1 of the run; main's reference lines).
   `pr edit 66680 --body-file -` at 10:20 PST (`edit.out`); read back 10:22 PST (`readback.json`): the live body
   equals the file, head a428516beb69, draft, no review request, open.
 - No follow-up fix is needed: no failure is the change's own.
+- The kept 12 KB tail starts after the pytest summary line (job clean-up steps only). The summary line and the
+  3 `PASSED` lines are in `new-tests-lines.txt`, copied from `fetch.sh`'s output on the whole log; the whole log
+  stays at the job's link.
