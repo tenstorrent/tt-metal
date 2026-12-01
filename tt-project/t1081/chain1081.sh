@@ -8,7 +8,10 @@
 # one line in <name>.results, a progress note with the speed lines of note1081.py (speed only; the quality measures
 # run after the chain, not beside a timed clip), then export1081.py through fasth3-cpu: the job's raw frames become
 # crc-checked lossless copies and are freed, before the next submit, so no CPU work of ours runs beside a timed job.
-# A label that fails (not exit 0 or 7) ends the chain.
+# A label that fails (not exit 0 or 7) ends the chain, except lofi (a decode path never run on this tree): the chain
+# goes on to the next label and ends with fail=1. Once no timed decode is left to run (o10, o4 done, lofi done or
+# failed), `hook1081.sh timed-done` starts beside the rest (the scoring, if the hook is there by then); at the end
+# the chain waits for it and runs `hook1081.sh all-done`.
 # Results: <name>.results (one line a job, PST); <name>.done holds the exit code when the chain ends.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1081; P=/home/smarton/fasth3/tt-metal/tt-project
@@ -34,11 +37,21 @@ n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
   n=$((n + 1)); [ $n -le 240 ] || { say "blx04 still held or not healthy after 8 h: nothing submitted"; FAIL=11; exit 0; }
   sleep 120; done
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
-declare -A TRY
+declare -A TRY FAILED
+HOOK=; HOOKPID=
+timed_done() {
+  local l
+  for l in $LABELS; do
+    [ $l = d10 ] || [ -e $R/out/${SHA:0:12}-$l/done ] || { [ $l = lofi ] && [ -n "${FAILED[lofi]:-}" ]; } || return 1
+  done
+}
+hook() { [ ! -r $D/hook1081.sh ] || bash $D/hook1081.sh $1 "$SHA" >> $D/$N.hook.log 2>&1 || echo "hook $1 rc=$?" >> $D/$N.hook.log; }
+start_hook() { [ -n "$HOOK" ] || ! timed_done || { HOOK=1; hook timed-done & HOOKPID=$!; say "timed labels ended: hook timed-done started"; }; }
 for PASS in 1 2; do
   for LABEL in $LABELS; do
     O=$R/out/${SHA:0:12}-$LABEL
     [ ! -e $O/done ] || continue
+    [ -z "${FAILED[$LABEL]:-}" ] || continue
     [ "$(ran_all)" -lt "$MAXJOBS" ] || { say "job cap $MAXJOBS reached before $LABEL (pass $PASS)"; FAIL=2; break 2; }
     spec=$D/spec-$LABEL.txt
     printf 'ID=t1081-%s\nTASK=t1081\nCONFIG=t1081-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1081.sh %s %s\n' \
@@ -76,13 +89,19 @@ for PASS in 1 2; do
     say "$LABEL.$t lossless copies rc=$x: $(tail -1 $D/$N.log)"
     [ $x = 0 ] || { FAIL=14; say "$LABEL: a lossless copy did not match its raw frames (raw kept): chain stops"; break 2; }
     echo "$LABEL pass=$PASS exit=${CHAIN_JOB_EXIT:-none}" >> $D/$N.labels
+    start_hook
     [ "$CHAIN_JOB_EXIT" = 0 ] && continue
     if [ "$CHAIN_JOB_STATUS" = killed ] || [ "$CHAIN_JOB_STATUS" = preempted ] || [ "$CHAIN_JOB_EXIT" = 7 ]; then
       [ "$CHAIN_JOB_EXIT" = 7 ] || sleep 120  # a user's job took the box (users go first): the next job waits its turn
       continue  # resumed in pass 2
     fi
-    FAIL=1; say "$LABEL ended ${CHAIN_JOB_EXIT:-unsubmitted}: chain stops"; break 2
+    FAIL=1; FAILED[$LABEL]=1
+    if [ $LABEL = lofi ]; then say "lofi ended ${CHAIN_JOB_EXIT:-unsubmitted}: not resumed, the chain goes on"; start_hook; continue; fi
+    say "$LABEL ended ${CHAIN_JOB_EXIT:-unsubmitted}: chain stops"; break 2
   done
 done
 for LABEL in $LABELS; do [ -e $R/out/${SHA:0:12}-$LABEL/done ] || { [ $FAIL != 0 ] || FAIL=7; }; done
+[ -n "$HOOK" ] || { HOOK=1; say "no timed job left: hook timed-done"; hook timed-done; }
+[ -z "$HOOKPID" ] || wait $HOOKPID || true
+hook all-done
 say "chain done fail=$FAIL jobs=$(ran_all)"
