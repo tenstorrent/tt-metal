@@ -220,11 +220,15 @@ def main():
         "VAE tile overlap 32 (H3_VAE_TILE_OVERLAP=32 at worker start) PASSES on 4 of 4 pairs at 10 s and at 4 s on the 4-forward Sol stream clip: "
         f"video decode 1.28 to 1.11 s (0.17 s) and 0.60 to 0.51 s (0.09 s), PSNR 44.3-44.5 dB against the default decode; on the 8-forward Sol clip: {cell['fl8-sol3-v32']}. "
         f"VBench: {nsc} of 44 clips scored" + (f"; not scored by {pst()}: {', '.join(left)}" if left else "") + ". "
-        "The five low-res cells are not runnable (no code path on jobs with a start or last frame) and the lofi decode switch was not run (job cap of 4 used). "
+        "The five low-res cells are not runnable here (no code path on jobs with a start or last frame in this task's tree; retired by the coordinator at 18:58 PST 11-30; task #1072 built and timed that cut since: 9.34 to 7.29 s at 10 s, quality verdict open) and the lofi decode switch was not run (job cap of 4 used). "
         "More exact than my result note of 21:00 PST: of the three overlap-32 clips with a longer total, two had one slow forward (2.50 s, 1.49 s) and one a slow "
-        "prompt encode (0.70 s); the decode is shorter on all 12. The look was by AI on stills, not on playback; nothing lands and serving was not changed."
+        "prompt encode (0.70 s); the decode is shorter on all 12. The look was by AI on stills, not on playback; nothing lands, serving was not changed and nothing of ours touched f302. "
+        "Disk: the 52 raw-frame files (.yuv) under /home/smarton/fasth3/data/t1066/out/ are deleted after both pre-delete checks (about 17 G freed, 5.2 G left); "
+        "clips, latents, lossless exports, pairs and tables are kept. The update named data/t1066/frames/ as the raw frames, but that folder holds only the 12 start and last-frame "
+        "PNGs (21 MB) that RULE.txt cites, so it is kept. Task #1072's scorer reads data/t1066/exports/ and loads score1066.py: neither is touched. "
+        "blx04 change ledger: entries 6791 (the data folder, ends 12-14) and 6792 (the result folder)."
     )
-    unr = "not runnable: no code path"
+    unr = "not runnable: no code path in this task's tree (retired by the coordinator 18:58 PST 11-30; task #1072 built and timed that cut)"
     res = {
         "status": "done",
         "summary": summary,
@@ -248,7 +252,7 @@ def main():
             {"title": "H3_VAE_TILE_OVERLAP=32, 4 forwards Sol, 10 s", "outcome": "kept", "result": "a proposal, not a default: video decode 1.28 to 1.11 s (0.17 s); pass, 4 of 4 pairs; PSNR 44.3 dB against the default decode"},
             {"title": "H3_VAE_TILE_OVERLAP=32, 4 forwards Sol, 4 s", "outcome": "kept", "result": "a proposal, not a default: video decode 0.60 to 0.51 s (0.09 s); pass, 4 of 4 pairs; PSNR 44.5 dB"},
             {"title": "H3_VAE_TILE_OVERLAP=32, 8 forwards Sol, 10 s", "outcome": "shelved", "result": f"video decode 1.28 to 1.12 s (0.16 s); {cell['fl8-sol3-v32']}; shelved with 8 forwards Sol itself"},
-            {"title": "low-res first forwards on jobs with a start or last frame (5 cells)", "outcome": "shelved", "result": "not runnable: no code path; sized at 100-130 lines in pipeline_minimax_h3.py plus tests, estimate 1.0-1.2 s of the 9.3 s clip, not built"},
+            {"title": "low-res first forwards on jobs with a start or last frame (5 cells)", "outcome": "shelved", "result": "not runnable here: no code path in this task's tree; retired 18:58 PST 11-30; built and timed by task #1072 (ltx-rt ad0eadcc6592: 9.34 to 7.29 s at 10 s, quality verdict open)"},
             {"title": "H3_VAE_DECODER_MM_FIDELITY=lofi", "outcome": "shelved", "result": "not run: the task's cap of 4 device jobs was used"},
         ],  # fmt: skip
         "followups": [
@@ -262,14 +266,6 @@ def main():
                      "background: the arm against dense full-resolution steps on the same seeds on the background-stability measure, beside the speed; a cell that swims does not land. "
                      "export: one export only (the /v1 export, x264 ultrafast crf 20, no sharpen, plus lossless for the measures); name each row's attention mode. "
                      "If it passes, put the setting to the user as a default-on proposal for sulphur's stream workers, with the off switch."},
-            {"title": "Low-res first forwards on jobs with a start or last frame, behind a switch, off by default", "kind": "code",
-             "spec": "tt-metal ltx-rt, models/tt_dit/pipelines (pipeline_minimax_h3.py): the low-res first stage skips any job with a start or last frame, so task #1066's cells "
-                     "lowres1-10s, lowres2-10s, lowres1-4s, lowres2-4s and sol8-lowres2-10s had no code path. Build it behind a per-request switch that is off by default: "
-                     "about 100-130 lines plus about 100 lines of tests (sized from the code, not built). Estimate, not measured: 1.0-1.2 s of the 9.3 s stream clip with 2 low-size forwards. "
-                     "Then measure 1 and 2 low-size forwards on the 10 s and 4 s start + last-frame clips (4 forwards Sol) against the control on the same seeds and frames, "
-                     "with the rule, clips and scorer of task #1066 (tt-project/t1066/). The low-res cut on text jobs passed 5 seeds and failed 20: use 20 seeds. "
-                     "background: the arm against dense full-resolution steps on the same seeds on the background-stability measure, beside the speed; a cell that swims does not land. "
-                     "gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left."},
             {"title": "VAE decode switch lofi on the stream clips: one blx04 job",
              "spec": "Task #1066 did not run H3_VAE_DECODER_MM_FIDELITY=lofi (its cap of 4 device jobs was used). One blx04 broker job (600 s cap, preemptable) with "
                      "tt-project/t1066/drive_t1066.py: the fl4-ctl-10s and fl4-ctl-4s clips of task #1066 decoded with the switch, same seeds and frames; decode seconds saved and the "
@@ -302,7 +298,7 @@ def main():
     once("noted", [TTP, "note", note[:3500]])
     ev = (f"task #1066 answered in result.json message (tt-project/t1066/ANSWER.md): 8 forwards Sol 14.86 s for a 10 s start + last-frame clip against 17.46 s dense, "
           f"cannot keep up on one box and all four 8-forward Sol arms MISS RULE.txt on shimmer; H3_VAE_TILE_OVERLAP=32 PASS on 4 of 4 pairs at 10 s and 4 s (decode -0.17 s, -0.09 s); "
-          f"VBench {nsc} of 44 clips; low-res cells not runnable (no code path); pairs /home/smarton/fasth3/private/streaming/cuts/index.html")  # fmt: skip
+          f"VBench {nsc} of 44 clips; low-res cells retired (no code path in this tree; task #1072 built it); pairs /home/smarton/fasth3/private/streaming/cuts/index.html")  # fmt: skip
     if not once("receipt", [TTP, "obligation", "--task", "1066", "receipt", "o350", ev]):
         die("the o350 receipt was refused: file it (ttp obligation receipt o350 ...), then copy tt-project/t1066/result-final.json to the run's result.json")
     rc, o = run([str(ROOT / "tt-project/harness/bin/tp-commit"),
@@ -320,12 +316,14 @@ MESSAGE = """**Stream cuts on one box: 8 forwards with Sol, and VAE tile overlap
 
 Measured on blx04 at ltx-rt 8f79ff9811f4 ({commit}8f79ff9811f4): Mystic 0.25 (`v1tm025`), 1344x768, warm, 4 clips an arm (hedgehog seeds 42 and 43, owl, alley with a face) after a warm-up clip. Times are seconds the device is busy per clip, without the export. Nothing of ours touched f302, and nothing was changed in serving.
 
+New since my notes of 21:00 PST: VBench is in for all 44 clips. It changes no verdict, and overlap 32 on the 8-forward clip moved from open to pass.
+
 **In short**
 - 8 forwards with Sol cannot keep up with a 10 s clip on one box. A start + last-frame clip holds the device 14.86 s (8 dense forwards: 17.46 s). To keep up, a forward would have to take about 1.0 s; it takes 1.86 s dense and 1.38 s sparse.
 - 8 forwards with Sol also miss our written quality rule against 8 dense forwards, in all four arms: shimmer is 12-16% above dense, and the limit is 10%. Sol on 8 forwards is not proposed.
 - 4 forwards with Sol stays the only measured setting that fits a 10 s clip: 9.06 s as served (task #1065).
 - New cut that passes: VAE tile overlap 32 (`H3_VAE_TILE_OVERLAP=32`) shortens the video decode by 0.17 s on a 10 s stream clip and by 0.09 s on a 4 s one, on 4 of 4 pairs each. {short8} It is a proposal for a wider seed check, not a default.
-- Low-res first forwards could not be measured: the pipeline has no such path for jobs with a start or last frame.
+- Low-res first forwards: not measured here. When my jobs ran, the pipeline had no such path for jobs with a start or last frame. Task #1072 has built and timed it since: 9.34 s to 7.29 s on the 10 s stream clip. Its quality verdict is still open.
 - The quality look was made by an AI on stills. Nobody has played the clips or listened to them.
 
 **1. 8 forwards on 10 s clips** (control: 8 dense forwards on the same seeds and frames)
@@ -340,7 +338,7 @@ Measured on blx04 at ltx-rt 8f79ff9811f4 ({commit}8f79ff9811f4): Mystic 0.25 (`v
 | start frame | Sol, 2 dense + 6 sparse | 13.97 s | 2.85 s | {c[s8-sol2]} |
 
 - The rule's limit for shimmer and for pixel-band noise: a miss is a mean more than 10% above the control, or one clip more than 25% above. Percentages are the arm against the control, mean of 4 clips.
-- Can it keep up: no. It takes 14.0-14.9 s of device time for 10 s of video (about 0.3 s less as served: my driver decodes the audio in 0.39 s, serving in 0.06 s). Even with every cut measured or sized so far (overlap 32, 1 dense forward, low-res first forwards) it would stay near 13 s.
+- Can it keep up: no. It takes 14.0-14.9 s of device time for 10 s of video (about 0.3 s less as served: my driver decodes the audio in 0.39 s, serving in 0.06 s). Even with every cut measured so far the start + last-frame clip would stay above 12 s and the start-frame clip at 11.5-11.8 s, if they add up (not measured together): overlap 32 takes 0.16 s, low-res first 2 forwards with Sol counting them about 2.05 s (as on the 4-forward clip, task #1072), prompt reuse 0.29 s on a repeated request.
 - First pass, no gate: PSNR against dense 31.6 and 29.2 dB (start + last frame), 30.4 and 28.0 dB (start frame). Detail is within about 1% of dense in all four arms.
 - Background: on the background-stability measure only 1 of 4 pairs (start + last frame) and 2 of 4 (start frame) have enough camera motion to count. In those no arm clip is outside the dense range. That is too few pairs to clear the background, and the arms miss anyway.
 - Sound, by level and clipping only: the start + last-frame arms are as dense (-17.6 against -17.8 LUFS, peaks under full scale). On the start-frame arms one clip peaks above full scale (0.8 and 0.5 dBTP; dense -0.4).
@@ -372,7 +370,7 @@ Measured on blx04 at ltx-rt 8f79ff9811f4 ({commit}8f79ff9811f4): Mystic 0.25 (`v
 {vbline}
 
 **4. Not measured**
-- Low-res first forwards (cells lowres1-10s, lowres2-10s, lowres1-4s, lowres2-4s, sol8-lowres2-10s): not runnable, no code path. The pipeline skips its low-res first stage on any job with a start or last frame. Building it is one file (`pipeline_minimax_h3.py`), about 100-130 lines plus tests. My estimate is 1.0-1.2 s off the 9.3 s clip; it is not measured.
+- Low-res first forwards (cells lowres1-10s, lowres2-10s, lowres1-4s, lowres2-4s, sol8-lowres2-10s): not runnable in this task, no code path in its tree ({commit}8f79ff9811f4). The cells were retired at 18:58 PST. Task #1072 built the path as a per-request switch, off by default ({commit}ad0eadcc6592, on ltx-rt since 21:24 PST), and timed it on the same kind of clip: 10 s control 9.34 s, 2 low-res forwards 7.75 s, 2 with Sol counting them 7.29 s (saves 2.05 s); 4 s control 4.22 s, 3.83 s and 3.76 s. Its quality verdict is not in yet. 8 forwards with Sol and low-res forwards was not run by either task.
 - `H3_VAE_DECODER_MM_FIDELITY=lofi`, the other VAE decode switch: not run. The task's 4 device jobs were used.
 
 **5. The times add up** (start + last frame, 10 s)
@@ -384,10 +382,10 @@ Measured on blx04 at ltx-rt 8f79ff9811f4 ({commit}8f79ff9811f4): Mystic 0.25 (`v
 
 **6. Gap for the 10 s stream clip** (4 forwards, Sol)
 - Today 9.06 s as served: 0.94 s spare against the 10 s it plays, 5.36 s over the 3.7 s target.
-- Open cuts: 2 dense forwards, 0.52 s (measured and passed, task #1065). VAE overlap 32, 0.17 s (measured and passed here). Low-res first forwards on jobs with frames, 1.0-1.2 s (estimate, not built). Prompt-encode reuse, 0.37 s (sized, task #1067).
+- Open cuts, all measured: 2 dense forwards, 0.52 s (passed, task #1065). VAE overlap 32, 0.17 s (passed here). Low-res first 2 forwards, 1.59 s, or 2.05 s with Sol counting them (task #1072, quality verdict open). Prompt-encode reuse, 0.29 s on a request that repeats its prompt and frames (on ltx-rt by default, {commit}a851b7656b8b).
 - Closed: 1 dense forward saves 0.95 s but missed on shimmer at 10 s (task #1065). Decoding one clip under the next clip's forwards gives at most 0.15 s (task #1067).
-- With the two cuts that passed: about 8.4 s, 1.6 s spare a clip, 4.7 s over the target. With the two sized ones as well, if they add up: 6.8-7.0 s, 3.1-3.3 s over.
-- A user question is a 4 s clip, 4.1-4.3 s of device time on the same chips (task #1067). By this arithmetic that is the spare time of 5 stream clips today and of 3 with the two cuts.
+- With the two cuts that passed: about 8.4 s, 1.6 s spare a clip, 4.7 s over the target. With low-res first 2 forwards counted by Sol (it replaces the 2-dense-forward cut), overlap 32 and prompt reuse, if they add up and the low-res cut passes: about 6.6 s, 3.4 s spare, 2.9 s over. Not measured together.
+- A user question is a 4 s clip, 4.1-4.3 s of device time on the same chips (task #1067). By this arithmetic that is the spare time of 5 stream clips today, of 3 with the two cuts that passed, and of 2 at 6.6 s.
 
 **Files**
 - Page with every clip and every pair (control left, arm right): /home/smarton/fasth3/private/streaming/cuts/index.html

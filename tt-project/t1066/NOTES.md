@@ -1,6 +1,22 @@
 # t1066 notes
 
-## State at 21:25 PST 11-30 (read this first)
+## State at 22:45 PST 11-30: done (read this first)
+- Run 3908 ran `final1066.py` by hand (TTP_RESULT set): VBench 44 of 44, verdicts unchanged except fl8-sol3-v32 OPEN -> PASS.
+  Result note 3 posted, o350 receipt filed, ANSWER.md and result-final.json committed (0be58981a38a), result.json written.
+  Nothing is left to run. Markers final1066.noted and final1066.receipt exist: do not delete them and rerun (it would post twice).
+- The answer text was brought up to the records before sending: low-res first forwards on frame jobs were built and timed by
+  task #1072 (ltx-rt ad0eadcc6592: 9.34 to 7.29 s at 10 s), prompt-encode reuse is on ltx-rt (a851b7656b8b, 0.29 s). The five
+  low-res cells stay "not runnable: no code path" for this task (retired by the coordinator 18:58 PST).
+- Disk (coordinator update 22:00 PST): the 52 raw-frame files `out/8f79ff9811f4-{a,b,c,v32}/*.yuv` under
+  /home/smarton/fasth3/data/t1066 are deleted (about 17 G; 5.2 G left) after both pre-delete checks (no open task's script
+  names them, no symlink into them). Kept: the mp4 clips, latents (.lat.npy) and jsonl under out/, exports/ (lossless x264
+  qp 0, one per scored clip), frames/ (the 12 start and last-frame PNGs RULE.txt cites, 21 MB), vb/, the tree snapshot.
+  Raw frames again, if a measure must be rerun: `ffmpeg -i exports/<clip>.mp4 -f rawvideo -pix_fmt yuv420p <clip>.yuv`
+  (bit-exact: the exports are lossless).
+- Task #1072's score1072.py loads score1066.py and reads data/t1066/exports/ (fl8-dense-*.mp4): do not edit or remove either
+  while it is open. blx04 change ledger: 6791 (data folder, ends 12-14, undo `rm -rf`), 6792 (result folder, kept for the user).
+
+## State at 21:25 PST 11-30 (history)
 - Everything is measured and judged except VBench on 21 of 44 clips (23 scored at 21:19 PST, 3-5 min a clip, one at a
   time on blx04: likely end 22:25-23:05 PST). The look (rule parts 8 and 9) is done, by AI on stills: look.json, commit 8d0d17b0937a.
 - Posted: result note 1 (VAE overlap 32, 21:00 PST), result note 2 (8 forwards with Sol against 8 dense, about 21:05 PST),
