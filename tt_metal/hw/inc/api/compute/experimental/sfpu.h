@@ -61,6 +61,7 @@ struct Exp;
 // clang-format on
 template <auto... TILES>
 struct Dest {};
+// TODO: Unpack<> and Pack<> will also take an LLKOperand type, so a tile from any source (not only a DFB) can be used.
 template <auto... DFB_IDS>
 struct Unpack {};
 template <auto DFB_ID>
