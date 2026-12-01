@@ -155,11 +155,16 @@ _BUFFER_TYPES = ("DRAM", "L1", "L1_SMALL", "TRACE")
 
 def memory_state(device) -> dict:
     """The allocator's state as a value that is equal exactly when nothing was left behind: per buffer type the
-    bytes allocated a bank, the largest free block a bank and a hash of the block table (addresses and sizes)."""
+    bytes allocated a bank, the largest free block a bank, and the number of allocated blocks with a hash of their
+    addresses and sizes."""
     out = {}
     for name in _BUFFER_TYPES:
         view = ttnn.get_memory_view(device, getattr(ttnn.BufferType, name))
-        table = hashlib.sha1(repr(view.block_table).encode()).hexdigest()[:16]
+        # the ALLOCATED blocks by (address, size): block ids and the way the free space is cut are not state
+        rows = sorted(
+            (int(row["address"]), int(row["size"])) for row in view.block_table if str(row["allocated"]) == "yes"
+        )
+        table = f"{len(rows)}:" + hashlib.sha1(repr(rows).encode()).hexdigest()[:16]
         out[name] = [
             int(view.total_bytes_allocated_per_bank),
             int(view.largest_contiguous_bytes_free_per_bank),

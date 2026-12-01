@@ -93,6 +93,8 @@ class Session:
 
             params = get_updated_device_params({"trace_region_size": 32 << 20})
             self.device = ttnn.CreateDevice(device_id=0, **params)
+            self.default_before = ttnn.GetDefaultDevice()
+            ttnn.SetDefaultDevice(self.device)  # (as the ``device`` fixture of the cold cells does)
         elif profile == "mesh":
             from models.demos.common.prefill.runners import runner_utils
             from models.experimental.hy4_preview.tt import prefill_bridge as pb
@@ -134,6 +136,7 @@ class Session:
             ttnn.close_mesh_device(device)
             ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
         else:
+            ttnn.SetDefaultDevice(self.default_before)
             ttnn.close_device(device)
         self.chan.send({"event": "closed"})
 
