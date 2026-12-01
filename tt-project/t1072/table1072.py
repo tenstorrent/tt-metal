@@ -210,7 +210,10 @@ def text(rows, warm, rerun, long):
     lines.append(
         "Clip = the pipeline call (the device hold), export not in it; the first forward of a stage carries its set-up;"
         " the driver's audio decode runs untraced (about 0.3 s more than served, in every arm). Attention: Sol as served"
-        " (H3_SOL_ATTN=1, 3 dense steps); L = forward at 896x512 (dense), d = dense, s = sparse."
+        " (H3_SOL_ATTN=1, 3 dense steps); L = forward at 896x512 (dense), d = dense, s = sparse. Request pattern:"
+        " the jobs ran the tree before task 1070's prompt reuse, so every clip of the control and of the arms pays"
+        " its prompt encode (as blx04 jobs 787, 788 and 790 did); a served request that repeats its prompt and"
+        " frames is about 0.3 s shorter in every arm."
     )
     return ("\n" if long else " ").join(lines)
 
