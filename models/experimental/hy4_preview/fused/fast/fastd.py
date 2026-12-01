@@ -11,11 +11,14 @@ agent's first (priority 1, then 2, then 3; in arrival order within a priority). 
 lock is released, when
 
     idle        no request for HY4_FAST_IDLE s (20)
-    yield       another job has had the lock file open for HY4_FAST_CAP s (60), or a request for the lock is BLOCKED
+    yield       another job has WAITED for the lock for HY4_FAST_CAP s (60), or a request for the lock is BLOCKED
                 in flock (tools/galaxy_lock.sh v2: a job that has waited its limit): the window closes after the
-                request it is in. No window is started while a job that is not the server's has the lock file open,
-                unless a kernel-agent request (priority 1) waits here and that job has been there for less than
-                HY4_FAST_KA_OVER s (300)
+                request it is in; so it does when it is HY4_FAST_MAXAGE s (600) old and a process that is no
+                waiter merely has the lock file open (the kernel agent's: it may be polling). No window is started
+                in front of a job that waits, unless a kernel-agent request (priority 1) waits here and that job
+                has waited under HY4_FAST_KA_OVER s (300), or the request in front has waited HY4_FAST_ENTER s
+                (600) here: its window then enters the ladder like any tier-2 job. A WAITER is a request blocked
+                in flock or a shell that has the lock file open without holding the lock (lock_others)
     life        goal50/LIFE.txt's last line is not "LIFE: none": pending requests are answered "life"
     stop        ONE SIGTERM to fastd: the request in the worker is finished, the device closed, the lock released,
                 queued requests answered "stopping", fastd exits
@@ -63,6 +66,8 @@ DIRTY = os.environ.get("HY4_FAST_DIRTY", LOGS + "/galaxy.kagent.dirty")
 IDLE = float(os.environ.get("HY4_FAST_IDLE", "20"))
 CAP = float(os.environ.get("HY4_FAST_CAP", "60"))
 KA_OVER = float(os.environ.get("HY4_FAST_KA_OVER", "300"))
+ENTER = float(os.environ.get("HY4_FAST_ENTER", "600"))
+MAXAGE = float(os.environ.get("HY4_FAST_MAXAGE", "600"))
 HOLD = float(os.environ.get("HY4_FAST_HOLD", "45"))
 BUDGET = float(os.environ.get("HY4_FAST_BUDGET", "300"))
 CPUS = os.environ.get("HY4_FAST_CPUS", "48-55")
@@ -144,13 +149,24 @@ def session_of(pid: int) -> int:
         return -1
 
 
-def lock_openers(own_session: int) -> list:
-    """The pids outside the window's session that have the lock file open: jobs of other lines waiting for it."""
+SHELLS = ("bash", "sh", "dash")
+
+
+def lock_others(own_session: int):
+    """(waiters, idle): the pids outside the window's session that have the lock file open and do NOT hold the lock.
+
+    A WAITER is one of them that is a shell: the ladder (tools/galaxy_lock.sh galaxy_lock_take) is a shell function,
+    so a job that waits for the board is the shell of its wrapper with the lock file open on a descriptor that holds
+    no lock. Whether a descriptor holds a lock is in /proc/<pid>/fdinfo/<fd> (a "lock:" line: the holder and whoever
+    inherited its descriptor). IDLE is every other one: the kernel agent's own process keeps the file open for its
+    whole run and polls with flock -n; between two polls nothing tells whether it wants the board, so it is no
+    waiter (it is tier 1: it has the lock in front of a window whenever the lock is free) and only bounds a window's
+    age (MAXAGE)."""
     try:
         want = os.stat(LOCK)
     except OSError:
-        return []
-    out = []
+        return [], []
+    waiters, idle = [], []
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
@@ -161,13 +177,18 @@ def lock_openers(own_session: int) -> list:
         for fd in fds:
             try:
                 st = os.stat(f"/proc/{name}/fd/{fd}")
+                if st.st_ino != want.st_ino or st.st_dev != want.st_dev:
+                    continue
+                with open(f"/proc/{name}/fdinfo/{fd}") as f:
+                    holds = any(ln.startswith("lock:") for ln in f)
+                with open(f"/proc/{name}/comm") as f:
+                    comm = f.read().strip()
             except OSError:
                 continue
-            if st.st_ino == want.st_ino and st.st_dev == want.st_dev:
-                if session_of(int(name)) != own_session:
-                    out.append(int(name))
-                break
-    return out
+            if not holds and session_of(int(name)) != own_session:
+                (waiters if comm in SHELLS else idle).append(int(name))
+            break
+    return waiters, idle
 
 
 class Client:
@@ -190,6 +211,7 @@ class Fastd:
         self.t0 = time.time()
         self.hold_until = 0.0
         self.waiter_since = None
+        self.idle_openers = []
         self.waiter_seen = 0.0
         self.scan_at = 0.0
         self.empty_since = time.monotonic()
@@ -528,16 +550,20 @@ class Fastd:
             self.flush(dict(status="error", error=dict(message=f"the window did not start (rc {rc}); log {w['log']}")))
 
     def look(self, now: float, own_session: int) -> None:
-        """Who else has the lock file open (every 5 s): ``waiter_since`` = since when, None when nobody for 10 s."""
+        """Who else is at the lock (every 5 s): ``waiter_since`` = since when a job WAITS (a ladder waiter, lock_others;
+        a request blocked in flock), None when none for 10 s; ``idle_openers``: others that merely have the file open.
+        """
         if now - self.scan_at < 5:
             return
         self.scan_at = now
-        waiters = lock_openers(own_session)
-        if waiters:
+        waiters, self.idle_openers = lock_others(own_session)
+        if waiters or lock_blocked():
             self.waiter_seen = now
             if self.waiter_since is None:
                 self.waiter_since = now
-                log(f"another job has the lock file open (pids {waiters[:5]})")
+                log(
+                    f"another job waits for the lock (pids {waiters[:5]}{', a request blocked in flock' if lock_blocked() else ''})"
+                )
         elif self.waiter_since is not None and now - self.waiter_seen > 10:
             self.waiter_since = None
 
@@ -594,8 +620,11 @@ class Fastd:
                 if self.inflight is None and lock_blocked():
                     self.close_window("yield: a job is blocked in flock (it has waited its limit)")
                 elif self.inflight is None and self.waiter_since is not None and now - self.waiter_since > CAP:
+                    self.close_window(f"yield: another job has waited for the lock for {now - self.waiter_since:.0f} s")
+                elif self.inflight is None and self.idle_openers and w["t_ready"] and now - w["t_ready"] > MAXAGE:
+                    # (a process that merely has the lock file open, the kernel agent's, may be polling for the board)
                     self.close_window(
-                        f"yield: another job has had the lock file open for {now - self.waiter_since:.0f} s"
+                        f"yield: the window is {now - w['t_ready']:.0f} s old and pid {self.idle_openers[0]} has the lock file open"
                     )
         if self.inflight is not None and w is not None and now - self.inflight["sent"] > self.inflight["budget"]:
             if not self.inflight.get("overdue"):
@@ -631,13 +660,18 @@ class Fastd:
         # a new window
         if self.worker is None and self.queue and not self.stopping:
             if not MOCK:
-                # no window while a job that is not ours has the lock file open (it runs, or it waits and would lose
-                # the board to us at every hand-over), unless a kernel-agent request waits here AND that job has
-                # been there for less than KA_OVER s (the kernel agent goes first, but nobody is starved by it)
+                # While another job WAITS for the lock (look) no window is started in front of it, unless (1) a
+                # kernel-agent request waits here and that job has waited under KA_OVER s (the kernel agent goes first,
+                # but starves nobody), or (2) the request in front has waited ENTER s here: the window then enters the
+                # ladder like any job (window.sh: galaxy_lock_take, 6 s of free lock, blocking after its limit), so a
+                # request of the server is never worse off than a cold job. A process that merely has the lock file
+                # open (the kernel agent's, for its whole run) is no waiter and stops nothing.
                 self.look(now, -2)
                 if self.waiter_since is not None:
-                    ka = any(item[2]["prio"] == 1 and not item[2]["gone"] for item in self.queue)
-                    if not (ka and now - self.waiter_since < KA_OVER):
+                    live = [item[2] for item in self.queue if not item[2]["gone"]]
+                    ka = any(req["prio"] == 1 for req in live) and now - self.waiter_since < KA_OVER
+                    old = bool(live) and now - min(req["t_in"] for req in live) >= ENTER
+                    if not (ka or old):
                         return
             self.queue = [item for item in self.queue if not item[2]["gone"]]
             heapq.heapify(self.queue)

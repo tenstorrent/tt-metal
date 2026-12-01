@@ -245,14 +245,68 @@ def test_leak_ends_the_window():
         assert d.stop() == 0
 
 
+def LADDER(lock):
+    """A stand-in for a job in tools/galaxy_lock.sh's ladder: a SHELL with the lock file open, holding no lock."""
+    return ["/bin/bash", "-c", f'exec 9>>"{lock}"; while :; do sleep 0.5; done']
+
+
+def IDLE(lock):
+    """A stand-in for the kernel agent's own process: not a shell, the lock file open for its whole run, no lock."""
+    return [sys.executable, "-c", f"import time; f = open({lock!r}, 'a'); time.sleep(120)"]
+
+
+def test_an_idle_opener_is_no_waiter():
+    """A process that merely has the lock file open (the kernel agent's run_tt_opt.py) neither keeps a window from
+    starting nor closes it at the cap; it only bounds the window's age (HY4_FAST_MAXAGE)."""
+    d = Daemon(HY4_FAST_IDLE="30", HY4_FAST_MAXAGE="9")
+    opener = subprocess.Popen(IDLE(d.lock), start_new_session=True)
+    try:
+        time.sleep(0.3)
+        t0 = time.time()
+        first = d.run(prio=2)
+        assert first["status"] == "ok" and first["window"] == 1 and time.time() - t0 < 2.0, (first, time.time() - t0)
+        while time.time() - t0 < 7.5:  # (cap 2 s, a look every 5 s: a waiter would have closed it by now)
+            assert d.run(prio=2)["window"] == 1
+            time.sleep(0.3)
+        while time.time() - t0 < 20 and d.status()["window"] is not None:
+            d.run(prio=2)
+            time.sleep(0.3)
+        st = d.status()
+        assert "old and pid" in st["last_window"]["why"] and st["last_window"]["age_s"] >= 9.0, st
+    finally:
+        opener.kill()
+        assert d.stop() == 0
+
+
+def test_an_old_request_enters_the_ladder():
+    """A job waits for the lock and an ordinary request arrives: no window in front of the waiter, until the request
+    has waited HY4_FAST_ENTER s; then its window starts all the same (it enters the ladder like any job)."""
+    d = Daemon(HY4_FAST_ENTER="6")
+    waiter = subprocess.Popen(LADDER(d.lock), start_new_session=True)
+    try:
+        time.sleep(0.3)
+        results = {}
+        t0 = time.time()
+        held = d.later(results, "r", prio=2)
+        time.sleep(4.0)
+        assert "r" not in results and d.status()["window"] is None, d.status()
+        held.join()
+        took = time.time() - t0
+        assert results["r"]["status"] == "ok" and results["r"]["window"] == 1 and 6.0 <= took < 14.0, (results, took)
+    finally:
+        waiter.kill()
+        assert d.stop() == 0
+
+
 def test_yield_to_a_waiting_job():
-    """Another job has the lock file open: after the cap the window closes whatever keeps coming; then no window is
-    started for an ordinary request while that job is there, but one is for a kernel-agent request (priority 1)."""
+    """Another job WAITS for the lock (a shell with the lock file open that holds no lock: the ladder's form): after
+    the cap the window closes whatever keeps coming; then no window is started for an ordinary request while that job
+    waits, but one is for a kernel-agent request (priority 1)."""
     d = Daemon(HY4_FAST_IDLE="30")
     waiter = None
     try:
         assert d.run()["window"] == 1
-        waiter = subprocess.Popen(["/bin/bash", "-c", f'exec 9>>"{d.lock}"; exec sleep 60'], start_new_session=True)
+        waiter = subprocess.Popen(LADDER(d.lock), start_new_session=True)
         t0 = time.time()
         while time.time() - t0 < 25:
             try:  # (requests keep the window busy: it must close all the same; the one that meets it is held back)
