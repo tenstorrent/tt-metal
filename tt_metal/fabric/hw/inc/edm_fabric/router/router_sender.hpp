@@ -855,7 +855,7 @@ FORCE_INLINE void visit_channels(
     }
     if constexpr (SenderVc<VC>::forwarding_channels != 0) {
         if (((holding | channels_in_flight) & SenderVc<VC>::forwarding_channels) != 0) {
-            if constexpr (forwards_out_of_line<SenderVc<VC>::forwarding_channels>) {
+            if constexpr (forwards_out_of_line<SenderVc<VC>::forwarding_channels, VC>) {
                 visit_forwarding_channels_out_of_line<SenderVc<VC>::forwarding_channels>(
                     states, holding, channels_in_flight, remote, send_yielded);
             } else {

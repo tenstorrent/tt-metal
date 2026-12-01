@@ -4,16 +4,17 @@
 
 #pragma once
 
-// The inter-domain router's sender pieces: its forwarding channels run out of line. Included by router_sender.hpp,
-// after the channel states it visits.
+// Forwarding channels out of line: an inter-domain router's, and VC2's wherever VC2 forwards over the domain. Included
+// by router_sender.hpp, after the channel states it visits.
 
 namespace fabric_router::sender {
 
-// An inter-domain router's forwarding channels, one copy for all: their constants are data. Inlined per channel, as
-// other routers' are, its VC0 and VC1 channels (out of the domain from this mesh and from another) did not fit its
-// kernel space. Not where a channel needs first-level acks or the bubble's free slots.
-template <uint32_t MASK>
-constexpr bool forwards_out_of_line = is_inter_domain_router && [] {
+// VC's forwarding channels MASK, one copy for all: their constants are data. Inlined per channel, an inter-domain
+// router's VC0 and VC1 channels (out of the domain from this mesh and from another) did not fit its kernel space, nor
+// did VC2's four on the domain's routers with telemetry. VC0 and VC1 stay inlined elsewhere: only inter-domain traffic
+// pays for the call. Not where a channel needs first-level acks or the bubble's free slots.
+template <uint32_t MASK, size_t VC>
+constexpr bool forwards_out_of_line = (is_inter_domain_router || (vc2_forwards && VC == 2)) && [] {
     for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ch++) {
         if (((MASK >> ch) & 1u) != 0 &&
             (is_vc_first_level_ack_enabled[vc_of_sender_channel(ch)] ||
@@ -43,8 +44,9 @@ constexpr ForwardingChannelConstants forwarding_channel_constants() {
         CH};
 }
 
-// visit_channel_with_work's, for a forwarding channel given by its constants
-template <typename Remote>
+// visit_channel_with_work's, for a forwarding channel given by its constants, into the remote receiver channel whose
+// packets-received register is PACKETS_RECEIVED_STREAM (one copy for all of an inter-domain router's VCs)
+template <uint32_t PACKETS_RECEIVED_STREAM, typename Remote>
 __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
     const ForwardingChannelConstants& c,
     SenderChannelProgress& progress,
@@ -70,7 +72,7 @@ __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
             increment_local_update_ptr_val(c.free_slots_stream, 1);
             while (internal_::eth_txq_is_busy(sender_txq_id)) {
             }
-            remote_update_ptr_val<RemoteReceiverChannel<0>::packets_received_stream, sender_txq_id>(1);
+            remote_update_ptr_val<PACKETS_RECEIVED_STREAM, sender_txq_id>(1);
             progress.sent++;
             if constexpr (telemetry::counts_sent) {
                 telemetry::note_sent(size);
@@ -104,7 +106,8 @@ FORCE_INLINE void visit_forwarding_channels_out_of_line(
         if (has_packet || ((channels_in_flight >> CH) & 1u) != 0) {
             static constexpr ForwardingChannelConstants constants = forwarding_channel_constants<CH>();
             auto& state = states.forwarding.template get<CH>();
-            visit_forwarding_channel_out_of_line(
+            visit_forwarding_channel_out_of_line<
+                RemoteReceiverChannel<remote_progress_vc<SenderChannel<CH>::vc>>::packets_received_stream>(
                 constants,
                 state.progress,
                 state.upstream_free_slots_addr,
