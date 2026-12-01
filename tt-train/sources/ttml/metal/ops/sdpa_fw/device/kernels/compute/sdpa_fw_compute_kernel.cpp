@@ -432,9 +432,8 @@ void kernel_main() {
     cb_wait_front(cb_reduction_scaler, onetile);
 
 #ifdef CAUSAL_MASK
-    // The two causal mask tiles (see the writer) are waited for once and reused by every chunk.
-    constexpr uint32_t kCausalMaskTilesFronted = 2U;
-    cb_wait_front(cb_attn_mask, kCausalMaskTilesFronted);
+    // The causal mask tiles (see the writer) are waited for once and reused by every chunk.
+    cb_wait_front(cb_attn_mask, sdpa_items::kNumCausalMaskTiles);
 #endif
 
     for_each_work_item(/* arg_idx */ 0, [](uint32_t item) {
@@ -443,6 +442,6 @@ void kernel_main() {
     });
 
 #ifdef CAUSAL_MASK
-    cb_pop_front(cb_attn_mask, kCausalMaskTilesFronted);
+    cb_pop_front(cb_attn_mask, sdpa_items::kNumCausalMaskTiles);
 #endif
 }

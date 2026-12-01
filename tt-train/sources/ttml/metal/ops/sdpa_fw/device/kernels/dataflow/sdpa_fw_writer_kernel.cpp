@@ -60,6 +60,7 @@ void kernel_main() {
     //   tile[1] = all -1e9: applied on K tiles strictly past the diagonal inside the
     //             diagonal chunk when Sk_chunk_t > 1.
     constexpr uint32_t cb_attn_mask = tt::CBIndex::c_3;
+    static_assert(sdpa_items::kNumCausalMaskTiles == 2U, "the writer generates the diagonal and the all-masked tile");
     generate_pretransformed_causal_mask_tile(cb_attn_mask);
     generate_tile_with_bfloat16_value(cb_attn_mask, BF16_NEG_LARGE_BITS);
 #endif

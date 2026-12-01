@@ -13,6 +13,10 @@
 // Plain C++17, no kernel or host includes.
 namespace sdpa_items {
 
+// Causal mask tiles the writer generates once per core and the compute kernel keeps fronted: [0] the diagonal
+// pattern (0 kept, -1e9 masked), [1] all -1e9 for the K tiles past the diagonal in the diagonal step.
+constexpr uint32_t kNumCausalMaskTiles = 2U;
+
 constexpr uint32_t item_of(uint32_t stack, uint32_t chunk, uint32_t q_num_chunks) {
     return stack * q_num_chunks + chunk;
 }
