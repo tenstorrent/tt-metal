@@ -68,6 +68,7 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/groupnorm_args.hpp"
 #ifdef TRISC_MATH
+#include "lltt.h"
 #include "ckernel_sfpu_sqrt.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #endif
