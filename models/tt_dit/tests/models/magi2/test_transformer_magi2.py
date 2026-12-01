@@ -903,6 +903,7 @@ def test_preview_real_step(mesh_device):
         pytest.skip("set MAGI2_CKPT and MAGI2_REAL_DIR (opt-in real-weight full step)")
     os.makedirs(out_dir, exist_ok=True)
     budget = float(os.environ.get("MAGI2_REAL_BUDGET", "1e9"))
+    perturb = os.environ.get("MAGI2_REAL_PERTURB") == "1"  # also a second reference chain (see the layer loop)
     t_start = time.time()
     torch.set_num_threads(max(torch.get_num_threads(), os.cpu_count() or 1))
     logger.info(f"CPU threads {torch.get_num_threads()}")
@@ -975,9 +976,11 @@ def test_preview_real_step(mesh_device):
         if os.path.exists(state_path):
             saved = torch.load(state_path)
             s_ref, s_chain, first = saved["s_ref"], saved["s_chain"], saved["layer"] + 1
+            s_ref2 = saved.get("s_ref2")
             logger.info(f"pass {name}: resumed after layer {saved['layer']}")
         else:
             s_ref, s_chain, first = h_ref.bfloat16(), h_dev.bfloat16(), 0
+            s_ref2 = h_dev.bfloat16() if perturb else None
             open(jl, "w").close()
         for i in range(first, 40):
             if time.time() - t_start > budget:
@@ -1017,10 +1020,10 @@ def test_preview_real_step(mesh_device):
                 rec["agree_local"] = round(_agreement(idx_local, ref_idx), 5)
                 rec["agree_chain"] = round(_agreement(idx_chain, ref_idx), 5)
                 rec["local_given_pcc"], rec["local_given_rmse"] = stat(out_local, given.float())
-                P._magi2_moe_registry.pop(core._moe_key, None)
+                if not perturb:
+                    P._magi2_moe_registry.pop(core._moe_key, None)
             else:
                 ref_out = run_ref(ref_layer, s_ref)
-            t3 = time.time()
             ref_f = ref_out.bfloat16().float()
             rec["local_pcc"], rec["local_rmse"] = stat(out_local, ref_f)
             rec["update_pcc"], rec["update_rmse"] = stat(out_local - s_ref.float(), ref_f - s_ref.float())
@@ -1031,13 +1034,30 @@ def test_preview_real_step(mesh_device):
             rec["mean_abs_local"] = round(out_local.abs().mean().item(), 5)
             rec["mean_abs_chain"] = round(out_chain.abs().mean().item(), 5)
             rec["max_abs_ref"], rec["max_abs_chain"] = ref_f.abs().max().item(), out_chain.abs().max().item()
-            rec["secs"] = {"load": round(t1 - t0), "device": round(t2 - t1), "ref": round(t3 - t2)}
+            if perturb:
+                # Sensitivity of the model itself: a second CPU reference chain started from the device's embedding
+                # (differs from the reference's at PCC 0.9999985); and the reference fed the device chain's own state
+                # (with the device chain's routing): the device's per-layer error on its own trajectory.
+                if moe is not None:
+                    ref2_out, ref2_idx = _run_with_routing(core, lambda: run_ref(ref_layer, s_ref2))
+                    on_chain, _ = _run_with_routing(core, lambda: run_ref(ref_layer, s_chain), idx_chain[:, perm])
+                    rec["agree_ref2"] = round(_agreement(ref2_idx[:, inv], ref_idx), 5)
+                    P._magi2_moe_registry.pop(core._moe_key, None)
+                else:
+                    ref2_out, on_chain = run_ref(ref_layer, s_ref2), run_ref(ref_layer, s_chain)
+                ref2_f = ref2_out.bfloat16().float()
+                rec["ref2_vs_ref_pcc"], rec["ref2_vs_ref_rmse"] = stat(ref2_f, ref_f)
+                rec["chain_vs_ref2_pcc"] = stat(out_chain, ref2_f)[0]
+                rec["chain_local_given_pcc"], rec["chain_local_given_rmse"] = stat(out_chain, on_chain.float())
+                rec["chain_update_given_pcc"] = stat(out_chain - s_chain.float(), on_chain.float() - s_chain.float())[0]
+                s_ref2 = ref2_out.bfloat16()
+            rec["secs"] = {"load": round(t1 - t0), "device": round(t2 - t1), "ref": round(time.time() - t2)}
             logger.info(f"REAL STEP {json.dumps(rec)}")
             with open(jl, "a") as f:
                 f.write(json.dumps(rec) + "\n")
             s_ref, s_chain = ref_out.bfloat16(), out_chain.bfloat16()
             del ref_layer, dev_layer
-            torch.save({"s_ref": s_ref, "s_chain": s_chain, "layer": i}, state_path + ".tmp")
+            torch.save({"s_ref": s_ref, "s_chain": s_chain, "s_ref2": s_ref2, "layer": i}, state_path + ".tmp")
             os.replace(state_path + ".tmp", state_path)
 
         with torch.no_grad():
