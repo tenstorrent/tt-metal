@@ -192,13 +192,10 @@ ProgramDescriptor build_converse_chip_program(
         core_table[table_index(wa.core)] =
             (wa.head_start << cv::table_word::HEAD_START_SHIFT) | (wa.num_heads << cv::table_word::NUM_HEADS_SHIFT);
     }
-    std::vector<uint32_t> reader_table = core_table;
-    std::vector<uint32_t> writer_table = core_table;
-    for (const auto& c : core_plan.worker_cores) {
-        reader_table[table_index(c)] |= converse::noc1_bank_mask(c, grid, core_plan.worker_cores)
-                                        << cv::table_word::NOC_SHIFT;
-        writer_table[table_index(c)] |= (converse::reads_on_noc1(c, grid) ? 0u : 1u) << cv::table_word::NOC_SHIFT;
-    }
+    // Every worker reads DRAM on NoC 0 and writes on NoC 1 (kernel configs below), so reads and writes never share a
+    // NoC link: the reader and writer tables carry the same per-core word.
+    const std::vector<uint32_t>& reader_table = core_table;
+    const std::vector<uint32_t>& writer_table = core_table;
 
     // ---------------- worker reader ----------------
     KernelDescriptor reader;
@@ -269,8 +266,7 @@ ProgramDescriptor build_converse_chip_program(
             "all_to_all_matmul (converse): reader common args exceed the cap");
         reader.emplace_common_runtime_args(common);
     }
-    reader.config = DataMovementConfigDescriptor{
-        .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_0, .noc_mode = NOC_MODE::DM_DYNAMIC_NOC};
+    reader.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_0};
 
     // ---------------- worker writer ----------------
     KernelDescriptor writer;
@@ -298,8 +294,7 @@ ProgramDescriptor build_converse_chip_program(
             "all_to_all_matmul (converse): writer common args exceed the cap");
         writer.emplace_common_runtime_args(common);
     }
-    writer.config = DataMovementConfigDescriptor{
-        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1, .noc_mode = NOC_MODE::DM_DYNAMIC_NOC};
+    writer.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1};
 
     // ---------------- worker compute ----------------
     KernelDescriptor compute;

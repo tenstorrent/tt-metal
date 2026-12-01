@@ -1,26 +1,19 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// all_to_all_matmul converse (in_dim=2 -> out_dim=1) worker reader (NCRISC), with a per-bank NoC choice.
+// all_to_all_matmul converse (in_dim=2 -> out_dim=1) worker reader (NCRISC, NoC 0).
 //
 // Per head h owned by this core:
 //   load_weight_block : W[h] = Kt x Nt bf8_b tiles -> cb_weight (resident across mt); in flight behind the
 //                       first attn tile row, pushed right after it (compute tilizes row 0 before it needs W)
 //   load_attn_block   : one 32-stick tile row at a time -> cb_attn_rm (Kt tile-pages per tile row)
 //
-// Every page (attn stick or W tile) goes out on the NoC picked by a host mask (16 bits, in the core's common arg
-// table word, see below): bit bank + 8 * ((page / num_banks) & 1) set = NoC 1, else NoC 0. The host
-// (converse::noc1_bank_mask) spreads each core's DRAM responses over both NoCs so that no NoC link saturates (with a
-// plain left / right split, the NoC 1 north links of the two DRAM columns are the bottleneck). The reader alone stays
-// DRAM-bound either way; the gain is NoC 1 DRAM-column link bandwidth left free for the fabric_tx pulls / sends.
+// Every DRAM read (attn stick or W tile) is on NoC 0 and every worker write (converse_writer.cpp) on NoC 1, on every
+// core: reads and writes never share a NoC link. (A per-bank split of the reads over both NoCs mixes the two on the
+// links next to the DRAM columns and is no faster.)
 //
-// Raw NoC calls instead of dataflow_kernel_lib::read_sticks_for_tilize (capability, not ergonomics): the helper
-// issues every stick on the kernel's one NoC and ends each tile row with noc_async_read_barrier(), which only
-// counts this RISC's reads on its own NoC. Here NCRISC also issues on the other NoC through that NoC's read
-// command buffer (buf 1; the worker writer on that NoC never reads, so the buffer is free), and completion is
-// tracked with transaction ids (hardware per-trid counters, valid on both NoCs): trid ROW_TRID per tile row,
-// W_TRID for W. The trid is reset to 0 before exit. On one NoC this kernel and the helper perform the same; the
-// bypass exists only for the dual-NoC issue.
+// Completion is tracked with transaction ids: W is issued before the first attn tile row, and each tile row waits
+// only for its own sticks (trid ROW_TRID), not for W (trid W_TRID). The trid is reset to 0 before exit.
 
 #include <cstdint>
 
@@ -34,21 +27,9 @@ namespace {
 constexpr uint32_t ROW_TRID = 1;
 constexpr uint32_t W_TRID = 2;
 
-FORCE_INLINE void set_trid_both(uint32_t trid) {
-    noc_async_read_set_trid(trid, 0);
-    noc_async_read_set_trid(trid, 1);
-}
-
-FORCE_INLINE void barrier_trid_both(uint32_t trid) {
-    noc_async_read_barrier_with_trid(trid, 0);
-    noc_async_read_barrier_with_trid(trid, 1);
-}
-
 template <typename Acc>
-FORCE_INLINE void read_page(const Acc& acc, uint32_t page, uint32_t l1, uint32_t bytes, uint32_t noc1_mask) {
-    const uint32_t unit = (page % NUM_DRAM_BANKS) + NUM_DRAM_BANKS * ((page / NUM_DRAM_BANKS) & 1);
-    const uint8_t noc = (noc1_mask >> unit) & 1;
-    noc_async_read(acc.get_noc_addr(page, 0, noc), l1, bytes, noc);
+FORCE_INLINE void read_page(const Acc& acc, uint32_t page, uint32_t l1, uint32_t bytes) {
+    noc_async_read(acc.get_noc_addr(page), l1, bytes);
 }
 }  // namespace
 
@@ -71,7 +52,7 @@ void kernel_main() {
 
     // Common runtime args only (no per-core args, which keeps the launch short):
     //   [attn_addr, w_addr, grid_x, per logical core index y * grid_x + x:
-    //    head_start | num_heads << 8 | noc1_mask << 16]
+    //    head_start | num_heads << 8]
     const uint32_t attn_addr = get_common_arg_val<uint32_t>(args::reader_common::ATTN_ADDR);
     const uint32_t w_addr = get_common_arg_val<uint32_t>(args::reader_common::W_ADDR);
     const uint32_t grid_x = get_common_arg_val<uint32_t>(args::reader_common::GRID_X);
@@ -79,7 +60,6 @@ void kernel_main() {
         args::reader_common::TABLE + get_relative_logical_y() * grid_x + get_relative_logical_x());
     const uint32_t head_start = (core_word >> args::table_word::HEAD_START_SHIFT) & args::table_word::FIELD_MASK;
     const uint32_t num_heads = (core_word >> args::table_word::NUM_HEADS_SHIFT) & args::table_word::FIELD_MASK;
-    const uint32_t noc1_mask = core_word >> args::table_word::NOC_SHIFT;
 
     const auto attn = TensorAccessor(attn_args, attn_addr, attn_page_bytes);
     const auto w = TensorAccessor(w_args, w_addr, w_tile_bytes);
@@ -123,9 +103,9 @@ void kernel_main() {
             cb_reserve_back(cb_weight, w_block_tiles);
             uint32_t l1 = get_write_ptr(cb_weight);
             const uint32_t w_tile0 = h * w_block_tiles;
-            set_trid_both(W_TRID);
+            noc_async_read_set_trid(W_TRID);
             for (uint32_t t = 0; t < w_block_tiles; ++t) {
-                read_page(w, w_tile0 + t, l1, w_tile_bytes, noc1_mask);
+                read_page(w, w_tile0 + t, l1, w_tile_bytes);
                 l1 += w_tile_bytes;
             }
         }
@@ -136,20 +116,20 @@ void kernel_main() {
             const uint32_t rows = (tokens - tok0) < tile_h ? (tokens - tok0) : tile_h;
             cb_reserve_back(cb_attn_rm, Kt);
             uint32_t l1 = get_write_ptr(cb_attn_rm);
-            set_trid_both(ROW_TRID);
+            noc_async_read_set_trid(ROW_TRID);
             for (uint32_t i = 0; i < rows; ++i) {
-                read_page(attn, h * tokens + tok0 + i, l1, stick_bytes, noc1_mask);
+                read_page(attn, h * tokens + tok0 + i, l1, stick_bytes);
                 l1 += padded_stick_bytes;
             }
-            barrier_trid_both(ROW_TRID);
+            noc_async_read_barrier_with_trid(ROW_TRID);
             cb_push_back(cb_attn_rm, Kt);
             if (r == 0) {
-                barrier_trid_both(W_TRID);  // W landed behind the first tile row
+                noc_async_read_barrier_with_trid(W_TRID);  // W landed behind the first tile row
                 cb_push_back(cb_weight, w_block_tiles);
             }
         }
     }
-    set_trid_both(0);
+    noc_async_read_set_trid(0);
 #ifdef A2A_READ_GATE_OFF
     if (gate_role == args::gate_role::SIGNAL) {
         noc_semaphore_inc(gate_addr, 1, noc_index);  // this remote-head core's reads have all landed

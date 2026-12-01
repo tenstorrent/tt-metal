@@ -133,11 +133,6 @@ std::vector<uint32_t> physical_ring(
 uint32_t ring_dst(uint32_t r, uint32_t step, uint32_t n, const std::vector<uint32_t>& ring);
 ttnn::MeshCoordinate coord_with(const ttnn::MeshCoordinate& coord, uint32_t axis, uint32_t value);
 
-// The right half of the grid reads on NoC 1.
-bool reads_on_noc1(const CoreCoord& core, const CoreCoord& grid);
-// The core's per-bank NoC 1 mask: from the fixed table on the 12-wide, <= 8-row grid; else all banks on the right
-// half of the grid (reads_on_noc1) and none on the left.
-uint32_t noc1_bank_mask(const CoreCoord& core, const CoreCoord& grid, const std::vector<CoreCoord>& worker_cores);
 // gate_k = min(n_remote, round(7/12 * n_remote)), rounding half to even.
 uint32_t read_gate_k(uint32_t n_remote);
 

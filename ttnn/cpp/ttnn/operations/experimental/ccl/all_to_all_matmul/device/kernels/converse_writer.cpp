@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// all_to_all_matmul converse (in_dim=2 -> out_dim=1) worker writer (BRISC; NoC 1, or NoC 0 on cores whose reader takes
-// NoC 1) — publish_block.
+// all_to_all_matmul converse (in_dim=2 -> out_dim=1) worker writer (BRISC, NoC 1; the reader takes NoC 0) —
+// publish_block.
 //
 // cb_out holds every block of this core's heads until the program ends (fabric_tx pulls remote
 // blocks from it by address), so blocks are waited cumulatively and nothing is popped before the
@@ -35,7 +35,7 @@ void kernel_main() {
 
     // Common runtime args only (no per-core args, which keeps the launch short):
     //   [out_addr, my_pos, grid_x, table_base, block-counter address per head slot...,
-    //    from table_base, per logical core index y * grid_x + x: head_start | num_heads << 8 | noc << 16]
+    //    from table_base, per logical core index y * grid_x + x: head_start | num_heads << 8]
     const uint32_t out_addr = get_common_arg_val<uint32_t>(args::writer_common::OUT_ADDR);
     // this chip's ring position = source index j
     const uint32_t my_pos = get_common_arg_val<uint32_t>(args::writer_common::MY_POS);
@@ -45,9 +45,7 @@ void kernel_main() {
         get_relative_logical_x());
     const uint32_t head_start = (core_word >> args::table_word::HEAD_START_SHIFT) & args::table_word::FIELD_MASK;
     const uint32_t num_heads = (core_word >> args::table_word::NUM_HEADS_SHIFT) & args::table_word::FIELD_MASK;
-    // One writer kernel over every worker core: this core's NoC is bit 16 of its table word
-    // (NoC 1, or NoC 0 on the cores whose reads default to NoC 1); every write, barrier and inc names it.
-    const uint8_t noc = (core_word >> args::table_word::NOC_SHIFT) & 1;
+    const uint8_t noc = noc_index;  // NoC 1 on every worker core (the reader takes NoC 0)
     constexpr uint32_t counter_args_base = args::writer_common::COUNTERS;
 
     const auto out = TensorAccessor(out_args, out_addr, out_tile_bytes);

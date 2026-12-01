@@ -4,7 +4,6 @@
 #include "converse_planner.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <numeric>
 #include <set>
@@ -21,22 +20,6 @@ namespace {
 
 using tt::tt_fabric::FabricNodeId;
 using tt::tt_metal::distributed::MeshDevice;
-
-// Per-core NoC 1 masks for the 12-wide, 8-row Blackhole worker grid: bit (bank + 8 * page parity) set = that page
-// reads on NoC 1 (see kernels/converse_reader.cpp).
-constexpr uint32_t kMaskCols = 12;
-constexpr uint32_t kMaskRows = 8;
-constexpr std::array<std::array<uint32_t, kMaskCols>, kMaskRows> kNoc1BankMasks = {{
-    {0x844D, 0x5155, 0x81F0, 0x864D, 0xC09C, 0x4C88, 0x7474, 0x5D40, 0x45CD, 0xC3AC, 0x45B6, 0x0905},
-    {0x8C0C, 0x5ACC, 0x94B2, 0x9455, 0x5C5B, 0xF576, 0xC85E, 0x4C4F, 0x45CE, 0x068D, 0x8D45, 0x80C4},
-    {0x1D0A, 0xD49C, 0x3C1D, 0x1434, 0x18C4, 0x1414, 0xE288, 0xC9CE, 0x68D6, 0xED21, 0x4D60, 0x2C4C},
-    {0x3130, 0xB01A, 0x3913, 0x1818, 0x1801, 0x918A, 0x9190, 0xA129, 0x0881, 0x2101, 0x8001, 0x8000},
-    {0x0909, 0x1F91, 0x2118, 0x908A, 0x9302, 0x1119, 0xA998, 0x8909, 0x2E08, 0x09A1, 0x3981, 0x8929},
-    {0x1281, 0x98B8, 0x1000, 0x309A, 0x8B00, 0x008A, 0xB131, 0x1B8A, 0x80C9, 0x0903, 0x4381, 0xC9A3},
-    {0x0000, 0x0122, 0x1252, 0x1030, 0x1003, 0x3131, 0x3012, 0x0141, 0x2302, 0x2230, 0x8000, 0xB121},
-    {0x1011, 0x2201, 0x7210, 0x1050, 0x0242, 0x3312, 0x1113, 0x0101, 0xA363, 0x0120, 0x0301, 0x0009},
-}};
-constexpr uint32_t kAllBanksNoc1 = 0xFFFF;
 
 // Ring step with a signed step (direction +-1 or an offset): (index + step) mod n, non-negative.
 uint32_t ring_step(uint32_t r, int step, uint32_t n, const std::vector<uint32_t>& ring) {
@@ -451,18 +434,6 @@ ttnn::MeshCoordinate coord_with(const ttnn::MeshCoordinate& coord, uint32_t axis
     std::vector<uint32_t> c(coord.coords().begin(), coord.coords().end());
     c[axis] = value;
     return ttnn::MeshCoordinate(ttsl::Span<const uint32_t>(c));
-}
-
-bool reads_on_noc1(const CoreCoord& core, const CoreCoord& grid) { return core.x >= grid.x / 2; }
-
-uint32_t noc1_bank_mask(const CoreCoord& core, const CoreCoord& grid, const std::vector<CoreCoord>& worker_cores) {
-    const bool table_fits =
-        grid.x == kMaskCols &&
-        std::all_of(worker_cores.begin(), worker_cores.end(), [](const CoreCoord& c) { return c.y < kMaskRows; });
-    if (table_fits) {
-        return kNoc1BankMasks[core.y][core.x];
-    }
-    return reads_on_noc1(core, grid) ? kAllBanksNoc1 : 0u;
 }
 
 uint32_t read_gate_k(uint32_t n_remote) {
