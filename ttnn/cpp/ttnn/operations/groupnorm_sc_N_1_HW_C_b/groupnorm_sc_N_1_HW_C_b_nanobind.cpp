@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 #include "device/groupnorm_sc_N_1_HW_C_b_device_operation_types.hpp"
 #include "device/groupnorm_sc_N_1_HW_C_b_program_factory.hpp"
@@ -40,41 +41,35 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
     }
 }
 
-std::optional<int64_t> int_override(const nb::dict& overrides, const char* key) {
-    if (!overrides.contains(key)) {
-        return std::nullopt;
-    }
-    const nb::object value = overrides[key];
-    if (value.is_none()) {
-        return std::nullopt;
-    }
-    return nb::cast<int64_t>(nb::int_(value));
-}
-
-std::optional<bool> bool_override(const nb::dict& overrides, const char* key) {
-    if (!overrides.contains(key)) {
-        return std::nullopt;
-    }
-    const nb::object value = overrides[key];
-    if (value.is_none()) {
-        return std::nullopt;
-    }
-    return PyObject_IsTrue(value.ptr()) == 1;
-}
-
-// The package's TUNING_OVERRIDES as they are now (tests monkeypatch the dict in place), read on every call.
+// The package's TUNING_OVERRIDES as they are now (tests monkeypatch the dict in place), read on every call. One pass
+// over the dict's own entries: a None value (the default of every key) is skipped before its key is looked at, so a
+// call with no override builds and hashes no key string.
 TuningOverrides read_tuning_overrides() {
     const nb::gil_scoped_acquire gil;
     const nb::dict overrides =
         nb::cast<nb::dict>(nb::module_::import_("ttnn.operations.groupnorm_sc_N_1_HW_C_b").attr("TUNING_OVERRIDES"));
-    return TuningOverrides{
-        .max_resident_chunks = int_override(overrides, "max_resident_chunks"),
-        .chunk_tiles_target = int_override(overrides, "chunk_tiles_target"),
-        .max_cores = int_override(overrides, "max_cores"),
-        .exact_moments = bool_override(overrides, "exact_moments"),
-        .gather_rows = int_override(overrides, "gather_rows"),
-        .chunk_zones = bool_override(overrides, "chunk_zones"),
-    };
+    TuningOverrides tuning;
+    for (const auto [key, item] : overrides) {
+        if (item.is_none() || !nb::isinstance<nb::str>(key)) {
+            continue;
+        }
+        const std::string_view name = nb::borrow<nb::str>(key).c_str();
+        const nb::object value = nb::borrow(item);
+        if (name == "max_resident_chunks") {
+            tuning.max_resident_chunks = nb::cast<int64_t>(nb::int_(value));
+        } else if (name == "chunk_tiles_target") {
+            tuning.chunk_tiles_target = nb::cast<int64_t>(nb::int_(value));
+        } else if (name == "max_cores") {
+            tuning.max_cores = nb::cast<int64_t>(nb::int_(value));
+        } else if (name == "exact_moments") {
+            tuning.exact_moments = PyObject_IsTrue(value.ptr()) == 1;
+        } else if (name == "gather_rows") {
+            tuning.gather_rows = nb::cast<int64_t>(nb::int_(value));
+        } else if (name == "chunk_zones") {
+            tuning.chunk_zones = PyObject_IsTrue(value.ptr()) == 1;
+        }
+    }
+    return tuning;
 }
 
 }  // namespace

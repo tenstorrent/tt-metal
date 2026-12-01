@@ -131,8 +131,8 @@ struct CoreWork {
 };
 
 // Bytes available to the program's static CBs on every worker core (Python l1_cb_budget): from the allocator base
-// to the lowest live L1 buffer, ignoring the buffer at `exclude` (nullptr: none). Built from
-// tt::tt_metal::detail::GetMemoryView(device, BufferType::L1).
+// to the lowest live L1 buffer, ignoring the buffer at `exclude` (nullptr: none). From
+// device->lowest_occupied_compute_l1_address(); the memory view's block table only when `exclude` is that buffer.
 uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::Buffer* exclude);
 
 // Formats of the input / gamma / beta (Python formats_of).

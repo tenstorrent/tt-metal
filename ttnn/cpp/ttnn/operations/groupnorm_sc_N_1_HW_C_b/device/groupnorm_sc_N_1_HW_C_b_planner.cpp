@@ -36,8 +36,6 @@ constexpr int64_t OUT_SEQ_BYTES = 2 * OUT_SEQ_PAGES * OUT_SEQ_PAGE_BYTES;
 // Sharded RM pilot span alignment: the 16 B L1 NoC read alignment (L1_BANK_ALIGN is 64).
 constexpr int64_t RM_STICK_ALIGN = L1_BANK_ALIGN / 4;
 
-int64_t gn_ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
-int64_t gn_align_up(int64_t a, int64_t b) { return gn_ceil_div(a, b) * b; }
 // Python floor division (the operands may be negative).
 int64_t gn_floor_div(int64_t a, int64_t b) {
     const int64_t q = a / b;
@@ -58,7 +56,7 @@ int64_t affine_stage_bytes(int64_t W, int64_t map_period, const Formats& fmt) {
     if (fmt.aff_tile) {
         return W * fmt.aff_tile_stage;
     }
-    return gn_align_up(map_period * fmt.aff_elem, L1_BANK_ALIGN) + L1_BANK_ALIGN;
+    return tt::round_up(map_period * fmt.aff_elem, L1_BANK_ALIGN) + L1_BANK_ALIGN;
 }
 
 int64_t gn_staging_bytes(
@@ -66,14 +64,14 @@ int64_t gn_staging_bytes(
     const int64_t stick = is_rm ? map_period * fmt.in_elem : 0;
     int64_t pilot = 0;
     if (sharded && is_rm) {
-        pilot = std::max(stick, pilot_cols * (gn_align_up(stick, RM_STICK_ALIGN) + RM_STICK_ALIGN));
+        pilot = std::max(stick, pilot_cols * (tt::round_up(stick, RM_STICK_ALIGN) + RM_STICK_ALIGN));
     } else if (sharded) {
         pilot = static_cast<int64_t>(MAX_GROUP_LANES) * PILOT_SLOT_BYTES;
     } else {
         pilot = is_rm ? stick : W * fmt.pilot_tile_stage;
     }
     const int64_t affine = n_affine * affine_stage_bytes(W, map_period, fmt);
-    return gn_align_up(std::max(pilot, affine), L1_BANK_ALIGN);
+    return tt::round_up(std::max(pilot, affine), L1_BANK_ALIGN);
 }
 
 int64_t gn_input_ring_pages(int64_t T, int64_t K_alloc, bool stream, bool is_rm) {
@@ -139,12 +137,12 @@ std::optional<GxCandidate> evaluate_gx(int64_t gx, const InterleavedGeom& g, int
     }
     c.U = g.N * gx;
     c.cpi = c.U < g.P ? std::min(g.P / c.U, g.Ht) : 1;
-    c.rows_core_max = gn_ceil_div(g.Ht, c.cpi);
+    c.rows_core_max = tt::div_up(g.Ht, c.cpi);
     c.h = std::max<int64_t>(1, std::min(chunk_target / c.W, c.rows_core_max));
-    const int64_t n_chunks = std::max(gn_ceil_div(c.rows_core_max, c.h), std::min<int64_t>(c.rows_core_max, 2));
-    c.h = gn_ceil_div(c.rows_core_max, n_chunks);
+    const int64_t n_chunks = std::max(tt::div_up(c.rows_core_max, c.h), std::min<int64_t>(c.rows_core_max, 2));
+    c.h = tt::div_up(c.rows_core_max, n_chunks);
     c.T = c.h * c.W;
-    c.R = gn_ceil_div(g.gather_rows * c.cpi, GN_TILE_DIM);
+    c.R = tt::div_up(g.gather_rows * c.cpi, GN_TILE_DIM);
     Footprint f;
     f.W = c.W;
     f.T = c.T;
@@ -162,7 +160,7 @@ std::optional<GxCandidate> evaluate_gx(int64_t gx, const InterleavedGeom& g, int
         c.max_core_tiles = c.rows_core_max * c.W;
         c.cores_used = c.U * c.cpi;
     } else {
-        c.max_core_tiles = gn_ceil_div(c.U, g.P) * g.Ht * c.W;
+        c.max_core_tiles = tt::div_up(c.U, g.P) * g.Ht * c.W;
         c.cores_used = g.P;
     }
     return c;
@@ -194,13 +192,13 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
     const auto& fmt = in.fmt;
     const int64_t N = in.N, HW = in.HW, C = in.C, G = in.G;
     TT_FATAL(HW > 0 && C > 0 && N > 0, "groupnorm_sc_N_1_HW_C_b: empty input (N={}, HW={}, C={})", N, HW, C);
-    const int64_t Ht = gn_ceil_div(HW, GN_TILE_DIM);
-    const int64_t Wt = gn_ceil_div(C, GN_TILE_DIM);
+    const int64_t Ht = tt::div_up(HW, GN_TILE_DIM);
+    const int64_t Wt = tt::div_up(C, GN_TILE_DIM);
     const int64_t Cg = C / G;
     const int64_t L = std::lcm(Cg, GN_TILE_DIM);
     const int64_t span_tiles = L / GN_TILE_DIM;
     const int64_t gps = L / Cg;
-    const int64_t S = gn_ceil_div(C, L);
+    const int64_t S = tt::div_up(C, L);
     int64_t P = static_cast<int64_t>(in.grid_x) * in.grid_y;
     if (tuning.max_cores.has_value()) {
         P = std::max<int64_t>(1, std::min<int64_t>(P, *tuning.max_cores));
@@ -211,7 +209,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
     if (in.out_l1) {
         TT_FATAL(in.l1_num_banks > 0, "groupnorm_sc_N_1_HW_C_b: the device reports no L1 banks");
         const int64_t out_bank_bytes =
-            gn_align_up(gn_ceil_div(N * Ht * Wt, in.l1_num_banks) * fmt.in_tile, L1_BANK_ALIGN);
+            tt::round_up(tt::div_up(N * Ht * Wt, in.l1_num_banks) * fmt.in_tile, L1_BANK_ALIGN);
         if (out_bank_bytes <= l1_budget) {
             l1_budget -= out_bank_bytes;
         }
@@ -231,7 +229,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows) {
             G));
     }
     const int64_t W = best->W, T = best->T, R = best->R, h = best->h;
-    const int64_t B_max = gn_ceil_div(best->rows_core_max, h);
+    const int64_t B_max = tt::div_up(best->rows_core_max, h);
     const int64_t chunk_bytes = fmt.in_tile * T;
     int64_t K_max = gn_floor_div(l1_budget - best->f_fixed, chunk_bytes);
     Footprint f;
@@ -453,7 +451,7 @@ ShardGeom shard_geom(const PlanInputs& in) {
         refuse(fmt::format(
             "{} cores for {} shards of {} rows (sparse grid): every core of the shard grid must hold rows",
             s.gy,
-            gn_ceil_div(s.NHW, s.sh),
+            tt::div_up(s.NHW, s.sh),
             s.sh));
     }
     for (int64_t y = 0; y < s.gy; ++y) {
@@ -537,10 +535,10 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
     const ShardGeom s = shard_geom(in);
     const auto& fmt = in.fmt;
     const auto& tuning = in.tuning;
-    const int64_t R = gn_ceil_div(gather_rows * s.unit_cores, GN_TILE_DIM);
-    const int64_t out_shard_bytes = in.in_place ? 0 : gn_align_up(s.sh * s.sw * fmt.in_elem, L1_BANK_ALIGN);
+    const int64_t R = tt::div_up(gather_rows * s.unit_cores, GN_TILE_DIM);
+    const int64_t out_shard_bytes = in.in_place ? 0 : tt::round_up(s.sh * s.sw * fmt.in_elem, L1_BANK_ALIGN);
     const int64_t l1_budget = static_cast<int64_t>(in.l1_budget) - out_shard_bytes;
-    const int64_t rows_nominal = gn_ceil_div(s.sh, s.tr);
+    const int64_t rows_nominal = tt::div_up(s.sh, s.tr);
     const int64_t cap = chunk_cap(in, rows_nominal, s.W);
 
     Footprint common;
@@ -629,7 +627,7 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
         }
         h = h_ops;
         T = h * s.W;
-        B = gn_ceil_div(rows_core, h);
+        B = tt::div_up(rows_core, h);
         K_max = K_alloc = B;
         footprint = fp_ops;
         stage_pages = stage_pages_rm;
@@ -744,17 +742,22 @@ Plan solve_uncached(const PlanInputs& in) {
 }  // namespace
 
 uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::Buffer* exclude) {
+    const auto& allocator = device->allocator();
+    // The memory view's lowest allocated L1 block, which the allocator keeps without building the block table
+    // (this runs in compute_program_hash, on every call): an absolute address, the view's offsets are from the base.
+    const std::optional<tt::tt_metal::DeviceAddr> lowest = device->lowest_occupied_compute_l1_address();
+    if (!lowest.has_value()) {
+        return allocator->get_statistics(tt::tt_metal::BufferType::L1).total_allocatable_size_bytes;
+    }
+    const uint64_t base = allocator->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    const uint64_t lowest_offset = *lowest > base ? *lowest - base : 0;
+    const uint64_t excluded = exclude != nullptr ? exclude->address() : 0;  // smuggled-rta-ok: CB budget only
+    if (exclude == nullptr || excluded != *lowest) {
+        return lowest_offset;
+    }
+    // The excluded buffer is the lowest one: the next one up comes from the block table.
     const auto view = tt::tt_metal::detail::GetMemoryView(device, tt::tt_metal::BufferType::L1);
     uint64_t budget = view.total_bytes_per_bank;
-    std::optional<uint64_t> excluded_offset;
-    if (exclude != nullptr) {
-        const uint64_t base = const_cast<tt::tt_metal::IDevice*>(device)->allocator()->get_base_allocator_addr(
-            tt::tt_metal::HalMemType::L1);
-        const uint64_t addr = exclude->address();  // smuggled-rta-ok: L1 budget scan on a miss, not a kernel argument
-        if (addr >= base) {
-            excluded_offset = addr - base;
-        }
-    }
     for (const auto& blk : view.block_table) {
         const auto allocated = blk.find("allocated");
         const auto address = blk.find("address");
@@ -762,7 +765,7 @@ uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::B
             continue;
         }
         const uint64_t offset = std::stoull(address->second);
-        if (excluded_offset.has_value() && offset == *excluded_offset) {
+        if (offset == lowest_offset) {
             continue;
         }
         budget = std::min(budget, offset);
@@ -833,7 +836,7 @@ const Plan& solve_plan(const PlanInputs& inputs) {
             return cached;
         }
     }
-    memo.emplace_back(inputs, std::move(plan));
+    memo.emplace_back(inputs, plan);
     return memo.back().second;
 }
 
@@ -881,7 +884,7 @@ std::vector<CoreWork> distribute_work(const Plan& plan, const PlanInputs& inputs
     const ShardGeom s = shard_geom(inputs);
     const auto W = static_cast<int64_t>(plan.W);
     const int64_t h_ops =
-        plan.is_rm ? std::min(chunk_cap(inputs, gn_ceil_div(s.sh, s.tr), W), gn_ceil_div(s.sh, s.tr)) : 0;
+        plan.is_rm ? std::min(chunk_cap(inputs, tt::div_up(s.sh, s.tr), W), tt::div_up(s.sh, s.tr)) : 0;
     work.reserve(static_cast<size_t>(s.gx * s.gy));
     for (int64_t y = 0; y < s.gy; ++y) {
         const int64_t yb = y - (y % s.bh);
@@ -932,7 +935,7 @@ std::vector<CoreWork> distribute_work(const Plan& plan, const PlanInputs& inputs
             w.vc = static_cast<uint32_t>(s.vcols[x]);
             w.l0 = static_cast<uint32_t>((xs / s.Cg) - g_lo);
             w.off0 = static_cast<uint32_t>(xs % s.Cg);
-            w.g_unit = static_cast<uint32_t>(gn_ceil_div(last_ch, s.Cg) - g_lo);
+            w.g_unit = static_cast<uint32_t>(tt::div_up(last_ch, s.Cg) - g_lo);
             w.n_img = static_cast<uint32_t>(n_img);
             w.n_seg = static_cast<uint32_t>(segs.size());
             w.seg_img0 = static_cast<uint32_t>(segs[0].image - n_first);

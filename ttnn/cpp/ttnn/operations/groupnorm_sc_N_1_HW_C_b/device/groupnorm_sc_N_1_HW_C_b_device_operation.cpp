@@ -312,6 +312,7 @@ ttsl::hash::hash_t GroupnormScN1HwCbDeviceOperation::compute_program_hash(
     // footprint and K_max are left out: they change no program). eps is left out too: override_runtime_arguments
     // re-applies it (compute EPS_BITS). The tuning overrides reach the program only through the plan.
     const planner::Plan& p = planner::solve_plan(plan_inputs(attrs, t));
+    set_keyed_plan(p);  // a hit's override_runtime_arguments reads the kernel counts from it
     auto hash = tt::tt_metal::operation::hash_operation<GroupnormScN1HwCbDeviceOperation>(
         attrs.num_groups,
         attrs.in_place,
@@ -400,8 +401,17 @@ Tensor groupnorm_sc_N_1_HW_C_b(
     const std::optional<Tensor>& output,
     const ttnn::operations::groupnorm_sc_N_1_HW_C_b::GroupnormScN1HwCbParams& params) {
     using OperationType = ttnn::operations::groupnorm_sc_N_1_HW_C_b::GroupnormScN1HwCbDeviceOperation;
+    // The Python solved the plan before it allocated the output, so the L1 budget never counted the output's own
+    // buffer (the planner takes the output's bytes off the budget itself). The launch allocates the output before
+    // the key solves the plan: allocate it here instead and pass it as the output, which plan_inputs leaves out of
+    // the budget's lowest-live-buffer scan.
+    std::optional<Tensor> out = output;
+    if (!params.in_place && !out.has_value()) {
+        out = OperationType::create_output_tensors(
+            params, OperationType::tensor_args_t{.input = input, .gamma = gamma, .beta = beta, .output = output});
+    }
     return ttnn::device_operation::launch<OperationType>(
-        params, OperationType::tensor_args_t{.input = input, .gamma = gamma, .beta = beta, .output = output});
+        params, OperationType::tensor_args_t{.input = input, .gamma = gamma, .beta = beta, .output = out});
 }
 
 }  // namespace ttnn::prim

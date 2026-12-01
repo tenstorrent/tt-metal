@@ -15,10 +15,11 @@
 
 namespace ttnn::operations::groupnorm_sc_N_1_HW_C_b {
 
-// Call order per launch: create_output_tensors (the output, or the input in place), compute_program_hash (checks a
-// given output_tensor, then solves the plan: the key holds the plan, never the free L1 it was solved from), then a
-// hit (validate_on_program_cache_hit, override_runtime_arguments) or a miss (validate_on_program_cache_miss,
-// create_descriptor).
+// Call order per launch: ttnn::prim allocates the output when none is given out of place (so the plan's L1 budget
+// leaves it out, as the Python's did), create_output_tensors (the output, or the input in place),
+// compute_program_hash (checks the output, then solves the plan: the key holds the plan, never the free L1 it was
+// solved from), then a hit (validate_on_program_cache_hit, override_runtime_arguments) or a miss
+// (validate_on_program_cache_miss, create_descriptor).
 struct GroupnormScN1HwCbDeviceOperation {
     using operation_attributes_t = GroupnormScN1HwCbParams;
     using tensor_args_t = GroupnormScN1HwCbInputs;

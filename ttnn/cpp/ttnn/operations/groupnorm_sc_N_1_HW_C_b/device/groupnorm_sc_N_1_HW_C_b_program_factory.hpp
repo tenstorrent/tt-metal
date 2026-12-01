@@ -18,6 +18,12 @@ namespace ttnn::operations::groupnorm_sc_N_1_HW_C_b {
 // buffer excluded unless it is the input). Shared by compute_program_hash, validation and create_descriptor.
 planner::PlanInputs plan_inputs(const GroupnormScN1HwCbParams& attrs, const GroupnormScN1HwCbInputs& t);
 
+// The plan compute_program_hash solved for the call being launched (a planner memo entry, valid for the process).
+// The launch computes the key on its own thread right before the cache lookup, so a hit's
+// override_runtime_arguments takes the cached program's kernel counts from it and runs no planner code.
+void set_keyed_plan(const planner::Plan& plan);
+const planner::Plan& keyed_plan();
+
 // The current TUNING_OVERRIDES: the binding installs a provider that reads the Python package's dict on every call;
 // without one, every override is nullopt.
 using TuningProvider = TuningOverrides (*)();

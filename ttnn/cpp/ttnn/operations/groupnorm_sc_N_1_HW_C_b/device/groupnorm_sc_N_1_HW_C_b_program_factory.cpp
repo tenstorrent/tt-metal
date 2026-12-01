@@ -75,6 +75,11 @@ CoreRangeSet merged(const std::vector<CoreCoord>& cores) {
     return CoreRangeSet(ranges).merge_ranges();
 }
 
+const planner::Plan*& keyed_plan_slot() {
+    thread_local const planner::Plan* plan = nullptr;
+    return plan;
+}
+
 TuningProvider& tuning_provider() {
     static TuningProvider provider = nullptr;
     return provider;
@@ -83,6 +88,14 @@ TuningProvider& tuning_provider() {
 }  // namespace
 
 void set_tuning_provider(TuningProvider provider) { tuning_provider() = provider; }
+
+void set_keyed_plan(const planner::Plan& plan) { keyed_plan_slot() = &plan; }
+
+const planner::Plan& keyed_plan() {
+    const planner::Plan* plan = keyed_plan_slot();
+    TT_FATAL(plan != nullptr, "groupnorm_sc_N_1_HW_C_b: a cache hit before any program key was computed");
+    return *plan;
+}
 
 TuningOverrides current_tuning() {
     const TuningProvider provider = tuning_provider();
@@ -94,10 +107,12 @@ planner::PlanInputs plan_inputs(const GroupnormScN1HwCbParams& attrs, const Grou
     const auto& shape = input.logical_shape();
     auto* device = input.device();
     const CoreCoord grid = device->compute_with_storage_grid_size();
-    // The Python measured the budget before the output existed: a preallocated output that is not the input is
-    // left out of the lowest-live-buffer scan.
+    // The Python measured the budget before the output existed: the output (the caller's, or the one the prim
+    // allocated before the launch), when it is an L1 buffer that is not the input, is left out of the
+    // lowest-live-buffer scan.
     const Buffer* exclude = nullptr;
-    if (t.output.has_value() && t.output->buffer() != input.buffer()) {
+    if (t.output.has_value() && t.output->buffer() != input.buffer() &&
+        t.output->buffer()->buffer_type() == BufferType::L1) {
         exclude = t.output->buffer();
     }
     planner::PlanInputs in{
@@ -531,8 +546,9 @@ void GroupnormScN1HwCbProgramFactory::override_runtime_arguments(
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key pins every slot but these: the tensor address slots (reader IN / GAMMA / BETA / OUT_ADDR, writer
-    // OUT_ADDR), compute EPS_BITS (eps is left out of the key) and the shard-backed CBs' addresses.
-    const planner::Plan& plan = planner::solve_plan(plan_inputs(attrs, t));
+    // OUT_ADDR), compute EPS_BITS (eps is left out of the key) and the shard-backed CBs' addresses. The kernel counts
+    // come from the plan this call's key was computed from: no planner code runs on a hit.
+    const planner::Plan& plan = keyed_plan();
     const uint32_t in_addr = t.input.buffer()->address();
     const uint32_t out_addr = output.buffer()->address();
     const uint32_t gamma_addr = t.gamma.has_value() ? t.gamma->buffer()->address() : 0u;
