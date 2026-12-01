@@ -4782,7 +4782,8 @@ class Qwen36Model:
         n_sync = 0
         n_layers = 0
         for layer in self.layers:
-            if layer.is_full_attention:
+            # The single-device Qwen36GatedDeltaNet keeps one conv format and has no width classes.
+            if layer.is_full_attention or not hasattr(layer.attention, "prepare_decode_width"):
                 continue
             n_layers += 1
             if layer.attention.prepare_decode_width(B):
