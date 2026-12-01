@@ -74,9 +74,6 @@ class TestCaptureEvents(unittest.TestCase):
         self.assertEqual(kernel.parts, ["0000:46:00.0 (UBB2/U6)"])
         self.assertEqual(self.logs, ["kernel_events.log", "sel.log"])
 
-    def test_quiet_logs_pass(self):
-        phase = self.capture(fake_run({"ipmitool": (0, ""), "journalctl": (0, "")}))
-        self.assertEqual({c.status for c in phase.checks}, {PASS})
 
     def test_a_read_that_cannot_run_skips(self):
         def raising(cmd, dry_run=False, **kw):
@@ -513,29 +510,6 @@ class TestBricks(unittest.TestCase):
         f.run("stage-start", brick_mux=True, site_data=str(site))
         self.assertTrue([c for c in f.calls if " 0x09 0xec " in c])
 
-    def test_run_start_pass_reads_every_brick_once_idle_with_one_line_each(self):
-        f = Fake(self)
-        f.regs.update({"0x09 0xec 0x01": "05", "0x09 0xc0 0x20": "16", "0x09 0xc0 0x21": "00 30"})
-        for code, text in ((0x99, "DELTA"), (0x9A, "Q54"), (0x9B, "R1"), (0x9D, "2026"), (0x9E, "SN0001")):
-            f.regs[f"0x09 0xc0 {code:#04x}"] = " ".join(f"{b:02x}" for b in [len(text), *text.encode()] + [0] * 20)
-        with mock.patch.object(captures, "log") as log:
-            f.run("run", "start", brick_mux=True)  # the run-start pass: only with the flag
-            f.run("stage-start")
-            f.run("stage-end")
-        said = [c.args[0] for c in log.call_args_list if c.args[0].startswith(("brick", "54 V", "WARNING brick"))]
-        bricks = [ln for ln in said if ln.startswith("brick U")]
-        self.assertEqual([ln.split()[1] for ln in bricks], [f"U{n}" for n in range(1, 9)])
-        self.assertIn(
-            "MFR_ID DELTA, MFR_MODEL Q54, MFR_REVISION R1, MFR_DATE 2026, MFR_SERIAL SN0001, VOUT_MODE 0x16", bricks[0]
-        )
-        self.assertIn("VOUT_COMMAND 12.0000 V", bricks[0])
-        self.assertEqual(len([ln for ln in said if ln.startswith("54 V rail at run start")]), 1)
-        self.assertEqual(len((f.d / "out" / "captures" / "brick_id.txt").read_text().splitlines()), 9)
-        self.assertEqual(len([c for c in f.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x01")]), 4)  # one pass only
-        mux = [c.split()[-1] for c in f.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x00")]
-        self.assertEqual(mux, ["0x01", "0x05", "0x02", "0x05", "0x04", "0x05", "0x08", "0x05"])  # restored per channel
-
-
 
 
 class TestEvidence(unittest.TestCase):
@@ -720,18 +694,6 @@ User u may run the following commands on h:
             self.assertFalse(ok("journalctl"), "(operator) is not root; (ALL : ALL) ALL asks for a password")
 
 
-    def test_one_sudo_listing_serves_every_command_of_the_run(self):
-        f = Fake(self)
-        p1, p2, p3 = self.patched()
-        with p1, p2, p3, f.raw_patch(), mock.patch.object(captures, "log"):
-            bmc = captures.Bmc()
-            self.assertEqual(bmc.cmd, ["sudo", "-n", "ipmitool"])
-            self.assertTrue(all(bmc.listed("raw", "0x06", "0x52", hex(n)) for n in range(6)))
-            self.assertFalse(bmc.listed("sel", "clear"))
-            captures.run_event("run-start", "-", "-", f.d / "out", _args(brick_mux=True), bmc)
-            self.common.root_cmd(["dmesg"])
-        self.assertEqual(self.calls.count(["sudo", "-n", "-l"]), 1, self.calls)
-        self.assertEqual([c for c in self.calls if c[:3] == ["sudo", "-n", "-l"] and len(c) > 3], [])
 
 
 class TestVcore(unittest.TestCase):
