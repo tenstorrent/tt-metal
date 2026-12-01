@@ -2559,5 +2559,44 @@ TEST_F(SlowDispatchMeshBufferTest, DebugDmaWriteTargets) {
     cluster.get_driver()->get_chip(chip)->get_tt_device()->dma_write(src.data(), base, bytes, u);
     cluster.dram_barrier(chip);
     report("umd_dram0_as_umd_test", mmio_read(core, base));
+
+    // Zero-copy from tt-metal pinned memory, as slow dispatch does it.
+    const CoreCoord w0 = soc.get_preferred_worker_core_for_dram_view(0, 0);
+    const tt_cxy_pair core0(chip, w0.x, w0.y);
+    const uint64_t addr0 = base + soc.get_address_offset(0);
+    const MeshCoordinate coord(0, 0);
+    for (size_t lead_words : {size_t{0}, size_t{16}}) {
+        auto holder = std::make_shared<std::vector<uint32_t, ttsl::aligned_allocator<uint32_t, 4096>>>(
+            src.size() + lead_words, 0);
+        uint32_t* data = holder->data() + lead_words;
+        std::copy(src.begin(), src.end(), data);
+        HostBuffer pinned_part(ttsl::Span<uint32_t>(data, src.size()), MemoryPin(holder));
+        auto pinned = tt_metal::experimental::PinnedMemory::Create(
+            *mesh_device_, MeshCoordinateRangeSet(MeshCoordinateRange(coord, coord)), pinned_part, /*map_to_noc=*/true);
+        auto& sysbuf = pinned->get_buffer(chip);
+        const auto* va = static_cast<const uint8_t*>(sysbuf.get_va());
+        const size_t off = reinterpret_cast<const uint8_t*>(data) - va;
+        std::cout << "[dma-debug] pinned lead=" << lead_words << " va=" << static_cast<const void*>(va)
+                  << " data=" << static_cast<const void*>(data) << " off=" << off << " size=" << sysbuf.get_size()
+                  << " iova=0x" << std::hex << sysbuf.get_iova(0) << " iova(off)=0x" << sysbuf.get_iova(off)
+                  << " noc=0x" << sysbuf.get_noc_address().value_or(0) << " pcie_tile_base=0x"
+                  << tt::tt_metal::MetalContext::instance().hal().get_pcie_tile_local_noc_addr_base() << std::dec
+                  << std::endl;
+        const std::string tag = "lead" + std::to_string(lead_words);
+        clear(core0, addr0);
+        cluster.write_core(data, bytes, core0, addr0, tt::umd::IoOrdering::Relaxed, &sysbuf);
+        cluster.dram_barrier(chip);
+        report(tag + " zero_copy_write_core", mmio_read(core0, addr0));
+        clear(core0, addr0);
+        cluster.get_driver()->get_chip(chip)->get_tt_device()->dma_write_zero_copy(
+            sysbuf.get_iova(off), addr0, bytes, tt_xy_pair{w0.x, w0.y}, tt::umd::get_selected_noc_id());
+        cluster.dram_barrier(chip);
+        report(tag + " zero_copy_umd_direct", mmio_read(core0, addr0));
+        clear(core0, addr0);
+        std::thread([&] { cluster.write_core(data, bytes, core0, addr0, tt::umd::IoOrdering::Relaxed, &sysbuf); })
+            .join();
+        cluster.dram_barrier(chip);
+        report(tag + " zero_copy_other_thread", mmio_read(core0, addr0));
+    }
 }
 }  // namespace tt::tt_metal::distributed::test
