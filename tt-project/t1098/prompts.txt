@@ -1,0 +1,11 @@
+Every render of job 893 (26: the 16 timed clips and 10 warm-ups, both sizes, both arms) was sent its case's video_prompt alone: clean prompt.
+Source: the driver passes CASES[case]["video_prompt"] straight to the pipeline (drive_t1098.py line 342); cases.json (sha256 8641e484fcd1...,
+commit 803b3a5e2ba8, before job 893 was submitted at 05:18 PST) holds no other prompt field. The job's log does not print the prompt; it has no
+'reference sheet' or 'Generated video' text.
+  alley (ca-s6): clean prompt; first 80 characters: 'A slow, steady camera push-in (dolly forward) along a narrow alley of an old Med'
+  hedgehog (c4-s42, c4-s43): clean prompt; first 80 characters: 'A bright, high-quality 3D animated commercial shot set inside the bright, spacio'
+  owl (c1-s42): clean prompt; first 80 characters: 'A bright, high-quality 3D animated commercial shot set outside a modern "FreshMa'
+Mid-clip frames (an AI look on stills, pairs/stills/mid_*.jpg: frames 40, 81, 121, 162, 202 of all 24 scored clips): no sheet content in any clip.
+Seen: the alley push-in to the blue door with the seated person and the scooter; the hedgehog, the hose reel and the rabbit at the table before the
+plant shelves; the owl before the FreshMart store and the car. No grid of panels, no character sheet, no text card.
+So no row of this table is a sheet-prompt row, every shimmer, VBench and background reading stands as a reading, and no second job was run.

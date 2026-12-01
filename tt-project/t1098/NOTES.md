@@ -60,16 +60,23 @@ Serves obligation o364 (the user's shimmer order). Measurement, clips and a prop
   order lddd32-1344, lddd32-1024, dddd32-1344, dddd32-1024. Both were run on made-up rows in a scratch folder (removed).
 - The hand-off message and the final note keep that order.
 
-## Next step (the wake after `chain1098.done`)
+## Result (run 3979, 07:05 PST 12-01): finished, nothing left to do
 
-1. `cat tt-project/t1098/chain1098.results tt-project/t1098/hook1098.steps`; on a failed job quote the last 20 lines
-   and the first error line of `out/ad0eadcc6592-all/batch/run.log`.
-2. Check `flags_ok` and `pattern_ran` in `renders.jsonl` and the "low-res first stage: 1 of 4 forwards at latent
-   32x56" (1344) and "30x40" (1024) lines; the table's speed part prints them.
-3. The look (rule parts 8 and 9): read the sheets in `/home/smarton/fasth3/private/streaming/dense-lowres/pairs/stills/`
-   (`look_`, `win_`, `face_`, `seam_`), write `tt-project/t1098/look.json`
-   (`{"how": "...", "<cell>": {"8": {"miss": false, "note": "..."}, "9": {...}}}`) and `gap.txt` (the open cuts, as
-   task 1082's `gap.txt`), then `fasth3-cpu $PY -I tt-project/t1098/score1098.py judge` again.
-4. A step of `hook1098.steps` with rc 3 or another failure: rerun that stage (`score1098.py work <stage>`; resumable).
-5. Hand-off: result note per cell, `ttp obligation receipt o364`, remove scratch and `data/t1098/jit`,
-   `tp-commit --check`.
+- Job 893 ended clean (exit 0, 06:04 PST; 1 of at most 2 jobs used), every hook step rc 0, `chain1098.done` 06:48 PST.
+- Final table: `/home/smarton/fasth3/private/streaming/dense-lowres/TABLE.txt` (07:02 PST), `verdict.json`, `index.html`,
+  12 pairs in `pairs/`, sheets in `pairs/stills/`. All four cells PASS by RULE.txt; open condition: the user's look.
+  - 1344x768: Lddd + overlap 32 8.95 s as a stream clip (8.84 s measured) against dddd 10.28 s (10.14 s) in this job:
+    fits 9.3 s by 0.35 s; 5.25 s over 3.7 s.
+  - 1024x768: Lddd (5/8) + overlap 32 6.49 s against dddd 7.26 s: under 7 s; 2.79 s over 3.7 s.
+  - dddd + overlap 32: 10.12 s as a stream clip at 1344x768 (over 9.3 s by 0.82 s), 6.92 s at 1024x768.
+  - Band flicker (part 2) is a narrow pass on both Lddd cells: 1.088x and 1.097x against the limit 1.10x.
+- The look (parts 8, 9): an AI look on stills by this worker, recorded in `look.json`; no playback, no person's look.
+- Message id 2142 (06:18 PST), done: `prompts.txt` (every clip a clean prompt: the driver sends the case's
+  `video_prompt` alone; no sheet content in 5 mid-clip frames of each clip, `mid1098.py` made the sheets), and the
+  reconcile with task 1086 in `gap.txt` (dddd 10.14 s here against 9.83 s there: host-bound stages, forwards 2-4 and the
+  decode agree to 0.02 s; which host process is not found). No second job was needed.
+- `score1098.py judge` reads `look.json`, `gap.txt` and `prompts.txt` beside it and marks a pass within 3 points of a
+  limit as narrow.
+- Removed at the hand-off: `/home/smarton/fasth3/data/t1098/jit` (the kernel-cache copy) and `tmp`. Kept (4.0 G, change
+  ledger #6828): the tree copy, the job's records and latents, the lossless frames, exports and measures.
+- Proposal only (no_push): nothing went to ltx-rt or to a serving box.

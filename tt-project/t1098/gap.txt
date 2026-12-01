@@ -1,0 +1,17 @@
+the +0.12 s over task 1082's 1.02 s, explained: the low-res first forward itself saves 0.92 s here (forward 1 2.05 -> 0.77 s; forward 2, the first at full size, 1.86 -> 2.04 s; frame encode 0.13 -> 0.31 s). The other 0.22 s is host time the dddd control carried in this job and the Lddd row did not (set-up 0.11 against 0.01 s, prompt encode 0.48 against 0.43 s, sound decode 0.45 against 0.39 s): not a saving of the cut
+reconcile with task 1086 (message id 2142): dddd at 1344x768 reads 10.14 s here (job 893: 10.20, 10.22, 9.87, 10.27 s; 10.28 s as a stream clip) against 9.83 s there (job 866: 9.82, 9.81, 9.87 s; 9.97 s as a stream clip), +0.31 s on the mean
+  settings: the same (tree ad0eadcc6592, request env H3_SOL_DENSE_JOB=1, the served worker env, prompt reuse off, rows 77531-77719 in rung 77824, blx04)
+  box clock or device: no. Forwards 2-4 (1.84-1.86 s each), the video decode (1.28-1.30 s) and the frame encode (0.12-0.14 s) agree between the two jobs to 0.01-0.02 s
+  where the 0.31 s is: prompt encode +0.10 s (0.48 against 0.38 s), set-up before forward 1 +0.09 s (the alley clip alone paid 0.33 s against 0.02 s), forward 1 +0.07 s (2.06 against 1.99 s), sound decode +0.04 s (the hedgehog seed 43 clip 0.59 against 0.41 s), video decode +0.01 s: host-bound stages, on 3 of the 4 timed clips. The owl clip (9.87 s) and the untimed alley warm-up (9.86 s) sit on task 1086's level
+  what else the job ran: here dddd at 1344x768 was the first block after the cold compile and this driver writes each clip's latents and sound to disk after the render; in job 866 the block came after five ddds clips and nothing was kept. The host had about 100 GB less memory available here (384-388 GB against 487-489 GB) at the same load (38-47 against 43-45). Job 866 has the same kind of single-clip scatter on other rows (dddd 1024x768 hedgehog 42: 7.76 s against 7.21-7.24 s; 6 forwards alley: 10.23 s against 9.75-9.77 s)
+  cause: host-side scatter of 0.2-0.4 s on single clips; which of the above (or which other process on the host) made it is not found. No setting and no device difference
+  what it means for the lead: against task 1086's dddd (9.97 s as a stream clip) Lddd + overlap 32 (8.95 s) saves 1.02 s, against this job's dddd (10.28 s) 1.34 s; it fits 9.3 s by 0.35 s either way
+gap (1344x768): Lddd + overlap 32 8.95 s as a stream clip against the 3.7 s target: 5.25 s left. The three dense forwards at full size alone take 5.75 s (2.04 + 1.85 + 1.86 s), so no cut that keeps them reaches 3.7 s at this size
+gap (1024x768): Lddd (5/8) + overlap 32 6.49 s as measured: 2.79 s left; its three full-size dense forwards take 3.87 s (1.41 + 1.23 + 1.24 s)
+open cuts, seconds a 10 s clip:
+  sparse forwards 3 and 4 (Ldss + overlap 32): 7.70 s measured in task 1082, 1.25 s under Lddd + overlap 32; closed by the shimmer order (dense on every forward is served since 04:41 PST 12-01), not offered
+  two low-res first forwards (LLdd): 0.69 s beyond one low-res forward, measured in task 1072's driver; it missed there on band flicker and doubled background edges, not offered
+  prompt reuse (off in every clip here): at most the prompt encode, 0.33-0.58 s a clip here, when a stream repeats its prompt; an estimate, not measured in this task
+  1024x768 in place of 1344x768: 2.46 s (8.95 -> 6.49 s), measured here; another picture size, the answers cell
+  kernel cuts of the sparse forward (t879/GAP.md): none applies, every forward here is dense
+  8 forwards: closed for 1344x768 by message 2074; no 8-forward clip is in this measure

@@ -699,7 +699,8 @@ def judge():
             ma, mb = mean([x for x, _ in prs]), mean([y for _, y in prs])
             worst = max((x / y if y else 1.0) for x, y in prs)
             bad = (mb > 0 and ma / mb > tol) or worst > one
-            return bad, f"{word} mean {times(ma, mb)} dddd (worst clip {worst:.2f}x)"
+            near = f" [narrow: {ma / mb:.3f}x against the limit {tol:.2f}x]" if mb > 0 and not bad and ma / mb > tol - 0.03 else ""
+            return bad, f"{word} mean {times(ma, mb)} dddd (worst clip {worst:.2f}x){near}"
 
         # 2 band
         b_w, b_f = cmp("band", "F", "whole frame"), cmp("bandwin", "F", "fur window")
@@ -795,6 +796,10 @@ def judge():
     add("  Not done: no speech or lip-sync reading of the sound (the hedgehog and owl prompts hold spoken lines); no look by a person;")
     add("  no clip rendered end to end with overlap 32; no 8-forward clip rendered (the anchor is task 1066's).")
     add("")
+    if (HERE / "prompts.txt").exists():  # the prompt check of message id 2142
+        add("5. THE PROMPT EACH CLIP WAS SENT (message id 2142)")
+        L.extend("  " + x for x in (HERE / "prompts.txt").read_text().splitlines())
+        add("")
     add("Files: clips/ (every row's export and the anchors), pairs/ (one mp4 a clip and cell: control left, the cell right, whole frame above,")
     add("the window 1:1 below), pairs/stills/ (the sheets of the look), RULE.txt, index.html.")
     x = lambda v: "-" if v is None else f"{v:.2f}x"  # noqa: E731

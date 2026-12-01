@@ -1,0 +1,33 @@
+{
+ "how": "An AI look on stills (this worker, 06:50-07:00 PST 12-01), no playback and no look by a person: the alley face at 2x at frames 0, 60, 121, 182, 242 (pairs/stills/face_*.jpg), whole frames at 0, 121, 242 control above and row below (look_*.jpg), the windows at 1:1 at 60, 121, 182 (win_*.jpg, 9 of the 12 sheets), the overlap-32 border crops at 1:1 and at contrast x8 (seam_*.jpg) and 5 mid-clip frames of every clip (mid_*.jpg). Stills show no flicker and no swimming in time: those rest on parts 3 and 4.",
+ "lddd32-1344": {
+  "8": {
+   "miss": false,
+   "note": "no miss (AI look on stills): at frames 0-121 the seated person's face is a few pixels and indistinct in control and row alike; at 182 both show the same older woman with white hair and glasses; nothing melts, doubles or changes identity that the control's does not"
+  },
+  "9": {
+   "miss": false,
+   "note": "no miss (AI look on stills): no artifact and no softer picture on whole frames and 1:1 windows of the 4 clips; the row is another clip of the same scene (poses and camera position differ a little mid-clip), not a fault; the overlap-32 border is equal at 1:1 and a faint line only at contrast x8 (step at most 0.967 grey levels); swimming is not visible on stills (part 4 reads it)"
+  }
+ },
+ "dddd32-1344": {
+  "8": {
+   "miss": false,
+   "note": "no miss (AI look on stills): the face crops match the control's at all five frames (the same latents, another decode)"
+  },
+  "9": {
+   "miss": false,
+   "note": "no miss (AI look on stills): whole frames and 1:1 windows cannot be told from the control's; the overlap-32 border shows only at contrast x8, not at 1:1 (step at most 0.974 grey levels); swimming is not visible on stills (part 4 reads it)"
+  }
+ },
+ "lddd32-1024": {
+  "8": {
+   "miss": false,
+   "note": "no miss (AI look on stills): the same person at frame 182 in control and row, small and indistinct before; at frame 121 the scooter mirror overlaps the person's chest in the row (other content, no melt, doubling or change of identity)"
+  },
+  "9": {
+   "miss": false,
+   "note": "no miss (AI look on stills): no artifact and no softer picture on whole frames and 1:1 windows of the 4 clips; the row is another clip of the same scene (poses differ), not a fault; no overlap-32 border to check (the frames equal the overlap-64 decode by crc); swimming is not visible on stills (part 4 reads it)"
+  }
+ }
+}
