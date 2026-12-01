@@ -1,0 +1,31 @@
+--- g6_to_layout_program_descriptor.py	2026-12-01 21:37:44.804413017 +0100
++++ perf_experiments/to_tile_live_face_rows/ltf_program_descriptor.py	2026-12-01 23:16:12.850925381 +0100
+@@ -55,6 +55,11 @@
+ import ttnn
+
+ KERNEL_DIR = Path(__file__).parent / "kernels"
++# to_tile_live_face_rows: tile writer mode for row_major_to_tile (bf16 output) only; bfp8 keeps 0.
++#   0 whole tiles (op), 1 live face rows after the tilize, 2 no compute: writer builds live face rows.
++WRITE_MODE = 0
++# Mode 2 only when every tile-row has fewer than this many live rows (H < 32 images); else mode 1.
++DIRECT_MAX_H = 32
+
+ # Block and buffer-depth knobs (single source of truth).
+ ROW_DEPTH = 2  # blocks resident in cb_row_block / cb_left_faces / cb_tile_block
+@@ -980,9 +985,13 @@
+                 reads.burst,
+                 int(reads.pace_by_bytes),
+             ]
+-            writer_ct_args = geometry_ct_args + [CB_TILE_BLOCK]
+-            compute_source = "g6_to_layout_tilize_compute.cpp"
+-            compute_ct_args = geometry_ct_args + [CB_ROW_STAGE, CB_TILE_BLOCK]
++            mode = 0 if bfp8_out else WRITE_MODE
++            if mode == 2 and g.height >= DIRECT_MAX_H:
++                mode = 1
++            writer_ct_args = geometry_ct_args + [CB_TILE_BLOCK, mode, CB_ROW_STAGE]
++            if mode != 2:
++                compute_source = "g6_to_layout_tilize_compute.cpp"
++                compute_ct_args = geometry_ct_args + [CB_ROW_STAGE, CB_TILE_BLOCK]
+         else:
+             bfp8_in = plan.regime in _BFP8_UNTILIZE_REGIMES
+             # A bf16 input is a byte copy: as UInt16 the Tensix moves its bytes as integers.
