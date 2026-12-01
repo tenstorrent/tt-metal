@@ -185,8 +185,8 @@ ttnn::device_operation::ProgramArtifacts TilizeSingleCoreProgramFactory::create_
                  .accessor_name = "out",
                  .endpoint_type = DFBEndpointType::PRODUCER,
              }},
-        .compile_time_args =
-            {{"per_core_block_cnt", num_tiles / num_tiles_per_block}, {"per_core_block_tile_cnt", num_tiles_per_block}},
+        .compile_time_args = {{"per_core_block_tile_cnt", num_tiles_per_block}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         .hw_config = std::move(compute_hw),
     };
 
@@ -220,6 +220,11 @@ ttnn::device_operation::ProgramArtifacts TilizeSingleCoreProgramFactory::create_
             .kernel = WRITER,
             .runtime_arg_values =
                 MakeRuntimeArgsForSingleNode(node, {{"num_pages", num_tiles}, {"start_id", uint32_t{0}}}),
+        },
+        KernelRunArgs{
+            .kernel = COMPUTE,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(node, {{"per_core_block_cnt", num_tiles / num_tiles_per_block}}),
         },
     };
     run_args.tensor_args = {{INPUT, a.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
