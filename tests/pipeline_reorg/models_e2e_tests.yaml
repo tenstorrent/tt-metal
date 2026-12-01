@@ -1012,11 +1012,11 @@
     wh_n150:
       timeout: 10
       tier: 1
-      release_ready: true
+      release_ready: false
     bh_p150:
       timeout: 10
       tier: 1
-      release_ready: true
+      release_ready: false
     # wh_n300:
     #   timeout: 15
     #   tier: 1
