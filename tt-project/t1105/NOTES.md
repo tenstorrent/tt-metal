@@ -84,14 +84,19 @@ my worktree renders from: no re-render, the table names it as the landed sha. It
 - The follow-on of cell 1344 (run 4019, `follow1105`) is still scoring VBench (17 of 30 clips at 14:20 PST, about 3 min a
   clip); it runs `table1105.py write` at its end. Do not stop, restart or edit it.
 
-## Next steps (in order)
-1. Both detached jobs ended? `ttp detach --check tt-project/state/runs/4019/follow1105.rc` and
-   `ttp detach --check tt-project/state/runs/4028/landed1105.rc`.
-2. `cat landed1105.results`; a chain rc not 0: the last 20 lines and first error line of that job's log
-   (`chain1105-r<W>-a.log` names it) before any cause is named. NOT byte-equal: export and measure the new clip
-   (`m1105.py` works on `out/`; give it `T1105_R` or copy the record) and say the difference in shimmer_p90.
-3. `../harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python table1105.py write`; read TABLE.txt whole
-   (VBench: 15 pairs, worse on any dimension?).
-4. Final hand-off: result.json `message` (short: per size fits / keeps / VBench / look / settings / what was not done / the
-   folder), `ttp obligation receipt o379`, clean-up (`.scratch1105` dir and file; `data/t1105/{jit,dit_cache,tmp}`, raw
-   frames, `out-landed/*.yuv`), `tp-commit` of this folder, `tp-commit --check`.
+## Final state at 15:30 PST (run 4033): the task is done
+- Both detached jobs ended rc 0. `follow1105`: VBench on 30 clips ended 15:10 PST. `landed1105`: jobs 998 (r1024) and 000
+  (r1344; the id the broker gave after 999) on ltx-rt tip 2c54fa19e0ee: all four reference arm clips byte-equal to the
+  first renders, frames and sound. Jobs used: 983, 995, 998, 000 (4 of 6; no retry; all 600 s limit, preemptable).
+- Final table: `/home/smarton/fasth3/private/fine-noise/two-pass-seeds/TABLE.txt` (319 lines, written 15:15 PST), with
+  RULE.txt, README.txt, index.html, pairs/ (42 files), clips/, for-the-page/. Reports `report-cell-1344.txt`,
+  `report-cell-1024.txt` regenerated with it.
+- 1344x768, P4-672-S2-learned: 8.43 s (fits 9.3 s); keeps the gain on hedgehog and alley, NOT on ex1 (5-seed mean
+  1.74x / 1.45x of dddd; seeds 1, 2, 3, 4 over 1.10x); VBench 15 pairs not worse; the look: late fast camera move on ex1
+  seeds 1, 2, 3 (artifact); alley ghost crop checked on all 5 seeds, none. Not servable by the rule.
+- 1024x768, P4-640-S2-learned: 7.51 s against 7.0 s: stop condition; reference pairs only.
+- The spec's first arm P4-736-S2-learned (736x416) still cannot be asked for as one request after task #1106's landing:
+  the request has one scale for both latent sides (`_lowres_stage`), and 48x84 gives only 24x42, 32x56 or 40x70.
+- Clean-up done: the scratch folder, `data/t1105/{jit,dit_cache,tmp}` removed; data folder 752 M (ledger #6858, ends
+  12-15); the give folder stays for the user's look (ledger #6859).
+- Open: the user's look at the pairs. Nothing changed in serving, in any default or on ltx-rt.

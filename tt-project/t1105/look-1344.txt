@@ -3,12 +3,15 @@ Who looked, and at what: an AI (this task's worker) on the still sheets in for-t
 per-frame series of the measure. Not on the playing clips. No person has looked.
   ex1 seeds 42, 1, 3: whole-frame stills at frames 0, 40, 80, 100 and 120, 160, 200, 242; seed 1 also the window crop.
   hedgehog seed 42: the window crop (the shelf of plants) at frames 40, 100, 120, 200.
-  alley seed 6: the window crop (wall and doors) and the ghost crop at frames 120 to 200; alley seed 2: the ghost crop.
-  Not looked at: the other seeds' sheets (hedgehog 1-4, alley 1, 3, 4, ex1 2 and 4): they are on the page.
+  alley seed 6: the window crop (wall and doors) and the ghost crop at frames 120 to 200; alley seeds 1, 2, 3 and 4: the ghost
+    crop at frames 120, 140, 160, 180, 200 (seeds 1, 3 and 4 added 15:15 PST, after the cell report).
+  Not looked at: the other sheets (hedgehog seeds 1-4; ex1 seeds 2 and 4; the alley's whole-frame and window sheets of seeds
+    1-4): they are on the page.
 What the stills show:
   seams: none seen in the arm on any sheet (no line at a tile edge or at the upscaled grid).
   softness: none seen: the arm's plaster, doors and car are as sharp as dddd's; the detail measure agrees (not softer on any pair).
-  alley ghost outline, frames 120 to 200: none in the arm on seeds 6 and 2. On seed 6 dddd shows a faint outline of the scooter
+  alley ghost outline, frames 120 to 200: none in the arm on any of the 5 seeds: the scooter and its mirrors stay solid while they
+    pass, and at frame 200 the mirror is solid at lower right in dddd and leaving at the right edge in the arm (seeds 1, 3, 4). On seed 6 dddd shows a faint outline of the scooter
     mirror at lower right at frame 200; the arm shows the scooter solid at frame 180 and gone at frame 200.
   swim: a still cannot show it; the measure stands in for it (see the scene tables above).
   ex1 motion: in the arm the wide storefront shot stays still to about frame 120 while the car turns, then the camera moves in to

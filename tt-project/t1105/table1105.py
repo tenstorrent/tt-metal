@@ -325,7 +325,8 @@ def verdict(c):
     w, L, k = c.w, [], c.chosen
     L.append(f"  VERDICT {w}x768, by the rule written first")
     if not k:
-        L.append(f"    Stop condition: {c.ref.get('why', 'no reference measure yet')}. No further seeds at this size; the numbers above are the proposal's.")
+        why = (c.ref.get('why') or 'stop condition: no reference measure yet').rstrip('.')
+        L.append(f"    {why[0].upper() + why[1:]}. The numbers above are the proposal's.")
         c.words = {"servable": False}
         return L
     t = c.times[k]
@@ -414,10 +415,11 @@ workflow's own values are task #1094's reading, /home/smarton/fasth3/private/fin
                   first pass 4 forwards in place of the card's 8-12 (the workflow's 8);
                   second pass 2 forwards in place of the workflow's 3 (0.861111, 0.536111, 0);
                   first-pass size at 1344x768: 672x384 (0.26 MP) or 896x512 (0.46 MP) in place of the workflow's 736x416
-                  (0.31 MP): on task #1104's landing the device upscaler takes only latent heights that split over the 4 mesh
-                  rows, so 736x416 (latent 26x46) does not run there; 0.26 MP is under the card's 0.4-0.6 MP;
+                  (0.31 MP): the request has one scale for both sides, and from latent 48x84 it gives only 24x42, 32x56 or 40x70,
+                  so 736x416 (latent 26x46) cannot be asked for as one request (on task #1104's landing the device upscaler
+                  also refused 26 rows; task #1106's landing lifted that); 0.26 MP is under the card's 0.4-0.6 MP;
                   first-pass size at 1024x768: 640x480 (0.31 MP), the workflow's own scale 5/8, on task #1106's head with the
-                  row fix (parity passed, not landed yet); also under the card's 0.4-0.6 MP;
+                  row fix (parity passed; landed on ltx-rt 13:57 PST 12-01); also under the card's 0.4-0.6 MP;
                   the upscaler runs on the device inside the one request (task #1104's port), not as a ComfyUI node on the host;
                   target 1024x768 beside the card's 1344x768.
   differs (as task #1094's table, restated)
@@ -490,7 +492,7 @@ def landed_lines():
                 continue
             same = a.get("crc32") == b.get("crc32")
             L.append(f"    {n}: frames {'BYTE-EQUAL' if same else 'NOT byte-equal'} (crc32 {a.get('crc32')} on {a['commit'][:12]}, {b.get('crc32')} on "
-                     f"{b['commit'][:12]}, job {b['job']}); sound {snd.get(n, 'not compared')}; time there {b['render_s']:.2f} s"
+                     f"{b['commit'][:12]}, job {b['job']}{' (the id the broker gave after 999)' if b['job'] == '000' else ''}); sound {snd.get(n, 'not compared')}; time there {b['render_s']:.2f} s"
                      + (" (not steady: " + str(b["not_steady"]) + ")" if b.get("not_steady") else ""))
     return L
 
@@ -555,7 +557,8 @@ def report(c):
     L = [f"Shimmer fix, short two-pass as ONE request with the upscaler on the device (task #1105): the {w}x768 table ({M.stamp()}; blx04 job {', '.join(jobs)}, "
          f"commit {', '.join(com)}, {M.HEAD_IS[w]}; Mystic 0.25, 10 s with sound, every forward dense; export x264 veryfast crf 17, no sharpen)."]
     if not k or not c.times.get(k):
-        L.append(f"Stop condition: {c.ref.get('why', 'no arm qualifies')}. No further seeds at this size.")
+        why = (c.ref.get('why') or 'stop condition: no arm qualifies').rstrip('.')
+        L.append(f"{why[0].upper() + why[1:]}.")
     else:
         t, d = c.times[k], c.times["d4"]
         L.append(f"By the rule written first: {M.label(w, k)} (first pass {M.FIRST[(w, k)]}) "
