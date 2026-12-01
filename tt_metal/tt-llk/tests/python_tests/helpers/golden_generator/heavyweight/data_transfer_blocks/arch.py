@@ -265,8 +265,6 @@ class BlackholeArch(ArchGolden):
     l1 = _BLACKHOLE_L1
     unpack = Unpack(_BLACKHOLE_L1)
     # A 16-bit Dest write rounds ties away from zero here, not to even.
-    # Measured on a card: Float16_b elwadd and elwsub match on 8192/8192 that
-    # way, against 1292 and 876 wrong with ties to even.
     fpu = Fpu(
         _BLACKHOLE_L1,
         mantissa_split=_WH_BH_MANTISSA_SPLIT,
