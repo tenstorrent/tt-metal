@@ -29,10 +29,10 @@ case $1 in
     vb & v=$!
     s=0; stages measure,frames,bg4,bg10,pairs,pages || s=$?
     echo "stages rc=$s $(now)"
-    ttp obligation progress o359 "t1082: measures, stills and pairs ended $(now) (rc $s): $(wc -l < /home/smarton/fasth3/private/streaming/stack/measures.jsonl) measure rows, $(ls /home/smarton/fasth3/private/streaming/stack/pairs/*.mp4 2>/dev/null | wc -l) pairs; VBench list still runs" || true
+    for o in o359 o361; do ttp obligation progress $o "t1082: measures, stills and pairs ended $(now) (rc $s): $(wc -l < /home/smarton/fasth3/private/streaming/stack/measures.jsonl) measure rows, $(ls /home/smarton/fasth3/private/streaming/stack/pairs/*.mp4 2>/dev/null | wc -l) pairs; VBench list still runs" || true; done
     wait $v
     $PY -I $D/score1082.py judge > $R/judge.out 2>&1; echo "judge rc=$? $(now)"
     $PY -I $D/score1082.py brief
-    ttp obligation progress o359 "t1082: scoring ended $(now): $(ls $R/vb/*.log 2>/dev/null | wc -l) VBench logs, table judged on the measures in $R/judge.out; the look on the stills and the verdict notes are left" || true ;;
+    for o in o359 o361; do ttp obligation progress $o "t1082: scoring ended $(now): $(ls $R/vb/*.log 2>/dev/null | wc -l) VBench logs, table judged on the measures in $R/judge.out; the look on the stills and the verdict notes are left" || true; done ;;
   *) echo "usage: hook1082.sh all-done <commit>"; exit 2 ;;
 esac
