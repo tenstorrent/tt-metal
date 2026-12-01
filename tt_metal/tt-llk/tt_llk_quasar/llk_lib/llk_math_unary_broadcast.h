@@ -23,7 +23,7 @@ using namespace ckernel::math;
  *
  * @tparam BROADCAST_TYPE: Scalar, row, or column broadcast (must not be NONE), values = <COL/ROW/SCALAR>
  * @tparam unpack_to_dest: When true, UNP_A wrote to dest; ADDR_MOD_3 used for dest<->srcB moves
- * @param tensor_shape: Face geometry (face_r_dim, num_faces) for row-broadcast addrmods
+ * @param tensor_shape: Face geometry (face_r_dim, num_faces) for the unpack_to_dest addrmods
  */
 template <BroadcastType BROADCAST_TYPE, bool unpack_to_dest>
 inline void _llk_math_eltwise_unary_broadcast_addrmod_(const TensorShape& tensor_shape)
@@ -35,15 +35,6 @@ inline void _llk_math_eltwise_unary_broadcast_addrmod_(const TensorShape& tensor
 
     addr_mod_t {.srcb = {.incr = srcb_col_inc}, .dest = {.incr = row_step}}.set(ADDR_MOD_0);
     addr_mod_t {.srcb = {.clr = 1}, .dest = {.incr = row_step}}.set(ADDR_MOD_1);
-
-    if constexpr (BROADCAST_TYPE == BroadcastType::ROW)
-    {
-        addr_mod_t {
-            .srcb = {.incr = static_cast<std::uint8_t>(tensor_shape.face_r_dim)},
-            .dest = {.incr = row_step},
-        }
-            .set(ADDR_MOD_2);
-    }
 
     if constexpr (unpack_to_dest)
     {
@@ -201,7 +192,7 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
         const std::uint32_t rows_per_face = padded_face_rows(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
         const std::uint32_t outer         = (use_elwadd || BROADCAST_TYPE != BroadcastType::SCALAR) ? num_faces : 1U;
         const std::uint32_t inner         = (use_elwadd || BROADCAST_TYPE != BroadcastType::SCALAR) ? rows_per_face : num_faces * rows_per_face;
-        const bool wait_srcb_per_face     = tensor_shape.face_r_dim < FACE_R_DIM;
+        const bool wait_srcb_per_face     = BROADCAST_TYPE != BroadcastType::SCALAR && tensor_shape.face_r_dim < FACE_R_DIM;
 
         if constexpr (use_elwadd)
         {

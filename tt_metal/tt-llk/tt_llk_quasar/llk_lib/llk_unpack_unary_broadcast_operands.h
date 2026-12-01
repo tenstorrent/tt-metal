@@ -54,38 +54,40 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
     {
         if (per_face_l1)
         {
-            const std::uint32_t srcb_posts = (BROADCAST_TYPE == BroadcastType::SCALAR) ? 1u : num_faces;
             const bool faces_side_by_side  = tensor_shape.num_faces_c_dim == 2u; // Nx32; otherwise 32x16 (stacked)
+            std::uint32_t op0;
+            std::uint32_t op1;
+            if constexpr (BROADCAST_TYPE == BroadcastType::SCALAR)
+            {
+                // SCALAR only uses datum 0: read row 0 of face 0, then step 2 L1 tiles (both faces) to the next tile.
+                op0 = TT_OP_UNPACR1_ROW(
+                    0 /*Dst_Row_Idx*/,
+                    0 /*Src_Row_Idx*/,
+                    0 /*Dst_Face_Idx*/,
+                    0 /*Src_Face_Idx*/,
+                    0 /*Dst_Tile_Offset_Idx_Inc*/,
+                    2 /*Src_Tile_Offset_Idx_Inc*/,
+                    buf_desc_id,
+                    1 /*SetDatValid*/);
+            }
+            else if (faces_side_by_side)
+            {
+                // ROW, Nx32: each face is its own column, so read face 0 then face 1.
+                op0 = TT_OP_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1);
+                op1 = TT_OP_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1);
+            }
+            else
+            {
+                // ROW, 32x16: both faces sit in one column, so both read the top face (face 0).
+                op0 = TT_OP_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 0 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1);
+                op1 = TT_OP_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 2 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1);
+            }
 
-            load_replay_buf(
-                0u,
-                srcb_posts,
-                false,
-                0,
-                0,
-                [buf_desc_id, faces_side_by_side]
-                {
-                    if constexpr (BROADCAST_TYPE == BroadcastType::SCALAR)
-                    {
-                        // One read of face 0, then skip both faces to reach the next tile.
-                        TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 2 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1);
-                    }
-                    else if (faces_side_by_side)
-                    {
-                        // ROW, Nx32: each face is its own column, so read face 0 then face 1.
-                        TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1);
-                        TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1);
-                    }
-                    else
-                    {
-                        // ROW, 32x16: both faces sit in one column, so both read the top face (face 0).
-                        TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 0 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1);
-                        TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 2 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1);
-                    }
-                });
+            // No per-tile increment op: the last read already moved the L1 tile counter to the next tile.
+            // SCALAR has a single op, so it uses the one-op constructor.
+            ckernel_template temp = (BROADCAST_TYPE == BroadcastType::SCALAR) ? ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, op0)
+                                                                              : ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, op0, op1);
 
-            // No per-tile increment op: the last TILE_INC already moved the counter to the next tile.
-            ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_REPLAY(0, srcb_posts, 0, 0, 0, 0));
             if constexpr (EN_32BIT_DEST || acc_to_dest)
             {
                 // 32-bit dest and acc_to_dest use ELWADD, which requires dvalid from both SrcA and SrcB.
@@ -105,11 +107,11 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
             {
                 if constexpr (unpack_to_dest)
                 {
-                    TT_UNPACR_DEST_ROW(0 /*Dst_Row_Idx*/, 0 /*Src_Row_Idx*/, 0 /*Dst_Face_Idx*/, 0 /*Src_Face_Idx*/, 0, 0, buf_desc_id, 0 /*SetDatValid*/);
+                    TT_UNPACR_DEST_ROW(0 /*Dst_Row_Idx*/, 0 /*Src_Row_Idx*/, 0 /*Dst_Face_Idx*/, 0 /*Src_Face_Idx*/, 0, 1, buf_desc_id, 0 /*SetDatValid*/);
                 }
                 else
                 {
-                    TT_UNPACR1_ROW(0 /*Dst_Row_Idx*/, 0 /*Src_Row_Idx*/, 0 /*Dst_Face_Idx*/, 0 /*Src_Face_Idx*/, 0, 0, buf_desc_id, 1 /*SetDatValid*/);
+                    TT_UNPACR1_ROW(0 /*Dst_Row_Idx*/, 0 /*Src_Row_Idx*/, 0 /*Dst_Face_Idx*/, 0 /*Src_Face_Idx*/, 0, 1, buf_desc_id, 1 /*SetDatValid*/);
                 }
             });
     }
@@ -121,7 +123,7 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
                 [buf_desc_id]
                 {
                     TT_UNPACR_DEST_ROW(0 /*Dst_Row_Idx*/, 0 /*Src_Row_Idx*/, 0 /*Dst_Face_Idx*/, 0 /*Src_Face_Idx*/, 0, 0, buf_desc_id, 0 /*SetDatValid*/);
-                    TT_UNPACR_DEST_ROW(0 /*Dst_Row_Idx*/, 0 /*Src_Row_Idx*/, 1 /*Dst_Face_Idx*/, 1 /*Src_Face_Idx*/, 0, 0, buf_desc_id, 0 /*SetDatValid*/);
+                    TT_UNPACR_DEST_ROW(0 /*Dst_Row_Idx*/, 0 /*Src_Row_Idx*/, 1 /*Dst_Face_Idx*/, 1 /*Src_Face_Idx*/, 0, 1, buf_desc_id, 0 /*SetDatValid*/);
                 });
         }
         else
@@ -137,7 +139,10 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
                 {
                     for (std::uint32_t face = 0; face < num_faces; ++face)
                     {
-                        TT_UNPACR1_FACE(0 /*Dst Face Idx*/, face % tensor_shape.num_faces_c_dim /*Src Face Idx*/, 0, 0, buf_desc_id, 1 /*SetDatValid*/);
+                        // The last face also moves the L1 tile counter to the next tile.
+                        const std::uint32_t src_tile_inc = (face == num_faces - 1) ? 1u : 0u;
+                        TT_UNPACR1_FACE(
+                            0 /*Dst Face Idx*/, face % tensor_shape.num_faces_c_dim /*Src Face Idx*/, 0, src_tile_inc, buf_desc_id, 1 /*SetDatValid*/);
                     }
                 });
         }
@@ -150,7 +155,7 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
                 if constexpr (unpack_to_dest)
                 {
                     TT_UNPACR_DEST_FACE(0 /*Dst Face Idx*/, 0 /*Src Face Idx*/, 0, 0, buf_desc_id, 0 /*SetDatValid*/);
-                    TT_UNPACR_DEST_FACE(2 /*Dst Face Idx*/, 2 /*Src Face Idx*/, 0, 0, buf_desc_id, 0 /*SetDatValid*/);
+                    TT_UNPACR_DEST_FACE(2 /*Dst Face Idx*/, 2 /*Src Face Idx*/, 0, 1, buf_desc_id, 0 /*SetDatValid*/);
                 }
                 else
                 {
@@ -158,22 +163,13 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
                     TT_UNPACR1_FACE(0 /*Dst Face Idx*/, 0 /*Src Face Idx*/, 0, 0, buf_desc_id, 1 /*SetDatValid*/);
                     TT_UNPACR1_FACE(0 /*Dst Face Idx*/, 0 /*Src Face Idx*/, 0, 0, buf_desc_id, 1 /*SetDatValid*/);
                     TT_UNPACR1_FACE(0 /*Dst Face Idx*/, 2 /*Src Face Idx*/, 0, 0, buf_desc_id, 1 /*SetDatValid*/);
-                    TT_UNPACR1_FACE(0 /*Dst Face Idx*/, 2 /*Src Face Idx*/, 0, 0, buf_desc_id, 1 /*SetDatValid*/);
+                    TT_UNPACR1_FACE(0 /*Dst Face Idx*/, 2 /*Src Face Idx*/, 0, 1, buf_desc_id, 1 /*SetDatValid*/);
                 }
             });
     }
 
-    std::uint32_t inc_src_tile_instrn;
-    if constexpr (unpack_to_dest)
-    {
-        inc_src_tile_instrn = TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 1);
-    }
-    else
-    {
-        inc_src_tile_instrn = TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, UNP_SEL, 1);
-    }
-
-    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0), inc_src_tile_instrn);
+    // The last read of each tile already moves the L1 tile counter, so no separate per-tile INC.
+    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
     if constexpr (unpack_to_dest)
     {
         temp.set_end_op(TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 1));
@@ -215,6 +211,11 @@ inline void _llk_unpack_unary_broadcast_operands_init_(const std::uint32_t buf_d
 
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
+    if constexpr (!unpack_to_dest)
+    {
+        // Nothing on the SrcB path moves UNP_B's dst tile index, so reset it once here.
+        TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
+    }
     _llk_unpack_unary_broadcast_operands_mop_config_<BROADCAST_TYPE, EN_32BIT_DEST, unpack_to_dest, acc_to_dest>(buf_desc_id, tensor_shape, num_tiles);
 }
 
@@ -235,6 +236,10 @@ inline void _llk_unpack_unary_broadcast_operands_(const std::uint32_t start_l1_t
 
     const std::uint32_t hw_tiles_per_sw_tile = tensor_shape.total_num_faces() == NUM_FACES ? 1u : tensor_shape.total_num_faces();
     TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, counter_unp_sel, start_l1_tile_idx * hw_tiles_per_sw_tile);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, counter_unp_sel, 0);
+    if constexpr (unpack_to_dest)
+    {
+        // The INC_DST end op advances UNP_A's dst tile index every tile, so reset it on each call.
+        TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, counter_unp_sel, 0);
+    }
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
 }
