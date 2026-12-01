@@ -5,10 +5,9 @@
 
 """H3-shaped tray-drop loads.
 
-One galaxy's tray 2 (41:00.0-48:00.0) lost its 12 V as a whole tray under H3 2 of 2 times and under plain run.sh 0 of 9.
-Both H3 drops came 5-8 min into a hot phase, with each tray swinging on its own between ~1.2 kW (busy clock: CCL,
-DRAM, PCIe) and the 2.55 kW sensor top every 2-8 s, out of phase with the others; run.sh loads every tray in lockstep
-in minute-long chunks between clock-checked idle quiets.
+Per-tray hi/lo swings out of phase stress a tray's 12 V supply more than the lockstep minute-long chunks between
+clock-checked quiets that plain run.sh loads every tray with: two trays' load steps land in the same instant in
+lockstep, while out-of-phase swings keep re-stepping the supply while it is already loaded.
 
 A shape says, at each moment of the load, which of chunk_load.py's parts run on which tray: "hi" (matmul) or "lo"
 (the busy-clock CCL + DRAM + PCIe mix) per tray. chunk_load.py --shape runs each part per launch on only the trays
@@ -148,12 +147,6 @@ def env(name):
         f"FLEET_BUSBAR_SHAPE={name} FLEET_BUSBAR_ORDER=mix FLEET_BUSBAR_CHUNK_MIN={s['chunks']} FLEET_GAP_S={s['gap']} "
         "FLEET_BUSBAR_RW_AFTER=0 FLEET_BUSBAR_HEAVY_N=1 FLEET_BUSBAR_PCIE_EVERY=1 FLEET_LOAD_TRAYS=1,2,3,4"
     )
-
-
-def minutes(name):
-    s = SHAPES[name]
-    ch = [float(x) for x in s["chunks"].split(",")]
-    return sum(ch) + len(ch) * s["gap"] / 60.0
 
 
 def main(argv):

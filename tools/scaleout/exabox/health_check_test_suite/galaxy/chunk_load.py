@@ -856,8 +856,13 @@ try:
     fell = {}
     FN = {"heavy": p_heavy, "h3": p_h3, "mm": p_mm, "sfpu": p_sfpu, "dram": p_dram, "pcie": p_pcie}
     ref, acc = {}, {}
-    # the in-run capture (numeric_capture.py); off under --trays/--shape (lanes, not one mesh) and without heavy
-    CAP = [nc.Ring(a.capture_ring)] if a.capture_ring > 0 and "heavy" in parts and not TRAYS and SH is None else []
+    # the in-run capture (numeric_capture.py); off under --trays and per-tray shapes (lanes, not one mesh) and
+    # without heavy
+    CAP = (
+        [nc.Ring(a.capture_ring)]
+        if a.capture_ring > 0 and "heavy" in parts and not TRAYS and not (SH and SH.per_tray())
+        else []
+    )
     cap_prev, cap_n = {}, [0]  # (op, chip) -> counter at the last poll; events captured by this load (at most 4)
 
     def zeros_like(t):

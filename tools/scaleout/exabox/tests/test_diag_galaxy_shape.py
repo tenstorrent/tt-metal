@@ -54,6 +54,12 @@ class TestShapeArguments(unittest.TestCase):
         rc, err = run("chunk_load.py", "--shape", "weights", "--trays", "2", "--shape-tray", "3")
         self.assertEqual((rc, "tray 3 is not loaded" in err), (2, True))
 
+    def test_env_lists_the_cli_env_and_minutes_is_gone(self):
+        """env() names the shape in the env the CLI prints; minutes() has no caller and is gone."""
+        self.assertIn("FLEET_BUSBAR_SHAPE=h3-replay", ds.env("h3-replay"))
+        src = (GALAXY / "drop_shapes.py").read_text()
+        self.assertNotIn("def minutes(", src)
+
     def test_state_is_seeded_and_parts_split_by_tray(self):
         a = ds.Shape("h3-replay", (1, 2), 2, 3290)
         b = ds.Shape("h3-replay", (1, 2), 2, 3290)

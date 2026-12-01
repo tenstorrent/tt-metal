@@ -67,9 +67,9 @@ bad = 0
 t_end = time.time() + a.seconds
 
 N = a.n
+beat("open")  # before the mesh opens: a watcher waits on it with a launch-deadline clock
 ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
 m = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, N))
-beat("open")
 try:
     ss.arm()
     ids = list(m.get_device_ids())
