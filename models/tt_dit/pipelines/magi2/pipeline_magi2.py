@@ -37,6 +37,8 @@ from ...parallel.config import ParallelFactor, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
 
 # inference_engine.DEFAULT_NEGATIVE_PROMPT (use_negative_prompt is on in configs/magi2_preview.json).
+DIAG = os.environ.get("MAGI2_DIAG", "0") == "1"  # per-step health log in sample()
+
 NEGATIVE_PROMPT = (
     "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, static, "
     "overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, extra fingers, poorly "
@@ -301,6 +303,13 @@ class Magi2Pipeline:
             v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
             latent = v_sched.step(v, t, latent, return_dict=False)[0]
             audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
+            if DIAG:  # per-step health: non-finite values, magnitudes, MoE routed pairs (top-6 -> ~6 per token)
+                moes = [m for m in (getattr(l.mlp, "moe_mlp", None) for l in model.block.layers) if m is not None]
+                pairs = [m.stats[-1][3] for m in moes if m.stats][:: max(1, len(moes) // 6)]
+                logger.info(f"diag step {i + 1}: nonfinite vc/vu/latent {int((~vc.isfinite()).sum())}/"
+                            f"{int((~vu.isfinite()).sum())}/{int((~latent.isfinite()).sum())}, std vc {vc.float().std():.3f} "
+                            f"vu {vu.float().std():.3f} latent {latent.std():.3f} absmax {latent.abs().max():.2f}, "
+                            f"MoE pairs (every 6th layer) {pairs}")  # fmt: skip
             logger.info(f"step {i + 1}/{num_inference_steps} t={int(t)}: {(time.time() - t0) / (i + 1):.1f} s/step")
         model.release_trace()
         self.timings["preview_denoise_s"] = time.time() - t0
