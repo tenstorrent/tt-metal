@@ -25,6 +25,7 @@ from models.demos.deepseek_v3_d_p.tests.deepseek_v3_matmul_config import (
     SHARED_EXPERT_MATMUL_PARAMS as SHARED_EXPERT_PARAMS,
 )
 from models.demos.deepseek_v3_d_p.tests.deepseek_v3_matmul_config import get_prefill_matmul_program_config
+from models.demos.deepseek_v3_d_p.tt.mla.mla_config import MLA_MATMUL_CONFIG
 from tt_py_test_utils_common.matmul_window import NoBlocksInWindow, NotWindowable, window_matmul
 from tt_py_test_utils_common.op_test_base import OpParameter, OpTestBase
 
@@ -82,47 +83,18 @@ class DeepseekV3MatmulTest(OpTestBase):
 # ---------------------------------------------------------------------------
 
 
-def _auto_selected_config(mesh_device, batch, M, K, N, in1_dtype, compute_config):
-    """The program config matmul selects by itself for this full-size problem (no program_config passed), read with
-    the passive program-config listener. The call runs under a NO_DISPATCH graph capture, so nothing is sent to the
-    device: a core-exclusion check must not run the full grid, suspect core included, before its window."""
-    import torch
+# The batched MLA matmuls (batch = heads) run with the model's own config for their per-chip sequence length
+# (mla_config.py), so the test loads the chips as the model does.
+MODEL_MLA_WEIGHT = {"q_nope_wkv_b1": "wkv_b1", "v_out_wkv_b2": "wkv_b2"}
 
-    dram = ttnn.DRAM_MEMORY_CONFIG
-    mapper = ttnn.ReplicateTensorToMesh(mesh_device)
-    a = ttnn.from_torch(
-        torch.zeros(1, batch, M, K),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        memory_config=dram,
-        mesh_mapper=mapper,
-    )
-    b = ttnn.from_torch(
-        torch.zeros(1, batch, K, N),
-        dtype=in1_dtype,
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        memory_config=dram,
-        mesh_mapper=mapper,
-    )
-    config = None
-    try:
-        ttnn.graph.begin_program_config_capture()
-        try:
-            ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
-            try:
-                ttnn.matmul(a, b, memory_config=dram, dtype=ttnn.bfloat16, compute_kernel_config=compute_config)
-            finally:
-                ttnn.graph.end_graph_capture()
-        finally:
-            config = ttnn.graph.end_program_config_capture()
-    finally:
-        for t in (a, b):
-            t.deallocate(True)
-    if config is None:
-        raise RuntimeError("could not read the matmul's auto-selected program config")
-    return config
+
+def _model_mla_config(workload_id, M):
+    """(program config, output memory config, output dtype) the model runs this batched MLA matmul with."""
+    weight = MODEL_MLA_WEIGHT.get(workload_id)
+    entry = MLA_MATMUL_CONFIG.get(weight, {}).get(M) if weight else None
+    if not isinstance(entry, dict):
+        raise ValueError(f"no model config for batched MLA matmul {workload_id} at M={M}")
+    return entry["program_config"], entry["out_mem_config"], entry["out_dtype"]
 
 
 def _run_matmul_test(
@@ -146,10 +118,12 @@ def _run_matmul_test(
     core doing the work it does on the full grid (tt_py_test_utils_common/matmul_window.py), for core-exclusion
     checks. Without a window the test is unchanged."""
     dram_mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
-    optimal_config = OPTIMAL_PROGRAM_CONFIG.get(workload_id) if workload_id else None
-    program_config = (
-        get_prefill_matmul_program_config(M, K, N, grid_size, optimal_config=optimal_config) if batch == 1 else None
-    )
+    out_mem_config, out_dtype = dram_mem_config, ttnn.DataType.BFLOAT16
+    if batch == 1:
+        optimal_config = OPTIMAL_PROGRAM_CONFIG.get(workload_id) if workload_id else None
+        program_config = get_prefill_matmul_program_config(M, K, N, grid_size, optimal_config=optimal_config)
+    else:
+        program_config, out_mem_config, out_dtype = _model_mla_config(workload_id, M)
     ComputeConfigClass = ttnn.types.BlackholeComputeKernelConfig if is_blackhole() else ttnn.WormholeComputeKernelConfig
     compute_config = ComputeConfigClass(
         math_fidelity=math_fidelity,
@@ -160,7 +134,7 @@ def _run_matmul_test(
 
     if window_size is not None:
         origin = tuple(window_origin or (0, 0))
-        full_config = program_config or _auto_selected_config(mesh_device, batch, M, K, N, in1_dtype, compute_config)
+        full_config = program_config
         try:
             M_window, N_window, program_config = window_matmul(full_config, M, N, tuple(window_size), origin, batch)
         except NoBlocksInWindow as e:
@@ -188,10 +162,10 @@ def _run_matmul_test(
         in1_shape=in1_shape,
         in0_mem_config=dram_mem_config,
         in1_mem_config=dram_mem_config,
-        out_mem_config=dram_mem_config,
+        out_mem_config=out_mem_config,
         in0_dtype=ttnn.DataType.BFLOAT16,
         in1_dtype=in1_dtype,
-        out_dtype=ttnn.DataType.BFLOAT16,
+        out_dtype=out_dtype,
         in0_layout=ttnn.TILE_LAYOUT,
         in1_layout=ttnn.TILE_LAYOUT,
         program_config=program_config,
@@ -201,18 +175,10 @@ def _run_matmul_test(
         determinism_check_interval=determinism_check_interval,
     )
 
-    # ND core attribution. With a program config (batch 1, 2D factory) core (x, y) computes and writes output block
-    # (by = y, bx = x). Without one (batch 32) matmul picks the config at run time, so each check observes it. A
-    # windowed run is observed too: its config carries the window origin (allowed_worker_cores).
-    if window_size is not None:
-        test.nd_core_capture = "matmul_config"
-    elif program_config is not None:
-        test.nd_core_block = (32 * program_config.per_core_M, 32 * program_config.per_core_N)
-        test.nd_core_transpose = bool(program_config.transpose_mcast)
-        grid = program_config.compute_with_storage_grid_size
-        test.nd_core_grid_size = (grid.x, grid.y)
-    else:
-        test.nd_core_capture = "matmul_config"
+    # ND core attribution from the program config the test passes: each core computes and writes one output block
+    # (2D: block (by = y, bx = x); 1D: block i on core i, row-major). A windowed config carries the window origin
+    # (allowed_worker_cores).
+    test.nd_core_config = program_config
 
     test.run_op_test()
 

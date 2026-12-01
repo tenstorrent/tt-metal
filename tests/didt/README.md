@@ -268,8 +268,8 @@ pytest tests/didt/test_ff1_matmul.py::test_grid_size_ff1_matmul -k "2chips and 6
 
 When a determinism check fails, these tests name the Tensix core that computed and wrote the mismatching output:
 the matmul tests (`minimal_matmul`, `mm_mcast_write_ack_failure`, `ff1`, `lm_head`, `sdxl_matmul`, `mm_after_non_mm`,
-`duty_cycle`, `deepseek_v3_128k_matmul`), `binary_mul`, `sdpa_op`, `mla_sdpa` and the conv tests (`resnet_conv`,
-`sdxl_conv`, `sdxl_conv_1280x1280_upsample`). `didt_runner` reads the end-of-run summary lines.
+`duty_cycle`, `deepseek_v3_128k_matmul`), `binary_mul`, `sdpa_op`, `mla_sdpa` and the conv tests with a sharded output
+(`resnet_conv`, `sdxl_conv_1280x1280_upsample`). `didt_runner` reads the end-of-run summary lines.
 Each failing check logs the cores and how many elements differ on each, in device logical and translated coordinates,
 and the run ends with a per-device summary that includes the chip's tray, ASIC, PCI device and board id:
 
@@ -283,16 +283,15 @@ The map from output to core comes from the op's own work split (`tt_py_test_util
 | Op | Map |
 |---|---|
 | matmul 2D / 1D with a program config | one output block per core, from the config (1D: blocks row-major over the grid) |
-| matmul whose config the op selects | the config observed on each checked call (`ttnn.graph.begin/end_program_config_capture`) |
 | binary_ng (interleaved) | contiguous tile ranges per core |
 | SDPA, flash MLA prefill (non-causal) | (batch, head, q-chunk) ranges per core |
 | conv2d, sharded output | the output's shard spec |
-| conv2d, DRAM-sliced (`sdxl_conv`) | each checked call's slices, from a graph capture (`RunMode.NORMAL`) |
 
-Observing a call does not change what runs. A layout that cannot be mapped is reported with the reason, never guessed.
+`sdxl_conv` has no core map: conv2d picks its shard layout and DRAM slices at run time and writes a DRAM-interleaved
+output, so its ND is reported per device. A layout that cannot be mapped is reported with the reason, never guessed.
 For a 2D matmul block the summary also describes where the wrong elements sit inside it (row or column strips, whole
 tiles, one face lane, scattered) and which bits flipped. A test opts in by declaring its layout (`nd_core_block`,
-`nd_core_owner`, `nd_core_capture` or `nd_core_from_shard_spec`, see `OpTestBase`); a test that declares nothing runs
+`nd_core_config`, `nd_core_owner` or `nd_core_from_shard_spec`, see `OpTestBase`); a test that declares nothing runs
 exactly as before. Host-only tests for the maps: `pytest tests/didt/test_nd_core_map.py tests/didt/test_matmul_window.py`.
 
 ### Core-exclusion windows (DeepSeek matmuls)
@@ -302,8 +301,8 @@ exactly the block it computes on the full grid (`tt_py_test_utils_common/matmul_
 `--grid-origin XxY`. Excluding a suspect column or row and checking whether the ND goes away separates a bad core from
 a bad forwarding path. Narrow down by core, not by chip: run the window on the full mesh, good chips included. A
 single-chip rerun iterates faster and loads the chip differently from the multichip screen, and often does not
-reproduce the ND. Configs the op selects itself are read with the program-config listener inside a
-`NO_DISPATCH` capture, so the full grid never runs before the window. Other didt tests refuse `--grid-origin`.
+reproduce the ND. Every DeepSeek matmul passes its program config (the batched MLA ones the model's, from
+`mla_config.py`), so the window is cut from that config. Other didt tests refuse `--grid-origin`.
 
 ```bash
 pytest "tests/didt/test_deepseek_v3_128k_matmul.py::test_deepseek_v3_mla_matmul[blackhole-1chips-x_wq_a]" \

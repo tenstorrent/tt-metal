@@ -129,48 +129,22 @@ class OpTestBase:
     # (first match wins):
     #   nd_core_block = (rows, cols) [+ nd_core_linear_x, nd_core_transpose, nd_core_origin]: one rectangular block
     #       per core, the layout the program config fixes (matmul 2D / 1D)
-    #   nd_core_capture = "conv2d" | "matmul_config": the op decides its layout at run time; each check iteration's
-    #       op call is observed (graph capture / passive program-config listener, neither changes execution) and
-    #       that iteration's layout is used. "conv2d" also needs nd_conv_out_hw = (output height, output width).
+    #   nd_core_config = the matmul program config the test passes (2D or 1D multicast): the same blocks, read from
+    #       the config, including the window origin of a config restricted to a window (matmul_window.py)
     #   nd_core_owner = callable(output_shape) -> (owner tile table, cores): a fixed per-tile table (nd_core_map.py
     #       owner_* builders) from the op's own work split
     #   nd_core_from_shard_spec = True, and a sharded output: the output's shard spec read from that check's output
     #       tensor (each shard is written by the core holding it)
     # Otherwise the mismatch is reported without a core, with the reason. A test that declares none of these runs
-    # exactly as before: no capture, no attribution, no extra logging.
+    # exactly as before: no attribution, no extra logging.
 
     def nd_attribution_enabled(self):
         return bool(
             getattr(self, "nd_core_block", None) is not None
+            or getattr(self, "nd_core_config", None) is not None
             or getattr(self, "nd_core_owner", None)
-            or getattr(self, "nd_core_capture", None)
             or getattr(self, "nd_core_from_shard_spec", False)
         )
-
-    def _run_op(self, observe):
-        """(output, observation): the op run plainly, or under capture when observe and the test asks for it."""
-        if observe and getattr(self, "nd_core_capture", None):
-            return self._run_captured()
-        return self.run_device_operation(), None
-
-    def _run_captured(self):
-        """Run the op once while observing the decisions it makes at run time; returns (output, observation)."""
-        mode = getattr(self, "nd_core_capture", None)
-        if mode == "conv2d":
-            ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-            try:
-                out = self.run_device_operation()
-            finally:
-                graph = ttnn.graph.end_graph_capture()
-            return out, ("conv2d", graph)
-        if mode == "matmul_config":
-            ttnn.graph.begin_program_config_capture()
-            try:
-                out = self.run_device_operation()
-            finally:
-                config = ttnn.graph.end_program_config_capture()
-            return out, ("matmul_config", config)
-        raise ValueError(f"unknown nd_core_capture {mode!r}")
 
     def _cached_layout(self, key, build):
         if key not in self._nd_layout_cache:
@@ -180,7 +154,7 @@ class OpTestBase:
                 self._nd_layout_cache[key] = {"kind": "none", "signature": str(key), "reason": f"{e}"}
         return self._nd_layout_cache[key]
 
-    def _layout_for(self, out, observation=None):
+    def _layout_for(self, out):
         """The output -> core map of one op call: {"kind": "block" | "owner" | "none", "signature": ..., ...}."""
         block = getattr(self, "nd_core_block", None)
         if block is not None:  # a declared block needs nothing from the output itself
@@ -203,13 +177,9 @@ class OpTestBase:
                 "signature": sig,
             }
         shape = tuple(out.shape)
-        if observation is not None:
-            kind, data = observation
-            if kind == "conv2d":
-                slices = nd_core_map.conv_slices_from_graph(data)
-                return self._cached_layout(("conv2d", shape, repr(slices)), lambda: self._conv_layout(shape, slices))
-            if kind == "matmul_config":
-                return self._cached_layout(("matmul", shape, repr(data)), lambda: self._matmul_layout(data))
+        config = getattr(self, "nd_core_config", None)
+        if config is not None:
+            return self._cached_layout(("matmul", repr(config)), lambda: self._matmul_layout(config))
         owner_fn = getattr(self, "nd_core_owner", None)
         if owner_fn is not None:
 
@@ -241,26 +211,8 @@ class OpTestBase:
         sig = f"{layout} sharded {tuple(spec.shape)} on {grid} {'ROW' if row_major else 'COL'}_MAJOR"
         return {"kind": "owner", "owner": owner, "cores": cores, "signature": sig}
 
-    def _conv_layout(self, shape, slices):
-        out_h, out_w = self.nd_conv_out_hw
-        if not slices:
-            raise ValueError("graph capture shows no conv output slice (no SliceWrite / ShardedToInterleaved)")
-        rows = 1
-        for d in shape[:-1]:
-            rows *= d
-        batch = rows // (out_h * out_w)
-        slices = [(0, batch, 0, out_h, 0, out_w) + s[6:] if s[0] is None else s for s in slices]
-        owner, cores = nd_core_map.owner_conv_slices(shape, out_h, out_w, slices)
-        sig = "conv2d " + "; ".join(
-            f"n{n0}-{n1} h{h0}-{h1} w{w0}-{w1} {l} {tuple(sh)} on {g} {'ROW' if rm else 'COL'}_MAJOR"
-            for n0, n1, h0, h1, w0, w1, l, sh, g, rm in slices
-        )
-        return {"kind": "owner", "owner": owner, "cores": cores, "signature": sig}
-
     @staticmethod
     def _matmul_layout(config):
-        if config is None:
-            raise ValueError("the program-config listener saw no matmul")
         from tt_py_test_utils_common.matmul_window import config_grid
 
         name = type(config).__name__
@@ -661,10 +613,10 @@ class OpTestBase:
                 reference_out = [None for _ in range(num_activation_tensors)]
                 for act in range(num_activation_tensors):
                     self.activations = self.convert_activations_to_memory_config(a_t[act])
-                    output, observation = self._run_op(attribute)
+                    output = self.run_device_operation()
                     if attribute:
                         try:
-                            self.nd_reference_layouts[act] = self._layout_for(output, observation)
+                            self.nd_reference_layouts[act] = self._layout_for(output)
                         except Exception as e:
                             logger.warning(f"ND layout of reference run {act} unknown: {e!r}")
                     reference_out[act] = list(pool.map(ttnn.to_torch, ttnn.get_device_tensors(output.cpu())))
@@ -694,7 +646,7 @@ class OpTestBase:
                     step, base_vcore = self._start_sweep_step(clock, i, sweep_steps, base_vcore, num_devices)
 
                 check_iteration = self.determinism_check_enabled and i % self.determinism_check_interval == 0
-                out, observation = self._run_op(attribute and check_iteration)
+                out = self.run_device_operation()
 
                 # Synchronize devices in mesh in order (this ensures we sync with closer devices first -
                 # - eg. if the chip is remote, we first sync its local pair);
@@ -709,7 +661,7 @@ class OpTestBase:
                     check_layout = None
                     if attribute:
                         try:  # this check's output -> core map, from this op call
-                            check_layout = self._layout_for(out, observation)
+                            check_layout = self._layout_for(out)
                             self._note_layout(i, check_layout)
                         except Exception as e:
                             logger.warning(f"ND layout lookup failed at iteration {i}: {e!r}")

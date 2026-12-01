@@ -382,14 +382,8 @@ def test_sdxl_conv(mesh_device, didt_workload_iterations, determinism_check_inte
         slice_config=slice_config,
     )
 
-    # ND core attribution: conv2d picks its DRAM slicing and shard layout at run time, so each check observes the
-    # call (graph capture) and attributes through that call's slices
-    sdxlConvTest.nd_core_capture = "conv2d"
-    sdxlConvTest.nd_conv_out_hw = (
-        (input_height + 2 * pad_h - dilation * (filter_height - 1) - 1) // stride_h + 1,
-        (input_width + 2 * pad_w - dilation * (filter_width - 1) - 1) // stride_w + 1,
-    )
-
+    # No ND core attribution: conv2d picks its shard layout (and DRAM slices) at run time and writes the output to
+    # DRAM interleaved, so the output does not say which core wrote what. ND is reported per device.
     sdxlConvTest.run_op_test()
 
 
