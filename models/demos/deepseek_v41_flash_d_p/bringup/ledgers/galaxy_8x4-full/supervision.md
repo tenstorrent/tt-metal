@@ -1242,3 +1242,8 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   now (natural boundary: branch switch + rebuild).
 - 13:2x batching rebuilt; P1.Z precheck false (stub deletion, note), HG.1 (owner: jitter after Phase 1) added held after P1.Zb; validate: valid. Launch --until P1.Zb.
 - 13:44 P1.Z PASS -> 92ae749ab93 (FINAL, 8192): cross-branch 0/91 vs mb_p9_8192 (tuned tables on, both branches); err_final_hidden 0.1348 / 0.2422 (last), 0.1391 / 0.2586 (from0); top-5 1.0; determinism 0.0, states 0.0; cold no-rebuild PASS on 7 layouts; prepared_program stub deleted. P1.Zb next.
+- 13:58 P1.Zb PASS -> 4a8d3fbb8a7 (FINAL, 5120): cross-branch 0/91 vs mb_p9_5120. Host parity on the final code (P1.Zb
+  vs MB.P9): steady walls -0.9..+1.0 ms (parity); serving walls parity except 512k (batching runs 72-102 ms, min = MB's).
+  PHASE 1 COMPLETE. Report: results/PHASE1_final.md (verdict, changes, open items, before/after tables both branches).
+  Open: packed walls flat while packed device -0.3..-2.8 ms (exposed host / device gaps up on some rungs); HG.1 next
+  (owner: after Phase 1). RAM: ~82 GiB leaked; reset recommended before HG.1.
