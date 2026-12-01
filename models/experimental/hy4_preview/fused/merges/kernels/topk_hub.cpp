@@ -90,6 +90,49 @@ struct Column {
         }
         return (s0 + s1) + (s2 + s3);
     }
+    // The last round's counts at bucket i, in ONE pass over the chips (both entries of a chip loaded together, two
+    // chips a step on independent sums): above = sum over all chips of at(c, i + 1); before = sum over c < chip of
+    // at(c, i) - at(c, i + 1); this chip's at(chip, i + 1) and at(chip, i) - at(chip, i + 1). The same integer sums.
+    __attribute__((noinline)) void cut_counts(
+        uint32_t i, uint32_t chip, uint32_t& above, uint32_t& before, uint32_t& own_above, uint32_t& own_tied) const {
+        uint32_t x0 = 0, x1 = 0, y0 = 0, y1 = 0, z0 = 0, z1 = 0;
+        uint32_t address = first + 2 * i;
+        uint32_t c = 0;
+        for (; c + 2 <= chip; c += 2, address += 2 * stride) {
+            const uint32_t a0 = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address);
+            const uint32_t b0 = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address + 2);
+            const uint32_t a1 = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address + stride);
+            const uint32_t b1 = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address + stride + 2);
+            x0 += a0;
+            y0 += b0;
+            x1 += a1;
+            y1 += b1;
+        }
+        if (c < chip) {
+            x0 += *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address);
+            y0 += *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address + 2);
+            address += stride;
+            ++c;
+        }
+        const uint32_t own_at = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address);
+        const uint32_t own_a = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address + 2);
+        address += stride;
+        ++c;
+        for (; c + 2 <= members; c += 2, address += 2 * stride) {
+            const uint32_t b0 = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address + 2);
+            const uint32_t b1 = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address + stride + 2);
+            z0 += b0;
+            z1 += b1;
+        }
+        if (c < members) {
+            z0 += *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address + 2);
+        }
+        const uint32_t y = y0 + y1;
+        above = y + own_a + (z0 + z1);
+        before = (x0 + x1) - y;
+        own_above = own_a;
+        own_tied = own_at - own_a;
+    }
     // The last i in [0, n) whose total reaches `want`, searched from `hint`; total(0) reaches it, total(n) does not.
     inline uint32_t last_reaching(uint32_t n, uint32_t want, uint32_t hint) const {
         uint32_t lo = 0, hi = n, step = 1;
@@ -267,12 +310,8 @@ void kernel_main() {
             }
             uint32_t keep = column.at(chip, 0), key = 0, above = 0, before = 0;  // everything seen, when all is kept
             if (!all) {
-                above = column.total(i + 1);
-                for (uint32_t c = 0; c < chip; ++c) {
-                    before += column.at(c, i) - column.at(c, i + 1);
-                }
-                const uint32_t own_above = column.at(chip, i + 1);
-                const uint32_t own_tied = column.at(chip, i) - own_above;
+                uint32_t own_above = 0, own_tied = 0;
+                column.cut_counts(i, chip, above, before, own_above, own_tied);
                 const uint32_t left = topk - above;
                 keep = own_above + (before >= left ? 0 : (left - before < own_tied ? left - before : own_tied));
 #ifdef HY4_TOPK_WIN
