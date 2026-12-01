@@ -1,12 +1,12 @@
 {
   "summary": {
     "total": 71,
-    "supported_pass": 42,
+    "supported_pass": 69,
     "supported_fail": 0,
     "supported_marked_xfail": 0,
     "supported_skipped": 0,
     "supported_other": 0,
-    "xfail_expected": 27,
+    "xfail_expected": 0,
     "xpass_drift": 0,
     "xfail_wrong_mode": 0,
     "xfail_other": 0,
@@ -62,6 +62,18 @@
           "buffer": "dram",
           "alignment": "w_non_aligned",
           "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2189-1x3844-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 2
         },
         "status": "passed"
       },
@@ -138,6 +150,18 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2196-1x64-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "h_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2197-1x1x31x256-alignment=h_non_aligned-buffer=dram-dtype=BFLOAT16-layout=TILE-output_dtype=BFLOAT8_B-rank=4]",
         "axes": {
           "dtype": "BFLOAT16",
@@ -158,6 +182,18 @@
           "buffer": "dram",
           "alignment": "w_non_aligned",
           "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2199-1x31-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 2
         },
         "status": "passed"
       },
@@ -186,6 +222,18 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2202-1x33-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2203-1x1x256x256-alignment=tile_aligned-buffer=dram-dtype=BFLOAT16-layout=TILE-output_dtype=BFLOAT8_B-rank=4]",
         "axes": {
           "dtype": "BFLOAT16",
@@ -206,6 +254,18 @@
           "buffer": "dram",
           "alignment": "w_non_aligned",
           "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2205-1x256-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "h_non_aligned",
+          "rank": 2
         },
         "status": "passed"
       },
@@ -234,6 +294,18 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2208-1x77-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2209-1x1x1000x256-alignment=h_non_aligned-buffer=dram-dtype=BFLOAT16-layout=TILE-output_dtype=BFLOAT8_B-rank=4]",
         "axes": {
           "dtype": "BFLOAT16",
@@ -258,6 +330,18 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2211-1x1000-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2212-1x1x129x256-alignment=h_non_aligned-buffer=dram-dtype=BFLOAT16-layout=TILE-output_dtype=BFLOAT8_B-rank=4]",
         "axes": {
           "dtype": "BFLOAT16",
@@ -278,6 +362,18 @@
           "buffer": "dram",
           "alignment": "w_non_aligned",
           "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2214-1x129-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 2
         },
         "status": "passed"
       },
@@ -342,6 +438,18 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2220-1x4096-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "h_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2221-1x1x100x256-alignment=h_non_aligned-buffer=dram-dtype=BFLOAT16-layout=TILE-output_dtype=BFLOAT8_B-rank=4]",
         "axes": {
           "dtype": "BFLOAT16",
@@ -362,6 +470,18 @@
           "buffer": "dram",
           "alignment": "w_non_aligned",
           "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2223-1x100-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 2
         },
         "status": "passed"
       },
@@ -390,6 +510,18 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2226-1x1024-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "h_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2227-1x1x12-alignment=w_non_aligned-buffer=l1-dtype=BFLOAT16-layout=TILE-output_dtype=FLOAT32-rank=3]",
         "axes": {
           "dtype": "BFLOAT16",
@@ -402,9 +534,45 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2228-1x1x32x128-alignment=tile_aligned-buffer=dram-dtype=INT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "INT32",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2229-1x1x32x128-alignment=tile_aligned-buffer=dram-dtype=BFLOAT16-layout=TILE-output_dtype=INT32-rank=4]",
         "axes": {
           "dtype": "BFLOAT16",
+          "output_dtype": "INT32",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2230-1x1x32x128-alignment=tile_aligned-buffer=dram-dtype=UINT32-layout=TILE-output_dtype=INT32-rank=4]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2231-1x1x32x128-alignment=tile_aligned-buffer=dram-dtype=UINT16-layout=TILE-output_dtype=INT32-rank=4]",
+        "axes": {
+          "dtype": "UINT16",
           "output_dtype": "INT32",
           "layout": "TILE",
           "buffer": "dram",
@@ -434,6 +602,138 @@
           "buffer": "dram",
           "alignment": "w_non_aligned",
           "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2234-1x128-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
+        "axes": {
+          "dtype": "UINT32",
+          "output_dtype": "INT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "h_non_aligned",
+          "rank": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F315-1x512x128-alignment=tile_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F316-1x1x512x512-alignment=tile_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F317-1x1024x1024x3-alignment=w_non_aligned-buffer=dram-dtype=BFLOAT16-layout=ROW_MAJOR-output_dtype=UINT8-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_dtype": "UINT8",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F318-1x256x128-alignment=tile_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=3]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "tile_aligned",
+          "rank": 3
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F319-1x1x256x256-alignment=tile_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "tile_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F320-1x1x196x196-alignment=w_non_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F321-1-alignment=w_non_aligned-buffer=dram-dtype=INT32-layout=ROW_MAJOR-output_dtype=UINT32-rank=1]",
+        "axes": {
+          "dtype": "INT32",
+          "output_dtype": "UINT32",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F322-1x2048x2048x3-alignment=w_non_aligned-buffer=dram-dtype=BFLOAT16-layout=ROW_MAJOR-output_dtype=UINT8-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_dtype": "UINT8",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F323-1x1x185x185-alignment=w_non_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F324-1x1x207x207-alignment=w_non_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 4
         },
         "status": "passed"
       },
@@ -498,6 +798,30 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op_loose[F322-1x2048x2048x3-alignment=w_non_aligned-buffer=dram-dtype=BFLOAT16-layout=ROW_MAJOR-output_dtype=UINT8-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_dtype": "UINT8",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op_loose[F317-1x1024x1024x3-alignment=w_non_aligned-buffer=dram-dtype=BFLOAT16-layout=ROW_MAJOR-output_dtype=UINT8-rank=4]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_dtype": "UINT8",
+          "layout": "ROW_MAJOR",
+          "buffer": "dram",
+          "alignment": "w_non_aligned",
+          "rank": 4
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op_loose[Q2185-16x4096x12-alignment=w_non_aligned-buffer=dram-dtype=BFLOAT16-layout=TILE-output_dtype=FLOAT32-rank=3]",
         "axes": {
           "dtype": "BFLOAT16",
@@ -520,332 +844,6 @@
           "rank": 4
         },
         "status": "passed"
-      }
-    ],
-    "xfail_expected": [
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2189-1x3844-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2196-1x64-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "h_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2199-1x31-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2202-1x33-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2205-1x256-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "h_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2208-1x77-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2211-1x1000-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2214-1x129-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2220-1x4096-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "h_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2223-1x100-alignment=w_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2226-1x1024-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "h_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2228-1x1x32x128-alignment=tile_aligned-buffer=dram-dtype=INT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
-        "axes": {
-          "dtype": "INT32",
-          "output_dtype": "BFLOAT16",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "tile_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2230-1x1x32x128-alignment=tile_aligned-buffer=dram-dtype=UINT32-layout=TILE-output_dtype=INT32-rank=4]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "tile_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2231-1x1x32x128-alignment=tile_aligned-buffer=dram-dtype=UINT16-layout=TILE-output_dtype=INT32-rank=4]",
-        "axes": {
-          "dtype": "UINT16",
-          "output_dtype": "INT32",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "tile_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[Q2234-1x128-alignment=h_non_aligned-buffer=dram-dtype=UINT32-layout=ROW_MAJOR-output_dtype=INT32-rank=2]",
-        "axes": {
-          "dtype": "UINT32",
-          "output_dtype": "INT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "h_non_aligned",
-          "rank": 2
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F315-1x512x128-alignment=tile_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=3]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "output_dtype": "BFLOAT16",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "tile_aligned",
-          "rank": 3
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F316-1x1x512x512-alignment=tile_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "output_dtype": "BFLOAT16",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "tile_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F317-1x1024x1024x3-alignment=w_non_aligned-buffer=dram-dtype=BFLOAT16-layout=ROW_MAJOR-output_dtype=UINT8-rank=4]",
-        "axes": {
-          "dtype": "BFLOAT16",
-          "output_dtype": "UINT8",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F318-1x256x128-alignment=tile_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=3]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "output_dtype": "BFLOAT16",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "tile_aligned",
-          "rank": 3
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F319-1x1x256x256-alignment=tile_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "output_dtype": "BFLOAT16",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "tile_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F320-1x1x196x196-alignment=w_non_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "output_dtype": "BFLOAT16",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F321-1-alignment=w_non_aligned-buffer=dram-dtype=INT32-layout=ROW_MAJOR-output_dtype=UINT32-rank=1]",
-        "axes": {
-          "dtype": "INT32",
-          "output_dtype": "UINT32",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 1
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F322-1x2048x2048x3-alignment=w_non_aligned-buffer=dram-dtype=BFLOAT16-layout=ROW_MAJOR-output_dtype=UINT8-rank=4]",
-        "axes": {
-          "dtype": "BFLOAT16",
-          "output_dtype": "UINT8",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F323-1x1x185x185-alignment=w_non_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "output_dtype": "BFLOAT16",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op[F324-1x1x207x207-alignment=w_non_aligned-buffer=dram-dtype=FLOAT32-layout=TILE-output_dtype=BFLOAT16-rank=4]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "output_dtype": "BFLOAT16",
-          "layout": "TILE",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op_loose[F322-1x2048x2048x3-alignment=w_non_aligned-buffer=dram-dtype=BFLOAT16-layout=ROW_MAJOR-output_dtype=UINT8-rank=4]",
-        "axes": {
-          "dtype": "BFLOAT16",
-          "output_dtype": "UINT8",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_typecast/test_golden.py::test_op_loose[F317-1x1024x1024x3-alignment=w_non_aligned-buffer=dram-dtype=BFLOAT16-layout=ROW_MAJOR-output_dtype=UINT8-rank=4]",
-        "axes": {
-          "dtype": "BFLOAT16",
-          "output_dtype": "UINT8",
-          "layout": "ROW_MAJOR",
-          "buffer": "dram",
-          "alignment": "w_non_aligned",
-          "rank": 4
-        },
-        "status": "xfail"
       }
     ],
     "no_axes_found": [

@@ -1,15 +1,23 @@
 {
   "supported": {
     "dtype": [
-      "BFLOAT16"
+      "BFLOAT16",
+      "FLOAT32",
+      "UINT32",
+      "INT32",
+      "UINT16"
     ],
     "output_dtype": [
+      "BFLOAT16",
       "FLOAT32",
       "BFLOAT8_B",
-      "INT32"
+      "INT32",
+      "UINT8",
+      "UINT32"
     ],
     "layout": [
-      "TILE"
+      "TILE",
+      "ROW_MAJOR"
     ],
     "buffer": [
       "dram",
@@ -21,6 +29,8 @@
       "h_non_aligned"
     ],
     "rank": [
+      1,
+      2,
       3,
       4
     ]
