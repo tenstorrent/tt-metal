@@ -44,26 +44,20 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn, Optional
 
-from helpers.target_config import is_ttsim
+from helpers.chip_architecture import cli_flag_given
+from helpers.target_config import is_ttsim, simulator_path
 from ttsim_error import parse_ttsim_error
 
-# ttsim runs in-process (no SimulationServer). Its init must complete before the
-# skip_for_* markers in this plugin call get_chip_architecture() (which reaches
-# check_context()) at module-load time.
-# TT_METAL_SIMULATOR is the canonical env var (matches tt-metal runtime and the ttsim README);
-# TT_UMD_SIMULATOR_PATH is kept as an alias for the existing RTL-simulator workflow.
-# Gate on --run-simulator so the env var being set doesn't force a ttsim init on silicon runs,
+# Gate on --run-simulator so a set simulator path doesn't force a ttsim init on silicon runs,
 # and skip --compile-producer (it only compiles ELFs and never talks to a device). xdist workers
 # inherit env vars but not the controller's argv, so trust the env var when PYTEST_XDIST_WORKER
-# is set.
-_SIMULATOR_PATH = os.environ.get("TT_METAL_SIMULATOR") or os.environ.get(
-    "TT_UMD_SIMULATOR_PATH"
-)
+# is set. simulator_path() reads TT_METAL_SIMULATOR, then TT_UMD_SIMULATOR_PATH.
+_SIMULATOR_PATH = simulator_path() or None
 _IS_XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ
 # Skips ttexalens after setup_build fills the paths, and the session-end perf combine.
 _HARDWARE_FREE = os.environ.get("LLK_HARDWARE_FREE") == "1"
 _SHOULD_RUN_SIMULATOR = _IS_XDIST_WORKER or (
-    "--run-simulator" in sys.argv and "--compile-producer" not in sys.argv
+    cli_flag_given("--run-simulator") and not cli_flag_given("--compile-producer")
 )
 if _SHOULD_RUN_SIMULATOR and is_ttsim(_SIMULATOR_PATH):
     from ttexalens import tt_exalens_init as _tt_exalens_init
@@ -82,9 +76,17 @@ if _TT_LLK_TOOLS_PYTHON not in sys.path:
 
 import helpers.order_processing as order_processing
 import helpers.utils as utils_module
+import helpers.variant_collapse_check as variant_collapse_check
 import pytest
 import torch
-from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from helpers.chip_architecture import (
+    ChipArchitecture,
+    chip_architecture_detected,
+    get_chip_architecture,
+    no_simulator_architecture_error,
+    pcie_architecture,
+    simulator_architecture,
+)
 from helpers.device import LLKAssertException
 from helpers.format_config import InputOutputFormat
 from helpers.logger import configure_logger, logger
@@ -303,6 +305,15 @@ def pytest_addoption(parser):
     )
 
     parser.addoption(
+        "--check-variant-collapse",
+        action="store_true",
+        default=False,
+        help="With --compile-producer: build nothing, hash every id instead of one per compile "
+        "group, and fail if the ids of one group (ids that differ only in runtime() axes) "
+        "hash to different variant ids, which a consumer run would not find ELFs for.",
+    )
+
+    parser.addoption(
         "--detailed-artefacts",
         action="store_true",
         help="Insert few more compilation flags to produce binary artefacts suitable for debugging",
@@ -443,6 +454,32 @@ _RECORD_TEST_ORDER: bool = False
 _UNIFIED_ORDER_FILE: str = "DEFAULT"
 
 
+def _verify_chip_architecture() -> None:
+    """Refuse a session whose architecture is not the one the hardware in front of it reports.
+
+    The architecture is resolved at import, from ``CHIP_ARCH`` or by probing, before pytest has
+    parsed ``--run-simulator`` (a flag that comes from the ini file's ``addopts`` is invisible
+    that early). Checking it here, against the target pytest settled on, is what keeps a stale
+    ``CHIP_ARCH`` or a missed flag from compiling for one architecture and running on another.
+    """
+    if TestConfig.TEST_TARGET.run_simulator:
+        present, where = simulator_architecture(), "the simulator's soc_descriptor.yaml"
+        # The descriptor is the only thing that can disagree here, so a session that detected its
+        # architecture without one took it from the card and would run those kernels on the
+        # simulator. No simulator at all is a plainer mistake, reported further down.
+        if present is None and simulator_path() and chip_architecture_detected():
+            raise pytest.UsageError(no_simulator_architecture_error())
+    else:
+        present, where = pcie_architecture(), "the card this harness runs on"
+    if present is None or present == TestConfig.CHIP_ARCH:
+        return
+
+    raise pytest.UsageError(
+        f"This session targets {TestConfig.CHIP_ARCH.value}, but {where} is {present.value}. "
+        f"Set CHIP_ARCH={present.value}, or unset CHIP_ARCH to take the detected one."
+    )
+
+
 def pytest_configure(config):
     _ensure_suite_pythonpath(config)
 
@@ -519,13 +556,43 @@ def pytest_configure(config):
         config.getoption("--compile-producer", default=False),
         config.getoption("--stimuli-only"),
         config.getoption("--use-stimuli"),
-        collect_only=bool(config.option.collectonly),
+        # A hash-only check builds nothing either, so it must keep the tree it inspects.
+        collect_only=bool(config.option.collectonly)
+        or config.getoption("--check-variant-collapse", default=False),
     )
+
+    if config.getoption("--check-variant-collapse", default=False):
+        if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
+            raise pytest.UsageError("--check-variant-collapse needs --compile-producer")
+        if TestConfig.SPEED_OF_LIGHT:
+            raise pytest.UsageError(
+                "--check-variant-collapse does not apply to --speed-of-light, "
+                "which compiles every id"
+            )
+        if config.getoption("forked", default=False):
+            # A forked test records its ids in the child, which never hands them back.
+            raise pytest.UsageError(
+                "--check-variant-collapse does not support --forked"
+            )
+        TestConfig.HASH_ONLY = True
+        variant_collapse_check.ENABLED = True
 
     # Create directories from all processes - lock in create_directories handles race
     TestConfig.create_build_directories()
 
     TestConfig.TEST_TARGET.update_from_pytest_config(config)
+
+    # Nothing to check where no kernel will run: a hardware-free session picks its architecture
+    # with CHIP_ARCH, and a producer or a collection only compiles (collection still reads the
+    # card's architecture, it just runs nothing on it). Workers inherit the architecture the
+    # controller already checked.
+    if (
+        worker_id == "master"
+        and not _HARDWARE_FREE
+        and TestConfig.BUILD_MODE is not BuildMode.PRODUCE
+        and not config.option.collectonly
+    ):
+        _verify_chip_architecture()
 
     global _RECORD_TEST_ORDER, _UNIFIED_ORDER_FILE
 
@@ -676,26 +743,44 @@ def pytest_generate_tests(metafunc):
         ]
 
 
-def _collapse_runtime_only_variants(config, items):
-    """Keep only one test per unique compile key, dropping runtime only duplicates.
+def _compile_group_key(item):
+    """The item's compile group: test function and the compile-time subset of its params.
 
     Tests decorated with ``@parametrize`` that use ``runtime()`` markers carry a
     ``compile_key_fn`` on their ``runtime_axes`` pytest mark.  That function extracts
-    the compile time subset of each item's params.  Items that share the same compile
-    key produce identical ELFs, so only the first is kept for the compile-producer pass.
+    the compile time subset of each item's params. None for an item without the mark.
     """
     from helpers.param_config import RUNTIME_AXES_MARK
 
+    marker = item.get_closest_marker(RUNTIME_AXES_MARK)
+    if marker is None or not getattr(item, "callspec", None):
+        return None
+    compile_key_fn = marker.kwargs["compile_key_fn"]
+    return (item.nodeid.split("[")[0], repr(compile_key_fn(item.callspec.params)))
+
+
+def _runtime_axes(item) -> tuple[str, ...]:
+    """Names of the item's ``runtime()`` axes, empty when it has none."""
+    from helpers.param_config import RUNTIME_AXES_MARK
+
+    marker = item.get_closest_marker(RUNTIME_AXES_MARK)
+    return tuple(marker.kwargs.get("runtime_axes", ())) if marker else ()
+
+
+def _collapse_runtime_only_variants(config, items):
+    """Keep only one test per unique compile key, dropping runtime only duplicates.
+
+    Items that share the same compile key (``_compile_group_key``) produce identical ELFs,
+    so only the first is kept for the compile-producer pass.
+    """
     seen = set()
     keep = []
     deselected = []
     for item in items:
-        marker = item.get_closest_marker(RUNTIME_AXES_MARK)
-        if marker is None or not getattr(item, "callspec", None):
+        key = _compile_group_key(item)
+        if key is None:
             keep.append(item)
             continue
-        compile_key_fn = marker.kwargs["compile_key_fn"]
-        key = (item.nodeid.split("[")[0], repr(compile_key_fn(item.callspec.params)))
         if key not in seen:
             seen.add(key)
             keep.append(item)
@@ -949,7 +1034,11 @@ def pytest_collection_modifyitems(config, items):
     _split_by_cost(config, items)
     _restore_test_order(config, items)
 
-    if TestConfig.BUILD_MODE == BuildMode.PRODUCE and not TestConfig.SPEED_OF_LIGHT:
+    if (
+        TestConfig.BUILD_MODE == BuildMode.PRODUCE
+        and not TestConfig.SPEED_OF_LIGHT
+        and not variant_collapse_check.ENABLED
+    ):
         _collapse_runtime_only_variants(config, items)
 
     return result
@@ -965,6 +1054,11 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     if TestConfig.CHIP_ARCH != ChipArchitecture.QUASAR:
         terminalreporter.short_test_summary = no_summary
     terminalreporter.showfspath = False
+
+    collapse_report = getattr(config, "_llk_variant_collapse_report", None)
+    if collapse_report:
+        terminalreporter.write_sep("=", "variant collapse check")
+        terminalreporter.write_line(collapse_report)
 
 
 def _stringify_params(params):
@@ -1061,6 +1155,14 @@ def pytest_runtest_makereport(item, call):
             },
         )
 
+    if variant_collapse_check.ENABLED and report.when == "call":
+        group = _compile_group_key(item)
+        if group is not None:
+            variant_collapse_check.record(
+                " ".join(group), item.nodeid, TestConfig.HASHED_VARIANT_IDS
+            )
+        TestConfig.HASHED_VARIANT_IDS.clear()
+
     if hasattr(item, "callspec") and item.callspec:
         report.test_params = _stringify_params(item.callspec.params)
     else:
@@ -1076,6 +1178,7 @@ def pytest_runtest_makereport(item, call):
         if (
             TestConfig.SKIP_JUST_FOR_COMPILE_MARKER in skip_reason
             or TestConfig.SKIP_JUST_FOR_STIMULI_MARKER in skip_reason
+            or TestConfig.SKIP_JUST_FOR_HASH_MARKER in skip_reason
         ):
             report.outcome = "passed"
 
@@ -1177,6 +1280,9 @@ def pytest_runtest_setup(item):
     host was never started or has died.
     """
     global _reset_simulator_pending
+
+    TestConfig.HASHED_VARIANT_IDS.clear()
+    TestConfig.CURRENT_RUNTIME_AXES = _runtime_axes(item)
 
     if item.config.getoption("forked", default=False):
         # a forked test shares the worker heap copy on write, so keep full collections off it
@@ -1343,12 +1449,37 @@ def _shift_output(shift):
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_testnodedown(node, error):
-    """Merge an xdist worker's ``--ulp-emit`` measurements into the controller's."""
+    """Merge an xdist worker's ``--ulp-emit`` measurements and ``--check-variant-collapse``
+    records into the controller's."""
     from . import ulp_sweep
 
     ulp_sweep.merge_measured(
         getattr(node, "workeroutput", {}).get(ulp_sweep.WORKEROUTPUT_KEY)
     )
+    variant_collapse_check.merge(
+        getattr(node, "workeroutput", {}).get(variant_collapse_check.WORKEROUTPUT_KEY)
+    )
+
+
+def _finish_variant_collapse_check(session):
+    """Under ``--check-variant-collapse``, fail the session if a compile group split.
+
+    The verdict is printed by pytest_terminal_summary, which starts on a fresh line.
+    """
+    if not variant_collapse_check.ENABLED:
+        return
+    split = variant_collapse_check.split_groups(variant_collapse_check.RECORDS)
+    if not split:
+        session.config._llk_variant_collapse_report = (
+            f"--check-variant-collapse: {len(variant_collapse_check.RECORDS)} id(s) checked, "
+            "every compile group hashes to one variant id"
+        )
+        return
+    session.config._llk_variant_collapse_report = variant_collapse_check.format_report(
+        split
+    )
+    if session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def _finish_ulp_emit(session):
@@ -1401,9 +1532,14 @@ def pytest_sessionfinish(session):
             session.config.workeroutput[ulp_sweep.WORKEROUTPUT_KEY] = (
                 ulp_sweep.export_measured()
             )
+        if variant_collapse_check.ENABLED:
+            session.config.workeroutput[variant_collapse_check.WORKEROUTPUT_KEY] = (
+                variant_collapse_check.export()
+            )
         return
 
     _finish_ulp_emit(session)
+    _finish_variant_collapse_check(session)
     _store_split_durations(session)
 
     if not _HARDWARE_FREE and TestConfig.BUILD_MODE != BuildMode.PRODUCE:

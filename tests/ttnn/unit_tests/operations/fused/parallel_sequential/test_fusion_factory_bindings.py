@@ -6,7 +6,7 @@ import gc
 import pytest
 import torch
 import ttnn
-from models.common.device_utils import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from models.experimental.ops.descriptors import op_descriptor as descriptor_impl
 from models.experimental.ops.descriptors.op_descriptor import LazyOutputList, OpDescriptor
 from models.experimental.ops.descriptors.fusion import Sequential, clear_build_cache

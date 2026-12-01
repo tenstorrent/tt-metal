@@ -44,6 +44,19 @@ FORCE_INLINE uint32_t valid_rows_in_slab(uint32_t valid, uint32_t row_base) {
     return remaining < tt::constants::TILE_HEIGHT ? remaining : tt::constants::TILE_HEIGHT;
 }
 
+namespace gather = sparse_sdpa::gather_request;
+
+FORCE_INLINE void send_gather_request(experimental::CB& cb, gather::Message message) {
+    cb.reserve_back(1);
+    auto* dst = reinterpret_cast<volatile tt_l1_ptr gather::Message*>(cb.get_write_ptr());
+    dst->kind = message.kind;
+    dst->base = message.base;
+    dst->dst_l1 = message.dst_l1;
+    dst->split = message.split;
+    dst->scale_dst_l1 = message.scale_dst_l1;
+    cb.push_back(1);
+}
+
 void kernel_main() {
     constexpr uint32_t H = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::H);
     constexpr uint32_t S = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::S);
@@ -118,6 +131,7 @@ void kernel_main() {
     // Segments: [HEAD (split-K)] FULL tokens [TAIL (split-K)]; without split-K only FULL tokens.
     const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;
     const uint32_t n_segs = head_segs + tok_count + (tail_c1 != 0 ? 1u : 0u);
+    bool first_q = true;  // this core's first Q fetch (see the Q loop)
     for (uint32_t seg = 0; seg < n_segs; ++seg) {
         uint32_t tok, c_lo, c_hi, kind;
         if (seg < head_segs) {
@@ -152,25 +166,31 @@ void kernel_main() {
 
         if (n_seg == 0) {
             // Empty HEAD: tell the writer (it signals core i-1 that there is nothing to merge).
-            kreq_cb.reserve_back(1);
-            {
-                volatile tt_l1_ptr uint32_t* request =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
-                request[sparse_sdpa::gather_request::IS_LAST] = 1;
-                request[sparse_sdpa::gather_request::EMPTY] = 1;
-            }
-            kreq_cb.push_back(1);
+            send_gather_request(kreq_cb, {.kind = gather::EMPTY_HEAD});
             continue;
         }
         // Q: H head-rows -> cb_q_rm, one 32-head block at a time (compute tilizes each block as it lands, and
-        // cb_q_rm holds one block).  Q is [1,H,S,576] row-major: row (h,tok) = page h*S+tok.
+        // cb_q_rm holds one block). Q is [1,H,S,576] row-major: row (h,tok) = page h*S+tok. For the core's first Q,
+        // which every core fetches at once and compute waits on, the writer reads rows [16, 32) of each block on its
+        // NoC (a Q request through cb_kreq) while this reads rows [0, 16). Later tokens' Q is read here alone, ahead
+        // of compute: the writer serves a request only after writing the previous token's output.
+        const bool split_q = first_q;
+        first_q = false;
+        const uint32_t q_rows_here = split_q ? tt::constants::TILE_HEIGHT / 2 : tt::constants::TILE_HEIGHT;
         for (uint32_t h0 = 0; h0 < H; h0 += tt::constants::TILE_HEIGHT) {
             q_cb.reserve_back(tt::constants::TILE_HEIGHT);
-            for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
+            if (split_q) {
+                send_gather_request(kreq_cb, {.kind = gather::Q, .base = h0, .dst_l1 = q_cb.get_write_ptr()});
+            }
+            for (uint32_t r = 0; r < q_rows_here; ++r) {
                 noc.async_read(
                     q, q_cb, q_row_bytes, {.page_id = (h0 + r) * S + tok}, {.offset_bytes = r * q_row_bytes});
             }
             noc.async_read_barrier();
+            if (split_q) {
+                kack_cb.wait_front(1);
+                kack_cb.pop_front(1);
+            }
             q_cb.push_back(tt::constants::TILE_HEIGHT);
         }
         for (uint32_t chunk = c_lo; chunk < seg_hi; ++chunk) {
@@ -178,8 +198,8 @@ void kernel_main() {
             const uint32_t valid = (nv - base) < k_chunk ? (nv - base) : k_chunk;  // (0, k_chunk]
 
             if constexpr (scaled_kv) {
-                // Stream one 32-row compressed slab at a time. cb_k_rm owns the double-buffered packed FIFO;
-                // cb_k_rope_rm is a format-only BF16 view whose read pointer is derived by compute.
+                // Stream one 32-row compressed slab at a time. cb_k_rm owns the packed FIFO of two or more slabs
+                // (the host's plan); cb_k_rope_rm is a format-only BF16 view whose read pointer is derived by compute.
                 constexpr uint32_t row_tiles = k_chunk / tt::constants::TILE_HEIGHT;
                 for (uint32_t row_tile = 0; row_tile < row_tiles; ++row_tile) {
                     const uint32_t row_base = row_tile * tt::constants::TILE_HEIGHT;
@@ -193,18 +213,13 @@ void kernel_main() {
                     const uint32_t slab_base = base + row_base;
                     const bool is_last_slab = (chunk == seg_hi - 1) && (row_tile == row_tiles - 1);
 
-                    kreq_cb.reserve_back(1);
-                    {
-                        volatile tt_l1_ptr uint32_t* request =
-                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
-                        request[sparse_sdpa::gather_request::BASE] = slab_base;
-                        request[sparse_sdpa::gather_request::SPLIT] = split;
-                        request[sparse_sdpa::gather_request::IS_LAST] = is_last_slab;
-                        request[sparse_sdpa::gather_request::DST_L1] = k_write_ptr;
-                        request[sparse_sdpa::gather_request::SCALE_DST_L1] = scale_write_ptr;
-                        request[sparse_sdpa::gather_request::EMPTY] = 0;
-                    }
-                    kreq_cb.push_back(1);
+                    send_gather_request(
+                        kreq_cb,
+                        {.kind = is_last_slab ? gather::LAST_K : gather::K,
+                         .base = slab_base,
+                         .dst_l1 = k_write_ptr,
+                         .split = split,
+                         .scale_dst_l1 = scale_write_ptr});
 
                     sparse_sdpa::trid_ring_gather<
                         block_cyclic,
@@ -244,17 +259,12 @@ void kernel_main() {
                 // them on ITS NoC into the same reserved cb_k_rm L1 (shared on-core), then acks via cb_kack -- each
                 // link then carries half the gather traffic.
                 const uint32_t half = valid >> 1;
-                kreq_cb.reserve_back(1);
-                {
-                    volatile tt_l1_ptr uint32_t* request =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
-                    request[sparse_sdpa::gather_request::BASE] = base;
-                    request[sparse_sdpa::gather_request::SPLIT] = half;
-                    request[sparse_sdpa::gather_request::IS_LAST] = chunk == seg_hi - 1;
-                    request[sparse_sdpa::gather_request::DST_L1] = k_write_ptr;
-                    request[sparse_sdpa::gather_request::EMPTY] = 0;
-                }
-                kreq_cb.push_back(1);
+                send_gather_request(
+                    kreq_cb,
+                    {.kind = chunk == seg_hi - 1 ? gather::LAST_K : gather::K,
+                     .base = base,
+                     .dst_l1 = k_write_ptr,
+                     .split = half});
                 // Reader gathers its half [half, valid) on its NoC (depth-4 trid ring, shared helper).
                 sparse_sdpa::trid_ring_gather<
                     block_cyclic,
