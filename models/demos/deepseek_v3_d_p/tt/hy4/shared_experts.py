@@ -49,7 +49,12 @@ CB_SCRATCH = 0
 # the untilize of the rows in use (kernels/used_untilize_*.cpp): tiles in, rows out, the reader's two parameter
 # pages (to the compute kernel and to the writer) and its scratch
 CB_UT_IN, CB_UT_PARAM_COMPUTE, CB_UT_PARAM_WRITER, CB_UT_SCRATCH, CB_UT_OUT = 0, 1, 2, 3, 16
-BF8_TILE_BYTES, BF16_TILE_BYTES = 1088, 2048
+BF8_TILE_BYTES, BF16_TILE_BYTES, BF4_TILE_BYTES = 1088, 2048, 576
+# the unit program's buffers (kernels/unit_*.cpp): the reader's and the writer's inputs, the parameter pages, the
+# reader's scratch; the packer's (16 on)
+CB_U_X_RM, CB_U_X, CB_U_GATE, CB_U_UP, CB_U_DOWN, CB_U_PARAM_C, CB_U_PARAM_W, CB_U_SCRATCH = 0, 1, 2, 3, 4, 5, 6, 7
+CB_U_OUT, CB_U_PG, CB_U_PU, CB_U_ACT, CB_U_PD = 16, 24, 25, 26, 27
+UNIT_NONE = 0xFFFFFFFF
 
 
 def _trims(value: str | None = None) -> frozenset:
@@ -61,6 +66,9 @@ def _trims(value: str | None = None) -> frozenset:
       xg    the gathered x untilized AND dispatched by one program (untilize_gather_rows: the untilize's reader and
             compute kernel, kernels/shared_scatter_writer.cpp): no row-major copy of x, the same rows in the dispatch
             buffer (not in "all"; goal50/pf)
+      unit  the routed experts by a program of this module instead of unified_routed_expert_moe (routed_unit:
+            kernels/unit_*.cpp): one core takes a whole expert-slice with all its rows, reads that slice's weights
+            itself and runs the op's tile arithmetic; no multicast, no semaphore (not in "all"; goal50/pf)
     and two that need a build whose ops have them (HY4_KBUILD: the tree with unified_routed_expert_moe's x_row_index
     and moe_fused_swiglu's ClampedSiluGlu; "all" does not include them):
       xidx  the routed op reads x's rows by index (x_row_index): no dispatch buffer, no row gather
@@ -70,7 +78,8 @@ def _trims(value: str | None = None) -> frozenset:
     names = {v for v in value.split(",") if v}
     if "all" in names:
         names = (names - {"all"}) | {"out", "x", "skip"}
-    assert names <= {"out", "x", "skip", "xidx", "fused", "xg"}, f"HY4_SHARED_TRIMS: {sorted(names)}"
+    assert names <= {"out", "x", "skip", "xidx", "fused", "xg", "unit"}, f"HY4_SHARED_TRIMS: {sorted(names)}"
+    assert not (names & {"xidx", "fused"} and "unit" in names), "HY4_SHARED_TRIMS: unit replaces the routed op"
     assert not {"xidx", "fused"} <= names, "HY4_SHARED_TRIMS: xidx and fused exclude each other"
     assert not {"xidx", "xg"} <= names, "HY4_SHARED_TRIMS: xidx has no dispatch buffer for xg to fill"
     return frozenset(names)
@@ -520,9 +529,171 @@ class TtSlicedRoutedExperts:
         self._run(io, ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
         return out
 
+    def routed_unit(self, buffer, region_offsets, counts, m_max: int | None = None, part: int | None = None):
+        """The chip's local experts on the rows of the dispatch buffer -> bf8 tiles [cap, emb], each expert's rows in
+        its region: what ``routed`` gives, by ONE program of this module (the trim ``unit``). Core e of the first
+        cores takes local expert-slice e with all its rows (chunks of ``m_max`` tile rows), reads the slice's gate,
+        up and down tiles itself and runs the op's tile arithmetic (kernels/unit_compute.cpp). No fabric, no
+        semaphore, nothing between cores. ``part``: down's output tiles a pass over its K rows."""
+        m_max = m_max or int(os.environ.get("HY4_UNIT_M", "4"))
+        part = part or int(os.environ.get("HY4_UNIT_P", "16"))
+        shared = self.shared
+        emb, channels = self.emb_dim, int(shared.gate_up.shape[-1])
+        tile = ttnn.TILE_SIZE
+        bw, n_gu, kd, nd, w = 16, channels // tile, channels // tile, emb // tile, 8
+        nb = emb // tile // bw
+        assert tuple(buffer.shape)[-2:] == (self.cap, emb) and buffer.dtype == ttnn.bfloat16, (
+            buffer.shape,
+            buffer.dtype,
+        )
+        assert buffer.layout == ttnn.ROW_MAJOR_LAYOUT and n_gu == BANKS and nb * bw * tile == emb and nd % part == 0
+        assert part % w == 0 and 1 <= m_max <= 8 and self.local <= self.grid[0] * self.grid[1]
+        for t in (shared.gate_up, shared.down):
+            mc = t.memory_config()
+            assert t.dtype == ttnn.bfloat4_b and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
+            assert mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(list(buffer.shape)), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, self.mesh_device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        gx, gy = self.grid
+        rows = -(-self.local // gx)
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, rows - 1))])
+        rt = ttnn.RuntimeArgs()
+        for y in range(rows):
+            for x in range(gx):
+                e = y * gx + x
+                rt[x][y] = [e if e < self.local else UNIT_NONE]
+        experts_page, row_bytes = _page(4 * self.num_routed_experts), 2 * emb
+        dm = ttnn.DataMovementConfigDescriptor
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "unit_reader.cpp"),
+            core_ranges=cores,
+            compile_time_args=[
+                CB_U_X_RM,
+                CB_U_GATE,
+                CB_U_DOWN,
+                CB_U_PARAM_C,
+                CB_U_PARAM_W,
+                CB_U_SCRATCH,
+                m_max,
+                part,
+                bw,
+                nb,
+                n_gu,
+                kd,
+                nd,
+                experts_page,
+                row_bytes,
+                self.cap // tile,
+                BF4_TILE_BYTES,
+            ],  # fmt: skip
+            runtime_args=rt,
+            common_runtime_args=[
+                buffer.buffer_address(),
+                counts.buffer_address(),
+                region_offsets.buffer_address(),
+                self.local_ids.buffer_address(),
+                shared.gate_up.buffer_address(),
+                shared.down.buffer_address(),
+            ],
+            config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+        )
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "unit_compute.cpp"),
+            core_ranges=cores,
+            compile_time_args=[
+                CB_U_X_RM,
+                CB_U_X,
+                CB_U_GATE,
+                CB_U_UP,
+                CB_U_PG,
+                CB_U_PU,
+                CB_U_ACT,
+                CB_U_DOWN,
+                CB_U_PD,
+                CB_U_OUT,
+                CB_U_PARAM_C,
+                m_max,
+                part,
+                bw,
+                nb,
+                n_gu,
+                kd,
+                nd,
+                w,
+            ],  # fmt: skip
+            runtime_args=[],
+            # the routed-expert op's: LoFi, a bf16 DEST
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=False,
+                fp32_dest_acc_en=False,
+                dst_full_sync_en=False,
+            ),
+        )
+        writer = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "unit_writer.cpp"),
+            core_ranges=cores,
+            compile_time_args=[
+                CB_U_UP,
+                CB_U_OUT,
+                CB_U_PARAM_W,
+                m_max,
+                part,
+                bw,
+                nb,
+                n_gu,
+                nd,
+                w,
+                BF4_TILE_BYTES,
+                BF8_TILE_BYTES,
+            ],  # fmt: skip
+            runtime_args=rt,
+            common_runtime_args=[shared.gate_up.buffer_address(), out.buffer_address()],
+            config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+        )
+
+        def cb(index, fmt, page, pages):
+            return ttnn.CBDescriptor(
+                total_size=page * pages,
+                core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)],
+            )
+
+        sizes = [
+            (CB_U_X_RM, ttnn.bfloat16, BF16_TILE_BYTES, 2 * bw),  # two strips (a strip: 32 rows of a K-block's columns)
+            (CB_U_X, ttnn.bfloat8_b, BF8_TILE_BYTES, m_max * bw),  # one K-block of x, tilized
+            (CB_U_GATE, ttnn.bfloat4_b, BF4_TILE_BYTES, 2 * bw * n_gu),  # two K-blocks of weights each
+            (CB_U_UP, ttnn.bfloat4_b, BF4_TILE_BYTES, 2 * bw * n_gu),
+            (CB_U_PG, ttnn.bfloat16, BF16_TILE_BYTES, m_max * n_gu),
+            (CB_U_PU, ttnn.bfloat16, BF16_TILE_BYTES, m_max * n_gu),
+            (CB_U_ACT, ttnn.bfloat8_b, BF8_TILE_BYTES, m_max * n_gu),
+            (CB_U_DOWN, ttnn.bfloat4_b, BF4_TILE_BYTES, 4 * part),  # four K rows of a part
+            (CB_U_PD, ttnn.bfloat16, BF16_TILE_BYTES, m_max * part),
+            (CB_U_OUT, ttnn.bfloat8_b, BF8_TILE_BYTES, 4 * w),
+            (CB_U_PARAM_C, ttnn.uint32, 64, 1),
+            (CB_U_PARAM_W, ttnn.uint32, 64, 1),
+            (CB_U_SCRATCH, ttnn.uint32, 2 * experts_page + 64 + 64, 1),
+        ]
+        if not getattr(self, "_unit_logged", False):
+            self._unit_logged = True
+            logger.info(
+                f"HY4_PF unit program: {self.local} slices on {gx} x {rows} cores, chunks of {m_max} tile rows, down in "
+                f"parts of {part} tiles; circular buffers {sum(page * pages for _, _, page, pages in sizes)} B a core"
+            )
+        io = [buffer, counts, region_offsets, self.local_ids, shared.gate_up, shared.down, out]
+        program = ttnn.ProgramDescriptor(
+            kernels=[reader, writer, compute], semaphores=[], cbs=[cb(*size) for size in sizes]
+        )
+        self._run(io, program)
+        return out
+
     def routed(self, buffer, region_offsets, counts, by_index=None):
         """The chip's local experts on the rows of ``buffer`` (the dispatch buffer, or x with by_index) -> bf8 tiles
         [rows, emb], each expert's rows in its region."""
+        if "unit" in self.trims:
+            assert not by_index, "unit reads the dispatch buffer"
+            return self.routed_unit(buffer, region_offsets, counts)
         if "fused" not in self.trims:
             return ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
                 buffer,

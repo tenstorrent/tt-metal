@@ -252,6 +252,7 @@ def test_sliced_layer_chip_local(device):
         op.gate_views, op.up_views, op.down_views = g_views, u_views, d_views
         op.compute_kernel_config, op.activation = COMPUTE_KERNEL_CONFIG_LOFI, ttnn.RoutedExpertActivation.ClampedSiluGlu
         op.trims, by_index, source = frozenset({VARIANT}), {}, buffer
+        op.shared = shared  # (the unit program reads the two tensors itself)
         if VARIANT == "xidx":
             (row_index2, row_tokens), _ = timed(
                 device, "row index with its inverse", lambda: op.row_index(idx_rm, all_offsets, inverse=True),
@@ -388,6 +389,21 @@ def test_sliced_layer_chip_local(device):
             f"rows equal in every value {int((got == v_got).all(dim=1).sum())} of {S}"
         )
         assert v_pcc > 0.99
+        if VARIANT == "unit":
+            # the unit program is the op's arithmetic: its output rows in use and the chip's partial in every bit
+            a = ttnn.to_torch(y_rm).float().reshape(op.cap, H).to(torch.bfloat16).view(torch.int16)
+            b = ttnn.to_torch(v_rm).float().reshape(op.cap, H).to(torch.bfloat16).view(torch.int16)
+            valid = torch.zeros(op.cap, dtype=torch.bool)
+            for e in range(base_id, base_id + LOCAL):
+                valid[int(regions[e]) : int(regions[e]) + int(counts[e])] = True
+            differ = (a != b)[valid]
+            part_differ = got.to(torch.bfloat16).view(torch.int16) != v_got.to(torch.bfloat16).view(torch.int16)
+            logger.info(
+                f"HY4_PF local unit program against the routed op: output rows in use: {int(differ.sum())} of "
+                f"{differ.numel()} values differ in a bit ({int(differ.any(dim=1).sum())} of {int(valid.sum())} rows); the "
+                f"chip's partial: {int(part_differ.sum())} of {part_differ.numel()} values ({int(part_differ.any(dim=1).sum())} rows)"
+            )
+            assert not bool(differ.any()) and not bool(part_differ.any()), "the unit program is not the op in every bit"
     if y_fused is not None:
         f_rm = ttnn.untilize(y_fused, memory_config=dram)
         f_part = ttnn.experimental.deepseek_prefill.post_combine_reduce(
