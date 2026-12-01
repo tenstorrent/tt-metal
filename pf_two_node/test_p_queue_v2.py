@@ -697,7 +697,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
 
                     halo_on = bool(ZCC[0] and ZEND[0] and os.environ.get("P_ZC_HALO_M", "1") == "1" and zc_cfg.get("halo_m") and not meta.get("no_halo_m"))  # (P_ZC_HALO_M, no-tail only: compute to m = floor512(n), its halo for D's import of [0, m), then ONE cont chunk [m, n))
                     if dec.kind in ("resume", "cold", "ckpt", "cont"):  # (pfrate 11-30: one planner for every computing kind; a last chunk never starts after last_start except as a cont from the resident cap)
-                        chunks, halo_m, bypass_lo = PL.plan_request(n, base, dec.kind, chunk, model.last_start, end=end, halo=halo_on, tailfit=(PLAN == "tailfit"), max_seq=MAXSEQ)
+                        chunks, halo_m, bypass_lo = PL.plan_request(n, base, dec.kind, chunk, model.last_start, end=end, halo=halo_on, tailfit=(PLAN == "tailfit" and not meta.get("plan_classic")), max_seq=MAXSEQ)
                     else:  # (xconv / same: the store's plan, checked the same way)
                         halo_m, bypass_lo = 0, set()
                         for lo_, hi_, last_ in chunks:
@@ -819,7 +819,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         ttnn.deallocate(inp)
                         if ACK == "nosync":
                             after_chunk(ex, lo, hi, last, rid, last and final)
-                        if halo_m and hi == halo_m:  # the state is exactly at m: its halo for D's import (the ring holds [m - 192, m))
+                        if halo_m and hi == halo_m and not meta.get("split_nocap"):  # the state is exactly at m: its halo for D's import (the ring holds [m - 192, m)); control 'split_nocap': no read at m
                             t_h0 = time.perf_counter()
                             ttnn.synchronize_device(mesh_device)
                             rings_m = {l_: st_.window[l_].ring_host(halo_m).to(torch.bfloat16) for l_ in range(40)}

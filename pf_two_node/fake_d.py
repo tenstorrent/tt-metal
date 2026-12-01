@@ -35,7 +35,7 @@ def main():
         if p.get("sys"):  # shared system prompt: the first `sys` tokens are the same for every conversation (as AgentX)
             k_ = min(int(p["sys"]), int(p["n"]))
             ids[:k_] = np.take(base, np.arange(k_), mode="wrap")
-        meta = {"cap_align": 512, "d_hit": p.get("d_hit", 0), **({"zc_tail": 1} if p.get("zc_tail") else {}), **({"no_halo_m": 1} if p.get("no_halo_m") else {})}
+        meta = {"cap_align": 512, "d_hit": p.get("d_hit", 0), **({"zc_tail": 1} if p.get("zc_tail") else {}), **({"no_halo_m": 1} if p.get("no_halo_m") else {}), **dict(p.get("meta_extra") or {})}
         payload_json = json.dumps({"request_id": rid, "n": int(ids.size), "mode": "exact", "allow_approx": False, "ids_crc32": __import__("zlib").crc32(ids.astype("<u4").tobytes()) & 0xFFFFFFFF, **meta}, separators=(",", ":")).encode()
         import struct
         fr = F.pack_frame(F.T_PREFILL_REQ, struct.pack("<I", len(payload_json)) + payload_json + ids.astype("<u4").tobytes(), rid)
