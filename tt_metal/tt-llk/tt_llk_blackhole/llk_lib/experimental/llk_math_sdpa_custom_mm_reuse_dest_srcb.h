@@ -12,6 +12,7 @@
 #include "cmath_common.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
+#include "llk_math_mm_throttle_pad.h"
 
 using namespace ckernel;
 
@@ -73,15 +74,27 @@ inline void sdpa_custom_mm_reuse_dest_srcb_configure_mop(
     // m=8: 4 instructions (4 MVMULs), m=1/4: 10 instructions (4 MVMULs + 4 MOVs + 2 ELWADDs)
     // sdpa_custom_mm_reuse_dest_srcb::finalization_len = (in0_tile_r_dim == 8) ? 4 : 10;
 
+    constexpr std::uint32_t replay_buf_len = llk_mm_throttle_enabled<8>() ? (llk_mm_throttle_3mvmul_replay_len() + 1) : 4;
+    static_assert(
+        ckernel::math::replay_buf_offset + replay_buf_len <= ckernel::REPLAY_BUF_SIZE,
+        "sdpa_custom_mm_reuse_dest_srcb: throttled replay exceeds FPU replay buffer");
+
     load_replay_buf(
         ckernel::math::replay_buf_offset,
-        4,
+        replay_buf_len,
         // Lambda function to load reply buffer
         []
         {
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // 16
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0 (32)
+            if constexpr (llk_mm_throttle_enabled<8>())
+            {
+                llk_mm_throttle_emit_3mvmul_sequence();
+            }
+            else
+            {
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // 16
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0 (32)
+            }
             TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_3, 0);    // 16 (48)
         });
 }
@@ -140,6 +153,7 @@ inline void _llk_math_sdpa_custom_mm_reuse_dest_srcb_(
             t6_semaphore_get<p_stall::MATH>(SFPU_FPU);
         }
         TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, dst_index + dest_buffer_base);
+        constexpr std::uint32_t replay_buf_len = llk_mm_throttle_enabled<8>() ? (llk_mm_throttle_3mvmul_replay_len() + 1) : 4;
         if (signal_output && i == kt_dim - 1)
         {
             LLK_ASSERT(nt_dim % output_granularity == 0, "nt_dim must be divisible by output_granularity for FPU->SFPU output signal counts to balance");
@@ -147,7 +161,7 @@ inline void _llk_math_sdpa_custom_mm_reuse_dest_srcb_(
             {
                 for (std::uint32_t g = 0; g < output_granularity; g++)
                 {
-                    lltt::replay(ckernel::math::replay_buf_offset, 4);
+                    lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
                 }
                 t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
             }
@@ -156,7 +170,7 @@ inline void _llk_math_sdpa_custom_mm_reuse_dest_srcb_(
         {
             for (std::uint32_t j = 0; j < nt_dim; j++)
             {
-                lltt::replay(ckernel::math::replay_buf_offset, 4);
+                lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
             }
         }
     }
