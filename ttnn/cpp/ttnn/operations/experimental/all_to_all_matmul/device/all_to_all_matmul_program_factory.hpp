@@ -14,7 +14,7 @@
 #include "ttnn/distributed/types.hpp"
 #include "all_to_all_matmul_device_operation_types.hpp"
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 // The NoC each kernel issues on: the compute reader and the port sender use NOC::RISCV_0_default, the compute writer
 // (DRAM and L1 output) and the port reader NOC::RISCV_1_default.
@@ -44,4 +44,4 @@ struct AllToAllMatmulProgramFactory {
     static std::optional<std::vector<uint32_t>> idle_runtime_args(size_t kernel_index, const CoreCoord& core);
 };
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul

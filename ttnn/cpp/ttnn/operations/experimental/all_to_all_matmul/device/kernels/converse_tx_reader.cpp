@@ -25,8 +25,8 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/zones.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/converse_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/zones.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/converse_args.hpp"
 
 namespace args = all_to_all_matmul_converse;
 

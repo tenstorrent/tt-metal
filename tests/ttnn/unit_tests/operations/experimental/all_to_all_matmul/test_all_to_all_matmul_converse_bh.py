@@ -21,13 +21,13 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_all_to_all_matmul_bh import (
+from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_bh import (
     a2amm,
     forward_inputs,
     forward_to_mesh,
     ring_device_params,
 )
-from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_all_to_all_matmul_bh import (
+from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_bh import (
     weight_to_mesh as forward_weight_to_mesh,
 )
 from tt_py_test_utils_common.utility_functions import skip_for_wormhole_b0

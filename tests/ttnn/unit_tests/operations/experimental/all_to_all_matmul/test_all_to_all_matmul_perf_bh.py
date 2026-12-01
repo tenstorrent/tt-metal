@@ -8,6 +8,9 @@ The two MLA call sites of Kimi K3.1 and GLM-5.3 at production precision, the who
             exchange and wkv_b1 (bfloat16) in one call, the caller's resources, prefix in L1, rope_seq in DRAM.
   converse  the converse direction: sparse_sdpa's output (1, H, 160, 512) per device through wkv_b2 (bfloat8_b) and the
             exchange back to heads.
+Each with its input interleaved in DRAM or in L1. The model places both inputs in interleaved L1 whenever they fit (the
+q_b_proj output and sparse_sdpa's row-major output, both under its 16 MiB cap at these shapes), so the l1 cases are the
+model's call.
 Each case: an eager call (compile; output checked), one traced call, one discarded replay, then REPLAYS back-to-back
 replays in one real-time profiler window; the gate is the median device time of the op's program (the slowest device
 per replay) at most MARGIN above the case's expected time. It fails only on a regression: a box faster than the one
@@ -23,7 +26,7 @@ from loguru import logger
 import ttnn
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
-from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_all_to_all_matmul_bh import (
+from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_bh import (
     CLUSTER_AXIS,
     G,
     GLM,
@@ -51,13 +54,20 @@ CONVERSE_CASES = {
     "glm_53": ((1, 64, 160, 512), (1, 64, 512, 256)),
 }
 
-# Expected device time [ns] per (pass, case): medians of back-to-back traced replays, measured on a QuietBox 2 by the
-# BH ccl nightly job (one CI run, at the fabric payload ring_device_params opens).
+INPUT_BUFFERS = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}
+
+# Expected device time [ns] per (pass, case, input buffer): medians of back-to-back traced replays. The dram rows were
+# measured on a QuietBox 2 by the BH ccl nightly job (one CI run, at the fabric payload ring_device_params opens); the
+# l1 rows on four chips of a LoudBox opened as the same 1x4 ring, until a QuietBox 2 run replaces them.
 EXPECTED_NS = {
-    ("qstem", "kimi_k31"): 78_200,
-    ("qstem", "glm_53"): 69_900,
-    ("converse", "kimi_k31"): 84_800,
-    ("converse", "glm_53"): 94_500,
+    ("qstem", "kimi_k31", "dram"): 78_200,
+    ("qstem", "glm_53", "dram"): 69_900,
+    ("converse", "kimi_k31", "dram"): 84_800,
+    ("converse", "glm_53", "dram"): 94_500,
+    ("qstem", "kimi_k31", "l1"): 89_900,
+    ("qstem", "glm_53", "l1"): 69_600,
+    ("converse", "kimi_k31", "l1"): 66_600,
+    ("converse", "glm_53", "l1"): 80_100,
 }
 
 
@@ -125,12 +135,13 @@ def gate(label, median_ns, durations, expected_ns):
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
 @pytest.mark.parametrize("device_params", [perf_device_params()], indirect=True)
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
+@pytest.mark.parametrize("input_buffer", INPUT_BUFFERS.keys())
 @pytest.mark.parametrize("case_name", QSTEM_CASES.keys())
-def test_qstem_perf(mesh_device, case_name):
+def test_qstem_perf(mesh_device, case_name, input_buffer):
     require_realtime_profiler("all_to_all_matmul perf checks")
     shape = QSTEM_CASES[case_name]
     q, w = qstem_inputs(shape, seed=0)
-    q_tt = qstem_to_mesh(q, mesh_device)
+    q_tt = qstem_to_mesh(q, mesh_device, memory_config=INPUT_BUFFERS[input_buffer])
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     kw = dict(
         cluster_axis=CLUSTER_AXIS,
@@ -159,12 +170,12 @@ def test_qstem_perf(mesh_device, case_name):
     ttnn.deallocate(prefix)
     ttnn.deallocate(rope_seq)
 
-    label = f"qb2 ring qstem {case_name}"
+    label = f"qb2 ring qstem {case_name} {input_buffer} input"
     median_ns, durations, traced = traced_device_ns(mesh_device, run_once, QSTEM_KERNEL, label)
     check(*traced, "traced")
     for t in traced:
         ttnn.deallocate(t)
-    gate(label, median_ns, durations, EXPECTED_NS[("qstem", case_name)])
+    gate(label, median_ns, durations, EXPECTED_NS[("qstem", case_name, input_buffer)])
 
 
 @run_for_blackhole("all_to_all_matmul perf gates are Blackhole numbers")
@@ -173,8 +184,9 @@ def test_qstem_perf(mesh_device, case_name):
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
 @pytest.mark.parametrize("device_params", [perf_device_params()], indirect=True)
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
+@pytest.mark.parametrize("input_buffer", INPUT_BUFFERS.keys())
 @pytest.mark.parametrize("case_name", CONVERSE_CASES.keys())
-def test_converse_perf(mesh_device, case_name):
+def test_converse_perf(mesh_device, case_name, input_buffer):
     require_realtime_profiler("all_to_all_matmul perf checks")
     attn_shape, w_shape = CONVERSE_CASES[case_name]
     H = attn_shape[1]
@@ -186,7 +198,7 @@ def test_converse_perf(mesh_device, case_name):
         dtype=ttnn.bfloat16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=INPUT_BUFFERS[input_buffer],
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=(None, 2)),
     )
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat8_b)
@@ -214,8 +226,8 @@ def test_converse_perf(mesh_device, case_name):
     check(out, "eager")
     ttnn.deallocate(out)
 
-    label = f"qb2 ring converse {case_name}"
+    label = f"qb2 ring converse {case_name} {input_buffer} input"
     median_ns, durations, traced = traced_device_ns(mesh_device, run_once, CONVERSE_KERNEL, label)
     check(traced, "traced")
     ttnn.deallocate(traced)
-    gate(label, median_ns, durations, EXPECTED_NS[("converse", case_name)])
+    gate(label, median_ns, durations, EXPECTED_NS[("converse", case_name, input_buffer)])

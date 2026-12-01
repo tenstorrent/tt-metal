@@ -14,7 +14,7 @@
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul::converse {
+namespace ttnn::operations::experimental::all_to_all_matmul::converse {
 
 namespace {
 
@@ -358,4 +358,4 @@ uint32_t read_gate_k(uint32_t n_remote) {
     return std::min(n_remote, rounded);
 }
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul::converse
+}  // namespace ttnn::operations::experimental::all_to_all_matmul::converse

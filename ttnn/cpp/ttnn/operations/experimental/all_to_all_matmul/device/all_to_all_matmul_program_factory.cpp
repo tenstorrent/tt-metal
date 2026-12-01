@@ -21,14 +21,14 @@
 #include "kernels/all_to_all_matmul_args.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 using namespace tt::tt_metal;
 using namespace ::all_to_all_matmul;
 
 namespace {
 
-constexpr const char* kFactoryKernelDir = "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/";
+constexpr const char* kFactoryKernelDir = "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/";
 
 std::string factory_kernel_path(const char* name) { return std::string(kFactoryKernelDir) + name; }
 
@@ -460,4 +460,4 @@ std::optional<std::vector<uint32_t>> AllToAllMatmulProgramFactory::idle_runtime_
     }
 }
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul

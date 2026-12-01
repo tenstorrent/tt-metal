@@ -17,7 +17,7 @@
 #include "all_to_all_matmul_device_operation_types.hpp"
 #include "converse_planner.hpp"
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 // Converse direction (in_dim=2 -> out_dim=1): every chip multiplies its own tokens of all H heads by the per-head
 // weight first, then sends each ring chip its H/n heads' bfloat8_b result over the fabric, straight into that chip's
@@ -70,4 +70,4 @@ struct AllToAllMatmulConverseProgramFactory {
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
 };
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul

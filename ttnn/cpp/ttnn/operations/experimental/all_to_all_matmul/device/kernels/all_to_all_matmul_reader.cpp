@@ -31,7 +31,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "all_to_all_matmul_retile.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/kernels/all_to_all_matmul_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/all_to_all_matmul_args.hpp"
 
 using namespace all_to_all_matmul;
 

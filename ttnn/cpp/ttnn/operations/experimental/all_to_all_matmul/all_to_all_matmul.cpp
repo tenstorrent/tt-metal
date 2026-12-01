@@ -30,9 +30,9 @@ namespace ttnn::experimental {
 
 namespace {
 
-using ttnn::operations::experimental::ccl::all_to_all_matmul::AllToAllMatmulParams;
 using tt::tt_metal::distributed::MeshCoordinate;
 using tt::tt_metal::distributed::MeshDevice;
+using ttnn::operations::experimental::all_to_all_matmul::AllToAllMatmulParams;
 
 std::string coord_str(const MeshCoordinate& c) { return fmt::format("({}, {})", c[0], c[1]); }
 
@@ -78,8 +78,7 @@ std::string check_links(MeshDevice* mesh, uint32_t cluster_axis, tt::tt_fabric::
         for (const auto& [a, b] : hops) {
             for (const auto& [s, d] : {std::pair{a, b}, std::pair{b, a}}) {
                 const auto links = tt::tt_fabric::get_forwarding_link_indices(
-                    *mesh,
-                    mesh->get_fabric_node_id(s), mesh->get_fabric_node_id(d));
+                    *mesh, mesh->get_fabric_node_id(s), mesh->get_fabric_node_id(d));
                 const bool wrap = (s == grp.back() && d == grp.front()) || (s == grp.front() && d == grp.back());
                 if (links.empty() && ring && wrap) {
                     return fmt::format(
@@ -115,8 +114,7 @@ const LinkCheck& link_check(
                      key,
                      LinkCheck{
                          .verdict = check_links(mesh, cluster_axis, topology, num_links),
-                         .payload_bytes =
-                             static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes())})
+                         .payload_bytes = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes())})
                  .first;
     }
     return it->second;
@@ -256,12 +254,12 @@ AllToAllMatmulParams resolve_params(
         params.fp32_dest_acc_en = compute_kernel_config->fp32_dest_acc_en;
         params.math_approx_mode = compute_kernel_config->math_approx_mode;
     }
-    ttnn::operations::experimental::ccl::all_to_all_matmul::check_support(params, input, weight);
+    ttnn::operations::experimental::all_to_all_matmul::check_support(params, input, weight);
     check_fabric(input, cluster_axis, topology, num_links);
     return params;
 }
 
-namespace a2a = ttnn::operations::experimental::ccl::all_to_all_matmul;
+namespace a2a = ttnn::operations::experimental::all_to_all_matmul;
 using tt::tt_metal::GlobalSemaphore;
 
 GlobalSemaphore make_semaphore(MeshDevice* mesh, const CoreRangeSet& cores) {

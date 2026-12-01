@@ -14,11 +14,11 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
-#include "ttnn/operations/experimental/ccl/all_to_all_matmul/all_to_all_matmul.hpp"
-#include "ttnn/operations/experimental/ccl/all_to_all_matmul/device/all_to_all_matmul_device_operation_types.hpp"
+#include "ttnn/operations/experimental/all_to_all_matmul/all_to_all_matmul.hpp"
+#include "ttnn/operations/experimental/all_to_all_matmul/device/all_to_all_matmul_device_operation_types.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 namespace {
 
@@ -82,9 +82,9 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
 
 }  // namespace
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul
 
-namespace ttnn::operations::experimental::ccl {
+namespace ttnn::operations::experimental {
 
 void bind_all_to_all_matmul(nb::module_& mod) {
     using all_to_all_matmul::all_to_all_matmul_any;
@@ -199,4 +199,4 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("out_dim") = 2);
 }
 
-}  // namespace ttnn::operations::experimental::ccl
+}  // namespace ttnn::operations::experimental

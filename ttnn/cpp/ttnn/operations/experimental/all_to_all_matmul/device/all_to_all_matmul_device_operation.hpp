@@ -15,7 +15,7 @@
 #include "all_to_all_matmul_program_factory.hpp"
 #include "converse_program_factory.hpp"
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 // Every attribute is structural: the default key (attributes + tensor specs, scratch spec included) is used.
 struct AllToAllMatmulDeviceOperation {
@@ -57,7 +57,7 @@ void check_converse_support(
 PlanInputs plan_inputs_of(
     const AllToAllMatmulParams& attrs, const MeshTopology& topology, const Tensor& input, const Tensor& weight);
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul
 
 namespace ttnn::prim {
 
@@ -65,6 +65,6 @@ std::vector<Tensor> all_to_all_matmul(
     const Tensor& input,
     const Tensor& weight,
     const std::optional<Tensor>& scratch,
-    const ttnn::operations::experimental::ccl::all_to_all_matmul::AllToAllMatmulParams& params);
+    const ttnn::operations::experimental::all_to_all_matmul::AllToAllMatmulParams& params);
 
 }  // namespace ttnn::prim
