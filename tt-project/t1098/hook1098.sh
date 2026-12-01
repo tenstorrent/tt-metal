@@ -25,6 +25,6 @@ step judge1 $P/harness/bin/fasth3-cpu $PY -I $D/score1098.py judge
 touch $D/hook1098.judged1
 B=$($PY -I $D/score1098.py brief 2>> $D/hook1098.steps) || B="(no lines: see $D/hook1098.steps)"
 ttp note "task #1098 (all dense with a low-res first forward and VAE tile overlap 32), INTERIM shimmer rows at $(now), by RULE.txt (written before any clip); export: x264 veryfast crf 17, no sharpen, every row dense x4, prompt reuse off; the look (parts 8, 9) and VBench are not in yet, so no call is final: $B. Table: $DEST/TABLE.txt" || true
-ttp obligation progress o364 "task #1098: shimmer, band, background and sound rows measured at $(now): $DEST/TABLE.txt (interim: the look and VBench not in yet); $(echo "$B" | cut -c1-700)" || true
+ttp obligation progress o364 "task #1098: shimmer, band, background and sound rows measured at $(now): $DEST/TABLE.txt (interim: the look and VBench not in yet); $(echo "$B" | tr '|' '\n' | grep LEAD | tr '\n' ';' | cut -c1-900)" || true
 if [ -n "$V" ]; then wait $V; step judge2 $P/harness/bin/fasth3-cpu $PY -I $D/score1098.py judge; fi
 echo "hook done $(now)" >> $D/hook1098.steps

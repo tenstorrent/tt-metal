@@ -74,13 +74,46 @@ def cells(arms, dec):
     return out
 
 
+CLIPS = (("ca-s6", "alley seed 6"), ("c4-s42", "hedgehog seed 42"), ("c4-s43", "hedgehog seed 43"), ("c1-s42", "owl seed 42"))  # the watched scenes first
+ORDER = ("lddd32-1344", "lddd32-1024", "dddd32-1344", "dddd32-1024")
+
+
+def lead(arms, dec):
+    """Lddd + overlap 32 against dddd at overlap 64, a line a size: dense on every forward is what the stream boxes
+    serve on Mystic stream clips since 04:41 PST 12-01 (coordinator update 05:52 PST), so dddd is the baseline."""
+    out = []
+    for size in ("1344", "1024"):
+        d = {r["name"].split("-", 2)[2]: r for r in arms.get(f"dddd-{size}", [])}
+        low = {r["name"].split("-", 2)[2]: r for r in arms.get(f"lddd-{size}", [])}
+        d64, d32 = dec.get((f"lddd-{size}", 64), {}), dec.get((f"lddd-{size}", 32), {})
+        per = []
+        for k, word in CLIPS:
+            n = low[k]["name"] if k in low else None
+            if k in d and n in d64 and n in d32:
+                per.append((word, low[k]["render_s"] - (d64[n]["decode_wall_s"] - d32[n]["decode_wall_s"]), d[k]["render_s"]))
+        if not per:
+            out.append(f"INTERIM LEAD {size}x768: no clip pair of Lddd + overlap 32 and dddd yet")
+            continue
+        a, b = mean([x[1] for x in per]), mean([x[2] for x in per])
+        sa, sb = (a + 3 * RUNG_S, b + 4 * RUNG_S) if size == "1344" else (a, b)
+        out.append(f"INTERIM LEAD {size}x768: Lddd + overlap 32 {sa:.2f} s a clip against dddd at overlap 64 (the served baseline since 04:41 PST) {sb:.2f} s"
+                   + (" (both as a stream clip)" if size == "1344" else "") + f": {sb - sa:.2f} s saved; {lines_of(sa)}; "
+                   + ", ".join(f"{w} {x:.2f} against {y:.2f} s" for w, x, y in per) + " (per clip as measured in the driver)")  # fmt: skip
+    return out
+
+
 def main(out, as_json=False):
     arms, dec = read(out)
     cs = cells(arms, dec)
     if as_json:
         print(json.dumps(cs, indent=1))
         return
-    lines = []
+    lines, arm_lines = lead(arms, dec), []
+    for k in sorted(cs, key=lambda k: ORDER.index(k) if k in ORDER else 9):
+        c = cs[k]
+        s = c.get("as_stream_clip_s", c["clip_s"])
+        lines.append(f"INTERIM cell {k}: {c['clip_s']:.2f} s a clip ({c['clips']} clips, @64 {c['at64_s']:.2f} s minus {c['overlap_saved_s']:.2f} s of decode)"
+                     + (f", as a stream clip {s:.2f} s" if "as_stream_clip_s" in c else "") + f": {lines_of(s)}")  # fmt: skip
     for a, rs in arms.items():
         n = len(rs[0]["step_s"])
         steps = [mean([r["step_s"][i] for r in rs if len(r["step_s"]) == n]) for i in range(n)]
@@ -95,11 +128,8 @@ def main(out, as_json=False):
             d = dec.get((a, o))
             if d:
                 line += f"; decode@{o} {mean([r['decode_wall_s'] for r in d.values()]):.2f} s ({len(d)})"
-        lines.append(line)
-    for k, c in cs.items():
-        s = c.get("as_stream_clip_s", c["clip_s"])
-        lines.append(f"INTERIM cell {k}: {c['clip_s']:.2f} s a clip ({c['clips']} clips, @64 {c['at64_s']:.2f} s minus {c['overlap_saved_s']:.2f} s of decode)"
-                     + (f", as a stream clip {s:.2f} s" if "as_stream_clip_s" in c else "") + f": {lines_of(s)}")  # fmt: skip
+        arm_lines.append(line)
+    lines += arm_lines
     for p in sorted(out.glob("*.unreachable")):
         lines.append(f"not reached: {p.read_text().strip()[:300]}")
     errs = [r["name"] for r in rows(out / "renders.jsonl") if "error" in r]

@@ -49,13 +49,14 @@ BGSTAB = HERE.parent / "t990" / "bgstab.py"
 X264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-threads", "2"]
 QP0 = ["-c:v", "libx264", "-preset", "veryfast", "-qp", "0", "-pix_fmt", "yuv420p", "-threads", "2"]
 H = 768
-KEYS = ("c4-s42", "c4-s43", "c1-s42", "ca-s6")
+KEYS = ("ca-s6", "c4-s42", "c4-s43", "c1-s42")  # the watched scenes first: the alley, then the hedgehog (coordinator update 05:52 PST)
+SCENE = {"ca-s6": "alley seed 6", "c4-s42": "hedgehog seed 42", "c4-s43": "hedgehog seed 43", "c1-s42": "owl seed 42"}
 WORD = {"c4": "hedgehog", "c1": "owl", "ca": "alley-face"}
 DIMS = ("subject_consistency", "background_consistency", "imaging_quality")
 VB_SHORT = dict(zip(DIMS, ("subject", "background", "imaging")))
 LOW = {1344: "896x512 (scale 2/3)", 1024: "640x480 (scale 5/8)"}
 SCALE = {1344: "2/3", 1024: "5/8"}
-CELLS = {"lddd32-1344": ("lddd", 32, 1344), "dddd32-1344": ("dddd", 32, 1344), "lddd32-1024": ("lddd", 32, 1024), "dddd32-1024": ("dddd", 32, 1024)}
+CELLS = {"lddd32-1344": ("lddd", 32, 1344), "lddd32-1024": ("lddd", 32, 1024), "dddd32-1344": ("dddd", 32, 1344), "dddd32-1024": ("dddd", 32, 1024)}
 ROWS = (("dddd", 64), ("dddd", 32), ("lddd", 64), ("lddd", 32))
 # windows (x, y, w, h): shimmer (task 1086's), the 96x96 fur window of the band measure, the face, the 640x384 1:1 view of a pair
 WIN = {1344: {"c4": (160, 0, 512, 256), "ca": (864, 64, 320, 384)}, 1024: {"c4": (0, 0, 512, 256), "ca": (704, 64, 320, 384)}}
@@ -599,10 +600,12 @@ def judge():
         add(f"Frames identical by crc to the overlap-64 decode of the same latents ({len(same)} overlap-32 rows; they read that row's export and measures): " + ", ".join(same) + ".")
     if diff32:
         add(f"Overlap-32 rows with frames of their own ({len(diff32)}): " + ", ".join(diff32) + ".")
-    add("Times are device seconds of the pipeline call in our driver (drive_t1098.py), export not in it. The driver's control differs from")
-    add("the served clip: the served clip is ddds (3 dense + 1 Sol sparse forward) at overlap 64, 9.06 s on blx04; a real 1344x768 stream clip")
-    add("packs into the 79872 rung and ours into 77824: 0.035 s a full-size forward is added below ('as a stream clip'). No rung of a real")
-    add("1024x768 stream clip is on record: those times are as measured.")
+    add("Times are device seconds of the pipeline call in our driver (drive_t1098.py), export not in it. The driver's control and")
+    add("the served clip: dense on every forward (dddd, overlap 64) is what the stream boxes serve on Mystic stream clips since 04:41 PST 12-01")
+    add("(message id 2138: the stream owner's chat agent reads 10.1 s a clip at 1344x768 on two boxes and 7.4 s at 1024x768 on one; its figures, not")
+    add("measured here), so the control dddd@64 is the served baseline; before that the served clip was ddds (9.06 s on blx04). A real 1344x768")
+    add("stream clip packs into the 79872 rung and ours into 77824: 0.035 s a full-size forward is added below ('as a stream clip'). No rung")
+    add("of a real 1024x768 stream clip is on record: those times are as measured.")
     add("")
     add("1. SPEED (not part of PASS/MISS)")
     warm = [r for r in rows(OUT / "renders.jsonl") if r.get("warm_up") and "render_s" in r]
@@ -715,6 +718,8 @@ def judge():
             a, b = rel(g(c, "shim", "shimmer_p90"), anc(k, w, "full")), rel(g(c, "shimwin", "shimmer_p90"), anc(k, w, "win"))
             ok = [x <= TOL for x in (a, b) if x is not None]
             crem.append("not read" if not ok else "removed" if all(ok) else "partly" if any(ok) else "not removed")
+        vs = [(k, rel(g(r, "shim", "shimmer_p90"), g(c, "shim", "shimmer_p90")), rel(g(r, "shimwin", "shimmer_p90"), g(c, "shimwin", "shimmer_p90")))
+              for k, r, c in zip(ks, R, C)]  # fmt: skip
         parts["3"] = (None if s_w[0] is None else bool(s_w[0] or s_x[0]),
                       f"shimmer_p90: {s_w[1]}; {s_x[1]}; detail {times(da, db)} dddd{' (softer)' if soft else ''}")
         # 4 background
@@ -765,7 +770,8 @@ def judge():
         c = speed.get(cell) or {}
         verdict[cell] = {"call": call, "miss": miss, "not_taken": untaken, "clips": len(ks), "identical_to_control": ident, "clip_s": c.get("clip_s"),
                          "as_stream_clip_s": c.get("as_stream_clip_s"), "line_s": c.get("line_s"), "parts": {p: {"miss": b, "text": t} for p, (b, t) in parts.items()},
-                         "removed": [x[1] for x in rem], "control_removed": crem, "swims": bool(parts["4"][0])}  # fmt: skip
+                         "removed": [x[1] for x in rem], "control_removed": crem, "swims": bool(parts["4"][0]),
+                         "shimmer_vs_dddd": vs, "anchor": [list(x) for x in rem]}  # fmt: skip
         add(f"  {cell}: {call}" + (f" (missed part {', '.join(miss)})" if miss else "") + (f" (not taken: part {', '.join(untaken)})" if untaken else "")
             + f"; {len(ks)} clips" + ("; FRAMES ARE THE CONTROL'S OWN (the overlap switch changes no tile at this size)" if ident else ""))
         if c.get("line_s") is not None:
@@ -780,7 +786,8 @@ def judge():
         env = "H3_SOL_DENSE_JOB=1" + (f" MINIMAX_H3_LOWRES_STEPS=1 MINIMAX_H3_LOWRES_SCALE={SCALE[w]}" if pat == "lddd" else "")
         add(f"      proposal for the stream worker ({'a pass' if call == 'PASS' else 'a miss, sent with its pairs' if call == 'MISS' else 'not settled yet, sent with its pairs'}; never a default): request env {env};"
             f" worker env H3_VAE_TILE_OVERLAP=32 (read at model load: a worker restart)" + ("" if w == 1344 else " [changes no pixel at 1024x768, only the decode's packing]")
-            + "; off: leave the request env out (the clip is ddds as served), unset H3_VAE_TILE_OVERLAP and restart the worker.")
+            + "; off: " + ("leave MINIMAX_H3_LOWRES_STEPS and MINIMAX_H3_LOWRES_SCALE out of the request (the clip is dddd again), " if pat == "lddd" else "")
+            + "unset H3_VAE_TILE_OVERLAP and restart the worker (overlap 64 again); without H3_SOL_DENSE_JOB=1 the clip is ddds.")
         add("      open condition: the user's look at the pairs")
     add("")
     add("4. WHAT THE LOOK WAS")
@@ -790,8 +797,31 @@ def judge():
     add("")
     add("Files: clips/ (every row's export and the anchors), pairs/ (one mp4 a clip and cell: control left, the cell right, whole frame above,")
     add("the window 1:1 below), pairs/stills/ (the sheets of the look), RULE.txt, index.html.")
+    x = lambda v: "-" if v is None else f"{v:.2f}x"  # noqa: E731
+    lead = ["", "THE LEAD: Lddd + overlap 32 against dddd at overlap 64, the served baseline (dense on every forward is live on Mystic stream clips",
+            "since 04:41 PST 12-01). Times: this task's driver on blx04, prompt reuse off. The alley first, then the hedgehog."]
+    short = []
+    for w in (1344, 1024):
+        a, b, v = speed.get(f"lddd32-{w}"), speed.get(f"dddd32-{w}"), verdict.get(f"lddd32-{w}")
+        if not (a and b and v and a.get("line_s") is not None):
+            lead.append(f"  {w}x{H}: Lddd + overlap 32 not measured")
+            continue
+        sa, sb = a["line_s"], b["at64_s"] + (4 * note1098.RUNG_S if w == 1344 else 0.0)
+        head = (f"{w}x{H}: Lddd + overlap 32 {sa:.2f} s a clip against dddd {sb:.2f} s{' (both as a stream clip)' if w == 1344 else ''}: {sb - sa:.2f} s saved"
+                f" ({b['at64_s'] - a['at64_s']:.2f} s the low-res first forward, {a['overlap_saved_s']:.2f} s the decode"
+                + (f", {note1098.RUNG_S:.3f} s one full-size forward less in the stream rung" if w == 1344 else "") + f"); {note1098.lines_of(sa)}")
+        call = v["call"] + (f" (missed part {', '.join(v['miss'])})" if v["miss"] else "") + (f" (not taken: part {', '.join(v['not_taken'])})" if v["not_taken"] else "")
+        shim_line = "; ".join(f"{SCENE[k]} {x(p)} / {x(q)}" for k, p, q in v["shimmer_vs_dddd"])
+        anc_line = "; ".join(f"{SCENE[k]} {word} ({x(p)} / {x(q)})" for k, word, p, q in v["anchor"])
+        lead += [f"  {head}", f"      call by the rule: {call}; {v['clips']} clips" + ("; the background swims: does not land" if v["swims"] else ""),
+                 f"      shimmer_p90 against dddd, whole frame / window: {shim_line}",
+                 f"      against the 8-forward anchor{'' if w == 1344 else ' (centre crop, cross-size)'}: {anc_line}",
+                 f"      {v['parts']['4']['text']}"]
+        short.append(f"{head}; call {call}; shimmer_p90 against dddd (whole / window): {shim_line}; against the 8-forward anchor: {', '.join(v['removed'])}"
+                     f" (dddd: {', '.join(v['control_removed'])})")
+    L[2:2] = lead
     (DEST / "TABLE.txt").write_text("\n".join(L) + "\n")
-    (DEST / "verdict.json").write_text(json.dumps({"at": now(), "cells": verdict, "speed": speed}, indent=1))
+    (DEST / "verdict.json").write_text(json.dumps({"at": now(), "cells": verdict, "speed": speed, "lead": short}, indent=1))
     page(L)
     print("\n".join(L))
 
@@ -817,8 +847,9 @@ def page(lines):
 
 def brief():
     """One line a cell for a note: the call so far, its time, its shimmer against dddd and the anchor, its background."""
-    out = []
-    for cell, c in json.loads((DEST / "verdict.json").read_text())["cells"].items():
+    v = json.loads((DEST / "verdict.json").read_text())
+    out = ["LEAD " + x for x in v.get("lead", [])]
+    for cell, c in v["cells"].items():
         p, t = c["parts"], f"{c['line_s']:.2f} s a clip" if c.get("line_s") is not None else "no time"
         out.append(f"{cell}: {c['call']}" + (f" (missed part {', '.join(c['miss'])})" if c["miss"] else "") + (f" (not taken yet: part {', '.join(c['not_taken'])})" if c["not_taken"] else "")
                    + f", {t}, {c['clips']} clips" + ("; frames are the control's own" if c["identical_to_control"] else "") + f"; {p['3']['text']}; against the 8-forward anchor: "

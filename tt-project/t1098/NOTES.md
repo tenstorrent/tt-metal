@@ -48,6 +48,18 @@ Serves obligation o364 (the user's shimmer order). Measurement, clips and a prop
 - RULE.txt has a dated line at its end (05:42 PST): the hedgehog and owl prompts hold spoken lines; no speech or
   sync reading is taken.
 
+## Coordinator update 05:52 PST 12-01 (message id 2138), applied before job 893 ended
+
+- Dense on every forward is live on Mystic stream clips on the stream boxes since 04:41 PST, so dddd at overlap 64 is the
+  served baseline now (the chat agent's readings: 10.1 s a clip at 1344x768 on two boxes, 7.4 s at 1024x768 on one; its
+  figures, not this task's).
+- Every report leads with Lddd + overlap 32 against dddd at each size (seconds saved; under 9.3 s or not at 1344x768),
+  the alley seed 6 row first, then the hedgehog rows. No new arm, case or job.
+- `note1098.py` prints `INTERIM LEAD <size>x768` lines first; `score1098.py judge` puts THE LEAD under the title of
+  TABLE.txt and `brief` starts with `LEAD` lines; clip order everywhere: ca-s6, c4-s42, c4-s43, c1-s42; cells in the
+  order lddd32-1344, lddd32-1024, dddd32-1344, dddd32-1024. Both were run on made-up rows in a scratch folder (removed).
+- The hand-off message and the final note keep that order.
+
 ## Next step (the wake after `chain1098.done`)
 
 1. `cat tt-project/t1098/chain1098.results tt-project/t1098/hook1098.steps`; on a failed job quote the last 20 lines
