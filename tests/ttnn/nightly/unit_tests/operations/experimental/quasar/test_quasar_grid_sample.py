@@ -343,11 +343,13 @@ def test_grid_sample_wide_reduction(device, input_shape, grid_shape, align_corne
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("channels", [32, 384])
 def test_grid_sample_bilinear_weight_format(device, input_dtype, grid_kind, sharded_grid, align_corners, channels):
-    if channels == 384 and grid_kind == "precomputed" and not sharded_grid and input_dtype == torch.bfloat16:
-        # The last channel block is packed at full width and writes past the output buffer. Stop before
-        # anything is allocated: running it would let that write land on other L1 data on the shared
-        # module device and break later tests.
-        pytest.xfail("Writes past the output buffer: https://github.com/tenstorrent/tt-metal/issues/65096")
+    if input_dtype == torch.float32 and ttnn.get_arch_name() == "quasar":
+        # Decided before anything runs: the simulator aborts the whole process on this pack.
+        pytest.xfail(
+            "ttsim does not model packing a 16-bit Dest into a Float32 output "
+            "(UnimplementedFunctionality: tensix_pack_op in_data_format=5 tile_format=0); "
+            "test_grid_sample_float32_input_fp32_dest_acc covers Float32 input with a 32-bit Dest"
+        )
     torch.manual_seed(42)
     input_tensor = torch.randn(1, 8, 16, channels).to(input_dtype)
     # Dyadic coordinates keep weights exactly representable while covering image boundaries.
@@ -434,6 +436,9 @@ def test_grid_sample_nearest_batched_work_partition(
     k = grid_batching_factor
     if batch_output_channels and k == 1:
         pytest.skip("Channel batching requires K > 1")
+    grid = device.compute_with_storage_grid_size()
+    if placement == "custom_output" and grid.x < 3:
+        pytest.skip(f"custom_output shards over cores (1,0)-(2,0); device grid is {grid.x}x{grid.y}")
     input_tensor = torch.arange(batch_size * 128).reshape(batch_size, 8, 16, 1)
     input_tensor = input_tensor.expand(-1, -1, -1, 32).to(input_dtype).contiguous()
     indices = torch.arange(192) % 128
