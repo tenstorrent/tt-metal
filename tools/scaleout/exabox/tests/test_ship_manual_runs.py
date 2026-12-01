@@ -92,6 +92,21 @@ class ShipManualRunsTest(unittest.TestCase):
         with open(paths[1], newline="") as f:
             self.assertEqual(list(next(csv.DictReader(f))), CHECKS_COLS)
 
+    def test_configure_needs_every_infra_setting(self):
+        env = {"DIAG_LOG_STORE": "/runs", "STATE_DIR": "/st", "SFTP_KEY_FILE": "/k", "SFTP_HOST": "h", "SFTP_USER": "u"}
+        for name in env:
+            with self.assertRaises(SystemExit) as caught:
+                shipper.configure({k: v for k, v in env.items() if k != name})
+            self.assertIn(name, str(caught.exception))
+        with mock.patch.multiple(shipper, STORE=None, STATE_DB=None, KNOWN_HOSTS=None, KEY_FILE=None):
+            shipper.configure({**env, "LOOKBACK_DAYS": "3"})
+            self.assertEqual(
+                (shipper.STORE, shipper.STATE_DB, shipper.KNOWN_HOSTS),
+                (Path("/runs"), Path("/st/shipped.db"), Path("/st/known_hosts")),
+            )
+            self.assertEqual(shipper.LOOKBACK_DAYS, 3)
+        shipper.LOOKBACK_DAYS = 7  # configure() sets module state
+
     def test_job_id_is_stable_per_run(self):
         self.assertEqual(shipper.job_id(HOST, DAY, RUN), shipper.job_id(HOST, DAY, RUN))
         self.assertNotEqual(shipper.job_id(HOST, DAY, RUN), shipper.job_id(HOST, DAY, "120001Z-a.AbCd12"))

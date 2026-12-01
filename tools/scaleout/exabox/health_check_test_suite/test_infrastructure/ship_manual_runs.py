@@ -6,10 +6,19 @@
 """Send manual tt-diagnose runs to Snowflake, marked discard=1, discard_reason=manual-run.
 
 People run tt-diagnose on shared hosts that can't hold the Data team's SFTP key, so this
-runs in a pod that can (tt-flux: clusters/exabox/health-check-sftp-shipper). Every 5
-minutes it finds finished runs from the last 7 days, writes their .runs.csv and
-.checks.csv with analyze(), uploads them, and records each run in a SQLite ledger so it
-is sent once.
+runs somewhere that can. Every POLL_SECONDS it finds finished runs from the last
+LOOKBACK_DAYS, writes their .runs.csv and .checks.csv with analyze(), uploads them, and
+records each run in a SQLite ledger so it is sent once.
+
+Configured by the deployment, through the environment:
+  DIAG_LOG_STORE   where tt-diagnose writes its runs, as <host>/<date>/<run>/ (read-only is enough)
+  STATE_DIR        a persistent, writable directory for the ledger and the SFTP host key
+  SFTP_KEY_FILE    the Data team's SFTP private key
+  SFTP_HOST        the SFTP server
+  SFTP_USER        the SFTP login
+  POLL_SECONDS     default 300
+  LOOKBACK_DAYS    default 7
+  METRICS_PORT     Prometheus metrics, default 9110
 """
 
 from __future__ import annotations
@@ -33,21 +42,19 @@ from prometheus_client import Counter, Gauge, start_http_server
 from utils.report import normalize_health_report
 from utils.sftp_upload import upload_files_sftp
 
-STORE = Path("/data/dcamp/cluster-health-check/logs/health-check-diag")
-STATE_DB = Path("/state/shipped.db")  # on the pod's PVC
-KNOWN_HOSTS = Path("/state/known_hosts")
-KEY_FILE = Path("/var/run/secrets/sftp/sftp_private_key")
-SFTP_HOST = os.environ.get("SFTP_HOST", "")
-SFTP_USER = os.environ.get("SFTP_USER", "")
+REQUIRED = ("DIAG_LOG_STORE", "STATE_DIR", "SFTP_KEY_FILE", "SFTP_HOST", "SFTP_USER")
+# Set from the environment by configure(); see the module docstring.
+STORE = STATE_DB = KNOWN_HOSTS = KEY_FILE = None
+SFTP_HOST = SFTP_USER = ""
 POLL_SECONDS = 300
 LOOKBACK_DAYS = 7
+METRICS_PORT = 9110
 SETTLE_SECONDS = 60  # ship a run with no end marker once its report is this old: its wrapper was killed
 BROKEN_AFTER_SECONDS = 600  # stop waiting for a half-written report
-MAX_REPORT_BYTES = 16 * 1024 * 1024  # /data is user-writable
+MAX_REPORT_BYTES = 16 * 1024 * 1024  # the store is user-writable
 
-# The run layout tt-diagnose writes, as exabox-infra's shell_helpers/files/diag_runs.py
-# (tt-diagnose --last) reads it: <host>/<UTC date>/<HHMMSS>Z-<user>.<random>, and the
-# wrapper's last console.log line.
+# The run layout tt-diagnose writes, and tt-diagnose --last reads:
+# <host>/<UTC date>/<HHMMSS>Z-<user>.<random>, and the wrapper's last console.log line.
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
 DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 RUN_RE = re.compile(r"(\d{2})(\d{2})(\d{2})Z-.+\.[^.]+")
@@ -85,7 +92,7 @@ class Ledger:
 
 
 def read_file(path: Path, limit: int, tail: bool = False) -> tuple[bytes, float] | None:
-    """Read a regular file without following symlinks: users can write anywhere under /data.
+    """Read a regular file without following symlinks: users can write anywhere in the store.
 
     Returns None for a missing file. With tail, returns the last `limit` bytes. Raises
     ValueError for a symlink, a non-regular file (O_NONBLOCK keeps a FIFO from hanging us)
@@ -229,14 +236,14 @@ def cycle(ledger: Ledger, now: float, send=upload) -> bool:
     """One pass. False if anything is left to retry."""
     has_key = KEY_FILE.is_file() and bool(SFTP_HOST and SFTP_USER)
     CREDENTIALS.set(int(has_key))
-    if not os.access(STORE, os.R_OK | os.X_OK):  # a missing /data mount must not look like "nothing to ship"
+    if not os.access(STORE, os.R_OK | os.X_OK):  # a missing mount must not look like "nothing to ship"
         log.error("cannot read %s", STORE)
         return False
     ok, denied = True, 0
     for item in finished_runs(STORE, ledger.keys(), now):
         if item[0] == "unreadable":
             log.warning("cannot read %s: %s", item[1], item[2])
-            # A user's permissions under /data would fail every cycle for 7 days and drown the
+            # A user's permissions in the store would fail every cycle for days and drown the
             # alert, so count them instead. Storage errors (EIO, ESTALE, ...) fail the cycle.
             if getattr(item[2], "errno", None) in (errno.EACCES, errno.EPERM):
                 denied += 1
@@ -268,10 +275,24 @@ def cycle(ledger: Ledger, now: float, send=upload) -> bool:
     return ok
 
 
+def configure(env=os.environ) -> None:
+    global STORE, STATE_DB, KNOWN_HOSTS, KEY_FILE, SFTP_HOST, SFTP_USER, POLL_SECONDS, LOOKBACK_DAYS, METRICS_PORT
+    missing = [name for name in REQUIRED if not env.get(name)]
+    if missing:
+        raise SystemExit(f"ship_manual_runs: set {', '.join(missing)}")
+    STORE, KEY_FILE = Path(env["DIAG_LOG_STORE"]), Path(env["SFTP_KEY_FILE"])
+    STATE_DB, KNOWN_HOSTS = Path(env["STATE_DIR"]) / "shipped.db", Path(env["STATE_DIR"]) / "known_hosts"
+    SFTP_HOST, SFTP_USER = env["SFTP_HOST"], env["SFTP_USER"]
+    POLL_SECONDS = int(env.get("POLL_SECONDS", POLL_SECONDS))
+    LOOKBACK_DAYS = int(env.get("LOOKBACK_DAYS", LOOKBACK_DAYS))
+    METRICS_PORT = int(env.get("METRICS_PORT", METRICS_PORT))
+
+
 def main() -> None:
+    configure()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("paramiko").setLevel(logging.WARNING)  # one line per upload is enough
-    start_http_server(9110)
+    start_http_server(METRICS_PORT)
     ledger = Ledger(STATE_DB)
     while True:
         try:

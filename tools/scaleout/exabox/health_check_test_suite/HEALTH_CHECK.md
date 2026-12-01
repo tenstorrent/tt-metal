@@ -871,11 +871,12 @@ miscabled.
 
 The scheduled health check uploads its CSVs itself. A manual `tt-diagnose` run can't: it runs on a
 shared host that can't hold the Data team's SFTP key. `test_infrastructure/ship_manual_runs.py`
-sends those instead. It runs in a pod that holds the key (tt-flux `clusters/exabox/health-check-sftp-shipper`),
-and every 5 minutes picks up finished runs from the last 7 days under
-`/data/dcamp/cluster-health-check/logs/health-check-diag/`. It writes their CSVs with `analyze()`, dated
-with the run's own time and marked `discard=1, discard_reason=manual-run` so they stay out of the fleet
-dashboards, then uploads them. Each run is sent once; a failed upload is retried. Dry runs are skipped.
+sends those instead, from wherever the key can be kept. Every few minutes it picks up finished runs
+from the directory `tt-diagnose` writes to, writes their CSVs with `analyze()`, dated with the run's
+own time and marked `discard=1, discard_reason=manual-run` so they stay out of the fleet dashboards,
+and uploads them. Each run is sent once; a failed upload is retried. Dry runs are skipped. Its
+settings (where the runs are, the SFTP server and key, where to keep its state) come from the
+environment; the script's docstring lists them.
 
 ## Known issues
 
