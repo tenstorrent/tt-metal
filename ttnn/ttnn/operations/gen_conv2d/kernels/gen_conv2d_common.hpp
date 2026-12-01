@@ -143,22 +143,48 @@ inline FillExtent fill_extent(const MBlock& mb) {
     return f;
 }
 
-// TILE input (R12): the window fill fetches, per in-image window row, the input tile-rows (32
-// image columns each) overlapping the in-image columns: [wt_lo, wt_hi].
+// TILE input (R12): the window fill fetches, per in-image window row, the input tile-rows overlapping
+// the image columns [col_lo, col_hi] it reads. Per-image-row tiles (4-D input): tile-row wt covers image
+// columns [32 wt, 32 wt + 32), the same span [wt_lo, wt_hi] for every row. Flat tiles (CT in_flat, the
+// native [1, 1, N*H*W, C] TILE form with W % 32 != 0): pixel (n, h, w) is flat pixel p = (n*H + h)*W + w,
+// tile-row p / 32, row p % 32, so a row's span (and its tile count) depends on the row.
+constexpr bool c_in_flat = get_named_compile_time_arg_val("in_flat") != 0;
+constexpr uint32_t c_in_wt = get_named_compile_time_arg_val("in_wt");
+
 struct FillTiles {
-    uint32_t wt_lo, wt_hi;  // inclusive; empty when count == 0
-    uint32_t count;         // untilize blocks of this fill
+    uint32_t wt_lo, wt_hi;    // per-image-row tiles: inclusive tile-column span; empty when count == 0
+    uint32_t col_lo, col_hi;  // inclusive image-column span read from every fetched row
+    uint32_t count;           // untilize blocks of this fill
 };
+
+// One fetched image row's input tile-rows: tile-rows [tr0, tr0 + cnt); tile-row tr0 + j holds image
+// columns [t0 + 32 j, t0 + 32 j + 32) of the row (t0 < 0 / > 0: it starts in the previous row / mid-row).
+struct RowSpan {
+    uint32_t tr0, cnt;
+    int32_t t0;
+};
+
+inline RowSpan row_span(const FillTiles& t, uint32_t n, uint32_t ih_src) {
+    if constexpr (c_in_flat) {
+        const uint32_t base = (n * c_img_h + ih_src) * c_img_w;
+        const uint32_t lo = (base + t.col_lo) / 32;
+        const uint32_t hi = (base + t.col_hi) / 32;
+        return {lo, hi - lo + 1, static_cast<int32_t>(lo * 32) - static_cast<int32_t>(base)};
+    } else {
+        return {(n * c_img_h + ih_src) * c_in_wt + t.wt_lo, t.wt_hi - t.wt_lo + 1, static_cast<int32_t>(t.wt_lo * 32)};
+    }
+}
 
 // With a non-zero padding mode every window row and column reads a (mapped) image pixel: all
 // need_rows rows are fetched, and the tile range also covers the mapped out-of-bounds columns.
-inline FillTiles fill_tiles(const FillExtent& f) {
-    FillTiles t{0, 0, 0};
+inline FillTiles fill_tiles(const FillExtent& f, uint32_t n) {
+    FillTiles t{0, 0, 0, 0, 0};
+    uint32_t rows = 0;
     if constexpr (c_pad_mode == PAD_ZEROS) {
         if (f.c_a < f.c_b && f.r_a < f.r_b) {
-            t.wt_lo = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_a)) / 32;
-            t.wt_hi = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_b) - 1) / 32;
-            t.count = (f.r_b - f.r_a) * (t.wt_hi - t.wt_lo + 1);
+            t.col_lo = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_a));
+            t.col_hi = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_b) - 1);
+            rows = f.r_b - f.r_a;
         }
     } else {
         uint32_t lo = 0xFFFFFFFFu, hi = 0;
@@ -174,9 +200,23 @@ inline FillTiles fill_tiles(const FillExtent& f) {
             lo = m < lo ? m : lo;
             hi = m > hi ? m : hi;
         }
-        t.wt_lo = lo / 32;
-        t.wt_hi = hi / 32;
-        t.count = f.need_rows * (t.wt_hi - t.wt_lo + 1);
+        t.col_lo = lo;
+        t.col_hi = hi;
+        rows = f.need_rows;
+    }
+    if (rows == 0) {
+        return t;
+    }
+    t.wt_lo = t.col_lo / 32;
+    t.wt_hi = t.col_hi / 32;
+    if constexpr (c_in_flat) {
+        // Same rows, in the same order, as every walker (writer fill_tiles_of, reader placement).
+        for (uint32_t r = 0; r < rows; ++r) {
+            const int32_t ih = f.ih_base + static_cast<int32_t>(c_pad_mode == PAD_ZEROS ? f.r_a + r : r);
+            t.count += row_span(t, n, map_coord(ih, c_img_h)).cnt;
+        }
+    } else {
+        t.count = rows * (t.wt_hi - t.wt_lo + 1);
     }
     return t;
 }

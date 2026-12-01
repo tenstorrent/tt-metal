@@ -5,7 +5,7 @@
 Values (PCC against torch and against the native op), output shape / dtype / layout and the return forms,
 for raw / returned / native-prepared weights, host / DRAM / L1-sharded / flattened / 4-D inputs, and the
 refusals. Divergences checked as recorded: the output honors output_layout (native DRAM path: TILE always),
-and a TILE output with W_out % 32 != 0 and N*H_out > 1 is [N, H_out, W_out, C_out].
+and a TILE output with W_out % 32 != 0, N > 1 and H_out*W_out % 32 != 0 is [N, H_out, W_out, C_out].
 """
 
 import sys
@@ -199,8 +199,8 @@ def _run(
     exp_layout = ttnn.TILE_LAYOUT if config_none else out_layout
     assert o_out.dtype == n_out.dtype == exp_dtype
     assert o_out.layout == exp_layout
-    if exp_layout == ttnn.TILE_LAYOUT and Wo % 32 != 0 and N * Ho > 1:
-        assert list(o_out.shape) == [N, Ho, Wo, Co]  # recorded divergence
+    if exp_layout == ttnn.TILE_LAYOUT and Wo % 32 != 0 and N > 1 and (Ho * Wo) % 32 != 0:
+        assert list(o_out.shape) == [N, Ho, Wo, Co]  # recorded divergence: output tiles shared by two images
     else:
         assert list(o_out.shape) == list(n_out.shape) == [1, 1, N * Ho * Wo, Co]
 
@@ -287,6 +287,26 @@ def test_output_layout(device, out_layout, W):
 )
 def test_inputs(device, placement, flat, in_layout):
     _run(device, N=2, H=8, W=32, placement=placement, flat=flat, in_layout=in_layout)
+
+
+# Refinement 8a: flattened TILE tensors whose tiles pack pixels of consecutive rows (W % 32 != 0), read and
+# written through the flat tile maps (W 16 / 48 / 20, stride 2, N 2, a height-sharded flat input). w20_n2:
+# H_out*W_out % 32 != 0 with N 2 keeps the 4-D output (output tiles would be shared by two images).
+@pytest.mark.parametrize(
+    "N, H, W, s, placement",
+    [
+        (2, 8, 16, 1, "dram"),
+        (1, 8, 48, 1, "dram"),
+        (2, 6, 20, 1, "dram"),
+        (2, 8, 48, 2, "dram"),
+        (1, 12, 20, 2, "dram"),
+        (2, 8, 16, 1, "height"),
+    ],
+    ids=["w16_n2", "w48", "w20_n2", "w48_s2_n2", "w20_s2", "w16_n2_height"],
+)
+@pytest.mark.parametrize("out_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["out_rm", "out_tile"])
+def test_flat_tile_unaligned(device, N, H, W, s, placement, out_layout):
+    _run(device, N=N, H=H, W=W, s=s, placement=placement, flat=True, in_layout=ttnn.TILE_LAYOUT, out_layout=out_layout)
 
 
 @pytest.mark.parametrize("rod, rwb", [(False, False), (True, False), (False, True), (True, True)])

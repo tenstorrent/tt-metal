@@ -366,7 +366,7 @@ Golden device time per case stays within 2% of the port's (golden harness, Phase
   golden nodeid.
 - Missing: the flattened TILE form when W % 32 != 0 → Refinement 8a.
 
-### [ ] Refinement 8a — Flattened TILE activations / outputs whose rows are not tile-aligned (W % 32 != 0)
+### [~] Refinement 8a — Flattened TILE activations / outputs whose rows are not tile-aligned (W % 32 != 0)
 
 **Type**: generality (API)
 
@@ -388,6 +388,41 @@ by pixel range so that two cores never write the same tile, or align the M split
 **Done when**: the parity test's TILE-output cases assert `[1, 1, N·H_out·W_out, C_out]` for every W_out. A
 flattened TILE input with W = 16 / 48 passes. The golden suite and device times are unchanged (the flag is off on
 every golden case).
+
+**Outcome** (partial):
+- Landed: CT flags `in_flat` / `out_flat` (set by the descriptor from the tensors' shapes). Input: one helper,
+  `gen_conv2d_common.hpp row_span`, gives each fetched image row its flat tile-rows and the image column of their
+  row 0. The writer's fill reads, the reader's first-fill split and placement, and compute's untilize count all
+  use it, so the fill handles any W, stride, padding mode, and interleaved or height-sharded flat input.
+  untilize_into_window is off for flat input. Output: the flat M map (row_pitch 0). Blocks are whole output rows
+  (block_w_out = W_out) with block_h_out a multiple of 32 / gcd(W_out, 32), or the whole image. Every block then
+  starts on a 32-aligned flat pixel, its M tiles are whole output tiles, and no two cores write the same tile.
+- The native form returns `[1, 1, N*H_out*W_out, C_out]` for every W_out when N == 1 or H_out*W_out % 32 == 0.
+- Missing: N > 1 with H_out*W_out % 32 != 0 (e.g. 7x7 / 14x14 / 28x28 at batch > 1) is still returned as
+  `[N, H_out, W_out, C_out]`. There, images start mid-tile, so the tile at each image boundary holds pixels of
+  two blocks → Refinement 8b.
+
+### [ ] Refinement 8b — Flat TILE output whose images start mid-tile (N > 1, H_out·W_out % 32 != 0)
+
+**Type**: generality (API)
+
+**Goal**: the native form returns `[1, 1, N·H_out·W_out, C_out]` for a TILE output with N > 1 and
+H_out·W_out % 32 != 0. Today (after 8a) that case is returned as `[N, H_out, W_out, C_out]`
+(gen_conv2d.py `flat_out`). The tile at an image boundary holds the last pixels of image n and the first pixels of
+image n+1, which come from two blocks, often on two cores.
+
+**Lever**: a lead offset in the flat M map: matmul row = (q0 % 32) + r·W_out + c, with q0 the block's flat start
+(reader pitch map, `_block_m` + 1 tile). The writer writes the block's whole tiles directly. The boundary tile is
+merged in L1 by row ranges: face rows for 16 / 32-bit outputs; for bfloat8_b, face rows plus their shared
+exponents. One of these two:
+- Keep the blocks that share a boundary tile on one core, in order: assign units in image groups of
+  32 / gcd(H_out·W_out, 32) images. The writer carries the trailing partial tile-row (per n-block) into the next
+  block.
+- Hand the partial tile to the owning core through a semaphore. This keeps the parallelism.
+
+**Done when**: `test_gen_conv2d_native_parity.py::test_flat_tile_unaligned[out_tile-w20_n2]` asserts
+`[1, 1, N·H_out·W_out, C_out]`, and a 7×7 N 8 bf8 TILE output passes. Golden suite and device times are
+unchanged (the flag is off on every golden case).
 
 ### [ ] Refinement 9 — L1 plan within the L1 the device leaves free: the CB overflows round 3 brought on tt-metal's conv2d tests
 

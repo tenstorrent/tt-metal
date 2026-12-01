@@ -236,7 +236,9 @@ static_assert(!tfw || (is_window && slot_bytes % (32 * e_act) == 0), "tfw: tile-
 constexpr bool uiw = get_named_compile_time_arg_val("untilize_into_window") != 0;
 constexpr uint32_t win_pitch = get_named_compile_time_arg_val("win_pitch");
 constexpr uint32_t win_origin = get_named_compile_time_arg_val("win_origin");
-static_assert(!uiw || (tfw && in_tiled && whole_row_copy && pad_mode != gen_conv2d::PAD_CIRCULAR), "uiw domain");
+static_assert(
+    !uiw || (tfw && in_tiled && !gen_conv2d::c_in_flat && whole_row_copy && pad_mode != gen_conv2d::PAD_CIRCULAR),
+    "uiw domain");
 constexpr uint32_t window_bytes = (cache_rows * win_pitch + win_origin) * slot_bytes;
 constexpr uint32_t window_pages = tfw ? get_named_compile_time_arg_val("tfw_window_depth") : 1;
 
@@ -445,7 +447,7 @@ void kernel_main() {
             const uint32_t ct0 = ((unit / num_n_blocks) % num_bands) * band_cin / 32;
             const gen_conv2d::MBlock mb = gen_conv2d::decode_m_block(gen_conv2d::unit_m_block(unit));
             const gen_conv2d::FillExtent fx = gen_conv2d::fill_extent(mb);
-            const gen_conv2d::FillTiles ft = gen_conv2d::fill_tiles(fx);
+            const gen_conv2d::FillTiles ft = gen_conv2d::fill_tiles(fx, mb.n);
             if (ft.count <= fill_tiles_ring) {
                 const uint32_t half = gen_conv2d::split_half(ft.count, wfb);
                 const uint32_t tiles_base = get_write_ptr(cb_input_tiles);
@@ -460,12 +462,12 @@ void kernel_main() {
                     if (!row_in) {
                         continue;
                     }
-                    const uint32_t tr_row = (mb.n * img_h + gen_conv2d::map_coord(ih, img_h)) * in_wt;
-                    for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt, ++idx) {
+                    const gen_conv2d::RowSpan rs = gen_conv2d::row_span(ft, mb.n, gen_conv2d::map_coord(ih, img_h));
+                    for (uint32_t j = 0; j < rs.cnt; ++j, ++idx) {
                         if (idx < half) {
                             continue;
                         }
-                        const uint32_t tr = tr_row + wt;
+                        const uint32_t tr = rs.tr0 + j;
                         const uint32_t dst = tiles_base + idx * tiles_block_bytes;
                         auto src_of = [&](uint32_t ct) -> uint64_t {
                             if constexpr (is_sharded) {
@@ -604,14 +606,15 @@ void kernel_main() {
                     // TILE input: per in-image row and input tile-row wt, the writer has read the band's
                     // in_ct_block tiles (a whole unit ahead, gen_conv2d_writer.cpp fill_tiles_of) and
                     // compute untilizes them; the reader only places the untilized rows into the slots.
-                    [[maybe_unused]] const gen_conv2d::FillTiles ft = gen_conv2d::fill_tiles(fx);
+                    [[maybe_unused]] const gen_conv2d::FillTiles ft = gen_conv2d::fill_tiles(fx, mb.n);
                     [[maybe_unused]] const uint32_t ct0 = c_lo / 32;
                     // Blocks queue in pq_* in the writer's read order; the oldest batch is placed when
                     // the queue (sized like the tiles ring) is full, and the rest at the end of the fill.
                     [[maybe_unused]] uint32_t pq_head = 0, pq_n = 0;
-                    [[maybe_unused]] uint32_t pq_slot_row[fill_tiles_ring], pq_wt[fill_tiles_ring];
-                    [[maybe_unused]] auto place_rows = [&](uint32_t slot_row, uint32_t wt, uint32_t rows_base) {
-                        const int32_t t0 = static_cast<int32_t>(wt * 32);
+                    // pq_t0: image column of the block's tile row 0 (gen_conv2d_common.hpp row_span).
+                    [[maybe_unused]] uint32_t pq_slot_row[fill_tiles_ring];
+                    [[maybe_unused]] int32_t pq_t0[fill_tiles_ring];
+                    [[maybe_unused]] auto place_rows = [&](uint32_t slot_row, int32_t t0, uint32_t rows_base) {
                         const int32_t a = fx.iw_base + static_cast<int32_t>(c_a);
                         const int32_t b = fx.iw_base + static_cast<int32_t>(c_b);
                         const int32_t p_lo = t0 > a ? t0 : a;
@@ -665,7 +668,7 @@ void kernel_main() {
                         for (uint32_t i = 0; i < n; ++i) {
                             const uint32_t q =
                                 pq_head + i < fill_tiles_ring ? pq_head + i : pq_head + i - fill_tiles_ring;
-                            place_rows(pq_slot_row[q], pq_wt[q], fill_rows_base + fill_rows_rd * rows_block_bytes);
+                            place_rows(pq_slot_row[q], pq_t0[q], fill_rows_base + fill_rows_rd * rows_block_bytes);
                             fill_rows_rd = fill_rows_rd + 1 == fill_rows_ring ? 0 : fill_rows_rd + 1;
                         }
                         noc_async_read_barrier();
@@ -729,14 +732,15 @@ void kernel_main() {
                             continue;  // compute packs this row's tiles into the window itself
                         }
                         if constexpr (in_tiled) {
-                            for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
+                            const gen_conv2d::RowSpan rs = gen_conv2d::row_span(ft, mb.n, ih_src);
+                            for (uint32_t j = 0; j < rs.cnt; ++j) {
                                 if (pq_n == fill_tiles_ring) {
                                     place_oldest_batch();
                                 }
                                 uint32_t q = pq_head + pq_n;
                                 q = q < fill_tiles_ring ? q : q - fill_tiles_ring;
                                 pq_slot_row[q] = slot_row;
-                                pq_wt[q] = wt;
+                                pq_t0[q] = rs.t0 + static_cast<int32_t>(32 * j);
                                 ++pq_n;
                             }
                             continue;

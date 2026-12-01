@@ -17,6 +17,7 @@ named compile-time arg; every CB size and trip count derives from them.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -165,7 +166,8 @@ class ShardMap:
 
 def _shard_map(g, input_tensor):
     """For a TILE shard, shard_px / shard_ch / num_slices are in tiles (tile rows of the
-    [N*H*W_tiles*32, C] view / channel tiles) and the page is one tile."""
+    [N*H*W_tiles*32, C] view, or of the flat [N*H*W, C] view for g.in_flat / channel tiles) and the
+    page is one tile."""
     if not g.sharded:
         return ShardMap(own={})
     spec = input_tensor.memory_config().shard_spec
@@ -173,7 +175,8 @@ def _shard_map(g, input_tensor):
     if g.tiled:
         shard_px, shard_ch = shard_px // 32, shard_ch // 32
         num_slices = _cdiv(_cdiv(g.C_in, 32), shard_ch)
-        num_rows = _cdiv(g.N * g.H * _cdiv(g.W, 32), shard_px)
+        tile_rows = _cdiv(g.N * g.H * g.W, 32) if g.in_flat else g.N * g.H * _cdiv(g.W, 32)
+        num_rows = _cdiv(tile_rows, shard_px)
     else:
         num_slices = _cdiv(g.C_in, shard_ch)
         num_rows = _cdiv(g.N * g.H * g.W, shard_px)
@@ -239,10 +242,28 @@ class Formats:
     in_ct_block: int  # TILE input: channel tiles fetched / untilized per window row x 32 columns
 
 
-def _block_m(bh, bw, out_tiled):
+def _block_m(g, bh, bw, out_tiled):
     """M tiles of a (bh x bw) output block. TILE output uses the row-pitch map: every block row
-    starts a fresh matmul tile-row so each matmul tile-row is one output tile-row."""
-    return bh * _cdiv(bw, 32) if out_tiled else _cdiv(bh * bw, 32)
+    starts a fresh matmul tile-row so each matmul tile-row is one output tile-row. Flat TILE output
+    (g.out_flat) uses the flat map: its blocks are whole output rows at 32-aligned flat pixels."""
+    return bh * _cdiv(bw, 32) if (out_tiled and not g.out_flat) else _cdiv(bh * bw, 32)
+
+
+def _flat_tiles(tiled, shape, n, h, w):
+    """The native flattened [1, 1, n*h*w, C] TILE form whose tiles pack pixels of different image rows
+    (w % 32 != 0, n*h > 1); otherwise its pages are the 4-D [n, h, w, C] tensor's."""
+    return bool(tiled and [int(d) for d in shape][:3] != [n, h, w] and w % 32 != 0 and n * h > 1)
+
+
+def flat_output_alignable(g):
+    """Flat TILE output: every image starts at a 32-aligned flat pixel, so blocks of whole output rows
+    (bh a multiple of _flat_rows, or the whole image) never share an output tile."""
+    return g.N == 1 or (g.H_out * g.W_out) % 32 == 0
+
+
+def _flat_rows(g):
+    """Output rows per 32-aligned run of flat pixels."""
+    return 32 // math.gcd(g.W_out, 32)
 
 
 def _in_ct_block(g):
@@ -271,6 +292,10 @@ def _cache_extent(g, bh, bw):
 def _spatial_shape(g, regime, block_m):
     """Step 3 of the extent selection: (block_h_out, block_w_out) for a target block_m."""
     px = 32 * block_m
+    if g.out_flat:  # whole output rows, a block start every _flat_rows rows (or the whole image)
+        rr = _flat_rows(g)
+        bh = max(rr, px // g.W_out // rr * rr)
+        return min(bh, g.H_out), g.W_out
     if regime == "tiles":  # whole input tile-rows: bw is a multiple of 32 (W_out % 32 == 0)
         bw = min(g.W_out, px)
         return max(1, min(g.H_out, px // bw)), bw
@@ -359,7 +384,7 @@ def _tfw_applies(g, plan, out_tiled, chunks_per_tap):
     M-tile inside one output row (TILE-output row pitch, or 32-aligned flat rows). The one carve-out
     (inexpressible, not measured): RM output whose 32-row M-tile spans two output rows — its panel rows
     are not at one uniform stride, so a single strided tilize cannot read them; those keep the gather."""
-    rows_aligned = out_tiled or (plan.block_w_out % 32 == 0 and g.W_out % 32 == 0)
+    rows_aligned = (out_tiled and not g.out_flat) or (plan.block_w_out % 32 == 0 and g.W_out % 32 == 0)
     return bool(plan.regime == "window" and g.tap_stride % 32 == 0 and rows_aligned)
 
 
@@ -500,7 +525,7 @@ def _rowstream_plan(g, plan, kblocked, has_bias, fm, num_banks, budget, out_tile
     cand = replace(
         plan,
         block_n_tiles=bn,
-        block_m_tiles=_block_m(plan.block_h_out, plan.block_w_out, out_tiled),
+        block_m_tiles=_block_m(g, plan.block_h_out, plan.block_w_out, out_tiled),
         k_block_taps=g.num_taps,
         k_block_chunk_tiles=g.tap_tiles,
         block_k_tiles=K,
@@ -557,7 +582,7 @@ def _uiw_applies(g, plan, padding_mode):
     window is tilized in place by compute (tfw). zeros, reflect and replicate (mapped columns inside the
     window, _uiw_mapped_cols_in_window); circular maps a window edge to the far image edge, whose tile
     would pack outside the window row (inexpressible: kept on the HEAD path)."""
-    if not (g.tiled and g.num_bands == 1 and _in_ct_block(g) * 32 == g.tap_stride):
+    if not (g.tiled and not g.in_flat and g.num_bands == 1 and _in_ct_block(g) * 32 == g.tap_stride):
         return False
     if padding_mode == "zeros":
         return True
@@ -602,7 +627,7 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, wei
     t_act, t_w, t_p, t_out = fm.t_act, fm.t_w, fm.t_p, fm.t_out
     taps, chunk = _k_split(g, block_k)
     bk = taps * chunk
-    bm = _block_m(bh, bw, fm.out_tiled)
+    bm = _block_m(g, bh, bw, fm.out_tiled)
     slot = g.tap_stride * g.e_act
     # RM output: reblock_and_untilize pushes one tile-row (block_n tiles) at a time. TILE output: the
     # TileRowMajor matmul pushes one subblock row group (out_subblock_h tile-rows) at a time.
@@ -799,7 +824,7 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
     shapes = {bm: _spatial_shape(g, regime, bm) for bm in _candidates_m(m_cap)}
     best = None
     for bm_target, (bh, bw) in shapes.items():
-        bm = _block_m(bh, bw, fm.out_tiled)
+        bm = _block_m(g, bh, bw, fm.out_tiled)
         m_blocks = g.N * _cdiv(g.H_out, bh) * _cdiv(g.W_out, bw)
         for bn in bn_cands:
             nnb = _cdiv(g.N_band_tiles, bn)
@@ -852,7 +877,7 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
         regime=regime,
         block_h_out=bh,
         block_w_out=bw,
-        block_m_tiles=_block_m(bh, bw, fm.out_tiled),
+        block_m_tiles=_block_m(g, bh, bw, fm.out_tiled),
         block_n_tiles=block_n,
         k_block_taps=taps,
         k_block_chunk_tiles=chunk,
@@ -1221,6 +1246,13 @@ def create_program_descriptor(
     act_dtype = window_dtype(in_dtype)  # window / panels / im2col tiles (block-float -> bf16)
     p_dtype = _partials_dtype(fp32_dest)
     out_tiled = output_tensor.layout == ttnn.TILE_LAYOUT
+    # Native flattened TILE tensors whose tiles span image rows (Refinement 8a): the flat tile maps.
+    g = replace(
+        g,
+        in_flat=_flat_tiles(g.tiled, input_tensor.shape, g.N, g.H, g.W),
+        out_flat=_flat_tiles(out_tiled, output_tensor.shape, g.N, g.H_out, g.W_out),
+    )
+    assert not g.out_flat or flat_output_alignable(g), "flat TILE output: images must start 32-aligned"
     t_act, t_w, t_p, t_out = (ttnn.tile_size(d) for d in (act_dtype, w_dtype, p_dtype, out_dtype))
     e_out = 0 if out_tiled else output_tensor.element_size()
     fm = Formats(
@@ -1503,7 +1535,9 @@ def create_program_descriptor(
         fill_rows_ring=_fill_rows_ring(fm),
         in_tile_bytes=fm.t_in,
         out_tiled=1 if out_tiled else 0,
-        row_pitch=_cdiv(plan.block_w_out, 32) * 32 if out_tiled else 0,
+        row_pitch=_cdiv(plan.block_w_out, 32) * 32 if (out_tiled and not g.out_flat) else 0,
+        in_flat=int(g.in_flat),
+        out_flat=int(g.out_flat),
         out_wt=_cdiv(g.W_out, 32),
         out_ct=_cdiv(g.C_out, 32),
         fuse_relu=1 if fuse_relu else 0,

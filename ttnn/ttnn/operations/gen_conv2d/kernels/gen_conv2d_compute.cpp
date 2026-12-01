@@ -177,13 +177,15 @@ ALWI void tilize_from_window_block(uint32_t block, const TfwUnit& wu) {
 // reader (pack -> reader: the reader then pushes the window, so compute's tilize sees every packed byte).
 constexpr bool uiw = get_named_compile_time_arg_val("untilize_into_window") != 0;
 constexpr uint32_t uiw_window_depth = get_named_compile_time_arg_val("tfw_window_depth");
-static_assert(!uiw || (tfw && in_tiled && gen_conv2d::c_pad_mode != gen_conv2d::PAD_CIRCULAR), "uiw domain");
+static_assert(
+    !uiw || (tfw && in_tiled && !gen_conv2d::c_in_flat && gen_conv2d::c_pad_mode != gen_conv2d::PAD_CIRCULAR),
+    "uiw domain");
 
 ALWI void untilize_into_window(uint32_t unit, uint32_t page) {
     using dispatch = compute_kernel_lib::UntilizeDispatchConfig<in_ct_block, cb_input_tiles, cb_input_rows>;
     const auto mb = gen_conv2d::decode_m_block(gen_conv2d::unit_m_block(unit));
     const auto fx = gen_conv2d::fill_extent(mb);
-    const auto ft = gen_conv2d::fill_tiles(fx);
+    const auto ft = gen_conv2d::fill_tiles(fx, mb.n);
     if (ft.count > 0) {
         reconfig_data_format_srca(cb_input_tiles);
         pack_reconfig_data_format(cb_input_rows);
@@ -552,7 +554,7 @@ ALWI void rs_unit(uint32_t u, uint32_t num_units, uint32_t first_unit, uint32_t&
             return 0;
         }
         const auto m = gen_conv2d::decode_m_block(gen_conv2d::unit_m_block(first_unit + local));
-        return gen_conv2d::fill_tiles(gen_conv2d::fill_extent(m)).count;
+        return gen_conv2d::fill_tiles(gen_conv2d::fill_extent(m), m.n).count;
     };
     // This unit's own fill (first unit of the core), as the K-block-0 pre-hook does.
     if constexpr (uiw) {
@@ -670,7 +672,7 @@ void kernel_main() {
                     return 0;
                 }
                 const auto mb = gen_conv2d::decode_m_block(gen_conv2d::unit_m_block(unit));
-                return gen_conv2d::fill_tiles(gen_conv2d::fill_extent(mb)).count;
+                return gen_conv2d::fill_tiles(gen_conv2d::fill_extent(mb), mb.n).count;
             };
             if (u == 0) {
                 pre_k_block.window_tile_blocks = fill_blocks(0);

@@ -357,6 +357,10 @@ class ConvGeometry:
     N_band_tiles: int
     sharded: bool  # activation lives in L1 shards (HEIGHT / BLOCK / WIDTH): gather from shards, not DRAM
     tiled: bool  # TILE-layout activation (R12): the window is filled from untilized input tiles
+    # Native flattened TILE tensors whose tiles span image rows (Refinement 8a; set by the descriptor
+    # from the tensors' shapes): input / output tiles hold flat pixels (n*H + h)*W + w.
+    in_flat: bool = False
+    out_flat: bool = False
 
 
 def conv_geometry(
@@ -669,9 +673,9 @@ def _dispatch(
     flat_output=False,
 ):
     """Build the one program and dispatch it (one generic_op). `input_shape` is the logical NHWC shape
-    when the tensor carries the native flattened [1, 1, N*H*W, C] form (same pages); `flat_output`
-    allocates the output in the native [1, 1, N*H_out*W_out, C_out] form (same pages as NHWC: the
-    caller only asks for it when the two layouts coincide)."""
+    when the tensor carries the native flattened [1, 1, N*H*W, C] form; `flat_output` allocates the
+    output in the native [1, 1, N*H_out*W_out, C_out] form. Where a flattened TILE tensor's tiles span
+    image rows (W % 32 != 0) the descriptor reads / writes it through the flat tile maps."""
     from .gen_conv2d_program_descriptor import create_program_descriptor
 
     cfg = compute_kernel_config if compute_kernel_config is not None else default_compute_kernel_config()
@@ -968,8 +972,8 @@ def gen_conv2d(
     Divergences from the native op (recorded in op_requirements.md / changelog.md):
       * the output is DRAM interleaved unless `memory_config` (the native L1 path returns L1 shards);
       * the output honors conv_config.output_layout (the native DRAM path returns TILE regardless);
-      * a TILE output whose W_out % 32 != 0 (and N*H_out > 1) is returned as [N, H_out, W_out, C_out]:
-        the flattened TILE form packs pixels across rows, which the op's writer does not produce yet;
+      * a TILE output with W_out % 32 != 0, N > 1 and H_out*W_out % 32 != 0 is returned as
+        [N, H_out, W_out, C_out]: its flattened TILE form has output tiles shared by two images;
       * slice_config and the conv_config performance hints are accepted and ignored.
     """
     import torch
@@ -996,11 +1000,6 @@ def gen_conv2d(
         raise RuntimeError(
             f"gen_conv2d: input shape {shape} is neither [N, H, W, C] nor [1, 1, N*H*W, C] for "
             f"batch_size={N}, input_height={H}, input_width={W}"
-        )
-    if flat_in and input_tensor.layout == ttnn.TILE_LAYOUT and W % 32 != 0 and N * H > 1:
-        raise UnsupportedAxisValue(
-            "gen_conv2d: a flattened [1, 1, N*H*W, C] TILE input with input_width % 32 != 0 packs pixels of "
-            "different rows into one tile; pass it as [N, H, W, C] (or ROW_MAJOR)"
         )
     if C < in_channels:
         raise RuntimeError(f"gen_conv2d: input has {C} channels, fewer than in_channels={in_channels}")
@@ -1128,7 +1127,15 @@ def gen_conv2d(
     if op_b is not None and op_b.dtype != op_w.dtype:
         raise UnsupportedAxisValue(f"gen_conv2d: bias dtype {op_b.dtype} differs from weight dtype {op_w.dtype}")
 
-    flat_out = out_layout == ttnn.ROW_MAJOR_LAYOUT or g.W_out % 32 == 0 or g.N * g.H_out == 1
+    # Flat TILE output whose tiles span output rows: written in whole flat tiles when every image
+    # starts at a 32-aligned flat pixel (N == 1 or H_out*W_out % 32 == 0); otherwise [N, H_out, W_out, C].
+    flat_out = (
+        out_layout == ttnn.ROW_MAJOR_LAYOUT
+        or g.W_out % 32 == 0
+        or g.N * g.H_out == 1
+        or g.N == 1
+        or (g.H_out * g.W_out) % 32 == 0
+    )
     output = _dispatch(
         dev_input,
         op_w,

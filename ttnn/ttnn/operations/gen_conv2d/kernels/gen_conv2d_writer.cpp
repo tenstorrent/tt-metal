@@ -57,8 +57,15 @@ constexpr uint32_t out_wt = get_named_compile_time_arg_val("out_wt");
 constexpr uint32_t out_ct = get_named_compile_time_arg_val("out_ct");
 constexpr uint32_t n_band_tiles = get_named_compile_time_arg_val("n_band_tiles");
 constexpr uint32_t out_tile_bytes = get_named_compile_time_arg_val("out_tile_bytes");
-constexpr uint32_t tiles_per_row = row_pitch / 32;
-static_assert(!out_tiled || (row_pitch % 32 == 0 && row_pitch > 0), "TILE output needs the row-pitch map");
+constexpr uint32_t tiles_per_row = row_pitch / 32 > 0 ? row_pitch / 32 : 1;
+// Flat TILE output (CT out_flat, the native [1, 1, N*H_out*W_out, C_out] form with W_out % 32 != 0): the
+// flat output-pixel map (row_pitch 0). The host makes every block whole output rows (block_w_out == W_out)
+// starting at a 32-aligned flat pixel, so matmul tile-row mt is output tile-row q0 / 32 + mt and no two
+// blocks (cores) share an output tile.
+constexpr bool out_flat = get_named_compile_time_arg_val("out_flat") != 0;
+static_assert(
+    !out_tiled || (out_flat ? (row_pitch == 0 && block_w_out == out_w) : (row_pitch % 32 == 0 && row_pitch > 0)),
+    "TILE output: the row-pitch map, or the flat map over whole output rows");
 
 constexpr uint32_t row_stride_bytes = block_n_tiles * 32 * e_out;  // one untilized pixel row in the CB
 constexpr bool contiguous_pixels = block_w_out == out_w;
@@ -192,7 +199,7 @@ void kernel_main() {
             const uint32_t ct0 = ((unit / num_n_blocks) % num_bands) * band_cin / 32;
             const gen_conv2d::MBlock mb = gen_conv2d::decode_m_block(gen_conv2d::unit_m_block(unit));
             const gen_conv2d::FillExtent fx = gen_conv2d::fill_extent(mb);
-            const gen_conv2d::FillTiles ft = gen_conv2d::fill_tiles(fx);
+            const gen_conv2d::FillTiles ft = gen_conv2d::fill_tiles(fx, mb.n);
             uint32_t left = ft.count, cur = 0, batch = 0;
             // First-fill split (gen_conv2d_common.hpp): blocks >= half are the reader's; their batch is
             // complete when its token arrives (instead of this RISC's read barrier).
@@ -208,9 +215,9 @@ void kernel_main() {
                 if (!row_in) {
                     continue;
                 }
-                const uint32_t tr_row = (mb.n * img_h + gen_conv2d::map_coord(ih, img_h)) * in_wt;
-                for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
-                    const uint32_t tr = tr_row + wt;
+                const gen_conv2d::RowSpan rs = gen_conv2d::row_span(ft, mb.n, gen_conv2d::map_coord(ih, img_h));
+                for (uint32_t j = 0; j < rs.cnt; ++j) {
+                    const uint32_t tr = rs.tr0 + j;
                     if (cur == 0) {
                         batch = left < fill_batch ? left : fill_batch;
                         cb_reserve_back(cb_input_tiles, batch * in_ct_block);
@@ -329,8 +336,9 @@ void kernel_main() {
                 cb_wait_front(cb_output_rows, block_n_tiles);
                 const uint32_t r = mt / tiles_per_row;
                 const uint32_t wl = mt - r * tiles_per_row;
-                if (r < valid_h && wl * 32 < valid_w) {
-                    const uint32_t tr = (n * out_h + h0 + r) * out_wt + w0 / 32 + wl;
+                if (out_flat ? mt * 32 < valid_px : (r < valid_h && wl * 32 < valid_w)) {
+                    const uint32_t tr =
+                        out_flat ? (n * out_h + h0) * out_w / 32 + mt : (n * out_h + h0 + r) * out_wt + w0 / 32 + wl;
                     const uint32_t l1 = get_read_ptr(cb_output_rows);
                     for (uint32_t nl = 0; nl < block_n_tiles; ++nl) {
                         const uint32_t ct = ct_base + nl;

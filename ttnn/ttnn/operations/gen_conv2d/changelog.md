@@ -761,3 +761,34 @@ All 3 ideas were measured, with their option menus. 2 graduated:
   height / width / block / groups 2 / C_in 16 / 48 and bf8; bias / no bias × none / ReLU; config None + compute None;
   output ROW_MAJOR / TILE × W 16 / 32; host / DRAM 4-D / flattened, RM / TILE, height-sharded inputs; all four
   return forms; deallocate_activation; the activation refusal and the 8 native argument errors with their texts).
+
+## Refinement 8a — Flattened TILE activations / outputs whose rows are not tile-aligned (W % 32 != 0)
+- Date: 2026-12-01
+- What was done:
+  - Input (CT `in_flat`): `gen_conv2d_common.hpp` gets `row_span(ft, n, ih)`. It returns a fetched image row's
+    input tile-rows and the image column of each tile's row 0. In flat mode that is tile-row p / 32 with
+    p = (n·H + h)·W + w, so t0 can be negative or not a multiple of 32. Per-image-row mode is unchanged.
+    `FillTiles` now carries the image-column span, and in flat mode `fill_tiles(fx, n)` counts tiles per row.
+    The writer's `fill_tiles_of`, the reader's first-fill split and placement queue (`pq_t0` replaces `pq_wt`)
+    and compute's fill counts all use the one helper. untilize_into_window is gated off for flat input
+    (`_uiw_applies`, static_asserts).
+  - Sharded flat TILE input: the shard rows are flat tile-rows (`_shard_map`).
+  - Output (CT `out_flat`): the flat M map (row_pitch 0, `_block_m(g, ...)`). `_spatial_shape` makes blocks
+    whole output rows: block_h_out is a multiple of 32 / gcd(W_out, 32), or the whole image. Every block then
+    starts on a 32-aligned flat pixel. The writer stores matmul tile-row mt at output tile-row q0 / 32 + mt,
+    and no two blocks share a tile. tile-direct / block2d never see flat tensors (they need W % 32 == 0).
+  - Native form: the UnsupportedAxisValue for a flattened TILE input with W % 32 != 0 is gone. The output is
+    `[1, 1, N·H_out·W_out, C_out]` whenever N == 1 or H_out·W_out % 32 == 0.
+  - Reused: the TILE fill (writer reads, compute untilize, reader placement), the RM output's flat M map, and the
+    TILE-output writer loop. Added: `row_span`, two CT flags, the flat block-shape rule.
+- Accuracy achieved: PCC 0.9998–0.9999 against torch on these shapes, all with flat TILE input:
+  2×56×56 64→64 3×3; 1×7×7 256→128; 4×14×14 bf8 s2; 2×24×40 with replicate padding; 1×30×30 p2;
+  2×15×15 2×2; 2×28×28 height-sharded. The parity test passes at PCC ≥ 0.99 against torch and ttnn.conv2d.
+- Golden test progress: slice `TILE and windowed` 27/27 passing. Flag-off kernels are arithmetically
+  identical to before; device time was not re-measured.
+- Issues encountered:
+  - Remaining divergence: N > 1 with H_out·W_out % 32 != 0 (7×7, 14×14, 28×28 at batch > 1) is still returned
+    as `[N, H_out, W_out, C_out]`. Its image-boundary tiles are shared by two blocks → Refinement 8b.
+- Tests added: `test_gen_conv2d_native_parity.py::test_flat_tile_unaligned`, 12 cases: W 16 / 48 / 20,
+  stride 2, N 2, height-sharded flat input, RM and TILE output. The parity output-shape check is narrowed to the
+  remaining divergence.
