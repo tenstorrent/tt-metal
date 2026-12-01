@@ -86,14 +86,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // _llk_unpack_AB_matmul_ still MOP-strides the THCON base (A by
                     // kt per extra output row, B by 1 per extra output column). The
                     // sweep keeps that walk inside PERF_RING_TILES.
-                    const bool perf_ring       = LOOP_FACTOR > 1;
+                    constexpr bool perf_ring   = LOOP_FACTOR > 1;
                     const std::uint32_t addr_a = perf_ring ? PERF_ADDRESS(PERF_INPUT_A, 0) : L1_ADDRESS(buffer_A[0]);
                     const std::uint32_t addr_b = perf_ring ? PERF_ADDRESS(PERF_INPUT_B, 0) : L1_ADDRESS(buffer_B[0]);
                     const std::uint32_t tile_a = perf_ring ? 0 : j;
                     const std::uint32_t tile_b = perf_ring ? 0 : j * CT_DIM;
                     const std::uint32_t last_a = tile_a + (RT_DIM - 1) * KT_DIM;
                     const std::uint32_t last_b = tile_b + CT_DIM - 1;
-                    if (perf_ring)
+                    if constexpr (perf_ring)
                     {
                         LLK_ASSERT(last_a < PERF_RING_TILES && last_b < PERF_RING_TILES, "unpack MOP walk exceeds the 16-tile PERF_ADDRESS ring");
                     }
@@ -264,12 +264,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     LLK_ASSERT((i < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "i exceeds max dest tiles");
                     // Golden packs unique result tiles. Perf K=32 dest-fill Float32
                     // places buffer_Res past L1; use the PERF_ADDRESS ring like matmul_perf.
-                    const std::uint32_t addr = LOOP_FACTOR > 1 ? PERF_ADDRESS(PERF_OUTPUT, i) : L1_ADDRESS(buffer_Res[i]);
-                    if (LOOP_FACTOR == 1)
+                    if constexpr (LOOP_FACTOR > 1)
+                    {
+                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(i, PERF_ADDRESS(PERF_OUTPUT, i));
+                    }
+                    else
                     {
                         LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_Res[i])), "pack result real-buffer address is outside L1");
+                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(i, L1_ADDRESS(buffer_Res[i]));
                     }
-                    _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(i, addr);
                 }
                 _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }

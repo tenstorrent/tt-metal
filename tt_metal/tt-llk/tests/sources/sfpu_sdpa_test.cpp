@@ -78,7 +78,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const Operand& buffer_A         = params.buffer_A;
 #endif
-    const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /* tilize_en */, NUM_DST_TILES, TILE_NUM_FACES);
+    constexpr std::uint32_t src_handshake_iters = LOOP_FACTOR * NUM_DST_TILES * TILE_NUM_FACES;
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
@@ -207,7 +207,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
 #endif
-    const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /* tilize_en */, NUM_DST_TILES, TILE_NUM_FACES);
+    constexpr std::uint32_t src_handshake_iters = LOOP_FACTOR * NUM_DST_TILES * TILE_NUM_FACES;
     {
         START_PERF_MEASURE("INIT")
         _llk_math_eltwise_unary_datacopy_init_wrapper_<
