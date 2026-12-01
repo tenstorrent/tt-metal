@@ -9,6 +9,7 @@
 #include <exception>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -49,6 +50,18 @@ inline constexpr uint64_t CONTROLLER_INTERVAL_MIN_NS = CONTROLLER_INTERVAL / CON
 
 // Index of the first tile whose controller registers answer, judged by the AXI control word read through each tile.
 std::optional<size_t> answering_port(const std::vector<uint32_t>& axi_control, const ControllerLayout& layout);
+
+// Whether a controller's AXI control word differs from the saved one in the clock gating bits alone, which is what a
+// capture changes; any other difference means the firmware or a reset changed it since.
+inline bool axi_control_matches_saved(uint32_t saved, uint32_t current, const ControllerLayout& l) {
+    return ((saved ^ current) & ~l.axi_dynamic_gate_bits) == 0;
+}
+
+// Creates path exclusively with mode 0600 without following a link, writes bytes and syncs; throws on any failure.
+void write_private_file(const std::filesystem::path& path, const std::string& bytes);
+
+// The bytes of path when it is a regular file of the caller that nobody else can write and is at most max_bytes long.
+std::optional<std::string> read_private_file(const std::filesystem::path& path, size_t max_bytes);
 
 // A DRAM tile of a channel, in translated coordinates.
 struct ChannelTile {
@@ -97,7 +110,7 @@ private:
 
     uint32_t read(MetalContext& ctx, ChipId chip, const Controller& c, uint64_t addr) const;
     void write(MetalContext& ctx, ChipId chip, const Controller& c, uint64_t addr, uint32_t value) const;
-    void save_state() const;
+    void save_state(const std::string& header) const;
     void forget_state() const;
     void restore(MetalContext& ctx, ChipId chip, const ControllerLayout& l, Controller& c) const;
 

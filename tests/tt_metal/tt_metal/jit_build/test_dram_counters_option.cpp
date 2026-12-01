@@ -2,9 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <cstdlib>
+#include <filesystem>
 #include <optional>
 #include <set>
 #include <string>
@@ -235,6 +240,55 @@ TEST(DramCountersController, FirstPortWithEveryAxiResetReleasedAnswers) {
     EXPECT_EQ(answering_port({l.axi_reset_bits}, l), std::optional<size_t>(0));
     EXPECT_FALSE(answering_port({0u, l.axi_reset_bits & ~1u, l.axi_dynamic_gate_bits}, l).has_value());
     EXPECT_FALSE(answering_port({}, l).has_value());
+}
+
+TEST(DramCountersController, ARecoveryFileIsAppliedOnlyWhenTheGatingBitsAloneDiffer) {
+    const auto l = *controller_layout(dc::Arch::BLACKHOLE);
+    const uint32_t saved = l.axi_reset_bits | l.axi_dynamic_gate_bits;
+    EXPECT_TRUE(axi_control_matches_saved(saved, l.axi_reset_bits, l));
+    EXPECT_TRUE(axi_control_matches_saved(saved, saved, l));
+    EXPECT_FALSE(axi_control_matches_saved(saved, l.axi_reset_bits ^ 1u, l));
+    EXPECT_FALSE(axi_control_matches_saved(saved, saved | (1u << 8), l));
+}
+
+class PrivateFileTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        dir_ = std::filesystem::temp_directory_path() / fmt::format("dram_controller_test_{}", getpid());
+        std::filesystem::remove_all(dir_);
+        std::filesystem::create_directories(dir_);
+    }
+    void TearDown() override { std::filesystem::remove_all(dir_); }
+    std::filesystem::path dir_;
+};
+
+TEST_F(PrivateFileTest, ARoundTripKeepsTheBytesAndTheFileIsPrivate) {
+    write_private_file(dir_ / "a", "abc\n");
+    EXPECT_EQ(read_private_file(dir_ / "a", 16), std::optional<std::string>("abc\n"));
+    struct stat st{};
+    ASSERT_EQ(stat((dir_ / "a").c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0600u);
+}
+
+TEST_F(PrivateFileTest, AnExistingFileIsNeverOverwritten) {
+    write_private_file(dir_ / "a", "first");
+    EXPECT_ANY_THROW(write_private_file(dir_ / "a", "second"));
+    EXPECT_EQ(read_private_file(dir_ / "a", 16), std::optional<std::string>("first"));
+}
+
+TEST_F(PrivateFileTest, ALinkIsNeitherWrittenThroughNorRead) {
+    write_private_file(dir_ / "target", "secret");
+    std::filesystem::create_symlink(dir_ / "target", dir_ / "link");
+    EXPECT_ANY_THROW(write_private_file(dir_ / "link", "clobber"));
+    EXPECT_FALSE(read_private_file(dir_ / "link", 16).has_value());
+    EXPECT_EQ(read_private_file(dir_ / "target", 16), std::optional<std::string>("secret"));
+}
+
+TEST_F(PrivateFileTest, AFileOthersCanWriteOrThatIsTooLongIsNotTrusted) {
+    write_private_file(dir_ / "a", "abcdef");
+    EXPECT_FALSE(read_private_file(dir_ / "a", 5).has_value());
+    ASSERT_EQ(chmod((dir_ / "a").c_str(), 0666), 0);
+    EXPECT_FALSE(read_private_file(dir_ / "a", 16).has_value());
 }
 
 TEST(DramCountersIdleFit, ConstantRateRecoversBothTerms) {

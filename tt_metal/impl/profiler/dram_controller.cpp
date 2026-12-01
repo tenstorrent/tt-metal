@@ -4,7 +4,17 @@
 
 #include "dram_controller.hpp"
 
-#include <fstream>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
@@ -63,27 +73,106 @@ void ControllerCapture::write(
 
 namespace {
 
-// One file per card in the temp directory, so a later process finds what a process that died with the controllers
-// open could not put back.
-std::filesystem::path state_path_of(MetalContext& ctx, ChipId chip) {
+constexpr size_t kStateMaxBytes = 4096;
+constexpr const char* kStateMagic = "tt_metal_dram_controller_state 1";
+
+const char* arch_name(dc::Arch arch) {
+    switch (arch) {
+        case dc::Arch::BLACKHOLE: return "blackhole";
+        case dc::Arch::WORMHOLE: return "wormhole";
+        case dc::Arch::QUASAR: return "quasar";
+    }
+    return "unknown";
+}
+
+// A directory only the caller can use: $XDG_RUNTIME_DIR, else one per user in the temp directory.
+std::optional<std::filesystem::path> state_directory() {
+    const auto private_to_caller = [](const std::filesystem::path& dir) {
+        struct stat st{};
+        return lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 077) == 0;
+    };
+    if (const char* runtime = std::getenv("XDG_RUNTIME_DIR"); runtime != nullptr && *runtime != '\0') {
+        if (private_to_caller(runtime)) {
+            return std::filesystem::path(runtime);
+        }
+    }
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / fmt::format("tt_metal_{}", geteuid());
+    mkdir(dir.c_str(), 0700);
+    if (private_to_caller(dir)) {
+        return dir;
+    }
+    return std::nullopt;
+}
+
+// One file per card and architecture, so a later process finds what a process that died with the controllers open could
+// not put back. Empty when there is no private directory.
+std::filesystem::path state_path_of(MetalContext& ctx, ChipId chip, dc::Arch arch) {
     const auto& ids = ctx.get_cluster().get_unique_chip_ids();
     const auto it = ids.find(chip);
-    if (it == ids.end()) {
+    const auto dir = state_directory();
+    if (it == ids.end() || !dir) {
         return {};
     }
-    return std::filesystem::temp_directory_path() / fmt::format("tt_metal_dram_controller_{:016x}.state", it->second);
+    return *dir / fmt::format("dram_controller_{}_{:016x}.state", arch_name(arch), it->second);
+}
+
+std::string state_header(MetalContext& ctx, ChipId chip, dc::Arch arch) {
+    return fmt::format(
+        "{}\n{} {:016x}\n", kStateMagic, arch_name(arch), ctx.get_cluster().get_unique_chip_ids().at(chip));
 }
 
 }  // namespace
 
-void ControllerCapture::save_state() const {
+void write_private_file(const std::filesystem::path& path, const std::string& bytes) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        throw std::runtime_error(fmt::format("cannot create {}: {}", path.string(), std::strerror(errno)));
+    }
+    bool ok = true;
+    for (size_t done = 0; ok && done < bytes.size();) {
+        const ssize_t n = ::write(fd, bytes.data() + done, bytes.size() - done);
+        ok = n > 0;
+        done += ok ? static_cast<size_t>(n) : 0;
+    }
+    ok = ok && ::fsync(fd) == 0;
+    ok = (::close(fd) == 0) && ok;
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        throw std::runtime_error(fmt::format("cannot write {}", path.string()));
+    }
+}
+
+std::optional<std::string> read_private_file(const std::filesystem::path& path, size_t max_bytes) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return std::nullopt;
+    }
+    struct stat st{};
+    std::string bytes;
+    bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 077) == 0 &&
+              st.st_size >= 0 && static_cast<size_t>(st.st_size) <= max_bytes;
+    if (ok) {
+        bytes.resize(static_cast<size_t>(st.st_size));
+        ok = ::read(fd, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size());
+    }
+    ::close(fd);
+    return ok ? std::optional<std::string>(bytes) : std::nullopt;
+}
+
+// Fails, and so turns the capture off, when the values cannot be put on disk: without them a crash would leave the
+// controllers in the capture state for good.
+void ControllerCapture::save_state(const std::string& header) const {
     if (state_path_.empty()) {
-        return;
+        throw std::runtime_error("no private directory for the recovery file");
     }
-    std::ofstream out(state_path_, std::ios::trunc);
+    std::ostringstream content;
+    content << header;
     for (const Controller& c : controllers_) {
-        out << c.tile.x << " " << c.tile.y << " " << c.saved_interval << " " << c.saved_axi_control << "\n";
+        content << c.tile.channel << " " << c.tile.x << " " << c.tile.y << " " << c.saved_interval << " "
+                << c.saved_axi_control << "\n";
     }
+    write_private_file(state_path_, content.str());
 }
 
 void ControllerCapture::forget_state() const {
@@ -93,29 +182,54 @@ void ControllerCapture::forget_state() const {
     }
 }
 
-// A controller whose interval is no longer the capture's was reinitialized since (a card reset) and is left alone.
-void ControllerCapture::recover(MetalContext& ctx, ChipId chip, dc::Arch arch, const std::vector<ChannelTile>&) {
+// Applies what a crashed process left. An entry is used only when it names a tile and channel of this device, the
+// controller still runs the capture's interval (a card reset changed it otherwise) and its AXI control differs from the
+// saved word in the clock gating bits alone.
+void ControllerCapture::recover(MetalContext& ctx, ChipId chip, dc::Arch arch, const std::vector<ChannelTile>& tiles) {
     const auto layout = controller_layout(arch);
     if (!layout) {
         return;
     }
-    state_path_ = state_path_of(ctx, chip);
+    state_path_ = state_path_of(ctx, chip, arch);
     std::error_code ec;
-    if (state_path_.empty() || !std::filesystem::exists(state_path_, ec)) {
+    if (state_path_.empty() ||
+        std::filesystem::symlink_status(state_path_, ec).type() == std::filesystem::file_type::not_found) {
         return;
     }
     const ControllerLayout& l = *layout;
-    std::ifstream in(state_path_);
-    Controller c;
     uint32_t restored = 0;
-    while (in >> c.tile.x >> c.tile.y >> c.saved_interval >> c.saved_axi_control) {
-        if (read(ctx, chip, c, l.register_window | l.interval) == CONTROLLER_INTERVAL) {
-            write(ctx, chip, c, l.register_window | l.interval, c.saved_interval);
-            write(ctx, chip, c, l.register_window | l.axi_control, c.saved_axi_control);
-            restored++;
+    if (const auto bytes = read_private_file(state_path_, kStateMaxBytes)) {
+        std::istringstream in(*bytes);
+        std::string expected = state_header(ctx, chip, arch);
+        std::string header(expected.size(), '\0');
+        in.read(header.data(), static_cast<std::streamsize>(header.size()));
+        if (in && header == expected) {
+            Controller c;
+            while (in >> c.tile.channel >> c.tile.x >> c.tile.y >> c.saved_interval >> c.saved_axi_control) {
+                const bool known = std::any_of(tiles.begin(), tiles.end(), [&](const ChannelTile& t) {
+                    return t.channel == c.tile.channel && t.x == c.tile.x && t.y == c.tile.y;
+                });
+                if (!known || (c.saved_axi_control & l.axi_reset_bits) != l.axi_reset_bits ||
+                    read(ctx, chip, c, l.register_window | l.interval) != CONTROLLER_INTERVAL) {
+                    continue;
+                }
+                const uint32_t axi_now = read(ctx, chip, c, l.register_window | l.axi_control);
+                if (!axi_control_matches_saved(c.saved_axi_control, axi_now, l)) {
+                    continue;
+                }
+                write(ctx, chip, c, l.register_window | l.interval, c.saved_interval);
+                write(ctx, chip, c, l.register_window | l.axi_control, c.saved_axi_control);
+                restored++;
+            }
         }
+    } else {
+        log_warning(
+            tt::LogMetal,
+            "TT_METAL_PROFILE_DRAM_COUNTERS: ignoring the controller recovery file {}, it is not a small file of this "
+            "user",
+            state_path_.string());
     }
-    std::filesystem::remove(state_path_, ec);
+    forget_state();
     if (restored != 0) {
         log_warning(
             tt::LogMetal,
@@ -171,7 +285,7 @@ void ControllerCapture::open(MetalContext& ctx, ChipId chip, dc::Arch arch) {
         c.saved_interval = read(ctx, chip, c, l.register_window | l.interval);
         c.saved_axi_control = read(ctx, chip, c, l.register_window | l.axi_control);
     }
-    save_state();
+    save_state(state_header(ctx, chip, arch));
     open_ = true;
     for (Controller& c : controllers_) {
         c.open = true;
