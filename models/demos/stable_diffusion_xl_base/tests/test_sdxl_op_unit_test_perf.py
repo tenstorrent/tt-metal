@@ -122,8 +122,6 @@ def test_dram_group_norm_vae_two_pass_performance():
     command = f'pytest "models/demos/stable_diffusion_xl_base/tests/test_sdxl_op_unit_test_perf.py::test_dram_group_norm_two_pass_vae" -v'
     subdir = f"dram_group_norm_vae_two_pass_perf"
     cols = ["DEVICE KERNEL"]
-    # TODO(group_norm generated op): re-baseline expected_duration_ns below on device (current values were
-    # measured on the deleted native group_norm).
     op_name = "GroupNormDeviceOperation"
 
     # Run the performance test and get detailed results
@@ -137,7 +135,7 @@ def test_dram_group_norm_vae_two_pass_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 1236000  # Wormhole two-pass VAE: ~1.236 ms, confirmed locally and in CI.
+    expected_duration_ns = 511912  # Wormhole n150
 
     # Log the performance result
     print(
@@ -161,8 +159,6 @@ def test_block_sharded_group_norm_sdxl_performance():
     command = f'pytest "models/demos/stable_diffusion_xl_base/tests/test_sdxl_op_unit_test_perf.py::test_block_sharded_group_norm_sdxl" -v'
     subdir = f"block_sharded_group_norm_sdxl_perf"
     cols = ["DEVICE KERNEL"]
-    # TODO(group_norm generated op): re-baseline expected_duration_ns below on device (current values were
-    # measured on the deleted native group_norm).
     op_name = "GroupNormDeviceOperation"
 
     # Run the performance test and get detailed results
@@ -180,7 +176,7 @@ def test_block_sharded_group_norm_sdxl_performance():
     # #56292, three hours later, removed the legacy rsqrt from the sharded kernel (modern routine, fewer SFPU
     # instructions per pass). Thirteen single-kernel readings since then span 67332-68004 ns, mean 67712.
     # #57652 added a write barrier before each VALID multicast (8 per op): five N150 readings 69887-70075 ns, mean 69986.
-    expected_duration_ns = 70000
+    expected_duration_ns = 33154  # Wormhole n150
 
     # Log the performance result
     print(
@@ -204,8 +200,6 @@ def test_block_sharded_group_norm_negative_mask_sdxl_performance():
     command = f'pytest "models/demos/stable_diffusion_xl_base/tests/test_sdxl_op_unit_test_perf.py::test_block_sharded_group_norm_negative_mask_sdxl" -v'
     subdir = f"block_sharded_group_norm_negative_mask_sdxl_perf"
     cols = ["DEVICE KERNEL"]
-    # TODO(group_norm generated op): re-baseline expected_duration_ns below on device (current values were
-    # measured on the deleted native group_norm).
     op_name = "GroupNormDeviceOperation"
 
     # Run the performance test and get detailed results
@@ -219,7 +213,7 @@ def test_block_sharded_group_norm_negative_mask_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 460175  # Measured: ~460μs for GroupNorm SDXL negative mask
+    expected_duration_ns = 83955  # Wormhole n150
 
     # Log the performance result
     print(
