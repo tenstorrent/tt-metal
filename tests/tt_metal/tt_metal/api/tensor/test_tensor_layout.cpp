@@ -506,6 +506,25 @@ TEST(TensorLayoutTests, CustomAlignmentCombinesWithDefaultByLcm) {
     EXPECT_EQ(layout.impl().compute_padded_shape(Shape{2, 40}), Shape({2, 96}));
 }
 
+// A 2D shard spec of a ROW_MAJOR tensor must be as wide as a multiple of the width alignment. An ND shard narrower
+// than that (48 wide with an alignment of 96) has no 2D spec: the tensor stays ND-sharded.
+TEST(TensorLayoutTests, NdShardNarrowerThanRowMajorAlignmentHasNo2DSpec) {
+    const auto spec_on = [](const NodeRange& nodes, const Shape& shard_shape, const Shape& shape) {
+        const MemoryConfig memory_config(
+            BufferType::L1, NdShardSpec{.shard_shape = shard_shape, .grid = NodeRangeSet(nodes)});
+        return TensorSpec(
+            shape,
+            tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
+                DataType::UINT32, PageConfig(Layout::ROW_MAJOR), memory_config, tt::tt_metal::Alignment({32})));
+    };
+    // Two 48-wide shards across a 96-wide tensor: WIDTH_SHARDED over 2 nodes.
+    const TensorSpec width = spec_on(NodeRange{NodeCoord{0, 0}, NodeCoord{1, 0}}, Shape{2, 48}, Shape{2, 96});
+    EXPECT_FALSE(width.memory_config().shard_spec().has_value());
+    // A 2 x 2 grid of 2 x 48 shards: BLOCK_SHARDED.
+    const TensorSpec block = spec_on(NodeRange{NodeCoord{0, 0}, NodeCoord{1, 1}}, Shape{2, 48}, Shape{4, 96});
+    EXPECT_FALSE(block.memory_config().shard_spec().has_value());
+}
+
 // A padded width unrelated to the shard width is not combined with it by lcm: an ND-sharded ROW_MAJOR tensor is padded
 // to the next multiple of its shard width, which keeps a given width that already is one.
 TEST(TensorLayoutTests, FromPaddedShapePadsShardedRowMajorWidthToShard) {
