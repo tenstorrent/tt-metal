@@ -320,3 +320,75 @@ def test_tracy_decoder_short_stream_pairs_what_it_can():
     ]
     df = analysis.decode_riscv_pmc_markers(rows, "quasar")
     assert len(df) == 1 and df["event3"][0] == "DM_PIPE_LONG_LATENCY"
+
+
+def zone_row(run, risc, name, kind, time, core=(1, 2), device=0):
+    """A zone marker row of the device log, in the shape the decoder takes next to the monitor markers."""
+    row = marker_row(run, risc, 0, time, 0, core=core, device=device)
+    row.update(zone_name=name, type=kind)
+    return row
+
+
+def launch_rows(run, risc, end, cycles=1000, instret=500):
+    return [
+        marker_row(run, risc, 9092, end, 3),
+        marker_row(run, risc, 9093, end + 1, (instret << 32) | cycles),
+        marker_row(run, risc, 9094, end + 2, 0x10110111),
+    ]
+
+
+def test_tracy_decoder_flags_a_window_longer_than_the_counters_wrap():
+    analysis = tracy_analysis()
+    wrap = analysis.RISCV_PMC_WRAP_TICKS
+    rows = [zone_row(1, "BRISC", "BRISC-KERNEL", "ZONE_START", 100)] + launch_rows(
+        1, "BRISC", 100 + wrap + 5
+    )
+    rows += [zone_row(2, "BRISC", "BRISC-KERNEL", "ZONE_START", 100)] + launch_rows(
+        2, "BRISC", 100 + wrap - 5
+    )
+    df = (
+        analysis.decode_riscv_pmc_markers(rows, "blackhole")
+        .sort_values("run_host_id")
+        .reset_index(drop=True)
+    )
+    assert list(df["wrapped"]) == [True, False]
+    isna = analysis.pd.isna
+    assert (
+        isna(df["mcycle"][0])
+        and isna(df["riscv_ipc_ratio"][0])
+        and isna(df["riscv_stall_pct"][0])
+    )
+    assert df["mcycle"][1] == 1000 and df["riscv_ipc_ratio"][1] == 0.5
+
+
+def test_tracy_decoder_uses_the_nearest_kernel_zone_start_of_the_same_core():
+    analysis = tracy_analysis()
+    wrap = analysis.RISCV_PMC_WRAP_TICKS
+    rows = [
+        zone_row(1, "TRISC_1", "TRISC-FW", "ZONE_START", 10),
+        zone_row(1, "TRISC_1", "TRISC-KERNEL", "ZONE_START", wrap),
+        zone_row(1, "TRISC_1", "TRISC-KERNEL", "ZONE_START", 10, core=(3, 4)),
+    ] + launch_rows(1, "TRISC_1", wrap + 50)
+    df = analysis.decode_riscv_pmc_markers(rows, "blackhole")
+    assert list(df["wrapped"]) == [False]
+
+
+def test_tracy_decoder_without_zone_rows_cannot_tell_and_says_so():
+    analysis = tracy_analysis()
+    df = analysis.decode_riscv_pmc_markers(launch_rows(1, "BRISC", 50), "blackhole")
+    assert df["wrapped"][0] is None and df["mcycle"][0] == 1000
+
+
+def test_tracy_decoder_names_the_window_of_every_core():
+    analysis = tracy_analysis()
+    rows = (
+        launch_rows(1, "QUASAR_DM0", 10)
+        + launch_rows(1, "QUASAR_DM2", 20)
+        + launch_rows(1, "QUASAR_TRISC_1", 30)
+    )
+    df = analysis.decode_riscv_pmc_markers(rows, "quasar").set_index("risc_type")
+    assert df["window"].to_dict() == {
+        "QUASAR_DM0": "launch",
+        "QUASAR_DM2": "kernel",
+        "QUASAR_TRISC_1": "kernel",
+    }

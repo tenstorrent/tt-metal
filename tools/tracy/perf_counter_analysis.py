@@ -233,6 +233,10 @@ def extract_perf_counters(events: List[Any]) -> Optional[pd.DataFrame]:
     return None
 
 
+# The counters are 32-bit deltas; the wall clock ticks about once per core cycle, so a window this long has wrapped.
+RISCV_PMC_WRAP_TICKS = 1 << 32
+
+
 def decode_riscv_pmc_markers(rows: List[Dict[str, Any]], device_arch: str) -> Optional[pd.DataFrame]:
     """One row per core launch from the RISC-V monitor markers of a device log; tt_llk_perf/riscv_pmc.py has the
     marker layout.
@@ -240,17 +244,30 @@ def decode_riscv_pmc_markers(rows: List[Dict[str, Any]], device_arch: str) -> Op
     Each row is a dict with device_id (the PCIe slot column), run_host_id, core_x, core_y, risc_type, marker_id,
     record_time and data. A mesh op gives every chip one run_host_id, so launches are keyed by device too. The streams
     of a core are paired in time order, so a stream cut short by a full profiler buffer yields fewer rows.
+
+    Rows that also carry zone_name and type (the zone columns of the device log) give each launch its enclosing zone:
+    the latest *-KERNEL (or *-FW) zone start of the same core before the markers. A launch whose zone is
+    RISCV_PMC_WRAP_TICKS or longer has wrapped its 32-bit deltas, so its counts and metrics read None and wrapped is
+    True; wrapped is None when no zone is available. The window column says what the deltas cover: kernel, or launch
+    on Quasar DM0, which runs no kernel.
     """
     all_ids = _riscv_pmc.MARKER_IDS + _riscv_pmc.UPPER_MARKER_IDS
     streams: Dict[Tuple, Dict[int, List[Tuple[int, int]]]] = {}
+    zone_starts: Dict[Tuple, List[Tuple[int, bool]]] = {}
     for row in rows:
-        marker_id = int(row["marker_id"])
-        if marker_id not in all_ids:
-            continue
         key = (row["device_id"], row["run_host_id"], row["core_x"], row["core_y"], row["risc_type"])
+        zone = str(row.get("zone_name") or "")
+        if row.get("type") == "ZONE_START" and zone.endswith(("-KERNEL", "-FW")):
+            zone_starts.setdefault(key, []).append((int(row["record_time"]), zone.endswith("-KERNEL")))
+            continue
+        marker_id = row.get("marker_id")
+        if marker_id is None or int(marker_id) not in all_ids:
+            continue
+        marker_id = int(marker_id)
         streams.setdefault(key, {i: [] for i in all_ids})[marker_id].append((int(row["record_time"]), int(row["data"])))
     out = []
     for (device_id, run_host_id, core_x, core_y, risc_type), by_id in streams.items():
+        starts = sorted(zone_starts.get((device_id, run_host_id, core_x, core_y, risc_type), []))
         kind = _riscv_pmc.core_kind(device_arch, risc_type)
         if kind is None:
             continue
@@ -260,6 +277,13 @@ def decode_riscv_pmc_markers(rows: List[Dict[str, Any]], device_arch: str) -> Op
             cu = counts_upper[n][1] if n < len(counts_upper) else 0
             eu = events_upper[n][1] if n < len(events_upper) else 0
             decoded = _riscv_pmc.decode_launch(device_arch, kind, _riscv_pmc.unpack_launch(c, y, e, cu, eu))
+            before = [s for s in starts if s[0] <= time]
+            # A kernel zone start is the tighter bound, so it wins over the firmware zone that encloses it.
+            zone_start = max((s for s in before if s[1]), default=None, key=lambda s: s[0]) or max(
+                before, default=None, key=lambda s: s[0]
+            )
+            wrapped = None if zone_start is None else time - zone_start[0] >= RISCV_PMC_WRAP_TICKS
+            metrics = {k: (None if wrapped else v) for k, v in decoded["metrics"].items()}
             out.append(
                 {
                     "device_id": device_id,
@@ -268,12 +292,14 @@ def decode_riscv_pmc_markers(rows: List[Dict[str, Any]], device_arch: str) -> Op
                     "core_y": core_y,
                     "risc_type": risc_type,
                     "record time": time,
+                    "window": "launch" if risc_type == "QUASAR_DM0" else "kernel",
+                    "wrapped": wrapped,
                     "event3": decoded["event3"],
                     "event4": decoded["event4"],
                     **{k: decoded[k] for k in ("event5", "event6") if k in decoded},
-                    "mcycle": decoded["mcycle"],
-                    "minstret": decoded["minstret"],
-                    **decoded["metrics"],
+                    "mcycle": None if wrapped else decoded["mcycle"],
+                    "minstret": None if wrapped else decoded["minstret"],
+                    **metrics,
                 }
             )
     return pd.DataFrame(out) if out else None
