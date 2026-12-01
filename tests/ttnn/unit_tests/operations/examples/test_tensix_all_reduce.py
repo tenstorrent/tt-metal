@@ -263,9 +263,9 @@ _REGIMES = [
         _PULL,
         10,
     ),
-    # Large payloads (BH p150b only; WH B0 not measured).
-    ("helps_4x4_x1group_32tiles", (4, 4), 1, 32, "helps", {"bh": 4.04}, _ROOT, _PULL, 10),
-    ("helps_1x8_x1group_32tiles_push", (1, 8), 1, 32, "helps", {"bh": 1.30}, _ROOT, _PUSH, 1),
+    # Large payloads (BH p150b; WH B0 n150 2026-12-01, min-max of 4 runs; the 1x13 / whole-row lines need >= 10 columns).
+    ("helps_4x4_x1group_32tiles", (4, 4), 1, 32, "helps", {"bh": 4.04, "wh": (4.57, 4.67)}, _ROOT, _PULL, 10),
+    ("helps_1x8_x1group_32tiles_push", (1, 8), 1, 32, "helps", {"bh": 1.30, "wh": 1.40}, _ROOT, _PUSH, 1),
     (
         "does_not_help_wholerow_x1group_16tiles_pull",
         "whole_row",
@@ -279,18 +279,39 @@ _REGIMES = [
     ),
     ("helps_wholerow_x1group_16tiles_push", "whole_row", 1, 16, "helps", {"bh": 1.22}, _ROOT, _PUSH, 1),  # 1x13
 ]
-# Barrier before signal (baseline) vs flush before signal (lever). BH p150b only; WH B0 not measured.
+# Barrier before signal (baseline) vs flush before signal (lever). BH p150b; WH B0 n150 2026-12-01 (min-max of 4 runs):
+# the flush gain is smaller on WH (1.04-1.07x at 1-6 tiles), so its WH gains are logged, not asserted.
 _FLUSH_REGIMES = [
-    ("helps_push_1x8_x1group_1tile", (1, 8), 1, 1, "helps", {"bh": 1.19}, _PUSH, _PUSH + "_flush", 1),
-    ("helps_push_1x8_x1group_6tiles", (1, 8), 1, 6, "helps", {"bh": 1.09}, _PUSH, _PUSH + "_flush", 1),
-    ("helps_pull_1x8_x1group_1tile", (1, 8), 1, 1, "helps", {"bh": 1.07}, _PULL, _PULL + "_flush", 1),
+    ("helps_push_1x8_x1group_1tile", (1, 8), 1, 1, "helps", {"bh": 1.19, "wh": 1.07}, _PUSH, _PUSH + "_flush", 1),
+    (
+        "helps_push_1x8_x1group_6tiles",
+        (1, 8),
+        1,
+        6,
+        "helps",
+        {"bh": 1.09, "wh": (1.04, 1.05)},
+        _PUSH,
+        _PUSH + "_flush",
+        1,
+    ),
+    (
+        "helps_pull_1x8_x1group_1tile",
+        (1, 8),
+        1,
+        1,
+        "helps",
+        {"bh": 1.07, "wh": (1.04, 1.05)},
+        _PULL,
+        _PULL + "_flush",
+        1,
+    ),
     (
         "does_not_help_push_1x8_x1group_32tiles",
         (1, 8),
         1,
         32,
         "does_not_help",
-        {"bh": 1.02},
+        {"bh": 1.02, "wh": 1.01},
         _PUSH,
         _PUSH + "_flush",
         1,
@@ -302,7 +323,7 @@ _FLUSH_REGIMES = [
         32,
         "does_not_help",
         # median 1.00x; single passes ranged 0.95-1.08x on bh-50 (BH p150b, 13x10 grid), 20 passes, 2026-11-14
-        {"bh": (1.00, 1.08)},
+        {"bh": (1.00, 1.08), "wh": (1.00, 1.09)},
         _PULL,
         _PULL + "_flush",
         1,

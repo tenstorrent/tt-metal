@@ -2,7 +2,7 @@
 
 **Problem type:** data movement below the ceiling: latency  ·  **Concept(s):** barrier **granularity** on a DRAM read stream — a drain-everything `noc_async_read_barrier()` vs. a per-transaction-id wait · how that trades off against block size
 **First profiled on:** `bh-50-special-dstoiljkovic-for-reservation-88042` · Blackhole · 2026-09-10 · `dfc0dae18e4`
-**Measured on:** BH `bh-50` (`bh-50-special-dstoiljkovic-for-reservation-88042`, 2026-09-10) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19) · WH B0 n150 not measured
+**Measured on:** BH `bh-50` (`bh-50-special-dstoiljkovic-for-reservation-88042`, 2026-09-10) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19) · WH B0 n150 (`bgd-lab-22-special-adamjanovic-for-reservation-180289`, 2026-12-01, [`report_wh_n150.md`](report_wh_n150.md))
 
 > Reading order: [`../master.md`](../master.md) → **this file** → run the CLI, and read the code only if you need to.
 
@@ -176,29 +176,32 @@ trid-specific part is four lines — so once you are already batching, adding id
 ## When it helps / when it does not
 **Rule:** once the baseline's blocks per barrier are tuned (`ahead=3` at `cb_blocks=6`), a transaction-id ring of
 depth 3–4 adds **~1.5–1.6× at 1–2 tiles per block and ~1.1× at 16 tiles per block** on one Tensix core, and
-nothing once L1 lets you widen the block. Measured on two Blackhole boards (same verdict on both); **not measured
-on WH B0 n150**. bf16 identity copy of an interleaved-DRAM (`TensorMemoryLayout::INTERLEAVED`) `[512, 512]` tensor
-(256 tiles, 2048 B per tile = per NoC read), 1 Tensix core unless stated; baseline = the best `full_barrier`
-reader, lever = the best `trid_double_issue` depth. Cells are GB/s (same bytes in every cell, so the GB/s ratio is
-the device-time ratio).
+nothing once L1 lets you widen the block (BH numbers). Measured on two Blackhole boards and WH B0 n150 (same
+direction on all three; on WH B0 n150 about half the gain: 1.29× at 1 tile, 1.19× at 2 tiles, 1.09× at 4 tiles per
+block). bf16 identity copy of an interleaved-DRAM (`TensorMemoryLayout::INTERLEAVED`) `[512, 512]` tensor (256 tiles,
+2048 B per tile = per NoC read), 1 Tensix core unless stated; baseline = the best `full_barrier` reader, lever = the
+best `trid_double_issue` depth. Cells are GB/s (same bytes in every cell, so the GB/s ratio is the device-time ratio).
 
 | Regime (same definition on every board) | WH B0 n150 · 8×8 = 64 Tensix cores | BH `bh-50` · 11×10 = 110 Tensix cores | BH p150b · 12×10 = 120 Tensix cores |
 |---|---|---|---|
-| **Helps:** 2 tiles per block, CB fixed at `cb_blocks=6` (`ahead=3` vs best trid) | not measured | 39.4 → 64.3 GB/s **1.63×** (trid ×4) | 26 438 → 16 114 ns, 39.7 → 65.1 GB/s **1.64×** (trid ×4) |
-| **Helps:** 1 tile per block | not measured | 24.2 → 37.3 GB/s **1.54×** (trid ×4) | 43 375 → 28 088 ns, 24.2 → 37.3 GB/s **1.54×** (trid ×4) |
-| **Helps:** 4 tiles per block | not measured | 62.2 → 84.9 GB/s **1.36×** (trid ×3) | 16 717 → 12 171 ns, 62.7 → 86.2 GB/s **1.37×** (trid ×3) |
-| **Gain shrinks:** 8 tiles per block | not measured | 85.1 → 99.4 GB/s **1.17×** (trid ×3) | 12 251 → 10 347 ns, 85.6 → 101.3 GB/s **1.18×** (trid ×3) |
-| **Gain shrinks:** 16 tiles per block | not measured | 97.8 → 108.8 GB/s **1.11×** (trid ×2) | 10 615 → 9 433 ns, 98.8 → 111.2 GB/s **1.13×** (trid ×2) |
-| **Does not help:** shallow ring vs tuned baseline, 4 tiles per block (`ahead=3` vs `trid ×2`) | not measured | 62.2 → 62.1 GB/s **1.00×** | 16 717 → 16 842 ns **0.99×** |
+| **Helps:** 2 tiles per block, CB fixed at `cb_blocks=6` (`ahead=3` vs best trid) | 37 434 → 31 419 ns, 28.0 → 33.4 GB/s **1.19×** (trid ×4) | 39.4 → 64.3 GB/s **1.63×** (trid ×4) | 26 438 → 16 114 ns, 39.7 → 65.1 GB/s **1.64×** (trid ×4) |
+| **Helps:** 1 tile per block | 56 554 → 43 772 ns, 18.5 → 24.0 GB/s **1.29×** (trid ×4) | 24.2 → 37.3 GB/s **1.54×** (trid ×4) | 43 375 → 28 088 ns, 24.2 → 37.3 GB/s **1.54×** (trid ×4) |
+| **Helps:** 4 tiles per block | 28 636 → 26 236 ns, 36.6 → 40.0 GB/s **1.09×** (trid ×3) | 62.2 → 84.9 GB/s **1.36×** (trid ×3) | 16 717 → 12 171 ns, 62.7 → 86.2 GB/s **1.37×** (trid ×3) |
+| **Gain shrinks:** 8 tiles per block | 24 989 → 23 760 ns, 42.0 → 44.1 GB/s **1.05×** (trid ×2) | 85.1 → 99.4 GB/s **1.17×** (trid ×3) | 12 251 → 10 347 ns, 85.6 → 101.3 GB/s **1.18×** (trid ×3) |
+| **Gain shrinks:** 16 tiles per block | 24 181 → 23 472 ns, 43.4 → 44.7 GB/s **1.03×** (trid ×2; best base here is `ahead=2`; vs `ahead=3` 1.06×) | 97.8 → 108.8 GB/s **1.11×** (trid ×2) | 10 615 → 9 433 ns, 98.8 → 111.2 GB/s **1.13×** (trid ×2) |
+| **Does not help:** shallow ring vs tuned baseline, 4 tiles per block (`ahead=3` vs `trid ×2`) | 28 636 → 26 311 ns, 36.6 → 39.9 GB/s **1.09×** (trid ×2 ties ×3 and ×4 at this block) | 62.2 → 62.1 GB/s **1.00×** | 16 717 → 16 842 ns **0.99×** |
 | **Helps:** L1-capped CB, 96 KB (1024-tile tensor) | not measured | 89.8 → 107.1 GB/s **1.19×** | not measured |
 | **Does not help:** L1 free to widen the block, 768 KB CB | not measured | 120.9 → 122.2 GB/s **1.01×** (trivial one-block loop 118.7, within 3%) | not measured |
-| Per Tensix core: 6 Tensix cores, 1 tile per block | not measured | 132.7 → 195.8 GB/s **1.48×** | not measured |
-| **Boundary** | — | gain ≤ 1.2× from 8 tiles per block; ~1.0× once the CB reaches ~768 KB | same as `bh-50` (≤ 1.2× from 8 tiles per block) |
+| Per Tensix core: 6 Tensix cores, 1 tile per block | 11 169 → 8 618 ns, 93.9 → 121.7 GB/s **1.30×** (`ahead=3` vs trid ×4) | 132.7 → 195.8 GB/s **1.48×** | not measured |
+| **Boundary** | gain ≤ 1.1× from 4 tiles per block; 6 Tensix cores, 16 tiles per block: trid loses 0.91–0.95× to the best base (`ahead=1`) | gain ≤ 1.2× from 8 tiles per block; ~1.0× once the CB reaches ~768 KB | same as `bh-50` (≤ 1.2× from 8 tiles per block) |
 
 **Why the boards differ:** the two Blackhole boards agree within ~1–2% on every shared row (the single-Tensix-core
-copy does not depend on grid size). WH B0 n150 is untested: the mechanism is available there (16 NoC transaction
-ids on both arches), but its 32 B NoC flit, 12 DRAM banks and lower single-Tensix-core ceiling (~18 GB/s bf16 in
-`double_buffer` vs ~26 GB/s on BH p150b) mean the BH ratios should not be assumed.
+copy does not depend on grid size). WH B0 n150 goes the same direction with about half BH's gain at small blocks
+(1 tile per block: 1.29× vs 1.54×; 2 tiles: 1.19× vs 1.63–1.64×), and 1.30× on 6 Tensix cores at 1 tile per block
+(BH `bh-50` 1.48×). From 4 tiles per block every ring depth ties on WH B0 n150 (trid ×2 = ×3 = ×4 ≈ 1.09×), so the
+gain there is ≤ 1.1×. As on BH, WH B0 n150's best baseline is `ahead=3` (`ahead=4` slower) from 1 to 8 tiles per
+block; the best trid reader reaches 24.0–44.7 GB/s on one Tensix core of WH B0 n150. The L1-capped (96 KB) and
+768 KB CB rows were not measured on WH B0 n150.
 
 - **Helps** when the block cannot be widened (a shard size, a wide tensor or co-resident buffers cap L1): a ring
   of depth 3–4 keeps reads on the wire across each wait, and reaches a given GB/s with ~1.5–2× less L1 (on
@@ -207,17 +210,22 @@ ids on both arches), but its 32 B NoC flit, 12 DRAM banks and lower single-Tensi
 - **Does not help** once L1 is free: every reader converges on the ~122 GB/s single-Tensix-core ceiling, so widen
   the block and write the trivial loop. Tune `ahead` before adding ids — batching blocks per barrier is the bigger
   win (block=8: `ahead=1` 52.1 → `ahead=3` 85.1 GB/s on `bh-50`, 52.0 → 85.6 on BH p150b) — and a depth-2 ring
-  only ties a tuned baseline. The DRAM-saturated full grid was not measured on either board.
+  only ties a tuned baseline on BH. The DRAM-saturated full grid was not measured on any board.
 
-*How measured:* `DEVICE KERNEL DURATION [ns]` → GB/s, `test_trid_double_issue_device_perf` (no regimes test yet).
+*How measured:* `DEVICE KERNEL DURATION [ns]` → GB/s, `test_trid_double_issue_device_perf`; regimes (1 Tensix core, `ahead=3` vs
+trid, 5 alternated trials per variant) asserted by `test_trid_double_issue_regimes` against the number measured on each architecture.
 - **BH `bh-50`:** `bh-50-special-dstoiljkovic-for-reservation-88042`, 2026-09-10, commit `dfc0dae18e4`, mean of 20
   profiled launches per cell ([`report.md`](report.md) §2–§6; the 96 KB / 768 KB and 6-Tensix-core rows are its
   own sweeps).
 - **BH p150b:** `bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19, commit `f74ee7aad64`, mean of
   10 profiled launches per cell (the test's default), `cb_blocks=6`.
-- **WH B0 n150:** not measured.
+- **WH B0 n150:** `bgd-lab-22-special-adamjanovic-for-reservation-180289`, 2026-12-01, base commit `f9224c41177`,
+  5 warmup + 10 averaged launches per cell, `cb_blocks=6` ([`report_wh_n150.md`](report_wh_n150.md): 1 Tensix core,
+  and 6 Tensix cores with `--blocks 1,4,16 --trids 2,4`); the 1, 2, 4 and 16 tiles per block ratios match 3 runs of
+  `test_trid_double_issue_regimes`.
 
 Reproduce: `scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/test_trid_double_issue.py::test_trid_double_issue_device_perf`
+· regimes: `scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/test_trid_double_issue.py::test_trid_double_issue_regimes`
 
 ## Run the predefined sweep
 ```bash

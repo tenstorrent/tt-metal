@@ -1,6 +1,6 @@
 # noc_placement — placement × NoC × operation
 
-**Measured on:** WH B0 n150 (`bgd-lab-t3002-special-dnijemcevic-for-reservation-33181`, 2026-07-17; regimes 2026-10-12) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19; write split and full-grid rows: `bh-50-special-adamjanovic-for-reservation-143315`, 13×10 = 130 Tensix cores, 2026-10-26; `swap_columns`: same board, 2026-10-30)
+**Measured on:** WH B0 n150 (`bgd-lab-t3002-special-dnijemcevic-for-reservation-33181`, 2026-07-17; regimes 2026-10-12) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19; write split and full-grid rows: `bh-50-special-adamjanovic-for-reservation-143315`, 13×10 = 130 Tensix cores, 2026-10-26; `swap_columns`: same board, 2026-10-30) · WH B0 n150 full-grid, write-split and `swap_columns` regimes (`bgd-lab-22-special-adamjanovic-for-reservation-180289`, 8×8 = 64 Tensix cores, 2026-12-01, min–max of 4 runs)
 
 Two kernel-level decisions govern how interleaved DRAM traffic contends on the Network-on-Chip,
 and this example lets you switch and measure both:
@@ -15,12 +15,16 @@ and this example lets you switch and measure both:
    NoC) — mostly **does not pay**. On the full worker grid at the DRAM ceiling it is flat (1/2: 1.02×,
    1/4: 1.04×, BH p150b); it lifts a full-grid copy only while the DRAM write stream sits *below* the
    ceiling (1.08–1.12×); wherever the NoC, not DRAM, is the bound (a few Tensix cores, L1 destinations)
-   it **loses** 3–38%, because the usual pairing already gives each NoC one stream.
+   it **loses** 3–38%, because the usual pairing already gives each NoC one stream. On WH B0 n150 it **loses on
+   every full-grid copy measured** (0.66–0.89×; a row of 8 Tensix cores 0.47×).
 4. **Swapping the pairing on the DRAM-adjacent columns only** (`swap_columns=N`: the Tensix cores in the N worker
    columns nearest DRAM read on NoC1 / write on NoC0, the rest keep reads NoC0 / writes NoC1) — the measured
    exception to rule 2. With 3 columns swapped it gains **1.05–1.15×** while the usual pairing is below the DRAM ceiling
    (short streams, a partial grid, deep issue, DRAM→L1); it is **flat** (0.99–1.01×) on a long full-grid stream at the
    ceiling and when latency-bound. Swap 2–4 columns; at 6 the gain shrinks (176 MB: 0.97×), all of them loses 0.62–0.86× (BH p150b).
+   On WH B0 n150 `swap_columns=3` **loses on every full-grid copy measured** (0.82–0.87×), so there keep reads
+   NoC0 / writes NoC1 on every Tensix core. Reads NoC1 → NoC0 on the whole grid gains 1.93–1.94× on WH B0 n150
+   (BH p150b 1.21×).
 
 **Op:** `noc_placement(t, *, op, noc, placement, num_cores=N, block=B, kernel_iters=K, memory_config=None, write_split=0, noc_mode=None, swap_columns=0, swap_anchor="first")` — interleaved DRAM
 data movement over a line of `N` cores. The kernels are byte-identical across placements; only the
@@ -146,6 +150,9 @@ Grid 32 MB at other block sizes: `block=8` 1/4 0.99×, 1/2 0.97×; `block=32` 1/
   ≥ 8 Tensix cores the mode is free (0.99–1.02×).
 - **Swapping the pairing** (reads NoC1, writes NoC0) costs 0.83× on the full grid at 32 MB (0.92–0.94× at
   64–128 MB), 0.50× on an 8-core row, 0.56–0.62× when one side is L1, and ~0.95–1.00× on one Tensix core.
+- **WH B0 n150 (regimes only, 64 Tensix cores):** the split loses everywhere measured — 1/4 on the 16 MB
+  L1→DRAM copy 0.87–0.89× (BH p150b 1.10–1.12×), 1/2 on the 32 MB DRAM→DRAM copy 0.66×, 1/2 on DRAM→L1
+  0.72–0.73×, 1/2 on a row of 8 Tensix cores 0.47×. See *When it helps* below.
 
 ## 4. Swap the pairing on the DRAM-adjacent columns only (`swap_columns`)
 Identity copy over the whole worker grid unless stated, interleaved DRAM in and out, `kernel_iters=1`. Baseline =
@@ -186,6 +193,9 @@ All cells (incl. `block` 2, 4, 8, 32, 128 and `e2`/`e3`/`e6`) are in [`report.md
 - **Mechanism: not isolated.** Consistent with the cores next to DRAM finishing last under the usual pairing: the gain
   is largest when completion is uneven (short streams, partial grid) and vanishes when DRAM bandwidth holds every core
   back. Per-column times were not measured.
+- **WH B0 n150 (regimes only, 64 Tensix cores): `swap_columns=3` loses on every full-grid copy** — 8 MB 0.86×,
+  34 MB at 64 pages per barrier 0.82–0.83×, 176 MB 0.86×, 34 MB at 1 page per barrier 0.87×. The 65-Tensix-core
+  regime does not fit the 8×8 grid. Per-column times were not measured on WH B0 n150 either.
 
 ## When it helps / when it does not
 **Rule:** both levers pay once the line of Tensix cores is **bandwidth-bound** — on WH B0 n150 from ≳16 outstanding
@@ -209,16 +219,16 @@ Tensix core).
 | Sweep: column → row, 2 Tensix cores × `block=16` (32 outstanding) | **1.31×** | not measured |
 | Sweep: column → row, 4 Tensix cores × `block=16` (64 outstanding) | **2.20×** | not measured |
 | **Boundary** | ≳16 outstanding 2 KB reads | between 2 (flat) and 128 (helps) outstanding reads; not swept |
-| **NoC helps (full grid):** reads NoC1 → NoC0, 130 Tensix cores, 32 MB DRAM→DRAM, `kernel_iters=1` | not measured | 208 978 → 173 195 ns **1.21×** (13×10 board) |
-| **Write split helps:** 1/4 of writes on NoC0, 130 Tensix cores, 16 MB L1→DRAM (DRAM write stream below the ceiling) | not measured | 60 141 → 53 772 ns **1.12×** (13×10 board) |
-| **Write split does not help:** 1/2 of writes on NoC0, 130 Tensix cores, 32 MB DRAM→DRAM (at the DRAM ceiling, 388 GB/s) | not measured | 173 706 → 170 239 ns **1.02×** (13×10 board) |
-| **Write split loses:** 1/2 on NoC0, 130 Tensix cores, 16 MB DRAM→L1 (NoC-bound) | not measured | 42 777 → 48 763 ns **0.88×** (13×10 board) |
-| **Write split loses:** 1/2 on NoC0, row of 8 Tensix cores, 4 MB DRAM→DRAM, `kernel_iters=2` | not measured | 54 146 → 68 922 ns **0.79×** (13×10 board) |
-| **Column swap helps:** `swap_columns=3`, 130 Tensix cores, 8 MB DRAM→DRAM read+write, `block=16` | not measured | 24 675 → 21 474 ns **1.15×** (13×10 board) |
-| **Column swap helps:** `swap_columns=3`, 65 Tensix cores, 67 MB, `block=16` | not measured | 186 766 → 169 068 ns **1.10×** (13×10 board) |
-| **Column swap helps:** `swap_columns=3`, 130 Tensix cores, 34 MB, `block=64` | not measured | 84 134 → 78 665 ns **1.07×** (13×10 board) |
-| **Column swap does not help:** `swap_columns=3`, 130 Tensix cores, 176 MB, `block=16` (at the DRAM ceiling) | not measured | 432 281 → 429 853 ns **1.01×** (13×10 board) |
-| **Column swap does not help:** `swap_columns=3`, 130 Tensix cores, 34 MB, `block=1` (latency-bound) | not measured | 91 253 → 91 147 ns **1.00×** (13×10 board) |
+| **NoC helps (full grid):** reads NoC1 → NoC0, whole grid (WH 64 / BH 130 Tensix cores), 32 MB DRAM→DRAM, `kernel_iters=1` | **1.93–1.94×** | 208 978 → 173 195 ns **1.21×** (13×10 board) |
+| **Write split helps on BH, loses on WH:** 1/4 of writes on NoC0, whole grid, 16 MB L1→DRAM (BH: DRAM write stream below the ceiling) | **0.87–0.89× (loses)** | 60 141 → 53 772 ns **1.12×** (13×10 board) |
+| **Write split does not help:** 1/2 of writes on NoC0, whole grid, 32 MB DRAM→DRAM (BH: at the DRAM ceiling, 388 GB/s) | **0.66× (loses)** | 173 706 → 170 239 ns **1.02×** (13×10 board) |
+| **Write split loses:** 1/2 on NoC0, whole grid, 16 MB DRAM→L1 (NoC-bound) | **0.72–0.73×** | 42 777 → 48 763 ns **0.88×** (13×10 board) |
+| **Write split loses:** 1/2 on NoC0, row of 8 Tensix cores, 4 MB DRAM→DRAM, `kernel_iters=2` | **0.47×** | 54 146 → 68 922 ns **0.79×** (13×10 board) |
+| **Column swap helps on BH, loses on WH:** `swap_columns=3`, whole grid, 8 MB DRAM→DRAM read+write, `block=16` | **0.86× (loses)** | 24 675 → 21 474 ns **1.15×** (13×10 board) |
+| **Column swap helps:** `swap_columns=3`, 65 Tensix cores, 67 MB, `block=16` | skipped (needs 65 Tensix cores; 8×8 = 64) | 186 766 → 169 068 ns **1.10×** (13×10 board) |
+| **Column swap helps on BH, loses on WH:** `swap_columns=3`, whole grid, 34 MB, `block=64` | **0.82–0.83× (loses)** | 84 134 → 78 665 ns **1.07×** (13×10 board) |
+| **Column swap does not help:** `swap_columns=3`, whole grid, 176 MB, `block=16` (BH: at the DRAM ceiling) | **0.86× (loses)** | 432 281 → 429 853 ns **1.01×** (13×10 board) |
+| **Column swap does not help:** `swap_columns=3`, whole grid, 34 MB, `block=1` (latency-bound) | **0.87× (loses)** | 91 253 → 91 147 ns **1.00×** (13×10 board) |
 
 **Why the boards differ:**
 - **Smaller gains on BH p150b.** BH's NoC flit is 64 B (WH 32 B), so each link carries twice the bytes and a
@@ -230,6 +240,9 @@ Tensix core).
   NoC columns (WH 0 and 5, BH 0 and 9), so the one-core route differs; not investigated.
 - **Second BH p150b board (13×10 = 130 Tensix cores):** the line regimes keep their verdicts with different sizes —
   placement 1.80× (12×10 board 2.24×), NoC 1.97× (2.45×), latency-bound placement 1.00×.
+- **Full grid:** reads NoC1 → NoC0 gains 1.93–1.94× on WH B0 n150 (64 Tensix cores) vs 1.21× on BH p150b
+  (130 Tensix cores), and the write split and `swap_columns=3` flip from helps/flat on BH p150b to losses on WH
+  B0 n150 (0.66–0.89×). Mechanism not isolated; the DRAM columns, NoC flit width and Tensix-core count all differ.
 
 - **Placement helps** when the line's outstanding reads contend: a column funnels every Tensix core's DRAM traffic
   through the same column links, a row spreads it across columns, so the row moves the same bytes 2.2–2.9× faster.
@@ -239,11 +252,12 @@ Tensix core).
   turning toward DRAM, while NoC1 (north→west) concentrates it on the DRAM columns.
 - **The NoC choice does not help** without a line to disperse: one Tensix core has nothing to spread — keep the
   default for multi-core lines, but do not expect it to help a single-Tensix-core kernel.
-- **The column swap helps** while the full-grid copy is below the DRAM ceiling and bandwidth-bound (short stream,
-  partial grid, deep issue, DRAM→L1) with 2–4 DRAM-adjacent columns swapped; **it does not help** at the ceiling or
+- **The column swap helps** (BH p150b only; on WH B0 n150 it loses on every full-grid copy, 0.82–0.87×) while the
+  full-grid copy is below the DRAM ceiling and bandwidth-bound (short stream, partial grid, deep issue, DRAM→L1)
+  with 2–4 DRAM-adjacent columns swapped; **it does not help** at the ceiling or
   when latency-bound, and swapping most of the grid loses.
-- **The write split helps** only while the write stream into DRAM is below the DRAM ceiling on a full grid (a
-  quarter of the pages on the read NoC); **it does not help** at the ceiling (flat) and **loses** wherever the NoC is
+- **The write split helps** (BH p150b only; on WH B0 n150 it loses everywhere measured, 0.47–0.89×) only while the
+  write stream into DRAM is below the DRAM ceiling on a full grid (a quarter of the pages on the read NoC); **it does not help** at the ceiling (flat) and **loses** wherever the NoC is
   the bound, because the usual pairing already gives each NoC one stream.
 
 Small payloads still benefit on WH B0 n150 if the line is bandwidth-bound: 64 tiles (8 tiles per Tensix core,
@@ -261,14 +275,17 @@ likewise flat when latency-bound (`block=1`: 1.04× at 2 Tensix cores, 1.07× at
   2026-10-26, commit `5eac7659e6c` + this example's write-split change, CHIP_FREQ 1350 MHz.
 - **BH p150b, 13×10 board, column swap rows:** same box, 2026-10-30, commit `30351ce33f5` + this example's
   `swap_columns` change, CHIP_FREQ 1350 MHz.
+- **WH B0 n150, full-grid, write-split and column-swap rows:** the same regimes test,
+  `bgd-lab-22-special-adamjanovic-for-reservation-180289`, 8×8 = 64 Tensix cores, 2026-12-01, min–max of 4 runs.
 
 Reproduce: `scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/test_noc_placement.py::test_noc_placement_regimes`
 (same regimes on any board). Each regime carries the speedup measured per architecture; the bound is derived from
 the number measured on the attached architecture by `perf_test_utils.regime_bound` (helps: at least the lower of
 half the measured gain and the measured number less a 10% noise margin, logged instead when that falls below
 1.02×; does not help: at most the measured high plus the margin), a missed bound is re-measured once, and an
-architecture with no measured number only logs — so the full-grid, write-split and column-swap regimes
-(BH p150b only) log on Wormhole. A regime with a fixed Tensix-core count skips on a grid that lacks it (a line of
+architecture with no measured number only logs. Every regime that fits the 8×8 grid now carries a WH B0 n150 and a BH p150b number;
+the write-split and column-swap regimes that help on BH p150b carry a per-architecture `kind`
+(`{"bh": "helps", "wh": "does_not_help"}`), so on WH B0 n150 they assert no gain (speedup ≤ 1.0×). A regime with a fixed Tensix-core count skips on a grid that lacks it (a line of
 8 Tensix cores needs an 8×8 grid; `swap3_helps_grid65_64mb` needs 65 Tensix cores).
 
 ## Measure your own shapes/params

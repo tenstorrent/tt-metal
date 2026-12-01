@@ -1,15 +1,15 @@
 # row_major_flat_tiles — skip tilize / untilize on ROW_MAJOR data when the math does not need tiles
 
 **Problem type:** compute-bound: format conversion the math does not need  ·  **Concept(s):** (1) flat tiles: 1024 contiguous row-major elements in a CB page, used as a 32×32 tile with no tilize / untilize; (2) a per-row reduction on flat tiles — whole flat tiles per row (W % 1024 == 0), several narrow rows per flat tile (W divides 16, per-row sums by 0/1 matmuls), or zero-tailed flat tiles (any W, on L1 shards)
-**Measured on:** BH p150b for **L1-sharded** inputs (`bh-50-special-adamjanovic-for-reservation-177924`, 13×10 grid, 2026-11-24, [`report_l1_bh_p150b.md`](report_l1_bh_p150b.md)) · WH B0 n150 for **interleaved DRAM** (`bgd-lab-22-special-adamjanovic-for-reservation-169096`, 2026-11-19, [`report_wh_n150.md`](report_wh_n150.md)); interleaved DRAM is not measured on BH.
+**Measured on:** **L1-sharded** inputs on BH p150b (`bh-50-special-adamjanovic-for-reservation-177924`, 13×10 grid, 2026-11-24, [`report_l1_bh_p150b.md`](report_l1_bh_p150b.md)) and WH B0 n150 (`bgd-lab-22-special-adamjanovic-for-reservation-180289`, 8×8 grid, 2026-12-01, [`report_l1_wh_n150.md`](report_l1_wh_n150.md)) · **interleaved DRAM** on WH B0 n150 (`bgd-lab-22-special-adamjanovic-for-reservation-169096`, 2026-11-19, [`report_wh_n150.md`](report_wh_n150.md)); interleaved DRAM is not measured on BH.
 
 > Reading order: [`../master.md`](../master.md) → **this file** → run the CLI, and read the code only if you need to.
 
 ## Read this first — which regime are you in?
 | Your op's input | Verdict | Where |
 |---|---|---|
-| **`ROW_MAJOR` sharded in L1 (HEIGHT / WIDTH / BLOCK), fewer than 32 sticks per Tensix core, or sticks narrower than 32 elements** | **Use flat tiles: the tilize path spends most of its time on zero padding.** BH p150b, per-row reduce + apply: 1 stick per Tensix core **16–24×**, 4–8 sticks **4–7.5×**, 1–2k sticks of 8–16 elements **4.2–4.6×** | [L1-sharded section](#l1-sharded-reduce--the-regimes-where-the-baseline-is-mostly-padding-bh-p150b) |
-| `ROW_MAJOR` sharded in L1, ≥ 32 sticks per Tensix core and W ≥ 32 | Small gain (only the conversion is saved): 1.12–1.46× for W % 1024 == 0; zero-tailed flat tiles lose (0.3–0.6×) | same section |
+| **`ROW_MAJOR` sharded in L1 (HEIGHT / WIDTH / BLOCK), fewer than 32 sticks per Tensix core, or sticks narrower than 32 elements** | **Use flat tiles: the tilize path spends most of its time on zero padding.** Per-row reduce + apply, BH p150b / WH B0 n150: 1 stick per Tensix core **16–24× / 24–36×**, 4–8 sticks **4–7.5× / 5.2–10.4×**, 1–2k sticks of 8–16 elements **4.2–4.6× / 3.6–3.8×** | [L1-sharded section](#l1-sharded-reduce--the-regimes-where-the-baseline-is-mostly-padding) |
+| `ROW_MAJOR` sharded in L1, ≥ 32 sticks per Tensix core and W ≥ 32 | Small gain (only the conversion is saved), BH p150b / WH B0 n150: 1.12–1.46× / 1.56–1.83× for W % 1024 == 0; zero-tailed flat tiles lose (0.30–0.59× / 0.29–0.87×) | same section |
 | `ROW_MAJOR` interleaved DRAM, few tile-rows | 1.16–1.85× (WH B0), W % 1024 == 0 for a per-row reduction | [measured result](#measured-result) |
 | `ROW_MAJOR` interleaved DRAM, full grid, DRAM-bound | 1.00× — no gain | same |
 
@@ -129,7 +129,7 @@ row_major_flat_tiles   box=bgd-lab-22  arch=WH_B0  clock=1000MHz   N=3   kernel-
   baseline's needs its own transfer order — measure it.
 - **20–30× is a padding effect, not this conversion.** On interleaved DRAM the isolated mechanism tops out at
   1.85× (WH B0). A much larger gain means the baseline also tilized rows or columns that hold no data: the
-  L1-sharded section below measures exactly that (16–24× at one stick per Tensix core, BH p150b).
+  L1-sharded section below measures exactly that (one stick per Tensix core: 16–24× BH p150b, 24–36× WH B0 n150).
 
 ## When it helps / when it does not
 Measured by `test_row_major_flat_tiles_regimes` (interleaved A/B, median of 7 trials per variant, 3 runs,
@@ -166,7 +166,7 @@ Reduce ablation (sweep, N = 3, ns):
 
 Not covered on interleaved DRAM: fp32, W not a multiple of 32, and Blackhole. L1-sharded inputs: next section.
 
-## L1-sharded reduce — the regimes where the baseline is mostly padding (BH p150b)
+## L1-sharded reduce — the regimes where the baseline is mostly padding
 
 **Situation.** The input is `TensorMemoryLayout::HEIGHT_SHARDED` in L1, S sticks of W elements per Tensix core, and
 each Tensix core normalizes its own shard (`y = x - mean_row(x)`; any per-row reduce + apply has the same structure).
@@ -180,40 +180,55 @@ tile-row, tilize, REDUCE_ROW mean, subtract, untilize, copy back):
 | Mode | W | What `flat_tiles` does | Extra cost |
 |---|---|---|---|
 | `whole` | W % 1024 == 0 | The CBs **are** the shards (`cb_descriptor_from_sharded_tensor`, page = one flat tile): no copy, no staging. Per stick: sum its W / 1024 flat tiles, collapse to one scalar, subtract. | 32 reduce outputs per tile-row instead of 1 |
-| `narrow` | divides 16 (8 or 16; a stick must be a multiple of 16 B) | The shard is S·W contiguous elements = S·W / 1024 flat tiles, read in place, each holding 1024 / W sticks. In a flat tile every stick lies in one row of the 32×32 tile, so `mean = Σ_j x_j @ S_j` (a 0/1 matrix with entries 1/W) puts the means of W flat tiles' 1024 sticks into one tile, and `x_j − mean @ E_j` (E_j = the 0/1 transpose) applies them. Needs S·W % 1024 == 0. | builds the 2W constant tiles S_j / E_j in L1 every launch (~5–10 µs at W = 8 / 16 here) |
+| `narrow` | divides 16 (8 or 16; a stick must be a multiple of 16 B) | The shard is S·W contiguous elements = S·W / 1024 flat tiles, read in place, each holding 1024 / W sticks. In a flat tile every stick lies in one row of the 32×32 tile, so `mean = Σ_j x_j @ S_j` (a 0/1 matrix with entries 1/W) puts the means of W flat tiles' 1024 sticks into one tile, and `x_j − mean @ E_j` (E_j = the 0/1 transpose) applies them. Needs S·W % 1024 == 0. | builds the 2W constant tiles S_j / E_j in L1 every launch (~5–10 µs at W = 8 / 16 on BH p150b; more on WH B0 n150, see below) |
 | `padded` | anything else | Each stick is copied into ceil(W / 1024) flat-tile slots whose tail stays zero (zero-filled once; the same slots always hold the same position). No tilize, no 32-row padding. | (1024 · ceil(W / 1024)) / W times the elements per stick |
 
-**Measured** (BH p150b, 13×10 grid, H / S Tensix cores, median of 3, per-launch latency; full table
-[`report_l1_bh_p150b.md`](report_l1_bh_p150b.md)):
+**Measured** (H / S Tensix cores on both boards, median, per-launch latency; BH p150b 13×10 grid, N = 3,
+[`report_l1_bh_p150b.md`](report_l1_bh_p150b.md); WH B0 n150 8×8 grid, 1000 MHz, N = 5,
+[`report_l1_wh_n150.md`](report_l1_wh_n150.md); both reports hold more cells). † = asserted regime of
+`test_row_major_flat_tiles_l1_regimes` (interleaved A/B, median of 7 trials per variant, both variants
+correctness-checked first; the bound is derived from the value measured on the board the test runs on,
+`perf_test_utils.check_regime`; [1024, 544] is `measure`, logged only). WH B0 n150 parentheses: min–max of that
+test's median over 3 runs (2026-12-01); the BH p150b bound is this table's value.
 
-| Regime | [H, W], S sticks per Tensix core | Tensix cores | tilize_untilize ns | flat_tiles ns | Speedup |
-|---|---|---:|---:|---:|---|
-| helps: 1 stick per Tensix core, `whole` | [32, 4096], S = 1 | 32 | 18 705 | 1 173 | **15.95×** |
-| helps | [64, 8192], S = 1 | 64 | 32 982 | 1 349 | **24.45×** |
-| helps | [256, 4096], S = 4 | 64 | 18 978 | 2 549 | **7.45×** |
-| helps | [512, 2048], S = 8 | 64 | 12 133 | 2 973 | **4.08×** |
-| full tile-row: only the conversion is saved | [2048, 2048], S = 32 | 64 | 13 424 | 9 200 | 1.46× |
-| | [8192, 1024], S = 128 | 64 | 21 644 | 19 385 | 1.12× |
-| helps: narrow sticks, many per Tensix core | [65536, 8], S = 1024 | 64 | 35 472 | 7 721 | **4.59×** |
-| | [32768, 8], S = 512 | 64 | 18 576 | 7 087 | 2.62× |
-| | [131072, 16], S = 2048 | 64 | 69 141 | 16 364 | **4.23×** |
-| does not help *here*: narrow, few sticks (the S_j / E_j build dominates this cheap baseline) | [8192, 8], S = 128 | 64 | 6 057 | 6 649 | **0.91×** |
-| | [8192, 16], S = 128 | 64 | 6 016 | 11 625 | **0.52×** |
-| helps: `padded`, 1 stick per Tensix core | [64, 544], S = 1 | 64 | 5 247 | 1 324 | **3.96×** |
-| | [64, 1056], S = 1 | 64 | 7 618 | 1 584 | **4.81×** |
-| crossover | [1024, 544], S = 16 | 64 | 5 702 | 5 762 | 0.99× |
-| does not help: `padded`, a full tile-row | [2048, 544], S = 32 | 64 | 6 212 | 10 481 | **0.59×** |
-| | [2048, 96], S = 32 | 64 | 3 161 | 10 467 | **0.30×** |
+| Regime | [H, W], S sticks per Tensix core | Tensix cores | BH p150b tilize_untilize ns | BH p150b flat_tiles ns | BH p150b speedup | WH B0 n150 tilize_untilize ns | WH B0 n150 flat_tiles ns | WH B0 n150 speedup |
+|---|---|---:|---:|---:|---|---:|---:|---|
+| helps: 1 stick per Tensix core, `whole` | [32, 4096], S = 1 † | 32 | 18 705 | 1 173 | **15.95×** | 44 586 | 1 870 | **23.84×** (23.53–23.73) |
+| helps | [64, 8192], S = 1 | 64 | 32 982 | 1 349 | **24.45×** | 82 243 | 2 281 | **36.06×** |
+| helps | [256, 4096], S = 4 † | 64 | 18 978 | 2 549 | **7.45×** | 45 127 | 4 340 | **10.40×** (10.39–10.44) |
+| helps | [512, 2048], S = 8 | 64 | 12 133 | 2 973 | **4.08×** | 26 876 | 5 147 | **5.22×** |
+| full tile-row: only the conversion is saved | [2048, 2048], S = 32 † | 64 | 13 424 | 9 200 | 1.46× | 30 448 | 16 604 | 1.83× (1.83–1.84) |
+| | [8192, 1024], S = 128 | 64 | 21 644 | 19 385 | 1.12× | 52 494 | 33 660 | 1.56× |
+| helps: narrow sticks, many per Tensix core | [65536, 8], S = 1024 † | 64 | 35 472 | 7 721 | **4.59×** | 63 045 | 16 692 | **3.78×** (3.78) |
+| | [32768, 8], S = 512 | 64 | 18 576 | 7 087 | 2.62× | 32 512 | 15 692 | 2.07× |
+| | [131072, 16], S = 2048 | 64 | 69 141 | 16 364 | **4.23×** | 124 890 | 34 632 | **3.61×** |
+| | [32768, 16], S = 512 | 64 | 18 609 | 12 507 | 1.49× | 32 557 | 28 324 | 1.15× |
+| does not help *here*: narrow, few sticks (the S_j / E_j build dominates this cheap baseline) | [8192, 8], S = 128 | 64 | 6 057 | 6 649 | **0.91×** | 9 655 | 14 959 | **0.65×** |
+| | [8192, 16], S = 128 † | 64 | 6 016 | 11 625 | **0.52×** | 9 688 | 26 838 | **0.36×** (0.36) |
+| helps: `padded`, 1 stick per Tensix core | [64, 544], S = 1 † | 64 | 5 247 | 1 324 | **3.96×** | 12 959 | 2 052 | **6.32×** (6.20–6.24) |
+| | [64, 1056], S = 1 | 64 | 7 618 | 1 584 | **4.81×** | 21 112 | 2 515 | **8.39×** |
+| | [64, 96], S = 1 | 64 | 2 228 | 1 283 | 1.74× | 3 509 | 1 992 | 1.76× |
+| crossover on BH p150b; still helps on WH B0 n150 | [1024, 544], S = 16 † | 64 | 5 702 | 5 762 | 0.99× | 13 979 | 9 539 | **1.47×** (1.46–1.47) |
+| does not help: `padded`, W = 96, a quarter tile-row | [512, 96], S = 8 | 64 | 2 352 | 3 373 | 0.70× | 3 753 | 5 260 | 0.71× |
+| does not help: `padded`, a full tile-row | [2048, 544], S = 32 | 64 | 6 212 | 10 481 | **0.59×** | 15 201 | 17 558 | **0.87×** |
+| | [2048, 96], S = 32 † | 64 | 3 161 | 10 467 | **0.30×** | 4 765 | 16 502 | **0.29×** (0.29) |
 
-**Reading of the result:**
+**Reading of the result** (same verdicts on both boards except [1024, 544]):
 - **The win is the padding, not the conversion.** At S = 32 (no zero rows) the `whole` mode saves only the
-  tilize / untilize (1.12–1.46×, the same size as the DRAM cases above). At S = 1 the baseline does 32× the work
-  the shard needs and the lever gains 16–24×.
+  tilize / untilize (1.12–1.46× BH p150b, 1.56–1.83× WH B0 n150, the same size as the DRAM cases above). At S = 1
+  the baseline does 32× the work the shard needs and the lever gains 16–24× (BH p150b) / 24–36× (WH B0 n150).
+- **WH B0 n150's gains are larger where the baseline pads most.** Each padded tile's tilize / reduce / untilize
+  costs more ns on WH B0 n150 (1000 MHz), so its baseline grows by more than its `flat_tiles` does (compare the
+  ns columns at S = 1 and at W = 544 / 1056).
 - **`padded` trades row padding for column padding.** A stick of W = 544 in a 1024-element flat tile wastes 47%;
-  the baseline's tile-row wastes (32 − S) / 32. The crossover is near S = 16 at W = 544 and S ≈ 4–8 at W = 96.
+  the baseline's tile-row wastes (32 − S) / 32. The crossover is near S = 16 at W = 544 and S ≈ 4–8 at W = 96 on
+  BH p150b; on WH B0 n150 it lies between S = 16 and 32 at W = 544, and between S = 1 and 8 at W = 96.
 - **`narrow` has a fixed cost per launch** (2W constant tiles built by the reader: one NoC zero-fill plus 32
   stores per tile) and then wins by 32 / W-fold less work per stick; it pays from ~150 sticks per Tensix core at
-  W = 8 and ~300 at W = 16 **in this example**, whose baseline is a cheap single-step reduce. That is not a
+  W = 8 and ~300 at W = 16 on BH p150b **in this example**, whose baseline is a cheap single-step reduce. On WH
+  B0 n150 that per-launch build costs more — `flat_tiles` takes 15.0–16.7 µs at W = 8 and 26.6–34.6 µs at W = 16,
+  nearly flat in S — so it pays only from between 128 and 512 sticks per Tensix core at W = 8 and from ~512 at
+  W = 16. That is not a
   threshold: in a generated per-row reduce + apply op on `WIDTH_SHARDED` / `BLOCK_SHARDED` shards, where the tilize
   path also carries the padding through a cross-core combine, narrow flat tiles won **4.0–21.8×** at 333–10 000 sticks
   of 4–16 elements per Tensix core (BH p150b; 2 048 sticks of 8 on 32 Tensix cores: 145 243 → 11 601 ns), and
@@ -223,10 +238,16 @@ tile-row, tilize, REDUCE_ROW mean, subtract, untilize, copy back):
   way and both variants were 3–5× slower (a 128 KB fill took tens of µs). `Noc::async_write_zeros` +
   `write_zeros_l1_barrier` (a NoC loopback) is what the numbers above use.
 
-## Run the predefined sweep (regenerates `report_wh_n150.md`)
-L1-sharded sweep (regenerates `report_l1_bh_p150b.md`; `RMFT_L1_CELLS="H:W:S,..."` replaces the cells):
+## Run the regimes and the predefined sweeps (regenerate the reports)
+L1-sharded regimes († above; asserted on BH p150b and WH B0 n150, logged on any other board):
 ```bash
-RMFT_SWEEPS=1 RMFT_TRIALS=3 RMFT_L1_REPORT=ttnn/ttnn/operations/examples/row_major_flat_tiles/report_l1_bh_p150b.md \
+scripts/run_safe_pytest.sh --run-all \
+    tests/ttnn/unit_tests/operations/examples/test_row_major_flat_tiles.py::test_row_major_flat_tiles_l1_regimes
+```
+L1-sharded sweep (`RMFT_L1_CELLS="H:W:S,..."` replaces the cells). On WH B0 n150 this regenerates
+`report_l1_wh_n150.md` (N = 5); on BH p150b, `report_l1_bh_p150b.md` was written with `RMFT_TRIALS=3` and that path:
+```bash
+RMFT_SWEEPS=1 RMFT_TRIALS=5 RMFT_L1_REPORT=ttnn/ttnn/operations/examples/row_major_flat_tiles/report_l1_wh_n150.md \
     scripts/run_safe_pytest.sh --run-all \
     tests/ttnn/unit_tests/operations/examples/test_row_major_flat_tiles.py::test_row_major_flat_tiles_l1_device_perf
 ```

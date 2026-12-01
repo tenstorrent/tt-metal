@@ -200,7 +200,9 @@ def test_noc_placement_matrix(device, op, noc, placement):
 # half the measured gain and the measured low less a 10% noise margin, and only logs a gain too small for
 # that bound to reach 1.02x; "does_not_help" asserts at most the measured high plus the margin, never below
 # 1.0x), re-measures once before failing, and only logs on an architecture with no measured number. The line regimes were measured on WH B0 n150 and BH p150b; the full-grid,
-# write-split and swap_columns regimes on BH p150b only, so they log on Wormhole.
+# write-split and swap_columns regimes on BH p150b and on WH B0 n150 (bgd-lab-22, 2026-12-01, min-max of 4 runs).
+# Their verdicts differ by board (`kind` per arch): on WH B0 the write split and the reversed pairing on the
+# DRAM-adjacent columns LOSE on every full-grid copy (0.66-0.89x) - keep reads NoC0 / writes NoC1 everywhere there.
 #
 # Grid: a regime with a fixed Tensix-core count is skipped on a grid that lacks it (a line of N Tensix
 # cores needs N columns and N rows; 65 Tensix cores is the first 5 rows of the 13x10 BH p150b grid). It is
@@ -274,7 +276,7 @@ _NP_REGIMES = {
         _c(GRID, "noc1"),
         _c(GRID, "noc0"),
         "helps",
-        {"bh": 1.21},
+        {"bh": 1.21, "wh": (1.93, 1.94)},
         ((4096, 4096), 1, "dram", "dram"),
     ),
     # Whole grid, input in L1, writes to DRAM: the NoC1 write stream (277 GB/s) is below the DRAM ceiling,
@@ -284,8 +286,8 @@ _NP_REGIMES = {
         16,
         _c(GRID, "noc0"),
         _c(GRID, "noc0", 4),
-        "helps",
-        {"bh": 1.10},
+        {"bh": "helps", "wh": "does_not_help"},
+        {"bh": 1.10, "wh": (0.87, 0.89)},
         ((2048, 4096), 1, "l1", "dram"),
     ),
     # Whole grid, 32 MB DRAM -> DRAM: the unsplit copy is already at the DRAM ceiling (~390 GB/s). BH 1.01-1.02x
@@ -295,7 +297,7 @@ _NP_REGIMES = {
         _c(GRID, "noc0"),
         _c(GRID, "noc0", 2),
         "does_not_help",
-        {"bh": (1.01, 1.02)},
+        {"bh": (1.01, 1.02), "wh": 0.66},
         ((4096, 4096), 1, "dram", "dram"),
     ),
     # Whole grid, writes to L1: the NoC is the bound and both NoCs already carry one stream each. BH 0.88x
@@ -305,7 +307,7 @@ _NP_REGIMES = {
         _c(GRID, "noc0"),
         _c(GRID, "noc0", 2),
         "does_not_help",
-        {"bh": 0.88},
+        {"bh": 0.88, "wh": (0.72, 0.73)},
         ((2048, 4096), 1, "dram", "l1"),
     ),
     # Row of 8 Tensix cores, DRAM -> DRAM: far from the DRAM ceiling, half the writes join the reads on NoC0.
@@ -316,7 +318,7 @@ _NP_REGIMES = {
         _c("row", "noc0"),
         _c("row", "noc0", 2),
         "does_not_help",
-        {"bh": (0.78, 0.81)},
+        {"bh": (0.78, 0.81), "wh": 0.47},
         _LINE_SETUP,
     ),
     # swap_columns=3: the 3 worker columns nearest the DRAM column next to bank 0 (queried from the device)
@@ -327,8 +329,8 @@ _NP_REGIMES = {
         16,
         _c(GRID, "noc0"),
         _c(GRID, "noc0", swap_columns=3),
-        "helps",
-        {"bh": 1.15},
+        {"bh": "helps", "wh": "does_not_help"},
+        {"bh": 1.15, "wh": 0.86},
         ((1024, 2048), 1, "dram", "dram"),
     ),
     # Same lever, partial grid: 65 Tensix cores (the first 5 rows of the 13x10 grid), 64 MB read+write,
@@ -349,8 +351,8 @@ _NP_REGIMES = {
         64,
         _c(GRID, "noc0"),
         _c(GRID, "noc0", swap_columns=3),
-        "helps",
-        {"bh": 1.07},
+        {"bh": "helps", "wh": "does_not_help"},
+        {"bh": 1.07, "wh": (0.82, 0.83)},
         ((2048, 4096), 1, "dram", "dram"),
     ),
     # Same lever, whole grid, 176 MB read+write at 16 pages per barrier: the copy sits at the DRAM ceiling
@@ -361,7 +363,7 @@ _NP_REGIMES = {
         _c(GRID, "noc0"),
         _c(GRID, "noc0", swap_columns=3),
         "does_not_help",
-        {"bh": 1.01},
+        {"bh": 1.01, "wh": 0.86},
         ((10752, 4096), 1, "dram", "dram"),
     ),
     # Same lever, whole grid, 34 MB read+write, 1 page per barrier: latency-bound. BH 1.00x
@@ -371,7 +373,7 @@ _NP_REGIMES = {
         _c(GRID, "noc0"),
         _c(GRID, "noc0", swap_columns=3),
         "does_not_help",
-        {"bh": 1.00},
+        {"bh": 1.00, "wh": 0.87},
         ((2048, 4096), 1, "dram", "dram"),
     ),
 }

@@ -43,6 +43,8 @@ from ttnn.operations.examples.bank_stagger import (
 
 from loguru import logger
 
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import alternating_samples, check_regime
+
 TILE = 32
 
 # Cases are (H, W, chunk_wt, src) with src "ws" (DRAM width-sharded, one shard per bank) or
@@ -210,3 +212,59 @@ def test_bank_stagger_device_perf(device):
     logger.info("\n" + text)
     if REPORT_PATH:
         Path(REPORT_PATH).write_text(text + "\n")
+
+
+# ---------------------------------------------------------------------------------------
+# Regimes (asserted on the architecture they were measured on, logged elsewhere; `perf_test_utils.check_regime`).
+# Defined the same way on every board, sized like the auto cases: "ws" = width-sharded, one shard per DRAM bank,
+# `rows` tile-rows per Tensix core on the whole grid, `chunk` tiles per block (blocks per Tensix core = banks x rows);
+# "il" = interleaved, one tile-row per Tensix core, W = 512. Timing: this file's `_measure_ns`, alternated.
+# "bh": BH p300c 11x10 and BH p150b 12x10 (8 banks; min-max of the two boards, README); "wh": WH B0 n150 8x8,
+# 12 banks, bgd-lab-22, 2026-12-01, min-max of three runs of this test. Same verdicts on both archs: the staggered
+# block order pays on width-sharded sources with 12 banks too.
+# ---------------------------------------------------------------------------------------
+
+_REGIME_TRIALS = 5
+
+# (id, src, rows, chunk, lever variant, kind, measured)
+_REGIMES = [
+    ("helps_stagger_ws_256B_1row", "ws", 1, 4, "stagger", "helps", {"bh": (1.32, 1.33), "wh": (1.28, 1.29)}),
+    ("helps_stagger_ws_1024B_1row", "ws", 1, 16, "stagger", "helps", {"bh": (1.16, 1.19), "wh": (1.15, 1.16)}),
+    ("helps_stagger_ws_256B_2rows", "ws", 2, 4, "stagger", "helps", {"bh": 1.19, "wh": (1.15, 1.16)}),
+    ("does_not_help_rows_ws_256B_1row", "ws", 1, 4, "rows", "does_not_help", {"bh": (0.99, 1.01), "wh": (0.98, 0.99)}),
+    (
+        "does_not_help_stagger_il_height",
+        "il",
+        1,
+        16,
+        "stagger",
+        "does_not_help",
+        {"bh": (0.99, 1.00), "wh": (1.00, 1.01)},
+    ),
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_bank_stagger_regimes(device, regime):
+    """none vs the lever, both checked bit-exact, then alternated `_measure_ns` trials; verdict from check_regime."""
+    rid, src, rows, chunk, lever_v, kind, measured = regime
+    grid = device.compute_with_storage_grid_size()
+    n, nb = grid.x * grid.y, num_dram_banks(device)
+    h, w = (TILE * rows * n, nb * TILE * chunk) if src == "ws" else (TILE * n, 512)
+    torch_input, tt_input = _make_input(device, h, w, src)
+    runners = {v: (lambda v=v: bank_stagger(tt_input, **VARIANTS[v], chunk_wt=chunk)) for v in ("none", lever_v)}
+    for v, run in runners.items():
+        assert torch.equal(ttnn.to_torch(run()), torch_input), f"{rid} {v}: mismatch"
+
+    def measure():
+        samples = alternating_samples(runners, lambda f: _measure_ns(device, f), trials=_REGIME_TRIALS, warmup=N_WARMUP)
+        return samples["none"], samples[lever_v]
+
+    check_regime(
+        device,
+        rid,
+        kind,
+        measured,
+        measure,
+        detail=f"[{h}, {w}] {src}, {2 * TILE * chunk} B reads, none -> {lever_v} on {n} Tensix cores, {nb} banks",
+    )

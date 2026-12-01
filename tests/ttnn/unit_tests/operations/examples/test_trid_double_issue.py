@@ -40,7 +40,7 @@ from ttnn.operations.examples.trid_double_issue import trid_double_issue, VARIAN
 
 from loguru import logger
 
-from tests.ttnn.unit_tests.operations.examples.perf_test_utils import read_kernel_ns
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import alternating_samples, check_regime, read_kernel_ns
 
 TILE = 32
 _DTYPES = {"bfloat8_b": ttnn.bfloat8_b, "bfloat16": ttnn.bfloat16, "float32": ttnn.float32}
@@ -228,3 +228,53 @@ def test_trid_double_issue_device_perf(device):
             )
         lines.append("")
     logger.info("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------------------
+# Regimes (asserted on the architecture they were measured on, logged elsewhere; `perf_test_utils.check_regime`).
+# One Tensix core, bf16 [512, 512] identity copy, CB fixed at 6 blocks: the strongest non-trid reader
+# (`full_barrier`, ahead = 3 blocks issued before one barrier) vs `trid` at the given depth. Timing: this file's
+# `_measure_ns` (5 warmup + 10 averaged launches per trial), alternated. "bh": BH p150b 12x10 and BH bh-50
+# (min-max of the two boards, README); "wh": WH B0 n150, bgd-lab-22, 2026-12-01, min-max of three runs of this
+# test. Same direction on WH, about half the gain: WH's DRAM read latency hides behind fewer blocks in flight.
+# ---------------------------------------------------------------------------------------
+
+_REGIME_TRIALS = 5
+_REGIME_AHEAD = 3
+
+# (id, block, num_trids, kind, measured)
+_REGIMES = [
+    ("helps_block1_trid4", 1, 4, "helps", {"bh": 1.54, "wh": 1.29}),
+    ("helps_block2_trid4", 2, 4, "helps", {"bh": (1.63, 1.64), "wh": 1.19}),
+    ("helps_block4_trid3", 4, 3, "helps", {"bh": (1.36, 1.37), "wh": 1.09}),
+    ("measure_block16_trid2", 16, 2, "measure", {"bh": (1.11, 1.13), "wh": 1.06}),
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_trid_double_issue_regimes(device, regime):
+    """full_barrier ahead=3 vs trid, alternated `_measure_ns` trials; verdict from check_regime.
+    Correctness of both readers: test_trid_double_issue_correctness / _strong_baseline_correctness."""
+    rid, block, trids, kind, measured = regime
+    tt_input = _make_input(device, ttnn.bfloat16)
+
+    def runner(variant, **kw):
+        return lambda: trid_double_issue(tt_input, variant=variant, block=block, cb_blocks=6, num_cores=1, **kw)
+
+    runners = {
+        "base": runner("full_barrier", num_trids=2, ahead=_REGIME_AHEAD),
+        "trid": runner("trid_double_issue", num_trids=trids),
+    }
+
+    def measure():
+        samples = alternating_samples(runners, lambda f: _measure_ns(device, f), trials=_REGIME_TRIALS)
+        return samples["base"], samples["trid"]
+
+    check_regime(
+        device,
+        rid,
+        kind,
+        measured,
+        measure,
+        detail=f"[512, 512] bf16, 1 Tensix core, block {block} tiles, full_barrier ahead={_REGIME_AHEAD} -> trid x{trids}",
+    )

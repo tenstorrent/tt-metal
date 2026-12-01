@@ -2,7 +2,7 @@
 
 **Problem type:** cross-core communication  ·  **Concept(s):** Tensix-to-Tensix transfer topology and reduction work distribution
 **First profiled on:** `bgd-lab-t3003-special-mstaletovic-for-reservation-40918` · Wormhole B0 · 1000 MHz · 2026-07-10 · `5f0ad060667`
-**Measured on:** WH B0 n150 (regimes, 2026-10-12) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19) · BH p150b 13×10 grid (`bh-50-special-adamjanovic-for-reservation-143315`, AICLK 1350 MHz, 2026-10-26: flush-before-signal lever, large-payload boundary)
+**Measured on:** WH B0 n150 (regimes, 2026-10-12) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19) · BH p150b 13×10 grid (`bh-50-special-adamjanovic-for-reservation-143315`, AICLK 1350 MHz, 2026-10-26: flush-before-signal lever, large-payload boundary) · WH B0 n150 flush and large-payload regimes (`bgd-lab-22-special-adamjanovic-for-reservation-180289`, 2026-12-01, min–max of 4 runs)
 
 > Reading order: [`../master.md`](../master.md) → **this file** → run the CLI, and read the code only if you need to.
 
@@ -223,21 +223,22 @@ all of the following hold:
    `noc_async_write_barrier()` once at kernel end (`retire_writes_at_exit()`). The flush variants pass
    under `--dev` (watcher NoC sanitizer) at 1 and 32 tiles per Tensix core with kernel-iters 10.
 
-**Measured** (BH p150b `bh-50`, AICLK 1350 MHz, kernel-iters 1, interleaved A/B, median of 11). Barrier
-twin → flush twin, ns per all-reduce:
+**Measured** (BH p150b `bh-50`, AICLK 1350 MHz, kernel-iters 1, interleaved A/B, median of 11; WH B0 n150 column:
+the flush regimes only, same settings, `bgd-lab-22`, min–max of 4 runs). Barrier twin → flush twin, ns per
+all-reduce:
 
-| Group (members) | Tiles per Tensix core | pull: barrier → flush | push: barrier → flush |
-|---|---:|---|---|
-| `1x8` (8), 1 group | 1 | 1 611 → 1 504 ns **1.07×** | 1 493 → 1 260 ns **1.19×** |
-| | 6 | 2 307 → 2 201 ns **1.05×** | 2 596 → 2 381 ns **1.09×** |
-| | 32 | 11 041 → 11 068 ns **1.00×** | 8 397 → 8 218 ns **1.02×** |
-| `1x13` whole row (13), 1 group | 1 | 1 901 → 1 801 ns **1.06×** | 1 748 → 1 506 ns **1.16×** |
-| | 6 | 3 273 → 3 173 ns **1.03×** | 3 523 → 3 309 ns **1.07×** |
-| | 32 | 17 389 → 17 400 ns **1.00×** | 12 799 → 12 585 ns **1.02×** |
-| `2x13` two rows (26), 1 group | 1 | 2 680 → 2 502 ns **1.07×** | 2 577 → 2 255 ns **1.14×** |
-| | 6 | 4 055 → 3 893 ns **1.04×** | 4 053 → 3 774 ns **1.07×** |
-| | 32 | 27 045 → 27 758 ns **0.97×** (pull noisy) | 13 883 → 13 553 ns **1.02×** |
-| `1x4` (4), 1 group | 1 | 1 366 → 1 265 ns **1.08×** | 1 316 → 1 084 ns **1.21×** |
+| Group (members) | Tiles per Tensix core | BH p150b pull: barrier → flush | BH p150b push: barrier → flush | WH B0 n150 pull / push |
+|---|---:|---|---|---|
+| `1x8` (8), 1 group | 1 | 1 611 → 1 504 ns **1.07×** | 1 493 → 1 260 ns **1.19×** | **1.04–1.05×** / **1.07×** |
+| | 6 | 2 307 → 2 201 ns **1.05×** | 2 596 → 2 381 ns **1.09×** | not measured / **1.04–1.05×** |
+| | 32 | 11 041 → 11 068 ns **1.00×** | 8 397 → 8 218 ns **1.02×** | **1.00–1.09×** / **1.01×** (null) |
+| `1x13` whole row (13), 1 group | 1 | 1 901 → 1 801 ns **1.06×** | 1 748 → 1 506 ns **1.16×** | does not fit 8×8 |
+| | 6 | 3 273 → 3 173 ns **1.03×** | 3 523 → 3 309 ns **1.07×** | does not fit 8×8 |
+| | 32 | 17 389 → 17 400 ns **1.00×** | 12 799 → 12 585 ns **1.02×** | does not fit 8×8 |
+| `2x13` two rows (26), 1 group | 1 | 2 680 → 2 502 ns **1.07×** | 2 577 → 2 255 ns **1.14×** | does not fit 8×8 |
+| | 6 | 4 055 → 3 893 ns **1.04×** | 4 053 → 3 774 ns **1.07×** | does not fit 8×8 |
+| | 32 | 27 045 → 27 758 ns **0.97×** (pull noisy) | 13 883 → 13 553 ns **1.02×** | does not fit 8×8 |
+| `1x4` (4), 1 group | 1 | 1 366 → 1 265 ns **1.08×** | 1 316 → 1 084 ns **1.21×** | not measured |
 
 The full table, which also covers `10x1` and every shape packed across the whole grid, is in
 [`report.md`](report.md). **Reading:** the saving is a nearly constant amount per fenced signal, about
@@ -249,6 +250,9 @@ Packed across the grid the range is pull 1.02–1.15× and push 1.01–1.18×, w
 (4–26 members) does not change this. By 32 tiles per Tensix core the lever is a null (0.97–1.05×). The lever has no L1 cost and no
 correctness cost under the conditions above. Use it whenever the data write and the signal share a
 NoC, VC and destination; expect it to matter only when the all-reduce is a few microseconds.
+**The gain is smaller on WH B0 n150** (`1x8`): push 1.07× at 1 tile and 1.04–1.05× at 6 tiles (BH p150b 1.19× /
+1.09×), pull 1.04–1.05× at 1 tile (BH p150b 1.07×), and a null at 32 tiles (push 1.01×, pull 1.00–1.09×).
+Those WH gains are below the regimes' ~1.12× assert floor, so the WH helps regimes log.
 
 ## Large payloads - where root reduction catches up
 
@@ -284,6 +288,10 @@ At kernel-iters 1 (latency) with the push form added, isolated groups (root → 
 1.04× | **1.35×**; `10x1` 16 tiles 0.78× | **1.19×**; `2x8` 32 tiles 1.36× | **2.21×**; `2x13` 16 tiles
 1.58× | **2.14×**; `4x4` 32 tiles **3.67×** | 2.85×; `5x6` 16 tiles **4.13×** | 3.38×. The full
 tables are in [`report.md`](report.md).
+
+WH B0 n150 (regimes only, `bgd-lab-22`, 2026-12-01, min–max of 4 runs): `4x4` 32 tiles, 1 group, root → pull at
+kernel-iters 10 **4.57–4.67×** (BH p150b 4.04×); `1x8` 32 tiles, 1 group, root → push at kernel-iters 1 **1.40×**
+(BH p150b 1.30×). The rest of this sweep is BH p150b only.
 
 **Reconciling with "gone by 32 tiles per core":**
 - **It holds only for the pull form on 1-D lines.** On `1x8` packed 10 groups to a grid, pull
@@ -512,8 +520,9 @@ both boards (spread up to ~25% on WH B0, ~30% on BH p150b); the root times are s
 
 Reproduce. Each regime asserts against a bound derived from the speedup measured on the running
 architecture (`perf_test_utils.regime_bound`, with one confirmation re-measure). The first three were
-measured on WH B0 n150 and BH p150b; the large-payload and flush regimes on BH p150b only, so on
-Wormhole they are logged, not asserted. A regime whose group shape × group count does not fit the
+measured on WH B0 n150 and BH p150b; the large-payload and flush regimes on BH p150b and, on 2026-12-01,
+on WH B0 n150 too (`helps_4x4_x1group_32tiles`, `helps_1x8_x1group_32tiles_push`, and the five `1x8` flush
+regimes; the WH flush gains are small enough that those helps regimes log, not assert). A regime whose group shape × group count does not fit the
 grid (`1x8` × 8 and `1x4` × 16 need 8×8, the whole-row ones a line of ≥ 10 Tensix cores) is skipped:
 ```bash
 scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/test_tensix_all_reduce.py -k regimes

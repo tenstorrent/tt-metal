@@ -270,25 +270,25 @@ _REGIME_CASES = [
     pytest.param(
         ("window", None, 128, 2, 32, "oneshot_mcast"),
         "helps",
-        {"bh": (1.19, 1.22)},
+        {"bh": (1.19, 1.22), "wh": 1.12},
         id="window_helps_fullgrid_w128_r050",
     ),  # BH 1.20x (regime), 1.21x [1.19-1.22] (sweep)
     pytest.param(
         ("window", None, 8, 8, 32, "oneshot_mcast"),
         "does_not_help",
-        {"bh": (0.99, 1.00)},
+        {"bh": (0.99, 1.00), "wh": (0.98, 1.00)},
         id="window_does_not_help_fullgrid_w8_r0125",
     ),  # BH 1.00x (regime), 0.99x (sweep)
     pytest.param(
         ("window", 32, 128, 8, 32, "oneshot_mcast"),
         "does_not_help",
-        {"bh": (0.96, 1.00)},
+        {"bh": (0.96, 1.00), "wh": 1.06},
         id="window_does_not_help_32cores_w128_r0125",
     ),  # BH 1.00x (regime), 0.96x (sweep)
     pytest.param(
         ("window", None, 32, 2, 1, "lockstep_mcast"),
         "does_not_help",
-        {"bh": 0.88},
+        {"bh": 0.88, "wh": 0.87},
         id="window_does_not_help_lockstep_chunk1",
     ),  # BH 0.88x
 ]

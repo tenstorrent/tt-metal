@@ -2,7 +2,7 @@
 
 **Problem type:** redundant reads  ·  **Concept(s):** redundant-DRAM-read elimination via NoC multicast — (1) a streamed shared input, chunk by chunk with a handshake (the `mcast_pipe` helper); (2) a one-shot broadcast of a small window every Tensix core keeps resident in L1 ([second situation](#second-situation--a-resident-window-one-shot-broadcast))
 **First profiled on:** `bh-qb-11-special-dnijemcevic-for-reservation-42432` · BH P150 · 2026-07-13
-**Measured on:** WH B0 n150 (regimes + chunk sweep, 2026-10-12) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19) · BH p150b 13×10 grid (`bh-50-special-adamjanovic-for-reservation-143315`, 2026-10-30: streamed re-measure + resident window)
+**Measured on:** WH B0 n150 (regimes + chunk sweep, 2026-10-12) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19) · BH p150b 13×10 grid (`bh-50-special-adamjanovic-for-reservation-143315`, 2026-10-30: streamed re-measure + resident window) · WH B0 n150 resident-window regimes (`bgd-lab-22-special-adamjanovic-for-reservation-180289`, 8×8 = 64 Tensix cores, 2026-12-01, min–max of 4 runs)
 
 > Reading order: [`../master.md`](../master.md) → **this file** → run the CLI, and read the code only if you need to.
 
@@ -219,28 +219,31 @@ python -m ttnn.operations.examples.shared_input_reuse --window [--cores 16,32,64
 | `--variants` | all three | the first one is the baseline |
 | `--repeats` / `--trials` | 3 / 3 | DRAM placements per point / interleaved windows (× 5 launches) per placement |
 
-### Measured result — BH p150b, 13×10 = 130 Tensix cores
+### Measured result — BH p150b, 13×10 = 130 Tensix cores (WH B0 n150 regimes alongside)
 `bh-50-special-adamjanovic-for-reservation-143315`, 2026-10-30; median over 3 DRAM placements × 3 × 5 launches
-(regimes: 10 × 5). Full sweep in [`report.md`](report.md). The regime rows are asserted on Blackhole only (no
-Wormhole number), against bounds derived from these speedups as above; the 32-Tensix-core regime skips on a grid
-with fewer Tensix cores.
+(regimes: 10 × 5). Full sweep in [`report.md`](report.md). The regime rows are asserted on both boards, against
+bounds derived from each board's own speedup as above (a gain of up to ~1.12× only logs, so the WH B0 n150 helps
+row logs); the 32-Tensix-core regime skips on a grid with fewer
+Tensix cores. WH B0 n150: the regime rows only (`bgd-lab-22`, 2026-12-01, min–max of 4 runs), on 64 Tensix cores
+(8×8) where the BH p150b row says 130, with the same tile-rows per Tensix core, so the same r and about half the x bytes.
 
-| Regime | Tensix cores · window · x | r | `per_core` → `oneshot_mcast` |
-|---|---|---|---|
-| **Helps** (regime) | 130 · 128 tiles (256 KB) · 65 MiB | 0.5 | 437 387 → 364 948 ns **1.20×** |
-| **Helps** | 130 · 128 tiles · 32.5 MiB | 1.0 | 271 336 → 179 437 ns **1.51×** |
-| **Helps** | 130 · 32 tiles (64 KB) · 16 MiB | 0.5 | 111 065 → 91 589 ns **1.21×** |
-| **Helps** | 64 · 128 tiles · 16 MiB | 1.0 | 139 440 → 103 124 ns **1.35×** |
-| **Helps** | 32 · 128 tiles · 16 MiB | 0.5 | 130 046 → 110 874 ns **1.17×** |
-| **Helps** | 16 · 256 tiles (512 KB) · 16 MiB | 0.5 | 187 858 → 152 786 ns **1.23×** |
-| **Does not help** (regime) | 130 · 8 tiles (16 KB) · 16 MiB | 0.125 | 92 383 → 92 609 ns **1.00×** |
-| **Does not help** (regime) | 32 · 128 tiles · 64 MiB | 0.125 | 442 016 → 442 592 ns **1.00×** (sweep 0.96×) |
-| **Does not help** | 130 · 32 tiles · 64 MiB | 0.125 | 373 774 → 358 502 ns **1.04×** |
-| **Does not help** | 64 · 1 tile (2 KB) · 16 MiB | 0.008 | 93 771 → 97 776 ns **0.96×** |
-| **Does not help** (regime, `lockstep_mcast`, 1-tile chunks) | 130 · 32 tiles · 16 MiB | 0.5 | 124 342 → 141 805 ns **0.88×** |
+| Regime | Tensix cores · window · x (BH p150b) | r | BH p150b: `per_core` → `oneshot_mcast` | WH B0 n150 |
+|---|---|---|---|---|
+| **Helps** (regime) | 130 · 128 tiles (256 KB) · 65 MiB | 0.5 | 437 387 → 364 948 ns **1.20×** | 64 · 32 MiB: **1.12×** |
+| **Helps** | 130 · 128 tiles · 32.5 MiB | 1.0 | 271 336 → 179 437 ns **1.51×** | not measured |
+| **Helps** | 130 · 32 tiles (64 KB) · 16 MiB | 0.5 | 111 065 → 91 589 ns **1.21×** | not measured |
+| **Helps** | 64 · 128 tiles · 16 MiB | 1.0 | 139 440 → 103 124 ns **1.35×** | not measured |
+| **Helps** | 32 · 128 tiles · 16 MiB | 0.5 | 130 046 → 110 874 ns **1.17×** | not measured |
+| **Helps** | 16 · 256 tiles (512 KB) · 16 MiB | 0.5 | 187 858 → 152 786 ns **1.23×** | not measured |
+| **Does not help** (regime) | 130 · 8 tiles (16 KB) · 16 MiB | 0.125 | 92 383 → 92 609 ns **1.00×** | 64 · 8 MiB: **0.98–1.00×** |
+| **Does not help** (regime) | 32 · 128 tiles · 64 MiB | 0.125 | 442 016 → 442 592 ns **1.00×** (sweep 0.96×) | 32 · 64 MiB: **1.06×** |
+| **Does not help** | 130 · 32 tiles · 64 MiB | 0.125 | 373 774 → 358 502 ns **1.04×** | not measured |
+| **Does not help** | 64 · 1 tile (2 KB) · 16 MiB | 0.008 | 93 771 → 97 776 ns **0.96×** | not measured |
+| **Does not help** (regime, `lockstep_mcast`, 1-tile chunks) | 130 · 32 tiles · 16 MiB | 0.5 | 124 342 → 141 805 ns **0.88×** | 64 · 8 MiB: **0.87×** |
 
 **Rule:** broadcast the window once when it is at least half of each Tensix core's own x bytes (r ≥ 0.5):
-1.21–1.51× on the full grid, 1.06–1.35× on 16–64 Tensix cores. At r ≤ 0.125 it gains nothing (0.96–1.07×,
+1.21–1.51× on the full grid, 1.06–1.35× on 16–64 Tensix cores (BH p150b); 1.12× at r = 0.5 on the full WH B0 n150
+grid (64 Tensix cores; BH p150b 1.19–1.22× on 130), where the three does-not-help regimes measure 0.87–1.06×. At r ≤ 0.125 it gains nothing (0.96–1.07×,
 whatever the core count), and windows ≤ 16 KB (8 tiles) never gain on ≥ 64 Tensix cores (0.96–1.03×). Use
 large chunks; never add a per-chunk handshake.
 

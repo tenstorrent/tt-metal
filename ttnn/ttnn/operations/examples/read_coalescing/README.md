@@ -1,5 +1,7 @@
 # Read coalescing
 
+**Measured on:** BH (`bh-50-special-dstoiljkovic-for-reservation-133375`, 11×10 grid, 104 Tensix cores, 8 DRAM banks, 2026-10-13, [report.md](report.md)) · WH B0 n150 (`bgd-lab-22-special-adamjanovic-for-reservation-180289`, 8×8 grid, 60 Tensix cores, 12 DRAM banks, 2026-12-01, [report_wh_n150.md](report_wh_n150.md); regimes: min–max of 3 runs)
+
 **Difficulty:** T2. **Focus:** replace 32 small row reads with one wide read call
 when the source bytes are physically contiguous. The example copies a bf16
 ROW_MAJOR tensor from width-sharded DRAM to interleaved DRAM, preserving its
@@ -21,10 +23,34 @@ For bf16 **3328×512**, 128 B per shard row, on Blackhole with 104 active cores:
 | 88.308 µs | 27.256 µs | 22.657 µs |
 | 1.00× | 3.24× | 3.90× |
 
-Coalescing is the primary win. Affinity adds **1.20×** here, but makes two longer
+On BH, coalescing is the primary win. Affinity adds **1.20×** here, but makes two longer
 cases slower than coalescing alone. Measure both switches independently on your
 shape. These are within-timer-cluster spans; [report.md](report.md) explains the
 board's timer limitation and lists all four arms across the complete sweep.
+
+### WH B0 n150: bank affinity is the lever
+
+WH B0 n150 runs 60 Tensix cores (5 per DRAM bank × 12 banks; the other 4 Tensix
+cores of the 8×8 grid are unused), so the matching shape is bf16 **1920×768**:
+128 B per shard row, twelve 1920×64 shards, 12 blocks (48 KiB) per Tensix core.
+Median of 7 trials × 10 launches; all six shapes in [report_wh_n150.md](report_wh_n150.md).
+
+| Baseline | Coalescing | Affinity | Coalescing + affinity |
+|---:|---:|---:|---:|
+| 69.142 µs | 62.588 µs | 47.601 µs | 42.754 µs |
+| 1.00× | 1.11× | 1.45× | 1.62× |
+
+**The verdict differs by board.** On BH the reader is issue-bound on small rows:
+coalescing is the lever (128 B rows **3.24–3.66×**) and affinity is secondary.
+On WH B0 n150 coalescing alone gains **1.10–1.21×** in the regimes (1.01× at
+256 B rows, 1 block-row, in the sweep) and bank affinity is the lever
+(**1.44–1.55×** on 128 B and 256 B rows); both together give **1.61–1.64×** on
+128 B rows. Affinity added after coalescing pays on WH B0 n150
+(**1.28–1.30×**, 128 B rows, 2 block-rows per Tensix core) where BH loses
+(**0.91×**). Consistent with WH's cheaper small reads (32 B NoC flit, 32 B DRAM
+alignment, and a 1000 MHz clock that makes the per-call issue cost a smaller
+share); not isolated. Both switches together are the fastest arm in 5 of the 6
+WH B0 n150 shapes (at 3840×1536, affinity alone is 1.46× vs both 1.44×).
 
 ## Independent compile-time switches
 
@@ -137,7 +163,35 @@ have the same maximum of `ceil(R / G)` blocks per core: the baseline divides
 The benchmark prints `affinity_ns / both_ns` to show what coalescing adds after
 affinity, and `coalesce_ns / both_ns` to show what affinity adds after coalescing.
 Values above 1 mean improvement. Do not multiply independent speedups.
-See [report.md](report.md) for the measured copy results.
+See [report.md](report.md) (BH) and [report_wh_n150.md](report_wh_n150.md)
+(WH B0 n150) for the measured copy results.
+
+## When it helps / when it does not
+
+`test_read_coalescing_regimes` defines each regime the same way on every board:
+one width shard per DRAM bank, `(grid // banks) * banks` Tensix cores, and 1 or 2
+block-rows (32-row blocks per bank) per Tensix core. So the shapes follow the board:
+128 B rows are 3328×512 on BH and 1920×768 on WH B0 n150 at 1 block-row.
+Speedup = baseline ns / lever ns.
+
+| Regime (baseline → lever) | BH · 104 Tensix cores, 8 DRAM banks | WH B0 n150 · 60 Tensix cores, 12 DRAM banks |
+|---|---:|---:|
+| 128 B rows, 1 block-row: `none` → `coalesce` | **3.24×** | 1.10–1.11× |
+| 128 B rows, 2 block-rows: `none` → `coalesce` | **3.66×** | 1.19× |
+| 256 B rows, 1 / 2 block-rows: `none` → `coalesce` (sweep) | 2.04× / 2.19× | 1.01× / 1.18× |
+| 1024 B rows, 1 block-row: `none` → `coalesce` | 1.11× (does not help) | **1.21× (helps)** |
+| 128 B rows, 1 block-row: `none` → `affinity` | 1.47× | **1.44–1.46×** |
+| 256 B rows, 1 block-row: `none` → `affinity` | 1.48× | **1.53–1.55×** |
+| 128 B rows, 1 block-row: `none` → `both` | **3.90×** | **1.61–1.64×** |
+| Affinity after coalescing, 128 B rows, 2 block-rows: `coalesce` → `both` | 0.91× (loses) | **1.28–1.30× (helps)** |
+
+Two regimes flip verdict per board (`kind` is per architecture in the test):
+1024 B-row coalescing and affinity added after coalescing. A measured gain
+below ~1.12× is logged, not asserted (`perf_test_utils.regime_bound`).
+
+```bash
+scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/test_read_coalescing.py::test_read_coalescing_regimes
+```
 
 ## Run
 

@@ -203,6 +203,27 @@ def interleaved_ns(device, runners, *, trials, launches=1, warmup=2, per_launch_
     return samples
 
 
+def alternating_samples(runners, measure_one, *, trials, warmup=0):
+    """Samples from an example's OWN timing function, for an example that does not use `interleaved_ns`
+    (e.g. a timer-cluster span, or per-call warmup): `measure_one(run_fn)` returns one trial's ns.
+
+    The arms alternate within every trial and the first arm rotates trial by trial, so drift and a fixed
+    launch order hit every arm alike. Returns {name: [ns per trial]} - the shape `check_regime`'s
+    `measure` callable needs."""
+    names = list(runners)
+    for name in names:
+        for _ in range(warmup):
+            runners[name]()
+    samples = {name: [] for name in names}
+    for trial in range(trials):
+        order = names[trial % len(names) :] + names[: trial % len(names)]
+        for name in order:
+            ns = measure_one(runners[name])
+            assert ns is not None, f"device profiler produced no duration for {name} (profiler-enabled build?)"
+            samples[name].append(ns)
+    return samples
+
+
 def spread(values):
     """'median [min-max]' of a sample list, for log lines."""
     return f"{statistics.median(values):.1f} [{min(values):.1f}-{max(values):.1f}]"
@@ -220,9 +241,28 @@ def _as_range(value):
     return float(value), float(value)
 
 
+def kind_on(kind, arch):
+    """The regime kind that applies on `arch`.
+
+    `kind` is one of KINDS, or a dict {arch key: kind} for a regime whose verdict differs between
+    boards (e.g. {"bh": "helps", "wh": "does_not_help"}: the lever pays on Blackhole and loses on
+    Wormhole B0). An architecture missing from the dict is "measure" (logged, not asserted)."""
+    if isinstance(kind, dict):
+        return kind.get(arch, "measure")
+    return kind
+
+
+def kind_label(kind):
+    """Printable form of `kind` for log lines and test ids: "helps", or "bh:helps,wh:does_not_help"."""
+    if isinstance(kind, dict):
+        return ",".join(f"{a}:{k}" for a, k in sorted(kind.items()))
+    return kind
+
+
 def regime_bound(kind, measured, arch):
     """Bound a regime is asserted against on `arch`, derived from the speedup measured there.
 
+    `kind` is one of KINDS or a per-arch dict (see `kind_on`).
     `measured` maps an arch key ("wh", "bh") to the speedup (baseline ns / lever ns) measured on
     that architecture: a number, or a (low, high) pair when repeated runs gave a range.
 
@@ -235,8 +275,9 @@ def regime_bound(kind, measured, arch):
                      gain under ~1.12x cannot be told from flat at this noise level).
       does_not_help  speedup <= max(1.0, high * (1 + NOISE_MARGIN)): a measured loss must stay a
                      non-gain, a measured null may wander up by the noise margin.
-      measure        never asserted (the verdict differs between boards, or sits on the edge).
+      measure        never asserted (the verdict sits on the edge, or was not measured on `arch`).
     """
+    kind = kind_on(kind, arch)
     if kind not in KINDS:
         raise ValueError(f"unknown regime kind {kind!r}; expected one of {KINDS}")
     if kind == "measure":
@@ -261,7 +302,8 @@ def check_regime(device, name, kind, measured, measure, *, detail=""):
     """Measure one regime and assert its direction on the architectures it was measured on.
 
     name      regime id, used in the log line and the failure message.
-    kind      "helps" | "does_not_help" | "measure".
+    kind      "helps" | "does_not_help" | "measure", or a per-arch dict {"bh": "helps", "wh": "does_not_help"}
+              for a verdict that differs between boards (see `kind_on`).
     measured  {arch key: speedup measured on that arch}, e.g. {"wh": 6.19, "bh": (7.1, 7.3)}.
               An architecture missing from it is logged, not asserted - a number measured on one
               board says nothing certain about another grid or clock.
@@ -276,6 +318,8 @@ def check_regime(device, name, kind, measured, measure, *, detail=""):
     """
     arch = arch_key(device)
     bound, note = regime_bound(kind, measured, arch)
+    label = kind_label(kind)
+    kind = kind_on(kind, arch)
 
     base, lever = (list(samples) for samples in measure())
     speedup = statistics.median(base) / statistics.median(lever)
@@ -296,7 +340,7 @@ def check_regime(device, name, kind, measured, measure, *, detail=""):
     else:
         verdict = f"asserted {'>=' if kind == 'helps' else '<='} {bound:.3f}x ({note})"
     logger.info(
-        f"REGIME {name} [{kind}] {detail + ' | ' if detail else ''}"
+        f"REGIME {name} [{label}] {detail + ' | ' if detail else ''}"
         f"baseline {spread(base)} ns | lever {spread(lever)} ns | speedup {speedup:.3f}x | "
         f"{len(base)} trials per variant | {verdict}{confirmed} | {stamp(device)}"
     )

@@ -50,6 +50,7 @@ from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
     grid_cores,
     grid_xy,
     interleaved_ns,
+    require_cores,
     sweep_gate,
 )
 from ttnn.operations.examples.row_major_flat_tiles import (
@@ -529,4 +530,58 @@ def test_row_major_flat_tiles_regimes(device, regime):
         measured,
         measure,
         detail=f"{case} {_label(case, kw)} [{h}, {w}] on {len(work_split(device, h // 32))} Tensix cores",
+    )
+
+
+# ---------------------------------------------------------------------------------------
+# l1_sharded regimes (asserted): HEIGHT_SHARDED L1 reduce, S sticks per Tensix core, H / S Tensix cores
+# (<= 64, so every regime runs on WH B0 8x8 and BH alike). speedup = tilize_untilize ns / flat_tiles ns,
+# interleaved trials, verdict from `check_regime`. "bh": BH p150b 13x10, bh-50, 2026-11-24 (one sweep, N = 3,
+# `report_l1_bh_p150b.md`); "wh": WH B0 n150 8x8, bgd-lab-22, 2026-12-01, min-max of three runs of this test
+# (`report_l1_wh_n150.md`). Same verdicts on both boards; WH's gains are larger where the baseline pads most
+# (its tilize / reduce / untilize per padded tile cost more ns at 1000 MHz), and the narrow mode's per-launch
+# constant build costs more on WH, which moves the narrow crossover to more sticks per Tensix core.
+# ---------------------------------------------------------------------------------------
+
+# (id, H, W, S, kind, measured)
+_L1_REGIMES = [
+    # 1 stick per Tensix core: the baseline's tile-row is 31 zero rows
+    ("helps_l1_whole_s1_32x4096", 32, 4096, 1, "helps", {"bh": 15.95, "wh": (23.53, 23.73)}),
+    ("helps_l1_whole_s4_256x4096", 256, 4096, 4, "helps", {"bh": 7.45, "wh": (10.39, 10.44)}),
+    # a full tile-row (S = 32): only the tilize / untilize is saved
+    ("helps_l1_whole_s32_2048x2048", 2048, 2048, 32, "helps", {"bh": 1.46, "wh": (1.83, 1.84)}),
+    # narrow sticks (W = 8), many per Tensix core: the baseline's tiles are 3/4 zero columns
+    ("helps_l1_narrow_s1024_65536x8", 65536, 8, 1024, "helps", {"bh": 4.59, "wh": 3.78}),
+    # narrow sticks, few per Tensix core: the per-launch S_j / E_j build outweighs this example's cheap baseline
+    ("does_not_help_l1_narrow_s128_8192x16", 8192, 16, 128, "does_not_help", {"bh": 0.52, "wh": 0.36}),
+    # padded (W = 544), 1 stick per Tensix core
+    ("helps_l1_padded_s1_64x544", 64, 544, 1, "helps", {"bh": 3.96, "wh": (6.20, 6.24)}),
+    # padded at the crossover: BH 0.99x, WH still 1.47x (the crossover moves to more sticks on WH)
+    ("measure_l1_padded_s16_1024x544", 1024, 544, 16, "measure", {"bh": 0.99, "wh": (1.46, 1.47)}),
+    # padded, a full tile-row of narrow sticks: the zero tail of each flat tile costs more than the 32-row padding
+    ("does_not_help_l1_padded_s32_2048x96", 2048, 96, 32, "does_not_help", {"bh": 0.30, "wh": 0.29}),
+]
+
+
+@pytest.mark.parametrize("regime", _L1_REGIMES, ids=[r[0] for r in _L1_REGIMES])
+def test_row_major_flat_tiles_l1_regimes(device, regime):
+    """l1_sharded A/B of tilize_untilize vs flat_tiles, both correctness-checked first; verdict from check_regime."""
+    rid, h, w, s, kind, measured = regime
+    require_cores(device, h // s, rid)
+    tt_input, torch_input = _make_input(device, h, w, sticks_per_core=s)
+    for variant in VARIANTS:
+        _check(tt_input, torch_input, "reduce", variant)
+    runners = {v: (lambda v=v: row_major_flat_tiles(tt_input, case="reduce", variant=v)) for v in VARIANTS}
+
+    def measure():
+        samples = interleaved_ns(device, runners, trials=_REGIME_TRIALS)
+        return samples[BASELINE], samples[LEVER]
+
+    check_regime(
+        device,
+        rid,
+        kind,
+        measured,
+        measure,
+        detail=f"l1_sharded reduce [{h}, {w}], S = {s} sticks per Tensix core, {flat_mode(w)}, on {h // s} Tensix cores",
     )

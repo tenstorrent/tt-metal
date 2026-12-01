@@ -3,7 +3,7 @@
 **Problem type:** compute-bound: L1 round-trips  ·  **Concept(s):** compute fusion (keeping intermediates in DEST) vs.
 per-op L1 round-trips; secondary: DEST-lane block size.
 **First profiled on:** `bgd-lab-t3003-special-mstaletovic-for-reservation-40918` · WH B0 · 1000 MHz · 2026-07-10
-**Measured on:** WH B0 n150 (sweep 2026-07-10, regimes 2026-10-12) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19; whole-kernel sweep and regimes only — the per-phase micro-benchmark is WH-only) · BH p150b (`bh-50-special-adamjanovic-for-reservation-143315`, 1350 MHz, 2026-10-26: the `fpu_chain` scenario and the work-per-call sweep — BH only, not yet re-measured on WH B0)
+**Measured on:** WH B0 n150 (sweep 2026-07-10, regimes 2026-10-12) · BH p150b (`bh-qb-15-special-adamjanovic-for-reservation-139410`, 2026-10-19; whole-kernel sweep and regimes only — the per-phase micro-benchmark is WH-only) · BH p150b (`bh-50-special-adamjanovic-for-reservation-143315`, 1350 MHz, 2026-10-26: the `fpu_chain` scenario and the work-per-call sweep; the per-call sweep is BH-only) · WH B0 n150 `fpu_chain` regimes (`bgd-lab-22-special-adamjanovic-for-reservation-180289`, 2026-12-01, min–max of 4 runs)
 
 > Reading order: [`../master.md`](../master.md) → **this file** → run the CLI, and read the code only if you need to.
 
@@ -212,9 +212,11 @@ block-4 column runs with block `n`.
 | 32 | 3 708 → 5 068 | 0.73× | 3 173 → 4 246 | 0.75× | 0.93× / 0.95× |
 | 64 | 7 140 → 9 959 | 0.72× | 5 937 → 8 217 | 0.72× | 0.93× / 0.95× |
 
-**Crossover: 2–3 tiles per call** (≈ 1.8 at block 1, ≈ 3.3 at block 4 from a straight-line fit). Below it DEST reuse
-wins by 1.05–1.11×; from 4 tiles per call up it loses, down to 0.72× at 64 tiles per call. The cost of each side is
-close to linear in `n`, so the fit explains the crossover:
+**Crossover on BH p150b: 2–3 tiles per call** (≈ 1.8 at block 1, ≈ 3.3 at block 4 from a straight-line fit). Below it DEST reuse
+wins by 1.05–1.11×; from 4 tiles per call up it loses, down to 0.72× at 64 tiles per call. **On WH B0 n150 the
+crossover is higher:** the regimes give 1.26× at 1 tile (blk 1), 1.11× at 4 tiles (blk 4) and 0.81× at 64 tiles
+(blk 4), so it lies between 4 and 64 tiles per call (the per-call sweep was not run there). On BH p150b the cost of
+each side is close to linear in `n`, so the fit explains the crossover:
 
 | BH p150b, ns | fixed per call | per tile |
 |---|---:|---:|
@@ -268,8 +270,9 @@ correctness gate, the work-per-call sweep (`test_compute_fusion_per_call`) and t
 
 ## When it helps / when it does not
 **Rule:** fuse through DEST only when the consumer of the intermediate is an SFPU op; with an FPU consumer keep the
-L1 round-trip — unless a call covers only 1–2 tiles, where an FPU → FPU chain through DEST reuse wins (BH p150b;
-crossover 2–3 tiles per call). The verdict is the same on WH B0 n150 and BH p150b; the fused gain is largest at few
+L1 round-trip — unless a call covers only a few tiles, where an FPU → FPU chain through DEST reuse wins (crossover
+2–3 tiles per call on BH p150b; higher on WH B0 n150, which still gains 1.11× at 4 tiles per call and loses 0.81×
+at 64). The SFPU/FPU verdict is the same on WH B0 n150 and BH p150b; the fused gain is largest at few
 tiles per call (~1.1× at 4 tiles) and fades to ~1.04–1.05× by 64 tiles on both boards.
 
 | Regime (same definition on every board; 1 Tensix core, sharded L1, kernel-iters 100) | WH B0 n150 · 8×8 = 64 Tensix cores | BH p150b · 12×10 = 120 Tensix cores |
@@ -280,13 +283,15 @@ tiles per call (~1.1× at 4 tiles) and fades to ~1.04–1.05× by 64 tiles on bo
 | **Does not help (loses):** the consumer of the intermediate is an FPU op — `fpu_sfpu` n = 64 tiles, blk = 1, `unfused → dstreuse` | 77 734 → 84 105 ns **0.92×** | 54 023 → 58 328 ns **0.93×** |
 | `fpu_sfpu` `dstreuse` across n = 4 / 16 / 64, blk = 1 / 4 (device_perf) | 0.94×–1.02× | 0.93×–0.99× |
 | The multiply moved onto the SFPU — `fpu_sfpu` `sfpu` variant (device_perf) | 0.58×–0.65× | 0.62×–0.67× |
-| **Helps:** FPU → FPU chain at 1 tile per call — `fpu_chain` n = 1, blk = 1, `unfused → dstreuse` (regimes) | not measured | 349 → 314 ns **1.11×** |
+| **Helps:** FPU → FPU chain at 1 tile per call — `fpu_chain` n = 1, blk = 1, `unfused → dstreuse` (regimes) | **1.26×** | 349 → 314 ns **1.11×** |
 | FPU → FPU chain at 2 tiles per call — `fpu_chain` n = 2, blk = 2 (per_call) | not measured | 480 → 456 ns 1.05× |
-| **Does not help (loses):** FPU → FPU chain at 4 tiles per call — `fpu_chain` n = 4, blk = 4 (regimes) | not measured | 731 → 759 ns **0.96×** |
-| FPU → FPU chain at 64 tiles per call — `fpu_chain` n = 64, blk = 4 (regimes) | not measured | 5 908 → 8 226 ns **0.72×** |
-| **Boundary** | consumer engine: SFPU → fuse, FPU → round-trip | same; for an FPU → FPU chain DEST reuse pays only below ~2–3 tiles per call |
+| **Loses on BH, helps on WH:** FPU → FPU chain at 4 tiles per call — `fpu_chain` n = 4, blk = 4 (regimes) | **1.11× (helps)** — logged, below the assert floor | 731 → 759 ns **0.96× (loses)** |
+| FPU → FPU chain at 64 tiles per call — `fpu_chain` n = 64, blk = 4 (regimes) | **0.81×** | 5 908 → 8 226 ns **0.72×** |
+| **Boundary** | consumer engine: SFPU → fuse, FPU → round-trip; for an FPU → FPU chain DEST reuse still pays at 4 tiles per call, loses at 64 (crossover between, not swept) | same; for an FPU → FPU chain DEST reuse pays only below ~2–3 tiles per call |
 
-**Why the boards differ:** they do not, in verdict. BH p150b runs every variant faster (e.g. `fpu_sfpu` n = 64
+**Why the boards differ:** in verdict only for the FPU → FPU chain at 4 tiles per call (WH B0 n150 1.11×, BH
+p150b 0.96×): DEST reuse gains more on WH B0 n150 at every measured size (1 tile 1.26× vs 1.11×, 64 tiles 0.81×
+vs 0.72×), so its crossover sits higher; the cause is not isolated (the WH per-call sweep was not run). BH p150b runs every variant faster (e.g. `fpu_sfpu` n = 64
 unfused 54 023 vs 77 734 ns) but the fused/unfused ratios stay within ~0.02× of WH B0 n150; the one larger gap,
 `reduce_recip` at 4 tiles (1.16× vs 1.07×), is against the older 2026-07-10 WH B0 n150 sweep, which predates the current
 kernel library (see `report.md`), so it is not a clean cross-board comparison.
@@ -297,13 +302,15 @@ kernel library (see `report.md`), so it is not a clean cross-board comparison.
   that costs more than the pack+unpack it replaces; keep the L1 round-trip and the FPU op reading from L1.
 - **Exception — tiny calls:** with only 1–2 tiles per call the second pass's fixed cost (re-init plus a pipeline
   fill and drain) outweighs the per-tile DEST-to-source cost, so an FPU → FPU chain through DEST reuse wins
-  (1.05–1.11× on BH p150b); from 4 tiles per call it loses again (see "Work per call" above).
+  (1.05–1.11× on BH p150b; 1.26× at 1 tile on WH B0 n150); from 4 tiles per call it loses again on BH p150b, while
+  WH B0 n150 still gains 1.11× at 4 tiles and loses 0.81× at 64 (see "Work per call" above).
 
 *How measured:* WH B0 n150 rows — `test_compute_fusion_regimes` (1 Tensix core, sharded L1, kernel-iters 100,
 DEVICE KERNEL DURATION per expression evaluation, 11 interleaved trials, median; spread 9671..9679 / 8631..8634 and
 77708..77746 / 83856..84816 ns), 2026-10-12; sweep rows from the 2026-07-10 `test_compute_fusion_device_perf` table.
 BH p150b rows — the same regimes test and device_perf sweep on that board, `bh-qb-15-special-adamjanovic-for-reservation-139410`,
 2026-10-19 (details in `report.md`); `fpu_chain` rows — regimes (11 interleaved trials, kernel-iters 100) and the
-per-call sweep on `bh-50-special-adamjanovic-for-reservation-143315`, 1350 MHz, 2026-10-26.
+per-call sweep on `bh-50-special-adamjanovic-for-reservation-143315`, 1350 MHz, 2026-10-26. WH B0 n150 `fpu_chain`
+rows — the same regimes test, `bgd-lab-22-special-adamjanovic-for-reservation-180289`, 2026-12-01, min–max of 4 runs.
 Reproduce: `scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/test_compute_fusion.py::test_compute_fusion_regimes`
 (same regimes on any board; each regime is asserted against a bound derived from the speedup measured on that architecture by `perf_test_utils.regime_bound`, an architecture with no measured number and `measure` regimes only log, and a missed bound is re-measured once).

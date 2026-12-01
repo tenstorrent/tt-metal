@@ -468,7 +468,8 @@ _REGIME_ITERS = 100
 # measurement (a gain of ~1.11x is therefore logged, not asserted); "does_not_help" asserts <= max(1.0, 1.10 x the
 # highest measured value). An architecture with no number below is logged, not asserted, and a missed bound is
 # re-measured once and re-checked on the pooled samples. Numbers per board are in README.md; the fpu_chain
-# rows were measured on BH p150b only. These examples run on one Tensix core, so no grid guard is needed.
+# rows on BH p150b and WH B0 n150 (2026-12-01, min-max of 4 runs; at 4 tiles per call WH gains 1.11x where BH loses,
+# so that row's kind is per arch). These examples run on one Tensix core, so no grid guard is needed.
 _REGIMES = [
     pytest.param("sfpu_chain", 4, 4, "fused", "helps", {"wh": 1.12, "bh": 1.11}, id="helps_sfpu_chain_n4_blk4"),
     pytest.param(
@@ -480,9 +481,26 @@ _REGIMES = [
         {"wh": (0.92, 0.94), "bh": 0.93},
         id="loses_fpu_consumer_dstreuse_n64",
     ),
-    pytest.param("fpu_chain", 1, 1, "dstreuse", "helps", {"bh": 1.11}, id="helps_fpu_chain_dstreuse_n1"),
-    pytest.param("fpu_chain", 4, 4, "dstreuse", "does_not_help", {"bh": 0.96}, id="loses_fpu_chain_dstreuse_n4_blk4"),
-    pytest.param("fpu_chain", 64, 4, "dstreuse", "does_not_help", {"bh": 0.72}, id="loses_fpu_chain_dstreuse_n64_blk4"),
+    pytest.param("fpu_chain", 1, 1, "dstreuse", "helps", {"bh": 1.11, "wh": 1.26}, id="helps_fpu_chain_dstreuse_n1"),
+    # WH B0 still gains 1.11x at 4 tiles per call (BH 0.96x): the crossover sits higher on WH
+    pytest.param(
+        "fpu_chain",
+        4,
+        4,
+        "dstreuse",
+        {"bh": "does_not_help", "wh": "helps"},
+        {"bh": 0.96, "wh": 1.11},
+        id="fpu_chain_dstreuse_n4_blk4",
+    ),
+    pytest.param(
+        "fpu_chain",
+        64,
+        4,
+        "dstreuse",
+        "does_not_help",
+        {"bh": 0.72, "wh": 0.81},
+        id="loses_fpu_chain_dstreuse_n64_blk4",
+    ),
 ]
 
 

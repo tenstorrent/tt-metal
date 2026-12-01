@@ -33,10 +33,12 @@ from loguru import logger
 
 from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
     arch_label,
+    check_regime,
     chip_freq_mhz,
     grid_cores,
     grid_xy,
     interleaved_ns,
+    require_cores,
     sweep_gate,
 )
 from ttnn.operations.examples.width_split.rm_split import rm_split_layout, width_split_rm
@@ -160,3 +162,50 @@ def test_width_split_rm_device_perf(device):
     path = os.environ.get("WS_RM_REPORT", "")
     if path:
         Path(path).write_text(report)
+
+
+# ---------------------------------------------------------------------------------------
+# Regimes (asserted): speedup = k = 1 ns / k ns (the same k on every board), interleaved trials, verdict from
+# `perf_test_utils.check_regime`. "bh": BH p150b 13x10, bh-50, 2026-11-24 (one sweep, N = 3,
+# `report_rm_no_combine_bh_p150b.md`); "wh": WH B0 n150 8x8, bgd-lab-22, 2026-12-01, min-max of three runs of this
+# test (`report_rm_no_combine_wh_n150.md`). WH gains more from the split at few tile-rows (its per-stick read and
+# tilize cost more ns at 1000 MHz, so more of the time is the part the split divides), and keeps gaining at
+# R_t = 16, W = 128 where BH loses.
+# ---------------------------------------------------------------------------------------
+
+_REGIME_TRIALS = 7
+
+# (id, R_t tile-rows, W, k, kind, measured)
+_REGIMES = [
+    ("helps_rt1_w2048_k16", 1, 2048, 16, "helps", {"bh": 2.15, "wh": (2.52, 2.59)}),
+    ("helps_rt1_w8192_k32", 1, 8192, 32, "helps", {"bh": 2.91, "wh": (3.43, 3.49)}),
+    ("helps_rt2_w1024_k8", 2, 1024, 8, "helps", {"bh": 1.59, "wh": (1.94, 1.97)}),
+    # 16 tile-rows of 128-element sticks split 4 ways onto 64 Tensix cores: BH 0.50x, WH 1.15x
+    ("rt16_w128_k4", 16, 128, 4, {"bh": "does_not_help", "wh": "helps"}, {"bh": 0.50, "wh": (1.13, 1.15)}),
+    # 16 tile-rows already spread the work; the split only adds transfers
+    ("does_not_help_rt16_w2048_k2", 16, 2048, 2, "does_not_help", {"bh": 0.97, "wh": (0.91, 0.94)}),
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_width_split_rm_regimes(device, regime):
+    """A/B of k = 1 vs k column groups, both checked bit-exact first; verdict from check_regime."""
+    rid, rows_t, w, k, kind, measured = regime
+    require_cores(device, rows_t * k, rid)
+    tt, x = _make_input(device, rows_t * 32, w)
+    for kk in (1, k):
+        _check(tt, x, kk)
+    runners = {kk: (lambda kk=kk: width_split_rm(tt, k=kk)) for kk in (1, k)}
+
+    def measure():
+        samples = interleaved_ns(device, runners, trials=_REGIME_TRIALS)
+        return samples[1], samples[k]
+
+    check_regime(
+        device,
+        rid,
+        kind,
+        measured,
+        measure,
+        detail=f"R_t = {rows_t}, W = {w} ({2 * w // k} B pieces), k = 1 vs k = {k} on {len(rm_split_layout(device, rows_t, w // 32, k))} Tensix cores",
+    )

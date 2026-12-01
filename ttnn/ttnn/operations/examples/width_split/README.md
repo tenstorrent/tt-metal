@@ -364,30 +364,55 @@ of Wt / k tiles on their own Tensix cores (32 reads of 2W / k bytes per tile-row
 k. A second knob, `trim`, runs the tilize helper with `NoReconfigure` + `InitOnly` (no data-format reconfig after
 `compute_kernel_hw_startup`, no trailing uninit) to measure the helper's per-launch fixed cost.
 
-### Measured (BH p150b, 13×10 grid, bf16, median of 3, per-launch latency)
-Full table: [`report_rm_no_combine_bh_p150b.md`](report_rm_no_combine_bh_p150b.md) (2026-11-24, `bh-50`).
+### Measured (bf16, median of 3, per-launch latency)
+BH p150b, 13×10 = 130 Tensix cores: [`report_rm_no_combine_bh_p150b.md`](report_rm_no_combine_bh_p150b.md) (2026-11-24, `bh-50`).
+WH B0 n150, 8×8 = 64 Tensix cores: [`report_rm_no_combine_wh_n150.md`](report_rm_no_combine_wh_n150.md) (2026-12-01,
+`bgd-lab-22-special-adamjanovic-for-reservation-180289`).
 
-| R_t (tile-rows) | W (stick bytes) | k = 1 ns | best k | best ns | speedup | piece |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 64 (128 B) | 1 799 | 2 | 1 733 | 1.04× | 64 B |
-| 1 | 256 (512 B) | 2 190 | 8 | 1 790 | **1.22×** | 64 B |
-| 1 | 512 (1 KB) | 2 589 | 8 | 1 899 | 1.36× | 128 B |
-| 1 | 2 048 (4 KB) | 4 746 | 16 | 2 203 | **2.15×** | 256 B |
-| 1 | 8 192 (16 KB) | 12 493 | 32 | 4 287 | **2.91×** | 512 B |
-| 2 | 1 024 (2 KB) | 3 499 | 8 | 2 201 | 1.59× | 256 B |
-| 4 | 256 (512 B) | 2 218 | 4 | 2 004 | 1.11× | 128 B |
-| 4 | 2 048 (4 KB) | 4 917 | 8 | 4 294 | 1.15× | 512 B |
-| 16 | 128 (256 B) | 2 246 | 1 | — | k = 2 **0.82×** | — |
-| 16 | 2 048 (4 KB) | 11 964 | 1 | — | k = 2 0.97× | — |
-| 64 | 256 (512 B) | 7 716 | 1 | — | k = 2 **0.65×** | — |
+| R_t (tile-rows) | W (stick bytes) | BH p150b: k = 1 ns | best k | best ns | speedup | piece | WH B0 n150: k = 1 ns | best k | best ns | speedup | piece |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 64 (128 B) | 1 799 | 2 | 1 733 | 1.04× | 64 B | 2 858 | 1 | — | k = 2 0.99× | — |
+| 1 | 256 (512 B) | 2 190 | 8 | 1 790 | **1.22×** | 64 B | 3 884 | 8 | 2 920 | **1.33×** | 64 B |
+| 1 | 512 (1 KB) | 2 589 | 8 | 1 899 | 1.36× | 128 B | 4 938 | 16 | 3 013 | 1.64× | 64 B |
+| 1 | 2 048 (4 KB) | 4 746 | 16 | 2 203 | **2.15×** | 256 B | 10 818 | 64 | 3 756 | **2.88×** | 64 B |
+| 1 | 8 192 (16 KB) | 12 493 | 32 | 4 287 | **2.91×** | 512 B | 29 847 | 64 | 8 134 | **3.67×** | 256 B |
+| 2 | 1 024 (2 KB) | 3 499 | 8 | 2 201 | 1.59× | 256 B | 8 135 | 32 | 3 529 | 2.31× | 64 B |
+| 4 | 256 (512 B) | 2 218 | 4 | 2 004 | 1.11× | 128 B | 4 110 | 8 | 3 205 | 1.28× | 64 B |
+| 4 | 2 048 (4 KB) | 4 917 | 8 | 4 294 | 1.15× | 512 B | 11 506 | 16 | 8 213 | 1.40× | 256 B |
+| 16 | 128 (256 B) | 2 246 | 1 | — | k = 2 **0.82×** · k = 4 **0.50×** | — | 4 244 | 4 (64 Tensix cores) | 3 678 | **1.15×** | 64 B |
+| 16 | 2 048 (4 KB) | 11 964 | 1 | — | k = 2 0.97× | — | 24 217 | 1 | — | k = 2 0.95× | — |
+| 64 | 256 (512 B) | 7 716 | 1 | — | k = 2 **0.65×** | — | 13 534 | 4 | 12 858 | 1.05× (k = 2 0.97×) | 128 B |
 
-`trim` (NoReconfigure + InitOnly) at k = 1 and at the best k: 0.97–1.04× on every cell — no measurable per-launch
-cost in the helper's reconfig / uninit here.
+`trim` (NoReconfigure + InitOnly) at k = 1 and at the best k: 0.97–1.04× on every cell on BH p150b, 0.94–1.04× on
+WH B0 n150 — no measurable per-launch cost in the helper's reconfig / uninit here.
 
 ### When it helps / when it does not (ROW_MAJOR, no combine)
 - **Helps:** few tile-rows (R_t ≤ 2–4 on 130 Tensix cores) — split down to **64–512 B pieces**; the best k grows with
   the stick (k = 8 at 512 B sticks, 16 at 4 KB, 32 at 16 KB). The reduce case's "keep pieces ≥ ~512 B" does **not**
   carry over: that floor came from its combine, which grows with k.
+  **On WH B0 n150 (64 Tensix cores) the best k is larger and the gain bigger:** at R_t ≤ 2 tile-rows the best k cuts
+  sticks down to **64 B pieces** (one tile-column of a bf16 stick: k = 64 at 4 KB sticks, 2.88× vs BH p150b's
+  k = 16, 2.15×; k = 32 at R_t = 2, W = 1 024, 2.31× vs BH p150b's k = 8, 1.59×).
 - **Does not help:** tile-rows already spread over a good part of the grid (R_t ≥ 16 here): the k-fold transfer count
-  costs more than the idle Tensix cores it fills (R_t = 64, 512 B sticks, k = 2: 0.65×).
-- **Not a lever here:** the tilize helper's default reconfig / uninit (`trim`), at any k.
+  costs more than the idle Tensix cores it fills (R_t = 64, 512 B sticks, k = 2: 0.65×). On WH B0 n150 the boundary
+  sits later: **R_t = 16, W = 128, k = 4 (16 → 64 Tensix cores, 64 B pieces) helps 1.13–1.15×** where BH p150b loses
+  0.50×; R_t = 16 with 1–4 KB sticks gains nothing on either board (WH B0 n150 W = 2 048, k = 2: 0.91–0.94×), and
+  R_t = 64, W = 2 048 peaks at k = 4, 1.06× (sweep).
+- **Not a lever here:** the tilize helper's default reconfig / uninit (`trim`), at any k, on either board.
+
+| Regime (same k on every board; k = 1 → k) | BH p150b · 13×10 = 130 Tensix cores | WH B0 n150 · 8×8 = 64 Tensix cores |
+|---|--:|--:|
+| **Helps:** `R_t = 1, W = 2 048, k = 16` (256 B pieces) | **2.15×** | **2.52–2.59×** |
+| **Helps:** `R_t = 1, W = 8 192, k = 32` (512 B pieces) | **2.91×** | **3.43–3.49×** |
+| **Helps:** `R_t = 2, W = 1 024, k = 8` (256 B pieces) | **1.59×** | **1.94–1.97×** |
+| **Verdict flips:** `R_t = 16, W = 128, k = 4` (64 B pieces, 64 Tensix cores) | does not help, **0.50×** | **helps, 1.13–1.15×** |
+| **Does not help:** `R_t = 16, W = 2 048, k = 2` (2 KB pieces) | 0.97× | 0.91–0.94× |
+
+*How measured:* `DEVICE KERNEL DURATION [ns]`. Sweep: `test_width_split_rm_device_perf`, median of 3 per cell (the
+reports above). Regimes: `test_width_split_rm_regimes` (both k checked bit-exact first, then 7 interleaved trials per
+k, medians); BH p150b values are the sweep's, WH B0 n150 ranges are min–max of 3 runs of the regimes test,
+2026-12-01, base commit `f9224c41177`. Each regime asserts against the number measured on that architecture; one
+that needs more Tensix cores than the grid has skips.
+
+Reproduce:
+`scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/test_width_split_rm.py::test_width_split_rm_regimes`

@@ -31,6 +31,7 @@ from loguru import logger
 
 from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
     arch_label,
+    check_regime,
     chip_freq_mhz,
     grid_xy,
     interleaved_ns,
@@ -129,3 +130,53 @@ def test_retile_face_regroup_device_perf(device):
     path = os.environ.get("RFR_REPORT", "")
     if path:
         Path(path).write_text(report)
+
+
+# ---------------------------------------------------------------------------------------
+# Regimes (asserted): speedup = via_row_major ns / runs ns, interleaved trials, verdict from
+# `perf_test_utils.check_regime` (bound derived from the speedup measured on THIS architecture; logged
+# elsewhere). "bh": BH p150b 13x10, bh-50, 2026-11-24 (one sweep, N = 3, `report_bh_p150b.md`); "wh": WH B0 n150
+# 8x8, bgd-lab-22, 2026-12-01, min-max of three runs of this test (`report_wh_n150.md`). Same verdicts on both
+# boards; the grid-filling cells run on the whole grid (130 vs 64 Tensix cores).
+# ---------------------------------------------------------------------------------------
+
+_REGIME_TRIALS = 7
+_BASELINE, _LEVER = "via_row_major", "runs"
+
+# (id, (H, W, th_in, th_out), kind, measured)
+_REGIMES = [
+    # tiny tensors: the row-major round trip's fixed passes dominate; contiguous face-row runs skip them
+    ("helps_tiny_32x64_32to16", (32, 64, 32, 16), "helps", {"bh": 3.89, "wh": (3.78, 3.93)}),
+    ("helps_tiny_32x256_16to32", (32, 256, 16, 32), "helps", {"bh": 5.46, "wh": (4.90, 5.06)}),
+    ("helps_units_128x512_16to32", (128, 512, 16, 32), "helps", {"bh": 5.03, "wh": (4.41, 4.50)}),
+    # the whole grid busy: the lever still pays, less
+    ("helps_grid_2048x2048_16to32", (2048, 2048, 16, 32), "helps", {"bh": 1.43, "wh": 1.48}),
+    # 1-row tiles: every face row is its own run, so runs == face_rows == one copy per 32 B
+    ("does_not_help_1row_128x512_1to32", (128, 512, 1, 32), "does_not_help", {"bh": 0.95, "wh": (0.95, 0.96)}),
+    ("does_not_help_1row_grid_2048x2048_1to32", (2048, 2048, 1, 32), "does_not_help", {"bh": 0.99, "wh": 0.92}),
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_retile_face_regroup_regimes(device, regime):
+    """A/B of via_row_major vs runs, both checked bit-exact first; verdict from check_regime."""
+    rid, (h, w, th_in, th_out), kind, measured = regime
+    tt, x = _make_input(device, h, w, th_in)
+    for v in (_BASELINE, _LEVER):
+        _check(tt, x, th_out, v)
+    runners = {v: (lambda v=v: retile_face_regroup(tt, th_out, variant=v)) for v in (_BASELINE, _LEVER)}
+
+    def measure():
+        samples = interleaved_ns(device, runners, trials=_REGIME_TRIALS)
+        return samples[_BASELINE], samples[_LEVER]
+
+    u, cw = unit_shape(th_in, th_out, w // 32)
+    cores = len(work_split(device, (h // u) * (w // 32 // cw)))
+    check_regime(
+        device,
+        rid,
+        kind,
+        measured,
+        measure,
+        detail=f"[{h}, {w}] [{th_in}, 32] -> [{th_out}, 32] on {cores} Tensix cores",
+    )
