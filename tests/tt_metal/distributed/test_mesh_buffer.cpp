@@ -2617,6 +2617,7 @@ TEST_F(SlowDispatchMeshBufferTest, DebugZeroCopyByIova) {
         mesh_device_->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::DRAM) + (1u << 20);
     const MeshCoordinate coord(0, 0);
     std::vector<std::shared_ptr<tt_metal::experimental::PinnedMemory>> pins;
+    std::vector<std::shared_ptr<std::vector<uint32_t, ttsl::aligned_allocator<uint32_t, 4096>>>> holders;
     for (int i = 0; i < 40; i++) {
         auto holder =
             std::make_shared<std::vector<uint32_t, ttsl::aligned_allocator<uint32_t, 4096>>>(chunk_words, 0);
@@ -2648,6 +2649,7 @@ TEST_F(SlowDispatchMeshBufferTest, DebugZeroCopyByIova) {
         std::cout << "[iova-debug] pin " << i << " iova=0x" << std::hex << sysbuf.get_iova(0) << std::dec
                   << " mismatched_words=" << bad << " first=" << std::hex << got[0] << std::dec << std::endl;
         pins.push_back(std::move(pinned));
+        holders.push_back(holder);
         if (sysbuf.get_iova(0) < 0x10000000) {
             break;
         }
