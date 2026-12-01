@@ -90,8 +90,11 @@ def main(argv: list[str] | None = None) -> None:
         xyz, rot = straight_history(args.speed, cfg.action.dt)
     else:
         history = np.load(args.ego_history)
-        xyz = torch.as_tensor(history["xyz"], dtype=torch.float32).reshape(HISTORY_STEPS, 3)
-        rot = torch.as_tensor(history["rot"], dtype=torch.float32).reshape(HISTORY_STEPS, 3, 3)
+        for key, shape in (("xyz", (HISTORY_STEPS, 3)), ("rot", (HISTORY_STEPS, 3, 3))):
+            if history[key].shape != shape:
+                parser.error(f"--ego-history {key} must be {list(shape)}, got {list(history[key].shape)}")
+        xyz = torch.as_tensor(history["xyz"], dtype=torch.float32)
+        rot = torch.as_tensor(history["rot"], dtype=torch.float32)
     images, cameras, timestamps_us = read_frames(args.frames)
     sample = {
         "image_frames": images,

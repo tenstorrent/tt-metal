@@ -38,7 +38,7 @@ from alpamayo2_edge.models.alpamayo2_edge import (
     MaskTokenIdsLogitsProcessor,
 )
 from alpamayo2_edge.models.utils import fuse_traj_tokens
-from models.experimental.alpamayo2_edge.common.config import MODEL_REVISION, load_config, resolve_model_dir
+from models.experimental.alpamayo2_edge.common.config import load_config, resolve_model_dir
 from models.experimental.alpamayo2_edge.common.inputs import synthetic_sample
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, TEMPERATURE, TOP_P
 from models.experimental.alpamayo2_edge.common.weights import load_weights, make_random_checkpoint
@@ -447,7 +447,8 @@ def main(argv: list[str] | None = None) -> None:
         "torch": torch.__version__,
         "transformers": transformers.__version__,
         "alpamayo2_edge_commit": direct_url.get("vcs_info", {}).get("commit_id"),
-        "checkpoint_revision": MODEL_REVISION,
+        # The snapshot directory is named by its commit, the pinned one unless ALPAMAYO_REVISION chose another.
+        "checkpoint_revision": checkpoint.name,
         "random_seed": cases.RANDOM_SEED,
     }
     digest = write_manifest(out_dir, meta)
