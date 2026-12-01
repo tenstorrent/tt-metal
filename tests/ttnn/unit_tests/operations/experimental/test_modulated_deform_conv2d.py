@@ -13,7 +13,7 @@ import torchvision
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import comp_pcc
+from tt_py_test_utils_common.utility_functions import comp_pcc
 
 # Relative error along the sign of the reference, which PCC cannot see: a uniform scale error. The
 # op's HiFi2 products and its bfloat16 sum over kernel positions shrink outputs by about 0.55%; a
