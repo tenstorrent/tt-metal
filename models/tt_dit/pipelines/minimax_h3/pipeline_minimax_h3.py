@@ -98,6 +98,7 @@ from ...models.transformers.minimax_h3.agmm_config import AgmmMode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
+from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
 from ...parallel.manager import CCLManager
@@ -701,7 +702,10 @@ LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
 LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
 #: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
+#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights.
 LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
+#: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
+LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
 # Weights are named by a sha256, never by a file name: of a transformer file's safetensors header (its tensor
 # table and merge recipe), or of the whole adapter file merged into the plain weights.
 EROS_MAX_BETA7_FIX1 = "d17bd72c3ed451da8bbb04b904d70121315efd4c4918e91c4858b1d7ee67c146"
@@ -771,12 +775,15 @@ def lowres_handoff_rows(
     lowres_height: int,
     lowres_width: int,
     mode: str = "trilinear",
+    upscaler: Callable[[torch.Tensor, tuple[int, int]], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Full-resolution rows at `sigma` from the clean low-resolution estimate: a `mode` upscale in space, re-noised
     with the request's own noise (the noise the low-res stage started from, at full resolution)."""
     latents = unpatchify_video_tokens(lowres_rows, num_latent_frames, lowres_height, lowres_width, channels, patch_size)
-    # The only place the latent is upscaled: a learned upscaler would be one more mode here.
-    if mode == "bicubic":
+    # The only place the latent is upscaled.
+    if mode == "learned":
+        upscaled = upscaler(latents, (latent_height, latent_width))
+    elif mode == "bicubic":
         frames = latents[0].transpose(0, 1)  # each frame on its own, so no frame bleeds into the next
         frames = torch.nn.functional.interpolate(frames, size=(latent_height, latent_width), mode="bicubic")
         upscaled = frames.transpose(0, 1)[None]
@@ -875,6 +882,7 @@ class MiniMaxH3Pipeline:
     # without __init__ (the unit tests) schedules as before.
     _pdd: dict | None = None
     _pdd_active: tuple | None = None
+    _latent_upscaler: LatentUpscaler | None = None  # built at load, only when `LOWRES_UPSCALER_ENV` names its file
     transformer_file: Path | None = None
 
     def __init__(
@@ -1208,6 +1216,9 @@ class MiniMaxH3Pipeline:
             decoder_matmul_fidelity=math_fidelity_from_env("H3_VAE_DECODER_MM_FIDELITY"),
         )
         self._vae.load_state(self._read_safetensors("vae"))
+        if upscaler_file := os.environ.get(LOWRES_UPSCALER_ENV):
+            # Built here, never at a request: a trace's replay may overwrite a buffer allocated after its capture.
+            self._latent_upscaler = LatentUpscaler(upscaler_file, mesh_device=self.mesh_device)
 
         if not self.coresident:
             self._text_encoder.register_coresident_exclusions(self._transformer, *self._vae.modules)
@@ -2502,9 +2513,11 @@ class MiniMaxH3Pipeline:
             num_frames=num_frames if self._force_bucket is None and self._force_pad_to is None else None,
         )
         self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
-        if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in ("bicubic", "trilinear"):
+        kinds = ("bicubic", "trilinear", "learned")[: 3 if self._latent_upscaler else 2]
+        if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in kinds:
             raise ValueError(
-                f"{LOWRES_UPSCALE_ENV} is 'bicubic' or 'trilinear', got {os.environ[LOWRES_UPSCALE_ENV]!r}"
+                f"{LOWRES_UPSCALE_ENV} is 'bicubic' or 'trilinear', or 'learned' in a process that loaded "
+                f"{LOWRES_UPSCALER_ENV}, got {os.environ[LOWRES_UPSCALE_ENV]!r}"
             )
 
         if references is not None:
@@ -3984,6 +3997,15 @@ class MiniMaxH3Pipeline:
         )
         return video_rows
 
+    def _learned_upscale(self, latents: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+        """`latents` at `size` (latent height, width) from the learned upscaler, which works on normalised latents."""
+        stats = (self.vae_config.latents_mean, self.vae_config.latents_std)
+        mean, std = (torch.tensor(v, dtype=torch.float32).view(1, -1, 1, 1, 1) for v in stats)
+        start = time.perf_counter()
+        upscaled = self._latent_upscaler((latents.float() - mean) / std, size) * std + mean
+        self._log(f"learned latent upscale to {size[1]}x{size[0]}: {time.perf_counter() - start:.3f}s")
+        return upscaled.to(latents.dtype)
+
     def _lowres_stage(
         self, total: int, num_latent_frames: int, latent_height: int, latent_width: int, quiet: bool = False
     ) -> tuple[int, int, int] | None:
@@ -4103,6 +4125,7 @@ class MiniMaxH3Pipeline:
             float(scheduler.sigmas[steps]),
             *video_shape,
             os.environ.get(LOWRES_UPSCALE_ENV, "bicubic" if steps == total else "trilinear"),
+            upscaler=self._learned_upscale,
         )
         video_rows = torch.cat([video_rows[:num_cond], handoff])
         return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)

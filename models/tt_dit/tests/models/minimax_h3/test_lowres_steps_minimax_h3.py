@@ -239,7 +239,7 @@ def test_ahead_of_a_refine_pass_the_stage_may_run_every_forward_and_upscales_as_
         monkeypatch.setenv(LOWRES_UPSCALE_ENV, upscale)
     modes, handoff = [], pipeline_minimax_h3.lowres_handoff_rows
     monkeypatch.setattr(
-        pipeline_minimax_h3, "lowres_handoff_rows", lambda *args: modes.append(args[-1]) or handoff(*args)
+        pipeline_minimax_h3, "lowres_handoff_rows", lambda *a, **kw: modes.append(a[-1]) or handoff(*a, **kw)
     )
     calls = []
     pipeline = _stage_pipeline(calls)
