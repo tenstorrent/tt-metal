@@ -29,6 +29,7 @@ over the sequence axis and the transport is chip-local:
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -49,6 +50,7 @@ CB_SCRATCH = 0
 # the untilize of the rows in use (kernels/used_untilize_*.cpp): tiles in, rows out, the reader's two parameter
 # pages (to the compute kernel and to the writer) and its scratch
 CB_UT_IN, CB_UT_PARAM_COMPUTE, CB_UT_PARAM_WRITER, CB_UT_SCRATCH, CB_UT_OUT = 0, 1, 2, 3, 16
+CB_UT_WSCRATCH = 4  # the writer's scratch (untilize_used)
 BF8_TILE_BYTES, BF16_TILE_BYTES, BF4_TILE_BYTES = 1088, 2048, 576
 # the unit program's buffers (kernels/unit_*.cpp): the reader's and the writer's inputs, the parameter pages, the
 # reader's scratch; the packer's (16 on)
@@ -87,6 +89,22 @@ def _trims(value: str | None = None) -> frozenset:
 
 def _page(row_bytes: int) -> int:
     return -(-row_bytes // DRAM_ALIGNMENT) * DRAM_ALIGNMENT
+
+
+def _column_blocks(tiles_per_row: int, tile_rows: int, n_cores: int, batch: int):
+    """(block, blocks, read batch): the untilize's unit of work is one tile row's column block of ``block`` tiles
+    (``blocks`` of them a row); the count that makes the busiest core's share of rows smallest (fewest on a tie)."""
+    best = None
+    for b in (1, 2, 3, 4, 6, 8):
+        if tiles_per_row % b or (b > 1 and (tiles_per_row // b) % 8):
+            continue
+        load = -(-max(tile_rows, 1) * b // n_cores) / b
+        if best is None or load < best[0] - 1e-9:
+            best = (load, b)
+    blocks = best[1]
+    block = tiles_per_row // blocks
+    step = block if block <= 64 else math.gcd(batch, block)
+    return block, blocks, step
 
 
 @dataclass
@@ -361,7 +379,7 @@ class TtSlicedRoutedExperts:
         assert t.dtype in (ttnn.bfloat8_b, ttnn.bfloat16), t.dtype
         tiles_per_row, tile_rows = width // ttnn.TILE_SIZE, rows // ttnn.TILE_SIZE
         in_tile = BF8_TILE_BYTES if t.dtype == ttnn.bfloat8_b else BF16_TILE_BYTES
-        assert tiles_per_row % batch == 0 and (2 * width) % DRAM_ALIGNMENT == 0
+        assert (2 * width) % DRAM_ALIGNMENT == 0
         out = ttnn.allocate_tensor_on_device(
             ttnn.Shape(list(t.shape)), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh_device, ttnn.DRAM_MEMORY_CONFIG
         )
@@ -369,6 +387,11 @@ class TtSlicedRoutedExperts:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
         use_counts = counts is not None
         experts_page = _page(4 * self.num_routed_experts)
+        # (with counts the regions fill about half of the buffer when the picks are even over the columns)
+        block, blocks, step = _column_blocks(
+            tiles_per_row, max(1, tile_rows // 2) if use_counts else tile_rows, gx * gy, batch
+        )
+        assert tiles_per_row % block == 0 and block % step == 0
         rt = ttnn.RuntimeArgs()
         for y in range(gy):
             for x in range(gx):
@@ -383,13 +406,14 @@ class TtSlicedRoutedExperts:
                 CB_UT_PARAM_WRITER,
                 CB_UT_SCRATCH,
                 tiles_per_row,
-                batch,
+                step,
                 in_tile,
                 tile_rows,
                 gx * gy,
                 self.local,
                 experts_page,
                 int(use_counts),
+                block,
             ],  # fmt: skip
             runtime_args=rt,
             common_runtime_args=[t.buffer_address()]
@@ -403,16 +427,31 @@ class TtSlicedRoutedExperts:
         compute = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "used_untilize_compute.cpp"),
             core_ranges=cores,
-            compile_time_args=[CB_UT_IN, CB_UT_OUT, CB_UT_PARAM_COMPUTE, tiles_per_row],
+            compile_time_args=[CB_UT_IN, CB_UT_OUT, CB_UT_PARAM_COMPUTE, block],
             runtime_args=[],
             config=ttnn.ComputeConfigDescriptor(),
         )
         writer = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "used_untilize_writer.cpp"),
             core_ranges=cores,
-            compile_time_args=[CB_UT_OUT, CB_UT_PARAM_WRITER, tiles_per_row, 2 * width],
+            compile_time_args=[
+                CB_UT_OUT,
+                CB_UT_PARAM_WRITER,
+                block,
+                2 * width,
+                blocks,
+                CB_UT_WSCRATCH,
+                self.local,
+                experts_page,
+                int(use_counts),
+            ],  # fmt: skip
             runtime_args=[],
-            common_runtime_args=[out.buffer_address()],
+            common_runtime_args=[out.buffer_address()]
+            + (
+                [counts.buffer_address(), regions.buffer_address(), self.local_ids.buffer_address()]
+                if use_counts
+                else []
+            ),
             config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
         )
 
@@ -425,6 +464,8 @@ class TtSlicedRoutedExperts:
 
         scratch = 2 * experts_page + 64 + 64
         cbs = [
+            # the writer's own copy of the counts, regions and table (the rows a region uses)
+            cb(CB_UT_WSCRATCH, ttnn.uint32, scratch, 1),
             # two tile rows of bf8 input in flight, one of bf16 (L1); the rows of two tile rows packed
             cb(CB_UT_IN, t.dtype, in_tile, tiles_per_row * (2 if t.dtype == ttnn.bfloat8_b else 1)),
             cb(CB_UT_OUT, ttnn.bfloat16, BF16_TILE_BYTES, tiles_per_row * 2),
@@ -445,7 +486,7 @@ class TtSlicedRoutedExperts:
         assert rows == self.tokens and width == self.emb_dim and rows % ttnn.TILE_SIZE == 0, (x.shape, self.tokens)
         tiles_per_row, tile_rows = width // ttnn.TILE_SIZE, rows // ttnn.TILE_SIZE
         row_bytes, index_page = 2 * width, _page(4 * self.topk)
-        assert tiles_per_row % batch == 0 and row_bytes % DRAM_ALIGNMENT == 0
+        assert row_bytes % DRAM_ALIGNMENT == 0
         out = ttnn.allocate_tensor_on_device(
             ttnn.Shape([self.cap, self.emb_dim]),
             ttnn.bfloat16,
@@ -456,7 +497,11 @@ class TtSlicedRoutedExperts:
         gx, gy = self.grid
         n_cores = gx * gy
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
-        max_tile_rows = -(-tile_rows // n_cores)  # (the reader gives core k the tile rows [k R / N, (k + 1) R / N))
+        # units: a tile row's column block of `block` tiles; the reader gives core k the units [k U / N, (k + 1) U / N)
+        block, blocks, step = _column_blocks(tiles_per_row, tile_rows, n_cores, batch)
+        assert tiles_per_row % block == 0 and block % step == 0
+        max_units = -(-tile_rows * blocks // n_cores)
+        max_span = min(tile_rows, (max_units - 1) // blocks + 2)  # tile rows a core's units can span
         experts_page = _page(4 * self.num_routed_experts)
         rt = ttnn.RuntimeArgs()
         for y in range(gy):
@@ -472,13 +517,14 @@ class TtSlicedRoutedExperts:
                 CB_UT_PARAM_WRITER,
                 CB_UT_SCRATCH,
                 tiles_per_row,
-                batch,
+                step,
                 BF16_TILE_BYTES,
                 tile_rows,
                 n_cores,
                 self.local,
                 experts_page,
                 0,
+                block,
             ],  # fmt: skip
             runtime_args=rt,
             common_runtime_args=[x.buffer_address()],
@@ -487,7 +533,7 @@ class TtSlicedRoutedExperts:
         compute = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "used_untilize_compute.cpp"),
             core_ranges=cores,
-            compile_time_args=[CB_UT_IN, CB_UT_OUT, CB_UT_PARAM_COMPUTE, tiles_per_row],
+            compile_time_args=[CB_UT_IN, CB_UT_OUT, CB_UT_PARAM_COMPUTE, block],
             runtime_args=[],
             config=ttnn.ComputeConfigDescriptor(),
         )
@@ -498,12 +544,14 @@ class TtSlicedRoutedExperts:
                 CB_UT_OUT,
                 CB_UT_PARAM_WRITER,
                 CB_UT_SCRATCH,
-                tiles_per_row,
+                block,
                 row_bytes,
                 self.topk,
                 self.cap,
                 index_page,
-                max_tile_rows,
+                max_units,
+                blocks,
+                max_span,
             ],  # fmt: skip
             runtime_args=[],
             common_runtime_args=[row_index.buffer_address(), out.buffer_address()],
@@ -517,7 +565,7 @@ class TtSlicedRoutedExperts:
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)],
             )
 
-        scratch = max_tile_rows * ttnn.TILE_SIZE * index_page + 64  # (the writer's: its tokens' row-index pages)
+        scratch = max_span * ttnn.TILE_SIZE * index_page + 64  # (the writer's: its tokens' row-index pages)
         cbs = [
             cb(CB_UT_IN, ttnn.bfloat16, BF16_TILE_BYTES, tiles_per_row),
             cb(CB_UT_OUT, ttnn.bfloat16, BF16_TILE_BYTES, tiles_per_row * 2),
