@@ -66,7 +66,9 @@ class TestTestsPhaseRows(unittest.TestCase):
     def test_bus_bar_steps_that_ran_are_executed_stress_tests(self):
         for name, status in (("busbar_qb", "PASS"), ("busbar_mix", "FAIL")):
             r = self.rows[name]
-            self.assertEqual((r["category"], r["status"], r["executed"], r["is_covered"]), ("stress_test", status, 1, 1))
+            self.assertEqual(
+                (r["category"], r["status"], r["executed"], r["is_covered"]), ("stress_test", status, 1, 1)
+            )
 
     def test_the_checks_around_the_tests_keep_their_own_category(self):
         got = {n: self.rows[n]["category"] for n in ("tray_power", "pcie_enum_count")}
