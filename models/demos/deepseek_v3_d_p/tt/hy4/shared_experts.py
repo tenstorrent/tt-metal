@@ -57,6 +57,10 @@ BF8_TILE_BYTES, BF16_TILE_BYTES, BF4_TILE_BYTES = 1088, 2048, 576
 CB_U_X_RM, CB_U_X, CB_U_GATE, CB_U_UP, CB_U_DOWN, CB_U_PARAM_C, CB_U_PARAM_W, CB_U_SCRATCH = 0, 1, 2, 3, 4, 5, 6, 7
 CB_U_OUT, CB_U_PG, CB_U_PU, CB_U_ACT, CB_U_PD = 16, 24, 25, 26, 27
 UNIT_NONE = 0xFFFFFFFF
+# A core's circular buffers of the unit program at most (bytes): the worker L1 starts at 112,576 (41,888 B + the default
+# kernel-config ring of 70,688) and the serving form's lowest L1 tensor is at 946,944; nothing of a prefill program may
+# lie over the decode model's L1 tensors (goal50/pf/NOTES.md, FOR KA).
+UNIT_L1_CAP = 834368
 
 
 def _trims(value: str | None = None) -> frozenset:
@@ -584,16 +588,16 @@ class TtSlicedRoutedExperts:
         counts,
         m_max: int | None = None,
         part: int | None = None,
-        u_min: int | None = None,
     ):
         """The chip's local experts on the rows of the dispatch buffer -> bf8 tiles [cap, emb], each expert's rows in
-        its region: what ``routed`` gives, by ONE program of this module (the trim ``unit``). A core takes one UNIT:
-        some tile rows of one expert-slice (the reader cuts the chip's slices into units by the real counts, so that
-        the busiest core has the fewest tile rows the cores allow); it reads the slice's gate, up and down tiles
-        itself and runs the op's tile arithmetic on its rows (kernels/unit_compute.cpp), in chunks of ``m_max`` tile
-        rows. No fabric, no semaphore, nothing between cores. ``part``: down's output tiles a pass over its K rows."""
-        m_max = m_max or int(os.environ.get("HY4_UNIT_M", "4"))
-        part = part or int(os.environ.get("HY4_UNIT_P", "16"))
+        its region: what ``routed`` gives, by ONE program of this module (the trim ``unit``). Every core of the grid
+        runs it; a core's tasks (pieces of at most ``m_max`` tile rows of an expert-slice, cut by the reader from the
+        real counts: the kernel-agent line's form, 9d2b21e521d) are derived on the device; the core reads its slices'
+        gate, up and down tiles itself and runs the op's tile arithmetic (kernels/unit_compute.cpp). No fabric, no
+        semaphore, nothing between cores. ``part``: down's output tiles a pass over its K rows (one bank's run).
+        HY4_UNIT_M / HY4_UNIT_P: m_max / part for a job (defaults 5 / 8)."""
+        m_max = m_max or int(os.environ.get("HY4_UNIT_M", "5"))
+        part = part or int(os.environ.get("HY4_UNIT_P", "8"))
         shared = self.shared
         emb, channels = self.emb_dim, int(shared.gate_up.shape[-1])
         tile = ttnn.TILE_SIZE
@@ -605,6 +609,7 @@ class TtSlicedRoutedExperts:
         )
         assert buffer.layout == ttnn.ROW_MAJOR_LAYOUT and n_gu == BANKS and nb * bw * tile == emb and nd % part == 0
         assert part % w == 0 and 1 <= m_max <= 8 and self.local <= self.grid[0] * self.grid[1]
+        assert (nd // BANKS) % part == 0 and nd % BANKS == 0  # a down part is one bank's run of `part` tiles
         for t in (shared.gate_up, shared.down):
             mc = t.memory_config()
             assert t.dtype == ttnn.bfloat4_b and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
@@ -613,12 +618,11 @@ class TtSlicedRoutedExperts:
             ttnn.Shape(list(buffer.shape)), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, self.mesh_device, ttnn.DRAM_MEMORY_CONFIG
         )
         gx, gy = self.grid
-        # Every core of the grid runs the program; a core's unit (some tile rows of one slice) is chosen by the
-        # reader from the chip's counts (kernels/unit_reader.cpp): a slice of T tile rows is cut into units of at most
-        # U tile rows, U the fewest (at least u_min: HY4_UNIT_UMIN) for which the chip's units fit its cores.
-        u_min = int(os.environ.get("HY4_UNIT_UMIN", "2")) if u_min is None else u_min
+        # Every core of the grid runs the program with its index as its one runtime argument. The reader derives the
+        # tasks on the device from the counts page (kernels/unit_reader.cpp): each slice cut into ceil(T / m_max)
+        # near-equal pieces, core c takes piece c and piece c + cores.
         n_cores = gx * gy
-        assert self.local <= n_cores and u_min >= 1, (self.local, n_cores, u_min)
+        assert self.local <= n_cores, (self.local, n_cores)
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
         rt = ttnn.RuntimeArgs()
         for y in range(gy):
@@ -649,7 +653,6 @@ class TtSlicedRoutedExperts:
                 BF4_TILE_BYTES,
                 self.local,
                 n_cores,
-                u_min,
             ],  # fmt: skip
             runtime_args=rt,
             common_runtime_args=[
@@ -732,17 +735,23 @@ class TtSlicedRoutedExperts:
             (CB_U_PG, ttnn.bfloat16, BF16_TILE_BYTES, m_max * n_gu),
             (CB_U_PU, ttnn.bfloat16, BF16_TILE_BYTES, m_max * n_gu),
             (CB_U_ACT, ttnn.bfloat8_b, BF8_TILE_BYTES, m_max * n_gu),
-            (CB_U_DOWN, ttnn.bfloat4_b, BF4_TILE_BYTES, 4 * part),  # four K rows of a part
+            (CB_U_DOWN, ttnn.bfloat4_b, BF4_TILE_BYTES, 8 * part),  # two read batches of four K rows of a part
             (CB_U_PD, ttnn.bfloat16, BF16_TILE_BYTES, m_max * part),
             (CB_U_OUT, ttnn.bfloat8_b, BF8_TILE_BYTES, 4 * w),
             (CB_U_PARAM_C, ttnn.uint32, 64, 1),
             (CB_U_PARAM_W, ttnn.uint32, 64, 1),
-            (CB_U_SCRATCH, ttnn.uint32, 2 * experts_page + 64 + 64, 1),
+            # the reader's scratch: counts, regions, table, then its gate staging (a quarter K-block: 4 K rows x 8 banks)
+            (CB_U_SCRATCH, ttnn.uint32, 2 * experts_page + 64 + 64 + (bw // 4) * n_gu * BF4_TILE_BYTES, 1),
         ]
+        total = sum(page * pages for _, _, page, pages in sizes)
+        assert total <= UNIT_L1_CAP, (
+            f"the unit program's circular buffers take {total} B a core (m_max {m_max}, part {part}); the cap is "
+            f"{UNIT_L1_CAP}: in the serving process they must end below the decode model's lowest L1 tensor"
+        )
         if not getattr(self, "_unit_logged", False):
             self._unit_logged = True
             logger.info(
-                f"HY4_PF unit program: {self.local} slices on {gx} x {gy} cores (units of at least {u_min} tile rows), chunks of {m_max} tile rows, down in "
+                f"HY4_PF unit program: {self.local} slices on {gx} x {gy} cores (pieces derived on the device), chunks of {m_max} tile rows, down in "
                 f"parts of {part} tiles; circular buffers {sum(page * pages for _, _, page, pages in sizes)} B a core"
             )
         io = [buffer, counts, region_offsets, self.local_ids, shared.gate_up, shared.down, out]
