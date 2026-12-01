@@ -57,6 +57,37 @@ RoutingTableGenerator::RoutingTableGenerator(const TopologyMapper& topology_mapp
             continue;  // no express links: the mesh keeps the base policy and needs no ring state
         }
         this->express_rings_[mesh_id_val] = std::make_unique<AxisRouteTopology>(std::move(*rings));
+        const auto& express_rings = *this->express_rings_[mesh_id_val];
+        std::stringstream ring_log;
+        ring_log << "Express ring topology for mesh M" << mesh_id_val << ": axis="
+                 << (express_rings.axis_dim == 0 ? "Y" : "X") << " (dim " << express_rings.axis_dim
+                 << "), length=" << express_rings.axis_len << ", wraps=" << std::boolalpha << express_rings.wraps;
+        for (std::size_t domain = 0; domain < express_rings.forward_cycle.size(); domain++) {
+            ring_log << "\n  ring " << domain << ": [";
+            const auto& cycle = express_rings.forward_cycle[domain];
+            for (std::size_t pos = 0; pos < cycle.size(); pos++) {
+                ring_log << (pos == 0 ? "" : ", ") << cycle[pos];
+            }
+            ring_log << "]";
+        }
+        if (!express_rings.crossovers.empty()) {
+            ring_log << "\n  crossovers (continuing ring " << express_rings.continue_src_domain << "): [";
+            for (std::size_t i = 0; i < express_rings.crossovers.size(); i++) {
+                const auto& [src, dst] = express_rings.crossovers[i];
+                ring_log << (i == 0 ? "" : ", ") << src << "->" << dst;
+            }
+            ring_log << "]";
+        }
+        for (std::size_t i = 0; i < express_rings.leaf_runs.size(); i++) {
+            const auto& leaf_run = express_rings.leaf_runs[i];
+            ring_log << "\n  leaf run " << i << " (anchors " << leaf_run.anchor_before << "->"
+                     << leaf_run.anchor_after << "): [";
+            for (std::size_t pos = 0; pos < leaf_run.rows.size(); pos++) {
+                ring_log << (pos == 0 ? "" : ", ") << leaf_run.rows[pos];
+            }
+            ring_log << "]";
+        }
+        log_info(tt::LogFabric, "{}", ring_log.str());
         const int express_axis = this->express_rings_[mesh_id_val]->axis_dim;
         auto orthogonal_rings = derive_ordinary_ring_topology(mesh_graph, MeshId{mesh_id_val}, 1 - express_axis);
         if (orthogonal_rings.has_value()) {

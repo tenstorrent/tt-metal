@@ -2794,7 +2794,7 @@ namespace {
 // the placement against the discovered PSD -- the same stack the other RoutingTableGenerator tests
 // use, so the logical mesh must actually be placeable on the hardware present.
 // The mesh graph is returned via out-param to keep it alive for the caller.
-std::vector<std::vector<std::vector<tt::tt_fabric::RoutingDirection>>> build_express_intra_table(
+std::vector<std::vector<std::vector<tt::tt_fabric::RoutingDirection>>> build_intra_table(
     const std::string& desc_rel_path, std::unique_ptr<tt::tt_fabric::MeshGraph>& mesh_graph_out) {
     auto& metal = tt::tt_metal::MetalContext::instance();
     const auto desc_path = std::filesystem::path(metal.rtoptions().get_root_dir()) / desc_rel_path;
@@ -2818,11 +2818,102 @@ std::vector<std::vector<std::vector<tt::tt_fabric::RoutingDirection>>> build_exp
 //   * it uses at most ONE ring crossover, and a crossing into the continuing family is terminal.
 // `axis_len` is the express axis's length and `lane_count` the other axis's. Consumes only the
 // generated table + mesh graph -> no hardware.
+struct SpineHopStats {
+    std::size_t route_count = 0;
+    std::size_t total_hops = 0;
+    int max_hops = 0;
+    std::vector<std::size_t> histogram;
+
+    double average_hops() const {
+        return route_count == 0 ? 0.0 : static_cast<double>(total_hops) / static_cast<double>(route_count);
+    }
+};
+
+std::string format_hop_histogram(const SpineHopStats& stats) {
+    std::string histogram;
+    for (std::size_t hops = 0; hops < stats.histogram.size(); ++hops) {
+        if (stats.histogram[hops] == 0) {
+            continue;
+        }
+        histogram += fmt::format("{}{}:{}", histogram.empty() ? "" : ", ", hops, stats.histogram[hops]);
+    }
+    return histogram;
+}
+
+void log_hop_stats(const std::string& topology, const SpineHopStats& stats) {
+    log_info(
+        tt::LogTest,
+        "Route hops for {} (ordered non-self pairs): routes={}, average={:.6f}, max={}, histogram={{{}}}",
+        topology,
+        stats.route_count,
+        stats.average_hops(),
+        stats.max_hops,
+        format_hop_histogram(stats));
+}
+
+// Walk a generated routing table without assuming an express-ring policy. This provides a common
+// functionality and hop-count measurement for base meshes and arbitrary future express patterns.
+void measure_axis_hops(
+    const tt::tt_fabric::MeshGraph& mesh_graph,
+    const std::vector<std::vector<std::vector<tt::tt_fabric::RoutingDirection>>>& intra,
+    int axis,
+    int axis_len,
+    int lane_count,
+    SpineHopStats* hop_stats) {
+    using D = tt::tt_fabric::RoutingDirection;
+    const auto& conn = mesh_graph.get_intra_mesh_connectivity()[0];
+    ASSERT_TRUE(axis == 0 || axis == 1);
+    ASSERT_NE(hop_stats, nullptr);
+    *hop_stats = {};
+
+    const auto chip_at = [&](int pos, int lane) {
+        return axis == 0 ? pos * lane_count + lane : lane * axis_len + pos;
+    };
+    const auto step = [&](int chip, D dir) -> int {
+        for (const auto& [neighbor, edge] : conn[chip]) {
+            if (edge.port_direction == dir) {
+                return static_cast<int>(neighbor);
+            }
+        }
+        return -1;
+    };
+
+    for (int lane = 0; lane < lane_count; ++lane) {
+        for (int src_pos = 0; src_pos < axis_len; ++src_pos) {
+            for (int dst_pos = 0; dst_pos < axis_len; ++dst_pos) {
+                if (src_pos == dst_pos) {
+                    continue;
+                }
+                const int src = chip_at(src_pos, lane);
+                const int dst = chip_at(dst_pos, lane);
+                int cur = src;
+                int hops = 0;
+                while (cur != dst) {
+                    const int next = step(cur, intra[0][cur][dst]);
+                    ASSERT_GE(next, 0) << "no next hop on axis route " << src << "->" << dst << " at chip " << cur;
+                    cur = next;
+                    ASSERT_LE(++hops, axis_len + 4) << "routing loop on axis route " << src << "->" << dst;
+                }
+                if (lane == 0) {
+                    ++hop_stats->route_count;
+                    hop_stats->total_hops += hops;
+                    hop_stats->max_hops = std::max(hop_stats->max_hops, hops);
+                    if (hop_stats->histogram.size() <= static_cast<std::size_t>(hops)) {
+                        hop_stats->histogram.resize(hops + 1, 0);
+                    }
+                    ++hop_stats->histogram[hops];
+                }
+            }
+        }
+    }
+}
+
 void assert_spine_deadlock_free(
     const tt::tt_fabric::MeshGraph& mesh_graph,
     const std::vector<std::vector<std::vector<tt::tt_fabric::RoutingDirection>>>& intra,
     int axis_len,
-    int lane_count) {
+    int lane_count,
+    SpineHopStats* hop_stats = nullptr) {
     using D = tt::tt_fabric::RoutingDirection;
     const tt::tt_fabric::MeshId mesh{0};
     const auto& conn = mesh_graph.get_intra_mesh_connectivity()[0];
@@ -2900,6 +2991,17 @@ void assert_spine_deadlock_free(
                 }
                 EXPECT_LE(crossovers, 1)
                     << "spine route " << src << "->" << dst << " used " << crossovers << " crossovers";
+                // Every lane has the same logical 32-chip axis. Collect one lane so route_count is
+                // the intuitive N*(N-1) ordered non-self pairs rather than that value times lane_count.
+                if (hop_stats != nullptr && lane == 0) {
+                    ++hop_stats->route_count;
+                    hop_stats->total_hops += hops;
+                    hop_stats->max_hops = std::max(hop_stats->max_hops, hops);
+                    if (hop_stats->histogram.size() <= static_cast<std::size_t>(hops)) {
+                        hop_stats->histogram.resize(hops + 1, 0);
+                    }
+                    ++hop_stats->histogram[hops];
+                }
             }
         }
     }
@@ -2912,7 +3014,7 @@ TEST(ExpressLinkRoutingTest, IntraMesh8x4DeadlockFree) {
         GTEST_SKIP() << kNoClusterSkipMsg;
     }
     std::unique_ptr<tt::tt_fabric::MeshGraph> mg;
-    const auto intra = build_express_intra_table(
+    const auto intra = build_intra_table(
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_8x4_mesh_graph_descriptor.textproto", mg);
     ASSERT_EQ(intra.size(), 1u);
     ASSERT_EQ(intra[0].size(), 32u);
@@ -2937,7 +3039,7 @@ TEST(ExpressLinkRoutingTest, IntraMesh16x4MergedFamiliesDeadlockFree) {
         GTEST_SKIP() << "express_links_16x4 declares 2 host ranks; run under tt-run with 2 ranks";
     }
     std::unique_ptr<tt::tt_fabric::MeshGraph> mg;
-    const auto intra = build_express_intra_table(
+    const auto intra = build_intra_table(
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_16x4_mesh_graph_descriptor.textproto", mg);
     ASSERT_EQ(intra.size(), 1u);
     ASSERT_EQ(intra[0].size(), 64u);
@@ -2953,7 +3055,7 @@ TEST(ExpressLinkRoutingTest, IntraMesh32x4DeadlockFree) {
         GTEST_SKIP() << "express_links_32x4 declares 4 host ranks; run under tt-run with 4 ranks";
     }
     std::unique_ptr<tt::tt_fabric::MeshGraph> mg;
-    const auto intra = build_express_intra_table(
+    const auto intra = build_intra_table(
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_32x4_mesh_graph_descriptor.textproto", mg);
     ASSERT_EQ(intra.size(), 1u);
     ASSERT_EQ(intra[0].size(), 128u);
@@ -2970,7 +3072,45 @@ TEST(ExpressLinkRoutingTest, IntraMesh32x4DeadlockFree) {
     EXPECT_EQ(t[0][8], D::S);   // row0(ex8)->row2(ex4): single crossover, base S first
     EXPECT_EQ(t[0][0], D::C);   // self
 
-    assert_spine_deadlock_free(*mg, intra, /*axis_len=*/32, /*lane_count=*/4);
+    SpineHopStats hop_stats;
+    assert_spine_deadlock_free(*mg, intra, /*axis_len=*/32, /*lane_count=*/4, &hop_stats);
+    ASSERT_EQ(hop_stats.route_count, 32u * 31u);
+
+    log_hop_stats("ex4+ex8 express mesh, one 32-chip axis", hop_stats);
+}
+
+TEST(ExpressLinkRoutingTest, CompareBaseAndExpress32ChipAxisHopStats) {
+    if (!express_link_cluster_available()) {
+        GTEST_SKIP() << kNoClusterSkipMsg;
+    }
+    if (world_size() != 4) {
+        GTEST_SKIP() << "32x4 comparison declares 4 host ranks; run under tt-run with 4 ranks";
+    }
+
+    std::unique_ptr<tt::tt_fabric::MeshGraph> base_mesh;
+    const auto base_intra = build_intra_table(
+        "tests/tt_metal/tt_fabric/custom_mesh_descriptors/subtorus/subtorus_32x4_mesh_graph_descriptor.textproto",
+        base_mesh);
+    ASSERT_EQ(base_intra.size(), 1u);
+    ASSERT_EQ(base_intra[0].size(), 128u);
+    SpineHopStats base_stats;
+    measure_axis_hops(*base_mesh, base_intra, /*axis=*/0, /*axis_len=*/32, /*lane_count=*/4, &base_stats);
+
+    std::unique_ptr<tt::tt_fabric::MeshGraph> express_mesh;
+    const auto express_intra = build_intra_table(
+        "tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_32x4_mesh_graph_descriptor.textproto",
+        express_mesh);
+    ASSERT_EQ(express_intra.size(), 1u);
+    ASSERT_EQ(express_intra[0].size(), 128u);
+    SpineHopStats express_stats;
+    measure_axis_hops(
+        *express_mesh, express_intra, /*axis=*/0, /*axis_len=*/32, /*lane_count=*/4, &express_stats);
+
+    ASSERT_EQ(base_stats.route_count, 32u * 31u);
+    ASSERT_EQ(express_stats.route_count, base_stats.route_count);
+    EXPECT_LT(express_stats.average_hops(), base_stats.average_hops());
+    log_hop_stats("base sub-torus mesh, one 32-chip axis", base_stats);
+    log_hop_stats("ex4+ex8 express mesh, one 32-chip axis", express_stats);
 }
 
 TEST(ExpressLinkRoutingTest, IntraMesh4x32ExpressOnDim1) {
@@ -2981,7 +3121,7 @@ TEST(ExpressLinkRoutingTest, IntraMesh4x32ExpressOnDim1) {
         GTEST_SKIP() << "express_links_4x32 declares 4 host ranks; run under tt-run with 4 ranks";
     }
     std::unique_ptr<tt::tt_fabric::MeshGraph> mg;
-    const auto intra = build_express_intra_table(
+    const auto intra = build_intra_table(
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_4x32_mesh_graph_descriptor.textproto", mg);
     ASSERT_EQ(intra.size(), 1u);
     ASSERT_EQ(intra[0].size(), 128u);
