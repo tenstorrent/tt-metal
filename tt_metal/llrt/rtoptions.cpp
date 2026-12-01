@@ -659,8 +659,8 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
 
         // TT_METAL_CLEAR_L1
         // Clear L1 memory on device initialization.
-        // Default: 0 (don't clear)
-        // Usage: export TT_METAL_CLEAR_L1=1
+        // Default: 1 (zero L1 so no process inherits another's residue)
+        // Usage: export TT_METAL_CLEAR_L1=0 to opt out
         case EnvVarID::TT_METAL_CLEAR_L1: this->clear_l1 = is_env_enabled(value); break;
 
         // TT_METAL_CLEAR_DRAM

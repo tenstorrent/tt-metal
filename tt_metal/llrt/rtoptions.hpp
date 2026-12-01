@@ -279,7 +279,11 @@ class RunTimeOptions {
     // Temporary: rdcycle DFB init timing in device firmware. Deprecate once profiler covers this.
     bool measure_dfb_init_time_enabled = false;
 
-    bool clear_l1 = false;
+    // Zero worker-core L1 on device init. Keeps non-mailbox L1 regions (user CB
+    // backing memory, LLK private bands, pack/unpack ping-pong areas) from carrying
+    // bytes left by a previous process or close/open cycle, which the next kernel
+    // chain can otherwise read before it writes. TT_METAL_CLEAR_L1=0 opts out.
+    bool clear_l1 = true;
     bool clear_dram = false;
 
     size_t pinned_memory_cache_limit_bytes = 4ULL * 1024 * 1024 * 1024;
