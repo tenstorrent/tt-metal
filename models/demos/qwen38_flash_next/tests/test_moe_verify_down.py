@@ -11,6 +11,7 @@ import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.tt import moe as moe_module
+from models.demos.qwen38_flash_next.tt.matmul_configs import DECODE_CONFIGS
 from models.demos.qwen38_flash_next.tt.moe import Qwen38MoE, verify_down_config
 
 T = 32
@@ -23,7 +24,7 @@ GRID = ttnn.CoreCoord(11, 10)  # a Blackhole chip's compute grid
 )
 def test_which_shapes_take_the_tuned_verify_program(m, tuned):
     """One tile row is the decode step's own config; 2 .. 4 whole tile rows (k = 1 .. 3) the widened one."""
-    config = verify_down_config(m, INTER, HIDDEN, EPD, GRID)
+    config = verify_down_config(m, INTER, HIDDEN, EPD, GRID, ttnn.bfloat4_b)
     assert (config is not None) is tuned
     if tuned:
         assert isinstance(config, ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig)
@@ -32,12 +33,30 @@ def test_which_shapes_take_the_tuned_verify_program(m, tuned):
 
 
 def test_a_small_grid_keeps_the_default_program():
-    assert verify_down_config(2 * T, INTER, HIDDEN, EPD, ttnn.CoreCoord(4, 4)) is None
+    assert verify_down_config(2 * T, INTER, HIDDEN, EPD, ttnn.CoreCoord(4, 4), ttnn.bfloat4_b) is None
+
+
+@pytest.mark.parametrize(
+    "weight_dtype, key", [(ttnn.bfloat4_b, "routed_down_bfp4"), (ttnn.bfloat8_b, "routed_down")], ids=["bfp4", "bf8"]
+)
+def test_the_verify_program_is_the_one_tuned_for_the_weights(weight_dtype, key):
+    """The decode step's routed_down entry for the weights' dtype (matmul_configs.config_key), as at one tile row: on
+    bfp4 weights the bf8 entry is bit-identical but slower at verify rows."""
+    grid, in0_block_w = DECODE_CONFIGS[key]
+    config = verify_down_config(4 * T, INTER, HIDDEN, EPD, GRID, weight_dtype)
+    assert (config.compute_with_storage_grid_size.x, config.compute_with_storage_grid_size.y) == grid
+    assert config.in0_block_w == in0_block_w
 
 
 def _moe(decode_matmul_configs, decode_config="decode-config"):
     moe = SimpleNamespace(
-        cfg=SimpleNamespace(inter=INTER, hidden=HIDDEN, decode_matmul_configs=decode_matmul_configs, decode_glue=True),
+        cfg=SimpleNamespace(
+            inter=INTER,
+            hidden=HIDDEN,
+            decode_matmul_configs=decode_matmul_configs,
+            decode_glue=True,
+            expert_down_dtype=ttnn.bfloat4_b,
+        ),
         expert_compute="expert-compute",  # Qwen38MoE's (main: HiFi2, or LoFi with expert_lofi)
         experts_per_device=EPD,
         grid=GRID,
