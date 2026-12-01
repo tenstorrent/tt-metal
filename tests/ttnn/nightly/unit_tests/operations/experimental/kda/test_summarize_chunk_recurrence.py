@@ -734,3 +734,10 @@ def test_summarize_chunk_recurrence_does_not_expose_prototype_modes(
         ttnn.experimental.kda.summarize_chunk_recurrence(
             *inputs, actual_start=zero_actual_start, **{removed_keyword: True}
         )
+
+
+def test_sp_payload_contracts(device, expect_error):
+    """Missing and stray SP payloads fail at the owning operation boundary."""
+    inputs = device_protocol(host_protocol(2, 4, 32, 32), device)
+    with expect_error(TypeError, "incompatible function arguments"):
+        ttnn.experimental.kda.summarize_chunk_recurrence(*inputs, actual_start=None)

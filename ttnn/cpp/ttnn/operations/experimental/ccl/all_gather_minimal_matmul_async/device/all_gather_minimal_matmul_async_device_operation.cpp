@@ -8,16 +8,16 @@
 #include <cstdint>
 #include <optional>
 #include <vector>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include "all_gather_minimal_matmul_async_program_factory.hpp"
 #include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
 #include "ttnn/device_operation_detail.hpp"
 
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -87,6 +87,11 @@ void validate_rows(
             K,
             ag_rows,
             ag.padded_shape()[-1]);
+        TT_FATAL(
+            ag.dtype() == act_tensor.dtype(),
+            "all_gather_minimal_matmul_async persistent_output_buffer dtype ({}) must match the input's ({})",
+            ag.dtype(),
+            act_tensor.dtype());
     }
     if (attributes.fused_ternary_scalar.has_value() && tensor_args.fused_ternary_input_a.has_value() &&
         tensor_args.fused_ternary_input_b.has_value()) {
@@ -162,7 +167,7 @@ ttsl::hash::hash_t AllGatherMinimalMatmulAsyncOp::compute_program_hash(
                                       : std::optional<BlockSizes>(default_block_sizes(M, K, N, fp32_dest_acc_en));
     // The factory sizes the output buffer to one row when each core has a single M block (agmm_single_m_block); the
     // row count is not in the hash.
-    const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig());
+    const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*act_tensor.device()));
     const bool transposed = resolve_transpose_core_grid(attributes, M, N, fabric_2d);
     const auto grid = attributes.config.has_value() ? attributes.config->compute_with_storage_grid_size
                                                     : act_tensor.device()->compute_with_storage_grid_size();
@@ -198,7 +203,7 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
     // Device/storage checks, repeated on every cache hit.
     validate_operands_on_device(tensor_args);
 
-    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig())) {
+    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*act_tensor.device()))) {
         TT_FATAL(
             !tensor_args.persistent_weight_buffer.has_value(),
             "all_gather_minimal_matmul_async: FSDP is not ported to Fabric2D");
@@ -513,8 +518,8 @@ AllGatherMinimalMatmulAsyncOp::spec_return_value_t AllGatherMinimalMatmulAsyncOp
     std::vector<tt::tt_metal::TensorSpec> output_specs;
     output_specs.reserve(chunks + 1 + (fsdp_fused ? 1 : 0));
 
-    output_specs.push_back(
-        tt::tt_metal::TensorSpec(intermediate_shape, TensorLayout(dtype, PageConfig(Layout::TILE), memory_config)));
+    output_specs.push_back(tt::tt_metal::TensorSpec(
+        intermediate_shape, TensorLayout(in0_input_tensor.dtype(), PageConfig(Layout::TILE), memory_config)));
 
     if (fsdp_fused) {
         // Gathered weight intermediate: [K_full, N_local] = [K_local * fsdp_ring_size, N_local].
