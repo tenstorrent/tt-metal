@@ -14,7 +14,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.ws_expert.bench_util import aiclk_mhz, quantize, to_dev
-from models.demos.ws_expert.tests.test_ws_fab_bench import FAB, TORUS
+from models.demos.ws_expert.tests.test_ws_fab_bench import FAB, TORUS, router_cfg
 from models.demos.ws_expert.tests.test_ws_lane import chip_pcc, chip_time, lcfg_from_env
 from models.demos.ws_expert.ws_expert import interleave_gu
 from models.demos.ws_expert.ws_group import GCfg
@@ -270,6 +270,28 @@ def test_ws_lane5_glx_oneway_cols(mesh_device, M):
     l5 = L5Cfg(hmc=2, **{k: int(v) for k, v in env_kv("WS_L5").items()})
     Ms = [M] * cfg.nexp
     rows, pcs = run5(mesh_device, cfg, lc, l5, Ms, f"glx one-way columns G 4 M {M}", warm=3, meas=3)
+    assert M == 0 or min(pcs.values()) > 0.999
+
+
+QB_RING = {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_X, "fabric_router_config": router_cfg(15232)}
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [QB_RING], indirect=True)
+@pytest.mark.parametrize("place", [0, 1], ids=["fixed", "placed"])
+@pytest.mark.parametrize("M", [586, 0], ids=["m586", "mzero"])
+def test_ws_lane5_qb_oneway_ring(mesh_device, M, place):
+    """The QuietBox (4 x p300c, a 1 x 4 X torus: TT_MESH_GRAPH_DESC_PATH a 1 x 4 RING descriptor, 2 links a pair) as one
+    EP-4 Y ring: one-way lanes, 2 links x 2 directions = G 4, 160 experts (40 a lane, 3 hops), as
+    test_ws_lane5_glx_oneway_cols on one 4-chip column. M 0: weights only. WS_L5 overrides L5Cfg fields."""
+    cfg, lc, l5 = configs(int(os.environ.get("WS_NEXP", "160")), 4, 8192)
+    lc.oneway = True
+    lc.subcycles = True
+    lc.cycles = [[(0, c) for c in range(4)]]
+    lc.slots = os.environ.get("WS_ONEWAY_SLOTS", "d0,d0,any,any")
+    l5 = L5Cfg(hmc=2, place=place, **{k: int(v) for k, v in env_kv("WS_L5").items()})
+    Ms = [M] * cfg.nexp
+    rows, pcs = run5(mesh_device, cfg, lc, l5, Ms, f"qb one-way ring G 4 place {place} M {M}", warm=3, meas=3)
     assert M == 0 or min(pcs.values()) > 0.999
 
 

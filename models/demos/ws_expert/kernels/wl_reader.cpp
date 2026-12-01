@@ -333,9 +333,26 @@ void kernel_main() {
         const uint32_t l_bufidx = get_semaphore(get_arg_val<uint32_t>(a_++));
         tmx[d] = get_arg_val<uint32_t>(a_++);
         tmy[d] = get_arg_val<uint32_t>(a_++);
+#ifdef WL_HO_BUFSZ
+        // (one-way lanes: direction 1 is a header-only channel of the partner lane's mux, for the credits)
+        const size_t bufsz = d == 1 ? WL_HO_BUFSZ : mux_bufsz;
+#else
+        const size_t bufsz = mux_bufsz;
+#endif
         mux[d] = tt::tt_fabric::build_connection_to_fabric_endpoint<mux_nbuf>(
-            muxx[d], muxy[d], chan, mux_nbuf, mux_bufsz, ch_base, conn_info, handshake, flow, bufidx, l_flow,
-            l_teardown, l_bufidx);
+            muxx[d],
+            muxy[d],
+            chan,
+            mux_nbuf,
+            bufsz,
+            ch_base,
+            conn_info,
+            handshake,
+            flow,
+            bufidx,
+            l_flow,
+            l_teardown,
+            l_bufidx);
         tt::tt_fabric::wait_for_fabric_endpoint_ready(muxx[d], muxy[d], mux_status, l_status);
         tt::tt_fabric::fabric_client_connect(mux[d]);
     }
@@ -1595,15 +1612,20 @@ void kernel_main() {
 #endif
 #endif
 #ifndef WL_NO_FABRIC
-    // mux teardown: every client disconnects; client 0 of each mux stops it once all others have
+    // mux teardown: every client disconnects; client 0 of each mux stops it once all others have. Every connection's
+    // done signal goes out before any master waits: with one-way lanes two groups' masters each count the other
+    // group's clients (its header-only channels), so a master waiting first would wait on the other's
     for (uint32_t d = 0; d < 2; ++d) {
         tt::tt_fabric::fabric_client_disconnect(mux[d]);
+        if (!master[d]) {
+            noc_semaphore_inc(get_noc_addr(tmx[d], tmy[d], term_sync[d]), 1);
+            noc_async_atomic_barrier();
+        }
+    }
+    for (uint32_t d = 0; d < 2; ++d) {
         if (master[d]) {
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(term_sync[d]), mux_clients - 1);
             tt::tt_fabric::fabric_endpoint_terminate(muxx[d], muxy[d], mux_term);
-        } else {
-            noc_semaphore_inc(get_noc_addr(tmx[d], tmy[d], term_sync[d]), 1);
-            noc_async_atomic_barrier();
         }
     }
 #endif

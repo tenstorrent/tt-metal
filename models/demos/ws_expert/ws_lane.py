@@ -326,7 +326,10 @@ def build_lane(
     ln = lanes((R, Cn), lc)
     groups = [lane_cores(g, G) for g in range(G)]
     C = [c for gr in groups for c in gr]
-    muxes = [] if lc.nofab else [mux_core(g, d, G) for g in range(G) for d in range(2)]
+    # (one-way lanes: group g's packets on its own mux (direction 0); its credits (direction 1) on header-only channels
+    # of its partner g ^ 1's mux, whose direction 0 is g's direction 1 - one mux a group, as ws_lane5)
+    oneway = lc.oneway and not lc.nofab
+    muxes = [] if lc.nofab else [mux_core(g, d, G) for g in range(G) for d in range(1 if oneway else 2)]
     assert not set(muxes) & set(C)
     gx, gy = mesh.compute_with_storage_grid_size().x, mesh.compute_with_storage_grid_size().y
     assert all(x < gx and y < gy for x, y in C + muxes), f"core layout outside the {gx} x {gy} grid"
@@ -395,14 +398,19 @@ def build_lane(
     else:
         mcfg = fabric_mux.Config(
             num_full_size_channels=GC,
-            num_header_only_channels=0,
+            num_header_only_channels=GC if oneway else 0,
             num_buffers_per_full_size_channel=lc.nbuf,
-            num_buffers_per_header_only_channel=0,
+            num_buffers_per_header_only_channel=lc.nbuf if oneway else 0,
             full_size_channel_buffer_size_bytes=fabric_mux.channel_buffer_size_bytes(mesh),
             base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
         )
         ctype = fabric_mux.ChannelType.FULL_SIZE
-        client_ct = list(fabric_mux.client_compile_time_args(num_clients=GC, channel_type=ctype, config=mcfg))
+        hotype = fabric_mux.ChannelType.HEADER_ONLY
+        nclients = 2 * GC if oneway else GC  # (a mux's clients: its termination master waits for the rest)
+        client_ct = list(fabric_mux.client_compile_time_args(num_clients=nclients, channel_type=ctype, config=mcfg))
+        if oneway:
+            ho_ct = list(fabric_mux.client_compile_time_args(num_clients=nclients, channel_type=hotype, config=mcfg))
+            assert ho_ct[0] == client_ct[0] and ho_ct[2:] == client_ct[2:], (ho_ct, client_ct)
         mesh_id = int(node(mesh, (0, 0)).mesh_id)
     dm = lambda risc: ttnn.DataMovementConfigDescriptor(
         processor=ttnn.DataMovementProcessor.RISCV_0 if risc == 0 else ttnn.DataMovementProcessor.RISCV_1,
@@ -568,7 +576,8 @@ def build_lane(
                         + ([("WL_NO_FABRIC", "1")] if lc.nofab else FAB_DEFS)
                         + [("WL_WPOLL", str(lc.wpoll))]
                         + ([("WL_ARR_WRITE", str(arr_stage.buffer_address()))] if lc.arr_write else [])
-                        + ([("WL_ARR_NF", "1")] if lc.arr_nf else []),
+                        + ([("WL_ARR_NF", "1")] if lc.arr_nf else [])
+                        + ([("WL_HO_BUFSZ", str(ho_ct[1]))] if oneway else []),
                         config=dm(1),
                     )
                 )
@@ -646,9 +655,10 @@ def build_lane(
             sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cset, initial_value=0) for s in range(6)]
             p = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
             if not lc.nofab:
+                nmux = 1 if oneway else 2
                 for g, gr in enumerate(groups):
                     cyc, link = ln[g]
-                    for d in range(2):
+                    for d in range(nmux):
                         m = mux_core(g, d, G)
                         p.kernels[mux_idx].runtime_args[m[0]][m[1]].extend(
                             mcfg.kernel_runtime_args(
@@ -659,7 +669,11 @@ def build_lane(
                                 mux_logical_core=ttnn.CoreCoord(*m),
                             )
                         )
-                    for d in range(2):
+                # (the clients: direction d's 17 words a core; full-size channel j of the group's own mux d, or with
+                # one-way lanes direction 1 header-only channel j of the partner's mux)
+                cl, term = {}, {}
+                for g, gr in enumerate(groups):
+                    for d in range(nmux):
                         m = mux_core(g, d, G)
                         mux_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m))
                         master_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*gr[0]))
@@ -679,7 +693,35 @@ def build_lane(
                             )
                             if j == 0:
                                 term_sem = args[10]
-                            p.kernels[rd_idx[g]].runtime_args[x][y].extend(args)
+                            cl[(g, d, j)] = list(args)
+                        term[(g, d)] = term_sem
+                if oneway:
+                    for g, gr in enumerate(groups):
+                        pg = g ^ 1
+                        assert ln[pg][1] == ln[g][1], "partner lanes on one link"
+                        assert nxt[pg][0] == nxt[g][1], "the partner's direction 0 is this lane's direction 1"
+                        m = mux_core(pg, 0, G)
+                        mux_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m))
+                        master_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*groups[pg][0]))
+                        for j, (x, y) in enumerate(gr):
+                            cl[(g, 1, j)] = list(
+                                fabric_mux.client_runtime_args(
+                                    connection_valid=True,
+                                    is_termination_master=False,
+                                    channel_type=hotype,
+                                    mux_virtual_core=mux_vc,
+                                    client_index=j,
+                                    client_logical_core=ttnn.CoreCoord(x, y),
+                                    config=mcfg,
+                                    program_descriptor=p,
+                                    termination_master_virtual_core=master_vc,
+                                    termination_master_semaphore_id=term[(pg, 0)],
+                                )
+                            )
+                for g, gr in enumerate(groups):
+                    for d in range(2):
+                        for j, (x, y) in enumerate(gr):
+                            p.kernels[rd_idx[g]].runtime_args[x][y].extend(cl[(g, d, j)])
             mc = ttnn.MeshCoordinate(r, c)
             mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
     io = [x_t, idx_t, counts_t, ws_t, tab_t, wgu_ring, wd_ring, hring, hflags, xring, xflags, xprog, counts_l1, harrw]
