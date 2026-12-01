@@ -9,7 +9,7 @@ two threads (HALF_PCIE_IDS, the default: two processes of two (4, 2) groups), so
 share one Python GIL. With `depth` > 1 a group holds that many requests and prepares the next while one runs
 (Flux3KleinPipeline.serve).
 
-Measured picks per Galaxy (bf16, max img/s with the Galaxy loaded, 0-10 references): DP8 at 1024 with 0, 4 or 10
+Measured picks per Galaxy (bf16, max img/s with the Galaxy loaded, 0-10 references): DP8 at 1024 with 0, 1, 4 or 10
 references and at 2048 with 10 (Flux3KleinProcessGroups(QUARTER_PCIE_IDS, group_shape=(2, 2))), DP4 (the default) at
 every other size and reference count. For the lowest latency of one request: one SP8 x TP4 Flux3KleinPipeline on the
 whole Galaxy. DP2 is opt-in and not a pick: no measured cell had it ahead of DP4 or DP8."""
