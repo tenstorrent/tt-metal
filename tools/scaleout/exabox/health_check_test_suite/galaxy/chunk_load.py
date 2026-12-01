@@ -1110,13 +1110,11 @@ try:
         for name, t, src, ax in (("z", ref["h3"][1], LP["s"], 0), ("a1", ref["h3"][2], LP["x"], 1)):
             hh = src[0][0].shape[0]
             for i, d in enumerate(ttnn.get_device_tensors(t)):
-                rr, cc = divmod(i, C)
                 got = lp.from_torch(ttnn.to_torch(d))
-                for k, (sr, sc) in enumerate([(q, cc) for q in range(R)] if ax == 0 else [(rr, q) for q in range(C)]):
+                for k, (si, sr, sc) in enumerate(tl.gather_senders(i, R, C, ax)):
                     df = lp.diff(got[k * hh : (k + 1) * hh], src[sr][sc])
                     if df:
                         LD += 1
-                        si = sr * C + sc
                         row(
                             event="linkdata",
                             k=-1,
