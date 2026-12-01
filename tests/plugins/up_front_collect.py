@@ -441,41 +441,9 @@ def _boundary_patches(stats):
     ]
 
 
-class _TraceCaptureInCollect(RuntimeError):
-    """Raised when a collected body starts a trace capture that _drives_capture missed."""
-
-
-# Trace-capture entry points guarded at runtime during the collect window. _drives_capture only
-# reads the test function's own source, so a capture issued from a helper (e.g. a golden suite's
-# helpers.run doing begin_trace_capture / execute_trace for a trace-replay case) used to run under
-# NO_DISPATCH: the captured trace is empty/inconsistent, execute_trace(blocking=True) then hangs the
-# device and the whole session times out. Raising here aborts the body before any capture; the
-# failure is neutralized at report time like any collect failure and the body runs for real
-# (cold-compiled) in pass 2.
-_GUARDED_CAPTURE_ENTRY_POINTS = ("begin_trace_capture", "begin_mesh_trace_capture")
-
-
-def _capture_guard_patches(stats):
-    import ttnn
-
-    def build(name):
-        def _refuse(*_args, **_kwargs):
-            stats.skipped_capture += 1
-            raise _TraceCaptureInCollect(f"up_front_collect: {name} inside a collected body (runs in pass 2)")
-
-        return lambda _orig: _refuse
-
-    return [
-        _RebindPatch(ttnn.__name__, name, build(name))
-        for name in _GUARDED_CAPTURE_ENTRY_POINTS
-        if getattr(ttnn, name, None) is not None
-    ]
-
-
 def _collect_patches(stats):
-    """The patch set active during the collect window. The trace-capture guard is always on; the
-    rest is empty unless fast collect is on."""
-    patches = _capture_guard_patches(stats)
+    """The patch set active during the collect window (empty unless fast collect is on)."""
+    patches = []
     if _FAST_COLLECT:
         patches += _reference_op_patches()
         patches += _verifier_patches()
