@@ -98,6 +98,7 @@ def test_moreh_clip_grad_norm_corner_cases(input_shapes, clip_ratio, error_if_no
     )
 
 
+@pytest.mark.merge_gate
 @pytest.mark.parametrize("norm_type", [2.0, 1.0], ids=["p2", "p1"])
 def test_moreh_clip_grad_norm_large_gradient(norm_type, device):
     torch.manual_seed(0)
