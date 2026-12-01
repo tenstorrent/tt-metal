@@ -815,3 +815,55 @@ c2017 before → after the G1 kernels, three alternating sessions: 5,314 / 5,378
 - Golden test progress: 27/27 of the slice run; the full suite is the harness's run.
 - Issues encountered: Tracy's capture sometimes loses the op names or rows (device-only CSV). The bench parses by launch order from `DEVICE KERNEL DURATION [ns]` and reruns until every block has rows.
 - Tests added: `tests/ttnn/unit_tests/operations/g6_to_layout/test_g6_to_layout_noc_split.py` (host-only: the pattern per regime and the column strips' cover); probe bench `tests/.../probes/test_r5_ab.py`.
+
+## Perf 5 — round-5 operator findings (focus LOOSE_CASES[0] = case 308, R7; plus G1 / G2)
+- Date: 2026-12-01. Board: Blackhole p150b, chip 2 of bh-qb-15, profiled build. Times are device kernel ns, median of launches 2..12 of one process (`generated/meta/g6_to_layout/bench/`).
+- Summary: 4 ideas measured; 1 graduated, 3 not. The focus case 308 is unchanged (no idea cleared the noise band there without regressing other R7 cells). RM→TILE decode cases with H < 32 are 1.4–2.2× faster. Golden suite green.
+
+### Measured breakdown (case 308, R7 `same_bank_slot_writes`, 1,113,356 ns)
+Zones (G6_TO_LAYOUT_STAGE_ZONES=1, TT_METAL_PROFILER_SUM=1), cycles at 1350 MHz, median core:
+
+| RISC | zone | median | min..max over cores |
+|---|---|---:|---|
+| NCRISC | reader_build (RISC copies) | 408,788 | 407,989..409,526 |
+| NCRISC | reader_load (wait on face reads) | 601,111 | 108,419..1,079,883 |
+| BRISC | writer_build (NoC copies) | 364,752 | 364,387..369,934 |
+| BRISC | writer_waits | 577,450 | 85,619..1,065,279 |
+
+- Per-core span grades by row: 147% of the median on y = 2, 52% on y = 11, and flat across x. All of the gradient is in the read wait. The copies cost the same on every core.
+- Ablation: the R7 kernels are unchanged since Refinement 3, whose cumulative ablation still applies. Reads only 520 µs, slot-run writes only 866 µs, both without the copies 1034 µs, full 1113 µs.
+- Ranked bottleneck: row-graded DRAM read starvation on 308 (operator inference ~17% headroom), then G1's whole-tile write burst (Q2022 2,974 ns), then G2's write burst (Q2040).
+
+### Portfolio and verdicts
+| idea | verdict | before → after (ns) | domain |
+|---|---|---|---|
+| `r7_noc_split`: reader/writer NoC swap for R7 (row bands, column bands, parity, checkerboard; 17 patterns) | **not graduated** (noise on 308, regression elsewhere) | 308: best band (0,3) (x = 7..9) 1,117,787 → 1,079,872 (subagent, 3 runs), coordinator re-A/B 1,113,364 → 1,080,380 and 1,111,510 → 1,082,184 (−3.0 / −2.6%). 286 274,279 vs 271k (flat). [1,768,768,3] 155,201 → 189,959 (+22%). [1,512,512,3] 79,464 → 92,010 (+16%). [1,256,256,3] 20,223 → 23,176 (+15%) | Row-based swaps were worse (+6..17%) and swapping every core +49%, so the top rows' starvation is not a NoC-choice effect |
+| `r7_dual_noc_traffic`: each core's R7 traffic over both NoCs (alternate write NoC per run/block; part of the reads on NoC1 via dynamic-NoC mode or a raw command buffer 2) | **not graduated** (NULL, borderline) | best xr4 (every 4th tile read on NoC1 through raw cmd buf 2): 308 1,115,359 → 1,082,741 (−3.3%, noise edge); 286 flat; [1,64,64,3] 3,089 → 3,404 (+10%). Write splits +21..28%; dynamic-NoC mode alone +4.6..8.6% | Would add a raw cross-RISC command-buffer protocol for a noise-level gain |
+| `to_tile_live_face_rows` (operator candidate 2): bf16 RM→TILE writes only the live face rows of tiles with L < 32 live rows | **graduated** | Q2022 2,974 → 1,338; Q1989 4,890 → 1,893; Q1991 2,117 → 1,502; Q2024 1,528 → 1,130 (whole op, coordinator). Subagent sweep: [8,8,1536] 3,340 → 2,319; [8,16,1536] 4,893 → 3,870; [4,24,1536] ~1.05×; [2,40,1536] 3,537 → 3,051; [8,1,1536] to L1 1,993 → 1,342; [1,64,1536] flat; bf8b output flat (unchanged path) | every bf16 `row_major_to_tile` tile-row with L < 32 (H < 32 images and an image's partial last tile-row), DRAM and L1 outputs |
+| `r1_reader_shares_writes` (operator candidate 3): the reader RISC writes the tail rows of the last R1 block on its NoC | **not graduated** (NULL) | Q2040 3,780 → 3,756 (s16), 3,707 (s8); Q1993 5,256 → 5,150; Q2026 2,447 → 2,428; Q2031 92,724 → 92,606; F303 1,179,514 → 1,181,146 | The write burst runs at ~450 GB/s grid-wide, DRAM-bound, so a second issuer adds nothing. The remaining Q2040 gap is read/write non-overlap inside a one-block core |
+| m2 variant of `to_tile_live_face_rows` (skip the tilize at H = 1, BRISC builds rows) | not taken | 4–10% over m1 at H = 1 only; 1.35–1.45× slower than m1 at H ≥ 8 | would be a second path for a few % |
+
+Operator candidates:
+- operator candidate 1: not graduated. With the band split (0,3), 308 goes 1,113,364 → 1,080,380 and 1,111,510 → 1,082,184 (−2.6..3.0%, inside the noise band). Every other R7 DRAM shape is flat or slower: 286 flat, [1,768,768,3] +22%, [1,512,512,3] +16%, [1,256,256,3] +15%. The only setting that helps is a big-core allow-list whose boundary lies between 298 and 1192 tiles per core, and it was never measured.
+- operator candidate 2: graduated. Q2022 2,974 → 1,338, Q1989 4,890 → 1,893, Q1991 2,117 → 1,502, Q2024 1,528 → 1,130 ns.
+- operator candidate 3: not graduated. Q2040 3,780 → 3,756 ns (flat). The write burst is DRAM-bandwidth bound.
+
+### Graduated
+- `kernels/g6_to_layout_tile_writer.cpp`: for a bf16 tile (`tile_bytes == TILE_BYTES`) of a tile-row with `live = live_rows_of(tile_row) < 32`, the writer issues one of three write patterns:
+  - L < 16: two L·32-B writes, at faces 0 and 1.
+  - L = 16: one 1024-B write.
+  - 16 < L < 32: one 1024-B write, plus two (L−16)·32-B writes at faces 2 and 3.
+- Source and destination offsets within the tile are equal, so NoC alignment always matches.
+- The output's tile padding is never written. The spec leaves it free, and the golden check reads the logical tensor.
+- This is the one path for every bf16 RM→TILE tile with L < 32, with no carve-out. The whole-tile write that it replaced for those tiles is gone. Whole tiles remain for full tile-rows and for bfloat8_b output (a bfp8 tile has no face-row layout to slice).
+- The existing zones `wait_tile_block` / `store_tiles_block` / `tile_block_writes_flushed` cover the new writes.
+
+### Guard set / no regression
+- Golden suite `eval/golden_tests/g6_to_layout/`: PASS (run after the graduation).
+- R5 H ≥ 32 aligned ([1,64,1536]): flat. R6 bf8b output ([8,1,1536]): flat, whole tiles as before.
+- R1, R2/R7, R3/R4 kernels and the NoC split rules: unchanged (F308 / F303 / F283 / F305 / Q2031 / Q2040 run the same programs as before).
+
+### Helper bypasses — none
+(The graduated change uses plain `noc_async_write` + `TensorAccessor::get_noc_addr(page, offset)`; no kernel_lib helper covers per-face partial tile writes, but none was bypassed — the writer was already raw dataflow.)
+
+Artifacts: `perf_experiments/{r7_noc_split,r7_dual_noc_traffic,to_tile_live_face_rows,r1_reader_shares_writes}/`.
