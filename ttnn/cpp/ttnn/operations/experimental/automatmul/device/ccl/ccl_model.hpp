@@ -60,9 +60,40 @@ struct RingGeo {
     uint32_t L = 2;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int> eth;
     uint32_t fx = 11, fy = 10;
+    // GCL (2026-12-01): the group the collective runs over, one line of a mesh axis: n dies, a ring when the fabric
+    // connects its ends (rank n - 1 and 0 are fabric neighbours), else a line. eth then holds only the existing
+    // (die, dir) neighbours. QB2's (1, 4) ring is n = 4, ring.
+    uint32_t n = N;
+    bool ring = true;
+    uint32_t groups = 1;  // the axis' groups (eth keyed by group * n + rank): placement prices take the worst die
 };
 
 std::vector<uint32_t> ring_order(uint32_t r);
+
+// GCL: every group but the 4-die ring runs the general gather kernels (XAG_GEN; QB2's programs stay as they were)
+bool gen(const RingGeo& g);
+// the neighbour of rank r in direction d (0 forward r + 1, 1 backward r - 1), none past a line's end
+std::optional<uint32_t> nbr(const RingGeo& g, uint32_t r, uint32_t d);
+// G block b = 1..n-1 of rank r: delivered by the direction(s) in dirs (bit 0 forward workers, bit 1 backward) in their
+// received segment seg (ring: blocks in the order r - 1, r + 1, r - 2, r + 2, ..., the last (r + n / 2) a half from each
+// side; line: the same order without the ranks past either end)
+struct BlockSrc {
+    uint32_t dirs = 0, seg = 0;
+};
+std::vector<BlockSrc> block_table(const RingGeo& g, uint32_t r);
+// the slice in each G block of rank r (block 0: its own): its K order, by which the weight is permuted
+std::vector<uint32_t> ring_order(const RingGeo& g, uint32_t r);
+// one worker's segments per sub-block (xag_common.h XAG_GEN): sent (nss: A + forwards; 0 at a line's end) and received
+// (nsr), the ring's half last segment, the receiver's G block of each sent segment and this die's source block of each
+// forward segment (src[0] unused)
+struct WorkerSeg {
+    uint32_t nss = 0, nsr = 0;
+    bool half = false;
+    std::vector<uint32_t> dst, src;
+};
+WorkerSeg worker_seg(const RingGeo& g, uint32_t r, uint32_t d);
+// the fused programs' matmul grid: the full grid less its last row (QB2 11 x 9, Galaxy 12 x 9)
+std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g);
 uint32_t default_kbw(uint32_t Ktl, uint32_t cap = 12);
 std::vector<uint32_t> divisors(uint32_t n, uint32_t cap = 40);  // _ccl._divisors
 
@@ -191,6 +222,8 @@ std::vector<std::pair<std::string, double>> rs_prices(
     const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo,
     const AmmPlan& amm);
 std::string choose_rs(const std::vector<std::pair<std::string, double>>& prices);
+// GCL: whether a general group runs the fused RS paths (FusedRS1 / FusedRSD with n phases)
+bool rs_gen_ok(const RingGeo& g);
 
 // FusedRSD's chunk rows multiple (bank pairs); FusedRS step blocks / weight runs
 uint32_t rsd_mult(uint32_t Nbt);

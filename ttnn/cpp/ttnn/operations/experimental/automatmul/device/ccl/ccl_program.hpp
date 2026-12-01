@@ -75,6 +75,11 @@ struct Spec {
     std::function<std::array<uint32_t, 4>(uint32_t d)> strides;
     uint32_t segk = 0;
     bool swap = false;
+    // GCL: the group (ring_of the mesh axis): n dies; gen = the general gather kernels (XAG_GEN), every group but the
+    // 4-die ring. set_group sets both and the gather strides (G rows of n slices).
+    uint32_t n = N;
+    bool gen = false;
+    void set_group(const RingGeo& g);
 
     Spec(uint32_t Mt, uint32_t Ktl, uint32_t L, uint32_t depth = 8, uint32_t nslot = 12, uint32_t mode = 1,
          std::vector<Core> cores = {}, std::vector<std::pair<uint32_t, uint32_t>> gate_cores = {},

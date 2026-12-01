@@ -48,30 +48,37 @@ void kernel_main() {
         *filled = ++retired;
     };
     Cur cur;
-    for (uint32_t s = 0; s < 2 * NSUB; ++s) {
-        const Seg g = segment(s);
+#ifdef XAG_LCDIR
+    constexpr uint32_t LCDIR = XAG_LCDIR;  // GCL line: the direction whose worker copies X into G block 0
+#else
+    constexpr uint32_t LCDIR = 0;
+#endif
+    constexpr uint32_t NSS1 = NSS ? NSS : 1;  // a receive-only worker (NSS = 0) runs no iteration
+    for (uint32_t s = 0; s < NSUB * NSS; ++s) {
+        const uint32_t si = s / NSS1, sk = s - si * NSS1;  // sub-block, segment
+        const Seg g = segment(si, sk);
         if (g.n == 0) {
             continue;
         }
-        cur.set(s_ch(s >> 1), 2 * g.p0);
-        const uint32_t phoff = RS ? (s >> 1) * PHP + RS_OFF : 0;  // RS multi-phase: this phase's partial / R block
+        cur.set(s_ch(si), 2 * g.p0);
+        const uint32_t phoff = RS ? si * PHP + RS_OFF : 0;  // RS multi-phase: this phase's partial / R block
         if constexpr (RS) {
             if (NWR) {
                 volatile tt_l1_ptr uint32_t* wr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_WRITTEN));
-                if (*wr < NWR * ((s >> 1) + 1)) {
+                if (*wr < NWR * (si + 1)) {
                     // publish the previous phase's packets first: the neighbours' next phase waits for their last
                     // packets (its R gate), and this die's writers wait for that phase through the ring
                     while (retired < j) {
                         retire_one();
                     }
-                    while (*wr < NWR * ((s >> 1) + 1)) {
+                    while (*wr < NWR * (si + 1)) {
                     }
                 }
             }
         }
         const bool fromx = g.src == 0xff;
         const uint32_t base = fromx ? x_addr : g_addr;
-        const bool lcopy = LOCAL_COPY && DIR == 0 && (s & 1) == 0;
+        const bool lcopy = LOCAL_COPY && DIR == LCDIR && sk == 0;
         uint32_t need = g.need0;
         const uint32_t seg_end = j + g.n;
         for (uint32_t i = 0; i < g.n; ++i, ++j) {

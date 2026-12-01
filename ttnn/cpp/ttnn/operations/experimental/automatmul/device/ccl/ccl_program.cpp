@@ -133,6 +133,20 @@ struct Other {
     Sems sems;
 };
 
+// GCL: the general gather's defines of worker (rank r, direction d) (xag_common.h XAG_GEN)
+KernelDescriptor::Defines gen_defines(const RingGeo& g, uint32_t r, uint32_t d) {
+    const auto ws = worker_seg(g, r, d);
+    auto lst = [](const std::vector<uint32_t>& v) { return v.empty() ? std::string("0") : join(v); };
+    return {{"XAG_GEN", "1"},
+            {"XAG_NG", std::to_string(g.n)},
+            {"XAG_NSS", std::to_string(ws.nss)},
+            {"XAG_NSR", std::to_string(ws.nsr)},
+            {"XAG_HALF", ws.half ? "1" : "0"},
+            {"XAG_DST", lst(ws.dst)},
+            {"XAG_SRC", lst(ws.src)},
+            {"XAG_LCDIR", worker_seg(g, r, 0).nss > 0 ? "0" : "1"}};
+}
+
 // _ccl.die_programs: per die, `other` plus the 2L ring workers with the die's fabric connections
 std::vector<ProgramDescriptor> die_programs(
     const Spec& s, const CclEnv& env, uint32_t xa, uint32_t ga, const std::function<Other(uint32_t)>& other) {
@@ -156,7 +170,8 @@ std::vector<ProgramDescriptor> die_programs(
     }
     const std::string kdir = env.kernel_dir;
     std::vector<ProgramDescriptor> out;
-    for (uint32_t r = 0; r < N; ++r) {
+    const RingGeo& g = env.ring;
+    for (uint32_t r = 0; r < g.n; ++r) {
         const Other o = other(r);
         std::vector<KernelDescriptor> rd;
         std::vector<std::vector<uint32_t>> wr_args;
@@ -165,7 +180,11 @@ std::vector<ProgramDescriptor> die_programs(
                 const uint32_t i = d * s.L + link;
                 const auto opp = vxy[(1 - d) * s.L + link];
                 rd.push_back(kd(kdir + "/xag_rd.cpp", s.cores[i], s.ct_args(link, d),
-                                {xa, ga, arr, s.rd_delay, s.rd_skew[r]}, false, s.swap));
+                                {xa, ga, arr, s.rd_delay, r < s.rd_skew.size() ? s.rd_skew[r] : 0u}, false, s.swap));
+                if (s.gen) {
+                    const auto gd = gen_defines(g, r, d);
+                    rd.back().defines.insert(rd.back().defines.end(), gd.begin(), gd.end());
+                }
                 std::vector<uint32_t> a{xa, ga, arr, s.delay, rdy, opp.first, opp.second};
                 a.insert(a.end(), gate_flat.begin(), gate_flat.end());
                 wr_args.push_back(a);
@@ -179,6 +198,10 @@ std::vector<ProgramDescriptor> die_programs(
                     auto a = wr_args[i];
                     a.insert(a.end(), extra[i].begin(), extra[i].end());
                     v.push_back(kd(kdir + "/xag_wr.cpp", s.cores[i], s.ct_args(link, d), a, true, s.swap));
+                    if (s.gen) {
+                        const auto gd = gen_defines(g, r, d);
+                        v.back().defines.insert(v.back().defines.end(), gd.begin(), gd.end());
+                    }
                 }
             }
             return v;
@@ -194,9 +217,13 @@ std::vector<ProgramDescriptor> die_programs(
         seed.cbs.insert(seed.cbs.end(), wcbs.begin(), wcbs.end());
         std::vector<std::vector<uint32_t>> conn;
         for (uint32_t d = 0; d < 2; ++d) {
-            const uint32_t od = d == 0 ? (r + 1) % N : (r + N - 1) % N;
+            const auto od = nbr(g, r, d);
             for (uint32_t link = 0; link < s.L; ++link) {
-                conn.push_back(env.fabric(r, od, env.link_index(r, od, link), seed, s.cores[d * s.L + link]));
+                if (!od) {  // GCL: a line's end (the worker only receives: XAG_NSS 0, no connection)
+                    conn.emplace_back();
+                    continue;
+                }
+                conn.push_back(env.fabric(r, *od, env.link_index(r, *od, link), seed, s.cores[d * s.L + link]));
             }
         }
         ProgramDescriptor pd;
@@ -318,6 +345,16 @@ Spec::Spec(
     }
 }
 
+void Spec::set_group(const RingGeo& g) {
+    n = g.n;
+    gen = ccl::gen(g);
+    if (gen && (ilv != 2 || (mode & (4 | 4096)))) {
+        throw std::invalid_argument("automatmul CCL: the general gather (Galaxy groups) runs the full interleave only");
+    }
+    const uint32_t K = Ktl, nn = n;
+    strides = [K, nn](uint32_t) { return std::array<uint32_t, 4>{K, 0, nn * K, 0}; };
+}
+
 std::vector<uint32_t> Spec::ct_args(uint32_t link, uint32_t d) const {
     uint32_t ga = 0, gb = 0;
     if (per_worker) {
@@ -380,6 +417,7 @@ AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
     const cost::Geometry& geo) {
     Plan2DArgs a;
+    a.grid = mm_grid(&ring);
     for (uint32_t d : divisors(kbw)) {
         if (kbw % d == 0) {
             a.ibws.push_back(d);
@@ -416,6 +454,9 @@ AgPlan plan_fused_ag(
 }
 
 RsPlan plan_fused_rs(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring) {
+    if (gen(ring) && !rs_gen_ok(ring)) {
+        throw std::invalid_argument("automatmul matmul_reduce_scatter: the fused paths run on QB2's 4-die ring (GCL: split here)");
+    }
     Plan2DArgs a;
     a.ibws = divisors(w.Kt);
     a.ocb = 4096;
@@ -434,6 +475,9 @@ RsPlan plan_fused_rs(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingG
 }
 
 RsPlan plan_fused_rs1(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo) {
+    if (gen(ring) && !rs_gen_ok(ring)) {
+        throw std::invalid_argument("automatmul matmul_reduce_scatter: the fused paths run on QB2's 4-die ring (GCL: split here)");
+    }
     const uint32_t Nbt = Nb / 32;
     Plan2DArgs a;
     a.ibws = divisors(w.Kt);
@@ -462,6 +506,9 @@ RsPlan plan_fused_rs1(const WeightLayout& w, uint32_t Nb, uint32_t S, const Ring
 }
 
 RsPlan plan_fused_rsd(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo) {
+    if (gen(ring) && !rs_gen_ok(ring)) {
+        throw std::invalid_argument("automatmul matmul_reduce_scatter: the fused paths run on QB2's 4-die ring (GCL: split here)");
+    }
     const uint32_t Nbt = Nb / 32;
     if (2 * ring.L != 4) {
         throw std::invalid_argument("automatmul FusedRSD signals 4 workers (2 links each way)");
@@ -565,9 +612,29 @@ std::vector<CclLaunch> build_fused_ag(
             }
             Spec spec(S / 32, Ktl, L, 8, 12, 2, plan.cores, vxy, std::nullopt, WORKER_SEM_BASE, kbw, ilv,
                       plan.row_chunks);
+            spec.set_group(env.ring);
             spec.swap = plan.noc == 0;  // X9: sender on NoC0 = xag_wr on NCRISC, xag_rd on BRISC
             const Other o{ks, prog.cbs, sems_};
-            ln.dies = die_programs(spec, env, io.x, io.g, [&](uint32_t) { return o; });
+            const RingGeo& g = env.ring;
+            const uint32_t segk = spec.segk;
+            ln.dies = die_programs(spec, env, io.x, io.g, [&](uint32_t r) {
+                if (!spec.gen) {
+                    return o;
+                }
+                // GCL: the in0 senders' gate table of rank r (xfu_in0_sender.cpp XAG_GEN)
+                Other od = o;
+                std::vector<uint32_t> bt;
+                for (const auto& b : block_table(g, r)) {
+                    bt.push_back((b.dirs << 8) | b.seg);
+                }
+                add_defines(od.ks[0], {{"XAG_GEN", "1"},
+                                       {"XAG_NG", std::to_string(g.n)},
+                                       {"XAG_BT", join(bt)},
+                                       {"XAG_NSR0", std::to_string(worker_seg(g, r, 0).nsr)},
+                                       {"XAG_NSR1", std::to_string(worker_seg(g, r, 1).nsr)},
+                                       {"XAG_SEGK1", std::to_string(segk)}});
+                return od;
+            });
             const auto ws = worker_slots(ks.size(), spec, 0, std::nullopt);
             slots.insert(slots.end(), ws.begin(), ws.end());
         } else {
@@ -575,7 +642,7 @@ std::vector<CclLaunch> build_fused_ag(
             pd.kernels = ks;
             pd.semaphores = sems_;
             pd.cbs = prog.cbs;
-            ln.dies.assign(N, pd);
+            ln.dies.assign(env.ring.n, pd);
         }
         ln.slots = slots;
         ln.weights = {{1, uint32_t(w_extent(w))}};
@@ -1222,6 +1289,7 @@ CclLaunch build_all_gather(
     uint32_t g_addr) {
     Spec s(S / 32, K / 32, L, 8, 12, 1, {}, {}, std::array<uint32_t, 3>{0, 0, 0}, 0, kbw, kbw ? ilv : 0);
     s.swap = true;  // X7: senders on NoC0
+    s.set_group(env.ring);
     CclLaunch ln;
     ln.dies = die_programs(s, env, x_addr, g_addr, [](uint32_t) { return Other{}; });
     ln.slots = worker_slots(0, s, 0, 1);

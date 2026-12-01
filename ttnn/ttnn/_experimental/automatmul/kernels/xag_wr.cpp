@@ -45,6 +45,15 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* freed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_FREED));
     (void)x_addr;
 
+#if defined(XAG_GEN) && XAG_NSS == 0
+    // GCL line end (die n - 1's forward worker, die 0's backward worker): no neighbour downstream, nothing to send and
+    // no fabric connection; it receives its upstream neighbour's segments and raises its consumers' gates
+#define XAG_NOSEND 1
+    (void)conn_arg;
+    (void)rdy;
+    (void)rdy_x;
+    (void)rdy_y;
+#else
     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(conn_arg);
     conn.open();
     PacketHeaderPool::reset();
@@ -61,6 +70,7 @@ void kernel_main() {
         }
     }
     *rdy = 0;
+#endif
 
     const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], arr_addr, FAB_NOC);
     bool gate_a = !GATES, gate_b = !GATES;
@@ -74,7 +84,34 @@ void kernel_main() {
     uint32_t kb_done = 0;  // K blocks of chunk 0's block 1 / 2 whose gate this worker raised
     // arrivals completing the next gate event (ILV = 2: events 2 kb (A) and 2 kb + 1 (B) of chunk 0's K blocks)
     uint32_t thr = (ILV == 2 && SEGK == NKB) ? s_na(0) : link_count(PPB0);
+#ifdef XAG_GEN
+    // GCL: one gate per worker, raised once per event of its arrival order (xag_common.h ev_thr), thresholds tabled
+    struct EvTab {
+        uint32_t t[NEV > 0 ? NEV : 1];
+        constexpr EvTab() : t{} {
+            for (uint32_t e = 0; e < NEV; ++e) {
+                t[e] = ev_thr(e);
+            }
+        }
+    };
+    static constexpr EvTab EVT{};
+    uint32_t ev = 0;
+#endif
     auto poll_gates = [&]() {
+#ifdef XAG_GEN
+        {
+            const uint32_t a = *arr;
+            while (ev < NEV && a >= EVT.t[ev]) {
+                raise(GATE_SEM_A);
+                ++ev;
+            }
+            if (ev == NEV && !gate_a) {
+                DeviceTimestampedData("XG_GATE_A", 0);
+                gate_a = gate_b = true;
+            }
+            return;
+        }
+#endif
         if constexpr (RS) {
             // one gate increment per phase whose packets on this link have all landed. FusedRS1 gives each worker
             // its own gate id (Spec per_worker, X6): a gate summed over the workers let a fast neighbour's next phase
@@ -94,7 +131,7 @@ void kernel_main() {
                 raise((kb_done & 1) ? GATE_SEM_B : GATE_SEM_A);
                 ++kb_done;
                 const uint32_t kb = kb_done >> 1;
-                thr = (kb_done & 1) ? s_seq0(kb) + s_na(kb) + s_nb(kb) : s_seq0(kb) + s_na(kb);
+                thr = (kb_done & 1) ? s_seq0(kb) + s_na(kb) + s_nh(kb) : s_seq0(kb) + s_na(kb);
             }
             if (kb_done == 2 * NKB && !gate_a) {
                 DeviceTimestampedData("XG_GATE_A", 0);
@@ -124,6 +161,7 @@ void kernel_main() {
     };
 
     DeviceTimestampedData("XG_SEND0", 0);
+#ifndef XAG_NOSEND
     if constexpr (PROBE) {
         for (uint32_t j = 0; j < NSEQ; ++j) {
             while (*filled <= j) {
@@ -237,6 +275,7 @@ void kernel_main() {
         noc_async_writes_flushed();
         *freed = NSEQ;
     }
+#endif
     // 3. all of this worker's arrivals
     DeviceTimestampedData("XG_SENT", NSEQ);
     {
@@ -251,7 +290,9 @@ void kernel_main() {
         poll_gates();
     }
     *arr = 0;
+#ifndef XAG_NOSEND
     conn.close();
+#endif
     noc_async_write_barrier();
     noc_async_atomic_barrier();
     *filled = 0;
