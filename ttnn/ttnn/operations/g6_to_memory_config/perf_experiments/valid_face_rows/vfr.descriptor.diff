@@ -1,0 +1,92 @@
+--- ../../g6_to_memory_config_program_descriptor.py	2026-12-01 23:26:51.270708757 +0100
++++ g6v/g6_to_memory_config_program_descriptor.py	2026-12-02 00:27:11.611844626 +0100
+@@ -110,6 +110,16 @@
+ # owners push their runs (push_shard, two movers) instead of the target owners pulling; 0 = always pull.
+ FANOUT_PUSH_RATIO = 0
+ L1_OP_BUDGET_BYTES = 1347776  # per-core L1 the model leaves the op (BB-05)
++# Tensors whose logical H (shape[-2]) is below the tile height hold valid data only in the top face rows of every tile:
++# True = the owner and bank walks move only those face rows (VALID_SEGMENT_ALIGN-padded byte segments, same offsets on
++# both sides) instead of whole pages; the target's padding rows keep stale contents. False = whole pages.
++VALID_FACE_ROWS = True
++VALID_SEGMENT_ALIGN = 64
++MAX_VALID_SEGMENTS = 4
++# Valid segments: True = one span from the first valid byte to the last (one transfer per page); False = each segment.
++VALID_SEGMENT_SPAN = True
++# Valid segments of a run through the stateful one-packet path (coordinate and length set once per run).
++VALID_SEGMENT_STATE = True
+
+ CB_BOUNCE_PAGES = 0
+ CB_BOUNCE_STAGE = 1
+@@ -488,6 +498,46 @@
+     return rects
+
+
++_FACE_FORMAT = {  # dtype -> (bytes per face row, exponent section bytes); bfp exponents: 16 per face, faces in order
++    ttnn.bfloat16: (32, 0),
++    ttnn.bfloat8_b: (16, 64),
++    ttnn.bfloat4_b: (8, 64),
++}
++
++
++def valid_segments(input_tensor, page_size):
++    """[(offset, bytes)] of the page segments that hold logical rows when every tile is partial (shape[-2] < tile
++    height), padded to VALID_SEGMENT_ALIGN and merged; [] = move whole pages (knob off, full tiles, or no saving)."""
++    if not VALID_FACE_ROWS or tuple(input_tensor.tile.tile_shape) != (32, 32):
++        return []
++    fmt = _FACE_FORMAT.get(input_tensor.dtype)
++    h = int(input_tensor.shape[-2]) if len(input_tensor.shape) >= 2 else 32
++    if fmt is None or h >= 32:
++        return []
++    row_bytes, exp_bytes = fmt
++    face = 16 * row_bytes
++    top, bottom = min(h, 16), max(0, h - 16)
++    raw = []
++    if exp_bytes:
++        raw.append((0, 64 if bottom else 32))  # exponents: faces 0, 1 (and 2, 3 when rows reach them)
++    raw += [(exp_bytes, top * row_bytes), (exp_bytes + face, top * row_bytes)]
++    if bottom:
++        raw += [(exp_bytes + 2 * face, bottom * row_bytes), (exp_bytes + 3 * face, bottom * row_bytes)]
++    a = VALID_SEGMENT_ALIGN
++    spans = sorted((off // a * a, min(page_size, -(-(off + n) // a) * a)) for off, n in raw)
++    merged = []
++    for start, end in spans:
++        if merged and start <= merged[-1][1]:
++            merged[-1][1] = max(merged[-1][1], end)
++        else:
++            merged.append([start, end])
++    if VALID_SEGMENT_SPAN:
++        merged = [[merged[0][0], merged[-1][1]]]
++    if merged == [[0, page_size]] or len(merged) > MAX_VALID_SEGMENTS:
++        return []
++    return [(start, end - start) for start, end in merged]
++
++
+ def build_plan(input_tensor, memory_config):
+     """The plan of one call: regime, movers, per-core work and block sizes. No allocation."""
+     device = input_tensor.device()
+@@ -700,10 +750,12 @@
+             )
+
+     cb_pages = bounce_depth * bounce_block_pages
++    segments = valid_segments(input_tensor, page_size) if regime != "bounce" else []
+     swapped = _NOC_SWAP[BOUNCE_NOC_SWAP]
+     noc_swap_cores = [core for core in full_grid if swapped(*core, grid)] if regime == "bounce" else []
+     return {
+         "regime": regime,
++        "valid_segments": segments,
+         "fallback_from_bank": fallback,
+         "walk": _WALK[regime],
+         "movers": movers,
+@@ -824,7 +876,11 @@
+                 CB_BOUNCE_IDS,
+                 plan["run_address_at"],
+                 plan["run_cap_pages"],
+-            ] + accessor_args
++                len(plan["valid_segments"]),
++            ]
++            for i in range(MAX_VALID_SEGMENTS):
++                ct_args += list(plan["valid_segments"][i]) if i < len(plan["valid_segments"]) else [0, 0]
++            ct_args += [int(VALID_SEGMENT_STATE)] + accessor_args
+             runtime_args = ttnn.RuntimeArgs()
+             mover_args = plan["core_args"][mover_index]
+             for x, y in group:

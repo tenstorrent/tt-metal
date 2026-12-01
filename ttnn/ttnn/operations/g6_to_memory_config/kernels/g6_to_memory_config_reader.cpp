@@ -65,7 +65,7 @@ FORCE_INLINE void pull_bank(const Src& src, const Dst& dst) {
                 noc_async_read_set_trid(trid);
             }
 #ifndef G6_ABLATE_READ
-            noc_async_read(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)), g6::page_size);
+            g6::move_page<true>(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)));
 #else
             g6::sink(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)));
 #endif

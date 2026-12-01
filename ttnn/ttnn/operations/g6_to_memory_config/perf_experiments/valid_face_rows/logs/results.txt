@@ -1,0 +1,62 @@
+r1 q2163 baseline       OK=1 n=11 median=969 min=938 max=1015 op=GenericOp
+r1 q2163 vfr            OK=1 n=0 (no rows) exit=['0']
+r1 q2163 stock          OK=1 n=0 (no rows) exit=['0']
+r1 q2163 vfr ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=776 ns first=780 min=763 max=792
+r1 q2163 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=979 ns first=972 min=939 max=1000
+r1 q2163 stock ok=2 BENCH_MEDIAN op=ReshardDeviceOperation launches=12 median_2_to_12=2978 ns first=2830 min=2805 max=3073
+r1 q2162 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1061 ns first=1102 min=990 max=1101
+r1 q2162 vfr attempt 1 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1061 ns first=1102 min=990 max=1101
+r1 q2162 vfr attempt 2 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1061 ns first=1102 min=990 max=1101
+r1 q2162 vfr attempt 3 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1061 ns first=1102 min=990 max=1101
+r1 q2128 vfr ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=867 ns first=861 min=859 max=878
+r1 q2128 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1053 ns first=1105 min=990 max=1141
+r1 q2130 vfr ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=784 ns first=809 min=773 max=793
+r1 q2164 vfr ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=663 ns first=675 min=645 max=682
+r1 q2162 vfr ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=841 ns first=836 min=835 max=848
+r1 q2130 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=983 ns first=920 min=953 max=1007
+r1 q2164 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=665 ns first=680 min=651 max=691
+r1 q2131 vfr ok=2 BENCH_MEDIAN op= launches=12 median_2_to_12=670 ns first=679 min=655 max=681
+r1 q2131 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=667 ns first=669 min=652 max=713
+r1 q2171 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=3233 ns first=3185 min=3103 max=3350
+r1 q2171 vfr attempt 1 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=3233 ns first=3185 min=3103 max=3350
+r1 q2171 vfr ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=3027 ns first=3059 min=2992 max=3041
+r1 q2137 vfr ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=995 ns first=1086 min=987 max=1021
+r1 q2137 baseline attempt 1 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=995 ns first=1086 min=987 max=1021
+r1 q2137 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1192 ns first=1257 min=1180 max=1261
+r1 q2172 baseline attempt 1 failed rc=1 csv=
+r1 q2172 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1023 ns first=1032 min=991 max=1050
+r1 q2172 vfr attempt 1 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1023 ns first=1032 min=991 max=1050
+r1 q2172 vfr ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1344 ns first=1368 min=1321 max=1371
+r1 q2171 base_walkonly ok=0 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=900 ns first=964 min=874 max=920
+r2 q2172 vfr_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1070 ns first=1098 min=1041 max=1101
+r2 q2172 vfr_span ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=873 ns first=913 min=856 max=908
+r2 q2172 vfr_span_state attempt 1 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=873 ns first=913 min=856 max=908
+r2 q2172 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=849 ns first=885 min=825 max=887
+r2 q2163 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=714 ns first=746 min=710 max=733
+r2 q2163 vfr_state attempt 1 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=714 ns first=746 min=710 max=733
+r2 q2163 vfr_state attempt 2 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=714 ns first=746 min=710 max=733
+r2 q2163 vfr_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=805 ns first=810 min=784 max=812
+r2 q2171 vfr_state attempt 1 failed rc=1 csv=
+r2 q2171 vfr_state ok=2 BENCH_MEDIAN op= launches=12 median_2_to_12=3125 ns first=3169 min=3103 max=3150
+r2 q2171 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=2408 ns first=2467 min=2384 max=2432
+r2 q2162 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=773 ns first=781 min=767 max=781
+r2 q2128 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=802 ns first=792 min=794 max=812
+r2 q2130 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=720 ns first=738 min=705 max=736
+r2 q2137 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=806 ns first=771 min=781 max=841
+r2 q2164 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=621 ns first=636 min=607 max=638
+r2 q2131 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=633 ns first=633 min=621 max=642
+r3 q2073 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1029 ns first=1031 min=987 max=1096
+r3 q2073 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=870 ns first=900 min=836 max=907
+r3 q2065 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=807 ns first=800 min=796 max=814
+r3 q2065 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1049 ns first=1060 min=1016 max=1137
+r3 q2069 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1225 ns first=1239 min=1152 max=1260
+r3 q2069 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=918 ns first=924 min=887 max=941
+r3 q2074 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=864 ns first=833 min=847 max=870
+r3 q2074 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1185 ns first=1268 min=1154 max=1287
+r3 q2061 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1345 ns first=1302 min=1288 max=1372
+r3 q2061 vfr_span_state ok=2 BENCH_MEDIAN op= launches=12 median_2_to_12=722 ns first=788 min=706 max=731
+r3 q2058 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=841 ns first=830 min=823 max=864
+r3 q2058 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1093 ns first=1106 min=1085 max=1136
+r3 q2081 baseline ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1022 ns first=1021 min=996 max=1049
+r3 q2081 vfr_span_state attempt 1 failed rc=1 csv= BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=1022 ns first=1021 min=996 max=1049
+r3 q2081 vfr_span_state ok=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=847 ns first=865 min=827 max=867

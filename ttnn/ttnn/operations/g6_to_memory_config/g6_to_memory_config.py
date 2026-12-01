@@ -226,6 +226,11 @@ def _cache_key(input_tensor, memory_config):
         tuple(descriptor_module.ABLATE_DEFINES),
         descriptor_module.STAGE_ZONES,
         descriptor_module.L1_OP_BUDGET_BYTES,
+        descriptor_module.VALID_FACE_ROWS,
+        descriptor_module.VALID_SEGMENT_ALIGN,
+        descriptor_module.VALID_SEGMENT_SPAN,
+        descriptor_module.VALID_SEGMENT_STATE,
+        int(input_tensor.shape[-2]),
     )
 
 

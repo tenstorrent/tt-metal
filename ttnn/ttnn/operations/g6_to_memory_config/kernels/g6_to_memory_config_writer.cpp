@@ -45,7 +45,7 @@ FORCE_INLINE void push_bank(const Src& src, const Dst& dst) {
 #ifndef G6_ABLATE_WALK
         for (uint32_t page = bank + g6::mover_index * NUM_L1_BANKS; page < g6::num_pages; page += stride) {
 #ifndef G6_ABLATE_WRITE
-            noc_async_write(g6::local_slot(src.get_noc_addr(page)), dst.get_noc_addr(page), g6::page_size);
+            g6::move_page<false>(dst.get_noc_addr(page), g6::local_slot(src.get_noc_addr(page)));
 #else
             g6::sink(dst.get_noc_addr(page), g6::local_slot(src.get_noc_addr(page)));
 #endif
