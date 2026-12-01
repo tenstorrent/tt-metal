@@ -1,0 +1,106 @@
+status	conclusion	app	run_or_scan	started_at	completed_at	name
+in_progress		cycode-security	c4b1dde6-df7b-4fc6-94ba-31b968481579	2026-12-01T08:30:27Z		Cycode: SAST
+in_progress		cycode-security	e0c94ba6-b429-4be7-8513-6607d6043b1d	2026-12-01T08:30:27Z		Cycode: Vulnerable Dependencies
+completed	success	cycode-security	e0c94ba6-b429-4be7-8513-6607d6043b1d	2026-12-01T08:30:28Z	2026-12-01T08:30:28Z	Cycode: Vulnerable Dependencies
+completed	success	cycode-security	f00f898e-cb53-46db-be7b-fc744f213634	2026-12-01T08:30:29Z	2026-12-01T08:30:29Z	Cycode: Secrets
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	LLK perf merge gate (changes)
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	LLK perf regression gate (${{ matrix.arch }})
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	Measure the PR head on ${{ matrix.arch }}
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	Measure the branch point on ${{ matrix.arch }}
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	Nightly gate ${{ matrix.arch }} (non speed-of-light)
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	Nightly: measure the suite (non speed-of-light)
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	PR Gate Status
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	Stage 2: pick the tests to re-measure
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	asan-build
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	build-docker-images
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	build-docs
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	build-runtime-examples-image
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	build-runtime-smoke-image
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	build-train-smoke-image
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	build-ttnn-examples-image
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	build-ttnn-smoke-image
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:31Z	check-harbor
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	code-analysis
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:31Z	find-changed-files
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	llk-hardware-free-tests
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	llk-label-pr
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	llk-quasar-tests
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	llk-smoke-tests
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	resolve-docker-pull-refs
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	runtime-examples
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	runtime-smoke-tests
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	train-smoke-tests
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	ttnn-examples
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:32Z	2026-12-01T08:30:32Z	ttnn-smoke-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	Build Quasar Perf
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	LLK perf merge gate (${{ matrix.arch }})
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	LLK perf merge gate (Slack)
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	LLK perf merge gate (measure)
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	Merge Gate Status
+completed	success	github-actions	46607571448	2026-12-01T08:30:33Z	2026-12-01T08:31:52Z	Run Pre-commit Hooks
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	Stage 2: decide on ${{ matrix.arch }}
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	Stage 2: measure the PR head on ${{ matrix.arch }} at 5 code positions
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	Stage 2: measure the branch point on ${{ matrix.arch }} at 5 code positions
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	build
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	build-asan
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	build-runtime-basic-image
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	build-runtime-smoke-image
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	build-sweeps
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	build-tsan
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	build-ttnn-basic-image
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	build-ttnn-smoke-image
+completed	success	github-actions	46607571448	2026-12-01T08:30:33Z	2026-12-01T08:31:03Z	check-doc
+completed	success	github-actions	46607571448	2026-12-01T08:30:33Z	2026-12-01T08:30:49Z	check-docker-bake-ci
+completed	success	github-actions	46607571448	2026-12-01T08:30:33Z	2026-12-01T08:30:49Z	check-forbidden-imports
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	check-harbor
+completed	success	github-actions	46607571448	2026-12-01T08:30:33Z	2026-12-01T08:30:47Z	check-metal-kernel-count
+completed	success	github-actions	46607571448	2026-12-01T08:30:33Z	2026-12-01T08:31:41Z	check-spdx-licenses
+completed	success	github-actions	46607571448	2026-12-01T08:30:33Z	2026-12-01T08:30:57Z	check-sweeps-workflow
+completed	success	github-actions	46607571448	2026-12-01T08:30:33Z	2026-12-01T08:30:50Z	codeowners-validator
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	docker-images
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	llk-unit-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	models-smoke-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	resolve-docker-pull-refs
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	resolve-docker-pull-refs-asan
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	resolve-docker-pull-refs-llk
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	resolve-docker-pull-refs-tsan
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	runtime-basic-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	runtime-smoke-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	scaleout-cpu-only-unit-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	scaleout-unit-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	train-merge-gate-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	triage-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	ttnn-basic-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	ttnn-merge-gate-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:33Z	ttnn-smoke-tests
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:33Z	2026-12-01T08:30:32Z	ttsim-quasar-merge-gate-tests
+completed	success	github-actions	46607571448	2026-12-01T08:30:34Z	2026-12-01T08:30:55Z	check-interleaved-addr-gen-usage
+completed	success	github-actions	46607571448	2026-12-01T08:30:34Z	2026-12-01T08:30:50Z	check-symlinks-valid
+completed	success	github-actions	46607571448	2026-12-01T08:30:34Z	2026-12-01T08:31:06Z	find-changed-files
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:38Z	2026-12-01T08:30:32Z	model-charts-sync
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:39Z	2026-12-01T08:30:32Z	find-changes
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:40Z	2026-12-01T08:30:32Z	Gate policy
+completed	skipped	github-actions	46607571773	2026-12-01T08:30:41Z	2026-12-01T08:30:32Z	Find the branch point
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:42Z	2026-12-01T08:30:31Z	copilot-pr-labeler
+completed	skipped	github-actions	46607572103	2026-12-01T08:30:42Z	2026-12-01T08:30:32Z	static-checks
+completed	skipped	github-actions	46607571798	2026-12-01T08:30:42Z	2026-12-01T08:30:31Z	verify-time-budgets
+completed	success	cycode-security	c4b1dde6-df7b-4fc6-94ba-31b968481579	2026-12-01T08:31:02Z	2026-12-01T08:31:02Z	Cycode: SAST
+completed	skipped	github-actions	46607571448	2026-12-01T08:31:07Z	2026-12-01T08:31:06Z	check-docs-links
+completed	skipped	github-actions	46607571448	2026-12-01T08:31:07Z	2026-12-01T08:31:06Z	cmake-version
+completed	success	github-actions	46607724301	2026-12-01T08:31:32Z	2026-12-01T08:31:36Z	check-harbor / Check Harbor
+completed	success	github-actions	46607724301	2026-12-01T08:31:34Z	2026-12-01T08:31:37Z	resolve-skus
+completed	skipped	github-actions	46607724301	2026-12-01T08:31:36Z	2026-12-01T08:31:36Z	build-artifact / download-artifacts
+completed	success	github-actions	46607724301	2026-12-01T08:31:38Z	2026-12-01T08:32:05Z	build-artifact / build-docker-image / Artifact metadata
+completed	success	github-actions	46607724301	2026-12-01T08:31:41Z	2026-12-01T08:31:49Z	build-artifact / parse-platform
+completed	skipped	github-actions	46607724301	2026-12-01T08:32:05Z	2026-12-01T08:32:05Z	build-artifact / build-docker-image / 🐍 Python venvs
+completed	skipped	github-actions	46607724301	2026-12-01T08:32:05Z	2026-12-01T08:32:05Z	build-artifact / build-docker-image / 🐳 ManyLinux image
+completed	skipped	github-actions	46607724301	2026-12-01T08:32:05Z	2026-12-01T08:32:05Z	build-artifact / build-docker-image / 🐳️ Build LLK Docker images
+completed	skipped	github-actions	46607724301	2026-12-01T08:32:06Z	2026-12-01T08:32:05Z	build-artifact / build-docker-image / 🏷️ Update latest tags
+completed	skipped	github-actions	46607724301	2026-12-01T08:32:06Z	2026-12-01T08:32:05Z	build-artifact / build-docker-image / 🐳 Ubuntu images
+completed	skipped	github-actions	46607724301	2026-12-01T08:32:06Z	2026-12-01T08:32:05Z	build-artifact / build-docker-image / 🔧 Build tool images
+completed	skipped	github-actions	46607724301	2026-12-01T08:32:06Z	2026-12-01T08:32:05Z	build-artifact / 🐍 Build wheel (Python 3.10)
+completed	success	github-actions	46607724301	2026-12-01T08:32:07Z	2026-12-01T08:39:25Z	build-artifact / 🛠️ Build Release ubuntu 22.04
+completed	success	github-actions	46607724301	2026-12-01T08:39:27Z	2026-12-01T08:41:39Z	bake-env-dev-full / Build and push
+completed	success	github-actions	46607724301	2026-12-01T08:41:43Z	2026-12-01T08:41:56Z	models-unit-tests / load-test-matrix
+completed	success	github-actions	46607724301	2026-12-01T08:42:20Z	2026-12-01T08:58:44Z	models-unit-tests / models-unit-tests-multihost / TT-DiT MiniMax-H3 component unit tests [bh_sc1]
+completed	success	github-actions	46607724301	2026-12-01T09:00:10Z	2026-12-01T09:53:15Z	models-unit-tests / Minimax H3 Memory Test [wh_llmbox]
