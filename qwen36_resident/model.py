@@ -706,6 +706,40 @@ def bf16_bits(t):
     return t.flatten().bfloat16().view(torch.int16).numpy().astype(np.uint16)
 
 
+def page_jobs(copies, n, K, banks):
+    """_page_copy's job table: copies [(src tensor, src page, dst tensor, dst page, pages[, page bytes])] -> (int32
+    table [n, K * most, 16]: per chip c its id in word 0, then src address, src page, page bytes, dst address, dst page,
+    pages in words 1-3 / 5-7; core k walks jobs k, k + K, ... in rows k * most ..; most a multiple of the DRAM banks, so
+    a core's jobs are the table's 64 B pages from its own base address), most, the distinct tensors in first-use order).
+    (다-2) Built with numpy: a long KV restore's 6K-16K jobs cost 60-160 ms in the former per-job Python loop."""
+    index, tensors = {}, []
+
+    def tix(t):  # (a tensor's index in first-use order)
+        i = index.get(id(t))
+        if i is None:
+            i = index[id(t)] = len(tensors)
+            tensors.append(t)
+        return i
+
+    nj = len(copies)
+    most = -(-max(1, -(-nj // K)) // banks) * banks
+    one = np.zeros((K * most, 16), dtype=np.int64)
+    if nj:
+        rows = np.array(
+            [(tix(c[0]), c[1], c[5] if len(c) > 5 else 4096, tix(c[2]), c[3], c[4]) for c in copies], dtype=np.int64
+        )
+        addrs = np.array([t.buffer_address() for t in tensors], dtype=np.int64)
+        rows[:, 0], rows[:, 3] = addrs[rows[:, 0]], addrs[rows[:, 3]]
+        j = np.arange(nj)
+        r = (j % K) * most + j // K
+        one[r, 1], one[r, 2], one[r, 3] = rows[:, 0], rows[:, 1], rows[:, 2]
+        one[r, 5], one[r, 6], one[r, 7] = rows[:, 3], rows[:, 4], rows[:, 5]
+    jobs = np.repeat(one[None], n, axis=0)
+    jobs[:, :, 0] = np.arange(n)[:, None]
+    table = (jobs & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+    return table, most, tensors
+
+
 class ResidentModel:
     def __init__(
         self,
@@ -2472,17 +2506,8 @@ class ResidentModel:
         n, mesh, K = self.d.n, self.mesh, SNAP_COPY_CORES
         cores = [ttnn.CoreCoord(k, 0) for k in range(K)]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
-        # (core k walks jobs k, k + K, ...: its rows k * most .. of one table; most a multiple of the DRAM banks, so a
-        # core's jobs are the table's 64 B pages from its own base address)
         banks = self.d.banks
-        most = -(-max(1, -(-len(copies) // K)) // banks) * banks
-        jobs = torch.zeros(n, K * most, 16, dtype=torch.int64)
-        for j, (src, sp, dst, dp, cnt, *pb) in enumerate(copies):
-            row = (j % K) * most + j // K
-            jobs[:, row, 1], jobs[:, row, 2], jobs[:, row, 3] = src.buffer_address(), sp, pb[0] if pb else 4096
-            jobs[:, row, 5], jobs[:, row, 6], jobs[:, row, 7] = dst.buffer_address(), dp, cnt
-        jobs[:, :, 0] = torch.arange(n)[:, None]
-        table = (jobs & 0xFFFFFFFF).numpy().astype(np.uint32).view(np.int32)
+        table, most, tensors = page_jobs(copies, n, K, banks)
         jobs_t = ttnn.from_torch(
             torch.from_numpy(table.reshape(n * K * most, 16).copy()),
             dtype=ttnn.uint32,
@@ -2517,7 +2542,7 @@ class ResidentModel:
             pd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
                 kernels=[kern], semaphores=[], cbs=[cb(0, 8 * 4096, 4096), cb(1, 64 * 64, 64)]
             )
-        ttnn.generic_op([jobs_t] + list({id(t): t for c in copies for t in (c[0], c[2])}.values()), pd)
+        ttnn.generic_op([jobs_t] + tensors, pd)
         ttnn.synchronize_device(mesh)
         ttnn.deallocate(jobs_t)
 
