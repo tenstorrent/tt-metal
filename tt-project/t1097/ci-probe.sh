@@ -4,7 +4,8 @@
 # deadline passed (so a stuck run or a dead gh route still wakes the task); 1 in every other state.
 # A read goes through the workstation queue: asked, then asked again in this same call (up to 4
 # times, 13 s apart) for the answer, so the probe does not depend on how often it is run (a read's
-# answer is dropped after 10 min). Once the run completed it also saves the job rows (fetch.sh).
+# answer is dropped after 10 min). Once the run completed it writes run.tsv; the wake then runs
+# fetch.sh for the job rows (about 3 min, too long for a probe).
 #   ci-probe.sh
 set -u
 TTP=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp
@@ -45,7 +46,6 @@ st=$(printf '%s' "$row" | cut -f2); con=$(printf '%s' "$row" | cut -f3)
 echo "t1097-ci: Tier 1 dit-common run $RUN: ${st:-not read}/${con}"
 if [ "$st" = completed ]; then
   printf '%s\n' "$row" > "$DIR/run.tsv.tmp" && mv "$DIR/run.tsv.tmp" "$DIR/run.tsv"
-  bash "$DIR/fetch.sh" >/dev/null 2>&1   # job rows for the wake; its failure does not hold the wake
   exit 0
 fi
 late "$st"
