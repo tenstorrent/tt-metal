@@ -39,6 +39,7 @@ def replay(mesh, run, identity):
     out = Path(os.environ["GLM_PROFILE_OUT"])
     warm = run()
     ttnn.synchronize_device(mesh)
+    warm_reference = ttnn.to_torch(ttnn.get_device_tensors(warm)[0]).clone()
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
     result = run()
     ttnn.end_trace_capture(mesh, tid, cq_id=0)
@@ -51,7 +52,9 @@ def replay(mesh, run, identity):
                     lambda: ttnn.synchronize_device(mesh), repeat=repeat, **identity)
         finally:
             with_ledger.close()
-        return ttnn.to_torch(ttnn.get_device_tensors(result)[0]).clone()
+        actual = ttnn.to_torch(ttnn.get_device_tensors(result)[0]).clone()
+        assert torch.equal(actual, warm_reference), "traced replay differs from eager warm result"
+        return actual
     finally:
         ttnn.release_trace(mesh, tid)
         ttnn.deallocate(warm)
@@ -69,7 +72,8 @@ def test_glm_local_sdpa(mesh_device, device_params, cores, depth):
     latent = torch.randn((1, 1, CAPACITY, 512), generator=gen, dtype=torch.bfloat16)
     rope = torch.randn((1, 1, CAPACITY, 64), generator=gen, dtype=torch.bfloat16)
     q = torch.randn((1, 64, 160, 576), generator=gen, dtype=torch.bfloat16)
-    indices = torch.randint(depth, (1, 1, 160, 2048), generator=gen, dtype=torch.int64)
+    valid_tokens = depth + 5120
+    indices = torch.randint(valid_tokens, (1, 1, 160, 2048), generator=gen, dtype=torch.int64)
     tensors = []
     def own(t):
         tensors.append(t)
@@ -83,9 +87,9 @@ def test_glm_local_sdpa(mesh_device, device_params, cores, depth):
         packed = own(ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(fp8, scales, tt_rope))
         tt_q = own(upload(q, mesh_device))
         tt_indices = own(upload(indices.to(torch.int32), mesh_device, ttnn.uint32))
-        identity = dict(operation="sdpa", capacity=CAPACITY, earlier_tokens=depth,
+        identity = dict(operation="sdpa", capacity=CAPACITY, earlier_tokens=depth, valid_tokens=valid_tokens,
             query_rows=160, heads=64, topk=2048, k_chunk_size=128, cores=cores,
-            kv_format="scaled_fp8", data="synthetic seeded random; no real-locality claim",
+            kv_format="scaled_fp8", data="synthetic noncausal random selection over P+5120; no real-locality claim",
             indices_sha256=hashlib.sha256(indices.numpy().tobytes()).hexdigest())
         result = replay(mesh_device, lambda: ttnn.transformer.sparse_sdpa(
             tt_q, packed, tt_indices, 512, kv_format=ttnn.transformer.SparseKVFormat.SCALED_FP8,
@@ -121,19 +125,87 @@ def test_glm_local_topk(mesh_device, device_params, depth):
     scores = torch.randn((1, 1, 160, CAPACITY), generator=gen, dtype=torch.bfloat16)
     tt_scores = upload(scores, mesh_device)
     try:
-        identity = dict(operation="topk", capacity=CAPACITY, valid_length=depth,
+        valid_tokens = depth + 5120
+        identity = dict(operation="topk", capacity=CAPACITY, earlier_tokens=depth, valid_length=valid_tokens,
                         query_rows=160, k=2048, cores=108, data="synthetic scores")
         result = replay(mesh_device, lambda: ttnn.experimental.topk_large_indices(
-            tt_scores, k=2048, valid_length=depth, sub_core_grids=grid), identity).to(torch.int64)
+            tt_scores, k=2048, valid_length=valid_tokens, sub_core_grid=grid), identity).to(torch.int64)
         assert tuple(result.shape) == (1, 1, 160, 2048)
         for row in range(160):
             idx = result[0, 0, row]
-            assert torch.all((idx >= 0) & (idx < depth)) and len(torch.unique(idx)) == 2048
+            assert torch.all((idx >= 0) & (idx < valid_tokens)) and len(torch.unique(idx)) == 2048
             actual = scores[0, 0, row, idx].float().sort(descending=True).values
-            expected = torch.topk(scores[0, 0, row, :depth].float(), 2048).values
+            expected = torch.topk(scores[0, 0, row, :valid_tokens].float(), 2048).values
             assert torch.equal(actual, expected), f"selected values mismatch on row {row}"
         write_json(Path(os.environ["GLM_PROFILE_OUT"])/"local-workload.json",
             dict(identity, status="PASS", physical_chip_ids=list(mesh_device.get_device_ids()),
                  correctness="all 160 rows: unique bounded indices and exact top-k selected values; ties permitted"))
     finally:
         ttnn.deallocate(tt_scores)
+
+
+@LOCAL
+@pytest.mark.parametrize("depth", DEPTHS, ids=lambda n: f"depth{n}")
+def test_glm_local_indexer_compute(mesh_device, device_params, depth):
+    assert ttnn.device.is_blackhole()
+    gen = torch.Generator().manual_seed(532)
+    values = (torch.randn((1, 32, 160, 128), generator=gen, dtype=torch.bfloat16),
+              torch.randn((1, 1, CAPACITY, 128), generator=gen, dtype=torch.bfloat16),
+              torch.randn((1, 1, 160, 32), generator=gen, dtype=torch.bfloat16))
+    tensors = []
+    try:
+        for value, dtype in zip(values, (ttnn.bfloat8_b, ttnn.bfloat8_b, ttnn.bfloat16)):
+            tensors.append(ttnn.from_torch(value, dtype=dtype, layout=ttnn.TILE_LAYOUT,
+                device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)))
+        q, k, weights = tensors
+        grid = mesh_device.compute_with_storage_grid_size()
+        identity = dict(operation="indexer_score_dsa_without_ring", capacity=CAPACITY,
+            earlier_tokens=depth, valid_tokens=depth+5120, query_rows=160, heads=32, head_dim=128,
+            q_chunk_size=32, k_chunk_size=320, head_group_size=0, grid=[grid.x, grid.y],
+            q_dtype="bfloat8_b", k_dtype="bfloat8_b", weights_dtype="bfloat16",
+            math_fidelity="LoFi: op default for BFP8 q and k",
+            interpretation="local non-ring compute control; factory schedule/grid differs from the fused 32-chip ring; no direct ring-time projection")
+        result = replay(mesh_device, lambda: ttnn.experimental.indexer_score_dsa(
+            q, k, weights, chunk_start_idx=depth, kv_len=depth+5120,
+            program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32,k_chunk_size=320,head_group_size=0)),identity)
+        assert tuple(result.shape)==(1,1,160,CAPACITY)
+        qh, kh, wh = [ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float() for t in tensors]
+        sample_keys=torch.linspace(0,depth-1,256).to(torch.int64)
+        checks=[]
+        for row in (0,159):
+            dots=qh[0,:,row] @ kh[0,0,sample_keys].T
+            expected=(dots.relu()*wh[0,0,row,:,None]).sum(0)
+            actual=result[0,0,row,sample_keys].float()
+            corr=torch.corrcoef(torch.stack((actual,expected)))[0,1].item()
+            assert corr>=.995,(row,corr)
+            checks.append(dict(query_row=row,key_samples=256,pcc=corr))
+        write_json(Path(os.environ["GLM_PROFILE_OUT"])/"local-workload.json",
+            dict(identity,status="PASS",physical_chip_ids=list(mesh_device.get_device_ids()),
+                 correctness=dict(sampled_checks=checks,full_query_numerical_coverage=False)))
+    finally:
+        for t in reversed(tensors):ttnn.deallocate(t)
+
+
+@LOCAL
+@pytest.mark.parametrize("routing", ["uniform", "zipf", "hot"])
+def test_glm_local_experts(mesh_device, device_params, routing):
+    assert ttnn.device.is_blackhole()
+    from tests.ttnn.unit_tests.operations.experimental.moe_block.flat_routed_expert.test_flat_routed_expert_checks import FlatCase, _setup
+    case=FlatCase("glm53","8x4",5120,routing)
+    op,args,(_,spans),_=_setup(case,mesh_device)
+    try:
+        assert len(spans)==8
+        plan=op.plan.as_dict()
+        identity=dict(operation="standalone_flat_experts",chunk_tokens=5120,experts_per_chip=8,
+                      routing=routing,tokens_per_expert=[count for _,count in spans],
+                      data="synthetic weights/activations/routes at Galaxy local load",plan=plan,
+                      output="row-major",down_fp32=True)
+        result=replay(mesh_device,lambda:op(*args,y_row_major=True,down_fp32=True),identity)
+        assert torch.isfinite(result).all()
+        write_json(Path(os.environ["GLM_PROFILE_OUT"])/"local-workload.json",
+            dict(identity,status="PASS",physical_chip_ids=list(mesh_device.get_device_ids()),
+                 correctness="bitwise trace/eager match and finite output; separate expert PCC nodes required"))
+    finally:
+        op.close()
+        for t in args:ttnn.deallocate(t)
