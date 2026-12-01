@@ -9,7 +9,7 @@ import pytest
 
 from pf_two_node import p_prefix as PP
 
-M, SMALL = 1044480, 262144
+M, SMALL = 1044480, 256000  # (the device-checked small size: an even number of 5120 chunks, slots2_setup R1/R2)
 
 
 def ids_of(seed, n):
@@ -107,14 +107,14 @@ def test_big_request_never_lands_in_small():
 
 
 def _export():
-    c = sorted(glob.glob("/mnt/tt-data/ssinghal/dsv4-logs/program/pf_bringup/serve_run/two_B32D_r2/profile_export.jsonl"))
+    c = sorted(glob.glob("/mnt/tt-data/ssinghal/dsv4-logs/pfrate/b32_c55_profile_export.jsonl"))  # (a frozen copy of the two_B32D_r2 c55 window's export: the live arm dir is reused by new windows)
     return c[0] if c else None
 
 
 @pytest.mark.skipif(_export() is None, reason="no B=32 export on this machine")
 def test_replay_b32_export_hit():
     """replay of the measured B=32 c55 AgentX export (warm-up replayed, profiling counted) through the REAL store: conversations as prefix-extending id streams,
-    requests in start order, a slot pinned until its request ends. 24 x 1M + 208 x 256k (evict_w 3000 s per 1M) must reach >= 94%; the old 64 x 1M (evict_w 300) ~79%."""
+    requests in start order, a slot pinned until its request ends. 24 x 1M + 128 x 256000 (evict_w 3000 s per 1M) must reach >= 94%; the old 64 x 1M (evict_w 300) ~79%."""
     reqs = []
     for l in open(_export()):
         try:
@@ -156,9 +156,9 @@ def test_replay_b32_export_hit():
                 st.commit(d, ids, ckpt=("ring", d.last_start), ckpt_pos=d.last_start)
         return hit / max(1, tot) * 100
 
-    two = run(store(24, 208, evict_w=3000.0))
+    two = run(store(24, 128, evict_w=3000.0))  # (the device-checked config, .45 run 5: 24 x 1M + 128 x 256000 fits DRAM)
     one = run(PP.ResidentStore(64, M, enabled=True, small="both", multi=True, zc=True, evict_w=300.0))
-    print(f"\nB=32 c55 replay through ResidentStore: 24x1M + 208x256k (evict_w 3000) hit {two:.1f}% | 64 x 1M (evict_w 300, the run's config) hit {one:.1f}%")
+    print(f"\nB=32 c55 replay through ResidentStore: 24 x 1M + 128 x 256000 (evict_w 3000) hit {two:.1f}% | 64 x 1M (evict_w 300, the run's config) hit {one:.1f}%")
     assert two >= 94.0 and two > one + 10
 
 
