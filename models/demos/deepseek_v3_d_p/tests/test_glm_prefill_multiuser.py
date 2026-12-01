@@ -58,7 +58,6 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
 from models.demos.common.prefill.prefill_chunk import INVALID_SLOT, PrefillChunk, validate_chunks
-from models.demos.common.prefill.runners.runner_utils import stage_sp_axis
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
@@ -81,6 +80,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime,
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
+from models.demos.deepseek_v3_d_p.utils.stage_4x4_params import GLM_SP_AXIS_4X4
 from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, unrotate_cache_layer
 from models.demos.minimax_m3.tt.packed_rows import packed_real_row_mask, packed_routed_pad_rows
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
@@ -166,15 +166,15 @@ MESH_PARAMS = [
         id="torus-xy-8x4",
     ),
     # One 4x4 stage (a galaxy tray half, GLM-5.3's serving stage) at its 2,560-token chunk: SP=4 on the axis
-    # runner_utils.stage_sp_axis gives (PREFILL_SP_AXIS when set; unset, the axis-1 ring, while the serving manifests
-    # default to axis 0), TP=4 on the other. Needs the galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the
+    # runner_utils.stage_sp_axis gives (PREFILL_SP_AXIS when set, else axis 0 as the serving manifests), TP=4 on the
+    # other. Needs the galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the
     # 4x4 descriptor); unnarrowed, requires_mesh_topology skips it.
     pytest.param(
         (4, 4),
         torus_x_device_params(fabric_payload_size=GLM_FABRIC_PAYLOAD, l1_small_size=TEST_L1_SMALL_SIZE),
         2,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id=f"torus-x-4x4-sp{stage_sp_axis((4, 4))}",
+        id=f"torus-x-4x4-sp{GLM_SP_AXIS_4X4}",
     ),
 ]
 
@@ -189,9 +189,10 @@ def _release_moe_blocks(request):
 
 
 def _sp_axis(mesh_device):
-    """The mesh's SP axis: runner_utils.stage_sp_axis on a 4x4 stage (the SP-axis knob over its default), else 0."""
+    """The mesh's SP axis: axis 0 as the serving manifests, unless the SP-axis knob (runner_utils.stage_sp_axis) moves a
+    4x4 stage's SP to axis 1."""
     shape = tuple(mesh_device.shape)
-    return stage_sp_axis(shape) if shape == (4, 4) else 0
+    return GLM_SP_AXIS_4X4 if shape == (4, 4) else 0
 
 
 def _traced_mesh_params(l1_small_extra: int = 0) -> list:
@@ -231,7 +232,7 @@ def _traced_mesh_params(l1_small_extra: int = 0) -> list:
             ),
             2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id=f"torus-x-4x4-sp{stage_sp_axis((4, 4))}",
+            id=f"torus-x-4x4-sp{GLM_SP_AXIS_4X4}",
         )
     )
     return params

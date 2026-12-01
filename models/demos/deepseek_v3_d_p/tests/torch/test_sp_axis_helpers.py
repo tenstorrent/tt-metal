@@ -120,6 +120,10 @@ def test_stage_sp_axis_is_the_knob_over_the_stage_default(monkeypatch, expect_er
     # A 4x4 tray half rings only axis 1; every other stage keeps SP on axis 0.
     assert (default_sp_axis((4, 4)), default_sp_axis((8, 4))) == (1, 0)
     assert (stage_sp_axis((4, 4)), stage_sp_axis((8, 4))) == (1, 0)
+    # A model's manifest axis overrides the stage default; the knob overrides both.
+    assert stage_sp_axis((4, 4), default=0) == 0
+    monkeypatch.setenv(SP_AXIS_ENV, "1")
+    assert stage_sp_axis((4, 4), default=0) == 1
     monkeypatch.setenv(SP_AXIS_ENV, "0")
     assert (stage_sp_axis((4, 4)), default_sp_axis((4, 4))) == (0, 1)
     monkeypatch.setenv(SP_AXIS_ENV, "")

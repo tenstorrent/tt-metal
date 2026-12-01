@@ -57,8 +57,8 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural
 
 def stage_layout(mesh_device) -> StageLayout:
     """The K3.1 layout of the mesh's shape (`k31_stage.STAGE_LAYOUTS`): one Galaxy as one 8x4 stage (SP=8 on
-    axis 0), or one tray half as one 4x4 stage (SP=4 on the axis-1 ring, TP=4 on the axis-0 line, unless the
-    SP-axis knob swaps them)."""
+    axis 0), or one tray half as one 4x4 stage (SP=4 on axis 0, TP=4 on axis 1, unless the SP-axis knob swaps
+    them)."""
     return STAGE_LAYOUTS[tuple(mesh_device.shape)]
 
 

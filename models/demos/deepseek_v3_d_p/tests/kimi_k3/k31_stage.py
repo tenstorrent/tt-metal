@@ -5,7 +5,7 @@
 measured user capacity of each layout, and any stage of either layout built with the K3 manifest's knobs.
 
 Two layouts: PP4 (one 8x4 stage per galaxy, SP=8 on axis 0, 5120-token chunks), and the manifest's default, K3's
-4x4 stages (two per galaxy, SP=4 on axis 1, TP=4 on axis 0, 2560-token chunks), eight of them for the 93 layers.
+4x4 stages (two per galaxy, SP=4 on axis 0, TP=4 on axis 1, 2560-token chunks), eight of them for the 93 layers.
 `STAGE_LAYOUTS` holds both; it is the one owner of the layouts in the tests (synthetic.py derives from it)."""
 
 from __future__ import annotations
@@ -54,10 +54,10 @@ STAGE0_4X4_MAX_USERS = 103
 # keeps its measured maximum (PP4_MAX_USERS).
 MANIFEST_4X4_USERS = 100
 
-# The 4x4 stage of kimi_k3_1.json: by default SP on the tray half's axis-1 ring, TP on axis 0; the SP-axis knob
-# ($PREFILL_SP_AXIS, runner_utils.stage_sp_axis) moves SP to axis 0 for the whole process, as it does the runner's.
+# The 4x4 stage of kimi_k3_1.json: SP on axis 0, TP on axis 1, as the manifest; the SP-axis knob ($PREFILL_SP_AXIS,
+# runner_utils.stage_sp_axis) moves SP to axis 1 for the whole process, as it does the runner's.
 MESH_4X4 = (4, 4)
-SP_AXIS_4X4 = stage_sp_axis(MESH_4X4)
+SP_AXIS_4X4 = stage_sp_axis(MESH_4X4, default=0)
 TP_AXIS_4X4 = 1 - SP_AXIS_4X4
 CHUNK_4X4 = 2560
 NUM_STAGES_4X4 = 8
