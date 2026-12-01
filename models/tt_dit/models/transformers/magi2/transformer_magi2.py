@@ -237,6 +237,7 @@ class CoreMultiHeadMoE(Module):
         self.router_lanes = int(os.environ.get("MAGI2_ROUTER_LANES", self.ROUTER_LANES))
         self.router_l1 = os.environ.get("MAGI2_ROUTER_L1", "1") == "1"  # router accumulators in L1
         self.scatter_mask = True  # top-k mask by one scatter; False: k comparisons with an iota
+        self.router_matmul = False  # low-precision configuration: router logits by split-bf16 matmuls
         self.fused_fma = True  # "lanes" router multiply-adds as addcmul; False: multiply + add
         self.scatter_slots = True  # slot table by scatter (_slots_scatter); False: by sort (_slots)
         self.ranked: dict | None = None  # kept expert ranking, tier bounds and gathered weights (_rank_tensors)
@@ -597,7 +598,17 @@ class CoreMultiHeadMoE(Module):
     def router_logits(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
         """x_heads [1, h, S, d] bf16 -> router logits x . g [1, h, S, E] fp32 in DRAM, by fp32 elementwise
         multiply-adds (ttnn.matmul accumulates below fp32 precision, see test_moe_router_matmul_precision):
-        `router_lanes` accumulator lanes, held in L1 when `router_l1` (else DRAM, or if L1 is too full)."""
+        `router_lanes` accumulator lanes, held in L1 when `router_l1` (else DRAM, or if L1 is too full).
+        Low-precision configuration (`router_matmul`): three bf16 matmuls over the gate split into bf16 parts (lossy:
+        ttnn.matmul accumulates below fp32; top-6 agreement with fp64 0.9976, sub-agent a2)."""
+        if self.router_matmul:
+            h, d, e = x_heads.shape[1], self.d, self.num_experts
+            parts = self._const("gate_parts", lambda: self._split_bf16(ttnn.reshape(self.gate.data, [1, h, d, e])))
+            out = None
+            for g in parts:
+                p = ttnn.matmul(x_heads, g, dtype=ttnn.float32, compute_kernel_config=self.compute)
+                out = p if out is None else ttnn.add(out, p)
+            return out
         if self.router_l1:
             try:
                 return ttnn.to_memory_config(self._router_lanes(x_heads, ttnn.L1_MEMORY_CONFIG),
@@ -606,6 +617,16 @@ class CoreMultiHeadMoE(Module):
                 self.router_l1 = False
                 logger.warning(f"router accumulators in L1 failed, using DRAM: {e}")
         return self._router_lanes(x_heads, None)
+
+    @staticmethod
+    def _split_bf16(g: ttnn.Tensor) -> list[ttnn.Tensor]:
+        """fp32 g -> three bf16 tensors whose sum is g to fp32 precision."""
+        parts, rest = [], g
+        for _ in range(3):
+            p = ttnn.typecast(rest, ttnn.bfloat16)
+            parts.append(p)
+            rest = ttnn.subtract(rest, ttnn.typecast(p, ttnn.float32))
+        return parts
 
     def _router_lanes(self, x_heads: ttnn.Tensor, mem) -> ttnn.Tensor:
         h, s, d, e, b = x_heads.shape[1], x_heads.shape[2], self.d, self.num_experts, self.router_lanes
@@ -1362,7 +1383,8 @@ class Magi2PreviewTransformer(Module):
         self._tracer, self._tracer_sig = None, None
         CoreMultiHeadMoE.trace_owned = set()
 
-    def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True) -> None:
+    def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
+                          router_matmul: bool = False) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are."""
@@ -1383,13 +1405,13 @@ class Magi2PreviewTransformer(Module):
                     mod.weight.dtype = ttnn.bfloat8_b
                     mod.weight.data = w
             elif isinstance(mod, CoreMultiHeadMoE):
-                mod.expert_compute, mod.bf8_experts = cfg, bf8_weights
+                mod.expert_compute, mod.bf8_experts, mod.router_matmul = cfg, bf8_weights, router_matmul
                 for ws in (mod.ranked or {}).get("weights", {}).values():  # gathered again (in bf8) at the next call
                     for t in ws:
                         ttnn.deallocate(t)
                 if mod.ranked:
                     mod.ranked["weights"] = {}
-        self.low_precision = {"fidelity": str(fidelity), "bf8_weights": bf8_weights}
+        self.low_precision = {"fidelity": str(fidelity), "bf8_weights": bf8_weights, "router_matmul": router_matmul}
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:
