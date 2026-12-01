@@ -88,3 +88,11 @@ def test_ship_from_alignment():
         assert s % 512 == 0 and d - 512 < s <= d
         for r, cols in ((2, 8), (1, 8)):
             assert (s // r // cols) % 32 == 0  # first key slab row is a whole bfp8 tile row
+
+
+def test_align512_last_start(monkeypatch):
+    monkeypatch.setenv("P_PLAN_ALIGN", "512")
+    for n in (302100, 702100, 1037100, 300100, 12300, 33100):
+        ch, hm, bp = PL.plan_request(n, 0, "cold", C, LS, end=n, halo=False, tailfit=True, max_seq=1044480)
+        assert all(lo % 512 == 0 for lo, hi, last in ch), (n, ch[-3:])
+        assert ch[-1][2] and ch[-1][1] == n and ch[-1][0] <= LS(n) and n - ch[-1][0] <= C

@@ -15,6 +15,13 @@ def chunks_to(end, base, chunk, last_start, tailfit=True):
         ls2 = (base + max(0, (ls - base) // chunk * chunk)) // 32 * 32
         if base <= ls2 <= ls and end - ls2 <= chunk:
             ls = ls2
+    import os as _os
+
+    al = int(_os.environ.get("P_PLAN_ALIGN", "0") or 0)  # (pfrate 12-01 accuracy A/B: the exact last chunk starts on a multiple of al (D-local's 512 prefill grid); only moves ls DOWN, the tail must still fit one chunk)
+    if al > 0 and ls >= base:
+        ls3 = ls // al * al
+        if base <= ls3 <= ls and end - ls3 <= chunk:
+            ls = ls3
     if ls < base:
         return [(base, end, True)]
     return [(lo, min(lo + chunk, ls), False) for lo in range(base, ls, chunk)] + [(ls, end, True)]
