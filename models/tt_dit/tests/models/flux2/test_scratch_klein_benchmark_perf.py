@@ -30,7 +30,7 @@ from ....pipelines.flux2.pipeline_flux2 import Flux2Pipeline
 from .device_params import REQ_EXACT, line_params_flux2
 
 NUM_UNMEASURED_RUNS = 2
-NUM_PERF_RUNS = 5
+NUM_PERF_RUNS = int(os.environ.get("KLEIN_PERF_RUNS", "5"))
 _SEED = 123
 _GUIDANCE = 1.0
 _PROMPT = "A cat holding a sign that says hello world"
