@@ -53,21 +53,12 @@ class ActionConfig:
     in_proj_hidden: int
     in_proj_layers: int
     int_method: str
-    inference_guidance_weight: float
     use_classifier_free_guidance: bool
     dt: float
     accel_mean: float
     accel_std: float
-    accel_bounds: tuple
     curvature_mean: float
     curvature_std: float
-    curvature_bounds: tuple
-    a_lambda: float
-    a_ridge: float
-    kappa_lambda: float
-    kappa_ridge: float
-    theta_lambda: float
-    theta_ridge: float
     v_lambda: float
     v_ridge: float
     slip_gradient: float
@@ -139,11 +130,24 @@ def _text_config(raw: dict, layers: int) -> TextConfig:
     )
 
 
+# `action_space_cfg` fields only the official encoding of trajectories into actions reads, which inference does not
+# run. A field in neither this set nor `ActionConfig` is a new upstream setting and fails `load_config`.
+_ENCODING_ONLY_FIELDS = {
+    "accel_bounds",
+    "curvature_bounds",
+    "a_lambda",
+    "a_ridge",
+    "kappa_lambda",
+    "kappa_ridge",
+    "theta_lambda",
+    "theta_ridge",
+}
+
+
 def _action_config(raw: dict) -> ActionConfig:
     expert = raw["expert_config"]
     in_proj = expert["action_in_proj_cfg"]
-    space = {k: v for k, v in expert["action_space_cfg"].items() if k != "_target_"}
-    space = {k: tuple(v) if isinstance(v, list) else v for k, v in space.items()}
+    space = {k: v for k, v in expert["action_space_cfg"].items() if k not in {"_target_", *_ENCODING_ONLY_FIELDS}}
     known = {f.name for f in fields(ActionConfig)}
     unknown = set(space) - known
     if unknown:
@@ -154,7 +158,6 @@ def _action_config(raw: dict) -> ActionConfig:
         in_proj_hidden=in_proj["hidden_size"],
         in_proj_layers=in_proj["num_enc_layers"],
         int_method=expert["diffusion_cfg"]["int_method"],
-        inference_guidance_weight=expert["diffusion_cfg"]["inference_guidance_weight"],
         use_classifier_free_guidance=expert["diffusion_cfg"]["use_classifier_free_guidance"],
         # Upstream's default when the checkpoint leaves it out.
         expert_non_causal_attention=expert.get("expert_non_causal_attention", True),
@@ -167,7 +170,8 @@ def validate_supported(cfg: Alpamayo2EdgeConfig) -> None:
 
     Raises:
         ValueError: The flow is guided or not Euler, the expert attends causally, the vision MLP is not tanh GELU,
-            or the expert cannot read the LM's KV cache layer for layer.
+            the expert cannot read the LM's KV cache layer for layer, the action tokens are not whole tiles of the
+            cache, or the text EOS is the CoT anchor.
     """
     acfg = cfg.action
     if acfg.use_classifier_free_guidance or acfg.int_method != "euler":
@@ -181,6 +185,12 @@ def validate_supported(cfg: Alpamayo2EdgeConfig) -> None:
     for name in ("layers", "kv_heads", "head_dim"):
         if getattr(cfg.text, name) != getattr(cfg.expert, name):
             raise ValueError(f"LM and expert must share KV-cache geometry ({name})")
+    # The expert writes its action rows into the cache with fill_cache, a whole tile at a time.
+    if acfg.n_waypoints % 32 != 0:
+        raise ValueError(f"the action token count must be a multiple of 32, got {acfg.n_waypoints}")
+    # The CoT sampling bans the text EOS, so the CoT can only end at the anchor.
+    if cfg.tokens.eos == cfg.tokens.future_start:
+        raise ValueError("the text EOS is the CoT anchor")
 
 
 def load_config(model_dir: Path) -> Alpamayo2EdgeConfig:
@@ -197,7 +207,12 @@ def load_config(model_dir: Path) -> Alpamayo2EdgeConfig:
     ids = raw["traj_ids"]
 
     override = num_layers_override()
-    pick = lambda full: full if override is None else override
+
+    def pick(full: int) -> int:
+        if override is not None and override > full:
+            raise ValueError(f"ALPAMAYO_NUM_LAYERS={override} is deeper than the checkpoint's {full}-layer stack")
+        return full if override is None else override
+
     vision_layers = pick(vis["num_hidden_layers"])
     text_layers = pick(llm["num_hidden_layers"])
     expert_layers = pick(expert_dims["num_hidden_layers"])

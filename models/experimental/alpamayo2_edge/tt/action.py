@@ -15,10 +15,10 @@ from __future__ import annotations
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.common.action import euler_sample, fourier_features
+from models.experimental.alpamayo2_edge.common.action import action_features, euler_sample
 from models.experimental.alpamayo2_edge.common.config import ActionConfig, Alpamayo2EdgeConfig, TextConfig
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tt.common import single_device_ctx
+from models.experimental.alpamayo2_edge.tt.utils import single_device_ctx
 from models.experimental.alpamayo2_edge.tt.expert import ExpertFrame, TtExpert
 from models.experimental.alpamayo2_edge.tt.model_config import ACTION_WEIGHT_DTYPE, accurate_compute_config
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache
@@ -27,23 +27,6 @@ from models.tt_dit.layers.linear import Linear
 from models.tt_dit.layers.module import Module, ModuleList
 from models.tt_dit.layers.normalization import LayerNorm
 from models.tt_dit.utils import tensor
-
-
-def action_features(x: torch.Tensor, t: torch.Tensor, acfg: ActionConfig) -> torch.Tensor:
-    """fp32 Fourier features of actions x [B, N, action_dim] at flow time t [B, 1, 1].
-
-    Returns [B, N, (action_dim + 1) * fourier_feats], laid out as the official `PerWaypointActionInProjV2`'s trunk
-    input: each action dim's [sin | cos], then the timestep's.
-    """
-    batch, n, dims = x.shape
-    if dims != acfg.action_dim:
-        raise ValueError(f"expected {acfg.action_dim} action dims, got x {tuple(x.shape)}")
-    if tuple(t.shape) != (batch, 1, 1):
-        raise ValueError(f"expected flow time [{batch}, 1, 1], got {tuple(t.shape)}")
-    x, t = x.float(), t.float()
-    action = [fourier_features(x[:, :, i], acfg.fourier_feats, acfg.max_freq) for i in range(dims)]
-    timestep = fourier_features(t[..., -1], acfg.fourier_feats, acfg.max_freq).repeat(1, n, 1)
-    return torch.cat([*action, timestep], dim=-1)
 
 
 class TtActionInProj(Module):
@@ -59,10 +42,8 @@ class TtActionInProj(Module):
         hidden = acfg.in_proj_hidden
         layers = acfg.in_proj_layers
         compute = accurate_compute_config(device)
-        self.device = device
-        self.in_features = acfg.fourier_feats * (acfg.action_dim + 1)
         self.trunk_in = Linear(
-            self.in_features,
+            acfg.fourier_feats * (acfg.action_dim + 1),
             hidden,
             activation_fn="silu",
             dtype=ACTION_WEIGHT_DTYPE,
@@ -96,19 +77,17 @@ class TtActionInProj(Module):
                 out[key] = value
                 continue
             index, rest = key.removeprefix("encoder.trunk.").split(".", 1)
-            index = int(index)
-            if index == 0:
+            if index == "0":
                 out[f"trunk_in.{rest}"] = value
-            elif index >= 2 and (index - 2) % 3 == 0:
-                out[f"norms.{(index - 2) // 3}.{rest}"] = value
-            elif index >= 3 and (index - 3) % 3 == 0:
-                out[f"linears.{(index - 3) // 3}.{rest}"] = value
-            else:
+                continue
+            block, slot = divmod(int(index) - 2, 3)
+            if slot == 2:
                 raise KeyError(f"unhandled action in-proj checkpoint key {key!r}")
+            out[f"{('norms', 'linears')[slot]}.{block}.{rest}"] = value
         return out
 
     def forward(self, features: ttnn.Tensor) -> ttnn.Tensor:
-        """`features` `[B, N, in_features]` from `action_features` -> `[B, N, out_dim]`."""
+        """`features` `[B, N, (action_dim + 1) * fourier_feats]` from `action_features` -> `[B, N, out_dim]`."""
         x = self.trunk_in.forward(features)
         for norm, linear in zip(self.norms, self.linears):
             x = linear.forward(norm.forward(x))
@@ -135,6 +114,7 @@ class TtActionPath(Module):
     def __init__(self, acfg: ActionConfig, ecfg: TextConfig, *, device: ttnn.Device) -> None:
         super().__init__()
         self.acfg = acfg
+        self.device = device
         self.in_proj = TtActionInProj(acfg, ecfg.hidden, device=device)
         self.expert = TtExpert(ecfg, device=device)
         self.out_proj = TtActionOutProj(ecfg.hidden, acfg.action_dim, device=device)
@@ -153,15 +133,13 @@ class TtActionPath(Module):
 
     @classmethod
     def from_checkpoint(cls, cfg: Alpamayo2EdgeConfig, *, device: ttnn.Device) -> TtActionPath:
+        """The path with the expert at `cfg.expert.layers`, with `expert.expert.*`, `expert.action_in_proj.*` and
+        `expert.action_out_proj.*` loaded."""
+        expert = load_weights(cfg.model_dir, "expert.expert.", num_layers=cfg.expert.layers)
+        in_proj = load_weights(cfg.model_dir, "expert.action_in_proj.")
+        out_proj = load_weights(cfg.model_dir, "expert.action_out_proj.")
         path = cls(cfg.action, cfg.expert, device=device)
-        md = cfg.model_dir
-        path.load_torch_state_dict(
-            cls.convert_state(
-                load_weights(md, "expert.expert."),
-                load_weights(md, "expert.action_in_proj."),
-                load_weights(md, "expert.action_out_proj."),
-            )
-        )
+        path.load_torch_state_dict(cls.convert_state(expert, in_proj, out_proj))
         return path
 
     def forward(self, x: torch.Tensor, t: torch.Tensor, *, cache: AlpamayoCache, frame: ExpertFrame) -> torch.Tensor:
@@ -170,7 +148,7 @@ class TtActionPath(Module):
         Destructive: the expert overwrites cache rows `[frame.p_pad, frame.p_pad + N)` of every layer; the prefix is
         left as it was.
         """
-        features = tensor.from_torch(action_features(x, t, self.acfg), device=self.in_proj.device)
+        features = tensor.from_torch(action_features(x, t, self.acfg), device=self.device)
         hidden = self.expert.forward(self.in_proj.forward(features), cache=cache, frame=frame)
         return tensor.to_torch(self.out_proj.forward(hidden)).float()
 

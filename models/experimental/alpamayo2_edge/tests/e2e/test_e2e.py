@@ -26,8 +26,8 @@ from models.tt_dit.utils.check import assert_quality
 
 SEED = cases.SEED
 # Max Euclidean waypoint error against the official model with the same CoT and noise: about twice the worst measured
-# error (README), rounded.
-POSITION_BOUND_M = 0.13
+# error (README), rounded up.
+POSITION_BOUND_M = 0.12
 LM_HEAD_DTYPES = {"bf8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}
 
 

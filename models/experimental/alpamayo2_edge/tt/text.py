@@ -17,7 +17,7 @@ import torch
 import ttnn
 from models.experimental.alpamayo2_edge.common.config import Alpamayo2EdgeConfig, TextConfig
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tt.common import drop_unbuilt_layers, round_up
+from models.experimental.alpamayo2_edge.tt.utils import round_up
 from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE, LM_HEAD_DTYPE, LM_QKV_DTYPE
 from models.tt_dit.blocks.rope import RopeConfig
 from models.tt_dit.encoders.transformer import (
@@ -105,10 +105,14 @@ class AlpamayoCache(Cache):
             msg = f"only a single-sequence cache can be repeated, this one holds {self.batch_size}"
             raise ValueError(msg)
         out = AlpamayoCache(device=self._device, size=self.size, batch_size=batch)
-        for layer in self._k_cache:
-            out._k_cache[layer] = ttnn.repeat(self._k_cache[layer], ttnn.Shape([batch, 1, 1, 1]))
-            out._v_cache[layer] = ttnn.repeat(self._v_cache[layer], ttnn.Shape([batch, 1, 1, 1]))
-        ttnn.copy(ttnn.repeat(self.position, ttnn.Shape([batch])), out.position)
+        try:
+            for layer in self._k_cache:
+                out._k_cache[layer] = ttnn.repeat(self._k_cache[layer], ttnn.Shape([batch, 1, 1, 1]))
+                out._v_cache[layer] = ttnn.repeat(self._v_cache[layer], ttnn.Shape([batch, 1, 1, 1]))
+            ttnn.copy(ttnn.repeat(self.position, ttnn.Shape([batch])), out.position)
+        except BaseException:
+            out.deallocate()
+            raise
         return out
 
     @classmethod
@@ -183,17 +187,12 @@ class TtLanguageModel(TransformerEncoder):
     def from_checkpoint(
         cls, cfg: Alpamayo2EdgeConfig, *, device: ttnn.Device, lm_head_dtype: ttnn.DataType = LM_HEAD_DTYPE
     ) -> TtLanguageModel:
+        """The LM at `cfg.text.layers`, with `vlm.model.language_model.*` and `vlm.lm_head.*` loaded."""
+        lm_state = load_weights(cfg.model_dir, "vlm.model.language_model.", num_layers=cfg.text.layers)
+        head = load_weights(cfg.model_dir, "vlm.lm_head.")
         lm = cls(cls.config_from(cfg.text), device=device, lm_head_dtype=lm_head_dtype)
-        lm.load_torch_state_dict(
-            cls.convert_state(
-                load_weights(cfg.model_dir, "vlm.model.language_model."), load_weights(cfg.model_dir, "vlm.lm_head.")
-            )
-        )
+        lm.load_torch_state_dict(cls.convert_state(lm_state, head))
         return lm
-
-    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
-        super()._prepare_torch_state(state)
-        drop_unbuilt_layers(state, "layers.", len(self.layers))
 
     def prefill(
         self,
@@ -211,17 +210,11 @@ class TtLanguageModel(TransformerEncoder):
             positions: `[3, 1, S]` float32 M-RoPE positions.
             vision_embeds: `[V, hidden]` embeddings that replace the `V` rows `vision_mask` marks, in order.
             vision_mask: `[1, S]`, 1 on the image-token rows.
-            cache: A single-sequence cache. The prefill writes rows up to S padded to a multiple of 128; the padding
-                rows hold finite K/V of pad tokens, which the decode overwrites and the expert masks. They must stay
-                finite: a masked inf or NaN still turns the attention output into NaN.
+            cache: A single-sequence cache of at least S rows padded to a multiple of 128. The prefill writes them all;
+                the padding rows hold finite K/V of pad tokens, which the decode overwrites and the expert masks. They
+                must stay finite: a masked inf or NaN still turns the attention output into NaN.
         """
-        batch_size, seq_len = tokens.shape
-        if batch_size != 1 or cache.batch_size != 1:
-            msg = "the prefill runs a single sequence"
-            raise ValueError(msg)
-        if cache.size < round_up(seq_len, MAX_CHUNK_SIZE):
-            msg = f"a {cache.size}-row cache cannot hold the prefill of {seq_len} tokens padded to {MAX_CHUNK_SIZE}"
-            raise ValueError(msg)
+        seq_len = tokens.shape[1]
         hidden = self.forward(
             tokens,
             positions=positions,

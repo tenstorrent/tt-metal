@@ -10,7 +10,7 @@ import torch
 
 import ttnn
 from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
-from models.experimental.alpamayo2_edge.tt.common import round_up
+from models.experimental.alpamayo2_edge.tt.utils import round_up
 from models.experimental.alpamayo2_edge.tt.generate import CotResult, generate_cot
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache
 
@@ -150,11 +150,17 @@ def test_forced_cot_without_anchor_raises(cfg, expect_error):
         _generate(cfg, lm, forced=torch.tensor([TEXT[:4]]), max_new_tokens=256)
 
 
-@pytest.mark.parametrize("num_samples", [0, 9, 33, 40])
+@pytest.mark.parametrize("num_samples", [0, 9, 40])
 def test_unsupported_sample_counts_raise(cfg, num_samples, expect_error):
     lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
     with expect_error(ValueError, "num_samples"):
         _generate(cfg, lm, num_samples=num_samples)
+
+
+def test_max_sample_count_runs(cfg):
+    anchor = cfg.tokens.future_start
+    cot = _generate(cfg, FakeLM(cfg.text.vocab, [[anchor]]), num_samples=32)
+    assert cot.tokens.tolist() == [[anchor]] * 32
 
 
 def test_cache_too_small_raises(cfg, expect_error):

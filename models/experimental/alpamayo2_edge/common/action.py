@@ -47,6 +47,23 @@ def fourier_features(x: torch.Tensor, dim: int, max_freq: float) -> torch.Tensor
     return torch.cat([torch.sin(arg), torch.cos(arg)], -1) * math.sqrt(2)
 
 
+def action_features(x: torch.Tensor, t: torch.Tensor, acfg: ActionConfig) -> torch.Tensor:
+    """fp32 Fourier features of actions x [B, N, action_dim] at flow time t [B, 1, 1].
+
+    Returns [B, N, (action_dim + 1) * fourier_feats], laid out as the official `PerWaypointActionInProjV2`'s trunk
+    input: each action dim's [sin | cos], then the timestep's.
+    """
+    batch, n, dims = x.shape
+    if dims != acfg.action_dim:
+        raise ValueError(f"expected {acfg.action_dim} action dims, got x {tuple(x.shape)}")
+    if tuple(t.shape) != (batch, 1, 1):
+        raise ValueError(f"expected flow time [{batch}, 1, 1], got {tuple(t.shape)}")
+    x, t = x.float(), t.float()
+    action = [fourier_features(x[:, :, i], acfg.fourier_feats, acfg.max_freq) for i in range(dims)]
+    timestep = fourier_features(t[..., -1], acfg.fourier_feats, acfg.max_freq).repeat(1, n, 1)
+    return torch.cat([*action, timestep], dim=-1)
+
+
 def euler_sample(
     step_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor], noise: torch.Tensor, steps: int
 ) -> torch.Tensor:
@@ -73,19 +90,16 @@ def expert_position_ids(offsets: torch.Tensor, rope_deltas: torch.Tensor, n: int
     return torch.arange(n, device=offsets.device) + (rope_deltas + offsets[:, None]).to(offsets.device)
 
 
-def expert_mask(offsets: torch.Tensor, prefix_mask: torch.Tensor, kv_len: int, n: int = 64) -> torch.Tensor:
-    """Additive fp32 mask [B, 1, n, kv_len + n] for the non-causal expert over the shared cache.
+def expert_mask(offsets: torch.Tensor, prefix_len: int, n: int) -> torch.Tensor:
+    """Additive fp32 mask [B, 1, n, prefix_len + n] for the non-causal expert over the shared cache of an unpadded
+    prompt.
 
-    Cache columns at or past a row's offset (text after its anchor) and prompt padding are masked; the n action
-    tokens see each other.
+    Cache columns at or past a row's offset (text after its anchor) are masked; the n action tokens see each other.
     """
     batch = offsets.shape[0]
-    mask = torch.zeros(batch, 1, n, kv_len + n, dtype=torch.float32, device=offsets.device)
-    min_value = torch.finfo(mask.dtype).min
-    invalid = torch.arange(kv_len, device=offsets.device)[None, :] >= offsets[:, None]
-    mask[..., :kv_len].masked_fill_(invalid[:, None, None, :], min_value)
-    padding = prefix_mask[:, None, None, :] == 0
-    mask[..., : prefix_mask.shape[-1]] = torch.where(padding, min_value, mask[..., : prefix_mask.shape[-1]])
+    mask = torch.zeros(batch, 1, n, prefix_len + n, dtype=torch.float32, device=offsets.device)
+    invalid = torch.arange(prefix_len, device=offsets.device)[None, :] >= offsets[:, None]
+    mask[..., :prefix_len].masked_fill_(invalid[:, None, None, :], torch.finfo(mask.dtype).min)
     return mask
 
 

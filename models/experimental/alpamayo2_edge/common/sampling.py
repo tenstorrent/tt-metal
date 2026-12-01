@@ -41,8 +41,7 @@ def process_logits(logits: torch.Tensor, tokens: TokenIds) -> torch.Tensor:
     scores = logits.clone()
     scores[:, tokens.history_id0 : tokens.history_id0 + tokens.history_vocab] = -torch.inf
     scores[:, tokens.future_id0 : tokens.future_id0 + tokens.future_vocab] = -torch.inf
-    if tokens.eos != tokens.future_start:
-        scores[:, tokens.eos] = -torch.inf
+    scores[:, tokens.eos] = -torch.inf
     scores = scores / TEMPERATURE
     sorted_logits, sorted_indices = torch.sort(scores, descending=False)
     cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
