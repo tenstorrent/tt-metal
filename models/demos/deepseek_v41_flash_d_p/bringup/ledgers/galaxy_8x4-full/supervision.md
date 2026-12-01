@@ -1232,3 +1232,11 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   MHC_POST_V2_SINGLE (FIX.45), only if they open device gaps; none explains P1.1b's gap. Fix task re-scoped:
   measure first (alternating-branch ladders x3, serving walls, host idle map 139k / 524k), then A/B DM_GRID / CORE_CAPS /
   MHC_POST_V2_SINGLE in one load, + cheap Python trims. Gate on serving wall + idle map, not wall - busy.
+- 12:21 P1.8 PASS -> afa3196b270, ACCEPTED: prepare_program / run_prepared raise (package removed); the one remaining
+  shipped-path Python program (gather_hide Stamps, packed profiling) -> native chunk_program STAMP (43 -> 17 us a call);
+  served zero fill -> main's DRAMZeroFill; off-path programs -> main's generic_op; kept generic_op edits with users
+  (ProgramSpec form, one-tensor io, freeze_program_hashes). Layer records 0/91 vs P1.7, determinism 0, 0 builds; device
+  -2.8..+1.4 (the +1.4 = history_gather spike), walls +-1..3 ms no pattern. "Problems for review": the empty
+  ttnn/ttnn/bringup/prepared_program stub (no README sections / INDEX entry): delete in a small fix job.
+  BATCHING STEPS 1-8 DONE. RAM: unaccounted 79.0 GiB, ~58 GB avail with 40 layers loaded. Recommended to the owner: reset
+  now (natural boundary: branch switch + rebuild).

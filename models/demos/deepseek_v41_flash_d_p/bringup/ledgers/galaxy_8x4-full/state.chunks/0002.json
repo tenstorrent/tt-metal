@@ -2285,6 +2285,10 @@
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/P1.8.log",
   "rc": 0,
   "reason": [],
+  "review": [
+   "bring-up ops: ttnn/ttnn/bringup/prepared_program/README.md: missing sections ['## What it does', '## Consider it instead of', '## Options', '## Measured', '## Limits', '## How to call', '## Used by']",
+   "bring-up ops: ttnn/ttnn/bringup/prepared_program: no INDEX.md entry (`- \\`ttnn.bringup.<op>\\` (prepared_program): ...` + `Consider instead of:`)"
+  ],
   "role": "perf",
   "stamp": {
    "reused": [

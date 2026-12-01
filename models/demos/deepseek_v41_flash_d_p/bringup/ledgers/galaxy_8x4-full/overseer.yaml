@@ -983,6 +983,84 @@ notes:
   text: 'The overseer stopped attempt 1 (perf): ledger error (one-load rule in P1.2b''s gate); fixing tasks.yaml'
   closed: '2026-12-01T01:14:31'
   why_closed: ledger fixed (mm160_offon unit dropped from P1.2b; it passed); nothing for an agent
+- id: OV-94
+  tasks:
+  - P1.6a
+  status: open
+  t: '2026-12-01T06:42:19'
+  text: 'Owner pointer (block max): main has a block-max primitive made for a hierarchical sparse indexer: tt_metal/hw/inc/api/compute/experimental/block_max8.h
+    (#59924 SFPU, Ata Tuzuner; #60813 GMPOOL FPU variant, Jihoon You): one DST tile of 1024 scores -> 128 group-of-8 maxima,
+    invalid suffix masked to -inf. Compare it with this fork''s block epilogue / block_max (INDEXER_BMAX_COMPUTE, block
+    size, where in the kernel). If it computes the same maxima at our block size (or ours can be expressed with it) and
+    is not slower on our shapes, use main''s primitive instead of our own code (Phase 1 goal: as up to date with main as
+    possible; outputs bit-identical, the block maxima are exact); if not, keep ours and write why in the CHANGELOG. No GLM-side
+    PR by Pavle Josipovic for indexer block maxima was found in main or open PRs (checked 2026-12-01).'
+- id: OV-95
+  tasks:
+  - P1.6c
+  status: open
+  t: '2026-12-01T06:42:20'
+  text: 'Main''s topk_large_indices changes to take with the re-sync (Pavle Josipovic): #62411 (row split across MATH and
+    PACK and across core pairs; -41 % on GLM''s 160 x 524288 k 2048), #66654 (a new valid_length rewrites only the common
+    args), #62488. Keep the DS41-416 fix (SFPU config reset at the kernel''s end) and the K''512 path; check the K''512
+    body against #62411''s split bodies.'
+- id: OV-96
+  tasks:
+  - P1.7
+  - MB.P9
+  status: open
+  t: '2026-12-01T08:59:16'
+  text: 'MoE fork review (results/P1.7_fork_review.md, 2026-12-01): keep a THIN fork rebased on main''s experimental/moe_block.
+    Keep: weights_nk (accuracy, DS41-35), set_max_grid + the 11-column flat plan, shared_scatter_columns + router_canonical_sum
+    (packed-vs-alone identity), split rows at 6208 B (hang fix; main''s combine refuses 6208 B: re-apply on main''s rewritten
+    combine, smallest shape first, bounded waits), x_min_piece_bytes (RE-MEASURE on the rebased block; drop if it no longer
+    wins or if #67451''s form is in main). Take main''s int32 snap (#67449 rounding) instead of ours. #67450 (nearest-bank
+    expert weight layout): bring it in behind an option DEFAULT OFF: turning it on rebuilds every layer''s .moe_blk cache
+    (~1.8 h, ~306 GB) and /scratch has ~157 GB free, /data is read-only: do NOT rebuild the cache. ttnn.bringup moe_block_main_ttnn
+    (181 files): remove only if nothing on the shipped path reads .moe_main files any more (say which). Disk: check df -h
+    /scratch before writing any cache.'
+- id: OV-97
+  tasks:
+  - P1.7
+  - MB.P9
+  status: open
+  t: '2026-12-01T09:02:45'
+  text: 'OWNER 2026-12-01 (core rule, precise): MATMULS use at most 110 cores; that does NOT mean the whole op must. A fused
+    op may place its non-matmul roles (dispatch, combine, fabric ports, readers / writers, the head''s non-matmul stages)
+    on the full 12x10 grid; only the cores that run matmul compute stay within 11x10. For the MoE fork: check where main''s
+    12-column flat plan puts the expert matmul work. If the matmul cores are already <= 110 (11x10 within the plan), take
+    main''s plan as is and DROP our 11-column plan fix and the whole-op set_max_grid. If not, cap only the matmul cores
+    at 11x10 and let every other role use the full grid. Report the core map (role -> cores) before / after in results/P1.7_report.md.'
+- id: OV-98
+  tasks:
+  - P1.7
+  status: open
+  t: '2026-12-01T09:02:53'
+  text: 'Also reword the core-rule text in tt/settings.py (MAX_WORKER_CORES / NONMM_MAX_CORES) and tt/cores.py to the precise
+    owner rule (OV-97): cores running matmul compute <= 110 (11x10); a fused op''s non-matmul roles may use the full 12x10
+    grid.'
+- id: OV-99
+  tasks:
+  - P1.7
+  - MB.P9
+  status: open
+  t: '2026-12-01T09:05:50'
+  text: 'OWNER 2026-12-01: keep the MoE fork for now, but MINIMIZE its deltas vs main. Rule for every delta: if main has
+    the mechanism (even in another form, even if not bit-identical to our old output: owner rule 3), take main''s and drop
+    ours; judged by the accuracy limits + exact repeats + packed-vs-alone fast tier, never by bit-identity with the old
+    path. Concretely: int32 snap -> main''s #67449 form (drop ours); #67047 + the 2 NoC drains -> main''s (no delta left);
+    core cap -> per OV-97 (drop the 11-column plan fix + whole-op cap if main''s matmul cores are <= 110); x_min_piece_bytes
+    -> keep only if it still wins re-measured on the rebased block. Keep (each justified): weights_nk (accuracy), split
+    rows at 6208 B (main refuses it), shared_scatter_columns + router_canonical_sum unless main has an equivalent for packed-vs-alone
+    identity (check). Report results/P1.7_report.md: a FINAL DELTA TABLE (delta, lines, why main cannot do it, the upstream
+    change that would retire it).'
+- id: OV-100
+  tasks:
+  - MB.P9
+  status: open
+  t: '2026-12-01T09:07:21'
+  text: 'Also port P1.6d (core caps: at most 110 cores run matmul at the same time; nothing else capped; whole-op caps on
+    fused ops reduced to their matmul cores) to this branch''s ops.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
