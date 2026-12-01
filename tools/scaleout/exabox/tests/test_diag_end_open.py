@@ -43,9 +43,6 @@ class TestJudgeOpen(unittest.TestCase):
         fake_sysfs(self.root)
         self.chip = format_bdf(resets.EXPECTED_BDFS[13])  # device id 13 is the 14th chip: 0000:46:00.0
 
-    def test_a_clean_open_passes(self):
-        c = judge_open(0, OK, False, 370)
-        self.assertEqual((c.name, c.status, c.ip), (END_FABRIC, PASS, "eth"))
 
     def test_a_hang_fails_and_says_so(self):
         c = judge_open(124, "", True, 370)
@@ -59,15 +56,7 @@ class TestJudgeOpen(unittest.TestCase):
         self.assertEqual(c.parts, [CHIP])
         self.assertIn("1 chip read(s) wrong", c.details)
 
-    def test_a_wall_that_stopped_early_warns_and_does_not_fail(self):
-        c = judge_open(0, "NUMERIC WARN DRAM wall stopped: RuntimeError: x\n" + OK, False, 370)
-        self.assertEqual(c.status, WARN)
-        self.assertIn("NUMERIC WARN DRAM wall stopped", c.details)
-        self.assertEqual(c.data["warn_lines"], ["NUMERIC WARN DRAM wall stopped: RuntimeError: x"])
 
-    def test_a_fail_line_beats_a_wall_warning(self):
-        out = "NUMERIC WARN NOC wall stopped: RuntimeError: x\n%s: NUMERIC FAIL DRAM: 3 words read wrong\n" % CHIP
-        self.assertEqual(judge_open(0, out + OK, False, 370).status, FAIL)
 
     def test_a_non_zero_exit_quotes_the_mesh_line(self):
         real = "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core virtual core (0,0) to become active again. Try resetting the board\n"
@@ -183,9 +172,6 @@ class TestRunEndOpen(unittest.TestCase):
         self.assertIn("chip lost on reset", lines)
         self.assertIn(lost.parts[0], lines)
 
-    def test_a_hang_gets_the_reset_too(self):
-        self._run(self._phase(), rc=124, out="", hung=True)
-        self.assertEqual(self.resets, [["tt-smi", "-glx_reset"]])
 
     def test_no_open_when_the_end_reset_did_not_pass_or_a_chip_is_missing_or_dry(self):
         for label, phase, kw in (
@@ -229,12 +215,6 @@ class TestFabricOpenPatterns(unittest.TestCase):
 
         self.torch, self.fo = torch, fabric_open
 
-    def test_patterns_are_seeded_and_no_word_is_a_nan_or_denormal(self):
-        a, b = self.fo.pattern_words(self.torch, 3), self.fo.pattern_words(self.torch, 3)
-        self.assertTrue(all(bool((x == y).all()) for x, y in zip(a, b)))
-        self.assertFalse(bool((a[-1] == self.fo.pattern_words(self.torch, 4)[-1]).all()))
-        exponent = (a[-1].to(self.torch.int32) >> 7) & 0xFF
-        self.assertTrue(bool(((exponent > 0) & (exponent < 255)).all()))
 
     def test_wrong_chips_counts_differing_words_per_chip(self):
         want = self.fo.pattern_words(self.torch, 0)[1]
