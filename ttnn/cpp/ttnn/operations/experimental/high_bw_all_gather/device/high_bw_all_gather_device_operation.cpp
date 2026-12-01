@@ -207,6 +207,9 @@ void validate_gathered_prefix_metadata(const HighBwAllGatherParams& args, const 
         meta.storage_type() == StorageType::DEVICE,
         "high_bw_all_gather gathered_prefix_tensor must be on device (the reader NoC-reads it)");
     TT_FATAL(
+        meta.device() == tensor_args.input_tensor.device(),
+        "high_bw_all_gather gathered_prefix_tensor must be on the input's mesh (every chip reads its own copy)");
+    TT_FATAL(
         meta.dtype() == DataType::UINT32,
         "high_bw_all_gather gathered_prefix_tensor must be UINT32, got {}",
         meta.dtype());

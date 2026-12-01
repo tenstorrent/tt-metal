@@ -1201,7 +1201,9 @@ void kernel_main() {
     }
     initialize_worker();
     WorkerBuffers buffers;
-    buffers.load_run_bases();
+    if constexpr (!natural_landing) {  // (the compact pages' run bases)
+        buffers.load_run_bases();
+    }
     ForwardedPackets forwarded{buffers};
     forwarded.load_sender_coordinates();
     OriginRows origin{buffers};
