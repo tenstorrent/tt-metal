@@ -21,7 +21,7 @@
 //   mesh_topology   per (mesh id, mesh shape, cluster_axis, num_links): routes, links, port cores
 //   solve_plan      per (topology, PlanInputs): geometry, send lists, slot work of every core of every chip
 //   mesh_resources  per mesh_topology entry: global semaphores, grow-only
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 // ---- Blocking / transport constants ----
 constexpr uint32_t kWeightBlockBytes = 256 * 1024;      // one weight block (Kt x block_n tiles) -> block_n
@@ -200,4 +200,4 @@ struct MeshSemaphoreAddrs {
 // Splits AllToAllMatmulParams::semaphore_addresses (arrival, ready, then rope) by the plan's counts.
 MeshSemaphoreAddrs forward_semaphore_addrs(const std::vector<uint32_t>& addresses, const Plan& plan);
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul

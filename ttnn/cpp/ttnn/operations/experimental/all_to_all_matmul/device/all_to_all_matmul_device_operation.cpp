@@ -16,7 +16,7 @@
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 using namespace tt::tt_metal;
 
@@ -368,7 +368,7 @@ AllToAllMatmulDeviceOperation::tensor_return_value_t AllToAllMatmulDeviceOperati
     return outputs;
 }
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul
 
 namespace ttnn::prim {
 
@@ -376,8 +376,8 @@ std::vector<Tensor> all_to_all_matmul(
     const Tensor& input,
     const Tensor& weight,
     const std::optional<Tensor>& scratch,
-    const ttnn::operations::experimental::ccl::all_to_all_matmul::AllToAllMatmulParams& params) {
-    using OperationType = ttnn::operations::experimental::ccl::all_to_all_matmul::AllToAllMatmulDeviceOperation;
+    const ttnn::operations::experimental::all_to_all_matmul::AllToAllMatmulParams& params) {
+    using OperationType = ttnn::operations::experimental::all_to_all_matmul::AllToAllMatmulDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
         params, OperationType::tensor_args_t{.input = input, .weight = weight, .scratch = scratch});
 }

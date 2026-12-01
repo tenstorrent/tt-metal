@@ -20,7 +20,7 @@
 // The planner of the all_to_all_matmul converse direction (in_dim=2 -> out_dim=1): geometry, ring stream plan, worker /
 // fabric_tx core placement and the per-chip head assignment. The ring plan walks the fabric control plane; the entry
 // plans once per call to size and check the caller's resources, the factory once per program-cache miss.
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul::converse {
+namespace ttnn::operations::experimental::all_to_all_matmul::converse {
 
 // Block and transport constants.
 constexpr uint32_t kMtBlock = 1;      // token tile rows per block
@@ -127,4 +127,4 @@ ttnn::MeshCoordinate coord_with(const ttnn::MeshCoordinate& coord, uint32_t axis
 // gate_k = min(n_remote, round(7/12 * n_remote)), rounding half to even.
 uint32_t read_gate_k(uint32_t n_remote);
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul::converse
+}  // namespace ttnn::operations::experimental::all_to_all_matmul::converse

@@ -14,7 +14,7 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
-namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
+namespace ttnn::operations::experimental::all_to_all_matmul {
 
 // What the caller chose and the entry resolved. The default key hashes all of it with the tensor specs. The plan solved
 // from it (and from the mesh topology) is memoized in device/all_to_all_matmul_planner.hpp and never an attribute.
@@ -61,4 +61,4 @@ struct UnsupportedConfiguration : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-}  // namespace ttnn::operations::experimental::ccl::all_to_all_matmul
+}  // namespace ttnn::operations::experimental::all_to_all_matmul
