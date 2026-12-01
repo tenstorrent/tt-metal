@@ -64,8 +64,6 @@
 
 namespace {
 
-constexpr uint32_t NO_ACC = 0xFFFFFFFFu;
-
 static __attribute__((noipa)) void pick_sub(uint32_t Mt, uint32_t Nt, uint32_t& rt, uint32_t& ct) {
     ct = Nt;
     if (ct > DEST_LIMIT) {
@@ -87,8 +85,6 @@ static __attribute__((noipa)) void pick_sub(uint32_t Mt, uint32_t Nt, uint32_t& 
 }
 
 // Block matmul.  OUT[Mt,Nt] = A[Mt,Kd] @ (tb ? B[Nt,Kd]^T : B[Kd,Nt]).
-// `acc_cb != NO_ACC` pre-loads OUT's previous value into DEST so the matmul
-// accumulates on top of it (the K-blocking reload pattern).
 static __attribute__((noipa)) void mmx(
     uint32_t cba,
     uint32_t cbb,
@@ -99,9 +95,7 @@ static __attribute__((noipa)) void mmx(
     uint32_t Mt,
     uint32_t Kd,
     uint32_t Nt,
-    uint32_t tb,
-    uint32_t acc_cb,
-    uint32_t acc0) {
+    uint32_t tb) {
     uint32_t rt, ct;
     if (tb) {
         // in1-transpose reads Kd CONSECUTIVE B tiles per output column, so the
@@ -127,17 +121,6 @@ static __attribute__((noipa)) void mmx(
     for (uint32_t c0 = 0; c0 < Nt; c0 += ct) {
         for (uint32_t r0 = 0; r0 < Mt; r0 += rt) {
             tile_regs_acquire();
-            if (acc_cb != NO_ACC) {
-                reconfig_data_format(acc_cb, acc_cb);
-                copy_init(acc_cb);
-                for (uint32_t i = 0; i < rt; ++i) {
-                    for (uint32_t j = 0; j < ct; ++j) {
-                        copy_tile(acc_cb, acc0 + (r0 + i) * Nt + c0 + j, i * ct + j);
-                    }
-                }
-                reconfig_data_format(cbb, cba);
-                matmul_block_init(cba, cbb, tb, ct, rt, Kd);
-            }
             for (uint32_t k = 0; k < Kd; ++k) {
                 const uint32_t bi = tb ? (b0 + c0 * Kd + k) : (b0 + k * Nt + c0);
                 matmul_block(cba, cbb, a0 + r0 * Kd + k, bi, 0, tb, ct, rt, Kd);
@@ -195,7 +178,7 @@ static __attribute__((noipa)) void p_mm(
     uint32_t front,
     uint32_t nblk) {
     cb_reserve_back(cbo, nblk);
-    mmx(cba, cbb, cbo, a0, b0, 0, Mt, Kd, Nt, tb, NO_ACC, 0);
+    mmx(cba, cbb, cbo, a0, b0, 0, Mt, Kd, Nt, tb);
     blk_end(cbo, nblk, front);
 }
 #define mm(cba, cbb, cbo, a0, b0, Mt, Kd, Nt) p_mm(cba, cbb, cbo, a0, b0, Mt, Kd, Nt, 0, (Mt) * (Nt), (Mt) * (Nt))
@@ -204,7 +187,8 @@ static __attribute__((noipa)) void p_mm(
 #define PMM(cba, cbb, cbo, a0, b0, Mt, Kd, Nt, front) p_mm(cba, cbb, cbo, a0, b0, Mt, Kd, Nt, 0, front, (Mt) * (Nt))
 #define PMMB(cba, cbb, cbo, a0, b0, Mt, Kd, Nt, front, nblk) p_mm(cba, cbb, cbo, a0, b0, Mt, Kd, Nt, 0, front, nblk)
 
-// ACC += A @ (B or B^T).  `first` writes fresh instead of reloading.
+// ACC += A @ (B or B^T), summed by the packer into the reserved ACC block in L1 (fp32, never through
+// SrcA).  `first` packs fresh and reserves the block, `last` publishes it; in between nothing may read it.
 static __attribute__((noipa)) void mm_accum(
     uint32_t cba,
     uint32_t cbb,
@@ -215,15 +199,18 @@ static __attribute__((noipa)) void mm_accum(
     uint32_t Kd,
     uint32_t Nt,
     uint32_t tb,
-    bool first) {
+    bool first,
+    bool last) {
     const uint32_t n = Mt * Nt;
-    cb_reserve_back(cbacc, n);
-    mmx(cba, cbb, cbacc, a0, b0, 0, Mt, Kd, Nt, tb, first ? NO_ACC : cbacc, 0);
-    cb_push_back(cbacc, n);
-    if (!first) {
-        cb_pop_front(cbacc, n);
+    if (first) {
+        cb_reserve_back(cbacc, n);
     }
-    cb_wait_front(cbacc, n);
+    pack_reconfig_l1_acc(first ? 0U : 1U);
+    mmx(cba, cbb, cbacc, a0, b0, 0, Mt, Kd, Nt, tb);
+    pack_reconfig_l1_acc(0U);
+    if (last) {
+        fresh_end(cbacc, n, n);
+    }
 }
 
 // ---- elementwise blocks -------------------------------------------------
@@ -659,6 +646,7 @@ void kernel_main() {
             constexpr uint32_t L_S = 2 * CtVb;
             constexpr uint32_t L_DS = 2 * CtVb + KtVb;
             const bool first = (vb == 0);
+            const bool last = (vb == NVB - 1);
             cb_wait_front(cb_vin, MAXV);
             cb_wait_front(cb_doin, CtVb);
             cb_wait_front(cb_load_vb, LVB);
@@ -676,22 +664,22 @@ void kernel_main() {
             cb_push_back(cb_gegr, MAXBLK_G);
             // dbeta_v += rowsum_V(dv_beta * v)
             PMUL(cb_vc, cb_vb, cb_vc, 0, 0, CtVb, 0);
-            mm_accum(cb_vc, cb_colones, cb_vecc, 0, 0, Ct, Vb, 1, 0, first);
+            mm_accum(cb_vc, cb_colones, cb_vecc, 0, 0, Ct, Vb, 1, 0, first, last);
             // v_beta = v * beta
             p_mbc(cb_vb, cb_veca, cb_vb, 0, VA_BETA, Ct, Vb, 1, 0);
             // d_attn += dv_new @ v_beta^T ; Mraw += do @ v_new^T
-            mm_accum(cb_load_vb, cb_vb, cb_cd, L_DVNEW, 0, Ct, Vb, Ct, 1, first);
-            mm_accum(cb_va, cb_load_vb, cb_cc, 0, L_VNEW, Ct, Vb, Ct, 1, first);
+            mm_accum(cb_load_vb, cb_vb, cb_cd, L_DVNEW, 0, Ct, Vb, Ct, 1, first, last);
+            mm_accum(cb_va, cb_load_vb, cb_cc, 0, L_VNEW, Ct, Vb, Ct, 1, first, last);
             // S into its own CB so no matmul takes one CB for both operands
             PCOPY(cb_load_vb, cb_sa, L_S, KtVb, KtVb);
-            mm_accum(cb_va, cb_sa, cb_kc, 0, 0, Ct, Vb, Kt, 1, first);             // dQ
-            mm_accum(cb_load_vb, cb_sa, cb_kf, L_DVNEW, 0, Ct, Vb, Kt, 1, first);  // ndkcd
+            mm_accum(cb_va, cb_sa, cb_kc, 0, 0, Ct, Vb, Kt, 1, first, last);             // dQ
+            mm_accum(cb_load_vb, cb_sa, cb_kf, L_DVNEW, 0, Ct, Vb, Kt, 1, first, last);  // ndkcd
             // dP += v_new @ dS^T
             PCOPY(cb_load_vb, cb_vc, L_VNEW, CtVb, 0);
-            mm_accum(cb_vc, cb_load_vb, cb_kd, 0, L_DS, Ct, Vb, Kt, 1, first);
+            mm_accum(cb_vc, cb_load_vb, cb_kd, 0, L_DS, Ct, Vb, Kt, 1, first, last);
             // dGamma partial: rowsum_V(dS * S) as a [Kt,1] column
             PMUL(cb_sa, cb_load_vb, cb_sa, 0, L_DS, KtVb, 0);
-            mm_accum(cb_sa, cb_colones, cb_sb, 0, 0, Kt, Vb, 1, 0, first);
+            mm_accum(cb_sa, cb_colones, cb_sb, 0, 0, Kt, Vb, 1, 0, first, last);
             cb_pop_front(cb_sa, KtVb);
 
             cb_pop_front(cb_va, CtVb);
