@@ -449,6 +449,7 @@ class CoreMultiHeadMoE(Module):
     # expert overflowed its capacity the pass is wrong and the caller runs it again with host-read loads (exact, the
     # old path); otherwise every result is exact and the loads plan the next call.
     trace_owned: set[int] = set()  # ids of load tensors owned by a captured trace (never deallocated by finish)
+    finish_timing: dict[str, float] = {}  # host seconds in finish_speculative: loads read, checks + plans + upload
     SPEC_MARGIN = 1.15  # planned load = load * margin + SPEC_SLACK
     SPEC_SLACK = 16
     REPLAN_SAVING = 1.25  # replan a kept speculative plan when it runs this many times the rows of a fresh one
@@ -531,11 +532,16 @@ class CoreMultiHeadMoE(Module):
         calls = [(m, n, load, st) for m in moes for n, load, st in m.pending]
         if not calls:
             return True
+        t0, ft = time.perf_counter(), CoreMultiHeadMoE.finish_timing
         lay = moes[0].layout
         stacked = ttnn.concat([load for _, _, load, _ in calls], dim=0) if len(calls) > 1 else calls[0][2]
-        loads = tensor.to_torch(stacked, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])  # [calls, H, sp, ec]
+        # Row-major before the read: one row per (call, head) instead of a padded 32x32 tile (32x less to transfer).
+        rm = ttnn.to_layout(stacked, ttnn.ROW_MAJOR_LAYOUT)
+        loads = tensor.to_torch(rm, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None]).float()  # [calls, H, sp, ec]
+        ttnn.deallocate(rm)
         if len(calls) > 1:
             ttnn.deallocate(stacked)
+        t_read = time.perf_counter()
         ok = all(m._fits(loads[i], st, log=True) for i, (m, _, _, st) in enumerate(calls))
         for i, (m, n, load, st) in enumerate(calls):
             if id(load) not in CoreMultiHeadMoE.trace_owned:  # a traced pass's loads are its persistent outputs
@@ -559,6 +565,9 @@ class CoreMultiHeadMoE(Module):
                     st[f"{key}_stack"] = stacked  # (kept alive with the slices)
             for _, st in deferred:
                 del st["host"]
+        t_end = time.perf_counter()
+        for k, dt in (("read", t_read - t0), ("plan_upload", t_end - t_read)):
+            ft[k] = ft.get(k, 0.0) + dt
         return True
 
     def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:

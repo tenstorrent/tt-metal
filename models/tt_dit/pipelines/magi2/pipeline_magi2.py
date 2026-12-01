@@ -8,7 +8,9 @@
 Prompt -> Qwen3.5-27B `hidden_states[-3]` (1x8 row of the mesh) -> preview DiT on the 4x8 mesh, UniPC (flow, shift 7)
 with CFG against the negative prompt (video 5, audio 7) -> TurboVAED sliding-window decode (video) and the Oobleck
 decoder (audio). The latents and the sampler stay on the host (fp32), as in the reference; every model call runs on
-device. The 1080p refiner stage is not wired in yet: the output is the preview resolution (896x512, 12.5 fps).
+device. By default the output is the preview resolution (896x512, 12.5 fps); the 1080p refiner stage is opt-in
+(`refine=True`: preview latent upsampled to 1920x1088 and 2T-1 latent frames, 5 UniPC steps of the refiner DiT,
+TurboVAED decode at 25 fps, as `inference_engine.evaluate_magi2_refiner_with_latent` with configs/magi2_refiner.json).
 
 Checkpoint: the `sand-ai/MAGI-2-preview` directory (`preview/`, `text_encoder/`, `turbo_vae/`,
 `stable-audio-open-1.0/`).
@@ -88,6 +90,30 @@ class Magi2Config:
     text_max_length: int = 7000
 
 
+@dataclass
+class Magi2RefinerConfig:
+    """configs/magi2_refiner.json `evaluation_config` values for the refiner stage (entry.py preset "1080p")."""
+
+    width: int = 1920
+    height: int = 1088
+    vae_stride: tuple[int, int, int] = (4, 16, 16)
+    video_guidance: float = 2.0
+    noise_value: int = 220  # index into the ZeroSNR DDPM signal levels
+    num_inference_steps: int = 5
+    shift: float = 5.0
+
+
+def zero_snr_sigmas(num_timesteps: int = 1000, linear_start: float = 0.00085, linear_end: float = 0.012) -> torch.Tensor:
+    """`inference_engine.ZeroSNRDDPMDiscretization()(1000, do_append_zero=False, flip=True)` (shift_scale 1): the
+    rescaled sqrt(alpha_cumprod) with the last step at 0, index 0 = t 0 (signal ~1)."""
+    betas = torch.linspace(linear_start**0.5, linear_end**0.5, num_timesteps, dtype=torch.float64) ** 2
+    acp = torch.tensor(np.cumprod(1.0 - betas.numpy(), axis=0), dtype=torch.float32)
+    s = acp.sqrt()
+    s0, st = s[0].clone(), s[-1].clone()
+    s = (s - st) * (s0 / (s0 - st))
+    return s  # get_sigmas flips to t descending, __call__(flip=True) flips back
+
+
 def flow_unipc_scheduler(shift: float):
     """sampler.FlowUniPCMultistepScheduler (Wan's flow UniPC: bh2, order 2, x0-prediction, final sigma 0) as the
     diffusers scheduler it was derived from."""
@@ -120,8 +146,10 @@ class Magi2Pipeline:
         self.layout = MeshLayout(mesh_device, ccl, sp_axis, tp_axis)
         self.transformer = None
         self.vae = None
+        self.refiner = None  # opt-in 1088x1920 stage (load_refiner / refine)
+        self.refiner_config = Magi2RefinerConfig()
         self.timings: dict[str, float] = {}
-        # CFG cond and uncond in one transformer pass (rows of both on every device; same results as two passes).
+        # CFG cond and uncond in one transformer pass (rows of both on every device; attention per sequence).
         self.batch_cfg = os.environ.get("MAGI2_BATCH_CFG", "1") == "1"
 
     # ------------------------------------------------------------ text
@@ -259,6 +287,64 @@ class Magi2Pipeline:
         self.timings["preview_s_per_step"] = self.timings["preview_denoise_s"] / num_inference_steps
         return latent, audio
 
+    # ------------------------------------------------------------ refiner (opt-in)
+
+    def load_refiner(self, cache_dir: str | None = None) -> None:
+        """The refiner DiT from `cache_dir` (Magi2RefinerTransformer.save_cache) when complete, else from
+        `<checkpoint>/refiner` (writing the cache when `cache_dir` is given)."""
+        from ...models.transformers.magi2.transformer_magi2_refiner import Magi2RefinerTransformer
+
+        t0 = time.time()
+        self.refiner = Magi2RefinerTransformer(self.layout)
+        cached = cache_dir is not None and Magi2RefinerTransformer.cache_exists(cache_dir)
+        if cached:
+            self.refiner.load_cache(cache_dir)
+        else:
+            self.refiner.load_checkpoint(os.path.join(self.checkpoint_dir, "refiner"))
+        self.timings["refiner_load_s"] = time.time() - t0
+        logger.info(f"refiner DiT loaded in {self.timings['refiner_load_s']:.0f} s ({'cache' if cached else 'checkpoint'})")
+        if cache_dir is not None and not cached:
+            t0 = time.time()
+            self.refiner.save_cache(cache_dir)
+            logger.info(f"refiner DiT cache written to {cache_dir} in {time.time() - t0:.0f} s")
+
+    def refiner_latent_shape(self, preview_t: int) -> tuple[int, int, int]:
+        rc = self.refiner_config
+        return 2 * preview_t - 1, rc.height // rc.vae_stride[1], rc.width // rc.vae_stride[2]
+
+    def refine(self, latent: torch.Tensor, text: torch.Tensor, null_text: torch.Tensor, *, seed: int,
+               num_inference_steps: int | None = None) -> torch.Tensor:  # fmt: skip
+        """`Magi2InferenceEngine.evaluate_magi2_refiner_with_latent` with the shipped config: the preview latent
+        (1, 48, T, h, w) upsampled trilinearly (align_corners) to (2T - 1, 68, 120), noised to the ZeroSNR level at
+        index 220, then 5 UniPC steps (shift 5) with CFG 2 against the negative prompt; no audio tokens (audio noise
+        scale -1). Returns the refined latent (1, 48, 2T - 1, 68, 120), fp32 on host."""
+        rc, model = self.refiner_config, self.refiner
+        steps = num_inference_steps or rc.num_inference_steps
+        thw = self.refiner_latent_shape(latent.shape[2])
+        x = torch.nn.functional.interpolate(latent.float(), size=thw, mode="trilinear", align_corners=True)
+        if rc.noise_value != 0:
+            gen = torch.Generator().manual_seed(seed + 1)
+            sigma = zero_snr_sigmas()[rc.noise_value]
+            x = x * sigma + torch.randn(x.shape, generator=gen) * (1 - sigma**2) ** 0.5
+        seqs = [model.sequence(thw, t.shape[0]) for t in (text, null_text)]
+        text_rows = [model.prepare_text(s, t) for s, t in zip(seqs, (text, null_text))]
+        logger.info(f"refiner: latent {tuple(x.shape)}, {seqs[0].n} / {seqs[1].n} tokens, "
+                    f"{seqs[0].rows.rows_per_shard} rows per device")  # fmt: skip
+        sched = flow_unipc_scheduler(rc.shift)
+        sched.set_timesteps(steps)
+        z = self.config.z_dim
+        t0 = time.time()
+        for i, t in enumerate(sched.timesteps):
+            tokens = x[0].permute(1, 2, 3, 0).reshape(-1, z)
+            vc, vu = (model(s, r, tokens) for s, r in zip(seqs, text_rows))
+            v = vu + rc.video_guidance * (vc - vu)
+            v = v.reshape(*thw, z).permute(3, 0, 1, 2).unsqueeze(0)
+            x = sched.step(v, t, x, return_dict=False)[0]
+            logger.info(f"refiner step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.1f} s/step")
+        self.timings["refiner_denoise_s"] = time.time() - t0
+        self.timings["refiner_s_per_step"] = self.timings["refiner_denoise_s"] / steps
+        return x
+
     # ------------------------------------------------------------ decode
 
     def decode_video(self, latent: torch.Tensor) -> np.ndarray:
@@ -326,19 +412,30 @@ class Magi2Pipeline:
     # ------------------------------------------------------------ end to end
 
     def __call__(self, prompt: str, *, seconds: float = 10.0, width: int = 896, height: int = 512,
-                 num_inference_steps: int | None = None, seed: int = 42, decode_audio: bool = True) -> dict:  # fmt: skip
+                 num_inference_steps: int | None = None, seed: int = 42, decode_audio: bool = True,
+                 refine: bool = False) -> dict:  # fmt: skip
         """prompt -> {"video": uint8 (T, H, W, 3) at `fps`, "fps", "video_latent", "audio_latent"[, "audio" float32
-        (samples, 2), "audio_sample_rate"]}."""
+        (samples, 2), "audio_sample_rate"]}. `refine`: run the 1088x1920 refiner on the preview latent (opt-in; the
+        output is then 1920x1088 at twice the frame rate, `preview_latent` holds the preview's)."""
         steps = num_inference_steps or self.config.num_inference_steps
         text, null_text = self.encode_prompts([prompt, NEGATIVE_PROMPT])
         if self.transformer is None:
             self.load_transformer()
         latent, audio = self.sample(text, null_text, seconds=seconds, width=width, height=height,
                                     num_inference_steps=steps, seed=seed)  # fmt: skip
+        fps, preview_latent = self.config.fps, None
+        if refine:
+            self.transformer.deallocate_weights()
+            if self.refiner is None:
+                self.load_refiner()
+            preview_latent, latent = latent, self.refine(latent, text, null_text, seed=seed)
+            fps = 2 * self.config.fps
         if self.vae is None:
             self.load_vae()
         video = self.decode_video(latent)
-        result = {"video": video, "fps": self.config.fps, "video_latent": latent, "audio_latent": audio}
+        result = {"video": video, "fps": fps, "video_latent": latent, "audio_latent": audio}
+        if preview_latent is not None:
+            result["preview_latent"] = preview_latent
         if decode_audio:
             if getattr(self, "audio_decoder", None) is None:
                 self.load_audio_decoder()

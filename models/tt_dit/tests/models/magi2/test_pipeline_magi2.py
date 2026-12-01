@@ -244,6 +244,7 @@ def test_preview_pass_time(mesh_device):
         "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_phase_s": batched_phase_s,
         "batched_vs_separate_max_diff": batch_diff, "traced_cfg_pass_s": traced, "traced_capture_s": traced_capture,
         "traced_vs_untraced_max_diff": trace_diff,
+        "finish_timing_s_total": {k: round(v, 3) for k, v in type(_moes(model)[0]).finish_timing.items()},
         "speculate": model.speculate, "phase_s_per_cfg_pass": phase_s, "host_read_cfg_pass_s": host_read_passes,
         "replan_reasons": {k: sum(m.replan_reasons.get(k, 0) for m in _moes(model))
                            for k in ("new", "ranking", "headroom", "smaller")},  # fmt: skip
@@ -391,6 +392,166 @@ def test_pipeline_magi2(mesh_device):
                "frames": list(frames.shape), "frame_indices": indices.tolist(), "clip_scores": scores,
                "clip_mean": mean, "clip_floor": CLIP_FLOOR, "timings": pipe.timings,
                "pipeline_s_after_device_open": total}  # fmt: skip
+    with open(os.path.join(out_dir, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    logger.info(f"CLIP scores {[round(s, 2) for s in scores]}, mean {mean:.2f} (floor {CLIP_FLOOR}); {total:.0f} s")
+    assert mean >= CLIP_FLOOR, f"mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
+
+
+# ---------------------------------------------------------------- refiner (opt-in 1088x1920 stage)
+
+
+def _refiner_cache() -> str | None:
+    return os.environ.get("MAGI2_REFINER_CACHE")
+
+
+@MESH
+@pytest.mark.timeout(2700)
+def test_build_refiner_cache(mesh_device):
+    """Converts the refiner checkpoint (`refiner/`, 13 GB) once and writes its tensorbin cache (MAGI2_REFINER_CACHE)."""
+    cache = _refiner_cache()
+    if not cache:
+        pytest.skip("set MAGI2_REFINER_CACHE")
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_refiner(cache)
+    assert pipe.refiner.cache_exists(cache)
+
+
+@MESH
+@pytest.mark.timeout(1200)
+def test_refiner_pass_time(mesh_device):
+    """One refiner CFG pass (cond and uncond) at the refined test size (1 s: 7 latent frames at 68x120, 57,120 video
+    tokens) with the real weights and random text features: load time, first pass, warm passes, and each layer kind
+    (multi-modality / single) synchronized."""
+    seconds = float(os.environ.get("MAGI2_SECONDS", TEST_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_refiner(_refiner_cache())
+    model = pipe.refiner
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(thw[0] * thw[1] * thw[2], pipe.config.z_dim, generator=gen)
+    t0 = time.time()
+    seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    setup_s = time.time() - t0
+    logger.info(f"refiner test size {seconds} s: latent {thw}, tokens {[s.n for s in seqs]}, "
+                f"rows per device {seqs[0].rows.rows_per_shard}, k chunk {seqs[0].k_chunk}")  # fmt: skip
+
+    def cfg_pass():
+        t0 = time.time()
+        outs = [model(s, r, tv) for s, r in zip(seqs, rows)]
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, outs
+
+    first, outs = cfg_pass()
+    passes = [cfg_pass()[0] for _ in range(2)]
+    finite = all(bool(torch.isfinite(o).all()) for o in outs)
+
+    times: dict[str, list[float]] = {}
+    originals = []
+    for i, layer in enumerate(model.layers):
+        fwd = layer.forward
+
+        def timed(*a, _fwd=fwd, _kind="mm" if i in (0, 1, 28, 29) else "single", **k):
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            out = _fwd(*a, **k)
+            ttnn.synchronize_device(mesh_device)
+            times.setdefault(_kind, []).append(time.time() - t0)
+            return out
+
+        originals.append((layer, fwd))
+        layer.forward = timed
+    model(seqs[0], rows[0], tv)
+    for layer, fwd in originals:
+        layer.forward = fwd
+
+    summary = {
+        "seconds": seconds, "latent_thw": list(thw), "tokens": [s.n for s in seqs],
+        "rows_per_device": seqs[0].rows.rows_per_shard, "k_chunk": seqs[0].k_chunk,
+        "load_s": pipe.timings["refiner_load_s"], "sequence_setup_s": setup_s, "first_cfg_pass_s": first,
+        "cfg_pass_s": passes, "outputs_finite": finite, "velocity_std": [float(o.std()) for o in outs],
+        "layer_ms": {k: [round(1000 * min(v), 1), round(1000 * sum(v) / len(v), 1), len(v)] for k, v in times.items()},
+        "estimate_5_steps_s": 5 * min(passes),
+    }  # fmt: skip
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "refiner_pass_time.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    logger.info(f"PASS TIME refiner {json.dumps(summary)}")
+    assert finite
+
+
+@MESH
+@pytest.mark.timeout(3600)
+def test_pipeline_magi2_refined(mesh_device):
+    """Opt-in refined pipeline (MAGI2_REFINE=1): preview latent -> refiner (1920x1088, 5 steps, CFG 2) -> TurboVAED
+    at 25 fps; mean CLIP over 8 frames >= CLIP_FLOOR. 1 s clip (7 refined latent frames, 25 frames). MAGI2_LATENTS
+    (a latents.pt of test_pipeline_magi2, or this test's refiner_inputs.pt which also holds the text features) skips
+    the preview DiT (and the text encoder). The refiner loads from MAGI2_REFINER_CACHE."""
+    if os.environ.get("MAGI2_REFINE") != "1":
+        pytest.skip("set MAGI2_REFINE=1 (opt-in refiner stage)")
+    ckpt = _ckpt()
+    t_start = time.time()
+    seconds = float(os.environ.get("MAGI2_SECONDS", TEST_SECONDS))
+    steps = int(os.environ.get("MAGI2_STEPS", "100"))
+    out_dir = os.path.join(os.environ.get("MAGI2_OUTPUT", "magi2_output"), "refined")
+    os.makedirs(out_dir, exist_ok=True)
+
+    pipe = Magi2Pipeline(mesh_device, ckpt, text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
+    saved = os.environ.get("MAGI2_LATENTS")
+    inputs = torch.load(saved) if saved else {}
+    if "text" in inputs:
+        text, null_text = inputs["text"], inputs["null_text"]
+    else:
+        text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
+    if "video_latent" in inputs:
+        latent = inputs["video_latent"]
+        steps = inputs.get("steps", steps)
+    else:
+        pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+        latent, _ = pipe.sample(text, null_text, seconds=seconds, width=WIDTH, height=HEIGHT,
+                                num_inference_steps=steps, seed=SEED)  # fmt: skip
+        pipe.transformer.deallocate_weights()
+    torch.save({"video_latent": latent, "steps": steps, "text": text, "null_text": null_text},
+               os.path.join(out_dir, "refiner_inputs.pt"))  # fmt: skip
+
+    pipe.load_refiner(_refiner_cache())
+    refined = pipe.refine(latent, text, null_text, seed=SEED)
+    torch.save({"refined_latent": refined}, os.path.join(out_dir, "refined_latent.pt"))
+    logger.info(f"refined latent {tuple(refined.shape)}: mean {refined.mean():.3f} std {refined.std():.3f} "
+                f"(preview latent std {latent.std():.3f})")  # fmt: skip
+    pipe.refiner.deallocate_weights()
+    pipe.load_vae()
+    frames = pipe.decode_video(refined)
+    fps = 2 * pipe.config.fps
+    logger.info(f"video {frames.shape}, timings {pipe.timings}")
+    try:
+        from models.tt_dit.utils.video import export_to_video
+
+        export_to_video(frames, os.path.join(out_dir, "magi2_t2v_refined.mp4"), fps=int(round(fps)))
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"video export failed: {e}")
+    total = time.time() - t_start
+
+    from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
+
+    indices = np.linspace(0, frames.shape[0] - 1, min(8, frames.shape[0]), dtype=int)
+    clip = CLIPEncoder()
+    scores = []
+    for i in indices:
+        img = Image.fromarray(frames[i])
+        img.save(os.path.join(out_dir, f"frame_{i:03d}.png"))
+        scores.append(clip.get_clip_score(PROMPT, img).item() * 100.0)
+    mean = sum(scores) / len(scores)
+    rc = pipe.refiner_config
+    summary = {"prompt": PROMPT, "seconds": seconds, "preview_steps": steps, "preview_latent": list(latent.shape),
+               "refined_latent": list(refined.shape), "width": rc.width, "height": rc.height,
+               "refiner_steps": rc.num_inference_steps, "fps": fps, "frames": list(frames.shape),
+               "frame_indices": indices.tolist(), "clip_scores": scores, "clip_mean": mean, "clip_floor": CLIP_FLOOR,
+               "timings": pipe.timings, "pipeline_s_after_device_open": total}  # fmt: skip
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     logger.info(f"CLIP scores {[round(s, 2) for s in scores]}, mean {mean:.2f} (floor {CLIP_FLOOR}); {total:.0f} s")
