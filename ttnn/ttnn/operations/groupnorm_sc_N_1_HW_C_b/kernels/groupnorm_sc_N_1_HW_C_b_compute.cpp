@@ -378,8 +378,21 @@ inline void moments_math_tile(const bool capture) {
     lltt::replay(0, 16);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_AB);  // srcA ended at row 64
     if (capture) {
+#if defined(ARCH_WORMHOLE)
+        // Wormhole takes MOVB2D's DEST width from the SrcA format: with bf16 x on srcA it writes the 16-bit DEST view,
+        // which aliases other fp32 slots. A TF32 SrcA override makes it a full Dst32b write (exact for the bf16
+        // pilot). The FPU is drained around the format switch so the adds before and the multiplies after keep bf16.
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
+        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(1);
         TTI_MOVB2D(p_mov::DEST_NORM, 0, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 16, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 16);
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(0);
+#else
+        TTI_MOVB2D(p_mov::DEST_NORM, 0, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 0);
+        TTI_MOVB2D(p_mov::DEST_NORM, 16, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 16);
+#endif
     }
     // D must be in DEST before the moves read it (the stock dest-reuse path stalls the same way; once per tile).
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH);
