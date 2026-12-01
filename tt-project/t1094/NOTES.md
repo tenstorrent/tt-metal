@@ -72,6 +72,27 @@ RULE.txt (written 03:30 PST before any clip; never rewritten, only dated lines a
 5. Rows without a clip are "not run". No further sweep without a new go. Leave the rank line
    `"1094": 2` in harness/bin/fasth3-blx04-ranks.json until the device jobs have ended, then remove it.
 
+## Run 3970 (05:15-05:30 PST 12-01): job 887 failed on our own guard, fixed, chain relaunched
+- blx04 broker job 887 (chain step all.1) ended failed, exit 6, after 109 s: no first pass, no clip. First error
+  line of data/t1094/out/ad0eadcc6592-v1tm025/batch/run.last.log (line 370):
+  `E AssertionError: Sol attention is requested: these rows are dense`, raised by drive_t1094.py's own check
+  `assert pipeline._requested_sol_schedule() is None` (it got SolSchedule(tau=1.13, dense_steps=3, ...)).
+  Cause: run1094.sh only unset the H3_SOL_* switches, and the v1tm025 and v1t files run Sol by default when
+  H3_SOL_ATTN is unset (policy.SOL_DEFAULT_ON). The devices closed cleanly; nothing else was wrong.
+- Fix: run1094.sh exports H3_SOL_ATTN=0 (the off switch: every forward on the dense ring path); the driver
+  now requires exactly {"H3_SOL_ATTN": "0"} and labels rows "dense ring (H3_SOL_ATTN=0)".
+  For TABLE.txt: serving's "dense" is H3_SOL_ATTN=1 with H3_SOL_DENSE_JOB=1 per request (Sol build, dense
+  job); ours is Sol off. Both run every forward dense; say which one the rows used.
+- chain1094.sh now starts after the steps already ended in chain1094.state (chainlib adopts an ended step and
+  would have returned job 887's failure again). Relaunched 05:20 PST as step all.2 (detached from run 3970,
+  pid 292927). chain1094.ran holds 887, so at most 2 more jobs (3 in all, 30 box-minutes; 2 used so far).
+- measures.settled of 05:14 PST was removed after the relaunch (it meant "chain ended, nothing to measure").
+  The CPU worker (pid 2747669) and the reference (group 2747696) kept running through it.
+- Expected: the next job runs first passes and controls (hedgehog rows first) and likely stops on its clock
+  (exit 7, resumable); the last job waits for every host upscale, then runs the second passes. Rows not
+  reached (likely owl rows and the Turbo arm) are "not run"; task #1037 ran this recipe on the Turbo file on
+  11-30 (no gain: shimmer 0.138/0.146/0.123 against 0.133/0.136/0.133, 13.3-13.6 s a clip): say so in TABLE.txt.
+
 ## Corrections (run 3953)
 - My note and o364 progress line of about 04:40 PST 12-01 said the CPU worker and the reference had started and
   the drivers were committed. Then only the chain ran and only RULE.txt was committed. The worker and the

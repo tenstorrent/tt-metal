@@ -36,7 +36,9 @@ running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next 
 n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
   n=$((n + 1)); [ $n -le 240 ] || { say "blx04 still held or not healthy after 8 h: nothing submitted"; FAIL=11; exit 0; }
   sleep 120; done
-LABEL=all; t=0
+LABEL=all
+# a relaunch starts after the steps that already ended (job 887 ended on the driver's own assertion, fixed since)
+t=$(grep -cE "^$LABEL\.[0-9]+[[:space:]]+end[[:space:]]" $CHAIN_STATE 2>/dev/null || true); t=${t:-0}
 spec=$D/spec-$LABEL.txt
 printf 'ID=t1094-%s\nTASK=t1094\nCONFIG=t1094-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1094.sh %s %s\n' \
   $LABEL $LABEL $R $P/t636/env636.yaml $D "$SHA" $LABEL > $spec.tmp && mv $spec.tmp $spec

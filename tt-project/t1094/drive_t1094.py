@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """t1094 device driver: the 10Eros-Max card's two-pass recipe beside a one-pass control, one model load a job.
 
-Requests, all 10 s (243 frames), every forward dense (no Sol switch is set), no low-res stage, no step cache:
+Requests, all 10 s (243 frames), every forward dense ring attention (H3_SOL_ATTN=0, the off switch), no low-res
+stage, no step cache:
   p1-<arm>-<key>   first pass: 8 lcm forwards on the pipeline's own 9-point schedules (shift 12 video, 3 sound) at
                    896x512 (arm 046) or 736x416 (arm 030); the denoised latent is saved, nothing is decoded.
   (host)           upscale1094.py turns p1-<arm>-<key>.safetensors into up-<arm>-<key>.safetensors (48x84 latent).
@@ -145,7 +146,8 @@ def test_t1094(mesh_device):
         (ROOT / m).unlink(missing_ok=True)
     stopped = []
     switches = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_"))}
-    assert not [k for k in switches if k.startswith("H3_SOL_")], f"a Sol switch is set: {switches}"
+    sol = {k: v for k, v in switches.items() if k.startswith("H3_SOL_")}
+    assert sol == {"H3_SOL_ATTN": "0"}, f"Sol switches other than the off switch: {sol}"
     errors_file = ROOT / "errors.json"
     errors = json.loads(errors_file.read_text()) if errors_file.exists() else {}
 
@@ -169,7 +171,7 @@ def test_t1094(mesh_device):
     _append("setup.jsonl", {"kind": "load", "load_s": round(time.perf_counter() - t0, 3),
                             "weights": pipeline._lowres_weights(), "transformer_file": str(pipeline.transformer_file),
                             "trace_denoise": pipeline.trace_denoise, "ladder": list(pipeline.bucket_ladder),
-                            "switches": switches, "tail": TAIL, "audio_tail": AUDIO_TAIL, "attention": "dense (no Sol requested)"})
+                            "switches": switches, "tail": TAIL, "audio_tail": AUDIO_TAIL, "attention": "dense ring (H3_SOL_ATTN=0)"})
 
     req, plan, cap, clock, seen, warm = {}, {}, {}, {"t0": 0.0}, {}, set()
     build0, draw0 = pipeline._build_schedulers, pm.draw_request_latents
@@ -286,7 +288,7 @@ def test_t1094(mesh_device):
         step_s = [round(y - x, 3) for x, y in zip([start, *steps], steps)]
         rec = {"name": name, "mode": mode, "arm": arm, "key": key, "kind": kind, "case": case, "seed": seed,
                "width": width, "height": height, "forwards": forwards, "sampler": "euler" if mode == "ctl" else "lcm",
-               "attention": "dense (no Sol requested)", **req, "render_s": round(end - t, 3),
+               "attention": "dense ring (H3_SOL_ATTN=0)", **req, "render_s": round(end - t, 3),
                "to_denoise_s": round(start - t, 3), "step_s": step_s,
                "sections_s": {n: round(sum(m[1::2]) - sum(m[0::2]), 3) for n, m in marks.items() if len(m) % 2 == 0},
                "decode_profile": _numbers(getattr(vae, "last_decode_profile", None)), "load1": load1,

@@ -26,8 +26,10 @@ unset CI H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_S
   MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS MINIMAX_H3_STEP_CACHE TT_DIT_CACHE_VERIFY TT_DIT_CACHE_RECLAIM_SUPERSEDED \
   H3_VAE_DECODER_MM_FIDELITY MINIMAX_H3_FOLD_NORM_WEIGHT LTX_EXPORT_PRESET LTX_EXPORT_CRF LTX_EXPORT_LOSSLESS \
   MINIMAX_H3_SAMPLER H3_SOL_DENSE_JOB H3_SOL_DENSE_STEPS_JOB MINIMAX_H3_REFINE_STEPS
-# every forward dense (no Sol switch), no low-res stage, AdaLN rows for both schedules (8 + 3 steps, 9 rows a step)
-export MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160 MINIMAX_H3_LOWRES_STEPS=0
+# every forward dense: H3_SOL_ATTN=0 is the off switch (dense ring attention). Unset, these files run Sol by default
+# (policy.SOL_DEFAULT_ON), which the driver refuses: job 887 ended on that assertion. No low-res stage, AdaLN rows
+# for both schedules (8 + 3 steps, 9 rows a step)
+export H3_SOL_ATTN=0 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160 MINIMAX_H3_LOWRES_STEPS=0
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_PROMPT_REUSE=0 TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$R/dit_cache/minimax-h3
@@ -59,7 +61,7 @@ run_one() {  # $1 = file, $2 = least seconds worth starting with
   export HOME=$O/batch/home T1094_ROOT=$O T1094_DEADLINE=$((START + BUDGET - 25)) T1094_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*} \
     T1094_FILE=$FILE T1094_CASES=$D/cases.json T1094_FRAMES=$R/frames
   printf '%s=%s\n' FILE "$FILE" SHA "$SHA" LABEL "$LABEL" left "$left" job "$T1094_JOB" rows "$MINIMAX_H3_ADALN_PRECOMPUTE_ROWS" \
-    lowres_steps "$MINIMAX_H3_LOWRES_STEPS" transformer "$H3_TRANSFORMER_FILE" cache "$TT_METAL_CACHE"
+    lowres_steps "$MINIMAX_H3_LOWRES_STEPS" sol_attn "$H3_SOL_ATTN" transformer "$H3_TRANSFORMER_FILE" cache "$TT_METAL_CACHE"
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1094_job.py
   cp $D/drive_t1094.py $DRV
   timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
