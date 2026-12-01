@@ -142,6 +142,49 @@ def hash_indices(
     return torch.cat(blocks, dim=-1)[:, -T:]
 
 
+@lru_cache(maxsize=128)
+def _hash_constants_np(*key):
+    """_hash_constants as int64 ndarrays (multipliers, head sizes, head offsets)."""
+    return tuple(t.numpy() for t in _hash_constants(*key))
+
+
+def hash_rows(
+    input_ids,
+    previous_context,
+    *,
+    vocab_size,
+    ngram_size,
+    heads_per_ngram,
+    ngram_vocab_size_base,
+    seed,
+    eos_token_id,
+    ple_layer_index=0,
+):
+    """hash_indices on numpy: ids int64 ndarray [B, T], previous_context int64 ndarray [B, ngram_size - 1] ->
+    int64 ndarray [B, T, heads], the same values. A decode step hashes a few tokens per user, where the cost is the
+    number of calls and not the data: hash_indices (the reference) makes a few dozen small tensor calls."""
+    mult, sizes, offsets = _hash_constants_np(
+        vocab_size, ngram_size, heads_per_ngram, ngram_vocab_size_base, seed, ple_layer_index
+    )
+    T = input_ids.shape[1]
+    history = np.concatenate((previous_context, input_ids), axis=1)
+    positions = np.arange(history.shape[1])
+    # Tokens of its segment before each position: a segment starts after the last EOS before the position.
+    last_eos = np.maximum.accumulate(np.where(history == eos_token_id, positions, -1), axis=1)
+    before = positions.copy()[None].repeat(history.shape[0], axis=0)
+    before[:, 1:] -= last_eos[:, :-1] + 1
+    mixed = history * mult[0]  # int64, wrapping as HF's
+    blocks = []
+    for shift in range(1, ngram_size):
+        shifted = np.full_like(history, eos_token_id)
+        shifted[:, shift:] = history[:, :-shift]
+        shifted[before < shift] = eos_token_id  # before the segment (or the history): EOS
+        mixed = mixed ^ (shifted * mult[shift])
+        heads = slice((shift - 1) * heads_per_ngram, shift * heads_per_ngram)
+        blocks.append(np.remainder(mixed[:, -T:, None], sizes[heads]) + offsets[heads])
+    return np.concatenate(blocks, axis=-1)
+
+
 def hf_hash_indices(hf_embedding, input_ids, previous_context=None):
     """Compute independent indices using parameters taken from an HF module."""
     return hash_indices(
@@ -330,9 +373,22 @@ class Qwen38NGramEmbedding:
         self.startup_seconds = time.perf_counter() - start
 
     def indices(self, input_ids, previous_context=None):
+        """Table rows of the tokens: [B, T] ids (+ [B, ngram_size - 1] preceding ids, EOS when None) -> int64
+        [B, T, heads], as hash_indices (through hash_rows)."""
         cfg = self.cfg
-        return hash_indices(
-            input_ids,
+        ids = torch.as_tensor(input_ids, dtype=torch.long, device="cpu")
+        if ids.ndim != 2:
+            raise ValueError("input_ids must be [B,T]")
+        context = cfg.ngram_size - 1
+        if previous_context is None:
+            prev = np.full((ids.shape[0], context), cfg.eos_token_id, dtype=np.int64)
+        else:
+            prev = torch.as_tensor(previous_context, dtype=torch.long, device="cpu").numpy()
+        if prev.shape != (ids.shape[0], context):
+            raise ValueError("previous_context shape mismatch")
+        rows = hash_rows(
+            ids.numpy(),
+            prev,
             vocab_size=cfg.vocab_size,
             ngram_size=cfg.ngram_size,
             heads_per_ngram=cfg.heads_per_ngram,
@@ -340,8 +396,8 @@ class Qwen38NGramEmbedding:
             seed=cfg.seed,
             eos_token_id=cfg.eos_token_id,
             ple_layer_index=cfg.ple_layer_index,
-            previous_context=previous_context,
         )
+        return torch.from_numpy(rows)
 
     def _pread_rows(self, indices):
         """Read unique BF16 rows from a contiguous raw checkpoint."""
@@ -387,6 +443,14 @@ class Qwen38NGramEmbedding:
             return self._pread_rows(indices)
 
         cfg = self.cfg
+        gather = getattr(self.table, "rows", None)
+        if gather is not None:
+            # A memory-mapped table gathers rows in any order at a cost per row (NgramTable.rows): no unique / sort
+            # of the indices and no inverse gather (sparse_rows; a repeated row is read again, the same bits).
+            if indices.ndim != 3 or indices.shape[-1] != cfg.heads:
+                raise ValueError("Expected [B,T,heads] indices")
+            bits = gather(indices.detach().cpu().long().reshape(-1).numpy())
+            return torch.from_numpy(bits).view(torch.bfloat16).reshape(*indices.shape[:2], cfg.embed_dim)
         return sparse_rows(
             self.table,
             indices,
