@@ -47,7 +47,8 @@ TEST(CpShardingTest, ZigZagGivesDeviceItsBlockAndTheMirrorBlock) {
 TEST(CpShardingTest, ZigZagMatchesHandWrittenLayout) {
     const auto layout = [](uint32_t seq_len, uint32_t cp_size) {
         std::vector<uint32_t> out;
-        for (uint32_t pos = 0U; pos < seq_len; ++pos) {
+        out.reserve(seq_len);
+for (uint32_t pos = 0U; pos < seq_len; ++pos) {
             out.push_back(cp_global_position(CpSharding::ZigZag, pos, seq_len, cp_size));
         }
         return out;
