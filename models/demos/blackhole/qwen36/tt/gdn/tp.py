@@ -1055,9 +1055,10 @@ class TPGatedDeltaNet:
         partial = ttnn.reshape(partial, (1, B, T, partial.shape[-1]))
         return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
-    def _recurrence_decode_fused(self, q, k, v, beta, g):
+    def _recurrence_decode_fused(self, q, k, v, beta, g, mask=None):
         """One decode recurrence step through ttnn.transformer.gdn_decode, which updates rec_state in place.
         q, k [B,1,Nv,Dk] raw (the op l2-normalizes them), v [B,1,Nv,Dv], beta, g [B,1,Nv]; consumes them and returns o [B,1,Nv,Dv] fp32.
+        mask: fp32 [B,1,1] or None; 0 leaves user b's rec_state unwritten (not consumed).
         Always fp32, so QWEN35_GDN_DECODE_BF16 does not apply."""
         _L1 = ttnn.L1_MEMORY_CONFIG
         if self._stable_state:
@@ -1086,14 +1087,23 @@ class TPGatedDeltaNet:
             ttnn.deallocate(t)
 
         o = ttnn.transformer.gdn_decode(
-            q32, k32, v32, beta32, g32, self.rec_state, scale=self.scale, eps=L2_NORM_EPS, memory_config=_L1
+            q32, k32, v32, beta32, g32, self.rec_state, scale=self.scale, eps=L2_NORM_EPS, memory_config=_L1, mask=mask
         )
         for t in (q32, k32, v32, beta32, g32):
             ttnn.deallocate(t)
         return o
 
+    def _conv_window_push(self, qkv):
+        """Decode conv window shift, in place: every tap moves one back (tap 0 drops out) and qkv becomes tap K - 1.
+        Consumes qkv."""
+        st = self.conv_states
+        for j in range(self.K - 1):
+            ttnn.copy(st[j + 1], st[j])
+        ttnn.copy(qkv, st[self.K - 1])
+        ttnn.deallocate(qkv)
+
     def forward_decode(self, x):
-        tw, B, Nk, Nv, Dk, Dv = self.tw, self.B, self.Nk, self.Nv, self.Dk, self.Dv
+        tw, B = self.tw, self.B
         _L1 = ttnn.L1_MEMORY_CONFIG  # keep decode conv→recurrence→norm/gate chain L1-resident
         if self.conv_states is None:
             self.reset_state()
@@ -1101,13 +1111,39 @@ class TPGatedDeltaNet:
             x = ttnn.reshape(x, (1, x.shape[-2], x.shape[-1]))
 
         qkv, z, a, b = self._project_qkvzab(x, B, out_mc=_L1)
+        o = self._conv_recurrence_decode(qkv, a, b)
+        gated = self._output_gate_decode(o, z)
+
+        partial = self._row_proj(gated, tw["out"])
+        ttnn.deallocate(gated)
+        partial = ttnn.reshape(partial, (1, 1, B, partial.shape[-1]))
+        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
+
+    def _output_gate_decode(self, o, z):
+        """forward_decode from the recurrence to the output projection: the gated RMS norm (no +1) of o [B, 1, Nv, Dv]
+        per head, then the act(z) gate -> [1, B, value_dim_tp]. Consumes o and z."""
+        tw, B, Nv, Dv = self.tw, self.B, self.Nv, self.Dv
+        _L1 = ttnn.L1_MEMORY_CONFIG
+        out_r = ttnn.reshape(o, (B, Nv, Dv))
+        out_n = ttnn.rms_norm(out_r, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)  # gated norm (no +1)
+        ttnn.deallocate(out_r)
+        out_f = ttnn.reshape(out_n, (1, B, self.value_dim_tp))
+        ttnn.deallocate(out_n)
+        gated = _gate_mul(out_f, z, _L1, gate=self.out_gate)
+        ttnn.deallocate(out_f)
+        ttnn.deallocate(z)
+        return gated
+
+    def _conv_recurrence_decode(self, qkv, a, b):
+        """forward_decode from the input projection to the recurrence: the conv of qkv [1, B, qkv_dim_tp] (window shift,
+        conv, SiLU), its q / k / v, the beta (b) and g (a) gates, and the recurrence step on rec_state. Consumes qkv, a,
+        b; returns o [B, 1, Nv, Dv]."""
+        tw, B, Nk, Nv, Dk, Dv = self.tw, self.B, self.Nk, self.Nv, self.Dk, self.Dv
+        _L1 = ttnn.L1_MEMORY_CONFIG
 
         # Conv1d shift-register + weighted sum + SiLU
+        self._conv_window_push(qkv)
         st = self.conv_states
-        for j in range(self.K - 1):
-            ttnn.copy(st[j + 1], st[j])
-        ttnn.copy(qkv, st[self.K - 1])
-        ttnn.deallocate(qkv)
         conv = ttnn.multiply(st[0], tw["conv_taps"][0], memory_config=_L1)
         for j in range(1, self.K):
             conv = ttnn.mac(st[j], tw["conv_taps"][j], conv)
@@ -1164,17 +1200,4 @@ class TPGatedDeltaNet:
                 if new_rec.buffer_address() != self.rec_state.buffer_address():
                     ttnn.deallocate(self.rec_state)
                 self.rec_state = new_rec
-
-        out_r = ttnn.reshape(o, (B, Nv, Dv))
-        out_n = ttnn.rms_norm(out_r, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)  # gated norm (no +1)
-        ttnn.deallocate(out_r)
-        out_f = ttnn.reshape(out_n, (1, B, self.value_dim_tp))
-        ttnn.deallocate(out_n)
-        gated = _gate_mul(out_f, z, _L1, gate=self.out_gate)
-        ttnn.deallocate(out_f)
-        ttnn.deallocate(z)
-
-        partial = self._row_proj(gated, tw["out"])
-        ttnn.deallocate(gated)
-        partial = ttnn.reshape(partial, (1, 1, B, partial.shape[-1]))
-        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
+        return o

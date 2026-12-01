@@ -35,6 +35,21 @@ Tensor gdn_decode(
     const Tensor& state,
     float scale,
     float eps,
-    const tt::tt_metal::MemoryConfig& output_mem_config);
+    const tt::tt_metal::MemoryConfig& output_mem_config,
+    const std::optional<Tensor>& mask = std::nullopt);
+
+// gdn_decode with q, k and v read from the conv output qkv [1, B, C] bf16 (GdnDecodeParams::fused_qkv). With dt_bias
+// and neg_exp_A, beta and g are the raw b and a (GdnDecodeParams::raw_gates).
+Tensor gdn_decode_qkv(
+    const Tensor& qkv,
+    const Tensor& beta,
+    const Tensor& g,
+    const Tensor& state,
+    float scale,
+    float eps,
+    const tt::tt_metal::MemoryConfig& output_mem_config,
+    const std::optional<Tensor>& mask = std::nullopt,
+    const std::optional<Tensor>& dt_bias = std::nullopt,
+    const std::optional<Tensor>& neg_exp_A = std::nullopt);
 
 }  // namespace ttnn::prim

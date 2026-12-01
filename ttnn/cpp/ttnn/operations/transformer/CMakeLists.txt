@@ -20,6 +20,8 @@ file(
     gated_delta_attn/device/kernels/*.cpp
     chunk_gated_delta_rule/device/kernels/*.cpp
     gdn_decode/device/kernels/*.cpp
+    gdn_conv_decode/device/kernels/*.cpp
+    gdn_rms_norm_gated/device/kernels/*.cpp
 )
 target_sources(
     ttnn_op_transformer

@@ -27,9 +27,10 @@ into B = 1 buffers, prefilled, and written back in place (the batch keeps its de
 The users of one column are in different mesh rows and may have prompts of different lengths, so a prefill call takes
 the number of valid tokens per row (row_valid): past it beta and g are zeroed, which makes the state update the
 identity (as qwen36's own valid_len masking does, but per row), and the conv state is taken at that point. A row with
-no valid tokens keeps its state unchanged. A decode step does the same for the users that do not take it
-(slots.DecodeKeep): their beta and g are zeroed and their conv window is put back, so a paused user's state does not
-move.
+no valid tokens keeps its state unchanged. A decode step keeps the state of the users that do not take it
+(slots.DecodeKeep): the fused decode (gdn_conv_decode, then gdn_decode_qkv) writes neither their conv window nor their
+recurrent state (the ops' masks); the unfused one zeroes their beta and g and its window shift selects their old taps.
+Either way a paused user's state does not move.
 
 The recurrent state of a user is a contiguous run of tiles of the batch, so _put_user writes it back in place with one
 page copy (update_padded_kv_cache direct_offset) whose offset is a runtime argument: one program for every user, and no
@@ -138,12 +139,36 @@ def _fp32_g_gate():
 
 
 class Qwen38GatedDeltaNet(TPGatedDeltaNet):
-    def __init__(self, mesh, args, tw, tt_ccl, decode_fused=True, decode_matmul_configs=False, prefix_scan=False):
+    def __init__(
+        self,
+        mesh,
+        args,
+        tw,
+        tt_ccl,
+        decode_fused=True,
+        decode_matmul_configs=False,
+        conv_fused=True,
+        norm_fused=True,
+        prefix_scan=False,
+    ):
         """decode_matmul_configs: the decode projections (separate [qkv | z], out) on their DECODE_CONFIGS configs
         (tt/matmul_configs.py; the decoder layer passes decoder_layer.projection_decode_configs)."""
         super().__init__(mesh, args, tw, tt_ccl)
         # Decode recurrence through the fused ttnn.transformer.gdn_decode op instead of the ttnn op chain.
         self.decode_fused = decode_fused
+        # With decode_fused: the decode conv as gdn_conv_decode and q / k / v read by gdn_decode_qkv
+        # (_conv_recurrence_decode; run_config.GDN_CONV_FUSED_ENV); off: qwen36's conv chain before gdn_decode.
+        self.conv_fused = conv_fused
+        # With conv_fused: the output norm and gate as gdn_rms_norm_gated (_output_gate_decode;
+        # run_config.GDN_NORM_FUSED_ENV); off: qwen36's norm and gate.
+        self.norm_fused = norm_fused
+        # gdn_rms_norm_gated takes the norm weight fp32 in every row of a tile [1, 32, V]; made here, once, not in a
+        # traced step.
+        self._norm_w_rows = (
+            ttnn.repeat(ttnn.typecast(self.tw["norm_w"], ttnn.float32), [1, ttnn.TILE_SIZE, 1])
+            if decode_fused and conv_fused and norm_fused and self.out_gate == "sigmoid"
+            else None
+        )
         self.decode_matmul_configs = decode_matmul_configs
         self.grid = mesh.compute_with_storage_grid_size()
         # Verify steps through the prefix-slot scan (tt/fused/gdn_verify.py) once enable_prefix_slots gave it slots.
@@ -159,6 +184,9 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         dt_bias = self.tw["dt_bias"]
         self.tw["dt_bias"] = ttnn.typecast(dt_bias, ttnn.float32)
         ttnn.deallocate(dt_bias)
+        # gdn_decode_qkv makes g from the raw a itself (_conv_recurrence_decode) and takes -exp(A_log) in fp32; made
+        # here, once, not in a traced step.
+        self._neg_exp_A32 = ttnn.typecast(self.tw["neg_exp_A"], ttnn.float32) if decode_fused and conv_fused else None
         # Chunked prefill: each forward_prefill continues from the recurrent and conv state the previous one left
         # (qwen36's cross-chunk carry); reset_state starts a new sequence from zeros.
         self._stable_state = True
@@ -422,8 +450,73 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             return super().forward_decode(*args, **kwargs)
 
     def _recurrence_decode_fused(self, q, k, v, beta, g):
-        beta, g = self._hold_paused(beta, g)
-        return super()._recurrence_decode_fused(q, k, v, beta, g)
+        """qwen36's fused step; with paused users (keep), the op leaves their recurrent state unwritten (its mask)."""
+        mask = None if self._keep is None else self._keep.gate
+        return super()._recurrence_decode_fused(q, k, v, beta, g, mask=mask)
+
+    def _conv_window_push(self, qkv):
+        """qwen36's window shift; with paused users (keep), each tap is one select in place (where on the keep.conv
+        flag, exact), so a paused user's window does not move."""
+        keep = self._keep
+        if keep is None:
+            return super()._conv_window_push(qkv)
+        st = self.conv_states
+        # Tap j reads tap j + 1 before tap j + 1 is written, so the shift in place is safe in this order.
+        for w, new in zip(st, [*st[1:], qkv]):
+            ttnn.where(keep.conv, new, w, output_tensor=w)
+        ttnn.deallocate(qkv)
+
+    def _output_gate_decode(self, o, z):
+        """qwen36's decode from the recurrence to the output projection; with the fused decode (TEN-106) one op,
+        gdn_rms_norm_gated (the per-head RMS norm and the sigmoid(z) gate, straight into the [1, B, value_dim_tp]
+        layout). Flash-Next's output gate is sigmoid; any other gate keeps qwen36's chain."""
+        if self._norm_w_rows is None:
+            return super()._output_gate_decode(o, z)
+        gated = ttnn.transformer.gdn_rms_norm_gated(
+            o, z, self._norm_w_rows, eps=1e-6, memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        ttnn.deallocate(o)
+        ttnn.deallocate(z)
+        return gated
+
+    def _conv_recurrence_decode(self, qkv, a, b):
+        """qwen36's decode from the input projection to the recurrence; with the fused decode as two ops (TEN-106):
+        gdn_conv_decode (window shift, conv and SiLU in one program; a paused user's window stays: keep.conv) and
+        gdn_decode_qkv, which reads q / k / v straight from the conv output (no slices, head repeats, reshapes or
+        typecasts), makes beta and g from the raw b and a (no sigmoid, softplus, multiply or typecast ops) and leaves a
+        paused user's recurrent state unwritten (keep.gate)."""
+        if not (self.decode_fused and self.conv_fused and self._stable_state):
+            return super()._conv_recurrence_decode(qkv, a, b)
+        tw = self.tw
+        _L1 = ttnn.L1_MEMORY_CONFIG
+        keep = self._keep
+
+        conv = ttnn.transformer.gdn_conv_decode(
+            qkv, self.conv_states, tw["conv_taps"], mask=None if keep is None else keep.conv, memory_config=_L1
+        )
+        ttnn.deallocate(qkv)
+
+        # The trace baked in rec_state's address, so it has to be the fp32 interleaved buffer itself (as qwen36's
+        # _recurrence_decode_fused).
+        assert (
+            self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded()
+        ), "decode_fused needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
+        # b and a go in raw: the op makes beta = sigmoid(b) and g = neg_exp_A * softplus(a + dt_bias) itself.
+        o = ttnn.transformer.gdn_decode_qkv(
+            conv,
+            b,
+            a,
+            self.rec_state,
+            scale=self.scale,
+            eps=qwen36_gdn.L2_NORM_EPS,
+            memory_config=_L1,
+            mask=None if keep is None else keep.gate,
+            dt_bias=tw["dt_bias"],
+            neg_exp_A=self._neg_exp_A32,
+        )
+        for t in (conv, a, b):
+            ttnn.deallocate(t)
+        return o
 
     # ------------------------------------------------------------------------------------- one user per chip
     def _zeros(self, shape, dtype=ttnn.bfloat16):
@@ -477,9 +570,6 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         self._assert_settled("a decode step")
         self.B = self.n_users
         self.rec_state, self.conv_states = self._row_rec, self._row_conv
-        held = None
-        if keep is not None:
-            held = [ttnn.clone(w) for w in self._row_conv]
         self._keep = keep
         try:
             with _paused_users_hold(self):
@@ -488,15 +578,6 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             self._keep = None
             self.B = 1
             self.rec_state = self.conv_states = None
-            if held is not None:
-                # Exact select (x * 1 + y * 0) with a [1, users, 1] mask broadcast over the channels.
-                for w, old in zip(self._row_conv, held):
-                    new_part = ttnn.multiply(w, keep.conv)
-                    old_part = ttnn.multiply(old, keep.conv_hold)
-                    kept = ttnn.add(new_part, old_part)
-                    ttnn.copy(kept, w)
-                    for t in (kept, new_part, old_part, old):
-                        ttnn.deallocate(t)
 
     def forward_verify_row(self, x, keep, n, record):
         """n decode tokens per user in one call (a speculative verify step, tt/spec_verify.py), fused recurrence only:

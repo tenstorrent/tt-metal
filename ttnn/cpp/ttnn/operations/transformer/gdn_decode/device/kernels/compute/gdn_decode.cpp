@@ -22,8 +22,12 @@
 // The norms and every scalar above depend on (user, head) only, so they are made once per head, at its first unit
 // on the core, and kept for the head's other V-column tiles.
 //
+// raw_gates: the reader gives the raw a, dt_bias, neg_exp_A and b of the head (cb_gates), and the gates are made
+// here first, in fp32: beta = sigmoid(b), g = neg_exp_A * softplus(a + dt_bias). They go to cb_g and cb_beta as
+// whole tiles, which the rest reads as it reads the reader's g and beta (element [0,0]).
+//
 // Runtime args: 0  num_units   1  first_vt (vt of the core's first unit)
-// Compile-time args: 0  Kt   1  scale (fp32 bits)   2  eps (fp32 bits)   3  Vt
+// Compile-time args: 0  Kt   1  scale (fp32 bits)   2  eps (fp32 bits)   3  Vt   4  raw_gates
 
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
@@ -33,6 +37,7 @@
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/reconfig_data_format.h"
@@ -48,6 +53,7 @@ constexpr uint32_t cb_beta = tt::CBIndex::c_5;  // beta_j at [0,0]
 constexpr uint32_t cb_h = tt::CBIndex::c_6;     // Kt state tiles, matmul view
 constexpr uint32_t cb_h32 = tt::CBIndex::c_7;   // same tiles, fp32 view
 constexpr uint32_t cb_qc = tt::CBIndex::c_8;    // Kt tiles, q_j in column 0
+constexpr uint32_t cb_gates = tt::CBIndex::c_10;  // raw_gates: a, dt_bias, neg_exp_A, b at [0,0]
 // Writer outputs
 constexpr uint32_t cb_o = tt::CBIndex::c_16;      // o in row 0
 constexpr uint32_t cb_h_out = tt::CBIndex::c_17;  // Kt updated state tiles
@@ -90,11 +96,46 @@ inline void matmul_row(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32
     CircularBuffer(out_cb).push_back(1);
 }
 
+// softplus(x) = log(1 + exp(x)), as ttnn's SOFTPLUS with beta 1 and threshold 20 (fp32 bits)
+constexpr uint32_t SOFTPLUS_BETA = 0x3f800000;       // 1.0
+constexpr uint32_t SOFTPLUS_THRESHOLD = 0x41a00000;  // 20.0
+
+// raw_gates: g = neg_exp_A * softplus(a + dt_bias) into cb_g and beta = sigmoid(b) into cb_beta, whole tiles
+inline void make_gates() {
+    CircularBuffer(cb_gates).wait_front(4);
+    CircularBuffer(cb_g).reserve_back(1);
+    CircularBuffer(cb_beta).reserve_back(1);
+    reconfig_data_format_srca(cb_gates);
+    unary_bcast_init<BroadcastType::SCALAR>(cb_gates, cb_g);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < 4; i++) {
+        unary_bcast<BroadcastType::SCALAR>(cb_gates, i, i);  // dst0 a, dst1 dt_bias, dst2 neg_exp_A, dst3 b
+    }
+    unary_bcast_uninit<BroadcastType::SCALAR>(cb_gates);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);  // dst0 = a + dt_bias
+    softplus_tile_init();
+    softplus_tile(0, SOFTPLUS_BETA, SOFTPLUS_BETA, SOFTPLUS_THRESHOLD);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 2, 0);  // dst0 = g
+    sigmoid_tile_init();
+    sigmoid_tile(3);  // dst3 = beta
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_g);
+    pack_tile(3, cb_beta);
+    tile_regs_release();
+    CircularBuffer(cb_g).push_back(1);
+    CircularBuffer(cb_beta).push_back(1);
+    CircularBuffer(cb_gates).pop_front(4);
+}
+
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
     constexpr uint32_t scale_bits = get_compile_time_arg_val(1);  // q scale, fp32 bits
     constexpr uint32_t eps_bits = get_compile_time_arg_val(2);    // l2 norm epsilon, fp32 bits
     constexpr uint32_t Vt = get_compile_time_arg_val(3);
+    constexpr bool raw_gates = get_compile_time_arg_val(4) == 1;
     const uint32_t num_units = get_arg_val<uint32_t>(0);
     const uint32_t first_vt = get_arg_val<uint32_t>(1);
 
@@ -108,6 +149,9 @@ void kernel_main() {
         const bool head_end = u + 1 == num_units || vt + 1 == Vt;
 
         if (head_start) {
+            if constexpr (raw_gates) {
+                make_gates();
+            }
             CircularBuffer(cb_q).wait_front(Kt);
             CircularBuffer(cb_k).wait_front(Kt);
             CircularBuffer(cb_kc).wait_front(Kt);
