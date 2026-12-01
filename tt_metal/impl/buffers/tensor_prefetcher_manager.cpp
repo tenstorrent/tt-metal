@@ -2078,8 +2078,8 @@ void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPre
     TT_FATAL(
         IsTensorPrefetcherSupported(mesh_device),
         "Tensor prefetcher is not supported on this mesh device. Either it cannot run DRAM-sender endpoints "
-        "(that takes Blackhole with firmware >= 19.12.0.0, or Quasar fast dispatch with one command queue), or "
-        "the streaming profiler "
+        "(that takes Blackhole with firmware >= 19.12.0.0 and TT_METAL_DRAM_KERNEL_SEATS unset, or Quasar fast "
+        "dispatch with one command queue), or the streaming profiler "
         "is enabled (TT_METAL_STREAMING_PROFILER=1) and holds the DRISCs the prefetcher needs. Unset "
         "TT_METAL_STREAMING_PROFILER to use the prefetcher, or call IsTensorPrefetcherSupported() first to "
         "skip the prefetcher path.");

@@ -47,7 +47,7 @@ enum class DramSenderPlacement : uint8_t {
 };
 
 // Placement for a device of context `context_id` running `num_hw_cqs` CQs, or nullopt when it can run no
-// DRAM-sender endpoints.
+// DRAM-sender endpoints. It runs none on DRAM cores when TT_METAL_DRAM_KERNEL_SEATS limits the cores metal takes.
 std::optional<DramSenderPlacement> dram_sender_placement(ContextId context_id, uint8_t num_hw_cqs);
 std::optional<DramSenderPlacement> dram_sender_placement(MetalContext& metal_ctx, uint8_t num_hw_cqs);
 

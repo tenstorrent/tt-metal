@@ -211,6 +211,11 @@ std::optional<DramSenderPlacement> dram_sender_placement(ContextId context_id, u
 std::optional<DramSenderPlacement> dram_sender_placement(MetalContext& metal_ctx, uint8_t num_hw_cqs) {
     const Hal& hal = metal_ctx.hal();
     if (hal.has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
+        // A bank's senders are picked from its layout. With TT_METAL_DRAM_KERNEL_SEATS metal takes only the DRAM
+        // cores named, so it runs no DRAM senders.
+        if (!metal_ctx.rtoptions().get_dram_kernel_seats().empty()) {
+            return std::nullopt;
+        }
         return DramSenderPlacement::DramCore;
     }
     // The dispatch engine's endpoints are served by the Tensor prefetcher kernels fast dispatch launches
