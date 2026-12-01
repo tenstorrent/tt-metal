@@ -3451,9 +3451,13 @@ class ResidentModel:
                 out.append(int(cu[cu[:, 0] == best, 1].min()))
         return out[0] if self.users == 1 else out
 
-    def logits(self, launches=None):
+    logits_rows = True  # (logits(rows=...): the engines read only the rows they need)
+
+    def logits(self, launches=None, rows=None):
         """per-chip logits [n, vocab_chip] in vocab order, or [users, n, vocab_chip]; launches: only those launches'
-        users ([8 * len(launches), n, vocab_chip], launch order as given)"""
+        users ([8 * len(launches), n, vocab_chip], launch order as given); rows: (다-3) only these rows of each launch
+        ([len(rows) * len(launches), n, vocab_chip]) — picked before the vocab gather, which for every row of a
+        launch cost ~20 ms of host time a read (a first token, a host-sampled step)"""
         B = self.launch_rows
         if not hasattr(self, "_vocab_src"):
             # vocab column -> (streamer, column in its slice); one gather instead of a loop per streamer
@@ -3469,8 +3473,11 @@ class ResidentModel:
         src_i, src_w, unset = self._vocab_src
         outs = []
         for sub in self.subs if launches is None else [self.subs[k] for k in launches]:
-            raw = ttnn.to_torch(sub["logits"], mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+            raw = ttnn.to_torch(sub["logits"], mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
             raw = raw.reshape(self.d.n, self.S, B, -1)
+            if rows is not None:
+                raw = raw[:, :, list(rows)]
+            raw = raw.float()
             out = raw[:, src_i, :, src_w].permute(2, 1, 0)  # [vocab, n, B] -> [B, n, vocab]
             out[:, :, unset] = 0
             outs.append(out)

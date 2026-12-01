@@ -57,8 +57,8 @@ class CapturePP(AC.PrefixPP):
         self._take(capture_at)
         self.calls.append(("run_span", n_tokens, capture_at))
 
-    def load_prefix(self, model, h, slot=None, block_table=None):
-        super().load_prefix(model, h, slot=slot, block_table=block_table)
+    def load_prefix(self, model, h, slot=None, block_table=None, hist=None):
+        super().load_prefix(model, h, slot=slot, block_table=block_table, hist=hist)
         self.calls.append(("load_prefix", h))
 
     def handoff(self, model, n_tokens, block_table=None, slot=None, from_tokens=0, captured=False):
@@ -131,6 +131,7 @@ def test_hit_with_a_new_boundary(monkeypatch):
     ], pp.calls
     assert m.engine.prefix_cache.peek(turn2 + [0]) == H2
     assert pf.parent_tokens - par == 64, "the new entry took the hit entry's KV pieces"
+    assert getattr(pp, "hists_given", 0) >= 1, "the hit's load_prefix took the restored snapshot's history (다-3)"
 
 
 def test_flag_off_drains_and_reloads(monkeypatch):
@@ -152,3 +153,50 @@ def test_pp_without_capture_drains_and_reloads(monkeypatch):
     run = AF.Runner(m)
     AC._turn(run, 0, [(7 * i + 3) % V for i in range(40)], 4, plain=True)
     assert "load_prefix" in [c[0] for c in pp.calls] and "captured" not in [c[0] for c in pp.calls], pp.calls
+
+
+def test_entry_and_taps_after_the_first_token(monkeypatch):
+    """(다-3) RESIDENT_DEFER_HOST: the prompt's prefill call ends with its boundary state snapshotted but no entry yet
+    (its host copy queued) and its window taps not taken; the next engine call (a decode step) builds both first"""
+    m, pf, pp = _make(monkeypatch)
+    taps = []
+    m.engine.on_taps = lambda r, lo, n, parts=None: taps.append((r, lo, n))
+    run = AF.Runner(m)
+    prompt = [(7 * i + 3) % V for i in range(40)]
+    run.arrive([0], [prompt])
+    eng, pc = m.engine, m.engine.prefix_cache
+    assert pp.calls[:3] == [("run", 39, 32), ("captured", 32), ("handoff", 39, 0)], pp.calls
+    assert pc.peek(prompt + [0]) == 0 and not taps, "built before the first token"
+    assert [k for k, _ in eng._pending] == ["taps", "store"], eng._pending
+    m.mode = "PLAIN"
+    run.step()
+    assert pc.peek(prompt + [0]) == 32 and taps == [(m.slots.res_of[0], 0, 39)] and not eng._pending
+    r = m.slots.res_of[0]
+    assert eng.entry_of[r][0] == 32
+
+
+def test_defer_off_builds_at_once(monkeypatch):
+    """RESIDENT_DEFER_HOST=0: the entry and the taps within the prefill call, as before"""
+    monkeypatch.setattr(VR, "DEFER_HOST", False)
+    m, pf, pp = _make(monkeypatch)
+    taps = []
+    m.engine.on_taps = lambda r, lo, n, parts=None: taps.append((r, lo, n))
+    run = AF.Runner(m)
+    prompt = [(7 * i + 3) % V for i in range(40)]
+    run.arrive([0], [prompt])
+    assert m.engine.prefix_cache.peek(prompt + [0]) == 32 and len(taps) == 1 and not m.engine._pending
+
+
+def test_engine_hooks_the_pp_reset():
+    """the engine's queue runs before any PP pass: RowsEngine sets the PP's on_reset to its flush (PPPrefill calls it
+    at the start of every reset)"""
+    from types import SimpleNamespace
+
+    pp = SimpleNamespace(on_reset=None)
+    eng = VR.RowsEngine(SimpleNamespace(), pp, None, V, V, 8, 1024)
+    assert pp.on_reset == eng.flush_stores
+    done = []
+    eng.on_taps = lambda *a: done.append(a)
+    eng._pending.append(("taps", (3, 0, 10, None)))
+    pp.on_reset()
+    assert done == [(3, 0, 10, None)] and not eng._pending

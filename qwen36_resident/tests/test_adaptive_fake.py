@@ -746,6 +746,10 @@ def test_p2d_promotions_use_the_prefill_taps(monkeypatch):
     run = Runner(m)
     run.arrive([0], [[3, 1, 4, 1, 5, 9, 2, 6]])  # (one prompt a call: a batched gang's pass keeps no taps)
     run.arrive([1], [[2, 7, 1, 8, 2, 8]])
+    # (다-3 RESIDENT_DEFER_HOST: a prompt's taps are kept at the next engine call — the second prefill took the
+    # first's; the second's wait for the next call)
+    assert sorted(m.taps_of) == [0] and caps == [7], (m.taps_of, caps)
+    m.engine.flush_stores()
     assert sorted(m.taps_of) == [0, 1] and caps == [7, 5], (m.taps_of, caps)
     ok, line = m._promotion_pays([0, 1])
     assert "(0 tokens)" in line, line  # (both quick: no PP-pass tokens in the refill estimate)
@@ -755,6 +759,7 @@ def test_p2d_promotions_use_the_prefill_taps(monkeypatch):
     m._on_taps(5, 7168, 8192)  # (the pass started past the window's start, 6144: nothing kept)
     assert 5 not in m.taps_of
     run.arrive([2], [[1, 6, 1, 8, 0, 3, 3]])
+    m.engine.flush_stores()
     assert 2 in m.taps_of
     run.finish(2)
     assert 2 not in m.taps_of

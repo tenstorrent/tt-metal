@@ -97,6 +97,7 @@ def main():
             return m.logits()[slot, :, : d.vocab_chip].reshape(-1)[:vocab].float().clone()
 
         state = dict(slot=0)
+        deferred, rows_ok = [], []
 
         def prefill(toks, mode, cache=None):
             """toks (all but the last prefilled) in a fresh slot; mode captured / drained / none -> (ms, logits, slot)"""
@@ -108,7 +109,15 @@ def main():
             eng.prefill_whole(toks[:-1], slot, tables[slot], eng.pick_chunk(len(toks) - 1))
             ttnn.synchronize_device(mesh)
             ms = 1000 * (time.perf_counter() - t0)
-            return ms, step(slot, toks[-1], len(toks) - 1)
+            lg = step(slot, toks[-1], len(toks) - 1)
+            # (다-3 RESIDENT_LOGITS_ROWS: the engine's read of one row, as a first token's, against the whole launch's)
+            rows_ok.append(bool(torch.equal(eng._logits([slot])[0], lg)))
+            # (다-3 RESIDENT_DEFER_HOST: the entry's host copy queued for after the first token — built here, outside
+            # the prefill's time, as the next engine call would)
+            t1 = time.perf_counter()
+            eng.flush_stores()
+            deferred.append(1000 * (time.perf_counter() - t1))
+            return ms, lg
 
         def entry_tensors(e):
             out = [("state", tt(e["state"])), ("hist", tt(e["hist"]))]
@@ -222,6 +231,8 @@ def main():
                 f"{ {k: [round(x) for x in v] for k, v in times.items()} })",
                 flush=True,
             )
+        print(f"engine logits rows vs the whole launch: {sum(rows_ok)} of {len(rows_ok)} bit-equal", flush=True)
+        ok &= all(rows_ok)
         print(f"prefix capture: {'PASS' if ok else 'FAIL'}", flush=True)
     finally:
         close_mesh(mesh)

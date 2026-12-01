@@ -69,6 +69,18 @@ RESUME_CHUNK = os.environ.get("RESIDENT_RESUME_CHUNK", "1") == "1"
 # fill; the prompt's own tokens past H attend to its prefill's KV as an uncached prefill does. Needs the PP's capture
 # buffers (RESIDENT_PREFIX_CAPTURE, default on). 0: the drain + store + reload of before (A/B)
 STORE_CAPTURE = os.environ.get("RESIDENT_STORE_CAPTURE", "1") == "1"
+# (다-3) host copies left until after the prompt's first token: a captured boundary's entry (the pool's KV below H to
+# host, ~55 ms at 12K tokens, ~110 at 32K, + its drafter taps) and the prompt's window taps (on_taps, ~20-35 ms) are
+# queued and built at the next engine call (flush_stores: at the start of the next prefill / decode / propose /
+# preemption / release, and before any PP pass — PPPrefill.on_reset: the tap ring and the request's KV pages are as
+# the prefill left them until then). 0: built at once (A/B)
+DEFER_HOST = os.environ.get("RESIDENT_DEFER_HOST", "1") == "1"
+# (다-3) a hit's load_prefix takes the conv history row from the host snapshot just restored (its "hist", the compact
+# pages a gather from the slot reads back) instead of gathering it from the device (~8 ms). 0: gathered (A/B)
+HIST_FROM_SNAP = os.environ.get("RESIDENT_HIST_FROM_SNAP", "1") == "1"
+# (다-3) logits reads (a first token, a host-sampled step) take only the rows asked for from each launch's logits,
+# before the host's vocab gather (model.logits rows): the same values, ~20 ms less host time a read. 0: whole launches
+LOGITS_ROWS = os.environ.get("RESIDENT_LOGITS_ROWS", "1") == "1"
 # Strata S3 (GB of host memory; 0 = off): a request vLLM preempts keeps its decode state in host memory
 # (prefix_cache.SwapStore) and its resume restores it instead of prefilling prompt + output again (needs the plugin's
 # preempt_request hook, vllm-tt-plugin 0c319a7 / c0ec046)
@@ -313,6 +325,7 @@ class ResidentRowsAdapter:
         sampling_params=None,
         **kwargs,
     ):
+        self.engine.flush_stores()  # (다-3: the host work a previous prompt left for after its first token)
         n = int(len(prompt_lens))
         ends = [int(x) for x in prompt_lens]
         starts = [0] * n if start_pos is None else [int(x) for x in start_pos[:n]]
@@ -639,7 +652,9 @@ class ResidentRowsAdapter:
                 )
                 state = eng._captured(r, start, blocks)
                 pp.handoff(model, upto, block_table=blocks, slot=r, from_tokens=st["h"])
-                if state is not None:
+                if state is not None and DEFER_HOST:
+                    eng._pending.append(("store", (tokens, start, r, list(blocks), st.get("parts"), st["h"], state)))
+                elif state is not None:
                     eng._store(tokens, start, r, blocks, st.get("parts"), st["h"], state=state)
             elif store:
                 # store the final span's start: drain there, hand off, snapshot, reload, on to the end
@@ -677,21 +692,25 @@ class ResidentRowsAdapter:
         self.live.update(new)
         for r, _, pos, _ in handed:  # (a first token is sampled on the host)
             self.pos_of[r], self.dev_tok[r] = pos, False
-        self._crossings(new)
+        self._crossings(new, first=True)
         # the launches' token states now run only the new rows: the next decode must rewrite them (the plugin reloads
         # inputs after a prefill), and the device sampler's fed state of these launches is stale
         self._fed_launches = None
         return lg
 
-    def _crossings(self, slots):
+    def _crossings(self, slots, first=False):
         """(Strata S4-1) slots whose last step consumed position p: those now at a boundary (p + 1 a multiple of
         ANSWER_BLOCK) have their state snapshotted to host there (enqueued after the step: the state is exactly the
-        boundary's), for the entry their finish leaves"""
+        boundary's), for the entry their finish leaves. first: the first-token launch's (a prompt of whole blocks) —
+        with DEFER_HOST queued for the next engine call, which runs it before any step moves the slot on (~30 ms off
+        the first token)"""
         if not getattr(self.engine, "answer", False) or len(self.live) > ANSWER_MAX_LIVE:
             return
         for r in slots:
             p = self.pos_of.get(r)
-            if p is not None and (p + 1) % ANSWER_BLOCK == 0:
+            if p is not None and (p + 1) % ANSWER_BLOCK == 0 and first and DEFER_HOST:
+                self.engine._pending.append(("cross", (r, p + 1)))
+            elif p is not None and (p + 1) % ANSWER_BLOCK == 0:
                 t0 = time.perf_counter()
                 self.engine.cross_snapshot(r, p + 1)
                 self._answer_time(time.perf_counter() - t0)
@@ -717,6 +736,7 @@ class ResidentRowsAdapter:
         **kwargs,
     ):
         assert "reset_batch" not in kwargs, "contract 1 adapters take the explicit reload commands"
+        self.engine.flush_stores()  # (다-3: the host work a prompt left for after its first token)
         if reload_inputs and reload_page_table:
             raise RuntimeError("reload_inputs and reload_page_table are exclusive")
         res_of = self.slots.remapped(slot_remap) if slot_remap is not None else dict(self.slots.res_of)
@@ -843,6 +863,7 @@ class ResidentRowsAdapter:
         """the plugin's hook for a preempted request (vllm-tt-plugin 0c319a7): with the swap store on (RESIDENT_SWAP_GB),
         a live slot's state goes to host memory keyed by the tokens it consumed (token_ids: prompt + the outputs the
         runner saw), for its resume to restore; then the slot is released as release_request does"""
+        self.engine.flush_stores()  # (다-3: its prompt's entry first: the slot's KV is that entry's)
         r = self.slots.res_of.get(int(vslot))
         if (
             getattr(self.engine, "swap", None) is not None
@@ -874,6 +895,7 @@ class ResidentRowsAdapter:
         return None
 
     def release_request(self, vslot):
+        self.engine.flush_stores()  # (다-3: its prompt's entry first, before its blocks can be reused)
         r = self.slots.res_of.get(int(vslot))
         if r is not None and getattr(self.engine, "answer", False):
             toks = None if getattr(self, "_preempting", False) else self._answer_tokens(r)
@@ -943,6 +965,10 @@ class RowsEngine:
         self.answer = bool(ANSWER_CACHE and self.prefix_cache is not None and hasattr(model, "entry_from"))
         self.entry_of, self.cross = {}, {}
         self.answer_stats = dict(crossings=0, cross_ms=0.0, entries=0, entry_ms=0.0, skipped=0)
+        # (다-3, DEFER_HOST) host work queued after a prompt's first token: ("taps", args) / ("store", args)
+        self._pending = []
+        if hasattr(pp, "on_reset"):  # (a PP pass overwrites the tap ring: the queue goes first)
+            pp.on_reset = self.flush_stores
         self.vocab, self.vocab_chip, self.n_slots = vocab, vocab_chip, n_slots
         self.launch_rows = int(getattr(model, "launch_rows", ROWS))  # users per launch (8 * row groups)
         self.chunk = chunk_unit
@@ -995,6 +1021,14 @@ class RowsEngine:
         """(M1) whether a boundary is stored on the way (STORE_CAPTURE and the PP's capture buffers)"""
         return STORE_CAPTURE and bool(getattr(self.pp, "can_capture", False))
 
+    def _load_prefix(self, h, r, blocks, snap=None):
+        """the pipeline loaded from slot r's restored prefix h; snap: (다-3) the host snapshot it was restored from (its
+        conv history row given as is, not read back from the device), None after a store at h (the slot's own)"""
+        if snap is not None and "hist" in snap and HIST_FROM_SNAP and getattr(self.pp, "prefix_hist", False):
+            self.pp.load_prefix(self.model, h, slot=r, block_table=blocks, hist=snap["hist"])
+        else:
+            self.pp.load_prefix(self.model, h, slot=r, block_table=blocks)
+
     def _captured(self, r, H, blocks):
         """(M1) the boundary H the last pass captured, as snapshot staging (model.snapshot_slot's format, no KV): its
         GDN states and conv history handed into slot r (the KV is the final handoff's), then snapshotted; None when a
@@ -1006,7 +1040,19 @@ class RowsEngine:
             logger.warning(f"prefix cache: no entry at {H} tokens ({str(e)[:160]})")
             return None
 
+    def flush_stores(self):
+        """(다-3) the host work DEFER_HOST queued after first tokens, in order: window taps (on_taps), entries (_store)"""
+        while getattr(self, "_pending", None):
+            kind, args = self._pending.pop(0)
+            if kind == "taps":
+                self.on_taps(*args)
+            elif kind == "cross":
+                self.cross_snapshot(*args)
+            else:
+                self._store(*args[:6], state=args[6])
+
     def prefill_whole(self, ids, r, blocks, chunk):
+        self.flush_stores()
         if self.prefix_cache is not None:
             return self._prefill_cached(ids, r, blocks, chunk)
         self.pp.reset()
@@ -1016,7 +1062,10 @@ class RowsEngine:
 
     def _taps(self, r, lo, n, parts=None):
         if self.on_taps is not None:
-            self.on_taps(r, lo, n, parts)
+            if DEFER_HOST:
+                self._pending.append(("taps", (r, lo, n, parts)))
+            else:
+                self.on_taps(r, lo, n, parts)
 
     def _store(self, ids, H, r, blocks, parts, lo, state=None):
         """a prefix-cache entry of slot r's state at H tokens (its KV staged piece by piece); a device allocation that
@@ -1143,7 +1192,7 @@ class RowsEngine:
         if H > h and H < n and self.can_capture:
             # (M1) one pass to the end, the boundary captured on the way; its entry after the final handoff
             if h:
-                pp.load_prefix(model, h, slot=r, block_table=blocks)
+                self._load_prefix(h, r, blocks, snap)
                 lap("load_prefix (hit)")
                 pp.run_from(ids_t, h, chunk=self.resume_chunk(n - h, h, chunk), capture_at=H)
             else:
@@ -1155,7 +1204,9 @@ class RowsEngine:
             pp.handoff(model, n, block_table=blocks, slot=r, from_tokens=h)  # (the slot holds KV < h: restored)
             lap("handoff")
             self._taps(r, h0, n, entry_parts)
-            if state is not None:
+            if state is not None and DEFER_HOST:
+                self._pending.append(("store", (ids, H, r, list(blocks), entry_parts, h0, state)))
+            elif state is not None:
                 self._store(ids, H, r, blocks, entry_parts, h0, state=state)
                 lap("entry: to host")
             return
@@ -1174,7 +1225,7 @@ class RowsEngine:
             lap("snapshot: slot -> host")
             h = H  # (the slot holds the boundary's state either way)
         if h:
-            pp.load_prefix(model, h, slot=r, block_table=blocks)
+            self._load_prefix(h, r, blocks, snap if h == h0 else None)
             lap("load_prefix")
             pp.run_from(ids_t, h, chunk=self.resume_chunk(n - h, h, chunk))
         else:
@@ -1197,6 +1248,7 @@ class RowsEngine:
         """items [(prompt ids but the last, block table, slot)] at one PP chunk: one PP pass, each prompt handed off
         into its slot as reset + run + handoff of it alone would (run_batch resets the pipeline itself: a split prompt
         the plugin aborted mid-prefill, which the adapter only drops from pp_partial, leaves nothing behind)"""
+        self.flush_stores()
         if self.prefix_cache is not None:
             # (a prompt of a whole cache block or more that hits restores its prefix through the cache, one by one; so
             # does a lone miss, which stores its boundary, and a miss of PREFIX_ALONE tokens or more. Two or more
@@ -1223,6 +1275,7 @@ class RowsEngine:
         self.pp.run_batch([(torch.as_tensor(ids), blocks, r) for ids, blocks, r in items], self.model, chunk=chunk)
 
     def prefill_begin(self, r):
+        self.flush_stores()
         self.pp.reset()
 
     def prefill_span(self, ids, first_chunk, n_seen, chunk):
@@ -1364,6 +1417,17 @@ class RowsEngine:
         """[len(slots), vocab] logits of the given slots, read from their launches only"""
         R = self.launch_rows
         ks = sorted({r // R for r in slots})
+        if LOGITS_ROWS and getattr(self.model, "logits_rows", False):
+            # (다-3) per launch only the rows asked for (the host's vocab gather of a whole launch cost ~20 ms)
+            parts, idx = [], {}
+            for k in ks:
+                rows = sorted({r % R for r in slots if r // R == k})
+                for u in rows:
+                    idx[k * R + u] = sum(len(p) for p in parts) + rows.index(u)
+                parts.append(rows)
+            lg = torch.cat([self.model.logits(launches=[k], rows=rows) for k, rows in zip(ks, parts)])
+            lg = lg[:, :, : self.vocab_chip].reshape(lg.shape[0], -1)[:, : self.vocab].float()
+            return lg[torch.as_tensor([idx[r] for r in slots], dtype=torch.long)].clone()
         lg = self.model.logits(launches=ks)  # [R * len(ks), n, vocab_chip] in the order of ks
         lg = lg[:, :, : self.vocab_chip].reshape(lg.shape[0], -1)[:, : self.vocab].float()
         idx = [ks.index(r // R) * R + r % R for r in slots]

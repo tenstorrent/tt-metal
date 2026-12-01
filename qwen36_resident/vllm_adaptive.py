@@ -300,7 +300,7 @@ class Qwen36ResidentAdaptiveForCausalLM(ResidentRowsAdapter):
         self.taps_of.pop(r, None)
         e = self.ae.spec
         start = max(0, n - e.window) // 64 * 64
-        if len(self.live) >= SPEC_USERS:
+        if len(self.live - {r}) >= SPEC_USERS:  # (r itself is live by now when the call was queued: 다-3 DEFER_HOST)
             return
         if lo <= start:
             self.taps_of[r] = e.capture_taps(n)
@@ -665,6 +665,7 @@ class Qwen36ResidentAdaptiveForCausalLM(ResidentRowsAdapter):
     ):
         import time
 
+        self.engine.flush_stores()  # (다-3: before a promotion reads the taps or a step can reuse the queued KV pages)
         t0 = time.perf_counter()
         self._calls[0] += 1
         if TIMING and getattr(self, "_last_dec", None) is not None:
@@ -849,6 +850,7 @@ class Qwen36ResidentAdaptiveForCausalLM(ResidentRowsAdapter):
     def propose_draft_tokens(self, num_drafts, committed_tokens, committed_positions, accepted_counts, hidden=None):
         import time
 
+        self.engine.flush_stores()  # (다-3: a promotion here reads the taps the queue holds)
         t0 = time.perf_counter()
         out = self._propose(num_drafts, committed_tokens, committed_positions, accepted_counts)
         self._lap("propose", t0)

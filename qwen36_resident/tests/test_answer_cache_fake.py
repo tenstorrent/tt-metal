@@ -63,8 +63,13 @@ class PrefixPP(F.FakePP):
     """FakePP + PPPrefill.load_prefix / run_from (a prefix-cache hit resumes the pipeline from the slot's restored
     state); a handoff may come at any length (a boundary on the way)"""
 
-    def load_prefix(self, model, h, slot=None, block_table=None):
+    prefix_hist = True  # (PPPrefill: load_prefix takes the restored snapshot's conv history row)
+
+    def load_prefix(self, model, h, slot=None, block_table=None, hist=None):
         m = self.model
+        if hist is not None:  # (다-3: the snapshot just restored into the slot — its history is the slot's)
+            assert list(hist) == list(m.hist[slot]), f"load_prefix: the given history is not slot {slot}'s"
+            self.hists_given = getattr(self, "hists_given", 0) + 1
         hist = m.hist[slot]
         assert hist is not None and len(hist) == h, f"load_prefix({h}) but slot {slot} consumed {len(hist or [])}"
         for q in range(h):
@@ -156,7 +161,7 @@ def make(monkeypatch, spec=False):
     pf.row_order = lambda: list(range(AF.B))
     pp = PrefixPP(CHUNK_UNIT, pf)
     view = F.Contract(pf, F.SWAP_API + ("launch_rows", "snapshot_state", "entry_from"))
-    pp_view = F.Contract(pp, F.PP_API + ("load_prefix", "run_from"))
+    pp_view = F.Contract(pp, F.PP_API + ("load_prefix", "run_from", "prefix_hist"))
     m.ae = AF.FakeAE(pf, view, pp)
     m.ae.owner, m.ae.R = {}, 4
     if spec:

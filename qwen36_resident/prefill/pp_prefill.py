@@ -401,6 +401,9 @@ class PPPrefill:
             else:
                 self.S[j] = dev(torch.zeros(n, NV, DK, DV), ttnn.float32)
                 self.carry[j] = dev(torch.zeros(n, 1, TILE, CONV_CH), ttnn.bfloat16)
+        # (다-3) called at the start of every reset (every PP pass starts with one): an engine's queued host work that
+        # reads the tap ring or the last prompt's KV (vllm_rows RowsEngine.flush_stores)
+        self.on_reset = None
         # (M1) the capture buffers and their copy jobs (see PREFIX_CAPTURE): here, before any trace capture
         self._cap = None
         if PREFIX_CAPTURE and self.S:
@@ -1241,6 +1244,8 @@ class PPPrefill:
         the conv keeps its carry) leave its states as they are, and stale x_last only ever feeds idle ticks; zeroing
         it keeps them finite. Zero-filled on device (zero_dram) rather than uploaded from the host (~65 MB per chip:
         S 12 x 48 x 128 x 128 fp32, x_last of 4 chunk sizes, carry)"""
+        if self.on_reset is not None:  # (다-3: host work queued on the last prompt's ring and KV goes first)
+            self.on_reset()
         self._use(self.C)
         self._span_floor = 0
         if self._cap is not None:
@@ -1425,14 +1430,18 @@ class PPPrefill:
         return T
 
     # ------------------------------------------------------------------ a cached prefix (Strata S1)
-    def load_prefix(self, model, h, slot=None, block_table=None, timings=None):
+    prefix_hist = True  # (다-3: load_prefix takes the restored snapshot's conv history row, hist=)
+
+    def load_prefix(self, model, h, slot=None, block_table=None, timings=None, hist=None):
         """a cached prefix into the pipeline: the decode slot's positions < h — its GDN states, conv history row and KV
         pages, e.g. just restored from a prefix-cache snapshot (model.restore_slot) — become the pipeline's state as
         if it had prefilled them, so run_from(ids, h) prefills only h .. T - 1 and handoff() then hands the whole
         prompt back. Reverse handoff jobs on the decode chips (kernels/handoff.cpp: kind 0 GDN state pages into the
         stage chips' S, kind 2 KV pool rows into their K / V scratch), the conv carries through the host (the inverse
         of _ho_hist's packing). h: a multiple of 1,024 (every chunk size divides it). timings: a list -> (part,
-        seconds), each part synchronized (diagnostics)"""
+        seconds), each part synchronized (diagnostics). hist: (다-3) the slot's conv history row as the host snapshot
+        it was just restored from holds it (model.snapshot_slot's "hist", the compact pages the gather would read back),
+        so it is not read back from the device"""
         import time
 
         t_lap = [time.perf_counter()]
@@ -1509,19 +1518,24 @@ class PPPrefill:
         hrows, _, hsrc = model.hist_index()
         K, G = len(hrows), model._gdn_copies
         shard = ttnn.ShardTensorToMesh(self.mesh, dim=0)
-        compact_t = ttnn.from_torch(
-            torch.zeros(n * G * (CONV_K - 1) * K, TILE),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=shard,
-        )
-        model._hist_row(slot, compact_t, gather=True)
-        compact = ttnn.to_torch(compact_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).reshape(
-            n, G, CONV_K - 1, K * TILE
-        )
-        ttnn.deallocate(compact_t)
+        if hist is not None:
+            compact = ttnn.to_torch(hist, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).reshape(
+                n, G, CONV_K - 1, K * TILE
+            )
+        else:
+            compact_t = ttnn.from_torch(
+                torch.zeros(n * G * (CONV_K - 1) * K, TILE),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=shard,
+            )
+            model._hist_row(slot, compact_t, gather=True)
+            compact = ttnn.to_torch(compact_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).reshape(
+                n, G, CONV_K - 1, K * TILE
+            )
+            ttnn.deallocate(compact_t)
         lap("conv: history row to host")
         gq, gv = d.gq, d.gv
         full = torch.zeros(G, CONV_K - 1, CONV_CH, dtype=compact.dtype)
@@ -1536,15 +1550,29 @@ class PPPrefill:
             full[:, :, local[hsrc]] = compact[chip]
         gdn_js = [j for j in range(Ls) if not self.kinds[j]]
         order = [(p, j) for p, j in (divmod(i, Ls) for i in range(self.layers)) if not self.kinds[j]]
-        # (bf16 on the host, the history's own dtype: the same bytes as through float32, without its conversion in
-        # from_torch — 12 carries ~19 ms -> ~2 ms on the host, 다-2b)
-        carries = {j: torch.zeros(n, 1, TILE, CONV_CH, dtype=full.dtype) for j in gdn_js}
+        # (bf16 on the host, the history's own dtype. 다-3: only the 3 history rows of each carry go up, row-major — one
+        # [3 x CONV_CH] block per GDN stage-layer, ~2.9 MB, no host tilize — and each carry is zero-padded to its 32
+        # rows and tilized on the device: the same tiles as uploading the padded carries (~20 ms of host tilize))
+        rows = torch.zeros(n, len(gdn_js), CONV_K - 1, CONV_CH, dtype=full.dtype)
         for g, (p, j) in enumerate(order):
-            carries[j][p, 0, : CONV_K - 1] = full[g]
+            rows[p, gdn_js.index(j)] = full[g]
         lap("conv: carries built (host)")
-        for j in gdn_js:
-            host = ttnn.from_torch(carries[j], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard)
-            ttnn.copy_host_to_device_tensor(host, self.carry[j])
+        up = ttnn.from_torch(
+            rows,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=shard,
+        )
+        for k, j in enumerate(gdn_js):
+            x = ttnn.slice(up, [0, k, 0, 0], [1, k + 1, CONV_K - 1, CONV_CH])
+            xp = ttnn.pad(x, [(0, 0), (0, 0), (0, TILE - (CONV_K - 1)), (0, 0)], 0.0)
+            xt = ttnn.to_layout(xp, ttnn.TILE_LAYOUT)
+            ttnn.copy(xt, self.carry[j])
+            for t in (x, xp, xt):
+                ttnn.deallocate(t)
+        ttnn.deallocate(up)
         ttnn.synchronize_device(self.mesh)
         lap("conv: carries up")
 
