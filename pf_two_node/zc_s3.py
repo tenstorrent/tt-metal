@@ -95,6 +95,78 @@ def own_rows(t, positions, start, sp, tp, rows_total):
     return torch.stack([out[p] for p in positions])
 
 
+def _chip_map(t, start, sp, tp, rows_total):
+    import ttnn
+
+    devs = ttnn.get_device_tensors(t)
+    per = int(devs[0].shape[-2])
+    if per * sp * tp == rows_total:
+        return per, (lambda q: q)
+    if per * sp == rows_total:
+        return per, (lambda q: q * tp)
+    raise ValueError(f"boundary tensor with {per} rows a chip for a {rows_total}-row chunk on {sp}x{tp}")
+
+
+def slice_copy(t, positions, start, sp, tp, rows_total):
+    """P_ZC_S3_SLICE (pfrate 12-01): device copies of only the 32-aligned local row ranges that hold ``positions`` (one ttnn.slice per distinct range; a slice
+    runs on every chip, the read takes the owning chip) instead of a clone of the whole chunk tensor -> {"per", "parts": [(tensor, lo, [(p, chip, i)])]}.
+    own_rows_sliced() reads them: the rows are the same bytes as own_rows() of the full tensor, the host read is ~rows/per of it."""
+    import ttnn
+
+    per, chip_of = _chip_map(t, start, sp, tp, rows_total)
+    shape = list(ttnn.get_device_tensors(t)[0].shape)
+    rng = {}
+    for p in positions:
+        q, i = divmod(p - start, per)
+        rng.setdefault(q, []).append((p, chip_of(q), i))
+    by_range = {}
+    for q, lst in rng.items():
+        lo = min(i for _p, _c, i in lst) // 32 * 32
+        hi = min(per, -(-(max(i for _p, _c, i in lst) + 1) // 32) * 32)
+        by_range.setdefault((lo, hi), []).extend(lst)
+    parts = []
+    for (lo, hi), lst in sorted(by_range.items()):
+        b, e = [0] * len(shape), list(shape)
+        b[-2], e[-2] = lo, hi
+        parts.append((ttnn.slice(t, b, e, memory_config=ttnn.DRAM_MEMORY_CONFIG), lo, lst))
+    return {"per": per, "parts": parts}
+
+
+def own_rows_sliced(sc, positions):
+    """rows at ``positions`` from slice_copy()'s parts (one read per (part, chip)); frees the parts"""
+    import torch
+    import ttnn
+
+    out = {}
+    for tt_, lo, lst in sc["parts"]:
+        devs = ttnn.get_device_tensors(tt_)
+        by_chip = {}
+        for p, c, i in lst:
+            by_chip.setdefault(c, []).append((p, i))
+        for c, pl in by_chip.items():
+            a = ttnn.to_torch(devs[c]).float()
+            a = a.reshape(-1, a.shape[-1])
+            for p, i in pl:
+                out[p] = a[i - lo]
+        ttnn.deallocate(tt_)
+    return torch.stack([out[p] for p in positions])
+
+
+def _read(c, positions, start, sp, tp, rows_total):
+    """a pending copy -> rows (a slice_copy dict or a whole-tensor clone)"""
+    if isinstance(c, dict):
+        return own_rows_sliced(c, positions)
+    out = own_rows(c, positions, start, sp, tp, rows_total)
+    _ttnn().deallocate(c)
+    return out
+
+
+def _slice():
+    import os as _os
+
+    return _os.environ.get("P_ZC_S3_SLICE", "0") == "1"
+
+
 def row_split_row(t, p, start, sp, tp, rows_total):
     """one row of a row-split, TP-replicated tensor ([.., S/SP, W] on mesh row r = positions start + r*S/SP + i): read mesh column 0 of the owning row."""
     import ttnn
@@ -149,7 +221,7 @@ class S3Capture:
             if i in TAP_LAYERS and hasattr(h, "streams"):
                 pos = [p for p in range(n - TAP_ROWS, n) if s0 <= p < s0 + rows]  # (pfrate 11-30: the window positions inside THIS chunk; the rest come from an earlier chunk / the slot's previous request, merge_taps)
                 if pos and _defer() and not full(h):  # (a device copy now, the host read after the chunk: the forward never waits for the host)
-                    cap.pending.append(("tap", i, _ttnn().clone(h.streams, memory_config=_ttnn().DRAM_MEMORY_CONFIG), pos, s0, rows))
+                    cap.pending.append(("tap", i, slice_copy(h.streams, pos, s0, cap.sp, cap.tp, rows) if _slice() else _ttnn().clone(h.streams, memory_config=_ttnn().DRAM_MEMORY_CONFIG), pos, s0, rows))
                 elif pos:
                     x = own_rows(h.streams, pos, s0, cap.sp, cap.tp, rows)  # [len(pos), 4H]
                     xm = x.reshape(len(pos), HC, HIDDEN).mean(dim=1)
@@ -162,7 +234,10 @@ class S3Capture:
             out = orig_layer(i, h, start, st, end=end)
             if i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows and _defer() and not full(out):
                 tt_ = _ttnn()
-                cap.pending.append(("head", tt_.clone(out.streams, memory_config=tt_.DRAM_MEMORY_CONFIG), tt_.clone(out.pre, memory_config=tt_.DRAM_MEMORY_CONFIG), n, s0, rows))
+                if _slice():
+                    cap.pending.append(("head", slice_copy(out.streams, [n - 1], s0, cap.sp, cap.tp, rows), slice_copy(out.pre, [n - 1], s0, cap.sp, cap.tp, rows), n, s0, rows))
+                else:
+                    cap.pending.append(("head", tt_.clone(out.streams, memory_config=tt_.DRAM_MEMORY_CONFIG), tt_.clone(out.pre, memory_config=tt_.DRAM_MEMORY_CONFIG), n, s0, rows))
             elif i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows:
                 x = own_rows(out.streams, [n - 1], s0, cap.sp, cap.tp, rows)[0].reshape(HC, HIDDEN)
                 p = own_rows(out.pre, [n - 1], s0, cap.sp, cap.tp, rows)[0][:HC]
@@ -181,7 +256,7 @@ class S3Capture:
                 n, s0, rows = cap.armed
                 if _defer() and not full(p) and not (_os_env("P_ZC_S3_VERIFY") == "1" and cap.prev_verified < len(PREVCS_LAYERS)):
                     tt_ = _ttnn()
-                    cap.pending.append(("prev", cap.cur_layer, tt_.clone(p, memory_config=tt_.DRAM_MEMORY_CONFIG), n, s0, rows))
+                    cap.pending.append(("prev", cap.cur_layer, slice_copy(p, [n - 1], s0, cap.sp, cap.tp, rows) if _slice() else tt_.clone(p, memory_config=tt_.DRAM_MEMORY_CONFIG), n, s0, rows))
                     return orig_pool(self_c, p)
                 cap.res.setdefault("prevcs", {})[cap.cur_layer] = own_rows(p, [n - 1], s0, cap.sp, cap.tp, rows)[0][:1024]
                 if full(p) or (_os_env("P_ZC_S3_VERIFY") == "1" and cap.prev_verified < len(PREVCS_LAYERS)):  # the model's own host path for row-split tensors (tt/layout.row_split_to_host)
@@ -203,7 +278,7 @@ class S3Capture:
             self.res = {}
             if self.pending:  # (copies of a request that never reached take(), e.g. a failed one)
                 for e in self.pending:
-                    for x in e[1:]:
+                    for x in [y for z in e[1:] for y in ([t_ for t_, _lo, _l in z["parts"]] if isinstance(z, dict) else [z])]:
                         if hasattr(x, "shape") and not isinstance(x, (list, tuple)):
                             try:
                                 _ttnn().deallocate(x)
@@ -214,24 +289,19 @@ class S3Capture:
     def take(self):
         """the captured S3 rows; deferred copies are read here (after the chunk: the device runs the copies in order, one wait at the end)"""
         if self.pending:
-            tt_ = _ttnn()
             for e in self.pending:
                 if e[0] == "tap":
                     _, i, c, pos, s0, rows = e
-                    xm = own_rows(c, pos, s0, self.sp, self.tp, rows).reshape(len(pos), HC, HIDDEN).mean(dim=1)
+                    xm = _read(c, pos, s0, self.sp, self.tp, rows).reshape(len(pos), HC, HIDDEN).mean(dim=1)
                     self.res.setdefault("tap_parts", {}).setdefault(i, []).append((pos, xm))
                     if len(pos) == TAP_ROWS:
                         self.res.setdefault("taps", {})[i] = xm
-                    tt_.deallocate(c)
                 elif e[0] == "head":
                     _, cs, cp, n, s0, rows = e
-                    self.res["headin"] = (own_rows(cs, [n - 1], s0, self.sp, self.tp, rows)[0].reshape(HC, HIDDEN), own_rows(cp, [n - 1], s0, self.sp, self.tp, rows)[0][:HC])
-                    tt_.deallocate(cs)
-                    tt_.deallocate(cp)
+                    self.res["headin"] = (_read(cs, [n - 1], s0, self.sp, self.tp, rows)[0].reshape(HC, HIDDEN), _read(cp, [n - 1], s0, self.sp, self.tp, rows)[0][:HC])
                 elif e[0] == "prev":
                     _, L, c, n, s0, rows = e
-                    self.res.setdefault("prevcs", {})[L] = own_rows(c, [n - 1], s0, self.sp, self.tp, rows)[0][:1024]
-                    tt_.deallocate(c)
+                    self.res.setdefault("prevcs", {})[L] = _read(c, [n - 1], s0, self.sp, self.tp, rows)[0][:1024]
             self.pending = []
         r, self.armed = self.res, None
         return r
