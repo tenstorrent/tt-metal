@@ -30,7 +30,9 @@ def expected(seed, rows):
 
 
 @pytest.mark.parametrize("mesh_device,device_params,cores,rows,repeats", [
-    pytest.param((1, 1), dict(trace_region_size=16*1024*1024), 1, 65536, 1, id="smoke-1chip-1core"),
+    pytest.param((1, 1), dict(trace_region_size=16*1024*1024,
+        dispatch_core_type=ttnn.DispatchCoreType.WORKER),
+        1, 65536, 1, id="smoke-1chip-1core"),
     *[pytest.param((8, 4), torus_xy_device_params(
         fabric_payload_size=moe_fabric_payload(GLM53Config), trace_region_size=16*1024*1024),
         n, ROWS, 32, id=f"galaxy-{n}cores",

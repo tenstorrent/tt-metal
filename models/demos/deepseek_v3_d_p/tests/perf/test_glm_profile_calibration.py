@@ -31,7 +31,10 @@ def test_glm_s0_all_chip_trace(mesh_device, device_params):
 
 
 @pytest.mark.parametrize("mesh_device,device_params", [pytest.param(
-    (1,1),dict(trace_region_size=8*1024*1024),id="ird-1chip")],
+    # N300 defaults to ETH dispatch, which cannot host the RT profiler.
+    # Match the pin's RT plumbing workloads and retain this geometry in baseline.
+    (1,1),dict(trace_region_size=8*1024*1024,
+               dispatch_core_type=ttnn.DispatchCoreType.WORKER),id="ird-1chip")],
     indirect=["mesh_device","device_params"])
 def test_glm_ird_trace_smoke(mesh_device, device_params):
     """One-chip plumbing only; does not establish Galaxy coverage or fabric health."""
