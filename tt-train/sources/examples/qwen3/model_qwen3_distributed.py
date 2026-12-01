@@ -143,9 +143,8 @@ class ColumnParallelLinear(AbstractModuleBase):
             self.col_bias = Parameter(make_sharded_zeros((1, 1, 1, out_features), 3, shard_dim))
         else:
             self.col_bias = None
-        # A fused weight ([K | V]) is laid out per TP shard, so its global row order depends on the TP size; the
-        # global segment sizes let ttml.distributed_checkpointing reshard it across TP sizes (and check them when it
-        # plans a checkpoint).
+        # A fused weight's rows run per TP shard (see kv_proj below), so their global order depends on the TP size;
+        # the global segment sizes let ttml.distributed_checkpointing reshard it across TP sizes.
         if fused_segments is not None:
             fused_segments = tuple(int(s) for s in fused_segments)
             self.weight.checkpoint_layout = {"fused": (2, fused_segments)}
@@ -471,9 +470,9 @@ class DistributedQwen3ForCausalLM(AbstractModuleBase):
             has_bias=False,
             shard_dim=shard_dim,
         )
-        # Tied to the embedding, the head is padded to a multiple of 32 * tp_size rows, so its padded extent depends on
-        # the TP size and the logical row count lets checkpoints reshard across it. Untied it is not padded, and the
-        # declaration is a no-op.
+        # Its rows are padded to a TP-dependent count: to 32 * tp_size when tied to the embedding, and untied, built
+        # under empty_init, to whole tiles per shard (vocab 151936 at TP 8: 152064 rows). The logical row count lets
+        # checkpoints reshard across TP sizes.
         self.lm_head.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         self.model = DistributedQwen3Model(
