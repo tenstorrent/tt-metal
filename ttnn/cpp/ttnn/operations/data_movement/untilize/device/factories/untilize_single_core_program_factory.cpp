@@ -159,7 +159,8 @@ ttnn::device_operation::ProgramArtifacts UntilizeSingleCoreProgramFactory::creat
         .dfb_bindings =
             {DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
              DFBBinding{.dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
-        .compile_time_args = {{"per_core_block_cnt", num_blocks}, {"per_core_block_tile_cnt", num_tiles_per_block}},
+        .compile_time_args = {{"per_core_block_tile_cnt", num_tiles_per_block}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         .hw_config = std::move(compute_cfg),
     };
 
@@ -180,6 +181,9 @@ ttnn::device_operation::ProgramArtifacts UntilizeSingleCoreProgramFactory::creat
         KernelRunArgs{
             .kernel = READER,
             .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"num_tiles", num_tiles}, {"start_id", 0u}})},
+        KernelRunArgs{
+            .kernel = COMPUTE,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"per_core_block_cnt", num_blocks}})},
     };
     run_args.tensor_args = {
         {INPUT, TensorArgument{a.mesh_tensor()}},
