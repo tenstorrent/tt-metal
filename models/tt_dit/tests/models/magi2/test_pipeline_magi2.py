@@ -42,7 +42,8 @@ PROMPT = "A red fox walking through fresh snow in a pine forest, soft morning li
 # MAGI-2 on GPU, stage 3); 30 is the Wan2.2 text-to-video floor (typical 37), low enough to only catch a broken
 # pipeline (noise, blank, static or unrelated frames).
 CLIP_FLOOR = 30.0
-WIDTH, HEIGHT, SEED = 896, 512, 42
+WIDTH, HEIGHT = 896, 512
+SEED = int(os.environ.get("MAGI2_SEED", 42))  # other seeds measure the CLIP score's spread over samples
 TEST_SECONDS, FULL_SECONDS = 1.0, 10.0
 TEXT_TOKENS = (18, 429)  # PROMPT and NEGATIVE_PROMPT token counts (job 246747)
 
