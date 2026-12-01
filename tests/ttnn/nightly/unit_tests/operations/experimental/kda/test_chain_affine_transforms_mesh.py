@@ -10,7 +10,8 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_accurate, make_actual_start
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import initial_state
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.sequence_parallel_test_utils import (
     assert_immutable,

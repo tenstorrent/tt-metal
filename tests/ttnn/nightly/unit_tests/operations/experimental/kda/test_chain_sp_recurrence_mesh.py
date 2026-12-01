@@ -12,7 +12,8 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_accurate, make_actual_start
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import (
     device_protocol,
     group_summary_nd_sharded,
@@ -170,13 +171,20 @@ def test_sp_summary_prefix_and_scan(mesh_device: ttnn.MeshDevice, axis: int, gro
                                 got_summaries[part][shard][folded].float(),
                                 name=f"SP summary rank={rank} group={group} part={part}",
                                 nrmse_threshold=0.007,
+                                pcc_threshold=0.999,
                             )
                     if 0 < inside < chunks:
                         a, b, tail_a, tail_b = [parts[shard][folded].float() for parts in got_summaries]
                         full_a, full_b = compositions[folded]
-                        assert_accurate(full_a, tail_a @ a, name="summary composition A", nrmse_threshold=0.004)
                         assert_accurate(
-                            full_b, tail_a @ b + tail_b, name="summary composition B", nrmse_threshold=0.005
+                            full_a, tail_a @ a, name="summary composition A", nrmse_threshold=0.004, pcc_threshold=0.999
+                        )
+                        assert_accurate(
+                            full_b,
+                            tail_a @ b + tail_b,
+                            name="summary composition B",
+                            nrmse_threshold=0.005,
+                            pcc_threshold=0.999,
                         )
             for expected, actual, name in (
                 (torch.cat(expected_entries), got_entries, "entries"),
@@ -188,6 +196,7 @@ def test_sp_summary_prefix_and_scan(mesh_device: ttnn.MeshDevice, axis: int, gro
                     actual,
                     name=f"SP {name} rank={rank} actual_start={actual_start_value}",
                     nrmse_threshold=0.015,
+                    pcc_threshold=0.999,
                 )
         assert_immutable(owned, before)
         current = [*owned, summaries, entries, output, final]

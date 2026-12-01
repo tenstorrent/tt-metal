@@ -6,7 +6,7 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_bit_identical
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 
 pytestmark = run_for_blackhole()
 
@@ -205,10 +205,11 @@ def test_padding_unaligned_end_ignores_padding_values(device):
                 ttnn.deallocate(source)
                 ttnn.execute_trace(device, trace, cq_id=0, blocking=True)
                 for name, tensor in observed.items():
-                    assert_bit_identical(
+                    assert_equal(
                         expected[name],
                         comparable(name, tensor, length),
                         name=f"length={length} fill={fill_name} {name}",
+                        bitwise=True,
                     )
     finally:
         ttnn.release_trace(device, trace)

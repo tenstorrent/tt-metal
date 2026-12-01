@@ -11,7 +11,8 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_accurate, make_actual_start
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import (
     device_protocol,
     host_protocol,
@@ -77,7 +78,11 @@ def test_sp_rectangular_recurrent_reset(mesh_device, axis, key_dim, value_dim):
                 )
                 for golden, got in zip(expected, (got_output, got_state), strict=True):
                     assert_accurate(
-                        golden, got, name=f"rectangular reset rank={first_rank} split={split}", nrmse_threshold=0.007
+                        golden,
+                        got,
+                        name=f"rectangular reset rank={first_rank} split={split}",
+                        nrmse_threshold=0.007,
+                        pcc_threshold=0.999,
                     )
             for tensor in (actual_start, output, state):
                 ttnn.deallocate(tensor)

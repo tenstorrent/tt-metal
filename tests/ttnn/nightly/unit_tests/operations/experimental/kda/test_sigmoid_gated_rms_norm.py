@@ -16,12 +16,8 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_wi
 from models.demos.deepseek_v3_d_p.reference.kda.ops import sigmoid_gated_rms_norm_reference
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    assert_equal,
-    collect_accuracy_and_determinism_results,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import collect_accuracy_and_determinism_results
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [
     run_for_blackhole(),
@@ -277,7 +273,7 @@ def _assert_inputs_unchanged(
     device_inputs: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor],
 ) -> None:
     for name, snapshot, tensor in zip(("input", "gate", "weight"), before, device_inputs, strict=True):
-        assert_bit_identical(snapshot, ttnn.to_torch(tensor), name=f"{name} immutability")
+        assert_equal(snapshot, ttnn.to_torch(tensor), name=f"{name} immutability", bitwise=True)
 
 
 @pytest.mark.parametrize("input_dtype", [ttnn.float32, ttnn.bfloat16], ids=["fp32-input", "bf16-input"])
@@ -503,7 +499,7 @@ def test_sigmoid_gated_rms_norm_default_compute_config_matches_explicit_defaults
     )
     explicit = ttnn.to_torch(_run(input_tt, gate_tt, weight_tt, compute_kernel_config=explicit_config))
     assert device.num_program_cache_entries() == entries
-    assert_bit_identical(implicit, explicit, name="implicit vs explicit production compute defaults")
+    assert_equal(implicit, explicit, name="implicit vs explicit production compute defaults", bitwise=True)
 
 
 def test_sigmoid_gated_rms_norm_exact_math_changes_program_and_output(
@@ -568,7 +564,7 @@ def test_sigmoid_gated_rms_norm_gate_column_offset_matches_sliced_gate(
     wide_tt = _to_device(wide, device, dtype=ttnn.bfloat16)
     expected = _run(input_tt, gate_tt, weight_tt)
     actual = _run(input_tt, wide_tt, weight_tt, gate_column_offset=gate_column_offset)
-    assert_bit_identical(ttnn.to_torch(expected), ttnn.to_torch(actual), name="gate_column_offset")
+    assert_equal(ttnn.to_torch(expected), ttnn.to_torch(actual), name="gate_column_offset", bitwise=True)
 
 
 @pytest.mark.parametrize(

@@ -17,7 +17,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     pack_summary,
     summary_oracle,
 )
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_accurate, assert_bit_identical
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = run_for_blackhole()
 
@@ -55,7 +55,7 @@ def _assert_slots(
             name = f"{context} group={group} slot={slot}"
             actual = summaries[slot, folded_head]
             if begin >= end:
-                assert_bit_identical(identity, actual.bfloat16(), name=f"{name} identity")
+                assert_equal(identity, actual.bfloat16(), name=f"{name} identity", bitwise=True)
                 continue
             key = (folded_head, begin, end)
             if key not in oracles:
@@ -205,10 +205,11 @@ def test_chronology_summaries_clipped_intervals_single_capture(
                     group_begin = (folded_head % groups) * _CHUNKS_PER_GROUP
                     for slot, (begin, end) in enumerate(segments):
                         if max(begin, group_begin) < min(end, group_begin + _CHUNKS_PER_GROUP):
-                            assert_bit_identical(
+                            assert_equal(
                                 filled_host[slot, folded_head],
                                 unfilled_host[slot, folded_head],
                                 name=f"{context} init=False defined slot={slot} head={folded_head}",
+                                bitwise=True,
                             )
     finally:
         ttnn.release_trace(device, trace)
