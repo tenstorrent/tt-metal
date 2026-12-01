@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -33,9 +33,7 @@ sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
 from tiers import (
-    BUSBAR_STEPS,
     DEPRECATED_TIER_ALIASES,
-    STEPS,
     TIERS,
     Step,
     parts_plan,
@@ -169,7 +167,8 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual(stage_config("{}"), {})
 
     def test_busbar_parts_takes_a_mode_or_its_knobs(self):
-        self.assertEqual(stage_config('{"busbar_parts": "plain"}')["busbar_steps"], parts_plan("plain"))
+        for mode in ("smoke", "plain", "full"):
+            self.assertEqual(stage_config('{"busbar_parts": "%s"}' % mode), {"busbar_steps": parts_plan(mode)})
         cfg = stage_config('{"busbar_parts": {"mode": "full", "heavy_s": 90, "order": "heavy,pv"}}')
         self.assertEqual(cfg["busbar_steps"], parts_plan("full", heavy_s=90, order="heavy,pv"))
         for bad in (
@@ -180,9 +179,69 @@ class TestStageConfig(unittest.TestCase):
         ):
             with self.subTest(bad), self.assertRaises(ValueError):
                 stage_config(bad)
+        cfg = stage_config(
+            '{"busbar_steps": [{"name": "p", "quiet_s": 0, "load": "part", "load_s": 5, "argv": ["chunk_load.py", "-x"]}]}'
+        )
+        self.assertEqual(cfg["busbar_steps"], (Step("p", 0, "part", 5, argv=("chunk_load.py", "-x")),))
         # the shape knob needs galaxy/drop_shapes.py, which ships beside chunk_load.py
         shaped = stage_config('{"busbar_parts": {"mode": "plain", "shape": "h3-replay", "trays": "2"}}')
         self.assertIn("--shape", [a for st in shaped["busbar_steps"] for a in st.argv])
+
+    def test_galaxy_dir_names_the_part_programs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):  # its programs are not there
+                stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": "plain"}}')
+            for f in ("ub0_repro.py", "chunk_load.py", "exalens_probe.py", "drop_shapes.py"):
+                (Path(tmp) / f).write_text("")
+            with self.assertRaises(ValueError):  # no readback programs
+                stage_config(f'{{"galaxy_dir": "{tmp}"}}')
+            for f in ("chunk_sched.py", "numeric_report.py"):
+                (Path(tmp) / f).write_text("")
+            parts = '{"mode": "plain", "shape": "h3-replay", "trays": "2"}'
+            cfg = stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": {parts}}}')
+            self.assertEqual(cfg["galaxy_dir"], str(Path(tmp).resolve()))
+            self.assertIn("--shape", cfg["busbar_steps"][0].argv + cfg["busbar_steps"][1].argv)
+            cwd = os.getcwd()
+            try:  # a relative dir is made absolute: the parts run from tt_metal, not from here
+                os.chdir(Path(tmp).parent)
+                rel = stage_config(f'{{"galaxy_dir": "{Path(tmp).name}"}}')["galaxy_dir"]
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(rel, str(Path(tmp).resolve()))
+        for bad in ('{"galaxy_dir": 1}', '{"galaxy_dir": "/no/such/dir"}'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+
+    def test_bad_parts_are_refused(self):
+        part = '{"name": "p", "quiet_s": 0, "load": "%s", "load_s": 5, "argv": %s}'
+        for bad in (
+            '{"busbar_parts": "sustained"}',
+            '{"busbar_parts": 3}',
+            '{"busbar_parts": ["plain"]}',
+            '{"busbar_parts": "plain", "busbar_steps": [%s]}' % (part % ("part", '["chunk_load.py"]')),
+            '{"busbar_steps": [%s]}' % (part % ("part", "[]")),
+            '{"busbar_steps": [%s]}' % (part % ("part", '["no_such.py"]')),
+            '{"busbar_steps": [%s]}' % (part % ("part", '["../tiers.py"]')),
+            '{"busbar_steps": [%s]}' % (part % ("part", '["chunk_load.py", 3]')),
+            '{"busbar_steps": [%s]}' % (part % ("didt", '["chunk_load.py"]')),
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+
+    def test_a_bad_knob_or_order_is_refused(self):
+        for bad in (
+            {"heavy_s": -1},
+            {"chunks": 2},
+            {"nope": 1},
+            {"order": "qb,qb"},
+            {"order": "a-b"},
+            {"trays": "5"},
+            {"shape": "h3-replay"},
+            {"order": "pv", "hook_s": {"PV": 240}},  # a typo would make pv a 0 s step
+            {"hook_s": {"pv": 240}},
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                parts_plan("plain", **bad)
 
     def test_start_clear_faults_is_a_flag_and_hook_captures_is_gone(self):
         self.assertIs(stage_config('{"start_clear_faults": true}')["start_clear_faults"], True)
@@ -240,14 +299,6 @@ class TestStageConfig(unittest.TestCase):
             run_weekly(stage_config={"end_dbi_wall_s": 3})
         phase, cfg = end_open.call_args.args[2], end_open.call_args.args[1]
         self.assertEqual((phase.name, cfg["end_dbi_wall_s"]), ("post_test_reset", 3))
-
-    def test_busbar_parts_selects_a_mode_of_the_galaxy_parts(self):
-        for mode in ("smoke", "plain", "full"):
-            self.assertEqual(stage_config('{"busbar_parts": "%s"}' % mode), {"busbar_steps": parts_plan(mode)})
-        cfg = stage_config(
-            '{"busbar_steps": [{"name": "p", "quiet_s": 0, "load": "part", "load_s": 5, "argv": ["chunk_load.py", "-x"]}]}'
-        )
-        self.assertEqual(cfg["busbar_steps"], (Step("p", 0, "part", 5, argv=("chunk_load.py", "-x")),))
 
     def test_unknown_keys_and_bad_values_are_refused(self):
         step = '{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}'

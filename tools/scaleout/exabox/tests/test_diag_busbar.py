@@ -27,7 +27,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
-from diag import busbar, captures, common, sensors, xchip  # noqa: E402
+from diag import busbar, captures, sensors, xchip  # noqa: E402
 from diag.galaxy import expected_bdf, format_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import ROWS, verdict_lines  # noqa: E402
@@ -190,7 +190,7 @@ class TestPartRunner(PartCase):
     def test_the_readback_lines_join_the_log_and_can_fail_the_step(self):
         step = self.prog("prog.py", "print('ok')")
         lines = ["QUIET FAIL tray 3: chip(s) not at idle clock", "NUMERIC PASS tray 1"]
-        with mock.patch.object(busbar, "readback_lines", lambda argv, out, gdir=None: lines) as rb:
+        with mock.patch.object(busbar, "readback_lines", lambda argv, out, gdir=None: lines):
             _, by = self.run_stage((step,))
         self.assertEqual(by["busbar_p1"].status, FAIL)
         self.assertIn("QUIET FAIL tray 3", by["busbar_p1"].details)
@@ -304,19 +304,21 @@ class TestStage(BusbarCase):
         self.run_stage(STEPS[:1])
         self.assertEqual((self.dir / "logs" / "busbar_burst1.log").read_text().strip(), str(self.dir))
 
-    def test_numeric_fault_fails_naming_the_chip(self):
-        self.loads["didt"] = "print('Device 5 output differs from the other chips')"
-        _, by = self.run_stage(STEPS)
-        self.assertEqual(by["busbar_numeric"].status, FAIL)
-        self.assertEqual(by["busbar_numeric"].parts, [format_bdf(BDFS[5])])
-
-    def test_numeric_fault_carries_the_stored_vdd_min(self):
+    def test_numeric_fault_fails_naming_the_chip_and_its_stored_vdd_min(self):
         chip = format_bdf(BDFS[5])
         self.vdd_min = {chip: 760, format_bdf(BDFS[6]): 700}
         self.loads["didt"] = "print('Device 5 output differs from the other chips')"
-        _, by = self.run_stage(STEPS[:1])
+        _, by = self.run_stage(STEPS)
+        self.assertEqual(by["busbar_numeric"].status, FAIL)
+        self.assertEqual(by["busbar_numeric"].parts, [chip])
         self.assertEqual(by["busbar_numeric"].data["vdd_min_mv"], {chip: 760})
         self.assertIn("vdd_min 760 mV", by["busbar_numeric"].details)
+
+    def test_stored_vdd_min_reads_each_chip(self):
+        out = f"{BDFS[0]} 760\n{BDFS[1]} 700\nno pyluwen\n"
+        done = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+        with mock.patch.object(busbar.subprocess, "run", lambda *a, **kw: done):
+            self.assertEqual(STORED_VDD_MIN(), {format_bdf(BDFS[0]): 760, format_bdf(BDFS[1]): 700})
 
     def test_hsc_trip_fails_on_its_tray(self):
         self.fake.set(2, sensors.HSC_ADDRS[0], 0x79, 0x0040)
@@ -373,6 +375,54 @@ class TestStage(BusbarCase):
                 (self.dir / "leg.json").write_text(json.dumps(leg))
                 c = self.run_stage(STEPS)[1]["busbar_reboot"]
                 self.assertEqual((c.status, c.details), want)
+
+    def test_new_sel_power_line_is_a_power_fail(self):
+        orig = busbar._after_step
+
+        def after(*a):
+            if not self.sel:
+                self.sel.append("1 | Power Supply #0x51 | Power Supply AC lost | Asserted")
+            return orig(*a)
+
+        with mock.patch.object(busbar, "_after_step", after):
+            phase, by = self.run_stage(STEPS)
+        self.assertIn("host power event during burst1 -> POWER", by["busbar_reboot"].details)
+        self.assertEqual([c.name for c in phase.checks].count("busbar_reboot"), 1)
+
+    def test_sigterm_stops_the_load_cleanly(self):
+        self.loads["didt"] = "import time; time.sleep(60)"
+        got = []
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        outer = lambda *_: got.append(1)  # noqa: E731 - the runner's own handler
+        signal.signal(signal.SIGTERM, outer)
+        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.daemon = True
+        self.addCleanup(timer.cancel)
+        timer.start()
+        t0 = time.monotonic()
+        _, by = self.run_stage(STEPS)
+        self.assertLess(time.monotonic() - t0, 30)
+        self.assertEqual(by["busbar_burst1"].details, "stopped by SIGTERM at burst1")
+        self.assertIs(signal.getsignal(signal.SIGTERM), outer)
+        self.assertEqual(got, [1])  # passed on once the load is stopped
+
+    def test_after_says_stopped_for_a_sigterm_in_the_quiet_or_the_load(self):
+        self.loads["didt"] = "import time; time.sleep(60)"
+        hook = self.dir / "hook.sh"
+        hook.write_text(f'#!/bin/sh\necho "$1 $2 $3" >> {self.dir}/hook.log\n')
+        hook.chmod(0o755)
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        for quiet_s in (60, 0):  # stopped in the step's quiet, then in its load
+            with self.subTest(quiet_s=quiet_s):
+                (self.dir / "hook.log").unlink(missing_ok=True)
+                timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+                timer.daemon = True
+                self.addCleanup(timer.cancel)
+                timer.start()
+                self.run_stage((Step("burst1", quiet_s, "didt", 1), STEPS[1]), hook=str(hook))
+                events = (self.dir / "hook.log").read_text().splitlines()
+                self.assertEqual(events, ["before burst1 -", "after burst1 stopped"])
 
     def test_quiet_clock_cap_names_the_chips(self):
         (self.sys / "class" / "tenstorrent" / "tenstorrent!2" / "tt_aiclk").write_text("1350\n")
@@ -434,23 +484,6 @@ class TestStage(BusbarCase):
         with self.assertRaises(ValueError):
             busbar.call_hook("true", "stage-done", "x", "-", self.dir, False)
         self.assertEqual(busbar.call_hook("true", "stage-end", "x", PASS, self.dir, False), 0)
-
-    def test_sigterm_stops_the_load_cleanly(self):
-        self.loads["didt"] = "import time; time.sleep(60)"
-        got = []
-        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
-        outer = lambda *_: got.append(1)  # noqa: E731 - the runner's own handler
-        signal.signal(signal.SIGTERM, outer)
-        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
-        timer.daemon = True
-        self.addCleanup(timer.cancel)
-        timer.start()
-        t0 = time.monotonic()
-        _, by = self.run_stage(STEPS)
-        self.assertLess(time.monotonic() - t0, 30)
-        self.assertEqual(by["busbar_burst1"].details, "stopped by SIGTERM at burst1")
-        self.assertIs(signal.getsignal(signal.SIGTERM), outer)
-        self.assertEqual(got, [1])  # passed on once the load is stopped
 
     def test_numeric_pinpoint_returns_only_its_pinpoint_lines(self):
         run = mock.Mock(stdout="noise\nNUMERIC-PINPOINT 0000:46:00.0 tray 1 component=dram hits 3/5 (x)\n")

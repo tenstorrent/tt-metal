@@ -233,6 +233,13 @@ class TestRunLinks(unittest.TestCase):
         self.assertEqual(checks[LINKS_SWEEP].status, FAIL)
         self.assertEqual(len(run.started), 12)
 
+    def test_chips_still_missing_after_the_reset_end_the_sweep(self):
+        checks, _, run = self.run_stage({"01:00.0-02:00.0": 4}, reset=lambda: ["0000:03:00.0 (UBB1/U2)"])
+        self.assertEqual(checks[LINKS_SWEEP].status, SKIP)
+        self.assertEqual(checks[LINKS_SWEEP].parts, ["0000:03:00.0 (UBB1/U2)"])
+        self.assertIn("1 chip(s) missing after tt-smi -glx_reset", checks[LINKS_SWEEP].details)
+        self.assertEqual(len(run.started), 6)
+
     def test_a_refused_reset_gate_skips_the_sweep(self):
         def refused():
             raise SweepSkipped("reset cannot run: a job holds the device")

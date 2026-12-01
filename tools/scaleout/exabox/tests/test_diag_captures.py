@@ -482,20 +482,88 @@ class TestBricks(unittest.TestCase):
         mux = [c.split()[-1] for c in f.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x00")]
         self.assertEqual(mux[-1], "0x05")  # restored, also when the stop came mid-pass
 
-    def test_no_mux_write_without_the_flag_and_a_site_row(self):
+    def test_run_start_pass_reads_every_brick_once_idle_with_one_line_each(self):
         f = Fake(self)
-        f.run("stage-start")  # the run-start pass reads the bricks on every box; the stage passes need flag and row
-        f.calls.clear()
-        f.run("stage-start")
-        f.run("stage-end")
-        self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])  # no flag: no stage pass after the run-start one
-        site = f.d / "site.tsv"
-        site.write_text("# rows\nbrick_mux other-host why\n")
-        f.run("stage-start", brick_mux=True, site_data=str(site))
-        self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])
-        site.write_text("brick_mux * every box\n")
-        f.run("stage-start", brick_mux=True, site_data=str(site))
-        self.assertTrue([c for c in f.calls if " 0x09 0xec " in c])
+        f.regs.update({"0x09 0xec 0x01": "05", "0x09 0xc0 0x20": "16", "0x09 0xc0 0x21": "00 30"})
+        for code, text in ((0x99, "DELTA"), (0x9A, "Q54"), (0x9B, "R1"), (0x9D, "2026"), (0x9E, "SN0001")):
+            f.regs[f"0x09 0xc0 {code:#04x}"] = " ".join(f"{b:02x}" for b in [len(text), *text.encode()] + [0] * 20)
+        with mock.patch.object(captures, "log") as log:
+            f.run("run", "start", brick_mux=True)  # the run-start pass: only with the flag
+            f.run("stage-start")
+            f.run("stage-end")
+        said = [c.args[0] for c in log.call_args_list if c.args[0].startswith(("brick", "54 V", "WARNING brick"))]
+        bricks = [ln for ln in said if ln.startswith("brick U")]
+        self.assertEqual([ln.split()[1] for ln in bricks], [f"U{n}" for n in range(1, 9)])
+        self.assertIn(
+            "MFR_ID DELTA, MFR_MODEL Q54, MFR_REVISION R1, MFR_DATE 2026, MFR_SERIAL SN0001, VOUT_MODE 0x16", bricks[0]
+        )
+        self.assertIn("VOUT_COMMAND 12.0000 V", bricks[0])
+        self.assertEqual(len([ln for ln in said if ln.startswith("54 V rail at run start")]), 1)
+        self.assertEqual(len((f.d / "out" / "captures" / "brick_id.txt").read_text().splitlines()), 9)
+        self.assertEqual(len([c for c in f.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x01")]), 4)  # one pass only
+        mux = [c.split()[-1] for c in f.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x00")]
+        self.assertEqual(mux, ["0x01", "0x05", "0x02", "0x05", "0x04", "0x05", "0x08", "0x05"])  # restored per channel
+
+    def test_run_start_pass_with_no_route_logs_one_skipped_line_and_a_missing_value_one_warning(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(captures, "log") as log:
+            captures.run_event("run", "start", "-", t, _args(ipmitool="/nonexistent/ipmitool", brick_mux=True))
+        self.assertEqual(
+            [c.args[0] for c in log.call_args_list if "brick" in c.args[0]],
+            ["brick reads skipped: /nonexistent/ipmitool not found"],
+        )
+        f = Fake(self)
+        f.regs.update(
+            {"0x09 0xec 0x01": "05", "0x09 0xc0 0x99": None, "0x09 0xc2 0x21": None, "0x09 0xc0 0x9a": "00"}
+        )  # the last: a block read that answers with a zero length
+        with mock.patch.object(captures, "log") as log:
+            f.run("run", "start", brick_mux=True)
+        said = [c.args[0] for c in log.call_args_list]
+        warn = [ln for ln in said if ln.startswith("WARNING brick reads")]
+        self.assertEqual(len(warn), 1)
+        self.assertIn("U1 bus 0x09 addr 0xc0 code 0x99", warn[0])
+        self.assertIn("U2 bus 0x09 addr 0xc2 code 0x21", warn[0])
+        self.assertIn("U1 bus 0x09 addr 0xc0 code 0x9a", warn[0])  # an empty answer is not a value
+        self.assertIn("MFR_MODEL not read", next(ln for ln in said if ln.startswith("brick U1")))
+        self.assertEqual(len([ln for ln in said if ln.startswith("brick U")]), 8)  # the run went on
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(
+            captures.Bmc, "listed", return_value=False
+        ), mock.patch.object(captures, "log") as log:
+            captures.run_event("run", "start", "-", t, _args(ipmitool=str(f.ipmi), brick_mux=True))
+        self.assertEqual(
+            [c.args[0] for c in log.call_args_list if "brick" in c.args[0]],
+            ["brick reads skipped: sudo -n -l does not list ipmitool raw 0x06 0x52 0x09 (the brick mux)"],
+        )
+        g = Fake(self)
+        g.regs["0x09 0xec 0x01"] = None  # the mux cannot be read: nothing is selected or read
+        with mock.patch.object(captures, "log") as log:
+            g.run("run", "start", brick_mux=True)
+        said = [c.args[0] for c in log.call_args_list]
+        self.assertEqual(len([ln for ln in said if ln.startswith("WARNING brick reads")]), 1)
+        self.assertIn("brick U1 at run start: MFR_* not read, Vout -", said)
+        self.assertFalse([c for c in g.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x00")])
+
+    def test_run_start_pass_stops_for_good_after_one_timed_out_read(self):
+        f = Fake(self)
+        f.regs["0x09 0xec 0x01"] = "05"
+        real = f.raw
+
+        def raw(bmc, *a, lock=True):
+            r = real(bmc, *a, lock=lock)
+            bmc.failed = "ipmitool rc 124" if a[2:4] == (0x09, 0xC0) and a[-1] == 0x20 else ""  # U1's VOUT_MODE hangs
+            return None if bmc.failed else r
+
+        with mock.patch.object(captures.Bmc, "raw", lambda b, *x, lock=True: raw(b, *x, lock=lock)), mock.patch.object(
+            captures, "log"
+        ) as log, tempfile.TemporaryDirectory() as t:
+            captures._bricks(captures.Bmc(str(f.ipmi), str(f.d / "lock")), Path(t), "at run start", _args(), idle=True)
+        self.assertEqual([c for c in f.calls if " 0x09 0xc2 " in c or " 0x09 0xc4 " in c], [])  # no later brick read
+        mux = [c.split()[-1] for c in f.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x00")]
+        self.assertEqual(mux, ["0x01", "0x05"])  # restored
+        said = [c.args[0] for c in log.call_args_list]
+        self.assertEqual(len([ln for ln in said if ln.startswith("WARNING brick reads")]), 1)
+        self.assertEqual(len([ln for ln in said if ln.startswith("brick U")]), 8)  # the unread bricks say "not read"
+        self.assertIn("brick U8 at run start: MFR_* not read, Vout -", said)
+        self.assertIn("54 V rail at run start: -", said)
 
 
 class TestEvidence(unittest.TestCase):
@@ -853,6 +921,12 @@ class TestOnceAndFlags(unittest.TestCase):
         f.run("stage-start", site_data=str(site))
         f.run("stage-end", site_data=str(site))
         self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])
+        other = f.d / "other.tsv"
+        other.write_text("# rows\nbrick_mux other-host why\n")
+        f.run("stage-start", brick_mux=True, site_data=str(other))
+        self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])  # a row for another host does not count
+        f.run("stage-start", brick_mux=True, site_data=str(site))
+        self.assertTrue([c for c in f.calls if " 0x09 0xec " in c])
         for kw, want in (
             ({"site_data": str(site)}, False),
             ({"brick_mux": True}, False),
@@ -862,6 +936,28 @@ class TestOnceAndFlags(unittest.TestCase):
             with f.raw_patch(), mock.patch("builtins.print"), mock.patch.object(captures, "log"):
                 captures.sample(_args(ipmitool=str(f.ipmi), i2c_lock=str(f.d / "lock"), **kw))
             self.assertEqual(bool([c for c in f.calls if " 0x09 0xec " in c]), want, kw)
+
+    def test_the_poller_child_gets_each_flag_only_from_its_own(self):
+        f = Fake(self)
+        site = f.d / "site.tsv"
+        with mock.patch.object(captures.subprocess, "Popen") as p:
+            for kw in ({}, {"site_data": str(site)}, {"hang_guard": True, "brick_mux": True, "site_data": str(site)}):
+                captures._poll_start({}, f.d, _args(**kw))
+        flags = [[x for x in c.args[0] if x in ("--hang-guard", "--brick-mux")] for c in p.call_args_list]
+        self.assertEqual(flags, [[], [], ["--hang-guard", "--brick-mux"]])
+
+    def test_poll_stop_touches_the_stop_file_and_ends_a_child_that_ignores_it(self):
+        f = Fake(self)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        st = {"poll_pid": child.pid}
+        with mock.patch.object(captures.time, "sleep"), mock.patch.object(captures, "_alive", lambda pid: True):
+            captures._poll_stop(st, f.d)
+        self.assertEqual(child.wait(10), -15)  # SIGTERM once the stop file went unseen
+        self.assertTrue((f.d / "poll.stop").exists())
+        self.assertNotIn("poll_pid", st)
+        captures._poll_stop(st, f.d)  # nothing started: nothing to do
 
     def test_clear_faults_skips_an_hsc_that_did_not_answer(self):
         f = Fake(self)

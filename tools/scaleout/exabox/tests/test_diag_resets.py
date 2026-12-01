@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import asdict
 from pathlib import Path
@@ -205,6 +206,41 @@ class TestResetLoop(unittest.TestCase):
         args = (logs / "reset_1_glx_reset.args").read_text().split()
         self.assertEqual(args, ["after", "reset_1_glx_reset", FAIL, str(logs / "reset_1_glx_reset")])
         self.assertEqual(len(self.calls), 2)  # the loop stops: no second reset of the plan
+
+    def test_a_hung_hook_times_out_and_a_missing_hook_does_not_crash(self):
+        hook = script(self.root / "slow-hook.sh", "exec sleep 5\n")
+        out = self.root / "o"
+        with mock.patch.object(common, "HOOK_TIMEOUT_S", 0.2), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(common.call_hook(hook, "after", "x", FAIL, out, False), 124)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(common.call_hook(str(self.root / "no-such-hook"), "after", "x", FAIL, out, False), 127)
+
+    def test_a_command_that_cannot_start_is_a_fail_with_the_error_in_its_log(self):
+        log = self.root / "run.log"
+        got = common.run_group([str(self.root / "no-such-bin")], {}, 5, log, threading.Event(), self.root, 1)
+        self.assertEqual(got, ("fail", None))
+        self.assertIn("no-such-bin", log.read_text())
+
+    def test_a_gate_refusing_the_second_round_stops_the_loop(self):
+        once, twice = self.root / "gate.once", self.root / "gate.twice"  # only the round-2 call is refused
+        gate = script(
+            self.aux / "gate.sh",
+            f'[ -e "{once}" ] || {{ touch "{once}"; exit 0; }}\n[ -e "{twice}" ] && exit 0\ntouch "{twice}"; echo busy; exit 1\n',
+        )
+        taken, phases = [], []
+        with mock.patch.object(resets, "take_snapshot", lambda *a: taken.append(a)), mock.patch.object(
+            resets, "validate_snapshot", lambda *a: None
+        ), mock.patch.object(resets, "print_phase_summary"):
+            phase = self._loop(
+                ("-glx_reset", "-glx_reset"),
+                on_reset=lambda: drop_tray(self.root, "c"),
+                gate=gate,
+                snapshot_out=self.root / "snap",
+                post_reset_phases=phases,
+            )
+        self.assertEqual([c.status for c in phase.checks], [FAIL, SKIP])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual((taken, phases), ([], []))  # the refused round ends the loop before the snapshot
 
 
 class TestPostTestResetOk(unittest.TestCase):

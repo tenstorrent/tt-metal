@@ -183,6 +183,28 @@ class TestTrayPower(SensorCase):
         self.assertEqual((tp.status, tp.cause), (FAIL, "POWER-DOWNSTREAM"))
         self.assertIn("VR power-good 0xf7", causes[1][1])
 
+    def test_no_route_is_one_skipped_row(self):
+        real = os.environ["HSC_I2C_LOCK"]
+        cases = [  # stderr of the failing call, lock path (None: the real one), hold the lock, SKIP details, calls sent
+            ("sudo: a password is required\n", None, False, "skipped: no root, and sudo -n ipmitool was refused", 1),
+            ("Could not open device at /dev/ipmi0\n", None, False, "skipped: no BMC device", 1),
+            ("", "/nonexistent-dir/i2c.lock", False, "skipped: cannot open the I2C lock /nonexistent-dir/i2c.lock", 0),
+            ("", None, True, "skipped: I2C lock busy after 0.1 s", 0),
+        ]
+        for refuse, lock, hold, details, calls in cases:
+            with self.subTest(details), contextlib.ExitStack() as stack:
+                self.fake.refuse = refuse
+                before = self.power() if hold else None  # a good first read, then the lock goes
+                self.fake.calls = []
+                stack.enter_context(mock.patch.object(sensors, "LOCK_WAIT_S", 0.1))
+                stack.enter_context(mock.patch.dict(os.environ, {"HSC_I2C_LOCK": lock or real}))
+                if hold:
+                    fcntl.flock(stack.enter_context(open(real, "a")), fcntl.LOCK_EX)
+                (tp,), rest, causes = self.judge(before)
+                self.assertEqual(tp.status, SKIP)
+                self.assertTrue(tp.details.startswith(details), tp.details)
+                self.assertEqual((len(self.fake.calls), causes, rest), (calls, {}, {}))
+
 
 class TestLostTrayCause(SensorCase):
     @staticmethod

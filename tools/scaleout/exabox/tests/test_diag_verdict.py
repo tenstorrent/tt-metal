@@ -301,6 +301,29 @@ class TestVerdict(unittest.TestCase):
         self.assertTrue(lines[0].endswith(" | 0000:44:00.0 (UBB2/U4) | stage triage"), lines[0])
         self.assertIn("reseat UBB2's host PCIe cable;", lines[1])
 
+    def test_triage_names_the_chip_behind_a_root_port_it_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            found = {
+                "checks": [{"name": "bridge_aer", "status": "WARN", "details": "bridge 0000:40:01.4: 1 correctable"}]
+            }
+            (d / "device_side.sh").write_text(f"echo '{json.dumps(found)}' > \"$2\"\n")
+            phase = Phase(name="triage")
+            with mock.patch.object(triage, "chip_root_ports", lambda: {"0000:44:00.0": "0000:40:01.4"}):
+                triage.run_triage(d, ("device_side",), phase, False, d / "logs", False)
+        (bridge,) = [c for c in phase.checks if "0000:40:01.4" in c.details]
+        self.assertEqual(bridge.parts, ["0000:44:00.0 (UBB2/U4)"])
+
+    def test_a_test_that_did_not_run_names_no_fault_or_part(self):
+        for status in (FAIL, WARN):
+            c = check("gddr_full", status, "not run: skipped: no DRAM filter=x passed=0 failed=0 skipped=1", ip="gddr")
+            lines = verdict_lines(report(phase("tests", c)))
+            fault = (
+                f"Fault 1: {status} gddr_full: not run: skipped: no DRAM filter=x passed=0 failed=0 skipped=1 | host"
+                " | stage tests"
+            )
+            self.assertEqual(lines[:2], [fault, "  Repair: see the check's details and its log"])
+
 
 class TestTrays(unittest.TestCase):
     """The per-tray lines, the stage per fault, the cap and the INCOMPLETE reasons."""
@@ -408,6 +431,21 @@ class TestCauses(unittest.TestCase):
         rep = report(phase("tray_power", power or self.OK), phase("snapshot", *checks))
         attribute_causes(rep, trip or {})
         return verdict_lines(rep)
+
+    def test_a_whole_tray_gone_with_its_power_good_is_pcie_link(self):
+        lines = self.causes(check("pcie_enum_count", parts=self.TRAY3))
+        self.assertIn("  Cause: PCIE/LINK", lines)
+        self.assertEqual(lines[-2], "Final verdict: FAIL: 1 fault(s) (PCIE/LINK 1)")
+
+    def test_one_chip_gone_with_its_tray_up_is_chip_board(self):
+        lines = self.causes(check("pcie_enum_count", parts=[CHIP]))
+        self.assertIn("  Cause: CHIP/BOARD", lines)
+        self.assertIn("replace UBB2's board", lines[-1])
+
+    def test_a_reset_loss_with_a_power_downstream_cause_is_the_power_good_row(self):
+        self.assertEqual(row_of(asdict(check(RECOUNT + "_1", cause="POWER-DOWNSTREAM", parts=[CHIP])))[0], "F07")
+        self.assertEqual(row_of(asdict(check(RECOUNT + "_1", cause="CHIP/BOARD", parts=[CHIP])))[0], "F06")
+        self.assertEqual(row_of(asdict(check(RECOUNT + "_1", cause="PCIE/LINK", parts=self.TRAY3)))[0], "F06")
 
     def test_a_power_cause_wins_and_leads_the_details(self):
         cause = TrayCause("POWER", "UBB2 12 V: HSC 0x40 OFF", True, {})
