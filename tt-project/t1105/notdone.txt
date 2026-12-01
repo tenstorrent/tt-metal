@@ -12,3 +12,5 @@ The clips on the commit ltx-rt holds now: only the two reference arm clips of ea
   COMMIT); the other rows keep the commit they were rendered on.
 No host-upscaler clip was rendered here (update of 11:55 PST): task #1101's and task #1106's numbers stand beside ours instead.
 Sparse attention was not tried: every row is dense. Nothing was changed in serving, in any default or on ltx-rt.
+No measure of this task was built or checked for a repainted background on start-frame clips (the complaint relayed about 15:00 PST).
+  The two-pass seed check is parked there (update of 15:17 PST): no further device job; cell 1024 stays at its stop condition.

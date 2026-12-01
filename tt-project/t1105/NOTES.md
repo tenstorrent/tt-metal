@@ -84,12 +84,17 @@ my worktree renders from: no re-render, the table names it as the landed sha. It
 - The follow-on of cell 1344 (run 4019, `follow1105`) is still scoring VBench (17 of 30 clips at 14:20 PST, about 3 min a
   clip); it runs `table1105.py write` at its end. Do not stop, restart or edit it.
 
-## Final state at 15:30 PST (run 4033): the task is done
+## Final state at 15:25 PST (run 4033): parked by the 15:17 PST update, handed off as a proposal
 - Both detached jobs ended rc 0. `follow1105`: VBench on 30 clips ended 15:10 PST. `landed1105`: jobs 998 (r1024) and 000
   (r1344; the id the broker gave after 999) on ltx-rt tip 2c54fa19e0ee: all four reference arm clips byte-equal to the
   first renders, frames and sound. Jobs used: 983, 995, 998, 000 (4 of 6; no retry; all 600 s limit, preemptable).
-- Final table: `/home/smarton/fasth3/private/fine-noise/two-pass-seeds/TABLE.txt` (319 lines, written 15:15 PST), with
-  RULE.txt, README.txt, index.html, pairs/ (42 files), clips/, for-the-page/. Reports `report-cell-1344.txt`,
+- Update of 15:17 PST (park; relayed message id 2220: the complaint is a repainted background on start-frame clips, which
+  shimmer_p90 does not see): no further device job, no new scoring, the table written once, a proposal hand-off, the
+  bicubic hedgehog clip beside the learned one. Done with `bic1105.py` from clips on record (no render): task #1102's
+  one-request bicubic clip at 1024x768 and task #1101's two-call bicubic clip at 1344x768, each beside this task's
+  learned clip (`pairs/*.bicubic-left.learned-right.mp4`); section BICUBIC BESIDE LEARNED in the table and the page.
+- Final table: `/home/smarton/fasth3/private/fine-noise/two-pass-seeds/TABLE.txt` (338 lines, written 15:20 PST), with
+  RULE.txt, README.txt, index.html, pairs/ (46 files), clips/, for-the-page/. Reports `report-cell-1344.txt`,
   `report-cell-1024.txt` regenerated with it.
 - 1344x768, P4-672-S2-learned: 8.43 s (fits 9.3 s); keeps the gain on hedgehog and alley, NOT on ex1 (5-seed mean
   1.74x / 1.45x of dddd; seeds 1, 2, 3, 4 over 1.10x); VBench 15 pairs not worse; the look: late fast camera move on ex1

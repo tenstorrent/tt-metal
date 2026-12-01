@@ -497,6 +497,34 @@ def landed_lines():
     return L
 
 
+BIC_ROWS = {
+    1024: ("task #1102's clip: ONE request, 640x480 first pass, 4 + 2 forwards, bicubic upscale in the request", "0.022 / 0.005",
+           "its table; the first clip of its size; its second-pass sigmas are not on record", "P4-640-S2-learned", "0.017 / 0.007", "0.028 / 0.017",
+           "whole frame 0.77x, window 1.40x"),
+    1344: ("task #1101's P4-896-S2-plain: TWO calls, 896x512 first pass, 4 + 2 forwards, bicubic on the host", "0.016 / 0.006",
+           "its table", "P4-896-S2-learned", "0.014 / 0.008", "0.028 / 0.025", "whole frame 0.88x, window 1.33x"),
+}
+
+
+def bicubic_lines():
+    import bic1105 as B
+    L = ["BICUBIC BESIDE LEARNED, hedgehog seed 42 (coordinator update of 15:17 PST 12-01; the bicubic clips are earlier tasks' clips:",
+         "nothing was rendered for this)"]
+    for w, (left, pl, src, arm, pa, pd, x) in BIC_ROWS.items():
+        have = os.path.exists(f"{M.GIVE}/{B.pair_name(w)}")
+        L.append(f"  {w}x768  {B.pair_name(w)} (and .1280.mp4){'' if have else '  [NOT BUILT]'}")
+        L.append(f"    left:  {left}: shimmer_p90 {pl} ({src})")
+        L.append(f"    right: this task's {arm}, one request, learned upscaler on the device: {pa}; dddd {pd}")
+        L.append(f"    learned against bicubic: {x}; both under dddd on both numbers")
+    L += ["  Same export, size, seed, frames, prompt and shimmer window on both sides; every row dense. The sides differ in more than the",
+          "  upscale kind where named (two calls against one request; task #1102's sigmas). No one-request bicubic clip of this recipe",
+          "  exists at 1344x768, and none with a 672x384 first pass (the 5-seed arm).",
+          "  Earlier records of the bicubic kind (task #1101's table, two calls): hedgehog detail 12.76 against 8.34 for the learned clip at",
+          "  1024x768 and 11.78 against 7.59 at 1344x768; a ghost outline on its bicubic alley clips, none on the learned ones.",
+          "  No measure of this task was built or checked for a repainted background: these pairs are for the look."]
+    return L
+
+
 def landed_word(w):
     """One sentence for the report: the two reference arm clips of a size on the commit ltx-rt holds now."""
     old = M.kept()
@@ -539,7 +567,7 @@ def table():
             head.append(f"  {w}x768: not run yet")
     head.append("")
     nd = f"{HERE}/notdone.txt"
-    tail = gap_lines(cells) + [""] + landed_lines() + [""] + STATIC.splitlines() + ["", "NOT DONE"] + (
+    tail = gap_lines(cells) + [""] + landed_lines() + [""] + bicubic_lines() + [""] + STATIC.splitlines() + ["", "NOT DONE"] + (
         ["  " + ln for ln in open(nd).read().strip().splitlines()] if os.path.exists(nd) else ["  (list not written yet)"])
     text = "\n".join(L + head + body + tail) + "\n"
     open(f"{M.GIVE}/TABLE.txt.part", "w").write(text)
@@ -621,18 +649,28 @@ def page(cells):
                         if nm.startswith(a + "."):
                             links.append(f"<a href=\"{sd}/{nm}\">{e(nm[len(a) + 1:])}</a>")
                     H.append("<p>" + " | ".join(links) + "</p>")
+    import bic1105 as B
+    H.append("<h2>Bicubic upscale beside the learned upscaler, hedgehog seed 42</h2>")
+    H.append("<p class=s>Bicubic left (an earlier task's clip, nothing rendered for it), learned right (this task). Same export, size, seed, frames and prompt.</p>")
+    for w, (left, pl, src, arm, pa, pd, x) in BIC_ROWS.items():
+        if not os.path.exists(f"{M.GIVE}/{B.pair_name(w, True)}"):
+            continue
+        H.append(f"<h3>{w}x768: bicubic | {e(arm)}</h3><p class=s>{e(f'left: {left}: shimmer_p90 {pl} ({src}); right: {pa}; dddd {pd}')}</p>")
+        H.append(f"<video controls preload=none src=\"{B.pair_name(w, True)}\"></video>")
+        H.append(f"<p><a href=\"{B.pair_name(w)}\">pair at full size</a> | <a href=\"clips/{B.BIC[w][1]}.mp4\">bicubic alone</a> | <a href=\"clips/{B.BIC[w][2]}.mp4\">learned alone</a></p>")
     open(f"{M.GIVE}/index.html.part", "w").write("\n".join(H) + "\n")
     os.replace(f"{M.GIVE}/index.html.part", f"{M.GIVE}/index.html")
     R = ["Task #1105: the short two-pass recipe as ONE request with the learned latent upscaler on the device, beside dddd.",
          "", "index.html       the pairs to play, by size, scene and seed (dddd left, the arm right)",
          "TABLE.txt        every number, the verdict by the rule, the request settings, what was not done",
          "RULE.txt         the pass/miss rule, written before any clip was rendered; dated additions only",
-         "pairs/           <arm clip>.dddd-left.arm-right.mp4 (full size) and .1280.mp4 (1280 px wide), labelled, with dddd's sound",
+         "pairs/           <arm clip>.dddd-left.arm-right.mp4 (full size) and .1280.mp4 (1280 px wide), labelled, with the arm's sound;",
+         "                 <arm clip>.bicubic-left.learned-right.mp4: hedgehog seed 42, an earlier task's bicubic clip beside the learned one",
          "clips/           every clip alone (x264 veryfast crf 17, no sharpen, aac), playable on its own",
          "for-the-page/    stills per scene, seed and size: whole frames (dddd above the arm), the shimmer window, the alley's",
          "                 ghost crops (frames 120-200), full-size frames 80 and 160",
          "", "Names: d4-<width>-c<case>-s<seed> = dddd; p4s2l<first-pass width>-<width>-c<case>-s<seed> = the arm (4 first-pass",
-         "forwards, 2 second-pass forwards, learned upscaler). Cases: 4 = hedgehog, a = alley, x = ex1.",
+         "forwards, 2 second-pass forwards, learned upscaler). Cases: 4 = hedgehog, a = alley, x = ex1. bicubic-...: the earlier tasks' clips.",
          f"Written {M.stamp()}."]
     open(f"{M.GIVE}/README.txt", "w").write("\n".join(R) + "\n")
 
