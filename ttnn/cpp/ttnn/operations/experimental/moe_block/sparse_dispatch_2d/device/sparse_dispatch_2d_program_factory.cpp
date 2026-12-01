@@ -5,6 +5,7 @@
 #include "sparse_dispatch_2d_program_factory.hpp"
 #include <tracy/Tracy.hpp>
 
+#include <algorithm>
 #include <array>
 #include <set>
 #include <string>
@@ -26,6 +27,7 @@
 #include "kernels/sparse_dispatch_2d_layout.hpp"
 #include "kernels/sparse_dispatch_2d_names.hpp"
 #include "sparse_dispatch_2d_plan.hpp"
+#include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_program.hpp"
 #include "ttnn/tensor/types.hpp"
 
 namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
@@ -91,8 +93,76 @@ std::array<uint32_t, 4> addresses_of(const std::array<tt::tt_metal::Buffer*, 4>&
     return out;
 }
 
+// With a preload: the dispatch's 4 sources, then the flat expert's (FlatAddr order) - the preload fragment's address
+// args are AddressArgs on kFlatSourceBase + their FlatAddr.
+constexpr uint32_t kFlatSourceBase = 4;
+std::vector<uint32_t> all_addresses(
+    const std::array<tt::tt_metal::Buffer*, 4>& sources, const SparseDispatch2dInputs& t) {
+    const auto d = addresses_of(sources);
+    std::vector<uint32_t> out(d.begin(), d.end());
+    if (t.preload) {
+        const auto f = flat_routed_expert::flat_source_addresses(*t.preload);
+        out.insert(out.end(), f.begin(), f.end());
+    }
+    return out;
+}
+
+// A preload's skipped cores (FlatLayoutOptions::preload_skip: the dispatch's own port cores) out of the fragment's
+// kernels, runtime args, CBs, semaphores and address patches (entries from k0 / c0 / s0 on).
+std::vector<tt::tt_metal::CoreRange> without(
+    const CoreRangeSet& set, const std::set<std::pair<uint32_t, uint32_t>>& skip) {
+    std::vector<tt::tt_metal::CoreRange> out;
+    for (const auto& r : set.ranges()) {
+        for (auto y = r.start_coord.y; y <= r.end_coord.y; ++y) {
+            for (auto x = r.start_coord.x; x <= r.end_coord.x; ++x) {
+                if (!skip.contains({static_cast<uint32_t>(x), static_cast<uint32_t>(y)})) {
+                    out.emplace_back(CoreCoord(x, y), CoreCoord(x, y));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+void drop_preload_skip(
+    tt::tt_metal::ProgramDescriptor& desc,
+    size_t k0,
+    size_t c0,
+    size_t s0,
+    const std::vector<uint32_t>& packed,
+    flat_routed_expert::FlatProgramHandles& handles) {
+    if (packed.empty()) {
+        return;
+    }
+    std::set<std::pair<uint32_t, uint32_t>> skip;
+    for (const uint32_t v : packed) {
+        skip.insert({v >> 8, v & 0xFF});
+    }
+    const auto skipped = [&](const CoreCoord& c) {
+        return skip.contains({static_cast<uint32_t>(c.x), static_cast<uint32_t>(c.y)});
+    };
+    for (size_t i = k0; i < desc.kernels.size(); ++i) {
+        auto& k = desc.kernels[i];
+        const auto kept = without(k.core_ranges, skip);
+        TT_FATAL(
+            !kept.empty(), "sparse_dispatch_2d: a preload kernel lies only on the skipped cores ({})", k.kernel_source);
+        k.core_ranges = CoreRangeSet(kept);
+        std::erase_if(k.runtime_args, [&](const auto& a) { return skipped(a.first); });
+    }
+    for (size_t i = c0; i < desc.cbs.size(); ++i) {
+        desc.cbs[i].core_ranges = CoreRangeSet(without(desc.cbs[i].core_ranges, skip));
+    }
+    for (size_t i = s0; i < desc.semaphores.size(); ++i) {
+        desc.semaphores[i].core_ranges = CoreRangeSet(without(desc.semaphores[i].core_ranges, skip));
+    }
+    std::erase_if(handles.patches, [&](const auto& p) { return skipped(p.core); });
+}
+
 // Every chip's program descriptor.
-tt::tt_metal::WorkloadDescriptor build_workload(const SparseDispatch2dParams& args, const SparseDispatch2dInputs& t) {
+tt::tt_metal::WorkloadDescriptor build_workload(
+    const SparseDispatch2dParams& args,
+    const SparseDispatch2dInputs& t,
+    std::vector<flat_routed_expert::FlatProgramHandles>* preload_handles) {
     namespace lay = sparse_dispatch_2d_layout;
     using tt::tt_metal::Buffer;
 
@@ -144,6 +214,7 @@ tt::tt_metal::WorkloadDescriptor build_workload(const SparseDispatch2dParams& ar
          {names::kPlanCb, CB_PLAN},
          {names::kRowBytes, row_bytes},
          {names::kGroup, args.group},
+         {names::kDepth, reader_depth()},
          {names::kPlanBytes, plan_bytes}});
     KernelDescriptor::CompileTimeArgs reader_ct;
     tt::tt_metal::TensorAccessorArgs(out_buf).append_to(reader_ct);
@@ -304,6 +375,27 @@ tt::tt_metal::WorkloadDescriptor build_workload(const SparseDispatch2dParams& ar
         }
         desc.kernels.push_back(std::move(reader));
         desc.kernels.push_back(std::move(sender));
+        if (args.preload_config) {  // (the flat expert's preload fragment after the port kernels: they stay 0 and 1)
+            // (with skipped cores the fragment overlaps the port cores until drop_preload_skip takes them out: the
+            // ports' semaphores (the fabric connection's) wait aside meanwhile - the fragment's ids 0..15 then never
+            // share a core with them)
+            auto port_sems = std::move(desc.semaphores);
+            desc.semaphores.clear();
+            const size_t k0 = desc.kernels.size(), c0 = desc.cbs.size();
+            preload_handles->push_back(flat_routed_expert::add_flat_routed_expert_program(
+                desc, *mesh, *args.preload_config, *args.preload_plan, *t.preload));
+            drop_preload_skip(desc, k0, c0, 0, args.preload_config->layout.preload_skip, preload_handles->back());
+            if (!args.preload_config->layout.preload_skip.empty()) {
+                for (const auto& ps : port_sems) {  // (none left on a core of the fragment's)
+                    for (const auto& fs : desc.semaphores) {
+                        TT_FATAL(
+                            ps.core_type != fs.core_type || !ps.core_ranges.intersects(fs.core_ranges),
+                            "sparse_dispatch_2d: a port semaphore shares a core with the preload fragment's");
+                    }
+                }
+            }
+            desc.semaphores.insert(desc.semaphores.begin(), port_sems.begin(), port_sems.end());
+        }
         const ttnn::MeshCoordinate coord = mesh_coord(chip, plan.topo);
         workload.programs.push_back({ttnn::MeshCoordinateRange(coord, coord), std::move(desc)});
     }
@@ -320,7 +412,8 @@ SparseDispatch2dProgramFactory::cached_mesh_workload_t SparseDispatch2dProgramFa
     using namespace sparse_dispatch_2d_detail;
     const auto sources = sources_of(t);
     auto& mesh = *t.xbuf.device();
-    auto w = build_workload(args, t);
+    std::vector<flat_routed_expert::FlatProgramHandles> pre;
+    auto w = build_workload(args, t, &pre);
     // every core's values into the per-chip DRAM tables (the reader's block and the sender's in the args CB, which
     // sits on the arena when there is one): the chips' programs are then alike, one program for the mesh with nothing
     // patched on the device; the tensor addresses (the buffer bindings) become fixups
@@ -346,7 +439,8 @@ SparseDispatch2dProgramFactory::cached_mesh_workload_t SparseDispatch2dProgramFa
         }
     }
     std::string why;
-    const auto table = runtime_args_to_dram(mesh, chips, kernels, addresses_of(sources), 0, why);
+    // (the sources' count is the one cache hits pass: with a preload the flat expert's follow the dispatch's)
+    const auto table = runtime_args_to_dram(mesh, chips, kernels, all_addresses(sources, t), 0, why);
     TT_FATAL(table.tables != nullptr, "sparse_dispatch_2d: the port kernels' args to DRAM: {}", why);
     for (size_t i = 0; i < chips.size(); ++i) {
         w.programs[i].descriptor = std::move(chips[i].second);
@@ -367,7 +461,33 @@ SparseDispatch2dProgramFactory::cached_mesh_workload_t SparseDispatch2dProgramFa
                 .table_kernels = table_kernels(table, kernels, 0, std::nullopt, 0),
                 .args = {},
                 .arena_cbs = arena_backed_cbs(desc, sources[kArenaSource])}};
-        add_chip_program(workload, one, i, tt::tt_metal::Program(desc));
+        tt::tt_metal::Program program(desc);
+        if (!pre.empty()) {  // (the preload fragment's address args: offsets in the descriptor, written here and on
+                             // hits)
+            auto same = [](const flat_routed_expert::FlatProgramHandles& a,
+                           const flat_routed_expert::FlatProgramHandles& b) {
+                return a.patches.size() == b.patches.size() &&
+                       std::equal(
+                           a.patches.begin(), a.patches.end(), b.patches.begin(), [](const auto& x, const auto& y) {
+                               return x.kernel == y.kernel && x.core == y.core && x.index == y.index &&
+                                      x.src == y.src && x.offset == y.offset;
+                           });
+            };
+            TT_FATAL(
+                std::all_of(pre.begin(), pre.end(), [&](const auto& h) { return same(h, pre[0]); }),
+                "sparse_dispatch_2d: the preload fragment's address args differ between chips");
+            for (const auto& patch : pre[0].patches) {
+                sv.addresses.args.push_back(ProgramAddresses::AddressArg{
+                    .kernel = patch.kernel,
+                    .common = false,
+                    .core = patch.core,
+                    .index = patch.index,
+                    .source = kFlatSourceBase + static_cast<uint32_t>(patch.src),
+                    .offset = patch.offset});
+            }
+            write_program_addresses(program, sv.addresses, all_addresses(sources, t), sources[kArenaSource]);
+        }
+        add_chip_program(workload, one, i, std::move(program));
         shared.emplace(range, std::move(sv));
     }
     return cached_mesh_workload_t{std::move(workload), std::move(shared)};
@@ -381,7 +501,7 @@ void SparseDispatch2dProgramFactory::override_runtime_arguments(
     ZoneScopedN("sparse_dispatch_2d: override (hit)");
     using namespace sparse_dispatch_2d_detail;
     const auto sources = sources_of(t);
-    const auto addresses = addresses_of(sources);
+    const auto addresses = all_addresses(sources, t);
     for (auto& [range, sv] : cached.shared_variables) {
         auto& program = cached.workload.get_programs().at(range);
         write_program_addresses(program, sv.addresses, addresses, sources[kArenaSource]);

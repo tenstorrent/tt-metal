@@ -16,7 +16,7 @@ MODELS = {
     "m3": dict(name="MiniMax M3", H=6144, I=3072, E=128, K=4, act="swigluoai"),
     "dsv41_flash": dict(name="DSv4.1-Flash", H=5120, I=2304, E=384, K=6, act="clamped_silu"),
 }
-STAGES = {"8x4": (8, 4), "4x4": (4, 4), "2x4": (2, 4)}
+STAGES = {"8x4": (8, 4), "4x4": (4, 4), "2x4": (2, 4), "1x4": (1, 4)}
 N_W = 4  # distinct weight sets, round-robin over the experts (a neighbour's weights read by mistake shows)
 W_SCALE = 0.02
 W_SEED = 0

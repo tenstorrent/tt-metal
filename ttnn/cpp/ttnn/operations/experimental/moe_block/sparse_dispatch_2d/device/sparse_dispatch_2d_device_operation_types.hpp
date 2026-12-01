@@ -13,6 +13,8 @@
 
 #include "ttnn/operations/experimental/moe_block/common/mesh_routing.hpp"
 #include "ttnn/operations/experimental/moe_block/common/port_placement.hpp"
+#include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_device_operation_types.hpp"
+#include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
@@ -32,6 +34,12 @@ struct SparseDispatch2dParams {
     uint32_t pack = 1;             // rows a fabric packet (1 or 2)
     // Derived from the hashed fields above; not hashed itself.
     std::shared_ptr<const SparseDispatch2dPorts> ports;
+    // Preload (the MoE block, lab): the flat routed expert's preload_only fragment (FlatLayoutOptions.preload_only:
+    // the first loads' weights into its rings in the block's arena) in the same program, on the flat expert's cores -
+    // the ports then sit on the cores it leaves free. Its config is hashed (max_tokens, activation, layout); the plan
+    // follows from it.
+    std::optional<flat_routed_expert::FlatRoutedExpertConfig> preload_config;
+    std::shared_ptr<const flat_routed_expert::FlatRoutedExpertPlan> preload_plan;
 
     // (reflection / logging: the structural fields; `ports` follows from them)
     static constexpr auto attribute_names = std::forward_as_tuple("plan_key", "group", "manifest_batch", "pack");
@@ -48,6 +56,8 @@ struct SparseDispatch2dInputs {
     // dispatch's CBs are its first CbSizes::arena_bytes() a port core - manifest first, then rows, meta, plan, stage,
     // 64 B aligned. Absent: static CBs (a standalone call).
     std::optional<Tensor> arena;
+    // the preload's flat expert tensors (with preload_config; its arena is `arena`)
+    std::optional<flat_routed_expert::FlatRoutedExpertInputs> preload;
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d

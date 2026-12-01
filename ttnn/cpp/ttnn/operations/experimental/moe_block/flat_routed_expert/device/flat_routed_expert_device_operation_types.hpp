@@ -35,6 +35,20 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
+    // PRELOAD (one launch of the op fills the weight rings, a later launch on the same arena starts with them full):
+    // preload_loads = n > 0: this launch finds the weights of the first min(n, ring regions) expert loads (gate/up;
+    // the down rings: as many as they hold) already in the arena's rings, put there by a preload_only launch of the
+    // same op, shape and routing on the same persistent arena (flat_routed_expert's `arena`, or the MoE block's arena
+    // with the preload inside its dispatch), and does not read them.
+    // preload_only: this launch only reads those weights into the rings (every other kernel returns at once), for
+    // the first preload_loads loads. The preload is a launch of its own so that it can run while another op (the MoE
+    // block's dispatch) does not use the arena; nothing here checks that the arena was left alone in between.
+    uint32_t preload_loads = 0;
+    bool preload_only = false;
+    // preload_skip: the cores (logical, (x << 8) | y, at most 16) a preload leaves out: a preload_only launch places
+    // nothing there (the MoE block's dispatch keeps its ports on them), a preload_loads launch has them read their
+    // first loads themselves, deeper than the rest (kernels/flat_preload_here.hpp)
+    std::vector<uint32_t> preload_skip;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }

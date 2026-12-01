@@ -101,6 +101,7 @@ void bind_routed_experts_combine(nb::module_& mod) {
                 None: the op allocates one for the call.
             layout: FlatLayoutOptions.
             combine: CombineConfig.
+            preloaded: the first loads' weights already in the rings (sparse_dispatch_2d_preload_experts).
 
         Returns:
             y_own [1, 1, S, Hr] bf16 row-major (persistent: one buffer for every call).
@@ -120,7 +121,31 @@ void bind_routed_experts_combine(nb::module_& mod) {
         nb::arg("max_tokens_per_expert"),
         nb::arg("arena") = nb::none(),
         nb::arg("layout") = flat_routed_expert::FlatLayoutOptions{},
-        nb::arg("combine") = CombineConfig{});
+        nb::arg("combine") = CombineConfig{},
+        nb::arg("preloaded") = 0u);
+
+    mod.def(
+        "sparse_dispatch_2d_preload_experts",
+        &sparse_dispatch_2d_preload_experts,
+        R"doc(sparse_dispatch_2d with the next routed_experts_combine's flat expert preload in the same program:
+        the first `loads` expert loads' weights into its rings in `arena` while the rows move; then call
+        routed_experts_combine(..., arena=arena, preloaded=loads) with the same arguments.)doc",
+        nb::arg("xbuf").noconvert(),
+        nb::arg("route").noconvert(),
+        nb::arg("resources"),
+        nb::kw_only(),
+        nb::arg("arena"),
+        nb::arg("counts"),
+        nb::arg("regions"),
+        nb::arg("token_index"),
+        nb::arg("table"),
+        nb::arg("global_expert_ids"),
+        nb::arg("gate_up_weights"),
+        nb::arg("down_weights"),
+        nb::arg("max_tokens_per_expert"),
+        nb::arg("layout") = flat_routed_expert::FlatLayoutOptions{},
+        nb::arg("combine") = CombineConfig{},
+        nb::arg("loads") = 2u);
 
     mod.def(
         "routed_experts_combine_arena_spec",

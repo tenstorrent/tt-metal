@@ -68,6 +68,8 @@ CASES = [
     Case("minimax_m3", "2x4", 5120),
     Case("minimax_m3", "2x4", 4096),
     Case("minimax_m3", "2x4", 2048),
+    Case("glm53_e64", "1x4-x", 1280),  # (QuietBox, 16 experts a chip: fits the fast-dispatch grid)
+    Case("glm53_e64", "1x4-x", 2560),  # (QuietBox stand-in for the 4x4 10240 stage: 16 experts a chip, 320 rows each)
 ]
 
 

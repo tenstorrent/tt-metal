@@ -49,6 +49,10 @@ PortWiring wiring(const MeshPlan& plan, ChipCoord chip, Dir d);
 std::vector<tt::tt_metal::CoreRange> port_cell_ranges(const PortCores& cores);
 
 // GMAX: the last END generation, (C - 1) + (R - 1) - 1.
+// The groups of rows CB_ROWS / CB_META hold: the reader keeps up to depth - 1 groups of row reads in flight
+// (SPARSE_DISPATCH_DEPTH, default 2: one group in flight, one with the sender)
+uint32_t reader_depth();
+
 inline uint32_t gmax(const MeshTopology& topo) { return (topo.C - 1) + (topo.R - 1) - 1; }
 
 // The row groups the dispatch supports (rows a reader -> sender hand-off; its port cores hold 2 x group rows). In the

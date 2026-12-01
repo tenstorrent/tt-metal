@@ -44,6 +44,7 @@ inline constexpr const char* kRowsCb = "rows_cb";
 inline constexpr const char* kMetaCb = "meta_cb";
 inline constexpr const char* kRowBytes = "row_bytes";
 inline constexpr const char* kGroup = "group";
+inline constexpr const char* kDepth = "depth";
 inline constexpr const char* kPlanCb = "plan_cb";
 inline constexpr const char* kPlanBytes = "plan_bytes";
 inline constexpr const char* kStageCb = "stage_cb";

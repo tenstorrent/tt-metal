@@ -32,7 +32,7 @@ void validate_dram_row_major(const Tensor& t, const char* name) {
 
 ttsl::hash::hash_t SparseDispatch2dDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& t) {
-    return tt::tt_metal::operation::hash_operation<SparseDispatch2dDeviceOperation>(
+    const auto h = tt::tt_metal::operation::hash_operation<SparseDispatch2dDeviceOperation>(
         args.plan_key,
         args.group,
         args.manifest_batch,
@@ -41,6 +41,22 @@ ttsl::hash::hash_t SparseDispatch2dDeviceOperation::compute_program_hash(
         t.route.tensor_spec(),
         t.sems.tensor_spec(),
         t.arena.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.arena->tensor_spec()) : std::nullopt);
+    if (!args.preload_config) {
+        return h;
+    }
+    const auto& c = *args.preload_config;
+    const auto& f = *t.preload;
+    return ttsl::hash::hash_objects_with_default_seed(
+        h,
+        c.max_tokens,
+        c.activation,
+        c.layout,
+        c.cmb_rt,
+        f.x.tensor_spec(),
+        f.counts.tensor_spec(),
+        f.gate_up_weights.tensor_spec(),
+        f.down_weights.tensor_spec(),
+        f.output.tensor_spec());
 }
 
 void SparseDispatch2dDeviceOperation::validate_on_program_cache_miss(
@@ -174,10 +190,15 @@ Tensor moe_block_sparse_dispatch_2d(
     const Tensor& route,
     const Tensor& sems,
     const ttnn::operations::experimental::moe_block::sparse_dispatch_2d::SparseDispatch2dParams& params,
-    const std::optional<Tensor>& arena) {
+    const std::optional<Tensor>& arena,
+    const std::optional<ttnn::operations::experimental::moe_block::flat_routed_expert::FlatRoutedExpertInputs>&
+        preload) {
     using namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d;
+    TT_FATAL(
+        params.preload_config.has_value() == preload.has_value() && (!preload || arena.has_value()),
+        "sparse_dispatch_2d: a preload needs its config, its tensors and the arena");
     return ttnn::device_operation::launch<SparseDispatch2dDeviceOperation>(
-        params, SparseDispatch2dInputs{.xbuf = xbuf, .route = route, .sems = sems, .arena = arena});
+        params, SparseDispatch2dInputs{.xbuf = xbuf, .route = route, .sems = sems, .arena = arena, .preload = preload});
 }
 
 }  // namespace ttnn::prim

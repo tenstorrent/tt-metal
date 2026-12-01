@@ -41,6 +41,8 @@ Tensor moe_block_sparse_dispatch_2d(
     const Tensor& route,
     const Tensor& sems,
     const ttnn::operations::experimental::moe_block::sparse_dispatch_2d::SparseDispatch2dParams& params,
-    const std::optional<Tensor>& arena = std::nullopt);
+    const std::optional<Tensor>& arena = std::nullopt,
+    const std::optional<ttnn::operations::experimental::moe_block::flat_routed_expert::FlatRoutedExpertInputs>&
+        preload = std::nullopt);
 
 }  // namespace ttnn::prim

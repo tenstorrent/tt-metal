@@ -137,34 +137,73 @@ struct OwnRows {
 // The rows and metadata pages being filled for the sender: `group` of each, pushed to the sender together. A group's
 // pages are reserved when its first row is put and pushed (after the row reads land) when it is full or flushed.
 // put / put_end / flush are the only places that reserve, push or read from xbuf.
-template <uint32_t cb_rows, uint32_t cb_meta, uint32_t group, uint32_t row_bytes>
+// (SPARSE_DISPATCH_DEPTH, sparse_dispatch_2d_plan.hpp reader_depth) The CBs hold `depth` groups. A closed group (full,
+// or flushed partial) keeps its row reads in flight on its own transaction id (1 + its slot) and is pushed, in order,
+// once they land: up to depth - 2 closed groups wait so, besides the open one, while the sender holds the rest. depth 2
+// is the original: a group is pushed as soon as it closes (its reads waited for), one group in flight.
+template <uint32_t cb_rows, uint32_t cb_meta, uint32_t group, uint32_t row_bytes, uint32_t depth>
 struct RowBatch {
+    static constexpr uint32_t kRowsGroup = group * row_bytes, kMetaGroup = group * META_WORDS * 4;
     uint32_t filled = 0;  // pages of the open group already written
     uint32_t rows_w = 0;  // the open group's first row page / metadata page (L1)
     uint32_t meta_w = 0;
+    uint32_t rows_base = 0, meta_base = 0;  // the CBs' first pages (the write pointers at the start)
+    uint32_t closed = 0, pushed = 0;        // groups closed (reads issued) / pushed to the sender
 
-    // pad the open group's unused metadata pages with SKIP, wait for its row reads, and push it to the sender
-    FORCE_INLINE void flush() {
-        if (filled) {
-            for (uint32_t i = filled; i < group; ++i) {
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[i * META_WORDS] = SKIP;
-            }
-            noc_async_read_barrier();
+    FORCE_INLINE void init() {
+        rows_base = get_write_ptr(cb_rows);
+        meta_base = get_write_ptr(cb_meta);
+    }
+    FORCE_INLINE static uint32_t trid(uint32_t g) { return 1 + g % depth; }
+    // push the oldest closed group once its reads have landed (blocking)
+    FORCE_INLINE void retire() {
+        noc_async_read_barrier_with_trid(trid(pushed));
+        cb_push_back(cb_rows, group);
+        cb_push_back(cb_meta, group);
+        ++pushed;
+    }
+    // push the closed groups whose reads have landed (not blocking)
+    FORCE_INLINE void poll() {
+        while (pushed < closed && ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid(pushed))) {
             cb_push_back(cb_rows, group);
             cb_push_back(cb_meta, group);
-            filled = 0;
+            ++pushed;
         }
     }
-    // may block on the sender freeing a group: reserves both CBs' pages of a new group
+    // close the open group (pad its unused metadata pages with SKIP); then keep at most depth - 2 closed groups
+    // unpushed
+    FORCE_INLINE void close() {
+        for (uint32_t i = filled; i < group; ++i) {
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[i * META_WORDS] = SKIP;
+        }
+        filled = 0;
+        ++closed;
+        while (closed - pushed > depth - 2) {
+            retire();
+        }
+    }
+    // close a partial group and push every closed group, so the sender is never starved of rows already read
+    FORCE_INLINE void flush() {
+        if (filled) {
+            close();
+        }
+        while (pushed < closed) {
+            retire();
+        }
+    }
+    // may block on the sender freeing a group: reserves both CBs' pages of a new group (after the unpushed ones)
     FORCE_INLINE void open_group() {
         if (filled == 0) {
-            cb_reserve_back(cb_rows, group);
-            rows_w = get_write_ptr(cb_rows);
-            cb_reserve_back(cb_meta, group);
-            meta_w = get_write_ptr(cb_meta);
+            const uint32_t ahead = closed - pushed;
+            cb_reserve_back(cb_rows, (ahead + 1) * group);
+            cb_reserve_back(cb_meta, (ahead + 1) * group);
+            const uint32_t slot = closed % depth;
+            rows_w = rows_base + slot * kRowsGroup;
+            meta_w = meta_base + slot * kMetaGroup;
+            noc_async_read_set_trid(trid(closed));
         }
     }
-    // read the row at `slot` of xbuf into the next page, with the entry words (may reserve, may push a full group)
+    // read the row at `slot` of xbuf into the next page, with the entry words (may reserve, may close a full group)
     template <typename OUT>
     FORCE_INLINE void put(const OUT& out, uint32_t slot, uint32_t w0, uint32_t w1) {
         open_group();
@@ -173,7 +212,7 @@ struct RowBatch {
         mp[0] = w0;
         mp[1] = w1;
         if (++filled == group) {
-            flush();
+            close();
         }
     }
     // an END(g) entry (no row; its row page is not written)
@@ -181,7 +220,7 @@ struct RowBatch {
         open_group();
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[filled * META_WORDS] = lay::end_word0(g);
         if (++filled == group) {
-            flush();
+            close();
         }
     }
 };
@@ -223,11 +262,16 @@ void read(const ReaderArgs& args) {
     uint32_t own_t = 0;
 
     const OwnRows own{words, my_r, my_c, axis_x, plus, link};
-    RowBatch<cb_rows, cb_meta, group, row_bytes> batch;
+    constexpr uint32_t depth = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kDepth);
+    RowBatch<cb_rows, cb_meta, group, row_bytes, depth> batch;
+    batch.init();
     const uint32_t order_mask = ring_mask & ~(ring_mask >> 3) & 7;  // the inputs END(g) waits on
 
     while (true) {
         bool did = false;
+        if constexpr (depth > 2) {
+            batch.poll();
+        }
         invalidate_l1_cache();
         for (uint32_t k = 0; k < 3; ++k) {
             if (((ring_mask >> k) & 1) && ring_consumed[k] < entries_arrived(cnt[k])) {
@@ -270,6 +314,7 @@ void read(const ReaderArgs& args) {
         }
     }
     batch.flush();
+    noc_async_read_set_trid(0);
     // the counters were raised by the neighbours' senders (END(GMAX) was their last entry): give back what was taken
     for (uint32_t k = 0; k < 3; ++k) {
         if (ring_consumed[k]) {

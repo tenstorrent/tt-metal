@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <tt_stl/assert.hpp>
+#include <cstdlib>
 
 namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 
@@ -72,6 +73,13 @@ std::vector<tt::tt_metal::CoreRange> port_cell_ranges(const PortCores& cores) {
     return ranges;
 }
 
+uint32_t reader_depth() {
+    const char* e = std::getenv("SPARSE_DISPATCH_DEPTH");
+    const uint32_t d = e && *e ? static_cast<uint32_t>(std::atoi(e)) : 2u;
+    TT_FATAL(d >= 2 && d <= 8, "sparse_dispatch_2d: SPARSE_DISPATCH_DEPTH {} (2 .. 8)", d);
+    return d;
+}
+
 CbSizes cb_sizes(
     const MeshTopology& topo,
     uint32_t S,
@@ -81,8 +89,8 @@ CbSizes cb_sizes(
     uint32_t manifest_batch) {
     const auto ml = manifest_layout(topo.R, topo.C, topo.wrap_x, topo.wrap_y, S);
     return CbSizes{
-        .rows = 2 * group * row_bytes,
-        .meta = 2 * group * META_PAGE,
+        .rows = reader_depth() * group * row_bytes,
+        .meta = reader_depth() * group * META_PAGE,
         .plan = plan_bytes,
         .stage = 3 * 2 * manifest_batch * sparse_dispatch_2d_layout::kEntryBytes,
         .manifest = ml.total_entries * sparse_dispatch_2d_layout::kEntryBytes,

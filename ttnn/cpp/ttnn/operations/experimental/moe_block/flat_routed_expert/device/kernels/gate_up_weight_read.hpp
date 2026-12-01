@@ -16,6 +16,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "flat_options.hpp"
+#include "flat_preload_here.hpp"
 
 constexpr uint32_t kGateUpReadArgs = 5;
 constexpr uint32_t kGateUpReadFirstTrid = 8;  // (x forwarding writes use ids 1..; the h writes id 0)
@@ -24,6 +25,10 @@ constexpr uint32_t kGateUpReadFirstTrid = 8;  // (x forwarding writes use ids 1.
 // then the local semaphore flat_options::gate_up_mailbox_sem set (zero at launch)
 struct GateUpWeightReads {
     uint32_t base = 0, bank = 0, chunk = 0, blk = 0, per_e = 0, land = 0, depth = 1;
+    // pieces in flight at most: `boost` until piece boost_until is issued, then `cap` (the reads' transaction ids
+    // cycle over `depth`: a core a preload left out reads its first preload loads alone - the others' are in their
+    // rings - so it reads them flat_preload::skip_depth deep)
+    uint32_t cap = 1, boost = 1, boost_until = 0;
     uint32_t total = 0, iss = 0, done = 0, ri = 0, rd = 0, l = 0, ce = 0;
     // a block read as PIECES reads of blk / PIECES (DEPTH counts pieces in flight); iss / done count pieces, pc the
     // next piece of the block being issued
@@ -38,7 +43,7 @@ struct GateUpWeightReads {
         uint32_t blk_bytes,
         uint32_t per_e_,
         uint32_t depth_,
-        uint32_t n_load,
+        uint32_t n_load_,
         const volatile tt_l1_ptr uint32_t* loads_,
         volatile tt_l1_ptr uint32_t* grant_,
         volatile tt_l1_ptr uint32_t* data_) {
@@ -50,6 +55,25 @@ struct GateUpWeightReads {
         per_e = per_e_;
         depth = depth_;
         pbytes = blk / pieces;
+        // preload_only: only the first preload_gate_up_loads loads are read; else those loads are already in the ring
+        // (the receiver published them) and the reads start at the next one
+        uint32_t n_load = n_load_;
+        if constexpr (flat_options::preload_only) {
+            n_load = n_load_ < flat_options::preload_gate_up_loads ? n_load_ : flat_options::preload_gate_up_loads;
+        } else {
+            const uint32_t pre_gu = flat_preload::gate_up_loads();  // (0 on a skipped core)
+            const uint32_t pre = pre_gu < n_load_ ? pre_gu : n_load_;
+            iss = done = pre * per_e * pieces;
+            l = pre;
+            if (flat_options::preload_gate_up_loads && !flat_preload::here()) {
+                const uint32_t miss =
+                    flat_options::preload_gate_up_loads < n_load_ ? flat_options::preload_gate_up_loads : n_load_;
+                depth = flat_preload::skip_depth > depth_ ? flat_preload::skip_depth : depth_;
+                boost = depth;
+                boost_until = miss * per_e * pieces;
+            }
+        }
+        cap = depth_;
         total = n_load * per_e * pieces;
         loads = loads_;
         grant = grant_;
@@ -59,7 +83,7 @@ struct GateUpWeightReads {
     // Issues the granted reads, publishes the landed ones; true once every chunk has landed (call with the L1 cache
     // invalidated: the grant counter is the receiver's)
     bool step() {
-        while (iss < total && iss - done < depth && *grant >= iss / pieces + 1) {
+        while (iss < total && iss - done < (iss < boost_until ? boost : cap) && *grant >= iss / pieces + 1) {
             const uint32_t v = loads[l];
             const uint32_t src = base + ((v & 0xFF) * per_e + ce) * chunk + pc * pbytes;
             const uint32_t dst = land + (((v >> 8) & 0xFF) * per_e + ce) * blk + pc * pbytes;

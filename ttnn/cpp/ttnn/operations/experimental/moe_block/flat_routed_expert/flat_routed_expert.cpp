@@ -115,7 +115,8 @@ ttnn::Tensor flat_routed_expert(
     bool down_fp32,
     uint32_t math_fidelity,
     const FlatLayoutOptions& layout,
-    const std::optional<ttnn::Tensor>& output) {
+    const std::optional<ttnn::Tensor>& output,
+    const std::optional<ttnn::Tensor>& arena_in) {
     using namespace tt::tt_metal;
     TT_FATAL(
         activation <= 3, "flat_routed_expert: activation {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU", activation);
@@ -147,7 +148,7 @@ ttnn::Tensor flat_routed_expert(
     // per-launch scratch: the arena (every role's buffers) and the relays' freed words; freed right after the launch
     // (the device reads them in order), so they never pin L1 against the next op's circular buffers
     const auto& [arena_spec, words_spec] = host_detail::scratch_specs(*plan);
-    ttnn::Tensor arena = create_device_tensor(arena_spec, device);
+    ttnn::Tensor arena = arena_in ? *arena_in : create_device_tensor(arena_spec, device);
     ttnn::Tensor words = create_device_tensor(words_spec, device);
     auto y = ttnn::prim::moe_block_flat_routed_expert(
         cfg,
@@ -163,9 +164,16 @@ ttnn::Tensor flat_routed_expert(
             .words = words,
             .output = y_output,
             .token_index = token_index});
-    arena.deallocate(true);
+    if (!arena_in) {
+        arena.deallocate(true);
+    }
     words.deallocate(true);
     return y;
+}
+
+ttnn::Tensor create_flat_routed_expert_arena(
+    tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertPlan& plan) {
+    return create_device_tensor(std::get<0>(host_detail::scratch_specs(plan)), &mesh_device);
 }
 
 FlatRoutedExpertResources ensure_flat_routed_expert_resources(

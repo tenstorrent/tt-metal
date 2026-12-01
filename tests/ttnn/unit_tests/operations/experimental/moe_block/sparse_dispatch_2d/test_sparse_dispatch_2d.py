@@ -28,13 +28,15 @@ TOP_K = 8
 
 def _system_mesh():
     n = ttnn.get_num_devices()
-    return {8: (2, 4), 32: (8, 4)}.get(n, (2, 4))
+    return {4: (1, 4), 8: (2, 4), 32: (8, 4)}.get(n, (2, 4))  # (4: QuietBox, a 1x4 ring)
 
 
 def _device_params(mesh_shape, payload):
     router = ttnn.FabricRouterConfig()
     router.max_packet_payload_size_bytes = payload
-    fabric = ttnn.FabricConfig.FABRIC_2D_TORUS_XY if tuple(mesh_shape) == (8, 4) else ttnn.FabricConfig.FABRIC_2D
+    fabric = {(8, 4): ttnn.FabricConfig.FABRIC_2D_TORUS_XY, (1, 4): ttnn.FabricConfig.FABRIC_2D_TORUS_X}.get(
+        tuple(mesh_shape), ttnn.FabricConfig.FABRIC_2D
+    )
     return {
         "fabric_config": fabric,
         "fabric_router_config": router,

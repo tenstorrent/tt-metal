@@ -11,6 +11,7 @@
 #include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <cmath>
 #include <map>
@@ -319,6 +320,24 @@ FlatProgramHandles add_flat_routed_expert_program(
         E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
     options["gate_up_reads_in_flight"] = gu_rif;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
+    options["preload_loads"] = cfg.layout.preload_loads;
+    options["preload_only"] = cfg.layout.preload_only ? 1u : 0u;
+    // a preload's skipped cores (kernels/flat_preload_here.hpp): up to 16, (x << 8) | y logical, unused 0xFFFFFFFF;
+    // they read their first preload loads themselves, FLAT_PRELOAD_SKIP_DEPTH (1 .. 8, default 8) pieces in flight
+    TT_FATAL(
+        cfg.layout.preload_skip.size() <= 16,
+        "flat_routed_expert: {} preload_skip cores (16 at most)",
+        cfg.layout.preload_skip.size());
+    options["preload_skip_n"] = static_cast<uint32_t>(cfg.layout.preload_skip.size());
+    for (uint32_t i = 0; i < 16; ++i) {
+        options["preload_skip_" + std::to_string(i)] =
+            i < cfg.layout.preload_skip.size() ? cfg.layout.preload_skip[i] : 0xFFFFFFFFu;
+    }
+    {
+        const char* e = std::getenv("FLAT_PRELOAD_SKIP_DEPTH");
+        const uint32_t d = e && *e ? static_cast<uint32_t>(std::atoi(e)) : 8u;
+        options["preload_skip_depth"] = std::clamp(d, 1u, 8u);
+    }
     options["gate_up_mailbox_sem"] = 0;
     options["gate_up_grant_sem"] = GRANT;
     options["gate_up_data_sem"] = DATA;

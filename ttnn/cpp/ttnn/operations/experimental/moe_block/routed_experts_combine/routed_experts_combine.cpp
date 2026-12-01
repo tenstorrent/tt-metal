@@ -14,6 +14,7 @@
 #include "ttnn/operations/experimental/moe_block/common/moe_block_resources.hpp"
 #include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_program.hpp"
 #include "ttnn/operations/experimental/moe_block/flat_routed_expert/flat_routed_expert.hpp"
+#include "ttnn/operations/experimental/moe_block/sparse_dispatch_2d/sparse_dispatch_2d.hpp"
 #include "ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/sparse_dispatch_2d_plan.hpp"
 #include "ttnn/operations/experimental/moe_block/sparse_dispatch_2d/sparse_dispatch_2d.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -282,7 +283,8 @@ ttnn::Tensor routed_experts_combine(
     uint32_t max_tokens_per_expert,
     const std::optional<ttnn::Tensor>& arena,
     const flat_routed_expert::FlatLayoutOptions& layout,
-    const CombineConfig& combine) {
+    const CombineConfig& combine,
+    uint32_t preloaded) {
     ZoneScopedN("routed_experts_combine: entry");
     using namespace routed_experts_combine_detail;
     const uint32_t rows_cap = table.logical_shape()[-2] * 32;
@@ -310,6 +312,10 @@ ttnn::Tensor routed_experts_combine(
     params.S = st.plan->home_tokens;
     params.W = st.plan->row_elements;
     params.flat_config = st.flat_config;
+    params.flat_config.layout.preload_loads = preloaded;  // (not in the plan: the kernels skip the preloaded reads)
+    if (preloaded) {  // (the cores the dispatch's preload left out - its ports - read their first loads themselves)
+        params.flat_config.layout.preload_skip = sparse_dispatch_2d::preload_skip_cores(resources);
+    }
     params.free_cores = st.free_cores;
     params.flat = st.handoff;
     params.plan_key = resources.plan_key();
@@ -340,6 +346,53 @@ ttnn::Tensor routed_experts_combine(
         own->deallocate(true);
     }
     return out;
+}
+
+ttnn::Tensor sparse_dispatch_2d_preload_experts(
+    const ttnn::Tensor& xbuf,
+    const ttnn::Tensor& route,
+    MoEBlockResources& resources,
+    const ttnn::Tensor& arena,
+    const ttnn::Tensor& counts,
+    const ttnn::Tensor& regions,
+    const ttnn::Tensor& token_index,
+    const ttnn::Tensor& table,
+    const ttnn::Tensor& global_expert_ids,
+    const ttnn::Tensor& gate_up_weights,
+    const ttnn::Tensor& down_weights,
+    uint32_t max_tokens_per_expert,
+    const flat_routed_expert::FlatLayoutOptions& layout,
+    const CombineConfig& combine,
+    uint32_t loads) {
+    ZoneScopedN("routed_experts_combine: preload in the dispatch");
+    using namespace routed_experts_combine_detail;
+    const uint32_t rows_cap = table.logical_shape()[-2] * 32;
+    const auto& st = state(resources, rows_cap, max_tokens_per_expert, layout, combine);
+    // the combine's own flat config (the same plan: rings and arena offsets), preload_only for the first `loads`
+    auto cfg = st.flat_config;
+    cfg.layout.preload_only = true;
+    cfg.layout.preload_loads = loads;
+    cfg.layout.preload_skip = sparse_dispatch_2d::preload_skip_cores(resources);  // (the dispatch's ports keep theirs)
+    auto plan = fre::flat_routed_expert_plan(resources.mesh_device(), cfg);
+    return sparse_dispatch_2d::sparse_dispatch_2d_with_preload(
+        xbuf,
+        route,
+        resources,
+        arena,
+        cfg,
+        plan,
+        flat_routed_expert::FlatRoutedExpertInputs{
+            .x = xbuf,
+            .counts = counts,
+            .regions = regions,
+            .global_expert_ids = global_expert_ids,
+            .gate_up_weights = gate_up_weights,
+            .down_weights = down_weights,
+            .done_words = st.flat.done_words,
+            .arena = arena,
+            .words = st.flat.relay_words,
+            .output = *st.y,
+            .token_index = token_index});
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::routed_experts_combine

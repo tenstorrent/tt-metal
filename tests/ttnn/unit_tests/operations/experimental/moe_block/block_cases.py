@@ -76,8 +76,14 @@ def _bf16_gate(E, hidden, g):
     }
 
 
-def _glm_weights(chips):
-    K = GLM53Config
+class GLM53E64Config(GLM53Config):
+    """GLM-5.3 with 64 routed experts: on a 4-chip QuietBox (1x4) at a 2560-token chunk, the 4x4 Galaxy 10240-token
+    stage's per-chip load - 16 experts a chip, 320 rows an expert (top-8), 640 home tokens a chip."""
+
+    NUM_ROUTED_EXPERTS = 64
+
+
+def _glm_weights(chips, K=GLM53Config):
     g = torch.Generator().manual_seed(3)
     gate = _bf16_gate(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, g)
     routed = _bf16_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
@@ -85,8 +91,7 @@ def _glm_weights(chips):
     return {"gate_weights": gate, "routed_expert_weights": routed, "shared_expert_weights": shared}
 
 
-def _glm_reference(x, sd):
-    K = GLM53Config
+def _glm_reference(x, sd, K=GLM53Config):
     return (
         glm_moe_reference(
             x.reshape(1, *x.shape),  # ([1, seq, hidden])
@@ -268,6 +273,15 @@ class BlockModel:
 
 MODELS = {
     "glm53": BlockModel("glm53", GLM53Config, _glm_weights, _glm_reference, pcc=0.982, layer=6, x_scale=0.5),
+    "glm53_e64": BlockModel(
+        "glm53_e64",
+        GLM53E64Config,
+        lambda chips: _glm_weights(chips, GLM53E64Config),
+        lambda x, sd: _glm_reference(x, sd, GLM53E64Config),
+        pcc=0.982,
+        layer=6,
+        x_scale=0.5,
+    ),
     "kimi_k3": BlockModel("kimi_k3", KimiK3Config, _k3_weights, _k3_reference, pcc=0.965, weka=True),
     # K3.1: K3's MoE through K3.1's adapter, with K3.1's L1_SMALL_SIZE
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
@@ -299,5 +313,7 @@ MESHES = {  # id -> (mesh shape, device params maker, requires_mesh_topology's t
     # on 4x4-sp1, rings on both axes (run through tests/run_subtorus_4x4_tests.sh, which narrows the Galaxy to the
     # carve's 16 chips and the xy4 descriptor; its row selector matches the "-xy4" in the id)
     "xy4-sp1": ((4, 4), torus_xy_device_params, "mesh-4x4"),
+    # a 4-chip QuietBox as SP 1 x TP 4 on a TP ring (TT_MESH_GRAPH_DESC_PATH: a 1x4 [LINE, RING] descriptor)
+    "1x4-x": ((1, 4), torus_x_device_params, "mesh-1x4"),
 }
 MESH_SP_AXIS = {"4x4-sp1": 1, "xy4-sp1": 1}  # (the mesh axis SP runs on; 0 elsewhere)

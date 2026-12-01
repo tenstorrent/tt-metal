@@ -174,8 +174,11 @@ def test_flat_layout_options():
     a = moe_block_utils.FlatLayoutOptions(arena_bytes=40960)
     assert a.arena_bytes == 40960
     assert a == weights_py.flat_layout(dict(arena_bytes=40960))
-    # (arena_bytes, x_bf16, h_bf16)
-    assert list(a.key()) == [40960, 0, 0]
+    # (arena_bytes, x_bf16, h_bf16, preload_loads, preload_only, preload_skip count, its cores)
+    assert list(a.key()) == [40960, 0, 0, 0, 0, 0]
     b = moe_block_utils.FlatLayoutOptions(arena_bytes=40960, x_bf16=True, h_bf16=True)
-    assert (b.x_bf16, b.h_bf16) == (True, True) and list(b.key()) == [40960, 1, 1]
+    assert (b.x_bf16, b.h_bf16) == (True, True) and list(b.key()) == [40960, 1, 1, 0, 0, 0]
     assert b != a and b == weights_py.flat_layout(a, x_bf16=True, h_bf16=True)
+    # (a preload's skipped cores: their count, then each)
+    c = moe_block_utils.FlatLayoutOptions(arena_bytes=40960, preload_loads=2, preload_skip=[0x0102, 0x0302])
+    assert list(c.key()) == [40960, 0, 0, 2, 0, 2, 0x0102, 0x0302] and c != a

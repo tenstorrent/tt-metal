@@ -40,7 +40,31 @@ ttnn::Tensor routed_experts_combine(
     uint32_t max_tokens_per_expert,
     const std::optional<ttnn::Tensor>& arena = std::nullopt,
     const flat_routed_expert::FlatLayoutOptions& layout = {},
-    const CombineConfig& combine = {});
+    const CombineConfig& combine = {},
+    // the first `preloaded` expert loads' weights are already in the flat expert's rings in `arena`, put there by
+    // sparse_dispatch_2d_preload_experts on the same arena, routing and config: not read again
+    uint32_t preloaded = 0);
+
+// sparse_dispatch_2d with the preload of this op's flat expert: the first `loads` expert loads' weights read into
+// its rings in `arena` (the block's arena of the call, which the routed_experts_combine call that follows gets with
+// preloaded = loads) by the dispatch's program, on the flat expert's cores, while the dispatch runs. The arguments
+// after `arena` are routed_experts_combine's (the same values the next call passes).
+ttnn::Tensor sparse_dispatch_2d_preload_experts(
+    const ttnn::Tensor& xbuf,
+    const ttnn::Tensor& route,
+    MoEBlockResources& resources,
+    const ttnn::Tensor& arena,
+    const ttnn::Tensor& counts,
+    const ttnn::Tensor& regions,
+    const ttnn::Tensor& token_index,
+    const ttnn::Tensor& table,
+    const ttnn::Tensor& global_expert_ids,
+    const ttnn::Tensor& gate_up_weights,
+    const ttnn::Tensor& down_weights,
+    uint32_t max_tokens_per_expert,
+    const flat_routed_expert::FlatLayoutOptions& layout,
+    const CombineConfig& combine,
+    uint32_t loads);
 
 // The combine's L1 plan at a dispatch row group: the flat expert's config fitted into the combine's arena (the
 // largest free L1 block less what stays below it, or combine.arena_bytes), the static CBs below the arena and the
