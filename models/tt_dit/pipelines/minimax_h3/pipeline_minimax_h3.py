@@ -148,6 +148,7 @@ from .packing_ref2va import (
 )
 from .policy import (
     EROS_MAX_V1_TURBO,
+    FIRST_LATENT_HOLD_ENV,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
     MINIMAX_H3_MAX_KEYFRAME_TOKENS,
@@ -169,6 +170,7 @@ from .policy import (
     align_num_frames,
     decodable_canvases,
     get_num_frames,
+    image_keyframe_anchors,
     refine_denoise,
     refine_steps,
     sampler,
@@ -696,6 +698,17 @@ def draw_request_latents(
         dtype=torch.float32,
     )
     return condition_noise, video_rows, audio_rows
+
+
+def hold_first_keyframe(condition_rows: torch.Tensor, keyframe_anchors: Sequence[str]) -> torch.Tensor:
+    """The encoded keyframes, one block each, laid out per anchor: a `first_hold` anchor repeats the start image's
+    block after it, so one encode serves both start-image anchors (each is noised with its own draw)."""
+    if "first_hold" not in keyframe_anchors:
+        return condition_rows
+    if tuple(keyframe_anchors[:2]) != ("first", "first_hold"):
+        raise ValueError(f"`first_hold` follows `first`, got {tuple(keyframe_anchors)}")
+    block = condition_rows.shape[0] // (len(keyframe_anchors) - 1)
+    return torch.cat([condition_rows[:block], condition_rows])
 
 
 LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
@@ -2544,7 +2557,6 @@ class MiniMaxH3Pipeline:
         # matter: a phone photo carries its rotation in EXIF and would encode sideways, and a palette or
         # RGBA PNG would reach `normalize_keyframe_pixels`'s channel permute with the wrong channel
         # count. The reference's setup block does both here too.
-        keyframe_anchors = tuple(anchor for anchor, k in (("first", image), ("last", last_image)) if k is not None)
         sources = [ImageOps.exif_transpose(k).convert("RGB") for k in (image, last_image) if k is not None]
 
         if height is not None:
@@ -2557,6 +2569,17 @@ class MiniMaxH3Pipeline:
         latent_height, latent_width = height // ratio, width // ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
         num_latent_frames = video_latent_num_frames(num_frames)
+        # One conditioning block per anchor; `MINIMAX_H3_FIRST_LATENT_HOLD=1` adds the start image again at
+        # latent 1 (`first_hold`), where the blocks fit the arena (`policy.FIRST_LATENT_HOLD_ENV`).
+        _, patch_h, patch_w = self.patch_size
+        held = os.environ.get(FIRST_LATENT_HOLD_ENV) == "1"
+        keyframe_anchors = image_keyframe_anchors(
+            image is not None,
+            last_image is not None,
+            os.environ,
+            (latent_height // patch_h) * (latent_width // patch_w),
+            self.arena_caps.condition_video_rows if held else None,
+        )
         # Maps the clip assembly's host buffer while this request denoises, so the decode skips the
         # page faults of fresh memory (0.2-1.9 s for the first clips after a load or length switch).
         if self.vae_output_type == "yuv420":
@@ -2591,7 +2614,7 @@ class MiniMaxH3Pipeline:
         generator = torch.Generator().manual_seed(seed)
         condition_noise, video_rows, audio_rows = draw_request_latents(
             generator,
-            condition_latent_shapes=((1, latent_height, latent_width),) * len(keyframes),
+            condition_latent_shapes=((1, latent_height, latent_width),) * len(keyframe_anchors),
             latent_channels=self.vae_config.latent_channels,
             num_latent_frames=num_latent_frames,
             latent_height=latent_height,
@@ -2610,7 +2633,7 @@ class MiniMaxH3Pipeline:
             # lengths unless one tile already covers the axis, and at 1344x768 neither does. So one
             # `(1, 256, 256)` encoder serves all 28 tiles, which is one wave on a 32-device mesh.
             with self._track_cache_misses(on_event, "vae_encode"):
-                condition_rows = self._encode_keyframes(self._vae, keyframes)
+                condition_rows = hold_first_keyframe(self._encode_keyframes(self._vae, keyframes), keyframe_anchors)
                 condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
                 # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS`
                 # are text cells). Its forwards see the canvas frames shrunk to their own size and encoded
@@ -2622,11 +2645,11 @@ class MiniMaxH3Pipeline:
                     size = lowres[1:]
                     small = [prepare_keyframe_image(k, size[0] * ratio, size[1] * ratio, True) for k in keyframes]
                     lowres_condition_rows = scheduler.scale_noise(
-                        self._encode_keyframes(self._vae, small),
+                        hold_first_keyframe(self._encode_keyframes(self._vae, small), keyframe_anchors),
                         MINIMAX_H3_KEYFRAME_NOISE_AUG,
                         lowres_noise_rows(
                             condition_noise,
-                            len(keyframes),
+                            len(keyframe_anchors),
                             latent_height,
                             latent_width,
                             self.vae_config.latent_channels,

@@ -275,8 +275,9 @@ def build_packed_sequence(
 ) -> MiniMaxH3PackedSequence:
     """Build the ``t2va`` / ``fl2va`` layout.
 
-    ``keyframe_anchors`` holds one ``"first"`` or ``"last"`` per conditioning
-    block, in packed order.
+    ``keyframe_anchors`` holds one ``"first"``, ``"first_hold"`` or ``"last"`` per
+    conditioning block, in packed order. ``"first_hold"`` repeats the start
+    image's block at latent frame 1's rotary time (frames 1-4).
     """
     _, patch_h, patch_w = patch_size
     rows_per_frame = (latent_height // patch_h) * (latent_width // patch_w)
@@ -303,10 +304,13 @@ def build_packed_sequence(
     for index, anchor in enumerate(keyframe_anchors):
         if anchor == "first":
             anchor_time = float(num_text_tokens)
+        elif anchor == "first_hold":
+            # The start image again at latent 1's rotary time, so frames 1-4 continue it rather than jump from it.
+            anchor_time = float(_temporal_position_grid(2, float(num_text_tokens))[1])
         elif anchor == "last":
             anchor_time = float(num_text_tokens) + _temporal_position_span(num_latent_frames) - _ROPE_FRAME_RESCALE
         else:
-            raise ValueError(f"a keyframe anchor must be 'first' or 'last', got {anchor!r}")
+            raise ValueError(f"a keyframe anchor must be 'first', 'first_hold' or 'last', got {anchor!r}")
         rows = slice(condition_start + index * rows_per_frame, condition_start + (index + 1) * rows_per_frame)
         position_ids[rows, 0] = anchor_time
         position_ids[rows, 1:] = frame_grid
