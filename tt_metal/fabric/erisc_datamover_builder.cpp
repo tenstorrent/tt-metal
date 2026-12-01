@@ -1802,6 +1802,7 @@ std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
     const uint32_t max_sender_channels = builder_config::get_max_sender_channel_count(
         fabric_context_.get_builder_context().get_intermesh_vc_config().vc2_forwards);
     std::vector<uint32_t> rt_args;
+    rt_args.reserve(2 * max_sender_channels);
     for (uint32_t i = 0; i < max_sender_channels; i++) {
         rt_args.push_back(static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[i]));
     }

@@ -440,7 +440,12 @@ void run(Mode mode) {
                     .defines = {{"FABRIC_2D", "1"}}});
             const auto& exit = send.cable->exit;
             // onto the cable here; to the exit chip, on this mesh; or toward the exit's mesh
-            const uint32_t route = send.from == exit.asic ? 0 : exit.mesh == my_mesh ? 1 : 2;
+            uint32_t route = 2;
+            if (send.from == exit.asic) {
+                route = 0;
+            } else if (exit.mesh == my_mesh) {
+                route = 1;
+            }
             std::vector<uint32_t> args = {
                 base + kSrcOffset,
                 base + kHeaderOffset,
