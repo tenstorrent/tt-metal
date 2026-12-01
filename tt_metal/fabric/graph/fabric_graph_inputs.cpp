@@ -292,6 +292,29 @@ std::vector<ChannelPort> ports_from_domain_links(
     return out;
 }
 
+void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain) {
+    std::map<FabricNodeId, std::map<RoutingDirection, std::set<uint32_t>>> planes;
+    for (const auto& p : ports) {
+        if (const auto d = domain.direction(p.node, p.peer)) {
+            planes[p.node][*d].insert(p.plane);
+        }
+    }
+    for (const auto& [node, by_direction] : planes) {
+        const auto& [d0, p0] = *by_direction.begin();
+        for (const auto& [d, p] : by_direction) {
+            TT_FATAL(
+                p.size() == p0.size(),
+                "inter-domain: {} has {} routing planes toward {} but {} toward {}; VC2 needs the same count in every "
+                "domain direction (routing-plane-count mismatches aren't supported yet)",
+                node,
+                p0.size(),
+                enchantum::to_string(d0),
+                p.size(),
+                enchantum::to_string(d));
+        }
+    }
+}
+
 std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> vc2_directions(
     const std::vector<Port>& ports, const InterDomainMesh& domain) {
     std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> directions;

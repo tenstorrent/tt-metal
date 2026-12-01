@@ -163,6 +163,7 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         .wrap_around_meshes = wrap_around_meshes};
     if (options.vc_config.vc2_forwards) {
         const auto& domain = fabric_context.get_inter_domain_mesh();
+        check_vc2_planes(ports, domain);
         options.vc2_directions = vc2_directions(ports, domain);
         for (const auto& [node, chip] : domain.domain_chip) {
             log_info(tt::LogFabric, "fabric graph: VC2 domain chip {} is {}", chip, node);
