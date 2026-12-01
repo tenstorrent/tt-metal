@@ -1256,6 +1256,10 @@ void kernel_main() {
                 // batch. The running sum ping-pongs through cb_acc ACROSS blocks; the last expert of the last
                 // block writes cb_down_out, which the writer drains once into the [1, B, H] DRAM output.
                 // ===============================================================================
+                // A narrow grid gives a core shards_per_core ADJACENT [I, 64] down shards, read back to back into one
+                // slot: its block is kSerialOut = 2S output tiles, weight tile (k, n) of shard n / 2 at
+                // (n / 2) * (2 * i_tiles) + 2k + n % 2 (== 2k + n at S == 1). The 2S tiles share one DEST acquire.
+                constexpr uint32_t kSerialOut = shards_per_core * kOutTilesPerCore;
                 const uint32_t block_act_tiles = block_experts * i_tiles;
                 act_cb.wait_front(block_act_tiles);
                 rscalar_cb.wait_front(block_experts);
@@ -1270,7 +1274,7 @@ void kernel_main() {
                     pack_reconfig_data_format(cb_mm_id);
                     custom_mm_block_init_short<false, CustomMmDestLayout::DefaultSplitAcc>(
                         cb_act_id, cb_down_w_id, cb_mm_id, kOutTilesPerCore);
-                    mm_cb.reserve_back(kOutTilesPerCore);
+                    mm_cb.reserve_back(kSerialOut);  // == kOutTilesPerCore: custom_mm runs S == 1 only
 
                     tile_regs_acquire();
                     custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true>(
@@ -1283,22 +1287,25 @@ void kernel_main() {
                     // reconfig_data_format would keep the old face_r_dim in the unpacker.
                     reconfig_full_operand(cb_down_w_id, cb_act_id);
                     pack_reconfig_data_format(cb_mm_id);
-                    mm_cb.reserve_back(kOutTilesPerCore);
+                    mm_cb.reserve_back(kSerialOut);
 
                     tile_regs_acquire();
-                    for (uint32_t n = 0; n < kOutTilesPerCore; ++n) {
+                    for (uint32_t n = 0; n < kSerialOut; ++n) {
+                        const uint32_t w_base =
+                            (n / kOutTilesPerCore) * (i_tiles * kOutTilesPerCore) + n % kOutTilesPerCore;
                         for (uint32_t k = 0; k < i_tiles; ++k) {
-                            matmul_tiles(cb_act_id, cb_down_w_id, act_base + k, k * kOutTilesPerCore + n, n);
+                            matmul_tiles(cb_act_id, cb_down_w_id, act_base + k, w_base + k * kOutTilesPerCore, n);
                         }
                     }
 #endif
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_tile(0, cb_mm_id);
-                    pack_tile(1, cb_mm_id);
+                    for (uint32_t n = 0; n < kSerialOut; ++n) {
+                        pack_tile(n, cb_mm_id);
+                    }
                     tile_regs_release();
 
-                    mm_cb.push_back(kOutTilesPerCore);
+                    mm_cb.push_back(kSerialOut);
                     down_w_cb.pop_front(down_reserve_tiles);
 
                     // The accumulation spans every block, so what matters is an expert's position in the whole
@@ -1317,31 +1324,33 @@ void kernel_main() {
                     // Otherwise it is staged in cb_wtmp and added to the accumulator below.
                     const uint32_t mul_dst_id = first ? (last ? cb_down_out_id : cb_acc_id) : cb_wtmp_id;
                     CircularBuffer mul_dst_cb(mul_dst_id);
-                    mm_cb.wait_front(kOutTilesPerCore);
+                    mm_cb.wait_front(kSerialOut);
                     mul_tiles_hifi4_init(cb_mm_id, cb_rscalar_id);
                     // reconfig_full_operand: SrcA moves from cb_down_w (face_r_dim=16) to cb_mm
                     // (face_r_dim = input_tile_h). Face geometry changes on tiny inputs.
                     reconfig_full_operand(cb_mm_id, cb_rscalar_id);
                     pack_reconfig_data_format(mul_dst_id);
-                    mul_dst_cb.reserve_back(kOutTilesPerCore);
+                    mul_dst_cb.reserve_back(kSerialOut);
 
                     tile_regs_acquire();
-                    mul_tiles_hifi4(cb_mm_id, cb_rscalar_id, 0, j, 0);
-                    mul_tiles_hifi4(cb_mm_id, cb_rscalar_id, 1, j, 1);
+                    for (uint32_t n = 0; n < kSerialOut; ++n) {
+                        mul_tiles_hifi4(cb_mm_id, cb_rscalar_id, n, j, n);
+                    }
                     tile_regs_commit();
-                    mm_cb.pop_front(kOutTilesPerCore);
+                    mm_cb.pop_front(kSerialOut);
                     tile_regs_wait();
-                    pack_tile(0, mul_dst_id);
-                    pack_tile(1, mul_dst_id);
+                    for (uint32_t n = 0; n < kSerialOut; ++n) {
+                        pack_tile(n, mul_dst_id);
+                    }
                     tile_regs_release();
-                    mul_dst_cb.push_back(kOutTilesPerCore);
+                    mul_dst_cb.push_back(kSerialOut);
 
                     // ---- accumulate: out = acc + weighted_e (only once there is a prior partial sum). ----
                     if (!first) {
                         const uint32_t add_dst_id = last ? cb_down_out_id : cb_acc_id;
                         CircularBuffer add_dst_cb(add_dst_id);
-                        acc_cb.wait_front(kOutTilesPerCore);
-                        wtmp_cb.wait_front(kOutTilesPerCore);
+                        acc_cb.wait_front(kSerialOut);
+                        wtmp_cb.wait_front(kSerialOut);
                         add_init(cb_acc_id, cb_wtmp_id);
                         // Both cb_acc and cb_wtmp share the input tile shape, so face geometry does
                         // not change here; reconfig_full_operand costs a couple of extra register
@@ -1349,19 +1358,21 @@ void kernel_main() {
                         // consistent (defensive against later CB shape changes).
                         reconfig_full_operand(cb_acc_id, cb_wtmp_id);
                         pack_reconfig_data_format(add_dst_id);
-                        add_dst_cb.reserve_back(kOutTilesPerCore);
+                        add_dst_cb.reserve_back(kSerialOut);
 
                         tile_regs_acquire();
-                        add_tiles(cb_acc_id, cb_wtmp_id, 0, 0, 0);
-                        add_tiles(cb_acc_id, cb_wtmp_id, 1, 1, 1);
+                        for (uint32_t n = 0; n < kSerialOut; ++n) {
+                            add_tiles(cb_acc_id, cb_wtmp_id, n, n, n);
+                        }
                         tile_regs_commit();
-                        acc_cb.pop_front(kOutTilesPerCore);
-                        wtmp_cb.pop_front(kOutTilesPerCore);
+                        acc_cb.pop_front(kSerialOut);
+                        wtmp_cb.pop_front(kSerialOut);
                         tile_regs_wait();
-                        pack_tile(0, add_dst_id);
-                        pack_tile(1, add_dst_id);
+                        for (uint32_t n = 0; n < kSerialOut; ++n) {
+                            pack_tile(n, add_dst_id);
+                        }
                         tile_regs_release();
-                        add_dst_cb.push_back(kOutTilesPerCore);
+                        add_dst_cb.push_back(kSerialOut);
                     }
                 }
 

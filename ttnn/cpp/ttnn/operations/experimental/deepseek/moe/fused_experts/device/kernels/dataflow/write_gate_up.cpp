@@ -208,8 +208,9 @@ void kernel_main() {
     const bool swiglu_core = local_idx < num_producers;
     const uint32_t swiglu_col_start =
         num_expert_groups > 1 ? local_idx * i_shards_per_core * swiglu_tiles : core_index * swiglu_tiles;
+    // Serial: core_index's shards_per_core adjacent down shards are output tiles [core*2S, core*2S + 2S).
     const uint32_t out_col_start =
-        num_expert_groups > 1 ? down_local * shards_per_core * kOutTiles : core_index * kOutTiles;
+        num_expert_groups > 1 ? down_local * shards_per_core * kOutTiles : core_index * shards_per_core * kOutTiles;
     // This core's chunk belongs to hub1 if it starts at or past the I split; otherwise to hub0. With
     // one hub `split_col == i_tiles`, so every chunk goes to hub0.
     const bool chunk_is_hub1 = swiglu_col_start >= split_col;
@@ -707,10 +708,11 @@ void kernel_main() {
             }
 
             // The compute kernel has already summed routing_w[e] * down_e over all experts into
-            // cb_down_out, so the writer drains it once into output pages idx*2 + {0, 1}.
-            cb_down_out.wait_front(kOutTiles);
-            write_output(kOutTiles);
-            cb_down_out.pop_front(kOutTiles);
+            // cb_down_out, so the writer drains it once into output pages idx*2S + [0, 2S).
+            constexpr uint32_t kSerialOut = shards_per_core * kOutTiles;
+            cb_down_out.wait_front(kSerialOut);
+            write_output(kSerialOut);
+            cb_down_out.pop_front(kSerialOut);
         }
         // Every Semaphore::up above is a non-posted atomic; async_write_barrier does not drain those.
         noc.async_atomic_barrier();

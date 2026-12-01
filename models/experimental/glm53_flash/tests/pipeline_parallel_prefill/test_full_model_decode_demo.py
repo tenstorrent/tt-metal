@@ -55,7 +55,7 @@ pytestmark = pytest.mark.skipif(SNAPSHOT is None, reason="GLM-5.3-Flash checkpoi
 CACHE = Path(os.environ.get("GLM_PP_CACHE", Path.home() / ".cache/ttnn/models/glm53_flash_pp"))
 MAX_NEW_TOKENS = int(os.environ.get("GLM_PP_MAX_NEW_TOKENS", "2560"))
 PREFILL_MODE = os.environ.get("GLM_PP_PREFILL", "prefill")
-CHUNK = int(os.environ.get("GLM_PP_CHUNK", "2048"))
+CHUNK = int(os.environ.get("GLM_PP_CHUNK", "0"))  # 0: auto (fill every pipeline stage)
 TRACED = os.environ.get("GLM_PP_TRACED", "1") != "0"
 HOST_INPUT = os.environ.get("GLM_PP_HOST_INPUT", "copy")  # "h2d": H2D socket (Wormhole: < 64 steps, see traced_decode)
 SPEC = os.environ.get("GLM_PP_SPEC", "0") not in ("0", "", "false")  # MTP speculative decode (spec_decode.py)

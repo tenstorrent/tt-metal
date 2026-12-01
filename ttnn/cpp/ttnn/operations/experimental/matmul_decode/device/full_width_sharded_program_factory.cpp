@@ -335,8 +335,13 @@ ProgramDescriptor MatmulDecodeDeviceOperation::FullWidthSharded::create_descript
         inB_N_tiles_per_core,
         inA_K_tiles_per_core,
     };
+    // Wormhole: accumulate K in fp32 DEST. In 16-bit DEST the K loop's partial sums gain a small upward bias per tile
+    // (outputs ~1.2% too large at K = 1024, ~7% at K = 6144). fp32 DEST holds 4 tiles in half-sync, and the kernel
+    // keeps out_block_h = M_tiles of them, so larger blocks stay 16-bit.
+    const bool fp32_dest_acc = device->arch() == tt::ARCH::WORMHOLE_B0 && M_tiles <= 4;
     compute_kernel_desc.config = ComputeConfigDescriptor{
         .math_fidelity = MathFidelity::HiFi4,
+        .fp32_dest_acc_en = fp32_dest_acc,
         .math_approx_mode = false,
     };
     desc.kernels.push_back(std::move(compute_kernel_desc));

@@ -29,6 +29,21 @@ namespace ttnn::operations::experimental::deepseek::moe::fused_experts {
 // num_weight_shards / kGridY columns wide (8x8 at H == 4096, 10x8 at H == 5120).
 inline constexpr uint32_t kGridY = 8;
 
+// Serial path on a grid narrower than num_weight_shards / kGridY (Wormhole's 8 columns at H == 6144): each core
+// takes `S` ADJACENT 64-column down shards -- a contiguous 2S-tile run of the output row -- so the grid is
+// num_weight_shards / (S * kGridY) columns wide. The DRAM layout is unchanged (the reader fetches the S shards back to
+// back into one slot). 1 whenever the one-shard grid fits, so wide grids behave exactly as before. S is capped at
+// kMaxSerialShardsPerCore: the down block's 2S tiles share one fp32 DEST (4 tiles in half-sync).
+inline constexpr uint32_t kMaxSerialShardsPerCore = 2;
+inline uint32_t fused_experts_serial_shards_per_core(uint32_t num_weight_shards, uint32_t grid_x) {
+    for (uint32_t s = 1; s <= kMaxSerialShardsPerCore; ++s) {
+        if (num_weight_shards % (s * kGridY) == 0u && num_weight_shards / (s * kGridY) <= grid_x) {
+            return s;
+        }
+    }
+    return 1u;  // does not fit: the program factory reports the grid it needed
+}
+
 // 6-expert path: one 2-column group per expert on a 12-wide grid. gate_up splits I over the group's
 // first `num_producers` cores -- the largest divisor of I/32 that fits the group, so all 2x8 = 16 at
 // I/32 == 16 or 64, and 6 of them at TP12's I/32 == 6 -- on 2x9 = 18 cores (12x9 grid) when I/32
