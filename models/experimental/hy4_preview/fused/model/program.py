@@ -726,12 +726,25 @@ class Stack:
         # layers 9,015 merges a chip without one cut outside the windows, tokens and logits identical, the
         # full-indexer half 365.9 -> 354.9 us. HY4_TOPK_WIN=0: the three rounds of ``bits``)
         self.topk_win = os.environ.get("HY4_TOPK_WIN", TOPK_WIN_DEFAULT) != "0"
+        # HY4_SEL_ONE=1 (off by default): a full layer's scan, merge and cut as ONE program between its P1 and its P2
+        # (selection_programs): two launches fewer, and the survivor goes from the scan's root core of a user
+        # straight into the merge's user core (no write to DRAM and two reads back on the way to the table; no L1
+        # tensor of its own: the user core reads the root core's output buffer). The
+        # merge's cores then lie beside the scan's 8 x 8 grid: sender (0, 8), hub (1, 8), the users (2..9, 8), and
+        # the cut runs on the users' cores (their second data-movement processor). The table it writes is the
+        # three programs' in every bit (the same survivor, the same counts, the same cut word).
+        self.sel_one = os.environ.get("HY4_SEL_ONE") == "1"
         self.merge = tm.TopkMergeHub(
             self.mesh,
             users=ROWS,
             bits=tuple(bits),
             survivors=self.scan.out,
             cuts=self.cut.cuts,
+            **(
+                {"sender_core": (0, 8), "hub_core": (1, 8), "one": [self.scan.core_of(u, 0) for u in range(ROWS)]}
+                if self.sel_one
+                else {}
+            ),
             **({"windows": True} if self.topk_win else {}),
             # (the timing build: the hub's and the user cores' stamps: tests/test_step_map.py's SELECT line)
             **({"timing": True} if self.timing else {}),
@@ -759,9 +772,9 @@ class Stack:
     def _use16(self, state):
         """rows16: the layer's 16-row sets as the current ones of the 16-row AttnLayer and MlpLayer."""
         a = self.a16
-        assert a is not None and state.attn16 is not None and (state.mlp16 or state.dense2) is not None, (
-            f"layer {state.key} has no 16-row program set (a full-indexer layer)"
-        )
+        assert (
+            a is not None and state.attn16 is not None and (state.mlp16 or state.dense2) is not None
+        ), f"layer {state.key} has no 16-row program set (a full-indexer layer)"
         for k in A.LayerSet.FIELDS:
             setattr(a, k, getattr(state.attn16, k))
         state.attn16.programs = {}
@@ -787,7 +800,9 @@ class Stack:
         a._programs = {}
         out = [("p1", *p1), ("p2", *p2)]
         # (a dense layer: its 8-row program on the first site, then on the second: Stack._dense2)
-        for name, m in (("mlp", state.mlp16),) if state.mlp16 is not None else (("mlp", state.mlp), ("mlp2", state.dense2)):
+        for name, m in (
+            (("mlp", state.mlp16),) if state.mlp16 is not None else (("mlp", state.mlp), ("mlp2", state.dense2))
+        ):
             io, desc = m.program(post=bool(mlp_post))
             out.append((name, [t for t in io if not isinstance(t, Alias)], desc))
         return out
@@ -863,6 +878,16 @@ class Stack:
         merge's and the cut's are one each for all layers."""
         assert state.full and self.scan is not None
         scan, cut, merge = self.scan, self.cut, self.merge
+        if getattr(self, "sel_one", False):
+            mesh_desc = ttnn.MeshProgramDescriptor()
+            for coord in scan.coords:
+                desc = self._sel_one_chip(state, coord)
+                mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
+            io = []
+            for t in scan.io_tensors() + merge.io_tensors() + cut._io():
+                if not any(t is u for u in io):
+                    io.append(t)
+            return [("sel", io, mesh_desc)]
         if "merge" not in self._sel_descs:
             self._sel_descs["merge"], self._sel_descs["cut"] = merge.descriptor(), cut.descriptor()
         slots = [u * self.full_layers + state.rank for u in range(ROWS)]
@@ -872,11 +897,38 @@ class Stack:
             ("cut", cut._io(), self._sel_descs["cut"]),
         ]
 
+    def _sel_one_chip(self, state, coord):
+        """HY4_SEL_ONE: the ONE program of a full layer's scan, merge and cut on chip ``coord``: the scan's kernels
+        on its 64 cores (program semaphores 8, 9), the merge's hub, user and sender kernels on (0..9, 8), the cut on
+        the user cores' other data-movement processor (program semaphores 0..7). Hand-overs inside the program:
+        scan root core u -> user core u (the survivor's address, counted); user kernel -> cut kernel (counted)."""
+        from models.experimental.hy4_preview.fused.collective import collective as cl
+        from models.experimental.hy4_preview.fused.merges import topk_merge as tm
+
+        scan, cut, hub = self.scan, self.cut, self.merge
+        assert hub.one is not None and tm.CB_SURVIVOR == 0
+        assert not set(hub.user_cores + [hub.hub_core, hub.sender_core]) & set(scan.cores)
+        d = hub.device_index[tuple(coord)]
+        state_addr = ttnn.get_device_tensors(hub.state)[d].buffer_address()
+        slots = [u * self.full_layers + state.rank for u in range(ROWS)]
+        desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+        scan.append_to(
+            desc, coord, semaphore_base=8, slots=slots, rank=state.rank,
+            handover=(hub.user_cores, state_addr + 4 * tm.W_SURV),
+        )  # fmt: skip
+        frag = cl.Fragment(self.mesh, coord, desc, hub.sender_core, [hub.hub_core], hub.wait_limit, timing=hub.timing)
+        hub.append_to(desc, frag, coord)
+        frag.finish()
+        cut.append_to(desc, coord, hub.user_cores, state_addr, hub.wait_limit)
+        return desc
+
     def _selection_chip(self, state, coord):
         """[(name, ProgramDescriptor)] of the scan's and the merge's program on one chip (cb_audit, l1_report). The
         cut's is built inside Cut.descriptor: 2 x 4,096 + 8,192 + 64 B of buffers on the users' root scan cores."""
         from models.experimental.hy4_preview.fused.collective import collective as cl
 
+        if getattr(self, "sel_one", False):
+            return [("sel", self._sel_one_chip(state, coord))]
         new = lambda: ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         slots = [u * self.full_layers + state.rank for u in range(ROWS)]
         scan = self.scan.append_to(new(), coord, slots=slots, rank=state.rank)
@@ -894,7 +946,9 @@ class Stack:
             # (AttnLayer(link2 >= 3): the first sender has the first half of X5's parts as its first ops)
             first = a.t.split if getattr(a, "link2", 0) >= 3 else len(A.REDUCE)
             done = [a.noc_word(A.SENDER), a.aword(A.W_SERVED), (1 << first) - 1]
-            counters = [(a.noc_word(c), mt.word_address(tp.W_S1)) for c in self.mlp_reduce]  # the MLP's stage-1 arrivals
+            counters = [
+                (a.noc_word(c), mt.word_address(tp.W_S1)) for c in self.mlp_reduce
+            ]  # the MLP's stage-1 arrivals
             words, scratch, processor, noc = base, base + 128, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0
         else:  # finished: the reduce cores have staged the row sum (the MLP's last read of its stage-1 landing)
             # (MlpLayer.link2: the first sender has the first half of the parts; the second half's bits are on the

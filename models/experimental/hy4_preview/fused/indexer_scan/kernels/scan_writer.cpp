@@ -18,6 +18,14 @@
 #include "api/dataflow/dataflow_api.h"
 #include "scan_common.hpp"
 
+#ifdef HY4_SCAN_PAD
+// indexer_scan.py (the environment's HY4_SCAN_PAD, bytes, a multiple of 16; unset: no pad): text that does nothing: the
+// size of the scan cores' kernel group, i.e. of the scan's (or, with HY4_SEL_ONE=1, the one selection program's) entry
+// in the kernel-config ring (fused/model/tests/test_launch_ring.py: with every entry of a pass the same size no launch
+// is held back until the program before has ended).
+__attribute__((used, section(".text"))) const uint8_t hy4_scan_pad[HY4_SCAN_PAD] = {1};
+#endif
+
 namespace {
 
 using namespace hy4_scan;
@@ -88,6 +96,20 @@ void kernel_main() {
         cb_wait_front(cb_out, survivor_tiles);
         HY4_SEL_STAMP(5);
         const uint32_t out_ptr = get_read_ptr(cb_out);
+#ifdef HY4_SEL_ONE
+        // (fused/model Stack(sel_one): the scan, the cross-chip merge and the cut as ONE program) The user's root
+        // core hands the survivor straight to the merge's user core of this user: it counts THE ADDRESS of the
+        // survivor in this core's L1 into a word of that core's state tile (zero at rest); topk_user.cpp waits for
+        // it (bounded), takes it off and reads the two tiles from here. The buffer keeps them until the program
+        // ends (nothing is pushed behind the survivor). The write to DRAM below stays (the host's readers of the
+        // survivor), behind the hand-over.
+        {
+            const uint32_t user_xy = get_arg_val<uint32_t>(6 + 2 * max_levels);
+            const uint32_t counter = get_arg_val<uint32_t>(7 + 2 * max_levels);
+            noc_semaphore_inc(get_noc_addr(user_xy & 0xFFFF, user_xy >> 16, counter), out_ptr);
+            noc_async_atomic_barrier();
+        }
+#endif
         for (uint32_t tile = 0; tile < survivor_tiles; ++tile) {
             noc_async_write(
                 out_ptr + tile * word_tile_bytes,

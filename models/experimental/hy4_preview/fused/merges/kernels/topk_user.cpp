@@ -38,6 +38,13 @@ constexpr uint32_t word_tile_bytes = 4096;
 static_assert(rounds >= 1 && rounds <= 4 && bits[0] + bits[1] + bits[2] + bits[3] == 16);
 
 constexpr uint32_t ST_RECORD = 16, ST_GO = 32, ST_STAMPS = 8;
+// HY4_SEL_ONE (fused/model Stack(sel_one): the scan, this merge and the cut in ONE program): two more words of this
+// core's state tile, both zero at rest and consumed inside the launch: ST_SURV, into which the scan's root core of
+// this user (runtime argument 8: its NoC x | y << 16) counts THE ADDRESS of its output buffer when the survivor is
+// there: this kernel takes the count off and reads the two tiles from that core's L1 (no read from DRAM, no L1 of
+// its own); ST_CUT, counted by this kernel when the hub's result is in words 0..3: the cut kernel on this core's other
+// data-movement processor (indexer_scan/kernels/cut.cpp) waits for it and takes it off.
+constexpr uint32_t ST_SURV = 40, ST_CUT = 41;
 
 FORCE_INLINE uint64_t interleaved_page(uint32_t base, uint32_t page, uint32_t page_bytes) {
     return get_noc_addr_from_bank_id<true>(page % NUM_DRAM_BANKS, base + (page / NUM_DRAM_BANKS) * page_bytes);
@@ -67,6 +74,30 @@ void kernel_main() {
     const uint64_t staging_noc = get_noc_addr(sender_xy & 0xFFFF, sender_xy >> 16, staging);
 
     WAYPOINT("TURD");
+#ifdef HY4_SEL_ONE
+    (void)survivor_addr;
+    (void)survivor_page;
+    const uint32_t root_xy = get_arg_val<uint32_t>(arg++);
+    const uint32_t survivor = get_write_ptr(cb_survivor);
+    bool no_survivor = false;
+    {
+        uint32_t got = 0;
+        if (hy4_collective::wait_min(state + 4 * ST_SURV, 1, got)) {
+            noc_semaphore_inc(get_noc_addr(state + 4 * ST_SURV), 0u - got);
+            noc_async_atomic_barrier();
+            for (uint32_t tile = 0; tile < 2; ++tile) {
+                noc_async_read(
+                    get_noc_addr(root_xy & 0xFFFF, root_xy >> 16, got + tile * word_tile_bytes),
+                    survivor + tile * word_tile_bytes,
+                    word_tile_bytes);
+            }
+            noc_async_read_barrier();
+        } else {
+            no_survivor = true;  // (the scan never handed over: the buffer is taken as it is, the flag below)
+        }
+    }
+    invalidate_l1_cache();
+#else
     const uint32_t survivor = get_write_ptr(cb_survivor);
     for (uint32_t tile = 0; tile < 2; ++tile) {
         noc_async_read(
@@ -76,6 +107,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     invalidate_l1_cache();
+#endif
     const volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(survivor);
     st[ST_STAMPS + 1] = hy4_collective::now();
 
@@ -198,6 +230,14 @@ void kernel_main() {
     }
     st[ST_STAMPS + 5] = hy4_collective::now();
     st[ST_STAMPS + 6] = recounts;
+#ifdef HY4_SEL_ONE
+    if (no_survivor) {
+        st[1] = st[1] | (hy4_topk::FLAG_TIMEOUT << 16);
+    }
+    // the result (or what a wait that ran out left) is in words 0..3: the cut kernel of this core may go
+    noc_semaphore_inc(get_noc_addr(state + 4 * ST_CUT), 1);
+    noc_async_atomic_barrier();
+#endif
     WAYPOINT("TUDN");
 #endif
 }

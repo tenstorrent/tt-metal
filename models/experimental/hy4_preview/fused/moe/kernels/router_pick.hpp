@@ -13,6 +13,15 @@
 
 namespace hy4moe {
 
+// q30 (moe_dm.hpp) with one fast path: sign 0 and exponent 120..127 (a sigmoid score in [2^-7, 1)) is exactly
+// q30's m << (e - 120); every other bit pattern goes through q30 itself. The same int32 for every input.
+FORCE_INLINE int32_t q30_fast(uint32_t b) {
+    if ((b - 0x3C000000u) < 0x04000000u) {
+        return static_cast<int32_t>(((b & 0x7FFFFFu) | 0x800000u) << (((b >> 23) & 0xFFu) - 120u));
+    }
+    return q30(b);
+}
+
 // value v * 2^-frac -> BF16 bits, round to nearest (hub_router.cpp to_bf16)
 inline uint16_t pick_to_bf16(uint64_t v, int32_t frac) {
     if (v == 0) {
@@ -42,17 +51,32 @@ inline void pick_weights(const int32_t* sq, uint32_t scale_q16, uint16_t* out) {
         }
         sum += v[j];
     }
+    // The long division above yields q = floor(v * 2^23 / sum) (v <= sum < 2^27, v < 2^24). The same q from one
+    // reciprocal a row: M = floor(2^47 / sum) by long division in 32 bits (digits 2^31 / sum, then 5, 5, 5, 1 bits),
+    // the estimate (v * M) >> 24 is q or q - 1 (its error is below v / 2^24 < 1), and one remainder test
+    // (r = v 2^23 - est sum in [0, 2 sum) < 2^28: exact modulo 2^32) fixes it. Bit for bit the long division's q.
+    uint64_t M = 0;
+    if (sum > 0) {
+        const uint32_t q1 = 0x80000000u / sum;
+        uint32_t rem = 0x80000000u - q1 * sum;
+        M = q1;
+        for (uint32_t step = 0; step < 3; ++step) {
+            rem <<= 5;
+            const uint32_t d = rem / sum;
+            M = (M << 5) | d;
+            rem -= d * sum;
+        }
+        rem <<= 1;
+        const uint32_t d = rem / sum;
+        M = (M << 1) | d;
+    }
     for (uint32_t j = 0; j < K; ++j) {
         uint32_t q = 0;
         if (sum > 0) {
-            uint32_t n = v[j] << 8;
-            q = n / sum;
-            uint32_t rem = n - q * sum;
-            for (uint32_t step = 0; step < 3; ++step) {
-                rem <<= 5;
-                const uint32_t d = rem / sum;
-                q = (q << 5) | d;
-                rem -= d * sum;
+            q = static_cast<uint32_t>((static_cast<uint64_t>(v[j]) * M) >> 24);
+            const uint32_t r = (v[j] << 23) - q * sum;
+            if (r >= sum) {
+                ++q;
             }
         }
         out[j] = pick_to_bf16(static_cast<uint64_t>(q) * scale_q16, 39);
@@ -108,9 +132,11 @@ inline void cut_rows(
         }
         for (uint32_t face = 0; face < 2; ++face) {
             const uint32_t* w = tile + (face * ROWS + r) * 16;
+            const int32_t* bf = bias + face * 16;
+            const uint32_t e0 = column * 32 + face * 16;
             for (uint32_t j = 0; j < 16; ++j) {
-                const int32_t s = q30(w[j]);
-                insert_candidate<K>(best, s + bias[face * 16 + j], s, column * 32 + face * 16 + j);
+                const int32_t s = q30_fast(w[j]);
+                insert_candidate<K>(best, s + bf[j], s, e0 + j);
             }
         }
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + ROW_LIST_BYTES)[0] = 1;  // the tag
@@ -151,9 +177,10 @@ inline bool scan_column(
     for (uint32_t face = 0; face < 2; ++face) {
         const uint32_t* w = tile + (face * ROWS + row) * 16;
         const uint32_t e0 = c * 32 + face * 16;
+        const int32_t* bf = bias + e0;
         for (uint32_t j = 0; j < 16; ++j) {
-            const int32_t sc = q30(w[j]);
-            insert_candidate<K>(best, sc + bias[e0 + j], sc, e0 + j);
+            const int32_t sc = q30_fast(w[j]);
+            insert_candidate<K>(best, sc + bf[j], sc, e0 + j);
         }
     }
     if (tag != nullptr) {
