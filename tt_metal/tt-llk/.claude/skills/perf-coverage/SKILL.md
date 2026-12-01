@@ -46,7 +46,8 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
   `_quasar`. One lumped wrapper cannot pair with several functional families;
   split it.
 - `CROSS_ARCH_FUNCTION_EXCEPTIONS` pairs a function that lives in a different
-  module on the other side. Use it only for that. Two modules of one op whose
+  module on the other side, or under a different name in the same module
+  (Quasar `test_matmul_tiny` against WH/BH `test_math_matmul`). Use it only for that. Two modules of one op whose
   stems differ (`pack_dest_bank` against `pack_l1_acc`) are a naming bug: rename
   the module (`perf-test`, "Renames").
 

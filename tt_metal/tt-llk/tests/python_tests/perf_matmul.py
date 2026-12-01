@@ -1,18 +1,32 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from itertools import chain
 from typing import Callable, List, Union
 
 import pytest
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
 from helpers.golden_generators import TILE_DIM
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
+    DEST_ACC_MODES,
     DestAccumulation,
     DestSync,
+    StochasticRounding,
 )
 from helpers.matmul_sweep import (
+    DEST_RT_CT_BLOCKS,
+    MATMUL_CONFIG_AXES,
+    MatmulConfig,
     dest_corner_mn,
+    generate_face_layout_config_sweep,
+    generate_tile_dims,
+    matmul_config_columns,
+    matmul_config_from_axes,
+    mid_fill_rt_ct_pairs,
+    skip_matmul_combination,
+    sweep_tiny_tiles_matmul,
     unpack_matmul_fits_perf_ring,
 )
 from helpers.param_config import (
@@ -22,12 +36,23 @@ from helpers.param_config import (
     parametrize,
 )
 from helpers.perf.core import ALL_PERF_RUN_TYPES
-from test_matmul import _run_matmul_test
+from test_matmul import full_tile_matmul_config, run_matmul_perf
 
-# Long K only: perf_math_matmul times kt 1 and 4 through the same kernel. kt=32 is
-# perf-only; the PERF_ADDRESS ring lets long K fit in L1.
-KT_DIMS = [32]
+# 128 is 8× faster than the original 1024 and within 0.2% of its
+# TILE_LOOP mean/median/max on a WH card (counters off).  Every
+# variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
+# factoring path remains exercised.
+PERF_LOOP_FACTOR = 128
+
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
+
+# ---------------------------------------------------------------------------
+# test_perf_matmul: long K over the dest corners.
+# ---------------------------------------------------------------------------
+
+# Long K only: test_perf_math_matmul times kt 1 and 4. kt=32 is perf-only; the
+# PERF_ADDRESS ring lets long K fit in L1.
+KT_DIMS = [32]
 
 
 def generate_dest_corner_combinations(max_tiles: int, kt_dims=KT_DIMS) -> List[tuple]:
@@ -119,16 +144,247 @@ def test_perf_matmul(
     kt_dim,
     math_fidelity,
 ):
-    _run_matmul_test(
+    run_matmul_perf(
+        perf_report,
         math_fidelity,
+        full_tile_matmul_config(formats, dest_acc, ct_dim, rt_dim, kt_dim, dest_sync),
+        run_types=ALL_PERF_RUN_TYPES,
+        loop_factor=PERF_LOOP_FACTOR,
+    )
+
+
+# ---------------------------------------------------------------------------
+# test_perf_math_matmul: kt 1 and 4 over dest-fill grids, throttle, tiny tiles,
+# dest section hand-off, and the Blackhole row MOP.
+# ---------------------------------------------------------------------------
+
+MATH_MATMUL_FORMATS = input_output_formats(
+    [
+        DataFormat.Bfp8_b,
+        DataFormat.Float16_b,
+        DataFormat.Float32,
+    ]
+)
+# matmul_test.cpp never configures stochastic rounding, so perf holds it at No and does
+# not sweep it.
+STOCHASTIC_ROUNDING_MODES = [StochasticRounding.No]
+PERF_MATMUL_CONFIG_AXES = tuple(
+    axis for axis in MATMUL_CONFIG_AXES if axis != "stochastic_rnd"
+)
+
+# Dest-fill RT x CT from dest capacity, dest occupancy blocks, and half-dest
+# mid-fill when they fit. KT 1 and 4 (long K lives on test_perf_matmul).
+PERF_KT_DIMS = (1, 4)
+THROTTLE_LEVELS = (0, 5)
+DEST_HANDOFF_NUM_BLOCKS = 4
+
+
+def _dest_fill_rt_ct_pairs(max_tiles):
+    """Power-of-two dest-fill (rt, ct) pairs, dest occupancy blocks, and mid-fill when they fit dest."""
+    pairs = []
+    rt_dim = 1
+    while rt_dim <= max_tiles:
+        if max_tiles % rt_dim == 0:
+            pairs.append((rt_dim, max_tiles // rt_dim))
+        rt_dim *= 2
+    pairs.extend((rt, ct) for rt, ct in DEST_RT_CT_BLOCKS if rt * ct <= max_tiles)
+    pairs.extend(mid_fill_rt_ct_pairs(max_tiles))
+    return list(dict.fromkeys(pairs))
+
+
+def _fits_tiny_perf_tile_shape(cfg) -> bool:
+    rt_dim = cfg.tile_dimensions.rt_dim
+    ct_dim = cfg.tile_dimensions.ct_dim
+    kt_dim = cfg.tile_dimensions.kt_dim
+    max_tiles = max_dest_tiles(cfg.dest_acc, cfg.dest_sync)
+    half = max_tiles // 2
+    return (
+        cfg.dst_index == 0
+        and rt_dim == 1
+        and kt_dim == 1
+        and ct_dim in (1, half, max_tiles)
+    )
+
+
+def generate_perf_matmul_combinations():
+    """Regular matmul: dest-filling RT x CT grids, dest occupancy blocks, and mid-fill when they fit dest, with KT in {1, 4}."""
+    combinations = []
+    bfloat16_formats = {DataFormat.Float16_b, DataFormat.Float32}
+
+    for fmt in MATH_MATMUL_FORMATS:
+        is_fpu_bfloat16 = (
+            fmt.input_format in bfloat16_formats
+            and fmt.output_format in bfloat16_formats
+        )
+        for dest_acc in DEST_ACC_MODES:
+            if is_dest_acc_needed(fmt) and dest_acc == DestAccumulation.No:
+                continue
+            # Don't add invalid variants. If these variants are added LLK_ASSERTs are hit in math_matmul and unpack_matmul tests.
+            # In test_config.py, when compiling the test itself, dest_acc is changed to DestAccumulation.Yes, which causes the assert to be hit.
+            # Furthermore, this combo is not valid because Float16_b has 8-bit exponent and Float16 has 5-bit exponent which, when doing calculations with these formats it needs to be expanded to Float32, which requires dest_acc to be true
+            if (
+                dest_acc == DestAccumulation.No
+                and fmt.input_format == DataFormat.Float16_b
+                and fmt.output_format == DataFormat.Float16
+            ):
+                continue
+
+            for dest_sync in DEST_SYNC_MODES:
+                max_tiles = max_dest_tiles(dest_acc, dest_sync)
+                for stochastic_mode in STOCHASTIC_ROUNDING_MODES:
+                    for rt_dim, ct_dim in _dest_fill_rt_ct_pairs(max_tiles):
+                        for kt_dim in PERF_KT_DIMS:
+                            if skip_matmul_combination(
+                                stochastic_mode,
+                                dest_acc,
+                                is_fpu_bfloat16,
+                                kt_dim,
+                            ):
+                                continue
+                            tile_dims = generate_tile_dims(
+                                (
+                                    [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
+                                    [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
+                                )
+                            )
+                            for face_layout_config in generate_face_layout_config_sweep(
+                                math_matmul=True
+                            ):
+                                combinations.append(
+                                    MatmulConfig(
+                                        tile_dimensions=tile_dims,
+                                        face_layout_config=face_layout_config,
+                                        formats=fmt,
+                                        stochastic_rnd=stochastic_mode,
+                                        dst_index=0,
+                                        dest_sync=dest_sync,
+                                        dest_acc=dest_acc,
+                                    )
+                                )
+    return combinations
+
+
+MATH_MATMUL_COMBINATIONS = generate_perf_matmul_combinations()
+
+TINY_TILES_MATMUL_COMBINATIONS = [
+    cfg
+    for cfg in sweep_tiny_tiles_matmul(
+        MATH_MATMUL_FORMATS,
+        DEST_ACC_MODES,
+        STOCHASTIC_ROUNDING_MODES,
+        DEST_SYNC_MODES,
+        math_matmul=True,
+    )
+    if _fits_tiny_perf_tile_shape(cfg)
+]
+
+
+def _perf_config_columns(config):
+    """The ``PERF_MATMUL_CONFIG_AXES`` values of ``config``."""
+    return tuple(
+        column
+        for axis, column in zip(MATMUL_CONFIG_AXES, matmul_config_columns(config))
+        if axis in PERF_MATMUL_CONFIG_AXES
+    )
+
+
+def _math_matmul_rows(fidelities, configs, throttle, num_blocks, row_mop):
+    """(math_fidelity, *PERF_MATMUL_CONFIG_AXES, throttle, num_blocks, row_mop) rows."""
+    return (
+        (fidelity, *_perf_config_columns(config), throttle, num_blocks, row_mop)
+        for config in configs
+        for fidelity in fidelities
+    )
+
+
+MATH_MATMUL_TEST_PARAMS = list(
+    chain(
+        chain.from_iterable(
+            _math_matmul_rows(
+                ALL_MATH_FIDELITIES, MATH_MATMUL_COMBINATIONS, throttle, 1, False
+            )
+            for throttle in THROTTLE_LEVELS
+        ),
+        _math_matmul_rows(
+            ALL_MATH_FIDELITIES, TINY_TILES_MATMUL_COMBINATIONS, 0, 1, False
+        ),
+        _math_matmul_rows(
+            ALL_MATH_FIDELITIES,
+            [c for c in MATH_MATMUL_COMBINATIONS if c.tile_dimensions.kt_dim == 1],
+            0,
+            DEST_HANDOFF_NUM_BLOCKS,
+            False,
+        ),
+        # Blackhole row MOP at throttle 0: A/B against the first slice's throttle-0 per-tile rows.
+        _math_matmul_rows(ALL_MATH_FIDELITIES, MATH_MATMUL_COMBINATIONS, 0, 1, True),
+    )
+)
+
+
+@pytest.mark.perf
+@parametrize(
+    **flat_axes(
+        (
+            "math_fidelity",
+            *PERF_MATMUL_CONFIG_AXES,
+            "throttle",
+            "num_blocks",
+            "row_mop",
+        ),
+        MATH_MATMUL_TEST_PARAMS,
+    )
+)
+def test_perf_math_matmul(
+    math_fidelity,
+    formats,
+    dest_acc,
+    dest_sync,
+    dst_index,
+    input_tile_dimensions,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    unpack_transpose_faces,
+    throttle,
+    num_blocks,
+    row_mop,
+    perf_report,
+):
+    """
+    Performance test for matmul operations.
+
+    Regular matmul uses dest-filling RT x CT grids sized to dest capacity, dest
+    occupancy blocks (1×N through dest Half, 2×N, 4×1 / 4×2), and half-dest
+    mid-fill (2×2, 1×(cap/2), (cap/2)×1) when they fit, with KT in {1, 4} and
+    throttle 0 or 5. Tiny tiles cover ct=1, cap/2, and dest-fill ct. A
+    dest-handoff slice repeats dest_index=0 grids (NUM_BLOCKS=4, KT=1,
+    throttle=0).
+    """
+    if row_mop and get_chip_architecture() == ChipArchitecture.WORMHOLE:
+        pytest.skip("The row MOP is Blackhole only")
+    matmul_config = matmul_config_from_axes(
         formats,
         dest_acc,
+        dest_sync,
+        StochasticRounding.No,
+        dst_index,
+        input_tile_dimensions,
         ct_dim,
         rt_dim,
         kt_dim,
-        dest_sync,
-        is_perf=True,
-        perf_report=perf_report,
+        unpack_transpose_faces,
+    )
+
+    if is_dest_acc_needed(formats) and matmul_config.dest_acc == DestAccumulation.No:
+        pytest.skip("Dest accumulation must be enabled for this format")
+
+    run_matmul_perf(
+        perf_report,
+        math_fidelity,
+        matmul_config,
         run_types=ALL_PERF_RUN_TYPES,
-        loop_factor=128,
+        loop_factor=PERF_LOOP_FACTOR,
+        throttle=throttle,
+        row_mop=row_mop,
+        num_blocks=num_blocks,
     )
