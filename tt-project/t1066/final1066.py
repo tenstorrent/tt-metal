@@ -183,6 +183,8 @@ def main():
 
     # 2. the VBench rows
     left = [k for k, ok in sc.items() if not ok]
+    if left and ended:
+        die(f"the VBench list ended with {len(left)} clips unscored: {', '.join(left)}")
     rows = []
     for s in ROWS:
         if len(vb[s]) == 3:
