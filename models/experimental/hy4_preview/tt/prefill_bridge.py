@@ -340,10 +340,15 @@ class WeightMemo:
     ``active()``, every ``ttnn.as_tensor(..., cache_file_name=)`` on a device is answered from the tensors an earlier
     build under this memo loaded from the same file with the same dtype, layout and memory configuration. What a
     build makes for itself (buffers, tables without a cache file) is its own. ``hits`` / ``misses`` count the calls.
-    The stacks must be closed together: a shared tensor lives while one of them holds it."""
+    The stacks must be closed together: a shared tensor lives while one of them holds it.
+    The routed experts of a whole-expert MoE layer are not loaded that way (tt/moe/tt_routed_expert.py reads host
+    tensors from the cache files and places them itself): a load of them from the cache is answered from the lists
+    (gate, up, down tensors of the layer) an earlier build under this memo loaded with the same arguments
+    (``routed_hits`` / ``routed_misses`` count the layers)."""
 
     def __init__(self):
         self.tensors, self.hits, self.misses = {}, 0, 0
+        self.routed, self.routed_hits, self.routed_misses = {}, 0, 0
 
     def active(self):
         import contextlib
@@ -369,11 +374,31 @@ class WeightMemo:
                 memo.tensors[key] = real(*args, **kwargs)
                 return memo.tensors[key]
 
+            from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
+
+            load = TtRoutedExpert.__dict__["_convert_and_cache_expert_weights"]
+
+            def routed_experts(torch_weights, experts_per_chip, mesh_device, weights_dtype, cache_path, prefix, device=None, **kwargs):
+                if torch_weights is not None or device is None or cache_path is None or prefix is None:
+                    return load.__func__(torch_weights, experts_per_chip, mesh_device, weights_dtype, cache_path, prefix, device, **kwargs)
+                key = (str(cache_path), str(prefix), str(weights_dtype), int(experts_per_chip), device.id()) + tuple(
+                    str(kwargs.get(k)) for k in ("emb_dim", "hidden_dim", "weights_dram_nd_sharded", "sp_axis")
+                )
+                held = memo.routed.get(key)
+                if held is not None and all(t.is_allocated() for part in held for t in part):
+                    memo.routed_hits += 1
+                    return held
+                memo.routed_misses += 1
+                memo.routed[key] = load.__func__(torch_weights, experts_per_chip, mesh_device, weights_dtype, cache_path, prefix, device, **kwargs)
+                return memo.routed[key]
+
             ttnn.as_tensor = as_tensor
+            TtRoutedExpert._convert_and_cache_expert_weights = staticmethod(routed_experts)
             try:
                 yield memo
             finally:
                 ttnn.as_tensor = real
+                TtRoutedExpert._convert_and_cache_expert_weights = load
 
         return patched()
 
@@ -413,7 +438,19 @@ class PrefillBridge:
     stacks of different ``chunk`` resident on one set of weights). ``caches_from``: another PrefillBridge whose two
     cache tensors this stack takes instead of allocating its own (same ``num_users`` / ``max_seq_len``). Both are
     for the study of a second, shorter stack beside the 4,096 one (goal50/ttft/NOTES.md); a stack of another chunk
-    still reads and writes the caches in ITS stripe.
+    still reads and writes the caches in ITS stripe, unless:
+    ``cache_chunk`` (None | CHUNK; with ``chunk`` 1,024 or 2,048): the SHORT stack (goal50/sp/NOTES.md): its passes
+    hold ``chunk`` rows, and it reads and writes the caches in the 128-token stripe of CHUNK all the same (the
+    stack's PrefillRunParams.cache_chunk: tt/hy4/restripe.py). Its caches are then the ones decode reads, and a
+    prompt may be written by passes of either stack (never two stacks into one set of cache tensors at once).
+    ``own_ccl``: this stack gets a TT_CCL of its own (the stack's per-mesh object with its semaphore pools, gather
+    buffers, sub-device managers and the sparse row push's planner) instead of the mesh's; ``ccl()`` puts it into the
+    stack's per-mesh slot around every use of this stack's runtime (build, capture, a pass, release). For a second
+    stack in one process: nothing of the first's is then shared but the weights (``memo``).
+    ``share_scratch`` (with ``own_ccl``; off by default): the stack's own TT_CCL takes the two cache-sized scratch
+    buffers (the sparse KV gather's output, the ring indexer's gathered keys: 704 + 136 B a cache position a chip)
+    from the mesh's TT_CCL instead of allocating a second pair (tt_ccl.py ``scratch_from``). They are written and
+    consumed inside one layer of one pass and passes never overlap; it is sharing all the same.
     """
 
     mesh_device: object
@@ -431,6 +468,9 @@ class PrefillBridge:
     overlap_dispatch: bool | None = None
     memo: object = None
     caches_from: object = None
+    cache_chunk: int | None = None
+    own_ccl: bool = False
+    share_scratch: bool = False
     seconds: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -438,6 +478,12 @@ class PrefillBridge:
         assert self.max_seq_len % (2 * CHUNK) == 0, f"max_seq_len {self.max_seq_len} is not a multiple of {2 * CHUNK}"
         assert tuple(self.mesh_device.shape) == MESH, f"the prefill stack runs on {MESH}, got {self.mesh_device.shape}"
         assert self.mtp_levels in (0, 1), self.mtp_levels
+        assert self.cache_chunk in (None, CHUNK), f"cache_chunk {self.cache_chunk}: the caches' stripe is {CHUNK}'s"
+        if self.cache_chunk == self.chunk:
+            self.cache_chunk = None
+        assert self.cache_chunk is None or (self.chunk < CHUNK and CHUNK % self.chunk == 0), (self.chunk, self.cache_chunk)
+        self.decode_stripe = self.chunk == CHUNK or self.cache_chunk == CHUNK  # its caches are the ones decode reads
+        self._ccl = None  # (own_ccl: this stack's TT_CCL while it is not in the per-mesh slot)
         self.cache_layers = self.num_layers + self.mtp_levels  # layer slots a user has in the KVPE cache
         self.runtime = None
         self.kv_caches = None
@@ -447,7 +493,55 @@ class PrefillBridge:
     # ------------------------------------------------------------------------------------------
     # build, prefill
     # ------------------------------------------------------------------------------------------
+    def ccl(self):
+        """``with bridge.ccl():`` around every use of this stack's runtime. With ``own_ccl`` the stack's TT_CCL is in
+        the per-mesh slot inside the block (made at the first entry, by the stack's own ``get_tt_ccl``) and the
+        mesh's own is back after it; without, nothing changes."""
+        import contextlib
+
+        bridge = self
+
+        @contextlib.contextmanager
+        def swapped():
+            if not bridge.own_ccl:
+                yield
+                return
+            from models.demos.deepseek_v3_d_p.tt import tt_ccl as CCL
+
+            mesh_id = bridge.mesh_device.id()
+            outer = CCL._tt_ccl_cache.pop(mesh_id, None)
+            if bridge._ccl is None:
+                # Made here, not by the stack's first get_tt_ccl: its global semaphores go into L1_SMALL. Another
+                # stack's programs are compiled by now, and their circular buffers and L1 arenas (the routed expert
+                # takes every free byte of L1) write over main L1 allocated behind them.
+                import ttnn
+
+                small = ttnn.get_memory_view(bridge.mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank > 0
+                assert small, "a stack's own TT_CCL keeps its semaphores in L1_SMALL: the mesh has no such region"
+                bridge._ccl = CCL.TT_CCL(bridge.mesh_device, semaphore_buffer_type=ttnn.BufferType.L1_SMALL)
+                if bridge.share_scratch:
+                    assert outer is not None, "share_scratch: the mesh's TT_CCL (the first stack's) exists by now"
+                    bridge._ccl.scratch_from = outer
+            CCL._tt_ccl_cache[mesh_id] = bridge._ccl
+            try:
+                yield
+            finally:
+                CCL._tt_ccl_cache.pop(mesh_id, None)
+                if outer is not None:
+                    CCL._tt_ccl_cache[mesh_id] = outer
+
+        return swapped()
+
     def build(self):
+        with self.ccl():
+            return self._build()
+
+    def capture(self):
+        """The stack's trace captured (trace mode), under this stack's TT_CCL."""
+        with self.ccl():
+            self.runtime.capture_trace(self.kv_caches)
+
+    def _build(self):
         """Build the runtime (weights from the stack's weight cache, converted from the checkpoint
         where missing), allocate both caches and warm one chunk up. The warm-up writes token 0's
         rows into user slot 0, positions [0, 4096) of every layer: junk until a prompt overwrites it."""
@@ -499,6 +593,7 @@ class PrefillBridge:
             is_last_rank=True,
             max_seq_len=self.max_seq_len,
             chunk_size=self.chunk,
+            **({"cache_chunk": self.cache_chunk} if self.cache_chunk else {}),
             num_users=self.num_users,
             capacity_factor=8,
             num_links=2,
@@ -541,7 +636,7 @@ class PrefillBridge:
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["build_runtime"] = time.perf_counter() - t0
         t0 = time.perf_counter()
-        if self.chunk != CHUNK:
+        if not self.decode_stripe:
             # (timing only: the adapter refuses a chunk that writes another stripe; this stack's caches are never
             # handed to decode)
             from models.demos.deepseek_v3_d_p.tt.hy4.kv_cache import KvStripe
@@ -559,7 +654,7 @@ class PrefillBridge:
         self.runtime.compile(self.kv_caches)
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["compile"] = time.perf_counter() - t0
-        if self.chunk != CHUNK:  # (a stack for timing only: its stripe is not the one decode reads)
+        if not self.decode_stripe:  # (a stack for timing only: its stripe is not the one decode reads)
             self.stripe = None
             return self
         self.stripe = self.runtime.kv_stripe
@@ -585,8 +680,8 @@ class PrefillBridge:
 
         rt = self.runtime
         n = rt._num_mtp_tokens()
-        stream = [int(v) for v in ids[start : start + CHUNK + n]]
-        stream += [PAD_ID] * (CHUNK + n - len(stream))
+        stream = [int(v) for v in ids[start : start + self.chunk + n]]
+        stream += [PAD_ID] * (self.chunk + n - len(stream))
         return prepare_prefill_mtp_tokens(
             stream,
             self.mesh_device,
@@ -612,17 +707,18 @@ class PrefillBridge:
         n = len(ids)
         assert 0 < n <= self.max_seq_len, f"{n} tokens do not fit a cache of {self.max_seq_len}"
         t0 = time.perf_counter()
-        for start in range(0, n, CHUNK):
-            end = min(start + CHUNK, n)
-            chunk = ids[start:end] + [PAD_ID] * (CHUNK - (end - start))
-            self.runtime.prefill_chunk(
-                self.runtime.make_chunk_input(chunk),
-                self.kv_caches,
-                slot_id=user,
-                actual_start=start,
-                actual_end=end,
-                **({"mtp_tokens": self.lookahead(ids, start, end), "provided_levels": 1} if self.mtp_levels else {}),
-            )
+        with self.ccl():
+            for start in range(0, n, self.chunk):
+                end = min(start + self.chunk, n)
+                chunk = ids[start:end] + [PAD_ID] * (self.chunk - (end - start))
+                self.runtime.prefill_chunk(
+                    self.runtime.make_chunk_input(chunk),
+                    self.kv_caches,
+                    slot_id=user,
+                    actual_start=start,
+                    actual_end=end,
+                    **({"mtp_tokens": self.lookahead(ids, start, end), "provided_levels": 1} if self.mtp_levels else {}),
+                )
         ttnn.synchronize_device(self.mesh_device)
         self.seconds.setdefault("prefill", []).append(time.perf_counter() - t0)
         self.lengths[user] = n
@@ -782,9 +878,22 @@ class PrefillBridge:
             return
         t0 = time.perf_counter()
         errors = []
-        for step in (self.runtime.release_trace, clear_tt_ccl_cache):
+
+        def release_own_ccl():  # (own_ccl: this stack's alone; the mesh's stays for the other stack)
+            own, self._ccl = self._ccl, None
+            if own is not None:
+                own.release_sparse_mla_overlap_manager()
+                if own.sparse_kv_push_planner is not None:
+                    own.sparse_kv_push_planner.release()
+
+        steps = (self.runtime.release_trace,) + ((release_own_ccl,) if self.own_ccl else (clear_tt_ccl_cache,))
+        for step in steps:
             try:
-                step()
+                if self.own_ccl and step is not release_own_ccl:
+                    with self.ccl():
+                        step()
+                else:
+                    step()
             except Exception as error:  # keep going: a half-released model must not stop the mesh from closing
                 errors.append(f"{step.__name__}: {error}")
         self.runtime.model = None
