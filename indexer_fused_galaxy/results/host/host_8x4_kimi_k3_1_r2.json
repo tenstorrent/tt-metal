@@ -1,0 +1,80 @@
+{
+ "variant": "kimi_k3_1",
+ "mesh": "8x4",
+ "build": "r2",
+ "host_clock": "governor schedutil; uclamp_min 1024 on 294/294 threads",
+ "chunk": 5120,
+ "cache": 51200,
+ "iters": 50,
+ "burst": 20,
+ "chain": {
+  "ops": [
+   {
+    "op": "matmul_reduce_scatter_prefill",
+    "dispatch_us": 48.462999984622
+   },
+   {
+    "op": "high_bw_all_gather",
+    "dispatch_us": 26.345020160079002
+   },
+   {
+    "op": "layer_norm",
+    "dispatch_us": 40.72650335729122
+   },
+   {
+    "op": "update_padded_kv_cache",
+    "dispatch_us": 21.51704393327236
+   },
+   {
+    "op": "linear",
+    "dispatch_us": 48.65403752774
+   },
+   {
+    "op": "nlp_create_qkv_heads",
+    "dispatch_us": 46.02450644597411
+   },
+   {
+    "op": "matmul_reduce_scatter_prefill",
+    "dispatch_us": 37.861987948417664
+   }
+  ],
+  "programs": 7,
+  "dispatch_sum_us": 269.59209935739636,
+  "deallocate_us": 6.584974471479654,
+  "glue_us": 48.97784674540162,
+  "host_us": 330.88948111981153,
+  "host_p10_p90_us": [
+   319.9019702151418,
+   345.92195879668
+  ],
+  "e2e_us": 423.22895023971796,
+  "e2e_p10_p90_us": [
+   410.6599371880293,
+   440.9459652379155
+  ],
+  "burst_per_call_us": 306.56434828415513
+ },
+ "fused": {
+  "ops": [
+   {
+    "op": "indexer_fused",
+    "dispatch_us": 82.60004688054323
+   }
+  ],
+  "programs": 1,
+  "dispatch_sum_us": 82.60004688054323,
+  "deallocate_us": 0.0,
+  "glue_us": 5.411973688751459,
+  "host_us": 87.91702566668391,
+  "host_p10_p90_us": [
+   84.97899398207664,
+   94.63296737521887
+  ],
+  "e2e_us": 169.9964632280171,
+  "e2e_p10_p90_us": [
+   162.02405095100403,
+   190.84801897406578
+  ],
+  "burst_per_call_us": 83.03784998133779
+ }
+}

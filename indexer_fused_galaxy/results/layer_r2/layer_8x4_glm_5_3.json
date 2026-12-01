@@ -1,0 +1,20 @@
+{
+ "variant": "glm_5_3",
+ "mesh": "8x4",
+ "chunk": 5120,
+ "cache": 51200,
+ "host_clock": "governor schedutil; uclamp_min 1024 on 358/358 threads",
+ "chain": {
+  "untraced_ms_min": 3.125858958810568,
+  "traced_ms_median": 2.4250109563581645,
+  "traced_ms_min": 2.3959969403222203,
+  "traced_vs_untraced_pcc": 1.0
+ },
+ "fused": {
+  "untraced_ms_min": 2.7129160007461905,
+  "traced_ms_median": 2.3723620106466115,
+  "traced_ms_min": 2.327274065464735,
+  "traced_vs_untraced_pcc": 1.0
+ },
+ "output_pcc_fused_vs_chain": 0.9878137931601546
+}
