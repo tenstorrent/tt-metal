@@ -51,7 +51,7 @@ NoC router counters (per output or input port and virtual channel), namespace `l
   capture order plus `ROUTER_REGS_BASE`, `ROUTER_NOC_STRIDE`, `ROUTER_NOCS`, `ROUTER_VC_STRIDE`, `COUNTER_BITS` and
   `COUNT_KIND`. Wormhole's table is empty.
 - `router_counters_inventory.h`: picks the arch table from `ARCH_*`, `selected_bank_offsets<Option>()`,
-  `selected_vcs<Option>()`, `value_count(option)`.
+  `selected_vcs<Option>()`, `value_count(option)`; the capture loop reads through `read()`.
 - `router_counters_hw.h`: `read(noc, bank_offset, vc)`.
 
 Reference: `docs/performance_counters/router_counters.md`.
@@ -79,4 +79,4 @@ primitive takes the window as its last argument. There is no L1 counter bank (`t
 empty, `L1_MUX_POSITIONS` is 0); instead one clear-on-read l1_client CSR counts one `subport*8 + event`
 selection (`l1_client_regs`, `l1_client_start/stop/read`, validity in `l1_client_selection_is_valid`).
 Metal defines `LLK_PERF_TABLES_IN_TEXT` before including the headers so the DM firmware keeps the
-tables out of its 2 KB data region.
+tables out of its 4 KB data region.
