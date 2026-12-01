@@ -18,6 +18,7 @@ import ast
 import io
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -31,7 +32,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
-from tiers import DEPRECATED_TIER_ALIASES, STEPS, TIERS, Step, parts_plan, select_stages, select_tests, stage_config  # noqa: E402
+from tiers import BUSBAR_STEPS, DEPRECATED_TIER_ALIASES, STEPS, TIERS, Step, parts_plan, select_stages, select_tests, stage_config  # noqa: E402
 
 ACCEPTED = set(TIERS) | set(DEPRECATED_TIER_ALIASES)
 
@@ -159,9 +160,8 @@ def run_weekly(snapshot_text=None, **kw):
         d = Path(tmp)
         if snapshot_text is not None:
             (d / "snap.json").write_text(snapshot_text)
-        return run_diag(
-            "weekly", input_snapshot=d / "snap.json", output=d / "r.json", snapshot_out=d / "s.json", dry_run=True, **kw
-        )
+        kw.setdefault("dry_run", True)
+        return run_diag("weekly", input_snapshot=d / "snap.json", output=d / "r.json", snapshot_out=d / "s.json", **kw)
 
 
 class TestStageConfig(unittest.TestCase):
@@ -666,19 +666,54 @@ class TestStageOrder(unittest.TestCase):
 
 
 
+class TestFirmwareReads(unittest.TestCase):
+    def test_every_tier_from_daily_up_reads_the_firmware_once(self):
+        self.assertEqual([n for n, t in TIERS.items() if t.firmware_reads], ["daily", "weekly", "full"])
+
+    def test_tests_and_stage_order_can_name_it(self):
+        cut, _ = select_tests(TIERS["daily"], "firmware_reads")
+        self.assertEqual((cut.firmware_reads, cut.tests), (True, ()))
+        self.assertFalse(select_tests(TIERS["daily"], "gddr_fast")[0].firmware_reads)
+        self.assertTrue(select_stages(TIERS["daily"], "reset,firmware_reads,end").firmware_reads)
+        self.assertFalse(select_stages(TIERS["daily"], "reset,end").firmware_reads)
+
+    def test_run_diag_runs_it_in_the_tests_phase_after_the_resets(self):
+        import diag_runner
+        from diag.model import Check
+
+        seen = []
+        fw = Check(name="firmware_reads", status="WARN", details="x", ip="fw")
+        with mock.patch.object(diag_runner, "firmware_check", lambda d: seen.append(d) or fw), mock.patch.object(
+            diag_runner, "sel_power_lines", lambda *_: []
+        ), mock.patch.object(diag_runner, "collect_fru_info", lambda *_: None), mock.patch.object(
+            diag_runner, "read_power", lambda *_a, **_k: {}
+        ), mock.patch.object(diag_runner.common, "capture", lambda *_: None), mock.patch.object(
+            diag_runner.common.subprocess,
+            "run",
+            lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
+        ):
+            _rc, report = run_weekly(stage_order="firmware_reads", skip_triage=True, skip_sys_triage=True, dry_run=False)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual([c["name"] for c in report["phases"]["tests"]["checks"]], ["firmware_reads"])
+
 
 class TestSelectTests(unittest.TestCase):
     def test_picks_a_named_test_and_named_bus_bar_steps(self):
-        full = TIERS["full"]
-        numeric = "numeric_pinpoint" in full.tests
-        cut, picked = select_tests(full, "busbar_burst1,busbar_chunk1m" + (",numeric_pinpoint" if numeric else ""))
+        cut, picked = select_tests(TIERS["full"], "busbar_burst1,busbar_chunk1m,gddr_full")
         self.assertEqual(picked, ("burst1", "chunk1m"))
-        self.assertEqual(cut.tests, ("numeric_pinpoint",) if numeric else ())
+        self.assertEqual(cut.tests, ("gddr_full",))
         self.assertEqual(cut.load_mode, "full")
+
+    def test_another_modes_bus_bar_step_is_refused(self):
+        cross = next(s for s in STEPS if s not in [x.name for x in BUSBAR_STEPS["smoke"]])
+        with self.assertRaises(ValueError) as cm:
+            select_tests(TIERS["daily"], f"busbar_{cross}")
+        self.assertIn("not in this tier", str(cm.exception))
+        self.assertNotIn(f"busbar_{cross}", str(cm.exception).split("it runs:")[1])
 
     def test_busbar_alone_picks_every_step_and_keeps_load_mode(self):
         cut, picked = select_tests(TIERS["weekly"], "busbar")
-        self.assertEqual(picked, STEPS)
+        self.assertEqual(picked, tuple(s.name for s in BUSBAR_STEPS["plain"]))
         self.assertEqual(cut.load_mode, "plain")
 
     def test_no_bus_bar_name_turns_the_bus_bar_stage_off(self):

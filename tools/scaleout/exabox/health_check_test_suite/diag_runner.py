@@ -57,6 +57,7 @@ from diag.common import call_hook, default_tt_metal_path, log, print_phase_line,
 from diag.device_tests import run_tests  # noqa: E402
 from diag.end_open import END_FABRIC, run_end_open  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
+from diag.firmware import firmware_check  # noqa: E402
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
 from diag.links import PAIR_S, SWEEP_S, SweepSkipped, run_links  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
@@ -557,9 +558,11 @@ def run_diag(
     # Phase 3: gtest
     test_phase = Phase(name="tests")
     t0 = time.time()
+    if plan.firmware_reads and not skip_tests and not dry_run:  # reads only, before the load
+        _guarded(test_phase, "firmware_reads", WARN, lambda: test_phase.add(firmware_check(logs_dir / "firmware")))
     if skip_tests:
         test_phase.add(Check(name="tests", status=SKIP, details="--skip-tests"))
-    elif not plan.tests:
+    elif not plan.tests and not plan.firmware_reads:
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
         _start("tests")
@@ -607,7 +610,7 @@ def run_diag(
             busbar_phase.add(Check(name="busbar", status=SKIP, details="--skip-tests"))
         else:
             _start("busbar")
-            steps = busbar_steps or cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
+            steps = busbar_steps if busbar_steps is not None else cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
             _guarded(
                 busbar_phase,
                 "busbar",

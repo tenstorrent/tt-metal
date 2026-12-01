@@ -163,6 +163,7 @@ def main(argv=None):
         save()
         return 0
 
+    import numeric_dram
     import pinpoint_load as pl
     import torch
     import ttnn
@@ -264,15 +265,7 @@ def main(argv=None):
             return got
 
         def majority(got):
-            reps = []
-            for i, t in enumerate(got):
-                for rep in reps:
-                    if torch.equal(rep[0], t):
-                        rep[1].append(i)
-                        break
-                else:
-                    reps.append((t, [i]))
-            return max(reps, key=lambda x: len(x[1]))[0]
+            return numeric_dram.majority(torch, got)
 
         def slot(split, i, **init):
             return res["chips"][mesh_bdf[i]].setdefault(split, dict(checks=0, bad_checks=0, bad=0, **init))

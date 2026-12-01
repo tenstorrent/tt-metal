@@ -30,6 +30,7 @@ DBI_WALL_S = NOC_WALL_S = 10  # the walls' default caps, in s
 KILL_GRACE_S = 10
 FAIL_LINE = re.compile(r"\b[A-Z][A-Z0-9]* FAIL\b")
 WARN_LINE = re.compile(r"\bNUMERIC WARN\b")  # a wall that stopped early: its chips were not all read
+CORE_OPEN_TIMEOUT = re.compile(r"ethernet core (open )?timeout", re.IGNORECASE)  # F15 needs a QSFP peer down too
 MESH_LINE = re.compile(r"^MESH \d+x\d+ .*")
 CHIP_RE = re.compile(r"\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(UBB\d+/U\d+\)")
 
@@ -80,9 +81,6 @@ def judge_open(rc: int, out: str, hung: bool, bound_s: float) -> Check:
         say = f"opened with fabric and closed, but a wall stopped early: {warns[0]}"
     else:
         say = "opened with fabric, gathered on both axes, walls clean, closed"
-    # F15: an open that timed out on an ethernet core while its QSFP peer is down is its own fault:
-    # the open stalls waiting for a link whose far end never came up.
-    core_open_timeout = bool(re.search(r"ethernet core (open )?timeout|core timeout", out, re.IGNORECASE))
     return Check(
         name=END_FABRIC,
         status=FAIL if hung or fails or rc else WARN if warns else PASS,
@@ -92,7 +90,7 @@ def judge_open(rc: int, out: str, hung: bool, bound_s: float) -> Check:
             "hung": hung,
             "fail_lines": fails[:20],
             "warn_lines": warns[:20],
-            "core_open_timeout": core_open_timeout,
+            "core_open_timeout": bool(CORE_OPEN_TIMEOUT.search(out)),
         },
         ip="eth",
         parts=parts,

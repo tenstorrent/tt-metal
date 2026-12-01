@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import ast
+import itertools
 import json
 import sys
 import tempfile
@@ -90,6 +91,7 @@ CASES = {
             ip="eth",
         ),
         "QSFP-DD cable of the peer",
+        check("eth_status_links_down", FAIL, "QSFP-DD port 5 down"),
     ),
     "F16": (check("end_fabric", details="fabric open hung: no exit in 370 s, killed"), "end_fabric.log"),
     "F18": (check("busbar_numeric", data={"vdd_min_mv": {CHIP: 760}}, parts=[CHIP]), "board"),
@@ -106,6 +108,7 @@ CASES = {
     "F30": (check("eth_bandwidth", parts=[CHIP]), "cable on the slow link"),
     "F31": (check("eth_data_integrity", parts=[CHIP]), "cable on the corrupting link"),
     "F32": (check("busbar_hsc_poll", WARN, "3 poll gap(s)"), "BMC's load and its I2C bus"),
+    "F34": (check("busbar_hang"), "capture the hung state of every chip before any reset"),
     "F33": (check("sel_thermal_trip", WARN, "1 SEL temperature trip(s)"), "fans and airflow of the part the SEL names"),
 }
 
@@ -137,10 +140,12 @@ class TestRows(unittest.TestCase):
         self.assertEqual(set(CASES), set(ROWS))
 
     def test_each_row_prints_its_fault_cause_and_repair(self):
-        for rid, (c, repair) in CASES.items():
+        for rid, (c, repair, *more) in CASES.items():
             with self.subTest(rid):
-                lines = body(verdict_lines(report(phase("p", c))))
-                self.assertTrue(lines[0].startswith(f"Fault 1: {c.status} {rid} {ROWS[rid].fault}: "), lines[0])
+                lines = body(verdict_lines(report(phase("p", c, *more))))
+                lines = lines[next(i for i, x in enumerate(lines) if f" {rid} " in x) :]
+                lines = lines[:1] + list(itertools.takewhile(lambda x: not x.startswith("Fault "), lines[1:]))
+                self.assertRegex(lines[0], rf"^Fault \d+: {c.status} {rid} {ROWS[rid].fault}: ")
                 cause = c.cause or ROWS[rid].cause
                 expected = ([f"  Cause: {cause}"] if cause else []) + ([f"  What: {ROWS[rid].why}"] if ROWS[rid].why else [])
                 stop = next(i for i, l in enumerate(lines) if l.startswith("  Repair"))
@@ -166,7 +171,7 @@ class TestRows(unittest.TestCase):
                         self.assertIn(name, found)
 
     def test_every_fault_id_is_a_row_or_listed_as_not_detected(self):
-        self.assertEqual({f"F{i:02}" for i in range(1, 34)} - ROWS.keys(), NOT_DETECTED.keys())
+        self.assertEqual({f"F{i:02}" for i in range(1, 35)} - ROWS.keys(), NOT_DETECTED.keys())
         doc = (SUITE_DIR / "HEALTH_CHECK.md").read_text()
         listed = doc[doc.index("Not detected yet, so no row:") :].split("\n\n")[0]
         for rid in NOT_DETECTED:
@@ -629,6 +634,39 @@ class TestCauses(unittest.TestCase):
 
 def test_only_parsed_fw_bundles_older_than_19_17_1_are_old():
     assert fw_bundles(["19.16.0.0", "19.17.1", "N/A", "", None, 19]) == (["19.16.0.0", "19.17.1"], ["19.16.0.0"])
+
+
+class TestHc2Findings(unittest.TestCase):
+    OPEN = "exit 1: MESH 4x8 open_mesh_device 4x8: RuntimeError: ethernet core timeout"
+
+    def _fault_ids(self, *phases):
+        return [x.split()[3] for x in verdict_lines(report(*phases)) if x.startswith("Fault ")]
+
+    def test_f15_needs_the_core_timeout_and_a_qsfp_peer_down(self):
+        end = lambda: Check(name="end_fabric", status=FAIL, details=self.OPEN, data={"core_open_timeout": True}, ip="eth")
+        both = self._fault_ids(phase("p", end(), check("eth_status_links_down", FAIL, "QSFP-DD port 5 down")))
+        self.assertIn("F15", both)
+        self.assertNotIn("F15", self._fault_ids(phase("p", end())))
+        self.assertNotIn("F15", self._fault_ids(phase("p", end(), check("eth_status_links_down", FAIL, "TRACE port 2 down"))))
+
+    def test_a_bus_bar_fault_tag_carries_the_chunk(self):
+        c = check("busbar_numeric", data={"chunk": 3, "chunks": 5, "aiclk_mhz": {CHIP: 1350}, "vdd_min_mv": {CHIP: 700}})
+        lines = verdict_lines(report(phase("busbar", c)))
+        self.assertTrue(any("busbar(chunk3/5, numeric)" in x for x in lines), lines)
+
+    def test_f24_names_a_chip_and_f34_a_hang_with_none(self):
+        self.assertIn("F24", self._fault_ids(phase("p", check("busbar_hang", parts=[CHIP]))))
+        self.assertIn("F34", self._fault_ids(phase("p", check("busbar_hang"))))
+
+    def test_numeric_faults_are_their_own_family(self):
+        c = check("busbar_numeric", data={"aiclk_mhz": {CHIP: 1350}, "vdd_min_mv": {CHIP: 700}})
+        self.assertIn("Family numeric: 1 fault(s)", verdict_lines(report(phase("busbar", c))))
+
+    def test_a_numeric_row_prints_the_pinpoint_where_line(self):
+        pin = f"NUMERIC-PINPOINT {CHIP} tray 2 component=dram hits 3/5 (split core (1,2); detail)"
+        c = check("didt_matmul_galaxy_after_reset", parts=[CHIP], data={"pinpoint": [pin]})
+        lines = verdict_lines(report(phase("busbar", c)))
+        self.assertIn(f"  Where: {pin.removeprefix('NUMERIC-PINPOINT ')}", lines)
 
 
 if __name__ == "__main__":

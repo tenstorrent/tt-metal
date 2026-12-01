@@ -82,7 +82,9 @@ class BusbarCase(SensorCase):
 
     def run_stage(self, steps, hook=None):
         phase = Phase(name="busbar")
-        busbar.run_busbar(self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02)
+        pin = getattr(self, "pinpoint", [])
+        with mock.patch.object(busbar, "numeric_pinpoint", lambda *a, **k: pin):  # the pinpoint opens the devices
+            busbar.run_busbar(self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02)
         return phase, {c.name: c for c in phase.checks}
 
 
@@ -436,6 +438,29 @@ class TestStage(BusbarCase):
         _, by = self.run_stage(STEPS)
         self.assertEqual(by["busbar_numeric"].status, FAIL)
         self.assertEqual(by["busbar_numeric"].parts, [format_bdf(BDFS[5])])
+
+    def test_numeric_fault_carries_the_pinpoint_lines(self):
+        self.pinpoint = ["NUMERIC-PINPOINT 0000:46:00.0 tray 1 component=dram hits 3/5 (split core (1,2); x)"]
+        self.loads["didt"] = "print('Device 5 output differs from the other chips')"
+        _, by = self.run_stage(STEPS[:1])
+        self.assertEqual(by["busbar_numeric"].data["pinpoint"], self.pinpoint)
+
+    def test_chunk_of_reads_the_chunk_from_the_rows(self):
+        rows = self.dir / "rows.jsonl"
+        rows.write_text("".join(json.dumps(r) + "\n" for r in (
+            {"event": "setup", "chunks": 3}, {"event": "chunk", "k": 0}, {"event": "chunk", "k": 1}, {"event": "chunk", "k": 2},
+        )))
+        self.assertEqual(busbar.chunk_of(rows), {"chunk": 3, "chunks": 3})
+        self.assertEqual(busbar.chunk_of(self.dir / "none.jsonl"), {})
+
+    def test_numeric_pinpoint_returns_only_its_pinpoint_lines(self):
+        run = mock.Mock(stdout="noise\nNUMERIC-PINPOINT 0000:46:00.0 tray 1 component=dram hits 3/5 (x)\n")
+        with mock.patch.object(busbar.subprocess, "run", return_value=run) as r:
+            out = busbar.numeric_pinpoint(self.dir, {"0000:46:00.0": "bad"}, self.dir / "pin")
+        self.assertEqual(len(out), 1)
+        self.assertEqual(r.call_count, 2)
+        with mock.patch.object(busbar.subprocess, "run", side_effect=OSError):
+            self.assertEqual(busbar.numeric_pinpoint(self.dir, {"0000:46:00.0": "bad"}, self.dir / "pin"), [])
 
     def test_numeric_fault_carries_the_load_clock(self):
         clk = self.sys / "class" / "tenstorrent" / "tenstorrent!5" / "tt_aiclk"

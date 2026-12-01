@@ -56,6 +56,9 @@ class Tier:
     # Device tests, in order: names from TESTS / BENCHES / PYTESTS.
     tests: tuple[str, ...] = ()
 
+    # The firmware reads (diag/firmware.py), one check before the tests: SPI boot-fs checksums and ETH mailboxes.
+    firmware_reads: bool = False
+
     # Rerun after retest_reset + snapshot: the GDDR ACT alias is boot-dependent,
     # and a DRAM or ETH fault that only shows from a fresh reset shows here.
     # -glx_reset matches the deployment runner's per-iteration reset.
@@ -326,6 +329,7 @@ _WEEKLY = Tier(
     aer_diff=True,
     load_mode="plain",
     links=True,
+    firmware_reads=True,
 )
 
 TIERS: dict[str, Tier] = {
@@ -350,6 +354,7 @@ TIERS: dict[str, Tier] = {
         qsfp_tests=True,
         load_mode="smoke",
         links=True,
+        firmware_reads=True,
     ),
     # daily, with every test and the full GDDR pattern set.
     "weekly": _WEEKLY,
@@ -390,8 +395,6 @@ DEPRECATED_TIER_ALIASES: dict[str, str] = {
     "pre_reboot": "pre_bmc_reboot",
 }
 
-
-
 # every bus-bar step name the tiers can run (the union of BUSBAR_STEPS' Step names)
 STEPS = tuple(dict.fromkeys(s.name for steps in BUSBAR_STEPS.values() for s in steps))
 
@@ -403,15 +406,18 @@ def select_tests(tier: Tier, only: str) -> tuple[Tier, tuple[str, ...]]:
     named (busbar_<step>, e.g. busbar_burst1); "busbar" is every step. A name the tier does not run is a ValueError
     that lists what it does run. Naming no bus-bar step turns the bus-bar stage off (load_mode "")."""
     names = [n for n in only.replace(" ", "").split(",") if n]
-    steps = (*("busbar", *(f"busbar_{s}" for s in STEPS)),) if tier.load_mode else ()
-    bad = [n for n in names if n not in tier.tests and n not in steps]
+    own = tuple(s.name for s in BUSBAR_STEPS[tier.load_mode]) if tier.load_mode else ()
+    steps = ("busbar", *(f"busbar_{s}" for s in own)) if own else ()
+    fw = ("firmware_reads",) if tier.firmware_reads else ()
+    bad = [n for n in names if n not in tier.tests and n not in steps and n not in fw]
     if bad or not names:
         raise ValueError(
             f"--tests {only!r}: {', '.join(bad) or 'no test named'} not in this tier; "
-            f"it runs: {', '.join((*tier.tests, *steps)) or 'no tests'}"
+            f"it runs: {', '.join((*fw, *tier.tests, *steps)) or 'no tests'}"
         )
-    picked = tuple(s for s in STEPS if "busbar" in names or f"busbar_{s}" in names)
-    return replace(tier, tests=tuple(t for t in tier.tests if t in names), load_mode=tier.load_mode if picked else ""), picked
+    picked = tuple(s for s in own if "busbar" in names or f"busbar_{s}" in names)
+    tests = tuple(t for t in tier.tests if t in names)
+    return replace(tier, tests=tests, load_mode=tier.load_mode if picked else "", firmware_reads="firmware_reads" in names), picked
 
 
 STAGES = ("reset", "busbar", "links", "end", "eth")
@@ -422,10 +428,11 @@ def select_stages(tier: Tier, order: str) -> Tier:
     name, "busbar", "links", "end" (post-test reset) and "eth". Unnamed stages do not run. A name that is neither a
     stage nor a test of the tier, or names out of run order, is a ValueError."""
     names = [n for n in order.replace(" ", "").split(",") if n]
-    unknown = [n for n in names if n not in STAGES and n not in tier.tests]
+    runs = (*(("firmware_reads",) if tier.firmware_reads else ()), *tier.tests)
+    unknown = [n for n in names if n not in STAGES and n not in runs]
     if unknown:
         raise ValueError(f"--stage-order {order!r}: {', '.join(unknown)} is neither a stage nor a test of the tier")
-    rank = {n: i for i, n in enumerate((STAGES[0], *tier.tests, *STAGES[1:]))}  # the tests run after the resets
+    rank = {n: i for i, n in enumerate((STAGES[0], *runs, *STAGES[1:]))}  # the tests run after the resets
     if names != sorted(names, key=rank.get):
         raise ValueError(
             f"--stage-order {order!r}: the stages run in the order {','.join(sorted(names, key=rank.get))}"
@@ -436,6 +443,7 @@ def select_stages(tier: Tier, order: str) -> Tier:
         resets=tier.resets if "reset" in names else (),
         eth_after_reset=tier.eth_after_reset and "reset" in names,
         tests=tests,
+        firmware_reads="firmware_reads" in names,
         retest=tuple(t for t in tier.retest if t in tests),
         post_test_resets=(tier.post_test_resets or RESET_FLAGS) if "end" in names else (),
         eth_status="eth" in names,

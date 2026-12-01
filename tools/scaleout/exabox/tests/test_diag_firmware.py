@@ -11,6 +11,7 @@ import json
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
 
@@ -22,7 +23,8 @@ sys.path.insert(0, str(SUITE_DIR / "diag"))
 sys.path.insert(0, str(SUITE_DIR / "galaxy"))
 
 from diag import firmware  # noqa: E402
-from diag.model import FAIL, PASS, SKIP, WARN  # noqa: E402
+from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
+from diag.verdict import DO_BY_IP, verdict_lines  # noqa: E402
 import fw_reads  # noqa: E402
 
 # two chips, one with a real boot-fs layout: table descriptor + one image; the other reads nothing
@@ -69,19 +71,35 @@ class FirmwareTest(unittest.TestCase):
         self.assertTrue(any("heartbeat did not advance" in ln or "heartbeat not advancing" in ln for ln in out))
 
     def test_firmware_check_end_to_end(self):
-        with tempfile.TemporaryDirectory() as td, mock.patch.object(
-            firmware, "SYS", Path(td) / "sys"
-        ), mock.patch.object(firmware, "GALAXY_DIR", Path(td) / "galaxy"):
-            (Path(td) / "sys/class/tenstorrent").mkdir(parents=True)
-            (Path(td) / "sys/class/tenstorrent/tenstorrent!0000:46:00.0!1").mkdir()
+        """Two chips in a fake sysfs, one with a boot-fs checksum that differs from the stored one: FAIL with the fw repair."""
+        bad = {**REC_OK, "bdf": "47:00.0", "sums": {"one": 1}}
+
+        def fake_step(argv, out):  # the reader's own output, one record per chip
+            recs = [REC_OK, bad] if argv[2] == "spi" else []
+            out.write_text("".join(json.dumps(r) + "\n" for r in recs))
+
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td) / "sys"
+            for n, bdf in enumerate(("0000:46:00.0", "0000:47:00.0")):
+                dev = sysfs / "devices" / bdf
+                dev.mkdir(parents=True)
+                node = sysfs / "class/tenstorrent" / f"tenstorrent!{n}!x"
+                node.mkdir(parents=True)
+                (node / "device").symlink_to(dev)
             gdir = Path(td) / "galaxy"
             gdir.mkdir()
             (gdir / "fw_reads.py").write_text((SUITE_DIR / "galaxy" / "fw_reads.py").read_text())
-            with mock.patch.object(firmware, "FW_READ_S", 5):
+            with mock.patch.object(firmware, "SYS", sysfs), mock.patch.object(firmware, "GALAXY_DIR", gdir), mock.patch.object(
+                firmware, "_step", fake_step
+            ):
                 c = firmware.firmware_check(Path(td) / "out")
-            self.assertEqual(c.name, "firmware_reads")
-            self.assertEqual(c.ip, "fw")
-            self.assertIn(c.status, (PASS, WARN, SKIP))  # no device: the reads report "not importable"/"not checked"
+        self.assertEqual((c.name, c.ip, c.status), ("firmware_reads", "fw", FAIL))
+        self.assertIn("SPI FAIL", c.details)
+        p = Phase(name="tests")
+        p.add(c)
+        p.rollup()
+        lines = verdict_lines({"phases": {"tests": asdict(p)}})
+        self.assertTrue(any(DO_BY_IP["fw"] in ln for ln in lines), lines)
 
     def test_firmware_check_fails_on_a_fail_line(self):
         lines = ["C1 SPI FAIL 46:00.0 tray 1 image one: crc read 0x12345678 stored 0x9abcdef0"]
