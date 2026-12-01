@@ -63,6 +63,9 @@ Tensor sparse_kv_dispatch(
     uint32_t replay = 0,
     const std::optional<Tensor>& replay_buffer = std::nullopt,
     uint32_t replay_generation = 0,
-    bool single_program = false);
+    bool single_program = false,
+    const std::optional<Tensor>& chunk_start_tensor = std::nullopt,
+    uint32_t active_from = 0,
+    bool natural_landing = false);
 
 }  // namespace ttnn::prim

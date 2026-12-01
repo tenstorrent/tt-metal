@@ -62,6 +62,9 @@ void kernel_main() {
 
     // 1. Scatter and map the dirty chunks (as run_helper's scatter_and_map).
     wait_at_least(sem_step, kStepScatter);
+    if (plan_skipped(sem_step)) {
+        return;
+    }
     misc[kPlanMiscRowEnd + worker] = scatter_step<max_rows>(
         idx, index_count, buckets, bucket_cap, misc + kPlanMiscBucketed, bitmap, dirty_chunks, worker, sem_done, [&]() {
             wait_at_least(sem_zeroed, 1);
