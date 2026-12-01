@@ -11,7 +11,14 @@ stage, no step cache:
                    0.4792 first-pass sound rows), 3 lcm forwards on the linear_quadratic tail 0.813, 0.618, 0.347, 0;
                    the sound decoded is the first pass's.
   ctl-<key>        one pass, 8 Euler forwards at 1344x768: what we serve today with dense attention.
-<key> = <kind>-c<case>-s<seed>; kind f = start-frame job (the image scaled to each pass's size), t = text job.
+  d4-<key>         one pass, 4 Euler forwards at 1344x768 (dddd: the served stream clip with every forward dense).
+<key> = <kind>-c<case>-s<seed>; kind fl = start + last frame job (task 1086's frames 0 and 242, scaled to each
+pass's size), f = start-frame job, t = text job. Order (message id 2138): the alley start + last frame seed 6 first,
+then the hedgehog seed 42, then ex1 (case 1) once t1094/ex1.on and its frames exist (read before every item); a
+second pass runs as soon as its upscaled latent exists, ahead of every first pass still waiting.
+  2s-046-fl-ca-s6  path check, not a row: the second pass from a plain trilinear resize of the first pass's latent
+                   (the host's learned upscale takes about 10 min, longer than a job), so that the second pass's
+                   code has run on the device before the last job depends on it.
 The sampler is the landed MINIMAX_H3_SAMPLER=lcm (step noise from the seed + 1 generator); the tail sigmas go in
 through MiniMaxH3Scheduler.set_timesteps(sigmas=...). Everything else here is glue: no pipeline code changes.
 Resumable: an item whose file exists is skipped; a second pass runs once its up- file exists.
@@ -110,29 +117,45 @@ def _save(path, tensors):
 
 def work():
     if FILE == "v1t":
-        keys, arms = [("t", "4", 42)], ["046"]
+        keys, arms = [("t", "4", 42, ("ctl",))], ["046"]
     else:
-        keys = [(k, c, s) for c, s in (("4", 42), ("4", 43), ("1", 42)) for k in ("f", "t")]
+        # the alley and the hedgehog start + last frame rows reuse task 1086's dddd clip and task 1066's 8-dense anchor
+        keys = [("fl", "a", 6, ()), ("fl", "4", 42, ()), ("2s",)]
+        ex1 = [FRAMES_DIR / f"{w}x{h}" / f"c1-s42-f{n}.png" for w, h in (FULL, *SMALL.values()) for n in (0, FRAMES - 1)]
+        if Path(os.environ["T1094_CASES"]).with_name("ex1.on").exists() and all(f.exists() for f in ex1):
+            keys.append(("fl", "1", 42, ("ctl", "d4")))
+        # the host's learned upscale takes about 10 min a first pass (4 threads), so rows beyond these wait for
+        # t1094/more.on: without it their first passes would have no second pass in the last job
+        if Path(os.environ["T1094_CASES"]).with_name("more.on").exists():
+            keys += [("fl", "4", 43, ()), ("t", "4", 42, ("ctl",)), ("t", "1", 42, ("ctl",))]
         arms = ["046", "030"]
     first, second = [], []
-    for kind, case, seed in keys:
+    for row in keys:
+        if row == ("2s",):
+            first.append(("2s", "046", "fl-ca-s6", "fl", "a", 6))
+            continue
+        kind, case, seed, controls = row
         key = f"{kind}-c{case}-s{seed}"
-        first += [("p1", arm, key, kind, case, seed) for arm in arms] + [("ctl", "", key, kind, case, seed)]
+        first += [("p1", arm, key, kind, case, seed) for arm in arms] + [(c, "", key, kind, case, seed) for c in controls]
         second += [("2p", arm, key, kind, case, seed) for arm in arms]
     return first, second
 
 
 def name_of(item):
     mode, arm, key = item[:3]
-    return f"ctl-{key}" if mode == "ctl" else f"{mode}-{arm}-{key}"
+    return f"{mode}-{key}" if mode in ("ctl", "d4") else f"{mode}-{arm}-{key}"
 
 
 def kept(item):
     n = name_of(item)
+    if item[0] == "2s" and (ROOT / f"2p-{item[1]}-{item[2]}.ok").exists():
+        return True
     return (ROOT / (f"{n}.safetensors" if item[0] == "p1" else f"{n}.ok")).exists()
 
 
 def runnable(item):
+    if item[0] == "2s":
+        return (ROOT / f"p1-{item[1]}-{item[2]}.safetensors").exists()
     if item[0] != "2p":
         return True
     return all((ROOT / f"{p}-{item[1]}-{item[2]}.safetensors").exists() for p in ("p1", "up"))
@@ -239,16 +262,20 @@ def test_t1094(mesh_device):
         mode, arm, key, kind, case, seed = item
         name = name_of(item)
         width, height = SMALL[arm] if mode == "p1" else FULL
-        forwards = 3 if mode == "2p" else 8
+        forwards = {"2p": 3, "2s": 3, "d4": 4}.get(mode, 8)
         if not fits(name, width, kind, forwards):
             return False
         plan.clear()
         cap.clear()
         if mode == "p1":
             plan["skip_video_decode"] = True
-        if mode == "2p":
-            up = load_file(str(ROOT / f"up-{arm}-{key}.safetensors"))["latent"].to(torch.float32)
+        if mode in ("2p", "2s"):
             first = load_file(str(ROOT / f"p1-{arm}-{key}.safetensors"))
+            if mode == "2p":
+                up = load_file(str(ROOT / f"up-{arm}-{key}.safetensors"))["latent"].to(torch.float32)
+            else:
+                up = torch.nn.functional.interpolate(first["latent"].to(torch.float32), mode="trilinear",
+                                                     size=(T, FULL[1] // 16, FULL[0] // 16), align_corners=False)
             assert list(up.shape) == [1, channels, T, FULL[1] // 16, FULL[0] // 16], up.shape
             plan.update(tail=True, start=(patchify_video_latents(up, patch), first["audio_rows"]),
                         audio_rows=first["audio_rows"])
@@ -266,9 +293,13 @@ def test_t1094(mesh_device):
         keys = {}
         if kind == "f":
             keys["image"] = Image.open(FRAMES_DIR / f"{width}x{height}" / f"c{case}-s{seed}.png").convert("RGB")
+        if kind == "fl":
+            for k, n in (("image", 0), ("last_image", FRAMES - 1)):
+                keys[k] = Image.open(FRAMES_DIR / f"{width}x{height}" / f"c{case}-s{seed}-f{n}.png").convert("RGB")
+                assert keys[k].size == (width, height), keys[k].size
         os.environ[REUSE] = "0"
         os.environ.pop(SAMPLER, None)
-        if mode != "ctl":
+        if mode in ("p1", "2p", "2s"):
             os.environ[SAMPLER] = "lcm"
         req.clear()
         vae.last_decode_profile = None
@@ -287,7 +318,7 @@ def test_t1094(mesh_device):
         start = marks.get("denoising", [t])[0]
         step_s = [round(y - x, 3) for x, y in zip([start, *steps], steps)]
         rec = {"name": name, "mode": mode, "arm": arm, "key": key, "kind": kind, "case": case, "seed": seed,
-               "width": width, "height": height, "forwards": forwards, "sampler": "euler" if mode == "ctl" else "lcm",
+               "width": width, "height": height, "forwards": forwards, "sampler": "lcm" if mode in ("p1", "2p", "2s") else "euler",
                "attention": "dense ring (H3_SOL_ATTN=0)", **req, "render_s": round(end - t, 3),
                "to_denoise_s": round(start - t, 3), "step_s": step_s,
                "sections_s": {n: round(sum(m[1::2]) - sum(m[0::2]), 3) for n, m in marks.items() if len(m) % 2 == 0},
@@ -302,9 +333,9 @@ def test_t1094(mesh_device):
             lcm_steps = rec.get("lcm_steps", 0)
             if len(steps) != forwards:
                 error = AssertionError(f"{len(steps)} forwards, wanted {forwards}")
-            elif (mode == "ctl") != (lcm_steps == 0) or (mode != "ctl" and lcm_steps < forwards):
+            elif (mode in ("ctl", "d4")) != (lcm_steps == 0) or (mode in ("p1", "2p", "2s") and lcm_steps < forwards):
                 error = AssertionError(f"sampler: {lcm_steps} lcm steps on a {rec['sampler']} request")
-            elif mode == "2p" and "start_mix" not in rec:
+            elif mode in ("2p", "2s") and "start_mix" not in rec:
                 error = AssertionError("the second pass did not start from the upscaled latent")
         if error is not None:
             rec["error"] = f"{type(error).__name__}: {error}"[:800]
@@ -333,16 +364,24 @@ def test_t1094(mesh_device):
         logger.info(f"t1094 {name}: {'kept' if rec.get('kept') else rec.get('error')} render {rec['render_s']} s steps {step_s}")
         return True
 
+    def todo(items):
+        return [i for i in items if not kept(i) and errors.get(name_of(i), 0) < 2 and runnable(i)]
+
     first, second = work()
     try:
-        for sweep in (second, first, second):
-            for item in sweep:
-                if kept(item) or errors.get(name_of(item), 0) >= 2 or not runnable(item):
-                    continue
+        while not stopped:
+            first, second = work()
+            item = next(iter(todo(second)), None) or next(iter(todo(first)), None)
+            if item is None:
+                break
+            try:
                 if not render(item):
                     break
-            if stopped:
-                break
+            except Exception as e:  # noqa: BLE001 - an item's own set-up or saving failed: recorded, the job goes on
+                errors[name_of(item)] = errors.get(name_of(item), 0) + 1
+                errors_file.write_text(json.dumps(errors))
+                _append("renders.jsonl", {"name": name_of(item), "error": f"outside the pipeline call: {type(e).__name__}: {e}"[:800]})
+                logger.info(f"t1094 {name_of(item)}: {type(e).__name__}: {e}")
     except KeyboardInterrupt as e:
         stopped.append(f"stopped by a signal: {e}")
     finally:

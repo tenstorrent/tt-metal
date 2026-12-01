@@ -26,6 +26,27 @@ trap 'resume; ref_alive && kill -TERM -- "-$REF" 2>/dev/null; say "worker stoppe
 say "worker started"
 while :; do
   work=0
+  # the learned upscale first (about 10 min a first pass; the last device job waits for these six): the alley, the
+  # hedgehog seed 42, ex1, in that order (message id 2138). Other first passes only with t1094/more.on.
+  ks="fl-ca-s6 fl-c4-s42 fl-c1-s42"
+  [ ! -e $D/more.on ] || ks="$ks $(ls $R/out/$S12-v1tm025/p1-*.safetensors 2>/dev/null | sed 's/.*\/p1-0[0-9][0-9]-//; s/\.safetensors$//' | sort -u | tr '\n' ' ')"
+  for k in $ks; do
+    for arm in 046 030; do
+      O=$R/out/$S12-v1tm025; in=$O/p1-$arm-$k.safetensors; up=$O/up-$arm-$k.safetensors
+      { [ -e $in ] && [ ! -e $up ] && [ ! -e $up.failed ]; } || continue
+      pause; say "upscale $arm-$k starts"; t0=$(date +%s)
+      if $PY $D/upscale1094.py --weights $UPW --in $in --out $O/part-$arm-$k.safetensors --width 1344 --height 768 \
+           --threads 4 --log $D/upscale.jsonl >> $D/cpu1094.log 2>&1; then
+        mv $O/part-$arm-$k.safetensors $up; say "upscale $arm-$k done in $(($(date +%s) - t0)) s"
+      else
+        say "upscale $arm-$k failed rc $?"; touch $up.failed
+      fi
+      work=1; break 2
+    done
+  done
+  [ $work = 1 ] && continue
+  # exports and measures wait for t1094/measure.on (set once AMENDMENT.txt is written and m1094.py knows the new names)
+  [ -e $D/measure.on ] || { resume; sleep 20; continue; }
   for O in $R/out/$S12-v1tm025 $R/out/$S12-v1t; do
     [ -s $O/results.jsonl ] || continue
     st=$R/exports/.seen-$(basename $O)
@@ -54,22 +75,6 @@ while :; do
   if [ -e $X/done ] && [ ! -e $X/measured ]; then
     touch $X/measured; $PY $D/m1094.py auto >> $D/cpu1094.log 2>&1 || say "measures of the reference rc $?"
     work=1
-  fi
-  if [ $work = 0 ]; then  # one upscale a cycle, hedgehog seed 42 first, start-frame before text
-    for k in f-c4-s42:v1tm025 t-c4-s42:v1tm025 f-c4-s43:v1tm025 t-c4-s43:v1tm025 f-c1-s42:v1tm025 t-c1-s42:v1tm025 t-c4-s42:v1t; do
-      for arm in 046 030; do
-        O=$R/out/$S12-${k#*:}; in=$O/p1-$arm-${k%%:*}.safetensors; up=$O/up-$arm-${k%%:*}.safetensors
-        { [ -e $in ] && [ ! -e $up ] && [ ! -e $up.failed ]; } || continue
-        pause; say "upscale ${k#*:} $arm-${k%%:*} starts"
-        if $PY $D/upscale1094.py --weights $UPW --in $in --out $O/part-$arm-${k%%:*}.safetensors --width 1344 --height 768 \
-             --threads 4 --log $D/upscale.jsonl >> $D/cpu1094.log 2>&1; then
-          mv $O/part-$arm-${k%%:*}.safetensors $up; say "upscale ${k#*:} $arm-${k%%:*} done"
-        else
-          say "upscale ${k#*:} $arm-${k%%:*} failed rc $?"; touch $up.failed
-        fi
-        work=1; break 2
-      done
-    done
   fi
   [ $work = 1 ] && continue
   [ -e $D/chain1094.done ] && [ ! -e $D/measures.settled ] && { touch $D/measures.settled; say "chain ended; nothing left to export, upscale or measure"; }

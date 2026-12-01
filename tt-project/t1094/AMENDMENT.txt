@@ -1,0 +1,55 @@
+AMENDMENT to RULE.txt of task 1094 (RULE.txt itself is not rewritten)
+Written 06:07 PST 2026-12-01, on the order of message id 2138 (05:31 PST 12-01), before any two-pass clip of this task
+existed: at this time device job 894 is rendering first passes, no upscaled latent and no second pass exists,
+and no clip of this task has been decoded, exported, opened or measured.
+
+1. Case order (message id 2138): (a) the alley start + last frame clip, seed 6 (prompt, frames and 1344x768
+   target of tasks 1082 and 1086); (b) the hedgehog slow-camera case, seed 42, start + last frame; (c) the
+   chat agent's ex1 (owl mascot at the grocery store with the delivery car), seed 42, start + last frame.
+   Hedgehog seed 43, the text rows and the Turbo file are left out unless the 600 s jobs leave room; rows
+   left out are named in TABLE.txt as "not run". RULE.txt's verdict line stays as written and is given
+   beside the lines below (it needs both hedgehog seeds, so with seed 43 not run it cannot read PASS).
+
+2. Controls: per case and seed, at 1344x768 and on the one export (x264 veryfast crf 17, no sharpen, from
+   lossless frames):
+   anchor  task 1066's 8-forward all-dense clip (the anchor of task 1086's table), reused with its measure;
+   dddd    task 1086's 4-forward all-dense clip (what Mystic stream clips run since 04:41 PST 12-01), reused.
+   Alley seed 6 and hedgehog seed 42 have both on record
+   (/home/smarton/fasth3/private/streaming/shimmer-dense/TABLE.txt and clips/). For ex1 a control that is
+   missing is rendered in this task's job (8 dense first, then 4 dense) and named with its tree and
+   attention switch.
+
+3. What "clearly steadier than the 8-dense anchor" means, in numbers. shimmer_p90 by
+   /home/smarton/chat-run/shimmer.py on the whole 10 s clip, whole frame and window:
+     clearly steadier   the two-pass clip's shimmer_p90 is at or under 0.85 x the anchor's on the whole frame
+                        AND at or under 0.85 x the anchor's in the window.
+     worse              over 1.10 x the anchor's on the whole frame or in the window.
+     not clearly steadier   everything else (a drop of under 15 % on either number is inside what this
+                        measure calls the same: task 1086's rule takes 10 % as the same, RULE.txt's S2 took
+                        0.85 x the control as a real drop before any clip).
+   Windows: alley right wall x 864 y 64 320x384; hedgehog shelf plants x 160 y 0 512x256 (task 1086's);
+   ex1: one window on the car's side graphics, placed on a still of an ex1 control (never on a two-pass
+   clip) before any ex1 clip is measured, written to measures/shimmer-windows.json and stated in TABLE.txt.
+   The lines on the numbers on record (3 decimals; the comparison uses the unrounded measures):
+     alley seed 6     anchor 0.153 whole frame, 0.175 window  ->  clearly steadier at or under 0.130 and 0.149
+                      (dddd on record: 0.168 and 0.195)
+     hedgehog seed 42 anchor 0.023 whole frame, 0.023 window  ->  clearly steadier at or under 0.0196 and 0.0196
+                      (dddd on record: 0.028 and 0.025)
+     ex1 seed 42      0.85 x its anchor's two numbers, once the anchor is measured.
+   The same three words are used against dddd, with dddd's numbers in place of the anchor's.
+
+4. First report and the cut: the first report is the first alley two-pass clip measured (arm 2p-046 first,
+   the 896x512 first pass). If it is not clearly steadier than the anchor by line 3, a note says so at once
+   with both numbers and the PST time, before anything else is measured; the matrix is then cut to the clips
+   already rendered: those are measured, and no further device job is submitted.
+
+5. Not a recipe clip: job 894 also runs one second pass on a trilinear resize of the alley's first pass
+   (name 2s-...), only to prove the second-pass code on the device before the last job. It is not the
+   card's recipe (no learned upscaler); it is not exported, opened or measured, and is no row.
+
+6. Dense attention in this task's rows: Sol off (H3_SOL_ATTN=0, tree ad0eadcc6592). The reused anchor and
+   dddd clips ran dense through the Sol build's dense job (H3_SOL_ATTN=1 with H3_SOL_DENSE_JOB=1, ltx-rt
+   8f79ff9811f4). Both run every forward dense; TABLE.txt names which a row used.
+
+7. Clip time: the two-pass clip's time (each pass, the host upscale and the decode apart) is set beside
+   dddd as a stream clip (9.97 s at 1344x768, task 1086), the 9.3 s line and the 3.7 s target.
