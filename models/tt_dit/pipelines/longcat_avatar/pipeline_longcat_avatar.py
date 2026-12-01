@@ -4,8 +4,8 @@
 
 """LongCat-Video-Avatar 1.6 audio-driven video generation (8-step distilled sampling).
 
-The DiT runs on device as two resident copies, one per distillation LoRA phase (``ref.distill_loras``). umT5,
-Whisper and the Wan VAE run on host.
+The DiT runs on device as two resident copies, one per distillation LoRA phase (``ref.distill_loras``). The Whisper
+encoder and the Wan VAE decoder run on device; umT5 and the Wan VAE encoder run on host.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from ...parallel.config import DiTParallelConfig, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
 from ...reference.longcat_avatar import modeling_longcat_avatar as ref
 from ...utils.tracing import StateTensor, Tracer
+from .whisper_encoder import WhisperGroupedEncoder
 
 NUM_TRAIN_TIMESTEPS = 1000
 NUM_DISTILL_STEPS = 8
@@ -126,6 +127,9 @@ class LongCatAvatarPipeline:
         whisper_dir = os.path.join(checkpoint_dir, "whisper-large-v3")
         self.audio_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_dir)
         self.audio_encoder = WhisperModel.from_pretrained(whisper_dir).eval()
+        t0 = time.time()
+        self.tt_audio_encoder = WhisperGroupedEncoder(self.audio_encoder.encoder, mesh_device)
+        logger.info(f"Whisper encoder loaded in {time.time() - t0:.1f} s")
         self.vae = AutoencoderKLWan.from_pretrained(
             os.path.join(base_checkpoint_dir, "vae"), torch_dtype=torch.float32
         ).eval()
@@ -175,7 +179,9 @@ class LongCatAvatarPipeline:
         return embeds[:, None].to(torch.bfloat16), inputs.attention_mask
 
     @torch.no_grad()
-    def encode_audio(self, speech: np.ndarray, fps: float, sample_rate: int = 16000) -> torch.Tensor:
+    def encode_audio(
+        self, speech: np.ndarray, fps: float, sample_rate: int = 16000, on_device: bool = True
+    ) -> torch.Tensor:
         """Upstream ``get_audio_embedding_whisper`` (v1.6: no loudness normalization) -> [T_video, 5, 1280]."""
         video_length = int(len(speech) / sample_rate * fps)
         mels = [
@@ -185,18 +191,20 @@ class LongCatAvatarPipeline:
             for i in range(0, len(speech), WHISPER_MEL_CHUNK)
         ]
         mel = torch.cat(mels, dim=-1).to(self.audio_encoder.dtype)
-        hidden = []
+        groups = []
         for i in range(0, mel.shape[-1], WHISPER_ENC_CHUNK):
-            states = self.audio_encoder.encoder(mel[:, :, i : i + WHISPER_ENC_CHUNK], output_hidden_states=True)
-            hidden.append(torch.stack(states.hidden_states, dim=2))
-        hidden = torch.cat(hidden, dim=1)[:, : video_length * 2]  # [1, T_enc, 33, 1280]
+            chunk = mel[:, :, i : i + WHISPER_ENC_CHUNK]
+            if on_device:
+                groups.append(self.tt_audio_encoder(chunk))
+            else:
+                hidden = torch.stack(self.audio_encoder.encoder(chunk, output_hidden_states=True).hidden_states, dim=2)
+                means = [hidden[:, :, j : j + 8].mean(dim=2) for j in (0, 8, 16, 24)]
+                groups.append(torch.stack([*means, hidden[:, :, 32]], dim=2))
+        groups = torch.cat(groups, dim=1)[:, : video_length * 2]  # [1, T_enc, 5, 1280]
 
-        def resample(features: torch.Tensor) -> torch.Tensor:
-            features = F.interpolate(features.transpose(1, 2), size=video_length, align_corners=True, mode="linear")
-            return features.transpose(1, 2)
-
-        groups = [hidden[:, :, i : i + 8].mean(dim=2) for i in (0, 8, 16, 24)] + [hidden[:, :, 32]]
-        return torch.stack([resample(g) for g in groups], dim=2)[0]
+        # linear resampling commutes with the group means, so it is applied after grouping
+        groups = F.interpolate(groups.flatten(2).transpose(1, 2), size=video_length, align_corners=True, mode="linear")
+        return groups.transpose(1, 2).unflatten(2, (5, -1))[0]
 
     @staticmethod
     def audio_windows(audio_emb: torch.Tensor, num_frames: int, start: int = 0, stride: int = 1) -> torch.Tensor:

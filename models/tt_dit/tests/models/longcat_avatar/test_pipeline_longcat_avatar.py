@@ -33,6 +33,7 @@ SEPARATOR_PYTHON = os.environ.get("LONGCAT_AVATAR_SEPARATOR_PYTHON", "")
 # the example clip opens with about 5 s of music before the speech
 AUDIO_START = float(os.environ.get("LONGCAT_AVATAR_AUDIO_START", "5.0"))
 CHECK_TRACE = os.environ.get("LONGCAT_AVATAR_CHECK_TRACE", "0") == "1"
+CHECK_WHISPER = os.environ.get("LONGCAT_AVATAR_CHECK_WHISPER", "0") == "1"
 FPS = 25
 TRACE_REGION_SIZE = 1024 * 1024 * 1024  # two traced DiT phases
 
@@ -140,9 +141,12 @@ def test_longcat_avatar_pipeline(
         return np.append(y, np.zeros(max(0, math.ceil(target * sample_rate) - len(y))))
 
     speech, mix = load(vocals_path), load(audio_path)
-    audio_emb = pipe.audio_windows(pipe.encode_audio(speech, fps=FPS, sample_rate=sample_rate), num_frames)
+    for run in ("cold", "warm"):
+        t0 = time.time()
+        audio_emb = pipe.audio_windows(pipe.encode_audio(speech, fps=FPS, sample_rate=sample_rate), num_frames)
+        logger.info(f"Whisper encode ({run}) {time.time() - t0:.2f} s")
 
-    def generate(traced: bool) -> torch.Tensor:
+    def generate(traced: bool, audio_emb: torch.Tensor = audio_emb) -> torch.Tensor:
         if mode == "ai2v":
             return pipe.generate_ai2v(example["prompt"], image, audio_emb, output_type="latent", traced=traced)
         return pipe.generate_at2v(example["prompt"], audio_emb, output_type="latent", traced=traced)
@@ -152,6 +156,17 @@ def test_longcat_avatar_pipeline(
         latents = generate(traced=True)
     if untraced is not None:
         assert_quality(untraced, latents, pcc=0.999)
+    if CHECK_WHISPER:
+        host_emb = pipe.audio_windows(
+            pipe.encode_audio(speech, fps=FPS, sample_rate=sample_rate, on_device=False), num_frames
+        )
+        logger.info("audio embedding, device vs host Whisper:")
+        assert_quality(host_emb.float(), audio_emb.float(), pcc=0.99)
+        host_latents = generate(traced=True, audio_emb=host_emb)
+        logger.info("latents, device vs host Whisper:")
+        assert_quality(host_latents, latents, pcc=0.98)
+        out = os.path.join(OUTPUT_DIR, f"{mode}_single_example_1_host_whisper.mp4")
+        _write_video(out, pipe.decode(host_latents), mix, sample_rate)
     for run in ("cold", "warm"):
         t0 = time.time()
         frames = pipe.decode(latents)
