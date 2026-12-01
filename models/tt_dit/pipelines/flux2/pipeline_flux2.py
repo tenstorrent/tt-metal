@@ -21,13 +21,14 @@ from PIL import Image
 import ttnn
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, event_section, null_callback
 
+from ...blocks.attention_opt import total_sequence_length_tensor
 from ...models.transformers.transformer_flux2 import Flux2Transformer
 from ...models.vae.vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 from ...parallel.config import DiTGParallelConfigNoCFG, EncoderParallelConfig, Flux2VaeParallelConfig, ParallelFactor
 from ...parallel.manager import CCLManager
 from ...utils import cache
 from ...utils.padding import PaddingConfig
-from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch, to_torch
+from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch
 from ...utils.tracing import StateTensor, Tracer
 from ..pipeline_api import PipelineAPIMixin
 from .prompt_encoder import PromptEncoder
@@ -41,6 +42,9 @@ _T = TypeVar("_T")
 # The image sizes (width, height) a pipeline supports by default: the square sizes the inference
 # server offers. Other aspect ratios would need padding the latents to whole tiles per device.
 _DEFAULT_RESOLUTIONS = ((1024, 1024), (2048, 2048))
+
+# The prompt's token count, padded to it whatever the prompt.
+_PROMPT_SEQUENCE_LENGTH = 512
 
 # The parallel layout per mesh shape: the DiT's SP and TP axes, the text encoder's TP axis, the VAE's
 # channel (TP) and row (H) axes, and the CCL links and topology.
@@ -147,8 +151,9 @@ class Flux2Pipeline(PipelineAPIMixin):
     ) -> None:
         """Build the pipeline.
 
-        ``resolutions`` are the image sizes (width, height) that ``__call__`` accepts, all warmed
-        up here; ``width`` and ``height`` give the default one.
+        ``resolutions`` are the image sizes (width, height) that ``__call__`` accepts; ``width`` and
+        ``height`` give the default one. The default size is warmed up here, and with
+        ``trace_warmup`` every size, untraced and traced.
         """
         self._resolutions = tuple(resolutions)
         if (width, height) not in self._resolutions:
@@ -169,7 +174,8 @@ class Flux2Pipeline(PipelineAPIMixin):
         self.dynamic_load = dynamic_load
 
         # The denoising states by image size and whether there is a reference image, and the VAE
-        # traces by image size.
+        # traces by image size. A pipeline without trace warmup keeps them only for traced calls.
+        self._trace_warmup = trace_warmup
         self._denoise_states: dict[tuple[int, int, bool], _DenoiseState] = {}
         self._vae_decoder_tracers: dict[tuple[int, int], Tracer] = {}
         self._vae_encoder_tracers: dict[tuple[int, int], Tracer] = {}
@@ -230,6 +236,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             is_fsdp=self.is_fsdp,
             shard_prompt=self._shard_prompt,
             guidance_embeds=self._guidance_embeds,
+            row_capacity=self._transformer_row_capacity(),
         )
 
         self._pos_embed = self._torch_transformer.pos_embed
@@ -324,7 +331,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         self.ts = Flux2TransformerState()
 
         sp_axis = self._parallel_config.sequence_parallel.mesh_axis
-        text_ids = _prepare_ids(text_sequence_length=512)  # matches sequence_length=512 in encode
+        text_ids = _prepare_ids(text_sequence_length=_PROMPT_SEQUENCE_LENGTH)
         prompt_rope_cos, prompt_rope_sin = self._pos_embed.forward(text_ids)
         # Store rope tensors pre-shaped as (1, 1, seq, head_dim) so attention blocks never
         # need to reshape per-call (2800 ops per inference). SP sharding is on dim 2 (seq).
@@ -339,11 +346,14 @@ class Flux2Pipeline(PipelineAPIMixin):
             prompt_rope_sin.unsqueeze(0).unsqueeze(0), False, mesh_axes=prompt_rope_mesh_axes, device=self._mesh_device
         )
 
-        # Every size runs untraced before the first capture. The buffers that the first run at a size
-        # allocates and keeps, such as conv weights and CCL buffers, would otherwise be allocated
-        # after an earlier trace was captured, and that trace's replay would overwrite them.
+        # Untraced, a size needs no warmup of its own, so warming the default size is enough. With
+        # trace warmup every size runs untraced before the first capture, since each size is captured
+        # on its own and the buffers its first run allocates and keeps, such as its denoising state,
+        # would otherwise be allocated after an earlier trace was captured, and that trace's replay
+        # would overwrite them.
         edits = (False, True) if self._vae_encoder is not None else (False,)
-        for width, height in self._resolutions:
+        warm_sizes = self._resolutions if trace_warmup else ((self._width, self._height),)
+        for width, height in warm_sizes:
             for edit in edits:
                 self.warmup(width=width, height=height, edit=edit, warmup_info="e2e warmup")
         if trace_warmup:
@@ -409,7 +419,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         resolutions: Sequence[tuple[int, int]] = _DEFAULT_RESOLUTIONS,
         is_fsdp: bool = False,
         dynamic_load: bool = False,
-        trace_warmup: bool = True,
+        trace_warmup: bool = False,
         checkpoint_name: str = "black-forest-labs/FLUX.2-dev",
         vae_use_conv3d: bool = False,
         shard_prompt: bool = True,
@@ -537,7 +547,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             prompt_embeds, _mask = self._prompt_encoder.encode(
                 prompts,
                 num_images_per_prompt=num_images_per_prompt,
-                sequence_length=512,
+                sequence_length=_PROMPT_SEQUENCE_LENGTH,
                 traced=traced,
             )
             _, prompt_sequence_length, _ = prompt_embeds.shape
@@ -571,11 +581,11 @@ class Flux2Pipeline(PipelineAPIMixin):
         shape = [transformer_batch_size, self._num_channels_latents * p * p, latents_height // p, latents_width // p]
         latents = torch.randn(shape, generator=generator, dtype=torch.bfloat16).flatten(2).transpose(1, 2).float()
 
-        state = self._denoise_state(width, height, edit=reference is not None)
+        state = self._denoise_state(width, height, edit=reference is not None, traced=traced)
         image_ids = _prepare_ids(height=latents_height // self._patch_size, width=latents_width // self._patch_size)
         rope_cos, rope_sin = self._pos_embed.forward(image_ids)
 
-        state.latents.update(latents, traced, mesh_axes=[None, sp_axis, None], device=self._mesh_device)
+        state.latents.update(self._to_device(latents, mesh_axes=[None, sp_axis, None]), traced)
 
         # Each device runs the transformer on its shard of the latents followed by its shard of the
         # reference tokens, so the RoPE is arranged the same way. The attention does not depend on
@@ -585,13 +595,13 @@ class Flux2Pipeline(PipelineAPIMixin):
             reference_rope_cos, reference_rope_sin = self._pos_embed.forward(reference_ids)
             rope_cos = _interleave_shards(rope_cos, reference_rope_cos, sp_factor)
             rope_sin = _interleave_shards(rope_sin, reference_rope_sin, sp_factor)
-            state.reference.update(reference, traced, mesh_axes=[None, sp_axis, None], device=self._mesh_device)
+            state.reference.update(self._to_device(reference, mesh_axes=[None, sp_axis, None]), traced)
 
         # Store rope tensors pre-shaped as (1, 1, seq, head_dim) so attention blocks never
         # need to reshape per-call. SP sharding is on dim 2 (seq).
         rope_mesh_axes = [None, None, sp_axis, None]
-        state.rope_cos.update(rope_cos[None, None], traced, mesh_axes=rope_mesh_axes, device=self._mesh_device)
-        state.rope_sin.update(rope_sin[None, None], traced, mesh_axes=rope_mesh_axes, device=self._mesh_device)
+        state.rope_cos.update(self._to_device(rope_cos[None, None], mesh_axes=rope_mesh_axes), traced)
+        state.rope_sin.update(self._to_device(rope_sin[None, None], mesh_axes=rope_mesh_axes), traced)
         # The single blocks run on the concatenated [spatial | prompt] sequence and need the matching
         # rope. It is constant across the denoising steps, so concat once here.
         state.combined_rope_cos.update(ttnn.concat([state.rope_cos.data, self.ts.tt_prompt_rope_cos], dim=2), traced)
@@ -609,6 +619,14 @@ class Flux2Pipeline(PipelineAPIMixin):
         tt_prompt_embeds = from_torch(prompt_embeds, device=self._mesh_device, mesh_axes=prompt_embeds_mesh_axes)
         self.ts._tt_embedded_prompt.update(self.transformer.context_embedder(tt_prompt_embeds), traced)
         ttnn.deallocate(tt_prompt_embeds)
+
+        # The token count the attention reads at run time. Traced, it goes in as a host tensor, which
+        # the step's Tracer copies into the trace's own input on every replay.
+        total_sequence_length = total_sequence_length_tensor(
+            spatial_sequence_length + reference_sequence_length + prompt_sequence_length,
+            self._mesh_device,
+            on_host=traced,
+        )
 
         with event_section(on_event, "denoising"):
             for i, t in enumerate(tqdm.tqdm(timesteps)):
@@ -641,6 +659,7 @@ class Flux2Pipeline(PipelineAPIMixin):
                         "combined_rope": (state.combined_rope_cos.data, state.combined_rope_sin.data),
                         "spatial_sequence_length": spatial_sequence_length + reference_sequence_length,
                         "prompt_sequence_length": prompt_sequence_length,
+                        "total_sequence_length": total_sequence_length,
                     }
                     state.step_tracer(**step_inputs, traced=traced)
 
@@ -683,11 +702,14 @@ class Flux2Pipeline(PipelineAPIMixin):
                     memory_config=tt_latents.memory_config(),
                 )
 
-            tracer = self._vae_decoder_tracers.get((width, height))
-            if tracer is None:
-                tracer = Tracer(self._vae_decoder.forward, device=self._mesh_device, clone_prep_inputs=False)
-                self._vae_decoder_tracers[width, height] = tracer
-            tt_decoded_output = tracer(tt_latents, traced=traced)
+            if self._keeps_size_state(traced):
+                tracer = self._vae_decoder_tracers.get((width, height))
+                if tracer is None:
+                    tracer = Tracer(self._vae_decoder.forward, device=self._mesh_device, clone_prep_inputs=False)
+                    self._vae_decoder_tracers[width, height] = tracer
+                tt_decoded_output = tracer(tt_latents, traced=traced)
+            else:
+                tt_decoded_output = self._vae_decoder.forward(tt_latents)
             decoded_output = fast_device_to_host(
                 tt_decoded_output,
                 self._mesh_device,
@@ -700,13 +722,52 @@ class Flux2Pipeline(PipelineAPIMixin):
         on_event(SectionEnd("total"))
         return output
 
-    def _denoise_state(self, width: int, height: int, *, edit: bool) -> _DenoiseState:
+    def _keeps_size_state(self, traced: bool) -> bool:
+        """Whether a call keeps its size's denoising state and VAE tracers. A trace fixes its inputs'
+        buffers, so a traced size needs its own. A pipeline with trace warmup also keeps them for its
+        untraced calls, which allocate them before the first capture."""
+        return traced or self._trace_warmup
+
+    def _denoise_state(self, width: int, height: int, *, edit: bool, traced: bool) -> _DenoiseState:
+        # The step updates the latents in place, so the run before the capture works on copies.
+        if not self._keeps_size_state(traced):
+            return _DenoiseState(step_tracer=Tracer(self._step, device=self._mesh_device, clone_prep_inputs=True))
         state = self._denoise_states.get((width, height, edit))
         if state is None:
-            # The step updates the latents in place, so the run before the capture works on copies.
             state = _DenoiseState(step_tracer=Tracer(self._step, device=self._mesh_device, clone_prep_inputs=True))
             self._denoise_states[width, height, edit] = state
         return state
+
+    def _to_device(self, x: torch.Tensor, *, mesh_axes: Sequence[int | None]) -> ttnn.Tensor:
+        """Convert a tensor whose size follows the image size to bfloat16 tiles on the host, then move
+        it to the device. Converting on the device, as ttnn.from_torch does when it can, runs a
+        tilize and a typecast whose programs compile at every new size."""
+        host = from_torch(x, device=self._mesh_device, mesh_axes=mesh_axes, on_host=True)
+        return ttnn.to_device(host, self._mesh_device)
+
+    def _reference_size(self, *, width: int, height: int) -> tuple[int, int]:
+        """The size (width, height) a reference image is encoded at for an output of the given size:
+        the output size scaled down to at most one megapixel, rounded down to whole tokens."""
+        scale = min(1.0, math.sqrt(1024 * 1024 / (width * height)))
+        multiple = self._vae_scale_factor * self._patch_size
+        return int(width * scale) // multiple * multiple, int(height * scale) // multiple * multiple
+
+    def _transformer_row_capacity(self) -> int:
+        """The most tokens per device the transformer sees over all resolutions, rounded up to whole
+        tiles: the single blocks' spatial, reference and prompt tokens of an edit, or without a
+        reference when dynamic loading rules out editing."""
+        sp_factor = self._parallel_config.sequence_parallel.factor
+        token_size = self._vae_scale_factor * self._patch_size
+        prompt_rows = -(-_PROMPT_SEQUENCE_LENGTH // sp_factor) if self._shard_prompt else _PROMPT_SEQUENCE_LENGTH
+        rows = 0
+        for width, height in self._resolutions:
+            reference_width, reference_height = self._reference_size(width=width, height=height)
+            spatial_tokens = (height // token_size) * (width // token_size)
+            reference_tokens = (
+                0 if self.dynamic_load else (reference_height // token_size) * (reference_width // token_size)
+            )
+            rows = max(rows, -(-spatial_tokens // sp_factor) + -(-reference_tokens // sp_factor) + prompt_rows)
+        return -(-rows // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
 
     def _encode_reference(
         self, image: Image.Image, *, width: int, height: int, traced: bool
@@ -718,10 +779,8 @@ class Flux2Pipeline(PipelineAPIMixin):
         """
         assert self._vae_encoder is not None
 
-        scale = min(1.0, math.sqrt(1024 * 1024 / (width * height)))
         multiple = self._vae_scale_factor * self._patch_size
-        reference_width = int(width * scale) // multiple * multiple
-        reference_height = int(height * scale) // multiple * multiple
+        reference_width, reference_height = self._reference_size(width=width, height=height)
 
         image = image.convert("RGB")
         crop_width = min(image.width, round(image.height * width / height))
@@ -734,17 +793,34 @@ class Flux2Pipeline(PipelineAPIMixin):
         pixels = torch.from_numpy(np.asarray(image)).float()[None] / 127.5 - 1.0
         h_axis = self._vae_parallel.h_parallel.mesh_axis if self._vae_parallel.h_parallel is not None else None
         w_axis = self._vae_parallel.w_parallel.mesh_axis if self._vae_parallel.w_parallel is not None else None
+        # Workaround: converted to bfloat16 in torch, so from_torch converts nothing on the device. With
+        # float32 it would tilize, typecast and untilize there, and those programs take their per-core
+        # block count at compile time, so they would compile at every new reference size. Converting
+        # in ttnn on the host instead is slower (about 45 ms against 20 ms at 1024²).
         tt_pixels = from_torch(
-            pixels, device=self._mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=[None, h_axis, w_axis, None]
+            pixels.to(torch.bfloat16),
+            device=self._mesh_device,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_axes=[None, h_axis, w_axis, None],
         )
 
-        tracer = self._vae_encoder_tracers.get((reference_width, reference_height))
-        if tracer is None:
-            tracer = Tracer(self._vae_encoder.forward, device=self._mesh_device, clone_prep_inputs=False)
-            self._vae_encoder_tracers[reference_width, reference_height] = tracer
-        tt_latents = tracer(tt_pixels, traced=traced)
+        if self._keeps_size_state(traced):
+            tracer = self._vae_encoder_tracers.get((reference_width, reference_height))
+            if tracer is None:
+                tracer = Tracer(self._vae_encoder.forward, device=self._mesh_device, clone_prep_inputs=False)
+                self._vae_encoder_tracers[reference_width, reference_height] = tracer
+            tt_latents = tracer(tt_pixels, traced=traced)
+        else:
+            tt_latents = self._vae_encoder.forward(tt_pixels)
 
-        latents = to_torch(tt_latents).float()
+        # The encoder leaves its output split over the H and W axes; the host assembles it, as for the
+        # decoded image, so on a single host no gather program is built per reference size.
+        latents = fast_device_to_host(
+            tt_latents,
+            self._mesh_device,
+            self._vae_encoder.output_concat_dims(),
+            ccl_manager=self._vae_ccl_manager,
+        ).float()
         tokens = (self._patchify(latents) - self._latents_bn_mean) / self._latents_bn_std
         # As diffusers, the first reference image is at time 10.
         ids = _prepare_ids(
@@ -768,6 +844,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         combined_rope: tuple[ttnn.Tensor, ttnn.Tensor],
         spatial_sequence_length: int,
         prompt_sequence_length: int,
+        total_sequence_length: ttnn.Tensor,
     ) -> None:
         noise_pred = self.transformer.forward(
             spatial=ttnn.concat([spatial, reference], dim=1) if reference is not None else spatial,
@@ -779,6 +856,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             combined_rope=combined_rope,
             spatial_sequence_length=spatial_sequence_length,
             prompt_sequence_length=prompt_sequence_length,
+            total_sequence_length=total_sequence_length,
         )
         if reference is not None:
             noise_pred = noise_pred[:, : spatial.shape[1], :]

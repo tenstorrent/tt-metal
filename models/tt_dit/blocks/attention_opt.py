@@ -19,6 +19,7 @@ from ..utils.matmul import get_matmul_config, get_matmul_core_grid
 from ..utils.mochi import get_rot_transformation_mat
 from ..utils.padding import PaddingConfig, pad_weight_tensor
 from ..utils.substate import pop_substate
+from ..utils.tensor import from_torch
 
 if TYPE_CHECKING:
     pass
@@ -39,6 +40,18 @@ _FLUX2_MATMUL_CORE_GRIDS: dict[tuple[int, int, int], tuple[int, int]] = {
     (1024, 6144, 2304): ttnn.CoreCoord(12, 9),
     (512, 6144, 2304): ttnn.CoreCoord(12, 9),
 }
+
+
+def total_sequence_length_tensor(count: int, mesh_device: ttnn.MeshDevice, *, on_host: bool = False) -> ttnn.Tensor:
+    """The token count as the one-element uint32 tensor, replicated on the mesh, that the ring SDPA
+    reads at run time; on the host with ``on_host``, for a trace input."""
+    return from_torch(
+        torch.tensor([count], dtype=torch.int64).reshape(1, 1, 1, 1),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        on_host=on_host,
+    )
 
 
 # adapted from https://github.com/huggingface/diffusers/blob/v0.31.0/src/diffusers/models/attention_processor.py
@@ -98,10 +111,18 @@ class Attention(Module):
         ring_sdpa_k_chunk_max: int | None = None,
         ring_sdpa_exp_approx: bool = False,
         sdpa_fp32_dest_acc: bool = False,
+        row_capacity: int | None = None,
     ) -> None:
+        """`row_capacity` is the largest per-device row count of `sequence_1` (a multiple of 32). With
+        it, the Q/K norms and the head split and merge take the row count at run time, so one program
+        serves every row count up to it; None keeps one program per row count. Ring SDPA then takes
+        the token count at run time too, where the rows per device are whole tiles (see
+        `_ring_sdpa_dynamic`); with a sharded prompt, `row_capacity` must also hold the prompt's
+        shard, which ring SDPA folds into the sequence."""
         super().__init__()
 
         self.head_dim = head_dim
+        self.row_capacity = row_capacity
         self.pre_only = pre_only
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager
@@ -310,6 +331,45 @@ class Attention(Module):
         else:
             return (full_grid.x, full_grid.y - 1)
 
+    def _ring_sdpa_dynamic(
+        self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, logical_n: ttnn.Tensor
+    ) -> ttnn.Tensor:
+        """Ring SDPA without a joint stream that takes the token count at run time.
+
+        `dynamic_local_n` leaves the rows per device out of the program, so one program serves every
+        token count up to `row_capacity` rows per device. `logical_n` is the token count as a
+        one-element uint32 device tensor (`total_sequence_length_tensor`). Its masks cover only the global tail, so the
+        rows per device must be whole tiles, all real but the tail of the last device. The program
+        config and the gather buffers are the same for every token count.
+        """
+        sp_axis = self.parallel_config.sequence_parallel.mesh_axis
+        capacity = self.row_capacity * self.parallel_config.sequence_parallel.factor
+        grid = self.get_ring_sdpa_core_grid(-1)
+        out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            None,
+            None,
+            None,
+            persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis, capacity=capacity),
+            persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis, capacity=capacity),
+            joint_strategy="rear",
+            logical_n=logical_n,
+            program_config=self.get_ring_sdpa_program_config(-1),
+            compute_kernel_config=self.sdpa_compute_kernel_config,
+            dim=2,
+            multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(sp_axis),
+            num_links=self.ccl_manager.num_links,
+            cluster_axis=sp_axis,
+            mesh_device=self.mesh_device,
+            topology=self.ccl_manager.topology,
+            subdevice_id=self.ccl_manager.ccl_sub_device_id,
+            ccl_core_grid_offset=(0, grid[1]),
+            dynamic_local_n=True,
+        )
+        return out
+
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         weight, bias = self._reshape_and_merge_qkv(
             pop_substate(state, "to_q"),
@@ -438,7 +498,7 @@ class Attention(Module):
             )
 
             ag_persistent_buffer = self.ccl_manager.get_ag_ping_pong_buffer(
-                x.shape, -1, parallel_config.tensor_parallel.mesh_axis, dtype=x.get_dtype()
+                x.shape, -1, parallel_config.tensor_parallel.mesh_axis, dtype=x.get_dtype(), rows=self.row_capacity
             )
             ag_global_semaphores = self.ccl_manager.get_ag_ping_pong_semaphore(
                 parallel_config.tensor_parallel.mesh_axis
@@ -519,12 +579,16 @@ class Attention(Module):
         addcmul_spatial_gate: ttnn.Tensor | None = None,
         addcmul_prompt_residual: ttnn.Tensor | None = None,
         addcmul_prompt_gate: ttnn.Tensor | None = None,
+        total_sequence_length: ttnn.Tensor | None = None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
         """Forward with optional fused to_out + addcmul.
 
         Ring callers pass spatial/prompt fractured on TP (fused AG+matmul inside);
         Linear callers must all-gather first. addcmul_*_residual+gate fuse the
-        out projection's residual+gate when both are provided.
+        out projection's residual+gate when both are provided. With `row_capacity`, `total_sequence_length`
+        holds the attended token count (sequence_1_length, plus sequence_2_length with a prompt
+        projection) as a `total_sequence_length_tensor`, for the ring SDPA that takes the token count at run
+        time; without it, that SDPA builds one for this call, so a traced caller must pass it.
         """
 
         assert len(sequence_1.shape) == 3
@@ -539,10 +603,16 @@ class Attention(Module):
 
         shard_prompt = self.shard_prompt and self.parallel_config.sequence_parallel.factor > 1
 
+        runtime_rows = self.row_capacity is not None
+
         def _split_heads(x: ttnn.Tensor) -> ttnn.Tensor:
             # V only — Q/K head-split is fused inside DistributedRMSNorm.
             out, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-                ttnn.unsqueeze(x, 0), num_heads=self.n_local_heads, num_kv_heads=0, transpose_k_heads=False
+                ttnn.unsqueeze(x, 0),
+                num_heads=self.n_local_heads,
+                num_kv_heads=0,
+                transpose_k_heads=False,
+                runtime_rows=runtime_rows,
             )
             return out
 
@@ -553,6 +623,7 @@ class Attention(Module):
             parallel_config=self.parallel_config,
             core_grid=self.get_core_grid(sequence_1.shape[-2], self.mesh_device.compute_with_storage_grid_size()),
             use_heuristic_mmcfg=True,
+            persistent_buffer_rows=self.row_capacity,
         )
 
         # Combined RoPE: concat spatial and prompt tensors along the seq dim (dim=2).
@@ -567,6 +638,7 @@ class Attention(Module):
             rope_sin=sequence_1_sin,
             trans_mat=trans_mat,
             per_head_norm=self.per_head_norm,
+            row_capacity=self.row_capacity,
         )
 
         k = self.norm_k(
@@ -576,6 +648,7 @@ class Attention(Module):
             rope_sin=sequence_1_sin,
             trans_mat=trans_mat,
             per_head_norm=self.per_head_norm,
+            row_capacity=self.row_capacity,
         )
 
         v = _split_heads(v_flat_c)  # [1, H, M_s+M_p, D]
@@ -622,7 +695,45 @@ class Attention(Module):
                 persistent_joint_k = self.ccl_manager.get_ag_ping_pong_buffer(add_k.shape, 2, sp_axis)
                 persistent_joint_v = self.ccl_manager.get_ag_ping_pong_buffer(add_v.shape, 2, sp_axis)
 
-        if self.parallel_config.sequence_parallel.factor > 1:
+        has_prompt = self.add_qkv_proj is not None and sequence_2 is not None
+
+        def _whole_tiles(*tensors: ttnn.Tensor) -> bool:
+            return all(t.shape[2] == t.padded_shape[2] for t in tensors)
+
+        # A replicated prompt, folded here or concatenated by the single blocks, would repeat its keys
+        # on every device.
+        # A tensor sequence_1_length (a caller's own run-time length) takes the sequence-parallel path below.
+        dynamic_sdpa = (
+            runtime_rows
+            and not isinstance(sequence_1_length, ttnn.Tensor)
+            and shard_prompt
+            and _whole_tiles(q, k, v)
+            and (not has_prompt or _whole_tiles(add_q, add_k, add_v))
+        )
+
+        if dynamic_sdpa and total_sequence_length is None:
+            count = sequence_1_length + sequence_2_length if has_prompt else sequence_1_length
+            total_sequence_length = total_sequence_length_tensor(count, self.mesh_device)
+
+        if dynamic_sdpa and has_prompt:
+            # Attention is the same for any order of the keys, so the prompt shard is folded in front
+            # of each device's spatial shard; with whole tiles per device, nothing needs masking.
+            # runtime_shapes keeps one concat program for every spatial row count.
+            prompt_rows = add_q.shape[2]
+            out = self._ring_sdpa_dynamic(
+                ttnn.concat([add_q, q], dim=2, runtime_shapes=True),
+                ttnn.concat([add_k, k], dim=2, runtime_shapes=True),
+                ttnn.concat([add_v, v], dim=2, runtime_shapes=True),
+                logical_n=total_sequence_length,
+            )
+            heads, rows, head_dim = out.shape[1], out.shape[2], out.shape[3]
+            sequence_2 = ttnn.slice(out, [0, 0, 0, 0], [1, heads, prompt_rows, head_dim])
+            spatial = ttnn.slice(out, [0, 0, prompt_rows, 0], [1, heads, rows, head_dim])
+            ttnn.deallocate(out)
+        elif dynamic_sdpa:
+            spatial = self._ring_sdpa_dynamic(q, k, v, logical_n=total_sequence_length)
+            sequence_2 = None
+        elif self.parallel_config.sequence_parallel.factor > 1:
             config_length = (
                 sequence_1.shape[1] * self.parallel_config.sequence_parallel.factor
                 if isinstance(sequence_1_length, ttnn.Tensor)
@@ -676,7 +787,7 @@ class Attention(Module):
                 compute_kernel_config=self.sdpa_compute_kernel_config,
             )
 
-        spatial = ttnn.transformer.concatenate_heads(spatial)
+        spatial = ttnn.transformer.concatenate_heads(spatial, runtime_rows=runtime_rows)
         if self.to_out is not None:
             spatial = self.to_out(
                 x=spatial,
@@ -684,10 +795,11 @@ class Attention(Module):
                 addcmul_b=addcmul_spatial_gate,
                 parallel_config=self.parallel_config,
                 core_grid=self.get_core_grid(spatial.shape[-2], self.mesh_device.compute_with_storage_grid_size()),
+                persistent_buffer_rows=self.row_capacity,
             )
 
         if sequence_2 is not None and sequence_2.shape[2] > 0:
-            sequence_2 = ttnn.transformer.concatenate_heads(sequence_2)
+            sequence_2 = ttnn.transformer.concatenate_heads(sequence_2, runtime_rows=runtime_rows)
             if self.to_add_out is not None:
                 sequence_2 = self.to_add_out(
                     x=sequence_2,
