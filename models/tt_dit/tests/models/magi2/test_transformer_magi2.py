@@ -993,11 +993,23 @@ def test_preview_real_step(mesh_device):
             moe = dev_layer.mlp.moe_mlp if i in tm.MOE_LAYERS else None
             out_local = seq.to_host(dev_layer(seq.rows(s_ref, dtype=ttnn.bfloat16), seq.rope, seq.masks, n))
             idx_local = _device_topk(moe, n) if moe is not None else None
+            stats_local = list(moe.stats[-1]) if moe is not None and getattr(moe, "stats", None) else None
             out_chain = seq.to_host(dev_layer(seq.rows(s_chain, dtype=ttnn.bfloat16), seq.rope, seq.masks, n))
             idx_chain = _device_topk(moe, n) if moe is not None else None
+            stats_chain = list(moe.stats[-1]) if moe is not None and getattr(moe, "stats", None) else None
             t2 = time.time()
             rec = {"pass": name, "layer": i}
+            rec["nonfinite_local"] = int((~torch.isfinite(out_local)).sum())
+            rec["nonfinite_chain"] = int((~torch.isfinite(out_chain)).sum())
             if moe is not None:
+                # Router sanity (lead: degenerate loads in the pipeline): k distinct experts in range per token, and
+                # the device MoE's (rows, max expert load, rows run, pairs) of each call.
+                for tag, ix in (("local", idx_local), ("chain", idx_chain)):
+                    ok_range = bool(((ix >= 0) & (ix < 256)).all())
+                    distinct = ix.sort(-1).values.diff(dim=-1).ne(0).all(-1).float().mean().item()
+                    rec[f"topk_{tag}"] = {"in_range": ok_range, "distinct": round(distinct, 5),
+                                          "max_load": int(torch.bincount((ix + 256 * torch.arange(ix.shape[0]).view(-1, 1, 1)).flatten().clamp(0, 256 * ix.shape[0] - 1)).max())}  # fmt: skip
+                rec["moe_stats_local"], rec["moe_stats_chain"] = str(stats_local), str(stats_chain)
                 core = ref_layer.mlp.moe_mlp
                 ref_out, ref_idx = _run_with_routing(core, lambda: run_ref(ref_layer, s_ref))
                 given, _ = _run_with_routing(core, lambda: run_ref(ref_layer, s_ref), idx_local[:, perm])
