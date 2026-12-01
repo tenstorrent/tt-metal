@@ -33,7 +33,47 @@ void py_module_types(nb::module_& mod) {
             tt::tt_metal::distributed::H2DMode::DEVICE_PULL,
             "Device pulls data from pinned host memory via PCIe NOC reads.");
 
-    nb::class_<tt::tt_metal::distributed::H2DSocket>(mod, "H2DSocket")
+    auto h2d_socket = nb::class_<tt::tt_metal::distributed::H2DSocket>(mod, "H2DSocket");
+    using H2DExternalL1Buffers = tt::tt_metal::distributed::H2DSocket::ExternalL1Buffers;
+    nb::class_<H2DExternalL1Buffers>(
+        h2d_socket,
+        "ExternalL1Buffers",
+        R"doc(
+            L1 regions on a Tensix receiver core that the caller has already reserved for an H2DSocket.
+
+            Both regions must lie in the core's allocatable L1, must not overlap, and must stay reserved for the
+            life of the socket and of any connector attached to it.
+        )doc")
+        .def(
+            "__init__",
+            [](H2DExternalL1Buffers* self,
+               uint32_t config_buffer_address,
+               uint32_t config_buffer_size,
+               uint32_t data_fifo_address,
+               uint32_t data_fifo_size) {
+                new (self)
+                    H2DExternalL1Buffers{config_buffer_address, config_buffer_size, data_fifo_address, data_fifo_size};
+            },
+            nb::arg("config_buffer_address"),
+            nb::arg("config_buffer_size"),
+            nb::arg("data_fifo_address") = 0,
+            nb::arg("data_fifo_size") = 0,
+            R"doc(
+                Args:
+                    config_buffer_address (int): L1-aligned start of the socket's config buffer.
+                    config_buffer_size (int): Bytes reserved there; at least
+                        ``H2DSocket.required_config_buffer_size(l1_alignment)``.
+                    data_fifo_address (int, optional): HOST_PUSH: PCIe-aligned start of the data FIFO. Unused in
+                        DEVICE_PULL.
+                    data_fifo_size (int, optional): HOST_PUSH: bytes reserved there; at least the FIFO size. Unused
+                        in DEVICE_PULL.
+            )doc")
+        .def_rw("config_buffer_address", &H2DExternalL1Buffers::config_buffer_address)
+        .def_rw("config_buffer_size", &H2DExternalL1Buffers::config_buffer_size)
+        .def_rw("data_fifo_address", &H2DExternalL1Buffers::data_fifo_address)
+        .def_rw("data_fifo_size", &H2DExternalL1Buffers::data_fifo_size);
+
+    h2d_socket
         .def(
             nb::init<
                 const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>&,
@@ -89,6 +129,42 @@ void py_module_types(nb::module_& mod) {
                         IoWindow; in DEVICE_PULL the ring lives in pinned host memory
                         and this is the base the device computes ring offsets against.
                     h2d_mode (H2DMode, optional): Transfer mode. Defaults to ``HOST_PUSH``.
+            )doc")
+        .def(
+            nb::init<
+                const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>&,
+                const tt::tt_metal::distributed::MeshCoreCoord&,
+                uint32_t,
+                const H2DExternalL1Buffers&,
+                tt::tt_metal::distributed::H2DMode>(),
+            nb::arg("mesh_device"),
+            nb::arg("recv_core"),
+            nb::arg("fifo_size"),
+            nb::arg("l1"),
+            nb::arg("h2d_mode"),
+            R"doc(
+                Construct an H2DSocket for a Tensix receiver whose L1 the caller has reserved.
+
+                Behaves as the standard constructor, except that the config buffer and, in HOST_PUSH, the data FIFO
+                are the caller's regions in ``l1``, so nothing is allocated on the device. In DEVICE_PULL the FIFO
+                lives in pinned host memory as in the standard constructor. The socket exports like a standard one.
+
+                All ranks sharing the mesh must construct the socket, with the same arguments. Only the rank owning
+                recv_core may write or export it.
+
+                Args:
+                    mesh_device (MeshDevice): The mesh device containing the target core.
+                    recv_core (MeshCoreCoord): The Tensix core that receives data.
+                    fifo_size (int): Size of the circular FIFO buffer in bytes. Must be non-zero and PCIe-aligned.
+                    l1 (H2DSocket.ExternalL1Buffers): The caller's L1 regions on recv_core.
+                    h2d_mode (H2DMode): Transfer mode: HOST_PUSH or DEVICE_PULL.
+            )doc")
+        .def_static(
+            "required_config_buffer_size",
+            &tt::tt_metal::distributed::H2DSocket::required_config_buffer_size,
+            nb::arg("l1_alignment"),
+            R"doc(
+                Returns the minimum size in bytes of the config region in an ``H2DSocket.ExternalL1Buffers``.
             )doc")
         .def(
             "get_page_size",
@@ -256,7 +332,23 @@ void py_module_types(nb::module_& mod) {
                 Connects to an existing H2DSocket from another process.
             )doc");
 
-    nb::class_<tt::tt_metal::distributed::D2HSocket>(mod, "D2HSocket")
+    auto d2h_socket = nb::class_<tt::tt_metal::distributed::D2HSocket>(mod, "D2HSocket");
+    using D2HExternalConfigBuffer = tt::tt_metal::distributed::D2HSocket::ExternalConfigBuffer;
+    nb::class_<D2HExternalConfigBuffer>(
+        d2h_socket,
+        "ExternalConfigBuffer",
+        R"doc(
+            An L1 region on a Tensix sender core that the caller has already reserved for a D2HSocket's config
+            buffer. It must be L1-aligned, at least ``D2HSocket.required_config_buffer_size(l1_alignment)`` bytes,
+            and stay reserved for the life of the socket.
+        )doc")
+        .def(
+            "__init__",
+            [](D2HExternalConfigBuffer* self, uint32_t address) { new (self) D2HExternalConfigBuffer{address}; },
+            nb::arg("address"))
+        .def_rw("address", &D2HExternalConfigBuffer::address);
+
+    d2h_socket
         .def(
             "has_data",
             [](tt::tt_metal::distributed::D2HSocket& self) { return self.has_data(); },
@@ -301,6 +393,36 @@ void py_module_types(nb::module_& mod) {
                     fifo_size (int): Size of the circular FIFO buffer in bytes. Must be
                         PCIe-aligned.
                     config_buffer_address (int): LIM address for the socket metadata.
+            )doc")
+        .def(
+            nb::init<
+                const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>&,
+                const tt::tt_metal::distributed::MeshCoreCoord&,
+                uint32_t,
+                D2HExternalConfigBuffer>(),
+            nb::arg("mesh_device"),
+            nb::arg("sender_core"),
+            nb::arg("fifo_size"),
+            nb::arg("external_config"),
+            R"doc(
+                Construct a D2HSocket for a Tensix sender whose config buffer L1 the caller has reserved.
+
+                Behaves as the standard constructor, except that the config buffer is the caller's region, so
+                nothing is allocated on the device. The data FIFO is pinned host memory as in the standard
+                constructor.
+
+                Args:
+                    mesh_device (MeshDevice): The mesh device containing the sender core.
+                    sender_core (MeshCoreCoord): The Tensix core that sends data.
+                    fifo_size (int): Size of the circular FIFO buffer in bytes. Must be PCIe-aligned.
+                    external_config (D2HSocket.ExternalConfigBuffer): The caller's config region on sender_core.
+            )doc")
+        .def_static(
+            "required_config_buffer_size",
+            &tt::tt_metal::distributed::D2HSocket::required_config_buffer_size,
+            nb::arg("l1_alignment"),
+            R"doc(
+                Returns the minimum size in bytes of the region a ``D2HSocket.ExternalConfigBuffer`` points at.
             )doc")
         .def(
             "get_page_size",
