@@ -234,6 +234,7 @@ class TestStageConfig(unittest.TestCase):
         for bad in (
             {"heavy_s": -1},
             {"chunks": 2},
+            {"chunks": "0"},
             {"nope": 1},
             {"order": "qb,qb"},
             {"order": "a-b"},
