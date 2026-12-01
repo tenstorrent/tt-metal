@@ -1944,7 +1944,10 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitWork) {
     ASSERT_EQ(none_split.size(), none_cores);
     check_each_item_once(none_split, 128U);
 
-    EXPECT_ANY_THROW(split_work(causal, four_rows, 65U, kPairCores)) << "more cores than pairs is a caller bug";
+    EXPECT_THAT(
+        [&] { split_work(causal, four_rows, 65U, kPairCores); },
+        ThrowsMessage<std::exception>(HasSubstr("split_work: need 1..64 cores, got 65")))
+        << "more cores than pairs is a caller bug";
 }
 
 // The production pick (four-row chunks, eight K/V tiles, light/heavy pairs) only lands on device when there
