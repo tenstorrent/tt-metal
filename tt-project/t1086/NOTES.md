@@ -1,5 +1,21 @@
 # t1086 notes (shimmer: dddd against ddds on Mystic stream clips, 1344x768 and 1024x768)
 
+State at 04:30 PST 2026-12-01 (run 3961): finished, done hand-off written by hand. Nothing of this task runs.
+- VBench of all 15 clips came in at 04:20 PST (`post1086.done` 0). `finish1086.sh` then stopped with exit 3, by its
+  own guard: dddd-1344 is 1.17% under ddds-1344 on background consistency (0.9184 against 0.9293; per clip -0.43%,
+  -1.32%, -1.74%), past the 1% line of RULE.txt's dated line of 03:33 PST. dddd-1024 is inside (-0.23%).
+- Judged from records, no new scoring and no device job: in the task's direction (ddds against dense, the reference)
+  ddds is not worse at either size; VBench does not back dddd at 1344x768. That dimension reads task 1066's
+  8-forward all-dense and ddds clips the same (0.9371 against 0.9356, data/t1066/vb, lossless exports) while
+  shimmer_p90 reads those hedgehog seed 42 frames 0.043 against 0.066 (ultrafast crf 20) and 0.023 against 0.042
+  (veryfast crf 17): it does not see this shimmer. What the 1.17% is, was not found. TABLE.txt section 15 (from
+  `table-notes.txt`) and three lines in the block at its top (`score1086.py`) say so.
+- The miss is reported, not dropped; it changes no shimmer verdict; all dense stays a proposal with
+  `open condition: the user's look at the pairs`.
+- `handoff1086.py` now carries the hand-written VBench text (message and summary); `{VBENCH}` is left only in
+  metrics. result.json of run 3961 = `handoff-template.json` with it filled. The VBench result note and the receipt
+  of obligation o364 were sent by hand at 04:27 PST (`finish1086.noted`). `finish1086.sh` is not to be run again.
+
 State at 03:08 PST 2026-12-01 (run 3937; kept as the record of how the clips and measures were made):
 - RULE.txt written 02:28 PST, dated lines added 03:03 PST, before any clip of this task existed:
   /home/smarton/fasth3/private/streaming/shimmer-dense/RULE.txt. Never rewrite; only dated lines at the end.

@@ -126,3 +126,31 @@
     measure; that is how 16% in the one is 36-44% in the other.
   - What follows for the pages: a clip shown at ultrafast crf 20 reads about 1.6-1.8 times a veryfast crf 17 export of
     the same frames; the split of section 5 (sparse forward 70%, 4 forwards for 8 30%) is the same at either.
+
+15. VBench beside the shimmer measures (read 04:25 PST 12-01, after all 15 scores were in; section 7 has the rows)
+  By the 03:33 PST line of RULE.txt (no mean more than 1% under the other arm's):
+  - ddds against dddd, the direction the task asks for (dense is the reference): ddds is not worse at either size.
+    1344x768: subject -0.17%, background +1.18%, imaging -0.04%. 1024x768: subject -0.12%, background +0.23%,
+    imaging -0.23%. VBench does not see ddds as the worse arm.
+  - dddd against ddds (the proposal read the other way): dddd-1344 misses the 1% line on background consistency,
+    -1.17% (0.9184 against 0.9293; per clip hedgehog 42 -0.43%, hedgehog 43 -1.32%, alley -1.74%). dddd-1024 is
+    inside, -0.23% (per clip -0.88%, +1.23%, -1.00%). Subject consistency and imaging quality are within 0.25%.
+  - dense6-1024 against ddds-1024: background -0.86% (per clip +0.20%, +0.08%, -2.84%: the alley clip alone).
+  A miss, reported and not dropped. It changes no shimmer verdict (RULE.txt, 03:33 PST) and the proposal stays a
+  proposal: VBench does not back dddd at 1344x768, shimmer_p90 does, and the user's look at the pairs decides.
+  Why the two measures can disagree (records of task 1066, the same three cases, seeds and frames at 1344x768):
+  - Background consistency, lossless export on every row (data/t1066/vb): 4 forwards ddds 0.9313, 0.9286, 0.9468
+    (mean 0.9356); 8 forwards all dense 0.9327, 0.9238, 0.9548 (mean 0.9371, +0.16%; per clip +0.15%, -0.51%,
+    +0.84%); 8 forwards Sol dddsssss 0.9388, 0.9208, 0.9540 (mean 0.9379, +0.24%; per clip +0.80%, -0.84%, +0.75%).
+  - shimmer_p90 of the same hedgehog seed 42 frames (section 5; ultrafast crf 20 on every row): ddds 0.066, 8 forwards
+    all dense 0.043, 8 forwards Sol 0.058. At veryfast crf 17: ddds 0.042, 8 forwards all dense 0.023.
+  - So the two pages the user told apart by eye (8 forwards all dense, and 4 forwards ddds) read the same on
+    background consistency (0.9327 against 0.9313 on hedgehog 42) while shimmer_p90 reads them 1.5 to 1.8 times
+    apart. This VBench dimension does not see this shimmer. It compares CLIP features of each whole frame, scaled to
+    224 px, with the frame before and with the first frame: scene and camera change, not flicker on leaf edges.
+  - Between arms of task 1066 its single clips move by 0.5-0.8% either way with no order by shimmer. The same ddds
+    recipe read 0.9313, 0.9286, 0.9468 there and 0.9182, 0.9304, 0.9392 here (-1.41%, +0.19%, -0.80%; another tree
+    and another export, so not like-for-like: only how far this dimension moves between two renders of one recipe).
+  - What dddd-1344's -1.17% is, was not found: all three clips lean the same way, by 0.4-1.7%. The background
+    measure (section 4: no pair swims), the first pass (36.7-38.5 dB between ddds and dddd at 1344x768) and the
+    AI look show the same scene in both arms. Not looked into further here.
