@@ -57,11 +57,12 @@ def test_glm_random_row_read(mesh_device, device_params, cores, rows, repeats):
                            device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
     del source
-    result = ttnn.allocate_tensor_on_device(ttnn.Shape([1,1,cores*2,8]), ttnn.uint32,
+    # A full 64-byte metadata row has the same physical stride on BH and WH.
+    result = ttnn.allocate_tensor_on_device(ttnn.Shape([1,1,cores*2,16]), ttnn.uint32,
                                            ttnn.ROW_MAJOR_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG)
     cbs, kernels = [], []
     for half in (0,1):
-        for cb, size, page in ((half,64*704,704),(2+half,32,32),(4+half,8192*4,8192*4)):
+        for cb, size, page in ((half,64*704,704),(2+half,64,64),(4+half,8192*4,8192*4)):
             cbs.append(ttnn.CBDescriptor(total_size=size, core_ranges=crs,
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb, data_format=ttnn.uint32, page_size=page)]))
         args = ttnn.RuntimeArgs()
@@ -95,13 +96,13 @@ def test_glm_random_row_read(mesh_device, device_params, cores, rows, repeats):
         expected_rows = []
         for row in range(cores*2):
             checksum, state = expected(row+7,rows)
-            expected_rows.append([704,32,checksum,state,repeats*8192,8,row%2,rows])
+            expected_rows.append([704,64,checksum,state,repeats*8192,8,row%2,rows]+[0]*8)
         golden = torch.tensor(expected_rows,dtype=torch.int64)
         for shard in ttnn.get_device_tensors(result):
-            actual = ttnn.to_torch(shard).reshape(cores*2,8).to(torch.int64)
+            actual = ttnn.to_torch(shard).reshape(cores*2,16).to(torch.int64)
             assert torch.equal(actual,golden), "row access/page size/final batch checksum mismatch"
         write_json(output_dir / "read-probe.json", dict(
-            status="PASS", rows=rows, row_bytes=704, cores=cores, grid=[width,height], nocs_per_core=2,
+            status="PASS", rows=rows, row_bytes=704, result_page_bytes=64, cores=cores, grid=[width,height], nocs_per_core=2,
             physical_chip_ids=list(mesh_device.get_device_ids()), mesh=list(mesh_device.shape),
             scope="Galaxy" if len(mesh_device.get_device_ids()) == 32 else "local-chip service only",
             transaction_ids_per_noc=8, distinct_generated_indices_per_noc=8192, repeats=repeats,

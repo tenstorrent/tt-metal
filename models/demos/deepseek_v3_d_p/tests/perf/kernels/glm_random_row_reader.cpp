@@ -24,10 +24,11 @@ void kernel_main() {
     const uint32_t scratch = get_write_ptr(data_cb);
     auto* indices = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(indices_cb));
     auto* result = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(result_cb));
+    for (uint32_t i = 0; i < 16; ++i) { result[i] = 0; }
     result[0] = input.get_aligned_page_size();
     result[1] = output.get_aligned_page_size();
     // Fail on host without issuing unsafe reads if the accessor does not describe 704-byte rows.
-    if (result[0] == row_bytes && result[1] == 32) {
+    if (result[0] == row_bytes && result[1] == 64) {
         for (uint32_t i = 0; i < index_count; ++i) {
             state = state * 1664525u + 1013904223u;
             indices[i] = state % rows;
@@ -56,6 +57,6 @@ void kernel_main() {
     } else {
         for (uint32_t i = 2; i < 8; ++i) { result[i] = 0; }
     }
-    noc_async_write(get_write_ptr(result_cb), output.get_noc_addr(output_row), 32);
+    noc_async_write(get_write_ptr(result_cb), output.get_noc_addr(output_row), 64);
     noc_async_write_barrier();
 }
