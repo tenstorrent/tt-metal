@@ -494,6 +494,20 @@ TEST(TensorLayoutTests, FromPaddedShapeKeepsPaddingOf2DShardedTensors) {
     EXPECT_EQ(padded_shape_of(Layout::ROW_MAJOR, row_major_config, Shape{30, 10}, Shape{32, 12}), Shape({32, 16}));
 }
 
+// A 2D-sharded ROW_MAJOR tensor is padded to its shard width, so a wider given padded width is rejected, not dropped.
+TEST(TensorLayoutTests, FromPaddedShapeRejects2DShardedRowMajorPaddingWiderThanShard) {
+    const MemoryConfig memory_config{
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec{NodeRangeSet(NodeRange{NodeCoord{0, 0}, NodeCoord{1, 0}}), {2, 48}, ShardOrientation::ROW_MAJOR}};
+    EXPECT_THAT(
+        [&] {
+            tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+                DataType::UINT32, PageConfig(Layout::ROW_MAJOR), memory_config, Shape{2, 30}, Shape{2, 96});
+        },
+        ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("is wider than its shard width 48")));
+}
+
 // A custom alignment is combined with the default one so that the padded shape is a multiple of both.
 TEST(TensorLayoutTests, CustomAlignmentCombinesWithDefaultByLcm) {
     const MemoryConfig memory_config(

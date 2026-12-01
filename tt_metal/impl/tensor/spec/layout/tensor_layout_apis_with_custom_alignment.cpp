@@ -43,7 +43,15 @@ void pad_row_major_width_to_shard(
         memory_config.shard_spec().has_value() || memory_config.nd_shard_spec().has_value(),
         "MemoryConfig must have Shard Spec specified for sharded memory layout");
     if (memory_config.shard_spec().has_value()) {
-        values.back() = memory_config.shard_spec()->shape[1];
+        const uint32_t shard_width = memory_config.shard_spec()->shape[1];
+        // Padding to the shard width must not shrink the given width: that would drop the caller's padding.
+        TT_FATAL(
+            values.back() <= shard_width,
+            "The padded width {} of a 2D-sharded ROW_MAJOR tensor is wider than its shard width {}, which it is padded "
+            "to",
+            values.back(),
+            shard_width);
+        values.back() = shard_width;
     } else {
         values.back() = tt::round_up(values.back(), memory_config.nd_shard_spec()->shard_shape[-1]);
     }
