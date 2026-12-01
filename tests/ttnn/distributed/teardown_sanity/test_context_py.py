@@ -342,9 +342,9 @@ def test_singleton_raise_leaves_nothing(tmp_path):
 
 
 def test_singleton_killed_leaves_nothing(tmp_path):
-    """A plain one-host process killed after init (OOM, kill -9) cannot remove its private session directory. P32:
-    the next singleton init on the host sweeps the directories whose owner pid is gone, so the one left here is
-    removed by a second singleton run against the same TMPDIR. (#63954 makes this moot by starting no MPI at all.)"""
+    """A plain one-host process killed after init (OOM, kill -9) leaves nothing: since #63954 a process no launcher
+    started initialises no MPI session, so there is no directory and no segment to remove. (P32's sweep of a stale
+    tt_mpi_singleton directory stays in the context as the fallback for an older tree.)"""
     r, left = _singleton(
         "singleton_killed",
         "import ttnn, os, signal; ttnn.init_distributed_context(); os.kill(os.getpid(), signal.SIGKILL)",
@@ -353,18 +353,7 @@ def test_singleton_killed_leaves_nothing(tmp_path):
     ended(r)
     nonzero(r)
     assert not r.shm_leaked, f"a tt-metal singleton left a shm segment {r.shm_leaked} (#63870)"
-    assert left, "the killed singleton was expected to leave its directory for the next init to sweep"
-    sess = tmp_path / "mpi"
-    r2 = run_case(
-        "singleton_sweep",
-        {"TMPDIR": str(sess)},
-        DEADLINE_END,
-        cmd=[PYTHON, "-c", "import ttnn; ttnn.init_distributed_context()"],
-    )
-    ended(r2)
-    assert r2.exit == 0, str(r2)
-    left_after = sorted(p.name for p in sess.iterdir() if p.name.startswith(("tt_mpi_singleton", "ompi.")))
-    assert not left_after, f"the next singleton init did not sweep the killed singleton's directory: {left_after} (P32)"
+    assert not left, f"the killed singleton left {left} (#63954 starts no MPI session for an unlaunched process)"
 
 
 def test_helper_outlives_rank():
@@ -636,4 +625,73 @@ def test_ttrun_killed_ranks_tear_down():
     assert "[tt-run guard] sent SIGTERM to all ranks" in r.log, r.log[-3000:]
     assert "job forced down" not in r.log, r.log[-3000:]
     tore_down(r)
+    clean(r)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# a peer's exit while the job goes on (tt-run-rank --on-peer-exit notify): the receiver and the recovery
+# ---------------------------------------------------------------------------------------------------------------
+def test_peer_exit_notify_is_an_exception():
+    """--on-peer-exit notify: rank 1 exits 1 while rank 0 waits in a receive from it; the job goes on. Rank 0's
+    SIGUSR1 handler raises ttnn.PeerExitError in the main thread; the probe records it (PROBE_ON_ERROR=continue),
+    closes and exits 0."""
+    r = run_case(
+        "py_peer_exit_notify",
+        {
+            "PROBE_SCENARIO": "exit1",
+            "PROBE_PHASE": "after_open",
+            "PROBE_COLL": "recv_no_send",
+            "PROBE_ON_ERROR": "continue",
+        },
+        DEADLINE_END,
+        cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+    )
+    ended(r)
+    assert "the job goes on" in r.log, r.log[-3000:]
+    rc_contains(r, 0, "PeerExitError")
+    reached(r, 0, "main_exit")
+    assert "stopping the job" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_peer_exit_notify_survivors_recover():
+    """--on-peer-exit notify, the recovery: rank 1 exits 1, rank 0's barrier raises PeerExitError, rank 0 calls
+    ttnn.distributed_context_revoke_and_shrink() (ULFM: the world becomes the survivors) and its next barrier works
+    on the shrunken world; it exits 0. Nothing is stopped or forced."""
+    r = run_case(
+        "py_peer_exit_recover",
+        {"PROBE_SCENARIO": "exit1", "PROBE_PHASE": "after_open", "PROBE_COLL": "recover", "PROBE_ON_ERROR": "continue"},
+        DEADLINE_END,
+        cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+    )
+    ended(r)
+    assert "the job goes on" in r.log, r.log[-3000:]
+    rc_contains(r, 0, "PeerExitError")
+    rank_saw(r, 0, "recover_size=1 rank=0")
+    rank_saw(r, 0, "coll_barrier_after_shrink_rc=SUCCESS")
+    reached(r, 0, "main_exit")
+    assert "stopping the job" not in r.log and "forced" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_exit0_with_peer_in_own_code_is_forced_at_the_clock():
+    """P27, the finalize fence: rank 1 exits 0 while rank 0 sleeps in its own code (no collective, no error anywhere).
+    Rank 1 blocks in MPI_Finalize, which no signal interrupts and which this context never bounds (a bounded fence
+    aborted real jobs). Only a stop ends it (here SIGTERM at tt-run once rank 0 is in its sleep; a --job-timeout is
+    the same stop on a clock): rank 0's Python handler tears it down at the next bytecode, and rank 0's exit usually
+    releases rank 1's finalize (ULFM reports the peer gone); when it does not in time, rank 1 is forced by its
+    wrapper after the stop grace. Either way the job ends 143."""
+    r = run_case(
+        "py_exit0_peer_sleeps",
+        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "PROBE_COLL": "sleep", "TT_RUN_STOP_GRACE_S": "4"},
+        DEADLINE_END,
+        launcher_signal=signal.SIGTERM,
+        launcher_ready=(0, "coll_ready"),
+        signal_after=1.5,
+    )
+    fault_delivered(r)
+    ended(r)
+    assert "sent SIGTERM to all ranks" in r.log, r.log[-3000:]
+    tore_down(r, ranks=(0,))
+    assert r.exit == 143, str(r)
     clean(r)

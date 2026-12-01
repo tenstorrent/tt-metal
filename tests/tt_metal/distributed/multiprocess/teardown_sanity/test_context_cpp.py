@@ -219,12 +219,48 @@ def test_peer_exit_notify_is_an_exception():
     clean(r)
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# the clocks
-# ---------------------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize(
-    "coll, what", [("barrier_skip", "barrier"), ("recv_no_send", "recv"), ("allgather_skip", "all_gather")]
-)
+def test_peer_exit_notify_survivors_recover():
+    """tt-run --on-peer-exit notify, the recovery: rank 1 exits 1, rank 0's barrier throws PeerExitError, rank 0
+    calls revoke_and_shrink() (ULFM: the world becomes the survivors) and its next barrier works on the shrunken
+    world; it exits 0. The job goes on, nothing is stopped or forced."""
+    r = run_case(
+        "cpp_peer_exit_recover",
+        {"PROBE_SCENARIO": "exit1", "PROBE_PHASE": "after_open", "PROBE_COLL": "recover", "PROBE_ON_ERROR": "continue"},
+        DEADLINE_END,
+        cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+    )
+    ended(r)
+    assert "the job goes on" in r.log, r.log[-3000:]
+    rc_contains(r, 0, "PeerExitError")
+    rank_saw(r, 0, "recover_size=1 rank=0")
+    rank_saw(r, 0, "coll_barrier_after_shrink_rc=SUCCESS")
+    reached(r, 0, "main_exit")
+    assert "stopping the job" not in r.log and "forced" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_exit0_with_peer_in_own_code_is_forced_at_the_clock():
+    """P27, the finalize fence: rank 1 exits 0 while rank 0 sleeps in its own code (no collective, no error anywhere).
+    Rank 1 blocks in MPI_Finalize, which no signal interrupts and which this context never bounds (a bounded fence
+    aborted real jobs). Only a stop ends it (here SIGTERM at tt-run once rank 0 is in its sleep; a --job-timeout is
+    the same stop on a clock): rank 0's C++ sleep never reads the flag either, so both are forced by their wrappers
+    after the stop grace; the job ends 143. Documented; the stop is the backstop."""
+    r = run_case(
+        "cpp_exit0_peer_sleeps",
+        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "PROBE_COLL": "sleep", "TT_RUN_STOP_GRACE_S": "4"},
+        DEADLINE_END,
+        launcher_signal=signal.SIGTERM,
+        launcher_ready=(0, "coll_ready"),
+        signal_after=1.5,
+    )
+    fault_delivered(r)
+    ended(r)
+    assert "sent SIGTERM to all ranks" in r.log, r.log[-3000:]
+    assert re.search(r"\[rank 1\] did not exit within its stop grace of \d+ s: forced", r.log), r.log[-3000:]
+    assert r.exit == 143, str(r)
+    clean(r)
+
+
 def test_operation_timeout_fails_the_rank(coll, what):
     """Rank 1 never joins; TT_METAL_OPERATION_TIMEOUT_SECONDS=4: rank 0's wait gives up, the rank fails on its own
     ("did not complete within ... 4 s") and leaves through teardown; the job stops with 1 naming rank 0."""

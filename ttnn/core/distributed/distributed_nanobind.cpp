@@ -1229,6 +1229,20 @@ void py_module(nb::module_& mod) {
         nb::arg("reason"),
         "Leave a job that is stopping: for now say so on stderr and exit (128 + SIGTERM, or this rank's own code).");
     mod.def(
+        "revoke_and_shrink",
+        []() {
+            if (!DistributedContext::is_initialized()) {
+                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+            }
+            nb::gil_scoped_release release;
+            DistributedContext::get_current_world()->revoke_and_shrink();
+        },
+        R"doc(
+            Recover the world after a peer died or exited while the job goes on (tt-run-rank --on-peer-exit notify):
+            every survivor calls it (a collective), the dead ranks are dropped and the world is the survivors, with
+            new ranks and size. The collectives work again on it; the mesh devices keep the old world.
+        )doc");
+    mod.def(
         "install_termination_handler",
         &DistributedContext::install_termination_handler,
         "Put the context's C-level SIGTERM/SIGUSR1 handlers back on top of Python's, chaining to them.");

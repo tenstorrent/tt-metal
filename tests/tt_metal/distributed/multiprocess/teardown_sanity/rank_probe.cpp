@@ -12,7 +12,7 @@
 //   scenarios: clean | mesh_open | throw | exit1 | exit0 | exit_nofinalize | abort_n | abort | sigkill | segv | sigint
 //              | hang | ignore_sigterm | slow_exit
 //   collectives: barrier | barrier_skip | barrier_slow | barrier_dead_peer | recv_dead_peer | send_no_recv
-//                | recv_no_send | allgather_skip | split | split_slow | split_peer_throws
+//                | recv_no_send | allgather_skip | split | split_slow | split_peer_throws | recover | sleep
 
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #ifdef PROBE_MESH
@@ -240,6 +240,20 @@ void collectives(const DistributedContext& ctx) {
                     ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&mine), sizeof mine),
                     ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(all.data()), all.size() * sizeof(int)));
             });
+        }
+    } else if (COLL == "recover") {
+        // the survivors of a peer's exit in notify mode: the barrier throws PeerExitError, the survivors shrink the
+        // world to themselves (revoke_and_shrink, a collective) and the next barrier works on it
+        if (!is_victim()) {
+            timed("coll_barrier", barrier);
+            timed("coll_revoke_and_shrink", [&] { DistributedContext::get_current_world()->revoke_and_shrink(); });
+            mark("recover_size=" + std::to_string(*ctx.size()) + " rank=" + std::to_string(*ctx.rank()));
+            timed("coll_barrier_after_shrink", barrier);
+        }
+    } else if (COLL == "sleep") {
+        if (!is_victim()) {
+            mark("coll_sleep: sleeping 60 s in own code, no collective");
+            sleep_s(60);
         }
     } else if (COLL == "split" || COLL == "split_slow" || COLL == "split_peer_throws") {
         if (COLL == "split_peer_throws" && is_victim()) {

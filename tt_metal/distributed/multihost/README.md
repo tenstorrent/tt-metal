@@ -33,8 +33,16 @@ wrapper. Under tt-run a second Ctrl-C forces the job at once.
   at the next bytecode), a Ctrl-C to one rank (`KeyboardInterrupt` unwinds into the mesh close, which calls it). For
   now `teardown` prints `[rank R] teardown initiated: <reason>; exiting with code CODE` and exits without
   `MPI_Finalize`; closing the devices in an orderly way is the next step and lands there.
-- A peer's death reaches a wait as ULFM's `MPI_ERR_PROC_FAILED`, usually a few ms before the wrapper's SIGTERM; the
-  wait gives the signal up to 2 s to arrive, so the survivor leaves as a stopped rank, not as a second failure.
+- A peer's death reaches a wait as ULFM's `MPI_ERR_PROC_FAILED`, usually a few ms before the wrapper's signal; the
+  wait gives the signal up to 2 s to arrive, so the survivor leaves as a stopped rank (stop mode), or sees the peer's
+  exit (notify mode), and is not a second failure.
+- Under `tt-run-rank --on-peer-exit notify` the job goes on after a rank exits: every wait throws `PeerExitError`
+  (`ttnn.PeerExitError` in Python), `peer_exits()` lists the exits, and the survivors recover the world with
+  `revoke_and_shrink()` (`ttnn.distributed_context_revoke_and_shrink()`): a collective of the survivors after which the
+  world is the survivors, with new ranks and size, and the collectives work again. The mesh devices keep the old
+  world. A rank blocked in `MPI_Finalize` (an exit 0 while a peer still works) is interrupted by nothing: the job's
+  `--job-timeout` and the wrapper's force after the stop grace are the backstop, by design (a bounded fence aborted
+  real jobs).
 - Every MPI wait is polled (`MPI_I*` + `MPI_Test`, a 0.2 ms spin then sleeps up to 1 ms) and throws on the flag, so a
   rank inside a collective leaves it at once. `split` and `create_sub_context`, which have no non-blocking form, run on a
   helper thread and are polled the same way.

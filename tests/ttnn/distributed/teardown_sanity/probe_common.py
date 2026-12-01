@@ -309,6 +309,20 @@ def run(mesh: bool) -> None:
                 timed(f"coll_recv_16B_from_{VICTIM}", lambda: ttnn.distributed_context_recv_bytes(16, VICTIM, 7))
             elif is_victim():
                 mark("coll_recv_no_send: victim never sends, goes to close")
+        elif COLL == "recover":
+            # the survivors of a peer's exit in notify mode: the barrier raises PeerExitError, the survivors shrink
+            # the world to themselves (revoke_and_shrink, a collective) and the next barrier works on it
+            if not is_victim():
+                timed("coll_barrier", ttnn.distributed_context_barrier)
+                timed("coll_revoke_and_shrink", ttnn.distributed_context_revoke_and_shrink)
+                mark(
+                    f"recover_size={int(ttnn.distributed_context_get_size())} rank={int(ttnn.distributed_context_get_rank())}"
+                )
+                timed("coll_barrier_after_shrink", ttnn.distributed_context_barrier)
+        elif COLL == "sleep":
+            if not is_victim():
+                mark("coll_sleep: sleeping 60 s in own code, no collective")
+                time.sleep(60)
 
     finally:
         t = time.time()
