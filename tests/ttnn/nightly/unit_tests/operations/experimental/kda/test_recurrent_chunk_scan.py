@@ -672,7 +672,6 @@ def test_padding_scan_preserves_valid_group_states(device, width):
         _host_inputs,
         _run,
     )
-    from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import make_actual_start
 
     heads, groups, chunks_per_group = 2, 4, 2
     inputs = _device_inputs(_host_inputs(heads, groups * chunks_per_group, width, width, seed=1912), device)
