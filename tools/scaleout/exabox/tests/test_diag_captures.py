@@ -303,6 +303,26 @@ class TestHscJudge(unittest.TestCase):
             ],
         )
 
+    def test_every_stage_end_logs_each_feed_peak_and_its_warn_and_trip(self):
+        self.f.run("stage-start")
+        self.f.set(1, 0x40, 0xA6, "b8 0b")  # 3000 x 1/16 = 187.5 A, under the 219 A warn
+        self.f.set(1, 0x42, 0xA6, "d8 0d")  # 221.5 A, over the warn
+        with mock.patch.object(captures, "log") as lg:
+            found = self.f.run("stage-end", "C9")
+        self.assertFalse([x for x in found if "HSC peak" in x], found)  # information: never a finding of the run
+        live = (self.f.d / "out" / "captures" / "peaks.live").read_text().splitlines()  # what the caller's run log gets
+        self.assertEqual(len(live), 2, live)
+        self.assertTrue(live[0].startswith("stage-end\tC9\tHSC peak after C9: IOUT peak A (A6h) t1/0x40 187.5 "), live)
+        self.assertTrue(live[1].startswith("stage-end\tC9\tHSC peak vs limits after C9, A (A6h of 4Ah warn / 46h trip): "))
+        said = [c.args[0] for c in lg.call_args_list]
+        peak = [x for x in said if x.startswith("HSC peak after C9: IOUT peak A (A6h) ")]
+        self.assertEqual(len(peak), 1, said)
+        self.assertRegex(peak[0], r"IOUT peak A \(A6h\) t1/0x40 187\.5 t1/0x42 221\.5 .*; TEMP peak C \(AFh\) t1/0x40 ")
+        vs = [x for x in said if x.startswith("HSC peak vs limits after C9")]
+        self.assertEqual(len(vs), 1, said)
+        self.assertIn("t1/0x40 187.5 of warn 219 / trip 228.0 (82% of trip)", vs[0])
+        self.assertIn("t1/0x42 221.5 of warn 219 / trip 228.0 (97% of trip)", vs[0])
+
     def test_bus_bar_peak_near_the_trip_is_the_marginal_12_v_feed(self):
         self.f.run("stage-start")
         self.f.set(1, 0x40, 0xA6, "84 0e")  # 3716 x 1/16 = 232.25 A, over the 228 A trip

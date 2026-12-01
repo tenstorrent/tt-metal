@@ -343,7 +343,7 @@ def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[s
             *(["--cpld-dump", cfg["cpld_dump"]] if cfg.get("cpld_dump") else []),
         ]
     )
-    for stale in ("state.json", "findings.live"):  # a new run, not the last one's baselines and findings
+    for stale in ("state.json", "findings.live", "peaks.live"):  # a new run, not the last one's baselines and findings
         (output_dir / "captures" / stale).unlink(missing_ok=True)
 
     bmc = CaptureBmc(args.ipmitool, args.i2c_lock)
