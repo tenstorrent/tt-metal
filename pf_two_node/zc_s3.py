@@ -95,11 +95,49 @@ def own_rows(t, positions, start, sp, tp, rows_total):
     return torch.stack([out[p] for p in positions])
 
 
+PROF = {}  # pfrate 12-01 (P_ZC_S3_PROF=1): host time of the armed hooks, per request (reset at arm(keep=False)); reported in REQ_END "s3_prof"
+
+
+def _prof_on():
+    import os as _os
+
+    return _os.environ.get("P_ZC_S3_PROF", "0") == "1"
+
+
+def _padd(k, dt, n=1):
+    PROF[k + "_ms"] = PROF.get(k + "_ms", 0.0) + dt * 1e3
+    PROF[k + "_n"] = PROF.get(k + "_n", 0) + n
+
+
+def _gdt(t):
+    """ttnn.get_device_tensors, timed under P_ZC_S3_PROF (the hypothesis: these host calls on the 32-chip mesh are the S3 hooks' ~36 ms in the forward)"""
+    import time as _t
+
+    import ttnn
+
+    t0 = _t.perf_counter()
+    d = ttnn.get_device_tensors(t)
+    if _prof_on():
+        _padd("gdt", _t.perf_counter() - t0)
+    return d
+
+
+def _nogdt():
+    import os as _os
+
+    return _os.environ.get("P_ZC_S3_NOGDT", "0") == "1"
+
+
 def _chip_map(t, start, sp, tp, rows_total):
     import ttnn
 
-    devs = ttnn.get_device_tensors(t)
-    per = int(devs[0].shape[-2])
+    if _nogdt():  # (fix candidate: the mesh tensor's shape is the per-chip shape -> no per-chip tensor list in the forward)
+        per = int(t.shape[-2])
+    else:
+        devs = _gdt(t)
+        per = int(devs[0].shape[-2])
+        if _prof_on():  # (the fix's precondition, checked on the device: t.shape == per-chip shape)
+            PROF["shape_eq"] = PROF.get("shape_eq", True) and list(t.shape) == list(devs[0].shape)
     if per * sp * tp == rows_total:
         return per, (lambda q: q)
     if per * sp == rows_total:
@@ -113,8 +151,10 @@ def slice_copy(t, positions, start, sp, tp, rows_total):
     own_rows_sliced() reads them: the rows are the same bytes as own_rows() of the full tensor, the host read is ~rows/per of it."""
     import ttnn
 
+    import time as _t
+
     per, chip_of = _chip_map(t, start, sp, tp, rows_total)
-    shape = list(ttnn.get_device_tensors(t)[0].shape)
+    shape = list(t.shape) if _nogdt() else list(_gdt(t)[0].shape)
     rng = {}
     for p in positions:
         q, i = divmod(p - start, per)
@@ -128,10 +168,13 @@ def slice_copy(t, positions, start, sp, tp, rows_total):
     for (lo, hi), lst in sorted(by_range.items()):
         b, e = [0] * len(shape), list(shape)
         b[-2], e[-2] = lo, hi
+        t0 = _t.perf_counter()
         if (lo, hi) == (0, per):  # (.45 12-01 [M]: a full-range ttnn.slice gave a tensor without the per-chip list (IndexError on read, rid 9003): copy whole)
             parts.append((ttnn.clone(t, memory_config=ttnn.DRAM_MEMORY_CONFIG), 0, lst))
         else:
             parts.append((ttnn.slice(t, b, e, memory_config=ttnn.DRAM_MEMORY_CONFIG), lo, lst))
+        if _prof_on():
+            _padd("copy", _t.perf_counter() - t0)
     return {"per": per, "parts": parts}
 
 
@@ -208,6 +251,7 @@ class S3Capture:
         self.cur_layer = None
         self.res = {}
         self.check, self.verified, self.prev_verified = {}, 0, 0
+        self._inner = 0.0
         self.pending = []  # pfrate 12-01 (P_ZC_S3_DEFER): device copies taken inside the forward, read in take() after the chunk (no host sync mid-forward)
         orig_layer = self.m.layer
         orig_pool = CMP.TtCompressor._pool
@@ -221,6 +265,19 @@ class S3Capture:
         def layer(i, h, start, st, end=None):
             if cap.armed is None:
                 return orig_layer(i, h, start, st, end=end)
+            import time as _t
+
+            t_in = _t.perf_counter()
+            r_ = _layer_armed(i, h, start, st, end)
+            if _prof_on():
+                _padd("hook_layer", _t.perf_counter() - t_in - cap._inner)
+                _padd("model_layer", cap._inner)
+            return r_
+
+        def _layer_armed(i, h, start, st, end):
+            import time as _t
+
+            cap._inner = 0.0
             n, s0, rows = cap.armed
             cap.cur_layer = i
             if i in TAP_LAYERS and hasattr(h, "streams"):
@@ -236,7 +293,9 @@ class S3Capture:
                     if full(h):
                         ref = cap.m.to_host(h).float()[pos[0] - s0 : pos[-1] - s0 + 1, : HC * HIDDEN]
                         cap.check[f"taps_L{i}"] = float((ref - x).abs().max())
+            t_o = _t.perf_counter()
             out = orig_layer(i, h, start, st, end=end)
+            cap._inner = _t.perf_counter() - t_o  # (the model's layer incl. its pool calls: excluded from hook_layer; the pool hook is timed on its own)
             if i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows and _defer() and not full(out):
                 tt_ = _ttnn()
                 if _slice():
@@ -257,6 +316,14 @@ class S3Capture:
             return out
 
         def pool(self_c, p):
+            if cap.armed is not None and cap.cur_layer in PREVCS_LAYERS and cap.armed[1] <= cap.armed[0] - 1 < cap.armed[1] + cap.armed[2] and _defer() and _slice() and _prof_on():
+                import time as _t
+
+                t_p = _t.perf_counter()
+                c_ = slice_copy(p, [cap.armed[0] - 1], cap.armed[1], cap.sp, cap.tp, cap.armed[2])
+                cap.pending.append(("prev", cap.cur_layer, c_, cap.armed[0], cap.armed[1], cap.armed[2]))
+                _padd("hook_pool", _t.perf_counter() - t_p)
+                return orig_pool(self_c, p)
             if cap.armed is not None and cap.cur_layer in PREVCS_LAYERS and cap.armed[1] <= cap.armed[0] - 1 < cap.armed[1] + cap.armed[2]:
                 n, s0, rows = cap.armed
                 if _defer() and not full(p) and not (_os_env("P_ZC_S3_VERIFY") == "1" and cap.prev_verified < len(PREVCS_LAYERS)):
@@ -281,6 +348,7 @@ class S3Capture:
         self.armed = (int(n), int(start), int(rows))
         if not keep:
             self.res = {}
+            PROF.clear()
             if self.pending:  # (copies of a request that never reached take(), e.g. a failed one)
                 for e in self.pending:
                     for x in [y for z in e[1:] for y in ([t_ for t_, _lo, _l in z["parts"]] if isinstance(z, dict) else [z])]:
@@ -309,6 +377,8 @@ class S3Capture:
                     self.res.setdefault("prevcs", {})[L] = _read(c, [n - 1], s0, self.sp, self.tp, rows)[0][:1024]
             self.pending = []
         r, self.armed = self.res, None
+        if _prof_on():
+            r["prof"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in PROF.items()}
         return r
 
 

@@ -568,7 +568,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 "prep_s": round(v_.get("prep_s", 0.0), 4),
                                 "export_s": round(now_ - v_.get("t_pf_end", v_.get("t_dispatch_end", now_)), 4),
                                 "end_lane_wait_s": round(now_ - v_["t_end_enq"], 4) if v_.get("t_end_enq") else None,
-                                "s3_s": v_.get("s3_s"), "zc_window_s": v_.get("zc_window_s"), "halo_m_s": v_.get("halo_m_s"),
+                                "s3_s": v_.get("s3_s"), "s3_prof": v_.get("s3_prof"), "zc_window_s": v_.get("zc_window_s"), "halo_m_s": v_.get("halo_m_s"),
                                 "chunk_disp_ms": [round(x * 1e3, 1) for x in v_.get("chunk_disp", [])] if CHUNKLOG else [],
                                 "chunk_done_ms": [round((x - v_["t_start"]) * 1e3, 1) for x in v_.get("chunk_done", [])] if CHUNKLOG else [],
                                 "plan": PLAN,
@@ -582,7 +582,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 "n_chunks": v_.get("chunks", 0),
                                 "p_commit": P_COMMIT,
                             })
-                            print("PQ ENDSTATS " + json.dumps({k: body_.get(k) for k in ("request_id", "cap", "resumed_from", "ship_from", "n_chunks", "queue_wait_s", "compute_s", "dispatch_s", "prep_s", "export_s", "chunk_disp_ms", "chunk_done_ms", "export_stats", "total_bytes")}), flush=True)
+                            print("PQ ENDSTATS " + json.dumps({k: body_.get(k) for k in ("request_id", "cap", "resumed_from", "ship_from", "n_chunks", "queue_wait_s", "compute_s", "dispatch_s", "prep_s", "export_s", "chunk_disp_ms", "chunk_done_ms", "export_stats", "total_bytes", "s3_s", "s3_prof", "zc_window_s", "halo_m_s")}), flush=True)
                             sender.send(F.pack_json(F.T_REQ_END, body_, rid))
                             tl[rid]["t_end_sent"] = time.perf_counter()
 
@@ -826,6 +826,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             def _s3_take(rid=rid, n=n, slot=slot, base=base, dec=dec):
                                 _t_s3 = time.perf_counter()
                                 res_ = s3cap.take()
+                                tl[rid]["s3_prof"] = res_.pop("prof", None)  # (P_ZC_S3_PROF: host ms of the armed hooks, REQ_END "s3_prof")
                                 from pf_two_node.zc_s3 import merge_taps
 
                                 prev_ = s3_tapbuf.get(slot) if dec.kind in ("cont", "resume", "ckpt") else None  # (the slot's previous window: same conversation up to base)
