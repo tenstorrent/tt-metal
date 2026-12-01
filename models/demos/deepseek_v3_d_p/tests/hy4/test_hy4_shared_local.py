@@ -49,7 +49,10 @@ def host_offsets(picks, base_id, chunk):
     counts = torch.zeros(E, dtype=torch.long)
     regions = torch.zeros(E, dtype=torch.long)
     per_chunk = torch.zeros(SP, E, dtype=torch.long)
-    hist = torch.stack([torch.bincount(picks[r * chunk : (r + 1) * chunk].flatten(), minlength=E) for r in range(SP)])
+    # (a padded token's pick is the sentinel E: counted in a bin of its own and dropped)
+    hist = torch.stack(
+        [torch.bincount(picks[r * chunk : (r + 1) * chunk].flatten(), minlength=E + 1)[:E] for r in range(SP)]
+    )
     at = 0
     for e in range(base_id, base_id + LOCAL):
         counts[e] = hist[:, e].sum()
