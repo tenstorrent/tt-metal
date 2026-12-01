@@ -11,6 +11,7 @@ detection and the teardown invariant.
 import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
 
@@ -221,6 +222,25 @@ def test_drain_surfaces_a_producer_bug_on_the_callers_thread():
         drain.wait_for(NUM_LAYERS, timeout_s=5)
     with pytest.raises(ValueError, match="overlaps"):  # allow-pytest.raises: host-only, no device error
         drain.stop()
+
+
+def test_wait_for_raises_the_drain_threads_error_when_the_thread_ends_mid_check():
+    drain = LayerCompletionDrain(FakeRing(), num_layers=NUM_LAYERS)
+
+    def thread_ends():
+        drain._error = ValueError("overlaps")
+        return False
+
+    drain._thread = SimpleNamespace(is_alive=thread_ends)
+    with pytest.raises(ValueError, match="overlaps"):  # allow-pytest.raises: host-only, no device error
+        drain.wait_for(NUM_LAYERS, timeout_s=5)
+
+
+def test_wait_for_raises_when_the_drain_thread_ends_without_an_error():
+    drain = LayerCompletionDrain(FakeRing(), num_layers=NUM_LAYERS)
+    drain._thread = SimpleNamespace(is_alive=lambda: False)
+    with pytest.raises(RuntimeError, match="drain thread stopped"):  # allow-pytest.raises: host-only, no device error
+        drain.wait_for(NUM_LAYERS, timeout_s=5)
 
 
 def test_no_channel_means_no_drain():

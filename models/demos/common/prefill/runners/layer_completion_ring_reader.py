@@ -250,9 +250,9 @@ class LayerCompletionDrain:
         """Block until `expected_layers` (span-summed, cumulative since start()) are processed."""
         deadline = time.perf_counter() + timeout_s
         while self.reader.total_layers < expected_layers:
-            if self._error is not None:
-                raise self._error
             if not self._thread.is_alive():
+                if self._error is not None:
+                    raise self._error
                 raise RuntimeError("[ring-reader] drain thread stopped before the expected completions arrived")
             if time.perf_counter() > deadline:
                 snapshot = ", ".join(
