@@ -37,6 +37,9 @@ from ttml.trainers.grpo_trainer.remote_rollout.threaded_weight_bridge import Thr
 from ttml.trainers.grpo_trainer.remote_rollout.weight_bridge import TTML_RANK, TTT_RANK  # noqa: E402
 from weight_bridge import _tp_weights  # noqa: E402
 
+# Pin fabric FABRIC_2D before either rank opens a device (both ranks must match).
+pytestmark = pytest.mark.usefixtures("_set_fabric_2d")
+
 _SPECS = {"weight.alpha": (1, 1, 32, 64), "weight.beta": (1, 1, 64, 32)}
 _VERSIONS = (0, 1, 2)
 
