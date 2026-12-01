@@ -4,8 +4,13 @@ anchor 0.153 / 0.175 still shimmers, dddd is 1.10x / 1.11x of it); render size 1
 window no better than 0.195); VAE tile overlap 32 against 64 (ddds 0.184 to 0.194); and, beyond the list chat got, a
 low-res first forward (Ldds 0.200, Ldss 0.203) and a second sparse forward (ddss 0.193). Not varied on the alley before
 this clip: prompt, frames, seed, sampler, exact math; two passes is this clip.
-ex1 (grocery store with a car): inputs found, our case 1 seed 42 with the frames of tasks 1066, 1082 and 1086; our prompt
-differs from Chili's ex1 job only in the camera sentence (ours: a faint slow drift to the right; Chili's: static). ex1
-had no dddd clip and no 8-dense anchor in the crf 17 export, so job 894 rendered both (Sol off).
+ex1 (grocery store with a car): the ex1 row now uses the chat agent's own inputs (chat-int's first.jpg and last.jpg
+and the text after 'Generated video:' of its prompt.txt, 1336 characters, clean prompt; update 06:25 PST). Our older case 1
+had other pictures as frames, so the case-1 clips of job 894 are left out. The new ex1 first passes and both controls
+(8 dense, dddd; Sol off) are in job 900's list after the alley second passes, as far as its 600 s allow. Window on the
+car's side: x 768 y 384 576x320, placed 06:39 PST before any ex1 clip of ours was rendered.
+Controls' mid-clip frames (40, 80, 120, 160, 200; look by AI on stills, 06:39 PST): the alley 8-dense anchor and dddd show
+the alley on all 5 frames, the hedgehog seed 42 anchor and dddd the plant shop with hedgehog, hose reel and rabbit on all
+5: no sheet content (no turnarounds, logo boards, extra panels or floating items) in any of the 20 frames.
 fp32 reference (4 s text hedgehog seed 42): measured 46 s a block, 50 blocks a forward, about 38 min a forward while it
 runs; it is paused under the upscales and measures and stood in forward 2, block 33 of 50, of pass 1 at 06:08 PST.

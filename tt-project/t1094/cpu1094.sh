@@ -53,16 +53,16 @@ while :; do
       work=1
     fi
   done
-  if [ ! -e $R/exports/.measured ] || [ $R/exports/index.jsonl -nt $R/exports/.measured ]; then
+  # the first report waits for a look at the mid-clip stills (update 06:25 PST 12-01): a wake posts it and makes
+  # first.posted; until then no other clip is measured
+  gate=0; if [ -e $D/first.ready ] && [ ! -e $D/first.posted ]; then gate=1; fi
+  if [ $gate = 0 ] && { [ ! -e $R/exports/.measured ] || [ $R/exports/index.jsonl -nt $R/exports/.measured ]; }; then
     hold; if [ -s $R/exports/index.jsonl ]; then touch -r $R/exports/index.jsonl $R/exports/.measured; else touch $R/exports/.measured; fi
     $PY $D/m1094.py auto >> $D/cpu1094.log 2>&1 || say "measures rc $?"
     work=1
   fi
-  if [ -e $D/first.ready ] && [ ! -e $D/first.noted ]; then
-    hold; touch $D/first.noted
-    t=$($PY $D/m1094.py first 2>> $D/cpu1094.log)
-    if [ -n "$t" ]; then ttp note "$t" >> $D/cpu1094.log 2>&1; ttp obligation progress o364 "t1094 first alley two-pass clip measured: $R/measures/measures.jsonl" >> $D/cpu1094.log 2>&1; fi
-    say "first report note: ${#t} characters"
+  if [ $gate = 1 ] && [ ! -e $D/first.waitsaid ]; then
+    touch $D/first.waitsaid; say "first alley two-pass clip measured: the first report waits for the look at its mid-clip stills"
   fi
   if [ -s $R/measures/windows.json ] && { [ ! -e $R/measures/.fur ] || [ $R/measures/windows.json -nt $R/measures/.fur ]; }; then
     hold; touch -r $R/measures/windows.json $R/measures/.fur
@@ -77,7 +77,7 @@ while :; do
   # the next learned upscale: the alley's two arms, then the hedgehog seed 42 and ex1 on the 896x512 arm, then their
   # 736x416 arm (message id 2138: the alley first). Other first passes only with t1094/more.on.
   if [ -z "$UPID" ]; then
-    ks="046:fl-ca-s6 030:fl-ca-s6 046:fl-c4-s42 046:fl-c1-s42 030:fl-c4-s42 030:fl-c1-s42"
+    ks="046:fl-ca-s6 030:fl-ca-s6 046:fl-c4-s42 046:fl-cx-s42 030:fl-c4-s42 030:fl-cx-s42"  # cx: the chat agent's ex1 (case 1 left out)
     [ ! -e $D/more.on ] || ks="$ks $(ls $O/p1-*.safetensors 2>/dev/null | sed 's/.*\/p1-\(0[0-9][0-9]\)-/\1:/; s/\.safetensors$//' | tr '\n' ' ')"
     for ak in $ks; do
       arm=${ak%%:*}; k=${ak#*:}; in=$O/p1-$arm-$k.safetensors; up=$O/up-$arm-$k.safetensors

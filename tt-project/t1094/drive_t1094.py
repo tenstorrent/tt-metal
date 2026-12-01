@@ -14,7 +14,8 @@ stage, no step cache:
   d4-<key>         one pass, 4 Euler forwards at 1344x768 (dddd: the served stream clip with every forward dense).
 <key> = <kind>-c<case>-s<seed>; kind fl = start + last frame job (task 1086's frames 0 and 242, scaled to each
 pass's size), f = start-frame job, t = text job. Order (message id 2138): the alley start + last frame seed 6 first,
-then the hedgehog seed 42, then ex1 (case 1) once t1094/ex1.on and its frames exist (read before every item); a
+then the hedgehog seed 42, then the chat agent's ex1 (case x, t1094/ex1x.on; case 1 with ex1.on is our own older
+case, off since the 06:25 PST update) once its frames exist (read before every item); a
 second pass runs as soon as its upscaled latent exists, ahead of every first pass still waiting.
   2s-046-fl-ca-s6  path check, not a row: the second pass from a plain trilinear resize of the first pass's latent
                    (the host's learned upscale takes about 10 min, longer than a job), so that the second pass's
@@ -52,6 +53,8 @@ DEADLINE = float(os.environ["T1094_DEADLINE"])
 JOB = os.environ.get("T1094_JOB", "")
 FILE = os.environ["T1094_FILE"]
 CASES = json.loads(Path(os.environ["T1094_CASES"]).read_text())
+# a start + last frame or text job carries no sheet: only the video half of a prompt is ever sent (update 06:25 PST 12-01)
+assert not any(w in c["video_prompt"] for c in CASES.values() for w in ("Reference sheet", "Top Row", "Generated video:")), "sheet prompt"
 FRAMES_DIR = Path(os.environ["T1094_FRAMES"])
 
 FRAMES, T = 243, 72
@@ -124,6 +127,11 @@ def work():
         ex1 = [FRAMES_DIR / f"{w}x{h}" / f"c1-s42-f{n}.png" for w, h in (FULL, *SMALL.values()) for n in (0, FRAMES - 1)]
         if Path(os.environ["T1094_CASES"]).with_name("ex1.on").exists() and all(f.exists() for f in ex1):
             keys.append(("fl", "1", 42, ("ctl", "d4")))
+        # the chat agent's ex1 (update 06:25 PST 12-01): chat-int's first.jpg and last.jpg, fitted as the pipeline fits
+        # keyframes, and the text after 'Generated video:' of its prompt.txt (case x); case 1 above is our own older case
+        exx = [FRAMES_DIR / f"{w}x{h}" / f"cx-s42-f{n}.png" for w, h in (FULL, *SMALL.values()) for n in (0, FRAMES - 1)]
+        if "x" in CASES and Path(os.environ["T1094_CASES"]).with_name("ex1x.on").exists() and all(f.exists() for f in exx):
+            keys.append(("fl", "x", 42, ("ctl", "d4")))
         # the host's learned upscale takes about 10 min a first pass (4 threads), so rows beyond these wait for
         # t1094/more.on: without it their first passes would have no second pass in the last job
         if Path(os.environ["T1094_CASES"]).with_name("more.on").exists():
@@ -318,6 +326,8 @@ def test_t1094(mesh_device):
         start = marks.get("denoising", [t])[0]
         step_s = [round(y - x, 3) for x, y in zip([start, *steps], steps)]
         rec = {"name": name, "mode": mode, "arm": arm, "key": key, "kind": kind, "case": case, "seed": seed,
+               "prompt_head": CASES[case]["video_prompt"][:80], "prompt_kind": "clean prompt",
+               "prompt_sha256": hashlib.sha256(CASES[case]["video_prompt"].encode()).hexdigest()[:12],
                "width": width, "height": height, "forwards": forwards, "sampler": "lcm" if mode in ("p1", "2p", "2s") else "euler",
                "attention": "dense ring (H3_SOL_ATTN=0)", **req, "render_s": round(end - t, 3),
                "to_denoise_s": round(start - t, 3), "step_s": step_s,

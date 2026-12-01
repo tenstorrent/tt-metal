@@ -1,0 +1,21 @@
+AMENDMENT-ex1.txt, written 06:39 PST 12-01, before any ex1 clip of this task was measured (RULE.txt and AMENDMENT.txt stay as written).
+
+Why: coordinator update 06:25 PST (message id 2142): confirm the prompts; ex1 from the chat agent's own files when ours differ.
+1. Prompts. Every clip of this task is sent only its case's video prompt (drive_t1094.py: pipeline(CASES[case]["video_prompt"], ...);
+   the pipeline adds nothing: "Then the prompt, verbatim. No chat template"). Alley seed 6: 429 characters, sha256 e337ddf16f0e.
+   Hedgehog seed 42: 1276 characters, 56e2aa09410d. Both 'clean prompt'. The reused controls (8-dense anchors of task 1066, dddd
+   clips of task 1086) were sent the same strings: they stay the controls.
+2. ex1. Our case 1 (job 894's p1/ctl/d4 clips of fl-c1-s42) is not the chat agent's ex1: its frames are frames 0 and 242 of an
+   older clip of ours (psnr 9.1 and 7.8 dB against chat-int's first.jpg and last.jpg: other pictures), and the camera sentence
+   differs. Those clips are left out of every table. The ex1 row is case x: chat-int's first.jpg and last.jpg (copied to
+   data/t1094/frames/ex1-chat-int, sha256 as its MANIFEST), fitted as the pipeline fits keyframes (first stretched, last
+   cover-cropped), and the text after 'Generated video:' of its prompt.txt (1336 characters, sha256 7a25fef858ea, 'clean
+   prompt'; the sheet block before it is never sent). Seed 42, 10 s, 1344x768.
+3. ex1 controls: this task renders both (8 dense forwards one pass, and dddd; Sol off, same tree, inputs and export), job 900
+   as far as its 600 s allow (the 8-dense one first).
+4. ex1 window: x 768 y 384 576x320 at 1344x768 (the right half's middle band, where the car's side with the door logo passes
+   as the camera pushes in), placed 06:39 PST on the fitted start frame and on Chili's clip of the same inputs, before any ex1
+   clip of ours was rendered. A fixed window: it also holds store front and pavement.
+5. Sheet look: 5 mid-clip frames (40, 80, 120, 160, 200) of each two-pass clip and each control are looked at for sheet
+   content before the first report (by AI on stills, said so). Every report and table names each clip's prompt kind.
+6. The thresholds of AMENDMENT.txt item 3 and the early-word rule are unchanged.

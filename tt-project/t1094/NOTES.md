@@ -131,3 +131,27 @@ RULE.txt (written 03:30 PST before any clip; never rewritten, only dated lines a
   Pairs: measures/pairs/<id>.vs-anchor.mp4 and .vs-dddd.mp4 (control left). bgstab against the anchor.
 - If the first alley clip is not clearly steadier: the note says so, the matrix is cut to clips already
   rendered, no further job (the chain enforces it). Then: look on stills, fur windows (windows.json), TABLE.txt.
+
+## Run 3974, 06:40 PST 12-01: the 06:25 PST update (message id 2142) — read this before anything above about ex1
+- Prompts confirmed (note 06:33 PST): every clip is sent only `CASES[case]["video_prompt"]` (clean prompt); the
+  reused anchors (task 1066) and dddd clips (task 1086) were sent the same strings. Records now carry
+  prompt_head / prompt_kind / prompt_sha256; the driver asserts no sheet text in any case.
+- ex1 is now case `x` (key `fl-cx-s42`): chat-int's first.jpg, last.jpg and the text after 'Generated video:'
+  (data/t1094/frames/ex1-chat-int, fitted frames in frames/<size>/cx-s42-f{0,242}.png). Flag `ex1x.on`.
+  Our older case 1 (`fl-c1-s42`, job 894's clips) is left out everywhere: `ex1.on` removed, m1094.py skips
+  its exports, `up-*-fl-c1-s42.safetensors.failed` markers keep the worker and the chain off it.
+  Addendum: AMENDMENT-ex1.txt (here and beside AMENDMENT.txt). Window cx: x 768 y 384 576x320
+  (measures/shimmer-windows.json, placed 06:39 PST).
+- First report: NOT posted by the worker any more. `m1094.py auto` writes `alley.verdict` + `first.ready` at the
+  first measured alley two-pass clip and then measures nothing else until `first.posted` exists. The wake:
+  1. Read measures/stills/<alley 2p id>.mid5.jpg (and .jpg) for sheet content; write `first-look.txt`
+     (one paragraph: look by AI on stills, what was seen, sheet content seen or not).
+  2. `python_env/bin/python tt-project/t1094/m1094.py first` -> post with `ttp note`, then
+     `ttp obligation progress o364 "<evidence>"`, then `touch tt-project/t1094/first.posted` (the worker then
+     measures the rest). `first.noted` is the old worker's flag (touched so it never auto-posts).
+  3. Not "clearly steadier" (alley.verdict line 1): the early word is that same note; no further job (the chain
+     decides this by itself from alley.verdict).
+- Controls' mid-clip frames looked at 06:39 PST (in first-extra.txt): no sheet content. Still to look at, before
+  they enter a report: each two-pass clip and the ex1 controls (stills/<id>.mid5.jpg, made by `m1094.py auto`).
+- Every report and TABLE.txt names each clip's prompt kind ("clean prompt" for all of ours).
+- Worker restarted as detached `cpu1094c` (names cpu1094, cpu1094b, chain1094 are used up in run 3974).

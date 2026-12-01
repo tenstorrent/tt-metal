@@ -29,11 +29,11 @@ EXP, OUT = f"{R}/exports", f"{R}/measures"
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS, PY, FF = "/home/smarton/chat-run", "/home/smarton/fasth3/tt-metal/python_env/bin/python", "/usr/bin/ffmpeg"
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-WINDOWS = {"ca": (864, 64, 320, 384), "c4": (160, 0, 512, 256)}  # task 1086's windows at 1344x768; c1: shimmer-windows.json
+WINDOWS = {"ca": (864, 64, 320, 384), "c4": (160, 0, 512, 256)}  # task 1086's windows at 1344x768; cx: shimmer-windows.json
 SD = "/home/smarton/fasth3/private/streaming/shimmer-dense/clips"  # task 1086's crf 17 exports (read only)
 EXTERNAL = {f"{a}-{k}": f"{SD}/{b}-{k}.mp4" for a, b in (("anchor8", "anchor8-dense"), ("dddd", "dddd-1344"))
             for k in ("ca-s6", "c4-s42", "c4-s43")}
-RANK = {"ca-s6": 0, "c4-s42": 1, "c1-s42": 2}
+RANK = {"ca-s6": 0, "c4-s42": 1, "cx-s42": 2}  # cx: the chat agent's ex1 (chat-int's frames and video prompt)
 CHILI = {
     "chili-ex4-fl2v": "/home/smarton/chili-clips/ex4-fl2v-10s_42.mp4",
     "chili-ex1-fl2v": "/home/smarton/chili-clips/ex1-fl2v-10s_42.mp4",
@@ -71,7 +71,8 @@ def ff(*args):
 
 
 def clips():
-    got = {x["id"]: x["clip"] for x in load(f"{EXP}/index.jsonl") if "-2s-" not in x["id"]}  # 2s: path check, never measured
+    # 2s: path check, never measured. fl-c1: our own older case 1, not the chat agent's ex1 (update 06:25 PST 12-01): left out
+    got = {x["id"]: x["clip"] for x in load(f"{EXP}/index.jsonl") if "-2s-" not in x["id"] and "-fl-c1-" not in x["id"]}
     got.update({k: v for k, v in {**EXTERNAL, **CHILI}.items() if os.path.exists(v)})
     ref = f"{R}/ref/ref-2p-030-t-c4-s42-4s.mp4"
     if os.path.exists(ref):
@@ -81,7 +82,7 @@ def clips():
 
 def case_seed(cid):  # v1tm025-2p-046-fl-ca-s6 -> ca-s6
     if cid.startswith("chili"):
-        return "c4-s42" if "ex4" in cid else "c1-s42"
+        return "c4-s42" if "ex4" in cid else "cx-s42"
     return "c4-s42" if cid.startswith("ref-") else "-".join(cid.split("-")[-2:])
 
 
@@ -96,7 +97,7 @@ def controls_of(cid):
     if mode_of(cid) != "2p" or p[3] != "fl":
         return {}
     cs = case_seed(cid)
-    if cs.startswith("c1-"):  # ex1: rendered by this task (job 894), Sol off, same tree and export
+    if cs.startswith("cx-"):  # ex1: rendered by this task, Sol off, same tree, inputs and export
         return {"anchor": f"{p[0]}-ctl-fl-{cs}", "dddd": f"{p[0]}-d4-fl-{cs}"}
     return {"anchor": f"anchor8-{cs}", "dddd": f"dddd-{cs}"}
 
@@ -148,21 +149,30 @@ def auto():
         os.makedirs(f"{OUT}/{d}", exist_ok=True)
     all_clips = clips()
     done = {m["id"] for m in load(f"{OUT}/measures.jsonl")}
-    for cid, clip in all_clips.items():  # stills of everything at once: the ex1 window is placed on a control's still
-        if os.path.exists(f"{OUT}/stills/{cid}.jpg"):
-            continue
+    for cid, clip in all_clips.items():  # stills of everything at once: the ex1 window is placed before a clip is measured
 
         def stills(cid=cid, clip=clip):
             last = 242 if "4s" not in cid else 106
             grid = "drawgrid=w=128:h=128:t=1:c=white@0.35"
             ff("-i", clip, "-an", "-vf", f"select='eq(n,0)+eq(n,100)+eq(n,{last})',{grid},scale=672:-2,tile=3x1",
                "-vsync", "0", "-frames:v", "1", "-q:v", "3", f"{OUT}/stills/{cid}.jpg")
-            if case_seed(cid).startswith("c1-"):  # full size, 64 px grid: to place the car-graphics window
+            if case_seed(cid).startswith("cx-"):  # full size, 64 px grid: the car-graphics window
                 for n in (100, 200):
                     ff("-i", clip, "-an", "-vf", f"select='eq(n,{n})',drawgrid=w=64:h=64:t=1:c=white@0.3", "-vsync", "0",
                        "-frames:v", "1", "-q:v", "2", f"{OUT}/stills/{cid}.f{n}.jpg")
 
-        step(f"stills {cid}", stills)
+        def mid5(cid=cid, clip=clip):  # 5 mid-clip frames, no grid: the look for sheet content (update 06:25 PST 12-01)
+            ns = (40, 80, 120, 160, 200) if "4s" not in cid else (20, 40, 60, 80, 100)
+            ff("-i", clip, "-an", "-vf", "select='" + "+".join(f"eq(n,{n})" for n in ns) + "',scale=640:-2,tile=3x2",
+               "-vsync", "0", "-frames:v", "1", "-q:v", "3", f"{OUT}/stills/{cid}.mid5.jpg")
+
+        if not os.path.exists(f"{OUT}/stills/{cid}.jpg"):
+            step(f"stills {cid}", stills)
+        if not os.path.exists(f"{OUT}/stills/{cid}.mid5.jpg"):
+            step(f"mid-clip stills {cid}", mid5)
+    if os.path.exists(f"{HERE}/first.ready") and not os.path.exists(f"{HERE}/first.posted"):
+        print(f"{stamp()} the first report is not posted yet: no other clip is measured before it", flush=True)
+        return
     for cid in wanted(all_clips):
         clip = all_clips[cid]
         if cid in done:
@@ -209,7 +219,7 @@ def auto():
         if not ctl or cid not in ms or any(c not in ms for c in ctl.values()):
             continue
         arm = cid.split("-")[2]
-        own = case_seed(cid).startswith("c1-")
+        own = case_seed(cid).startswith("cx-")
         left = {"anchor": "8 dense forwards one pass " + ("this task" if own else "task 1066"),
                 "dddd": "dddd 4 dense forwards " + ("this task" if own else "task 1086")}
         for kind, c in ctl.items():
@@ -291,12 +301,14 @@ def first():
         f"{fw + 2.4:.1f} s a clip before the upscaler, against dddd 9.97 s as a stream clip, the 9.3 s line and the 3.7 s target "
         f"(a sum of measured parts; pass 2 first forward {p2.get('step_s', [None])[0]} s, {p2.get('not_steady') or 'steady'}).",
     ]
+    lines.append("Prompt kind: clean prompt on the two-pass clip, on the 8-dense anchor and on the dddd clip (the same 429-character "
+                 "video prompt, sha256 e337ddf16f0e, no lock line and no sheet block; checked 06:33 PST).")
     for extra in ("first-look.txt", "first-extra.txt"):
         if os.path.exists(f"{HERE}/{extra}"):
             lines.append(" ".join(open(f"{HERE}/{extra}").read().split()))
     if not os.path.exists(f"{HERE}/first-look.txt"):
-        lines.append("Look on stills (by AI): follows at the next wake; nothing in this note is a look.")
-    lines.append(f"Clip {ms[cid]['clip']} ; pairs (control left) {OUT}/pairs/{cid}.vs-anchor.mp4 and .vs-dddd.mp4 once made ; stills {OUT}/stills/{cid}.jpg")
+        lines.append("Look at the mid-clip frames (by AI): not done yet; nothing in this note is a look.")
+    lines.append(f"Clip {ms[cid]['clip']} ; pairs (control left) {OUT}/pairs/{cid}.vs-anchor.mp4 and .vs-dddd.mp4 once made ; stills {OUT}/stills/{cid}.jpg and .mid5.jpg (frames 40, 80, 120, 160, 200)")
     print(" ".join(lines))
 
 
