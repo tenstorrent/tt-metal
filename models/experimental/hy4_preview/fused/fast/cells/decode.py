@@ -62,7 +62,7 @@ class Decode:
     profile = "mesh:decode"
     kind = "cwd"
     bundle = (f"{FUSED}/*/kernels/**/*",)
-    defaults = dict(layouts="4,4+4", passes=2, replays=20, switches="", profile=0, memo=1)
+    defaults = dict(layouts="4,4+4", passes=2, replays=20, switches="", profile=0, memo=1, save="")
     H = None
 
     @classmethod
@@ -342,6 +342,11 @@ class Decode:
         result.extra["kernels"] = dict(candidate=candidate.sha[:16], head=head.sha[:16], same=candidate.sha == head.sha)
         if core.MOCK:
             return
+        if opts["save"]:  # (the variant's outputs as a file, for cmp_decode.py against a cold job's)
+            os.makedirs(os.path.dirname(opts["save"]), exist_ok=True)
+            torch.save(
+                {"out": got, "ms": ms, "sec": sec, "switches": opts["switches"], "reference": path}, opts["save"]
+            )
         assert [n for n, _ in ref] == [n for n, _ in got], "the run's outputs are not the reference's list"
         for (name, want), (_, value) in zip(ref, got):
             if isinstance(want, torch.Tensor) and isinstance(value, torch.Tensor):
