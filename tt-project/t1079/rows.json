@@ -176,6 +176,38 @@
 "id": "m543"
 },
 {
+"tag": "base-exact-49f-1344x768-dense-base-c4-s42",
+"arm": "base",
+"klass": "main",
+"seed": 42,
+"look": "/home/smarton/fasth3/private/fine-noise/render-sweep/clips/base-exact-49f-1344x768-dense-base-c4-s42.mp4",
+"meas": "/home/smarton/fasth3/private/fine-noise/render-sweep/clips/base-exact-49f-1344x768-dense-base-c4-s42.lossless.mp4",
+"kind": "enc",
+"export": "crf17",
+"size": "1344x768",
+"render_size": "1344x768",
+"n_ok": true,
+"control": null,
+"gate": null,
+"id": "m551"
+},
+{
+"tag": "base-exact-49f-1344x768-dense-base-c4-s43",
+"arm": "base",
+"klass": "main",
+"seed": 43,
+"look": "/home/smarton/fasth3/private/fine-noise/render-sweep/clips/base-exact-49f-1344x768-dense-base-c4-s43.mp4",
+"meas": "/home/smarton/fasth3/private/fine-noise/render-sweep/clips/base-exact-49f-1344x768-dense-base-c4-s43.lossless.mp4",
+"kind": "enc",
+"export": "crf17",
+"size": "1344x768",
+"render_size": "1344x768",
+"n_ok": true,
+"control": null,
+"gate": null,
+"id": "m574"
+},
+{
 "tag": "turbo-exact-8f-1344x768-dense-txtchat-c4-s42",
 "arm": "txtchat",
 "klass": "main",

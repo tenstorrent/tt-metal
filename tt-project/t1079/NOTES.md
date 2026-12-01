@@ -105,3 +105,26 @@ One job should hold both clips (about 466 s); a second resumes if not. Jobs so f
 Next step when `wait1079.sh` passes: steps 1-4 of the section above, reading `chain1079b.results` in step 1 (job id and
 seconds; a failed job: last 20 lines and first error line of `.../ad0eadcc6592-base-sw/batch/run.last.log`). If the rerun
 keeps no clip again: base-h3 is "not rendered" with the reason, no third try without a new cause fixed.
+
+## State at 01:58 PST 12-01 (run 3933): finished
+
+Base H3 rerun: `chain1079b` ended 01:44 PST with exit 0; blx04 job 851 (01:36-01:43 PST, 447.7 s) kept both clips
+(`/home/smarton/fasth3/data/t1079/out/ad0eadcc6592-base-sw/results.jsonl`: 49 forwards, no Sol schedule, sigmas of shift 12
+video / 3 audio, step cache off, packed rows 73656, 183.8 s and 172.2 s). Device use of the task: jobs 821, 827, 835, 851 =
+1710.2 s = 28.5 box-minutes in 4 jobs (limits 8 jobs, 100 box-minutes).
+
+Base round of looks (`render-sweep/base-round/looks/`): width look 1 failed the gate (two control clips of seed 43 read 276 and
+278 against 250 on record), look 2 by another model passed (ratio 1.33), so the base rows have a valid W (250, 288). Marking:
+seed 42 one kept window, seed 43 none after two markings.
+
+Result by the rule (TABLE.txt written 01:51 PST): base-h3 "does not" (s42: W 250, L 62.8 near but darker than Chili's 86.7,
+P 7.7/7.2, N no reading at equal brightness, raw F/A 3.12/5.91; s43: W 288, no fur window). All five inputs: "does not".
+
+Outside the rule (after the result; decides nothing): `render-sweep/BASE-INDICATION.txt`. The base clips' whole-frame tex_ratio
+is 0.074 and 0.173 against the control's 0.40 at the same camera motion (`motion1079.py` -> `render-sweep/motion.jsonl`:
+coarse change 1.73/1.59 against 1.70/1.95; Chili's 3.97/3.09): fine-detail flicker 2.5 to 4.5 times lower with more fine
+detail, on the same device port. The fur window is not quieter. Model file and forward count both differ; not split here.
+No background row, VBench or side-by-side was made (the task makes them only for an arm that comes near by the rule).
+
+Nothing is left to do in this task. A further arm (which part of the Turbo recipe brings the whole-frame flicker) needs the
+coordinator's go; it is a follow-up in the hand-off.
