@@ -61,6 +61,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_VERIFY_NGRAM_BF16      | verify n-gram embeddings in a bf16 row     | 1       |
 | QWEN38_VERIFY_CHIP_ROWS       | verify inputs: one per-chip row, one write | 1       |
 | QWEN38_VERIFY_GDN_CAST_ONCE   | verify GDN inputs: one fp32 cast per layer | 1       |
+| QWEN38_VERIFY_GDN_ROWS_SCAN   | verify GDN body as one program (rows scan) | 1       |
 | QWEN38_PLE_TAP_CHAIN          | PLE decode / verify conv as a tap chain    | 0       |
 | QWEN38_QSA_FAST_SCORES        | QSA decode / verify block scores, 2 mms    | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
@@ -291,6 +292,19 @@ VERIFY_CHIP_ROWS_ENV = "QWEN38_VERIFY_CHIP_ROWS"
 # moves values; tests/test_gdn_verify_rows.py), so verify == plain decode stays bitwise (Galaxy check
 # test_galaxy_verify_drift). Off is the five casts, for comparing the two on the Galaxy.
 VERIFY_GDN_CAST_ONCE_ENV = "QWEN38_VERIFY_GDN_CAST_ONCE"
+# TEN-163: a verify pass's GDN body as ONE program (tt/fused/gdn_rows_scan.py, a port of upstream Flash-Next's
+# gdn_rows_scan): conv + SiLU, the beta / g gates, the recurrence into the prefix slots (gdn_verify's grouped body, held
+# users at beta = g = 0) and the gated RMSNorm * gate(z), from the unsliced qkvzab projection to the out projection's
+# input; only the conv window's start / commit (data moves) stay ttnn ops. Replaces the conv, verify_rows_inputs,
+# gdn_verify, rms_norm and gate programs of the scan path (Qwen38GatedDeltaNet._verify_rows_scan; needs
+# QWEN38_SPEC_GDN_SCAN and QWEN38_FUSED_PROJ, else the chain runs). Plain decode is unchanged.
+# On by default. Not bitwise vs the chain (the conv sum rounds to bf16 once instead of after every tap, the gated norm
+# sums in its own order and writes bf16 rows); on the Galaxy one layer matches the chain (tests/test_galaxy_gdn_rows_scan
+# .py, 2026-12-01: PCC >= 0.99995 at k = 0..3, held users bit for bit, 9.1 -> 4.2 ms eager at k = 3) and the 48-layer
+# bench_spec (sampled, k = 3, 2026-12-01) keeps the acceptance per depth (0.833 / 0.796 / 0.487 off, 0.829 / 0.802 /
+# 0.518 on) with the verify step 93.3 -> 88.2 ms (48.4 -> 42.3 ms / token).
+# QWEN38_VERIFY_GDN_ROWS_SCAN=0: the chain.
+VERIFY_GDN_ROWS_SCAN_ENV = "QWEN38_VERIFY_GDN_ROWS_SCAN"
 # TEN-151: the PLE layer's conv in decode and in a verify pass as a tap chain on packed rows (tt/ple_slots.py
 # ple_tap_conv: time-major row-major rows, one contiguous slice per tap, multiply + mac over the 4 taps) instead of the
 # masked-window sum over [rows, 1, L + 1 -> 32, C] fp32 windows built by tile cuts at row offsets (the verify pass's PLE
@@ -378,6 +392,7 @@ SWITCH_ENVS = (
     PLAIN_READ_CQ_ENV,
     VERIFY_CHIP_ROWS_ENV,
     VERIFY_GDN_CAST_ONCE_ENV,
+    VERIFY_GDN_ROWS_SCAN_ENV,
     PLE_TAP_CHAIN_ENV,
     QSA_FAST_SCORES_ENV,
 )
@@ -801,6 +816,8 @@ class RunConfig:
     verify_chip_rows: bool = True
     # A verify pass's GDN recurrence inputs with one fp32 cast per layer (VERIFY_GDN_CAST_ONCE_ENV).
     verify_gdn_cast_once: bool = True
+    # A verify pass's GDN body as one program (VERIFY_GDN_ROWS_SCAN_ENV).
+    verify_gdn_rows_scan: bool = True
     # The PLE conv in decode and verify as a tap chain (PLE_TAP_CHAIN_ENV: why it is off).
     ple_tap_chain: bool = False
     # The QSA decode / verify block scores as two width-split matmuls (QSA_FAST_SCORES_ENV).
@@ -883,6 +900,7 @@ class RunConfig:
             plain_read_cq=env_flag(PLAIN_READ_CQ_ENV, default=True, environ=environ),
             verify_chip_rows=env_flag(VERIFY_CHIP_ROWS_ENV, default=True, environ=environ),
             verify_gdn_cast_once=env_flag(VERIFY_GDN_CAST_ONCE_ENV, default=True, environ=environ),
+            verify_gdn_rows_scan=env_flag(VERIFY_GDN_ROWS_SCAN_ENV, default=True, environ=environ),
             ple_tap_chain=env_flag(PLE_TAP_CHAIN_ENV, environ=environ),
             qsa_fast_scores=env_flag(QSA_FAST_SCORES_ENV, default=True, environ=environ),
             mrope_positions_factor=mrope_positions_factor(environ),
@@ -898,9 +916,9 @@ class RunConfig:
         args.gdn_norm_fused into Qwen38GatedDeltaNet(norm_fused=...),
         args.spec_gdn_scan into Qwen38GatedDeltaNet(prefix_scan=...),
         args.kv_write_transposed into Qwen38SlotAttention; args.mtp_fuse_hifi4 into the MTP head (tt/mtp.py
-        fuse_compute_config); args.verify_gdn_cast_once into the GDN verify scan; args.ple_tap_chain into the PLE
-        layers (Qwen38PLE.tap_chain); args.qsa_fast_scores into the QSA indexer (IndexerConfig.from_args
-        fast_scores)."""
+        fuse_compute_config); args.verify_gdn_cast_once and args.verify_gdn_rows_scan into the GDN verify scan;
+        args.ple_tap_chain into the PLE layers (Qwen38PLE.tap_chain); args.qsa_fast_scores into the QSA indexer
+        (IndexerConfig.from_args fast_scores)."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.gdn_conv_fused = self.gdn_conv_fused
         args.gdn_norm_fused = self.gdn_norm_fused
@@ -935,6 +953,7 @@ class RunConfig:
         args.kv_write_transposed = self.kv_write_transposed
         args.mtp_fuse_hifi4 = self.mtp_fuse_hifi4
         args.verify_gdn_cast_once = self.verify_gdn_cast_once
+        args.verify_gdn_rows_scan = self.verify_gdn_rows_scan
         args.ple_tap_chain = self.ple_tap_chain
         args.qsa_fast_scores = self.qsa_fast_scores
 
@@ -1138,6 +1157,16 @@ def active_config(model, traced, sample_on_device=False):
         row_mode = getattr(model, "_verify_row_mode", None)
         config["verify_inputs"] = row_mode() if callable(row_mode) else "n/a"
         config["verify_gdn_cast_once"] = _on_off(bool(getattr(args, "verify_gdn_cast_once", False)))
+        # The GDN verify body as one program (TEN-163), read from the built layers: switched on, with the prefix scan
+        # and the fused projection it needs (Qwen38GatedDeltaNet.rows_scan_ready, less the per-pass slots).
+        config["verify_gdn_rows_scan"] = _on_off(
+            any(
+                getattr(g, "rows_scan_switch", False)
+                and getattr(g, "prefix_scan", False)
+                and getattr(g, "_fuse_ab", False)
+                for g in gdn
+            )
+        )
         config["mtp_fuse"] = "hifi4" if mtp.fuse_compute is not None else "default"
     config["tt_metal"] = tt_metal_commit()
     return config
