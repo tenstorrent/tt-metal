@@ -4396,6 +4396,49 @@ call caches key on every property their programs depend on. Handover with the ex
   test_automatmul_ccl 49 passed, 0 failed (11 new: AG x L1 / L1 width-sharded on fused / split, RS on fused / decoupled /
   split, input checks). No hang, no reset beyond the runner's.
 
+- **IO (2026-12-01): every configuration a ttnn.matmul / ttnn.linear call brings is native, converted or refused.**
+  Exact matrix with the serving mode, conversion cost and proving test per cell: `SUPPORT_MATRIX.md` (op dir).
+  Handover: `qwen38-mm-bw/fp_model/IO_HANDOVER.md`; scripts and data `fp_model/io/`.
+  - **Decision: an adapter in front of the core, not new kernels.** `matmul_io.cpp` (the public entry,
+    `automatmul_matmul`) turns an input the kernels do not read into one they do with one ttnn op (typecast,
+    to_layout, to_memory_config, transpose) and turns the kernels' output into what the caller asked for with one
+    op (typecast, to_memory_config, copy into a preallocated tensor, add for a bias). `matmul()`, its call cache,
+    the planner and every program are unchanged: they only ever see native configurations, so parity with `_pyref`
+    is untouched (the adapter is C++-only, recorded in PORT_STATUS). Why: one op per conversion is always correct
+    and its cost is one ttnn op; native kernel support per cell (bf8 output packing, a bias epilogue, bf8 activation
+    unpack) is a per-mode kernel and cost-model change, justified only where the measured conversion cost matters
+    (§4 IO-1..IO-3).
+  - **Leading dims are a view, not a copy.** `[..., M, K]` against one weight is `[B Mp, K]` in the tile layout's
+    own memory order (each batch's rows padded to whole tiles, Mp = padded M), so the adapter re-describes the same
+    buffer (`ttnn::experimental::view`, logical = padded) and views the output back to `[..., M, N]` with the padded
+    rows as padding. Cost 0; the padded rows are computed (M = 7 per batch computes 32), as tt-metal's fuse_batch
+    does. Sharded inputs keep their shard spec (the 2D physical shape does not change).
+  - **`dtype=None` is the input's dtype** (ttnn.matmul's rule; before IO it meant bf16). bf16 / fp32 outputs are
+    packed by the kernels; bf8 / bf4 are typecast from bf16.
+  - **Weights stay explicit.** A ttnn weight the kernels cannot read in place (`transpose_b`, L1, other N, row-major,
+    fp32) is still refused by `matmul` with the `prepare_weight` call that converts it once (the 2.2 / FIX reasons:
+    no hidden DRAM copy, no stale cache keyed by address). `prepare_weight` now converts any such device weight through
+    the host, and `transpose_b=True` prepares an `[N, K]` weight (the weight records it; `linear(..., transpose_b=)`
+    must match it).
+  - **ttnn.linear's arguments are accepted.** `compute_kernel_config.math_fidelity` is a plain weight's fidelity (a
+    prepared weight's must match); fp32 accumulation always (an `fp32_dest_acc_en=False` request gets more accuracy
+    than asked, never less); `packer_l1_acc` / `math_approx_mode` are the planner's. `program_config` and `core_grid`
+    are ignored except `fused_activation` (taken when `activation` is None; a conflicting pair is refused) and
+    `untilize_out` (row-major output). `global_cb` and `sub_device_id` are refused: the programs use the whole worker
+    grid, and the prefetcher's ring is a different program shape.
+  - **Bias = add after the matmul,** the activation as the add's post-activation (`act(a W + b)`, ttnn.linear's
+    order); with a bias the kernels write interleaved and a sharded result is made after the add. Refused with
+    SwiGLU (the bias would have to precede the fold).
+  - **Tiny tiles:** native only where the planner has a tiny-tile plan (M <= 32, one batch); otherwise, and when
+    the planner finds none (8-row tiles need Mt x the widest strip <= 8 tiles), the adapter retiles to 32x32 and runs
+    the same call (nothing ran before the planner's refusal).
+  - **`last_info()["io"]`** lists the conversions of the weight's last call (`in0: ...`, `out: ...`, `bias: ...`), and
+    the L1S conversion route's own copies (`route: ...`), so a test or a user can see which cells ran converted.
+  - Before / after (what was refused and is accepted now): bf8 / bf4 / fp32 / row-major / other-tile / DRAM-sharded
+    / block COL_MAJOR inputs, leading dims > 1, bf8 / bf4 outputs, DRAM-sharded outputs, preallocated outputs of
+    another spec, bias, transpose_a / transpose_b, compute_kernel_config / program_config / core_grid / output_tile /
+    optional_output_tensor arguments. Still refused: §2.22 IO list in SUPPORT_MATRIX.md ("Refused").
+
 ### 2.21 Blackhole Galaxy: what differs, what was changed, how it compares with tt-metal (GLX, 2026-11-27)
 
 Measured on exabox `bh_110a_sc16` (bh-glx-110-a07u02 / a07u08 / a07u14 / a08u08, chip 0 each), tt-metal main

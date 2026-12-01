@@ -30,7 +30,9 @@
 
 namespace ttnn::experimental::automatmul {
 
-namespace {
+// (a named namespace: the op builds as a unity build, where an anonymous namespace's helpers collide with
+// native_matmul.cpp's)
+namespace io_detail {
 
 namespace prim = ttnn::experimental::prim::automatmul;
 using tt::tt_metal::BufferType;
@@ -170,7 +172,7 @@ Tensor io_impl(
         }
         return t;
     };
-    if (!a_in.is_allocated() || a_in.storage_type() != tt::tt_metal::StorageType::DEVICE) {
+    if (!a_in.is_allocated() || a_in.storage_type() != StorageType::DEVICE) {
         refuse("the input must be a tensor allocated on the device");
     }
     if (a_in.logical_shape().rank() < 2) {
@@ -418,22 +420,22 @@ Tensor io_impl(
     return out;
 }
 
-}  // namespace
+}  // namespace io_detail
 
 Tensor matmul_io(
     const Tensor& a,
     const Tensor& w,
-    const std::shared_ptr<const prim::WeightLayout>& layout,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const std::optional<std::string>& activation,
-    const std::optional<DataType>& dtype,
-    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::optional<Tensor>& bias,
     bool transpose_a,
     const std::optional<std::string>& force,
     const std::string& kernel_dir,
     bool arg_tables) {
-    return io_impl(a, w, layout, activation, dtype, memory_config, output, bias, transpose_a, force, kernel_dir,
+    return io_detail::io_impl(a, w, layout, activation, dtype, memory_config, output, bias, transpose_a, force, kernel_dir,
                    arg_tables, {}, true);
 }
 

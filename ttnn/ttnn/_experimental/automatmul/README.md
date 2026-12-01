@@ -16,26 +16,46 @@ y = amm.matmul(a, w_ttnn)                               # a plain ttnn weight on
 w_gu = amm.prepare_weight(device, (w_gate, w_up), swiglu=True)          # gate / up paired in one weight
 y = amm.matmul(a, w_gu, activation="swiglu")            # silu(a @ W_gate) * (a @ W_up), fused (see "SwiGLU epilogue")
 y = amm.matmul(a, w, dtype=ttnn.float32)                # the fp32 accumulator as the output
+y = amm.linear(x, w, bias=b, program_config=pc, compute_kernel_config=ckc)   # ttnn.linear's arguments, no tuning
 ```
 
 ## Inputs and outputs
 
-| | Supported |
-|---|---|
-| weight | torch `[K, N]`, `K % 32 == 0`, any N; stored as `bfloat8_b`, `bfloat16` or `bfloat4_b` |
-| math fidelity | `LoFi`, `HiFi2`, `HiFi4`; fp32 accumulation in all cases |
-| activation `a` | `[..., M, K]` with leading dims 1, `bfloat16`, `TILE_LAYOUT`, DRAM or L1 interleaved, or L1 sharded (see below) |
-| activation tiles | standard 32x32; for M <= 32 also 8x32 / 16x32 tiny tiles |
-| output | `bfloat16` (default) or `float32` `[..., M, N]`, tiles of the input's tile height, DRAM (default) or L1 interleaved, or L1 sharded |
-| devices | one Blackhole die, or a mesh of them (same program on every die; weights replicated or split per device) |
+Every input and output configuration is **native** (the kernels read / write it in place), **converted** (one ttnn op
+before or after the call, listed in `w.last_info["io"]`) or **refused** (`ValueError` before anything runs). The exact
+matrix, with the serving mode, the conversion cost and the test that proves each cell:
+[SUPPORT_MATRIX.md](../../../cpp/ttnn/operations/experimental/automatmul/SUPPORT_MATRIX.md).
 
-| fused activation | relu, silu, gelu (accurate / approx), gelu_tanh, tanh, sigmoid, relu6, hardsigmoid, hardtanh (see "Fused activation") |
-| fused SwiGLU | `silu(a @ W_gate) * (a @ W_up)` from one paired weight (see "SwiGLU epilogue") |
-| weight from ttnn | a plain device weight without `prepare_weight`: DRAM WIDTH_SHARDED, or DRAM interleaved with ⌈N/32⌉ % 8 == 0 (whole N tiles a multiple of 8; see "Plain ttnn weights") |
+```python
+y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc,            # ttnn.linear's arguments
+               program_config=pc, compute_kernel_config=ckc, core_grid=cg)       # (pc / core_grid: no tuning needed)
+```
 
-Not supported (refused with `ValueError`): DRAM-sharded or COL_MAJOR block-sharded activations, DRAM-sharded outputs,
-bias, a second input tensor in the epilogue (residual add, multiply), batched (B > 1) weights, transposed inputs,
-fp32 / bf8 inputs, bf8 output. A preallocated `output_tensor` must have the default output's shape, dtype and tile.
+| | native | converted (one op) |
+|---|---|---|
+| activation `a` | `[..., M, K]` bf16 TILE 32x32 (8/16x32 at M <= 32), DRAM / L1 interleaved, L1 width / height / block sharded (any grid, COL_MAJOR width, uneven last shard); leading dims folded into M as a view | bf8 / bf4 / fp32 (typecast), ROW_MAJOR (tilize), other tiles (retile), DRAM sharded / L1 block COL_MAJOR / ND sharded (to interleaved), `transpose_a` |
+| weight | `prepare_weight` (torch `[K, N]`, `K % 32 == 0`, any N; bf16 / bf8 / bf4), or a ttnn DRAM WIDTH_SHARDED / DRAM interleaved (`ceil(N/32) % 8 == 0`) weight read in place | anything else through `prepare_weight(device, w)` once (host): `transpose_b=True`, L1, other N, row-major, fp32 |
+| output | bf16 / fp32, tiles of the input's height, DRAM (default) / L1 interleaved, L1 sharded with a spec or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec | bf8 / bf4 (typecast), DRAM sharded, L1 block COL_MAJOR (to_memory_config), a preallocated output of another dtype / placement / layout (copy), `untilize_out` |
+| epilogue | fused activation (`activation=` or `program_config.fused_activation`; see "Fused activation"), SwiGLU on a paired weight | `bias` (`ttnn.add` after the matmul, the activation after it: `act(a W + b)`) |
+| arguments | `compute_kernel_config` (fidelity of a plain weight; fp32 accumulation always), `program_config` / `core_grid` (accepted, ignored but for `fused_activation` / `untilize_out`), `output_tile` = the output's tile, trace, program cache, any mesh shape | |
+| devices | one Blackhole die, or a mesh of them (same program on every die; weights replicated or split per device) | |
+
+`dtype=None` gives the input's dtype, as `ttnn.matmul` (bf16 in, bf16 out; bf8 in, bf8 out).
+
+**Not supported** (refused with `ValueError`, each message names the fix where there is one):
+
+* a batched second operand (`[1, B, K, N]` with B > 1: per-head / per-expert weights, or a runtime activation as
+  the second operand): `ttnn.matmul`'s (automatmul runs one static `[K, N]` weight against any batch of activations);
+* a plain ttnn weight not readable in place (`transpose_b=True`, L1, row-major, fp32, height-sharded, DRAM
+  interleaved with `ceil(N/32) % 8 != 0`): `prepare_weight(device, w[, transpose_b=True])` converts it once;
+* `K % 32 != 0` (at `prepare_weight`);
+* `global_cb` (the DRAM prefetcher) and `sub_device_id`: the programs use the whole worker grid;
+* integer input or output dtypes; rank-1 inputs; an `output_tile` other than the input's tile height x 32;
+* L1 height / block-sharded output configs without a shard spec; DRAM block sharding (ttnn has none);
+* a bias with `activation="swiglu"`; a preallocated output whose shape is not `[..., M, N]`.
+
+Conversions cost one ttnn op each (SUPPORT_MATRIX.md "Costs"); the kernels are unchanged. `mlp()` and the fused
+collectives keep their own narrower checks (SUPPORT_MATRIX.md).
 
 `prepare_weight` returns an `AutoMatmulWeight` that owns the converted device tensor. The layout is not tt-metal's
 interleaved or DRAM-sharded weight layout: each of the 8 DRAM channels holds 4 column strips, each stored as one
@@ -80,7 +100,8 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   `amm.input_tile_height(w, M)` gives the tile height that saves activation bytes (8 or 16), if the producer can
   emit tiny tiles.
 * **Outputs:** bf16, DRAM interleaved by default; `memory_config=ttnn.L1_MEMORY_CONFIG` for L1, or an L1 sharded
-  config. `activation=` fuses an activation (below); no fused bias.
+  config (any other placement / dtype is converted after the call: "Inputs and outputs"). `activation=` fuses an
+  activation (below); `bias=` is added after the matmul by `ttnn.add` (not fused).
 * **Host cost and tracing:** the first call per (weight, input shape / tile / placement, output placement, activation,
   output dtype) plans and builds its programs (~0.1-0.4 s; kernels compile once per process and are then in the JIT
   cache). Every later call costs about what a ttnn op costs: 11-12 us of host time untraced on one die (ttnn.linear 8 us),
@@ -245,8 +266,8 @@ Two ways to run, chosen per call by the same cost models:
 
 The planner estimates GATHER as BANDS and the second as the interleaved plan plus `conversion_us`, and takes the
 cheaper. Above M = 256 (`BANDS_MAX_M`) GATHER is not priced unless forced (`plan="gather"`, `"BANDS"` or a band
-count), as in the interleaved planner: the conversion route runs. The output must be in L1 when sharded; a
-DRAM-sharded `memory_config` or `output_tensor` is refused on both routes (2026-11-27).
+count), as in the interleaved planner: the conversion route runs. The kernels write sharded outputs in L1 only; a DRAM-sharded `memory_config` or `output_tensor` is written DRAM
+interleaved and converted (IO, 2026-12-01; refused on both routes from 2026-11-27 to then).
 
 **L1 room.** With L1 inputs or outputs, the planners budget their circular buffers to the L1 the caller's tensors
 leave: L1 buffers are allocated top-down at one address in every bank, so the room is the gap from the allocator base
