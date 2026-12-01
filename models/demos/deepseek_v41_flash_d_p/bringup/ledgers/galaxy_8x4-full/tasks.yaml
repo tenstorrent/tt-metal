@@ -1207,6 +1207,73 @@ tasks:
       ladder_lanes4x1792s_tok_s_p*: '> 0'
       no_rebuild_pass_*: == 1
       program_builds_after_warmup_*: == 0
+- id: PK8.1
+  title: 'OWNER 2026-12-01: 8 requests a packed chunk (GLUED_SEGS 6 -> 8; 8 x 1024 tokens on 4 chips each, no padding for
+    smaller requests), measured with the best gather-hiding mix from GH.1 / GE.1 / IX.1 / GZ.1; DRAM per chip at 8 concurrent
+    histories decides how far 8 goes'
+  step: perf
+  role: perf
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - GZ.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/reference
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/PACKED_DESIGN.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK8.1_report.md
+  brief:
+    prior_work: 'PB.7 (owner 2026-11-20: up to 6 segments a glued chunk; tt/packed.GLUED_MAX, tt/packed_glued.GLUED_SEGS =
+      6: one carry block and one ring slot each; key buffers, ChipRows N_TABLES / MAX_PIECES); chip-aligned lanes (whole chips,
+      256-row steps); results/GH.1_report.md, GE.1_report.md, IX.1_report.md, GZ.1_report.md (the gather-hiding methods and
+      their defaults: GH.1 joint plan, GE.1 engine above GATHER_ENGINE_MIN_HIST, IX.1 / GZ.1 outcomes); the serving contract
+      (owner answer 3: max_slots 1 at the deployment context, 2 in the tests); test_no_rebuild layouts, test_packed_fast_tier
+      / deep sweep (no cross-request leakage, bit-exact vs prompt by prompt). OWNER: do not touch the MoE.'
+    details: 'OWNER 2026-12-01: 8 users a chunk lets the server send smaller requests (8 x 1024) without wasting rows on padding.
+      (1) Raise the cap 6 -> 8 everywhere it lives (GLUED_MAX / GLUED_SEGS and every buffer, table, ring slot, carry block,
+      engine piece-table limit and test layout sized by it); keep the chip-aligned rule (whole chips, 256-row steps; 8 x 1024
+      = 4 chips each). No program build per layout (segment counts the server can send are built at warm-up; say which); no
+      host tables per chunk; an unsupported layout raises. (2) DRAM per chip with 8 concurrent histories: at 139264, 262144,
+      524288, 786432, 1024000 (every segment at that history), measured on the device (allocated and free per chip), plus
+      the same at 4 segments: the longest context at which 8 fit, and what limits it. (3) Correctness at 8: cold no-rebuild
+      with 8-segment layouts added (8 x 1024, 8 mixed incl. 1-chip and 1-token segments), the fast tier and deep sweep with
+      8 segments (no leakage, bit-exact vs prompt by prompt). (4) Perf: the ladder (walls median of >= 10, device ms, exposed
+      host ms, exposed gathers by device-clock stamps) for 8 x 1024 next to 4 x 2048 at the rungs where 8 fit, with the gather-hiding
+      mix that is best at 4 x 2048 after GZ.1 (its shipped defaults); if a method or mix behaves differently at 8 (more, smaller
+      segments: more pieces, per-segment host work), compare the candidates at 8 too (call-time switches, one load) and say
+      which is best at 8; keep one default that is best overall, or per segment count chosen at runtime from the chunk descriptor
+      (no rebuild). Report results/PK8.1_report.md: the DRAM table, the ladder table (8 x 1k vs 4 x 2k), the gather-hiding
+      comparison at 8, host time per chunk vs segment count.'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_pk81_8192 CROSS_REF_LABEL=final_bt_8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=4x2k,8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      ladder_lanes4x2k_tok_s_p*: '> 0'
+      ladder_lanes8x1k_tok_s_p*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
 - id: CL.1
   title: 'OWNER 2026-12-01: cleanup, one task, one gate: the unused MoE paths on both branches (MOE_IMPL=flat, MOE_BLOCK_SRC=carried
     / main) and the three prepared-program leftovers (carried-path imports on batching, the prepared_program folder on model_bringup,
@@ -1222,6 +1289,7 @@ tasks:
   - GS.1
   - IX.1
   - GZ.1
+  - PK8.1
   paths:
   - models/demos/moe_block
   - models/demos/moe_block_main

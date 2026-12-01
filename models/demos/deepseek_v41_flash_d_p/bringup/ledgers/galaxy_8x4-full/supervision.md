@@ -1451,3 +1451,13 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   the same function. `gate GE.1 --status`: all six units kept. (Side note: my kill pattern matched my own shell once;
   no harm.)
 - 22:0x OWNER: 8 users a chunk (smaller requests without padding); measure with the best gather-hiding mix at 4 (or their mix), try it at 8. Queued PK8.1 after GZ.1, before CL.1 (pending/PK8.1.yaml, applied at the next task boundary): cap 6 -> 8, DRAM per chip at 8 concurrent histories per rung (how far 8 goes), no-rebuild / leakage tests at 8, ladder 8x1k vs 4x2k with the best mix, candidates compared at 8 if they behave differently.
+- 23:16 GS.1 PASS -> 17fc745b66d, ACCEPTED (gate passed, bit-identical everywhere: cross-branch 0 of 91 on both branches,
+  engine forced on too; device wins at long context; defaults change nothing else). The engine's unicast send is too slow
+  for a whole-mesh single gather (1M: 5.05 ms vs high_bw_all_gather 1.13); new kernel option F_MCAST (2D multicast) 2.62 ms.
+  Walls lose to the engine's host work (2.5-4.5 ms a chunk: table + init, GIL contention with the engram worker; region
+  launches) except 8192 at 1M (A/B: wall -2.0, device -1.3, exposed -1.5). Default: SINGLE_GATHER_ENGINE on only for
+  8192 chunks at >= 896k history (MIN_HIST 917504, MIN_CHUNK 8192); every 5120 chunk (deployment) serial as before.
+  8192 ladder (gate): device 1M 104.0 -> 101.9, walls within noise. model_bringup: committed 9bc9342fefc (local, NOT
+  pushed; origin still 28c8ff38e72), worktree removed; its 5120 ladder unchanged (serial path at 5120). Note OV-110
+  (GZ.1, IX.1, PK8.1): keep the engine's host time a chunk flat or lower.
+- 23:2x paused before IX.1 (as requested): applied PK8.1 after GZ.1, before CL.1. validate: valid. Resumed.

@@ -1161,6 +1161,18 @@ notes:
     the whole history. Report the union table either way.'
   closed: '2026-12-01T20:42:18'
   why_closed: 'owner: a separate experiment, task IX.1 (pending, applied when GE.1 stops); GZ.1 keeps gather-all-and-hide'
+- id: OV-110
+  tasks:
+  - GZ.1
+  - PK8.1
+  - IX.1
+  status: open
+  t: '2026-12-01T23:19:07'
+  text: 'From GS.1 (results/GS.1_report.md): the gather engine''s HOST work is what loses walls: ~2.5-4.5 ms a chunk (table
+    build + init 0.8-3.5 ms, contended for the GIL by the engram worker thread; ~0.25-0.35 ms a region launch + 2 sub-device
+    switches; 0.1 ms a drain), more regions at shorter phases. Any change that adds regions, pieces or segments (more windows,
+    8 segments, index-driven sends) must keep host time a chunk flat or lower: build the table without Python per piece
+    (vectorised / native), off the GIL-contended path, reuse it across regions; measure host ms a chunk next to the walls.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
