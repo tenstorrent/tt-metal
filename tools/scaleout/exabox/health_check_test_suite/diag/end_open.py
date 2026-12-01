@@ -30,7 +30,7 @@ DBI_WALL_S = NOC_WALL_S = 10  # the walls' default caps, in s
 KILL_GRACE_S = 10
 FAIL_LINE = re.compile(r"\b[A-Z][A-Z0-9]* FAIL\b")
 WARN_LINE = re.compile(r"\bNUMERIC WARN\b")  # a wall that stopped early: its chips were not all read
-CORE_OPEN_TIMEOUT = re.compile(r"ethernet core (open )?timeout", re.IGNORECASE)  # F15 needs a QSFP peer down too
+CORE_OPEN_TIMEOUT = re.compile(r"Timed out while waiting for active ethernet core", re.IGNORECASE)  # F15's other half: llrt's own text
 MESH_LINE = re.compile(r"^MESH \d+x\d+ .*")
 CHIP_RE = re.compile(r"\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(UBB\d+/U\d+\)")
 

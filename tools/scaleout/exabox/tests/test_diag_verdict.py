@@ -31,6 +31,7 @@ from diag.resets import RECOUNT  # noqa: E402
 from diag.verdict import NOT_DETECTED, ROWS, attribute_causes, row_of, verdict_lines  # noqa: E402
 
 CHIP = "0000:46:00.0 (UBB2/U6)"
+CHIP2 = "0000:43:00.0 (UBB3/U1)"
 TRAY2 = [f"0000:4{u}:00.0 (UBB2/U{u})" for u in range(1, 9)]
 
 
@@ -86,12 +87,13 @@ CASES = {
         Check(
             name="end_fabric",
             status=FAIL,
-            details="exit 1: MESH 4x8 open_mesh_device 4x8: RuntimeError: ethernet core timeout",
+            details="exit 1: MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core virtual core (0,0) to become active again",
             data={"core_open_timeout": True},
             ip="eth",
+            parts=[CHIP],
         ),
         "QSFP-DD cable of the peer",
-        check("eth_status_links_down", FAIL, "QSFP-DD port 5 down"),
+        check("eth_status_links_down", FAIL, f"{CHIP} ch4, QSFP-DD port 5 down", parts=[CHIP]),
     ),
     "F16": (check("end_fabric", details="fabric open hung: no exit in 370 s, killed"), "end_fabric.log"),
     "F18": (check("busbar_numeric", data={"vdd_min_mv": {CHIP: 760}}, parts=[CHIP]), "board"),
@@ -636,17 +638,18 @@ def test_only_parsed_fw_bundles_older_than_19_17_1_are_old():
     assert fw_bundles(["19.16.0.0", "19.17.1", "N/A", "", None, 19]) == (["19.16.0.0", "19.17.1"], ["19.16.0.0"])
 
 
-class TestHc2Findings(unittest.TestCase):
-    OPEN = "exit 1: MESH 4x8 open_mesh_device 4x8: RuntimeError: ethernet core timeout"
+class TestEndOpen(unittest.TestCase):
+    OPEN = "exit 1: MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core virtual core (0,0) to become active again"
 
     def _fault_ids(self, *phases):
         return [x.split()[3] for x in verdict_lines(report(*phases)) if x.startswith("Fault ")]
 
     def test_f15_needs_the_core_timeout_and_a_qsfp_peer_down(self):
-        end = lambda: Check(name="end_fabric", status=FAIL, details=self.OPEN, data={"core_open_timeout": True}, ip="eth")
-        both = self._fault_ids(phase("p", end(), check("eth_status_links_down", FAIL, "QSFP-DD port 5 down")))
-        self.assertIn("F15", both)
+        end = lambda: Check(name="end_fabric", status=FAIL, details=self.OPEN, data={"core_open_timeout": True}, ip="eth", parts=[CHIP])
+        down = lambda chip: check("eth_status_links_down", FAIL, f"{chip} ch4, QSFP-DD port 5 down", parts=[chip])
+        self.assertIn("F15", self._fault_ids(phase("p", end(), down(CHIP))))
         self.assertNotIn("F15", self._fault_ids(phase("p", end())))
+        self.assertNotIn("F15", self._fault_ids(phase("p", end(), down(CHIP2))))
         self.assertNotIn("F15", self._fault_ids(phase("p", end(), check("eth_status_links_down", FAIL, "TRACE port 2 down"))))
 
     def test_a_bus_bar_fault_tag_carries_the_chunk(self):

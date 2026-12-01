@@ -60,7 +60,7 @@ from .snapshot_checks import (
 )
 
 # Cause classes: one is printed before the repair of every lost chip or tray.
-# The fault families of the summary, in a fixed order (B2).
+# The fault families of the summary, in a fixed order.
 FAMILY_NAME = {
     "POWER": "power",
     "POWER-DOWNSTREAM": "power (downstream)",
@@ -273,7 +273,7 @@ ROWS: dict[str, Row] = {
         (END_FABRIC,),
         "",
         "re-run; if it repeats, see end_fabric.log for the chip or link it names",
-        lambda c: c["status"] == FAIL,  # a WARN is a stopped end-open, not a hang,
+        lambda c: c["status"] == FAIL,  # a WARN is a stopped end-open and not a hang
         why="the fabric would not open after the reset: one chip or link blocking the whole mesh",
     ),
     "F18": Row(
@@ -508,17 +508,24 @@ def _tray_lines(faults: list[dict], known: Collection[int], unread: set[int], in
     return out
 
 
-def _qsfp_peer_down(report: dict) -> bool:
-    """True when eth_status found any faceplate QSFP-DD link down (a trace port is on the board: no cable, no peer)."""
-    return any(
-        c["name"] == f"{ETH_STATUS}links_down" and c["status"] in (FAIL, WARN) and "QSFP-DD port" in c["details"]
+def _qsfp_peer_down(report: dict, chips: Collection[str]) -> bool:
+    """True when eth_status found a faceplate QSFP-DD link down on one of *chips*, the open's own chips: the open
+    waited on a link whose far end never came up. A QSFP-DD link down on another chip is that chip's own fault
+    and never turns an open timeout into a cable fault."""
+    down = [
+        item
         for p in report["phases"].values()
         for c in p["checks"]
-    )
+        if c["name"] == f"{ETH_STATUS}links_down" and c["status"] in (FAIL, WARN)
+        # the per-item texts live in the findings; a check without them has them in its one-line details
+        for item in [f["text"] for f in (c.get("data") or {}).get("findings", ())] or [c["details"]]
+        if "QSFP-DD port" in item
+    ]
+    return any(chip in text for text in down for chip in chips)
 
 
 def _stage_tag(name: str, c: dict) -> str:
-    """B6: a bus-bar fault names its step and, from the check's data, the chunk it was found in."""
+    """A bus-bar fault names its step and, from the check's data, the chunk it was found in."""
     if name != "busbar":
         return name
     d = c.get("data") or {}
@@ -532,7 +539,6 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
     (INCOMPLETE when a gating phase errored or an HSC was not read and nothing failed) and the repairs. A fault only
     on a known dropped tray is not reported."""
     faults, stages, times, incomplete, unread, ran = {}, {}, Counter(), [], set(), False
-    peer_down = _qsfp_peer_down(report)
     for name, phase in report["phases"].items():
         if not phase.get("gates", True):
             continue
@@ -545,7 +551,12 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
                 unread |= set(_trays(c)) or set(TRAYS)
             if error and c["details"] == error:
                 continue  # the crash itself: INCOMPLETE below, not a fault of the unit
-            if c["name"] == END_FABRIC and peer_down:  # F15: the open's core timeout joined with a QSFP link down
+            if (
+                c["name"] == END_FABRIC
+                and c["status"] == FAIL
+                and (c.get("data") or {}).get("core_open_timeout")
+                and _qsfp_peer_down(report, _chips(c))  # F15: the open's core timeout and a QSFP link down on it
+            ):
                 c = {**c, "data": {**(c.get("data") or {}), "qsfp_peer_down": True}}
             key = (c["name"], c["status"], tuple(c.get("parts") or ()))
             trays = set(_trays(c))
@@ -553,7 +564,7 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
                 faults.setdefault(key, c)
                 times[key] += 1
                 if name not in stages.setdefault(key, []):
-                    # B6: a bus-bar fault names its step in the stage tag (the check name is busbar_<step>).
+                    # A bus-bar fault names its step in the stage tag (the check name is busbar_<step>).
                     stages[key].append(_stage_tag(name, c))
     unread -= set(known_dropped)
 
@@ -586,7 +597,7 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
         if cause:
             lines.append(f"  Cause: {cause}")
         if row and row.why:
-            lines.append(f"  What: {row.why}")  # B5: what the finding means, in one sentence
+            lines.append(f"  What: {row.why}")  # what the finding means, in one sentence
         for pin in (c.get("data") or {}).get("pinpoint", ()):  # the numeric pinpoint: unit, core and k/N per chip
             lines.append(f"  Where: {pin.removeprefix('NUMERIC-PINPOINT ')}")
         lines.append(f"  Repair: {do}")

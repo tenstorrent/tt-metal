@@ -62,9 +62,11 @@ class TestJudgeOpen(unittest.TestCase):
         self.assertEqual(judge_open(0, out + OK, False, 370).status, FAIL)
 
     def test_a_non_zero_exit_quotes_the_mesh_line(self):
-        c = judge_open(1, "noise\nMESH 4x8 open_mesh_device 4x8: RuntimeError: ethernet core timeout\n", False, 370)
+        real = "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core virtual core (0,0) to become active again. Try resetting the board\n"
+        c = judge_open(1, "noise\n" + real, False, 370)
         self.assertEqual(c.status, FAIL)
-        self.assertIn("exit 1: MESH 4x8 open_mesh_device 4x8: RuntimeError: ethernet core timeout", c.details)
+        self.assertIn("exit 1: " + real.strip(), c.details)
+        self.assertTrue(c.data["core_open_timeout"])
         self.assertIn("no output", judge_open(1, "", False, 370).details)
 
 

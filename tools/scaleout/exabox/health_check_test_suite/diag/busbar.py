@@ -484,7 +484,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             at = "; ".join(f"{b} AICLK {data['aiclk_mhz'].get(b, '?')} MHz, vdd_min {vmin.get(b, '?')} mV" for b in bad)
             why = f"{', '.join(bad)} wrong output in {st.name} ({at}): {next(iter(bad.values()))}"
             data.update(chunk_of(logs_dir / st.name / "rows.jsonl", gdir, numeric=True))
-            data["pinpoint"] = numeric_pinpoint(tt_metal, bad, logs_dir / st.name, gdir)
+            data["pinpoint"] = [] if stop.is_set() else numeric_pinpoint(tt_metal, bad, logs_dir / st.name, gdir)
             _add(phase, BUSBAR_NUMERIC, FAIL, why, data=data, parts=sorted(bad), ip="asic")
         else:
             ok = status == "ok" and not part_fails
