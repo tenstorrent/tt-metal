@@ -107,7 +107,7 @@ def test_sliced_layer_chip_local(device):
     if TOKENS:
         picks = picks.clone()
         picks[TOKENS:] = E  # the sentinel: outside every group
-    group = int(torch.bincount(picks.flatten() // LOCAL, minlength=4).argmax())
+    group = int(torch.bincount(picks.flatten() // LOCAL, minlength=5)[:4].argmax())  # (not the sentinel's)
     base_id = group * LOCAL
 
     # the object's chip-local methods, on one chip (no mesh, no collectives)
