@@ -141,6 +141,9 @@ def test_interleaved_out_mem_cache(device, first, second):
     """The same shape run twice with different output memory configs: two correct outputs, each in its buffer (a
     stale program-cache hit would write the second output through the first one's bank mapping)."""
     shape, G = (1, 1, 1024, 1024), 32
+    # The module-scoped device keeps programs from earlier tests (test_l1_interleaved runs this shape with both
+    # output buffer types), so the entry counts are only meaningful from an empty cache.
+    device.clear_program_cache()
     entries = []
     for cfg in (first, second, second):
         out = _run_direct(device, shape, G, in_mem=ttnn.L1_MEMORY_CONFIG, memory_config=cfg)
