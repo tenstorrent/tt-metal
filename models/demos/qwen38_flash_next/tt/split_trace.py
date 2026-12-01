@@ -39,10 +39,9 @@ Serving (start-up capture): a capture on first use costs the request that needs 
 full model), so the server captures instead at start-up (Qwen38FlashNextModel.capture_split_traces, at the end of
 warm_up_prefill, before the decode traces): the keys a served prompt can take, the key of the shortest prompt first,
 up to MAX_SPLIT_TRACES, up to the trace region minus what the decode traces will need (decode_trace_reserve), and
-while DRAM keeps the serving headroom (RunConfig.serving_dram_headroom_mb: a capture keeps DRAM that a later release
-does not give back). Then
-the set is frozen (freeze): no capture and no release while serving; a key without a trace runs eagerly. Without the
-start-up capture (tests, the bench without warm-up) the traces are captured on first use as above.
+while DRAM keeps the serving headroom (RunConfig.serving_dram_headroom_mb: a captured key keeps its inputs and output
+allocated). Then the set is frozen (freeze): no capture and no release while serving; a key without a trace runs
+eagerly. Without the start-up capture (tests, the bench without warm-up) the traces are captured on first use as above.
 """
 
 import os
@@ -67,8 +66,8 @@ DECODE_TRACE_BYTES_PER_WIDTH = 72 << 20
 # width for the verify traces of one k; 128 MiB keeps a margin.
 VERIFY_TRACE_BYTES_PER_WIDTH = 128 << 20
 # DRAM per chip the decode and verify traces' capture takes after the start-up split traces (their persistent inputs
-# and outputs): measured 0.3 GiB at the 1M context with k = 3 (TEN-162, 2026-12-01). The split capture stops while the
-# largest free DRAM block is below the serving headroom plus this (Qwen38FlashNextModel.capture_split_traces).
+# and outputs): about 0.3 GiB of the largest free block at the 1M context with k = 3. The split capture stops while
+# the largest free DRAM block is below the serving headroom plus this (Qwen38FlashNextModel.capture_split_traces).
 DECODE_TRACE_DRAM_BYTES = 512 << 20
 
 

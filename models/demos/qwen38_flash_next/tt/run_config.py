@@ -712,11 +712,11 @@ class RunConfig:
     split_keep_reuse: float = 1.0
     # The largest free DRAM block per chip (MiB) the start-up row-split capture leaves for serving: it stops before a
     # key that would leave less, plus what the decode / verify traces take after it
-    # (Qwen38FlashNextModel.capture_split_traces); a captured key keeps its DRAM even once released. A served prefill
-    # allocates its buffers eagerly: a 32-user slot pass needs one ~0.9 GB block per chip for the sparse MoE's expert
-    # output alone (TEN-162, 2026-12-01, 1M context: with 8 start-up split traces 2.0 GiB was free, and the first
-    # concurrency-32 1K prefill took 1.8 GiB before that block and ran out of DRAM). At 1M this captures no key (3.7
-    # GiB free for serving); a 64K context captures them all. 0: no check.
+    # (Qwen38FlashNextModel.capture_split_traces). A served prefill allocates its buffers eagerly: a 32-user slot pass
+    # of 1K tokens needs about 2.7 GiB per chip, one ~0.9 GB block of it for the sparse MoE's expert output alone, and
+    # a prefill that does not find it ends the server. A captured key keeps its inputs and output (about 23 MiB per
+    # chip), so at the 1M context, with about 6.5 GiB free after start-up, the check stops no key: it guards a
+    # configuration with less DRAM to spare. 0: no check.
     serving_dram_headroom_mb: int = 4096
     # Diagnostic (off): after every served prefill, log the device tensors the model's objects hold, grouped by
     # attribute, and the change since the previous prefill (device_memory.device_tensor_census; walks the model's

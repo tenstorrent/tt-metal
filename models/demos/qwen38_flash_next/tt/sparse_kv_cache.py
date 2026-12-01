@@ -118,10 +118,19 @@ class SparseKVCache:
         q_row = ttnn.concat([zeros, q], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [0 | q]
         ttnn.deallocate(zeros)
         if H != NH:  # zero query heads up to H
-            # Kept per shape (_pad: a traced step may not upload them); in serving, the shapes a prefill makes after
-            # start-up are freed after it (pin_pads / free_unpinned_pads, TEN-162).
-            pad = self._pad((1, H - NH, S, 2 * hd))
-            padded = ttnn.concat([q_row, pad], dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            if S % ttnn.TILE_SIZE == 0:
+                # Whole tiles of rows (a prefill chunk): the pad op writes the zero heads, so no tensor outlives the
+                # call. A zero-heads tensor kept per chunk size (as the few rows below are) is (H - NH) x S x 2 hd
+                # values in every cache: with 12 of 32 heads real, 20 KiB per row, 0.9 GiB per chip over the 24
+                # caches for one 2048-token chunk size, and every row-split trace kept its chunk size's.
+                padded = ttnn.pad(
+                    q_row, ((0, 0), (0, H - NH), (0, 0), (0, 0)), value=0.0, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+            else:
+                # A decode or verify step's few rows (less than a tile): the zero heads are kept per shape (_pad),
+                # one tile of rows per head. The concat is one op; the pad op would first fill the rows' tile padding.
+                pad = self._pad((1, H - NH, S, 2 * hd))
+                padded = ttnn.concat([q_row, pad], dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(q_row)
             q_row = padded
         q_rm = ttnn.to_layout(q_row, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -145,31 +154,13 @@ class SparseKVCache:
         return heads
 
     def _pad(self, shape):
-        """Zero query heads of this shape, uploaded once and kept: a host write is not allowed while a decode trace
-        is captured, and the first (untraced) step of every shape creates it."""
+        """Zero query heads of this shape (attend: query rows of less than a tile), uploaded once and kept: a host
+        write is not allowed while a decode trace is captured, and the first (untraced) step of every shape creates
+        it."""
         pads = self.__dict__.setdefault("_pads", {})
         if shape not in pads:
             pads[shape] = self._zeros(shape)
         return pads[shape]
-
-    def pin_pads(self):
-        """The zero heads made so far stay for good (serving start-up, every trace captured: a trace may read them);
-        free_unpinned_pads frees those made after. Until called, every shape is kept (tests, the bench: a trace
-        captured on first use may read any of them)."""
-        self._pads_pinned = set(self.__dict__.get("_pads", {}))
-
-    def free_unpinned_pads(self):
-        """Free the zero heads made since pin_pads (a served prefill's query shapes: a 64K row split's took 880 MiB
-        per chip in all, and kept they starved the next prefill, TEN-162) -> how many were freed (0 before pin_pads).
-        No trace reads them: serving captures none after start-up."""
-        pinned = getattr(self, "_pads_pinned", None)
-        if pinned is None:
-            return 0
-        pads = self.__dict__.get("_pads", {})
-        stale = [shape for shape in pads if shape not in pinned]
-        for shape in stale:
-            ttnn.deallocate(pads.pop(shape))
-        return len(stale)
 
     def _zeros(self, shape):
         return ttnn.zeros(

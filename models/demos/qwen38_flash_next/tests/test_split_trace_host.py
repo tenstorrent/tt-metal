@@ -354,7 +354,7 @@ def test_log_serving_dram_reports_the_start_up_state(monkeypatch, env):
 
 
 def test_free_split_inputs_keeps_only_what_live_traces_read(env):
-    """_free_split_inputs (after the warm-up's split variants and after every served split prompt, TEN-162): with a
+    """_free_split_inputs (after the warm-up's split variants and after every served split prompt): with a
     tracer, the inputs its live traces read stay; without one, every input is freed."""
     from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
 
@@ -431,79 +431,77 @@ def test_dram_census_names_the_attributes_holding_device_tensors(monkeypatch):
     assert "model.layers[*].grown +4.0 MiB" in line and "(+4.0)" in line
 
 
-def test_kv_cache_frees_the_zero_heads_a_served_prefill_made(monkeypatch):
-    """SparseKVCache._pad keeps one zero-heads tensor per query shape (a traced step may not upload them). Pinned at
-    the end of serving start-up, the shapes made after (a served prefill's: 880 MiB per chip after one 64K row split,
-    TEN-162) are freed by free_unpinned_pads; before pin_pads nothing is freed (a trace captured on first use may read
-    any)."""
+def test_kv_cache_keeps_no_zero_heads_for_a_prefill_chunk(monkeypatch):
+    """SparseKVCache.attend pads the query heads that share a KV head to a multiple of 32 with zero heads. For whole
+    tiles of rows (a prefill chunk) the pad op writes them and no tensor is kept: kept per chunk size, they held 20 KiB
+    per row in every cache (0.9 GiB per chip for one 2048-token chunk size) and every row-split trace kept its own.
+    For fewer rows (a decode or verify step) one tile-row tensor per shape is kept and concatenated, as before."""
     from models.demos.qwen38_flash_next.tt import sparse_kv_cache
 
-    freed = []
+    class T:
+        def __init__(self, shape, name):
+            self.shape, self.name = tuple(shape), name
+
+    ops, freed, made = [], [], []
+
+    def concat(tensors, dim, memory_config=None):
+        shape = list(tensors[0].shape)
+        shape[dim] = sum(t.shape[dim] for t in tensors)
+        ops.append(("concat", dim % 4, tuple(t.name for t in tensors)))
+        return T(shape, "concat")
+
+    def pad(t, padding, value, memory_config=None):
+        ops.append(("pad", tuple(padding), value, memory_config))
+        return T([n + before + after for n, (before, after) in zip(t.shape, padding)], "pad")
+
+    def zeros(shape, **kw):
+        made.append(tuple(shape))
+        return T(shape, "kept zeros")
+
+    def sparse_sdpa(q, rows, indices, v_dim, **kw):
+        ops.append(("sparse_sdpa", q.shape))
+        return T((*q.shape[:3], v_dim), "attended")
+
+    real = sparse_kv_cache.ttnn
     monkeypatch.setattr(
         sparse_kv_cache,
         "ttnn",
         types.SimpleNamespace(
-            zeros=lambda shape, **kw: ("zeros", shape),
-            deallocate=freed.append,
-            bfloat16="bf16",
+            TILE_SIZE=32,
+            bfloat16=real.bfloat16,
             TILE_LAYOUT="tile",
+            ROW_MAJOR_LAYOUT="row_major",
             DRAM_MEMORY_CONFIG="dram",
+            zeros=zeros,
+            zeros_like=lambda t: T(t.shape, "zeros_like"),
+            concat=concat,
+            pad=pad,
+            to_layout=lambda t, layout, memory_config=None: T(t.shape, t.name),
+            slice=lambda t, start, end, memory_config=None: T(end, "slice"),
+            deallocate=lambda t: freed.append(t.name),
+            transformer=types.SimpleNamespace(
+                sparse_sdpa=sparse_sdpa, SparseKVFormat=types.SimpleNamespace(BF16="BF16")
+            ),
         ),
     )
     cache = object.__new__(sparse_kv_cache.SparseKVCache)
-    cache.mesh = None
-    decode, verify, prompt = (1, 7, 1, 256), (1, 7, 4, 256), (1, 7, 8192, 256)
-    cache._pad(decode)
-    cache._pad(verify)
-    assert cache.free_unpinned_pads() == 0 and not freed, "not pinned: every shape stays"
-    cache.pin_pads()
-    cache._pad(prompt)
-    assert cache._pad(decode) == ("zeros", decode)
-    assert cache.free_unpinned_pads() == 1 and freed == [("zeros", prompt)]
-    assert set(cache._pads) == {decode, verify}
-    cache._pad(prompt)  # the next prefill of that shape makes it again, and it is freed again
-    assert cache.free_unpinned_pads() == 1 and set(cache._pads) == {decode, verify}
+    cache.mesh, cache.head_dim, cache.dtype, cache.rows = None, 256, real.bfloat16, T((1, 1, 4096, 512), "rows")
 
+    def attend(heads, rows):
+        del ops[:]
+        out = cache.attend(T((1, heads, rows, 256), "q"), T((1, 1, rows, 64), "indices"), 0.0625)
+        assert out.shape == (1, heads, rows, 256)
+        assert ("sparse_sdpa", (1, 32, rows, 512)) in ops, "32 query heads of [0 | q] rows"
+        return [op for op in ops if op[0] == "pad" or op[:2] == ("concat", 1)]
 
-def test_pin_kv_pads_only_when_no_capture_can_follow():
-    """Qwen38FlashNextModel.pin_kv_pads pins every attention layer's (and the MTP head's) KV caches when no trace can
-    be captured after start-up: split traces frozen or off, no slot prefill traces."""
-    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+    for chunk in (128, 2048):  # whole tiles: one pad op of 20 zero heads, nothing kept
+        assert attend(12, chunk) == [("pad", ((0, 0), (0, 20), (0, 0), (0, 0)), 0.0, "dram")]
+    assert not made and "_pads" not in vars(cache)
 
-    class Cache:
-        def __init__(self):
-            self.pinned = 0
+    for rows in (1, 4, 1, 4):  # a decode step, a verify pass: the kept zero heads, made once per shape
+        assert attend(12, rows) == [("concat", 1, ("concat", "kept zeros"))]
+    assert made == [(1, 20, 1, 512), (1, 20, 4, 512)] and set(cache._pads) == set(made)
+    assert "kept zeros" not in freed
 
-        def pin_pads(self):
-            self.pinned += 1
-
-        def free_unpinned_pads(self):
-            return 2
-
-    def layer(linear):
-        return types.SimpleNamespace(is_linear=linear, attention=types.SimpleNamespace(kv_caches=[Cache(), Cache()]))
-
-    layers = [layer(True), layer(False)]
-    head = layer(False)
-    m = types.SimpleNamespace(
-        layers=layers,
-        mtp=types.SimpleNamespace(layer=head),
-        slot_prefill_cache_enabled=False,
-        trace_split=True,
-        split_trace=types.SimpleNamespace(frozen=True),
-        captures_split_at_startup=lambda: True,
-    )
-    m._kv_caches = lambda: Qwen38FlashNextModel._kv_caches(m)
-    caches = m._kv_caches()
-    assert len(caches) == 4, "the attention layer's and the MTP head's, not the GDN layer's"
-    assert Qwen38FlashNextModel.pin_kv_pads(m) and all(c.pinned == 1 for c in caches)
-    assert Qwen38FlashNextModel.free_served_kv_pads(m) == 8
-    m.split_trace = types.SimpleNamespace(frozen=False)  # captures on first use (the bench): nothing pinned
-    assert not Qwen38FlashNextModel.pin_kv_pads(m)
-    m.split_trace = None  # not built yet, but the server would capture split traces at first use
-    assert not Qwen38FlashNextModel.pin_kv_pads(m)
-    m.trace_split = False  # split tracing off: nothing can be captured
-    assert Qwen38FlashNextModel.pin_kv_pads(m)
-    m.slot_prefill_cache_enabled = True
-    assert not Qwen38FlashNextModel.pin_kv_pads(m)
-    assert all(c.pinned == 2 for c in caches)
+    assert attend(32, 2048) == [] and attend(32, 1) == [], "a whole tile of heads needs no zero heads"
+    assert made == [(1, 20, 1, 512), (1, 20, 4, 512)]

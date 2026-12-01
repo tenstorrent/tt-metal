@@ -724,10 +724,10 @@ def test_a_split_key_capture_rewinds_the_mtp_heads_indexer_too(monkeypatch):
 
 
 def test_startup_split_capture_stops_before_dram_headroom(monkeypatch):
-    """TEN-162: a split key's capture leaves DRAM that a later release does not give back (8 keys took 2.1 GiB per chip
-    at the 1M context), so capture_split_traces captures only while the largest free DRAM block, less the most one
-    capture took so far, stays at or above the serving headroom plus the decode / verify traces' DRAM. Without a
-    headroom (0) DRAM is not checked."""
+    """A captured split key keeps DRAM (its inputs and output), and a served prefill needs a large free block, so
+    capture_split_traces captures only while the largest free DRAM block, less the most one capture took so far,
+    stays at or above the serving headroom plus the decode / verify traces' DRAM. Without a headroom (0) DRAM is not
+    checked."""
     from models.demos.qwen38_flash_next.tt import model as model_module
     from models.demos.qwen38_flash_next.tt.split_trace import DECODE_TRACE_DRAM_BYTES
 
@@ -744,6 +744,7 @@ def test_startup_split_capture_stops_before_dram_headroom(monkeypatch):
     # floor 4096 + 512 = 4608: 5000 -> capture (4700 left), 4700 - 300 < 4608 -> stop
     assert len(m.captured) == 1 and out["traced"] == [order[0][0]]
     assert {out["eager"][k] for k, _ in order[1:]} == {"dram_headroom"}
+    assert out["dram_bytes"] == per_key, "what the capture took of the largest free block, for the start-up log"
     assert start - per_key >= 4096 * mib + DECODE_TRACE_DRAM_BYTES
 
     tracer2 = _StartupTracer(total=1 << 40, size=1 << 20)

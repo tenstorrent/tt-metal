@@ -2139,7 +2139,7 @@ class Qwen38FlashNextModel:
         """Free the row split's persistent step inputs that no live split trace reads (every one without a trace): an
         eager step allocates its inputs again on its next run (and writes them before every use, so a buffer made
         while traces exist is safe), while inputs kept per step shape pile up in serving DRAM: the warm-up's split
-        variants (62 at the 1M context) and every shape served eagerly after (TEN-162)."""
+        variants (62 at the 1M context) and every shape served eagerly after."""
         if self._row_split is None:
             return
         if self.split_trace is not None:
@@ -2161,32 +2161,6 @@ class Qwen38FlashNextModel:
             f"MiB; {live} row-split trace(s) live)"
         )
         return dram
-
-    def _kv_caches(self):
-        """Every attention layer's KV caches (the MTP head's too)."""
-        layers = list(self.layers)
-        mtp = getattr(self, "mtp", None)
-        if mtp is not None and getattr(mtp, "layer", None) is not None:
-            layers.append(mtp.layer)
-        return [cache for layer in layers if not layer.is_linear for cache in getattr(layer.attention, "kv_caches", ())]
-
-    def pin_kv_pads(self):
-        """Serving start-up, after every trace and with no capture after it (the split traces frozen or off, no slot
-        prefill traces): the KV caches' zero query heads made so far stay; free_served_kv_pads frees later ones. ->
-        whether pinned (not when a later capture could read a pad made while serving)."""
-        split = getattr(self, "split_trace", None)
-        if getattr(self, "slot_prefill_cache_enabled", False) or (split is not None and not split.frozen):
-            return False
-        if split is None and getattr(self, "trace_split", False) and self.captures_split_at_startup():
-            return False  # split traces would be captured on first use
-        for cache in self._kv_caches():
-            cache.pin_pads()
-        return True
-
-    def free_served_kv_pads(self):
-        """After a served prefill: free the zero query heads its new shapes made in the KV caches (pin_kv_pads; a
-        no-op before) -> how many were freed."""
-        return sum(cache.free_unpinned_pads() for cache in self._kv_caches())
 
     def _split_tracer(self):
         if self.split_trace is None:
@@ -3779,14 +3753,15 @@ class Qwen38FlashNextModel:
         limit = region["total"] - reserve if region else None
         programs = self._program_count()
         untried = "max_traces"
-        # DRAM: a capture's eager runs leave buffers that releasing the trace later does not give back (TEN-162: 8 keys
-        # took 2.1 GiB per chip at the 1M context, and released they freed none of it), so the keys are captured only
-        # while the largest free block stays above what serving needs (serving_dram_headroom) plus what the decode /
-        # verify capture takes after, counting the most DRAM one capture took so far.
+        # DRAM: a captured key keeps its inputs and output allocated, and a served prefill that runs out of DRAM ends
+        # the server, so the keys are captured only while the largest free block stays above what serving needs
+        # (serving_dram_headroom) plus what the decode / verify capture takes after, counting the most DRAM one
+        # capture took so far.
         mesh = getattr(self, "mesh", None)
         headroom = getattr(self, "serving_dram_headroom", 0)
         dram_floor = headroom + DECODE_TRACE_DRAM_BYTES if headroom else 0
         per_key = 0
+        dram_start = dram_per_chip(mesh)
         for key, (n, i) in order:
             if len(tracer.traces) >= tracer.max_traces:
                 break
@@ -3807,18 +3782,26 @@ class Qwen38FlashNextModel:
         keys = [k for k, _ in order]
         summary = tracer.summary(keys, untried)
         trace_bytes = sum((tracer.capture_stats[k]["trace_bytes"] or 0) for k in summary["traced"])
+        # What the captures keep of DRAM (the traces' outputs and inputs, buffers their eager runs made): the fall of
+        # the largest free block per chip over the whole capture.
+        dram_end = dram_per_chip(mesh)
+        dram_bytes = dram_start[2] - dram_end[2] if dram_start is not None and dram_end is not None else None
         out = {
             "traced": summary["traced"],
             "eager": summary["eager"],
             "trace_bytes": trace_bytes,
+            "dram_bytes": dram_bytes,
             "seconds": time.perf_counter() - t0,
         }
         need = dict(order)
         region = trace_memory(self.mesh)
+        dram = dram_line(mesh)
+        if dram_bytes is not None:
+            dram += f" ({dram_bytes / 2**20:.0f} MiB less than before the capture)"
         logger.info(
             f"row-split traces at start-up: {len(out['traced'])} of {len(keys)} keys traced, {trace_bytes / 2**20:.0f} "
             f"MiB, {out['seconds']:.1f} s (trace region {_region_line(region)}, {reserve / 2**20:.0f} MiB kept for the "
-            f"decode traces); serving captures no split trace; {dram_line(getattr(self, 'mesh', None))}"
+            f"decode traces); serving captures no split trace; {dram}"
         )
         for k in out["traced"]:
             logger.info(f"row-split key {k} (from {need[k][0]} tokens, step {need[k][1]}): traced")

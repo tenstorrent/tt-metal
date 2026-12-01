@@ -608,11 +608,8 @@ class Qwen38FlashNextForCausalLM:
             # Running totals on every prefill once a keep happened: a later resume from a kept snapshot shows here
             # (perf/prefix_cache_load/parse_log.py takes the change over a window).
             done += f"; snapshot keeping so far: {index.keeps}"
-        free_pads = getattr(model, "free_served_kv_pads", None)
-        if callable(free_pads):  # the zero query heads of this prefill's shapes (pin_kv_pads), before the DRAM line
-            free_pads()
         dram = dram_line(getattr(model, "mesh", None))
-        if dram:  # what serving leaves free (TEN-162: eager prefills allocate their buffers; at 1M DRAM is tight)
+        if dram:  # what serving leaves free (an eager prefill allocates its buffers; DRAM is tight at the 1M context)
             done += f"; {dram}"
         logger.info(done)
         if getattr(self, "dram_census", False):
@@ -896,7 +893,11 @@ class Qwen38FlashNextForCausalLM:
                     # traces in warmup_model_decode); their SlotVerifyTrace objects also make the split capture keep
                     # room for those traces (split_trace.decode_trace_reserve).
                     self._compile_verify_steps()
+                census = census_groups(device_tensor_census(model)) if getattr(self, "dram_census", False) else None
                 model.capture_split_traces()
+                if census is not None:  # what the captured keys keep allocated, by attribute
+                    after = census_groups(device_tensor_census(model))
+                    logger.info(f"DRAM census over the start-up split capture: {census_diff_line(census, after)}")
         except BaseException:
             self._release_failed_warmup()
             raise
@@ -1013,8 +1014,6 @@ class Qwen38FlashNextForCausalLM:
                 logger.info("Qwen3.8-Flash-Next warmup: capturing the decode traces of every QSA width")
                 self.model.capture_decode_traces(self._decode_trace)  # SlotDecodeTrace.warm_up, after the split traces
             self.model.log_serving_dram()  # every start-up trace is live: the DRAM serving starts with
-            # No capture from here on: the zero query heads a served prefill makes are freed after it (TEN-162).
-            self.model.pin_kv_pads()
             if getattr(self, "dram_census", False):  # the baseline the first served prefill is compared with
                 self._last_census = census_groups(device_tensor_census(self.model))
                 logger.info(f"DRAM census after start-up: tracked {sum(self._last_census.values()) / 2**20:.0f} MiB")
