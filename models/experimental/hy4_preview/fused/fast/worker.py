@@ -195,7 +195,7 @@ class Session:
             mode = req.get("mode", "check")
             assert mode in ("check", "perf", "both"), f"mode {mode!r}"
             opts = cls.parse(req.get("opts") or {})
-            candidate = core.Candidate(req["root"], cls.bundle)
+            candidate = core.Candidate(req["root"], cls.bundle_for(opts) if hasattr(cls, "bundle_for") else cls.bundle)
             reply.update(root=candidate.root, bundle=candidate.sha[:16], files=len(candidate.files))
             reply["open_s"] = round(self.ensure(cls.profile), 3)
             cell = self.cells.get(cls.name)

@@ -119,6 +119,8 @@ def main() -> int:
     if not args.quiet:
         for line in reply.get("lines", []):
             print(f"HY4_FAST {line}")
+    for line in (reply.get("extra") or {}).get("raw", []):  # (cell pytest: the test's own lines, unchanged)
+        print(line)
     us = reply.get("us") or {}
     for value in us.get("samples", []):
         print(f"HY4_FAST sample us={value:.2f}")
