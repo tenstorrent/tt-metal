@@ -33,8 +33,9 @@ constexpr uint32_t log2_chunks_per_bank = get_compile_time_arg_val(1);
 // merge's user core of its user, on the data-movement processor the merge's user kernel (merges/kernels/
 // topk_user.cpp) leaves free. It waits (HY4_SEL_WAIT polls; 0: no bound) for that kernel's count in word ST_CUT of the
 // core's state tile and takes it off; the cut word is word 0 of the tile (the hub's result: what the hub also
-// writes to the cut page in DRAM), the survivor is the core's persistent landing (runtime argument 1: the scan's
-// root core wrote it there): nothing is read from DRAM. Buffers 3 and 4: the merge's kernels own 0 and 1 here.
+// writes to the cut page in DRAM), the survivor is in the merge's survivor buffer of this core (buffer 0: the user
+// kernel read it there from the scan's root core): nothing is read from DRAM. Buffers 3 and 4 are this kernel's.
+constexpr uint32_t cb_survivor = 0;  // (merges/topk_merge.py CB_SURVIVOR: the user kernel's, never pushed)
 constexpr uint32_t cb_row = 3;  // 2048 x 4 bytes
 constexpr uint32_t cb_cut = 4;  // 64 bytes
 constexpr uint32_t ST_CUT = 41;
@@ -85,9 +86,10 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* cut = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_cut));
     volatile tt_l1_ptr uint32_t* row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_row));
 #ifdef HY4_SEL_ONE
-    // (runtime arguments 1 .. 3 here: the survivor's landing on this core, the state tile's address, unused)
+    // (runtime arguments 1 .. 3 here: unused, the state tile's address, unused)
     (void)cut_addr;
-    volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(survivor_addr);
+    (void)survivor_addr;
+    volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_survivor));
     volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(survivor_page);
     bool go = false;
 #if HY4_SEL_WAIT != 0

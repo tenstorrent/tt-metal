@@ -485,9 +485,8 @@ class Scan:
         ``semaphore_base`` and ``semaphore_base + 1``. The scan cores must not carry other kernels. The caller
         passes ``io_tensors()`` to generic_op along with its own.
         handover (the scan, the merge and the cut as ONE program: fused/model Stack(sel_one)): (the merge's user
-        cores, the L1 address of a user core's survivor landing, the L1 address of its count word): user u's root
-        core writes its survivor into user core u's landing and counts there before it writes it to DRAM
-        (kernels/scan_writer.cpp HY4_SEL_ONE).
+        cores, the L1 address of a user core's count word): user u's root core counts the address of its survivor
+        into that word of user core u before it writes the survivor to DRAM (kernels/scan_writer.cpp HY4_SEL_ONE).
         slots (default: the object's): the users' slots in the key cache for THIS descriptor; rank (with frame
         tables): the layer's rank. One Scan (one query tensor, one step tensor, one survivor tensor) then serves
         every full-indexer layer of a step, a descriptor per layer."""
@@ -576,9 +575,9 @@ class Scan:
                 t = noc[self.core_of(user, target)] if target is not None else None
                 hand = []
                 if handover is not None:
-                    user_cores, landing, counter = handover
+                    user_cores, counter = handover
                     u = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*user_cores[user]))
-                    hand = [u.x | (u.y << 16), int(landing), int(counter)]
+                    hand = [u.x | (u.y << 16), int(counter)]
                 writer_rt[x][y] = (
                     [receives, 0 if target is None else 1]
                     + partners
@@ -823,11 +822,11 @@ class Cut:
     def _io(self):
         return [self.scan.out, self.cuts, self.table]
 
-    def append_to(self, desc, coord, user_cores, landing, state, wait_limit: int = 30_000_000):
+    def append_to(self, desc, coord, user_cores, state, wait_limit: int = 30_000_000):
         """The cut as a part of ONE program with the scan and the merge (fused/model Stack(sel_one)): the kernel on
         the merge's user cores ``user_cores`` (user u's on core u), on the data-movement processor the merge's user
-        kernel leaves free (RISCV_0, NOC_0); ``landing``: the L1 address of a user core's survivor landing;
-        ``state``: of its state tile (kernels/cut.cpp HY4_SEL_ONE: the wait, the cut word); ``wait_limit``: the
+        kernel leaves free (RISCV_0, NOC_0); the survivor is in that kernel's buffer 0 on the core;
+        ``state``: the L1 address of a user core's state tile (kernels/cut.cpp HY4_SEL_ONE: the wait, the cut word); ``wait_limit``: the
         merge's bound of ONE wait in polls (0: none); the cut's own is 6 of them, since the user kernel it waits for
         may sit in 4 waits of its own before it gives up and counts: a cut that gave up first would leave that count
         behind for the next launch. Buffers 3 and 4 and the program semaphores 0 .. users - 1 on the user cores."""
@@ -838,7 +837,7 @@ class Cut:
         table = ttnn.get_device_tensors(self.table)[d]
         rt = ttnn.RuntimeArgs()
         for user, (x, y) in enumerate(user_cores):
-            rt[x][y] = [user, int(landing), int(state), 0, table.buffer_address(), collector.x, collector.y]
+            rt[x][y] = [user, 0, int(state), 0, table.buffer_address(), collector.x, collector.y]
 
         def cb(index, page, pages):
             return ttnn.CBDescriptor(

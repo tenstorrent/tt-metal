@@ -39,9 +39,10 @@ static_assert(rounds >= 1 && rounds <= 4 && bits[0] + bits[1] + bits[2] + bits[3
 
 constexpr uint32_t ST_RECORD = 16, ST_GO = 32, ST_STAMPS = 8;
 // HY4_SEL_ONE (fused/model Stack(sel_one): the scan, this merge and the cut in ONE program): two more words of this
-// core's state tile, both zero at rest and consumed inside the launch: ST_SURV, counted by the scan's root core of
-// this user when the survivor has landed in this core's persistent landing (runtime argument 8; no read from DRAM);
-// ST_CUT, counted by this kernel when the hub's result is in words 0..3: the cut kernel on this core's other
+// core's state tile, both zero at rest and consumed inside the launch: ST_SURV, into which the scan's root core of
+// this user (runtime argument 8: its NoC x | y << 16) counts THE ADDRESS of its output buffer when the survivor is
+// there: this kernel takes the count off and reads the two tiles from that core's L1 (no read from DRAM, no L1 of
+// its own); ST_CUT, counted by this kernel when the hub's result is in words 0..3: the cut kernel on this core's other
 // data-movement processor (indexer_scan/kernels/cut.cpp) waits for it and takes it off.
 constexpr uint32_t ST_SURV = 40, ST_CUT = 41;
 
@@ -76,15 +77,23 @@ void kernel_main() {
 #ifdef HY4_SEL_ONE
     (void)survivor_addr;
     (void)survivor_page;
-    const uint32_t survivor = get_arg_val<uint32_t>(arg++);
+    const uint32_t root_xy = get_arg_val<uint32_t>(arg++);
+    const uint32_t survivor = get_write_ptr(cb_survivor);
     bool no_survivor = false;
     {
         uint32_t got = 0;
         if (hy4_collective::wait_min(state + 4 * ST_SURV, 1, got)) {
-            noc_semaphore_inc(get_noc_addr(state + 4 * ST_SURV), 0u - 1u);
+            noc_semaphore_inc(get_noc_addr(state + 4 * ST_SURV), 0u - got);
             noc_async_atomic_barrier();
+            for (uint32_t tile = 0; tile < 2; ++tile) {
+                noc_async_read(
+                    get_noc_addr(root_xy & 0xFFFF, root_xy >> 16, got + tile * word_tile_bytes),
+                    survivor + tile * word_tile_bytes,
+                    word_tile_bytes);
+            }
+            noc_async_read_barrier();
         } else {
-            no_survivor = true;  // (the scan never handed over: the landing is taken as it is, the flag below)
+            no_survivor = true;  // (the scan never handed over: the buffer is taken as it is, the flag below)
         }
     }
     invalidate_l1_cache();

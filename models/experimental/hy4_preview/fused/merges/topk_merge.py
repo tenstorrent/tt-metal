@@ -533,8 +533,7 @@ class TopkMerge:
         return mesh_desc
 
     def io_tensors(self):
-        landing = [self.landing] if getattr(self, "landing", None) is not None else []
-        return [self.survivors, self.site.landing, self.site.ctrl, self.site.staging, self.state, self.cuts] + landing
+        return [self.survivors, self.site.landing, self.site.ctrl, self.site.staging, self.state, self.cuts]
 
     def compile(self, nop: bool = False):
         ttnn.experimental.prepare_generic_op(self.io_tensors(), self.descriptor(nop))
@@ -622,15 +621,16 @@ class TopkMergeHub(TopkMerge):
         wait_limit: int = cl.DEFAULT_WAIT_LIMIT,
         timing: bool = False,
         windows=None,
-        one: bool = False,
+        one=None,
     ):
         rows, cols = tuple(mesh_device.shape)
-        # one (fused/model Stack(sel_one)): the merge as a part of ONE program with the scan and the cut: a user
-        # core takes its survivor from a persistent landing in its L1 (``self.landing``: two word tiles a core,
-        # written by the scan's root core of that user) on a count in word ST_SURV of its state tile instead of
-        # reading it from DRAM at its start, and counts word ST_CUT for the cut kernel on its other processor
-        # (kernels/topk_user.cpp HY4_SEL_ONE). The cores must then lie outside the scan's.
-        self.one = bool(one)
+        # one (fused/model Stack(sel_one)): the merge as a part of ONE program with the scan and the cut. ``one``:
+        # the users' ROOT scan cores (logical). A user core then reads its survivor from its user's root core's L1
+        # (the root counts the address of its output buffer into word W_SURV of the user core's state tile) instead
+        # of reading it from DRAM at its start, and counts word W_CUT_GO for the cut kernel on its other processor
+        # (kernels/topk_user.cpp HY4_SEL_ONE). No L1 of its own. The cores must lie outside the scan's.
+        self.one = None if one is None else [tuple(c) for c in one]
+        assert self.one is None or len(self.one) == users
         # windows (neg, pos), or True for WINDOWS (default: off, unless HY4_TOPK_WIN=1): TWO rounds, the first at the
         # thresholds of two windows of 2048 keys, the second the 64 keys of the bucket: exact wherever the cut is a
         # score of a magnitude inside the windows, FLAG_COARSE otherwise. ``bits`` is then not used.
@@ -681,8 +681,6 @@ class TopkMergeHub(TopkMerge):
                 memory_config=dram,
             )
         self.state = cl.tile_column(mesh_device, self.hub_core, 1, ttnn.uint32, cores=1 + users)  # hub, then users
-        # (one: the survivors' landings: the same address on every core; the hub's shard is not used)
-        self.landing = cl.tile_column(mesh_device, self.hub_core, 2, ttnn.uint32, cores=1 + users) if self.one else None
         self._state_zero = ttnn.from_torch(
             torch.zeros(1, 1, (1 + users) * TILE, TILE),
             dtype=ttnn.uint32,
@@ -753,7 +751,7 @@ class TopkMergeHub(TopkMerge):
                 xy(self.sender_core),
                 self.site.staging_address + user * self.vector_bytes,
                 self.vector_bytes,
-            ] + ([on_chip(self.landing).buffer_address()] if self.one else [])
+            ] + ([xy(self.one[user])] if self.one is not None else [])
         hx, hy = self.hub_core
         hub_rt[hx][hy] = (
             [self.coords.index(tuple(coord)), state, on_chip(self.cuts).buffer_address(), self.vector_bytes]
@@ -767,7 +765,7 @@ class TopkMergeHub(TopkMerge):
                 user_range,
                 [len(self.bits), *bits4, self.topk, len(self.coords), CB_SURVIVOR, CB_PAYLOAD],
                 user_rt,
-                defines + ([("HY4_SEL_ONE", "1")] if self.one else []),
+                defines + ([("HY4_SEL_ONE", "1")] if self.one is not None else []),
             ),
             self._kernel(
                 "topk_hub.cpp",

@@ -728,7 +728,8 @@ class Stack:
         self.topk_win = os.environ.get("HY4_TOPK_WIN", TOPK_WIN_DEFAULT) != "0"
         # HY4_SEL_ONE=1 (off by default): a full layer's scan, merge and cut as ONE program between its P1 and its P2
         # (selection_programs): two launches fewer, and the survivor goes from the scan's root core of a user
-        # straight into the merge's user core (no write to DRAM and two reads back on the way to the table). The
+        # straight into the merge's user core (no write to DRAM and two reads back on the way to the table; no L1
+        # tensor of its own: the user core reads the root core's output buffer). The
         # merge's cores then lie beside the scan's 8 x 8 grid: sender (0, 8), hub (1, 8), the users (2..9, 8), and
         # the cut runs on the users' cores (their second data-movement processor). The table it writes is the
         # three programs' in every bit (the same survivor, the same counts, the same cut word).
@@ -739,7 +740,11 @@ class Stack:
             bits=tuple(bits),
             survivors=self.scan.out,
             cuts=self.cut.cuts,
-            **({"sender_core": (0, 8), "hub_core": (1, 8), "one": True} if self.sel_one else {}),
+            **(
+                {"sender_core": (0, 8), "hub_core": (1, 8), "one": [self.scan.core_of(u, 0) for u in range(ROWS)]}
+                if self.sel_one
+                else {}
+            ),
             **({"windows": True} if self.topk_win else {}),
             # (the timing build: the hub's and the user cores' stamps: tests/test_step_map.py's SELECT line)
             **({"timing": True} if self.timing else {}),
@@ -896,25 +901,25 @@ class Stack:
         """HY4_SEL_ONE: the ONE program of a full layer's scan, merge and cut on chip ``coord``: the scan's kernels
         on its 64 cores (program semaphores 8, 9), the merge's hub, user and sender kernels on (0..9, 8), the cut on
         the user cores' other data-movement processor (program semaphores 0..7). Hand-overs inside the program:
-        scan root core u -> user core u (the survivor in its landing, counted); user kernel -> cut kernel (counted)."""
+        scan root core u -> user core u (the survivor's address, counted); user kernel -> cut kernel (counted)."""
         from models.experimental.hy4_preview.fused.collective import collective as cl
         from models.experimental.hy4_preview.fused.merges import topk_merge as tm
 
         scan, cut, hub = self.scan, self.cut, self.merge
-        assert hub.one and not set(hub.user_cores + [hub.hub_core, hub.sender_core]) & set(scan.cores)
+        assert hub.one is not None and tm.CB_SURVIVOR == 0
+        assert not set(hub.user_cores + [hub.hub_core, hub.sender_core]) & set(scan.cores)
         d = hub.device_index[tuple(coord)]
         state_addr = ttnn.get_device_tensors(hub.state)[d].buffer_address()
-        landing = ttnn.get_device_tensors(hub.landing)[d].buffer_address()
         slots = [u * self.full_layers + state.rank for u in range(ROWS)]
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         scan.append_to(
             desc, coord, semaphore_base=8, slots=slots, rank=state.rank,
-            handover=(hub.user_cores, landing, state_addr + 4 * tm.W_SURV),
+            handover=(hub.user_cores, state_addr + 4 * tm.W_SURV),
         )  # fmt: skip
         frag = cl.Fragment(self.mesh, coord, desc, hub.sender_core, [hub.hub_core], hub.wait_limit, timing=hub.timing)
         hub.append_to(desc, frag, coord)
         frag.finish()
-        cut.append_to(desc, coord, hub.user_cores, landing, state_addr, hub.wait_limit)
+        cut.append_to(desc, coord, hub.user_cores, state_addr, hub.wait_limit)
         return desc
 
     def _selection_chip(self, state, coord):
