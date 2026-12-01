@@ -1,0 +1,18 @@
+142793579274	2	completed	success	resolve-skus	2026-12-01T13:02:25Z	GitHub Actions 1012131485
+142793579731	2	completed	success	check-harbor / Check Harbor	2026-12-01T13:02:24Z	tt-ubuntu-light-krrqz-runner-6vvm5
+142793581349	2	completed	skipped	build-artifact / download-artifacts	2026-12-01T16:19:26Z	
+142793581408	2	completed	skipped	build-artifact / build-docker-image / 🔧 Build tool images	2026-12-01T16:19:26Z	
+142793581436	2	completed	skipped	build-artifact / build-docker-image / 🐍 Python venvs	2026-12-01T16:19:26Z	
+142793581686	2	completed	success	build-artifact / parse-platform	2026-12-01T13:02:30Z	GitHub Actions 1012131530
+142793581705	2	completed	success	build-artifact / build-docker-image / Artifact metadata	2026-12-01T13:02:30Z	GitHub Actions 1012131531
+142793583402	2	completed	skipped	build-artifact / build-docker-image / 🐳️ Build LLK Docker images	2026-12-01T16:19:26Z	
+142793584486	2	completed	skipped	build-artifact / build-docker-image / 🐳 Ubuntu images	2026-12-01T16:19:27Z	
+142793584829	2	completed	skipped	build-artifact / build-docker-image / 🐳 ManyLinux image	2026-12-01T16:19:27Z	
+142793585350	2	completed	skipped	build-artifact / build-docker-image / 🏷️ Update latest tags	2026-12-01T16:19:27Z	
+142793588822	2	completed	skipped	build-artifact / 🐍 Build wheel (Python 3.10)	2026-12-01T16:19:27Z	
+142793589403	2	completed	success	build-artifact / 🛠️ Build Release ubuntu 22.04	2026-12-01T13:02:59Z	tt-ubuntu-2204-large-stable-t9vzt-runner-rrd8d
+142793593039	2	completed	success	bake-env-dev-full / Build and push	2026-12-01T13:09:37Z	GitHub Actions 1012131746
+142793593309	2	in_progress		models-unit-tests / TT-DiT common unit tests, shared amongst all models. [bh_quietbox_2]	2026-12-01T16:19:29Z	qb2-120-p05t09
+142793593658	2	in_progress		models-unit-tests / TT-DiT common unit tests, shared amongst all models. [wh_n150]	2026-12-01T16:19:29Z	tt-metal-ci-vm-149
+142793596315	2	completed	success	models-unit-tests / load-test-matrix	2026-12-01T13:12:47Z	GitHub Actions 1012131890
+142793597823	2	completed	skipped	models-unit-tests / models-unit-tests-multihost	2026-12-01T16:19:28Z	
