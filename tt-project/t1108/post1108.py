@@ -61,7 +61,8 @@ def export(out, dest):
             sound = {"channels": int(a.shape[0]), "samples": int(a.shape[1]), "rate": int(r["sampling_rate"])}
             cmd += ["-f", "f32le", "-ar", str(sound["rate"]), "-ac", str(sound["channels"]), "-i", str(pcm)]
         cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-threads", "4"]
-        cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"] if sound else ["-an"]
+        # the sound is cut to the picture's length, never the picture to the sound's
+        cmd += ["-c:a", "aac", "-b:a", "192k", "-t", f"{(t + 0.5) / float(r['fps']):.6f}"] if sound else ["-an"]
         tmp = clips / f"{name}.tmp.mp4"
         rc = subprocess.run(cmd + ["-movflags", "+faststart", str(tmp)]).returncode
         pcm.unlink(missing_ok=True)
