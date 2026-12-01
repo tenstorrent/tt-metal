@@ -122,6 +122,12 @@ def _gdt(t):
     return d
 
 
+def _copy_on():
+    import os as _os
+
+    return _os.environ.get("P_ZC_S3_COPY", "1") != "0"
+
+
 def _nogdt():
     import os as _os
 
@@ -283,7 +289,8 @@ class S3Capture:
             if i in TAP_LAYERS and hasattr(h, "streams"):
                 pos = [p for p in range(n - TAP_ROWS, n) if s0 <= p < s0 + rows]  # (pfrate 11-30: the window positions inside THIS chunk; the rest come from an earlier chunk / the slot's previous request, merge_taps)
                 if pos and _defer() and not full(h):  # (a device copy now, the host read after the chunk: the forward never waits for the host)
-                    cap.pending.append(("tap", i, slice_copy(h.streams, pos, s0, cap.sp, cap.tp, rows) if _slice() else _ttnn().clone(h.streams, memory_config=_ttnn().DRAM_MEMORY_CONFIG), pos, s0, rows))
+                    if _copy_on():
+                        cap.pending.append(("tap", i, slice_copy(h.streams, pos, s0, cap.sp, cap.tp, rows) if _slice() else _ttnn().clone(h.streams, memory_config=_ttnn().DRAM_MEMORY_CONFIG), pos, s0, rows))
                 elif pos:
                     x = own_rows(h.streams, pos, s0, cap.sp, cap.tp, rows)  # [len(pos), 4H]
                     xm = x.reshape(len(pos), HC, HIDDEN).mean(dim=1)
@@ -296,7 +303,9 @@ class S3Capture:
             t_o = _t.perf_counter()
             out = orig_layer(i, h, start, st, end=end)
             cap._inner = _t.perf_counter() - t_o  # (the model's layer incl. its pool calls: excluded from hook_layer; the pool hook is timed on its own)
-            if i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows and _defer() and not full(out):
+            if i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows and _defer() and not full(out) and not _copy_on():
+                pass
+            elif i == cap.last_layer and hasattr(out, "streams") and s0 <= n - 1 < s0 + rows and _defer() and not full(out):
                 tt_ = _ttnn()
                 if _slice():
                     cap.pending.append(("head", slice_copy(out.streams, [n - 1], s0, cap.sp, cap.tp, rows), slice_copy(out.pre, [n - 1], s0, cap.sp, cap.tp, rows), n, s0, rows))
@@ -316,6 +325,8 @@ class S3Capture:
             return out
 
         def pool(self_c, p):
+            if cap.armed is not None and _defer() and not _copy_on():
+                return orig_pool(self_c, p)
             if cap.armed is not None and cap.cur_layer in PREVCS_LAYERS and cap.armed[1] <= cap.armed[0] - 1 < cap.armed[1] + cap.armed[2] and _defer() and _slice() and _prof_on():
                 import time as _t
 

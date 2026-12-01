@@ -735,7 +735,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         tl[rid]["t_last_sent"] = time.perf_counter()
 
                     zn = (n if ZEND[0] else cap) if ZCC[0] else n  # P_ZC: the position of the shipped state (REQ_BEGIN "n" = what D's ZcAssembler completes)
-                    s3on = bool(ZCC[0] and ZEND[0] and s3cap is not None)
+                    s3on = bool(ZCC[0] and ZEND[0] and s3cap is not None) and live_int("s3_arm", 1) == 1  # (pfrate 12-01 A/B: live s3_arm=0 = hooks installed but never armed, the request ships no S3)
+                    os.environ["P_ZC_S3_COPY"] = str(live_int("s3_copy", 1))  # (A/B: live s3_copy=0 = hooks armed but no device copies; the request ships no S3 records)
                     if ZCC[0]:
                         from pf_two_node.zc_emit import ZcExporter
 
