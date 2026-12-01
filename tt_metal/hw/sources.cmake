@@ -260,6 +260,7 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/fabric_edm_packet_header.hpp
     inc/hostdev/fabric_routing_path_interface.h
     inc/internal/hw_thread.h
+    inc/internal/profiler/capture_hold_back.hpp
     inc/internal/profiler/event_metadata.hpp
     inc/internal/profiler/fabric_event_profiler.hpp
     inc/internal/profiler/kernel_profiler_streaming.hpp

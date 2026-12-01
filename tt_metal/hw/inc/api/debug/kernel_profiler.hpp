@@ -17,6 +17,7 @@
 #endif
 
 #include "hostdev/profiler_common.h"
+#include "internal/profiler/capture_hold_back.hpp"
 #include "internal/risc_attribs.h"
 #include "internal/hw_thread.h"
 
@@ -85,14 +86,8 @@ constexpr bool DO_ACCUMULATE = true;
 constexpr bool DO_ACCUMULATE = false;
 #endif
 // Accumulate mode: headroom to flush before the buffer can't fit the next iteration's main+child markers.
-// A launch also writes up to five RISC-V counter markers (four words each) after its zones, so they get room too.
-#if defined(PROFILE_RISCV_PMC)
-constexpr uint32_t ACCUMULATE_PMC_HEADROOM = 5 * (PROFILER_L1_MARKER_UINT32_SIZE + 2);
-#else
-constexpr uint32_t ACCUMULATE_PMC_HEADROOM = 0;
-#endif
 constexpr uint32_t ACCUMULATE_FLUSH_HEADROOM =
-    PROFILER_L1_GUARANTEED_MARKER_COUNT * PROFILER_L1_MARKER_UINT32_SIZE + ACCUMULATE_PMC_HEADROOM;
+    PROFILER_L1_GUARANTEED_MARKER_COUNT * PROFILER_L1_MARKER_UINT32_SIZE + CAPTURE_HOLD_BACK_WORDS;
 constexpr uint32_t TRACE_MARK_FW_START = (1 << 31);
 constexpr uint32_t TRACE_MARK_KERNEL_START = (1 << 30);
 constexpr uint32_t TRACE_MARK_ALL_ENDS = (1 << 29);
