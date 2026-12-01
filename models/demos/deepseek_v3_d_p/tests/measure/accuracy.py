@@ -73,6 +73,15 @@ def _as_float64(name: str, tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def _kept_dim(ndim: int, slice_dim: int | None) -> int | None:
+    """``slice_dim`` as a non-negative dimension, ``None`` for the whole tensor; ``ValueError`` when out of range."""
+    if slice_dim is None:
+        return None
+    if not -ndim <= slice_dim < ndim:
+        raise ValueError(f"slice_dim {slice_dim} is out of range for a {ndim}-d tensor")
+    return slice_dim % ndim
+
+
 def _metric_inputs(
     expected: torch.Tensor, actual: torch.Tensor, slice_dim: int | None
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]:
@@ -81,11 +90,7 @@ def _metric_inputs(
         raise ValueError(f"actual shape {tuple(actual.shape)} != expected shape {tuple(expected.shape)}")
     expected = _as_float64("expected", expected)
     actual = _as_float64("actual", actual)
-    if slice_dim is None:
-        return expected, actual, tuple(range(expected.ndim))
-    if not -expected.ndim <= slice_dim < expected.ndim:
-        raise ValueError(f"slice_dim {slice_dim} is out of range for a {expected.ndim}-d tensor")
-    kept = slice_dim % expected.ndim
+    kept = _kept_dim(expected.ndim, slice_dim)
     return expected, actual, tuple(dim for dim in range(expected.ndim) if dim != kept)
 
 
@@ -193,6 +198,7 @@ def measure_accuracy(
     case in review. The measurement's provenance (clean value, revision, host, date) goes in the commit message that
     sets the threshold, not in a code comment.
     """
+    _kept_dim(expected.ndim, slice_dim)
     failures = _metadata_failures(name, expected, actual)
     expected_failures, expected_summary = _finiteness(f"{name} expected", expected)
     actual_failures, actual_summary = _finiteness(f"{name} actual", actual)
