@@ -28,11 +28,6 @@ def lm_weights(model_dir):
 
 
 @pytest.fixture(scope="module")
-def head_weights(model_dir):
-    return load_weights(model_dir, "vlm.lm_head.")
-
-
-@pytest.fixture(scope="module")
 def blocks(weights) -> dict:
     return load(cases.BLOCKS, weights)
 
@@ -90,7 +85,7 @@ def test_text_layer(device, cfg, lm_weights, sample_inputs, blocks):
 
 
 @pytest.mark.timeout(1500)
-def test_prefill(device, cfg, lm_weights, head_weights, sample_inputs, official):
+def test_prefill(device, cfg, sample_inputs, official):
     inputs = sample_inputs
     seq = inputs.input_ids.shape[1]
     last = cfg.text.layers - 1
@@ -103,8 +98,7 @@ def test_prefill(device, cfg, lm_weights, head_weights, sample_inputs, official)
     image_rows = inputs.input_ids == cfg.tokens.image
     logger.info(f"S={seq}, {golden['vision'].shape[0]} vision rows, {cfg.text.layers} layers")
 
-    model = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=device)
-    model.load_torch_state_dict(TtLanguageModel.convert_state(lm_weights, head_weights))
+    model = TtLanguageModel.from_checkpoint(cfg, device=device)
     cache = AlpamayoCache(
         device=device,
         size=AlpamayoCache.size_for(seq, max_new_tokens=MAX_NEW_TOKENS, action_rows=64),

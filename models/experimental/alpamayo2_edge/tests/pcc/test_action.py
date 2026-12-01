@@ -17,14 +17,7 @@ from models.experimental.alpamayo2_edge.common.action import action_to_traj
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import PCC, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
-from models.experimental.alpamayo2_edge.tt.action import (
-    TtActionInProj,
-    TtActionOutProj,
-    action_features,
-    action_velocity_tt,
-    sample_actions_tt,
-)
-from models.experimental.alpamayo2_edge.tt.expert import TtExpert
+from models.experimental.alpamayo2_edge.tt.action import TtActionInProj, TtActionPath, action_features
 from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
@@ -33,21 +26,6 @@ from models.tt_dit.utils.check import assert_quality
 @pytest.fixture(scope="module")
 def in_proj_weights(model_dir):
     return load_weights(model_dir, "expert.action_in_proj.")
-
-
-@pytest.fixture(scope="module")
-def out_proj_weights(model_dir):
-    return load_weights(model_dir, "expert.action_out_proj.")
-
-
-def _tt_action(device, cfg, expert_weights, in_proj_weights, out_proj_weights):
-    expert = TtExpert(cfg.expert, device=device)
-    expert.load_torch_state_dict(TtExpert.convert_state(expert_weights))
-    in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
-    in_proj.load_torch_state_dict(TtActionInProj.convert_state(in_proj_weights))
-    out_proj = TtActionOutProj(cfg.expert.hidden, cfg.action.action_dim, device=device)
-    out_proj.load_torch_state_dict(out_proj_weights)
-    return expert, in_proj, out_proj
 
 
 def test_in_proj(device, cfg, weights, in_proj_weights):
@@ -81,14 +59,14 @@ def checkpoint_only(weights):
 
 
 @pytest.mark.timeout(1500)
-def test_velocity_every_step(device, cfg, expert_setup, expert_weights, in_proj_weights, out_proj_weights, official):
+def test_velocity_every_step(device, cfg, expert_setup, official):
     """The TT velocity at each official Euler step's input, so a step's error cannot carry into the next."""
     cache, frame, prefix_len = expert_setup
-    expert, in_proj, out_proj = _tt_action(device, cfg, expert_weights, in_proj_weights, out_proj_weights)
+    path = TtActionPath.from_checkpoint(cfg, device=device)
     velocities = []
     for step, (x, t) in enumerate(zip(official["flow_x"], official["flow_t"])):
         golden = official["flow_v"][step][:1]
-        v = action_velocity_tt(expert, in_proj, out_proj, cache=cache, frame=frame, x=x[:1], t=t[:1], acfg=cfg.action)
+        v = path.forward(x[:1], t[:1], cache=cache, frame=frame)
         logger.info(f"{prefix_len}-row prefix, step {step}: velocity PCC {pcc(golden, v) * 100:.4f} %")
         velocities.append(v)
     # Every step is measured and logged before the first failing one stops the test.
@@ -104,9 +82,6 @@ def test_actions_10_steps(
     cfg,
     sample_inputs,
     expert_setup,
-    expert_weights,
-    in_proj_weights,
-    out_proj_weights,
     official,
 ):
     inputs = sample_inputs
@@ -115,8 +90,7 @@ def test_actions_10_steps(
     noise = official["flow_x"][0][:1]
     golden = official["actions"][:1]
 
-    expert, in_proj, out_proj = _tt_action(device, cfg, expert_weights, in_proj_weights, out_proj_weights)
-    actions = sample_actions_tt(expert, in_proj, out_proj, cache=cache, frame=frame, noise=noise, acfg=acfg)
+    actions = TtActionPath.from_checkpoint(cfg, device=device).sample(noise, cache=cache, frame=frame)
 
     delta = (actions - golden).abs().amax(dim=(0, 1))
     golden_xyz, _ = action_to_traj(golden, inputs.ego_history_xyz, inputs.ego_history_rot, acfg)

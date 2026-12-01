@@ -20,13 +20,12 @@ from models.experimental.alpamayo2_edge.common.action import action_to_traj
 from models.experimental.alpamayo2_edge.common.config import Alpamayo2EdgeConfig, load_config, resolve_model_dir
 from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
-from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tt.action import TtActionInProj, TtActionOutProj, sample_actions_tt
-from models.experimental.alpamayo2_edge.tt.expert import TtExpert, make_expert_frame
+from models.experimental.alpamayo2_edge.tt.action import TtActionPath
+from models.experimental.alpamayo2_edge.tt.expert import make_expert_frame
 from models.experimental.alpamayo2_edge.tt.generate import CotResult, check_generation_args, generate_cot
 from models.experimental.alpamayo2_edge.tt.model_config import LM_HEAD_DTYPE
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, TtLanguageModel
-from models.experimental.alpamayo2_edge.tt.vision import POS_EMBED_KEY, PosEmbedCache, TtVisionTower, vision_cu_seqlens
+from models.experimental.alpamayo2_edge.tt.vision import PosEmbedCache, TtVisionTower, vision_cu_seqlens
 from models.tt_dit.utils import tensor
 
 
@@ -60,18 +59,14 @@ class Alpamayo2EdgeTT:
         vision: TtVisionTower,
         pos_embeds: PosEmbedCache,
         lm: TtLanguageModel,
-        expert: TtExpert,
-        action_in_proj: TtActionInProj,
-        action_out_proj: TtActionOutProj,
+        action: TtActionPath,
     ) -> None:
         self.cfg = cfg
         self.device = lm.device
         self.vision = vision
         self.pos_embeds = pos_embeds
         self.lm = lm
-        self.expert = expert
-        self.action_in_proj = action_in_proj
-        self.action_out_proj = action_out_proj
+        self.action = action
 
     @classmethod
     def from_pretrained(
@@ -89,36 +84,12 @@ class Alpamayo2EdgeTT:
         """
         if cfg is None:
             cfg = load_config(resolve_model_dir())
-        md = cfg.model_dir
-
-        visual = load_weights(md, "vlm.model.visual.")
-        vision = TtVisionTower(cfg.vision, cfg.projector, device=device)
-        vision.load_torch_state_dict(TtVisionTower.convert_state(visual, load_weights(md, "vlm.model.projector.")))
-        pos_embeds = PosEmbedCache(visual[POS_EMBED_KEY], merge=cfg.vision.merge, device=device)
-        del visual
-
-        lm = TtLanguageModel(TtLanguageModel.config_from(cfg.text), device=device, lm_head_dtype=lm_head_dtype)
-        lm.load_torch_state_dict(
-            TtLanguageModel.convert_state(
-                load_weights(md, "vlm.model.language_model."), load_weights(md, "vlm.lm_head.")
-            )
-        )
-
-        expert = TtExpert(cfg.expert, device=device)
-        expert.load_torch_state_dict(TtExpert.convert_state(load_weights(md, "expert.expert.")))
-        in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
-        in_proj.load_torch_state_dict(TtActionInProj.convert_state(load_weights(md, "expert.action_in_proj.")))
-        out_proj = TtActionOutProj(cfg.expert.hidden, cfg.action.action_dim, device=device)
-        out_proj.load_torch_state_dict(load_weights(md, "expert.action_out_proj."))
-
         return cls(
             cfg,
-            vision=vision,
-            pos_embeds=pos_embeds,
-            lm=lm,
-            expert=expert,
-            action_in_proj=in_proj,
-            action_out_proj=out_proj,
+            vision=TtVisionTower.from_checkpoint(cfg, device=device),
+            pos_embeds=PosEmbedCache.from_checkpoint(cfg, device=device),
+            lm=TtLanguageModel.from_checkpoint(cfg, device=device, lm_head_dtype=lm_head_dtype),
+            action=TtActionPath.from_checkpoint(cfg, device=device),
         )
 
     def encode_images(self, inp: ModelInputs) -> ttnn.Tensor:
@@ -187,15 +158,7 @@ class Alpamayo2EdgeTT:
         mark = time.perf_counter()
         try:
             frame = make_expert_frame(cot, inp, ecfg=self.cfg.expert, n_waypoints=acfg.n_waypoints, device=self.device)
-            actions = sample_actions_tt(
-                self.expert,
-                self.action_in_proj,
-                self.action_out_proj,
-                cache=cot.cache,
-                frame=frame,
-                noise=noise,
-                acfg=acfg,
-            )
+            actions = self.action.sample(noise, cache=cot.cache, frame=frame)
         finally:
             cot.cache.deallocate()
             cot.cache = None

@@ -9,13 +9,16 @@ The blocks are tt_dit `Qwen3VlVisionBlock`s. SigLIP2 has no rotary embedding, so
 (`rope_permute_qk`) is the same on q and k, so q.k is unchanged.
 """
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 
 import torch
 import torch.nn.functional as F
 
 import ttnn
-from models.experimental.alpamayo2_edge.common.config import ProjectorConfig, VisionConfig
+from models.experimental.alpamayo2_edge.common.config import Alpamayo2EdgeConfig, ProjectorConfig, VisionConfig
+from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tt.common import drop_unbuilt_layers, round_up
 from models.experimental.alpamayo2_edge.tt.model_config import PROJECTOR_WEIGHT_DTYPE
 from models.tt_dit.encoders.qwen3vl.vision_qwen3vl import Qwen3VlVisionBlock, Qwen3VlVisionPatchMerger
@@ -73,6 +76,11 @@ class PosEmbedCache:
         self._merge = merge
         self._device = device
         self._cache: dict[tuple, ttnn.Tensor] = {}
+
+    @classmethod
+    def from_checkpoint(cls, cfg: Alpamayo2EdgeConfig, *, device: ttnn.Device) -> PosEmbedCache:
+        table = load_weights(cfg.model_dir, "vlm.model.visual." + POS_EMBED_KEY.removesuffix("weight"))["weight"]
+        return cls(table, merge=cfg.vision.merge, device=device)
 
     def get(self, grid_thw: torch.Tensor) -> ttnn.Tensor:
         key = tuple(map(tuple, grid_thw.tolist()))
@@ -184,6 +192,13 @@ class TtVisionTower(Module):
                     [visual[f"{prefix}{proj}_proj.{kind}"] for proj in ("q", "k", "v")], dim=0
                 )
         return out
+
+    @classmethod
+    def from_checkpoint(cls, cfg: Alpamayo2EdgeConfig, *, device: ttnn.Device) -> TtVisionTower:
+        tower = cls(cfg.vision, cfg.projector, device=device)
+        visual = load_weights(cfg.model_dir, "vlm.model.visual.")
+        tower.load_torch_state_dict(cls.convert_state(visual, load_weights(cfg.model_dir, "vlm.model.projector.")))
+        return tower
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         super()._prepare_torch_state(state)
