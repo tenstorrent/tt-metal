@@ -93,10 +93,15 @@ class TTMLRolloutSampler(RolloutSampler):
         self._mesh_device: Any = ttml.autograd.AutoContext.get_instance().get_device()
         self._batch_layout = batch_layout or resolve_batch_layout()
 
+        mesh = ttml.maybe_mesh()
+        has_tp = mesh is not None and mesh.has_axis("tp") and mesh.axis_size("tp") > 1
+        self._tp_axis: Optional[int] = mesh.axis_index("tp") if has_tp else None
+        tp_size = mesh.axis_size("tp") if has_tp else 1
+
         cfg = self._model.config
         self._num_layers = cfg.num_hidden_layers
         self._max_seq_len = cfg.max_position_embeddings
-        self._num_kv_groups = cfg.num_key_value_heads if self._kind == "llama" else None
+        self._num_kv_groups = cfg.num_key_value_heads // tp_size if self._kind == "llama" else None
         self._decode_query_rows = TILE_SIZE if self._kind == "llama" else 1
         self._head_dim = cfg.hidden_size // cfg.num_attention_heads if self._kind == "llama" else None
 
@@ -171,6 +176,12 @@ class TTMLRolloutSampler(RolloutSampler):
         self._kv_cache = Qwen3KVCache(self._num_layers, self._max_seq_len)
         self._kv_cache_B = B_local
         return self._kv_cache
+
+    def _full_vocab(self, logits: Any) -> Any:
+        """``logits`` over the whole vocab: with TP, the LM head leaves each device its vocab shard."""
+        if self._tp_axis is None:
+            return logits
+        return ttml.ops.distributed.all_gather(logits, 3, cluster_axis=self._tp_axis)
 
     def _forward(self, x: Any, mask: Any, kv: Any, new_tokens: int, unpadded_token_positions: Any = None) -> Any:
         """Call the model with the right kwarg for its KV interface."""
@@ -351,7 +362,7 @@ class TTMLRolloutSampler(RolloutSampler):
             tokens_2d = ttml.ops.reshape.reshape(tokens_t, [bl, s])
             if temperature > 0 and temperature != 1.0:
                 logits_t = logits_t * (1.0 / temperature)
-            nlog = ttml.ops.loss.cross_entropy_loss(logits_t, tokens_2d, ttml.ops.ReduceType.NONE)
+            nlog = ttml.parallel.cross_entropy_loss(logits_t, tokens_2d, ttml.ops.ReduceType.NONE)
             return ttml.ops.reshape.reshape(nlog, [bl, s])
 
         def gather_to_host(t: "ttnn.Tensor", shape: Tuple[int, ...], dtype: "torch.dtype") -> np.ndarray:
@@ -393,13 +404,15 @@ class TTMLRolloutSampler(RolloutSampler):
                 # Qwen3's prefill uses the fused SDPA, which treats None as causal.
                 prefill_mask = build_causal_mask(prefill_width, device=True) if self._kind == "llama" else None
                 logits = self._forward(input_tensor, prefill_mask, kv, new_tokens=cache_advance)
+                full_logits = self._full_vocab(logits)
                 # Checkpoint rows past the tokenizer decode to nothing; keep the sampler off them.
-                num_tokens, width = len(self._tokenizer), logits.shape()[-1]
+                num_tokens, width = len(self._tokenizer), full_logits.shape()[-1]
                 if self._kind == "llama" and num_tokens < width:
                     logits_mask = build_logits_mask(num_tokens, width, logits.get_value().dtype)
 
                 prefill_seed = int(np.random.randint(low=1, high=int(1e7)))
-                sampled_full = ttml.ops.sample.sample_op(logits, temperature, prefill_seed, logits_mask, seed_axes)
+                sampled_full = ttml.ops.sample.sample_op(full_logits, temperature, prefill_seed, logits_mask, seed_axes)
+                del full_logits
                 nlog_full = nlog_probs(logits, sampled_full)
 
                 sampled_host = gather_to_host(sampled_full.get_value(), (B, prefill_width), torch.int32)
@@ -448,7 +461,9 @@ class TTMLRolloutSampler(RolloutSampler):
                     )
 
                     step_seed = int(np.random.randint(low=1, high=int(1e7)))
-                    sampled = ttml.ops.sample.sample_op(logits, temperature, step_seed, logits_mask, seed_axes)
+                    sampled = ttml.ops.sample.sample_op(
+                        self._full_vocab(logits), temperature, step_seed, logits_mask, seed_axes
+                    )
                     nlog_2d = nlog_probs(logits, sampled)
 
                     # The real predicted-next-token is at query row 0 for both
