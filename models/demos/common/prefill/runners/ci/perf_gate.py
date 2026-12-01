@@ -22,6 +22,16 @@ def fail(msg):
         print(f"::error title=Prefill perf gate::{escaped}")
 
 
+def fail_deterministic(msg):
+    """fail() for a verdict a re-run of the same commit would repeat; also tells CI auto-retry to skip it."""
+    fail(msg)
+    try:
+        from models.common.ci_failure import record_deterministic_failure
+    except ImportError:  # run outside the repo's PYTHONPATH; only the auto-retry skip is lost
+        return
+    record_deterministic_failure(msg)
+
+
 def power_class():
     """This host's power class: 14kw, 8kw, or unknown when tt-smi cannot report the TDP (no tt-smi here,
     or it timed out). An unreadable TDP is not evidence of a low-power host."""
@@ -34,6 +44,15 @@ def power_class():
     cls = "unknown" if not isinstance(tdp, int) else "14kw" if tdp >= 130 else "8kw"
     print(f"perf baseline: TDP_LIMIT_MAX={tdp} -> {cls} (14kw needs >= 130 W)", file=sys.stderr)
     return cls
+
+
+def probe_tokens(label):
+    """Tokens a probe label stands for ("@5k" -> 5 * 1024, "@1M" -> 1048576, "@123" -> 123); -1 if unparsable."""
+    scale = {"k": 1024, "M": 1048576}.get(label[-1:], 1)
+    try:
+        return int(label[1 : -1 if scale > 1 else None]) * scale
+    except ValueError:
+        return -1
 
 
 class GateError(Exception):
@@ -86,19 +105,21 @@ def check(rec, path, label, metric, expected, margin):
     if value < lo or value > hi:
         faster = (value > hi) == higher_is_better
         hint = "; faster than the baseline, update the configured baseline in this change" if faster else ""
-        fail(f"{name} GATE FAIL: {value:{fmt}} outside [{lo:{fmt}}, {hi:{fmt}}]{hint}")
+        fail_deterministic(f"{name} GATE FAIL: {value:{fmt}} outside [{lo:{fmt}}, {hi:{fmt}}]{hint}")
         return False, [label, f"{name} ({unit})", f"{value:{fmt}}", band, "FAIL (faster)" if faster else "FAIL"]
     print(f"{name} GATE PASS")
     return True, [label, f"{name} ({unit})", f"{value:{fmt}}", band, "PASS"]
 
 
-def publish_verdicts(perf_json, rows):
-    """Write the gate table to PREFILL_SUMMARIES/perf/<run>_gate.md, which CI adds to the job summary."""
+def publish_verdicts(perf_json, rows, about=""):
+    """Write the gate table to PREFILL_SUMMARIES/perf/<run>_gate.md, which CI adds to the job summary. `about` names
+    what ran and the baseline it is held to, above the table."""
     root = os.environ.get("PREFILL_SUMMARIES")
     if not root or not rows:
         return
     run = os.path.splitext(os.path.basename(perf_json))[0]
-    table = ["| probe | metric | measured | expected | verdict |", "|---|---|---|---|---|"]
+    table = [about, ""] if about else []
+    table += ["| probe | metric | measured | expected | verdict |", "|---|---|---|---|---|"]
     table += ["| " + " | ".join(row) + " |" for row in rows]
     try:
         out = os.path.join(root, "perf")
@@ -156,15 +177,23 @@ def main():
         return 1
 
     if baselines is None:
+        # No baseline's deepest probe to check depth against: the whole request must have retired, or a run cut short
+        # would report a shallow rate and pass.
+        expected, measured = rec.get("expected_chunks", 0), rec.get("num_chunks", 0)
+        if expected and measured < expected:
+            fail(f"TPS GATE FAIL: {measured} of the request's {expected} chunks retired; the run did not finish")
+            return 1
         print(f"TPS: {probes[label]:,.0f} tok/s {label} (no PREFILL_EXPECTED_TPS set -- reporting, not gating)")
         return 0
 
     gated = [probe for probe, _ in baselines if probe is not None]
     if gated and label not in gated:
-        fail(
-            f"TPS GATE FAIL: baseline covers {', '.join(gated)} but the deepest probe is {label}; "
-            f"the context length changed, so re-measure and update perf_baselines.json"
-        )
+        msg = f"TPS GATE FAIL: baseline covers {', '.join(gated)} but the deepest probe is {label}"
+        if probe_tokens(label) > max(map(probe_tokens, gated)):
+            fail_deterministic(f"{msg}; the context length changed, so re-measure and update perf_baselines.json")
+        else:
+            # Shallower than the baseline: as likely a lost deep sample as a shorter context, so retryable.
+            fail(f"{msg}; the deeper probes were not measured or the context length shrank")
         return 1
 
     results = [
@@ -172,7 +201,12 @@ def main():
         for probe, baseline in baselines
         for metric, (expected, margin) in baseline.items()
     ]
-    publish_verdicts(args.perf_json, [row for _, row in results])
+    if args.expected_tps:
+        held_to = "explicit PREFILL_EXPECTED_TPS"
+    else:
+        held_to = f"baseline {args.model}/{args.config}" + (f" on the {args.power} power class" if args.power else "")
+    about = f"run: {rec['setup']}; {held_to}" if rec.get("setup") else held_to
+    publish_verdicts(args.perf_json, [row for _, row in results], about)
     return 0 if all(ok for ok, _ in results) else 1
 
 

@@ -124,21 +124,15 @@ def _pack_value(value: torch.Tensor) -> torch.Tensor:
     return value.reshape(B, S, H * D).contiguous()
 
 
-def _per_head_stride_supported(num_heads: int, head_dim: int) -> bool:
-    """Can the writer place this many heads side by side in one output page?
+def _packed_value_fits_dram(num_heads, head_dim):
+    """Does the op accept packed value (B, S, H*D) with these heads in DRAM?
 
-    The output is (B, Q, H*D) and the writer emits head h as a D*2-byte NoC
-    write at byte offset h*D*2 inside query (b, q)'s page, so that stride must
-    satisfy the device's DRAM alignment as soon as there is more than one head.
-    D=16 gives a 32-byte stride: legal on a 32-byte-aligned target, rejected on
-    a 64-byte one (Blackhole). D=32 and up are unconstrained everywhere.
-
-    See test_fused_msda_rejects_unaligned_per_head_stride, which pins the
-    rejection itself; this helper only tells the sweep what to expect.
+    Head h is read at byte offset h*D*2 inside one (b, s) page, so with more than one
+    head that offset must be a multiple of the DRAM alignment: on Blackhole (64 B) every
+    D % 32 == 16 is refused. test_fused_msda_rejects_unaligned_packed_value_heads pins
+    the refusal; this helper only tells the other tests where value can go.
     """
-    if num_heads == 1:
-        return True
-    return (head_dim * 2) % ttnn.device.get_dram_alignment() == 0
+    return num_heads == 1 or (head_dim * 2) % ttnn.device.get_dram_alignment() == 0
 
 
 def _num_valid_queries_case(B, Q, H, seed, packed=True, D=32, ref_fp32=False):
@@ -246,7 +240,7 @@ def _case_to_device(tensors, device, ref_fp32=False, memory="dram"):
     ]
 
 
-def _host_list_msda(tensors, spatial_shapes, counts, Q, memory_config=None):
+def _host_list_msda(tensors, spatial_shapes, counts, Q, memory_config=None, value_layout="auto"):
     """The host-list path on the given device tensors, the tensor path's exact expectation."""
     value_t, ref_t, off_t, attn_t = tensors
     out = ttnn.experimental.fused_msda_from_offsets(
@@ -258,8 +252,15 @@ def _host_list_msda(tensors, spatial_shapes, counts, Q, memory_config=None):
         reference_mode="pillar",
         memory_config=memory_config,
         num_valid_queries=[min(n, Q) for n in counts],
+        value_layout=value_layout,
     )
     return ttnn.to_torch(out).to(torch.float32)
+
+
+def _head_major_from_packed(value: torch.Tensor, num_heads: int) -> torch.Tensor:
+    """Packed (B, S, H*D) -> head-major (B, H, ceil(S/32), 32*D)."""
+    B, S, HD = value.shape
+    return _head_major_value(value.reshape(B, S, num_heads, HD // num_heads))
 
 
 def _assert_rows_match(reference, expected, got, counts, Q):
@@ -275,8 +276,8 @@ def _assert_rows_match(reference, expected, got, counts, Q):
 # The host-list test's shapes, plus counts above Q, which the host list rejects and the kernels
 # clamp to Q, and a batch with no valid query. D = 48 takes the reader-only scatter, D = 32 the
 # row-major staging (split between reader and writer on Blackhole); float32 reference points
-# change the reader's defines and, packed, the tiled geometry's reference tile. D = 48 runs in
-# L1: its 96-byte head stick is not DRAM-aligned on every architecture.
+# change the reader's defines and, packed, the tiled geometry's reference tile. D = 48's value
+# runs in L1: its 96-byte head stick is not DRAM-aligned on every architecture.
 SMALL_COUNTS = (3, 70, 2, ([70, 33, 1], [5, 64, 69], [0, 71, 40]))
 LARGE_COUNTS = (2, 300, 8, ([300, 129], [17, 288], [1000, 0]))
 
@@ -304,7 +305,8 @@ def test_fused_msda_v2_num_valid_queries_tensor_matches_host_list(device, B, Q, 
     """
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
-    memory = "dram" if _per_head_stride_supported(H, D) else "l1"
+    # _num_valid_queries_case always packs value.
+    memory = "dram" if _packed_value_fits_dram(H, D) else "l1"
     calls = []
     for seed, num_valid in enumerate(counts):
         tensors, spatial_shapes, reference = _num_valid_queries_case(
@@ -320,7 +322,9 @@ def test_fused_msda_v2_num_valid_queries_tensor_matches_host_list(device, B, Q, 
         )
     assert len({counts_t.buffer_address() for _, counts_t, _, _ in calls}) == len(calls)
 
-    memory_config = ttnn.L1_MEMORY_CONFIG if memory == "l1" else None
+    # The output goes to DRAM whatever value's placement: its half-row writes need only the NoC
+    # write alignment, so large-d48 also writes a half with no partner into DRAM.
+    memory_config = ttnn.DRAM_MEMORY_CONFIG
     for inputs, counts_t, num_valid, reference in calls:
         out = ttnn.experimental.fused_msda_from_offsets(
             *inputs,
@@ -335,9 +339,40 @@ def test_fused_msda_v2_num_valid_queries_tensor_matches_host_list(device, B, Q, 
     assert device.num_program_cache_entries() == 2
 
 
-@pytest.mark.parametrize("device_params", [{"trace_region_size": 200000}], indirect=True)
+@pytest.mark.parametrize("memory", ["dram", "l1"])
 @pytest.mark.parametrize("packed", [True, False], ids=["packed", "unpacked"])
-def test_fused_msda_v2_num_valid_queries_tensor_follows_counts_in_trace(device, packed):
+@pytest.mark.parametrize("B,Q,H,counts", [SMALL_COUNTS, LARGE_COUNTS], ids=["small", "large"])
+def test_fused_msda_v2_head_major_value_with_num_valid_queries_tensor(device, B, Q, H, counts, packed, memory):
+    """Head-major value under device counts matches packed value under the same counts, bit for bit.
+
+    Spatial cross-attention runs this combination: the counts pick each core's tiles at run
+    time, including counts above Q and a batch with none, and the gather, split between reader
+    and writer on Blackhole, pair-reads head-major value for exactly those rows.
+    """
+    for seed, num_valid in enumerate(counts):
+        tensors, spatial_shapes, reference = _num_valid_queries_case(B, Q, H, seed=seed, packed=packed)
+        packed_value_t, *rest = _case_to_device(tensors, device, memory=memory)
+        head_major_t = _to_device_in(_head_major_from_packed(tensors[0], H), device, memory)
+        counts_t = _counts_tensor(num_valid, device)
+
+        def run(value_t, value_layout):
+            out = ttnn.experimental.fused_msda_from_offsets(
+                value_t,
+                *rest,
+                spatial_shapes,
+                reference_mode="pillar",
+                num_valid_queries_tensor=counts_t,
+                value_layout=value_layout,
+            )
+            return ttnn.to_torch(out).to(torch.float32)
+
+        _assert_rows_match(reference, run(packed_value_t, "auto"), run(head_major_t, "head_major"), num_valid, Q)
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 200000}], indirect=True)
+@pytest.mark.parametrize("value_layout", ["auto", "head_major"])
+@pytest.mark.parametrize("packed", [True, False], ids=["packed", "unpacked"])
+def test_fused_msda_v2_num_valid_queries_tensor_follows_counts_in_trace(device, packed, value_layout):
     """A trace captured with one set of counts computes the counts written before each replay.
 
     The first replays raise a count above the captured one, so a trace that kept the captured
@@ -345,14 +380,23 @@ def test_fused_msda_v2_num_valid_queries_tensor_follows_counts_in_trace(device, 
     which the host list cannot express, and must still complete.
     """
     B, Q, H = 2, 300, 8
+
+    def laid_out(host_tensors):
+        value, *rest = host_tensors
+        return (value if value_layout == "auto" else _head_major_from_packed(value, H), *rest)
+
     captured, *replayed = ([40, 129], [300, 129], [17, 288], [1000, 2], [0, 0])
     tensors, spatial_shapes, _ = _num_valid_queries_case(B, Q, H, seed=0, packed=packed)
-    inputs = _case_to_device(tensors, device)
+    inputs = _case_to_device(laid_out(tensors), device)
     counts_t = _counts_tensor(captured, device)
 
     def run():
         return ttnn.experimental.fused_msda_from_offsets(
-            *inputs, spatial_shapes, reference_mode="pillar", num_valid_queries_tensor=counts_t
+            *inputs,
+            spatial_shapes,
+            reference_mode="pillar",
+            num_valid_queries_tensor=counts_t,
+            value_layout=value_layout,
         )
 
     run()  # compile outside the capture
@@ -362,7 +406,7 @@ def test_fused_msda_v2_num_valid_queries_tensor_follows_counts_in_trace(device, 
     try:
         for seed, num_valid in enumerate(replayed, start=1):
             host_tensors, _, reference = _num_valid_queries_case(B, Q, H, seed=seed, packed=packed)
-            for host, dev in zip(host_tensors, inputs):
+            for host, dev in zip(laid_out(host_tensors), inputs):
                 ttnn.copy_host_to_device_tensor(
                     ttnn.from_torch(host.to(torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT), dev
                 )
@@ -371,7 +415,8 @@ def test_fused_msda_v2_num_valid_queries_tensor_follows_counts_in_trace(device, 
             if not any(num_valid):
                 continue
             got = ttnn.to_torch(out).to(torch.float32)
-            _assert_rows_match(reference, _host_list_msda(inputs, spatial_shapes, num_valid, Q), got, num_valid, Q)
+            expected = _host_list_msda(inputs, spatial_shapes, num_valid, Q, value_layout=value_layout)
+            _assert_rows_match(reference, expected, got, num_valid, Q)
     finally:
         ttnn.release_trace(device, trace_id)
 
@@ -489,9 +534,10 @@ _V1_ONE_LEVEL = [(10, 10)]
 _V1_FOUR_LEVELS = [(16, 20), (8, 10), (4, 5), (2, 3)]
 
 
-# Pairwise cover of the boundary values, not the full product. H=8 with D=16
-# is omitted: that per-head stride is rejected by
-# test_fused_msda_rejects_unaligned_per_head_stride.
+# Pairwise cover of the boundary values, not the full product. Value is in DRAM
+# (from_torch's default) and the output follows it. H=8 with D=16 puts output heads 32 B apart,
+# a multiple of every architecture's NoC write alignment; value is canonical,
+# one page per head, so no read starts inside a page.
 @pytest.mark.parametrize(
     "B,Q,H,spatial_shapes,P,D,align_corners",
     [
@@ -511,16 +557,12 @@ _V1_FOUR_LEVELS = [(16, 20), (8, 10), (4, 5), (2, 3)]
         (1, 256, 1, _V1_ONE_LEVEL, 4, 16, False),
         (1, 32, 1, _V1_ONE_LEVEL, 1, 64, False),
         (1, 1, 8, _V1_ONE_LEVEL, 1, 32, False),
+        (1, 33, 8, _V1_FOUR_LEVELS, 4, 16, True),
+        (2, 31, 8, _V1_ONE_LEVEL, 8, 16, False),
     ],
 )
 def test_fused_msda_v1(device, B, Q, H, spatial_shapes, P, D, align_corners):
     L = len(spatial_shapes)
-    if not _per_head_stride_supported(H, D):
-        pytest.skip(
-            f"head_dim {D} gives a {D * 2}-byte per-head output stride, which this device's "
-            f"{ttnn.device.get_dram_alignment()}-byte DRAM alignment does not allow with H={H}"
-        )
-
     value, loc, attn = _random_case(B, Q, H, L, P, D, spatial_shapes)
     ref = _msda_reference(value, loc, attn, spatial_shapes, align_corners=align_corners)
 
@@ -535,6 +577,38 @@ def test_fused_msda_v1(device, B, Q, H, spatial_shapes, P, D, align_corners):
 
     assert list(got.shape) == [B, Q, H * D]
     _assert_close(ref, got)
+
+
+@pytest.mark.parametrize("value_memory", ["dram", "l1"])
+@pytest.mark.parametrize(
+    "Q,H,D",
+    [(33, 1, 16), (33, 8, 16), (49, 2, 48), (17, 1, 48), (33, 8, 32), (17, 4, 64)],
+    ids=["d16_h1", "d16_h8", "d48_h2", "d48_h1", "d32_h8", "d64_h4"],
+)
+def test_fused_msda_output_placement(device, value_memory, Q, H, D):
+    """The writer sends every 16-value half of a tile row straight to its byte
+    offset in the output page, so only the output buffer's NoC write alignment
+    constrains where they land, whatever value's placement. D=16 and D=48 end on a half with no partner, D=64 spans two
+    d-tiles, and Q leaves a tail block. L1 and DRAM output of the same inputs
+    must be bit-identical: the writer only moves bytes.
+    """
+    spatial_shapes = _V1_FOUR_LEVELS
+    L, P = len(spatial_shapes), 4
+    value, loc, attn = _random_case(1, Q, H, L, P, D, spatial_shapes)
+    ref = _msda_reference(value, loc, attn, spatial_shapes)
+
+    value_t = _to_device_in(value, device, value_memory)
+    loc_t = _to_device(loc, device)
+    attn_t = _to_device(attn, device)
+    outputs = {}
+    for output_memory, memory_config in (("l1", ttnn.L1_MEMORY_CONFIG), ("dram", ttnn.DRAM_MEMORY_CONFIG)):
+        out = ttnn.experimental.fused_msda(value_t, loc_t, attn_t, spatial_shapes, memory_config=memory_config)
+        assert out.memory_config().buffer_type == memory_config.buffer_type
+        outputs[output_memory] = ttnn.to_torch(out).to(torch.float32)
+        assert list(outputs[output_memory].shape) == [1, Q, H * D]
+        _assert_close(ref, outputs[output_memory])
+
+    torch.testing.assert_close(outputs["l1"], outputs["dram"], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("B,Q,H,L,P,D", [(1, 64, 2, 2, 4, 32)])
@@ -569,8 +643,10 @@ def test_fused_msda_v1_packed_equivalence(device, B, Q, H, L, P, D):
         # More (batch, head, query-block) units than cores, so every core runs
         # several blocks of the split gather back to back at D = 64.
         (2, 900, 8, 4, 4, 64, [(16, 20), (8, 10), (4, 5), (2, 3)]),
+        # Heads 32 B apart inside a value page, read by the tile-scatter gather.
+        (1, 33, 8, 2, 4, 16, [(12, 9), (6, 5)]),
     ],
-    ids=["small_d32", "multiblock_d64"],
+    ids=["small_d32", "multiblock_d64", "small_d16"],
 )
 def test_fused_msda_v1_packed_value_equivalence(device, B, Q, H, L, P, D, spatial_shapes, memory):
     """Packed rank-3 value (B, S, H*D) must match canonical (B, S, H, D) exactly.
@@ -579,6 +655,11 @@ def test_fused_msda_v1_packed_value_equivalence(device, B, Q, H, L, P, D, spatia
     offset) addressing of every gathering RISC differ. A mismatch is an
     addressing bug, not bf16 rounding.
     """
+    if memory == "dram" and not _packed_value_fits_dram(H, D):
+        pytest.skip(
+            f"packed value with {D * 2} B heads in DRAM is rejected on this device "
+            f"(test_fused_msda_rejects_unaligned_packed_value_heads)"
+        )
     value, loc, attn = _random_case(B, Q, H, L, P, D, spatial_shapes)
 
     loc_t = _to_device(_pack_locations(loc), device)
@@ -1093,6 +1174,89 @@ def test_fused_msda_v1_v2_equivalence(device, reference_mode, R, Q, packed, alig
     _assert_close(_msda_reference(value, loc, attn, spatial_shapes, align_corners=align_corners), v2, pcc=0.99)
 
 
+# BEVFormer's spatial cross-attention (L*P*2 = 64 values, 128 B per head) and temporal
+# self-attention with its two BEV maps as two levels in "level" mode (L*P*2 = 16 values, 32 B per
+# head: below Blackhole's 64 B DRAM alignment, so L1).
+@pytest.mark.parametrize(
+    "H, L, P, R, spatial_shapes, reference_mode, memory",
+    [
+        (8, 4, 8, 4, [(29, 50), (15, 25), (8, 13), (4, 7)], "pillar", "dram"),
+        (8, 4, 8, 4, [(29, 50), (15, 25), (8, 13), (4, 7)], "pillar", "l1"),
+        (8, 2, 4, 2, [(50, 50), (50, 50)], "level", "l1"),
+    ],
+    ids=["sca_dram", "sca_l1", "tsa_l1"],
+)
+def test_fused_msda_v2_heads_packed_offsets(device, H, L, P, R, spatial_shapes, reference_mode, memory):
+    """(B, Q, H*L*P*2) offsets, a Linear's output as is, must match (B, Q, H, L*P*2) exactly."""
+    B, Q, D = 1, 96, 32
+    S = sum(h * w for h, w in spatial_shapes)
+    torch.manual_seed(0)
+    value = _bf16(torch.randn(B, S, H * D))
+    ref_pts = _bf16(torch.rand(B, Q, R, 2))
+    offsets = _bf16(torch.randn(B, Q, H, L * P * 2) * 2.0)
+    attn = _bf16(torch.softmax(torch.randn(B, Q, H, L * P), dim=-1))
+
+    def run(offsets_t):
+        return ttnn.to_torch(
+            ttnn.experimental.fused_msda_from_offsets(
+                _to_device(value, device),
+                _to_device(ref_pts, device),
+                offsets_t,
+                _to_device(attn, device),
+                spatial_shapes,
+                reference_mode=reference_mode,
+            )
+        )
+
+    per_head = run(_to_device_in(offsets, device, memory))
+    heads_packed = run(_to_device_in(offsets.reshape(B, Q, H * L * P * 2), device, memory))
+    torch.testing.assert_close(per_head, heads_packed, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("memory", ["dram", "l1"])
+def test_fused_msda_v1_heads_packed_locations(device, memory):
+    """V1 shares the staging: (B, Q, H*L*P*2) locations must match (B, Q, H, L*P*2) exactly, and each
+    form keeps a program cache entry of its own."""
+    spatial_shapes = [(29, 50), (15, 25), (8, 13), (4, 7)]
+    B, Q, H, L, P, D = 2, 64, 8, 4, 8, 32
+    S = sum(h * w for h, w in spatial_shapes)
+    torch.manual_seed(0)
+    value = _bf16(torch.randn(B, S, H * D))
+    loc = _bf16(torch.rand(B, Q, H, L * P * 2))
+    attn = _bf16(torch.softmax(torch.randn(B, Q, H, L * P), dim=-1))
+
+    def run(loc_t):
+        return ttnn.to_torch(
+            ttnn.experimental.fused_msda(_to_device(value, device), loc_t, _to_device(attn, device), spatial_shapes)
+        )
+
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    per_head = run(_to_device_in(loc, device, memory))
+    entries = device.num_program_cache_entries()
+    heads_packed = run(_to_device_in(loc.reshape(B, Q, H * L * P * 2), device, memory))
+    torch.testing.assert_close(per_head, heads_packed, rtol=0, atol=0)
+    assert device.num_program_cache_entries() == entries + 1
+    entries = device.num_program_cache_entries()
+    torch.testing.assert_close(run(_to_device_in(loc.reshape(B, Q, H * L * P * 2), device, memory)), heads_packed)
+    assert device.num_program_cache_entries() == entries
+
+
+def test_fused_msda_v2_heads_packed_offsets_rejects_unaligned_heads(device, expect_error):
+    """16 B per head is below DRAM's alignment: the reader could not address a head's stick."""
+    B, Q, H, L, P, D = 1, 32, 16, 1, 4, 32
+    spatial_shapes = [(50, 50)]
+    with expect_error(RuntimeError, "heads-packed sampling_offsets"):
+        ttnn.experimental.fused_msda_from_offsets(
+            _to_device(torch.zeros(B, 2500, H * D), device),
+            _to_device(torch.zeros(B, Q, 1, 2), device),
+            _to_device_in(torch.zeros(B, Q, H * L * P * 2), device, "dram"),
+            _to_device(torch.zeros(B, Q, H, L * P), device),
+            spatial_shapes,
+            reference_mode="pillar",
+        )
+
+
 def test_fused_msda_v2_bevformer_pillar_shape(device):
     """BEVFormer spatial cross-attention in pillar mode: 4 z-anchors per BEV query."""
     spatial_shapes = [(29, 50), (15, 25), (8, 13), (4, 7)]
@@ -1605,20 +1769,25 @@ def test_fused_msda_rejects_tile_layout(device, expect_error):
         ttnn.experimental.fused_msda(value_t, loc_t, tiled, shapes)
 
 
-def test_fused_msda_rejects_unaligned_per_head_stride(device, expect_error):
-    """A per-head output stride the device cannot address must be refused, not silently
-    mis-written into the neighbouring head's bytes.
-
-    On a 32-byte-aligned target every supported head_dim is addressable and there is
-    nothing to reject, so the assertion only applies where the alignment is coarser.
+def test_fused_msda_rejects_unaligned_packed_value_heads(device, expect_error):
+    """Packed value reads head h at byte offset h*D*2 inside one page. Where that is
+    not a multiple of the DRAM alignment the op must refuse rather than read across
+    heads; the same value in L1 is accepted (test_fused_msda_v1_packed_value_equivalence).
     """
-    head_dim = 16
-    if _per_head_stride_supported(2, head_dim):
-        pytest.skip(f"this device's {ttnn.device.get_dram_alignment()}-byte alignment permits head_dim {head_dim}")
-
-    value_t, loc_t, attn_t, shapes = _valid_inputs(device, H=8, D=head_dim)
-    with expect_error(RuntimeError, "per-head output stride"):
-        ttnn.experimental.fused_msda(value_t, loc_t, attn_t, shapes)
+    H, D = 8, 16
+    if _packed_value_fits_dram(H, D):
+        pytest.skip(f"this device's {ttnn.device.get_dram_alignment()} B DRAM alignment permits {D * 2} B heads")
+    spatial_shapes = [(6, 6), (3, 3)]
+    value, loc, attn = _random_case(1, 8, H, len(spatial_shapes), 2, D, spatial_shapes)
+    # Output in L1, so the only placement the op can refuse is value's.
+    with expect_error(RuntimeError, "packed value"):
+        ttnn.experimental.fused_msda(
+            _to_device_in(_pack_value(value), device, "dram"),
+            _to_device(loc, device),
+            _to_device(attn, device),
+            spatial_shapes,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
 
 
 def test_fused_msda_from_offsets_rejects_box_reference_points(device, expect_error):
@@ -1727,3 +1896,265 @@ def test_fused_msda_from_offsets_rejects_unknown_reference_mode(device, expect_e
     ref_t = _to_device(torch.rand(1, 8, 2, 2), device)
     with expect_error(RuntimeError, "reference_mode"):
         ttnn.experimental.fused_msda_from_offsets(value_t, ref_t, off_t, attn_t, shapes, reference_mode="boxes")
+
+
+# ---------------------------------------------------------------------------
+# Head-major value (B, H, ceil(S/32), 32*D)
+# ---------------------------------------------------------------------------
+# Must equal fused_msda_value_layout::HEAD_MAJOR_KEYS_PER_PAGE in
+# fused_msda/device/kernels/msda_value_layout.hpp (the tile height).
+HEAD_MAJOR_KEYS_PER_PAGE = 32
+
+# W = 33 > 32, so every row of level 0 crosses a page boundary and some
+# horizontal corner pairs straddle two pages; S % 32 != 0 leaves a padded last
+# page per head.
+HEAD_MAJOR_SHAPES = [(9, 33), (5, 7)]
+
+
+def _head_major_value(value: torch.Tensor) -> torch.Tensor:
+    """(B, S, H, D) -> (B, H, ceil(S/32), 32*D), the last page of each head zero-padded."""
+    B, S, H, D = value.shape
+    pages = -(-S // HEAD_MAJOR_KEYS_PER_PAGE)
+    hm = torch.zeros(B, H, pages * HEAD_MAJOR_KEYS_PER_PAGE, D, dtype=value.dtype)
+    hm[:, :, :S] = value.permute(0, 2, 1, 3)
+    return hm.reshape(B, H, pages, HEAD_MAJOR_KEYS_PER_PAGE * D)
+
+
+def _value_stick_aligned(head_dim: int, memory: str) -> bool:
+    """Do D-wide sticks sit on legal NoC source addresses in this buffer type?
+
+    Head-major value stores keys back to back, so key k of a page starts at
+    k * D * 2 bytes; the op refuses value whose stick is not a multiple of the
+    buffer's alignment (see test_fused_msda_rejects_unaligned_head_major_stick).
+    """
+    alignment = ttnn.device.get_dram_alignment() if memory == "dram" else ttnn.device.get_l1_alignment()
+    return (head_dim * 2) % alignment == 0
+
+
+def _check_head_major_matches_packed(device, B, Q, H, D, memory):
+    spatial_shapes = HEAD_MAJOR_SHAPES
+    value, loc, attn = _random_case(B, Q, H, 2, 4, D, spatial_shapes, loc_range=(-0.2, 1.2))
+
+    loc_t = _to_device(_pack_locations(loc), device)
+    attn_t = _to_device(_pack_weights(attn), device)
+    packed = ttnn.to_torch(
+        ttnn.experimental.fused_msda(_to_device_in(_pack_value(value), device, memory), loc_t, attn_t, spatial_shapes)
+    ).to(torch.float32)
+    head_major = ttnn.to_torch(
+        ttnn.experimental.fused_msda(
+            _to_device_in(_head_major_value(value), device, memory),
+            loc_t,
+            attn_t,
+            spatial_shapes,
+            value_layout="head_major",
+        )
+    ).to(torch.float32)
+
+    torch.testing.assert_close(packed, head_major, rtol=0, atol=0)
+    _assert_close(_msda_reference(value, loc, attn, spatial_shapes), head_major)
+
+
+@pytest.mark.parametrize("D", [32, 64])
+# Q = 32 + SPLIT_ROW + 1 leaves a tail block of SPLIT_ROW + 1 rows: the writer
+# gathers, and pair-reads, exactly one row of it.
+@pytest.mark.parametrize(
+    "memory, B, Q, H",
+    [(m, B, Q, H) for m, s in SPLIT_ROW.items() for B, Q, H in [(1, 33, 2), (2, 129, 8), (1, 32 + s + 1, 2)]],
+)
+def test_fused_msda_v1_head_major_value_equivalence(device, B, Q, H, D, memory):
+    """Head-major value must match packed value exactly, pair reads and their fallbacks included.
+
+    Locations spill past [0, 1] so every mix of in- and out-of-bounds corners
+    occurs: a pair is one read only when both corners are in bounds and in the
+    same page; otherwise each in-bounds corner is one read and an out-of-bounds slot is
+    skipped (zeroed off Blackhole).
+    """
+    _check_head_major_matches_packed(device, B, Q, H, D, memory)
+
+
+@pytest.mark.parametrize("memory", ["dram", "l1"])
+@pytest.mark.parametrize("D", [16, 48])
+def test_fused_msda_v1_head_major_value_scatter_path(device, D, memory):
+    """D % 32 != 0 takes the tile-scatter reader, which reads head-major value one corner at a time.
+
+    One head keeps the packed comparison legal at every D: packed value with H > 1
+    needs D*2 to be a multiple of the buffer's alignment. The head-major stick
+    still has to meet that alignment at any H.
+    """
+    if not _value_stick_aligned(D, memory):
+        pytest.skip(f"a {D * 2}-byte stick is not aligned for {memory} on this device")
+    _check_head_major_matches_packed(device, 2, 65, 1, D, memory)
+
+
+def test_fused_msda_rejects_unaligned_head_major_stick(device, expect_error):
+    head_dim = 16
+    if _value_stick_aligned(head_dim, "dram"):
+        pytest.skip(f"this device's {ttnn.device.get_dram_alignment()}-byte DRAM alignment permits head_dim {head_dim}")
+    _, loc_t, attn_t, shapes = _valid_inputs(device, H=1, D=head_dim)
+    value, _, _ = _random_case(1, 8, 1, 2, 4, head_dim, shapes)
+    with expect_error(RuntimeError, "must be a multiple of value's"):
+        ttnn.experimental.fused_msda(
+            _to_device(_head_major_value(value), device), loc_t, attn_t, shapes, value_layout="head_major"
+        )
+
+
+def test_fused_msda_rejects_unknown_value_layout(device, expect_error):
+    value_t, loc_t, attn_t, shapes = _valid_inputs(device, H=2, D=32)
+    with expect_error(RuntimeError, 'value_layout must be "auto"'):
+        ttnn.experimental.fused_msda(value_t, loc_t, attn_t, shapes, value_layout="packed")
+
+
+@pytest.mark.parametrize("memory", ["dram", "l1"])
+def test_fused_msda_v2_head_major_value_equivalence(device, memory):
+    """The V2 entry point takes head-major value too, with the same answer as packed."""
+    spatial_shapes = HEAD_MAJOR_SHAPES
+    value, ref_pts, offsets, attn = _v2_case(2, 65, 8, 2, 4, 32, 4, spatial_shapes)
+
+    def run(value_t, value_layout):
+        return ttnn.to_torch(
+            ttnn.experimental.fused_msda_from_offsets(
+                value_t,
+                _to_device(ref_pts, device),
+                _to_device(_pack_locations(offsets), device),
+                _to_device(_pack_weights(attn), device),
+                spatial_shapes,
+                reference_mode="pillar",
+                value_layout=value_layout,
+            )
+        ).to(torch.float32)
+
+    packed = run(_to_device_in(_pack_value(value), device, memory), "auto")
+    head_major = run(_to_device_in(_head_major_value(value), device, memory), "head_major")
+    torch.testing.assert_close(packed, head_major, rtol=0, atol=0)
+
+
+def test_fused_msda_untilize_and_split_heads_feeds_fused_msda(device):
+    """value_proj's tiled output -> untilize_and_split_heads -> op must equal the packed ROW_MAJOR path exactly."""
+    spatial_shapes = HEAD_MAJOR_SHAPES
+    B, Q, H, D = 2, 65, 8, 32
+    value, ref_pts, offsets, attn = _v2_case(B, Q, H, 2, 4, D, 4, spatial_shapes)
+    tiled = ttnn.from_torch(_pack_value(value).to(torch.bfloat16), device=device, layout=ttnn.TILE_LAYOUT)
+
+    def run(value_t, value_layout):
+        return ttnn.to_torch(
+            ttnn.experimental.fused_msda_from_offsets(
+                value_t,
+                _to_device(ref_pts, device),
+                _to_device(_pack_locations(offsets), device),
+                _to_device(_pack_weights(attn), device),
+                spatial_shapes,
+                reference_mode="pillar",
+                value_layout=value_layout,
+            )
+        ).to(torch.float32)
+
+    packed = run(ttnn.to_layout(tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG), "auto")
+    head_major = run(
+        ttnn.experimental.untilize_and_split_heads(tiled, H, memory_config=ttnn.L1_MEMORY_CONFIG), "head_major"
+    )
+    torch.testing.assert_close(packed, head_major, rtol=0, atol=0)
+
+
+def test_fused_msda_rejects_head_major_value_with_wrong_page_count(device, expect_error):
+    _, loc_t, attn_t, shapes = _valid_inputs(device, H=2, D=32)
+    # S = 36 needs ceil(36/32) = 2 pages per head, not 3.
+    bad = _to_device(torch.randn(1, 2, 3, 32 * 32), device)
+    with expect_error(RuntimeError, "is not head-major"):
+        ttnn.experimental.fused_msda(bad, loc_t, attn_t, shapes, value_layout="head_major")
+
+
+def test_fused_msda_rejects_padded_head_major_value(device, expect_error):
+    """Page ids come from value's logical shape, so padding in its buffer misplaces every page after it."""
+    _, loc_t, attn_t, shapes = _valid_inputs(device, H=2, D=32)
+    # S = 36: two pages per head, viewed over a buffer that holds three.
+    backing = _to_device(torch.randn(1, 2, 3, 32 * 32), device)
+    padded = ttnn.reshape(backing, ttnn.Shape([1, 2, 2, 32 * 32]), ttnn.Shape([1, 2, 3, 32 * 32]))
+    assert list(padded.shape) == [1, 2, 2, 1024] and list(padded.padded_shape) == [1, 2, 3, 1024]
+    with expect_error(RuntimeError, "must equal its logical shape"):
+        ttnn.experimental.fused_msda(padded, loc_t, attn_t, shapes, value_layout="head_major")
+
+
+def test_fused_msda_l1_check_takes_tiled_head_major_value(device):
+    """The fit check sees value before the op lays it out row-major, so tile padding must not reject it."""
+    spatial_shapes = [(6, 5), (3, 2)]  # S = 36: two pages per head, tile-padded to 32
+    value, ref_pts, offsets, attn = _v2_case(1, 8, 2, 2, 4, 32, 4, spatial_shapes)
+    head_major = ttnn.from_torch(_head_major_value(value).to(torch.bfloat16), device=device, layout=ttnn.TILE_LAYOUT)
+    assert list(head_major.padded_shape) != list(head_major.shape)
+    fits = ttnn.experimental.can_use_fused_msda_from_offsets_l1_value(
+        head_major,
+        _to_device(ref_pts, device),
+        _to_device(_pack_locations(offsets), device),
+        _to_device(_pack_weights(attn), device),
+        spatial_shapes,
+        reference_mode="pillar",
+        value_layout="head_major",
+    )
+    assert isinstance(fits, bool)
+
+
+def test_fused_msda_head_major_value_needs_value_layout(device, expect_error):
+    """Without value_layout="head_major" the op reads rank-4 value as canonical (B, S, H, D) and rejects the key count."""
+    _, loc_t, attn_t, shapes = _valid_inputs(device, H=2, D=32)
+    value, _, _ = _random_case(1, 8, 2, 2, 4, 32, shapes)
+    with expect_error(RuntimeError, 'pass value_layout="head_major"'):
+        ttnn.experimental.fused_msda(_to_device(_head_major_value(value), device), loc_t, attn_t, shapes)
+
+
+def test_fused_msda_head_major_layout_rejects_packed_value(device, expect_error):
+    value, _, _ = _random_case(1, 8, 2, 2, 4, 32, [(6, 5), (3, 2)])
+    _, loc_t, attn_t, shapes = _valid_inputs(device, H=2, D=32)
+    with expect_error(RuntimeError, "is not head-major"):
+        ttnn.experimental.fused_msda(
+            _to_device(_pack_value(value), device), loc_t, attn_t, shapes, value_layout="head_major"
+        )
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("memory", ["dram", "l1"])
+def test_fused_msda_untilize_and_split_heads_repeated_calls_hit_program_cache(device, memory):
+    """untilize_and_split_heads and the op each reuse one program across calls whose buffers sit at different addresses.
+
+    The model calls both once per layer on fresh buffers, so a stale address
+    binding on a cache hit would only show from the second layer on. Within a
+    round both tensors of the a/b pair stay alive, so consecutive calls of each
+    op alternate between two addresses (asserted) and every cache hit rebinds.
+    """
+    spatial_shapes = HEAD_MAJOR_SHAPES
+    B, Q, H, D = 2, 65, 8, 32
+    memory_config = ttnn.L1_MEMORY_CONFIG if memory == "l1" else ttnn.DRAM_MEMORY_CONFIG
+    value_a, ref_pts, offsets, attn = _v2_case(B, Q, H, 2, 4, D, 4, spatial_shapes, seed=1)
+    value_b = _bf16(torch.randn_like(value_a))
+    loc = _locations_from_offsets(ref_pts, offsets, spatial_shapes, "pillar")
+    ref_t = _to_device(ref_pts, device)
+    off_t = _to_device(_pack_locations(offsets), device)
+    attn_t = _to_device(_pack_weights(attn), device)
+
+    def tiled(value):
+        return ttnn.from_torch(
+            _pack_value(value).to(torch.bfloat16), device=device, layout=ttnn.TILE_LAYOUT, memory_config=memory_config
+        )
+
+    entries_before = device.num_program_cache_entries()
+    outputs = {}
+    for i in range(8):
+        tiled_a, tiled_b = tiled(value_a), tiled(value_b)
+        hm_a = ttnn.experimental.untilize_and_split_heads(tiled_a, H, memory_config=memory_config)
+        hm_b = ttnn.experimental.untilize_and_split_heads(tiled_b, H, memory_config=memory_config)
+        assert tiled_a.buffer_address() != tiled_b.buffer_address()
+        assert hm_a.buffer_address() != hm_b.buffer_address()
+        for key, hm in (("a", hm_a), ("b", hm_b)):
+            out = ttnn.to_torch(
+                ttnn.experimental.fused_msda_from_offsets(
+                    hm, ref_t, off_t, attn_t, spatial_shapes, reference_mode="pillar", value_layout="head_major"
+                )
+            ).to(torch.float32)
+            if key not in outputs:
+                outputs[key] = out
+            else:
+                torch.testing.assert_close(out, outputs[key], rtol=0, atol=0)
+        for t in (hm_a, tiled_a, hm_b, tiled_b):
+            ttnn.deallocate(t)
+    _assert_close(_msda_reference(value_a, loc, attn, spatial_shapes), outputs["a"])
+    _assert_close(_msda_reference(value_b, loc, attn, spatial_shapes), outputs["b"])
+    # One program for untilize_and_split_heads, one for the op.
+    assert device.num_program_cache_entries() - entries_before == 2

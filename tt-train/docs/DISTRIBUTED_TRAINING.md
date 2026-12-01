@@ -57,7 +57,7 @@ ctx.open_device({4, 8});  // 4×8 = 32 devices
 ctx.initialize_parallelism_context({
     .enable_ddp = true,   // Data parallelism on axis 0
     .enable_tp = true,    // Tensor parallelism on axis 1
-    .enable_cp = false    // No context parallelism
+    .cp = std::nullopt    // No context parallelism (set a ContextParallelConfig to enable it)
 });
 
 // Now you can query:
@@ -178,7 +178,7 @@ optimizer.step();
    - Output is sharded; optionally `all_gather` to get full output
 
 2. **Row Parallel** (`RowParallelLinear`): Shard input features
-   - Input must be sharded (or scatter it first)
+   - Input is sharded along the features, or replicated.
    - Each device computes partial output, then `all_reduce` to sum
 
 ```cpp
@@ -208,6 +208,37 @@ auto weight_mapper = ttnn::distributed::shard_tensor_to_mesh_mapper(
 | Enables training larger models | More complex implementation |
 | Lower memory per device | Communication overhead (all-gather, reduce-scatter) |
 | Can combine with DDP | Requires model code changes |
+
+#### Parameters with partial gradients
+
+A parameter replicated across the tensor-parallel axis usually gets the same gradient on every rank. Some see only
+part of the data on each rank, though. Each rank
+then holds a partial sum of the gradient, which no label can say: a placement is only `Replicate` or `Shard`
+([#62347](https://github.com/tenstorrent/tt-metal/issues/62347)). So the module that creates such a parameter marks it, and
+`ttml.sync_gradients` adds the partial sums up:
+
+```python
+if sequence_parallel:
+    ttml.parallel.mark_partial(self.attention_norm, "tp")
+```
+
+Marked parameters:
+
+- `lora_A` of the column-parallel LoRA;
+- under SP: the norms, the row-parallel bias and `lora_B` of the row-parallel LoRA;
+- in the Qwen3 example: the per-head QK norms.
+
+Only `ttml.sync_gradients` sums these gradients, so any training loop with a TP axis must call it every step, even
+without data parallelism:
+
+```python
+loss.backward(retain_graph=False)
+ttml.sync_gradients(model.parameters())
+optimizer.step()
+```
+
+Skip it and the copies of these parameters silently drift apart. The C++
+`ttml::core::distributed::synchronize_gradients` won't help: it only averages over the data-parallel axes.
 
 ---
 
@@ -405,7 +436,9 @@ The default MGD directory used by the training scripts is:
 $TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/
 ```
 
-Common examples include:
+Common examples in that directory include `t3k_mesh_graph_descriptor.textproto` (8-device T3K, 2×4 mesh) and `single_galaxy_mesh_graph_descriptor.textproto` (32-device Galaxy, 8×4 mesh).
+
+The 1D descriptors used by several training examples are in `$TT_METAL_HOME/tests/tt_metal/tt_fabric/custom_mesh_descriptors/`:
 - `galaxy_1x32_mesh_graph_descriptor.textproto` - For 32-device Galaxy setups (1×32 mesh)
 - `t3k_1x8_mesh_graph_descriptor.textproto` - For 8-device T3K setups (1×8 mesh)
 
@@ -474,10 +507,12 @@ device_config:
 
 In the device config, you can specify which parallelism strategies to use:
 
-- **`enable_tp`**: Enable tensor parallelism (shard model parameters)
+- **`enable_tp`**: Enable tensor parallelism (shard model parameters). With DP and without `enable_sp`, dropout on the residual stream, which is replicated across TP ranks and sharded across DP ranks, draws the same mask on every DP rank until dropout can seed per mesh axis (#55947).
+- **`enable_sp`**: Enable Megatron sequence parallelism on top of TP (norms and residual adds run on a sequence-sharded stream; requires `enable_tp`, Llama only, `examples/train/train.py` only)
 - **`enable_ddp`**: Enable data parallelism (replicate model, shard data)
 - **`enable_pp`**: Enable pipeline parallelism (shard layers sequentially)
 - **`enable_cp`**: Enable context parallelism (shard input along sequence dimension)
+- **`cp_reuse_forward_kv`**: With CP, ring attention keeps the forward's K/V for backward instead of shifting them again (default off; costs 2 × (cp_size − 2) K-sized tensors per device per layer that holds them)
 
 ### Mesh Shape Determination
 
@@ -529,13 +564,13 @@ if (is_line_topology) {
         if (mesh_shape[i] > 1) { active_axis = i; break; }
     }
     if (config.enable_ddp)      m_ddp_axis = active_axis;
-    else if (config.enable_cp)  m_cp_axis  = active_axis;
+    else if (config.cp)         m_cp_axis  = active_axis;
     else if (config.enable_tp)  m_tp_axis  = active_axis;
 } else {
     // 2D mesh: must enable exactly 2 parallelisms; assign in order DDP -> CP -> TP
     uint32_t axis = 0;
     if (config.enable_ddp) { m_ddp_axis = axis++; }
-    if (config.enable_cp)  { m_cp_axis  = axis++; }
+    if (config.cp)         { m_cp_axis  = axis++; }
     if (config.enable_tp)  { m_tp_axis  = axis++; }
 }
 ```
@@ -579,8 +614,9 @@ export TT_METAL_RUNTIME_ROOT=/path/to/tt-metal
 ### 3. Run Training
 
 ```bash
-./build/examples/nano_gpt/nano_gpt \
-    --config configs/training_configs/training_llama8b_tp_ddp_galaxy.yaml
+cd "$TT_METAL_RUNTIME_ROOT"
+./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+    --config tt-train/configs/training_configs/training_llama8b_tp_ddp_galaxy.yaml
 ```
 
 ### 4. What Happens
@@ -670,7 +706,7 @@ export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_RUNTIME_ROOT/tt-train/configs/mgd/bh_ga
 
 **Error**: `"ParallelismContext is already initialized."`
 
-**Cause**: `initialize_parallelism_context()` is being called more than once. The parallelism context can only be initialized once per training session.
+**Cause**: `initialize_parallelism_context()` is being called more than once for the same open device. The parallelism context describes the mesh it was built for, so it can only be initialized once per open device; `close_device()` clears it, and it must be initialized again after the next device is opened.
 
 **Solution**:
 1. **Check for duplicate initialization**: Ensure `initialize_parallelism_context()` is called exactly once in your code flow. Common causes:
