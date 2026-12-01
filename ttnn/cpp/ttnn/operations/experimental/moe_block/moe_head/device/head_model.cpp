@@ -361,7 +361,7 @@ std::shared_ptr<const HeadModel> make_head_model(
         shape.hidden_dim / 32,
         shape.reduce_scatter_dim(),
         shape.links,
-        kDestTiles / row_tiles_per_core,
+        kWidePassTiles / row_tiles_per_core,
         layout.compact_reduce_scatter_zones);
     SharedExpertArgs sizing_args;
     sizing_args.rows = shape.rows;
@@ -381,6 +381,8 @@ std::shared_ptr<const HeadModel> make_head_model(
     sizing_args.router_iterations = layout.router_iterations;
     sizing_args.arena_max = arena_cap_of(config.l1_free, config.cb_floor);
     sizing_args.w_dtype = shape.w_dtype;
+    sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
+    sizing_args.whole_k_families = layout.whole_k_families;
     model.sizing.emplace(sizing_args);
     const SharedExpertSizing& sizing = *model.sizing;
 

@@ -62,6 +62,8 @@ HeadShape head_shape_of(
     shape.top_k = dims.top_k;
     shape.latent = dims.latent_dim;
     shape.fold = dims.router.fold;
+    shape.gate_up_holds_dest =
+        dims.shared_expert_activation.value_or(ExpertActivation{}).kind == ExpertActivationKind::Situ;
     shape.links = config.num_links;
     shape.ring = topology.wrap_x;
     shape.grid = {uint32_t(grid.x), uint32_t(grid.y)};
