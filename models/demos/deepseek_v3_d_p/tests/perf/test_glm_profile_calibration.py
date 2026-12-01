@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """All-chip eligibility, bounded matched projection loops, and tiny-op trace gaps."""
 import os
+import time
 from pathlib import Path
 import pytest
 import torch
@@ -76,6 +77,13 @@ def _trace_smoke(mesh_device,expected_chips):
 @pytest.mark.parametrize("operation",["q_b","o_proj","tiny_add"],ids=["q_b","o_proj","tiny_add"])
 @pytest.mark.parametrize("variant",["glm_5_3"],indirect=True,ids=["glm53"])
 def test_glm_profile_loops(mesh_device, device_params, variant, config_only, operation):
+    # M1 needs sustained raw RT intervals, not a zone CSV for every core/RISC
+    # on every repetition. The latter produced 10.7 GB before finalization timed
+    # out. Classic attribution is sampled separately in the shallow model cases.
+    assert os.getenv("TT_METAL_DEVICE_PROFILER") != "1", "M1 loops require RT-only profiling"
+    max_replays = int(os.getenv("GLM_PROFILE_CALIBRATION_REPLAYS", "8" if operation == "tiny_add" else "64"))
+    target_seconds = float(os.getenv("GLM_PROFILE_CALIBRATION_SECONDS", "0"))
+    assert 1 <= max_replays <= 1024 and 0 <= target_seconds <= 60
     out = Path(os.environ["GLM_PROFILE_OUT"])
     out.mkdir(parents=True,exist_ok=True)
     case = None
@@ -115,16 +123,24 @@ def test_glm_profile_loops(mesh_device, device_params, variant, config_only, ope
                 last = step()
             ttnn.end_trace_capture(mesh_device,trace,cq_id=0)
         drain_audit()
-        replays = 64 if operation != "tiny_add" else 8
-        for replay in range(replays):
+        loop_start = time.monotonic()
+        replays = 0
+        for replay in range(max_replays):
             ledger.replay(lambda: ttnn.execute_trace(mesh_device,trace,cq_id=0,blocking=False),
                           lambda: ttnn.synchronize_device(mesh_device),operation=operation,
                           calls_per_replay=64,replay=replay)
+            replays += 1
+            if target_seconds and time.monotonic() - loop_start >= target_seconds:
+                break
+        loop_wall = time.monotonic() - loop_start
         for want,shard in zip(reference,ttnn.get_device_tensors(last)):
             actual = ttnn.to_torch(shard)
             assert torch.isfinite(actual.float()).all()
             assert torch.equal(actual,want), "projection trace differs from eager on matching input"
         write_json(out/"calibration.json",dict(operation=operation,calls_per_trace=64,replays=replays,
+            maximum_replays=max_replays,target_loop_seconds=target_seconds,loop_host_wall_seconds=loop_wall,
+            duration_target_met=loop_wall >= target_seconds,
+            data_volume_bound="at most 65536 timed program executions per chip; warm/capture records additional",
             data="deterministic synthetic activations and weights; production op configuration",
             numerics="trace/eager equality on all 32 chips; not a pretrained accuracy claim",
             clock="use raw cycles and independent handshakes; telemetry is only a slow contextual sample",

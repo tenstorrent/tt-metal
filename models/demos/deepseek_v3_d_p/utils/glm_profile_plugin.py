@@ -11,8 +11,8 @@ import os
 from collections import Counter
 from pathlib import Path
 import pytest
-from .glm_profile import (RealtimeCapture, Telemetry, audit_event, drain_audit,
-                          execution_plan, normalize_executions, validate_host_clock, write_json)
+from .glm_profile import (NativeRealtimeCapture, Telemetry, audit_event, drain_audit,
+                          execution_plan, normalize_executions, read_realtime_records, validate_host_clock, write_json)
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -51,7 +51,7 @@ def pytest_runtest_call(item):
                     pytest.fail("RT coverage does not match the explicit 1-chip prep or 32-chip Galaxy scope")
                 if expected==1 and "test_glm_ird_trace_smoke" not in item.nodeid:
                     pytest.fail("one-chip RT exception is restricted to the IRD preparation smoke test")
-                capture = RealtimeCapture(output / "rt.jsonl", chips).register()
+                capture = NativeRealtimeCapture(output / "rt.jsonl", chips).register()
             audit_event("test_start", node_id=item.nodeid, rt_mode=mode, first_sequence=first_sequence)
             outcome = yield
     finally:
@@ -69,7 +69,7 @@ def pytest_runtest_call(item):
             try:
                 if plan is None:
                     raise ValueError("no independent execution plan")
-                records = [json.loads(line) for line in (output / "rt.jsonl").read_text().splitlines()]
+                records = list(read_realtime_records(output / "rt.jsonl"))
                 normalized = normalize_executions(records, plan)
                 with (output / "normalized-intervals.jsonl").open("x") as stream:
                     for row in normalized:

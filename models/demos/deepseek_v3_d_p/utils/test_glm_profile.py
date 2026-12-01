@@ -27,6 +27,20 @@ def batch(*records, dropped=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_native_dictionary_expansion_preserves_identity(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/"native.jsonl"
+            sources = ["a/quote\"slash\\line\n.cpp", "z.cpp"]
+            row = dict(runtime_id=7, chip_id=2, start_cycles=10, end_cycles=20, kernel_source_id=0)
+            definition = dict(kind="kernel_sources", source_id=0, kernel_sources=sources)
+            path.write_text(json.dumps(definition)+"\n"+json.dumps(row)+"\n")
+            expanded = list(p.read_realtime_records(path))
+            self.assertEqual(expanded, [{k:v for k,v in row.items() if k != "kernel_source_id"} | {"kernel_sources":sources}])
+            for broken in ([row], [definition,definition,row], [definition,{**row,"kernel_sources":["wrong"]}]):
+                path.write_text("\n".join(json.dumps(x) for x in broken)+"\n")
+                with self.assertRaises(ValueError):
+                    list(p.read_realtime_records(path))
+
     def test_clock_samples_bracket_a_loop_without_entering_replay_windows(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"GLM_PROFILE_AUDIT":"0"}):
             events=[]

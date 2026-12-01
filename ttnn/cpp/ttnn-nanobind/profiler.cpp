@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "profiler.hpp"
+#include "glm_realtime_sink.hpp"
 
 #include <tt-metalium/vocabulary/device_types.hpp>
 #include <nanobind/nanobind.h>
@@ -45,6 +46,35 @@ nb::dict convert_kernel_duration_summaries_to_dict(const std::map<tt::ChipId, tt
 }
 
 void ProfilerModule(nb::module_& mod) {
+    nb::class_<GlmRealtimeSink>(mod, "GlmRealtimeSink")
+        .def(nb::init<const std::string&, const std::vector<uint32_t>&, size_t>(),
+             nb::arg("path"), nb::arg("chip_ids"), nb::arg("buffer_bytes") = 1024 * 1024)
+        .def("finish", [](GlmRealtimeSink& sink, const GlmRealtimeSink::Counts& expected, double timeout_s) {
+            GlmRealtimeSink::Report report;
+            {
+                nb::gil_scoped_release release;
+                report = sink.finish(expected, timeout_s);
+            }
+            nb::dict result;
+            result["received"] = nb::cast(report.received);
+            result["written"] = nb::cast(report.written);
+            result["expected"] = nb::cast(report.expected);
+            result["backend_dropped"] = report.backend_dropped;
+            result["local_dropped"] = report.local_dropped;
+            result["invalid_records"] = report.invalid_records;
+            result["buffer_limit_bytes"] = report.buffer_limit_bytes;
+            result["buffer_high_water_bytes"] = report.buffer_high_water_bytes;
+            result["formatter_record_limit_bytes"] = 512 * 1024;
+            result["kernel_dictionary_bytes"] = report.kernel_dictionary_bytes;
+            result["kernel_dictionary_entries"] = report.kernel_dictionary_entries;
+            result["kernel_dictionary_limit_bytes"] = 16 * 1024 * 1024;
+            result["kernel_dictionary_limit_entries"] = 65536;
+            result["errors"] = nb::cast(report.error.empty() ? std::vector<std::string>{} :
+                                                              std::vector<std::string>{report.error});
+            result["status"] = report.pass() ? "PASS" : "FAIL";
+            result["collector"] = "native_callback_bounded_bytes";
+            return result;
+        }, nb::arg("expected_counts"), nb::arg("timeout_s") = 10.0);
     mod.def("glm_profile_set_context", [](int64_t layer, const std::string& phase) {
         ttm::SetGlmProfileContext(layer, phase);
     }, nb::arg("layer"), nb::arg("phase"));

@@ -32,9 +32,25 @@ ulimit -Su "$(ulimit -Hu)"
 ulimit -St unlimited
 timeout --kill-after=30s 60m ./build_metal.sh --build-tests > "$GLM_PROFILE_PREP_OUT/build.log" 2>&1
 source python_env/bin/activate
-python -c 'import ttnn; print(ttnn.__file__); assert hasattr(ttnn._ttnn.profiler,"glm_profile_drain_audit"); assert hasattr(ttnn._ttnn.profiler,"glm_profile_clock_sample")' \
+python -c 'import ttnn; print(ttnn.__file__); assert hasattr(ttnn._ttnn.profiler,"glm_profile_drain_audit"); assert hasattr(ttnn._ttnn.profiler,"glm_profile_clock_sample"); assert hasattr(ttnn._ttnn.profiler,"GlmRealtimeSink")' \
   > "$GLM_PROFILE_PREP_OUT/import.log" 2>&1
 python models/demos/deepseek_v3_d_p/utils/test_glm_profile.py > "$GLM_PROFILE_PREP_OUT/evidence-tests.log" 2>&1
+timeout --kill-after=10s 2m c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+  -Itt_metal/api -Ittnn/cpp/ttnn-nanobind models/demos/deepseek_v3_d_p/utils/test_glm_native_sink.cpp \
+  -o "$GLM_PROFILE_PREP_OUT/native-sink-test" > "$GLM_PROFILE_PREP_OUT/native-sink-build.log" 2>&1
+timeout --kill-after=10s 2m "$GLM_PROFILE_PREP_OUT/native-sink-test" \
+  "$GLM_PROFILE_PREP_OUT/native-sink-cpu" 70000 > "$GLM_PROFILE_PREP_OUT/native-sink-cpu.log" 2>&1
+python - "$GLM_PROFILE_PREP_OUT/native-sink-cpu/burst.jsonl" <<'PY' > "$GLM_PROFILE_PREP_OUT/native-sink-decode.log" 2>&1
+import sys
+from collections import Counter
+from models.demos.deepseek_v3_d_p.utils.glm_profile import read_realtime_records
+counts = Counter()
+for row in read_realtime_records(sys.argv[1]):
+    assert row['kernel_sources'] == ['a/quote"slash\\line\n.cpp', 'm/kernel.cpp', 'z/kernel.cpp']
+    counts[row['chip_id']] += 1
+assert counts == Counter({chip:70000 for chip in range(32)})
+print('PASS: 2240000 native records decoded with exact chip counts and escaped kernel identities')
+PY
 export TT_METAL_MOCK_CLUSTER_DESC_PATH=$PWD/tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_galaxy_xyz_cluster_desc/bh_galaxy_xyz_cluster_desc.yaml
 GLM_PROFILE_MOCK_COLLECTION=1 GLM_PROFILE_OUT="$GLM_PROFILE_PREP_OUT/mock-collection" \
   timeout --kill-after=30s 15m python -m models.demos.deepseek_v3_d_p.utils.glm_profile_collect_nodes \

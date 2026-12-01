@@ -29,6 +29,69 @@ def write_json(path, value):
     tmp.replace(path)
 
 
+def read_realtime_records(path):
+    """Expand native source dictionaries outside timed replay; accept legacy raw rows."""
+    sources = {}
+    with Path(path).open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            if row.get("kind") == "kernel_sources":
+                key = row["source_id"]
+                paths = row["kernel_sources"]
+                if (not isinstance(key, int) or key != len(sources) or key >= 65536 or
+                        not isinstance(paths, list) or not all(isinstance(p, str) for p in paths)):
+                    raise ValueError("invalid or duplicate native kernel source definition")
+                sources[key] = paths
+                continue
+            if "kernel_source_id" in row:
+                key = row.pop("kernel_source_id")
+                if key not in sources or "kernel_sources" in row:
+                    raise ValueError("missing or conflicting native kernel source definition")
+                row["kernel_sources"] = sources[key]
+            if "runtime_id" not in row or "kernel_sources" not in row:
+                raise ValueError("invalid real-time record")
+            yield row
+
+
+class NativeRealtimeCapture:
+    """Native callback sink with no Python/GIL work on the record path.
+
+    One MiB encoded buffer, 16 MiB source dictionary and bounded record formatter; backend ring
+    losses, local bound violations and every chip/count remain hard failures.
+    Direct callback I/O may still overrun the backend, so zero loss and matched
+    instrumentation overhead must be measured on each accepted workload.
+    """
+
+    def __init__(self, path, chip_ids):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.chip_ids = set(chip_ids)
+        if not self.chip_ids or len(self.chip_ids) != len(chip_ids):
+            raise ValueError("unique physical chip IDs required")
+        self.native = None
+        self.closed = False
+
+    def register(self):
+        import ttnn
+        if self.native is not None or self.closed:
+            raise RuntimeError("collector already registered or closed")
+        if not ttnn.device.IsProgramRealtimeProfilerActive():
+            raise RuntimeError("real-time profiler inactive")
+        self.native = ttnn._ttnn.profiler.GlmRealtimeSink(str(self.path), sorted(self.chip_ids))
+        return self
+
+    def finish(self, expected_counts, *, timeout_s=10.0):
+        if self.closed or self.native is None:
+            raise RuntimeError("native collector is not active")
+        quality = self.native.finish({} if expected_counts is None else dict(expected_counts), timeout_s)
+        self.closed = True
+        quality.update(all_chip_coverage=set(quality["written"]) == self.chip_ids,
+                       exact_counts=expected_counts is not None and dict(quality["written"]) == dict(expected_counts),
+                       alignment="UNRESOLVED: callback has no host fit or fit error")
+        write_json(self.path.with_suffix(".quality.json"), quality)
+        return quality
+
+
 class RealtimeCapture:
     """Bounded, asynchronous JSONL sink. Copies borrowed records before returning.
 
