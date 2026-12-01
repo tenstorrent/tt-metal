@@ -100,17 +100,15 @@ constexpr uint32_t most_slots_to_send = [] {
 
 __attribute__((noinline, cold)) bool connect() {
     using namespace erisc::datamover::handshake;
-    using Progress = RemoteReceiverChannelProgress<0>;
     auto* c = inter_domain_control();
     c->peer_marker = 0;
     // every VC sends into the peer's VC2 receiver channel, wherever its layout put it
     const uint32_t first = c->peer_vc2_receiver_addr;
     const uint32_t slots = c->peer_vc2_receiver_slots;
-    const uint32_t last = first + (slots - 1) * channel_buffer_size;
-    bool connected = c->peer_domain_id != c->local_domain_id && Progress::encodable(first, last, slots) &&
+    bool connected = c->peer_domain_id != c->local_domain_id && PeerReceiverChannelProgress::encodable(first, slots) &&
                      slots >= most_slots_to_send && c->peer_max_packet_size_bytes == channel_buffer_size;
     if (connected) {
-        peer_receiver_channel = {first, last, slots};
+        PeerReceiverChannelProgress::set_peer(first, slots);
         const auto& rt = l1_routing_table();
         const auto aborted = [] { return terminating() || inter_domain_command() == InterDomainCommand::ABORT; };
         if (c->local_domain_id < c->peer_domain_id) {
