@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 import ttnn
-from models.demos.deepseek_v3_d_p.utils.glm_profile import HostLedger, drain_audit, write_json
+from models.demos.deepseek_v3_d_p.utils.glm_profile import HostLedger, drain_audit, profile_context, write_json
 
 CAPACITY = 1_064_960
 DEPTHS = (66_560, 512_000, 1_044_480)
@@ -35,14 +35,15 @@ def grid_for(mesh, cores):
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(width-1, height-1))])
 
 
-def replay(mesh, run, identity):
+def replay(mesh, run, identity, compare=lambda value: value):
     out = Path(os.environ["GLM_PROFILE_OUT"])
-    warm = run()
-    ttnn.synchronize_device(mesh)
-    warm_reference = ttnn.to_torch(ttnn.get_device_tensors(warm)[0]).clone()
-    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-    result = run()
-    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    with profile_context(-1, identity["operation"]):
+        warm = run()
+        ttnn.synchronize_device(mesh)
+        warm_reference = compare(ttnn.to_torch(ttnn.get_device_tensors(warm)[0])).clone()
+        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+        result = run()
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
     drain_audit()
     try:
         with_ledger = HostLedger(out / "host.jsonl", mesh_device=mesh)
@@ -53,7 +54,7 @@ def replay(mesh, run, identity):
         finally:
             with_ledger.close()
         actual = ttnn.to_torch(ttnn.get_device_tensors(result)[0]).clone()
-        assert torch.equal(actual, warm_reference), "traced replay differs from eager warm result"
+        assert torch.equal(compare(actual), warm_reference), "traced replay differs from eager warm result"
         return actual
     finally:
         ttnn.release_trace(mesh, tid)
@@ -168,7 +169,8 @@ def test_glm_local_indexer_compute(mesh_device, device_params, depth):
             interpretation="local non-ring compute control; factory schedule/grid differs from the fused 32-chip ring; no direct ring-time projection")
         result = replay(mesh_device, lambda: ttnn.experimental.indexer_score_dsa(
             q, k, weights, chunk_start_idx=depth, kv_len=depth+5120,
-            program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32,k_chunk_size=320,head_group_size=0)),identity)
+            program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32,k_chunk_size=320,head_group_size=0)),
+            identity, compare=lambda value:value[...,:depth+5120])
         assert tuple(result.shape)==(1,1,160,CAPACITY)
         qh, kh, wh = [ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float() for t in tensors]
         sample_keys=torch.linspace(0,depth-1,256).to(torch.int64)
@@ -201,11 +203,13 @@ def test_glm_local_experts(mesh_device, device_params, routing):
                       routing=routing,tokens_per_expert=[count for _,count in spans],
                       data="synthetic weights/activations/routes at Galaxy local load",plan=plan,
                       output="row-major",down_fp32=True)
-        result=replay(mesh_device,lambda:op(*args,y_row_major=True,down_fp32=True),identity)
-        assert torch.isfinite(result).all()
+        # Capacity/padding rows outside the routed expert spans are not outputs.
+        active=lambda value:torch.cat([value[offset:offset+count] for offset,count in spans if count],dim=0)
+        result=replay(mesh_device,lambda:op(*args,y_row_major=True,down_fp32=True),identity,compare=active)
+        assert torch.isfinite(active(result)).all()
         write_json(Path(os.environ["GLM_PROFILE_OUT"])/"local-workload.json",
             dict(identity,status="PASS",physical_chip_ids=list(mesh_device.get_device_ids()),
-                 correctness="bitwise trace/eager match and finite output; separate expert PCC nodes required"))
+                 correctness="bitwise trace/eager match and finite output on active expert spans; separate expert PCC nodes required"))
     finally:
         op.close()
         for t in args:ttnn.deallocate(t)
