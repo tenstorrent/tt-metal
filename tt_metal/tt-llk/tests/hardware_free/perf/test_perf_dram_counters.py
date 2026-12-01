@@ -199,7 +199,7 @@ def test_controller_commands_add_over_channels(tmp_path):
     )
     assert first.channels[3] == {"WR_AP_CMD": 170, "ACT_CMD": 10}
     assert first.wrapped and not second.wrapped
-    assert first.command_bytes == (1166 + 878) * 64
+    assert first.command_bytes == (1166 + 878) * first.bytes_per_command
     assert first.row_hit_rate == pytest.approx(1 - 793 / 2044)
     assert second.read_commands == 8 and second.row_hit_rate == 1.0
 

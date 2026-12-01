@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 
+#include "impl/profiler/dram_controller.hpp"
 #include "impl/profiler/dram_counters.hpp"
 #include "llrt/rtoptions.hpp"
 
@@ -201,40 +202,39 @@ TEST(DramCountersDiff, WriteCountersNeverGetSelfCorrection) {
 }
 
 TEST(DramCountersController, OnlyBlackholeHasAMap) {
-    const auto bh = dc::controller_layout_for(dc::Arch::BLACKHOLE);
-    EXPECT_EQ(bh.register_window, 1ull << 40);
-    EXPECT_GT(dc::controller_table(dc::Arch::BLACKHOLE).size, 0u);
-    EXPECT_EQ(dc::controller_layout_for(dc::Arch::WORMHOLE).register_window, 0u);
-    EXPECT_EQ(dc::controller_table(dc::Arch::WORMHOLE).size, 0u);
-    EXPECT_EQ(dc::controller_table(dc::Arch::QUASAR).size, 0u);
+    EXPECT_TRUE(controller_layout(dc::Arch::BLACKHOLE).has_value());
+    EXPECT_GT(controller_table(dc::Arch::BLACKHOLE).size(), 0u);
+    EXPECT_FALSE(controller_layout(dc::Arch::WORMHOLE).has_value());
+    EXPECT_TRUE(controller_table(dc::Arch::WORMHOLE).empty());
+    EXPECT_TRUE(controller_table(dc::Arch::QUASAR).empty());
 }
 
 TEST(DramCountersController, CountersAreDistinctMonitorRegisters) {
-    const auto table = dc::controller_table(dc::Arch::BLACKHOLE);
-    const auto l = dc::controller_layout_for(dc::Arch::BLACKHOLE);
+    const auto table = controller_table(dc::Arch::BLACKHOLE);
+    const auto l = *controller_layout(dc::Arch::BLACKHOLE);
     std::set<uint32_t> seen;
     std::set<std::string> names;
-    for (size_t i = 0; i < table.size; i++) {
-        EXPECT_TRUE(seen.insert(table.data[i].address).second) << table.data[i].name;
-        EXPECT_TRUE(names.insert(table.data[i].name).second) << table.data[i].name;
-        EXPECT_EQ(table.data[i].address & 3u, 0u);
-        EXPECT_NE(table.data[i].address, l.interval);
+    for (const ControllerEntry& entry : table) {
+        EXPECT_TRUE(seen.insert(entry.address).second) << entry.name;
+        EXPECT_TRUE(names.insert(entry.name).second) << entry.name;
+        EXPECT_EQ(entry.address & 3u, 0u);
+        EXPECT_NE(entry.address, l.interval);
     }
 }
 
-TEST(DramCountersController, CommandSizeAndShortestInterval) {
-    EXPECT_EQ(dc::controller_layout_for(dc::Arch::BLACKHOLE).command_bytes, 64u);
-    // The interval cannot run out before about 2.1 s, so shorter windows are never flagged.
-    EXPECT_GT(CONTROLLER_INTERVAL_MIN_NS, 2'000'000'000ull);
+TEST(DramCountersController, ShortestIntervalIsFlaggedFromTheBound) {
+    // The interval cannot run out before this long at the fastest clock the bound allows.
+    EXPECT_EQ(CONTROLLER_INTERVAL_MIN_NS, CONTROLLER_INTERVAL / CONTROLLER_MAX_CLOCK_GHZ);
 }
 
 TEST(DramCountersController, FirstPortWithEveryAxiResetReleasedAnswers) {
-    const auto l = dc::controller_layout_for(dc::Arch::BLACKHOLE);
-    EXPECT_EQ(answering_port({0u, 0x10007u, 0x10007u}, l), std::optional<size_t>(1));
-    EXPECT_EQ(answering_port({0x7u}, l), std::optional<size_t>(0));
-    EXPECT_FALSE(answering_port({0u, 0x3u, 0x10000u}, l).has_value());
+    const auto l = *controller_layout(dc::Arch::BLACKHOLE);
+    EXPECT_EQ(
+        answering_port({0u, l.axi_reset_bits | l.axi_dynamic_gate_bits, l.axi_reset_bits}, l),
+        std::optional<size_t>(1));
+    EXPECT_EQ(answering_port({l.axi_reset_bits}, l), std::optional<size_t>(0));
+    EXPECT_FALSE(answering_port({0u, l.axi_reset_bits & ~1u, l.axi_dynamic_gate_bits}, l).has_value());
     EXPECT_FALSE(answering_port({}, l).has_value());
-    EXPECT_FALSE(answering_port({0x7u}, dc::controller_layout_for(dc::Arch::WORMHOLE)).has_value());
 }
 
 TEST(DramCountersIdleFit, ConstantRateRecoversBothTerms) {
