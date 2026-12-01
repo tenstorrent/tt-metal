@@ -219,7 +219,7 @@ class Decode:
         os.environ.update(switches)
         here = os.getcwd()
         os.chdir(snap)
-        model, out, ms, sec, decode_blocks = None, [], {}, {}, None
+        model, out, ms, sec, decode_blocks, fn, value = None, [], {}, {}, None, None, None
         try:
             t0 = time.perf_counter()
             if opts["profile"]:
@@ -304,7 +304,7 @@ class Decode:
             # (nothing of this frame may hold the model when it is collected: a model that lives on keeps its L1
             # tensors, and the next build's programs then clash with them)
             alive = weakref.ref(model) if model is not None else (lambda: None)
-            model = decode_blocks = None
+            model = decode_blocks = fn = value = None  # (fn: the last bound method of the reads' loop held the model)
             # merges/topk_merge.py keeps every windowed hub merge of the process in WIN_HUBS (counters for a test's
             # statistics): they hold L1 tensors of the released model; a cold job starts with the list empty
             hubs = getattr(sys.modules.get(f"{PKG}.merges.topk_merge"), "WIN_HUBS", None)
