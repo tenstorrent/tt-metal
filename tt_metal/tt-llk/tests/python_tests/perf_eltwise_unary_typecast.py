@@ -85,10 +85,8 @@ _TYPECAST_PLAIN_LOOP_PERF_CASES = [
         8,
     ],  # SFPU iteration count; the typecast dispatch hardcodes 8 ITERATIONS internally
     input_dimensions=[
-        [
-            64,
-            64,
-        ],  # tile_cnt: 4 (the Quasar perf size; a 32-bit Dest holds 4 tiles per section)
+        # tile_cnt: 4; a 32-bit Dest holds 4 tiles per section, as on Quasar
+        [64, 64],
     ],
 )
 def test_perf_eltwise_unary_typecast(

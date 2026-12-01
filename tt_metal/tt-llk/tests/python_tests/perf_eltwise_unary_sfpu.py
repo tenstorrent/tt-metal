@@ -203,10 +203,8 @@ def _get_approx_modes(mathop):
     fused_sort=lambda mathop: _get_fused_sort_modes(mathop),
     dest_sync=[DestSync.Half],
     input_dimensions=[
-        [
-            64,
-            64,
-        ],  # tile_cnt: 4 (the Quasar perf size; a 32-bit Dest holds 4 tiles per section)
+        # tile_cnt: 4; a 32-bit Dest holds 4 tiles per section, as on Quasar
+        [64, 64],
     ],  # Specifying different input sizes to cover different tile counts
 )
 def test_perf_eltwise_unary_sfpu(
