@@ -1,0 +1,7 @@
+ID=t1108-v1t
+TASK=t1108
+CONFIG=t1108-v1t
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1108
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1108/run1108.sh ef845e9eb28a370e7f7c19f3cba6dd46803dddc5 v1t
