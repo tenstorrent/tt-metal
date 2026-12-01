@@ -37,10 +37,10 @@ namespace ttnn::operations::experimental::sparse_kv_dispatch {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
-// Kernel handles (override_runtime_arguments patches the common args of 0..2)
+// Kernel handles (override_runtime_arguments patches the common args of 0..3)
 constexpr tt::tt_metal::KernelHandle kTxKernel = 0, kWorkerKernel = 1, kWorkerKernel1 = 2, kReaderKernel = 3;
-// CBs: ctrl, rank, record, stage and pool first, in this order, on the whole grid or the port cores (the same L1
-// address on every core of every chip: remote cores address them); then each role's own.
+// CBs: ctrl, chunk start, rank, record, stage and pool first, in this order, on the whole grid or the port cores (the
+// same L1 address on every core of every chip: remote cores address them); then each role's own.
 constexpr uint32_t kCtrl = 0, kStage = 1, kPool = 2, kSend = 3, kInbox = 4, kRow = 5, kRank = 6, kRec = 7, kPlan = 8,
                    kReaderQueue = 9, kChooserScratch = 10, kChunkStart = 11;
 // Program semaphores: the worker cores' planner release and NCRISC release; the TX cores' writer <-> reader words

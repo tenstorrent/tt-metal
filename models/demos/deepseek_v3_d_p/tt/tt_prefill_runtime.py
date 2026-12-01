@@ -1024,7 +1024,7 @@ class TtPrefillRuntime:
                 )
                 # A chunk at the full-layer dispatch cutoff compiles the dispatching forward too.
                 planner = self._full_layers_planner()
-                if planner is not None and planner.full_layers_from + chunk <= self.config.max_seq_len:
+                if planner is not None:
                     start = planner.full_layers_from
                     self.prefill_chunk(
                         self.make_chunk_input(stream[:chunk]),
@@ -1068,7 +1068,7 @@ class TtPrefillRuntime:
             [PrefillChunk(0, cache_read_start, cache_read_start + chunk // 2)] + [empty] * (n - 1),
         ]
         planner = self._full_layers_planner()
-        if planner is not None and planner.full_layers_from + chunk <= cfg.max_seq_len:
+        if planner is not None:
             # A forward at the full-layer dispatch cutoff: the dispatching programs.
             start = planner.full_layers_from
             plan.append([PrefillChunk(0, start, start + chunk)] + [empty] * (n - 1))
@@ -1435,8 +1435,9 @@ class TtPrefillRuntime:
             self.model.last_indexer_indices = self._trace_indices_out if capture else None
 
     def _full_layers_planner(self):
-        """The sparse KV dispatch planner when its full layers dispatch from a cache-length cutoff some chunk of this
-        runtime can reach, else None (then no gated forward is warmed or captured)."""
+        """The sparse KV dispatch planner when its full layers dispatch from a cache-length cutoff a whole chunk of this
+        runtime can reach, else None (then no gated forward is warmed or captured; a ragged last chunk past the cutoff
+        gathers)."""
         planner = getattr(get_tt_ccl(self.mesh_device), "sparse_kv_dispatch_planner", None)
         if planner is None or planner.full_layers_from is None:
             return None
@@ -1450,10 +1451,11 @@ class TtPrefillRuntime:
         return planner is not None and start is not None and start >= planner.full_layers_from
 
     def _set_full_layers_dispatch(self, on: bool) -> None:
-        """Makes the forwards that follow run their full layers' gated path (on) or the gather alone."""
-        planner = self._full_layers_planner()
+        """Makes the forwards that follow run their full layers' gated path (on) or the gather alone. Always written:
+        the planner is shared by the mesh's runtimes, so another one's setting must not carry over."""
+        planner = getattr(get_tt_ccl(self.mesh_device), "sparse_kv_dispatch_planner", None)
         if planner is not None:
-            planner.full_layers_dispatch = on
+            planner.full_layers_dispatch = on and self._full_layers_planner() is not None
 
     def _dispatch_capture_possible(self) -> bool:
         """Whether a second capture, with full layers dispatching, fits beside the first and can share its outputs:
