@@ -48,14 +48,13 @@ struct GroupNormProgramFactory {
 struct GroupNormMeshWorkloadFactory {
     using descriptor_factory_t = GroupNormProgramFactory;
 
-    // Every value a hit writes. The shard-backed CBs follow in_addr (the input's CB) and out_addr (the output's).
+    // Every value a hit writes.
     struct HitValues {
         uint32_t in_addr = 0;
         uint32_t gamma_addr = 0;
         uint32_t beta_addr = 0;
         uint32_t out_addr = 0;
         uint32_t eps_bits = 0;
-        bool operator==(const HitValues&) const = default;
     };
 
     struct shared_variables_t {
@@ -67,9 +66,6 @@ struct GroupNormMeshWorkloadFactory {
         // The shard-backed CBs (sharded variants only): over the input's shard and over the output's.
         std::optional<tt::tt_metal::CBHandle> input_cb;
         std::optional<tt::tt_metal::CBHandle> output_cb;
-        // What the last completed hit wrote to this program. Empty after the miss (the first hit always writes) and
-        // while a hit is writing, so a throw part-way through leaves no stale match.
-        std::optional<HitValues> applied;
     };
     using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
 

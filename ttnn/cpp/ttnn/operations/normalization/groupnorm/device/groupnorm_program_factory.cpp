@@ -574,12 +574,6 @@ void GroupNormMeshWorkloadFactory::override_runtime_arguments(
     };
     for (auto& [range, program] : cached.workload.get_programs()) {
         auto& sv = cached.shared_variables.at(range);
-        if (sv.applied == values) {
-            continue;  // the program already holds every value (a steady loop): nothing to write
-        }
-        // After a completed hit the shard-backed CBs hold that hit's addresses; with no record they are unknown.
-        const std::optional<HitValues> previous = sv.applied;
-        sv.applied.reset();  // before the first write: a throw part-way through leaves no stale match
         for (auto& a : sv.reader_args) {
             a.get()[args::reader_rt::IN_ADDR] = values.in_addr;
             a.get()[args::reader_rt::GAMMA_ADDR] = values.gamma_addr;
@@ -592,15 +586,14 @@ void GroupNormMeshWorkloadFactory::override_runtime_arguments(
         for (auto& a : sv.compute_args) {
             a.get()[args::compute_rt::EPS_BITS] = values.eps_bits;
         }
-        // A re-point validates the buffer and makes the next dispatch rebuild the CB's config words: only when the
-        // CB's buffer moved.
-        if (sv.input_cb.has_value() && !(previous.has_value() && previous->in_addr == values.in_addr)) {
+        // Re-point on every hit, even at an unchanged address: the CB config holds a Buffer*, and a new tensor can
+        // reuse a freed tensor's address.
+        if (sv.input_cb.has_value()) {
             UpdateDynamicCircularBufferAddress(program, *sv.input_cb, *t.input.buffer());
         }
-        if (sv.output_cb.has_value() && !(previous.has_value() && previous->out_addr == values.out_addr)) {
+        if (sv.output_cb.has_value()) {
             UpdateDynamicCircularBufferAddress(program, *sv.output_cb, *output.buffer());
         }
-        sv.applied = values;  // after the last write: only a completed update is recorded
     }
 }
 
