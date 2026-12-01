@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""t1108: writes TABLE.txt of the output folder from the records (python -I; no clip is opened here).
+
+  table1108.py <commit> [output folder]
+
+Reads per arm <data>/out/<sha12>-<label>/{results.jsonl,setup.jsonl}, bgkept.<label>.jsonl beside this script, and
+looks.json beside this script: {"<clip>": {"read": "kept" | "repainted" | "unclear", "note": "<what the stills show>"}}
+(the AI's reading of the 0/50/100% stills, by RULE.txt). TABLE-notes.txt beside this script is appended as it is.
+"""
+import json
+import sys
+import time
+from pathlib import Path
+
+D = Path(__file__).resolve().parent
+R = Path("/home/smarton/fasth3/data/t1108/out")
+ARMS = (("m025", "Mystic 0.25", "mystic8-main"), ("v1t", "10Eros-Max Turbo", "turbo8-main"), ("hf", "HyperFlow", "hyperflow-main"), ("lx", "LightX2V", "lightx2v-main"))
+WORD = {"kept": "kept on main", "repainted": "repainted on main too", "unclear": "unclear"}
+
+
+def lines(p):
+    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+
+
+def main(sha, dest):
+    dest = Path(dest)
+    looks = json.loads((D / "looks.json").read_text()) if (D / "looks.json").exists() else {}
+    os_env = dict(TZ="America/Los_Angeles")
+    import os
+
+    os.environ.update(os_env)
+    time.tzset()
+    out = [
+        "t1108: is the background repainted on tt-metal main? Case ex4 (the hedgehog), start frame only, 10 s (243 frames), 1344x768.",
+        f"written {time.strftime('%Y-%m-%d %H:%M PST')}; the rule is RULE.txt in this folder, written before any clip was opened.",
+        f"tree: tt-metal main at its tip {sha[:12]}, built in a worktree of its own; no file of main's edited.",
+        "attention mode: main's own attention, all dense (main has no Sol or sparse switch); one forward a step, no guidance branch.",
+        "prompt kind: the video half of ex4's prompt.txt (the text after 'Generated video:').",
+        "start frame: first.jpg as image= of main's pipeline call (its fl2va path), as the served start-frame request does: EXIF-transposed, RGB,",
+        "  stretched to 1344x768, VAE-encoded as the first latent frame and noised to t = 0.999, and shown to the text encoder as a picture block.",
+        "seed: seed N is main's draw_request_latents with torch.Generator().manual_seed(N), the same call as the request path on ltx-rt;",
+        "  each row's start-noise sha256 (video rows) is given so the ltx-rt sister task's clips can be compared.",
+        "models: Mystic 0.25 and 10Eros-Max Turbo are single pruned files main's loader cannot read. BOTH went through the same driver-side",
+        "  re-pack into main's layout (the folded step table unfolded again; error of the re-packed AdaLN output about 0.13% of the whole, CPU check).",
+        "  HyperFlow and LightX2V are adapters on base H3, loaded by main's own turbo pipeline.",
+        "export: x264 veryfast crf 17, no sharpen, yuv420p (the served stream recipe), from the lossless frames; measure and stills are of that export.",
+        "measure: /home/smarton/chat-run/bgkept.py (kept_min under about 0.4 = repainted: the relayer's line; given beside the stills, never alone).",
+        "stills: read by an AI on the frames at 0/50/100% of each clip; the strips (0/25/50/75/100%) are under strips/. Every cell is NEW.",
+        "",
+        "arm | seed | tree | forwards | attention | new | kept_50 | kept_100 | kept_min | measure says | stills read (AI) | by RULE.txt | strip | video shift | noise sha256",
+    ]
+    verdicts = []
+    for label, name, cell in ARMS:
+        o = R / f"{sha[:12]}-{label}"
+        recs = {r["clip"]: r for r in lines(o / "results.jsonl")}
+        setup = (lines(o / "setup.jsonl") or [{}])[-1]
+        kept = {Path(r["clip"]).stem: r for r in lines(D / f"bgkept.{label}.jsonl")}
+        words = []
+        for seed in (42, 43, 44):
+            clip = f"main-{label}-ex4-s{seed}"
+            r, k, look = recs.get(clip), kept.get(clip), looks.get(clip)
+            if r is None or not (dest / "clips" / f"{clip}.mp4").exists():
+                out.append(f"{name} | {seed} | {sha[:12]} | - | - | not rendered | - | - | - | - | - | - | - | - | -")
+                continue
+            says = "-" if k is None else ("repainted" if k["kept_min"] < 0.4 else "kept")
+            read = look["read"] if look else "not read yet"
+            if look is None or k is None:
+                word = "no verdict: " + ("stills not read yet" if look is None else "no measure")
+            elif read == "unclear":
+                word = "unclear"
+            elif read == says:
+                word = WORD[read]
+            else:
+                word = f"stills and measure disagree (stills decide: {WORD[read]})"
+            if look and read in WORD:
+                words.append(read)
+            nums = " | ".join("-" if k is None else f"{k[x]:.2f}" for x in ("kept_50", "kept_100", "kept_min"))
+            out.append(
+                f"{name} | {seed} | {sha[:12]} | {r.get('events_denoise') or r['forwards']} | all dense | NEW | {nums} | {says} | "
+                f"{read}{': ' + look['note'] if look and look.get('note') else ''} | {word} | strips/{clip}.jpg | "
+                f"{setup.get('video_shift', '-')} | {(r.get('noise_sha256') or {}).get('video', '-')[:16]}"
+            )
+        if len(words) < 2:
+            verdicts.append(f"{name} ({cell}): no arm verdict ({len(words)} clip{'s' if len(words) != 1 else ''} read; the rule asks for 2 seeds)")
+        else:
+            top = max(("kept", "repainted", "unclear"), key=words.count)
+            verdicts.append(f"{name} ({cell}): " + (f"{WORD[top]} ({words.count(top)} of {len(words)} seeds read)" if words.count(top) >= 2 else f"no arm verdict (seeds differ: {', '.join(words)})"))
+    out += ["", "Per arm (at least 2 of its seeds, by RULE.txt; the stills decide where the measure differs):"] + ["  " + v for v in verdicts]
+    notes = D / "TABLE-notes.txt"
+    if notes.exists():
+        out += ["", notes.read_text().rstrip()]
+    tmp = dest / "TABLE.txt.tmp"
+    tmp.write_text("\n".join(out) + "\n")
+    tmp.replace(dest / "TABLE.txt")
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "/home/smarton/fasth3/private/fine-noise/main-vs-ltx-rt")
