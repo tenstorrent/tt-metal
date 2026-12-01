@@ -109,8 +109,8 @@ UntilizeMultiCoreInputAndOutputShardTypeAndShardSpecIdenticalProgramFactory::cre
         .dfb_bindings =
             {DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
              DFBBinding{.dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
-        .compile_time_args =
-            {{"per_core_block_cnt", num_blocks_per_core}, {"per_core_block_tile_cnt", num_tiles_per_block}},
+        .compile_time_args = {{"per_core_block_tile_cnt", num_tiles_per_block}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         .hw_config = std::move(compute_cfg),
     };
 
@@ -128,6 +128,7 @@ UntilizeMultiCoreInputAndOutputShardTypeAndShardSpecIdenticalProgramFactory::cre
 
     KernelRunArgs reader_run{.kernel = READER};
     KernelRunArgs writer_run{.kernel = WRITER};
+    KernelRunArgs compute_run{.kernel = COMPUTE};
     auto cores =
         corerange_to_cores(shard_spec.grid, std::nullopt, shard_spec.orientation == ShardOrientation::ROW_MAJOR);
     for (const auto& core : cores) {
@@ -135,10 +136,11 @@ UntilizeMultiCoreInputAndOutputShardTypeAndShardSpecIdenticalProgramFactory::cre
         uint32_t num_tiles_to_write = num_tiles_per_block * num_blocks_per_core;
         AddRuntimeArgsForNode(reader_run.runtime_arg_values, core, {{"num_tiles_per_core", num_tiles_to_read}});
         AddRuntimeArgsForNode(writer_run.runtime_arg_values, core, {{"num_units", num_tiles_to_write}});
+        AddRuntimeArgsForNode(compute_run.runtime_arg_values, core, {{"per_core_block_cnt", num_blocks_per_core}});
     }
 
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {reader_run, writer_run};
+    run_args.kernel_run_args = {reader_run, writer_run, compute_run};
     run_args.tensor_args = {
         {INPUT, TensorArgument{a.mesh_tensor()}},
         {OUTPUT, TensorArgument{output.mesh_tensor()}},
