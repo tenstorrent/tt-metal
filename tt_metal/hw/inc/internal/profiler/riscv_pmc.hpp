@@ -92,6 +92,7 @@ inline __attribute__((always_inline)) void begin() {
     llk::perf::riscv::select_upper(PROFILE_RISCV_PMC_DM_EV5, PROFILE_RISCV_PMC_DM_EV6);
     llk::perf::riscv::zero_counters_upper();
 #endif
+    llk::perf::riscv::drain();
     cycle_begin = llk::perf::riscv::read_csr<llk::perf::riscv::CSR_MCYCLE>();
     instret_begin = llk::perf::riscv::read_csr<llk::perf::riscv::CSR_MINSTRET>();
 }
@@ -99,6 +100,7 @@ inline __attribute__((always_inline)) void begin() {
 // The selects are re-emitted so each capture is self-describing. No flush here: it needs noc_index.
 inline __attribute__((always_inline)) void end() {
     using namespace llk::perf::riscv;
+    drain();
     const uint32_t pmc3 = read_csr<CSR_MHPMCOUNTER3>();
     const uint32_t pmc4 = read_csr<CSR_MHPMCOUNTER4>();
 #if defined(RISCV_PMC_UPPER)

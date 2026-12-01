@@ -131,6 +131,7 @@ riscv_pmc.decode_launch("blackhole", kind, launch)         # event names, mcycle
 - Circular buffer and semaphore waits retire instructions (about 0.3 to 0.4 IPC on BRISC and NCRISC) and no event marks them, so whether a core is waiting cannot be read off these counters directly.
 - `DE_STALL_SYNC` is a load-queue drain, not a wait on the Tensix, despite its name.
 - Normalize per Tensix instruction pushed and compare across configurations, not across cores.
+- A `fence` (`llk::perf::riscv::drain`) retires the loads and stores in flight before each edge of the window, so `EX_INST_RET` and the `minstret` delta over a window agree exactly. Without it they differed by one count that followed the surrounding code, and the public ISA does not describe that.
 
 | Question | Selects (`PMC`, or `PMC_DM` on Quasar DMs) | Metric | Caveat |
 |---|---|---|---|
