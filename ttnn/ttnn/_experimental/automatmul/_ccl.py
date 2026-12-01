@@ -16,6 +16,12 @@ def _mesh_check(mesh):
         raise ValueError(f"the fused collectives need a 2D mesh, got {tuple(mesh.shape)}")
 
 
+def topology(mesh, axis):
+    """GCL: "ring" or "line": how the collectives run the groups of this mesh axis (the debug hook CCL_LINE=1 forces
+    the line)."""
+    return "ring" if _op().automatmul_ccl_topology(mesh, axis)[1] else "line"
+
+
 def _prices(cw, S, activation=None):
     return dict(_op().automatmul_ccl_prices(cw, S, activation=activation))
 

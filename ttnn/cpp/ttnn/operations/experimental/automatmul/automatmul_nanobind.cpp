@@ -652,6 +652,11 @@ void bind_automatmul(nb::module_& mod) {
         },
         nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
     mod.def("automatmul_ccl_path", &amm::ccl_path, nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
+    mod.def(
+        "automatmul_ccl_topology",
+        [](tt::tt_metal::distributed::MeshDevice* mesh, uint32_t axis) { return amm::ccl_topology(mesh, axis); },
+        nb::arg("mesh"), nb::arg("axis"),
+        R"doc(GCL: a mesh axis' groups as the collectives see them: (dies per group, ring, links, groups).)doc");
 
     mod.def(
         "automatmul_matmul_stats",

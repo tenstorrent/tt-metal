@@ -100,8 +100,8 @@ std::mutex g_ccl_mu;
 // destroyed, since at process exit its meshes are already closed (destroying their semaphores then crashes), as the
 // device objects a Python process holds in module globals are never torn down after the device either.
 // keyed by (MeshDevice::id(), axis) (an id is unique per opened mesh: a closed mesh's pointer is reused by the next one)
-std::map<std::pair<int, uint32_t>, std::unique_ptr<MeshRing>>& g_rings =
-    *new std::map<std::pair<int, uint32_t>, std::unique_ptr<MeshRing>>();
+std::map<std::tuple<int, uint32_t, bool>, std::unique_ptr<MeshRing>>& g_rings =
+    *new std::map<std::tuple<int, uint32_t, bool>, std::unique_ptr<MeshRing>>();
 // per (mesh, worker cores): (arrival, ready) global semaphores (_ccl.sems: made once, before any trace)
 using SemMap = std::map<std::pair<int, std::vector<prim::Core>>, std::pair<GlobalSemaphore, GlobalSemaphore>>;
 SemMap& g_sems = *new SemMap();
@@ -137,9 +137,9 @@ uint32_t axis_of(MeshDevice* mesh, std::optional<uint32_t> axis) {
     return shape[0] > 1 ? 0 : 1;
 }
 
-MeshRing& ring_of(MeshDevice* mesh, uint32_t axis) {
+MeshRing& ring_of(MeshDevice* mesh, uint32_t axis, bool force_line = false) {
     std::lock_guard<std::mutex> lock(g_ccl_mu);
-    auto& p = g_rings[{mesh->id(), axis}];
+    auto& p = g_rings[{mesh->id(), axis, force_line}];
     if (p) {
         return *p;
     }
@@ -164,7 +164,7 @@ MeshRing& ring_of(MeshDevice* mesh, uint32_t axis) {
         r_->lin.push_back(li);
     }
     // ring: every group's ends are fabric neighbours (an even group of >= 4: the gather's halves)
-    bool ring = n >= 4 && n % 2 == 0 && prim::debug::get("CCL_LINE") != std::optional<std::string>("1");
+    bool ring = n >= 4 && n % 2 == 0 && !force_line;
     for (uint32_t gi = 0; gi < r_->groups && ring; ++gi) {
         const auto& nd = r_->nodes[gi];
         const auto a = eth_dir(*mesh, nd[n - 1], nd[0]), b = eth_dir(*mesh, nd[n - 1], nd[n - 2]);
@@ -172,7 +172,7 @@ MeshRing& ring_of(MeshDevice* mesh, uint32_t axis) {
         ring = a && b && c && d && *a != *b && *c != *d && !forwarding_links(*mesh, nd[n - 1], nd[0]).empty() &&
                !forwarding_links(*mesh, nd[0], nd[n - 1]).empty();
     }
-    if (!galaxy() && r_->groups == 1 && n == ccl::N) {
+    if (!galaxy() && r_->groups == 1 && n == ccl::N && !force_line) {
         ring = true;  // QB2's (1, 4) mesh: a ring over the 2 x 2 box by construction (X1), as before
     }
     r_->geo.n = n;
@@ -367,7 +367,11 @@ bool x_is_dram(const Tensor& x) {
 Tensor x_dram(const Tensor& x) { return x_is_dram(x) ? x : ttnn::to_memory_config(x, ttnn::DRAM_MEMORY_CONFIG); }
 
 // GCL: any 2D mesh; the collective's axis and its groups (ring_of): the group size n of the weight's split
-MeshRing& mesh_check(MeshDevice* mesh, std::optional<uint32_t> axis) { return ring_of(mesh, axis_of(mesh, axis)); }
+// the debug hook CCL_LINE=1 at prep: the weight's groups run the line schedule even where the fabric closes the ring
+bool line_hook() { return prim::debug::get("CCL_LINE") == std::optional<std::string>("1"); }
+MeshRing& mesh_check(MeshDevice* mesh, std::optional<uint32_t> axis) {
+    return ring_of(mesh, axis_of(mesh, axis), line_hook());
+}
 
 uint32_t ag_kbw(uint32_t Ktl, uint32_t kbw) {
     if (Ktl % 2) {
@@ -526,6 +530,7 @@ CollectiveWeightPtr prepare_ag_weight(
     cw->kbw = kbw;
     cw->ilv = ilv;
     cw->axis = ring.axis;
+    cw->force_line = line_hook();
     return cw;
 }
 
@@ -557,6 +562,7 @@ CollectiveWeightPtr prepare_ag_swiglu_weight(
     cw->kbw = kbw;
     cw->ilv = ilv;
     cw->axis = ring.axis;
+    cw->force_line = line_hook();
     return cw;
 }
 
@@ -580,6 +586,7 @@ CollectiveWeightPtr prepare_rs_weight(
     cw->mesh = mesh;
     cw->Nb = N / ring.n;
     cw->axis = ring.axis;
+    cw->force_line = line_hook();
     return cw;
 }
 
@@ -589,7 +596,7 @@ std::vector<std::pair<std::string, double>> ccl_prices(
     const auto& L = *w.layout;
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);
-        auto& ring = ring_of(w.mesh, w.axis);
+        auto& ring = ring_of(w.mesh, w.axis, w.force_line);
         const auto geo = cost::geometry(L);
         const auto p = ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S, [&](uint32_t M) { return amm_plan(L, epi, M); },
                                      &ring.geo, &geo);
@@ -599,7 +606,7 @@ std::vector<std::pair<std::string, double>> ccl_prices(
         return {{"fused", p.fused}, {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
                 {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk}};
     }
-    auto& ring = ring_of(w.mesh, w.axis);
+    auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);
     const auto epi = ccl::ccl_epi(std::nullopt);
     return ccl::rs_prices(L, w.Nb, S, ring.geo, geo, [&](uint32_t M) { return amm_plan(L, epi, M); });
@@ -637,7 +644,7 @@ Tensor all_gather_matmul(
         if (kind.empty()) {
             const auto geo = cost::geometry(L);
             kind = ccl::choose_ag(ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S,
-                                                [&](uint32_t M) { return amm_plan(L, epi, M); }, &ring_of(mesh, w.axis).geo,
+                                                [&](uint32_t M) { return amm_plan(L, epi, M); }, &ring_of(mesh, w.axis, w.force_line).geo,
                                                 &geo));
         }
         ent->path = kind;
@@ -648,13 +655,13 @@ Tensor all_gather_matmul(
                                        tt::tt_metal::MemoryConfig{}));
         if (kind == "fused") {
             ent->program = "FusedAG";
-            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring_of(mesh, w.axis).geo, cost::geometry(L));
+            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring_of(mesh, w.axis, w.force_line).geo, cost::geometry(L));
         } else {
             ent->program = "AllGather";
         }
         w.calls[key] = ent;
     }
-    const Tensor G = buf(mesh, "G", {1, 1, S, ring_of(mesh, w.axis).n * w.Ktl * 32});
+    const Tensor G = buf(mesh, "G", {1, 1, S, ring_of(mesh, w.axis, w.force_line).n * w.Ktl * 32});
     const Tensor xd = x_dram(x);  // FIX-1: the kernels read DRAM interleaved pages (a copy is freed after the launch)
     struct Free {
         const Tensor& t;
@@ -672,7 +679,7 @@ Tensor all_gather_matmul(
             prim::Epilogue e;
             e.act = ccl::ccl_epi(activation).act;
             e.fp32_out = false;
-            const auto ls = per_group(mesh, ring_of(mesh, w.axis), kernel_dir, G, out, w.W, [&](const ccl::CclEnv& env) {
+            const auto ls = per_group(mesh, ring_of(mesh, w.axis, w.force_line), kernel_dir, G, out, w.W, [&](const ccl::CclEnv& env) {
                 return ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env,
                                            ccl::AgIo{addrs[0], addrs[1], addrs[2], addr_of(G)});
             });
@@ -687,7 +694,7 @@ Tensor all_gather_matmul(
     }
     // split: own gather into G, then automatmul on the full grid
     if (ent->launches.empty()) {
-        auto& ring = ring_of(mesh, w.axis);
+        auto& ring = ring_of(mesh, w.axis, w.force_line);
         auto ln = per_group(mesh, ring, kernel_dir, xd, G, xd, [&](const ccl::CclEnv& env) {
             return std::vector<ccl::CclLaunch>{
                 ccl::build_all_gather(S, w.Ktl * 32, w.kbw, w.ilv, ring.geo.L, env, addr_of(xd), addr_of(G))};
@@ -736,7 +743,7 @@ Tensor matmul_reduce_scatter(
         throw std::invalid_argument("automatmul: x K = " + std::to_string(x.logical_shape()[3]) +
                                     " does not match the weight's per-die K " + std::to_string(L.K));
     }
-    auto& ring = ring_of(mesh, w.axis);
+    auto& ring = ring_of(mesh, w.axis, w.force_line);
     const auto key = call_key("rs", S, std::nullopt, path, x);
     std::shared_ptr<CclCall> ent;
     if (auto it = w.calls.find(key); it != w.calls.end()) {
@@ -829,7 +836,7 @@ Tensor matmul_reduce_scatter(
 // ------------------------------------------------------------------------------------------------ introspection
 std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
     const auto& L = *w.layout;
-    auto& ring = ring_of(w.mesh, w.axis);
+    auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);
@@ -838,6 +845,11 @@ std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std:
     }
     const auto epi = ccl::ccl_epi(std::nullopt);
     return ccl::choose_rs(ccl::rs_prices(L, w.Nb, S, ring.geo, geo, [&](uint32_t M) { return amm_plan(L, epi, M); }));
+}
+
+std::tuple<uint32_t, bool, uint32_t, uint32_t> ccl_topology(MeshDevice* mesh, uint32_t axis) {
+    const auto& r = ring_of(mesh, axis_of(mesh, axis), line_hook());
+    return {r.n, r.geo.ring, r.geo.L, r.groups};
 }
 
 std::vector<std::pair<std::string, CclCallInfo>> ccl_calls(const CollectiveWeight& w) {

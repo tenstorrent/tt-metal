@@ -34,6 +34,7 @@ struct CollectiveWeight {
     uint32_t Ktl = 0, kbw = 0, ilv = 2;  // "ag": the slice width in tiles, the gather's K block, the K interleave
     uint32_t Nb = 0;                     // "rs": the output block width per die
     uint32_t axis = 1;                   // GCL: the mesh axis the collective runs on (its groups: ring_of)
+    bool force_line = false;             // GCL: prepared under the debug hook CCL_LINE=1 (line schedule on a ring)
     std::map<std::string, std::shared_ptr<CclCall>> calls;
 };
 using CollectiveWeightPtr = std::shared_ptr<CollectiveWeight>;
@@ -83,6 +84,8 @@ struct CclCallInfo {
     std::vector<CclLaunchInfo> launchers;
 };
 std::vector<std::pair<std::string, CclCallInfo>> ccl_calls(const CollectiveWeight& w);
+// GCL: the groups of a mesh axis as the collectives see them: (dies per group, ring (else line), links, groups)
+std::tuple<uint32_t, bool, uint32_t, uint32_t> ccl_topology(tt::tt_metal::distributed::MeshDevice* mesh, uint32_t axis);
 void ccl_clear_calls(CollectiveWeight& w);
 std::vector<std::tuple<uint64_t, std::string, std::vector<uint32_t>, Tensor>> ccl_bufs();
 bool ccl_drop_buf(uint64_t mesh, const std::string& name, const std::vector<uint32_t>& shape);
