@@ -1,0 +1,4 @@
+open cuts beside this one, from the project's records, none measured together with it: 2 dense forwards instead of 3 (ddss) 0.52 s (measured, passed, task 1065)
+low-res first 2 forwards 1.59 s, or 2.05 s with Sol counting them (measured, task 1072, quality verdict open)
+prompt-encode reuse 0.29 s only on a request that repeats its prompt and frames (default on ltx-rt; nothing for a stream that sends a new prompt every clip)
+closed: 1 dense forward 0.95 s missed on shimmer at 10 s (task 1065); decoding under the next clip's forwards at most 0.15 s (task 1067)
