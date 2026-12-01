@@ -158,6 +158,24 @@ def test_sliced_layer_chip_local(device):
         buffers["untilize and gather in one program (xg)"], _ = timed(
             device, "untilize and row gather in one program (xg)", lambda: op.untilize_gather_rows(x_tiles, row_index)
         )
+        # with the trim on, row_index() launches nothing: the gather program that follows writes the index itself
+        # (the kernel-agent line's 9d292fc51e0). The index it writes must be the index program's, and its rows too.
+        op.trims = frozenset({"xg"})
+
+        def index_and_gather():  # (both calls every time: the pair is what a layer runs)
+            index = op.row_index(idx_rm, all_offsets)
+            assert getattr(op, "_row_index_pending", None) is not None, "row_index() did not defer with the trim xg"
+            rows = op.untilize_gather_rows(x_tiles, index)
+            assert getattr(op, "_row_index_pending", None) is None, "the gather did not take the deferred row index"
+            return rows, index
+
+        (buffers["untilize and gather that writes the row index (xg)"], deferred_index), _ = timed(
+            device, "row index + untilize and row gather, the index written by the gather (xg)", index_and_gather
+        )
+        op.trims = frozenset()
+        same = bool(torch.equal(ttnn.to_torch(deferred_index), ttnn.to_torch(row_index)))
+        logger.info(f"HY4_G50S local: the row index written by the gather program equals the index program's: {same}")
+        assert same, "the row index written by the untilize + gather program differs from the index program's"
 
     # the chip's slice of the group's experts, shared order
     chip = SLICE * 4 + group

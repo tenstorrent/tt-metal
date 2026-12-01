@@ -277,48 +277,15 @@ class TtSlicedRoutedExperts:
         n = self.chunk // BANKS
         trims = getattr(self, "trims", frozenset())
         deferred = (
-            not inverse
-            and "xg" in trims
-            and "xidx" not in trims
-            and not getattr(self, "x_row_major_gather", False)
+            not inverse and "xg" in trims and "xidx" not in trims and not getattr(self, "x_row_major_gather", False)
         )
         if deferred:
-            # the row gather that follows (untilize_gather_rows) computes and writes this row index in its writer;
-            # here only a one-core launch whose kernel returns at once (the program keeps its place in a capture)
-            pending = getattr(self, "_row_index_pending", None)
-            if pending is None:
-                pending = self._row_index_pending = {}
-            pending[id(out)] = (out, indices_rm, all_offsets)
-            while len(pending) > 8:
-                pending.pop(next(iter(pending)))
-            one = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
-            rt = ttnn.RuntimeArgs()
-            rt[0][0] = [0]
-            kernel = ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "shared_index.cpp"),
-                core_ranges=one,
-                compile_time_args=[
-                    CB_SCRATCH, self.chunk, self.topk, self.local, self.cap, idx_page, out_page, off_page, 2,
-                ],  # fmt: skip
-                runtime_args=rt,
-                common_runtime_args=[
-                    indices_rm.buffer_address(),
-                    all_offsets.buffer_address(),
-                    self.local_ids.buffer_address(),
-                    out.buffer_address(),
-                    0,
-                ],
-                config=self._dm(),
-            )
-            cb = ttnn.CBDescriptor(
-                total_size=64,
-                core_ranges=one,
-                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=64)],
-            )
-            self._run(
-                [indices_rm, all_offsets, self.local_ids, out],
-                ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]),
-            )
+            # The row gather that follows (untilize_gather_rows) computes and writes this row index in its writer:
+            # nothing is launched here. ONE index can wait at a time, and it must be taken by the next
+            # untilize_gather_rows of this object (an index nobody writes would be read as it lies in DRAM).
+            waiting = getattr(self, "_row_index_pending", None)
+            assert waiting is None, "a deferred row index was never written: no untilize_gather_rows took it"
+            self._row_index_pending = (out, indices_rm, all_offsets)
             return out
         scratch = BANKS * n * (idx_page + out_page) + off_page + 64 + 64
         inv = None
@@ -556,9 +523,11 @@ class TtSlicedRoutedExperts:
         max_span = min(tile_rows, (max_units - 1) // blocks + 2)  # tile rows a core's units can span
         experts_page = _page(4 * self.num_routed_experts)
         # a row index from a deferred row_index(): this program's writer computes and writes it
-        pending = getattr(self, "_row_index_pending", None) or {}
-        entry = pending.get(id(row_index))
-        fused = entry is not None and entry[0] is row_index
+        entry = getattr(self, "_row_index_pending", None)
+        fused = entry is not None
+        if fused:  # (the index row_index() deferred to this program: this one and no other)
+            assert entry[0] is row_index, "untilize_gather_rows: another row index is waiting to be written"
+            self._row_index_pending = None
         pick_page, off_page = _page(2 * self.topk), _page(4 * self.num_routed_experts)
         if fused:
             _, picks_rm, offsets = entry
@@ -624,11 +593,7 @@ class TtSlicedRoutedExperts:
             ],  # fmt: skip
             runtime_args=[],
             common_runtime_args=[row_index.buffer_address(), out.buffer_address()]
-            + (
-                [picks_rm.buffer_address(), offsets.buffer_address(), self.local_ids.buffer_address()]
-                if fused
-                else []
-            ),
+            + ([picks_rm.buffer_address(), offsets.buffer_address(), self.local_ids.buffer_address()] if fused else []),
             config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
         )
 
