@@ -10,8 +10,8 @@ from each of the 28 loop layers of a scaled-FP8 cache, returned as their bytes. 
 stage, the op runs its whole-mesh chip-table program.
 
 Gated: the median over ``_ITERATIONS`` reads of the slowest chip's real-time-profiler window for the op's program, in a
-two-sided band around a measured reference, so a regression and an unrecorded speed-up both fail. The functional
-contract (offsets, FP8 as bytes, program-cache hits, determinism, rejections) is
+two-sided band around a reference measured for the host's power class, so a regression and an unrecorded speed-up both
+fail. The functional contract (offsets, FP8 as bytes, program-cache hits, determinism, rejections) is
 test_deepseek_prefill_read_padded_kv_cache.py's.
 """
 
@@ -38,12 +38,25 @@ SLOT, START = 1, CHUNK  # a chunk-aligned start in the second slot
 KERNEL = "read_padded_kv_cache.cpp"
 _WARMUP = 3
 _ITERATIONS = 20
-# Median device time (ns) of the 20 reads. Measured 2026-12-01 on one BH Galaxy off the CI pool (IOMMU on, TDP limit
-# 130 W), this test at fixed code, eight processes: medians 34560-34741 ns, single reads 33872-35702 ns. The band is
-# wider than that spread (0.5% between medians, +/-3% per read) because no CI pool has measured it yet; re-centre it on
-# the pool's readings.
-_REFERENCE_NS = 34_700
+# Median device time (ns) of the 20 reads, per host power class (perf_gate.power_class: the TDP limit, which sets the
+# chips' clocks). An unknown class fails rather than gate against the wrong reference.
+#  8kw: CI run 46649552418, bh_sc1 runner (TDP limit 75 W, IOMMU on), one process: median 32797 ns over 20 reads
+#       (min 32173, max 33072).
+#  14kw: measured 2026-12-01 on one BH Galaxy off the CI pool (IOMMU on, TDP limit 130 W), this test at fixed code,
+#       eight processes: medians 34560-34741 ns, single reads 33872-35702 ns.
+# The band is wider than either spread (0.5% between 14kw medians, +/-3% per read) because each class has few runs.
+_REFERENCE_NS = {"8kw": 32_800, "14kw": 34_700}
 _MARGIN = 0.05
+
+
+def _reference_ns(cls: str) -> int:
+    """The reference median for a host power class; fails the test for a class with none (unknown included)."""
+    if cls not in _REFERENCE_NS:
+        pytest.fail(
+            f"read_padded_kv_cache perf gate: no reference for host power class {cls!r} "
+            f"(references exist for {sorted(_REFERENCE_NS)}); measure one on such a host before gating it"
+        )
+    return _REFERENCE_NS[cls]
 
 
 def _scalar(mesh_device, value: int) -> ttnn.Tensor:
@@ -124,20 +137,22 @@ def test_read_padded_kv_cache_handoff_performance(mesh_device, device_params):
         len(samples_ns) == _ITERATIONS
     ), f"expected {_ITERATIONS} {KERNEL} programs in the window, got {len(samples_ns)}"
     median_ns = statistics.median(samples_ns)
+    cls = power_class()
     rows_per_chip = KV_LAYERS * CHUNK // (sp * tp)
     logger.info(
         f"read_padded_kv_cache handoff read, {sp}x{tp} {ttnn.get_fabric_config(mesh_device).name}, "
         f"{rows_per_chip} rows/chip of {int(cache.shape[-1])} B: median {median_ns:.0f} ns over {_ITERATIONS} "
-        f"(min {min(samples_ns):.0f}, max {max(samples_ns):.0f}), host power class {power_class()}; "
+        f"(min {min(samples_ns):.0f}, max {max(samples_ns):.0f}), host power class {cls}; "
         f"samples {[round(s) for s in samples_ns]}"
     )
     ttnn.deallocate(slot_idx)
     ttnn.deallocate(kv_actual_global)
     ttnn.deallocate(cache)
 
-    lower, upper = _REFERENCE_NS * (1 - _MARGIN), _REFERENCE_NS * (1 + _MARGIN)
+    reference_ns = _reference_ns(cls)
+    lower, upper = reference_ns * (1 - _MARGIN), reference_ns * (1 + _MARGIN)
     assert_perf_gate(
         lower <= median_ns <= upper,
         f"read_padded_kv_cache handoff read {median_ns:.0f} ns outside [{lower:.0f}, {upper:.0f}] ns "
-        f"(reference {_REFERENCE_NS} ns +/- {_MARGIN:.0%})",
+        f"(host power class {cls}: reference {reference_ns} ns +/- {_MARGIN:.0%})",
     )
