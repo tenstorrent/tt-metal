@@ -1,0 +1,23 @@
+{
+ "placed": "19:50 PST 2026-11-30 on the controls' frame-100 stills under the 96 px grid (cuts/grids/grid-<control>.png, half size), before any measure of any clip was read or computed; by AI on those stills. fur = 96x96 on the hedgehog's belly (case 4) and the owl's left cheek (case 1); face = 192x192 around the person in the alley (case a seed 6), who is about 80 px tall there.",
+ "fur": {
+  "s8-dense-c4-s42": [288, 480, 96, 96],
+  "s8-dense-c4-s43": [288, 480, 96, 96],
+  "s8-dense-c1-s42": [288, 384, 96, 96],
+  "fl8-dense-c4-s42": [288, 480, 96, 96],
+  "fl8-dense-c4-s43": [288, 480, 96, 96],
+  "fl8-dense-c1-s42": [288, 384, 96, 96],
+  "fl4-ctl-10s-c4-s42": [288, 480, 96, 96],
+  "fl4-ctl-10s-c4-s43": [288, 480, 96, 96],
+  "fl4-ctl-10s-c1-s42": [288, 384, 96, 96],
+  "fl4-ctl-4s-c4-s42": [288, 480, 96, 96],
+  "fl4-ctl-4s-c4-s43": [288, 480, 96, 96],
+  "fl4-ctl-4s-c1-s42": [336, 384, 96, 96]
+ },
+ "face": {
+  "s8-dense-ca-s6": [648, 384, 192, 192],
+  "fl8-dense-ca-s6": [684, 372, 192, 192],
+  "fl4-ctl-10s-ca-s6": [684, 372, 192, 192],
+  "fl4-ctl-4s-ca-s6": [684, 372, 192, 192]
+ }
+}

@@ -42,6 +42,9 @@ QUEUE = ("host_prep", "upload", "device", "dispatch", "compute")
 WAIT = ("readback", "readback_join")
 JOIN = ("unpatchify", "tiling", "stitch", "blend", "concat")
 TARGET_S = 3.7
+# a counted clip whose first forward is this far over a steady dense forward compiled programs for a rung the
+# arm's warm-up clip had not used: left out of the means and named
+COMPILED_S = 1.0
 
 
 def mean(xs):
@@ -115,7 +118,7 @@ def arms(rows):
     for r in rows:
         a = out.setdefault(
             stem(r["name"], r.get("label")),
-            {"clips": [], "warm": [], "failed": [], "rung": set(), "flags": set(), "bad_flags": 0, "lat": {}},
+            {"clips": [], "warm": [], "failed": [], "compiled": [], "rung": set(), "flags": set(), "bad_flags": 0, "lat": {}},
         )
         a.setdefault("label", r.get("label"))
         for line in r.get("log") or []:
@@ -131,6 +134,9 @@ def arms(rows):
         s = split(r)
         if s is None:
             a["failed"].append(f"{r['name']}: steps or flags missing")
+            continue
+        if s["setup"] is not None and s["setup"] > COMPILED_S:
+            a["compiled"].append(f"{r['name']} {r['render_s']:.2f} s (forward 1 {s['first']:.2f} s)")
             continue
         a["meta"] = {k: r.get(k) for k in ("kind", "attention", "forwards", "frames", "per_request_env", "label")}
         a["meta"]["job"] = r.get("job")
@@ -201,6 +207,11 @@ def line(name, a, table):
         text += " NOT serving's time: this job's ladder padded the clip to rung 120320; serving pads it to 77824."
     if a["warm"]:
         text += f" Warm-up clip (not counted): {', '.join(f2(w) for w in a['warm'])} s."
+    if a["compiled"]:
+        text += (
+            f" Left out of the means (compiled programs for a rung its warm-up clip had not used): "
+            f"{'; '.join(a['compiled'])}."
+        )
     if a["bad_flags"]:
         text += f" WARNING: {a['bad_flags']} clips ran other dense flags than planned."
     if a["failed"]:

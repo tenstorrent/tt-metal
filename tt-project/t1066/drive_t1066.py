@@ -410,6 +410,12 @@ def test_t1066(mesh_device):
             error = render(f"warm_j{JOB or int(time.time())}_{todo[0][0]}", warm, "4", 1, keep=False, frames_of=("4", 42))
             if error is not None:
                 raise error
+            if warm["frames"] == 107 and fits("the second warm-up clip", warm["main"], True):
+                # job 788: a 4 s clip of the alley prompt packs to the rung under the other cases' rung and
+                # compiled its programs inside a counted clip (10.46 s against 4.2 s): warm that rung too
+                error = render(f"warm_j{JOB or int(time.time())}_{next(iter(arms))}-ca-s6", warm, "a", 1, keep=False, frames_of=("a", 6))
+                if error is not None:
+                    raise error
             for name, a, case, seed in todo:
                 if not fits(name, a["main"], False):
                     break
