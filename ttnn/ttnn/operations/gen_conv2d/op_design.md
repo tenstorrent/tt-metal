@@ -15,7 +15,8 @@
 
 | Entry point | Role | Calls `validate` |
 |-------------|------|------------------|
-| `gen_conv2d(input, weight, kernel_size, *, out_channels, bias, stride, padding, dilation, groups, padding_mode, activation, output_dtype, output_layout, memory_config, compute_kernel_config)` | builds the program descriptor and dispatches **exactly one** `ttnn.generic_op` | first line |
+| `gen_conv2d_impl(input, weight, kernel_size, *, out_channels, bias, stride, padding, dilation, groups, padding_mode, activation, output_dtype, output_layout, memory_config, compute_kernel_config)` | the op's own form: builds the program descriptor and dispatches **exactly one** `ttnn.generic_op` (`_dispatch`) | first line |
+| `gen_conv2d(*, input_tensor, weight_tensor, device, in_channels, ..., conv_config, compute_config, memory_config, slice_config, return_output_dim, return_weights_and_bias)` | Refinement 8: drop-in for `ttnn.conv2d`. It normalizes the native arguments, uploads a host input, resolves the weight form (raw → op prepare; op-prepared registry; native-prepared decoded by black box, read in place or relaid once), and calls the same `_dispatch` | `_gate_cell` before any device work |
 | `prepare_conv2d_weights(torch_weight, *, input_shape, kernel_size, stride, padding, dilation, groups, input_dtype, input_layout, input_memory_config, weight_dtype, device)` | host-side reorder into the **banded, tap-strided K layout** (§Prepared tensor layouts), `ttnn.from_torch(..., layout=TILE, dtype=weight_dtype, DRAM interleaved)` | yes (shared axes helper; axes it cannot see — output dtype/layout, activation, padding_mode — are not checked there) |
 | `prepare_conv2d_bias(torch_bias, *, same kwargs)` | host-side bias **K-tile**: `[1, 1, 32, num_bands·N_band_tiles·32]`, row 0 = bias, rows 1..31 = 0, TILE, `weight_dtype`, DRAM | yes (same helper) |
 

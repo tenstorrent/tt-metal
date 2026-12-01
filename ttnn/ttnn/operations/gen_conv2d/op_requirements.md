@@ -266,7 +266,7 @@ If 008 / 009 and the latency-bound group turn out to need different levers, file
 > as gen_conv3d's Refinements 7–9 did for conv3d. The op's own call form stays, as `gen_conv2d_impl`: the golden
 > suite and the existing unit tests call it (the golden suite already imports `gen_conv2d_impl`).
 
-### [ ] Refinement 8 — Native ttnn.conv2d API (drop-in): signature, Conv2dConfig, raw / returned / native-prepared weights, return forms
+### [~] Refinement 8 — Native ttnn.conv2d API (drop-in): signature, Conv2dConfig, raw / returned / native-prepared weights, return forms
 
 **Type**: generality (API)
 
@@ -355,6 +355,39 @@ Golden device time per case stays within 2% of the port's (golden harness, Phase
   tests/ttnn/unit_tests/operations/conv/test_conv2d.py`. Report its pass count and every failure by cause (refused
   by design, wrong values, crash, L1). Do not chase the L1 failures here: Refinement 9 owns them.
 - Device times as above (the perf gate).
+
+**Outcome** (partial):
+- Landed: the native signature, every return form and all three weight forms. Native-prepared weights are read in
+  place when their layout is the op's own (HEIGHT and WIDTH, C_in % 32 == 0). Every other layout (DRAM's 8-channel
+  blocks, BLOCK, groups, C_in 16 / 48) gets a one-time host relayout, cached per tensor.
+- Conv2dConfig and compute_config are honored and the native refusals match their texts.
+- Parity test: 44/44. Swap plugin: 172 passed, 1 failed (Refinement 9's L1 call 1), 48 skipped by the test itself.
+- `weight_form` is gated in `NATIVE_SUPPORTED`, not the registry SUPPORTED: tagging it on golden cells renames every
+  golden nodeid.
+- Missing: the flattened TILE form when W % 32 != 0 → Refinement 8a.
+
+### [ ] Refinement 8a — Flattened TILE activations / outputs whose rows are not tile-aligned (W % 32 != 0)
+
+**Type**: generality (API)
+
+**Goal**: the native flattened TILE form `[1, 1, N·H·W, C]` packs pixels of consecutive rows into one tile when
+`W % 32 != 0`. Today gen_conv2d's native form refuses such an input (UnsupportedAxisValue), and returns
+`[N, H_out, W_out, C_out]` instead of `[1, 1, N·H_out·W_out, C_out]` for a TILE output with `W_out % 32 != 0` and
+`N·H_out > 1`. That is a recorded divergence.
+- Reader: the TILE fill addresses an input pixel `(n, h, w)` by flat index `p = (n·H + h)·W + w`, i.e. tile row
+  `p / 32`, row in tile `p % 32`. Today it uses per-image-row tiles `(n·H + h)·Wt + w / 32`.
+- Writer: TILE output goes to flat tile rows; a block's boundary tiles are shared with the neighbouring block's
+  pixels.
+- Sharded TILE inputs: the shard spec rows are flat tile rows.
+
+**Lever**: a CT flag `flat_tiles` on the reader's TILE fill (tile index from the flat pixel index; the untilized
+row offset `p % 32` goes into the window) and on the writer's TILE output. For the output, write whole flat tiles
+from an L1 staging tile-row when a block covers whole output rows (`block_w_out == W_out`). Split boundary tile-rows
+by pixel range so that two cores never write the same tile, or align the M split to flat 32-pixel boundaries.
+
+**Done when**: the parity test's TILE-output cases assert `[1, 1, N·H_out·W_out, C_out]` for every W_out. A
+flattened TILE input with W = 16 / 48 passes. The golden suite and device times are unchanged (the flag is off on
+every golden case).
 
 ### [ ] Refinement 9 — L1 plan within the L1 the device leaves free: the CB overflows round 3 brought on tt-metal's conv2d tests
 

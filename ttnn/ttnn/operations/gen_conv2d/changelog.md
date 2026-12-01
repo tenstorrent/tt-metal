@@ -695,3 +695,69 @@ All 3 ideas were measured, with their option menus. 2 graduated:
 - **block2d:** the one path for tile-direct convs on BLOCK_SHARDED input.
 
 1 (multi-injector) was a win but superseded, since it conflicts with the pipeline on the same stage. conv2d-017 went 23.2 → 11.9 µs, now under tt-metal's 13.7, and 015 and 014 also meet their bars. 016, 043, 037 and 044 are faster too, with no guard-set regression.
+
+## Refinement 8 — Native ttnn.conv2d API (drop-in): signature, Conv2dConfig, raw / returned / native-prepared weights, return forms
+- Date: 2026-12-01
+- What was done:
+  - `gen_conv2d` is now the native form: keyword-only, exactly `ttnn.conv2d`'s signature and return forms
+    (output; `+ (H_out, W_out)`; `+ (weight, bias)`; both). `gen_conv2d_impl` is the op's own form, unchanged,
+    and both run through one `_dispatch` (one `generic_op`). Golden / unit tests call `gen_conv2d_impl` (the unit
+    tests were renamed at the import).
+  - Input: `[N, H, W, C]` or flattened `[1, 1, N*H*W, C]`, ROW_MAJOR / TILE, DRAM / L1 shards, or a host tensor
+    (uploaded DRAM interleaved, freed after the call). The flattened form is read in place: `_dispatch` takes the
+    logical NHWC shape and the pages are the same. Input C > in_channels (padded channels) is taken with zero weight
+    rows (groups = 1).
+  - Weights, three forms (gated by `NATIVE_SUPPORTED["weight_form"]`): raw host OIHW (bf16 / fp32) prepared in
+    the call by the op's `prepare_conv2d_weights` in `conv_config.weights_dtype`; op_prepared (what the op returned),
+    recognized by a registry keyed by (buffer address, padded shape, dtype, layout) that holds the tensor, so a hit
+    on an allocated entry is the same buffer; entries are dropped when the tensor is deallocated or only the registry
+    still references it (ttnn.Tensor has no weakref). native_prepared: the layout is decoded by black box, once per
+    call configuration: `ttnn.prepare_conv_weights` / `prepare_conv_bias` with the call's own arguments on an
+    index-coded float32 tensor, read back **with its padded shape**. The native layouts keep real weights past the
+    logical shape, e.g. DRAM C_in=32: logical 288 rows, data in 384. If the decoded matrix is the op's own layout
+    (tap-major, C_in % 32 == 0: HEIGHT and WIDTH placements measured), the tensor is read in place, with no copy.
+    Otherwise (DRAM interleaved: C_in blocks of 8 channels per kh row; BLOCK: blocks per core column; groups;
+    C_in 16 / 48) it is relaid on the host once per tensor through the op's prepare, then cached by the
+    native tensor. Native-prepared biases ([1, 1, 1, C_out], padded rows 0) are read in place.
+  - Conv2dConfig: weights_dtype, activation (RELU; anything else raises UnsupportedAxisValue), output_layout (None
+    config → TILE), padding_mode (Zeros / Replicate), deallocate_activation are honored. The rest are accepted
+    hints. compute_config: the native DeviceComputeKernelConfig or a ComputeConfigDescriptor. None →
+    `init_device_compute_kernel_config(arch)` (LoFi, fp32_dest_acc_en False, approx True). The native refusals
+    are reproduced as RuntimeError with the native text (zero stride / kernel / channels / batch / groups,
+    act_block_w_div 0, act_block_h_override % 32), probed from the native op.
+  - `weight_form` is not added to the registry SUPPORTED. A registry axis must be tagged on every golden cell, and
+    that adds `-weight_form=op_prepared` to every golden nodeid. The harness's no-regression check keys prior-passing
+    cells by nodeid, so it would read all 63 as vanished. It lives in `NATIVE_SUPPORTED` and is gated by the native
+    form only.
+  - The parity unit test's module opens its device with l1_small_size 16384 (the native op needs it). The
+    directory conftest now adds the module-device marker only where a module has not set its own.
+- Divergences from the native op (recorded; tests read either):
+  - output placement: DRAM interleaved unless memory_config. The native op's L1Full path returns L1 shards.
+  - output_layout is honored. The native op's DRAM path returns TILE whatever output_layout says.
+  - **a TILE output with W_out % 32 != 0 and N*H_out > 1 is returned as [N, H_out, W_out, C_out].** Its flattened
+    TILE form packs pixels of different rows into one tile, which the writer does not produce. A flattened TILE input
+    with W % 32 != 0 (N*H > 1) is refused with UnsupportedAxisValue for the same reason → Refinement 8a.
+  - the `conv_config.shard_layout` hint for a host input is not used: the input is uploaded DRAM interleaved.
+  - dilation 0 raises RuntimeError. The native op accepts it.
+  - slice_config is ignored. The op streams from DRAM by itself.
+- Accuracy achieved: PCC ≥ 0.99 against torch and against ttnn.conv2d (≥ 0.98 with bf8 weights) on all 44 parity
+  cases (16×16 / 8×{16,32} images, C_in 16–128, C_out 64, 3×3, bias / no bias, ReLU).
+- Golden test progress: slice of 8 / 63 (BLOCK bf8 pointwise, DRAM RM, TILE, depthwise bf4, regression set) passing
+  through gen_conv2d_impl. The device program is untouched, so device times are unchanged.
+- Swap plugin (`-p tests.ttnn.unit_tests.operations.gen_conv2d.native_swap_plugin
+  tests/ttnn/unit_tests/operations/conv/test_conv2d.py`): **172 passed, 1 failed, 48 skipped** of 221.
+  - The 48 skips are the test's own (`Row major layout not compatible with bfloat8_b`).
+  - The 1 failure is L1: `test_conv_dram` 48×48 2904→2904 bf8 HiFi4, "Statically allocated circular buffers ...
+    grow to 1671616 B". That is call 1 of Refinement 9's list, owned there.
+  - No wrong values, no crashes, no refusals.
+- Issues encountered:
+  - native prepared weights read back by logical shape lost the rows past it. Fixed by reading the padded tensor;
+    block-float tensors are widened to fp32 on the host first.
+  - `ttnn.prepare_conv_bias` needs `conv_config.weights_dtype` set (bad optional access otherwise).
+  - `ttnn.prepare_conv_weights` refuses bf8 weights for a DRAM input standalone. The parity test uses HEIGHT / BLOCK
+    for the bf8 native-prepared cases.
+- Tests added: `tests/ttnn/unit_tests/operations/gen_conv2d/test_gen_conv2d_native_parity.py` (44 cases: raw bf16
+  / fp32 / weights_dtype bf8; returned weights passed back with no second preparation; native-prepared interleaved /
+  height / width / block / groups 2 / C_in 16 / 48 and bf8; bias / no bias × none / ReLU; config None + compute None;
+  output ROW_MAJOR / TILE × W 16 / 32; host / DRAM 4-D / flattened, RM / TILE, height-sharded inputs; all four
+  return forms; deallocate_activation; the activation refusal and the 8 native argument errors with their texts).

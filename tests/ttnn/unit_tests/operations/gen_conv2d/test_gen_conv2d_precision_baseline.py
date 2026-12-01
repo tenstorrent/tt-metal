@@ -21,7 +21,7 @@ import torch
 import ttnn
 
 from models.common.utility_functions import comp_allclose, comp_pcc
-from ttnn.operations.gen_conv2d import gen_conv2d, prepare_conv2d_bias, prepare_conv2d_weights
+from ttnn.operations.gen_conv2d import gen_conv2d_impl as gen_conv2d, prepare_conv2d_bias, prepare_conv2d_weights
 from eval.golden_tests.gen_conv2d.helpers import _tolerance_for, pytorch_gen_conv2d
 from eval.metrics import check_output, compute_metrics_torch
 

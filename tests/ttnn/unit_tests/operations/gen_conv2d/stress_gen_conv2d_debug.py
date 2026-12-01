@@ -24,7 +24,7 @@ import time
 
 import torch
 import ttnn
-from ttnn.operations.gen_conv2d import gen_conv2d, prepare_conv2d_weights, prepare_conv2d_bias
+from ttnn.operations.gen_conv2d import gen_conv2d_impl as gen_conv2d, prepare_conv2d_weights, prepare_conv2d_bias
 import ttnn.operations.gen_conv2d.gen_conv2d_program_descriptor as pd
 from eval.golden_tests.gen_conv2d.helpers import pytorch_gen_conv2d
 

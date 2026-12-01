@@ -4,6 +4,7 @@
 from .gen_conv2d import (
     EXCLUSIONS,
     INPUT_TAGGERS,
+    NATIVE_SUPPORTED,
     PROPERTIES,
     SUPPORTED,
     gen_conv2d,
@@ -26,5 +27,6 @@ __all__ = [
     "INPUT_TAGGERS",
     "SUPPORTED",
     "EXCLUSIONS",
+    "NATIVE_SUPPORTED",
     "PROPERTIES",
 ]

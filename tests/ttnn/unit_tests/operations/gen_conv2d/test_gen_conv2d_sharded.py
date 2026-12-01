@@ -16,7 +16,7 @@ import pytest
 import torch
 import ttnn
 
-from ttnn.operations.gen_conv2d import gen_conv2d, prepare_conv2d_bias, prepare_conv2d_weights
+from ttnn.operations.gen_conv2d import gen_conv2d_impl as gen_conv2d, prepare_conv2d_bias, prepare_conv2d_weights
 from eval.golden_tests.gen_conv2d.helpers import (
     _tolerance_for,
     create_ttnn_input_tensor,

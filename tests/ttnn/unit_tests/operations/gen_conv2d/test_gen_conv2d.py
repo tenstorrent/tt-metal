@@ -23,7 +23,7 @@ import torch
 import ttnn
 
 from ttnn.operations.gen_conv2d import (
-    gen_conv2d,
+    gen_conv2d_impl as gen_conv2d,
     default_compute_kernel_config,
     prepare_conv2d_bias,
     prepare_conv2d_weights,
