@@ -486,6 +486,10 @@ public:
     void place_in_program_local_l1(tt::tt_metal::ProgramDescriptor& desc, const tt::tt_metal::CoreRangeSet& mux_cores);
     void place_in_program_local_l1(tt::tt_metal::Program& program, const tt::tt_metal::CoreRangeSet& mux_cores);
 
+    // The named compile-time args of the mux's forwarder and manager kernels, without the ids of the two mux-core
+    // semaphores that add_fabric_mux_v2_to_program adds.
+    std::unordered_map<std::string, uint32_t> get_fabric_mux_v2_named_compile_time_args() const;
+
 private:
     friend void add_fabric_mux_v2_to_program(
         tt::tt_metal::Program& program,
@@ -518,7 +522,6 @@ private:
         uint32_t link_idx,
         tt::tt_metal::NOC forwarder_noc);
 
-    std::unordered_map<std::string, uint32_t> get_fabric_mux_v2_named_compile_time_args() const;
     void validate_logical_channel_id(uint8_t logical_channel_id) const;
     // Checks that this config can move to program-local L1 and returns the size of the circular buffer that holds it.
     uint32_t validate_program_local_l1_placement() const;

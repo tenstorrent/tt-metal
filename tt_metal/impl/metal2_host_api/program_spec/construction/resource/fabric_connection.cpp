@@ -9,6 +9,8 @@
 #include <iterator>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -35,79 +37,42 @@ using tt::tt_fabric::RoutingDirection;
 // The worker semaphores of one connection: teardown and buffer index.
 constexpr size_t kSemaphoresPerConnection = 2;
 
-// Where one target of a spec goes on a device: the direction of the first hop, and the fabric node that the
-// connection's packets go to (the neighbour for a direction target, the peer for a peer target).
-struct ResolvedFabricConnectionTarget {
-    RoutingDirection direction;
-    FabricNodeId dst;
-};
-
-// The neighbour of `src` on its own mesh in direction target `direction` of `connection`. A 1D fabric has one mesh, so
-// a 1D target never connects to another mesh.
-FabricNodeId NeighbourInDirection(
-    const tt::tt_fabric::ControlPlane& control_plane,
-    const experimental::FabricConnectionsSpec& connection,
-    const FabricNodeId& src,
-    RoutingDirection direction) {
-    const auto chips = control_plane.get_intra_chip_neighbors(src, direction);
-    TT_FATAL(
-        !chips.empty(),
-        "FabricConnectionsSpec '{}': fabric node {} has no fabric neighbour in direction {}. Hint: the op handles the "
-        "edges of the fabric: give the devices at an edge their own ProgramSpec that lists only the directions they "
-        "have (one ProgramSpec per device range of a MeshWorkload), or that does not bind the spec",
-        connection.unique_id,
-        src,
-        direction);
-    return FabricNodeId(src.mesh_id, chips.front());
-}
-
 // Whether `node` is a fabric node of the system that `control_plane` manages.
 bool IsFabricNodeOfSystem(const tt::tt_fabric::ControlPlane& control_plane, const FabricNodeId& node) {
     const auto& connectivity = control_plane.get_mesh_graph().get_intra_mesh_connectivity();
     return *node.mesh_id < connectivity.size() && node.chip_id < connectivity[*node.mesh_id].size();
 }
 
+// The name of `connection` at the start of its error messages.
+std::string ConnectionOwner(const experimental::FabricConnectionsSpec& connection) {
+    return fmt::format("FabricConnectionsSpec '{}'", connection.unique_id);
+}
+
 // Each target of `connection` resolved on the device of `src`, in target order.
-std::vector<ResolvedFabricConnectionTarget> ResolveTargets(
+std::vector<ResolvedFabricTarget> ResolveTargets(
     const tt::tt_fabric::ControlPlane& control_plane,
     bool is_2d_fabric,
     const FabricNodeId& src,
     const experimental::FabricConnectionsSpec& connection) {
-    std::vector<ResolvedFabricConnectionTarget> resolved;
+    const std::string owner = ConnectionOwner(connection);
+    std::vector<ResolvedFabricTarget> resolved;
     if (const auto* directions = std::get_if<experimental::Fabric1DTargets>(&connection.targets)) {
         TT_FATAL(
             !is_2d_fabric,
             "FabricConnectionsSpec '{}' has 1D targets, but the fabric is not in a 1D mode",
             connection.unique_id);
         std::ranges::transform(*directions, std::back_inserter(resolved), [&](RoutingDirection direction) {
-            return ResolvedFabricConnectionTarget{
-                direction, NeighbourInDirection(control_plane, connection, src, direction)};
+            return ResolveDirectionTarget(control_plane, src, direction, owner);
         });
     } else {
         TT_FATAL(
             is_2d_fabric,
             "FabricConnectionsSpec '{}' has 2D targets, but the fabric is not in a 2D mode",
             connection.unique_id);
-        for (const auto& peer : std::get<experimental::Fabric2DTargets>(connection.targets)) {
-            TT_FATAL(
-                peer != src,
-                "FabricConnectionsSpec '{}': peer target {} is the Program's own fabric node",
-                connection.unique_id,
-                peer);
-            TT_FATAL(
-                IsFabricNodeOfSystem(control_plane, peer),
-                "FabricConnectionsSpec '{}': peer target {} is not a fabric node of the system",
-                connection.unique_id,
-                peer);
-            const auto direction = control_plane.get_forwarding_direction(src, peer);
-            TT_FATAL(
-                direction.has_value(),
-                "FabricConnectionsSpec '{}': fabric node {} has no route to peer target {}",
-                connection.unique_id,
-                src,
-                peer);
-            resolved.push_back(ResolvedFabricConnectionTarget{*direction, peer});
-        }
+        std::ranges::transform(
+            std::get<experimental::Fabric2DTargets>(connection.targets),
+            std::back_inserter(resolved),
+            [&](const FabricNodeId& peer) { return ResolvePeerTarget(control_plane, src, peer, owner); });
     }
 
     std::set<RoutingDirection> directions;
@@ -155,34 +120,114 @@ ConnectionSemaphores CreateConnectionSemaphores(
 
 }  // namespace
 
+FabricDevices ResolveFabricDevices(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, std::string_view what) {
+    TT_FATAL(
+        tt::tt_fabric::GetFabricConfig(mesh_device) != tt::tt_fabric::FabricConfig::DISABLED,
+        "A Program with {} needs the fabric to be enabled",
+        what);
+    const auto& control_plane = mesh_device.impl().metal_env().get_control_plane();
+    TT_FATAL(
+        control_plane.get_fabric_tensix_config() != tt::tt_fabric::FabricTensixConfig::UDM,
+        "A Program with {} does not support the UDM fabric tensix config yet",
+        what);
+    FabricDevices fabric_devices{
+        .control_plane = &control_plane,
+        .is_2d_fabric = control_plane.get_fabric_context().is_2D_routing_enabled(),
+        .coords = std::vector<distributed::MeshCoordinate>(devices.begin(), devices.end())};
+    std::ranges::transform(
+        fabric_devices.coords, std::back_inserter(fabric_devices.srcs), [&](const distributed::MeshCoordinate& device) {
+            return mesh_device.get_fabric_node_id(device);
+        });
+    return fabric_devices;
+}
+
+// A 1D fabric has one mesh, so a direction target never connects to another mesh.
+ResolvedFabricTarget ResolveDirectionTarget(
+    const tt::tt_fabric::ControlPlane& control_plane,
+    const FabricNodeId& src,
+    RoutingDirection direction,
+    std::string_view owner) {
+    const auto chips = control_plane.get_intra_chip_neighbors(src, direction);
+    TT_FATAL(
+        !chips.empty(),
+        "{}: fabric node {} has no fabric neighbour in direction {}. Hint: the op handles the "
+        "edges of the fabric: give the devices at an edge their own ProgramSpec that lists only the directions they "
+        "have (one ProgramSpec per device range of a MeshWorkload), or that does not bind the spec",
+        owner,
+        src,
+        direction);
+    return ResolvedFabricTarget{direction, FabricNodeId(src.mesh_id, chips.front())};
+}
+
+ResolvedFabricTarget ResolvePeerTarget(
+    const tt::tt_fabric::ControlPlane& control_plane,
+    const FabricNodeId& src,
+    const FabricNodeId& peer,
+    std::string_view owner) {
+    TT_FATAL(peer != src, "{}: peer target {} is the Program's own fabric node", owner, peer);
+    TT_FATAL(
+        IsFabricNodeOfSystem(control_plane, peer),
+        "{}: peer target {} is not a fabric node of the system",
+        owner,
+        peer);
+    const auto direction = control_plane.get_forwarding_direction(src, peer);
+    TT_FATAL(direction.has_value(), "{}: fabric node {} has no route to peer target {}", owner, src, peer);
+    return ResolvedFabricTarget{*direction, peer};
+}
+
+void CheckFabricLinkExists(
+    const tt::tt_fabric::ControlPlane& control_plane,
+    const FabricNodeId& src,
+    RoutingDirection direction,
+    uint32_t link,
+    const NodeCoord& node,
+    std::string_view owner) {
+    const size_t num_links = control_plane.get_active_fabric_eth_channels_in_direction(src, direction).size();
+    TT_FATAL(
+        link < num_links,
+        "{}: node {} uses link {}, but direction {} of fabric node {} has {} links",
+        owner,
+        node.str(),
+        link,
+        direction,
+        src,
+        num_links);
+}
+
+FabricLinkUsage::FabricLinkUsage(size_t num_devices, bool exclusive) :
+    exclusive_(exclusive), used_by_device_(num_devices) {}
+
+void FabricLinkUsage::claim(
+    size_t device_index, const FabricNodeId& src, RoutingDirection direction, uint32_t link, std::string_view owner) {
+    TT_FATAL(
+        used_by_device_.at(device_index).emplace(direction, link).second || !exclusive_,
+        "{}: (direction {}, link {}) of fabric node {} is used by more than one fabric connection of the Program",
+        owner,
+        direction,
+        link,
+        src);
+}
+
 FabricConnectionsBySpec RegisterFabricConnections(
     distributed::MeshDevice& mesh_device,
     const distributed::MeshCoordinateRange& devices,
     const ProgramSpec& spec,
+    FabricLinkUsage& link_usage,
     detail::ProgramImpl& program_impl) {
     FabricConnectionsBySpec connections;
     if (spec.advanced_options.fabric_connections.empty()) {
         return connections;
     }
-    TT_FATAL(
-        tt::tt_fabric::GetFabricConfig(mesh_device) != tt::tt_fabric::FabricConfig::DISABLED,
-        "A Program with fabric connections needs the fabric to be enabled");
-
-    const auto& control_plane = mesh_device.impl().metal_env().get_control_plane();
-    TT_FATAL(
-        control_plane.get_fabric_tensix_config() != tt::tt_fabric::FabricTensixConfig::UDM,
-        "A Program with fabric connections does not support the UDM fabric tensix config yet");
-    const bool is_2d_fabric = control_plane.get_fabric_context().is_2D_routing_enabled();
-    const std::vector<distributed::MeshCoordinate> coords(devices.begin(), devices.end());
-    std::vector<FabricNodeId> srcs;
-    std::ranges::transform(coords, std::back_inserter(srcs), [&](const distributed::MeshCoordinate& device) {
-        return mesh_device.get_fabric_node_id(device);
-    });
-    const bool exclusive_links = !spec.advanced_options.fabric_connection_options.disable_exclusive_fabric_link_check;
-    std::vector<std::set<std::pair<RoutingDirection, uint32_t>>> used_links_by_device(srcs.size());
+    const FabricDevices fabric_devices = ResolveFabricDevices(mesh_device, devices, "fabric connections");
+    const auto& control_plane = *fabric_devices.control_plane;
+    const bool is_2d_fabric = fabric_devices.is_2d_fabric;
+    const std::vector<distributed::MeshCoordinate>& coords = fabric_devices.coords;
+    const std::vector<FabricNodeId>& srcs = fabric_devices.srcs;
 
     for (const auto& connection : spec.advanced_options.fabric_connections) {
-        std::vector<std::vector<ResolvedFabricConnectionTarget>> targets_by_device;
+        const std::string owner = ConnectionOwner(connection);
+        std::vector<std::vector<ResolvedFabricTarget>> targets_by_device;
         std::ranges::transform(srcs, std::back_inserter(targets_by_device), [&](const FabricNodeId& src) {
             return ResolveTargets(control_plane, is_2d_fabric, src, connection);
         });
@@ -199,29 +244,10 @@ FabricConnectionsBySpec RegisterFabricConnections(
                     CreateConnectionSemaphores(program_impl, connection, node, target_index);
                 for (size_t device_index = 0; device_index < srcs.size(); ++device_index) {
                     const FabricNodeId& src = srcs[device_index];
-                    const ResolvedFabricConnectionTarget& target = targets_by_device[device_index][target_index];
+                    const ResolvedFabricTarget& target = targets_by_device[device_index][target_index];
                     std::vector<uint32_t>& words = resolved.words_by_device[device_index].second[node];
-                    const size_t num_links =
-                        control_plane.get_active_fabric_eth_channels_in_direction(src, target.direction).size();
-                    TT_FATAL(
-                        link < num_links,
-                        "FabricConnectionsSpec '{}': node {} uses link {}, but direction {} of fabric node {} has {} "
-                        "links",
-                        connection.unique_id,
-                        node.str(),
-                        link,
-                        target.direction,
-                        src,
-                        num_links);
-                    TT_FATAL(
-                        used_links_by_device[device_index].emplace(target.direction, link).second || !exclusive_links,
-                        "FabricConnectionsSpec '{}': (direction {}, link {}) of fabric node {} is used by more than "
-                        "one "
-                        "fabric connection of the Program",
-                        connection.unique_id,
-                        target.direction,
-                        link,
-                        src);
+                    CheckFabricLinkExists(control_plane, src, target.direction, link, node, owner);
+                    link_usage.claim(device_index, src, target.direction, link, owner);
                     const auto eth_channel = tt::tt_fabric::get_worker_fabric_router_channel(
                         control_plane, src, target.dst, target.direction, link);
                     tt::tt_fabric::record_worker_fabric_connection_for_emule(src, target.dst, node, target.direction);
