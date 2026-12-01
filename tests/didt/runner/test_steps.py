@@ -67,7 +67,7 @@ CHIP_LOGS = {
         "=== 1 failed in 9.00s ===\n",
         1,
     ),
-    "probe": ((TESTDATA / "probe_error_chip0_a08u14.log").read_text(), 1),
+    "probe": ((TESTDATA / "probe_error_chip0_a08u14.txt").read_text(), 1),
 }
 # a per-chip child sees itself as device 0
 ND_CHILD = (
@@ -133,10 +133,10 @@ class FakeShell:
             log.write_text("Device 27: Timeout waiting for dispatch\n")
             return 137
         if outcome == "fail":
-            log.write_text(ORIGINAL_LOOP + (TESTDATA / "nd_report.log").read_text())
+            log.write_text(ORIGINAL_LOOP + (TESTDATA / "nd_report.txt").read_text())
             return 1
         if outcome == "l1_ecc_sweep":
-            log.write_text((TESTDATA / "l1_ecc_core_sweep_k15u02.log").read_text())
+            log.write_text((TESTDATA / "l1_ecc_core_sweep_k15u02.txt").read_text())
             return 0
         if outcome == "r2r":
             log.write_text(

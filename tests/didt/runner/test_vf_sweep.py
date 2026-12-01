@@ -16,7 +16,7 @@ from tests.didt.runner.chips import Chip
 from tests.didt.runner.test_steps import CHIPS, TESTDATA, FakeShell
 
 WEEKLY = load(Path(__file__).parents[1] / "runner_configs" / "weekly.json")
-REAL = (TESTDATA / "vf_sweep_c10u08.log").read_text()
+REAL = (TESTDATA / "vf_sweep_c10u08.txt").read_text()
 LOG_LINE = "2026-11-29 03:03:02.048 | INFO     | tt_py_test_utils_common.op_test_base:{} - {}"
 GALAXY_MINIMAL = WEEKLY.steps[0].ids[0]
 
@@ -440,7 +440,7 @@ def test_gtest_step_runs_binary_with_filter_and_json(tmp_path, monkeypatch):
     assert "TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE" in first["env"]
 
 
-MESH = (TESTDATA / "vf_sweep_mesh_c10u14.log").read_text()
+MESH = (TESTDATA / "vf_sweep_mesh_c10u14.txt").read_text()
 
 
 def test_sweep_points_from_real_mesh_log():

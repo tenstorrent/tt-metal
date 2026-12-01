@@ -42,7 +42,7 @@ def test_pytest_failed_reason():
 
 def test_pytest_tt_throw_reason_is_its_message():
     # testdata/SOURCES.txt: the FAILED line says only "TT_THROW @ <file>:101: tt::exception"
-    r = classify_pytest((TESTDATA / "l1_ecc_minimal_k15u02.log").read_text(), 1)
+    r = classify_pytest((TESTDATA / "l1_ecc_minimal_k15u02.txt").read_text(), 1)
     assert r == Result(
         Status.FAIL, "TT_THROW: Chip 9 core 11-7: BRISC halted on an L1 double-bit error at bank 31 row 13"
     )
@@ -166,8 +166,8 @@ def test_gddr_result_warns_on_corrected_and_fails_on_uncorrected():
 
 
 def test_loop_seconds_real_log():
-    # testdata/iteration_loop.log: see testdata/SOURCES.txt; loop 12:04:27.134 -> 12:07:11.506
-    seconds, iterations = loop_seconds(TESTDATA / "iteration_loop.log")
+    # testdata/iteration_loop.txt: see testdata/SOURCES.txt; loop 12:04:27.134 -> 12:07:11.506
+    seconds, iterations = loop_seconds(TESTDATA / "iteration_loop.txt")
     assert round(seconds, 3) == 164.372 and iterations == 1000
 
 
@@ -175,9 +175,9 @@ def test_loop_seconds_real_nd_logs():
     # testdata/SOURCES.txt; duty 12:21:41.623 -> 12:23:20.973, child 12:44:09.915 -> 12:45:42.370,
     # pass 15:20:33.478 -> 15:22:09.995
     for name, expected in (
-        ("nd_duty_dev16.log", (99.35, 10)),
-        ("nd_write_ack_chip16.log", (92.455, 10)),
-        ("nd_pass_duty.log", (96.517, 10)),
+        ("nd_duty_dev16.txt", (99.35, 10)),
+        ("nd_write_ack_chip16.txt", (92.455, 10)),
+        ("nd_pass_duty.txt", (96.517, 10)),
     ):
         seconds, iterations = loop_seconds(TESTDATA / name)
         assert (round(seconds, 3), iterations) == expected, name

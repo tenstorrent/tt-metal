@@ -69,7 +69,7 @@ def test_triage_device_not_in_snapshot_keeps_dev_only():
 
 
 def test_nd_report_real_minimal():
-    devices, warnings = nd_report_devices(read("nd_minimal_dev16.log"), c10u08)
+    devices, warnings = nd_report_devices(read("nd_minimal_dev16.txt"), c10u08)
     assert warnings == []
     (d,) = devices
     assert {k: d[k] for k in IDENTITY} == {
@@ -105,7 +105,7 @@ def test_nd_report_real_minimal():
 
 def test_nd_report_real_duty():
     # This log also holds log_nd_cores' per-check "ND device 16 [...] pattern:" line, which is not a summary.
-    devices, warnings = nd_report_devices(read("nd_duty_dev16.log"), c10u08)
+    devices, warnings = nd_report_devices(read("nd_duty_dev16.txt"), c10u08)
     assert warnings == []
     (d,) = devices
     assert {k: d[k] for k in IDENTITY} == c10u08[16].as_dict()
@@ -123,11 +123,11 @@ def test_nd_report_interval_zero_is_empty():
 
 def test_nd_report_real_pass_is_empty():
     # 32 Chip map lines and "ND report: 0 of 32", no summary
-    assert nd_report_devices(read("nd_pass_duty.log"), c10u08) == ([], [])
+    assert nd_report_devices(read("nd_pass_duty.txt"), c10u08) == ([], [])
 
 
 def test_nd_report_bdf_mismatch_warns():
-    text = read("nd_minimal_dev16.log").replace(
+    text = read("nd_minimal_dev16.txt").replace(
         "Chip map device 16: UBB4 ASIC1 /dev/tenstorrent/24 0000:81:00.0",
         "Chip map device 16: UBB4 ASIC2 /dev/tenstorrent/25 0000:82:00.0",
     )
@@ -144,7 +144,7 @@ def test_nd_report_missing_chip_joins_on_snapshot_order():
     chips31 = by_dev([Chip(i, c.bdf, c.tray, c.asic, c.asic_id, c.kmd) for i, c in enumerate(kept)])
     text = "".join(
         line.replace("device 16", "device 15")
-        for line in read("nd_minimal_dev16.log").splitlines(True)
+        for line in read("nd_minimal_dev16.txt").splitlines(True)
         if "Chip map device 15:" not in line
     )
     devices, warnings = nd_report_devices(text, chips31)
@@ -155,7 +155,7 @@ def test_nd_report_missing_chip_joins_on_snapshot_order():
 
 def test_nd_report_child_joins_on_parent_chip_id():
     # The child ran with TT_VISIBLE_DEVICES=16, saw one chip and logged it as device 0.
-    devices, warnings = nd_report_devices(read("nd_write_ack_chip16.log"), c10u08, dev_override=16)
+    devices, warnings = nd_report_devices(read("nd_write_ack_chip16.txt"), c10u08, dev_override=16)
     (d,) = devices
     assert {k: d[k] for k in IDENTITY} == c10u08[16].as_dict()
     assert (d["failed_checks"], d["checks"], d["pattern"], d["hung"]) == (3, 10, "whole grid (120 cores)", False)
