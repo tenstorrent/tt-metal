@@ -674,6 +674,110 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 - The golden suite is unchanged otherwise.
 - No golden perf case is more than 3% slower (they are all bf16).
 
+### [~] Refinement 20 — Wormhole support (W1): compile and pass the golden suite on Wormhole, Blackhole unchanged
+
+**Goal**: the op runs on Wormhole (WH B0, the card on this machine) for every config native `ttnn.group_norm` runs on WH, with the Blackhole path unchanged. Every refinement so far was built and measured on Blackhole only; this is the first WH run.
+
+**Verifier notes** (from the WH device checks of 2026-11-30 at `c1811676`: unit dir 496 failed / 2 passed, native-arg proofs 14 failed / 1 passed, smoke 20/20 failed):
+- **Blocking class: knob-turn first, then a re-evaluation.**
+- **1. Compute kernel does not compile on WH.** `kernels/groupnorm_sc_N_1_HW_C_b_compute.cpp`, 441 of 450 programs fail in JIT:
+  - l.490–491: `TT_OP_UNPACR_NOP(...)` is called with the Blackhole 9-argument form. The WH macro (`tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_ops.h:935`) takes 2 arguments (`Unpack_block_selection, NoOp`).
+  - l.296: `load_replay_buf` is not declared on WH. The WH replay API differs (see `tt_llk_wormhole_b0` for the replay-buffer helpers).
+  - Fix these and anything else the WH compiler reports. Keep the Blackhole instruction words exactly as they are: put the WH variant under an arch guard (`#ifdef ARCH_WORMHOLE` / `ARCH_BLACKHOLE` in the kernel, an arch check on the host). Do not rewrite the BH path.
+- **2. WH refusals to re-evaluate once it compiles.** The host plan currently refuses on WH:
+  - bf8b `C = 2080 / 2112` (`test_groupnorm_sc_N_1_HW_C_b_bf8b.py::test_more_than_64_channel_tiles`, e.g. `(2,1,1024,2080)`, `(2,1,4096,2112)`): `no feasible column-slice count`.
+  - ragged block-sharded out of place, straddle / grpcol / padcol cases (`test_groupnorm_sc_N_1_HW_C_b_ragged.py::test_ragged_oop`, e.g. `rm_1024x1280_7x8_grpcol`, `rm_4096x640_6x8_padcol`): `static CBs (… B) exceed the L1 left beside the shards (… B)` / fully resident.
+  - WH L1 per core is smaller than BH's. Read the L1 size and the kernel-config ring size from the device / HAL; do not use the BH constants.
+  - **A refusal is acceptable only where native `ttnn.group_norm` also cannot run that config on WH.** For every refused config, run native on WH (same shape, grid, layout, dtypes, in_place, memory config) and record the result. Where native runs, make ours run (e.g. a smaller column-slice / chunk plan, streaming instead of fully resident, fewer static CBs). Where native also fails, keep the refusal as a WH-only `ValueError` / `NotImplementedError` and list it.
+- **SUPPORTED / EXCLUSIONS.** Blackhole's SUPPORTED, EXCLUSIONS and INVALID stay exactly as they are. Any WH-only exclusion must be arch-conditional, carry the native-on-WH evidence in a comment, and be listed in the Outcome.
+- **Kernel-config ring.** Kernel text is close to the BH ring (70 688 B, see `l1_ledger.md`). Check the WH ring with `--dev`. If WH code overflows it, split by CT-specialized role, as the queue rule says.
+- **Blackhole must not change**, in behaviour or speed. There is no BH card on this machine.
+  - Every BH-visible change must be behind an arch guard, so the BH kernel text and host plan are byte-for-byte what they were.
+  - State in the Outcome which files changed and why each change is BH-neutral. The BH re-check runs separately on a BH machine after this refinement.
+- **WH speed is not a goal here.** For information, record WH device-ns of the PERF FOCUS cases next to native on WH in `changelog.md`. Do not compare them with BH numbers.
+
+**Done when**:
+- The WH golden suite (`eval/golden_tests/groupnorm_sc_N_1_HW_C_b`) shows supported_fail = 0 with every SUPPORTED cell passing, apart from WH-only exclusions that carry native-on-WH failure evidence.
+- The op's unit test directory `tests/ttnn/unit_tests/operations/groupnorm_sc_N_1_HW_C_b/` passes on WH, `--dev` and plain, including `test_native_arg_proofs.py`. Tests that hit a WH-only exclusion assert the refusal.
+- No BH-path code changes outside arch guards. `l1_ledger.md` gets a WH column for whatever differs.
+
+**Outcome**: Partial (2026-11-30). The op compiles and runs on WH. The unit dir passes 497 / 498 on WH, plain and
+`--dev`. The one failure is `test_native_arg_proofs.py::test_large_mean_vs_native_welford[mean100]`, an arch-free
+precision gap whose fix changes BH too, so it is Refinement 20b. Golden (WH): 4 473 cells run, 4 418 pass, 22 fail, 33
+skip as infeasible. The 22 failures are one WH-only planner refusal, and native also fails it on WH.
+- **Files changed, and why each is BH-neutral.**
+  - `kernels/groupnorm_sc_N_1_HW_C_b_compute.cpp`: three `#if defined(ARCH_WORMHOLE)` guards with the BH lines verbatim
+    in `#else`. Resolving `ARCH_WORMHOLE` as undefined (the BH build) gives a source line-for-line identical to the
+    pre-R20 kernel (1 170 lines, script check), so the BH binary is unchanged. The guards cover:
+    - a WH `load_replay_buf` shim over `lltt::record`;
+    - the WH 2-argument `UNPACR_NOP` pair (ZEROSRC + SET_DVALID) for the pass-2 seed;
+    - the pass-1 moments multiplies at AddrMod slots 4 / 5, encoded relative to slot 4 and run with
+      `ADDR_MOD_SET_Base` set. This was a silent WH runtime bug: the 2-bit slot field aliased slots 0 / 1.
+  - `groupnorm_sc_N_1_HW_C_b_program_descriptor.py`: one comment at the `plan_or_raise` raise site naming the WH-only
+    refusals and their native evidence. No code.
+  - `groupnorm_sc_N_1_HW_C_b.py` (SUPPORTED / EXCLUSIONS / validate), the reader / writer kernels and the planner code:
+    unchanged.
+  - Tests:
+    - `test_native_arg_proofs.py`: an arch-free test bug fixed. A NaN dict key raised `KeyError` on every arch; the
+      outputs are now paired with the fills by position.
+    - `test_groupnorm_sc_N_1_HW_C_b_bf8b.py::test_more_than_64_channel_tiles`: a branch under
+      `device.arch() == WORMHOLE_B0` asserts the refusal; the BH branch is unchanged.
+    - `_perf_focus_native_bench.py`: new and not collected.
+  - Docs: `l1_ledger.md` (Wormhole section: budget / ring / `P` / banks, binaries, refusals, all 25 WH PERF FOCUS
+    plans with `ρ`), `changelog.md` (incl. WH PERF FOCUS device ns next to native on WH).
+- **WH-only refusals** (the planner's existing device-budget check → `NotImplementedError`, "no feasible column-slice
+  count"). Both run on BH.
+  - bfloat8_b `C` = 2080 / 2112 (65 / 66 channel tiles): 1 403 584 – 1 437 184 B of static CBs at the minimum chunk
+    vs the 1 393 056 B WH budget. Native on WH refuses bfloat8_b input. The unit test asserts the refusal on WH.
+  - Float32 `(1, 1, 16384, 1152)` G = 32 → L1 interleaved output (22 golden cells, TILE + RM × 11 affine): the output
+    takes 1 179 648 B of each of the 64 banks, leaving 213 408 B, below every slice. Native on WH: "Statically allocated
+    circular buffers … clash with L1 buffers", with and without `use_welford` (probe_046 / probe_051).
+  - **No WH-only EXCLUSION was added.** No registry axis isolates these cells. An `{FLOAT32, L1_INTERLEAVED}`
+    exclusion would xfail(strict) the ~1 500 WH cells of that class that pass. A new tagger axis would rename every
+    golden cell id and change BH's SUPPORTED. The refusal is the device-budget check the verifier note allows ("keep
+    the refusal as a WH-only … NotImplementedError and list it").
+  - The ragged out-of-place straddle / grpcol / padcol cases need no refusal: they run and pass on WH.
+  - Uncharged on WH: `28×6360×768` bfloat8_b → L1 output (11 cells) is the output buffer's own OOM (2 273 920 B per
+    bank), skipped by the harness as the caller's geometry. Float32 skips on both archs.
+- **Kernel-config ring (WH)**: 70 656 B. The production binaries total 42 900 B, and the whole unit dir runs under
+  `--dev`, so no split is needed.
+- **Findings (not follow-ups).**
+  - BH re-check on a BH board: confirm that the unchanged BH path stays green and at speed. Also check whether
+    `test_large_mean_vs_native_welford[mean100]` fails there too; the arithmetic predicts it does.
+  - `test_regression.py` on WH: 8 XPASS(strict), arch-free since R11. `_xfail_unless_supported` builds its axes
+    without `out_mem`. Proposed golden-side fix: add `out_mem="default"` to that dict.
+
+### [-] Refinement 20b (superseded by Refinement 13) — large-mean precision: center the moments and pass 2 on the pilot so `use_welford`'s proof holds at |mean|/std = 100 (both archs)
+
+**Superseded (2026-12-01 merge of R13 + R20).** R13 already does levers 1-3 on every arch: shift-corrected Q2 in fp32 before the collapse, a split stats page, a gated centred pass 2 seeded from b'' and exact hi/lo moments for fp32. The R20b WH-only `GN_CENTERED_MOMENTS` code (wh-w1 commits 14c7d13f27d..f56b62458da) was dropped in the merge; only R20's W1 arch guards were kept. mean100 on WH is now an R13 check owed on a WH board.
+
+**Type**: precision
+
+**Goal**: `test_native_arg_proofs.py::test_large_mean_vs_native_welford[mean100]` passes: generated relative RMS ≤ native
+Welford × 1.02 on `(1, 1, 512, 768)` G = 32, bf16 `randn + 100`. On WH today it is 0.03627 vs 0.00787. At mean = 10 the
+op already wins (0.00449 vs 0.02599).
+
+**Evidence** (R20, WH; the arithmetic is arch-free):
+- **Statistics.** The moments are T2 = Σx·(x − k) with `k` the pilot sample. TF32 rounding of the partials leaves a
+  `k·S1′` cancellation. The effective rstd is 5.7 % off at |mean|/std = 100, and pinning `k` to the group mean cuts
+  that to 0.48 % (probe_044 / probe_045).
+- **Pass 2.** It applies x·a − b′ with `a`, `b′` on TF32 srcA / srcB. Host emulation with exact statistics gives a
+  0.0206 floor at |mean|/std = 100, above native's 0.00787 on its own. A centered (x − k)·a − b″, with
+  b″ = (mean − k)·a − β, reaches the bf16 output floor: 0.00168 vs 0.00165 (0.00271 → 0.00168 at mean = 10).
+
+**Levers** (in this order; measure after each):
+1. Moments as Σ(x − k)²: the moments MOP multiplies D·D instead of x·D, so there is no `k·S1′` term. The variance
+   becomes Σ(x − k)²/n − (mean − k)².
+2. Centered pass 2: subtract the pilot before the multiply, (x − k)·a − b″. This costs one more FPU op per tile in
+   pass 2, so measure the PERF FOCUS cases (WH here; BH is a re-check finding).
+3. Expand: build b″ from (mean − k)·rstd·γ − β rather than mean·rstd·γ − β, so the large mean never reaches TF32.
+
+**Done when**:
+- mean100 passes on WH.
+- The unit dir and the golden suite stay green on WH.
+- The PERF FOCUS cases regress by no more than the extra pass-2 op, recorded in `changelog.md`.
+- The BH re-check of the same change is a finding for a BH board.
+
 ### [ ] Refinement 8 — Speed up the SDXL U-Net / refiner resnet norms (block-sharded RM, in place, 8×8)
 
 **Type**: perf
