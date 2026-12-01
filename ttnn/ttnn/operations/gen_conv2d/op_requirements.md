@@ -597,3 +597,27 @@ PCC 0.99973–0.999999). Measured: 1.37 ms (d 12) and 1.28 ms (d 18) device time
 output row of 8 pixels, so each block's 2 matmul tile-rows (64 rows) carry 8 valid rows. Next lever: compact
 blocks of several output rows (span_h <= d_h, e.g. 4 x 8 = 32 pixels per M-tile); the narrow tier's flat lead
 map stores only one output row per block. Not done: the refinement asks for a fallback that fits.
+
+### [ ] Refinement 11 — Row-major output sharded along channels (BLOCK / WIDTH sharded memory_config)
+
+**Type**: bug fix
+
+**Goal**: with a `memory_config` that shards the output along channels (BLOCK_SHARDED with more than one channel
+shard, WIDTH_SHARDED) and a ROW_MAJOR output, the output is wrong (PCC ~0 or NaN against torch). Found by the bench
+on stable-diffusion-v1.4 conv2d-021 and diffusion-drive conv2d-039, which pass the native op's output memory config.
+Measured (repro `tests/ttnn/unit_tests/operations/gen_conv2d/test_gen_conv2d_sharded_output.py`, 9 of 20 fail):
+- wrong: ROW_MAJOR output, BLOCK with 2 or 4 channel shards (DRAM or BLOCK input, exact or oversized shard grid),
+  WIDTH with 2 or 4 shards; the two bench calls.
+- right: TILE output in every placement; ROW_MAJOR output HEIGHT sharded or BLOCK with one channel shard.
+So the ROW_MAJOR write path treats an output row as one page of C_out elements. For a sharded ROW_MAJOR tensor a page
+is one row of one shard (shard width elements), and a row of C_out spans C_out / shard_width pages on different cores.
+Write each output row as its per-shard pieces (every ROW_MAJOR write path: interleaved-style row writes, the bank-run /
+coalesced writes, any staging that assumes a whole-row page), or pick a plan whose N-blocks line up with the shards.
+Where a shard grid has more cores than shards (021: 10 x 10 grid, 8 row shards used), the unused cores get nothing.
+
+**Perf**: no change on the paths that are right today (DRAM / interleaved output, TILE output, HEIGHT output): the
+golden cases' device time within 2%. One `generic_op` dispatch per call.
+
+**Done when**:
+- `test_gen_conv2d_sharded_output.py` passes (all 20).
+- Golden 63/63, unit suites green.
