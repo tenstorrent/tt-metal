@@ -19,10 +19,9 @@ SINGLE_TILE = [32, 32]
 # validity check accepts them.
 MULTI_TILE_DIMENSIONS = [[128, 32], [32, 128], [64, 64]]
 
-# Multi-tile shapes use three loop factors, so the sweep roughly doubles instead of
-# growing fourfold.
+# Multi-tile shapes use the single loop factor 50, a point of the existing series.
 SINGLE_TILE_LOOP_FACTORS = list(range(10, 201, 10))
-MULTI_TILE_LOOP_FACTORS = [10, 100, 200]
+MULTI_TILE_LOOP_FACTORS = [50]
 
 
 def perf_input_dimensions(mathop, formats):
