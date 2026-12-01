@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,13 @@ def fake_sysfs(root: Path) -> None:
             link = root / "bus" / "pci" / "devices" / dev.name
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(dev)
+        # the class entry an open-timeout device id resolves through: tenstorrent!N -> the chip
+        n = resets.EXPECTED_BDFS.index(bdf)
+        cls = root / "class" / "tenstorrent" / f"tenstorrent!{n}"
+        cls.mkdir(parents=True, exist_ok=True)
+        dev = cls / "device"
+        if not dev.is_symlink():  # a caller that builds its own class entry wins
+            dev.symlink_to(os.path.relpath(chip, cls))
 
 
 def drop_tray(root: Path, tray_nibble: str) -> None:

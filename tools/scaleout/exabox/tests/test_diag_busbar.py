@@ -51,10 +51,8 @@ class BusbarCase(SensorCase):
         self.sys = self.dir / "sys"
         fake_sysfs(self.sys)
         for i, bdf in enumerate(BDFS):
-            node = self.sys / "class" / "tenstorrent" / f"tenstorrent!{i}"
-            node.mkdir(parents=True)
+            node = self.sys / "class" / "tenstorrent" / f"tenstorrent!{i}"  # fake_sysfs built the entry
             dev = self.sys / "bus" / "pci" / "devices" / bdf
-            (node / "device").symlink_to(dev)
             (node / "tt_aiclk").write_text("800\n")
             (dev.resolve() / "current_link_speed").write_text("32.0 GT/s PCIe\n")
             (dev.resolve() / "current_link_width").write_text("16\n")
@@ -447,9 +445,17 @@ class TestStage(BusbarCase):
 
     def test_chunk_of_reads_the_chunk_from_the_rows(self):
         rows = self.dir / "rows.jsonl"
-        rows.write_text("".join(json.dumps(r) + "\n" for r in (
-            {"event": "setup", "chunks": 3}, {"event": "chunk", "k": 0}, {"event": "chunk", "k": 1}, {"event": "chunk", "k": 2},
-        )))
+        rows.write_text(
+            "".join(
+                json.dumps(r) + "\n"
+                for r in (
+                    {"event": "setup", "chunks": 3},
+                    {"event": "chunk", "k": 0},
+                    {"event": "chunk", "k": 1},
+                    {"event": "chunk", "k": 2},
+                )
+            )
+        )
         self.assertEqual(busbar.chunk_of(rows), {"chunk": 3, "chunks": 3})
         self.assertEqual(busbar.chunk_of(self.dir / "none.jsonl"), {})
 

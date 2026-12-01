@@ -26,6 +26,7 @@ sys.path.insert(0, str(SUITE_DIR / "diag"))
 
 from diag import aer, end_open, resets  # noqa: E402
 from diag.end_open import END_FABRIC, END_RESET, judge_open, open_cmd, run_end_open  # noqa: E402
+from diag.galaxy import format_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.verdict import verdict_lines  # noqa: E402
 from test_diag_resets import drop_tray, fake_sysfs  # noqa: E402
@@ -35,6 +36,13 @@ OK = "2026-11-29 10:00:00 end open opened 4x8, gathered and closed in 31.2 s\n"
 
 
 class TestJudgeOpen(unittest.TestCase):
+    def setUp(self):
+        self.aux = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.aux, True)
+        self.root = self.aux / "sysfs"
+        fake_sysfs(self.root)
+        self.chip = format_bdf(resets.EXPECTED_BDFS[13])  # device id 13 is the 14th chip: 0000:46:00.0
+
     def test_a_clean_open_passes(self):
         c = judge_open(0, OK, False, 370)
         self.assertEqual((c.name, c.status, c.ip), (END_FABRIC, PASS, "eth"))
@@ -63,10 +71,12 @@ class TestJudgeOpen(unittest.TestCase):
 
     def test_a_non_zero_exit_quotes_the_mesh_line(self):
         real = "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core virtual core (0,0) to become active again. Try resetting the board\n"
-        c = judge_open(1, "noise\n" + real, False, 370)
+        self.setUp()  # a sys_root with a class entry for device id 13
+        c = judge_open(1, "noise\n" + real, False, 370, self.root)
         self.assertEqual(c.status, FAIL)
         self.assertIn("exit 1: " + real.strip(), c.details)
         self.assertTrue(c.data["core_open_timeout"])
+        self.assertEqual(c.parts, [self.chip])
         self.assertIn("no output", judge_open(1, "", False, 370).details)
 
 
