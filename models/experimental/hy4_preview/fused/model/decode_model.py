@@ -750,6 +750,11 @@ class DecodeModel:
             self.release_trace()
         finally:
             hostwrites.uninstall()
+            # (the windowed hub merges register themselves in a module list for tests/win_stats.py: this model's must
+            # leave it, or the list keeps their L1 tensors alive and a second build in the same device session fails)
+            from models.experimental.hy4_preview.fused.merges import topk_merge
+
+            topk_merge.WIN_HUBS[:] = [h for h in topk_merge.WIN_HUBS if h.mesh_device is not self.mesh]
             if self._opened:
                 self._opened = False
                 for submesh in self.mesh.get_submeshes():

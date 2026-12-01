@@ -176,7 +176,14 @@ class LayerWeights:
     def fused_index_query(self):
         """[6144, 32 * 128]: x -> the index queries without q_a's per-row norm scalar (a positive factor per row,
         which no top-k sees)."""
-        return self.q_a.double().matmul(self.idx_q.double()).float()
+        # (kept on the object: chip_weights asks for it once a chip, and the float64 product of [6144, 2048] by
+        # [2048, 4096] was most of a build's host time: 33 products a full layer for one. q_a and idx_q are not
+        # changed after layer_weights() has made the object; the callers take column slices and do not write them.)
+        kept = self.__dict__.get("_fused_index_query")
+        if kept is None or kept[0] is not self.q_a or kept[1] is not self.idx_q:
+            kept = (self.q_a, self.idx_q, self.q_a.double().matmul(self.idx_q.double()).float())
+            self.__dict__["_fused_index_query"] = kept
+        return kept[2]
 
 
 def layer_weights(attention: dict, gamma_in=None, indexer: dict | None = None, cfg=None, idx_cfg=None):
