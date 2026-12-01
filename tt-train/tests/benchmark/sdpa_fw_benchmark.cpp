@@ -8,8 +8,9 @@
 // syncs) and the speedup. main's own kernel is not timed here: build this file on the merge-base with
 // run() calling sdpa_fw(query, key, value, sc.mask_type, mask, 0.0F, true, gate) to compare. Measured
 // that way on Blackhole p150b (merge-base 0fff850f3c6 vs this branch, us per launch), this kernel at
-// main's chunking matches main's kernel within noise, so the speedups below are the chunking (and, with a
-// mask tensor, the head stacking), not a kernel change:
+// main's chunking is within 0.9% of main's kernel on every row but the mask-tensor one, where it is 6.6%
+// faster; so the speedups below are the chunking (and, with a mask tensor, the head stacking), not a
+// kernel change, except for that 6.6%:
 //
 //   scenario                    main's kernel   this kernel, main's chunking   default pick
 //   tinyllama_s2048_causal             1656.4                         1661.6          873.3
