@@ -855,7 +855,11 @@ def get_base_model_name(model_name: str) -> str:
         return "Phi-4"
     # Remove the suffix after B- (case insensitive), e.g. "Llama-3.1-70B-Instruct" -> "Llama-3.1-70B"
     match = re.search(r"(.*?\d+[bB])-", model_name)
-    return match.group(1) if match else model_name
+    name = match.group(1) if match else model_name
+    # HF hubs often publish Meta-Llama-*; share Llama-* device configs (P150 readers, prefill table).
+    if name.startswith("Meta-Llama-"):
+        name = name[len("Meta-") :]
+    return name
 
 
 def get_hf_model_name(model_path: str) -> str:
