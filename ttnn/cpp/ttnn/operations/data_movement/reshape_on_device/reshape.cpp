@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "clone/clone.hpp"
+#include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
 #include "ttnn/common/constants.hpp"
 #include "ttnn/operation.hpp"
 #include "reshape.hpp"
@@ -56,6 +56,7 @@ ttnn::Tensor reshape_on_device(
     const std::optional<MemoryConfig>& memory_config_arg) {
     using namespace tt::constants;
     auto output_mem_config = memory_config_arg.value_or(input_tensor.memory_config());
+    TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
     // No-op (Will do a tensor copy)
     if (((input_tensor.layout() == Layout::TILE or input_tensor.layout() == Layout::ROW_MAJOR) &&
          padded_output_shape[3] == input_tensor.padded_shape()[3])) {
@@ -63,14 +64,13 @@ ttnn::Tensor reshape_on_device(
         // since handled within the tensor reshape method
         auto viewed = ttnn::experimental::view(input_tensor, logical_output_shape, padded_output_shape);
         if (input_tensor.memory_config() != output_mem_config) {
-            return ttnn::clone(viewed, std::nullopt, output_mem_config, std::nullopt);
+            return ttnn::to_memory_config(viewed, output_mem_config, std::nullopt);
         }
         return viewed;
     }
-    TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
     if (input_tensor.padded_shape() == padded_output_shape) {
         if (input_tensor.memory_config() != output_mem_config) {
-            return ttnn::clone(input_tensor, std::nullopt, output_mem_config, std::nullopt);
+            return ttnn::to_memory_config(input_tensor, output_mem_config, std::nullopt);
         }
         return input_tensor;
     }

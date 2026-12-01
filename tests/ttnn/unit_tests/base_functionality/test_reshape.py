@@ -355,6 +355,15 @@ def test_reshape_hw_mul2_rm(device, n, c, h, w):
     [
         (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
         (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+        (
+            ttnn.DRAM_MEMORY_CONFIG,
+            ttnn.create_sharded_memory_config(
+                (6, 1, 32, 32),
+                core_grid=ttnn.CoreGrid(y=1, x=6),
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                use_height_and_width_as_shard_shape=False,
+            ),
+        ),
     ],
 )
 def test_reshape_on_device_view_memory_config(device, layout, input_memory_config, output_memory_config):
@@ -364,8 +373,14 @@ def test_reshape_on_device_view_memory_config(device, layout, input_memory_confi
     input_tensor = ttnn.from_torch(torch_input_tensor, layout=layout, device=device, memory_config=input_memory_config)
     output_tensor = ttnn.reshape_on_device(input_tensor, 6, 1, 32, 32, memory_config=output_memory_config)
 
-    assert output_tensor.memory_config().buffer_type == output_memory_config.buffer_type
+    assert output_tensor.memory_config() == output_memory_config
     assert_equal(torch_output_tensor, ttnn.to_torch(output_tensor))
+
+
+def test_reshape_on_device_host_tensor_raises(expect_error):
+    input_tensor = ttnn.from_torch(torch.rand((2, 3, 32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+    with expect_error(RuntimeError, "Input tensor must be on device"):
+        ttnn.reshape_on_device(input_tensor, 6, 1, 32, 32)
 
 
 def run_reshape_hw_rm_with_program_cache(device, n, c, h, w):
