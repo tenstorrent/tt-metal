@@ -91,6 +91,8 @@ TEST(MeshTensorTypeTraitsTest, IsNothrowMoveAssignable) { EXPECT_TRUE(std::is_no
 
 // Device-based tests using GenericMeshDeviceFixture
 using MeshTensorDeviceTest = GenericMeshDeviceFixture;
+// The padding tests write a single-device host tensor, so they run on one device.
+using MeshTensor1x1DeviceTest = MeshDevice1x1Fixture;
 
 auto create_mesh_buffer(
     distributed::MeshDevice& mesh_device, const TensorSpec& spec, float buffer_size_multiplier = 1.0f) {
@@ -134,7 +136,7 @@ TEST_F(MeshTensorDeviceTest, ConstructionRejectsMismatchedBuffer) {
 }
 
 // A ROW_MAJOR shard wider than the tensor pads the device tensor; the write pads the host data to match.
-TEST_F(MeshTensorDeviceTest, WriteTensorPadsToMemoryConfig) {
+TEST_F(MeshTensor1x1DeviceTest, WriteTensorPadsToMemoryConfig) {
     const Shape shape{64, 10};
     std::vector<uint32_t> data(shape.volume());
     std::iota(data.begin(), data.end(), 1);
@@ -154,7 +156,7 @@ TEST_F(MeshTensorDeviceTest, WriteTensorPadsToMemoryConfig) {
 
 // Writing a host tensor with other padding is rejected by every write path: the device buffer is laid out for the
 // device tensor's padding.
-TEST_F(MeshTensorDeviceTest, WriteTensorRejectsDifferentPadding) {
+TEST_F(MeshTensor1x1DeviceTest, WriteTensorRejectsDifferentPadding) {
     const Shape shape{30, 30};
     const auto device_spec = TensorSpec(
         shape,
