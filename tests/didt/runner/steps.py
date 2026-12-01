@@ -87,15 +87,34 @@ def _kill_group(p: subprocess.Popen) -> None:
 NOT_FOUND_RC = 127  # a shell's code for a program it cannot run
 
 
+# The only programs the runner starts: a command's first word must be one of these names, or a gtest binary the build
+# put under build/test. Anything else is refused before it runs.
+PROGRAMS = {"pytest": "pytest", "tt-smi": "tt-smi"}
+GTEST_DIR = REPO / "build" / "test"
+
+
+def _argv(cmd: str) -> list[str]:
+    """cmd split into words as a shell would (shlex), its program checked against PROGRAMS / GTEST_DIR."""
+    words = shlex.split(cmd)
+    if not words:
+        raise ValueError("empty command")
+    program = PROGRAMS.get(words[0])
+    if program is None:
+        binary = Path(words[0]).resolve()
+        if not binary.is_relative_to(GTEST_DIR.resolve()):
+            raise ValueError(f"not a program the runner starts (pytest, tt-smi or a gtest under {GTEST_DIR})")
+        program = str(binary)
+    return [program, *words[1:]]
+
+
 def _start(cmd: str, f, cwd: Path, env: dict) -> "subprocess.Popen | None":
-    """cmd split into words as a shell would (shlex) and started without a shell, in its own session, output to f:
-    the runner's commands are a program and its quoted arguments, never a pipeline. None (and the reason in f) when
-    the program cannot be run."""
+    """cmd (see _argv) started without a shell, in its own session, output to f: the runner's commands are a program
+    and its quoted arguments, never a pipeline. None (and the reason in f) when the program cannot be run."""
     try:
         return subprocess.Popen(
-            shlex.split(cmd), cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, start_new_session=True
+            _argv(cmd), cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, start_new_session=True
         )
-    except OSError as e:
+    except (OSError, ValueError) as e:
         f.write(f"cannot run {cmd}: {e}\n")
         return None
 

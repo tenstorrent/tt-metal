@@ -27,6 +27,7 @@ sys.path.insert(0, str(SUITE_DIR))
 
 from diag.device_tests import (  # noqa: E402
     DEPLOYMENT_BIN_CANDIDATES,
+    DIDT_CONFIGS,
     DIDT_RUNNER,
     DIDT_RUNNERS,
     PYTESTS,
@@ -242,6 +243,13 @@ class TestDidtRunnerGrading(unittest.TestCase):
         check, _, _ = self.run_fake("empty")
         self.assertEqual(check.status, FAIL)
         self.assertIn("passed=0 failed=0", check.details)
+
+    def test_only_known_configs_start(self):
+        for name, spec in DIDT_RUNNERS.items():
+            with self.subTest(name):
+                self.assertIn(spec["config"], DIDT_CONFIGS)
+        with self.assertRaises(KeyError):
+            self.run_fake("pass", spec={"config": "weekly --out /tmp/x", "timeout_s": 60})
 
     def test_timeout_kills_the_runner(self):
         start = time.time()

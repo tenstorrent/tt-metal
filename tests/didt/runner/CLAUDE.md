@@ -44,6 +44,7 @@ Read by the tests the runner launches, never imported by `runner/`:
 | `runner/` imports without ttnn | unit tests run anywhere, with `--noconftest` |
 | Nothing from `models/demos/...` | tests must not depend on a model demo |
 | `status.json` written atomically after every change | a killed run still leaves valid JSON |
+| Commands run without a shell, and only `steps.PROGRAMS` (pytest, tt-smi) or a gtest under `build/test` | a config or test id is words, never a command line (Cycode) |
 
 ## Where things go
 

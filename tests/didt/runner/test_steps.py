@@ -11,9 +11,12 @@ import tempfile
 import time
 from pathlib import Path
 
+import pytest
+
 from tests.didt.didt_runner import main
 from tests.didt.runner.chips import Chip
 from tests.didt.runner.config import load
+from tests.didt.runner import steps as steps_mod
 from tests.didt.runner.steps import INSPECTOR_PORT_BASE, base_env, double_iterations, run, sh, sh_all, triage_env
 
 TESTDATA = Path(__file__).parent / "testdata"
@@ -449,7 +452,14 @@ def _bash(script: str) -> str:
     return shlex.join(["bash", "-c", script])
 
 
-def test_sh_timeout_kills_the_process_group(tmp_path):
+@pytest.fixture
+def host_programs(monkeypatch):
+    """The sh tests start host programs the runner itself never does."""
+    for name in ("bash", "echo", "sleep", "true", "no-such-program-didt"):
+        monkeypatch.setitem(steps_mod.PROGRAMS, name, name)
+
+
+def test_sh_timeout_kills_the_process_group(tmp_path, host_programs):
     log, pid_file = tmp_path / "log", tmp_path / "pid"
     start = time.time()
     rc = sh(_bash(f"sleep 30 & echo $! > {pid_file}; wait"), log, dict(os.environ), tmp_path, 1)
@@ -465,36 +475,48 @@ def test_sh_timeout_kills_the_process_group(tmp_path):
     assert not alive
 
 
-def test_sh_all_runs_jobs_at_once(tmp_path):
+def test_sh_all_runs_jobs_at_once(tmp_path, host_programs):
     jobs = [(_bash(f"sleep 1; echo {n}; exit {n}"), tmp_path / f"c{n}" / "log", dict(os.environ)) for n in (3, 4)]
     start = time.time()
     assert sh_all(jobs, tmp_path, None) == [3, 4] and time.time() - start < 1.9
     assert [j[1].read_text() for j in jobs] == ["3\n", "4\n"]
 
 
-def test_sh_all_timeout_kills_only_what_still_runs(tmp_path):
+def test_sh_all_timeout_kills_only_what_still_runs(tmp_path, host_programs):
     jobs = [(_bash("exit 0"), tmp_path / "fast", dict(os.environ)), ("sleep 30", tmp_path / "slow", dict(os.environ))]
     start = time.time()
     assert sh_all(jobs, tmp_path, 1) == [0, 124] and time.time() - start < 10
     assert "TIMEOUT after 1 s" in (tmp_path / "slow").read_text()
 
 
-def test_sh_returns_exit_code(tmp_path):
+def test_sh_returns_exit_code(tmp_path, host_programs):
     assert sh(_bash("echo hi; exit 3"), tmp_path / "log", dict(os.environ), tmp_path, None) == 3
     assert (tmp_path / "log").read_text() == "hi\n"
 
 
-def test_sh_runs_no_shell(tmp_path):
+def test_sh_runs_no_shell(tmp_path, host_programs):
     # the words reach the program as they are: no command separator, no expansion
     assert sh("echo hi; touch $HOME/x", tmp_path / "log", dict(os.environ), tmp_path, None) == 0
     assert (tmp_path / "log").read_text() == "hi; touch $HOME/x\n"
 
 
-def test_sh_missing_program_is_127_not_an_exception(tmp_path):
+def test_sh_missing_program_is_127_not_an_exception(tmp_path, host_programs):
     assert sh("no-such-program-didt --x", tmp_path / "log", dict(os.environ), tmp_path, None) == 127
     assert "cannot run no-such-program-didt --x" in (tmp_path / "log").read_text()
     jobs = [("no-such-program-didt", tmp_path / "a", dict(os.environ)), ("true", tmp_path / "b", dict(os.environ))]
     assert sh_all(jobs, tmp_path, 5) == [127, 0]
+
+
+def test_sh_starts_only_the_runners_programs(tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text("x")
+    assert sh(f"rm {victim}", tmp_path / "log", dict(os.environ), tmp_path, None) == 127
+    assert "not a program the runner starts" in (tmp_path / "log").read_text() and victim.exists()
+    gtest = steps_mod.GTEST_DIR / "didt" / "unit_tests_x"
+    assert steps_mod._argv(f"{gtest} --gtest_list_tests") == [str(gtest.resolve()), "--gtest_list_tests"]
+    assert steps_mod._argv("pytest -q a.py::t") == ["pytest", "-q", "a.py::t"]
+    with pytest.raises(ValueError):
+        steps_mod._argv(f"{steps_mod.GTEST_DIR}/../../../bin/sh -c x")
 
 
 def test_cli_unknown_only_key_exit_2(capsys):
@@ -603,7 +625,7 @@ def test_interrupt_marks_attempt_and_reraises(tmp_path):
     assert steps["nd:ff1"]["status"] == "PENDING"
 
 
-def test_sh_interrupt_kills_the_process_group(tmp_path, monkeypatch):
+def test_sh_interrupt_kills_the_process_group(tmp_path, monkeypatch, host_programs):
     import subprocess
 
     pid_file = tmp_path / "pid"

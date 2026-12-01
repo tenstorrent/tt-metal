@@ -95,6 +95,8 @@ PYTESTS = {
 # (8 screens) ~18-28 min when everything passes, up to 45 min more when chips need a VF sweep (budget_s bounds all
 # sweeping in the run). timeout_s bounds a wedged run; the fleet harness's own 30-minute wall still applies.
 DIDT_RUNNER = "tests/didt/didt_runner.py"
+# The runner configs a health check may start: its --config argument is looked up here, never passed on as given.
+DIDT_CONFIGS = {"daily": "daily", "weekly": "weekly"}
 DIDT_RUNNERS = {
     "didt_runner_daily": {"config": "daily", "timeout_s": 45 * 60},
     "didt_runner_weekly": {"config": "weekly", "timeout_s": 120 * 60},
@@ -293,9 +295,11 @@ def run_didt_runner(
     """Run one DIDT_RUNNERS entry. PASS needs exit code 0, the runner's status.json, and at least one step that
     passed with none failed: a run that never wrote its status, or ran nothing, is a FAIL."""
     out_dir = logs_dir.parent / name
-    # cmd is built exclusively from the hardcoded DIDT_RUNNERS table, the DIDT_RUNNER constant, the repo-resolved
-    # python and the run's own logs dir (no user-controlled input), and is executed as an argv list (no shell).
-    cmd = [resolve_python(tt_metal), DIDT_RUNNER, "--config", spec["config"], "--out", str(out_dir)]
+    # cmd is built exclusively from the DIDT_CONFIGS and DIDT_RUNNERS tables, the DIDT_RUNNER constant, the
+    # repo-resolved python and the run's own logs dir (no user-controlled input), and is executed as an argv list (no
+    # shell). A config not in DIDT_CONFIGS raises (KeyError) before anything runs.
+    config = DIDT_CONFIGS[spec["config"]]
+    cmd = [resolve_python(tt_metal), DIDT_RUNNER, "--config", config, "--out", str(out_dir)]
     test_env = env.copy()
     test_env.setdefault("PYTHONPATH", str(tt_metal))
     log_path = logs_dir / f"{name}.log"
@@ -311,9 +315,9 @@ def run_didt_runner(
                 name=name,
                 status=PASS,
                 ip="other",
-                details=f"(dry) config={spec['config']} log={log_path}",
+                details=f"(dry) config={config} log={log_path}",
                 data={
-                    "config": spec["config"],
+                    "config": config,
                     "command": cmdline,
                     "rc": 0,
                     "duration_s": 0.0,
@@ -365,7 +369,7 @@ def run_didt_runner(
         suffix += f"  passed={passed} failed={failed}{note}"
     emit_result(name, status, suffix=suffix)
     details = (
-        f"config={spec['config']} rc={rc} dur={dt:.1f}s passed={passed} failed={failed}{note} "
+        f"config={config} rc={rc} dur={dt:.1f}s passed={passed} failed={failed}{note} "
         f"status={status_json} log={log_path}"
     )
     phase.add(
@@ -374,7 +378,7 @@ def run_didt_runner(
             status=status,
             details=details,
             data={
-                "config": spec["config"],
+                "config": config,
                 "command": cmdline,
                 "rc": rc,
                 "duration_s": dt,
