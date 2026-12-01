@@ -172,7 +172,7 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
                 tt::LogFabric,
                 "fabric graph: VC2-only {} {} plane {} chan {} to {}",
                 p.port.node,
-                *p.port.direction,
+                enchantum::to_string(*p.port.direction),
                 p.port.plane,
                 p.eth_chan,
                 p.port.peer);

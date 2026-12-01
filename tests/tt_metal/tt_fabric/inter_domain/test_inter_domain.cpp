@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <enchantum/enchantum.hpp>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -327,7 +328,7 @@ void run(Mode mode) {
                 *domain,
                 cable.port->node,
                 cable.port->eth_chan,
-                cable.port->direction,
+                enchantum::to_string(cable.port->direction),
                 cable.port->plane,
                 cable.peer.asic,
                 cable.peer.chan);
