@@ -301,7 +301,7 @@ def _pack(ckv_cache, lo: int, hi: int) -> ttnn.Tensor:
     ttnn.bringup.ckv_bfp4(tl, loc.tensor, a, prepared=True, compact=a == 0, max_grid=max_grid())
     dealloc(tl)
     # (host metadata only: the full-mesh gather checks its input's dim-2 sharding topology, DS41-291)
-    loc.tensor.update_tensor_topology(slab.tensor.tensor_topology())
+    loc.tensor.update_tensor_topology(_served_topology(ckv_cache.mesh, ckv_cache.tp_axis is not None))
     return loc.tensor
 
 
@@ -315,7 +315,7 @@ def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
     the same bytes as the off path's slice + tilize + ckv_bfp4."""
     slab = ckv_cache.slab
     ttnn.bringup.ckv_bfp4_rows(slab.tensor, loc.tensor, slab.batch * slab.rows + a, b - a, a, max_grid=max_grid())
-    loc.tensor.update_tensor_topology(slab.tensor.tensor_topology())
+    loc.tensor.update_tensor_topology(_served_topology(ckv_cache.mesh, ckv_cache.tp_axis is not None))
     return loc.tensor
 
 
@@ -346,8 +346,9 @@ def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, a
             )
     else:  # bf16 rows, or the served records themselves
         part = ckv_cache.slab.slice_rows(h, local_rows)  # [1, 1, m, 512 | 320] ROW_MAJOR DRAM interleaved
-    # (host metadata only: the slice's own topology is not the slab's dim-2 sharding the full-mesh gather checks)
-    part.update_tensor_topology(ckv_cache.slab.tensor.tensor_topology())
+    # (host metadata only: the copy's own topology is not the slab's dim-2 sharding the full-mesh gather checks; built
+    # fresh, not read off the slab: the page copy above has just degraded the slab's, see _served_topology)
+    part.update_tensor_topology(_served_topology(buf.mesh, ckv_cache.tp_axis is not None))
     s0, s1 = ccl._sems(buf.mesh, axis)
     ttnn.experimental.high_bw_all_gather(
         part, 2, small.tensor, cluster_axis=axis, num_links=ccl.AG_LINKS, ready_semaphore=s0, data_valid_semaphore=s1
