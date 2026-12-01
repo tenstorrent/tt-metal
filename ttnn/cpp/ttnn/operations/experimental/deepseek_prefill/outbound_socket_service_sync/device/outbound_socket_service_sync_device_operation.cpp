@@ -248,8 +248,7 @@ ttnn::Tensor outbound_socket_service_sync_impl(
     const ServiceT& service,
     const std::optional<ttnn::Tensor>& input,
     const std::optional<ttnn::Tensor>& metadata,
-    const std::vector<ttnn::Tensor>& extra_inputs = {},
-    std::optional<uint32_t> metadata_size_bytes = std::nullopt) {
+    const std::vector<ttnn::Tensor>& extra_inputs = {}) {
     using OperationType = ttnn::experimental::prim::OutboundSocketServiceSyncOperation;
     TT_FATAL(
         input.has_value() || metadata.has_value(),
@@ -285,17 +284,8 @@ ttnn::Tensor outbound_socket_service_sync_impl(
         TT_FATAL(extra_inputs.empty(), "outbound_socket_service_sync: extra inputs are D2D-only");
     }
     attrs.scratch_cb_index = 0;
-    const uint32_t metadata_width_bytes =
+    attrs.metadata_size_bytes =
         metadata.has_value() ? static_cast<uint32_t>(metadata->logical_shape()[-1] * sizeof(uint32_t)) : 0;
-    TT_FATAL(
-        metadata.has_value() || !metadata_size_bytes.has_value(),
-        "outbound_socket_service_sync: metadata_size_bytes needs a metadata tensor");
-    attrs.metadata_size_bytes = metadata_size_bytes.value_or(metadata_width_bytes);
-    TT_FATAL(
-        !metadata.has_value() || (attrs.metadata_size_bytes > 0 && attrs.metadata_size_bytes <= metadata_width_bytes),
-        "outbound_socket_service_sync: metadata_size_bytes ({}) must be above 0 and within the metadata tensor ({} B)",
-        attrs.metadata_size_bytes,
-        metadata_width_bytes);
     attrs.metadata_only = metadata_only;
     if (metadata.has_value()) {
         // The service sized its metadata buffer (D2D) or ring slot (D2H) for its configured size,
@@ -355,9 +345,8 @@ std::vector<ttnn::Tensor> outbound_socket_service_sync(
 ttnn::Tensor outbound_socket_service_sync(
     const tt::tt_metal::D2HStreamService& service,
     const std::optional<ttnn::Tensor>& input,
-    const std::optional<ttnn::Tensor>& metadata,
-    std::optional<uint32_t> metadata_size_bytes) {
-    return outbound_socket_service_sync_impl(service, input, metadata, {}, metadata_size_bytes);
+    const std::optional<ttnn::Tensor>& metadata) {
+    return outbound_socket_service_sync_impl(service, input, metadata);
 }
 
 }  // namespace ttnn::prim

@@ -447,8 +447,7 @@ class TtPrefillRuntime:
             d2h_service: the device-side per-layer ack transport. When None, acks go through the host sink
                 (set_layer_completion_sink).
             record_dev: the forward's metadata tensor, unused here.
-            metadata_msg: the metadata tensor the rank received; its leading d2h_service.metadata_size_bytes() bytes
-                are the D2H ack record.
+            metadata_msg: the forward's raw socket metadata tensor, sent as the D2H ack record.
         """
         assert d2h_service is None or (
             metadata_msg is not None and len(chunks) == 1
@@ -486,9 +485,7 @@ class TtPrefillRuntime:
         if d2h_service is not None:
 
             def on_layer_complete(layer_idx: int) -> None:
-                ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(
-                    d2h_service, metadata=metadata_msg, metadata_size_bytes=d2h_service.metadata_size_bytes()
-                )
+                ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(d2h_service, metadata=metadata_msg)
 
         elif self._layer_completion_sink is not None:
             # Pipelined mode: bind the forward's chunks per call so the synchronous callback reads no mutable state.
