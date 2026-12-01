@@ -124,6 +124,8 @@ def test_rebuilt_tensors_equal_gptq_carriers(override):
                 for k in h.keys():
                     if fname == "carriers_alt" and not k.endswith(":joint"):
                         continue  # (bf4 copies of MLA o_proj / kv_b: the override loads bf8)
+                    if fname == "carriers" and k.endswith("self_attn.b_proj.weight"):
+                        continue  # (decode's per-element b_proj: not shipped; the joint copy is, from carriers_alt)
                     rel = k.split(f"layers.{L}.", 1)[1][: -len(want_suffix) or None]
                     assert torch.equal(got[rel].float(), h.get_tensor(k).float()), (L, rel)
                     n += 1
