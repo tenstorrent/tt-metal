@@ -38,17 +38,25 @@ void kernel_main() {
         invalidate_l1_cache();  // (the packer wrote the tile; this processor read the same L1 a tile row ago)
         volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_rsq));
         volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_bc));
-        for (uint32_t half = 0; half < 2; ++half) {  // rows 0 .. 15: faces 0 | 1; rows 16 .. 31: faces 2 | 3
+        for (uint32_t half = 0; half < 2; ++half) {  // rows 0 .. 15: face 0; rows 16 .. 31: face 2
             volatile tt_l1_ptr uint32_t* s = src + half * 2 * FACE;
             volatile tt_l1_ptr uint32_t* left = dst + half * 2 * FACE;
-            volatile tt_l1_ptr uint32_t* right = left + FACE;
             for (uint32_t rr = 0; rr < 16; ++rr) {
                 const uint32_t v = s[rr * 16];
+                volatile tt_l1_ptr uint32_t* row = left + rr * 16;
+#pragma GCC unroll 16
                 for (uint32_t cc = 0; cc < 16; ++cc) {
-                    left[rr * 16 + cc] = v;
-                    right[rr * 16 + cc] = v;
+                    row[cc] = v;
                 }
             }
+        }
+        {
+            // the right faces equal the left ones (every row holds one value): faces 1 and 3 as local L1 copies
+            const uint32_t bc_l1 = get_write_ptr(cb_bc);
+            constexpr uint32_t FACE_BYTES = FACE * 4;
+            noc_async_write(bc_l1, get_noc_addr(bc_l1 + FACE_BYTES), FACE_BYTES);
+            noc_async_write(bc_l1 + 2 * FACE_BYTES, get_noc_addr(bc_l1 + 3 * FACE_BYTES), FACE_BYTES);
+            noc_async_write_barrier();  // (landed before the compute kernel may unpack the tile)
         }
         cb_push_back(cb_bc, 1);
         cb_pop_front(cb_rsq, 1);

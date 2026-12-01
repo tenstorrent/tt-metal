@@ -309,20 +309,6 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
             shard_w);
     }
 
-    // HY4_URE_K_RUNS (off unless set in the environment; the Hy4 sliced layers' shape): gate and up are DRAM-
-    // INTERLEAVED with exactly as many tile columns as the device has DRAM banks, and a core's N slice is ONE tile
-    // column. Tile (k, n) of such a tensor is page (banks * k + n): bank n at k * tile bytes. So the K-block's tiles
-    // of a sender's one column are consecutive in ONE bank, in the very order its L1 block wants them, and the block
-    // leaves as one NoC transaction instead of in0_block_w_gu of them (the reads are issue-bound: see DOWN_SPLIT).
-    // Same bytes into the same L1 slots: the result does not change. The define is part of both kernels' build key.
-    const bool gu_k_runs =
-        std::getenv("HY4_URE_K_RUNS") != nullptr && gu_shard_w == 0 && per_core_N_gu == 1 &&
-        t.gate_projs[0].memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM &&
-        t.up_projs[0].memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM &&
-        t.gate_projs[0].memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
-        t.up_projs[0].memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
-        N_gate_tiles_full == t.x.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
-
     (void)K_down_tiles;  // actual K_down; used by reader for OOB; suppress unused warning here
 
     // down-matmul K-block width (= gate N per-core slice). Independent of the
@@ -1002,9 +988,6 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         // x's rows: an index at or past it (a region past the index's rows) is read as row 0, never as an address
         reader_defines.emplace_back("X_ROW_INDEX_ROWS", std::to_string(x_shape[-2]));
     }
-    if (gu_k_runs) {
-        reader_defines.emplace_back("GU_K_RUNS", "1");
-    }
     reader_kernel_desc.defines = std::move(reader_defines);
     reader_kernel_desc.named_compile_time_args = {{"cb_x_tilized", CB_X_TILIZED}};
     reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
@@ -1080,11 +1063,6 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = core_range_set;
     writer_kernel_desc.compile_time_args = std::move(writer_ct_args);
-    if (gu_k_runs) {
-        tt::tt_metal::KernelDescriptor::Defines writer_defines;
-        writer_defines.emplace_back("GU_K_RUNS", "1");
-        writer_kernel_desc.defines = std::move(writer_defines);
-    }
     writer_kernel_desc.config = tt::tt_metal::WriterConfigDescriptor{};
 
     // Compute kernel compile-time args: positional + named CB ids.

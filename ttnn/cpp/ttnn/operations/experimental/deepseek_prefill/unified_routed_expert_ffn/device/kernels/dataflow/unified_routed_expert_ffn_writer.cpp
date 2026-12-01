@@ -286,21 +286,6 @@ void kernel_main() {
                         // N-OOB hidden padding columns left UNWRITTEN: their up output lands on
                         // a down K position the down matmul never reduces (the compute bounds
                         // its K-loop by real_k_tiles), so stale L1 is dropped.
-#ifdef GU_K_RUNS
-                        // HY4_URE_K_RUNS: the K-block's tiles of this core's one `up` column are consecutive in
-                        // one DRAM bank (see the reader's gate read): one transaction a block.
-                        static_assert(
-                            GU_SHARD_W == 0 && per_core_N_gu == 1, "GU_K_RUNS: one interleaved tile column a core");
-                        if (up_col0 < up_col_end) {
-                            noc_up.async_read(
-                                up_acc,
-                                CoreLocalMem<uint32_t>(l1_w_up),
-                                in0_block_w_gu * up_tile_bytes,
-                                {.page_id = kb * in0_block_w_gu * N_gate_tiles_full + up_col0},
-                                {});
-                        }
-                        l1_w_up += in0_block_w_gu * per_core_N_gu * up_tile_bytes;
-#else
                         for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
                             GuRuns::read(
                                 noc_up,
@@ -313,7 +298,6 @@ void kernel_main() {
                                 up_tile_bytes);
                             l1_w_up += per_core_N_gu * up_tile_bytes;
                         }
-#endif
                         noc_up.async_read_barrier();
                         up_done_sem.set(up_seq);
 
