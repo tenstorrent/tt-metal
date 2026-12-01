@@ -1,0 +1,11 @@
+Short two-pass, learned upscale, first numbers (10:11 PST): 7 of 7 arms keep the shimmer fix, 3 of them within a stream clip's time. Times are without the upscale (host, minutes a clip).
+1344x768 (9.3 s; hedgehog anchor 0.023/0.023; alley dddd 0.168/0.195):
+P4-896-S3: 0.011/0.007, 0.131/0.153, 11.3 s, keeps, slow
+P4-896-S2: 0.014/0.008, 0.145/0.169, 9.3 s, keeps, fits
+P4-736-S3: 0.011/0.007, 0.137/0.152, 10.3 s, keeps, slow
+P4-736-S2: 0.014/0.009, 0.146/0.164, 8.1 s, keeps, fits
+1024x768 (7 s; hedgehog anchor 0.025/0.015; alley dddd 0.138/0.204):
+P4-640-S3: 0.014/0.006, 0.101/0.144, 8.3 s, keeps, slow
+P4-640-S2: 0.018/0.007, 0.110/0.147, 7.0 s, keeps, fits
+P8-640-S3: 0.014/0.007, 0.108/0.157, 10.2 s, keeps, slow
+Arm: hedgehog, alley (whole frame/window), device time.

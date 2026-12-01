@@ -37,7 +37,8 @@ SHORT = {"c4-s42": "hedgehog-s42", "ca-s6": "alley-s6"}
 SIZES = ("1344x768", "1024x768")
 LINE = {"1344x768": 9.3, "1024x768": 7.0}
 TARGET = 3.7
-GHOST = (120, 140, 160, 180, 200)  # frames looked at for the alley's ghost outline (09:31 PST order)
+ONE_REQ = 0.77  # s one request saves against two calls: task 1102, 8 + 3 at 1344x768, 15.00 -> 14.23 (09:52 PST order)
+GHOST =(120, 140, 160, 180, 200)  # frames looked at for the alley's ghost outline (09:31 PST order)
 FIRST = {  # first pass: name, its size, forwards, the second pass's size
     "p4x896": ("P4-896", "896x512", 4, "1344x768"), "p4x736": ("P4-736", "736x416", 4, "1344x768"),
     "p4x640": ("P4-640", "640x480", 4, "1024x768"), "p8x640": ("P8-640", "640x480", 8, "1024x768")}
@@ -409,6 +410,7 @@ def times():
             s1, s2 = p1["sections_s"], p2["sections_s"]
             device = p1["render_s"] + p2["render_s"] - s2["encoder"] - s2["audio"]
             per[cs] = {"p1": p1, "p2": p2, "up": up, "device": round(device, 2),
+                       "two": p1["render_s"] + p2["render_s"],
                        "clip": round(device + up[0], 2) if up else None,
                        "steady": not p1.get("not_steady") and not p2.get("not_steady"),
                        "why": "; ".join(f"{k}: {r['not_steady']}" for k, r in (("pass 1", p1), ("pass 2", p2)) if r.get("not_steady")),
@@ -418,6 +420,8 @@ def times():
         row = {"per": per, "n_steady": len(steady)}
         if steady:
             row["device"] = round(sum(v["device"] for v in steady) / len(steady), 2)
+            row["two"] = round(sum(v["two"] for v in steady) / len(steady), 2)
+            row["onereq"] = round(row["two"] - ONE_REQ, 2)  # an estimate: task 1102's saving applied to this task's two calls
             if all(v["clip"] is not None for v in steady):
                 row["upscale"] = round(sum(v["up"][0] for v in steady) / len(steady), 2)
                 row["clip"] = round(sum(v["clip"] for v in steady) / len(steady), 2)
@@ -572,6 +576,13 @@ def table():
             v = vs[b]
             L.append(f"    {'best servable arm' if kind == 'servable' else ('best arm, servable but for the upscaler port' if kind == 'servable_but' else 'no servable arm; the nearest arm')}: "
                      f"{v['name']}: hedgehog {pr(v['h'])}, alley {pr(v['a'])}; {fitword(v)}")
+        one = [(a, tm[a[0]]["onereq"]) for a in mine if "onereq" in tm.get(a[0], {})]
+        L.append(f"    as one request (estimate: the two calls - {ONE_REQ} s, task 1102's measured saving; beside the rule's sum, see TIMES): "
+                 + ", ".join(f"{a[1]} {x:.2f}" for a, x in one))
+        turn = [f"{a[1]} ({x:.2f} s, {'under' if x <= LINE[size] else 'over'} {LINE[size]:g} s"
+                + ("" if a[2] == "b" else " without its upscaler") + ")"
+                for a, x in one if (x <= LINE[size]) != bool(vs[a[0]].get("fits") or vs[a[0]].get("fits_but"))]
+        L.append("      where that estimate reads differently from the rule's word (the rule's word stands): " + ("; ".join(turn) or "nowhere"))
     L.append("")
     L.append("export: x264 veryfast crf 17, no sharpen (the served stream recipe), from lossless frames; measures on that export.")
     L.append("  Every row of every table below is on that one export, arms and controls alike.")
@@ -614,6 +625,26 @@ def table():
         L.append("    mirror in frames about 120-200 that task 1102's look found in plain-upscale alley clips; looked for by AI on whole-frame")
         L.append("    stills at frames 120, 140, 160, 180, 200 ('-' = not yet looked at). By RULE.txt's 'no artifact' term a clip where it is")
         L.append("    seen is not a servable arm.")
+        if size == "1344x768":
+            L.append("  The 8 + 3 plain alley number has two readings (09:52 PST order): 0.168 / 0.194 from the two-call driver (task 1100,")
+            L.append("    the '8+3 bicubic (1100)' row above) and 0.192 / 0.218 from task 1102's one-request clip of the same recipe")
+            L.append("    (1.14x / 1.12x of the driver's; hedgehog 0.011 / 0.004 against 0.010 / 0.003). The cause is not known from one")
+            L.append("    seed (the draw or the path). Both are at or over dddd's 0.168 / 0.195: neither reading changes a word here.")
+        else:
+            mine = nums(ms.get("b-p4x640-s2|c4-s42"))
+            if mine:
+                rw, rn = mine[0] / 0.022, mine[1] / 0.005
+                L.append("  Beside P4-640-S2-plain (09:52 PST order): task 1102's one-request hedgehog seed 42 clip at 1024x768, 4 + 2 forwards from")
+                L.append(f"    a 640x480 first pass, bicubic in the request, reads 0.022 / 0.005 (detail 12.97) against this task's two-call "
+                         f"{pr(mine)}")
+                L.append(f"    (detail {ms['b-p4x640-s2|c4-s42']['full']['detail']:.2f}): whole frame {rw:.2f}x"
+                         + (", over 1.10x, so named as a difference" if rw > 1.10 else ", inside 1.10x")
+                         + f"; window {rn:.2f}x" + (", over 1.10x" if rn > 1.10 or rn < 1 / 1.10 else ", the same") + ".")
+                L.append("    One clip each, so the cause is not known: one request against two calls, another draw of the first pass, or the")
+                L.append("    second pass's two sigmas (task 1102's are not on record; this task's S2 is in SIGMAS.txt). Its clip was the first")
+                L.append("    run of its size (no steady time), and no alley clip of that recipe exists as one request. It changes no word:")
+                L.append("    either reading is at or under the 6-dense anchor's hedgehog numbers, and the alley is what keeps P4-640-S2-plain")
+                L.append("    from 'keeps the fix'.")
         for k, _, what in CTL[size]:
             L.append(f"    {k}: {what}")
         L.append("  The words, arm by arm:")
@@ -632,7 +663,13 @@ def table():
     L.append("TIMES (seconds, blx04, kept renders; a p1 call = prompt encode + frame encode + forwards + sound decode, no video decode;")
     L.append("a second-pass call = prompt encode + frame encode + forwards + sound decode + video decode)")
     L.append("  One stream clip = pass 1 call + upscale + pass 2 call - the second call's prompt encode - one of the two sound decodes")
-    L.append("  (the two subtractions are labelled estimates, taken from the second call's own stage times; one request was not run).")
+    L.append("  (the two subtractions are labelled estimates, taken from the second call's own stage times; one request was not run here).")
+    L.append("  As one request (added on the 09:52 PST order; the rule's sum above still gives every word): task 1102 ran the 8 + 3 recipe")
+    L.append("  at 1344x768 as one request, 14.23 s against 15.00 s as two calls: 0.77 s saved (one prompt encode 0.34, one audio stage")
+    L.append("  0.35, the rest 0.08); it landed on ltx-rt as 3c029caa2783. The one-request time of every arm here is that one saving")
+    L.append("  applied to this task's two-call sum (pass 1 call + pass 2 call - 0.77): an estimate, not measured, since no render here")
+    L.append("  took that path and the saving was measured at one recipe and size only. The bicubic upscale runs inside the request, so")
+    L.append("  the host upscale call is not added; a learned arm's figure is without its upscaler.")
     for size in SIZES:
         L.append(f"  {size}, line {LINE[size]:g} s:")
         for aid, name, u, fp, t, sz in arms(size):
@@ -650,12 +687,29 @@ def table():
                          f" - {s2['encoder']:.2f} - {s2['audio']:.2f} = " + (f"{p['clip']:.2f}" if p["clip"] is not None and u == "b" else f"{p['device']:.2f} device stages")
                          + ("" if p["steady"] else f"  NOT STEADY, not counted ({p['why']})"))
             L.append(f"      -> {fitword(vs[aid])} (mean of {tt['n_steady']} steady scene{'s' if tt['n_steady'] != 1 else ''})")
+            if "onereq" in tt:
+                d = tt["onereq"] - LINE[size]
+                twin = tm.get("b" + aid[1:], {}).get("onereq") if u == "l" else None
+                L.append(f"      as one request (estimate): {tt['two']:.2f} - {ONE_REQ} = {tt['onereq']:.2f} s"
+                         + (" without the upscaler" if u == "l" else "") + f": {abs(d):.2f} s {'under' if d <= 0 else 'over'} {LINE[size]:g} s"
+                         + (f"; the same two passes in the plain job (job 932): {twin:.2f} s" if twin is not None else "")
+                         + ("" if (d <= 0) == bool(vs[aid].get("fits") or vs[aid].get("fits_but")) else "  [reads differently from the rule's word, which stands]"))
+
+    def rng(u, k):
+        xs = [v["p2"]["sections_s"][k] for a in arms() if a[2] == u for v in tm.get(a[0], {}).get("per", {}).values()
+              if not v["p2"].get("not_steady")]
+        return f"{min(xs):.2f}-{max(xs):.2f}" if xs else "-"
+    L.append("  Some of the learned job's second calls (job 940) carried slower host stages than the plain job's (steady second calls:")
+    L.append(f"  prompt encode {rng('l', 'encoder')} s against {rng('b', 'encoder')} s, sound {rng('l', 'audio')} s against {rng('b', 'audio')} s); the cause was not separated.")
+    L.append("  The rule's sum subtracts both stages as measured, the one-request estimate does not: hence the plain job's figure beside")
+    L.append("  it (the two passes have the same shapes and forwards with either upscale).")
     L.append("  plain upscale: the whole host call (load, bicubic, save); the interpolation itself is 0.02-0.07 s.")
     L.append("  learned upscale: the workflow's upscaler on 4 host CPU threads, minutes a latent (upscale.jsonl); it has no device port.")
     L.append("")
     L.append("reconcile: per-step x steps + stages = whole clip, residue named: each line above gives a call's stages, its forwards one by")
     L.append("  one and the residue (call - forwards - stages; the driver's own bookkeeping between stages). One stream clip is a sum")
-    L.append("  of two calls and the upscale; what one request would really take was not run (no one-request path exists yet).")
+    L.append("  of two calls and the upscale; what one request really takes was not run here (task 1102 measured it at 8 + 3 and")
+    L.append("  1344x768 only: 14.23 s = 15.00 s as two calls - 0.77 s; the 'as one request' lines above apply that saving, an estimate).")
     L.append("")
     L.append(f"gap: clip time against the target ({TARGET} s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left:")
     for size in SIZES:
@@ -852,7 +906,9 @@ def page():
             mine = nums(m.get(f"{b}|{cs}"))
             readme.append(f"{SHORT[cs]} {size}: the two-pass clip is {v['name']} ({ {'servable': 'the best servable arm', 'servable_but': 'servable but for the port of the upscaler to the device', 'nearest': 'NOT servable, the nearest arm'}[kind]}): "
                           f"shimmer whole frame / window {pr(mine)} against all dense as served {pr(nums(m.get(f'ctl-{size}-dddd|{cs}')))} and the dense anchor "
-                          f"{pr(nums(m.get(f'ctl-{size}-anchor|{cs}')))}; {fitword(v)}.")
+                          f"{pr(nums(m.get(f'ctl-{size}-anchor|{cs}')))}; {fitword(v)}."
+                          + (f" As one request (an estimate: its two calls - {ONE_REQ} s, task 1102's measured saving): {v['t']['onereq']:.2f} s"
+                             + (" without the upscaler" if v["up"] == "l" else "") + f" against the {LINE[size]:g} s line." if "onereq" in v["t"] else ""))
             if kind == "nearest":
                 readme.append(f"    why not servable: {words(v)}")
     readme.append("")

@@ -14,7 +14,8 @@ Host time of the learned upscale, 4 CPU threads: about 368 s a latent from 640x4
 Order of the host upscales: the hedgehog's P4-896, P4-736 and P4-640 first (this task's first order), then from
   09:22 PST P4-736, P4-640, P4-896, P8-640, hedgehog then alley of each (coordinator, 09:15 PST).
 Jobs on blx04, through its broker, preemptable, 600 s limit, one model load each: job 928 (first passes,
-  08:46-08:49 PST), job 932 (plain second passes, 08:57-09:02 PST) and the learned second passes (LEARNED_JOB).
+  08:46-08:49 PST), job 932 (plain second passes, 08:57-09:02 PST) and job 940 (learned second passes,
+  10:00-10:04 PST), all exit 0.
   No retry was needed. This task's chain script stopped after job 928 on a fault of its own (a marker read
   in a pipe under pipefail); it was fixed and restarted at 08:55 PST: no job was lost or run twice.
 Not kept: each size's first render in a job (its warm-up). Job 928 also ran one path check of the 1024x768
@@ -23,6 +24,8 @@ Not kept: each size's first render in a job (its warm-up). Job 928 also ran one 
 Not steady, so not in a time: the alley's P4-896 and P4-736 first passes (26 and 25 cache misses, 0.5 s slower
   than the hedgehog's) and the alley's P4-640-S3-plain second pass (15.2 s with 42 cache misses). Their clips
   are measured like the others; the arm's time is the hedgehog's alone and says so.
-Not run: any other seed, scene, size or recipe; VBench; the recipe as one request (no one-request path exists:
-  every 'one stream clip' time is a sum of two calls); the upscale on the device (plain: one resize op, not
-  timed there; learned: no port).
+Not run: any other seed, scene, size or recipe; VBench; the recipe as one request (the path exists since task 1102, landed on
+  ltx-rt as 3c029caa2783 at 8 + 3 forwards with a bicubic upscale; nothing here was rendered through it: no new
+  render was ordered and this task's tree is ad0eadcc6592, so every 'one stream clip' time is a sum of two calls,
+  and the 'as one request' lines apply task 1102's measured 0.77 s saving as an estimate); the upscale on the
+  device (plain: one resize op, inside task 1102's request, not timed apart here; learned: no port).

@@ -1,0 +1,8 @@
+Short two-pass (task #1101), final table 10:30 PST: no shortened arm is servable today.
+Plain upscale: all 7 arms lose the fix on the alley (over dddd) and show a ghost outline there.
+Learned upscale: all 7 keep the fix on both scenes and look clean on stills, but it runs only on the host CPU (6-8 min a clip); its device port is task #1104.
+Best once ported (hedgehog, alley; whole frame/window):
+1344x768 P4-736-S2: 0.014/0.009, 0.146/0.164 (dense 8: 0.023/0.023, 0.153/0.175; dddd: 0.028/0.025, 0.168/0.195); device 8.13 of 9.3 s, 1.2 s left for the upscaler.
+1024x768 P4-640-S2: 0.018/0.007, 0.110/0.147 (dense 6: 0.025/0.015, 0.125/0.199; dddd: 0.028/0.017, 0.138/0.204); 6.99 of 7 s, no room.
+One seed a scene; look by AI on stills.
+~/fasth3/private/fine-noise/two-pass-short/for-the-page/

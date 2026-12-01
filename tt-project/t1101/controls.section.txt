@@ -21,4 +21,4 @@ the row's pixel size; export x264 veryfast crf 17, no sharpen, from lossless fra
     of the 1024x768 frames; its 896x512 and 736x416 frames are task 1094's.
   The one-pass controls and the two-pass arms share seed, prompt and frames, but an arm's picture comes from a
     first pass at another size: each clip has its own motion and camera path.
-  The arms of this task: H3_SOL_ATTN=0, tree ad0eadcc6592 (blx04 jobs 928, 932 and the learned job).
+  The arms of this task: H3_SOL_ATTN=0, tree ad0eadcc6592 (blx04 jobs 928, 932 and 940).

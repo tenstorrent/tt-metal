@@ -1,0 +1,19 @@
+The look is by AI on stills, not by a person: full-size crops at frames 40, 120 and 200 of every arm's two clips beside the
+dense anchor and dddd, the 8-frame sheets, plain beside learned of the same first pass at frame 120, and for the alley whole
+frames at 120, 140, 160, 180, 200 plus full-size crops of the door, lantern, letterbox, seated woman and scooter mirror.
+Plain arms 09:35-09:42 PST, learned arms 10:15-10:25 PST 12-01, all after RULE.txt. The calls are in look.json; the stills are
+in /home/smarton/fasth3/data/t1101/measures/stills/. The user's own look at the playable clips is the open condition.
+Learned upscale, all 7 arms: not softer than the anchor (hedgehog fur and the alley's edges as sharp), no double contour, no
+ring under the hedgehog's feet, no tile seam, no ghost frame, and the alley's ghost outline is not seen at any of the five
+frames. What differs from the anchor is content, not sharpness: the camera travels further down the alley, the wall pot
+becomes a brown basket without its plant (P4-736 learned arms, P4-896-S3-learned), the side door is brown, not green, at
+frame 200 (P8-640-S3-learned). At 1024x768 frame 120 the wall's plaster relief is flatter than the anchor's in
+P4-640-S2-learned (a little in the other two): a different stretch of wall with equally sharp edges, called not softer and
+named here so the user can judge it on the playable clip.
+Plain upscale, all 7 arms: not softer, but each shows the alley's ghost outline (strong at P4-896-S3, P4-736-S3, P4-640-S3;
+faint at P4-896-S2) and each is harsher than the learned clip of the same first pass: harder contrast, darker fur and dark
+outlines; a doubled nose and striped feet at P4-736, striped feet at P4-896-S3, a ring under the feet at 640x480; doubled
+cables, window frames and letterbox on the alley. P4-896-S2-plain is the mildest. By RULE.txt's 'no artifact' term none of
+them is a servable arm.
+Controls: the ghost outline is not seen in the dense anchors, dddd or the learned 8 + 3 clip, and is faint in the existing
+bicubic 8 + 3 clip (task 1100).

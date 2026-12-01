@@ -14,8 +14,9 @@
     the learned upscaler on the device: unknown. On the host it takes 368 s (30x40 latents), 454 s (26x46) and 490 s (32x56)
       a clip; its device port is its own task, queued by the coordinator. Until then no learned arm fits outright.
     sparse (Sol) forwards in the second pass: not run here (the spec orders every forward dense); no number.
-    one request for both passes (no second model call, no second frame encode at the small size): not run; the 0.02-0.10 s
-      residue of each call and the 0.11 s small-size frame encode are its upper bound here.
+    one request for both passes: measured by task 1102 at 8 + 3 and 1344x768 only: 0.77 s against two calls (15.00 -> 14.23 s),
+      of which 0.69 s (one prompt encode 0.34, one audio stage 0.35) is already inside every stream-clip number above; the
+      rest, 0.08 s, is what it adds. Not run for the shortened arms: their one-request times in TIMES are estimates.
   The gap left: the fastest arm of each size as a stream clip stays 4.8 s (P4-736-S2, 8.52 s) and 3.4 s (P4-640-S2, 7.12 s)
     over 3.7 s with the plain upscale. Two dense forwards at 1344x768 (4.0 s) and the video decode (1.29 s) alone are 5.3 s:
     no dense two-pass reaches 3.7 s at that size by the cuts above.

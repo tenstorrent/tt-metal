@@ -1,0 +1,158 @@
+{
+ "_how": "look by AI on stills, after RULE.txt, 2026-12-01: plain arms 09:35 PST, learned arms 10:15-10:25 PST. Full-size crops at frames 40, 120, 200 beside the dense anchor and dddd (look-<size>-<b|l>-<scene>.f*.jpg), the 8-frame sheets (sheets-<size>-<b|l>-*), and plain beside learned of the same first pass (cmp-<size>-<scene>.f120.jpg: the 'harsher' call). No person has looked yet.",
+ "b-p4x896-s3": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; fur harder and darker than the anchor; faint second outline on the alley's meter boxes and cables (frame 200), toes read as stripes; no tile seam, no ghost frame",
+  "ghost": true,
+  "ghost_frame": 200,
+  "ghost_note": "seen, strong: doubled lantern, door knocker, letterbox and scooter mirror, a pale halo round the seated woman (frames 160 and 200)",
+  "harsher": true,
+  "harsher_note": "harder contrast, darker fur and dark outlines; striped feet on the hedgehog; doubled cables and letterbox on the alley"
+ },
+ "b-p4x896-s2": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; fur harder and darker than the anchor; alley clean on the three crops; no tile seam, no ghost frame",
+  "ghost": true,
+  "ghost_frame": 200,
+  "ghost_note": "seen, faint: a pale second edge on the letterbox right of the door and above the door frame (frame 200); no halo round the woman",
+  "harsher": true,
+  "harsher_note": "harder contrast and darker fur; the mildest of the plain clips"
+ },
+ "b-p4x736-s3": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; ghost double contours: an arc beside the hedgehog's ear, a doubled nose and reel edge, doubled meter boxes, cables, door frame and a halo round the pot in the alley; no tile seam",
+  "ghost": true,
+  "ghost_frame": 160,
+  "ghost_note": "seen, strong: pale outline beside the door frame, the window, the lantern and round the woman (frame 160)",
+  "harsher": true,
+  "harsher_note": "harder contrast, darker fur; doubled nose and striped feet; doubled cables, window frames and letterbox on the alley"
+ },
+ "b-p4x736-s2": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; the same ghost double contours as P4-736-S3, a little weaker (reel edge, meter boxes, cables, pot); no tile seam",
+  "ghost": true,
+  "ghost_frame": 160,
+  "ghost_note": "seen: pale outline beside the door, the lantern, the mirror and round the woman (frame 160), a little weaker than P4-736-S3",
+  "harsher": true,
+  "harsher_note": "harder contrast, darker fur; doubled nose and striped feet, a little weaker than S3; doubled cables on the alley"
+ },
+ "b-p4x640-s3": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; a hard-edged ring under the hedgehog's feet and a doubled reel edge; doubled cables and a ghost box in the alley; no tile seam",
+  "ghost": true,
+  "ghost_frame": 160,
+  "ghost_note": "seen, strong: a pale halo round the woman and a doubled door knocker (frames 160 and 200)",
+  "harsher": true,
+  "harsher_note": "harder contrast, darker fur; a ring under the feet; doubled cables and window frames on the alley"
+ },
+ "b-p4x640-s2": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; a hard-edged ring under the hedgehog's feet; doubled cables in the alley; no tile seam",
+  "ghost": true,
+  "ghost_frame": 160,
+  "ghost_note": "seen: a grey halo round the woman at frame 160, a doubled door knocker at frame 200",
+  "harsher": true,
+  "harsher_note": "harder contrast, darker fur; a ring under the feet; doubled cables on the alley"
+ },
+ "b-p8x640-s3": {
+  "softer": false,
+  "artifact": true,
+  "note": "not softer; a second chin line and a ring under the hedgehog's feet; doubled cables in the alley; no tile seam",
+  "ghost": true,
+  "ghost_frame": 200,
+  "ghost_note": "seen: a pale halo round the woman and a doubled door knocker (frames 160 and 200)",
+  "harsher": true,
+  "harsher_note": "harder contrast, darker fur; a ring under the feet; doubled cables on the alley"
+ },
+ "l-p4x896-s3": {
+  "softer": false,
+  "artifact": false,
+  "note": "not softer; hedgehog fur as detailed as the anchor's, no double contour, no ring under the feet; alley walls and edges as sharp as the anchor's; no tile seam, no ghost frame. Content differs from the anchor: the camera travels further and the wall pot becomes a brown basket without its plant",
+  "ghost": false,
+  "ghost_frame": 160,
+  "ghost_note": "not seen at frames 120, 140, 160, 180, 200 (whole frames at half size, full-size crops of the door, lantern, letterbox, woman and mirror)"
+ },
+ "l-p4x896-s2": {
+  "softer": false,
+  "artifact": false,
+  "note": "not softer; hedgehog fur as detailed as the anchor's, no double contour; alley edges as sharp as the anchor's; no tile seam, no ghost frame. Content differs from the anchor: the camera travels further",
+  "ghost": false,
+  "ghost_frame": 160,
+  "ghost_note": "not seen at frames 120, 140, 160, 180, 200 (whole frames at half size, full-size crops of the door, lantern, letterbox, woman and mirror)"
+ },
+ "l-p4x736-s3": {
+  "softer": false,
+  "artifact": false,
+  "note": "not softer; hedgehog fur as detailed as the anchor's, no double contour; alley edges as sharp as the anchor's; no tile seam, no ghost frame. Content differs from the anchor: the wall pot becomes a brown basket without its plant",
+  "ghost": false,
+  "ghost_frame": 160,
+  "ghost_note": "not seen at frames 120, 140, 160, 180, 200 (whole frames at half size, full-size crops of the door, lantern, letterbox, woman and mirror)"
+ },
+ "l-p4x736-s2": {
+  "softer": false,
+  "artifact": false,
+  "note": "not softer; hedgehog fur as detailed as the anchor's, no double contour; alley edges as sharp as the anchor's; sheets of both scenes clean: no tile seam, no ghost frame. Content differs from the anchor: the wall pot becomes a brown basket without its plant",
+  "ghost": false,
+  "ghost_frame": 160,
+  "ghost_note": "not seen at frames 120, 140, 160, 180, 200 (whole frames at half size, full-size crops of the door, lantern, letterbox, woman and mirror)"
+ },
+ "l-p4x640-s3": {
+  "softer": false,
+  "artifact": false,
+  "note": "not softer; hedgehog fur as detailed as the anchor's, no ring under the feet; alley edges as sharp as the anchor's; no tile seam, no ghost frame. At frame 120 the wall's plaster relief is a little flatter than the anchor's on a different stretch of wall",
+  "ghost": false,
+  "ghost_frame": 160,
+  "ghost_note": "not seen at frames 120, 140, 160, 180, 200 (whole frames at half size, full-size crops of the door, lantern, letterbox, woman and mirror)"
+ },
+ "l-p4x640-s2": {
+  "softer": false,
+  "artifact": false,
+  "note": "not softer; hedgehog fur as detailed as the anchor's, no ring under the feet; alley edges as sharp as the anchor's; no tile seam, no ghost frame. At frame 120 the wall's plaster relief is flatter than the anchor's on a different stretch of wall (edges equally sharp): called not softer, named for the user's look",
+  "ghost": false,
+  "ghost_frame": 160,
+  "ghost_note": "not seen at frames 120, 140, 160, 180, 200 (whole frames at half size, full-size crops of the door, lantern, letterbox, woman and mirror)"
+ },
+ "l-p8x640-s3": {
+  "softer": false,
+  "artifact": false,
+  "note": "not softer; hedgehog fur as detailed as the anchor's, no ring under the feet, no second chin line; alley edges as sharp as the anchor's; no tile seam, no ghost frame. Content differs from the anchor: the side door is brown, not green, at frame 200; plaster a little flatter at frame 120",
+  "ghost": false,
+  "ghost_frame": 160,
+  "ghost_note": "not seen at frames 120, 140, 160, 180, 200 (whole frames at half size, full-size crops of the door, lantern, letterbox, woman and mirror)"
+ },
+ "_ghost_how": "ghost outline (alley), the 09:31 PST order: look by AI on stills; plain arms and controls 09:42 PST, learned arms 10:15-10:25 PST 12-01, on halo-<size>-{ctl,b,l}.f{120..200}.jpg (whole frames at half size), ghost-<size>-<arm>.f{160,200}.jpg (dense anchor left, arm right, full size) and full-size crops of the door, lantern, letterbox, seated woman and scooter mirror.",
+ "ctl-1344x768-anchor": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1344x768-dddd": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1344x768-l83": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1344x768-b83": {
+  "ghost": true,
+  "ghost_note": "seen, faint: a pale frame round the blue door and a doubled door knocker at frame 200 (task 1100's bicubic 8 + 3 clip, as task 1102 found)"
+ },
+ "ctl-1024x768-anchor": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1024x768-dddd": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ },
+ "ctl-1024x768-o64": {
+  "ghost": false,
+  "ghost_note": "not seen"
+ }
+}
