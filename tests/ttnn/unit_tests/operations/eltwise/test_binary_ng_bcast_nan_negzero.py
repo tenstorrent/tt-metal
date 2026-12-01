@@ -36,6 +36,10 @@ def _golden(torch_op, *operands):
     return torch_op(*torch.broadcast_tensors(*(t.double() for t in operands))).to(torch.bfloat16)
 
 
+def _flush(t):
+    return torch.where(t.abs() < 2.0**-126, torch.zeros_like(t), t)
+
+
 def _to_device(t, device):
     return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
 
@@ -68,11 +72,13 @@ def test_bcast_keeps_nan_negzero(device, op, side, kind):
     _run(device, ttnn_op, torch_op, a, b)
 
 
+@pytest.mark.parametrize("kind", list(SHAPES))
 @pytest.mark.parametrize("abs_side", ["a", "b"])
-def test_col_bcast_with_pre_activation(device, abs_side):
+def test_bcast_with_pre_activation(device, abs_side, kind):
     # ABS on the broadcast operand moves the op to the reader broadcast; ABS on the other keeps the LLK broadcast.
-    a = _pattern(FULL, [-1.0, 3.0, -6.0, 0.25])
-    b = _pattern(COL, [-0.0, 2.0, -4.0, 0.0])
+    bcast_shape, other_shape = SHAPES[kind]
+    a = _pattern(other_shape, [-1.0, 3.0, -6.0, 0.25])
+    b = _pattern(bcast_shape, [-0.0, 2.0, -4.0, 0.0])
     act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.ABS)]
     out = ttnn.div(
         _to_device(a, device),
@@ -109,5 +115,24 @@ def test_bcast_flushes_negzero_for_some_ops(device, op):
     bcast = _pattern(ROW, [-0.0, 1e-39, -1e-39, 0.0])
     x = _pattern(FULL, x_vals)
     out = ttnn.to_torch(ttnn_op(_to_device(bcast, device), _to_device(x, device)))
-    flushed = torch.where(bcast.abs() < 2.0**-126, torch.zeros_like(bcast), bcast)
-    _assert_match(out, _golden(torch_op, flushed, x))
+    _assert_match(out, _golden(torch_op, _flush(bcast), x))
+
+
+@pytest.mark.parametrize("scalar_side", ["true", "false"])
+@pytest.mark.parametrize("bcast", ["cond", "value"])
+@pytest.mark.parametrize("kind", ["row", "row_col"])
+def test_where_tensor_scalar_bcast(device, kind, bcast, scalar_side):
+    # A broadcast condition's -0.0 and subnormals read as false. The output pack turns -0.0 into +0.0 and NaN
+    # into inf, so a broadcast value is checked with ordinary values only.
+    row_shape, other_shape = SHAPES[kind]
+    c_shape, t_shape = (row_shape, other_shape) if bcast == "cond" else (other_shape, row_shape)
+    c = _pattern(c_shape, [-0.0, 1e-39, -1e-39, 0.0, 1.0] if bcast == "cond" else [0.0, 1.0, 1.0])
+    t = _pattern(t_shape, [-3.0, 2.5, 7.0])
+    s = 5.0
+    if scalar_side == "true":
+        out = ttnn.where(_to_device(c, device), s, _to_device(t, device))
+        golden = _golden(lambda c_, t_: torch.where(c_ != 0, s, t_), _flush(c), t)
+    else:
+        out = ttnn.where(_to_device(c, device), _to_device(t, device), s)
+        golden = _golden(lambda c_, t_: torch.where(c_ != 0, t_, s), _flush(c), t)
+    _assert_match(ttnn.to_torch(out), golden)
