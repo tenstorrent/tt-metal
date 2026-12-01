@@ -287,8 +287,8 @@ def test_preview_layer_profile(mesh_device):
     ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
     seq = model.sequence((t_len, h, w), n_audio, TEXT_TOKENS[0])
     rows = model.prepare_text(seq, text)
-    for _ in range(2):
-        model(seq, rows, tv, ta, 500.0)
+    model.speculate = False  # host-read MoE loads in both runs: the profiled run compiles nothing new
+    model(seq, rows, tv, ta, 500.0)
     ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)
 
