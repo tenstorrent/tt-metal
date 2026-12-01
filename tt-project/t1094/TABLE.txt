@@ -7,6 +7,7 @@ ANSWER
   hedgehog (0.011 against 0.023 for our 8-forward dense clip, 0.48x) and inside the "same" band on the alley
   (0.126 against 0.153, 0.82x whole frame, 0.89x on the right wall). It does not reach Chili's level on the
   hedgehog: 0.011 against Chili's 0.008 (1.4x; 2.7x in the shelf window).
+  Chili's hedgehog clip is another picture (store, flat wall, still camera), so this line is a loose one.
   Fur: unchanged. Fur band 0.56 two-pass, 0.55 our 8-forward clip, 0.57 dddd, 0.58 Chili: by this measure there
   is no fur gap to Chili on this clip, and the recipe does not move it.
   Clip time: 15.0 s (896x512 first pass) or 12.7 s (736x416 first pass) of device time, against 10.0 s for
@@ -74,6 +75,10 @@ SHIMMER (shimmer_p90 by /home/smarton/chat-run/shimmer.py on the whole 10 s clip
     2p-030                                          not run (its upscaled latent exists; no second pass)
     detail: anchor 7.52, dddd 7.45, 2p-046 7.87, Chili fl2v 11.97. noise_rms: 0.95, 0.94, 0.87, 0.87.
     The readings are small numbers rounded to 3 places by the tool: 0.011 against 0.008 is 1.2x to 1.5x.
+    Chili's clip of this case is another picture (look by AI on stills): a store with a flat sign wall and a
+    still camera; ours is a greenhouse with plant shelves and a slow pan. In Chili's clip the window lies on
+    the flat sign, so the window ratio (2.7x) says little; the whole-frame number is the rule's. A flat wall
+    and a still camera also leave less to shimmer: part of the 1.4x is the picture, not the model.
 
   ex1 (case x: the chat agent's owl at the grocery store, from chat-int's files), seed 42 (clean prompt;
   window = car side window, x 768 y 384 576x320)
