@@ -61,6 +61,7 @@ from model_builders import (
     instantiate_model_from_config,
     parse_model_config,
 )
+from ttml.parallel import TPStrategy
 from callbacks import (
     AverageLossCallback,
     EpochCallback,
@@ -294,6 +295,11 @@ def _extract_last_step_logits(logits: ttml.autograd.Tensor) -> ttml.autograd.Ten
     return ttml.autograd.create_tensor(last, requires_grad=False)
 
 
+def _padded_vocab(model: Any, vocab_size: int) -> int:
+    """The vocab the model's embedding and head use: Llama and DeepSeek pad to a multiple of 32 * tp under TP."""
+    return getattr(model, "padded_vocab_size", round_up_to_tile(vocab_size, 32))
+
+
 def _vocab_pad_mask(padded_vocab: int, vocab_size: int) -> Any:
     """Additive mask `[1, 1, 1, padded_vocab]` that drives the tile-padding columns `[vocab_size:]` to -inf.
 
@@ -473,10 +479,13 @@ def run_training(
     if tokenizer is not None:
         model_cfg.vocab_size = tokenizer.vocab_size
 
+    # from_flags rejects enable_sp without enable_tp (sequence parallelism rides the tp axis).
+    tp_strategy = TPStrategy.from_flags(device_cfg.enable_tp, enable_sp=device_cfg.enable_sp)
+
     # Lazy alloc only helps when sharding, so default it on under FSDP (--no-lazy to disable).
     lazy_init = device_cfg.enable_fsdp and not args.no_lazy
     print("Building model...", flush=True)
-    model = instantiate_model_from_config(model_cfg, lazy_init=lazy_init, use_tp=device_cfg.enable_tp)
+    model = instantiate_model_from_config(model_cfg, lazy_init=lazy_init, tp_strategy=tp_strategy)
 
     flops_per_token = 0
     flops_fn = FLOPS_REGISTRY.get(model_cfg.model_type)
@@ -582,11 +591,7 @@ def run_training(
     )
 
     def _causal_lm_loss(logits, batch):
-        if mesh.has_axis("tp") and mesh.axis_size("tp") > 1:
-            return ttml.ops.distributed.vocab_parallel_cross_entropy_loss(
-                logits, batch.labels, cluster_axis=mesh.axis_index("tp"), reduce=ttml.ops.ReduceType.MEAN
-            )
-        return ttml.ops.loss.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.MEAN)
+        return ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.MEAN)
 
     trainer = SFTTrainer(
         model=model,
@@ -606,7 +611,7 @@ def run_training(
         trainer.load_checkpoint(resume_path)
 
     # ─ Build header sections ─
-    padded_vocab = round_up_to_tile(model_cfg.vocab_size, 32)
+    padded_vocab = _padded_vocab(model, model_cfg.vocab_size)
     if model_cfg.vocab_size != padded_vocab:
         vocab_str = f"{model_cfg.vocab_size} -> {padded_vocab} padded"
     else:
@@ -737,7 +742,7 @@ def run_inference(args: argparse.Namespace, seed: int) -> None:
     seq_len = model_cfg.max_sequence_length
 
     total_params = sum(math.prod(p.shape()) for p in model.parameters().values())
-    padded_vocab = round_up_to_tile(model_cfg.vocab_size, 32)
+    padded_vocab = _padded_vocab(model, model_cfg.vocab_size)
     vocab_str = (
         f"{tokenizer.vocab_size} -> {padded_vocab} padded"
         if tokenizer.vocab_size != padded_vocab
