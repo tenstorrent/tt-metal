@@ -76,6 +76,9 @@ struct GroupedMatmulParams {
     uint32_t w_inflight = 1;
     uint32_t x_ahead = 1;
     bool one_group = false;
+    // concat_out (deepseek_v41_flash_d_p P1.4): the output [1, 1, M, G N], group g at columns g N .. (g + 1) N - 1
+    // (nlp_concat_heads of the [1, G, M, N] output, written in place by the writer: the same tiles).
+    bool concat_out = false;
     // diag stubs (GMM_DIAG_NO_W / NO_X / NO_COMPUTE defines).
     bool diag_no_w = false;
     bool diag_no_x = false;

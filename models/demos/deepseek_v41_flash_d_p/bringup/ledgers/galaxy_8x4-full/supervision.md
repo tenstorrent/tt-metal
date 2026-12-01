@@ -1770,3 +1770,5 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   passes empty on its precheck (use precheck: false; validate could warn for role tasks whose brief asks for a change);
   (b) `rerun` without --no-run gates every reset task.
 - 02:07 P1.3 PASS -> e09eb61a743, ACCEPTED (diff: #67047 moe_head packer drain in router_compute.cpp + the two NoC write drains, ~17 lines, CHANGELOG). STOP was results/P1.5a.json (left by my killed rerun, not the agent): reverted, resume.
+- 02:31 HANG in a P1.4 agent probe on the resident runner (request 20261201-022339-19d013, 429 s); safe-runner triage + reset (F281), runner back, mesh reopened on 32 chips. Agent continues; a second hang -> abort with smallest-shape op-level debugging note.
+- 02:56 RAM trend: driver-unaccounted host RAM 36.8 GiB (2.5 after boot 16:16; +34 GiB over ~20 device opens since). Used 273 / avail 99 GB with a 21-layer model resident. P1.4 agent in its packed/perf units (cross-branch 0/91 vs P1.3, determinism 0).

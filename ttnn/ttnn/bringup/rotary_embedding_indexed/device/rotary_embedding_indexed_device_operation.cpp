@@ -99,8 +99,9 @@ void validate_runtime_args(
     }
 
     if (args.uniform) {
-        // One program serves every chip only when the reader's cos/sin row offset (update_idxt) is the same on
-        // every coordinate: with kv_actual_global == 0 and no query subshard it is 0 for any my_sp_coord.
+        // (set by the op itself, P1.4) One program serves every chip only when the reader's cos/sin row offset
+        // (update_idxt) is the same on every coordinate: with kv_actual_global == 0 and no query subshard it is 0 for
+        // any my_sp_coord. Checked again on every call (a hit's kv_actual_global is a patched runtime value).
         TT_FATAL(
             !tensor_args.metadata.has_value(),
             "rotary_embedding_indexed uniform=True requires the scalar kv_actual_global form (no metadata tensor)");
@@ -885,7 +886,7 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_mesh_workload
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
     if (args.uniform) {
-        // uniform (bring-up option): the program does not depend on the coordinate (validated: update_idxt is 0
+        // uniform (automatic, P1.4): the program does not depend on the coordinate (validated: update_idxt is 0
         // on every chip), so one program per range, built at the range's first coordinate.
         for (const auto& range : tensor_coords.ranges()) {
             auto cached_program = create_at(args, range.start_coord(), tensor_args, output);
@@ -962,7 +963,6 @@ ttnn::Tensor rotary_embedding_indexed(
     uint32_t rotary_offset,
     const std::optional<ttnn::Tensor>& concat_prefix,
     bool row_major_output,
-    bool uniform,
     const std::optional<ttnn::Tensor>& output_tensor,
     std::optional<CoreCoord> max_grid) {
     using OperationType = ttnn::operations::bringup::rotary_embedding_indexed::RotaryEmbeddingIndexedDeviceOperation;
@@ -988,7 +988,11 @@ ttnn::Tensor rotary_embedding_indexed(
         .rotary_offset = rotary_offset,
         .output_mem_config = out_mem_config,
         .compute_kernel_config = kernel_config_val,
-        .uniform = uniform,
+        // One program for the mesh whenever it does not depend on the coordinate (P1.4: the former opt-in `uniform`
+        // option, now automatic; main #64703 makes every call one program, taken when the fork is re-synced): the
+        // scalar form with kv_actual_global 0 and no seq_subshard_axis reads cos / sin from row 0 on every chip.
+        // Hashed, so a call with kv_actual_global != 0 never hits a one-program workload.
+        .uniform = !metadata.has_value() && kv_actual_global == 0 && !seq_subshard_axis.has_value(),
         .max_grid = max_grid,
         .row_major_output = row_major_output,
     };

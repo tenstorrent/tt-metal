@@ -1,8 +1,10 @@
 # ttnn.bringup.rotary_embedding_indexed
 
 ## What it does
-Fork of `ttnn.experimental.deepseek_prefill.rotary_embedding_indexed`. It adds one option, `uniform=True`: ONE
-program for the whole mesh range instead of one per mesh coordinate. The stock op bakes each chip's `my_sp_coord` as a
+Fork of `ttnn.experimental.deepseek_prefill.rotary_embedding_indexed`. It builds ONE program for the whole mesh
+range instead of one per mesh coordinate whenever the program does not depend on the coordinate (the opt-in
+`uniform=True` until P1.4; automatic since, the option removed: main #64703 makes every call one program, taken when
+this fork is re-synced). The stock op bakes each chip's `my_sp_coord` as a
 compile-time arg, so a 32-chip mesh gets 32 programs per call and every cache hit re-applies the run args to all 32.
 With per-chip pre-sliced cos / sin (`kv_actual_global == 0`, no `seq_subshard_axis`), the reader's cos / sin row offset is
 0 on every chip, so the programs are identical and one is enough. The kernels, args and values are the same as the
@@ -13,10 +15,11 @@ stock op's. Everything else is unchanged from the stock op.
 per chip) with `kv_actual_global` 0. That is the natural-block layout, where every chip reads from row 0.
 
 ## Options
-- `max_grid` (ttnn.CoreCoord, default None) on `ttnn.bringup.rotary_embedding_indexed`: the op's cores inside that rectangle of the grid (FIX.15, a Galaxy's 110-core cap: 11 x 10); default the whole grid.
-- `uniform` (bool, scalar form only, default `False` = the stock op's per-coordinate programs, unchanged): one program
-  per mesh coordinate range. It requires `kv_actual_global == 0` and no `seq_subshard_axis`, checked on every call
-  (miss and hit). It is in the program hash.
+- `max_grid` (ttnn.CoreCoord, default None) on `ttnn.bringup.rotary_embedding_indexed`: the op's cores inside that rectangle of the grid; default the whole grid. Since P1.4 (main's convention: matmuls only are capped) deepseek_v41_flash_d_p passes it only inside a gather-hide region (a sub-device of 11 x 10), where the whole grid would span two sub-devices.
+- One program per mesh coordinate range (no option since P1.4; `uniform=True` before): taken automatically on the
+  scalar form with `kv_actual_global == 0` and no `seq_subshard_axis`; otherwise the stock op's per-coordinate
+  programs. The choice is in the program hash (a call with `kv_actual_global != 0` never hits a one-program workload)
+  and re-checked on every call (miss and hit).
 
 - `output_tensor=` (scalar form only, default None = the op allocates its output, unchanged): the op writes that tensor, whose spec must be exactly the output spec (checked on every call, miss and hit), and returns a tensor of its buffer. Not the input. (CHANGELOG: output_tensor, deepseek_v41_flash_d_p P.16.)
 
@@ -61,8 +64,8 @@ per chip) with `kv_actual_global` 0. That is the natural-block layout, where eve
 - Chain mode: bf16 input / cos / sin / trans_mat, interleaved tensors, rows a multiple of 32, tile-aligned head width
   and rotary region; a ROW_MAJOR output is bf16 without group_heads; cos / sin [1, 1, >= S, R] read from row 0
   (per-chip pre-sliced). The bfloat4_b rule is exact for groups whose max is >= 2^-124 (ckv_round_bfp4.hpp).
-- `uniform=True` is refused with a metadata tensor (the tensor form has no `uniform` argument), with
-  `kv_actual_global != 0`, and with `seq_subshard_axis`. Those need per-chip offsets: use the default.
+- The one-program path needs the scalar form, `kv_actual_global == 0` and no `seq_subshard_axis`; other calls build one
+  program per coordinate (per-chip offsets).
 - Tested on 8x4 only (test_uniform has 2x4 / 2x2 cases for those boxes). Source tests carried: the 8x4 and
   single-device cases (18, `tests/source.yaml`). The 2x2 / 2x4 upstream cases are not carried from the Galaxy.
 
@@ -71,16 +74,16 @@ per chip) with `kv_actual_global` 0. That is the natural-block layout, where eve
 out = ttnn.bringup.rotary_embedding_indexed(
     x, cos_rows, sin_rows, trans_mat, 0, 0,  # kv_actual_global 0, cluster_axis 0
     memory_config=ttnn.DRAM_MEMORY_CONFIG, rotary_dim=64, rotary_offset=x.shape[-1] - 64,
-    concat_prefix=None, uniform=True)
+    concat_prefix=None)
 ```
-Tests: `tests/unit/test_uniform.py` (uniform vs stock, refusals, host time), `tests/unit/test_chain.py` (chain mode vs the
+Tests: `tests/unit/test_uniform.py` (the one-program call vs stock, host time), `tests/unit/test_chain.py` (chain mode vs the
 unfused chains, refusals, host time), `tests/source.yaml` (the source op's tests).
 
 Chain mode (P.22), e.g. the attention q from wq_b's output:
 ```python
 q_rm = ttnn.bringup.rotary_embedding_indexed(
     qb, cos_rows, sin_rows, trans_mat, 0, 0, memory_config=ttnn.DRAM_MEMORY_CONFIG, rotary_dim=64,
-    rotary_offset=448, uniform=True, input_heads=64, output_layout=ttnn.ROW_MAJOR_LAYOUT)
+    rotary_offset=448, input_heads=64, output_layout=ttnn.ROW_MAJOR_LAYOUT)
 ```
 
 ## Used by

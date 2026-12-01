@@ -48,6 +48,12 @@ PYTHON_OPS = {
 # captured again, and models/demos/common/bringup/testing/fork_cases.py reports such calls as retired instead of
 # stopping on an op no fork binds.
 RETIRED_OPS = {
+    # deepseek_v41_flash_d_p's cap-only forks (the stock op + max_grid, FIX.15): main's convention caps matmuls only
+    # (owner Phase 1 step 4, P1.4; retired 2026-12-01)
+    "nlp_concat_heads": "ttnn.experimental.nlp_concat_heads (cap-only fork; retired 2026-12-01, P1.4)",
+    "slice_write": "ttnn.experimental.slice_write (cap-only fork; retired 2026-12-01, P1.4)",
+    "nlp_create_qkv_heads": "ttnn.experimental.nlp_create_qkv_heads (cap-only fork; retired 2026-12-01, P1.4)",
+    "nlp_create_q_heads_split": "ttnn.experimental.nlp_create_q_heads_split (cap-only fork; retired 2026-12-01, P1.4)",
     # deepseek_v41_flash_d_p's sqrtsoftplus router (fp32_selection + fp32_activation): upstream #60550 made the stock op
     # select in fp32 with its own fp32-accurate sqrt(softplus) (owner decision 2026-11-06)
     "moe_grouped_topk": "ttnn.experimental.deepseek_prefill.moe_grouped_topk (upstream #60550; retired 2026-11-06)",

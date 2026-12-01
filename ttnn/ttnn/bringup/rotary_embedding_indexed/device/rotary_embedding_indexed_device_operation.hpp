@@ -35,10 +35,10 @@ struct RotaryEmbeddingIndexedDeviceOperation {
         uint32_t rotary_offset;
         MemoryConfig output_mem_config;
         ttnn::DeviceComputeKernelConfig compute_kernel_config;
-        // Bring-up option (DeepSeek-V4.1 P.5), default false = the stock op's one program per mesh coordinate.
-        // True: ONE program for each mesh coordinate range (built at the range's first coordinate), valid only
-        // when the cos/sin row offset is the same on every chip: scalar path, kv_actual_global == 0 and no
-        // seq_subshard_axis (per-chip pre-sliced cos/sin read from row 0). Hashed; checked on every call.
+        // Set by the op (DeepSeek-V4.1 P.5's option, automatic since P1.4): ONE program for each mesh coordinate
+        // range (built at the range's first coordinate) when the cos/sin row offset is the same on every chip: scalar
+        // path, kv_actual_global == 0 and no seq_subshard_axis (per-chip pre-sliced cos/sin read from row 0); else
+        // the stock op's one program per mesh coordinate. Hashed; checked on every call.
         bool uniform = false;
         // Bring-up option max_grid (deepseek_v41_flash_d_p FIX.15, agent rule 18): the op runs on the rectangle
         // (0, 0) .. (max_grid.x - 1, max_grid.y - 1) of the device's compute grid. Default (none) = the whole grid.
@@ -135,7 +135,6 @@ ttnn::Tensor rotary_embedding_indexed(
     uint32_t rotary_offset,
     const std::optional<ttnn::Tensor>& concat_prefix,
     bool row_major_output = false,
-    bool uniform = false,
     const std::optional<ttnn::Tensor>& output_tensor = std::nullopt,
     std::optional<CoreCoord> max_grid = std::nullopt);
 

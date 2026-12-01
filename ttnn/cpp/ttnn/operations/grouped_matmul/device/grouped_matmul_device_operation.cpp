@@ -129,7 +129,7 @@ GroupedMatmulDeviceOperation::spec_return_value_t GroupedMatmulDeviceOperation::
     const uint32_t n =
         attrs.bank_layout.has_value() ? attrs.bank_layout->NT * tt::constants::TILE_WIDTH : t.w.logical_shape()[3];
     return TensorSpec(
-        ttnn::Shape({1, xs[1], xs[2], n}),
+        attrs.concat_out ? ttnn::Shape({1, 1, xs[2], xs[1] * n}) : ttnn::Shape({1, xs[1], xs[2], n}),
         TensorLayout(attrs.output_dtype, PageConfig(Layout::TILE), attrs.output_memory_config));
 }
 

@@ -27,6 +27,8 @@ namespace ttnn {
 //   block_w, depth, rt     K tiles a block (default the widest that fits), K blocks buffered, row tiles a DST block
 //   w_layout               bank layout: w is then the layout's WIDTH_SHARDED DRAM weight (bank path)
 //   w_inflight, x_ahead, one_group   bank path knobs
+//   concat_out             output [1, 1, M, G N]: group g at columns g N .. (g + 1) N - 1 (nlp_concat_heads of the
+//                          [1, G, M, N] output, written directly; the same tiles)
 //   diag                   diagnostic stubs: "no_w", "no_x", "no_compute"
 // Refusals (the Python asserts) throw operations::grouped_matmul::GroupedMatmulAssertion.
 Tensor grouped_matmul(
@@ -44,6 +46,7 @@ Tensor grouped_matmul(
     uint32_t w_inflight = 1,
     uint32_t x_ahead = 1,
     bool one_group = false,
-    const std::vector<std::string>& diag = {});
+    const std::vector<std::string>& diag = {},
+    bool concat_out = false);
 
 }  // namespace ttnn

@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.rotary_embedding_indexed(uniform=True): ONE program for the whole mesh instead of one per coordinate
-(the fork's one change, DeepSeek-V4.1 P.5). Valid for per-chip pre-sliced cos / sin read from row 0
-(kv_actual_global == 0, no seq_subshard_axis): every chip gets different input rows and different cos / sin rows, and
-the output must equal, byte for byte on every chip, the stock op's per-coordinate programs and a torch reference of the
-Meta-order rotation. The refusals (kv_actual_global != 0, seq_subshard_axis) are checked on a cache miss and on a hit.
-The host time a call (uniform vs stock, warm) is printed, not gated."""
+"""ttnn.bringup.rotary_embedding_indexed's one program for the whole mesh instead of one per coordinate (DeepSeek-V4.1
+P.5's opt-in `uniform`; automatic since P1.4, the option removed): taken for per-chip pre-sliced cos / sin read from
+row 0 (scalar kv_actual_global == 0, no seq_subshard_axis): every chip gets different input rows and different cos /
+sin rows, and the output must equal, byte for byte on every chip, the stock op's per-coordinate programs and a torch
+reference of the Meta-order rotation. The host time a call (fork vs stock, warm) is printed, not gated."""
 
 import time
 
@@ -97,8 +96,7 @@ def _inputs(mesh, rows, heads, width, prefix_w, inverse):
     return (x, cos, sin, pre), dev
 
 
-def _call(op, d, uniform=None, kv=0, **kw):
-    extra = {} if uniform is None else {"uniform": uniform}
+def _call(op, d, kv=0, **kw):
     return op(
         d["x"],
         d["cos"],
@@ -110,7 +108,6 @@ def _call(op, d, uniform=None, kv=0, **kw):
         rotary_dim=R,
         rotary_offset=d["x"].shape[-1] - R,
         concat_prefix=d["pre"],
-        **extra,
         **kw,
     )
 
@@ -126,12 +123,9 @@ def test_uniform_matches_stock(mesh_device, rows, heads, width, prefix_w, invers
     (x, cos, sin, pre), d = _inputs(mesh, rows, heads, width, prefix_w, inverse)
     stock = _chips(mesh, _call(STOCK, d))
     for rep in range(2):  # a miss, then a hit (addresses patched on the one program)
-        got = _chips(mesh, _call(ttnn.bringup.rotary_embedding_indexed, d, uniform=True))
+        got = _chips(mesh, _call(ttnn.bringup.rotary_embedding_indexed, d))
         for i, (a, b) in enumerate(zip(got, stock)):
-            assert torch.equal(a, b), f"chip {i} rep {rep}: uniform differs from the stock op"
-    off = _chips(mesh, _call(ttnn.bringup.rotary_embedding_indexed, d))  # option off: the stock program
-    for i, (a, b) in enumerate(zip(off, stock)):
-        assert torch.equal(a, b), f"chip {i}: uniform=False differs from the stock op"
+            assert torch.equal(a, b), f"chip {i} rep {rep}: the one-program call differs from the stock op"
     for i, a in enumerate(got):
         want = _ref(x[i : i + 1], cos[i : i + 1], sin[i : i + 1], inverse)
         if pre is not None:
@@ -144,30 +138,16 @@ def test_uniform_matches_stock(mesh_device, rows, heads, width, prefix_w, invers
 
 @pytest.mark.parametrize("mesh_device", _mesh_cases(), indirect=True)
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
-def test_uniform_refusals(mesh_device, expect_error):
-    mesh = mesh_device
-    _, d = _inputs(mesh, 160, 1, 512, 0, False)
-    with expect_error(RuntimeError, "uniform=True requires kv_actual_global == 0"):
-        _call(ttnn.bringup.rotary_embedding_indexed, d, uniform=True, kv=32)
-    ttnn.deallocate(_call(ttnn.bringup.rotary_embedding_indexed, d, uniform=True))  # cached now
-    with expect_error(RuntimeError, "uniform=True requires kv_actual_global == 0"):  # the hit path checks too
-        _call(ttnn.bringup.rotary_embedding_indexed, d, uniform=True, kv=64)
-    with expect_error(RuntimeError, "uniform=True does not support seq_subshard_axis"):
-        _call(ttnn.bringup.rotary_embedding_indexed, d, uniform=True, seq_subshard_axis=1)
-
-
-@pytest.mark.parametrize("mesh_device", _mesh_cases(), indirect=True)
-@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
 def test_uniform_host_time(mesh_device):
-    """Warm host time a call (dispatch only, then one synchronize), printed: uniform vs the stock op."""
+    """Warm host time a call (dispatch only, then one synchronize), printed: the fork's one program vs the stock op."""
     mesh = mesh_device
     _, d = _inputs(mesh, 160, 64, 64, 448, False)
     res = {}
     for name, op, kw in (
         ("stock", STOCK, {}),
-        ("uniform", ttnn.bringup.rotary_embedding_indexed, {"uniform": True}),
+        ("uniform", ttnn.bringup.rotary_embedding_indexed, {}),
         ("stock", STOCK, {}),
-        ("uniform", ttnn.bringup.rotary_embedding_indexed, {"uniform": True}),
+        ("uniform", ttnn.bringup.rotary_embedding_indexed, {}),
     ):
         outs = [_call(op, d, **kw) for _ in range(5)]
         ttnn.synchronize_device(mesh)

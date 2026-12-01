@@ -92,3 +92,25 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
   under it). Untested: row_major_output with the fork's `uniform` / `max_grid`.
 - Files: rotary_embedding_indexed.{hpp,cpp}, rotary_embedding_indexed_nanobind.cpp,
   device/rotary_embedding_indexed_device_operation.{hpp,cpp}, device/kernels/dataflow/{reader_rotary_embedding_indexed_interleaved_start_id,writer_rotary_embedding_indexed}.cpp; README.md (option)
+
+### 2026-12-01: `uniform` option removed, its one program automatic (deepseek_v41_flash_d_p P1.4)
+- What: the opt-in `uniform` (bool) is gone from the scalar form's signature (C++ and Python). The prim sets the
+  attribute itself: `uniform = !metadata && kv_actual_global == 0 && !seq_subshard_axis` (the exact condition the
+  option required), so those calls build one program per mesh coordinate range and every other call keeps the
+  per-coordinate programs. The attribute stays in the program hash (a kv_actual_global != 0 call never hits a
+  one-program workload; kv_actual_global itself is a patched runtime value) and the miss / hit validation stays.
+- Why: OWNER 2026-11-30 Phase 1 step 4 ("drop RoPE's uniform option: main #64703, one program per mesh, covers it").
+  This fork is not re-synced with #64703 yet (that is Phase 1 step 5): dropping the option with no replacement
+  would put every DeepSeek-V4.1 rope_stock call back on 32 programs (~101 vs ~52 us of host a call, 136 calls a
+  chunk, README Measured). Automatic gives #64703's API (no option) and keeps the host cost until the re-sync.
+- Behaviour: same programs and bytes for every former `uniform=True` call; a former `uniform=False` call with
+  kv_actual_global 0 (scalar, no subshard) now gets one program instead of 32 (same kernels and args; the programs
+  were identical, test_uniform_matches_stock).
+- `max_grid` stays (deepseek_v41_flash_d_p passes it only inside its gather-hide sub-device regions since P1.4).
+- Tests: tests/unit/test_uniform.py (refusal test removed: nothing to refuse; the option arg dropped),
+  tests/unit/test_output_tensor.py (uniform parametrization dropped), tests/unit/test_chain.py (uniform=True dropped;
+  the retired forks' nlp_create_q_heads_split / nlp_concat_heads -> the stock ttnn.experimental ops). Run on the 8x4:
+  see deepseek_v41_flash_d_p BREADCRUMBS P1.4.
+- Files: rotary_embedding_indexed.{hpp,cpp}, rotary_embedding_indexed_nanobind.cpp,
+  device/rotary_embedding_indexed_device_operation.{hpp,cpp}, tests/unit/{test_uniform,test_output_tensor,
+  test_chain}.py, README.md, ../INDEX.md.

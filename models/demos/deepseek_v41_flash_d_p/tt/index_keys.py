@@ -33,7 +33,7 @@ import itertools
 import ttnn
 
 from .common import DRAM
-from .cores import max_grid
+from .cores import dm_grid
 from .settings import settings
 
 _SERIAL = itertools.count(1)
@@ -114,7 +114,7 @@ def _decode(cache, buf: KeyBuffer, lo: int, hi: int) -> None:
     s = cache.served
     from .page_copy import dyn
 
-    grid = max_grid()
+    grid = dm_grid()  # P1.4: data movement on the whole grid (a gather-hide region: its compute sub-device)
     # MB.2 ("decode": POS_DYNAMIC=on): every range on the whole grid (cores past the band count idle): ONE program, not
     # one a band count. PB.MB: not PB.6L's small rectangle below DECODE_WIDE_ROWS either: that grid choice depends on
     # the history length, so the wide grid's program was first prepared on a long fresh history after warm-up

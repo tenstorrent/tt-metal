@@ -64,7 +64,7 @@ from . import ccl, cores, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, cast, dense_dtype, gemm_dtype, gemm_input, tp_sum
-from .cores import from_torch, max_grid, mm_cores, sub_cores, sub_cores_tiled, to_rm
+from .cores import dm_grid, from_torch, max_grid, mm_cores, q_heads_split, sub_cores, sub_cores_tiled, to_rm
 from .rope import RopeTable, deinterleave_perm, indexer_glue, rope_chain, rope_chains, rope_heads, rope_stock
 from .settings import settings
 
@@ -352,10 +352,11 @@ class TtIndexer:
         SCORE_BLOCK, or with INDEXER_BMAX_COMPUTE=on the compute kernel's strip-major BSEL_BLOCK maxes). ``n`` / ``n_tensor``: the valid BSEL_BLOCK blocks (kv_len / BSEL_BLOCK; a runtime value or each
         chip's [1] uint32 on the device). ``phase``: a row move applied to the bf16 block maxes (the glued path's roll
         to the alone chip rows, as its scores were rolled). ``keys_vl``: the plain top-k's valid length (an int or the
-        chips' tensor) for BSEL_CHECK only (tests/test_indexer_block_select.py). Every op on the matmul grid
-        (max_grid: 11 x 10 on the Galaxy), the compute sub-device of a gather-hide region (tt/gather_hide.py)."""
+        chips' tensor) for BSEL_CHECK only (tests/test_indexer_block_select.py). The block ops (data movement) on
+        dm_grid (P1.4: the whole grid; inside a gather-hide region its compute sub-device, tt/gather_hide.py), the two
+        top-k on the matmul grid (topk_large_indices: its results depend on its core count, DS41-286)."""
         src_max, bm, gath = self.bsel_buffers(t)
-        mg = max_grid()
+        mg = dm_grid()
         kw = dict(n=int(n)) if n_tensor is None else dict(n_tensor=n_tensor)
         profiler.signpost("indexer_bmax")  # (PB.BM's sections: the fold, the top-k's, the gather)
         if bmax_compute_on():  # PB.FBM: the compute kernel's strip-major maxes -> [Sq, NB] (a transpose)
@@ -396,7 +397,7 @@ class TtIndexer:
         dtype = self.k_dtype if what == "keys" else ttnn.bfloat4_b
         if not self.lowbit_host:
             return (
-                ttnn.bringup.bfp_round(x, dtype, memory_config=DRAM, prepared=self.prepared, max_grid=max_grid()),
+                ttnn.bringup.bfp_round(x, dtype, memory_config=DRAM, prepared=self.prepared, max_grid=dm_grid()),
                 False,
             )
         key = (what, tuple(x.shape))
@@ -404,7 +405,7 @@ class TtIndexer:
         if out is None:
             out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)), dtype, ttnn.TILE_LAYOUT, self.mesh, DRAM)
             self._rounded[key] = out
-        return ttnn.bringup.bfp_round(x, out=out, prepared=self.prepared, compact=True, max_grid=max_grid()), True
+        return ttnn.bringup.bfp_round(x, out=out, prepared=self.prepared, compact=True, max_grid=dm_grid()), True
 
     def _keys(self, cache, start: int) -> ttnn.Tensor:
         """The served index-key cache's slab [1, 1, rows / r, hd] bf16 ROW_MAJOR (ND-sharded) -> compressed rows
@@ -539,9 +540,7 @@ class TtIndexer:
         """ROPE_IMPL=on (P.17): wq_b's bf16 output [1, 1, Sq, nh hd] (consumed) -> the index queries [1, nh, Sq, hd]
         bf16: the heads split by nlp_create_q_heads_split, then ONE stock rotary op on the [.., 64] tails with the
         nope prepended (tt/rope.rope_stock, concat_prefix)."""
-        qn, qt = ttnn.bringup.nlp_create_q_heads_split(
-            q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM, max_grid=max_grid()
-        )
+        qn, qt = q_heads_split(q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM)
         dealloc(q)
         cos, sin = self.rope.rows(start, self.chunk, tp_split=True)  # the chip's Sq positions
         out = rope_stock(qt, cos, sin, self.rope.trans, prefix=qn)
@@ -555,9 +554,7 @@ class TtIndexer:
         bf16, the values of the reshape + permute path bit for bit: the heads split by nlp_create_q_heads_split (a
         data move), RoPE on the [.., 64] tails only, its last ops writing bf16, the interleave a PairPerm matmul on the
         bf16 tail."""
-        qn, qt = ttnn.bringup.nlp_create_q_heads_split(
-            q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM, max_grid=max_grid()
-        )
+        qn, qt = q_heads_split(q, num_heads=self.nh, split_head_dim=self.hd - self.rd, memory_config=DRAM)
         dealloc(q)
         cos, sin = self.rope.rows(start, self.chunk, tp_split=True)  # the chip's Sq positions
         tb = rope_heads(qt, cos, sin, dtype=ttnn.bfloat16)  # [re | ro] bf16

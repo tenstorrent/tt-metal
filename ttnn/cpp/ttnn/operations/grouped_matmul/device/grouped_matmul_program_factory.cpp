@@ -241,6 +241,9 @@ ProgramDescriptor interleaved_descriptor(
         TensorAccessorArgs(out.buffer()).append_to(writer.compile_time_args);
         writer.emplace_common_runtime_args({out.buffer()});
         writer.config = WriterConfigDescriptor{};
+        if (attrs.concat_out) {  // (P1.4: [1, 1, M, G N], group-major columns)
+            writer.defines.emplace_back("GMM_CONCAT_G", std::to_string(G));
+        }
 
         KernelDescriptor compute;
         compute.kernel_source = gmm_kernel_path("gmm_compute.cpp");
@@ -394,6 +397,9 @@ ProgramDescriptor bank_descriptor(const GroupedMatmulParams& attrs, const Groupe
         TensorAccessorArgs(out.buffer()).append_to(writer.compile_time_args);
         writer.emplace_common_runtime_args({out.buffer()});
         writer.config = WriterConfigDescriptor{};
+        if (attrs.concat_out) {  // (P1.4: [1, 1, M, G N], group-major columns)
+            writer.defines.emplace_back("GMM_CONCAT_G", std::to_string(G));
+        }
 
         KernelDescriptor compute;
         compute.kernel_source = gmm_kernel_path("gmm_compute.cpp");

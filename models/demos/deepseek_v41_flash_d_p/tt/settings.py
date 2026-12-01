@@ -703,8 +703,8 @@ TABLE = {
         ("legacy", "on"),
         "P.64 (owner 2026-11-14: fewer host calls, attention-side small ops): the window write of every layer "
         "(WINDOW_KV_FORMAT=bf16_tiles with WINDOW_KV_KEEP=snapshot128 / ring / none, more than one chip; "
-        "tt/attention._window_region). legacy = the chip's own untilized rows written by ttnn.bringup.slice_write "
-        "into the region, the ring's 2-4 pieces each by ttnn.slice + ttnn.bringup.slice_write, then the neighbour "
+        "tt/attention._window_region). legacy = the chip's own untilized rows written by ttnn.experimental.slice_write "
+        "into the region, the ring's 2-4 pieces each by ttnn.slice + ttnn.experimental.slice_write, then the neighbour "
         "send (tt/window_send.WindowSend, prepared): 9 launches a layer with the untilize. on = the region rows and "
         "the ring pieces copied by a second kernel (NCRISC of the send core, COPY_CORES=1) in the send's own prepared "
         "program, the ring pieces as per-call values, the send reading the carry from the untilized rows "
@@ -1370,10 +1370,12 @@ TABLE = {
         ("on", "off"),
         "P.5 (galaxy 8x4, perf_proposals ROPE_UNIFORM_PROGRAM; takes effect with ROPE_IMPL=on): on = every RoPE site "
         "(tt/rope.rope_stock: attention q and inverse o, window kv, compressor ckv / k, indexer q; 136 calls a chunk on "
-        "8x4) through the fork ttnn.bringup.rotary_embedding_indexed(uniform=True): ONE program for the whole mesh "
-        "instead of one per chip (the stock op bakes my_sp_coord per coordinate; with per-chip pre-sliced cos / sin "
-        "and kv_actual_global 0 every chip reads row 0, so the programs are identical). Same kernels, same values. "
-        "off = the stock ttnn.experimental.deepseek_prefill.rotary_embedding_indexed (32 programs a call on 8x4)",
+        "8x4) through the fork ttnn.bringup.rotary_embedding_indexed: ONE program for the whole mesh instead of one "
+        "per chip (the stock op bakes my_sp_coord per coordinate; with per-chip pre-sliced cos / sin and "
+        "kv_actual_global 0 every chip reads row 0, so the programs are identical; the fork's opt-in uniform option "
+        "until P1.4, automatic since). Same kernels, same values. off = the stock "
+        "ttnn.experimental.deepseek_prefill.rotary_embedding_indexed (32 programs a call on 8x4; the fork inside a "
+        "gather-hide region, where only it takes a grid)",
     ),
     "ROPE_CHAINS": Setting(
         "on",
@@ -1801,7 +1803,7 @@ TABLE = {
         8,
         None,
         "P.32 (WINDOW_KV_KEEP=ring | none): Tensix cores a chip (one row from (0, 0)) of the ring's small copies "
-        "(ttnn.slice / ttnn.bringup.slice_write of <= 192 rows of 1 KiB, the untilize of a chip's own 160 rows): a "
+        "(ttnn.slice / ttnn.experimental.slice_write of <= 192 rows of 1 KiB, the untilize of a chip's own 160 rows): a "
         "dispatch's host cost on 32 chips grows with its per-core runtime args (DS41-145), and these copies move a few "
         "hundred KiB; within every box's grid and the Galaxy cap (MAX_WORKER_CORES)",
     ),
@@ -1852,21 +1854,36 @@ TABLE = {
     "MAX_WORKER_CORES": Setting(
         110,
         None,
-        "FIX.15 (agent rule 18, owner 2026-10-30): on a Galaxy (cluster type GALAXY / TG / BLACKHOLE_GALAXY) no op may "
-        "run on more than this many Tensix cores of a chip: the chassis' power supply trips when a chip's current "
-        "rises too fast (di/dt), and the full 12 x 10 = 120-core grid can do it. Every op that picks a core grid takes "
-        "its grid from tt/cores.py (worker_grid / max_grid / sub_cores: the compute grid cut to its full rows' width: 11 x 10 "
-        "= 110 on the Galaxy's 12 x 10). Other boxes keep the full grid. 0 = no cap anywhere (the grid each op picks "
-        "itself: the path before FIX.15, for comparison only; never on a Galaxy in service)",
+        "FIX.15 (agent rule 18, owner 2026-10-30, narrowed 2026-11-18; P1.4 owner 2026-11-30, main's convention): on a "
+        "Galaxy (cluster type GALAXY / TG / BLACKHOLE_GALAXY) MATMULS only stay within this many Tensix cores of a "
+        "chip: the chassis' power supply trips when a chip's current rises too fast (di/dt) under matmuls on the full "
+        "12 x 10 = 120-core grid. tt/cores.py: the matmul program configs (worker_grid: the compute grid cut to its full "
+        "rows' width, 11 x 10 = 110 on the Galaxy's 12 x 10) and max_grid / mm_cores only on the fused ops that contain "
+        "matmuls (sparse_sdpa, ring_indexer_score_dsa, grouped_matmul, the MoE engines) and the index top-k (its "
+        "results depend on its core count, DS41-286). Data movement and the other non-matmul ops run on the full grid "
+        "(NONMM_MAX_CORES, DM_GRID); inside a gather-hide region on its compute sub-device (the matmul grid). Other "
+        "boxes keep the full grid. 0 = no cap anywhere (the grid each op picks itself: the path before FIX.15, for "
+        "comparison only; never on a Galaxy in service)",
     ),
     "NONMM_MAX_CORES": Setting(
         0,
         None,
         "owner 2026-11-18: the core cap of the stock NON-matmul ops (tt/cores.py sub_cores and its helpers: to_rm, "
         "to_tile, maximum, typecast) where MAX_WORKER_CORES applies: only matmuls must stay within MAX_WORKER_CORES "
-        "(PSU di/dt). 0 = the full grid (120 on the Galaxy). MAX_WORKER_CORES still caps the matmul program configs "
-        "(worker_grid), the bring-up forks (max_grid, incl. the MoE block) and the forks given a sub_core_grids "
-        "(mm_cores). 110 = the behaviour before",
+        "(PSU di/dt). 0 = the full grid (120 on the Galaxy). 110 = the behaviour before 2026-11-18",
+    ),
+    "DM_GRID": Setting(
+        "full",
+        ("full", "capped"),
+        "P1.4 (OWNER 2026-11-30 Phase 1 step 4, main's convention: matmuls only stay within MAX_WORKER_CORES): the "
+        "max_grid of the data-movement forks and of the model's own data-movement ops where MAX_WORKER_CORES applies "
+        "(tt/cores.dm_grid): embedding, update_padded_kv_cache, rotary_embedding_indexed (incl. chain mode), ckv_bfp4 / "
+        "ckv_bfp4_rows, bfp_round, pack_fp8_rows / unpack_fp8_rows, pair_pool, block_max_bf16 / block_gather / "
+        "block_keys, the load-time zero fill. full = None (the op's whole grid, 120 cores on the Galaxy; inside a "
+        "gather-hide region its compute sub-device, 11 x 10). capped = max_grid (11 x 10) everywhere: the grids before "
+        "P1.4. Data movement: the same bytes either way. The three cap-only forks (nlp_concat_heads, slice_write, "
+        "nlp_create_q_heads_split) are retired for the stock ops (whole grid) under either value, and the wo_a "
+        "grouped_matmul writes its output concatenated (concat_out) under either value",
     ),
     "POS_DYNAMIC": Setting(
         "on",

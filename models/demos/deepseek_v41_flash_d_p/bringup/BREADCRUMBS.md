@@ -702,3 +702,68 @@
 - Per-chunk values touched: none (no host or program change).
 - Gate P1.3 --check PASS: determinism 0, cross-branch 91/91 identical to P1.2, ladder within noise (results/P1.3_report.md).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.3 --spec $BRINGUP_SPEC --check`.
+
+## P1.4 (perf.1): the core cap the way main does it (matmuls 11 x 10, data movement on the full 12 x 10 grid)
+- Expected saving a chunk (written before measuring): device -0.2 to -0.8 ms (data-movement ops on 120 instead of
+  110 cores: they are DRAM / NoC bound, so at most ~9 % of their own time, a few ms a chunk in total; and wo_a's
+  concat written by its writer: one launch and one DRAM round trip a layer less, ~5-15 us x 40); host -0.5 to
+  -1.5 ms (40 nlp_concat_heads launches a chunk gone, ~20-30 us each). Values: bit-identical (data movement only).
+- Check before any full load: needs the full model only for the gate's cross-branch record (bit-identity of every
+  layer and served record); op-level checks (grouped_matmul concat_out, RoPE one program) run on the held mesh alone.
+- What changed (switch DM_GRID, default full; capped = the data-movement grids before P1.4):
+  - tt/cores.py: `dm_grid()` = None (the op's whole grid, 12 x 10) for data movement; inside a gather-hide region
+    (`nonmm_on_mm_grid`, now also tracked as `in_region()`) it answers max_grid (the region's 11 x 10 compute
+    sub-device: a whole-grid program there fails, DS41-382). Used by embedding, update_padded_kv_cache,
+    rotary_embedding_indexed (stock form and chain mode), ckv_bfp4 / ckv_bfp4_rows, bfp_round, pack_fp8_rows /
+    unpack_fp8_rows (index-key decode), pair_pool, block_max_bf16 / block_gather / block_keys, the load-time zero fill.
+  - Kept at 11 x 10 (max_grid / mm_cores): matmul program configs, sparse_sdpa, ring_indexer_score_dsa,
+    grouped_matmul, the MoE engines, and rms_norm / mhc_* (compute, "keep as they are" in the plan).
+  - Kept at 11 x 10 against the brief's list: topk_large_indices. Its row split depends on the core count
+    (topk_large_indices_program_factory.cpp derive_core_row_assignments: whole rounds vs split rows by num_cores),
+    and DS41-286 measured different ties on 99 vs 110 cores at 1M. 120 cores could change bits and break the packed-vs-
+    alone identity (the long-hide top-k runs in an 11 x 10 region). It is a compute op, not data movement.
+  - Retired forks nlp_concat_heads, slice_write, nlp_create_qkv_heads (dirs, nanobind registrations, INDEX rows;
+    RETIRED_OPS entries). The model calls the stock ops through cores.slice_write / concat_heads / q_heads_split.
+    In a region, concat_heads falls back to per-head ttnn.slice + ttnn.concat on the region grid (same bytes);
+    slice_write and q_heads_split raise there (no caller on the shipped paths; q_heads_split only runs with
+    ROPE_CHAINS=off, which with PACKED_GATHER_HIDE=on is now refused with a clear error).
+  - wo_a (ATTN_GLUE=on, grouped_matmul on either path) writes [1, 1, S, G N] itself: new option
+    ttnn.grouped_matmul(concat_out=True) (writer index (m G + g) NT + n; define GMM_CONCAT_G). This removes the
+    nlp_concat_heads that ran inside the packed attention region, so 40 launches a chunk go away. host_alloc reserves
+    the [1, 1, q, G N] site output.
+  - RoPE: the fork's `uniform` option is removed. Its one program for the mesh is now automatic (scalar form,
+    kv_actual_global 0, no subshard: the option's exact condition; hashed and re-checked on every call).
+    Why not just drop it: the fork is not re-synced with main #64703 yet (step 5). Without uniform every rope_stock
+    call would build 32 programs again (DS41-147: ~101 vs ~52 us host, 136 calls a chunk).
+    ROPE_UNIFORM_PROGRAM=off now calls the stock op outside regions.
+  - The fork options themselves (max_grid on embedding / update_padded_kv_cache / rotary / high_bw_all_gather) are
+    left in the fork code. The model passes them only inside regions (rotary). Removing the option code is the step 5
+    re-sync's job.
+  - Text: MAX_WORKER_CORES / NONMM_MAX_CORES (settings.py), cores.py docstring, agent rule 18
+    (bringup-engineer.md: matmuls only, plus sub-device regions).
+- Cores: data-movement ops 110 -> 120 a chip outside regions. wo_a stays at 88 (interleaved) / 80 (bank band 10).
+  Inside regions everything stays at 110.
+- Op checks (resident runner, held mesh):
+  - models/demos/deepseek_v41_flash_d_p/tests/woa/test_gmm_concat_out.py (wraps the fork test
+    test_grouped_matmul_concat_out.py): 4 passed. Interleaved and bank paths, 160 / 256 rows, a miss, a hit and
+    output_tensor, each bit-identical to stock nlp_concat_heads of the plain output.
+  - Gotcha: the first version of that test used G = 2. The model's wo_a has G = 8 groups a chip (GMM160 / GMM256
+    keys). The G 2 x N 1024 band-10 bank case (8 column tiles a bank over 10 cores) hung the board. The safe runner
+    reset it, and the 32 dirty marks were its own. The interleaved G 2 case passed. Not a shape the model runs.
+- Gate P1.4 --check, units in two groups (one engram-table mode each; see P1.2):
+  - [determinism, cross_branch]: PASS. Cross-branch 0 of 91 entries differ vs bt_p13_8192. Determinism max |diff| 0.
+  - [skip_positions, packed_walls, no_rebuild]: PASS. 0 builds after warm-up.
+- Per-chunk values touched: none new. dm_grid picks between programs built at warm-up (the region flag is host
+  state). concat_out is a structural attribute (the program key, not per chunk).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate P1.4 --spec $BRINGUP_SPEC --check --unit <unit>`.
+- Extra identity check at 5120 (the brief asks for it; the gate checks 8192 only): test_cross_branch,
+  BRINGUP_CHUNK=5120, CROSS_LABEL=bt_p14c_5120 vs bt_p14_5120. That reference is P1.2 code; P1.3 was 91/91 identical
+  at 8192. Result: 0 of 91 entries differ.
+- Ladder vs P1.3, device ms on the slowest chip (phase1_compare; P1.4_report.md):
+  - Most rungs are flat or lower: single -0.2 to -0.9, 4x2k -0.2 to -1.4, 4x1792s -0.9 to +0.3.
+  - Two 1M rungs were flagged and re-measured once (SKIP_POS / LADDER_POS=1024000, same env):
+    - 4x2k p1M: gate 122.80 (history_gather 5.28, one exposed gather), re-measured 120.09 vs P1.3 120.06. Noise.
+    - single p1M: gate 106.69, re-measured 107.36 vs P1.3 105.91. P1.2 was 108.43 and P1.1 108.06. The growth is in
+      attn_residual (5.25 -> 6.57 / 5.91), a section this change does not touch. It ranges 5.4-6.3 ms over the
+      P1.1-P1.4 rungs, and P1.3's 5.12 / 5.25 at 786k / 1M were its low samples.
+- Quick A/B (orchestrator measure --task P1.4, ab_mode none): skip_positions, packed_walls and no_rebuild all rc 0.

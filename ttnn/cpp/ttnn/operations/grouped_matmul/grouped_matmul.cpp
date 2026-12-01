@@ -68,7 +68,8 @@ Tensor grouped_matmul(
     uint32_t w_inflight,
     uint32_t x_ahead,
     bool one_group,
-    const std::vector<std::string>& diag) {
+    const std::vector<std::string>& diag,
+    bool concat_out) {
     check_interleaved_dram(x);
     if (w_layout.has_value()) {
         check_bank_w(w, *w_layout);
@@ -88,7 +89,9 @@ Tensor grouped_matmul(
         xs,
         ws);
     const uint32_t n = w_layout.has_value() ? w_layout->NT * tt::constants::TILE_WIDTH : ws[3];
-    const ttnn::Shape out_shape({1, xs[1], xs[2], n});
+    const ttnn::Shape out_shape =
+        concat_out ? ttnn::Shape({1, 1, xs[2], xs[1] * n}) : ttnn::Shape({1, xs[1], xs[2], n});
+    params.concat_out = concat_out;
 
     if (output_tensor.has_value()) {
         const Tensor& o = *output_tensor;

@@ -62,7 +62,7 @@ import ttnn
 from . import ccl
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS
-from .cores import max_grid, sub_cores, to_tile
+from .cores import dm_grid, slice_write, sub_cores, to_tile
 from .settings import settings
 
 WIDTH = 512  # a compressed row (bf16)
@@ -335,7 +335,7 @@ def _pack(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None = None) -> ttnn
     if tl is not rows:
         dealloc(rows)
     # compact (no per-core args, row0 frozen) where row0 is always 0; the tail's row0 moves: a value slot (prepared)
-    ttnn.bringup.ckv_bfp4(tl, loc.tensor, a, prepared=True, compact=a == 0, max_grid=max_grid())
+    ttnn.bringup.ckv_bfp4(tl, loc.tensor, a, prepared=True, compact=a == 0, max_grid=dm_grid())
     dealloc(tl)
     # (host metadata only: the full-mesh gather checks its input's dim-2 sharding topology, DS41-291)
     loc.tensor.update_tensor_topology(slab.tensor.tensor_topology())
@@ -352,7 +352,7 @@ def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
     with the history: +2 ms device, +5.5 ms host a chunk at 1M, MB.4). The records are a function of each row alone:
     the same bytes as the off path's slice + tilize + ckv_bfp4."""
     slab = ckv_cache.slab
-    ttnn.bringup.ckv_bfp4_rows(slab.tensor, loc.tensor, slab.batch * slab.rows + a, b - a, a, max_grid=max_grid())
+    ttnn.bringup.ckv_bfp4_rows(slab.tensor, loc.tensor, slab.batch * slab.rows + a, b - a, a, max_grid=dm_grid())
     loc.tensor.update_tensor_topology(slab.tensor.tensor_topology())
     return loc.tensor
 
@@ -374,9 +374,7 @@ def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, a
         part = _tail_part(ckv_cache, buf, h, local_rows)
     _tail_gather(ckv_cache, buf, part, small, axis)
     with _Traced("write", ckv_cache):
-        ttnn.bringup.slice_write(
-            small.view, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1], max_grid=max_grid()
-        )
+        slice_write(small.view, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1])
 
 
 def _tail_part(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, loc: HistoryBuffer | None = None):
@@ -565,9 +563,7 @@ def tail_finish(plan, small: HistoryBuffer) -> None:
     """The tail's slice_write into the source buffer; ``gather(ckv_cache, local_rows, start)`` then finds it ready."""
     ckv_cache, buf, part, h, local_rows, owners, axis, start = plan
     with _Traced("write", ckv_cache):
-        ttnn.bringup.slice_write(
-            small.view, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1], max_grid=max_grid()
-        )
+        slice_write(small.view, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1])
     buf.pre = None
     buf.ready = (id(ckv_cache), start, ckv_cache.version, local_rows)
     STATS["tail"] += 1
@@ -673,9 +669,7 @@ def tails_finish(plans: list, small: HistoryBuffer) -> None:
                     memory_config=DRAM,
                     sub_core_grids=sub_cores(),
                 )
-            ttnn.bringup.slice_write(
-                sl, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1], max_grid=max_grid()
-            )
+            slice_write(sl, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1])
             if sl is not small.view:
                 dealloc(sl)
         o += m

@@ -86,7 +86,7 @@ from .compressor import (
     reindex_alias,
     reindex_layers,
 )
-from .cores import from_torch, init_caps, max_grid, sub_cores, sub_cores_tiled
+from .cores import dm_grid, from_torch, init_caps, sub_cores, sub_cores_tiled
 from .engram import TtEngramRows
 from .engram_add import build_engram_add
 from .engram_kv import build_engram_kv
@@ -2178,7 +2178,7 @@ class TtDS41Model:
                 layout=ttnn.TILE_LAYOUT,
                 dtype=ttnn.bfloat16,
                 memory_config=DRAM,
-                max_grid=max_grid(),
+                max_grid=dm_grid(),
             )
             return self._embed_rest(e)
         if dev_ids is not None:
@@ -2188,7 +2188,7 @@ class TtDS41Model:
         else:
             dev_ids = self._host_emb_ids(tokens)
         e = ttnn.bringup.embedding(
-            dev_ids, self.embed_w, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM, max_grid=max_grid()
+            dev_ids, self.embed_w, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM, max_grid=dm_grid()
         )
         dealloc(dev_ids)
         return self._embed_rest(e)

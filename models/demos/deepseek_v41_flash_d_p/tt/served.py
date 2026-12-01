@@ -27,7 +27,7 @@ import ttnn
 
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS
-from .cores import from_torch, max_grid, sub_cores
+from .cores import dm_grid, from_torch, max_grid, sub_cores
 
 
 def alloc_served(
@@ -64,15 +64,16 @@ def alloc_served(
 
 
 def zero_fill(t: ttnn.Tensor) -> None:
-    """Every page of device tensor ``t`` (ROW_MAJOR or TILE, any memory layout) zeroed: DRAMZeroFill.op, capped to
-    MAX_WORKER_CORES on a Galaxy (FIX.15)."""
+    """Every page of device tensor ``t`` (ROW_MAJOR or TILE, any memory layout) zeroed: DRAMZeroFill.op; where the
+    Galaxy cap applies (FIX.15), its prepared form on dm_grid (P1.4: data movement, the whole grid; DM_GRID=capped:
+    MAX_WORKER_CORES' grid as before)."""
     from models.demos.deepseek_v3_b1.micro_ops.dram_zero_fill.op import DRAMZeroFill
 
     mesh = t.device()
     if max_grid(mesh) is None:
         DRAMZeroFill.op(t)
     else:
-        _zero_fill_capped(t, max_grid(mesh))
+        _zero_fill_capped(t, dm_grid(mesh) or mesh.compute_with_storage_grid_size())
 
 
 def _zero_fill_capped(t: ttnn.Tensor, grid: ttnn.CoreCoord) -> None:

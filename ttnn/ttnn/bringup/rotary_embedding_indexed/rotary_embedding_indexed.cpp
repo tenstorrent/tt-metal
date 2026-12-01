@@ -23,7 +23,6 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<uint32_t>& rotary_dim,
     uint32_t rotary_offset,
     const std::optional<ttnn::Tensor>& concat_prefix,
-    bool uniform,
     const std::optional<ttnn::Tensor>& output_tensor,
     std::optional<CoreCoord> max_grid,
     uint32_t input_heads,
@@ -71,7 +70,6 @@ ttnn::Tensor rotary_embedding_indexed(
         rotary_offset,
         concat_prefix,
         row_major_output,
-        uniform,
         output_tensor,
         max_grid);
 }

@@ -57,7 +57,6 @@ def _rope(x, cos, sin, trans, offset, **kw):
         memory_config=DRAM,
         rotary_dim=R,
         rotary_offset=offset,
-        uniform=True,
         max_grid=_grid(),
         **kw,
     )
@@ -89,8 +88,8 @@ def test_chain_q_rm(mesh_device, rows, heads, width):
     cos, sin, trans = _tables(mesh, rows, False, 7 + heads)
     for rep in range(2):  # a miss, then a hit with other inputs
         qb = _flat_q(mesh, rows, heads, width, 11 + rep)
-        qn, qr = ttnn.bringup.nlp_create_q_heads_split(
-            qb, num_heads=heads, split_head_dim=width - R, memory_config=DRAM, max_grid=_grid()
+        qn, qr = ttnn.experimental.nlp_create_q_heads_split(
+            qb, num_heads=heads, split_head_dim=width - R, memory_config=DRAM
         )
         ref = ttnn.to_layout(_rope(qr, cos, sin, trans, 0, concat_prefix=qn), ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
         got = _rope(qb, cos, sin, trans, width - R, input_heads=heads, output_layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -106,8 +105,8 @@ def test_chain_indexer_q_bfp4(mesh_device):
     cos, sin, trans = _tables(mesh, rows, False, 21)
     for rep in range(2):
         qb = _flat_q(mesh, rows, heads, width, 31 + rep)
-        qn, qr = ttnn.bringup.nlp_create_q_heads_split(
-            qb, num_heads=heads, split_head_dim=width - R, memory_config=DRAM, max_grid=_grid()
+        qn, qr = ttnn.experimental.nlp_create_q_heads_split(
+            qb, num_heads=heads, split_head_dim=width - R, memory_config=DRAM
         )
         ref = ttnn.bringup.bfp_round(_rope(qr, cos, sin, trans, 0, concat_prefix=qn), ttnn.bfloat4_b)
         got = _rope(qb, cos, sin, trans, width - R, input_heads=heads, output_dtype=ttnn.bfloat4_b)
@@ -133,8 +132,8 @@ def test_chain_out_bfp8(mesh_device, group):
         ot = ttnn.to_layout(o_rm, ttnn.TILE_LAYOUT, memory_config=DRAM)
         oq = _rope(ot, cos, sin, trans, width - R)
         if group > 1:
-            og = ttnn.bringup.nlp_concat_heads(
-                ttnn.reshape(oq, [heads // group, group, rows, width]), memory_config=DRAM, max_grid=_grid()
+            og = ttnn.experimental.nlp_concat_heads(
+                ttnn.reshape(oq, [heads // group, group, rows, width]), memory_config=DRAM
             )
             og = ttnn.reshape(og, [1, heads // group, rows, group * width])
         else:
@@ -157,7 +156,7 @@ def test_chain_tile_bf16_and_output_tensor(mesh_device):
     x = U._put(mesh, torch.randn(n, heads, rows, width), True)
     oq = _rope(x, cos, sin, trans, width - R)
     ref = ttnn.reshape(
-        ttnn.bringup.nlp_concat_heads(ttnn.reshape(oq, [2, 2, rows, width]), memory_config=DRAM),
+        ttnn.experimental.nlp_concat_heads(ttnn.reshape(oq, [2, 2, rows, width]), memory_config=DRAM),
         [1, 2, rows, 2 * width],
     )
     got = _rope(x, cos, sin, trans, width - R, group_heads=2)
@@ -182,7 +181,7 @@ def test_chain_refusals(mesh_device, expect_error):
         RuntimeError, "needs kv_actual_global 0, no seq_subshard_axis, no concat_prefix and no row_major_output"
     ):
         ttnn.bringup.rotary_embedding_indexed(
-            qb, cos, sin, trans, 32, 0, rotary_dim=R, rotary_offset=448, input_heads=4, uniform=True
+            qb, cos, sin, trans, 32, 0, rotary_dim=R, rotary_offset=448, input_heads=4
         )
     with expect_error(RuntimeError, "is not input_heads 3 x a tile-aligned head width"):
         _rope(qb, cos, sin, trans, 448, input_heads=3)
@@ -203,8 +202,8 @@ def test_chain_host_time(mesh_device):
     qb = _flat_q(mesh, rows, heads, width, 82)
 
     def unfused():
-        qn, qr = ttnn.bringup.nlp_create_q_heads_split(
-            qb, num_heads=heads, split_head_dim=width - R, memory_config=DRAM, max_grid=_grid()
+        qn, qr = ttnn.experimental.nlp_create_q_heads_split(
+            qb, num_heads=heads, split_head_dim=width - R, memory_config=DRAM
         )
         q = _rope(qr, cos, sin, trans, 0, concat_prefix=qn)
         for t in (qn, qr):

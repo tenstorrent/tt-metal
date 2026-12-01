@@ -43,6 +43,10 @@ Always dispatched as a prepared program (ttnn.bringup.prepare_program / run_prep
   (default False) one kernel group for every core width (the core's column tiles a runtime arg, define GMM_PN_RT):
   fewer core ranges, the launch's host time back to the interleaved path's (WA.3).
 - `diag` (diagnostic, timing probes only, wrong output): `("no_w", "no_x", "no_compute")` stubs.
+- `concat_out` (bool, default False; P1.4): the output is [1, 1, M, G N], group g at columns g N .. (g + 1) N - 1
+  (what `ttnn.experimental.nlp_concat_heads` makes of the [1, G, M, N] output), written by the writer (define
+  GMM_CONCAT_G: tile (m, g NT + n) instead of (g, m, n)); same tiles, same cores, both paths (interleaved and bank).
+  `output_tensor` must then be [1, 1, M, G N].
 
 ## Measured
 - 8x4 Galaxy, wo_a of deepseek_v41_flash_d_p (8 x [160, 4096] @ [4096, 1024] bfloat8_b in / out, 88 cores), slowest

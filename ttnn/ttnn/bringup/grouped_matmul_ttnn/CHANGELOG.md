@@ -127,3 +127,18 @@ Source: none (new op), deepseek_v41_flash_d_p P.81 (OWNER 2026-11-18: attention 
 - Files: ttnn/cpp/ttnn/operations/grouped_matmul/device/{kernels/gmm_compute.cpp, grouped_matmul_planner.hpp,
   grouped_matmul_device_operation.cpp, grouped_matmul_program_factory.cpp}; tests/unit/test_grouped_matmul_nsub.py;
   README.md; ../INDEX.md. Used by: deepseek_v41_flash_d_p tests only (op-level probe; no model wiring).
+
+## 2026-12-01: `concat_out` (deepseek_v41_flash_d_p P1.4)
+- What: option `concat_out` (default False: unchanged). The output spec becomes [1, 1, M, G N] and the writer writes
+  tile (m, g NT + n0 + j) (define GMM_CONCAT_G = G) instead of (g, m, n0 + j); interleaved and bank paths, every
+  other compile-time and runtime arg unchanged. In the attribute struct, so in the program hash.
+- Why: OWNER 2026-11-30 Phase 1 step 4 retires the cap-only fork ttnn.bringup.nlp_concat_heads. The model's wo_a
+  output went through it (ATTN_GLUE: [1, G/TP, S/SP, rank] -> [1, 1, S/SP, G/TP rank]) inside the packed path's
+  gather-hide region, a sub-device of 11 x 10 where the stock op (no grid option, whole grid) cannot run (DS41-382).
+  With the concat in the writer no op is needed: one launch and one DRAM round trip a layer less on every path.
+- Cores: unchanged (88 interleaved / the bank layout's).
+- Tests: tests/unit/test_grouped_matmul_concat_out.py (both paths vs concat of the plain output, bit-identical).
+- Files: ttnn/cpp/ttnn/operations/grouped_matmul/{grouped_matmul.hpp,grouped_matmul.cpp,grouped_matmul_nanobind.cpp,
+  device/grouped_matmul_device_operation_types.hpp,device/grouped_matmul_device_operation.cpp,
+  device/grouped_matmul_program_factory.cpp,device/kernels/gmm_writer.cpp}; README.md; ../INDEX.md.
+- Used by: deepseek_v41_flash_d_p tt/attention.py `_out_wo` (ATTN_GLUE=on with the grouped_matmul wo_a).

@@ -121,6 +121,8 @@ def _reserve_attention(model) -> None:
     ccl.reserve(mesh, "attn.oa", [1, att.g_l, q, att.hpg * att.d], gdt, tile)
     ydt = gdt if (att.glue and bf16_activations()) else ttnn.float32
     ccl.reserve(mesh, "attn.wo_a", [1, att.g_l, q, int(att.wo_a_shape[-1])], ydt, tile)  # (WOA_BANK: either copy)
+    if att.glue:  # P1.4: grouped_matmul's concat_out ([1, 1, q, G/TP rank], the wo_a step picks it per call)
+        ccl.reserve(mesh, "attn.wo_a", [1, 1, q, att.g_l * int(att.wo_a_shape[-1])], ydt, tile)
     if lean_on() and att.keep_rows:  # LEAN_PY=on (P.66, OWN_ROWS): wo_b's output, the attention output
         ccl.reserve(mesh, "attn.wo_b_out", [1, 1, q, int(att.wo_b.shape[-1])], act_dtype(), tile)
     # _window_packed's carry from the served cache (CKV_PACK_BEFORE_GATHER, carry_owner): the 128 local rows it packs,
@@ -147,6 +149,14 @@ def mm_out(mesh, site: str, x, w, dtype):
         return None
     s = list(x.shape)
     s[-1] = int(w.shape[-1])
+    return ccl._site_out(mesh, site, s, dtype, ttnn.TILE_LAYOUT)
+
+
+def concat_out(mesh, site: str, x, w, dtype):
+    """``out`` for grouped_matmul(x [1, G, M, K], w [1, G, K, N], concat_out=True) (P1.4): the spec [1, 1, M, G N]."""
+    if not ccl._SITES:
+        return None
+    s = [1, 1, int(x.shape[-2]), int(x.shape[1]) * int(w.shape[-1])]
     return ccl._site_out(mesh, site, s, dtype, ttnn.TILE_LAYOUT)
 
 

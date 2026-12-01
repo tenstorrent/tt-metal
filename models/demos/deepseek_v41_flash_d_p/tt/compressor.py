@@ -72,7 +72,7 @@ from . import ccl, cores, history_gather, host_alloc, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, bf16_activations, cast, tp_sum
-from .cores import from_torch, max_grid, sub_cores, sub_cores_tiled, to_rm
+from .cores import dm_grid, from_torch, slice_write, sub_cores, sub_cores_tiled, to_rm
 from .norm import TtDistributedRmsNorm
 from .rope import (
     GluedStarts,
@@ -305,7 +305,7 @@ def fp8_rows_tile(mesh, tile: ttnn.Tensor) -> ttnn.Tensor:
     e4m3, scale = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
         tile, memory_config=DRAM, round_scale_to_power_of_two=False
     )
-    out = ttnn.bringup.pack_fp8_rows(e4m3, scale, memory_config=DRAM, max_grid=max_grid())
+    out = ttnn.bringup.pack_fp8_rows(e4m3, scale, memory_config=DRAM, max_grid=dm_grid())
     dealloc(e4m3)
     dealloc(scale)
     return out
@@ -395,9 +395,7 @@ class AttnTable:
         dst = self.win if self.bfp4 else self.buf
         n = rows_rm.shape[-2]
         assert rows_rm.shape[-1] == self.width and 0 <= row0 and row0 + n <= self.rows, (rows_rm.shape, row0, self.rows)
-        ttnn.bringup.slice_write(
-            rows_rm, dst, [0, 0, row0, 0], [1, 1, row0 + n, self.width], [1, 1, 1, 1], max_grid=max_grid()
-        )
+        slice_write(rows_rm, dst, [0, 0, row0, 0], [1, 1, row0 + n, self.width], [1, 1, 1, 1])
 
     def append(self, rows_rm: ttnn.Tensor, g0: int) -> None:
         """History: compressed rows [g0, g0 + n) = rows_rm [1, 1, n, 512] bf16 ROW_MAJOR, replicated (device)."""
@@ -412,7 +410,7 @@ class AttnTable:
         assert self.bfp4 and g0 + rows_tile.shape[-2] <= self.hist, (self.bfp4, g0, rows_tile.shape, self.hist)
         prepared = settings.get("CKV_BFP4_PREPARED") == "on"  # (P.7: the program built once, row0 patched)
         return ttnn.bringup.ckv_bfp4(
-            rows_tile, self.buf, g0, rounded=rounded, memory_config=DRAM, prepared=prepared, max_grid=max_grid()
+            rows_tile, self.buf, g0, rounded=rounded, memory_config=DRAM, prepared=prepared, max_grid=dm_grid()
         )
 
     def put_records(self, records: ttnn.Tensor, g0: int) -> None:
@@ -421,9 +419,7 @@ class AttnTable:
         ``append_tiles`` of their rows."""
         n = records.shape[-2]
         assert self.bfp4 and g0 + n <= self.hist and records.shape[-1] == BFP4_ROW_BYTES, (g0, records.shape, self.hist)
-        ttnn.bringup.slice_write(
-            records, self.buf, [0, 0, g0, 0], [1, 1, g0 + n, BFP4_ROW_BYTES], [1, 1, 1, 1], max_grid=max_grid()
-        )
+        slice_write(records, self.buf, [0, 0, g0, 0], [1, 1, g0 + n, BFP4_ROW_BYTES], [1, 1, 1, 1])
 
     def put_window(self, carry: ttnn.Tensor, kv_rm: ttnn.Tensor) -> None:
         """The window region = [carry 128 | chunk S] (device; both bf16 ROW_MAJOR, replicated, not consumed)."""
@@ -444,7 +440,7 @@ class AttnTable:
     def restore(self, rows: ttnn.Tensor, a: int) -> None:
         """Writes ``rows_copy``'s rows back at group ``a`` (consumed): the table's rows there as they were."""
         n, w = rows.shape[-2], self.buf.shape[-1]
-        ttnn.bringup.slice_write(rows, self.buf, [0, 0, a, 0], [1, 1, a + n, w], [1, 1, 1, 1], max_grid=max_grid())
+        slice_write(rows, self.buf, [0, 0, a, 0], [1, 1, a + n, w], [1, 1, 1, 1])
         dealloc(rows)
 
     def load_host(self, rows: torch.Tensor, g0: int) -> None:
@@ -659,13 +655,13 @@ class TtServedRows:
         tile = ttnn.to_layout(slab, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(slab))
         k8 = None
         if q == 0:  # every SP row's rows are its own W block c: in place at row0 on every chip
-            ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, prepared=prepared, max_grid=max_grid())
+            ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, prepared=prepared, max_grid=dm_grid())
             if not from_bf16:
                 k8 = self._k8_rows(row0, row0 + wr)
         else:  # the region rounds the chunk's rows into k8 itself
             if not from_bf16:  # the chunk's rows in the server's order, rounded as the region rounds them (per row)
                 k8 = ttnn.bringup.bfp_round(
-                    tile, ttnn.bfloat8_b, memory_config=DRAM, prepared=prepared, max_grid=max_grid()
+                    tile, ttnn.bfloat8_b, memory_config=DRAM, prepared=prepared, max_grid=dm_grid()
                 )
             self._region(slab, start, end, c, q, prepared)
         if from_bf16:  # P.44: fp8(key), the stock cast of the bf16 key; the tiled rows are a per-chunk transient
@@ -715,7 +711,7 @@ class TtServedRows:
         region = CacheSlab(rm, owned=True)  # [1, 1, n, 128] bf16 ROW_MAJOR, interleaved (one slot, one layer)
         self._put_into(region, slab, start - c * g.chunk, end - c * g.chunk)
         tile = ttnn.to_layout(rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(rm))
-        ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, prepared=prepared, max_grid=max_grid())
+        ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, prepared=prepared, max_grid=dm_grid())
         if tile is not rm:
             dealloc(tile)
         region.free()
@@ -737,14 +733,14 @@ class TtServedRows:
                 kv_actual_global=start,
                 valid_global=end,
                 **args,
-                max_grid=max_grid(),
+                max_grid=dm_grid(),
             )
             return
         slot = self._slot.at(target.slot)
         kv = self._pos.at(start // 32)  # start / r
         valid = self._pos.at(-(-end // 32))  # ceil32(end) / r: the last record's rows (zero past the groups)
         ttnn.bringup.update_padded_kv_cache(
-            target.tensor, slab, slot, kv, valid_global=valid, **args, max_grid=max_grid()
+            target.tensor, slab, slot, kv, valid_global=valid, **args, max_grid=dm_grid()
         )
         for t in (slot, kv, valid):
             self._slot.release(t) if t is slot else self._pos.release(t)
@@ -769,7 +765,7 @@ class TtServedRows:
             layout=ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16,
             memory_config=DRAM,
-            max_grid=max_grid(),
+            max_grid=dm_grid(),
         )
         if own:
             self.tables.release_srv(idx)
@@ -819,7 +815,7 @@ class TtServedRows:
             layout=ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16,
             memory_config=DRAM,
-            max_grid=max_grid(),
+            max_grid=dm_grid(),
         )  # [n W, tok_width]: cache j's server-order rows at [j W, (j + 1) W)
         slab = ttnn.reshape(rows, [n, 1, cr, c0.width], sub_core_grids=sub_cores(rows))
         if slab.buffer_address() != rows.buffer_address():
@@ -879,7 +875,7 @@ class TtServedRows:
             layout=ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16,
             memory_config=DRAM,
-            max_grid=max_grid(),
+            max_grid=dm_grid(),
         )  # [n W, tok_width]: cache j's server-order rows at [j W, (j + 1) W)
         flat = ttnn.reshape(rows, [1, 1, n * cr, c0.width], sub_core_grids=sub_cores(rows))
         if flat.buffer_address() != rows.buffer_address():
@@ -1119,7 +1115,7 @@ class TtCompressor:
         if settings.get("TINY_KERNELS") == "on" and p.dtype == ttnn.float32 and rows % 64 == 0:
             # TINY_KERNELS=on (P.24): ONE fork program, the chain's fp32 steps (a load-time output when reserved)
             out = host_alloc.fork_out(self.mesh, self.pool_site, [1, 1, rows // 2, hd], ttnn.float32)
-            return ttnn.bringup.pair_pool(p, output_tensor=out, max_grid=max_grid())
+            return ttnn.bringup.pair_pool(p, output_tensor=out, max_grid=dm_grid())
         pr = ttnn.reshape(p, [1, 1, rows // 2, 4 * hd], sub_core_grids=sub_cores(p))  # [kv_0 | g_0 | kv_1 | g_1]
 
         def col(i):
@@ -1428,7 +1424,7 @@ class TtCompressor:
             memory_config=DRAM,
             prepared=prepared,
             compact=True,
-            max_grid=max_grid(),
+            max_grid=dm_grid(),
         )
         if masked is not t:
             dealloc(masked)

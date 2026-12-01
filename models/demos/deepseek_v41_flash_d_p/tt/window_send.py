@@ -29,7 +29,7 @@ WINDOW_KV_FORMAT=bf16_tiles (P.26): the same send on a bf16 ROW_MAJOR region (on
 
 ATTN_FUSE=on (P.64, bf16_tiles regions only): ``WindowSend.fused`` adds the window write's local copies to the same
 program, so the chip's own rows reach the region, the ring and the neighbour in one launch (was: ttnn.bringup.
-slice_write into the region, up to 4 x (ttnn.slice + ttnn.bringup.slice_write) into the ring, then the send):
+slice_write into the region, up to 4 x (ttnn.slice + ttnn.experimental.slice_write) into the ring, then the send):
 
     copy kernel      (the second data-movement RISC of the send's core row, cores (0, 0) .. (NC - 1, 0)): rows of the
                      chip's own untilized rows ``rows`` [1, 1, q_rows, 512] -> region rows [128, 128 + q_rows) and
