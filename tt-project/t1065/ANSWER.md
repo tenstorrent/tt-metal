@@ -57,13 +57,14 @@ Quality numbers, control / arm, mean of the 4 pairs (per-pair lists in the order
 
 - No arm makes the background swim: every pair's swim is within 11% of the control's.
 - The pixel-band check, the sound check and the start-frame check hold in all four cells. Nobody listened to the sound: it is checked by level and clipping only.
-- The miss of 1 at 10 s: on the lossless clips shimmer rises in 3 of 4 pairs (owl 0.051 to 0.051, hedgehog seed 42 0.094 to 0.095, hedgehog seed 43 0.095 to 0.098, alley 0.347 to 0.350), and on the /v1 export in 4 of 4 (0.036 to 0.037, 0.064 to 0.068, 0.068 to 0.070, 0.220 to 0.226). The rule's noise floor here is 0.001, taken from one prompt's two seeds, so the miss is a narrow one. Every other check holds.
+- The miss of 1 at 10 s: on the lossless clips shimmer rises in 3 of 4 pairs (owl 0.051 to 0.051, hedgehog seed 42 0.094 to 0.095, hedgehog seed 43 0.095 to 0.098, alley 0.347 to 0.350), and on the /v1 export in 4 of 4 (0.036 to 0.037, 0.064 to 0.068, 0.068 to 0.070, 0.220 to 0.226). The mean rises by 0.0018 against the rule's noise floor of 0.001 (taken from one prompt's two seeds): a narrow miss, but a miss. Every other check holds.
 - The look was made by an AI on stills, not by a person on the playing clips: 16 pairs, whole frames and the 3x window from the /v1 export, plus full-size frames from the lossless clips. The arms differ from the control in motion timing and pose (a blink, a raised paw, the camera a little further along), more with 1 than with 2. No arm shows smear, torn edges or a deformed face or hand that the control does not show; the alley woman's small face is malformed in the control too. Chunk joins were checked by a frame-jump measure only. Your own look at the pairs has the last word.
 - At 4 s both settings hold on every check. The 4 s noise floors are wide (shimmer 0.023 against 0.001 at 10 s, each from one prompt's two seeds), so a 4 s pass says less than a 10 s one. With 2 the 4 s forward itself saves 0.11 s; the clip total shows only 0.03 s of it over two pairs.
 
 **3. How to set it**
 - Today: worker env `H3_SOL_DENSE_STEPS=2` (or `1`). It applies to every Sol clip that worker renders.
-- Per request: `H3_SOL_DENSE_STEPS_JOB=2` (or `1`), once FastH3 task #1070 has it on ltx-rt.
+- Per request: `H3_SOL_DENSE_STEPS_JOB=2` (or `1`). FastH3 task #1070 put it on ltx-rt (4366b7002057, 19:30 PST 11-30); a worker takes it once sulphur deploys that head. Left out, a request runs as today.
+- FastH3 task #1070's own test of the switch measured 9.75 s, 9.01 s and 8.33 s with 3, 2 and 1 (blx04 job 784). That was a longer prompt, 82688 rows against serving's 77824 here, so its clips are longer and its savings larger (0.74 s and 1.42 s). The two were not run side by side; the table above is serving's rung.
 - Changing the count between two requests compiles no program. The first clip after a change took 0.01 s longer at 10 s and 0.12 s longer at 4 s (one clip each).
 
 **4. Two things to warm before a stream**
