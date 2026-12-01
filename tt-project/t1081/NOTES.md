@@ -74,19 +74,37 @@ Rule: /home/smarton/fasth3/private/streaming/cuts/RULE.txt + /home/smarton/fasth
   then remove hook.hold. (The guard refuses a kill of that pid by hand.)
 - Wait probe: tt-project/t1081/probe1081.sh (score1081.rc, or 07:05 PST: the orders' deadline is 08:00 PST).
 
+## State, 03:30 PST 12-01 (run 3952: the 03:05 PST note taken in; all device jobs done)
+- The 03:05 PST note (hook1081.sh uncommitted): already committed by run 3943 (419bc356a93d, 1829ec885a3e); `tp-commit --check`
+  listed nothing of t1081 at 03:19 PST. Ack note sent 03:23 PST.
+- Device jobs, all ended clean (status completed, exit 0, crc-checked lossless copies): 834 o10 431.5 s, 843 o4 286.0 s,
+  860 lofi + 24 dddd 4 s 311.1 s, 867 d10 (24 dddd 10 s, 4 forwards) 347.0 s, ended 03:16 PST, copies 03:19 PST.
+  4 jobs, 1375.6 s = 22.9 box-minutes (plan: 4 jobs, about 28). No further job.
+- The chain driver of run 3931 is stopped (`ttp detach --stop`, 03:21 PST) and hook.hold is removed. Only score1081
+  (run 3943, pid in data/t1081/timed.pid) is alive.
+- dddd-vs-ddds 4 s note sent 02:54 PST (data/t1081/dddd-4s.note). The 10 s cell is scored by the hook as soon as a slice
+  ends (dddd10, bgd10) and sends its own note; three failures wake the probe.
+- VBench is the long step: one clip at a time (rule: never clips in parallel; no exabox in this task), 2.2 min a 4 s
+  clip, about 4.2 min a 10 s clip (t1082's rows at the same load). Order after the first list (20 o64 4 s + 1 o32 4 s,
+  ends about 03:40 PST): the cells' order. Estimate: overlap 10 s rows complete about 06:30 PST, overlap 4 s about
+  07:10 PST, lofi about 08:00 PST. The orders' deadline is 08:00 PST.
+- probe1081.sh (first wait): passes once the overlap 10 s cell can be judged (40 VBench rows + the hook's 'the measures
+  ... ended' line), or at 06:45 PST, or when the scoring ended or a dddd note failed. `probe1081.sh end` (last wait):
+  the scoring's end, or 08:20 PST.
+
 ## Next
-0. Check data/t1081/dddd-4s.sent and dddd-10s.sent (the two result notes went out; else run the `dddd` command by
-   hand and post its output). Stop the blocked chain as said above.
-1. When the scoring ends: tt-project/t1081/chain1081.results (one line a job), chain1081.ran (job ids; box-minutes
-   from `tt-device-mcp status` runtimes), chain1081.hook.log, data/t1081/judge.out, vae-cuts/TABLE.txt.
-   A failed job: quote the last 20 lines of its broker log and its first error line; fix; relaunch the same chain
-   command (chainlib adopts recorded jobs; done labels are skipped).
-2. The look by AI: pairs/stills/pages/*.png (index.txt), then single stills where a page shows something. Write
-   tt-project/t1081/look.json: {"<cell>": {"note": "...", "miss": "" or "what"}} for all four cells.
-   Optional: gap.txt (open cuts, appended to the gap line), table-end.txt (not measured, proposal texts).
-3. `fasth3-cpu $PY -I tt-project/t1081/score1081.py judge` (final TABLE.txt, verdict.json), `brief`.
-   One `ttp note "result: ..."` per cell (PST times), proposal text for each pass with the line
-   `open condition: the user's look at the pairs`, `ttp obligation progress o350`.
-4. Cleanup: data/t1081/jit after the last device job; lossless copies stay while pairs or scores may be redone
-   (data under 20 G); tp-commit --check; result.json with `message`, `cells`, `no_push`, job ids, box-minutes,
-   follow-ups (default-on proposal for each pass, wider lofi check).
+0. Done 03:21 PST: chain stopped, hook.hold removed. Check data/t1081/dddd-10s.sent (else run
+   `fasth3-cpu $PY -I tt-project/t1081/score1081.py dddd 10s "job 867 ended 03:16 PST"` and post its output).
+1. Wake at the first probe pass (about 06:30 PST): the look by AI for all four cells: pairs/stills/pages/*.png
+   (index.txt), then single stills where a page shows something. Write tt-project/t1081/look.json:
+   {"<cell>": {"note": "...", "miss": "" or "what"}}. Finish table-end.txt (proposal text for each pass, with the line
+   `open condition: the user's look at the pairs`).
+2. `fasth3-cpu $PY -I tt-project/t1081/score1081.py judge` (TABLE.txt, verdict.json; cells with VBench rows missing
+   show `not yet measured`), then `brief`. Post the overlap 10 s cell's `ttp note "result: ..."` (PST times) at once;
+   the overlap 4 s cell's as soon as its 40 VBench rows are in (about 07:10 PST; judge again first).
+   `ttp obligation progress o350`.
+3. lofi cells: their VBench rows end about 08:00 PST. Hand off `waiting` on `probe1081.sh end` (or fold judge + the two
+   notes into the wait if nothing but that is left), then judge, the two lofi notes, final hand-off.
+4. Cleanup: data/t1081/jit (no device job is left); lossless copies stay while pairs or scores may be redone
+   (data under 20 G); tp-commit --check; result.json with `message`, `cells`, `no_push`, job ids (834, 843, 860, 867),
+   box-minutes (22.9), follow-ups (default-on proposal for each pass, wider lofi check).
