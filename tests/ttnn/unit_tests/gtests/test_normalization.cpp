@@ -25,6 +25,7 @@
 #include <limits>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
@@ -35,6 +36,7 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/normalization/batch_norm/batch_norm.hpp"
 #include "ttnn/operations/normalization/batch_norm/device/running_statistics_device_operation.hpp"
+#include "ttnn/operations/normalization/groupnorm/groupnorm.hpp"
 #include "ttnn/operations/normalization/layernorm/layernorm.hpp"
 #include "ttnn/operations/normalization/layernorm_distributed/device/layernorm_post_all_gather_device_operation.hpp"
 #include "ttnn/operations/normalization/layernorm_distributed/layernorm_post_all_gather.hpp"
@@ -899,8 +901,46 @@ TEST_F(NormalizationSmoke, DistributedLayerNormPostWelford2DGridRejected) {
         std::exception);
 }
 
-// GROUPNORM: native ttnn::group_norm was deleted.
-// TODO(group_norm generated op): add smoke cells for the generated op once it is bound.
+// ---------------------------------------------------------------------------
+// GROUPNORM cells
+// Op under test: ttnn::group_norm (groupnorm/groupnorm.hpp)
+//   Tensor group_norm(input, num_groups, epsilon, weight, bias, inplace, memory_config,
+//                     compute_kernel_config, output_tensor)
+// Input is (N, 1, HW, C) channels-last; weight / bias are (1, 1, 1, C).
+// ---------------------------------------------------------------------------
+
+// Covers: interleaved DRAM TILE input with weight and bias. Every group holds as many +1 as -1
+// samples, so mean = 0 and var = 1 exactly; y = x * rstd * 2 + 0.5 with rstd = 1/sqrt(1 + 1e-5)
+// -> +-2 + 0.5, within bf16 rounding of 2.5 / -1.5.
+TEST_F(NormalizationSmoke, GroupNormInterleavedAffine) {
+    auto& device = *device_;
+    constexpr uint32_t HW = 64, C = 64, G = 2;
+    std::vector<float> x(HW * C), expected(HW * C);
+    for (uint32_t h = 0; h < HW; h++) {
+        for (uint32_t c = 0; c < C; c++) {
+            const float v = ((h + c) % 2 == 0) ? 1.0f : -1.0f;
+            x[h * C + c] = v;
+            expected[h * C + c] = 2.0f * v + 0.5f;
+        }
+    }
+    const auto input =
+        detail::make_device_tensor<float>(device, ttnn::Shape({1, 1, HW, C}), x, DataType::BFLOAT16, Layout::TILE);
+    const auto weight = detail::make_device_tensor<float>(
+        device, ttnn::Shape({1, 1, 1, C}), std::vector<float>(C, 2.0f), DataType::BFLOAT16, Layout::ROW_MAJOR);
+    const auto bias = detail::make_device_tensor<float>(
+        device, ttnn::Shape({1, 1, 1, C}), std::vector<float>(C, 0.5f), DataType::BFLOAT16, Layout::ROW_MAJOR);
+    const auto y = ttnn::group_norm(input, G, 1e-5f, weight, bias);
+    EXPECT_EQ(y.layout(), Layout::TILE);
+    detail::expect_close(detail::to_float_vector(y), expected, 1e-2f, 1e-2f);
+}
+
+// Covers: the structural check -- num_groups must divide C; refused before any program is built.
+TEST_F(NormalizationSmoke, GroupNormRejectsGroupsNotDividingC) {
+    auto& device = *device_;
+    const auto input = detail::make_device_tensor<float>(
+        device, ttnn::Shape({1, 1, 32, 64}), std::vector<float>(32 * 64, 1.0f), DataType::BFLOAT16, Layout::TILE);
+    EXPECT_THROW(ttnn::group_norm(input, 3), std::invalid_argument);
+}
 
 // ---------------------------------------------------------------------------
 // BATCH_NORM cells

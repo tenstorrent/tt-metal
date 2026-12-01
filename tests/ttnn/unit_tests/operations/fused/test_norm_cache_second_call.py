@@ -83,7 +83,6 @@ def test_norm_second_call_new_weight_bias_residual(device, isolate_program_cache
 def test_group_norm_height_sharded_second_call(device, isolate_program_cache):
     """Height-sharded group_norm (in place): the input shard lives in L1, so the second call's
     shard is at another L1 address, and its gamma and beta are new DRAM buffers."""
-    # TODO(group_norm generated op): height-sharded input needs refinement R12 (G3) in the generated op.
     N, C, H, W, num_groups = 1, 320, 32, 32, 16
     grid_size = ttnn.CoreGrid(y=1, x=8)
 
