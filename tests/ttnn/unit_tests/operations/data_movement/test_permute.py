@@ -1242,6 +1242,60 @@ def test_permute_rm_ragged_nd_shards_prim_path(device, dims, dtype, out_config, 
     assert_equal(x.permute(dims), ttnn.to_torch(output))
 
 
+# A legacy HEIGHT_SHARDED input whose rows are padded to the shard width, with an output shard whose height divides
+# the logical output height, must not take the native sharded RM factory: its reader steps by logical row bytes.
+@pytest.mark.parametrize(
+    "op, dtype",
+    [
+        ("transpose", ttnn.float32),
+        ("transpose", ttnn.bfloat16),
+        ("transpose", ttnn.int32),
+        ("permute", ttnn.float32),
+        ("permute", ttnn.bfloat16),
+        ("permute", ttnn.int32),
+        ("quasar_transpose", ttnn.bfloat16),
+        ("quasar_transpose", ttnn.int32),
+    ],
+)
+@pytest.mark.parametrize("explicit_output_shard", [True, False], ids=["output_shard", "default_output"])
+@pytest.mark.parametrize(
+    "shape, in_shard, out_shard",
+    [
+        ([2, 1, 64, 48], [128, 64], [96, 64]),
+        ([2, 1, 32, 48], [64, 64], [96, 32]),
+        ([4, 1, 64, 48], [256, 64], [192, 64]),
+    ],
+    ids=["b2_h64", "b2_h32", "b4_h64"],
+)
+def test_transpose_rm_padded_width_height_sharded(device, op, dtype, shape, in_shard, out_shard, explicit_output_shard):
+    if dtype == ttnn.bfloat16:
+        x = _ramp_bf16(shape)
+    else:
+        x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape)
+        x = x.to(torch.int32 if dtype == ttnn.int32 else torch.float32)
+
+    def height_sharded(shard_shape):
+        return ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(_core_grid(((0, 0), (0, 0))), shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+    t = ttnn.from_torch(
+        x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=height_sharded(in_shard)
+    )
+    out_config = height_sharded(out_shard) if explicit_output_shard else None
+
+    if op == "transpose":
+        output = ttnn.transpose(t, 2, 3, memory_config=out_config)
+    elif op == "quasar_transpose":
+        output = ttnn.experimental.quasar.transpose(t, 2, 3, memory_config=out_config)
+    else:
+        output = ttnn.permute(t, (0, 1, 3, 2), memory_config=out_config)
+
+    assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+
+
 # The output, not the input, is the ragged ND tensor.
 def test_transpose_rm_interleaved_to_ragged_nd_output(device):
     shape = [2, 2, 70, 50]

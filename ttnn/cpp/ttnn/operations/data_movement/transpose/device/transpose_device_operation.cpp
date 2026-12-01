@@ -336,8 +336,11 @@ TransposeDeviceOperation::program_factory_t TransposeDeviceOperation::select_pro
     bool use_sharded_wh =
         native && ((input_width_and_height_fully_in_shard && output_width_and_height_fully_in_shard) ||
                    (N == 1 && C == 1 && input_height_sharded && output_width_sharded));
-    // RM factory hardcodes num_hw_blocks_per_core = shard_height/H, so RM demands the fully-in-shard subset.
-    bool use_sharded_wh_rm = native && input_width_and_height_fully_in_shard && output_width_and_height_fully_in_shard;
+    // RM factory hardcodes num_hw_blocks_per_core = shard_height/H, so RM demands the fully-in-shard subset. Its reader
+    // steps by logical row bytes, so a padded input row pitch must take the interleaved factory.
+    bool use_sharded_wh_rm = native && input_width_and_height_fully_in_shard &&
+                             output_width_and_height_fully_in_shard &&
+                             input_tensor.logical_shape()[-1] == input_padded_shape[-1];
     // The HC sharded factory writes output shard i on the core that holds input shard i, so it needs the output
     // sharded like the input: native already requires the same grid, and this adds shard shape and orientation.
     bool output_shards_match_input =

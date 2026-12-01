@@ -143,6 +143,11 @@ TransposeDeviceOperation::program_factory_t TransposeDeviceOperation::select_pro
         native && ((input_width_and_height_fully_in_shard && output_width_and_height_fully_in_shard) ||
                    (N == 1 && C == 1 && input_height_sharded && output_width_sharded));
 
+    // The sharded RM reader steps by logical row bytes, so a padded input row pitch must take the interleaved factory.
+    if (is_row_major && input_tensor.logical_shape()[-1] != input_padded_shape[-1]) {
+        use_sharded_wh = false;
+    }
+
     // QSR: route ALL WH row-major sharded transposes to the interleaved WH factory (transpose_wh_rm.cpp,
     // which reads the sharded input transparently via TensorAccessor). The sharded WH RM kernel
     // (transpose_wh_rm_sharded.cpp) is broken multiple ways on Quasar:
