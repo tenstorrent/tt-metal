@@ -65,12 +65,8 @@ inline bool detect_slow_dispatch() { return getenv("TT_METAL_SLOW_DISPATCH_MODE"
 // Host architecture from UMD (works before SetUp() fills arch_ on the fixture).
 inline tt::ARCH detect_arch() { return tt::get_arch_from_string(tt::test_utils::get_umd_arch_name()); }
 
-// Tests that ttsim cannot run, even alone in a fresh process. ttsim exits the whole process on
-// functionality it does not model, and slow dispatch waits forever on a kernel that hangs, so
-// these are skipped up front. Tests that only fail after an earlier test left simulator state
-// behind do not belong here; run_quasar_regression.sh --ttsim reruns those alone.
-// `test` is "<suite>.<name>" as gtest prints it (including any instantiation prefix and
-// parameter suffix); a trailing '*' matches by prefix.
+// Tests ttsim cannot run even alone in a fresh process (not ones that fail only after another
+// test). `test` is "<suite>.<name>" as gtest prints it; a trailing '*' matches by prefix.
 struct TtsimUnsupportedTest {
     std::string_view test;
     std::string_view reason;
@@ -85,8 +81,7 @@ inline constexpr TtsimUnsupportedTest kTtsimUnsupportedTests[] = {
     {"SingleCoreSfpuBinaryCompute/SingleCoreSingleMeshDeviceSfpuBinaryParameterizedFixture.TensixSfpuBinaryCompute/"
      "div_int32_1tiles",
      "sfpu_dest_mode: fmt=8"},
-    // Never completes on ttsim v1.17.0, even alone in a fresh process; slow dispatch then
-    // waits for it forever.
+    // Never completes on ttsim v1.17.0.
     {"LLKQuasarMeshDeviceSingleCardFixture.QuasarBfdDatacopy", "kernel hangs"},
 };
 

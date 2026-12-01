@@ -1,25 +1,11 @@
 name: "LLK Quasar ttsim metal tests"
 
-# Runs the tt-metal LLK gtests (build/test/tt_metal/unit_tests_llk) on the Quasar ttsim
-# functional simulator. The test list is the unit_tests_llk group of
-# tests/scripts/quasar/quasar_regression_tests.yaml, the same list the ZeBu emulator
-# regression runs. run_quasar_regression.sh --ttsim batches its back2back entries into one
-# combined --gtest_filter and runs each gtest suite of it in its own unit_tests_llk process:
-# ttsim cannot run a program on a device that was closed and reopened in the same process.
-# --jobs 4 deals the tests round-robin into 4 shards that run at once, one per vCPU of the
-# runner; nearly all of a test's time is JIT kernel compilation, about one core per process.
-# Every run shuffles the tests (which shard, and the order within each process) with a new
-# seed, to expose state a test leaves behind that the next one fails to reinitialize. The seed
-# is in the job summary and the Slack message; pass it as the seed input to repeat the order.
-# A test that ends its process after earlier tests but passes alone is such leaked state: it
-# fails the run, and the summary counts it under PASSED ALONE.
-#
-# ttsim has no fast dispatch, so the runner exports TT_METAL_SLOW_DISPATCH_MODE=1.
-# The simulator release is the one pinned in tt_metal/ttsim-version.
-#
-# Triggers:
-#   - on demand from the Actions tab (workflow_dispatch)
-#   - nightly at 03:00 UTC; it posts the result to the LLK CI status Slack channel
+# Runs unit_tests_llk (the unit_tests_llk group of quasar_regression_tests.yaml) on the
+# Quasar ttsim pinned in tt_metal/ttsim-version, in 4 parallel shards.
+# Each run shuffles the test order with a new seed (shown in the summary and Slack; pass it
+# as the seed input to repeat it). A test that fails after earlier tests but passes alone
+# means leaked state, and fails the run.
+# Triggers: manual, and nightly at 03:00 UTC (which also posts to Slack).
 
 on:
   workflow_dispatch:
@@ -135,14 +121,13 @@ jobs:
           build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
           wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
           enable-llk-asserts: ${{ inputs.enable-llk-asserts || false }}
-      # Installs /work/sim/libttsim.so with soc_descriptor.yaml beside it and exports
-      # TT_METAL_SIMULATOR and TT_METAL_SLOW_DISPATCH_MODE=1.
+      # Exports TT_METAL_SIMULATOR and TT_METAL_SLOW_DISPATCH_MODE=1.
       - name: ⬇️  Setup TTSim
         uses: ./docker-job/.github/actions/setup-ttsim
         timeout-minutes: 5
         with:
           sku: ${{ env.TTSIM_SKU }}
-      # Picked here, not by the runner, so the seed is known even if the runner dies early.
+      # Picked here so the seed is known even if the runner dies early.
       - name: Pick test order seed
         id: seed
         env:
@@ -203,7 +188,7 @@ jobs:
   report-status:
     name: "Report status"
     runs-on: ubuntu-slim
-    # Nightly runs only: manual runs are usually debugging and would be noise in the channel.
+    # Nightly only: manual runs are usually debugging.
     if: ${{ always() && github.event_name == 'schedule' }}
     needs: unit-tests-llk
     steps:

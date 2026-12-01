@@ -1069,11 +1069,8 @@ gtest_filter_exclude() {
     fi
 }
 
-# Run one ttsim gtest process with output in $1, stopping it if it goes quiet.
-# Slow dispatch waits on a simulator with no timeout, so a kernel that hangs on
-# ttsim would stall the run for good. gtest prints a line when each test starts
-# and ends; no output for TTSIM_TEST_TIMEOUT seconds means the current test hung.
-# Sets ttsim_rc and ttsim_hung. gtest_cmd_env must be built by the caller.
+# Run one ttsim gtest process with output in $1. Slow dispatch never times out, so no
+# output for TTSIM_TEST_TIMEOUT seconds counts as a hang. Sets ttsim_rc and ttsim_hung.
 run_ttsim_gtest_process() {
     local out="$1"
     shift
@@ -1121,18 +1118,10 @@ ttsim_abort_reason() {
     fi
 }
 
-# ttsim calls _Exit(1) on functionality it does not model, which ends a
-# back2back process at that test and loses every later test in the batch.
-# Run the tests in one process, and after such an exit record what finished,
-# deal with the test that was running, and start a new process on the tests
-# that have not run yet. Results come from gtest's console output, since a
-# process that exits this way writes no --gtest_output file.
-#
-# Some tests leave simulator state behind (tile counters, unpacker config) that
-# makes the next test end the process or hang. So a test that ends the process
-# after other tests ran in it is run again alone. If it passes alone, some earlier
-# test left that state, which is a bug: it counts as failed, and its result line
-# says it passes alone and names the error it hit after the earlier tests.
+# ttsim _Exit()s on functionality it does not model, so after a process ends mid-batch,
+# start a new one on the tests that have not run (results come from the console output).
+# A test that ended the process after earlier tests is rerun alone; passing alone means
+# an earlier test leaked state, so it still counts as failed.
 run_gtest_ttsim_resumable() {
     local config="$1" group="$2" label="$3" combined_filter="$4" log_base="$5"
     shift 5
@@ -1169,8 +1158,7 @@ run_gtest_ttsim_resumable() {
         rc=$ttsim_rc
         hung=$ttsim_hung
 
-        # Only a result line for the test that is currently running counts; this
-        # skips gtest's closing list of failed tests.
+        # Only the running test's result line counts, not gtest's closing failure list.
         current=""
         n_in_part=0
         while IFS= read -r line; do
@@ -1194,8 +1182,7 @@ run_gtest_ttsim_resumable() {
 
         [[ $rc -eq 0 ]] && break
         if [[ -z "$current" ]]; then
-            # gtest exits non-zero when a test failed normally; those are already
-            # recorded. Exiting before any test ran is a setup failure.
+            # Normal test failures are already recorded; exiting before any test is a setup failure.
             if [[ $((inv_passed + inv_failed + inv_skipped)) -eq 0 ]]; then
                 record_ttsim_result FAIL "$label" "process exited with status $rc before any test ran"
                 inv_failed=$((inv_failed + 1))
@@ -1255,15 +1242,12 @@ run_gtest_ttsim_resumable() {
     fi
 }
 
-# --shard K/N: deal the listed tests round-robin over the N shards and run this
-# shard's share, one process per suite as in run_gtest_ttsim_per_suite. The count
-# runs on across suites and invocations, so the shards stay even when suites are
-# small, and every shard of a run computes the same split from the same listing.
+# --shard K/N: deal tests round-robin over N shards. The count carries across suites and
+# invocations so the shards stay even.
 shard_next_test=0
 
-# Shuffle the array named $1 with a generator seeded by SEED. Every shard of a run, on
-# any machine, gets the same order from the same seed; bash's RANDOM sequence changes
-# between bash versions, so it is not used here.
+# Shuffle the array named $1 from SEED. Not bash's RANDOM: its sequence differs between
+# bash versions, and every shard must get the same order.
 shuffle_array() {
     local -n arr="$1"
     local i j tmp state=$SEED
@@ -1292,8 +1276,6 @@ run_gtest_ttsim_shard() {
         return 0
     fi
     mapfile -t tests < <(awk '/^[^ \t]/ { s = $1; next } NF { print substr(s, 1, length(s) - 1) "\t" s $1 }' <<< "$listing")
-    # Shuffled, the deal pairs each test with different neighbours, and the suites run in
-    # a different order; gtest then shuffles the order inside each process.
     [[ "$SHUFFLE" == true ]] && shuffle_array tests
     for i in "${!tests[@]}"; do
         IFS=$'\t' read -r suite name <<< "${tests[$i]}"
@@ -1314,10 +1296,8 @@ run_gtest_ttsim_shard() {
     done
 }
 
-# The LLK fixtures close the device at the end of each gtest suite and open it again
-# for the next one. On ttsim (v1.17.0) the first program after that reopen never
-# completes, so each suite of the batch runs in its own process. Each process is
-# resumable as above.
+# One process per gtest suite: the fixtures reopen the device per suite, and on ttsim
+# (v1.17.0) the first program after a reopen never completes.
 run_gtest_ttsim_per_suite() {
     local config="$1" group="$2" label="$3" combined_filter="$4" log_base="$5"
     shift 5
@@ -1385,8 +1365,7 @@ run_test_invocation() {
         gtest_extra_args+=(--gtest_shuffle "--gtest_random_seed=$SEED")
     fi
 
-    # A ttsim gtest invocation is split by test (run_gtest_ttsim_shard); anything
-    # else goes whole to one shard, in turn.
+    # ttsim gtest invocations are split by test; anything else goes whole to one shard.
     if [[ $SHARD_COUNT -gt 1 && ! ( "$SIM_KIND" == ttsim && "$runner" == "gtest" ) ]]; then
         if [[ $(( (run_num - 1) % SHARD_COUNT )) -ne $((SHARD_INDEX - 1)) ]]; then
             return
@@ -1724,17 +1703,14 @@ flush_back2back_batch() {
     run_test_invocation "$runner" "$config" "$envvars" "$gtest_repeat" "$label" "$pytest_mark" "${pair_args[@]}"
 }
 
-# --jobs N: run N copies of this script at once, one per shard (--shard K/N), each
-# with its own kernel cache (TT_METAL_CACHE/shardK: copies compiling the same kernel
-# into one cache would race) and its own log directory (shardK/, output in run.log).
-# The console shows each copy's progress lines; the results merge into one summary.
+# --jobs N: run N --shard copies at once, each with its own log dir and kernel cache
+# (one shared cache would race on the same kernel), and merge their results.
 declare -a shard_pids=()
 shard_root=""
 run_parallel_shards() {
     local -a child_args=() tail_pids=()
     local i k
-    # The copies get the caller's options except the ones set per copy here; the
-    # build, if requested, already ran.
+    # Pass the caller's options minus the per-copy ones; the build already ran.
     i=0
     while [[ $i -lt ${#ORIG_ARGS[@]} ]]; do
         case "${ORIG_ARGS[$i]}" in
@@ -1803,8 +1779,7 @@ merge_shard_results() {
                 [[ -n "$line" ]] && merged+=("$line")
             done < "$shard_root/shard$k/results.txt"
         fi
-        # 0: all passed; 1: some test failed, already in its results. Anything else
-        # (setup error, interrupt, crash of the script) is a failure of its own.
+        # 1 means test failures, already in the results; anything else is a failure of its own.
         if [[ "$rc" != 0 && "$rc" != 1 ]]; then
             merged+=("FAIL  shard $k/$JOBS  (exited with status $rc; see $shard_root/shard$k/run.log)")
         elif [[ ! -f "$shard_root/shard$k/results.txt" ]]; then
@@ -1836,9 +1811,7 @@ on_interrupt() {
 
     clear_back2back_batch
 
-    # --jobs: stop the shards (each stops its own test), then report what they finished.
-    # TERM, not INT: bash starts background commands with SIGINT ignored, and a shard
-    # cannot trap a signal that was ignored when it started.
+    # TERM, not INT: background jobs start with SIGINT ignored, which a shard cannot trap.
     if [[ ${#shard_pids[@]} -gt 0 ]]; then
         echo "  stopping ${#shard_pids[@]} shards..."
         kill -TERM "${shard_pids[@]}" 2>/dev/null || true
