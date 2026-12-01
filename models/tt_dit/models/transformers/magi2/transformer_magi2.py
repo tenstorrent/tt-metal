@@ -216,16 +216,20 @@ class PreviewAttention(Module):
         n_pad = k_all.shape[2]
         key = (n_pad, n_tokens)
         cache = self.__dict__.setdefault("_key_bias", {})
-        if key not in cache:
+        if key not in cache:  # (bias keeps padding keys out of the max, 0/1 mask zeroes them after the exp)
             bias = torch.zeros(1, 1, 1, n_pad)
-            bias[..., n_tokens:] = -1.0e30
-            cache[key] = lay.replicated(bias)
+            bias[..., n_tokens:] = -1.0e4
+            keep = torch.zeros(1, 1, 1, n_pad)
+            keep[..., :n_tokens] = 1.0
+            cache[key] = (lay.replicated(bias), lay.replicated(keep))
+        bias, keep = cache[key]
         s = ttnn.matmul(q, k_all, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=self.compute)
-        s = ttnn.add(ttnn.multiply(s, self.scale), cache[key])  # [1, H, R, n_pad] fp32
+        s = ttnn.add(ttnn.multiply(s, self.scale), bias)  # [1, H, R, n_pad] fp32
         m = ttnn.maximum(ttnn.max(s, dim=-1, keepdim=True), self.sink_f32)  # [1, H, R, 1]
-        e = ttnn.exp(ttnn.subtract(s, m))
+        # exp of a bounded argument only (the SFPU exp is not trusted for huge negative inputs), padding keys zeroed
+        e = ttnn.multiply(ttnn.exp(ttnn.clamp(ttnn.subtract(s, m), min=-80.0, max=0.0)), keep)
         ttnn.deallocate(s)
-        sink_e = ttnn.exp(ttnn.multiply(ttnn.subtract(m, self.sink_f32), -1.0))  # exp(sink - m)
+        sink_e = ttnn.exp(ttnn.clamp(ttnn.multiply(ttnn.subtract(m, self.sink_f32), -1.0), min=-80.0, max=0.0))  # exp(sink - m)
         denom = ttnn.add(ttnn.sum(e, dim=-1, keepdim=True), sink_e)
         o = ttnn.matmul(e, v_all, dtype=ttnn.float32, compute_kernel_config=self.compute)
         ttnn.deallocate(e)
