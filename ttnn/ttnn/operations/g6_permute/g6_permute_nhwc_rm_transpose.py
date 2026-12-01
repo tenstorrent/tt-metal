@@ -201,6 +201,7 @@ def build_plan(input_tensor, canonical_dims) -> NhwcRmPlan:
     block_w, units_per_row, tail_w, kw, kw_tail = _unit_geometry(W, block_w)
 
     tensor_units = N * H * units_per_row
+    # Equal split: the DRAM weighting measured slower here (SPLIT_RUN_ALPHA).
     num_cores, all_cores, units_g1, units_g2, assignment = split_units(grid, tensor_units)
     input_depth = min(INPUT_DEPTH, units_g1)
     while input_depth > 1 and _l1_bytes(kw, ct, input_depth) > budget:

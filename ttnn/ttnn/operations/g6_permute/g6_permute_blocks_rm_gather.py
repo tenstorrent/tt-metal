@@ -32,7 +32,7 @@ from .g6_permute_program_descriptor import (
     WRITER_KERNEL_INDEX,
     _div_up,
     out_l1_bytes_per_core,
-    split_units,
+    split_units_weighted,
     worker_grid,
 )
 
@@ -227,7 +227,13 @@ def build_plan(input_tensor, canonical_dims) -> BlocksPlan:
     num_banks = ttnn.get_memory_view(input_tensor.device(), buffer_type).num_banks
     budget = L1_OP_BUDGET_BYTES - out_l1
 
-    num_cores, all_cores, units_g1, units_g2, assignment = split_units(worker_grid(input_tensor.device()), tensor_units)
+    # units_g1 is the largest per-core count: the L1 sizing below (write groups, block_h, depths) takes it.
+    num_cores, all_cores, units_g1, units_g2, assignment = split_units_weighted(
+        input_tensor.device(),
+        worker_grid(input_tensor.device()),
+        tensor_units,
+        buffer_type,
+    )
 
     # Grouped writes stage the output rows per group instead of per block.
     write_group_units, write_group_depth, group_slots = _write_groups(

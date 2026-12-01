@@ -98,6 +98,69 @@ def split_units(grid, num_units, row_wise=False):
     return num_cores, all_cores, units_g1, units_g2, assignment
 
 
+# Unit split weighting for DRAM input (split_units_weighted): a core's share goes as
+# run ** -SPLIT_RUN_ALPHA, run = the worker columns in its run of consecutive worker NoC columns.
+# Perf 2: the DRAM reads of a worker row enter a run of columns over the run's boundary links, so the
+# cores of the long run (7 columns between the DRAM columns on p150b) drain slower than those of the
+# short one (4): equal split, FLUX_73 per-core finish spread ~9.5k cycles. 0.5: FLUX_73 23.2 -> 22.3 us,
+# FLUX_74 80.6 -> 79.7 (flat); 1.0 overshoots (FLUX_74 84.4). L1 input splits equally: its banks sit one
+# per worker, and the weighting only adds skew there (FLUX_74 L1 67.5 -> 77.8 us at 0.5).
+# Measured carve-outs (they call split_units): rows_tile_scatter in DRAM ([1,64,100,256] 76.4 -> 81.9 us,
+# [1,32,256,512] 173.9 -> 181.4) and nhwc_rm_transpose in DRAM ([1,128,256,32] 43.5 -> 45.1 us); both
+# write scattered small pages, and their slow cores are not the long run's.
+SPLIT_RUN_ALPHA = 0.5
+# Fewer units than this per core: equal split (the weighted share must stay >= 1 unit).
+SPLIT_WEIGHTED_MIN_UNITS_PER_CORE = 4
+
+_COLUMN_RUNS = {}
+
+
+def worker_column_runs(device, grid):
+    """Per logical x: the worker columns in its run of consecutive worker NoC x coordinates. A gap in
+    the worker x coordinates is a non-worker (DRAM, harvested, ...) column. Part of the cache key;
+    fixed per device, so computed once."""
+    key = (device.id(), grid.x, grid.y)
+    runs = _COLUMN_RUNS.get(key)
+    if runs is None:
+        xs = [device.worker_core_from_logical_core(ttnn.CoreCoord(x, 0)).x for x in range(grid.x)]
+        runs, start = [], 0
+        for i in range(1, len(xs) + 1):
+            if i == len(xs) or xs[i] != xs[i - 1] + 1:
+                runs += [i - start] * (i - start)
+                start = i
+        runs = _COLUMN_RUNS[key] = tuple(runs)
+    return runs
+
+
+def split_units_weighted(device, grid, num_units, buffer_type, row_wise=False):
+    """split_units with unequal contiguous ranges on DRAM input: a core's share is proportional to
+    run ** -SPLIT_RUN_ALPHA (run = worker_column_runs of its column), largest-remainder rounded, cores
+    walked in the same fill order. L1 input, or fewer than SPLIT_WEIGHTED_MIN_UNITS_PER_CORE units per
+    core, is split_units. Returns split_units's tuple with units_g1 / units_g2 = max / min count."""
+    if (
+        buffer_type != ttnn.BufferType.DRAM
+        or SPLIT_RUN_ALPHA == 0
+        or num_units < SPLIT_WEIGHTED_MIN_UNITS_PER_CORE * grid.x * grid.y
+    ):
+        return split_units(grid, num_units, row_wise)
+    num_cores, all_cores, core_group_1, core_group_2, _, _ = ttnn.split_work_to_cores(
+        grid, num_units, row_wise=row_wise
+    )
+    cores = [c for group in (core_group_1, core_group_2) for c in ttnn.corerange_to_cores(group, None, row_wise)]
+    runs = worker_column_runs(device, grid)
+    weights = [runs[c.x] ** -SPLIT_RUN_ALPHA for c in cores]
+    exact = [num_units * w / sum(weights) for w in weights]
+    counts = [int(e) for e in exact]
+    for i in sorted(range(len(cores)), key=lambda i: counts[i] - exact[i])[: num_units - sum(counts)]:
+        counts[i] += 1
+    assert sum(counts) == num_units and min(counts) >= 1
+    assignment, start = [], 0
+    for core, count in zip(cores, counts):
+        assignment.append((core, start, count))
+        start += count
+    return num_cores, all_cores, max(counts), min(counts), assignment
+
+
 def knob_key():
     """Host knobs that reach this regime's CT args; part of the program cache key."""
     return (INPUT_DEPTH, BLOCK_IN_TILES_LIMIT, STAGGER_ROWS)
@@ -125,6 +188,7 @@ def build_plan(input_tensor, canonical_dims) -> Plan:
             f"{L1_OP_BUDGET_BYTES} B of L1 per core (output pages take {out_l1} B)"
         )
 
+    # Equal split: the DRAM weighting measured slower here (SPLIT_RUN_ALPHA).
     num_cores, all_cores, tiles_g1, tiles_g2, assignment = split_units(
         worker_grid(input_tensor.device()), tensor_in_tiles
     )

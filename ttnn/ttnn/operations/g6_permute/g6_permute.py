@@ -30,6 +30,8 @@ from .g6_permute_program_descriptor import (
     TILE_ROWS,
     WRITER_KERNEL_INDEX,
     Plan,
+    SPLIT_RUN_ALPHA,
+    worker_column_runs,
     worker_grid,
 )
 
@@ -215,6 +217,9 @@ def _cache_key(input_tensor, canonical_dims):
         mem.memory_layout,
         tuple(input_tensor.tile.tile_shape),
         (grid.x, grid.y),
+        # The worker columns' NoC x runs (harvesting) steer the DRAM unit split (split_units_weighted).
+        worker_column_runs(input_tensor.device(), grid),
+        SPLIT_RUN_ALPHA,
     )
 
 

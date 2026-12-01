@@ -26,7 +26,7 @@ from .g6_permute_program_descriptor import (
     WRITER_KERNEL_INDEX,
     _div_up,
     out_l1_bytes_per_core,
-    split_units,
+    split_units_weighted,
     worker_grid,
 )
 
@@ -106,8 +106,12 @@ def build_plan(input_tensor, canonical_dims) -> NhwcPlan:
     budget = L1_OP_BUDGET_BYTES - out_l1
 
     # Row-first: column-first measured +31 % on Panoptic p53 (32 cores, L1).
-    num_cores, all_cores, groups_g1, groups_g2, assignment = split_units(
-        worker_grid(input_tensor.device()), tensor_groups, row_wise=True
+    num_cores, all_cores, groups_g1, groups_g2, assignment = split_units_weighted(
+        input_tensor.device(),
+        worker_grid(input_tensor.device()),
+        tensor_groups,
+        input_tensor.memory_config().buffer_type,
+        row_wise=True,
     )
     depth = min(GROUP_DEPTH, groups_g1)
     while depth > 1 and _footprint(depth, in_page_bytes, row_page_bytes) > budget:
