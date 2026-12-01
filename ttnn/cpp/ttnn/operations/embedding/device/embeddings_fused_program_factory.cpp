@@ -334,10 +334,11 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
     // -----------------------------------------------------------------------
     // Compute
     //
-    // Split across the two core groups, each with its own per_core_block_cnt compile-time arg, so the
-    // two groups are two KernelSpecs of the same source rather than one spec with the count demoted to
-    // a runtime arg. The source itself is config-selected: the chunked kernel when a block's tiles do
-    // not fit the L1 budget in one go, the shared tilize kernel otherwise.
+    // The config selects the source. It is the chunked kernel when a block's
+    // tiles do not fit the L1 budget in one go, and the shared tilize kernel
+    // otherwise. The chunked kernel compiles per_core_block_cnt in, so the
+    // two core groups are two KernelSpecs of it. The shared tilize kernel
+    // reads it as a runtime arg, so both groups run one KernelSpec of it.
     // -----------------------------------------------------------------------
     const char* compute_kernel_path =
         use_chunked_processing ? "ttnn/cpp/ttnn/operations/embedding/device/kernels/compute/tilize_chunked.cpp"
@@ -371,6 +372,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
         }
 
         KernelSpec::CompileTimeArgs compute_compile_time_args;
+        KernelSpec::RuntimeArgSchema compute_runtime_arg_schema;
         if (use_chunked_processing) {
             compute_compile_time_args = {
                 {"per_core_block_cnt", per_core_block_cnt},
@@ -380,10 +382,8 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
             };
         } else {
             // The shared tilize kernel processes each block as one chunk of tiles_per_chunk tiles.
-            compute_compile_time_args = {
-                {"per_core_block_cnt", per_core_block_cnt},
-                {"per_core_block_tile_cnt", tiles_per_chunk},
-            };
+            compute_compile_time_args = {{"per_core_block_tile_cnt", tiles_per_chunk}};
+            compute_runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}};
         }
 
         return KernelSpec{
@@ -398,6 +398,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
                  .opt_level = KernelBuildOptLevel::O3},
             .dfb_bindings = std::move(compute_dfb_bindings),
             .compile_time_args = std::move(compute_compile_time_args),
+            .runtime_arg_schema = std::move(compute_runtime_arg_schema),
             .hw_config = compute_hw,
         };
     };
@@ -451,10 +452,15 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
         });
     }
 
+    // The shared tilize kernel takes its block count at run time, so group 2
+    // runs group 1's KernelSpec.
+    const KernelSpecName& compute_group_2 = use_chunked_processing ? COMPUTE_G2 : COMPUTE_G1;
     if (num_blocks_per_core_group_2 > 0) {
-        spec.kernels.push_back(make_compute(COMPUTE_G2, num_blocks_per_core_group_2));
+        if (use_chunked_processing || num_blocks_per_core_group_1 == 0) {
+            spec.kernels.push_back(make_compute(compute_group_2, num_blocks_per_core_group_2));
+        }
         Group<KernelSpecName> group_2_kernels = data_movement_kernels;
-        group_2_kernels.push_back(COMPUTE_G2);
+        group_2_kernels.push_back(compute_group_2);
         spec.work_units.push_back(WorkUnitSpec{
             .name = "core_group_2",
             .kernels = std::move(group_2_kernels),
@@ -469,6 +475,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
 
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE_G1};
 
     uint32_t input_offset = 0;
     uint32_t weight_offset = 0;
@@ -477,6 +484,10 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
         const CoreCoord& core = cores[i];
 
         uint32_t local_num_blocks = i < g1_numcores ? num_blocks_per_core_group_1 : num_blocks_per_core_group_2;
+        if (!use_chunked_processing) {
+            AddRuntimeArgsForNode(
+                compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", local_num_blocks}});
+        }
 
         // Reader
         {
@@ -513,6 +524,9 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
     run_args.kernel_run_args.push_back(std::move(reader_run_args));
     if (!output_sharded) {
         run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    }
+    if (!use_chunked_processing) {
+        run_args.kernel_run_args.push_back(std::move(compute_run_args));
     }
     run_args.tensor_args.emplace(INPUT_PARAM, input_mesh_tensor);
     run_args.tensor_args.emplace(WEIGHTS_PARAM, weights_mesh_tensor);
