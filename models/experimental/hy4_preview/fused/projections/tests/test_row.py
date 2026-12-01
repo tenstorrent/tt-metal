@@ -36,7 +36,7 @@ from models.experimental.hy4_preview.fused.projections.tests.test_interface impo
 COLUMN = int(os.environ.get("HY4_ROW_COLUMN", "2"))
 MESH_ROWS, MESH_COLS = 8, 4
 HUB = (3, 3)
-RECT_TODAY, RECT_SHARED, RECT_FULL = (0, 0, 3, 3), (0, 0, 4, 4), (0, 0, 4, 9)
+RECT_TODAY, RECT_SHARED, RECT_FULL = (0, 0, 3, 3), (0, 0, 3, 6), (0, 0, 4, 9)
 # HY4_ROW_RECT=x0,y0,x1,y1: another rectangle for the shared layer's row group (it must hold the hub and 24 units)
 if os.environ.get("HY4_ROW_RECT"):
     RECT_SHARED = tuple(int(v) for v in os.environ["HY4_ROW_RECT"].split(","))

@@ -165,7 +165,9 @@ ST_XA1 = 0xE2 << 24  # the fan-out's status code (attn_xa_fan.cpp)
 # The hub's 8 slots, as its units write them: a range of the pre hub core's arena copy behind its arm cell (scratch
 # in P1 as everywhere: P2 keeps only its final partial at the arena's head on this core). The sender's staging of
 # the op: behind X3's staging (P2's staging slots and the MLP half's stage-2 landing are other programs' scratch).
-PRE_ROW_RECT_SHARED, PRE_ROW_RECT_FULL = ((0, 0), (4, 4)), ((0, 0), (4, 9))
+# (the shared group's rectangle is 4 wide: on one chip the hub's release leaves 4.2 us after its start in
+# (0, 0) .. (3, 6) against 5.4 in (0, 0) .. (4, 4) and 3.4 in today's (0, 0) .. (3, 3); the launch is the same)
+PRE_ROW_RECT_SHARED, PRE_ROW_RECT_FULL = ((0, 0), (3, 6)), ((0, 0), (4, 9))
 # (HY4_P1_QA_ROW_RECT=x0,y0,x1,y1: another rectangle for the shared layers' row group)
 if os.environ.get("HY4_P1_QA_ROW_RECT"):
     _r = [int(v) for v in os.environ["HY4_P1_QA_ROW_RECT"].split(",")]
