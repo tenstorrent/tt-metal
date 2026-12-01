@@ -1,12 +1,5 @@
 name: "LLK Quasar ttsim metal tests"
 
-# Runs unit_tests_llk (the unit_tests_llk group of quasar_regression_tests.yaml) on the
-# Quasar ttsim pinned in tt_metal/ttsim-version, in 4 parallel shards.
-# Each run shuffles the test order with a new seed (shown in the summary and Slack; pass it
-# as the seed input to repeat it). A test that fails after earlier tests but passes alone
-# means leaked state, and fails the run.
-# Triggers: manual, and nightly at 03:00 UTC (which also posts to Slack).
-
 on:
   workflow_dispatch:
     inputs:
@@ -30,21 +23,15 @@ on:
         type: string
         default: ""
   schedule:
+    # Run every night at 3AM UTC
     - cron: "0 3 * * *"
 
 permissions:
   contents: read
-  # build-artifact.yaml pushes Docker image tags that do not exist yet.
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
-
-env:
-  # .github/sku_config.yaml maps this SKU to libttsim_qsr.so; setup-ttsim reads it from there.
-  TTSIM_SKU: sim_quasar
-  TTSIM_LIB: libttsim_qsr.so
 
 jobs:
   check-harbor:
@@ -55,7 +42,7 @@ jobs:
     uses: ./.github/workflows/build-artifact.yaml
     permissions:
       contents: read
-      packages: read
+      packages: write  # build-artifact.yaml pushes missing image tags
     secrets: inherit
     with:
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
@@ -63,134 +50,24 @@ jobs:
       build-inplace-wheel: true
       platform: "Ubuntu 22.04"
 
-  fetch-ttsim:
-    runs-on: ubuntu-slim
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout fetch-ttsim action and pinned ttsim version
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
-        timeout-minutes: 20
-        with:
-          sparse-checkout: |
-            .github/actions/fetch-ttsim
-            tt_metal/ttsim-version
-          sparse-checkout-cone-mode: false
-      - name: ⬇️  Fetch ttsim
-        uses: ./.github/actions/fetch-ttsim
-        timeout-minutes: 10
-        with:
-          lib: ${{ env.TTSIM_LIB }}
-
   unit-tests-llk:
-    name: "unit_tests_llk (Quasar ttsim, 4 shards)"
-    needs: [build-artifact, fetch-ttsim]
-    # Same runner as the sim_quasar SKU in .github/sku_config.yaml. GitHub-hosted, so the
-    # image must be the canonical (non-Harbor) ci-test tag.
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    outputs:
-      seed: ${{ steps.seed.outputs.seed }}
-      passed-alone: ${{ steps.summary.outputs.passed-alone }}
-    container:
-      image: ${{ needs.build-artifact.outputs.ci-test-docker-image || 'docker-image-unresolved!' }}
-      env:
-        TT_METAL_HOME: /work
-        ARCH_NAME: quasar
-        PYTHONPATH: /work
-        LD_LIBRARY_PATH: /work/build/lib
-        LOGURU_LEVEL: INFO
-      volumes:
-        - ${{ github.workspace }}/docker-job:/work
-      options: --label runner-mode=sim
-    defaults:
-      run:
-        shell: bash
-        working-directory: /work
-    steps:
-      - name: 🧬 Checkout Repository
-        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
-        timeout-minutes: 20
-        with:
-          submodules: recursive
-          path: docker-job
-      - name: ⬇️  Setup Job
-        uses: ./docker-job/.github/actions/setup-job
-        timeout-minutes: 10
-        with:
-          build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
-          wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-          enable-llk-asserts: ${{ inputs.enable-llk-asserts || false }}
-      # Exports TT_METAL_SIMULATOR and TT_METAL_SLOW_DISPATCH_MODE=1.
-      - name: ⬇️  Setup TTSim
-        uses: ./docker-job/.github/actions/setup-ttsim
-        timeout-minutes: 5
-        with:
-          sku: ${{ env.TTSIM_SKU }}
-      # Picked here so the seed is known even if the runner dies early.
-      - name: Pick test order seed
-        id: seed
-        env:
-          INPUT_SEED: ${{ inputs.seed }}
-        run: |
-          seed="${INPUT_SEED:-$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))}"
-          echo "Test order seed: $seed"
-          echo "seed=$seed" >> "$GITHUB_OUTPUT"
-      - name: Run unit_tests_llk on ttsim
-        timeout-minutes: 90
-        env:
-          SEED: ${{ steps.seed.outputs.seed }}
-        run: |
-          set -euo pipefail
-          mkdir -p generated/test_logs
-          tests/scripts/quasar/run_quasar_regression.sh \
-            --ttsim \
-            --jobs 4 \
-            --seed "$SEED" \
-            --group unit_tests_llk \
-            --build-dir /work/build \
-            --log-dir /work/generated/test_logs/quasar_ttsim \
-            2>&1 | tee generated/test_logs/run_quasar_regression.log
-      - name: Summarize results
-        id: summary
-        if: ${{ !cancelled() }}
-        env:
-          SEED: ${{ steps.seed.outputs.seed }}
-        run: |
-          log=generated/test_logs/run_quasar_regression.log
-          passed_alone="$(sed -n 's/^  PASSED ALONE: \([0-9]*\).*/\1/p' "$log" 2>/dev/null | tail -n 1)"
-          echo "passed-alone=${passed_alone:-0}" >> "$GITHUB_OUTPUT"
-          {
-            echo "## unit_tests_llk on Quasar ttsim ($(tr -d '[:space:]' < tt_metal/ttsim-version))"
-            echo ""
-            echo "Test order seed: \`$SEED\` (run the workflow with this seed to repeat the order)"
-            echo ""
-            echo '```'
-            if [[ -f "$log" ]] && grep -q 'REGRESSION SUMMARY' "$log"; then
-              # The runner ends with a per-test PASS/FAIL/SKIP list and the totals.
-              sed -n '/REGRESSION SUMMARY/,$p' "$log"
-            else
-              echo "No summary: the runner did not finish. See the job log."
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload logs
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: quasar-ttsim-unit-tests-llk-logs
-          # Host-side path of the container's /work/generated/test_logs.
-          path: ${{ github.workspace }}/docker-job/generated/test_logs/
-          if-no-files-found: warn
-      - uses: tenstorrent/tt-metal/.github/actions/cleanup@main
-        if: always()
+    name: "unit_tests_llk"
+    needs: build-artifact
+    uses: ./.github/workflows/llk-quasar-ttsim-metal-tests-impl.yaml
+    secrets: inherit
+    with:
+      # sim_quasar runs on GitHub-hosted runners, which need the non-Harbor image.
+      docker-image: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
+      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
+      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
+      enable-llk-asserts: ${{ inputs.enable-llk-asserts || false }}
+      seed: ${{ inputs.seed }}
 
   report-status:
     name: "Report status"
     runs-on: ubuntu-slim
-    # Nightly only: manual runs are usually debugging.
     if: ${{ always() && github.event_name == 'schedule' }}
-    needs: unit-tests-llk
+    needs: [build-artifact, unit-tests-llk]
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -198,7 +75,6 @@ jobs:
         with:
           sparse-checkout: .github/actions/report-failure
           fetch-depth: 1
-      # One line for the action's message, which joins its lines with literal \n.
       - name: Build message details
         id: details
         shell: bash
@@ -218,5 +94,6 @@ jobs:
           test_name: "LLK Quasar ttsim metal tests"
           slack_bot_token: ${{ secrets.LLK_SLACK_REPORTING_BOT_TOKEN }}
           slack_channel_id: ${{ secrets.LLK_CI_STATUS_CHANNEL_ID }}
-          status: ${{ needs.unit-tests-llk.result }}
+          # A failed build skips the tests; report it as a failure.
+          status: ${{ needs.build-artifact.result == 'success' && needs.unit-tests-llk.result || 'failure' }}
           details: ${{ steps.details.outputs.text }}

@@ -1128,7 +1128,7 @@ run_gtest_ttsim_resumable() {
     local -a extra_args=("$@")
     local binary="$BUILD_DIR/test/tt_metal/$group"
     local -a started=()
-    local part=0 retries=0 rc hung filter out line current n_in_part reason
+    local part=0 retries=0 rc hung filter out line current n_in_part part_failed reason
     local retry_out retry_status retry_detail
     local inv_passed=0 inv_failed=0 inv_skipped=0
     local tmp_out="" tmp_retry=""
@@ -1161,11 +1161,13 @@ run_gtest_ttsim_resumable() {
         # Only the running test's result line counts, not gtest's closing failure list.
         current=""
         n_in_part=0
+        part_failed=0
         while IFS= read -r line; do
             if [[ "$line" =~ ^\[\ RUN\ +\]\ ([^ ]+) ]]; then
                 if [[ -n "$current" ]]; then
                     record_ttsim_result FAIL "[$config] $group $current" "no result before the next test started"
                     inv_failed=$((inv_failed + 1))
+                    part_failed=$((part_failed + 1))
                 fi
                 current="${BASH_REMATCH[1]}"
                 started+=("$current")
@@ -1173,7 +1175,8 @@ run_gtest_ttsim_resumable() {
             elif [[ -n "$current" && "$line" =~ $result_re ]] && [[ "${BASH_REMATCH[2]}" == "$current" ]]; then
                 case "${BASH_REMATCH[1]}" in
                     OK)      record_ttsim_result PASS "[$config] $group $current" "${BASH_REMATCH[4]:-?}"; inv_passed=$((inv_passed + 1)) ;;
-                    FAILED)  record_ttsim_result FAIL "[$config] $group $current" "${BASH_REMATCH[4]:-?}"; inv_failed=$((inv_failed + 1)) ;;
+                    FAILED)  record_ttsim_result FAIL "[$config] $group $current" "${BASH_REMATCH[4]:-?}"
+                             inv_failed=$((inv_failed + 1)); part_failed=$((part_failed + 1)) ;;
                     SKIPPED) record_ttsim_result SKIP "[$config] $group $current" "${BASH_REMATCH[4]:-?}"; inv_skipped=$((inv_skipped + 1)) ;;
                 esac
                 current=""
@@ -1182,9 +1185,13 @@ run_gtest_ttsim_resumable() {
 
         [[ $rc -eq 0 ]] && break
         if [[ -z "$current" ]]; then
-            # Normal test failures are already recorded; exiting before any test is a setup failure.
-            if [[ $((inv_passed + inv_failed + inv_skipped)) -eq 0 ]]; then
-                record_ttsim_result FAIL "$label" "process exited with status $rc before any test ran"
+            # Exit 1 after a failed test of this process is gtest's normal failure exit. Any
+            # other exit outside a test (setup, teardown, a hang between tests) fails on its own.
+            if [[ $n_in_part -eq 0 ]]; then
+                record_ttsim_result FAIL "$label" "before any test ran: $(ttsim_abort_reason "$out" "$rc" "$hung")"
+                inv_failed=$((inv_failed + 1))
+            elif [[ $rc -ne 1 || $hung -eq 1 || $part_failed -eq 0 ]]; then
+                record_ttsim_result FAIL "$label" "after its last test: $(ttsim_abort_reason "$out" "$rc" "$hung")"
                 inv_failed=$((inv_failed + 1))
             fi
             break
@@ -1772,7 +1779,8 @@ merge_shard_results() {
     echo ""
     for ((k = 1; k <= JOBS; k++)); do
         rc="$(cat "$shard_root/shard$k/rc" 2>/dev/null || echo "?")"
-        elapsed="$(grep -oE 'ELAPSED: .*' "$shard_root/shard$k/run.log" | tail -n 1 | cut -d' ' -f2)"
+        # Optional: a shard that died early has no summary, and is reported below.
+        elapsed="$(grep -oE 'ELAPSED: .*' "$shard_root/shard$k/run.log" 2>/dev/null | tail -n 1 | cut -d' ' -f2 || true)"
         echo "[shard $k] finished: exit status $rc${elapsed:+, $elapsed}"
         if [[ -f "$shard_root/shard$k/results.txt" ]]; then
             while IFS= read -r line; do
