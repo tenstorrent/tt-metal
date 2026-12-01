@@ -179,16 +179,14 @@ def _run_pytest_graph_report_fixture(request) -> Generator[None, None, None]:
                 # comparison_records.json and opening db.sqlite at once. Collective: every rank takes part in the
                 # allgather and the barrier, with or without records of its own, and even when its write fails.
                 write_error = None
-                wrote = False
+                written = None
                 try:
-                    if ttnn.graph.has_comparison_records():
-                        ttnn.graph.flush_comparison_records_to_db(report_path, rank=rank, world_size=world_size)
-                        wrote = True
-                except Exception as e:
+                    written = ttnn.graph.flush_comparison_records_to_db(report_path, rank=rank, world_size=world_size)
+                except BaseException as e:  # Even KeyboardInterrupt: skipping the allgather would hang the others.
                     write_error = e
                 # Also the barrier that puts every rank's file in place before rank 0 reads it. Rank 0 reads only the
                 # files ranks say they wrote, by name: a listing of a directory shared by several hosts can be stale.
-                wrote_by_rank = ttnn.distributed_context_allgather_int(1 if wrote else 0)
+                wrote_by_rank = ttnn.distributed_context_allgather_int(0 if written is None else 1)
                 try:
                     if rank == 0:
                         try:
@@ -205,8 +203,8 @@ def _run_pytest_graph_report_fixture(request) -> Generator[None, None, None]:
                     ttnn.distributed_context_barrier()
                 if write_error is not None:
                     raise write_error
-            elif enable_comparison_mode and ttnn.graph.has_comparison_records():
-                ttnn.graph.flush_comparison_records_to_db(report_path)
+            elif enable_comparison_mode:
+                ttnn.graph.flush_comparison_records_to_db(report_path, rank=rank, world_size=world_size)
         finally:
             # Also when rank 0's import raised: tracing left on would leak into later tests, and the config is still
             # worth having next to the captures a failed import leaves in place.
@@ -356,10 +354,12 @@ def rank_comparison_records_name(rank: int, world_size: int) -> str:
     return f"comparison_records{_rank_file_suffix(rank, world_size)}.json"
 
 
-def write_comparison_records(db_path: Union[str, Path], records_by_rank: list) -> None:
-    """Add comparison-mode records to the database at ``db_path``, creating it if needed: ``records_by_rank`` is a list
-    of ``(rank, records)``, each ``records`` as ``ttnn.graph`` keeps them. Both ``ttnn.graph.flush_comparison_records_to_db``
-    on a single process and ``import_rank_comparison_records`` on a multi-rank run write through this."""
+def write_comparison_records(db_path: Union[str, Path], records_by_rank: list[tuple[int, dict]]) -> None:
+    """Add comparison-mode records to the database at ``db_path``, creating it if needed, in one transaction.
+
+    ``records_by_rank`` is a list of ``(rank, records)``, each ``records`` as ``ttnn.graph`` keeps them. Both
+    ``ttnn.graph.flush_comparison_records_to_db`` on a single process and ``import_rank_comparison_records`` on a
+    multi-rank run write through this."""
     conn = sqlite3.connect(db_path)
     try:
         cursor = conn.cursor()
@@ -375,7 +375,7 @@ def write_comparison_records(db_path: Union[str, Path], records_by_rank: list) -
 def import_rank_comparison_records(
     report_dir: Union[str, Path],
     world_size: int,
-    ranks: Optional[list] = None,
+    ranks: Optional[list[int]] = None,
     db_name: str = "db.sqlite",
 ) -> Path:
     """Merge the ranks' comparison-only records (``comparison_records_<r>_of_<world_size>.json``) into ``db_name``.
@@ -389,10 +389,12 @@ def import_rank_comparison_records(
     whose file exists is merged. Files are opened by name rather than found by listing the directory: on a filesystem
     shared by several hosts, such as NFS, a listing can be cached and miss a file another host has just written.
 
-    A file that is missing or can't be read is skipped, the other ranks' records are still merged, and ``ValueError``
-    names the skipped files afterwards; their records are lost. The files are removed once read, also when the merge
-    fails: a rank with no records writes no file, so a file left behind would be merged again by the next flush into
-    the same directory (as when tests share a report_name).
+    A file that is missing or can't be read is skipped and removed, the other ranks' records are still merged, and
+    ``ValueError`` names the skipped files afterwards; their records are lost. The files merged are removed, so the
+    next flush into the same directory (as when tests share a report_name) starts without them. When writing the
+    database fails (locked, full disk, a row it already holds), nothing is added and the files are kept, since they are
+    then the only copy of the records: the error is logged with their names and raised. A kept file is read again only
+    by a call without ``ranks``; the next flush of that rank replaces it.
     """
     report_dir = Path(report_dir)
     db_path = report_dir / db_name
@@ -403,21 +405,27 @@ def import_rank_comparison_records(
     }
     records_by_rank = []
     skipped = []
-    try:
-        for rank, path in sorted(paths.items()):
-            try:
-                with open(path, "r") as f:
-                    records_by_rank.append((rank, json.load(f)))
-            except FileNotFoundError:
-                if expected:
-                    skipped.append(f"{path.name} (missing)")
-            except (OSError, ValueError) as e:
-                skipped.append(f"{path.name} ({e})")
-        if records_by_rank:
+    for rank, path in sorted(paths.items()):
+        try:
+            with open(path, "r") as f:
+                records_by_rank.append((rank, json.load(f)))
+        except FileNotFoundError:
+            if expected:
+                skipped.append(f"{path.name} (missing)")
+        except (OSError, ValueError) as e:
+            skipped.append(f"{path.name} ({e})")
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+    if records_by_rank:
+        try:
             write_comparison_records(db_path, records_by_rank)
-    finally:
-        for path in paths.values():
-            path.unlink(missing_ok=True)
+        except Exception:
+            kept = ", ".join(paths[rank].name for rank, _ in records_by_rank)
+            logger.error(f"Merging comparison records into {db_path} failed; their files are kept: {kept}")
+            raise
+        for rank, _ in records_by_rank:
+            with contextlib.suppress(OSError):
+                paths[rank].unlink(missing_ok=True)
     if skipped:
         raise ValueError(
             f"Comparison records of {len(skipped)} rank(s) were not merged into {db_path}: {', '.join(skipped)}"
