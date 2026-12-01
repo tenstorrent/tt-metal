@@ -40,9 +40,6 @@ static_assert(kPlanTableSummaryOff + kPlanTableSummaryWords <= kPlanTableBitmapO
 // there.
 // ---------------------------------------------------------------------------------------------------------------------
 
-// stripe_chunk at most 512 rows: a block's bitmap words fit one 64 B DRAM read.
-constexpr uint32_t kMaxStripeChunk = 512;
-
 // ---------------------------------------------------------------------------------------------------------------------
 // Plan: the sparse_kv_plan program (overview in kernels/sparse_kv_plan.cpp).
 // ---------------------------------------------------------------------------------------------------------------------

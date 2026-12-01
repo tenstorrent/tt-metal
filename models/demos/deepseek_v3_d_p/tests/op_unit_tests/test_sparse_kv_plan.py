@@ -16,20 +16,24 @@ from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
     merge_device_mismatch_markers,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import glm_1m_topk
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 
 SENTINEL = 0xFFFFFFFF
 # plan_table (sparse_kv_plan_constants.hpp)
 ACTIVE_BLOCKS, SPLIT_BLOCK, HAS_SPLIT, HAS_SUMMARY, SUMMARY_MAGIC = 3, 4, 7, 10, 0x53554D31
 SUMMARY_OFF, SUMMARY_WORDS, BITMAP_OFF = 96, 32, 128
-# Real GLM-5.3 top-k for the last 5120-token chunk of a 1,044,480-token prompt.
-ROWS, TOPK, SC = 160, 2048, 160
+# The box's every chip (Galaxy, LoudBox or QuietBox) and its share of a GLM-5.3 5120-token chunk, which is also the
+# cache's block (stripe chunk). The real top-k is the last chunk of a 1,044,480-token prompt.
+MESH = {32: (8, 4), 8: (2, 4), 4: (2, 2)}.get(detect_num_devices(), (8, 4))
+ROWS = SC = 5120 // (MESH[0] * MESH[1])
+TOPK = 2048
 
 
 def _reference(idx, n, sc, max_rows, split):
     """One chip's plan from its indices [rows, topk] (SENTINEL masked) and chunk start (None: no split): (compact
     indices, rank pages [1 + active blocks, page words], slots: per owner its written words)."""
     wpb = sc // 32
-    page_words = max(2 * wpb, 32)
+    page_words = -(-max(2 * wpb, 32) // 16) * 16  # (whole 64 B)
     need = np.zeros(max_rows, dtype=bool)
     valid = idx < max_rows  # (the sentinel, and a row past the cache, plan nothing and rewrite to the sentinel)
     need[idx[valid]] = True
@@ -86,13 +90,13 @@ _FABRIC = pytest.mark.parametrize(
     "device_params",
     [
         {
-            "fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+            "fabric_config": ttnn.FabricConfig.FABRIC_2D,
             "reliability_mode": ttnn.FabricReliabilityMode.RELAXED_INIT,
         }
     ],
     indirect=True,
 )
-_GALAXY = pytest.mark.parametrize("mesh_device", [(8, 4)], ids=["8x4"], indirect=True)
+_BOX = pytest.mark.parametrize("mesh_device", [MESH], ids=[f"{MESH[0]}x{MESH[1]}"], indirect=True)
 
 
 def _device_indices(mesh_device, idx):
@@ -124,7 +128,7 @@ def _per_chip(t):
 
 
 @_FABRIC
-@_GALAXY
+@_BOX
 @pytest.mark.parametrize(
     "max_rows, prefix",
     [
@@ -216,7 +220,7 @@ def _mask(mesh_device, written):
 
 
 @_FABRIC
-@_GALAXY
+@_BOX
 def test_sparse_kv_plan_determinism(mesh_device):
     """The plan, repeated on the same 1M-row indices, writes its outputs bit-identically. Compared on device; only the
     words the plan writes count (each slot's header, summary and active bitmap words; the active rank pages)."""

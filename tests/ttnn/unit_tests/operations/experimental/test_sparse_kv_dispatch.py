@@ -26,6 +26,7 @@ from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grids
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, moe_fabric_payload_size
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
@@ -51,11 +52,22 @@ _FABRICS = {
     "mesh_2d": ttnn.FabricConfig.FABRIC_2D,
 }
 
-# The whole Galaxy, or the 4x4 carve (run_subtorus_4x4_tests.sh narrows the Galaxy to it and selects the xy4 rows);
-# each skips on the other.
+# The whole Galaxy, the 4x4 carve (run_subtorus_4x4_tests.sh narrows the Galaxy to it and selects the xy4 rows), a
+# LoudBox or a QuietBox; each skips on the others.
 _MESHES = pytest.mark.parametrize(
-    "mesh_device", [pytest.param((8, 4), id="8x4"), pytest.param((4, 4), id="xy4")], indirect=True
+    "mesh_device",
+    [
+        pytest.param((8, 4), id="8x4"),
+        pytest.param((4, 4), id="xy4"),
+        pytest.param((2, 4), id="2x4"),
+        pytest.param((4, 2), id="4x2"),
+        pytest.param((2, 2), id="2x2"),
+    ],
+    indirect=True,
 )
+# The mesh of the box's every chip, on the 2D fabric every box has, for the tests that run once a box.
+_BOX_MESH = {32: (8, 4), 8: (2, 4), 4: (2, 2)}.get(detect_num_devices(), (8, 4))
+_BOX_FABRIC = {**_TORUS_XY, "fabric_config": ttnn.FabricConfig.FABRIC_2D}
 
 
 def _fabric_params(name):
@@ -635,8 +647,8 @@ def test_dispatch_after_reshape(mesh_device, expect_error):
 
 
 @run_for_blackhole()
-@pytest.mark.parametrize("device_params", [_TORUS_XY], indirect=True)
-@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [_BOX_FABRIC], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_BOX_MESH], indirect=True)
 def test_dispatch_rejects(mesh_device, expect_error):
     """Each case changes one argument of a valid sparse_kv_plan or sparse_kv_dispatch call: the op must refuse it on the
     host with its check's message, so a weakened check fails here rather than sending wrong rows."""
@@ -794,8 +806,9 @@ def test_dispatch_ring_ring_4x4_perf(mesh_device, source):
 
 # Tiers (test_dispatch_tier's smoke / full): the cases of one fabric in one mesh open, cheapest first. smoke: the
 # model's paths (PREFIX routed + record, REST replayed as one program on the model grid; replay with SP on axis 1),
-# determinism, and one fabric with a line axis; full: every exact / parts / patterns / traced / determinism case on
-# torus XY, and the model paths, a bf16 exact case and the routing patterns on the others.
+# determinism, one fabric with a line axis, and the 2D mesh fabric every box (Galaxy, LoudBox, QuietBox) has; full:
+# every exact / parts / patterns / traced / determinism case on torus XY, and the model paths, a bf16 exact case and the
+# routing patterns on the others.
 _SMOKE = {
     "torus_xy": [
         ("parts", dict(split_slabs=3, replay="replay_model", slabs=8, sp_axis=0)),
@@ -804,7 +817,7 @@ _SMOKE = {
         ("determinism", dict(source="dense")),
         ("determinism", dict(source="routing_ties")),
     ],
-    "torus_x": [("parts", dict(split_slabs=3, replay="replay_model", slabs=8, sp_axis=0))],
+    **{f: [("parts", dict(split_slabs=3, replay="replay_model", slabs=8, sp_axis=0))] for f in ("torus_x", "mesh_2d")},
 }
 _FULL = {
     "torus_xy": [("exact", dict(kv_fmt=f, slabs=s, picks=p)) for f in ("fp8", "bf16") for s, p in ((4, 300), (8, 2048))]

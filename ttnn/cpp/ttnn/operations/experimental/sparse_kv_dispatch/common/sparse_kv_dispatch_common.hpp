@@ -22,9 +22,10 @@ uint32_t inbox_slot_bytes(uint32_t max_rows, uint32_t stripe_chunk, uint32_t num
 
 // sparse_kv_plan's rank table (the dispatch's landing): page 0 the owners' compact-buffer run bases, then one page a
 // block: each bitmap word's rank within its owner's run, then the words. Row g lands at page
-// run_base[owner] + rank[word] + popcount(bits below g). A page: max(2 x words a block, kPlanTableMaxDevices) uint32.
+// run_base[owner] + rank[word] + popcount(bits below g). A page: max(2 x words a block, kPlanTableMaxDevices) uint32,
+// in whole 64 B (the DRAM page alignment, so the page is exactly the buffer's).
 inline uint32_t rank_table_page_words(uint32_t stripe_chunk) {
-    return std::max(2 * stripe_chunk / kPlanTableRowsPerWord, kPlanTableMaxDevices);
+    return (std::max(2 * stripe_chunk / kPlanTableRowsPerWord, kPlanTableMaxDevices) + 15) / 16 * 16;
 }
 
 // A direction a chip sends in: the fabric's eth_chan_directions value for it, the neighbour that way, and the fabric
@@ -79,7 +80,7 @@ struct PlanTableLayout {
 };
 
 // Shared by the plan and the dispatch, which must be built with the same stripe_chunk and max_rows: a positive
-// multiple of 32 up to kMaxStripeChunk, max_rows a positive multiple of it. validate_stripe_chunk raises otherwise.
+// multiple of 32, max_rows a positive multiple of it. validate_stripe_chunk raises otherwise.
 bool stripe_chunk_ok(uint32_t stripe_chunk, uint32_t max_rows);
 void validate_stripe_chunk(uint32_t stripe_chunk, uint32_t max_rows);
 

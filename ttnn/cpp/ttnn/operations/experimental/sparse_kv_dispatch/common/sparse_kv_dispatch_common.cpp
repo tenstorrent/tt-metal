@@ -24,16 +24,14 @@
 namespace ttnn::operations::experimental::sparse_kv_dispatch {
 
 bool stripe_chunk_ok(uint32_t stripe_chunk, uint32_t max_rows) {
-    return stripe_chunk > 0 && stripe_chunk % 32 == 0 && stripe_chunk <= kMaxStripeChunk && max_rows > 0 &&
-           max_rows % stripe_chunk == 0;
+    return stripe_chunk > 0 && stripe_chunk % 32 == 0 && max_rows > 0 && max_rows % stripe_chunk == 0;
 }
 
 void validate_stripe_chunk(uint32_t stripe_chunk, uint32_t max_rows) {
     TT_FATAL(
-        stripe_chunk > 0 && stripe_chunk % 32 == 0 && stripe_chunk <= kMaxStripeChunk,
-        "sparse KV dispatch stripe_chunk {} must be a positive multiple of 32, at most {}",
-        stripe_chunk,
-        kMaxStripeChunk);
+        stripe_chunk > 0 && stripe_chunk % 32 == 0,
+        "sparse KV dispatch stripe_chunk {} must be a positive multiple of 32",
+        stripe_chunk);
     TT_FATAL(
         max_rows > 0 && max_rows % stripe_chunk == 0,
         "sparse KV dispatch max_rows {} must be a positive multiple of stripe_chunk {}",
