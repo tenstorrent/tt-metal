@@ -29,12 +29,11 @@ namespace kernel_index {
 enum : uint32_t { READER, WRITER, COMPUTE, TX_READER, TX_WRITER, COUNT };
 }  // namespace kernel_index
 
-// Worker table word: head_start | num_heads << 8 | (reader: per-bank NoC 1 mask, writer: NoC) << 16.
+// Worker table word: head_start | num_heads << 8.
 namespace table_word {
 constexpr uint32_t HEAD_START_SHIFT = 0;
 constexpr uint32_t NUM_HEADS_SHIFT = 8;
 constexpr uint32_t FIELD_MASK = 0xFF;
-constexpr uint32_t NOC_SHIFT = 16;  // reader: 16-bit NoC 1 bank mask; writer: NoC bit
 }  // namespace table_word
 
 // ---------------- worker reader ----------------
