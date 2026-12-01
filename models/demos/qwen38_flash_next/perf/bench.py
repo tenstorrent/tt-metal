@@ -234,6 +234,18 @@ def memory(mesh):
 GENERATION_CONFIG_SAMPLING = UserParams(temperature=1.0, top_k=20, top_p=0.95)
 
 
+def _str_keys(obj):
+    """obj with every dict key that JSON cannot take (e.g. the start-up report's row-split step keys, tuples) as its
+    str()."""
+    if isinstance(obj, dict):
+        return {
+            k if isinstance(k, (str, int, float, bool)) or k is None else str(k): _str_keys(v) for k, v in obj.items()
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_str_keys(v) for v in obj]
+    return obj
+
+
 class Runner:
     def __init__(self, generator, osl, device_tokens=True, sampling=None):
         self.generator = generator
@@ -357,7 +369,7 @@ class Output:
         self.results = {"configs": []}
 
     def write_json(self, name, obj):
-        (self.path / name).write_text(json.dumps(obj, indent=2, default=str) + "\n")
+        (self.path / name).write_text(json.dumps(_str_keys(obj), indent=2, default=str) + "\n")
 
     def add(self, config):
         self.results["configs"].append(config)
