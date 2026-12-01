@@ -466,10 +466,16 @@ def parametrize(**kwargs: any):
 
     ids = [build_param_id(parameters, values) for values in parameter_values]
 
+    runtime_axes = tuple(sorted(_rt_names)) + tuple(
+        f"{name}[{index}]"
+        for name, indices in sorted(_combo_rt_indices.items())
+        for index in sorted(indices)
+    )
+
     def decorator(test_function):
         if compile_key_fn is not None:
             test_function = getattr(pytest.mark, RUNTIME_AXES_MARK)(
-                compile_key_fn=compile_key_fn
+                compile_key_fn=compile_key_fn, runtime_axes=runtime_axes
             )(test_function)
         return pytest.mark.parametrize(parameters_string, parameter_values, ids=ids)(
             test_function

@@ -21,7 +21,7 @@
     tests/ttnn/unit_tests/operations/data_movement/test_untilize_with_unpadding.py::test_untilize_with_unpadding_height_sharded
     tests/ttnn/unit_tests/operations/data_movement/test_untilize_with_unpadding.py::test_untilize_with_unpadding_rank_gt_4_uses_output_tensor_end
     tests/ttnn/unit_tests/operations/data_movement/test_untilize_with_unpadding.py::test_untilize_with_unpadding_block_per_node_cb_size
-    tests/ttnn/unit_tests/operations/data_movement/test_pad.py::test_pad
+    tests/ttnn/unit_tests/operations/data_movement/test_pad.py::test_pad_tile_2d
     tests/ttnn/unit_tests/operations/data_movement/test_fill_pad.py::test_fill_pad_complex_sharding
     tests/ttnn/unit_tests/operations/data_movement/test_concat.py::test_tiled_concat
     tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_permute_identity
@@ -242,7 +242,7 @@
   owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn misc ops group"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/debug tests/ttnn/unit_tests/operations/point_to_point tests/ttnn/unit_tests/operations/transformers -xv -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/debug tests/ttnn/unit_tests/operations/point_to_point tests/ttnn/unit_tests/operations/transformers tests/ttnn/unit_tests/operations/experimental/test_isin.py -xv -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 40

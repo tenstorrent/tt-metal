@@ -28,10 +28,12 @@ from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
 )
 
 from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
+    make_actual_start,
     qkv_to_device,
     qkv_device_inputs,
     qkv_reference,
 )
+from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import to_device
 
 pytestmark = [
     run_for_blackhole(),
@@ -990,3 +992,34 @@ def test_qkv_causal_conv1d_silu_tiled_input(
     # One rank: the carry is the last three tokens.
     last_rows = inputs[:, -3:, :]
     assert_bit_identical(last_rows, decode_tail(ttnn.to_torch(carry), page_channels), name="replacement carry")
+
+
+def test_sp_payload_contracts(device, expect_error):
+    """Missing and stray SP payloads fail at the owning operation boundary."""
+    actual_start = make_actual_start(device, 32)
+    _, (input_tt, history, taps) = qkv_device_inputs(device, widths=(32, 32, 32), sequence=64, history_rows=3)
+    for kwargs in ({"actual_start": actual_start}, {"predecessor_carry": history}):
+        with expect_error(TypeError, "incompatible function arguments"):
+            ttnn.experimental.kda.qkv_causal_conv1d_silu(
+                input_tt,
+                history,
+                *taps,
+                32,
+                32,
+                32,
+                program_config=ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=96),
+                **kwargs,
+            )
+    wrong_history = to_device(torch.zeros(1, 6, 96), device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    with expect_error(RuntimeError, "history must be"):
+        ttnn.experimental.kda.qkv_causal_conv1d_silu(
+            input_tt,
+            wrong_history,
+            *taps,
+            32,
+            32,
+            32,
+            program_config=ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=96),
+            actual_start=actual_start,
+            predecessor_carry=wrong_history,
+        )
