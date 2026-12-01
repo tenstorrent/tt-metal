@@ -52,12 +52,14 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
     // Quasar's single NoC charges the full read latency at every barrier and its DM harts are issue-bound on
     // 2 KB transfers, so there one barrier covers a batch of tiles and the ring holds two batches. The batch
     // bookkeeping costs a few dozen DM instructions, so the program takes the batched path only when its busiest
-    // core holds 8 or more tiles; a core below that then runs one short batch. The batch is at most 32 tiles, so
-    // the reads in flight behind one barrier stay a fixed count rather than growing with the tensor. The batched
-    // kernels sync the ring explicitly, which needs implicit sync off. WH/BH always keep the one-tile path, which
-    // leaves their kernels and build inputs unchanged.
+    // core holds 8 or more tiles; a core below that then runs one short batch. The batch is at most 32 KB of tiles
+    // (16 bfloat16 tiles, 8 float32 tiles), so the bytes in flight behind one barrier stay fixed rather than growing
+    // with the tensor or the element size: a DRAM tensor is read and written through the same DRAM links, and
+    // larger bursts of one kind hold the other back. The batched kernels sync the ring explicitly, which needs
+    // implicit sync off. WH/BH always keep the one-tile path, which leaves their kernels and build inputs unchanged.
     constexpr uint32_t min_tiles_per_core_to_batch = 8;
-    constexpr uint32_t max_tiles_per_batch = 32;
+    constexpr uint32_t max_batch_bytes = 32 * 1024;
+    const uint32_t max_tiles_per_batch = std::max<uint32_t>(max_batch_bytes / single_tile_size, 1);
     const uint32_t max_tiles_per_core = std::max(num_tiles_per_core_group_1, num_tiles_per_core_group_2);
     const bool batch_tiles = device->arch() == tt::ARCH::QUASAR && max_tiles_per_core >= min_tiles_per_core_to_batch;
     const uint32_t tiles_per_batch = batch_tiles ? std::min(max_tiles_per_core, max_tiles_per_batch) : 1;
