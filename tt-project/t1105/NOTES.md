@@ -93,7 +93,7 @@ my worktree renders from: no re-render, the table names it as the landed sha. It
   bicubic hedgehog clip beside the learned one. Done with `bic1105.py` from clips on record (no render): task #1102's
   one-request bicubic clip at 1024x768 and task #1101's two-call bicubic clip at 1344x768, each beside this task's
   learned clip (`pairs/*.bicubic-left.learned-right.mp4`); section BICUBIC BESIDE LEARNED in the table and the page.
-- Final table: `/home/smarton/fasth3/private/fine-noise/two-pass-seeds/TABLE.txt` (338 lines, written 15:20 PST), with
+- Final table: `/home/smarton/fasth3/private/fine-noise/two-pass-seeds/TABLE.txt` (338 lines, written 15:22 PST), with
   RULE.txt, README.txt, index.html, pairs/ (46 files), clips/, for-the-page/. Reports `report-cell-1344.txt`,
   `report-cell-1024.txt` regenerated with it.
 - 1344x768, P4-672-S2-learned: 8.43 s (fits 9.3 s); keeps the gain on hedgehog and alley, NOT on ex1 (5-seed mean

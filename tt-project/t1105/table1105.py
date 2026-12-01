@@ -561,7 +561,11 @@ def table():
             head.append(f"  {c.w}x768: {M.label(c.w, k)}: fits {'yes' if wd.get('fits') else 'NO'} ({c.times[k]['median']:.2f} s against {M.LIMIT[c.w]} s; dddd {c.times['d4']['median']:.2f} s); "
                         f"keeps the gain: {wd.get('keeps_word', 'not read')}; servable by the rule: {'yes (a proposal)' if wd.get('servable') else 'NO'}")
         else:
-            head.append(f"  {c.w}x768: stop condition, no arm qualifies ({c.ref.get('why', 'no reference measure yet')})")
+            why = (c.ref.get('why') or 'no reference measure yet').rstrip('.')
+            why = why[len('stop condition: '):] if why.lower().startswith('stop condition: ') else why
+            t = {k: v['median'] for k, v in c.times.items() if v}
+            ts = "; ".join(f"{M.label(c.w, k)} {v:.2f} s" for k, v in t.items())
+            head.append(f"  {c.w}x768: stop condition, no arm qualifies ({why}){f' [limit {M.LIMIT[c.w]} s; {ts}]' if ts else ''}")
     for w in (1344, 1024):
         if w not in [c.w for c in cells]:
             head.append(f"  {w}x768: not run yet")
