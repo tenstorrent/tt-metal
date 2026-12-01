@@ -65,7 +65,9 @@ inline __attribute__((__always_inline__)) void apply_mm_stagger(int operand) {
 
 // Wait for N tiles available in the incoming stream
 inline void llk_wait_tiles(int operand, std::int32_t num_tiles) {
+#if !defined(GLM_PROFILE_SDPA_SUMS)
     DeviceZoneScopedSumN1("CB-COMPUTE-WAIT-FRONT");
+#endif
     std::uint32_t input = operand;
 
     volatile tt_l1_ptr std::uint32_t* tiles_received_ptr = get_cb_tiles_received_ptr(operand);

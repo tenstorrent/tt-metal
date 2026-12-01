@@ -228,7 +228,8 @@ void kernel_main() {
                 for (uint32_t row_tile = 0; row_tile < Skt; ++row_tile) {
                     {
 #if GLM_PROFILE_ZONES
-                        DeviceZoneScopedSumN1("GLM-SDPA-K-wait-sum");
+                        // Only UNPACK executes this CB wait; other RISCs must not report a no-op timer.
+                        UNPACK(DeviceZoneScopedSumN1("GLM-SDPA-K-wait-sum");)
 #endif
                         k_rm_cb.wait_front(tt::constants::TILE_HEIGHT);
                     }

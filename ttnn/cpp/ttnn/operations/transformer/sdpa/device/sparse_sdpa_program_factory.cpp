@@ -496,6 +496,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             tt::tt_metal::KernelDescriptor k;
             k.kernel_source = std::string("ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/") + source;
             k.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+            // Reserve both accumulator slots for SDPA, including zone-off controls.
+            // Generic LLK CB sums otherwise overwrite the labels and mix unrelated waits.
+            k.defines.emplace_back("GLM_PROFILE_SDPA_SUMS", "1");
             if (const char* flag = std::getenv("GLM_PROFILE_ZONES"); flag && std::string_view(flag) == "1") {
                 k.defines.emplace_back("GLM_PROFILE_ZONES", "1");
             }
