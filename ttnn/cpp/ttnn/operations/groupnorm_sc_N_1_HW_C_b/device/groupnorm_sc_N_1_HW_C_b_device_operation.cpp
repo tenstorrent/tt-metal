@@ -31,7 +31,7 @@ bool is_sharded_layout(TensorMemoryLayout layout) {
 }
 
 // Python tag_shard_fit on the shard grid's bounding box: "none", "even", "ragged", "illegal" or "sparse".
-std::string shard_fit(
+std::string_view shard_fit(
     uint32_t rows, uint32_t C, uint32_t grid_x, uint32_t grid_y, bool tile, bool height, bool col_major) {
     const uint32_t hg = tile ? tt::constants::TILE_HEIGHT : 1u;
     const uint32_t wg = tile ? tt::constants::TILE_WIDTH : 8u;
@@ -196,7 +196,7 @@ GroupnormScN1HwCbParams check_support(
     if (placed) {
         const auto& spec = *in_mc.shard_spec();
         const auto bbox = spec.grid.bounding_box();
-        const std::string fit = shard_fit(
+        const std::string_view fit = shard_fit(
             N * HW,
             C,
             bbox.end_coord.x - bbox.start_coord.x + 1,
@@ -229,10 +229,13 @@ GroupnormScN1HwCbParams check_support(
         const bool block = mem_layout == TensorMemoryLayout::BLOCK_SHARDED;
         const auto aff_dtype = ref != nullptr ? std::optional<DataType>(ref->dtype()) : std::nullopt;
         const bool aff_tile = ref != nullptr && ref->layout() == Layout::TILE;
-        const std::string ml = fmt::format("{}", mem_layout);
+        // The message is formatted only when a cell refuses: a call that passes formats nothing.
         auto excluded = [&](std::string_view cell) {
             throw ExcludedCell(fmt::format(
-                "{}: unsupported combination (refinement candidate): {{'memory_layout': {}, {}}}", kOp, ml, cell));
+                "{}: unsupported combination (refinement candidate): {{'memory_layout': {}, {}}}",
+                kOp,
+                mem_layout,
+                cell));
         };
         const auto check_dtype = [&] {
             if (dtype == DataType::FLOAT32) {
