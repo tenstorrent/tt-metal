@@ -67,9 +67,16 @@ class V41HyperConnection(TtHyperConnection):
         self.mm_cfg = os.environ.get("V41_MHC_MM_CFG", "0") == "1"
         self.l1 = int(os.environ.get("V41_MHC_L1", "0") or 0)
         self._big_pcs: dict = {}
+        # pf1201 V41_MHC_SINKHORN_FUSED=1 (NOT byte-identical): the mixes tail (affine, sigmoid, comb softmax, Sinkhorn) as
+        # ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn (ssinghal / tt_mhc's fused op: FPU matmul / add / mul and
+        # SFPU recip -- different rounding from ours) + three one-hot matmuls putting its left-aligned outputs back at our
+        # row columns. Replaces the same tail as V41_MHC_FUSED_TAIL, so it wins over it (the FusedTail is then not built).
+        self.sinkhorn_fused = os.environ.get("V41_MHC_SINKHORN_FUSED", "0") == "1"
+        if self.sinkhorn_fused:
+            self._init_sinkhorn_fused(base, scale)
         self.fused_tail = None
         if (
-            os.environ.get("V41_MHC_FUSED_TAIL", "0") == "1"
+            os.environ.get("V41_MHC_FUSED_TAIL", "0") == "1" and not self.sinkhorn_fused
         ):  # WS2 lever D (mhc_fused_tail.py): the mixes tail as one program
             from .mhc_fused_tail import FusedTail
 
@@ -127,6 +134,52 @@ class V41HyperConnection(TtHyperConnection):
             X = X / (X @ h["R_AUG"])
             X = X / (X @ h["C_AUG"])
         return self._upload_rows(pre), self._upload_rows(post), self._upload_rows(X)
+
+    # ---- pf1201 V41_MHC_SINKHORN_FUSED: the tail as the fused deepseek_prefill op ----------------------------------------
+    def _init_sinkhorn_fused(self, base, scale):
+        """The op's constants, uploaded here (before any trace capture). ``SK_CONSTS`` [8, 32, 32] = tt_mhc.build_consts
+        (the op's host contract: SEL_pre / SEL_post / SEL_comb with scale[0..2] folded in, base_pre / base_post / base_comb,
+        the row- / column-sum matrices RB / CB). Its SEL rows are the mix row's columns 0..23 -- our layout [pre 0..3 |
+        post 4..7 | comb 8..23, i*4+j] is the reference's mixes order -- and rows 24..31 are zero, so the folded sum of
+        squares in our column 24 is ignored (as SV / BV = 0 make the eager tail ignore it). ``SK_PLACE``: one-hot [k, 32]
+        matrices mapping the op's left-aligned pre [S_l, 4] / post [S_l, 4] / comb [S_l, 16] to our columns 0..3 / 4..7 /
+        8..23 (every other column 0; no consumer reads them). Numerically transparent for the stacked consumers: they read
+        these rows through ``_select_cols`` (a one-hot fp32 matmul too), so the values they see are the same either way.
+        """
+        from types import SimpleNamespace
+
+        from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import build_consts
+
+        c = build_consts(SimpleNamespace(n=HC), scale.float(), base.float())
+        self.SK_CONSTS = self._const(c.reshape(8, M.ROW, M.ROW))
+
+        def place(width: int, first: int):
+            m = torch.zeros(1, 1, width, M.ROW)
+            for p in range(width):
+                m[0, 0, p, first + p] = 1.0
+            return self._const(m)
+
+        self.SK_PLACE = (place(HC, M.PRE0), place(HC, M.POST0), place(HC * HC, M.COMB0))
+
+    def _mixes_sinkhorn_fused(self, mix):
+        """``mix`` [1, 1, S_l, 32] fp32 (the norm-folded logit row) -> (pre, post, comb) rows [1, 1, S_l, 32] fp32 in our
+        column layout. Trace-safe: device ops only (no host read), fixed shapes, constants built in ``__init__``."""
+        S_l = int(mix.shape[2])
+        outs = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(
+            mix, self.SK_CONSTS, HC, self.sinkhorn_iters, self.hc_eps
+        )
+        ttnn.deallocate(mix)
+        rows = []
+        for t, sel in zip(outs, self.SK_PLACE):
+            t4 = ttnn.reshape(t, [1, 1, S_l, int(t.shape[-1])])  # the op emits rank 2 [S_l, k]; a view
+            rows.append(
+                ttnn.matmul(
+                    t4, sel, dtype=ttnn.float32, memory_config=self.memory_config, compute_kernel_config=self.fp32
+                )
+            )
+        for t in outs:
+            ttnn.deallocate(t)
+        return tuple(rows)
 
     # ---- WS2 byte-identical program / placement levers (V41_MHC_MM_CFG, V41_MHC_L1) -------------------------------------
     def _big_pc(self, a, b):
@@ -221,6 +274,8 @@ class V41HyperConnection(TtHyperConnection):
                 ttnn.deallocate(x)
         if self.host_sinkhorn:
             return self._mixes_host(mix)
+        if self.sinkhorn_fused:  # pf1201 V41_MHC_SINKHORN_FUSED
+            return self._mixes_sinkhorn_fused(mix)
         if self.fused_tail is not None:
             return self.fused_tail(mix)
         aff = ttnn.add(ttnn.multiply(mix, self.SV), self.BV)
