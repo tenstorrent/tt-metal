@@ -1,0 +1,6 @@
+turbo-sw job=821 status=failed exit=7 rc=1 clips=12 of 18 jobs_ran=1 of 3 box=blx04 23:12 PST
+turbo-sw job=827 status=completed exit=0 rc=0 clips=18 of 18 jobs_ran=2 of 3 box=blx04 23:48 PST
+turbo-sw ended fail=0 jobs_ran=2 clips=18 of 18 23:49 PST
+base-sw job=835 status=completed exit=0 rc=0 clips=0 of 2 jobs_ran=1 of 3 box=blx04 00:34 PST
+base-sw ended fail=0 jobs_ran=1 clips=0 of 2 00:34 PST
+chain done fail=0 jobs_ran=3 ids= 821 827 835 clips turbo=18 base=0 00:34 PST

@@ -1,0 +1,27 @@
+[t1079] inputs ok for turbo-sw at ad0eadcc659256d492a62aac3f377238979c4ea8 (out: /home/smarton/fasth3/data/t1079/out/ad0eadcc6592-turbo-sw)
+[chain] 2026-12-01 06:42:37 turbo-sw.1: submitted job 821
+[chain] 2026-12-01 07:12:13 turbo-sw.1: job 821 ended: status failed exit 7
+exported turbo-exact-8f-1344x768-dense-ctl-c4-s42: 243 frames, lossless 91 M, crf 17 5 M, raw frames deleted 07:12:19
+exported turbo-exact-8f-1344x768-dense-ctl-c4-s43: 243 frames, lossless 93 M, crf 17 5 M, raw frames deleted 07:12:25
+exported turbo-exact-8f-1344x768-dense-fs2-c4-s42: 243 frames, lossless 115 M, crf 17 13 M, raw frames deleted 07:12:32
+exported turbo-exact-8f-1344x768-dense-fs2-c4-s43: 243 frames, lossless 118 M, crf 17 13 M, raw frames deleted 07:12:39
+exported turbo-exact-8f-1344x768-dense-nzphilox-c4-s42: 243 frames, lossless 94 M, crf 17 5 M, raw frames deleted 07:12:46
+exported turbo-exact-8f-1344x768-dense-nzphilox-c4-s43: 243 frames, lossless 94 M, crf 17 5 M, raw frames deleted 07:12:52
+exported turbo-exact-8f-1344x768-dense-shift6-c4-s42: 243 frames, lossless 90 M, crf 17 5 M, raw frames deleted 07:12:57
+exported turbo-exact-8f-1344x768-dense-shift6-c4-s43: 243 frames, lossless 93 M, crf 17 5 M, raw frames deleted 07:13:03
+exported turbo-exact-8f-1344x768-dense-txtchat-c4-s42: 243 frames, lossless 90 M, crf 17 5 M, raw frames deleted 07:13:09
+exported turbo-exact-8f-1344x768-dense-txtchat-c4-s43: 243 frames, lossless 93 M, crf 17 5 M, raw frames deleted 07:13:15
+exported turbo-exact-8f-1344x768-dense-txtpad-c4-s42: 243 frames, lossless 91 M, crf 17 5 M, raw frames deleted 07:13:21
+exported turbo-exact-8f-1344x768-dense-txtpad-c4-s43: 243 frames, lossless 91 M, crf 17 5 M, raw frames deleted 07:13:27
+[t1079] inputs ok for turbo-sw at ad0eadcc659256d492a62aac3f377238979c4ea8 (out: /home/smarton/fasth3/data/t1079/out/ad0eadcc6592-turbo-sw)
+[chain] 2026-12-01 07:13:58 turbo-sw.2: submitted job 827
+[chain] 2026-12-01 07:48:38 turbo-sw.2: job 827 ended: status completed exit 0
+exported turbo-exact-8f-1344x768-dense-fs05-c4-s42: 243 frames, lossless 107 M, crf 17 9 M, raw frames deleted 07:48:46
+exported turbo-exact-8f-1344x768-dense-fs05-c4-s43: 243 frames, lossless 109 M, crf 17 9 M, raw frames deleted 07:48:54
+exported turbo-exact-8f-1344x768-dense-nzaudio1st-c4-s42: 243 frames, lossless 92 M, crf 17 5 M, raw frames deleted 07:49:00
+exported turbo-exact-8f-1344x768-dense-nzaudio1st-c4-s43: 243 frames, lossless 92 M, crf 17 5 M, raw frames deleted 07:49:07
+exported turbo-exact-8f-1344x768-dense-shift24-c4-s42: 243 frames, lossless 90 M, crf 17 5 M, raw frames deleted 07:49:13
+exported turbo-exact-8f-1344x768-dense-shift24-c4-s43: 243 frames, lossless 93 M, crf 17 5 M, raw frames deleted 07:49:20
+[t1079] inputs ok for base-sw at ad0eadcc659256d492a62aac3f377238979c4ea8 (out: /home/smarton/fasth3/data/t1079/out/ad0eadcc6592-base-sw)
+[chain] 2026-12-01 07:49:54 base-sw.1: submitted job 835
+[chain] 2026-12-01 08:34:05 base-sw.1: job 835 ended: status completed exit 0

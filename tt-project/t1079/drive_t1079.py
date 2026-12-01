@@ -431,7 +431,9 @@ def test_t1079(mesh_device):
             video = video.result() if hasattr(video, "result") else video
             if tuple(video.shape[1:]) != (height * 3 // 2, width):
                 error = AssertionError(f"{name}: frames {tuple(video.shape)}, not {size}")
-        if error is None and BASE and (getattr(pipeline, "_sol_schedule", None) is not None or False in req.get("dense_steps", [])):
+        # base: no Sol schedule means every step is dense; `_is_sol_dense_step` then answers False for each step
+        # (job 835 lost both clips to a check that read those answers as sparse steps)
+        if error is None and BASE and getattr(pipeline, "_sol_schedule", None) is not None:
             error = AssertionError(f"{name}: base ran with {getattr(pipeline, '_sol_schedule', None)} {req.get('dense_steps')}")
         if error is None and any("low-res first stage" in line for line in lines):
             error = AssertionError(f"{name}: a low-res stage ran: {[x for x in lines if 'low-res' in x][:2]}")

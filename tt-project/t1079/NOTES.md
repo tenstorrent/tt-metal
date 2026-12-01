@@ -88,3 +88,20 @@ Next step (the base round; the base clips get looks of their own, because the ru
 3. Without the round variable: `scan`, `scanall`, `tex` (TMPDIR=$SCR), `table`. `table` reads both rounds.
 4. `result:` note for base-h3; a near arm: side-by-side mp4 a seed (control left, arm right), VBench through
    `harness/bin/fasth3-score`, background row; then the final hand-off (`cells`, `message`, `no_push`), scratch removed.
+
+## State at 00:45 PST 12-01 (run 3923) and the exact next step
+
+Base H3, first try: blx04 job 835 (00:26-00:34 PST, 463 s, 7.7 box-minutes) computed both base clips (49 forwards each, all
+dense, no Sol schedule, sigmas of shift 12, 185 s and 173 s) and kept neither. Cause: this driver's own end check
+(`drive_t1079.py`, the `BASE` line after the frame-shape check) read `_is_sol_dense_step`'s answers as "sparse steps"; with no
+Sol schedule the pipeline answers False for every step and names the attention dense (pipeline_minimax_h3.py at ad0eadcc6592,
+lines 3772-3774 and 4269). No device or model fault. Records of that try:
+`/home/smarton/fasth3/data/t1079/out/ad0eadcc6592-base-sw/try1-job835/` (results.jsonl, failed-*.txt, run.log).
+Fix: the check now refuses only a Sol schedule on the base model. Rerun: `chain1079b` (the same chain1079.sh under a new name,
+so its state file is new and job 835 is not adopted), detached from run 3923 at 00:36 PST (pid 832544); it skips turbo-sw
+(done), submits base-sw.1 behind the FastH3 jobs in the queue (t1082's 842, t1081's 843), exports, writes `chain1079b.done`.
+One job should hold both clips (about 466 s); a second resumes if not. Jobs so far: 821, 827, 835 = 21.0 box-minutes.
+
+Next step when `wait1079.sh` passes: steps 1-4 of the section above, reading `chain1079b.results` in step 1 (job id and
+seconds; a failed job: last 20 lines and first error line of `.../ad0eadcc6592-base-sw/batch/run.last.log`). If the rerun
+keeps no clip again: base-h3 is "not rendered" with the reason, no third try without a new cause fixed.
