@@ -12,6 +12,7 @@
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt_stl/assert.hpp>
+#include <enchantum/enchantum.hpp>
 
 #include "spec/layout/tensor_layout_impl.hpp"
 
@@ -55,13 +56,13 @@ private:
         TT_FATAL(
             config.buffer_type == spec.memory_config().buffer_type(),
             "MeshBuffer type {} differs from the tensor's {}",
-            config.buffer_type,
-            spec.memory_config().buffer_type());
+            enchantum::to_string(config.buffer_type),
+            enchantum::to_string(spec.memory_config().buffer_type()));
         TT_FATAL(
             is_sharded(config.sharding_args.buffer_layout()) == spec.memory_config().is_sharded(),
             "MeshBuffer layout {} doesn't match the tensor's {}",
-            config.sharding_args.buffer_layout(),
-            spec.memory_config().memory_layout());
+            enchantum::to_string(config.sharding_args.buffer_layout()),
+            enchantum::to_string(spec.memory_config().memory_layout()));
         // From the cached physical shape: this runs for every tensor an op creates.
         const auto& layout = spec.tensor_layout().impl();
         const size_t page_size = layout.compute_page_size_bytes(layout.compute_page_shape(spec.physical_shape()));
