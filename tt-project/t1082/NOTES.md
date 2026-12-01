@@ -37,6 +37,12 @@ Also serves part 1 of obligation o361 (message 2074).
 - Box time used: 1.2 of the 40 minutes. Jobs used: 1 of 4 (842). No slack is left for another failed job: if a
   job fails again (not exit 0 or 7), stop, report what is measured and name the cells not measured; a fifth job
   needs the user's word.
+- The chain's live files (`chain1082.state`, `.results`, `.ran`, `.labels`, `.log`, `.hook.log`) are NOT tracked
+  in git (commit 9e5ac4cde71c took them out again after b39b95e95257 had added them by mistake): the running
+  chain appends to them, and a tracked file left modified in the project root raises an alert. Never name them
+  in a `tp-commit` call (it adds every path it is given).
+- Queue at 01:22 PST: quad's job 847 running (25 min cap), then FastH3's 851 (task #1079), then our 852, then two
+  jobs of sulphur. After 852 the s4 job waits its turn the same way.
 - Time estimate for s10 from task 1072's job 809 (31 clips, 392 s): renders about 240 s, load and start about 75 s,
   18 overlap-64 decodes about 80 s, then the second load about 50 s and the overlap-32 decodes: the job ends close
   to its 540 s deadline, so a few overlap-32 decodes may be left for the resume job (exit 7, pass 2).
