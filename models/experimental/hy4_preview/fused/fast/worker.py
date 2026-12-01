@@ -96,16 +96,20 @@ class Session:
             self.default_before = ttnn.GetDefaultDevice()
             ttnn.SetDefaultDevice(self.device)  # (as the ``device`` fixture of the cold cells does)
         elif profile == "mesh":
-            from models.demos.common.prefill.runners import runner_utils
+            # the 32 chips exactly as conftest.py's ``mesh_device`` fixture opens them for the cold tests
+            # (``dict(pb.device_params(), trace_region_size=64 MB)`` on pb.MESH): its own helpers
+            import conftest
+            from tt_py_test_utils_common.device_params import get_updated_device_params
+
             from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
-            self.device = runner_utils.open_mesh_device(
-                pb.MESH,
-                pb.fabric_payload_size(),
-                l1_small_size=pb.SHARED_L1_SMALL,
-                trace_region_size=64 << 20,
-                sp_axis=0,
-            )
+            params = get_updated_device_params(dict(pb.device_params(), trace_region_size=64 << 20))
+            params.pop("require_exact_physical_num_devices", False)
+            self.fabric_config = params.pop("fabric_config", None)
+            tensix, reliability = params.pop("fabric_tensix_config", None), params.pop("reliability_mode", None)
+            manager, router = params.pop("fabric_manager", None), params.pop("fabric_router_config", None)
+            conftest.set_fabric(self.fabric_config, reliability, tensix, manager, router)
+            self.device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*pb.MESH), **params)
         else:
             raise ValueError(f"profile {profile!r}")
         self.profile = profile
@@ -133,8 +137,12 @@ class Session:
         self.content.clear()
         self.active.clear()
         if profile == "mesh":
+            import conftest
+
+            for submesh in device.get_submeshes():
+                ttnn.close_mesh_device(submesh)
             ttnn.close_mesh_device(device)
-            ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+            conftest.reset_fabric(self.fabric_config)
         else:
             ttnn.SetDefaultDevice(self.default_before)
             ttnn.close_device(device)
@@ -229,7 +237,12 @@ class Session:
             text = f"{type(e).__name__}: {e}"
             reply["status"] = "hang" if core.is_hang(text) else "error"
             reply["equal"] = None if reply["status"] == "hang" else False
-            reply["error"] = dict(type=type(e).__name__, message=text[-6000:], where=traceback.format_exc()[-3000:])
+            # (a tt-metal exception ends in a C++ backtrace: the message is what stands before it)
+            reply["error"] = dict(
+                type=type(e).__name__,
+                message=text.split("\nbacktrace:")[0][-6000:],
+                where=traceback.format_exc().split("\nbacktrace:")[0][-3000:],
+            )
             traceback.print_exc()
             if reply["status"] == "hang":
                 self.dead = text[-400:]

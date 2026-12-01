@@ -18,7 +18,7 @@ lock is released, when
     stop        ONE SIGTERM to fastd: the request in the worker is finished, the device closed, the lock released,
                 queued requests answered "stopping", fastd exits
 
-The worker is never killed. If it does not answer a request within the request's budget (HY4_FAST_BUDGET s, 180;
+The worker is never killed. If it does not answer a request within the request's budget (HY4_FAST_BUDGET s, 300;
 a request may ask for more), or reports a device timeout, or exits without having closed the device, fastd writes the
 BOARD DOWN marker (HY4_FAST_DOWN) with the request that did it, and answers every request "board_down" until someone
 removes the marker (after the capture, the reset and a health pair).
@@ -59,7 +59,7 @@ DIRTY = os.environ.get("HY4_FAST_DIRTY", LOGS + "/galaxy.kagent.dirty")
 IDLE = float(os.environ.get("HY4_FAST_IDLE", "20"))
 CAP = float(os.environ.get("HY4_FAST_CAP", "300"))
 HOLD = float(os.environ.get("HY4_FAST_HOLD", "45"))
-BUDGET = float(os.environ.get("HY4_FAST_BUDGET", "180"))
+BUDGET = float(os.environ.get("HY4_FAST_BUDGET", "300"))
 CPUS = os.environ.get("HY4_FAST_CPUS", "48-55")
 WINDOW = os.environ.get("HY4_FAST_WINDOW", os.path.join(HERE, "window.sh"))
 SOCK, PID = os.path.join(RUN, "fastd.sock"), os.path.join(RUN, "fastd.pid")

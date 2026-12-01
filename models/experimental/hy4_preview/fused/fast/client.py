@@ -14,7 +14,8 @@ line's job), at most ``--timeout`` seconds.
 Output, one line each (the lines a kernel-agent spec's regexes take):
     HY4_FAST <the cell's comparison and timing lines>
     HY4_FAST sample us=<value>                     per sample (perf)
-    HY4_FAST metric us=<value>                     the cell's metric (perf)
+    HY4_FAST metric us=<value>                     the cell's metric (perf); also in the cold cells' own form,
+                                                   HY4_PF_CELL sample us=<value> / HY4_PF_CELL <site|routed> us=<value>
     HY4_FAST PASS cell=<c> mode=<m> comparisons=<n> equal in every bit ...      exit 0
     HY4_FAST FAIL cell=<c> mode=<m> ...                                            exit 1
     HY4_FAST HANG: device hang or timeout ... unrecoverable                        exit 3
@@ -125,6 +126,12 @@ def main() -> int:
         print("HY4_FAST us a replay: " + ", ".join(f"{k}: {v['median']:.1f}" for k, v in us["per"].items()))
     if "metric" in us:
         print(f"HY4_FAST metric us={us['metric']:.2f}")
+        # the cold cells' own metric lines, for a spec whose regexes are theirs
+        name = {"ihc_site": "site", "ihc_site32": "site", "routed": "routed"}.get(reply.get("cell"))
+        if name:
+            for value in us.get("samples", []):
+                print(f"HY4_PF_CELL sample us={value:.2f}")
+            print(f"HY4_PF_CELL {name} us={us['metric']:.2f}")
     baseline = reply.get("baseline") or {}
     took = (
         f"wall {reply.get('wall_s')} s (open {reply.get('open_s')}, setup {reply.get('setup_s')}, run "
