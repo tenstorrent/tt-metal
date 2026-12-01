@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <map>
-#include <mutex>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -19,11 +18,9 @@
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt_stl/indestructible.hpp>
 
 #include "converse_planner.hpp"
 #include "kernels/converse_args.hpp"
-#include "ttnn/global_semaphore.hpp"
 
 namespace ttnn::operations::experimental::ccl::all_to_all_matmul {
 
@@ -37,46 +34,34 @@ constexpr const char* kConverseKernelDir = "ttnn/cpp/ttnn/operations/experimenta
 
 std::string converse_kernel_path(const char* name) { return std::string(kConverseKernelDir) + name; }
 
-using MeshStateKey = std::pair<int, std::vector<uint32_t>>;
-
-MeshStateKey mesh_state_key(const tt::tt_metal::distributed::MeshDevice& mesh_device) {
-    const auto& shape = mesh_device.shape();
-    std::vector<uint32_t> dims;
-    dims.reserve(shape.dims());
-    for (size_t i = 0; i < shape.dims(); ++i) {
-        dims.push_back(shape[i]);
-    }
-    return {mesh_device.id(), std::move(dims)};
-}
-
-struct ConverseMeshSemaphores {
-    GlobalSemaphore ready;
-    GlobalSemaphore done;
-    std::vector<GlobalSemaphore> counters;
-    uint32_t ready_addr = 0;
-    uint32_t done_addr = 0;
-    std::vector<uint32_t> counter_addrs;
+// The circular buffers of every program core: (index, data format, page size, pages).
+struct ConverseCb {
+    uint32_t index;
+    DataType dtype;
+    uint32_t page_size;
+    uint32_t num_pages;
 };
 
-std::map<MeshStateKey, ConverseMeshSemaphores>& converse_semaphore_map() {
-    static ttsl::Indestructible<std::map<MeshStateKey, ConverseMeshSemaphores>> cache;
-    return cache.get();
-}
-
-std::mutex& converse_semaphore_mutex() {
-    static ttsl::Indestructible<std::mutex> mutex;
-    return mutex.get();
-}
-
-// A GlobalSemaphore on every worker core of the mesh's first sub-device.
-GlobalSemaphore make_mesh_semaphore(tt::tt_metal::distributed::MeshDevice* mesh_device) {
-    const auto sub_device = mesh_device->get_sub_device_ids().at(0);
-    const auto cores = mesh_device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device);
-    return ttnn::global_semaphore::create_global_semaphore(mesh_device, cores, 0);
-}
-
-uint32_t semaphore_address(const GlobalSemaphore& sem) {
-    return static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(sem));
+std::vector<ConverseCb> converse_cbs(const ConverseMeshPlan& plan) {
+    const converse::Geometry& geom = plan.geom;
+    return {
+        {cv::cb::TX_ADDRS,
+         DataType::UINT32,
+         converse::kAddrEntryBytes * geom.tiles_per_packet,
+         plan.ring_plan.max_stream_packets},
+        {cv::cb::TX_META, DataType::UINT32, geom.meta_page_bytes, converse::kTxBuffers},
+        {cv::cb::WEIGHT, DataType::BFLOAT8_B, geom.w_tile_bytes, geom.Kt * geom.Nt},
+        {cv::cb::ATTN_RM,
+         DataType::BFLOAT16,
+         geom.attn_tile_bytes,
+         converse::kAttnRmDepth * converse::kMtBlock * geom.Kt},
+        {cv::cb::ATTN_TILED, DataType::BFLOAT16, geom.attn_tile_bytes, converse::kMtBlock * geom.Kt},
+        {cv::cb::OUT, DataType::BFLOAT8_B, geom.out_tile_bytes, plan.core_plan.heads_per_core * geom.Mt * geom.Nt},
+        {cv::cb::TX_STAGE,
+         DataType::BFLOAT8_B,
+         geom.out_tile_bytes,
+         converse::kTxBuffers * converse::kTxBatch * geom.tiles_per_packet},
+    };
 }
 
 CBDescriptor converse_cb(
@@ -120,13 +105,6 @@ void merge_semaphores(ProgramDescriptor& desc) {
     desc.semaphores = std::move(merged);
 }
 
-// What every chip's program shares: the geometry, the ring plan (a fabric walk over every chip) and the core plan.
-struct ConverseMeshPlan {
-    converse::Geometry geom;
-    converse::RingPlan ring_plan;
-    converse::CorePlan core_plan;
-};
-
 // The program of the chip at `coord`.
 ProgramDescriptor build_converse_chip_program(
     const AllToAllMatmulParams& attrs,
@@ -155,32 +133,9 @@ ProgramDescriptor build_converse_chip_program(
 
     ProgramDescriptor desc;
     // ---------------- CBs (the same on every program core of every chip) ----------------
-    desc.cbs.push_back(converse_cb(
-        cv::cb::TX_ADDRS,
-        DataType::UINT32,
-        converse::kAddrEntryBytes * geom.tiles_per_packet,
-        ring_plan.max_stream_packets,
-        program_set));
-    desc.cbs.push_back(
-        converse_cb(cv::cb::TX_META, DataType::UINT32, geom.meta_page_bytes, converse::kTxBuffers, program_set));
-    desc.cbs.push_back(
-        converse_cb(cv::cb::WEIGHT, DataType::BFLOAT8_B, geom.w_tile_bytes, geom.Kt * geom.Nt, program_set));
-    desc.cbs.push_back(converse_cb(
-        cv::cb::ATTN_RM,
-        DataType::BFLOAT16,
-        geom.attn_tile_bytes,
-        converse::kAttnRmDepth * converse::kMtBlock * geom.Kt,
-        program_set));
-    desc.cbs.push_back(converse_cb(
-        cv::cb::ATTN_TILED, DataType::BFLOAT16, geom.attn_tile_bytes, converse::kMtBlock * geom.Kt, program_set));
-    desc.cbs.push_back(converse_cb(
-        cv::cb::OUT, DataType::BFLOAT8_B, geom.out_tile_bytes, heads_per_core * geom.Mt * geom.Nt, program_set));
-    desc.cbs.push_back(converse_cb(
-        cv::cb::TX_STAGE,
-        DataType::BFLOAT8_B,
-        geom.out_tile_bytes,
-        converse::kTxBuffers * converse::kTxBatch * geom.tiles_per_packet,
-        program_set));
+    for (const ConverseCb& cb : converse_cbs(mesh_plan)) {
+        desc.cbs.push_back(converse_cb(cb.index, cb.dtype, cb.page_size, cb.num_pages, program_set));
+    }
 
     // ---------------- worker tables ----------------
     std::vector<uint32_t> core_table(core_plan.table_size, 0u);
@@ -430,48 +385,46 @@ ProgramDescriptor build_converse_chip_program(
 
 }  // namespace
 
-void ensure_converse_mesh_semaphores(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t num_counters) {
-    const std::lock_guard lock(converse_semaphore_mutex());
-    auto& map = converse_semaphore_map();
-    const auto key = mesh_state_key(*mesh_device);
-    auto it = map.find(key);
-    bool changed = false;
-    if (it == map.end()) {
-        auto ready = make_mesh_semaphore(mesh_device);
-        auto done = make_mesh_semaphore(mesh_device);
-        it = map.emplace(key, ConverseMeshSemaphores{.ready = std::move(ready), .done = std::move(done)}).first;
-        it->second.ready_addr = semaphore_address(it->second.ready);
-        it->second.done_addr = semaphore_address(it->second.done);
-        changed = true;
-    }
-    auto& sems = it->second;
-    while (sems.counters.size() < num_counters) {
-        sems.counters.push_back(make_mesh_semaphore(mesh_device));
-        sems.counter_addrs.push_back(semaphore_address(sems.counters.back()));
-        changed = true;
-    }
-    if (changed) {
-        // every chip's semaphores are zero before any chip's first increment can arrive
-        tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt);
-    }
+tt::tt_metal::CoreRangeSet converse_semaphore_cores(tt::tt_metal::distributed::MeshDevice* mesh_device) {
+    const auto sub_device = mesh_device->get_sub_device_ids().at(0);
+    return mesh_device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device);
 }
 
-ConverseSemaphoreAddrs converse_semaphore_addrs(
-    const tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t num_counters) {
-    const std::lock_guard lock(converse_semaphore_mutex());
-    const auto& map = converse_semaphore_map();
-    const auto it = map.find(mesh_state_key(*mesh_device));
+ConverseSemaphoreAddrs converse_semaphore_addrs(const std::vector<uint32_t>& addresses, uint32_t heads_per_core) {
     TT_FATAL(
-        it != map.end() && it->second.counters.size() >= num_counters,
-        "all_to_all_matmul (converse): the mesh's semaphores were not set up for {} block counters per core "
-        "(ensure_converse_mesh_semaphores runs in the op's entry, before the program is created)",
-        num_counters);
-    const auto& sems = it->second;
+        addresses.size() == 2u + heads_per_core,
+        "all_to_all_matmul (converse): {} semaphore addresses for ready, done and {} block counters",
+        addresses.size(),
+        heads_per_core);
     return ConverseSemaphoreAddrs{
-        .ready_addr = sems.ready_addr,
-        .done_addr = sems.done_addr,
-        .counter_addrs = std::vector<uint32_t>(sems.counter_addrs.begin(), sems.counter_addrs.begin() + num_counters),
+        .ready_addr = addresses[0],
+        .done_addr = addresses[1],
+        .counter_addrs = std::vector<uint32_t>(addresses.begin() + 2, addresses.end()),
     };
+}
+
+ConverseMeshPlan plan_converse(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t cluster_axis,
+    uint32_t num_links,
+    const Tensor& input,
+    const Tensor& weight) {
+    ConverseMeshPlan plan;
+    plan.geom = converse::make_geometry(input, weight, mesh_device.shape()[cluster_axis]);
+    plan.ring_plan = converse::solve_ring_plan(plan.geom, num_links);
+    plan.core_plan = converse::plan_cores(
+        mesh_device.compute_with_storage_grid_size(),
+        plan.geom.H,
+        static_cast<uint32_t>(plan.ring_plan.streams.size()));
+    return plan;
+}
+
+uint64_t converse_cb_bytes_per_core(const ConverseMeshPlan& plan) {
+    uint64_t bytes = 0;
+    for (const ConverseCb& cb : converse_cbs(plan)) {
+        bytes += static_cast<uint64_t>(cb.page_size) * cb.num_pages;
+    }
+    return bytes;
 }
 
 WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descriptor(
@@ -487,16 +440,10 @@ WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descrip
     TT_FATAL(outputs.size() == 1, "all_to_all_matmul (converse): one output, got {}", outputs.size());
     const Tensor& input = tensor_args.input;
     auto* mesh_device = input.device();
-    const uint32_t n = mesh_device->shape()[attrs.cluster_axis];
-
-    ConverseMeshPlan mesh_plan;
-    mesh_plan.geom = converse::make_geometry(input, tensor_args.weight, n);
-    mesh_plan.ring_plan = converse::solve_ring_plan(*mesh_device, attrs.cluster_axis, mesh_plan.geom, attrs.num_links);
-    mesh_plan.core_plan = converse::plan_cores(
-        mesh_device->compute_with_storage_grid_size(),
-        mesh_plan.geom.H,
-        static_cast<uint32_t>(mesh_plan.ring_plan.streams.size()));
-    const ConverseSemaphoreAddrs sems = converse_semaphore_addrs(mesh_device, mesh_plan.core_plan.heads_per_core);
+    const ConverseMeshPlan mesh_plan =
+        plan_converse(*mesh_device, attrs.cluster_axis, attrs.num_links, input, tensor_args.weight);
+    const ConverseSemaphoreAddrs sems =
+        converse_semaphore_addrs(attrs.semaphore_addresses, mesh_plan.core_plan.heads_per_core);
 
     WorkloadDescriptor workload;
     workload.programs.reserve(tensor_coords.coords().size());

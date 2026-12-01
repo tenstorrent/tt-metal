@@ -43,13 +43,16 @@ bool shares_memory(const Tensor& scratch, const Tensor& other) {
 }
 
 void validate_scratch_placement(const AllToAllMatmulInputs& t) {
-    TT_FATAL(t.scratch.has_value(), "all_to_all_matmul: scratch_tensor is required");
+    TT_FATAL(
+        t.scratch.has_value(),
+        "all_to_all_matmul: the landing scratch is required (resources from all_to_all_matmul_resources)");
     const Tensor& scratch = *t.scratch;
     TT_FATAL(
-        scratch.device() == t.input.device(), "all_to_all_matmul: scratch_tensor must be on the input's mesh device");
+        scratch.device() == t.input.device(),
+        "all_to_all_matmul: the resources' scratch must be on the input's mesh device");
     TT_FATAL(
         !shares_memory(scratch, t.input) && !shares_memory(scratch, t.weight),
-        "all_to_all_matmul: scratch_tensor shares memory with an input");
+        "all_to_all_matmul: the resources' scratch shares memory with an input");
 }
 
 bool is_dram_interleaved(const Tensor& t) {
@@ -231,7 +234,7 @@ AllToAllMatmulDeviceOperation::program_factory_t AllToAllMatmulDeviceOperation::
 void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     if (attrs.is_converse()) {
-        TT_FATAL(!t.scratch.has_value(), "all_to_all_matmul (in_dim=2, out_dim=1): takes no scratch_tensor");
+        TT_FATAL(!t.scratch.has_value(), "all_to_all_matmul (in_dim=2, out_dim=1): takes no scratch");
         check_converse_support(t.input, t.weight, attrs.cluster_axis, attrs.num_links, attrs.fp32_dest_acc_en);
         return;
     }
@@ -249,7 +252,8 @@ void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
     const TensorSpec expected = scratch_spec(topology, plan, t.input.dtype());
     TT_FATAL(
         t.scratch->tensor_spec() == expected,
-        "all_to_all_matmul: scratch_tensor spec {} does not match the plan's {}",
+        "all_to_all_matmul: the resources' scratch spec {} does not match the plan's {}; make the resources with this "
+        "call's arguments",
         t.scratch->tensor_spec(),
         expected);
 }

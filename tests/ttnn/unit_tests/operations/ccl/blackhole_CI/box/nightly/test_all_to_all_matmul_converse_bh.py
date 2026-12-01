@@ -21,7 +21,15 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_all_to_all_matmul_bh import ring_device_params
+from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_all_to_all_matmul_bh import (
+    a2amm,
+    forward_inputs,
+    forward_to_mesh,
+    ring_device_params,
+)
+from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_all_to_all_matmul_bh import (
+    weight_to_mesh as forward_weight_to_mesh,
+)
 from tt_py_test_utils_common.utility_functions import skip_for_wormhole_b0
 
 MESH = (1, 4)
@@ -52,7 +60,7 @@ def compute_config(math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=False
 
 def converse(attn, w, **kwargs):
     kwargs.setdefault("cluster_axis", CLUSTER_AXIS)
-    return ttnn.experimental.all_to_all_matmul(attn, w, in_dim=2, out_dim=1, **kwargs)
+    return a2amm(attn, w, in_dim=2, out_dim=1, **kwargs)
 
 
 # --------------------------------------------------------------------------- inputs and reference
@@ -204,9 +212,9 @@ def test_converse_shapes(mesh_device, device_params, attn_shape, w_shape):
 
 @_blackhole
 @_mesh
-def test_converse_semaphores_grow_across_shapes(mesh_device, device_params):
-    """One mesh: 8 heads (one per worker core), then 256 (several per core: more block counters), then 8 again. The
-    per-mesh semaphores grow in the entry, before the output is allocated; every call stays correct."""
+def test_converse_shapes_on_one_mesh(mesh_device, device_params):
+    """One mesh: 8 heads (one per worker core), then 256 (several per core: more block counters), then 8 again, each
+    with its own resources; every call stays correct."""
     shapes = [
         ((1, 8, 32, 512), (1, 8, 512, 128)),
         ((1, 256, 32, 512), (1, 256, 512, 128)),
@@ -281,9 +289,7 @@ def test_converse_and_forward_share_the_mesh(mesh_device, device_params):
     for i in range(3):
         out_c = converse(case.attn_tt, case.w_tt)
         check_output(out_c, case, tag=f"interleaved {i}")
-        out_f = ttnn.experimental.all_to_all_matmul(
-            x_tt, wf_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config()
-        )
+        out_f = a2amm(x_tt, wf_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config())
         got = read_back(out_f)
         if fwd_first is None:
             fwd_first = got
@@ -362,11 +368,16 @@ def test_converse_cache_configs(mesh_device, device_params):
     mesh_device.clear_program_cache()
     seq = [(None, 1), (compute_config(), 0), (None, 0), (compute_config(ttnn.MathFidelity.HiFi4), 1)]
     seq.append((compute_config(), 0))
+    # One resources object for every call: the semaphores do not depend on the compute config, so only it decides.
+    first = Case(mesh_device, 29)
+    resources = ttnn.experimental.all_to_all_matmul_resources(
+        first.attn_tt, first.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=1
+    )
     for i, (cfg, want) in enumerate(seq):
         case = Case(mesh_device, 30 + i)
         before = mesh_device.num_program_cache_entries()
         kwargs = {} if cfg is None else {"compute_kernel_config": cfg}
-        out = converse(case.attn_tt, case.w_tt, **kwargs)
+        out = converse(case.attn_tt, case.w_tt, resources=resources, **kwargs)
         assert mesh_device.num_program_cache_entries() - before == want, f"step {i}"
         check_output(out, case, tag=f"cfg step {i}")
     assert mesh_device.num_program_cache_entries() == 2
@@ -451,13 +462,19 @@ def test_converse_refused(mesh_device, device_params, expect_error, overrides, k
 def test_converse_direction_and_mode_errors(mesh_device, device_params, expect_error):
     case = Case(mesh_device, 81)
     with expect_error(ValueError, "in_dim, out_dim"):
-        ttnn.experimental.all_to_all_matmul(case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=2)
+        a2amm(case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=2)
     with expect_error(ValueError, "in_dim, out_dim"):
-        ttnn.experimental.all_to_all_matmul(case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=3, out_dim=1)
+        a2amm(case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=3, out_dim=1)
     with expect_error(ValueError, "q-stem"):
         converse(case.attn_tt, case.w_tt, qk_rope_head_dim=64)
-    with expect_error(ValueError, "scratch_tensor"):
-        converse(case.attn_tt, case.w_tt, scratch_tensor=case.w_tt)
+    x, w = forward_inputs(1, 4, 256, 64, 128, seed=0)
+    forward_resources = ttnn.experimental.all_to_all_matmul_resources(
+        forward_to_mesh(x, mesh_device),
+        forward_weight_to_mesh(w, mesh_device, ttnn.bfloat16),
+        cluster_axis=CLUSTER_AXIS,
+    )
+    with expect_error(ValueError, "resources were made for in_dim=1, out_dim=2"):
+        converse(case.attn_tt, case.w_tt, resources=forward_resources)
     # a warmed op still refuses, and the next valid call hits and is right
     out = converse(case.attn_tt, case.w_tt)
     check_output(out, case)
@@ -465,3 +482,16 @@ def test_converse_direction_and_mode_errors(mesh_device, device_params, expect_e
         converse(case.attn_tt, case.w_tt, num_links=1)
     out = converse(case.attn_tt, case.w_tt)
     check_output(out, case)
+
+
+@_blackhole
+@_mesh
+def test_converse_too_large_for_l1_refused(mesh_device, device_params, expect_error):
+    """T=4096 tokens per chip: the output block and the L1-interleaved output do not fit beside the circular buffers;
+    refused up front, not at program creation."""
+    mesh_device.enable_program_cache()
+    case = Case(mesh_device, 90, attn_shape=(1, 64, 4096, 512), w_shape=(1, 64, 512, 256))
+    before = mesh_device.num_program_cache_entries()
+    with expect_error(NotImplementedError, "use fewer tokens per device"):
+        converse(case.attn_tt, case.w_tt)
+    assert mesh_device.num_program_cache_entries() == before, "a refused call compiled a program"
