@@ -346,6 +346,7 @@ void TestContext::reset_devices() {
     device_global_sync_cores_.clear();
     device_local_sync_cores_.clear();
     flow_descriptors_.clear();
+    host_rdma_driver_.clear_flows();
     this->allocator_->reset();
 
     code_profiler_.reset();

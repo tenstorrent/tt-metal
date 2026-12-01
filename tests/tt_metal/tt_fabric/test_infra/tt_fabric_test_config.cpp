@@ -475,6 +475,10 @@ TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_se
         fabric_setup.use_vc2 = parse_scalar<bool>(fabric_setup_yaml["use_vc2"]);
     }
 
+    if (fabric_setup_yaml["host_rdma"]) {
+        fabric_setup.host_rdma = parse_scalar<bool>(fabric_setup_yaml["host_rdma"]);
+    }
+
     return fabric_setup;
 }
 
@@ -3294,6 +3298,9 @@ void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const TestFabricSetup
     }
     if (config.use_vc2) {
         out << YAML::Key << "use_vc2" << YAML::Value << true;
+    }
+    if (config.host_rdma) {
+        out << YAML::Key << "host_rdma" << YAML::Value << true;
     }
     out << YAML::EndMap;
 }

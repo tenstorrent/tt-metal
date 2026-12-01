@@ -33,6 +33,7 @@
 #include "tt_fabric_test_code_profiler.hpp"
 #include "tt_fabric_telemetry_manager.hpp"
 #include "tt_fabric_test_constants.hpp"
+#include "tt_fabric_test_host_rdma.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -142,6 +143,10 @@ public:
     void compile_programs();
 
     void launch_programs() { fixture_->run_programs(); }
+
+    // Call between launch_programs and wait_for_programs: the host issues the test's host RDMA requests while the
+    // kernels run.
+    void drive_host_traffic() { host_rdma_driver_.drive(); }
 
     void wait_for_programs() { fixture_->wait_for_programs(); }
 
@@ -306,6 +311,7 @@ private:
     std::unique_ptr<EthCoreBufferReadback> eth_readback_;
     std::unique_ptr<CodeProfiler> code_profiler_;
     std::unique_ptr<TelemetryManager> telemetry_manager_;
+    tt::tt_fabric::fabric_tests::HostRdmaDriver host_rdma_driver_;
 
     // Getter for lazy initialization of eth_readback_
     EthCoreBufferReadback& get_eth_readback() {

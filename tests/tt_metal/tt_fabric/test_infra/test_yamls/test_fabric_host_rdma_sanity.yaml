@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Host RDMA tests. The host_rdma sender channel exists on Blackhole with 2D fabric only.
+
+Tests:
+  # Device traffic with the host_rdma channel built into the routers.
+  - name: "HostRdmaChannelNeighbourExchange"
+    skip: [wormhole_b0]
+    enable_flow_control: true
+    fabric_setup:
+      topology: Mesh
+      host_rdma: true
+
+    parametrization_params:
+      num_links: [1]
+      ntype: [unicast_write]
+      size: [2048]
+
+    defaults:
+      ftype: unicast
+      num_packets: 40000
+
+    patterns:
+      - type: neighbor_exchange
