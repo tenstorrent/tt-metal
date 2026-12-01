@@ -30,7 +30,7 @@ FULL = ("heavy", "h3", "mm", "sfpu", "dram", "pcie")
 SHAPES = {
     "h3-replay": dict(
         what="each tray on its own: matmul+CCL ~1-3 s, busy-clock CCL+DRAM+PCIe ~1.5-5 s, seeded random phase per tray",
-        why="both H3 drops: trays swing 1.2<->2.55 kW out of phase every 2-8 s for minutes; lost 5-8 min into it",
+        why="trays that swing between high and low load out of phase for minutes keep re-stepping a supply that is already loaded",
         chunks="12",
         gap=10,
         hi=("heavy", "h3", "mm", "sfpu"),
@@ -48,7 +48,7 @@ SHAPES = {
     ),
     "imbalance": dict(
         what="the named tray at matmul while the other three stay at busy-clock CCL+DRAM+PCIe, swapped every 3 s",
-        why="drop 1: tray 2 high while 2 or more other trays were low 23% of the time",
+        why="one tray at high load while most others sit at low load stresses that tray's supply with the rest of the box unloaded",
         chunks="12",
         gap=10,
         hi=("heavy", "mm", "sfpu"),
@@ -66,7 +66,7 @@ SHAPES = {
     ),
     "cold-full": dict(
         what="clock-checked idle, then straight to the full mix on all trays, 2 min each, 6 times",
-        why="control for the cold step: H3 never dropped there, run.sh's chunks start this way",
+        why="control for the cold step: every chunk starts from a clock-checked idle, as run.sh's chunks do",
         chunks="2,2,2,2,2,2",
         gap=60,
         hi=FULL,
