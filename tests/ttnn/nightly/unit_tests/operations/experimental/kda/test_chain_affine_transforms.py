@@ -37,7 +37,7 @@ class _Case:
 
 
 # A single device is a one-rank sequence-parallel mesh, so every chain here has one step; the mesh tests in
-# test_sp_contract.py cover chronological order across ranks.
+# test_chain_affine_transforms_mesh.py cover chronological order across ranks.
 _STEPS = 1
 _SMALL_CASE = _Case("bh2-k32-v64", batch_heads=2, key_dim=32, value_dim=64)
 _PRODUCTION_PERF_CASE = _Case("p1-bh24-k128-v128", batch_heads=24, key_dim=128, value_dim=128)
