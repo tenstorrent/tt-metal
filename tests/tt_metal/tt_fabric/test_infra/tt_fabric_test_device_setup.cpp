@@ -115,11 +115,13 @@ std::vector<bool> sfpu_payload_configs(
 }
 
 // Which of the receiver's configs are verified on the core's compute engine rather than by the receiver: of its first
-// SFPU_VERIFY_MAX_CONFIGS configs, those landing one payload slot per packet that the verifier can check, a write,
-// fused write or scatter write of at most SFPU_PAYLOAD_MAX_TILES tiles in at most SFPU_VERIFY_MAX_SEGMENTS chunks,
-// whose size keeps every slot 16 B aligned for the unpacker and whose ring has fewer than 65536 slots (a CB's
-// free-space count is 16-bit). None in benchmark mode, or when a receive ring reaches the verifier's request and flag
-// pages.
+// SFPU_VERIFY_MAX_CONFIGS configs, those landing one payload slot per packet that the verifier can check, a write or
+// scatter write of at most SFPU_PAYLOAD_MAX_TILES tiles in at most SFPU_VERIFY_MAX_SEGMENTS chunks, whose size keeps
+// every slot 16 B aligned for the unpacker and whose ring has fewer than 65536 slots (a CB's free-space count is
+// 16-bit). None in benchmark mode, or when a receive ring reaches the verifier's request and flag pages.
+// A write that ends in a semaphore increment (fused write, or scatter write with atomic_inc) stays on the receiver:
+// it checks the payload as soon as it sees the increment, so a write the increment overtook fails, while the verifier
+// reads the slot later and would give a late write time to land.
 std::vector<bool> sfpu_verify_configs(const TestReceiver& receiver, bool benchmark_mode) {
     std::vector<bool> sfpu(receiver.configs_.size(), false);
     if (benchmark_mode) {
@@ -135,15 +137,15 @@ std::vector<bool> sfpu_verify_configs(const TestReceiver& receiver, bool benchma
         const auto& config = receiver.configs_[i].first;
         const auto type = config.parameters.noc_send_type.type;
         const uint32_t bytes = config.parameters.payload_size_bytes;
-        if ((type != NocSendType::NOC_UNICAST_WRITE && type != NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC &&
-             type != NocSendType::NOC_UNICAST_SCATTER_WRITE) ||
+        if ((type != NocSendType::NOC_UNICAST_WRITE && type != NocSendType::NOC_UNICAST_SCATTER_WRITE) ||
             bytes == 0 || sfpu_payload_tiles(bytes) > SFPU_PAYLOAD_MAX_TILES || bytes % 16 != 0 ||
             config.payload_buffer_size / bytes > std::numeric_limits<uint16_t>::max()) {
             continue;
         }
         if (type == NocSendType::NOC_UNICAST_SCATTER_WRITE) {
             const auto& chunks = config.parameters.scatter_chunk_sizes;
-            if (chunks.size() > SFPU_VERIFY_MAX_SEGMENTS ||
+            if (config.parameters.noc_send_type.options_or_default<ScatterWriteOptions>().atomic_inc ||
+                chunks.size() > SFPU_VERIFY_MAX_SEGMENTS ||
                 std::any_of(chunks.begin(), chunks.end(), [](uint32_t chunk) { return chunk % 4 != 0; })) {
                 continue;
             }

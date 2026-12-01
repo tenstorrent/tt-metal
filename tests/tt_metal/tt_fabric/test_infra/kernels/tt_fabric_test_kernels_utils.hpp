@@ -2747,6 +2747,7 @@ struct ScatterWriteValidationConfig : public TrafficValidationConfigBase {
 
 // Strict validation for a scatter write whose last chunk is a semaphore increment, same as
 // WriteAtomicIncValidationConfig: poll() only looks at the semaphore, and validate() checks every chunk in one pass.
+// Never handed to the SFPU verifier, for the same reason.
 struct ScatterWriteAtomicIncValidationConfig : public ScatterWriteValidationConfig {
     ScatterWriteAtomicIncValidationConfig(
         const NocUnicastScatterWriteFields& scatter_write_fields, const ReceiverTrafficConfigMetadata& metadata) :
