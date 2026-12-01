@@ -33,7 +33,7 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm(
     const CoreRangeSet& core_group_2,
     uint32_t num_sticks_per_core_group_1,
     uint32_t num_sticks_per_core_group_2,
-    uint32_t max_read_size) {
+    uint32_t num_read_per_barrier) {
     const auto* input_buffer = &input_tensor.mesh_buffer();
     const auto* output_buffer = &output_tensor.mesh_buffer();
     auto input_shape = input_tensor.padded_shape();
@@ -139,14 +139,11 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm(
             num_sticks_per_core = 0;
         }
 
-        // issue more reads before calling barrier
-        uint32_t num_sticks_per_core_read = 0, num_read_per_barrier = 0;
-        if (num_sticks_per_core != 0) {
-            auto num_sticks_per_core_pad32 = num_sticks_per_core + ((32 - num_sticks_per_core % 32) % 32);
-            num_sticks_per_core_read =
-                tt::tt_metal::merge_num_sticks_to_read(num_sticks_per_core_pad32, input_row_size_bytes, max_read_size);
-            num_read_per_barrier = num_sticks_per_core_pad32 / num_sticks_per_core_read;
-        }
+        // Every core reads in batches of the program-wide num_read_per_barrier, the size the input dataflow
+        // buffer and the row scratchpad are built for. (The shared op works out a per-core batch size here, which
+        // can be larger than the buffer.)
+        const uint32_t num_sticks_per_core_read =
+            num_read_per_barrier == 0 ? 0 : tt::div_up(num_sticks_per_core, num_read_per_barrier);
         id_per_dim[0] = num_sticks_read %
                         num_input_sticks_per_dim[0];  // if num_input_sticks_per_dim[0] is always 1, this is always 0
         uint32_t unpadded_written =
@@ -270,23 +267,10 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
     // Output rows read back for a strided last dim. The writer both fills and drains them, so they live in a
     // scratchpad rather than a dataflow buffer. Declared unconditionally because the kernel names
     // `scratch::rows` in both `if constexpr` branches; tiny when the last dim isn't strided.
-    // The writer reads up to its own per-core `num_read_per_barrier` rows into it, which
-    // get_slice_write_runtime_args_rm works out from the row size without the alignment padding and can exceed
-    // the value above, so size it from the largest per-core value.
-    uint32_t max_core_reads_per_barrier = 1;
-    for (const uint32_t num_sticks : {num_sticks_per_core_group_1, num_sticks_per_core_group_2}) {
-        if (num_sticks != 0) {
-            const uint32_t num_sticks_pad32 = tt::round_up(num_sticks, 32);
-            const uint32_t per_core_reads =
-                num_sticks_pad32 /
-                tt::tt_metal::merge_num_sticks_to_read(num_sticks_pad32, input_row_size_bytes, max_read_size);
-            max_core_reads_per_barrier = std::max(max_core_reads_per_barrier, per_core_reads);
-        }
-    }
     spec.scratchpads.push_back(ScratchpadSpec{
         .unique_id = SWI_ROWS,
-        .size_per_node =
-            last_dim_strided ? max_core_reads_per_barrier * row_scratch_stride : static_cast<uint32_t>(alignment)});
+        .size_per_node = last_dim_strided ? std::max(num_read_per_barrier, 1u) * row_scratch_stride
+                                          : static_cast<uint32_t>(alignment)});
 
     KernelSpec reader{
         .unique_id = SWI_READER,
@@ -351,7 +335,7 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
         core_group_2,
         num_sticks_per_core_group_1,
         num_sticks_per_core_group_2,
-        max_read_size);
+        num_read_per_barrier);
 
     ProgramRunArgs run_args;
     KernelRunArgs reader_run{.kernel = SWI_READER};

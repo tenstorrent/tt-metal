@@ -196,13 +196,20 @@ def test_slice_write(ttnn_mesh_device, reset_seeds, out_shape):
 
 
 @U.with_default_mesh()
-@pytest.mark.parametrize("in_shape", [pytest.param((1, 1, 256, 16), id="proxy-dram-rm-c16-step2")])
+@pytest.mark.parametrize(
+    "in_shape",
+    [
+        pytest.param((1, 1, 256, 16), id="proxy-dram-rm-c16-step2"),
+        pytest.param((1, 1, 257, 16), id="proxy-dram-rm-c16-step2-uneven"),
+    ],
+)
 def test_slice_write_strided_last_dim(ttnn_mesh_device, reset_seeds, in_shape):
     """Interleaved ROW_MAJOR DRAM source written into every other element of the last dim.
 
-    Not an OFT shape: covers the strided-last-dim writer, whose output-row scratchpad must hold a
-    core's per-batch row count (on Quasar's 64-B DRAM alignment that is larger than the
-    program-wide one for this shape).
+    Not an OFT shape: covers batch sizing in the interleaved path. Each core's batch must fit the
+    input dataflow buffer and the strided writer's output-row scratchpad. With Quasar's 64-B DRAM
+    alignment the shared op's per-core batch size is larger than both for these shapes; 257 rows
+    also splits unevenly over two cores.
     """
     mesh = ttnn_mesh_device
     n, h, w, c = in_shape
