@@ -2600,3 +2600,55 @@ TEST_F(SlowDispatchMeshBufferTest, DebugDmaWriteTargets) {
     }
 }
 }  // namespace tt::tt_metal::distributed::test
+
+namespace tt::tt_metal::distributed::test {
+// Diagnostic only: pin more and more memory so IOVAs fall, and zero-copy DMA from each new pin.
+TEST_F(SlowDispatchMeshBufferTest, DebugZeroCopyByIova) {
+    auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
+    const ChipId chip = mesh_device_->get_devices()[0]->id();
+    const auto& soc = cluster.get_soc_desc(chip);
+    const auto params = tt_metal::experimental::GetMemoryPinningParameters(*mesh_device_);
+    std::cout << "[iova-debug] max_pins=" << params.max_pins << " max_total=" << params.max_total_pin_size << std::endl;
+    constexpr uint32_t bytes = 256 * 1024;
+    constexpr size_t chunk_words = (128u << 20) / sizeof(uint32_t);
+    const CoreCoord w0 = soc.get_preferred_worker_core_for_dram_view(0, 0);
+    const tt_cxy_pair core0(chip, w0.x, w0.y);
+    const uint64_t addr0 =
+        mesh_device_->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::DRAM) + (1u << 20);
+    const MeshCoordinate coord(0, 0);
+    std::vector<std::shared_ptr<tt_metal::experimental::PinnedMemory>> pins;
+    for (int i = 0; i < 40; i++) {
+        auto holder =
+            std::make_shared<std::vector<uint32_t, ttsl::aligned_allocator<uint32_t, 4096>>>(chunk_words, 0);
+        std::iota(holder->begin(), holder->begin() + bytes / sizeof(uint32_t), 0x1000 + i);
+        HostBuffer part(ttsl::Span<uint32_t>(holder->data(), holder->size()), MemoryPin(holder));
+        std::shared_ptr<tt_metal::experimental::PinnedMemory> pinned;
+        try {
+            pinned = tt_metal::experimental::PinnedMemory::Create(
+                *mesh_device_, MeshCoordinateRangeSet(MeshCoordinateRange(coord, coord)), part, true);
+        } catch (const std::exception& e) {
+            std::cout << "[iova-debug] pin " << i << " failed: " << e.what() << std::endl;
+            break;
+        }
+        auto& sysbuf = pinned->get_buffer(chip);
+        std::vector<uint32_t> zeros(bytes / sizeof(uint32_t), 0);
+        cluster.write_core(zeros.data(), bytes, core0, addr0, tt::umd::IoOrdering::Strict);
+        cluster.write_core(holder->data(), bytes, core0, addr0, tt::umd::IoOrdering::Relaxed, &sysbuf);
+        cluster.dram_barrier(chip);
+        std::vector<uint32_t> got(bytes / sizeof(uint32_t), 0);
+        for (uint32_t off = 0; off < bytes; off += 2048) {
+            cluster.read_core(reinterpret_cast<uint8_t*>(got.data()) + off, 2048, core0, addr0 + off);
+        }
+        size_t bad = 0;
+        for (size_t k = 0; k < got.size(); k++) {
+            bad += got[k] != (*holder)[k];
+        }
+        std::cout << "[iova-debug] pin " << i << " iova=0x" << std::hex << sysbuf.get_iova(0) << std::dec
+                  << " mismatched_words=" << bad << " first=" << std::hex << got[0] << std::dec << std::endl;
+        pins.push_back(std::move(pinned));
+        if (sysbuf.get_iova(0) < 0x10000000) {
+            break;
+        }
+    }
+}
+}  // namespace tt::tt_metal::distributed::test
