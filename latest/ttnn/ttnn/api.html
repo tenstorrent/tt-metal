@@ -254,6 +254,12 @@
 <li class="toctree-l3"><a class="reference internal" href="api/ttnn.release_trace.html">ttnn.release_trace</a></li>
 </ul>
 </li>
+<li class="toctree-l2"><a class="reference internal" href="#command-list">Command List</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="api/ttnn.CommandListBuilder.html">ttnn.CommandListBuilder</a></li>
+<li class="toctree-l3"><a class="reference internal" href="api/ttnn.CommandList.html">ttnn.CommandList</a></li>
+<li class="toctree-l3"><a class="reference internal" href="api/ttnn.CmdListParam.html">ttnn.CmdListParam</a></li>
+</ul>
+</li>
 <li class="toctree-l2"><a class="reference internal" href="#memory-config">Memory Config</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="api/ttnn.create_sharded_memory_config.html">ttnn.create_sharded_memory_config</a></li>
 </ul>
@@ -978,6 +984,24 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.release_trace.html#ttnn.release_trace" title="ttnn.release_trace"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.release_trace</span></code></a></p>
 <p class="tt-api-card-desc">ttnn._ttnn.multi_device.MeshDevice, trace_id: ttnn._ttnn.operations.trace.MeshTraceId) -&gt; None</p>
+</div>
+</div>
+</section>
+<section id="command-list">
+<h2>Command List<a class="headerlink" href="#command-list" title="Permalink to this heading"></a>
+</h2>
+<div class="tt-api-card-list docutils container">
+<div class="tt-api-card docutils container">
+<p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.CommandListBuilder.html#ttnn.CommandListBuilder" title="ttnn.CommandListBuilder"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.CommandListBuilder</span></code></a></p>
+<p class="tt-api-card-desc">Records TTNN operations into command lists instead of running them.</p>
+</div>
+<div class="tt-api-card docutils container">
+<p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.CommandList.html#ttnn.CommandList" title="ttnn.CommandList"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.CommandList</span></code></a></p>
+<p class="tt-api-card-desc">A replayable command list in device DRAM, bound to the command queue it was built for.</p>
+</div>
+<div class="tt-api-card docutils container">
+<p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.CmdListParam.html#ttnn.CmdListParam" title="ttnn.CmdListParam"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.CmdListParam</span></code></a></p>
+<p class="tt-api-card-desc">Marks an op argument as a TTNN command-list parameter.</p>
 </div>
 </div>
 </section>
@@ -2220,7 +2244,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.stack.html#ttnn.stack" title="ttnn.stack"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.stack</span></code></a></p>
-<p class="tt-api-card-desc">Stacks tensors along a new dimension.</p>
+<p class="tt-api-card-desc">Stacks <cite>input_tensors</cite> along a new dimension <cite>dim</cite>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.tilize.html#ttnn.tilize" title="ttnn.tilize"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.tilize</span></code></a></p>

@@ -233,6 +233,7 @@
 <li class="toctree-l1 current"><a class="reference internal" href="../api.html">APIs</a><ul class="current">
 <li class="toctree-l2"><a class="reference internal" href="../api.html#device">Device</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api.html#trace">Trace</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../api.html#command-list">Command List</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../api.html#memory-config">Memory Config</a></li>
 <li class="toctree-l2 current"><a class="reference internal" href="../api.html#operations">Operations</a><ul class="current">
 <li class="toctree-l3"><a class="reference internal" href="../api.html#core">Core</a></li>
@@ -376,24 +377,75 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.stack">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">stack</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#ttnn.stack" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">stack</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensors</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">List</span><span class="p"><span class="pre">[</span></span><span class="pre">ttnn.Tensor</span><span class="p"><span class="pre">]</span></span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.stack" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Stacks tensors along a new dimension. All inputs must share shape, dtype and layout; the output
-has one more dimension than each input, with the number of inputs at position <cite>dim</cite>. The output
-currently lands in DRAM interleaved (concat’s default), whatever the inputs’ placement.</p>
-<p>:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">input_tensors</span></code>: List of tensors to stack.
-:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code>: Position of the new dimension in the output, in [-(rank + 1), rank]; -1 and rank both mean a new last dimension.</p>
-<p>Equivalent pytorch code:</p>
-<div class="highlight-python notranslate">
-<div class="highlight"><pre><span></span><span class="n">output</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">input_tensors</span><span class="p">,</span> <span class="n">dim</span><span class="p">)</span>
-</pre></div>
+<p>Stacks <cite>input_tensors</cite> along a new dimension <cite>dim</cite>. The output has one more dimension than the inputs, of size
+<code class="docutils literal notranslate"><span class="pre">len(input_tensors)</span></code> at position <cite>dim</cite>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span>
+</dt>
+<dd class="field-odd">
+<ul class="simple">
+<li><p><span class="tt-api-param-name"><strong>input_tensors</strong> (<em>List</em><em>[</em><em>ttnn.Tensor</em><em>]</em>)</span><span class="tt-api-param-desc">the tensors to stack, on the same device. Must hold at least one tensor. The tensors must have the same shape, dtype and layout, and at least one element.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the position of the new dimension in the output, in <code class="docutils literal notranslate"><span class="pre">[-(r</span> <span class="pre">+</span> <span class="pre">1),</span> <span class="pre">r]</span></code> for inputs of rank <code class="docutils literal notranslate"><span class="pre">r</span></code>. Negative values count from the last dimension of the output, so -1 and <code class="docutils literal notranslate"><span class="pre">r</span></code> both add a new last dimension.</span></p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span>
+</dt>
+<dd class="field-even">
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the stacked tensor, of rank <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">+</span> <span class="pre">1</span></code>, interleaved in DRAM, with the dtype and layout of the inputs.</span></p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>UINT16, UINT8</p></td>
+<td><p>ROW_MAJOR</p></td>
+</tr>
+<tr class="row-even">
+<td><p>BFLOAT8_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> tensors need the new dimension to come before the last two dimensions of the output: <cite>dim</cite>
+from 0 to <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">-</span> <span class="pre">2</span></code>, or from <code class="docutils literal notranslate"><span class="pre">-(r</span> <span class="pre">+</span> <span class="pre">1)</span></code> to -3.</p>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> input values must not be NaN or -0.0 when the new dimension is the last dimension of the output
+(<cite>dim</cite> is <code class="docutils literal notranslate"><span class="pre">r</span></code> or -1), or, for TILE inputs, the second-to-last (<cite>dim</cite> is <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">-</span> <span class="pre">1</span></code> or -2).</p>
 </div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Input: interleaved DRAM and L1</p></li>
+<li><p>Output: interleaved DRAM</p></li>
+</ul>
+</dd>
+</dl>
 <div class="admonition-example admonition">
 <p class="admonition-title">Example</p>
-<div class="doctest highlight-default notranslate">
-<div class="highlight"><pre><span></span><span class="gp">&gt;&gt;&gt; </span><span class="n">input_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">((</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-<span class="gp">&gt;&gt;&gt; </span><span class="n">output</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">stack</span><span class="p">((</span><span class="n">input_tensor</span><span class="p">,</span><span class="n">input_tensor</span><span class="p">),</span> <span class="mi">1</span><span class="p">)</span>
+<div class="highlight-python notranslate">
+<div class="highlight"><pre><span></span><span class="c1"># Create two tensors of the same shape</span>
+<span class="n">tensor1</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">rand</span><span class="p">((</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">layout</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">TILE_LAYOUT</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">seed</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+<span class="n">tensor2</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">rand</span><span class="p">((</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">layout</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">TILE_LAYOUT</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">seed</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
+
+<span class="c1"># Stack them along a new dimension 1</span>
+<span class="n">stacked_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">stack</span><span class="p">([</span><span class="n">tensor1</span><span class="p">,</span> <span class="n">tensor2</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Stacked Tensor Shape: </span><span class="si">{</span><span class="n">stacked_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([2, 2, 2])</span>
 </pre></div>
 </div>
 </div>
