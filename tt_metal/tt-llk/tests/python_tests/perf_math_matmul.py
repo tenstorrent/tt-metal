@@ -12,6 +12,7 @@ from helpers.llk_params import (
     DEST_ACC_MODES,
     DestAccumulation,
     DestSync,
+    MathFidelity,
     StochasticRounding,
 )
 from helpers.matmul_sweep import (
@@ -228,8 +229,9 @@ ALL_TEST_PARAMS = list(
         ),
         # Blackhole row MOP at throttle 0: A/B against the first slice's throttle-0 per-tile rows.
         _rows(ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS, 0, 1, True),
-        # Blackhole K stream with the row MOP: A/B against the row MOP rows above.
-        _rows(K_STREAM_FIDELITIES, MATMUL_COMBINATIONS, 0, 1, True, True),
+        # Blackhole K stream with the row MOP: A/B against the row MOP rows above. LoFi only: the K
+        # stream changes the unpack side alone, and at higher fidelities math sets the pace.
+        _rows([MathFidelity.LoFi], MATMUL_COMBINATIONS, 0, 1, True, True),
     )
 )
 
