@@ -1282,6 +1282,11 @@ class AttnLayer:
             dict(x=lay.pre_x, out=lay.pre_out, stat=lay.pre_stat, meta=lay.pre_meta, status=lay.pre_status),
             gate_done=1,
             stream=held("pre"),
+            # (HY4_ATTN_MEASURE=pre_nomath: A MEASUREMENT ONLY (wrong q_a): the pre units without their matmul
+            # blocks, proj_compute_hifi.cpp HY4_NO_MATH: what a layer gains at most from a faster q_a unit)
+            extra_defines=(
+                [("HY4_NO_MATH", "1")] if "pre_nomath" in os.environ.get("HY4_ATTN_MEASURE", "").split(",") else []
+            ),
             **rows_kw,
         )
         self.query = self._group(
@@ -1744,7 +1749,9 @@ class AttnLayer:
             + x3_args,
             named_ct=[("cb_land", CB_LAND), ("cb_sum", CB_SUM), ("land_pages", land_pages)],
             defines=([("HY4A_LANE_FOLD", "1")] if self.lane_fold else [])
-            + ([("HY4A_X3_SPLIT", "1")] if x3_args else []),
+            + ([("HY4A_X3_SPLIT", "1")] if x3_args else [])
+            # (HY4_ATTN_MEASURE=xa_nowait: A MEASUREMENT ONLY, kernels/attn_query_hub.cpp HY4A_XA_NOWAIT)
+            + ([("HY4A_XA_NOWAIT", "1")] if "xa_nowait" in os.environ.get("HY4_ATTN_MEASURE", "").split(",") else []),
         )
         hub_set = tp.core_set([QUERY_HUB])
         land = ttnn.cb_descriptor_from_sharded_tensor(

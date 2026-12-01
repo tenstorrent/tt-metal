@@ -72,12 +72,20 @@ void kernel_main() {
         }
     }
     hy4_proj_hub_prepare();
+#ifdef HY4A_XA_NOWAIT
+    // HY4A_XA_NOWAIT (program.py HY4_ATTN_MEASURE=xa_nowait, A MEASUREMENT ONLY: wrong queries): the hub goes on
+    // when the FIRST chip's q_a and statistic are in instead of all of them (what a layer gains at most if Xa's
+    // all-gather were off the path); the counts are taken at the kernel's end, when every chip's have come.
+    hy4a::wait_word(hy4a::A_QA, 1, hy4a::ST_QA);
+    hy4a::wait_word(hy4a::A_LANES, 1, hy4a::ST_LANES);
+#else
     if (hy4a::wait_word(hy4a::A_QA, chips, hy4a::ST_QA)) {
         hy4a::take_word(hy4a::A_QA, chips);
     }
     if (hy4a::wait_word(hy4a::A_LANES, chips, hy4a::ST_LANES)) {
         hy4a::take_word(hy4a::A_LANES, chips);
     }
+#endif
     hy4l::stamp(1);
 
     cb_reserve_back(cb_land, land_pages);
@@ -146,4 +154,12 @@ void kernel_main() {
     noc_async_atomic_barrier();
 #endif
     hy4l::stamp(4);
+#ifdef HY4A_XA_NOWAIT
+    if (hy4a::wait_word(hy4a::A_QA, chips, hy4a::ST_QA)) {
+        hy4a::take_word(hy4a::A_QA, chips);
+    }
+    if (hy4a::wait_word(hy4a::A_LANES, chips, hy4a::ST_LANES)) {
+        hy4a::take_word(hy4a::A_LANES, chips);
+    }
+#endif
 }
