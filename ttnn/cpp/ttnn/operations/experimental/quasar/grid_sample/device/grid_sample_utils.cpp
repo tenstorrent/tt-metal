@@ -4,8 +4,8 @@
 
 #include "ttnn/operations/experimental/quasar/grid_sample/device/grid_sample_utils.hpp"
 #include "ttnn/operations/experimental/quasar/grid_sample/device/grid_sample_device_operation.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::prim::qsr {
 
@@ -17,6 +17,12 @@ bool should_use_split_reader(
     }
 
     if (!grid_tensor.is_sharded()) {
+        return false;
+    }
+
+    // Quasar: the bilinear split reader (two readers alternating points into two input / scalar DFB pairs) gives
+    // wrong results, so use a single reader, as the Quasar pool copy does.
+    if (input_tensor.device()->arch() == tt::ARCH::QUASAR) {
         return false;
     }
 
