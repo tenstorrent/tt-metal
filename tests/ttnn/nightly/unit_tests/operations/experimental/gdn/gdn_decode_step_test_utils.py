@@ -126,17 +126,12 @@ def assert_close_to_reference(name, fast_mode, fp32_state, out_ref, out, state_r
     rows = out.shape[0]
     out_ref, out = (t.float().reshape(rows, NV, DV) for t in (out_ref, out))
     state_ref, state = state_ref.float(), state.float()
-    for tensor, expected, actual in (("output", out_ref, out), ("state", state_ref, state)):
-        per_head = nrmse(expected.flatten(0, 1), actual.flatten(0, 1), slice_dim=0)
-        logger.info(
-            f"{name}: {tensor} NRMSE {nrmse(expected, actual):.3e} whole, {per_head.max():.3e} worst (row, value head)"
-        )
     # the default kernels truncate the state to TF32 in the add, so their state tracks fp32 torch more closely
-    gates = (
+    for tensor, expected, actual, pcc_threshold, nrmse_threshold in (
         ("output", out_ref, out, 0.999, out_nrmse),
         ("state", state_ref, state, 0.999 if fast_mode else 0.9999, STATE_NRMSE[(fast_mode, fp32_state)]),
-    )
-    for tensor, expected, actual, pcc_threshold, nrmse_threshold in gates:
+    ):
+        logger.info(f"{name}: {tensor} whole-tensor NRMSE {nrmse(expected, actual):.3e}")
         assert_accurate(
             expected,
             actual,
